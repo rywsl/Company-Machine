@@ -4,13 +4,13 @@ import { parseRuleModule } from "../../mrl/rules";
 import { BOOL, DYN, NUM, STRING, record } from "../../mrl/types";
 import type { Context } from "./context";
 import { FactoryError } from "./errors";
-import { assertIdentifier } from "../sql";
 import { proposalPayload, type ProposalPayload } from "./factoryctl";
 import { canonicalJson, parseDuration, utcIso } from "./foundation";
 import { JobStore } from "./jobs";
 import type { Snapshot } from "./snapshot";
 import { approvalEnv } from "./values";
 import type { Bean } from "./warehouse";
+import { ensureColumn } from "./schema";
 
 export { readProposal, writeProposal, type ProposalPayload } from "./factoryctl";
 
@@ -128,12 +128,11 @@ export class Approvals {
         CREATE INDEX IF NOT EXISTS approvals_job ON approvals(job_id);
         CREATE UNIQUE INDEX IF NOT EXISTS approvals_request ON approvals(request_id);
       `);
-      const columns = new Set(db.query<{ name: string }>("PRAGMA table_info(approvals)").all().map((column) => column.name));
       for (const [column, definition] of Object.entries({
         route: "TEXT NOT NULL DEFAULT 'foreman'", payload: "TEXT NOT NULL DEFAULT '{}'", deadline: "TEXT",
         decision: "TEXT", decided_by: "TEXT", mailbox_request_id: "TEXT",
       })) {
-        if (!columns.has(column)) db.exec(`ALTER TABLE approvals ADD COLUMN ${assertIdentifier(column, "column")} ${definition}`);
+        ensureColumn(db, "approvals", column, definition);
       }
       db.exec(`
         CREATE UNIQUE INDEX IF NOT EXISTS approvals_mailbox ON approvals(job_id, attempt, mailbox_request_id);

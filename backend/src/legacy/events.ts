@@ -1,7 +1,9 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { ManagedDatabase } from "../sqlite";
+import { assertAllowedColumn, assertAllowedTable } from "../sql";
 import { FactoryError } from "./errors";
+import { tableColumns } from "./schema";
 
 export type EventScope = { job: string } | { run: string };
 export type EventQuery = { since?: string; kind?: string; limit?: number; scope?: EventScope };
@@ -58,13 +60,13 @@ export function tailEvents(root: string, { since, kind, limit = 100, scope }: Ev
 
   const path = join(root, "factory.db");
   if (!existsSync(path)) return [];
-  const table = job !== undefined ? "job_events" : "events";
-  const order = job !== undefined ? "rowid" : "seq";
+  const table = assertAllowedTable(job !== undefined ? "job_events" : "events", ["job_events", "events"] as const);
+  const order = assertAllowedColumn(job !== undefined ? "rowid" : "seq", ["rowid", "seq"] as const);
   const db = new ManagedDatabase(path, { readonly: true });
   try {
     return db.transaction(() => {
       if (!db.query("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?").get(table)) return [];
-      if (run !== undefined && !db.query<{ name: string }>("PRAGMA table_info(events)").all().some(({ name }) => name === "run_id")) return [];
+      if (run !== undefined && !tableColumns(db, "events").has("run_id")) return [];
       const where = conditions.length ? " WHERE " + conditions.join(" AND ") : "";
       const rows = db.query<EventRow>("SELECT id, kind, at, job_id, data FROM " + table + where + " ORDER BY " + order + " DESC LIMIT ?")
         .all(...parameters, limit);

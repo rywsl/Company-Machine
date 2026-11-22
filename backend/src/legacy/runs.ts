@@ -4,6 +4,7 @@ import { canonicalJson, digestBytes, utcIso, type Clock, type IdSource } from ".
 import type { Job } from "./jobs";
 import { attachedPlanNodes } from "./dynamic-plan";
 import { RunPlan } from "./runplan";
+import { ensureColumn } from "./schema";
 
 type JsonObject = Record<string, unknown>;
 type PortIds = Record<string, string[]>;
@@ -169,12 +170,12 @@ export class RunStore {
         );
         CREATE TABLE IF NOT EXISTS legacy_sequences (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
       `);
-      db.query("INSERT OR IGNORE INTO legacy_sequences(name,value) SELECT 'events',COALESCE(MAX(seq),0) FROM events").run();
+      if (!db.query("SELECT 1 FROM legacy_sequences WHERE name = 'events'").get()) {
+        db.query("INSERT INTO legacy_sequences(name,value) SELECT 'events',COALESCE(MAX(seq),0) FROM events").run();
+      }
       db.query("UPDATE legacy_sequences SET value=MAX(value,(SELECT COALESCE(MAX(seq),0) FROM events)) WHERE name='events'").run();
-      const hasColumn = (table: "runs" | "events", name: string) =>
-        db.query<{ name: string }>("PRAGMA table_info(" + table + ")").all().some((column) => column.name === name);
-      if (!hasColumn("runs", "sink_mode")) db.exec("ALTER TABLE runs ADD COLUMN sink_mode TEXT NOT NULL DEFAULT 'execute'");
-      if (!hasColumn("events", "run_id")) db.exec("ALTER TABLE events ADD COLUMN run_id TEXT");
+      ensureColumn(db, "runs", "sink_mode", "TEXT NOT NULL DEFAULT 'execute'");
+      ensureColumn(db, "events", "run_id", "TEXT");
       db.exec("CREATE INDEX IF NOT EXISTS events_run ON events(run_id, seq)");
     }).immediate();
   }

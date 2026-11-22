@@ -58,7 +58,9 @@ export class EpochStore {
       );
       CREATE TABLE IF NOT EXISTS legacy_sequences (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
     `);
-    context.db.query("INSERT OR IGNORE INTO legacy_sequences(name,value) SELECT 'events',COALESCE(MAX(seq),0) FROM events").run();
+    if (!context.db.query("SELECT 1 FROM legacy_sequences WHERE name = 'events'").get()) {
+      context.db.query("INSERT INTO legacy_sequences(name,value) SELECT 'events',COALESCE(MAX(seq),0) FROM events").run();
+    }
     context.db.query("UPDATE legacy_sequences SET value=MAX(value,(SELECT COALESCE(MAX(seq),0) FROM events)) WHERE name='events'").run();
   }
 

@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { canonicalJson, type Clock, type IdSource, utcIso } from "./foundation";
 import { FactoryError } from "./errors";
 import { assertIdentifier } from "../sql";
+import { tableColumns } from "./schema";
 
 export type JobState = "PENDING" | "PROVISIONING" | "RUNNING" | "AWAITING_APPROVAL" | "AWAITING_FOREMAN" | "GATING" | "SEALED" | "REJECTED" | "FAILED" | "DEAD";
 export type JobPhase = "propose" | "execute";
@@ -89,7 +90,7 @@ export class JobStore {
       proposal_only: "INTEGER NOT NULL DEFAULT 0", timeout_ms: "REAL",
     };
     const missing = () => {
-      const columns = new Set(db.query<{ name: string }>("PRAGMA table_info(jobs)").all().map(({ name }) => name));
+      const columns = tableColumns(db, "jobs");
       return Object.keys(definitions).filter((name) => !columns.has(name));
     };
     if (missing().length) {

@@ -9,6 +9,7 @@ import type { Runner } from "./runner";
 import { AdmissionProtections, nonnegative, parseAdmission, parsePools, resources, type AdmissionConfig, type Pools, type Resources } from "./scheduler-protections";
 import type { Snapshot } from "./snapshot";
 import { TriggerEngine } from "./triggers";
+import { tableColumns } from "./schema";
 
 type JsonObject = Record<string, unknown>;
 type QueueEntry = { id: string; epoch: string; station: string; line: string | null; inputs: string; pid: number | null };
@@ -122,8 +123,8 @@ export class Scheduler {
       CREATE INDEX IF NOT EXISTS scheduler_jobs_state ON jobs(state, epoch);
     `);
     db.transaction(() => {
-      const columns = db.query<{ name: string }>("PRAGMA table_info(schedule_claims)").all();
-      if (!columns.some(({ name }) => name === "pool")) db.exec("ALTER TABLE schedule_claims ADD COLUMN pool TEXT NOT NULL DEFAULT '*'");
+      const columns = tableColumns(db, "schedule_claims");
+      if (!columns.has("pool")) db.exec("ALTER TABLE schedule_claims ADD COLUMN pool TEXT NOT NULL DEFAULT '*'");
     }).immediate();
     this.admission = new AdmissionProtections(context, (kind, data, jobId) => this.event(kind, data, jobId));
     if (options.config !== undefined) this.configure(options.config);
