@@ -98,17 +98,17 @@ export interface KmsProvider {
 
 ### 2.2 Bun.SQL 异步边界
 
-`backend/src/storage-bun-sql.ts` 提供独立的 `AsyncStateProvider`，用于后续异步业务仓储接入 Bun 1.3 的原生 SQL 客户端。它不扩展同步 `StateProvider`，也不改变当前 `SqliteStore`、`ProviderStateDatabase` 或同步 provider registry。
+`backend/src/storage-bun-sql.ts` 提供 Promise-only 的 `AsyncStateProvider`，使用 Bun 1.3 原生 SQL 客户端覆盖 SQLite、PostgreSQL 和 MySQL。它不扩展同步 `StateProvider`，也不把 Promise 包装成同步调用。`backend/src/storage-factory.ts` 的 `createAsyncStorageProviders` 是异步业务仓储的 provider 入口，所有 SQL 模式都从该入口获得同一异步契约。
 
-- `BunPostgresStateProvider` 使用 `postgres://` 或 `postgresql://` DSN，`BunMysqlStateProvider` 使用 `mysql://` DSN。缺少或不匹配 DSN 时返回 `PROVIDER_UNAVAILABLE` 或 `PROVIDER_CONFIG_INVALID`。
+- `BunSqliteStateProvider` 使用 `sqlite://` DSN，默认从 `MAO_SQLITE_DSN`、`BUSINESS_DB_PATH`、`FACTORY_DB_PATH` 或 `FACTORY_ROOT` 派生。`BunPostgresStateProvider` 使用 `postgres://` 或 `postgresql://` DSN，`BunMysqlStateProvider` 使用 `mysql://` DSN。缺少或不匹配 DSN 时返回 `PROVIDER_UNAVAILABLE` 或 `PROVIDER_CONFIG_INVALID`。
 - provider 通过 `new Bun.SQL(dsn, options)` 创建 Bun 管理的长连接池。`max`、`idleTimeout`、`connectionTimeout`、`maxLifetime` 和 `prepare` 只在 provider 构造边界传入，业务层不持有连接。
 - `query()`、`execute()` 和 `transaction()` 返回 Promise。事务使用 Bun.SQL 的 `begin()` 回调，事务内查询和写入共享同一租借连接，并在回调完成后由 Bun 归还连接。
 - 业务 SQL 可以继续使用仓储现有的 `?` 占位符。PostgreSQL provider 在忽略字符串、标识符和注释中的问号后转换为 `$1`、`$2` 等参数，参数仍通过 Bun.SQL 绑定传递。MySQL 保留 `?`。
-- 该边界只接受异步调用方。同步 `StateProvider` 仍由 SQLite 或现有受控 CLI provider 实现，未连接 Bun.SQL provider，避免把 Promise 引入现有同步仓储。
+- 该边界只接受异步调用方。`BunSqliteStateProvider`、`BunPostgresStateProvider` 和 `BunMysqlStateProvider` 都不暴露同步查询。同步 `StateProvider` 仅保留给尚未迁移的 legacy 仓储和兼容入口，不能从异步 provider 工厂取得。
 
 `StateStatement` 只包含规范化 SQL、参数和业务操作名。业务层不能拼接方言 SQL。`ProviderStatus` 只返回 provider 名称、模式、可用状态、版本和非敏感原因。`VerificationReport` 只返回摘要、计数和不一致位置。
 
-`AsyncProviderStateDatabase` 将 `AsyncStateProvider` 暴露为 Promise-only 的查询、写入和事务接口。它不实现同步 `StateDatabase`，也不能被传给当前 `SqliteStore`。新的异步业务仓储必须通过这个边界接入，事务回调收到同一连接上下文，关闭操作必须等待池释放完成。生产控制面只接受明确提供同步 `database` 适配器的状态 provider，Bun.SQL provider 仍需后续异步业务仓储迁移才能成为活动状态实现，不能把 Promise provider 包装成同步数据库。
+`AsyncProviderStateDatabase` 将 `AsyncStateProvider` 暴露为 Promise-only 的查询、写入和事务接口。它不实现同步 `StateDatabase`，也不能被传给当前 `SqliteStore`。`AsyncBusinessStore` 和 `createAsyncApp` 通过这个边界处理业务系统、项目、基础单元、产物、运行、密钥申请、对话、Foreman 队列和事件。事务回调收到同一连接上下文，关闭操作必须等待池释放完成。`createAsyncStorageProviders` 不构造 `storage-sql.ts` 中的 CLI provider，也不调用 `Bun.spawnSync`。生产启动入口选择 `startAsyncServer`，同步仓储只用于本地兼容和 legacy station 入口。
 
 当前 `SqliteStore`、`Warehouse` 和密钥读取路径通过适配器实现这些接口。`ProviderStateDatabase` 将带同步事务的 provider 查询、语句和事务映射到现有同步仓储表面。适配器必须保持已有调用方的行为和本地文件布局，远程事务必须保证事务内查询能看到此前写入。
 
@@ -141,17 +141,18 @@ provider 配置只通过环境变量读取。Secret、token、DSN 和签名 URL 
 
 ### 4.1 SQL provider
 
-SQLite、PostgreSQL 和 MySQL 都由 `StateProvider` 边界选择。事务、查询、迁移、连接池、占位符和错误边界对业务层保持一致。当前 Bun provider 使用受控官方客户端会话执行查询和批量事务，目标数据库方言只存在于 provider 内。
+SQLite、PostgreSQL 和 MySQL 都由 provider 边界选择。异步业务仓储使用 `AsyncStateProvider`，事务、查询、迁移、连接池、占位符和错误边界对业务层保持一致。当前 Bun provider 使用受控官方客户端会话执行查询和批量事务，目标数据库方言只存在于 provider 内。尚未迁移的 legacy 仓储继续通过同步 `StateProvider` 兼容入口运行。
 
-- SQLite 使用 Bun `bun:sqlite` 和现有数据库文件。
-- PostgreSQL 通过标准 PostgreSQL 客户端协议或受控官方命令行连接，连接串只从 `MAO_POSTGRES_DSN` 或等价环境变量读取。
-- MySQL 通过标准 MySQL 客户端协议或受控官方命令行连接，连接串只从 `MAO_MYSQL_DSN` 或等价环境变量读取。
+- 异步 SQLite 使用 `BunSqliteStateProvider` 和 `sqlite://` DSN，数据库文件仍由 `BUSINESS_DB_PATH`、`FACTORY_DB_PATH` 或 `FACTORY_ROOT` 选择。
+- 异步 PostgreSQL 使用 `BunPostgresStateProvider` 和 `postgres://` 或 `postgresql://` DSN，连接串只从 `MAO_POSTGRES_DSN` 读取。
+- 异步 MySQL 使用 `BunMysqlStateProvider` 和 `mysql://` DSN，连接串只从 `MAO_MYSQL_DSN` 读取。
+- 同步 CLI provider 只属于兼容入口，不能被 `createAsyncStorageProviders` 构造。
 - PostgreSQL 和 MySQL 的占位符、事务隔离、分页、布尔值和迁移方言只在 provider 内处理。
 - provider 不可用、连接池耗尽或迁移失败返回 `PROVIDER_UNAVAILABLE`，不能创建 SQLite 伪装成功。
 
 迁移器以规范迁移描述为输入，为每个 SQL provider 生成对应方言。业务层只能调用 `migrate()`、`transaction()`、`query()` 和 `verify()`。目标客户端、DSN 或方言不满足时返回 `PROVIDER_UNAVAILABLE` 或 `PROVIDER_CONFIG_INVALID`，不能伪装为 SQLite 已迁移。
 
-生产异步业务接入使用 `BunPostgresStateProvider` 或 `BunMysqlStateProvider`。它们通过 Bun 原生 `Bun.SQL` 管理连接池，支持 `max`、空闲超时、连接超时、最长生命周期和 prepared statement 配置。该异步接口与现有同步 `StateProvider` 并行存在。现有控制面可以使用带同步 `database` 适配器的生产 provider，Bun.SQL provider 在业务仓储完成异步事务迁移前保持 fail-closed。
+生产异步业务接入使用 `BunPostgresStateProvider` 或 `BunMysqlStateProvider`，本地异步业务接入使用 `BunSqliteStateProvider`。它们通过 Bun 原生 `Bun.SQL` 管理连接池，支持 `max`、空闲超时、连接超时、最长生命周期和 prepared statement 配置。异步业务仓储通过 `createAsyncStorageProviders` 选择 provider，`startAsyncServer` 暴露 Promise-only 控制面。同步 `StateProvider` 仅用于本地兼容和 legacy station，不进入生产异步启动路径。
 
 ## 5. 行为
 
@@ -225,7 +226,7 @@ provider 改造按以下阶段提交。每一阶段都要同步更新本规范�
 3. PostgreSQL 和 MySQL State provider。完成受控客户端会话、事务批处理、迁移、占位符和方言边界。未安装或不可用时返回 provider 错误。
 4. S3 或 MinIO Blob provider。完成摘要校验、幂等写入、HEAD、读写和只读缓存。
 5. 迁移、status、verify 和活动 provider 指针。只有摘要、行数和对象数量校验通过才能写入指针。
-6. 业务控制面 active provider 接入。同步 `StateProvider.database`、Warehouse 和异步 SecretProvider 已接入生产控制面，provider 不可用时 fail-closed。Bun.SQL Promise provider 的完整异步业务仓储迁移仍作为后续阶段，不能被同步适配器伪装。
+6. 业务控制面 active provider 接入。`createAsyncStorageProviders`、`AsyncBusinessStore` 和 `startAsyncServer` 使用 Bun.SQL Promise provider，生产 provider 不可用时 fail-closed。同步 `StateProvider.database` 只保留本地兼容与 legacy station 边界。
 
 每阶段都保留默认本地路径。后续阶段失败不能改变已经可用的本地 provider。
 

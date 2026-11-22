@@ -1,5 +1,7 @@
 export * from "./models";
 export * from "./db";
+export * from "./async-db";
+export * from "./async-server";
 export * from "./event-bus";
 export * from "./server";
 export * from "./harness";
@@ -12,9 +14,12 @@ export * from "./storage";
 export * from "../mrl";
 export * from "../runtime/kiri";
 import { startServer } from "./server";
+import { startAsyncServer } from "./async-server";
 
 if (import.meta.main) {
-  const app = startServer();
+  const app = process.env.MAO_STORAGE_MODE === "production" || process.env.MAO_ASYNC_SQL === "1"
+    ? await startAsyncServer()
+    : startServer();
   console.log(`backend listening on ${app.server.url}`);
 }
 

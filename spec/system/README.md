@@ -59,7 +59,7 @@
 
 | 能力 | 活动入口 | 运行时边界 |
 |---|---|---|
-| 业务系统、基础单元、DAG、物料、转换和事件 | `backend/src/models.ts`、`backend/src/db.ts`、`backend/src/server.ts` | Bun 内置 SQLite 和 Web API |
+| 业务系统、基础单元、DAG、物料、转换和事件 | `backend/src/models.ts`、`backend/src/db.ts`、`backend/src/async-db.ts`、`backend/src/server.ts`、`backend/src/async-server.ts` | Bun.SQL Promise-only provider 与本地兼容入口 |
 | M1 基础值、Registry 快照、CAS、Bean、封存与血缘 | `backend/src/legacy/foundation.ts`、`backend/src/legacy/snapshot.ts`、`backend/src/legacy/warehouse.ts`、`backend/src/legacy/context.ts` | Bun 内置文件系统和 SQLite，结构检查复用 `backend/mrl/factory` |
 | M1 Gate、Operator、LocalProvider、factoryctl 和 Runner 最小闭环 | `backend/src/legacy/gate.ts`、`backend/src/legacy/operator.ts`、`backend/src/legacy/sandbox.ts`、`backend/src/legacy/factoryctl.ts`、`backend/src/legacy/runner.ts` | Bun 文件邮箱、脚本工位和本地测试运行时，Podman/Kiri 通过现有 ContainerProvider 接入 |
 | 厂长对话与官方 Harness 分配 | `backend/src/foreman.ts`、`backend/src/harness.ts`、`backend/src/acp.ts` | 只启动用户配置的官方 Harness CLI 或 ACP，不在控制面实现模型循环 |

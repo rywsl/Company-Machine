@@ -1,6 +1,10 @@
 import { expect, test } from "bun:test";
-import { BunMysqlStateProvider, BunPostgresStateProvider, type BunSqlClient } from "../src/storage-bun-sql";
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { BunMysqlStateProvider, BunPostgresStateProvider, BunSqliteStateProvider, type BunSqlClient } from "../src/storage-bun-sql";
 import { AsyncProviderStateDatabase } from "../src/state-database";
+import { closeAsyncStorage, createAsyncStorageProviders } from "../src/storage-factory";
 
 class FakeSql implements BunSqlClient {
   readonly options = { max: 4, idleTimeout: 30_000 };
@@ -98,5 +102,58 @@ test("async state database preserves provider transactions without exposing a sy
       "INSERT INTO events(value) VALUES ($1)",
     ]);
   } finally { await database.close(); }
+});
+
+test("Bun SQLite provider uses the Promise-only SQL boundary and idempotent migrations", async () => {
+  const provider = new BunSqliteStateProvider({ dsn: "sqlite://:memory:" });
+  try {
+    await provider.migrate([
+      "CREATE TABLE IF NOT EXISTS async_probe (id INTEGER PRIMARY KEY, value TEXT)",
+      "INSERT INTO async_probe(id, value) VALUES (?, 'ready')",
+    ]);
+    await provider.migrate([
+      "CREATE TABLE IF NOT EXISTS async_probe (id INTEGER PRIMARY KEY, value TEXT)",
+      "INSERT INTO async_probe(id, value) VALUES (?, 'ready')",
+    ]);
+    expect(await provider.query<{ id: number; value: string }>("SELECT id, value FROM async_probe")).toEqual([{ id: 1, value: "ready" }]);
+    expect((await provider.status()).available).toBe(true);
+  } finally { await provider.close(); }
+});
+
+test("Bun SQLite provider derives a local DSN without reading remote SQL configuration", async () => {
+  const provider = new BunSqliteStateProvider({ env: { FACTORY_DB_PATH: ":memory:", MAO_POSTGRES_DSN: "postgres://ignored" } });
+  try {
+    await provider.execute("CREATE TABLE local_only (id INTEGER)");
+    expect((await provider.query("SELECT 1")).length).toBe(1);
+  } finally { await provider.close(); }
+});
+
+test("async storage factory selects Bun.SQL for every SQL mode", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-provider-"));
+  try {
+    const local = createAsyncStorageProviders({ root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_POSTGRES_DSN: "postgres://ignored" } });
+    expect(local.state.constructor.name).toBe("BunSqliteStateProvider");
+    await closeAsyncStorage(local);
+
+    const postgres = createAsyncStorageProviders({
+      env: { MAO_STORAGE_MODE: "production", MAO_STATE_PROVIDER: "postgres", MAO_BLOB_PROVIDER: "local", MAO_SECRET_PROVIDER: "local", MAO_POSTGRES_DSN: "postgres://user:password@db.example/factory", FACTORY_ROOT: root },
+      state: new BunPostgresStateProvider({ dsn: "postgres://user:password@db.example/factory", client: new FakeSql() }),
+    });
+    expect(postgres.state.constructor.name).toBe("BunPostgresStateProvider");
+    await closeAsyncStorage(postgres);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("async storage factory cannot regress to synchronous CLI SQL", async () => {
+  const source = await Bun.file(join(import.meta.dir, "..", "src", "storage-factory.ts")).text();
+  const start = source.indexOf("export function createAsyncStorageProviders");
+  const end = source.indexOf("export function storageStatus", start);
+  expect(start).toBeGreaterThanOrEqual(0);
+  expect(end).toBeGreaterThan(start);
+  const factory = source.slice(start, end);
+  expect(factory).not.toMatch(/\bPostgresStateProvider\b/);
+  expect(factory).not.toMatch(/\bMysqlStateProvider\b/);
+  expect(factory).not.toContain("spawnSync");
+  expect(factory).not.toContain("ProviderStateDatabase");
 });
 
