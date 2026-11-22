@@ -134,7 +134,7 @@ export async function prepareProjectSources(
             checkout: `intake://${project.id}/${source.id}`,
           };
           hostPath = cached.checkout;
-        }
+        } else if (strict) throw new Error("project-source-unavailable");
       } else if (strict) {
         throw new Error("project-source-unavailable");
       } else continue;

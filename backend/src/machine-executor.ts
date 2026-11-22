@@ -19,7 +19,7 @@ export interface MachineExecutorOptions {
   /** Reads the active Foreman revision for this business Machine. */
   runtimeRevision?: (businessSystemId: string, machineId: string) => RuntimeRevision | undefined;
   /** Wakes Foreman when a source-backed Machine cannot continue yet. */
-  onSourceUnavailable?: (input: { runId: string; unitRunId: string; unitId: string; businessSystemId: string; projectId: string; reason: string }) => void | Promise<void>;
+  onSourceUnavailable?: (input: { runId: string; unitRunId: string; unitId: string; businessSystemId: string; projectId: string; reason: string }) => boolean | Promise<boolean>;
   onProgress?: (runId: string, completedUnitRunId: string) => void;
 }
 
@@ -94,9 +94,9 @@ export class MachineExecutor {
       attempt: attempt.attempt,
       recovering,
     });
+    const project = unit.projectId ? store.getProject(unit.projectId) : undefined;
     try {
       if (!unit.projectId) throw new Error("machine-project-unavailable");
-      const project = store.getProject(unit.projectId);
       if (!project || project.businessSystemId !== unit.businessSystemId) throw new Error("machine-project-unavailable");
       let sourceFacts: readonly Record<string, unknown>[] = [];
       if (this.options.prepareSources) {
@@ -132,7 +132,22 @@ export class MachineExecutor {
     } catch (error) {
       if (this.stopped || this.cancelledRuns.has(runId)) return;
       const message = error instanceof Error ? error.message : String(error);
-      if ((message === "project-source-unavailable" || message === "project-repository-invalid") && unit.projectId) {
+      const repositorySourceUnavailable = unit.projectId && project
+        ? project.sources.some((source) => source.kind === "repo_url") && (message === "project-source-unavailable" || message === "project-repository-invalid")
+        : false;
+      if (repositorySourceUnavailable && this.options.onSourceUnavailable) {
+        const shouldWait = await this.options.onSourceUnavailable({
+          runId, unitRunId, unitId: unit.id, businessSystemId: unit.businessSystemId, projectId: unit.projectId!, reason: message,
+        });
+        if (!shouldWait) {
+          const failed = store.completeUnitRun(unitRun.id, "failed", [], message, attempt.ownerToken);
+          store.finishMachineAttempt(unitRun.id, attempt.attempt, failed ? "failed" : "completed", failed ? message : undefined);
+          if (failed) {
+            events.publish("machine.run.failed", { runId, unitRunId, machineId: unit.id, attempt: attempt.attempt, error: message });
+            this.options.onProgress?.(runId, failed.id);
+          }
+          return;
+        }
         const waiting = store.completeUnitRun(unitRun.id, "waiting_resources", [], "waiting-foreman-action", attempt.ownerToken);
         if (waiting) {
           events.publish("machine.run.waiting_foreman", { runId, unitRunId, machineId: unit.id, reason: message });
