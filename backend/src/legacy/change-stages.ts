@@ -293,7 +293,8 @@ export class ChangeSetStages {
           if (code !== "ESRCH") throw error;
         }
       }
-      db.query("INSERT OR REPLACE INTO changeset_stage_locks (id, pid) VALUES (?, ?)").run(id, process.pid);
+      const updated = db.query("UPDATE changeset_stage_locks SET pid=? WHERE id=?").run(process.pid, id);
+      if (!updated.changes) db.query("INSERT INTO changeset_stage_locks (id, pid) VALUES (?, ?)").run(id, process.pid);
       return true;
     }).immediate();
   }

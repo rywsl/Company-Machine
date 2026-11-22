@@ -28,11 +28,18 @@ export class RegistrySelection {
     const active = await epochs.materialize(pointers.active ?? epochs.current());
     const { db } = this.context;
     if (!pointers.candidate || !db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='changesets'").get()) return active;
-    const row = db.query<{ percent: number }>(`SELECT json_extract(document,'$.spec.rollout.canary.percent') AS percent FROM changesets
+    const row = db.query<{ document: string }>(`SELECT document FROM changesets
       WHERE "commit"=? AND base_epoch=? AND state='canary'`).get(pointers.candidate, active.epoch);
-    if (!row || !Number.isInteger(row.percent) || row.percent < 1 || row.percent > 100) return active;
+    let percent: unknown;
+    try {
+      const document = row ? JSON.parse(row.document) as { spec?: { rollout?: { canary?: { percent?: unknown } } } } : undefined;
+      percent = document?.spec?.rollout?.canary?.percent;
+    } catch {
+      percent = undefined;
+    }
+    if (!Number.isInteger(percent) || Number(percent) < 1 || Number(percent) > 100) return active;
     const lineKey = active.key("Line", line);
-    if (Object.hasOwn(active.docs, lineKey) && canaryBucket(`${lineKey}:${canonicalJson(inputs(active))}`) >= row.percent) return active;
+    if (Object.hasOwn(active.docs, lineKey) && canaryBucket(`${lineKey}:${canonicalJson(inputs(active))}`) >= Number(percent)) return active;
     const candidate = await epochs.materialize(pointers.candidate);
     return Object.hasOwn(candidate.docs, lineKey) ? candidate : active;
   }
