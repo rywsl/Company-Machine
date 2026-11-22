@@ -20,7 +20,7 @@ Repository 依赖 `AsyncStateDatabase`、同步 `StateDatabase` 和 Provider 的
 
 Repository 只创建固定 SQL 模板与参数数组。SQLite、PostgreSQL 和 MySQL 的占位符、upsert、事务和迁移差异由 Provider 处理。Provider 不可用时返回 `PROVIDER_UNAVAILABLE`。
 
-`tools/sql-compatibility-harness.ts --database sqlite|postgres|mysql|all` 运行真实数据库路径。SQLite 使用 Bun.SQL 内存数据库，PostgreSQL 和 MySQL 使用 `MAO_POSTGRES_DSN` 与 `MAO_MYSQL_DSN`。Harness 覆盖业务系统、项目、Artifact、Material、BusinessRun、幂等键、事件追加、并发序号分配、HMAC Ingress、Ingress 重放保护、Delivery Webhook 和交付回执，并输出迁移摘要、schema 统计、安全检查和业务路径计数。缺失或不可用的真实 provider 使命令失败，`skipped` 保持为零。
+`tools/sql-compatibility-harness.ts --database sqlite|postgres|mysql|all` 运行真实数据库路径。SQLite 使用 Bun.SQL 内存数据库，PostgreSQL 和 MySQL 使用 `MAO_POSTGRES_DSN` 与 `MAO_MYSQL_DSN`。Harness 在初始化后重复执行 schema 初始化，并调用 provider verify，证明重复迁移和连接校验都成功。报告中的 `database_version` 来自实际数据库版本，`migration_version` 标识已验证的活动 schema，`migration_digest` 是活动迁移源码摘要。Harness 覆盖业务系统、项目、Artifact、Material、BusinessRun、幂等键、事件追加、并发序号分配、HMAC Ingress、Ingress 重放保护、Delivery Webhook 和交付回执，并输出迁移摘要、schema 统计、安全检查和业务路径计数。缺失或不可用的真实 provider 使命令失败，`skipped` 保持为零。
 
 SQL policy 运行在 `bun run verify:bun` 中。所有 HTTP、Webhook、Foreman mailbox、Operator signal、CLI、Artifact、Material 和交付配置值都只能进入参数数组。固定 schema 内部的动态标识符也必须经过 `assertIdentifier` 或 allowlist 校验。
 
