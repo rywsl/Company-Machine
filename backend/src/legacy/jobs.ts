@@ -182,7 +182,8 @@ export class JobStore {
           if ((error as { code?: unknown }).code !== "ESRCH") throw error;
         }
       }
-      this.db.query("INSERT OR REPLACE INTO job_execution_locks (job_id,pid) VALUES (?,?)").run(id, process.pid);
+      const updated = this.db.query("UPDATE job_execution_locks SET pid=? WHERE job_id=?").run(process.pid, id);
+      if (!updated.changes) this.db.query("INSERT INTO job_execution_locks (job_id,pid) VALUES (?,?)").run(id, process.pid);
     }).immediate();
   }
 
