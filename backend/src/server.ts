@@ -798,8 +798,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     events,
     secret: storage.secret,
     blob: storage.blob,
-    createRun: (businessSystemId, trigger, metadata, refs) => {
-      const run = store.createBusinessRun(businessSystemId, trigger, metadata, refs, true);
+    createRun: (businessSystemId, trigger, metadata, refs, identity) => {
+      const run = store.createBusinessRun(businessSystemId, trigger, metadata, refs, true, identity);
       if (run?.status === "queued") dispatchOperatorRun(run.id);
       return run ? { id: run.id } : undefined;
     },
@@ -963,10 +963,17 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     const ingressRouteAction = url.pathname.match(/^\/api\/v1\/ingress\/routes\/([^/]+)$/);
     if (ingressRouteAction && request.method === "PATCH") {
       if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以修改入站路由" }, 403);
-      const route = ingress.get(decodeURIComponent(ingressRouteAction[1]));
+      const route = ingress.getRoute(decodeURIComponent(ingressRouteAction[1]));
       if (!route) return response({ error: "ingress route was not found" }, 404);
       const body = await readJson(request);
-      const updated = appIngressUpdate(ingress, route.id, body);
+      const updated = ingress.updateRoute(route.id, {
+        ...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
+        ...(typeof body.secret_ref === "string" ? { secretRef: body.secret_ref } : {}),
+        ...(typeof body.auth_header === "string" ? { authHeader: body.auth_header.toLowerCase() } : {}),
+        ...(Number.isSafeInteger(body.body_limit) ? { bodyLimit: body.body_limit } : {}),
+        ...(Number.isSafeInteger(body.rate_limit) ? { rateLimit: body.rate_limit } : {}),
+        ...(Number.isSafeInteger(body.replay_window_seconds) ? { replayWindowSeconds: body.replay_window_seconds } : {}),
+      });
       events.publish("ingress.route.updated", updated);
       return response(updated);
     }
@@ -1304,6 +1311,10 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以配置交付回调" }, 403);
       const body = await readJson(request);
       const eventTypes = Array.isArray(body.event_types) ? body.event_types.filter((item: unknown): item is string => typeof item === "string") : [];
+      if (body.project_id !== undefined) {
+        const project = typeof body.project_id === "string" ? store.getProject(body.project_id) : undefined;
+        if (!project || project.businessSystemId !== systemId) return response({ error: "project_id must belong to the business system" }, 400);
+      }
       try {
         const numeric = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? value : undefined;
         const subscription = deliveries.create({ businessSystemId: systemId, projectId: typeof body.project_id === "string" ? body.project_id : undefined, targetUrl: String(body.target_url ?? ""), eventTypes, secretRef: String(body.secret_ref ?? ""), authKind: body.auth_kind === "bearer" ? "bearer" : "hmac-sha256", enabled: body.enabled !== false, maxAttempts: numeric(body.max_attempts), backoffSeconds: numeric(body.backoff_seconds), timeoutSeconds: numeric(body.timeout_seconds) });
