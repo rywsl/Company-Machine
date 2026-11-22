@@ -15,8 +15,18 @@ export * from "./storage";
 // Foreman adapters can validate predicates without importing the Python tree.
 export * from "../mrl";
 export * from "../runtime/kiri";
+import { ProviderError } from "./provider-errors";
+import { resolveStorageProviderConfig } from "./providers";
 
 export function controlPlaneMode(env: NodeJS.ProcessEnv = process.env): "full" | "async" {
+  const storage = resolveStorageProviderConfig(env);
+  if (storage.mode === "production" && storage.state !== "sqlite" && env.MAO_ASYNC_SQL !== "1") {
+    throw new ProviderError(
+      "PROVIDER_CONFIG_INVALID",
+      "production PostgreSQL/MySQL state requires MAO_ASYNC_SQL=1",
+      { state: storage.state, required: "MAO_ASYNC_SQL=1" },
+    );
+  }
   return env.MAO_ASYNC_SQL === "1" ? "async" : "full";
 }
 
