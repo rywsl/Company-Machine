@@ -182,9 +182,10 @@ async function runLegacyBusinessPath(kind: DatabaseKind, root: string, env: Node
       // The trigger queue is provider-neutral. Remote databases skip SQLite
       // row-trigger syntax and reconcile sealed beans during process().
       const fakeSnapshot = { epoch: "epoch-compat", keys: () => [] } as any;
-      new TriggerEngine(context, fakeSnapshot, { start: () => run } as any);
+      const triggers = new TriggerEngine(context, fakeSnapshot, { start: () => run } as any);
       const legacyRunner = { context, snapshot: fakeSnapshot, jobs } as any;
       new Scheduler(context, fakeSnapshot, legacyRunner, { config: {} });
+      triggers.process({ limit: 8 });
       return 7;
     } finally {
       context.close();

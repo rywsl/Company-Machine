@@ -976,10 +976,12 @@ export class AsyncBusinessStore {
     const role = String(input.role);
     const id = typeof input.id === "string" ? input.id : `${role}:${runtime}`;
     const updatedAt = this.timestamp();
+    const existing = await this.db.query<{ secret_ref?: string }>("SELECT secret_ref FROM async_harness_profiles WHERE id=?").get(id);
+    const secretRef = typeof input.secret_ref === "string" ? input.secret_ref : existing?.secret_ref ?? null;
     const settings = { ...input };
     delete settings.runtime; delete settings.role; delete settings.base_url; delete settings.model; delete settings.mode; delete settings.execution_mode; delete settings.image; delete settings.network; delete settings.secret_ref;
     await this.db.query(upsert(this.dbDialect, "async_harness_profiles", ["id", "runtime", "role", "base_url", "model", "mode", "execution_mode", "image", "network", "secret_ref", "settings", "updated_at"], ["id"], ["runtime", "role", "base_url", "model", "mode", "execution_mode", "image", "network", "secret_ref", "settings", "updated_at"]))
-      .run(id, runtime, role, String(input.base_url ?? ""), String(input.model ?? ""), String(input.mode ?? "session"), typeof input.execution_mode === "string" ? input.execution_mode : null, typeof input.image === "string" && input.image ? input.image : null, typeof input.network === "string" ? input.network : null, typeof input.secret_ref === "string" ? input.secret_ref : null, json(settings), updatedAt);
+      .run(id, runtime, role, String(input.base_url ?? ""), String(input.model ?? ""), String(input.mode ?? "session"), typeof input.execution_mode === "string" ? input.execution_mode : null, typeof input.image === "string" && input.image ? input.image : null, typeof input.network === "string" ? input.network : null, secretRef, json(settings), updatedAt);
     return (await this.listHarnessProfiles()).find((profile) => profile.id === id) ?? { id, runtime, role, updated_at: updatedAt };
   }
 
