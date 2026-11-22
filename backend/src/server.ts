@@ -33,6 +33,8 @@ import { EpochStore } from "./legacy/registry-epochs";
 import { readGovernedRegistry } from "./legacy/registry-config";
 import { loadSnapshot, type Snapshot } from "./legacy/snapshot";
 import { RuntimeRevisionStore } from "./runtime-revisions";
+import { IngressService } from "./ingress";
+import { DeliveryWebhookManager, DELIVERY_EVENT_TYPES, type DeliveryAuthKind } from "./delivery-webhooks";
 
 function defaultHeaders(): Record<string, string> {
   return { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
@@ -256,6 +258,8 @@ export interface BackendApp {
   foreman: ForemanCoordinator;
   operator: OperatorCoordinator;
   runtimeRevisions: RuntimeRevisionStore;
+  deliveries: DeliveryWebhookManager;
+  ingress: IngressService;
   registerRepository: RegisterRepository;
   recoverQueuedWork(): void;
   fetch(request: Request): Response | Promise<Response>;
@@ -333,6 +337,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     });
   }
   const events = new EventBus(store);
+  const deliveries = new DeliveryWebhookManager(store, events, storage?.secret ?? new LocalSecretProvider(vault));
   const runtimeRevisions = new RuntimeRevisionStore(store);
   const eventStreams = new AbortController();
   let uploadWarehouse: Warehouse | undefined;
@@ -788,6 +793,17 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     for (const unitRun of store.listReadySourceMachineRuns(runId)) runInBackground(dispatchSourceMachine(runId, unitRun.id));
     for (const unitRun of store.listReadyKernelMachineRuns(runId)) runInBackground(dispatchKernelMachine(runId, unitRun.id));
   }
+  const ingress = new IngressService({
+    store,
+    events,
+    secret: storage.secret,
+    blob: storage.blob,
+    createRun: (businessSystemId, trigger, metadata, refs) => {
+      const run = store.createBusinessRun(businessSystemId, trigger, metadata, refs, true);
+      if (run?.status === "queued") dispatchOperatorRun(run.id);
+      return run ? { id: run.id } : undefined;
+    },
+  });
   const recoverQueuedWork = () => {
     if (stopped || options.dispatchWork === false) return;
     recoverStaleForemanClaims();
@@ -803,7 +819,14 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     const url = new URL(request.url);
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: { ...defaultHeaders(), "access-control-allow-methods": "GET,POST,OPTIONS", "access-control-allow-headers": "authorization,content-type,last-event-id,x-mao-csrf" } });
     const principal = authenticateRequest(request);
-    if (url.pathname.startsWith("/api/") && (!principal || !authorizedRequest(request))) return response({ code: "AUTH_REQUIRED", message: "需要本地身份或 Bearer token" }, 401);
+    const publicIngress = request.method === "POST" && (url.pathname.startsWith("/api/v1/in/") || url.pathname.startsWith("/api/async/in/"));
+    if (url.pathname.startsWith("/api/") && !publicIngress && (!principal || !authorizedRequest(request))) return response({ code: "AUTH_REQUIRED", message: "需要本地身份或 Bearer token" }, 401);
+    if (publicIngress) {
+      const prefix = url.pathname.startsWith("/api/async/in/") ? "/api/async/in/" : "/api/v1/in/";
+      const routeName = decodeURIComponent(url.pathname.slice(prefix.length));
+      if (!routeName || routeName.includes("/")) return response({ code: "INGRESS_ROUTE_NOT_FOUND" }, 404);
+      return (await ingress.handle(request, routeName)).response;
+    }
     if (principal?.scoped) {
       const decodeSegment = (value: string): string | undefined => {
         try { return decodeURIComponent(value); } catch { return undefined; }
@@ -913,6 +936,41 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const projects = store.listProjects(system.id);
       const artifacts = store.listBusinessSystemArtifacts(system.id);
       return response({ ...publicBusinessSystem(system), projects: projects.map(publicProject), artifacts: artifacts.map(publicArtifact), materials: artifacts.filter((item) => item.recordType === "material").map(publicArtifact) });
+    }
+    const ingressSystemMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/ingress$/);
+    if (ingressSystemMatch && request.method === "GET") {
+      if (principal?.scoped && !canAccessBusinessSystem(principal, store, ingressSystemMatch[1])) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
+      if (!store.getBusinessSystem(ingressSystemMatch[1])) return response({ error: "business system was not found" }, 404);
+      return response(ingress.listRoutes(ingressSystemMatch[1]));
+    }
+    if (ingressSystemMatch && request.method === "POST") {
+      if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以配置入站路由" }, 403);
+      const body = await readJson(request);
+      const project = typeof body.project_id === "string" ? store.getProject(body.project_id) : undefined;
+      if (!project || project.businessSystemId !== ingressSystemMatch[1]) return response({ error: "project_id must belong to the business system" }, 400);
+      if (typeof body.route !== "string" || typeof body.secret_ref !== "string") return response({ error: "route and secret_ref are required" }, 400);
+      try {
+        const route = ingress.createRoute({ businessSystemId: ingressSystemMatch[1], projectId: project.id, route: body.route, sourceKind: typeof body.source_kind === "string" ? body.source_kind : "external.material", targetLine: typeof body.target_line === "string" ? body.target_line : undefined, authKind: body.auth_kind === "hmac-sha256" ? "hmac-sha256" : "bearer", secretRef: body.secret_ref, authHeader: typeof body.auth_header === "string" ? body.auth_header.toLowerCase() : undefined, bodyLimit: Number.isSafeInteger(body.body_limit) ? body.body_limit : 5 * 1024 * 1024, rateLimit: Number.isSafeInteger(body.rate_limit) ? body.rate_limit : 60, replayWindowSeconds: Number.isSafeInteger(body.replay_window_seconds) ? body.replay_window_seconds : 300, enabled: body.enabled !== false });
+        events.publish("ingress.route.created", route);
+        return response(route, 201);
+      } catch (error) { return response({ error: error instanceof Error ? error.message : "ingress route is invalid" }, 400); }
+    }
+    const ingressRequestMatch = url.pathname.match(/^\/api\/v1\/ingress\/([^/]+)$/);
+    if (ingressRequestMatch && request.method === "GET") {
+      const item = ingress.get(decodeURIComponent(ingressRequestMatch[1]));
+      if (!item) return response({ error: "ingress request was not found" }, 404);
+      if (principal?.scoped && !canAccessBusinessSystem(principal, item.businessSystemId)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
+      return response(item);
+    }
+    const ingressRequestAction = url.pathname.match(/^\/api\/v1\/ingress\/([^/]+)\/(retry|cancel)$/);
+    if (ingressRequestAction && request.method === "POST") {
+      const item = ingress.get(decodeURIComponent(ingressRequestAction[1]));
+      if (!item) return response({ error: "ingress request was not found" }, 404);
+      if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以控制入站请求" }, 403);
+      const updated = ingressRequestAction[2] === "retry" ? ingress.retry(item.id) : ingress.cancel(item.id);
+      if (updated?.runId && ingressRequestAction[2] === "retry") dispatchOperatorRun(updated.runId);
+      events.publish(`ingress.${ingressRequestAction[2]}`, { request_id: item.id, status: updated?.status });
+      return response(updated);
     }
     const graphMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/graph$/);
     if (graphMatch && request.method === "GET") {
@@ -1214,6 +1272,47 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       events.publish(cancelRunMatch[2] === "cancel" ? "business-run.cancelled" : "business-run.retried", { ...run, units: store.listUnitRuns(run.id) });
       if (cancelRunMatch[2] === "retry") dispatchOperatorRun(run.id);
       return response({ ...publicBusinessRun(run), units: store.listUnitRuns(run.id).map(publicUnitRun) }, 200);
+    }
+    const deliveryWebhookCollection = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/delivery-webhooks$/);
+    if (deliveryWebhookCollection && request.method === "GET") {
+      const systemId = decodeSegment(deliveryWebhookCollection[1]);
+      if (!systemId || !store.getBusinessSystem(systemId)) return response({ error: "business system was not found" }, 404);
+      if (principal?.scoped && !canAccessBusinessSystem(principal, store, systemId)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
+      return response(deliveries.list(systemId));
+    }
+    if (deliveryWebhookCollection && request.method === "POST") {
+      const systemId = decodeSegment(deliveryWebhookCollection[1]);
+      if (!systemId || !store.getBusinessSystem(systemId)) return response({ error: "business system was not found" }, 404);
+      if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以配置交付回调" }, 403);
+      const body = await readJson(request);
+      const eventTypes = Array.isArray(body.event_types) ? body.event_types.filter((item: unknown): item is string => typeof item === "string") : [];
+      try {
+        const subscription = deliveries.create({ businessSystemId: systemId, projectId: typeof body.project_id === "string" ? body.project_id : undefined, targetUrl: String(body.target_url ?? ""), eventTypes, secretRef: String(body.secret_ref ?? ""), authKind: body.auth_kind === "bearer" ? "bearer" : "hmac-sha256", enabled: body.enabled !== false, maxAttempts: Number(body.max_attempts), backoffSeconds: Number(body.backoff_seconds), timeoutSeconds: Number(body.timeout_seconds) });
+        events.publish("delivery-webhook.created", { id: subscription.id, businessSystemId: systemId, projectId: subscription.projectId, eventTypes: subscription.eventTypes });
+        return response(subscription, 201);
+      } catch (error) { return response({ code: "DELIVERY_WEBHOOK_INVALID", message: error instanceof Error ? error.message : "invalid delivery webhook" }, 400); }
+    }
+    const deliveryWebhookMatch = url.pathname.match(/^\/api\/v1\/delivery-webhooks\/([^/]+)$/);
+    if (deliveryWebhookMatch && (request.method === "PATCH" || request.method === "DELETE")) {
+      const id = decodeSegment(deliveryWebhookMatch[1]); const existing = deliveries.get(id);
+      if (!existing) return response({ error: "delivery webhook was not found" }, 404);
+      if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以修改交付回调" }, 403);
+      if (request.method === "DELETE") { deliveries.delete(id); events.publish("delivery-webhook.deleted", { id, businessSystemId: existing.businessSystemId }); return response({ deleted: true, id }); }
+      try {
+        const body = await readJson(request); const updated = deliveries.update(id, { targetUrl: typeof body.target_url === "string" ? body.target_url : undefined, eventTypes: Array.isArray(body.event_types) ? body.event_types.filter((item: unknown): item is string => typeof item === "string") : undefined, secretRef: typeof body.secret_ref === "string" ? body.secret_ref : undefined, authKind: body.auth_kind === "bearer" || body.auth_kind === "hmac-sha256" ? body.auth_kind as DeliveryAuthKind : undefined, enabled: typeof body.enabled === "boolean" ? body.enabled : undefined, maxAttempts: typeof body.max_attempts === "number" ? body.max_attempts : undefined, backoffSeconds: typeof body.backoff_seconds === "number" ? body.backoff_seconds : undefined, timeoutSeconds: typeof body.timeout_seconds === "number" ? body.timeout_seconds : undefined });
+        return response(updated);
+      } catch (error) { return response({ code: "DELIVERY_WEBHOOK_INVALID", message: error instanceof Error ? error.message : "invalid delivery webhook" }, 400); }
+    }
+    const deliveryMatch = url.pathname.match(/^\/api\/v1\/deliveries\/([^/]+)(?:\/(retry|cancel))?$/);
+    if (deliveryMatch) {
+      const id = decodeSegment(deliveryMatch[1]); const record = deliveries.getDelivery(id);
+      if (!record) return response({ error: "delivery was not found" }, 404);
+      const subscription = deliveries.get(record.subscriptionId);
+      if (!subscription) return response({ error: "delivery subscription was not found" }, 404);
+      if (principal?.scoped && !canAccessBusinessSystem(principal, store, subscription.businessSystemId)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
+      if (request.method === "GET" && !deliveryMatch[2]) return response(record);
+      if (request.method === "POST" && deliveryMatch[2] === "retry") return response(await deliveries.retry(id), 202);
+      if (request.method === "POST" && deliveryMatch[2] === "cancel") return response(deliveries.cancel(id));
     }
     if (url.pathname === "/api/v1/projects" && request.method === "GET") return response(store.listProjects().map(publicProject));
     if (url.pathname === "/api/v1/projects/intake" && request.method === "POST") {
@@ -1769,6 +1868,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     foreman.stop();
     operator.stop();
     machineExecutor.stop();
+    deliveries.close();
     for (const resume of legacyResumers.values()) resume();
     legacyResumers.clear();
   };
@@ -1787,7 +1887,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     storage.state.close();
     store.close();
   };
-  return { store, events, vault, storage, foreman, operator, runtimeRevisions, registerRepository, fetch, recoverQueuedWork, stop, shutdown };
+  return { store, events, vault, storage, foreman, operator, runtimeRevisions, deliveries, ingress, registerRepository, fetch, recoverQueuedWork, stop, shutdown };
 }
 
 function staticResponse(pathname: string): Response {
