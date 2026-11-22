@@ -27,6 +27,22 @@ async function inTemporaryDirectory(run: (root: string) => Promise<void>): Promi
   }
 }
 
+test("file backup refuses a remote state provider", async () => {
+  const previousMode = process.env.MAO_STORAGE_MODE;
+  const previousState = process.env.MAO_STATE_PROVIDER;
+  process.env.MAO_STORAGE_MODE = "production";
+  process.env.MAO_STATE_PROVIDER = "postgres";
+  try {
+    await expect(createBackup({ root: "tmp/remote-backup-source" }, "tmp/remote-backup-target"))
+      .rejects.toMatchObject({ code: "BACKUP_UNSUPPORTED" });
+  } finally {
+    if (previousMode === undefined) delete process.env.MAO_STORAGE_MODE;
+    else process.env.MAO_STORAGE_MODE = previousMode;
+    if (previousState === undefined) delete process.env.MAO_STATE_PROVIDER;
+    else process.env.MAO_STATE_PROVIDER = previousState;
+  }
+});
+
 function makeFixtureRemovable(path: string): void {
   const info = lstatSync(path);
   if (info.isDirectory()) {
