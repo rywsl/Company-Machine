@@ -32,6 +32,8 @@ Legacy GovernanceSafeMode 与 rollout metrics 的事件 JSON 在 TypeScript Repo
 
 Legacy `JobCache` 的 JSON 输入输出校验在 Repository 适配器中完成，缓存查询不再依赖 `json_each`，序号不再依赖 `AUTOINCREMENT`。缓存失效、绑定和事件仍通过固定 SQL 与参数执行。
 
+Legacy `Context`、`JobStore`、`RunStore`、`Snapshot` 和 Schema introspection 接受统一的 `StateDatabase`。默认创建本地 Bun SQLite 数据库，生产适配器可以注入同步 StateProvider 的数据库边界，Schema 表和列查询按 provider dialect 选择 SQLite、PostgreSQL 或 MySQL 的元数据查询。备份和本地路径恢复仍属于 SQLite 文件适配器，不能被当作远程数据库兼容性证明。
+
 `--all` 按 SQLite、PostgreSQL、MySQL 顺序执行并分别关闭连接池，避免兼容性结果依赖跨 provider 的连接池并发。CLI 入口使用显式事件循环保持并在报告写出后退出，确保 Bun.SQL MySQL 连接池在 Windows 和 Linux 上都能完成异步查询。MySQL 的 `trigger` 保留字只由 Provider 在忽略字符串、注释和已有引用后转义，业务 Repository 继续使用统一字段名。MySQL schema 的索引和默认值转换只存在于异步迁移边界，重复初始化视为成功。
 
 ## 6. 错误

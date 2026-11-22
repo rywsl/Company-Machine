@@ -1,20 +1,20 @@
-import type { Database } from "bun:sqlite";
 import { mkdirSync, readFileSync, writeFileSync, renameSync, unlinkSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { ManagedDatabase } from "../sqlite";
+import type { StateDatabase } from "../state-database";
 import { randomUuid, RandomIds, SystemClock, type Clock, type IdSource } from "./foundation";
 import { Warehouse } from "./warehouse";
 import type { BlobProvider } from "../providers";
 
-export interface ContextOptions { provider?: unknown; blob?: BlobProvider; clock?: Clock; ids?: IdSource; }
+export interface ContextOptions { provider?: unknown; database?: StateDatabase; blob?: BlobProvider; clock?: Clock; ids?: IdSource; }
 export class Context {
   readonly root: string;
-  readonly db: Database;
+  readonly db: StateDatabase;
   readonly clock: Clock;
   readonly ids: IdSource;
   readonly warehouse: Warehouse;
   readonly provider: unknown;
-  private constructor(root: string, db: Database, options: ContextOptions) {
+  private constructor(root: string, db: StateDatabase, options: ContextOptions, private readonly ownsDatabase: boolean) {
     this.root = root;
     this.db = db;
     this.clock = options.clock ?? new SystemClock();
@@ -26,12 +26,15 @@ export class Context {
     const absolute = resolve(root);
     for (const directory of [absolute, join(absolute, "cas"), join(absolute, "jobs"), join(absolute, "tmp"), join(absolute, "tools", "factory", "bin")]) mkdirSync(directory, { recursive: true });
     const dbPath = join(absolute, "factory.db");
+    if (options.database) {
+      return new Context(absolute, options.database, { provider: options.provider, database: options.database, blob: options.blob, clock: options.clock ?? new SystemClock(), ids: options.ids ?? new RandomIds() }, false);
+    }
     const db = new ManagedDatabase(dbPath, { create: true });
     db.exec("PRAGMA busy_timeout = 5000");
     db.exec("PRAGMA journal_mode = WAL");
-    return new Context(absolute, db, { provider: options.provider, blob: options.blob, clock: options.clock ?? new SystemClock(), ids: options.ids ?? new RandomIds() });
+    return new Context(absolute, db, { provider: options.provider, blob: options.blob, clock: options.clock ?? new SystemClock(), ids: options.ids ?? new RandomIds() }, true);
   }
-  close(): void { this.db.close(); }
+  close(): void { if (this.ownsDatabase) this.db.close(); }
 }
 let clientBundle: Promise<string> | undefined;
 

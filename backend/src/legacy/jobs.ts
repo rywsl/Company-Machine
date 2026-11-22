@@ -1,4 +1,4 @@
-import { Database } from "bun:sqlite";
+import type { StateDatabase } from "../state-database";
 import { canonicalJson, type Clock, type IdSource, utcIso } from "./foundation";
 import { FactoryError } from "./errors";
 import { assertIdentifier } from "../sql";
@@ -70,7 +70,7 @@ export function dumpJob(job: Job): Record<string, unknown> {
 }
 
 export class JobStore {
-  constructor(readonly db: Database, readonly clock: Clock, readonly ids: IdSource) {
+  constructor(readonly db: StateDatabase, readonly clock: Clock, readonly ids: IdSource) {
     db.exec(`
       CREATE TABLE IF NOT EXISTS jobs (
         id TEXT PRIMARY KEY, station TEXT NOT NULL, epoch TEXT NOT NULL, state TEXT NOT NULL,

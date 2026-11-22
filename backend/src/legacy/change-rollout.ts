@@ -4,6 +4,7 @@ import { JobStore } from "./jobs";
 import { RunStore } from "./runs";
 import { canonicalJson, digestBytes, utcIso } from "./foundation";
 import { buildInClause } from "../sql";
+import { hasTable } from "./schema";
 
 interface SafeModeStatus {
   on: boolean;
@@ -42,8 +43,7 @@ export class GovernanceSafeMode {
       const since = utcIso(new Date(now.getTime() - limits.safe_mode_window_s * 1000));
       const rollbacks = db.query<{ data: string }>("SELECT data FROM events WHERE kind='changeset.state' AND at>=? AND at<=?").all(since, at)
         .filter(({ data }) => { try { return JSON.parse(data)?.code === "SLO_ROLLBACK"; } catch { return false; } }).length;
-      const auditTable = db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='audit_findings'").get();
-      const audit = auditTable && db.query("SELECT 1 FROM audit_findings WHERE state='wake' LIMIT 1").get();
+      const audit = hasTable(db, "audit_findings") && db.query("SELECT 1 FROM audit_findings WHERE state='wake' LIMIT 1").get();
       const reason = rollbacks >= limits.safe_mode_rollbacks ? "slo-rollbacks" : audit ? "audit-wake" : null;
       if (!current.on && !reason) return current;
       const next = { ...current, on: reason !== null };

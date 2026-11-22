@@ -5,6 +5,7 @@ import { FactoryError } from "./errors";
 import { canonicalJson, utcIso } from "./foundation";
 import { readGovernedRegistry } from "./registry-config";
 import { loadSnapshot, Snapshot } from "./snapshot";
+import { hasTable } from "./schema";
 
 const pointerNames = ["active", "candidate", "previous"] as const;
 type Pointer = typeof pointerNames[number];
@@ -361,11 +362,10 @@ export class EpochStore {
   private isRetained(commit: string): boolean {
     if (Object.values(this.pointers()).includes(commit)) return true;
     const { db } = this.context;
-    const existing = new Set(db.query<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('runs','jobs','changesets')").all().map(({ name }) => name));
     return Boolean(
-      existing.has("runs") && db.query("SELECT 1 FROM runs WHERE epoch = ? AND state NOT IN ('SUCCEEDED','FAILED','CANCELLED') LIMIT 1").get(commit) ||
-      existing.has("jobs") && db.query("SELECT 1 FROM jobs WHERE epoch = ? AND state NOT IN ('SEALED','DEAD') LIMIT 1").get(commit) ||
-      existing.has("changesets") && db.query(`SELECT 1 FROM changesets WHERE (base_epoch = ? OR "commit" = ?) AND state NOT IN ('rejected','rolled-back','withdrawn') LIMIT 1`).get(commit, commit),
+      hasTable(db, "runs") && db.query("SELECT 1 FROM runs WHERE epoch = ? AND state NOT IN ('SUCCEEDED','FAILED','CANCELLED') LIMIT 1").get(commit) ||
+      hasTable(db, "jobs") && db.query("SELECT 1 FROM jobs WHERE epoch = ? AND state NOT IN ('SEALED','DEAD') LIMIT 1").get(commit) ||
+      hasTable(db, "changesets") && db.query(`SELECT 1 FROM changesets WHERE (base_epoch = ? OR "commit" = ?) AND state NOT IN ('rejected','rolled-back','withdrawn') LIMIT 1`).get(commit, commit),
     );
   }
 

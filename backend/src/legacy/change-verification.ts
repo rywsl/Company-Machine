@@ -7,6 +7,7 @@ import type { ContractRunner } from "./contract";
 import { FactoryError } from "./errors";
 import { canonicalJson } from "./foundation";
 import type { Snapshot } from "./snapshot";
+import { hasTable } from "./schema";
 
 type Change = ReturnType<typeof diffChangeFacts>["changes"][number];
 export type VerificationContracts = Pick<ContractRunner, "runDiff" | "runEquivalence" | "runGolden" | "runValidator">;
@@ -63,7 +64,7 @@ export function goldenKeys(snapshot: Snapshot, stations: readonly string[]): str
 }
 
 function nonterminalRuns(context: Context) {
-  if (!context.db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'runs'").get()) return [];
+  if (!hasTable(context.db, "runs")) return [];
   return context.db.query<{ id: string; epoch: string; plan: string }>("SELECT id, epoch, plan FROM runs WHERE state NOT IN ('SUCCEEDED','FAILED','CANCELLED') ORDER BY id").all();
 }
 
