@@ -32,10 +32,16 @@ export class ChangeSetStages {
   async tick(): Promise<ChangeSet[]> {
     this.safeMode.evaluate();
     await this.store.epochs.syncRefs();
-    const rows = this.store.context.db.query<{ id: string }>(`SELECT id FROM changesets
-      WHERE state IN ('draft','verifying','verified','shadow','canary') OR
-        (state='active' AND NOT (json_extract(report,'$.stage') IS 'observe' AND json_extract(report,'$.ok') IS 1))
-      ORDER BY id`).all();
+    const rows = this.store.context.db.query<{ id: string; state: string; report: string }>(
+      "SELECT id,state,report FROM changesets ORDER BY id",
+    ).all().filter((row) => {
+      if (["draft", "verifying", "verified", "shadow", "canary"].includes(row.state)) return true;
+      if (row.state !== "active") return false;
+      try {
+        const report = JSON.parse(row.report) as Record<string, unknown>;
+        return !(report.stage === "observe" && report.ok === 1);
+      } catch { return true; }
+    });
     const changed: ChangeSet[] = [];
     for (const { id } of rows) {
       const advanced = await this.advanceOne(id, true);
@@ -124,9 +130,16 @@ export class ChangeSetStages {
       if (change.reviews_required > 0 && this.store.approvals(change.id, candidate).length < change.reviews_required) {
         return { change: this.wait(change, "reviews"), run: false };
       }
-      const count = context.db.query<{ count: number }>(`SELECT count(*) AS count FROM changesets
-        WHERE id <> ? AND (state IN ('shadow','canary') OR
-          (state='active' AND NOT (json_extract(report,'$.stage') IS 'observe' AND json_extract(report,'$.ok') IS 1)))`).get(change.id)?.count ?? 0;
+      const count = context.db.query<{ id: string; state: string; report: string }>(
+        "SELECT id,state,report FROM changesets WHERE id <> ?",
+      ).all(change.id).filter((row) => {
+        if (row.state === "shadow" || row.state === "canary") return true;
+        if (row.state !== "active") return false;
+        try {
+          const report = JSON.parse(row.report) as Record<string, unknown>;
+          return !(report.stage === "observe" && report.ok === 1);
+        } catch { return true; }
+      }).length;
       const pointer = epochs.pointers().candidate;
       if (count >= governanceLimits().concurrent_rollouts || (pointer && pointer !== change.commit)) return { change: this.wait(change, "queued"), run: false };
       if (!epochs.updateRolloutPointers(change.base_epoch, change.commit, "stage")) return { change: this.rejectStale(change), run: false };
