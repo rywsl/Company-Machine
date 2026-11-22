@@ -1,4 +1,4 @@
-import { createHash, createHmac } from "node:crypto";
+import { createHash, createHmac, randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -11,7 +11,7 @@ import { ProviderError } from "../backend/src/provider-errors";
 import { AsyncProviderStateDatabase } from "../backend/src/state-database";
 import { stateProviderFor } from "../backend/src/storage-sql";
 import { Context } from "../backend/src/legacy/context";
-import { CounterIds, FakeClock } from "../backend/src/legacy/foundation";
+import { FakeClock, RandomIds } from "../backend/src/legacy/foundation";
 import { JobStore } from "../backend/src/legacy/jobs";
 import { RunStore } from "../backend/src/legacy/runs";
 import { RunPlan } from "../backend/src/legacy/runplan";
@@ -143,7 +143,9 @@ async function runLegacyBusinessPath(kind: DatabaseKind, root: string, env: Node
     if (!status.available) throw new ProviderError("PROVIDER_UNAVAILABLE", status.reason ?? `${kind} provider unavailable`);
     if (!provider.database) throw new ProviderError("PROVIDER_UNAVAILABLE", `${kind} provider has no synchronous database adapter`);
     const legacyRoot = join(root, "legacy-work");
-    const ids = new CounterIds();
+    // Remote compatibility databases can be reused across harness invocations.
+    // Random IDs keep this smoke path repeatable without deleting user data.
+    const ids = new RandomIds();
     const clock = new FakeClock();
     const context = Context.open(legacyRoot, {
       database: provider.database,
@@ -160,7 +162,7 @@ async function runLegacyBusinessPath(kind: DatabaseKind, root: string, env: Node
         nodes: [{ id: "node", kind: "station", step: "step", station: "Station:compat@1.0", role: "worker", params: {}, templated: [], inputs: [], deps: [], budgetUsd: 0, implicit: false, resolution: null }],
       });
       const runs = new RunStore(context.db, clock, ids);
-      const job = jobs.create({ station: "Station:compat@1.0", epoch: "epoch-compat", inputs: {}, params: {}, idempotencyKey: "legacy-idem" });
+      const job = jobs.create({ station: "Station:compat@1.0", epoch: "epoch-compat", inputs: {}, params: {}, idempotencyKey: `legacy-idem-${randomUUID()}` });
       jobs.transition(job.id, "PROVISIONING");
       jobs.transition(job.id, "RUNNING");
       const run = runs.create(plan, { inputs: { source: "bean-compat" }, trigger: { on: "manual", by: "harness" } });
@@ -174,7 +176,7 @@ async function runLegacyBusinessPath(kind: DatabaseKind, root: string, env: Node
       context.warehouse.recordLineage(job.id, { source: [bean.id] }, {});
 
       const receipts = new ReceiptStore(context);
-      const claimed = receipts.claim({ station: "Station:compat@1.0", key: "legacy-receipt-1", jobId: job.id, inputs: { source: [bean.id] }, verifyMethod: "harness" });
+      const claimed = receipts.claim({ station: "Station:compat@1.0", key: `legacy-receipt-${job.id}`, jobId: job.id, inputs: { source: [bean.id] }, verifyMethod: "harness" });
       receipts.publish(claimed.receipt.id, { target: "compatibility", locator: { id: "legacy-1" }, items: [{ bean: bean.id, locator: "memory://legacy-1" }] });
       receipts.settle(claimed.receipt.id, { ok: true, detail: "verified" });
       if (receipts.forJob(job.id)?.status !== "verified") throw new Error("legacy receipt path failed");
