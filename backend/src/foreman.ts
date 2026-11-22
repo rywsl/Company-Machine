@@ -8,7 +8,7 @@ import type { PrepareProjectSources, PreparedProjectSources } from "./project-so
 import { foremanMailboxContract, openForemanMailbox } from "./foreman-mailbox";
 import type { RegisterRepository } from "./project-registration";
 import { AcpTransport, defaultAcpSpawn, type AcpSpawn } from "./acp";
-import { OfficialCliTransport, requireDeclaredTransport, harnessControlPlaneRoot, harnessEndpointEnv, resolveOfficialHarness, type HarnessSessionRequest, type OfficialSpawn } from "./harness";
+import { OfficialCliTransport, harnessControlPlaneRoot, harnessEndpointEnv, resolveOfficialHarness, type HarnessSessionRequest, type OfficialSpawn } from "./harness";
 import { HarnessTurn } from "./harness-turn";
 import { ForemanReplyRedactor, foremanCredentialAsync, redactForemanText } from "./foreman-credentials";
 import { writePlatformContract } from "./platform-contract";
@@ -165,7 +165,12 @@ export class ForemanCoordinator {
       this.options.acpSpawn || process.env.MAO_ACP_AVAILABLE === "1" || profile.image
         || (definition.transportPreference === "acp" && Bun.which(definition.executable)),
     );
-    if (definition.transportPreference === "acp" && !acpAvailable) {
+    // Kimi Code exposes both the official ACP transport and its documented
+    // stream-json CLI. If ACP is unavailable, retain the official CLI path as
+    // a compatibility fallback instead of failing the whole Foreman turn.
+    const kimiCliFallback = definition.id === "kimi-code"
+      && Boolean(this.options.spawn || profile.image || Bun.which(definition.executable));
+    if (definition.transportPreference === "acp" && !acpAvailable && !kimiCliFallback) {
       const claimed = this.options.store.claimForemanMessage(id);
       if (claimed) {
         const event = this.options.store.failForemanMessage(id, {
@@ -196,7 +201,7 @@ export class ForemanCoordinator {
     const owner: ActiveForemanTurn = { turn };
     this.turns.set(id, owner);
     const credential = await foremanCredentialAsync(profile, this.options.readSecret);
-    const useAcp = requireDeclaredTransport(definition, acpAvailable) === "acp";
+    const useAcp = definition.transportPreference === "acp" && acpAvailable;
     let mailbox: ReturnType<typeof openForemanMailbox> | undefined;
     let sourceMounts: PreparedProjectSources | undefined;
     let finishing = false;
@@ -312,8 +317,9 @@ export class ForemanCoordinator {
       });
       const safeSessionId = (value?: string) => value && (!credential || !value.includes(credential.value))
         && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,191}$/.test(value) ? value : undefined;
-      const executeAttempt = async (attemptResumeId?: string) => {
-        const transport = useAcp
+      const executeAttempt = async (attemptResumeId?: string, cliFallback = false) => {
+        const attemptUsesAcp = useAcp && !cliFallback;
+        const transport = attemptUsesAcp
           ? new AcpTransport(definition, turn.ownProcess(this.options.acpSpawn ?? defaultAcpSpawn))
           : new OfficialCliTransport(definition, turn.ownCliProcess(this.options.spawn), this.options.store.clock);
         let session: Awaited<ReturnType<typeof turn.start>>;
@@ -322,7 +328,7 @@ export class ForemanCoordinator {
         } catch (error) {
           return { reply: "", failure: error instanceof Error ? redactForemanText(error.message, credential?.value) : "official-harness-failed", officialId: undefined, sideEffect: false };
         }
-        let attemptOfficialId = useAcp ? safeSessionId(session.id) : safeSessionId(attemptResumeId);
+        let attemptOfficialId = attemptUsesAcp ? safeSessionId(session.id) : safeSessionId(attemptResumeId);
         let reply = "";
         let failure: string | undefined;
         let receivedDelta = false;
@@ -338,7 +344,7 @@ export class ForemanCoordinator {
           this.options.store.touchForemanMessage(id);
           const eventSession = safeSessionId(event.sessionId);
           if (eventSession) attemptOfficialId = eventSession;
-          const idForEvent = eventSession ?? (useAcp ? safeSessionId(session.id) : undefined) ?? sessionId;
+          const idForEvent = eventSession ?? (attemptUsesAcp ? safeSessionId(session.id) : undefined) ?? sessionId;
           const isReply = event.type === "text.delta" || (event.type === "session.finished" && !receivedDelta);
           const text = event.text === undefined ? undefined : isReply ? redactor.write(event.text) : redactForemanText(event.text, credential?.value);
           if (event.type === "text.delta" && event.text) receivedDelta = true;
@@ -380,6 +386,16 @@ export class ForemanCoordinator {
         owner.turn = turn;
         owner.resume = undefined;
         result = await executeAttempt();
+      }
+      // Kimi's ACP may be installed but fail during startup due to a provider
+      // or version mismatch. Retry once through Kimi's documented official
+      // stream-json CLI before reporting the turn failed.
+      if (result.failure && definition.id === "kimi-code" && !result.sideEffect && !result.reply.trim()) {
+        await turn.close();
+        turn = new HarnessTurn(profile.sessionTimeoutSeconds);
+        owner.turn = turn;
+        owner.resume = undefined;
+        result = await executeAttempt(undefined, true);
       }
       if (stopped()) return;
       officialId = result.officialId;
