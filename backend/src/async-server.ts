@@ -37,6 +37,7 @@ export type AsyncBusinessAppOptions = AsyncStorageFactoryOptions & {
   spawn?: OfficialSpawn;
   acpSpawn?: AcpSpawn;
   ensureRuntime?: () => Promise<void>;
+  readSecret?: (ref: string) => Promise<string | undefined>;
 };
 
 export interface AsyncServer {
@@ -50,7 +51,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   const storePromise = openAsyncBusinessStore(storage);
   const deliveryPromise = storePromise.then((store) => new AsyncDeliveryWebhookManager(store, storage.secret));
   const dispatchersPromise = storePromise.then((store) => options.dispatchers ?? createAsyncDispatchers({
-    store, cwd: options.cwd, spawn: options.spawn, acpSpawn: options.acpSpawn, ensureRuntime: options.ensureRuntime,
+    store, cwd: options.cwd, spawn: options.spawn, acpSpawn: options.acpSpawn,
+    ensureRuntime: options.ensureRuntime, readSecret: options.readSecret,
   }));
 
   const fetch = async (request: Request): Promise<Response> => {
