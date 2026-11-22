@@ -1,5 +1,7 @@
 # 参考 OperatorRuntime：Kimi Code 官方 ACP stdio 模式。
-# Kimi Code 的官方入口是 `kimi --model MODEL acp`，模型由启动参数选择。
+# Kimi Code 的首选入口是 `kimi --model MODEL acp`，模型由启动参数选择。
+# ACP 启动失败时，控制面只允许切换到同一官方程序的
+# `kimi --model MODEL --output-format stream-json --prompt PROMPT` 入口。
 apiVersion: mao/v1
 kind: OperatorRuntime
 metadata: {name: kimi-code, version: 1}
