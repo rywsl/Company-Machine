@@ -3,6 +3,7 @@ import { FactoryError } from "./errors";
 import { canonicalJson, parseDuration, utcIso } from "./foundation";
 import type { Run, RunStore } from "./runs";
 import type { Snapshot } from "./snapshot";
+import { assertAllowedColumn, assertAllowedTable } from "../sql";
 
 type JsonObject = Record<string, unknown>;
 type Trigger = { on: "manual" | "cron" | "bean"; type?: string; label?: string; schedule?: string };
@@ -184,14 +185,16 @@ export class TriggerEngine {
 
   private enqueueEvents(table: "events" | "job_events", name: string, column: "seq" | "rowid"): void {
     const { db } = this.context;
+    const safeTable = assertAllowedTable(table, ["events", "job_events"] as const);
+    const safeColumn = assertAllowedColumn(column, ["seq", "rowid"] as const);
     const last = db.query<{ seq: number }>("SELECT seq FROM cursors WHERE name = ?").get(name)?.seq ?? 0;
-    const latest = db.query<{ seq: number | null }>("SELECT MAX(" + column + ") AS seq FROM " + table + " WHERE kind = 'bean.sealed'").get()?.seq;
+    const latest = db.query<{ seq: number | null }>(`SELECT MAX(${safeColumn}) AS seq FROM ${safeTable} WHERE kind = 'bean.sealed'`).get()?.seq;
     if (latest === null || latest === undefined || latest <= last) return;
     db.query(`
       INSERT INTO trigger_pending (bean_id)
       SELECT data.bean FROM (
         SELECT CASE WHEN json_valid(data) THEN json_extract(data, '$.bean') END AS bean
-        FROM ` + table + ` WHERE kind = 'bean.sealed' AND ` + column + ` > ? ORDER BY ` + column + `
+        FROM ${safeTable} WHERE kind = 'bean.sealed' AND ${safeColumn} > ? ORDER BY ${safeColumn}
       ) AS data WHERE typeof(data.bean) = 'text' ON CONFLICT (bean_id) DO NOTHING
     `).run(last);
     db.query("INSERT INTO cursors (name, seq) VALUES (?, ?) ON CONFLICT (name) DO UPDATE SET seq = excluded.seq").run(name, latest);

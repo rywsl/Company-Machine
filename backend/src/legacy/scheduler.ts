@@ -484,16 +484,15 @@ export class Scheduler {
   private deadRows(id?: string): DeadLetter[] {
     type Row = { job_id: string; station: string; error_code: string | null; error: string | null; at: string };
     const { db } = this.context;
-    const query = db.query<Row>(`
+    const rows = db.query<Row>(`
       SELECT * FROM (
         SELECT job_id, station, error_code, error, at FROM dead_letters
         UNION ALL
         SELECT jobs.id, jobs.station, NULL, jobs.error, jobs.updated_at
         FROM jobs LEFT JOIN dead_letters ON dead_letters.job_id = jobs.id
         WHERE jobs.state = 'DEAD' AND dead_letters.job_id IS NULL
-      ) ${id === undefined ? "" : "WHERE job_id = ?"} ORDER BY job_id
-    `);
-    const rows = id === undefined ? query.all() : query.all(id);
+      ) WHERE (? IS NULL OR job_id = ?) ORDER BY job_id
+    `).all(id ?? null, id ?? null);
     return rows.map((row) => {
       const payload: unknown = row.error === null ? {} : JSON.parse(row.error);
       const error = object(payload) ? (row.error_code === null ? redact(payload) as JsonObject : payload) : {};

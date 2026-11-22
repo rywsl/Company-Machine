@@ -283,14 +283,15 @@ export class Approvals {
   }
 
   list(filter: ApprovalFilter = {}): Approval[] {
-    const conditions: string[] = [];
-    const params: Array<string | number> = [];
-    if (filter.jobId !== undefined) { conditions.push("job_id = ?"); params.push(filter.jobId); }
-    if (filter.attempt !== undefined) { conditions.push("attempt = ?"); params.push(filter.attempt); }
-    if (filter.status === "denied") conditions.push("status IN ('denied', 'timed_out')");
-    else if (filter.status !== undefined) { conditions.push("status = ?"); params.push(filter.status); }
-    const where = conditions.length ? " WHERE " + conditions.join(" AND ") : "";
-    return this.context.db.query<Row>("SELECT * FROM approvals" + where + " ORDER BY created_at, id").all(...params).map(decode);
+    const denied = filter.status === "denied" ? 1 : 0;
+    const status = filter.status !== undefined && filter.status !== "denied" ? filter.status : null;
+    return this.context.db.query<Row>(`
+      SELECT * FROM approvals
+      WHERE (? IS NULL OR job_id = ?)
+        AND (? IS NULL OR attempt = ?)
+        AND ((? = 1 AND status IN ('denied', 'timed_out')) OR (? = 0 AND (? IS NULL OR status = ?)))
+      ORDER BY created_at, id
+    `).all(filter.jobId ?? null, filter.jobId ?? null, filter.attempt ?? null, filter.attempt ?? null, denied, denied, status, status).map(decode);
   }
 
   applyDecision(id: string, decision: ApprovalDecision, options: { by: string; note?: string }): Approval {
@@ -327,11 +328,13 @@ export class Approvals {
     const { db, clock } = this.context;
     return db.transaction(() => {
       const at = utcIso(clock.now());
-      const clauses = ["status = 'pending'", "deadline <= ?"];
-      const params: Array<string | number> = [at];
-      if (filter.jobId !== undefined) { clauses.push("job_id = ?"); params.push(filter.jobId); }
-      if (filter.attempt !== undefined) { clauses.push("attempt = ?"); params.push(filter.attempt); }
-      const due = db.query<Row>("SELECT * FROM approvals WHERE " + clauses.join(" AND ") + " ORDER BY id").all(...params);
+      const due = db.query<Row>(`
+        SELECT * FROM approvals
+        WHERE status = 'pending' AND deadline <= ?
+          AND (? IS NULL OR job_id = ?)
+          AND (? IS NULL OR attempt = ?)
+        ORDER BY id
+      `).all(at, filter.jobId ?? null, filter.jobId ?? null, filter.attempt ?? null, filter.attempt ?? null);
       return due.map((row) => this.settle(decode(row), "deny", "timeout", "APPROVAL_TIMEOUT", at).id);
     }).immediate();
   }
