@@ -20,6 +20,10 @@ test("Harness endpoints reject credential-bearing query strings", () => {
     KIMI_CODE_BASE_URL: "https://provider.example/coding/v1",
     KIMI_BASE_URL: "https://provider.example/coding/v1",
   });
+  expect(harnessEndpointEnv(officialHarness("kimi-code")!, "https://global.createsis.cn")).toEqual({
+    KIMI_CODE_BASE_URL: "https://global.createsis.cn/v1",
+    KIMI_BASE_URL: "https://global.createsis.cn/v1",
+  });
 });
 
 test("cancels a pending official CLI event read when the owned stream stays open", async () => {
@@ -383,6 +387,7 @@ describe("official Harness boundary", () => {
     expect(decodeOfficialLine('{"type":"result","text":"done"}')).toMatchObject({ type: "session.finished", text: "done" });
     expect(decodeOfficialLine('{"type":"mao.secret_request","name":"VIDEO_API_KEY"}')).toMatchObject({ type: "secret.request" });
     expect(decodeOfficialLine('{"type":"assistant","session_id":"q-1","message":{"content":[{"type":"text","text":"Qwen 完成"}]},"is_error":false}')).toMatchObject({ type: "text.delta", sessionId: "q-1", text: "Qwen 完成" });
+    expect(decodeOfficialLine('{"role":"assistant","content":"MAO-OK"}')).toMatchObject({ type: "text.delta", text: "MAO-OK" });
   });
 
   test("maps Pi JSON mode events into bounded Harness events", () => {

@@ -176,10 +176,10 @@ spec:
 | Pi | `pi --print --mode json --model MODEL -- PROMPT` | 官方 CLI | stdout JSONL，包含 `message_update`、嵌套 `text_delta`、`agent_end` 等事件 | `--session SESSION`，由 CLI 维护会话 |
 | Qwen Code | `qwen -p PROMPT --model MODEL --output-format stream-json` | 官方 CLI | stdout stream-json，控制面解析 `assistant`、`stream_event`、`result` 等事件 | 本参考 runtime 不声明恢复 |
 | DeepSeek Harness | 官方可执行文件的 ACP stdio | ACP | ACP JSON-RPC 事件 | 由 ACP `session/load` 能力声明 |
-| Kimi Code | `kimi --model MODEL acp` | ACP | ACP JSON-RPC 事件 | 由 ACP `session/load` 能力声明 |
+| Kimi Code | `kimi --model MODEL acp`，失败时使用官方 `kimi --model MODEL --output-format stream-json --prompt PROMPT` | ACP，官方 CLI fallback | ACP JSON-RPC 或官方 JSONL 事件 | 由 ACP `session/load` 能力声明，CLI fallback 只在 Kimi 官方入口可用时启用 |
 | ZCode | 官方可执行文件的 ACP stdio | ACP | ACP JSON-RPC 事件 | 由 ACP `session/load` 能力声明 |
 
-DeepSeek Harness 和 ZCode 的参考文件不猜测未公开的 CLI 子命令。部署时把官方发行物提供的可执行文件放在注入卷中，并让 ACP 进程自行完成供应商认证。Qwen 的 `qwen serve` HTTP/SSE 服务属于实验能力，不接入本项目的 stdio ACP 适配器。
+DeepSeek Harness 和 ZCode 的参考文件不猜测未公开的 CLI 子命令。部署时把官方发行物提供的可执行文件放在注入卷中，并让 ACP 进程自行完成供应商认证。Kimi Code 的 CLI fallback 只调用其官方 `--output-format stream-json` 入口，平台不实现 Kimi 的模型循环。Qwen 的 `qwen serve` HTTP/SSE 服务属于实验能力，不接入本项目的 stdio ACP 适配器。
 
 活动 Bun 控制面只传递官方已确认的执行参数。Claude Code 的 `thinking_effort` 和 `session_budget_usd` 分别映射为 `--effort` 与 `--max-budget-usd`，Codex 的 `thinking_effort` 映射为 `-c model_reasoning_effort=...`。ACP 在 `session/new` 或 `session/load` 返回 `configOptions` 后，按 Harness 声明的 option id 设置 `model`、`thinking_effort`、`context`、`max_turns` 和 `session_budget_usd`，未声明的选项不会伪造 CLI 参数。可信 Foreman 容器才允许 Claude Code `--dangerously-skip-permissions`、Codex `--dangerously-bypass-approvals-and-sandbox` 和 Kimi Code `--auto`，普通 Operator 与宿主执行不传入这些选项。
 

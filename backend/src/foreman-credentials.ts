@@ -61,6 +61,13 @@ function resolveCredential(
     if (baseUrl && !url(baseUrl)) return;
     return { variable: explicit.variable, value, baseUrl };
   }
+  if (id === "kimi-code") {
+    const value = (profile.secretRef ? secretValue : undefined) ?? process.env.MAO_FOREMAN_KIMI_API_KEY;
+    if (!value?.trim()) return;
+    const baseUrl = profile.baseUrl || process.env.MAO_FOREMAN_KIMI_BASE_URL || "https://api.kimi.com/coding/v1";
+    if (!url(baseUrl)) return;
+    return { variable: "KIMI_API_KEY", value, baseUrl };
+  }
   if (id !== "claude-code" && id !== "codex") return;
   const config = deploymentCredentials[id];
   const value = (profile.secretRef ? secretValue : undefined) ?? process.env[config.key];

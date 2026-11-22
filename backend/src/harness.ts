@@ -5,7 +5,8 @@
  */
 
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
-import { realpathSync, statSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { resolveKiriClient } from "../runtime/kiri";
 import { resolvePodmanExecutable, runCommand } from "../runtime/podman";
 import { resolveDockerHubImage } from "../runtime/dockerhub-mirror";
@@ -141,10 +142,14 @@ export function harnessEndpointEnv(definition: HarnessDefinition, baseUrl: strin
   }
   if (definition.id === "claude-code") return { ANTHROPIC_BASE_URL: baseUrl };
   if (definition.id === "codex") return { OPENAI_BASE_URL: baseUrl };
-  // Kimi Code's official CLI reads the coding endpoint from this variable.
-  // KIMI_BASE_URL is also accepted by its model client, so pass both without
-  // inventing a CLI invocation or embedding an adapter in the control plane.
-  if (definition.id === "kimi-code") return { KIMI_CODE_BASE_URL: baseUrl, KIMI_BASE_URL: baseUrl };
+  // Kimi Code accepts a provider base URL. For a host-only gateway, use its
+  // OpenAI-compatible `/v1` route while preserving an explicit path.
+  if (definition.id === "kimi-code") {
+    const endpoint = new URL(baseUrl);
+    if (endpoint.pathname === "" || endpoint.pathname === "/") endpoint.pathname = "/v1";
+    const value = endpoint.toString().replace(/\/$/, "");
+    return { KIMI_CODE_BASE_URL: value, KIMI_BASE_URL: value };
+  }
   return {};
 }
 
@@ -208,6 +213,11 @@ export function decodeOfficialLine(line: string): HarnessEvent | null {
   const contentText = Array.isArray(content)
     ? content.filter((part) => part && typeof part === "object" && typeof (part as Record<string, unknown>).text === "string").map((part) => (part as Record<string, unknown>).text as string).join("")
     : undefined;
+  const role = typeof record.role === "string" ? record.role : "";
+  const directContent = typeof record.content === "string" ? record.content : undefined;
+  if (!type && role === "assistant" && directContent !== undefined) {
+    return { type: "text.delta", sessionId, text: directContent, metadata: record };
+  }
   const text = typeof record.text === "string" ? record.text : typeof record.delta === "string" ? record.delta
     : typeof assistantMessageEvent?.text === "string" ? assistantMessageEvent.text
       : typeof assistantMessageEvent?.delta === "string" ? assistantMessageEvent.delta
@@ -518,8 +528,10 @@ export async function spawnOfficialProcess(
   const resolvedOptions = resolvedImage === image ? effectiveOptions : { ...effectiveOptions, containerImage: resolvedImage };
   const relay = needsRelay && resolvedImage ? await prepareEgress(resolvedImage, effectiveOptions.egressBaseUrl) : undefined;
   const containerName = relay?.name ?? (resolvedImage ? `mao-harness-${randomUuid()}` : undefined);
+  const kimiConfig = prepareNativeKimiConfig(argv, resolvedOptions);
+  const launchOptions = kimiConfig ? { ...resolvedOptions, env: { ...resolvedOptions.env, ...kimiConfig.env } } : resolvedOptions;
   try {
-    const { command, env, engine, engineEnv, redactions } = processCommand(argv, resolvedOptions, relay, containerName);
+    const { command, env, engine, engineEnv, redactions } = processCommand(argv, launchOptions, relay, containerName);
     // The npm batch wrapper can interfere with prompts containing newlines.
     const claude = !image && process.platform === "win32" && command[0] === "claude"
       ? windowsClaudeExecutable(Bun.which("claude"))
@@ -530,8 +542,10 @@ export async function spawnOfficialProcess(
     const removeContainer = () => cleanup ??= (async () => {
       if (relay) await relay.close();
       else if (containerName) await runCommand([...engine, "rm", "-f", containerName], { timeoutMs: 15_000, env: engineEnv });
+      kimiConfig?.cleanup();
     })().catch(() => { /* The engine can disappear during app shutdown. */ });
     if (relay) void (child.exited as Promise<number>).finally(removeContainer).catch(() => {});
+    else if (kimiConfig) void (child.exited as Promise<number>).finally(kimiConfig.cleanup).catch(() => {});
     const stdin = child.stdin && typeof child.stdin.write === "function" ? {
       write: async (data: Uint8Array) => { await child.stdin.write(data); await child.stdin.flush?.(); },
       end: async () => { await child.stdin.end?.(); },
@@ -556,8 +570,45 @@ export async function spawnOfficialProcess(
     };
   } catch (error) {
     await relay?.close().catch(() => {});
+    kimiConfig?.cleanup();
     throw error;
   }
+}
+
+type TemporaryKimiConfig = { env: Record<string, string>; cleanup: () => void };
+
+function prepareNativeKimiConfig(argv: readonly string[], options: Pick<SpawnOptions, "env" | "containerImage">): TemporaryKimiConfig | undefined {
+  if (options.containerImage || basename(argv[0] ?? "").toLowerCase() !== "kimi" || options.env?.KIMI_CODE_HOME) return undefined;
+  const apiKey = options.env?.KIMI_API_KEY ?? options.env?.KIMI_MODEL_API_KEY;
+  const configuredBase = options.env?.KIMI_CODE_BASE_URL ?? options.env?.KIMI_BASE_URL;
+  if (!apiKey || !configuredBase) return undefined;
+  let baseUrl: URL;
+  try { baseUrl = new URL(configuredBase); }
+  catch { return undefined; }
+  if (baseUrl.pathname === "" || baseUrl.pathname === "/") baseUrl.pathname = "/v1";
+  const modelIndex = argv.indexOf("--model");
+  const model = modelIndex >= 0 && typeof argv[modelIndex + 1] === "string" ? argv[modelIndex + 1] : "kimi-code/k3";
+  const home = mkdtempSync(join(tmpdir(), "mao-kimi-config-"));
+  const escaped = (value: string) => JSON.stringify(value);
+  const source = [
+    `default_model = ${escaped(model)}`,
+    "[providers.\"mao\"]",
+    "type = \"kimi\"",
+    "api_key_env = \"KIMI_API_KEY\"",
+    `base_url = ${escaped(baseUrl.toString().replace(/\/$/, ""))}`,
+    `[models.${escaped(model)}]`,
+    "provider = \"mao\"",
+    `model = ${escaped(model)}`,
+    "max_context_size = 1048576",
+    "capabilities = [\"thinking\", \"tool_use\"]",
+    "",
+  ].join("\n");
+  writeFileSync(join(home, "config.toml"), source, "utf8");
+  let cleaned = false;
+  return {
+    env: { KIMI_CODE_HOME: home },
+    cleanup: () => { if (!cleaned) { cleaned = true; rmSync(home, { recursive: true, force: true, maxRetries: 3 }); } },
+  };
 }
 
 async function ensureContainerImage(image: string, engine: string[], engineEnv?: Record<string, string>): Promise<string> {

@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { decodeOfficialLine, officialCliInvocation, officialHarnesses, type HarnessDefinition, type HarnessEvent } from "../backend/src/harness";
+import { harnessEndpointEnv, officialHarnesses, OfficialCliTransport, spawnOfficialProcess, type HarnessDefinition } from "../backend/src/harness";
 
 type ProbeState = "verified" | "missing_credentials" | "unavailable" | "failed";
 type ProbeResult = {
@@ -43,7 +43,7 @@ function requestedTransports(args: string[], definition: HarnessDefinition): Arr
   if (explicit.length) return explicit;
   return [definition.transportPreference === "acp" ? "acp" : "cli"];
 }
-function missingCredential(text: string): boolean { return /(api[ _-]?key|credential|unauthori[sz]ed|authentication|not authenticated|login required|401|403|forbidden|missing.*(key|token|credential))/i.test(text); }
+function missingCredential(text: string): boolean { return /(api[ _-]?key|credential|unauthori[sz]ed|authentication|not authenticated|login[_ -]?required|401|403|forbidden|missing.*(key|token|credential))/i.test(text); }
 
 async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -79,12 +79,6 @@ class LineReader {
       this.buffer += decoder.decode(next.value, { stream: true });
     }
   }
-}
-
-async function readProcessText(process: { stdout: ReadableStream<Uint8Array>; stderr?: ReadableStream<Uint8Array>; exited: Promise<number> }, timeoutMs: number) {
-  return withTimeout(Promise.all([
-    new Response(process.stdout).text(), process.stderr ? new Response(process.stderr).text() : Promise.resolve(""), process.exited,
-  ]).then(([stdout, stderr, exitCode]) => ({ stdout, stderr, exitCode, diagnostics: `${stdout}\n${stderr}`.slice(-16_384) })), timeoutMs, "official Harness witness timed out");
 }
 
 function acpArgs(definition: HarnessDefinition): string[] { return definition.id === "kimi-code" ? ["acp"] : []; }
@@ -147,29 +141,52 @@ async function probeAcp(definition: HarnessDefinition, executable: string, witne
   }
 }
 
-function cliWitnessArgs(definition: HarnessDefinition, prompt: string, model?: string): string[] {
-  const args = officialCliInvocation(definition, { task: prompt, contract: "This is a live official Harness probe.", model: model ?? "default", cwd: process.cwd() });
-  if (model) return args;
-  const modelIndex = args.indexOf("--model");
-  return modelIndex === -1 ? args : [...args.slice(0, modelIndex), ...args.slice(modelIndex + 2)];
-}
-
-async function probeCli(definition: HarnessDefinition, executable: string, witness: boolean, recordWitness: boolean, model?: string): Promise<{ state: ProbeState; prompt?: "verified" | "failed"; record?: "verified" | "missing" | "failed"; error?: string }> {
+async function probeCli(definition: HarnessDefinition, witness: boolean, recordWitness: boolean, model?: string): Promise<{ state: ProbeState; prompt?: "verified" | "failed"; record?: "verified" | "missing" | "failed"; error?: string }> {
   if (!witness) return { state: "verified" };
   const prompt = `Reply with exactly ${witnessText}.${recordWitness ? ` Then emit this JSONL record exactly: ${JSON.stringify(witnessRecord)}` : ""}`;
-  const process = Bun.spawn(cliWitnessArgs(definition, prompt, model), { stdout: "pipe", stderr: "pipe" });
+  const configuredEnv = definition.id === "kimi-code" ? {
+    ...harnessEndpointEnv(definition, process.env.MAO_FOREMAN_KIMI_BASE_URL ?? process.env.KIMI_CODE_BASE_URL ?? process.env.KIMI_BASE_URL ?? ""),
+    ...(process.env.MAO_FOREMAN_KIMI_API_KEY || process.env.KIMI_API_KEY ? { KIMI_API_KEY: process.env.MAO_FOREMAN_KIMI_API_KEY ?? process.env.KIMI_API_KEY } : {}),
+    ...(process.env.KIMI_CODE_HOME ? { KIMI_CODE_HOME: process.env.KIMI_CODE_HOME } : {}),
+  } : {};
+  let child: Awaited<ReturnType<typeof spawnOfficialProcess>> | undefined;
+  let session: Awaited<ReturnType<OfficialCliTransport["start"]>> | undefined;
   try {
-    const result = await readProcessText(process, 30_000);
-    const events = result.stdout.split(/\r?\n/).map((line) => decodeOfficialLine(line)).filter((event): event is HarnessEvent => Boolean(event));
-    const reply = events.filter((event) => event.type === "text.delta" || event.type === "session.finished").map((event) => event.text ?? "").join("");
-    const hasRecord = events.some((event) => event.type === "record");
-    if (result.exitCode !== 0) return missingCredential(result.diagnostics) ? { state: "missing_credentials", error: "official Harness credentials are unavailable" } : { state: "failed", error: `official CLI exited ${result.exitCode}` };
-    if (!reply.includes(witnessText)) return { state: "failed", prompt: "failed", record: recordWitness ? "missing" : undefined, error: "official CLI did not return the witness text" };
-    return { state: "verified", prompt: "verified", record: recordWitness ? (hasRecord ? "verified" : "missing") : undefined };
+    const run = async () => {
+      const transport = new OfficialCliTransport(definition, async (argv, options) => {
+        child = await spawnOfficialProcess(argv, { ...options, env: configuredEnv });
+        return child;
+      });
+      const requestModel = model ?? (definition.id === "kimi-code" ? "kimi-code/k3" : "default");
+      session = await transport.start({ task: prompt, contract: "This is a live official Harness probe.", model: requestModel, cwd: process.cwd(), env: configuredEnv });
+      let reply = "";
+      let hasRecord = false;
+      let terminal = false;
+      for await (const event of session.events()) {
+        if (event.type === "text.delta" || event.type === "session.finished") reply += event.text ?? "";
+        if (event.type === "record") hasRecord = true;
+        if (event.type === "session.failed") {
+          const diagnostic = typeof event.metadata?.stderr === "string" ? event.metadata.stderr : "";
+          if (missingCredential(diagnostic)) return { state: "missing_credentials" as const, error: "official Harness credentials are unavailable" };
+          return { state: "failed" as const, error: diagnostic ? `official CLI failed: ${diagnostic.slice(-1_000)}` : "official CLI failed" };
+        }
+        if (event.type === "session.finished") { terminal = true; break; }
+      }
+      // Some official CLI modes emit a complete assistant record and close
+      // stdout without a separate terminal JSONL record. A successful reply
+      // is the terminal witness for that documented mode.
+      if (!terminal && !reply.includes(witnessText)) return { state: "unavailable" as const, error: "official CLI ended without a terminal event" };
+      if (!reply.includes(witnessText)) return { state: "failed" as const, prompt: "failed" as const, record: recordWitness ? "missing" as const : undefined, error: "official CLI did not return the witness text" };
+      return { state: "verified" as const, prompt: "verified" as const, record: recordWitness ? (hasRecord ? "verified" as const : "missing" as const) : undefined };
+    };
+    return await withTimeout(run(), 45_000, "official Harness witness timed out");
   } catch (error) {
     const message = (error instanceof Error ? error.message : "official CLI probe failed").slice(0, 200);
     return { state: message.includes("timed out") ? "unavailable" : "failed", error: message };
-  } finally { try { process.kill(); } catch { /* already exited */ } }
+  } finally {
+    try { await session?.close(); } catch { /* already exited */ }
+    try { await child?.kill(); } catch { /* already exited */ }
+  }
 }
 
 async function probe(definition: HarnessDefinition, witness: boolean, recordWitness: boolean, model: string | undefined, transports: Array<"acp" | "cli">): Promise<ProbeResult | undefined> {
@@ -181,7 +198,7 @@ async function probe(definition: HarnessDefinition, witness: boolean, recordWitn
     for (const transport of transports) {
       const witnessResult = transport === "acp"
         ? await probeAcp(definition, definition.executable, witness, recordWitness)
-        : await probeCli(definition, definition.executable, witness, recordWitness, model);
+        : await probeCli(definition, witness, recordWitness, model);
       result[transport] = witnessResult.state;
       result[`${transport}_prompt`] = witnessResult.prompt;
       result[`${transport}_record`] = witnessResult.record;
@@ -203,7 +220,7 @@ async function probe(definition: HarnessDefinition, witness: boolean, recordWitn
 
 const args = Bun.argv.slice(2);
 const runtime = requestedRuntime(args);
-const witness = hasFlag(args, "--prompt-witness") || hasFlag(args, "--record-witness");
+const witness = hasFlag(args, "--prompt-witness") || hasFlag(args, "--record-witness") || hasFlag(args, "--acp-witness") || hasFlag(args, "--cli-witness");
 const recordWitness = hasFlag(args, "--record-witness");
 const model = requestedFlag(args, "--model");
 const definitions = officialHarnesses().filter((definition) => !runtime || definition.id === runtime);

@@ -606,13 +606,15 @@ describe("Foreman official Harness dispatch", () => {
     } finally { app.stop(); }
   });
   test("binds each Foreman deployment credential to its vendor profile and endpoint", () => {
-    const keys = ["MAO_FOREMAN_ANTHROPIC_API_KEY", "MAO_FOREMAN_ANTHROPIC_BASE_URL", "MAO_FOREMAN_CODEX_API_KEY", "MAO_FOREMAN_CODEX_BASE_URL"];
+    const keys = ["MAO_FOREMAN_ANTHROPIC_API_KEY", "MAO_FOREMAN_ANTHROPIC_BASE_URL", "MAO_FOREMAN_CODEX_API_KEY", "MAO_FOREMAN_CODEX_BASE_URL", "MAO_FOREMAN_KIMI_API_KEY", "MAO_FOREMAN_KIMI_BASE_URL"];
     const previous = keys.map((key) => process.env[key]);
     try {
       process.env.MAO_FOREMAN_ANTHROPIC_API_KEY = "claude-fixture";
       delete process.env.MAO_FOREMAN_ANTHROPIC_BASE_URL;
       process.env.MAO_FOREMAN_CODEX_API_KEY = "codex-fixture";
       process.env.MAO_FOREMAN_CODEX_BASE_URL = "https://approved.example/v1";
+      process.env.MAO_FOREMAN_KIMI_API_KEY = "kimi-fixture";
+      process.env.MAO_FOREMAN_KIMI_BASE_URL = "https://kimi.example/coding";
       const profile = { role: "foreman", runtime: "claude-code", baseUrl: "" };
       expect(foremanCredential(profile)).toEqual({ variable: "ANTHROPIC_API_KEY", value: "claude-fixture", baseUrl: "https://api.anthropic.com" });
       expect(foremanCredential({ ...profile, role: "operator" })).toBeUndefined();
@@ -623,6 +625,9 @@ describe("Foreman official Harness dispatch", () => {
       expect(foremanCredential({ ...codex, baseUrl: "https://approved.example/other" })).toBeUndefined();
       expect(foremanCredential({ ...codex, baseUrl: "https://approved.example/v1/" })).toEqual({ variable: "CODEX_API_KEY", value: "codex-fixture", baseUrl: "https://approved.example/v1/" });
       expect(foremanCredential({ ...codex, baseUrl: "https://approved.example/v1?api_key=secret" })).toBeUndefined();
+      const kimi = { ...profile, runtime: "kimi-code" };
+      expect(foremanCredential(kimi)).toEqual({ variable: "KIMI_API_KEY", value: "kimi-fixture", baseUrl: "https://kimi.example/coding" });
+      expect(foremanCredential({ ...kimi, baseUrl: "https://kimi.example/coding?token=secret" })).toBeUndefined();
     } finally {
       keys.forEach((key, index) => {
         if (previous[index] === undefined) delete process.env[key];
