@@ -181,6 +181,8 @@ spec:
 
 DeepSeek Harness 和 ZCode 的参考文件不猜测未公开的 CLI 子命令。部署时把官方发行物提供的可执行文件放在注入卷中，并让 ACP 进程自行完成供应商认证。Qwen 的 `qwen serve` HTTP/SSE 服务属于实验能力，不接入本项目的 stdio ACP 适配器。
 
+活动 Bun 控制面只传递官方已确认的执行参数。Claude Code 的 `thinking_effort` 和 `session_budget_usd` 分别映射为 `--effort` 与 `--max-budget-usd`，Codex 的 `thinking_effort` 映射为 `-c model_reasoning_effort=...`。ACP 在 `session/new` 或 `session/load` 返回 `configOptions` 后，按 Harness 声明的 option id 设置 `model`、`thinking_effort`、`context`、`max_turns` 和 `session_budget_usd`，未声明的选项不会伪造 CLI 参数。可信 Foreman 容器才允许 Claude Code `--dangerously-skip-permissions`、Codex `--dangerously-bypass-approvals-and-sandbox` 和 Kimi Code `--auto`，普通 Operator 与宿主执行不传入这些选项。
+
 ### 4.1.1 Bun 控制面运行时边界
 
 活动 Bun 控制面使用 `backend/src/harness.ts` 的同一份官方 Harness 目录。Operator 和 Foreman profile 提供 digest 固定的容器镜像时，镜像内 ACP 可执行文件满足 DeepSeek Harness、Kimi Code 和 ZCode 的 ACP 能力，不要求宿主 PATH 发现同名程序。没有镜像时，ACP 能力必须由注入的 ACP transport、`MAO_ACP_AVAILABLE=1` 或宿主 PATH 的官方程序明确提供，禁止把 ACP-only Harness 当作未知 CLI 启动。

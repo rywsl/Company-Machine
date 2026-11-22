@@ -275,6 +275,33 @@ describe("official Harness boundary", () => {
     expect(argv.at(-1)).toContain("write tests");
   });
 
+  test("passes only documented execution controls to official CLI invocations", () => {
+    const codex = officialCliInvocation(officialHarness("codex")!, {
+      task: "build", contract: "write tests", model: "codex", cwd: "/workspace", thinkingEffort: "high",
+    });
+    expect(codex).toContain("-c");
+    expect(codex).toContain('model_reasoning_effort="high"');
+    const claude = officialCliInvocation(officialHarness("claude-code")!, {
+      task: "build", contract: "write tests", model: "claude", cwd: "/workspace", thinkingEffort: "max", sessionBudgetUsd: 2.5,
+    });
+    expect(claude).toContain("--effort");
+    expect(claude).toContain("max");
+    expect(claude).toContain("--max-budget-usd");
+    expect(claude).toContain("2.5");
+    const pi = officialCliInvocation(officialHarness("pi")!, {
+      task: "build", contract: "write tests", model: "pi", cwd: "/workspace", thinkingEffort: "high",
+    });
+    expect(pi).not.toContain("--effort");
+  });
+
+  test("enables official autonomous modes only for a trusted Foreman", () => {
+    const claude = officialCliInvocation(officialHarness("claude-code")!, { task: "build", contract: "contract", model: "claude", cwd: "/workspace", trustedForeman: true });
+    expect(claude).toContain("--dangerously-skip-permissions");
+    const codex = officialCliInvocation(officialHarness("codex")!, { task: "build", contract: "contract", model: "codex", cwd: "/workspace", trustedForeman: true });
+    expect(codex).toContain("--dangerously-bypass-approvals-and-sandbox");
+    expect(officialCliInvocation(officialHarness("claude-code")!, { task: "build", contract: "contract", model: "claude", cwd: "/workspace" })).not.toContain("--dangerously-skip-permissions");
+  });
+
   test("uses the documented headless invocations for Pi and Qwen Code", () => {
     const request = { task: "build", contract: "write tests", model: "target/model", cwd: "/workspace" };
     expect(officialCliInvocation(officialHarness("pi")!, request)).toEqual([
@@ -309,6 +336,36 @@ describe("official Harness boundary", () => {
     const missing = terminalFixture([initialized, created([option])], false, definition);
     await expect(missing.transport.start({ ...request, model: "target" })).rejects.toThrow("未提供配置的模型");
     expect(missing.writes.map(({ method }) => method)).toEqual(["initialize", "session/new"]);
+  });
+
+  test("applies advertised ACP execution controls and reports missing capabilities", async () => {
+    const definition = officialHarness("deepseek-harness")!;
+    const options = [
+      { id: "thinking", type: "select", category: "thinking", currentValue: "medium", options: [{ value: "medium" }, { value: "high" }] },
+      { id: "context", type: "number", category: "context", currentValue: 256000, min: 1, max: 500000 },
+      { id: "turns", type: "number", category: "max_turns", currentValue: 20, min: 1, max: 100 },
+      { id: "budget", type: "number", category: "session_budget_usd", currentValue: 1, min: 0.01, max: 10 },
+    ];
+    const selected = (id: number, currentValue: string | number) => frame({ jsonrpc: "2.0", id, result: { configOptions: options.map((option) => option.id === (id === 4 ? "thinking" : id === 5 ? "context" : id === 6 ? "turns" : "budget") ? { ...option, currentValue } : option) } });
+    const fixture = terminalFixture([
+      frame({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }),
+      frame({ jsonrpc: "2.0", id: 2, result: { sessionId: "session", configOptions: options } }),
+      selected(4, "high"), selected(5, 128000), selected(6, 8), selected(7, 2),
+      frame({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } }),
+    ], false, definition);
+    const session = await fixture.transport.start({ ...acpRequest, thinkingEffort: "high", contextTokens: 128000, maxTurns: 8, sessionBudgetUsd: 2, requireExecutionParameters: true });
+    expect(fixture.writes.map(({ method }) => method)).toEqual([
+      "initialize", "session/new", "session/set_config_option", "session/set_config_option", "session/set_config_option", "session/set_config_option", "session/prompt",
+    ]);
+    expect(fixture.writes.slice(2, 6).map(({ params }) => params?.value)).toEqual(["high", 128000, 8, 2]);
+    await collectPrompt(session);
+
+    const missing = terminalFixture([
+      frame({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }),
+      frame({ jsonrpc: "2.0", id: 2, result: { sessionId: "session", configOptions: [] } }),
+    ], false, definition);
+    await expect(missing.transport.start({ ...acpRequest, thinkingEffort: "high", requireExecutionParameters: true }))
+      .rejects.toThrow("未提供执行参数能力");
   });
 
   test("maps ACP JSON lines into bounded Harness events", () => {
@@ -353,6 +410,22 @@ describe("official Harness boundary", () => {
     expect(events[0]).toMatchObject({ type: "text.delta", sessionId: "s-1", text: "hello" });
     expect(events.at(-1)?.type).toBe("session.finished");
     await session.close();
+  });
+
+  test("passes Kimi's official autonomous mode only to a trusted Foreman ACP process", async () => {
+    const argv: string[] = [];
+    const body = [
+      JSON.stringify({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }),
+      JSON.stringify({ jsonrpc: "2.0", id: 2, result: { sessionId: "s-1" } }),
+      JSON.stringify({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } }),
+    ].join("\n") + "\n";
+    const transport = new AcpTransport(officialHarness("kimi-code")!, (args) => {
+      argv.push(...args);
+      return { stdout: new ReadableStream({ start(controller) { controller.enqueue(encoder.encode(body)); controller.close(); } }), stdin: { write() {} }, kill() {} };
+    });
+    const session = await transport.start({ ...acpRequest, trustedForeman: true });
+    await collectPrompt(session);
+    expect(argv).toEqual(["kimi", "--model", "kimi", "--auto", "acp"]);
   });
 
   test("finishes an official ACP turn on the prompt response while stdout stays open", async () => {

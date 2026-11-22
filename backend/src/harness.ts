@@ -35,6 +35,16 @@ export interface HarnessSessionRequest {
   contract: string;
   model: string;
   requireModelSelection?: boolean;
+  /** Requested reasoning depth. Official transports may expose this as a CLI or ACP option. */
+  thinkingEffort?: string;
+  /** Requested context window in tokens when the official Harness exposes it. */
+  contextTokens?: number;
+  /** Requested per-session turn limit when the official Harness exposes it. */
+  maxTurns?: number;
+  /** Requested per-session spend cap when the official Harness exposes it. */
+  sessionBudgetUsd?: number;
+  /** Reject startup when one of the requested execution options is unavailable. */
+  requireExecutionParameters?: boolean;
   cwd: string;
   env?: Record<string, string>;
   resumeId?: string;
@@ -136,12 +146,37 @@ export function harnessEndpointEnv(definition: HarnessDefinition, baseUrl: strin
 
 export function officialCliInvocation(definition: HarnessDefinition, request: HarnessSessionRequest): string[] {
   const prompt = `${request.contract}\n\n${request.task}`;
-  if (definition.id === "codex") return [definition.executable, "exec", ...(request.resumeId ? ["resume"] : []), "--json", "--skip-git-repo-check", "--model", request.model, ...(request.resumeId ? [request.resumeId] : []), prompt];
-  if (definition.id === "claude-code") return [definition.executable, "--print", "--model", request.model, "--output-format", "stream-json", "--verbose", "--include-partial-messages", ...(request.resumeId ? ["--resume", request.resumeId] : []), "--", prompt];
+  if (definition.id === "codex") {
+    const reasoning = request.thinkingEffort ? ["-c", `model_reasoning_effort=${JSON.stringify(request.thinkingEffort)}`] : [];
+    const trust = request.trustedForeman ? ["--dangerously-bypass-approvals-and-sandbox"] : [];
+    return [definition.executable, "exec", ...(request.resumeId ? ["resume"] : []), "--json", "--skip-git-repo-check", ...trust, ...reasoning, "--model", request.model, ...(request.resumeId ? [request.resumeId] : []), prompt];
+  }
+  if (definition.id === "claude-code") {
+    const effort = request.thinkingEffort && ["low", "medium", "high", "xhigh", "max"].includes(request.thinkingEffort)
+      ? ["--effort", request.thinkingEffort] : [];
+    const budget = typeof request.sessionBudgetUsd === "number" && Number.isFinite(request.sessionBudgetUsd) && request.sessionBudgetUsd > 0
+      ? ["--max-budget-usd", String(request.sessionBudgetUsd)] : [];
+    const context = typeof request.contextTokens === "number" && Number.isInteger(request.contextTokens) && request.contextTokens >= 100_000 && request.contextTokens <= 1_000_000
+      ? ["--autocompact", String(request.contextTokens)] : [];
+    const trust = request.trustedForeman ? ["--dangerously-skip-permissions"] : [];
+    return [definition.executable, "--print", "--model", request.model, ...effort, ...budget, ...context, ...trust, "--output-format", "stream-json", "--verbose", "--include-partial-messages", ...(request.resumeId ? ["--resume", request.resumeId] : []), "--", prompt];
+  }
   if (definition.id === "kimi-code") return [definition.executable, "--model", request.model, "--output-format", "stream-json", ...(request.resumeId ? ["--session", request.resumeId] : []), "--prompt", prompt];
   if (definition.id === "pi") return [definition.executable, "--print", "--mode", "json", "--model", request.model, ...(request.resumeId ? ["--session", request.resumeId] : []), "--", prompt];
   if (definition.id === "qwen-code") return [definition.executable, "-p", prompt, "--model", request.model, "--output-format", "stream-json"];
   return [definition.executable, "-p", prompt, "--model", request.model, "--output-format", "stream-json"];
+}
+
+function assertOfficialCliExecutionParameters(definition: HarnessDefinition, request: HarnessSessionRequest): void {
+  if (!request.requireExecutionParameters) return;
+  const unsupported: string[] = [];
+  if (request.contextTokens !== undefined) unsupported.push("context");
+  if (request.maxTurns !== undefined) unsupported.push("max_turns");
+  if (request.thinkingEffort !== undefined
+    && definition.id !== "claude-code" && definition.id !== "codex") unsupported.push("thinking_effort");
+  if (request.thinkingEffort !== undefined && definition.id === "claude-code"
+    && !["low", "medium", "high", "xhigh", "max"].includes(request.thinkingEffort)) unsupported.push("thinking_effort");
+  if (unsupported.length) throw new Error(`官方 Harness CLI 未提供执行参数能力: ${unsupported.join(", ")}`);
 }
 
 /** Decode one JSONL record emitted by an official Harness CLI. */
@@ -309,6 +344,7 @@ export class OfficialCliTransport implements HarnessTransport {
   constructor(private readonly definition: HarnessDefinition, private readonly spawn: OfficialSpawn = defaultOfficialSpawn, private readonly clock: Clock = new SystemClock()) {}
 
   async start(request: HarnessSessionRequest): Promise<HarnessSession> {
+    assertOfficialCliExecutionParameters(this.definition, request);
     const process = await this.spawn(officialCliInvocation(this.definition, request), {
       cwd: request.cwd, env: request.env ?? {}, stdout: "pipe", stdin: "pipe", containerImage: request.containerImage,
       network: request.network, egressBaseUrl: request.egressBaseUrl, foremanMailbox: request.foremanMailbox, projectSources: request.projectSources,

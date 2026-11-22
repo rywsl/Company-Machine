@@ -23,13 +23,86 @@ const MAX_PENDING_EVENTS = 128;
 const MAX_PENDING_BYTES = 4 * MAX_FRAME_BYTES;
 const STOP_REASONS = new Set(["end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"]);
 
+type ExecutionParameter = "thinkingEffort" | "contextTokens" | "maxTurns" | "sessionBudgetUsd";
+
 function object(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
 
 function modelOption(state: Record<string, unknown>): Record<string, unknown> | undefined {
-  return Array.isArray(state.configOptions) ? state.configOptions.map(object)
-    .find((option) => option?.category === "model" && option.type === "select") : undefined;
+  return configOptions(state).find((option) => {
+    const category = typeof option.category === "string" ? option.category.toLowerCase() : "";
+    return category === "model" && (option.type === "select" || option.type === undefined);
+  });
+}
+
+function configOptions(state: Record<string, unknown>): Record<string, unknown>[] {
+  const values = state.configOptions ?? state.config_options;
+  return Array.isArray(values) ? values.map(object).filter((value): value is Record<string, unknown> => Boolean(value)) : [];
+}
+
+function optionFor(state: Record<string, unknown>, parameter: ExecutionParameter): Record<string, unknown> | undefined {
+  const aliases: Record<ExecutionParameter, readonly string[]> = {
+    thinkingEffort: ["thinking", "thinking_effort", "reasoning_effort", "effort"],
+    contextTokens: ["context", "context_tokens", "context_window", "max_context", "max_context_tokens"],
+    maxTurns: ["max_turns", "max_turns_per_session", "turns"],
+    sessionBudgetUsd: ["session_budget_usd", "max_budget_usd", "budget_usd", "budget"],
+  };
+  return configOptions(state).find((option) => {
+    const category = typeof option.category === "string" ? option.category.toLowerCase() : "";
+    const id = typeof option.id === "string" ? option.id.toLowerCase() : "";
+    return aliases[parameter].some((alias) => category === alias || id === alias);
+  });
+}
+
+function optionValue(option: Record<string, unknown>, value: string | number): string | number {
+  const current = option.currentValue ?? option.current_value;
+  return typeof current === "number" && typeof value === "number" ? value : String(value);
+}
+
+function optionSupportsValue(option: Record<string, unknown>, value: string | number): boolean {
+  const options = option.options;
+  if (Array.isArray(options)) {
+    return options.some((entry) => {
+      const candidate = object(entry);
+      if (!candidate) return entry === value || String(entry) === String(value);
+      if (candidate.value === value || String(candidate.value) === String(value)) return true;
+      return Array.isArray(candidate.options) && candidate.options.some((nested) => {
+        const item = object(nested);
+        return item?.value === value || String(item?.value) === String(value);
+      });
+    });
+  }
+  const minimum = option.min ?? option.minimum;
+  const maximum = option.max ?? option.maximum;
+  if (typeof value === "number" && typeof minimum === "number" && value < minimum) return false;
+  if (typeof value === "number" && typeof maximum === "number" && value > maximum) return false;
+  return option.type === "number" || option.type === "integer" || option.type === "string" || option.type === "text" || options === undefined;
+}
+
+function requestedExecutionParameters(request: HarnessSessionRequest): Array<[ExecutionParameter, string | number]> {
+  return ([
+    ["thinkingEffort", request.thinkingEffort],
+    ["contextTokens", request.contextTokens],
+    ["maxTurns", request.maxTurns],
+    ["sessionBudgetUsd", request.sessionBudgetUsd],
+  ] as Array<[ExecutionParameter, string | number | undefined]>).filter((entry): entry is [ExecutionParameter, string | number] => entry[1] !== undefined);
+}
+
+function executionParameterLabel(parameter: ExecutionParameter): string {
+  return parameter === "thinkingEffort" ? "thinking_effort" : parameter === "contextTokens" ? "context" : parameter === "maxTurns" ? "max_turns" : "session_budget_usd";
+}
+
+function mergeConfigState(previous: Record<string, unknown>, updated: Record<string, unknown>): Record<string, unknown> {
+  const next = configOptions(updated);
+  if (!next.length) return { ...previous, ...updated };
+  const prior = configOptions(previous);
+  const byId = new Map(next.map((option) => [typeof option.id === "string" ? option.id : "", option]));
+  for (const option of prior) {
+    const id = typeof option.id === "string" ? option.id : "";
+    if (id && !byId.has(id)) byId.set(id, option);
+  }
+  return { ...previous, ...updated, configOptions: [...byId.values()] };
 }
 
 function hasOptionValue(options: unknown, model: string): boolean {
@@ -150,7 +223,32 @@ class AcpSession implements HarnessSession {
       const updated = await this.request(requestId(), "session/set_config_option", {
         sessionId: this.id, configId: option.id, value: request.model,
       });
-      if (modelOption(updated)?.currentValue !== request.model) throw new Error("官方 Harness 未确认配置的模型");
+      const selectedModel = modelOption(updated);
+      const selectedModelValue = selectedModel?.currentValue ?? selectedModel?.current_value;
+      if (String(selectedModelValue) !== request.model) throw new Error("官方 Harness 未确认配置的模型");
+      sessionState = mergeConfigState(sessionState, updated);
+    }
+    const unsupported: string[] = [];
+    let state = sessionState;
+    for (const [parameter, value] of requestedExecutionParameters(request)) {
+      const executionOption = optionFor(state, parameter);
+      if (!executionOption) {
+        unsupported.push(executionParameterLabel(parameter));
+        continue;
+      }
+      if (typeof executionOption.id !== "string" || !optionSupportsValue(executionOption, value)) {
+        throw new Error(`官方 Harness 不支持配置 ${executionParameterLabel(parameter)}`);
+      }
+      const updated = await this.request(requestId(), "session/set_config_option", {
+        sessionId: this.id, configId: executionOption.id, value: optionValue(executionOption, value),
+      });
+      state = mergeConfigState(state, updated);
+      const confirmed = optionFor(state, parameter);
+      const current = confirmed?.currentValue ?? confirmed?.current_value;
+      if (String(current) !== String(value)) throw new Error(`官方 Harness 未确认配置 ${executionParameterLabel(parameter)}`);
+    }
+    if (unsupported.length && request.requireExecutionParameters) {
+      throw new Error(`官方 Harness 未提供执行参数能力: ${unsupported.join(", ")}`);
     }
     await this.write({ jsonrpc: "2.0", id: PROMPT_ID, method: "session/prompt", params: {
       sessionId: this.id,
@@ -285,7 +383,7 @@ export class AcpTransport implements HarnessTransport {
   async start(request: HarnessSessionRequest, signal?: AbortSignal): Promise<HarnessSession> {
     const nativeModel = !this.argvSuffix.length && this.definition.id === "kimi-code";
     const args = this.argvSuffix.length ? this.argvSuffix
-      : nativeModel ? ["--model", request.model, "acp"] : [];
+      : nativeModel ? ["--model", request.model, ...(request.trustedForeman ? ["--auto"] : []), "acp"] : [];
     const process = await this.spawn([this.definition.executable, ...args], {
       cwd: request.cwd, env: request.env ?? {}, stdout: "pipe", stdin: "pipe", containerImage: request.containerImage, network: request.network,
       egressBaseUrl: request.egressBaseUrl, foremanMailbox: request.foremanMailbox, projectSources: request.projectSources,
