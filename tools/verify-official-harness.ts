@@ -10,6 +10,12 @@ type ProbeResult = {
   version?: string;
   acp?: ProbeState;
   cli?: ProbeState;
+  acp_prompt?: "verified" | "failed";
+  cli_prompt?: "verified" | "failed";
+  acp_record?: "verified" | "missing" | "failed";
+  cli_record?: "verified" | "missing" | "failed";
+  acp_error?: string;
+  cli_error?: string;
   prompt?: "verified" | "failed";
   record?: "verified" | "missing" | "failed";
   error?: string;
@@ -30,6 +36,13 @@ function requestedFlag(args: string[], name: string): string | undefined {
 
 function requestedRuntime(args: string[]): string | undefined { return requestedFlag(args, "--runtime")?.toLowerCase(); }
 function hasFlag(args: string[], name: string): boolean { return args.includes(name); }
+function requestedTransports(args: string[], definition: HarnessDefinition): Array<"acp" | "cli"> {
+  const explicit: Array<"acp" | "cli"> = [];
+  if (hasFlag(args, "--acp-witness")) explicit.push("acp");
+  if (hasFlag(args, "--cli-witness")) explicit.push("cli");
+  if (explicit.length) return explicit;
+  return [definition.transportPreference === "acp" ? "acp" : "cli"];
+}
 function missingCredential(text: string): boolean { return /(api[ _-]?key|credential|unauthori[sz]ed|authentication|not authenticated|login required|401|403|forbidden|missing.*(key|token|credential))/i.test(text); }
 
 async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
@@ -159,22 +172,31 @@ async function probeCli(definition: HarnessDefinition, executable: string, witne
   } finally { try { process.kill(); } catch { /* already exited */ } }
 }
 
-async function probe(definition: HarnessDefinition, witness: boolean, recordWitness: boolean, model?: string): Promise<ProbeResult | undefined> {
+async function probe(definition: HarnessDefinition, witness: boolean, recordWitness: boolean, model: string | undefined, transports: Array<"acp" | "cli">): Promise<ProbeResult | undefined> {
   const executable = Bun.which(definition.executable);
   if (!executable) return undefined;
   const result: ProbeResult = { runtime: definition.id, executable };
   try {
     result.version = await probeVersion(definition.executable);
-    const witnessResult = definition.transportPreference === "acp" ? await probeAcp(definition, definition.executable, witness, recordWitness) : await probeCli(definition, definition.executable, witness, recordWitness, model);
-    if (definition.transportPreference === "acp") result.acp = witnessResult.state;
-    else result.cli = witnessResult.state;
-    result.prompt = witnessResult.prompt;
-    result.record = witnessResult.record;
-    result.error = witnessResult.error;
+    for (const transport of transports) {
+      const witnessResult = transport === "acp"
+        ? await probeAcp(definition, definition.executable, witness, recordWitness)
+        : await probeCli(definition, definition.executable, witness, recordWitness, model);
+      result[transport] = witnessResult.state;
+      result[`${transport}_prompt`] = witnessResult.prompt;
+      result[`${transport}_record`] = witnessResult.record;
+      result[`${transport}_error`] = witnessResult.error;
+      if (!result.error && witnessResult.error) result.error = witnessResult.error;
+    }
+    // Retain the original compact fields for callers that only inspect the
+    // declared transport. New fields above make ACP and CLI witnesses
+    // independently auditable when both are requested.
+    const declared = definition.transportPreference;
+    result.prompt = result[`${declared}_prompt`];
+    result.record = result[`${declared}_record`];
   } catch (error) {
     result.error = error instanceof Error ? error.message : "official Harness probe failed";
-    if (definition.transportPreference === "acp") result.acp = "failed";
-    else result.cli = "failed";
+    for (const transport of transports) result[transport] = "failed";
   }
   return result;
 }
@@ -186,8 +208,8 @@ const recordWitness = hasFlag(args, "--record-witness");
 const model = requestedFlag(args, "--model");
 const definitions = officialHarnesses().filter((definition) => !runtime || definition.id === runtime);
 if (!definitions.length) throw new Error(`unknown official Harness: ${runtime}`);
-const results = (await Promise.all(definitions.map((definition) => probe(definition, witness, recordWitness, model)))).filter((result): result is ProbeResult => Boolean(result));
+const results = (await Promise.all(definitions.map((definition) => probe(definition, witness, recordWitness, model, requestedTransports(args, definition))))).filter((result): result is ProbeResult => Boolean(result));
 for (const result of results) console.log(JSON.stringify(result));
 if (!results.length) throw new Error("no requested official Harness executable was found");
-if (results.some((result) => result.error && result.acp !== "missing_credentials" && result.cli !== "missing_credentials")) process.exitCode = 1;
-if (recordWitness && results.some((result) => result.record === "missing" || result.record === "failed")) process.exitCode = 1;
+if (results.some((result) => [result.acp, result.cli].some((state) => state === "failed"))) process.exitCode = 1;
+if (recordWitness && results.some((result) => [result.acp_record, result.cli_record].some((state) => state === "missing" || state === "failed"))) process.exitCode = 1;
