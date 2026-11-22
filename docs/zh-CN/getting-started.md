@@ -74,6 +74,12 @@ bun run tools/verify-official-harness.ts --runtime kimi-code
 
 # Kimi 同时验证 ACP 与官方 CLI fallback
 bun run tools/verify-official-harness.ts --runtime kimi-code --prompt-witness --acp-witness --cli-witness --model kimi-k3.1-pro
+
+# DeepSeek Harness 官方 ACP 入口（deepseek-harness 或 dsh-acp）
+bun run tools/verify-official-harness.ts --runtime deepseek-harness --prompt-witness --acp-witness --model deepseek-official::deepseek-flash
+
+# 真实 ForemanCoordinator → 官方 Harness → Talk 回执
+bun run tools/verify-official-harness.ts --runtime deepseek-harness --foreman-witness --model deepseek-official::deepseek-flash
 ```
 
 若 Kiri 的镜像构建请求超时，可在同 CPU 架构的 Podman 主机上运行 `bun run build:test-images --save-to /tmp/mao-test-images`。将目录复制到 Kiri 主机，执行 `MAO_CONTAINER_RUNTIME=kiri bun run build:test-images --load-from /tmp/mao-test-images`，再运行同一条工位验收命令。

@@ -2,7 +2,7 @@ import { AsyncBusinessStore, openAsyncBusinessStore } from "./async-db";
 import { createAsyncStorageProviders, closeAsyncStorage, type AsyncStorageFactoryOptions } from "./storage-factory";
 import type { AsyncStorageProviders } from "./storage-factory";
 import type { Artifact, BusinessConversion } from "./models";
-import { officialHarnesses } from "./harness";
+import { officialHarnesses, resolveHarnessExecutable } from "./harness";
 
 const headers = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
 const response = (value: unknown, status = 200): Response => new Response(JSON.stringify(value), { status, headers });
@@ -84,7 +84,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           version: "async-bun/1", eventCursor: events.at(-1)?.seq ?? 0, pendingForemanReplies: {}, foremanTurns: [],
           connection: { state: "connected" }, status: { at: business.timestamp(), runs: {} }, graph: { factory }, assets,
           assetTotal: assets.length, assetOlderCursor: null, logs: events.map((event) => ({ id: event.id, kind: event.type, at: event.createdAt, data: event.data })), talk,
-          harnesses: officialHarnesses().map((item) => ({ id: item.id, name: item.displayName, kind: "agent-cli", source: "official", roles: ["operator", "foreman"], available: Boolean(Bun.which(item.executable)), host_available: Boolean(Bun.which(item.executable)), capabilities: { acp: item.transportPreference === "acp", resume: item.supportsResume, stream: true } })),
+          harnesses: officialHarnesses().map((item) => ({ id: item.id, name: item.displayName, kind: "agent-cli", source: "official", roles: ["operator", "foreman"], available: Boolean(Bun.which(resolveHarnessExecutable(item))), host_available: Boolean(Bun.which(resolveHarnessExecutable(item))), capabilities: { acp: item.transportPreference === "acp", resume: item.supportsResume, stream: true } })),
           harness_profiles: profiles, dependencies: { harnesses: [], storage: { mode: storage.config.mode, state: await storage.state.status(), blob: storage.blob.status(), secret: storage.secret.status(), kms: storage.kms.status() } },
           foreman: { configured: profiles.some((profile) => profile.role === "foreman"), setup_required: !profiles.some((profile) => profile.role === "foreman"), runtime: profiles.find((profile) => profile.role === "foreman")?.runtime ?? null, model: profiles.find((profile) => profile.role === "foreman")?.model ?? null, profile: profiles.find((profile) => profile.role === "foreman") ?? null }, secrets: [], constitution: { available: false, status: "unavailable" }, operator_signals: signals,
         };
@@ -117,7 +117,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         return response({ items: assets.slice(-listLimit(url.searchParams.get("limit"), 100)).reverse(), total: assets.length, olderCursor: null });
       }
       if (url.pathname === "/api/web/secrets" && method === "GET") return response(await business.listSecretRequests(url.searchParams.get("project_id") ?? undefined));
-      if (url.pathname === "/api/web/harnesses" && method === "GET") return response(officialHarnesses().map((item) => ({ id: item.id, name: item.displayName, kind: "agent-cli", source: "official", roles: ["operator", "foreman"], available: Boolean(Bun.which(item.executable)), host_available: Boolean(Bun.which(item.executable)), capabilities: { acp: item.transportPreference === "acp", resume: item.supportsResume, stream: true } })));
+      if (url.pathname === "/api/web/harnesses" && method === "GET") return response(officialHarnesses().map((item) => ({ id: item.id, name: item.displayName, kind: "agent-cli", source: "official", roles: ["operator", "foreman"], available: Boolean(Bun.which(resolveHarnessExecutable(item))), host_available: Boolean(Bun.which(resolveHarnessExecutable(item))), capabilities: { acp: item.transportPreference === "acp", resume: item.supportsResume, stream: true } })));
       if (url.pathname === "/api/web/harnesses/configure" && method === "POST") {
         const input = await body();
         if (typeof input.runtime !== "string" || typeof input.role !== "string" || typeof input.model !== "string" || !input.model.trim()) return response({ error: "runtime, role, and model are required" }, 400);

@@ -68,6 +68,13 @@ function resolveCredential(
     if (!url(baseUrl)) return;
     return { variable: "KIMI_API_KEY", value, baseUrl };
   }
+  if (id === "deepseek-harness") {
+    const value = (profile.secretRef ? secretValue : undefined) ?? process.env.MAO_FOREMAN_DEEPSEEK_API_KEY;
+    if (!value?.trim()) return;
+    const baseUrl = profile.baseUrl || process.env.MAO_FOREMAN_DEEPSEEK_BASE_URL || "https://api.deepseek.com/anthropic";
+    if (!url(baseUrl)) return;
+    return { variable: "DEEPSEEK_API_KEY", value, baseUrl };
+  }
   if (id !== "claude-code" && id !== "codex") return;
   const config = deploymentCredentials[id];
   const value = (profile.secretRef ? secretValue : undefined) ?? process.env[config.key];

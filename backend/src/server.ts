@@ -21,7 +21,7 @@ import { foremanCredentialAsync } from "./foreman-credentials";
 import { verifyHarness } from "./harness-verification";
 import { OperatorCoordinator, projectCredentialName, type OperatorCoordinatorOptions } from "./operator";
 import { operatorBindingView, parseOperatorBinding } from "./operator-binding";
-import { harnessEndpointEnv, officialHarness, officialHarnesses as harnessDefinitions, resolveOfficialHarness, supportsLocalProjectMounts, type OfficialSpawn } from "./harness";
+import { harnessEndpointEnv, officialHarness, officialHarnesses as harnessDefinitions, resolveHarnessExecutable, resolveOfficialHarness, supportsLocalProjectMounts, type OfficialSpawn } from "./harness";
 import type { AcpSpawn } from "./acp";
 import { validSessionTimeout } from "./harness-turn";
 import { captureBusinessKernel, kernelRunMetadata, loadBusinessKernel, materializeBusinessKernel } from "./business-kernel-bridge";
@@ -1805,8 +1805,8 @@ function staticResponse(pathname: string): Response {
 function officialHarnesses(profiles: readonly HarnessProfile[] = []) {
   return harnessDefinitions().map((definition) => ({
     id: definition.id, name: definition.displayName, kind: "agent-cli", source: "official",
-    roles: ["operator", "foreman"], available: Boolean(Bun.which(definition.executable)),
-    host_available: Boolean(Bun.which(definition.executable)),
+    roles: ["operator", "foreman"], available: Boolean(Bun.which(resolveHarnessExecutable(definition))),
+    host_available: Boolean(Bun.which(resolveHarnessExecutable(definition))),
     container_configured: profiles.some((profile) => profile.runtime === definition.id && Boolean(profile.image)),
     capabilities: { acp: definition.transportPreference === "acp", resume: definition.supportsResume, stream: true },
   }));
@@ -1818,9 +1818,9 @@ async function publicProfileAsync(profile?: HarnessProfile, readSecret?: (ref: s
   const credential = await foremanCredentialAsync(profile, readSecret);
   const operatorSecretConfigured = profile.role === "operator" && Boolean(secretRef && readSecret && await readSecret(secretRef));
   const configured = profile.role === "foreman"
-    ? (profile.executionMode === "trusted_container"
+    ? profile.executionMode === "trusted_container"
       ? Boolean(profile.image && (credential || profile.image))
-      : Boolean(credential || (!profile.image && resolveOfficialHarness(profile.runtime) && Bun.which(resolveOfficialHarness(profile.runtime)!.executable))))
+      : Boolean(credential || (!profile.image && resolveOfficialHarness(profile.runtime) && Bun.which(resolveHarnessExecutable(resolveOfficialHarness(profile.runtime)!))))
     : operatorSecretConfigured;
   const foremanRuntime = profile.role === "foreman"
     ? profile.executionMode === "native_host"

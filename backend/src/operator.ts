@@ -6,7 +6,7 @@ import { materialOutputRoot, type CollectedMaterialFile, type createMaterialFile
 import { projectSourceFacts } from "./project-sources";
 import type { PrepareProjectSources, PreparedProjectSources } from "./project-source-mounts";
 import { AcpTransport, defaultAcpSpawn, type AcpSpawn } from "./acp";
-import { OfficialCliTransport, requireDeclaredTransport, harnessControlPlaneRoot, harnessEndpointEnv, type HarnessEvent, type OfficialSpawn } from "./harness";
+import { OfficialCliTransport, requireDeclaredTransport, harnessControlPlaneRoot, harnessEndpointEnv, resolveHarnessExecutable, type HarnessEvent, type OfficialSpawn } from "./harness";
 import { HarnessTurn } from "./harness-turn";
 import { resolveOperatorBinding } from "./operator-binding";
 import { createUnitRunOwner, unitRunOwnerExited, unitRunProcessScope } from "./unit-run-owner";
@@ -211,7 +211,7 @@ export class OperatorCoordinator {
     const sessionId = `${definition.id}:${unitRun.id}`;
     const acpAvailable = Boolean(
       this.options.acpSpawn || process.env.MAO_ACP_AVAILABLE === "1" || profile.image
-        || (definition.transportPreference === "acp" && Bun.which(definition.executable)),
+        || (definition.transportPreference === "acp" && Boolean(Bun.which(resolveHarnessExecutable(definition, profile.image)))),
     );
     let useAcp: boolean;
     try {
