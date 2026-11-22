@@ -203,7 +203,8 @@ export class Warehouse {
     const row = this.db.query("SELECT * FROM beans WHERE id = ?").get(id) as any;
     if (!row) throw new FactoryError("BEAN_NOT_FOUND", `Bean ${id} 不存在`, { beanId: id });
     const payload = (this.db.query("SELECT path,digest,size,media_type FROM payload_files WHERE bean_id = ? ORDER BY position, path").all(id) as any[]).map((item) => ({ path: item.path, digest: item.digest, size: item.size, mediaType: item.media_type }));
-    return { id: row.id, type: row.type, meta: jsonParse(row.meta_json), facts: jsonParse(row.facts_json), payload, sealed: Boolean(row.sealed), createdAt: row.created_at, ...(row.expired_at ? { expiredAt: row.expired_at } : {}) };
+    const sealed = row.sealed === true || row.sealed === 1 || row.sealed === "1";
+    return { id: row.id, type: row.type, meta: jsonParse(row.meta_json), facts: jsonParse(row.facts_json), payload, sealed, createdAt: row.created_at, ...(row.expired_at ? { expiredAt: row.expired_at } : {}) };
   }
   list(options: { typePrefix?: string; sealedOnly?: boolean; includeExpired?: boolean } = {}): Bean[] {
     const clauses: string[] = [];
@@ -221,7 +222,8 @@ export class Warehouse {
         if (!row) throw new FactoryError("BEAN_NOT_FOUND", `Bean ${id} 不存在`, { beanId: id });
         const factsJson = canonicalJson(facts);
         const firstSeal = this.db.query("SELECT 1 FROM seals WHERE bean_id = ? LIMIT 1").get(id);
-        if (!firstSeal && !row.sealed) {
+        const sealed = row.sealed === true || row.sealed === 1 || row.sealed === "1";
+        if (!firstSeal && !sealed) {
           this.db.query("UPDATE beans SET facts_json = ?, sealed = 1 WHERE id = ?").run(factsJson, id);
           this.db.query("INSERT INTO seals (bean_id,job_id,report_digest,facts_json,sealed_at) VALUES (?,?,?,?,?)").run(id, jobId, reportDigest, factsJson, utcIso(this.clock.now()));
         } else if (row.facts_json !== factsJson) throw new FactoryError("FACTS_CONFLICT", "封存 facts 与首次封存不一致", { beanId: id });
@@ -312,7 +314,8 @@ export class Warehouse {
         if (beanId(row.type, meta, publishedOrder) !== row.id && beanId(row.type, meta, legacyOrder) !== row.id) problems.push({ kind: "id_mismatch", path: "", bean_id: row.id, digest: expected });
       }
       const hasSeal = Boolean(this.db.query("SELECT 1 FROM seals WHERE bean_id = ? LIMIT 1").get(row.id));
-      if (Boolean(row.sealed) !== hasSeal) problems.push({ kind: "seal_flag", path: "", bean_id: row.id, digest: "" });
+      const sealed = row.sealed === true || row.sealed === 1 || row.sealed === "1";
+      if (sealed !== hasSeal) problems.push({ kind: "seal_flag", path: "", bean_id: row.id, digest: "" });
       if (!row.sealed && row.facts_json !== canonicalJson({})) problems.push({ kind: "facts_unsealed", path: "", bean_id: row.id, digest: "" });
     }
     return problems.sort((a, b) => [a.kind, a.path, a.bean_id, a.digest].join("\0").localeCompare([b.kind, b.path, b.bean_id, b.digest].join("\0")));

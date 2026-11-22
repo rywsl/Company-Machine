@@ -108,7 +108,17 @@ abstract class CliStateProvider implements StateProvider {
   private runImmediate(sql: string): string {
     this.dsn();
     if (!Bun.which(this.command)) throw new ProviderError("PROVIDER_UNAVAILABLE", `${this.command} is not installed`, { reason: "command-not-found" });
-    return outputText(Bun.spawnSync(this.argv(sql), { stdout: "pipe", stderr: "pipe", env: this.environment() }));
+    try {
+      return outputText(Bun.spawnSync(this.argv(sql), { stdout: "pipe", stderr: "pipe", env: this.environment() }));
+    } catch (error) {
+      // MySQL has no CREATE INDEX IF NOT EXISTS form. Legacy initialization is
+      // intentionally repeatable, so an already-created index is a successful
+      // no-op at this provider boundary.
+      const reason = error instanceof ProviderError && error.detail && typeof error.detail.reason === "string"
+        ? error.detail.reason : error instanceof Error ? error.message : String(error);
+      if (this.kind === "mysql" && /duplicate key name|already exists/i.test(reason)) return "";
+      throw error;
+    }
   }
 
   protected environment(): Record<string, string> {
@@ -257,7 +267,7 @@ export class PostgresStateProvider extends CliStateProvider {
     try {
       if (dsn.startsWith("postgres://") || dsn.startsWith("postgresql://")) database = new URL(dsn).pathname.slice(1) || undefined;
     } catch { throw new ProviderError("PROVIDER_CONFIG_INVALID", "PostgreSQL DSN is invalid"); }
-    return [...this.commandPrefix("MAO_POSTGRES_COMMAND_PREFIX"), this.command, "-X", "-q", "-t", "-A", "-F", "\t", "-v", "ON_ERROR_STOP=1", ...(database ? ["-d", database] : []), "-c", sql];
+    return [this.command, ...this.commandPrefix("MAO_POSTGRES_COMMAND_PREFIX"), "-X", "-q", "-t", "-A", "-F", "\t", "-v", "ON_ERROR_STOP=1", ...(database ? ["-d", database] : []), "-c", sql];
   }
   protected environment(): Record<string, string> {
     const env = { ...this.env } as Record<string, string>;
@@ -314,7 +324,7 @@ export class MysqlStateProvider extends CliStateProvider {
   protected argv(sql: string): string[] {
     const dsn = this.dsn();
     const prefix = this.commandPrefix("MAO_MYSQL_COMMAND_PREFIX");
-    const args = [...prefix, this.command, "--batch", "--raw", "--protocol=TCP"];
+    const args = [this.command, ...prefix, "--batch", "--raw", "--protocol=TCP"];
     if (!prefix.length && dsn.startsWith("mysql://")) {
       try {
         const url = new URL(dsn);
@@ -361,7 +371,10 @@ export class MysqlStateProvider extends CliStateProvider {
     const headers = lines.shift()!.split("\t");
     return lines.map((line) => {
       const values = line.split("\t");
-      return Object.fromEntries(headers.map((header, index) => [header, values[index] ?? null]));
+      return Object.fromEntries(headers.map((header, index) => {
+        const value = values[index];
+        return [header, value === undefined || value === "NULL" ? null : value];
+      }));
     });
   }
 }
@@ -376,6 +389,10 @@ function normalizeSql(sql: string, dialect: "postgres" | "mysql"): string {
   // Give those keys an explicit provider-native generator before the SQL reaches
   // a remote database. Without this, PostgreSQL rejects an omitted INTEGER PK
   // and MySQL inserts NULL into a non-auto-increment key.
+  // A singleton guard such as `CHECK (id = 1)` cannot reference a MySQL
+  // AUTO_INCREMENT column. Keep that key explicit because callers insert the
+  // singleton value themselves.
+  if (dialect === "mysql") value = value.replace(/\bINTEGER\s+PRIMARY\s+KEY(?=\s+CHECK\s*\(\s*id\s*=\s*1\s*\))/gi, "BIGINT PRIMARY KEY");
   value = value.replace(/\bINTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT\b/gi, dialect === "postgres" ? "BIGSERIAL PRIMARY KEY" : "BIGINT AUTO_INCREMENT PRIMARY KEY");
   value = value.replace(/\bINTEGER\s+PRIMARY\s+KEY\b/gi, dialect === "postgres" ? "BIGSERIAL PRIMARY KEY" : "BIGINT AUTO_INCREMENT PRIMARY KEY");
   if (dialect === "mysql") {
@@ -383,18 +400,27 @@ function normalizeSql(sql: string, dialect: "postgres" | "mysql"): string {
     // identifiers because SQLite permits it, so narrow only identifier-like
     // columns that participate in keys or indexes. JSON and payload columns
     // remain TEXT and keep their original capacity.
-    value = value.replace(/\b(?:id|name|kind|type|station|station_name|epoch|job_id|run_id|node_id|bean_id|line|port|direction|state|phase|pool|status|key|idempotency_key|path|digest|report_digest|target|at|created_at|updated_at)\s+TEXT\b/gi, (column) => `${column.split(/\s+/)[0]} VARCHAR(255)`);
+    value = value.replace(/\b(?:id|name|kind|type|station|station_name|epoch|job_id|job_key|run_id|node_id|bean_id|line|port|direction|state|phase|pool|status|scope|subject|value|reason|from_type|to_type|guarantees|requires|key|idempotency_key|path|digest|report_digest|target|at|created_at|updated_at)\s+TEXT\b/gi, (column) => `${column.split(/\s+/)[0]} VARCHAR(255)`);
     value = value.replace(/\bkey\s+(VARCHAR\(255\)|TEXT)\b/gi, "`key` $1");
     value = value.replace(/\b(SELECT|WHERE|AND|OR|ORDER\s+BY|GROUP\s+BY)\s+key\b/gi, "$1 `key`");
     value = value.replace(/([,(])\s*key\b/gi, "$1 `key`");
+    // `trigger` is a reserved word in MySQL but remains an ordinary business
+    // column in the legacy schema. Quote column positions while leaving CREATE
+    // TRIGGER statements and string literals untouched.
+    value = value.replace(/([,(]\s*)trigger\b/gi, "$1`trigger`");
+    value = value.replace(/(\bSET\s+)trigger\b/gi, "$1`trigger`");
+    value = value.replace(/\b(SELECT|WHERE|AND|OR|ORDER\s+BY|GROUP\s+BY)\s+trigger\b/gi, "$1 `trigger`");
+    value = value.replace(/([,(]\s*)by\b/gi, "$1`by`");
+    value = value.replace(/\b(SELECT|WHERE|AND|OR|ORDER\s+BY|GROUP\s+BY)\s+by\b/gi, "$1 `by`");
   }
   value = value.replace(/\bAUTOINCREMENT\b/gi, dialect === "postgres" ? "" : "AUTO_INCREMENT");
+  if (dialect === "mysql") value = value.replace(/\b(?:TEXT|LONGTEXT)\b(\s+NOT NULL)?\s+DEFAULT\s+('[^']*')/gi, (_match, required = "", defaultValue: string) => `VARCHAR(4096)${required} DEFAULT ${defaultValue}`);
   value = value.replace(/CREATE\s+(?:UNIQUE\s+)?INDEX[^;]*(?:json_valid|CASE\s+WHEN)[^;]*;?/gi, "");
+  if (dialect === "mysql") value = value.replace(/CREATE\s+(?:UNIQUE\s+)?INDEX[^;]*\bWHERE\b[^;]*;?/gi, "");
   value = value.replace(/UPDATE\s+[^;]*json_set[^;]*;?/gi, "");
   if (dialect === "mysql") value = value.replace(/(CREATE\s+(?:UNIQUE\s+)?INDEX)\s+IF\s+NOT\s+EXISTS\s+/gi, "$1 ");
   if (dialect === "mysql") value = value.replace(/\bINSERT\s+OR\s+IGNORE\b/gi, "INSERT IGNORE");
   else value = value.replace(/\bINSERT\s+OR\s+IGNORE\b/gi, "INSERT");
-  if (dialect === "mysql") value = value.replace(/"([A-Za-z_][A-Za-z0-9_]*)"/g, "`$1`");
   return value;
 }
 

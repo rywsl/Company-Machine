@@ -94,14 +94,14 @@ function decodeRun(row: RunRow): Run {
     inputs: JSON.parse(row.inputs), variants: JSON.parse(row.variants), budgetCapUsd: row.budget_cap_usd,
     spentUsd: row.spent_usd, reservedUsd: row.reserved_usd, outputs: JSON.parse(row.outputs),
     error: row.error === null ? null : JSON.parse(row.error), trigger: JSON.parse(row.trigger),
-    rebuiltFrom: row.rebuilt_from, useCache: Boolean(row.use_cache), sinkMode: row.sink_mode,
+    rebuiltFrom: row.rebuilt_from, useCache: row.use_cache === true || row.use_cache === 1 || row.use_cache === "1", sinkMode: row.sink_mode,
     createdAt: row.created_at, updatedAt: row.updated_at,
   };
 }
 
 function decodeNode(row: NodeRow): RunNode {
   return {
-    runId: row.run_id, nodeId: row.node_id, state: row.state, jobId: row.job_id, cacheHit: Boolean(row.cache_hit),
+    runId: row.run_id, nodeId: row.node_id, state: row.state, jobId: row.job_id, cacheHit: row.cache_hit === true || row.cache_hit === 1 || row.cache_hit === "1",
     outputs: JSON.parse(row.outputs), params: row.params === null ? null : JSON.parse(row.params), reservedUsd: row.reserved_usd,
     error: row.error === null ? null : JSON.parse(row.error), updatedAt: row.updated_at,
   };
