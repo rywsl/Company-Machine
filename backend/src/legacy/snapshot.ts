@@ -168,10 +168,14 @@ export class RegistrySnapshotStore {
     const { root: _resultRoot, registry, compiledSites: _compiledSites, ...result } = snapshot.result;
     const { root: _registryRoot, ...parsedRegistry } = registry;
     const payload = canonicalJson(clone({ version: 1, result: { ...result, registry: parsedRegistry } }));
-    const inserted = this.db.query(`
-      INSERT INTO registry_snapshots (epoch, tree_digest, payload, payload_digest) VALUES (?, ?, ?, ?)
-      ON CONFLICT(epoch) DO NOTHING RETURNING epoch
-    `).get(tree.epoch, tree.digest, payload, frozenDigest(tree.digest, payload));
+    let inserted = false;
+    this.db.transaction(() => {
+      if (!this.find(tree.epoch)) {
+        this.db.query("INSERT INTO registry_snapshots (epoch, tree_digest, payload, payload_digest) VALUES (?, ?, ?, ?)")
+          .run(tree.epoch, tree.digest, payload, frozenDigest(tree.digest, payload));
+        inserted = true;
+      }
+    }).immediate();
     if (inserted && root !== undefined) return snapshot;
     if (inserted) {
       const frozenRoot = `registry:${tree.epoch}`;

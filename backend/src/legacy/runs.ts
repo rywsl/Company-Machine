@@ -379,9 +379,10 @@ export class RunStore {
       const now = this.now();
       this.reserveWaiting(run, controller, remainingBudget, now);
       const next = this.db.query<{ ord: number }>("SELECT COALESCE(MAX(ord), -1) + 1 AS ord FROM run_nodes WHERE run_id = ?").get(runId)!.ord;
-      const insert = this.db.query(`INSERT INTO run_nodes (run_id, node_id, ord, state, updated_at)
-        VALUES (?, ?, ?, 'WAITING', ?) ON CONFLICT (run_id, node_id) DO NOTHING`);
-      instanceIds.forEach((id, index) => insert.run(runId, id, next + index, now));
+      const insert = this.db.query("INSERT INTO run_nodes (run_id, node_id, ord, state, updated_at) VALUES (?, ?, ?, 'WAITING', ?)");
+      instanceIds.forEach((id, index) => {
+        if (!this.db.query("SELECT 1 FROM run_nodes WHERE run_id=? AND node_id=?").get(runId, id)) insert.run(runId, id, next + index, now);
+      });
     }).immediate();
   }
 
@@ -450,10 +451,9 @@ export class RunStore {
                              reserved_usd = 0, error = NULL, updated_at = ?
         WHERE run_id = ? AND node_id = ?
       `).run(job.id, canonicalJson(options.params), canonicalJson(job.outputs), now, runId, nodeId);
-      this.db.query(`
-        INSERT INTO run_node_jobs (run_id, node_id, job_id, created_at) VALUES (?, ?, ?, ?)
-        ON CONFLICT (run_id, node_id, job_id) DO NOTHING
-      `).run(runId, nodeId, job.id, now);
+      if (!this.db.query("SELECT 1 FROM run_node_jobs WHERE run_id=? AND node_id=? AND job_id=?").get(runId, nodeId, job.id)) {
+        this.db.query("INSERT INTO run_node_jobs (run_id, node_id, job_id, created_at) VALUES (?, ?, ?, ?)").run(runId, nodeId, job.id, now);
+      }
       this.db.query("UPDATE runs SET reserved_usd = MAX(0, reserved_usd - ?), updated_at = ? WHERE id = ?")
         .run(node.reservedUsd, now, runId);
       this.nodeEvent(node, "DONE", job.id, now, true);

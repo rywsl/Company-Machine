@@ -267,7 +267,11 @@ export class EpochStore {
     if (commit === null) db.query("DELETE FROM epoch_pointers WHERE name = ?").run(name);
     else {
       if (!this.find(commit)) throw new FactoryError("EPOCH_NOT_FOUND", "epoch 还没有构建", { commit });
-      db.query('INSERT INTO epoch_pointers (name, "commit") VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET "commit" = excluded."commit"').run(name, commit);
+      if (db.query('SELECT 1 FROM epoch_pointers WHERE name=?').get(name)) {
+        db.query('UPDATE epoch_pointers SET "commit"=? WHERE name=?').run(commit, name);
+      } else {
+        db.query('INSERT INTO epoch_pointers (name, "commit") VALUES (?, ?)').run(name, commit);
+      }
     }
     this.event("epoch.pointer", { name, from, to: commit, ...change });
   }
