@@ -40,6 +40,9 @@ export class TriggerEngine {
       CREATE TABLE IF NOT EXISTS trigger_pending (
         seq INTEGER PRIMARY KEY, bean_id TEXT NOT NULL UNIQUE
       );
+      DROP TRIGGER IF EXISTS enqueue_trigger_on_seal;
+      DROP TRIGGER IF EXISTS enqueue_trigger_on_label_insert;
+      DROP TRIGGER IF EXISTS enqueue_trigger_on_label_change;
       CREATE TRIGGER IF NOT EXISTS enqueue_trigger_on_seal
         AFTER UPDATE OF sealed ON beans WHEN NEW.sealed = 1 AND OLD.sealed <> 1 BEGIN
           UPDATE legacy_sequences SET value = value + 1 WHERE name = 'trigger_pending';
