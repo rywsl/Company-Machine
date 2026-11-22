@@ -36,6 +36,8 @@ Legacy `Context`、`JobStore`、`RunStore`、`Snapshot` 和 Schema introspection
 
 Legacy `job_events` 使用持久化 `seq` 和 `legacy_sequences`，调度保护与触发器游标按 `seq` 查询。历史数据库启动时会为缺少序号的事件补齐稳定序列。运行预算更新、状态时间窗口和事件日期过滤在 TypeScript 或 ISO 范围比较中完成，业务 SQL 不依赖 SQLite 的多参数 `MAX`、`julianday`、`date` 或隐式 `rowid`。
 
+Warehouse 的 `payload_files.position` 保存 Bean 内容寻址所需的 UTF-8 字节顺序。迁移会识别旧版 locale 排序的 Bean，并在校验时接受其历史摘要，新的 Bean 使用显式 position，读取和物化不依赖数据库默认排序规则。
+
 `--all` 按 SQLite、PostgreSQL、MySQL 顺序执行并分别关闭连接池，避免兼容性结果依赖跨 provider 的连接池并发。CLI 入口使用显式事件循环保持并在报告写出后退出，确保 Bun.SQL MySQL 连接池在 Windows 和 Linux 上都能完成异步查询。MySQL 的 `trigger` 保留字只由 Provider 在忽略字符串、注释和已有引用后转义，业务 Repository 继续使用统一字段名。MySQL schema 的索引和默认值转换只存在于异步迁移边界，重复初始化视为成功。
 
 ## 6. 错误
