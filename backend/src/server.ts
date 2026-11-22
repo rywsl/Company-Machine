@@ -28,6 +28,7 @@ import { captureBusinessKernel, kernelRunMetadata, loadBusinessKernel, materiali
 import { createBusinessKernelExecution } from "./business-kernel-bridge";
 import { MachineExecutor } from "./machine-executor";
 import { Context } from "./legacy/context";
+import { hasTable } from "./legacy/schema";
 import type { ContainerProvider } from "../runtime/podman";
 import { EpochStore } from "./legacy/registry-epochs";
 import { readGovernedRegistry } from "./legacy/registry-config";
@@ -681,7 +682,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         if (typeof provider.open !== "function") throw new Error(`${runtimeProvider(runtime)} does not expose a ContainerProvider for MAO Runner`);
         const legacyRunId = typeof run.metadata.legacy_run_id === "string" ? run.metadata.legacy_run_id : undefined;
         if (recovering && !legacyRunId) throw new Error("CONTROL_PLANE_RESTART: legacy Run ID was not persisted");
-        context = Context.open(root, { clock: store.clock, blob: storage.blob });
+        context = Context.open(root, { clock: store.clock, database: store.db, blob: storage.blob });
         activeKernelContexts.set(unitRunId, context);
         const executableKernel = { ...kernel, inputs: await resolveKernelInputs(system.id, context, frozenInputs) };
         const execution = createBusinessKernelExecution(context, provider, (signal, resume) => {
@@ -2314,7 +2315,7 @@ async function factoryRegistrySnapshot(store: SqliteStore, storageRoot: string):
   if (!configured) return undefined;
   let context: Context | undefined;
   try {
-    context = Context.open(storageRoot, { clock: store.clock });
+    context = Context.open(storageRoot, { clock: store.clock, database: store.db });
     const epochs = await EpochStore.open(context, { registry: configured });
     const active = epochs.pointers().active;
     if (active) return await epochs.materialize(active);
@@ -2345,8 +2346,7 @@ function legacyRunsForLine(store: SqliteStore, line: string): LegacyLineRun[] {
   const database = store.legacy ?? store.db;
   const short = line.includes(":") ? line.slice(line.indexOf(":") + 1) : line;
   try {
-    const available = database.query<{ name: string }>("SELECT name FROM sqlite_schema WHERE type='table' AND name='runs'").get();
-    if (!available) return [];
+    if (!hasTable(database, "runs")) return [];
     return database.query<any>("SELECT id,line,state,created_at,updated_at FROM runs WHERE line IN (?, ?) ORDER BY created_at, id").all(line, short).map((row: any) => ({
       id: String(row.id), line: String(row.line), state: String(row.state), createdAt: String(row.created_at), updatedAt: String(row.updated_at),
     }));
