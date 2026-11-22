@@ -8,7 +8,7 @@ import type { Context } from "./context";
 import { FactoryError } from "./errors";
 import { readMailboxJson } from "./factoryctl";
 import { canonicalJson, parseDuration, randomUuid, utcIso } from "./foundation";
-import { JobStore, type Job } from "./jobs";
+import { appendJobEvent, JobStore, type Job } from "./jobs";
 import { sandboxResources } from "./sandbox";
 import { stationNetwork } from "./sandbox-egress";
 import type { Snapshot } from "./snapshot";
@@ -72,8 +72,7 @@ function decode(row: ReceiptRow): Receipt {
 }
 
 function recordEvent(context: Context, jobId: string, kind: string, data: unknown): void {
-  context.db.query("INSERT INTO job_events (id,job_id,kind,data,at) VALUES (?,?,?,?,?)")
-    .run(context.ids.new("event"), jobId, kind, canonicalJson(data), utcIso(context.clock.now()));
+  appendJobEvent(context.db, context.ids, jobId, kind, data, utcIso(context.clock.now()));
 }
 
 export function recordSourceProvenance(context: Context, job: Job, outputs: Job["outputs"]): void {
