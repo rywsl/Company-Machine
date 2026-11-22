@@ -6,7 +6,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { dirname, extname, join, normalize, resolve } from "node:path";
 import { RandomIds, canonicalBytes, digestBytes, type Clock } from "./legacy/foundation";
 import { Warehouse } from "./legacy/warehouse";
-import type { Artifact, BusinessConversion, BusinessSystem, Event, HarnessProfile, TalkMessage } from "./models";
+import type { Artifact, BusinessConversion, BusinessSystem, Event, HarnessProfile, OperatorSignalKind, OperatorSignalSeverity, TalkMessage } from "./models";
 import type { RuntimeHealth } from "../runtime/podman";
 import { selectedContainerProvider } from "../runtime/selected";
 import { LocalSecretProvider, ProviderError, SqliteStateProvider, type StorageProviders } from "./storage";
@@ -32,6 +32,7 @@ import type { ContainerProvider } from "../runtime/podman";
 import { EpochStore } from "./legacy/registry-epochs";
 import { readGovernedRegistry } from "./legacy/registry-config";
 import { loadSnapshot, type Snapshot } from "./legacy/snapshot";
+import { RuntimeRevisionStore } from "./runtime-revisions";
 
 function defaultHeaders(): Record<string, string> {
   return { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
@@ -192,6 +193,21 @@ function talkScopeMetadata(body: Record<string, unknown>, principal: AuthPrincip
     return { error: { code: "SCOPE_INVALID", message: "项目不属于指定业务系统" }, status: 400 };
   }
   const systemId = requestedSystem ?? project?.businessSystemId;
+  const runId = typeof body.run_id === "string" && body.run_id.length > 0 ? body.run_id : undefined;
+  const feedback = typeof body.feedback === "string" && body.feedback.trim().length > 0 ? redactText(body.feedback.trim()) : undefined;
+  const artifactRefs = Array.isArray(body.artifact_refs) ? body.artifact_refs.filter((item): item is string => typeof item === "string" && item.length > 0) : undefined;
+  const materialRefs = Array.isArray(body.material_refs) ? body.material_refs.filter((item): item is string => typeof item === "string" && item.length > 0) : undefined;
+  if (body.artifact_refs !== undefined && !artifactRefs) return { error: { error: "artifact_refs must be an array of references" }, status: 400 };
+  if (body.material_refs !== undefined && !materialRefs) return { error: { error: "material_refs must be an array of references" }, status: 400 };
+  if (runId) {
+    const run = store.getBusinessRun(runId);
+    if (!run) return { error: { error: "run was not found" }, status: 404 };
+    if (systemId && run.businessSystemId !== systemId) return { error: { code: "SCOPE_INVALID", message: "运行不属于指定业务系统" }, status: 400 };
+  }
+  if (systemId && [...(artifactRefs ?? []), ...(materialRefs ?? [])].length) {
+    const invalid = store.invalidBusinessInputRefs(systemId, [...(artifactRefs ?? []), ...(materialRefs ?? [])]);
+    if (invalid.length) return { error: { error: "referenced records must belong to the current business system", detail: { refs: invalid } }, status: 400 };
+  }
   if (principal?.scoped) {
     if (systemId && !canAccessBusinessSystem(principal, store, systemId)) return { error: { code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, status: 403 };
     if (requestedProject && !canAccessProject(principal, store, requestedProject)) return { error: { code: "FORBIDDEN_SCOPE", message: "当前凭据没有该项目权限" }, status: 403 };
@@ -199,7 +215,11 @@ function talkScopeMetadata(body: Record<string, unknown>, principal: AuthPrincip
       return { error: { code: "SCOPE_REQUIRED", message: "范围凭据的厂长消息需要业务系统或项目上下文" }, status: 400 };
     }
   }
-  return { metadata: { ...(systemId ? { business_system_id: systemId } : {}), ...(requestedProject ? { project_id: requestedProject } : {}) } };
+  return { metadata: {
+    ...(systemId ? { business_system_id: systemId } : {}), ...(requestedProject ? { project_id: requestedProject } : {}),
+    ...(runId ? { run_id: runId } : {}), ...(artifactRefs?.length ? { artifact_refs: artifactRefs } : {}),
+    ...(materialRefs?.length ? { material_refs: materialRefs } : {}), ...(feedback ? { feedback } : {}),
+  } };
 }
 
 function talkEnvelopeVisible(principal: AuthPrincipal, store: SqliteStore, envelope: { messageId: string }): boolean {
@@ -235,6 +255,7 @@ export interface BackendApp {
   storage: StorageProviders;
   foreman: ForemanCoordinator;
   operator: OperatorCoordinator;
+  runtimeRevisions: RuntimeRevisionStore;
   registerRepository: RegisterRepository;
   recoverQueuedWork(): void;
   fetch(request: Request): Response | Promise<Response>;
@@ -271,7 +292,7 @@ interface BackendAppOptions {
   vault?: VaultAccess;
   storageRoot?: string;
   foreman?: { cwd?: string; spawn?: OfficialSpawn; acpSpawn?: AcpSpawn; prepareSources?: PrepareProjectSources };
-  operator?: Pick<OperatorCoordinatorOptions, "cwd" | "spawn" | "acpSpawn" | "materialStage" | "prepareSources">;
+  operator?: Pick<OperatorCoordinatorOptions, "cwd" | "spawn" | "acpSpawn" | "materialStage" | "prepareSources" | "platformContractRoot" | "operatorMailbox">;
   harnessVerificationTimeoutMs?: number;
   dispatchWork?: boolean;
   clock?: Clock;
@@ -312,6 +333,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     });
   }
   const events = new EventBus(store);
+  const runtimeRevisions = new RuntimeRevisionStore(store);
   const eventStreams = new AbortController();
   let uploadWarehouse: Warehouse | undefined;
   const uploads = () => uploadWarehouse ??= new Warehouse(storageRoot, store.db, store.clock, new RandomIds(), storage.blob);
@@ -383,6 +405,11 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   }, [storageRoot, databasePath(store.dbPath), databasePath(store.legacyPath)], { cloneRepositories: false, strict: true, ...sourceOptions });
   const foreman = new ForemanCoordinator({
     store, events, ...options.foreman, ensureRuntime,
+    runtimeContext: (businessSystemId) => ({
+      revisions: runtimeRevisions.list(businessSystemId),
+      controls: runtimeRevisions.controls(businessSystemId),
+      improvements: runtimeRevisions.listImprovements(businessSystemId),
+    }),
     readSecret: (ref) => storage.secret.get(ref),
     factoryEnv: { FACTORY_ROOT: storageRoot, FACTORY_DB_PATH: databasePath(store.legacyPath), BUSINESS_DB_PATH: databasePath(store.dbPath) },
     fetchBusiness: (request) => fetch(request),
@@ -400,6 +427,13 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     store, events, materialStage: () => supportsLocalProjectMounts() ? createMaterialFileStage(uploads()) : undefined,
     ...options.operator, onProgress: dispatchOperatorRun, ensureRuntime, readSecret: (ref) => storage.secret.get(ref),
     prepareSources: options.operator?.prepareSources ?? (async (project) => supportsLocalProjectMounts() ? prepareSources(project) : undefined),
+    onForemanSignal: (signal) => {
+      const queued = store.enqueueOperatorSignal(signal);
+      for (const event of queued.events) events.notifyCommitted(event);
+      // Informational lifecycle records remain durable talk context. Only a
+      // capability boundary or requested action starts another Foreman turn.
+      if (!queued.duplicate && signal.requiresAction) dispatchForemanIfConfigured(queued.envelope.id);
+    },
   });
   const hasForeman = () => store.listHarnessProfiles().some((profile) => profile.role === "foreman");
   const foremanQueueState = (): { state: "accepted" | "waiting_foreman" | "waiting_foreman_runtime"; setup_required: boolean } => {
@@ -411,6 +445,22 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   };
   const dispatchForemanIfConfigured = (id: string) => {
     if (options.dispatchWork !== false && hasForeman()) runInBackground(foreman.dispatch(id));
+  };
+  const improvementFromTalk = (metadata: Record<string, unknown>) => {
+    const feedback = typeof metadata.feedback === "string" ? metadata.feedback.trim() : "";
+    const businessSystemId = typeof metadata.business_system_id === "string" ? metadata.business_system_id : undefined;
+    const artifactRefs = Array.isArray(metadata.artifact_refs) ? metadata.artifact_refs.filter((item): item is string => typeof item === "string" && item.length > 0) : [];
+    const materialRefs = Array.isArray(metadata.material_refs) ? metadata.material_refs.filter((item): item is string => typeof item === "string" && item.length > 0) : [];
+    if (!feedback || !businessSystemId || artifactRefs.length + materialRefs.length === 0) return undefined;
+    return runtimeRevisions.createImprovement({
+      businessSystemId,
+      projectId: typeof metadata.project_id === "string" ? metadata.project_id : undefined,
+      sourceRunId: typeof metadata.run_id === "string" ? metadata.run_id : undefined,
+      artifactRefs,
+      materialRefs,
+      feedback,
+      createdBy: "user",
+    });
   };
   const recoverStaleForemanClaims = () => {
     const configured = Number(process.env.MAO_FOREMAN_CLAIM_TIMEOUT_S ?? 900);
@@ -589,7 +639,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const unitRun = store.getUnitRun(runId, unitRunId);
       const run = store.getBusinessRun(runId);
       const system = run ? store.getBusinessSystem(run.businessSystemId) : undefined;
-      if (!unitRun || !run || !system || unitRun.status !== "running") return;
+      const unit = unitRun ? store.getBusinessUnit(unitRun.unitId) : undefined;
+      if (!unitRun || !run || !system || !unit || unitRun.status !== "running") return;
       let context: Context | undefined;
       try {
         const rawKernel = system.metadata.kernel && typeof system.metadata.kernel === "object" && !Array.isArray(system.metadata.kernel)
@@ -615,7 +666,25 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         context = Context.open(root, { clock: store.clock, blob: storage.blob });
         activeKernelContexts.set(unitRunId, context);
         const executableKernel = { ...kernel, inputs: await resolveKernelInputs(system.id, context, frozenInputs) };
-        const execution = createBusinessKernelExecution(context, provider);
+        const execution = createBusinessKernelExecution(context, provider, (signal) => {
+          const summary = typeof signal.summary === "string" ? signal.summary.trim() : "";
+          if (!summary) return;
+          const kinds = new Set(["permission_request", "secret_request", "resource_request", "blocked", "failed", "artifact_produced", "completed", "question"]);
+          const severities = new Set(["info", "warning", "blocking", "error"]);
+          const kind = typeof signal.kind === "string" && kinds.has(signal.kind) ? signal.kind as OperatorSignalKind : "question";
+          const severity = typeof signal.severity === "string" && severities.has(signal.severity) ? signal.severity as OperatorSignalSeverity : "blocking";
+          const queued = store.enqueueOperatorSignal({
+            runId, unitRunId, unitId: unitRun.unitId, businessSystemId: run.businessSystemId, projectId: unit.projectId,
+            kind, severity, summary, detail: typeof signal.detail === "string" ? signal.detail : undefined,
+            requiredResource: typeof signal.required_resource === "string" ? signal.required_resource : undefined,
+            requestedAction: typeof signal.requested_action === "string" ? signal.requested_action : undefined,
+            refs: Array.isArray(signal.refs) ? signal.refs.filter((item): item is string => typeof item === "string") : [],
+            source: "script", requiresAction: signal.requires_action !== false,
+            dedupeKey: `${unitRun.id}:${kind}:${typeof signal.required_resource === "string" ? signal.required_resource : summary}`,
+          });
+          for (const event of queued.events) events.notifyCommitted(event);
+          if (!queued.duplicate && signal.requires_action !== false) dispatchForemanIfConfigured(queued.envelope.id);
+        });
         const result = legacyRunId
           ? await execution.resume(executableKernel, legacyRunId)
           : await execution.start(executableKernel, (started) => {
@@ -844,6 +913,125 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const conversion = store.createBusinessConversion({ businessSystemId: conversionMatch[1], kind: redactText(body.kind), summary: redactText(body.summary), status: body.status === "running" || body.status === "completed" || body.status === "failed" ? body.status : "planned", inputs: portableValue(body.inputs ?? []) as string[], outputs: portableValue(body.outputs ?? []) as string[], producer: body.producer && typeof body.producer === "object" ? portableValue(body.producer) : undefined, metadata: body.metadata && typeof body.metadata === "object" ? portableValue(body.metadata) : {} });
       events.publish("business-conversion.created", conversion);
       return response(conversion, 201);
+    }
+    const improvementMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/improvements(?:\/([^/]+))?$/);
+    if (improvementMatch && request.method === "GET") {
+      const systemId = decodeURIComponent(improvementMatch[1]);
+      if (!store.getBusinessSystem(systemId)) return response({ error: "business system was not found" }, 404);
+      const item = improvementMatch[2] ? runtimeRevisions.getImprovement(decodeURIComponent(improvementMatch[2])) : undefined;
+      if (improvementMatch[2]) return item && item.businessSystemId === systemId ? response(item) : response({ error: "improvement request was not found" }, 404);
+      return response(runtimeRevisions.listImprovements(systemId));
+    }
+    if (improvementMatch?.[2] && request.method === "PATCH") {
+      if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以规划产物改进" }, 403);
+      const systemId = decodeURIComponent(improvementMatch[1]);
+      const improvementId = decodeURIComponent(improvementMatch[2]);
+      const current = runtimeRevisions.getImprovement(improvementId);
+      if (!current || current.businessSystemId !== systemId) return response({ error: "improvement request was not found" }, 404);
+      const body = await readJson(request);
+      const allowedDecisions = new Set(["retry", "new_run", "patch_machine", "patch_operator", "combined"]);
+      const decision = allowedDecisions.has(body.decision) ? body.decision as "retry" | "new_run" | "patch_machine" | "patch_operator" | "combined" : undefined;
+      const targetRunId = typeof body.target_run_id === "string" ? body.target_run_id : undefined;
+      let targetRun = targetRunId ? store.getBusinessRun(targetRunId) : undefined;
+      if (targetRunId && (!targetRun || targetRun.businessSystemId !== systemId)) return response({ error: "target run was not found in this business system" }, 404);
+      if (decision === "retry" && !targetRun && current.sourceRunId) targetRun = store.getBusinessRun(current.sourceRunId);
+      if (decision === "retry" && targetRun) {
+        const retried = store.retryBusinessRun(targetRun.id);
+        if (retried) { events.publish("business-run.retried", { ...retried, improvement_id: current.id }); dispatchOperatorRun(retried.id); targetRun = retried; }
+      } else if (decision === "new_run") {
+        const created = store.createBusinessRun(systemId, "improvement", { improvement_id: current.id, feedback: current.feedback }, current.materialRefs, true);
+        if (created) { events.publish("business-run.created", { ...created, improvement_id: current.id }); if (created.status === "queued") dispatchOperatorRun(created.id); targetRun = created; }
+      }
+      const updated = runtimeRevisions.updateImprovement(improvementId, { decision, targetRunId: targetRun?.id, status: decision ? "planned" : undefined });
+      events.publish("improvement.planned", updated ?? current);
+      return response(updated ?? current);
+    }
+    if (improvementMatch && !improvementMatch[2] && request.method === "POST") {
+      if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以提交产物改进请求" }, 403);
+      const systemId = decodeURIComponent(improvementMatch[1]);
+      if (!store.getBusinessSystem(systemId)) return response({ error: "business system was not found" }, 404);
+      const body = await readJson(request);
+      const feedback = typeof body.feedback === "string" ? redactText(body.feedback.trim()) : "";
+      if (!feedback) return response({ error: "feedback is required" }, 400);
+      const refs = (value: unknown) => Array.isArray(value) ? value.filter((item): item is string => typeof item === "string" && item.length > 0) : [];
+      const artifactRefs = refs(body.artifact_refs);
+      const materialRefs = refs(body.material_refs);
+      const invalid = store.invalidBusinessInputRefs(systemId, [...artifactRefs, ...materialRefs]);
+      if (invalid.length) return response({ error: "referenced records must belong to the current business system", detail: { refs: invalid } }, 400);
+      const projectId = typeof body.project_id === "string" ? body.project_id : undefined;
+      if (projectId && (!store.getProject(projectId) || store.getProject(projectId)?.businessSystemId !== systemId)) return response({ error: "project was not found in this business system" }, 404);
+      const sourceRunId = typeof body.source_run_id === "string" ? body.source_run_id : undefined;
+      const sourceRun = sourceRunId ? store.getBusinessRun(sourceRunId) : undefined;
+      if (sourceRunId && (!sourceRun || sourceRun.businessSystemId !== systemId)) return response({ error: "source run was not found in this business system" }, 404);
+      const requestRecord = runtimeRevisions.createImprovement({ businessSystemId: systemId, projectId, sourceRunId, artifactRefs, materialRefs, feedback, createdBy: principal?.role ?? "user" });
+      let talk: ReturnType<SqliteStore["enqueueForemanTalk"]>;
+      try {
+        talk = store.enqueueForemanTalk({
+          body: redactText(typeof body.text === "string" && body.text.trim() ? body.text.trim() : `请根据反馈改进产物：${feedback}`),
+          metadata: { business_system_id: systemId, ...(projectId ? { project_id: projectId } : {}), ...(sourceRunId ? { run_id: sourceRunId } : {}), artifact_refs: artifactRefs, material_refs: materialRefs, feedback, improvement_id: requestRecord.id },
+        });
+      } catch (error) {
+        runtimeRevisions.updateImprovement(requestRecord.id, { status: "failed" });
+        return response({ error: "failed to enqueue improvement request", detail: redactText(error instanceof Error ? error.message : String(error)) }, 500);
+      }
+      events.publish("improvement.requested", { ...requestRecord, talk_id: talk.message.id, foreman_inbox_id: talk.envelope.id });
+      for (const event of talk.events) events.notifyCommitted(event);
+      dispatchForemanIfConfigured(talk.envelope.id);
+      return response({ improvement: requestRecord, message: talk.message, foremanTurn: foreman.turnState(talk.envelope) }, 201);
+    }
+    const revisionMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/runtime\/(revisions|controls)(?:\/([^/]+))?$/);
+    if (revisionMatch && request.method === "GET") {
+      const systemId = decodeURIComponent(revisionMatch[1]);
+      if (!store.getBusinessSystem(systemId)) return response({ error: "business system was not found" }, 404);
+      if (revisionMatch[2] === "revisions") return response(runtimeRevisions.list(systemId));
+      const controls = runtimeRevisions.controls(systemId);
+      if (revisionMatch[3]) return response(controls.find((item) => item.id === decodeURIComponent(revisionMatch[3])) ?? { error: "runtime control was not found" }, controls.some((item) => item.id === decodeURIComponent(revisionMatch[3])) ? 200 : 404);
+      return response(controls);
+    }
+    if (revisionMatch && request.method === "POST") {
+      if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以控制运行时" }, 403);
+      const systemId = decodeURIComponent(revisionMatch[1]);
+      if (!store.getBusinessSystem(systemId)) return response({ error: "business system was not found" }, 404);
+      const body = await readJson(request);
+      if (revisionMatch[2] === "revisions") {
+        if (body.target_kind !== "machine" && body.target_kind !== "operator" || typeof body.target_id !== "string" || typeof body.patch_summary !== "string") return response({ error: "target_kind, target_id and patch_summary are required" }, 400);
+        const revision = runtimeRevisions.createRevision({ businessSystemId: systemId, targetKind: body.target_kind, targetId: body.target_id, parentRevisionId: typeof body.parent_revision_id === "string" ? body.parent_revision_id : undefined, capabilities: body.capabilities && typeof body.capabilities === "object" ? portableValue(body.capabilities) as Record<string, unknown> : {}, configuration: body.configuration && typeof body.configuration === "object" ? portableValue(body.configuration) as Record<string, unknown> : {}, patchSummary: redactText(body.patch_summary), patchDigest: typeof body.patch_digest === "string" ? body.patch_digest : undefined, createdBy: principal?.role ?? "foreman", activate: body.activate !== false });
+        events.publish("runtime.revision.created", revision);
+        return response(revision, 201);
+      }
+      if (body.target_kind !== "machine" && body.target_kind !== "operator" || typeof body.target_id !== "string" || body.kind !== "patch" && body.kind !== "restart") return response({ error: "target_kind, target_id and kind are required" }, 400);
+      const control = runtimeRevisions.requestControl({ businessSystemId: systemId, targetKind: body.target_kind, targetId: body.target_id, revisionId: typeof body.revision_id === "string" ? body.revision_id : undefined, kind: body.kind, scope: body.scope === "future" || body.scope === "running" ? body.scope : "queued", reason: redactText(typeof body.reason === "string" ? body.reason : "Foreman runtime control"), createdBy: principal?.role ?? "foreman" });
+      events.publish("runtime.control.requested", control);
+      return response(control, 201);
+    }
+    const controlStatusMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/runtime\/controls\/([^/]+)\/(apply|fail|cancel)$/);
+    if (controlStatusMatch && request.method === "POST") {
+      if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以更新运行时控制" }, 403);
+      const control = runtimeRevisions.controls(decodeURIComponent(controlStatusMatch[1])).find((item) => item.id === decodeURIComponent(controlStatusMatch[2]));
+      if (!control) return response({ error: "runtime control was not found" }, 404);
+      const status = controlStatusMatch[3] === "apply" ? "applied" : controlStatusMatch[3] === "fail" ? "failed" : "cancelled";
+      if (status === "applied" && control.kind === "restart") {
+        if (control.targetKind === "operator") await operator.restartUnit(control.targetId);
+        else await machineExecutor.restartUnit(control.targetId);
+        for (const run of store.listBusinessRuns(control.businessSystemId)) {
+          if (run.status !== "failed") continue;
+          const retried = store.retryBusinessRun(run.id);
+          if (retried) dispatchOperatorRun(retried.id);
+        }
+      }
+      if (status === "applied" && control.kind === "patch" && control.revisionId) {
+        const candidate = runtimeRevisions.list(control.businessSystemId, control.targetKind, control.targetId).find((item) => item.id === control.revisionId);
+        if (!candidate) return response({ error: "runtime revision was not found for this control" }, 404);
+        const revision = runtimeRevisions.activateRevision(control.revisionId);
+        if (!revision) return response({ error: "runtime revision was not found for this control" }, 404);
+        if (control.scope === "running") {
+          if (control.targetKind === "operator") await operator.restartUnit(control.targetId);
+          else await machineExecutor.restartUnit(control.targetId);
+        }
+      }
+      const updated = runtimeRevisions.markControl(control.id, status);
+      events.publish(`runtime.control.${status}`, updated ?? control);
+      return response(updated ?? control);
     }
     const exportMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/export$/);
     if (exportMatch && request.method === "GET") {
@@ -1078,8 +1266,12 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (typeof text !== "string" || text.length === 0) return response({ error: "body is required" }, 400);
       const scope = talkScopeMetadata(body, principal, store);
       if (scope.error) return response(scope.error, scope.status);
-      const { message, envelope, events: committed } = store.enqueueForemanTalk({ body: redactText(text), metadata: scope.metadata });
+      const metadata = { ...(scope.metadata ?? {}) };
+      const improvement = improvementFromTalk(metadata);
+      if (improvement) metadata.improvement_id = improvement.id;
+      const { message, envelope, events: committed } = store.enqueueForemanTalk({ body: redactText(text), metadata });
       for (const event of committed) events.notifyCommitted(event);
+      if (improvement) events.publish("improvement.requested", { ...improvement, talk_id: message.id, foreman_inbox_id: envelope.id });
       dispatchForemanIfConfigured(envelope.id);
       return response({ ...foremanQueueState(), message, foremanTurn: foreman.turnState(envelope) }, 201);
     }
@@ -1088,6 +1280,16 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       for (const message of store.legacyTalk()) messages.set(message.id, message);
       for (const message of store.listTalkMessages()) messages.set(message.id, message);
       return response([...messages.values()].sort((left, right) => left.createdAt.localeCompare(right.createdAt) || left.id.localeCompare(right.id)));
+    }
+    if (url.pathname === "/api/v1/operator/signals" && request.method === "GET") {
+      const requestedSystem = url.searchParams.get("business_system_id") ?? undefined;
+      if (principal?.scoped && principal.role !== "admin" && requestedSystem && !canAccessSystem(principal, requestedSystem)) {
+        return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
+      }
+      const systems = visibleBusinessSystemIds(principal, store);
+      const signals = store.listOperatorSignals(requestedSystem, Number(url.searchParams.get("limit") ?? 100))
+        .filter((signal) => !systems || systems.has(signal.businessSystemId));
+      return response(signals);
     }
     if (url.pathname === "/api/v1/talk/reply" && request.method === "POST") {
       const body = await readJson(request);
@@ -1392,8 +1594,12 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (typeof text !== "string" || text.length === 0) return response({ error: "text is required" }, 400);
       const scope = talkScopeMetadata(body, principal, store);
       if (scope.error) return response(scope.error, scope.status);
-      const { message, envelope, events: committed } = store.enqueueForemanTalk({ body: redactText(text), metadata: scope.metadata });
+      const metadata = { ...(scope.metadata ?? {}) };
+      const improvement = improvementFromTalk(metadata);
+      if (improvement) metadata.improvement_id = improvement.id;
+      const { message, envelope, events: committed } = store.enqueueForemanTalk({ body: redactText(text), metadata });
       for (const event of committed) events.notifyCommitted(event);
+      if (improvement) events.publish("improvement.requested", { ...improvement, talk_id: message.id, foreman_inbox_id: envelope.id });
       dispatchForemanIfConfigured(envelope.id);
       return response({ ...foremanQueueState(), message, eventCursor: store.latestEventSequence(), foremanTurn: foreman.turnState(envelope) }, 201);
     }
@@ -1422,10 +1628,14 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       })));
       const projectedProfiles = systems ? [] : await Promise.all(allProfiles.map((profile) => publicProfileAsync(profile, (ref) => storage.secret.get(ref))));
       const projectedForeman = systems ? null : await publicProfileAsync(foremanProfile, (ref) => storage.secret.get(ref));
+      const visibleSystems = systems ? [...systems] : store.listBusinessSystems().map((system) => system.id);
+      const improvements = visibleSystems.flatMap((systemId) => runtimeRevisions.listImprovements(systemId));
+      const runtimeRevisionsView = visibleSystems.flatMap((systemId) => runtimeRevisions.list(systemId));
+      const runtimeControls = visibleSystems.flatMap((systemId) => runtimeRevisions.controls(systemId));
       return response({ version: "backend-v1", connection: { state: "connected" }, status: { at: store.timestamp() },
         eventCursor, foremanTurns, pendingForemanReplies: foreman.pendingReplies(),
         graph: { factory: factoryGraph },
-        assets, logs, talk,
+        assets, logs, talk, improvements, runtime_revisions: runtimeRevisionsView, runtime_controls: runtimeControls,
         ...(assetPage && { assetTotal: assetPage.total, assetOlderCursor: "olderCursor" in assetPage ? assetPage.olderCursor : assetPage.older ? Buffer.from(JSON.stringify({ v: 1, ...assetPage.older })).toString("base64url") : null }),
         harnesses: projectedHarnesses, harness_profiles: projectedProfiles, secrets: secrets.map(publicSecretRequest),
         dependencies: { [provider]: runtimeDependency(health, provider), podman: provider === "podman" ? runtimeDependency(health, provider) : { state: "inactive", provider: "podman", message: "当前使用 Kiri" }, kiri: provider === "kiri" ? runtimeDependency(health, provider) : { state: "inactive", provider: "kiri", message: "当前使用 Podman" }, harnesses: officialHarnesses(allProfiles).map((item) => ({ id: item.id, name: item.name, state: item.available ? "available" : item.container_configured ? "configured" : "unavailable" })), storage: await probeStorageStatus(storage) },
@@ -1478,7 +1688,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     storage.state.close();
     store.close();
   };
-  return { store, events, vault, storage, foreman, operator, registerRepository, fetch, recoverQueuedWork, stop, shutdown };
+  return { store, events, vault, storage, foreman, operator, runtimeRevisions, registerRepository, fetch, recoverQueuedWork, stop, shutdown };
 }
 
 function staticResponse(pathname: string): Response {

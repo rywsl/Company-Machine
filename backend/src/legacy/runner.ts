@@ -79,7 +79,8 @@ export class Runner {
   readonly approvals: Approvals;
   readonly receipts: ReceiptStore;
 
-  constructor(readonly context: Context, readonly snapshot: Snapshot, readonly provider: ContainerProvider) {
+  constructor(readonly context: Context, readonly snapshot: Snapshot, readonly provider: ContainerProvider,
+    readonly options: { onOperatorSignal?: (signal: Record<string, unknown>) => void | Promise<void> } = {}) {
     this.jobs = new JobStore(context.db, context.clock, context.ids);
     this.approvals = new Approvals(context, snapshot, this.jobs);
     this.receipts = new ReceiptStore(context);
@@ -442,6 +443,19 @@ export class Runner {
     return new CtlServer(join(root, "ctl"), {
       handle: async ({ id, op, args }) => {
         if (op === "check") return this.preflight(job, sandbox, inputs, { id, op, args }, root);
+        if (op === "operator.signal") {
+          if (typeof args.summary !== "string" || !args.summary.trim() || args.summary.length > 4000
+            || (args.kind !== undefined && (typeof args.kind !== "string" || !/^[a-z][a-z0-9_.-]{0,63}$/.test(args.kind)))
+            || (args.detail !== undefined && typeof args.detail !== "string")) {
+            return { id, ok: false, result: null, error: { code: "CTL_REQUEST_INVALID", message: "消息参数不合法" } };
+          }
+          await this.options.onOperatorSignal?.({
+            id, job_id: job.id, attempt: job.attempt, station: job.station,
+            kind: args.kind ?? "question", summary: args.summary.trim(), detail: args.detail,
+            source: "script", requires_action: args.requires_action !== false, at: this.context.clock.now().toISOString(),
+          });
+          return { id, ok: true, result: { accepted: true, signal_id: id }, error: null };
+        }
         if (op !== "approval" || typeof args.kind !== "string" || typeof args.summary !== "string"
           || (args.cost_usd !== undefined && (typeof args.cost_usd !== "number" || !Number.isFinite(args.cost_usd) || args.cost_usd < 0))) {
           return { id, ok: false, result: null, error: { code: "CTL_REQUEST_INVALID", message: "请求参数不合法" } };

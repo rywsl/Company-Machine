@@ -3,6 +3,10 @@
 > 规范性文档，遵循 `spec/system/README.md`（下称 README）。任务：**M1-07**。
 > Bun 模块位于 `backend/src/legacy/operator.ts`。依据为 README D3、D10、第 4.3 节、第 4.8 节、factory-profile 第 4.2 节与 `plan/risks.md` 的 S1、S2。
 
+## 当前业务基座补充
+
+活动 Bun 业务 Operator 还通过 `backend/src/operator.ts` 运行官方 Harness。它与脚本 Operator 共用 `operator.signal` 文件邮箱，使用 `factoryctl ask --summary ...` 发送能力边界、权限、资源、失败和完成消息。消息只唤醒 Foreman，不创建人工审批或高风险通知。Machine 的内部工具组合和时序由 Operator 管理，业务 DAG 只保留最简 Machine、Operator 和物料关系。具体字段和生命周期见 `platform-contract.md` 与 `operator-signals.md`。
+
 ## Bun 接口
 
 - `renderBrief(snapshot, stationRef, { inputs, params, attempt, feedback, budgetUsd })` 输出 `{ task, factoryContract, markdown }`。配方通过 MRL 引用物料的 `facts`、`meta` 和参数。工厂契约列出物料只读目录、交付类型、保证、验收、预算和 `factoryctl` 提交指令。失败重试的反馈可加入 Markdown。调用参数要求正整数次数和有限预算。

@@ -48,6 +48,20 @@ export class MachineExecutor {
       .map(([, work]) => work));
   }
 
+  /** Interrupts one Machine unit and lets the caller re-dispatch its run. */
+  async restartUnit(unitId: string): Promise<void> {
+    const unit = this.options.store.getBusinessUnit(unitId);
+    if (!unit) return;
+    for (const run of this.options.store.listBusinessRuns(unit.businessSystemId)) {
+      for (const unitRun of this.options.store.listUnitRuns(run.id).filter((item) => item.unitId === unitId && item.status === "running")) {
+        const owner = this.options.store.db.query<{ token: string }>("SELECT token FROM unit_run_owners WHERE unit_run_id=?").get(unitRun.id);
+        const failed = this.options.store.completeUnitRun(unitRun.id, "failed", [], "runtime-restart", owner?.token);
+        if (failed) this.options.events.publish("machine.run.failed", { runId: run.id, unitRunId: unitRun.id, machineId: unitId, error: "runtime-restart" });
+        await this.active.get(unitRun.id);
+      }
+    }
+  }
+
   async close(): Promise<void> {
     await Promise.allSettled(this.active.values());
   }

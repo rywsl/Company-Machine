@@ -1,0 +1,64 @@
+# MAO 业务基座权责与闭环
+
+本文是活动 Bun 业务基座的权责补充。历史 M1–M16 文档保留旧工厂审批模型时，业务基座以本文、platform-contract.md 和 operator-signals.md 为准。
+
+## 权责
+
+- Foreman 是业务系统最高权力。用户作为股东提供目标、资源和反馈，平台不把用户变成每个高风险动作的审批人。
+- Operator 负责 Machine 内部实现和能力边界。Operator 或脚本遇到权限、资源、工具、失败或问题时，只向 Foreman 发消息。
+- Foreman 决策重试、等待资源、修改 Machine 或 Operator、热补丁和重启。风险操作写入审计事件并继续执行，不自动升级给人。
+- Foreman 无法解决资源问题时，业务进入可见的等待状态。用户主动打开 Foreman 对话或资源面板后再提供所需资源。
+
+## 最简业务 DAG
+
+业务图只展示业务级 Machine、Operator 和物料流转。一个开源项目及其工具组合保持为一个 Machine，内部工具安装、切换、重试、进程时序和脚本由 Machine 内部 Operator 处理。Foreman 只维护节点、输入输出关系和最少的转换，不微操内部步骤。
+
+## 对话与唤醒
+
+用户对话和 Operator 信号都进入持久化 Foreman inbox。Operator 信号按 UnitRun 和资源或引用去重。只有 requiresAction=true 的边界消息自动创建新的 Foreman 轮次，完成和产物信息作为可追溯上下文写入 talk。
+
+Foreman 轮次流式写入增量回复和耗时状态。用户引用 artifact 或 material 发起普通对话时，平台登记 ImprovementRequest，并把引用的产物、血缘、Run 和 revision 上下文交给 Foreman。
+
+## 动态调整
+
+Revision 保持 Machine 和 Operator 的业务身份稳定。Foreman 可以为任一节点创建 revision，选择 future、queued 或 running 范围的 patch 或 restart。restart 终止目标 UnitRun 或 Machine attempt，运行重新进入可派发路径。平台记录目标、原因、范围、状态和生效时间。
+
+## 生产数据
+
+产物和物料是人类可读的业务记录，稳定引用文件和摘要。UI 把这些记录投影为拓扑、血缘、状态和时间线，不直接向用户展示原始 JSON。
+
+## 1. 目的与范围
+
+本文规定活动 Bun 业务基座的 Foreman、Operator、Machine、对话、反馈和运行时控制边界。
+
+## 2. 依赖
+
+依赖 platform-contract.md、operator-signals.md、SQLite 业务状态库、官方 Harness 和现有文件邮箱。
+
+## 3. 接口
+
+用户通过 Foreman talk、产物反馈和资源面板操作。Operator 通过 operator.signal 向 Foreman 发送能力边界消息。
+
+## 4. 数据格式
+
+业务记录使用 mao.business-record/1，产物和物料通过稳定引用、摘要、血缘和文件引用传递。
+
+## 5. 行为
+
+平台持久化对话、信号、改进请求、revision、运行控制和审计事件，并按配置的范围恢复运行。
+
+## 6. 错误
+
+资源无法解决时进入可见等待状态。执行、重启或修订失败必须保留原因和目标上下文。
+
+## 7. 验收测试
+
+活动验收覆盖 backend/tests/operator-signals.test.ts、Foreman、业务运行和 Web contract 测试。
+
+## 8. 错误示范与正确示范
+
+错误做法是把 Machine 内部工具拆成多个业务节点或把普通边界消息升级给人。正确做法是保留一个 Machine，由 Operator 向 Foreman 报告并由 Foreman 处理。
+
+## 9. 风险与注意事项
+
+Foreman 容器只允许使用固定 digest、私有工作区和受控 bridge。审计记录风险动作，不把风险记录变成人工审批门槛。

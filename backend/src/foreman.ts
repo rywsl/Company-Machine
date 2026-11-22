@@ -11,6 +11,7 @@ import { AcpTransport, defaultAcpSpawn, type AcpSpawn } from "./acp";
 import { OfficialCliTransport, requireDeclaredTransport, harnessControlPlaneRoot, harnessEndpointEnv, resolveOfficialHarness, type HarnessSessionRequest, type OfficialSpawn } from "./harness";
 import { HarnessTurn } from "./harness-turn";
 import { ForemanReplyRedactor, foremanCredentialAsync, redactForemanText } from "./foreman-credentials";
+import { writePlatformContract } from "./platform-contract";
 
 export interface ForemanCoordinatorOptions {
   store: SqliteStore;
@@ -26,6 +27,8 @@ export interface ForemanCoordinatorOptions {
   prepareSources?: PrepareProjectSources;
   /** Persistent writable workspaces for trusted container Foreman sessions. */
   foremanWorkspaceRoot?: string;
+  /** Business-level runtime state to include when a talk references a run or artifact. */
+  runtimeContext?: (businessSystemId: string) => Record<string, unknown>;
 }
 
 const nativeBusinessContract = [
@@ -213,6 +216,12 @@ export class ForemanCoordinator {
         ? join(this.options.foremanWorkspaceRoot, workspaceKey(profile.id), workspaceKey(project?.id ?? "general"))
         : undefined;
       if (workspace) mkdirSync(workspace, { recursive: true });
+      // Keep the platform role contract outside the project source tree. The
+      // container sees it as a read-only mount while project files remain
+      // ordinary business input under /workspace or /factory/in.
+      const platformContractRoot = profile.image && this.options.foremanWorkspaceRoot
+        ? writePlatformContract(join(this.options.foremanWorkspaceRoot, ".platform", workspaceKey(profile.id), workspaceKey(project?.id ?? "general")), "foreman")
+        : undefined;
       const intakeSystem = intake && project?.businessSystemId ? this.options.store.getBusinessSystem(project.businessSystemId) : undefined;
       const systems = intake ? (intakeSystem ? [intakeSystem] : []) : this.options.store.listBusinessSystemSummaries();
       if (profile.image && this.options.fetchBusiness) {
@@ -223,12 +232,28 @@ export class ForemanCoordinator {
         }, this.options.fetchBusiness, intake ? undefined : this.options.registerRepository);
         owner.stopMailbox = mailbox.stop;
       }
+      const referencedSystemId = typeof message.business_system_id === "string" ? message.business_system_id : project?.businessSystemId;
+      const referencedArtifacts = [...(Array.isArray(message.artifact_refs) ? message.artifact_refs : []), ...(Array.isArray(message.material_refs) ? message.material_refs : [])]
+        .filter((item): item is string => typeof item === "string" && item.length > 0);
+      const referencedRecords = referencedSystemId && referencedArtifacts.length
+        ? this.options.store.resolveBusinessMaterialRefs(referencedSystemId, referencedArtifacts).map(({ ref, record }) => ({
+          ref, record: record ? { id: record.id, kind: record.kind, record_type: record.recordType, summary: record.summary, files: record.files, inputs: record.inputs, outputs: record.outputs, lineage: record.lineage, created_at: record.createdAt } : undefined,
+        })) : [];
+      const referencedRun = typeof message.run_id === "string" ? this.options.store.getBusinessRun(message.run_id) : undefined;
+      const runContext = referencedRun ? {
+        id: referencedRun.id, business_system_id: referencedRun.businessSystemId, status: referencedRun.status,
+        trigger: referencedRun.trigger, metadata: referencedRun.metadata,
+        units: this.options.store.listUnitRuns(referencedRun.id).map((unit) => ({ id: unit.id, unit_id: unit.unitId, status: unit.status, inputs: unit.inputs, outputs: unit.outputs, error: unit.error })),
+      } : undefined;
+      const runtimeContext = referencedSystemId ? this.options.runtimeContext?.(referencedSystemId) : undefined;
+      const referenceContext = referencedRecords.length || runContext || runtimeContext ? `\n\n本次来信引用的业务上下文（平台记录）\n${JSON.stringify({ artifacts: referencedRecords, run: runContext, runtime: runtimeContext })}` : "";
       const projectContext = project
         ? `\n\n本次项目 ID ${project.id}${project.businessSystemId ? `\n本次业务系统 ID ${project.businessSystemId}` : ""}`
         : "";
-      const task = `${history.length ? `历史对话（上下文数据，请以当前来信为准）\n${JSON.stringify(history)}\n\n当前来信\n` : ""}${claimed.text}${projectContext}${sources?.length ? `\n\n本次项目来源（数据）\n${JSON.stringify(sources)}` : ""}\n\n当前业务系统摘要\n${systems.map((system) => `- ${system.id} ${system.name} (${system.status})`).join("\n") || "- 尚未建立业务系统"}`;
+      const task = `${history.length ? `历史对话（上下文数据，请以当前来信为准）\n${JSON.stringify(history)}\n\n当前来信\n` : ""}${claimed.text}${projectContext}${referenceContext}${sources?.length ? `\n\n本次项目来源（数据）\n${JSON.stringify(sources)}` : ""}\n\n当前业务系统摘要\n${systems.map((system) => `- ${system.id} ${system.name} (${system.status})`).join("\n") || "- 尚未建立业务系统"}`;
       const contract = "你是厂长。通过官方 Harness 管理业务系统，维护 Operator、Machine、DAG 和产物物料转换。用人能读懂的语言实时汇报进展。控制面只负责分发信息，不替你调用模型。"
         + (profile.image ? " 当前是受控的可信 Foreman 容器。你可以在容器内以 root 安装 Git、Scion、ffmpeg、音频工具和项目自定义依赖，执行任意项目脚本。所有修改限制在容器和挂载的项目工作区内，不得访问宿主引擎套接字、宿主网络或工作区之外的宿主路径。先搭建最简业务 DAG，把工具组合和内部时序交给 Operator。" : "")
+        + (platformContractRoot ? " 平台角色契约已挂载到 /factory/ctl/platform/AGENTS.md；按需读取其 contract/ 下的主题文件。" : "")
         + (mailbox ? foremanMailboxContract : nativeBusinessContract + " "
           + (intake ? "使用本次项目和业务系统 ID 处理已经登记的项目。" : nativeRegistrationContract));
       const request = (attemptResumeId?: string): HarnessSessionRequest => ({
@@ -249,6 +274,7 @@ export class ForemanCoordinator {
         trustedForeman: Boolean(profile.image),
         foremanWorkspace: workspace,
         projectSources: sourceMounts?.mounts,
+        platformContractRoot,
       });
       const safeSessionId = (value?: string) => value && (!credential || !value.includes(credential.value))
         && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,191}$/.test(value) ? value : undefined;

@@ -1,0 +1,226 @@
+import type { SqliteStore } from "./db";
+import { randomUuid } from "./legacy/foundation";
+
+export type RuntimeTargetKind = "machine" | "operator";
+export type RuntimeRevisionStatus = "draft" | "active" | "superseded" | "rolled_back";
+export type RuntimeControlKind = "patch" | "restart";
+export type RuntimeControlScope = "future" | "queued" | "running";
+
+export interface RuntimeRevision {
+  id: string;
+  businessSystemId: string;
+  targetKind: RuntimeTargetKind;
+  targetId: string;
+  parentRevisionId?: string;
+  capabilities: Record<string, unknown>;
+  configuration: Record<string, unknown>;
+  patchSummary: string;
+  patchDigest?: string;
+  createdBy: string;
+  status: RuntimeRevisionStatus;
+  createdAt: string;
+  activatedAt?: string;
+}
+
+export interface RuntimeControlRequest {
+  id: string;
+  businessSystemId: string;
+  targetKind: RuntimeTargetKind;
+  targetId: string;
+  revisionId?: string;
+  kind: RuntimeControlKind;
+  scope: RuntimeControlScope;
+  reason: string;
+  status: "requested" | "applied" | "failed" | "cancelled";
+  createdBy: string;
+  createdAt: string;
+  appliedAt?: string;
+}
+
+export interface ImprovementRequest {
+  id: string;
+  businessSystemId: string;
+  projectId?: string;
+  sourceRunId?: string;
+  artifactRefs: string[];
+  materialRefs: string[];
+  feedback: string;
+  decision?: "retry" | "new_run" | "patch_machine" | "patch_operator" | "combined";
+  targetRunId?: string;
+  status: "requested" | "planned" | "running" | "completed" | "failed";
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+function json(value: unknown): string { return JSON.stringify(value ?? {}); }
+function parseJson(value: unknown): Record<string, unknown> {
+  if (typeof value !== "string" || !value) return {};
+  try {
+    const parsed = JSON.parse(value);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
+  } catch { return {}; }
+}
+function parseList(value: unknown): string[] {
+  if (typeof value !== "string") return [];
+  try { const parsed = JSON.parse(value); return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : []; }
+  catch { return []; }
+}
+
+/** Durable Foreman-controlled revisions while preserving one business Machine or Operator node. */
+export class RuntimeRevisionStore {
+  constructor(private readonly store: SqliteStore) { this.ensureSchema(); }
+
+  private ensureSchema(): void {
+    this.store.db.exec(`
+      CREATE TABLE IF NOT EXISTS runtime_revisions (
+        id TEXT PRIMARY KEY, business_system_id TEXT NOT NULL, target_kind TEXT NOT NULL,
+        target_id TEXT NOT NULL, parent_revision_id TEXT, capabilities TEXT NOT NULL DEFAULT '{}',
+        configuration TEXT NOT NULL DEFAULT '{}', patch_summary TEXT NOT NULL, patch_digest TEXT,
+        created_by TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, activated_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS runtime_revisions_target ON runtime_revisions(business_system_id,target_kind,target_id,created_at,id);
+      CREATE TABLE IF NOT EXISTS runtime_control_requests (
+        id TEXT PRIMARY KEY, business_system_id TEXT NOT NULL, target_kind TEXT NOT NULL,
+        target_id TEXT NOT NULL, revision_id TEXT, kind TEXT NOT NULL, scope TEXT NOT NULL,
+        reason TEXT NOT NULL, status TEXT NOT NULL, created_by TEXT NOT NULL, created_at TEXT NOT NULL, applied_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS runtime_controls_target ON runtime_control_requests(business_system_id,target_kind,target_id,created_at,id);
+      CREATE TABLE IF NOT EXISTS improvement_requests (
+        id TEXT PRIMARY KEY, business_system_id TEXT NOT NULL, project_id TEXT, source_run_id TEXT,
+        artifact_refs TEXT NOT NULL DEFAULT '[]', material_refs TEXT NOT NULL DEFAULT '[]', feedback TEXT NOT NULL,
+        decision TEXT, target_run_id TEXT, status TEXT NOT NULL, created_by TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS improvements_system ON improvement_requests(business_system_id,created_at,id);
+    `);
+  }
+
+  createRevision(input: {
+    businessSystemId: string;
+    targetKind: RuntimeTargetKind;
+    targetId: string;
+    parentRevisionId?: string;
+    capabilities?: Record<string, unknown>;
+    configuration?: Record<string, unknown>;
+    patchSummary: string;
+    patchDigest?: string;
+    createdBy?: string;
+    activate?: boolean;
+  }): RuntimeRevision {
+    const now = this.store.timestamp();
+    const value: RuntimeRevision = {
+      id: this.store.uuid(), businessSystemId: input.businessSystemId, targetKind: input.targetKind, targetId: input.targetId,
+      parentRevisionId: input.parentRevisionId, capabilities: input.capabilities ?? {}, configuration: input.configuration ?? {},
+      patchSummary: input.patchSummary, patchDigest: input.patchDigest, createdBy: input.createdBy ?? "foreman",
+      status: input.activate === false ? "draft" : "active", createdAt: now, activatedAt: input.activate === false ? undefined : now,
+    };
+    this.store.db.transaction(() => {
+      if (value.status === "active") this.store.db.query("UPDATE runtime_revisions SET status='superseded' WHERE business_system_id=? AND target_kind=? AND target_id=? AND status='active'").run(value.businessSystemId, value.targetKind, value.targetId);
+      this.store.db.query(`INSERT INTO runtime_revisions
+        (id,business_system_id,target_kind,target_id,parent_revision_id,capabilities,configuration,patch_summary,patch_digest,created_by,status,created_at,activated_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(value.id, value.businessSystemId, value.targetKind, value.targetId, value.parentRevisionId ?? null,
+        json(value.capabilities), json(value.configuration), value.patchSummary, value.patchDigest ?? null, value.createdBy, value.status, value.createdAt, value.activatedAt ?? null);
+    }).immediate();
+    return value;
+  }
+
+  getActive(businessSystemId: string, targetKind: RuntimeTargetKind, targetId: string): RuntimeRevision | undefined {
+    const row = this.store.db.query("SELECT * FROM runtime_revisions WHERE business_system_id=? AND target_kind=? AND target_id=? AND status='active' ORDER BY created_at DESC,id DESC LIMIT 1").get(businessSystemId, targetKind, targetId) as any;
+    return row ? this.fromRevision(row) : undefined;
+  }
+
+  activateRevision(id: string): RuntimeRevision | undefined {
+    const current = this.store.db.query("SELECT * FROM runtime_revisions WHERE id=?").get(id) as any;
+    if (!current) return undefined;
+    const activatedAt = this.store.timestamp();
+    this.store.db.transaction(() => {
+      this.store.db.query("UPDATE runtime_revisions SET status='superseded' WHERE business_system_id=? AND target_kind=? AND target_id=? AND status='active' AND id<>?")
+        .run(current.business_system_id, current.target_kind, current.target_id, id);
+      this.store.db.query("UPDATE runtime_revisions SET status='active', activated_at=? WHERE id=?").run(activatedAt, id);
+    }).immediate();
+    return this.fromRevision(this.store.db.query("SELECT * FROM runtime_revisions WHERE id=?").get(id) as any);
+  }
+
+  list(businessSystemId: string, targetKind?: RuntimeTargetKind, targetId?: string): RuntimeRevision[] {
+    const clauses = ["business_system_id=?"];
+    const params: unknown[] = [businessSystemId];
+    if (targetKind) { clauses.push("target_kind=?"); params.push(targetKind); }
+    if (targetId) { clauses.push("target_id=?"); params.push(targetId); }
+    return this.store.db.query(`SELECT * FROM runtime_revisions WHERE ${clauses.join(" AND ")} ORDER BY created_at,id`).all(...params).map((row: any) => this.fromRevision(row));
+  }
+
+  requestControl(input: Omit<RuntimeControlRequest, "id" | "status" | "createdAt"> & { createdBy?: string }): RuntimeControlRequest {
+    const value: RuntimeControlRequest = { ...input, id: this.store.uuid(), status: "requested", createdBy: input.createdBy ?? "foreman", createdAt: this.store.timestamp() };
+    this.store.db.query(`INSERT INTO runtime_control_requests
+      (id,business_system_id,target_kind,target_id,revision_id,kind,scope,reason,status,created_by,created_at,applied_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,NULL)`).run(value.id, value.businessSystemId, value.targetKind, value.targetId, value.revisionId ?? null,
+      value.kind, value.scope, value.reason, value.status, value.createdBy, value.createdAt);
+    return value;
+  }
+
+  markControl(id: string, status: RuntimeControlRequest["status"]): RuntimeControlRequest | undefined {
+    const appliedAt = status === "applied" ? this.store.timestamp() : undefined;
+    this.store.db.query("UPDATE runtime_control_requests SET status=?,applied_at=? WHERE id=?").run(status, appliedAt ?? null, id);
+    const row = this.store.db.query("SELECT * FROM runtime_control_requests WHERE id=?").get(id) as any;
+    return row ? this.fromControl(row) : undefined;
+  }
+
+  controls(businessSystemId: string, targetKind?: RuntimeTargetKind, targetId?: string): RuntimeControlRequest[] {
+    const clauses = ["business_system_id=?"];
+    const params: unknown[] = [businessSystemId];
+    if (targetKind) { clauses.push("target_kind=?"); params.push(targetKind); }
+    if (targetId) { clauses.push("target_id=?"); params.push(targetId); }
+    return this.store.db.query(`SELECT * FROM runtime_control_requests WHERE ${clauses.join(" AND ")} ORDER BY created_at,id`).all(...params).map((row: any) => this.fromControl(row));
+  }
+
+  createImprovement(input: Omit<ImprovementRequest, "id" | "status" | "createdAt" | "updatedAt"> & { createdBy?: string }): ImprovementRequest {
+    const now = this.store.timestamp();
+    const value: ImprovementRequest = { ...input, id: this.store.uuid(), status: "requested", createdBy: input.createdBy ?? "user", createdAt: now, updatedAt: now };
+    this.store.db.query(`INSERT INTO improvement_requests
+      (id,business_system_id,project_id,source_run_id,artifact_refs,material_refs,feedback,decision,target_run_id,status,created_by,created_at,updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(value.id, value.businessSystemId, value.projectId ?? null, value.sourceRunId ?? null,
+      json(value.artifactRefs), json(value.materialRefs), value.feedback, value.decision ?? null, value.targetRunId ?? null, value.status, value.createdBy, value.createdAt, value.updatedAt);
+    return value;
+  }
+
+  listImprovements(businessSystemId: string): ImprovementRequest[] {
+    return this.store.db.query("SELECT * FROM improvement_requests WHERE business_system_id=? ORDER BY created_at,id").all(businessSystemId).map((row: any) => ({
+      id: row.id, businessSystemId: row.business_system_id, projectId: row.project_id ?? undefined, sourceRunId: row.source_run_id ?? undefined,
+      artifactRefs: parseList(row.artifact_refs), materialRefs: parseList(row.material_refs), feedback: row.feedback, decision: row.decision ?? undefined,
+      targetRunId: row.target_run_id ?? undefined, status: row.status, createdBy: row.created_by, createdAt: row.created_at, updatedAt: row.updated_at,
+    }));
+  }
+
+  getImprovement(id: string): ImprovementRequest | undefined {
+    const row = this.store.db.query("SELECT * FROM improvement_requests WHERE id=?").get(id) as any;
+    return row ? this.fromImprovement(row) : undefined;
+  }
+
+  updateImprovement(id: string, patch: Partial<Pick<ImprovementRequest, "decision" | "targetRunId" | "status">>): ImprovementRequest | undefined {
+    const current = this.getImprovement(id);
+    if (!current) return undefined;
+    const updatedAt = this.store.timestamp();
+    this.store.db.query(`UPDATE improvement_requests
+      SET decision=COALESCE(?,decision), target_run_id=COALESCE(?,target_run_id), status=COALESCE(?,status), updated_at=?
+      WHERE id=?`).run(patch.decision ?? null, patch.targetRunId ?? null, patch.status ?? null, updatedAt, id);
+    return this.getImprovement(id);
+  }
+
+  private fromRevision(row: any): RuntimeRevision {
+    return { id: row.id, businessSystemId: row.business_system_id, targetKind: row.target_kind, targetId: row.target_id,
+      parentRevisionId: row.parent_revision_id ?? undefined, capabilities: parseJson(row.capabilities), configuration: parseJson(row.configuration),
+      patchSummary: row.patch_summary, patchDigest: row.patch_digest ?? undefined, createdBy: row.created_by, status: row.status, createdAt: row.created_at, activatedAt: row.activated_at ?? undefined };
+  }
+  private fromControl(row: any): RuntimeControlRequest {
+    return { id: row.id, businessSystemId: row.business_system_id, targetKind: row.target_kind, targetId: row.target_id, revisionId: row.revision_id ?? undefined,
+      kind: row.kind, scope: row.scope, reason: row.reason, status: row.status, createdBy: row.created_by, createdAt: row.created_at, appliedAt: row.applied_at ?? undefined };
+  }
+  private fromImprovement(row: any): ImprovementRequest {
+    return {
+      id: row.id, businessSystemId: row.business_system_id, projectId: row.project_id ?? undefined,
+      sourceRunId: row.source_run_id ?? undefined, artifactRefs: parseList(row.artifact_refs), materialRefs: parseList(row.material_refs),
+      feedback: row.feedback, decision: row.decision ?? undefined, targetRunId: row.target_run_id ?? undefined,
+      status: row.status, createdBy: row.created_by, createdAt: row.created_at, updatedAt: row.updated_at,
+    };
+  }
+}

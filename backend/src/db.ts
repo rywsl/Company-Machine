@@ -23,6 +23,9 @@ import type {
   SecretRequest,
   TalkMessage,
   UnitRun,
+  OperatorSignal,
+  OperatorSignalKind,
+  OperatorSignalSeverity,
 } from "./models";
 
 export const BUSINESS_RECORD_SCHEMA = "mao.business-record/1";
@@ -82,6 +85,8 @@ export interface IntakeInput {
   metadata?: Record<string, unknown>;
   secret_requests?: Array<{ name: string; metadata?: Record<string, unknown> }>;
 }
+
+export type OperatorSignalInput = Omit<OperatorSignal, "id" | "status" | "createdAt">;
 
 type BusinessRunEdge = { source: string; target: string };
 export type ArtifactFileGrant = { artifactId: string; position: number; digest: string; size: number };
@@ -188,6 +193,14 @@ export class SqliteStore {
         started_at TEXT, last_event_at TEXT, completed_at TEXT, elapsed_ms INTEGER,
         business_status TEXT NOT NULL DEFAULT 'not_started', business_reason TEXT, queue_seq INTEGER
       );
+      CREATE TABLE IF NOT EXISTS operator_foreman_signals (
+        id TEXT PRIMARY KEY, run_id TEXT NOT NULL, unit_run_id TEXT NOT NULL, unit_id TEXT NOT NULL,
+        business_system_id TEXT NOT NULL, project_id TEXT, kind TEXT NOT NULL, severity TEXT NOT NULL,
+        summary TEXT NOT NULL, detail TEXT, required_resource TEXT, requested_action TEXT,
+        refs TEXT NOT NULL DEFAULT '[]', source TEXT NOT NULL, requires_action INTEGER NOT NULL DEFAULT 0,
+        dedupe_key TEXT NOT NULL UNIQUE, status TEXT NOT NULL DEFAULT 'queued', foreman_inbox_id TEXT,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
       -- The legacy factory database already owns foreman_sessions with a
       -- different schema. Keep that table available to the legacy status and
       -- retention readers and store Bun Foreman resume cursors separately.
@@ -250,6 +263,7 @@ export class SqliteStore {
       CREATE INDEX IF NOT EXISTS secret_requests_project ON secret_requests(project_id, created_at);
       CREATE INDEX IF NOT EXISTS foreman_outbox_status ON foreman_outbox(status, created_at, id);
       CREATE INDEX IF NOT EXISTS foreman_outbox_message ON foreman_outbox(message_id);
+      CREATE INDEX IF NOT EXISTS operator_foreman_signals_unit ON operator_foreman_signals(unit_run_id, created_at, id);
       CREATE INDEX IF NOT EXISTS business_units_system ON business_units(business_system_id, kind, created_at, id);
       CREATE INDEX IF NOT EXISTS business_runs_system ON business_runs(business_system_id, created_at, id);
       CREATE INDEX IF NOT EXISTS unit_runs_run ON unit_runs(run_id, status, created_at, id);
@@ -1004,6 +1018,23 @@ export class SqliteStore {
     return this.db.transaction(() => this.writeUnitRunOutcome(id, status, outputs ?? [], error, ownerToken)).immediate();
   }
 
+  /** Returns a running unit to the durable queue after a Foreman restart control. */
+  requeueUnitRun(id: string): UnitRun | undefined {
+    return this.db.transaction(() => {
+      const timestamp = this.timestamp();
+      const row = this.db.query(`
+        UPDATE unit_runs SET status='queued', session_id=NULL, error=NULL, updated_at=?
+        WHERE id=? AND status='running' RETURNING *
+      `).get(timestamp, id) as any;
+      if (!row) return undefined;
+      this.db.query("DELETE FROM unit_run_owners WHERE unit_run_id=?").run(id);
+      const unit = this.unitRunFromRow(row);
+      this.db.query("UPDATE business_units SET status='ready', updated_at=? WHERE id=?").run(timestamp, unit.unitId);
+      this.db.query("UPDATE business_runs SET status='running', updated_at=? WHERE id=? AND status!='completed'").run(timestamp, unit.runId);
+      return unit;
+    }).immediate();
+  }
+
   interruptUnitRun(id: string, ownerToken: string): Event | undefined {
     return this.db.transaction(() => {
       const interrupted = this.writeUnitRunOutcome(id, "failed", undefined, "CONTROL_PLANE_RESTART", ownerToken);
@@ -1453,10 +1484,75 @@ export class SqliteStore {
     return value;
   }
 
+  private operatorSignalFromRow(row: any): OperatorSignal {
+    return {
+      id: row.id, runId: row.run_id, unitRunId: row.unit_run_id, unitId: row.unit_id,
+      businessSystemId: row.business_system_id, projectId: row.project_id ?? undefined,
+      kind: row.kind as OperatorSignalKind, severity: row.severity as OperatorSignalSeverity,
+      summary: row.summary, detail: row.detail ?? undefined, requiredResource: row.required_resource ?? undefined,
+      requestedAction: row.requested_action ?? undefined, refs: parseList(row.refs), source: row.source,
+      requiresAction: Boolean(row.requires_action), dedupeKey: row.dedupe_key, status: row.status,
+      createdAt: row.created_at,
+    };
+  }
+
+  getOperatorSignalByDedupeKey(dedupeKey: string): OperatorSignal | undefined {
+    const row = this.db.query("SELECT * FROM operator_foreman_signals WHERE dedupe_key=?").get(dedupeKey);
+    return row ? this.operatorSignalFromRow(row) : undefined;
+  }
+
+  listOperatorSignals(businessSystemId?: string, limit = 100): OperatorSignal[] {
+    const bounded = Math.max(1, Math.min(500, Math.trunc(limit)));
+    const rows = businessSystemId
+      ? this.db.query("SELECT * FROM operator_foreman_signals WHERE business_system_id=? ORDER BY created_at DESC,id DESC LIMIT ?").all(businessSystemId, bounded)
+      : this.db.query("SELECT * FROM operator_foreman_signals ORDER BY created_at DESC,id DESC LIMIT ?").all(bounded);
+    return rows.reverse().map((row: any) => this.operatorSignalFromRow(row));
+  }
+
+  enqueueOperatorSignal(input: OperatorSignalInput): { signal: OperatorSignal; message: TalkMessage; envelope: ForemanEnvelope; events: Event[]; duplicate: boolean } {
+    return this.db.transaction(() => {
+      const existing = this.db.query("SELECT * FROM operator_foreman_signals WHERE dedupe_key=?").get(input.dedupeKey) as any;
+      if (existing) {
+        const signal = this.operatorSignalFromRow(existing);
+        const envelope = existing.foreman_inbox_id ? this.getForemanMessage(existing.foreman_inbox_id) : undefined;
+        const message = envelope ? this.db.query("SELECT * FROM business_talk_messages WHERE id=?").get(envelope.messageId) as any : undefined;
+        if (!envelope || !message) throw new Error("operator signal is missing its Foreman message");
+        return { signal, message: { id: message.id, role: message.role, body: message.body, metadata: parseJson(message.metadata), createdAt: message.created_at }, envelope, events: [], duplicate: true };
+      }
+      const createdAt = this.timestamp();
+      const signal: OperatorSignal = { ...input, id: this.uuid(), status: "queued", createdAt };
+      this.db.query(`INSERT INTO operator_foreman_signals
+        (id,run_id,unit_run_id,unit_id,business_system_id,project_id,kind,severity,summary,detail,required_resource,requested_action,refs,source,requires_action,dedupe_key,status,created_at,updated_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+        .run(signal.id, signal.runId, signal.unitRunId, signal.unitId, signal.businessSystemId, signal.projectId ?? null,
+          signal.kind, signal.severity, signal.summary, signal.detail ?? null, signal.requiredResource ?? null,
+          signal.requestedAction ?? null, json(signal.refs), signal.source, signal.requiresAction ? 1 : 0,
+          signal.dedupeKey, signal.status, createdAt, createdAt);
+      const message = this.addTalkMessage({ role: "operator", body: signal.summary, metadata: {
+        source: "operator", signal_id: signal.id, signal_kind: signal.kind, severity: signal.severity,
+        run_id: signal.runId, unit_run_id: signal.unitRunId, unit_id: signal.unitId,
+        business_system_id: signal.businessSystemId, project_id: signal.projectId, refs: signal.refs,
+        detail: signal.detail, required_resource: signal.requiredResource, requested_action: signal.requestedAction,
+        requires_action: signal.requiresAction,
+      } });
+      this.bridgeHumanTalk(message.id, message.body, "operator");
+      const envelope = this.queueForemanMessage(message.id, message.body);
+      message.metadata = { ...message.metadata, inbox_id: envelope.id };
+      this.db.query("UPDATE business_talk_messages SET metadata=? WHERE id=?").run(json(message.metadata), message.id);
+      this.db.query("UPDATE operator_foreman_signals SET foreman_inbox_id=?,updated_at=? WHERE id=?").run(envelope.id, createdAt, signal.id);
+      const events = [
+        this.appendEvent("operator.signal.created", signal),
+        this.appendEvent("talk.message.created", message),
+        this.appendEvent("foreman.message.queued", envelope),
+      ];
+      return { signal, message, envelope, events, duplicate: false };
+    }).immediate();
+  }
+
   enqueueForemanTalk(input: Parameters<SqliteStore["addTalkMessage"]>[0]): { message: TalkMessage; envelope: ForemanEnvelope; events: Event[] } {
     return this.db.transaction(() => {
       const message = this.addTalkMessage(input);
-      this.bridgeHumanTalk(message.id, message.body);
+      this.bridgeHumanTalk(message.id, message.body, "human");
       const envelope = this.queueForemanMessage(message.id, message.body);
       message.metadata = { ...message.metadata, inbox_id: envelope.id };
       this.db.query("UPDATE business_talk_messages SET metadata=? WHERE id=?").run(json(message.metadata), message.id);
@@ -1489,7 +1585,7 @@ export class SqliteStore {
       JOIN business_talk_messages AS message ON message.id = prior.message_id
       JOIN foreman_outbox AS current ON current.id = ?
       WHERE prior.queue_seq < current.queue_seq
-        AND prior.status = 'done' AND message.role IN ('user','human')
+        AND prior.status = 'done' AND message.role IN ('user','human','operator')
       ORDER BY prior.queue_seq DESC LIMIT 4
     `).all(inboxId);
     const reply = this.db.query<{ text: string }>(`
@@ -1508,12 +1604,12 @@ export class SqliteStore {
     return value;
   }
 
-  bridgeHumanTalk(messageId: string, text: string): void {
+  bridgeHumanTalk(messageId: string, text: string, role = "human"): void {
     if (!this.bridgeLegacy || this.legacy || !this.hasLegacyTable("talk_messages") || !this.hasLegacyTable("agent_messages")) return;
     const timestamp = this.timestamp();
     const mailboxId = `bun-am-${this.uuid()}`;
     this.db.query("INSERT OR IGNORE INTO talk_messages (id,role,kind,by_name,body,reply_state,in_reply_to,card_type,ref_kind,ref_id,card,mailbox_id,created_at) VALUES (?,?,?,?,?,'open',NULL,NULL,NULL,NULL,'{}',?,?)")
-      .run(messageId, "human", "text", "bun", text, mailboxId, timestamp);
+      .run(messageId, role, "text", "bun", text, mailboxId, timestamp);
     const messageBody = JSON.stringify({ message: messageId, by: "bun", text });
     this.db.query("INSERT INTO agents (name,state,updated_at) VALUES ('foreman','active',?) ON CONFLICT(name) DO NOTHING").run(timestamp);
     const columnStatement = this.db.query("PRAGMA table_info(agent_messages)") as any;
@@ -1560,6 +1656,7 @@ export class SqliteStore {
     const claimedAt = this.timestamp();
     const row = this.db.query("UPDATE foreman_outbox SET status='claimed', claimed_at=?, started_at=COALESCE(started_at,?), last_event_at=?, business_status='in_progress', business_reason=NULL WHERE id=? AND status='queued' RETURNING *").get(claimedAt, claimedAt, claimedAt, id) as any;
     if (!row) return undefined;
+    this.db.query("UPDATE operator_foreman_signals SET status='acknowledged',updated_at=? WHERE foreman_inbox_id=? AND status='queued'").run(claimedAt, id);
     return this.foremanEnvelopeFromRow(row);
   }
 
@@ -1598,6 +1695,7 @@ export class SqliteStore {
       const elapsedMs = elapsedMilliseconds(current.started_at ?? current.queued_at ?? current.created_at, completedAt);
       const completed = this.db.query("UPDATE foreman_outbox SET status='done', completed_at=?, last_event_at=?, elapsed_ms=?, business_status=?, business_reason=? WHERE id=? AND status='claimed' RETURNING id").get(completedAt, completedAt, elapsedMs, result.businessStatus ?? "no_change", result.businessReason ?? null, id);
       if (!completed) return [];
+      this.db.query("UPDATE operator_foreman_signals SET status='resolved',updated_at=? WHERE foreman_inbox_id=? AND status IN ('queued','acknowledged')").run(completedAt, id);
       const events: Event[] = [];
       if (result.session) this.saveForemanSession(result.session.profileId, result.session.sessionId);
       if (result.reply) {
@@ -1618,6 +1716,7 @@ export class SqliteStore {
         WHERE id=? AND status=? RETURNING id, message_id AS messageId, status
       `).get(completedAt, completedAt, completedAt, id, expected);
       if (!row) return undefined;
+      this.db.query("UPDATE operator_foreman_signals SET status='cancelled',updated_at=? WHERE foreman_inbox_id=? AND status IN ('queued','acknowledged')").run(completedAt, id);
       if (resume) this.db.query("DELETE FROM business_foreman_sessions WHERE profile_id=? AND session_id=?").run(resume.profileId, resume.sessionId);
       const envelope = this.foremanEnvelopeFromRow(this.db.query("SELECT * FROM foreman_outbox WHERE id=?").get(id));
       const { text: _text, ...state } = envelope;
@@ -1630,6 +1729,7 @@ export class SqliteStore {
   completeForemanMessage(id: string): ForemanEnvelope | undefined {
     const completedAt = this.timestamp();
     this.db.query("UPDATE foreman_outbox SET status='done', completed_at=?, last_event_at=?, elapsed_ms=CAST((julianday(?) - julianday(COALESCE(started_at,queued_at,created_at))) * 86400000 AS INTEGER), business_status='no_change' WHERE id=? AND status IN ('queued','claimed')").run(completedAt, completedAt, completedAt, id);
+    this.db.query("UPDATE operator_foreman_signals SET status='resolved',updated_at=? WHERE foreman_inbox_id=? AND status IN ('queued','acknowledged')").run(completedAt, id);
     const row = this.db.query("SELECT * FROM foreman_outbox WHERE id=?").get(id) as any;
     return row ? this.foremanEnvelopeFromRow(row) : undefined;
   }
@@ -1639,6 +1739,7 @@ export class SqliteStore {
       const completedAt = this.timestamp();
       const row = this.db.query<{ message_id: string }>("UPDATE foreman_outbox SET status='failed', completed_at=?, last_event_at=?, elapsed_ms=CAST((julianday(?) - julianday(COALESCE(started_at,queued_at,created_at))) * 86400000 AS INTEGER), business_status='failed', business_reason=? WHERE id=? AND status='claimed' RETURNING message_id").get(completedAt, completedAt, completedAt, failure?.reason ?? "official-harness-failed", id);
       if (!row || !failure) return undefined;
+      this.db.query("UPDATE operator_foreman_signals SET status='acknowledged',updated_at=? WHERE foreman_inbox_id=? AND status='queued'").run(completedAt, id);
       const envelope = this.foremanEnvelopeFromRow(this.db.query("SELECT * FROM foreman_outbox WHERE id=?").get(id));
       return this.appendEvent("foreman.session.failed", {
         ...failure, ...envelope, inboxId: id, id, messageId: row.message_id, status: "failed", cancellable: false,

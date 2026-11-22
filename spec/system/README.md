@@ -50,6 +50,9 @@
 | `admit.md` | 工位的跨端口来料约束（`admit`）：表达式位置、`W-ADMIT-META`、来料检验时求值（对应 `plan/design-admit.md`） | `mrl.factory`、`mao.gate`、`mao.runner` | M14 | M14-01、M14-02 |
 | `talk.md` | 人与厂长的持久对话：线程、回复、卡片、运行确认 | `mao.talk` | M15 | M15-01 至 M15-03 |
 | `assets.md` | 工厂资产、正式知识、单岗位接管、完整检查点与移交包 | `mao.assets`、`mao.learning`、`mao.packages` | M16 | M16-01 至 M16-06 |
+| `platform-contract.md` | Bun 平台角色契约、Operator 消息口、反馈与运行时修订 | `backend/src/platform-contract.ts`、`backend/src/runtime-revisions.ts` | 当前业务基座 | — |
+| `operator-signals.md` | Operator → Foreman 的持久化唤醒与去重生命周期 | `backend/src/operator.ts`、`backend/src/db.ts` | 当前业务基座 | — |
+| `business-authority.md` | Foreman 最高业务权、最简 DAG 与人机边界 | Bun 业务控制面 | 当前业务基座 | — |
 
 表中的 Python 模块名是历史实现定位，实际文件位于 `removed/python/src/`。活动实现与验收只使用 `backend/`、`frontend/` 和 Bun 测试目录。
 
@@ -97,7 +100,7 @@
 
 **D6 沙箱内文件系统契约。** 沙箱内的路径是固定的虚拟路径（第 5 节）。Spec 中的配方（`run`、`harvest`、`place`）只能使用这些路径。宿主侧的真实路径永远不出现在 Spec 中。
 
-**D7 控制通道是文件邮箱。** 沙箱内的 `factoryctl` 与宿主之间只通过 `/factory/ctl` 下的文件通信：原子写入，即写临时文件后 rename。
+**D7 控制通道是文件邮箱。** 沙箱内的 `factoryctl` 与宿主之间只通过 `/factory/ctl` 下的文件通信：原子写入，即写临时文件后 rename。Operator 向 Foreman 的消息使用同一文件邮箱协议，挂载到 `/factory/operator`，脚本与官方 Harness 共用 `operator.signal`。
 - 沙箱没有网络也能工作；**禁止**为控制通道开放网络端口。
 - `factoryctl` 由 TypeScript 源码打包成单文件 Bun 客户端。工位镜像通过 `PATH` 提供 Bun。沙箱只读挂载客户端，通过文件邮箱访问控制面。
 - 所有运行 agent 操作工、需要收货的机器镜像，都必须带 `python3`（≥ 3.8）和 `/bin/sh`。
@@ -115,8 +118,9 @@
 
 **D11 安全基线不可降级。**
 - **禁止**挂载 docker.sock，**禁止** `--privileged`、`--network host`、`--cap-add`。
-- 容器以非 root 运行，带 `--cap-drop ALL` 和 `--read-only`。
-- 输入只读。
+- 普通 Operator 容器以非 root 运行，带 `--cap-drop ALL` 和 `--read-only`，输入只读。
+- 可信 Foreman 容器是显式配置的例外，使用固定 digest 镜像、root UID、可写私有工作区和 `bridge` 网络。平台不得挂载宿主引擎套接字、宿主网络或工作区之外的宿主路径。
+- 风险操作由 Foreman 决策并写入审计事件，不自动创建人工审批或高风险通知。
 - 完整的参数清单见 `sandbox.md`，由单元测试锁定。
 
 **D12 出网。** M1 只实现 `none`：容器不联网。

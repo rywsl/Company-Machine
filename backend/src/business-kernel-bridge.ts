@@ -137,13 +137,14 @@ export type BusinessKernelExecution = {
  * Runner/LineRunner. The adapter receives an opened Context and official
  * ContainerProvider, so it cannot create a second execution implementation.
  */
-export function createBusinessKernelExecution(context: Context, provider: ContainerProvider): BusinessKernelExecution {
+export function createBusinessKernelExecution(context: Context, provider: ContainerProvider,
+  onOperatorSignal?: (signal: Record<string, unknown>) => void | Promise<void>): BusinessKernelExecution {
   return {
     async start(kernel, onStarted) {
       if (!kernel.inputs || Object.keys(kernel.inputs).length === 0) {
         throw new Error("business kernel execution requires kernel.inputs grouped by Line port");
       }
-      const runner = new Runner(context, kernel.snapshot, provider);
+      const runner = new Runner(context, kernel.snapshot, provider, { onOperatorSignal });
       const line = new LineRunner(runner);
       const started = line.start(kernel.line, {
         inputs: kernel.inputs,
@@ -157,7 +158,7 @@ export function createBusinessKernelExecution(context: Context, provider: Contai
       return line.run(started.id);
     },
     async resume(kernel, runId) {
-      const runner = new Runner(context, kernel.snapshot, provider);
+      const runner = new Runner(context, kernel.snapshot, provider, { onOperatorSignal });
       return new LineRunner(runner).run(runId);
     },
   };

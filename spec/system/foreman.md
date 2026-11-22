@@ -7,6 +7,10 @@
 > 唤醒信号新增 `approval`、`inbox`、`monitor`，见 `delegation.md`、`inbox.md`、`capabilities.md`（M11）。
 > **M12/M13 增补**：`instance` 唤醒票见 `instances.md` 5.5（M12）；`WakeQueue.next(signals=, exclude=)` 见 `agents.md` 5.8（M13）。冲突时以新规范为准。
 
+## 当前业务基座补充
+
+活动 Bun Foreman 由 `backend/src/foreman.ts` 把用户对话和 Operator 信号分配给用户配置的官方 Harness。Foreman 是业务系统最高权力，负责最简业务 DAG、Machine 与 Operator 的 revision、重试、热补丁和重启。风险动作记录审计事件并继续执行，不自动向人升级。人通过普通对话、资源面板和产物反馈提供目标与资源，Foreman 无法解决的资源问题保持为可见等待状态。一个项目及其工具组合保持为一个 Machine，内部时序交给 Operator。
+
 ---
 
 ## 1. 目的与范围
