@@ -24,7 +24,7 @@ export class TriggerEngine {
   ) {
     this.context.db.exec(`
       CREATE TABLE IF NOT EXISTS events (
-        seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, at TEXT NOT NULL,
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, at TEXT NOT NULL,
         kind TEXT NOT NULL, job_id TEXT, data TEXT NOT NULL, run_id TEXT
       );
       CREATE INDEX IF NOT EXISTS trigger_events_kind ON events(kind, seq);
@@ -36,7 +36,7 @@ export class TriggerEngine {
       CREATE TABLE IF NOT EXISTS cursors (name TEXT PRIMARY KEY, seq INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS trigger_epoch (id INTEGER PRIMARY KEY CHECK (id = 1), epoch TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS trigger_pending (
-        seq INTEGER PRIMARY KEY, bean_id TEXT NOT NULL UNIQUE
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, bean_id TEXT NOT NULL UNIQUE
       );
       CREATE TRIGGER IF NOT EXISTS enqueue_trigger_on_seal
         AFTER UPDATE OF sealed ON beans WHEN NEW.sealed = 1 AND OLD.sealed <> 1 BEGIN

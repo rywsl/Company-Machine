@@ -150,10 +150,13 @@ export class ChangeSetStore {
       const previous = db.query<{ id: string }>("SELECT id FROM reviews WHERE changeset_id=? AND runtime=?").get(id, runtime);
       const reviewId = previous?.id ?? ids.new("rv");
       const at = utcIso(clock.now());
-      db.query(`INSERT INTO reviews (id, changeset_id, runtime, runtime_digest, verdict, note, by, at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(changeset_id, runtime) DO UPDATE SET
-        runtime_digest=excluded.runtime_digest, verdict=excluded.verdict, note=excluded.note, by=excluded.by, at=excluded.at`)
-        .run(reviewId, id, runtime, digest, review.verdict, review.note, review.by, at);
+      if (previous) {
+        db.query("UPDATE reviews SET runtime_digest=?,verdict=?,note=?,by=?,at=? WHERE id=?")
+          .run(digest, review.verdict, review.note, review.by, at, reviewId);
+      } else {
+        db.query("INSERT INTO reviews (id,changeset_id,runtime,runtime_digest,verdict,note,by,at) VALUES (?,?,?,?,?,?,?,?)")
+          .run(reviewId, id, runtime, digest, review.verdict, review.note, review.by, at);
+      }
       db.query("INSERT INTO events (id, at, kind, job_id, data) VALUES (?, ?, 'changeset.review', NULL, ?)")
         .run(ids.new("ev"), at, canonicalJson({ id, review: reviewId, runtime, verdict: review.verdict }));
       return reviewId;

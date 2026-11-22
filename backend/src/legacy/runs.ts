@@ -164,7 +164,7 @@ export class RunStore {
           PRIMARY KEY (run_id, node_id)
         );
         CREATE TABLE IF NOT EXISTS events (
-          seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, at TEXT NOT NULL,
+          seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, at TEXT NOT NULL,
           kind TEXT NOT NULL, job_id TEXT, data TEXT NOT NULL, run_id TEXT
         );
       `);
