@@ -313,6 +313,8 @@ Web App 不新增 Factory 或 Workarea 数据表。后端适配层从当前 Epoc
 - 普通 Machine 来源激活成功后登记一份 `project.source` Material，作为 Operator 的稳定输入引用。重复恢复和重试复用同一项目来源 Material。取消运行会等待 Machine 来源准备和 Operator Harness 清理完成后再写入终态。
 - 前置 Operator 失败或被阻塞时，所有受影响的后继 Operator 必须进入 `blocked`，业务运行进入 `failed`，不能因没有新的可调度单元而永久停留在 `running`
 - `GET/POST /api/v1/projects/<id>/artifacts` 读写带摘要、用途、文件引用、输入输出和 lineage 的物料 JSON
+- Promise-only production API 创建 BusinessRun 时可提供业务系统范围内的 `external_id` 和 `idempotency_key`。相同标识会返回原运行并标记 `idempotent_replay`，不会再次调用 Operator dispatcher。外部标识冲突返回 409。
+- Promise-only store 对 `run.created`、`run.completed`、`run.failed`、`artifact.created`、`material.created` 和 `conversion.completed` 写入持久事件，外部 Sink/Delivery worker 从同一事件流消费语义化引用，不依赖重复扫描表。
 - `GET /api/v1/projects/<project-id>/artifacts/<artifact-id>/files/<sha256>` 通过项目与记录的文件授权返回下载。资产界面展示文件名和已授权下载入口。
 - `GET/POST /api/v1/business-systems/<id>/graph` 读取或接收外部 Foreman 维护的 DAG 快照。写入时节点标识唯一。带有节点类型的活动图必须引用当前业务系统的 Operator 或 Machine，声明的节点类型必须与基础单元一致，边必须引用图中存在的节点且不能形成自环，图必须无环。未带节点类型的历史快照可以继续使用 `operator` 和 `machine` 两个兼容别名，服务端会映射到当前基础单元，其他未知节点和边端点拒绝写入。
 
@@ -433,6 +435,7 @@ Foreman profile 的 `execution_mode` 默认为 `trusted_container`，并且要�
 - 带镜像的 Operator 启动前会等待运行时 readiness，运行时不可用时不启动 Harness。镜像内声明的官方 ACP 能力不依赖宿主 PATH
 - 并发的 runtime readiness 请求与带镜像的业务启动共享一次探测和启动操作
 - 项目资源请求只显示项目用途、范围、检查项和状态，密钥值进入保险箱
+- `async-server.test.ts` 的 BusinessRun 幂等验收确认 `external_id`/`idempotency_key` 重放返回原 ID、dispatcher 只调用一次，Async DB 验收确认 artifact/material 和终态 run 事件按事务写入
 - 当前容器运行时缺失时显示实际依赖状态，不把另一运行时状态伪装成在线
 - `/api/v1/runtime` 与 bootstrap 的 Podman 或 Kiri 状态来自实际探测，不能用另一运行时在线状态替代
 - `POST /api/v1/runtime/ensure-ready` 在 Windows 请求已配置的 Podman machine 就绪。Linux Kiri 验收覆盖标准和 headless 私有 socket 的官方服务复用与启动失败诊断。Linux Podman rootless 不满足时返回明确的 MAO 用户服务恢复命令，不把 rootful 或未知状态报告为在线。

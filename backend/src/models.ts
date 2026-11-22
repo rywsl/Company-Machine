@@ -36,6 +36,8 @@ export type UnitRunStatus = "queued" | "running" | "waiting_resources" | "comple
 export interface BusinessRun {
   id: string;
   businessSystemId: string;
+  externalId?: string;
+  idempotencyKey?: string;
   status: BusinessRunStatus;
   trigger: string;
   metadata: Record<string, unknown>;
