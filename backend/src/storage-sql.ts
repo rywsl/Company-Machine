@@ -115,6 +115,19 @@ abstract class CliStateProvider implements StateProvider {
     return { ...this.env } as Record<string, string>;
   }
 
+  /** Optional argv prefix for managed runtimes such as a Podman/Kiri helper. */
+  protected commandPrefix(name: string): string[] {
+    const raw = this.env[name]?.trim();
+    if (!raw) return [];
+    try {
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed) || parsed.some((item) => typeof item !== "string")) throw new Error("must be a JSON string array");
+      return parsed;
+    } catch (error) {
+      throw new ProviderError("PROVIDER_CONFIG_INVALID", `${name} must be a JSON string array`, { reason: error instanceof Error ? error.message : String(error) });
+    }
+  }
+
   protected abstract argv(sql: string): string[];
 
   protected bindParameters(sql: string, params: readonly unknown[]): string {
@@ -244,7 +257,7 @@ export class PostgresStateProvider extends CliStateProvider {
     try {
       if (dsn.startsWith("postgres://") || dsn.startsWith("postgresql://")) database = new URL(dsn).pathname.slice(1) || undefined;
     } catch { throw new ProviderError("PROVIDER_CONFIG_INVALID", "PostgreSQL DSN is invalid"); }
-    return [this.command, "-X", "-q", "-t", "-A", "-F", "\t", "-v", "ON_ERROR_STOP=1", ...(database ? ["-d", database] : []), "-c", sql];
+    return [...this.commandPrefix("MAO_POSTGRES_COMMAND_PREFIX"), this.command, "-X", "-q", "-t", "-A", "-F", "\t", "-v", "ON_ERROR_STOP=1", ...(database ? ["-d", database] : []), "-c", sql];
   }
   protected environment(): Record<string, string> {
     const env = { ...this.env } as Record<string, string>;
@@ -299,7 +312,19 @@ export class MysqlStateProvider extends CliStateProvider {
     this.dsnEnv = env.MAO_MYSQL_DSN ? "MAO_MYSQL_DSN" : "MAO_MYSQL_URL";
   }
   protected argv(sql: string): string[] {
-    return [this.command, "--batch", "--raw", "--protocol=TCP", "-e", sql];
+    const dsn = this.dsn();
+    const prefix = this.commandPrefix("MAO_MYSQL_COMMAND_PREFIX");
+    const args = [...prefix, this.command, "--batch", "--raw", "--protocol=TCP"];
+    if (!prefix.length && dsn.startsWith("mysql://")) {
+      try {
+        const url = new URL(dsn);
+        if (url.hostname) args.push("-h", url.hostname);
+        if (url.port) args.push("-P", url.port);
+        if (url.username) args.push("-u", decodeURIComponent(url.username));
+        if (url.pathname.length > 1) args.push("-D", url.pathname.slice(1));
+      } catch { throw new ProviderError("PROVIDER_CONFIG_INVALID", "MAO_MYSQL_DSN is invalid"); }
+    }
+    return [...args, "-e", sql];
   }
   protected environment(): Record<string, string> {
     const env = { ...this.env } as Record<string, string>;
@@ -347,10 +372,26 @@ function normalizeSql(sql: string, dialect: "postgres" | "mysql"): string {
   let value = sql.replace(/PRAGMA\s+[^;]+;?/gi, "").replace(/\bWITHOUT\s+ROWID\b/gi, "");
   value = value.replace(/\bSTRICT\b/gi, "");
   if (dialect === "postgres") value = value.replace(/\bREAL\b/gi, "DOUBLE PRECISION");
+  // Legacy schemas use SQLite's implicit rowid form for a few surrogate keys.
+  // Give those keys an explicit provider-native generator before the SQL reaches
+  // a remote database. Without this, PostgreSQL rejects an omitted INTEGER PK
+  // and MySQL inserts NULL into a non-auto-increment key.
   value = value.replace(/\bINTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT\b/gi, dialect === "postgres" ? "BIGSERIAL PRIMARY KEY" : "BIGINT AUTO_INCREMENT PRIMARY KEY");
+  value = value.replace(/\bINTEGER\s+PRIMARY\s+KEY\b/gi, dialect === "postgres" ? "BIGSERIAL PRIMARY KEY" : "BIGINT AUTO_INCREMENT PRIMARY KEY");
+  if (dialect === "mysql") {
+    // MySQL cannot index an unbounded TEXT column. Legacy schemas use TEXT for
+    // identifiers because SQLite permits it, so narrow only identifier-like
+    // columns that participate in keys or indexes. JSON and payload columns
+    // remain TEXT and keep their original capacity.
+    value = value.replace(/\b(?:id|name|kind|type|station|station_name|epoch|job_id|run_id|node_id|bean_id|line|port|direction|state|phase|pool|status|key|idempotency_key|path|digest|report_digest|target|at|created_at|updated_at)\s+TEXT\b/gi, (column) => `${column.split(/\s+/)[0]} VARCHAR(255)`);
+    value = value.replace(/\bkey\s+(VARCHAR\(255\)|TEXT)\b/gi, "`key` $1");
+    value = value.replace(/\b(SELECT|WHERE|AND|OR|ORDER\s+BY|GROUP\s+BY)\s+key\b/gi, "$1 `key`");
+    value = value.replace(/([,(])\s*key\b/gi, "$1 `key`");
+  }
   value = value.replace(/\bAUTOINCREMENT\b/gi, dialect === "postgres" ? "" : "AUTO_INCREMENT");
   value = value.replace(/CREATE\s+(?:UNIQUE\s+)?INDEX[^;]*(?:json_valid|CASE\s+WHEN)[^;]*;?/gi, "");
   value = value.replace(/UPDATE\s+[^;]*json_set[^;]*;?/gi, "");
+  if (dialect === "mysql") value = value.replace(/(CREATE\s+(?:UNIQUE\s+)?INDEX)\s+IF\s+NOT\s+EXISTS\s+/gi, "$1 ");
   if (dialect === "mysql") value = value.replace(/\bINSERT\s+OR\s+IGNORE\b/gi, "INSERT IGNORE");
   else value = value.replace(/\bINSERT\s+OR\s+IGNORE\b/gi, "INSERT");
   if (dialect === "mysql") value = value.replace(/"([A-Za-z_][A-Za-z0-9_]*)"/g, "`$1`");

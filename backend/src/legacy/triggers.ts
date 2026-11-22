@@ -40,31 +40,38 @@ export class TriggerEngine {
       CREATE TABLE IF NOT EXISTS trigger_pending (
         seq INTEGER PRIMARY KEY, bean_id TEXT NOT NULL UNIQUE
       );
-      DROP TRIGGER IF EXISTS enqueue_trigger_on_seal;
-      DROP TRIGGER IF EXISTS enqueue_trigger_on_label_insert;
-      DROP TRIGGER IF EXISTS enqueue_trigger_on_label_change;
-      CREATE TRIGGER IF NOT EXISTS enqueue_trigger_on_seal
-        AFTER UPDATE OF sealed ON beans WHEN NEW.sealed = 1 AND OLD.sealed <> 1 BEGIN
-          UPDATE legacy_sequences SET value = value + 1 WHERE name = 'trigger_pending';
-          INSERT INTO trigger_pending (seq,bean_id)
-          SELECT value, NEW.id FROM legacy_sequences
-          WHERE name = 'trigger_pending' AND NOT EXISTS (SELECT 1 FROM trigger_pending WHERE bean_id = NEW.id);
-      END;
-      CREATE TRIGGER IF NOT EXISTS enqueue_trigger_on_label_insert
-        AFTER INSERT ON bean_labels BEGIN
-          UPDATE legacy_sequences SET value = value + 1 WHERE name = 'trigger_pending';
-          INSERT INTO trigger_pending (seq,bean_id)
-          SELECT value, NEW.bean_id FROM legacy_sequences
-          WHERE name = 'trigger_pending' AND NOT EXISTS (SELECT 1 FROM trigger_pending WHERE bean_id = NEW.bean_id);
-      END;
-      CREATE TRIGGER IF NOT EXISTS enqueue_trigger_on_label_change
-        AFTER UPDATE OF value ON bean_labels WHEN NEW.value <> OLD.value BEGIN
-          UPDATE legacy_sequences SET value = value + 1 WHERE name = 'trigger_pending';
-          INSERT INTO trigger_pending (seq,bean_id)
-          SELECT value, NEW.bean_id FROM legacy_sequences
-          WHERE name = 'trigger_pending' AND NOT EXISTS (SELECT 1 FROM trigger_pending WHERE bean_id = NEW.bean_id);
-      END;
     `);
+    // SQLite supports the trigger syntax used by the legacy fast path. Remote
+    // providers reconcile the same queue in process() and therefore skip these
+    // engine-specific accelerators.
+    if (this.context.db.dialect === "sqlite" || this.context.db.dialect === undefined) {
+      this.context.db.exec(`
+        DROP TRIGGER IF EXISTS enqueue_trigger_on_seal;
+        DROP TRIGGER IF EXISTS enqueue_trigger_on_label_insert;
+        DROP TRIGGER IF EXISTS enqueue_trigger_on_label_change;
+        CREATE TRIGGER IF NOT EXISTS enqueue_trigger_on_seal
+          AFTER UPDATE OF sealed ON beans WHEN NEW.sealed = 1 AND OLD.sealed <> 1 BEGIN
+            UPDATE legacy_sequences SET value = value + 1 WHERE name = 'trigger_pending';
+            INSERT INTO trigger_pending (seq,bean_id)
+            SELECT value, NEW.id FROM legacy_sequences
+            WHERE name = 'trigger_pending' AND NOT EXISTS (SELECT 1 FROM trigger_pending WHERE bean_id = NEW.id);
+        END;
+        CREATE TRIGGER IF NOT EXISTS enqueue_trigger_on_label_insert
+          AFTER INSERT ON bean_labels BEGIN
+            UPDATE legacy_sequences SET value = value + 1 WHERE name = 'trigger_pending';
+            INSERT INTO trigger_pending (seq,bean_id)
+            SELECT value, NEW.bean_id FROM legacy_sequences
+            WHERE name = 'trigger_pending' AND NOT EXISTS (SELECT 1 FROM trigger_pending WHERE bean_id = NEW.bean_id);
+        END;
+        CREATE TRIGGER IF NOT EXISTS enqueue_trigger_on_label_change
+          AFTER UPDATE OF value ON bean_labels WHEN NEW.value <> OLD.value BEGIN
+            UPDATE legacy_sequences SET value = value + 1 WHERE name = 'trigger_pending';
+            INSERT INTO trigger_pending (seq,bean_id)
+            SELECT value, NEW.bean_id FROM legacy_sequences
+            WHERE name = 'trigger_pending' AND NOT EXISTS (SELECT 1 FROM trigger_pending WHERE bean_id = NEW.bean_id);
+        END;
+      `);
+    }
     if (!this.context.db.query("SELECT 1 FROM legacy_sequences WHERE name = 'events'").get()) {
       this.context.db.query("INSERT INTO legacy_sequences(name,value) SELECT 'events',COALESCE(MAX(seq),0) FROM events").run();
     } else {

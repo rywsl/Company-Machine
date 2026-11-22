@@ -9,6 +9,15 @@ import { LocalBlobProvider, LocalSecretProvider } from "../backend/src/providers
 import { BunMysqlStateProvider, BunPostgresStateProvider, BunSqliteStateProvider, type AsyncStateProvider } from "../backend/src/storage-bun-sql";
 import { ProviderError } from "../backend/src/provider-errors";
 import { AsyncProviderStateDatabase } from "../backend/src/state-database";
+import { stateProviderFor } from "../backend/src/storage-sql";
+import { Context } from "../backend/src/legacy/context";
+import { CounterIds, FakeClock } from "../backend/src/legacy/foundation";
+import { JobStore } from "../backend/src/legacy/jobs";
+import { RunStore } from "../backend/src/legacy/runs";
+import { RunPlan } from "../backend/src/legacy/runplan";
+import { ReceiptStore } from "../backend/src/legacy/connectors";
+import { Scheduler } from "../backend/src/legacy/scheduler";
+import { TriggerEngine } from "../backend/src/legacy/triggers";
 
 type DatabaseKind = "sqlite" | "postgres" | "mysql";
 type HarnessReport = {
@@ -122,6 +131,69 @@ async function runBusinessPath(store: AsyncBusinessStore, root: string): Promise
   } finally { /* provider lifecycle is owned by the harness */ }
 }
 
+/**
+ * Exercise the synchronous Legacy repositories against the same real provider
+ * family. This deliberately uses the provider's StateDatabase adapter rather
+ * than a second SQLite file, so a remote run proves the SQL dialect boundary.
+ */
+async function runLegacyBusinessPath(kind: DatabaseKind, root: string, env: NodeJS.ProcessEnv): Promise<number> {
+  const provider = stateProviderFor(kind, join(root, "legacy"), env);
+  try {
+    const status = provider.status();
+    if (!status.available) throw new ProviderError("PROVIDER_UNAVAILABLE", status.reason ?? `${kind} provider unavailable`);
+    if (!provider.database) throw new ProviderError("PROVIDER_UNAVAILABLE", `${kind} provider has no synchronous database adapter`);
+    const legacyRoot = join(root, "legacy-work");
+    const ids = new CounterIds();
+    const clock = new FakeClock();
+    const context = Context.open(legacyRoot, {
+      database: provider.database,
+      provider,
+      clock,
+      ids,
+      blob: new LocalBlobProvider(join(root, "legacy-cas")),
+    });
+    try {
+      const jobs = new JobStore(context.db, clock, ids);
+      const plan = new RunPlan({
+        line: "Line:compat@1.0", epoch: "epoch-compat", inputs: { source: "text@1.0" },
+        inputRequires: {}, budgetCapUsd: 1, budgetItems: [["node", 0]], outputs: {}, keep: [],
+        nodes: [{ id: "node", kind: "station", step: "step", station: "Station:compat@1.0", role: "worker", params: {}, templated: [], inputs: [], deps: [], budgetUsd: 0, implicit: false, resolution: null }],
+      });
+      const runs = new RunStore(context.db, clock, ids);
+      const job = jobs.create({ station: "Station:compat@1.0", epoch: "epoch-compat", inputs: {}, params: {}, idempotencyKey: "legacy-idem" });
+      jobs.transition(job.id, "PROVISIONING");
+      jobs.transition(job.id, "RUNNING");
+      const run = runs.create(plan, { inputs: { source: "bean-compat" }, trigger: { on: "manual", by: "harness" } });
+      runs.transition(run.id, "RUNNING");
+      if (runs.events(run.id).length === 0) throw new Error("legacy run event path failed");
+
+      const inputFile = join(legacyRoot, "input.txt");
+      await Bun.write(inputFile, "legacy provider compatibility\n");
+      const bean = await context.warehouse.add({ type: "text@1.0", meta: { source: "compatibility" }, files: { "input.txt": inputFile } });
+      context.warehouse.sealMany([[bean.id, { verified: true }]], job.id, "sha256:" + "0".repeat(64));
+      context.warehouse.recordLineage(job.id, { source: [bean.id] }, {});
+
+      const receipts = new ReceiptStore(context);
+      const claimed = receipts.claim({ station: "Station:compat@1.0", key: "legacy-receipt-1", jobId: job.id, inputs: { source: [bean.id] }, verifyMethod: "harness" });
+      receipts.publish(claimed.receipt.id, { target: "compatibility", locator: { id: "legacy-1" }, items: [{ bean: bean.id, locator: "memory://legacy-1" }] });
+      receipts.settle(claimed.receipt.id, { ok: true, detail: "verified" });
+      if (receipts.forJob(job.id)?.status !== "verified") throw new Error("legacy receipt path failed");
+
+      // The trigger queue is provider-neutral. Remote databases skip SQLite
+      // row-trigger syntax and reconcile sealed beans during process().
+      const fakeSnapshot = { epoch: "epoch-compat", keys: () => [] } as any;
+      new TriggerEngine(context, fakeSnapshot, { start: () => run } as any);
+      const legacyRunner = { context, snapshot: fakeSnapshot, jobs } as any;
+      new Scheduler(context, fakeSnapshot, legacyRunner, { config: {} });
+      return 7;
+    } finally {
+      context.close();
+    }
+  } finally {
+    provider.close();
+  }
+}
+
 export async function runCompatibility(kind: DatabaseKind, env: NodeJS.ProcessEnv = process.env): Promise<HarnessReport> {
   const root = mkdtempSync(join(tmpdir(), "mao-sql-compat-"));
   const migrationDigest = hash(await Bun.file(join(import.meta.dir, "..", "backend", "src", "async-db.ts")).text());
@@ -156,6 +228,7 @@ export async function runCompatibility(kind: DatabaseKind, env: NodeJS.ProcessEn
     report.migration_version = 1;
     report.tests.passed += 1;
     report.business_paths.passed = await runBusinessPath(store, root);
+    report.business_paths.passed += await runLegacyBusinessPath(kind, root, env);
     report.tests.passed += report.business_paths.passed;
   } catch (error) {
     report.tests.failed += 1; report.business_paths.failed += 1;

@@ -94,13 +94,15 @@ export class ReceiptStore {
         verify_method TEXT NOT NULL, verify_detail TEXT, verified_at TEXT, voided_by TEXT, void_reason TEXT,
         created_at TEXT NOT NULL, updated_at TEXT NOT NULL
       );
-      CREATE UNIQUE INDEX IF NOT EXISTS receipts_idem ON receipts(station_name,idempotency_key) WHERE status != 'void';
       CREATE INDEX IF NOT EXISTS receipts_job ON receipts(job_id);
       CREATE TABLE IF NOT EXISTS job_events (
         id TEXT PRIMARY KEY, job_id TEXT NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL, at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS job_events_kind ON job_events(job_id,kind);
     `);
+    context.db.exec(context.db.dialect === "mysql"
+      ? "CREATE UNIQUE INDEX IF NOT EXISTS receipts_idem ON receipts(station_name,idempotency_key,status)"
+      : "CREATE UNIQUE INDEX IF NOT EXISTS receipts_idem ON receipts(station_name,idempotency_key) WHERE status != 'void'");
   }
 
   claim(input: ReceiptClaim): { kind: "new" | "duplicate"; receipt: Receipt } {
