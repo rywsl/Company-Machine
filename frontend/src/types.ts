@@ -201,6 +201,9 @@ export interface Bootstrap {
   };
   graph: { factory: Graph; workarea?: Graph | null };
   assets: AssetRecord[];
+  improvements?: ImprovementRequest[];
+  runtime_revisions?: RuntimeRevisionView[];
+  runtime_controls?: RuntimeControlView[];
   assetTotal?: number;
   assetOlderCursor?: string | null;
   logs: EventRecord[];
@@ -253,6 +256,44 @@ export interface ForemanTurn {
   error?: string;
   businessStatus?: string;
   businessReason?: string;
+}
+
+export interface ImprovementRequest {
+  id: string;
+  businessSystemId: string;
+  projectId?: string;
+  sourceRunId?: string;
+  artifactRefs: string[];
+  materialRefs: string[];
+  feedback: string;
+  decision?: string;
+  targetRunId?: string;
+  status: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface RuntimeRevisionView {
+  id: string;
+  businessSystemId: string;
+  targetKind: "machine" | "operator" | string;
+  targetId: string;
+  patchSummary: string;
+  status: string;
+  createdAt?: string;
+  activatedAt?: string;
+}
+
+export interface RuntimeControlView {
+  id: string;
+  businessSystemId: string;
+  targetKind: "machine" | "operator" | string;
+  targetId: string;
+  kind: "patch" | "restart" | string;
+  scope: "future" | "queued" | "running" | string;
+  reason: string;
+  status: string;
+  createdAt?: string;
 }
 
 export interface LayoutGraph {
