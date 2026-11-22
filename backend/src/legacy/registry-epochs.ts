@@ -53,7 +53,7 @@ export class EpochStore {
       CREATE TABLE IF NOT EXISTS epochs ("commit" TEXT PRIMARY KEY, tree TEXT NOT NULL, built_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS epoch_pointers (name TEXT PRIMARY KEY, "commit" TEXT NOT NULL REFERENCES epochs("commit"));
       CREATE TABLE IF NOT EXISTS events (
-        seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, at TEXT NOT NULL,
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, at TEXT NOT NULL,
         kind TEXT NOT NULL, job_id TEXT, data TEXT NOT NULL, run_id TEXT
       );
     `);

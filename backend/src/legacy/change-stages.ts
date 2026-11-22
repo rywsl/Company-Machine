@@ -39,7 +39,7 @@ export class ChangeSetStages {
       if (row.state !== "active") return false;
       try {
         const report = JSON.parse(row.report) as Record<string, unknown>;
-        return !(report.stage === "observe" && report.ok === 1);
+        return !(report.stage === "observe" && (report.ok === true || report.ok === 1));
       } catch { return true; }
     });
     const changed: ChangeSet[] = [];
@@ -137,7 +137,7 @@ export class ChangeSetStages {
         if (row.state !== "active") return false;
         try {
           const report = JSON.parse(row.report) as Record<string, unknown>;
-          return !(report.stage === "observe" && report.ok === 1);
+          return !(report.stage === "observe" && (report.ok === true || report.ok === 1));
         } catch { return true; }
       }).length;
       const pointer = epochs.pointers().candidate;
