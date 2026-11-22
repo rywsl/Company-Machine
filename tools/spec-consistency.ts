@@ -4,6 +4,7 @@ import { listFiles } from "../backend/mrl/factory/paths";
 import { standardFunctions } from "../backend/mrl/evaluator";
 import { archivedMigrationProblems, modulePolicyProblems } from "./module-policy";
 import { registryFixtureNames, registryLiteralProblems } from "./registry-policy";
+import { sqlPolicyProblems } from "./sql-policy";
 
 export const acceptanceRoots = ["backend/tests", "backend/runtime", "backend/mrl", "tests/fakes"];
 const testingSpec = "spec/system/testing.md";
@@ -178,6 +179,7 @@ export function activePolicyProblems(root: string): string[] {
     }
   }
   problems.push(...modulePolicyProblems(root, productionFiles));
+  problems.push(...sqlPolicyProblems(root, productionFiles));
   problems.push(...archivedMigrationProblems(root));
   for (const path of ["backend", "tools", "tests"]) {
     for (const file of listFiles(join(root, path)).filter((file) => file.endsWith(".py"))) {
