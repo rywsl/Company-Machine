@@ -1538,7 +1538,12 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (!current) return response({ error: "foreman message was not found" }, 404);
       if (principal?.scoped && !talkEnvelopeVisible(principal, store, current)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该厂长轮次权限" }, 403);
       const envelope = foremanAck[2] === "claim" ? store.claimForemanMessage(foremanAck[1]) : store.completeForemanMessage(foremanAck[1]);
-      if (!envelope) return response({ error: "foreman message was not found" }, 404);
+      if (!envelope) {
+        if (foremanAck[2] === "done") {
+          return response({ error: "厂长轮次已结束", foremanTurn: foreman.turnState(current) }, 409);
+        }
+        return response({ error: "foreman message was not found" }, 404);
+      }
       if (foremanAck[2] === "done" && envelope.status !== "done") {
         return response({ error: "厂长轮次已结束", foremanTurn: foreman.turnState(envelope) }, 409);
       }
