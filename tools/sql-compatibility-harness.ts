@@ -19,6 +19,7 @@ type HarnessReport = {
   database_version?: string;
   image_digest?: string;
   migration_digest: string;
+  migration_version?: number;
   schema_counts?: { tables: number; indexes: number };
   tests: { passed: number; failed: number; skipped: number };
   security: { parameter_binding: "passed" | "failed"; identifier_validation: "passed" | "failed"; injection_corpus: "passed" | "failed"; secret_redaction: "passed" | "failed" };
@@ -51,17 +52,19 @@ async function schemaCounts(provider: AsyncStateProvider): Promise<{ tables: num
   if (provider.kind === "sqlite") {
     const tables = await provider.query<{ count: number }>("SELECT COUNT(*) AS count FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'");
     const indexes = await provider.query<{ count: number }>("SELECT COUNT(*) AS count FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_%'");
-    const version = await provider.query<{ user_version: number }>("PRAGMA user_version");
-    return { tables: Number(tables[0]?.count ?? 0), indexes: Number(indexes[0]?.count ?? 0), version: String(version[0]?.user_version ?? 0) };
+    const version = await provider.query<{ version: string }>("SELECT sqlite_version() AS version");
+    return { tables: Number(tables[0]?.count ?? 0), indexes: Number(indexes[0]?.count ?? 0), version: String(version[0]?.version ?? "unknown") };
   }
   if (provider.kind === "postgres") {
     const tables = await provider.query<{ count: number }>("SELECT COUNT(*) AS count FROM information_schema.tables WHERE table_schema=current_schema() AND table_type='BASE TABLE'");
     const indexes = await provider.query<{ count: number }>("SELECT COUNT(*) AS count FROM pg_indexes WHERE schemaname=current_schema()");
-    return { tables: Number(tables[0]?.count ?? 0), indexes: Number(indexes[0]?.count ?? 0), version: "connected" };
+    const version = await provider.query<{ version: string }>("SELECT current_setting('server_version') AS version");
+    return { tables: Number(tables[0]?.count ?? 0), indexes: Number(indexes[0]?.count ?? 0), version: String(version[0]?.version ?? "unknown") };
   }
   const tables = await provider.query<{ count: number }>("SELECT COUNT(*) AS count FROM information_schema.tables WHERE table_schema=DATABASE() AND table_type='BASE TABLE'");
   const indexes = await provider.query<{ count: number }>("SELECT COUNT(*) AS count FROM information_schema.statistics WHERE table_schema=DATABASE()");
-  return { tables: Number(tables[0]?.count ?? 0), indexes: Number(indexes[0]?.count ?? 0), version: "connected" };
+  const version = await provider.query<{ version: string }>("SELECT VERSION() AS version");
+  return { tables: Number(tables[0]?.count ?? 0), indexes: Number(indexes[0]?.count ?? 0), version: String(version[0]?.version ?? "unknown") };
 }
 
 async function runBusinessPath(store: AsyncBusinessStore, root: string): Promise<number> {
@@ -129,9 +132,17 @@ export async function runCompatibility(kind: DatabaseKind, env: NodeJS.ProcessEn
     report.provider = { kind: status.kind, available: status.available, ...(status.code ? { code: status.code } : {}), ...(status.reason ? { reason: safeMessage(status.reason) } : {}) };
     if (!status.available) throw new ProviderError("PROVIDER_UNAVAILABLE", status.reason ?? `${kind} provider unavailable`);
     const store = await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(provider));
+    const providerProblems = await provider.verify();
+    if (providerProblems.length) {
+      throw new ProviderError("PROVIDER_UNAVAILABLE", "provider verification failed", { reason: providerProblems[0]?.reason ?? "unknown" });
+    }
+    // Re-run initialization to prove migration idempotency before exercising
+    // business operations. A provider error here is a compatibility failure.
+    await store.init();
     const counts = await schemaCounts(provider);
     report.database_version = counts.version;
     report.schema_counts = { tables: counts.tables, indexes: counts.indexes };
+    report.migration_version = 1;
     report.tests.passed += 1;
     report.business_paths.passed = await runBusinessPath(store, root);
     report.tests.passed += report.business_paths.passed;
