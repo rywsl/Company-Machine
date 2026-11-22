@@ -276,4 +276,6 @@ bun run build:web
 
 异步导入在目标状态事务中生成新的业务、项目、基础单元、Artifact、Material 和 Conversion 标识，并重写 graph、lineage、inputs、outputs、source refs 与文件授权。导入的运行只作为历史摘要保存，不进入新的运行队列。文件授权与业务记录在同一事务中提交，重复授权必须幂等。导入失败时回滚全部状态写入，并通过 BlobProvider 删除本次导入新写入且此前不存在的对象，不能删除共享对象或源平台对象。
 
+异步导入会拒绝未知项目来源类型、无效项目或基础单元名称、非法项目密钥名称和宿主机绑定的文件、Vault、Secret 或路径引用。源引用在写入目标 provider 前完成校验，不能借业务包重新引入本地工作区路径。
+
 导入完成后，目标平台重新创建项目密钥申请，运行状态从空队列开始，用户需要在目标平台重新配置官方 Harness。未来的公钥加密通过业务包 `protection.envelope` 扩展，未知保护模式必须在导入前拒绝。生产迁移使用该业务包与 BlobProvider 协议，不能把 SQLite 文件备份复制到 PostgreSQL 或 MySQL。

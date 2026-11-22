@@ -210,6 +210,19 @@ test("SQL providers fail closed when their connection environment is absent", ()
   expect(new MysqlStateProvider().status()).toMatchObject({ kind: "mysql", available: false, code: "PROVIDER_UNAVAILABLE" });
 });
 
+test("SQL CLI providers check and invoke a managed command prefix before the database client", () => {
+  const postgres = new PostgresStateProvider({
+    MAO_POSTGRES_DSN: "postgres://mao@127.0.0.1:5432/mao",
+    MAO_POSTGRES_COMMAND_PREFIX: JSON.stringify([process.execPath, "-e"]),
+  });
+  const mysql = new MysqlStateProvider({
+    MAO_MYSQL_DSN: "mysql://mao@127.0.0.1:3306/mao",
+    MAO_MYSQL_COMMAND_PREFIX: JSON.stringify([process.execPath, "-e"]),
+  });
+  expect(postgres.status()).toMatchObject({ kind: "postgres", available: true });
+  expect(mysql.status()).toMatchObject({ kind: "mysql", available: true });
+});
+
 test("SQLite state migrations are transactional and idempotent", () => {
   const provider = new SqliteStateProvider(":memory:");
   try {

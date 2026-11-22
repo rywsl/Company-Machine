@@ -1,6 +1,7 @@
 import type { AsyncBusinessStore } from "./async-db";
 import type { BlobProvider } from "./providers";
 import { businessPackageBlob, createBusinessPackage, readBusinessPackage } from "./business-package";
+import { projectCredentialName } from "./operator";
 
 type Json = Record<string, unknown>;
 const schema = "mao.business-system/1";
@@ -43,6 +44,17 @@ function rewrite(value: unknown, ids: Map<string, string>): unknown {
   const record = object(value);
   if (record) return Object.fromEntries(Object.entries(record).map(([key, item]) => [key, rewrite(item, ids)]));
   return value;
+}
+
+function importedReference(value: unknown, ids: Map<string, string>): string | undefined {
+  if (typeof value !== "string" || value.length === 0) return undefined;
+  const rewritten = rewrite(value, ids);
+  if (typeof rewritten !== "string" || rewritten.includes("\u0000")) return undefined;
+  if (/^(?:file|vault|secret):\/\//i.test(rewritten)
+    || /^[A-Za-z]:[\\/]/.test(rewritten)
+    || /^(?:\\\\|\/|~(?:[\\/]|$))/.test(rewritten)
+    || /(?:^|[\\/])\.\.(?:[\\/]|$)|\\/.test(rewritten)) return undefined;
+  return rewritten;
 }
 
 /** Exports a business document directly from the Promise-only repository. */
@@ -166,25 +178,29 @@ export async function importAsyncBusinessSystem(
     await database.query("INSERT INTO business_systems(id,name,description,status,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?)")
       .run(systemId, source.name, typeof source.description === "string" ? source.description : null, source.status === "archived" ? "archived" : "active", JSON.stringify({ ...(rewrite(restMetadata, ids) as Json), ...(graph === undefined ? {} : { graph, graph_updated_by: "import" }), ...(runs.length ? { imported_runs: rewrite(runs, ids) } : {}) }), now, now);
     for (const { project, id: projectId, sources } of projectRows) {
+      if (typeof project.name !== "string" || !project.name.trim()) throw new Error("invalid project name");
       await database.query("INSERT INTO projects(id,business_system_id,name,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?)")
-        .run(projectId, systemId, String(project.name ?? "Imported project"), JSON.stringify(rewrite(object(project.metadata) ?? {}, ids)), now, now);
+        .run(projectId, systemId, project.name, JSON.stringify(rewrite(object(project.metadata) ?? {}, ids)), now, now);
       for (const { source: sourceValue, sourceId } of sources) {
-        const kind = sourceValue.kind === "repo_url" || sourceValue.kind === "uploaded_file" || sourceValue.kind === "local_folder" ? sourceValue.kind : "uploaded_file";
-        const ref = typeof sourceValue.ref === "string" ? rewrite(sourceValue.ref, ids) as string : undefined;
+        if (sourceValue.kind !== "repo_url" && sourceValue.kind !== "uploaded_file" && sourceValue.kind !== "local_folder") throw new Error("invalid project source kind");
+        const kind = sourceValue.kind;
+        const ref = importedReference(sourceValue.ref, ids);
         await database.query("INSERT INTO project_sources(id,project_id,kind,repo_url,file_ref,local_folder,metadata,created_at) VALUES (?,?,?,?,?,?,?,?)")
           .run(sourceId, projectId, kind, kind === "repo_url" ? ref : null, kind === "uploaded_file" ? ref : null, null, JSON.stringify(rewrite(object(sourceValue.metadata) ?? {}, ids)), now);
       }
       for (const request of rows(project.secretRequests, "secret requests")) {
+        if (!projectCredentialName(request.name)) throw new Error("invalid project credential name");
         await database.query("INSERT INTO secret_requests(id,project_id,name,vault_ref,status,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)")
-          .run(store.uuid(), projectId, String(request.name ?? "PROJECT_SECRET"), `vault://secret/${store.uuid()}`, "requested", JSON.stringify(rewrite(object(request.metadata) ?? {}, ids)), now, now);
+          .run(store.uuid(), projectId, request.name, `vault://secret/${store.uuid()}`, "requested", JSON.stringify(rewrite(object(request.metadata) ?? {}, ids)), now, now);
       }
     }
     for (const { unit, id } of unitRows) {
       const projectId = typeof unit.projectId === "string" ? projectIds.get(unit.projectId) : undefined;
-      if (unit.projectId !== undefined && !projectId) throw new Error("invalid business unit project reference");
+      if ((unit.kind !== "operator" && unit.kind !== "machine") || typeof unit.name !== "string" || !unit.name.trim()
+        || (unit.projectId !== undefined && !projectId)) throw new Error("invalid business unit");
       const rewritten = rewrite(unit, ids) as Json;
       await database.query("INSERT INTO business_units(id,business_system_id,project_id,kind,name,harness_runtime,model,machine_ref,status,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
-        .run(id, systemId, projectId ?? null, unit.kind === "operator" || unit.kind === "machine" ? unit.kind : "machine", String(unit.name ?? "Imported unit"), typeof rewritten.harnessRuntime === "string" ? rewritten.harnessRuntime : null, typeof rewritten.model === "string" ? rewritten.model : null, typeof rewritten.machineRef === "string" ? rewritten.machineRef : null, unit.status === "archived" ? "archived" : "ready", JSON.stringify(object(rewritten.metadata) ?? {}), now, now);
+        .run(id, systemId, projectId ?? null, unit.kind, unit.name, typeof rewritten.harnessRuntime === "string" ? rewritten.harnessRuntime : null, typeof rewritten.model === "string" ? rewritten.model : null, typeof rewritten.machineRef === "string" ? rewritten.machineRef : null, unit.status === "archived" ? "archived" : "ready", JSON.stringify(object(rewritten.metadata) ?? {}), now, now);
     }
     for (const { record, id } of recordRows) {
       const projectId = typeof record.projectId === "string" ? projectIds.get(record.projectId) : undefined;

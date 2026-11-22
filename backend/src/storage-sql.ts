@@ -107,7 +107,9 @@ abstract class CliStateProvider implements StateProvider {
 
   private runImmediate(sql: string): string {
     this.dsn();
-    if (!Bun.which(this.command)) throw new ProviderError("PROVIDER_UNAVAILABLE", `${this.command} is not installed`, { reason: "command-not-found" });
+    const prefix = this.commandPrefix(this.commandPrefixName());
+    const executable = prefix[0] ?? this.command;
+    if (!Bun.which(executable)) throw new ProviderError("PROVIDER_UNAVAILABLE", `${executable} is not installed`, { reason: "command-not-found" });
     try {
       return outputText(Bun.spawnSync(this.argv(sql), { stdout: "pipe", stderr: "pipe", env: this.environment() }));
     } catch (error) {
@@ -136,6 +138,10 @@ abstract class CliStateProvider implements StateProvider {
     } catch (error) {
       throw new ProviderError("PROVIDER_CONFIG_INVALID", `${name} must be a JSON string array`, { reason: error instanceof Error ? error.message : String(error) });
     }
+  }
+
+  private commandPrefixName(): string {
+    return this.kind === "postgres" ? "MAO_POSTGRES_COMMAND_PREFIX" : "MAO_MYSQL_COMMAND_PREFIX";
   }
 
   protected abstract argv(sql: string): string[];
@@ -241,7 +247,8 @@ abstract class CliStateProvider implements StateProvider {
   status(): ProviderStatus {
     try {
       this.dsn();
-      if (!Bun.which(this.command)) return { kind: this.kind, mode: this.mode, available: false, code: "PROVIDER_UNAVAILABLE", reason: "command-not-found" };
+      const prefix = this.commandPrefix(this.commandPrefixName());
+      if (!Bun.which(prefix[0] ?? this.command)) return { kind: this.kind, mode: this.mode, available: false, code: "PROVIDER_UNAVAILABLE", reason: "command-not-found" };
       return { kind: this.kind, mode: this.mode, available: true };
     } catch (error) {
       return { kind: this.kind, mode: this.mode, available: false, code: "PROVIDER_UNAVAILABLE", reason: error instanceof Error ? error.message : String(error) };
@@ -267,7 +274,7 @@ export class PostgresStateProvider extends CliStateProvider {
     try {
       if (dsn.startsWith("postgres://") || dsn.startsWith("postgresql://")) database = new URL(dsn).pathname.slice(1) || undefined;
     } catch { throw new ProviderError("PROVIDER_CONFIG_INVALID", "PostgreSQL DSN is invalid"); }
-    return [this.command, ...this.commandPrefix("MAO_POSTGRES_COMMAND_PREFIX"), "-X", "-q", "-t", "-A", "-F", "\t", "-v", "ON_ERROR_STOP=1", ...(database ? ["-d", database] : []), "-c", sql];
+    return [...this.commandPrefix("MAO_POSTGRES_COMMAND_PREFIX"), this.command, "-X", "-q", "-t", "-A", "-F", "\t", "-v", "ON_ERROR_STOP=1", ...(database ? ["-d", database] : []), "-c", sql];
   }
   protected environment(): Record<string, string> {
     const env = { ...this.env } as Record<string, string>;
@@ -324,12 +331,12 @@ export class MysqlStateProvider extends CliStateProvider {
   protected argv(sql: string): string[] {
     const dsn = this.dsn();
     const prefix = this.commandPrefix("MAO_MYSQL_COMMAND_PREFIX");
-    const args = [this.command, ...prefix, "--batch", "--raw", "--protocol=TCP"];
-    if (!prefix.length && dsn.startsWith("mysql://")) {
+    const args = [...prefix, this.command, "--batch", "--raw", "--protocol=TCP"];
+    if (dsn.startsWith("mysql://")) {
       try {
         const url = new URL(dsn);
-        if (url.hostname) args.push("-h", url.hostname);
-        if (url.port) args.push("-P", url.port);
+        if (!prefix.length && url.hostname) args.push("-h", url.hostname);
+        if (!prefix.length && url.port) args.push("-P", url.port);
         if (url.username) args.push("-u", decodeURIComponent(url.username));
         if (url.pathname.length > 1) args.push("-D", url.pathname.slice(1));
       } catch { throw new ProviderError("PROVIDER_CONFIG_INVALID", "MAO_MYSQL_DSN is invalid"); }
