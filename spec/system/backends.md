@@ -112,6 +112,8 @@ export interface KmsProvider {
 
 `AsyncProviderStateDatabase` 将 `AsyncStateProvider` 暴露为 Promise-only 的查询、写入和事务接口。它不实现同步 `StateDatabase`，也不能被传给当前 `SqliteStore`。`AsyncBusinessStore` 和 `createAsyncApp` 通过这个边界处理业务系统、项目、基础单元、产物、运行、密钥申请、对话、Foreman 队列和事件。事务回调收到同一连接上下文，关闭操作必须等待池释放完成。`createAsyncStorageProviders` 不构造 `storage-sql.ts` 中的 CLI provider，也不调用 `Bun.spawnSync`。默认生产启动入口保持完整 `createApp/startServer`，因此官方 Foreman 与 Operator 执行链完整可用。设置 `MAO_ASYNC_SQL=1` 时才选择 `startAsyncServer`，由外部异步 worker 接管 Harness 执行。同步仓储仍只用于默认完整控制面和 legacy station 兼容边界。
 
+AsyncDeliveryWebhookManager 只能调用 AsyncBusinessStore 的交付 Repository 方法，订阅、投递、重试和回执 SQL 由 Repository 固定模板统一执行。交付管理器不直接持有异步数据库连接。
+
 生产异步入口的 `/api/v1` 路径映射到同一 Promise-only 业务面。它提供业务系统和 DAG、项目导入与来源、基础单元、产物与文件授权、物料转换、Run 与 UnitRun、项目密钥申请和资源恢复、Foreman Talk 与 inbox、事件读取以及业务系统汇总查询的读写路由。Talk 写入先持久化 Foreman inbox，异步执行器或外部 Foreman worker 可以通过 claim/complete 接口接管轮次，关闭服务器不会丢失排队意图。生产路径不通过同步 `createApp` 或同步 SQL 适配器回退。
 
 Promise-only 入口同时提供 `/api/web/bootstrap`、`/api/web/graph`、`/api/web/talk`、`/api/web/assets/page`、`/api/web/logs`、`/api/web/secrets` 和 Harness 配置投影，前端不需要切换到另一套数据面。外部 Foreman worker 通过 `foreman/inbox/<id>/claim`、`reply`、`complete` 和 `cancel` 管理持久轮次，通过 Run dispatch、UnitRun complete、Operator signal、Improvement、Runtime revision 和 Runtime control 路由回写业务状态。`/api/v1/events` 在 SSE 请求下保持游标增量流，重新连接后从最后序号继续。
