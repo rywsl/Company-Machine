@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { ManagedDatabase } from "./sqlite";
 import type { StateDatabase } from "./state-database";
-import { assertIdentifier } from "./sql";
+import { assertIdentifier, insertIgnore } from "./sql";
 import { randomUuid, SystemClock, type Clock } from "./legacy/foundation";
 import { defaultSessionTimeoutSeconds, validSessionTimeout } from "./harness-turn";
 import type { OperatorBinding } from "./operator-binding";
@@ -398,6 +398,11 @@ export class SqliteStore {
 
   listBusinessSystems(): BusinessSystem[] {
     return this.db.query("SELECT * FROM business_systems ORDER BY created_at").all().map((row) => this.businessSystemFromRow(row));
+  }
+
+  recordIntakeUpload(digest: string, size: number): void {
+    const dialect = this.db.dialect === "postgres" || this.db.dialect === "mysql" ? this.db.dialect : "sqlite";
+    this.db.query(insertIgnore(dialect, "intake_uploads", ["digest", "size"], ["digest"], ["?", "?"])).run(digest, size);
   }
 
   ensureDeliverySchema(): void {

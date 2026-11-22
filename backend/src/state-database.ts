@@ -11,6 +11,7 @@ export interface StateTransaction<T = any> {
 
 /** Synchronous database surface used by the existing business repository. */
 export interface StateDatabase {
+  readonly dialect?: "sqlite" | "postgres" | "mysql";
   exec(sql: string): void;
   query<T = any>(sql: string): StateStatement<T>;
   transaction<T>(work: () => T): StateTransaction<T>;
@@ -96,7 +97,8 @@ class ProviderStatement<T> implements StateStatement<T> {
 
 /** Adapts a synchronous StateProvider to the database surface used by the repository. */
 export class ProviderStateDatabase implements StateDatabase {
-  constructor(readonly provider: StateProvider) {}
+  readonly dialect: "sqlite" | "postgres" | "mysql";
+  constructor(readonly provider: StateProvider) { this.dialect = provider.kind; }
   exec(sql: string): void { this.provider.execute(sql); }
   query<T = any>(sql: string): StateStatement<T> { return new ProviderStatement<T>(this.provider, sql); }
   transaction<T>(work: () => T): StateTransaction<T> {

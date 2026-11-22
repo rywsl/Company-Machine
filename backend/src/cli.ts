@@ -496,7 +496,7 @@ async function importBusinessPackage(source: string, destination: string) {
         const actual = await storage.blob.putFile(businessPackageBlob(verified.root, digest));
         if (actual !== digest) throw new FactoryError("PACKAGE_CORRUPT", "安装时内容摘要不匹配", { digest });
         if (!before) installed.add(digest);
-        store.db.query("INSERT OR IGNORE INTO intake_uploads(digest,size) VALUES (?,?)").run(digest, size);
+        store.recordIntakeUpload(digest, size);
       }
       const system = importBusinessSystem(store, verified.document as Record<string, unknown>, validateDag);
       registerVerifiedArtifactFiles(store, system.id, verified.blobs);
@@ -520,7 +520,7 @@ async function importBusinessPackage(source: string, destination: string) {
       for (const { digest, size } of verified.blobs) {
         const actual = await warehouse.putFile(businessPackageBlob(verified.root, digest));
         if (actual !== digest) throw new FactoryError("PACKAGE_CORRUPT", "安装时内容摘要不匹配", { digest });
-        buyer.store.db.query("INSERT INTO intake_uploads(digest,size) VALUES (?,?)").run(digest, size);
+        buyer.store.recordIntakeUpload(digest, size);
       }
       const document = await requestJson(buyer, "/api/v1/business-systems/import", {
         method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(verified.document),
