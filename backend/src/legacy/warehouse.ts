@@ -289,7 +289,7 @@ export class Warehouse {
       const meta = jsonParse(row.meta_json);
       const expected = beanId(row.type, meta, payload);
       if (expected !== row.id) {
-        const publishedOrder = this.db.query<PayloadIdentity>("SELECT path,digest,size,media_type FROM payload_files WHERE bean_id = ? ORDER BY rowid").all(row.id);
+        const publishedOrder = this.db.query<PayloadIdentity>("SELECT path,digest,size,media_type FROM payload_files WHERE bean_id = ? ORDER BY path").all(row.id);
         if (beanId(row.type, meta, publishedOrder) !== row.id) problems.push({ kind: "id_mismatch", path: "", bean_id: row.id, digest: expected });
       }
       const hasSeal = Boolean(this.db.query("SELECT 1 FROM seals WHERE bean_id = ? LIMIT 1").get(row.id));

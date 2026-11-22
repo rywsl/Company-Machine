@@ -68,12 +68,18 @@ export class TriggerEngine {
     if (!this.context.db.query("SELECT 1 FROM legacy_sequences WHERE name = 'events'").get()) {
       this.context.db.query("INSERT INTO legacy_sequences(name,value) SELECT 'events',COALESCE(MAX(seq),0) FROM events").run();
     } else {
-      this.context.db.query("UPDATE legacy_sequences SET value=MAX(value,(SELECT COALESCE(MAX(seq),0) FROM events)) WHERE name='events'").run();
+      const eventMax = Number(this.context.db.query<{ value: number }>("SELECT COALESCE(MAX(seq),0) AS value FROM events").get()?.value ?? 0);
+      if (Number(this.context.db.query<{ value: number }>("SELECT value FROM legacy_sequences WHERE name='events'").get()?.value ?? 0) < eventMax) {
+        this.context.db.query("UPDATE legacy_sequences SET value=? WHERE name='events'").run(eventMax);
+      }
     }
     if (!this.context.db.query("SELECT 1 FROM legacy_sequences WHERE name = 'trigger_pending'").get()) {
       this.context.db.query("INSERT INTO legacy_sequences(name,value) SELECT 'trigger_pending',COALESCE(MAX(seq),0) FROM trigger_pending").run();
     } else {
-      this.context.db.query("UPDATE legacy_sequences SET value=MAX(value,(SELECT COALESCE(MAX(seq),0) FROM trigger_pending)) WHERE name='trigger_pending'").run();
+      const pendingMax = Number(this.context.db.query<{ value: number }>("SELECT COALESCE(MAX(seq),0) AS value FROM trigger_pending").get()?.value ?? 0);
+      if (Number(this.context.db.query<{ value: number }>("SELECT value FROM legacy_sequences WHERE name='trigger_pending'").get()?.value ?? 0) < pendingMax) {
+        this.context.db.query("UPDATE legacy_sequences SET value=? WHERE name='trigger_pending'").run(pendingMax);
+      }
     }
     if (!tableColumns(this.context.db, "events").has("run_id")) this.context.db.exec("ALTER TABLE events ADD COLUMN run_id TEXT");
     if (this.hasJobEvents()) this.context.db.exec("CREATE INDEX IF NOT EXISTS trigger_job_events_kind ON job_events(kind)");
@@ -87,7 +93,7 @@ export class TriggerEngine {
     const { db } = this.context;
     return db.transaction(() => {
       this.enqueueEvents("events", "trigger.bean", "seq");
-      if (this.hasJobEvents()) this.enqueueEvents("job_events", "trigger.bean.job-events", "rowid");
+      if (this.hasJobEvents()) this.enqueueEvents("job_events", "trigger.bean.job-events", "seq");
       this.enqueueExistingBeans();
       const pending = db.query<SealedBean | { id: string; type: null }>(`
         SELECT pending.bean_id AS id, bean.type FROM trigger_pending AS pending
@@ -207,10 +213,10 @@ export class TriggerEngine {
     return expected === "any" || type === expected || this.snapshot.isSubtype(type, expected);
   }
 
-  private enqueueEvents(table: "events" | "job_events", name: string, column: "seq" | "rowid"): void {
+  private enqueueEvents(table: "events" | "job_events", name: string, column: "seq"): void {
     const { db } = this.context;
     const safeTable = assertAllowedTable(table, ["events", "job_events"] as const);
-    const safeColumn = assertAllowedColumn(column, ["seq", "rowid"] as const);
+    const safeColumn = assertAllowedColumn(column, ["seq"] as const);
     const last = db.query<{ seq: number }>("SELECT seq FROM cursors WHERE name = ?").get(name)?.seq ?? 0;
     const latest = db.query<{ seq: number | null }>(`SELECT MAX(${safeColumn}) AS seq FROM ${safeTable} WHERE kind = 'bean.sealed'`).get()?.seq;
     if (latest === null || latest === undefined || latest <= last) return;

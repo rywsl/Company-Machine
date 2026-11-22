@@ -43,7 +43,7 @@ function counts(db: ManagedDatabase | undefined, table: string, column = "state"
 
 function lease(db: ManagedDatabase | undefined, resource: string, now: Date) {
   const active = db && hasTable(db, "leases")
-    ? db.query<Lease>("SELECT owner, expires_at FROM leases WHERE resource = ? AND julianday(expires_at) > julianday(?)").get(resource, utcIso(now))
+    ? db.query<Lease>("SELECT owner, expires_at FROM leases WHERE resource = ? AND expires_at > ?").get(resource, utcIso(now))
     : null;
   return { online: Boolean(active), owner: active?.owner ?? null, expires_at: active?.expires_at ?? null };
 }
@@ -54,15 +54,17 @@ function spend(db: ManagedDatabase | undefined, day: string) {
   const historicalSessions = Boolean(db && hasTable(db, "foreman_sessions") && hasColumn(db, "foreman_sessions", "cost_usd"));
   const usage = hasTable(db, "model_usage");
   const jobs = hasTable(db, "jobs");
-  const sum = (sql: string): { total: number; today: number } => db?.query<{ total: number; today: number }>(sql).get(day) ?? { total: 0, today: 0 };
+  const start = new Date(`${day}T00:00:00.000Z`);
+  const end = new Date(start.getTime() + 86_400_000);
+  const sum = (sql: string): { total: number; today: number } => db?.query<{ total: number; today: number }>(sql).get(start.toISOString(), end.toISOString()) ?? { total: 0, today: 0 };
   const model = usage ? sum(`SELECT COALESCE(sum(cost_usd), 0) AS total,
-    COALESCE(sum(CASE WHEN date(at) = ? THEN cost_usd END), 0) AS today FROM model_usage AS use
+    COALESCE(sum(CASE WHEN at >= ? AND at < ? THEN cost_usd END), 0) AS today FROM model_usage AS use
     ${historicalSessions ? "WHERE NOT EXISTS (SELECT 1 FROM foreman_sessions WHERE id = use.job_id)" : ""}`) : { total: 0, today: 0 };
   const transcript = jobs ? sum(`SELECT COALESCE(sum(cost_usd), 0) AS total,
-    COALESCE(sum(CASE WHEN date(updated_at) = ? THEN cost_usd END), 0) AS today FROM jobs AS job
+    COALESCE(sum(CASE WHEN updated_at >= ? AND updated_at < ? THEN cost_usd END), 0) AS today FROM jobs AS job
     ${usage ? "WHERE NOT EXISTS (SELECT 1 FROM model_usage WHERE job_id = job.id)" : ""}`) : { total: 0, today: 0 };
   const foreman = historicalSessions ? sum(`SELECT COALESCE(sum(cost_usd), 0) AS total,
-    COALESCE(sum(CASE WHEN date(started_at) = ? THEN cost_usd END), 0) AS today FROM foreman_sessions`) : { total: 0, today: 0 };
+    COALESCE(sum(CASE WHEN started_at >= ? AND started_at < ? THEN cost_usd END), 0) AS today FROM foreman_sessions`) : { total: 0, today: 0 };
   return {
     today: { today_usd: round(model.today + transcript.today + foreman.today), foreman_today_usd: round(foreman.today) },
     total: { foreman: round(foreman.total), model: round(model.total), transcript: round(transcript.total) },
