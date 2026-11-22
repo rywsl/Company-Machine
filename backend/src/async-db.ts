@@ -196,7 +196,7 @@ export class AsyncBusinessStore {
         business_system_id TEXT NOT NULL, project_id TEXT, kind TEXT NOT NULL, severity TEXT NOT NULL,
         summary TEXT NOT NULL, detail TEXT, required_resource TEXT, requested_action TEXT,
         refs TEXT NOT NULL DEFAULT '[]', source TEXT NOT NULL, requires_action INTEGER NOT NULL DEFAULT 1,
-        status TEXT NOT NULL, created_at TEXT NOT NULL
+        dedupe_key TEXT NOT NULL UNIQUE, status TEXT NOT NULL, foreman_inbox_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS async_harness_profiles (
         id TEXT PRIMARY KEY, runtime TEXT NOT NULL, role TEXT NOT NULL, base_url TEXT NOT NULL DEFAULT '',
@@ -227,7 +227,7 @@ export class AsyncBusinessStore {
     const schemaSql = this.dbDialect === "mysql"
       ? schema
         .replace(/\bTEXT\b/g, "LONGTEXT")
-        .replace(/\b(id|business_system_id|project_id|route_id|external_id|idempotency_key|unit_id|run_id|artifact_id|digest|source_key|legacy_id|message_id|target_id|revision_id|nonce|route|status|created_at|updated_at|received_at|queued_at|type|kind|name|target_kind|scope|role|runtime|business_status|event_id|subscription_id)\s+LONGTEXT\b/g, "$1 VARCHAR(255)")
+        .replace(/\b(id|business_system_id|project_id|route_id|external_id|idempotency_key|dedupe_key|unit_id|run_id|artifact_id|digest|source_key|legacy_id|message_id|target_id|revision_id|nonce|route|status|created_at|updated_at|received_at|queued_at|type|kind|name|target_kind|scope|role|runtime|business_status|event_id|subscription_id)\s+LONGTEXT\b/g, "$1 VARCHAR(255)")
         .replace(/VARCHAR\(255\)/g, "VARCHAR(128)")
         .replace(/\btrigger\s+LONGTEXT\b/g, "`trigger` LONGTEXT")
         .replace(/LONGTEXT NOT NULL DEFAULT '[^']*'/g, "LONGTEXT NOT NULL")
@@ -249,6 +249,9 @@ export class AsyncBusinessStore {
     for (const statement of [
       "ALTER TABLE business_runs ADD COLUMN external_id TEXT",
       "ALTER TABLE business_runs ADD COLUMN idempotency_key TEXT",
+      "ALTER TABLE operator_foreman_signals ADD COLUMN dedupe_key TEXT",
+      "ALTER TABLE operator_foreman_signals ADD COLUMN foreman_inbox_id TEXT",
+      "ALTER TABLE operator_foreman_signals ADD COLUMN updated_at TEXT",
     ]) {
       try { await this.db.exec(statement); }
       catch (error) {
@@ -825,6 +828,19 @@ export class AsyncBusinessStore {
   }
 
   async recordOperatorSignal(input: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const result = await this.recordOperatorSignalAndWake(input);
+    return result.signal;
+  }
+
+  async recordOperatorSignalAndWake(input: Record<string, unknown>): Promise<{ signal: Record<string, unknown>; envelope?: ForemanEnvelope; duplicate: boolean }> {
+    return this.db.transaction(async (transaction) => {
+      const dedupeKey = String(input.dedupeKey ?? input.dedupe_key ?? `${input.runId ?? input.run_id}:${input.unitRunId ?? input.unit_run_id}:${input.kind ?? "question"}:${input.summary ?? ""}`);
+      const existing = await transaction.query("SELECT * FROM operator_foreman_signals WHERE dedupe_key=?").get(dedupeKey) as any;
+      if (existing) {
+        const signal = this.operatorSignalRow(existing);
+        const envelope = existing.foreman_inbox_id ? await transaction.query("SELECT * FROM foreman_outbox WHERE id=?").get(existing.foreman_inbox_id).then((row) => row ? this.envelopeFromRow(row) : undefined) : undefined;
+        return { signal, envelope, duplicate: true };
+      }
     const value = {
       id: typeof input.id === "string" ? input.id : this.uuid(), runId: String(input.runId ?? input.run_id ?? ""), unitRunId: String(input.unitRunId ?? input.unit_run_id ?? ""),
       unitId: String(input.unitId ?? input.unit_id ?? ""), businessSystemId: String(input.businessSystemId ?? input.business_system_id ?? ""),
@@ -833,19 +849,34 @@ export class AsyncBusinessStore {
       detail: typeof input.detail === "string" ? input.detail : undefined, requiredResource: typeof (input.requiredResource ?? input.required_resource) === "string" ? String(input.requiredResource ?? input.required_resource) : undefined,
       requestedAction: typeof (input.requestedAction ?? input.requested_action) === "string" ? String(input.requestedAction ?? input.requested_action) : undefined,
       refs: Array.isArray(input.refs) ? input.refs.filter((item): item is string => typeof item === "string") : [], source: String(input.source ?? "harness"), requiresAction: input.requiresAction !== false && input.requires_action !== false,
-      status: "queued", createdAt: this.timestamp(),
+      dedupeKey, status: "queued", createdAt: this.timestamp(), updatedAt: this.timestamp(),
     };
-    await this.db.query("INSERT INTO operator_foreman_signals(id,run_id,unit_run_id,unit_id,business_system_id,project_id,kind,severity,summary,detail,required_resource,requested_action,refs,source,requires_action,status,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
-      .run(value.id, value.runId, value.unitRunId, value.unitId, value.businessSystemId, value.projectId ?? null, value.kind, value.severity, value.summary, value.detail ?? null, value.requiredResource ?? null, value.requestedAction ?? null, json(value.refs), value.source, value.requiresAction ? 1 : 0, value.status, value.createdAt);
-    await this.appendEvent("operator.signal.created", value);
-    return value;
+      await transaction.query("INSERT INTO operator_foreman_signals(id,run_id,unit_run_id,unit_id,business_system_id,project_id,kind,severity,summary,detail,required_resource,requested_action,refs,source,requires_action,dedupe_key,status,foreman_inbox_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+        .run(value.id, value.runId, value.unitRunId, value.unitId, value.businessSystemId, value.projectId ?? null, value.kind, value.severity, value.summary, value.detail ?? null, value.requiredResource ?? null, value.requestedAction ?? null, json(value.refs), value.source, value.requiresAction ? 1 : 0, value.dedupeKey, value.status, null, value.createdAt, value.updatedAt);
+      const message: TalkMessage = { id: this.uuid(), role: "operator", body: value.summary, metadata: { source: "operator", signal_id: value.id, signal_kind: value.kind, run_id: value.runId, unit_run_id: value.unitRunId, business_system_id: value.businessSystemId, project_id: value.projectId, refs: value.refs, detail: value.detail, required_resource: value.requiredResource, requested_action: value.requestedAction, requires_action: value.requiresAction }, createdAt: value.createdAt };
+      await transaction.query("INSERT INTO business_talk_messages(id,role,body,metadata,created_at) VALUES (?,?,?,?,?)").run(message.id, message.role, message.body, json(message.metadata), message.createdAt);
+      const queueSeq = await this.nextSequence(transaction, "foreman_outbox");
+      const envelope: ForemanEnvelope = { id: this.uuid(), messageId: message.id, text: message.body, status: "queued", createdAt: message.createdAt, queuedAt: message.createdAt, businessStatus: "not_started" };
+      await transaction.query("INSERT INTO foreman_outbox(id,message_id,text,status,created_at,queued_at,business_status,queue_seq) VALUES (?,?,?,?,?,?,?,?)").run(envelope.id, envelope.messageId, envelope.text, envelope.status, envelope.createdAt, envelope.queuedAt, envelope.businessStatus, queueSeq);
+      message.metadata = { ...message.metadata, inbox_id: envelope.id };
+      await transaction.query("UPDATE business_talk_messages SET metadata=? WHERE id=?").run(json(message.metadata), message.id);
+      await transaction.query("UPDATE operator_foreman_signals SET foreman_inbox_id=?,updated_at=? WHERE id=?").run(envelope.id, value.updatedAt, value.id);
+      await this.appendEventWith(transaction, "operator.signal.created", { ...value, foremanInboxId: envelope.id });
+      await this.appendEventWith(transaction, "talk.message.created", message);
+      await this.appendEventWith(transaction, "foreman.message.queued", envelope);
+      return { signal: { ...value, foremanInboxId: envelope.id }, envelope, duplicate: false };
+    });
+  }
+
+  private operatorSignalRow(row: any): Record<string, unknown> {
+    return { id: row.id, runId: row.run_id, unitRunId: row.unit_run_id, unitId: row.unit_id, businessSystemId: row.business_system_id, projectId: row.project_id ?? undefined, kind: row.kind, severity: row.severity, summary: row.summary, detail: row.detail ?? undefined, requiredResource: row.required_resource ?? undefined, requestedAction: row.requested_action ?? undefined, refs: JSON.parse(row.refs || "[]"), source: row.source, requiresAction: Boolean(row.requires_action), dedupeKey: row.dedupe_key, foremanInboxId: row.foreman_inbox_id ?? undefined, status: row.status, createdAt: row.created_at, updatedAt: row.updated_at };
   }
 
   async listOperatorSignals(businessSystemId?: string): Promise<Array<Record<string, unknown>>> {
     const rows = businessSystemId === undefined
       ? await this.db.query("SELECT * FROM operator_foreman_signals ORDER BY created_at,id").all()
       : await this.db.query("SELECT * FROM operator_foreman_signals WHERE business_system_id=? ORDER BY created_at,id").all(businessSystemId);
-    return rows.map((row: any) => ({ id: row.id, runId: row.run_id, unitRunId: row.unit_run_id, unitId: row.unit_id, businessSystemId: row.business_system_id, projectId: row.project_id ?? undefined, kind: row.kind, severity: row.severity, summary: row.summary, detail: row.detail ?? undefined, requiredResource: row.required_resource ?? undefined, requestedAction: row.requested_action ?? undefined, refs: JSON.parse(row.refs || "[]"), source: row.source, requiresAction: Boolean(row.requires_action), status: row.status, createdAt: row.created_at }));
+    return rows.map((row: any) => this.operatorSignalRow(row));
   }
 
   async createImprovement(input: Record<string, unknown>): Promise<Record<string, unknown>> {

@@ -142,7 +142,7 @@ export class AsyncOperatorCoordinator {
   private readonly active = new Map<string, Promise<void>>();
   private closed = false;
 
-  constructor(private readonly options: AsyncCoordinatorOptions) {}
+  constructor(private readonly options: AsyncCoordinatorOptions, private readonly foreman?: AsyncForemanCoordinator) {}
 
   dispatch(runId: string): Promise<void> {
     const existing = this.active.get(runId);
@@ -202,7 +202,8 @@ export class AsyncOperatorCoordinator {
           }
           if (event.type === "operator.signal") {
             const metadata = event.metadata ?? {};
-            await this.options.store.recordOperatorSignal({ runId, unitRunId: queued.id, unitId: unit.id, businessSystemId: unit.businessSystemId, projectId: unit.projectId, ...metadata });
+            const signal = await this.options.store.recordOperatorSignalAndWake({ runId, unitRunId: queued.id, unitId: unit.id, businessSystemId: unit.businessSystemId, projectId: unit.projectId, ...metadata });
+            if (!signal.duplicate && signal.envelope && this.foreman) void this.foreman.dispatch(signal.envelope.id);
           }
           if (event.type === "session.failed") failed = "official-harness-session-failed";
         }
@@ -218,7 +219,7 @@ export class AsyncOperatorCoordinator {
 
 export function createAsyncDispatchers(options: AsyncCoordinatorOptions) {
   const foreman = new AsyncForemanCoordinator(options);
-  const operator = new AsyncOperatorCoordinator(options);
+  const operator = new AsyncOperatorCoordinator(options, foreman);
   return {
     foreman: (id: string) => foreman.dispatch(id),
     operator: (runId: string) => operator.dispatch(runId),

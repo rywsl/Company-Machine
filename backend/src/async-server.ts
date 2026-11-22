@@ -318,7 +318,11 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       if (controlApply && method === "POST") return response((await business.applyControl(id(controlApply[2]))) ?? { error: "control was not found" }, 200);
       const signalPath = url.pathname.match(/^\/api\/async\/operator\/signals$/);
       if (signalPath && method === "GET") return response({ items: await business.listOperatorSignals(url.searchParams.get("business_system_id") ?? undefined) });
-      if (signalPath && method === "POST") return response(await business.recordOperatorSignal(await body()), 201);
+      if (signalPath && method === "POST") {
+        const signal = await business.recordOperatorSignalAndWake(await body());
+        if (!signal.duplicate && signal.envelope && dispatchers.foreman) void Promise.resolve(dispatchers.foreman(signal.envelope.id, business)).catch(() => undefined);
+        return response(signal.signal, signal.duplicate ? 200 : 201);
+      }
       const systemArtifacts = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/(artifacts|materials|conversions|runs)$/);
       if (systemArtifacts && method === "GET") {
         const systemId = id(systemArtifacts[1]);
