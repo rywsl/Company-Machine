@@ -2,14 +2,15 @@ import { Database } from "bun:sqlite";
 import { canonicalJson, type Clock, type IdSource, utcIso } from "./foundation";
 import { FactoryError } from "./errors";
 
-export type JobState = "PENDING" | "PROVISIONING" | "RUNNING" | "AWAITING_APPROVAL" | "GATING" | "SEALED" | "REJECTED" | "FAILED" | "DEAD";
+export type JobState = "PENDING" | "PROVISIONING" | "RUNNING" | "AWAITING_APPROVAL" | "AWAITING_FOREMAN" | "GATING" | "SEALED" | "REJECTED" | "FAILED" | "DEAD";
 export type JobPhase = "propose" | "execute";
 export const terminalStates = new Set<JobState>(["SEALED", "DEAD"]);
 const edges: Record<JobState, JobState[]> = {
   PENDING: ["PROVISIONING", "SEALED", "DEAD"],
   PROVISIONING: ["RUNNING", "SEALED", "FAILED", "DEAD"],
-  RUNNING: ["AWAITING_APPROVAL", "GATING", "FAILED", "DEAD"],
+  RUNNING: ["AWAITING_APPROVAL", "AWAITING_FOREMAN", "GATING", "FAILED", "DEAD"],
   AWAITING_APPROVAL: ["RUNNING", "FAILED"],
+  AWAITING_FOREMAN: ["RUNNING", "FAILED"],
   GATING: ["SEALED", "REJECTED", "FAILED", "DEAD"],
   REJECTED: ["PENDING", "DEAD"],
   FAILED: ["PENDING", "DEAD"],
@@ -132,9 +133,9 @@ export class JobStore {
         throw new FactoryError("JOB_STATE_INVALID", "试运行任务只可执行方案阶段", { jobId: id, state: before.state });
       }
       const phaseSwitch = before.phase === "propose" && patch.phase === "execute" && state === "PROVISIONING" &&
-        (before.state === "RUNNING" || before.state === "AWAITING_APPROVAL");
+        (before.state === "RUNNING" || before.state === "AWAITING_APPROVAL" || before.state === "AWAITING_FOREMAN");
       const proposalComplete = before.proposalOnly && before.phase === "propose" && state === "SEALED" &&
-        (before.state === "RUNNING" || before.state === "AWAITING_APPROVAL");
+        (before.state === "RUNNING" || before.state === "AWAITING_APPROVAL" || before.state === "AWAITING_FOREMAN");
       if (!phaseSwitch && !proposalComplete) ensureEdge(before, state);
       const retry = state === "PENDING";
       const { external, ...changes } = patch;

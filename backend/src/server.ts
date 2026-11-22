@@ -402,7 +402,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   const prepareMachineSources: PrepareProjectSources = (project, sourceOptions) => prepareProjectSources(project, async (digest) => {
     const uploaded = store.db.query<{ size: number }>("SELECT size FROM intake_uploads WHERE digest=?").get(digest);
     if (uploaded) return { path: await uploads().ensureLocal(digest), size: uploaded.size };
-  }, [storageRoot, databasePath(store.dbPath), databasePath(store.legacyPath)], { cloneRepositories: false, strict: true, ...sourceOptions });
+  }, [storageRoot, databasePath(store.dbPath), databasePath(store.legacyPath)], { sourceCacheRoot: join(storageRoot, "source-cache"), cloneRepositories: false, strict: true, ...sourceOptions });
   const foreman = new ForemanCoordinator({
     store, events, ...options.foreman, ensureRuntime,
     runtimeContext: (businessSystemId) => ({
@@ -416,6 +416,15 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     prepareSources: options.foreman?.prepareSources ?? prepareSources,
     foremanWorkspaceRoot: join(storageRoot, "foreman", "workspaces"),
     registerRepository,
+    resumeOperator: (runId, unitRunId) => {
+      const key = legacyResumeKey(runId, unitRunId);
+      const resume = legacyResumers.get(key);
+      if (resume) {
+        legacyResumers.delete(key);
+        resume();
+      }
+      dispatchOperatorRun(runId);
+    },
   });
   let stopped = false;
   const runInBackground = (work: Promise<void>) => {
@@ -482,6 +491,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   };
   const activeKernelMachines = new Map<string, Promise<void>>();
   const activeKernelContexts = new Map<string, Context>();
+  const legacyResumers = new Map<string, () => void>();
+  const legacyResumeKey = (runId: string, unitRunId: string) => `${runId}:${unitRunId}`;
   const ensureMaterialToBeanConversion = (businessSystemId: string, artifact: Artifact, beanId: string): void => {
     const input = `material://${artifact.id}`;
     const output = `legacy://bean/${beanId}`;
@@ -666,7 +677,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         context = Context.open(root, { clock: store.clock, blob: storage.blob });
         activeKernelContexts.set(unitRunId, context);
         const executableKernel = { ...kernel, inputs: await resolveKernelInputs(system.id, context, frozenInputs) };
-        const execution = createBusinessKernelExecution(context, provider, (signal) => {
+        const execution = createBusinessKernelExecution(context, provider, (signal, resume) => {
           const summary = typeof signal.summary === "string" ? signal.summary.trim() : "";
           if (!summary) return;
           const kinds = new Set(["permission_request", "secret_request", "resource_request", "blocked", "failed", "artifact_produced", "completed", "question"]);
@@ -683,7 +694,16 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
             dedupeKey: `${unitRun.id}:${kind}:${typeof signal.required_resource === "string" ? signal.required_resource : summary}`,
           });
           for (const event of queued.events) events.notifyCommitted(event);
-          if (!queued.duplicate && signal.requires_action !== false) dispatchForemanIfConfigured(queued.envelope.id);
+          if (signal.requires_action !== false) {
+            const waiting = store.completeUnitRun(unitRun.id, "waiting_resources", [], "waiting-foreman-action");
+            if (waiting) {
+              events.publish("operator.run.waiting_foreman", waiting);
+              legacyResumers.set(legacyResumeKey(runId, unitRunId), resume);
+              if (!queued.duplicate) dispatchForemanIfConfigured(queued.envelope.id);
+            } else {
+              resume();
+            }
+          }
         });
         const result = legacyRunId
           ? await execution.resume(executableKernel, legacyRunId)
@@ -707,6 +727,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
           dispatchOperatorRun(runId, failed.id);
         }
       } finally {
+        legacyResumers.delete(legacyResumeKey(runId, unitRunId));
         activeKernelContexts.delete(unitRunId);
         context?.close();
       }
@@ -719,6 +740,19 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     events,
     prepareSources: prepareMachineSources,
     runtimeRevision: (businessSystemId, machineId) => runtimeRevisions.getActive(businessSystemId, "machine", machineId),
+    onSourceUnavailable: async ({ runId, unitRunId, unitId, businessSystemId, projectId, reason }) => {
+      const queued = store.enqueueOperatorSignal({
+        runId, unitRunId, unitId, businessSystemId, projectId,
+        kind: "resource_request", severity: "blocking", summary: "Machine 等待 Foreman 准备项目来源",
+        detail: reason, requiredResource: "project-source", requestedAction: "在可信 Foreman 工作区准备并激活项目来源",
+        refs: [`project://${projectId}`], source: "platform", requiresAction: true,
+        dedupeKey: `${unitRunId}:project-source`,
+      });
+      for (const event of queued.events) events.notifyCommitted(event);
+      if (!queued.duplicate) foreman.dispatch(queued.envelope.id).catch((error) => {
+        if (!stopped) console.error("Background source Foreman dispatch failed", redactText(error instanceof Error ? error.message : String(error)));
+      });
+    },
     onActivated: (project, facts, machineId) => {
       const ref = `material://project-source/${project.id}`;
       const existing = store.listArtifacts(project.id).find((artifact) => artifact.ref === ref);
@@ -1728,6 +1762,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     foreman.stop();
     operator.stop();
     machineExecutor.stop();
+    for (const resume of legacyResumers.values()) resume();
+    legacyResumers.clear();
   };
   const shutdown = () => stopPromise ??= (async () => {
     beginStop();

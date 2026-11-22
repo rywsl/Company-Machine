@@ -239,10 +239,13 @@ function HarnessConfigPanel({ open, role, bootstrap, initialRuntime, onClose, on
 const foremanTurnStatus = {
   queued: { rank: 0, label: "排队中" },
   claimed: { rank: 1, label: "处理中" },
+  processing: { rank: 1, label: "处理中" },
   done: { rank: 2, label: "已完成" },
+  completed: { rank: 2, label: "已完成" },
   failed: { rank: 2, label: "会话失败" },
   cancelled: { rank: 2, label: "已取消" },
   blocked: { rank: 2, label: "环境阻塞" },
+  waiting_foreman: { rank: 0, label: "等待厂长处理" },
   waiting_foreman_runtime: { rank: 0, label: "等待 Foreman 运行环境" },
 } satisfies Record<ForemanTurn["status"], { rank: number; label: string }>;
 

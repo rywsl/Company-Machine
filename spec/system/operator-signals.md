@@ -10,6 +10,8 @@ Harness 可以通过 `mao.operator_signal` 事件发送消息。脚本 Operator 
 
 可信容器中的 Foreman 负责仓库和工具准备。控制面可以挂载 local folder 或 uploaded file，repository URL 由 Foreman 在 `/workspace` 内安装工具后自行获取。Foreman 完成本轮并实际执行工具或业务写操作后，平台自动重试因能力边界暂停的原 Run。Foreman 只有文字回复时，原 Run 保持等待，等待下一次资源或运行时动作。
 
+Legacy/script Operator 使用同一条恢复语义。`factoryctl ask` 返回前，Legacy Job 暂停为 `AWAITING_FOREMAN`。Foreman 的实际动作释放该轮等待回调，Job 回到 `RUNNING` 后继续当前尝试并进入后续验收。控制面关闭时释放未完成等待，避免服务关闭卡住。
+
 ## 生命周期
 
 平台按 `unitRunId + kind + resource/ref/summary` 去重。消息入队后状态为 `queued`，Foreman claim 后为 `acknowledged`，Foreman 轮次完成后为 `resolved`，取消轮次为 `cancelled`。重复发送返回原消息和原 inbox，不创建重复轮次。

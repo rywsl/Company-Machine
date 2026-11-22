@@ -108,6 +108,18 @@ export class SourceFetcher {
     return pending;
   }
 
+  /**
+   * Returns a checkout already owned by the platform cache without starting a
+   * network fetch or invoking Git. Trusted Foreman may populate this cache
+   * inside its workspace before a later Machine or Operator starts.
+   */
+  cached(url: string): SourceFetchResult | undefined {
+    const reference = repositoryReference(url, "intake");
+    if (!reference) return undefined;
+    const checkout = join(resolve(this.options.cacheRoot), cacheKey(reference), "checkout");
+    return readCache(checkout, reference);
+  }
+
   /** Adopt a checkout prepared by a trusted Foreman container into the
    * platform cache so later Operators do not need a host Git installation. */
   adopt(url: string, checkout: string): SourceFetchResult | undefined {

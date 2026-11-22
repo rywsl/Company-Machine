@@ -124,6 +124,17 @@ export async function prepareProjectSources(
         }
       } else if (source.kind === "repo_url" && source.repoUrl && !cloneRepositories) {
         if (!repositoryReference(source.repoUrl, "intake") && strict) throw new Error("project-repository-invalid");
+        const cached = sourceFetcher?.cached(source.repoUrl);
+        if (cached) {
+          facts[offset] = {
+            ...facts[offset],
+            ...(cached.tool === "git" ? { commit: cached.revision } : { source_revision: cached.revision }),
+            source_digest: cached.digest,
+            source_tool: cached.tool,
+            checkout: `intake://${project.id}/${source.id}`,
+          };
+          hostPath = cached.checkout;
+        }
       } else if (strict) {
         throw new Error("project-source-unavailable");
       } else continue;

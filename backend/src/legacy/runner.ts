@@ -80,7 +80,7 @@ export class Runner {
   readonly receipts: ReceiptStore;
 
   constructor(readonly context: Context, readonly snapshot: Snapshot, readonly provider: ContainerProvider,
-    readonly options: { onOperatorSignal?: (signal: Record<string, unknown>) => void | Promise<void> } = {}) {
+    readonly options: { onOperatorSignal?: (signal: Record<string, unknown>, resume: () => void) => void | Promise<void> } = {}) {
     this.jobs = new JobStore(context.db, context.clock, context.ids);
     this.approvals = new Approvals(context, snapshot, this.jobs);
     this.receipts = new ReceiptStore(context);
@@ -449,11 +449,21 @@ export class Runner {
             || (args.detail !== undefined && typeof args.detail !== "string")) {
             return { id, ok: false, result: null, error: { code: "CTL_REQUEST_INVALID", message: "消息参数不合法" } };
           }
-          await this.options.onOperatorSignal?.({
+          const requiresAction = args.requires_action !== false;
+          let release!: () => void;
+          const resumed = new Promise<void>((resolve) => { release = resolve; });
+          const signal = {
             id, job_id: job.id, attempt: job.attempt, station: job.station,
             kind: args.kind ?? "question", summary: args.summary.trim(), detail: args.detail,
-            source: "script", requires_action: args.requires_action !== false, at: this.context.clock.now().toISOString(),
-          });
+            source: "script", requires_action: requiresAction, at: this.context.clock.now().toISOString(),
+          };
+          if (this.options.onOperatorSignal) await this.options.onOperatorSignal(signal, release);
+          else release();
+          if (requiresAction) {
+            if (this.jobs.get(job.id).state === "RUNNING") this.jobs.transition(job.id, "AWAITING_FOREMAN", { error: { code: "WAITING_FOREMAN", message: args.summary.trim() } });
+            await resumed;
+            if (this.jobs.get(job.id).state === "AWAITING_FOREMAN") this.jobs.transition(job.id, "RUNNING");
+          }
           return { id, ok: true, result: { accepted: true, signal_id: id }, error: null };
         }
         if (op !== "approval" || typeof args.kind !== "string" || typeof args.summary !== "string"

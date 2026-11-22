@@ -18,6 +18,8 @@ export interface MachineExecutorOptions {
   onActivated?: (project: Project, facts: readonly Record<string, unknown>[], machineId: string) => string[];
   /** Reads the active Foreman revision for this business Machine. */
   runtimeRevision?: (businessSystemId: string, machineId: string) => RuntimeRevision | undefined;
+  /** Wakes Foreman when a source-backed Machine cannot continue yet. */
+  onSourceUnavailable?: (input: { runId: string; unitRunId: string; unitId: string; businessSystemId: string; projectId: string; reason: string }) => void | Promise<void>;
   onProgress?: (runId: string, completedUnitRunId: string) => void;
 }
 
@@ -130,6 +132,17 @@ export class MachineExecutor {
     } catch (error) {
       if (this.stopped || this.cancelledRuns.has(runId)) return;
       const message = error instanceof Error ? error.message : String(error);
+      if ((message === "project-source-unavailable" || message === "project-repository-invalid") && unit.projectId) {
+        const waiting = store.completeUnitRun(unitRun.id, "waiting_resources", [], "waiting-foreman-action", attempt.ownerToken);
+        if (waiting) {
+          events.publish("machine.run.waiting_foreman", { runId, unitRunId, machineId: unit.id, reason: message });
+          await this.options.onSourceUnavailable?.({
+            runId, unitRunId, unitId: unit.id, businessSystemId: unit.businessSystemId, projectId: unit.projectId, reason: message,
+          });
+        }
+        store.finishMachineAttempt(unitRun.id, attempt.attempt, "failed", waiting ? message : "machine-run-already-finished");
+        return;
+      }
       const failed = store.completeUnitRun(unitRun.id, "failed", [], message, attempt.ownerToken);
       store.finishMachineAttempt(unitRun.id, attempt.attempt, failed ? "failed" : "completed", failed ? message : undefined);
       if (!failed) return;
