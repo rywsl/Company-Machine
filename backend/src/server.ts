@@ -955,6 +955,21 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         return response(route, 201);
       } catch (error) { return response({ error: error instanceof Error ? error.message : "ingress route is invalid" }, 400); }
     }
+    const ingressRequestsForSystem = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/ingress\/requests$/);
+    if (ingressRequestsForSystem && request.method === "GET") {
+      if (principal?.scoped && !canAccessBusinessSystem(principal, store, ingressRequestsForSystem[1])) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
+      return response(ingress.list(ingressRequestsForSystem[1], Number(url.searchParams.get("limit") ?? 100)));
+    }
+    const ingressRouteAction = url.pathname.match(/^\/api\/v1\/ingress\/routes\/([^/]+)$/);
+    if (ingressRouteAction && request.method === "PATCH") {
+      if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以修改入站路由" }, 403);
+      const route = ingress.get(decodeURIComponent(ingressRouteAction[1]));
+      if (!route) return response({ error: "ingress route was not found" }, 404);
+      const body = await readJson(request);
+      const updated = appIngressUpdate(ingress, route.id, body);
+      events.publish("ingress.route.updated", updated);
+      return response(updated);
+    }
     const ingressRequestMatch = url.pathname.match(/^\/api\/v1\/ingress\/([^/]+)$/);
     if (ingressRequestMatch && request.method === "GET") {
       const item = ingress.get(decodeURIComponent(ingressRequestMatch[1]));
@@ -1228,6 +1243,9 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (invalidInputs.length) return response({ error: "business run inputs must belong to the current business system", detail: { refs: invalidInputs } }, 400);
       const system = store.getBusinessSystem(runsMatch[1]);
       if (!system) return response({ error: "business system was not found" }, 404);
+      const externalId = typeof body.external_id === "string" && body.external_id.trim() ? body.external_id.trim() : undefined;
+      const idempotencyKey = typeof body.idempotency_key === "string" && body.idempotency_key.trim() ? body.idempotency_key.trim() : undefined;
+      const existing = externalId || idempotencyKey ? store.findBusinessRun({ businessSystemId: runsMatch[1], externalId, idempotencyKey }) : undefined;
       let kernel;
       try {
         kernel = await loadBusinessKernel(system);
@@ -1235,13 +1253,13 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       }
       catch (error) { return response({ code: "BUSINESS_KERNEL_INVALID", message: error instanceof Error ? error.message : "business kernel is invalid" }, 400); }
       const dispatch = body.dispatch !== false;
-      const metadata = { ...(body.metadata && typeof body.metadata === "object" ? body.metadata : {}), ...(kernel ? kernelRunMetadata(kernel) : {}) };
-      const run = store.createBusinessRun(runsMatch[1], typeof body.trigger === "string" ? body.trigger : "manual", metadata, inputs, dispatch);
+      const metadata = { ...(body.metadata && typeof body.metadata === "object" ? body.metadata : {}), ...(typeof body.source_request_id === "string" ? { source_request_id: body.source_request_id } : {}), ...(kernel ? kernelRunMetadata(kernel) : {}) };
+      const run = store.createBusinessRun(runsMatch[1], typeof body.trigger === "string" ? body.trigger : "manual", metadata, inputs, dispatch, { externalId, idempotencyKey });
       if (!run) return response({ error: "business system was not found" }, 404);
-      events.publish("business-run.created", { ...run, units: store.listUnitRuns(run.id) });
-      if (kernel) events.publish("business-run.kernel.bound", { runId: run.id, ...kernelRunMetadata(kernel).kernel });
+      if (!existing) events.publish("business-run.created", { ...run, units: store.listUnitRuns(run.id) });
+      if (kernel && !existing) events.publish("business-run.kernel.bound", { runId: run.id, ...kernelRunMetadata(kernel).kernel });
       if (run.status === "queued" && dispatch) dispatchOperatorRun(run.id);
-      return response({ ...publicBusinessRun(run), units: store.listUnitRuns(run.id).map(publicUnitRun) }, 201);
+      return response({ ...publicBusinessRun(run), units: store.listUnitRuns(run.id).map(publicUnitRun), duplicate: Boolean(existing) }, existing ? 200 : 201);
     }
     const runMatch = url.pathname.match(/^\/api\/v1\/runs\/([^/]+)$/);
     if (runMatch && request.method === "GET") {
@@ -1275,13 +1293,13 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     }
     const deliveryWebhookCollection = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/delivery-webhooks$/);
     if (deliveryWebhookCollection && request.method === "GET") {
-      const systemId = decodeSegment(deliveryWebhookCollection[1]);
+      const systemId = decodeURIComponent(deliveryWebhookCollection[1]);
       if (!systemId || !store.getBusinessSystem(systemId)) return response({ error: "business system was not found" }, 404);
       if (principal?.scoped && !canAccessBusinessSystem(principal, store, systemId)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
       return response(deliveries.list(systemId));
     }
     if (deliveryWebhookCollection && request.method === "POST") {
-      const systemId = decodeSegment(deliveryWebhookCollection[1]);
+      const systemId = decodeURIComponent(deliveryWebhookCollection[1]);
       if (!systemId || !store.getBusinessSystem(systemId)) return response({ error: "business system was not found" }, 404);
       if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以配置交付回调" }, 403);
       const body = await readJson(request);
@@ -1295,7 +1313,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     }
     const deliveryWebhookMatch = url.pathname.match(/^\/api\/v1\/delivery-webhooks\/([^/]+)$/);
     if (deliveryWebhookMatch && (request.method === "PATCH" || request.method === "DELETE")) {
-      const id = decodeSegment(deliveryWebhookMatch[1]); const existing = deliveries.get(id);
+      const id = decodeURIComponent(deliveryWebhookMatch[1]); const existing = deliveries.get(id);
       if (!existing) return response({ error: "delivery webhook was not found" }, 404);
       if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以修改交付回调" }, 403);
       if (request.method === "DELETE") { deliveries.delete(id); events.publish("delivery-webhook.deleted", { id, businessSystemId: existing.businessSystemId }); return response({ deleted: true, id }); }
@@ -1306,7 +1324,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     }
     const deliveryMatch = url.pathname.match(/^\/api\/v1\/deliveries\/([^/]+)(?:\/(retry|cancel))?$/);
     if (deliveryMatch) {
-      const id = decodeSegment(deliveryMatch[1]); const record = deliveries.getDelivery(id);
+      const id = decodeURIComponent(deliveryMatch[1]); const record = deliveries.getDelivery(id);
       if (!record) return response({ error: "delivery was not found" }, 404);
       const subscription = deliveries.get(record.subscriptionId);
       if (!subscription) return response({ error: "delivery subscription was not found" }, 404);
