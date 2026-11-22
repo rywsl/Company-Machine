@@ -150,10 +150,10 @@ Kiri 厂长验收必须在 Linux 进程中执行。验收前用 `MAO_CONTAINER_R
 | `backend/tests/web-contract.test.ts` | Web 图查询边界、增量日志游标、Foreman 事件游标和业务记录元数据脱敏 |
 | `backend/tests/operator-recovery.test.ts` | Operator 领取归属、会话更新和结果提交的归属校验、Linux 确认原进程退出后的恢复及其他环境保留未知状态 |
 | `backend/tests/operator-signals.test.ts` | Operator → Foreman 信号去重、Harness 事件解码和统一消息链路 |
-| `backend/tests/harness.test.ts` | 七个官方 Harness 的目录、Pi 与 Qwen Code CLI 参数、Windows 原生 Claude Code 路径、ACP 会话、事件流、有界脱敏 stderr，以及可信 Foreman 的 root 工作区和隔离 bridge 网络边界 |
+| `backend/tests/harness.test.ts` | 七个官方 Harness 的目录、Claude/Codex 思考与预算参数、可信 Foreman 官方无人值守参数、Pi 与 Qwen Code CLI 参数、Windows 原生 Claude Code 路径、ACP 会话和执行参数协商、事件流、有界脱敏 stderr，以及可信 Foreman 的 root 工作区和隔离 bridge 网络边界 |
 | `backend/tests/harness-verification.test.ts` | Harness 配置通过官方 CLI 和 ACP 验证，检查结果投影、运行时就绪、超时和配置更新 |
 | `backend/tests/deployment.test.ts` | 生产 systemd user service 不固定 Podman，Podman/Kiri readiness 由 Bun 控制面选择，生产镜像使用 Bun frozen lockfile 构建并排除运行态构建上下文 |
-| `tools/verify-official-harness.ts` | 真实官方 Harness 版本探测和 ACP `initialize` 协商，不发送模型提示词 |
+| `tools/verify-official-harness.ts` | 真实官方 Harness 版本探测和 ACP `initialize`/`session/new` 协商；`--prompt-witness` 执行真实提示词会话，`--record-witness` 额外验证 `mao.record` 事件，未配置本机凭据时输出 `missing_credentials` |
 | `backend/tests/source-fetcher.test.ts` | 持久化源码缓存、GitHub archive fallback、归档路径校验和无 Git 工具诊断 |
 | `backend/tests/legacy-approvals.test.ts` | 工位审批的费用规则、尝试隔离、到期、缺失规则和不同 Runtime 的复核票数 |
 | `backend/tests/legacy-contract.test.ts` | validator 正反样例、GoldenSet、Baseline、转换等价、差分及 Sink 方案试运行恢复 |
