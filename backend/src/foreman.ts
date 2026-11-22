@@ -39,6 +39,9 @@ const nativeBusinessContract = [
   "`business artifact <project-id> --file <path>` 保存产物或物料，文件内容通过引用传递。",
   "`business conversion <system-id> --kind <kind> --summary <summary> [--input <ref>] [--output <ref>]` 保存转换。",
   "`business run <system-id>` 派发运行。",
+  "`business improvements <system-id>`、`business revisions <system-id>`、`business controls <system-id>` 读取反馈和运行时状态。",
+  "对产物反馈使用 `business improvement-plan <system-id> [improvement-id] --decision retry|new_run|patch_machine|patch_operator|combined`，修改 Machine 或 Operator 时补充 `--target-kind`、`--target-id` 和 `--patch-summary`。",
+  "使用 `business revision-create <system-id> --target-kind machine|operator --target-id <id> --patch-summary <summary>` 创建修订，使用 `business control-request` 和 `business control-apply` 申请并生效重启或热补丁。",
   "执行确实缺少一个项目密钥时，用 `project secret request <project-id> --name <KEY> --purpose <用途>` 创建该项目的配置请求。用户在项目资源面板填写密钥。",
 ].join(" ");
 const nativeRegistrationContract = "用 `project register --repo <URL> [--name <名称>] [--system <system-id>]` 登记仓库并继续当前轮。添加到现有业务时提供其 ID。省略该选项时创建业务系统。返回的 projectId 和 systemId 用于后续命令。";

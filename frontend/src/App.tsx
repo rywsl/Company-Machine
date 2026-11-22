@@ -756,12 +756,13 @@ function AssetDrawer({ asset, scope, onClose, onFeedback }: { asset: AssetRecord
   const [feedback, setFeedback] = useState("");
   const [sending, setSending] = useState(false);
   const [sent, setSent] = useState("");
+  const assetScope = scope ?? (asset.business_system_id ? { business_system_id: asset.business_system_id } : undefined);
   const submitFeedback = async (event: React.FormEvent) => {
     event.preventDefault();
     const ref = asset.ref ?? `${asset.record_type ?? "artifact"}://${asset.id}`;
     if (!feedback.trim() || sending) return;
     setSending(true);
-    try { await onFeedback(feedback.trim(), ref, scope); setFeedback(""); setSent("已交给 Foreman，等待它决定如何改进产线。"); }
+    try { await onFeedback(feedback.trim(), ref, assetScope); setFeedback(""); setSent("已交给 Foreman，等待它决定如何改进产线。"); }
     catch (error) { setSent(error instanceof Error ? error.message : "反馈发送失败"); }
     finally { setSending(false); }
   };
@@ -944,7 +945,7 @@ export function App(): ReactElement {
         setBootstrap((current) => current ? { ...current, logs } : current);
         return;
       }
-      if (normalized.includes("graph") || normalized.includes("asset") || normalized.includes("secret") || normalized.includes("bootstrap") || normalized.includes("project") || normalized.includes("intake") || normalized.includes("business-system") || normalized.includes("conversion")) {
+      if (normalized.includes("graph") || normalized.includes("asset") || normalized.includes("secret") || normalized.includes("bootstrap") || normalized.includes("project") || normalized.includes("intake") || normalized.includes("business-system") || normalized.includes("conversion") || normalized.includes("runtime") || normalized.includes("improvement") || normalized.includes("operator.signal")) {
         const next = await getBootstrap(activeWebScope());
         setBootstrap(next);
         setTalk(next.talk ?? []);

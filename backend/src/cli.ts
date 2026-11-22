@@ -33,12 +33,12 @@ function values(args: string[], name: string): string[] {
 export function usage(scope?: string): string {
   if (scope && isStationScope(scope)) return stationUsage(scope);
   if (scope === "project") return `factory project commands\n  register --repo URL [--name NAME] [--system ID]\n  intake --name NAME [--repo URL | --folder PATH | --file PATH | --file-ref REF]\n  fetch PROJECT SHA256 --output PATH\n  secret request PROJECT --name KEY --purpose PURPOSE`;
-  if (scope === "business") return `factory business commands\n  units ID\n  bind ID UNIT --harness ID [--model ID]\n  run ID [--input REF]\n  runs ID\n  export ID [--package DEST]\n  verify PACKAGE\n  import PACKAGE --root NEW_ROOT\n  graph ID [--file PATH]\n  artifact PROJECT_ID --file PATH\n  conversion ID --kind KIND --summary TEXT [--input REF] [--output REF]`;
+  if (scope === "business") return `factory business commands\n  units ID\n  bind ID UNIT --harness ID [--model ID]\n  run ID [--input REF]\n  runs ID\n  improvements ID\n  improvement-plan ID --decision retry|new_run|patch_machine|patch_operator|combined\n  revisions ID\n  controls ID\n  revision-create ID --target-kind machine|operator --target-id ID --patch-summary TEXT\n  control-request ID --target-kind machine|operator --target-id ID --kind patch|restart\n  control-apply ID --control-id ID\n  export ID [--package DEST]\n  verify PACKAGE\n  import PACKAGE --root NEW_ROOT\n  graph ID [--file PATH]\n  artifact PROJECT_ID --file PATH\n  conversion ID --kind KIND --summary TEXT [--input REF] [--output REF]`;
   if (scope === "foreman") return `factory foreman commands\n  inbox [--limit N]\n  claim ID\n  done ID\n  conversion ls [--status open|in_progress|resolved] [--root PATH]`;
   if (scope === "runtime") return `factory runtime commands\n  status\n  ensure-ready\n  doctor [--image DIGEST]`;
   if (scope === "storage") return `factory storage commands\n  status [--json]\n  verify [--json]\n  migrate [--dry-run] [--json] [--root PATH]`;
   if (scope === "registry") return "factory registry check PATH [--json] [--strict]";
-  return `factory-bun commands\n  serve\n  status\n  runtime status\n  runtime ensure-ready\n  runtime doctor [--image REPOSITORY@sha256:DIGEST]\n  project register --repo URL [--name NAME] [--system ID]\n  project intake --name NAME [--repo URL | --folder PATH | --file-ref REF]\n  project secret request PROJECT --name KEY --purpose PURPOSE\n  business units ID\n  business bind ID UNIT --harness ID [--model ID]\n  business run ID [--input REF]\n  business runs ID\n  business export ID\n  business graph ID [--file PATH]\n  business artifact PROJECT_ID --file PATH\n  business conversion ID --kind KIND --summary TEXT [--input REF] [--output REF]\n  registry check PATH [--json] [--strict]\n  bean help\n  job help\n  foreman inbox [--limit N]\n  foreman claim ID\n  foreman done ID\n  talk send TEXT\n  talk reply TEXT --turn-id ID`;
+  return `factory-bun commands\n  serve\n  status\n  runtime status\n  runtime ensure-ready\n  runtime doctor [--image REPOSITORY@sha256:DIGEST]\n  project register --repo URL [--name NAME] [--system ID]\n  project intake --name NAME [--repo URL | --folder PATH | --file-ref REF]\n  project secret request PROJECT --name KEY --purpose PURPOSE\n  business units ID\n  business bind ID UNIT --harness ID [--model ID]\n  business run ID [--input REF]\n  business runs ID\n  business improvements ID\n  business improvement-plan ID --decision retry|new_run|patch_machine|patch_operator|combined\n  business revisions ID\n  business controls ID\n  business revision-create ID --target-kind machine|operator --target-id ID --patch-summary TEXT\n  business control-request ID --target-kind machine|operator --target-id ID --kind patch|restart\n  business control-apply ID --control-id ID\n  business export ID\n  business graph ID [--file PATH]\n  business artifact PROJECT_ID --file PATH\n  business conversion ID --kind KIND --summary TEXT [--input REF] [--output REF]\n  registry check PATH [--json] [--strict]\n  bean help\n  job help\n  foreman inbox [--limit N]\n  foreman claim ID\n  foreman done ID\n  talk send TEXT\n  talk reply TEXT --turn-id ID`;
 }
 
 function requireValue(args: string[], name: string): string {
@@ -294,6 +294,55 @@ async function runCommand(argv: string[]): Promise<number> {
           body: JSON.stringify({ harness_runtime: harness, model: options.get("--model") ?? null }),
         });
         console.log(JSON.stringify(binding, null, 2));
+        return 0;
+      }
+      if (["improvements", "revisions", "controls"].includes(subcommand ?? "")) {
+        const id = args[1];
+        if (!id) throw new CliUsageError("business system id is required");
+        const suffix = subcommand === "improvements" ? "/improvements" : subcommand === "revisions" ? "/runtime/revisions" : "/runtime/controls";
+        console.log(JSON.stringify(await requestJson(app, `/api/v1/business-systems/${encodeURIComponent(id)}${suffix}`), null, 2));
+        return 0;
+      }
+      if (subcommand === "improvement-plan") {
+        const systemId = args[1];
+        if (!systemId) throw new CliUsageError("business system id is required");
+        const decision = requireValue(args, "--decision");
+        if (!["retry", "new_run", "patch_machine", "patch_operator", "combined"].includes(decision)) throw new CliUsageError("invalid improvement decision");
+        const improvementId = value(args, "--improvement") ?? (args[2] && !args[2].startsWith("--") ? args[2] : undefined);
+        if (!improvementId) throw new CliUsageError("improvement id is required");
+        const body: Record<string, unknown> = { decision };
+        for (const [flag, key] of [["--target-run", "target_run_id"], ["--target-kind", "target_kind"], ["--target-id", "target_id"], ["--patch-summary", "patch_summary"], ["--scope", "scope"], ["--reason", "reason"]] as const) {
+          const argument = value(args, flag);
+          if (argument !== undefined) body[key] = argument;
+        }
+        console.log(JSON.stringify(await requestJson(app, `/api/v1/business-systems/${encodeURIComponent(systemId)}/improvements/${encodeURIComponent(improvementId)}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }), null, 2));
+        return 0;
+      }
+      if (subcommand === "revision-create") {
+        const systemId = args[1];
+        if (!systemId) throw new CliUsageError("business system id is required");
+        const targetKind = requireValue(args, "--target-kind");
+        const targetId = requireValue(args, "--target-id");
+        const patchSummary = requireValue(args, "--patch-summary");
+        if (targetKind !== "machine" && targetKind !== "operator") throw new CliUsageError("target kind must be machine or operator");
+        console.log(JSON.stringify(await requestJson(app, `/api/v1/business-systems/${encodeURIComponent(systemId)}/runtime/revisions`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ target_kind: targetKind, target_id: targetId, patch_summary: patchSummary }) }), null, 2));
+        return 0;
+      }
+      if (subcommand === "control-request") {
+        const systemId = args[1];
+        if (!systemId) throw new CliUsageError("business system id is required");
+        const targetKind = requireValue(args, "--target-kind");
+        const targetId = requireValue(args, "--target-id");
+        const kind = requireValue(args, "--kind");
+        if ((targetKind !== "machine" && targetKind !== "operator") || (kind !== "patch" && kind !== "restart")) throw new CliUsageError("invalid runtime control target or kind");
+        console.log(JSON.stringify(await requestJson(app, `/api/v1/business-systems/${encodeURIComponent(systemId)}/runtime/controls`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ target_kind: targetKind, target_id: targetId, kind, revision_id: value(args, "--revision"), scope: value(args, "--scope"), reason: value(args, "--reason") }) }), null, 2));
+        return 0;
+      }
+      if (subcommand === "control-apply") {
+        const systemId = args[1];
+        if (!systemId) throw new CliUsageError("business system id is required");
+        const controlId = requireValue(args, "--control-id");
+        console.log(JSON.stringify(await requestJson(app, `/api/v1/business-systems/${encodeURIComponent(systemId)}/runtime/controls/${encodeURIComponent(controlId)}/apply`, { method: "POST" }), null, 2));
         return 0;
       }
       if (["units", "runs", "export"].includes(subcommand ?? "")) {

@@ -490,6 +490,7 @@ export class OperatorCoordinator {
             detail: error.message,
             requiredResource: error.tool,
             requestedAction: "准备项目来源工具并恢复运行",
+            refs: [request.id],
             requiresAction: true,
           });
         }
