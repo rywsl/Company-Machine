@@ -11,7 +11,8 @@ export interface AsyncStateTransaction {
  * StateProvider because the existing repository is synchronous.
  */
 export interface AsyncStateProvider {
-  readonly kind: Extract<StateProviderKind, "postgres" | "mysql">;
+  /** All SQL providers expose the same Promise-only contract. */
+  readonly kind: Extract<StateProviderKind, "sqlite" | "postgres" | "mysql">;
   query<T = Record<string, unknown>>(sql: string, params?: readonly unknown[]): Promise<T[]>;
   execute(sql: string, params?: readonly unknown[]): Promise<{ changes: number; lastInsertRowid?: number }>;
   transaction<T>(work: (transaction: AsyncStateTransaction) => Promise<T> | T): Promise<T>;
@@ -48,7 +49,8 @@ type SqlResult = Array<Record<string, unknown>> & {
   lastInsertRowid?: number | bigint;
 };
 
-function environmentName(kind: AsyncStateProvider["kind"]): "MAO_POSTGRES_DSN" | "MAO_MYSQL_DSN" {
+function environmentName(kind: AsyncStateProvider["kind"]): "MAO_SQLITE_DSN" | "MAO_POSTGRES_DSN" | "MAO_MYSQL_DSN" {
+  if (kind === "sqlite") return "MAO_SQLITE_DSN";
   return kind === "postgres" ? "MAO_POSTGRES_DSN" : "MAO_MYSQL_DSN";
 }
 
@@ -56,7 +58,7 @@ function requireDsn(kind: AsyncStateProvider["kind"], options: BunSqlStateProvid
   const name = environmentName(kind);
   const dsn = options.dsn?.trim() || options.env?.[name]?.trim() || process.env[name]?.trim();
   if (!dsn) throw new ProviderError("PROVIDER_UNAVAILABLE", `${kind} provider is not configured`, { reason: `${name} is missing` });
-  const expected = kind === "postgres" ? /^(postgres|postgresql):\/\//i : /^mysql:\/\//i;
+  const expected = kind === "sqlite" ? /^sqlite:\/\//i : kind === "postgres" ? /^(postgres|postgresql):\/\//i : /^mysql:\/\//i;
   if (!expected.test(dsn)) throw new ProviderError("PROVIDER_CONFIG_INVALID", `${kind} DSN is invalid`, { name });
   return dsn;
 }
@@ -143,9 +145,9 @@ function providerError(kind: string, error: unknown): ProviderError {
 }
 
 /**
- * Bun.SQL-backed PostgreSQL/MySQL provider. Bun.SQL owns a persistent pool and
- * automatically reuses connections between calls. The provider deliberately
- * stays separate from synchronous StateProvider until the repository is async.
+ * Bun.SQL-backed SQL provider. Bun.SQL owns a persistent pool (or SQLite
+ * connection) and automatically reuses it between calls. Every operation is
+ * Promise-based, so callers cannot accidentally perform blocking SQL.
  */
 export class BunSqlStateProvider implements AsyncStateProvider {
   readonly database = undefined;
@@ -206,7 +208,9 @@ export class BunSqlStateProvider implements AsyncStateProvider {
         await transaction.execute(migration);
         await transaction.execute(this.kind === "postgres"
           ? "INSERT INTO schema_migrations(version) VALUES (?) ON CONFLICT DO NOTHING"
-          : "INSERT IGNORE INTO schema_migrations(version) VALUES (?)", [version]);
+          : this.kind === "mysql"
+            ? "INSERT IGNORE INTO schema_migrations(version) VALUES (?)"
+            : "INSERT OR IGNORE INTO schema_migrations(version) VALUES (?)", [version]);
       }
     });
     return migrations.length;
@@ -247,6 +251,15 @@ export class BunPostgresStateProvider extends BunSqlStateProvider {
 
 export class BunMysqlStateProvider extends BunSqlStateProvider {
   constructor(options: BunSqlStateProviderOptions = {}) { super("mysql", options); }
+}
+
+/** Promise-only SQLite provider backed by Bun.SQL. */
+export class BunSqliteStateProvider extends BunSqlStateProvider {
+  constructor(options: BunSqlStateProviderOptions = {}) {
+    const dsn = options.dsn ?? options.env?.MAO_SQLITE_DSN ?? process.env.MAO_SQLITE_DSN
+      ?? `sqlite://${options.env?.BUSINESS_DB_PATH ?? process.env.BUSINESS_DB_PATH ?? options.env?.FACTORY_DB_PATH ?? process.env.FACTORY_DB_PATH ?? ".factory/factory.db"}`;
+    super("sqlite", { ...options, dsn });
+  }
 }
 
 export interface AsyncSecretProvider {

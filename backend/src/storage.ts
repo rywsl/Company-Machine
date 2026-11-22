@@ -7,3 +7,4 @@ export * from "./storage-bun-sql";
 export * from "./storage-factory";
 export * from "./storage-migration";
 export * from "./state-database";
+export * from "./async-db";

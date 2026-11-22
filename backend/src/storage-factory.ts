@@ -1,4 +1,5 @@
 import { dirname, join, resolve } from "node:path";
+import { mkdirSync } from "node:fs";
 import {
   LocalBlobProvider,
   LocalKmsProvider,
@@ -16,6 +17,7 @@ import {
 import { OpenBaoKmsProvider } from "./storage-openbao";
 import { S3BlobProvider } from "./storage-s3";
 import { MysqlStateProvider, PostgresStateProvider } from "./storage-sql";
+import { BunMysqlStateProvider, BunPostgresStateProvider, BunSqliteStateProvider, type AsyncStateProvider } from "./storage-bun-sql";
 import { VaultStore } from "./vault";
 
 export interface StorageProviders {
@@ -24,6 +26,13 @@ export interface StorageProviders {
   readonly blob: BlobProvider;
   readonly secret: SecretProvider;
   readonly kms: KmsProvider;
+}
+
+/** Provider bundle for Promise-only repositories. The synchronous bundle above
+ * remains available for legacy adapters during the staged repository migration.
+ * New control-plane code must select this bundle and await every state call. */
+export interface AsyncStorageProviders extends Omit<StorageProviders, "state"> {
+  readonly state: AsyncStateProvider;
 }
 
 export interface StorageFactoryOptions {
@@ -70,6 +79,46 @@ export function createStorageProviders(options: StorageFactoryOptions = {}): Sto
   return { config, state, blob, secret, kms };
 }
 
+export interface AsyncStorageFactoryOptions {
+  root?: string;
+  env?: NodeJS.ProcessEnv;
+  state?: AsyncStateProvider;
+  blob?: BlobProvider;
+  secret?: SecretProvider;
+  kms?: KmsProvider;
+}
+
+/**
+ * Creates a fully asynchronous provider registry. Unlike the legacy factory,
+ * this path never constructs `storage-sql` CLI providers or a synchronous
+ * `StateDatabase` adapter. Local SQLite also uses Bun.SQL so tests and
+ * production share the same Promise-only contract.
+ */
+export function createAsyncStorageProviders(options: AsyncStorageFactoryOptions = {}): AsyncStorageProviders {
+  const env = options.env ?? process.env;
+  const config = resolveStorageProviderConfig(env);
+  const root = resolve(options.root ?? env.FACTORY_ROOT ?? ".factory");
+  const state = options.state ?? (() => {
+    if (config.state === "sqlite") {
+      const path = env.BUSINESS_DB_PATH ?? env.FACTORY_DB_PATH ?? join(root, "factory.db");
+      if (path !== ":memory:") mkdirSync(dirname(resolve(path)), { recursive: true });
+      return new BunSqliteStateProvider({ env, dsn: env.MAO_SQLITE_DSN ?? `sqlite://${path}` });
+    }
+    return config.state === "postgres" ? new BunPostgresStateProvider({ env }) : new BunMysqlStateProvider({ env });
+  })();
+  const blob = options.blob ?? (config.blob === "local" ? new LocalBlobProvider(join(root, "cas")) : S3BlobProvider.fromEnvironment(env));
+  const secret = options.secret ?? (config.secret === "local"
+    ? new LocalSecretProvider(new VaultStore(env.MAO_VAULT_PATH ?? join(root, "vault.json"), env.MAO_VAULT_KEY_PATH ?? join(root, "vault.key"), undefined, env))
+    : OpenBaoKmsProvider.fromEnvironment(env));
+  const kms = options.kms ?? (() => {
+    if (config.secret === "openbao") return secret as unknown as KmsProvider;
+    const vault = secret instanceof LocalSecretProvider ? secret.vault : undefined;
+    if (!vault) throw new ProviderError("PROVIDER_CONFIG_INVALID", "local KMS requires the local SecretProvider");
+    return new LocalKmsProvider(vault);
+  })();
+  return { config, state, blob, secret, kms };
+}
+
 export function storageStatus(storage: StorageProviders): Record<string, unknown> {
   return {
     mode: storage.config.mode,
@@ -97,6 +146,10 @@ export async function probeStorageStatus(storage: StorageProviders): Promise<Rec
 
 export function closeStorage(storage: StorageProviders): void {
   storage.state.close();
+}
+
+export async function closeAsyncStorage(storage: AsyncStorageProviders): Promise<void> {
+  await storage.state.close();
 }
 
 export function storageRootFromEnvironment(env: NodeJS.ProcessEnv = process.env): string {

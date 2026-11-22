@@ -1,0 +1,34 @@
+import { expect, test } from "bun:test";
+import { AsyncBusinessStore } from "../src/async-db";
+import { AsyncProviderStateDatabase } from "../src/state-database";
+import { BunSqliteStateProvider } from "../src/storage-bun-sql";
+
+test("AsyncBusinessStore keeps business and Foreman talk operations Promise-only", async () => {
+  const provider = new BunSqliteStateProvider({ dsn: "sqlite://:memory:" });
+  const database = AsyncProviderStateDatabase.from(provider);
+  const store = await AsyncBusinessStore.open(database, { uuid: (() => { let value = 0; return () => `async-${++value}`; })() });
+  try {
+    const system = await store.createBusinessSystem({ name: "Async factory" });
+    expect((await store.listBusinessSystems()).map(({ id }) => id)).toEqual([system.id]);
+    const project = await store.createProject({ businessSystemId: system.id, name: "Async project" });
+    expect((await store.listProjects(system.id)).map(({ id }) => id)).toEqual([project.id]);
+    const unit = await store.createBusinessUnit({ id: "unit-1", businessSystemId: system.id, projectId: project.id, kind: "operator", name: "Operator", status: "ready", metadata: {} });
+    expect((await store.listBusinessUnits(system.id)).map(({ id }) => id)).toEqual([unit.id]);
+    const run = await store.createBusinessRun({ businessSystemId: system.id });
+    const unitRun = await store.createUnitRun({ runId: run.id, unitId: unit.id });
+    expect((await store.listUnitRuns(run.id)).map(({ id }) => id)).toEqual([unitRun.id]);
+    expect((await store.completeUnitRun(unitRun.id, "completed", ["artifact://result"]))?.status).toBe("completed");
+    const secret = await store.createSecretRequest({ projectId: project.id, name: "MODEL_KEY", vaultRef: "vault://secret/1" });
+    expect((await store.markSecretAvailable(secret.id))?.status).toBe("available");
+    const artifact = await store.createArtifact({ projectId: project.id, kind: "result", ref: "artifact://result", metadata: {}, recordType: "artifact" });
+    await store.registerArtifactFiles(artifact.id, [{ position: 0, digest: "sha256:" + "a".repeat(64), size: 1 }]);
+    expect((await store.artifactFileGrants([artifact.id]))[0]?.artifactId).toBe(artifact.id);
+
+    const queued = await store.enqueueForemanTalk({ body: "hello", metadata: { business_system_id: system.id } });
+    expect(queued.envelope.status).toBe("queued");
+    expect((await store.listForemanInbox()).map(({ id }) => id)).toEqual([queued.envelope.id]);
+    expect((await store.claimForemanMessage(queued.envelope.id))?.status).toBe("claimed");
+    expect((await store.completeForemanMessage(queued.envelope.id))?.status).toBe("done");
+    expect((await store.eventsAfter()).map(({ type }) => type)).toEqual(["talk.message.created", "foreman.message.queued"]);
+  } finally { await store.close(); }
+});
