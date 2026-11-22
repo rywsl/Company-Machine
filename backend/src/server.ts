@@ -399,10 +399,14 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     const uploaded = store.db.query<{ size: number }>("SELECT size FROM intake_uploads WHERE digest=?").get(digest);
     if (uploaded) return { path: await uploads().ensureLocal(digest), size: uploaded.size };
   }, [storageRoot, databasePath(store.dbPath), databasePath(store.legacyPath)], { sourceCacheRoot: join(storageRoot, "source-cache"), ...sourceOptions });
-  const prepareMachineSources: PrepareProjectSources = (project, sourceOptions) => prepareProjectSources(project, async (digest) => {
+  const prepareMachineSources: PrepareProjectSources = (project, sourceOptions) => {
+    const trustedForeman = store.listHarnessProfiles().some((profile) => profile.role === "foreman" && profile.executionMode === "trusted_container" && Boolean(profile.image));
+    const strict = trustedForeman || project.sources.some((source) => source.kind !== "repo_url");
+    return prepareProjectSources(project, async (digest) => {
     const uploaded = store.db.query<{ size: number }>("SELECT size FROM intake_uploads WHERE digest=?").get(digest);
     if (uploaded) return { path: await uploads().ensureLocal(digest), size: uploaded.size };
-  }, [storageRoot, databasePath(store.dbPath), databasePath(store.legacyPath)], { sourceCacheRoot: join(storageRoot, "source-cache"), cloneRepositories: false, strict: true, ...sourceOptions });
+    }, [storageRoot, databasePath(store.dbPath), databasePath(store.legacyPath)], { sourceCacheRoot: join(storageRoot, "source-cache"), cloneRepositories: false, strict, ...sourceOptions });
+  };
   const foreman = new ForemanCoordinator({
     store, events, ...options.foreman, ensureRuntime,
     runtimeContext: (businessSystemId) => ({
@@ -741,6 +745,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     prepareSources: prepareMachineSources,
     runtimeRevision: (businessSystemId, machineId) => runtimeRevisions.getActive(businessSystemId, "machine", machineId),
     onSourceUnavailable: async ({ runId, unitRunId, unitId, businessSystemId, projectId, reason }) => {
+      const foremanProfile = store.listHarnessProfiles().find((profile) => profile.role === "foreman");
+      if (!foremanProfile || foremanProfile.executionMode !== "trusted_container" || !foremanProfile.image) return false;
       const queued = store.enqueueOperatorSignal({
         runId, unitRunId, unitId, businessSystemId, projectId,
         kind: "resource_request", severity: "blocking", summary: "Machine 等待 Foreman 准备项目来源",
@@ -752,6 +758,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (!queued.duplicate) foreman.dispatch(queued.envelope.id).catch((error) => {
         if (!stopped) console.error("Background source Foreman dispatch failed", redactText(error instanceof Error ? error.message : String(error)));
       });
+      return true;
     },
     onActivated: (project, facts, machineId) => {
       const ref = `material://project-source/${project.id}`;

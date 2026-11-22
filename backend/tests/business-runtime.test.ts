@@ -245,6 +245,29 @@ describe("Bun business execution loop", () => {
       app.stop();
     }
   });
+
+  test("waits for Foreman to adopt a repository before activating its Machine", async () => {
+    const root = mkdtempSync(join(tmpdir(), "mao-source-wait-"));
+    const app = createApp({
+      dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root,
+      runtime: { health: async () => ({ available: true, platform: process.platform, machine: null, executable: "fixture", rootless: true }) },
+    });
+    try {
+      const system = app.store.createBusinessSystem({ name: "Source wait" });
+      const project = app.store.createIntake({ business_system_id: system.id, name: "Repository", repo_url: "https://github.com/example/repository.git" });
+      app.store.saveHarnessProfile({ runtime: "codex", role: "foreman", baseUrl: "", model: "fixture", mode: "session", executionMode: "trusted_container", image: `registry.example/foreman@sha256:${"a".repeat(64)}` });
+      const run = app.store.createBusinessRun(system.id, "test", {}, [], false)!;
+      app.store.authorizeBusinessRunDispatch(run.id);
+      app.recoverQueuedWork();
+      const machineRun = () => app.store.listUnitRuns(run.id).find((item) => item.unitId.endsWith(":machine"));
+      for (let attempt = 0; attempt < 40 && machineRun()?.status !== "waiting_resources"; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+      expect(machineRun()).toMatchObject({ status: "waiting_resources", error: "waiting-foreman-action" });
+      expect(app.store.listOperatorSignals(system.id).some((signal) => signal.requiredResource === "project-source")).toBe(true);
+    } finally {
+      app.stop();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
   test("times out an Operator during ACP startup and releases the child", async () => {
     let killed = 0;
     let readsCancelled = 0;
