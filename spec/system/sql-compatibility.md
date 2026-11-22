@@ -46,6 +46,8 @@ Warehouse 的 `payload_files.position` 保存 Bean 内容寻址所需的 UTF-8 �
 
 动态 SQL 值、未校验标识符、Provider 边界外的 `Bun.SQL.unsafe`、方言不兼容或真实数据库不可用都必须失败。测试不得使用隐藏 skip。
 
+Legacy 兼容 Harness 通过同步 `StateDatabase` 注入 Legacy `Context`，覆盖 JobStore、RunStore、Warehouse、ReceiptStore、TriggerEngine 和 Scheduler 的建表、幂等、事件、物料封存与回执路径。PostgreSQL/MySQL 不执行 SQLite row trigger 语法，TriggerEngine 在 `process()` 中重整持久化队列。CLI provider 可通过 `MAO_POSTGRES_COMMAND_PREFIX` 或 `MAO_MYSQL_COMMAND_PREFIX` 提供 JSON 字符串数组形式的受控 argv 前缀，适用于 Podman/Kiri `exec`，禁止 shell 拼接。远程 Legacy smoke 失败时报告 `PROVIDER_UNAVAILABLE`，不可把命令包装器或不可用实例当作通过。
+
 ## 7. 验收测试
 
 `tools/sql-policy.ts` 扫描活动生产源码，`tools/sql-policy.test.ts` 验证注入 corpus、参数绑定、IN 占位符和标识符 allowlist。`tools/sql-compatibility-harness.ts` 运行 SQLite、PostgreSQL、MySQL 的迁移和业务路径验证。
