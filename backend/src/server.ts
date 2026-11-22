@@ -930,17 +930,52 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (!current || current.businessSystemId !== systemId) return response({ error: "improvement request was not found" }, 404);
       const body = await readJson(request);
       const allowedDecisions = new Set(["retry", "new_run", "patch_machine", "patch_operator", "combined"]);
-      const decision = allowedDecisions.has(body.decision) ? body.decision as "retry" | "new_run" | "patch_machine" | "patch_operator" | "combined" : undefined;
+      if (!allowedDecisions.has(body.decision)) return response({ error: "decision must be retry, new_run, patch_machine, patch_operator, or combined" }, 400);
+      const decision = body.decision as "retry" | "new_run" | "patch_machine" | "patch_operator" | "combined";
+      const patchDecision = decision === "patch_machine" || decision === "patch_operator" || decision === "combined";
+      const patchTargetKind = body.target_kind === "machine" || body.target_kind === "operator" ? body.target_kind : undefined;
+      const patchTargetId = typeof body.target_id === "string" && body.target_id.length > 0 ? body.target_id : undefined;
+      const patchSummary = typeof body.patch_summary === "string" && body.patch_summary.trim() ? redactText(body.patch_summary.trim()) : undefined;
+      if (patchDecision && (!patchTargetKind || !patchTargetId || !patchSummary)) return response({ error: "patch decisions require target_kind, target_id, and patch_summary" }, 400);
+      const patchTarget = patchDecision ? store.getBusinessUnit(patchTargetId!) : undefined;
+      if (patchDecision && (!patchTarget || patchTarget.businessSystemId !== systemId || patchTarget.kind !== patchTargetKind)) return response({ error: "patch target was not found in this business system" }, 404);
       const targetRunId = typeof body.target_run_id === "string" ? body.target_run_id : undefined;
       let targetRun = targetRunId ? store.getBusinessRun(targetRunId) : undefined;
       if (targetRunId && (!targetRun || targetRun.businessSystemId !== systemId)) return response({ error: "target run was not found in this business system" }, 404);
-      if (decision === "retry" && !targetRun && current.sourceRunId) targetRun = store.getBusinessRun(current.sourceRunId);
-      if (decision === "retry" && targetRun) {
+      if ((decision === "retry" || decision === "combined") && !targetRun && current.sourceRunId) targetRun = store.getBusinessRun(current.sourceRunId);
+      if ((decision === "retry" || decision === "combined") && targetRun) {
         const retried = store.retryBusinessRun(targetRun.id);
         if (retried) { events.publish("business-run.retried", { ...retried, improvement_id: current.id }); dispatchOperatorRun(retried.id); targetRun = retried; }
-      } else if (decision === "new_run") {
+      } else if (decision === "new_run" || decision === "combined") {
         const created = store.createBusinessRun(systemId, "improvement", { improvement_id: current.id, feedback: current.feedback }, current.materialRefs, true);
         if (created) { events.publish("business-run.created", { ...created, improvement_id: current.id }); if (created.status === "queued") dispatchOperatorRun(created.id); targetRun = created; }
+      }
+      if (patchDecision) {
+        const revision = runtimeRevisions.createRevision({
+          businessSystemId: systemId,
+          targetKind: patchTargetKind!,
+          targetId: patchTargetId!,
+          parentRevisionId: typeof body.parent_revision_id === "string" ? body.parent_revision_id : undefined,
+          capabilities: body.capabilities && typeof body.capabilities === "object" ? portableValue(body.capabilities) as Record<string, unknown> : {},
+          configuration: body.configuration && typeof body.configuration === "object" ? portableValue(body.configuration) as Record<string, unknown> : {},
+          patchSummary: patchSummary!,
+          patchDigest: typeof body.patch_digest === "string" ? body.patch_digest : undefined,
+          createdBy: principal?.role ?? "foreman",
+          activate: true,
+        });
+        const scope = body.scope === "future" || body.scope === "running" ? body.scope : "queued";
+        const control = runtimeRevisions.requestControl({
+          businessSystemId: systemId, targetKind: patchTargetKind!, targetId: patchTargetId!, revisionId: revision.id,
+          kind: "patch", scope, reason: redactText(typeof body.reason === "string" ? body.reason : `产物反馈改进：${current.feedback}`),
+          createdBy: principal?.role ?? "foreman",
+        });
+        if (scope === "running") {
+          if (patchTargetKind === "operator") await operator.restartUnit(patchTargetId!);
+          else await machineExecutor.restartUnit(patchTargetId!);
+        }
+        const applied = runtimeRevisions.markControl(control.id, "applied");
+        events.publish("runtime.revision.created", revision);
+        events.publish("runtime.control.applied", applied ?? control);
       }
       const updated = runtimeRevisions.updateImprovement(improvementId, { decision, targetRunId: targetRun?.id, status: decision ? "planned" : undefined });
       events.publish("improvement.planned", updated ?? current);
@@ -995,11 +1030,16 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const body = await readJson(request);
       if (revisionMatch[2] === "revisions") {
         if (body.target_kind !== "machine" && body.target_kind !== "operator" || typeof body.target_id !== "string" || typeof body.patch_summary !== "string") return response({ error: "target_kind, target_id and patch_summary are required" }, 400);
+        const target = store.getBusinessUnit(body.target_id);
+        if (!target || target.businessSystemId !== systemId || target.kind !== body.target_kind) return response({ error: "runtime revision target was not found in this business system" }, 404);
         const revision = runtimeRevisions.createRevision({ businessSystemId: systemId, targetKind: body.target_kind, targetId: body.target_id, parentRevisionId: typeof body.parent_revision_id === "string" ? body.parent_revision_id : undefined, capabilities: body.capabilities && typeof body.capabilities === "object" ? portableValue(body.capabilities) as Record<string, unknown> : {}, configuration: body.configuration && typeof body.configuration === "object" ? portableValue(body.configuration) as Record<string, unknown> : {}, patchSummary: redactText(body.patch_summary), patchDigest: typeof body.patch_digest === "string" ? body.patch_digest : undefined, createdBy: principal?.role ?? "foreman", activate: body.activate !== false });
         events.publish("runtime.revision.created", revision);
         return response(revision, 201);
       }
       if (body.target_kind !== "machine" && body.target_kind !== "operator" || typeof body.target_id !== "string" || body.kind !== "patch" && body.kind !== "restart") return response({ error: "target_kind, target_id and kind are required" }, 400);
+      const target = store.getBusinessUnit(body.target_id);
+      if (!target || target.businessSystemId !== systemId || target.kind !== body.target_kind) return response({ error: "runtime control target was not found in this business system" }, 404);
+      if (body.revision_id !== undefined && (typeof body.revision_id !== "string" || !runtimeRevisions.list(systemId, body.target_kind, body.target_id).some((item) => item.id === body.revision_id))) return response({ error: "runtime revision was not found for this target" }, 404);
       const control = runtimeRevisions.requestControl({ businessSystemId: systemId, targetKind: body.target_kind, targetId: body.target_id, revisionId: typeof body.revision_id === "string" ? body.revision_id : undefined, kind: body.kind, scope: body.scope === "future" || body.scope === "running" ? body.scope : "queued", reason: redactText(typeof body.reason === "string" ? body.reason : "Foreman runtime control"), createdBy: principal?.role ?? "foreman" });
       events.publish("runtime.control.requested", control);
       return response(control, 201);
@@ -1936,6 +1976,7 @@ function projectWebAssets(store: SqliteStore, records: Artifact[], archived: Art
     .map(({ artifactId, position, digest }) => [`${artifactId}:${position}`, digest]));
   const business = records.map((record) => ({
     id: record.id,
+    business_system_id: store.getProject(record.projectId)?.businessSystemId,
     type: record.kind,
     record_type: record.recordType,
     ref: record.ref,

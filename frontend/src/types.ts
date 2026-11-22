@@ -86,6 +86,7 @@ export interface StreamEvent {
 
 export interface AssetRecord {
   id: string;
+  business_system_id?: string;
   type: string;
   record_type?: "artifact" | "material" | string;
   ref?: string;

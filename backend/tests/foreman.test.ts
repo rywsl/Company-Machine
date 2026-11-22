@@ -83,6 +83,9 @@ test("applies a container Foreman mailbox request within its intake scope", asyn
       await ask(8, "business.conversion", { systemId: project.businessSystemId, kind: "publish", summary: "fixture", inputs: ["material://note"] });
       await ask(9, "business.run", { systemId: project.businessSystemId, inputs: ["material://note"] });
       await ask(10, "project.register", { repoUrl: "https://code.example/new-system.git", systemId: project.businessSystemId });
+      await ask(11, "business.improvements", { systemId: project.businessSystemId });
+      await ask(12, "business.revisions", { systemId: project.businessSystemId });
+      await ask(13, "business.controls", { systemId: project.businessSystemId });
       return fakeProcess([JSON.stringify({ type: "result", text: "已更新业务图" })]);
     } },
   });
@@ -101,7 +104,7 @@ test("applies a container Foreman mailbox request within its intake scope", asyn
     });
     await app.foreman.dispatch(body.foreman_inbox_id);
     expect(replies.map(({ error }) => error?.code ?? null)).toEqual([
-      null, null, "FOREMAN_OPERATION_INVALID", "FOREMAN_OPERATION_INVALID", "FOREMAN_OPERATION_INVALID", null, null, null, null, "FOREMAN_OPERATION_INVALID",
+      null, null, "FOREMAN_OPERATION_INVALID", "FOREMAN_OPERATION_INVALID", "FOREMAN_OPERATION_INVALID", null, null, null, null, "FOREMAN_OPERATION_INVALID", null, null, null,
     ]);
     expect(replies[0].result).toHaveLength(2);
     expect(replies[5].result).toMatchObject({ id: project.id + ":operator", harness: "codex", model: "fixture-model" });

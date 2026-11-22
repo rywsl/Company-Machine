@@ -16,6 +16,9 @@ export const foremanMailboxContract = [
   "business.bind 使用 systemId、unitId、harness 和可选 model。",
   "business.artifact 使用 projectId、kind、ref、summary 和可选的 recordType、files。files 只含文件引用。",
   "business.conversion 使用 systemId、kind、summary 和可选 inputs、outputs。business.conversions 读取转换状态。business.runs 读取运行和 Operator 状态。business.artifacts 与 business.materials 读取业务记录。business.run 使用 systemId 和可选 inputs。",
+  "business.improvements 读取产物改进请求。business.improvement.plan 使用 improvementId、decision（retry、new_run、patch_machine、patch_operator 或 combined）以及可选 targetRunId、targetKind、targetId、patchSummary、capabilities、configuration、scope、reason。",
+  "business.revisions 读取 Machine 和 Operator revision。business.revision.create 创建 revision。business.controls 读取运行控制。business.control.request 创建 patch 或 restart 控制，business.control.apply 使其生效。",
+  "来源工具准备完成后使用 project.resource.ready，提供 projectId 和 requestId，让等待中的 Operator 自动恢复。",
   "缺少必要密钥时使用 project.secret.request，提供 projectId、name 和可选 purpose、scope。每次申请一个所需密钥。响应只包含请求 id 和状态，请勿传入密钥值。",
   "文件和物料使用引用。",
 ].join(" ");
@@ -61,6 +64,10 @@ function secretRequest(args: Record<string, unknown>, scope: Scope): Operation |
 function operation(op: string, args: Record<string, unknown>, scope: Scope): Operation | undefined {
   const { systemId, projectId, unitId, harness, model, graph, kind, ref, summary, recordType, files, inputs, outputs } = args;
   if (op === "project.secret.request") return secretRequest(args, scope);
+  if (op === "project.resource.ready") {
+    if (!projectInScope(args.projectId, scope) || !identifier(args.requestId)) return;
+    return { method: "POST", path: "/api/v1/secrets/requests/" + encodeURIComponent(args.requestId) + "/ready" };
+  }
   if (op === "business.artifact") {
     if (!projectInScope(projectId, scope) || !reference(ref) || !text(kind) || !text(summary)) return;
     if (recordType !== undefined && recordType !== "artifact" && recordType !== "material") return;
@@ -71,6 +78,42 @@ function operation(op: string, args: Record<string, unknown>, scope: Scope): Ope
   }
   if (!identifier(systemId) || !scope.systems.has(systemId)) return;
   const path = "/api/v1/business-systems/" + systemId;
+  if (op === "business.improvements") return { method: "GET", path: path + "/improvements" };
+  if (op === "business.revisions") return { method: "GET", path: path + "/runtime/revisions" };
+  if (op === "business.controls") return { method: "GET", path: path + "/runtime/controls" };
+  if (op === "business.improvement.plan") {
+    const improvementId = args.improvementId;
+    const decision = args.decision;
+    if (!identifier(improvementId) || !["retry", "new_run", "patch_machine", "patch_operator", "combined"].includes(String(decision))) return;
+    const body: Record<string, unknown> = { decision };
+    const optional: Array<[string, string]> = [
+      ["targetRunId", "target_run_id"], ["targetKind", "target_kind"], ["targetId", "target_id"],
+      ["patchSummary", "patch_summary"], ["patchDigest", "patch_digest"], ["capabilities", "capabilities"],
+      ["configuration", "configuration"], ["scope", "scope"], ["reason", "reason"],
+    ];
+    for (const [from, to] of optional) if (args[from] !== undefined) body[to] = args[from];
+    return { method: "PATCH", path: path + "/improvements/" + encodeURIComponent(improvementId), body };
+  }
+  if (op === "business.revision.create") {
+    if ((args.targetKind !== "machine" && args.targetKind !== "operator") || !identifier(args.targetId) || !text(args.patchSummary)) return;
+    return { method: "POST", path: path + "/runtime/revisions", body: {
+      target_kind: args.targetKind, target_id: args.targetId, patch_summary: args.patchSummary,
+      patch_digest: args.patchDigest, capabilities: args.capabilities, configuration: args.configuration,
+      activate: args.activate !== false,
+    } };
+  }
+  if (op === "business.control.request") {
+    if ((args.targetKind !== "machine" && args.targetKind !== "operator") || !identifier(args.targetId)
+      || (args.kind !== "patch" && args.kind !== "restart")) return;
+    return { method: "POST", path: path + "/runtime/controls", body: {
+      target_kind: args.targetKind, target_id: args.targetId, kind: args.kind, revision_id: args.revisionId,
+      scope: args.scope, reason: args.reason,
+    } };
+  }
+  if (op === "business.control.apply") {
+    if (!identifier(args.controlId)) return;
+    return { method: "POST", path: path + "/runtime/controls/" + encodeURIComponent(args.controlId) + "/apply" };
+  }
   switch (op) {
     case "business.units":
       return { method: "GET", path: path + "/units" };
@@ -105,11 +148,36 @@ function reported(op: string, value: unknown): unknown {
     if (!Array.isArray(value)) return [];
     return value.filter(object).map(({ id, kind, projectId, name, status }) => ({ id, kind, projectId, name, status }));
   }
-  if (["business.runs", "business.artifacts", "business.materials", "business.conversions"].includes(op)) {
+  if (["business.runs", "business.artifacts", "business.materials", "business.conversions", "business.improvements", "business.revisions", "business.controls"].includes(op)) {
     if (!Array.isArray(value)) return [];
     return value.map((item) => {
       if (!object(item)) return null;
       const { id, status, trigger, ref, kind, summary, record_type: recordType, recordType: camelRecordType, units, inputs, outputs } = item;
+      if (op === "business.improvements") return {
+        ...(typeof id === "string" ? { id } : {}),
+        ...(typeof status === "string" ? { status } : {}),
+        ...(typeof item.feedback === "string" ? { feedback: item.feedback } : {}),
+        ...(typeof item.decision === "string" ? { decision: item.decision } : {}),
+        ...(typeof item.sourceRunId === "string" ? { source_run_id: item.sourceRunId } : {}),
+        ...(Array.isArray(item.artifactRefs) ? { artifact_refs: item.artifactRefs } : {}),
+        ...(Array.isArray(item.materialRefs) ? { material_refs: item.materialRefs } : {}),
+      };
+      if (op === "business.revisions") return {
+        ...(typeof id === "string" ? { id } : {}),
+        ...(typeof status === "string" ? { status } : {}),
+        ...(typeof item.targetKind === "string" ? { target_kind: item.targetKind } : {}),
+        ...(typeof item.targetId === "string" ? { target_id: item.targetId } : {}),
+        ...(typeof item.patchSummary === "string" ? { patch_summary: item.patchSummary } : {}),
+      };
+      if (op === "business.controls") return {
+        ...(typeof id === "string" ? { id } : {}),
+        ...(typeof status === "string" ? { status } : {}),
+        ...(typeof item.targetKind === "string" ? { target_kind: item.targetKind } : {}),
+        ...(typeof item.targetId === "string" ? { target_id: item.targetId } : {}),
+        ...(typeof item.kind === "string" ? { kind: item.kind } : {}),
+        ...(typeof item.scope === "string" ? { scope: item.scope } : {}),
+        ...(typeof item.reason === "string" ? { reason: item.reason } : {}),
+      };
       return {
         ...(typeof id === "string" ? { id } : {}),
         ...(typeof status === "string" ? { status } : {}),
@@ -125,7 +193,7 @@ function reported(op: string, value: unknown): unknown {
     }).filter(Boolean);
   }
   if (!object(value)) return null;
-  if (op === "project.secret.request") return { id: value.request_id, status: value.state };
+  if (op === "project.secret.request" || op === "project.resource.ready") return { id: value.request_id, status: value.state };
   if (op === "business.bind" && object(value.unit) && object(value.binding)) {
     return { id: value.unit.id, harness: value.binding.harnessRuntime, model: value.binding.model };
   }

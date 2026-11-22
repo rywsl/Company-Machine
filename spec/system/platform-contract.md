@@ -18,6 +18,8 @@ Foreman 是业务系统的最高权力。风险操作记录原因、目标和影
 
 用户可以在产物详情中提交改进意见，平台把稳定的 `artifact://` 或 `material://` 引用、可选 Run 引用和反馈文本写入 ImprovementRequest，并创建一轮 Foreman 对话。Foreman 通过 ImprovementRequest 的规划入口选择重试原 Run、创建 improvement Run 或创建 Machine、Operator revision。API 入口为 `POST /api/v1/business-systems/{id}/improvements`，规划入口为对应请求的 `PATCH`。
 
+可信容器 Foreman 通过 mailbox 使用 `business.improvements`、`business.improvement.plan`、`business.revisions`、`business.revision.create`、`business.controls`、`business.control.request` 和 `business.control.apply`。native Foreman 通过同等的 `factory business` 命令访问这些入口。来源工具准备完成后，Foreman 使用 `project.resource.ready` 恢复等待中的 Operator。
+
 Revision 保持 Machine 或 Operator 的业务节点身份不变。运行时控制记录目标、原因、范围和状态，restart 应用时终止目标 UnitRun 或 Machine attempt，平台重新派发失败运行。风险操作进入事件审计，不创建额外的人机审批队列。
 
 ## 1. 目的与范围
