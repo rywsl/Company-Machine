@@ -44,9 +44,14 @@ export function runShadowWith(runner: (snapshot: Snapshot) => Promise<Runner>, c
       const original = line.runs.get(id);
       let candidateRun: Run;
       try {
-        const prior = context.db.query<{ id: string }>(`SELECT id FROM runs WHERE epoch = ? AND sink_mode = 'dry-run'
-          AND json_extract(trigger, '$.on') = 'shadow' AND json_extract(trigger, '$.changeset') = ?
-          AND json_extract(trigger, '$.base_run') = ? ORDER BY id LIMIT 1`).get(candidate.epoch, cs.id, id);
+        const prior = context.db.query<{ id: string; trigger: string }>(
+          "SELECT id, trigger FROM runs WHERE epoch = ? AND sink_mode = 'dry-run' ORDER BY id",
+        ).all(candidate.epoch).find((row) => {
+          try {
+            const trigger = JSON.parse(row.trigger) as Record<string, unknown>;
+            return trigger.on === "shadow" && trigger.changeset === cs.id && trigger.base_run === id;
+          } catch { return false; }
+        });
         const started = prior ?? line.start(original.line, {
           inputs: original.inputs, variants: original.variants, budgetCapUsd: Math.min(original.budgetCapUsd, Math.max(0, Number(shadow.budget_usd ?? 0) - spent)),
           trigger: { on: "shadow", changeset: cs.id, base_run: id }, useCache: false, sinkMode: "dry-run",
