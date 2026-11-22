@@ -262,7 +262,15 @@ export class Warehouse {
     return { ...ports };
   }
   labels(id: string): Record<string, string> { this.get(id); return Object.fromEntries((this.db.query("SELECT key,value FROM bean_labels WHERE bean_id = ?").all(id) as any[]).map((row) => [row.key, row.value])); }
-  label(id: string, key: string, value: string, by: string): void { this.get(id); this.db.query("INSERT INTO bean_labels (bean_id,key,value,set_by,at) VALUES (?,?,?,?,?) ON CONFLICT(bean_id,key) DO UPDATE SET value=excluded.value,set_by=excluded.set_by,at=excluded.at").run(id, key, value, by, utcIso(this.clock.now())); }
+  label(id: string, key: string, value: string, by: string): void {
+    this.get(id);
+    this.db.transaction(() => {
+      const at = utcIso(this.clock.now());
+      const existing = this.db.query("SELECT 1 FROM bean_labels WHERE bean_id=? AND key=?").get(id, key);
+      if (existing) this.db.query("UPDATE bean_labels SET value=?,set_by=?,at=? WHERE bean_id=? AND key=?").run(value, by, at, id, key);
+      else this.db.query("INSERT INTO bean_labels (bean_id,key,value,set_by,at) VALUES (?,?,?,?,?)").run(id, key, value, by, at);
+    }).immediate();
+  }
   async verify(): Promise<Array<Record<string, string>>> {
     if (this.blob) {
       const digests = this.db.query<{ digest: string }>("SELECT DISTINCT digest FROM payload_files").all().map(({ digest }) => digest);
