@@ -80,11 +80,11 @@ type RunPatch = Partial<Pick<Run, "error" | "outputs">> & { reason?: string };
 type RunRow = {
   id: string; line: string; epoch: string; state: RunState; plan_digest: string;
   inputs: string; variants: string; budget_cap_usd: number; spent_usd: number; reserved_usd: number;
-  outputs: string; error: string | null; trigger: string; rebuilt_from: string | null; use_cache: number;
+  outputs: string; error: string | null; trigger: string; rebuilt_from: string | null; use_cache: number | string | boolean;
   sink_mode: SinkMode; created_at: string; updated_at: string;
 };
 type NodeRow = {
-  run_id: string; node_id: string; state: NodeState; job_id: string | null; cache_hit: number;
+  run_id: string; node_id: string; state: NodeState; job_id: string | null; cache_hit: number | string | boolean;
   outputs: string; params: string | null; reserved_usd: number; error: string | null; updated_at: string;
 };
 
