@@ -8,6 +8,8 @@
 
 Promise-only Bun.SQL 控制面提供 `/api/async/business-systems/{id}/delivery-webhooks`、`/api/async/delivery-webhooks/{id}`、`/api/async/deliveries/{id}` 和对应的 `retry`、`cancel` 路径。异步投递使用同一业务 payload、SecretProvider、签名头和幂等事件 ID，状态保存在异步状态 provider 中。
 
+Delivery Webhook 的订阅、投递状态和重试记录通过 Repository 参数绑定写入。URL、事件类型、项目范围和重试参数不会拼入 SQL，兼容性 Harness 覆盖重复事件、失败队列和业务系统隔离。
+
 > 规范性文档，M2。模块：`mao.egress`。
 > 依据：架构文档 6.4（出网分级、模型代理）；README D12、D13、D14。
 > 跨组件约定见 `README.md`。`SandboxSpec.network` 仍是 `"none" | "egress"`，签名不改。

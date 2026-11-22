@@ -16,6 +16,7 @@ type HarnessReport = {
   database_version?: string;
   image_digest?: string;
   migration_digest: string;
+  schema_counts?: { tables: number; indexes: number };
   tests: { passed: number; failed: number; skipped: number };
   security: { parameter_binding: "passed" | "failed"; identifier_validation: "passed" | "failed"; injection_corpus: "passed" | "failed"; secret_redaction: "passed" | "failed" };
   business_paths: { passed: number; failed: number };
@@ -60,8 +61,7 @@ async function schemaCounts(provider: AsyncStateProvider): Promise<{ tables: num
   return { tables: Number(tables[0]?.count ?? 0), indexes: Number(indexes[0]?.count ?? 0), version: "connected" };
 }
 
-async function runBusinessPath(provider: AsyncStateProvider): Promise<number> {
-  const store = await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(provider));
+async function runBusinessPath(store: AsyncBusinessStore): Promise<number> {
   try {
     const system = await store.createBusinessSystem({ name: "sql-compatibility-\"'--" });
     const project = await store.createProject({ businessSystemId: system.id, name: "parameterized-project" });
@@ -89,10 +89,12 @@ export async function runCompatibility(kind: DatabaseKind, env: NodeJS.ProcessEn
     const status = await provider.status();
     report.provider = { kind: status.kind, available: status.available, ...(status.code ? { code: status.code } : {}), ...(status.reason ? { reason: safeMessage(status.reason) } : {}) };
     if (!status.available) throw new ProviderError("PROVIDER_UNAVAILABLE", status.reason ?? `${kind} provider unavailable`);
+    const store = await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(provider));
     const counts = await schemaCounts(provider);
     report.database_version = counts.version;
+    report.schema_counts = { tables: counts.tables, indexes: counts.indexes };
     report.tests.passed += 1;
-    report.business_paths.passed = await runBusinessPath(provider);
+    report.business_paths.passed = await runBusinessPath(store);
     report.tests.passed += report.business_paths.passed;
   } catch (error) {
     report.tests.failed += 1; report.business_paths.failed += 1;
@@ -108,10 +110,16 @@ export async function runCompatibility(kind: DatabaseKind, env: NodeJS.ProcessEn
 export async function main(argv = Bun.argv.slice(2)): Promise<number> {
   const database = argv.includes("--all") ? "all" : argv[argv.indexOf("--database") + 1];
   let reports: HarnessReport[];
-  try { reports = await Promise.all(argvDatabase(database).map((kind) => runCompatibility(kind))); }
+  try {
+    reports = [];
+    for (const kind of argvDatabase(database)) reports.push(await runCompatibility(kind, { ...process.env }));
+  }
   catch (error) { console.error(safeMessage(error)); return 2; }
   console.log(JSON.stringify(reports.length === 1 ? reports[0] : { schema: "mao.sql-compatibility/1", databases: reports }, null, 2));
   return reports.some((report) => report.failures.length || report.tests.failed || report.provider.available === false) ? 1 : 0;
 }
 
-if (import.meta.main) process.exitCode = await main();
+if (import.meta.main) {
+  const keepAlive = setInterval(() => {}, 1000);
+  void main().then((code) => { clearInterval(keepAlive); process.exit(code); });
+}

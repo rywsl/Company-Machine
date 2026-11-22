@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { canonicalJson, type Clock, type IdSource, utcIso } from "./foundation";
 import { FactoryError } from "./errors";
+import { assertIdentifier } from "../sql";
 
 export type JobState = "PENDING" | "PROVISIONING" | "RUNNING" | "AWAITING_APPROVAL" | "AWAITING_FOREMAN" | "GATING" | "SEALED" | "REJECTED" | "FAILED" | "DEAD";
 export type JobPhase = "propose" | "execute";
@@ -93,7 +94,7 @@ export class JobStore {
     };
     if (missing().length) {
       db.transaction(() => {
-        for (const column of missing()) db.exec(`ALTER TABLE jobs ADD COLUMN ${column} ${definitions[column]}`);
+        for (const column of missing()) db.exec(`ALTER TABLE jobs ADD COLUMN ${assertIdentifier(column, "column")} ${definitions[column]}`);
       }).immediate();
     }
   }

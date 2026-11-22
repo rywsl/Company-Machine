@@ -188,7 +188,28 @@ export class AsyncBusinessStore {
       CREATE INDEX IF NOT EXISTS async_revision_target ON runtime_revisions(business_system_id,target_kind,target_id,created_at,id);
       CREATE INDEX IF NOT EXISTS async_signal_system ON operator_foreman_signals(business_system_id,created_at,id);
     `;
-    for (const statement of splitSqlScript(schema)) await this.db.exec(statement);
+    const schemaSql = this.dbDialect === "mysql"
+      ? schema
+        .replace(/\bTEXT\b/g, "LONGTEXT")
+        .replace(/\b(id|business_system_id|project_id|route_id|external_id|idempotency_key|unit_id|run_id|artifact_id|digest|source_key|legacy_id|message_id|target_id|revision_id|nonce|route|status|created_at|updated_at|received_at|queued_at|type|kind|name|target_kind|scope|role|runtime|business_status|event_id|subscription_id)\s+LONGTEXT\b/g, "$1 VARCHAR(255)")
+        .replace(/VARCHAR\(255\)/g, "VARCHAR(128)")
+        .replace(/\btrigger\s+LONGTEXT\b/g, "`trigger` LONGTEXT")
+        .replace(/LONGTEXT NOT NULL DEFAULT '[^']*'/g, "LONGTEXT NOT NULL")
+        .replace(/CREATE INDEX IF NOT EXISTS /g, "CREATE INDEX ")
+      : schema;
+    for (const statement of splitSqlScript(schemaSql)) {
+      try {
+        await this.db.exec(statement);
+      } catch (error) {
+        // MySQL has no portable CREATE INDEX IF NOT EXISTS syntax. The
+        // schema is intentionally repeatable, so an existing index is a
+        // successful migration outcome for that dialect.
+        const message = error instanceof Error
+          ? `${error.message} ${"detail" in error && error.detail && typeof error.detail === "object" && "reason" in error.detail ? String(error.detail.reason) : ""}`
+          : String(error);
+        if (this.dbDialect !== "mysql" || !/^CREATE INDEX /i.test(statement) || !/duplicate|already exists/i.test(message)) throw error;
+      }
+    }
     for (const statement of [
       "ALTER TABLE business_runs ADD COLUMN external_id TEXT",
       "ALTER TABLE business_runs ADD COLUMN idempotency_key TEXT",
@@ -198,7 +219,15 @@ export class AsyncBusinessStore {
     for (const statement of [
       "CREATE UNIQUE INDEX IF NOT EXISTS business_runs_external_id ON business_runs(business_system_id,external_id)",
       "CREATE UNIQUE INDEX IF NOT EXISTS business_runs_idempotency_key ON business_runs(business_system_id,idempotency_key)",
-    ]) await this.db.exec(statement);
+    ]) {
+      try { await this.db.exec(this.dbDialect === "mysql" ? statement.replace(" IF NOT EXISTS", "") : statement); }
+      catch (error) {
+        const message = error instanceof Error
+          ? `${error.message} ${"detail" in error && error.detail && typeof error.detail === "object" && "reason" in error.detail ? String(error.detail.reason) : ""}`
+          : String(error);
+        if (!/duplicate|already exists/i.test(message)) throw error;
+      }
+    }
   }
 
   private businessSystemFromRow(row: any): BusinessSystem {
@@ -384,7 +413,7 @@ export class AsyncBusinessStore {
     const units = await this.listBusinessUnits(value.businessSystemId);
     try {
       await this.db.transaction(async (transaction) => {
-        await transaction.query("INSERT INTO business_runs(id,business_system_id,status,trigger,metadata,external_id,idempotency_key,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)")
+        await transaction.query(`INSERT INTO business_runs(id,business_system_id,status,${this.triggerColumn},metadata,external_id,idempotency_key,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)`)
           .run(value.id, value.businessSystemId, value.status, value.trigger, json(value.metadata), value.externalId ?? null, value.idempotencyKey ?? null, timestamp, timestamp);
         for (const unit of units.filter((item) => item.status !== "archived")) {
           await transaction.query("INSERT INTO unit_runs(id,run_id,unit_id,status,session_id,inputs,outputs,error,created_at,updated_at) VALUES (?,?,?,'queued',NULL,'[]','[]',NULL,?,?)")
@@ -754,6 +783,7 @@ export class AsyncBusinessStore {
     const dialect = this.db.dialect;
     return dialect === "postgres" || dialect === "mysql" ? dialect : "sqlite";
   }
+  private get triggerColumn(): string { return this.dbDialect === "mysql" ? "`trigger`" : "trigger"; }
 }
 
 /** Opens the Promise-only business repository from the asynchronous provider registry. */

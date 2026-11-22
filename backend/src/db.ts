@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { ManagedDatabase } from "./sqlite";
 import type { StateDatabase } from "./state-database";
+import { assertIdentifier } from "./sql";
 import { randomUuid, SystemClock, type Clock } from "./legacy/foundation";
 import { defaultSessionTimeoutSeconds, validSessionTimeout } from "./harness-turn";
 import type { OperatorBinding } from "./operator-binding";
@@ -371,10 +372,12 @@ export class SqliteStore {
   }
 
   private addColumnIfMissing(table: string, column: string, definition: string): void {
-    const hasColumn = () => this.db.query<{ name: string }>(`PRAGMA table_info(${table})`).all().some(({ name }) => name === column);
+    const safeTable = assertIdentifier(table, "table");
+    const safeColumn = assertIdentifier(column, "column");
+    const hasColumn = () => this.db.query<{ name: string }>(`PRAGMA table_info(${safeTable})`).all().some(({ name }) => name === safeColumn);
     if (hasColumn()) return;
     this.db.transaction(() => {
-      if (!hasColumn()) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+      if (!hasColumn()) this.db.exec(`ALTER TABLE ${safeTable} ADD COLUMN ${safeColumn} ${definition}`);
     }).immediate();
   }
 
