@@ -17,6 +17,9 @@ import { CliUsageError, isStationScope, runStationCli, stationErrorExit, station
 import { selectedContainerProvider } from "../runtime/selected";
 import { createStorageProviders, probeStorageStatus, storageStatus } from "./storage-factory";
 import { ProviderError, migrateStorage, resolveStorageProviderConfig } from "./storage";
+import { createAsyncStorageProviders, closeAsyncStorage } from "./storage-factory";
+import { openAsyncBusinessStore } from "./async-db";
+import { createAsyncBusinessPackage, exportAsyncBusinessSystem, importAsyncBusinessSystem } from "./async-portability";
 export { CliUsageError } from "./station-cli";
 
 const redactText = (text: string) => text.replace(/(api[_-]?key|secret|token|password|authorization|cookie)\s*[:=]\s*\S+/gi, (match) => `${match.split(/[:=]/, 1)[0]}=[REDACTED]`);
@@ -91,6 +94,28 @@ async function runProductionBusinessExport(args: string[]): Promise<number> {
   }
 }
 
+async function runAsyncProductionBusinessExport(args: string[]): Promise<number> {
+  const id = args[1];
+  if (!id) throw new CliUsageError("business system id is required");
+  if (args.length !== 2 && (args.length !== 4 || args[2] !== "--package" || args[3].startsWith("--"))) throw new CliUsageError("business export expects ID [--package DEST]");
+  const root = resolve(process.env.FACTORY_ROOT ?? ".factory");
+  const storage = createAsyncStorageProviders({ root });
+  const store = await openAsyncBusinessStore(storage);
+  try {
+    const secretValues: string[] = [];
+    const document = await exportAsyncBusinessSystem(store, id, (ref) => storage.secret.get(ref), { nodes: [], edges: [] }, (value) => secretValues.push(value));
+    if (!document) throw new Error("business system was not found");
+    if (args.length === 4) {
+      const blobProvider = storage.blob.kind === "local" ? undefined : storage.blob;
+      console.log(JSON.stringify(await createAsyncBusinessPackage(args[3], document, root, secretValues, blobProvider), null, 2));
+    } else console.log(JSON.stringify(document, null, 2));
+    return 0;
+  } finally {
+    await store.close();
+    await closeAsyncStorage(storage);
+  }
+}
+
 function runRegistryCli(args: string[]): number {
   const [operation, root, ...options] = args;
   if (args.length === 1 && (operation === "help" || operation === "--help")) {
@@ -151,7 +176,7 @@ async function runCommand(argv: string[]): Promise<number> {
     return runStationCli(argv);
   }
   if (command === "business" && args[0] === "export" && process.env.MAO_STORAGE_MODE === "production") {
-    return runProductionBusinessExport(args);
+    return process.env.MAO_ASYNC_SQL === "1" ? runAsyncProductionBusinessExport(args) : runProductionBusinessExport(args);
   }
   if (!command || command === "help" || command === "--help") {
     console.log(usage());
@@ -484,6 +509,35 @@ async function runStorageCommand(args: string[]): Promise<number> {
 
 async function importBusinessPackage(source: string, destination: string) {
   const verified = await readBusinessPackage(source);
+  if (process.env.MAO_STORAGE_MODE === "production" && process.env.MAO_ASYNC_SQL === "1") {
+    const root = resolve(destination);
+    const environment = { ...process.env, FACTORY_ROOT: root };
+    const storage = createAsyncStorageProviders({ root, env: environment });
+    const store = await openAsyncBusinessStore(storage);
+    const installed = new Set<string>();
+    try {
+      for (const { digest, size } of verified.blobs) {
+        const before = await storage.blob.head(digest);
+        const actual = await storage.blob.putFile(businessPackageBlob(verified.root, digest));
+        if (actual !== digest) throw new FactoryError("PACKAGE_CORRUPT", "安装时内容摘要不匹配", { digest });
+        if (!before) installed.add(digest);
+        void size;
+      }
+      const system = await importAsyncBusinessSystem(store, verified.document as Record<string, unknown>, {
+        blobSizes: new Map(verified.blobs.map(({ digest, size }) => [digest, size])),
+        validateGraph: validateDag,
+      });
+      return { root, system, acceptance: "not_run", storage: storage.config };
+    } catch (error) {
+      for (const digest of installed) {
+        try { await storage.blob.remove?.(digest); } catch { /* preserve original import error */ }
+      }
+      throw error;
+    } finally {
+      await store.close();
+      await closeAsyncStorage(storage);
+    }
+  }
   if (process.env.MAO_STORAGE_MODE === "production") {
     const root = resolve(destination);
     const environment = { ...process.env, FACTORY_ROOT: root };
