@@ -36,6 +36,12 @@ const safeMessage = (error: unknown): string => {
 
 function hash(value: string): string { return `sha256:${createHash("sha256").update(value).digest("hex")}`; }
 
+function imageDigestFor(kind: DatabaseKind, env: NodeJS.ProcessEnv): string | undefined {
+  if (kind === "sqlite") return "builtin:bun-sqlite";
+  const name = kind === "postgres" ? "MAO_POSTGRES_IMAGE_DIGEST" : "MAO_MYSQL_IMAGE_DIGEST";
+  return env[name]?.trim() || undefined;
+}
+
 function argvDatabase(value: string | undefined): DatabaseKind[] {
   if (value === "all") return ["sqlite", "postgres", "mysql"];
   if (value === "sqlite" || value === "postgres" || value === "mysql") return [value];
@@ -131,6 +137,11 @@ export async function runCompatibility(kind: DatabaseKind, env: NodeJS.ProcessEn
     const status = await provider.status();
     report.provider = { kind: status.kind, available: status.available, ...(status.code ? { code: status.code } : {}), ...(status.reason ? { reason: safeMessage(status.reason) } : {}) };
     if (!status.available) throw new ProviderError("PROVIDER_UNAVAILABLE", status.reason ?? `${kind} provider unavailable`);
+    const imageDigest = imageDigestFor(kind, env);
+    if (kind !== "sqlite" && !imageDigest?.match(/^sha256:[0-9a-f]{64}$/i)) {
+      throw new ProviderError("PROVIDER_CONFIG_INVALID", `${kind} compatibility harness requires a fixed image digest`, { name: kind === "postgres" ? "MAO_POSTGRES_IMAGE_DIGEST" : "MAO_MYSQL_IMAGE_DIGEST" });
+    }
+    report.image_digest = imageDigest;
     const store = await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(provider));
     const providerProblems = await provider.verify();
     if (providerProblems.length) {
