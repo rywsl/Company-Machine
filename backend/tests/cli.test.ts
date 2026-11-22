@@ -61,6 +61,24 @@ test("tails read-only factory events in sequence with inclusive time, literal pr
   } finally { rmSync(root, { recursive: true, force: true, maxRetries: 3 }); }
 });
 
+test("production remote business CLI refuses the synchronous SQL path", async () => {
+  const names = ["MAO_STORAGE_MODE", "MAO_STATE_PROVIDER", "MAO_ASYNC_SQL"] as const;
+  const previous = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+  try {
+    process.env.MAO_STORAGE_MODE = "production";
+    process.env.MAO_STATE_PROVIDER = "postgres";
+    delete process.env.MAO_ASYNC_SQL;
+    const result = await capture(() => main(["business", "export", "system"]));
+    expect(result.code).toBe(4);
+    expect(result.errors[0]).toContain("MAO_ASYNC_SQL=1");
+  } finally {
+    for (const name of names) {
+      if (previous[name] === undefined) delete process.env[name];
+      else process.env[name] = previous[name];
+    }
+  }
+});
+
 test("reads job and run evidence through isolated scopes without a Registry", async () => {
   const root = resolve("tmp", "scoped-evidence-" + randomUUID());
   const context = Context.open(root);

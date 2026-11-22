@@ -116,6 +116,13 @@ async function runAsyncProductionBusinessExport(args: string[]): Promise<number>
   }
 }
 
+function requireAsyncRemoteProductionState(): void {
+  const config = resolveStorageProviderConfig(process.env);
+  if (config.state !== "sqlite" && process.env.MAO_ASYNC_SQL !== "1") {
+    throw new ProviderError("PROVIDER_CONFIG_INVALID", "production PostgreSQL/MySQL business commands require MAO_ASYNC_SQL=1", { state: config.state, required: "MAO_ASYNC_SQL=1" });
+  }
+}
+
 function runRegistryCli(args: string[]): number {
   const [operation, root, ...options] = args;
   if (args.length === 1 && (operation === "help" || operation === "--help")) {
@@ -176,6 +183,7 @@ async function runCommand(argv: string[]): Promise<number> {
     return runStationCli(argv);
   }
   if (command === "business" && args[0] === "export" && process.env.MAO_STORAGE_MODE === "production") {
+    requireAsyncRemoteProductionState();
     return process.env.MAO_ASYNC_SQL === "1" ? runAsyncProductionBusinessExport(args) : runProductionBusinessExport(args);
   }
   if (!command || command === "help" || command === "--help") {
@@ -509,6 +517,7 @@ async function runStorageCommand(args: string[]): Promise<number> {
 
 async function importBusinessPackage(source: string, destination: string) {
   const verified = await readBusinessPackage(source);
+  if (process.env.MAO_STORAGE_MODE === "production") requireAsyncRemoteProductionState();
   if (process.env.MAO_STORAGE_MODE === "production" && process.env.MAO_ASYNC_SQL === "1") {
     const root = resolve(destination);
     const environment = { ...process.env, FACTORY_ROOT: root };

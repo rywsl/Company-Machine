@@ -16,6 +16,7 @@ import { RegistrySelection } from "./registry-selection";
 import { createBackup, restoreBackup, verifyBackup } from "./backup";
 import { tailEvents, type EventScope } from "./legacy/events";
 import { factoryStatus, renderMetrics } from "./legacy/status";
+import { ProviderError } from "./provider-errors";
 
 export class CliUsageError extends Error {}
 
@@ -499,7 +500,7 @@ async function runLineCli(context: Context, snapshots: RegistrySelection, operat
 }
 
 export function stationErrorExit(error: unknown): number {
-  if (!(error instanceof FactoryError || error instanceof PodmanError)) return 1;
+  if (!(error instanceof FactoryError || error instanceof PodmanError || error instanceof ProviderError)) return 1;
   if (error.code === "CLI_USAGE") return 2;
   if (error.code === "REGISTRY_INVALID") return 3;
   if (["IMAGE_NOT_FOUND", "PODMAN_UNAVAILABLE", "PODMAN_FAILED", "RUNTIME_UNAVAILABLE", "GIT_FAILED", "REGISTRY_NOT_CONFIGURED", "PROVIDER_UNAVAILABLE", "PROVIDER_CONFIG_INVALID", "CAS_CONFLICT", "CAS_MISSING"].includes(error.code)) return 4;
