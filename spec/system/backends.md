@@ -112,7 +112,7 @@ export interface KmsProvider {
 
 业务 SQL 访问必须经过 `SqlStatement`、类型化 Repository 和 `backend/src/sql.ts` 的参数、标识符与方言 helper。`tools/sql-policy.ts` 在标准验证中扫描活动源码，`tools/sql-compatibility-harness.ts --all` 对 SQLite、PostgreSQL 和 MySQL 执行真实 provider 业务路径。
 
-`AsyncProviderStateDatabase` 将 `AsyncStateProvider` 暴露为 Promise-only 的查询、写入和事务接口。它不实现同步 `StateDatabase`，也不能被传给当前 `SqliteStore`。`AsyncBusinessStore` 和 `createAsyncApp` 通过这个边界处理业务系统、项目、基础单元、产物、运行、密钥申请、对话、Foreman 队列和事件。事务回调收到同一连接上下文，关闭操作必须等待池释放完成。`createAsyncStorageProviders` 不构造 `storage-sql.ts` 中的 CLI provider，也不调用 `Bun.spawnSync`。生产 PostgreSQL/MySQL provider 必须显式设置 `MAO_ASYNC_SQL=1`，否则启动前返回 `PROVIDER_CONFIG_INVALID`，防止落入同步控制面。生产显式选择 SQLite 仍可使用完整 `createApp/startServer`，保留官方 Foreman 与 Operator 执行链。异步模式默认创建 Promise-only `AsyncForemanCoordinator` 和 `AsyncOperatorCoordinator`，直接调用官方 Harness transport。Foreman 会持久化官方 Harness session cursor，后续轮次优先使用官方 resume，同时在没有 cursor 时读取有限的历史 Talk 作为上下文。未配置 Harness 时保留 Foreman inbox 为 queued 并记录 waiting 事件，配置完成后可重新派发。外部 `AsyncDispatchers` 仍可覆盖默认执行器。同步仓储仍只用于 SQLite 兼容控制面和 legacy station 边界。
+`AsyncProviderStateDatabase` 将 `AsyncStateProvider` 暴露为 Promise-only 的查询、写入和事务接口。它不实现同步 `StateDatabase`，也不能被传给当前 `SqliteStore`。`AsyncBusinessStore` 和 `createAsyncApp` 通过这个边界处理业务系统、项目、基础单元、产物、运行、密钥申请、对话、Foreman 队列和事件。事务回调收到同一连接上下文，关闭操作必须等待池释放完成。`createAsyncStorageProviders` 不构造 `storage-sql.ts` 中的 CLI provider，也不调用 `Bun.spawnSync`。生产 PostgreSQL/MySQL provider 必须显式设置 `MAO_ASYNC_SQL=1`，否则启动前返回 `PROVIDER_CONFIG_INVALID`，防止落入同步控制面。`factory business export/import` 在生产远程状态 provider 下执行同一门禁，不能通过 CLI 进入同步 `SqliteStore`。生产显式选择 SQLite 仍可使用完整 `createApp/startServer`，保留官方 Foreman 与 Operator 执行链。异步模式默认创建 Promise-only `AsyncForemanCoordinator` 和 `AsyncOperatorCoordinator`，直接调用官方 Harness transport。Foreman 会持久化官方 Harness session cursor，后续轮次优先使用官方 resume，同时在没有 cursor 时读取有限的历史 Talk 作为上下文。未配置 Harness 时保留 Foreman inbox 为 queued 并记录 waiting 事件，配置完成后可重新派发。外部 `AsyncDispatchers` 仍可覆盖默认执行器。同步仓储仍只用于 SQLite 兼容控制面和 legacy station 边界。
 
 AsyncDeliveryWebhookManager 只能调用 AsyncBusinessStore 的交付 Repository 方法，订阅、投递、重试和回执 SQL 由 Repository 固定模板统一执行。交付管理器不直接持有异步数据库连接。
 
@@ -209,6 +209,12 @@ S3 凭据只在签名请求时从环境读取。请求头、签名字符串、�
 ## 7. 验收测试
 
 验收覆盖默认本地模式离线、provider 选择、外部 provider 配置缺失、OpenBao HTTP 错误、S3 摘要校验、SQL 命令不可用和切换保护。
+
+历史后端验收的组件归属如下。它们保留在归档 Python 目录中作为兼容要求来源，是否已经有 Bun 等价证据由 `spec/system/testing.md` 的历史映射表单独决定。
+
+| 历史验收文件 | 组件验收 obligation |
+| --- | --- |
+| `removed/python/tests/acceptance/m4/test_m4_04_backends.py` | `test_context_open_ignores_cloud_env`、`test_s3_put_get_roundtrip`、`test_cas_conflict`、`test_blob_path_is_local_file`、`test_config_rejects_inline_secret`、`test_psql_missing`、`test_placeholder_not_concatenated`、`test_migrate_verify_and_pointer`、`test_migrate_failure_keeps_pointer`、`test_pragma_not_sent`、`test_no_third_party_import` |
 
 ### 7.1 错误语义
 

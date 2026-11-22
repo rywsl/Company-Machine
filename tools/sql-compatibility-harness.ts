@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { AsyncBusinessStore } from "../backend/src/async-db";
 import { AsyncDeliveryWebhookManager } from "../backend/src/delivery-webhooks";
 import { AsyncIngressService } from "../backend/src/ingress";
+import { exportAsyncBusinessSystem, importAsyncBusinessSystem } from "../backend/src/async-portability";
 import { LocalBlobProvider, LocalSecretProvider } from "../backend/src/providers";
 import { BunMysqlStateProvider, BunPostgresStateProvider, BunSqliteStateProvider, type AsyncStateProvider } from "../backend/src/storage-bun-sql";
 import { ProviderError } from "../backend/src/provider-errors";
@@ -127,7 +128,13 @@ async function runBusinessPath(store: AsyncBusinessStore, root: string): Promise
     const deliveryRecord = await delivery.getDelivery((await delivery.listDeliveries(subscription.id))[0]?.id ?? "");
     if (deliveryRecord?.status !== "delivered") throw new Error("delivery receipt path failed");
     await delivery.close();
-    return 9;
+    const portable = await exportAsyncBusinessSystem(store, system.id, async () => undefined);
+    if (!portable) throw new Error("async business export path failed");
+    const imported = await importAsyncBusinessSystem(store, portable);
+    if (imported.id === system.id || (await store.listProjects(imported.id)).length !== 1) {
+      throw new Error("async business import path failed");
+    }
+    return 10;
   } finally { /* provider lifecycle is owned by the harness */ }
 }
 
