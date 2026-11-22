@@ -7,6 +7,7 @@ import { canonicalBytes, canonicalJson, digestBytes, digestFile, randomUuid, utc
 import { FactoryError } from "./errors";
 import { listFiles } from "../../mrl/factory/paths";
 import type { BlobProvider } from "../providers";
+import { ensureColumn } from "./schema";
 
 const TYPE = /^[A-Za-z0-9][A-Za-z0-9._-]*@[0-9]+\.[0-9]+$/;
 const DIGEST = /^sha256:[0-9a-f]{64}$/;
@@ -50,13 +51,30 @@ export class Warehouse {
     mkdirSync(join(root, "tmp"), { recursive: true });
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS beans (id TEXT PRIMARY KEY, type TEXT NOT NULL, meta_json TEXT NOT NULL, facts_json TEXT NOT NULL, sealed INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, expired_at TEXT);
-      CREATE TABLE IF NOT EXISTS payload_files (bean_id TEXT NOT NULL REFERENCES beans(id), path TEXT NOT NULL, digest TEXT NOT NULL, size INTEGER NOT NULL, media_type TEXT NOT NULL, PRIMARY KEY(bean_id,path));
+      CREATE TABLE IF NOT EXISTS payload_files (bean_id TEXT NOT NULL REFERENCES beans(id), path TEXT NOT NULL, digest TEXT NOT NULL, size INTEGER NOT NULL, media_type TEXT NOT NULL, position INTEGER, PRIMARY KEY(bean_id,path));
       CREATE TABLE IF NOT EXISTS seals (id INTEGER PRIMARY KEY, bean_id TEXT NOT NULL REFERENCES beans(id), job_id TEXT, report_digest TEXT NOT NULL, facts_json TEXT NOT NULL, sealed_at TEXT NOT NULL, UNIQUE(bean_id, report_digest, job_id));
       CREATE TABLE IF NOT EXISTS lineage (job_id TEXT NOT NULL, direction TEXT NOT NULL, port TEXT NOT NULL, ordinal INTEGER NOT NULL, bean_id TEXT NOT NULL REFERENCES beans(id), PRIMARY KEY(job_id,direction,port,ordinal));
       CREATE TABLE IF NOT EXISTS bean_labels (bean_id TEXT NOT NULL REFERENCES beans(id), key TEXT NOT NULL, value TEXT NOT NULL, set_by TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY(bean_id,key));
       CREATE INDEX IF NOT EXISTS beans_type ON beans(type);
       CREATE INDEX IF NOT EXISTS lineage_bean ON lineage(bean_id);
     `);
+    ensureColumn(db, "payload_files", "position", "INTEGER");
+    this.ensurePayloadPositions();
+    db.exec("CREATE INDEX IF NOT EXISTS payload_files_order ON payload_files(bean_id,position)");
+  }
+  private ensurePayloadPositions(): void {
+    const beans = this.db.query<{ id: string; type: string; meta_json: string }>("SELECT id,type,meta_json FROM beans").all();
+    for (const bean of beans) {
+      const rows = this.db.query<PayloadIdentity & { position: number | null }>("SELECT path,digest,size,media_type,position FROM payload_files WHERE bean_id=?").all(bean.id);
+      if (!rows.length || rows.every((row) => row.position !== null && row.position !== undefined)) continue;
+      const utf8 = [...rows].sort((left, right) => Buffer.from(left.path, "utf8").compare(Buffer.from(right.path, "utf8")));
+      const locale = [...rows].sort((left, right) => left.path.localeCompare(right.path));
+      let ordered = utf8;
+      const meta = jsonParse(bean.meta_json);
+      if (beanId(bean.type, meta, utf8) !== bean.id && beanId(bean.type, meta, locale) === bean.id) ordered = locale;
+      const update = this.db.query("UPDATE payload_files SET position=? WHERE bean_id=? AND path=?");
+      ordered.forEach((row, position) => update.run(position, bean.id, row.path));
+    }
   }
   blobPath(digest: string): string {
     checkDigest(digest);
@@ -174,8 +192,8 @@ export class Warehouse {
         if (previous !== id && find.get(previous)) id = previous;
         else {
           this.db.query("INSERT INTO beans (id,type,meta_json,facts_json,sealed,created_at,expired_at) VALUES (?,?,?,?,0,?,NULL)").run(id, draft.type, canonicalJson(meta), canonicalJson({}), timestamp);
-          const insert = this.db.query("INSERT INTO payload_files (bean_id,path,digest,size,media_type) VALUES (?,?,?,?,?)");
-          for (const item of ordered) insert.run(id, item.path, item.digest, item.size, item.media_type);
+          const insert = this.db.query("INSERT INTO payload_files (bean_id,path,digest,size,media_type,position) VALUES (?,?,?,?,?,?)");
+          ordered.forEach((item, position) => insert.run(id, item.path, item.digest, item.size, item.media_type, position));
         }
       }
     }).immediate();
@@ -184,7 +202,7 @@ export class Warehouse {
   get(id: string): Bean {
     const row = this.db.query("SELECT * FROM beans WHERE id = ?").get(id) as any;
     if (!row) throw new FactoryError("BEAN_NOT_FOUND", `Bean ${id} 不存在`, { beanId: id });
-    const payload = (this.db.query("SELECT path,digest,size,media_type FROM payload_files WHERE bean_id = ? ORDER BY path").all(id) as any[]).map((item) => ({ path: item.path, digest: item.digest, size: item.size, mediaType: item.media_type }));
+    const payload = (this.db.query("SELECT path,digest,size,media_type FROM payload_files WHERE bean_id = ? ORDER BY position, path").all(id) as any[]).map((item) => ({ path: item.path, digest: item.digest, size: item.size, mediaType: item.media_type }));
     return { id: row.id, type: row.type, meta: jsonParse(row.meta_json), facts: jsonParse(row.facts_json), payload, sealed: Boolean(row.sealed), createdAt: row.created_at, ...(row.expired_at ? { expiredAt: row.expired_at } : {}) };
   }
   list(options: { typePrefix?: string; sealedOnly?: boolean; includeExpired?: boolean } = {}): Bean[] {
@@ -285,12 +303,13 @@ export class Warehouse {
       }
     }
     for (const row of this.db.query("SELECT id,type,meta_json,facts_json,sealed FROM beans").all() as any[]) {
-      const payload = this.db.query<PayloadIdentity>("SELECT path,digest,size,media_type FROM payload_files WHERE bean_id = ? ORDER BY path").all(row.id);
+      const payload = this.db.query<PayloadIdentity>("SELECT path,digest,size,media_type FROM payload_files WHERE bean_id = ? ORDER BY position, path").all(row.id);
       const meta = jsonParse(row.meta_json);
       const expected = beanId(row.type, meta, payload);
       if (expected !== row.id) {
-        const publishedOrder = this.db.query<PayloadIdentity>("SELECT path,digest,size,media_type FROM payload_files WHERE bean_id = ? ORDER BY path").all(row.id);
-        if (beanId(row.type, meta, publishedOrder) !== row.id) problems.push({ kind: "id_mismatch", path: "", bean_id: row.id, digest: expected });
+        const publishedOrder = this.db.query<PayloadIdentity>("SELECT path,digest,size,media_type FROM payload_files WHERE bean_id = ? ORDER BY position, path").all(row.id);
+        const legacyOrder = [...publishedOrder].sort((left, right) => left.path.localeCompare(right.path));
+        if (beanId(row.type, meta, publishedOrder) !== row.id && beanId(row.type, meta, legacyOrder) !== row.id) problems.push({ kind: "id_mismatch", path: "", bean_id: row.id, digest: expected });
       }
       const hasSeal = Boolean(this.db.query("SELECT 1 FROM seals WHERE bean_id = ? LIMIT 1").get(row.id));
       if (Boolean(row.sealed) !== hasSeal) problems.push({ kind: "seal_flag", path: "", bean_id: row.id, digest: "" });
