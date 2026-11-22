@@ -90,6 +90,20 @@ export type OperatorSignalInput = Omit<OperatorSignal, "id" | "status" | "create
 
 type BusinessRunEdge = { source: string; target: string };
 export type ArtifactFileGrant = { artifactId: string; position: number; digest: string; size: number };
+export type IngressAuthKind = "bearer" | "hmac-sha256";
+export type IngressRequestStatus = "received" | "authenticated" | "materializing" | "queued" | "running" | "completed" | "failed" | "duplicate" | "rejected" | "cancelled";
+export interface IngressRoute {
+  id: string; businessSystemId: string; projectId: string; route: string; sourceKind: string;
+  targetLine?: string; authKind: IngressAuthKind; secretRef: string; authHeader?: string;
+  bodyLimit: number; rateLimit: number; replayWindowSeconds: number; enabled: boolean;
+  createdAt: string; updatedAt: string;
+}
+export interface IngressRequest {
+  id: string; routeId: string; businessSystemId: string; projectId: string; externalId?: string;
+  idempotencyKey?: string; status: IngressRequestStatus; materialRef?: string; runId?: string;
+  contentType?: string; bodyDigest?: string; bodySize: number; error?: string;
+  receivedAt: string; updatedAt: string;
+}
 type BusinessAssetCursor = { source: "business"; createdAt: string; id: string };
 type LegacyAssetCursor = { source: "legacy"; createdAt: string; rowId: string };
 export type AssetCursor = BusinessAssetCursor | LegacyAssetCursor;
@@ -250,6 +264,29 @@ export class SqliteStore {
         outputs TEXT NOT NULL DEFAULT '[]', producer TEXT, metadata TEXT NOT NULL DEFAULT '{}',
         created_at TEXT NOT NULL, updated_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS ingress_routes (
+        id TEXT PRIMARY KEY, business_system_id TEXT NOT NULL, project_id TEXT NOT NULL,
+        route TEXT NOT NULL, source_kind TEXT NOT NULL, target_line TEXT,
+        auth_kind TEXT NOT NULL, secret_ref TEXT NOT NULL, auth_header TEXT,
+        body_limit INTEGER NOT NULL DEFAULT 5242880, rate_limit INTEGER NOT NULL DEFAULT 60,
+        replay_window_s INTEGER NOT NULL DEFAULT 300, enabled INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+        UNIQUE(business_system_id, route)
+      );
+      CREATE TABLE IF NOT EXISTS ingress_requests (
+        id TEXT PRIMARY KEY, route_id TEXT NOT NULL, business_system_id TEXT NOT NULL,
+        project_id TEXT NOT NULL, external_id TEXT, idempotency_key TEXT,
+        status TEXT NOT NULL, material_ref TEXT, run_id TEXT, content_type TEXT,
+        body_digest TEXT, body_size INTEGER NOT NULL DEFAULT 0, error TEXT,
+        received_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+        UNIQUE(route_id, idempotency_key), UNIQUE(route_id, external_id)
+      );
+      CREATE TABLE IF NOT EXISTS ingress_replays (
+        route_id TEXT NOT NULL, nonce TEXT NOT NULL, observed_at TEXT NOT NULL,
+        PRIMARY KEY(route_id, nonce)
+      );
+      CREATE INDEX IF NOT EXISTS ingress_requests_system ON ingress_requests(business_system_id, received_at, id);
+      CREATE INDEX IF NOT EXISTS ingress_requests_status ON ingress_requests(status, updated_at);
       CREATE INDEX IF NOT EXISTS business_talk_messages_created ON business_talk_messages(created_at, id);
       CREATE INDEX IF NOT EXISTS business_talk_foreman_reply ON business_talk_messages (
         role, CASE WHEN json_valid(metadata) THEN json_extract(metadata,'$.inbox_id') END
@@ -272,6 +309,7 @@ export class SqliteStore {
       CREATE INDEX IF NOT EXISTS unit_runs_waiting_resources ON unit_runs(run_id) WHERE status='waiting_resources';
       CREATE INDEX IF NOT EXISTS unit_runs_unfinished ON unit_runs(run_id) WHERE status!='completed';
       CREATE INDEX IF NOT EXISTS business_conversions_system ON business_conversions(business_system_id, created_at, id);
+      CREATE INDEX IF NOT EXISTS ingress_routes_system ON ingress_routes(business_system_id, route, id);
     `);
     this.db.transaction(() => {
       const duplicates = this.db.query<{ duplicate: string }>(`
@@ -670,6 +708,86 @@ export class SqliteStore {
 
   listBusinessRuns(businessSystemId: string): BusinessRun[] {
     return this.db.query("SELECT * FROM business_runs WHERE business_system_id = ? ORDER BY created_at, id").all(businessSystemId).map((row: any) => this.businessRunFromRow(row));
+  }
+
+  createIngressRoute(input: Omit<IngressRoute, "id" | "createdAt" | "updatedAt">): IngressRoute {
+    const now = this.timestamp();
+    const value: IngressRoute = { ...input, id: this.uuid(), createdAt: now, updatedAt: now };
+    this.db.query(`INSERT INTO ingress_routes(id,business_system_id,project_id,route,source_kind,target_line,auth_kind,secret_ref,auth_header,body_limit,rate_limit,replay_window_s,enabled,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+      .run(value.id, value.businessSystemId, value.projectId, value.route, value.sourceKind, value.targetLine ?? null, value.authKind, value.secretRef, value.authHeader ?? null, value.bodyLimit, value.rateLimit, value.replayWindowSeconds, value.enabled ? 1 : 0, now, now);
+    return value;
+  }
+
+  listIngressRoutes(businessSystemId?: string): IngressRoute[] {
+    const rows = businessSystemId ? this.db.query("SELECT * FROM ingress_routes WHERE business_system_id=? ORDER BY route,id").all(businessSystemId) : this.db.query("SELECT * FROM ingress_routes ORDER BY business_system_id,route,id").all();
+    return rows.map((row: any) => this.ingressRouteFromRow(row));
+  }
+
+  getIngressRoute(id: string): IngressRoute | undefined {
+    const row = this.db.query("SELECT * FROM ingress_routes WHERE id=?").get(id) as any;
+    return row ? this.ingressRouteFromRow(row) : undefined;
+  }
+
+  getIngressRouteByPath(route: string): IngressRoute | undefined {
+    const row = this.db.query("SELECT * FROM ingress_routes WHERE route=? ORDER BY id LIMIT 1").get(route) as any;
+    return row ? this.ingressRouteFromRow(row) : undefined;
+  }
+
+  updateIngressRoute(id: string, patch: Partial<Pick<IngressRoute, "enabled" | "secretRef" | "authHeader" | "bodyLimit" | "rateLimit" | "replayWindowSeconds">>): IngressRoute | undefined {
+    const current = this.getIngressRoute(id);
+    if (!current) return undefined;
+    const value = { ...current, ...patch, updatedAt: this.timestamp() };
+    this.db.query("UPDATE ingress_routes SET secret_ref=?,auth_header=?,body_limit=?,rate_limit=?,replay_window_s=?,enabled=?,updated_at=? WHERE id=?")
+      .run(value.secretRef, value.authHeader ?? null, value.bodyLimit, value.rateLimit, value.replayWindowSeconds, value.enabled ? 1 : 0, value.updatedAt, id);
+    return this.getIngressRoute(id);
+  }
+
+  recordIngressReplay(routeId: string, nonce: string, observedAt = this.timestamp()): boolean {
+    const result = this.db.query("INSERT OR IGNORE INTO ingress_replays(route_id,nonce,observed_at) VALUES (?,?,?)").run(routeId, nonce, observedAt);
+    return Number(result.changes ?? 0) === 1;
+  }
+
+  findIngressRequest(routeId: string, idempotencyKey?: string, externalId?: string): IngressRequest | undefined {
+    if (!idempotencyKey && !externalId) return undefined;
+    const row = idempotencyKey
+      ? this.db.query("SELECT * FROM ingress_requests WHERE route_id=? AND idempotency_key=?").get(routeId, idempotencyKey)
+      : this.db.query("SELECT * FROM ingress_requests WHERE route_id=? AND external_id=?").get(routeId, externalId);
+    return row ? this.ingressRequestFromRow(row) : undefined;
+  }
+
+  createIngressRequest(input: Omit<IngressRequest, "id" | "receivedAt" | "updatedAt">): IngressRequest {
+    const now = this.timestamp();
+    const value: IngressRequest = { ...input, id: this.uuid(), receivedAt: now, updatedAt: now };
+    this.db.query(`INSERT INTO ingress_requests(id,route_id,business_system_id,project_id,external_id,idempotency_key,status,material_ref,run_id,content_type,body_digest,body_size,error,received_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+      .run(value.id, value.routeId, value.businessSystemId, value.projectId, value.externalId ?? null, value.idempotencyKey ?? null, value.status, value.materialRef ?? null, value.runId ?? null, value.contentType ?? null, value.bodyDigest ?? null, value.bodySize, value.error ?? null, now, now);
+    return value;
+  }
+
+  updateIngressRequest(id: string, patch: Partial<IngressRequest>): IngressRequest | undefined {
+    const current = this.getIngressRequest(id);
+    if (!current) return undefined;
+    const value = { ...current, ...patch, updatedAt: this.timestamp() };
+    this.db.query("UPDATE ingress_requests SET status=?,material_ref=?,run_id=?,body_digest=?,body_size=?,error=?,updated_at=? WHERE id=?")
+      .run(value.status, value.materialRef ?? null, value.runId ?? null, value.bodyDigest ?? null, value.bodySize, value.error ?? null, value.updatedAt, id);
+    return this.getIngressRequest(id);
+  }
+
+  getIngressRequest(id: string): IngressRequest | undefined {
+    const row = this.db.query("SELECT * FROM ingress_requests WHERE id=?").get(id) as any;
+    return row ? this.ingressRequestFromRow(row) : undefined;
+  }
+
+  listIngressRequests(businessSystemId?: string, limit = 100): IngressRequest[] {
+    const rows = businessSystemId ? this.db.query("SELECT * FROM ingress_requests WHERE business_system_id=? ORDER BY received_at DESC,id DESC LIMIT ?").all(businessSystemId, limit) : this.db.query("SELECT * FROM ingress_requests ORDER BY received_at DESC,id DESC LIMIT ?").all(limit);
+    return rows.map((row: any) => this.ingressRequestFromRow(row));
+  }
+
+  private ingressRouteFromRow(row: any): IngressRoute {
+    return { id: row.id, businessSystemId: row.business_system_id, projectId: row.project_id, route: row.route, sourceKind: row.source_kind, targetLine: row.target_line ?? undefined, authKind: row.auth_kind, secretRef: row.secret_ref, authHeader: row.auth_header ?? undefined, bodyLimit: Number(row.body_limit), rateLimit: Number(row.rate_limit), replayWindowSeconds: Number(row.replay_window_s), enabled: Boolean(row.enabled), createdAt: row.created_at, updatedAt: row.updated_at };
+  }
+
+  private ingressRequestFromRow(row: any): IngressRequest {
+    return { id: row.id, routeId: row.route_id, businessSystemId: row.business_system_id, projectId: row.project_id, externalId: row.external_id ?? undefined, idempotencyKey: row.idempotency_key ?? undefined, status: row.status, materialRef: row.material_ref ?? undefined, runId: row.run_id ?? undefined, contentType: row.content_type ?? undefined, bodyDigest: row.body_digest ?? undefined, bodySize: Number(row.body_size ?? 0), error: row.error ?? undefined, receivedAt: row.received_at, updatedAt: row.updated_at };
   }
 
   listBusinessRunsWithUnits(businessSystemId: string): Array<BusinessRun & { units: UnitRun[] }> {
@@ -1228,6 +1346,11 @@ export class SqliteStore {
 
   listArtifacts(projectId: string): Artifact[] {
     return this.db.query("SELECT * FROM artifacts WHERE project_id = ? ORDER BY created_at, id").all(projectId).map((row: any) => this.artifactFromRow(row));
+  }
+
+  getArtifact(id: string): Artifact | undefined {
+    const row = this.db.query("SELECT * FROM artifacts WHERE id=?").get(id) as any;
+    return row ? this.artifactFromRow(row) : undefined;
   }
 
   updateArtifactMetadata(id: string, patch: Record<string, unknown>): Artifact | undefined {

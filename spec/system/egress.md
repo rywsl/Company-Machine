@@ -1,5 +1,11 @@
 # 出网、模型代理与秘密（egress.md）
 
+## Bun Delivery Webhook
+
+业务系统可以登记 `delivery_webhooks` 订阅，将 `run.*`、`artifact.created`、`material.created`、`conversion.completed`、`delivery.*` 和 `improvement.created` 事件投递到外部 HTTP(S) 系统。订阅只保存 `secret_ref`，密钥由活动 `SecretProvider` 在投递时读取。请求体是 `mao.delivery-event/1` 业务 JSON，包含事件标识、业务系统与项目范围、运行和 artifact/material/file 引用以及 lineage 摘要，不包含密钥、签名、完整请求体或本地路径。
+
+同步控制面提供 `POST/GET /api/v1/business-systems/{id}/delivery-webhooks`、`PATCH/DELETE /api/v1/delivery-webhooks/{id}`、`GET /api/v1/deliveries/{id}` 和 `POST /api/v1/deliveries/{id}/retry|cancel`。投递使用 `x-mao-event-id`、`x-mao-timestamp` 与 `x-mao-signature: sha256=<HMAC-SHA256(timestamp.body)>`，也支持 Bearer。每个订阅按事件 ID 幂等，失败按指数退避并在超过 `max_attempts` 后进入 `failed`，响应状态与截断后的响应摘要持久化。删除或停用订阅不会删除历史投递记录。
+
 > 规范性文档，M2。模块：`mao.egress`。
 > 依据：架构文档 6.4（出网分级、模型代理）；README D12、D13、D14。
 > 跨组件约定见 `README.md`。`SandboxSpec.network` 仍是 `"none" | "egress"`，签名不改。
