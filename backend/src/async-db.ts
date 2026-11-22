@@ -52,6 +52,7 @@ function splitSqlScript(script: string): string[] {
 export class AsyncBusinessStore {
   readonly clock: Clock;
   readonly uuid: () => string;
+  private readonly eventListeners = new Set<(event: Event) => void | Promise<void>>();
 
   constructor(readonly db: AsyncStateDatabase, options: { clock?: Clock; uuid?: () => string } = {}) {
     this.clock = options.clock ?? new SystemClock();
@@ -65,6 +66,7 @@ export class AsyncBusinessStore {
   }
 
   timestamp(): string { return this.clock.now().toISOString(); }
+  onEvent(listener: (event: Event) => void | Promise<void>): () => void { this.eventListeners.add(listener); return () => this.eventListeners.delete(listener); }
 
   async init(): Promise<void> {
     const schema = `
@@ -90,6 +92,28 @@ export class AsyncBusinessStore {
         id TEXT PRIMARY KEY, project_id TEXT NOT NULL, source_id TEXT, kind TEXT NOT NULL,
         ref TEXT NOT NULL, metadata TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS ingress_routes (
+        id TEXT PRIMARY KEY, business_system_id TEXT NOT NULL, project_id TEXT NOT NULL,
+        route TEXT NOT NULL, source_kind TEXT NOT NULL, target_line TEXT,
+        auth_kind TEXT NOT NULL, secret_ref TEXT NOT NULL, auth_header TEXT,
+        body_limit INTEGER NOT NULL DEFAULT 5242880, rate_limit INTEGER NOT NULL DEFAULT 60,
+        replay_window_s INTEGER NOT NULL DEFAULT 300, enabled INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+        UNIQUE(business_system_id, route)
+      );
+      CREATE TABLE IF NOT EXISTS ingress_requests (
+        id TEXT PRIMARY KEY, route_id TEXT NOT NULL, business_system_id TEXT NOT NULL,
+        project_id TEXT NOT NULL, external_id TEXT, idempotency_key TEXT,
+        status TEXT NOT NULL, material_ref TEXT, run_id TEXT, content_type TEXT,
+        body_digest TEXT, body_size INTEGER NOT NULL DEFAULT 0, error TEXT,
+        received_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+        UNIQUE(route_id, idempotency_key), UNIQUE(route_id, external_id)
+      );
+      CREATE TABLE IF NOT EXISTS ingress_replays (
+        route_id TEXT NOT NULL, nonce TEXT NOT NULL, observed_at TEXT NOT NULL,
+        PRIMARY KEY(route_id, nonce)
+      );
+      CREATE INDEX IF NOT EXISTS async_ingress_system ON ingress_requests(business_system_id, received_at, id);
       CREATE TABLE IF NOT EXISTS artifact_file_grants (
         artifact_id TEXT NOT NULL, position INTEGER NOT NULL, digest TEXT NOT NULL, size INTEGER NOT NULL,
         PRIMARY KEY (artifact_id, position)
@@ -511,6 +535,7 @@ export class AsyncBusinessStore {
     const next = Number((await db.query<{ seq: number }>("SELECT COALESCE(MAX(seq),0)+1 AS seq FROM business_events").get())?.seq ?? 1);
     await db.query("INSERT INTO business_events(seq,id,type,data,created_at) VALUES (?,?,?,?,?)").run(next, event.id, type, json(data), event.createdAt);
     event.seq = next;
+    for (const listener of this.eventListeners) queueMicrotask(() => { void Promise.resolve(listener(event)).catch(() => {}); });
     return event;
   }
 

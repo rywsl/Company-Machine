@@ -114,6 +114,8 @@ export interface KmsProvider {
 
 Promise-only 入口同时提供 `/api/web/bootstrap`、`/api/web/graph`、`/api/web/talk`、`/api/web/assets/page`、`/api/web/logs`、`/api/web/secrets` 和 Harness 配置投影，前端不需要切换到另一套数据面。外部 Foreman worker 通过 `foreman/inbox/<id>/claim`、`reply`、`complete` 和 `cancel` 管理持久轮次，通过 Run dispatch、UnitRun complete、Operator signal、Improvement、Runtime revision 和 Runtime control 路由回写业务状态。`/api/v1/events` 在 SSE 请求下保持游标增量流，重新连接后从最后序号继续。
 
+Promise-only 入站和交付路径使用 `/api/async/in/{route}`、`/api/async/ingress/{id}`、`/api/async/business-systems/{id}/ingress`、`/api/async/business-systems/{id}/delivery-webhooks` 和 `/api/async/deliveries/{id}`。这些路径通过 `AsyncBusinessStore`、Async BlobProvider 和 Async SecretProvider 工作，事件查询支持 `Last-Event-ID`、游标、业务系统、项目和事件类型过滤。
+
 当前 `SqliteStore`、`Warehouse` 和密钥读取路径通过适配器实现这些接口。`ProviderStateDatabase` 将带同步事务的 provider 查询、语句和事务映射到现有同步仓储表面。适配器必须保持已有调用方的行为和本地文件布局，远程事务必须保证事务内查询能看到此前写入。
 
 `Warehouse` 可以注入 `BlobProvider`。写入、物化和校验都通过注入的对象 provider 执行，`ensureLocal` 在 Harness 或物料挂载前把对象物化到平台管理的本地缓存。未注入时继续使用当前 `${FACTORY_ROOT}/cas` 布局。

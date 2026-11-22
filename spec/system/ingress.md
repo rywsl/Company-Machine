@@ -260,3 +260,13 @@ M13 起，`routes` 在工位之后再扫描 active 快照里每个 Agent 的 `sp
 | 任务 | 内容 | 依赖 | 必读 | 产出 | 验收 |
 |---|---|---|---|---|---|
 | M12-05 | 路由表、`IngressServer`、`emit` 的入站分支、`serve` 装配、station schema | M12-04 | 全文 | `mao.ingress`、`mao.instances`、`mao.daemon`、`spec/schemas/station.schema.json`（由设计方安装） | `test_m12_05_ingress.py` |
+
+## 11. 活动 Bun 业务入站
+
+活动控制面提供业务级入站路由。路由通过 `POST /api/v1/business-systems/{id}/ingress` 创建，列表通过同一路径 `GET` 读取。路由只保存 `secret_ref`，秘密值由 `SecretProvider` 在请求时读取。
+
+外部系统向 `POST /api/v1/in/{route}` 发送请求。请求支持 Bearer 或 HMAC-SHA256，`x-mao-timestamp` 与 `x-mao-nonce` 用于时间窗口和重放保护，`idempotency-key` 或 `x-event-id` 用于幂等。超过 `body_limit`、超过速率或认证失败的请求在登记前拒绝。JSON 请求登记为封存的 `material://ingress/...` 业务物料，二进制请求写入活动 `BlobProvider` 并通过 `cas://sha256:...` 文件引用登记。事件只包含请求 id、路由、摘要和引用，不包含原始请求体、签名或秘密。
+
+成功响应为 `202`，包括 `request_id`、`material_ref`、可选的 `run_id` 和 `status_url`。重复请求返回原始请求结果并标记 `duplicate`。请求状态可通过 `GET /api/v1/ingress/{request_id}` 查询，并通过 `POST /api/v1/ingress/{request_id}/retry` 或 `/cancel` 控制。所有业务系统、项目和物料引用在登记时校验隔离边界。
+
+Promise-only Bun.SQL 控制面提供同等的 `/api/async/in/{route}`、`/api/async/business-systems/{id}/ingress`、`/api/async/business-systems/{id}/ingress/requests`、`/api/async/ingress/{request_id}` 及其 `retry`、`cancel` 路径。异步入口只使用 `AsyncBusinessStore` 和活动 BlobProvider，不回退到同步 SQLite。

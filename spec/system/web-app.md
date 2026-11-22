@@ -304,6 +304,8 @@ Web App 不新增 Factory 或 Workarea 数据表。后端适配层从当前 Epoc
 - `GET /api/v1/business-systems/<id>/units` 返回由 Operator 与 Machine 组成的业务基础单元。项目来源的宿主路径只用于内部执行，公共投影只返回来源种类
 - `PATCH /api/v1/business-systems/<id>/units/<unit-id>/binding` 更新该业务系统的 Operator。请求字段为 `harness_runtime` 和可空的 `model`。厂区节点详情和厂长的 `business bind` 使用同一入口。清空模型后继承该 Harness 配置的模型。绑定随业务单元导出
 - `GET/POST /api/v1/business-systems/<id>/runs` 创建和读取业务运行，`GET /api/v1/runs/<id>` 读取运行及 Operator 执行状态，`POST /api/v1/runs/<id>/dispatch` 通过官方 Operator Harness 推进待执行单元
+- 外部系统可通过 `POST /api/v1/in/<route>` 或 Promise-only 的 `/api/async/in/<route>` 认证摄入 Material，并通过对应的 ingress 状态、重试和取消接口观察处理结果。业务系统级入站路由只保存密钥引用，JSON 与二进制输入分别登记为语义 Material 或 CAS 文件引用。
+- 交付订阅通过 `POST/GET /api/v1/business-systems/<id>/delivery-webhooks` 或异步等价入口配置。交付状态、签名回调、失败重试和取消通过 `/deliveries/<id>` 查询，UI 显示交付状态和文件卡片，不展示原始 webhook JSON。
 - 业务系统可声明 `metadata.kernel = {registry_root, line, inputs?, factory_root?, variants?, budget_cap_usd?, sink_mode?}` 将 BusinessRun 绑定到 MAO Registry。运行创建前控制面加载真实 Snapshot，验证 Line、Station 和 Machine 引用，并把脱敏后的 line、epoch、station 与 machine 集合固定到该运行的 metadata。提供按 Line 端口分组的 legacy Bean `inputs` 时，运行会由既有 `Runner` 和 `LineRunner` 接管，Machine unit_run 进入 running，完成后以 legacy Bean 输出收口并继续业务 DAG。没有 inputs 的 kernel 绑定仍只执行快照校验，不得伪造 Runner/Gate 已执行。
 - legacy Runner 的每个封存 Bean 输出必须登记为当前业务系统的 `mao.business-record/1` Material，文件引用复用内容寻址摘要并授予业务项目下载权限，同时写入一条 `legacy-run-output` Conversion。重复恢复或重试必须按 legacy Bean ID 幂等复用已有 Material，不能重复生成产物或 Conversion。
 - kernel 输入可以引用当前业务系统的 `material://`、`artifact://` 或 `record://` 记录。记录带有 legacy Bean 时直接复用，其他记录必须通过已登记文件和 `legacy_type`、`legacy_meta`、`legacy_facts` 物化为封存 Bean，并登记 `material-to-legacy-bean` Conversion。缺少可验证 Bean 类型或文件授权时，运行在提交前失败。

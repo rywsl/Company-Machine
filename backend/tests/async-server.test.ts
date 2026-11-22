@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { createHmac } from "node:crypto";
 import { createAsyncApp } from "../src/async-server";
 import { controlPlaneMode } from "../src/index";
 
@@ -23,6 +24,27 @@ test("createAsyncApp exposes Promise-only business and Foreman routes", async ()
     expect(talk.status).toBe(202);
     const inbox = await app.fetch(new Request("http://localhost/api/async/foreman/inbox"));
     expect((await inbox.json() as { items: unknown[] }).items).toHaveLength(1);
+  } finally { await app.shutdown(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test("createAsyncApp accepts an authenticated ingress and exposes delivery controls", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-ingress-"));
+  const app = createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" } });
+  try {
+    const system = await (await app.fetch(new Request("http://localhost/api/async/business-systems", { method: "POST", body: JSON.stringify({ name: "Async ingress" }) }))).json() as { id: string };
+    const project = await (await app.fetch(new Request("http://localhost/api/async/projects", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ business_system_id: system.id, name: "Ingress project" }) }))).json() as { id: string };
+    await app.storage.secret.put("vault://async-ingress", "async-secret");
+    const route = await (await app.fetch(new Request(`http://localhost/api/async/business-systems/${system.id}/ingress`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ project_id: project.id, route: "async-events", auth_kind: "hmac-sha256", secret_ref: "vault://async-ingress" }) }))).json() as { route: string };
+    const body = JSON.stringify({ hello: "async" });
+    const signature = createHmac("sha256", "async-secret").update(body).digest("hex");
+    const accepted = await app.fetch(new Request(`http://localhost/api/async/in/${route.route}`, { method: "POST", headers: { "content-type": "application/json", "content-length": String(body.length), "x-mao-signature": signature, "idempotency-key": "async-1" }, body }));
+    expect(accepted.status).toBe(202);
+    const result = await accepted.json() as { request_id: string; material_ref: string; run_id: string };
+    expect(result.material_ref).toStartWith("material://ingress/");
+    expect(result.run_id).toBeString();
+    const status = await app.fetch(new Request(`http://localhost/api/async/ingress/${result.request_id}`));
+    expect(status.status).toBe(200);
+    expect((await status.json() as { status: string }).status).toBe("queued");
   } finally { await app.shutdown(); rmSync(root, { recursive: true, force: true }); }
 });
 
