@@ -198,6 +198,7 @@ test("mounts only validated Operator material files on a local Linux container e
       process.env.MAO_KIRI_MODE = "linux-socket";
       const argv = command();
       expect(argv).toContain("--read-only");
+      expect(argv).toContain("/workspace:rw,nosuid,size=256m");
       expect(argv.filter((_, index) => argv[index - 1] === "--mount")).toEqual([
         `type=bind,source=${outputDirectory},target=/mao/outputs`,
         `type=bind,source=${source},target=/mao/inputs/1,readonly`,

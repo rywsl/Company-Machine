@@ -152,7 +152,7 @@ export class MachineExecutor {
         if (waiting) {
           events.publish("machine.run.waiting_foreman", { runId, unitRunId, machineId: unit.id, reason: message });
           await this.options.onSourceUnavailable?.({
-            runId, unitRunId, unitId: unit.id, businessSystemId: unit.businessSystemId, projectId: unit.projectId, reason: message,
+            runId, unitRunId, unitId: unit.id, businessSystemId: unit.businessSystemId, projectId: unit.projectId!, reason: message,
           });
         }
         store.finishMachineAttempt(unitRun.id, attempt.attempt, "failed", waiting ? message : "machine-run-already-finished");
