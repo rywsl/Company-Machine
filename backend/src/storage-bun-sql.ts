@@ -1,4 +1,5 @@
 import { ProviderError, type ProviderStatus, type StateProviderKind } from "./providers";
+import { insertIgnore } from "./sql";
 
 /** The small async boundary needed by Bun.SQL-backed state storage. */
 export interface AsyncStateTransaction {
@@ -206,11 +207,7 @@ export class BunSqlStateProvider implements AsyncStateProvider {
         const version = index + 1;
         if (applied.has(version)) continue;
         await transaction.execute(migration);
-        await transaction.execute(this.kind === "postgres"
-          ? "INSERT INTO schema_migrations(version) VALUES (?) ON CONFLICT DO NOTHING"
-          : this.kind === "mysql"
-            ? "INSERT IGNORE INTO schema_migrations(version) VALUES (?)"
-            : "INSERT OR IGNORE INTO schema_migrations(version) VALUES (?)", [version]);
+        await transaction.execute(insertIgnore(this.kind, "schema_migrations", ["version"], ["version"]), [version]);
       }
     });
     return migrations.length;

@@ -25,6 +25,7 @@ export interface AsyncStateStatement<T = any> {
 }
 
 export interface AsyncStateDatabase {
+  readonly dialect?: "sqlite" | "postgres" | "mysql";
   exec(sql: string): Promise<void>;
   query<T = any>(sql: string): AsyncStateStatement<T>;
   transaction<T>(work: (database: AsyncStateDatabase) => Promise<T>): Promise<T>;
@@ -47,14 +48,17 @@ class AsyncProviderStatement<T> implements AsyncStateStatement<T> {
  * accidentally put Promise-backed providers behind the legacy SqliteStore.
  */
 export class AsyncProviderStateDatabase implements AsyncStateDatabase {
+  readonly dialect: "sqlite" | "postgres" | "mysql";
   constructor(
     private readonly queryProvider: AsyncQuery,
     private readonly executeProvider: AsyncExecute,
     private readonly transactionProvider: <T>(work: (database: AsyncStateDatabase) => Promise<T>) => Promise<T>,
     private readonly closeProvider: () => Promise<void>,
-  ) {}
+    dialect: "sqlite" | "postgres" | "mysql" = "sqlite",
+  ) { this.dialect = dialect; }
 
   static from(provider: {
+    kind: "sqlite" | "postgres" | "mysql";
     query: AsyncQuery;
     execute: AsyncExecute;
     transaction<T>(work: (transaction: { query: AsyncQuery; execute: AsyncExecute }) => Promise<T> | T): Promise<T>;
@@ -68,8 +72,10 @@ export class AsyncProviderStateDatabase implements AsyncStateDatabase {
         transaction.execute.bind(transaction),
         async () => { throw new Error("nested async state transactions are unsupported"); },
         async () => {},
+        provider.kind,
       ))),
       provider.close.bind(provider),
+      provider.kind,
     );
   }
 

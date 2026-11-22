@@ -2,6 +2,7 @@ import { randomUuid, SystemClock, type Clock } from "./legacy/foundation";
 import type { Artifact, BusinessConversion, BusinessRun, BusinessSystem, BusinessUnit, Event, ForemanEnvelope, Project, ProjectSource, SecretRequest, TalkMessage, UnitRun } from "./models";
 import type { AsyncStorageProviders } from "./storage-factory";
 import type { AsyncStateDatabase } from "./state-database";
+import { buildInClause, insertIgnore, upsert } from "./sql";
 
 const json = (value: unknown): string => JSON.stringify(value ?? {});
 const parseJson = (value: unknown): Record<string, unknown> => {
@@ -355,7 +356,8 @@ export class AsyncBusinessStore {
 
   async artifactFileGrants(artifactIds: readonly string[]): Promise<Array<{ artifactId: string; position: number; digest: string; size: number }>> {
     if (!artifactIds.length) return [];
-    const rows = await this.db.query(`SELECT artifact_id,position,digest,size FROM artifact_file_grants WHERE artifact_id IN (${artifactIds.map(() => "?").join(",")}) ORDER BY artifact_id,position`).all(...artifactIds);
+    const inClause = buildInClause(artifactIds);
+    const rows = await this.db.query(`SELECT artifact_id,position,digest,size FROM artifact_file_grants WHERE artifact_id IN (${inClause.sql}) ORDER BY artifact_id,position`).all(...inClause.params);
     return rows.map((row: any) => ({ artifactId: row.artifact_id, position: Number(row.position), digest: row.digest, size: Number(row.size) }));
   }
 
@@ -422,7 +424,7 @@ export class AsyncBusinessStore {
   async createUnitRun(input: { runId: string; unitId: string; inputs?: string[] }): Promise<UnitRun> {
     const timestamp = this.timestamp();
     const value: UnitRun = { id: this.uuid(), runId: input.runId, unitId: input.unitId, status: "queued", inputs: input.inputs ?? [], outputs: [], createdAt: timestamp, updatedAt: timestamp };
-    await this.db.query("INSERT OR IGNORE INTO unit_runs(id,run_id,unit_id,status,session_id,inputs,outputs,error,created_at,updated_at) VALUES (?,?,?,'queued',NULL,?,'[]',NULL,?,?)").run(value.id, value.runId, value.unitId, json(value.inputs), timestamp, timestamp);
+    await this.db.query(insertIgnore(this.dbDialect, "unit_runs", ["id", "run_id", "unit_id", "status", "session_id", "inputs", "outputs", "error", "created_at", "updated_at"], ["run_id", "unit_id"], ["?", "?", "?", "'queued'", "NULL", "?", "'[]'", "NULL", "?", "?"])).run(value.id, value.runId, value.unitId, json(value.inputs), timestamp, timestamp);
     return (await this.listUnitRuns(value.runId)).find((item) => item.unitId === value.unitId) ?? value;
   }
 
@@ -734,7 +736,7 @@ export class AsyncBusinessStore {
     const updatedAt = this.timestamp();
     const settings = { ...input };
     delete settings.runtime; delete settings.role; delete settings.base_url; delete settings.model; delete settings.mode; delete settings.execution_mode; delete settings.image; delete settings.network; delete settings.secret_ref;
-    await this.db.query("INSERT INTO async_harness_profiles(id,runtime,role,base_url,model,mode,execution_mode,image,network,secret_ref,settings,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET runtime=excluded.runtime,role=excluded.role,base_url=excluded.base_url,model=excluded.model,mode=excluded.mode,execution_mode=excluded.execution_mode,image=excluded.image,network=excluded.network,secret_ref=excluded.secret_ref,settings=excluded.settings,updated_at=excluded.updated_at")
+    await this.db.query(upsert(this.dbDialect, "async_harness_profiles", ["id", "runtime", "role", "base_url", "model", "mode", "execution_mode", "image", "network", "secret_ref", "settings", "updated_at"], ["id"], ["runtime", "role", "base_url", "model", "mode", "execution_mode", "image", "network", "secret_ref", "settings", "updated_at"]))
       .run(id, runtime, role, String(input.base_url ?? ""), String(input.model ?? ""), String(input.mode ?? "session"), typeof input.execution_mode === "string" ? input.execution_mode : null, typeof input.image === "string" && input.image ? input.image : null, typeof input.network === "string" ? input.network : null, typeof input.secret_ref === "string" ? input.secret_ref : null, json(settings), updatedAt);
     return (await this.listHarnessProfiles()).find((profile) => profile.id === id) ?? { id, runtime, role, updated_at: updatedAt };
   }
@@ -747,6 +749,11 @@ export class AsyncBusinessStore {
   }
 
   async close(): Promise<void> { await this.db.close(); }
+
+  private get dbDialect(): "sqlite" | "postgres" | "mysql" {
+    const dialect = this.db.dialect;
+    return dialect === "postgres" || dialect === "mysql" ? dialect : "sqlite";
+  }
 }
 
 /** Opens the Promise-only business repository from the asynchronous provider registry. */
