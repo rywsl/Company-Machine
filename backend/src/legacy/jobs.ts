@@ -162,10 +162,12 @@ export class JobStore {
   }
 
   countTransitions(id: string, state: JobState): number {
-    const row = this.db.query<{ count: number }>(
-      "SELECT count(*) AS count FROM job_events WHERE job_id = ? AND kind = 'job.state' AND json_extract(data, '$.to') = ?",
-    ).get(id, state);
-    return row?.count ?? 0;
+    return this.db.query<{ data: string }>(
+      "SELECT data FROM job_events WHERE job_id = ? AND kind = 'job.state'",
+    ).all(id).filter((row) => {
+      try { return (JSON.parse(row.data) as Record<string, unknown>).to === state; }
+      catch { return false; }
+    }).length;
   }
 
   acquireExecution(id: string): void {

@@ -27,6 +27,26 @@ type Circuit = { state: Status; changed_at: string; sample_after: number };
 type Outcome = "DEAD" | "REJECTED" | "SEALED";
 const outcomeFilter = "jobs.state IN ('SEALED', 'DEAD', 'REJECTED')";
 
+function parsedObject(value: string): Record<string, unknown> | null {
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+      ? parsed as Record<string, unknown> : null;
+  } catch {
+    return null;
+  }
+}
+
+function eventState(value: string): string | undefined {
+  return parsedObject(value)?.to as string | undefined;
+}
+
+function inputContains(inputs: string, bean: string): boolean {
+  const value = parsedObject(inputs);
+  if (!value) return false;
+  return Object.values(value).some((items) => Array.isArray(items) && items.some((item) => item === bean));
+}
+
 export function nonnegative(value: unknown, integral = false): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 && (!integral || Number.isSafeInteger(value));
 }
@@ -158,17 +178,20 @@ export class AdmissionProtections {
 
   private states(rule: Breaker, snapshots: Snapshot[], after: number): Outcome[] {
     const { db } = this.context;
-    const recent = `
-      AND (jobs.state <> 'REJECTED' OR NOT EXISTS (SELECT 1 FROM job_execution_locks WHERE job_id = jobs.id))
-      AND (? = 0 OR EXISTS (
-        SELECT 1 FROM job_events WHERE job_id = jobs.id AND kind = 'job.state' AND rowid > ?
-          AND json_extract(data, '$.to') = jobs.state
-      )) ORDER BY jobs.updated_at DESC, jobs.id DESC LIMIT ?
-    `;
+    type Row = { id: string; state: Outcome };
+    const finish = (rows: Row[], limit: number): Outcome[] => rows.filter((row) => {
+      if (after === 0) return true;
+      return db.query<{ data: string }>(
+        "SELECT data FROM job_events WHERE job_id = ? AND kind = 'job.state' AND rowid > ? ORDER BY rowid",
+      ).all(row.id, after).some(({ data }) => eventState(data) === row.state);
+    }).slice(0, limit).map(({ state }) => state);
     if (rule.subject.startsWith("station:")) {
-      return db.query<{ state: Outcome }>(`
-        SELECT jobs.state FROM jobs WHERE jobs.station = ? AND ${outcomeFilter} ${recent}
-      `).all(rule.subject.slice("station:".length), after, after, rule.min_samples).map(({ state }) => state);
+      const rows = db.query<Row>(`
+        SELECT jobs.id, jobs.state FROM jobs WHERE jobs.station = ? AND ${outcomeFilter}
+          AND (jobs.state <> 'REJECTED' OR NOT EXISTS (SELECT 1 FROM job_execution_locks WHERE job_id = jobs.id))
+        ORDER BY jobs.updated_at DESC, jobs.id DESC
+      `).all(rule.subject.slice("station:".length));
+      return finish(rows, rule.min_samples);
     }
     const members: [string, string][] = [];
     for (const snapshot of snapshots) {
@@ -176,11 +199,15 @@ export class AdmissionProtections {
         if (this.stationSubjects(snapshot, station).includes(rule.subject)) members.push([snapshot.epoch, station]);
       }
     }
-    return db.query<{ state: Outcome }>(`
-      SELECT jobs.state FROM jobs WHERE ${outcomeFilter} AND EXISTS (
-        SELECT 1 FROM json_each(?) WHERE json_extract(value, '$[0]') = jobs.epoch AND json_extract(value, '$[1]') = jobs.station
-      ) ${recent}
-    `).all(JSON.stringify(members), after, after, rule.min_samples).map(({ state }) => state);
+    if (!members.length) return [];
+    const memberFilter = members.map(() => "(jobs.epoch = ? AND jobs.station = ?)").join(" OR ");
+    const params = members.flatMap(([epoch, station]) => [epoch, station]);
+    const rows = db.query<Row>(`
+      SELECT jobs.id, jobs.state FROM jobs WHERE ${outcomeFilter} AND (${memberFilter})
+        AND (jobs.state <> 'REJECTED' OR NOT EXISTS (SELECT 1 FROM job_execution_locks WHERE job_id = jobs.id))
+      ORDER BY jobs.updated_at DESC, jobs.id DESC
+    `).all(...params);
+    return finish(rows, rule.min_samples);
   }
 
   private circuit(subject: string): Circuit | null {
@@ -265,32 +292,39 @@ export class AdmissionProtections {
     const last = db.query<{ seq: number }>("SELECT IFNULL(MAX(rowid), 0) AS seq FROM job_events").get()!.seq;
     if (last === previous) return;
     // A REJECTED Job can retry during the same invocation. Revisit its outcome after release.
-    const locked = db.query<{ seq: number | null }>(`
-      SELECT MIN(event.rowid) AS seq FROM job_events AS event
+    const lockedRows = db.query<{ seq: number; data: string }>(`
+      SELECT event.rowid AS seq, event.data FROM job_events AS event
       JOIN jobs ON jobs.id = event.job_id JOIN job_execution_locks AS locks ON locks.job_id = jobs.id
-      WHERE event.rowid > ? AND event.kind = 'job.state'
-        AND json_extract(event.data, '$.to') = 'REJECTED' AND jobs.state = 'REJECTED'
-    `).get(previous)?.seq;
+      WHERE event.rowid > ? AND event.kind = 'job.state' AND jobs.state = 'REJECTED'
+      ORDER BY event.rowid
+    `).all(previous).filter(({ data }) => eventState(data) === "REJECTED");
+    const locked = lockedRows[0]?.seq;
     const seq = locked == null ? last : locked - 1;
     if (seq === previous) return;
-    const affected = db.query<{ bean: string }>(`
-      SELECT DISTINCT item.value AS bean FROM job_events
+    const affectedRows = db.query<{ data: string; inputs: string }>(`
+      SELECT job_events.data, jobs.inputs FROM job_events
       JOIN jobs ON jobs.id = job_events.job_id
-      JOIN json_each(jobs.inputs) AS port
-      JOIN json_each(port.value) AS item
       WHERE job_events.rowid > ? AND job_events.rowid <= ? AND job_events.kind = 'job.state'
-        AND json_extract(job_events.data, '$.to') IN ('DEAD', 'REJECTED')
         AND jobs.state IN ('DEAD', 'REJECTED')
-        AND NOT EXISTS (SELECT 1 FROM quarantines WHERE bean_id = item.value)
     `).all(previous, seq);
-    for (const { bean } of affected) {
-      const sample = db.query<{ state: Outcome }>(`
-        SELECT jobs.state FROM jobs WHERE ${outcomeFilter}
+    const affected = new Set<string>();
+    for (const row of affectedRows) {
+      const state = eventState(row.data);
+      if (state !== "DEAD" && state !== "REJECTED") continue;
+      const inputs = parsedObject(row.inputs);
+      if (!inputs) continue;
+      for (const items of Object.values(inputs)) {
+        if (!Array.isArray(items)) continue;
+        for (const bean of items) if (typeof bean === "string" && !db.query("SELECT 1 FROM quarantines WHERE bean_id = ?").get(bean)) affected.add(bean);
+      }
+    }
+    for (const bean of affected) {
+      const sampleRows = db.query<{ state: Outcome; inputs: string }>(`
+        SELECT jobs.state, jobs.inputs FROM jobs WHERE ${outcomeFilter}
         AND (jobs.state <> 'REJECTED' OR NOT EXISTS (SELECT 1 FROM job_execution_locks WHERE job_id = jobs.id))
-        AND EXISTS (
-          SELECT 1 FROM json_each(jobs.inputs) AS port JOIN json_each(port.value) AS item WHERE item.value = ?
-        ) ORDER BY jobs.updated_at DESC, jobs.id DESC LIMIT ?
-      `).all(bean, threshold);
+        ORDER BY jobs.updated_at DESC, jobs.id DESC
+      `).all();
+      const sample = sampleRows.filter(({ inputs }) => inputContains(inputs, bean)).slice(0, threshold);
       if (sample.length !== threshold || sample.some(({ state }) => state === "SEALED")) continue;
       db.query("INSERT INTO quarantines (bean_id, reason, by, at, source) VALUES (?, ?, 'scheduler', ?, 'auto')")
         .run(bean, "repeated terminal failures", now);

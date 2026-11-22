@@ -164,10 +164,13 @@ export class RunStore {
           PRIMARY KEY (run_id, node_id)
         );
         CREATE TABLE IF NOT EXISTS events (
-          seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, at TEXT NOT NULL,
+          seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, at TEXT NOT NULL,
           kind TEXT NOT NULL, job_id TEXT, data TEXT NOT NULL, run_id TEXT
         );
+        CREATE TABLE IF NOT EXISTS legacy_sequences (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
       `);
+      db.query("INSERT OR IGNORE INTO legacy_sequences(name,value) SELECT 'events',COALESCE(MAX(seq),0) FROM events").run();
+      db.query("UPDATE legacy_sequences SET value=MAX(value,(SELECT COALESCE(MAX(seq),0) FROM events)) WHERE name='events'").run();
       const hasColumn = (table: "runs" | "events", name: string) =>
         db.query<{ name: string }>("PRAGMA table_info(" + table + ")").all().some((column) => column.name === name);
       if (!hasColumn("runs", "sink_mode")) db.exec("ALTER TABLE runs ADD COLUMN sink_mode TEXT NOT NULL DEFAULT 'execute'");
@@ -598,8 +601,9 @@ export class RunStore {
   private now(): string { return utcIso(this.clock.now()); }
 
   private event(runId: string, kind: string, data: JsonObject, at: string): void {
-    this.db.query("INSERT INTO events (id, at, kind, data, run_id) VALUES (?, ?, ?, ?, ?)")
-      .run(this.ids.new("ev"), at, kind, canonicalJson(data), runId);
+    const seq = this.db.query<{ value: number }>("SELECT COALESCE(MAX(seq),0)+1 AS value FROM events").get()?.value ?? 1;
+    this.db.query("INSERT INTO events (seq,id,at,kind,data,run_id) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(seq, this.ids.new("ev"), at, kind, canonicalJson(data), runId);
   }
 
   private nodeEvent(node: RunNode, state: NodeState, jobId: string | null, at: string, cacheHit = node.cacheHit): void {

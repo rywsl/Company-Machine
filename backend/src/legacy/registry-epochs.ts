@@ -53,10 +53,13 @@ export class EpochStore {
       CREATE TABLE IF NOT EXISTS epochs ("commit" TEXT PRIMARY KEY, tree TEXT NOT NULL, built_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS epoch_pointers (name TEXT PRIMARY KEY, "commit" TEXT NOT NULL REFERENCES epochs("commit"));
       CREATE TABLE IF NOT EXISTS events (
-        seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, at TEXT NOT NULL,
+        seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, at TEXT NOT NULL,
         kind TEXT NOT NULL, job_id TEXT, data TEXT NOT NULL, run_id TEXT
       );
+      CREATE TABLE IF NOT EXISTS legacy_sequences (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
     `);
+    db.query("INSERT OR IGNORE INTO legacy_sequences(name,value) SELECT 'events',COALESCE(MAX(seq),0) FROM events").run();
+    db.query("UPDATE legacy_sequences SET value=MAX(value,(SELECT COALESCE(MAX(seq),0) FROM events)) WHERE name='events'").run();
   }
 
   static async open(context: Context, options: EpochOptions = {}): Promise<EpochStore> {
@@ -366,7 +369,8 @@ export class EpochStore {
 
   private event(kind: string, data: object): void {
     const { db, clock, ids } = this.context;
-    db.query("INSERT INTO events (id, at, kind, job_id, data) VALUES (?, ?, ?, NULL, ?)")
-      .run(ids.new("ev"), utcIso(clock.now()), kind, canonicalJson(data));
+    const seq = db.query<{ value: number }>("SELECT COALESCE(MAX(seq),0)+1 AS value FROM events").get()?.value ?? 1;
+    db.query("INSERT INTO events (seq,id,at,kind,job_id,data) VALUES (?, ?, ?, ?, NULL, ?)")
+      .run(seq, ids.new("ev"), utcIso(clock.now()), kind, canonicalJson(data));
   }
 }
