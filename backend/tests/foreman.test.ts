@@ -1104,4 +1104,32 @@ describe("Foreman official Harness dispatch", () => {
       app.stop();
     }
   });
+
+  test("falls back from a failed Kimi ACP startup to the official stream-json CLI", async () => {
+    const cliArgv: string[][] = [];
+    const app = createApp({
+      dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false,
+      foreman: {
+        acpSpawn: async () => ({
+          stdout: new ReadableStream({ start(controller) { controller.close(); } }),
+          kill() {},
+        }),
+        spawn: async (argv) => {
+          cliArgv.push(argv);
+          return fakeProcess([JSON.stringify({ type: "result", text: "Kimi CLI fallback 已完成" })]);
+        },
+      },
+    });
+    try {
+      app.store.saveHarnessProfile({ runtime: "kimi-code", role: "foreman", baseUrl: "", model: "fixture", mode: "session" });
+      const queued = app.store.queueForemanMessage("kimi-fallback", "使用 Kimi 继续执行");
+      await app.foreman.dispatch(queued.id);
+      expect(app.store.getForemanMessage(queued.id)).toMatchObject({ status: "done" });
+      expect(app.store.listTalkMessages().at(-1)?.body).toBe("Kimi CLI fallback 已完成");
+      expect(cliArgv).toHaveLength(1);
+      expect(cliArgv[0]).toEqual(expect.arrayContaining(["kimi", "--model", "fixture", "--output-format", "stream-json", "--prompt"]));
+    } finally {
+      app.stop();
+    }
+  });
 });
