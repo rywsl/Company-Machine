@@ -4,6 +4,7 @@ import { canonicalJson, parseDuration, utcIso } from "./foundation";
 import type { Run, RunStore } from "./runs";
 import type { Snapshot } from "./snapshot";
 import { assertAllowedColumn, assertAllowedTable } from "../sql";
+import { tableColumns } from "./schema";
 
 type JsonObject = Record<string, unknown>;
 type Trigger = { on: "manual" | "cron" | "bean"; type?: string; label?: string; schedule?: string };
@@ -41,24 +42,37 @@ export class TriggerEngine {
       );
       CREATE TRIGGER IF NOT EXISTS enqueue_trigger_on_seal
         AFTER UPDATE OF sealed ON beans WHEN NEW.sealed = 1 AND OLD.sealed <> 1 BEGIN
-          INSERT OR IGNORE INTO trigger_pending (seq,bean_id)
-          SELECT COALESCE(MAX(seq),0)+1, NEW.id FROM trigger_pending;
+          UPDATE legacy_sequences SET value = value + 1 WHERE name = 'trigger_pending';
+          INSERT INTO trigger_pending (seq,bean_id)
+          SELECT value, NEW.id FROM legacy_sequences
+          WHERE name = 'trigger_pending' AND NOT EXISTS (SELECT 1 FROM trigger_pending WHERE bean_id = NEW.id);
       END;
       CREATE TRIGGER IF NOT EXISTS enqueue_trigger_on_label_insert
         AFTER INSERT ON bean_labels BEGIN
-          INSERT OR IGNORE INTO trigger_pending (seq,bean_id)
-          SELECT COALESCE(MAX(seq),0)+1, NEW.bean_id FROM trigger_pending;
+          UPDATE legacy_sequences SET value = value + 1 WHERE name = 'trigger_pending';
+          INSERT INTO trigger_pending (seq,bean_id)
+          SELECT value, NEW.bean_id FROM legacy_sequences
+          WHERE name = 'trigger_pending' AND NOT EXISTS (SELECT 1 FROM trigger_pending WHERE bean_id = NEW.bean_id);
       END;
       CREATE TRIGGER IF NOT EXISTS enqueue_trigger_on_label_change
         AFTER UPDATE OF value ON bean_labels WHEN NEW.value <> OLD.value BEGIN
-          INSERT OR IGNORE INTO trigger_pending (seq,bean_id)
-          SELECT COALESCE(MAX(seq),0)+1, NEW.bean_id FROM trigger_pending;
+          UPDATE legacy_sequences SET value = value + 1 WHERE name = 'trigger_pending';
+          INSERT INTO trigger_pending (seq,bean_id)
+          SELECT value, NEW.bean_id FROM legacy_sequences
+          WHERE name = 'trigger_pending' AND NOT EXISTS (SELECT 1 FROM trigger_pending WHERE bean_id = NEW.bean_id);
       END;
     `);
-    this.context.db.query("INSERT OR IGNORE INTO legacy_sequences(name,value) SELECT 'events',COALESCE(MAX(seq),0) FROM events").run();
-    this.context.db.query("UPDATE legacy_sequences SET value=MAX(value,(SELECT COALESCE(MAX(seq),0) FROM events)) WHERE name='events'").run();
-    const eventsColumns = this.context.db.query<{ name: string }>("PRAGMA table_info(events)").all();
-    if (!eventsColumns.some(({ name }) => name === "run_id")) this.context.db.exec("ALTER TABLE events ADD COLUMN run_id TEXT");
+    if (!this.context.db.query("SELECT 1 FROM legacy_sequences WHERE name = 'events'").get()) {
+      this.context.db.query("INSERT INTO legacy_sequences(name,value) SELECT 'events',COALESCE(MAX(seq),0) FROM events").run();
+    } else {
+      this.context.db.query("UPDATE legacy_sequences SET value=MAX(value,(SELECT COALESCE(MAX(seq),0) FROM events)) WHERE name='events'").run();
+    }
+    if (!this.context.db.query("SELECT 1 FROM legacy_sequences WHERE name = 'trigger_pending'").get()) {
+      this.context.db.query("INSERT INTO legacy_sequences(name,value) SELECT 'trigger_pending',COALESCE(MAX(seq),0) FROM trigger_pending").run();
+    } else {
+      this.context.db.query("UPDATE legacy_sequences SET value=MAX(value,(SELECT COALESCE(MAX(seq),0) FROM trigger_pending)) WHERE name='trigger_pending'").run();
+    }
+    if (!tableColumns(this.context.db, "events").has("run_id")) this.context.db.exec("ALTER TABLE events ADD COLUMN run_id TEXT");
     if (this.hasJobEvents()) this.context.db.exec("CREATE INDEX IF NOT EXISTS trigger_job_events_kind ON job_events(kind)");
   }
 
@@ -197,16 +211,19 @@ export class TriggerEngine {
     const last = db.query<{ seq: number }>("SELECT seq FROM cursors WHERE name = ?").get(name)?.seq ?? 0;
     const latest = db.query<{ seq: number | null }>(`SELECT MAX(${safeColumn}) AS seq FROM ${safeTable} WHERE kind = 'bean.sealed'`).get()?.seq;
     if (latest === null || latest === undefined || latest <= last) return;
-    let nextSeq = Number(db.query<{ seq: number | null }>("SELECT MAX(seq) AS seq FROM trigger_pending").get()?.seq ?? 0) + 1;
     const pending = db.query("SELECT 1 FROM trigger_pending WHERE bean_id = ?");
     const insert = db.query("INSERT INTO trigger_pending (seq, bean_id) VALUES (?, ?)");
+    const allocate = () => {
+      db.query("UPDATE legacy_sequences SET value = value + 1 WHERE name = 'trigger_pending'").run();
+      return db.query<{ value: number }>("SELECT value FROM legacy_sequences WHERE name = 'trigger_pending'").get()!.value;
+    };
     const rows = db.query<{ data: string }>(
       `SELECT data FROM ${safeTable} WHERE kind = 'bean.sealed' AND ${safeColumn} > ? ORDER BY ${safeColumn}`,
     ).all(last);
     for (const { data } of rows) {
       let bean: unknown;
       try { bean = (JSON.parse(data) as { bean?: unknown }).bean; } catch { bean = undefined; }
-      if (typeof bean === "string" && !pending.get(bean)) insert.run(nextSeq++, bean);
+      if (typeof bean === "string" && !pending.get(bean)) insert.run(allocate(), bean);
     }
     if (db.query("SELECT 1 FROM cursors WHERE name = ?").get(name)) {
       db.query("UPDATE cursors SET seq = ? WHERE name = ?").run(latest, name);
@@ -219,11 +236,14 @@ export class TriggerEngine {
     const { db } = this.context;
     const previous = db.query<{ epoch: string }>("SELECT epoch FROM trigger_epoch WHERE id = 1").get();
     if (previous?.epoch === this.snapshot.epoch) return;
-    let nextSeq = Number(db.query<{ seq: number | null }>("SELECT MAX(seq) AS seq FROM trigger_pending").get()?.seq ?? 0) + 1;
     const pending = db.query("SELECT 1 FROM trigger_pending WHERE bean_id = ?");
     const insert = db.query("INSERT INTO trigger_pending (seq, bean_id) VALUES (?, ?)");
+    const allocate = () => {
+      db.query("UPDATE legacy_sequences SET value = value + 1 WHERE name = 'trigger_pending'").run();
+      return db.query<{ value: number }>("SELECT value FROM legacy_sequences WHERE name = 'trigger_pending'").get()!.value;
+    };
     for (const { id } of db.query<{ id: string }>("SELECT id FROM beans WHERE sealed = 1 AND expired_at IS NULL ORDER BY created_at, id").all()) {
-      if (!pending.get(id)) insert.run(nextSeq++, id);
+      if (!pending.get(id)) insert.run(allocate(), id);
     }
     if (db.query("SELECT 1 FROM trigger_epoch WHERE id = 1").get()) {
       db.query("UPDATE trigger_epoch SET epoch = ? WHERE id = 1").run(this.snapshot.epoch);
@@ -233,7 +253,12 @@ export class TriggerEngine {
   }
 
   private hasJobEvents(): boolean {
-    return Boolean(this.context.db.query("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'job_events'").get());
+    try {
+      this.context.db.query("SELECT 1 FROM job_events LIMIT 1").get();
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   private start(line: string, options: Parameters<LineStarter["start"]>[1], kind: "run.trigger" | "scheduler.cron"): Run | undefined {

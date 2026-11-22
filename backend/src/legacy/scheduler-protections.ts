@@ -2,6 +2,7 @@ import type { Context } from "./context";
 import { FactoryError } from "./errors";
 import { parseDuration, utcIso } from "./foundation";
 import type { Snapshot } from "./snapshot";
+import { tableColumns } from "./schema";
 
 export const resources = [["cpu", "cpu"], ["memoryMb", "memory_mb"], ["gpu", "gpu"]] as const;
 export type Resources = Record<typeof resources[number][0], number>;
@@ -156,8 +157,8 @@ export class AdmissionProtections {
         WHERE state IN ('SEALED', 'DEAD', 'REJECTED');
     `);
     db.transaction(() => {
-      const columns = db.query<{ name: string }>("PRAGMA table_info(breaker_state)").all();
-      if (!columns.some(({ name }) => name === "sample_after")) {
+      const columns = tableColumns(db, "breaker_state");
+      if (!columns.has("sample_after")) {
         db.exec("ALTER TABLE breaker_state ADD COLUMN sample_after INTEGER NOT NULL DEFAULT 0");
       }
     }).immediate();
@@ -248,7 +249,7 @@ export class AdmissionProtections {
         if (probes.some(({ state: outcome }) => outcome === "DEAD" || outcome === "REJECTED")) {
           this.transition(rule.subject, "half_open", "open", now, state.sample_after);
         } else if (probes.filter(({ state: outcome }) => outcome === "SEALED").length >= rule.probe_limit) {
-          const seq = db.query<{ seq: number }>("SELECT IFNULL(MAX(rowid), 0) AS seq FROM job_events").get()!.seq;
+          const seq = db.query<{ seq: number }>("SELECT COALESCE(MAX(rowid), 0) AS seq FROM job_events").get()!.seq;
           this.transition(rule.subject, "half_open", "closed", now, seq);
         }
         continue;
@@ -289,7 +290,7 @@ export class AdmissionProtections {
     const { db } = this.context;
     const cursor = db.query<{ threshold: number; seq: number }>("SELECT threshold, seq FROM scheduler_toxic_cursor WHERE id = 1").get();
     const previous = cursor?.threshold === threshold ? cursor.seq : 0;
-    const last = db.query<{ seq: number }>("SELECT IFNULL(MAX(rowid), 0) AS seq FROM job_events").get()!.seq;
+    const last = db.query<{ seq: number }>("SELECT COALESCE(MAX(rowid), 0) AS seq FROM job_events").get()!.seq;
     if (last === previous) return;
     // A REJECTED Job can retry during the same invocation. Revisit its outcome after release.
     const lockedRows = db.query<{ seq: number; data: string }>(`
