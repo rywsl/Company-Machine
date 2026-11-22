@@ -1287,7 +1287,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const body = await readJson(request);
       const eventTypes = Array.isArray(body.event_types) ? body.event_types.filter((item: unknown): item is string => typeof item === "string") : [];
       try {
-        const subscription = deliveries.create({ businessSystemId: systemId, projectId: typeof body.project_id === "string" ? body.project_id : undefined, targetUrl: String(body.target_url ?? ""), eventTypes, secretRef: String(body.secret_ref ?? ""), authKind: body.auth_kind === "bearer" ? "bearer" : "hmac-sha256", enabled: body.enabled !== false, maxAttempts: Number(body.max_attempts), backoffSeconds: Number(body.backoff_seconds), timeoutSeconds: Number(body.timeout_seconds) });
+        const numeric = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? value : undefined;
+        const subscription = deliveries.create({ businessSystemId: systemId, projectId: typeof body.project_id === "string" ? body.project_id : undefined, targetUrl: String(body.target_url ?? ""), eventTypes, secretRef: String(body.secret_ref ?? ""), authKind: body.auth_kind === "bearer" ? "bearer" : "hmac-sha256", enabled: body.enabled !== false, maxAttempts: numeric(body.max_attempts), backoffSeconds: numeric(body.backoff_seconds), timeoutSeconds: numeric(body.timeout_seconds) });
         events.publish("delivery-webhook.created", { id: subscription.id, businessSystemId: systemId, projectId: subscription.projectId, eventTypes: subscription.eventTypes });
         return response(subscription, 201);
       } catch (error) { return response({ code: "DELIVERY_WEBHOOK_INVALID", message: error instanceof Error ? error.message : "invalid delivery webhook" }, 400); }
