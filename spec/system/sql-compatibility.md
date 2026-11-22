@@ -26,6 +26,8 @@ SQL policy 运行在 `bun run verify:bun` 中。所有 HTTP、Webhook、Foreman 
 
 AsyncIngressService 只能调用 AsyncBusinessStore 的 ingress Repository 方法。路由、请求、重放 nonce、物料引用和 BusinessRun 幂等记录由 Repository 通过参数绑定写入，Ingress 处理器不持有异步数据库连接。
 
+Legacy `JobCache` 的 JSON 输入输出校验在 Repository 适配器中完成，缓存查询不再依赖 `json_each`，序号不再依赖 `AUTOINCREMENT`。缓存失效、绑定和事件仍通过固定 SQL 与参数执行。
+
 `--all` 按 SQLite、PostgreSQL、MySQL 顺序执行并分别关闭连接池，避免兼容性结果依赖跨 provider 的连接池并发。CLI 入口使用显式事件循环保持并在报告写出后退出，确保 Bun.SQL MySQL 连接池在 Windows 和 Linux 上都能完成异步查询。MySQL 的 `trigger` 保留字只由 Provider 在忽略字符串、注释和已有引用后转义，业务 Repository 继续使用统一字段名。MySQL schema 的索引和默认值转换只存在于异步迁移边界，重复初始化视为成功。
 
 ## 6. 错误

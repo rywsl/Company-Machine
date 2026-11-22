@@ -21,6 +21,12 @@ function expectCode(run: () => unknown, code: string): void {
 }
 
 describe("Bun job cache", () => {
+  test("keeps cache lookup free of SQLite JSON expansion and implicit autoincrement", async () => {
+    const source = await Bun.file(join(import.meta.dir, "..", "src", "legacy", "cache.ts")).text();
+    expect(source).not.toContain("json_each");
+    expect(source).not.toContain("AUTOINCREMENT");
+  });
+
   test("uses result-affecting inputs without depending on epoch or descriptive metadata", async () => {
     const db = new Database(":memory:");
     const context = { db, ids: new CounterIds(), clock: new FakeClock() };

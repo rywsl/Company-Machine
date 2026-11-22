@@ -64,7 +64,7 @@ export interface CacheEntry {
 }
 
 const LOOKUP = `
-  SELECT cache.job_id
+  SELECT cache.job_id, cache.seq
   FROM job_keys AS cache
   JOIN jobs AS job ON job.id = cache.job_id
   WHERE cache.job_key = ? AND job.state = 'SEALED'
@@ -80,25 +80,7 @@ const LOOKUP = `
       SELECT 1 FROM cache_invalidations AS invalidation
       WHERE scope = 'station' AND value = job.station AND max_seq >= cache.seq
     )
-    AND NOT EXISTS (
-      SELECT 1
-      FROM json_each(job.inputs) AS port, json_each(port.value) AS bean
-      JOIN cache_invalidations AS invalidation
-        ON scope = 'bean' AND invalidation.value = bean.value AND max_seq >= cache.seq
-    )
-    AND NOT EXISTS (
-      SELECT 1
-      FROM json_each(job.outputs) AS port, json_each(port.value) AS output
-      LEFT JOIN beans AS bean ON bean.id = output.value
-      WHERE bean.id IS NULL OR bean.sealed = 0 OR bean.expired_at IS NOT NULL
-        OR EXISTS (
-          SELECT 1 FROM cache_invalidations AS invalidation
-          WHERE scope = 'bean' AND value = output.value AND max_seq >= cache.seq
-        )
-        /* quarantine */
-    )
   ORDER BY cache.seq
-  LIMIT 1
 `;
 
 export class JobCache {
@@ -109,7 +91,7 @@ export class JobCache {
     this.jobs = jobs ?? new JobStore(db, context.clock, context.ids);
     db.exec(`
       CREATE TABLE IF NOT EXISTS job_keys (
-        seq INTEGER PRIMARY KEY AUTOINCREMENT, job_id TEXT NOT NULL UNIQUE, job_key TEXT NOT NULL,
+        seq INTEGER PRIMARY KEY, job_id TEXT NOT NULL UNIQUE, job_key TEXT NOT NULL,
         variant TEXT NOT NULL DEFAULT '', material TEXT NOT NULL, created_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS job_keys_key ON job_keys(job_key);
@@ -119,10 +101,40 @@ export class JobCache {
       );
       CREATE INDEX IF NOT EXISTS cache_invalidation_scope ON cache_invalidations(scope, value, max_seq);
       CREATE TABLE IF NOT EXISTS events (
-        seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, at TEXT NOT NULL,
+        seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, at TEXT NOT NULL,
         kind TEXT NOT NULL, job_id TEXT, data TEXT NOT NULL, run_id TEXT
       );
+      CREATE TABLE IF NOT EXISTS cache_sequences (
+        name TEXT PRIMARY KEY, value INTEGER NOT NULL
+      );
     `);
+    db.query("INSERT OR IGNORE INTO cache_sequences(name,value) VALUES ('job_keys',0),('events',0)").run();
+  }
+
+  private nextSequence(name: "job_keys" | "events"): number {
+    const { db } = this.context;
+    db.query("UPDATE cache_sequences SET value=value+1 WHERE name=?").run(name);
+    const row = db.query<{ value: number }>("SELECT value FROM cache_sequences WHERE name=?").get(name);
+    if (!row) throw new FactoryError("CACHE_SCHEMA_INVALID", "缓存序列表未初始化", { name });
+    return Number(row.value);
+  }
+
+  private beansUsable(job: Job, cacheSeq: number): boolean {
+    const { db } = this.context;
+    const ids = Object.values(job.inputs).flat().concat(Object.values(job.outputs).flat());
+    for (const beanId of ids) {
+      if (db.query("SELECT 1 FROM cache_invalidations WHERE scope='bean' AND value=? AND max_seq>=?").get(beanId, cacheSeq)) return false;
+    }
+    for (const beanId of Object.values(job.outputs).flat()) {
+      const bean = db.query<{ id: string; sealed: number; expired_at: string | null }>("SELECT id,sealed,expired_at FROM beans WHERE id=?").get(beanId);
+      if (!bean || !bean.sealed || bean.expired_at !== null) return false;
+      try {
+        if (db.query("SELECT 1 FROM quarantines WHERE bean_id=?").get(beanId)) return false;
+      } catch {
+        // Quarantines are an optional legacy table.
+      }
+    }
+    return true;
   }
 
   material(snapshot: Snapshot, stationRef: string, inputs: JobInputs, params: JsonObject, options: { variant?: string } = {}): KeyMaterial {
@@ -164,20 +176,21 @@ export class JobCache {
       if (db.query("SELECT 1 FROM job_keys WHERE job_id = ?").get(jobId)) {
         throw new FactoryError("CACHE_BIND_CONFLICT", "Job 已绑定缓存键", { jobId });
       }
-      db.query("INSERT INTO job_keys (job_id, job_key, variant, material, created_at) VALUES (?, ?, ?, ?, ?)")
-        .run(jobId, material.key(), material.variant, canonicalJson(material.toJSON()), utcIso(this.context.clock.now()));
+      const seq = this.nextSequence("job_keys");
+      db.query("INSERT INTO job_keys (seq,job_id,job_key,variant,material,created_at) VALUES (?, ?, ?, ?, ?, ?)")
+        .run(seq, jobId, material.key(), material.variant, canonicalJson(material.toJSON()), utcIso(this.context.clock.now()));
     }).immediate();
   }
 
   lookup(key: string): Job | null {
     const { db } = this.context;
     return db.transaction(() => {
-      const quarantine = db.query("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'quarantines'").get();
-      const sql = quarantine ? LOOKUP.replace(
-        "/* quarantine */", "OR EXISTS (SELECT 1 FROM quarantines WHERE bean_id = output.value)",
-      ) : LOOKUP;
-      const row = db.query<{ job_id: string }>(sql).get(key);
-      return row ? this.jobs.get(row.job_id) : null;
+      const candidates = db.query<{ job_id: string; seq: number }>(LOOKUP).all(key);
+      for (const candidate of candidates) {
+        const job = this.jobs.get(candidate.job_id);
+        if (this.beansUsable(job, Number(candidate.seq))) return job;
+      }
+      return null;
     })();
   }
 
@@ -196,8 +209,8 @@ export class JobCache {
         INSERT INTO cache_invalidations (id, scope, value, max_seq, reason, by, at)
         VALUES (?, ?, ?, (SELECT COALESCE(MAX(seq), 0) FROM job_keys), ?, ?, ?)
       `).run(id, scope, value, options.reason, options.by, at);
-      db.query("INSERT INTO events (id, at, kind, data) VALUES (?, ?, 'cache.invalidated', ?)")
-        .run(ids.new("ev"), at, canonicalJson(record));
+      db.query("INSERT INTO events (seq,id,at,kind,data) VALUES (?, ?, ?, 'cache.invalidated', ?)")
+        .run(this.nextSequence("events"), ids.new("ev"), at, canonicalJson(record));
       return id;
     }).immediate();
   }
