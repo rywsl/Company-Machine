@@ -59,8 +59,7 @@ export class MachineExecutor {
     if (!unit) return;
     for (const run of this.options.store.listBusinessRuns(unit.businessSystemId)) {
       for (const unitRun of this.options.store.listUnitRuns(run.id).filter((item) => item.unitId === unitId && item.status === "running")) {
-        const owner = this.options.store.db.query<{ token: string }>("SELECT token FROM unit_run_owners WHERE unit_run_id=?").get(unitRun.id);
-        const failed = this.options.store.completeUnitRun(unitRun.id, "failed", [], "runtime-restart", owner?.token);
+        const failed = this.options.store.completeUnitRun(unitRun.id, "failed", [], "runtime-restart", this.options.store.getUnitRunOwnerToken(unitRun.id));
         if (failed) this.options.events.publish("machine.run.failed", { runId: run.id, unitRunId: unitRun.id, machineId: unitId, error: "runtime-restart" });
         await this.active.get(unitRun.id);
       }

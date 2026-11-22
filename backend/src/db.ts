@@ -405,6 +405,10 @@ export class SqliteStore {
     this.db.query(insertIgnore(dialect, "intake_uploads", ["digest", "size"], ["digest"], ["?", "?"])).run(digest, size);
   }
 
+  getUnitRunOwnerToken(unitRunId: string): string | undefined {
+    return this.db.query<{ token: string }>("SELECT token FROM unit_run_owners WHERE unit_run_id=?").get(unitRunId)?.token;
+  }
+
   ensureDeliverySchema(): void {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS delivery_webhooks (
