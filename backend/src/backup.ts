@@ -9,6 +9,7 @@ import { FactoryError } from "./legacy/errors";
 import { canonicalJson, SystemClock, utcIso, type Clock } from "./legacy/foundation";
 import { readGovernedRegistry } from "./legacy/registry-config";
 import { ManagedDatabase } from "./sqlite";
+import { assertAllowedTable } from "./sql";
 
 const format = "mao-backup/bun/1";
 const manifestName = "manifest.json";
@@ -510,9 +511,10 @@ function clearHostState(stage: string, name: string): boolean {
   try {
     db.exec("PRAGMA trusted_schema=OFF");
     const known = tables(db);
+    const hostStateTables = ["job_execution_locks", "schedule_claims", "changeset_stage_locks", "leases"] as const;
     db.transaction(() => {
-      for (const table of ["job_execution_locks", "schedule_claims", "changeset_stage_locks", "leases"]) {
-        if (known.has(table)) db.exec(`DELETE FROM ${table}`);
+      for (const table of hostStateTables) {
+        if (known.has(table)) db.exec(`DELETE FROM ${assertAllowedTable(table, hostStateTables)}`);
       }
       if (known.has("secret_requests")) db.exec("UPDATE secret_requests SET status='requested' WHERE status='available'");
     }).immediate();

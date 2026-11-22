@@ -9,7 +9,7 @@
 
 ### Bun 本地检查点
 
-`backend/src/backup.ts` 的 `mao-backup/bun/1` 将运行中的 SQLite 数据库与工厂 CAS 一起保存。共享库打包为 `factory.db`。配置了独立业务库时，检查点同时保存 `business.db`，恢复报告给出两个路径。每个 SQLite 文件以 `VACUUM INTO` 取得独立快照，含 WAL 中已提交的事务。独立数据库各有自己的快照时间，需要跨库同一时间点时应先暂停写入。
+`backend/src/backup.ts` 的 `mao-backup/bun/1` 是本地 SQLite BackupRepository 适配器。它将运行中的 SQLite 数据库与工厂 CAS 一起保存。共享库打包为 `factory.db`。配置了独立业务库时，检查点同时保存 `business.db`，恢复报告给出两个路径。每个 SQLite 文件以 `VACUUM INTO` 取得独立快照，含 WAL 中已提交的事务。独立数据库各有自己的快照时间，需要跨库同一时间点时应先暂停写入。动态清理表只能来自固定 host-state allowlist，并通过 `assertAllowedTable` 校验。
 
 备份保留业务系统、项目、单元、运行、会话消息和工厂仓库的持久记录及 ID。`manifest.json` 列出文件相对路径、大小和 SHA-256、数据库角色、密钥申请名称以及是否包含日志。仓库保留现有 CAS 文件和过期 Bean 记录。校验要求所有未过期 Bean 的 payload 和项目仍引用的已登记上传文件存在且符合摘要，包含使用独立业务数据库的项目。可选的运行日志保留原相对位置。归档的 Python `mao-backup/1` 和冻结 epoch 由下文的历史协议定义。
 
