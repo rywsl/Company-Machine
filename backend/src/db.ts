@@ -291,9 +291,9 @@ export class SqliteStore {
       CREATE INDEX IF NOT EXISTS ingress_requests_system ON ingress_requests(business_system_id, received_at, id);
       CREATE INDEX IF NOT EXISTS ingress_requests_status ON ingress_requests(status, updated_at);
       CREATE INDEX IF NOT EXISTS business_talk_messages_created ON business_talk_messages(created_at, id);
-      CREATE INDEX IF NOT EXISTS business_talk_foreman_reply ON business_talk_messages (
-        role, CASE WHEN json_valid(metadata) THEN json_extract(metadata,'$.inbox_id') END
-      );
+      -- Keep this index portable.  The inbox id is stored in metadata and is
+      -- decoded by the repository when filtering replies.
+      CREATE INDEX IF NOT EXISTS business_talk_foreman_reply ON business_talk_messages (role, created_at, id);
       CREATE INDEX IF NOT EXISTS projects_system_created ON projects(business_system_id, created_at, id);
       CREATE INDEX IF NOT EXISTS project_sources_project_created ON project_sources(project_id, created_at, id);
       CREATE INDEX IF NOT EXISTS secret_requests_project_created ON secret_requests(project_id, created_at, id);
@@ -358,17 +358,17 @@ export class SqliteStore {
     this.addColumnIfMissing("foreman_outbox", "queue_seq", "INTEGER");
     this.backfillForemanQueueSequence();
     this.db.query("UPDATE foreman_outbox SET queued_at=created_at WHERE queued_at IS NULL").run();
-    this.db.exec(`
-      UPDATE business_talk_messages
-      SET metadata=json_set(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
-        '$.historical_orphan', 1,
-        '$.historical_reason', 'missing_foreman_outbox')
-      WHERE role IN ('user','human')
-        AND json_valid(metadata)
-        AND json_extract(metadata, '$.source')='project-intake'
-        AND NOT EXISTS (SELECT 1 FROM foreman_outbox WHERE foreman_outbox.message_id=business_talk_messages.id)
-        AND (json_extract(metadata, '$.historical_orphan') IS NULL OR json_extract(metadata, '$.historical_orphan') != 1)
-    `);
+    const orphanCandidates = this.db.query<{ id: string; metadata: string }>(
+      "SELECT id,metadata FROM business_talk_messages WHERE role IN ('user','human')",
+    ).all();
+    for (const candidate of orphanCandidates) {
+      const metadata = parseJson(candidate.metadata);
+      if (metadata.source !== "project-intake" || metadata.historical_orphan === 1) continue;
+      const linked = this.db.query<{ id: string }>("SELECT id FROM foreman_outbox WHERE message_id=? LIMIT 1").get(candidate.id);
+      if (linked) continue;
+      this.db.query("UPDATE business_talk_messages SET metadata=? WHERE id=?")
+        .run(json({ ...metadata, historical_orphan: 1, historical_reason: "missing_foreman_outbox" }), candidate.id);
+    }
   }
 
   private addColumnIfMissing(table: string, column: string, definition: string): void {
@@ -612,33 +612,27 @@ export class SqliteStore {
     if (timeout !== undefined && !validSessionTimeout(timeout)) throw new RangeError("invalid Harness session timeout");
     const updatedAt = this.timestamp();
     const value = { ...input, id: input.id ?? `${input.role}:${input.runtime}`, updatedAt };
-    const row = this.db.query<{ session_timeout_s: number }>(`INSERT INTO harness_profiles (
-      id,runtime,role,base_url,model,mode,execution_mode,image,network,secret_ref,verification,updated_at,session_timeout_s,
-        thinking_effort,context_tokens,session_budget_usd,daily_budget_usd,max_turns,max_attempts,backoff_s
-      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
-        runtime=excluded.runtime, role=excluded.role, base_url=excluded.base_url, model=excluded.model,
-        mode=excluded.mode, execution_mode=excluded.execution_mode, image=excluded.image, network=excluded.network, secret_ref=excluded.secret_ref,
-        verification=excluded.verification, updated_at=excluded.updated_at,
-        session_timeout_s=COALESCE(?, harness_profiles.session_timeout_s),
-        thinking_effort=COALESCE(?, harness_profiles.thinking_effort),
-        context_tokens=COALESCE(?, harness_profiles.context_tokens),
-        session_budget_usd=COALESCE(?, harness_profiles.session_budget_usd),
-        daily_budget_usd=COALESCE(?, harness_profiles.daily_budget_usd),
-        max_turns=COALESCE(?, harness_profiles.max_turns),
-        max_attempts=COALESCE(?, harness_profiles.max_attempts),
-        backoff_s=COALESCE(?, harness_profiles.backoff_s)
-      RETURNING session_timeout_s`)
-      .get(value.id, value.runtime, value.role, value.baseUrl, value.model, value.mode, value.executionMode ?? "native_host", value.image ?? null, value.network ?? null,
-        value.secretRef ?? null, json(value.verification ?? {}), updatedAt, timeout ?? defaultSessionTimeoutSeconds,
-        value.thinkingEffort ?? (value.role === "foreman" ? "max" : "medium"), value.contextTokens ?? defaultContextTokens(value.role),
-        value.sessionBudgetUsd ?? 1, value.dailyBudgetUsd ?? 10, value.maxTurns ?? 20, value.maxAttempts ?? 2,
-        value.backoffSeconds ?? 60, timeout ?? null, value.thinkingEffort ?? null, value.contextTokens ?? null,
-        value.sessionBudgetUsd ?? null, value.dailyBudgetUsd ?? null, value.maxTurns ?? null, value.maxAttempts ?? null,
-        value.backoffSeconds ?? null)!;
-    return { ...value, sessionTimeoutSeconds: row.session_timeout_s,
-      thinkingEffort: value.thinkingEffort ?? (value.role === "foreman" ? "max" : "medium"), contextTokens: value.contextTokens ?? defaultContextTokens(value.role),
-      sessionBudgetUsd: value.sessionBudgetUsd ?? 1, dailyBudgetUsd: value.dailyBudgetUsd ?? 10,
-      maxTurns: value.maxTurns ?? 20, maxAttempts: value.maxAttempts ?? 2, backoffSeconds: value.backoffSeconds ?? 60 };
+    const existing = this.db.query<any>("SELECT * FROM harness_profiles WHERE id=?").get(value.id);
+    const effective = {
+      sessionTimeoutSeconds: timeout ?? existing?.session_timeout_s ?? defaultSessionTimeoutSeconds,
+      thinkingEffort: value.thinkingEffort ?? existing?.thinking_effort ?? (value.role === "foreman" ? "max" : "medium"),
+      contextTokens: value.contextTokens ?? existing?.context_tokens ?? defaultContextTokens(value.role),
+      sessionBudgetUsd: value.sessionBudgetUsd ?? existing?.session_budget_usd ?? 1,
+      dailyBudgetUsd: value.dailyBudgetUsd ?? existing?.daily_budget_usd ?? 10,
+      maxTurns: value.maxTurns ?? existing?.max_turns ?? 20,
+      maxAttempts: value.maxAttempts ?? existing?.max_attempts ?? 2,
+      backoffSeconds: value.backoffSeconds ?? existing?.backoff_s ?? 60,
+    };
+    const params = [value.runtime, value.role, value.baseUrl, value.model, value.mode, value.executionMode ?? "native_host", value.image ?? null,
+      value.network ?? null, value.secretRef ?? null, json(value.verification ?? {}), updatedAt, effective.sessionTimeoutSeconds,
+      effective.thinkingEffort, effective.contextTokens, effective.sessionBudgetUsd, effective.dailyBudgetUsd, effective.maxTurns,
+      effective.maxAttempts, effective.backoffSeconds, value.id];
+    if (existing) {
+      this.db.query(`UPDATE harness_profiles SET runtime=?,role=?,base_url=?,model=?,mode=?,execution_mode=?,image=?,network=?,secret_ref=?,verification=?,updated_at=?,session_timeout_s=?,thinking_effort=?,context_tokens=?,session_budget_usd=?,daily_budget_usd=?,max_turns=?,max_attempts=?,backoff_s=? WHERE id=?`).run(...params);
+    } else {
+      this.db.query(`INSERT INTO harness_profiles (runtime,role,base_url,model,mode,execution_mode,image,network,secret_ref,verification,updated_at,session_timeout_s,thinking_effort,context_tokens,session_budget_usd,daily_budget_usd,max_turns,max_attempts,backoff_s,id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(...params);
+    }
+    return { ...value, ...effective };
   }
 
   markHarnessVerification(id: string, state: string, reason?: string): HarnessProfile | undefined {
@@ -712,10 +706,10 @@ export class SqliteStore {
   }
 
   updateOperatorBinding(businessSystemId: string, id: string, binding: OperatorBinding): BusinessUnit | undefined {
-    const row = this.db.query(`
-      UPDATE business_units SET harness_runtime = ?, model = ?, updated_at = ?
-      WHERE id = ? AND business_system_id = ? AND kind = 'operator' RETURNING *
-    `).get(binding.harnessRuntime, binding.model ?? null, this.timestamp(), id, businessSystemId);
+    const timestamp = this.timestamp();
+    this.db.query("UPDATE business_units SET harness_runtime=?, model=?, updated_at=? WHERE id=? AND business_system_id=? AND kind='operator'")
+      .run(binding.harnessRuntime, binding.model ?? null, timestamp, id, businessSystemId);
+    const row = this.db.query("SELECT * FROM business_units WHERE id=? AND business_system_id=? AND kind='operator'").get(id, businessSystemId);
     return row ? this.businessUnitFromRow(row) : undefined;
   }
 
@@ -1085,12 +1079,13 @@ export class SqliteStore {
       const ownerToken = `machine:${unitRunId}:${attempt}`;
       const currentOwner = this.db.query<{ token: string }>("SELECT token FROM unit_run_owners WHERE unit_run_id=?").get(unitRunId);
       if (currentOwner && currentOwner.token !== ownerToken) return undefined;
-      this.db.query(`
-        INSERT INTO machine_attempts (unit_run_id,attempt,session_id,owner_token,status,error,started_at,finished_at)
-        VALUES (?,?,?,?,'running',NULL,?,NULL)
-        ON CONFLICT(unit_run_id) DO UPDATE SET attempt=excluded.attempt, session_id=excluded.session_id,
-          owner_token=excluded.owner_token, status='running', error=NULL, started_at=excluded.started_at, finished_at=NULL
-      `).run(unitRunId, attempt, sessionId, ownerToken, timestamp);
+      if (existing) {
+        this.db.query("UPDATE machine_attempts SET attempt=?,session_id=?,owner_token=?,status='running',error=NULL,started_at=?,finished_at=NULL WHERE unit_run_id=?")
+          .run(attempt, sessionId, ownerToken, timestamp, unitRunId);
+      } else {
+        this.db.query("INSERT INTO machine_attempts (unit_run_id,attempt,session_id,owner_token,status,error,started_at,finished_at) VALUES (?,?,?,?,'running',NULL,?,NULL)")
+          .run(unitRunId, attempt, sessionId, ownerToken, timestamp);
+      }
       this.db.query(this.ignoreInsert("INSERT OR IGNORE INTO unit_run_owners (unit_run_id, token, scope, pid) VALUES (?,?,?,?)"))
         .run(unitRunId, ownerToken, "machine", typeof process.pid === "number" ? process.pid : 0);
       return this.machineAttemptFromRow({ unit_run_id: unitRunId, attempt, session_id: sessionId, owner_token: ownerToken, status: "running", error: null, started_at: timestamp, finished_at: null });
@@ -1098,10 +1093,12 @@ export class SqliteStore {
   }
 
   finishMachineAttempt(unitRunId: string, attempt: number, status: "completed" | "failed", error?: string): MachineAttempt | undefined {
-    const row = this.db.query(`
-      UPDATE machine_attempts SET status=?, error=?, finished_at=?
-      WHERE unit_run_id=? AND attempt=? AND status='running' RETURNING *
-    `).get(status, error ?? null, this.timestamp(), unitRunId, attempt) as any;
+    const finishedAt = this.timestamp();
+    const current = this.db.query("SELECT * FROM machine_attempts WHERE unit_run_id=? AND attempt=? AND status='running'").get(unitRunId, attempt) as any;
+    if (!current) return undefined;
+    this.db.query("UPDATE machine_attempts SET status=?,error=?,finished_at=? WHERE unit_run_id=? AND attempt=? AND status='running'")
+      .run(status, error ?? null, finishedAt, unitRunId, attempt);
+    const row = this.db.query("SELECT * FROM machine_attempts WHERE unit_run_id=? AND attempt=?").get(unitRunId, attempt) as any;
     return row ? this.machineAttemptFromRow(row) : undefined;
   }
 
@@ -1243,8 +1240,10 @@ export class SqliteStore {
   claimUnitRun(runId: string, unitId: string, sessionId: string, owner?: UnitRunOwner): UnitRun | undefined {
     const timestamp = this.timestamp();
     return this.db.transaction(() => {
-      const row = this.db.query("UPDATE unit_runs SET status='running', session_id=?, updated_at=? WHERE run_id=? AND unit_id=? AND status='queued' RETURNING *")
-        .get(sessionId, timestamp, runId, unitId);
+      const current = this.db.query("SELECT id FROM unit_runs WHERE run_id=? AND unit_id=? AND status='queued'").get(runId, unitId) as { id: string } | null;
+      if (!current) return undefined;
+      this.db.query("UPDATE unit_runs SET status='running',session_id=?,updated_at=? WHERE id=? AND status='queued'").run(sessionId, timestamp, current.id);
+      const row = this.db.query("SELECT * FROM unit_runs WHERE id=?").get(current.id) as any;
       if (!row) return undefined;
       if (owner) {
         this.db.query("INSERT INTO unit_run_owners (unit_run_id, token, scope, pid) VALUES (?,?,?,?)")
@@ -1286,10 +1285,10 @@ export class SqliteStore {
   requeueUnitRun(id: string): UnitRun | undefined {
     return this.db.transaction(() => {
       const timestamp = this.timestamp();
-      const row = this.db.query(`
-        UPDATE unit_runs SET status='queued', session_id=NULL, error=NULL, updated_at=?
-        WHERE id=? AND status='running' RETURNING *
-      `).get(timestamp, id) as any;
+      const current = this.db.query("SELECT id FROM unit_runs WHERE id=? AND status='running'").get(id) as { id: string } | null;
+      if (!current) return undefined;
+      this.db.query("UPDATE unit_runs SET status='queued',session_id=NULL,error=NULL,updated_at=? WHERE id=? AND status='running'").run(timestamp, id);
+      const row = this.db.query("SELECT * FROM unit_runs WHERE id=?").get(id) as any;
       if (!row) return undefined;
       this.db.query("DELETE FROM unit_run_owners WHERE unit_run_id=?").run(id);
       const unit = this.unitRunFromRow(row);
@@ -1308,29 +1307,41 @@ export class SqliteStore {
 
   private writeUnitRunOutcome(id: string, status: UnitRun["status"], outputs: string[] | undefined, error?: string, token?: string): UnitRun | undefined {
     const timestamp = this.timestamp();
-    const row = this.db.query(`
-      UPDATE unit_runs SET status=?, outputs=coalesce(?, outputs), error=?, updated_at=? WHERE id=? AND (
+    const current = this.db.query(`
+      SELECT * FROM unit_runs WHERE id=? AND (
         (? IS NULL AND status IN ('queued','running') AND NOT EXISTS (SELECT 1 FROM unit_run_owners WHERE unit_run_id=unit_runs.id))
         OR (status='running' AND EXISTS (SELECT 1 FROM unit_run_owners WHERE unit_run_id=unit_runs.id AND token=?))
-      ) RETURNING *
-    `).get(status, outputs === undefined ? null : json(outputs), error ?? null, timestamp, id, token ?? null, token ?? null);
-    if (!row) return undefined;
+      )
+    `).get(id, token ?? null, token ?? null) as any;
+    if (!current) return undefined;
+    this.db.query("UPDATE unit_runs SET status=?,outputs=coalesce(?,outputs),error=?,updated_at=? WHERE id=?")
+      .run(status, outputs === undefined ? null : json(outputs), error ?? null, timestamp, id);
+    const row = this.db.query("SELECT * FROM unit_runs WHERE id=?").get(id) as any;
     this.db.query("DELETE FROM unit_run_owners WHERE unit_run_id=?").run(id);
     const unit = this.unitRunFromRow(row);
     if (status === "completed" && this.getBusinessUnit(unit.unitId)?.kind === "operator") {
-      const sourceMachines = this.db.query<{ id: string }>(`
-        UPDATE unit_runs SET status='completed', session_id=NULL, error=NULL, updated_at=?
-        WHERE run_id=? AND status='running' AND session_id LIKE 'machine:%' AND id<>? RETURNING id
-      `).all(timestamp, unit.runId, id);
-      if (sourceMachines.length) this.db.query(`
-        UPDATE business_units SET status='ready', updated_at=?
-        WHERE id IN (SELECT unit_id FROM unit_runs WHERE id IN (SELECT value FROM json_each(?)))
-      `).run(timestamp, json(sourceMachines.map(({ id }) => id)));
+      const sourceMachines = this.db.query<{ id: string }>(
+        "SELECT id FROM unit_runs WHERE run_id=? AND status='running' AND session_id LIKE 'machine:%' AND id<>?",
+      ).all(unit.runId, id);
+      for (const sourceMachine of sourceMachines) {
+        this.db.query("UPDATE unit_runs SET status='completed',session_id=NULL,error=NULL,updated_at=? WHERE id=? AND status='running'")
+          .run(timestamp, sourceMachine.id);
+      }
+      if (sourceMachines.length) {
+        const placeholders = sourceMachines.map(() => "?").join(",");
+        const machineUnits = this.db.query<{ unit_id: string }>(
+          `SELECT unit_id FROM unit_runs WHERE id IN (${placeholders})`,
+        ).all(...sourceMachines.map(({ id }) => id));
+        for (const { unit_id } of machineUnits) {
+          this.db.query("UPDATE business_units SET status='ready', updated_at=? WHERE id=?")
+            .run(timestamp, unit_id);
+        }
+      }
     }
     this.db.query(`
       UPDATE business_runs SET status = CASE
         WHEN EXISTS (SELECT 1 FROM unit_runs WHERE run_id = ? AND status IN ('failed', 'blocked')) THEN 'failed'
-        WHEN EXISTS (SELECT 1 FROM unit_runs INDEXED BY unit_runs_unfinished WHERE run_id = ? AND status != 'completed') THEN 'running'
+        WHEN EXISTS (SELECT 1 FROM unit_runs WHERE run_id = ? AND status != 'completed') THEN 'running'
         ELSE 'completed'
       END, updated_at = ? WHERE id = ?
     `).run(unit.runId, unit.runId, timestamp, unit.runId);
@@ -1502,26 +1513,30 @@ export class SqliteStore {
 
   artifactFileGrants(businessSystemId: string | null, artifactIds: readonly string[]): ArtifactFileGrant[] {
     if (!artifactIds.length) return [];
+    const placeholders = artifactIds.map(() => "?").join(",");
     return this.db.query<ArtifactFileGrant>(`
       SELECT grant.artifact_id AS artifactId, grant.position, grant.digest, grant.size
       FROM artifact_file_grants AS grant
       JOIN artifacts AS artifact ON artifact.id=grant.artifact_id
       JOIN projects AS project ON project.id=artifact.project_id
-      WHERE grant.artifact_id IN (SELECT value FROM json_each(?))
+      WHERE grant.artifact_id IN (${placeholders})
       ${businessSystemId === null ? "" : "AND project.business_system_id=?"}
       ORDER BY grant.artifact_id, grant.position
-    `).all(json(artifactIds), ...(businessSystemId === null ? [] : [businessSystemId]));
+    `).all(...artifactIds, ...(businessSystemId === null ? [] : [businessSystemId]));
   }
 
   projectArtifactFile(projectId: string, artifactId: string, digest: string): { size: number; path?: string } | undefined {
-    const row = this.db.query<{ size: number; path: unknown }>(`
-      SELECT grant.size, json_extract(artifact.metadata, '$.files[' || grant.position || '].path') AS path
+    const row = this.db.query<{ size: number; position: number; metadata: string }>(`
+      SELECT grant.size, grant.position, artifact.metadata
       FROM artifact_file_grants AS grant
       JOIN artifacts AS artifact ON artifact.id=grant.artifact_id
       WHERE artifact.project_id=? AND grant.artifact_id=? AND grant.digest=?
       ORDER BY grant.position LIMIT 1
     `).get(projectId, artifactId, digest);
-    if (row) return { size: row.size, path: typeof row.path === "string" ? row.path : undefined };
+    if (!row) return undefined;
+    const files = parseJson(row.metadata).files;
+    const file = Array.isArray(files) ? files[row.position] : undefined;
+    return { size: row.size, path: file && typeof (file as { path?: unknown }).path === "string" ? (file as { path: string }).path : undefined };
   }
 
   listAllArtifacts(limit?: number, older?: BusinessAssetCursor): Artifact[] {
@@ -1626,13 +1641,10 @@ export class SqliteStore {
   }
 
   hasBusinessConversion(businessSystemId: string, kind: string, input: string, output: string): boolean {
-    return Boolean(this.db.query(`
-      SELECT 1 FROM business_conversions
-      WHERE business_system_id=? AND kind=?
-        AND json_valid(inputs) AND json_valid(outputs)
-        AND json_extract(inputs, '$[0]')=? AND json_extract(outputs, '$[0]')=?
-      LIMIT 1
-    `).get(businessSystemId, kind, input, output));
+    const rows = this.db.query<{ inputs: string; outputs: string }>(
+      "SELECT inputs,outputs FROM business_conversions WHERE business_system_id=? AND kind=?",
+    ).all(businessSystemId, kind);
+    return rows.some((row) => parseList(row.inputs)[0] === input && parseList(row.outputs)[0] === output);
   }
 
   private artifactFromRow(row: any): Artifact {
@@ -1713,8 +1725,8 @@ export class SqliteStore {
                OR EXISTS (SELECT 1 FROM unit_runs AS prior WHERE prior.run_id=run.id AND prior.status='completed')
              )
          )`;
-    const rows = this.db.query<{ run_id: string }>(`
-      UPDATE unit_runs SET status='queued', session_id=NULL, error=NULL, updated_at=?
+    const rows = this.db.query<{ id: string; run_id: string }>(`
+      SELECT id,run_id FROM unit_runs
       WHERE status='waiting_resources'
         AND ${candidates}
         AND NOT EXISTS (
@@ -1724,8 +1736,9 @@ export class SqliteStore {
             AND request.project_id=(SELECT project_id FROM business_units WHERE id=unit_runs.unit_id AND kind='operator')
           WHERE link.unit_run_id=unit_runs.id AND (request.status IS NULL OR request.status!='available')
         )
-      RETURNING run_id
-    `).all(this.timestamp(), ...(requestId === undefined ? [] : [requestId]));
+    `).all(...(requestId === undefined ? [] : [requestId]));
+    const timestamp = this.timestamp();
+    for (const row of rows) this.db.query("UPDATE unit_runs SET status='queued',session_id=NULL,error=NULL,updated_at=? WHERE id=? AND status='waiting_resources'").run(timestamp, row.id);
     return [...new Set(rows.map(({ run_id }) => run_id))];
   }
 
@@ -1863,12 +1876,15 @@ export class SqliteStore {
         AND prior.status = 'done' AND message.role IN ('user','human','operator')
       ORDER BY prior.queue_seq DESC LIMIT 4
     `).all(inboxId);
-    const reply = this.db.query<{ text: string }>(`
-      SELECT substr(body, 1, 1000) AS text FROM business_talk_messages
-      WHERE role = 'foreman' AND CASE WHEN json_valid(metadata) THEN json_extract(metadata,'$.inbox_id') END = ?
-      ORDER BY created_at DESC, id DESC LIMIT 1
-    `);
-    return previous.reverse().map(({ id, user }) => ({ user, foreman: reply.get(id)?.text }));
+    const replies = this.db.query<{ body: string; metadata: string; created_at: string; id: string }>(
+      "SELECT body,metadata,created_at,id FROM business_talk_messages WHERE role='foreman' ORDER BY created_at DESC,id DESC",
+    ).all();
+    const byInbox = new Map<string, string>();
+    for (const reply of replies) {
+      const metadata = parseJson(reply.metadata);
+      if (typeof metadata.inbox_id === "string" && !byInbox.has(metadata.inbox_id)) byInbox.set(metadata.inbox_id, reply.body.slice(0, 1000));
+    }
+    return previous.reverse().map(({ id, user }) => ({ user, foreman: byInbox.get(id) }));
   }
 
   queueForemanMessage(messageId: string, text: string): ForemanEnvelope {
@@ -1886,7 +1902,9 @@ export class SqliteStore {
     this.db.query(this.ignoreInsert("INSERT OR IGNORE INTO talk_messages (id,role,kind,by_name,body,reply_state,in_reply_to,card_type,ref_kind,ref_id,card,mailbox_id,created_at) VALUES (?,?,?,?,?,'open',NULL,NULL,NULL,NULL,'{}',?,?)"))
       .run(messageId, role, "text", "bun", text, mailboxId, timestamp);
     const messageBody = JSON.stringify({ message: messageId, by: "bun", text });
-    this.db.query("INSERT INTO agents (name,state,updated_at) VALUES ('foreman','active',?) ON CONFLICT(name) DO NOTHING").run(timestamp);
+    const agent = this.db.query<{ name: string }>("SELECT name FROM agents WHERE name='foreman'").get();
+    if (agent) this.db.query("UPDATE agents SET state='active',updated_at=? WHERE name='foreman'").run(timestamp);
+    else this.db.query("INSERT INTO agents (name,state,updated_at) VALUES ('foreman','active',?)").run(timestamp);
     const columnStatement = this.db.query("PRAGMA table_info(agent_messages)") as any;
     const columns = columnStatement.all() as Array<{ name: string }>;
     columnStatement.finalize?.();
@@ -1929,7 +1947,10 @@ export class SqliteStore {
 
   claimForemanMessage(id: string): ForemanEnvelope | undefined {
     const claimedAt = this.timestamp();
-    const row = this.db.query("UPDATE foreman_outbox SET status='claimed', claimed_at=?, started_at=COALESCE(started_at,?), last_event_at=?, business_status='in_progress', business_reason=NULL WHERE id=? AND status='queued' RETURNING *").get(claimedAt, claimedAt, claimedAt, id) as any;
+    const changed = this.db.query("UPDATE foreman_outbox SET status='claimed',claimed_at=?,started_at=COALESCE(started_at,?),last_event_at=?,business_status='in_progress',business_reason=NULL WHERE id=? AND status='queued'")
+      .run(claimedAt, claimedAt, claimedAt, id);
+    if (!changed.changes) return undefined;
+    const row = this.db.query("SELECT * FROM foreman_outbox WHERE id=?").get(id) as any;
     if (!row) return undefined;
     this.db.query("UPDATE operator_foreman_signals SET status='acknowledged',updated_at=? WHERE foreman_inbox_id=? AND status='queued'").run(claimedAt, id);
     return this.foremanEnvelopeFromRow(row);
@@ -1948,7 +1969,9 @@ export class SqliteStore {
   }
 
   saveForemanSession(profileId: string, sessionId: string): void {
-    this.db.query("INSERT INTO business_foreman_sessions (profile_id,session_id) VALUES (?,?) ON CONFLICT (profile_id) DO UPDATE SET session_id=excluded.session_id")
+    const updated = this.db.query("UPDATE business_foreman_sessions SET session_id=? WHERE profile_id=?")
+      .run(sessionId, profileId);
+    if (!updated.changes) this.db.query("INSERT INTO business_foreman_sessions (profile_id,session_id) VALUES (?,?)")
       .run(profileId, sessionId);
   }
 
@@ -1968,8 +1991,9 @@ export class SqliteStore {
       const current = this.db.query<{ started_at: string | null; queued_at: string | null; created_at: string }>("SELECT started_at,queued_at,created_at FROM foreman_outbox WHERE id=? AND status='claimed'").get(id);
       if (!current) return [];
       const elapsedMs = elapsedMilliseconds(current.started_at ?? current.queued_at ?? current.created_at, completedAt);
-      const completed = this.db.query("UPDATE foreman_outbox SET status='done', completed_at=?, last_event_at=?, elapsed_ms=?, business_status=?, business_reason=? WHERE id=? AND status='claimed' RETURNING id").get(completedAt, completedAt, elapsedMs, result.businessStatus ?? "no_change", result.businessReason ?? null, id);
-      if (!completed) return [];
+      const completed = this.db.query("UPDATE foreman_outbox SET status='done',completed_at=?,last_event_at=?,elapsed_ms=?,business_status=?,business_reason=? WHERE id=? AND status='claimed'")
+        .run(completedAt, completedAt, elapsedMs, result.businessStatus ?? "no_change", result.businessReason ?? null, id);
+      if (!completed.changes) return [];
       this.db.query("UPDATE operator_foreman_signals SET status='resolved',updated_at=? WHERE foreman_inbox_id=? AND status IN ('queued','acknowledged')").run(completedAt, id);
       const events: Event[] = [];
       if (result.session) this.saveForemanSession(result.session.profileId, result.session.sessionId);
@@ -1985,11 +2009,16 @@ export class SqliteStore {
   cancelForemanTurn(id: string, expected: "queued" | "claimed", resume?: { profileId: string; sessionId: string }) {
     return this.db.transaction(() => {
       const completedAt = this.timestamp();
-      const row = this.db.query<Pick<ForemanEnvelope, "id" | "messageId" | "status">>(`
-        UPDATE foreman_outbox SET status='cancelled', completed_at=?, last_event_at=?, business_status='failed', business_reason='cancelled',
-          elapsed_ms=CAST((julianday(?) - julianday(COALESCE(started_at,queued_at,created_at))) * 86400000 AS INTEGER)
-        WHERE id=? AND status=? RETURNING id, message_id AS messageId, status
-      `).get(completedAt, completedAt, completedAt, id, expected);
+      const current = this.db.query<{ started_at: string | null; queued_at: string | null; created_at: string; status: string }>(
+        "SELECT started_at,queued_at,created_at,status FROM foreman_outbox WHERE id=?",
+      ).get(id);
+      if (!current || current.status !== expected) return undefined;
+      const elapsedMs = elapsedMilliseconds(current.started_at ?? current.queued_at ?? current.created_at, completedAt);
+      this.db.query("UPDATE foreman_outbox SET status='cancelled', completed_at=?, last_event_at=?, business_status='failed', business_reason='cancelled', elapsed_ms=? WHERE id=? AND status=?")
+        .run(completedAt, completedAt, elapsedMs, id, expected);
+      const row = this.db.query<Pick<ForemanEnvelope, "id" | "messageId" | "status">>(
+        "SELECT id,message_id AS messageId,status FROM foreman_outbox WHERE id=?",
+      ).get(id);
       if (!row) return undefined;
       this.db.query("UPDATE operator_foreman_signals SET status='cancelled',updated_at=? WHERE foreman_inbox_id=? AND status IN ('queued','acknowledged')").run(completedAt, id);
       if (resume) this.db.query("DELETE FROM business_foreman_sessions WHERE profile_id=? AND session_id=?").run(resume.profileId, resume.sessionId);
@@ -2003,7 +2032,13 @@ export class SqliteStore {
 
   completeForemanMessage(id: string): ForemanEnvelope | undefined {
     const completedAt = this.timestamp();
-    this.db.query("UPDATE foreman_outbox SET status='done', completed_at=?, last_event_at=?, elapsed_ms=CAST((julianday(?) - julianday(COALESCE(started_at,queued_at,created_at))) * 86400000 AS INTEGER), business_status='no_change' WHERE id=? AND status IN ('queued','claimed')").run(completedAt, completedAt, completedAt, id);
+    const current = this.db.query<{ started_at: string | null; queued_at: string | null; created_at: string }>(
+      "SELECT started_at,queued_at,created_at FROM foreman_outbox WHERE id=? AND status IN ('queued','claimed')",
+    ).get(id);
+    if (!current) return undefined;
+    const elapsedMs = elapsedMilliseconds(current.started_at ?? current.queued_at ?? current.created_at, completedAt);
+    this.db.query("UPDATE foreman_outbox SET status='done', completed_at=?, last_event_at=?, elapsed_ms=?, business_status='no_change' WHERE id=? AND status IN ('queued','claimed')")
+      .run(completedAt, completedAt, elapsedMs, id);
     this.db.query("UPDATE operator_foreman_signals SET status='resolved',updated_at=? WHERE foreman_inbox_id=? AND status IN ('queued','acknowledged')").run(completedAt, id);
     const row = this.db.query("SELECT * FROM foreman_outbox WHERE id=?").get(id) as any;
     return row ? this.foremanEnvelopeFromRow(row) : undefined;
@@ -2012,7 +2047,14 @@ export class SqliteStore {
   failForemanMessage(id: string, failure?: { sessionId: string; harness: string; reason: string }): Event | undefined {
     return this.db.transaction(() => {
       const completedAt = this.timestamp();
-      const row = this.db.query<{ message_id: string }>("UPDATE foreman_outbox SET status='failed', completed_at=?, last_event_at=?, elapsed_ms=CAST((julianday(?) - julianday(COALESCE(started_at,queued_at,created_at))) * 86400000 AS INTEGER), business_status='failed', business_reason=? WHERE id=? AND status='claimed' RETURNING message_id").get(completedAt, completedAt, completedAt, failure?.reason ?? "official-harness-failed", id);
+      const current = this.db.query<{ started_at: string | null; queued_at: string | null; created_at: string; message_id: string; status: string }>(
+        "SELECT started_at,queued_at,created_at,message_id,status FROM foreman_outbox WHERE id=?",
+      ).get(id);
+      if (!current || current.status !== "claimed") return undefined;
+      const elapsedMs = elapsedMilliseconds(current.started_at ?? current.queued_at ?? current.created_at, completedAt);
+      this.db.query("UPDATE foreman_outbox SET status='failed', completed_at=?, last_event_at=?, elapsed_ms=?, business_status='failed', business_reason=? WHERE id=? AND status='claimed'")
+        .run(completedAt, completedAt, elapsedMs, failure?.reason ?? "official-harness-failed", id);
+      const row = { message_id: current.message_id };
       if (!row || !failure) return undefined;
       this.db.query("UPDATE operator_foreman_signals SET status='acknowledged',updated_at=? WHERE foreman_inbox_id=? AND status='queued'").run(completedAt, id);
       const envelope = this.foremanEnvelopeFromRow(this.db.query("SELECT * FROM foreman_outbox WHERE id=?").get(id));
