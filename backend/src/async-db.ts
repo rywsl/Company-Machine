@@ -1,5 +1,6 @@
 import { randomUuid, SystemClock, type Clock } from "./legacy/foundation";
 import type { Artifact, BusinessConversion, BusinessRun, BusinessSystem, BusinessUnit, Event, ForemanEnvelope, Project, ProjectSource, SecretRequest, TalkMessage, UnitRun } from "./models";
+import type { IngressRequest, IngressRoute } from "./db";
 import type { AsyncStorageProviders } from "./storage-factory";
 import type { AsyncStateDatabase } from "./state-database";
 import { buildInClause, insertIgnore, upsert } from "./sql";
@@ -154,6 +155,9 @@ export class AsyncBusinessStore {
         seq BIGINT PRIMARY KEY, id TEXT NOT NULL UNIQUE,
         type TEXT NOT NULL, data TEXT NOT NULL, created_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS business_sequences (
+        name TEXT PRIMARY KEY, value BIGINT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS improvement_requests (
         id TEXT PRIMARY KEY, business_system_id TEXT NOT NULL, project_id TEXT, source_run_id TEXT,
         artifact_refs TEXT NOT NULL DEFAULT '[]', material_refs TEXT NOT NULL DEFAULT '[]', feedback TEXT NOT NULL,
@@ -183,10 +187,26 @@ export class AsyncBusinessStore {
         model TEXT NOT NULL, mode TEXT NOT NULL, execution_mode TEXT, image TEXT, network TEXT,
         secret_ref TEXT, settings TEXT NOT NULL DEFAULT '{}', updated_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS delivery_webhooks (
+        id TEXT PRIMARY KEY, business_system_id TEXT NOT NULL, project_id TEXT,
+        target_url TEXT NOT NULL, event_types TEXT NOT NULL, secret_ref TEXT NOT NULL,
+        auth_kind TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+        max_attempts INTEGER NOT NULL DEFAULT 5, backoff_seconds INTEGER NOT NULL DEFAULT 30,
+        timeout_seconds INTEGER NOT NULL DEFAULT 15, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS deliveries (
+        id TEXT PRIMARY KEY, subscription_id TEXT NOT NULL, event_id TEXT NOT NULL,
+        event_type TEXT NOT NULL, payload TEXT NOT NULL, status TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at TEXT, last_error TEXT,
+        response_status INTEGER, response_summary TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+        UNIQUE(subscription_id, event_id)
+      );
       CREATE INDEX IF NOT EXISTS foreman_outbox_queue ON foreman_outbox(status, queue_seq, id);
       CREATE INDEX IF NOT EXISTS async_improvement_system ON improvement_requests(business_system_id,created_at,id);
       CREATE INDEX IF NOT EXISTS async_revision_target ON runtime_revisions(business_system_id,target_kind,target_id,created_at,id);
       CREATE INDEX IF NOT EXISTS async_signal_system ON operator_foreman_signals(business_system_id,created_at,id);
+      CREATE INDEX IF NOT EXISTS async_delivery_webhook_system ON delivery_webhooks(business_system_id,created_at,id);
+      CREATE INDEX IF NOT EXISTS async_delivery_subscription ON deliveries(subscription_id,created_at,id);
     `;
     const schemaSql = this.dbDialect === "mysql"
       ? schema
@@ -228,11 +248,30 @@ export class AsyncBusinessStore {
         if (!/duplicate|already exists/i.test(message)) throw error;
       }
     }
+    for (const name of ["business_events", "foreman_outbox"] as const) {
+      await this.db.query(insertIgnore(this.dbDialect, "business_sequences", ["name", "value"], ["name"], ["?", "?"])).run(name, 0);
+    }
   }
 
   private businessSystemFromRow(row: any): BusinessSystem {
     return { id: row.id, name: row.name, description: row.description ?? undefined, status: row.status,
       metadata: parseJson(row.metadata), createdAt: row.created_at, updatedAt: row.updated_at };
+  }
+
+  private ingressRouteFromRow(row: any): IngressRoute {
+    return { id: row.id, businessSystemId: row.business_system_id, projectId: row.project_id, route: row.route,
+      sourceKind: row.source_kind, targetLine: row.target_line ?? undefined, authKind: row.auth_kind,
+      secretRef: row.secret_ref, authHeader: row.auth_header ?? undefined, bodyLimit: Number(row.body_limit),
+      rateLimit: Number(row.rate_limit), replayWindowSeconds: Number(row.replay_window_s), enabled: Boolean(row.enabled),
+      createdAt: row.created_at, updatedAt: row.updated_at };
+  }
+
+  private ingressRequestFromRow(row: any): IngressRequest {
+    return { id: row.id, routeId: row.route_id, businessSystemId: row.business_system_id, projectId: row.project_id,
+      externalId: row.external_id ?? undefined, idempotencyKey: row.idempotency_key ?? undefined, status: row.status,
+      materialRef: row.material_ref ?? undefined, runId: row.run_id ?? undefined, contentType: row.content_type ?? undefined,
+      bodyDigest: row.body_digest ?? undefined, bodySize: Number(row.body_size ?? 0), error: row.error ?? undefined,
+      receivedAt: row.received_at, updatedAt: row.updated_at };
   }
 
   private projectFromRow(row: any): Project {
@@ -309,6 +348,69 @@ export class AsyncBusinessStore {
   async getProject(id: string): Promise<Project | undefined> {
     const row = await this.db.query("SELECT * FROM projects WHERE id=?").get(id);
     return row ? this.projectFromRow(row) : undefined;
+  }
+
+  async listIngressRoutes(businessSystemId?: string): Promise<IngressRoute[]> {
+    const rows = businessSystemId === undefined
+      ? await this.db.query("SELECT * FROM ingress_routes ORDER BY business_system_id,route,id").all()
+      : await this.db.query("SELECT * FROM ingress_routes WHERE business_system_id=? ORDER BY route,id").all(businessSystemId);
+    return rows.map((row: any) => this.ingressRouteFromRow(row));
+  }
+
+  async createIngressRoute(input: Omit<IngressRoute, "id" | "createdAt" | "updatedAt">): Promise<IngressRoute> {
+    const now = this.timestamp();
+    const value: IngressRoute = { ...input, id: this.uuid(), createdAt: now, updatedAt: now };
+    await this.db.query("INSERT INTO ingress_routes(id,business_system_id,project_id,route,source_kind,target_line,auth_kind,secret_ref,auth_header,body_limit,rate_limit,replay_window_s,enabled,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+      .run(value.id, value.businessSystemId, value.projectId, value.route, value.sourceKind, value.targetLine ?? null, value.authKind, value.secretRef, value.authHeader ?? null, value.bodyLimit, value.rateLimit, value.replayWindowSeconds, value.enabled ? 1 : 0, now, now);
+    return value;
+  }
+
+  async getIngressRouteByPath(route: string): Promise<IngressRoute | undefined> {
+    const row = await this.db.query("SELECT * FROM ingress_routes WHERE route=? ORDER BY id LIMIT 1").get(route);
+    return row ? this.ingressRouteFromRow(row) : undefined;
+  }
+
+  async findIngressRequest(routeId: string, idempotencyKey?: string, externalId?: string): Promise<IngressRequest | undefined> {
+    if (!idempotencyKey && !externalId) return undefined;
+    const row = idempotencyKey
+      ? await this.db.query("SELECT * FROM ingress_requests WHERE route_id=? AND idempotency_key=?").get(routeId, idempotencyKey)
+      : await this.db.query("SELECT * FROM ingress_requests WHERE route_id=? AND external_id=?").get(routeId, externalId);
+    return row ? this.ingressRequestFromRow(row) : undefined;
+  }
+
+  async recordIngressReplay(routeId: string, nonce: string, observedAt = this.timestamp()): Promise<boolean> {
+    const result = await this.db.query(insertIgnore(this.dbDialect, "ingress_replays", ["route_id", "nonce", "observed_at"], ["route_id", "nonce"])).run(routeId, nonce, observedAt);
+    return Number(result.changes ?? 0) === 1;
+  }
+
+  async createIngressRequest(input: Omit<IngressRequest, "id" | "receivedAt" | "updatedAt">): Promise<IngressRequest> {
+    const now = this.timestamp();
+    const value: IngressRequest = { ...input, id: this.uuid(), receivedAt: now, updatedAt: now };
+    await this.db.query("INSERT INTO ingress_requests(id,route_id,business_system_id,project_id,external_id,idempotency_key,status,material_ref,run_id,content_type,body_digest,body_size,error,received_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+      .run(value.id, value.routeId, value.businessSystemId, value.projectId, value.externalId ?? null, value.idempotencyKey ?? null, value.status, value.materialRef ?? null, value.runId ?? null, value.contentType ?? null, value.bodyDigest ?? null, value.bodySize, value.error ?? null, now, now);
+    return value;
+  }
+
+  async getIngressRequest(id: string): Promise<IngressRequest | undefined> {
+    const row = await this.db.query("SELECT * FROM ingress_requests WHERE id=?").get(id);
+    return row ? this.ingressRequestFromRow(row) : undefined;
+  }
+
+  async listIngressRequests(businessSystemId?: string, limit = 100): Promise<IngressRequest[]> {
+    const bounded = Math.max(1, Math.min(200, Math.trunc(limit)));
+    const rows = businessSystemId === undefined
+      ? await this.db.query("SELECT * FROM ingress_requests ORDER BY received_at DESC,id DESC LIMIT ?").all(bounded)
+      : await this.db.query("SELECT * FROM ingress_requests WHERE business_system_id=? ORDER BY received_at DESC,id DESC LIMIT ?").all(businessSystemId, bounded);
+    return rows.map((row: any) => this.ingressRequestFromRow(row));
+  }
+
+  async updateIngressRequest(id: string, patch: Partial<IngressRequest>): Promise<IngressRequest | undefined> {
+    const current = await this.getIngressRequest(id);
+    if (!current) return undefined;
+    const value: IngressRequest = { ...current, ...patch, updatedAt: this.timestamp() };
+    await this.db.query("UPDATE ingress_requests SET status=?,material_ref=?,run_id=?,body_digest=?,body_size=?,error=?,updated_at=? WHERE id=?")
+      .run(value.status, value.materialRef ?? null, value.runId ?? null, value.bodyDigest ?? null, value.bodySize, value.error ?? null, value.updatedAt, id);
+    return this.getIngressRequest(id);
   }
 
   async createIntake(input: { name: string; businessSystemId?: string; repoUrl?: string; localFolder?: string; fileRef?: string }): Promise<Project> {
@@ -546,7 +648,7 @@ export class AsyncBusinessStore {
         metadata: input.metadata ?? {}, createdAt: this.timestamp() };
       await transaction.query("INSERT INTO business_talk_messages(id,role,body,metadata,created_at) VALUES (?,?,?,?,?)")
         .run(message.id, message.role, message.body, json(message.metadata), message.createdAt);
-      const next = Number((await transaction.query<{ next: number }>("SELECT COALESCE(MAX(queue_seq),0)+1 AS next FROM foreman_outbox").get())?.next ?? 1);
+      const next = await this.nextSequence(transaction, "foreman_outbox");
       const envelope: ForemanEnvelope = { id: this.uuid(), messageId: message.id, text: message.body, status: "queued",
         createdAt: message.createdAt, queuedAt: message.createdAt, businessStatus: "not_started" };
       await transaction.query("INSERT INTO foreman_outbox(id,message_id,text,status,created_at,queued_at,business_status,queue_seq) VALUES (?,?,?,?,?,?,?,?)")
@@ -563,11 +665,19 @@ export class AsyncBusinessStore {
 
   private async appendEventWith(db: AsyncStateDatabase, type: string, data: unknown): Promise<Event> {
     const event: Event = { id: this.uuid(), seq: 0, type, data, createdAt: this.timestamp() };
-    const next = Number((await db.query<{ seq: number }>("SELECT COALESCE(MAX(seq),0)+1 AS seq FROM business_events").get())?.seq ?? 1);
+    const next = await this.nextSequence(db, "business_events");
     await db.query("INSERT INTO business_events(seq,id,type,data,created_at) VALUES (?,?,?,?,?)").run(next, event.id, type, json(data), event.createdAt);
     event.seq = next;
     for (const listener of this.eventListeners) queueMicrotask(() => { void Promise.resolve(listener(event)).catch(() => {}); });
     return event;
+  }
+
+  /** Allocate a sequence under the provider transaction without MAX()+1 races. */
+  private async nextSequence(db: AsyncStateDatabase, name: "business_events" | "foreman_outbox"): Promise<number> {
+    await db.query("UPDATE business_sequences SET value=value+1 WHERE name=?").run(name);
+    const row = await db.query<{ value: number }>("SELECT value FROM business_sequences WHERE name=?").get(name);
+    if (!row) throw new Error(`business sequence is not initialized: ${name}`);
+    return Number(row.value);
   }
 
   async appendEvent(type: string, data: unknown): Promise<Event> { return this.db.transaction((db) => this.appendEventWith(db, type, data)); }
@@ -768,6 +878,78 @@ export class AsyncBusinessStore {
     await this.db.query(upsert(this.dbDialect, "async_harness_profiles", ["id", "runtime", "role", "base_url", "model", "mode", "execution_mode", "image", "network", "secret_ref", "settings", "updated_at"], ["id"], ["runtime", "role", "base_url", "model", "mode", "execution_mode", "image", "network", "secret_ref", "settings", "updated_at"]))
       .run(id, runtime, role, String(input.base_url ?? ""), String(input.model ?? ""), String(input.mode ?? "session"), typeof input.execution_mode === "string" ? input.execution_mode : null, typeof input.image === "string" && input.image ? input.image : null, typeof input.network === "string" ? input.network : null, typeof input.secret_ref === "string" ? input.secret_ref : null, json(settings), updatedAt);
     return (await this.listHarnessProfiles()).find((profile) => profile.id === id) ?? { id, runtime, role, updated_at: updatedAt };
+  }
+
+  async ensureDeliverySchema(): Promise<void> {
+    await this.db.exec("CREATE TABLE IF NOT EXISTS delivery_webhooks (id TEXT PRIMARY KEY,business_system_id TEXT NOT NULL,project_id TEXT,target_url TEXT NOT NULL,event_types TEXT NOT NULL,secret_ref TEXT NOT NULL,auth_kind TEXT NOT NULL,enabled INTEGER NOT NULL DEFAULT 1,max_attempts INTEGER NOT NULL DEFAULT 5,backoff_seconds INTEGER NOT NULL DEFAULT 30,timeout_seconds INTEGER NOT NULL DEFAULT 15,created_at TEXT NOT NULL,updated_at TEXT NOT NULL)");
+    await this.db.exec("CREATE TABLE IF NOT EXISTS deliveries (id TEXT PRIMARY KEY,subscription_id TEXT NOT NULL,event_id TEXT NOT NULL,event_type TEXT NOT NULL,payload TEXT NOT NULL,status TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,next_attempt_at TEXT,last_error TEXT,response_status INTEGER,response_summary TEXT,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,UNIQUE(subscription_id,event_id))");
+  }
+
+  async createDeliveryWebhook(input: Record<string, unknown>): Promise<void> {
+    await this.db.query("INSERT INTO delivery_webhooks(id,business_system_id,project_id,target_url,event_types,secret_ref,auth_kind,enabled,max_attempts,backoff_seconds,timeout_seconds,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)")
+      .run(String(input.id), String(input.businessSystemId), input.projectId ?? null, String(input.targetUrl), String(input.eventTypes), String(input.secretRef), String(input.authKind), input.enabled ? 1 : 0, Number(input.maxAttempts), Number(input.backoffSeconds), Number(input.timeoutSeconds), String(input.createdAt), String(input.updatedAt));
+  }
+
+  async listDeliveryWebhooks(businessSystemId: string): Promise<Array<Record<string, unknown>>> {
+    return this.db.query("SELECT * FROM delivery_webhooks WHERE business_system_id=? ORDER BY created_at,id").all(businessSystemId);
+  }
+
+  async getDeliveryWebhook(id: string): Promise<Record<string, unknown> | undefined> {
+    return await this.db.query("SELECT * FROM delivery_webhooks WHERE id=?").get(id) as Record<string, unknown> | undefined;
+  }
+
+  async updateDeliveryWebhook(id: string, input: Record<string, unknown>): Promise<void> {
+    await this.db.query("UPDATE delivery_webhooks SET target_url=?,event_types=?,secret_ref=?,auth_kind=?,enabled=?,max_attempts=?,backoff_seconds=?,timeout_seconds=?,updated_at=? WHERE id=?")
+      .run(String(input.targetUrl), String(input.eventTypes), String(input.secretRef), String(input.authKind), input.enabled ? 1 : 0, Number(input.maxAttempts), Number(input.backoffSeconds), Number(input.timeoutSeconds), String(input.updatedAt), id);
+  }
+
+  async deleteDeliveryWebhook(id: string): Promise<boolean> {
+    return Boolean((await this.db.query("DELETE FROM delivery_webhooks WHERE id=?").run(id)).changes);
+  }
+
+  async listDeliveries(subscriptionId?: string): Promise<Array<Record<string, unknown>>> {
+    return subscriptionId
+      ? this.db.query("SELECT * FROM deliveries WHERE subscription_id=? ORDER BY created_at,id").all(subscriptionId)
+      : this.db.query("SELECT * FROM deliveries ORDER BY created_at,id").all();
+  }
+
+  async listRecoverableDeliveries(): Promise<Array<Record<string, unknown>>> {
+    return this.db.query("SELECT * FROM deliveries WHERE status IN ('queued','delivering') ORDER BY created_at,id").all();
+  }
+
+  async getDelivery(id: string): Promise<Record<string, unknown> | undefined> {
+    return await this.db.query("SELECT * FROM deliveries WHERE id=?").get(id) as Record<string, unknown> | undefined;
+  }
+
+  async createDelivery(input: Record<string, unknown>): Promise<boolean> {
+    try {
+      await this.db.query("INSERT INTO deliveries(id,subscription_id,event_id,event_type,payload,status,attempts,created_at,updated_at) VALUES (?,?,?,?,?,'queued',0,?,?)")
+        .run(String(input.id), String(input.subscriptionId), String(input.eventId), String(input.eventType), String(input.payload), String(input.createdAt), String(input.updatedAt));
+      return true;
+    } catch (error) {
+      const message = error instanceof Error
+        ? `${error.message} ${"detail" in error && error.detail && typeof error.detail === "object" && "reason" in error.detail ? String(error.detail.reason) : ""}`
+        : String(error);
+      if (/duplicate|unique|already exists/i.test(message)) return false;
+      throw error;
+    }
+  }
+
+  async updateDelivery(id: string, input: Record<string, unknown>): Promise<void> {
+    await this.db.query("UPDATE deliveries SET status=?,next_attempt_at=?,last_error=?,response_status=?,response_summary=?,updated_at=? WHERE id=?")
+      .run(String(input.status), input.nextAttemptAt ?? null, input.lastError ?? null, input.responseStatus ?? null, input.responseSummary ?? null, String(input.updatedAt), id);
+  }
+
+  async markDeliveryQueued(id: string, updatedAt: string): Promise<void> {
+    await this.db.query("UPDATE deliveries SET status='queued',updated_at=? WHERE id=?").run(updatedAt, id);
+  }
+
+  async markDeliveryDelivering(id: string, updatedAt: string): Promise<void> {
+    await this.db.query("UPDATE deliveries SET status='delivering',attempts=attempts+1,updated_at=? WHERE id=?").run(updatedAt, id);
+  }
+
+  async markDeliveryDelivered(id: string, status: number, summary: string, updatedAt: string): Promise<void> {
+    await this.db.query("UPDATE deliveries SET status='delivered',response_status=?,response_summary=?,updated_at=? WHERE id=?").run(status, summary, updatedAt, id);
   }
 
   async eventsAfter(seq = 0, limit = -1): Promise<Event[]> {

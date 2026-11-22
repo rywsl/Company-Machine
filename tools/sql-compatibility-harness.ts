@@ -1,8 +1,11 @@
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { AsyncBusinessStore } from "../backend/src/async-db";
+import { AsyncDeliveryWebhookManager } from "../backend/src/delivery-webhooks";
+import { AsyncIngressService } from "../backend/src/ingress";
+import { LocalBlobProvider, LocalSecretProvider } from "../backend/src/providers";
 import { BunMysqlStateProvider, BunPostgresStateProvider, BunSqliteStateProvider, type AsyncStateProvider } from "../backend/src/storage-bun-sql";
 import { ProviderError } from "../backend/src/provider-errors";
 import { AsyncProviderStateDatabase } from "../backend/src/state-database";
@@ -61,7 +64,7 @@ async function schemaCounts(provider: AsyncStateProvider): Promise<{ tables: num
   return { tables: Number(tables[0]?.count ?? 0), indexes: Number(indexes[0]?.count ?? 0), version: "connected" };
 }
 
-async function runBusinessPath(store: AsyncBusinessStore): Promise<number> {
+async function runBusinessPath(store: AsyncBusinessStore, root: string): Promise<number> {
   try {
     const system = await store.createBusinessSystem({ name: "sql-compatibility-\"'--" });
     const project = await store.createProject({ businessSystemId: system.id, name: "parameterized-project" });
@@ -70,7 +73,43 @@ async function runBusinessPath(store: AsyncBusinessStore): Promise<number> {
     const replay = await store.createBusinessRunResult({ businessSystemId: system.id, externalId: "external-compat-1", idempotencyKey: "idempotency-compat-1", trigger: "compatibility" });
     if (!run.run.id || !replay.duplicate || replay.run.id !== run.run.id) throw new Error("idempotency path failed");
     await store.appendEvent("compatibility.checked", { system_id: system.id, project_id: project.id });
-    return 6;
+    const concurrent = await Promise.all(Array.from({ length: 8 }, (_, index) => store.appendEvent("compatibility.concurrent", { index })));
+    if (new Set(concurrent.map((event) => event.seq)).size !== concurrent.length) throw new Error("concurrent event sequence path failed");
+    const secrets = new LocalSecretProvider();
+    const blobs = new LocalBlobProvider(join(root, "cas"));
+    const ingressSecret = "vault://compatibility/ingress";
+    await secrets.put(ingressSecret, "compatibility-secret");
+    const ingress = new AsyncIngressService(store, secrets, blobs);
+    const ingressRoute = `compatibility-${system.id.slice(0, 8)}`;
+    await ingress.createRoute({ businessSystemId: system.id, projectId: project.id, route: ingressRoute, sourceKind: "compatibility.event", authKind: "hmac-sha256", secretRef: ingressSecret, bodyLimit: 4096, rateLimit: 20, replayWindowSeconds: 300, enabled: true });
+    const ingressBody = JSON.stringify({ compatibility: true });
+    const ingressSignature = createHmac("sha256", "compatibility-secret").update(ingressBody).digest("hex");
+    const ingressRequest = () => ingress.handle(new Request(`http://localhost/api/async/in/${ingressRoute}`, {
+      method: "POST", headers: { "content-type": "application/json", "content-length": String(Buffer.byteLength(ingressBody)), "x-mao-signature": `sha256=${ingressSignature}`, "idempotency-key": "compatibility-ingress-1" }, body: ingressBody,
+    }), ingressRoute);
+    const ingressFirst = await ingressRequest();
+    if (ingressFirst.status !== 202) throw new Error(`ingress path failed: ${ingressFirst.status}`);
+    const ingressReplay = await ingressRequest();
+    if (ingressReplay.status !== 200 || !(await ingressReplay.json() as { duplicate?: boolean }).duplicate) throw new Error("ingress idempotency path failed");
+    const deliveries: Request[] = [];
+    const delivery = new AsyncDeliveryWebhookManager(store, secrets, async (input, init) => {
+      deliveries.push(new Request(input, init));
+      return new Response("ok", { status: 200 });
+    });
+    const subscription = await delivery.create({ businessSystemId: system.id, projectId: project.id, targetUrl: "http://127.0.0.1/compatibility", eventTypes: ["run.created"], secretRef: ingressSecret, authKind: "hmac-sha256", maxAttempts: 2, backoffSeconds: 1, timeoutSeconds: 5 });
+    await store.appendEvent("run.created", { businessSystemId: system.id, projectId: project.id, runId: run.run.id, status: "queued" });
+    for (let attempt = 0; attempt < 50 && deliveries.length === 0; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 2));
+    if (deliveries.length !== 1) throw new Error("delivery webhook path failed");
+    const deliveredRequest = deliveries[0];
+    const deliveredBody = await deliveredRequest.text();
+    const deliveredTimestamp = deliveredRequest.headers.get("x-mao-timestamp") ?? "";
+    const deliveredSignature = (deliveredRequest.headers.get("x-mao-signature") ?? "").replace(/^sha256=/i, "");
+    const expectedSignature = createHmac("sha256", "compatibility-secret").update(`${deliveredTimestamp}.${deliveredBody}`).digest("hex");
+    if (deliveredSignature !== expectedSignature) throw new Error("delivery signature path failed");
+    const deliveryRecord = await delivery.getDelivery((await delivery.listDeliveries(subscription.id))[0]?.id ?? "");
+    if (deliveryRecord?.status !== "delivered") throw new Error("delivery receipt path failed");
+    await delivery.close();
+    return 9;
   } finally { /* provider lifecycle is owned by the harness */ }
 }
 
@@ -94,7 +133,7 @@ export async function runCompatibility(kind: DatabaseKind, env: NodeJS.ProcessEn
     report.database_version = counts.version;
     report.schema_counts = { tables: counts.tables, indexes: counts.indexes };
     report.tests.passed += 1;
-    report.business_paths.passed = await runBusinessPath(store);
+    report.business_paths.passed = await runBusinessPath(store, root);
     report.tests.passed += report.business_paths.passed;
   } catch (error) {
     report.tests.failed += 1; report.business_paths.failed += 1;

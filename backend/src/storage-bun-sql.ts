@@ -228,6 +228,7 @@ export class BunSqlStateProvider implements AsyncStateProvider {
   readonly kind: AsyncStateProvider["kind"];
   private readonly dsnValue: string;
   private readonly client: BunSqlClient;
+  private transactionTail: Promise<void> = Promise.resolve();
   private closed = false;
 
   constructor(kind: AsyncStateProvider["kind"], options: BunSqlStateProviderOptions = {}) {
@@ -259,12 +260,18 @@ export class BunSqlStateProvider implements AsyncStateProvider {
 
   async transaction<T>(work: (transaction: AsyncStateTransaction) => Promise<T> | T): Promise<T> {
     this.ensureOpen();
+    let release!: () => void;
+    const previous = this.transactionTail;
+    this.transactionTail = new Promise<void>((resolve) => { release = resolve; });
+    await previous;
     try {
+      this.ensureOpen();
       return await this.client.begin(async (client) => work({
         query: <R = Record<string, unknown>>(sql: string, params: readonly unknown[] = []) => client.unsafe<R>(translate(this.kind, sql), params),
         execute: async (sql: string, params: readonly unknown[] = []) => resultMetadata(await client.unsafe(translate(this.kind, sql), params)),
       }));
     } catch (error) { throw providerError(this.kind, error); }
+    finally { release(); }
   }
 
   async migrate(migrations: readonly string[] = []): Promise<number> {
@@ -310,6 +317,7 @@ export class BunSqlStateProvider implements AsyncStateProvider {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    await this.transactionTail;
     try { await this.client.close(); }
     catch (error) { throw providerError(this.kind, error); }
   }

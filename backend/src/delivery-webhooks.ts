@@ -74,33 +74,16 @@ export class DeliveryWebhookManager {
   close(): void { this.closed = true; this.unsubscribe(); }
 
   private async recover(): Promise<void> {
-    const rows = this.store.db.query("SELECT * FROM deliveries WHERE status IN ('queued','delivering') ORDER BY created_at,id").all() as DbRow[];
+    const rows = this.store.listRecoverableDeliveries() as DbRow[];
     for (const row of rows) {
       const record = this.delivery(row);
-      if (record.status === "delivering") this.store.db.query("UPDATE deliveries SET status='queued',updated_at=? WHERE id=?").run(this.store.timestamp(), record.id);
+      if (record.status === "delivering") this.store.markDeliveryQueued(record.id, this.store.timestamp());
       void this.deliver({ ...record, status: "queued" });
     }
   }
 
   private ensureSchema(): void {
-    this.store.db.exec(`
-      CREATE TABLE IF NOT EXISTS delivery_webhooks (
-        id TEXT PRIMARY KEY, business_system_id TEXT NOT NULL, project_id TEXT,
-        target_url TEXT NOT NULL, event_types TEXT NOT NULL, secret_ref TEXT NOT NULL,
-        auth_kind TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
-        max_attempts INTEGER NOT NULL DEFAULT 5, backoff_seconds INTEGER NOT NULL DEFAULT 30,
-        timeout_seconds INTEGER NOT NULL DEFAULT 15, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS delivery_webhooks_system ON delivery_webhooks(business_system_id, enabled);
-      CREATE TABLE IF NOT EXISTS deliveries (
-        id TEXT PRIMARY KEY, subscription_id TEXT NOT NULL, event_id TEXT NOT NULL,
-        event_type TEXT NOT NULL, payload TEXT NOT NULL, status TEXT NOT NULL,
-        attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at TEXT, last_error TEXT,
-        response_status INTEGER, response_summary TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
-        UNIQUE(subscription_id, event_id)
-      );
-      CREATE INDEX IF NOT EXISTS deliveries_subscription ON deliveries(subscription_id, created_at);
-    `);
+    this.store.ensureDeliverySchema();
   }
 
   create(input: {
@@ -122,17 +105,16 @@ export class DeliveryWebhookManager {
       backoffSeconds: Math.max(1, Math.min(86400, Math.trunc(input.backoffSeconds ?? 30))),
       timeoutSeconds: Math.max(1, Math.min(300, Math.trunc(input.timeoutSeconds ?? 15))), createdAt: now, updatedAt: now,
     };
-    this.store.db.query(`INSERT INTO delivery_webhooks (id,business_system_id,project_id,target_url,event_types,secret_ref,auth_kind,enabled,max_attempts,backoff_seconds,timeout_seconds,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-      .run(value.id, value.businessSystemId, value.projectId ?? null, value.targetUrl, json(value.eventTypes), value.secretRef, value.authKind, Number(value.enabled), value.maxAttempts, value.backoffSeconds, value.timeoutSeconds, now, now);
+    this.store.createDeliveryWebhook({ ...value, eventTypes: json(value.eventTypes) });
     return value;
   }
 
   list(businessSystemId: string): DeliveryWebhookSubscription[] {
-    return this.store.db.query("SELECT * FROM delivery_webhooks WHERE business_system_id=? ORDER BY created_at,id").all(businessSystemId).map((row: any) => this.subscription(row));
+    return this.store.listDeliveryWebhooks(businessSystemId).map((row: any) => this.subscription(row));
   }
 
   get(id: string): DeliveryWebhookSubscription | undefined {
-    const row = this.store.db.query("SELECT * FROM delivery_webhooks WHERE id=?").get(id) as any;
+    const row = this.store.getDeliveryWebhook(id) as any;
     return row ? this.subscription(row) : undefined;
   }
 
@@ -141,32 +123,31 @@ export class DeliveryWebhookManager {
     const merged = { ...current, ...patch, ...(patch.eventTypes ? { eventTypes: [...new Set(patch.eventTypes)].filter((item): item is DeliveryEventType => allowed.has(item)) } : {}) };
     if (!safeUrl(merged.targetUrl) || !merged.eventTypes.length || !merged.secretRef) throw new Error("invalid delivery webhook update");
     const now = this.store.timestamp();
-    this.store.db.query("UPDATE delivery_webhooks SET target_url=?,event_types=?,secret_ref=?,auth_kind=?,enabled=?,max_attempts=?,backoff_seconds=?,timeout_seconds=?,updated_at=? WHERE id=?")
-      .run(merged.targetUrl, json(merged.eventTypes), merged.secretRef, merged.authKind, Number(merged.enabled), Math.max(1, Math.min(20, Math.trunc(merged.maxAttempts))), Math.max(1, Math.min(86400, Math.trunc(merged.backoffSeconds))), Math.max(1, Math.min(300, Math.trunc(merged.timeoutSeconds))), now, id);
+    this.store.updateDeliveryWebhook(id, { targetUrl: merged.targetUrl, eventTypes: json(merged.eventTypes), secretRef: merged.secretRef, authKind: merged.authKind, enabled: merged.enabled, maxAttempts: Math.max(1, Math.min(20, Math.trunc(merged.maxAttempts))), backoffSeconds: Math.max(1, Math.min(86400, Math.trunc(merged.backoffSeconds))), timeoutSeconds: Math.max(1, Math.min(300, Math.trunc(merged.timeoutSeconds))), updatedAt: now });
     return this.get(id);
   }
 
-  delete(id: string): boolean { const result = this.store.db.query("DELETE FROM delivery_webhooks WHERE id=?").run(id); return (result.changes ?? 0) > 0; }
+  delete(id: string): boolean { return this.store.deleteDeliveryWebhook(id); }
 
   getDelivery(id: string): DeliveryRecord | undefined {
-    const row = this.store.db.query("SELECT * FROM deliveries WHERE id=?").get(id) as any;
+    const row = this.store.getDelivery(id) as any;
     return row ? this.delivery(row) : undefined;
   }
 
   listDeliveries(subscriptionId?: string): DeliveryRecord[] {
-    const rows = subscriptionId ? this.store.db.query("SELECT * FROM deliveries WHERE subscription_id=? ORDER BY created_at,id").all(subscriptionId) : this.store.db.query("SELECT * FROM deliveries ORDER BY created_at,id").all();
+    const rows = this.store.listDeliveries(subscriptionId);
     return rows.map((row: any) => this.delivery(row));
   }
 
   async retry(id: string): Promise<DeliveryRecord | undefined> {
     const record = this.getDelivery(id); if (!record) return undefined;
-    this.store.db.query("UPDATE deliveries SET status='queued',next_attempt_at=NULL,last_error=NULL,updated_at=? WHERE id=?").run(this.store.timestamp(), id);
+    this.store.updateDelivery(id, { status: "queued", nextAttemptAt: null, lastError: null, updatedAt: this.store.timestamp() });
     const next = this.getDelivery(id); if (next) void this.deliver(next);
     return next;
   }
 
   cancel(id: string): DeliveryRecord | undefined {
-    this.store.db.query("UPDATE deliveries SET status='cancelled',updated_at=? WHERE id=? AND status NOT IN ('delivered','cancelled')").run(this.store.timestamp(), id);
+    this.store.updateDelivery(id, { status: "cancelled", nextAttemptAt: null, updatedAt: this.store.timestamp() });
     return this.getDelivery(id);
   }
 
@@ -222,10 +203,7 @@ export class DeliveryWebhookManager {
       && (!item.projectId || item.projectId === payload.project_id))) {
       const id = this.store.uuid(); const now = this.store.timestamp();
       const deliveryPayload = { ...payload, delivery_id: id };
-      try {
-        this.store.db.query("INSERT INTO deliveries (id,subscription_id,event_id,event_type,payload,status,attempts,created_at,updated_at) VALUES (?,?,?,?,?,'queued',0,?,?)")
-          .run(id, subscription.id, event.id, eventType, json(deliveryPayload), now, now);
-      } catch { continue; }
+      if (!this.store.createDelivery({ id, subscriptionId: subscription.id, eventId: event.id, eventType, payload: json(deliveryPayload), createdAt: now, updatedAt: now })) continue;
       const record = this.getDelivery(id); if (record) void this.deliver(record);
     }
   }
@@ -241,7 +219,7 @@ export class DeliveryWebhookManager {
       const headers: Record<string, string> = { "content-type": "application/json", "x-mao-event-id": record.eventId, "x-mao-timestamp": timestamp };
       if (subscription.authKind === "hmac-sha256") headers["x-mao-signature"] = `sha256=${createHmac("sha256", secret).update(`${timestamp}.${body}`).digest("hex")}`;
       else headers.authorization = `Bearer ${secret}`;
-      this.store.db.query("UPDATE deliveries SET status='delivering',attempts=attempts+1,updated_at=? WHERE id=?").run(this.store.timestamp(), record.id);
+      this.store.markDeliveryDelivering(record.id, this.store.timestamp());
       const attempt = (this.getDelivery(record.id)?.attempts ?? record.attempts + 1);
       const controller = new AbortController(); const timer = setTimeout(() => controller.abort(), subscription.timeoutSeconds * 1000);
       let result: Response;
@@ -251,7 +229,7 @@ export class DeliveryWebhookManager {
       if (this.closed) return;
       const summary = (await result.text().catch(() => "")).replace(/[\r\n]+/g, " ").slice(0, 500);
       if (result.ok) {
-        this.store.db.query("UPDATE deliveries SET status='delivered',response_status=?,response_summary=?,updated_at=? WHERE id=?").run(result.status, summary, this.store.timestamp(), record.id);
+        this.store.markDeliveryDelivered(record.id, result.status, summary, this.store.timestamp());
         this.events.publish("delivery.completed", { delivery_id: record.id, business_system_id: subscription.businessSystemId, project_id: subscription.projectId, status: "delivered", event_id: record.eventId });
       }
       else this.fail(this.getDelivery(record.id) ?? record, `HTTP ${result.status}`, result.status, subscription, attempt, summary);
@@ -262,8 +240,7 @@ export class DeliveryWebhookManager {
     const target = subscription ?? this.get(record.subscriptionId); if (!target) return;
     const terminal = attempt >= target.maxAttempts;
     const nextAttemptAt = terminal ? null : new Date(this.clock.now().getTime() + target.backoffSeconds * 1000 * 2 ** Math.min(attempt - 1, 8)).toISOString();
-    this.store.db.query("UPDATE deliveries SET status=?,next_attempt_at=?,last_error=?,response_status=?,response_summary=?,updated_at=? WHERE id=?")
-      .run(terminal ? "failed" : "queued", nextAttemptAt, error.slice(0, 500), responseStatus ?? null, summary ?? null, this.store.timestamp(), record.id);
+    this.store.updateDelivery(record.id, { status: terminal ? "failed" : "queued", nextAttemptAt, lastError: error.slice(0, 500), responseStatus: responseStatus ?? null, responseSummary: summary ?? null, updatedAt: this.store.timestamp() });
     if (terminal) this.events.publish("delivery.failed", { delivery_id: record.id, business_system_id: target.businessSystemId, project_id: target.projectId, status: "failed", event_id: record.eventId });
     if (!terminal) setTimeout(() => { const current = this.getDelivery(record.id); if (current?.status === "queued") void this.deliver(current); }, Math.min(2 ** Math.min(attempt - 1, 8) * target.backoffSeconds * 1000, 60_000));
   }
@@ -302,8 +279,8 @@ export class AsyncDeliveryWebhookManager {
   async remove(id: string) { await this.ready(); return this.store.deleteDeliveryWebhook(id); }
   async listDeliveries(subscriptionId?: string) { await this.ready(); return (await this.store.listDeliveries(subscriptionId)).map((row) => this.delivery(row)); }
   async getDelivery(id: string) { await this.ready(); const row = await this.store.getDelivery(id); return row ? this.delivery(row) : undefined; }
-  async retry(id: string) { await this.store.updateDelivery(id, { status: "queued", nextAttemptAt: null, lastError: null, responseStatus: null, responseSummary: null, updatedAt: this.store.timestamp() }); const value = await this.getDelivery(id); if (value) void this.deliver(value); return value; }
-  async cancel(id: string) { await this.store.updateDelivery(id, { status: "cancelled", nextAttemptAt: null, updatedAt: this.store.timestamp() }); return this.getDelivery(id); }
+  async retry(id: string) { await this.ready(); await this.store.updateDelivery(id, { status: "queued", nextAttemptAt: null, lastError: null, responseStatus: null, responseSummary: null, updatedAt: this.store.timestamp() }); const value = await this.getDelivery(id); if (value) void this.deliver(value); return value; }
+  async cancel(id: string) { await this.ready(); await this.store.updateDelivery(id, { status: "cancelled", nextAttemptAt: null, updatedAt: this.store.timestamp() }); return this.getDelivery(id); }
   private async enqueue(event: Event): Promise<void> { const allowed = new Set<string>(DELIVERY_EVENT_TYPES); if (event.type === "delivery.completed" || event.type === "delivery.failed") return; const type = event.type === "business-run.created" ? "run.created" : event.type === "business-run.completed" ? "run.completed" : event.type === "business-run.failed" ? "run.failed" : event.type === "business-conversion.created" ? "conversion.completed" : event.type === "improvement.planned" ? "improvement.created" : event.type; if (!allowed.has(type)) return; const data = event.data && typeof event.data === "object" && !Array.isArray(event.data) ? event.data as Record<string, unknown> : {}; const systemId = typeof data.businessSystemId === "string" ? data.businessSystemId : typeof data.business_system_id === "string" ? data.business_system_id : undefined; if (!systemId) return; const subscriptions = await this.list(systemId); for (const subscription of subscriptions.filter((item) => item.enabled && item.eventTypes.includes(type as DeliveryEventType) && (!item.projectId || item.projectId === data.projectId || item.projectId === data.project_id))) { const id = this.store.uuid(); const payload = { schema: "mao.delivery-event/1", event_id: event.id, event_type: type, occurred_at: event.createdAt, business_system_id: systemId, project_id: data.projectId ?? data.project_id, run_id: data.runId ?? data.run_id, artifact_refs: Array.isArray(data.artifact_refs) ? data.artifact_refs : [], material_refs: Array.isArray(data.material_refs) ? data.material_refs : [], file_refs: Array.isArray(data.file_refs) ? data.file_refs : [], status: data.status, lineage: Array.isArray(data.lineage) ? data.lineage : [], delivery_id: id }; const now = this.store.timestamp(); if (!await this.store.createDelivery({ id, subscriptionId: subscription.id, eventId: event.id, eventType: type, payload: JSON.stringify(payload), createdAt: now, updatedAt: now })) continue; const record = await this.getDelivery(id); if (record) void this.deliver(record); } }
   private async deliver(record: DeliveryRecord): Promise<void> { const subscription = await this.get(record.subscriptionId); if (!subscription || !subscription.enabled || record.status === "cancelled" || record.status === "delivered") return; const secret = await this.secrets.get(subscription.secretRef); if (!secret) { await this.fail(record, "delivery secret is unavailable", undefined, subscription); return; } const body = JSON.stringify(record.payload); const timestamp = String(Math.floor(this.store.clock.now().getTime() / 1000)); const headers: Record<string, string> = { "content-type": "application/json", "x-mao-event-id": record.eventId, "x-mao-timestamp": timestamp }; if (subscription.authKind === "hmac-sha256") headers["x-mao-signature"] = `sha256=${createHmac("sha256", secret).update(`${timestamp}.${body}`).digest("hex")}`; else headers.authorization = `Bearer ${secret}`; await this.store.markDeliveryDelivering(record.id, this.store.timestamp()); const controller = new AbortController(); const timer = setTimeout(() => controller.abort(), subscription.timeoutSeconds * 1000); let result: Response; try { result = await this.fetcher(subscription.targetUrl, { method: "POST", headers, body, signal: controller.signal }); } catch (error) { clearTimeout(timer); await this.fail(await this.getDelivery(record.id) ?? record, error instanceof Error ? error.message : "delivery request failed", undefined, subscription); return; } clearTimeout(timer); const summary = (await result.text().catch(() => "")).replace(/[\r\n]+/g, " ").slice(0, 500); if (result.ok) { await this.store.markDeliveryDelivered(record.id, result.status, summary, this.store.timestamp()); await this.store.appendEvent("delivery.completed", { delivery_id: record.id, business_system_id: subscription.businessSystemId, project_id: subscription.projectId, status: "delivered", event_id: record.eventId }); } else await this.fail(await this.getDelivery(record.id) ?? record, `HTTP ${result.status}`, result.status, subscription, summary); }
   private async fail(record: DeliveryRecord, error: string, responseStatus: number | undefined, subscription: DeliveryWebhookSubscription, summary?: string) { const attempt = record.attempts + 1; const terminal = attempt >= subscription.maxAttempts; await this.store.updateDelivery(record.id, { status: terminal ? "failed" : "queued", nextAttemptAt: terminal ? null : new Date(this.store.clock.now().getTime() + subscription.backoffSeconds * 1000).toISOString(), lastError: error.slice(0, 500), responseStatus: responseStatus ?? null, responseSummary: summary ?? null, updatedAt: this.store.timestamp() }); if (terminal) await this.store.appendEvent("delivery.failed", { delivery_id: record.id, business_system_id: subscription.businessSystemId, project_id: subscription.projectId, status: "failed", event_id: record.eventId }); }
