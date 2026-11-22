@@ -32,3 +32,16 @@ test("AsyncBusinessStore keeps business and Foreman talk operations Promise-only
     expect((await store.eventsAfter()).map(({ type }) => type)).toEqual(["run.created", "run.completed", "artifact.created", "talk.message.created", "foreman.message.queued"]);
   } finally { await store.close(); }
 });
+
+test("AsyncBusinessStore allocates event and Foreman sequence numbers without MAX races", async () => {
+  const provider = new BunSqliteStateProvider({ dsn: "sqlite://:memory:" });
+  const store = await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(provider));
+  try {
+    const events = await Promise.all(Array.from({ length: 20 }, (_, index) => store.appendEvent("concurrent.event", { index })));
+    expect(new Set(events.map((event) => event.seq)).size).toBe(20);
+    expect(Math.max(...events.map((event) => event.seq))).toBe(20);
+    const talks = await Promise.all(Array.from({ length: 10 }, (_, index) => store.enqueueForemanTalk({ body: `message-${index}` })));
+    expect(new Set(talks.map(({ envelope }) => envelope.id)).size).toBe(10);
+    expect((await store.listForemanInbox(20)).map(({ id }) => id)).toHaveLength(10);
+  } finally { await store.close(); }
+});

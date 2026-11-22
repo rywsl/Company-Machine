@@ -7,9 +7,8 @@ import { SqliteStore } from "../src/db";
 describe("delivery webhook manager", () => {
   test("AsyncDeliveryWebhookManager uses AsyncBusinessStore Repository methods", async () => {
     const source = await Bun.file(join(import.meta.dir, "..", "src", "delivery-webhooks.ts")).text();
-    const start = source.indexOf("export class AsyncDeliveryWebhookManager");
-    expect(start).toBeGreaterThanOrEqual(0);
-    expect(source.slice(start)).not.toContain("this.store.db");
+    expect(source).toContain("export class AsyncDeliveryWebhookManager");
+    expect(source).not.toContain("this.store.db");
   });
 
   test("queues and signs business events", async () => {

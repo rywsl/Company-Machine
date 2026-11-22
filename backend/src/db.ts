@@ -400,6 +400,91 @@ export class SqliteStore {
     return this.db.query("SELECT * FROM business_systems ORDER BY created_at").all().map((row) => this.businessSystemFromRow(row));
   }
 
+  ensureDeliverySchema(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS delivery_webhooks (
+        id TEXT PRIMARY KEY, business_system_id TEXT NOT NULL, project_id TEXT,
+        target_url TEXT NOT NULL, event_types TEXT NOT NULL, secret_ref TEXT NOT NULL,
+        auth_kind TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+        max_attempts INTEGER NOT NULL DEFAULT 5, backoff_seconds INTEGER NOT NULL DEFAULT 30,
+        timeout_seconds INTEGER NOT NULL DEFAULT 15, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS delivery_webhooks_system ON delivery_webhooks(business_system_id, enabled);
+      CREATE TABLE IF NOT EXISTS deliveries (
+        id TEXT PRIMARY KEY, subscription_id TEXT NOT NULL, event_id TEXT NOT NULL,
+        event_type TEXT NOT NULL, payload TEXT NOT NULL, status TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at TEXT, last_error TEXT,
+        response_status INTEGER, response_summary TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+        UNIQUE(subscription_id, event_id)
+      );
+      CREATE INDEX IF NOT EXISTS deliveries_subscription ON deliveries(subscription_id, created_at);
+    `);
+  }
+
+  createDeliveryWebhook(input: Record<string, unknown>): void {
+    this.db.query("INSERT INTO delivery_webhooks(id,business_system_id,project_id,target_url,event_types,secret_ref,auth_kind,enabled,max_attempts,backoff_seconds,timeout_seconds,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)")
+      .run(String(input.id), String(input.businessSystemId), input.projectId ?? null, String(input.targetUrl), String(input.eventTypes), String(input.secretRef), String(input.authKind), input.enabled ? 1 : 0, Number(input.maxAttempts), Number(input.backoffSeconds), Number(input.timeoutSeconds), String(input.createdAt), String(input.updatedAt));
+  }
+
+  listDeliveryWebhooks(businessSystemId: string): Array<Record<string, unknown>> {
+    return this.db.query("SELECT * FROM delivery_webhooks WHERE business_system_id=? ORDER BY created_at,id").all(businessSystemId);
+  }
+
+  getDeliveryWebhook(id: string): Record<string, unknown> | undefined {
+    return this.db.query("SELECT * FROM delivery_webhooks WHERE id=?").get(id) as Record<string, unknown> | undefined;
+  }
+
+  updateDeliveryWebhook(id: string, input: Record<string, unknown>): void {
+    this.db.query("UPDATE delivery_webhooks SET target_url=?,event_types=?,secret_ref=?,auth_kind=?,enabled=?,max_attempts=?,backoff_seconds=?,timeout_seconds=?,updated_at=? WHERE id=?")
+      .run(String(input.targetUrl), String(input.eventTypes), String(input.secretRef), String(input.authKind), input.enabled ? 1 : 0, Number(input.maxAttempts), Number(input.backoffSeconds), Number(input.timeoutSeconds), String(input.updatedAt), id);
+  }
+
+  deleteDeliveryWebhook(id: string): boolean {
+    return Boolean(this.db.query("DELETE FROM delivery_webhooks WHERE id=?").run(id).changes);
+  }
+
+  listDeliveries(subscriptionId?: string): Array<Record<string, unknown>> {
+    return subscriptionId
+      ? this.db.query("SELECT * FROM deliveries WHERE subscription_id=? ORDER BY created_at,id").all(subscriptionId)
+      : this.db.query("SELECT * FROM deliveries ORDER BY created_at,id").all();
+  }
+
+  listRecoverableDeliveries(): Array<Record<string, unknown>> {
+    return this.db.query("SELECT * FROM deliveries WHERE status IN ('queued','delivering') ORDER BY created_at,id").all();
+  }
+
+  getDelivery(id: string): Record<string, unknown> | undefined {
+    return this.db.query("SELECT * FROM deliveries WHERE id=?").get(id) as Record<string, unknown> | undefined;
+  }
+
+  createDelivery(input: Record<string, unknown>): boolean {
+    try {
+      this.db.query("INSERT INTO deliveries(id,subscription_id,event_id,event_type,payload,status,attempts,created_at,updated_at) VALUES (?,?,?,?,?,'queued',0,?,?)")
+        .run(String(input.id), String(input.subscriptionId), String(input.eventId), String(input.eventType), String(input.payload), String(input.createdAt), String(input.updatedAt));
+      return true;
+    } catch (error) {
+      if (/UNIQUE|constraint/i.test(error instanceof Error ? error.message : String(error))) return false;
+      throw error;
+    }
+  }
+
+  updateDelivery(id: string, input: Record<string, unknown>): void {
+    this.db.query("UPDATE deliveries SET status=?,next_attempt_at=?,last_error=?,response_status=?,response_summary=?,updated_at=? WHERE id=?")
+      .run(String(input.status), input.nextAttemptAt ?? null, input.lastError ?? null, input.responseStatus ?? null, input.responseSummary ?? null, String(input.updatedAt), id);
+  }
+
+  markDeliveryQueued(id: string, updatedAt: string): void {
+    this.db.query("UPDATE deliveries SET status='queued',updated_at=? WHERE id=?").run(updatedAt, id);
+  }
+
+  markDeliveryDelivering(id: string, updatedAt: string): void {
+    this.db.query("UPDATE deliveries SET status='delivering',attempts=attempts+1,updated_at=? WHERE id=?").run(updatedAt, id);
+  }
+
+  markDeliveryDelivered(id: string, status: number, summary: string, updatedAt: string): void {
+    this.db.query("UPDATE deliveries SET status='delivered',response_status=?,response_summary=?,updated_at=? WHERE id=?").run(status, summary, updatedAt, id);
+  }
+
   listBusinessSystemSummaries() {
     type Summary = Pick<BusinessSystem, "id" | "name" | "status">;
     const rows = this.db.query<Summary & { description: string | null }>(

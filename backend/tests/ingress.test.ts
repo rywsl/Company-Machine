@@ -1,7 +1,15 @@
 import { describe, expect, test } from "bun:test";
+import { join } from "node:path";
 import { createApp } from "../src/server";
 
 describe("business ingress", () => {
+  test("AsyncIngressService uses AsyncBusinessStore Repository methods", async () => {
+    const source = await Bun.file(join(import.meta.dir, "..", "src", "ingress.ts")).text();
+    const start = source.indexOf("export class AsyncIngressService");
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(source.slice(start)).not.toContain("this.store.db");
+  });
+
   test("accepts HMAC JSON once and creates a material/run", async () => {
     const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false });
     const system = app.store.createBusinessSystem({ name: "Ingress system" });
