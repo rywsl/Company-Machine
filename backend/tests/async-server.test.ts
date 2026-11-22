@@ -7,7 +7,8 @@ import { createAsyncApp } from "../src/async-server";
 import { controlPlaneMode } from "../src/index";
 
 test("production defaults to the complete control loop and opts into async workers explicitly", () => {
-  expect(controlPlaneMode({ MAO_STORAGE_MODE: "production" })).toBe("full");
+  expect(() => controlPlaneMode({ MAO_STORAGE_MODE: "production" })).toThrow(/MAO_ASYNC_SQL=1/);
+  expect(controlPlaneMode({ MAO_STORAGE_MODE: "production", MAO_STATE_PROVIDER: "sqlite" })).toBe("full");
   expect(controlPlaneMode({ MAO_STORAGE_MODE: "production", MAO_ASYNC_SQL: "1" })).toBe("async");
 });
 
