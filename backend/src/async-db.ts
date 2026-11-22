@@ -258,6 +258,26 @@ export class AsyncBusinessStore {
         if (!isAlreadyApplied(error, "column")) throw error;
       }
     }
+    // The signal wake-up columns were added after the initial async schema.
+    // Backfill deterministic keys before adding the uniqueness boundary so an
+    // upgraded local database remains replay-safe.
+    const legacySignals = await this.db.query<{ id: string; run_id: string; unit_run_id: string; kind: string; summary: string; dedupe_key?: string; updated_at?: string; created_at: string }>(
+      "SELECT id,run_id,unit_run_id,kind,summary,dedupe_key,updated_at,created_at FROM operator_foreman_signals",
+    ).all();
+    for (const row of legacySignals) {
+      if (!row.dedupe_key) {
+        const key = `${row.run_id}:${row.unit_run_id}:${row.kind}:${row.summary}:${row.id}`;
+        await this.db.query("UPDATE operator_foreman_signals SET dedupe_key=?,updated_at=COALESCE(updated_at,?) WHERE id=?").run(key, row.created_at, row.id);
+      } else if (!row.updated_at) {
+        await this.db.query("UPDATE operator_foreman_signals SET updated_at=? WHERE id=?").run(row.created_at, row.id);
+      }
+    }
+    try {
+      const index = "CREATE UNIQUE INDEX IF NOT EXISTS async_signal_dedupe ON operator_foreman_signals(dedupe_key)";
+      await this.db.exec(this.dbDialect === "mysql" ? index.replace(" IF NOT EXISTS", "") : index);
+    } catch (error) {
+      if (!isAlreadyApplied(error, "index")) throw error;
+    }
     for (const statement of [
       "CREATE UNIQUE INDEX IF NOT EXISTS business_runs_external_id ON business_runs(business_system_id,external_id)",
       "CREATE UNIQUE INDEX IF NOT EXISTS business_runs_idempotency_key ON business_runs(business_system_id,idempotency_key)",
@@ -601,7 +621,7 @@ export class AsyncBusinessStore {
   /** Atomically claims one queued unit for an async worker. */
   async claimUnitRun(runId: string, unitId: string, sessionId: string): Promise<UnitRun | undefined> {
     const at = this.timestamp();
-    const result = await this.db.query("UPDATE unit_runs SET status='running',session_id=?,updated_at=? WHERE run_id=? AND unit_id=? AND status='queued'")
+    const result = await this.db.query("UPDATE unit_runs SET status='running',session_id=?,updated_at=? WHERE run_id=? AND unit_id=? AND status IN ('queued','waiting_resources')")
       .run(sessionId, at, runId, unitId);
     if (!result.changes) return undefined;
     return (await this.listUnitRuns(runId)).find((item) => item.unitId === unitId);

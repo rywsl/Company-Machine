@@ -158,7 +158,7 @@ export class AsyncOperatorCoordinator {
     const run = await this.options.store.getBusinessRun(runId);
     if (!run || this.closed) return;
     for (const queued of await this.options.store.listUnitRuns(runId)) {
-      if (this.closed || queued.status !== "queued") continue;
+      if (this.closed || (queued.status !== "queued" && queued.status !== "waiting_resources")) continue;
       const unit = await this.options.store.getBusinessUnit(queued.unitId);
       if (!unit || unit.kind !== "operator" || !unit.projectId) {
         await this.options.store.completeUnitRun(queued.id, "blocked", [], "operator-project-unavailable");
@@ -168,7 +168,7 @@ export class AsyncOperatorCoordinator {
       const profile = (profiles.find((item) => item.id === unit.harnessRuntime || item.runtime === unit.harnessRuntime && item.role === "operator")
         ?? profiles.find((item) => item.role === "operator")) as Profile | undefined;
       if (!profile) {
-        await this.options.store.completeUnitRun(queued.id, "blocked", [], "operator-harness-not-configured");
+        await this.options.store.completeUnitRun(queued.id, "waiting_resources", [], "operator-harness-not-configured");
         continue;
       }
       const claimed = await this.options.store.claimUnitRun(runId, unit.id, `${profile.runtime}:${queued.id}`);
