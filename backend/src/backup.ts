@@ -10,6 +10,7 @@ import { canonicalJson, SystemClock, utcIso, type Clock } from "./legacy/foundat
 import { readGovernedRegistry } from "./legacy/registry-config";
 import { ManagedDatabase } from "./sqlite";
 import { assertAllowedTable } from "./sql";
+import { resolveStorageProviderConfig } from "./providers";
 
 const format = "mao-backup/bun/1";
 const manifestName = "manifest.json";
@@ -202,6 +203,13 @@ function snapshotDatabase(source: string, target: string): void {
   } finally { db.close(); }
 }
 
+function assertSqliteBackupProvider(): void {
+  const config = resolveStorageProviderConfig();
+  if (config.state !== "sqlite") {
+    throw new FactoryError("BACKUP_UNSUPPORTED", "文件级 SQLite 备份不能用于远程状态 provider", { provider: config.state });
+  }
+}
+
 function sourceCorrupt(path: string): never {
   throw new FactoryError("BACKUP_SOURCE_CORRUPT", "源数据库或仓库文件无法备份", { path });
 }
@@ -382,6 +390,7 @@ async function restoreRegistryBundle(stage: string, registry: RegistryBundle): P
 }
 
 export async function createBackup(options: BackupOptions, destination: string): Promise<BackupManifest> {
+  assertSqliteBackupProvider();
   const root = resolve(options.root);
   const target = resolve(destination);
   const factory = join(root, factoryName);
@@ -523,6 +532,7 @@ function clearHostState(stage: string, name: string): boolean {
 }
 
 export async function restoreBackup(destination: string, root: string) {
+  assertSqliteBackupProvider();
   const source = resolve(destination);
   const target = resolve(root);
   availableTarget(target);
