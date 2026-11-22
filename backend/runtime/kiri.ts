@@ -1,6 +1,6 @@
 /** Kiri's Linux engine runs as a headless service on the host kernel. */
 
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { Clock } from "../src/legacy/foundation";
 
@@ -31,7 +31,27 @@ const SERVICE_SOCKET = "/run/kiri/docker.sock";
 // state directory. Keep the packaged service socket as the first choice, then
 // discover the headless path when this process runs inside the Kiri distro.
 const HEADLESS_SERVICE_SOCKET = "/var/lib/kiri-daemon/.kiri/run/docker.sock";
+const SERVICE_UNITS = ["/etc/systemd/system/kiri.service", "/usr/lib/systemd/system/kiri.service"];
 const NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/;
+
+/** Read the socket selected by an installed Kiri systemd unit. */
+export function parseKiriServiceSocket(unit: string): string | undefined {
+  const match = /^\s*Environment=KIRI_SOCKET=(\S+)\s*$/m.exec(unit);
+  const socket = match?.[1];
+  return socket && socket.startsWith("/") && !socket.includes("\u0000") ? socket : undefined;
+}
+
+function configuredServiceSocket(): string | undefined {
+  for (const path of SERVICE_UNITS) {
+    try {
+      const socket = parseKiriServiceSocket(readFileSync(path, "utf8"));
+      if (socket) return socket;
+    } catch {
+      // The service unit is optional. Continue with the packaged defaults.
+    }
+  }
+  return undefined;
+}
 
 function resolveLinuxSocket(): string {
   const candidates = [
@@ -41,6 +61,11 @@ function resolveLinuxSocket(): string {
   ].filter(Boolean);
   const existing = candidates.find((candidate) => existsSync(candidate));
   if (existing) return existing;
+  // A stopped native Linux service has no RuntimeDirectory, while its state
+  // directory may already exist. Read the unit before selecting the WSL
+  // private socket so a later systemd start probes the same endpoint.
+  const serviceSocket = configuredServiceSocket();
+  if (serviceSocket) return serviceSocket;
   // A stopped headless daemon has no socket yet, but its private run
   // directory still identifies the Kiri installation. Return that endpoint
   // so the distro supervisor can bring it up instead of invoking systemd for
