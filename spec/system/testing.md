@@ -510,3 +510,16 @@ await renderRegistry(dest, { images: await imageIds() });
 - **R13**：容器验收使用 Podman 或 Kiri 的实际运行时，依赖缺失进入失败状态，不把 Local fixture 结果冒充容器证据。
 - **R5**：构建上下文必须把 CRLF 换成 LF，否则 Linux 镜像里的 shebang 无法执行。
 - **S4**：digest 以本机 inspect 为准，写进报告，不写死在受保护的 yaml 里。
+
+## 10. 异步业务包和生产迁移验收
+
+异步业务包测试运行在 `MAO_ASYNC_SQL=1` 下，并使用 Promise-only provider。最小闭环包括以下断言。
+
+- 导出闭包包含选定业务的项目、Source、基础单元、DAG、Artifact、Material、Conversion 和文件摘要，且不包含运行队列、Harness session、主机路径或明文密钥。
+- 导入生成新的业务、项目、基础单元和记录标识，graph、lineage、inputs、outputs、Source 引用及文件授权全部重写，历史 Run 不进入执行队列。
+- 相同文件摘要的授权写入可重复执行，重复导入不会产生重复授权或重复 Blob。
+- 目标状态事务失败后状态完全回滚，只删除本次新写入且此前不存在的 Blob，源平台和共享 Blob 保持可用。
+- 导入后密钥申请重新处于 `requested`，目标平台需要重新配置官方 Harness。未知 `protection.envelope` 在安装前拒绝。
+- 生产 PostgreSQL、MySQL 和 S3 迁移通过业务包路径验证。文件级 Backup/Restore 在远程 provider 上必须返回 `BACKUP_UNSUPPORTED`。
+
+对应 Bun 测试位于 `backend/tests/async-portability.test.ts`。标准门禁还要运行真实 provider Harness，确保 SQLite、PostgreSQL 和 MySQL 的异步路径均无失败和隐藏跳过。

@@ -64,3 +64,15 @@ Legacy 兼容 Harness 通过同步 `StateDatabase` 注入 Legacy `Context`，覆
 ## 9. 风险与注意事项
 
 SQLite 专用 `PRAGMA`、JSON 函数和锁语义只能保留在 SQLite Provider、备份适配器或迁移适配器中。远程数据库验证失败时报告失败原因并停止兼容性 Harness。
+
+## 10. 异步业务包与生产迁移边界
+
+设置 `MAO_ASYNC_SQL=1` 时，业务包 export/import 必须通过 Promise-only `AsyncBusinessStore` 和活动 BlobProvider 执行。异步导入在目标状态事务中完成业务、项目、基础单元、Artifact、Material、Conversion 和文件授权的写入，并重写所有内部标识、graph、lineage、inputs、outputs 与 Source 引用。Run 只作为历史摘要导入，不重新排队。SecretProvider 只创建待配置申请，不迁移明文密钥。
+
+导入事务提交失败必须回滚状态，并清理本次新写入且此前不存在的 Blob。共享摘要和源平台数据不能被删除。导入前校验 package schema、文件闭集、摘要、isolation 和 protection envelope。未知保护 envelope 直接失败。该路径不得创建同步 `SqliteStore`，也不得以同步 provider 伪装 PostgreSQL 或 MySQL 成功。
+
+文件级 Backup/Restore 仅证明本地 SQLite 文件和本地 CAS 的一致性。PostgreSQL、MySQL 或 S3 生产数据通过业务包与 BlobProvider 的摘要校验迁移，调用文件备份接口时返回 `BACKUP_UNSUPPORTED`。迁移报告必须保留 provider、版本、摘要、行数和对象数量，且不得含 DSN、token 或密钥。
+
+## 11. 异步 Harness 验收
+
+兼容性 Harness 对异步导入导出至少验证新标识重映射、文件授权幂等、历史 Run 不入队、事务失败回滚和 Blob 清理。SQLite、PostgreSQL、MySQL 每个 provider 都必须执行这些断言，provider 不可用时报告 `PROVIDER_UNAVAILABLE` 并使 Harness 失败，不能使用隐藏 skip。
