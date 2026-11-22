@@ -5,6 +5,9 @@ import type { Artifact, BusinessConversion } from "./models";
 import { officialHarnesses, resolveHarnessExecutable } from "./harness";
 import { AsyncIngressService } from "./ingress";
 import { AsyncDeliveryWebhookManager } from "./delivery-webhooks";
+import { createAsyncDispatchers } from "./async-coordinators";
+import type { AcpSpawn } from "./acp";
+import type { OfficialSpawn } from "./harness";
 
 const headers = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
 const response = (value: unknown, status = 200): Response => new Response(JSON.stringify(value), { status, headers });
@@ -25,9 +28,16 @@ export interface AsyncDispatchers {
   /** External workers own official Harness execution. The async control plane only persists and dispatches durable IDs. */
   foreman?: (inboxId: string, store: AsyncBusinessStore) => Promise<void> | void;
   operator?: (runId: string, store: AsyncBusinessStore) => Promise<void> | void;
+  close?: () => Promise<void> | void;
 }
 
-export type AsyncBusinessAppOptions = AsyncStorageFactoryOptions & { dispatchers?: AsyncDispatchers };
+export type AsyncBusinessAppOptions = AsyncStorageFactoryOptions & {
+  dispatchers?: AsyncDispatchers;
+  cwd?: string;
+  spawn?: OfficialSpawn;
+  acpSpawn?: AcpSpawn;
+  ensureRuntime?: () => Promise<void>;
+};
 
 export interface AsyncServer {
   readonly app: AsyncBusinessApp;
@@ -39,6 +49,9 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   const storage = createAsyncStorageProviders(options);
   const storePromise = openAsyncBusinessStore(storage);
   const deliveryPromise = storePromise.then((store) => new AsyncDeliveryWebhookManager(store, storage.secret));
+  const dispatchersPromise = storePromise.then((store) => options.dispatchers ?? createAsyncDispatchers({
+    store, cwd: options.cwd, spawn: options.spawn, acpSpawn: options.acpSpawn, ensureRuntime: options.ensureRuntime,
+  }));
 
   const fetch = async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
@@ -48,8 +61,9 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     const method = request.method.toUpperCase();
     try {
       const business = await storePromise;
+      const dispatchers = await dispatchersPromise;
       const deliveries = await deliveryPromise;
-      const ingress = new AsyncIngressService(business, storage.secret, storage.blob, options.dispatchers?.operator);
+      const ingress = new AsyncIngressService(business, storage.secret, storage.blob, dispatchers.operator);
       const body = async () => textBody(request);
       const id = (value: string) => decodeURIComponent(value);
       const listLimit = (value: string | null, fallback = 50) => {
@@ -138,7 +152,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const metadata = input.feedback && typeof input.feedback === "string" ? { feedback: input.feedback, artifact_refs: Array.isArray(input.artifact_refs) ? input.artifact_refs : [], business_system_id: input.business_system_id } : {};
         if (metadata.feedback && typeof metadata.business_system_id === "string") await business.createImprovement({ businessSystemId: metadata.business_system_id, feedback: metadata.feedback, artifactRefs: metadata.artifact_refs });
         const queued = await business.enqueueForemanTalk({ body: input.text.trim(), role: "user", metadata });
-        if (options.dispatchers?.foreman) void Promise.resolve(options.dispatchers.foreman(queued.envelope.id, business)).catch(async (error) => {
+        if (dispatchers.foreman) void Promise.resolve(dispatchers.foreman(queued.envelope.id, business)).catch(async (error) => {
           await business.appendEvent("foreman.dispatch.failed", { inboxId: queued.envelope.id, reason: error instanceof Error ? error.message : String(error) });
         });
         return response({ state: "accepted", message: queued.message, foremanTurn: { id: queued.envelope.id, messageId: queued.message.id, status: "queued", cancellable: true, queuedAt: queued.envelope.queuedAt, businessStatus: queued.envelope.businessStatus } }, 202);
@@ -158,7 +172,19 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const input = await body();
         if (typeof input.runtime !== "string" || typeof input.role !== "string" || typeof input.model !== "string" || !input.model.trim()) return response({ error: "runtime, role, and model are required" }, 400);
         if (typeof input.api_key === "string" && input.api_key) return response({ error: "密钥必须通过项目资源请求写入保险箱" }, 400);
-        const profile = await business.saveHarnessProfile({ ...input, base_url: typeof input.base_url === "string" ? input.base_url : "", model: input.model.trim(), api_key_configured: Boolean(input.api_key_profile_id) });
+        const profile = await business.saveHarnessProfile({ ...input, base_url: typeof input.base_url === "string" ? input.base_url : "", model: input.model.trim(), secret_ref: typeof input.api_key_profile_id === "string" ? input.api_key_profile_id : undefined, api_key_configured: Boolean(input.api_key_profile_id) });
+        if (profile.role === "foreman" && dispatchers.foreman) {
+          for (const queued of await business.listForemanInbox(200)) {
+            if (queued.status === "queued") void Promise.resolve(dispatchers.foreman(queued.id, business)).catch(() => undefined);
+          }
+        }
+        if (profile.role === "operator" && dispatchers.operator) {
+          for (const system of await business.listBusinessSystems()) {
+            for (const run of await business.listBusinessRuns(system.id)) {
+              if (run.status === "queued" || run.status === "running") void Promise.resolve(dispatchers.operator(run.id, business)).catch(() => undefined);
+            }
+          }
+        }
         return response({ profile, foreman: { configured: profile.role === "foreman", setup_required: profile.role !== "foreman" } });
       }
       if (url.pathname === "/api/web/harnesses/verify" && method === "POST") {
@@ -244,7 +270,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const input = await body();
         if (typeof input.body !== "string" || !input.body.trim()) return response({ error: "body is required" }, 400);
         const queued = await business.enqueueForemanTalk({ body: input.body.trim(), role: typeof input.role === "string" ? input.role : "user", metadata: input.metadata && typeof input.metadata === "object" ? input.metadata as Record<string, unknown> : {} });
-        if (options.dispatchers?.foreman) void Promise.resolve(options.dispatchers.foreman(queued.envelope.id, business)).catch(async (error) => {
+        if (dispatchers.foreman) void Promise.resolve(dispatchers.foreman(queued.envelope.id, business)).catch(async (error) => {
           await business.appendEvent("foreman.dispatch.failed", { inboxId: queued.envelope.id, reason: error instanceof Error ? error.message : String(error) });
         });
         return response(queued, 202);
@@ -323,7 +349,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           if (error instanceof Error && error.message.includes("address different business runs")) return response({ error: error.message }, 409);
           throw error;
         }
-        if (!result.duplicate && options.dispatchers?.operator) void Promise.resolve(options.dispatchers.operator(result.run.id, business)).catch(async (error) => {
+        if (!result.duplicate && dispatchers.operator) void Promise.resolve(dispatchers.operator(result.run.id, business)).catch(async (error) => {
           await business.appendEvent("operator.dispatch.failed", { runId: result.run.id, reason: error instanceof Error ? error.message : String(error) });
         });
         return response({ ...result.run, idempotent_replay: result.duplicate }, result.duplicate ? 200 : 202);
@@ -338,7 +364,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const runId = id(runAction[1]);
         const run = runAction[2] === "dispatch" ? await business.authorizeBusinessRun(runId) : runAction[2] === "cancel" ? await business.cancelBusinessRun(runId) : await business.retryBusinessRun(runId);
         if (!run) return response({ error: "run was not found" }, 404);
-        if (runAction[2] === "dispatch" && options.dispatchers?.operator) void Promise.resolve(options.dispatchers.operator(runId, business));
+        if (runAction[2] === "dispatch" && dispatchers.operator) void Promise.resolve(dispatchers.operator(runId, business));
         return response(run);
       }
       const unitAction = url.pathname.match(/^\/api\/async\/runs\/([^/]+)\/units\/([^/]+)\/complete$/);
@@ -408,7 +434,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     }
   };
 
-  return { storage, store: storePromise, fetch, shutdown: async () => { await deliveryPromise.then((value) => value.close()); await storePromise.then((value) => value.close()); await closeAsyncStorage(storage); } };
+  return { storage, store: storePromise, fetch, shutdown: async () => { await dispatchersPromise.then((value) => value.close?.()); await deliveryPromise.then((value) => value.close()); await storePromise.then((value) => value.close()); await closeAsyncStorage(storage); } };
 }
 
 /** Starts the Promise-only control plane without constructing the sync server. */
