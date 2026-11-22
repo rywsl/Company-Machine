@@ -2,7 +2,7 @@ import type { StateDatabase } from "../state-database";
 import { canonicalJson, type Clock, type IdSource, utcIso } from "./foundation";
 import { FactoryError } from "./errors";
 import { assertIdentifier } from "../sql";
-import { ensureColumn, tableColumns } from "./schema";
+import { ensureColumn, hasTable, tableColumns } from "./schema";
 
 export type JobState = "PENDING" | "PROVISIONING" | "RUNNING" | "AWAITING_APPROVAL" | "AWAITING_FOREMAN" | "GATING" | "SEALED" | "REJECTED" | "FAILED" | "DEAD";
 export type JobPhase = "propose" | "execute";
@@ -72,7 +72,7 @@ export function dumpJob(job: Job): Record<string, unknown> {
 /** Append a job event with a provider-neutral durable sequence. */
 export function appendJobEvent(db: StateDatabase, ids: IdSource, jobId: string, kind: string, data: unknown, at: string): void {
   ensureColumn(db, "job_events", "seq", "INTEGER");
-  db.exec("CREATE TABLE IF NOT EXISTS legacy_sequences (name TEXT PRIMARY KEY, value INTEGER NOT NULL)");
+  if (!hasTable(db, "legacy_sequences")) db.exec("CREATE TABLE legacy_sequences (name TEXT PRIMARY KEY, value INTEGER NOT NULL)");
   if (!db.query("SELECT 1 FROM legacy_sequences WHERE name='job_events'").get()) {
     const current = Number(db.query<{ value: number }>("SELECT COALESCE(MAX(seq),0) AS value FROM job_events").get()?.value ?? 0);
     db.query("INSERT INTO legacy_sequences(name,value) VALUES ('job_events',?)").run(current);

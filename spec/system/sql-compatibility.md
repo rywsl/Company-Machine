@@ -42,6 +42,8 @@ Warehouse 的 `payload_files.position` 保存 Bean 内容寻址所需的 UTF-8 �
 
 `--all` 按 SQLite、PostgreSQL、MySQL 顺序执行并分别关闭连接池，避免兼容性结果依赖跨 provider 的连接池并发。CLI 入口使用显式事件循环保持并在报告写出后退出，确保 Bun.SQL MySQL 连接池在 Windows 和 Linux 上都能完成异步查询。MySQL 的 `trigger` 保留字只由 Provider 在忽略字符串、注释和已有引用后转义，业务 Repository 继续使用统一字段名。MySQL schema 的索引和默认值转换只存在于异步迁移边界，重复初始化视为成功。
 
+Legacy CLI provider 的 `MAO_*_COMMAND_PREFIX` 是受控参数数组，provider 仍负责把实际命令放在固定位置，数组可用于 `podman exec` 或 Kiri 入口。MySQL 兼容层在 provider 内处理 `TEXT` 默认值、索引列长度、保留字 `trigger`、`by`、`key`、空值输出、部分索引和单例检查约束，不改变 Repository 的统一 SQL。Legacy 的布尔列从远程文本结果转换为显式 `0/1` 语义，避免把字符串 `"0"` 当作真值。
+
 ## 6. 错误
 
 动态 SQL 值、未校验标识符、Provider 边界外的 `Bun.SQL.unsafe`、方言不兼容或真实数据库不可用都必须失败。测试不得使用隐藏 skip。
