@@ -1,5 +1,5 @@
 import { EventBus } from "./event-bus";
-import { SqliteStore, type AssetCursor } from "./db";
+import { BUSINESS_RECORD_SCHEMA, SqliteStore, type AssetCursor } from "./db";
 import { UnavailableVaultStore, VaultStore, type VaultAccess } from "./vault";
 import { exportBusinessSystem, exportBusinessSystemAsync, importBusinessSystem } from "./business-portability";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
@@ -34,7 +34,7 @@ import { readGovernedRegistry } from "./legacy/registry-config";
 import { loadSnapshot, type Snapshot } from "./legacy/snapshot";
 import { RuntimeRevisionStore } from "./runtime-revisions";
 import { IngressService } from "./ingress";
-import { DeliveryWebhookManager, DELIVERY_EVENT_TYPES, type DeliveryAuthKind } from "./delivery-webhooks";
+import { DeliveryWebhookManager, DELIVERY_EVENT_TYPES, type DeliveryAuthKind, type DeliveryEventType } from "./delivery-webhooks";
 
 function defaultHeaders(): Record<string, string> {
   return { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
@@ -983,7 +983,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     if (ingressRequestMatch && request.method === "GET") {
       const item = ingress.get(decodeURIComponent(ingressRequestMatch[1]));
       if (!item) return response({ error: "ingress request was not found" }, 404);
-      if (principal?.scoped && !canAccessBusinessSystem(principal, item.businessSystemId)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
+      if (principal?.scoped && !canAccessBusinessSystem(principal, store, item.businessSystemId)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
       return response(item);
     }
     const ingressRequestAction = url.pathname.match(/^\/api\/v1\/ingress\/([^/]+)\/(retry|cancel)$/);
@@ -1331,7 +1331,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以修改交付回调" }, 403);
       if (request.method === "DELETE") { deliveries.delete(id); events.publish("delivery-webhook.deleted", { id, businessSystemId: existing.businessSystemId }); return response({ deleted: true, id }); }
       try {
-        const body = await readJson(request); const updated = deliveries.update(id, { targetUrl: typeof body.target_url === "string" ? body.target_url : undefined, eventTypes: Array.isArray(body.event_types) ? body.event_types.filter((item: unknown): item is string => typeof item === "string") : undefined, secretRef: typeof body.secret_ref === "string" ? body.secret_ref : undefined, authKind: body.auth_kind === "bearer" || body.auth_kind === "hmac-sha256" ? body.auth_kind as DeliveryAuthKind : undefined, enabled: typeof body.enabled === "boolean" ? body.enabled : undefined, maxAttempts: typeof body.max_attempts === "number" ? body.max_attempts : undefined, backoffSeconds: typeof body.backoff_seconds === "number" ? body.backoff_seconds : undefined, timeoutSeconds: typeof body.timeout_seconds === "number" ? body.timeout_seconds : undefined });
+        const body = await readJson(request); const updated = deliveries.update(id, { targetUrl: typeof body.target_url === "string" ? body.target_url : undefined, eventTypes: Array.isArray(body.event_types) ? body.event_types.filter((item: unknown): item is DeliveryEventType => typeof item === "string" && DELIVERY_EVENT_TYPES.includes(item as DeliveryEventType)) : undefined, secretRef: typeof body.secret_ref === "string" ? body.secret_ref : undefined, authKind: body.auth_kind === "bearer" || body.auth_kind === "hmac-sha256" ? body.auth_kind as DeliveryAuthKind : undefined, enabled: typeof body.enabled === "boolean" ? body.enabled : undefined, maxAttempts: typeof body.max_attempts === "number" ? body.max_attempts : undefined, backoffSeconds: typeof body.backoff_seconds === "number" ? body.backoff_seconds : undefined, timeoutSeconds: typeof body.timeout_seconds === "number" ? body.timeout_seconds : undefined });
         return response(updated);
       } catch (error) { return response({ code: "DELIVERY_WEBHOOK_INVALID", message: error instanceof Error ? error.message : "invalid delivery webhook" }, 400); }
     }

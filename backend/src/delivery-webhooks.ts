@@ -68,9 +68,19 @@ export class DeliveryWebhookManager {
     this.clock = clock;
     this.ensureSchema();
     this.unsubscribe = events.subscribe((event) => { void this.enqueueEvent(event); });
+    void this.recover();
   }
 
   close(): void { this.closed = true; this.unsubscribe(); }
+
+  private async recover(): Promise<void> {
+    const rows = this.store.db.query("SELECT * FROM deliveries WHERE status IN ('queued','delivering') ORDER BY created_at,id").all() as DbRow[];
+    for (const row of rows) {
+      const record = this.delivery(row);
+      if (record.status === "delivering") this.store.db.query("UPDATE deliveries SET status='queued',updated_at=? WHERE id=?").run(this.store.timestamp(), record.id);
+      void this.deliver({ ...record, status: "queued" });
+    }
+  }
 
   private ensureSchema(): void {
     this.store.db.exec(`
@@ -136,7 +146,7 @@ export class DeliveryWebhookManager {
     return this.get(id);
   }
 
-  delete(id: string): boolean { return this.store.db.query("DELETE FROM delivery_webhooks WHERE id=?").run(id).changes > 0; }
+  delete(id: string): boolean { const result = this.store.db.query("DELETE FROM delivery_webhooks WHERE id=?").run(id); return (result.changes ?? 0) > 0; }
 
   getDelivery(id: string): DeliveryRecord | undefined {
     const row = this.store.db.query("SELECT * FROM deliveries WHERE id=?").get(id) as any;
@@ -207,7 +217,8 @@ export class DeliveryWebhookManager {
     const payload = this.payloadFor(event);
     const systemId = payload.business_system_id;
     if (typeof systemId !== "string") return;
-    for (const subscription of this.list(systemId).filter((item) => item.enabled && item.eventTypes.includes(eventType)
+    const normalizedEventType = eventType as DeliveryEventType;
+    for (const subscription of this.list(systemId).filter((item) => item.enabled && item.eventTypes.includes(normalizedEventType)
       && (!item.projectId || item.projectId === payload.project_id))) {
       const id = this.store.uuid(); const now = this.store.timestamp();
       const deliveryPayload = { ...payload, delivery_id: id };
@@ -269,6 +280,7 @@ export class AsyncDeliveryWebhookManager {
   private readonly unsubscribe: () => void;
   constructor(private readonly store: AsyncBusinessStore, private readonly secrets: SecretProvider, private readonly fetcher: typeof fetch = fetch) {
     this.unsubscribe = store.onEvent((event) => this.enqueue(event));
+    void this.recover();
   }
   async close(): Promise<void> { this.unsubscribe(); }
   private async init(): Promise<void> {
@@ -278,6 +290,15 @@ export class AsyncDeliveryWebhookManager {
     ]) await this.store.db.exec(sql);
   }
   private async ready() { await this.init(); }
+  private async recover(): Promise<void> {
+    await this.ready();
+    const rows = await this.store.db.query("SELECT * FROM deliveries WHERE status IN ('queued','delivering') ORDER BY created_at,id").all();
+    for (const row of rows) {
+      const record = this.delivery(row);
+      if (record.status === "delivering") await this.store.db.query("UPDATE deliveries SET status='queued',updated_at=? WHERE id=?").run(this.store.timestamp(), record.id);
+      void this.deliver({ ...record, status: "queued" });
+    }
+  }
   private subscription(row: any): DeliveryWebhookSubscription { return { id: row.id, businessSystemId: row.business_system_id, projectId: row.project_id ?? undefined, targetUrl: row.target_url, eventTypes: parse(row.event_types) ?? [], secretRef: row.secret_ref, authKind: row.auth_kind, enabled: Boolean(row.enabled), maxAttempts: Number(row.max_attempts), backoffSeconds: Number(row.backoff_seconds), timeoutSeconds: Number(row.timeout_seconds), createdAt: row.created_at, updatedAt: row.updated_at }; }
   private delivery(row: any): DeliveryRecord { return { id: row.id, subscriptionId: row.subscription_id, eventId: row.event_id, eventType: row.event_type, payload: parse(row.payload) ?? {}, status: row.status, attempts: Number(row.attempts), nextAttemptAt: row.next_attempt_at ?? undefined, lastError: row.last_error ?? undefined, responseStatus: row.response_status ?? undefined, responseSummary: row.response_summary ?? undefined, createdAt: row.created_at, updatedAt: row.updated_at }; }
   async create(input: { businessSystemId: string; projectId?: string; targetUrl: string; eventTypes: string[]; secretRef: string; authKind?: DeliveryAuthKind; maxAttempts?: number; backoffSeconds?: number; timeoutSeconds?: number }) { await this.ready(); if (!/^https?:\/\//i.test(input.targetUrl)) throw new Error("target_url must be an HTTP(S) URL"); const events = [...new Set(input.eventTypes)].filter((item): item is DeliveryEventType => (DELIVERY_EVENT_TYPES as readonly string[]).includes(item)); if (!events.length || !input.secretRef) throw new Error("event_types and secret_ref are required"); const now = this.store.timestamp(); const value: DeliveryWebhookSubscription = { id: this.store.uuid(), businessSystemId: input.businessSystemId, projectId: input.projectId, targetUrl: input.targetUrl, eventTypes: events, secretRef: input.secretRef, authKind: input.authKind ?? "hmac-sha256", enabled: true, maxAttempts: Math.max(1, Math.min(20, Math.trunc(input.maxAttempts ?? 5))), backoffSeconds: Math.max(1, Math.min(86400, Math.trunc(input.backoffSeconds ?? 30))), timeoutSeconds: Math.max(1, Math.min(300, Math.trunc(input.timeoutSeconds ?? 15))), createdAt: now, updatedAt: now }; await this.store.db.query("INSERT INTO delivery_webhooks(id,business_system_id,project_id,target_url,event_types,secret_ref,auth_kind,enabled,max_attempts,backoff_seconds,timeout_seconds,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)").run(value.id, value.businessSystemId, value.projectId ?? null, value.targetUrl, JSON.stringify(value.eventTypes), value.secretRef, value.authKind, 1, value.maxAttempts, value.backoffSeconds, value.timeoutSeconds, now, now); return value; }
