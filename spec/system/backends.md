@@ -108,6 +108,8 @@ export interface KmsProvider {
 
 `StateStatement` 只包含规范化 SQL、参数和业务操作名。业务层不能拼接方言 SQL。`ProviderStatus` 只返回 provider 名称、模式、可用状态、版本和非敏感原因。`VerificationReport` 只返回摘要、计数和不一致位置。
 
+业务 SQL 访问必须经过 `SqlStatement`、类型化 Repository 和 `backend/src/sql.ts` 的参数、标识符与方言 helper。`tools/sql-policy.ts` 在标准验证中扫描活动源码，`tools/sql-compatibility-harness.ts --all` 对 SQLite、PostgreSQL 和 MySQL 执行真实 provider 业务路径。
+
 `AsyncProviderStateDatabase` 将 `AsyncStateProvider` 暴露为 Promise-only 的查询、写入和事务接口。它不实现同步 `StateDatabase`，也不能被传给当前 `SqliteStore`。`AsyncBusinessStore` 和 `createAsyncApp` 通过这个边界处理业务系统、项目、基础单元、产物、运行、密钥申请、对话、Foreman 队列和事件。事务回调收到同一连接上下文，关闭操作必须等待池释放完成。`createAsyncStorageProviders` 不构造 `storage-sql.ts` 中的 CLI provider，也不调用 `Bun.spawnSync`。默认生产启动入口保持完整 `createApp/startServer`，因此官方 Foreman 与 Operator 执行链完整可用。设置 `MAO_ASYNC_SQL=1` 时才选择 `startAsyncServer`，由外部异步 worker 接管 Harness 执行。同步仓储仍只用于默认完整控制面和 legacy station 兼容边界。
 
 生产异步入口的 `/api/v1` 路径映射到同一 Promise-only 业务面。它提供业务系统和 DAG、项目导入与来源、基础单元、产物与文件授权、物料转换、Run 与 UnitRun、项目密钥申请和资源恢复、Foreman Talk 与 inbox、事件读取以及业务系统汇总查询的读写路由。Talk 写入先持久化 Foreman inbox，异步执行器或外部 Foreman worker 可以通过 claim/complete 接口接管轮次，关闭服务器不会丢失排队意图。生产路径不通过同步 `createApp` 或同步 SQL 适配器回退。

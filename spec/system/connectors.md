@@ -25,6 +25,8 @@ Bun 的脚本型 Source 和 Sink 使用现有工位执行器及已选容器运�
 
 Sink 的操作工超时或通过 `factoryctl fail` 声明失败时，Job 以 `SINK_OUTCOME_UNKNOWN` 终止。回执保持 `claimed`，同键后续 Job 继续受占键约束。错误的 `cause` 保存实际超时秒数或声明的原因。操作工成功退出后，Runner 优先读取 `receipt.json`。该文件须满足邮箱的普通文件和大小约束，并包含 UTF-8 JSON 对象。文件缺失时可使用冻结配方的回执模板。回执格式错误保留占键，并记录问题字段。
 
+活动 Bun Repository、ReceiptStore 和 Sink 兼容路径使用参数化 SQL。SQLite、PostgreSQL、MySQL 的 upsert、分页和事务差异由 Provider 处理，Sink 业务代码不直接调用 `Bun.SQL.unsafe`。
+
 核验退出码为 1 时，回执进入 `failed`，Job 的 `RECEIPT_UNVERIFIED` 保存核验说明。核验设施故障时回执保持 `published`，可通过 `factory receipt verify` 重新核验。重复运行同一产线时，已有 `verified` 回执的发布节点直接完成。可用 `factory job events JOB --kind sink.` 查看发布和去重证据。
 
 **不做什么**

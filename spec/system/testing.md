@@ -128,7 +128,8 @@ Kiri 厂长验收必须在 Linux 进程中执行。验收前用 `MAO_CONTAINER_R
 |---|---|
 | `backend/tests/api.test.ts` | 业务系统和项目接收、密钥保险箱与资源恢复、source-tool 资源就绪后的 UnitRun 恢复、资产限量与归档排序、对话入队及取消、SSE 分页回放与跨进程写入 |
 | `backend/tests/storage-providers.test.ts` | 默认本地 provider 选择、OpenBao KV/Transit HTTP 边界、S3 凭据错误、幂等读写与回滚删除、同步生产状态 provider 控制面接入，以及本地应用 provider 状态投影 |
-| `backend/tests/storage-bun-sql.test.ts` | Bun 原生 SQLite/PostgreSQL/MySQL 连接池、Promise-only 异步数据库边界、异步事务、占位符转换、迁移、provider fail-closed，以及异步工厂不构造同步 CLI SQL provider 的静态门禁 |
+| `backend/tests/storage-bun-sql.test.ts` | Bun 原生 SQLite/PostgreSQL/MySQL 连接池、Promise-only 异步数据库边界、异步事务、占位符转换、MySQL 保留标识符转义、迁移、provider fail-closed，以及异步工厂不构造同步 CLI SQL provider 的静态门禁 |
+| `tools/sql-compatibility-harness.ts` | 迁移后 schema 表和索引统计、参数安全、幂等 BusinessRun、Artifact/Material 和事件追加。真实 provider 不可用时失败且不产生隐藏 skip |
 | `backend/tests/async-db.test.ts` | Promise-only AsyncBusinessStore 的业务系统、项目、业务单元、物料、Run、密钥申请、对话、Foreman 队列和事件事务 |
 | `backend/tests/async-server.test.ts` | Promise-only async server 的业务系统、项目、Talk、Foreman、异步入站和幂等运行 HTTP 路由闭环 |
 | `backend/tests/ingress.test.ts` | 认证入站 Webhook、JSON Material、幂等重复请求、BusinessRun 触发、二进制 CAS 和文件下载 |

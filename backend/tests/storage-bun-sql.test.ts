@@ -61,6 +61,18 @@ test("Bun MySQL provider keeps question-mark placeholders and performs idempoten
   } finally { await provider.close(); }
 });
 
+test("Bun MySQL provider quotes reserved trigger identifiers without changing literals or comments", async () => {
+  const fake = new FakeSql();
+  const provider = new BunMysqlStateProvider({ dsn: "mysql://user:password@db.example/factory", client: fake });
+  try {
+    await provider.query("SELECT trigger, 'trigger' AS literal -- trigger\nFROM business_runs /* trigger */ WHERE id=? # trigger\n", ["run-1"]);
+    expect(fake.queries.at(-1)?.sql).toBe("SELECT `trigger`, 'trigger' AS literal -- trigger\nFROM business_runs /* trigger */ WHERE id=? # trigger\n");
+    expect(fake.queries.at(-1)?.params).toEqual(["run-1"]);
+    await provider.execute("CREATE TRIGGER audit_trigger AFTER INSERT ON business_runs FOR EACH ROW SET @seen=1");
+    expect(fake.queries.at(-1)?.sql).toContain("CREATE TRIGGER audit_trigger");
+  } finally { await provider.close(); }
+});
+
 test("Bun SQL provider fails closed when DSN is absent or malformed", () => {
   expect(() => new BunPostgresStateProvider({ env: {} })).toThrow(/not configured/);
   expect(() => new BunMysqlStateProvider({ dsn: "postgres://wrong" })).toThrow(/DSN is invalid/);

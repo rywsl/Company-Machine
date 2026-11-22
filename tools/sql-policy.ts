@@ -3,7 +3,7 @@ import { relative } from "node:path";
 
 const sqlCall = /\b(?:query|unsafe|exec|execute|prepare)\s*\(/g;
 const interpolation = /\$\{([^}]+)\}/g;
-const safeInterpolation = /(?:\.map\s*\(\s*[^=]*=>\s*["']\?["']\s*\)\s*\.join\s*\(|assert(?:Allowed|Identifier)|buildInClause|identifier\s*\(|(?:names|placeholders|safeTable|safeColumn|definition|definitions)\b)/;
+const safeInterpolation = /(?:\.map\s*\(\s*[^=]*=>\s*["']\?["']\s*\)\s*\.join\s*\(|assert(?:Allowed|Identifier)|buildInClause|identifier\s*\(|(?:names|placeholders|safeTable|safeColumn|triggerColumn|definition|definitions)\b)/;
 const sqlKeyword = /\b(?:SELECT|INSERT|UPDATE|DELETE|ALTER|CREATE|DROP)\b/i;
 
 export const sqlBoundaryFiles = new Set([

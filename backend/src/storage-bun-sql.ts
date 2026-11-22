@@ -125,9 +125,82 @@ function postgresPlaceholders(sql: string): string {
   return result;
 }
 
+/** Quote MySQL's reserved `TRIGGER` identifier without touching values or comments. */
+function mysqlIdentifiers(sql: string): string {
+  let result = "";
+  let quote: string | undefined;
+  let lineComment = false;
+  let blockComment = false;
+  for (let index = 0; index < sql.length; index += 1) {
+    const character = sql[index];
+    const next = sql[index + 1];
+    if (lineComment) {
+      result += character;
+      if (character === "\n") lineComment = false;
+      continue;
+    }
+    if (blockComment) {
+      result += character;
+      if (character === "*" && next === "/") {
+        result += next;
+        index += 1;
+        blockComment = false;
+      }
+      continue;
+    }
+    if (quote) {
+      result += character;
+      if (character === quote) {
+        if (next === quote) {
+          result += next;
+          index += 1;
+        } else quote = undefined;
+      }
+      continue;
+    }
+    if ((character === "'" || character === '"' || character === "`") && !quote) {
+      quote = character;
+      result += character;
+      continue;
+    }
+    if (character === "-" && next === "-") {
+      result += "--";
+      index += 1;
+      lineComment = true;
+      continue;
+    }
+    if (character === "/" && next === "*") {
+      result += "/*";
+      index += 1;
+      blockComment = true;
+      continue;
+    }
+    if (character === "#") {
+      result += character;
+      lineComment = true;
+      continue;
+    }
+    if ((character === "t" || character === "T") && sql.slice(index, index + 7).toLowerCase() === "trigger") {
+      const previous = sql[index - 1];
+      const after = sql[index + 7];
+      if (!previous?.match(/[A-Za-z0-9_$]/) && !after?.match(/[A-Za-z0-9_$]/)) {
+        const preceding = result.match(/(?:CREATE|DROP|ALTER)\s*$/i);
+        if (!preceding) {
+          result += "`trigger`";
+          index += 6;
+          continue;
+        }
+      }
+    }
+    result += character;
+  }
+  return result;
+}
+
 function translate(kind: AsyncStateProvider["kind"], sql: string): string {
   const statement = sql.replace(/;\s*$/, "");
-  return kind === "postgres" ? postgresPlaceholders(statement) : statement;
+  if (kind === "postgres") return postgresPlaceholders(statement);
+  return kind === "mysql" ? mysqlIdentifiers(statement) : statement;
 }
 
 function resultMetadata(result: unknown): { changes: number; lastInsertRowid?: number } {

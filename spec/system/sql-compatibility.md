@@ -14,7 +14,7 @@ Repository 依赖 `AsyncStateDatabase`、同步 `StateDatabase` 和 Provider 的
 
 ## 4. 数据格式
 
-兼容性报告使用 `mao.sql-compatibility/1`，只包含 provider、版本、迁移摘要、测试计数、安全状态和失败码，不包含 DSN 或凭据。
+兼容性报告使用 `mao.sql-compatibility/1`，只包含 provider、版本、迁移摘要、迁移后的表和索引计数、测试计数、安全状态和失败码，不包含 DSN 或凭据。表和索引统计在迁移完成后读取，不能用迁移前的空库计数代替。
 
 ## 5. 行为
 
@@ -23,6 +23,8 @@ Repository 只创建固定 SQL 模板与参数数组。SQLite、PostgreSQL 和 M
 `tools/sql-compatibility-harness.ts --database sqlite|postgres|mysql|all` 运行真实数据库路径。SQLite 使用 Bun.SQL 内存数据库，PostgreSQL 和 MySQL 使用 `MAO_POSTGRES_DSN` 与 `MAO_MYSQL_DSN`。Harness 覆盖业务系统、项目、Artifact、Material、BusinessRun、幂等键和事件追加，并输出迁移摘要、schema 统计、安全检查和业务路径计数。缺失或不可用的真实 provider 使命令失败，`skipped` 保持为零。
 
 SQL policy 运行在 `bun run verify:bun` 中。所有 HTTP、Webhook、Foreman mailbox、Operator signal、CLI、Artifact、Material 和交付配置值都只能进入参数数组。固定 schema 内部的动态标识符也必须经过 `assertIdentifier` 或 allowlist 校验。
+
+`--all` 按 SQLite、PostgreSQL、MySQL 顺序执行并分别关闭连接池，避免兼容性结果依赖跨 provider 的连接池并发。CLI 入口使用显式事件循环保持并在报告写出后退出，确保 Bun.SQL MySQL 连接池在 Windows 和 Linux 上都能完成异步查询。MySQL 的 `trigger` 保留字只由 Provider 在忽略字符串、注释和已有引用后转义，业务 Repository 继续使用统一字段名。MySQL schema 的索引和默认值转换只存在于异步迁移边界，重复初始化视为成功。
 
 ## 6. 错误
 

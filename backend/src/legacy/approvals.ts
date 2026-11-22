@@ -4,6 +4,7 @@ import { parseRuleModule } from "../../mrl/rules";
 import { BOOL, DYN, NUM, STRING, record } from "../../mrl/types";
 import type { Context } from "./context";
 import { FactoryError } from "./errors";
+import { assertIdentifier } from "../sql";
 import { proposalPayload, type ProposalPayload } from "./factoryctl";
 import { canonicalJson, parseDuration, utcIso } from "./foundation";
 import { JobStore } from "./jobs";
@@ -132,7 +133,7 @@ export class Approvals {
         route: "TEXT NOT NULL DEFAULT 'foreman'", payload: "TEXT NOT NULL DEFAULT '{}'", deadline: "TEXT",
         decision: "TEXT", decided_by: "TEXT", mailbox_request_id: "TEXT",
       })) {
-        if (!columns.has(column)) db.exec("ALTER TABLE approvals ADD COLUMN " + column + " " + definition);
+        if (!columns.has(column)) db.exec(`ALTER TABLE approvals ADD COLUMN ${assertIdentifier(column, "column")} ${definition}`);
       }
       db.exec(`
         CREATE UNIQUE INDEX IF NOT EXISTS approvals_mailbox ON approvals(job_id, attempt, mailbox_request_id);
