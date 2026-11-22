@@ -233,9 +233,11 @@ export class SqliteStore {
       );
       CREATE TABLE IF NOT EXISTS business_runs (
         id TEXT PRIMARY KEY, business_system_id TEXT NOT NULL, status TEXT NOT NULL,
-        trigger TEXT NOT NULL, metadata TEXT NOT NULL DEFAULT '{}',
+        trigger TEXT NOT NULL, metadata TEXT NOT NULL DEFAULT '{}', external_id TEXT,
+        idempotency_key TEXT,
         created_at TEXT NOT NULL, updated_at TEXT NOT NULL
       );
+      -- Business run identity indexes are created after additive migrations below.
       CREATE TABLE IF NOT EXISTS business_run_dispatch (run_id TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS business_run_graphs (run_id TEXT PRIMARY KEY, edges TEXT NOT NULL, nodes TEXT, edges_indexed INTEGER NOT NULL DEFAULT 0);
       CREATE TABLE IF NOT EXISTS business_run_edges (
@@ -340,6 +342,10 @@ export class SqliteStore {
     this.db.query("UPDATE harness_profiles SET execution_mode=CASE WHEN role='foreman' THEN 'trusted_container' ELSE 'native_host' END WHERE execution_mode IS NULL").run();
     this.addColumnIfMissing("business_run_graphs", "edges_indexed", "INTEGER NOT NULL DEFAULT 0");
     this.addColumnIfMissing("business_run_graphs", "nodes", "TEXT");
+    this.addColumnIfMissing("business_runs", "external_id", "TEXT");
+    this.addColumnIfMissing("business_runs", "idempotency_key", "TEXT");
+    this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS business_runs_external_id ON business_runs(business_system_id, external_id)");
+    this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS business_runs_idempotency_key ON business_runs(business_system_id, idempotency_key)");
     this.addColumnIfMissing("machine_attempts", "owner_token", "TEXT");
     this.addColumnIfMissing("foreman_outbox", "started_at", "TEXT");
     this.addColumnIfMissing("foreman_outbox", "queued_at", "TEXT");
@@ -608,17 +614,31 @@ export class SqliteStore {
     return row ? this.businessUnitFromRow(row) : undefined;
   }
 
-  createBusinessRun(businessSystemId: string, trigger = "manual", metadata: Record<string, unknown> = {}, inputs: string[] = [], dispatch = false): BusinessRun | undefined {
-    return this.db.transaction(() => {
+  findBusinessRun(input: { businessSystemId: string; externalId?: string; idempotencyKey?: string }): BusinessRun | undefined {
+    const row = input.idempotencyKey
+      ? this.db.query("SELECT * FROM business_runs WHERE business_system_id=? AND idempotency_key=?").get(input.businessSystemId, input.idempotencyKey)
+      : input.externalId
+      ? this.db.query("SELECT * FROM business_runs WHERE business_system_id=? AND external_id=?").get(input.businessSystemId, input.externalId)
+      : undefined;
+    return row ? this.businessRunFromRow(row) : undefined;
+  }
+
+  createBusinessRun(businessSystemId: string, trigger = "manual", metadata: Record<string, unknown> = {}, inputs: string[] = [], dispatch = false, identity: { externalId?: string; idempotencyKey?: string } = {}): BusinessRun | undefined {
+    const externalId = identity.externalId?.trim() || undefined;
+    const idempotencyKey = identity.idempotencyKey?.trim() || undefined;
+    const existing = this.findBusinessRun({ businessSystemId, externalId, idempotencyKey });
+    if (existing) return existing;
+    try {
+      return this.db.transaction(() => {
       if (!this.db.query("SELECT 1 FROM business_systems WHERE id = ?").get(businessSystemId)) return undefined;
       const units = this.listBusinessUnits(businessSystemId).filter((unit) => unit.status !== "archived");
       const graph = this.businessGraph(businessSystemId);
       const executionUnits = graph.nodes ? units.filter((unit) => graph.nodes!.has(unit.id)) : units;
       const timestamp = this.timestamp();
       const safeMetadata = redactStoredValue(metadata) as Record<string, unknown>;
-      const run: BusinessRun = { id: this.uuid(), businessSystemId, status: executionUnits.length ? "queued" : "failed", trigger, metadata: safeMetadata, createdAt: timestamp, updatedAt: timestamp };
-      this.db.query("INSERT INTO business_runs (id,business_system_id,status,trigger,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?)")
-        .run(run.id, businessSystemId, run.status, trigger, json(safeMetadata), timestamp, timestamp);
+      const run: BusinessRun = { id: this.uuid(), businessSystemId, externalId, idempotencyKey, status: executionUnits.length ? "queued" : "failed", trigger, metadata: safeMetadata, createdAt: timestamp, updatedAt: timestamp };
+      this.db.query("INSERT INTO business_runs (id,business_system_id,status,trigger,metadata,external_id,idempotency_key,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)")
+        .run(run.id, businessSystemId, run.status, trigger, json(safeMetadata), externalId ?? null, idempotencyKey ?? null, timestamp, timestamp);
       if (dispatch && run.status === "queued") this.authorizeBusinessRunDispatch(run.id);
       const edges = graph.edges;
       this.db.query("INSERT INTO business_run_graphs (run_id, edges, nodes) VALUES (?,?,?)")
@@ -628,7 +648,14 @@ export class SqliteStore {
       const serializedInputs = json(inputs);
       for (const unit of executionUnits) insert.run(this.uuid(), run.id, unit.id, serializedInputs, timestamp, timestamp);
       return run;
-    }).immediate();
+      }).immediate();
+    } catch (error) {
+      if (externalId || idempotencyKey) {
+        const duplicate = this.findBusinessRun({ businessSystemId, externalId, idempotencyKey });
+        if (duplicate) return duplicate;
+      }
+      throw error;
+    }
   }
 
   /**
@@ -1251,7 +1278,7 @@ export class SqliteStore {
   }
 
   private businessRunFromRow(row: any): BusinessRun {
-    return { id: row.id, businessSystemId: row.business_system_id, status: row.status, trigger: row.trigger, metadata: parseJson(row.metadata), createdAt: row.created_at, updatedAt: row.updated_at };
+    return { id: row.id, businessSystemId: row.business_system_id, externalId: row.external_id ?? undefined, idempotencyKey: row.idempotency_key ?? undefined, status: row.status, trigger: row.trigger, metadata: parseJson(row.metadata), createdAt: row.created_at, updatedAt: row.updated_at };
   }
 
   private unitRunFromRow(row: any): UnitRun {

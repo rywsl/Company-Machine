@@ -337,7 +337,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     });
   }
   const events = new EventBus(store);
-  const deliveries = new DeliveryWebhookManager(store, events, storage?.secret ?? new LocalSecretProvider(vault));
+  const deliveries = new DeliveryWebhookManager(store, events, storage?.secret ?? new LocalSecretProvider(vault), globalThis.fetch, store.clock);
   const runtimeRevisions = new RuntimeRevisionStore(store);
   const eventStreams = new AbortController();
   let uploadWarehouse: Warehouse | undefined;
@@ -798,9 +798,11 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     events,
     secret: storage.secret,
     blob: storage.blob,
+    clock: store.clock,
     createRun: (businessSystemId, trigger, metadata, refs, identity) => {
+      const existing = identity ? store.findBusinessRun({ businessSystemId, externalId: identity.externalId, idempotencyKey: identity.idempotencyKey }) : undefined;
       const run = store.createBusinessRun(businessSystemId, trigger, metadata, refs, true, identity);
-      if (run?.status === "queued") dispatchOperatorRun(run.id);
+      if (run?.status === "queued" && !existing) dispatchOperatorRun(run.id);
       return run ? { id: run.id } : undefined;
     },
   });
@@ -1265,7 +1267,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (!run) return response({ error: "business system was not found" }, 404);
       if (!existing) events.publish("business-run.created", { ...run, units: store.listUnitRuns(run.id) });
       if (kernel && !existing) events.publish("business-run.kernel.bound", { runId: run.id, ...kernelRunMetadata(kernel).kernel });
-      if (run.status === "queued" && dispatch) dispatchOperatorRun(run.id);
+      if (run.status === "queued" && dispatch && !existing) dispatchOperatorRun(run.id);
       return response({ ...publicBusinessRun(run), units: store.listUnitRuns(run.id).map(publicUnitRun), duplicate: Boolean(existing) }, existing ? 200 : 201);
     }
     const runMatch = url.pathname.match(/^\/api\/v1\/runs\/([^/]+)$/);
