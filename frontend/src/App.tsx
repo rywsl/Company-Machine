@@ -490,6 +490,7 @@ function BusinessRunsPanel({ businessSystemId, revision, bootstrap }: { business
   const improvements = (bootstrap.improvements ?? []).filter((item) => item.businessSystemId === businessSystemId).slice(-4).reverse();
   const revisions = (bootstrap.runtime_revisions ?? []).filter((item) => item.businessSystemId === businessSystemId).slice(-4).reverse();
   const controls = (bootstrap.runtime_controls ?? []).filter((item) => item.businessSystemId === businessSystemId).slice(-4).reverse();
+  const signals = (bootstrap.operator_signals ?? []).filter((item) => item.businessSystemId === businessSystemId).slice(-5).reverse();
   return <section className="panel business-runs-panel">
     <div className="panel-head"><div><span className="eyebrow">BUSINESS RUNS</span><h2>业务运行</h2></div><button type="button" className="secondary-button" onClick={() => void create()} disabled={loading}>开始运行</button></div>
     {message && <div className="context-note" role="status">{message}</div>}
@@ -506,11 +507,12 @@ function BusinessRunsPanel({ businessSystemId, revision, bootstrap }: { business
         </div>
       </div>;
     })}</div>}
-    {(improvements.length > 0 || revisions.length > 0 || controls.length > 0) && <div className="runtime-observation">
+    {(improvements.length > 0 || revisions.length > 0 || controls.length > 0 || signals.length > 0) && <div className="runtime-observation">
       <div className="panel-head"><div><span className="eyebrow">FOREMAN CHANGES</span><h3>产线调整</h3></div></div>
       {improvements.length > 0 && <div className="runtime-group"><strong>产物反馈</strong>{improvements.map((item) => <div className="runtime-row" key={item.id}><span>{item.feedback}</span><small>{item.decision ? `Foreman 已决定：${item.decision}` : "等待 Foreman 决定"} · {item.status}</small></div>)}</div>}
       {revisions.length > 0 && <div className="runtime-group"><strong>Machine / Operator revision</strong>{revisions.map((item) => <div className="runtime-row" key={item.id}><span>{item.targetKind === "machine" ? "Machine" : "Operator"} · {item.patchSummary}</span><small>{item.status}</small></div>)}</div>}
       {controls.length > 0 && <div className="runtime-group"><strong>运行控制</strong>{controls.map((item) => <div className="runtime-row" key={item.id}><span>{item.kind === "restart" ? "重启" : "热补丁"} · {item.targetKind === "machine" ? "Machine" : "Operator"}</span><small>{item.scope} · {item.status}</small></div>)}</div>}
+      {signals.length > 0 && <div className="runtime-group"><strong>Operator 信号</strong>{signals.map((item) => <div className="runtime-row" key={item.id}><span>{item.summary}</span><small>{item.severity} · {item.status}{item.requiredResource ? ` · 需要 ${item.requiredResource}` : ""}</small></div>)}</div>}
     </div>}
   </section>;
 }

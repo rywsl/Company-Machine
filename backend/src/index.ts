@@ -15,13 +15,19 @@ export * from "./storage";
 // Foreman adapters can validate predicates without importing the Python tree.
 export * from "../mrl";
 export * from "../runtime/kiri";
+
+export function controlPlaneMode(env: NodeJS.ProcessEnv = process.env): "full" | "async" {
+  return env.MAO_ASYNC_SQL === "1" ? "async" : "full";
+}
+
 import { startServer } from "./server";
 import { startAsyncServer } from "./async-server";
 
 if (import.meta.main) {
-  const app = process.env.MAO_STORAGE_MODE === "production" || process.env.MAO_ASYNC_SQL === "1"
-    ? await startAsyncServer()
-    : startServer();
+  // The default production entry keeps the complete Foreman/Operator control
+  // loop. MAO_ASYNC_SQL is an explicit Promise-only deployment mode for
+  // installations that provide an external Foreman/Operator worker.
+  const app = controlPlaneMode() === "async" ? await startAsyncServer() : startServer();
   console.log(`backend listening on ${app.server.url}`);
 }
 

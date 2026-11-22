@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SourceFetcher, SourceToolUnavailableError, githubArchiveApiUrl } from "../src/source-fetcher";
@@ -62,4 +62,24 @@ test("source fetcher rejects unsafe archive paths and unsupported repositories w
 test("source fetcher exposes a canonical GitHub metadata endpoint", () => {
   expect(githubArchiveApiUrl("https://github.com/openai/example.git")).toBe("https://api.github.com/repos/openai/example");
   expect(githubArchiveApiUrl("https://git.example.com/openai/example")).toBeUndefined();
+});
+
+test("source fetcher adopts a checkout prepared by the trusted Foreman", () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-source-fetcher-"));
+  const workspace = mkdtempSync(join(tmpdir(), "mao-foreman-workspace-"));
+  try {
+    const checkout = join(workspace, "project");
+    mkdirSync(checkout, { recursive: true });
+    writeFileSync(join(checkout, "README.md"), "prepared by foreman\n");
+    writeFileSync(join(checkout, ".mao-source.json"), JSON.stringify({ revision: "abc123", digest: "sha256:" + "a".repeat(64), tool: "git" }));
+    const fetcher = new SourceFetcher({ cacheRoot: root, gitExecutable: "" });
+    const adopted = fetcher.adopt("https://github.com/owner/repo.git", checkout);
+    expect(adopted?.revision).toBe("abc123");
+    expect(adopted?.tool).toBe("git");
+    expect(readFileSync(join(adopted!.checkout, "README.md"), "utf8")).toContain("prepared by foreman");
+    expect(fetcher.fetch("https://github.com/owner/repo.git")).resolves.toEqual(adopted);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(workspace, { recursive: true, force: true });
+  }
 });

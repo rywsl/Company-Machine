@@ -141,6 +141,27 @@ export class RuntimeRevisionStore {
     return this.fromRevision(this.store.db.query("SELECT * FROM runtime_revisions WHERE id=?").get(id) as any);
   }
 
+  /**
+   * Rolls an active revision back to its recorded parent. The target keeps its
+   * business identity while the revision history records the rollback.
+   */
+  rollbackRevision(id: string): RuntimeRevision | undefined {
+    const current = this.store.db.query("SELECT * FROM runtime_revisions WHERE id=?").get(id) as any;
+    if (!current) return undefined;
+    const parentId = typeof current.parent_revision_id === "string" ? current.parent_revision_id : undefined;
+    const parent = parentId
+      ? this.store.db.query("SELECT * FROM runtime_revisions WHERE id=? AND business_system_id=? AND target_kind=? AND target_id=?").get(parentId, current.business_system_id, current.target_kind, current.target_id) as any
+      : undefined;
+    const rolledAt = this.store.timestamp();
+    this.store.db.transaction(() => {
+      this.store.db.query("UPDATE runtime_revisions SET status='rolled_back', activated_at=? WHERE id=? AND status='active'").run(rolledAt, id);
+      if (parent) {
+        this.store.db.query("UPDATE runtime_revisions SET status='active', activated_at=? WHERE id=?").run(rolledAt, parent.id);
+      }
+    }).immediate();
+    return parent ? this.fromRevision(this.store.db.query("SELECT * FROM runtime_revisions WHERE id=?").get(parent.id) as any) : undefined;
+  }
+
   list(businessSystemId: string, targetKind?: RuntimeTargetKind, targetId?: string): RuntimeRevision[] {
     const clauses = ["business_system_id=?"];
     const params: unknown[] = [businessSystemId];

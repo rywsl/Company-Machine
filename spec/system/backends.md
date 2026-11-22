@@ -108,7 +108,9 @@ export interface KmsProvider {
 
 `StateStatement` 只包含规范化 SQL、参数和业务操作名。业务层不能拼接方言 SQL。`ProviderStatus` 只返回 provider 名称、模式、可用状态、版本和非敏感原因。`VerificationReport` 只返回摘要、计数和不一致位置。
 
-`AsyncProviderStateDatabase` 将 `AsyncStateProvider` 暴露为 Promise-only 的查询、写入和事务接口。它不实现同步 `StateDatabase`，也不能被传给当前 `SqliteStore`。`AsyncBusinessStore` 和 `createAsyncApp` 通过这个边界处理业务系统、项目、基础单元、产物、运行、密钥申请、对话、Foreman 队列和事件。事务回调收到同一连接上下文，关闭操作必须等待池释放完成。`createAsyncStorageProviders` 不构造 `storage-sql.ts` 中的 CLI provider，也不调用 `Bun.spawnSync`。生产启动入口选择 `startAsyncServer`，同步仓储只用于本地兼容和 legacy station 入口。
+`AsyncProviderStateDatabase` 将 `AsyncStateProvider` 暴露为 Promise-only 的查询、写入和事务接口。它不实现同步 `StateDatabase`，也不能被传给当前 `SqliteStore`。`AsyncBusinessStore` 和 `createAsyncApp` 通过这个边界处理业务系统、项目、基础单元、产物、运行、密钥申请、对话、Foreman 队列和事件。事务回调收到同一连接上下文，关闭操作必须等待池释放完成。`createAsyncStorageProviders` 不构造 `storage-sql.ts` 中的 CLI provider，也不调用 `Bun.spawnSync`。默认生产启动入口保持完整 `createApp/startServer`，因此官方 Foreman 与 Operator 执行链完整可用。设置 `MAO_ASYNC_SQL=1` 时才选择 `startAsyncServer`，由外部异步 worker 接管 Harness 执行。同步仓储仍只用于默认完整控制面和 legacy station 兼容边界。
+
+生产异步入口的 `/api/v1` 路径映射到同一 Promise-only 业务面。它提供业务系统和 DAG、项目导入与来源、基础单元、产物与文件授权、物料转换、Run 与 UnitRun、项目密钥申请和资源恢复、Foreman Talk 与 inbox、事件读取以及业务系统汇总查询的读写路由。Talk 写入先持久化 Foreman inbox，异步执行器或外部 Foreman worker 可以通过 claim/complete 接口接管轮次，关闭服务器不会丢失排队意图。生产路径不通过同步 `createApp` 或同步 SQL 适配器回退。
 
 当前 `SqliteStore`、`Warehouse` 和密钥读取路径通过适配器实现这些接口。`ProviderStateDatabase` 将带同步事务的 provider 查询、语句和事务映射到现有同步仓储表面。适配器必须保持已有调用方的行为和本地文件布局，远程事务必须保证事务内查询能看到此前写入。
 
@@ -152,7 +154,7 @@ SQLite、PostgreSQL 和 MySQL 都由 provider 边界选择。异步业务仓储�
 
 迁移器以规范迁移描述为输入，为每个 SQL provider 生成对应方言。业务层只能调用 `migrate()`、`transaction()`、`query()` 和 `verify()`。目标客户端、DSN 或方言不满足时返回 `PROVIDER_UNAVAILABLE` 或 `PROVIDER_CONFIG_INVALID`，不能伪装为 SQLite 已迁移。
 
-生产异步业务接入使用 `BunPostgresStateProvider` 或 `BunMysqlStateProvider`，本地异步业务接入使用 `BunSqliteStateProvider`。它们通过 Bun 原生 `Bun.SQL` 管理连接池，支持 `max`、空闲超时、连接超时、最长生命周期和 prepared statement 配置。异步业务仓储通过 `createAsyncStorageProviders` 选择 provider，`startAsyncServer` 暴露 Promise-only 控制面。同步 `StateProvider` 仅用于本地兼容和 legacy station，不进入生产异步启动路径。
+生产异步业务接入使用 `BunPostgresStateProvider` 或 `BunMysqlStateProvider`，本地异步业务接入使用 `BunSqliteStateProvider`。它们通过 Bun 原生 `Bun.SQL` 管理连接池，支持 `max`、空闲超时、连接超时、最长生命周期和 prepared statement 配置。异步业务仓储通过 `createAsyncStorageProviders` 选择 provider，`startAsyncServer` 在显式 `MAO_ASYNC_SQL=1` 模式暴露 Promise-only 控制面。默认生产入口仍选择完整 `createApp/startServer`，以保留 Foreman/Operator 执行链。
 
 ## 5. 行为
 
@@ -226,7 +228,7 @@ provider 改造按以下阶段提交。每一阶段都要同步更新本规范�
 3. PostgreSQL 和 MySQL State provider。完成受控客户端会话、事务批处理、迁移、占位符和方言边界。未安装或不可用时返回 provider 错误。
 4. S3 或 MinIO Blob provider。完成摘要校验、幂等写入、HEAD、读写和只读缓存。
 5. 迁移、status、verify 和活动 provider 指针。只有摘要、行数和对象数量校验通过才能写入指针。
-6. 业务控制面 active provider 接入。`createAsyncStorageProviders`、`AsyncBusinessStore` 和 `startAsyncServer` 使用 Bun.SQL Promise provider，生产 provider 不可用时 fail-closed。同步 `StateProvider.database` 只保留本地兼容与 legacy station 边界。
+6. 业务控制面 active provider 接入。显式 `MAO_ASYNC_SQL=1` 时，`createAsyncStorageProviders`、`AsyncBusinessStore` 和 `startAsyncServer` 使用 Bun.SQL Promise provider，生产 provider 不可用时 fail-closed。默认生产入口使用完整 `createApp/startServer`，同步 `StateProvider.database` 保留 Foreman/Operator 与 legacy station 的兼容执行边界。
 
 每阶段都保留默认本地路径。后续阶段失败不能改变已经可用的本地 provider。
 

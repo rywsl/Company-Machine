@@ -11,7 +11,6 @@ import { prepareProjectSources, type PreparedProjectSources } from "../src/proje
 import { Warehouse } from "../src/legacy/warehouse";
 import { createMaterialFileStage } from "../src/material-files";
 import { VaultStore } from "../src/vault";
-import { SourceToolUnavailableError } from "../src/source-fetcher";
 
 function processForRecord(ref = "cas://report-1", summary = "项目已完成构建"): OfficialProcess {
   const record = JSON.stringify({ type: "mao.record", record_type: "material", kind: "build.report", ref, title: "构建报告", summary, files: [{ ref: `${ref}:file`, path: "build/report.md" }] });
@@ -21,6 +20,11 @@ function processForRecord(ref = "cas://report-1", summary = "项目已完成构�
 
 function processForFailure(): OfficialProcess {
   const body = new TextEncoder().encode(`${JSON.stringify({ type: "error", text: "构建失败" })}\n`);
+  return { stdout: new ReadableStream({ start(controller) { controller.enqueue(body); controller.close(); } }), kill() {} };
+}
+
+function processForForemanSignal(): OfficialProcess {
+  const body = new TextEncoder().encode(`${JSON.stringify({ type: "operator.signal", kind: "resource_request", severity: "blocking", summary: "容器内缺少 Git", required_resource: "git", requested_action: "由 Foreman 准备 Git", requires_action: true })}\n`);
   return { stdout: new ReadableStream({ start(controller) { controller.enqueue(body); controller.close(); } }), kill() {} };
 }
 
@@ -194,13 +198,13 @@ describe("Bun business execution loop", () => {
     }
   });
 
-  test("persists missing source tools as a resource wait and exposes a resumable request", async () => {
+  test("pauses a container Operator when it asks Foreman for a missing source tool", async () => {
     const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false });
     const operator = new OperatorCoordinator({
       store: app.store,
       events: app.events,
-      prepareSources: async () => { throw new SourceToolUnavailableError("git", "https://git.example/private/repo"); },
-      spawn: () => { throw new Error("source preparation should wait before Harness startup"); },
+      spawn: () => processForForemanSignal(),
+      onForemanSignal: (signal) => { app.store.enqueueOperatorSignal(signal); },
     });
     try {
       const system = app.store.createBusinessSystem({ name: "Source tool wait" });
@@ -209,43 +213,34 @@ describe("Bun business execution loop", () => {
       const run = app.store.createBusinessRun(system.id)!;
       await operator.dispatch(run.id);
       const unit = app.store.listUnitRuns(run.id)[0];
-      expect(unit).toMatchObject({ status: "waiting_resources" });
-      const request = app.store.listSecretRequests().find((item) => item.projectId === project.id && item.metadata.kind === "source-tool");
-      expect(request).toMatchObject({ status: "requested", metadata: { kind: "source-tool", tool: "git", source: "https://git.example/private/repo" } });
-      expect(app.events.after().some(({ type }) => type === "source.tool.requested")).toBe(true);
+      expect(unit).toMatchObject({ status: "waiting_resources", error: "waiting-foreman-action" });
+      expect(app.store.listOperatorSignals(system.id).some((signal) => signal.kind === "resource_request" && signal.requiredResource === "git" && signal.status === "queued")).toBe(true);
     } finally {
       await operator.close();
       app.stop();
     }
   });
 
-  test("discards a project source preparation that finishes after the Operator deadline", async () => {
+  test("defers repository source preparation to the container Operator", async () => {
     const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false });
     let started = false;
-    let closed = 0;
-    let prepared!: (value: PreparedProjectSources) => void;
-    const preparing = new Promise<PreparedProjectSources>((resolve) => { prepared = resolve; });
     const operator = new OperatorCoordinator({
       store: app.store, events: app.events,
-      prepareSources: () => { started = true; return preparing; },
-      spawn: () => { throw new Error("Cannot start an expired Operator"); },
+      prepareSources: async () => { started = true; return undefined; },
+      spawn: () => processForFailure(),
     });
     try {
       const system = app.store.createBusinessSystem({ name: "Late source cleanup" });
       app.store.createIntake({ name: "Source", business_system_id: system.id, repo_url: "https://example.invalid/repo" });
       app.store.saveHarnessProfile({
         runtime: "codex", role: "operator", baseUrl: "", model: "fixture", mode: "session",
-        image: `registry.example/operator@sha256:${"a".repeat(64)}`, sessionTimeoutSeconds: 1,
+        image: `registry.example/operator@sha256:${"a".repeat(64)}`,
       });
       const run = app.store.createBusinessRun(system.id)!;
       await operator.dispatch(run.id);
-      expect(started).toBe(true);
-      expect(app.store.listUnitRuns(run.id)[0]).toMatchObject({ status: "failed", error: "SESSION_TIMEOUT" });
-      prepared({ facts: [], mounts: [], close: () => { closed += 1; } });
-      await preparing;
-      expect(closed).toBe(1);
+      expect(started).toBe(false);
+      expect(app.store.listUnitRuns(run.id)[0]).toMatchObject({ status: "failed" });
     } finally {
-      prepared({ facts: [], mounts: [], close() {} });
       await operator.close();
       app.stop();
     }

@@ -2,6 +2,7 @@ import type { EventBus } from "./event-bus";
 import type { SqliteStore } from "./db";
 import type { PrepareProjectSources } from "./project-source-mounts";
 import type { Project } from "./models";
+import type { RuntimeRevision } from "./runtime-revisions";
 
 export interface MachineExecutorOptions {
   store: SqliteStore;
@@ -15,6 +16,8 @@ export interface MachineExecutorOptions {
   prepareSources?: PrepareProjectSources;
   /** Records a portable source activation that downstream Operators can consume. */
   onActivated?: (project: Project, facts: readonly Record<string, unknown>[], machineId: string) => string[];
+  /** Reads the active Foreman revision for this business Machine. */
+  runtimeRevision?: (businessSystemId: string, machineId: string) => RuntimeRevision | undefined;
   onProgress?: (runId: string, completedUnitRunId: string) => void;
 }
 
@@ -102,6 +105,13 @@ export class MachineExecutor {
         } finally {
           prepared?.close();
         }
+      }
+      const revision = this.options.runtimeRevision?.(unit.businessSystemId, unit.id);
+      if (revision) {
+        sourceFacts = [...sourceFacts, {
+          kind: "runtime.revision",
+          revision: { id: revision.id, summary: revision.patchSummary, capabilities: revision.capabilities, configuration: revision.configuration },
+        }];
       }
       if (this.stopped || this.cancelledRuns.has(runId)) return;
       const outputs = this.options.onActivated?.(project, sourceFacts, unit.id) ?? [];

@@ -718,6 +718,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     store,
     events,
     prepareSources: prepareMachineSources,
+    runtimeRevision: (businessSystemId, machineId) => runtimeRevisions.getActive(businessSystemId, "machine", machineId),
     onActivated: (project, facts, machineId) => {
       const ref = `material://project-source/${project.id}`;
       const existing = store.listArtifacts(project.id).find((artifact) => artifact.ref === ref);
@@ -865,6 +866,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     }
     const businessSystemMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)$/);
     if (businessSystemMatch && request.method === "GET") {
+      if (principal?.scoped && !canAccessBusinessSystem(principal, store, businessSystemMatch[1])) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
       const system = store.getBusinessSystem(businessSystemMatch[1]);
       if (!system) return response({ error: "business system was not found" }, 404);
       const projects = store.listProjects(system.id);
@@ -873,11 +875,13 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     }
     const graphMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/graph$/);
     if (graphMatch && request.method === "GET") {
+      if (principal?.scoped && !canAccessBusinessSystem(principal, store, graphMatch[1])) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
       const system = store.getBusinessSystem(graphMatch[1]);
       if (!system) return response({ error: "business system was not found" }, 404);
       return response(portableValue(system.metadata.graph ?? graphProjection(store, "workarea", system.id)));
     }
     if (graphMatch && request.method === "POST") {
+      if (principal?.scoped && !canAccessBusinessSystem(principal, store, graphMatch[1])) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
       if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以更新业务 DAG" }, 403);
       const body = await readJson(request);
       if (!body.graph || typeof body.graph !== "object") return response({ error: "graph is required" }, 400);
@@ -890,6 +894,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     }
     const systemArtifactsMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/(artifacts|materials)$/);
     if (systemArtifactsMatch && request.method === "GET") {
+      if (principal?.scoped && !canAccessBusinessSystem(principal, store, systemArtifactsMatch[1])) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
       const system = store.getBusinessSystem(systemArtifactsMatch[1]);
       if (!system) return response({ error: "business system was not found" }, 404);
       const artifacts = store.listBusinessSystemArtifacts(system.id);
@@ -897,6 +902,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     }
     const conversionMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/conversions$/);
     if (conversionMatch && request.method === "GET") {
+      if (principal?.scoped && !canAccessBusinessSystem(principal, store, conversionMatch[1])) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
       if (!store.getBusinessSystem(conversionMatch[1])) return response({ error: "business system was not found" }, 404);
       return response(store.listBusinessConversions(conversionMatch[1]).map(publicConversion));
     }
@@ -917,6 +923,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     const improvementMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/improvements(?:\/([^/]+))?$/);
     if (improvementMatch && request.method === "GET") {
       const systemId = decodeURIComponent(improvementMatch[1]);
+      if (principal?.scoped && !canAccessBusinessSystem(principal, store, systemId)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
       if (!store.getBusinessSystem(systemId)) return response({ error: "business system was not found" }, 404);
       const item = improvementMatch[2] ? runtimeRevisions.getImprovement(decodeURIComponent(improvementMatch[2])) : undefined;
       if (improvementMatch[2]) return item && item.businessSystemId === systemId ? response(item) : response({ error: "improvement request was not found" }, 404);
@@ -925,6 +932,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     if (improvementMatch?.[2] && request.method === "PATCH") {
       if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以规划产物改进" }, 403);
       const systemId = decodeURIComponent(improvementMatch[1]);
+      if (principal?.scoped && !canAccessBusinessSystem(principal, store, systemId)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
       const improvementId = decodeURIComponent(improvementMatch[2]);
       const current = runtimeRevisions.getImprovement(improvementId);
       if (!current || current.businessSystemId !== systemId) return response({ error: "improvement request was not found" }, 404);
@@ -984,6 +992,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     if (improvementMatch && !improvementMatch[2] && request.method === "POST") {
       if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以提交产物改进请求" }, 403);
       const systemId = decodeURIComponent(improvementMatch[1]);
+      if (principal?.scoped && !canAccessBusinessSystem(principal, store, systemId)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
       if (!store.getBusinessSystem(systemId)) return response({ error: "business system was not found" }, 404);
       const body = await readJson(request);
       const feedback = typeof body.feedback === "string" ? redactText(body.feedback.trim()) : "";
@@ -1017,6 +1026,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     const revisionMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/runtime\/(revisions|controls)(?:\/([^/]+))?$/);
     if (revisionMatch && request.method === "GET") {
       const systemId = decodeURIComponent(revisionMatch[1]);
+      if (principal?.scoped && !canAccessBusinessSystem(principal, store, systemId)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
       if (!store.getBusinessSystem(systemId)) return response({ error: "business system was not found" }, 404);
       if (revisionMatch[2] === "revisions") return response(runtimeRevisions.list(systemId));
       const controls = runtimeRevisions.controls(systemId);
@@ -1026,6 +1036,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     if (revisionMatch && request.method === "POST") {
       if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以控制运行时" }, 403);
       const systemId = decodeURIComponent(revisionMatch[1]);
+      if (principal?.scoped && !canAccessBusinessSystem(principal, store, systemId)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
       if (!store.getBusinessSystem(systemId)) return response({ error: "business system was not found" }, 404);
       const body = await readJson(request);
       if (revisionMatch[2] === "revisions") {
@@ -1047,14 +1058,18 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     const controlStatusMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/runtime\/controls\/([^/]+)\/(apply|fail|cancel)$/);
     if (controlStatusMatch && request.method === "POST") {
       if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以更新运行时控制" }, 403);
-      const control = runtimeRevisions.controls(decodeURIComponent(controlStatusMatch[1])).find((item) => item.id === decodeURIComponent(controlStatusMatch[2]));
+      const controlSystemId = decodeURIComponent(controlStatusMatch[1]);
+      if (principal?.scoped && !canAccessBusinessSystem(principal, store, controlSystemId)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
+      const control = runtimeRevisions.controls(controlSystemId).find((item) => item.id === decodeURIComponent(controlStatusMatch[2]));
       if (!control) return response({ error: "runtime control was not found" }, 404);
       const status = controlStatusMatch[3] === "apply" ? "applied" : controlStatusMatch[3] === "fail" ? "failed" : "cancelled";
-      if (status === "applied" && control.kind === "restart") {
-        if (control.targetKind === "operator") await operator.restartUnit(control.targetId);
-        else await machineExecutor.restartUnit(control.targetId);
+      if (status === "applied" && control.kind === "restart" && control.scope !== "future") {
+        if (control.scope === "running") {
+          if (control.targetKind === "operator") await operator.restartUnit(control.targetId);
+          else await machineExecutor.restartUnit(control.targetId);
+        }
         for (const run of store.listBusinessRuns(control.businessSystemId)) {
-          if (run.status !== "failed") continue;
+          if (run.status !== "failed" || !store.listUnitRuns(run.id).some((unitRun) => unitRun.unitId === control.targetId)) continue;
           const retried = store.retryBusinessRun(run.id);
           if (retried) dispatchOperatorRun(retried.id);
         }
@@ -1672,10 +1687,11 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const improvements = visibleSystems.flatMap((systemId) => runtimeRevisions.listImprovements(systemId));
       const runtimeRevisionsView = visibleSystems.flatMap((systemId) => runtimeRevisions.list(systemId));
       const runtimeControls = visibleSystems.flatMap((systemId) => runtimeRevisions.controls(systemId));
+      const operatorSignals = visibleSystems.flatMap((systemId) => store.listOperatorSignals(systemId, 100));
       return response({ version: "backend-v1", connection: { state: "connected" }, status: { at: store.timestamp() },
         eventCursor, foremanTurns, pendingForemanReplies: foreman.pendingReplies(),
         graph: { factory: factoryGraph },
-        assets, logs, talk, improvements, runtime_revisions: runtimeRevisionsView, runtime_controls: runtimeControls,
+        assets, logs, talk, improvements, runtime_revisions: runtimeRevisionsView, runtime_controls: runtimeControls, operator_signals: operatorSignals,
         ...(assetPage && { assetTotal: assetPage.total, assetOlderCursor: "olderCursor" in assetPage ? assetPage.olderCursor : assetPage.older ? Buffer.from(JSON.stringify({ v: 1, ...assetPage.older })).toString("base64url") : null }),
         harnesses: projectedHarnesses, harness_profiles: projectedProfiles, secrets: secrets.map(publicSecretRequest),
         dependencies: { [provider]: runtimeDependency(health, provider), podman: provider === "podman" ? runtimeDependency(health, provider) : { state: "inactive", provider: "podman", message: "当前使用 Kiri" }, kiri: provider === "kiri" ? runtimeDependency(health, provider) : { state: "inactive", provider: "kiri", message: "当前使用 Podman" }, harnesses: officialHarnesses(allProfiles).map((item) => ({ id: item.id, name: item.name, state: item.available ? "available" : item.container_configured ? "configured" : "unavailable" })), storage: await probeStorageStatus(storage) },
