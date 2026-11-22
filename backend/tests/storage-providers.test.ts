@@ -213,11 +213,11 @@ test("SQL providers fail closed when their connection environment is absent", ()
 test("SQL CLI providers check and invoke a managed command prefix before the database client", () => {
   const postgres = new PostgresStateProvider({
     MAO_POSTGRES_DSN: "postgres://mao@127.0.0.1:5432/mao",
-    MAO_POSTGRES_COMMAND_PREFIX: JSON.stringify([process.execPath, "-e"]),
+    MAO_POSTGRES_COMMAND_PREFIX: JSON.stringify(["bun", "-e"]),
   });
   const mysql = new MysqlStateProvider({
     MAO_MYSQL_DSN: "mysql://mao@127.0.0.1:3306/mao",
-    MAO_MYSQL_COMMAND_PREFIX: JSON.stringify([process.execPath, "-e"]),
+    MAO_MYSQL_COMMAND_PREFIX: JSON.stringify(["bun", "-e"]),
   });
   expect(postgres.status()).toMatchObject({ kind: "postgres", available: true });
   expect(mysql.status()).toMatchObject({ kind: "mysql", available: true });
