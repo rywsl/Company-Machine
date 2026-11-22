@@ -1136,7 +1136,8 @@ describe("Foreman official Harness dispatch", () => {
       expect(app.store.getForemanMessage(queued.id)).toMatchObject({ status: "done" });
       expect(app.store.listTalkMessages().at(-1)?.body).toBe("Kimi CLI fallback 已完成");
       expect(cliArgv).toHaveLength(1);
-      expect(cliArgv[0]).toEqual(expect.arrayContaining(["kimi", "--model", "fixture", "--output-format", "stream-json", "--prompt"]));
+      const invocation = cliArgv[0]!;
+      for (const argument of ["kimi", "--model", "fixture", "--output-format", "stream-json", "--prompt"]) expect(invocation).toContain(argument);
     } finally {
       app.stop();
     }

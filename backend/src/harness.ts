@@ -492,6 +492,12 @@ function processCommand(
     }
     mounts.push("--mount", "type=bind,source=" + options.foremanWorkspace + ",target=/workspace");
   }
+  // Official Harness images are not required to ship the platform workdir.
+  // Give Operator sessions a private writable workspace while keeping the
+  // trusted Foreman workspace bind mount authoritative when one is supplied.
+  const workspaceTmpfs = image && options.foremanWorkspace === undefined
+    ? ["--tmpfs", "/workspace:rw,nosuid,size=256m"]
+    : [];
   const indexes = new Set<number>();
   if (options.projectSources?.length && (!image || !supportsLocalProjectMounts())) {
     throw new Error("Project source mounts require a local Linux container runtime");
@@ -511,6 +517,7 @@ function processCommand(
   const command = image
     ? [
       ...engine, "run", "--rm", "-i", "--init", "--pids-limit", "256", "--tmpfs", "/tmp:rw,nosuid,size=256m",
+      ...workspaceTmpfs,
       "--network", relay?.network ?? (network === "none" ? "none" : "bridge"),
       ...(options.trustedForeman ? ["--user", "0:0"] : ["--user", "10001:10001", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only"]),
       ...(containerName ? ["--name", containerName] : []), ...(relay ? ["--pull=never"] : []),

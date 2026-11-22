@@ -356,13 +356,6 @@ export class AsyncBusinessStore {
     return row ? { id: row.id, runId: row.run_id, unitId: row.unit_id, status: row.status, sessionId: row.session_id ?? undefined, inputs: JSON.parse(row.inputs), outputs: JSON.parse(row.outputs), error: row.error ?? undefined, createdAt: row.created_at, updatedAt: row.updated_at } : undefined;
   }
 
-  async completeUnitRun(id: string, status: UnitRun["status"], outputs: string[] = [], error?: string): Promise<UnitRun | undefined> {
-    const timestamp = this.timestamp();
-    await this.db.query("UPDATE unit_runs SET status=?,outputs=?,error=?,updated_at=? WHERE id=?").run(status, json(outputs), error ?? null, timestamp, id);
-    const row = await this.db.query("SELECT * FROM unit_runs WHERE id=?").get(id) as any;
-    return row ? { id: row.id, runId: row.run_id, unitId: row.unit_id, status: row.status, sessionId: row.session_id ?? undefined, inputs: JSON.parse(row.inputs), outputs: JSON.parse(row.outputs), error: row.error ?? undefined, createdAt: row.created_at, updatedAt: row.updated_at } : undefined;
-  }
-
   async getBusinessRun(id: string): Promise<BusinessRun | undefined> {
     const row = await this.db.query("SELECT * FROM business_runs WHERE id=?").get(id) as any;
     return row ? { id: row.id, businessSystemId: row.business_system_id, status: row.status, trigger: row.trigger, metadata: parseJson(row.metadata), createdAt: row.created_at, updatedAt: row.updated_at } : undefined;
