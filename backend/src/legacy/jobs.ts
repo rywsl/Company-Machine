@@ -76,6 +76,10 @@ export function appendJobEvent(db: StateDatabase, ids: IdSource, jobId: string, 
   if (!db.query("SELECT 1 FROM legacy_sequences WHERE name='job_events'").get()) {
     const current = Number(db.query<{ value: number }>("SELECT COALESCE(MAX(seq),0) AS value FROM job_events").get()?.value ?? 0);
     db.query("INSERT INTO legacy_sequences(name,value) VALUES ('job_events',?)").run(current);
+  } else {
+    const current = Number(db.query<{ value: number }>("SELECT COALESCE(MAX(seq),0) AS value FROM job_events").get()?.value ?? 0);
+    const sequence = Number(db.query<{ value: number }>("SELECT value FROM legacy_sequences WHERE name='job_events'").get()?.value ?? 0);
+    if (sequence < current) db.query("UPDATE legacy_sequences SET value=? WHERE name='job_events'").run(current);
   }
   db.query("UPDATE legacy_sequences SET value=value+1 WHERE name='job_events'").run();
   const seq = db.query<{ value: number }>("SELECT value FROM legacy_sequences WHERE name='job_events'").get()?.value;
