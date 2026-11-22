@@ -189,9 +189,9 @@ export class ReceiptStore {
   }
 
   forBean(beanId: string): Receipt[] {
-    return this.context.db.query<ReceiptRow>(`SELECT receipts.* FROM receipts WHERE EXISTS (
-      SELECT 1 FROM json_each(receipts.inputs) AS port JOIN json_each(port.value) AS bean WHERE bean.value=?
-    ) ORDER BY created_at,id`).all(beanId).map(decode);
+    return this.context.db.query<ReceiptRow>("SELECT receipts.* FROM receipts ORDER BY created_at,id").all()
+      .map(decode)
+      .filter((receipt) => Object.values(receipt.inputs).some((values) => values.includes(beanId)));
   }
 
   private update(id: string, op: string, states: readonly ReceiptStatus[], write: (current: Receipt, at: string) => void): Receipt {
