@@ -460,6 +460,16 @@ export class AsyncBusinessStore {
       machineRef: row.machine_ref ?? undefined, status: row.status, metadata: parseJson(row.metadata), createdAt: row.created_at, updatedAt: row.updated_at }));
   }
 
+  async getBusinessUnit(id: string): Promise<BusinessUnit | undefined> {
+    const row = await this.db.query("SELECT * FROM business_units WHERE id=?").get(id) as any;
+    return row ? {
+      id: row.id, businessSystemId: row.business_system_id, projectId: row.project_id ?? undefined,
+      kind: row.kind, name: row.name, harnessRuntime: row.harness_runtime ?? undefined,
+      model: row.model ?? undefined, machineRef: row.machine_ref ?? undefined, status: row.status,
+      metadata: parseJson(row.metadata), createdAt: row.created_at, updatedAt: row.updated_at,
+    } : undefined;
+  }
+
   async createArtifact(input: Omit<Artifact, "id" | "createdAt">): Promise<Artifact> {
     const value: Artifact = { ...input, id: this.uuid(), createdAt: this.timestamp() };
     await this.db.transaction(async (transaction) => {
@@ -583,6 +593,19 @@ export class AsyncBusinessStore {
   async getUnitRun(runId: string, id: string): Promise<UnitRun | undefined> {
     const row = await this.db.query("SELECT * FROM unit_runs WHERE run_id=? AND id=?").get(runId, id) as any;
     return row ? { id: row.id, runId: row.run_id, unitId: row.unit_id, status: row.status, sessionId: row.session_id ?? undefined, inputs: JSON.parse(row.inputs), outputs: JSON.parse(row.outputs), error: row.error ?? undefined, createdAt: row.created_at, updatedAt: row.updated_at } : undefined;
+  }
+
+  /** Atomically claims one queued unit for an async worker. */
+  async claimUnitRun(runId: string, unitId: string, sessionId: string): Promise<UnitRun | undefined> {
+    const at = this.timestamp();
+    const result = await this.db.query("UPDATE unit_runs SET status='running',session_id=?,updated_at=? WHERE run_id=? AND unit_id=? AND status='queued'")
+      .run(sessionId, at, runId, unitId);
+    if (!result.changes) return undefined;
+    return (await this.listUnitRuns(runId)).find((item) => item.unitId === unitId);
+  }
+
+  async noteUnitSession(id: string, sessionId: string): Promise<void> {
+    await this.db.query("UPDATE unit_runs SET session_id=?,updated_at=? WHERE id=?").run(sessionId, this.timestamp(), id);
   }
 
   async getBusinessRun(id: string): Promise<BusinessRun | undefined> {
@@ -793,6 +816,14 @@ export class AsyncBusinessStore {
     });
   }
 
+  async failForemanMessage(id: string, reason: string): Promise<ForemanEnvelope | undefined> {
+    const at = this.timestamp();
+    await this.db.query("UPDATE foreman_outbox SET status='failed',completed_at=?,last_event_at=?,business_status='failed',business_reason=? WHERE id=? AND status IN ('queued','claimed')")
+      .run(at, at, reason, id);
+    await this.appendEvent("foreman.message.failed", { id, reason });
+    return this.getForemanMessage(id);
+  }
+
   async recordOperatorSignal(input: Record<string, unknown>): Promise<Record<string, unknown>> {
     const value = {
       id: typeof input.id === "string" ? input.id : this.uuid(), runId: String(input.runId ?? input.run_id ?? ""), unitRunId: String(input.unitRunId ?? input.unit_run_id ?? ""),
@@ -882,6 +913,11 @@ export class AsyncBusinessStore {
   async listHarnessProfiles(): Promise<Array<Record<string, unknown>>> {
     const rows = await this.db.query("SELECT * FROM async_harness_profiles ORDER BY role,runtime,id").all();
     return rows.map((row: any) => ({ id: row.id, runtime: row.runtime, role: row.role, base_url: row.base_url, model: row.model, mode: row.mode, execution_mode: row.execution_mode ?? undefined, image: row.image ?? undefined, network: row.network ?? undefined, api_key_configured: Boolean(row.secret_ref), ...parseJson(row.settings), updated_at: row.updated_at }));
+  }
+
+  async getHarnessProfileSecretRef(id: string): Promise<string | undefined> {
+    const row = await this.db.query("SELECT secret_ref FROM async_harness_profiles WHERE id=?").get(id) as { secret_ref?: string } | undefined;
+    return row?.secret_ref || undefined;
   }
 
   async saveHarnessProfile(input: Record<string, unknown>): Promise<Record<string, unknown>> {
