@@ -30,6 +30,8 @@ export interface ForemanCoordinatorOptions {
   foremanWorkspaceRoot?: string;
   /** Business-level runtime state to include when a talk references a run or artifact. */
   runtimeContext?: (businessSystemId: string) => Record<string, unknown>;
+  /** Releases a legacy/script Operator waiting for this Foreman action. */
+  resumeOperator?: (runId: string, unitRunId: string) => void | Promise<void>;
 }
 
 const nativeBusinessContract = [
@@ -407,7 +409,10 @@ export class ForemanCoordinator {
         const resumed = signalUnitRunId
           ? this.options.store.resumeForemanAction(signalRunId, signalUnitRunId)
           : this.options.store.retryBusinessRun(signalRunId);
-        if (resumed?.status === "queued") this.options.events.publish("operator.run.resumed", { runId: signalRunId, signalId, foremanTurnId: id });
+        if (resumed?.status === "queued") {
+          if (signalUnitRunId) await this.options.resumeOperator?.(signalRunId, signalUnitRunId);
+          this.options.events.publish("operator.run.resumed", { runId: signalRunId, signalId, foremanTurnId: id });
+        }
       }
     } catch (error) {
       if (stopped()) return;

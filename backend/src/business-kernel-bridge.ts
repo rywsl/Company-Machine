@@ -138,7 +138,7 @@ export type BusinessKernelExecution = {
  * ContainerProvider, so it cannot create a second execution implementation.
  */
 export function createBusinessKernelExecution(context: Context, provider: ContainerProvider,
-  onOperatorSignal?: (signal: Record<string, unknown>) => void | Promise<void>): BusinessKernelExecution {
+  onOperatorSignal?: (signal: Record<string, unknown>, resume: () => void) => void | Promise<void>): BusinessKernelExecution {
   return {
     async start(kernel, onStarted) {
       if (!kernel.inputs || Object.keys(kernel.inputs).length === 0) {

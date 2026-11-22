@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SourceFetcher, SourceToolUnavailableError, githubArchiveApiUrl } from "../src/source-fetcher";
+import { prepareProjectSources } from "../src/project-source-mounts";
 
 test("source fetcher uses a persistent GitHub archive cache when Git is unavailable", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-source-fetcher-"));
@@ -78,6 +79,33 @@ test("source fetcher adopts a checkout prepared by the trusted Foreman", () => {
     expect(adopted?.tool).toBe("git");
     expect(readFileSync(join(adopted!.checkout, "README.md"), "utf8")).toContain("prepared by foreman");
     expect(fetcher.fetch("https://github.com/owner/repo.git")).resolves.toEqual(adopted);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test("project source preparation mounts a Foreman-adopted checkout without fetching again", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-source-activation-"));
+  const workspace = mkdtempSync(join(tmpdir(), "mao-source-activation-workspace-"));
+  try {
+    const checkout = join(workspace, "project");
+    mkdirSync(checkout, { recursive: true });
+    writeFileSync(join(checkout, "package.json"), "{\"name\":\"prepared\"}\n");
+    const fetcher = new SourceFetcher({ cacheRoot: root, gitExecutable: "" });
+    const adopted = fetcher.adopt("https://github.com/owner/repo.git", checkout);
+    expect(adopted).toBeDefined();
+    const project = {
+      id: "project-1", name: "Prepared project", metadata: {}, createdAt: "", updatedAt: "", secretRequests: [],
+      sources: [{ id: "source-1", projectId: "project-1", kind: "repo_url" as const, repoUrl: "https://github.com/owner/repo.git", metadata: {}, createdAt: "" }],
+    };
+    const prepared = await prepareProjectSources(project, () => undefined, [root], {
+      cloneRepositories: false, strict: true, sourceFetcher: fetcher,
+    });
+    expect(prepared.mounts).toEqual([{ source: adopted!.checkout, index: 1 }]);
+    expect(prepared.facts[0]).toMatchObject({ commit: adopted!.revision, source_digest: adopted!.digest, source_tool: "git", containerPath: "/mao/sources/1" });
+    expect(readFileSync(join(prepared.mounts[0].source, "package.json"), "utf8")).toContain("prepared");
+    prepared.close();
   } finally {
     rmSync(root, { recursive: true, force: true });
     rmSync(workspace, { recursive: true, force: true });

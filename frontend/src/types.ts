@@ -268,7 +268,7 @@ export interface TalkMessage {
 export interface ForemanTurn {
   id: string;
   messageId: string;
-  status: "queued" | "claimed" | "done" | "failed" | "cancelled" | "blocked" | "waiting_foreman_runtime";
+  status: "queued" | "claimed" | "processing" | "done" | "completed" | "failed" | "cancelled" | "blocked" | "waiting_foreman" | "waiting_foreman_runtime";
   cancellable: boolean;
   queuedAt?: string;
   startedAt?: string;

@@ -42,6 +42,39 @@ describe("Bun M1 Runner boundary", () => {
     } finally { context.close(); rmSync(root, { recursive: true, force: true }); }
   });
 
+  test("resumes a script Operator after Foreman releases its capability signal", { timeout: 60_000 }, async () => {
+    const root = join("tmp", `legacy-runner-foreman-${randomUUID()}`);
+    const context = Context.open(root, { clock: new FakeClock(), ids: new CounterIds() });
+    let signaled = false;
+    try {
+      const snapshot = await loadSnapshot("tests/fixtures/registry-m1");
+      const taskPath = join(root, "signal-task.json");
+      await Bun.write(taskPath, JSON.stringify({ default: [
+        { do: "ctl", args: ["ask", "--summary", "需要 Foreman 准备工具", "--kind", "resource_request"] },
+        { do: "write", path: "/workspace/drafts/note.txt", text: "第一行\n第二行\n" },
+        { do: "ctl", args: ["check", "note", "/workspace/drafts/note.txt"] },
+      ] }));
+      const input = await context.warehouse.add({ type: "agent.task@1.0", files: { "task.json": taskPath } });
+      context.warehouse.sealMany([[input.id, { steps: 3 }]], null, "sha256:" + "a".repeat(64));
+      const provider = new LocalProvider({
+        "/opt/operator/bin/fake-agent": [Bun.argv[0], join(import.meta.dir, "../../tests/fakes/fake_agent.ts")],
+        "count-text": countText,
+      });
+      const runner = new Runner(context, snapshot, provider, {
+        onOperatorSignal: (_signal, resume) => {
+          signaled = true;
+          setTimeout(resume, 20);
+        },
+      });
+      const finished = await runner.run(runner.submit("writer@1", { task: input.id }, { topic: "恢复" }).id);
+      expect(signaled).toBe(true);
+      expect(finished.state).toBe("SEALED");
+    } finally {
+      context.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test("materializes a single-element list under its indexed directory and executes once", { timeout: 60_000 }, async () => {
     const root = join("tmp", `legacy-runner-list-${Date.now()}`);
     const base = await loadSnapshot("tests/fixtures/registry-m1");

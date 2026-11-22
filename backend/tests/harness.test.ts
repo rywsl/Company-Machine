@@ -16,6 +16,10 @@ test("Harness endpoints reject credential-bearing query strings", () => {
   expect(() => harnessEndpointEnv(officialHarness("codex")!, "https://provider.example/v1?token=secret")).toThrow();
   expect(() => harnessEndpointEnv(officialHarness("kimi-code")!, "https://provider.example/acp?credential=secret")).toThrow();
   expect(harnessEndpointEnv(officialHarness("claude-code")!, "https://provider.example/v1?tenant=mao")).toEqual({ ANTHROPIC_BASE_URL: "https://provider.example/v1?tenant=mao" });
+  expect(harnessEndpointEnv(officialHarness("kimi-code")!, "https://provider.example/coding/v1")).toEqual({
+    KIMI_CODE_BASE_URL: "https://provider.example/coding/v1",
+    KIMI_BASE_URL: "https://provider.example/coding/v1",
+  });
 });
 
 test("cancels a pending official CLI event read when the owned stream stays open", async () => {

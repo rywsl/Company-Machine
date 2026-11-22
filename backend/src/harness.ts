@@ -141,6 +141,10 @@ export function harnessEndpointEnv(definition: HarnessDefinition, baseUrl: strin
   }
   if (definition.id === "claude-code") return { ANTHROPIC_BASE_URL: baseUrl };
   if (definition.id === "codex") return { OPENAI_BASE_URL: baseUrl };
+  // Kimi Code's official CLI reads the coding endpoint from this variable.
+  // KIMI_BASE_URL is also accepted by its model client, so pass both without
+  // inventing a CLI invocation or embedding an adapter in the control plane.
+  if (definition.id === "kimi-code") return { KIMI_CODE_BASE_URL: baseUrl, KIMI_BASE_URL: baseUrl };
   return {};
 }
 
