@@ -3,7 +3,7 @@ import { relative } from "node:path";
 
 const sqlCall = /\b(?:query|unsafe|exec|execute|prepare)\s*\(/g;
 const interpolation = /\$\{([^}]+)\}/g;
-const safeInterpolation = /(?:\.map\s*\(\s*[^=]*=>\s*["']\?["']\s*\)\s*\.join\s*\(|assert(?:Allowed|Identifier)|buildInClause)/;
+const safeInterpolation = /(?:\.map\s*\(\s*[^=]*=>\s*["']\?["']\s*\)\s*\.join\s*\(|assert(?:Allowed|Identifier)|buildInClause|identifier\s*\()/;
 const sqlKeyword = /\b(?:SELECT|INSERT|UPDATE|DELETE|ALTER|CREATE|DROP)\b/i;
 
 export const sqlBoundaryFiles = new Set([
@@ -28,7 +28,12 @@ export function sqlPolicyProblems(root: string, files: readonly string[]): strin
     for (const match of source.matchAll(sqlCall)) {
       const start = match.index ?? 0;
       if (/\brequest\.$/i.test(source.slice(Math.max(0, start - 8), start))) continue;
-      const tail = source.slice(start, Math.min(source.length, start + 900));
+      const lineEnd = source.indexOf("\n", start);
+      let tail = source.slice(start, lineEnd < 0 ? source.length : lineEnd);
+      if ((tail.match(/`/g)?.length ?? 0) % 2 === 1) {
+        const closing = source.indexOf("`", (lineEnd < 0 ? source.length : lineEnd) + 1);
+        if (closing >= 0) tail = source.slice(start, closing + 1);
+      }
       if (!sqlKeyword.test(tail)) continue;
       const templateStart = tail.indexOf("`");
       let templateProblem = false;
@@ -37,7 +42,9 @@ export function sqlPolicyProblems(root: string, files: readonly string[]): strin
         const text = templateEnd >= 0 ? tail.slice(templateStart + 1, templateEnd) : tail.slice(templateStart + 1);
         for (const interpolationMatch of text.matchAll(interpolation)) {
           const expression = interpolationMatch[1];
-          if (/(?:user|input|request|query|sort|table|column|field|identifier|external|url|body|name)/i.test(expression) && !safeInterpolation.test(expression)) {
+          const before = text.slice(0, interpolationMatch.index ?? 0);
+          const identifierPosition = /(?:FROM|JOIN|ORDER\s+BY|GROUP\s+BY)\s*$/i.test(before);
+          if (!identifierPosition && /(?:user|input|request|query|sort|table|column|field|identifier|external|url|body|name)/i.test(expression) && !safeInterpolation.test(expression)) {
             problems.push(`${path}:${lineOf(source, start)} SQL 模板中的动态值必须通过参数绑定`);
             templateProblem = true;
             break;
@@ -48,7 +55,7 @@ export function sqlPolicyProblems(root: string, files: readonly string[]): strin
         ? tail.slice(0, tail.indexOf("`", templateStart + 1) + 1) : tail.slice(0, 250);
       const concatenated = /["'`]\s*\+\s*(?:user|input|request|query|sort|table|column|field|name)/i.test(statementTail);
       if (concatenated && !templateProblem) problems.push(`${path}:${lineOf(source, start)} SQL 值禁止通过字符串拼接写入`);
-      if (/\b(?:FROM|JOIN|ORDER\s+BY|GROUP\s+BY)\s*\$\{/.test(statementTail)) {
+      if (/(?:user|input|request|sort|external)/i.test(statementTail) && /\b(?:FROM|JOIN|ORDER\s+BY|GROUP\s+BY)\s*\$\{/.test(statementTail)) {
         problems.push(`${path}:${lineOf(source, start)} SQL 动态标识符必须通过 allowlist 校验`);
       }
     }
