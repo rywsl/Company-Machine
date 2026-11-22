@@ -1493,7 +1493,13 @@ export class SqliteStore {
   }
 
   addTalkMessage(input: { role?: string; body: string; metadata?: Record<string, unknown> }): TalkMessage {
-    const value: TalkMessage = { id: this.uuid(), role: input.role ?? "user", body: input.body, metadata: input.metadata ?? {}, createdAt: this.timestamp() };
+    const observed = this.timestamp();
+    const previous = this.db.query<{ created_at: string }>("SELECT created_at FROM business_talk_messages ORDER BY created_at DESC LIMIT 1").get()?.created_at;
+    const previousMs = previous ? Date.parse(previous) : Number.NaN;
+    const observedMs = Date.parse(observed);
+    const createdAt = Number.isFinite(previousMs) && Number.isFinite(observedMs) && previousMs >= observedMs
+      ? new Date(previousMs + 1).toISOString() : observed;
+    const value: TalkMessage = { id: this.uuid(), role: input.role ?? "user", body: input.body, metadata: input.metadata ?? {}, createdAt };
     this.db.query("INSERT INTO business_talk_messages (id,role,body,metadata,created_at) VALUES (?,?,?,?,?)").run(value.id, value.role, value.body, json(value.metadata), value.createdAt);
     return value;
   }
