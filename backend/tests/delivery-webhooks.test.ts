@@ -1,9 +1,17 @@
 import { describe, expect, test } from "bun:test";
+import { join } from "node:path";
 import { DeliveryWebhookManager } from "../src/delivery-webhooks";
 import { EventBus } from "../src/event-bus";
 import { SqliteStore } from "../src/db";
 
 describe("delivery webhook manager", () => {
+  test("AsyncDeliveryWebhookManager uses AsyncBusinessStore Repository methods", async () => {
+    const source = await Bun.file(join(import.meta.dir, "..", "src", "delivery-webhooks.ts")).text();
+    const start = source.indexOf("export class AsyncDeliveryWebhookManager");
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(source.slice(start)).not.toContain("this.store.db");
+  });
+
   test("queues and signs business events", async () => {
     const store = new SqliteStore(":memory:");
     const events = new EventBus(store);
