@@ -4,6 +4,7 @@ import type { AsyncStorageProviders } from "./storage-factory";
 import type { Artifact, BusinessConversion } from "./models";
 import { officialHarnesses, resolveHarnessExecutable } from "./harness";
 import { AsyncIngressService } from "./ingress";
+import { AsyncDeliveryWebhookManager } from "./delivery-webhooks";
 
 const headers = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
 const response = (value: unknown, status = 200): Response => new Response(JSON.stringify(value), { status, headers });
@@ -37,6 +38,7 @@ export interface AsyncServer {
 export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusinessApp {
   const storage = createAsyncStorageProviders(options);
   const storePromise = openAsyncBusinessStore(storage);
+  const deliveryPromise = storePromise.then((store) => new AsyncDeliveryWebhookManager(store, storage.secret));
 
   const fetch = async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
@@ -46,6 +48,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     const method = request.method.toUpperCase();
     try {
       const business = await storePromise;
+      const deliveries = await deliveryPromise;
       const ingress = new AsyncIngressService(business, storage.secret, storage.blob, options.dispatchers?.operator);
       const body = async () => textBody(request);
       const id = (value: string) => decodeURIComponent(value);
@@ -75,6 +78,15 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       const ingressRequest = url.pathname.match(/^\/api\/async\/ingress\/([^/]+)(?:\/(retry|cancel))?$/);
       if (ingressRequest && method === "GET" && !ingressRequest[2]) { const item = await ingress.get(id(ingressRequest[1])); return item ? response(item) : response({ error: "ingress request was not found" }, 404); }
       if (ingressRequest && method === "POST" && ingressRequest[2]) { const item = ingressRequest[2] === "retry" ? await ingress.retry(id(ingressRequest[1])) : await ingress.cancel(id(ingressRequest[1])); return item ? response(item) : response({ error: "ingress request was not found" }, 404); }
+      const deliveryCollection = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/delivery-webhooks$/);
+      if (deliveryCollection && method === "GET") return response({ items: await deliveries.list(id(deliveryCollection[1])) });
+      if (deliveryCollection && method === "POST") { const input = await body(); try { const numberOrUndefined = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? value : undefined; return response(await deliveries.create({ businessSystemId: id(deliveryCollection[1]), projectId: typeof input.project_id === "string" ? input.project_id : undefined, targetUrl: String(input.target_url ?? ""), eventTypes: Array.isArray(input.event_types) ? input.event_types.filter((value): value is string => typeof value === "string") : [], secretRef: String(input.secret_ref ?? ""), authKind: input.auth_kind === "bearer" ? "bearer" : "hmac-sha256", maxAttempts: numberOrUndefined(input.max_attempts), backoffSeconds: numberOrUndefined(input.backoff_seconds), timeoutSeconds: numberOrUndefined(input.timeout_seconds) }), 201); } catch (error) { return response({ code: "DELIVERY_WEBHOOK_INVALID", message: error instanceof Error ? error.message : "invalid delivery webhook" }, 400); } }
+      const deliveryWebhook = url.pathname.match(/^\/api\/async\/delivery-webhooks\/([^/]+)$/);
+      if (deliveryWebhook && method === "PATCH") return response((await deliveries.update(id(deliveryWebhook[1]), await body())) ?? { error: "delivery webhook was not found" }, 200);
+      if (deliveryWebhook && method === "DELETE") return response({ deleted: await deliveries.remove(id(deliveryWebhook[1])) });
+      const deliveryPath = url.pathname.match(/^\/api\/async\/deliveries\/([^/]+)(?:\/(retry|cancel))?$/);
+      if (deliveryPath && method === "GET" && !deliveryPath[2]) return response((await deliveries.getDelivery(id(deliveryPath[1]))) ?? { error: "delivery was not found" }, 200);
+      if (deliveryPath && method === "POST" && deliveryPath[2]) { const item = deliveryPath[2] === "retry" ? await deliveries.retry(id(deliveryPath[1])) : await deliveries.cancel(id(deliveryPath[1])); return item ? response(item, deliveryPath[2] === "retry" ? 202 : 200) : response({ error: "delivery was not found" }, 404); }
       const assetView = (artifact: Artifact, businessSystemId?: string) => ({
         id: artifact.id, business_system_id: businessSystemId, type: artifact.kind, record_type: artifact.recordType,
         ref: artifact.ref, title: artifact.title, description: artifact.description, summary: artifact.summary,
@@ -337,13 +349,22 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       }
       if (url.pathname === "/api/async/events" && method === "GET" && request.headers.get("accept")?.includes("text/event-stream")) {
         const encoder = new TextEncoder();
-        let cursor = Number(url.searchParams.get("after") ?? 0);
+        let cursor = Number(request.headers.get("last-event-id") ?? url.searchParams.get("after") ?? 0);
+        const systemFilter = url.searchParams.get("business_system_id");
+        const projectFilter = url.searchParams.get("project_id");
+        const typeFilter = new Set((url.searchParams.get("event_type") ?? url.searchParams.get("event_types") ?? "").split(",").map((value) => value.trim()).filter(Boolean));
+        const visible = (event: { type: string; data: unknown }) => {
+          const data = event.data && typeof event.data === "object" && !Array.isArray(event.data) ? event.data as Record<string, unknown> : {};
+          const system = typeof data.business_system_id === "string" ? data.business_system_id : typeof data.businessSystemId === "string" ? data.businessSystemId : undefined;
+          const project = typeof data.project_id === "string" ? data.project_id : typeof data.projectId === "string" ? data.projectId : undefined;
+          return (!systemFilter || system === systemFilter) && (!projectFilter || project === projectFilter) && (!typeFilter.size || typeFilter.has(event.type));
+        };
         const stream = new ReadableStream<Uint8Array>({
           async start(controller) {
             try {
               while (!request.signal.aborted) {
                 const events = await business.eventsAfter(cursor, 100);
-                for (const event of events) {
+                for (const event of events.filter(visible)) {
                   cursor = event.seq;
                   controller.enqueue(encoder.encode(`id: ${event.seq}\nevent: mao.event\ndata: ${JSON.stringify({ ...(event.data && typeof event.data === "object" ? event.data : { value: event.data }), type: event.type })}\n\n`));
                 }
@@ -356,7 +377,11 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         });
         return new Response(stream, { headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache", connection: "keep-alive" } });
       }
-      if (url.pathname === "/api/async/events" && method === "GET") return response({ items: await business.eventsAfter(Number(url.searchParams.get("after") ?? 0), Number(url.searchParams.get("limit") ?? 100)) });
+      if (url.pathname === "/api/async/events" && method === "GET") {
+        const events = await business.eventsAfter(Number(request.headers.get("last-event-id") ?? url.searchParams.get("after") ?? 0), Number(url.searchParams.get("limit") ?? 100));
+        const systemFilter = url.searchParams.get("business_system_id"); const projectFilter = url.searchParams.get("project_id"); const typeFilter = new Set((url.searchParams.get("event_type") ?? url.searchParams.get("event_types") ?? "").split(",").map((value) => value.trim()).filter(Boolean));
+        return response({ items: events.filter((event) => { const data = event.data && typeof event.data === "object" && !Array.isArray(event.data) ? event.data as Record<string, unknown> : {}; const system = typeof data.business_system_id === "string" ? data.business_system_id : typeof data.businessSystemId === "string" ? data.businessSystemId : undefined; const project = typeof data.project_id === "string" ? data.project_id : typeof data.projectId === "string" ? data.projectId : undefined; return (!systemFilter || system === systemFilter) && (!projectFilter || project === projectFilter) && (!typeFilter.size || typeFilter.has(event.type)); }) });
+      }
       if (url.pathname === "/api/async/artifacts" && method === "GET") {
         const projectId = url.searchParams.get("project_id");
         return projectId ? response({ items: await business.listArtifacts(projectId) }) : response({ error: "project_id is required" }, 400);
@@ -383,7 +408,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     }
   };
 
-  return { storage, store: storePromise, fetch, shutdown: async () => { await storePromise.then((value) => value.close()); await closeAsyncStorage(storage); } };
+  return { storage, store: storePromise, fetch, shutdown: async () => { await deliveryPromise.then((value) => value.close()); await storePromise.then((value) => value.close()); await closeAsyncStorage(storage); } };
 }
 
 /** Starts the Promise-only control plane without constructing the sync server. */
