@@ -1,5 +1,5 @@
 import type { AsyncBusinessStore } from "./async-db";
-import { OfficialCliTransport, resolveOfficialHarness, type HarnessEvent, type OfficialSpawn } from "./harness";
+import { OfficialCliTransport, harnessControlPlaneRoot, resolveOfficialHarness, type HarnessEvent, type OfficialSpawn } from "./harness";
 import { AcpTransport, defaultAcpSpawn } from "./acp";
 import { HarnessTurn } from "./harness-turn";
 import type { AcpSpawn } from "./acp";
@@ -110,7 +110,7 @@ export class AsyncForemanCoordinator {
         contextTokens: profileNumber(profile, "context_tokens", 500000),
         maxTurns: profileNumber(profile, "max_turns", 20),
         sessionBudgetUsd: profileNumber(profile, "session_budget_usd", 1),
-        cwd: this.options.cwd ?? process.cwd(),
+        cwd: this.options.cwd ?? harnessControlPlaneRoot,
         containerImage: typeof profile.image === "string" ? profile.image : undefined,
         network: profile.network === "bridge" ? "bridge" : profile.network === "egress" ? "egress" : "none",
         egressBaseUrl: typeof profile.base_url === "string" ? profile.base_url : undefined,
@@ -192,7 +192,7 @@ export class AsyncOperatorCoordinator {
           contextTokens: profileNumber(profile, "context_tokens", 256000),
           maxTurns: profileNumber(profile, "max_turns", 20),
           sessionBudgetUsd: profileNumber(profile, "session_budget_usd", 1),
-          cwd: this.options.cwd ?? process.cwd(),
+          cwd: this.options.cwd ?? harnessControlPlaneRoot,
           containerImage: typeof profile.image === "string" ? profile.image : undefined,
           network: profile.network === "bridge" ? "bridge" : profile.network === "egress" ? "egress" : "none",
           egressBaseUrl: typeof profile.base_url === "string" ? profile.base_url : undefined,
