@@ -50,9 +50,13 @@ async function schemaCounts(provider: AsyncStateProvider): Promise<{ tables: num
     const version = await provider.query<{ user_version: number }>("PRAGMA user_version");
     return { tables: Number(tables[0]?.count ?? 0), indexes: Number(indexes[0]?.count ?? 0), version: String(version[0]?.user_version ?? 0) };
   }
-  const tableSchema = provider.kind === "postgres" ? "current_schema()" : "DATABASE()";
-  const tables = await provider.query<{ count: number }>(`SELECT COUNT(*) AS count FROM information_schema.tables WHERE table_schema=${tableSchema} AND table_type='BASE TABLE'`);
-  const indexes = await provider.query<{ count: number }>(`SELECT COUNT(*) AS count FROM information_schema.statistics WHERE table_schema=${tableSchema}`);
+  if (provider.kind === "postgres") {
+    const tables = await provider.query<{ count: number }>("SELECT COUNT(*) AS count FROM information_schema.tables WHERE table_schema=current_schema() AND table_type='BASE TABLE'");
+    const indexes = await provider.query<{ count: number }>("SELECT COUNT(*) AS count FROM pg_indexes WHERE schemaname=current_schema()");
+    return { tables: Number(tables[0]?.count ?? 0), indexes: Number(indexes[0]?.count ?? 0), version: "connected" };
+  }
+  const tables = await provider.query<{ count: number }>("SELECT COUNT(*) AS count FROM information_schema.tables WHERE table_schema=DATABASE() AND table_type='BASE TABLE'");
+  const indexes = await provider.query<{ count: number }>("SELECT COUNT(*) AS count FROM information_schema.statistics WHERE table_schema=DATABASE()");
   return { tables: Number(tables[0]?.count ?? 0), indexes: Number(indexes[0]?.count ?? 0), version: "connected" };
 }
 
@@ -92,7 +96,8 @@ export async function runCompatibility(kind: DatabaseKind, env: NodeJS.ProcessEn
     report.tests.passed += report.business_paths.passed;
   } catch (error) {
     report.tests.failed += 1; report.business_paths.failed += 1;
-    report.failures.push({ code: error instanceof ProviderError ? error.code : "COMPATIBILITY_FAILED", message: safeMessage(error) });
+    const reason = error instanceof ProviderError && typeof error.detail.reason === "string" ? `: ${error.detail.reason}` : "";
+    report.failures.push({ code: error instanceof ProviderError ? error.code : "COMPATIBILITY_FAILED", message: safeMessage((error instanceof Error ? error.message : String(error)) + reason) });
   } finally {
     if (provider) await provider.close().catch(() => {});
     rmSync(root, { recursive: true, force: true });
