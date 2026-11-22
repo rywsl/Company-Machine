@@ -11,3 +11,8 @@ test("sync business repository keeps SQLite-only JSON and date functions out of 
   expect(source).not.toMatch(/\bjulianday\s*\(/i);
   expect(source).not.toMatch(/\bINDEXED\s+BY\b/i);
 });
+
+test("Foreman recovery keeps dialect-specific SQL inside the provider boundary", () => {
+  const source = readFileSync(join(import.meta.dir, "../src/server.ts"), "utf8");
+  expect(source).not.toMatch(/\bRETURNING\b/i);
+});
