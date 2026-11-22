@@ -120,7 +120,13 @@ export class AsyncForemanCoordinator {
       let text = "";
       let failure: string | undefined;
       for await (const event of turn.events(session)) {
-        if (event.type === "text.delta") text += redactor.write(eventText(event));
+        if (event.type === "text.delta") {
+          const delta = redactor.write(eventText(event));
+          if (delta) {
+            text += delta;
+            await this.options.store.appendEvent("foreman.message.delta", { inboxId: id, sessionId: session.id, text: delta });
+          }
+        }
         if (event.type === "session.failed") failure = typeof event.metadata?.reason === "string" ? event.metadata.reason : "official-harness-session-failed";
       }
       await turn.close();
@@ -193,6 +199,9 @@ export class AsyncOperatorCoordinator {
         });
         let failed: string | undefined;
         for await (const event of turn.events(session)) {
+          if (event.type === "text.delta" && event.text) {
+            await this.options.store.appendEvent("operator.message.delta", { runId, unitRunId: queued.id, unitId: unit.id, sessionId: session.id, text: event.text });
+          }
           if (event.type === "record") {
             const artifact = recordFromEvent(event, unit.projectId, unit.id, definition.id);
             if (artifact) {
@@ -202,7 +211,7 @@ export class AsyncOperatorCoordinator {
           }
           if (event.type === "operator.signal") {
             const metadata = event.metadata ?? {};
-            const signal = await this.options.store.recordOperatorSignalAndWake({ runId, unitRunId: queued.id, unitId: unit.id, businessSystemId: unit.businessSystemId, projectId: unit.projectId, ...metadata });
+            const signal = await this.options.store.recordOperatorSignalAndWake({ ...metadata, runId, unitRunId: queued.id, unitId: unit.id, businessSystemId: unit.businessSystemId, projectId: unit.projectId });
             if (!signal.duplicate && signal.envelope && this.foreman) void this.foreman.dispatch(signal.envelope.id);
           }
           if (event.type === "session.failed") failed = "official-harness-session-failed";
