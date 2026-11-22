@@ -112,6 +112,8 @@ export interface KmsProvider {
 
 生产异步入口的 `/api/v1` 路径映射到同一 Promise-only 业务面。它提供业务系统和 DAG、项目导入与来源、基础单元、产物与文件授权、物料转换、Run 与 UnitRun、项目密钥申请和资源恢复、Foreman Talk 与 inbox、事件读取以及业务系统汇总查询的读写路由。Talk 写入先持久化 Foreman inbox，异步执行器或外部 Foreman worker 可以通过 claim/complete 接口接管轮次，关闭服务器不会丢失排队意图。生产路径不通过同步 `createApp` 或同步 SQL 适配器回退。
 
+Promise-only 入口同时提供 `/api/web/bootstrap`、`/api/web/graph`、`/api/web/talk`、`/api/web/assets/page`、`/api/web/logs`、`/api/web/secrets` 和 Harness 配置投影，前端不需要切换到另一套数据面。外部 Foreman worker 通过 `foreman/inbox/<id>/claim`、`reply`、`complete` 和 `cancel` 管理持久轮次，通过 Run dispatch、UnitRun complete、Operator signal、Improvement、Runtime revision 和 Runtime control 路由回写业务状态。`/api/v1/events` 在 SSE 请求下保持游标增量流，重新连接后从最后序号继续。
+
 当前 `SqliteStore`、`Warehouse` 和密钥读取路径通过适配器实现这些接口。`ProviderStateDatabase` 将带同步事务的 provider 查询、语句和事务映射到现有同步仓储表面。适配器必须保持已有调用方的行为和本地文件布局，远程事务必须保证事务内查询能看到此前写入。
 
 `Warehouse` 可以注入 `BlobProvider`。写入、物化和校验都通过注入的对象 provider 执行，`ensureLocal` 在 Harness 或物料挂载前把对象物化到平台管理的本地缓存。未注入时继续使用当前 `${FACTORY_ROOT}/cas` 布局。

@@ -54,3 +54,33 @@ test("createAsyncApp keeps production business writes on the Promise-only path",
     expect(conversions.status).toBe(200);
   } finally { await app.shutdown(); rmSync(root, { recursive: true, force: true }); }
 });
+
+test("createAsyncApp exposes the web projection and external Foreman control loop", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-web-"));
+  const app = createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" } });
+  try {
+    const send = await app.fetch(new Request("http://localhost/api/web/talk", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: "开始构建" }) }));
+    expect(send.status).toBe(202);
+    const queued = await send.json() as { foremanTurn: { id: string } };
+    const reply = await app.fetch(new Request(`http://localhost/api/async/foreman/inbox/${queued.foremanTurn.id}/reply`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ body: "已完成规划" }) }));
+    expect(reply.status).toBe(200);
+    const bootstrap = await app.fetch(new Request("http://localhost/api/web/bootstrap"));
+    expect(bootstrap.status).toBe(200);
+    expect((await bootstrap.json() as { talk: Array<{ body: string }> }).talk.map(({ body }) => body)).toContain("已完成规划");
+    const revision = await app.fetch(new Request("http://localhost/api/v1/business-systems/missing/runtime/revisions", { method: "GET" }));
+    expect(revision.status).toBe(200);
+    const events = await app.fetch(new Request("http://localhost/api/v1/events", { headers: { accept: "text/event-stream" } }));
+    expect(events.headers.get("content-type")).toContain("text/event-stream");
+    await events.body?.cancel();
+  } finally { await app.shutdown(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test("createAsyncApp keeps an explicitly selected production provider bundle offline when using local overrides", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-production-"));
+  const app = createAsyncApp({ root, env: { MAO_STORAGE_MODE: "production", MAO_STATE_PROVIDER: "sqlite", MAO_BLOB_PROVIDER: "local", MAO_SECRET_PROVIDER: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" } });
+  try {
+    const bootstrap = await app.fetch(new Request("http://localhost/api/web/bootstrap"));
+    expect(bootstrap.status).toBe(200);
+    expect((await bootstrap.json() as { dependencies: { storage: { mode: string } } }).dependencies.storage.mode).toBe("production");
+  } finally { await app.shutdown(); rmSync(root, { recursive: true, force: true }); }
+});

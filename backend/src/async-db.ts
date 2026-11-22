@@ -127,7 +127,39 @@ export class AsyncBusinessStore {
         seq BIGINT PRIMARY KEY, id TEXT NOT NULL UNIQUE,
         type TEXT NOT NULL, data TEXT NOT NULL, created_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS improvement_requests (
+        id TEXT PRIMARY KEY, business_system_id TEXT NOT NULL, project_id TEXT, source_run_id TEXT,
+        artifact_refs TEXT NOT NULL DEFAULT '[]', material_refs TEXT NOT NULL DEFAULT '[]', feedback TEXT NOT NULL,
+        decision TEXT, target_run_id TEXT, status TEXT NOT NULL, created_by TEXT NOT NULL,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS runtime_revisions (
+        id TEXT PRIMARY KEY, business_system_id TEXT NOT NULL, target_kind TEXT NOT NULL, target_id TEXT NOT NULL,
+        parent_revision_id TEXT, capabilities TEXT NOT NULL DEFAULT '{}', configuration TEXT NOT NULL DEFAULT '{}',
+        patch_summary TEXT NOT NULL, patch_digest TEXT, created_by TEXT NOT NULL, status TEXT NOT NULL,
+        created_at TEXT NOT NULL, activated_at TEXT
+      );
+      CREATE TABLE IF NOT EXISTS runtime_control_requests (
+        id TEXT PRIMARY KEY, business_system_id TEXT NOT NULL, target_kind TEXT NOT NULL, target_id TEXT NOT NULL,
+        revision_id TEXT, kind TEXT NOT NULL, scope TEXT NOT NULL, reason TEXT NOT NULL, status TEXT NOT NULL,
+        created_by TEXT NOT NULL, created_at TEXT NOT NULL, applied_at TEXT
+      );
+      CREATE TABLE IF NOT EXISTS operator_foreman_signals (
+        id TEXT PRIMARY KEY, run_id TEXT NOT NULL, unit_run_id TEXT NOT NULL, unit_id TEXT NOT NULL,
+        business_system_id TEXT NOT NULL, project_id TEXT, kind TEXT NOT NULL, severity TEXT NOT NULL,
+        summary TEXT NOT NULL, detail TEXT, required_resource TEXT, requested_action TEXT,
+        refs TEXT NOT NULL DEFAULT '[]', source TEXT NOT NULL, requires_action INTEGER NOT NULL DEFAULT 1,
+        status TEXT NOT NULL, created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS async_harness_profiles (
+        id TEXT PRIMARY KEY, runtime TEXT NOT NULL, role TEXT NOT NULL, base_url TEXT NOT NULL DEFAULT '',
+        model TEXT NOT NULL, mode TEXT NOT NULL, execution_mode TEXT, image TEXT, network TEXT,
+        secret_ref TEXT, settings TEXT NOT NULL DEFAULT '{}', updated_at TEXT NOT NULL
+      );
       CREATE INDEX IF NOT EXISTS foreman_outbox_queue ON foreman_outbox(status, queue_seq, id);
+      CREATE INDEX IF NOT EXISTS async_improvement_system ON improvement_requests(business_system_id,created_at,id);
+      CREATE INDEX IF NOT EXISTS async_revision_target ON runtime_revisions(business_system_id,target_kind,target_id,created_at,id);
+      CREATE INDEX IF NOT EXISTS async_signal_system ON operator_foreman_signals(business_system_id,created_at,id);
     `;
     for (const statement of splitSqlScript(schema)) await this.db.exec(statement);
   }
@@ -289,8 +321,15 @@ export class AsyncBusinessStore {
     const timestamp = this.timestamp();
     const value: BusinessRun = { id: this.uuid(), businessSystemId: input.businessSystemId, status: "queued",
       trigger: input.trigger ?? "manual", metadata: input.metadata ?? {}, createdAt: timestamp, updatedAt: timestamp };
-    await this.db.query("INSERT INTO business_runs(id,business_system_id,status,trigger,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?)")
-      .run(value.id, value.businessSystemId, value.status, value.trigger, json(value.metadata), timestamp, timestamp);
+    const units = await this.listBusinessUnits(value.businessSystemId);
+    await this.db.transaction(async (transaction) => {
+      await transaction.query("INSERT INTO business_runs(id,business_system_id,status,trigger,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?)")
+        .run(value.id, value.businessSystemId, value.status, value.trigger, json(value.metadata), timestamp, timestamp);
+      for (const unit of units.filter((item) => item.status !== "archived")) {
+        await transaction.query("INSERT INTO unit_runs(id,run_id,unit_id,status,session_id,inputs,outputs,error,created_at,updated_at) VALUES (?,?,?,'queued',NULL,'[]','[]',NULL,?,?)")
+          .run(this.uuid(), value.id, unit.id, timestamp, timestamp);
+      }
+    });
     return value;
   }
 
@@ -303,8 +342,8 @@ export class AsyncBusinessStore {
   async createUnitRun(input: { runId: string; unitId: string; inputs?: string[] }): Promise<UnitRun> {
     const timestamp = this.timestamp();
     const value: UnitRun = { id: this.uuid(), runId: input.runId, unitId: input.unitId, status: "queued", inputs: input.inputs ?? [], outputs: [], createdAt: timestamp, updatedAt: timestamp };
-    await this.db.query("INSERT INTO unit_runs(id,run_id,unit_id,status,session_id,inputs,outputs,error,created_at,updated_at) VALUES (?,?,?,'queued',NULL,?,'[]',NULL,?,?)").run(value.id, value.runId, value.unitId, json(value.inputs), timestamp, timestamp);
-    return value;
+    await this.db.query("INSERT OR IGNORE INTO unit_runs(id,run_id,unit_id,status,session_id,inputs,outputs,error,created_at,updated_at) VALUES (?,?,?,'queued',NULL,?,'[]',NULL,?,?)").run(value.id, value.runId, value.unitId, json(value.inputs), timestamp, timestamp);
+    return (await this.listUnitRuns(value.runId)).find((item) => item.unitId === value.unitId) ?? value;
   }
 
   async listUnitRuns(runId: string): Promise<UnitRun[]> {
@@ -447,6 +486,168 @@ export class AsyncBusinessStore {
     const at = this.timestamp();
     await this.db.query("UPDATE foreman_outbox SET status='done',completed_at=?,last_event_at=?,business_status='no_change' WHERE id=? AND status IN ('queued','claimed')").run(at, at, id);
     return this.getForemanMessage(id);
+  }
+
+  async replyForemanMessage(id: string, body: string, metadata: Record<string, unknown> = {}): Promise<{ message: TalkMessage; envelope: ForemanEnvelope } | undefined> {
+    return this.db.transaction(async (transaction) => {
+      const current = await transaction.query("SELECT * FROM foreman_outbox WHERE id=?").get(id) as any;
+      if (!current || !["queued", "claimed"].includes(String(current.status))) return undefined;
+      const message: TalkMessage = { id: this.uuid(), role: "foreman", body, metadata: { ...metadata, inbox_id: id }, createdAt: this.timestamp() };
+      await transaction.query("INSERT INTO business_talk_messages(id,role,body,metadata,created_at) VALUES (?,?,?,?,?)")
+        .run(message.id, message.role, message.body, json(message.metadata), message.createdAt);
+      const at = message.createdAt;
+      await transaction.query("UPDATE foreman_outbox SET status='done',completed_at=?,last_event_at=?,business_status='applied' WHERE id=? AND status IN ('queued','claimed')")
+        .run(at, at, id);
+      const envelopeRow = await transaction.query("SELECT * FROM foreman_outbox WHERE id=?").get(id) as any;
+      await this.appendEventWith(transaction, "talk.message.created", message);
+      await this.appendEventWith(transaction, "foreman.message.completed", { id, messageId: message.id });
+      return { message, envelope: this.envelopeFromRow(envelopeRow) };
+    });
+  }
+
+  async cancelForemanMessage(id: string): Promise<ForemanEnvelope | undefined> {
+    const at = this.timestamp();
+    await this.db.query("UPDATE foreman_outbox SET status='cancelled',completed_at=?,last_event_at=?,business_status='failed',business_reason=? WHERE id=? AND status IN ('queued','claimed')")
+      .run(at, at, "cancelled by control plane", id);
+    return this.getForemanMessage(id);
+  }
+
+  async authorizeBusinessRun(id: string): Promise<BusinessRun | undefined> {
+    const at = this.timestamp();
+    await this.db.query("UPDATE business_runs SET status=CASE WHEN status='queued' THEN 'running' ELSE status END,updated_at=? WHERE id=? AND status IN ('queued','running','failed')").run(at, id);
+    return this.getBusinessRun(id);
+  }
+
+  async cancelBusinessRun(id: string): Promise<BusinessRun | undefined> {
+    const at = this.timestamp();
+    await this.db.transaction(async (transaction) => {
+      await transaction.query("UPDATE business_runs SET status='cancelled',updated_at=? WHERE id=? AND status NOT IN ('completed','failed','cancelled')").run(at, id);
+      await transaction.query("UPDATE unit_runs SET status='cancelled',error='run-cancelled',updated_at=? WHERE run_id=? AND status IN ('queued','running','waiting_resources')").run(at, id);
+      await this.appendEventWith(transaction, "business.run.cancelled", { runId: id });
+    });
+    return this.getBusinessRun(id);
+  }
+
+  async retryBusinessRun(id: string): Promise<BusinessRun | undefined> {
+    const at = this.timestamp();
+    await this.db.transaction(async (transaction) => {
+      await transaction.query("UPDATE unit_runs SET status='queued',session_id=NULL,outputs='[]',error=NULL,updated_at=? WHERE run_id=? AND status IN ('failed','blocked','cancelled','waiting_resources')").run(at, id);
+      await transaction.query("UPDATE business_runs SET status='queued',updated_at=? WHERE id=? AND status IN ('failed','cancelled')").run(at, id);
+      await this.appendEventWith(transaction, "business.run.retried", { runId: id });
+    });
+    return this.getBusinessRun(id);
+  }
+
+  async completeUnitRun(id: string, status: string, outputs: string[] = [], error?: string): Promise<UnitRun | undefined> {
+    const at = this.timestamp();
+    await this.db.query("UPDATE unit_runs SET status=?,outputs=?,error=?,updated_at=? WHERE id=?").run(status, json(outputs), error ?? null, at, id);
+    const row = await this.db.query("SELECT * FROM unit_runs WHERE id=?").get(id) as any;
+    if (!row) return undefined;
+    const value = { id: row.id, runId: row.run_id, unitId: row.unit_id, status: row.status, sessionId: row.session_id ?? undefined, inputs: JSON.parse(row.inputs), outputs: JSON.parse(row.outputs), error: row.error ?? undefined, createdAt: row.created_at, updatedAt: row.updated_at } as UnitRun;
+    return value;
+  }
+
+  async recordOperatorSignal(input: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const value = {
+      id: typeof input.id === "string" ? input.id : this.uuid(), runId: String(input.runId ?? input.run_id ?? ""), unitRunId: String(input.unitRunId ?? input.unit_run_id ?? ""),
+      unitId: String(input.unitId ?? input.unit_id ?? ""), businessSystemId: String(input.businessSystemId ?? input.business_system_id ?? ""),
+      projectId: typeof (input.projectId ?? input.project_id) === "string" ? String(input.projectId ?? input.project_id) : undefined,
+      kind: String(input.kind ?? "question"), severity: String(input.severity ?? "blocking"), summary: String(input.summary ?? ""),
+      detail: typeof input.detail === "string" ? input.detail : undefined, requiredResource: typeof (input.requiredResource ?? input.required_resource) === "string" ? String(input.requiredResource ?? input.required_resource) : undefined,
+      requestedAction: typeof (input.requestedAction ?? input.requested_action) === "string" ? String(input.requestedAction ?? input.requested_action) : undefined,
+      refs: Array.isArray(input.refs) ? input.refs.filter((item): item is string => typeof item === "string") : [], source: String(input.source ?? "harness"), requiresAction: input.requiresAction !== false && input.requires_action !== false,
+      status: "queued", createdAt: this.timestamp(),
+    };
+    await this.db.query("INSERT INTO operator_foreman_signals(id,run_id,unit_run_id,unit_id,business_system_id,project_id,kind,severity,summary,detail,required_resource,requested_action,refs,source,requires_action,status,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+      .run(value.id, value.runId, value.unitRunId, value.unitId, value.businessSystemId, value.projectId ?? null, value.kind, value.severity, value.summary, value.detail ?? null, value.requiredResource ?? null, value.requestedAction ?? null, json(value.refs), value.source, value.requiresAction ? 1 : 0, value.status, value.createdAt);
+    await this.appendEvent("operator.signal.created", value);
+    return value;
+  }
+
+  async listOperatorSignals(businessSystemId?: string): Promise<Array<Record<string, unknown>>> {
+    const rows = businessSystemId === undefined
+      ? await this.db.query("SELECT * FROM operator_foreman_signals ORDER BY created_at,id").all()
+      : await this.db.query("SELECT * FROM operator_foreman_signals WHERE business_system_id=? ORDER BY created_at,id").all(businessSystemId);
+    return rows.map((row: any) => ({ id: row.id, runId: row.run_id, unitRunId: row.unit_run_id, unitId: row.unit_id, businessSystemId: row.business_system_id, projectId: row.project_id ?? undefined, kind: row.kind, severity: row.severity, summary: row.summary, detail: row.detail ?? undefined, requiredResource: row.required_resource ?? undefined, requestedAction: row.requested_action ?? undefined, refs: JSON.parse(row.refs || "[]"), source: row.source, requiresAction: Boolean(row.requires_action), status: row.status, createdAt: row.created_at }));
+  }
+
+  async createImprovement(input: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const now = this.timestamp();
+    const value = { id: this.uuid(), businessSystemId: String(input.businessSystemId ?? input.business_system_id), projectId: typeof (input.projectId ?? input.project_id) === "string" ? String(input.projectId ?? input.project_id) : undefined, sourceRunId: typeof (input.sourceRunId ?? input.source_run_id) === "string" ? String(input.sourceRunId ?? input.source_run_id) : undefined, artifactRefs: Array.isArray(input.artifactRefs ?? input.artifact_refs) ? (input.artifactRefs ?? input.artifact_refs) as string[] : [], materialRefs: Array.isArray(input.materialRefs ?? input.material_refs) ? (input.materialRefs ?? input.material_refs) as string[] : [], feedback: String(input.feedback ?? ""), decision: undefined, targetRunId: undefined, status: "requested", createdBy: String(input.createdBy ?? input.created_by ?? "user"), createdAt: now, updatedAt: now };
+    await this.db.query("INSERT INTO improvement_requests(id,business_system_id,project_id,source_run_id,artifact_refs,material_refs,feedback,status,created_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
+      .run(value.id, value.businessSystemId, value.projectId ?? null, value.sourceRunId ?? null, json(value.artifactRefs), json(value.materialRefs), value.feedback, value.status, value.createdBy, now, now);
+    await this.appendEvent("business.improvement.created", value);
+    return value;
+  }
+
+  async listImprovements(businessSystemId: string): Promise<Array<Record<string, unknown>>> {
+    const rows = await this.db.query("SELECT * FROM improvement_requests WHERE business_system_id=? ORDER BY created_at,id").all(businessSystemId);
+    return rows.map((row: any) => ({ id: row.id, businessSystemId: row.business_system_id, projectId: row.project_id ?? undefined, sourceRunId: row.source_run_id ?? undefined, artifactRefs: JSON.parse(row.artifact_refs || "[]"), materialRefs: JSON.parse(row.material_refs || "[]"), feedback: row.feedback, decision: row.decision ?? undefined, targetRunId: row.target_run_id ?? undefined, status: row.status, createdBy: row.created_by, createdAt: row.created_at, updatedAt: row.updated_at }));
+  }
+
+  async updateImprovement(id: string, patch: Record<string, unknown>): Promise<Record<string, unknown> | undefined> {
+    const now = this.timestamp();
+    await this.db.query("UPDATE improvement_requests SET decision=COALESCE(?,decision),target_run_id=COALESCE(?,target_run_id),status=COALESCE(?,status),updated_at=? WHERE id=?")
+      .run(typeof patch.decision === "string" ? patch.decision : null, typeof (patch.targetRunId ?? patch.target_run_id) === "string" ? String(patch.targetRunId ?? patch.target_run_id) : null, typeof patch.status === "string" ? patch.status : null, now, id);
+    const rows = await this.db.query("SELECT * FROM improvement_requests WHERE id=?").all(id);
+    const row: any = rows[0];
+    return row ? { id: row.id, businessSystemId: row.business_system_id, projectId: row.project_id ?? undefined, sourceRunId: row.source_run_id ?? undefined, artifactRefs: JSON.parse(row.artifact_refs || "[]"), materialRefs: JSON.parse(row.material_refs || "[]"), feedback: row.feedback, decision: row.decision ?? undefined, targetRunId: row.target_run_id ?? undefined, status: row.status, createdBy: row.created_by, createdAt: row.created_at, updatedAt: row.updated_at } : undefined;
+  }
+
+  async createRevision(input: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const now = this.timestamp();
+    const value = { id: this.uuid(), businessSystemId: String(input.businessSystemId ?? input.business_system_id), targetKind: String(input.targetKind ?? input.target_kind), targetId: String(input.targetId ?? input.target_id), parentRevisionId: typeof (input.parentRevisionId ?? input.parent_revision_id) === "string" ? String(input.parentRevisionId ?? input.parent_revision_id) : undefined, capabilities: input.capabilities && typeof input.capabilities === "object" ? input.capabilities : {}, configuration: input.configuration && typeof input.configuration === "object" ? input.configuration : {}, patchSummary: String(input.patchSummary ?? input.patch_summary ?? ""), patchDigest: typeof (input.patchDigest ?? input.patch_digest) === "string" ? String(input.patchDigest ?? input.patch_digest) : undefined, createdBy: String(input.createdBy ?? input.created_by ?? "foreman"), status: input.activate === false ? "draft" : "active", createdAt: now, activatedAt: input.activate === false ? undefined : now };
+    await this.db.transaction(async (transaction) => {
+      if (value.status === "active") await transaction.query("UPDATE runtime_revisions SET status='superseded' WHERE business_system_id=? AND target_kind=? AND target_id=? AND status='active'").run(value.businessSystemId, value.targetKind, value.targetId);
+      await transaction.query("INSERT INTO runtime_revisions(id,business_system_id,target_kind,target_id,parent_revision_id,capabilities,configuration,patch_summary,patch_digest,created_by,status,created_at,activated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)")
+        .run(value.id, value.businessSystemId, value.targetKind, value.targetId, value.parentRevisionId ?? null, json(value.capabilities), json(value.configuration), value.patchSummary, value.patchDigest ?? null, value.createdBy, value.status, value.createdAt, value.activatedAt ?? null);
+    });
+    await this.appendEvent("runtime.revision.created", value);
+    return value;
+  }
+
+  async listRevisions(businessSystemId: string): Promise<Array<Record<string, unknown>>> {
+    const rows = await this.db.query("SELECT * FROM runtime_revisions WHERE business_system_id=? ORDER BY created_at,id").all(businessSystemId);
+    return rows.map((row: any) => ({ id: row.id, businessSystemId: row.business_system_id, targetKind: row.target_kind, targetId: row.target_id, parentRevisionId: row.parent_revision_id ?? undefined, capabilities: parseJson(row.capabilities), configuration: parseJson(row.configuration), patchSummary: row.patch_summary, patchDigest: row.patch_digest ?? undefined, createdBy: row.created_by, status: row.status, createdAt: row.created_at, activatedAt: row.activated_at ?? undefined }));
+  }
+
+  async createControl(input: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const now = this.timestamp();
+    const value = { id: this.uuid(), businessSystemId: String(input.businessSystemId ?? input.business_system_id), targetKind: String(input.targetKind ?? input.target_kind), targetId: String(input.targetId ?? input.target_id), revisionId: typeof (input.revisionId ?? input.revision_id) === "string" ? String(input.revisionId ?? input.revision_id) : undefined, kind: String(input.kind), scope: String(input.scope ?? "queued"), reason: String(input.reason ?? "Foreman runtime control"), status: "requested", createdBy: String(input.createdBy ?? input.created_by ?? "foreman"), createdAt: now };
+    await this.db.query("INSERT INTO runtime_control_requests(id,business_system_id,target_kind,target_id,revision_id,kind,scope,reason,status,created_by,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
+      .run(value.id, value.businessSystemId, value.targetKind, value.targetId, value.revisionId ?? null, value.kind, value.scope, value.reason, value.status, value.createdBy, now);
+    await this.appendEvent("runtime.control.created", value);
+    return value;
+  }
+
+  async listControls(businessSystemId: string): Promise<Array<Record<string, unknown>>> {
+    const rows = await this.db.query("SELECT * FROM runtime_control_requests WHERE business_system_id=? ORDER BY created_at,id").all(businessSystemId);
+    return rows.map((row: any) => ({ id: row.id, businessSystemId: row.business_system_id, targetKind: row.target_kind, targetId: row.target_id, revisionId: row.revision_id ?? undefined, kind: row.kind, scope: row.scope, reason: row.reason, status: row.status, createdBy: row.created_by, createdAt: row.created_at, appliedAt: row.applied_at ?? undefined }));
+  }
+
+  async applyControl(id: string): Promise<Record<string, unknown> | undefined> {
+    const now = this.timestamp();
+    await this.db.query("UPDATE runtime_control_requests SET status='applied',applied_at=? WHERE id=? AND status='requested'").run(now, id);
+    const rows = await this.db.query("SELECT * FROM runtime_control_requests WHERE id=?").all(id);
+    const row: any = rows[0];
+    return row ? { id: row.id, businessSystemId: row.business_system_id, targetKind: row.target_kind, targetId: row.target_id, revisionId: row.revision_id ?? undefined, kind: row.kind, scope: row.scope, reason: row.reason, status: row.status, createdBy: row.created_by, createdAt: row.created_at, appliedAt: row.applied_at ?? undefined } : undefined;
+  }
+
+  async listHarnessProfiles(): Promise<Array<Record<string, unknown>>> {
+    const rows = await this.db.query("SELECT * FROM async_harness_profiles ORDER BY role,runtime,id").all();
+    return rows.map((row: any) => ({ id: row.id, runtime: row.runtime, role: row.role, base_url: row.base_url, model: row.model, mode: row.mode, execution_mode: row.execution_mode ?? undefined, image: row.image ?? undefined, network: row.network ?? undefined, api_key_configured: Boolean(row.secret_ref), ...parseJson(row.settings), updated_at: row.updated_at }));
+  }
+
+  async saveHarnessProfile(input: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const runtime = String(input.runtime);
+    const role = String(input.role);
+    const id = typeof input.id === "string" ? input.id : `${role}:${runtime}`;
+    const updatedAt = this.timestamp();
+    const settings = { ...input };
+    delete settings.runtime; delete settings.role; delete settings.base_url; delete settings.model; delete settings.mode; delete settings.execution_mode; delete settings.image; delete settings.network; delete settings.secret_ref;
+    await this.db.query("INSERT INTO async_harness_profiles(id,runtime,role,base_url,model,mode,execution_mode,image,network,secret_ref,settings,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET runtime=excluded.runtime,role=excluded.role,base_url=excluded.base_url,model=excluded.model,mode=excluded.mode,execution_mode=excluded.execution_mode,image=excluded.image,network=excluded.network,secret_ref=excluded.secret_ref,settings=excluded.settings,updated_at=excluded.updated_at")
+      .run(id, runtime, role, String(input.base_url ?? ""), String(input.model ?? ""), String(input.mode ?? "session"), typeof input.execution_mode === "string" ? input.execution_mode : null, typeof input.image === "string" && input.image ? input.image : null, typeof input.network === "string" ? input.network : null, typeof input.secret_ref === "string" ? input.secret_ref : null, json(settings), updatedAt);
+    return (await this.listHarnessProfiles()).find((profile) => profile.id === id) ?? { id, runtime, role, updated_at: updatedAt };
   }
 
   async eventsAfter(seq = 0, limit = -1): Promise<Event[]> {
