@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { runCommand, type CommandRunner } from "../runtime/podman";
 import { resolveGitExecutable } from "../runtime/git";
@@ -106,6 +106,41 @@ export class SourceFetcher {
     });
     this.inFlight.set(reference, pending);
     return pending;
+  }
+
+  /** Adopt a checkout prepared by a trusted Foreman container into the
+   * platform cache so later Operators do not need a host Git installation. */
+  adopt(url: string, checkout: string): SourceFetchResult | undefined {
+    const reference = repositoryReference(url, "intake");
+    const sourcePath = resolve(checkout);
+    if (!reference || !existsSync(sourcePath) || !lstatSync(sourcePath).isDirectory()) return undefined;
+    const root = join(resolve(this.options.cacheRoot), cacheKey(reference));
+    const target = join(root, "checkout");
+    const cached = readCache(target, reference);
+    if (cached) return cached;
+    const metadataPath = join(sourcePath, ".mao-source.json");
+    let metadata: Partial<SourceFetchResult> & { url?: string } = {};
+    try {
+      if (existsSync(metadataPath)) metadata = JSON.parse(readFileSync(metadataPath, "utf8")) as typeof metadata;
+    } catch {
+      metadata = {};
+    }
+    if (metadata.url !== undefined && metadata.url !== reference) return undefined;
+    const revision = typeof metadata.revision === "string" && metadata.revision.length > 0
+      ? metadata.revision : `foreman:${digest(new TextEncoder().encode(reference + ":" + statSync(sourcePath).mtimeMs))}`;
+    const sourceDigest = typeof metadata.digest === "string" && /^sha256:[0-9a-f]{64}$/.test(metadata.digest)
+      ? metadata.digest : digest(new TextEncoder().encode(reference + ":" + revision));
+    const temporary = mkdtempSync(join(resolve(this.options.cacheRoot), ".source-adopt-"));
+    const temporaryCheckout = join(temporary, "checkout");
+    try {
+      cpSync(sourcePath, temporaryCheckout, { recursive: true, force: false });
+      const result: SourceFetchResult = { checkout: target, revision, digest: sourceDigest, tool: metadata.tool === "github-archive" ? "github-archive" : "git" };
+      this.commitCache(temporary, root, temporaryCheckout, result, reference);
+      return result;
+    } catch {
+      rmSync(temporary, { recursive: true, force: true, maxRetries: 3 });
+      return undefined;
+    }
   }
 
   private async fetchInternal(url: string): Promise<SourceFetchResult> {

@@ -3,6 +3,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createAsyncApp } from "../src/async-server";
+import { controlPlaneMode } from "../src/index";
+
+test("production defaults to the complete control loop and opts into async workers explicitly", () => {
+  expect(controlPlaneMode({ MAO_STORAGE_MODE: "production" })).toBe("full");
+  expect(controlPlaneMode({ MAO_STORAGE_MODE: "production", MAO_ASYNC_SQL: "1" })).toBe("async");
+});
 
 test("createAsyncApp exposes Promise-only business and Foreman routes", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-async-route-"));
@@ -17,5 +23,34 @@ test("createAsyncApp exposes Promise-only business and Foreman routes", async ()
     expect(talk.status).toBe(202);
     const inbox = await app.fetch(new Request("http://localhost/api/async/foreman/inbox"));
     expect((await inbox.json() as { items: unknown[] }).items).toHaveLength(1);
+  } finally { await app.shutdown(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test("createAsyncApp keeps production business writes on the Promise-only path", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-complete-"));
+  const app = createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" } });
+  const json = async (path: string, init: RequestInit = {}) => {
+    const result = await app.fetch(new Request(`http://localhost${path}`, { headers: { "content-type": "application/json" }, ...init }));
+    return { status: result.status, body: await result.json() as Record<string, any> };
+  };
+  try {
+    const system = await json("/api/v1/business-systems", { method: "POST", body: JSON.stringify({ name: "Production graph" }) });
+    expect(system.status).toBe(201);
+    const systemId = system.body.id as string;
+    const intake = await json("/api/v1/projects/intake", { method: "POST", body: JSON.stringify({ name: "Audio line", business_system_id: systemId, repo_url: "https://github.com/example/audio-line.git" }) });
+    expect(intake.status).toBe(201);
+    const projectId = intake.body.id as string;
+    const unit = await json(`/api/v1/business-systems/${systemId}/units`, { method: "POST", body: JSON.stringify({ id: "operator-1", kind: "operator", name: "Audio Operator", project_id: projectId }) });
+    expect(unit.status).toBe(201);
+    const graph = await json(`/api/v1/business-systems/${systemId}/graph`, { method: "POST", body: JSON.stringify({ nodes: [{ id: "operator-1", type: "operator" }], edges: [] }) });
+    expect(graph.status).toBe(200);
+    const artifact = await json(`/api/v1/projects/${projectId}/artifacts`, { method: "POST", body: JSON.stringify({ kind: "audio", ref: "material://audio-1", summary: "Audio source" }) });
+    expect(artifact.status).toBe(201);
+    const run = await json(`/api/v1/business-systems/${systemId}/runs`, { method: "POST", body: JSON.stringify({ trigger: "foreman" }) });
+    expect(run.status).toBe(202);
+    const secret = await json("/api/v1/secrets/requests", { method: "POST", body: JSON.stringify({ project_id: projectId, name: "AUDIO_API_KEY" }) });
+    expect(secret.status).toBe(201);
+    const conversions = await json(`/api/v1/business-systems/${systemId}/conversions`);
+    expect(conversions.status).toBe(200);
   } finally { await app.shutdown(); rmSync(root, { recursive: true, force: true }); }
 });

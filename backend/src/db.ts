@@ -640,6 +640,20 @@ export class SqliteStore {
     }).immediate();
   }
 
+  /** Resumes an Operator that paused while waiting for a Foreman capability action. */
+  resumeForemanAction(runId: string, unitRunId: string): BusinessRun | undefined {
+    return this.db.transaction(() => {
+      const run = this.getBusinessRun(runId);
+      const unitRun = this.getUnitRun(runId, unitRunId);
+      if (!run || !unitRun || unitRun.status !== "waiting_resources" || unitRun.error !== "waiting-foreman-action") return undefined;
+      const timestamp = this.timestamp();
+      this.db.query("UPDATE unit_runs SET status='queued', session_id=NULL, outputs='[]', error=NULL, updated_at=? WHERE id=? AND run_id=? AND status='waiting_resources'").run(timestamp, unitRunId, runId);
+      this.db.query("UPDATE business_runs SET status='queued', updated_at=? WHERE id=?").run(timestamp, runId);
+      this.authorizeBusinessRunDispatch(runId);
+      return this.getBusinessRun(runId);
+    }).immediate();
+  }
+
   listRecoverableBusinessRunIds(): string[] {
     return this.db.query<{ id: string }>(`
       SELECT run.id FROM (SELECT DISTINCT run_id FROM unit_runs WHERE status='queued') AS pending

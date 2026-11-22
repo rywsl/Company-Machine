@@ -8,6 +8,8 @@ Operator 运行期间遇到能力边界、缺少资源、权限请求、失败�
 
 Harness 可以通过 `mao.operator_signal` 事件发送消息。脚本 Operator 使用同一平台消息端口，平台写入 `MAO_PLATFORM_CONTRACT_ROOT/AGENTS.md` 和按需读取的 `contract/` 文件，项目自身的 `AGENTS.md` 与文档仍属于项目输入。
 
+可信容器中的 Foreman 负责仓库和工具准备。控制面可以挂载 local folder 或 uploaded file，repository URL 由 Foreman 在 `/workspace` 内安装工具后自行获取。Foreman 完成本轮并实际执行工具或业务写操作后，平台自动重试因能力边界暂停的原 Run。Foreman 只有文字回复时，原 Run 保持等待，等待下一次资源或运行时动作。
+
 ## 生命周期
 
 平台按 `unitRunId + kind + resource/ref/summary` 去重。消息入队后状态为 `queued`，Foreman claim 后为 `acknowledged`，Foreman 轮次完成后为 `resolved`，取消轮次为 `cancelled`。重复发送返回原消息和原 inbox，不创建重复轮次。
@@ -34,7 +36,7 @@ Harness 使用 operator.signal 或 mao.operator_signal。脚本使用 factoryctl
 
 ## 5. 行为
 
-相同 UnitRun 的同类资源或引用只创建一条信号。需要动作的信号唤醒 Foreman，完成和产物信号保留为对话上下文。
+相同 UnitRun 的同类资源或引用只创建一条信号。需要动作的信号唤醒 Foreman，并让当前 Operator 轮次结束为可重试状态。Foreman 产生实际工具或业务写操作后恢复原 Run，完成和产物信号保留为对话上下文。
 
 ## 6. 错误
 

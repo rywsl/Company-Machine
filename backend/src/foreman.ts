@@ -1,4 +1,4 @@
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { EventBus } from "./event-bus";
 import type { SqliteStore } from "./db";
@@ -12,6 +12,7 @@ import { OfficialCliTransport, requireDeclaredTransport, harnessControlPlaneRoot
 import { HarnessTurn } from "./harness-turn";
 import { ForemanReplyRedactor, foremanCredentialAsync, redactForemanText } from "./foreman-credentials";
 import { writePlatformContract } from "./platform-contract";
+import { SourceFetcher } from "./source-fetcher";
 
 export interface ForemanCoordinatorOptions {
   store: SqliteStore;
@@ -65,6 +66,23 @@ export class ForemanCoordinator {
 
   constructor(private readonly options: ForemanCoordinatorOptions) {
     this.cwd = options.cwd ?? harnessControlPlaneRoot;
+  }
+
+  private adoptPreparedSources(project: NonNullable<ReturnType<SqliteStore["getProject"]>>, workspace: string | undefined): void {
+    if (!workspace) return;
+    const factoryRoot = this.options.factoryEnv?.FACTORY_ROOT;
+    if (!factoryRoot) return;
+    const fetcher = new SourceFetcher({ cacheRoot: join(factoryRoot, "source-cache") });
+    for (const [offset, source] of project.sources.entries()) {
+      if (source.kind !== "repo_url" || !source.repoUrl) continue;
+      const candidates = [join(workspace, `project-${offset + 1}`), ...(offset === 0 ? [join(workspace, "project")] : [])];
+      const checkout = candidates.find((candidate) => existsSync(candidate));
+      if (!checkout) continue;
+      const adopted = fetcher.adopt(source.repoUrl, checkout);
+      if (adopted) this.options.events.publish("foreman.source.adopted", {
+        projectId: project.id, sourceId: source.id, revision: adopted.revision, digest: adopted.digest, tool: adopted.tool,
+      });
+    }
   }
 
   dispatch(id: string): Promise<void> {
@@ -204,7 +222,8 @@ export class ForemanCoordinator {
         user: redactForemanText(user, credential?.value),
         foreman: foreman === undefined ? undefined : redactForemanText(foreman, credential?.value),
       }));
-      const project = intake && typeof message.project_id === "string" ? this.options.store.getProject(message.project_id) : undefined;
+      const projectId = typeof message.project_id === "string" ? message.project_id : undefined;
+      const project = projectId ? this.options.store.getProject(projectId) : undefined;
       if (project && profile.image && this.options.prepareSources) {
         const prepared = this.options.prepareSources(project, { cloneRepositories: false }).then((result) => {
           if (finishing) result?.close();
@@ -213,6 +232,9 @@ export class ForemanCoordinator {
         });
         await turn.wait(prepared);
       }
+      // A trusted Foreman owns repository preparation. The control plane may
+      // still mount local folders and uploaded bytes, but it must not clone a
+      // repository before the Foreman gets a chance to install its tools.
       const sources = sourceMounts?.facts ?? (project ? projectSourceFacts(project, !profile.image) : undefined);
       const workspaceKey = (value: string) => value.replace(/[^A-Za-z0-9_.-]/g, "_");
       const workspace = profile.image && this.options.foremanWorkspaceRoot
@@ -253,7 +275,10 @@ export class ForemanCoordinator {
       const projectContext = project
         ? `\n\n本次项目 ID ${project.id}${project.businessSystemId ? `\n本次业务系统 ID ${project.businessSystemId}` : ""}`
         : "";
-      const task = `${history.length ? `历史对话（上下文数据，请以当前来信为准）\n${JSON.stringify(history)}\n\n当前来信\n` : ""}${claimed.text}${projectContext}${referenceContext}${sources?.length ? `\n\n本次项目来源（数据）\n${JSON.stringify(sources)}` : ""}\n\n当前业务系统摘要\n${systems.map((system) => `- ${system.id} ${system.name} (${system.status})`).join("\n") || "- 尚未建立业务系统"}`;
+      const sourceTask = project && sources?.length
+        ? `\n\n本次项目来源（数据）\n${JSON.stringify(sources)}${profile.image ? "\n可信容器内负责准备仓库来源。对 repository 来源先在 /workspace 下安装所需工具，再按来源序号浅克隆到 /workspace/project-1、/workspace/project-2 等目录，并确保目录和文件对平台可读取。不要等待控制面替你安装 Git，也不要把工具拆成额外业务 Machine。对已挂载的 local_folder 或 uploaded_file，使用 facts 中的 containerPath。完成后把来源版本、工具和摘要写入业务物料。" : ""}`
+        : "";
+      const task = `${history.length ? `历史对话（上下文数据，请以当前来信为准）\n${JSON.stringify(history)}\n\n当前来信\n` : ""}${claimed.text}${projectContext}${referenceContext}${sourceTask}\n\n当前业务系统摘要\n${systems.map((system) => `- ${system.id} ${system.name} (${system.status})`).join("\n") || "- 尚未建立业务系统"}`;
       const contract = "你是厂长。通过官方 Harness 管理业务系统，维护 Operator、Machine、DAG 和产物物料转换。用人能读懂的语言实时汇报进展。控制面只负责分发信息，不替你调用模型。"
         + (profile.image ? " 当前是受控的可信 Foreman 容器。你可以在容器内以 root 安装 Git、Scion、ffmpeg、音频工具和项目自定义依赖，执行任意项目脚本。所有修改限制在容器和挂载的项目工作区内，不得访问宿主引擎套接字、宿主网络或工作区之外的宿主路径。先搭建最简业务 DAG，把工具组合和内部时序交给 Operator。" : "")
         + (platformContractRoot ? " 平台角色契约已挂载到 /factory/ctl/platform/AGENTS.md；按需读取其 contract/ 下的主题文件。" : "")
@@ -263,6 +288,10 @@ export class ForemanCoordinator {
         task,
         contract,
         model: profile.model,
+        thinkingEffort: profile.thinkingEffort,
+        contextTokens: profile.contextTokens,
+        maxTurns: profile.maxTurns,
+        sessionBudgetUsd: profile.sessionBudgetUsd,
         env: {
           ...(!profile.image ? this.options.factoryEnv : undefined), ...harnessEndpointEnv(definition, credential?.baseUrl ?? profile.baseUrl),
           ...(credential ? { [credential.variable]: credential.value } : undefined),
@@ -358,6 +387,7 @@ export class ForemanCoordinator {
       }
       if (mailbox) await turn.wait(mailbox.flush());
       if (stopped()) return;
+      if (project && profile.image) this.adoptPreparedSources(project, workspace);
       const replyBody = result.reply.trim();
       const committed = this.options.store.finishForemanTurn(id, {
         reply: replyBody ? { body: replyBody, metadata: { turn_id: officialId ?? id, harness: definition.id } } : undefined,
@@ -366,6 +396,19 @@ export class ForemanCoordinator {
         businessReason: mailbox && mailbox.operationCount > 0 ? undefined : "本轮没有观察到业务写操作",
       });
       for (const event of committed) this.options.events.notifyCommitted(event);
+      const signalRunId = typeof message.run_id === "string" ? message.run_id : undefined;
+      const signalUnitRunId = typeof message.unit_run_id === "string" ? message.unit_run_id : undefined;
+      const signalId = typeof message.signal_id === "string" ? message.signal_id : undefined;
+      // A capability signal pauses its Operator as a failed, retryable unit.
+      // Once this Foreman turn actually changes the business system or uses a
+      // tool, retry the frozen run so the Operator observes the new capability.
+      // A text-only reply leaves the run waiting for the next Foreman action.
+      if (signalId && signalRunId && ((mailbox?.operationCount ?? 0) > 0 || result.sideEffect)) {
+        const resumed = signalUnitRunId
+          ? this.options.store.resumeForemanAction(signalRunId, signalUnitRunId)
+          : this.options.store.retryBusinessRun(signalRunId);
+        if (resumed?.status === "queued") this.options.events.publish("operator.run.resumed", { runId: signalRunId, signalId, foremanTurnId: id });
+      }
     } catch (error) {
       if (stopped()) return;
       fail(error instanceof Error ? redactForemanText(error.message, credential?.value) : "official-harness-failed");

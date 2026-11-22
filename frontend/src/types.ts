@@ -187,6 +187,26 @@ export interface SecretRecord {
   agent_generated_checks?: string[];
 }
 
+export interface OperatorSignal {
+  id: string;
+  runId: string;
+  unitRunId: string;
+  unitId: string;
+  businessSystemId: string;
+  projectId?: string;
+  kind: string;
+  severity: string;
+  summary: string;
+  detail?: string;
+  requiredResource?: string;
+  requestedAction?: string;
+  refs: string[];
+  source: string;
+  requiresAction: boolean;
+  status: string;
+  createdAt: string;
+}
+
 export interface Bootstrap {
   version: string;
   eventCursor?: number;
@@ -205,6 +225,7 @@ export interface Bootstrap {
   improvements?: ImprovementRequest[];
   runtime_revisions?: RuntimeRevisionView[];
   runtime_controls?: RuntimeControlView[];
+  operator_signals?: OperatorSignal[];
   assetTotal?: number;
   assetOlderCursor?: string | null;
   logs: EventRecord[];
