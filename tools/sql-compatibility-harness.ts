@@ -101,7 +101,7 @@ export async function runCompatibility(kind: DatabaseKind, env: NodeJS.ProcessEn
 }
 
 export async function main(argv = Bun.argv.slice(2)): Promise<number> {
-  const database = argv[argv.indexOf("--database") + 1];
+  const database = argv.includes("--all") ? "all" : argv[argv.indexOf("--database") + 1];
   let reports: HarnessReport[];
   try { reports = await Promise.all(argvDatabase(database).map((kind) => runCompatibility(kind))); }
   catch (error) { console.error(safeMessage(error)); return 2; }
