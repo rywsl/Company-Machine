@@ -485,12 +485,10 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     const timeoutSeconds = Number.isFinite(configured) && configured >= 30 && configured <= 86_400 ? Math.trunc(configured) : 900;
     const cutoff = new Date(store.clock.now().getTime() - timeoutSeconds * 1_000).toISOString();
     const recovered = store.db.transaction(() => {
-      const rows = store.db.query<{ id: string; message_id: string }>(`
-        UPDATE foreman_outbox
-        SET status='queued', claimed_at=NULL
-        WHERE status='claimed' AND claimed_at IS NOT NULL AND claimed_at < ?
-        RETURNING id, message_id
-      `).all(cutoff);
+      const rows = store.db.query<{ id: string; message_id: string }>(
+        "SELECT id, message_id FROM foreman_outbox WHERE status='claimed' AND claimed_at IS NOT NULL AND claimed_at < ?",
+      ).all(cutoff);
+      if (rows.length) store.db.query("UPDATE foreman_outbox SET status='queued', claimed_at=NULL WHERE status='claimed' AND claimed_at IS NOT NULL AND claimed_at < ?").run(cutoff);
       return rows.map(({ id, message_id: messageId }) => store.appendEvent("foreman.message.requeued", {
         id, messageId, reason: "STALE_CLAIM_RECOVERED", cutoff,
       }));
