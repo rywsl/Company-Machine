@@ -1,0 +1,50 @@
+import { expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { tmpdir } from "node:os";
+import { assertAllowedColumn, assertIdentifier, buildInClause, insertIgnore, upsert } from "../backend/src/sql";
+import { sqlPolicyProblems } from "./sql-policy";
+
+function scan(source: string): string[] {
+  const root = mkdtempSync(join(tmpdir(), "mao-sql-policy-"));
+  try {
+    const file = join(root, "backend/src/repository.ts");
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, source, "utf8");
+    return sqlPolicyProblems(root, [file]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}
+
+test("SQL values use parameters and IN clauses preserve values separately", () => {
+  expect(buildInClause(["'", "--", "\u0000"]).sql).toBe("?,?,?");
+  expect(buildInClause(["'", "--"]).params).toEqual(["'", "--"]);
+  expect(() => assertIdentifier("users; DROP TABLE users")).toThrow();
+  expect(() => assertAllowedColumn("password", ["id", "name"])).toThrow();
+});
+
+test("SQL policy rejects interpolated values and identifiers", () => {
+  const problems = scan([
+    "const userInput = request.query;",
+    "db.query(`SELECT * FROM users WHERE name = '${userInput}'`);",
+    "db.query(`SELECT * FROM ${userInput}`);",
+  ].join("\n"));
+  expect(problems).toHaveLength(2);
+  expect(problems.every((problem) => problem.includes("参数绑定") || problem.includes("allowlist"))).toBe(true);
+});
+
+test("SQL policy permits generated placeholders", () => {
+  expect(scan("db.query(`SELECT * FROM users WHERE id IN (${ids.map(() => '?').join(',')})`).all(...ids);")).toEqual([]);
+});
+
+test("SQL policy rejects direct Bun SQL unsafe outside provider boundary", () => {
+  expect(scan("Bun.SQL.unsafe('SELECT 1');")).toEqual(["backend/src/repository.ts:1: Bun.SQL.unsafe 只能位于 SQL Provider 边界"]);
+});
+
+test("dialect builders preserve parameters and isolate syntax differences", () => {
+  expect(insertIgnore("sqlite", "items", ["id", "name"], ["id"])).toContain("INSERT OR IGNORE");
+  expect(insertIgnore("postgres", "items", ["id", "name"], ["id"])).toContain("ON CONFLICT (id) DO NOTHING");
+  expect(insertIgnore("mysql", "items", ["id", "name"], ["id"])).toContain("INSERT IGNORE");
+  expect(upsert("postgres", "items", ["id", "name"], ["id"], ["name"])).toContain("excluded.name");
+  expect(upsert("mysql", "items", ["id", "name"], ["id"], ["name"])).toContain("VALUES(name)");
+  expect(() => upsert("sqlite", "items; DROP", ["id"], ["id"], ["id"])).toThrow();
+});
