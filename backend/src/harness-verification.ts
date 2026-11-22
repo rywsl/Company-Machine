@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AcpTransport, defaultAcpSpawn, type AcpSpawn } from "./acp";
-import { OfficialCliTransport, requireDeclaredTransport, harnessEndpointEnv, resolveOfficialHarness, type HarnessSession, type OfficialSpawn } from "./harness";
+import { OfficialCliTransport, requireDeclaredTransport, harnessEndpointEnv, resolveHarnessExecutable, resolveOfficialHarness, type HarnessSession, type OfficialSpawn } from "./harness";
 import type { HarnessProfile } from "./models";
 import { foremanCredentialAsync } from "./foreman-credentials";
 
@@ -33,7 +33,7 @@ export async function verifyHarness(profile: HarnessProfile, options: Verificati
   }
   const acpAvailable = Boolean(
     options.acpSpawn || process.env.MAO_ACP_AVAILABLE === "1" || profile.image
-      || (definition.transportPreference === "acp" && Bun.which(definition.executable)),
+      || (definition.transportPreference === "acp" && Boolean(Bun.which(resolveHarnessExecutable(definition, profile.image)))),
   );
   const useAcp = requireDeclaredTransport(definition, acpAvailable) === "acp";
 

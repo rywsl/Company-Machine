@@ -1,5 +1,5 @@
 import type { HarnessDefinition, HarnessEvent, HarnessSession, HarnessSessionRequest, HarnessTransport } from "./harness";
-import { spawnOfficialProcess } from "./harness";
+import { officialAcpExecutable, spawnOfficialProcess } from "./harness";
 import { waitForHarness } from "./harness-turn";
 
 export type AcpProcess = {
@@ -18,6 +18,7 @@ export type AcpSpawn = (argv: string[], options: Pick<HarnessSessionRequest, "cw
 
 const PROMPT_ID = 3;
 const START_TIMEOUT_MS = 30_000;
+const DEEPSEEK_START_TIMEOUT_MS = 120_000;
 const MAX_FRAME_BYTES = 1024 * 1024;
 const MAX_PENDING_EVENTS = 128;
 const MAX_PENDING_BYTES = 4 * MAX_FRAME_BYTES;
@@ -105,11 +106,35 @@ function mergeConfigState(previous: Record<string, unknown>, updated: Record<str
   return { ...previous, ...updated, configOptions: [...byId.values()] };
 }
 
-function hasOptionValue(options: unknown, model: string): boolean {
-  return Array.isArray(options) && options.some((entry) => {
+function optionValues(options: unknown): string[] {
+  if (!Array.isArray(options)) return [];
+  const values: string[] = [];
+  for (const entry of options) {
     const option = object(entry);
-    return option?.value === model || (Array.isArray(option?.options) && option.options.some((item) => object(item)?.value === model));
-  });
+    if (!option) continue;
+    if (typeof option.value === "string") values.push(option.value);
+    values.push(...optionValues(option.options));
+  }
+  return values;
+}
+
+function modelKey(value: string): string {
+  const unqualified = value.includes("::") ? value.slice(value.lastIndexOf("::") + 2) : value;
+  return unqualified.toLowerCase().replace(/-v\d+(?:\.\d+)?(?=-|$)/g, "");
+}
+
+function resolveRequestedModel(option: Record<string, unknown>, requested: string): string | undefined {
+  const values = optionValues(option.options);
+  if (values.includes(requested)) return requested;
+  const current = option.currentValue ?? option.current_value;
+  if (typeof current === "string" && current.endsWith(`::${requested}`)) return current;
+  const matches = [...new Set(values.filter((value) => modelKey(value) === modelKey(requested)))];
+  if (matches.length > 1 && typeof current === "string" && current.includes("::")) {
+    const provider = current.slice(0, current.lastIndexOf("::") + 2);
+    const preferred = matches.filter((value) => value.startsWith(provider));
+    if (preferred.length === 1) return preferred[0];
+  }
+  return matches.length === 1 ? matches[0] : undefined;
 }
 
 function decodeLine(line: string): Record<string, unknown> | undefined {
@@ -216,16 +241,18 @@ class AcpSession implements HarnessSession {
     if (!option && request.requireModelSelection && !nativeModel) {
       throw new Error("此官方 Harness 未提供 ACP 模型选择");
     }
+    const selectedModel = option ? resolveRequestedModel(option, request.model) : undefined;
     if (option && option.currentValue !== request.model) {
-      if (typeof option.id !== "string" || !hasOptionValue(option.options, request.model)) {
-        throw new Error("此官方 Harness 未提供配置的模型");
+      if (typeof option.id !== "string" || !selectedModel) {
+        const available = optionValues(option.options).slice(0, 12).join(",");
+        throw new Error(`此官方 Harness 未提供配置的模型${available ? `（可选: ${available}）` : ""}`);
       }
       const updated = await this.request(requestId(), "session/set_config_option", {
-        sessionId: this.id, configId: option.id, value: request.model,
+        sessionId: this.id, configId: option.id, value: selectedModel,
       });
-      const selectedModel = modelOption(updated);
-      const selectedModelValue = selectedModel?.currentValue ?? selectedModel?.current_value;
-      if (String(selectedModelValue) !== request.model) throw new Error("官方 Harness 未确认配置的模型");
+      const selectedModelOption = modelOption(updated);
+      const selectedModelValue = selectedModelOption?.currentValue ?? selectedModelOption?.current_value;
+      if (String(selectedModelValue) !== selectedModel) throw new Error("官方 Harness 未确认配置的模型");
       sessionState = mergeConfigState(sessionState, updated);
     }
     const unsupported: string[] = [];
@@ -384,7 +411,8 @@ export class AcpTransport implements HarnessTransport {
     const nativeModel = !this.argvSuffix.length && this.definition.id === "kimi-code";
     const args = this.argvSuffix.length ? this.argvSuffix
       : nativeModel ? ["--model", request.model, ...(request.trustedForeman ? ["--auto"] : []), "acp"] : [];
-    const process = await this.spawn([this.definition.executable, ...args], {
+    const command = this.argvSuffix.length ? [this.definition.executable, ...this.argvSuffix] : [...officialAcpExecutable(this.definition, request.containerImage), ...args];
+    const process = await this.spawn(command, {
       cwd: request.cwd, env: request.env ?? {}, stdout: "pipe", stdin: "pipe", containerImage: request.containerImage, network: request.network,
       egressBaseUrl: request.egressBaseUrl, foremanMailbox: request.foremanMailbox, projectSources: request.projectSources,
       materialFiles: request.materialFiles, platformContractRoot: request.platformContractRoot, operatorMailbox: request.operatorMailbox,
@@ -395,7 +423,10 @@ export class AcpTransport implements HarnessTransport {
     try {
       const startup = Promise.race([
         session.initialize(request, nativeModel),
-        new Promise<never>((_, reject) => { timeout = setTimeout(() => reject(new Error("ACP session startup timed out")), START_TIMEOUT_MS); }),
+        new Promise<never>((_, reject) => {
+          const limit = this.definition.id === "deepseek-harness" ? DEEPSEEK_START_TIMEOUT_MS : START_TIMEOUT_MS;
+          timeout = setTimeout(() => reject(new Error("ACP session startup timed out")), limit);
+        }),
       ]);
       await (signal ? waitForHarness(startup, signal) : startup);
       return session;

@@ -24,6 +24,9 @@ test("Harness endpoints reject credential-bearing query strings", () => {
     KIMI_CODE_BASE_URL: "https://global.createsis.cn/v1",
     KIMI_BASE_URL: "https://global.createsis.cn/v1",
   });
+  expect(harnessEndpointEnv(officialHarness("deepseek-harness")!, "https://api.deepseek.com/v1")).toEqual({
+    DEEPSEEK_BASE_URL: "https://api.deepseek.com/v1",
+  });
 });
 
 test("cancels a pending official CLI event read when the owned stream stays open", async () => {
@@ -273,6 +276,7 @@ describe("official Harness boundary", () => {
     expect(chooseTransport(officialHarness("kimi-code")!, true)).toBe("acp");
     expect(chooseTransport(officialHarness("kimi-code")!, false)).toBe("official-cli");
     expect(chooseTransport(officialHarness("pi")!, true)).toBe("official-cli");
+    expect(officialHarness("deepseek-harness")?.aliases).toContain("dsh-acp");
   });
 
   test("renders official CLI invocations without implementing a model loop", () => {
@@ -344,6 +348,22 @@ describe("official Harness boundary", () => {
     const missing = terminalFixture([initialized, created([option])], false, definition);
     await expect(missing.transport.start({ ...request, model: "target" })).rejects.toThrow("未提供配置的模型");
     expect(missing.writes.map(({ method }) => method)).toEqual(["initialize", "session/new"]);
+  });
+
+  test("resolves an unqualified model against namespaced official ACP values", async () => {
+    const definition = officialHarness("deepseek-harness")!;
+    const option = { id: "backend-model", type: "select", category: "model", currentValue: "deepseek-official::deepseek-v4-pro",
+      options: [{ group: "Available", options: [{ value: "deepseek-official::deepseek-flash" }, { value: "deepseek-account::deepseek-flash" }] }] };
+    const fixture = terminalFixture([
+      frame({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }),
+      frame({ jsonrpc: "2.0", id: 2, result: { sessionId: "session", configOptions: [option] } }),
+      frame({ jsonrpc: "2.0", id: 4, result: { configOptions: [{ ...option, currentValue: "deepseek-official::deepseek-flash" }] } }),
+      frame({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } }),
+    ], false, definition);
+    const session = await fixture.transport.start({ ...acpRequest, model: "deepseek-v4-flash", requireModelSelection: true });
+    expect(fixture.writes[2]).toMatchObject({ method: "session/set_config_option",
+      params: { sessionId: "session", configId: "backend-model", value: "deepseek-official::deepseek-flash" } });
+    await collectPrompt(session);
   });
 
   test("applies advertised ACP execution controls and reports missing capabilities", async () => {

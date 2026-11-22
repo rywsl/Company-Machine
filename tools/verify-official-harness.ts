@@ -1,7 +1,8 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { harnessEndpointEnv, officialHarnesses, OfficialCliTransport, spawnOfficialProcess, type HarnessDefinition } from "../backend/src/harness";
+import { harnessEndpointEnv, officialAcpExecutable, officialHarnesses, OfficialCliTransport, resolveHarnessExecutable, spawnOfficialProcess, type HarnessDefinition } from "../backend/src/harness";
+import { createApp } from "../backend/src/server";
 
 type ProbeState = "verified" | "missing_credentials" | "unavailable" | "failed";
 type ProbeResult = {
@@ -18,6 +19,8 @@ type ProbeResult = {
   cli_error?: string;
   prompt?: "verified" | "failed";
   record?: "verified" | "missing" | "failed";
+  foreman?: "verified" | "failed" | "missing_credentials" | "unavailable";
+  foreman_error?: string;
   error?: string;
 };
 
@@ -43,7 +46,8 @@ function requestedTransports(args: string[], definition: HarnessDefinition): Arr
   if (explicit.length) return explicit;
   return [definition.transportPreference === "acp" ? "acp" : "cli"];
 }
-function missingCredential(text: string): boolean { return /(api[ _-]?key|credential|unauthori[sz]ed|authentication|not authenticated|login[_ -]?required|401|403|forbidden|missing.*(key|token|credential))/i.test(text); }
+function requestedForemanWitness(args: string[]): boolean { return hasFlag(args, "--foreman-witness"); }
+function missingCredential(text: string): boolean { return /(api[ _-]?key|credential|unauthori[sz]ed|authentication|auth[_ -]?required|not authenticated|login[_ -]?required|401|403|forbidden|missing.*(key|token|credential))/i.test(text); }
 
 async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -84,14 +88,26 @@ class LineReader {
 function acpArgs(definition: HarnessDefinition): string[] { return definition.id === "kimi-code" ? ["acp"] : []; }
 
 async function probeAcp(definition: HarnessDefinition, executable: string, witness: boolean, recordWitness: boolean): Promise<{ state: ProbeState; prompt?: "verified" | "failed"; record?: "verified" | "missing" | "failed"; error?: string }> {
-  const process = Bun.spawn([executable, ...acpArgs(definition)], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+  const deepseekEnv = definition.id === "deepseek-harness" ? {
+    ...(process.env.MAO_FOREMAN_DEEPSEEK_BASE_URL ? { DEEPSEEK_BASE_URL: process.env.MAO_FOREMAN_DEEPSEEK_BASE_URL } : {}),
+    ...(process.env.MAO_FOREMAN_DEEPSEEK_API_KEY ? { DEEPSEEK_API_KEY: process.env.MAO_FOREMAN_DEEPSEEK_API_KEY } : {}),
+  } : {};
+  const command = [...officialAcpExecutable(definition), ...acpArgs(definition)];
+  const childProcess = definition.id === "deepseek-harness" && Object.keys(deepseekEnv).length
+    ? await spawnOfficialProcess(command, { cwd: process.cwd(), env: deepseekEnv, stdin: "pipe", stdout: "pipe" })
+    : Bun.spawn(command, { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
   const workspace = mkdtempSync(join(tmpdir(), "mao-official-harness-"));
-  const reader = new LineReader(process.stdout);
-  const write = async (message: Record<string, unknown>) => process.stdin.write(encoder.encode(JSON.stringify(message) + "\n"));
+  const reader = new LineReader(childProcess.stdout);
+  const readNext = () => reader.next(definition.id === "deepseek-harness" ? 120_000 : 30_000);
+  const stdin = childProcess.stdin;
+  const write = async (message: Record<string, unknown>) => {
+    if (!stdin) throw new Error("official ACP stdin is unavailable");
+    return stdin.write(encoder.encode(JSON.stringify(message) + "\n"));
+  };
   const response = async (id: number, method: string, params: Record<string, unknown>) => {
     await write({ jsonrpc: "2.0", id, method, params });
     while (true) {
-      const message = JSON.parse(await reader.next()) as Record<string, unknown>;
+      const message = JSON.parse(await readNext()) as Record<string, unknown>;
       if (message.id === id && !message.method) {
         if (message.error) {
           const error = message.error && typeof message.error === "object" ? message.error as Record<string, unknown> : {};
@@ -113,10 +129,10 @@ async function probeAcp(definition: HarnessDefinition, executable: string, witne
     let reply = "";
     let foundRecord = false;
     while (true) {
-      const message = JSON.parse(await reader.next()) as Record<string, unknown>;
+      const message = JSON.parse(await readNext()) as Record<string, unknown>;
       if (message.id === 3 && !message.method) {
         const result = message.result as Record<string, unknown> | undefined;
-        if (result?.stopReason !== "end_turn") throw new Error(`official ACP prompt stop reason: ${String(result?.stopReason ?? "missing")}`);
+        if (result?.stopReason !== "end_turn") throw new Error(`official ACP prompt stop reason: ${String(result?.stopReason ?? "missing")} ${JSON.stringify(message).slice(0, 1_200)}`);
         if (!reply.includes(witnessText)) throw new Error("official ACP did not return the witness text");
         return { state: "verified" as const, prompt: "verified" as const, record: recordWitness ? (foundRecord ? "verified" as const : "missing" as const) : undefined };
       }
@@ -136,8 +152,8 @@ async function probeAcp(definition: HarnessDefinition, executable: string, witne
     return missingCredential(message) ? { state: "missing_credentials", error: "official Harness credentials are unavailable" } : { state: "failed", error: message.slice(0, 200) };
   } finally {
     rmSync(workspace, { recursive: true, force: true });
-    try { process.kill(); } catch { /* already exited */ }
-    await process.exited.catch(() => -1);
+    try { await childProcess.kill(); } catch { /* already exited */ }
+    await childProcess.exited?.catch(() => -1);
   }
 }
 
@@ -189,15 +205,39 @@ async function probeCli(definition: HarnessDefinition, witness: boolean, recordW
   }
 }
 
-async function probe(definition: HarnessDefinition, witness: boolean, recordWitness: boolean, model: string | undefined, transports: Array<"acp" | "cli">): Promise<ProbeResult | undefined> {
-  const executable = Bun.which(definition.executable);
+async function foremanWitness(definition: HarnessDefinition, model?: string): Promise<{ state: "verified" | "failed" | "missing_credentials" | "unavailable"; error?: string }> {
+  const baseUrl = definition.id === "kimi-code"
+    ? process.env.MAO_FOREMAN_KIMI_BASE_URL ?? ""
+    : definition.id === "deepseek-harness" ? process.env.MAO_FOREMAN_DEEPSEEK_BASE_URL ?? "" : "";
+  const selectedModel = model ?? (definition.id === "kimi-code" ? "kimi-code/k3" : "deepseek-official::deepseek-flash");
+  const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false });
+  try {
+    app.store.saveHarnessProfile({ runtime: definition.id, role: "foreman", baseUrl, model: selectedModel, mode: "session", executionMode: "native_host", sessionTimeoutSeconds: 180 });
+    const queued = app.store.queueForemanMessage("official-foreman-witness", "Reply with exactly MAO-OK. Do not use tools.");
+    await app.foreman.dispatch(queued.id);
+    const envelope = app.store.getForemanMessage(queued.id);
+    const reply = app.store.listTalkMessages().find((message) => message.role === "foreman" && message.metadata.inbox_id === queued.id)?.body ?? "";
+    if (envelope?.status === "done" && reply.includes(witnessText)) return { state: "verified" };
+    const reason = envelope?.businessReason ?? envelope?.status ?? "foreman witness did not complete";
+    return missingCredential(reason) ? { state: "missing_credentials", error: "official Harness credentials are unavailable" } : { state: "failed", error: reason.slice(0, 240) };
+  } catch (error) {
+    const message = (error instanceof Error ? error.message : String(error)).slice(0, 240);
+    return missingCredential(message) ? { state: "missing_credentials", error: "official Harness credentials are unavailable" } : { state: "unavailable", error: message };
+  } finally {
+    await app.foreman.close();
+    app.stop();
+  }
+}
+
+async function probe(definition: HarnessDefinition, witness: boolean, recordWitness: boolean, model: string | undefined, transports: Array<"acp" | "cli">, runForemanWitness: boolean): Promise<ProbeResult | undefined> {
+  const executable = Bun.which(resolveHarnessExecutable(definition));
   if (!executable) return undefined;
   const result: ProbeResult = { runtime: definition.id, executable };
   try {
-    result.version = await probeVersion(definition.executable);
+    result.version = await probeVersion(executable);
     for (const transport of transports) {
       const witnessResult = transport === "acp"
-        ? await probeAcp(definition, definition.executable, witness, recordWitness)
+        ? await probeAcp(definition, executable, witness, recordWitness)
         : await probeCli(definition, witness, recordWitness, model);
       result[transport] = witnessResult.state;
       result[`${transport}_prompt`] = witnessResult.prompt;
@@ -211,6 +251,11 @@ async function probe(definition: HarnessDefinition, witness: boolean, recordWitn
     const declared = definition.transportPreference;
     result.prompt = result[`${declared}_prompt`];
     result.record = result[`${declared}_record`];
+    if (runForemanWitness) {
+      const foreman = await foremanWitness(definition, model);
+      result.foreman = foreman.state;
+      result.foreman_error = foreman.error;
+    }
   } catch (error) {
     result.error = error instanceof Error ? error.message : "official Harness probe failed";
     for (const transport of transports) result[transport] = "failed";
@@ -220,13 +265,15 @@ async function probe(definition: HarnessDefinition, witness: boolean, recordWitn
 
 const args = Bun.argv.slice(2);
 const runtime = requestedRuntime(args);
-const witness = hasFlag(args, "--prompt-witness") || hasFlag(args, "--record-witness") || hasFlag(args, "--acp-witness") || hasFlag(args, "--cli-witness");
+const foremanWitnessRequested = requestedForemanWitness(args);
+const witness = hasFlag(args, "--prompt-witness") || hasFlag(args, "--record-witness") || hasFlag(args, "--acp-witness") || hasFlag(args, "--cli-witness") || foremanWitnessRequested;
 const recordWitness = hasFlag(args, "--record-witness");
 const model = requestedFlag(args, "--model");
 const definitions = officialHarnesses().filter((definition) => !runtime || definition.id === runtime);
 if (!definitions.length) throw new Error(`unknown official Harness: ${runtime}`);
-const results = (await Promise.all(definitions.map((definition) => probe(definition, witness, recordWitness, model, requestedTransports(args, definition))))).filter((result): result is ProbeResult => Boolean(result));
+const results = (await Promise.all(definitions.map((definition) => probe(definition, witness, recordWitness, model, requestedTransports(args, definition), foremanWitnessRequested)))).filter((result): result is ProbeResult => Boolean(result));
 for (const result of results) console.log(JSON.stringify(result));
 if (!results.length) throw new Error("no requested official Harness executable was found");
 if (results.some((result) => [result.acp, result.cli].some((state) => state === "failed"))) process.exitCode = 1;
 if (recordWitness && results.some((result) => [result.acp_record, result.cli_record].some((state) => state === "missing" || state === "failed"))) process.exitCode = 1;
+if (foremanWitnessRequested && results.some((result) => result.foreman !== "verified")) process.exitCode = 1;

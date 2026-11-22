@@ -26,6 +26,8 @@ export interface HarnessDefinition {
   id: OfficialHarnessName;
   displayName: string;
   executable: string;
+  /** Official published aliases used by distributions with a different bin name. */
+  aliases?: readonly string[];
   transportPreference: HarnessTransportKind;
   transcriptFormat: "stream-json" | "codex-jsonl" | "acp-events";
   supportsResume: boolean;
@@ -102,7 +104,7 @@ const SENSITIVE_ENDPOINT_QUERY = /(?:api[_-]?key|secret|token|password|authoriza
 const DEFINITIONS: Record<OfficialHarnessName, HarnessDefinition> = {
   "claude-code": { id: "claude-code", displayName: "Claude Code", executable: "claude", transportPreference: "official-cli", transcriptFormat: "stream-json", supportsResume: true },
   codex: { id: "codex", displayName: "Codex", executable: "codex", transportPreference: "official-cli", transcriptFormat: "codex-jsonl", supportsResume: true },
-  "deepseek-harness": { id: "deepseek-harness", displayName: "DeepSeek Harness", executable: "deepseek-harness", transportPreference: "acp", transcriptFormat: "acp-events", supportsResume: true },
+  "deepseek-harness": { id: "deepseek-harness", displayName: "DeepSeek Harness", executable: "deepseek-harness", aliases: ["dsh-acp"], transportPreference: "acp", transcriptFormat: "acp-events", supportsResume: true },
   zcode: { id: "zcode", displayName: "ZCode", executable: "zcode", transportPreference: "acp", transcriptFormat: "acp-events", supportsResume: true },
   "kimi-code": { id: "kimi-code", displayName: "Kimi Code", executable: "kimi", transportPreference: "acp", transcriptFormat: "acp-events", supportsResume: true },
   pi: { id: "pi", displayName: "Pi", executable: "pi", transportPreference: "official-cli", transcriptFormat: "stream-json", supportsResume: true },
@@ -115,6 +117,23 @@ export function officialHarnesses(): HarnessDefinition[] {
 
 export function officialHarness(id: string): HarnessDefinition | undefined {
   return Object.hasOwn(DEFINITIONS, id) ? DEFINITIONS[id as OfficialHarnessName] : undefined;
+}
+
+/** Resolves an installed official executable while preserving the declared name for containers. */
+export function resolveHarnessExecutable(definition: HarnessDefinition, containerImage?: string): string {
+  if (containerImage) return definition.executable;
+  return [definition.executable, ...(definition.aliases ?? [])].find((candidate) => Boolean(Bun.which(candidate))) ?? definition.executable;
+}
+
+/** Returns the official ACP process command, unwrapping the published Windows launcher when needed. */
+export function officialAcpExecutable(definition: HarnessDefinition, containerImage?: string): string[] {
+  const executable = resolveHarnessExecutable(definition, containerImage);
+  if (definition.id === "deepseek-harness" && !containerImage && process.platform === "win32" && /\.cmd$/i.test(executable)) {
+    const node = Bun.which("node") ?? "node";
+    const script = resolve(join(dirname(executable), "..", "@openma", "deepseek-harness-acp", "dist", "bin.js"));
+    return [node, script];
+  }
+  return [executable];
 }
 
 export function chooseTransport(definition: HarnessDefinition, acpAvailable: boolean): HarnessTransportKind {
@@ -150,15 +169,17 @@ export function harnessEndpointEnv(definition: HarnessDefinition, baseUrl: strin
     const value = endpoint.toString().replace(/\/$/, "");
     return { KIMI_CODE_BASE_URL: value, KIMI_BASE_URL: value };
   }
+  if (definition.id === "deepseek-harness") return { DEEPSEEK_BASE_URL: baseUrl };
   return {};
 }
 
 export function officialCliInvocation(definition: HarnessDefinition, request: HarnessSessionRequest): string[] {
   const prompt = `${request.contract}\n\n${request.task}`;
+  const executable = resolveHarnessExecutable(definition, request.containerImage);
   if (definition.id === "codex") {
     const reasoning = request.thinkingEffort ? ["-c", `model_reasoning_effort=${JSON.stringify(request.thinkingEffort)}`] : [];
     const trust = request.trustedForeman ? ["--dangerously-bypass-approvals-and-sandbox"] : [];
-    return [definition.executable, "exec", ...(request.resumeId ? ["resume"] : []), "--json", "--skip-git-repo-check", ...trust, ...reasoning, "--model", request.model, ...(request.resumeId ? [request.resumeId] : []), prompt];
+    return [executable, "exec", ...(request.resumeId ? ["resume"] : []), "--json", "--skip-git-repo-check", ...trust, ...reasoning, "--model", request.model, ...(request.resumeId ? [request.resumeId] : []), prompt];
   }
   if (definition.id === "claude-code") {
     const effort = request.thinkingEffort && ["low", "medium", "high", "xhigh", "max"].includes(request.thinkingEffort)
@@ -168,12 +189,12 @@ export function officialCliInvocation(definition: HarnessDefinition, request: Ha
     const context = typeof request.contextTokens === "number" && Number.isInteger(request.contextTokens) && request.contextTokens >= 100_000 && request.contextTokens <= 1_000_000
       ? ["--autocompact", String(request.contextTokens)] : [];
     const trust = request.trustedForeman ? ["--dangerously-skip-permissions"] : [];
-    return [definition.executable, "--print", "--model", request.model, ...effort, ...budget, ...context, ...trust, "--output-format", "stream-json", "--verbose", "--include-partial-messages", ...(request.resumeId ? ["--resume", request.resumeId] : []), "--", prompt];
+    return [executable, "--print", "--model", request.model, ...effort, ...budget, ...context, ...trust, "--output-format", "stream-json", "--verbose", "--include-partial-messages", ...(request.resumeId ? ["--resume", request.resumeId] : []), "--", prompt];
   }
-  if (definition.id === "kimi-code") return [definition.executable, "--model", request.model, "--output-format", "stream-json", ...(request.resumeId ? ["--session", request.resumeId] : []), "--prompt", prompt];
-  if (definition.id === "pi") return [definition.executable, "--print", "--mode", "json", "--model", request.model, ...(request.resumeId ? ["--session", request.resumeId] : []), "--", prompt];
-  if (definition.id === "qwen-code") return [definition.executable, "-p", prompt, "--model", request.model, "--output-format", "stream-json"];
-  return [definition.executable, "-p", prompt, "--model", request.model, "--output-format", "stream-json"];
+  if (definition.id === "kimi-code") return [executable, "--model", request.model, "--output-format", "stream-json", ...(request.resumeId ? ["--session", request.resumeId] : []), "--prompt", prompt];
+  if (definition.id === "pi") return [executable, "--print", "--mode", "json", "--model", request.model, ...(request.resumeId ? ["--session", request.resumeId] : []), "--", prompt];
+  if (definition.id === "qwen-code") return [executable, "-p", prompt, "--model", request.model, "--output-format", "stream-json"];
+  return [executable, "-p", prompt, "--model", request.model, "--output-format", "stream-json"];
 }
 
 function assertOfficialCliExecutionParameters(definition: HarnessDefinition, request: HarnessSessionRequest): void {
@@ -400,7 +421,7 @@ function processCommand(
 ) {
   const hostEnv = ((globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {});
   const env: Record<string, string> = {};
-  for (const key of ["PATH", "HOME", "USERPROFILE", "SystemRoot", "TMP", "TEMP", "LANG", "LC_ALL"]) {
+  for (const key of ["PATH", "HOME", "USERPROFILE", "SystemRoot", "LOCALAPPDATA", "APPDATA", "PROGRAMDATA", "TMP", "TEMP", "LANG", "LC_ALL"]) {
     const value = hostEnv[key];
     if (typeof value === "string") env[key] = value;
   }
@@ -536,7 +557,7 @@ export async function spawnOfficialProcess(
     const claude = !image && process.platform === "win32" && command[0] === "claude"
       ? windowsClaudeExecutable(Bun.which("claude"))
       : undefined;
-    const launch = claude ? [claude, ...command.slice(1)] : command;
+    const launch = claude ? [claude, ...command.slice(1)] : windowsDshAcpCommand(command);
     const child = bun.spawn(launch, { cwd: options.cwd, env, stdout: options.stdout, stdin: options.stdin ?? "ignore", stderr: "pipe" });
     let cleanup: Promise<void> | undefined;
     const removeContainer = () => cleanup ??= (async () => {
@@ -573,6 +594,15 @@ export async function spawnOfficialProcess(
     kimiConfig?.cleanup();
     throw error;
   }
+}
+
+function windowsDshAcpCommand(command: string[]): string[] {
+  if (process.platform !== "win32" || basename(command[0] ?? "").toLowerCase() !== "dsh-acp") return command;
+  const launcher = Bun.which(command[0]);
+  const node = Bun.which("node");
+  if (!launcher || !node) return command;
+  const packageEntry = join(dirname(launcher), "..", "@openma", "deepseek-harness-acp", "dist", "bin.js");
+  return statSync(packageEntry, { throwIfNoEntry: false })?.isFile() ? [node, packageEntry, ...command.slice(1)] : command;
 }
 
 type TemporaryKimiConfig = { env: Record<string, string>; cleanup: () => void };

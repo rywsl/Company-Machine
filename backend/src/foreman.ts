@@ -8,7 +8,7 @@ import type { PrepareProjectSources, PreparedProjectSources } from "./project-so
 import { foremanMailboxContract, openForemanMailbox } from "./foreman-mailbox";
 import type { RegisterRepository } from "./project-registration";
 import { AcpTransport, defaultAcpSpawn, type AcpSpawn } from "./acp";
-import { OfficialCliTransport, harnessControlPlaneRoot, harnessEndpointEnv, resolveOfficialHarness, type HarnessSessionRequest, type OfficialSpawn } from "./harness";
+import { OfficialCliTransport, harnessControlPlaneRoot, harnessEndpointEnv, resolveHarnessExecutable, resolveOfficialHarness, type HarnessSessionRequest, type OfficialSpawn } from "./harness";
 import { HarnessTurn } from "./harness-turn";
 import { ForemanReplyRedactor, foremanCredentialAsync, redactForemanText } from "./foreman-credentials";
 import { writePlatformContract } from "./platform-contract";
@@ -163,13 +163,13 @@ export class ForemanCoordinator {
     }
     const acpAvailable = Boolean(
       this.options.acpSpawn || process.env.MAO_ACP_AVAILABLE === "1" || profile.image
-        || (definition.transportPreference === "acp" && Bun.which(definition.executable)),
+        || (definition.transportPreference === "acp" && Boolean(Bun.which(resolveHarnessExecutable(definition)))),
     );
     // Kimi Code exposes both the official ACP transport and its documented
     // stream-json CLI. If ACP is unavailable, retain the official CLI path as
     // a compatibility fallback instead of failing the whole Foreman turn.
     const kimiCliFallback = definition.id === "kimi-code"
-      && Boolean(this.options.spawn || profile.image || Bun.which(definition.executable));
+      && Boolean(this.options.spawn || profile.image || Bun.which(resolveHarnessExecutable(definition)));
     if (definition.transportPreference === "acp" && !acpAvailable && !kimiCliFallback) {
       const claimed = this.options.store.claimForemanMessage(id);
       if (claimed) {

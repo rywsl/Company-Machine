@@ -606,7 +606,7 @@ describe("Foreman official Harness dispatch", () => {
     } finally { app.stop(); }
   });
   test("binds each Foreman deployment credential to its vendor profile and endpoint", () => {
-    const keys = ["MAO_FOREMAN_ANTHROPIC_API_KEY", "MAO_FOREMAN_ANTHROPIC_BASE_URL", "MAO_FOREMAN_CODEX_API_KEY", "MAO_FOREMAN_CODEX_BASE_URL", "MAO_FOREMAN_KIMI_API_KEY", "MAO_FOREMAN_KIMI_BASE_URL"];
+    const keys = ["MAO_FOREMAN_ANTHROPIC_API_KEY", "MAO_FOREMAN_ANTHROPIC_BASE_URL", "MAO_FOREMAN_CODEX_API_KEY", "MAO_FOREMAN_CODEX_BASE_URL", "MAO_FOREMAN_KIMI_API_KEY", "MAO_FOREMAN_KIMI_BASE_URL", "MAO_FOREMAN_DEEPSEEK_API_KEY", "MAO_FOREMAN_DEEPSEEK_BASE_URL"];
     const previous = keys.map((key) => process.env[key]);
     try {
       process.env.MAO_FOREMAN_ANTHROPIC_API_KEY = "claude-fixture";
@@ -615,6 +615,8 @@ describe("Foreman official Harness dispatch", () => {
       process.env.MAO_FOREMAN_CODEX_BASE_URL = "https://approved.example/v1";
       process.env.MAO_FOREMAN_KIMI_API_KEY = "kimi-fixture";
       process.env.MAO_FOREMAN_KIMI_BASE_URL = "https://kimi.example/coding";
+      process.env.MAO_FOREMAN_DEEPSEEK_API_KEY = "deepseek-fixture";
+      process.env.MAO_FOREMAN_DEEPSEEK_BASE_URL = "https://deepseek.example/v1";
       const profile = { role: "foreman", runtime: "claude-code", baseUrl: "" };
       expect(foremanCredential(profile)).toEqual({ variable: "ANTHROPIC_API_KEY", value: "claude-fixture", baseUrl: "https://api.anthropic.com" });
       expect(foremanCredential({ ...profile, role: "operator" })).toBeUndefined();
@@ -628,6 +630,8 @@ describe("Foreman official Harness dispatch", () => {
       const kimi = { ...profile, runtime: "kimi-code" };
       expect(foremanCredential(kimi)).toEqual({ variable: "KIMI_API_KEY", value: "kimi-fixture", baseUrl: "https://kimi.example/coding" });
       expect(foremanCredential({ ...kimi, baseUrl: "https://kimi.example/coding?token=secret" })).toBeUndefined();
+      const deepseek = { ...profile, runtime: "deepseek-harness" };
+      expect(foremanCredential(deepseek)).toEqual({ variable: "DEEPSEEK_API_KEY", value: "deepseek-fixture", baseUrl: "https://deepseek.example/v1" });
     } finally {
       keys.forEach((key, index) => {
         if (previous[index] === undefined) delete process.env[key];

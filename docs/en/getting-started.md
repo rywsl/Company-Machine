@@ -72,6 +72,12 @@ bun run tools/verify-official-harness.ts --runtime kimi-code
 
 # Verify Kimi ACP and official CLI fallback independently
 bun run tools/verify-official-harness.ts --runtime kimi-code --prompt-witness --acp-witness --cli-witness --model kimi-k3.1-pro
+
+# DeepSeek Harness official ACP entry (deepseek-harness or dsh-acp)
+bun run tools/verify-official-harness.ts --runtime deepseek-harness --prompt-witness --acp-witness --model deepseek-official::deepseek-flash
+
+# Real ForemanCoordinator to official Harness to Talk receipt
+bun run tools/verify-official-harness.ts --runtime deepseek-harness --foreman-witness --model deepseek-official::deepseek-flash
 ```
 
 If Kiri's image build request times out, run `bun run build:test-images --save-to /tmp/mao-test-images` on a Podman host with the same CPU architecture. Copy the directory to the Kiri host, run `MAO_CONTAINER_RUNTIME=kiri bun run build:test-images --load-from /tmp/mao-test-images`, then run the same station verification command.
