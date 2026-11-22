@@ -51,7 +51,7 @@ export class Warehouse {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS beans (id TEXT PRIMARY KEY, type TEXT NOT NULL, meta_json TEXT NOT NULL, facts_json TEXT NOT NULL, sealed INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, expired_at TEXT);
       CREATE TABLE IF NOT EXISTS payload_files (bean_id TEXT NOT NULL REFERENCES beans(id), path TEXT NOT NULL, digest TEXT NOT NULL, size INTEGER NOT NULL, media_type TEXT NOT NULL, PRIMARY KEY(bean_id,path));
-      CREATE TABLE IF NOT EXISTS seals (id INTEGER PRIMARY KEY AUTOINCREMENT, bean_id TEXT NOT NULL REFERENCES beans(id), job_id TEXT, report_digest TEXT NOT NULL, facts_json TEXT NOT NULL, sealed_at TEXT NOT NULL, UNIQUE(bean_id, report_digest, job_id));
+      CREATE TABLE IF NOT EXISTS seals (id INTEGER PRIMARY KEY, bean_id TEXT NOT NULL REFERENCES beans(id), job_id TEXT, report_digest TEXT NOT NULL, facts_json TEXT NOT NULL, sealed_at TEXT NOT NULL, UNIQUE(bean_id, report_digest, job_id));
       CREATE TABLE IF NOT EXISTS lineage (job_id TEXT NOT NULL, direction TEXT NOT NULL, port TEXT NOT NULL, ordinal INTEGER NOT NULL, bean_id TEXT NOT NULL REFERENCES beans(id), PRIMARY KEY(job_id,direction,port,ordinal));
       CREATE TABLE IF NOT EXISTS bean_labels (bean_id TEXT NOT NULL REFERENCES beans(id), key TEXT NOT NULL, value TEXT NOT NULL, set_by TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY(bean_id,key));
       CREATE INDEX IF NOT EXISTS beans_type ON beans(type);
@@ -166,8 +166,7 @@ export class Warehouse {
       .map(({ record }) => record);
     let id = beanId(draft.type, meta, ordered);
     const timestamp = utcIso(this.clock.now());
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
+    this.db.transaction(() => {
       const find = this.db.query("SELECT id FROM beans WHERE id = ?");
       if (!find.get(id)) {
         // Earlier Bun builds sorted by locale before hashing and inserting payload rows.
@@ -179,8 +178,7 @@ export class Warehouse {
           for (const item of ordered) insert.run(id, item.path, item.digest, item.size, item.media_type);
         }
       }
-      this.db.exec("COMMIT");
-    } catch (error) { this.db.exec("ROLLBACK"); throw error; }
+    }).immediate();
     return this.get(id);
   }
   get(id: string): Bean {
