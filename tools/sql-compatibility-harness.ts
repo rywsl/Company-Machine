@@ -26,7 +26,7 @@ type HarnessReport = {
 const safeMessage = (error: unknown): string => {
   const text = error instanceof Error ? error.message : String(error);
   return text.replace(/(?:postgres(?:ql)?|mysql|sqlite):\/\/[^\s]+/gi, "[DSN_REDACTED]")
-    .replace(/\b(?:password|pwd|token|secret|api[_-]?key)=([^&\s]+)/gi, "$&=[REDACTED]").slice(0, 240);
+    .replace(/\b(password|pwd|token|secret|api[_-]?key)=([^&\s]+)/gi, "$1=[REDACTED]").slice(0, 240);
 };
 
 function hash(value: string): string { return `sha256:${createHash("sha256").update(value).digest("hex")}`; }
