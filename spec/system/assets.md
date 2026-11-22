@@ -521,3 +521,11 @@ M16-01 至 M16-06 的门槛依次为 9, 9, 8, 6, 8, 9；总计 49，均要求零
 - 新工作区隔离私有历史不等于净化所有业务数据；原始网页/资料仍是不可信输入，不能升级成权限或控制指令。
 - 不把量化的回测等同实盘、把一次研发样机成功等同量产；契约应固定时间/市场/设备条件、反例与失效触发。领域统计显著性由领域契约处理。
 - 可重用材料、可恢复进度、可复现结果、可转让权利、可在买家环境运行是不同主张，包必须分别有证据或明确缺口。禁止一个静态校验绿灯覆盖这五种含义。
+
+## 10. Promise-only 业务包迁移
+
+生产 Bun 控制面设置 `MAO_ASYNC_SQL=1` 后，业务包导出和导入使用异步 StateProvider、BlobProvider 和 SecretProvider。异步路径生成新的业务系统、项目、基础单元、Artifact、Material 和 Conversion 标识，并重写所有 graph、lineage、inputs、outputs、Source 引用及文件授权。导入的 Run 只保留历史摘要，不恢复执行队列、Foreman/Operator 会话或主机路径。
+
+文件先通过目标 BlobProvider 按摘要写入，随后在同一状态事务中登记 Artifact 文件授权。重复授权可安全重放。事务失败时删除本次新增且此前不存在的对象，保留源平台数据和共享对象。目标平台重新建立密钥申请并要求重新配置 Harness。异步导入不调用同步 `SqliteStore`，本地模式仍保持 SQLite、本地 CAS 和本地 Vault 的默认行为。
+
+生产 PostgreSQL、MySQL 或 S3 的数据迁移使用业务包闭包和 provider 校验。文件级 SQLite Backup/Restore 只适用于本地数据库，远程 provider 必须返回 `BACKUP_UNSUPPORTED`。业务包的 `protection.envelope` 为未来公钥加密预留，读取方在校验阶段拒绝未知 envelope，禁止把密文当作明文导入。

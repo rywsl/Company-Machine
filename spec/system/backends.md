@@ -267,3 +267,13 @@ bun run build:web
 ```
 
 所有 provider 测试必须通过。默认本地测试不得因机器上存在云端环境变量而改变行为。
+
+## 10. 异步业务包迁移
+
+`MAO_ASYNC_SQL=1` 时，业务包的生产入口必须使用 Promise-only provider。`factory business export` 和 `factory business import` 通过 `exportBusinessSystemAsync`、`importBusinessSystemAsync` 与 `AsyncBusinessStore` 读取和写入状态，不能在同一进程中创建 `SqliteStore` 或调用同步数据库接口。Blob 和 Secret 访问同样从当前 provider registry 获取。
+
+异步导出包含所选业务系统的项目、Source、基础单元、DAG、Artifact、Material、Conversion、历史运行摘要和被授权的文件引用。导出前重写引用清单，文件内容通过活动 BlobProvider 读取并按摘要校验。密钥只导出待配置申请和脱敏引用，永不导出明文值。运行队列、Foreman session、Operator session、主机路径和原平台标识不属于可执行迁移闭包。
+
+异步导入在目标状态事务中生成新的业务、项目、基础单元、Artifact、Material 和 Conversion 标识，并重写 graph、lineage、inputs、outputs、source refs 与文件授权。导入的运行只作为历史摘要保存，不进入新的运行队列。文件授权与业务记录在同一事务中提交，重复授权必须幂等。导入失败时回滚全部状态写入，并通过 BlobProvider 删除本次导入新写入且此前不存在的对象，不能删除共享对象或源平台对象。
+
+导入完成后，目标平台重新创建项目密钥申请，运行状态从空队列开始，用户需要在目标平台重新配置官方 Harness。未来的公钥加密通过业务包 `protection.envelope` 扩展，未知保护模式必须在导入前拒绝。生产迁移使用该业务包与 BlobProvider 协议，不能把 SQLite 文件备份复制到 PostgreSQL 或 MySQL。
