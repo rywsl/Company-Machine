@@ -16,7 +16,7 @@ import {
   type ReactFlowInstance,
   type Viewport,
 } from "@xyflow/react";
-import { ApiError, cancelBusinessRun, cancelForemanTurn, configureHarness, createBusinessRun, dispatchBusinessRun, ensureRuntime, getAssetsPage, getBootstrap, getBusinessRuns, getGraph, getLogs, getTalk, markProjectResourceReady, putProjectSecret, retryBusinessRun, sendTalk, submitProjectIntake, subscribeToEvents, verifyHarness, type WebScope } from "./api";
+import { ApiError, cancelBusinessRun, cancelForemanTurn, configureHarness, createBusinessRun, dispatchBusinessRun, ensureRuntime, getAssetsPage, getBootstrap, getBusinessRuns, getGraph, getLogs, getTalk, markProjectResourceReady, putProjectSecret, retryBusinessRun, sendArtifactFeedback, sendTalk, submitProjectIntake, subscribeToEvents, verifyHarness, type WebScope } from "./api";
 import { OperatorBindingForm } from "./OperatorBindingForm";
 import { WorkareaConversions } from "./WorkareaConversions";
 import type { AssetPageData, AssetRecord, Bootstrap, BusinessRun, DependencyStatus, EventRecord, ForemanTurn, Graph, GraphNode, HarnessProfile, LayoutGraph, LayoutState, OperatorBindingView, Page, Scope, SecretRecord, StorageProviderStatus, TalkMessage } from "./types";
@@ -441,7 +441,7 @@ const businessRunLabels: Record<string, string> = {
   queued: "排队中", running: "运行中", completed: "已完成", failed: "失败", cancelled: "已取消",
 };
 
-function BusinessRunsPanel({ businessSystemId, revision }: { businessSystemId: string; revision: number }): ReactElement {
+function BusinessRunsPanel({ businessSystemId, revision, bootstrap }: { businessSystemId: string; revision: number; bootstrap: Bootstrap }): ReactElement {
   const [runs, setRuns] = useState<BusinessRun[]>([]);
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState("");
@@ -487,6 +487,9 @@ function BusinessRunsPanel({ businessSystemId, revision }: { businessSystemId: s
     }
   };
 
+  const improvements = (bootstrap.improvements ?? []).filter((item) => item.businessSystemId === businessSystemId).slice(-4).reverse();
+  const revisions = (bootstrap.runtime_revisions ?? []).filter((item) => item.businessSystemId === businessSystemId).slice(-4).reverse();
+  const controls = (bootstrap.runtime_controls ?? []).filter((item) => item.businessSystemId === businessSystemId).slice(-4).reverse();
   return <section className="panel business-runs-panel">
     <div className="panel-head"><div><span className="eyebrow">BUSINESS RUNS</span><h2>业务运行</h2></div><button type="button" className="secondary-button" onClick={() => void create()} disabled={loading}>开始运行</button></div>
     {message && <div className="context-note" role="status">{message}</div>}
@@ -503,6 +506,12 @@ function BusinessRunsPanel({ businessSystemId, revision }: { businessSystemId: s
         </div>
       </div>;
     })}</div>}
+    {(improvements.length > 0 || revisions.length > 0 || controls.length > 0) && <div className="runtime-observation">
+      <div className="panel-head"><div><span className="eyebrow">FOREMAN CHANGES</span><h3>产线调整</h3></div></div>
+      {improvements.length > 0 && <div className="runtime-group"><strong>产物反馈</strong>{improvements.map((item) => <div className="runtime-row" key={item.id}><span>{item.feedback}</span><small>{item.decision ? `Foreman 已决定：${item.decision}` : "等待 Foreman 决定"} · {item.status}</small></div>)}</div>}
+      {revisions.length > 0 && <div className="runtime-group"><strong>Machine / Operator revision</strong>{revisions.map((item) => <div className="runtime-row" key={item.id}><span>{item.targetKind === "machine" ? "Machine" : "Operator"} · {item.patchSummary}</span><small>{item.status}</small></div>)}</div>}
+      {controls.length > 0 && <div className="runtime-group"><strong>运行控制</strong>{controls.map((item) => <div className="runtime-row" key={item.id}><span>{item.kind === "restart" ? "重启" : "热补丁"} · {item.targetKind === "machine" ? "Machine" : "Operator"}</span><small>{item.scope} · {item.status}</small></div>)}</div>}
+    </div>}
   </section>;
 }
 
@@ -519,7 +528,7 @@ function NodeDetail({ node, bootstrap, onConfigureOperator, onBindingSaved, onCl
 }
 
 function ComposePage({ bootstrap, graph, scope, layout, foremanOpen, selected, talk, foremanTurns, foremanActivity, runRevision, onCancelTalk, harnessConfigRole, harnessConfigRuntime, onToggleForeman, onBack, onLayout, onSelect, onOpenWorkarea, onConfigureForeman, onConfigureOperator, onBindingSaved, onCloseHarnessConfig, onHarnessProfileSaved, onSendTalk, onOpenSecret, onAddProject, materialConversions }: { bootstrap: Bootstrap; graph: Graph; scope: Scope; layout: LayoutState; foremanOpen: boolean; selected: GraphNode | null; talk: TalkMessage[]; foremanTurns: Record<string, ForemanTurn>; foremanActivity: Record<string, string>; runRevision: number; onCancelTalk: (id: string) => Promise<void>; harnessConfigRole: "operator" | "foreman" | null; harnessConfigRuntime: string; onToggleForeman: () => void; onBack: () => void; onLayout: (graph: Graph, nodes: FlowNode[], viewport: Viewport) => void; onSelect: (node: GraphNode | null) => void; onOpenWorkarea: (id: string) => void; onConfigureForeman: () => void; onConfigureOperator: (runtime?: string) => void; onBindingSaved: (unitId: string, binding: OperatorBindingView) => void; onCloseHarnessConfig: () => void; onHarnessProfileSaved: (profile: HarnessProfile, foreman: Bootstrap["foreman"]) => void; onSendTalk: (text: string) => Promise<void>; onOpenSecret: (request: SecretRecord) => void; onAddProject: () => void; materialConversions: ReactNode }): ReactElement {
-  return <section className="compose-page"><div className="compose-head"><div><span className="eyebrow">{scope === "factory" ? "FACTORY TOPOLOGY" : "WORKAREA TOPOLOGY"}</span><h1>{scope === "factory" ? "工厂" : graph.title}</h1><p>{scope === "factory" ? "厂区是现有执行图的聚合节点。双击进入内部。" : "每个项目有自己的 Operator 和 Machine。"}</p></div><div className="compose-actions">{scope === "workarea" && <><button className="secondary-button" onClick={onBack}>← 返回工厂</button><button className="secondary-button" onClick={onAddProject}>添加项目</button>{materialConversions}</>}<button className={`foreman-toggle ${foremanOpen ? "active" : ""}`} onClick={onToggleForeman}><span className={`status-dot ${bootstrap.foreman.configured ? "good" : "warn"}`} />{foremanOpen ? "隐藏厂长" : "打开厂长"}</button></div></div><div className="compose-body"><CanvasView graph={graph} layout={layout} onLayout={onLayout} onSelect={onSelect} onOpenWorkarea={onOpenWorkarea} />{scope === "workarea" && <BusinessRunsPanel businessSystemId={graph.id} revision={runRevision} />}{foremanOpen && <ForemanPanel open={foremanOpen} bootstrap={bootstrap} talk={talk} turns={foremanTurns} activity={Object.values(foremanActivity).at(-1) ?? ""} onCancel={onCancelTalk} onConfigureForeman={onConfigureForeman} onClose={onToggleForeman} onSend={onSendTalk} onOpenSecret={onOpenSecret} />}{selected && !harnessConfigRole && <NodeDetail node={selected} bootstrap={bootstrap} onConfigureOperator={onConfigureOperator} onBindingSaved={onBindingSaved} onClose={() => onSelect(null)} />}{harnessConfigRole && <HarnessConfigPanel open role={harnessConfigRole} bootstrap={bootstrap} initialRuntime={harnessConfigRuntime} onClose={onCloseHarnessConfig} onSaved={onHarnessProfileSaved} />}</div></section>;
+  return <section className="compose-page"><div className="compose-head"><div><span className="eyebrow">{scope === "factory" ? "FACTORY TOPOLOGY" : "WORKAREA TOPOLOGY"}</span><h1>{scope === "factory" ? "工厂" : graph.title}</h1><p>{scope === "factory" ? "厂区是现有执行图的聚合节点。双击进入内部。" : "每个项目有自己的 Operator 和 Machine。"}</p></div><div className="compose-actions">{scope === "workarea" && <><button className="secondary-button" onClick={onBack}>← 返回工厂</button><button className="secondary-button" onClick={onAddProject}>添加项目</button>{materialConversions}</>}<button className={`foreman-toggle ${foremanOpen ? "active" : ""}`} onClick={onToggleForeman}><span className={`status-dot ${bootstrap.foreman.configured ? "good" : "warn"}`} />{foremanOpen ? "隐藏厂长" : "打开厂长"}</button></div></div><div className="compose-body"><CanvasView graph={graph} layout={layout} onLayout={onLayout} onSelect={onSelect} onOpenWorkarea={onOpenWorkarea} />{scope === "workarea" && <BusinessRunsPanel businessSystemId={graph.id} revision={runRevision} bootstrap={bootstrap} />}{foremanOpen && <ForemanPanel open={foremanOpen} bootstrap={bootstrap} talk={talk} turns={foremanTurns} activity={Object.values(foremanActivity).at(-1) ?? ""} onCancel={onCancelTalk} onConfigureForeman={onConfigureForeman} onClose={onToggleForeman} onSend={onSendTalk} onOpenSecret={onOpenSecret} />}{selected && !harnessConfigRole && <NodeDetail node={selected} bootstrap={bootstrap} onConfigureOperator={onConfigureOperator} onBindingSaved={onBindingSaved} onClose={() => onSelect(null)} />}{harnessConfigRole && <HarnessConfigPanel open role={harnessConfigRole} bootstrap={bootstrap} initialRuntime={harnessConfigRuntime} onClose={onCloseHarnessConfig} onSaved={onHarnessProfileSaved} />}</div></section>;
 }
 
 function IntakePanel({ system, onClose, onSaved }: { system?: { id: string; title: string }; onClose: () => void; onSaved: () => Promise<void> }): ReactElement {
@@ -741,9 +750,21 @@ function AssetFiles({ files }: { files: NonNullable<AssetRecord["files"]> }) {
   </details>;
 }
 
-function AssetDrawer({ asset, onClose }: { asset: AssetRecord; onClose: () => void }): ReactElement {
+function AssetDrawer({ asset, scope, onClose, onFeedback }: { asset: AssetRecord; scope?: WebScope; onClose: () => void; onFeedback: (text: string, ref: string, scope?: WebScope) => Promise<void> }): ReactElement {
   const lineage = [...new Set([...(asset.lineage ?? []), ...(asset.inputs ?? [])])];
   const outputs = [...new Set(asset.outputs ?? [])];
+  const [feedback, setFeedback] = useState("");
+  const [sending, setSending] = useState(false);
+  const [sent, setSent] = useState("");
+  const submitFeedback = async (event: React.FormEvent) => {
+    event.preventDefault();
+    const ref = asset.ref ?? `${asset.record_type ?? "artifact"}://${asset.id}`;
+    if (!feedback.trim() || sending) return;
+    setSending(true);
+    try { await onFeedback(feedback.trim(), ref, scope); setFeedback(""); setSent("已交给 Foreman，等待它决定如何改进产线。"); }
+    catch (error) { setSent(error instanceof Error ? error.message : "反馈发送失败"); }
+    finally { setSending(false); }
+  };
   return <DetailDrawer title={assetTitle(asset)} eyebrow="ASSET CONTEXT" onClose={onClose}>
     <div className="context-line"><span>类型</span><strong>{assetRecordLabel(asset)} · {asset.type}</strong></div>
     <div className="context-line"><span>标识</span><strong className="breakable">{asset.id}</strong></div>
@@ -758,6 +779,11 @@ function AssetDrawer({ asset, onClose }: { asset: AssetRecord; onClose: () => vo
       {outputs.map((ref, index) => <Fragment key={`output-${ref}-${index}`}><b>→</b><span className="asset-flow-node">{ref}</span></Fragment>)}
     </div></section>
     {asset.files?.length ? <AssetFiles files={asset.files} /> : null}
+    <form className="secret-form" onSubmit={submitFeedback}>
+      <label className="config-field"><span>对这个产物的改进意见</span><textarea value={feedback} onChange={(event) => setFeedback(event.target.value)} placeholder="描述结果哪里不满意，Foreman 会调整产线。" rows={4} /></label>
+      <button className="primary-button" type="submit" disabled={!feedback.trim() || sending}>{sending ? "发送中…" : "让 Foreman 改进"}</button>
+      {sent && <div className="context-note">{sent}</div>}
+    </form>
   </DetailDrawer>;
 }
 function ConstitutionDrawer({ bootstrap, onClose }: { bootstrap: Bootstrap; onClose: () => void }): ReactElement { const constitution = bootstrap.constitution; return <DetailDrawer title="宪法" eyebrow="CONSTITUTION" onClose={onClose}><div className="context-line"><span>当前版本</span><strong>{display(constitution.version, "未配置")}</strong></div><div className="context-line"><span>生效状态</span><strong>{display(constitution.status, "未知")}</strong></div><div className="context-line"><span>最近变更</span><strong>{display(constitution.recent_change, "暂无")}</strong></div><div className="context-note">宪法冲突会进入日志异常上下文，由人处理边界决策，普通运行由 Foreman 自治。</div></DetailDrawer>; }
@@ -985,6 +1011,11 @@ export function App(): ReactElement {
       throw cause;
     }
   };
+  const sendAssetFeedback = async (text: string, ref: string, assetScope?: WebScope) => {
+    const result = await sendArtifactFeedback(text, ref, assetScope);
+    if (result.foremanTurn) rememberTurn(result.foremanTurn);
+    setTalk((items) => items.some((item) => item.id === result.message.id) ? items : [...items, result.message]);
+  };
   const cancelTalk = async (id: string) => {
     try {
       const result = await cancelForemanTurn(id);
@@ -998,5 +1029,5 @@ export function App(): ReactElement {
     }
   };
   if (!bootstrap && connection === "connecting") return <div className="boot-screen"><div className="boot-mark">M</div><strong>正在连接本地工厂</strong><span>读取真实执行图与运行上下文…</span></div>;
-  return <div className={`app-shell dock-${sidebarDock}`}><Sidebar open={sidebarOpen} dock={sidebarDock} page={page} connection={connection} onClose={() => setSidebarOpen(false)} onNavigate={navigate} /><MaoButton dock={sidebarDock} top={maoTop} onToggle={() => setSidebarOpen((value) => !value)} onDock={(dock, top) => { setSidebarDock(dock); setMaoTop(top); }} /><main className="app-main">{error && <ErrorBanner message={error} onRetry={retry} />}{page === "dashboard" && bootstrap && <Dashboard bootstrap={bootstrap} onCompose={() => navigate("compose")} onIntake={() => setIntake({})} onSecrets={() => setActiveSecret(bootstrap.secrets.find((item) => !item.configured) ?? bootstrap.secrets[0] ?? null)} onConstitution={() => setConstitutionOpen(true)} onWorkarea={openWorkarea} onForemanConfig={openForemanConfig} />}{page === "compose" && bootstrap && activeGraph && <ComposePage bootstrap={bootstrap} graph={activeGraph} scope={scope} layout={layout} foremanOpen={foremanOpen} selected={selectedNode} talk={[...talk, ...Object.values(liveReplies)]} foremanTurns={foremanTurns} foremanActivity={foremanActivity} runRevision={runRevision} onCancelTalk={cancelTalk} harnessConfigRole={harnessConfigRole} harnessConfigRuntime={harnessConfigRuntime} onToggleForeman={() => setForemanOpen((value) => !value)} onBack={returnFactory} onLayout={updateGraphLayout} onSelect={setSelected} onOpenWorkarea={openWorkarea} onConfigureForeman={openForemanConfig} onConfigureOperator={openOperatorConfig} onBindingSaved={updateOperatorNode} onCloseHarnessConfig={closeHarnessConfig} onHarnessProfileSaved={updateHarnessProfile} onSendTalk={sendToForeman} onOpenSecret={setActiveSecret} materialConversions={workarea === activeGraph.id && <WorkareaConversions key={activeGraph.id} businessSystemId={activeGraph.id} revision={conversionRevision} />} onAddProject={() => { if (workarea === activeGraph.id) setIntake({ system: { id: activeGraph.id, title: activeGraph.title } }); }} />}{page === "settings" && bootstrap && <SettingsPage bootstrap={bootstrap} onRuntimeReady={retry} onConfigureForeman={openForemanConfig} onConfigureOperator={openOperatorSettings} />}{page === "assets" && bootstrap && <AssetsPage bootstrap={bootstrap} scope={activeWebScope()} onOpen={setActiveAsset} />}{page === "logs" && bootstrap && <LogsPage logs={bootstrap.logs} active={activeLog} onOpen={setActiveLog} />}</main>{intake && <IntakePanel system={intake.system} onClose={() => setIntake(null)} onSaved={retry} />}{activeSecret && <SecretDrawer key={activeSecret.id} secret={bootstrap?.secrets.find((item) => item.id === activeSecret.id) ?? activeSecret} requests={bootstrap?.secrets ?? []} onSelect={setActiveSecret} onClose={() => setActiveSecret(null)} onSaved={retry} />}{activeAsset && <AssetDrawer asset={activeAsset} onClose={() => setActiveAsset(null)} />}{constitutionOpen && bootstrap && <ConstitutionDrawer bootstrap={bootstrap} onClose={() => setConstitutionOpen(false)} />}</div>;
+  return <div className={`app-shell dock-${sidebarDock}`}><Sidebar open={sidebarOpen} dock={sidebarDock} page={page} connection={connection} onClose={() => setSidebarOpen(false)} onNavigate={navigate} /><MaoButton dock={sidebarDock} top={maoTop} onToggle={() => setSidebarOpen((value) => !value)} onDock={(dock, top) => { setSidebarDock(dock); setMaoTop(top); }} /><main className="app-main">{error && <ErrorBanner message={error} onRetry={retry} />}{page === "dashboard" && bootstrap && <Dashboard bootstrap={bootstrap} onCompose={() => navigate("compose")} onIntake={() => setIntake({})} onSecrets={() => setActiveSecret(bootstrap.secrets.find((item) => !item.configured) ?? bootstrap.secrets[0] ?? null)} onConstitution={() => setConstitutionOpen(true)} onWorkarea={openWorkarea} onForemanConfig={openForemanConfig} />}{page === "compose" && bootstrap && activeGraph && <ComposePage bootstrap={bootstrap} graph={activeGraph} scope={scope} layout={layout} foremanOpen={foremanOpen} selected={selectedNode} talk={[...talk, ...Object.values(liveReplies)]} foremanTurns={foremanTurns} foremanActivity={foremanActivity} runRevision={runRevision} onCancelTalk={cancelTalk} harnessConfigRole={harnessConfigRole} harnessConfigRuntime={harnessConfigRuntime} onToggleForeman={() => setForemanOpen((value) => !value)} onBack={returnFactory} onLayout={updateGraphLayout} onSelect={setSelected} onOpenWorkarea={openWorkarea} onConfigureForeman={openForemanConfig} onConfigureOperator={openOperatorConfig} onBindingSaved={updateOperatorNode} onCloseHarnessConfig={closeHarnessConfig} onHarnessProfileSaved={updateHarnessProfile} onSendTalk={sendToForeman} onOpenSecret={setActiveSecret} materialConversions={workarea === activeGraph.id && <WorkareaConversions key={activeGraph.id} businessSystemId={activeGraph.id} revision={conversionRevision} />} onAddProject={() => { if (workarea === activeGraph.id) setIntake({ system: { id: activeGraph.id, title: activeGraph.title } }); }} />}{page === "settings" && bootstrap && <SettingsPage bootstrap={bootstrap} onRuntimeReady={retry} onConfigureForeman={openForemanConfig} onConfigureOperator={openOperatorSettings} />}{page === "assets" && bootstrap && <AssetsPage bootstrap={bootstrap} scope={activeWebScope()} onOpen={setActiveAsset} />}{page === "logs" && bootstrap && <LogsPage logs={bootstrap.logs} active={activeLog} onOpen={setActiveLog} />}</main>{intake && <IntakePanel system={intake.system} onClose={() => setIntake(null)} onSaved={retry} />}{activeSecret && <SecretDrawer key={activeSecret.id} secret={bootstrap?.secrets.find((item) => item.id === activeSecret.id) ?? activeSecret} requests={bootstrap?.secrets ?? []} onSelect={setActiveSecret} onClose={() => setActiveSecret(null)} onSaved={retry} />}{activeAsset && <AssetDrawer asset={activeAsset} scope={activeWebScope()} onFeedback={sendAssetFeedback} onClose={() => setActiveAsset(null)} />}{constitutionOpen && bootstrap && <ConstitutionDrawer bootstrap={bootstrap} onClose={() => setConstitutionOpen(false)} />}</div>;
 }

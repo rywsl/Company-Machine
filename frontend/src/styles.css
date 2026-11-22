@@ -117,6 +117,13 @@ button:disabled { cursor: default; opacity: .55; }
 .business-run-row strong, .business-run-row small { display: block; }
 .business-run-row small { margin-top: 4px; color: var(--faint); font: 9px var(--mono); }
 .business-run-actions { display: flex; gap: 10px; }
+.runtime-observation { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line-soft); }
+.runtime-observation h3 { margin: 3px 0 0; font-size: 16px; }
+.runtime-group { display: grid; gap: 6px; margin-top: 12px; }
+.runtime-group > strong { color: var(--muted); font-size: 11px; letter-spacing: .08em; text-transform: uppercase; }
+.runtime-row { display: flex; justify-content: space-between; gap: 12px; padding: 9px 0; border-top: 1px solid var(--line-soft); }
+.runtime-row span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.runtime-row small { color: var(--faint); white-space: nowrap; }
 .shared-settings-card { margin-top: 18px; padding: 22px 24px; }
 .shared-settings-card .panel-head { margin-bottom: 6px; }
 .settings-help { margin: 0; color: var(--muted); font-size: 10px; line-height: 1.6; }

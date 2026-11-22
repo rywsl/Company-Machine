@@ -89,6 +89,11 @@ export const sendTalk = (text: string, scope?: WebScope) => api<{ state: string;
   headers: { "Content-Type": "application/json" },
   body: JSON.stringify({ text, ...scope }),
 });
+export const sendArtifactFeedback = (text: string, artifactRef: string, scope?: WebScope) => api<{ state: string; message: TalkMessage; foremanTurn: ForemanTurn }>("/api/web/talk", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ text, feedback: text, artifact_refs: [artifactRef], ...scope }),
+});
 export const cancelForemanTurn = (id: string) =>
   api<{ foremanTurn: ForemanTurn }>(`/api/v1/foreman/inbox/${encodeURIComponent(id)}/cancel`, { method: "POST" });
 
