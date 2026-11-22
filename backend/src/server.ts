@@ -1871,11 +1871,20 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     }
     if (url.pathname === "/api/v1/events" && request.method === "GET") {
       const signal = AbortSignal.any([request.signal, eventStreams.signal]);
+      const systemFilter = url.searchParams.get("business_system_id");
+      const projectFilter = url.searchParams.get("project_id");
+      const typeFilter = new Set((url.searchParams.get("event_type") ?? url.searchParams.get("event_types") ?? "").split(",").map((value) => value.trim()).filter(Boolean));
+      const filtered = (event: Event) => {
+        const data = event.data && typeof event.data === "object" && !Array.isArray(event.data) ? event.data as Record<string, unknown> : {};
+        const system = typeof data.business_system_id === "string" ? data.business_system_id : typeof data.businessSystemId === "string" ? data.businessSystemId : undefined;
+        const project = typeof data.project_id === "string" ? data.project_id : typeof data.projectId === "string" ? data.projectId : undefined;
+        return (!systemFilter || system === systemFilter) && (!projectFilter || project === projectFilter) && (!typeFilter.size || typeFilter.has(event.type));
+      };
       if (principal?.scoped && principal.role !== "admin") {
         return eventsResponse(events, request.headers.get("last-event-id") ?? url.searchParams.get("cursor"), signal,
-          {}, (event) => scopedEventVisible(principal, store, event));
+          {}, (event) => filtered(event) && scopedEventVisible(principal, store, event));
       }
-      return eventsResponse(events, request.headers.get("last-event-id") ?? url.searchParams.get("cursor"), signal);
+      return eventsResponse(events, request.headers.get("last-event-id") ?? url.searchParams.get("cursor"), signal, {}, filtered);
     }
     if (request.method === "GET" && !url.pathname.startsWith("/api/")) return staticResponse(url.pathname);
     return response({ error: "not found" }, 404);
@@ -2037,16 +2046,24 @@ function publicProject(project: any) {
 }
 
 function publicArtifact(record: any) {
+  const files = Array.isArray(record.files) ? record.files.map((file: any) => {
+    const view = publicArtifactFile(file);
+    const digest = typeof file?.digest === "string" && /^sha256:[0-9a-f]{64}$/.test(file.digest) ? file.digest : undefined;
+    return digest ? { ...view, download: `/api/v1/projects/${encodeURIComponent(record.projectId)}/artifacts/${encodeURIComponent(record.id)}/files/${digest}` } : view;
+  }) : record.files;
+  const contentDigest = typeof record.metadata?.content_digest === "string" ? record.metadata.content_digest : Array.isArray(record.files) && record.files.length === 1 && typeof record.files[0]?.digest === "string" ? record.files[0].digest : undefined;
   return {
     ...record,
     metadata: portableValue(record.metadata ?? {}),
-    files: Array.isArray(record.files) ? record.files.map(publicArtifactFile) : record.files,
+    files,
     inputs: publicReferences(record.inputs),
     outputs: publicReferences(record.outputs),
     lineage: publicReferences(record.lineage),
     project_id: record.projectId,
     source_id: record.sourceId,
     record_type: record.recordType,
+    schema: typeof record.metadata?.schema === "string" ? record.metadata.schema : BUSINESS_RECORD_SCHEMA,
+    content_digest: contentDigest,
     validation_epoch: validationEpoch(record),
     created_at: record.createdAt,
   };
