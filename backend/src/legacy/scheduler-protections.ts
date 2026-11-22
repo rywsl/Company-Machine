@@ -189,11 +189,13 @@ export class AdmissionProtections {
 
   private transition(subject: string, from: Status, to: Status, now: string, sampleAfter: number): void {
     const { db } = this.context;
-    db.query(`
-      INSERT INTO breaker_state (subject, state, changed_at, probes_out, sample_after) VALUES (?, ?, ?, 0, ?)
-      ON CONFLICT(subject) DO UPDATE SET state = excluded.state, changed_at = excluded.changed_at,
-        probes_out = 0, sample_after = excluded.sample_after
-    `).run(subject, to, now, sampleAfter);
+    if (db.query("SELECT subject FROM breaker_state WHERE subject=?").get(subject)) {
+      db.query("UPDATE breaker_state SET state=?,changed_at=?,probes_out=0,sample_after=? WHERE subject=?")
+        .run(to, now, sampleAfter, subject);
+    } else {
+      db.query("INSERT INTO breaker_state (subject,state,changed_at,probes_out,sample_after) VALUES (?,?,?,0,?)")
+        .run(subject, to, now, sampleAfter);
+    }
     db.query("DELETE FROM scheduler_probes WHERE subject = ?").run(subject);
     this.event("scheduler.circuit", { subject, from, to });
   }
@@ -294,9 +296,10 @@ export class AdmissionProtections {
         .run(bean, "repeated terminal failures", now);
       this.event("scheduler.quarantine", { bean, by: "scheduler", source: "auto" });
     }
-    db.query(`
-      INSERT INTO scheduler_toxic_cursor (id, seq, threshold) VALUES (1, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET seq = excluded.seq, threshold = excluded.threshold
-    `).run(seq, threshold);
+    if (db.query("SELECT id FROM scheduler_toxic_cursor WHERE id=1").get()) {
+      db.query("UPDATE scheduler_toxic_cursor SET seq=?,threshold=? WHERE id=1").run(seq, threshold);
+    } else {
+      db.query("INSERT INTO scheduler_toxic_cursor (id,seq,threshold) VALUES (1,?,?)").run(seq, threshold);
+    }
   }
 }
