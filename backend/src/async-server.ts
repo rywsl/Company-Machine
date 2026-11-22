@@ -2,6 +2,7 @@ import { AsyncBusinessStore, openAsyncBusinessStore } from "./async-db";
 import { createAsyncStorageProviders, closeAsyncStorage, type AsyncStorageFactoryOptions } from "./storage-factory";
 import type { AsyncStorageProviders } from "./storage-factory";
 import type { Artifact, BusinessConversion } from "./models";
+import { officialHarnesses } from "./harness";
 
 const headers = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
 const response = (value: unknown, status = 200): Response => new Response(JSON.stringify(value), { status, headers });
@@ -50,6 +51,87 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const parsed = Number(value ?? fallback);
         return Number.isFinite(parsed) ? Math.max(1, Math.min(200, Math.trunc(parsed))) : fallback;
       };
+      const assetView = (artifact: Artifact, businessSystemId?: string) => ({
+        id: artifact.id, business_system_id: businessSystemId, type: artifact.kind, record_type: artifact.recordType,
+        ref: artifact.ref, title: artifact.title, description: artifact.description, summary: artifact.summary,
+        purpose: artifact.purpose, status: artifact.status, files: artifact.files ?? [], inputs: artifact.inputs ?? [],
+        outputs: artifact.outputs ?? [], lineage: artifact.lineage ?? [], sealed: artifact.status === "sealed", expired: false,
+        created_at: artifact.createdAt, source: artifact.producer ? { node: artifact.producer.machine ?? artifact.producer.operator } : null,
+      });
+      const graphFor = async (systemId?: string) => {
+        if (!systemId) {
+          const systems = await business.listBusinessSystems();
+          return { scope: "factory", id: "factory", title: "Factory", nodes: systems.map((item) => ({ id: item.id, type: "workarea", group: "factory", label: item.name, status: item.status })), edges: [] };
+        }
+        const system = await business.getBusinessSystem(systemId);
+        if (!system) return undefined;
+        const units = await business.listBusinessUnits(systemId);
+        const authored = system.metadata.graph && typeof system.metadata.graph === "object" ? system.metadata.graph as Record<string, unknown> : {};
+        const nodes = Array.isArray(authored.nodes) && authored.nodes.length
+          ? authored.nodes.filter((node) => node && typeof node === "object").map((node: any) => ({ id: String(node.id), type: node.type === "machine" ? "machine" : "operator", group: systemId, label: String(node.label ?? units.find((unit) => unit.id === node.id)?.name ?? node.id), status: units.find((unit) => unit.id === node.id)?.status }))
+          : units.map((unit) => ({ id: unit.id, type: unit.kind, group: systemId, label: unit.name, status: unit.status }));
+        const edges = Array.isArray(authored.edges) ? authored.edges.filter((edge) => edge && typeof edge === "object").map((edge: any, index) => ({ id: String(edge.id ?? `${edge.source}-${edge.target}-${index}`), source: String(edge.source), target: String(edge.target), kind: String(edge.kind ?? "material"), status: edge.status })) : [];
+        return { scope: "workarea", id: system.id, title: system.name, nodes, edges, metadata: system.metadata };
+      };
+      const webBootstrap = async () => {
+        const systems = await business.listBusinessSystems();
+        const [assets, talk, events, signals, profiles] = await Promise.all([
+          Promise.all(systems.map((system) => business.listBusinessSystemArtifacts(system.id))).then((groups) => groups.flatMap((items, index) => items.map((item) => assetView(item, systems[index].id)))),
+          business.listTalkMessages(80), business.eventsAfter(0, 100), business.listOperatorSignals(), business.listHarnessProfiles(),
+        ]);
+        const factory = await graphFor();
+        return {
+          version: "async-bun/1", eventCursor: events.at(-1)?.seq ?? 0, pendingForemanReplies: {}, foremanTurns: [],
+          connection: { state: "connected" }, status: { at: business.timestamp(), runs: {} }, graph: { factory }, assets,
+          assetTotal: assets.length, assetOlderCursor: null, logs: events.map((event) => ({ id: event.id, kind: event.type, at: event.createdAt, data: event.data })), talk,
+          harnesses: officialHarnesses().map((item) => ({ id: item.id, name: item.displayName, kind: "agent-cli", source: "official", roles: ["operator", "foreman"], available: Boolean(Bun.which(item.executable)), host_available: Boolean(Bun.which(item.executable)), capabilities: { acp: item.transportPreference === "acp", resume: item.supportsResume, stream: true } })),
+          harness_profiles: profiles, dependencies: { harnesses: [], storage: { mode: storage.config.mode, state: await storage.state.status(), blob: storage.blob.status(), secret: storage.secret.status(), kms: storage.kms.status() } },
+          foreman: { configured: profiles.some((profile) => profile.role === "foreman"), setup_required: !profiles.some((profile) => profile.role === "foreman"), runtime: profiles.find((profile) => profile.role === "foreman")?.runtime ?? null, model: profiles.find((profile) => profile.role === "foreman")?.model ?? null, profile: profiles.find((profile) => profile.role === "foreman") ?? null }, secrets: [], constitution: { available: false, status: "unavailable" }, operator_signals: signals,
+        };
+      };
+      if (url.pathname === "/api/web/bootstrap" && method === "GET") return response(await webBootstrap());
+      if (url.pathname === "/api/web/graph" && method === "GET") {
+        const scope = url.searchParams.get("scope") ?? "factory";
+        const graph = await graphFor(scope === "workarea" ? url.searchParams.get("workarea") ?? undefined : undefined);
+        return graph ? response(graph) : response({ error: "workarea was not found" }, 404);
+      }
+      if (url.pathname === "/api/web/talk" && method === "GET") return response(await business.listTalkMessages(listLimit(url.searchParams.get("limit"), 80)));
+      if (url.pathname === "/api/web/talk" && method === "POST") {
+        const input = await body();
+        if (typeof input.text !== "string" || !input.text.trim()) return response({ error: "text is required" }, 400);
+        const metadata = input.feedback && typeof input.feedback === "string" ? { feedback: input.feedback, artifact_refs: Array.isArray(input.artifact_refs) ? input.artifact_refs : [], business_system_id: input.business_system_id } : {};
+        if (metadata.feedback && typeof metadata.business_system_id === "string") await business.createImprovement({ businessSystemId: metadata.business_system_id, feedback: metadata.feedback, artifactRefs: metadata.artifact_refs });
+        const queued = await business.enqueueForemanTalk({ body: input.text.trim(), role: "user", metadata });
+        if (options.dispatchers?.foreman) void Promise.resolve(options.dispatchers.foreman(queued.envelope.id, business)).catch(async (error) => {
+          await business.appendEvent("foreman.dispatch.failed", { inboxId: queued.envelope.id, reason: error instanceof Error ? error.message : String(error) });
+        });
+        return response({ state: "accepted", message: queued.message, foremanTurn: { id: queued.envelope.id, messageId: queued.message.id, status: "queued", cancellable: true, queuedAt: queued.envelope.queuedAt, businessStatus: queued.envelope.businessStatus } }, 202);
+      }
+      if (url.pathname === "/api/web/logs" && method === "GET") {
+        const events = await business.eventsAfter(Number(url.searchParams.get("since") ?? 0), listLimit(url.searchParams.get("limit"), 100));
+        return response(events.map((event) => ({ id: event.id, kind: event.type, at: event.createdAt, data: event.data })));
+      }
+      if (url.pathname === "/api/web/assets/page" && method === "GET") {
+        const systems = await business.listBusinessSystems();
+        const assets = (await Promise.all(systems.map((system) => business.listBusinessSystemArtifacts(system.id)))).flatMap((items, index) => items.map((item) => assetView(item, systems[index].id)));
+        return response({ items: assets.slice(-listLimit(url.searchParams.get("limit"), 100)).reverse(), total: assets.length, olderCursor: null });
+      }
+      if (url.pathname === "/api/web/secrets" && method === "GET") return response(await business.listSecretRequests(url.searchParams.get("project_id") ?? undefined));
+      if (url.pathname === "/api/web/harnesses" && method === "GET") return response(officialHarnesses().map((item) => ({ id: item.id, name: item.displayName, kind: "agent-cli", source: "official", roles: ["operator", "foreman"], available: Boolean(Bun.which(item.executable)), host_available: Boolean(Bun.which(item.executable)), capabilities: { acp: item.transportPreference === "acp", resume: item.supportsResume, stream: true } })));
+      if (url.pathname === "/api/web/harnesses/configure" && method === "POST") {
+        const input = await body();
+        if (typeof input.runtime !== "string" || typeof input.role !== "string" || typeof input.model !== "string" || !input.model.trim()) return response({ error: "runtime, role, and model are required" }, 400);
+        if (typeof input.api_key === "string" && input.api_key) return response({ error: "密钥必须通过项目资源请求写入保险箱" }, 400);
+        const profile = await business.saveHarnessProfile({ ...input, base_url: typeof input.base_url === "string" ? input.base_url : "", model: input.model.trim(), api_key_configured: Boolean(input.api_key_profile_id) });
+        return response({ profile, foreman: { configured: profile.role === "foreman", setup_required: profile.role !== "foreman" } });
+      }
+      if (url.pathname === "/api/web/harnesses/verify" && method === "POST") {
+        const input = await body();
+        const profileId = typeof input.profile_id === "string" ? input.profile_id : "";
+        if (!profileId) return response({ error: "profile_id is required" }, 400);
+        await business.appendEvent("harness.profile.verification.requested", { id: profileId });
+        return response({ profile: (await business.listHarnessProfiles()).find((profile) => profile.id === profileId) ?? null, state: "requested" }, 202);
+      }
       if (url.pathname === "/api/async/business-systems" && method === "GET") return response({ items: await business.listBusinessSystems() });
       if (url.pathname === "/api/async/business-systems" && method === "POST") {
         const input = await body();
@@ -139,6 +221,42 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           : await business.completeForemanMessage(foremanAction[1]);
         return item ? response(item) : response({ error: "Foreman message was not found or is no longer actionable" }, 404);
       }
+      const foremanReply = url.pathname.match(/^\/api\/async\/foreman\/inbox\/([^/]+)\/reply$/);
+      if (foremanReply && method === "POST") {
+        const input = await body();
+        if (typeof input.body !== "string" || !input.body.trim()) return response({ error: "body is required" }, 400);
+        const replied = await business.replyForemanMessage(id(foremanReply[1]), input.body.trim(), input.metadata && typeof input.metadata === "object" ? input.metadata as Record<string, unknown> : {});
+        return replied ? response(replied) : response({ error: "Foreman message was not found or is no longer actionable" }, 404);
+      }
+      const foremanCancel = url.pathname.match(/^\/api\/async\/foreman\/inbox\/([^/]+)\/cancel$/);
+      if (foremanCancel && method === "POST") return response((await business.cancelForemanMessage(id(foremanCancel[1]))) ?? { error: "Foreman message was not found" }, 200);
+      const improvementMatch = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/improvements(?:\/([^/]+))?$/);
+      if (improvementMatch && method === "GET") return response({ items: await business.listImprovements(id(improvementMatch[1])) });
+      if (improvementMatch && method === "POST") {
+        const input = await body();
+        if (typeof input.feedback !== "string" || !input.feedback.trim()) return response({ error: "feedback is required" }, 400);
+        return response(await business.createImprovement({ businessSystemId: id(improvementMatch[1]), projectId: input.project_id, sourceRunId: input.source_run_id, artifactRefs: input.artifact_refs, materialRefs: input.material_refs, feedback: input.feedback }), 201);
+      }
+      if (improvementMatch && method === "PATCH" && improvementMatch[2]) {
+        const updated = await business.updateImprovement(id(improvementMatch[2]), await body());
+        return updated ? response(updated) : response({ error: "improvement was not found" }, 404);
+      }
+      const revisionsMatch = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/runtime\/(revisions|controls)(?:\/([^/]+))?$/);
+      if (revisionsMatch && method === "GET") {
+        const systemId = id(revisionsMatch[1]);
+        return response({ items: revisionsMatch[2] === "revisions" ? await business.listRevisions(systemId) : await business.listControls(systemId) });
+      }
+      if (revisionsMatch && method === "POST") {
+        const systemId = id(revisionsMatch[1]);
+        const input = await body();
+        if (revisionsMatch[2] === "revisions") return response(await business.createRevision({ ...input, businessSystemId: systemId }), 201);
+        return response(await business.createControl({ ...input, businessSystemId: systemId }), 201);
+      }
+      const controlApply = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/runtime\/controls\/([^/]+)\/apply$/);
+      if (controlApply && method === "POST") return response((await business.applyControl(id(controlApply[2]))) ?? { error: "control was not found" }, 200);
+      const signalPath = url.pathname.match(/^\/api\/async\/operator\/signals$/);
+      if (signalPath && method === "GET") return response({ items: await business.listOperatorSignals(url.searchParams.get("business_system_id") ?? undefined) });
+      if (signalPath && method === "POST") return response(await business.recordOperatorSignal(await body()), 201);
       const systemArtifacts = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/(artifacts|materials|conversions|runs)$/);
       if (systemArtifacts && method === "GET") {
         const systemId = id(systemArtifacts[1]);
@@ -169,6 +287,41 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       if (runMatch && method === "GET") {
         const run = await business.getBusinessRun(id(runMatch[1]));
         return run ? response({ ...run, units: await business.listUnitRuns(run.id) }) : response({ error: "run was not found" }, 404);
+      }
+      const runAction = url.pathname.match(/^\/api\/async\/runs\/([^/]+)\/(dispatch|cancel|retry)$/);
+      if (runAction && method === "POST") {
+        const runId = id(runAction[1]);
+        const run = runAction[2] === "dispatch" ? await business.authorizeBusinessRun(runId) : runAction[2] === "cancel" ? await business.cancelBusinessRun(runId) : await business.retryBusinessRun(runId);
+        if (!run) return response({ error: "run was not found" }, 404);
+        if (runAction[2] === "dispatch" && options.dispatchers?.operator) void Promise.resolve(options.dispatchers.operator(runId, business));
+        return response(run);
+      }
+      const unitAction = url.pathname.match(/^\/api\/async\/runs\/([^/]+)\/units\/([^/]+)\/complete$/);
+      if (unitAction && method === "POST") {
+        const input = await body();
+        const unit = await business.completeUnitRun(id(unitAction[2]), typeof input.status === "string" ? input.status : "completed", Array.isArray(input.outputs) ? input.outputs.filter((value): value is string => typeof value === "string") : [], typeof input.error === "string" ? input.error : undefined);
+        return unit ? response(unit) : response({ error: "unit run was not found" }, 404);
+      }
+      if (url.pathname === "/api/async/events" && method === "GET" && request.headers.get("accept")?.includes("text/event-stream")) {
+        const encoder = new TextEncoder();
+        let cursor = Number(url.searchParams.get("after") ?? 0);
+        const stream = new ReadableStream<Uint8Array>({
+          async start(controller) {
+            try {
+              while (!request.signal.aborted) {
+                const events = await business.eventsAfter(cursor, 100);
+                for (const event of events) {
+                  cursor = event.seq;
+                  controller.enqueue(encoder.encode(`id: ${event.seq}\nevent: mao.event\ndata: ${JSON.stringify({ ...(event.data && typeof event.data === "object" ? event.data : { value: event.data }), type: event.type })}\n\n`));
+                }
+                await new Promise((resolve) => setTimeout(resolve, 250));
+              }
+            } catch (error) { controller.error(error); }
+            finally { try { controller.close(); } catch { /* client already disconnected */ } }
+          },
+          cancel() {},
+        });
+        return new Response(stream, { headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache", connection: "keep-alive" } });
       }
       if (url.pathname === "/api/async/events" && method === "GET") return response({ items: await business.eventsAfter(Number(url.searchParams.get("after") ?? 0), Number(url.searchParams.get("limit") ?? 100)) });
       if (url.pathname === "/api/async/artifacts" && method === "GET") {
