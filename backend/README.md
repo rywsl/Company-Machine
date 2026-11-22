@@ -10,7 +10,7 @@ When a Foreman profile is configured, queued talk messages can be dispatched thr
 
 Podman and Kiri health and readiness are exposed at `/api/v1/runtime` and `/api/v1/runtime/ensure-ready`. A missing runtime dependency is reported to the Web App as an explicit runtime state. `MAO_PODMAN_EXECUTABLE` can point at a user-local Podman CLI when the parent desktop process has an older PATH snapshot.
 
-On Linux, `MAO_CONTAINER_RUNTIME=kiri` connects to the official headless `kiri.service` at `/run/kiri/docker.sock`. The control plane and its Harness and ACP commands use the same endpoint. `MAO_KIRI_SOCKET` selects a custom Unix socket and `MAO_DOCKER_EXECUTABLE` selects the Docker-compatible client. Compatibility modes are `MAO_KIRI_MODE=kiri` for the official CLI and `MAO_KIRI_MODE=docker-context` for a named context.
+On Linux, `MAO_CONTAINER_RUNTIME=kiri` connects to the official headless `kiri.service` at `/run/kiri/docker.sock`. When the service is stopped, the control plane reads the installed unit's `KIRI_SOCKET` before considering the WSL private socket. The control plane and its Harness and ACP commands use the same endpoint. `MAO_KIRI_SOCKET` selects a custom Unix socket and `MAO_DOCKER_EXECUTABLE` selects the Docker-compatible client. Compatibility modes are `MAO_KIRI_MODE=kiri` for the official CLI and `MAO_KIRI_MODE=docker-context` for a named context.
 
 Secret values enter through `/api/v1/secrets/requests/:id/value` and are encrypted in the local vault. The database and event stream contain only the vault reference and status.
 

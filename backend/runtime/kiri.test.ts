@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FakeClock } from "../src/legacy/foundation";
 import { egressRelayName, launchEgressRelay } from "./egress-relay";
-import { KiriProvider, buildKiriHarnessCommand, resolveKiriClient } from "./kiri";
+import { KiriProvider, buildKiriHarnessCommand, parseKiriServiceSocket, resolveKiriClient } from "./kiri";
 import type { CommandResult, SandboxSpec } from "./podman";
 
 function result(stdout = "", stderr = "", exitCode = 0): CommandResult {
@@ -122,6 +122,12 @@ test("joins only the verified relay namespace and passes the credential through 
 });
 
 describe("KiriProvider", () => {
+  test("parses the official Linux service socket without mistaking a WSL unit for native Kiri", () => {
+    expect(parseKiriServiceSocket("[Service]\nEnvironment=KIRI_SOCKET=/run/kiri/docker.sock\n")).toBe("/run/kiri/docker.sock");
+    expect(parseKiriServiceSocket("[Service]\nEnvironment=HOME=/var/lib/kiri-daemon\n")).toBeUndefined();
+    expect(parseKiriServiceSocket("Environment=KIRI_SOCKET=relative.sock\n")).toBeUndefined();
+  });
+
   test("defaults to the packaged service socket on Linux", () => {
     const keys = ["MAO_KIRI_MODE", "MAO_KIRI_SOCKET", "KIRI_SOCKET"];
     const saved = keys.map((key) => process.env[key]);
