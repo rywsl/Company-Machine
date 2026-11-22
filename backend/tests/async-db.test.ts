@@ -29,6 +29,6 @@ test("AsyncBusinessStore keeps business and Foreman talk operations Promise-only
     expect((await store.listForemanInbox()).map(({ id }) => id)).toEqual([queued.envelope.id]);
     expect((await store.claimForemanMessage(queued.envelope.id))?.status).toBe("claimed");
     expect((await store.completeForemanMessage(queued.envelope.id))?.status).toBe("done");
-    expect((await store.eventsAfter()).map(({ type }) => type)).toEqual(["talk.message.created", "foreman.message.queued"]);
+    expect((await store.eventsAfter()).map(({ type }) => type)).toEqual(["run.created", "run.completed", "artifact.created", "talk.message.created", "foreman.message.queued"]);
   } finally { await store.close(); }
 });

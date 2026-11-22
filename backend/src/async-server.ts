@@ -3,6 +3,7 @@ import { createAsyncStorageProviders, closeAsyncStorage, type AsyncStorageFactor
 import type { AsyncStorageProviders } from "./storage-factory";
 import type { Artifact, BusinessConversion } from "./models";
 import { officialHarnesses, resolveHarnessExecutable } from "./harness";
+import { AsyncIngressService } from "./ingress";
 
 const headers = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
 const response = (value: unknown, status = 200): Response => new Response(JSON.stringify(value), { status, headers });
@@ -45,12 +46,35 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     const method = request.method.toUpperCase();
     try {
       const business = await storePromise;
+      const ingress = new AsyncIngressService(business, storage.secret, storage.blob, options.dispatchers?.operator);
       const body = async () => textBody(request);
       const id = (value: string) => decodeURIComponent(value);
       const listLimit = (value: string | null, fallback = 50) => {
         const parsed = Number(value ?? fallback);
         return Number.isFinite(parsed) ? Math.max(1, Math.min(200, Math.trunc(parsed))) : fallback;
       };
+      const publicIngress = method === "POST" && url.pathname.startsWith("/api/async/in/");
+      if (publicIngress) {
+        const routeName = decodeURIComponent(url.pathname.slice("/api/async/in/".length));
+        if (!routeName || routeName.includes("/")) return response({ code: "INGRESS_ROUTE_NOT_FOUND" }, 404);
+        return await ingress.handle(request, routeName);
+      }
+      const ingressSystem = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/ingress$/);
+      if (ingressSystem && method === "GET") return response({ items: await ingress.listRoutes(id(ingressSystem[1])) });
+      if (ingressSystem && method === "POST") {
+        const input = await body();
+        const projectId = typeof input.project_id === "string" ? input.project_id : typeof input.projectId === "string" ? input.projectId : undefined;
+        const project = projectId ? await business.getProject(projectId) : undefined;
+        if (!project || project.businessSystemId !== id(ingressSystem[1])) return response({ error: "project_id must belong to the business system" }, 400);
+        if (typeof input.route !== "string" || typeof input.secret_ref !== "string") return response({ error: "route and secret_ref are required" }, 400);
+        try { return response(await ingress.createRoute({ businessSystemId: id(ingressSystem[1]), projectId: project.id, route: input.route, sourceKind: typeof input.source_kind === "string" ? input.source_kind : "external.material", targetLine: typeof input.target_line === "string" ? input.target_line : undefined, authKind: input.auth_kind === "hmac-sha256" ? "hmac-sha256" : "bearer", secretRef: input.secret_ref, authHeader: typeof input.auth_header === "string" ? input.auth_header.toLowerCase() : undefined, bodyLimit: Number.isSafeInteger(input.body_limit) ? input.body_limit : 5 * 1024 * 1024, rateLimit: Number.isSafeInteger(input.rate_limit) ? input.rate_limit : 60, replayWindowSeconds: Number.isSafeInteger(input.replay_window_seconds) ? input.replay_window_seconds : 300, enabled: input.enabled !== false }), 201); }
+        catch (error) { return response({ error: error instanceof Error ? error.message : "ingress route is invalid" }, 400); }
+      }
+      const ingressRequests = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/ingress\/requests$/);
+      if (ingressRequests && method === "GET") return response({ items: await ingress.list(id(ingressRequests[1]), listLimit(url.searchParams.get("limit"))) });
+      const ingressRequest = url.pathname.match(/^\/api\/async\/ingress\/([^/]+)(?:\/(retry|cancel))?$/);
+      if (ingressRequest && method === "GET" && !ingressRequest[2]) { const item = await ingress.get(id(ingressRequest[1])); return item ? response(item) : response({ error: "ingress request was not found" }, 404); }
+      if (ingressRequest && method === "POST" && ingressRequest[2]) { const item = ingressRequest[2] === "retry" ? await ingress.retry(id(ingressRequest[1])) : await ingress.cancel(id(ingressRequest[1])); return item ? response(item) : response({ error: "ingress request was not found" }, 404); }
       const assetView = (artifact: Artifact, businessSystemId?: string) => ({
         id: artifact.id, business_system_id: businessSystemId, type: artifact.kind, record_type: artifact.recordType,
         ref: artifact.ref, title: artifact.title, description: artifact.description, summary: artifact.summary,
@@ -277,11 +301,20 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       const systemRuns = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/runs$/);
       if (systemRuns && method === "POST") {
         const input = await body();
-        const run = await business.createBusinessRun({ businessSystemId: id(systemRuns[1]), trigger: typeof input.trigger === "string" ? input.trigger : "manual", metadata: input.metadata && typeof input.metadata === "object" ? input.metadata as Record<string, unknown> : {} });
-        if (options.dispatchers?.operator) void Promise.resolve(options.dispatchers.operator(run.id, business)).catch(async (error) => {
-          await business.appendEvent("operator.dispatch.failed", { runId: run.id, reason: error instanceof Error ? error.message : String(error) });
+        const externalId = typeof (input.externalId ?? input.external_id) === "string" ? String(input.externalId ?? input.external_id).trim() : undefined;
+        const idempotencyKey = typeof (input.idempotencyKey ?? input.idempotency_key) === "string" ? String(input.idempotencyKey ?? input.idempotency_key).trim() : undefined;
+        if (externalId === "" || idempotencyKey === "") return response({ error: "external_id and idempotency_key must not be empty" }, 400);
+        let result: Awaited<ReturnType<AsyncBusinessStore["createBusinessRunResult"]>>;
+        try {
+          result = await business.createBusinessRunResult({ businessSystemId: id(systemRuns[1]), trigger: typeof input.trigger === "string" ? input.trigger : "manual", metadata: input.metadata && typeof input.metadata === "object" ? input.metadata as Record<string, unknown> : {}, externalId, idempotencyKey });
+        } catch (error) {
+          if (error instanceof Error && error.message.includes("address different business runs")) return response({ error: error.message }, 409);
+          throw error;
+        }
+        if (!result.duplicate && options.dispatchers?.operator) void Promise.resolve(options.dispatchers.operator(result.run.id, business)).catch(async (error) => {
+          await business.appendEvent("operator.dispatch.failed", { runId: result.run.id, reason: error instanceof Error ? error.message : String(error) });
         });
-        return response(run, 202);
+        return response({ ...result.run, idempotent_replay: result.duplicate }, result.duplicate ? 200 : 202);
       }
       const runMatch = url.pathname.match(/^\/api\/async\/runs\/([^/]+)$/);
       if (runMatch && method === "GET") {

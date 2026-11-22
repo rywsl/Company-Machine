@@ -96,7 +96,9 @@ export class AsyncBusinessStore {
       );
       CREATE TABLE IF NOT EXISTS business_runs (
         id TEXT PRIMARY KEY, business_system_id TEXT NOT NULL, status TEXT NOT NULL,
-        trigger TEXT NOT NULL, metadata TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        trigger TEXT NOT NULL, metadata TEXT NOT NULL DEFAULT '{}', external_id TEXT,
+        idempotency_key TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+        UNIQUE(business_system_id, external_id), UNIQUE(business_system_id, idempotency_key)
       );
       CREATE TABLE IF NOT EXISTS unit_runs (
         id TEXT PRIMARY KEY, run_id TEXT NOT NULL, unit_id TEXT NOT NULL, status TEXT NOT NULL,
@@ -162,6 +164,16 @@ export class AsyncBusinessStore {
       CREATE INDEX IF NOT EXISTS async_signal_system ON operator_foreman_signals(business_system_id,created_at,id);
     `;
     for (const statement of splitSqlScript(schema)) await this.db.exec(statement);
+    for (const statement of [
+      "ALTER TABLE business_runs ADD COLUMN external_id TEXT",
+      "ALTER TABLE business_runs ADD COLUMN idempotency_key TEXT",
+    ]) {
+      try { await this.db.exec(statement); } catch { /* existing providers already have the column */ }
+    }
+    for (const statement of [
+      "CREATE UNIQUE INDEX IF NOT EXISTS business_runs_external_id ON business_runs(business_system_id,external_id)",
+      "CREATE UNIQUE INDEX IF NOT EXISTS business_runs_idempotency_key ON business_runs(business_system_id,idempotency_key)",
+    ]) await this.db.exec(statement);
   }
 
   private businessSystemFromRow(row: any): BusinessSystem {
@@ -278,8 +290,14 @@ export class AsyncBusinessStore {
 
   async createArtifact(input: Omit<Artifact, "id" | "createdAt">): Promise<Artifact> {
     const value: Artifact = { ...input, id: this.uuid(), createdAt: this.timestamp() };
-    await this.db.query("INSERT INTO artifacts(id,project_id,source_id,kind,ref,metadata,created_at) VALUES (?,?,?,?,?,?,?)")
-      .run(value.id, value.projectId, value.sourceId ?? null, value.kind, value.ref, json(value), value.createdAt);
+    await this.db.transaction(async (transaction) => {
+      await transaction.query("INSERT INTO artifacts(id,project_id,source_id,kind,ref,metadata,created_at) VALUES (?,?,?,?,?,?,?)")
+        .run(value.id, value.projectId, value.sourceId ?? null, value.kind, value.ref, json(value), value.createdAt);
+      await this.appendEventWith(transaction, value.recordType === "material" ? "material.created" : "artifact.created", {
+        artifactId: value.id, projectId: value.projectId, recordType: value.recordType, kind: value.kind, ref: value.ref,
+        summary: value.summary, files: value.files ?? [], inputs: value.inputs ?? [], outputs: value.outputs ?? [], lineage: value.lineage ?? [],
+      });
+    });
     return value;
   }
 
@@ -317,25 +335,63 @@ export class AsyncBusinessStore {
     return rows.map((row: any) => ({ artifactId: row.artifact_id, position: Number(row.position), digest: row.digest, size: Number(row.size) }));
   }
 
-  async createBusinessRun(input: { businessSystemId: string; trigger?: string; metadata?: Record<string, unknown> }): Promise<BusinessRun> {
+  async findBusinessRun(input: { businessSystemId: string; externalId?: string; idempotencyKey?: string }): Promise<BusinessRun | undefined> {
+    const row = input.idempotencyKey
+      ? await this.db.query("SELECT * FROM business_runs WHERE business_system_id=? AND idempotency_key=?").get(input.businessSystemId, input.idempotencyKey)
+      : input.externalId
+      ? await this.db.query("SELECT * FROM business_runs WHERE business_system_id=? AND external_id=?").get(input.businessSystemId, input.externalId)
+      : null;
+    return row ? this.businessRunFromRow(row) : undefined;
+  }
+
+  async createBusinessRunResult(input: { businessSystemId: string; trigger?: string; metadata?: Record<string, unknown>; externalId?: string; idempotencyKey?: string }): Promise<{ run: BusinessRun; duplicate: boolean }> {
+    const externalId = input.externalId?.trim() || undefined;
+    const idempotencyKey = input.idempotencyKey?.trim() || undefined;
+    const existingByExternal = externalId ? await this.findBusinessRun({ businessSystemId: input.businessSystemId, externalId }) : undefined;
+    const existingByIdempotency = idempotencyKey ? await this.findBusinessRun({ businessSystemId: input.businessSystemId, idempotencyKey }) : undefined;
+    if (existingByExternal && existingByIdempotency && existingByExternal.id !== existingByIdempotency.id) throw new Error("external_id and idempotency_key address different business runs");
+    const existing = existingByIdempotency ?? existingByExternal;
+    if (existing) return { run: existing, duplicate: true };
     const timestamp = this.timestamp();
     const value: BusinessRun = { id: this.uuid(), businessSystemId: input.businessSystemId, status: "queued",
-      trigger: input.trigger ?? "manual", metadata: input.metadata ?? {}, createdAt: timestamp, updatedAt: timestamp };
+      externalId, idempotencyKey, trigger: input.trigger ?? "manual", metadata: input.metadata ?? {}, createdAt: timestamp, updatedAt: timestamp };
     const units = await this.listBusinessUnits(value.businessSystemId);
-    await this.db.transaction(async (transaction) => {
-      await transaction.query("INSERT INTO business_runs(id,business_system_id,status,trigger,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?)")
-        .run(value.id, value.businessSystemId, value.status, value.trigger, json(value.metadata), timestamp, timestamp);
-      for (const unit of units.filter((item) => item.status !== "archived")) {
-        await transaction.query("INSERT INTO unit_runs(id,run_id,unit_id,status,session_id,inputs,outputs,error,created_at,updated_at) VALUES (?,?,?,'queued',NULL,'[]','[]',NULL,?,?)")
-          .run(this.uuid(), value.id, unit.id, timestamp, timestamp);
+    try {
+      await this.db.transaction(async (transaction) => {
+        await transaction.query("INSERT INTO business_runs(id,business_system_id,status,trigger,metadata,external_id,idempotency_key,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)")
+          .run(value.id, value.businessSystemId, value.status, value.trigger, json(value.metadata), value.externalId ?? null, value.idempotencyKey ?? null, timestamp, timestamp);
+        for (const unit of units.filter((item) => item.status !== "archived")) {
+          await transaction.query("INSERT INTO unit_runs(id,run_id,unit_id,status,session_id,inputs,outputs,error,created_at,updated_at) VALUES (?,?,?,'queued',NULL,'[]','[]',NULL,?,?)")
+            .run(this.uuid(), value.id, unit.id, timestamp, timestamp);
+        }
+        await this.appendEventWith(transaction, "run.created", {
+          runId: value.id, businessSystemId: value.businessSystemId, externalId: value.externalId, idempotencyKey: value.idempotencyKey,
+          status: value.status, trigger: value.trigger,
+        });
+      });
+      return { run: value, duplicate: false };
+    } catch (error) {
+      if (externalId || idempotencyKey) {
+        const duplicate = await this.findBusinessRun({ businessSystemId: input.businessSystemId, externalId, idempotencyKey });
+        if (duplicate) return { run: duplicate, duplicate: true };
       }
-    });
-    return value;
+      throw error;
+    }
+  }
+
+  async createBusinessRun(input: { businessSystemId: string; trigger?: string; metadata?: Record<string, unknown>; externalId?: string; idempotencyKey?: string }): Promise<BusinessRun> {
+    return (await this.createBusinessRunResult(input)).run;
+  }
+
+  private businessRunFromRow(row: any): BusinessRun {
+    return { id: row.id, businessSystemId: row.business_system_id, externalId: row.external_id ?? undefined,
+      idempotencyKey: row.idempotency_key ?? undefined, status: row.status, trigger: row.trigger,
+      metadata: parseJson(row.metadata), createdAt: row.created_at, updatedAt: row.updated_at };
   }
 
   async listBusinessRuns(businessSystemId: string): Promise<BusinessRun[]> {
     const rows = await this.db.query("SELECT * FROM business_runs WHERE business_system_id=? ORDER BY created_at,id").all(businessSystemId);
-    return rows.map((row: any) => ({ id: row.id, businessSystemId: row.business_system_id, status: row.status, trigger: row.trigger,
+    return rows.map((row: any) => ({ id: row.id, businessSystemId: row.business_system_id, externalId: row.external_id ?? undefined, idempotencyKey: row.idempotency_key ?? undefined, status: row.status, trigger: row.trigger,
       metadata: parseJson(row.metadata), createdAt: row.created_at, updatedAt: row.updated_at }));
   }
 
@@ -358,7 +414,7 @@ export class AsyncBusinessStore {
 
   async getBusinessRun(id: string): Promise<BusinessRun | undefined> {
     const row = await this.db.query("SELECT * FROM business_runs WHERE id=?").get(id) as any;
-    return row ? { id: row.id, businessSystemId: row.business_system_id, status: row.status, trigger: row.trigger, metadata: parseJson(row.metadata), createdAt: row.created_at, updatedAt: row.updated_at } : undefined;
+    return row ? this.businessRunFromRow(row) : undefined;
   }
 
   async updateBusinessRunMetadata(id: string, patch: Record<string, unknown>): Promise<BusinessRun | undefined> {
@@ -373,7 +429,10 @@ export class AsyncBusinessStore {
   async createBusinessConversion(input: Omit<BusinessConversion, "id" | "createdAt" | "updatedAt">): Promise<BusinessConversion> {
     const timestamp = this.timestamp();
     const value: BusinessConversion = { ...input, id: this.uuid(), createdAt: timestamp, updatedAt: timestamp };
-    await this.db.query("INSERT INTO business_conversions(id,business_system_id,kind,summary,status,inputs,outputs,producer,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)").run(value.id, value.businessSystemId, value.kind, value.summary, value.status, json(value.inputs), json(value.outputs), value.producer ? json(value.producer) : null, json(value.metadata), timestamp, timestamp);
+    await this.db.transaction(async (transaction) => {
+      await transaction.query("INSERT INTO business_conversions(id,business_system_id,kind,summary,status,inputs,outputs,producer,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)").run(value.id, value.businessSystemId, value.kind, value.summary, value.status, json(value.inputs), json(value.outputs), value.producer ? json(value.producer) : null, json(value.metadata), timestamp, timestamp);
+      if (value.status === "completed") await this.appendEventWith(transaction, "conversion.completed", { conversionId: value.id, businessSystemId: value.businessSystemId, kind: value.kind, summary: value.summary, inputs: value.inputs, outputs: value.outputs });
+    });
     return value;
   }
 
@@ -533,11 +592,23 @@ export class AsyncBusinessStore {
 
   async completeUnitRun(id: string, status: string, outputs: string[] = [], error?: string): Promise<UnitRun | undefined> {
     const at = this.timestamp();
-    await this.db.query("UPDATE unit_runs SET status=?,outputs=?,error=?,updated_at=? WHERE id=?").run(status, json(outputs), error ?? null, at, id);
-    const row = await this.db.query("SELECT * FROM unit_runs WHERE id=?").get(id) as any;
-    if (!row) return undefined;
-    const value = { id: row.id, runId: row.run_id, unitId: row.unit_id, status: row.status, sessionId: row.session_id ?? undefined, inputs: JSON.parse(row.inputs), outputs: JSON.parse(row.outputs), error: row.error ?? undefined, createdAt: row.created_at, updatedAt: row.updated_at } as UnitRun;
-    return value;
+    return this.db.transaction(async (transaction) => {
+      await transaction.query("UPDATE unit_runs SET status=?,outputs=?,error=?,updated_at=? WHERE id=?").run(status, json(outputs), error ?? null, at, id);
+      const row = await transaction.query("SELECT * FROM unit_runs WHERE id=?").get(id) as any;
+      if (!row) return undefined;
+      const unitRows = await transaction.query<{ status: string }>("SELECT status FROM unit_runs WHERE run_id=?").all(row.run_id);
+      const runStatus = unitRows.some((item) => item.status === "failed" || item.status === "blocked")
+        ? "failed"
+        : unitRows.length > 0 && unitRows.every((item) => item.status === "completed")
+        ? "completed"
+        : "running";
+      await transaction.query("UPDATE business_runs SET status=?,updated_at=? WHERE id=? AND status NOT IN ('cancelled','completed')").run(runStatus, at, row.run_id);
+      const value = { id: row.id, runId: row.run_id, unitId: row.unit_id, status: row.status, sessionId: row.session_id ?? undefined, inputs: JSON.parse(row.inputs), outputs: JSON.parse(row.outputs), error: row.error ?? undefined, createdAt: row.created_at, updatedAt: row.updated_at } as UnitRun;
+      await this.appendEventWith(transaction, runStatus === "completed" ? "run.completed" : runStatus === "failed" ? "run.failed" : "run.unit.completed", {
+        runId: row.run_id, unitRunId: value.id, unitId: value.unitId, status: value.status, outputs: value.outputs, error: value.error,
+      });
+      return value;
+    });
   }
 
   async recordOperatorSignal(input: Record<string, unknown>): Promise<Record<string, unknown>> {

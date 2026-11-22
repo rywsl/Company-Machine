@@ -75,6 +75,27 @@ test("createAsyncApp exposes the web projection and external Foreman control loo
   } finally { await app.shutdown(); rmSync(root, { recursive: true, force: true }); }
 });
 
+test("createAsyncApp replays a BusinessRun by external and idempotency identity", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-run-idempotency-"));
+  let dispatches = 0;
+  const app = createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" }, dispatchers: { operator: async () => { dispatches += 1; } } });
+  try {
+    const systemResponse = await app.fetch(new Request("http://localhost/api/async/business-systems", { method: "POST", body: JSON.stringify({ name: "Idempotent runs" }) }));
+    const system = await systemResponse.json() as { id: string };
+    const makeRun = () => app.fetch(new Request(`http://localhost/api/async/business-systems/${system.id}/runs`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ external_id: "provider-event-1", idempotency_key: "provider-key-1", trigger: "webhook" }) }));
+    const first = await makeRun();
+    const second = await makeRun();
+    const firstBody = await first.json() as { id: string; idempotent_replay?: boolean; externalId?: string };
+    const secondBody = await second.json() as { id: string; idempotent_replay?: boolean; externalId?: string };
+    expect(first.status).toBe(202);
+    expect(second.status).toBe(200);
+    expect(secondBody.id).toBe(firstBody.id);
+    expect(secondBody.idempotent_replay).toBe(true);
+    expect(secondBody.externalId).toBe("provider-event-1");
+    expect(dispatches).toBe(1);
+  } finally { await app.shutdown(); rmSync(root, { recursive: true, force: true }); }
+});
+
 test("createAsyncApp keeps an explicitly selected production provider bundle offline when using local overrides", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-async-production-"));
   const app = createAsyncApp({ root, env: { MAO_STORAGE_MODE: "production", MAO_STATE_PROVIDER: "sqlite", MAO_BLOB_PROVIDER: "local", MAO_SECRET_PROVIDER: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" } });
