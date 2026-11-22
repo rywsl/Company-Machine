@@ -491,6 +491,40 @@ interface RequestOptions {
   pollIntervalMs?: number;
 }
 
+interface AskArguments {
+  summary: string;
+  kind: string;
+  detail?: string;
+  json: boolean;
+}
+
+function askArguments(argv: string[]): AskArguments {
+  const fields = new Map<string, string>();
+  let json = false;
+  for (let index = 0; index < argv.length; index += 1) {
+    const flag = argv[index];
+    if (flag === "--json") { json = true; continue; }
+    if (!["--summary", "--kind", "--detail-file"].includes(flag)) throw new FactoryError("CLI_USAGE", "ask 参数不合法");
+    const value = argv[++index];
+    if (!value?.trim() || value.startsWith("--") || fields.has(flag)) throw new FactoryError("CLI_USAGE", `${flag} 需要参数`);
+    fields.set(flag, value.trim());
+  }
+  const summary = fields.get("--summary");
+  const kind = fields.get("--kind") ?? "question";
+  if (!summary || summary.length > 4000 || !/^[a-z][a-z0-9_.-]{0,63}$/.test(kind)) {
+    throw new FactoryError("CLI_USAGE", "ask 需要有效的 --summary，kind 必须是小写标识符");
+  }
+  const detailPath = fields.get("--detail-file");
+  let detail: string | undefined;
+  if (detailPath) {
+    const path = mapPath(detailPath);
+    const info = entry(path);
+    if (!info?.isFile() || info.isSymbolicLink() || info.size > 64 * 1024) throw new FactoryError("CLI_USAGE", "detail-file 必须是大小合规的普通文件");
+    detail = readFileSync(path, "utf8");
+  }
+  return { summary, kind, detail, json };
+}
+
 function requestTimeout(ctl: string): number {
   const path = join(ctl, "contract.json");
   if (!entry(path)) return 605_000;
@@ -651,6 +685,20 @@ export async function main(argv = Bun.argv.slice(2)): Promise<number> {
       }
       process.stderr.write((response.error?.message ?? "宿主拒绝了请求") + "\n");
       return 1;
+    }
+    if (command === "ask") {
+      const { summary, kind, detail, json } = askArguments(argv.slice(1));
+      const ctl = process.env.MAO_OPERATOR_MAILBOX ?? process.env.FACTORY_CTL;
+      if (!ctl) throw new FactoryError("CTL_UNAVAILABLE", "请设置 MAO_OPERATOR_MAILBOX");
+      const response = await request("operator.signal", {
+        kind, summary, detail, source: "script", requires_action: true,
+      }, { ctl });
+      if (!response.ok) {
+        process.stderr.write((response.error?.message ?? "Foreman 消息未被接受") + "\n");
+        return 1;
+      }
+      process.stdout.write((json ? JSON.stringify(response.result) : "message sent") + "\n");
+      return 0;
     }
     if (command === "inputs") { const value = inputs(); process.stdout.write(`${JSON.stringify(value)}\n`); return 0; }
     if (command === "contract") { process.stdout.write(contract().replace(/\n?$/, "\n")); return 0; }

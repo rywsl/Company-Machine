@@ -14,6 +14,7 @@ import { foremanMailboxTarget } from "./foreman-mailbox";
 import { projectSourceRoot, type ProjectSourceMount } from "./project-source-mounts";
 import { materialInputRoot, materialOutputRoot, type MaterialInputMount } from "./material-files";
 import { randomUuid, SystemClock, type Clock } from "./legacy/foundation";
+import { operatorMailboxEnv, operatorMailboxTarget, platformContractEnv, platformContractTarget } from "./platform-contract";
 
 export const harnessControlPlaneRoot = resolve(import.meta.dir, "../..");
 
@@ -41,6 +42,8 @@ export interface HarnessSessionRequest {
   network?: "none" | "egress" | "bridge";
   egressBaseUrl?: string;
   foremanMailbox?: string;
+  platformContractRoot?: string;
+  operatorMailbox?: string;
   /** A trusted Foreman container gets a writable private root and root UID. */
   trustedForeman?: boolean;
   /** Host directory isolated for a trusted Foreman container's workspace. */
@@ -50,7 +53,7 @@ export interface HarnessSessionRequest {
 }
 
 export interface HarnessEvent {
-  type: "session.started" | "text.delta" | "record" | "secret.request" | "tool.started" | "tool.finished" | "session.finished" | "session.failed";
+  type: "session.started" | "text.delta" | "record" | "secret.request" | "operator.signal" | "tool.started" | "tool.finished" | "session.finished" | "session.failed";
   sessionId?: string;
   text?: string;
   metadata?: Record<string, unknown>;
@@ -78,7 +81,7 @@ export type OfficialProcess = {
   kill(): void | Promise<void>;
 };
 
-type SpawnOptions = Pick<HarnessSessionRequest, "cwd" | "containerImage" | "network" | "egressBaseUrl" | "foremanMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles">
+type SpawnOptions = Pick<HarnessSessionRequest, "cwd" | "containerImage" | "network" | "egressBaseUrl" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles">
   & { env: Record<string, string>; stdout: "pipe"; stdin?: "pipe" };
 type HarnessRelay = Awaited<ReturnType<typeof prepareHarnessEgress>>;
 export type OfficialSpawn = (argv: string[], options: SpawnOptions) => OfficialProcess | Promise<OfficialProcess>;
@@ -185,6 +188,7 @@ export function decodeOfficialLine(line: string): HarnessEvent | null {
     : type === "message_update" && assistantEventType === "text_delta" ? "text.delta"
       : type.includes("start") || type.includes("init") || type === "session" ? "session.started"
       : type === "mao.record" || type === "record" ? "record"
+      : (type === "mao.operator_signal" || type === "operator.signal" || type === "mao.ask" || type === "ask") ? "operator.signal"
       : type.includes("secret") && type.includes("request") ? "secret.request"
       : type.includes("tool") && !type.includes("complete") ? "tool.started"
         : type.includes("complete") || type.includes("finish") || type.endsWith("_end") || type === "agent_settled" || type === "result" ? "session.finished"
@@ -308,14 +312,15 @@ export class OfficialCliTransport implements HarnessTransport {
     const process = await this.spawn(officialCliInvocation(this.definition, request), {
       cwd: request.cwd, env: request.env ?? {}, stdout: "pipe", stdin: "pipe", containerImage: request.containerImage,
       network: request.network, egressBaseUrl: request.egressBaseUrl, foremanMailbox: request.foremanMailbox, projectSources: request.projectSources,
-      materialFiles: request.materialFiles, trustedForeman: request.trustedForeman, foremanWorkspace: request.foremanWorkspace,
+      materialFiles: request.materialFiles, platformContractRoot: request.platformContractRoot, operatorMailbox: request.operatorMailbox,
+      trustedForeman: request.trustedForeman, foremanWorkspace: request.foremanWorkspace,
     });
     return new OfficialCliSession(process, request.resumeId ?? `${this.definition.id}:${this.clock.now().getTime()}`);
   }
 }
 
 export function harnessProcessCommand(
-  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "network" | "foremanMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles">,
+  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "network" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles">,
 ): { command: string[]; env: Record<string, string> } {
   const { command, env } = processCommand(argv, options);
   return { command, env };
@@ -340,7 +345,7 @@ function materialMountPath(path: string) {
 }
 
 function processCommand(
-  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "network" | "foremanMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles">,
+  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "network" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles">,
   relay?: HarnessRelay, containerName?: string,
 ) {
   const hostEnv = ((globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {});
@@ -367,6 +372,23 @@ function processCommand(
     ? resolveKiriClient()
     : undefined;
   const mounts: string[] = [];
+  if (options.platformContractRoot !== undefined) {
+    if (!image || !supportsLocalProjectMounts() || !materialMountPath(options.platformContractRoot)?.isDirectory()) {
+      throw new Error("Platform contract mounts require a canonical local Linux container directory");
+    }
+    mounts.push("--mount", "type=bind,source=" + options.platformContractRoot + ",target=" + platformContractTarget + ",readonly");
+    env[platformContractEnv] = platformContractTarget;
+  }
+  if (options.operatorMailbox !== undefined) {
+    const root = options.operatorMailbox;
+    if (!image || process.platform !== "linux" || !isAbsolute(root) || /[,\u0000]/.test(root)
+      || !materialMountPath(root)?.isDirectory()) throw new Error("Operator mailbox requires a canonical local Linux directory");
+    mounts.push(
+      "--mount", "type=bind,source=" + join(root, "requests") + ",target=" + operatorMailboxTarget + "/requests",
+      "--mount", "type=bind,source=" + join(root, "responses") + ",target=" + operatorMailboxTarget + "/responses,readonly",
+    );
+    env[operatorMailboxEnv] = operatorMailboxTarget;
+  }
   if (options.materialFiles) {
     if (!image || !supportsLocalProjectMounts()) throw new Error("Material file mounts require a local Linux container runtime");
     if (options.foremanMailbox !== undefined) throw new Error("Material file mounts cannot be combined with a Foreman mailbox");

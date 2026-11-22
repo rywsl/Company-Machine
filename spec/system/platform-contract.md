@@ -1,0 +1,57 @@
+# MAO 平台角色契约
+
+平台向官方 Harness 注入一份独立于业务项目的角色契约。容器运行时把契约目录只读挂载到 `/factory/ctl/platform`，并设置 `MAO_PLATFORM_CONTRACT_ROOT`。业务项目自己的 `AGENTS.md`、README 和开发文档仍属于项目输入，不会被平台文件覆盖。
+
+## 角色文件
+
+契约根目录包含 `AGENTS.md` 和按主题拆分的 `contract/` 文件。`AGENTS.md` 固定声明当前角色和平台边界，`contract/` 文件按需读取，避免把全部控制面细节拼接进每次提示词。
+
+Operator 和脚本使用同一个消息端口。遇到能力边界、缺少资源、权限需求、失败或完成结果时，向 Foreman 发出人类可读消息，并引用文件、物料或运行记录。消息不得携带密钥值。Foreman 收到持久化消息后自行决定重试、等待资源、修改配置、热补丁或重启。
+
+Foreman 是业务系统的最高权力。风险操作记录原因、目标和影响范围，记录本身不形成额外的人机审批门槛。Foreman 只维护最简业务 DAG。一个开源项目及其工具组合保持为一个 Machine，工具安装、切换、重试和时序由 Machine 内部 Operator 负责。
+
+产物反馈引用稳定的 artifact 或 material。Foreman 可以重试原运行、创建改进运行，或修改 Machine、Operator 的内部 revision。业务节点的可见身份保持稳定，revision 记录目标、原因、范围和生效时间。
+
+平台只负责在 Harness 之间分发信息，不实现自有 Harness 或模型服务。生产数据和文件通过平台引用、摘要和受控挂载传递。
+
+## 反馈与运行时控制
+
+用户可以在产物详情中提交改进意见，平台把稳定的 `artifact://` 或 `material://` 引用、可选 Run 引用和反馈文本写入 ImprovementRequest，并创建一轮 Foreman 对话。Foreman 通过 ImprovementRequest 的规划入口选择重试原 Run、创建 improvement Run 或创建 Machine、Operator revision。API 入口为 `POST /api/v1/business-systems/{id}/improvements`，规划入口为对应请求的 `PATCH`。
+
+Revision 保持 Machine 或 Operator 的业务节点身份不变。运行时控制记录目标、原因、范围和状态，restart 应用时终止目标 UnitRun 或 Machine attempt，平台重新派发失败运行。风险操作进入事件审计，不创建额外的人机审批队列。
+
+## 1. 目的与范围
+
+本文规定平台注入官方 Harness 和脚本 Operator 的独立角色契约、按需主题文件、统一消息口以及反馈和运行时修订边界。
+
+## 2. 依赖
+
+依赖 Bun 文件系统、CtlServer 文件邮箱、官方 Harness、Podman/Kiri 容器运行时和业务 SQLite 状态库。
+
+## 3. 接口
+
+平台生成角色 AGENTS.md 与 contract/*.md，通过只读挂载提供 MAO_PLATFORM_CONTRACT_ROOT，并为 Operator 提供 MAO_OPERATOR_MAILBOX。
+
+## 4. 数据格式
+
+平台契约文件是人类可读 Markdown。产物、物料、反馈和消息使用稳定引用、摘要、血缘和文件摘要。
+
+## 5. 行为
+
+每个容器轮次生成独立契约。业务项目的 AGENTS.md 和文档继续作为项目输入，平台契约不会覆盖它们。
+
+## 6. 错误
+
+不支持的挂载、非固定镜像、错误邮箱参数和越界路径必须拒绝，并返回可诊断错误。
+
+## 7. 验收测试
+
+平台契约行为由 Harness、Foreman、业务运行、legacy mailbox 和 Operator signal 测试覆盖。
+
+## 8. 错误示范与正确示范
+
+错误做法是把平台规则全部拼进业务提示词或拆解 Machine 内部工具。正确做法是使用根角色文件声明边界，按需读取主题文件，并保持 Machine 的业务级身份。
+
+## 9. 风险与注意事项
+
+可信 Foreman 可在受控 root 容器中安装依赖和执行脚本。平台不挂载宿主引擎套接字、不开放宿主网络，并记录风险动作。

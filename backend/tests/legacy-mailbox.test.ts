@@ -168,6 +168,41 @@ describe("Bun factoryctl mailbox", () => {
     }
   });
 
+  test("sends a script capability message through factoryctl ask", async () => {
+    const paths = fixture();
+    const previousCtl = process.env.FACTORY_CTL;
+    const previousMailbox = process.env.MAO_OPERATOR_MAILBOX;
+    const stdout = process.stdout.write;
+    const stderr = process.stderr.write;
+    const outputs: string[] = [];
+    let received: CtlRequest | undefined;
+    const server = new CtlServer(paths.ctl, {
+      handle(body) {
+        received = body;
+        return { id: body.id, ok: true, result: { accepted: true }, error: null };
+      },
+    });
+    try {
+      process.env.FACTORY_CTL = paths.ctl;
+      process.env.MAO_OPERATOR_MAILBOX = paths.ctl;
+      process.stdout.write = (text) => { outputs.push(text); return true; };
+      process.stderr.write = () => true;
+      await Bun.write(join(paths.root, "detail.txt"), "需要安装 ffmpeg");
+      server.start(5);
+      expect(await main(["ask", "--summary", "脚本缺少工具", "--kind", "resource_request", "--detail-file", join(paths.root, "detail.txt"), "--json"])).toBe(0);
+      expect(JSON.parse(outputs[0])).toEqual({ accepted: true });
+      expect(received?.op).toBe("operator.signal");
+      expect(received?.args).toMatchObject({ kind: "resource_request", summary: "脚本缺少工具", detail: "需要安装 ffmpeg", source: "script", requires_action: true });
+    } finally {
+      process.stdout.write = stdout;
+      process.stderr.write = stderr;
+      if (previousCtl === undefined) delete process.env.FACTORY_CTL; else process.env.FACTORY_CTL = previousCtl;
+      if (previousMailbox === undefined) delete process.env.MAO_OPERATOR_MAILBOX; else process.env.MAO_OPERATOR_MAILBOX = previousMailbox;
+      await server.stop();
+      paths.close();
+    }
+  });
+
   test("parses approval flags and reads an unknown budget through the CLI", async () => {
     const paths = fixture();
     const previous = process.env.FACTORY_CTL;

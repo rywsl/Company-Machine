@@ -178,6 +178,31 @@ export interface ForemanEnvelope {
   businessReason?: string;
 }
 
+export type OperatorSignalKind = "permission_request" | "secret_request" | "resource_request" | "blocked" | "failed" | "artifact_produced" | "completed" | "question";
+export type OperatorSignalSeverity = "info" | "warning" | "blocking" | "error";
+export type OperatorSignalStatus = "queued" | "acknowledged" | "resolved" | "denied" | "expired" | "cancelled";
+
+export interface OperatorSignal {
+  id: string;
+  runId: string;
+  unitRunId: string;
+  unitId: string;
+  businessSystemId: string;
+  projectId?: string;
+  kind: OperatorSignalKind;
+  severity: OperatorSignalSeverity;
+  summary: string;
+  detail?: string;
+  requiredResource?: string;
+  requestedAction?: string;
+  refs: string[];
+  source: "harness" | "script" | "platform";
+  requiresAction: boolean;
+  dedupeKey: string;
+  status: OperatorSignalStatus;
+  createdAt: string;
+}
+
 export type ForemanTurnState = Pick<ForemanEnvelope, "id" | "messageId" | "status" | "createdAt" | "queuedAt" | "claimedAt" | "startedAt" | "lastEventAt" | "completedAt" | "elapsedMs" | "businessStatus" | "businessReason"> & { cancellable: boolean; error?: string };
 
 export interface HarnessProfile {

@@ -13,7 +13,7 @@ export type AcpInput = {
   end?(): Promise<void> | void;
 };
 
-export type AcpSpawn = (argv: string[], options: Pick<HarnessSessionRequest, "cwd" | "containerImage" | "network" | "egressBaseUrl" | "foremanMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles">
+export type AcpSpawn = (argv: string[], options: Pick<HarnessSessionRequest, "cwd" | "containerImage" | "network" | "egressBaseUrl" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles">
   & { env: Record<string, string>; stdout: "pipe"; stdin: "pipe" }) => AcpProcess | Promise<AcpProcess>;
 
 const PROMPT_ID = 3;
@@ -72,6 +72,7 @@ function decodeAcpEvent(message: Record<string, unknown>): HarnessEvent | null {
     }
   } else if (method === "mao.record" || method === "record") eventType = "record";
   else if (method === "secret.request" || method === "mao.secret_request" || method === "mao.secret.request") eventType = "secret.request";
+  else if (method === "operator.signal" || method === "mao.operator_signal" || method === "mao.ask" || method === "ask") eventType = "operator.signal";
   else if (method === "session/started" || method === "session.started" || method === "session/created") eventType = "session.started";
   else if (method === "session/complete" || method === "session/finished" || method === "session.finished") eventType = "session.finished";
   else if (method === "session/failed" || method === "session.failed" || method === "session/error") eventType = "session.failed";
@@ -288,7 +289,8 @@ export class AcpTransport implements HarnessTransport {
     const process = await this.spawn([this.definition.executable, ...args], {
       cwd: request.cwd, env: request.env ?? {}, stdout: "pipe", stdin: "pipe", containerImage: request.containerImage, network: request.network,
       egressBaseUrl: request.egressBaseUrl, foremanMailbox: request.foremanMailbox, projectSources: request.projectSources,
-      materialFiles: request.materialFiles, trustedForeman: request.trustedForeman, foremanWorkspace: request.foremanWorkspace,
+      materialFiles: request.materialFiles, platformContractRoot: request.platformContractRoot, operatorMailbox: request.operatorMailbox,
+      trustedForeman: request.trustedForeman, foremanWorkspace: request.foremanWorkspace,
     });
     const session = new AcpSession(process);
     let timeout: ReturnType<typeof setTimeout> | undefined;

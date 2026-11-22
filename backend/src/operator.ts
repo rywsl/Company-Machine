@@ -1,6 +1,7 @@
 import type { EventBus } from "./event-bus";
 import type { ArtifactFileGrant, SqliteStore } from "./db";
-import type { Artifact, BusinessUnit, UnitRun } from "./models";
+import type { Artifact, BusinessUnit, OperatorSignalKind, OperatorSignalSeverity, UnitRun } from "./models";
+import type { OperatorSignalInput } from "./db";
 import { materialOutputRoot, type CollectedMaterialFile, type createMaterialFileStage, type StagedMaterialFile } from "./material-files";
 import { projectSourceFacts } from "./project-sources";
 import type { PrepareProjectSources, PreparedProjectSources } from "./project-source-mounts";
@@ -10,6 +11,8 @@ import { HarnessTurn } from "./harness-turn";
 import { resolveOperatorBinding } from "./operator-binding";
 import { createUnitRunOwner, unitRunOwnerExited, unitRunProcessScope } from "./unit-run-owner";
 import { SourceToolUnavailableError } from "./source-fetcher";
+import { join } from "node:path";
+import { openOperatorMailbox, writePlatformContract, type OperatorMailbox } from "./platform-contract";
 
 export interface OperatorCoordinatorOptions {
   store: SqliteStore;
@@ -22,6 +25,11 @@ export interface OperatorCoordinatorOptions {
   readSecret?: (ref: string) => Promise<string | undefined>;
   prepareSources?: PrepareProjectSources;
   materialStage?: () => ReturnType<typeof createMaterialFileStage> | undefined;
+  onForemanSignal?: (signal: OperatorSignalInput) => void;
+  /** Read-only platform role contract directory for container Operators. */
+  platformContractRoot?: string;
+  /** Optional request/response mailbox for script-compatible Foreman messages. */
+  operatorMailbox?: string;
 }
 
 type ArtifactDraft = Omit<Artifact, "id" | "createdAt">;
@@ -52,6 +60,51 @@ export class OperatorCoordinator {
 
   constructor(private readonly options: OperatorCoordinatorOptions) {
     this.cwd = options.cwd ?? harnessControlPlaneRoot;
+  }
+
+  private signal(unit: BusinessUnit, unitRun: UnitRun, kind: OperatorSignalKind, severity: OperatorSignalSeverity, summary: string, options: Partial<Pick<OperatorSignalInput, "detail" | "requiredResource" | "requestedAction" | "refs" | "requiresAction" | "source">> = {}): void {
+    try {
+      this.options.onForemanSignal?.({
+        runId: unitRun.runId, unitRunId: unitRun.id, unitId: unit.id, businessSystemId: unit.businessSystemId,
+        projectId: unit.projectId, kind, severity, summary, detail: options.detail, requiredResource: options.requiredResource,
+        requestedAction: options.requestedAction, refs: options.refs ?? [], source: options.source ?? "platform",
+        requiresAction: options.requiresAction ?? (severity === "blocking" || severity === "error"),
+        dedupeKey: `${unitRun.id}:${kind}:${options.requiredResource ?? options.refs?.join(",") ?? summary}`,
+      });
+    } catch (error) {
+      this.options.events.publish("operator.signal.failed", {
+        runId: unitRun.runId, unitRunId: unitRun.id, reason: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  private signalFromEvent(unit: BusinessUnit, unitRun: UnitRun, event: HarnessEvent): void {
+    const metadata = event.metadata ?? {};
+    const kind = metadata.kind;
+    const severity = metadata.severity;
+    const summary = metadata.summary ?? metadata.message ?? event.text;
+    if (!this.isSignalKind(kind) || !this.isSignalSeverity(severity) || typeof summary !== "string" || !summary.trim()) return;
+    const refs = Array.isArray(metadata.refs) ? metadata.refs.filter((item): item is string => typeof item === "string") : [];
+    this.signal(unit, unitRun, kind, severity, summary.trim(), {
+      detail: typeof metadata.detail === "string" ? metadata.detail : undefined,
+      requiredResource: typeof metadata.required_resource === "string" ? metadata.required_resource
+        : typeof metadata.requiredResource === "string" ? metadata.requiredResource : undefined,
+      requestedAction: typeof metadata.requested_action === "string" ? metadata.requested_action
+        : typeof metadata.requestedAction === "string" ? metadata.requestedAction : undefined,
+      refs,
+      requiresAction: typeof metadata.requires_action === "boolean" ? metadata.requires_action
+        : typeof metadata.requiresAction === "boolean" ? metadata.requiresAction : undefined,
+      source: metadata.source === "script" || metadata.source === "platform" ? metadata.source : "harness",
+    });
+  }
+
+  private isSignalKind(value: unknown): value is OperatorSignalKind {
+    return value === "permission_request" || value === "secret_request" || value === "resource_request"
+      || value === "blocked" || value === "failed" || value === "artifact_produced" || value === "completed" || value === "question";
+  }
+
+  private isSignalSeverity(value: unknown): value is OperatorSignalSeverity {
+    return value === "info" || value === "warning" || value === "blocking" || value === "error";
   }
 
   dispatch(runId: string, unitRunId?: string): Promise<void> {
@@ -107,6 +160,22 @@ export class OperatorCoordinator {
     await Promise.allSettled(unitRuns.map((unitRun) => this.active.get(unitRun.id)).filter((work): work is Promise<void> => Boolean(work)));
   }
 
+  /** Stops a single business Operator unit so the caller can re-dispatch its run. */
+  async restartUnit(unitId: string): Promise<void> {
+    const unit = this.options.store.getBusinessUnit(unitId);
+    if (!unit) return;
+    const owners = unitRunProcessScope ? this.options.store.runningUnitRunOwners(unitRunProcessScope) : [];
+    for (const run of this.options.store.listBusinessRuns(unit.businessSystemId)) {
+      for (const unitRun of this.options.store.listUnitRuns(run.id).filter((item) => item.unitId === unitId)) {
+        const owner = owners.find((item) => item.unitRunId === unitRun.id);
+        if (owner) this.options.store.interruptUnitRun(unitRun.id, owner.token);
+        await this.turns.get(unitRun.id)?.close();
+        await this.active.get(unitRun.id);
+        if (!this.closed && unitRun.status === "running") this.options.onProgress?.(run.id, unitRun.id);
+      }
+    }
+  }
+
   async close(): Promise<void> {
     this.stop();
     await Promise.allSettled([...this.turns.values()].map((turn) => turn.close()));
@@ -121,12 +190,14 @@ export class OperatorCoordinator {
     const unit = this.options.store.getBusinessUnit(unitRun.unitId);
     if (!unit || unit.kind !== "operator" || !unit.projectId) {
       this.options.store.completeUnitRun(unitRun.id, "blocked", [], "operator-project-unavailable");
+      if (unit) this.signal(unit, unitRun, "blocked", "blocking", "Operator 缺少可用项目", { detail: "operator-project-unavailable", requiresAction: true });
       return;
     }
     const binding = resolveOperatorBinding(unit, this.options.store.listHarnessProfiles());
     if ("reason" in binding) {
       this.options.store.completeUnitRun(unitRun.id, "blocked", [], binding.reason);
       this.options.events.publish("operator.run.blocked", { runId, unitRunId, reason: binding.reason });
+      this.signal(unit, unitRun, "blocked", "blocking", "Operator Harness 无法绑定", { detail: binding.reason, requiresAction: true });
       return;
     }
     const { definition, profile, model, explicitModel } = binding;
@@ -141,12 +212,14 @@ export class OperatorCoordinator {
     } catch (error) {
       this.options.store.completeUnitRun(unitRun.id, "blocked", [], error instanceof Error ? error.message : "official-acp-unavailable");
       this.options.events.publish("operator.run.blocked", { runId, unitRunId, reason: error instanceof Error ? error.message : "official-acp-unavailable" });
+      this.signal(unit, unitRun, "blocked", "blocking", "Operator Harness 传输不可用", { detail: error instanceof Error ? error.message : "official-acp-unavailable", requiresAction: true });
       return;
     }
     if (explicitModel && definition.transportPreference === "acp" && !useAcp) {
       const reason = "operator-harness-requires-acp-for-model";
       this.options.store.completeUnitRun(unitRun.id, "blocked", [], reason);
       this.options.events.publish("operator.run.blocked", { runId, unitRunId, reason });
+      this.signal(unit, unitRun, "permission_request", "blocking", "Operator 需要支持当前模型的 Harness 传输", { detail: reason, requestedAction: "配置官方 ACP Harness", requiresAction: true });
       return;
     }
     const owner = createUnitRunOwner();
@@ -161,6 +234,8 @@ export class OperatorCoordinator {
     let recordedSessionId = sessionId;
     let sourceMounts: PreparedProjectSources | undefined;
     let materialStage: ReturnType<typeof createMaterialFileStage> | undefined;
+    let operatorMailbox: OperatorMailbox | undefined;
+    let platformContractRoot: string | undefined;
     const pendingFiles: PendingFiles[] = [];
     let finishing = false;
     let claimed: UnitRun | undefined;
@@ -186,6 +261,32 @@ export class OperatorCoordinator {
         }));
       }
       const sources = sourceMounts?.facts ?? (ownProject ? projectSourceFacts(ownProject, !profile.image) : []);
+      if (profile.image && !this.options.operatorMailbox) {
+        operatorMailbox = openOperatorMailbox(async (args) => {
+          const visible = redactCredentialValues(args, Object.values(credentials)) as Record<string, unknown>;
+          const summary = typeof visible.summary === "string" ? visible.summary.trim() : "";
+          if (!summary) return;
+          const requestedKind = typeof visible.kind === "string" ? visible.kind : "question";
+          const kind: OperatorSignalKind = requestedKind === "permission_request" || requestedKind === "secret_request"
+            || requestedKind === "resource_request" || requestedKind === "blocked" || requestedKind === "failed"
+            || requestedKind === "artifact_produced" || requestedKind === "completed" || requestedKind === "question"
+            ? requestedKind : "question";
+          const requestedSeverity = visible.severity;
+          const severity: OperatorSignalSeverity = requestedSeverity === "info" || requestedSeverity === "warning"
+            || requestedSeverity === "blocking" || requestedSeverity === "error"
+            ? requestedSeverity : visible.requires_action === false ? "info" : "blocking";
+          this.signal(unit, unitRun, kind, severity, summary, {
+            detail: typeof visible.detail === "string" ? visible.detail : undefined,
+            requestedAction: typeof visible.requested_action === "string" ? visible.requested_action : undefined,
+            requiredResource: typeof visible.required_resource === "string" ? visible.required_resource : undefined,
+            requiresAction: visible.requires_action !== false,
+            source: "script",
+          });
+        });
+      }
+      if (profile.image && !this.options.platformContractRoot && operatorMailbox) {
+        platformContractRoot = writePlatformContract(join(operatorMailbox.root, "platform"), "operator");
+      }
       const materials = this.options.store.resolveBusinessMaterialRefs(unit.businessSystemId, unitRun.inputs);
       materialStage = ownProject && profile.image ? this.options.materialStage?.() : undefined;
       const artifactIds = materials.flatMap(({ record }) => record ? [record.id] : []);
@@ -208,6 +309,8 @@ export class OperatorCoordinator {
         network: profile.network === "egress" ? "egress" : "none",
         egressBaseUrl: profile.baseUrl,
         projectSources: sourceMounts?.mounts,
+        platformContractRoot: this.options.platformContractRoot ?? platformContractRoot,
+        operatorMailbox: this.options.operatorMailbox ?? operatorMailbox?.root,
         materialFiles: materialStage ? { outputDirectory: materialStage.outputDirectory, inputs: materialInputs?.mounts ?? [] } : undefined,
       });
       if (this.closed || this.cancelledRuns.has(runId)) return;
@@ -248,6 +351,11 @@ export class OperatorCoordinator {
               const artifact = this.options.store.addArtifact(draft);
               outputIds.add(artifact.ref);
               this.options.events.publish("artifact.created", artifact);
+              this.signal(unit, unitRun, "artifact_produced", "info", `Operator 生成了 ${artifact.kind}`, {
+                refs: [artifact.ref],
+                detail: artifact.summary ?? artifact.title,
+                requiresAction: false,
+              });
               if (artifact.inputs?.length || artifact.lineage?.length) {
                 const conversion = this.options.store.createBusinessConversion({
                   businessSystemId: unit.businessSystemId,
@@ -272,12 +380,19 @@ export class OperatorCoordinator {
             this.options.store.linkUnitSecret(unitRun.id, request.id);
             if (!requested.has(request.id) && request.status !== "available") {
               this.options.events.publish("secret.requested", { id: request.id, projectId: request.projectId, name: request.name, purpose: request.metadata.purpose, scope: request.metadata.scope });
+              this.signal(unit, unitRun, "secret_request", "blocking", `Operator 需要项目密钥 ${name}`, {
+                detail: typeof metadata.purpose === "string" ? metadata.purpose : undefined,
+                requiredResource: name,
+                requestedAction: "配置项目密钥",
+                requiresAction: true,
+              });
             }
             requested.add(request.id);
           } else {
             failed = true;
           }
         }
+        if (event.type === "operator.signal") this.signalFromEvent(unit, unitRun, event);
         const payload = { runId, unitRunId, unitId: unit.id, sessionId: event.sessionId ?? session.id, harness: definition.id, text: event.text, metadata: event.metadata };
         this.options.events.publish(`operator.session.${event.type}`, payload);
         if (event.type === "session.failed") failed = true;
@@ -286,7 +401,14 @@ export class OperatorCoordinator {
       if (this.closed || this.cancelledRuns.has(runId)) return;
       if (requested.size) {
         const waiting = this.options.store.completeUnitRun(unitRun.id, "waiting_resources", [...outputIds], undefined, owner.token);
-        if (waiting) this.options.events.publish("operator.run.waiting_resources", waiting);
+        if (waiting) {
+          this.options.events.publish("operator.run.waiting_resources", waiting);
+          this.signal(unit, unitRun, "resource_request", "blocking", "Operator 等待项目资源", {
+            detail: "一个或多个项目密钥尚未配置",
+            requestedAction: "配置项目密钥后恢复运行",
+            requiresAction: true,
+          });
+        }
         this.options.store.resumeResourceRuns(requested.values().next().value!);
         return;
       }
@@ -332,7 +454,16 @@ export class OperatorCoordinator {
       } else {
         completed = this.options.store.completeUnitRun(unitRun.id, failed ? "failed" : "completed", [...outputIds], failed ? (recordsProduced ? "official-harness-failed" : "official-harness-produced-no-record") : undefined, owner.token);
       }
-      if (completed) this.options.events.publish("operator.run.completed", completed);
+      if (completed) {
+        this.options.events.publish("operator.run.completed", completed);
+        this.signal(unit, unitRun, completed.status === "completed" ? "completed" : "failed",
+          completed.status === "completed" ? "info" : "error",
+          completed.status === "completed" ? "Operator 已完成本轮工作" : "Operator 本轮工作失败", {
+            detail: completed.error,
+            refs: completed.outputs,
+            requiresAction: completed.status !== "completed",
+          });
+      }
       if (completed?.status === "completed") return completed.id;
     } catch (error) {
       if (this.closed) return;
@@ -355,19 +486,32 @@ export class OperatorCoordinator {
             status: request.status,
           });
           this.options.events.publish("operator.run.waiting_resources", waiting);
+          this.signal(unit, unitRun, "resource_request", "blocking", `Operator 需要工具 ${error.tool} 才能继续`, {
+            detail: error.message,
+            requiredResource: error.tool,
+            requestedAction: "准备项目来源工具并恢复运行",
+            requiresAction: true,
+          });
         }
         return;
       }
       const message = redactCredentialValues(error instanceof Error ? error.message : "official-harness-failed", Object.values(credentials)) as string;
       const completed = this.options.store.completeUnitRun(unitRun.id, "failed", [...outputIds], message, owner.token);
-      if (completed) this.options.events.publish("operator.run.failed", completed);
+      if (completed) {
+        this.options.events.publish("operator.run.failed", completed);
+        this.signal(unit, unitRun, "failed", "error", "Operator 执行失败", { detail: message, requiresAction: true });
+      }
     } finally {
       finishing = true;
       try { await turn.close(); }
       finally {
         this.turns.delete(unitRun.id);
-        try { sourceMounts?.close(); }
-        finally { materialStage?.close(); }
+        try { await operatorMailbox?.stop(); }
+        finally {
+          operatorMailbox?.remove();
+          try { sourceMounts?.close(); }
+          finally { materialStage?.close(); }
+        }
       }
     }
   }
@@ -384,6 +528,18 @@ export class OperatorCoordinator {
         })),
       };
     });
+    let revision: { id: string; patch_summary: string; capabilities: string; configuration: string } | undefined;
+    try {
+      revision = this.options.store.db.query<{ id: string; patch_summary: string; capabilities: string; configuration: string }>(
+        "SELECT id,patch_summary,capabilities,configuration FROM runtime_revisions WHERE business_system_id=? AND target_kind='operator' AND target_id=? AND status='active' ORDER BY created_at DESC,id DESC LIMIT 1",
+      ).get(unit.businessSystemId, unit.id) ?? undefined;
+    } catch { /* Older standalone Operator stores do not have runtime revision tables. */ }
+    const runtimeRevision = revision ? {
+      id: revision.id,
+      summary: revision.patch_summary,
+      capabilities: JSON.parse(revision.capabilities || "{}"),
+      configuration: JSON.parse(revision.configuration || "{}"),
+    } : undefined;
     return [
       `执行业务运行 ${runId}。Operator ${unit.name} 负责项目 ${unit.projectId}。`,
       (() => {
@@ -391,7 +547,7 @@ export class OperatorCoordinator {
         return kernel && typeof kernel === "object" ? `本次运行已固定 MAO 内核快照：${JSON.stringify(kernel)}` : "本次运行未声明 legacy MAO Registry 绑定。";
       })(),
       "以下 JSON 描述项目来源和输入物料。使用其中的信息完成本次任务。",
-      JSON.stringify({ projectSources: sources, materials: inputs }),
+      JSON.stringify({ projectSources: sources, materials: inputs, runtimeRevision }),
       "完成后输出可交付物并说明结果。",
     ].join("\n");
   }

@@ -2,6 +2,8 @@ export * from "./models";
 export * from "./db";
 export * from "./async-db";
 export * from "./async-server";
+export * from "./runtime-revisions";
+export * from "./platform-contract";
 export * from "./event-bus";
 export * from "./server";
 export * from "./harness";
