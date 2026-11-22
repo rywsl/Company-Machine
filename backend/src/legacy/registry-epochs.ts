@@ -62,7 +62,10 @@ export class EpochStore {
     if (!context.db.query("SELECT 1 FROM legacy_sequences WHERE name = 'events'").get()) {
       context.db.query("INSERT INTO legacy_sequences(name,value) SELECT 'events',COALESCE(MAX(seq),0) FROM events").run();
     }
-    context.db.query("UPDATE legacy_sequences SET value=MAX(value,(SELECT COALESCE(MAX(seq),0) FROM events)) WHERE name='events'").run();
+    const eventMax = Number(context.db.query<{ value: number }>("SELECT COALESCE(MAX(seq),0) AS value FROM events").get()?.value ?? 0);
+    if (Number(context.db.query<{ value: number }>("SELECT value FROM legacy_sequences WHERE name='events'").get()?.value ?? 0) < eventMax) {
+      context.db.query("UPDATE legacy_sequences SET value=? WHERE name='events'").run(eventMax);
+    }
   }
 
   static async open(context: Context, options: EpochOptions = {}): Promise<EpochStore> {

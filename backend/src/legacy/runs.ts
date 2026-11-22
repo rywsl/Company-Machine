@@ -173,7 +173,10 @@ export class RunStore {
       if (!db.query("SELECT 1 FROM legacy_sequences WHERE name = 'events'").get()) {
         db.query("INSERT INTO legacy_sequences(name,value) SELECT 'events',COALESCE(MAX(seq),0) FROM events").run();
       }
-      db.query("UPDATE legacy_sequences SET value=MAX(value,(SELECT COALESCE(MAX(seq),0) FROM events)) WHERE name='events'").run();
+      const eventMax = Number(db.query<{ value: number }>("SELECT COALESCE(MAX(seq),0) AS value FROM events").get()?.value ?? 0);
+      if (Number(db.query<{ value: number }>("SELECT value FROM legacy_sequences WHERE name='events'").get()?.value ?? 0) < eventMax) {
+        db.query("UPDATE legacy_sequences SET value=? WHERE name='events'").run(eventMax);
+      }
       ensureColumn(db, "runs", "sink_mode", "TEXT NOT NULL DEFAULT 'execute'");
       ensureColumn(db, "events", "run_id", "TEXT");
       db.exec("CREATE INDEX IF NOT EXISTS events_run ON events(run_id, seq)");
@@ -250,7 +253,7 @@ export class RunStore {
     const original = this.plan(run.id);
     if (!original.nodes.some((node) => node.role === "planner")) return original;
     const attachments = this.db.query<{ node_id: string; plan: string; digest: string }>(`
-      SELECT node_id, plan, digest FROM run_plan_attachments WHERE run_id = ? ORDER BY rowid
+      SELECT node_id, plan, digest FROM run_plan_attachments WHERE run_id = ? ORDER BY node_id
     `).all(run.id);
     if (!attachments.length) return original;
     const appended = attachments.flatMap((row) => {
@@ -321,7 +324,7 @@ export class RunStore {
   jobHistory(runId: string, nodeId: string): string[] {
     this.node(runId, nodeId);
     return this.db.query<{ job_id: string }>(
-      "SELECT job_id FROM run_node_jobs WHERE run_id = ? AND node_id = ? ORDER BY rowid",
+      "SELECT job_id FROM run_node_jobs WHERE run_id = ? AND node_id = ? ORDER BY job_id",
     ).all(runId, nodeId).map((row) => row.job_id);
   }
 
@@ -363,8 +366,9 @@ export class RunStore {
         this.db.query("UPDATE run_nodes SET reserved_usd = ?, updated_at = ? WHERE run_id = ? AND node_id = ?").run(remaining, now, runId, owner.nodeId);
         this.budgetEvent(run, owner.nodeId, remaining, 0, now);
       }
-      this.db.query("UPDATE runs SET reserved_usd = MAX(0, reserved_usd + ?), updated_at = ? WHERE id = ?")
-        .run(owner ? Math.min(0, additional) : additional, now, runId);
+      const reserved = Math.max(0, run.reservedUsd + (owner ? Math.min(0, additional) : additional));
+      this.db.query("UPDATE runs SET reserved_usd = ?, updated_at = ? WHERE id = ?")
+        .run(reserved, now, runId);
       this.nodeEvent(node, "SUBMITTED", jobId, now);
       this.budgetEvent(run, nodeId, need, 0, now);
       return this.node(runId, nodeId);
@@ -399,7 +403,7 @@ export class RunStore {
       if (unused <= Number.EPSILON * controller.reservedUsd * 8) return;
       const now = this.now();
       this.db.query("UPDATE run_nodes SET reserved_usd = ?, updated_at = ? WHERE run_id = ? AND node_id = ?").run(budget, now, runId, controllerId);
-      this.db.query("UPDATE runs SET reserved_usd = MAX(0, reserved_usd - ?), updated_at = ? WHERE id = ?").run(unused, now, runId);
+      this.db.query("UPDATE runs SET reserved_usd = ?, updated_at = ? WHERE id = ?").run(Math.max(0, run.reservedUsd - unused), now, runId);
       this.budgetEvent(run, controllerId, budget, 0, now);
     }).immediate();
   }
@@ -432,8 +436,8 @@ export class RunStore {
       const ok = child.state === "SUCCEEDED";
       const error = ok ? null : { code: "SUBLINE_FAILED", message: "子产线没有成功", detail: { step: nodeId, child: child.id, child_state: child.state } };
       this.setNode(node, ok ? "DONE" : "FAILED", ok ? child.outputs : {}, error, now);
-      this.db.query("UPDATE runs SET reserved_usd = MAX(0, reserved_usd - ?), spent_usd = spent_usd + ?, updated_at = ? WHERE id = ?")
-        .run(node.reservedUsd, child.spentUsd, now, runId);
+      this.db.query("UPDATE runs SET reserved_usd = ?, spent_usd = spent_usd + ?, updated_at = ? WHERE id = ?")
+        .run(Math.max(0, run.reservedUsd - node.reservedUsd), child.spentUsd, now, runId);
       this.budgetEvent(run, nodeId, 0, child.spentUsd, now);
       return this.node(runId, nodeId);
     }).immediate();
@@ -458,8 +462,8 @@ export class RunStore {
       if (!this.db.query("SELECT 1 FROM run_node_jobs WHERE run_id=? AND node_id=? AND job_id=?").get(runId, nodeId, job.id)) {
         this.db.query("INSERT INTO run_node_jobs (run_id, node_id, job_id, created_at) VALUES (?, ?, ?, ?)").run(runId, nodeId, job.id, now);
       }
-      this.db.query("UPDATE runs SET reserved_usd = MAX(0, reserved_usd - ?), updated_at = ? WHERE id = ?")
-        .run(node.reservedUsd, now, runId);
+      this.db.query("UPDATE runs SET reserved_usd = ?, updated_at = ? WHERE id = ?")
+        .run(Math.max(0, run.reservedUsd - node.reservedUsd), now, runId);
       this.nodeEvent(node, "DONE", job.id, now, true);
       if (node.reservedUsd) this.budgetEvent(run, nodeId, 0, 0, now);
       return this.node(runId, nodeId);
@@ -559,7 +563,7 @@ export class RunStore {
       const now = this.now();
       this.setNode(node, state, outputs, error, now);
       if (params) this.db.query("UPDATE run_nodes SET params = ? WHERE run_id = ? AND node_id = ?").run(canonicalJson(params), runId, nodeId);
-      this.db.query("UPDATE runs SET reserved_usd = MAX(0, reserved_usd - ?), updated_at = ? WHERE id = ?").run(node.reservedUsd, now, runId);
+      this.db.query("UPDATE runs SET reserved_usd = ?, updated_at = ? WHERE id = ?").run(Math.max(0, run.reservedUsd - node.reservedUsd), now, runId);
       if (node.reservedUsd) this.budgetEvent(run, nodeId, 0, 0, now);
       return this.node(runId, nodeId);
     }).immediate();

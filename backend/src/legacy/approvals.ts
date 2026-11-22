@@ -6,7 +6,7 @@ import type { Context } from "./context";
 import { FactoryError } from "./errors";
 import { proposalPayload, type ProposalPayload } from "./factoryctl";
 import { canonicalJson, parseDuration, utcIso } from "./foundation";
-import { JobStore } from "./jobs";
+import { appendJobEvent, JobStore } from "./jobs";
 import type { Snapshot } from "./snapshot";
 import { approvalEnv } from "./values";
 import type { Bean } from "./warehouse";
@@ -246,7 +246,7 @@ export class Approvals {
 
   proposal(jobId: string, attempt: number): Approval | null {
     const row = this.context.db.query<Row>(`
-      SELECT * FROM approvals WHERE job_id = ? AND attempt = ? AND phase = 'propose' ORDER BY rowid LIMIT 1
+      SELECT * FROM approvals WHERE job_id = ? AND attempt = ? AND phase = 'propose' ORDER BY created_at, id LIMIT 1
     `).get(jobId, attempt);
     return row ? decode(row) : null;
   }
@@ -429,7 +429,6 @@ export class Approvals {
   }
 
   private event(jobId: string, kind: string, data: JsonObject, at: string): void {
-    this.context.db.query("INSERT INTO job_events (id,job_id,kind,data,at) VALUES (?,?,?,?,?)")
-      .run(this.context.ids.new("event"), jobId, kind, canonicalJson(data), at);
+    appendJobEvent(this.context.db, this.context.ids, jobId, kind, data, at);
   }
 }

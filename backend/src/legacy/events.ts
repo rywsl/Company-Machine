@@ -40,7 +40,9 @@ export function tailEvents(root: string, { since, kind, limit = 100, scope }: Ev
   const conditions: string[] = [];
   const parameters: (string | number)[] = [];
   if (since !== undefined) {
-    conditions.push("julianday(at) >= julianday(?)");
+    // Event timestamps are stored as normalized UTC ISO strings, so a
+    // lexicographic comparison is portable across SQL dialects.
+    conditions.push("at >= ?");
     parameters.push(isoLowerBound(since));
   }
   if (kind !== undefined) {
@@ -61,11 +63,12 @@ export function tailEvents(root: string, { since, kind, limit = 100, scope }: Ev
   const path = join(root, "factory.db");
   if (!existsSync(path)) return [];
   const table = assertAllowedTable(job !== undefined ? "job_events" : "events", ["job_events", "events"] as const);
-  const order = assertAllowedColumn(job !== undefined ? "rowid" : "seq", ["rowid", "seq"] as const);
   const db = new ManagedDatabase(path, { readonly: true });
   try {
     return db.transaction(() => {
       if (!hasTable(db, table)) return [];
+      const columns = tableColumns(db, table);
+      const order = assertAllowedColumn(job !== undefined && !columns.has("seq") ? "rowid" : "seq", ["rowid", "seq"] as const);
       if (run !== undefined && !tableColumns(db, "events").has("run_id")) return [];
       const where = conditions.length ? " WHERE " + conditions.join(" AND ") : "";
       const rows = db.query<EventRow>("SELECT id, kind, at, job_id, data FROM " + table + where + " ORDER BY " + order + " DESC LIMIT ?")

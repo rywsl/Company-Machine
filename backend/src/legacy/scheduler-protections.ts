@@ -183,7 +183,7 @@ export class AdmissionProtections {
     const finish = (rows: Row[], limit: number): Outcome[] => rows.filter((row) => {
       if (after === 0) return true;
       return db.query<{ data: string }>(
-        "SELECT data FROM job_events WHERE job_id = ? AND kind = 'job.state' AND rowid > ? ORDER BY rowid",
+        "SELECT data FROM job_events WHERE job_id = ? AND kind = 'job.state' AND seq > ? ORDER BY seq",
       ).all(row.id, after).some(({ data }) => eventState(data) === row.state);
     }).slice(0, limit).map(({ state }) => state);
     if (rule.subject.startsWith("station:")) {
@@ -249,7 +249,7 @@ export class AdmissionProtections {
         if (probes.some(({ state: outcome }) => outcome === "DEAD" || outcome === "REJECTED")) {
           this.transition(rule.subject, "half_open", "open", now, state.sample_after);
         } else if (probes.filter(({ state: outcome }) => outcome === "SEALED").length >= rule.probe_limit) {
-          const seq = db.query<{ seq: number }>("SELECT COALESCE(MAX(rowid), 0) AS seq FROM job_events").get()!.seq;
+          const seq = db.query<{ seq: number }>("SELECT COALESCE(MAX(seq), 0) AS seq FROM job_events").get()!.seq;
           this.transition(rule.subject, "half_open", "closed", now, seq);
         }
         continue;
@@ -290,14 +290,14 @@ export class AdmissionProtections {
     const { db } = this.context;
     const cursor = db.query<{ threshold: number; seq: number }>("SELECT threshold, seq FROM scheduler_toxic_cursor WHERE id = 1").get();
     const previous = cursor?.threshold === threshold ? cursor.seq : 0;
-    const last = db.query<{ seq: number }>("SELECT COALESCE(MAX(rowid), 0) AS seq FROM job_events").get()!.seq;
+    const last = db.query<{ seq: number }>("SELECT COALESCE(MAX(seq), 0) AS seq FROM job_events").get()!.seq;
     if (last === previous) return;
     // A REJECTED Job can retry during the same invocation. Revisit its outcome after release.
     const lockedRows = db.query<{ seq: number; data: string }>(`
-      SELECT event.rowid AS seq, event.data FROM job_events AS event
+      SELECT event.seq, event.data FROM job_events AS event
       JOIN jobs ON jobs.id = event.job_id JOIN job_execution_locks AS locks ON locks.job_id = jobs.id
-      WHERE event.rowid > ? AND event.kind = 'job.state' AND jobs.state = 'REJECTED'
-      ORDER BY event.rowid
+      WHERE event.seq > ? AND event.kind = 'job.state' AND jobs.state = 'REJECTED'
+      ORDER BY event.seq
     `).all(previous).filter(({ data }) => eventState(data) === "REJECTED");
     const locked = lockedRows[0]?.seq;
     const seq = locked == null ? last : locked - 1;
@@ -305,7 +305,7 @@ export class AdmissionProtections {
     const affectedRows = db.query<{ data: string; inputs: string }>(`
       SELECT job_events.data, jobs.inputs FROM job_events
       JOIN jobs ON jobs.id = job_events.job_id
-      WHERE job_events.rowid > ? AND job_events.rowid <= ? AND job_events.kind = 'job.state'
+      WHERE job_events.seq > ? AND job_events.seq <= ? AND job_events.kind = 'job.state'
         AND jobs.state IN ('DEAD', 'REJECTED')
     `).all(previous, seq);
     const affected = new Set<string>();

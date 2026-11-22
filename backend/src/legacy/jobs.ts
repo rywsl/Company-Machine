@@ -2,7 +2,7 @@ import type { StateDatabase } from "../state-database";
 import { canonicalJson, type Clock, type IdSource, utcIso } from "./foundation";
 import { FactoryError } from "./errors";
 import { assertIdentifier } from "../sql";
-import { tableColumns } from "./schema";
+import { ensureColumn, tableColumns } from "./schema";
 
 export type JobState = "PENDING" | "PROVISIONING" | "RUNNING" | "AWAITING_APPROVAL" | "AWAITING_FOREMAN" | "GATING" | "SEALED" | "REJECTED" | "FAILED" | "DEAD";
 export type JobPhase = "propose" | "execute";
@@ -69,6 +69,21 @@ export function dumpJob(job: Job): Record<string, unknown> {
   };
 }
 
+/** Append a job event with a provider-neutral durable sequence. */
+export function appendJobEvent(db: StateDatabase, ids: IdSource, jobId: string, kind: string, data: unknown, at: string): void {
+  ensureColumn(db, "job_events", "seq", "INTEGER");
+  db.exec("CREATE TABLE IF NOT EXISTS legacy_sequences (name TEXT PRIMARY KEY, value INTEGER NOT NULL)");
+  if (!db.query("SELECT 1 FROM legacy_sequences WHERE name='job_events'").get()) {
+    const current = Number(db.query<{ value: number }>("SELECT COALESCE(MAX(seq),0) AS value FROM job_events").get()?.value ?? 0);
+    db.query("INSERT INTO legacy_sequences(name,value) VALUES ('job_events',?)").run(current);
+  }
+  db.query("UPDATE legacy_sequences SET value=value+1 WHERE name='job_events'").run();
+  const seq = db.query<{ value: number }>("SELECT value FROM legacy_sequences WHERE name='job_events'").get()?.value;
+  if (!seq) throw new FactoryError("JOB_STATE_INVALID", "无法分配 job event 序号", { jobId });
+  db.query("INSERT INTO job_events (id,seq,job_id,kind,data,at) VALUES (?,?,?,?,?,?)")
+    .run(ids.new("event"), seq, jobId, kind, canonicalJson(data), at);
+}
+
 export class JobStore {
   constructor(readonly db: StateDatabase, readonly clock: Clock, readonly ids: IdSource) {
     db.exec(`
@@ -80,11 +95,26 @@ export class JobStore {
         proposal_only INTEGER NOT NULL DEFAULT 0, timeout_ms REAL
       );
       CREATE TABLE IF NOT EXISTS job_events (
-        id TEXT PRIMARY KEY, job_id TEXT NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL, at TEXT NOT NULL
+        id TEXT PRIMARY KEY, seq INTEGER, job_id TEXT NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL, at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS job_events_kind ON job_events(job_id, kind);
       CREATE TABLE IF NOT EXISTS job_execution_locks (job_id TEXT PRIMARY KEY, pid INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS legacy_sequences (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
     `);
+    ensureColumn(db, "job_events", "seq", "INTEGER");
+    const existing = db.query<{ id: string; seq: number | null }>("SELECT id,seq FROM job_events ORDER BY at,id").all();
+    let next = existing.reduce((maximum, row) => Math.max(maximum, Number(row.seq ?? 0)), 0);
+    for (const row of existing) {
+      if (row.seq !== null && row.seq !== undefined) continue;
+      next += 1;
+      db.query("UPDATE job_events SET seq=? WHERE id=?").run(next, row.id);
+    }
+    if (!db.query("SELECT 1 FROM legacy_sequences WHERE name='job_events'").get()) {
+      db.query("INSERT INTO legacy_sequences(name,value) VALUES ('job_events',?)").run(next);
+    } else if (Number(db.query<{ value: number }>("SELECT value FROM legacy_sequences WHERE name='job_events'").get()?.value ?? 0) < next) {
+      db.query("UPDATE legacy_sequences SET value=? WHERE name='job_events'").run(next);
+    }
+    db.exec("CREATE UNIQUE INDEX IF NOT EXISTS job_events_seq ON job_events(seq)");
     const definitions: Record<string, string> = {
       run_value: "TEXT", idempotency_key: "TEXT", phase: "TEXT NOT NULL DEFAULT 'execute'",
       proposal_only: "INTEGER NOT NULL DEFAULT 0", timeout_ms: "REAL",
@@ -192,7 +222,6 @@ export class JobStore {
   }
 
   private event(job: Job, kind: string, data: unknown): void {
-    this.db.query("INSERT INTO job_events (id,job_id,kind,data,at) VALUES (?,?,?,?,?)")
-      .run(this.ids.new("event"), job.id, kind, canonicalJson(data), utcIso(this.clock.now()));
+    appendJobEvent(this.db, this.ids, job.id, kind, data, utcIso(this.clock.now()));
   }
 }
