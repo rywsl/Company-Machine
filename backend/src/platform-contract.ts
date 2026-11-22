@@ -1,0 +1,115 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { CtlServer } from "./legacy/factoryctl";
+
+export const platformContractTarget = "/factory/ctl/platform";
+export const platformContractEnv = "MAO_PLATFORM_CONTRACT_ROOT";
+export const operatorMailboxTarget = "/factory/operator";
+export const operatorMailboxEnv = "MAO_OPERATOR_MAILBOX";
+
+export type PlatformContractRole = "operator" | "foreman" | "script";
+
+const CONTRACTS: Record<string, string> = {
+  "message-port.md": [
+    "# Operator message port",
+    "",
+    "Use the platform mailbox to report a capability boundary, missing resource, permission request, failure or completed result.",
+    "Use `factoryctl ask --summary TEXT [--kind KIND] [--detail-file PATH]` when the factoryctl command is available.",
+    "Scripts and official Harness sessions use the same message shape. A script may emit a message through the platform adapter without implementing a second protocol.",
+    "The Foreman receives the message as a durable business event and decides whether to retry, reconfigure, restart or leave the business waiting.",
+    "Keep summaries human-readable. Use references for files and records. Never include secret values.",
+  ].join("\n"),
+  "records.md": [
+    "# Records and materials",
+    "",
+    "Every produced record is a human-readable material or artifact with a stable reference.",
+    "Files are represented by references, paths and digests. File contents stay in the managed workspace or CAS.",
+  ].join("\n"),
+  "resources.md": [
+    "# Resources",
+    "",
+    "Report missing credentials, tools and permissions through the Operator message port.",
+    "A request becomes a durable Foreman task. Do not place secret values in messages, files or logs.",
+  ].join("\n"),
+  "runtime.md": [
+    "# Runtime control",
+    "",
+    "The Foreman is the highest business authority. It controls business-level Operator and Machine revisions, retries, hot patches and restarts.",
+    "Risky actions are recorded with their reason and affected scope. They are not blocked by a separate human approval step.",
+    "Describe the required capability and the affected reference when a runtime change is needed.",
+  ].join("\n"),
+  "business-graph.md": [
+    "# Business graph",
+    "",
+    "Keep the DAG at the business level. Represent a coherent open-source project and its tools as one Machine.",
+    "The Machine and its Operator own internal tool ordering, retries and process details. Do not expand those details into extra business nodes.",
+    "Artifacts and materials are human-readable records with stable references. Files are attached by reference and digest.",
+  ].join("\n"),
+  "feedback.md": [
+    "# Artifact feedback",
+    "",
+    "When a person references an unsatisfactory artifact or material, the Foreman may retry the run, create an improvement run, patch a Machine or patch an Operator.",
+    "A patch records its target, reason, scope and revision. Keep the visible business Machine and Operator identity stable while their internal revisions change.",
+  ].join("\n"),
+  "paths.md": [
+    "# Paths and mounts",
+    "",
+    "Platform contract files are read from MAO_PLATFORM_CONTRACT_ROOT.",
+    "Operator messages use MAO_OPERATOR_MAILBOX. Project documentation remains project input.",
+    "Do not write platform contract files or access paths outside the declared workspace and mounts.",
+  ].join("\n"),
+};
+
+export function writePlatformContract(root: string, role: PlatformContractRole): string {
+  const directory = resolve(root);
+  const contract = join(directory, "contract");
+  mkdirSync(contract, { recursive: true, mode: 0o755 });
+  const agents = [
+    "# MAO platform role",
+    "",
+    `You are operating as the ${role} role inside the MAO platform.`,
+    role === "operator" || role === "script"
+      ? "The Foreman is the highest business authority. Report capability boundaries to the Foreman and continue when the Foreman resolves them."
+      : "Manage business systems at the business level and keep internal Machine and Operator details inside their revisions.",
+    "Use the topic files under contract/ only when their subject is needed.",
+    "The platform contract is authoritative for the role. Project AGENTS.md and project documentation describe project code and remain separate input.",
+    "Never place credentials or secret values in messages, records, events or logs.",
+    "",
+  ].join("\n");
+  writeFileSync(join(directory, "AGENTS.md"), agents, { encoding: "utf8", mode: 0o644 });
+  for (const [name, contents] of Object.entries(CONTRACTS)) writeFileSync(join(contract, name), contents + "\n", { encoding: "utf8", mode: 0o644 });
+  return directory;
+}
+
+export interface OperatorMailbox {
+  root: string;
+  server: CtlServer;
+  stop(): Promise<void>;
+  remove(): void;
+}
+
+/** Creates the per-attempt mailbox shared by script and official Harness Operators. */
+export function openOperatorMailbox(onSignal: (args: Record<string, unknown>) => void | Promise<void>): OperatorMailbox {
+  const root = mkdtempSync(join(tmpdir(), "mao-operator-"));
+  mkdirSync(join(root, "requests"), { recursive: true, mode: 0o1777 });
+  mkdirSync(join(root, "responses"), { recursive: true, mode: 0o755 });
+  let active = true;
+  const server = new CtlServer(root, {
+    handle: async ({ id, op, args }) => {
+      if (!active || op !== "operator.signal") return { id, ok: false, result: null, error: { code: "OPERATOR_MAILBOX_INVALID", message: "只支持 operator.signal" } };
+      if (typeof args.summary !== "string" || !args.summary.trim() || args.summary.length > 4000) {
+        return { id, ok: false, result: null, error: { code: "CTL_REQUEST_INVALID", message: "消息摘要无效" } };
+      }
+      await onSignal(args);
+      return { id, ok: true, result: { accepted: true, signal_id: id }, error: null };
+    },
+  });
+  server.start();
+  return {
+    root,
+    server,
+    stop: async () => { active = false; await server.stop(); },
+    remove: () => { rmSync(root, { recursive: true, force: true, maxRetries: 3 }); },
+  };
+}
