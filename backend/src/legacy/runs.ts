@@ -1,4 +1,4 @@
-import type { Database } from "bun:sqlite";
+import type { StateDatabase } from "../state-database";
 import { FactoryError } from "./errors";
 import { canonicalJson, digestBytes, utcIso, type Clock, type IdSource } from "./foundation";
 import type { Job } from "./jobs";
@@ -135,7 +135,7 @@ function normalizeInputs(plan: RunPlan, provided: RunOptions["inputs"]): PortIds
 }
 
 export class RunStore {
-  constructor(readonly db: Database, readonly clock: Clock, readonly ids: IdSource) {
+  constructor(readonly db: StateDatabase, readonly clock: Clock, readonly ids: IdSource) {
     db.transaction(() => {
       db.exec(`
         CREATE TABLE IF NOT EXISTS runs (

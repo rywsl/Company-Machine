@@ -5,12 +5,11 @@ import { canonicalJson, utcIso } from "./foundation";
 import { rebuildLineRun } from "./line-runner";
 import { RunStore } from "./runs";
 import type { Snapshot } from "./snapshot";
+import { hasTable } from "./schema";
 
 export function hasLateBlockedRuns(context: Context, epoch: string, changesetId: string): boolean {
   const { db } = context;
-  const tables = db.query<{ count: number }>(`SELECT count(*) AS count FROM sqlite_schema
-    WHERE type = 'table' AND name IN ('conversion_requests', 'runs')`).get();
-  if (tables?.count !== 2) return false;
+  if (!hasTable(db, "conversion_requests") || !hasTable(db, "runs")) return false;
   ensureRecoveryTables(context);
   const checked = new Set(db.query<{ request_id: string }>("SELECT request_id FROM conversion_rebuild_checks WHERE epoch=?").all(epoch).map((row) => row.request_id));
   const rebuilt = new Set(db.query<{ run_id: string }>("SELECT run_id FROM conversion_rebuilds WHERE epoch=?").all(epoch).map((row) => row.run_id));

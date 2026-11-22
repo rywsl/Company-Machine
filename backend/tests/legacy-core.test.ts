@@ -4,6 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import { Context, CounterIds, FakeClock, RandomIds, SystemClock, canonicalBytes, canonicalJson, digestBytes, digestFile, installFactoryctl, loadSnapshot, mediaTypeOf, paramsValue, parseDuration, runtimeEnv, utcIso, type Bean } from "../src/legacy";
 import { JobStore } from "../src/legacy/jobs";
 import { RunStore } from "../src/legacy/runs";
+import { SqliteStateProvider } from "../src/providers";
 
 function tempRoot(label: string): string {
   const root = join("tmp", `legacy-${label}-${Date.now()}-${Math.random().toString(16).slice(2)}`);
@@ -18,6 +19,22 @@ function expectErrorCode(run: () => unknown, code: string, detail?: Record<strin
 }
 
 describe("Bun M1 core boundaries", () => {
+  test("legacy Context accepts an injected StateDatabase without opening a second SQLite file", () => {
+    const root = tempRoot("injected-state");
+    const provider = new SqliteStateProvider(":memory:");
+    const context = Context.open(root, { database: provider.database, clock: new FakeClock(), ids: new CounterIds() });
+    try {
+      expect(context.db).toBe(provider.database);
+      expect(existsSync(join(root, "factory.db"))).toBe(false);
+      new JobStore(context.db, context.clock, context.ids);
+      expect(context.db.query("SELECT count(*) AS count FROM jobs").get()).toEqual({ count: 0 });
+    } finally {
+      context.close();
+      provider.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test("initializes the default Bun job and run tables on a fresh database", () => {
     const root = tempRoot("sqlite-schema-fresh");
     const context = Context.open(root, { clock: new FakeClock(), ids: new CounterIds() });

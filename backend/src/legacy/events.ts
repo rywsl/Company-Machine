@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { ManagedDatabase } from "../sqlite";
 import { assertAllowedColumn, assertAllowedTable } from "../sql";
 import { FactoryError } from "./errors";
-import { tableColumns } from "./schema";
+import { hasTable, tableColumns } from "./schema";
 
 export type EventScope = { job: string } | { run: string };
 export type EventQuery = { since?: string; kind?: string; limit?: number; scope?: EventScope };
@@ -65,7 +65,7 @@ export function tailEvents(root: string, { since, kind, limit = 100, scope }: Ev
   const db = new ManagedDatabase(path, { readonly: true });
   try {
     return db.transaction(() => {
-      if (!db.query("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?").get(table)) return [];
+      if (!hasTable(db, table)) return [];
       if (run !== undefined && !tableColumns(db, "events").has("run_id")) return [];
       const where = conditions.length ? " WHERE " + conditions.join(" AND ") : "";
       const rows = db.query<EventRow>("SELECT id, kind, at, job_id, data FROM " + table + where + " ORDER BY " + order + " DESC LIMIT ?")

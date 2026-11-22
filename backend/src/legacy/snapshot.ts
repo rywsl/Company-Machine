@@ -1,4 +1,4 @@
-import type { Database } from "bun:sqlite";
+import type { StateDatabase } from "../state-database";
 import { existsSync, readFileSync } from "node:fs";
 import { relative, resolve } from "node:path";
 import { checkRegistry, type RegistryCheckResult } from "../../mrl/factory/check";
@@ -129,7 +129,7 @@ const frozenDigest = (treeDigest: string, payload: string) => digestBytes(new Te
 
 /** Persists the validated execution inputs that a Run or Job binds by epoch. */
 export class RegistrySnapshotStore {
-  constructor(private readonly db: Database) {
+  constructor(private readonly db: StateDatabase) {
     db.exec(`CREATE TABLE IF NOT EXISTS registry_snapshots (
       epoch TEXT PRIMARY KEY,
       tree_digest TEXT NOT NULL,
