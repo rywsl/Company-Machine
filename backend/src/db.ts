@@ -381,6 +381,14 @@ export class SqliteStore {
     }).immediate();
   }
 
+  /** Keep legacy idempotent inserts inside the StateDatabase dialect boundary. */
+  private ignoreInsert(sql: string): string {
+    const dialect = this.db.dialect;
+    if (dialect === "mysql") return sql.replace(/^INSERT OR IGNORE\b/i, "INSERT IGNORE");
+    if (dialect === "postgres") return sql.replace(/^INSERT OR IGNORE\b/i, "INSERT") + " ON CONFLICT DO NOTHING";
+    return sql;
+  }
+
   private backfillForemanQueueSequence(): void {
     const rows = this.db.query<{ id: string; queue_seq: number | null }>(
       "SELECT id, queue_seq FROM foreman_outbox ORDER BY created_at, id",
@@ -675,11 +683,11 @@ export class SqliteStore {
     if (project.businessSystemId && !input.skip_default_units) {
       const operatorRuntime = typeof project.metadata.operator_runtime === "string" ? project.metadata.operator_runtime : "codex";
       const operatorModel = typeof project.metadata.operator_model === "string" ? project.metadata.operator_model : "default";
-      this.db.query("INSERT OR IGNORE INTO business_units (id,business_system_id,project_id,kind,name,harness_runtime,model,machine_ref,status,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
+      this.db.query(this.ignoreInsert("INSERT OR IGNORE INTO business_units (id,business_system_id,project_id,kind,name,harness_runtime,model,machine_ref,status,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)"))
         .run(`${project.id}:operator`, project.businessSystemId, project.id, "operator", `${project.name} Operator`, operatorRuntime, operatorModel, null, "pending", json({ source: "intake" }), timestamp, timestamp);
       const source = project.sources[0];
       const machineRef = source?.repoUrl ?? source?.fileRef ?? source?.kind ?? null;
-      this.db.query("INSERT OR IGNORE INTO business_units (id,business_system_id,project_id,kind,name,harness_runtime,model,machine_ref,status,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
+      this.db.query(this.ignoreInsert("INSERT OR IGNORE INTO business_units (id,business_system_id,project_id,kind,name,harness_runtime,model,machine_ref,status,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)"))
         .run(`${project.id}:machine`, project.businessSystemId, project.id, "machine", project.name, null, null, machineRef, "ready", json({ source_count: project.sources.length, source_kind: source?.kind }), timestamp, timestamp);
     }
     return project;
@@ -771,7 +779,7 @@ export class SqliteStore {
   }
 
   authorizeBusinessRunDispatch(runId: string): void {
-    this.db.query("INSERT OR IGNORE INTO business_run_dispatch (run_id) SELECT id FROM business_runs WHERE id=? AND status IN ('queued','running','failed')").run(runId);
+    this.db.query(this.ignoreInsert("INSERT OR IGNORE INTO business_run_dispatch (run_id) SELECT id FROM business_runs WHERE id=? AND status IN ('queued','running','failed')")).run(runId);
   }
 
   cancelBusinessRun(runId: string): BusinessRun | undefined {
@@ -867,7 +875,7 @@ export class SqliteStore {
   }
 
   recordIngressReplay(routeId: string, nonce: string, observedAt = this.timestamp()): boolean {
-    const result = this.db.query("INSERT OR IGNORE INTO ingress_replays(route_id,nonce,observed_at) VALUES (?,?,?)").run(routeId, nonce, observedAt);
+    const result = this.db.query(this.ignoreInsert("INSERT OR IGNORE INTO ingress_replays(route_id,nonce,observed_at) VALUES (?,?,?)")).run(routeId, nonce, observedAt);
     return Number(result.changes ?? 0) === 1;
   }
 
@@ -1069,7 +1077,7 @@ export class SqliteStore {
         const currentOwner = this.db.query<{ token: string }>("SELECT token FROM unit_run_owners WHERE unit_run_id=?").get(unitRunId);
         if (currentOwner && currentOwner.token !== ownerToken) return undefined;
         if (existing.session_id !== sessionId || !existing.owner_token) this.db.query("UPDATE machine_attempts SET session_id=?, owner_token=? WHERE unit_run_id=?").run(sessionId, ownerToken, unitRunId);
-        this.db.query("INSERT OR IGNORE INTO unit_run_owners (unit_run_id, token, scope, pid) VALUES (?,?,?,?)")
+        this.db.query(this.ignoreInsert("INSERT OR IGNORE INTO unit_run_owners (unit_run_id, token, scope, pid) VALUES (?,?,?,?)"))
           .run(unitRunId, ownerToken, "machine", typeof process.pid === "number" ? process.pid : 0);
         return this.machineAttemptFromRow({ ...existing, session_id: sessionId, owner_token: ownerToken });
       }
@@ -1083,7 +1091,7 @@ export class SqliteStore {
         ON CONFLICT(unit_run_id) DO UPDATE SET attempt=excluded.attempt, session_id=excluded.session_id,
           owner_token=excluded.owner_token, status='running', error=NULL, started_at=excluded.started_at, finished_at=NULL
       `).run(unitRunId, attempt, sessionId, ownerToken, timestamp);
-      this.db.query("INSERT OR IGNORE INTO unit_run_owners (unit_run_id, token, scope, pid) VALUES (?,?,?,?)")
+      this.db.query(this.ignoreInsert("INSERT OR IGNORE INTO unit_run_owners (unit_run_id, token, scope, pid) VALUES (?,?,?,?)"))
         .run(unitRunId, ownerToken, "machine", typeof process.pid === "number" ? process.pid : 0);
       return this.machineAttemptFromRow({ unit_run_id: unitRunId, attempt, session_id: sessionId, owner_token: ownerToken, status: "running", error: null, started_at: timestamp, finished_at: null });
     }).immediate();
@@ -1227,7 +1235,7 @@ export class SqliteStore {
   }
 
   private indexRunEdges(runId: string, edges: BusinessRunEdge[]): void {
-    const insert = this.db.query("INSERT OR IGNORE INTO business_run_edges (run_id,source_id,target_id,position) VALUES (?,?,?,?)");
+    const insert = this.db.query(this.ignoreInsert("INSERT OR IGNORE INTO business_run_edges (run_id,source_id,target_id,position) VALUES (?,?,?,?)"));
     for (const [position, { source, target }] of edges.entries()) insert.run(runId, source, target, position);
     this.db.query("UPDATE business_run_graphs SET edges_indexed=1 WHERE run_id=?").run(runId);
   }
@@ -1681,7 +1689,7 @@ export class SqliteStore {
   }
 
   linkUnitSecret(unitRunId: string, requestId: string): void {
-    this.db.query("INSERT OR IGNORE INTO unit_secret_requests (unit_run_id,request_id) VALUES (?,?)").run(unitRunId, requestId);
+    this.db.query(this.ignoreInsert("INSERT OR IGNORE INTO unit_secret_requests (unit_run_id,request_id) VALUES (?,?)")).run(unitRunId, requestId);
   }
 
   unitSecretRequests(unitRunId: string): SecretRequest[] {
@@ -1875,7 +1883,7 @@ export class SqliteStore {
     if (!this.bridgeLegacy || this.legacy || !this.hasLegacyTable("talk_messages") || !this.hasLegacyTable("agent_messages")) return;
     const timestamp = this.timestamp();
     const mailboxId = `bun-am-${this.uuid()}`;
-    this.db.query("INSERT OR IGNORE INTO talk_messages (id,role,kind,by_name,body,reply_state,in_reply_to,card_type,ref_kind,ref_id,card,mailbox_id,created_at) VALUES (?,?,?,?,?,'open',NULL,NULL,NULL,NULL,'{}',?,?)")
+    this.db.query(this.ignoreInsert("INSERT OR IGNORE INTO talk_messages (id,role,kind,by_name,body,reply_state,in_reply_to,card_type,ref_kind,ref_id,card,mailbox_id,created_at) VALUES (?,?,?,?,?,'open',NULL,NULL,NULL,NULL,'{}',?,?)"))
       .run(messageId, role, "text", "bun", text, mailboxId, timestamp);
     const messageBody = JSON.stringify({ message: messageId, by: "bun", text });
     this.db.query("INSERT INTO agents (name,state,updated_at) VALUES ('foreman','active',?) ON CONFLICT(name) DO NOTHING").run(timestamp);
@@ -1885,10 +1893,10 @@ export class SqliteStore {
     const hasSequence = columns.some((column) => column.name === "enqueue_seq");
     if (hasSequence) {
       const next = this.db.query("SELECT COALESCE(MAX(enqueue_seq),0) + 1 AS next FROM agent_messages").get() as { next: number };
-      this.db.query("INSERT OR IGNORE INTO agent_messages (id,agent,kind,source,body,state,turn,attempts,not_before,created_at,updated_at,enqueue_seq) VALUES (?,?,?,?,?,'pending',NULL,0,NULL,?,?,?)")
+      this.db.query(this.ignoreInsert("INSERT OR IGNORE INTO agent_messages (id,agent,kind,source,body,state,turn,attempts,not_before,created_at,updated_at,enqueue_seq) VALUES (?,?,?,?,?,'pending',NULL,0,NULL,?,?,?)"))
         .run(mailboxId, "foreman", "talk", `talk:${messageId}`, messageBody, timestamp, timestamp, next.next);
     } else {
-      this.db.query("INSERT OR IGNORE INTO agent_messages (id,agent,kind,source,body,state,turn,attempts,not_before,created_at,updated_at) VALUES (?,?,?,?,?,'pending',NULL,0,NULL,?,?)")
+      this.db.query(this.ignoreInsert("INSERT OR IGNORE INTO agent_messages (id,agent,kind,source,body,state,turn,attempts,not_before,created_at,updated_at) VALUES (?,?,?,?,?,'pending',NULL,0,NULL,?,?)"))
         .run(mailboxId, "foreman", "talk", `talk:${messageId}`, messageBody, timestamp, timestamp);
     }
   }
@@ -2092,10 +2100,10 @@ export class SqliteStore {
     return this.db.transaction(() => selected.flatMap((row) => {
       const existing = this.db.query<{ business_seq: number }>("SELECT business_seq FROM legacy_event_bridge WHERE source_key=? AND legacy_seq=?").get(sourceKey, row.seq);
       if (existing) return [];
-      this.db.query(`
+      this.db.query(this.ignoreInsert(`
         INSERT OR IGNORE INTO legacy_event_bridge (source_key,legacy_seq,legacy_id,business_seq,bridged_at)
         VALUES (?,?,?,?,?)
-      `).run(sourceKey, row.seq, row.id, 0, this.timestamp());
+      `)).run(sourceKey, row.seq, row.id, 0, this.timestamp());
       const payload = parseJson(row.data);
       const data: Record<string, unknown> = {
         ...payload,
