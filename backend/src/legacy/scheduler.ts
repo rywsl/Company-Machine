@@ -12,6 +12,7 @@ import { TriggerEngine } from "./triggers";
 
 type JsonObject = Record<string, unknown>;
 type QueueEntry = { id: string; epoch: string; station: string; line: string | null; inputs: string; pid: number | null };
+type QueueEntryRow = Omit<QueueEntry, "line"> & { run_value: string | null };
 type Claim = Resources & { jobId: string; station: string; pid: number; pool: string };
 type Options = {
   lines?: Pick<LineRunner, "start">;
@@ -197,11 +198,12 @@ export class Scheduler {
     const { db } = this.context;
     db.transaction(() => {
       const at = this.now();
-      const insert = db.query("INSERT INTO schedule_queue (job_id, enqueued_at) VALUES (?, ?) ON CONFLICT (job_id) DO NOTHING");
+      const exists = db.query("SELECT 1 FROM schedule_queue WHERE job_id = ?");
+      const insert = db.query("INSERT INTO schedule_queue (job_id, enqueued_at) VALUES (?, ?)");
       for (const id of [...new Set(jobIds)].sort()) {
         const job = this.runner.jobs.get(id);
         if (job.state === "DEAD") this.recordDead(job);
-        else if (!terminalStates.has(job.state)) insert.run(id, at);
+        else if (!terminalStates.has(job.state) && !exists.get(id)) insert.run(id, at);
       }
     }).immediate();
   }
@@ -268,12 +270,18 @@ export class Scheduler {
   }
 
   private scheduledRuns(): Array<{ id: string; epoch: string }> {
-    return this.context.db.query<{ id: string; epoch: string }>(`
-      SELECT id, epoch FROM runs
+    return this.context.db.query<{ id: string; epoch: string; trigger: string }>(`
+      SELECT id, epoch, trigger FROM runs
       WHERE state IN ('PENDING', 'RUNNING', 'FAILING', 'CANCELLING')
-        AND json_extract(trigger, '$.on') IN ('bean', 'cron')
       ORDER BY id
-    `).all();
+    `).all().filter(({ trigger }) => {
+      try {
+        const on = (JSON.parse(trigger) as { on?: unknown }).on;
+        return on === "bean" || on === "cron";
+      } catch {
+        return false;
+      }
+    }).map(({ id, epoch }) => ({ id, epoch }));
   }
 
   private async prepareEpochs(): Promise<Record<string, string>> {
@@ -398,8 +406,8 @@ export class Scheduler {
         if (isAlive(claim.pid)) account(claim.station, claim);
         else db.query("DELETE FROM schedule_claims WHERE job_id = ?").run(claim.jobId);
       }
-      const rows = db.query<QueueEntry>(`
-        SELECT jobs.id, jobs.epoch, jobs.station, jobs.inputs, locks.pid, json_extract(jobs.run_value, '$.line') AS line
+      const rows = db.query<QueueEntryRow>(`
+        SELECT jobs.id, jobs.epoch, jobs.station, jobs.inputs, jobs.run_value, locks.pid
         FROM schedule_queue AS queue JOIN jobs ON queue.job_id = jobs.id
         LEFT JOIN job_execution_locks AS locks ON locks.job_id = jobs.id
         LEFT JOIN schedule_claims AS claims ON claims.job_id = jobs.id
@@ -410,7 +418,16 @@ export class Scheduler {
           )
         )
         ORDER BY jobs.id
-      `).all();
+      `).all().map((row) => {
+        let line: string | null = null;
+        if (row.run_value !== null) {
+          try {
+            const value = JSON.parse(row.run_value) as { line?: unknown };
+            line = typeof value.line === "string" ? value.line : null;
+          } catch { /* malformed run values are treated as having no line */ }
+        }
+        return { ...row, line };
+      });
       const chosen: string[] = [];
       const quarantine = db.query("SELECT 1 FROM quarantines WHERE bean_id = ?");
       const claim = db.query("INSERT INTO schedule_claims (job_id, station, pid, cpu, memory_mb, gpu, pool) VALUES (?, ?, ?, ?, ?, ?, ?)");
@@ -424,7 +441,12 @@ export class Scheduler {
         try { need = this.demand(row.station, snapshot, row.line ?? undefined); }
         catch (error) {
           if (!(error instanceof FactoryError)) throw error;
-          if (!db.query("SELECT 1 FROM events WHERE job_id = ? AND kind = 'scheduler.queued' AND json_extract(data, '$.code') = ?").get(row.id, error.code)) {
+          const alreadyQueued = db.query<{ data: string }>("SELECT data FROM events WHERE job_id = ? AND kind = 'scheduler.queued'")
+            .all(row.id).some(({ data }) => {
+              try { return (JSON.parse(data) as { code?: unknown }).code === error.code; }
+              catch { return false; }
+            });
+          if (!alreadyQueued) {
             this.event("scheduler.queued", { job: row.id, reason: "capacity", code: error.code }, row.id);
           }
           continue;
