@@ -14,6 +14,22 @@ const parseJson = (value: unknown): Record<string, unknown> => {
   } catch { return {}; }
 };
 
+function providerErrorText(error: unknown): string {
+  if (error instanceof Error) {
+    const detail = "detail" in error && error.detail && typeof error.detail === "object" && "reason" in error.detail
+      ? String(error.detail.reason)
+      : "";
+    return `${error.message} ${detail}`;
+  }
+  return String(error);
+}
+
+function isAlreadyApplied(error: unknown, kind: "column" | "index"): boolean {
+  const message = providerErrorText(error);
+  if (kind === "column") return /duplicate column|column .* already exists|duplicate field/i.test(message);
+  return /duplicate key|duplicate.*index|already exists/i.test(message);
+}
+
 function splitSqlScript(script: string): string[] {
   const statements: string[] = [];
   let start = 0;
@@ -234,7 +250,10 @@ export class AsyncBusinessStore {
       "ALTER TABLE business_runs ADD COLUMN external_id TEXT",
       "ALTER TABLE business_runs ADD COLUMN idempotency_key TEXT",
     ]) {
-      try { await this.db.exec(statement); } catch { /* existing providers already have the column */ }
+      try { await this.db.exec(statement); }
+      catch (error) {
+        if (!isAlreadyApplied(error, "column")) throw error;
+      }
     }
     for (const statement of [
       "CREATE UNIQUE INDEX IF NOT EXISTS business_runs_external_id ON business_runs(business_system_id,external_id)",
@@ -242,10 +261,7 @@ export class AsyncBusinessStore {
     ]) {
       try { await this.db.exec(this.dbDialect === "mysql" ? statement.replace(" IF NOT EXISTS", "") : statement); }
       catch (error) {
-        const message = error instanceof Error
-          ? `${error.message} ${"detail" in error && error.detail && typeof error.detail === "object" && "reason" in error.detail ? String(error.detail.reason) : ""}`
-          : String(error);
-        if (!/duplicate|already exists/i.test(message)) throw error;
+        if (!isAlreadyApplied(error, "index")) throw error;
       }
     }
     for (const name of ["business_events", "foreman_outbox"] as const) {
