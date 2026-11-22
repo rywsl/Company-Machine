@@ -2592,7 +2592,7 @@ async function saveProjectUploads(root: string, warehouse: Warehouse, store: Sql
       const path = join(stage, String(index));
       await Bun.write(path, file);
       const digest = await warehouse.putFile(path);
-      store.db.query("INSERT OR IGNORE INTO intake_uploads(digest,size) VALUES (?,?)").run(digest, file.size);
+      store.recordIntakeUpload(digest, file.size);
       registered.push({ name: file.name, digest, ref: `cas://${digest}` });
     }
     return registered;
