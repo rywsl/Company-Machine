@@ -1,7 +1,9 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { ManagedDatabase } from "../sqlite";
+import { assertIdentifier } from "../sql";
 import { type Clock, SystemClock, utcIso } from "./foundation";
+import { hasColumn } from "./schema";
 
 type Counts = Record<string, number>;
 type Alert = { code: string; severity: "error" | "warning"; detail: Record<string, unknown> };
@@ -32,8 +34,10 @@ function hasTable(db: ManagedDatabase | undefined, table: string): boolean {
 
 function counts(db: ManagedDatabase | undefined, table: string, column = "state"): Counts {
   if (!db || !hasTable(db, table)) return {};
+  const safeTable = assertIdentifier(table, "table");
+  const safeColumn = assertIdentifier(column, "column");
   return Object.fromEntries(db.query<{ label: string; count: number }>(
-    `SELECT ${column} AS label, count(*) AS count FROM ${table} GROUP BY ${column} ORDER BY ${column}`,
+    `SELECT ${safeColumn} AS label, count(*) AS count FROM ${safeTable} GROUP BY ${safeColumn} ORDER BY ${safeColumn}`,
   ).all().map(({ label, count }) => [label, count]));
 }
 
@@ -47,8 +51,7 @@ function lease(db: ManagedDatabase | undefined, resource: string, now: Date) {
 function round(value: number): number { return Number(value.toFixed(6)); }
 
 function spend(db: ManagedDatabase | undefined, day: string) {
-  const historicalSessions = Boolean(db && hasTable(db, "foreman_sessions") && db.query<{ name: string }>("PRAGMA table_info(foreman_sessions)").all()
-    .some(({ name }) => name === "cost_usd"));
+  const historicalSessions = Boolean(db && hasTable(db, "foreman_sessions") && hasColumn(db, "foreman_sessions", "cost_usd"));
   const usage = hasTable(db, "model_usage");
   const jobs = hasTable(db, "jobs");
   const sum = (sql: string): { total: number; today: number } => db?.query<{ total: number; today: number }>(sql).get(day) ?? { total: 0, today: 0 };

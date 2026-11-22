@@ -108,7 +108,11 @@ export class JobCache {
         name TEXT PRIMARY KEY, value INTEGER NOT NULL
       );
     `);
-    db.query("INSERT OR IGNORE INTO cache_sequences(name,value) VALUES ('job_keys',0),('events',0)").run();
+    for (const name of ["job_keys", "events"] as const) {
+      if (!db.query("SELECT 1 FROM cache_sequences WHERE name = ?").get(name)) {
+        db.query("INSERT INTO cache_sequences(name,value) VALUES (?,0)").run(name);
+      }
+    }
   }
 
   private nextSequence(name: "job_keys" | "events"): number {
