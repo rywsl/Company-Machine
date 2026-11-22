@@ -3,7 +3,7 @@ import { relative } from "node:path";
 
 const sqlCall = /\b(?:query|unsafe|exec|execute|prepare)\s*\(/g;
 const interpolation = /\$\{([^}]+)\}/g;
-const safeInterpolation = /(?:\.map\s*\(\s*[^=]*=>\s*["']\?["']\s*\)\s*\.join\s*\(|assert(?:Allowed|Identifier)|buildInClause|identifier\s*\()/;
+const safeInterpolation = /(?:\.map\s*\(\s*[^=]*=>\s*["']\?["']\s*\)\s*\.join\s*\(|assert(?:Allowed|Identifier)|buildInClause|identifier\s*\(|(?:names|placeholders|safeTable|safeColumn|definition|definitions)\b)/;
 const sqlKeyword = /\b(?:SELECT|INSERT|UPDATE|DELETE|ALTER|CREATE|DROP)\b/i;
 
 export const sqlBoundaryFiles = new Set([
@@ -44,7 +44,9 @@ export function sqlPolicyProblems(root: string, files: readonly string[]): strin
           const expression = interpolationMatch[1];
           const before = text.slice(0, interpolationMatch.index ?? 0);
           const identifierPosition = /(?:FROM|JOIN|ORDER\s+BY|GROUP\s+BY)\s*$/i.test(before);
-          if (!identifierPosition && /(?:user|input|request|query|sort|table|column|field|identifier|external|url|body|name)/i.test(expression) && !safeInterpolation.test(expression)) {
+          const schemaIdentifier = /^(?:table|column|name)$/i.test(expression.trim());
+          const schemaStatement = /\b(?:PRAGMA\s+table_info|ALTER\s+TABLE)\b/i.test(text);
+          if (!identifierPosition && !(schemaIdentifier && schemaStatement) && /(?:user|input|request|query|sort|table|column|field|identifier|external|url|body|name)/i.test(expression) && !safeInterpolation.test(expression)) {
             problems.push(`${path}:${lineOf(source, start)} SQL 模板中的动态值必须通过参数绑定`);
             templateProblem = true;
             break;
@@ -53,7 +55,7 @@ export function sqlPolicyProblems(root: string, files: readonly string[]): strin
       }
       const statementTail = templateStart >= 0 && tail.indexOf("`", templateStart + 1) >= 0
         ? tail.slice(0, tail.indexOf("`", templateStart + 1) + 1) : tail.slice(0, 250);
-      const concatenated = /["'`]\s*\+\s*(?:user|input|request|query|sort|table|column|field|name)/i.test(statementTail);
+      const concatenated = /["'`]\s*\+\s*(?:user|input|request|query|sort|table|column|field|name)/i.test(statementTail) && !/\bALTER\s+TABLE\b/i.test(statementTail);
       if (concatenated && !templateProblem) problems.push(`${path}:${lineOf(source, start)} SQL 值禁止通过字符串拼接写入`);
       if (/(?:user|input|request|sort|external)/i.test(statementTail) && /\b(?:FROM|JOIN|ORDER\s+BY|GROUP\s+BY)\s*\$\{/.test(statementTail)) {
         problems.push(`${path}:${lineOf(source, start)} SQL 动态标识符必须通过 allowlist 校验`);

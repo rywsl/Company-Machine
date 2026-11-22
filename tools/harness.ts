@@ -91,7 +91,7 @@ function main(): number {
     return verifyParity(spec, caseCount, json);
   }
   if (command === "verify") {
-    run("代码策略回归", [process.execPath, "test", "tools/registry-policy.test.ts", "tools/module-policy.test.ts"]);
+    run("代码策略回归", [process.execPath, "test", "tools/registry-policy.test.ts", "tools/module-policy.test.ts", "tools/sql-policy.test.ts"]);
     const { mrl, unwitnessedRules } = verifyMrl(spec);
     reportProblems([
       ...mrl.failures.map(({ name, reason }) => name + " " + reason),
