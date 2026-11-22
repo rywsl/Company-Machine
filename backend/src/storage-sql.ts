@@ -58,7 +58,16 @@ function bind(sql: string, params: readonly unknown[], dialect: SqlDialect = "ge
     }
     if (character === "?") {
       if (index >= params.length) throw new ProviderError("PROVIDER_CONFIG_INVALID", "SQL 参数数量不匹配");
-      result += quote(params[index++], dialect);
+      const value = params[index++];
+      if (dialect !== "generic" && /\bIS\s*$/i.test(result)) {
+        result = result.replace(/\bIS\s*$/i, "");
+        result += value === null || value === undefined ? "IS NULL" : `= ${quote(value, dialect)}`;
+      } else if (dialect !== "generic" && /\bIS\s+NOT\s*$/i.test(result)) {
+        result = result.replace(/\bIS\s+NOT\s*$/i, "");
+        result += value === null || value === undefined ? "IS NOT NULL" : `<> ${quote(value, dialect)}`;
+      } else {
+        result += quote(value, dialect);
+      }
       continue;
     }
     result += character;

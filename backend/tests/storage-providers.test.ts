@@ -304,6 +304,10 @@ test("SQL placeholder binding preserves literals and comments", () => {
     .toBe("SELECT '?' AS literal, 'O''Reilly' AS value -- ?\n/* ? */");
   expect(bindSqlParameters("SELECT ? AS enabled, ? AS payload", [true, new Uint8Array([1, 2])], "postgres"))
     .toBe("SELECT TRUE AS enabled, decode('0102', 'hex') AS payload");
+  expect(bindSqlParameters("SELECT 1 WHERE job_id IS ? AND report_digest IS NOT ?", ["job-1", null], "postgres"))
+    .toBe("SELECT 1 WHERE job_id = 'job-1' AND report_digest IS NOT NULL");
+  expect(bindSqlParameters("SELECT 1 WHERE job_id IS ?", ["job-1"], "mysql"))
+    .toBe("SELECT 1 WHERE job_id = 'job-1'");
 });
 
 test("local migration copies rows, CAS bytes and secret references before switching", async () => {
