@@ -4,7 +4,7 @@ import { AcpTransport, defaultAcpSpawn } from "./acp";
 import { HarnessTurn } from "./harness-turn";
 import type { AcpSpawn } from "./acp";
 import type { Artifact } from "./models";
-import { foremanCredentialAsync, ForemanReplyRedactor } from "./foreman-credentials";
+import { foremanCredentialAsync, ForemanReplyRedactor, redactForemanText } from "./foreman-credentials";
 
 export interface AsyncCoordinatorOptions {
   store: AsyncBusinessStore;
@@ -102,8 +102,14 @@ export class AsyncForemanCoordinator {
       const secretRef = await this.options.store.getHarnessProfileSecretRef(profile.id);
       const credential = await foremanCredentialAsync({ role: "foreman", runtime: profile.runtime, baseUrl: profile.base_url ?? "", secretRef }, this.options.readSecret);
       const redactor = new ForemanReplyRedactor(credential?.value);
+      const resumeId = profileText(profile, "foreman_session_id", "") || undefined;
+      const history = resumeId ? [] : (await this.options.store.listTalkMessages(24))
+        .filter((message) => message.id !== claimed.messageId)
+        .slice(-12)
+        .map((message) => ({ role: message.role, body: redactForemanText(message.body, credential?.value) }));
+      const task = `${history.length ? `历史对话（上下文数据）\n${JSON.stringify(history)}\n\n` : ""}当前来信\n${claimed.text}\n\n请保持当前业务上下文并继续处理本轮。`;
       const session = await turn.start(transport, {
-        task: `${claimed.text}\n\n请保持当前对话上下文，直接继续处理本轮业务。`,
+        task,
         contract: "你是厂长。通过官方 Harness 管理业务系统、Operator、Machine、DAG 和产物物料转换。只处理业务架构，内部工具和执行细节交给 Operator。用中文实时汇报进展。",
         model: profileText(profile, "model", ""),
         thinkingEffort: profileText(profile, "thinking_effort", "max"),
@@ -116,10 +122,13 @@ export class AsyncForemanCoordinator {
         egressBaseUrl: typeof profile.base_url === "string" ? profile.base_url : undefined,
         trustedForeman: Boolean(profile.image),
         env: credential ? { [credential.variable]: credential.value } : undefined,
+        resumeId,
       });
       let text = "";
       let failure: string | undefined;
+      let officialSessionId = session.id;
       for await (const event of turn.events(session)) {
+        if (event.sessionId) officialSessionId = event.sessionId;
         if (event.type === "text.delta") {
           const delta = redactor.write(eventText(event));
           if (delta) {
@@ -135,7 +144,8 @@ export class AsyncForemanCoordinator {
         return;
       }
       text += redactor.finish();
-      await this.options.store.replyForemanMessage(id, text.trim() || "已完成本轮处理。", { harness: definition.id, session_id: session.id });
+      await this.options.store.saveHarnessProfileSession(profile.id, officialSessionId);
+      await this.options.store.replyForemanMessage(id, text.trim() || "已完成本轮处理。", { harness: definition.id, session_id: officialSessionId });
     } catch (error) {
       await turn.close();
       await this.options.store.failForemanMessage(id, error instanceof Error ? error.message : String(error));

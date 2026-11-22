@@ -374,6 +374,16 @@ export class AsyncBusinessStore {
     return rows.map((row) => this.projectFromRow(row));
   }
 
+  async listProjectSources(projectId: string): Promise<ProjectSource[]> {
+    const rows = await this.db.query("SELECT * FROM project_sources WHERE project_id=? ORDER BY created_at,id").all(projectId);
+    return rows.map((row: any) => ({ id: row.id, projectId: row.project_id, kind: row.kind, repoUrl: row.repo_url ?? undefined,
+      fileRef: row.file_ref ?? undefined, localFolder: row.local_folder ?? undefined, metadata: parseJson(row.metadata), createdAt: row.created_at }));
+  }
+
+  async transaction<T>(work: (database: AsyncStateDatabase) => Promise<T>): Promise<T> {
+    return this.db.transaction(work);
+  }
+
   async createProject(input: { id?: string; businessSystemId?: string; name: string; metadata?: Record<string, unknown> }): Promise<Project> {
     const timestamp = this.timestamp();
     const value: Project = { id: input.id ?? this.uuid(), businessSystemId: input.businessSystemId,
@@ -983,6 +993,16 @@ export class AsyncBusinessStore {
     await this.db.query(upsert(this.dbDialect, "async_harness_profiles", ["id", "runtime", "role", "base_url", "model", "mode", "execution_mode", "image", "network", "secret_ref", "settings", "updated_at"], ["id"], ["runtime", "role", "base_url", "model", "mode", "execution_mode", "image", "network", "secret_ref", "settings", "updated_at"]))
       .run(id, runtime, role, String(input.base_url ?? ""), String(input.model ?? ""), String(input.mode ?? "session"), typeof input.execution_mode === "string" ? input.execution_mode : null, typeof input.image === "string" && input.image ? input.image : null, typeof input.network === "string" ? input.network : null, secretRef, json(settings), updatedAt);
     return (await this.listHarnessProfiles()).find((profile) => profile.id === id) ?? { id, runtime, role, updated_at: updatedAt };
+  }
+
+  /** Persists the official Harness session cursor without exposing it in the web profile. */
+  async saveHarnessProfileSession(id: string, sessionId: string): Promise<void> {
+    if (!sessionId.trim()) return;
+    const row = await this.db.query<{ settings?: string }>("SELECT settings FROM async_harness_profiles WHERE id=?").get(id);
+    if (!row) return;
+    const settings = { ...parseJson(row.settings), foreman_session_id: sessionId };
+    await this.db.query("UPDATE async_harness_profiles SET settings=?,updated_at=? WHERE id=?")
+      .run(json(settings), this.timestamp(), id);
   }
 
   async ensureDeliverySchema(): Promise<void> {
