@@ -107,7 +107,8 @@ export class ReceiptStore {
       CREATE INDEX IF NOT EXISTS job_events_kind ON job_events(job_id,kind);
     `);
     if (!tableColumns(context.db, "receipts").has("idempotency_digest")) {
-      context.db.exec(`ALTER TABLE receipts ADD COLUMN idempotency_digest ${context.db.dialect === "mysql" ? "VARCHAR(128)" : "TEXT"}`);
+      const definition = context.db.dialect === "mysql" ? "VARCHAR(128)" : "TEXT";
+      context.db.exec(`ALTER TABLE receipts ADD COLUMN idempotency_digest ${definition}`);
     }
     const missing = context.db.query<{ id: string; station_name: string; idempotency_key: string }>("SELECT id,station_name,idempotency_key FROM receipts WHERE idempotency_digest IS NULL").all();
     for (const row of missing) context.db.query("UPDATE receipts SET idempotency_digest=? WHERE id=?").run(receiptIdentityDigest(row.station_name, row.idempotency_key), row.id);
