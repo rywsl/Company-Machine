@@ -84,10 +84,22 @@ export function bindSqlParameters(sql: string, params: readonly unknown[], diale
   return bind(sql, params, dialect);
 }
 
+export function redactSqlDiagnostic(value: string): string {
+  return value
+    .replace(/\b(postgres(?:ql)?|mysql):\/\/[^@\s]+@/gi, "$1://[REDACTED]@")
+    .replace(/\b(?:password|pwd|token|secret|api[_-]?key)\s*[:=]\s*[^\s,;]+/gi, (match) => `${match.split(/[:=]/, 1)[0]}=[REDACTED]`)
+    .replace(/\bBearer\s+[^\s,;]+/gi, "Bearer [REDACTED]")
+    // CLI clients may echo the SQL statement on failure. Redact quoted
+    // literals so bound secrets and JSON payloads cannot leak through the
+    // provider error detail.
+    .replace(/'(?:''|[^'])*'/g, "'[REDACTED]'")
+    .slice(0, 240);
+}
+
 function outputText(result: ReturnType<typeof Bun.spawnSync>): string {
   if (result.exitCode !== 0) {
     const stderr = result.stderr instanceof Uint8Array ? new TextDecoder().decode(result.stderr) : "";
-    throw new ProviderError("PROVIDER_UNAVAILABLE", "SQL provider command failed", { reason: stderr.trim().slice(0, 240) });
+    throw new ProviderError("PROVIDER_UNAVAILABLE", "SQL provider command failed", { reason: redactSqlDiagnostic(stderr.trim()) });
   }
   return result.stdout instanceof Uint8Array ? new TextDecoder().decode(result.stdout) : "";
 }
