@@ -20,3 +20,8 @@ test("Foreman recovery keeps dialect-specific SQL inside the provider boundary",
   const source = readFileSync(join(import.meta.dir, "../src/server.ts"), "utf8");
   expect(source).not.toMatch(/\bRETURNING\b/i);
 });
+
+test("scheduler protection indexes are portable", () => {
+  const source = readFileSync(join(import.meta.dir, "../src/legacy/scheduler-protections.ts"), "utf8");
+  expect(source).not.toMatch(/CREATE\s+INDEX[^;]+\bWHERE\b/i);
+});
