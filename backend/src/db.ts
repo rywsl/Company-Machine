@@ -248,7 +248,7 @@ export class SqliteStore {
       CREATE TABLE IF NOT EXISTS business_run_edges (
         run_id TEXT NOT NULL, source_id TEXT NOT NULL, target_id TEXT NOT NULL, position INTEGER NOT NULL,
         PRIMARY KEY (run_id, source_id, target_id)
-      ) WITHOUT ROWID;
+      );
       CREATE INDEX IF NOT EXISTS business_run_edge_predecessors ON business_run_edges(run_id, target_id, position);
       CREATE TABLE IF NOT EXISTS unit_runs (
         id TEXT PRIMARY KEY, run_id TEXT NOT NULL, unit_id TEXT NOT NULL,
@@ -312,9 +312,9 @@ export class SqliteStore {
       CREATE INDEX IF NOT EXISTS business_runs_system ON business_runs(business_system_id, created_at, id);
       CREATE INDEX IF NOT EXISTS unit_runs_run ON unit_runs(run_id, status, created_at, id);
       CREATE INDEX IF NOT EXISTS unit_runs_history ON unit_runs(run_id, created_at, id);
-      CREATE INDEX IF NOT EXISTS unit_runs_pending_dispatch ON unit_runs(run_id) WHERE status='queued';
-      CREATE INDEX IF NOT EXISTS unit_runs_waiting_resources ON unit_runs(run_id) WHERE status='waiting_resources';
-      CREATE INDEX IF NOT EXISTS unit_runs_unfinished ON unit_runs(run_id) WHERE status!='completed';
+      CREATE INDEX IF NOT EXISTS unit_runs_pending_dispatch ON unit_runs(run_id,status);
+      CREATE INDEX IF NOT EXISTS unit_runs_waiting_resources ON unit_runs(run_id,status);
+      CREATE INDEX IF NOT EXISTS unit_runs_unfinished ON unit_runs(run_id,status);
       CREATE INDEX IF NOT EXISTS business_conversions_system ON business_conversions(business_system_id, created_at, id);
       CREATE INDEX IF NOT EXISTS ingress_routes_system ON ingress_routes(business_system_id, route, id);
     `);
