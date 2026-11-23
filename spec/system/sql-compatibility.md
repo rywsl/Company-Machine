@@ -42,7 +42,7 @@ Legacy `JobCache` 的 JSON 输入输出校验在 Repository 适配器中完成�
 
 `AsyncLineRunner` 只通过 `AsyncRunRepository` 和 `AsyncJobRepository` 读写 Run、RunNode 和 Job。节点依赖满足后才提交 Job，终态 Job 通过异步节点结算写入输出，节点全部完成后事务化更新 Run 输出和终态。它不直接持有数据库连接，也不复用同步 `LineRunner`。
 
-Switch 动态节点在异步边界内读取输入或上游物料引用，使用 MRL 条件选择分支，持久化 selected 参数，并把未选择的目标节点标记为 `SKIPPED`。Map、Until、Subline 和 Planner 的异步扩展尚未接入，兼容性 Harness 不把同步动态 Runner 结果计入 Promise-only 证明。
+Switch 动态节点在异步边界内读取输入或上游物料引用，使用 MRL 条件选择分支，持久化 selected 参数，并把未选择的目标节点标记为 `SKIPPED`。Map 动态节点按输入或上游列表恢复展开实例，使用 `max_parallel` 控制站点提交并在所有站点完成后聚合输出。Until 动态节点按 `max_iter` 持久化 `@N` 迭代节点，重启后继续未完成迭代，并使用登记的物料值求值 `out` 和 `gate.attempt` 条件。Subline 动态节点验证冻结摘要和 epoch，创建子 Run，递归派发子节点并将终态输出或失败传回父 Run。Planner 的异步扩展尚未接入，兼容性 Harness 不把同步动态 Runner 结果计入 Promise-only 证明。
 
 `AsyncJobCache` 只通过 Promise-only Job/Bean 查询执行缓存绑定、命中、失效和解释。命中校验输出 Bean 的 sealed、过期和 quarantine 状态，跨 SQLite、PostgreSQL、MySQL 的缓存索引和序列由 provider-neutral schema 初始化。
 
