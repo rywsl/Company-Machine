@@ -151,10 +151,8 @@ export class AdmissionProtections {
       CREATE TABLE IF NOT EXISTS scheduler_toxic_cursor (
         id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL, threshold INTEGER NOT NULL
       );
-      CREATE INDEX IF NOT EXISTS scheduler_job_outcomes ON jobs(updated_at DESC, id DESC)
-        WHERE state IN ('SEALED', 'DEAD', 'REJECTED');
-      CREATE INDEX IF NOT EXISTS scheduler_station_outcomes ON jobs(station, updated_at DESC, id DESC)
-        WHERE state IN ('SEALED', 'DEAD', 'REJECTED');
+      CREATE INDEX IF NOT EXISTS scheduler_job_outcomes ON jobs(state, updated_at DESC, id DESC);
+      CREATE INDEX IF NOT EXISTS scheduler_station_outcomes ON jobs(station, state, updated_at DESC, id DESC);
     `);
     db.transaction(() => {
       const columns = tableColumns(db, "breaker_state");
