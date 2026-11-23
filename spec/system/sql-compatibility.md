@@ -92,3 +92,15 @@ SQLite 专用 `PRAGMA`、JSON 函数和锁语义只能保留在 SQLite Provider�
 ## 11. 异步 Harness 验收
 
 兼容性 Harness 对异步导入导出至少验证新标识重映射、文件授权幂等、历史 Run 不入队、事务失败回滚和 Blob 清理。SQLite、PostgreSQL、MySQL 每个 provider 都必须执行这些断言，provider 不可用时报告 `PROVIDER_UNAVAILABLE` 并使 Harness 失败，不能使用隐藏 skip。
+
+## 12. Provider 参数顺序与 MySQL 文本边界
+
+同步 CLI provider 先对固定 SQL 模板执行方言转换，再绑定参数。方言转换不能读取或修改参数值中的 JSON、反引号、分号、`PRAGMA`、`WITHOUT ROWID`、`json_set` 或注释内容。绑定后的值只作为客户端命令的安全字面量进入 Legacy 兼容边界。
+
+MySQL 的索引列必须使用 provider 固定 allowlist 中的有限长度 `VARCHAR(128)`。未参与键的 JSON、payload、计划、回执和日志字段继续使用 `TEXT` 或 `LONGTEXT`。`idempotency_key` 等可能由业务模板生成的长值不能直接作为 MySQL 文本唯一键，Legacy Receipt 使用 `station_name` 与 `idempotency_digest` 建立唯一边界，并在查询时保留完整原值校验。诊断可以保留安全的列名，但不能保留 SQL 字面量、DSN 或凭据。
+
+`business_conversions` 在同步和异步 provider 上使用由业务系统、kind、summary、inputs 和 outputs 计算的 `identity_digest`。迁移先按完整字段去重，再回填摘要并建立唯一边界。摘要包含业务系统标识，因此相同转换不能跨业务系统合并。全新数据库和已有数据库都必须通过该迁移。
+
+Legacy 资产表和事件表的存在性查询使用 provider 元数据接口。SQLite 可以使用 `rowid` 游标，PostgreSQL 和 MySQL 使用 `(created_at,id)` 游标。文件级 Backup/Restore 仍限定为本地 SQLite，远程 provider 不得收到 SQLite `PRAGMA` 或 `rowid` 查询。
+
+标准兼容性 Harness 必须先在全新 SQLite、PostgreSQL 和 MySQL 数据库上执行，再在已有数据库上重复执行迁移。任一 provider 出现索引长度、数据截断、方言错误或迁移失败都必须以失败报告结束。

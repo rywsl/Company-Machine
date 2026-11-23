@@ -305,3 +305,7 @@ bun run build:web
 异步导入会拒绝未知项目来源类型、无效项目或基础单元名称、非法项目密钥名称和宿主机绑定的文件、Vault、Secret 或路径引用。源引用在写入目标 provider 前完成校验，不能借业务包重新引入本地工作区路径。
 
 导入完成后，目标平台重新创建项目密钥申请，运行状态从空队列开始，用户需要在目标平台重新配置官方 Harness。未来的公钥加密通过业务包 `protection.envelope` 扩展，未知保护模式必须在导入前拒绝。生产迁移使用该业务包与 BlobProvider 协议，不能把 SQLite 文件备份复制到 PostgreSQL 或 MySQL。
+
+同步 Legacy provider 的 SQL 模板在参数绑定前完成方言转换，避免 MySQL 规则修改 JSON 和长文本参数。MySQL 索引文本列由固定 allowlist 转为 `VARCHAR(128)`，业务 JSON、计划和回执字段保留为 `LONGTEXT`。长 Sink 幂等键通过 `idempotency_digest` 建立唯一索引，并保留完整键值进行精确校验。
+
+同步与异步业务转换都保存 `identity_digest`。摘要包含业务系统、转换类型、摘要文本和输入输出引用，迁移会先按完整字段去重，再建立唯一边界。Legacy 资产读取在远程 SQL provider 上使用元数据查询和 `(created_at,id)` 游标，SQLite 的 `rowid` 只存在于本地兼容路径。
