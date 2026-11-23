@@ -52,7 +52,7 @@ Legacy 兼容 Harness 通过同步 `StateDatabase` 注入 Legacy `Context`，覆
 
 ## 7. 验收测试
 
-`tools/sql-policy.ts` 扫描活动生产源码，`tools/sql-policy.test.ts` 验证注入 corpus、参数绑定、IN 占位符和标识符 allowlist。`tools/sql-compatibility-harness.ts` 运行 SQLite、PostgreSQL、MySQL 的迁移和业务路径验证。
+`tools/sql-policy.ts` 扫描活动生产源码，`tools/sql-policy.test.ts` 验证注入 corpus、参数绑定、IN 占位符和标识符 allowlist。策略将 `payload`、`metadata`、`value`、`content`、`data`、`text`、`secret` 和 `credential` 等通用值名视为潜在外部输入，即使调用方已经重命名请求字段，也必须通过参数数组或受控 SQL helper。`tools/sql-compatibility-harness.ts` 运行 SQLite、PostgreSQL、MySQL 的迁移和业务路径验证。
 
 Harness 的退出码同时检查失败、跳过、业务路径失败和安全检查状态。任一数据库出现 `tests.skipped > 0`、`tests.failed > 0`、`business_paths.failed > 0`、安全状态不是 `passed` 或 provider 不可用，`--all` 都返回失败，不能通过新增跳过项绕过兼容性门禁。
 
