@@ -38,7 +38,6 @@ export type PlatformBackupVerification = { ok: boolean; problems: Array<{ kind: 
 function fail(message: string, detail?: Record<string, unknown>): never {
   throw new ProviderError("PROVIDER_CONFIG_INVALID", message, detail);
 }
-
 function ensureDigest(value: unknown): string {
   if (typeof value !== "string" || !digestPattern.test(value)) fail("platform backup digest is invalid");
   return value;
