@@ -42,7 +42,22 @@ function providerErrorText(error: unknown): string {
   return `${error.message} ${String(detail ?? "")}`;
 }
 
-function insertIgnore(dialect: AsyncStateDatabase["dialect"], table: string, columns: string[]): string {
+const insertTables = {
+  async_schedule_queue: ["job_id", "epoch", "station", "line", "enqueued_at", "status"],
+  async_dispatches: ["job_id", "status", "attempt", "updated_at", "error"],
+  async_schedule_claims: ["job_id", "station", "owner", "cpu", "memory_mb", "gpu", "pool", "claimed_at"],
+  async_dead_letters: ["job_id", "station", "error_code", "error", "at"],
+  async_trigger_pending: ["seq", "bean_id"],
+  async_trigger_cursors: ["name", "seq"],
+  async_trigger_fires: ["line", "bean_id", "run_id", "at"],
+  async_quarantines: ["bean_id", "reason", "by_actor", "at", "source"],
+} as const;
+
+function insertIgnore(dialect: AsyncStateDatabase["dialect"], table: string, columns: readonly string[]): string {
+  const allowed = insertTables[table as keyof typeof insertTables];
+  if (!allowed || columns.some((column) => !(allowed as readonly string[]).includes(column))) {
+    throw new FactoryError("SQL_IDENTIFIER_INVALID", "异步调度表或列不在固定 allowlist 中", { table, columns });
+  }
   const values = columns.map(() => "?").join(",");
   if (dialect === "postgres") return `INSERT INTO ${table}(${columns.join(",")}) VALUES (${values}) ON CONFLICT DO NOTHING`;
   if (dialect === "mysql") return `INSERT IGNORE INTO ${table}(${columns.join(",")}) VALUES (${values})`;

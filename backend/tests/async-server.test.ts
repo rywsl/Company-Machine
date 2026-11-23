@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { createHmac } from "node:crypto";
 import { createAsyncApp } from "../src/async-server";
 import { controlPlaneMode } from "../src/index";
+import { RunPlan } from "../src/legacy/runplan";
 
 test("production defaults to the complete control loop and opts into async workers explicitly", () => {
   expect(() => controlPlaneMode({ MAO_STORAGE_MODE: "production" })).toThrow(/MAO_ASYNC_SQL=1/);
@@ -25,6 +26,23 @@ test("createAsyncApp exposes Promise-only business and Foreman routes", async ()
     expect(talk.status).toBe(202);
     const inbox = await app.fetch(new Request("http://localhost/api/async/foreman/inbox"));
     expect((await inbox.json() as { items: unknown[] }).items).toHaveLength(1);
+  } finally { await app.shutdown(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test("createAsyncApp dispatches a legacy Run through the Promise-only facade", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-legacy-route-"));
+  const app = createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" } });
+  try {
+    const runtime = await app.legacy;
+    const plan = new RunPlan({
+      line: "Line:async-route@1.0", epoch: "epoch-async-route", inputs: { source: "text@1.0" }, inputRequires: {},
+      budgetCapUsd: 1, budgetItems: [["node", 1]], outputs: {}, keep: [],
+      nodes: [{ id: "node", kind: "station", step: "node", station: "Station:async-route@1.0", role: "worker", params: {}, templated: [], inputs: [], deps: [], budgetUsd: 1, implicit: false, resolution: null }],
+    });
+    const run = await runtime.lineRunner.start(plan, { inputs: { source: "material://route" }, budgetCapUsd: 1 });
+    const dispatched = await app.fetch(new Request(`http://localhost/api/async/legacy/runs/${run.id}/dispatch`, { method: "POST" }));
+    expect(dispatched.status).toBe(200);
+    expect((await dispatched.json() as { run_id: string; submitted_job_ids: string[] }).submitted_job_ids).toHaveLength(1);
   } finally { await app.shutdown(); rmSync(root, { recursive: true, force: true }); }
 });
 

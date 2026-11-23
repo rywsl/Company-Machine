@@ -10,7 +10,7 @@ Repository 依赖 `AsyncStateDatabase`、同步 `StateDatabase` 和 Provider 的
 
 ## 3. 接口
 
-`SqlStatement` 保存操作名、固定 SQL 模板和参数数组。`assertIdentifier`、`assertAllowedTable`、`assertAllowedColumn`、`assertAllowedOrder` 和 `buildInClause` 负责动态标识符与 IN 参数安全。
+`SqlStatement` 保存操作名、固定 SQL 模板和参数数组。`assertIdentifier`、`assertAllowedTable`、`assertAllowedColumn`、`assertAllowedOrder` 和 `buildInClause` 负责动态标识符与 IN 参数安全。`insertIgnore` 的值表达式只能是独立占位符或固定字面量，禁止把标识符、函数、语句片段或外部值拼入 VALUES。
 
 ## 4. 数据格式
 
@@ -23,6 +23,8 @@ Repository 只创建固定 SQL 模板与参数数组。SQLite、PostgreSQL 和 M
 异步迁移只忽略目标 provider 明确报告的“列或索引已经存在”结果。连接断开、权限错误、语法错误、锁超时和其他迁移异常必须向上返回，不能被初始化代码吞掉。重复初始化通过重新执行 schema 并由 provider `verify()` 校验来证明幂等性。
 
 `tools/sql-compatibility-harness.ts --database sqlite|postgres|mysql|all` 运行真实数据库路径。SQLite 使用 Bun.SQL 内存数据库，PostgreSQL 和 MySQL 使用 `MAO_POSTGRES_DSN` 与 `MAO_MYSQL_DSN`，并要求分别设置 `MAO_POSTGRES_IMAGE_DIGEST` 与 `MAO_MYSQL_IMAGE_DIGEST`。Harness 在初始化后重复执行 schema 初始化，并调用 provider verify，证明重复迁移和连接校验都成功。Legacy smoke 每次使用新的幂等键和回执键，因此可以在保留历史数据的远程数据库上重复运行，不依赖清空用户数据。报告中的 `database_version` 来自实际数据库版本，`image_digest` 记录固定测试镜像摘要，`migration_version` 标识已验证的活动 schema，`migration_digest` 是活动迁移源码摘要。Harness 覆盖业务系统、项目、Artifact、Material、BusinessRun、幂等键、事件追加、并发序号分配、HMAC Ingress、Ingress 重放保护、Delivery Webhook、交付回执，以及 Promise-only `AsyncRunRepository`、`AsyncWarehouse`、`AsyncReceiptRepository`、`AsyncSchedulerRepository`、`AsyncLineRunner` 和 `AsyncJobCache` 的 Job/Run、Bean/CAS、封存、血缘、物化、调度、缓存和摘要校验，并输出迁移摘要、schema 统计、安全检查和业务路径计数。缺失或不可用的真实 provider 使命令失败，`skipped` 保持为零。
+
+当宿主没有 `psql` 或 `mysql` CLI 时，Harness 会在检测到已运行的 Podman 容器后，为同步 Legacy 兼容边界生成受控的 argv 前缀。默认容器名为 `mao-sql-pg` 与 `mao-sql-mysql`，也可以通过 `MAO_POSTGRES_CONTAINER`、`MAO_MYSQL_CONTAINER` 或显式 `MAO_*_COMMAND_PREFIX` 覆盖。容器不存在时仍按 `PROVIDER_UNAVAILABLE` 失败，不能把异步路径通过当作同步 Legacy 的兼容性证明。
 
 SQL policy 运行在 `bun run verify:bun` 中。所有 HTTP、Webhook、Foreman mailbox、Operator signal、CLI、Artifact、Material 和交付配置值都只能进入参数数组。固定 schema 内部的动态标识符也必须经过 `assertIdentifier` 或 allowlist 校验。
 
@@ -39,6 +41,8 @@ Legacy `JobCache` 的 JSON 输入输出校验在 Repository 适配器中完成�
 `AsyncSchedulerRepository` 使用 Promise-only SQL 保存异步队列、claim、dispatch、死信、Bean pending、trigger cursor、Bean fire、cron fire 和 quarantine。队列入队、claim/release、Bean fire、cron fire 与 quarantine/release 都是幂等操作，触发游标只允许单调前进。它只保存协调状态，脚本执行、Runner 调用和快照解析由上层异步协调器完成。
 
 `AsyncLineRunner` 只通过 `AsyncRunRepository` 和 `AsyncJobRepository` 读写 Run、RunNode 和 Job。节点依赖满足后才提交 Job，终态 Job 通过异步节点结算写入输出，节点全部完成后事务化更新 Run 输出和终态。它不直接持有数据库连接，也不复用同步 `LineRunner`。
+
+Switch 动态节点在异步边界内读取输入或上游物料引用，使用 MRL 条件选择分支，持久化 selected 参数，并把未选择的目标节点标记为 `SKIPPED`。Map、Until、Subline 和 Planner 的异步扩展尚未接入，兼容性 Harness 不把同步动态 Runner 结果计入 Promise-only 证明。
 
 `AsyncJobCache` 只通过 Promise-only Job/Bean 查询执行缓存绑定、命中、失效和解释。命中校验输出 Bean 的 sealed、过期和 quarantine 状态，跨 SQLite、PostgreSQL、MySQL 的缓存索引和序列由 provider-neutral schema 初始化。
 

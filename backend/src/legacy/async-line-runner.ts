@@ -4,16 +4,19 @@ import { FactoryError } from "./errors";
 import { type Clock, type IdSource } from "./foundation";
 import type { Run, RunNode } from "./runs";
 import type { RunPlan, PlanNode } from "./runplan";
+import { compileExpr, type EvalEnvironment, type MrlValue } from "../../mrl/evaluator";
+import { BOOL, DYN } from "../../mrl/types";
+import { switchTargets } from "./dynamic-switch";
 
 type PortIds = Record<string, string[]>;
 type JsonObject = Record<string, unknown>;
 
-function nodeInputs(run: Run, node: PlanNode, nodes: ReadonlyMap<string, RunNode>): Record<string, string | string[]> {
-  const result: Record<string, string | string[]> = {};
+function nodeInputs(run: Run, node: PlanNode, nodes: ReadonlyMap<string, RunNode>): Record<string, string[]> {
+  const result: Record<string, string[]> = {};
   for (const binding of node.inputs) {
     const values = binding.source === "input" ? run.inputs[binding.outPort] : nodes.get(binding.node)?.outputs[binding.outPort];
     if (!values?.length) throw new FactoryError("INPUT_MISSING", "异步产线节点没有可用输入", { node: node.id, port: binding.port });
-    result[binding.port] = values.length === 1 ? values[0] : values;
+    result[binding.port] = [...values];
   }
   return result;
 }
@@ -26,7 +29,7 @@ function nodeInputs(run: Run, node: PlanNode, nodes: ReadonlyMap<string, RunNode
  * nodes through AsyncRunRepository without introducing synchronous SQL.
  */
 export class AsyncLineRunner {
-  constructor(readonly runs: AsyncRunRepository, readonly jobs: AsyncJobRepository, readonly clock: Clock, readonly ids: IdSource) {}
+  constructor(readonly runs: AsyncRunRepository, readonly jobs: AsyncJobRepository, readonly clock: Clock, readonly ids: IdSource, readonly materialValue: (id: string) => Promise<unknown> = async (id) => ({ id })) {}
 
   async start(plan: RunPlan, options: { inputs: Record<string, string | readonly string[]>; budgetCapUsd?: number; trigger?: JsonObject; sinkMode?: "execute" | "dry-run" }): Promise<Run> {
     return this.runs.create(plan, options);
@@ -42,6 +45,35 @@ export class AsyncLineRunner {
       if (node.state !== "SUBMITTED" || !node.jobId) continue;
       const job = await this.jobs.get(node.jobId);
       if (job.state === "SEALED" || job.state === "DEAD") nodes.set(node.nodeId, await this.runs.settleNode(runId, node.nodeId, job));
+    }
+    nodes = new Map((await this.runs.nodes(runId)).map((node) => [node.nodeId, node]));
+    for (const planned of plan.nodes) {
+      if (planned.kind !== "switch") continue;
+      const node = nodes.get(planned.id);
+      if (!node || node.state !== "WAITING" || !planned.switch) continue;
+      const definition = planned.switch;
+      if (!switchDepsReady(planned, nodes)) continue;
+      const sourceIds = definition.on.source === "input"
+        ? run.inputs[definition.on.port] ?? []
+        : nodes.get(definition.on.node)?.outputs[definition.on.port] ?? [];
+      if (!sourceIds.length) throw new FactoryError("INPUT_MISSING", "异步 switch 没有可用输入", { node: planned.id });
+      const values = await Promise.all(sourceIds.map((id) => this.materialValue(id)));
+      const env: EvalEnvironment = { bean: (values.length === 1 ? values[0] : values) as unknown as MrlValue };
+      let selected = definition.default;
+      for (const [index, branch] of definition.cases.entries()) {
+        try {
+          if (compileExpr(branch.when, { environment: { bean: DYN }, expect: BOOL }).evaluate(env) === true) { selected = branch.goto; break; }
+        } catch (error) {
+          throw new FactoryError("SWITCH_EVAL", "异步 switch 条件求值失败", { step: planned.step, index, reason: error instanceof Error ? error.message : String(error) });
+        }
+      }
+      if (!switchTargets(definition).includes(selected)) throw new FactoryError("RUN_PLAN_INVALID", "switch 选中的步骤不在计划里", { step: planned.step, selected });
+      await this.runs.completeNode(runId, planned.id, {}, { selected });
+      for (const target of switchTargets(definition)) {
+        if (target === selected) continue;
+        const targetNode = nodes.get(target);
+        if (targetNode?.state === "WAITING") await this.runs.skipNode(runId, target, { skippedBy: planned.id });
+      }
     }
     nodes = new Map((await this.runs.nodes(runId)).map((node) => [node.nodeId, node]));
     const submitted: string[] = [];
@@ -70,4 +102,8 @@ export class AsyncLineRunner {
     if (current.state === "RUNNING" && currentNodes.some((node) => node.state === "FAILED")) await this.runs.transition(runId, "FAILING", "async node failed");
     return submitted;
   }
+}
+
+function switchDepsReady(node: PlanNode, nodes: ReadonlyMap<string, RunNode>): boolean {
+  return node.deps.every((dependency) => nodes.get(dependency)?.state === "DONE");
 }

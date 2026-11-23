@@ -4,6 +4,14 @@ export type SqlStatement = { operation: string; sql: string; params: readonly un
 
 const identifierPattern = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const identifiers = (values: readonly string[], label = "identifier") => values.map((value) => assertIdentifier(value, label));
+const valueExpressionPattern = /^(?:\?|NULL|TRUE|FALSE|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?|'(?:''|[^'])*')$/i;
+
+function assertValueExpressions(values: readonly string[]): string[] {
+  return values.map((value) => {
+    if (!valueExpressionPattern.test(value.trim())) throw new Error("value expression must be a bound placeholder or fixed literal");
+    return value.trim();
+  });
+}
 
 export function assertIdentifier(value: string, label = "identifier"): string {
   if (!identifierPattern.test(value)) throw new Error(`${label} is invalid`);
@@ -26,7 +34,9 @@ export function statement(operation: string, sql: string, params: readonly unkno
 export function insertIgnore(dialect: SqlDialect, table: string, columns: readonly string[], conflictColumns: readonly string[] = [], valueExpressions?: readonly string[]): string {
   const tableName = assertIdentifier(table, "table"); const fields = identifiers(columns, "column");
   if (!fields.length) throw new Error("insertIgnore requires columns");
-  const values = (valueExpressions ?? fields.map(() => "?")).join(",");
+  const expressions = assertValueExpressions(valueExpressions ?? fields.map(() => "?"));
+  if (expressions.length !== fields.length) throw new Error("insertIgnore columns and values must have the same length");
+  const values = expressions.join(",");
   if (dialect === "mysql") return `INSERT IGNORE INTO ${tableName}(${fields.join(",")}) VALUES (${values})`;
   if (dialect === "postgres") { const conflict = conflictColumns.length ? ` (${identifiers(conflictColumns, "column").join(",")})` : ""; return `INSERT INTO ${tableName}(${fields.join(",")}) VALUES (${values}) ON CONFLICT${conflict} DO NOTHING`; }
   return `INSERT OR IGNORE INTO ${tableName}(${fields.join(",")}) VALUES (${values})`;
