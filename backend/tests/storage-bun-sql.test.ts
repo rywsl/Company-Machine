@@ -46,6 +46,23 @@ test("Bun PostgreSQL provider translates placeholders and uses a pooled transact
   expect(fake.closed).toBe(1);
 });
 
+test("Bun SQL provider errors redact credentials and SQL literals", async () => {
+  class FailingSql extends FakeSql {
+    override async unsafe<T = Record<string, unknown>>(): Promise<T[]> {
+      throw new Error("postgres://user:password@db/factory SELECT 'secret-value' token=super-secret Bearer bearer-secret");
+    }
+  }
+  const provider = new BunPostgresStateProvider({ dsn: "postgres://user:password@db.example/factory", client: new FailingSql() });
+  try { await provider.query("SELECT ?", ["secret-value"]); }
+  catch (error) {
+    const text = JSON.stringify(error);
+    expect(text).not.toContain("password");
+    expect(text).not.toContain("secret-value");
+    expect(text).not.toContain("super-secret");
+    expect(text).not.toContain("bearer-secret");
+  } finally { await provider.close(); }
+});
+
 test("Bun MySQL provider keeps question-mark placeholders and performs idempotent migrations", async () => {
   const fake = new FakeSql();
   const provider = new BunMysqlStateProvider({ dsn: "mysql://user:password@db.example/factory", client: fake });
