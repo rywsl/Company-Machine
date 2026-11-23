@@ -87,6 +87,10 @@ def record_use(ctx: Context, snapshot: Snapshot, kind: str, execution_id: str, *
 
 ### 3.3 `mao.packages`
 
+平台级交付使用 Bun 的 `mao-platform-backup/1`。它是 provider-neutral 的业务状态迁移包，适用于多个 BusinessSystem 和活动 BlobProvider。包内只包含脱敏业务文档、被文档引用的 CAS 文件闭集以及摘要清单。导入时所有业务、项目、单元、产物、物料和转换 ID 都重新生成，SecretProvider 只重新建立申请，运行队列、Harness session、主机路径和密钥值不会继承。跨 provider 的平台备份不调用 SQLite `VACUUM INTO`，也不把平台级数据伪装成本地文件检查点。
+
+`createPlatformBackup(destination, {store, blob, readSecret})` 在临时目录生成 `systems/*.json`、`blobs/*` 和 `manifest.json`。`verifyPlatformBackup` 检查文件闭集、摘要和隔离声明。`restorePlatformBackup` 先以 `BlobProvider` 幂等写入对象，再在一个 `AsyncStateProvider` 事务中导入全部业务系统并追加导入事件。任一步骤失败会回滚全部状态，并删除本次新写入的对象。provider 不可用时返回 `PROVIDER_UNAVAILABLE`，不会静默退回本地 Vault、SQLite 或 CAS。
+
 ```python
 CHECKPOINT_FORMAT = "mao-checkpoint/1"
 PACKAGE_FORMAT = "mao-factory-package/1"

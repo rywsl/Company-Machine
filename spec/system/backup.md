@@ -7,6 +7,14 @@
 
 ## 1. 目的与范围
 
+### Provider-neutral 平台备份
+
+`backend/src/platform-backup.ts` 提供 `mao-platform-backup/1`，用于在 SQLite、PostgreSQL、MySQL 与本地或 S3 BlobProvider 之间迁移整个平台的业务数据。它按业务系统导出脱敏后的业务文档，并根据 `cas://sha256:*` 闭集从活动 BlobProvider 读取文件，在临时目录写入 `systems/`、`blobs/` 和 `manifest.json` 后原子发布。业务系统、项目、单元、产物、物料、转换和历史摘要会在目标导入时重新分配标识，运行队列、Harness 会话、主机路径和密钥值不会进入备份。
+
+平台备份清单包含保护与隔离声明、源 provider 摘要、业务系统文档摘要、Blob 摘要和完整文件闭集。`verifyPlatformBackup` 只读校验清单、文件大小、SHA-256、JSON 文档和额外文件。恢复先把 Blob 写入目标 BlobProvider，并记录本次新写入对象，再在一个 AsyncStateProvider 事务中导入所有业务系统。任一业务文档失败时事务回滚，并清理本次新写入且此前不存在的 Blob，已有共享对象保留。导入完成后才追加 `business.system.imported` 事件。
+
+平台备份接口不读取或连接 OpenBao、S3、PostgreSQL 或 MySQL 的配置，provider 由调用方注入。provider 不可用时传播 `PROVIDER_UNAVAILABLE`，不会回退到本地文件备份。现有 `mao-backup/bun/1` 仍是 SQLite 文件级检查点协议，两个协议不能互相冒充。
+
 ### Bun 本地检查点
 
 `backend/src/backup.ts` 的 `mao-backup/bun/1` 是本地 SQLite BackupRepository 适配器。它将运行中的 SQLite 数据库与工厂 CAS 一起保存。共享库打包为 `factory.db`。配置了独立业务库时，检查点同时保存 `business.db`，恢复报告给出两个路径。每个 SQLite 文件以 `VACUUM INTO` 取得独立快照，含 WAL 中已提交的事务。独立数据库各有自己的快照时间，需要跨库同一时间点时应先暂停写入。动态清理表只能来自固定 host-state allowlist，并通过 `assertAllowedTable` 校验。

@@ -8,3 +8,4 @@ export * from "./storage-factory";
 export * from "./storage-migration";
 export * from "./state-database";
 export * from "./async-db";
+export * from "./platform-backup";
