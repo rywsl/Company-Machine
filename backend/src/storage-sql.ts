@@ -196,7 +196,9 @@ abstract class CliStateProvider implements StateProvider {
   }
 
   query<T = Record<string, unknown>>(sql: string, params: readonly unknown[] = []): T[] {
-    const statement = this.translateQuery(this.bindParameters(sql, params));
+    // Translate the fixed SQL template before binding values. Dialect
+    // normalization must never inspect or rewrite a caller-provided string.
+    const statement = this.bindParameters(this.translateQuery(sql), params);
     if (this.transactionStatements) {
       const script = ["BEGIN", ...this.transactionStatements, statement, "ROLLBACK"].join(";\n");
       return this.parseRows(this.querySql(script)) as T[];
@@ -207,7 +209,7 @@ abstract class CliStateProvider implements StateProvider {
   protected translateQuery(sql: string): string { return sql; }
 
   execute(sql: string, params: readonly unknown[] = []): { changes: number; lastInsertRowid?: number } {
-    const statement = this.translateExecute(this.bindParameters(sql, params));
+    const statement = this.bindParameters(this.translateExecute(sql), params);
     if (statement.trim()) this.run(statement);
     return { changes: 0 };
   }
@@ -532,7 +534,8 @@ export function normalizeSql(sql: string, dialect: "postgres" | "mysql"): string
     // identifiers because SQLite permits it, so narrow only identifier-like
     // columns that participate in keys or indexes. JSON and payload columns
     // remain TEXT and keep their original capacity.
-    value = value.replace(/\b(?:id|name|kind|type|station|station_name|epoch|job_id|job_key|run_id|node_id|bean_id|line|port|direction|state|phase|pool|status|scope|subject|value|reason|from_type|to_type|guarantees|requires|key|idempotency_key|path|digest|report_digest|target|at|created_at|updated_at)\s+TEXT\b/gi, (column) => `${column.split(/\s+/)[0]} VARCHAR(255)`);
+    value = value.replace(/\b(?:id|name|kind|type|station|station_name|epoch|job_id|job_key|run_id|node_id|bean_id|line|port|direction|state|phase|pool|status|scope|subject|value|reason|from_type|to_type|guarantees|requires|key|idempotency_key|request_id|mailbox_request_id|approval_id|deadline|profile_id|commit|legacy_seq|path|digest|report_digest|target|at|created_at|updated_at)\s+TEXT\b/gi, (column) => `${column.split(/\s+/)[0]} VARCHAR(255)`);
+    value = value.replace(/`(?:id|name|kind|type|station|station_name|epoch|job_id|job_key|run_id|node_id|bean_id|line|port|direction|state|phase|pool|status|scope|subject|value|reason|from_type|to_type|guarantees|requires|key|idempotency_key|request_id|mailbox_request_id|approval_id|deadline|profile_id|commit|legacy_seq|path|digest|report_digest|target|at|created_at|updated_at)`\s+TEXT\b/gi, (column) => `${column.replace(/\s+TEXT$/i, " VARCHAR(255)")}`);
     value = value.replace(/\bkey\s+(VARCHAR\(255\)|TEXT)\b/gi, "`key` $1");
     value = value.replace(/\b(SELECT|WHERE|AND|OR|ORDER\s+BY|GROUP\s+BY)\s+key\b/gi, "$1 `key`");
     value = value.replace(/([,(])\s*key\b/gi, "$1 `key`");
