@@ -260,12 +260,12 @@ test("CLI provider dialect normalization runs before binding caller values", () 
 test("MySQL SQL normalization bounds every indexed legacy text identifier", () => {
   const sql = "CREATE TABLE approvals (request_id TEXT UNIQUE, mailbox_request_id TEXT, deadline TEXT, approval_id TEXT, profile_id TEXT, \"commit\" TEXT UNIQUE)";
   const normalized = normalizeSql(sql, "mysql");
-  expect(normalized).toContain("request_id VARCHAR(255)");
-  expect(normalized).toContain("mailbox_request_id VARCHAR(255)");
-  expect(normalized).toContain("deadline VARCHAR(255)");
-  expect(normalized).toContain("approval_id VARCHAR(255)");
-  expect(normalized).toContain("profile_id VARCHAR(255)");
-  expect(normalized).toContain("`commit` VARCHAR(255)");
+  expect(normalized).toContain("request_id VARCHAR(128)");
+  expect(normalized).toContain("mailbox_request_id VARCHAR(128)");
+  expect(normalized).toContain("deadline VARCHAR(128)");
+  expect(normalized).toContain("approval_id VARCHAR(128)");
+  expect(normalized).toContain("profile_id VARCHAR(128)");
+  expect(normalized).toContain("`commit` VARCHAR(128)");
 });
 
 test("SQLite state migrations are transactional and idempotent", () => {
