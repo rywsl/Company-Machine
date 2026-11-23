@@ -1,4 +1,4 @@
-import type { AsyncStateDatabase } from "../state-database";
+import { asyncTableColumns, type AsyncStateDatabase } from "../state-database";
 import { insertIgnore } from "../sql";
 import { FactoryError } from "./errors";
 import { canonicalBytes, canonicalJson, digestBytes, type Clock, type IdSource, utcIso } from "./foundation";
@@ -59,7 +59,7 @@ export class AsyncJobCache {
         if (!/duplicate|already exists/i.test(message)) throw error;
       }
     }
-    const columns = await this.columns("cache_invalidations");
+    const columns = await asyncTableColumns(this.db, "cache_invalidations");
     if (!columns.has("by_actor") && columns.has("by")) this.actorColumn = "by";
     const dialect = this.db.dialect === "postgres" || this.db.dialect === "mysql" ? this.db.dialect : "sqlite";
     for (const name of ["job_keys"] as const) {
@@ -144,15 +144,6 @@ export class AsyncJobCache {
     const row = await db.query<{ value: number }>("SELECT value FROM cache_sequences WHERE name=?").get("job_keys");
     if (!row) throw new FactoryError("CACHE_SCHEMA_INVALID", "缓存序列表未初始化", { name: "job_keys" });
     return Number(row.value);
-  }
-
-  private async columns(table: string): Promise<Set<string>> {
-    const rows = this.db.dialect === "postgres"
-      ? await this.db.query<{ name: string }>("SELECT column_name AS name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name=?").all(table)
-      : this.db.dialect === "mysql"
-        ? await this.db.query<{ name: string }>("SELECT COLUMN_NAME AS name FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?").all(table)
-        : await this.db.query<{ name: string }>("PRAGMA table_info(cache_invalidations)").all();
-    return new Set(rows.map((row) => row.name));
   }
 
   private async beansUsable(job: Job, cacheSeq: number): Promise<boolean> {
