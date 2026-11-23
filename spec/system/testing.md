@@ -129,12 +129,13 @@ Kiri 厂长验收必须在 Linux 进程中执行。验收前用 `MAO_CONTAINER_R
 | `backend/tests/api.test.ts` | 业务系统和项目接收、密钥保险箱与资源恢复、source-tool 资源就绪后的 UnitRun 恢复、资产限量与归档排序、对话入队及取消、SSE 分页回放与跨进程写入 |
 | `backend/tests/storage-providers.test.ts` | 默认本地 provider 选择、远程生产状态的同步 `createApp` 拒绝、OpenBao KV/Transit HTTP 边界、S3 凭据错误、幂等读写与回滚删除、同步生产状态 provider 注入兼容，以及本地应用 provider 状态投影 |
 | `backend/tests/storage-bun-sql.test.ts` | Bun 原生 SQLite/PostgreSQL/MySQL 连接池、Promise-only 异步数据库边界、异步事务、占位符转换、MySQL 保留标识符转义、迁移、provider fail-closed，以及异步工厂不构造同步 CLI SQL provider 的静态门禁 |
-| `tools/sql-compatibility-harness.ts` | 真实 SQLite、PostgreSQL、MySQL provider 的连接校验、重复 schema 初始化、迁移摘要和版本、表与索引统计、参数安全、幂等 BusinessRun、Artifact/Material、事件追加、并发序号分配、HMAC Ingress、Ingress 重放保护、Delivery Webhook、交付回执、Promise-only AsyncRunRepository、AsyncWarehouse、AsyncReceiptRepository、AsyncSchedulerRepository、AsyncLineRunner、AsyncJobCache 的 Job/Run、CAS/封存/血缘/物化、调度、缓存和校验路径，以及通过同步 StateDatabase 注入的 Legacy JobStore、RunStore、Warehouse、ReceiptStore、TriggerEngine 和 Scheduler smoke。真实 provider 不可用时失败且不产生隐藏 skip |
+| `tools/sql-compatibility-harness.ts` | 真实 SQLite、PostgreSQL、MySQL provider 的连接校验、重复 schema 初始化、迁移摘要和版本、表与索引统计、参数安全、幂等 BusinessRun、Artifact/Material、事件追加、并发序号分配、HMAC Ingress、Bearer 二进制 CAS 摄入、Ingress 重放保护、Delivery Webhook 失败重试、交付回执、Promise-only AsyncRunRepository、AsyncWarehouse、AsyncReceiptRepository、AsyncApprovalRepository、AsyncSchedulerRepository、AsyncLineRunner、AsyncJobCache 的 Job/Run、CAS/封存/血缘/物化、审批、调度、缓存和校验路径。动态异步路径还验证 Map 展开与 max_parallel 恢复、Subline 父子 Run、Until 迭代恢复和 Planner 冻结计划挂接，以及通过同步 StateDatabase 注入的 Legacy JobStore、RunStore、LineRunner、Warehouse、ReceiptStore、TriggerEngine 和 Scheduler/Sink smoke。每个真实 provider 应达到 52 项测试和 51 条业务路径。真实 provider 不可用时失败且不产生隐藏 skip |
 | `backend/tests/async-db.test.ts` | Promise-only AsyncBusinessStore 的业务系统、项目、业务单元、物料、Run、密钥申请、对话、Foreman 队列和事件事务 |
 | `backend/tests/legacy-async.test.ts` | Promise-only AsyncJobRepository 的 Job 创建、状态迁移、领域错误恢复和并发事件序号 |
 | `backend/tests/legacy-async-runs.test.ts` | Promise-only AsyncRunRepository 的计划摘要、Run/Node 读取、状态迁移、事件和并发序号 |
 | `backend/tests/legacy-async-warehouse.test.ts` | Promise-only AsyncWarehouse 的 CAS Bean 登记、封存幂等与 facts 冲突、血缘遍历、文件物化和 SQLite provider 校验 |
 | `backend/tests/legacy-async-receipts.test.ts` | Promise-only AsyncReceiptRepository 的 claim 幂等、publish、settle、void、list 和失败回执状态边界 |
+| `backend/tests/legacy-async-approvals.test.ts` | Promise-only AsyncApprovalRepository 的 request 幂等、payload 脱敏、决定和超时状态边界 |
 | `backend/tests/legacy-async-scheduler.test.ts` | Promise-only AsyncSchedulerRepository 的队列、claim/release、死信、Bean pending、触发游标、Bean fire 去重和 cron fire 边界 |
 | `backend/tests/legacy-async-line-runner.test.ts` | Promise-only AsyncLineRunner 的节点依赖、Job 提交、Job 结算和 Run 输出闭环 |
 | `backend/tests/legacy-async-cache.test.ts` | Promise-only AsyncJobCache 的绑定、封存 Job 命中和 Bean 失效边界 |

@@ -13,6 +13,7 @@ import { AsyncJobRepository } from "./legacy/async-repositories";
 import { AsyncRunRepository } from "./legacy/async-runs";
 import { AsyncWarehouse } from "./legacy/async-warehouse";
 import { AsyncReceiptRepository } from "./legacy/async-receipts";
+import { AsyncApprovalRepository } from "./legacy/async-approvals";
 import { AsyncSchedulerRepository } from "./legacy/async-scheduler";
 import { AsyncJobCache } from "./legacy/async-cache";
 import { AsyncLineRunner } from "./legacy/async-line-runner";
@@ -33,6 +34,7 @@ export interface AsyncLegacyRuntime {
   readonly runs: AsyncRunRepository;
   readonly warehouse: AsyncWarehouse;
   readonly receipts: AsyncReceiptRepository;
+  readonly approvals: AsyncApprovalRepository;
   readonly scheduler: AsyncSchedulerRepository;
   readonly cache: AsyncJobCache;
   readonly lineRunner: AsyncLineRunner;
@@ -61,11 +63,12 @@ export async function createAsyncLegacyRuntime(options: {
   const runs = await AsyncRunRepository.open(database, clock, ids);
   const warehouse = await AsyncWarehouse.open(join(options.root, "legacy-warehouse"), database, clock, ids, options.blob);
   const receipts = await AsyncReceiptRepository.open(database, clock, ids);
+  const approvals = await AsyncApprovalRepository.open(database, clock, ids);
   const scheduler = await AsyncSchedulerRepository.open(database, clock, ids);
   const cache = await AsyncJobCache.open(database, clock, ids);
   const lineRunner = new AsyncLineRunner(runs, jobs, clock, ids, async (id) => warehouse.get(id), options.planResolver);
   return {
-    jobs, runs, warehouse, receipts, scheduler, cache, lineRunner,
+    jobs, runs, warehouse, receipts, approvals, scheduler, cache, lineRunner,
     dispatchRun: (runId) => lineRunner.tick(runId),
     close: async () => {},
   };

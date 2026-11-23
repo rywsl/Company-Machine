@@ -268,6 +268,21 @@ test("provider database adapter preserves the repository statement and transacti
   } finally { database.close(); }
 });
 
+test("provider database adapter flattens nested repository transactions", () => {
+  const provider = new SqliteStateProvider(":memory:");
+  const database = new ProviderStateDatabase(provider);
+  try {
+    database.exec("CREATE TABLE nested_adapter_probe (id TEXT PRIMARY KEY)");
+    database.transaction(() => {
+      database.query("INSERT INTO nested_adapter_probe(id) VALUES (?)").run("outer");
+      database.transaction(() => {
+        database.query("INSERT INTO nested_adapter_probe(id) VALUES (?)").run("inner");
+      }).immediate();
+    }).immediate();
+    expect(database.query<{ id: string }>("SELECT id FROM nested_adapter_probe ORDER BY id").all()).toEqual([{ id: "inner" }, { id: "outer" }]);
+  } finally { database.close(); }
+});
+
 test("SqliteStore can receive an injected StateDatabase without changing business behavior", () => {
   const provider = new SqliteStateProvider(":memory:");
   try {
@@ -347,6 +362,8 @@ test("SQL placeholder binding preserves literals and comments", () => {
     .toBe("SELECT 1 WHERE job_id = 'job-1' AND report_digest IS NOT NULL");
   expect(bindSqlParameters("SELECT 1 WHERE job_id IS ?", ["job-1"], "mysql"))
     .toBe("SELECT 1 WHERE job_id = 'job-1'");
+  expect(bindSqlParameters("SELECT ? AS path", ["D:\\Desktop\\unit\\payload.json"], "mysql"))
+    .toBe("SELECT 'D:\\\\Desktop\\\\unit\\\\payload.json' AS path");
 });
 
 test("local migration copies rows, CAS bytes and secret references before switching", async () => {

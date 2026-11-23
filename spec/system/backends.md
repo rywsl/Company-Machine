@@ -120,6 +120,8 @@ Legacy station 的核心 Job 状态现在也提供 `AsyncJobRepository` Promise-
 
 `AsyncWarehouse` 为 Legacy Bean、CAS 和血缘提供 Promise-only 边界。它逐语句初始化 `beans`、`payload_files`、`seals`、`lineage` 和 `bean_labels`，兼容旧版 `payload_files.position`，并通过参数绑定执行 Bean 登记、内容寻址、列表过滤、批量封存、facts 冲突检查、血缘替换和双向遍历。`warehouse_sequences` 负责跨 provider 的封存序号，并从旧版整数 `seals.id` 的最大值继续。文件写入、物化和校验只通过活动 `BlobProvider` 或平台管理的本地 CAS 目录完成。它不包装同步 `Warehouse`，远程生产控制面应使用 `AsyncWarehouse`，直到 Sink、Runner 和其余 Legacy 协调器完成同一边界迁移。
 
+`AsyncApprovalRepository` 为 Legacy 审批请求、幂等 request ID、决定、超时和脱敏 payload 提供 Promise-only SQL 边界。审批状态和超时使用统一参数化 Repository，生产 async facade 会初始化该边界，不能把同步 `Approvals` 注入远程 provider。
+
 `AsyncReceiptRepository` 为 Legacy Sink 回执提供 Promise-only 边界。它覆盖 claim、publish、settle、void、get、list 和按 Job 查询，按 `station_name`、`idempotency_key`、`status` 建立跨数据库唯一约束，并在并发唯一冲突回滚后重新读取现有回执，保持 verified duplicate、active conflict 和 failed unverified 的状态语义。它不包装同步 `ReceiptStore`，发布路径必须通过参数化 SQL 和活动异步事务执行。
 
 `AsyncSchedulerRepository` 为 Legacy Scheduler 和 TriggerEngine 提供 Promise-only 状态边界。它覆盖队列入队、幂等 dispatch、资源 claim/release、死信、Bean pending、触发游标、Bean fire 去重、cron fire 时间窗口和 Bean quarantine/release。它不在数据库内执行脚本或模型调用，调度协调器只消费这些持久化状态并通过异步 Runner 派发。

@@ -172,7 +172,7 @@ export class JobStore {
       feedback: row.feedback ?? undefined, createdAt: row.created_at, updatedAt: row.updated_at,
       ...(row.run_value ? { runValue: JSON.parse(row.run_value) } : {}),
       ...(row.idempotency_key === null ? {} : { idempotencyKey: row.idempotency_key }),
-      ...(row.proposal_only ? { proposalOnly: true } : {}),
+      ...(row.proposal_only === true || row.proposal_only === 1 || row.proposal_only === "1" ? { proposalOnly: true } : {}),
       ...(row.timeout_ms === null ? {} : { timeoutMs: Number(row.timeout_ms) }),
     };
   }
