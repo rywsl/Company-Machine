@@ -9,3 +9,4 @@ export * from "./storage-migration";
 export * from "./state-database";
 export * from "./async-db";
 export * from "./platform-backup";
+export * from "./legacy/async-runs";

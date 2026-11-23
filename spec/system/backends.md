@@ -116,6 +116,8 @@ export interface KmsProvider {
 
 Legacy station 的核心 Job 状态现在也提供 `AsyncJobRepository` Promise-only 边界。它复用现有 `jobs`、`job_events` 和 `legacy_sequences` 表，使用参数绑定、事务和相同的状态迁移规则，恢复 `JOB_STATE_INVALID` 等领域错误。新的异步生产协调器应通过该 repository 访问 Job 状态，不能把 `AsyncStateDatabase` 包装成同步 `StateDatabase`。`JobStore`、`RunStore`、`Warehouse`、`ReceiptStore`、`Scheduler` 和 `TriggerEngine` 的同步 API 仍属于显式的本地 Legacy 兼容层，远程生产控制面不得隐式加载它们。其余 Legacy repository 按同一方式迁移后，才能移除该兼容边界。
 
+`AsyncRunRepository` 为 Legacy Run 提供同一 Promise-only 边界。它覆盖 Run 创建、计划摘要校验、节点读取、事件分页、状态迁移和并发序号分配，并复用 `runs`、`run_nodes`、`run_node_jobs`、`events` 与 `legacy_sequences` 表。它不包装同步 `RunStore`，PostgreSQL、MySQL 的索引和重复迁移差异只在异步初始化边界处理。预算预留、动态子产线、Planner 附加计划、Warehouse 和 Sink 仍需继续迁移到同一接口后，Legacy 全量异步化才算完成。
+
 平台级 `mao-platform-backup/1` 通过 `factory platform backup` CLI 和 Promise-only HTTP 路由提供统一入口。CLI 支持 `create`、`verify` 和 `restore`，HTTP 路由使用 `MAO_PLATFORM_BACKUP_ROOT` 下的安全名称保存包，禁止把外部路径直接作为文件目标。创建、校验和恢复均使用活动 BlobProvider 与 AsyncStateProvider，UI 可将返回的清单、状态和导入结果转换为业务卡片。
 
 AsyncDeliveryWebhookManager 只能调用 AsyncBusinessStore 的交付 Repository 方法，订阅、投递、重试和回执 SQL 由 Repository 固定模板统一执行。交付管理器不直接持有异步数据库连接。
