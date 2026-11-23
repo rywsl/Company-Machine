@@ -56,12 +56,27 @@ test("AsyncBusinessStore notifies event listeners only after a committed transac
       await store.appendEventInTransaction(transaction, "rolled.back", { value: 1 });
       throw new Error("rollback");
     })).rejects.toThrow("rollback");
-    await Bun.sleep(0);
+    await Promise.resolve();
     expect(observed).toEqual([]);
     expect(await store.eventsAfter()).toEqual([]);
 
     await store.appendEvent("committed", { value: 2 });
-    await Bun.sleep(0);
+    await Promise.resolve();
     expect(observed).toEqual(["committed"]);
+  } finally { await store.close(); }
+});
+
+test("AsyncBusinessStore keeps conversion identity idempotent and business-scoped", async () => {
+  const provider = new BunSqliteStateProvider({ dsn: "sqlite://:memory:" });
+  const store = await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(provider));
+  try {
+    const first = await store.createBusinessConversion({ businessSystemId: "system-a", kind: "long-conversion", summary: "x".repeat(2_000), status: "planned", inputs: ["material://a"], outputs: ["artifact://a"], metadata: {} });
+    const merged = await store.createBusinessConversion({ businessSystemId: "system-a", kind: "long-conversion", summary: "x".repeat(2_000), status: "completed", inputs: ["material://a"], outputs: ["artifact://a"], producer: { operator: "operator-a" }, metadata: { resolved: true } });
+    const isolated = await store.createBusinessConversion({ businessSystemId: "system-b", kind: "long-conversion", summary: "x".repeat(2_000), status: "planned", inputs: ["material://a"], outputs: ["artifact://a"], metadata: {} });
+    expect(merged.id).toBe(first.id);
+    expect(merged.status).toBe("completed");
+    expect(isolated.id).not.toBe(first.id);
+    expect(await store.listBusinessConversions("system-a")).toHaveLength(1);
+    expect((await store.eventsAfter()).filter(({ type }) => type === "conversion.completed")).toHaveLength(1);
   } finally { await store.close(); }
 });

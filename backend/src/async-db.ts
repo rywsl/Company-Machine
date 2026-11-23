@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { randomUuid, SystemClock, type Clock } from "./legacy/foundation";
 import type { Artifact, BusinessConversion, BusinessRun, BusinessSystem, BusinessUnit, Event, ForemanEnvelope, Project, ProjectSource, SecretRequest, TalkMessage, UnitRun } from "./models";
 import type { IngressRequest, IngressRoute } from "./db";
@@ -14,6 +15,15 @@ const parseJson = (value: unknown): Record<string, unknown> => {
     return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
   } catch { return {}; }
 };
+
+export function businessConversionIdentity(businessSystemId: string, kind: string, summary: string, inputs: string, outputs: string): string {
+  return createHash("sha256").update(JSON.stringify([businessSystemId, kind, summary, inputs, outputs]), "utf8").digest("hex");
+}
+
+function mergedConversionStatus(current: BusinessConversion["status"], incoming: BusinessConversion["status"]): BusinessConversion["status"] {
+  const rank: Record<BusinessConversion["status"], number> = { planned: 0, running: 1, failed: 2, completed: 3 };
+  return rank[incoming] > rank[current] ? incoming : current;
+}
 
 function providerErrorText(error: unknown): string {
   if (error instanceof Error) {
@@ -174,7 +184,7 @@ export class AsyncBusinessStore {
       CREATE TABLE IF NOT EXISTS business_conversions (
         id TEXT PRIMARY KEY, business_system_id TEXT NOT NULL, kind TEXT NOT NULL, summary TEXT NOT NULL,
         status TEXT NOT NULL, inputs TEXT NOT NULL DEFAULT '[]', outputs TEXT NOT NULL DEFAULT '[]', producer TEXT,
-        metadata TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        metadata TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, identity_digest TEXT
       );
       CREATE TABLE IF NOT EXISTS secret_requests (
         id TEXT PRIMARY KEY, project_id TEXT NOT NULL, name TEXT NOT NULL, vault_ref TEXT NOT NULL,
@@ -251,7 +261,7 @@ export class AsyncBusinessStore {
     const schemaSql = this.dbDialect === "mysql"
       ? schema
         .replace(/\bTEXT\b/g, "LONGTEXT")
-        .replace(/\b(id|business_system_id|project_id|route_id|external_id|idempotency_key|dedupe_key|unit_id|run_id|artifact_id|digest|source_key|legacy_id|message_id|target_id|revision_id|nonce|route|status|created_at|updated_at|received_at|queued_at|type|kind|name|target_kind|scope|role|runtime|business_status|event_id|subscription_id)\s+LONGTEXT\b/g, "$1 VARCHAR(255)")
+        .replace(/\b(id|business_system_id|project_id|route_id|external_id|idempotency_key|dedupe_key|unit_id|run_id|artifact_id|digest|identity_digest|source_key|legacy_id|message_id|target_id|revision_id|nonce|route|status|created_at|updated_at|received_at|queued_at|type|kind|name|target_kind|scope|role|runtime|business_status|event_id|subscription_id)\s+LONGTEXT\b/g, "$1 VARCHAR(255)")
         .replace(/VARCHAR\(255\)/g, "VARCHAR(128)")
         .replace(/\btrigger\s+LONGTEXT\b/g, "`trigger` LONGTEXT")
         .replace(/LONGTEXT NOT NULL DEFAULT '[^']*'/g, "LONGTEXT NOT NULL")
@@ -277,6 +287,7 @@ export class AsyncBusinessStore {
       `ALTER TABLE operator_foreman_signals ADD COLUMN dedupe_key ${legacyColumnType}`,
       `ALTER TABLE operator_foreman_signals ADD COLUMN foreman_inbox_id ${legacyColumnType}`,
       "ALTER TABLE operator_foreman_signals ADD COLUMN updated_at TEXT",
+      `ALTER TABLE business_conversions ADD COLUMN identity_digest ${this.dbDialect === "mysql" ? "VARCHAR(128)" : "TEXT"}`,
     ]) {
       try { await this.db.exec(statement); }
       catch (error) {
@@ -296,6 +307,26 @@ export class AsyncBusinessStore {
       } else if (!row.updated_at) {
         await this.db.query("UPDATE operator_foreman_signals SET updated_at=? WHERE id=?").run(row.created_at, row.id);
       }
+    }
+    const conversions = await this.db.query<{ id: string; business_system_id: string; kind: string; summary: string; inputs: string; outputs: string; identity_digest?: string | null }>(
+      "SELECT id,business_system_id,kind,summary,inputs,outputs,identity_digest FROM business_conversions ORDER BY id",
+    ).all();
+    const seenConversions = new Map<string, string>();
+    for (const row of conversions) {
+      const identity = businessConversionIdentity(row.business_system_id, row.kind, row.summary, row.inputs, row.outputs);
+      const duplicate = seenConversions.get(identity);
+      if (duplicate && duplicate !== row.id) {
+        await this.db.query("DELETE FROM business_conversions WHERE id=?").run(row.id);
+        continue;
+      }
+      seenConversions.set(identity, row.id);
+      if (row.identity_digest !== identity) await this.db.query("UPDATE business_conversions SET identity_digest=? WHERE id=?").run(identity, row.id);
+    }
+    try {
+      const conversionIndex = "CREATE UNIQUE INDEX IF NOT EXISTS business_conversions_identity ON business_conversions(identity_digest)";
+      await this.db.exec(this.dbDialect === "mysql" ? conversionIndex.replace(" IF NOT EXISTS", "") : conversionIndex);
+    } catch (error) {
+      if (!isAlreadyApplied(error, "index")) throw error;
     }
     try {
       const index = "CREATE UNIQUE INDEX IF NOT EXISTS async_signal_dedupe ON operator_foreman_signals(dedupe_key)";
@@ -683,11 +714,31 @@ export class AsyncBusinessStore {
   async createBusinessConversion(input: Omit<BusinessConversion, "id" | "createdAt" | "updatedAt">): Promise<BusinessConversion> {
     const timestamp = this.timestamp();
     const value: BusinessConversion = { ...input, id: this.uuid(), createdAt: timestamp, updatedAt: timestamp };
+    const inputJson = json(value.inputs);
+    const outputJson = json(value.outputs);
+    const identityDigest = businessConversionIdentity(value.businessSystemId, value.kind, value.summary, inputJson, outputJson);
+    let result = value;
     await this.atomic(async (transaction) => {
-      await transaction.query("INSERT INTO business_conversions(id,business_system_id,kind,summary,status,inputs,outputs,producer,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)").run(value.id, value.businessSystemId, value.kind, value.summary, value.status, json(value.inputs), json(value.outputs), value.producer ? json(value.producer) : null, json(value.metadata), timestamp, timestamp);
+      const existing = await transaction.query<any>("SELECT * FROM business_conversions WHERE identity_digest=?").get(identityDigest);
+      if (existing) {
+        const status = mergedConversionStatus(existing.status, value.status);
+        const metadata = { ...parseJson(existing.metadata), ...(value.metadata ?? {}) };
+        const producer = value.producer ?? (existing.producer ? parseJson(existing.producer) : undefined);
+        const updatedAt = this.timestamp();
+        if (status !== existing.status || producer || Object.keys(value.metadata ?? {}).length) {
+          await transaction.query("UPDATE business_conversions SET status=?,producer=?,metadata=?,updated_at=? WHERE id=?")
+            .run(status, producer ? json(producer) : null, json(metadata), updatedAt, existing.id);
+        }
+        result = { id: existing.id, businessSystemId: existing.business_system_id, kind: existing.kind, summary: existing.summary, status,
+          inputs: JSON.parse(existing.inputs), outputs: JSON.parse(existing.outputs), producer, metadata, createdAt: existing.created_at, updatedAt };
+        if (status === "completed" && existing.status !== "completed") await this.appendEventWith(transaction, "conversion.completed", { conversionId: result.id, businessSystemId: result.businessSystemId, kind: result.kind, summary: result.summary, inputs: result.inputs, outputs: result.outputs });
+        return;
+      }
+      await transaction.query("INSERT INTO business_conversions(id,business_system_id,kind,summary,status,inputs,outputs,identity_digest,producer,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
+        .run(value.id, value.businessSystemId, value.kind, value.summary, value.status, inputJson, outputJson, identityDigest, value.producer ? json(value.producer) : null, json(value.metadata), timestamp, timestamp);
       if (value.status === "completed") await this.appendEventWith(transaction, "conversion.completed", { conversionId: value.id, businessSystemId: value.businessSystemId, kind: value.kind, summary: value.summary, inputs: value.inputs, outputs: value.outputs });
     });
-    return value;
+    return result;
   }
 
   async listBusinessConversions(businessSystemId: string): Promise<BusinessConversion[]> {
