@@ -10,6 +10,7 @@ import { exportAsyncBusinessSystem, importAsyncBusinessSystem } from "./async-po
 export const PLATFORM_BACKUP_FORMAT = "mao-platform-backup/1" as const;
 const digestPattern = /^sha256:[0-9a-f]{64}$/;
 const casPattern = /^cas:\/\/(sha256:[0-9a-f]{64})$/;
+const relativePathPattern = /^(?!\/)(?![A-Za-z]:[\\/])(?:[^\\/]+\/)*[^\\/]+$/;
 
 export type PlatformBackupFile = { path: string; digest: string; size: number };
 export type PlatformBackupManifest = {
@@ -78,6 +79,8 @@ async function loadManifest(root: string): Promise<PlatformBackupManifest> {
   }
   if (!raw.protection || raw.protection.mode !== "plaintext" || raw.protection.envelope !== "portable") fail("platform backup protection is invalid");
   if (!raw.isolation || raw.isolation.scope !== "platform" || raw.isolation.identities !== "remapped" || raw.isolation.secrets !== "references-only" || raw.isolation.runtime !== "reset" || raw.isolation.host !== "omitted") fail("platform backup isolation is invalid");
+  const paths = [...raw.files.map((item) => item.path), ...raw.systems.map((item) => item.path), ...raw.blobs.map((item) => item.path)];
+  if (paths.some((path) => typeof path !== "string" || !relativePathPattern.test(path) || path.split("/").some((part) => part === "." || part === ".." || !part))) fail("platform backup path is invalid");
   return raw as PlatformBackupManifest;
 }
 
@@ -156,7 +159,7 @@ export async function createPlatformBackup(destination: string, context: Platfor
       blobs: [...blobMap.values()].sort((a, b) => a.digest.localeCompare(b.digest)),
       files,
     };
-    await writeFile(join(stage, "manifest.json"), `${canonicalJson(manifest)}\n`, { flag: "wx" });
+    await writeFile(join(stage, "manifest.json"), `${canonicalJson(manifest)}\n`, { encoding: "utf8", flag: "wx" });
     await publishStage(stage, target);
     return manifest;
   } catch (error) {
