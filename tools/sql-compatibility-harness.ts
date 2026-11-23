@@ -19,6 +19,7 @@ import { RunPlan } from "../backend/src/legacy/runplan";
 import { ReceiptStore } from "../backend/src/legacy/connectors";
 import { Scheduler } from "../backend/src/legacy/scheduler";
 import { TriggerEngine } from "../backend/src/legacy/triggers";
+import { AsyncRunRepository } from "../backend/src/legacy/async-runs";
 
 type DatabaseKind = "sqlite" | "postgres" | "mysql";
 type HarnessReport = {
@@ -204,9 +205,30 @@ async function runLegacyBusinessPath(kind: DatabaseKind, root: string, env: Node
   }
 }
 
+async function runAsyncLegacyBusinessPath(provider: AsyncStateProvider): Promise<number> {
+  const database = AsyncProviderStateDatabase.from(provider);
+  const repository = await AsyncRunRepository.open(database, new FakeClock(), new RandomIds());
+  const plan = new RunPlan({
+    line: "Line:async-compat@1.0", epoch: "epoch-async-compat", inputs: { source: "text@1.0" },
+    inputRequires: {}, budgetCapUsd: 1, budgetItems: [["node", 0]], outputs: {}, keep: [],
+    nodes: [{ id: "node", kind: "station", step: "step", station: "Station:async-compat@1.0", role: "worker", params: {}, templated: [], inputs: [], deps: [], budgetUsd: 0, implicit: false, resolution: null }],
+  });
+  const runs = await Promise.all(Array.from({ length: 4 }, (_, index) => repository.create(plan, { inputs: { source: `async-material-${index}` }, budgetCapUsd: 1 })));
+  await repository.transition(runs[0].id, "RUNNING", "harness");
+  const events = (await Promise.all(runs.map((run) => repository.events(run.id)))).flat();
+  if (events.length !== 5 || new Set(events.map((event) => event.seq)).size !== 5) throw new Error("async legacy run event path failed");
+  if ((await repository.plan(runs[0].id)).digest() !== plan.digest()) throw new Error("async legacy plan path failed");
+  return 3;
+}
+
 export async function runCompatibility(kind: DatabaseKind, env: NodeJS.ProcessEnv = process.env): Promise<HarnessReport> {
   const root = mkdtempSync(join(tmpdir(), "mao-sql-compat-"));
-  const migrationDigest = hash(await Bun.file(join(import.meta.dir, "..", "backend", "src", "async-db.ts")).text());
+  const migrationSources = await Promise.all([
+    Bun.file(join(import.meta.dir, "..", "backend", "src", "async-db.ts")).text(),
+    Bun.file(join(import.meta.dir, "..", "backend", "src", "legacy", "async-repositories.ts")).text(),
+    Bun.file(join(import.meta.dir, "..", "backend", "src", "legacy", "async-runs.ts")).text(),
+  ]);
+  const migrationDigest = hash(migrationSources.join("\n"));
   const report: HarnessReport = {
     schema: "mao.sql-compatibility/1", commit: env.MAO_COMMIT ?? "unknown", bun_version: Bun.version, database: kind,
     migration_digest: migrationDigest, tests: { passed: 0, failed: 0, skipped: 0 },
@@ -239,6 +261,7 @@ export async function runCompatibility(kind: DatabaseKind, env: NodeJS.ProcessEn
     report.tests.passed += 1;
     report.business_paths.passed = await runBusinessPath(store, root);
     report.business_paths.passed += await runLegacyBusinessPath(kind, root, env);
+    report.business_paths.passed += await runAsyncLegacyBusinessPath(provider);
     report.tests.passed += report.business_paths.passed;
   } catch (error) {
     report.tests.failed += 1; report.business_paths.failed += 1;

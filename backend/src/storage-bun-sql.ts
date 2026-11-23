@@ -270,7 +270,13 @@ export class BunSqlStateProvider implements AsyncStateProvider {
         query: <R = Record<string, unknown>>(sql: string, params: readonly unknown[] = []) => client.unsafe<R>(translate(this.kind, sql), params),
         execute: async (sql: string, params: readonly unknown[] = []) => resultMetadata(await client.unsafe(translate(this.kind, sql), params)),
       }));
-    } catch (error) { throw providerError(this.kind, error); }
+    } catch (error) {
+      // Domain repositories use FactoryError for expected state conflicts.
+      // Keep that error intact so async callers receive the domain code instead
+      // of a generic provider failure.
+      if (error instanceof ProviderError || (error instanceof Error && error.name === "FactoryError")) throw error;
+      throw providerError(this.kind, error);
+    }
     finally { release(); }
   }
 
