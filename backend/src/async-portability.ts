@@ -1,4 +1,4 @@
-import type { AsyncBusinessStore } from "./async-db";
+import { businessConversionIdentity, type AsyncBusinessStore } from "./async-db";
 import type { AsyncStateDatabase } from "./state-database";
 import type { BlobProvider } from "./providers";
 import { businessPackageBlob, createBusinessPackage, readBusinessPackage } from "./business-package";
@@ -231,8 +231,11 @@ export async function importAsyncBusinessSystem(
     for (const { conversion, id } of conversionRows) {
       const rewritten = rewrite(conversion, ids) as Json;
       if (typeof rewritten.kind !== "string" || typeof rewritten.summary !== "string") throw new Error("invalid business conversion");
-      await database.query("INSERT INTO business_conversions(id,business_system_id,kind,summary,status,inputs,outputs,producer,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
-        .run(id, systemId, rewritten.kind, rewritten.summary, ["running", "completed", "failed"].includes(String(rewritten.status)) ? String(rewritten.status) : "planned", JSON.stringify(rewritten.inputs ?? []), JSON.stringify(rewritten.outputs ?? []), rewritten.producer ? JSON.stringify(rewritten.producer) : null, JSON.stringify(object(rewritten.metadata) ?? {}), now, now);
+      const inputs = JSON.stringify(rewritten.inputs ?? []);
+      const outputs = JSON.stringify(rewritten.outputs ?? []);
+      await database.query("INSERT INTO business_conversions(id,business_system_id,kind,summary,status,inputs,outputs,identity_digest,producer,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
+        .run(id, systemId, rewritten.kind, rewritten.summary, ["running", "completed", "failed"].includes(String(rewritten.status)) ? String(rewritten.status) : "planned", inputs, outputs,
+          businessConversionIdentity(systemId, rewritten.kind, rewritten.summary, inputs, outputs), rewritten.producer ? JSON.stringify(rewritten.producer) : null, JSON.stringify(object(rewritten.metadata) ?? {}), now, now);
     }
   };
   if (options.transaction) await importRows(options.transaction);

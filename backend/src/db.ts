@@ -1,4 +1,5 @@
 import { constants } from "bun:sqlite";
+import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -6,7 +7,7 @@ import { ManagedDatabase } from "./sqlite";
 import type { StateDatabase } from "./state-database";
 import { assertIdentifier, insertIgnore } from "./sql";
 import { randomUuid, SystemClock, type Clock } from "./legacy/foundation";
-import { tableColumns } from "./legacy/schema";
+import { hasTable, tableColumns } from "./legacy/schema";
 import { defaultSessionTimeoutSeconds, validSessionTimeout } from "./harness-turn";
 import type { OperatorBinding } from "./operator-binding";
 import type { UnitRunOwner } from "./unit-run-owner";
@@ -35,6 +36,8 @@ export const BUSINESS_RECORD_SCHEMA = "mao.business-record/1";
 const defaultFactoryDatabase = () => process.env.FACTORY_DB_PATH ?? join(process.env.FACTORY_ROOT ?? ".factory", "factory.db");
 const defaultContextTokens = (role: string): number => role === "foreman" ? 500_000 : 256_000;
 const json = (value: unknown) => JSON.stringify(value ?? {});
+const conversionIdentity = (businessSystemId: string, kind: string, summary: string, inputs: string, outputs: string): string =>
+  createHash("sha256").update(JSON.stringify([businessSystemId, kind, summary, inputs, outputs])).digest("hex");
 const secretField = /(secret|token|password|api[_-]?key|authorization|cookie|local[_-]?folder|host[_-]?path)/i;
 const secretText = /(api[_-]?key|secret|token|password|authorization|cookie)\s*[:=]\s*\S+/gi;
 function redactStoredValue(value: unknown, key = ""): unknown {
@@ -269,7 +272,7 @@ export class SqliteStore {
         id TEXT PRIMARY KEY, business_system_id TEXT NOT NULL, kind TEXT NOT NULL,
         summary TEXT NOT NULL, status TEXT NOT NULL, inputs TEXT NOT NULL DEFAULT '[]',
         outputs TEXT NOT NULL DEFAULT '[]', producer TEXT, metadata TEXT NOT NULL DEFAULT '{}',
-        created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL, identity_digest VARCHAR(64)
       );
       CREATE TABLE IF NOT EXISTS ingress_routes (
         id TEXT PRIMARY KEY, business_system_id TEXT NOT NULL, project_id TEXT NOT NULL,
@@ -338,7 +341,14 @@ export class SqliteStore {
          AND duplicate.id > keep.id
       `).all();
       for (const { duplicate } of duplicates) this.db.query("DELETE FROM business_conversions WHERE id=?").run(duplicate);
-      this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS business_conversions_identity ON business_conversions(business_system_id, kind, summary, inputs, outputs)");
+      const conversions = this.db.query<{ id: string; business_system_id: string; kind: string; summary: string; inputs: string; outputs: string }>(
+        "SELECT id,business_system_id,kind,summary,inputs,outputs FROM business_conversions WHERE identity_digest IS NULL",
+      ).all();
+      for (const conversion of conversions) {
+        this.db.query("UPDATE business_conversions SET identity_digest=? WHERE id=? AND identity_digest IS NULL")
+          .run(conversionIdentity(conversion.business_system_id, conversion.kind, conversion.summary, conversion.inputs, conversion.outputs), conversion.id);
+      }
+      this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS business_conversions_identity ON business_conversions(identity_digest)");
     }).immediate();
     this.addColumnIfMissing("harness_profiles", "session_timeout_s", `INTEGER NOT NULL DEFAULT ${defaultSessionTimeoutSeconds}`);
     this.addColumnIfMissing("harness_profiles", "thinking_effort", "TEXT NOT NULL DEFAULT 'medium'");
@@ -356,6 +366,7 @@ export class SqliteStore {
     this.addColumnIfMissing("business_run_graphs", "nodes", "TEXT");
     this.addColumnIfMissing("business_runs", "external_id", "TEXT");
     this.addColumnIfMissing("business_runs", "idempotency_key", "TEXT");
+    this.addColumnIfMissing("business_conversions", "identity_digest", "VARCHAR(64)");
     this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS business_runs_external_id ON business_runs(business_system_id, external_id)");
     this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS business_runs_idempotency_key ON business_runs(business_system_id, idempotency_key)");
     this.addColumnIfMissing("machine_attempts", "owner_token", "TEXT");
@@ -1638,8 +1649,9 @@ export class SqliteStore {
       }
       const timestamp = this.timestamp();
       const value: BusinessConversion = { ...safe, id: this.uuid(), createdAt: timestamp, updatedAt: timestamp };
-      this.db.query("INSERT INTO business_conversions (id,business_system_id,kind,summary,status,inputs,outputs,producer,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
-        .run(value.id, value.businessSystemId, value.kind, value.summary, value.status, inputJson, outputJson, value.producer ? json(value.producer) : null, json(value.metadata), timestamp, timestamp);
+      const identityDigest = conversionIdentity(value.businessSystemId, value.kind, value.summary, inputJson, outputJson);
+      this.db.query("INSERT INTO business_conversions (id,business_system_id,kind,summary,status,inputs,outputs,identity_digest,producer,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
+        .run(value.id, value.businessSystemId, value.kind, value.summary, value.status, inputJson, outputJson, identityDigest, value.producer ? json(value.producer) : null, json(value.metadata), timestamp, timestamp);
       return value;
     }).immediate();
   }
@@ -2224,6 +2236,16 @@ export class SqliteStore {
 
   private legacyAssetRows(source: StateDatabase, limit?: number, older?: LegacyAssetCursor): LegacyAssetRow[] {
     if (limit === 0) return [];
+    if (source.dialect === "postgres" || source.dialect === "mysql") {
+      if (limit === undefined) {
+        return source.query<LegacyAssetRow>("SELECT id,document,created_at,by_actor,id AS row_id FROM asset_records ORDER BY created_at,id").all();
+      }
+      return source.query<LegacyAssetRow>(`
+        SELECT id,document,created_at,by_actor,id AS row_id FROM asset_records
+        ${older ? "WHERE (created_at,id) < (?,?)" : ""}
+        ORDER BY created_at DESC,id DESC LIMIT ?
+      `).all(...(older ? [older.createdAt, older.rowId, limit] : [limit])).reverse();
+    }
     if (limit === undefined) {
       return source.query<LegacyAssetRow>("SELECT id,document,created_at,by_actor,CAST(rowid AS TEXT) AS row_id FROM asset_records ORDER BY created_at").all();
     }
@@ -2266,16 +2288,7 @@ export class SqliteStore {
   }
 
   private hasLegacyTable(name: string) {
-    if (this.legacy) {
-      const statement = this.legacy.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?") as any;
-      const result = Boolean(statement.get(name));
-      statement.finalize?.();
-      return result;
-    }
-    const statement = this.db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?") as any;
-    const result = Boolean(statement.get(name));
-    statement.finalize?.();
-    return result;
+    return hasTable(this.legacy ?? this.db, name);
   }
 
   close() {
