@@ -11,5 +11,8 @@ export * from "./jobs";
 export * from "./runner";
 export * from "./runplan";
 export * from "./runs";
+export * from "./async-repositories";
+export * from "./async-runs";
+export * from "./async-warehouse";
 export * from "./line-runner";
 export * from "./cache";
