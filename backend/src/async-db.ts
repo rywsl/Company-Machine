@@ -6,6 +6,7 @@ import type { AsyncStateDatabase } from "./state-database";
 import { buildInClause, insertIgnore, upsert } from "./sql";
 
 const json = (value: unknown): string => JSON.stringify(value ?? {});
+const booleanValue = (value: unknown): boolean => value === true || value === 1 || value === "1";
 const parseJson = (value: unknown): Record<string, unknown> => {
   if (typeof value !== "string" || value.length === 0) return {};
   try {
@@ -246,11 +247,12 @@ export class AsyncBusinessStore {
         if (this.dbDialect !== "mysql" || !/^CREATE INDEX /i.test(statement) || !/duplicate|already exists/i.test(message)) throw error;
       }
     }
+    const legacyColumnType = this.dbDialect === "mysql" ? "VARCHAR(128)" : "TEXT";
     for (const statement of [
-      "ALTER TABLE business_runs ADD COLUMN external_id TEXT",
-      "ALTER TABLE business_runs ADD COLUMN idempotency_key TEXT",
-      "ALTER TABLE operator_foreman_signals ADD COLUMN dedupe_key TEXT",
-      "ALTER TABLE operator_foreman_signals ADD COLUMN foreman_inbox_id TEXT",
+      `ALTER TABLE business_runs ADD COLUMN external_id ${legacyColumnType}`,
+      `ALTER TABLE business_runs ADD COLUMN idempotency_key ${legacyColumnType}`,
+      `ALTER TABLE operator_foreman_signals ADD COLUMN dedupe_key ${legacyColumnType}`,
+      `ALTER TABLE operator_foreman_signals ADD COLUMN foreman_inbox_id ${legacyColumnType}`,
       "ALTER TABLE operator_foreman_signals ADD COLUMN updated_at TEXT",
     ]) {
       try { await this.db.exec(statement); }
@@ -301,7 +303,7 @@ export class AsyncBusinessStore {
     return { id: row.id, businessSystemId: row.business_system_id, projectId: row.project_id, route: row.route,
       sourceKind: row.source_kind, targetLine: row.target_line ?? undefined, authKind: row.auth_kind,
       secretRef: row.secret_ref, authHeader: row.auth_header ?? undefined, bodyLimit: Number(row.body_limit),
-      rateLimit: Number(row.rate_limit), replayWindowSeconds: Number(row.replay_window_s), enabled: Boolean(row.enabled),
+      rateLimit: Number(row.rate_limit), replayWindowSeconds: Number(row.replay_window_s), enabled: booleanValue(row.enabled),
       createdAt: row.created_at, updatedAt: row.updated_at };
   }
 
@@ -905,7 +907,7 @@ export class AsyncBusinessStore {
   }
 
   private operatorSignalRow(row: any): Record<string, unknown> {
-    return { id: row.id, runId: row.run_id, unitRunId: row.unit_run_id, unitId: row.unit_id, businessSystemId: row.business_system_id, projectId: row.project_id ?? undefined, kind: row.kind, severity: row.severity, summary: row.summary, detail: row.detail ?? undefined, requiredResource: row.required_resource ?? undefined, requestedAction: row.requested_action ?? undefined, refs: JSON.parse(row.refs || "[]"), source: row.source, requiresAction: Boolean(row.requires_action), dedupeKey: row.dedupe_key, foremanInboxId: row.foreman_inbox_id ?? undefined, status: row.status, createdAt: row.created_at, updatedAt: row.updated_at };
+    return { id: row.id, runId: row.run_id, unitRunId: row.unit_run_id, unitId: row.unit_id, businessSystemId: row.business_system_id, projectId: row.project_id ?? undefined, kind: row.kind, severity: row.severity, summary: row.summary, detail: row.detail ?? undefined, requiredResource: row.required_resource ?? undefined, requestedAction: row.requested_action ?? undefined, refs: JSON.parse(row.refs || "[]"), source: row.source, requiresAction: booleanValue(row.requires_action), dedupeKey: row.dedupe_key, foremanInboxId: row.foreman_inbox_id ?? undefined, status: row.status, createdAt: row.created_at, updatedAt: row.updated_at };
   }
 
   async listOperatorSignals(businessSystemId?: string): Promise<Array<Record<string, unknown>>> {
