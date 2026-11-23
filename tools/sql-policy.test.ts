@@ -32,6 +32,18 @@ test("SQL policy rejects interpolated values and identifiers", () => {
   expect(problems.every((problem) => problem.includes("参数绑定") || problem.includes("allowlist"))).toBe(true);
 });
 
+test("SQL policy rejects every unvalidated dynamic identifier position", () => {
+  const problems = scan([
+    "const column = request.query.sort;",
+    "const table = request.query.table;",
+    "db.query(`SELECT * FROM users ORDER BY ${column}`);",
+    "db.query(`SELECT * FROM ${table}`);",
+    "db.query(`ALTER TABLE ${table} ADD COLUMN name TEXT`);",
+  ].join("\n"));
+  expect(problems).toHaveLength(3);
+  expect(problems.every((problem) => problem.includes("动态标识符"))).toBe(true);
+});
+
 test("SQL policy treats generic repository values as tainted", () => {
   const problems = scan([
     "const payload = request.body;",

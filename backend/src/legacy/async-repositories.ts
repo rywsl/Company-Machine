@@ -1,5 +1,5 @@
 import type { AsyncStateDatabase } from "../state-database";
-import { insertIgnore } from "../sql";
+import { assertIdentifier, insertIgnore } from "../sql";
 import { FactoryError } from "./errors";
 import { canonicalJson, type Clock, type IdSource, utcIso } from "./foundation";
 import { ensureEdge, type Job, type JobPhase, type JobState } from "./jobs";
@@ -112,7 +112,7 @@ export class AsyncJobRepository {
     ] as const) {
       try {
         const table = name === "seq" ? "job_events" : "jobs";
-        await this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`);
+        await this.db.exec(`ALTER TABLE ${assertIdentifier(table, "table")} ADD COLUMN ${assertIdentifier(name, "column")} ${definition}`);
       } catch (error) {
         if (!/duplicate column|column .* already exists|duplicate field/i.test(errorText(error))) throw error;
       }
