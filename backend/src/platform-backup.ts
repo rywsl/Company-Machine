@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { randomUuid, canonicalJson } from "./legacy/foundation";
 import { ProviderError } from "./provider-errors";
@@ -119,17 +119,26 @@ export async function createPlatformBackup(destination: string, context: Platfor
   if (await pathKind(target) !== "missing") throw new ProviderError("PROVIDER_CONFIG_INVALID", "platform backup destination must be a new directory", { path: target });
   const parent = dirname(target);
   await mkdir(parent, { recursive: true });
-  const stage = await mkdtemp(join(parent, `.${basename(target)}-`));
+  const stage = join(parent, `.${basename(target)}-${randomUuid()}`);
+  await mkdir(stage);
   try {
-    const systems = await context.store.listBusinessSystems();
+    const exported = await context.store.transaction(async (transaction) => {
+      const snapshotStore = new (context.store.constructor as typeof import("./async-db").AsyncBusinessStore)(transaction, { clock: context.store.clock, uuid: context.store.uuid });
+      const systems = await snapshotStore.listBusinessSystems();
+      const documents: Array<{ id: string; document: Record<string, unknown> }> = [];
+      for (const system of systems) {
+        const document = await exportAsyncBusinessSystem(snapshotStore, system.id, context.readSecret ?? (async () => undefined), context.fallbackGraph);
+        if (document) documents.push({ id: system.id, document: JSON.parse(JSON.stringify(document)) as Record<string, unknown> });
+      }
+      return documents;
+    });
     const systemFiles: PlatformBackupManifest["systems"] = [];
     const blobMap = new Map<string, { digest: string; path: string; size: number }>();
     await mkdir(join(stage, "systems"));
     await mkdir(join(stage, "blobs"));
-    for (let index = 0; index < systems.length; index += 1) {
-      const system = systems[index];
-      const document = await exportAsyncBusinessSystem(context.store, system.id, context.readSecret ?? (async () => undefined), context.fallbackGraph);
-      if (!document) continue;
+    for (let index = 0; index < exported.length; index += 1) {
+      const system = exported[index];
+      const document = system.document;
       const path = `systems/${String(index + 1).padStart(6, "0")}.json`;
       const portableDocument = JSON.parse(JSON.stringify(document)) as Record<string, unknown>;
       const bytes = new TextEncoder().encode(`${canonicalJson(portableDocument)}\n`);
