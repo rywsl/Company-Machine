@@ -43,7 +43,6 @@ test("platform backup exports and restores multiple business systems with CAS cl
     rmSync(sourceRoot, { recursive: true, force: true }); rmSync(targetRoot, { recursive: true, force: true });
   }
 });
-
 test("platform restore rolls back all systems and newly staged blobs on import failure", async () => {
   const sourceRoot = mkdtempSync(join(tmpdir(), "mao-platform-rollback-source-"));
   const targetRoot = mkdtempSync(join(tmpdir(), "mao-platform-rollback-target-"));
