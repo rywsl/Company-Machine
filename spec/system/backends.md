@@ -122,6 +122,12 @@ Legacy station 的核心 Job 状态现在也提供 `AsyncJobRepository` Promise-
 
 `AsyncReceiptRepository` 为 Legacy Sink 回执提供 Promise-only 边界。它覆盖 claim、publish、settle、void、get、list 和按 Job 查询，按 `station_name`、`idempotency_key`、`status` 建立跨数据库唯一约束，并在并发唯一冲突回滚后重新读取现有回执，保持 verified duplicate、active conflict 和 failed unverified 的状态语义。它不包装同步 `ReceiptStore`，发布路径必须通过参数化 SQL 和活动异步事务执行。
 
+`AsyncSchedulerRepository` 为 Legacy Scheduler 和 TriggerEngine 提供 Promise-only 状态边界。它覆盖队列入队、幂等 dispatch、资源 claim/release、死信、Bean pending、触发游标、Bean fire 去重、cron fire 时间窗口和 Bean quarantine/release。它不在数据库内执行脚本或模型调用，调度协调器只消费这些持久化状态并通过异步 Runner 派发。
+
+`AsyncLineRunner` 负责 Promise-only Run/Job 的最小执行协调。它从 `RunPlan` 读取固定节点和依赖，使用 `AsyncJobRepository` 创建待执行 Job，通过 `AsyncRunRepository` 提交和结算节点，并在所有节点完成后写入 Run 输出。动态 Planner、Map、Switch、Until 和 Subline 的扩展节点继续通过同一 Run repository 附加，不能把同步 `LineRunner` 注入远程生产控制面。
+
+`AsyncJobCache` 为 Transform/Converter 缓存提供 Promise-only 物料键、绑定、命中、失效和解释接口。缓存命中只接受已封存且未过期的 Bean，失效范围和内容键通过参数绑定写入。它复用 `AsyncJobRepository` 的 Job 状态，不把同步 `JobCache` 或 SQLite JSON 查询带入远程 provider。
+
 平台级 `mao-platform-backup/1` 通过 `factory platform backup` CLI 和 Promise-only HTTP 路由提供统一入口。CLI 支持 `create`、`verify` 和 `restore`，HTTP 路由使用 `MAO_PLATFORM_BACKUP_ROOT` 下的安全名称保存包，禁止把外部路径直接作为文件目标。创建、校验和恢复均使用活动 BlobProvider 与 AsyncStateProvider，UI 可将返回的清单、状态和导入结果转换为业务卡片。
 
 AsyncDeliveryWebhookManager 只能调用 AsyncBusinessStore 的交付 Repository 方法，订阅、投递、重试和回执 SQL 由 Repository 固定模板统一执行。交付管理器不直接持有异步数据库连接。
