@@ -112,8 +112,8 @@ export class AsyncReceiptRepository {
       }
       const at = utcIso(this.clock.now());
       const id = this.ids?.new("rc") ?? randomUuid();
-      await db.query("INSERT INTO receipts (id,station_name,station,idempotency_key,job_id,run_id,inputs,status,verify_method,created_at,updated_at) VALUES (?,?,?,?,?,?,?,'claimed',?,?,?)")
-        .run(id, stationName, station, key, jobId, runId ?? null, canonicalJson(inputs), verifyMethod, at, at);
+      await db.query("INSERT INTO receipts (id,station_name,station,idempotency_key,job_id,run_id,inputs,status,locator,items,verify_method,created_at,updated_at) VALUES (?,?,?,?,?,?,?,'claimed',?, ?,?,?,?)")
+        .run(id, stationName, station, key, jobId, runId ?? null, canonicalJson(inputs), "{}", "[]", verifyMethod, at, at);
       return { kind: "new", receipt: await this.getWith(db, id) };
       });
     } catch (error) {
