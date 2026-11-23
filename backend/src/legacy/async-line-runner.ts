@@ -10,6 +10,7 @@ import { switchTargets } from "./dynamic-switch";
 import { mapCount, mapFamily } from "./dynamic-map";
 import { restoreSubline } from "./dynamic-subline";
 import { untilIteration } from "./dynamic-until";
+import type { Job } from "./jobs";
 
 type PortIds = Record<string, string[]>;
 type JsonObject = Record<string, unknown>;
@@ -33,7 +34,14 @@ function nodeInputs(run: Run, node: PlanNode, nodes: ReadonlyMap<string, RunNode
  * AsyncRunRepository without introducing synchronous SQL.
  */
 export class AsyncLineRunner {
-  constructor(readonly runs: AsyncRunRepository, readonly jobs: AsyncJobRepository, readonly clock: Clock, readonly ids: IdSource, readonly materialValue: (id: string) => Promise<unknown> = async (id) => ({ id })) {}
+  constructor(
+    readonly runs: AsyncRunRepository,
+    readonly jobs: AsyncJobRepository,
+    readonly clock: Clock,
+    readonly ids: IdSource,
+    readonly materialValue: (id: string) => Promise<unknown> = async (id) => ({ id }),
+    readonly planResolver?: (id: string) => Promise<RunPlan>,
+  ) {}
 
   async start(plan: RunPlan, options: { inputs: Record<string, string | readonly string[]>; budgetCapUsd?: number; trigger?: JsonObject; sinkMode?: "execute" | "dry-run" }): Promise<Run> {
     return this.runs.create(plan, options);
@@ -41,7 +49,7 @@ export class AsyncLineRunner {
 
   async tick(runId: string): Promise<string[]> {
     let run = await this.runs.get(runId);
-    const plan = await this.runs.plan(runId);
+    let plan = await this.runs.executionPlan(runId);
     if (run.state === "PENDING") run = await this.runs.transition(runId, "RUNNING");
     if (["SUCCEEDED", "FAILED", "CANCELLED"].includes(run.state)) return [];
     let nodes = new Map((await this.runs.nodes(runId)).map((node) => [node.nodeId, node]));
@@ -50,6 +58,18 @@ export class AsyncLineRunner {
       const job = await this.jobs.get(node.jobId);
       if (job.state === "SEALED" || job.state === "DEAD") nodes.set(node.nodeId, await this.runs.settleNode(runId, node.nodeId, job));
     }
+    for (const planned of plan.nodes) {
+      if (planned.role !== "planner") continue;
+      const node = nodes.get(planned.id);
+      if (!node || node.state !== "DONE" || !node.jobId || !this.planResolver) continue;
+      const job = await this.jobs.get(node.jobId);
+      if (job.state !== "SEALED") continue;
+      const refs = job.outputs.plan ?? [];
+      if (refs.length !== 1) throw new FactoryError("PLAN_INVALID", "planner 必须产出一个 plan 物料", { node: planned.id, count: refs.length });
+      const generated = await this.planResolver(refs[0]!);
+      await this.runs.attachPlannerOutput(runId, planned.id, job as Pick<Job, "id" | "state" | "epoch" | "outputs" | "costUsd">, refs[0]!, generated);
+    }
+    plan = await this.runs.executionPlan(runId);
     nodes = new Map((await this.runs.nodes(runId)).map((node) => [node.nodeId, node]));
     const submitted: string[] = [];
     for (const planned of plan.nodes) {

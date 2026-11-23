@@ -116,7 +116,7 @@ export interface KmsProvider {
 
 Legacy station 的核心 Job 状态现在也提供 `AsyncJobRepository` Promise-only 边界。它复用现有 `jobs`、`job_events` 和 `legacy_sequences` 表，使用参数绑定、事务和相同的状态迁移规则，恢复 `JOB_STATE_INVALID` 等领域错误。新的异步生产协调器应通过该 repository 访问 Job 状态，不能把 `AsyncStateDatabase` 包装成同步 `StateDatabase`。`JobStore`、`RunStore`、`Warehouse`、`ReceiptStore`、`Scheduler` 和 `TriggerEngine` 的同步 API 仍属于显式的本地 Legacy 兼容层，远程生产控制面不得隐式加载它们。其余 Legacy repository 按同一方式迁移后，才能移除该兼容边界。
 
-`AsyncRunRepository` 为 Legacy Run 提供同一 Promise-only 边界。它覆盖 Run 创建、计划摘要校验、节点读取、事件分页、状态迁移和并发序号分配，并复用 `runs`、`run_nodes`、`run_node_jobs`、`events` 与 `legacy_sequences` 表。它不包装同步 `RunStore`，PostgreSQL、MySQL 的索引和重复迁移差异只在异步初始化边界处理。预算预留、动态子产线、Planner 附加计划、Warehouse 和 Sink 仍需继续迁移到同一接口后，Legacy 全量异步化才算完成。
+`AsyncRunRepository` 为 Legacy Run 提供同一 Promise-only 边界。它覆盖 Run 创建、计划摘要校验、节点读取、事件分页、状态迁移和并发序号分配，并复用 `runs`、`run_nodes`、`run_node_jobs`、`events` 与 `legacy_sequences` 表。它不包装同步 `RunStore`，PostgreSQL、MySQL 的索引和重复迁移差异只在异步初始化边界处理。它还负责校验已编译 Planner 计划的 line、epoch 和 digest，写入 `run_plan_attachments` 并恢复附加节点。Planner 计划由外部 resolver 提供，异步边界不自行调用 Registry `compilePlan`。
 
 `AsyncWarehouse` 为 Legacy Bean、CAS 和血缘提供 Promise-only 边界。它逐语句初始化 `beans`、`payload_files`、`seals`、`lineage` 和 `bean_labels`，兼容旧版 `payload_files.position`，并通过参数绑定执行 Bean 登记、内容寻址、列表过滤、批量封存、facts 冲突检查、血缘替换和双向遍历。`warehouse_sequences` 负责跨 provider 的封存序号，并从旧版整数 `seals.id` 的最大值继续。文件写入、物化和校验只通过活动 `BlobProvider` 或平台管理的本地 CAS 目录完成。它不包装同步 `Warehouse`，远程生产控制面应使用 `AsyncWarehouse`，直到 Sink、Runner 和其余 Legacy 协调器完成同一边界迁移。
 
@@ -126,7 +126,7 @@ Legacy station 的核心 Job 状态现在也提供 `AsyncJobRepository` Promise-
 
 `AsyncLineRunner` 负责 Promise-only Run/Job 的最小执行协调。它从 `RunPlan` 读取固定节点和依赖，使用 `AsyncJobRepository` 创建待执行 Job，通过 `AsyncRunRepository` 提交和结算节点，并在所有节点完成后写入 Run 输出。动态 Map、Switch、Until 和 Subline 的扩展节点通过同一 Run repository 展开、调度和聚合，不能把同步 `LineRunner` 注入远程生产控制面。
 
-当前异步 Runner 已实现 Switch 的来源读取、条件选择、未选分支跳过和选中分支执行，也支持按来源列表展开 Map、限制并行度、恢复已展开实例和聚合站点输出。Until 支持按 `max_iter` 持久化迭代节点、恢复中断迭代并使用物料值求值条件。Subline 支持冻结子计划、子 Run 递归派发、终态结算和输出传递。Planner 的异步扩展尚未接入，远程生产路径不会隐式回退到同步动态执行器。
+当前异步 Runner 已实现 Switch 的来源读取、条件选择、未选分支跳过和选中分支执行，也支持按来源列表展开 Map、限制并行度、恢复已展开实例和聚合站点输出。Until 支持按 `max_iter` 持久化迭代节点、恢复中断迭代并使用物料值求值条件。Subline 支持冻结子计划、子 Run 递归派发、终态结算和输出传递。Planner 支持在 Job 产出已登记的冻结计划物料后通过 resolver 挂接附加节点，并在重启后恢复。远程生产路径不会隐式回退到同步动态执行器。
 
 `AsyncJobCache` 为 Transform/Converter 缓存提供 Promise-only 物料键、绑定、命中、失效和解释接口。缓存命中只接受已封存且未过期的 Bean，失效范围和内容键通过参数绑定写入。它复用 `AsyncJobRepository` 的 Job 状态，不把同步 `JobCache` 或 SQLite JSON 查询带入远程 provider。
 

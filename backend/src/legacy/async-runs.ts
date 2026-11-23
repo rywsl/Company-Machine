@@ -2,7 +2,9 @@ import type { AsyncStateDatabase } from "../state-database";
 import { FactoryError } from "./errors";
 import { canonicalJson, digestBytes, utcIso, type Clock, type IdSource } from "./foundation";
 import { RunPlan } from "./runplan";
+import type { Job } from "./jobs";
 import type { NodeState, Run, RunEvent, RunNode, RunState } from "./runs";
+import { attachedPlanNodes } from "./dynamic-plan";
 import { insertIgnore } from "../sql";
 
 type PortIds = Record<string, string[]>;
@@ -204,6 +206,63 @@ export class AsyncRunRepository {
     } catch (error) { throw new FactoryError("RUN_PLAN_INVALID", "无法恢复 run 的持久化计划", { runId: id, reason: String(error) }); }
   }
 
+  async executionPlan(id: string): Promise<RunPlan> {
+    const run = await this.get(id);
+    const original = await this.plan(id);
+    const attachments = await this.db.query<{ node_id: string; plan: string; digest: string }>(
+      "SELECT node_id,plan,digest FROM run_plan_attachments WHERE run_id=? ORDER BY node_id",
+    ).all(id);
+    if (!attachments.length) return original;
+    const appended = attachments.flatMap((row) => {
+      try {
+        const wire = RunPlan.fromJSON(JSON.parse(row.plan));
+        const digest = digestBytes(new TextEncoder().encode(row.plan));
+        if (wire.line === run.line && wire.epoch === run.epoch && digest === row.digest) return attachedPlanNodes(row.node_id, wire);
+      } catch {
+        // The persisted attachment is reported using its owning Run and node.
+      }
+      throw new FactoryError("RUN_PLAN_INVALID", "无法恢复 planner 附加计划", { run: id, node: row.node_id });
+    });
+    return new RunPlan({ ...original, nodes: [...original.nodes, ...appended] });
+  }
+
+  async attachPlannerOutput(runId: string, nodeId: string, job: Pick<Job, "id" | "state" | "epoch" | "outputs" | "costUsd">, beanId: string, plan: RunPlan): Promise<RunNode> {
+    return this.db.transaction(async (db) => {
+      const run = await this.getWith(db, runId);
+      const node = await this.nodeWith(db, runId, nodeId);
+      if (job.state !== "SEALED" || node.state !== "DONE" || node.jobId !== job.id || job.epoch !== run.epoch
+        || plan.epoch !== run.epoch || plan.line !== run.line || run.state !== "RUNNING") {
+        throw new FactoryError("RUN_STATE_INVALID", "异步 planner 计划不能挂接", { runId, nodeId, jobId: job.id });
+      }
+      const wire = canonicalJson(plan.toJSON());
+      const digest = digestBytes(new TextEncoder().encode(wire));
+      const existing = await db.query<{ digest: string }>("SELECT digest FROM run_plan_attachments WHERE run_id=? AND node_id=?").get(runId, nodeId);
+      if (existing) {
+        if (existing.digest !== digest) throw new FactoryError("RUN_PLAN_INVALID", "planner 附加计划摘要冲突", { run: runId, node: nodeId });
+        return node;
+      }
+      const owners = new Map(plan.nodes.flatMap((member) => member.map?.family.map(({ id }) => [id, member.id] as const) ?? []));
+      const reserves = new Map<string, number>();
+      for (const [id, usd] of plan.budgetItems) {
+        const owner = owners.get(id) ?? id;
+        reserves.set(`${nodeId}/${owner}`, (reserves.get(`${nodeId}/${owner}`) ?? 0) + usd);
+      }
+      const attached = attachedPlanNodes(nodeId, plan);
+      const total = attached.reduce((sum, member) => sum + (reserves.get(member.id) ?? 0), 0);
+      if (run.spentUsd + run.reservedUsd + total > run.budgetCapUsd + Number.EPSILON * Math.max(run.budgetCapUsd, run.spentUsd + run.reservedUsd + total) * 8) {
+        throw new FactoryError("RUN_BUDGET_EXHAUSTED", "planner 附加计划超出 run 预算", { runId, nodeId, need: total, cap: run.budgetCapUsd });
+      }
+      const now = this.now();
+      await db.query("INSERT INTO run_plan_attachments(run_id,node_id,plan,digest) VALUES (?,?,?,?)").run(runId, nodeId, wire, digest);
+      const next = await db.query<{ ord: number }>("SELECT COALESCE(MAX(ord),-1)+1 AS ord FROM run_nodes WHERE run_id=?").get();
+      const insert = db.query("INSERT INTO run_nodes(run_id,node_id,ord,state,reserved_usd,updated_at) VALUES (?,?,?,'WAITING',?,?)");
+      for (const [index, member] of attached.entries()) await insert.run(runId, member.id, Number(next?.ord ?? 0) + index, reserves.get(member.id) ?? 0, now);
+      if (total) await db.query("UPDATE runs SET reserved_usd=reserved_usd+?,updated_at=? WHERE id=?").run(total, now, runId);
+      await this.event(db, runId, "run.plan", { node: nodeId, plan: beanId, digest }, now);
+      return this.nodeWith(db, runId, nodeId);
+    });
+  }
+
   async nodes(id: string): Promise<RunNode[]> {
     await this.get(id);
     return (await this.db.query<NodeRow>("SELECT * FROM run_nodes WHERE run_id=? ORDER BY ord").all(id)).map(decodeNode);
@@ -224,7 +283,8 @@ export class AsyncRunRepository {
         throw new FactoryError("RUN_STATE_INVALID", "当前运行状态不允许提交节点", { runId, nodeId, state: run.state, nodeState: node.state });
       }
       if (!Number.isFinite(reservedUsd) || reservedUsd < 0) throw new FactoryError("RUN_BUDGET_INVALID", "节点预算不合法", { runId, nodeId, reservedUsd });
-      const projected = run.spentUsd + run.reservedUsd + reservedUsd;
+      const deltaReserved = reservedUsd - node.reservedUsd;
+      const projected = run.spentUsd + run.reservedUsd + deltaReserved;
       if (!Number.isFinite(projected) || projected > run.budgetCapUsd + Number.EPSILON * Math.max(run.budgetCapUsd, projected) * 8) {
         throw new FactoryError("RUN_BUDGET_EXHAUSTED", "预留会超出 run 预算", { runId, nodeId, reservedUsd, cap: run.budgetCapUsd });
       }
@@ -232,7 +292,7 @@ export class AsyncRunRepository {
       await db.query("UPDATE run_nodes SET state='SUBMITTED',job_id=?,params=?,reserved_usd=?,updated_at=? WHERE run_id=? AND node_id=?")
         .run(patch.jobId, canonicalJson(patch.params ?? {}), reservedUsd, now, runId, nodeId);
       await db.query("INSERT INTO run_node_jobs(run_id,node_id,job_id,created_at) VALUES (?,?,?,?)").run(runId, nodeId, patch.jobId, now);
-      await db.query("UPDATE runs SET reserved_usd=reserved_usd+?,updated_at=? WHERE id=?").run(reservedUsd, now, runId);
+      await db.query("UPDATE runs SET reserved_usd=reserved_usd+?,updated_at=? WHERE id=?").run(deltaReserved, now, runId);
       await this.event(db, runId, "run.node", { node: nodeId, from: node.state, to: "SUBMITTED", job: patch.jobId }, now);
       return this.nodeWith(db, runId, nodeId);
     });

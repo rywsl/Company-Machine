@@ -17,6 +17,7 @@ import { AsyncSchedulerRepository } from "./legacy/async-scheduler";
 import { AsyncJobCache } from "./legacy/async-cache";
 import { AsyncLineRunner } from "./legacy/async-line-runner";
 import { RandomIds, SystemClock, type Clock, type IdSource } from "./legacy/foundation";
+import type { RunPlan } from "./legacy/runplan";
 
 export interface AsyncCoordinatorOptions {
   store: AsyncBusinessStore;
@@ -51,6 +52,7 @@ export async function createAsyncLegacyRuntime(options: {
   root: string;
   clock?: Clock;
   ids?: IdSource;
+  planResolver?: (id: string) => Promise<RunPlan>;
 }): Promise<AsyncLegacyRuntime> {
   const clock = options.clock ?? new SystemClock();
   const ids = options.ids ?? new RandomIds();
@@ -61,7 +63,7 @@ export async function createAsyncLegacyRuntime(options: {
   const receipts = await AsyncReceiptRepository.open(database, clock, ids);
   const scheduler = await AsyncSchedulerRepository.open(database, clock, ids);
   const cache = await AsyncJobCache.open(database, clock, ids);
-  const lineRunner = new AsyncLineRunner(runs, jobs, clock, ids, async (id) => warehouse.get(id));
+  const lineRunner = new AsyncLineRunner(runs, jobs, clock, ids, async (id) => warehouse.get(id), options.planResolver);
   return {
     jobs, runs, warehouse, receipts, scheduler, cache, lineRunner,
     dispatchRun: (runId) => lineRunner.tick(runId),

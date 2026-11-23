@@ -182,3 +182,40 @@ test("Promise-only line runner resumes Until iterations and completes on a later
   expect((await runs.nodes(run.id)).find((node) => node.nodeId === "repeat")?.params).toEqual({ attempt: 2 });
   await database.close();
 });
+
+test("Promise-only line runner attaches and resumes a compiled Planner plan", async () => {
+  const provider = new BunSqliteStateProvider({ dsn: "sqlite://:memory:" });
+  const database = AsyncProviderStateDatabase.from(provider);
+  const clock = new FakeClock();
+  const ids = new CounterIds();
+  const runs = await AsyncRunRepository.open(database, clock, ids);
+  const jobs = await AsyncJobRepository.open(database, clock, ids);
+  const generated = new RunPlan({
+    line: "Line:async-planner@1.0", epoch: "epoch-async", inputs: { source: "text@1.0" }, inputRequires: {},
+    budgetCapUsd: 1, budgetItems: [["generated", 1]], outputs: { result: ["generated", "result"] }, keep: [],
+    nodes: [{ id: "generated", kind: "station", step: "generated", station: "Station:generated@1.0", role: "worker", params: {}, templated: [], inputs: [{ port: "source", source: "input", node: "", outPort: "source" }], deps: [], budgetUsd: 1, implicit: false, resolution: null }],
+  });
+  const plan = new RunPlan({
+    line: generated.line, epoch: generated.epoch, inputs: generated.inputs, inputRequires: {}, budgetCapUsd: 2,
+    budgetItems: [["planner", 1]], outputs: { result: ["planner/generated", "result"] }, keep: [],
+    nodes: [{ id: "planner", kind: "station", step: "planner", station: "Station:planner@1.0", role: "planner", params: {}, templated: [], inputs: [{ port: "source", source: "input", node: "", outPort: "source" }], deps: [], budgetUsd: 1, implicit: false, resolution: null }],
+  });
+  const resolver = async (id: string): Promise<RunPlan> => id === "plan-bean" ? generated : (() => { throw new Error("unknown plan material"); })();
+  const runner = new AsyncLineRunner(runs, jobs, clock, ids, async (id) => ({ id }), resolver);
+  const run = await runner.start(plan, { inputs: { source: "seed" }, budgetCapUsd: 2 });
+  const plannerJobs = await runner.tick(run.id);
+  expect(plannerJobs).toHaveLength(1);
+  const plannerNode = (await runs.nodes(run.id)).find((node) => node.nodeId === "planner")!;
+  await jobs.transition(plannerNode.jobId!, "SEALED", { outputs: { plan: ["plan-bean"] } });
+  const generatedJobs = await runner.tick(run.id);
+  expect(generatedJobs).toHaveLength(1);
+  expect((await runs.executionPlan(run.id)).nodes.map((node) => node.id)).toContain("planner/generated");
+  const resumed = new AsyncLineRunner(runs, jobs, clock, ids, async (id) => ({ id }), resolver);
+  const generatedNode = (await runs.nodes(run.id)).find((node) => node.nodeId === "planner/generated")!;
+  expect(generatedNode.state).toBe("SUBMITTED");
+  expect(await resumed.tick(run.id)).toEqual([]);
+  await jobs.transition(generatedNode.jobId!, "SEALED", { outputs: { result: ["final"] } });
+  await resumed.tick(run.id);
+  expect((await runs.get(run.id)).state).toBe("SUCCEEDED");
+  await database.close();
+});
