@@ -1,6 +1,7 @@
 import { statSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { createApp, startServer, validateDag } from "./server";
+import { startAsyncServer } from "./async-server";
 import { SqliteStore } from "./db";
 import { checkRegistry, type RegistryCheckResult } from "../mrl/factory";
 import { Context } from "./legacy/context";
@@ -123,6 +124,13 @@ function requireAsyncRemoteProductionState(): void {
   }
 }
 
+function rejectSynchronousRemoteCliControl(): void {
+  const config = resolveStorageProviderConfig(process.env);
+  if (config.state === "sqlite") return;
+  requireAsyncRemoteProductionState();
+  throw new ProviderError("PROVIDER_CONFIG_INVALID", "production remote CLI control commands require the async HTTP control plane", { state: config.state, required: "MAO_ASYNC_SQL=1" });
+}
+
 function runRegistryCli(args: string[]): number {
   const [operation, root, ...options] = args;
   if (args.length === 1 && (operation === "help" || operation === "--help")) {
@@ -195,11 +203,19 @@ async function runCommand(argv: string[]): Promise<number> {
     return 0;
   }
   if (command === "serve") {
+    const config = resolveStorageProviderConfig(process.env);
+    if (config.state !== "sqlite") {
+      requireAsyncRemoteProductionState();
+      const started = await startAsyncServer({ port: Number(process.env.PORT ?? 3000) });
+      console.log(`Bun async control plane listening on ${started.server.url}`);
+      return 0;
+    }
     const started = startServer({ port: Number(process.env.PORT ?? 3000) });
     console.log(`Bun control plane listening on ${started.server.url}`);
     return 0;
   }
 
+  if (process.env.MAO_STORAGE_MODE === "production") rejectSynchronousRemoteCliControl();
   const app = createApp({ dispatchWork: false });
   try {
     if (command === "runtime") {

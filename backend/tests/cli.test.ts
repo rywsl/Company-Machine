@@ -71,6 +71,10 @@ test("production remote business CLI refuses the synchronous SQL path", async ()
     const result = await capture(() => main(["business", "export", "system"]));
     expect(result.code).toBe(4);
     expect(result.errors[0]).toContain("MAO_ASYNC_SQL=1");
+    process.env.MAO_ASYNC_SQL = "1";
+    const remoteControl = await capture(() => main(["business", "units", "system"]));
+    expect(remoteControl.code).toBe(4);
+    expect(remoteControl.errors[0]).toContain("async HTTP control plane");
   } finally {
     for (const name of names) {
       if (previous[name] === undefined) delete process.env[name];
