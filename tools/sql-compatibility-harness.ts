@@ -235,16 +235,19 @@ async function runAsyncLegacyBusinessPath(provider: AsyncStateProvider, root: st
   if ((await Bun.file(join(materialized, "payload", "input.txt")).text()) !== "async warehouse compatibility\n") throw new Error("async warehouse materialize path failed");
   if ((await warehouse.verify()).length !== 0) throw new Error("async warehouse verify path failed");
   const receipts = await AsyncReceiptRepository.open(database, new FakeClock(), new RandomIds());
-  const claimed = await receipts.claim({ station: "Station:async-sink@1.0", key: "async-receipt-1", jobId: "async-warehouse-job", inputs: { source: [input.id] }, verifyMethod: "harness" });
+  const receiptKey = `async-receipt-${randomUUID()}`;
+  const claimed = await receipts.claim({ station: "Station:async-sink@1.0", key: `${receiptKey}-1`, jobId: "async-warehouse-job", inputs: { source: [input.id] }, verifyMethod: "harness" });
   const published = await receipts.publish(claimed.receipt.id, { target: "compatibility", locator: { id: "async-1" }, items: [{ bean: input.id, locator: "async-1" }] });
   await receipts.settle(published.id, { ok: true, detail: "verified" });
-  const duplicate = await receipts.claim({ station: "Station:async-sink@1.0", key: "async-receipt-1", jobId: "async-warehouse-job-2", inputs: {}, verifyMethod: "harness" });
+  const duplicate = await receipts.claim({ station: "Station:async-sink@1.0", key: `${receiptKey}-1`, jobId: "async-warehouse-job-2", inputs: {}, verifyMethod: "harness" });
   if (duplicate.kind !== "duplicate") throw new Error("async receipt idempotency path failed");
-  const failed = await receipts.claim({ station: "Station:async-sink@1.0", key: "async-receipt-2", jobId: "async-warehouse-job-3", inputs: {}, verifyMethod: "harness" });
+  const failed = await receipts.claim({ station: "Station:async-sink@1.0", key: `${receiptKey}-2`, jobId: "async-warehouse-job-3", inputs: {}, verifyMethod: "harness" });
   await receipts.publish(failed.receipt.id, { target: "compatibility", locator: {} });
   await receipts.settle(failed.receipt.id, { ok: false, detail: "rejected" });
   await receipts.void(failed.receipt.id, { by: "harness", reason: "cleanup" });
-  if ((await receipts.list({ station: "async-sink" })).length !== 2) throw new Error("async receipt list path failed");
+  const listed = await receipts.list({ station: "async-sink" });
+  if (!listed.some((receipt) => receipt.id === published.id && receipt.status === "verified")
+    || !listed.some((receipt) => receipt.id === failed.receipt.id && receipt.status === "void")) throw new Error("async receipt list path failed");
   return 13;
 }
 

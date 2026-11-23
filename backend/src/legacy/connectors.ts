@@ -80,7 +80,7 @@ export function recordSourceProvenance(context: Context, job: Job, outputs: Job[
 }
 
 function stateError(receipt: Receipt, op: string): FactoryError {
-  return new FactoryError("RECEIPT_STATE_INVALID", "回执状态不允许执行此操作", { receipt: receipt.id, status: receipt.status, op });
+  return new FactoryError("RECEIPT_STATE_INVALID", `回执状态 ${receipt.status} 不允许执行 ${op}`, { receipt: receipt.id, status: receipt.status, op });
 }
 
 export class ReceiptStore {
