@@ -20,6 +20,7 @@ import { ReceiptStore } from "../backend/src/legacy/connectors";
 import { Scheduler } from "../backend/src/legacy/scheduler";
 import { TriggerEngine } from "../backend/src/legacy/triggers";
 import { AsyncRunRepository } from "../backend/src/legacy/async-runs";
+import { AsyncWarehouse } from "../backend/src/legacy/async-warehouse";
 
 type DatabaseKind = "sqlite" | "postgres" | "mysql";
 type HarnessReport = {
@@ -205,7 +206,7 @@ async function runLegacyBusinessPath(kind: DatabaseKind, root: string, env: Node
   }
 }
 
-async function runAsyncLegacyBusinessPath(provider: AsyncStateProvider): Promise<number> {
+async function runAsyncLegacyBusinessPath(provider: AsyncStateProvider, root: string): Promise<number> {
   const database = AsyncProviderStateDatabase.from(provider);
   const repository = await AsyncRunRepository.open(database, new FakeClock(), new RandomIds());
   const plan = new RunPlan({
@@ -218,7 +219,21 @@ async function runAsyncLegacyBusinessPath(provider: AsyncStateProvider): Promise
   const events = (await Promise.all(runs.map((run) => repository.events(run.id)))).flat();
   if (events.length !== 5 || new Set(events.map((event) => event.seq)).size !== 5) throw new Error("async legacy run event path failed");
   if ((await repository.plan(runs[0].id)).digest() !== plan.digest()) throw new Error("async legacy plan path failed");
-  return 3;
+  const warehouse = await AsyncWarehouse.open(join(root, "async-warehouse"), database, new FakeClock(), new RandomIds(), new LocalBlobProvider(join(root, "async-legacy-cas")));
+  const inputPath = join(root, "async-warehouse-input.txt");
+  await Bun.write(inputPath, "async warehouse compatibility\n");
+  const input = await warehouse.add({ type: "text@1.0", meta: { source: "sql-compatibility" }, files: { "input.txt": inputPath } });
+  const output = await warehouse.add({ type: "text@1.0", files: {} });
+  const reportDigest = `sha256:${"c".repeat(64)}`;
+  await warehouse.sealMany([[input.id, { chars: 29 }], [output.id, { chars: 0 }]], "async-warehouse-job", reportDigest);
+  await warehouse.recordLineage("async-warehouse-job", { source: [input.id] }, { result: [output.id] });
+  const trace = await warehouse.lineage(output.id, "up");
+  if (trace.jobs.length !== 1 || trace.jobs[0]?.jobId !== "async-warehouse-job") throw new Error("async warehouse lineage path failed");
+  const materialized = join(root, "async-warehouse-materialized");
+  await warehouse.materialize(input.id, materialized, "bean");
+  if ((await Bun.file(join(materialized, "payload", "input.txt")).text()) !== "async warehouse compatibility\n") throw new Error("async warehouse materialize path failed");
+  if ((await warehouse.verify()).length !== 0) throw new Error("async warehouse verify path failed");
+  return 8;
 }
 
 export async function runCompatibility(kind: DatabaseKind, env: NodeJS.ProcessEnv = process.env): Promise<HarnessReport> {
@@ -227,6 +242,7 @@ export async function runCompatibility(kind: DatabaseKind, env: NodeJS.ProcessEn
     Bun.file(join(import.meta.dir, "..", "backend", "src", "async-db.ts")).text(),
     Bun.file(join(import.meta.dir, "..", "backend", "src", "legacy", "async-repositories.ts")).text(),
     Bun.file(join(import.meta.dir, "..", "backend", "src", "legacy", "async-runs.ts")).text(),
+    Bun.file(join(import.meta.dir, "..", "backend", "src", "legacy", "async-warehouse.ts")).text(),
   ]);
   const migrationDigest = hash(migrationSources.join("\n"));
   const report: HarnessReport = {
@@ -261,7 +277,7 @@ export async function runCompatibility(kind: DatabaseKind, env: NodeJS.ProcessEn
     report.tests.passed += 1;
     report.business_paths.passed = await runBusinessPath(store, root);
     report.business_paths.passed += await runLegacyBusinessPath(kind, root, env);
-    report.business_paths.passed += await runAsyncLegacyBusinessPath(provider);
+    report.business_paths.passed += await runAsyncLegacyBusinessPath(provider, root);
     report.tests.passed += report.business_paths.passed;
   } catch (error) {
     report.tests.failed += 1; report.business_paths.failed += 1;
