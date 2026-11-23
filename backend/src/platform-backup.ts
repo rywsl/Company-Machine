@@ -208,4 +208,3 @@ export async function restorePlatformBackup(destination: string, context: Platfo
     throw error;
   }
 }
-

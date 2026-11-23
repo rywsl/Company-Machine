@@ -82,4 +82,3 @@ test("platform verification rejects manifest path traversal", async () => {
     expect((await verifyPlatformBackup(root)).ok).toBe(false);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
-
