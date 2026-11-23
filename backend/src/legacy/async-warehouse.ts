@@ -100,6 +100,10 @@ export class AsyncWarehouse {
     const max = Number(existingMax?.max);
     if (Number.isFinite(max) && max > 0) {
       await this.db.query("UPDATE warehouse_sequences SET value=CASE WHEN value<? THEN ? ELSE value END WHERE name=?").run(max, max, "seals");
+      if (dialect === "postgres") {
+        const sequence = await this.db.query<{ sequence: string | null }>("SELECT pg_get_serial_sequence(?,?) AS sequence").get("seals", "id");
+        if (sequence?.sequence) await this.db.query("SELECT setval(?,?)").get(sequence.sequence, max);
+      }
     }
     try { await this.db.exec("ALTER TABLE payload_files ADD COLUMN position INTEGER"); } catch (error) {
       const detail = error && typeof error === "object" && "detail" in error && (error as { detail?: { reason?: unknown } }).detail?.reason;

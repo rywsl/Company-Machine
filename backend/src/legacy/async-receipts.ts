@@ -73,14 +73,16 @@ export class AsyncReceiptRepository {
       CREATE TABLE IF NOT EXISTS receipts (
         id VARCHAR(255) PRIMARY KEY, station_name VARCHAR(255) NOT NULL, station VARCHAR(255) NOT NULL,
         idempotency_key VARCHAR(255) NOT NULL, job_id VARCHAR(255) NOT NULL, run_id VARCHAR(255), inputs TEXT NOT NULL,
-        status VARCHAR(32) NOT NULL, target TEXT, locator TEXT NOT NULL DEFAULT '{}', items TEXT NOT NULL DEFAULT '[]', note TEXT,
+        status VARCHAR(32) NOT NULL, target TEXT, locator TEXT NOT NULL, items TEXT NOT NULL, note TEXT,
         verify_method VARCHAR(255) NOT NULL, verify_detail TEXT, verified_at VARCHAR(64), voided_by VARCHAR(255), void_reason TEXT,
         created_at TEXT NOT NULL, updated_at TEXT NOT NULL
       );
     `;
     for (const statement of splitSqlScript(schema)) await this.db.exec(statement);
     try {
-      await this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS receipts_idem ON receipts(station_name,idempotency_key,status)");
+      await this.db.exec(this.db.dialect === "mysql"
+        ? "CREATE UNIQUE INDEX receipts_idem ON receipts(station_name,idempotency_key,status)"
+        : "CREATE UNIQUE INDEX IF NOT EXISTS receipts_idem ON receipts(station_name,idempotency_key,status)");
     } catch (error) {
       const detail = error && typeof error === "object" && "detail" in error && (error as { detail?: { reason?: unknown } }).detail?.reason;
       const message = `${error instanceof Error ? error.message : String(error)} ${String(detail ?? "")}`;
