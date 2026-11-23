@@ -32,6 +32,16 @@ test("SQL policy rejects interpolated values and identifiers", () => {
   expect(problems.every((problem) => problem.includes("参数绑定") || problem.includes("allowlist"))).toBe(true);
 });
 
+test("SQL policy treats generic repository values as tainted", () => {
+  const problems = scan([
+    "const payload = request.body;",
+    "const metadata = request.metadata;",
+    "db.query(`SELECT * FROM materials WHERE payload = '${payload}' AND metadata = '${metadata}'`);",
+  ].join("\n"));
+  expect(problems).toHaveLength(1);
+  expect(problems[0]).toContain("参数绑定");
+});
+
 test("SQL policy permits generated placeholders", () => {
   expect(scan("db.query(`SELECT * FROM users WHERE id IN (${ids.map(() => '?').join(',')})`).all(...ids);")).toEqual([]);
 });
