@@ -85,7 +85,12 @@ export function bindSqlParameters(sql: string, params: readonly unknown[], diale
 }
 
 export function redactSqlDiagnostic(value: string): string {
-  return value
+  const columns: string[] = [];
+  const marked = value.replace(/(\bcolumn\s+)'([A-Za-z_][A-Za-z0-9_]*)'/gi, (_match, prefix: string, column: string) => {
+    const index = columns.push(column) - 1;
+    return `${prefix}__MAO_COLUMN_${index}__`;
+  });
+  return marked
     .replace(/\b(postgres(?:ql)?|mysql):\/\/[^@\s]+@/gi, "$1://[REDACTED]@")
     .replace(/\b(?:password|pwd|token|secret|api[_-]?key)\s*[:=]\s*[^\s,;]+/gi, (match) => `${match.split(/[:=]/, 1)[0]}=[REDACTED]`)
     .replace(/\bBearer\s+[^\s,;]+/gi, "Bearer [REDACTED]")
@@ -93,6 +98,7 @@ export function redactSqlDiagnostic(value: string): string {
     // literals so bound secrets and JSON payloads cannot leak through the
     // provider error detail.
     .replace(/'(?:''|[^'])*'/g, "'[REDACTED]'")
+    .replace(/__MAO_COLUMN_(\d+)__/g, (_match, index: string) => columns[Number(index)] ?? "[COLUMN]")
     .slice(0, 240);
 }
 
