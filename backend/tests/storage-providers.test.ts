@@ -232,6 +232,12 @@ test("SQL CLI provider errors redact DSNs, literals and secret-shaped diagnostic
   expect(redacted).toContain("[REDACTED]");
 });
 
+test("SQL diagnostics preserve harmless column names while redacting values", () => {
+  const redacted = redactSqlDiagnostic("ERROR 1406 Data too long for column 'conversion_payload' at row 1 INSERT ... 'secret-value'");
+  expect(redacted).toContain("conversion_payload");
+  expect(redacted).not.toContain("secret-value");
+});
+
 test("MySQL SQL normalization translates double-quoted legacy identifiers", () => {
   expect(normalizeSql('SELECT "commit" FROM epochs WHERE "commit"=?', "mysql"))
     .toBe("SELECT `commit` FROM epochs WHERE `commit`=?");
