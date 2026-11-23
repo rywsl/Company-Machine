@@ -54,6 +54,13 @@ function splitSqlScript(script: string): string[] {
   return statements;
 }
 
+function errorText(error: unknown): string {
+  if (!(error instanceof Error)) return String(error);
+  const detail = "detail" in error && error.detail && typeof error.detail === "object" && "reason" in error.detail
+    ? String(error.detail.reason) : "";
+  return `${error.message} ${detail}`;
+}
+
 /**
  * Promise-only Legacy job repository.
  *
@@ -89,6 +96,21 @@ export class AsyncJobRepository {
     // the same path. The splitter only recognizes quoted SQL text, which is
     // sufficient for this fixed schema.
     for (const statement of splitSqlScript(schema)) await this.db.exec(statement);
+    for (const [name, definition] of [
+      ["seq", "INTEGER"],
+      ["run_value", "TEXT"],
+      ["idempotency_key", "TEXT"],
+      ["phase", "TEXT NOT NULL DEFAULT 'execute'"],
+      ["proposal_only", "INTEGER NOT NULL DEFAULT 0"],
+      ["timeout_ms", "REAL"],
+    ] as const) {
+      try {
+        const table = name === "seq" ? "job_events" : "jobs";
+        await this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`);
+      } catch (error) {
+        if (!/duplicate column|column .* already exists|duplicate field/i.test(errorText(error))) throw error;
+      }
+    }
   }
 
   private async getWith(db: AsyncStateDatabase, id: string): Promise<Job> {
