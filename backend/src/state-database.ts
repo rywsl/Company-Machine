@@ -68,13 +68,21 @@ export class AsyncProviderStateDatabase implements AsyncStateDatabase {
     return new AsyncProviderStateDatabase(
       provider.query.bind(provider),
       provider.execute.bind(provider),
-      (work) => provider.transaction((transaction) => work(new AsyncProviderStateDatabase(
-        transaction.query.bind(transaction),
-        transaction.execute.bind(transaction),
-        async () => { throw new Error("nested async state transactions are unsupported"); },
-        async () => {},
-        provider.kind,
-      ))),
+      (work) => provider.transaction((transaction) => {
+        // Repository methods can compose transactional helpers. The provider
+        // already owns the physical transaction, so a nested boundary must
+        // reuse that transaction instead of opening a second one or failing
+        // after earlier statements have been queued.
+        let transactionDatabase!: AsyncProviderStateDatabase;
+        transactionDatabase = new AsyncProviderStateDatabase(
+          transaction.query.bind(transaction),
+          transaction.execute.bind(transaction),
+          async (nestedWork) => nestedWork(transactionDatabase),
+          async () => {},
+          provider.kind,
+        );
+        return work(transactionDatabase);
+      }),
       provider.close.bind(provider),
       provider.kind,
     );

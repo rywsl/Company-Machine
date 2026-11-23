@@ -126,6 +126,25 @@ test("async state database preserves provider transactions without exposing a sy
   } finally { await database.close(); }
 });
 
+test("async state database flattens nested repository transactions", async () => {
+  const fake = new FakeSql();
+  const provider = new BunPostgresStateProvider({ dsn: "postgres://user:password@db.example/factory", client: fake });
+  const database = AsyncProviderStateDatabase.from(provider);
+  try {
+    await database.transaction(async (outer) => {
+      await outer.query("INSERT INTO events(value) VALUES (?)").run("outer");
+      await outer.transaction(async (inner) => {
+        await inner.query("INSERT INTO events(value) VALUES (?)").run("inner");
+      });
+    });
+    expect(fake.begins).toBe(1);
+    expect(fake.queries.map(({ sql }) => sql)).toEqual([
+      "INSERT INTO events(value) VALUES ($1)",
+      "INSERT INTO events(value) VALUES ($1)",
+    ]);
+  } finally { await database.close(); }
+});
+
 test("Bun SQLite provider uses the Promise-only SQL boundary and idempotent migrations", async () => {
   const provider = new BunSqliteStateProvider({ dsn: "sqlite://:memory:" });
   try {
