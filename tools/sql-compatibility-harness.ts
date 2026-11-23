@@ -283,7 +283,19 @@ export async function main(argv = Bun.argv.slice(2)): Promise<number> {
   }
   catch (error) { console.error(safeMessage(error)); return 2; }
   console.log(JSON.stringify(reports.length === 1 ? reports[0] : { schema: "mao.sql-compatibility/1", databases: reports }, null, 2));
-  return reports.some((report) => report.failures.length || report.tests.failed || report.provider.available === false) ? 1 : 0;
+  // A compatibility run is a proof gate. Any skipped test, failed security
+  // check, or business-path failure must fail the process even when the
+  // provider itself remained reachable. This keeps future additions from
+  // accidentally introducing a hidden skip that still exits successfully.
+  return reports.some((report) => {
+    const securityFailed = Object.values(report.security).some((status) => status !== "passed");
+    return report.failures.length > 0
+      || report.tests.failed > 0
+      || report.tests.skipped > 0
+      || report.business_paths.failed > 0
+      || securityFailed
+      || report.provider.available === false;
+  }) ? 1 : 0;
 }
 
 if (import.meta.main) {
