@@ -73,6 +73,16 @@ test("Bun MySQL provider quotes reserved trigger identifiers without changing li
   } finally { await provider.close(); }
 });
 
+test("Bun MySQL provider quotes reserved label columns without changing DDL keywords", async () => {
+  const fake = new FakeSql();
+  const provider = new BunMysqlStateProvider({ dsn: "mysql://user:password@localhost/db", client: fake });
+  await provider.execute("CREATE TABLE bean_labels (bean_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, set_by TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY(bean_id,key))");
+  expect(fake.queries.at(-1)?.sql).toContain("`key` TEXT NOT NULL");
+  expect(fake.queries.at(-1)?.sql).toContain("`value` TEXT NOT NULL");
+  expect(fake.queries.at(-1)?.sql).toContain("`at` TEXT NOT NULL");
+  expect(fake.queries.at(-1)?.sql).toContain("PRIMARY KEY(bean_id,`key`)");
+});
+
 test("Bun SQL provider fails closed when DSN is absent or malformed", () => {
   expect(() => new BunPostgresStateProvider({ env: {} })).toThrow(/not configured/);
   expect(() => new BunMysqlStateProvider({ dsn: "postgres://wrong" })).toThrow(/DSN is invalid/);

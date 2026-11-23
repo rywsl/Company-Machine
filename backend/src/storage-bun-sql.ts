@@ -125,7 +125,7 @@ function postgresPlaceholders(sql: string): string {
   return result;
 }
 
-/** Quote MySQL's reserved `TRIGGER` identifier without touching values or comments. */
+/** Quote MySQL reserved identifiers without touching literals or comments. */
 function mysqlIdentifiers(sql: string): string {
   let result = "";
   let quote: string | undefined;
@@ -180,16 +180,21 @@ function mysqlIdentifiers(sql: string): string {
       lineComment = true;
       continue;
     }
-    if ((character === "t" || character === "T") && sql.slice(index, index + 7).toLowerCase() === "trigger") {
-      const previous = sql[index - 1];
-      const after = sql[index + 7];
-      if (!previous?.match(/[A-Za-z0-9_$]/) && !after?.match(/[A-Za-z0-9_$]/)) {
-        const preceding = result.match(/(?:CREATE|DROP|ALTER)\s*$/i);
-        if (!preceding) {
-          result += "`trigger`";
-          index += 6;
-          continue;
-        }
+    const token = sql.slice(index).match(/^[A-Za-z_][A-Za-z0-9_]*/)?.[0];
+    if (token) {
+      const lower = token.toLowerCase();
+      const previousWord = sql.slice(0, index).match(/[A-Za-z_][A-Za-z0-9_]*\s*$/)?.[0].trim().toLowerCase();
+      const before = sql[index - 1];
+      const after = sql[index + token.length];
+      const boundary = !before?.match(/[A-Za-z0-9_$]/) && !after?.match(/[A-Za-z0-9_$]/);
+      const createObject = previousWord === "create" || previousWord === "drop" || previousWord === "alter";
+      const structuralKey = lower === "key" && ["primary", "unique", "foreign", "duplicate"].includes(previousWord ?? "");
+      const orderBy = lower === "by" && (previousWord === "order" || previousWord === "group");
+      const reservedColumn = ["trigger", "key", "value", "at", "by"].includes(lower);
+      if (boundary && reservedColumn && !createObject && !structuralKey && !orderBy) {
+        result += `\`${token}\``;
+        index += token.length - 1;
+        continue;
       }
     }
     result += character;
