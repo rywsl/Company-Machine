@@ -34,6 +34,8 @@ Legacy `JobCache` 的 JSON 输入输出校验在 Repository 适配器中完成�
 
 `AsyncJobRepository` 和 `AsyncWarehouse` 是 Legacy 生产异步迁移的 Promise-only 边界。`AsyncWarehouse` 使用参数化 SQL 读写 `beans`、`payload_files`、`seals`、`lineage` 和 `bean_labels`，按 UTF-8 字节顺序保存 `payload_files.position`，并通过活动 `BlobProvider` 完成 CAS 写入、读取、物化和校验。批量封存与血缘替换在同一异步事务中完成，facts 冲突和未知 Bean 必须回滚。`warehouse_sequences` 为封存主键提供跨 provider 的单调序号，并在旧版整数 `seals.id` 表上从已有最大值继续，避免迁移后重复主键。远程 provider 不得通过同步 `Warehouse` 或同步 `StateDatabase` 适配器伪装成异步路径。
 
+`AsyncReceiptRepository` 使用参数化 SQL 保存 Sink 回执。唯一约束由 `(station_name,idempotency_key,status)` 组成，以兼容 MySQL 的索引能力。claim 遇到并发唯一冲突时先回滚事务，再读取活动回执并返回 verified duplicate 或明确的 conflict/unverified 错误。publish、settle 和 void 只允许合法状态迁移，状态和幂等判断不能通过同步 `ReceiptStore` 回退。
+
 Legacy `Context`、`JobStore`、`RunStore`、`Snapshot` 和 Schema introspection 接受统一的 `StateDatabase`。默认创建本地 Bun SQLite 数据库，生产适配器可以注入同步 StateProvider 的数据库边界，Schema 表和列查询按 provider dialect 选择 SQLite、PostgreSQL 或 MySQL 的元数据查询。备份和本地路径恢复仍属于 SQLite 文件适配器，不能被当作远程数据库兼容性证明。
 
 Legacy `job_events` 使用持久化 `seq` 和 `legacy_sequences`，调度保护与触发器游标按 `seq` 查询。历史数据库启动时会为缺少序号的事件补齐稳定序列。运行预算更新、状态时间窗口和事件日期过滤在 TypeScript 或 ISO 范围比较中完成，业务 SQL 不依赖 SQLite 的多参数 `MAX`、`julianday`、`date` 或隐式 `rowid`。
