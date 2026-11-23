@@ -3,6 +3,7 @@ import type { Artifact, BusinessConversion, BusinessRun, BusinessSystem, Busines
 import type { IngressRequest, IngressRoute } from "./db";
 import type { AsyncStorageProviders } from "./storage-factory";
 import type { AsyncStateDatabase } from "./state-database";
+import type { AsyncStateTransaction } from "./storage-bun-sql";
 import { buildInClause, insertIgnore, upsert } from "./sql";
 
 const json = (value: unknown): string => JSON.stringify(value ?? {});
@@ -753,6 +754,12 @@ export class AsyncBusinessStore {
   }
 
   async appendEvent(type: string, data: unknown): Promise<Event> { return this.db.transaction((db) => this.appendEventWith(db, type, data)); }
+
+  /** Append an event inside a caller-owned transaction. Platform imports use
+   * this to keep imported records and their audit events atomic. */
+  async appendEventInTransaction(database: AsyncStateTransaction, type: string, data: unknown): Promise<Event> {
+    return this.appendEventWith(database as AsyncStateDatabase, type, data);
+  }
 
   async listForemanInbox(limit = 50): Promise<ForemanEnvelope[]> {
     const bounded = Math.max(1, Math.min(200, Math.trunc(limit)));
