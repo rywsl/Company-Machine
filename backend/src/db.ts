@@ -328,6 +328,7 @@ export class SqliteStore {
       .run("business_events", eventMax);
     this.db.query("UPDATE business_sequences SET value=? WHERE name=? AND value<?")
       .run(eventMax, "business_events", eventMax);
+    this.addColumnIfMissing("business_conversions", "identity_digest", "VARCHAR(64)");
     this.db.transaction(() => {
       const duplicates = this.db.query<{ duplicate: string }>(`
         SELECT duplicate.id AS duplicate
@@ -366,7 +367,6 @@ export class SqliteStore {
     this.addColumnIfMissing("business_run_graphs", "nodes", "TEXT");
     this.addColumnIfMissing("business_runs", "external_id", "TEXT");
     this.addColumnIfMissing("business_runs", "idempotency_key", "TEXT");
-    this.addColumnIfMissing("business_conversions", "identity_digest", "VARCHAR(64)");
     this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS business_runs_external_id ON business_runs(business_system_id, external_id)");
     this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS business_runs_idempotency_key ON business_runs(business_system_id, idempotency_key)");
     this.addColumnIfMissing("machine_attempts", "owner_token", "TEXT");
