@@ -19,7 +19,7 @@ export class GovernanceSafeMode {
       CREATE TABLE IF NOT EXISTS governance_mode (
         id INTEGER PRIMARY KEY CHECK (id=1), level INTEGER NOT NULL, since TEXT, until TEXT, on_flag INTEGER NOT NULL
       );
-      CREATE INDEX IF NOT EXISTS governance_changeset_events_time ON events(at) WHERE kind='changeset.state';
+      CREATE INDEX IF NOT EXISTS governance_changeset_events_time ON events(kind,at);
     `);
   }
 
