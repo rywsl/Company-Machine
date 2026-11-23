@@ -71,3 +71,16 @@ test("platform restore rolls back all systems and newly staged blobs on import f
   }
 });
 
+test("platform verification rejects manifest path traversal", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-platform-path-"));
+  try {
+    writeFileSync(join(root, "manifest.json"), JSON.stringify({
+      format: "mao-platform-backup/1",
+      protection: { mode: "plaintext", envelope: "portable" },
+      isolation: { scope: "platform", identities: "remapped", secrets: "references-only", runtime: "reset", host: "omitted" },
+      source: { blobProvider: "local", systemCount: 0 }, systems: [{ sourceId: "x", path: "../escape.json", digest: "sha256:" + "a".repeat(64), size: 0 }], blobs: [], files: [],
+    }));
+    expect((await verifyPlatformBackup(root)).ok).toBe(false);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
