@@ -31,7 +31,7 @@ test("scheduler protection indexes are portable", () => {
 
 test("legacy schema and asset pagination use remote provider metadata", () => {
   const queries: string[] = [];
-  const database: StateDatabase = {
+  const database = {
     dialect: "postgres",
     exec: () => {},
     query: <T = any>(sql: string) => {
@@ -44,7 +44,7 @@ test("legacy schema and asset pagination use remote provider metadata", () => {
     },
     transaction: Object.assign((work: () => unknown) => work(), { immediate: (work: () => unknown) => work() }),
     close: () => {},
-  };
+  } as unknown as StateDatabase;
   expect(hasTable(database, "asset_records")).toBe(true);
   expect(queries[0]).toMatch(/information_schema\.tables/i);
   queries.length = 0;

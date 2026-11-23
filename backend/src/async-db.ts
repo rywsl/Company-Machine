@@ -17,7 +17,7 @@ const parseJson = (value: unknown): Record<string, unknown> => {
 };
 
 export function businessConversionIdentity(businessSystemId: string, kind: string, summary: string, inputs: string, outputs: string): string {
-  return createHash("sha256").update(JSON.stringify([businessSystemId, kind, summary, inputs, outputs]), "utf8").digest("hex");
+  return createHash("sha256").update(JSON.stringify([businessSystemId, kind, summary, inputs, outputs])).digest("hex");
 }
 
 function mergedConversionStatus(current: BusinessConversion["status"], incoming: BusinessConversion["status"]): BusinessConversion["status"] {
