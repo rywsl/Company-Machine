@@ -7,7 +7,7 @@ import { createApp } from "../src/server";
 import { OpenBaoKmsProvider } from "../src/storage-openbao";
 import { S3BlobProvider } from "../src/storage-s3";
 import { LocalBlobProvider, LocalKmsProvider, LocalSecretProvider, resolveStorageProviderConfig, SqliteStateProvider, type StateProvider } from "../src/providers";
-import { bindSqlParameters, MysqlStateProvider, PostgresStateProvider } from "../src/storage-sql";
+import { bindSqlParameters, MysqlStateProvider, PostgresStateProvider, redactSqlDiagnostic } from "../src/storage-sql";
 import { ManagedDatabase } from "../src/sqlite";
 import { createStorageProviders, type StorageProviders } from "../src/storage-factory";
 import { migrateStorage, readActiveStoragePointer } from "../src/storage-migration";
@@ -221,6 +221,15 @@ test("SQL CLI providers check and invoke a managed command prefix before the dat
   });
   expect(postgres.status()).toMatchObject({ kind: "postgres", available: true });
   expect(mysql.status()).toMatchObject({ kind: "mysql", available: true });
+});
+
+test("SQL CLI provider errors redact DSNs, literals and secret-shaped diagnostics", () => {
+  const redacted = redactSqlDiagnostic("postgres://user:password@db/mao SELECT 'secret-value' token=super-secret Bearer bearer-secret");
+  expect(redacted).not.toContain("password");
+  expect(redacted).not.toContain("secret-value");
+  expect(redacted).not.toContain("super-secret");
+  expect(redacted).not.toContain("bearer-secret");
+  expect(redacted).toContain("[REDACTED]");
 });
 
 test("SQLite state migrations are transactional and idempotent", () => {
