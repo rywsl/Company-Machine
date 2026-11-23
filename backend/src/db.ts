@@ -6,6 +6,7 @@ import { ManagedDatabase } from "./sqlite";
 import type { StateDatabase } from "./state-database";
 import { assertIdentifier, insertIgnore } from "./sql";
 import { randomUuid, SystemClock, type Clock } from "./legacy/foundation";
+import { tableColumns } from "./legacy/schema";
 import { defaultSessionTimeoutSeconds, validSessionTimeout } from "./harness-turn";
 import type { OperatorBinding } from "./operator-binding";
 import type { UnitRunOwner } from "./unit-run-owner";
@@ -191,7 +192,7 @@ export class SqliteStore {
         backoff_s INTEGER NOT NULL DEFAULT 60
       );
       CREATE TABLE IF NOT EXISTS business_events (
-        seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, type TEXT NOT NULL,
+        seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, type TEXT NOT NULL,
         data TEXT NOT NULL, created_at TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS business_sequences (
@@ -319,6 +320,11 @@ export class SqliteStore {
     `);
     this.db.query(this.ignoreInsert("INSERT OR IGNORE INTO business_sequences(name,value) VALUES (?,?)"))
       .run("foreman_outbox", 0);
+    const eventMax = Number(this.db.query<{ value: number }>("SELECT COALESCE(MAX(seq),0) AS value FROM business_events").get()?.value ?? 0);
+    this.db.query(this.ignoreInsert("INSERT OR IGNORE INTO business_sequences(name,value) VALUES (?,?)"))
+      .run("business_events", eventMax);
+    this.db.query("UPDATE business_sequences SET value=? WHERE name=? AND value<?")
+      .run(eventMax, "business_events", eventMax);
     this.db.transaction(() => {
       const duplicates = this.db.query<{ duplicate: string }>(`
         SELECT duplicate.id AS duplicate
@@ -336,7 +342,7 @@ export class SqliteStore {
     }).immediate();
     this.addColumnIfMissing("harness_profiles", "session_timeout_s", `INTEGER NOT NULL DEFAULT ${defaultSessionTimeoutSeconds}`);
     this.addColumnIfMissing("harness_profiles", "thinking_effort", "TEXT NOT NULL DEFAULT 'medium'");
-    const hadContextTokens = this.db.query<{ name: string }>("PRAGMA table_info(harness_profiles)").all().some(({ name }) => name === "context_tokens");
+    const hadContextTokens = tableColumns(this.db, "harness_profiles").has("context_tokens");
     this.addColumnIfMissing("harness_profiles", "context_tokens", "INTEGER NOT NULL DEFAULT 256000");
     if (!hadContextTokens) this.db.query("UPDATE harness_profiles SET context_tokens=500000 WHERE role='foreman'").run();
     this.addColumnIfMissing("harness_profiles", "session_budget_usd", "REAL NOT NULL DEFAULT 1");
@@ -381,7 +387,7 @@ export class SqliteStore {
   private addColumnIfMissing(table: string, column: string, definition: string): void {
     const safeTable = assertIdentifier(table, "table");
     const safeColumn = assertIdentifier(column, "column");
-    const hasColumn = () => this.db.query<{ name: string }>(`PRAGMA table_info(${safeTable})`).all().some(({ name }) => name === safeColumn);
+    const hasColumn = () => tableColumns(this.db, safeTable).has(safeColumn);
     if (hasColumn()) return;
     this.db.transaction(() => {
       if (!hasColumn()) this.db.exec(`ALTER TABLE ${safeTable} ADD COLUMN ${safeColumn} ${definition}`);
@@ -1919,10 +1925,7 @@ export class SqliteStore {
     const agent = this.db.query<{ name: string }>("SELECT name FROM agents WHERE name='foreman'").get();
     if (agent) this.db.query("UPDATE agents SET state='active',updated_at=? WHERE name='foreman'").run(timestamp);
     else this.db.query("INSERT INTO agents (name,state,updated_at) VALUES ('foreman','active',?)").run(timestamp);
-    const columnStatement = this.db.query("PRAGMA table_info(agent_messages)") as any;
-    const columns = columnStatement.all() as Array<{ name: string }>;
-    columnStatement.finalize?.();
-    const hasSequence = columns.some((column) => column.name === "enqueue_seq");
+    const hasSequence = tableColumns(this.db, "agent_messages").has("enqueue_seq");
     if (hasSequence) {
       const next = this.db.query("SELECT COALESCE(MAX(enqueue_seq),0) + 1 AS next FROM agent_messages").get() as { next: number };
       this.db.query(this.ignoreInsert("INSERT OR IGNORE INTO agent_messages (id,agent,kind,source,body,state,turn,attempts,not_before,created_at,updated_at,enqueue_seq) VALUES (?,?,?,?,?,'pending',NULL,0,NULL,?,?,?)"))
@@ -2134,17 +2137,22 @@ export class SqliteStore {
 
   appendEvent(type: string, data: unknown): Event {
     const value = { id: this.uuid(), type, data, createdAt: this.timestamp() };
-    this.db.query("INSERT INTO business_events (id,type,data,created_at) VALUES (?,?,?,?)").run(value.id, value.type, json(value.data), value.createdAt);
-    const row = this.db.query<{ seq: number }>("SELECT seq FROM business_events WHERE id=?").get(value.id);
-    if (!row) throw new Error("business event was not persisted");
-    return { ...value, seq: Number(row.seq) };
+    return this.db.transaction(() => {
+      this.db.query("UPDATE business_sequences SET value=value+1 WHERE name=?").run("business_events");
+      const row = this.db.query<{ value: number }>("SELECT value FROM business_sequences WHERE name=?").get("business_events");
+      if (!row) throw new Error("business event sequence is not initialized");
+      const seq = Number(row.value);
+      this.db.query("INSERT INTO business_events (seq,id,type,data,created_at) VALUES (?,?,?,?,?)")
+        .run(seq, value.id, value.type, json(value.data), value.createdAt);
+      return { ...value, seq };
+    }).immediate();
   }
 
   /** Copies append-only legacy events into the business event log exactly once. */
   syncLegacyEvents(limit = 128): Event[] {
     if (!Number.isSafeInteger(limit) || limit < 1) return [];
     const source = this.legacy ?? this.db;
-    const columns = source.query<{ name: string }>("PRAGMA table_info(events)").all().map(({ name }) => name);
+    const columns = [...tableColumns(source, "events")];
     if (!columns.includes("seq") || !columns.includes("id") || !columns.includes("kind") || !columns.includes("at") || !columns.includes("data")) return [];
     const sourceKey = this.legacy ? `legacy:${this.legacyPath}` : "legacy:local";
     const last = this.db.query<{ seq: number }>("SELECT COALESCE(MAX(legacy_seq), 0) AS seq FROM legacy_event_bridge WHERE source_key=?").get(sourceKey)?.seq ?? 0;

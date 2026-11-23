@@ -10,6 +10,8 @@ test("sync business repository keeps SQLite-only JSON and date functions out of 
   expect(source).not.toMatch(/\bjson_set\s*\(/i);
   expect(source).not.toMatch(/\bjulianday\s*\(/i);
   expect(source).not.toMatch(/\bINDEXED\s+BY\b/i);
+  expect(source).not.toMatch(/\bAUTOINCREMENT\b/i);
+  expect(source).not.toMatch(/PRAGMA\s+table_info/i);
 });
 
 test("Foreman recovery keeps dialect-specific SQL inside the provider boundary", () => {
