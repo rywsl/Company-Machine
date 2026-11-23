@@ -1,0 +1,161 @@
+import type { AsyncStateDatabase } from "../state-database";
+import { FactoryError } from "./errors";
+import { canonicalJson, type Clock, type IdSource, utcIso } from "./foundation";
+import { ensureEdge, type Job, type JobPhase, type JobState } from "./jobs";
+
+type JobRow = {
+  id: string; station: string; epoch: string; state: JobState; attempt: number;
+  inputs: string; params: string; outputs: string; cost_usd: number;
+  error: string | null; feedback: string | null; created_at: string; updated_at: string;
+  run_value: string | null; idempotency_key: string | null; phase: JobPhase;
+  proposal_only: number | string | boolean; timeout_ms: number | null;
+};
+
+function decode(row: JobRow): Job {
+  return {
+    id: row.id, station: row.station, epoch: row.epoch, state: row.state, phase: row.phase,
+    attempt: Number(row.attempt), inputs: JSON.parse(row.inputs), params: JSON.parse(row.params),
+    outputs: JSON.parse(row.outputs), costUsd: Number(row.cost_usd),
+    error: row.error ? JSON.parse(row.error) : undefined, feedback: row.feedback ?? undefined,
+    createdAt: row.created_at, updatedAt: row.updated_at,
+    ...(row.run_value ? { runValue: JSON.parse(row.run_value) } : {}),
+    ...(row.idempotency_key === null ? {} : { idempotencyKey: row.idempotency_key }),
+    ...(Boolean(row.proposal_only) ? { proposalOnly: true } : {}),
+    ...(row.timeout_ms === null ? {} : { timeoutMs: Number(row.timeout_ms) }),
+  };
+}
+
+function splitSqlScript(script: string): string[] {
+  const statements: string[] = [];
+  let start = 0;
+  let quote: string | undefined;
+  for (let index = 0; index < script.length; index += 1) {
+    const character = script[index];
+    const next = script[index + 1];
+    if (quote) {
+      if (character === quote) {
+        if (next === quote) index += 1;
+        else quote = undefined;
+      }
+      continue;
+    }
+    if (character === "'" || character === '"' || character === "`") {
+      quote = character;
+      continue;
+    }
+    if (character === ";") {
+      const statement = script.slice(start, index).trim();
+      if (statement) statements.push(statement);
+      start = index + 1;
+    }
+  }
+  const tail = script.slice(start).trim();
+  if (tail) statements.push(tail);
+  return statements;
+}
+
+/**
+ * Promise-only Legacy job repository.
+ *
+ * The station compatibility classes still expose synchronous APIs for local
+ * callers. Production async control planes use this repository so a remote
+ * Bun.SQL provider never crosses the synchronous StateDatabase boundary.
+ */
+export class AsyncJobRepository {
+  constructor(readonly db: AsyncStateDatabase, readonly clock: Clock, readonly ids: IdSource) {}
+
+  static async open(db: AsyncStateDatabase, clock: Clock, ids: IdSource): Promise<AsyncJobRepository> {
+    const repository = new AsyncJobRepository(db, clock, ids);
+    await repository.init();
+    return repository;
+  }
+
+  async init(): Promise<void> {
+    const schema = `
+      CREATE TABLE IF NOT EXISTS jobs (
+        id TEXT PRIMARY KEY, station TEXT NOT NULL, epoch TEXT NOT NULL, state TEXT NOT NULL,
+        attempt INTEGER NOT NULL, inputs TEXT NOT NULL, params TEXT NOT NULL, outputs TEXT NOT NULL,
+        cost_usd REAL NOT NULL DEFAULT 0, error TEXT, feedback TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+        run_value TEXT, idempotency_key TEXT, phase TEXT NOT NULL DEFAULT 'execute',
+        proposal_only INTEGER NOT NULL DEFAULT 0, timeout_ms REAL
+      );
+      CREATE TABLE IF NOT EXISTS job_events (
+        id TEXT PRIMARY KEY, seq INTEGER, job_id TEXT NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL, at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS legacy_sequences (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
+    `;
+    // Execute one statement per provider call. Bun.SQL accepts a single
+    // statement for PostgreSQL and MySQL, and SQLite remains compatible with
+    // the same path. The splitter only recognizes quoted SQL text, which is
+    // sufficient for this fixed schema.
+    for (const statement of splitSqlScript(schema)) await this.db.exec(statement);
+  }
+
+  private async getWith(db: AsyncStateDatabase, id: string): Promise<Job> {
+    const row = await db.query<JobRow>("SELECT * FROM jobs WHERE id=?").get(id);
+    if (!row) throw new FactoryError("JOB_NOT_FOUND", `找不到 job ${id}`, { jobId: id });
+    if (row.phase !== "propose" && row.phase !== "execute") throw new FactoryError("PHASE_INVALID", "无效的 Job 阶段", { jobId: id, phase: row.phase });
+    return decode(row);
+  }
+
+  async get(id: string): Promise<Job> { return this.getWith(this.db, id); }
+
+  async create(input: Pick<Job, "station" | "epoch" | "inputs" | "params" | "runValue" | "idempotencyKey" | "proposalOnly" | "timeoutMs"> & { phase?: JobPhase }): Promise<Job> {
+    return this.db.transaction(async (db) => {
+      const at = utcIso(this.clock.now());
+      const job: Job = { ...input, id: this.ids.new("job"), state: "PENDING", phase: input.phase ?? "execute", attempt: 1, outputs: {}, costUsd: 0, createdAt: at, updatedAt: at };
+      await db.query("INSERT INTO jobs (id,station,epoch,state,attempt,inputs,params,outputs,created_at,updated_at,run_value,idempotency_key,phase,proposal_only,timeout_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+        .run(job.id, job.station, job.epoch, job.state, job.attempt, canonicalJson(job.inputs), canonicalJson(job.params), canonicalJson(job.outputs), at, at,
+          job.runValue === undefined ? null : canonicalJson(job.runValue), job.idempotencyKey ?? null, job.phase, Number(Boolean(job.proposalOnly)), job.timeoutMs ?? null);
+      await this.event(db, job.id, "job.created", Object.fromEntries(Object.entries(input).filter(([, value]) => value !== undefined)), at);
+      return job;
+    });
+  }
+
+  async transition(id: string, state: JobState, patch: Partial<Pick<Job, "error" | "feedback" | "outputs" | "costUsd" | "phase">> & { external?: boolean } = {}): Promise<Job> {
+    try {
+      return await this.db.transaction(async (db) => {
+      const before = await this.getWith(db, id);
+      if (before.proposalOnly && patch.phase === "execute") throw new FactoryError("JOB_STATE_INVALID", "试运行任务只可执行方案阶段", { jobId: id, state: before.state });
+      const phaseSwitch = before.phase === "propose" && patch.phase === "execute" && state === "PROVISIONING" &&
+        (before.state === "RUNNING" || before.state === "AWAITING_APPROVAL" || before.state === "AWAITING_FOREMAN");
+      const proposalComplete = before.proposalOnly && before.phase === "propose" && state === "SEALED" &&
+        (before.state === "RUNNING" || before.state === "AWAITING_APPROVAL" || before.state === "AWAITING_FOREMAN");
+      if (!phaseSwitch && !proposalComplete) ensureEdge(before, state);
+      const retry = state === "PENDING";
+      const job: Job = {
+        ...before, ...patch, state,
+        attempt: before.attempt + Number(retry),
+        error: retry || state === "SEALED" ? undefined : patch.error ?? before.error,
+        updatedAt: utcIso(this.clock.now()),
+      };
+      await db.query("UPDATE jobs SET state=?,attempt=?,phase=?,outputs=?,cost_usd=?,error=?,feedback=?,updated_at=? WHERE id=?")
+        .run(state, job.attempt, job.phase, canonicalJson(job.outputs), job.costUsd, job.error ? canonicalJson(job.error) : null, job.feedback ?? null, job.updatedAt, id);
+      await this.event(db, id, "job.state", { from: before.state, to: state, attempt: job.attempt }, job.updatedAt);
+      if (job.phase !== before.phase) await this.event(db, id, "job.phase", { from: before.phase, to: job.phase, attempt: job.attempt }, job.updatedAt);
+      if (state === "SEALED") await this.event(db, id, "job.sealed", { outputs: job.outputs, ...(patch.external ? { external: patch.external, station: job.station, params: job.params } : {}) }, job.updatedAt);
+        return job;
+      });
+    } catch (error) {
+      // Bun.SQL provider transactions wrap callback failures in a provider
+      // error. Restore the repository-level state error so callers do not
+      // lose the domain boundary when the transaction rolls back.
+      const reason = error && typeof error === "object" && "detail" in error
+        && (error as { detail?: { reason?: unknown } }).detail?.reason;
+      if (typeof reason === "string" && reason.startsWith("不能从 ")) {
+        throw new FactoryError("JOB_STATE_INVALID", reason, { jobId: id, state });
+      }
+      throw error;
+    }
+  }
+
+  private async event(db: AsyncStateDatabase, jobId: string, kind: string, data: unknown, at: string): Promise<void> {
+    await db.query("INSERT INTO legacy_sequences(name,value) VALUES (?,?)").run("job_events", 0).catch(() => undefined);
+    await db.query("UPDATE legacy_sequences SET value=value+1 WHERE name=?").run("job_events");
+    const row = await db.query<{ value: number }>("SELECT value FROM legacy_sequences WHERE name=?").get("job_events");
+    const seq = Number(row?.value ?? 0);
+    if (!seq) throw new FactoryError("JOB_STATE_INVALID", "无法分配 job event 序号", { jobId });
+    await db.query("INSERT INTO job_events (id,seq,job_id,kind,data,at) VALUES (?,?,?,?,?,?)")
+      .run(this.ids.new("event"), seq, jobId, kind, canonicalJson(data), at);
+  }
+}
