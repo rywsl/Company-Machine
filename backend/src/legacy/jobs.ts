@@ -166,14 +166,14 @@ export class JobStore {
     if (!row) throw new FactoryError("JOB_NOT_FOUND", `找不到 job ${id}`, { jobId: id });
     if (row.phase !== "propose" && row.phase !== "execute") throw new FactoryError("PHASE_INVALID", "无效的 Job 阶段", { jobId: id, phase: row.phase });
     return {
-      id: row.id, station: row.station, epoch: row.epoch, state: row.state, phase: row.phase, attempt: row.attempt,
+      id: row.id, station: row.station, epoch: row.epoch, state: row.state, phase: row.phase, attempt: Number(row.attempt),
       inputs: JSON.parse(row.inputs), params: JSON.parse(row.params), outputs: JSON.parse(row.outputs),
-      costUsd: row.cost_usd, error: row.error ? JSON.parse(row.error) : undefined,
+      costUsd: Number(row.cost_usd), error: row.error ? JSON.parse(row.error) : undefined,
       feedback: row.feedback ?? undefined, createdAt: row.created_at, updatedAt: row.updated_at,
       ...(row.run_value ? { runValue: JSON.parse(row.run_value) } : {}),
       ...(row.idempotency_key === null ? {} : { idempotencyKey: row.idempotency_key }),
       ...(row.proposal_only ? { proposalOnly: true } : {}),
-      ...(row.timeout_ms === null ? {} : { timeoutMs: row.timeout_ms }),
+      ...(row.timeout_ms === null ? {} : { timeoutMs: Number(row.timeout_ms) }),
     };
   }
 

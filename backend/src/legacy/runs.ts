@@ -5,6 +5,7 @@ import type { Job } from "./jobs";
 import { attachedPlanNodes } from "./dynamic-plan";
 import { RunPlan } from "./runplan";
 import { ensureColumn } from "./schema";
+import { insertIgnore } from "../sql";
 
 type JsonObject = Record<string, unknown>;
 type PortIds = Record<string, string[]>;
@@ -91,8 +92,8 @@ type NodeRow = {
 function decodeRun(row: RunRow): Run {
   return {
     id: row.id, line: row.line, epoch: row.epoch, state: row.state, planDigest: row.plan_digest,
-    inputs: JSON.parse(row.inputs), variants: JSON.parse(row.variants), budgetCapUsd: row.budget_cap_usd,
-    spentUsd: row.spent_usd, reservedUsd: row.reserved_usd, outputs: JSON.parse(row.outputs),
+    inputs: JSON.parse(row.inputs), variants: JSON.parse(row.variants), budgetCapUsd: Number(row.budget_cap_usd),
+    spentUsd: Number(row.spent_usd), reservedUsd: Number(row.reserved_usd), outputs: JSON.parse(row.outputs),
     error: row.error === null ? null : JSON.parse(row.error), trigger: JSON.parse(row.trigger),
     rebuiltFrom: row.rebuilt_from, useCache: row.use_cache === true || row.use_cache === 1 || row.use_cache === "1", sinkMode: row.sink_mode,
     createdAt: row.created_at, updatedAt: row.updated_at,
@@ -102,7 +103,7 @@ function decodeRun(row: RunRow): Run {
 function decodeNode(row: NodeRow): RunNode {
   return {
     runId: row.run_id, nodeId: row.node_id, state: row.state, jobId: row.job_id, cacheHit: row.cache_hit === true || row.cache_hit === 1 || row.cache_hit === "1",
-    outputs: JSON.parse(row.outputs), params: row.params === null ? null : JSON.parse(row.params), reservedUsd: row.reserved_usd,
+    outputs: JSON.parse(row.outputs), params: row.params === null ? null : JSON.parse(row.params), reservedUsd: Number(row.reserved_usd),
     error: row.error === null ? null : JSON.parse(row.error), updatedAt: row.updated_at,
   };
 }
@@ -570,11 +571,18 @@ export class RunStore {
   }
 
   private checkBudget(run: Run, nodeId: string, need: number): void {
-    const projected = run.spentUsd + run.reservedUsd + need;
-    const rounding = Number.EPSILON * Math.max(Math.abs(projected), Math.abs(run.budgetCapUsd)) * 4;
-    if (!Number.isFinite(projected) || projected - run.budgetCapUsd > rounding) {
+    // CLI-backed PostgreSQL/MySQL providers expose tabular numerics as text.
+    // Normalize at this arithmetic boundary so a provider representation can
+    // never turn `0 + 0 + need` into string concatenation and a false budget
+    // rejection.
+    const spent = Number(run.spentUsd);
+    const reserved = Number(run.reservedUsd);
+    const cap = Number(run.budgetCapUsd);
+    const projected = spent + reserved + need;
+    const rounding = Number.EPSILON * Math.max(Math.abs(projected), Math.abs(cap)) * 4;
+    if (!Number.isFinite(projected) || !Number.isFinite(cap) || projected - cap > rounding) {
       throw new FactoryError("RUN_BUDGET_EXHAUSTED", "预留会超出 run 预算", {
-        runId: run.id, node: nodeId, spent: run.spentUsd, reserved: run.reservedUsd, need, cap: run.budgetCapUsd,
+        runId: run.id, node: nodeId, spent, reserved, need, cap,
       });
     }
   }
@@ -606,9 +614,24 @@ export class RunStore {
   private now(): string { return utcIso(this.clock.now()); }
 
   private event(runId: string, kind: string, data: JsonObject, at: string): void {
-    const seq = this.db.query<{ value: number }>("SELECT COALESCE(MAX(seq),0)+1 AS value FROM events").get()?.value ?? 1;
-    this.db.query("INSERT INTO events (seq,id,at,kind,data,run_id) VALUES (?, ?, ?, ?, ?, ?)")
-      .run(seq, this.ids.new("ev"), at, kind, canonicalJson(data), runId);
+    const dialect = this.db.dialect === "postgres" ? "postgres" : this.db.dialect === "mysql" ? "mysql" : "sqlite";
+    this.db.query(insertIgnore(dialect, "legacy_sequences", ["name", "value"], ["name"], ["?", "?"])).run("events", 0);
+    const current = Number(this.db.query<{ value: number }>(dialect === "postgres" || dialect === "mysql"
+      ? "SELECT value FROM legacy_sequences WHERE name=? FOR UPDATE"
+      : "SELECT value FROM legacy_sequences WHERE name=?").get("events")?.value ?? 0);
+    const maximum = Number(this.db.query<{ value: number }>("SELECT COALESCE(MAX(seq),0) AS value FROM events").get()?.value ?? 0);
+    let seq = Math.max(current, maximum) + 1;
+    const eventId = this.ids.new("ev");
+    const insert = insertIgnore(dialect, "events", ["seq", "id", "at", "kind", "data", "run_id"], ["seq"], ["?", "?", "?", "?", "?", "?"]);
+    const payload = canonicalJson(data);
+    for (let attempt = 0; attempt < 32; attempt += 1) {
+      this.db.query("UPDATE legacy_sequences SET value=? WHERE name=?").run(seq, "events");
+      this.db.query(insert).run(seq, eventId, at, kind, payload, runId);
+      const existing = this.db.query<{ id: string; run_id: string }>("SELECT id,run_id FROM events WHERE seq=?").get(seq);
+      if (!existing || existing.id === eventId) return;
+      seq += 1;
+    }
+    throw new FactoryError("RUN_STATE_INVALID", "无法分配唯一 run event 序号", { runId });
   }
 
   private nodeEvent(node: RunNode, state: NodeState, jobId: string | null, at: string, cacheHit = node.cacheHit): void {
