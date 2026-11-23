@@ -79,7 +79,7 @@ export class AsyncWarehouse {
     const schema = `
       CREATE TABLE IF NOT EXISTS beans (id TEXT PRIMARY KEY, type TEXT NOT NULL, meta_json TEXT NOT NULL, facts_json TEXT NOT NULL, sealed INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, expired_at TEXT);
       CREATE TABLE IF NOT EXISTS payload_files (bean_id TEXT NOT NULL, path TEXT NOT NULL, digest TEXT NOT NULL, size INTEGER NOT NULL, media_type TEXT NOT NULL, position INTEGER, PRIMARY KEY(bean_id,path));
-      CREATE TABLE IF NOT EXISTS seals (id INTEGER PRIMARY KEY, bean_id TEXT NOT NULL, job_id TEXT, report_digest TEXT NOT NULL, facts_json TEXT NOT NULL, sealed_at TEXT NOT NULL, UNIQUE(bean_id, report_digest, job_id));
+      CREATE TABLE IF NOT EXISTS seals (id TEXT PRIMARY KEY, bean_id TEXT NOT NULL, job_id TEXT, report_digest TEXT NOT NULL, facts_json TEXT NOT NULL, sealed_at TEXT NOT NULL, UNIQUE(bean_id, report_digest, job_id));
       CREATE TABLE IF NOT EXISTS lineage (job_id TEXT NOT NULL, direction TEXT NOT NULL, port TEXT NOT NULL, ordinal INTEGER NOT NULL, bean_id TEXT NOT NULL, PRIMARY KEY(job_id,direction,port,ordinal));
       CREATE TABLE IF NOT EXISTS bean_labels (bean_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, set_by TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY(bean_id,key));
     `;
@@ -111,6 +111,7 @@ export class AsyncWarehouse {
   private async storeFile(source: string): Promise<{ digest: string; size: number }> {
     if (this.blob) {
       const digest = await this.blob.putFile(source);
+      checkDigest(digest);
       const size = (await stat(source)).size;
       return { digest, size };
     }
@@ -181,13 +182,13 @@ export class AsyncWarehouse {
         const sealed = row.sealed === true || row.sealed === 1 || row.sealed === "1";
         if (!firstSeal && !sealed) {
           await db.query("UPDATE beans SET facts_json=?,sealed=1 WHERE id=?").run(factsJson, id);
-          await db.query("INSERT INTO seals (bean_id,job_id,report_digest,facts_json,sealed_at) VALUES (?,?,?,?,?)").run(id, jobId, reportDigest, factsJson, utcIso(this.clock.now()));
+          await db.query("INSERT INTO seals (id,bean_id,job_id,report_digest,facts_json,sealed_at) VALUES (?,?,?,?,?,?)").run(this.ids?.new("seal") ?? randomUuid(), id, jobId, reportDigest, factsJson, utcIso(this.clock.now()));
         } else if (row.facts_json !== factsJson) throw new FactoryError("FACTS_CONFLICT", "封存 facts 与首次封存不一致", { beanId: id });
         else {
           const existing = jobId === null
             ? await db.query("SELECT 1 FROM seals WHERE bean_id=? AND report_digest=? AND job_id IS NULL").get(id, reportDigest)
             : await db.query("SELECT 1 FROM seals WHERE bean_id=? AND report_digest=? AND job_id=?").get(id, reportDigest, jobId);
-          if (!existing) await db.query("INSERT INTO seals (bean_id,job_id,report_digest,facts_json,sealed_at) VALUES (?,?,?,?,?)").run(id, jobId, reportDigest, factsJson, utcIso(this.clock.now()));
+          if (!existing) await db.query("INSERT INTO seals (id,bean_id,job_id,report_digest,facts_json,sealed_at) VALUES (?,?,?,?,?,?)").run(this.ids?.new("seal") ?? randomUuid(), id, jobId, reportDigest, factsJson, utcIso(this.clock.now()));
         }
       }
     });
