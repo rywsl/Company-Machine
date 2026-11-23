@@ -299,6 +299,22 @@ test("production control plane accepts a synchronous provider database without c
   }
 });
 
+test("default createApp refuses a remote production state provider", () => {
+  const names = ["MAO_STORAGE_MODE", "MAO_STATE_PROVIDER", "MAO_ASYNC_SQL"] as const;
+  const previous = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+  try {
+    process.env.MAO_STORAGE_MODE = "production";
+    process.env.MAO_STATE_PROVIDER = "postgres";
+    delete process.env.MAO_ASYNC_SQL;
+    expect(() => createApp({ dispatchWork: false })).toThrow(/createAsyncApp|MAO_ASYNC_SQL=1/);
+  } finally {
+    for (const name of names) {
+      if (previous[name] === undefined) delete process.env[name];
+      else process.env[name] = previous[name];
+    }
+  }
+});
+
 test("SQL placeholder binding preserves literals and comments", () => {
   expect(bindSqlParameters("SELECT '?' AS literal, ? AS value -- ?\n/* ? */", ["O'Reilly"]))
     .toBe("SELECT '?' AS literal, 'O''Reilly' AS value -- ?\n/* ? */");

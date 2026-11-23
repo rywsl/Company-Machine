@@ -308,6 +308,9 @@ interface BackendAppOptions {
 export function createApp(options: BackendAppOptions = {}): BackendApp {
   const storageRoot = resolve(options.storageRoot ?? process.env.FACTORY_ROOT ?? dirname(process.env.FACTORY_DB_PATH ?? ".factory/factory.db"));
   const storageConfig = options.storage?.config ?? resolveStorageProviderConfig();
+  if (!options.storage && storageConfig.mode === "production" && storageConfig.state !== "sqlite") {
+    throw new ProviderError("PROVIDER_CONFIG_INVALID", "production remote provider state requires createAsyncApp and MAO_ASYNC_SQL=1", { state: storageConfig.state, required: "MAO_ASYNC_SQL=1" });
+  }
   const externalStorage = storageConfig.state !== "sqlite" || storageConfig.blob !== "local" || storageConfig.secret !== "local";
   let storage: StorageProviders;
   let store: SqliteStore;
