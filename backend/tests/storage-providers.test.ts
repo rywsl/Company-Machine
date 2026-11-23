@@ -7,7 +7,7 @@ import { createApp } from "../src/server";
 import { OpenBaoKmsProvider } from "../src/storage-openbao";
 import { S3BlobProvider } from "../src/storage-s3";
 import { LocalBlobProvider, LocalKmsProvider, LocalSecretProvider, resolveStorageProviderConfig, SqliteStateProvider, type StateProvider } from "../src/providers";
-import { bindSqlParameters, MysqlStateProvider, PostgresStateProvider, redactSqlDiagnostic } from "../src/storage-sql";
+import { bindSqlParameters, MysqlStateProvider, PostgresStateProvider, normalizeSql, redactSqlDiagnostic } from "../src/storage-sql";
 import { ManagedDatabase } from "../src/sqlite";
 import { createStorageProviders, type StorageProviders } from "../src/storage-factory";
 import { migrateStorage, readActiveStoragePointer } from "../src/storage-migration";
@@ -230,6 +230,11 @@ test("SQL CLI provider errors redact DSNs, literals and secret-shaped diagnostic
   expect(redacted).not.toContain("super-secret");
   expect(redacted).not.toContain("bearer-secret");
   expect(redacted).toContain("[REDACTED]");
+});
+
+test("MySQL SQL normalization translates double-quoted legacy identifiers", () => {
+  expect(normalizeSql('SELECT "commit" FROM epochs WHERE "commit"=?', "mysql"))
+    .toBe("SELECT `commit` FROM epochs WHERE `commit`=?");
 });
 
 test("SQLite state migrations are transactional and idempotent", () => {
