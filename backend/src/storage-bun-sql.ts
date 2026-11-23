@@ -219,8 +219,16 @@ function resultMetadata(result: unknown): { changes: number; lastInsertRowid?: n
 function providerError(kind: string, error: unknown): ProviderError {
   if (error instanceof ProviderError) return error;
   const reason = error instanceof Error ? error.message : String(error);
-  const safeReason = reason.replace(/\b(postgres(?:ql)?|mysql):\/\/[^@\s]+@/gi, "$1://[REDACTED]@").replace(/\b(password|pwd|token|secret|api[_-]?key)=([^&\s]+)/gi, "$1=[REDACTED]");
+  const safeReason = reason
+    .replace(/\b(postgres(?:ql)?|mysql):\/\/[^@\s]+@/gi, "$1://[REDACTED]@")
+    .replace(/\b(password|pwd|token|secret|api[_-]?key)\s*[:=]\s*[^\s,;]+/gi, (match) => `${match.split(/[:=]/, 1)[0]}=[REDACTED]`)
+    .replace(/\bBearer\s+[^\s,;]+/gi, "Bearer [REDACTED]")
+    .replace(/'(?:''|[^'])*'/g, "'[REDACTED]'");
   return new ProviderError("PROVIDER_UNAVAILABLE", `${kind} provider operation failed`, { reason: safeReason.slice(0, 240) });
+}
+
+class TransactionCallbackError extends Error {
+  constructor(readonly original: unknown) { super("transaction callback failed", { cause: original }); }
 }
 
 /**
@@ -271,11 +279,18 @@ export class BunSqlStateProvider implements AsyncStateProvider {
     await previous;
     try {
       this.ensureOpen();
-      return await this.client.begin(async (client) => work({
-        query: <R = Record<string, unknown>>(sql: string, params: readonly unknown[] = []) => client.unsafe<R>(translate(this.kind, sql), params),
-        execute: async (sql: string, params: readonly unknown[] = []) => resultMetadata(await client.unsafe(translate(this.kind, sql), params)),
-      }));
+      return await this.client.begin(async (client) => {
+        try {
+          return await work({
+            query: <R = Record<string, unknown>>(sql: string, params: readonly unknown[] = []) => client.unsafe<R>(translate(this.kind, sql), params),
+            execute: async (sql: string, params: readonly unknown[] = []) => resultMetadata(await client.unsafe(translate(this.kind, sql), params)),
+          });
+        } catch (error) {
+          throw new TransactionCallbackError(error);
+        }
+      });
     } catch (error) {
+      if (error instanceof TransactionCallbackError) throw error.original;
       // Domain repositories use FactoryError for expected state conflicts.
       // Keep that error intact so async callers receive the domain code instead
       // of a generic provider failure.
