@@ -233,6 +233,29 @@ test("SQLite state migrations are transactional and idempotent", () => {
   } finally { provider.close(); }
 });
 
+test("SQL CLI provider flattens nested transactions and removes failed inner statements", () => {
+  const provider = new PostgresStateProvider({
+    MAO_POSTGRES_DSN: "postgres://mao@127.0.0.1:5432/mao",
+    MAO_POSTGRES_COMMAND_PREFIX: JSON.stringify(["bun", "-e"]),
+  });
+  const statements: string[] = [];
+  (provider as unknown as { runImmediate: (sql: string) => string }).runImmediate = (sql: string) => { statements.push(sql); return ""; };
+  provider.transaction(() => {
+    provider.execute("SELECT 1");
+    try {
+      provider.transaction(() => {
+        provider.execute("SELECT 2");
+        throw new Error("inner failure");
+      });
+    } catch { /* outer transaction can decide whether to continue */ }
+    provider.execute("SELECT 3");
+  });
+  expect(statements).toHaveLength(1);
+  expect(statements[0]).toContain("SELECT 1");
+  expect(statements[0]).toContain("SELECT 3");
+  expect(statements[0]).not.toContain("SELECT 2");
+});
+
 test("provider database adapter preserves the repository statement and transaction surface", () => {
   const provider = new SqliteStateProvider(":memory:");
   const database = new ProviderStateDatabase(provider);
