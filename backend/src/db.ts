@@ -194,6 +194,9 @@ export class SqliteStore {
         seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, type TEXT NOT NULL,
         data TEXT NOT NULL, created_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS business_sequences (
+        name TEXT PRIMARY KEY, value INTEGER NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS legacy_event_bridge (
         source_key TEXT NOT NULL, legacy_seq INTEGER NOT NULL, legacy_id TEXT NOT NULL,
         business_seq INTEGER NOT NULL, bridged_at TEXT NOT NULL,
@@ -314,6 +317,8 @@ export class SqliteStore {
       CREATE INDEX IF NOT EXISTS business_conversions_system ON business_conversions(business_system_id, created_at, id);
       CREATE INDEX IF NOT EXISTS ingress_routes_system ON ingress_routes(business_system_id, route, id);
     `);
+    this.db.query(this.ignoreInsert("INSERT OR IGNORE INTO business_sequences(name,value) VALUES (?,?)"))
+      .run("foreman_outbox", 0);
     this.db.transaction(() => {
       const duplicates = this.db.query<{ duplicate: string }>(`
         SELECT duplicate.id AS duplicate
@@ -357,6 +362,8 @@ export class SqliteStore {
     this.addColumnIfMissing("foreman_outbox", "business_reason", "TEXT");
     this.addColumnIfMissing("foreman_outbox", "queue_seq", "INTEGER");
     this.backfillForemanQueueSequence();
+    const queueMax = Number(this.db.query<{ value: number }>("SELECT COALESCE(MAX(queue_seq),0) AS value FROM foreman_outbox").get()?.value ?? 0);
+    this.db.query("UPDATE business_sequences SET value=? WHERE name=? AND value<?").run(queueMax, "foreman_outbox", queueMax);
     this.db.query("UPDATE foreman_outbox SET queued_at=created_at WHERE queued_at IS NULL").run();
     const orphanCandidates = this.db.query<{ id: string; metadata: string }>(
       "SELECT id,metadata FROM business_talk_messages WHERE role IN ('user','human')",
@@ -402,6 +409,13 @@ export class SqliteStore {
       next += 1;
       this.db.query("UPDATE foreman_outbox SET queue_seq=? WHERE id=? AND queue_seq IS NULL").run(next, row.id);
     }
+  }
+
+  private nextSequence(name: "foreman_outbox"): number {
+    this.db.query("UPDATE business_sequences SET value=value+1 WHERE name=?").run(name);
+    const row = this.db.query<{ value: number }>("SELECT value FROM business_sequences WHERE name=?").get(name);
+    if (!row) throw new Error(`business sequence is not initialized: ${name}`);
+    return Number(row.value);
   }
 
   listBusinessSystems(): BusinessSystem[] {
@@ -1889,7 +1903,7 @@ export class SqliteStore {
 
   queueForemanMessage(messageId: string, text: string): ForemanEnvelope {
     const queuedAt = this.timestamp();
-    const queueSeq = Number(this.db.query<{ next: number }>("SELECT COALESCE(MAX(queue_seq),0) + 1 AS next FROM foreman_outbox").get()?.next ?? 1);
+    const queueSeq = this.nextSequence("foreman_outbox");
     const value: ForemanEnvelope = { id: this.uuid(), messageId, text, status: "queued", createdAt: queuedAt, queuedAt, businessStatus: "not_started" };
     this.db.query("INSERT INTO foreman_outbox (id,message_id,text,status,created_at,queued_at,claimed_at,business_status,queue_seq) VALUES (?,?,?,?,?,?,NULL,?,?)").run(value.id, value.messageId, value.text, value.status, value.createdAt, value.queuedAt, value.businessStatus, queueSeq);
     return value;
