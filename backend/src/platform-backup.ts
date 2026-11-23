@@ -190,6 +190,8 @@ export async function restorePlatformBackup(destination: string, context: Platfo
         createdBlobs.push(blob.digest);
       } else if (before.size !== blob.size) throw new ProviderError("CAS_CONFLICT", "existing blob size does not match platform backup", { digest: blob.digest });
     }
+    const blobProblems = await context.blob.verify(manifest.blobs.map((blob) => blob.digest));
+    if (blobProblems.length) throw new ProviderError("CAS_INTEGRITY_FAILED", "platform backup blob verification failed", { problems: blobProblems });
     const imported = await context.store.transaction(async (transaction) => {
       const results: Array<{ id: string; name: string }> = [];
       for (const system of manifest.systems) {
