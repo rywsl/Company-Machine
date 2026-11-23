@@ -45,3 +45,23 @@ test("AsyncBusinessStore allocates event and Foreman sequence numbers without MA
     expect((await store.listForemanInbox(20)).map(({ id }) => id)).toHaveLength(10);
   } finally { await store.close(); }
 });
+
+test("AsyncBusinessStore notifies event listeners only after a committed transaction", async () => {
+  const provider = new BunSqliteStateProvider({ dsn: "sqlite://:memory:" });
+  const store = await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(provider));
+  const observed: string[] = [];
+  store.onEvent((event) => { observed.push(event.type); });
+  try {
+    await expect(store.transaction(async (transaction) => {
+      await store.appendEventInTransaction(transaction, "rolled.back", { value: 1 });
+      throw new Error("rollback");
+    })).rejects.toThrow("rollback");
+    await Bun.sleep(0);
+    expect(observed).toEqual([]);
+    expect(await store.eventsAfter()).toEqual([]);
+
+    await store.appendEvent("committed", { value: 2 });
+    await Bun.sleep(0);
+    expect(observed).toEqual(["committed"]);
+  } finally { await store.close(); }
+});
