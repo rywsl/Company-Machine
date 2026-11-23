@@ -247,6 +247,27 @@ test("MySQL SQL normalization preserves a JSON commit key", () => {
   expect(normalizeSql(sql, "mysql")).toBe(sql);
 });
 
+test("CLI provider dialect normalization runs before binding caller values", () => {
+  const provider = new MysqlStateProvider({ MAO_MYSQL_DSN: "mysql://mao@127.0.0.1:3306/mao" });
+  const statements: string[] = [];
+  (provider as unknown as { runImmediate: (sql: string) => string }).runImmediate = (sql: string) => { statements.push(sql); return ""; };
+  const payload = "PRAGMA marker; WITHOUT ROWID json_set WHERE `commit`";
+  provider.execute("INSERT INTO artifacts(metadata) VALUES (?)", [payload]);
+  expect(statements).toHaveLength(1);
+  expect(statements[0]).toContain(payload.replaceAll("\\", "\\\\"));
+});
+
+test("MySQL SQL normalization bounds every indexed legacy text identifier", () => {
+  const sql = "CREATE TABLE approvals (request_id TEXT UNIQUE, mailbox_request_id TEXT, deadline TEXT, approval_id TEXT, profile_id TEXT, \"commit\" TEXT UNIQUE)";
+  const normalized = normalizeSql(sql, "mysql");
+  expect(normalized).toContain("request_id VARCHAR(255)");
+  expect(normalized).toContain("mailbox_request_id VARCHAR(255)");
+  expect(normalized).toContain("deadline VARCHAR(255)");
+  expect(normalized).toContain("approval_id VARCHAR(255)");
+  expect(normalized).toContain("profile_id VARCHAR(255)");
+  expect(normalized).toContain("`commit` VARCHAR(255)");
+});
+
 test("SQLite state migrations are transactional and idempotent", () => {
   const provider = new SqliteStateProvider(":memory:");
   try {
