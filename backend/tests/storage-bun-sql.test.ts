@@ -63,6 +63,26 @@ test("Bun SQL provider errors redact credentials and SQL literals", async () => 
   } finally { await provider.close(); }
 });
 
+test("Bun SQL provider preserves transaction callback errors and redacts transaction SQL errors", async () => {
+  class FailingSql extends FakeSql {
+    override async unsafe<T = Record<string, unknown>>(): Promise<T[]> {
+      throw new Error("postgres://user:password@db/factory SELECT 'secret-value' token=super-secret");
+    }
+  }
+  const failing = new BunPostgresStateProvider({ dsn: "postgres://user:password@db.example/factory", client: new FailingSql() });
+  try {
+    await expect(failing.transaction(async (transaction) => transaction.query("SELECT ?", ["secret-value"])))
+      .rejects.toMatchObject({ code: "PROVIDER_UNAVAILABLE" });
+  } finally { await failing.close(); }
+
+  const fake = new FakeSql();
+  const provider = new BunPostgresStateProvider({ dsn: "postgres://user:password@db.example/factory", client: fake });
+  try {
+    await expect(provider.transaction(async () => { throw new Error("domain callback failure"); }))
+      .rejects.toThrow("domain callback failure");
+  } finally { await provider.close(); }
+});
+
 test("Bun MySQL provider keeps question-mark placeholders and performs idempotent migrations", async () => {
   const fake = new FakeSql();
   const provider = new BunMysqlStateProvider({ dsn: "mysql://user:password@db.example/factory", client: fake });

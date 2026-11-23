@@ -231,6 +231,10 @@ class TransactionCallbackError extends Error {
   constructor(readonly original: unknown) { super("transaction callback failed", { cause: original }); }
 }
 
+class TransactionClientError extends Error {
+  constructor(readonly original: unknown) { super("transaction client operation failed", { cause: original }); }
+}
+
 /**
  * Bun.SQL-backed SQL provider. Bun.SQL owns a persistent pool (or SQLite
  * connection) and automatically reuses it between calls. Every operation is
@@ -282,15 +286,24 @@ export class BunSqlStateProvider implements AsyncStateProvider {
       return await this.client.begin(async (client) => {
         try {
           return await work({
-            query: <R = Record<string, unknown>>(sql: string, params: readonly unknown[] = []) => client.unsafe<R>(translate(this.kind, sql), params),
-            execute: async (sql: string, params: readonly unknown[] = []) => resultMetadata(await client.unsafe(translate(this.kind, sql), params)),
+            query: async <R = Record<string, unknown>>(sql: string, params: readonly unknown[] = []) => {
+              try { return await client.unsafe<R>(translate(this.kind, sql), params); }
+              catch (error) { throw new TransactionClientError(error); }
+            },
+            execute: async (sql: string, params: readonly unknown[] = []) => {
+              try { return resultMetadata(await client.unsafe(translate(this.kind, sql), params)); }
+              catch (error) { throw new TransactionClientError(error); }
+            },
           });
         } catch (error) {
           throw new TransactionCallbackError(error);
         }
       });
     } catch (error) {
-      if (error instanceof TransactionCallbackError) throw error.original;
+      if (error instanceof TransactionCallbackError) {
+        if (error.original instanceof TransactionClientError) throw providerError(this.kind, error.original.original);
+        throw error.original;
+      }
       // Domain repositories use FactoryError for expected state conflicts.
       // Keep that error intact so async callers receive the domain code instead
       // of a generic provider failure.
