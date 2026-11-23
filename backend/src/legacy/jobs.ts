@@ -1,7 +1,7 @@
 import type { StateDatabase } from "../state-database";
 import { canonicalJson, type Clock, type IdSource, utcIso } from "./foundation";
 import { FactoryError } from "./errors";
-import { assertIdentifier } from "../sql";
+import { assertIdentifier, insertIgnore } from "../sql";
 import { ensureColumn, hasTable, tableColumns } from "./schema";
 
 export type JobState = "PENDING" | "PROVISIONING" | "RUNNING" | "AWAITING_APPROVAL" | "AWAITING_FOREMAN" | "GATING" | "SEALED" | "REJECTED" | "FAILED" | "DEAD";
@@ -81,11 +81,26 @@ export function appendJobEvent(db: StateDatabase, ids: IdSource, jobId: string, 
     const sequence = Number(db.query<{ value: number }>("SELECT value FROM legacy_sequences WHERE name='job_events'").get()?.value ?? 0);
     if (sequence < current) db.query("UPDATE legacy_sequences SET value=? WHERE name='job_events'").run(current);
   }
-  db.query("UPDATE legacy_sequences SET value=value+1 WHERE name='job_events'").run();
-  const seq = db.query<{ value: number }>("SELECT value FROM legacy_sequences WHERE name='job_events'").get()?.value;
+  // Advance under the sequence-row lock while observing the latest committed
+  // event maximum. This keeps remote CLI providers from reusing a sequence
+  // after another transaction has appended an event.
+  db.query("UPDATE legacy_sequences SET value=CASE WHEN value < (SELECT COALESCE(MAX(seq),0)+1 FROM job_events) THEN (SELECT COALESCE(MAX(seq),0)+1 FROM job_events) ELSE value+1 END WHERE name='job_events'").run();
+  let seq = Number(db.query<{ value: number }>("SELECT value FROM legacy_sequences WHERE name='job_events'").get()?.value ?? 0);
   if (!seq) throw new FactoryError("JOB_STATE_INVALID", "无法分配 job event 序号", { jobId });
-  db.query("INSERT INTO job_events (id,seq,job_id,kind,data,at) VALUES (?,?,?,?,?,?)")
-    .run(ids.new("event"), seq, jobId, kind, canonicalJson(data), at);
+  const dialect = db.dialect === "postgres" || db.dialect === "mysql" ? db.dialect : "sqlite";
+  const insert = insertIgnore(dialect, "job_events", ["id", "seq", "job_id", "kind", "data", "at"], ["seq"], ["?", "?", "?", "?", "?", "?"]);
+  const payload = canonicalJson(data);
+  for (let attempt = 0; attempt < 32; attempt += 1) {
+    db.query(insert).run(ids.new("event"), seq, jobId, kind, payload, at);
+    const existing = db.query<{ job_id: string }>("SELECT job_id FROM job_events WHERE seq=?").get(seq);
+    if (!existing || existing.job_id === jobId) {
+      db.query("UPDATE legacy_sequences SET value=? WHERE name=? AND value<?").run(seq, "job_events", seq);
+      return;
+    }
+    seq += 1;
+    db.query("UPDATE legacy_sequences SET value=? WHERE name=?").run(seq, "job_events");
+  }
+  throw new FactoryError("JOB_STATE_INVALID", "无法分配唯一 job event 序号", { jobId });
 }
 
 export class JobStore {

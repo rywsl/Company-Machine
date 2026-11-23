@@ -22,7 +22,7 @@ Repository 只创建固定 SQL 模板与参数数组。SQLite、PostgreSQL 和 M
 
 异步迁移只忽略目标 provider 明确报告的“列或索引已经存在”结果。连接断开、权限错误、语法错误、锁超时和其他迁移异常必须向上返回，不能被初始化代码吞掉。重复初始化通过重新执行 schema 并由 provider `verify()` 校验来证明幂等性。
 
-`tools/sql-compatibility-harness.ts --database sqlite|postgres|mysql|all` 运行真实数据库路径。SQLite 使用 Bun.SQL 内存数据库，PostgreSQL 和 MySQL 使用 `MAO_POSTGRES_DSN` 与 `MAO_MYSQL_DSN`，并要求分别设置 `MAO_POSTGRES_IMAGE_DIGEST` 与 `MAO_MYSQL_IMAGE_DIGEST`。Harness 在初始化后重复执行 schema 初始化，并调用 provider verify，证明重复迁移和连接校验都成功。Legacy smoke 每次使用新的幂等键和回执键，因此可以在保留历史数据的远程数据库上重复运行，不依赖清空用户数据。报告中的 `database_version` 来自实际数据库版本，`image_digest` 记录固定测试镜像摘要，`migration_version` 标识已验证的活动 schema，`migration_digest` 是活动迁移源码摘要。Harness 覆盖业务系统、项目、Artifact、Material、BusinessRun、幂等键、事件追加、并发序号分配、HMAC Ingress、Ingress 重放保护、Delivery Webhook、交付回执，以及 Promise-only `AsyncRunRepository` 和 `AsyncWarehouse` 的 Bean/CAS 封存、血缘、物化和摘要校验，并输出迁移摘要、schema 统计、安全检查和业务路径计数。缺失或不可用的真实 provider 使命令失败，`skipped` 保持为零。
+`tools/sql-compatibility-harness.ts --database sqlite|postgres|mysql|all` 运行真实数据库路径。SQLite 使用 Bun.SQL 内存数据库，PostgreSQL 和 MySQL 使用 `MAO_POSTGRES_DSN` 与 `MAO_MYSQL_DSN`，并要求分别设置 `MAO_POSTGRES_IMAGE_DIGEST` 与 `MAO_MYSQL_IMAGE_DIGEST`。Harness 在初始化后重复执行 schema 初始化，并调用 provider verify，证明重复迁移和连接校验都成功。Legacy smoke 每次使用新的幂等键和回执键，因此可以在保留历史数据的远程数据库上重复运行，不依赖清空用户数据。报告中的 `database_version` 来自实际数据库版本，`image_digest` 记录固定测试镜像摘要，`migration_version` 标识已验证的活动 schema，`migration_digest` 是活动迁移源码摘要。Harness 覆盖业务系统、项目、Artifact、Material、BusinessRun、幂等键、事件追加、并发序号分配、HMAC Ingress、Ingress 重放保护、Delivery Webhook、交付回执，以及 Promise-only `AsyncRunRepository`、`AsyncWarehouse`、`AsyncReceiptRepository`、`AsyncSchedulerRepository`、`AsyncLineRunner` 和 `AsyncJobCache` 的 Job/Run、Bean/CAS、封存、血缘、物化、调度、缓存和摘要校验，并输出迁移摘要、schema 统计、安全检查和业务路径计数。缺失或不可用的真实 provider 使命令失败，`skipped` 保持为零。
 
 SQL policy 运行在 `bun run verify:bun` 中。所有 HTTP、Webhook、Foreman mailbox、Operator signal、CLI、Artifact、Material 和交付配置值都只能进入参数数组。固定 schema 内部的动态标识符也必须经过 `assertIdentifier` 或 allowlist 校验。
 
@@ -35,6 +35,12 @@ Legacy `JobCache` 的 JSON 输入输出校验在 Repository 适配器中完成�
 `AsyncJobRepository` 和 `AsyncWarehouse` 是 Legacy 生产异步迁移的 Promise-only 边界。`AsyncWarehouse` 使用参数化 SQL 读写 `beans`、`payload_files`、`seals`、`lineage` 和 `bean_labels`，按 UTF-8 字节顺序保存 `payload_files.position`，并通过活动 `BlobProvider` 完成 CAS 写入、读取、物化和校验。批量封存与血缘替换在同一异步事务中完成，facts 冲突和未知 Bean 必须回滚。`warehouse_sequences` 为封存主键提供跨 provider 的单调序号，并在旧版整数 `seals.id` 表上从已有最大值继续，避免迁移后重复主键。远程 provider 不得通过同步 `Warehouse` 或同步 `StateDatabase` 适配器伪装成异步路径。
 
 `AsyncReceiptRepository` 使用参数化 SQL 保存 Sink 回执。唯一约束由 `(station_name,idempotency_key,status)` 组成，以兼容 MySQL 的索引能力。claim 遇到并发唯一冲突时先回滚事务，再读取活动回执并返回 verified duplicate 或明确的 conflict/unverified 错误。publish、settle 和 void 只允许合法状态迁移，状态和幂等判断不能通过同步 `ReceiptStore` 回退。
+
+`AsyncSchedulerRepository` 使用 Promise-only SQL 保存异步队列、claim、dispatch、死信、Bean pending、trigger cursor、Bean fire、cron fire 和 quarantine。队列入队、claim/release、Bean fire、cron fire 与 quarantine/release 都是幂等操作，触发游标只允许单调前进。它只保存协调状态，脚本执行、Runner 调用和快照解析由上层异步协调器完成。
+
+`AsyncLineRunner` 只通过 `AsyncRunRepository` 和 `AsyncJobRepository` 读写 Run、RunNode 和 Job。节点依赖满足后才提交 Job，终态 Job 通过异步节点结算写入输出，节点全部完成后事务化更新 Run 输出和终态。它不直接持有数据库连接，也不复用同步 `LineRunner`。
+
+`AsyncJobCache` 只通过 Promise-only Job/Bean 查询执行缓存绑定、命中、失效和解释。命中校验输出 Bean 的 sealed、过期和 quarantine 状态，跨 SQLite、PostgreSQL、MySQL 的缓存索引和序列由 provider-neutral schema 初始化。
 
 Legacy `Context`、`JobStore`、`RunStore`、`Snapshot` 和 Schema introspection 接受统一的 `StateDatabase`。默认创建本地 Bun SQLite 数据库，生产适配器可以注入同步 StateProvider 的数据库边界，Schema 表和列查询按 provider dialect 选择 SQLite、PostgreSQL 或 MySQL 的元数据查询。备份和本地路径恢复仍属于 SQLite 文件适配器，不能被当作远程数据库兼容性证明。
 

@@ -1,4 +1,5 @@
 import type { AsyncStateDatabase } from "../state-database";
+import { insertIgnore } from "../sql";
 import { FactoryError } from "./errors";
 import { canonicalJson, type Clock, type IdSource, utcIso } from "./foundation";
 import { ensureEdge, type Job, type JobPhase, type JobState } from "./jobs";
@@ -83,7 +84,7 @@ export class AsyncJobRepository {
         id TEXT PRIMARY KEY, station TEXT NOT NULL, epoch TEXT NOT NULL, state TEXT NOT NULL,
         attempt INTEGER NOT NULL, inputs TEXT NOT NULL, params TEXT NOT NULL, outputs TEXT NOT NULL,
         cost_usd REAL NOT NULL DEFAULT 0, error TEXT, feedback TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
-        run_value TEXT, idempotency_key TEXT, phase TEXT NOT NULL DEFAULT 'execute',
+        run_value TEXT, idempotency_key TEXT, phase VARCHAR(255) NOT NULL DEFAULT 'execute',
         proposal_only INTEGER NOT NULL DEFAULT 0, timeout_ms REAL
       );
       CREATE TABLE IF NOT EXISTS job_events (
@@ -95,12 +96,17 @@ export class AsyncJobRepository {
     // statement for PostgreSQL and MySQL, and SQLite remains compatible with
     // the same path. The splitter only recognizes quoted SQL text, which is
     // sufficient for this fixed schema.
-    for (const statement of splitSqlScript(schema)) await this.db.exec(statement);
+    const schemaSql = this.db.dialect === "mysql"
+      ? schema.replace(/\bTEXT\b/g, "LONGTEXT")
+        .replace(/\b(id|station|epoch|state|job_id|kind|at|name|phase)\s+LONGTEXT\b/gi, "$1 VARCHAR(255)")
+        .replace(/LONGTEXT NOT NULL DEFAULT '[^']*'/gi, "LONGTEXT NOT NULL")
+      : schema;
+    for (const statement of splitSqlScript(schemaSql)) await this.db.exec(statement);
     for (const [name, definition] of [
       ["seq", "INTEGER"],
       ["run_value", "TEXT"],
       ["idempotency_key", "TEXT"],
-      ["phase", "TEXT NOT NULL DEFAULT 'execute'"],
+      ["phase", this.db.dialect === "mysql" ? "VARCHAR(255) NOT NULL DEFAULT 'execute'" : "TEXT NOT NULL DEFAULT 'execute'"],
       ["proposal_only", "INTEGER NOT NULL DEFAULT 0"],
       ["timeout_ms", "REAL"],
     ] as const) {
@@ -110,6 +116,12 @@ export class AsyncJobRepository {
       } catch (error) {
         if (!/duplicate column|column .* already exists|duplicate field/i.test(errorText(error))) throw error;
       }
+    }
+    await this.db.query("INSERT INTO legacy_sequences(name,value) VALUES (?,?)").run("job_events", 0).catch(() => undefined);
+    const maxEvent = await this.db.query<{ value: number }>("SELECT COALESCE(MAX(seq),0) AS value FROM job_events").get();
+    const currentEvent = await this.db.query<{ value: number }>("SELECT value FROM legacy_sequences WHERE name=?").get("job_events");
+    if (Number(maxEvent?.value ?? 0) > Number(currentEvent?.value ?? 0)) {
+      await this.db.query("UPDATE legacy_sequences SET value=? WHERE name=?").run(Number(maxEvent?.value ?? 0), "job_events");
     }
   }
 
@@ -172,11 +184,14 @@ export class AsyncJobRepository {
   }
 
   private async event(db: AsyncStateDatabase, jobId: string, kind: string, data: unknown, at: string): Promise<void> {
-    await db.query("INSERT INTO legacy_sequences(name,value) VALUES (?,?)").run("job_events", 0).catch(() => undefined);
-    await db.query("UPDATE legacy_sequences SET value=value+1 WHERE name=?").run("job_events");
-    const row = await db.query<{ value: number }>("SELECT value FROM legacy_sequences WHERE name=?").get("job_events");
-    const seq = Number(row?.value ?? 0);
+    const dialect = db.dialect === "postgres" || db.dialect === "mysql" ? db.dialect : "sqlite";
+    await db.query(insertIgnore(dialect, "legacy_sequences", ["name", "value"], ["name"], ["?", "?"])).run("job_events", 0);
+    const row = await db.query<{ value: number }>(dialect === "postgres" || dialect === "mysql"
+      ? "SELECT value FROM legacy_sequences WHERE name=? FOR UPDATE"
+      : "SELECT value FROM legacy_sequences WHERE name=?").get("job_events");
+    const seq = Number(row?.value ?? 0) + 1;
     if (!seq) throw new FactoryError("JOB_STATE_INVALID", "无法分配 job event 序号", { jobId });
+    await db.query("UPDATE legacy_sequences SET value=? WHERE name=?").run(seq, "job_events");
     await db.query("INSERT INTO job_events (id,seq,job_id,kind,data,at) VALUES (?,?,?,?,?,?)")
       .run(this.ids.new("event"), seq, jobId, kind, canonicalJson(data), at);
   }

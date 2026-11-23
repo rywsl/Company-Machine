@@ -22,6 +22,8 @@ type RunOptions = {
   trigger?: JsonObject; rebuiltFrom?: string; useCache?: boolean; sinkMode?: "execute" | "dry-run";
 };
 
+type NodePatch = { params?: JsonObject; reservedUsd?: number; jobId?: string };
+
 const transitions: Record<RunState, readonly RunState[]> = {
   PENDING: ["RUNNING", "CANCELLING"], RUNNING: ["FAILING", "CANCELLING", "SUCCEEDED"],
   FAILING: ["FAILED", "RUNNING"], CANCELLING: ["CANCELLED"], SUCCEEDED: [], FAILED: ["RUNNING"], CANCELLED: [],
@@ -143,6 +145,11 @@ export class AsyncRunRepository {
       catch (error) { if (!/duplicate column|column .* already exists|duplicate field/i.test(errorText(error))) throw error; }
     }
     await this.db.query(insertIgnore(this.db.dialect === "postgres" ? "postgres" : this.db.dialect === "mysql" ? "mysql" : "sqlite", "legacy_sequences", ["name", "value"], ["name"], ["?", "?"])).run("events", 0);
+    const maxEvent = await this.db.query<{ value: number }>("SELECT COALESCE(MAX(seq),0) AS value FROM events").get();
+    const currentEvent = await this.db.query<{ value: number }>("SELECT value FROM legacy_sequences WHERE name=?").get("events");
+    if (Number(maxEvent?.value ?? 0) > Number(currentEvent?.value ?? 0)) {
+      await this.db.query("UPDATE legacy_sequences SET value=? WHERE name=?").run(Number(maxEvent?.value ?? 0), "events");
+    }
   }
 
   private now(): string { return utcIso(this.clock.now()); }
@@ -208,29 +215,109 @@ export class AsyncRunRepository {
     return decodeNode(row);
   }
 
+  async submitNode(runId: string, nodeId: string, patch: NodePatch): Promise<RunNode> {
+    return this.db.transaction(async (db) => {
+      const run = await this.getWith(db, runId);
+      const node = await this.nodeWith(db, runId, nodeId);
+      const reservedUsd = patch.reservedUsd ?? 0;
+      if (run.state !== "RUNNING" || node.state !== "WAITING" || !patch.jobId) {
+        throw new FactoryError("RUN_STATE_INVALID", "当前运行状态不允许提交节点", { runId, nodeId, state: run.state, nodeState: node.state });
+      }
+      if (!Number.isFinite(reservedUsd) || reservedUsd < 0) throw new FactoryError("RUN_BUDGET_INVALID", "节点预算不合法", { runId, nodeId, reservedUsd });
+      const projected = run.spentUsd + run.reservedUsd + reservedUsd;
+      if (!Number.isFinite(projected) || projected > run.budgetCapUsd + Number.EPSILON * Math.max(run.budgetCapUsd, projected) * 8) {
+        throw new FactoryError("RUN_BUDGET_EXHAUSTED", "预留会超出 run 预算", { runId, nodeId, reservedUsd, cap: run.budgetCapUsd });
+      }
+      const now = this.now();
+      await db.query("UPDATE run_nodes SET state='SUBMITTED',job_id=?,params=?,reserved_usd=?,updated_at=? WHERE run_id=? AND node_id=?")
+        .run(patch.jobId, canonicalJson(patch.params ?? {}), reservedUsd, now, runId, nodeId);
+      await db.query("INSERT INTO run_node_jobs(run_id,node_id,job_id,created_at) VALUES (?,?,?,?)").run(runId, nodeId, patch.jobId, now);
+      await db.query("UPDATE runs SET reserved_usd=reserved_usd+?,updated_at=? WHERE id=?").run(reservedUsd, now, runId);
+      await this.event(db, runId, "run.node", { node: nodeId, from: node.state, to: "SUBMITTED", job: patch.jobId }, now);
+      return this.nodeWith(db, runId, nodeId);
+    });
+  }
+
+  async settleNode(runId: string, nodeId: string, job: { id: string; state: string; costUsd: number; outputs: PortIds; error?: JsonObject }): Promise<RunNode> {
+    return this.db.transaction(async (db) => {
+      const run = await this.getWith(db, runId);
+      const node = await this.nodeWith(db, runId, nodeId);
+      const target = job.state === "SEALED" ? "DONE" : job.state === "DEAD" ? "FAILED" : undefined;
+      if (!target || node.state !== "SUBMITTED" || node.jobId !== job.id) {
+        if (node.state === target && node.jobId === job.id) return node;
+        throw new FactoryError("RUN_STATE_INVALID", "节点结算状态不合法", { runId, nodeId, jobId: job.id, state: node.state });
+      }
+      if (!Number.isFinite(job.costUsd) || job.costUsd < 0) throw new FactoryError("RUN_BUDGET_INVALID", "节点结算金额不合法", { runId, nodeId, costUsd: job.costUsd });
+      const now = this.now();
+      const outputs = target === "DONE" ? job.outputs : {};
+      const error = target === "FAILED" ? job.error ?? { code: "JOB_FAILED" } : null;
+      await db.query("UPDATE run_nodes SET state=?,outputs=?,error=?,reserved_usd=0,updated_at=? WHERE run_id=? AND node_id=?")
+        .run(target, canonicalJson(outputs), error ? canonicalJson(error) : null, now, runId, nodeId);
+      await db.query("UPDATE runs SET reserved_usd=(SELECT COALESCE(SUM(reserved_usd),0) FROM run_nodes WHERE run_id=?),spent_usd=spent_usd+?,updated_at=? WHERE id=?")
+        .run(runId, job.costUsd, now, runId);
+      await this.event(db, runId, "run.node", { node: nodeId, from: node.state, to: target, job: job.id }, now);
+      return this.nodeWith(db, runId, nodeId);
+    });
+  }
+
+  async completeNode(runId: string, nodeId: string, outputs: PortIds = {}, params?: JsonObject): Promise<RunNode> {
+    return this.db.transaction(async (db) => {
+      const run = await this.getWith(db, runId);
+      const node = await this.nodeWith(db, runId, nodeId);
+      if (run.state !== "RUNNING" || node.state !== "WAITING") throw new FactoryError("RUN_STATE_INVALID", "节点不能完成", { runId, nodeId, state: node.state });
+      const now = this.now();
+      await db.query("UPDATE run_nodes SET state='DONE',outputs=?,params=COALESCE(?,params),reserved_usd=0,updated_at=? WHERE run_id=? AND node_id=?")
+        .run(canonicalJson(outputs), params === undefined ? null : canonicalJson(params), now, runId, nodeId);
+      await this.event(db, runId, "run.node", { node: nodeId, from: node.state, to: "DONE" }, now);
+      return this.nodeWith(db, runId, nodeId);
+    });
+  }
+
+  async failNode(runId: string, nodeId: string, error: JsonObject): Promise<RunNode> {
+    return this.db.transaction(async (db) => {
+      const run = await this.getWith(db, runId);
+      const node = await this.nodeWith(db, runId, nodeId);
+      if (run.state !== "RUNNING" || node.state !== "WAITING") throw new FactoryError("RUN_STATE_INVALID", "节点不能失败", { runId, nodeId, state: node.state });
+      const now = this.now();
+      await db.query("UPDATE run_nodes SET state='FAILED',outputs='{}',error=?,reserved_usd=0,updated_at=? WHERE run_id=? AND node_id=?")
+        .run(canonicalJson(error), now, runId, nodeId);
+      await this.event(db, runId, "run.node", { node: nodeId, from: node.state, to: "FAILED", error }, now);
+      return this.nodeWith(db, runId, nodeId);
+    });
+  }
+
   async events(id: string, afterSeq = 0): Promise<RunEvent[]> {
     await this.get(id);
     const rows = await this.db.query<{ seq: number; id: string; kind: string; at: string; data: string }>("SELECT seq,id,kind,at,data FROM events WHERE run_id=? AND seq>? ORDER BY seq").all(id, afterSeq);
     return rows.map(({ data, ...row }) => ({ ...row, runId: id, data: JSON.parse(data) }));
   }
 
-  async transition(id: string, state: RunState, reason?: string): Promise<Run> {
+  private async nodeWith(db: AsyncStateDatabase, runId: string, nodeId: string): Promise<RunNode> {
+    const row = await db.query<NodeRow>("SELECT * FROM run_nodes WHERE run_id=? AND node_id=?").get(runId, nodeId);
+    if (!row) throw new FactoryError("NODE_NOT_FOUND", "找不到 run 节点", { runId, nodeId });
+    return decodeNode(row);
+  }
+
+  async transition(id: string, state: RunState, reason?: string, outputs?: PortIds): Promise<Run> {
     return this.db.transaction(async (db) => {
       const run = await this.getWith(db, id);
       if (run.state === "FAILED" || !transitions[run.state].includes(state)) throw new FactoryError("RUN_STATE_INVALID", "run 状态迁移不合法", { runId: id, from: run.state, to: state });
       const now = this.now();
-      await db.query("UPDATE runs SET state=?,updated_at=? WHERE id=?").run(state, now, id);
-      await this.event(db, id, "run.state", { from: run.state, to: state, ...(reason ? { reason } : {}) }, now);
+      await db.query("UPDATE runs SET state=?,outputs=COALESCE(?,outputs),updated_at=? WHERE id=?")
+        .run(state, outputs === undefined ? null : canonicalJson(outputs), now, id);
+      await this.event(db, id, "run.state", { from: run.state, to: state, ...(reason ? { reason } : {}), ...(outputs ? { outputs } : {}) }, now);
       return this.getWith(db, id);
     });
   }
 
   private async event(db: AsyncStateDatabase, runId: string, kind: string, data: JsonObject, at: string): Promise<void> {
     await db.query(insertIgnore(db.dialect === "postgres" ? "postgres" : db.dialect === "mysql" ? "mysql" : "sqlite", "legacy_sequences", ["name", "value"], ["name"], ["?", "?"])).run("events", 0);
-    await db.query("UPDATE legacy_sequences SET value=value+1 WHERE name=?").run("events");
-    const row = await db.query<{ value: number }>("SELECT value FROM legacy_sequences WHERE name=?").get("events");
-    const seq = Number(row?.value ?? 0);
+    const row = await db.query<{ value: number }>(db.dialect === "postgres" || db.dialect === "mysql"
+      ? "SELECT value FROM legacy_sequences WHERE name=? FOR UPDATE"
+      : "SELECT value FROM legacy_sequences WHERE name=?").get("events");
+    const seq = Number(row?.value ?? 0) + 1;
     if (!seq) throw new FactoryError("RUN_STATE_INVALID", "无法分配 run event 序号", { runId });
+    await db.query("UPDATE legacy_sequences SET value=? WHERE name=?").run(seq, "events");
     await db.query("INSERT INTO events(seq,id,at,kind,job_id,data,run_id) VALUES (?,?,?,?,?,?,?)").run(seq, this.ids.new("event"), at, kind, null, canonicalJson(data), runId);
   }
 }

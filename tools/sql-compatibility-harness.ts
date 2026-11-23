@@ -22,6 +22,11 @@ import { TriggerEngine } from "../backend/src/legacy/triggers";
 import { AsyncRunRepository } from "../backend/src/legacy/async-runs";
 import { AsyncWarehouse } from "../backend/src/legacy/async-warehouse";
 import { AsyncReceiptRepository } from "../backend/src/legacy/async-receipts";
+import { AsyncJobRepository } from "../backend/src/legacy/async-repositories";
+import { AsyncLineRunner } from "../backend/src/legacy/async-line-runner";
+import { AsyncSchedulerRepository } from "../backend/src/legacy/async-scheduler";
+import { AsyncJobCache } from "../backend/src/legacy/async-cache";
+import { KeyMaterial } from "../backend/src/legacy/cache";
 
 type DatabaseKind = "sqlite" | "postgres" | "mysql";
 type HarnessReport = {
@@ -210,6 +215,7 @@ async function runLegacyBusinessPath(kind: DatabaseKind, root: string, env: Node
 async function runAsyncLegacyBusinessPath(provider: AsyncStateProvider, root: string): Promise<number> {
   const database = AsyncProviderStateDatabase.from(provider);
   const repository = await AsyncRunRepository.open(database, new FakeClock(), new RandomIds());
+  const lineJobs = await AsyncJobRepository.open(database, new FakeClock(), new RandomIds());
   const plan = new RunPlan({
     line: "Line:async-compat@1.0", epoch: "epoch-async-compat", inputs: { source: "text@1.0" },
     inputRequires: {}, budgetCapUsd: 1, budgetItems: [["node", 0]], outputs: {}, keep: [],
@@ -220,6 +226,14 @@ async function runAsyncLegacyBusinessPath(provider: AsyncStateProvider, root: st
   const events = (await Promise.all(runs.map((run) => repository.events(run.id)))).flat();
   if (events.length !== 5 || new Set(events.map((event) => event.seq)).size !== 5) throw new Error("async legacy run event path failed");
   if ((await repository.plan(runs[0].id)).digest() !== plan.digest()) throw new Error("async legacy plan path failed");
+  const lineRunner = new AsyncLineRunner(repository, lineJobs, new FakeClock(), new RandomIds());
+  const lineRun = await lineRunner.start(plan, { inputs: { source: "async-line-material" }, budgetCapUsd: 1 });
+  await lineRunner.tick(lineRun.id);
+  const lineNode = (await repository.nodes(lineRun.id))[0];
+  if (!lineNode?.jobId) throw new Error("async line submission path failed");
+  await lineJobs.transition(lineNode.jobId, "SEALED", { outputs: {} });
+  await lineRunner.tick(lineRun.id);
+  if ((await repository.get(lineRun.id)).state !== "SUCCEEDED") throw new Error("async line completion path failed");
   const warehouse = await AsyncWarehouse.open(join(root, "async-warehouse"), database, new FakeClock(), new RandomIds(), new LocalBlobProvider(join(root, "async-legacy-cas")));
   const inputPath = join(root, "async-warehouse-input.txt");
   await Bun.write(inputPath, "async warehouse compatibility\n");
@@ -248,7 +262,28 @@ async function runAsyncLegacyBusinessPath(provider: AsyncStateProvider, root: st
   const listed = await receipts.list({ station: "async-sink" });
   if (!listed.some((receipt) => receipt.id === published.id && receipt.status === "verified")
     || !listed.some((receipt) => receipt.id === failed.receipt.id && receipt.status === "void")) throw new Error("async receipt list path failed");
-  return 13;
+  const scheduler = await AsyncSchedulerRepository.open(database, new FakeClock(), new RandomIds());
+  const queuedJob = `async-scheduler-${randomUUID()}`;
+  await scheduler.enqueue([{ id: queuedJob, epoch: "epoch-async-compat", station: "Station:async@1.0", line: "Line:async@1.0", state: "PENDING" }]);
+  if (!(await scheduler.queued()).some((job) => job.id === queuedJob)) throw new Error("async scheduler enqueue path failed");
+  if (!await scheduler.claim({ jobId: queuedJob, station: "Station:async@1.0", owner: "compatibility", cpu: 1, memoryMb: 64, gpu: 0, pool: "*" })) throw new Error("async scheduler claim path failed");
+  await scheduler.release(queuedJob, "compatibility", "completed");
+  await scheduler.enqueueBean(1, input.id);
+  if ((await scheduler.pending()).length !== 1) throw new Error("async trigger pending path failed");
+  await scheduler.advanceCursor("compatibility", 3);
+  if ((await scheduler.cursor("compatibility")).seq !== 3) throw new Error("async trigger cursor path failed");
+  const cronLine = `async-cron-${randomUUID()}`;
+  if (!await scheduler.cronDue(cronLine, 1000)) throw new Error("async cron due path failed");
+  await scheduler.recordCron(cronLine, "async-cron-run");
+  const cache = await AsyncJobCache.open(database, new FakeClock(), new RandomIds());
+  const cacheJob = await cache.jobs.create({ station: "Station:async-cache@1.0", epoch: "epoch-async-compat", inputs: {}, params: {} });
+  await cache.jobs.transition(cacheJob.id, "SEALED", { outputs: {} });
+  const cacheMaterial = new KeyMaterial({ v: 1, station: "Station:async-cache@1.0", station_digest: "sha256:cache-station", machine: "Machine:async-cache@1.0", machine_digest: "sha256:cache-machine", image: "", recipe: "", runtime: "OperatorRuntime:async-cache@1.0", runtime_digest: "sha256:cache-runtime", model: "", policy: "Policy:async-cache@1.0", policy_digest: "sha256:cache-policy", inputs: {}, params: {}, variant: `compat-${randomUUID()}` });
+  await cache.bind(cacheJob.id, cacheMaterial);
+  if (!(await cache.lookup(cacheMaterial.key()))) throw new Error("async cache lookup path failed");
+  await cache.invalidate("key", cacheMaterial.key(), { reason: "compatibility", by: "harness" });
+  if (await cache.lookup(cacheMaterial.key())) throw new Error("async cache invalidation path failed");
+  return 26;
 }
 
 export async function runCompatibility(kind: DatabaseKind, env: NodeJS.ProcessEnv = process.env): Promise<HarnessReport> {
@@ -259,6 +294,9 @@ export async function runCompatibility(kind: DatabaseKind, env: NodeJS.ProcessEn
     Bun.file(join(import.meta.dir, "..", "backend", "src", "legacy", "async-runs.ts")).text(),
     Bun.file(join(import.meta.dir, "..", "backend", "src", "legacy", "async-warehouse.ts")).text(),
     Bun.file(join(import.meta.dir, "..", "backend", "src", "legacy", "async-receipts.ts")).text(),
+    Bun.file(join(import.meta.dir, "..", "backend", "src", "legacy", "async-scheduler.ts")).text(),
+    Bun.file(join(import.meta.dir, "..", "backend", "src", "legacy", "async-cache.ts")).text(),
+    Bun.file(join(import.meta.dir, "..", "backend", "src", "legacy", "async-line-runner.ts")).text(),
   ]);
   const migrationDigest = hash(migrationSources.join("\n"));
   const report: HarnessReport = {
