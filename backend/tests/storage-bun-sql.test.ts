@@ -120,6 +120,15 @@ test("Bun MySQL provider quotes reserved label columns without changing DDL keyw
   expect(fake.queries.at(-1)?.sql).toContain("PRIMARY KEY(bean_id,`key`)");
 });
 
+test("Bun MySQL provider translates quoted commit identifiers", async () => {
+  const fake = new FakeSql();
+  const provider = new BunMysqlStateProvider({ dsn: "mysql://user:password@db.example/factory", client: fake });
+  try {
+    await provider.query('SELECT "commit" FROM epochs WHERE "commit"=?', ["abc"]);
+    expect(fake.queries.at(-1)?.sql).toBe("SELECT `commit` FROM epochs WHERE `commit`=?");
+  } finally { await provider.close(); }
+});
+
 test("Bun SQL provider fails closed when DSN is absent or malformed", () => {
   expect(() => new BunPostgresStateProvider({ env: {} })).toThrow(/not configured/);
   expect(() => new BunMysqlStateProvider({ dsn: "postgres://wrong" })).toThrow(/DSN is invalid/);

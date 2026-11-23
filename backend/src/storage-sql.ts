@@ -428,9 +428,14 @@ export class MysqlStateProvider extends CliStateProvider {
 
 function quoteSql(value: string): string { return `'${value.replaceAll("'", "''")}'`; }
 
-function normalizeSql(sql: string, dialect: "postgres" | "mysql"): string {
+export function normalizeSql(sql: string, dialect: "postgres" | "mysql"): string {
   let value = sql.replace(/PRAGMA\s+[^;]+;?/gi, "").replace(/\bWITHOUT\s+ROWID\b/gi, "");
   value = value.replace(/\bSTRICT\b/gi, "");
+  // Legacy registry tables quote the `commit` identifier with PostgreSQL and
+  // SQLite's double-quote form. MySQL uses backticks for identifiers unless
+  // ANSI_QUOTES is enabled, so translate simple quoted identifiers at the
+  // provider boundary before the command client receives the statement.
+  if (dialect === "mysql") value = value.replace(/"([A-Za-z_][A-Za-z0-9_]*)"/g, "`$1`");
   if (dialect === "postgres") value = value.replace(/\bREAL\b/gi, "DOUBLE PRECISION");
   // Legacy schemas use SQLite's implicit rowid form for a few surrogate keys.
   // Give those keys an explicit provider-native generator before the SQL reaches
@@ -443,6 +448,11 @@ function normalizeSql(sql: string, dialect: "postgres" | "mysql"): string {
   value = value.replace(/\bINTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT\b/gi, dialect === "postgres" ? "BIGSERIAL PRIMARY KEY" : "BIGINT AUTO_INCREMENT PRIMARY KEY");
   value = value.replace(/\bINTEGER\s+PRIMARY\s+KEY\b/gi, dialect === "postgres" ? "BIGSERIAL PRIMARY KEY" : "BIGINT AUTO_INCREMENT PRIMARY KEY");
   if (dialect === "mysql") {
+    // Registry and ChangeSet tables use a quoted `commit` identifier for
+    // PostgreSQL/SQLite compatibility. MySQL treats double quotes as string
+    // delimiters unless ANSI_QUOTES is enabled, so translate that identifier
+    // at the provider boundary.
+    value = value.replace(/"commit"/gi, "`commit`");
     // MySQL cannot index an unbounded TEXT column. Legacy schemas use TEXT for
     // identifiers because SQLite permits it, so narrow only identifier-like
     // columns that participate in keys or indexes. JSON and payload columns

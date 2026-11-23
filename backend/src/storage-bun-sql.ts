@@ -158,7 +158,26 @@ function mysqlIdentifiers(sql: string): string {
       }
       continue;
     }
-    if ((character === "'" || character === '"' || character === "`") && !quote) {
+    if (character === '"' && !quote) {
+      let end = index + 1;
+      while (end < sql.length) {
+        if (sql[end] === '"') {
+          if (sql[end + 1] === '"') { end += 2; continue; }
+          break;
+        }
+        end += 1;
+      }
+      const identifier = sql.slice(index + 1, end);
+      if (identifier.toLowerCase() === "commit") {
+        result += "`commit`";
+        index = end;
+        continue;
+      }
+      quote = character;
+      result += character;
+      continue;
+    }
+    if ((character === "'" || character === "`") && !quote) {
       quote = character;
       result += character;
       continue;
