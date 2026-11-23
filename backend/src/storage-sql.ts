@@ -428,6 +428,86 @@ export class MysqlStateProvider extends CliStateProvider {
 
 function quoteSql(value: string): string { return `'${value.replaceAll("'", "''")}'`; }
 
+/** Translate ANSI/SQLite double-quoted identifiers for MySQL without touching
+ * JSON or other string literals embedded in SQL. */
+function mysqlQuotedIdentifiers(sql: string): string {
+  let result = "";
+  let quote: "'" | "\"" | undefined;
+  let lineComment = false;
+  let blockComment = false;
+  for (let index = 0; index < sql.length; index += 1) {
+    const character = sql[index];
+    const next = sql[index + 1];
+    if (lineComment) {
+      result += character;
+      if (character === "\n") lineComment = false;
+      continue;
+    }
+    if (blockComment) {
+      result += character;
+      if (character === "*" && next === "/") {
+        result += next;
+        index += 1;
+        blockComment = false;
+      }
+      continue;
+    }
+    if (quote) {
+      result += character;
+      if (character === quote) {
+        if (next === quote) {
+          result += next;
+          index += 1;
+        } else {
+          quote = undefined;
+        }
+      }
+      continue;
+    }
+    if (character === "-" && next === "-") {
+      result += "--";
+      index += 1;
+      lineComment = true;
+      continue;
+    }
+    if (character === "/" && next === "*") {
+      result += "/*";
+      index += 1;
+      blockComment = true;
+      continue;
+    }
+    if (character === "'") {
+      quote = "'";
+      result += character;
+      continue;
+    }
+    if (character === '"') {
+      let end = index + 1;
+      while (end < sql.length) {
+        if (sql[end] === '"') {
+          if (sql[end + 1] === '"') {
+            end += 2;
+            continue;
+          }
+          break;
+        }
+        end += 1;
+      }
+      const identifier = sql.slice(index + 1, end);
+      if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(identifier)) {
+        result += `\`${identifier}\``;
+        index = end;
+        continue;
+      }
+      result += sql.slice(index, Math.min(end + 1, sql.length));
+      index = end;
+      continue;
+    }
+    result += character;
+  }
+  return result;
+}
+
 export function normalizeSql(sql: string, dialect: "postgres" | "mysql"): string {
   let value = sql.replace(/PRAGMA\s+[^;]+;?/gi, "").replace(/\bWITHOUT\s+ROWID\b/gi, "");
   value = value.replace(/\bSTRICT\b/gi, "");
@@ -435,7 +515,7 @@ export function normalizeSql(sql: string, dialect: "postgres" | "mysql"): string
   // SQLite's double-quote form. MySQL uses backticks for identifiers unless
   // ANSI_QUOTES is enabled, so translate simple quoted identifiers at the
   // provider boundary before the command client receives the statement.
-  if (dialect === "mysql") value = value.replace(/"([A-Za-z_][A-Za-z0-9_]*)"/g, "`$1`");
+  if (dialect === "mysql") value = mysqlQuotedIdentifiers(value);
   if (dialect === "postgres") value = value.replace(/\bREAL\b/gi, "DOUBLE PRECISION");
   // Legacy schemas use SQLite's implicit rowid form for a few surrogate keys.
   // Give those keys an explicit provider-native generator before the SQL reaches
@@ -448,11 +528,6 @@ export function normalizeSql(sql: string, dialect: "postgres" | "mysql"): string
   value = value.replace(/\bINTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT\b/gi, dialect === "postgres" ? "BIGSERIAL PRIMARY KEY" : "BIGINT AUTO_INCREMENT PRIMARY KEY");
   value = value.replace(/\bINTEGER\s+PRIMARY\s+KEY\b/gi, dialect === "postgres" ? "BIGSERIAL PRIMARY KEY" : "BIGINT AUTO_INCREMENT PRIMARY KEY");
   if (dialect === "mysql") {
-    // Registry and ChangeSet tables use a quoted `commit` identifier for
-    // PostgreSQL/SQLite compatibility. MySQL treats double quotes as string
-    // delimiters unless ANSI_QUOTES is enabled, so translate that identifier
-    // at the provider boundary.
-    value = value.replace(/"commit"/gi, "`commit`");
     // MySQL cannot index an unbounded TEXT column. Legacy schemas use TEXT for
     // identifiers because SQLite permits it, so narrow only identifier-like
     // columns that participate in keys or indexes. JSON and payload columns

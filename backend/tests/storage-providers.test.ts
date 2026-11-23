@@ -237,6 +237,16 @@ test("MySQL SQL normalization translates double-quoted legacy identifiers", () =
     .toBe("SELECT `commit` FROM epochs WHERE `commit`=?");
 });
 
+test("MySQL SQL normalization preserves JSON double quotes inside string literals", () => {
+  const sql = "INSERT INTO artifacts(metadata) VALUES ('{\"kind\":\"compatibility\",\"payload\":\"`safe`\"}')";
+  expect(normalizeSql(sql, "mysql")).toBe(sql);
+});
+
+test("MySQL SQL normalization preserves a JSON commit key", () => {
+  const sql = "INSERT INTO artifacts(metadata) VALUES ('{\"commit\":\"abc123\"}')";
+  expect(normalizeSql(sql, "mysql")).toBe(sql);
+});
+
 test("SQLite state migrations are transactional and idempotent", () => {
   const provider = new SqliteStateProvider(":memory:");
   try {
