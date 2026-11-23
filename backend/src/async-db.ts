@@ -72,6 +72,7 @@ export class AsyncBusinessStore {
   readonly clock: Clock;
   readonly uuid: () => string;
   private readonly eventListeners = new Set<(event: Event) => void | Promise<void>>();
+  private readonly transactionEvents: Event[][] = [];
 
   constructor(readonly db: AsyncStateDatabase, options: { clock?: Clock; uuid?: () => string } = {}) {
     this.clock = options.clock ?? new SystemClock();
@@ -86,6 +87,28 @@ export class AsyncBusinessStore {
 
   timestamp(): string { return this.clock.now().toISOString(); }
   onEvent(listener: (event: Event) => void | Promise<void>): () => void { this.eventListeners.add(listener); return () => this.eventListeners.delete(listener); }
+
+  private async atomic<T>(work: (database: AsyncStateDatabase) => Promise<T>): Promise<T> {
+    return this.db.transaction(async (database) => {
+      const events: Event[] = [];
+      this.transactionEvents.push(events);
+      try {
+        const value = await work(database);
+        this.transactionEvents.pop();
+        const parent = this.transactionEvents.at(-1);
+        if (parent) parent.push(...events);
+        else for (const event of events) this.notifyEvent(event);
+        return value;
+      } catch (error) {
+        this.transactionEvents.pop();
+        throw error;
+      }
+    });
+  }
+
+  private notifyEvent(event: Event): void {
+    for (const listener of this.eventListeners) queueMicrotask(() => { void Promise.resolve(listener(event)).catch(() => {}); });
+  }
 
   async init(): Promise<void> {
     const schema = `
@@ -383,7 +406,7 @@ export class AsyncBusinessStore {
   }
 
   async transaction<T>(work: (database: AsyncStateDatabase) => Promise<T>): Promise<T> {
-    return this.db.transaction(work);
+    return this.atomic(work);
   }
 
   async createProject(input: { id?: string; businessSystemId?: string; name: string; metadata?: Record<string, unknown> }): Promise<Project> {
@@ -465,7 +488,7 @@ export class AsyncBusinessStore {
   }
 
   async createIntake(input: { name: string; businessSystemId?: string; repoUrl?: string; localFolder?: string; fileRef?: string }): Promise<Project> {
-    return this.db.transaction(async (transaction) => {
+    return this.atomic(async (transaction) => {
       const timestamp = this.timestamp();
       const project: Project = { id: this.uuid(), businessSystemId: input.businessSystemId, name: input.name, metadata: {}, createdAt: timestamp, updatedAt: timestamp, sources: [], secretRequests: [] };
       await transaction.query("INSERT INTO projects(id,business_system_id,name,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?)").run(project.id, project.businessSystemId ?? null, project.name, "{}", timestamp, timestamp);
@@ -507,7 +530,7 @@ export class AsyncBusinessStore {
 
   async createArtifact(input: Omit<Artifact, "id" | "createdAt">): Promise<Artifact> {
     const value: Artifact = { ...input, id: this.uuid(), createdAt: this.timestamp() };
-    await this.db.transaction(async (transaction) => {
+    await this.atomic(async (transaction) => {
       await transaction.query("INSERT INTO artifacts(id,project_id,source_id,kind,ref,metadata,created_at) VALUES (?,?,?,?,?,?,?)")
         .run(value.id, value.projectId, value.sourceId ?? null, value.kind, value.ref, json(value), value.createdAt);
       await this.appendEventWith(transaction, value.recordType === "material" ? "material.created" : "artifact.created", {
@@ -538,7 +561,7 @@ export class AsyncBusinessStore {
   }
 
   async registerArtifactFiles(artifactId: string, files: ReadonlyArray<{ position: number; digest: string; size: number }>): Promise<void> {
-    await this.db.transaction(async (transaction) => {
+    await this.atomic(async (transaction) => {
       for (const file of files) {
         await transaction.query("DELETE FROM artifact_file_grants WHERE artifact_id=? AND position=?").run(artifactId, file.position);
         await transaction.query("INSERT INTO artifact_file_grants(artifact_id,position,digest,size) VALUES (?,?,?,?)").run(artifactId, file.position, file.digest, file.size);
@@ -575,7 +598,7 @@ export class AsyncBusinessStore {
       externalId, idempotencyKey, trigger: input.trigger ?? "manual", metadata: input.metadata ?? {}, createdAt: timestamp, updatedAt: timestamp };
     const units = await this.listBusinessUnits(value.businessSystemId);
     try {
-      await this.db.transaction(async (transaction) => {
+      await this.atomic(async (transaction) => {
         await transaction.query(`INSERT INTO business_runs(id,business_system_id,status,${this.triggerColumn},metadata,external_id,idempotency_key,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)`)
           .run(value.id, value.businessSystemId, value.status, value.trigger, json(value.metadata), value.externalId ?? null, value.idempotencyKey ?? null, timestamp, timestamp);
         for (const unit of units.filter((item) => item.status !== "archived")) {
@@ -660,7 +683,7 @@ export class AsyncBusinessStore {
   async createBusinessConversion(input: Omit<BusinessConversion, "id" | "createdAt" | "updatedAt">): Promise<BusinessConversion> {
     const timestamp = this.timestamp();
     const value: BusinessConversion = { ...input, id: this.uuid(), createdAt: timestamp, updatedAt: timestamp };
-    await this.db.transaction(async (transaction) => {
+    await this.atomic(async (transaction) => {
       await transaction.query("INSERT INTO business_conversions(id,business_system_id,kind,summary,status,inputs,outputs,producer,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)").run(value.id, value.businessSystemId, value.kind, value.summary, value.status, json(value.inputs), json(value.outputs), value.producer ? json(value.producer) : null, json(value.metadata), timestamp, timestamp);
       if (value.status === "completed") await this.appendEventWith(transaction, "conversion.completed", { conversionId: value.id, businessSystemId: value.businessSystemId, kind: value.kind, summary: value.summary, inputs: value.inputs, outputs: value.outputs });
     });
@@ -717,7 +740,7 @@ export class AsyncBusinessStore {
   }
 
   async enqueueForemanTalk(input: { role?: string; body: string; metadata?: Record<string, unknown> }): Promise<{ message: TalkMessage; envelope: ForemanEnvelope; events: Event[] }> {
-    return this.db.transaction(async (transaction) => {
+    return this.atomic(async (transaction) => {
       const message: TalkMessage = { id: this.uuid(), role: input.role ?? "user", body: input.body,
         metadata: input.metadata ?? {}, createdAt: this.timestamp() };
       await transaction.query("INSERT INTO business_talk_messages(id,role,body,metadata,created_at) VALUES (?,?,?,?,?)")
@@ -742,7 +765,9 @@ export class AsyncBusinessStore {
     const next = await this.nextSequence(db, "business_events");
     await db.query("INSERT INTO business_events(seq,id,type,data,created_at) VALUES (?,?,?,?,?)").run(next, event.id, type, json(data), event.createdAt);
     event.seq = next;
-    for (const listener of this.eventListeners) queueMicrotask(() => { void Promise.resolve(listener(event)).catch(() => {}); });
+    const current = this.transactionEvents.at(-1);
+    if (current) current.push(event);
+    else this.notifyEvent(event);
     return event;
   }
 
@@ -754,7 +779,7 @@ export class AsyncBusinessStore {
     return Number(row.value);
   }
 
-  async appendEvent(type: string, data: unknown): Promise<Event> { return this.db.transaction((db) => this.appendEventWith(db, type, data)); }
+  async appendEvent(type: string, data: unknown): Promise<Event> { return this.atomic((db) => this.appendEventWith(db, type, data)); }
 
   /** Append an event inside a caller-owned transaction. Platform imports use
    * this to keep imported records and their audit events atomic. */
@@ -787,7 +812,7 @@ export class AsyncBusinessStore {
   }
 
   async replyForemanMessage(id: string, body: string, metadata: Record<string, unknown> = {}): Promise<{ message: TalkMessage; envelope: ForemanEnvelope } | undefined> {
-    return this.db.transaction(async (transaction) => {
+    return this.atomic(async (transaction) => {
       const current = await transaction.query("SELECT * FROM foreman_outbox WHERE id=?").get(id) as any;
       if (!current || !["queued", "claimed"].includes(String(current.status))) return undefined;
       const message: TalkMessage = { id: this.uuid(), role: "foreman", body, metadata: { ...metadata, inbox_id: id }, createdAt: this.timestamp() };
@@ -818,7 +843,7 @@ export class AsyncBusinessStore {
 
   async cancelBusinessRun(id: string): Promise<BusinessRun | undefined> {
     const at = this.timestamp();
-    await this.db.transaction(async (transaction) => {
+    await this.atomic(async (transaction) => {
       await transaction.query("UPDATE business_runs SET status='cancelled',updated_at=? WHERE id=? AND status NOT IN ('completed','failed','cancelled')").run(at, id);
       await transaction.query("UPDATE unit_runs SET status='cancelled',error='run-cancelled',updated_at=? WHERE run_id=? AND status IN ('queued','running','waiting_resources')").run(at, id);
       await this.appendEventWith(transaction, "business.run.cancelled", { runId: id });
@@ -828,7 +853,7 @@ export class AsyncBusinessStore {
 
   async retryBusinessRun(id: string): Promise<BusinessRun | undefined> {
     const at = this.timestamp();
-    await this.db.transaction(async (transaction) => {
+    await this.atomic(async (transaction) => {
       await transaction.query("UPDATE unit_runs SET status='queued',session_id=NULL,outputs='[]',error=NULL,updated_at=? WHERE run_id=? AND status IN ('failed','blocked','cancelled','waiting_resources')").run(at, id);
       await transaction.query("UPDATE business_runs SET status='queued',updated_at=? WHERE id=? AND status IN ('failed','cancelled')").run(at, id);
       await this.appendEventWith(transaction, "business.run.retried", { runId: id });
@@ -838,7 +863,7 @@ export class AsyncBusinessStore {
 
   async completeUnitRun(id: string, status: string, outputs: string[] = [], error?: string): Promise<UnitRun | undefined> {
     const at = this.timestamp();
-    return this.db.transaction(async (transaction) => {
+    return this.atomic(async (transaction) => {
       await transaction.query("UPDATE unit_runs SET status=?,outputs=?,error=?,updated_at=? WHERE id=?").run(status, json(outputs), error ?? null, at, id);
       const row = await transaction.query("SELECT * FROM unit_runs WHERE id=?").get(id) as any;
       if (!row) return undefined;
@@ -871,7 +896,7 @@ export class AsyncBusinessStore {
   }
 
   async recordOperatorSignalAndWake(input: Record<string, unknown>): Promise<{ signal: Record<string, unknown>; envelope?: ForemanEnvelope; duplicate: boolean }> {
-    return this.db.transaction(async (transaction) => {
+    return this.atomic(async (transaction) => {
       const dedupeKey = String(input.dedupeKey ?? input.dedupe_key ?? `${input.runId ?? input.run_id}:${input.unitRunId ?? input.unit_run_id}:${input.kind ?? "question"}:${input.summary ?? ""}`);
       const existing = await transaction.query("SELECT * FROM operator_foreman_signals WHERE dedupe_key=?").get(dedupeKey) as any;
       if (existing) {
@@ -943,7 +968,7 @@ export class AsyncBusinessStore {
   async createRevision(input: Record<string, unknown>): Promise<Record<string, unknown>> {
     const now = this.timestamp();
     const value = { id: this.uuid(), businessSystemId: String(input.businessSystemId ?? input.business_system_id), targetKind: String(input.targetKind ?? input.target_kind), targetId: String(input.targetId ?? input.target_id), parentRevisionId: typeof (input.parentRevisionId ?? input.parent_revision_id) === "string" ? String(input.parentRevisionId ?? input.parent_revision_id) : undefined, capabilities: input.capabilities && typeof input.capabilities === "object" ? input.capabilities : {}, configuration: input.configuration && typeof input.configuration === "object" ? input.configuration : {}, patchSummary: String(input.patchSummary ?? input.patch_summary ?? ""), patchDigest: typeof (input.patchDigest ?? input.patch_digest) === "string" ? String(input.patchDigest ?? input.patch_digest) : undefined, createdBy: String(input.createdBy ?? input.created_by ?? "foreman"), status: input.activate === false ? "draft" : "active", createdAt: now, activatedAt: input.activate === false ? undefined : now };
-    await this.db.transaction(async (transaction) => {
+    await this.atomic(async (transaction) => {
       if (value.status === "active") await transaction.query("UPDATE runtime_revisions SET status='superseded' WHERE business_system_id=? AND target_kind=? AND target_id=? AND status='active'").run(value.businessSystemId, value.targetKind, value.targetId);
       await transaction.query("INSERT INTO runtime_revisions(id,business_system_id,target_kind,target_id,parent_revision_id,capabilities,configuration,patch_summary,patch_digest,created_by,status,created_at,activated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)")
         .run(value.id, value.businessSystemId, value.targetKind, value.targetId, value.parentRevisionId ?? null, json(value.capabilities), json(value.configuration), value.patchSummary, value.patchDigest ?? null, value.createdBy, value.status, value.createdAt, value.activatedAt ?? null);
