@@ -124,9 +124,9 @@ Legacy station 的核心 Job 状态现在也提供 `AsyncJobRepository` Promise-
 
 `AsyncSchedulerRepository` 为 Legacy Scheduler 和 TriggerEngine 提供 Promise-only 状态边界。它覆盖队列入队、幂等 dispatch、资源 claim/release、死信、Bean pending、触发游标、Bean fire 去重、cron fire 时间窗口和 Bean quarantine/release。它不在数据库内执行脚本或模型调用，调度协调器只消费这些持久化状态并通过异步 Runner 派发。
 
-`AsyncLineRunner` 负责 Promise-only Run/Job 的最小执行协调。它从 `RunPlan` 读取固定节点和依赖，使用 `AsyncJobRepository` 创建待执行 Job，通过 `AsyncRunRepository` 提交和结算节点，并在所有节点完成后写入 Run 输出。动态 Planner、Map、Switch、Until 和 Subline 的扩展节点继续通过同一 Run repository 附加，不能把同步 `LineRunner` 注入远程生产控制面。
+`AsyncLineRunner` 负责 Promise-only Run/Job 的最小执行协调。它从 `RunPlan` 读取固定节点和依赖，使用 `AsyncJobRepository` 创建待执行 Job，通过 `AsyncRunRepository` 提交和结算节点，并在所有节点完成后写入 Run 输出。动态 Map、Switch、Until 和 Subline 的扩展节点通过同一 Run repository 展开、调度和聚合，不能把同步 `LineRunner` 注入远程生产控制面。
 
-当前异步 Runner 已实现 Switch 的来源读取、条件选择、未选分支跳过和选中分支执行。Map、Until、Subline 和 Planner 仍由后续异步扩展节点阶段接入，远程生产路径不会隐式回退到同步动态执行器。
+当前异步 Runner 已实现 Switch 的来源读取、条件选择、未选分支跳过和选中分支执行，也支持按来源列表展开 Map、限制并行度、恢复已展开实例和聚合站点输出。Until 支持按 `max_iter` 持久化迭代节点、恢复中断迭代并使用物料值求值条件。Subline 支持冻结子计划、子 Run 递归派发、终态结算和输出传递。Planner 的异步扩展尚未接入，远程生产路径不会隐式回退到同步动态执行器。
 
 `AsyncJobCache` 为 Transform/Converter 缓存提供 Promise-only 物料键、绑定、命中、失效和解释接口。缓存命中只接受已封存且未过期的 Bean，失效范围和内容键通过参数绑定写入。它复用 `AsyncJobRepository` 的 Job 状态，不把同步 `JobCache` 或 SQLite JSON 查询带入远程 provider。
 

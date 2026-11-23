@@ -273,6 +273,63 @@ export class AsyncRunRepository {
     });
   }
 
+  async attachSubline(runId: string, nodeId: string, child: Run): Promise<RunNode> {
+    return this.db.transaction(async (db) => {
+      const run = await this.getWith(db, runId);
+      const node = await this.nodeWith(db, runId, nodeId);
+      const cap = child.budgetCapUsd;
+      if (run.state !== "RUNNING" || node.state !== "WAITING" || node.params?.child_run || child.epoch !== run.epoch
+        || child.trigger.on !== "subline" || child.trigger.parent !== runId || child.trigger.step !== nodeId) {
+        throw new FactoryError("RUN_STATE_INVALID", "异步子产线不能挂接", { runId, nodeId, child: child.id });
+      }
+      const now = this.now();
+      await db.query("UPDATE run_nodes SET params=?,reserved_usd=?,updated_at=? WHERE run_id=? AND node_id=?")
+        .run(canonicalJson({ child_run: child.id }), cap, now, runId, nodeId);
+      await db.query("UPDATE runs SET reserved_usd=reserved_usd+?,updated_at=? WHERE id=?").run(cap, now, runId);
+      await this.event(db, runId, "run.subline", { node: nodeId, child: child.id, epoch: child.epoch }, now);
+      return this.nodeWith(db, runId, nodeId);
+    });
+  }
+
+  async settleSubline(runId: string, nodeId: string, childId: string): Promise<RunNode> {
+    return this.db.transaction(async (db) => {
+      const run = await this.getWith(db, runId);
+      const node = await this.nodeWith(db, runId, nodeId);
+      const child = await this.getWith(db, childId);
+      if (node.state !== "WAITING" || node.params?.child_run !== child.id || child.epoch !== run.epoch
+        || !["SUCCEEDED", "FAILED", "CANCELLED"].includes(child.state)) {
+        throw new FactoryError("RUN_STATE_INVALID", "异步子产线不能结算", { runId, nodeId, child: childId });
+      }
+      const now = this.now();
+      const ok = child.state === "SUCCEEDED";
+      const error = ok ? null : { code: "SUBLINE_FAILED", message: "子产线没有成功", detail: { step: nodeId, child: child.id, child_state: child.state } };
+      await db.query("UPDATE run_nodes SET state=?,outputs=?,error=?,reserved_usd=0,updated_at=? WHERE run_id=? AND node_id=?")
+        .run(ok ? "DONE" : "FAILED", canonicalJson(ok ? child.outputs : {}), error ? canonicalJson(error) : null, now, runId, nodeId);
+      await db.query("UPDATE runs SET reserved_usd=(SELECT COALESCE(SUM(reserved_usd),0) FROM run_nodes WHERE run_id=?),spent_usd=spent_usd+?,updated_at=? WHERE id=?")
+        .run(runId, child.spentUsd, now, runId);
+      await this.event(db, runId, "run.subline", { node: nodeId, child: child.id, state: ok ? "DONE" : "FAILED" }, now);
+      return this.nodeWith(db, runId, nodeId);
+    });
+  }
+
+  async prepareInstances(runId: string, controllerId: string, instanceIds: readonly string[]): Promise<void> {
+    await this.db.transaction(async (db) => {
+      const run = await this.getWith(db, runId);
+      const controller = await this.nodeWith(db, runId, controllerId);
+      if (run.state !== "RUNNING" || controller.state !== "WAITING") throw new FactoryError("RUN_STATE_INVALID", "动态节点不能展开", { runId, nodeId: controllerId, state: controller.state });
+      const now = this.now();
+      const next = await db.query<{ ord: number }>("SELECT COALESCE(MAX(ord), -1) + 1 AS ord FROM run_nodes WHERE run_id=?").get();
+      let ordinal = Number(next?.ord ?? 0);
+      for (const nodeId of instanceIds) {
+        const existing = await db.query("SELECT 1 FROM run_nodes WHERE run_id=? AND node_id=?").get(runId, nodeId);
+        if (existing) continue;
+        await db.query("INSERT INTO run_nodes(run_id,node_id,ord,state,updated_at) VALUES (?,?,?,'WAITING',?)").run(runId, nodeId, ordinal, now);
+        ordinal += 1;
+      }
+      await this.event(db, runId, "run.instances", { node: controllerId, count: instanceIds.length }, now);
+    });
+  }
+
   async skipNode(runId: string, nodeId: string, params?: JsonObject): Promise<RunNode> {
     return this.db.transaction(async (db) => {
       const run = await this.getWith(db, runId);
