@@ -253,7 +253,13 @@ export class AsyncWarehouse {
     if (this.blob) return this.blob.verify(digests);
     const problems: Array<Record<string, string>> = [];
     for (const digest of digests) {
-      try { const info = await stat(this.blobPath(digest)); if (!info.isFile()) problems.push({ kind: "missing_blob", digest }); }
+      try {
+        const path = this.blobPath(digest);
+        const info = await stat(path);
+        if (!info.isFile()) { problems.push({ kind: "missing_blob", digest }); continue; }
+        const actual = digestBytesWithSize(await readFile(path)).digest;
+        if (actual !== digest) problems.push({ kind: "digest_mismatch", digest });
+      }
       catch { problems.push({ kind: "missing_blob", digest }); }
     }
     return problems;
