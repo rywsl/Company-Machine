@@ -32,7 +32,7 @@ Legacy GovernanceSafeMode 与 rollout metrics 的事件 JSON 在 TypeScript Repo
 
 Legacy `JobCache` 的 JSON 输入输出校验在 Repository 适配器中完成，缓存查询不再依赖 `json_each`，序号不再依赖 `AUTOINCREMENT`。缓存失效、绑定和事件仍通过固定 SQL 与参数执行。
 
-`AsyncJobRepository` 和 `AsyncWarehouse` 是 Legacy 生产异步迁移的 Promise-only 边界。`AsyncWarehouse` 使用参数化 SQL 读写 `beans`、`payload_files`、`seals`、`lineage` 和 `bean_labels`，按 UTF-8 字节顺序保存 `payload_files.position`，并通过活动 `BlobProvider` 完成 CAS 写入、读取、物化和校验。批量封存与血缘替换在同一异步事务中完成，facts 冲突和未知 Bean 必须回滚。远程 provider 不得通过同步 `Warehouse` 或同步 `StateDatabase` 适配器伪装成异步路径。
+`AsyncJobRepository` 和 `AsyncWarehouse` 是 Legacy 生产异步迁移的 Promise-only 边界。`AsyncWarehouse` 使用参数化 SQL 读写 `beans`、`payload_files`、`seals`、`lineage` 和 `bean_labels`，按 UTF-8 字节顺序保存 `payload_files.position`，并通过活动 `BlobProvider` 完成 CAS 写入、读取、物化和校验。批量封存与血缘替换在同一异步事务中完成，facts 冲突和未知 Bean 必须回滚。`warehouse_sequences` 为封存主键提供跨 provider 的单调序号，并在旧版整数 `seals.id` 表上从已有最大值继续，避免迁移后重复主键。远程 provider 不得通过同步 `Warehouse` 或同步 `StateDatabase` 适配器伪装成异步路径。
 
 Legacy `Context`、`JobStore`、`RunStore`、`Snapshot` 和 Schema introspection 接受统一的 `StateDatabase`。默认创建本地 Bun SQLite 数据库，生产适配器可以注入同步 StateProvider 的数据库边界，Schema 表和列查询按 provider dialect 选择 SQLite、PostgreSQL 或 MySQL 的元数据查询。备份和本地路径恢复仍属于 SQLite 文件适配器，不能被当作远程数据库兼容性证明。
 
@@ -42,7 +42,7 @@ Warehouse 的 `payload_files.position` 保存 Bean 内容寻址所需的 UTF-8 �
 
 文件级 Backup/Restore 只适用于本地 SQLite 文件。检测到 PostgreSQL 或 MySQL 状态 provider 时，Backup/Restore 返回 `BACKUP_UNSUPPORTED`，生产数据应通过业务包与 BlobProvider 迁移路径处理。
 
-`--all` 按 SQLite、PostgreSQL、MySQL 顺序执行并分别关闭连接池，避免兼容性结果依赖跨 provider 的连接池并发。CLI 入口使用显式事件循环保持并在报告写出后退出，确保 Bun.SQL MySQL 连接池在 Windows 和 Linux 上都能完成异步查询。MySQL 的 `trigger` 保留字只由 Provider 在忽略字符串、注释和已有引用后转义，业务 Repository 继续使用统一字段名。MySQL schema 的索引和默认值转换只存在于异步迁移边界，重复初始化视为成功。
+`--all` 按 SQLite、PostgreSQL、MySQL 顺序执行并分别关闭连接池，避免兼容性结果依赖跨 provider 的连接池并发。CLI 入口使用显式事件循环保持并在报告写出后退出，确保 Bun.SQL MySQL 连接池在 Windows 和 Linux 上都能完成异步查询。MySQL 的 `trigger`、`key`、`value`、`at` 和 `by` 保留标识符只由 Provider 在忽略字符串、注释、复合词和 DDL 关键字后转义，业务 Repository 继续使用统一字段名。MySQL schema 的索引和默认值转换只存在于异步迁移边界，重复初始化视为成功。
 
 Legacy CLI provider 的 `MAO_*_COMMAND_PREFIX` 是受控参数数组，provider 将数组放在官方客户端命令之前，因此可以直接使用 `podman exec <container>` 或 Kiri 入口，禁止 shell 拼接。provider status 会检查前缀的第一个可执行文件，缺失时返回 `PROVIDER_UNAVAILABLE`。MySQL 兼容层在 provider 内处理 `TEXT` 默认值、索引列长度、保留字 `trigger`、`by`、`key`、空值输出、部分索引和单例检查约束，不改变 Repository 的统一 SQL。Legacy 的布尔列从远程文本结果转换为显式 `0/1` 语义，避免把字符串 `"0"` 当作真值。
 

@@ -85,7 +85,22 @@ export class AsyncWarehouse {
       CREATE TABLE IF NOT EXISTS bean_labels (bean_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, set_by TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY(bean_id,key));
       CREATE TABLE IF NOT EXISTS warehouse_sequences (name TEXT PRIMARY KEY, value BIGINT NOT NULL);
     `;
-    for (const statement of splitSqlScript(schema)) await this.db.exec(statement);
+    const schemaSql = this.db.dialect === "mysql"
+      ? schema.replace(/\bTEXT\b/g, "LONGTEXT")
+        .replace(/\b(id|bean_id|type|path|digest|job_id|report_digest|created_at|sealed_at|set_by|name|direction|port|media_type)\s+LONGTEXT\b/gi, "$1 VARCHAR(255)")
+        .replace(/CREATE INDEX IF NOT EXISTS /g, "CREATE INDEX ")
+      : schema;
+    for (const statement of splitSqlScript(schemaSql)) await this.db.exec(statement);
+    const dialect = this.db.dialect === "postgres" || this.db.dialect === "mysql" ? this.db.dialect : "sqlite";
+    await this.db.query(insertIgnore(dialect, "warehouse_sequences", ["name", "value"], ["name"], ["?", "?"])).run("seals", 0);
+    const maxIdSql = dialect === "mysql"
+      ? "SELECT MAX(CAST(id AS SIGNED)) AS max FROM seals"
+      : "SELECT MAX(CAST(id AS BIGINT)) AS max FROM seals";
+    const existingMax = await this.db.query<{ max: string | number | null }>(maxIdSql).get();
+    const max = Number(existingMax?.max);
+    if (Number.isFinite(max) && max > 0) {
+      await this.db.query("UPDATE warehouse_sequences SET value=CASE WHEN value<? THEN ? ELSE value END WHERE name=?").run(max, max, "seals");
+    }
     try { await this.db.exec("ALTER TABLE payload_files ADD COLUMN position INTEGER"); } catch (error) {
       const detail = error && typeof error === "object" && "detail" in error && (error as { detail?: { reason?: unknown } }).detail?.reason;
       const message = `${error instanceof Error ? error.message : String(error)} ${String(detail ?? "")}`;

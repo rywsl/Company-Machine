@@ -118,7 +118,7 @@ Legacy station 的核心 Job 状态现在也提供 `AsyncJobRepository` Promise-
 
 `AsyncRunRepository` 为 Legacy Run 提供同一 Promise-only 边界。它覆盖 Run 创建、计划摘要校验、节点读取、事件分页、状态迁移和并发序号分配，并复用 `runs`、`run_nodes`、`run_node_jobs`、`events` 与 `legacy_sequences` 表。它不包装同步 `RunStore`，PostgreSQL、MySQL 的索引和重复迁移差异只在异步初始化边界处理。预算预留、动态子产线、Planner 附加计划、Warehouse 和 Sink 仍需继续迁移到同一接口后，Legacy 全量异步化才算完成。
 
-`AsyncWarehouse` 为 Legacy Bean、CAS 和血缘提供 Promise-only 边界。它逐语句初始化 `beans`、`payload_files`、`seals`、`lineage` 和 `bean_labels`，兼容旧版 `payload_files.position`，并通过参数绑定执行 Bean 登记、内容寻址、列表过滤、批量封存、facts 冲突检查、血缘替换和双向遍历。文件写入、物化和校验只通过活动 `BlobProvider` 或平台管理的本地 CAS 目录完成。它不包装同步 `Warehouse`，远程生产控制面应使用 `AsyncWarehouse`，直到 Sink、Runner 和其余 Legacy 协调器完成同一边界迁移。
+`AsyncWarehouse` 为 Legacy Bean、CAS 和血缘提供 Promise-only 边界。它逐语句初始化 `beans`、`payload_files`、`seals`、`lineage` 和 `bean_labels`，兼容旧版 `payload_files.position`，并通过参数绑定执行 Bean 登记、内容寻址、列表过滤、批量封存、facts 冲突检查、血缘替换和双向遍历。`warehouse_sequences` 负责跨 provider 的封存序号，并从旧版整数 `seals.id` 的最大值继续。文件写入、物化和校验只通过活动 `BlobProvider` 或平台管理的本地 CAS 目录完成。它不包装同步 `Warehouse`，远程生产控制面应使用 `AsyncWarehouse`，直到 Sink、Runner 和其余 Legacy 协调器完成同一边界迁移。
 
 平台级 `mao-platform-backup/1` 通过 `factory platform backup` CLI 和 Promise-only HTTP 路由提供统一入口。CLI 支持 `create`、`verify` 和 `restore`，HTTP 路由使用 `MAO_PLATFORM_BACKUP_ROOT` 下的安全名称保存包，禁止把外部路径直接作为文件目标。创建、校验和恢复均使用活动 BlobProvider 与 AsyncStateProvider，UI 可将返回的清单、状态和导入结果转换为业务卡片。
 
