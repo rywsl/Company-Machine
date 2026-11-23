@@ -254,7 +254,7 @@ export class AsyncRunRepository {
       }
       const now = this.now();
       await db.query("INSERT INTO run_plan_attachments(run_id,node_id,plan,digest) VALUES (?,?,?,?)").run(runId, nodeId, wire, digest);
-      const next = await db.query<{ ord: number }>("SELECT COALESCE(MAX(ord),-1)+1 AS ord FROM run_nodes WHERE run_id=?").get();
+      const next = await db.query<{ ord: number }>("SELECT COALESCE(MAX(ord),-1)+1 AS ord FROM run_nodes WHERE run_id=?").get(runId);
       const insert = db.query("INSERT INTO run_nodes(run_id,node_id,ord,state,reserved_usd,updated_at) VALUES (?,?,?,'WAITING',?,?)");
       for (const [index, member] of attached.entries()) await insert.run(runId, member.id, Number(next?.ord ?? 0) + index, reserves.get(member.id) ?? 0, now);
       if (total) await db.query("UPDATE runs SET reserved_usd=reserved_usd+?,updated_at=? WHERE id=?").run(total, now, runId);
@@ -378,7 +378,7 @@ export class AsyncRunRepository {
       const controller = await this.nodeWith(db, runId, controllerId);
       if (run.state !== "RUNNING" || controller.state !== "WAITING") throw new FactoryError("RUN_STATE_INVALID", "动态节点不能展开", { runId, nodeId: controllerId, state: controller.state });
       const now = this.now();
-      const next = await db.query<{ ord: number }>("SELECT COALESCE(MAX(ord), -1) + 1 AS ord FROM run_nodes WHERE run_id=?").get();
+      const next = await db.query<{ ord: number }>("SELECT COALESCE(MAX(ord), -1) + 1 AS ord FROM run_nodes WHERE run_id=?").get(runId);
       let ordinal = Number(next?.ord ?? 0);
       for (const nodeId of instanceIds) {
         const existing = await db.query("SELECT 1 FROM run_nodes WHERE run_id=? AND node_id=?").get(runId, nodeId);
