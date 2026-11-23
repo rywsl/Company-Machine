@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, renameSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
@@ -50,6 +50,24 @@ test("keeps native Foreman sessions working beside the legacy foreman_sessions s
   } finally {
     app.stop();
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("keeps Foreman queue sequence allocation monotonic across reopened stores", () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-foreman-sequence-"));
+  const dbPath = join(root, "factory.db");
+  const first = createApp({ dbPath, legacyPath: dbPath, dispatchWork: false });
+  const second = createApp({ dbPath, legacyPath: dbPath, dispatchWork: false });
+  try {
+    const firstEnvelope = first.store.queueForemanMessage("sequence-first", "first");
+    const secondEnvelope = second.store.queueForemanMessage("sequence-second", "second");
+    const rows = first.store.db.query<{ queue_seq: number }>("SELECT queue_seq FROM foreman_outbox ORDER BY queue_seq").all();
+    expect(rows.map(({ queue_seq }) => Number(queue_seq))).toEqual([1, 2]);
+    expect(firstEnvelope.id).not.toBe(secondEnvelope.id);
+  } finally {
+    first.stop();
+    second.stop();
+    rmSync(root, { recursive: true, force: true });
   }
 });
 
