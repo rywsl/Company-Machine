@@ -134,7 +134,7 @@ Kiri 厂长验收必须在 Linux 进程中执行。验收前用 `MAO_CONTAINER_R
 | `backend/tests/legacy-async.test.ts` | Promise-only AsyncJobRepository 的 Job 创建、状态迁移、领域错误恢复和并发事件序号 |
 | `backend/tests/async-portability.test.ts` | Promise-only 业务包导出与导入的 ID 重映射、graph/lineage/file grant 重写、历史 Run 不入队、SecretProvider 脱敏、事务失败回滚和 BlobProvider 新对象清理 |
 | `backend/tests/db-portability.test.ts` | 同步 Repository 在 SQLite 方言边界上的参数绑定、事务和动态标识符安全回归 |
-| `backend/tests/async-server.test.ts` | Promise-only async server 的业务系统、项目、Talk、Foreman、异步入站和幂等运行 HTTP 路由闭环 |
+| `backend/tests/async-server.test.ts` | Promise-only async server 的业务系统、项目、Talk、Foreman、平台备份、异步入站和幂等运行 HTTP 路由闭环 |
 | `backend/tests/async-coordinators.test.ts` | 默认 Promise-only Foreman/Operator 执行器、官方 Harness 会话回执、缺失 Harness 时 queued waiting 以及配置后的自动恢复 |
 | `backend/tests/ingress.test.ts` | 认证入站 Webhook、JSON Material、幂等重复请求、BusinessRun 触发、二进制 CAS、文件下载和 AsyncIngressService Repository 边界 |
 | `backend/tests/delivery-webhooks.test.ts` | Delivery Webhook HMAC 签名、状态持久化、失败重试和取消，以及 AsyncDeliveryWebhookManager 通过 AsyncBusinessStore Repository 访问 SQL 的边界 |
@@ -143,7 +143,7 @@ Kiri 厂长验收必须在 Linux 进程中执行。验收前用 `MAO_CONTAINER_R
 | `backend/tests/business-records.test.ts` | 物料查询、业务 DAG 迁移与长链环路校验、跨平台 URI 凭据脱敏，以及同一 Conversion 从 planned/running 幂等升级为 completed 的状态合并 |
 | `backend/tests/business-runtime.test.ts` | 业务 DAG 节点集合限定执行范围、Operator 来源只读交接、缺少来源工具时的 waiting_resources 和资源请求、暂存物料的成功登记和下游挂载、文件下载授权、超时清理、启动前的运行时就绪和容器 Operator 的 ACP 能力边界 |
 | `backend/tests/material-files.test.ts` | 验证暂存普通文件、按摘要复用输入挂载、跨读取边界的密钥检测及临时文件清理 |
-| `backend/tests/cli.test.ts` | Bun 工厂命令、生产远程 provider 的同步 CLI 拒绝和 async server 边界、登记仓库与读取厂区 DAG、只读 Registry 检查与用法、缓存查询和失效、跨 epoch 重建、从冻结快照恢复审批和调度运行 |
+| `backend/tests/cli.test.ts` | Bun 工厂命令、生产远程 provider 的同步 CLI 拒绝和 async server 边界、平台备份 CLI 的创建、校验和恢复、登记仓库与读取厂区 DAG、只读 Registry 检查与用法、缓存查询和失效、跨 epoch 重建、从冻结快照恢复审批和调度运行 |
 | `backend/tests/status.test.ts` | 工厂状态、按告警确定退出码、费用口径和 Prometheus 文本 |
 | `backend/tests/business-package.test.ts` | 业务包 CLI 跨目录移交、平台隔离清单、字节闭包校验、生产导入失败后的 blob 回滚、未来保护 envelope 拒绝和已知密钥拒绝 |
 | `backend/tests/changesets.test.ts` | ChangeSet 受理、Git 候选、MRL 风险、合同验证和影子运行 |

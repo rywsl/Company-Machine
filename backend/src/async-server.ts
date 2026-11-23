@@ -1,3 +1,4 @@
+import { join, resolve } from "node:path";
 import { AsyncBusinessStore, openAsyncBusinessStore } from "./async-db";
 import { createAsyncStorageProviders, closeAsyncStorage, type AsyncStorageFactoryOptions } from "./storage-factory";
 import type { AsyncStorageProviders } from "./storage-factory";
@@ -5,12 +6,14 @@ import type { Artifact, BusinessConversion } from "./models";
 import { officialHarnesses, resolveHarnessExecutable } from "./harness";
 import { AsyncIngressService } from "./ingress";
 import { AsyncDeliveryWebhookManager } from "./delivery-webhooks";
+import { createPlatformBackup, restorePlatformBackup, verifyPlatformBackup } from "./platform-backup";
 import { createAsyncDispatchers } from "./async-coordinators";
 import type { AcpSpawn } from "./acp";
 import type { OfficialSpawn } from "./harness";
 
 const headers = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
 const response = (value: unknown, status = 200): Response => new Response(JSON.stringify(value), { status, headers });
+const platformBackupName = (value: unknown): string | undefined => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(value) ? value : undefined;
 const textBody = async (request: Request): Promise<Record<string, unknown>> => {
   const value: unknown = await request.json().catch(() => ({}));
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -48,6 +51,7 @@ export interface AsyncServer {
 
 export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusinessApp {
   const storage = createAsyncStorageProviders(options);
+  const platformBackupRoot = resolve(options.env?.MAO_PLATFORM_BACKUP_ROOT ?? process.env.MAO_PLATFORM_BACKUP_ROOT ?? join(options.root ?? options.env?.FACTORY_ROOT ?? process.env.FACTORY_ROOT ?? ".factory", "platform-backups"));
   const storePromise = openAsyncBusinessStore(storage);
   const deliveryPromise = storePromise.then((store) => new AsyncDeliveryWebhookManager(store, storage.secret));
   const dispatchersPromise = storePromise.then((store) => options.dispatchers ?? createAsyncDispatchers({
@@ -68,6 +72,22 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       const ingress = new AsyncIngressService(business, storage.secret, storage.blob, dispatchers.operator);
       const body = async () => textBody(request);
       const id = (value: string) => decodeURIComponent(value);
+      const platformContext = { store: business, blob: storage.blob, readSecret: (ref: string) => storage.secret.get(ref), stateProvider: storage.config.state, blobProvider: storage.config.blob };
+      if (url.pathname === "/api/async/platform-backups" && method === "POST") {
+        const input = await body();
+        const name = platformBackupName(input.name);
+        if (!name) return response({ error: "name must be a safe platform backup name" }, 400);
+        const report = await createPlatformBackup(join(platformBackupRoot, name), platformContext);
+        return response(report, 201);
+      }
+      const platformBackup = url.pathname.match(/^\/api\/async\/platform-backups\/([^/]+)(?:\/(restore))?$/);
+      if (platformBackup && !platformBackupName(platformBackup[1])) return response({ error: "platform backup name is invalid" }, 400);
+      if (platformBackup && method === "GET" && !platformBackup[2]) {
+        return response(await verifyPlatformBackup(join(platformBackupRoot, platformBackup[1])));
+      }
+      if (platformBackup && method === "POST" && platformBackup[2] === "restore") {
+        return response(await restorePlatformBackup(join(platformBackupRoot, platformBackup[1]), platformContext));
+      }
       const listLimit = (value: string | null, fallback = 50) => {
         const parsed = Number(value ?? fallback);
         return Number.isFinite(parsed) ? Math.max(1, Math.min(200, Math.trunc(parsed))) : fallback;

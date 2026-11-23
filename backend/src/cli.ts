@@ -21,6 +21,7 @@ import { ProviderError, migrateStorage, resolveStorageProviderConfig } from "./s
 import { createAsyncStorageProviders, closeAsyncStorage } from "./storage-factory";
 import { openAsyncBusinessStore } from "./async-db";
 import { createAsyncBusinessPackage, exportAsyncBusinessSystem, importAsyncBusinessSystem } from "./async-portability";
+import { createPlatformBackup, restorePlatformBackup, verifyPlatformBackup } from "./platform-backup";
 export { CliUsageError } from "./station-cli";
 
 const redactText = (text: string) => text.replace(/(api[_-]?key|secret|token|password|authorization|cookie)\s*[:=]\s*\S+/gi, (match) => `${match.split(/[:=]/, 1)[0]}=[REDACTED]`);
@@ -41,8 +42,9 @@ export function usage(scope?: string): string {
   if (scope === "foreman") return `factory foreman commands\n  inbox [--limit N]\n  claim ID\n  done ID\n  conversion ls [--status open|in_progress|resolved] [--root PATH]`;
   if (scope === "runtime") return `factory runtime commands\n  status\n  ensure-ready\n  doctor [--image DIGEST]`;
   if (scope === "storage") return `factory storage commands\n  status [--json]\n  verify [--json]\n  migrate [--dry-run] [--json] [--root PATH]`;
+  if (scope === "platform") return `factory platform commands\n  backup create DEST [--root ROOT]\n  backup verify DEST\n  backup restore DEST --root ROOT`;
   if (scope === "registry") return "factory registry check PATH [--json] [--strict]";
-  return `factory-bun commands\n  serve\n  status\n  runtime status\n  runtime ensure-ready\n  runtime doctor [--image REPOSITORY@sha256:DIGEST]\n  project register --repo URL [--name NAME] [--system ID]\n  project intake --name NAME [--repo URL | --folder PATH | --file-ref REF]\n  project secret request PROJECT --name KEY --purpose PURPOSE\n  business units ID\n  business bind ID UNIT --harness ID [--model ID]\n  business run ID [--input REF]\n  business runs ID\n  business improvements ID\n  business improvement-plan ID --decision retry|new_run|patch_machine|patch_operator|combined\n  business revisions ID\n  business controls ID\n  business revision-create ID --target-kind machine|operator --target-id ID --patch-summary TEXT\n  business control-request ID --target-kind machine|operator --target-id ID --kind patch|restart\n  business control-apply ID --control-id ID\n  business export ID\n  business graph ID [--file PATH]\n  business artifact PROJECT_ID --file PATH\n  business conversion ID --kind KIND --summary TEXT [--input REF] [--output REF]\n  registry check PATH [--json] [--strict]\n  bean help\n  job help\n  foreman inbox [--limit N]\n  foreman claim ID\n  foreman done ID\n  talk send TEXT\n  talk reply TEXT --turn-id ID`;
+  return `factory-bun commands\n  serve\n  status\n  runtime status\n  runtime ensure-ready\n  runtime doctor [--image REPOSITORY@sha256:DIGEST]\n  project register --repo URL [--name NAME] [--system ID]\n  project intake --name NAME [--repo URL | --folder PATH | --file-ref REF]\n  project secret request PROJECT --name KEY --purpose PURPOSE\n  business units ID\n  business bind ID UNIT --harness ID [--model ID]\n  business run ID [--input REF]\n  business runs ID\n  business improvements ID\n  business improvement-plan ID --decision retry|new_run|patch_machine|patch_operator|combined\n  business revisions ID\n  business controls ID\n  business revision-create ID --target-kind machine|operator --target-id ID --patch-summary TEXT\n  business control-request ID --target-kind machine|operator --target-id ID --kind patch|restart\n  business control-apply ID --control-id ID\n  business export ID\n  platform backup create DEST [--root ROOT]\n  platform backup verify DEST\n  platform backup restore DEST --root ROOT\n  business graph ID [--file PATH]\n  business artifact PROJECT_ID --file PATH\n  business conversion ID --kind KIND --summary TEXT [--input REF] [--output REF]\n  registry check PATH [--json] [--strict]\n  bean help\n  job help\n  foreman inbox [--limit N]\n  foreman claim ID\n  foreman done ID\n  talk send TEXT\n  talk reply TEXT --turn-id ID`;
 }
 
 function requireValue(args: string[], name: string): string {
@@ -117,6 +119,46 @@ async function runAsyncProductionBusinessExport(args: string[]): Promise<number>
   }
 }
 
+function platformRoot(args: string[], required: boolean): string {
+  const roots = args.flatMap((item, index) => item === "--root" && args[index + 1] ? [args[index + 1]] : []);
+  if (roots.length > 1 || (roots.length === 1 && roots[0].startsWith("--"))) throw new CliUsageError("platform backup accepts one --root ROOT");
+  if (required && !roots.length) throw new CliUsageError("platform backup restore requires --root ROOT");
+  return resolve(roots[0] ?? process.env.FACTORY_ROOT ?? ".factory");
+}
+
+async function runPlatformBackupCli(args: string[]): Promise<number> {
+  if (args[0] !== "backup") throw new CliUsageError("platform expects backup create, backup verify, or backup restore");
+  const operation = args[1];
+  if (operation === "verify") {
+    if (args.length !== 3 || args[2].startsWith("--")) throw new CliUsageError("platform backup verify expects DEST");
+    const report = await verifyPlatformBackup(args[2]);
+    console.log(JSON.stringify(report, null, 2));
+    return report.ok ? 0 : 1;
+  }
+  if (operation !== "create" && operation !== "restore") throw new CliUsageError("platform backup expects create, verify, or restore");
+  const destination = args[2];
+  if (!destination || destination.startsWith("--")) throw new CliUsageError(`platform backup ${operation} expects DEST`);
+  requireAsyncRemoteProductionState();
+  const root = platformRoot(args.slice(3), operation === "restore");
+  const environment = { ...process.env, FACTORY_ROOT: root };
+  const storage = createAsyncStorageProviders({ root, env: environment });
+  const store = await openAsyncBusinessStore(storage);
+  try {
+    const context = { store, blob: storage.blob, readSecret: (ref: string) => storage.secret.get(ref), stateProvider: storage.config.state, blobProvider: storage.config.blob };
+    if (operation === "create") {
+      const report = await createPlatformBackup(resolve(destination), context);
+      console.log(JSON.stringify(report, null, 2));
+      return 0;
+    }
+    const report = await restorePlatformBackup(resolve(destination), context);
+    console.log(JSON.stringify(report, null, 2));
+    return 0;
+  } finally {
+    await store.close();
+    await closeAsyncStorage(storage);
+  }
+}
+
 function requireAsyncRemoteProductionState(): void {
   const config = resolveStorageProviderConfig(process.env);
   if (config.state !== "sqlite" && process.env.MAO_ASYNC_SQL !== "1") {
@@ -162,6 +204,7 @@ function runRegistryCli(args: string[]): number {
 
 async function runCommand(argv: string[]): Promise<number> {
   const [command, ...args] = argv;
+  if (command === "platform") return runPlatformBackupCli(args);
   if (command === "storage") return runStorageCommand(args);
   if (command === "registry") return runRegistryCli(args);
   if (command === "foreman" && args[0] === "conversion") {
