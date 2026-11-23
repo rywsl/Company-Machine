@@ -273,6 +273,21 @@ export class AsyncRunRepository {
     });
   }
 
+  async skipNode(runId: string, nodeId: string, params?: JsonObject): Promise<RunNode> {
+    return this.db.transaction(async (db) => {
+      const run = await this.getWith(db, runId);
+      const node = await this.nodeWith(db, runId, nodeId);
+      if (run.state !== "RUNNING" || node.state !== "WAITING") throw new FactoryError("RUN_STATE_INVALID", "节点不能跳过", { runId, nodeId, state: node.state });
+      const now = this.now();
+      await db.query("UPDATE run_nodes SET state='SKIPPED',outputs='{}',params=COALESCE(?,params),reserved_usd=0,updated_at=? WHERE run_id=? AND node_id=?")
+        .run(params === undefined ? null : canonicalJson(params), now, runId, nodeId);
+      await db.query("UPDATE runs SET reserved_usd=(SELECT COALESCE(SUM(reserved_usd),0) FROM run_nodes WHERE run_id=?),updated_at=? WHERE id=?")
+        .run(runId, now, runId);
+      await this.event(db, runId, "run.node", { node: nodeId, from: node.state, to: "SKIPPED" }, now);
+      return this.nodeWith(db, runId, nodeId);
+    });
+  }
+
   async failNode(runId: string, nodeId: string, error: JsonObject): Promise<RunNode> {
     return this.db.transaction(async (db) => {
       const run = await this.getWith(db, runId);

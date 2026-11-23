@@ -58,3 +58,9 @@ test("dialect builders preserve parameters and isolate syntax differences", () =
   expect(upsert("mysql", "items", ["id", "name"], ["id"], ["name"])).toContain("VALUES(name)");
   expect(() => upsert("sqlite", "items; DROP", ["id"], ["id"], ["id"])).toThrow();
 });
+
+test("dialect builders reject executable VALUES fragments", () => {
+  expect(() => insertIgnore("sqlite", "items", ["id"], ["id"], ["?); DROP TABLE items; --"])).toThrow();
+  expect(() => insertIgnore("sqlite", "items", ["id", "status"], ["id"], ["?"])).toThrow();
+  expect(insertIgnore("postgres", "items", ["id", "status"], ["id"], ["?", "'queued'"])).toContain("'queued'");
+});

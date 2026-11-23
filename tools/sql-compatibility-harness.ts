@@ -72,6 +72,31 @@ function providerFor(kind: DatabaseKind, root: string, env: NodeJS.ProcessEnv): 
   return new BunMysqlStateProvider({ env });
 }
 
+function withPodmanLegacyPrefix(kind: DatabaseKind, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  if (kind === "sqlite") return env;
+  const prefixName = kind === "postgres" ? "MAO_POSTGRES_COMMAND_PREFIX" : "MAO_MYSQL_COMMAND_PREFIX";
+  if (env[prefixName]?.trim()) return env;
+  const executable = env.MAO_PODMAN_EXECUTABLE?.trim() || "podman";
+  const container = (kind === "postgres" ? env.MAO_POSTGRES_CONTAINER : env.MAO_MYSQL_CONTAINER)?.trim()
+    || (kind === "postgres" ? "mao-sql-pg" : "mao-sql-mysql");
+  if (!Bun.which(executable)) return env;
+  const probe = Bun.spawnSync([executable, "container", "inspect", container], { stdout: "ignore", stderr: "ignore" });
+  if (probe.exitCode !== 0) return env;
+  const prefix = [executable, "exec"];
+  const dsn = kind === "postgres" ? env.MAO_POSTGRES_DSN : env.MAO_MYSQL_DSN;
+  try {
+    if (dsn) {
+      const password = new URL(dsn).password;
+      if (password) prefix.push("-e", `${kind === "postgres" ? "PGPASSWORD" : "MYSQL_PWD"}=${decodeURIComponent(password)}`);
+    }
+  } catch {
+    return env;
+  }
+  if (kind === "postgres") prefix.push("-e", "PGUSER=postgres");
+  prefix.push(container);
+  return { ...env, [prefixName]: JSON.stringify(prefix) };
+}
+
 async function schemaCounts(provider: AsyncStateProvider): Promise<{ tables: number; indexes: number; version: string }> {
   if (provider.kind === "sqlite") {
     const tables = await provider.query<{ count: number }>("SELECT COUNT(*) AS count FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'");
@@ -330,7 +355,7 @@ export async function runCompatibility(kind: DatabaseKind, env: NodeJS.ProcessEn
     report.migration_version = 1;
     report.tests.passed += 1;
     report.business_paths.passed = await runBusinessPath(store, root);
-    report.business_paths.passed += await runLegacyBusinessPath(kind, root, env);
+    report.business_paths.passed += await runLegacyBusinessPath(kind, root, withPodmanLegacyPrefix(kind, env));
     report.business_paths.passed += await runAsyncLegacyBusinessPath(provider, root);
     report.tests.passed += report.business_paths.passed;
   } catch (error) {

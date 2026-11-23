@@ -7,7 +7,7 @@ import { officialHarnesses, resolveHarnessExecutable } from "./harness";
 import { AsyncIngressService } from "./ingress";
 import { AsyncDeliveryWebhookManager } from "./delivery-webhooks";
 import { createPlatformBackup, restorePlatformBackup, verifyPlatformBackup } from "./platform-backup";
-import { createAsyncDispatchers } from "./async-coordinators";
+import { createAsyncDispatchers, createAsyncLegacyRuntime, type AsyncLegacyRuntime } from "./async-coordinators";
 import type { AcpSpawn } from "./acp";
 import type { OfficialSpawn } from "./harness";
 
@@ -23,6 +23,7 @@ const textBody = async (request: Request): Promise<Record<string, unknown>> => {
 export interface AsyncBusinessApp {
   readonly storage: AsyncStorageProviders;
   readonly store: Promise<AsyncBusinessStore>;
+  readonly legacy: Promise<AsyncLegacyRuntime>;
   fetch(request: Request): Promise<Response>;
   shutdown(): Promise<void>;
 }
@@ -53,6 +54,16 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   const storage = createAsyncStorageProviders(options);
   const platformBackupRoot = resolve(options.env?.MAO_PLATFORM_BACKUP_ROOT ?? process.env.MAO_PLATFORM_BACKUP_ROOT ?? join(options.root ?? options.env?.FACTORY_ROOT ?? process.env.FACTORY_ROOT ?? ".factory", "platform-backups"));
   const storePromise = openAsyncBusinessStore(storage);
+  // The legacy repositories share the same provider pool as the business
+  // store.  Initialize them after the business schema has completed so that
+  // startup never races two independent schema writers on one connection
+  // pool.  This also makes a failed business migration fail the whole async
+  // application before any legacy repository can be exposed.
+  const legacyPromise = storePromise.then(() => createAsyncLegacyRuntime({
+    state: storage.state,
+    blob: storage.blob,
+    root: resolve(options.root ?? options.env?.FACTORY_ROOT ?? process.env.FACTORY_ROOT ?? ".factory"),
+  }));
   const deliveryPromise = storePromise.then((store) => new AsyncDeliveryWebhookManager(store, storage.secret));
   const dispatchersPromise = storePromise.then((store) => options.dispatchers ?? createAsyncDispatchers({
     store, cwd: options.cwd, spawn: options.spawn, acpSpawn: options.acpSpawn,
@@ -67,11 +78,17 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     const method = request.method.toUpperCase();
     try {
       const business = await storePromise;
+      const legacy = await legacyPromise;
       const dispatchers = await dispatchersPromise;
       const deliveries = await deliveryPromise;
       const ingress = new AsyncIngressService(business, storage.secret, storage.blob, dispatchers.operator);
       const body = async () => textBody(request);
       const id = (value: string) => decodeURIComponent(value);
+      const legacyRun = url.pathname.match(/^\/api\/async\/legacy\/runs\/([^/]+)\/dispatch$/);
+      if (legacyRun && method === "POST") {
+        const submitted = await legacy.dispatchRun(id(legacyRun[1]));
+        return response({ run_id: id(legacyRun[1]), submitted_job_ids: submitted });
+      }
       const platformContext = { store: business, blob: storage.blob, readSecret: (ref: string) => storage.secret.get(ref), stateProvider: storage.config.state, blobProvider: storage.config.blob };
       if (url.pathname === "/api/async/platform-backups" && method === "POST") {
         const input = await body();
@@ -460,13 +477,14 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     }
   };
 
-  return { storage, store: storePromise, fetch, shutdown: async () => { await dispatchersPromise.then((value) => value.close?.()); await deliveryPromise.then((value) => value.close()); await storePromise.then((value) => value.close()); await closeAsyncStorage(storage); } };
+  return { storage, store: storePromise, legacy: legacyPromise, fetch, shutdown: async () => { await dispatchersPromise.then((value) => value.close?.()); await deliveryPromise.then((value) => value.close()); await legacyPromise.then((value) => value.close()); await storePromise.then((value) => value.close()); await closeAsyncStorage(storage); } };
 }
 
 /** Starts the Promise-only control plane without constructing the sync server. */
 export async function startAsyncServer(options: AsyncBusinessAppOptions & { port?: number; hostname?: string } = {}): Promise<AsyncServer> {
   const app = createAsyncApp(options);
   await app.store;
+  await app.legacy;
   const server = Bun.serve({
     port: options.port ?? Number(process.env.PORT ?? 8787),
     hostname: options.hostname ?? process.env.HOST ?? "127.0.0.1",

@@ -5,6 +5,18 @@ import { HarnessTurn } from "./harness-turn";
 import type { AcpSpawn } from "./acp";
 import type { Artifact } from "./models";
 import { foremanCredentialAsync, ForemanReplyRedactor, redactForemanText } from "./foreman-credentials";
+import { join } from "node:path";
+import { AsyncProviderStateDatabase } from "./state-database";
+import type { AsyncStateProvider } from "./storage-bun-sql";
+import type { BlobProvider } from "./providers";
+import { AsyncJobRepository } from "./legacy/async-repositories";
+import { AsyncRunRepository } from "./legacy/async-runs";
+import { AsyncWarehouse } from "./legacy/async-warehouse";
+import { AsyncReceiptRepository } from "./legacy/async-receipts";
+import { AsyncSchedulerRepository } from "./legacy/async-scheduler";
+import { AsyncJobCache } from "./legacy/async-cache";
+import { AsyncLineRunner } from "./legacy/async-line-runner";
+import { RandomIds, SystemClock, type Clock, type IdSource } from "./legacy/foundation";
 
 export interface AsyncCoordinatorOptions {
   store: AsyncBusinessStore;
@@ -13,6 +25,48 @@ export interface AsyncCoordinatorOptions {
   acpSpawn?: AcpSpawn;
   ensureRuntime?: () => Promise<void>;
   readSecret?: (ref: string) => Promise<string | undefined>;
+}
+
+export interface AsyncLegacyRuntime {
+  readonly jobs: AsyncJobRepository;
+  readonly runs: AsyncRunRepository;
+  readonly warehouse: AsyncWarehouse;
+  readonly receipts: AsyncReceiptRepository;
+  readonly scheduler: AsyncSchedulerRepository;
+  readonly cache: AsyncJobCache;
+  readonly lineRunner: AsyncLineRunner;
+  dispatchRun(runId: string): Promise<string[]>;
+  close(): Promise<void>;
+}
+
+/**
+ * Builds the Promise-only Legacy facade used by the production async server.
+ * The facade owns repositories only. Harness execution and external delivery
+ * remain coordinator responsibilities, so no synchronous Context or Runner
+ * is constructed on this path.
+ */
+export async function createAsyncLegacyRuntime(options: {
+  state: AsyncStateProvider;
+  blob: BlobProvider;
+  root: string;
+  clock?: Clock;
+  ids?: IdSource;
+}): Promise<AsyncLegacyRuntime> {
+  const clock = options.clock ?? new SystemClock();
+  const ids = options.ids ?? new RandomIds();
+  const database = AsyncProviderStateDatabase.from(options.state);
+  const jobs = await AsyncJobRepository.open(database, clock, ids);
+  const runs = await AsyncRunRepository.open(database, clock, ids);
+  const warehouse = await AsyncWarehouse.open(join(options.root, "legacy-warehouse"), database, clock, ids, options.blob);
+  const receipts = await AsyncReceiptRepository.open(database, clock, ids);
+  const scheduler = await AsyncSchedulerRepository.open(database, clock, ids);
+  const cache = await AsyncJobCache.open(database, clock, ids);
+  const lineRunner = new AsyncLineRunner(runs, jobs, clock, ids, async (id) => warehouse.get(id));
+  return {
+    jobs, runs, warehouse, receipts, scheduler, cache, lineRunner,
+    dispatchRun: (runId) => lineRunner.tick(runId),
+    close: async () => {},
+  };
 }
 
 type Profile = Record<string, unknown> & { id: string; runtime: string; role: string; model?: string; base_url?: string; image?: string; network?: string };

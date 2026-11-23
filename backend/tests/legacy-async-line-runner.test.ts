@@ -41,3 +41,33 @@ test("Promise-only line runner submits and settles a dependency chain", async ()
   expect(finished.outputs).toEqual({ result: ["bean-2"] });
   await database.close();
 });
+
+test("Promise-only line runner selects and skips switch branches", async () => {
+  const provider = new BunSqliteStateProvider({ dsn: "sqlite://:memory:" });
+  const database = AsyncProviderStateDatabase.from(provider);
+  const clock = new FakeClock();
+  const ids = new CounterIds();
+  const runs = await AsyncRunRepository.open(database, clock, ids);
+  const jobs = await AsyncJobRepository.open(database, clock, ids);
+  const runner = new AsyncLineRunner(runs, jobs, clock, ids, async (id) => ({ meta: { title: id } }));
+  const plan = new RunPlan({
+    line: "Line:async-switch@1.0", epoch: "epoch-async", inputs: { source: "text@1.0" }, inputRequires: {},
+    budgetCapUsd: 2, budgetItems: [["loud", 1], ["calm", 1]], outputs: { result: ["loud", "result"] }, keep: [],
+    nodes: [
+      { id: "choose", kind: "switch", step: "choose", station: "", role: "control", params: {}, templated: [], inputs: [], deps: [], budgetUsd: 0, implicit: false, resolution: null, switch: { on: { source: "input", node: "", port: "source" }, cases: [{ when: 'bean.meta.title == "loud"', goto: "loud" }], default: "calm" } },
+      { id: "calm", kind: "station", step: "calm", station: "Station:calm@1.0", role: "worker", params: {}, templated: [], inputs: [{ port: "source", source: "input", node: "", outPort: "source" }], deps: ["choose"], budgetUsd: 1, implicit: false, resolution: null },
+      { id: "loud", kind: "station", step: "loud", station: "Station:loud@1.0", role: "worker", params: {}, templated: [], inputs: [{ port: "source", source: "input", node: "", outPort: "source" }], deps: ["choose"], budgetUsd: 1, implicit: false, resolution: null },
+    ],
+  });
+  const run = await runner.start(plan, { inputs: { source: "loud" }, budgetCapUsd: 2 });
+  await runner.tick(run.id);
+  const nodes = await runs.nodes(run.id);
+  expect(nodes.find((node) => node.nodeId === "choose")).toMatchObject({ state: "DONE", params: { selected: "loud" } });
+  expect(nodes.find((node) => node.nodeId === "calm")?.state).toBe("SKIPPED");
+  const loud = nodes.find((node) => node.nodeId === "loud")!;
+  expect(loud.state).toBe("SUBMITTED");
+  await jobs.transition(loud.jobId!, "SEALED", { outputs: { result: ["output"] } });
+  await runner.tick(run.id);
+  expect((await runs.get(run.id)).state).toBe("SUCCEEDED");
+  await database.close();
+});
