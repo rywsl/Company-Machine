@@ -16,12 +16,15 @@ import { FakeClock, RandomIds } from "../backend/src/legacy/foundation";
 import { JobStore } from "../backend/src/legacy/jobs";
 import { RunStore } from "../backend/src/legacy/runs";
 import { RunPlan } from "../backend/src/legacy/runplan";
+import { LineRunner } from "../backend/src/legacy/line-runner";
+import { LocalProvider, Runner, loadSnapshot } from "../backend/src/legacy";
 import { ReceiptStore } from "../backend/src/legacy/connectors";
 import { Scheduler } from "../backend/src/legacy/scheduler";
 import { TriggerEngine } from "../backend/src/legacy/triggers";
 import { AsyncRunRepository } from "../backend/src/legacy/async-runs";
 import { AsyncWarehouse } from "../backend/src/legacy/async-warehouse";
 import { AsyncReceiptRepository } from "../backend/src/legacy/async-receipts";
+import { AsyncApprovalRepository } from "../backend/src/legacy/async-approvals";
 import { AsyncJobRepository } from "../backend/src/legacy/async-repositories";
 import { AsyncLineRunner } from "../backend/src/legacy/async-line-runner";
 import { AsyncSchedulerRepository } from "../backend/src/legacy/async-scheduler";
@@ -118,6 +121,19 @@ async function schemaCounts(provider: AsyncStateProvider): Promise<{ tables: num
 
 async function runBusinessPath(store: AsyncBusinessStore, root: string): Promise<number> {
   try {
+    const rollbackId = `tx-rollback-${randomUUID()}`;
+    try {
+      await store.db.transaction(async (db) => {
+        await db.query("INSERT INTO business_systems(id,name,description,status,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?)")
+          .run(rollbackId, "rollback probe", null, "active", "{}", store.timestamp(), store.timestamp());
+        throw new Error("compatibility transaction rollback probe");
+      });
+      throw new Error("transaction rollback probe unexpectedly committed");
+    } catch (error) {
+      const message = error instanceof Error ? `${error.message} ${String((error as { detail?: { reason?: unknown } }).detail?.reason ?? "")}` : String(error);
+      if (!message.includes("compatibility transaction rollback probe")) throw error;
+    }
+    if (await store.db.query("SELECT id FROM business_systems WHERE id=?").get(rollbackId)) throw new Error("transaction rollback path failed");
     const system = await store.createBusinessSystem({ name: "sql-compatibility-\"'--" });
     const project = await store.createProject({ businessSystemId: system.id, name: "parameterized-project" });
     await store.createArtifact({ projectId: project.id, recordType: "material", kind: "compatibility", ref: "material://compatibility/1", summary: "provider path", status: "sealed", metadata: { payload: "\"'--/* */;" } });
@@ -143,6 +159,19 @@ async function runBusinessPath(store: AsyncBusinessStore, root: string): Promise
     if (ingressFirst.status !== 202) throw new Error(`ingress path failed: ${ingressFirst.status}`);
     const ingressReplay = await ingressRequest();
     if (ingressReplay.status !== 200 || !(await ingressReplay.json() as { duplicate?: boolean }).duplicate) throw new Error("ingress idempotency path failed");
+    const binarySecret = "vault://compatibility/binary";
+    await secrets.put(binarySecret, "compatibility-bearer");
+    const binaryRoute = `binary-${system.id.slice(0, 8)}`;
+    await ingress.createRoute({ businessSystemId: system.id, projectId: project.id, route: binaryRoute, sourceKind: "compatibility.binary", authKind: "bearer", secretRef: binarySecret, bodyLimit: 4096, rateLimit: 20, replayWindowSeconds: 300, enabled: true });
+    const binaryBody = new Uint8Array([0, 1, 2, 255, 13, 10]);
+    const binaryResponse = await ingress.handle(new Request(`http://localhost/api/async/in/${binaryRoute}`, {
+      method: "POST", headers: { "content-type": "application/octet-stream", "content-length": String(binaryBody.byteLength), authorization: "Bearer compatibility-bearer", "idempotency-key": "compatibility-binary-1" }, body: binaryBody,
+    }), binaryRoute);
+    if (binaryResponse.status !== 202) throw new Error(`binary ingress path failed: ${binaryResponse.status}`);
+    const binaryResult = await binaryResponse.json() as { material_ref?: string };
+    const binaryArtifact = (await store.listArtifacts(project.id)).find((item) => item.ref === binaryResult.material_ref);
+    const binaryFile = binaryArtifact?.files?.[0];
+    if (!binaryFile || !(await blobs.exists(binaryFile.digest)) || Buffer.compare(Buffer.from(await blobs.get(binaryFile.digest)), Buffer.from(binaryBody)) !== 0) throw new Error("binary ingress CAS path failed");
     const deliveries: Request[] = [];
     const delivery = new AsyncDeliveryWebhookManager(store, secrets, async (input, init) => {
       deliveries.push(new Request(input, init));
@@ -161,13 +190,30 @@ async function runBusinessPath(store: AsyncBusinessStore, root: string): Promise
     const deliveryRecord = await delivery.getDelivery((await delivery.listDeliveries(subscription.id))[0]?.id ?? "");
     if (deliveryRecord?.status !== "delivered") throw new Error("delivery receipt path failed");
     await delivery.close();
+    let retryAttempts = 0;
+    const retryDelivery = new AsyncDeliveryWebhookManager(store, secrets, async () => {
+      retryAttempts += 1;
+      return new Response(retryAttempts === 1 ? "temporary failure" : "ok", { status: retryAttempts === 1 ? 503 : 200 });
+    });
+    const retrySubscription = await retryDelivery.create({ businessSystemId: system.id, projectId: project.id, targetUrl: "http://127.0.0.1/retry", eventTypes: ["run.failed"], secretRef: ingressSecret, authKind: "bearer", maxAttempts: 1, backoffSeconds: 1, timeoutSeconds: 5 });
+    await store.appendEvent("run.failed", { businessSystemId: system.id, projectId: project.id, runId: run.run.id, status: "failed" });
+    let retryRecord: Awaited<ReturnType<typeof retryDelivery.listDeliveries>>[number] | undefined;
+    for (let attempt = 0; attempt < 50 && retryRecord?.status !== "failed"; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      retryRecord = (await retryDelivery.listDeliveries(retrySubscription.id))[0];
+    }
+    if (!retryRecord || retryRecord.status !== "failed") throw new Error("delivery failure queue path failed");
+    await retryDelivery.retry(retryRecord.id);
+    for (let attempt = 0; attempt < 50 && (await retryDelivery.getDelivery(retryRecord.id))?.status !== "delivered"; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 2));
+    if ((await retryDelivery.getDelivery(retryRecord.id))?.status !== "delivered" || retryAttempts !== 2) throw new Error("delivery retry path failed");
+    await retryDelivery.close();
     const portable = await exportAsyncBusinessSystem(store, system.id, async () => undefined);
     if (!portable) throw new Error("async business export path failed");
     const imported = await importAsyncBusinessSystem(store, portable);
     if (imported.id === system.id || (await store.listProjects(imported.id)).length !== 1) {
       throw new Error("async business import path failed");
     }
-    return 10;
+    return 13;
   } finally { /* provider lifecycle is owned by the harness */ }
 }
 
@@ -211,9 +257,38 @@ async function runLegacyBusinessPath(kind: DatabaseKind, root: string, env: Node
 
       const inputFile = join(legacyRoot, "input.txt");
       await Bun.write(inputFile, "legacy provider compatibility\n");
-      const bean = await context.warehouse.add({ type: "text@1.0", meta: { source: "compatibility" }, files: { "input.txt": inputFile } });
-      context.warehouse.sealMany([[bean.id, { verified: true }]], job.id, "sha256:" + "0".repeat(64));
+      const bean = await context.warehouse.add({ type: "note.text@1.0", meta: { source: "compatibility" }, files: { "note.txt": inputFile } });
+      context.warehouse.sealMany([[bean.id, { chars: 30, lines: 1, has_lower: true }]], job.id, "sha256:" + "0".repeat(64));
       context.warehouse.recordLineage(job.id, { source: [bean.id] }, {});
+
+      // Exercise the actual Runner, LineRunner and Sink path against the same
+      // provider adapter. The command map uses repository fixtures and does
+      // not call an external model or service.
+      const snapshot = await loadSnapshot("tests/fixtures/registry-m2");
+      const fixtureTool = (name: string) => [Bun.argv[0]!, join(import.meta.dir, "..", "tests", "fakes", "tools", `${name}.ts`)];
+      const runner = new Runner(context, snapshot, new LocalProvider({
+        "upper-text": fixtureTool("upper_text"),
+        "publish-copy": fixtureTool("publish_copy"),
+        "local-file-check": fixtureTool("local_file_check"),
+        "count-text": fixtureTool("count_text"),
+      }));
+      const executable = await runner.run(runner.submit("upper@1", { note: bean.id }, {}).id);
+      if (executable.state !== "SEALED" || !executable.outputs.note?.length) throw new Error(`legacy Runner execution path failed (${executable.state}; ${JSON.stringify(executable.error ?? null)}; ${executable.feedback ?? ""})`);
+      const sinkDir = join(legacyRoot, "published");
+      const sinkJob = await runner.run(runner.submit("publish-local@1", { note: executable.outputs.note[0]! }, { dir: sinkDir }).id);
+      if (sinkJob.state !== "SEALED") throw new Error("legacy Sink execution path failed");
+      const lineRunner = new LineRunner(runner);
+      const lineRun = lineRunner.start("note-trigger@1", { inputs: { note: bean.id }, trigger: { on: "manual", by: "harness-line" } });
+      let pending = lineRunner.tick(lineRun.id);
+      for (const pendingJob of pending) await runner.run(pendingJob);
+      for (let attempt = 0; attempt < 3 && lineRunner.runs.get(lineRun.id).state !== "SUCCEEDED"; attempt += 1) {
+        pending = lineRunner.tick(lineRun.id);
+        for (const pendingJob of pending) await runner.run(pendingJob);
+      }
+      const completedLine = lineRunner.runs.get(lineRun.id);
+      if (completedLine.state !== "SUCCEEDED") throw new Error(`legacy LineRunner execution path failed (${completedLine.state})`);
+      const sinkReceipt = new ReceiptStore(context).forJob(sinkJob.id);
+      if (!sinkReceipt) throw new Error("legacy Sink delivery path failed");
 
       const receipts = new ReceiptStore(context);
       const claimed = receipts.claim({ station: "Station:compat@1.0", key: `legacy-receipt-${job.id}`, jobId: job.id, inputs: { source: [bean.id] }, verifyMethod: "harness" });
@@ -284,6 +359,78 @@ async function runAsyncLegacyBusinessPath(provider: AsyncStateProvider, root: st
   await lineJobs.transition(generatedNode.jobId, "SEALED", { outputs: { result: ["async-planner-result"] } });
   await plannerRunner.tick(plannerRun.id);
   if ((await repository.get(plannerRun.id)).state !== "SUCCEEDED") throw new Error("async planner completion path failed");
+
+  const mapFamilyNode = {
+    id: "worker", kind: "station" as const, step: "worker", station: "Station:async-map-worker@1.0", role: "worker",
+    params: {}, templated: [], inputs: [{ port: "source", source: "item" as const, node: "", outPort: "source" }],
+    deps: [], budgetUsd: 1, implicit: false, resolution: null,
+  };
+  const mapPlan = new RunPlan({
+    line: "Line:async-map@1.0", epoch: "epoch-async-compat", inputs: { source: "list<text@1.0>" }, inputRequires: {},
+    budgetCapUsd: 3, budgetItems: [["expand", 3]], outputs: { result: ["expand", "result"] }, keep: [],
+    nodes: [{ id: "expand", kind: "map", step: "expand", station: "Station:async-map-worker@1.0", role: "control", params: {}, templated: [], inputs: [], deps: [], budgetUsd: 3, implicit: false, resolution: null,
+      map: { over: { source: "input", node: "", port: "source" }, maxItems: 3, maxParallel: 2, overflow: "reject", family: [mapFamilyNode] } }],
+  });
+  const mapRunner = new AsyncLineRunner(repository, lineJobs, new FakeClock(), new RandomIds());
+  const mapRun = await mapRunner.start(mapPlan, { inputs: { source: ["map-a", "map-b", "map-c"] }, budgetCapUsd: 3 });
+  await mapRunner.tick(mapRun.id);
+  let mapNodes = await repository.nodes(mapRun.id);
+  const mapInstances = mapNodes.filter((node) => node.nodeId.startsWith("worker#"));
+  if (mapInstances.length !== 3 || mapInstances.filter((node) => node.state === "SUBMITTED").length !== 2) throw new Error("async map expansion or max_parallel path failed");
+  for (const node of mapInstances.filter((item) => item.state === "SUBMITTED")) await lineJobs.transition(node.jobId!, "SEALED", { outputs: { result: [`map-${node.nodeId}`] } });
+  await mapRunner.tick(mapRun.id);
+  mapNodes = await repository.nodes(mapRun.id);
+  const remainingMap = mapNodes.find((node) => node.nodeId === "worker#2");
+  if (!remainingMap || remainingMap.state !== "SUBMITTED") throw new Error("async map resume path failed");
+  await lineJobs.transition(remainingMap.jobId!, "SEALED", { outputs: { result: ["map-c"] } });
+  await mapRunner.tick(mapRun.id);
+  if ((await repository.get(mapRun.id)).state !== "SUCCEEDED") throw new Error("async map completion path failed");
+
+  const childPlan = new RunPlan({
+    line: "Line:async-child@1.0", epoch: "epoch-async-compat", inputs: { source: "text@1.0" }, inputRequires: {},
+    budgetCapUsd: 1, budgetItems: [["child", 1]], outputs: { result: ["child", "result"] }, keep: [],
+    nodes: [{ id: "child", kind: "station", step: "child", station: "Station:async-child@1.0", role: "worker", params: {}, templated: [], inputs: [{ port: "source", source: "input", node: "", outPort: "source" }], deps: [], budgetUsd: 1, implicit: false, resolution: null }],
+  });
+  const parentPlan = new RunPlan({
+    line: "Line:async-parent@1.0", epoch: "epoch-async-compat", inputs: { source: "text@1.0" }, inputRequires: {},
+    budgetCapUsd: 1, budgetItems: [["child-line", 1]], outputs: { result: ["child-line", "result"] }, keep: [],
+    nodes: [{ id: "child-line", kind: "subline", step: "child-line", station: childPlan.line, role: "subline", params: {}, templated: [], inputs: [{ port: "source", source: "input", node: "", outPort: "source" }], deps: [], budgetUsd: 1, implicit: false, resolution: null,
+      subline: { line: childPlan.line, digest: childPlan.digest(), plan: childPlan.toJSON() } }],
+  });
+  const sublineRunner = new AsyncLineRunner(repository, lineJobs, new FakeClock(), new RandomIds());
+  const parentRun = await sublineRunner.start(parentPlan, { inputs: { source: "subline-input" }, budgetCapUsd: 1 });
+  if ((await sublineRunner.tick(parentRun.id)).length !== 1) throw new Error("async subline dispatch path failed");
+  const parentNode = (await repository.nodes(parentRun.id)).find((node) => node.nodeId === "child-line");
+  const childId = typeof parentNode?.params?.child_run === "string" ? parentNode.params.child_run : undefined;
+  if (!childId) throw new Error("async subline child run attachment failed");
+  const childNode = (await repository.nodes(childId)).find((node) => node.nodeId === "child");
+  if (!childNode?.jobId) throw new Error("async subline child job path failed");
+  await lineJobs.transition(childNode.jobId, "SEALED", { outputs: { result: ["subline-output"] } });
+  await sublineRunner.tick(parentRun.id);
+  if ((await repository.get(parentRun.id)).state !== "SUCCEEDED") throw new Error("async subline completion path failed");
+
+  const untilPlan = new RunPlan({
+    line: "Line:async-until@1.0", epoch: "epoch-async-compat", inputs: { source: "text@1.0" }, inputRequires: {},
+    budgetCapUsd: 2, budgetItems: [["repeat", 2]], outputs: { result: ["repeat", "result"] }, keep: [],
+    nodes: [{ id: "repeat", kind: "until", step: "repeat", station: "Station:async-until@1.0", role: "worker", params: {}, templated: [], inputs: [{ port: "source", source: "input", node: "", outPort: "source" }], deps: [], budgetUsd: 1, implicit: false, resolution: null,
+      until: { cond: 'out.result == "done"', maxIter: 2 } }],
+  });
+  const untilRunner = new AsyncLineRunner(repository, lineJobs, new FakeClock(), new RandomIds(), async (id) => id);
+  const untilRun = await untilRunner.start(untilPlan, { inputs: { source: "until-input" }, budgetCapUsd: 2 });
+  await untilRunner.tick(untilRun.id);
+  let untilNode = (await repository.nodes(untilRun.id)).find((node) => node.nodeId === "repeat@1");
+  if (!untilNode?.jobId) throw new Error("async until first iteration path failed");
+  await lineJobs.transition(untilNode.jobId, "SEALED", { outputs: { result: ["pending"] } });
+  await untilRunner.tick(untilRun.id);
+  untilNode = (await repository.nodes(untilRun.id)).find((node) => node.nodeId === "repeat@2");
+  if (!untilNode || untilNode.state !== "WAITING") throw new Error("async until persistence path failed");
+  await untilRunner.tick(untilRun.id);
+  untilNode = (await repository.nodes(untilRun.id)).find((node) => node.nodeId === "repeat@2");
+  if (!untilNode?.jobId) throw new Error("async until second iteration path failed");
+  await lineJobs.transition(untilNode.jobId, "SEALED", { outputs: { result: ["done"] } });
+  await untilRunner.tick(untilRun.id);
+  if ((await repository.get(untilRun.id)).state !== "SUCCEEDED") throw new Error("async until completion path failed");
+
   const warehouse = await AsyncWarehouse.open(join(root, "async-warehouse"), database, new FakeClock(), new RandomIds(), new LocalBlobProvider(join(root, "async-legacy-cas")));
   const inputPath = join(root, "async-warehouse-input.txt");
   await Bun.write(inputPath, "async warehouse compatibility\n");
@@ -333,7 +480,7 @@ async function runAsyncLegacyBusinessPath(provider: AsyncStateProvider, root: st
   if (!(await cache.lookup(cacheMaterial.key()))) throw new Error("async cache lookup path failed");
   await cache.invalidate("key", cacheMaterial.key(), { reason: "compatibility", by: "harness" });
   if (await cache.lookup(cacheMaterial.key())) throw new Error("async cache invalidation path failed");
-  return 27;
+  return 31;
 }
 
 export async function runCompatibility(kind: DatabaseKind, env: NodeJS.ProcessEnv = process.env): Promise<HarnessReport> {
@@ -344,6 +491,7 @@ export async function runCompatibility(kind: DatabaseKind, env: NodeJS.ProcessEn
     Bun.file(join(import.meta.dir, "..", "backend", "src", "legacy", "async-runs.ts")).text(),
     Bun.file(join(import.meta.dir, "..", "backend", "src", "legacy", "async-warehouse.ts")).text(),
     Bun.file(join(import.meta.dir, "..", "backend", "src", "legacy", "async-receipts.ts")).text(),
+    Bun.file(join(import.meta.dir, "..", "backend", "src", "legacy", "async-approvals.ts")).text(),
     Bun.file(join(import.meta.dir, "..", "backend", "src", "legacy", "async-scheduler.ts")).text(),
     Bun.file(join(import.meta.dir, "..", "backend", "src", "legacy", "async-cache.ts")).text(),
     Bun.file(join(import.meta.dir, "..", "backend", "src", "legacy", "async-line-runner.ts")).text(),

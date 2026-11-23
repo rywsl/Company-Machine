@@ -16,7 +16,11 @@ function quote(value: unknown, dialect: SqlDialect = "generic"): string {
   }
   if (typeof value === "string") {
     if (value.includes("\u0000")) throw new ProviderError("PROVIDER_CONFIG_INVALID", "SQL 参数不能包含 NUL 字符");
-    return `'${value.replaceAll("'", "''")}'`;
+    // MySQL treats backslashes as string escapes unless NO_BACKSLASH_ESCAPES
+    // is configured. Preserve JSON and Windows paths while keeping the
+    // provider-side literal safely quoted.
+    const escaped = dialect === "mysql" ? value.replaceAll("\\", "\\\\") : value;
+    return `'${escaped.replaceAll("'", "''")}'`;
   }
   if (value instanceof Uint8Array) {
     const hex = Buffer.from(value).toString("hex");
@@ -352,7 +356,10 @@ export class MysqlStateProvider extends CliStateProvider {
   protected argv(sql: string): string[] {
     const dsn = this.dsn();
     const prefix = this.commandPrefix("MAO_MYSQL_COMMAND_PREFIX");
-    const args = [...prefix, this.command, "--batch", "--raw", "--protocol=TCP"];
+    // `--binary-mode` keeps JSON backslashes intact in batch output. Without
+    // it MySQL's client interprets sequences such as `\u` while serializing
+    // repository JSON, which makes a valid stored payload unparsable.
+    const args = [...prefix, this.command, "--batch", "--raw", "--binary-mode", "--protocol=TCP"];
     if (dsn.startsWith("mysql://")) {
       try {
         const url = new URL(dsn);

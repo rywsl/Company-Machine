@@ -97,6 +97,7 @@ class ProviderStatement<T> implements StateStatement<T> {
 
 /** Adapts a synchronous StateProvider to the database surface used by the repository. */
 export class ProviderStateDatabase implements StateDatabase {
+  private transactionDepth = 0;
   constructor(readonly provider: StateProvider) {}
   /** Read the provider kind lazily because CLI provider subclasses assign it after super(). */
   get dialect(): "sqlite" | "postgres" | "mysql" { return this.provider.kind; }
@@ -107,7 +108,13 @@ export class ProviderStateDatabase implements StateDatabase {
     let value: T;
     const run = () => {
       if (!ran) {
-        value = this.provider.transaction(work);
+        if (this.transactionDepth > 0) {
+          value = work();
+        } else {
+          this.transactionDepth += 1;
+          try { value = this.provider.transaction(work); }
+          finally { this.transactionDepth -= 1; }
+        }
         ran = true;
       }
       return value;
