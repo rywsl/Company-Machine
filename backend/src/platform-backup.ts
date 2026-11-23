@@ -4,7 +4,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { randomUuid, canonicalJson } from "./legacy/foundation";
 import { ProviderError } from "./provider-errors";
 import type { BlobProvider } from "./providers";
-import type { AsyncBusinessStore } from "./async-db";
+import { AsyncBusinessStore } from "./async-db";
 import { exportAsyncBusinessSystem, importAsyncBusinessSystem } from "./async-portability";
 
 export const PLATFORM_BACKUP_FORMAT = "mao-platform-backup/1" as const;
@@ -123,7 +123,7 @@ export async function createPlatformBackup(destination: string, context: Platfor
   await mkdir(stage);
   try {
     const exported = await context.store.transaction(async (transaction) => {
-      const snapshotStore = new (context.store.constructor as typeof import("./async-db").AsyncBusinessStore)(transaction, { clock: context.store.clock, uuid: context.store.uuid });
+      const snapshotStore = new AsyncBusinessStore(transaction, { clock: context.store.clock, uuid: context.store.uuid });
       const systems = await snapshotStore.listBusinessSystems();
       const documents: Array<{ id: string; document: Record<string, unknown> }> = [];
       for (const system of systems) {
