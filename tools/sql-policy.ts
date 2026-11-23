@@ -34,6 +34,14 @@ export function sqlPolicyProblems(root: string, files: readonly string[]): strin
         const closing = source.indexOf("`", (lineEnd < 0 ? source.length : lineEnd) + 1);
         if (closing >= 0) tail = source.slice(start, closing + 1);
       }
+      if (!sqlKeyword.test(tail)) {
+        // SQL calls are often formatted across lines. Capture only the
+        // current call up to its closing `);` so a multiline concatenation is
+        // checked without scanning unrelated following code.
+        const close = source.indexOf(");", start);
+        const candidate = source.slice(start, close >= 0 ? close + 2 : start + 1000);
+        if (sqlKeyword.test(candidate)) tail = candidate;
+      }
       if (!sqlKeyword.test(tail)) continue;
       const templateStart = tail.indexOf("`");
       let templateProblem = false;
@@ -65,11 +73,27 @@ export function sqlPolicyProblems(root: string, files: readonly string[]): strin
       }
       const statementTail = templateStart >= 0 && tail.indexOf("`", templateStart + 1) >= 0
         ? tail.slice(0, tail.indexOf("`", templateStart + 1) + 1) : tail.slice(0, 250);
-      const concatenated = /["'`]\s*\+\s*(?:user|input|request|query|sort|table|column|field|name)/i.test(statementTail) && !/\bALTER\s+TABLE\b/i.test(statementTail);
-      if (concatenated && !templateProblem) problems.push(`${path}:${lineOf(source, start)} SQL 值禁止通过字符串拼接写入`);
+      const concatenated = /["'`]\s*\+\s*(?:user|input|request|query|sort|table|column|field|name)/i.test(statementTail);
+      if (concatenated && !templateProblem) {
+        const alterStatement = /\bALTER\s+TABLE\b/i.test(statementTail) || /\bALTER\s+TABLE\b/i.test(tail);
+        problems.push(`${path}:${lineOf(source, start)} ${alterStatement ? "SQL 动态标识符必须通过 allowlist 校验" : "SQL 值禁止通过字符串拼接写入"}`);
+      }
       if (/(?:user|input|request|sort|external)/i.test(statementTail) && /\b(?:FROM|JOIN|ORDER\s+BY|GROUP\s+BY)\s*\$\{/.test(statementTail)) {
         problems.push(`${path}:${lineOf(source, start)} SQL 动态标识符必须通过 allowlist 校验`);
       }
+    }
+    // The line-oriented check above intentionally keeps diagnostics close to
+    // the call site. Add a bounded multiline pass for string concatenation so
+    // a SQL literal split across lines cannot bypass the value/identifier
+    // policy merely by moving the `+ input` onto another line.
+    const multilineConcat = /\b(?:query|unsafe|exec|execute|prepare)\s*\(\s*(["'`])([^;]{0,1200}?)\1\s*\+\s*([A-Za-z_$][\w$]*)/g;
+    for (const match of source.matchAll(multilineConcat)) {
+      const sqlText = match[2] ?? "";
+      if (!sqlKeyword.test(sqlText)) continue;
+      const offset = match.index ?? 0;
+      const identifier = /(?:FROM|JOIN|ORDER\s+BY|GROUP\s+BY|ALTER\s+TABLE)\s*$/i.test(sqlText.trim());
+      const message = identifier ? "SQL 动态标识符必须通过 allowlist 校验" : "SQL 值禁止通过字符串拼接写入";
+      problems.push(`${path}:${lineOf(source, offset)} ${message}`);
     }
     if (/Bun\.SQL\.unsafe\s*\(/.test(source)) problems.push(`${path}:1: Bun.SQL.unsafe 只能位于 SQL Provider 边界`);
   }

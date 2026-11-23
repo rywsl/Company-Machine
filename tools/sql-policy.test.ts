@@ -44,6 +44,26 @@ test("SQL policy rejects every unvalidated dynamic identifier position", () => {
   expect(problems.every((problem) => problem.includes("动态标识符"))).toBe(true);
 });
 
+test("SQL policy rejects concatenated ALTER TABLE identifiers", () => {
+  const problems = scan([
+    "const table = request.query.table;",
+    "db.exec('ALTER TABLE ' + table + ' ADD COLUMN name TEXT');",
+  ].join("\n"));
+  expect(problems).toHaveLength(1);
+  expect(problems[0]).toContain("动态标识符");
+});
+
+test("SQL policy rejects multiline SQL concatenation", () => {
+  const problems = scan([
+    "const payload = request.body;",
+    "db.query(",
+    "  'SELECT * FROM users WHERE payload = ' + payload",
+    ");",
+  ].join("\n"));
+  expect(problems).toHaveLength(1);
+  expect(problems[0]).toContain("字符串拼接");
+});
+
 test("SQL policy treats generic repository values as tainted", () => {
   const problems = scan([
     "const payload = request.body;",
