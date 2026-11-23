@@ -5,7 +5,7 @@ import { RunPlan } from "./runplan";
 import type { Job } from "./jobs";
 import type { NodeState, Run, RunEvent, RunNode, RunState } from "./runs";
 import { attachedPlanNodes } from "./dynamic-plan";
-import { insertIgnore } from "../sql";
+import { assertIdentifier, insertIgnore } from "../sql";
 
 type PortIds = Record<string, string[]>;
 type JsonObject = Record<string, unknown>;
@@ -143,7 +143,7 @@ export class AsyncRunRepository {
     for (const [table, column, definition] of [
       ["runs", "sink_mode", sinkModeDefinition], ["events", "run_id", "TEXT"],
     ] as const) {
-      try { await this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`); }
+      try { await this.db.exec(`ALTER TABLE ${assertIdentifier(table, "table")} ADD COLUMN ${assertIdentifier(column, "column")} ${definition}`); }
       catch (error) { if (!/duplicate column|column .* already exists|duplicate field/i.test(errorText(error))) throw error; }
     }
     await this.db.query(insertIgnore(this.db.dialect === "postgres" ? "postgres" : this.db.dialect === "mysql" ? "mysql" : "sqlite", "legacy_sequences", ["name", "value"], ["name"], ["?", "?"])).run("events", 0);

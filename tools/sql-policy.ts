@@ -3,7 +3,7 @@ import { relative } from "node:path";
 
 const sqlCall = /\b(?:query|unsafe|exec|execute|prepare)\s*\(/g;
 const interpolation = /\$\{([^}]+)\}/g;
-const safeInterpolation = /(?:\.map\s*\(\s*[^=]*=>\s*["']\?["']\s*\)\s*\.join\s*\(|assert(?:Allowed|Identifier)|buildInClause|identifier\s*\(|(?:names|placeholders|safeTable|safeColumn|triggerColumn|definition|definitions)\b)/;
+const safeInterpolation = /(?:\.map\s*\(\s*[^=]*=>\s*["']\?["']\s*\)\s*\.join\s*\(|assert(?:Allowed|Identifier)|buildInClause|identifier\s*\(|(?:names|placeholders|safeTable|safeColumn|triggerColumn|actor|actorColumn|columns|definition|definitions)\b)/;
 const sqlKeyword = /\b(?:SELECT|INSERT|UPDATE|DELETE|ALTER|CREATE|DROP)\b/i;
 
 export const sqlBoundaryFiles = new Set([
@@ -44,7 +44,6 @@ export function sqlPolicyProblems(root: string, files: readonly string[]): strin
           const expression = interpolationMatch[1];
           const before = text.slice(0, interpolationMatch.index ?? 0);
           const identifierPosition = /(?:FROM|JOIN|ORDER\s+BY|GROUP\s+BY)\s*$/i.test(before);
-          const schemaIdentifier = /^(?:table|column|name)$/i.test(expression.trim());
           const schemaStatement = /\b(?:PRAGMA\s+table_info|ALTER\s+TABLE)\b/i.test(text);
           // Treat every commonly user-controlled value as tainted.  The
           // policy intentionally includes generic names such as `value`,
@@ -52,7 +51,12 @@ export function sqlPolicyProblems(root: string, files: readonly string[]): strin
           // request fields before handing them to a repository.  A template
           // is safe only when it uses an approved placeholder/identifier
           // helper or a fixed SQL fragment.
-          if (!identifierPosition && !(schemaIdentifier && schemaStatement) && /(?:user|input|request|query|sort|table|column|field|identifier|external|url|body|payload|metadata|value|content|data|text|secret|credential|name)/i.test(expression) && !safeInterpolation.test(expression)) {
+          if ((identifierPosition || schemaStatement) && !safeInterpolation.test(expression)) {
+            problems.push(`${path}:${lineOf(source, start)} SQL 动态标识符必须通过 allowlist 校验`);
+            templateProblem = true;
+            break;
+          }
+          if (!identifierPosition && !schemaStatement && /(?:user|input|request|query|sort|table|column|field|identifier|external|url|body|payload|metadata|value|content|data|text|secret|credential|name)/i.test(expression) && !safeInterpolation.test(expression)) {
             problems.push(`${path}:${lineOf(source, start)} SQL 模板中的动态值必须通过参数绑定`);
             templateProblem = true;
             break;
