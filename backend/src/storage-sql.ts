@@ -199,7 +199,19 @@ abstract class CliStateProvider implements StateProvider {
   protected translateExecute(sql: string): string { return sql; }
 
   transaction<T>(_work: () => T): T {
-    if (this.transactionStatements) throw new ProviderError("PROVIDER_UNAVAILABLE", `${this.kind} transaction is already active`, { reason: "nested-transaction" });
+    // Repository methods may compose other transactional methods.  The CLI
+    // provider has one physical transaction per call, so a nested boundary is
+    // flattened into the outer statement list.  Keep the outer statements
+    // intact when the nested operation fails, while removing statements that
+    // the failed nested operation appended before throwing.
+    if (this.transactionStatements) {
+      const start = this.transactionStatements.length;
+      try { return _work(); }
+      catch (error) {
+        this.transactionStatements.length = start;
+        throw error;
+      }
+    }
     this.transactionStatements = [];
     try {
       const result = _work();
