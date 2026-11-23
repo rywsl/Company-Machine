@@ -47,7 +47,7 @@ type JobRow = {
   error: string | null; feedback: string | null; created_at: string; updated_at: string;
   run_value: string | null; idempotency_key: string | null;
   phase: string;
-  proposal_only: number;
+  proposal_only: number | string | boolean;
   timeout_ms: number | null;
 };
 
