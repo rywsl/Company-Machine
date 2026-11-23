@@ -7,6 +7,7 @@ import { FactoryError } from "./errors";
 import { canonicalBytes, canonicalJson, type Clock, type IdSource, digestBytes, randomUuid, utcIso } from "./foundation";
 import type { Bean, BeanDraft, FileRef } from "./warehouse";
 import { mediaTypeOf } from "./warehouse";
+import { insertIgnore } from "../sql";
 
 const TYPE = /^[A-Za-z0-9][A-Za-z0-9._-]*@[0-9]+\.[0-9]+$/;
 const DIGEST = /^sha256:[0-9a-f]{64}$/;
@@ -82,6 +83,7 @@ export class AsyncWarehouse {
       CREATE TABLE IF NOT EXISTS seals (id TEXT PRIMARY KEY, bean_id TEXT NOT NULL, job_id TEXT, report_digest TEXT NOT NULL, facts_json TEXT NOT NULL, sealed_at TEXT NOT NULL, UNIQUE(bean_id, report_digest, job_id));
       CREATE TABLE IF NOT EXISTS lineage (job_id TEXT NOT NULL, direction TEXT NOT NULL, port TEXT NOT NULL, ordinal INTEGER NOT NULL, bean_id TEXT NOT NULL, PRIMARY KEY(job_id,direction,port,ordinal));
       CREATE TABLE IF NOT EXISTS bean_labels (bean_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, set_by TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY(bean_id,key));
+      CREATE TABLE IF NOT EXISTS warehouse_sequences (name TEXT PRIMARY KEY, value BIGINT NOT NULL);
     `;
     for (const statement of splitSqlScript(schema)) await this.db.exec(statement);
     try { await this.db.exec("ALTER TABLE payload_files ADD COLUMN position INTEGER"); } catch (error) {
@@ -119,7 +121,12 @@ export class AsyncWarehouse {
     const stored = digestBytesWithSize(bytes);
     const destination = this.blobPath(stored.digest);
     await mkdir(dirname(destination), { recursive: true });
-    if (!(await Bun.file(destination).exists())) await Bun.write(destination, bytes);
+    let exists = true;
+    try { await stat(destination); } catch (error) {
+      if ((error as { code?: string }).code === "ENOENT") exists = false;
+      else throw error;
+    }
+    if (!exists) await Bun.write(destination, bytes);
     return stored;
   }
 
@@ -182,16 +189,25 @@ export class AsyncWarehouse {
         const sealed = row.sealed === true || row.sealed === 1 || row.sealed === "1";
         if (!firstSeal && !sealed) {
           await db.query("UPDATE beans SET facts_json=?,sealed=1 WHERE id=?").run(factsJson, id);
-          await db.query("INSERT INTO seals (id,bean_id,job_id,report_digest,facts_json,sealed_at) VALUES (?,?,?,?,?,?)").run(this.ids?.new("seal") ?? randomUuid(), id, jobId, reportDigest, factsJson, utcIso(this.clock.now()));
+          await db.query("INSERT INTO seals (id,bean_id,job_id,report_digest,facts_json,sealed_at) VALUES (?,?,?,?,?,?)").run(await this.nextSealId(db), id, jobId, reportDigest, factsJson, utcIso(this.clock.now()));
         } else if (row.facts_json !== factsJson) throw new FactoryError("FACTS_CONFLICT", "封存 facts 与首次封存不一致", { beanId: id });
         else {
           const existing = jobId === null
             ? await db.query("SELECT 1 FROM seals WHERE bean_id=? AND report_digest=? AND job_id IS NULL").get(id, reportDigest)
             : await db.query("SELECT 1 FROM seals WHERE bean_id=? AND report_digest=? AND job_id=?").get(id, reportDigest, jobId);
-          if (!existing) await db.query("INSERT INTO seals (id,bean_id,job_id,report_digest,facts_json,sealed_at) VALUES (?,?,?,?,?,?)").run(this.ids?.new("seal") ?? randomUuid(), id, jobId, reportDigest, factsJson, utcIso(this.clock.now()));
+          if (!existing) await db.query("INSERT INTO seals (id,bean_id,job_id,report_digest,facts_json,sealed_at) VALUES (?,?,?,?,?,?)").run(await this.nextSealId(db), id, jobId, reportDigest, factsJson, utcIso(this.clock.now()));
         }
       }
     });
+  }
+
+  private async nextSealId(db: AsyncStateDatabase): Promise<string> {
+    const dialect = db.dialect === "postgres" || db.dialect === "mysql" ? db.dialect : "sqlite";
+    await db.query(insertIgnore(dialect, "warehouse_sequences", ["name", "value"], ["name"], ["?", "?"])).run("seals", 0);
+    await db.query("UPDATE warehouse_sequences SET value=value+1 WHERE name=?").run("seals");
+    const row = await db.query<{ value: number }>("SELECT value FROM warehouse_sequences WHERE name=?").get("seals");
+    if (!row) throw new FactoryError("BEAN_STATE_INVALID", "无法分配封存序号");
+    return String(Number(row.value));
   }
 
   async materialize(id: string, destination: string, layout: "port" | "bean"): Promise<void> {
