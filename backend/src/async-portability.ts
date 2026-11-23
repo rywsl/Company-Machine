@@ -1,5 +1,5 @@
 import type { AsyncBusinessStore } from "./async-db";
-import type { AsyncStateTransaction } from "./storage-bun-sql";
+import type { AsyncStateDatabase } from "./state-database";
 import type { BlobProvider } from "./providers";
 import { businessPackageBlob, createBusinessPackage, readBusinessPackage } from "./business-package";
 import { projectCredentialName } from "./operator";
@@ -106,7 +106,7 @@ export async function exportAsyncBusinessSystem(
 export async function importAsyncBusinessSystem(
   store: AsyncBusinessStore,
   document: Json,
-  options: { blobSizes?: ReadonlyMap<string, number>; validateGraph?: (graph: unknown) => string | undefined; transaction?: AsyncStateTransaction; appendEvent?: boolean } = {},
+  options: { blobSizes?: ReadonlyMap<string, number>; validateGraph?: (graph: unknown) => string | undefined; transaction?: AsyncStateDatabase; appendEvent?: boolean } = {},
 ): Promise<{ id: string; name: string }> {
   const source = object(document.system);
   if (document.schema !== schema || typeof source?.name !== "string" || !source.name.trim()) throw new Error("business system document schema or name is invalid");
@@ -174,7 +174,7 @@ export async function importAsyncBusinessSystem(
     const error = options.validateGraph(graph);
     if (error) throw new Error("business system graph is invalid after import: " + error);
   }
-  const importRows = async (database: AsyncStateTransaction) => {
+  const importRows = async (database: AsyncStateDatabase) => {
     const { graph: _oldGraph, graph_updated_by: _oldBy, imported_runs: _oldRuns, ...restMetadata } = sourceMetadata;
     await database.query("INSERT INTO business_systems(id,name,description,status,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?)")
       .run(systemId, source.name, typeof source.description === "string" ? source.description : null, source.status === "archived" ? "archived" : "active", JSON.stringify({ ...(rewrite(restMetadata, ids) as Json), ...(graph === undefined ? {} : { graph, graph_updated_by: "import" }), ...(runs.length ? { imported_runs: rewrite(runs, ids) } : {}) }), now, now);
