@@ -1,3 +1,5 @@
+import { assertIdentifier } from "./sql";
+
 export interface StateStatement<T = any> {
   all(...params: any[]): T[];
   get(...params: any[]): T | null;
@@ -31,6 +33,17 @@ export interface AsyncStateDatabase {
   query<T = any>(sql: string): AsyncStateStatement<T>;
   transaction<T>(work: (database: AsyncStateDatabase) => Promise<T>): Promise<T>;
   close(): Promise<void>;
+}
+
+/** Provider-owned schema introspection for Promise-only repositories. */
+export async function asyncTableColumns(database: Pick<AsyncStateDatabase, "dialect" | "query">, table: string): Promise<Set<string>> {
+  const safeTable = assertIdentifier(table, "table");
+  const rows = database.dialect === "postgres"
+    ? await database.query<{ name: string }>("SELECT column_name AS name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name=? ORDER BY ordinal_position").all(safeTable)
+    : database.dialect === "mysql"
+      ? await database.query<{ name: string }>("SELECT COLUMN_NAME AS name FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? ORDER BY ORDINAL_POSITION").all(safeTable)
+      : await database.query<{ name: string }>(`PRAGMA table_info(${safeTable})`).all();
+  return new Set(rows.map(({ name }) => name));
 }
 
 type AsyncQuery = <T = Record<string, unknown>>(sql: string, params?: readonly unknown[]) => Promise<T[]>;

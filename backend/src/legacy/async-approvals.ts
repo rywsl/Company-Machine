@@ -1,4 +1,4 @@
-import type { AsyncStateDatabase } from "../state-database";
+import { asyncTableColumns, type AsyncStateDatabase } from "../state-database";
 import { FactoryError } from "./errors";
 import { canonicalJson, type Clock, type IdSource, randomUuid, utcIso } from "./foundation";
 import type { Approval, ApprovalDecision, ApprovalRoute, ApprovalStatus } from "./approvals";
@@ -58,12 +58,7 @@ export class AsyncApprovalRepository {
     `;
     const schemaSql = this.db.dialect === "postgres" ? schema.replace(/\bDOUBLE\b/g, "DOUBLE PRECISION") : schema;
     for (const statement of splitSqlScript(schemaSql)) await this.db.exec(statement);
-    const columns = this.db.dialect === "postgres"
-      ? await this.db.query<{ name: string }>("SELECT column_name AS name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name=?").all("approval_votes")
-      : this.db.dialect === "mysql"
-        ? await this.db.query<{ name: string }>("SELECT COLUMN_NAME AS name FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?").all("approval_votes")
-        : await this.db.query<{ name: string }>("PRAGMA table_info(approval_votes)").all();
-    const names = new Set(columns.map((column) => column.name));
+    const names = await asyncTableColumns(this.db, "approval_votes");
     if (!names.has("by_actor") && names.has("by")) this.actorColumn = "by";
     if (!names.has("by_actor") && !names.has("by")) {
       try { await this.db.exec("ALTER TABLE approval_votes ADD COLUMN by_actor VARCHAR(255)"); }
