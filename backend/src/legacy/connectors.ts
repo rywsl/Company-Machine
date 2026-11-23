@@ -1,4 +1,5 @@
 import { chmodSync, existsSync, mkdirSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import type { EvalEnvironment } from "../../mrl/evaluator";
 import { compileTemplate } from "../../mrl/template";
@@ -14,6 +15,7 @@ import { stationNetwork } from "./sandbox-egress";
 import type { Snapshot } from "./snapshot";
 import { inputsValue, recipeEnv } from "./values";
 import type { Bean } from "./warehouse";
+import { tableColumns } from "./schema";
 
 export const receiptStatuses = ["claimed", "published", "verified", "failed", "void"] as const;
 export type ReceiptStatus = typeof receiptStatuses[number];
@@ -83,12 +85,16 @@ function stateError(receipt: Receipt, op: string): FactoryError {
   return new FactoryError("RECEIPT_STATE_INVALID", `回执状态 ${receipt.status} 不允许执行 ${op}`, { receipt: receipt.id, status: receipt.status, op });
 }
 
+function receiptIdentityDigest(station: string, key: string): string {
+  return createHash("sha256").update(`${station}\u0000${key}`, "utf8").digest("hex");
+}
+
 export class ReceiptStore {
   constructor(readonly context: Context) {
     context.db.exec(`
       CREATE TABLE IF NOT EXISTS receipts (
         id TEXT PRIMARY KEY, station_name TEXT NOT NULL, station TEXT NOT NULL,
-        idempotency_key TEXT NOT NULL, job_id TEXT NOT NULL, run_id TEXT, inputs TEXT NOT NULL,
+        idempotency_key TEXT NOT NULL, idempotency_digest TEXT, job_id TEXT NOT NULL, run_id TEXT, inputs TEXT NOT NULL,
         status TEXT NOT NULL CHECK (status IN ('claimed','published','verified','failed','void')),
         target TEXT, locator TEXT NOT NULL DEFAULT '{}', items TEXT NOT NULL DEFAULT '[]', note TEXT,
         verify_method TEXT NOT NULL, verify_detail TEXT, verified_at TEXT, voided_by TEXT, void_reason TEXT,
@@ -100,9 +106,17 @@ export class ReceiptStore {
       );
       CREATE INDEX IF NOT EXISTS job_events_kind ON job_events(job_id,kind);
     `);
+    if (!tableColumns(context.db, "receipts").has("idempotency_digest")) {
+      context.db.exec(`ALTER TABLE receipts ADD COLUMN idempotency_digest ${context.db.dialect === "mysql" ? "VARCHAR(128)" : "TEXT"}`);
+    }
+    const missing = context.db.query<{ id: string; station_name: string; idempotency_key: string }>("SELECT id,station_name,idempotency_key FROM receipts WHERE idempotency_digest IS NULL").all();
+    for (const row of missing) context.db.query("UPDATE receipts SET idempotency_digest=? WHERE id=?").run(receiptIdentityDigest(row.station_name, row.idempotency_key), row.id);
+    if (context.db.dialect === "mysql") {
+      try { context.db.exec("DROP INDEX receipts_idem ON receipts"); } catch { /* legacy index may not exist */ }
+    }
     context.db.exec(context.db.dialect === "mysql"
-      ? "CREATE UNIQUE INDEX IF NOT EXISTS receipts_idem ON receipts(station_name,idempotency_key,status)"
-      : "CREATE UNIQUE INDEX IF NOT EXISTS receipts_idem ON receipts(station_name,idempotency_key) WHERE status != 'void'");
+      ? "CREATE UNIQUE INDEX IF NOT EXISTS receipts_idem ON receipts(station_name,idempotency_digest,status)"
+      : "CREATE UNIQUE INDEX IF NOT EXISTS receipts_idem ON receipts(station_name,idempotency_digest) WHERE status != 'void'");
   }
 
   claim(input: ReceiptClaim): { kind: "new" | "duplicate"; receipt: Receipt } {
@@ -111,7 +125,8 @@ export class ReceiptStore {
     const name = station.replace(/^Station:/, "").replace(/@[^@]+$/, "");
     const db = this.context.db;
     return db.transaction<{ kind: "new" | "duplicate"; receipt: Receipt }>(() => {
-      const active = db.query<ReceiptRow>("SELECT * FROM receipts WHERE station_name=? AND idempotency_key=? AND status!='void'").get(name, key);
+      const active = db.query<ReceiptRow>("SELECT * FROM receipts WHERE station_name=? AND idempotency_digest=? AND status!='void'").get(name, receiptIdentityDigest(name, key));
+      if (active && active.idempotency_key !== key) throw new FactoryError("IDEMPOTENCY_CONFLICT", "幂等摘要冲突", { station });
       if (active) {
         if (active.status === "verified") {
           recordEvent(this.context, jobId, "sink.duplicate", { receipt: active.id, station, key, job: jobId });
@@ -123,8 +138,8 @@ export class ReceiptStore {
       }
       const at = utcIso(this.context.clock.now());
       const id = this.context.ids.new("rc");
-      db.query(`INSERT INTO receipts (id,station_name,station,idempotency_key,job_id,run_id,inputs,status,verify_method,created_at,updated_at)
-        VALUES (?,?,?,?,?,?,?,'claimed',?,?,?)`).run(id, name, station, key, jobId, runId ?? null, canonicalJson(inputs), verifyMethod, at, at);
+      db.query(`INSERT INTO receipts (id,station_name,station,idempotency_key,idempotency_digest,job_id,run_id,inputs,status,verify_method,created_at,updated_at)
+        VALUES (?,?,?,?,?,?,?,?,'claimed',?,?,?)`).run(id, name, station, key, receiptIdentityDigest(name, key), jobId, runId ?? null, canonicalJson(inputs), verifyMethod, at, at);
       recordEvent(this.context, jobId, "sink.claimed", { receipt: id, station, key, job: jobId });
       return { kind: "new", receipt: this.get(id) };
     }).immediate();
