@@ -86,7 +86,7 @@ function stateError(receipt: Receipt, op: string): FactoryError {
 }
 
 function receiptIdentityDigest(station: string, key: string): string {
-  return createHash("sha256").update(`${station}\u0000${key}`, "utf8").digest("hex");
+  return createHash("sha256").update(`${station}\u0000${key}`).digest("hex");
 }
 
 export class ReceiptStore {
