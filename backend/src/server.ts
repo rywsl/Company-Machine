@@ -2141,7 +2141,7 @@ function decodeAssetCursor(token: string): AssetCursor | undefined {
     if (value.source === "business" && typeof value.id === "string" && value.id.length > 0) {
       return { source: "business", createdAt: value.createdAt, id: value.id };
     }
-    if (value.source === "legacy" && typeof value.rowId === "string" && /^-?[0-9]{1,19}$/.test(value.rowId)) {
+    if (value.source === "legacy" && typeof value.rowId === "string" && /^[A-Za-z0-9._:-]{1,255}$/.test(value.rowId)) {
       return { source: "legacy", createdAt: value.createdAt, rowId: value.rowId };
     }
   } catch { return; }
