@@ -91,6 +91,8 @@ def record_use(ctx: Context, snapshot: Snapshot, kind: str, execution_id: str, *
 
 `createPlatformBackup(destination, {store, blob, readSecret})` 在临时目录生成 `systems/*.json`、`blobs/*` 和 `manifest.json`。`verifyPlatformBackup` 检查文件闭集、摘要和隔离声明。`restorePlatformBackup` 先以 `BlobProvider` 幂等写入对象，再在一个 `AsyncStateProvider` 事务中导入全部业务系统并追加导入事件。任一步骤失败会回滚全部状态，并删除本次新写入的对象。provider 不可用时返回 `PROVIDER_UNAVAILABLE`，不会静默退回本地 Vault、SQLite 或 CAS。
 
+活动入口包括 `factory platform backup create|verify|restore` 和 `/api/async/platform-backups`、`/api/async/platform-backups/:name`、`/api/async/platform-backups/:name/restore`。HTTP 入口只接受安全包名，并将文件写入 `MAO_PLATFORM_BACKUP_ROOT` 或工厂根目录下的 `platform-backups/`，调用方不能提交任意宿主路径。
+
 ```python
 CHECKPOINT_FORMAT = "mao-checkpoint/1"
 PACKAGE_FORMAT = "mao-factory-package/1"

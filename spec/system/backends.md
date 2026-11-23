@@ -116,6 +116,8 @@ export interface KmsProvider {
 
 Legacy station 的核心 Job 状态现在也提供 `AsyncJobRepository` Promise-only 边界。它复用现有 `jobs`、`job_events` 和 `legacy_sequences` 表，使用参数绑定、事务和相同的状态迁移规则，恢复 `JOB_STATE_INVALID` 等领域错误。新的异步生产协调器应通过该 repository 访问 Job 状态，不能把 `AsyncStateDatabase` 包装成同步 `StateDatabase`。`JobStore`、`RunStore`、`Warehouse`、`ReceiptStore`、`Scheduler` 和 `TriggerEngine` 的同步 API 仍属于显式的本地 Legacy 兼容层，远程生产控制面不得隐式加载它们。其余 Legacy repository 按同一方式迁移后，才能移除该兼容边界。
 
+平台级 `mao-platform-backup/1` 通过 `factory platform backup` CLI 和 Promise-only HTTP 路由提供统一入口。CLI 支持 `create`、`verify` 和 `restore`，HTTP 路由使用 `MAO_PLATFORM_BACKUP_ROOT` 下的安全名称保存包，禁止把外部路径直接作为文件目标。创建、校验和恢复均使用活动 BlobProvider 与 AsyncStateProvider，UI 可将返回的清单、状态和导入结果转换为业务卡片。
+
 AsyncDeliveryWebhookManager 只能调用 AsyncBusinessStore 的交付 Repository 方法，订阅、投递、重试和回执 SQL 由 Repository 固定模板统一执行。交付管理器不直接持有异步数据库连接。
 
 生产异步入口的 `/api/v1` 路径映射到同一 Promise-only 业务面。它提供业务系统和 DAG、项目导入与来源、基础单元、产物与文件授权、物料转换、Run 与 UnitRun、项目密钥申请和资源恢复、Foreman Talk 与 inbox、事件读取以及业务系统汇总查询的读写路由。Talk 写入先持久化 Foreman inbox，异步执行器或外部 Foreman worker 可以通过 claim/complete 接口接管轮次，关闭服务器不会丢失排队意图。生产路径不通过同步 `createApp` 或同步 SQL 适配器回退。

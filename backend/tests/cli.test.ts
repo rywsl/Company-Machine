@@ -7,6 +7,8 @@ import { main } from "../src/cli";
 import { SqliteStore } from "../src/db";
 import { Context } from "../src/legacy/context";
 import { tailEvents } from "../src/legacy/events";
+import { createAsyncStorageProviders, closeAsyncStorage } from "../src/storage-factory";
+import { openAsyncBusinessStore } from "../src/async-db";
 
 async function capture(run: () => Promise<number>): Promise<{ code: number; output: string[]; errors: string[] }> {
   const output: string[] = [];
@@ -80,6 +82,37 @@ test("production remote business CLI refuses the synchronous SQL path", async ()
       if (previous[name] === undefined) delete process.env[name];
       else process.env[name] = previous[name];
     }
+  }
+});
+
+test("platform backup CLI creates, verifies and restores an async provider package", async () => {
+  const sourceRoot = resolve("tmp", "platform-cli-source-" + randomUUID());
+  const targetRoot = resolve("tmp", "platform-cli-target-" + randomUUID());
+  const backup = resolve("tmp", "platform-cli-backup-" + randomUUID());
+  const environment = { ...process.env, MAO_STORAGE_MODE: "local", FACTORY_ROOT: sourceRoot };
+  const storage = createAsyncStorageProviders({ root: sourceRoot, env: environment });
+  const store = await openAsyncBusinessStore(storage);
+  try {
+    const system = await store.createBusinessSystem({ name: "Platform CLI" });
+    const project = await store.createProject({ businessSystemId: system.id, name: "Portable project" });
+    await store.createArtifact({ projectId: project.id, recordType: "material", kind: "input", ref: "material://cli", summary: "CLI input", status: "sealed", metadata: {} });
+  } finally {
+    await store.close();
+    await closeAsyncStorage(storage);
+  }
+  try {
+    const created = await capture(() => main(["platform", "backup", "create", backup, "--root", sourceRoot]));
+    expect(created.code).toBe(0);
+    const verified = await capture(() => main(["platform", "backup", "verify", backup]));
+    expect(verified.code).toBe(0);
+    expect(JSON.parse(verified.output[0]).ok).toBe(true);
+    const restored = await capture(() => main(["platform", "backup", "restore", backup, "--root", targetRoot]));
+    expect(restored.code).toBe(0);
+    expect(JSON.parse(restored.output[0]).imported).toHaveLength(1);
+  } finally {
+    rmSync(sourceRoot, { recursive: true, force: true, maxRetries: 3 });
+    rmSync(targetRoot, { recursive: true, force: true, maxRetries: 3 });
+    rmSync(backup, { recursive: true, force: true, maxRetries: 3 });
   }
 });
 

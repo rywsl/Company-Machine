@@ -28,6 +28,24 @@ test("createAsyncApp exposes Promise-only business and Foreman routes", async ()
   } finally { await app.shutdown(); rmSync(root, { recursive: true, force: true }); }
 });
 
+test("createAsyncApp exposes scoped platform backup create, verify and restore routes", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-platform-backup-"));
+  const app = createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:", MAO_PLATFORM_BACKUP_ROOT: join(root, "backups") } });
+  try {
+    const created = await app.fetch(new Request("http://localhost/api/async/business-systems", { method: "POST", body: JSON.stringify({ name: "API backup" }) }));
+    const system = await created.json() as { id: string };
+    const backup = await app.fetch(new Request("http://localhost/api/async/platform-backups", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name: "api-package" }) }));
+    expect(backup.status).toBe(201);
+    const verified = await app.fetch(new Request("http://localhost/api/async/platform-backups/api-package"));
+    expect(verified.status).toBe(200);
+    expect((await verified.json() as { ok: boolean }).ok).toBe(true);
+    const restored = await app.fetch(new Request("http://localhost/api/async/platform-backups/api-package/restore", { method: "POST" }));
+    expect(restored.status).toBe(200);
+    expect((await restored.json() as { imported: Array<{ name: string }> }).imported).toHaveLength(1);
+    expect(system.id).toBeString();
+  } finally { await app.shutdown(); rmSync(root, { recursive: true, force: true }); }
+});
+
 test("createAsyncApp accepts an authenticated ingress and exposes delivery controls", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-async-ingress-"));
   const app = createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" } });

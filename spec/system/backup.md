@@ -11,6 +11,8 @@
 
 `backend/src/platform-backup.ts` 提供 `mao-platform-backup/1`，用于在 SQLite、PostgreSQL、MySQL 与本地或 S3 BlobProvider 之间迁移整个平台的业务数据。它按业务系统导出脱敏后的业务文档，并根据 `cas://sha256:*` 闭集从活动 BlobProvider 读取文件，在临时目录写入 `systems/`、`blobs/` 和 `manifest.json` 后原子发布。业务系统、项目、单元、产物、物料、转换和历史摘要会在目标导入时重新分配标识，运行队列、Harness 会话、主机路径和密钥值不会进入备份。
 
+活动 Bun CLI 通过 `factory platform backup create DEST [--root ROOT]`、`factory platform backup verify DEST` 和 `factory platform backup restore DEST --root ROOT` 暴露同一协议。create 和 restore 使用目标根目录的 Promise-only provider，verify 只读取备份目录，不连接状态库或 SecretProvider。
+
 平台备份清单包含保护与隔离声明、源 provider 摘要、业务系统文档摘要、Blob 摘要和完整文件闭集。`verifyPlatformBackup` 只读校验清单、文件大小、SHA-256、JSON 文档和额外文件。恢复先把 Blob 写入目标 BlobProvider，并记录本次新写入对象，再在一个 AsyncStateProvider 事务中导入所有业务系统。任一业务文档失败时事务回滚，并清理本次新写入且此前不存在的 Blob，已有共享对象保留。导入完成后才追加 `business.system.imported` 事件。
 
 平台备份接口不读取或连接 OpenBao、S3、PostgreSQL 或 MySQL 的配置，provider 由调用方注入。provider 不可用时传播 `PROVIDER_UNAVAILABLE`，不会回退到本地文件备份。现有 `mao-backup/bun/1` 仍是 SQLite 文件级检查点协议，两个协议不能互相冒充。
