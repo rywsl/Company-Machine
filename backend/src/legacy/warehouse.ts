@@ -61,6 +61,15 @@ export class Warehouse {
     ensureColumn(db, "payload_files", "position", "INTEGER");
     this.ensurePayloadPositions();
     db.exec("CREATE INDEX IF NOT EXISTS payload_files_order ON payload_files(bean_id,position)");
+    this.syncPostgresSealSequence();
+  }
+  private syncPostgresSealSequence(): void {
+    if (this.db.dialect !== "postgres") return;
+    const sequence = this.db.query<{ sequence: string | null }>("SELECT pg_get_serial_sequence(?,?) AS sequence").get("seals", "id");
+    const max = this.db.query<{ max: number | null }>("SELECT MAX(CAST(id AS BIGINT)) AS max FROM seals").get();
+    if (sequence?.sequence && Number.isFinite(Number(max?.max)) && Number(max?.max) > 0) {
+      this.db.query("SELECT setval(?,?)").get(sequence.sequence, Number(max?.max));
+    }
   }
   private ensurePayloadPositions(): void {
     const beans = this.db.query<{ id: string; type: string; meta_json: string }>("SELECT id,type,meta_json FROM beans").all();
