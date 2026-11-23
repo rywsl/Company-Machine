@@ -10,6 +10,7 @@ import { createPlatformBackup, restorePlatformBackup, verifyPlatformBackup } fro
 import { createAsyncDispatchers, createAsyncLegacyRuntime, type AsyncLegacyRuntime } from "./async-coordinators";
 import type { AcpSpawn } from "./acp";
 import type { OfficialSpawn } from "./harness";
+import type { RunPlan } from "./legacy/runplan";
 
 const headers = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
 const response = (value: unknown, status = 200): Response => new Response(JSON.stringify(value), { status, headers });
@@ -42,6 +43,7 @@ export type AsyncBusinessAppOptions = AsyncStorageFactoryOptions & {
   acpSpawn?: AcpSpawn;
   ensureRuntime?: () => Promise<void>;
   readSecret?: (ref: string) => Promise<string | undefined>;
+  legacyPlanResolver?: (id: string) => Promise<RunPlan>;
 };
 
 export interface AsyncServer {
@@ -63,6 +65,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     state: storage.state,
     blob: storage.blob,
     root: resolve(options.root ?? options.env?.FACTORY_ROOT ?? process.env.FACTORY_ROOT ?? ".factory"),
+    planResolver: options.legacyPlanResolver,
   }));
   const deliveryPromise = storePromise.then((store) => new AsyncDeliveryWebhookManager(store, storage.secret));
   const dispatchersPromise = storePromise.then((store) => options.dispatchers ?? createAsyncDispatchers({

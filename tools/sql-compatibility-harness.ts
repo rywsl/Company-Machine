@@ -259,6 +259,31 @@ async function runAsyncLegacyBusinessPath(provider: AsyncStateProvider, root: st
   await lineJobs.transition(lineNode.jobId, "SEALED", { outputs: {} });
   await lineRunner.tick(lineRun.id);
   if ((await repository.get(lineRun.id)).state !== "SUCCEEDED") throw new Error("async line completion path failed");
+  const generatedPlan = new RunPlan({
+    line: "Line:async-planner@1.0", epoch: "epoch-async-compat", inputs: { source: "text@1.0" }, inputRequires: {},
+    budgetCapUsd: 1, budgetItems: [["generated", 1]], outputs: { result: ["generated", "result"] }, keep: [],
+    nodes: [{ id: "generated", kind: "station", step: "generated", station: "Station:async-generated@1.0", role: "worker", params: {}, templated: [], inputs: [{ port: "source", source: "input", node: "", outPort: "source" }], deps: [], budgetUsd: 1, implicit: false, resolution: null }],
+  });
+  const plannerPlan = new RunPlan({
+    line: generatedPlan.line, epoch: generatedPlan.epoch, inputs: generatedPlan.inputs, inputRequires: {},
+    budgetCapUsd: 2, budgetItems: [["planner", 1]], outputs: { result: ["planner/generated", "result"] }, keep: [],
+    nodes: [{ id: "planner", kind: "station", step: "planner", station: "Station:async-planner@1.0", role: "planner", params: {}, templated: [], inputs: [{ port: "source", source: "input", node: "", outPort: "source" }], deps: [], budgetUsd: 1, implicit: false, resolution: null }],
+  });
+  const plannerRunner = new AsyncLineRunner(repository, lineJobs, new FakeClock(), new RandomIds(), undefined, async (ref) => {
+    if (ref !== "async-plan-material") throw new Error("planner material reference mismatch");
+    return generatedPlan;
+  });
+  const plannerRun = await plannerRunner.start(plannerPlan, { inputs: { source: "async-planner-material" }, budgetCapUsd: 2 });
+  await plannerRunner.tick(plannerRun.id);
+  const plannerNode = (await repository.nodes(plannerRun.id)).find((node) => node.nodeId === "planner");
+  if (!plannerNode?.jobId) throw new Error("async planner submission path failed");
+  await lineJobs.transition(plannerNode.jobId, "SEALED", { outputs: { plan: ["async-plan-material"] } });
+  await plannerRunner.tick(plannerRun.id);
+  const generatedNode = (await repository.nodes(plannerRun.id)).find((node) => node.nodeId === "planner/generated");
+  if (!generatedNode?.jobId) throw new Error("async planner attachment path failed");
+  await lineJobs.transition(generatedNode.jobId, "SEALED", { outputs: { result: ["async-planner-result"] } });
+  await plannerRunner.tick(plannerRun.id);
+  if ((await repository.get(plannerRun.id)).state !== "SUCCEEDED") throw new Error("async planner completion path failed");
   const warehouse = await AsyncWarehouse.open(join(root, "async-warehouse"), database, new FakeClock(), new RandomIds(), new LocalBlobProvider(join(root, "async-legacy-cas")));
   const inputPath = join(root, "async-warehouse-input.txt");
   await Bun.write(inputPath, "async warehouse compatibility\n");
@@ -308,7 +333,7 @@ async function runAsyncLegacyBusinessPath(provider: AsyncStateProvider, root: st
   if (!(await cache.lookup(cacheMaterial.key()))) throw new Error("async cache lookup path failed");
   await cache.invalidate("key", cacheMaterial.key(), { reason: "compatibility", by: "harness" });
   if (await cache.lookup(cacheMaterial.key())) throw new Error("async cache invalidation path failed");
-  return 26;
+  return 27;
 }
 
 export async function runCompatibility(kind: DatabaseKind, env: NodeJS.ProcessEnv = process.env): Promise<HarnessReport> {
