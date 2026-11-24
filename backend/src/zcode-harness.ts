@@ -1,0 +1,65 @@
+import { lstatSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+
+export const zcodeNativeRequirement = "ZCode's packaged profile requires the native official CLI";
+
+function regularFile(path: string): boolean {
+  return isAbsolute(path) && lstatSync(path, { throwIfNoEntry: false })?.isFile() === true;
+}
+
+export function zcodeCliPrefix(): string[] | undefined {
+  const entry = process.env.MAO_ZCODE_CLI_ENTRY;
+  if (!entry) return undefined;
+  if (basename(entry).toLowerCase() !== "zcode.cjs" || !regularFile(entry)) throw new Error("MAO_ZCODE_CLI_ENTRY must name the official ZCode zcode.cjs file");
+  const node = Bun.which("node");
+  if (!node) throw new Error("The official ZCode JavaScript entry requires Node.js");
+  return [node, entry];
+}
+
+export function stageZCodeProfile(model: string, env: Record<string, string>, defaultRoot: string) {
+  const endpoint = env.MAO_ZCODE_BASE_URL;
+  const key = env.OPENAI_API_KEY;
+  if (!endpoint || !key || !model) throw new Error("ZCode requires a Base URL, model, and OpenAI-compatible API key");
+  const entry = process.env.MAO_ZCODE_CLI_ENTRY;
+  const catalog = process.env.MAO_ZCODE_BUILTIN_PROVIDER_FILE ?? (entry && join(dirname(entry), "..", "config", "provider", "zcode-builtin.json"));
+  if (!catalog || !regularFile(catalog)) throw new Error("ZCode requires the official zcode-builtin.json provider catalog");
+  const baseUrl = new URL(endpoint);
+  if (baseUrl.pathname === "/") baseUrl.pathname = "/v1";
+  const sessions = resolve(process.env.FACTORY_ROOT ?? defaultRoot, "harness", "zcode", "sessions");
+  mkdirSync(sessions, { recursive: true, mode: 0o700 });
+  const configRoot = mkdtempSync(join(tmpdir(), "mao-zcode-config-"));
+  const cleanup = () => rmSync(configRoot, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  const providerFile = join(configRoot, "provider_config.json");
+  const providerId = "mao";
+  try {
+    writeFileSync(providerFile, JSON.stringify({
+      schemaVersion: 1,
+      config: {
+        defaultModelSelection: { providerId, modelId: model },
+        providerConfigRules: { providerRules: [{
+          providerId, providerName: "MAO", enabled: true,
+          config: {
+            group: "standard-personal", access: { type: "api-key", apiKey: key },
+            api: { type: "openai-chat-completions", baseUrl: baseUrl.toString().replace(/\/$/, "") },
+            personalModelIds: [model],
+          },
+        }] },
+        modelConfigRules: { providerModelRules: [], manualProviderModelRules: [{
+          providerId, modelId: model,
+          config: { enabled: true, properties: {
+            contextWindow: 128000, supportsJsonSchemaOutput: false, supportsNativeWebSearch: false,
+            supportsMidConversationSystem: false, inputFormat: { supportsImage: false, supportsVideo: false, supportsPdf: false },
+          }, optionSpecs: { reasoningLevel: { values: ["disabled"], map: "{}" }, maxOutputTokens: { max: 16384 } } },
+        }] },
+      },
+    }), { encoding: "utf8", mode: 0o600 });
+  } catch (error) {
+    cleanup();
+    throw error;
+  }
+  return { env: {
+    ZCODE_DATA_BASE_DIR: configRoot, ZCODE_STORAGE_DIR: sessions, ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: catalog,
+    ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: providerFile,
+  }, cleanup };
+}

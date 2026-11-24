@@ -278,6 +278,7 @@ describe("official Harness boundary", () => {
     expect(chooseTransport(officialHarness("kimi-code")!, true)).toBe("acp");
     expect(chooseTransport(officialHarness("kimi-code")!, false)).toBe("official-cli");
     expect(chooseTransport(officialHarness("pi")!, true)).toBe("official-cli");
+    expect(chooseTransport(officialHarness("zcode")!, true)).toBe("official-cli");
     expect(officialHarness("deepseek-harness")?.aliases).toContain("dsh-acp");
   });
 
@@ -531,6 +532,29 @@ describe("official Harness boundary", () => {
     } finally {
       rmSync(configDir, { recursive: true, force: true });
     }
+  });
+
+  test("ZCode decodes its completed multi-line JSON result and preserves the official resume cursor", async () => {
+    const definition = officialHarness("zcode")!;
+    expect(harnessCredentialVariable(definition)).toBe("OPENAI_API_KEY");
+    const env = harnessEndpointEnv(definition, "https://gateway.example/v1");
+    expect(env).toEqual({ MAO_ZCODE_BASE_URL: "https://gateway.example/v1" });
+    const result = JSON.stringify({ sessionId: "sess_fixture", response: '{"type":"mao.record","kind":"test"}',
+      projection: { status: "idle" } }, null, 2);
+    const transport = new OfficialCliTransport(definition, (argv, options) => {
+      expect(argv.slice(-8)).toEqual(["--prompt", "contract\n\nwork", "--json", "--no-color", "--mode", "guarded", "--resume", "sess_fixture"]);
+      expect(options.zcodeModel).toBe("fixture");
+      return { stdout: new Blob([result.slice(0, 17), result.slice(17)]).stream(), exited: Promise.resolve(0), kill() {} };
+    });
+    const request = { task: "work", contract: "contract", cwd: "/workspace", model: "fixture", env, resumeId: "sess_fixture" };
+    const session = await transport.start(request);
+    const events = [];
+    for await (const event of session.events()) events.push(event);
+    await session.close();
+    expect(events.map(({ type, sessionId }) => [type, sessionId])).toEqual([
+      ["session.started", "sess_fixture"], ["record", "sess_fixture"], ["session.finished", "sess_fixture"],
+    ]);
+    await expect(transport.start({ ...request, containerImage: `zcode@sha256:${"a".repeat(64)}` })).rejects.toThrow("requires the native official CLI");
   });
 
   test("initializes ACP, creates a session and sends the prompt through stdin", async () => {

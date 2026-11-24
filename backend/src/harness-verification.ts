@@ -5,6 +5,7 @@ import { AcpTransport, defaultAcpSpawn, type AcpSpawn } from "./acp";
 import { OfficialCliTransport, requireDeclaredTransport, harnessAcpAvailable, harnessCredentialVariable, harnessEndpointEnv, harnessFailureReason, piContainerMountRequirement, resolveOfficialHarness, supportsLocalProjectMounts, type HarnessSession, type OfficialSpawn } from "./harness";
 import type { HarnessProfile } from "./models";
 import { foremanCredentialAsync, redactForemanText } from "./foreman-credentials";
+import { zcodeNativeRequirement } from "./zcode-harness";
 
 const verificationReply = "MAO-OK";
 type Outcome = { state: "verified" | "failed"; reason: string };
@@ -38,6 +39,7 @@ export async function verifyHarness(profile: HarnessProfile, options: Verificati
     return failed("Harness Base URL 无效");
   }
   if (definition.id === "pi" && env.MAO_PI_BASE_URL && profile.image && !supportsLocalProjectMounts()) return failed(piContainerMountRequirement);
+  if (definition.id === "zcode" && profile.image) return failed(zcodeNativeRequirement);
   const acpAvailable = harnessAcpAvailable(definition, profile.image, Boolean(options.acpSpawn));
   let useAcp: boolean;
   try {

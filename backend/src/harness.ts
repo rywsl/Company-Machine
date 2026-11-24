@@ -16,6 +16,7 @@ import { projectSourceRoot, type ProjectSourceMount } from "./project-source-mou
 import { materialInputRoot, materialOutputRoot, type MaterialInputMount } from "./material-files";
 import { randomUuid, SystemClock, type Clock } from "./legacy/foundation";
 import { operatorMailboxEnv, operatorMailboxTarget, platformContractEnv, platformContractTarget } from "./platform-contract";
+import { stageZCodeProfile, zcodeCliPrefix, zcodeNativeRequirement } from "./zcode-harness";
 
 export const harnessControlPlaneRoot = resolve(import.meta.dir, "../..");
 
@@ -29,7 +30,7 @@ export interface HarnessDefinition {
   /** Official published aliases used by distributions with a different bin name. */
   aliases?: readonly string[];
   transportPreference: HarnessTransportKind;
-  transcriptFormat: "stream-json" | "codex-jsonl" | "acp-events";
+  transcriptFormat: "json" | "stream-json" | "codex-jsonl" | "acp-events";
   supportsResume: boolean;
 }
 
@@ -104,7 +105,7 @@ export type OfficialProcess = {
 };
 
 type SpawnOptions = Pick<HarnessSessionRequest, "cwd" | "containerImage" | "network" | "egressBaseUrl" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles">
-  & { env: Record<string, string>; stdout: "pipe"; stdin?: "pipe"; piModelsFile?: string };
+  & { env: Record<string, string>; stdout: "pipe"; stdin?: "pipe"; piModelsFile?: string; zcodeModel?: string };
 type HarnessRelay = Awaited<ReturnType<typeof prepareHarnessEgress>>;
 export type OfficialSpawn = (argv: string[], options: SpawnOptions) => OfficialProcess | Promise<OfficialProcess>;
 const MAX_STDERR_BYTES = 16 * 1024;
@@ -116,7 +117,7 @@ const DEFINITIONS: Record<OfficialHarnessName, HarnessDefinition> = {
   "claude-code": { id: "claude-code", displayName: "Claude Code", executable: "claude", transportPreference: "official-cli", transcriptFormat: "stream-json", supportsResume: true },
   codex: { id: "codex", displayName: "Codex", executable: "codex", transportPreference: "official-cli", transcriptFormat: "codex-jsonl", supportsResume: true },
   "deepseek-harness": { id: "deepseek-harness", displayName: "DeepSeek Harness", executable: "deepseek-harness", aliases: ["dsh-acp", "dsh"], transportPreference: "acp", transcriptFormat: "acp-events", supportsResume: true },
-  zcode: { id: "zcode", displayName: "ZCode", executable: "zcode", transportPreference: "acp", transcriptFormat: "acp-events", supportsResume: true },
+  zcode: { id: "zcode", displayName: "ZCode", executable: "zcode", transportPreference: "official-cli", transcriptFormat: "json", supportsResume: true },
   "kimi-code": { id: "kimi-code", displayName: "Kimi Code", executable: "kimi", transportPreference: "acp", transcriptFormat: "acp-events", supportsResume: true },
   pi: { id: "pi", displayName: "Pi", executable: "pi", transportPreference: "official-cli", transcriptFormat: "stream-json", supportsResume: true },
   "qwen-code": { id: "qwen-code", displayName: "Qwen Code", executable: "qwen", transportPreference: "official-cli", transcriptFormat: "stream-json", supportsResume: false },
@@ -133,6 +134,10 @@ export function officialHarness(id: string): HarnessDefinition | undefined {
 /** Resolves an installed official executable while preserving the declared name for containers. */
 export function resolveHarnessExecutable(definition: HarnessDefinition, containerImage?: string): string {
   if (containerImage) return definition.executable;
+  if (definition.id === "zcode") {
+    try { const prefix = zcodeCliPrefix(); if (prefix) return prefix[0]; }
+    catch { return definition.executable; }
+  }
   return [definition.executable, ...(definition.aliases ?? [])].find((candidate) => Boolean(Bun.which(candidate))) ?? definition.executable;
 }
 
@@ -145,7 +150,7 @@ export function harnessAcpAvailable(definition: HarnessDefinition, image?: strin
 export function harnessCredentialVariable(definition: HarnessDefinition): string | undefined {
   if (definition.id === "deepseek-harness") return "DEEPSEEK_API_KEY";
   if (definition.id === "kimi-code") return "KIMI_API_KEY";
-  if (definition.id === "qwen-code" || definition.id === "pi") return "OPENAI_API_KEY";
+  if (definition.id === "qwen-code" || definition.id === "pi" || definition.id === "zcode") return "OPENAI_API_KEY";
   if (definition.id === "codex") return "CODEX_API_KEY";
   if (definition.id === "claude-code") return "ANTHROPIC_API_KEY";
 }
@@ -194,6 +199,7 @@ export function harnessEndpointEnv(definition: HarnessDefinition, baseUrl: strin
   }
   if (definition.id === "deepseek-harness") return { DEEPSEEK_BASE_URL: baseUrl };
   if (definition.id === "pi") return { MAO_PI_BASE_URL: baseUrl };
+  if (definition.id === "zcode") return { MAO_ZCODE_BASE_URL: baseUrl };
   return {};
 }
 
@@ -222,6 +228,8 @@ export function officialCliInvocation(definition: HarnessDefinition, request: Ha
   if (definition.id === "pi") return [executable, "--print", "--mode", "json",
     ...(request.env?.MAO_PI_BASE_URL ? ["--provider", "openai", ...(request.containerImage ? ["--no-session"] : [])] : []), "--model", request.model,
     ...(request.resumeId ? ["--session", request.resumeId] : []), prompt];
+  if (definition.id === "zcode") return [...(zcodeCliPrefix() ?? [executable]), "--prompt", prompt, "--json", "--no-color",
+    "--mode", request.trustedForeman ? "yolo" : "guarded", ...(request.resumeId ? ["--resume", request.resumeId] : [])];
   if (definition.id === "qwen-code") return [executable, "-p", prompt, "--model", request.model, "--output-format", "stream-json"];
   return [executable, "-p", prompt, "--model", request.model, "--output-format", "stream-json"];
 }
@@ -341,6 +349,16 @@ function decodePiLine(line: string): HarnessEvent | null {
   return text ? { type: "text.delta", text } : null;
 }
 
+function zcodeResult(body: string): { sessionId: string; response: string } | undefined {
+  let value: unknown;
+  try { value = JSON.parse(body); } catch { return; }
+  if (!value || typeof value !== "object") return;
+  const { sessionId, response, projection } = value as { sessionId?: unknown; response?: unknown; projection?: { status?: unknown } };
+  if (typeof sessionId === "string" && /^sess_[A-Za-z0-9-]+$/.test(sessionId) && typeof response === "string" && projection?.status === "idle") {
+    return { sessionId, response };
+  }
+}
+
 class OfficialCliSession implements HarnessSession {
   readonly id: string;
   private closed = false;
@@ -360,6 +378,7 @@ class OfficialCliSession implements HarnessSession {
     let failed = false;
     const deepSeekHeadless = this.runtime === "deepseek-harness";
     const pi = this.runtime === "pi";
+    const zcode = this.runtime === "zcode";
     const ephemeralPi = this.ephemeralPi;
     let officialSessionId: string | undefined;
     const decode = function* (line: string): Iterable<HarnessEvent> {
@@ -410,7 +429,7 @@ class OfficialCliSession implements HarnessSession {
         yield { ...event, type: "session.finished", text: partial ? undefined : event.text };
         return;
       }
-      if (event.type !== "text.delta" || event.text || !pi && event.sessionId) yield event;
+      if (event.type !== "text.delta" || event.text || !pi && !zcode && event.sessionId) yield event;
     };
     try {
       while (!this.closed) {
@@ -418,6 +437,10 @@ class OfficialCliSession implements HarnessSession {
         if (this.closed) return;
         if (chunk.done) break;
         pending += decoder.decode(chunk.value, { stream: true });
+        if (zcode) {
+          if (pending.length > 1024 * 1024) throw new Error("Official ZCode emitted an oversized JSON result");
+          continue;
+        }
         const lines = pending.split(/\r?\n/);
         pending = lines.pop() ?? "";
         for (const line of lines) {
@@ -427,9 +450,20 @@ class OfficialCliSession implements HarnessSession {
         if (pending.length > 1024 * 1024) throw new Error("Official Harness emitted an oversized JSONL record");
       }
       pending += decoder.decode();
-      if (pending) yield* decode(pending);
+      if (pending && !zcode) yield* decode(pending);
       const exitCode = this.process.exited ? await this.process.exited : 0;
       const stderr = await diagnostic;
+      if (!this.closed && zcode && exitCode === 0) {
+        const result = zcodeResult(pending);
+        if (!result) {
+          yield { type: "session.failed", metadata: { reason: "Official ZCode did not emit a completed JSON result" } };
+          return;
+        }
+        yield { type: "session.started", sessionId: result.sessionId };
+        if (result.response) yield* decode(JSON.stringify({ type: "assistant", text: result.response, sessionId: result.sessionId }));
+        yield { type: "session.finished", sessionId: result.sessionId };
+        return;
+      }
       if (!this.closed && !failed && exitCode !== 0) yield {
         type: "session.failed",
         metadata: { exitCode, ...(stderr ? { stderr } : {}) },
@@ -456,6 +490,7 @@ export class OfficialCliTransport implements HarnessTransport {
 
   async start(request: HarnessSessionRequest): Promise<HarnessSession> {
     assertOfficialCliExecutionParameters(this.definition, request);
+    if (this.definition.id === "zcode" && request.containerImage) throw new Error(zcodeNativeRequirement);
     const ephemeralPi = this.definition.id === "pi" && Boolean(request.env?.MAO_PI_BASE_URL && request.containerImage);
     if (ephemeralPi) {
       if (!supportsLocalProjectMounts()) throw new Error(piContainerMountRequirement);
@@ -463,6 +498,7 @@ export class OfficialCliTransport implements HarnessTransport {
     }
     const process = await this.spawn(officialCliInvocation(this.definition, request), {
       cwd: request.cwd, env: request.env ?? {}, stdout: "pipe", stdin: "pipe", containerImage: request.containerImage,
+      ...(this.definition.id === "zcode" ? { zcodeModel: request.model } : {}),
       network: request.network, egressBaseUrl: request.egressBaseUrl, foremanMailbox: request.foremanMailbox, projectSources: request.projectSources,
       materialFiles: request.materialFiles, platformContractRoot: request.platformContractRoot, operatorMailbox: request.operatorMailbox,
       trustedForeman: request.trustedForeman, foremanWorkspace: request.foremanWorkspace,
@@ -637,7 +673,9 @@ export async function spawnOfficialProcess(
     : options;
   const needsRelay = image !== undefined && effectiveOptions.network === "egress";
   validateImage(image);
-  const temporaryConfig = preparePiConfig(argv, effectiveOptions) ?? prepareNativeKimiConfig(argv, effectiveOptions);
+  const temporaryConfig: TemporaryHarnessConfig | undefined = options.zcodeModel !== undefined
+    ? stageZCodeProfile(options.zcodeModel, options.env, join(harnessControlPlaneRoot, ".factory"))
+    : preparePiConfig(argv, effectiveOptions) ?? prepareNativeKimiConfig(argv, effectiveOptions);
   const configuredOptions = temporaryConfig ? {
     ...effectiveOptions, env: { ...effectiveOptions.env, ...temporaryConfig.env }, piModelsFile: temporaryConfig.piModelsFile,
   } : effectiveOptions;
