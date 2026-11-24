@@ -153,6 +153,23 @@ test("host CLI registers a contract and authorizes the real active Registry snap
     expect(authorized.asset_id).toBe(registered.id);
     expect(authorized.by).toBe("human:administrator");
     expect(authorized.standards.files["fixtures/note/empty.txt"]).toMatch(/^sha256:[a-f0-9]{64}$/);
+    const objective = { key: "observe-text-quality", kind: "objective", summary: "Text quality objective", scope: { subject: "factory" },
+      requires: [registered.id], data: { intent: "Maintain assessed output quality", observation_scope: "Factory text runs", contract: registered.id } };
+    writeFileSync(file, JSON.stringify(objective));
+    const version = JSON.parse(factory("asset", "put", file, "--by", "human:author"));
+    expect(version.document.data).toEqual(objective.data);
+    expect(JSON.parse(factory("asset", "put", file, "--by", "human:other"))).toEqual(version);
+    const persisted = database(env.MAO_SQLITE_DSN);
+    try {
+      expect(await persisted.query("SELECT kind,ref_id FROM asset_edges WHERE asset_id=?").all(version.id))
+        .toEqual([{ kind: "requires", ref_id: registered.id }]);
+      const authority = await ObjectiveContractAuthority.open(persisted);
+      const pending = await authority.register({ ...contract(), summary: "New unauthorised standard" }, "human:author");
+      await expect(authority.registerObjective({ ...objective, requires: [pending.id], data: { ...objective.data, contract: pending.id } }, "human:author"))
+        .rejects.toMatchObject({ code: "ASSET_NOT_AUTHORIZED" });
+      await expect(authority.registerObjective({ ...objective, requires: [] }, "human:author"))
+        .rejects.toMatchObject({ code: "OBJECTIVE_INVALID" });
+    } finally { await persisted.close(); }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

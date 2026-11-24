@@ -19,6 +19,12 @@ type ContractDocument = {
   data: { registry: string[]; files: string[]; cases: JobCase[]; revision?: string };
 };
 type ContractAsset = { id: string; document: ContractDocument; by: string; created_at: string; released: false };
+export type ObjectiveDocument = {
+  key: string; kind: "objective"; summary: string; scope: { subject: "factory"; conditions?: string };
+  beans: []; requires: [string]; evidence: [];
+  data: { intent: string; observation_scope: string; contract: string };
+};
+type ObjectiveAsset = Omit<ContractAsset, "document"> & { document: ObjectiveDocument };
 type ContractStandards = { registry: Record<string, string>; files: Record<string, string> };
 type Authorization = { asset_id: string; standards: ContractStandards; standards_digest: string; by: string; at: string };
 type AssetRow = { id: string; document: string; by_actor: string; created_at: string };
@@ -32,15 +38,15 @@ function invalid(field: string, reason: string): never {
   throw new FactoryError("ASSET_CONTRACT_INVALID", "契约内容或标准无效", { field, reason });
 }
 
-function record(value: unknown, fields: string[], field: string): Data {
-  if (!value || typeof value !== "object" || Array.isArray(value)) invalid(field, "object-required");
+function record(value: unknown, fields: string[], field: string, reject = invalid): Data {
+  if (!value || typeof value !== "object" || Array.isArray(value)) reject(field, "object-required");
   const data = value as Data;
-  if (Object.keys(data).some((key) => !fields.includes(key))) invalid(field, "unknown-field");
+  if (Object.keys(data).some((key) => !fields.includes(key))) reject(field, "unknown-field");
   return data;
 }
 
-function text(value: unknown, field: string): string {
-  if (typeof value !== "string" || !value.trim()) invalid(field, "text-required");
+function text(value: unknown, field: string, reject = invalid): string {
+  if (typeof value !== "string" || !value.trim()) return reject(field, "text-required");
   return value;
 }
 
@@ -95,6 +101,34 @@ function normalizeContract(input: unknown): ContractDocument {
 }
 
 function hash(value: unknown): string { return digestBytes(canonicalBytes(value)); }
+
+function normalizeObjective(input: unknown): ObjectiveDocument {
+  const reject = (field: string, reason: string): never => {
+    throw new FactoryError("OBJECTIVE_INVALID", "目标资产无效", { field, reason });
+  };
+  const doc = record(input, ["key", "kind", "summary", "scope", "beans", "requires", "evidence", "data"], "document", reject);
+  if (doc.kind !== "objective") return reject("kind", "objective-required");
+  const key = text(doc.key, "key", reject);
+  if (!namePattern.test(key)) return reject("key", "invalid-key");
+  const scope = record(doc.scope, ["subject", "conditions"], "scope", reject);
+  if (scope.subject !== "factory") return reject("scope.subject", "factory-scope-required");
+  const data = record(doc.data, ["intent", "observation_scope", "contract"], "data", reject);
+  const contract = text(data.contract, "data.contract", reject);
+  if (!/^asset:sha256:[a-f0-9]{64}$/.test(contract)) return reject("data.contract", "contract-identity-required");
+  if (!Array.isArray(doc.requires) || !doc.requires.length || doc.requires.some((asset) => asset !== contract)) {
+    return reject("requires", "objective-contract-reference-required");
+  }
+  for (const field of ["beans", "evidence"]) {
+    const references = doc[field] ?? [];
+    if (!Array.isArray(references) || references.length) return reject(field, "unavailable-reference-kind");
+  }
+  return {
+    key, kind: "objective", summary: text(doc.summary, "summary", reject),
+    scope: { subject: "factory", ...(scope.conditions === undefined ? {} : { conditions: text(scope.conditions, "scope.conditions", reject) }) },
+    beans: [], requires: [contract], evidence: [],
+    data: { intent: text(data.intent, "data.intent", reject), observation_scope: text(data.observation_scope, "data.observation_scope", reject), contract },
+  };
+}
 
 async function resolveStandards(document: ContractDocument, snapshot: Snapshot): Promise<ContractStandards> {
   const registry: Record<string, string> = Object.create(null);
@@ -168,6 +202,10 @@ export class ObjectiveContractAuthority {
       asset_id VARCHAR(128) PRIMARY KEY REFERENCES asset_records(id), kind VARCHAR(32) NOT NULL,
       standards TEXT NOT NULL, by_actor VARCHAR(255) NOT NULL, at VARCHAR(64) NOT NULL
     )`);
+    await db.exec(`CREATE TABLE IF NOT EXISTS asset_edges (
+      asset_id VARCHAR(128) NOT NULL REFERENCES asset_records(id), kind VARCHAR(32) NOT NULL, ref_id VARCHAR(128) NOT NULL,
+      PRIMARY KEY(asset_id,kind,ref_id)
+    )`);
     return new ObjectiveContractAuthority(db, clock);
   }
 
@@ -189,6 +227,27 @@ export class ObjectiveContractAuthority {
       await db.query(insertIgnore(db.dialect ?? "sqlite", "asset_records", fields, ["id"]))
         .run(id, new TextDecoder().decode(bytes), actor(by), utcIso(this.clock.now()));
       return this.get(id, db);
+    });
+  }
+
+  async registerObjective(input: unknown, by: string): Promise<ObjectiveAsset> {
+    const document = normalizeObjective(input);
+    const serialized = canonicalJson(document);
+    if (Buffer.byteLength(serialized) > 256 * 1024) throw new FactoryError("OBJECTIVE_INVALID", "目标资产超出大小限制", { field: "document" });
+    const id = "asset:" + hash(document);
+    return this.db.transaction(async (db) => {
+      const contract = document.data.contract;
+      await this.get(contract, db);
+      if (!(await db.query("SELECT 1 AS authorized FROM asset_authorizations WHERE asset_id=? AND kind='contract'").get(contract))) {
+        throw new FactoryError("ASSET_NOT_AUTHORIZED", "目标引用的契约尚未获得宿主授权", { id: contract });
+      }
+      await db.query(insertIgnore(db.dialect ?? "sqlite", "asset_records", ["id", "document", "by_actor", "created_at"], ["id"]))
+        .run(id, serialized, actor(by), utcIso(this.clock.now()));
+      await db.query(insertIgnore(db.dialect ?? "sqlite", "asset_edges", ["asset_id", "kind", "ref_id"], ["asset_id", "kind", "ref_id"]))
+        .run(id, "requires", contract);
+      const row = await db.query<AssetRow>("SELECT id,document,by_actor,created_at FROM asset_records WHERE id=? AND released_at IS NULL").get(id);
+      if (!row || row.document !== serialized) throw new FactoryError("ASSET_REFERENCE_INVALID", "目标资产内容摘要不匹配", { id });
+      return { id, document, by: row.by_actor, created_at: row.created_at, released: false };
     });
   }
 

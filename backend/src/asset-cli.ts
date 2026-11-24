@@ -55,7 +55,12 @@ export async function runAssetCli(root: string, scope: "asset" | "knowledge", ta
   try {
     await rejectKnownAssetSecrets(db, storage.secret, JSON.stringify({ document, by, environment }));
     const authority = await ObjectiveContractAuthority.open(db);
-    if (scope === "asset") return await authority.register(document, by);
+    if (scope === "asset") {
+      if (document && typeof document === "object" && "kind" in document && document.kind === "objective") {
+        return await authority.registerObjective(document, by);
+      }
+      return await authority.register(document, by);
+    }
     const registry = readGovernedRegistry(root);
     if (!registry || !(await asyncTableColumns(db, "epoch_pointers")).size) {
       throw new FactoryError("EPOCH_UNSET", "没有已激活的 Registry epoch");
