@@ -278,6 +278,17 @@ test("MySQL SQL normalization translates double-quoted legacy identifiers", () =
     .toBe("SELECT `commit` FROM epochs WHERE `commit`=?");
 });
 
+test("MySQL preserves the fixed key in accepted Objective restore state", () => {
+  const restoreState = "CREATE TABLE objective_restore_state (singleton INTEGER PRIMARY KEY CHECK(singleton=1), restore_generation INTEGER NOT NULL, accepted_at TEXT, accepted_by TEXT)";
+  expect(normalizeSql(restoreState, "mysql")).toBe(
+    "CREATE TABLE objective_restore_state (singleton BIGINT PRIMARY KEY CHECK(singleton=1), restore_generation INTEGER NOT NULL, accepted_at TEXT, accepted_by TEXT)",
+  );
+  expect(normalizeSql("CREATE TABLE legacy_singleton (id INTEGER PRIMARY KEY CHECK (id = 1))", "mysql"))
+    .toBe("CREATE TABLE legacy_singleton (id BIGINT PRIMARY KEY CHECK (id = 1))");
+  expect(normalizeSql("CREATE TABLE ordinary_rows (id INTEGER PRIMARY KEY)", "mysql"))
+    .toBe("CREATE TABLE ordinary_rows (id BIGINT AUTO_INCREMENT PRIMARY KEY)");
+});
+
 test("MySQL SQL normalization preserves JSON double quotes inside string literals", () => {
   const sql = "INSERT INTO artifacts(metadata) VALUES ('{\"kind\":\"compatibility\",\"payload\":\"`safe`\"}')";
   expect(normalizeSql(sql, "mysql")).toBe(sql);
@@ -499,6 +510,64 @@ test("dry-run migration never writes the active provider pointer", async () => {
     expect(readActiveStoragePointer(sourceRoot)).toBeUndefined();
   } finally {
     target.state.close();
+    rmSync(sourceRoot, { recursive: true, force: true });
+    rmSync(targetRoot, { recursive: true, force: true });
+  }
+});
+
+test("remote migration rejects actionable Objective state before mutating the target", async () => {
+  const sourceRoot = mkdtempSync(join(tmpdir(), "mao-storage-objective-source-"));
+  const targetRoot = mkdtempSync(join(tmpdir(), "mao-storage-objective-target-"));
+  const source = new ManagedDatabase(join(sourceRoot, "factory.db"), { create: true });
+  const local = createStorageProviders({ root: targetRoot, env: {} as NodeJS.ProcessEnv });
+  let mutations = 0;
+  const tripwire = () => {
+    mutations++;
+    throw new Error("migration reached the remote target");
+  };
+  const state = Object.assign(Object.create(local.state) as StateProvider, { migrate: tripwire, transaction: tripwire, execute: tripwire });
+  const blob = Object.assign(Object.create(local.blob) as StorageProviders["blob"], { putFile: tripwire });
+  const secret = Object.assign(Object.create(local.secret) as StorageProviders["secret"], { put: tripwire });
+  const target: StorageProviders = { ...local, config: { ...local.config, mode: "production", state: "postgres" }, state, blob, secret };
+  try {
+    source.exec(`
+      CREATE TABLE objectives(id TEXT PRIMARY KEY,state TEXT,grant_json TEXT);
+      CREATE TABLE objective_cycles(id TEXT PRIMARY KEY,state TEXT);
+      CREATE TABLE runs(id TEXT PRIMARY KEY,state TEXT,trigger TEXT);
+      CREATE TABLE execution_origins(kind TEXT,execution_id TEXT);
+      CREATE TABLE job_events(job_id TEXT,kind TEXT,data TEXT,seq INTEGER);
+      CREATE TABLE objective_restore_state(singleton INTEGER PRIMARY KEY,restore_generation INTEGER,accepted_at TEXT);
+      INSERT INTO objectives VALUES ('objective','active','{"expires_at":"2099-01-01T00:00:00.000Z"}');
+      INSERT INTO objective_cycles VALUES ('cycle','executing');
+      INSERT INTO runs VALUES ('run','PENDING','{}');
+      INSERT INTO execution_origins VALUES ('run','run'),('job','job');
+      INSERT INTO job_events VALUES ('job','service.submit.started','{"attempt":1}',1);
+      INSERT INTO objective_restore_state VALUES (1,4,NULL);
+    `);
+    const migrate = () => migrateStorage({ root: sourceRoot, target });
+    for (const [reason, resolveState] of [
+      ["restore_needs_acceptance", "UPDATE objective_restore_state SET accepted_at='2026-11-25T00:00:00.000Z'"],
+      ["active_objective_grant", "UPDATE objectives SET state='paused'"],
+      ["unfinished_objective_cycle", "UPDATE objective_cycles SET state='completed'"],
+      ["unfinished_objective_run", "UPDATE runs SET state='SUCCEEDED'"],
+      ["unresolved_objective_operation", `INSERT INTO job_events VALUES ('job','service.submit','{"attempt":1,"task_id":"task"}',2),('job','service.fetch','{}',3)`],
+    ]) {
+      await expect(migrate()).rejects.toMatchObject({ code: "MIGRATE_UNSUPPORTED", detail: { reason } });
+      expect(mutations).toBe(0);
+      expect(readActiveStoragePointer(sourceRoot)).toBeUndefined();
+      source.exec(resolveState);
+    }
+    source.exec("UPDATE objectives SET state='active'");
+    const report = await migrateStorage({ root: sourceRoot, target, dryRun: true });
+    expect(report).toMatchObject({ dryRun: true, switched: false });
+    expect(report.tables.find(({ name }) => name === "objectives")).toMatchObject({ name: "objectives", rows: 1 });
+    expect(mutations).toBe(0);
+    source.exec("UPDATE objectives SET state='paused'");
+    await expect(migrate()).rejects.toThrow("migration reached the remote target");
+    expect(mutations).toBe(1);
+  } finally {
+    source.close();
+    local.state.close();
     rmSync(sourceRoot, { recursive: true, force: true });
     rmSync(targetRoot, { recursive: true, force: true });
   }

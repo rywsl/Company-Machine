@@ -529,10 +529,12 @@ export function normalizeSql(sql: string, dialect: "postgres" | "mysql"): string
   // Give those keys an explicit provider-native generator before the SQL reaches
   // a remote database. Without this, PostgreSQL rejects an omitted INTEGER PK
   // and MySQL inserts NULL into a non-auto-increment key.
-  // A singleton guard such as `CHECK (id = 1)` cannot reference a MySQL
+  // A singleton guard such as `CHECK (singleton = 1)` cannot reference a MySQL
   // AUTO_INCREMENT column. Keep that key explicit because callers insert the
   // singleton value themselves.
-  if (dialect === "mysql") value = value.replace(/\bINTEGER\s+PRIMARY\s+KEY(?=\s+CHECK\s*\(\s*id\s*=\s*1\s*\))/gi, "BIGINT PRIMARY KEY");
+  if (dialect === "mysql") {
+    value = value.replace(/\b(id|singleton)(\s+)INTEGER\s+PRIMARY\s+KEY(?=\s+CHECK\s*\(\s*\1\s*=\s*1\s*\))/gi, "$1$2BIGINT PRIMARY KEY");
+  }
   value = value.replace(/\bINTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT\b/gi, dialect === "postgres" ? "BIGSERIAL PRIMARY KEY" : "BIGINT AUTO_INCREMENT PRIMARY KEY");
   value = value.replace(/\bINTEGER\s+PRIMARY\s+KEY\b/gi, dialect === "postgres" ? "BIGSERIAL PRIMARY KEY" : "BIGINT AUTO_INCREMENT PRIMARY KEY");
   if (dialect === "mysql") {

@@ -5,6 +5,38 @@ import { join } from "node:path";
 import { AsyncBusinessStore } from "../src/async-db";
 import { AsyncProviderStateDatabase } from "../src/state-database";
 import { BunSqliteStateProvider } from "../src/storage-bun-sql";
+import { decryptDeepSeekCheckpoint, encryptDeepSeekCheckpoint } from "../src/deepseek-checkpoint-transfer";
+import { LocalKmsProvider } from "../src/providers";
+import { VaultStore } from "../src/vault";
+
+test("rejects the final interrupted turn appended by dsh-acp restore", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-vendor-turn-end-"));
+  const kms = new LocalKmsProvider(new VaultStore(join(root, "vault.json"), join(root, "vault.key")));
+  const scope = { unitRunId: "checkpoint", sessionId: "00000000-0000-0000-0000-000000000001", bindingDigest: "a".repeat(64), generation: 1 };
+  const codec = Bun as typeof Bun & { zstdCompressSync(input: Uint8Array): Uint8Array };
+  const bytes = (records: unknown[]) => codec.zstdCompressSync(new TextEncoder().encode(records.map((record) => JSON.stringify(record)).join("\n") + "\n"));
+  const fixture = [
+    { type: "session", id: scope.sessionId, cwd: "/tmp", version: 4 },
+    { type: "turn/start", data: { turn: 1 } },
+    { type: "turn/end", data: { turn: 1, reason: { kind: "completed" } } },
+    { type: "turn/start", data: { turn: 2 } },
+    // The following records match the shape appended by dsh-acp 0.4.41 session resume/load.
+    { type: "step/end", data: { turn: 2, step: 1 } },
+    { type: "turn/end", data: { turn: 2, reason: { kind: "interrupted" } } },
+    { type: "session/end-seed", data: {} },
+  ];
+  try {
+    await expect(encryptDeepSeekCheckpoint(bytes(fixture), scope, kms, "checkpoint")).rejects.toThrow("operator-session-checkpoint-interrupted");
+    const history = bytes([...fixture,
+      { type: "turn/start", data: { turn: 3 } },
+      { type: "turn/end", data: { turn: 3, reason: { kind: "completed" } } },
+    ]);
+    const envelope = await encryptDeepSeekCheckpoint(history, scope, kms, "checkpoint");
+    expect(await decryptDeepSeekCheckpoint(envelope, scope, kms, "checkpoint")).toEqual(history);
+  } finally {
+    rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
 
 test("fences DeepSeek checkpoint publication and adoption to the matching UnitRun claims", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-handoff-claim-"));
