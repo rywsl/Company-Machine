@@ -10,6 +10,7 @@ import type { AsyncStateDatabase } from "./state-database";
 import { businessKernelBinding } from "./business-kernel-bridge";
 import type { Artifact, BusinessSystem, UnitRun } from "./models";
 import type { BlobProvider } from "./providers";
+import { ProviderError } from "./provider-errors";
 import { asyncTableColumns } from "./state-database";
 import { AsyncApprovalRepository } from "./legacy/async-approvals";
 import { AsyncJobCache } from "./legacy/async-cache";
@@ -469,7 +470,10 @@ export class AsyncBusinessKernel {
 
   private driveInBackground(runId: string): void {
     void this.drive(runId).catch((error) => {
-      if (!this.closed) console.error("Async Registry dispatch failed", error instanceof FactoryError ? error.code : "RUN_STATE_INVALID");
+      if (!this.closed) {
+        const code = error instanceof FactoryError || error instanceof ProviderError ? error.code : "REGISTRY_DISPATCH_FAILED";
+        console.error("Async Registry dispatch failed", code);
+      }
     });
   }
 
@@ -513,7 +517,7 @@ export class AsyncBusinessKernel {
       try { await line.tick(runId); }
       catch (error) {
         if (!(error instanceof FactoryError) || (await this.runs.get(runId)).state !== "RUNNING") throw error;
-        await this.runs.transition(runId, "FAILING", error.code, undefined, { code: error.code, detail: error.detail });
+        await this.runs.transitionFrom(runId, "RUNNING", "FAILING", error.code, undefined, { code: error.code, detail: error.detail });
       }
       const run = await this.runs.get(runId);
       if (runTerminalStates.has(run.state)) return run;

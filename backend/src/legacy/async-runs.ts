@@ -308,7 +308,7 @@ export class AsyncRunRepository {
 
   async settleNode(runId: string, nodeId: string, job: { id: string; state: string; costUsd: number; outputs: PortIds; error?: JsonObject }): Promise<RunNode> {
     return this.db.transaction(async (db) => {
-      const run = await this.getWith(db, runId);
+      const run = await this.getForUpdate(db, runId);
       const node = await this.nodeWith(db, runId, nodeId);
       const target = job.state === "SEALED" ? "DONE" : job.state === "DEAD" ? "FAILED" : undefined;
       if (!target || node.state !== "SUBMITTED" || node.jobId !== job.id) {
@@ -460,8 +460,17 @@ export class AsyncRunRepository {
   }
 
   async transition(id: string, state: RunState, reason?: string, outputs?: PortIds, error?: JsonObject): Promise<Run> {
+    return this.transitionLocked(id, state, reason, outputs, error);
+  }
+
+  async transitionFrom(id: string, previous: RunState, state: RunState, reason?: string, outputs?: PortIds, error?: JsonObject): Promise<Run> {
+    return this.transitionLocked(id, state, reason, outputs, error, previous);
+  }
+
+  private async transitionLocked(id: string, state: RunState, reason?: string, outputs?: PortIds, error?: JsonObject, previous?: RunState): Promise<Run> {
     return this.db.transaction(async (db) => {
       const run = await this.getForUpdate(db, id);
+      if (previous !== undefined && run.state !== previous) return run;
       if (run.state === "FAILED" || !transitions[run.state].includes(state)) throw new FactoryError("RUN_STATE_INVALID", "run 状态迁移不合法", { runId: id, from: run.state, to: state });
       const now = this.now();
       await db.query("UPDATE runs SET state=?,outputs=COALESCE(?,outputs),error=COALESCE(?,error),updated_at=? WHERE id=?")
