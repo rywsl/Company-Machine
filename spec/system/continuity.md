@@ -79,6 +79,8 @@ class ForemanQuery:
 
 get 返回 `{id,line,epoch,state,trigger,nodes,outputs,error,budget,receipts,as_of_seq}`；nodes 按 run_nodes.ord，每项 `{node_id,job_id,state,outputs,error,cache_hit}`；receipts 是相关既有回执 id 列表。不存在沿用 RUN_NOT_FOUND；秘密沿用 shared 查询打码。
 
+Bun 的 `GET /api/v1/runs/{id}/evidence` 以 BusinessRun 为权限入口。响应的 `registry_runs` 按已授权的 UnitRun 返回上述证据，`as_of_seq` 取相关 Registry Run 的最后事件序号。回执字段仅含 ID，错误仅含诊断码。运行结果通知中的只读 `business.run.show` 使用同一入口，固定来信的运行与项目范围。
+
 start 返回原有 `{id,state}`；同一 agent/request_key、相同规范化参数返回同一 run，不同参数抛 RUN_REQUEST_CONFLICT。身份由 Session 提供。cycle_id/task_id 必须同时存在或同时不传。带周期时按 §5.6 校验授权并原子建立 run、关联和预算保留；不带时沿用 Agent.lines 旧权限。旧调用不传 request_key 时仍可运行，但响应附注日志标为 legacy_non_idempotent；控制面不谎称可对未知旧请求去重。M17 自治路径必须显式传 key。
 
 新增 shared MCP `run_get(run_id)`；扩展 worker `run_start(line,inputs,request_key?,cycle_id?,task_id?)`，不加入 foreman。扩展 metrics_query 的 since/until 可选参数。

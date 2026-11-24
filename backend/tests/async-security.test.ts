@@ -1,8 +1,10 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createAsyncApp } from "../src/async-server";
+import { openForemanMailbox } from "../src/foreman-mailbox";
+import { RunPlan } from "../src/legacy/runplan";
 
 test("async control plane requires bearer auth and CSRF on protected writes", async () => {
   const previous = {
@@ -40,6 +42,105 @@ test("async control plane requires bearer auth and CSRF on protected writes", as
     if (previous.token === undefined) delete process.env.MAO_AUTH_TOKEN; else process.env.MAO_AUTH_TOKEN = previous.token;
     if (previous.csrf === undefined) delete process.env.MAO_CSRF_TOKEN; else process.env.MAO_CSRF_TOKEN = previous.csrf;
     if (previous.scopes === undefined) delete process.env.MAO_AUTH_SCOPES_JSON; else process.env.MAO_AUTH_SCOPES_JSON = previous.scopes;
+  }
+});
+
+test("run evidence uses persisted Registry links and keeps sibling projects out of HTTP and feedback mail", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-run-evidence-"));
+  const previousScopes = process.env.MAO_AUTH_SCOPES_JSON;
+  process.env.MAO_AUTH_SCOPES_JSON = JSON.stringify({
+    "project-reader": { role: "operator", projects: ["visible-project"] },
+    "system-reader": { role: "viewer", business_systems: ["linked-system"] },
+  });
+  const app = createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" } });
+  try {
+    const store = await app.store;
+    const { runs, jobs, receipts } = await app.legacy;
+    const system = await store.createBusinessSystem({ id: "linked-system", name: "Registry linked" });
+    for (const projectId of ["visible-project", "hidden-project"]) {
+      await store.createProject({ id: projectId, businessSystemId: system.id, name: projectId });
+      await store.createBusinessUnit({ id: projectId + "-unit", projectId, businessSystemId: system.id, name: projectId, kind: "machine", status: "ready", metadata: {} });
+    }
+    const run = await store.createBusinessRun({ businessSystemId: system.id, dispatch: false, metadata: { secret: "root-secret" } });
+    const units = await store.listUnitRuns(run.id);
+    const station = "Station:sink@1";
+    const output = "sha256:" + "f".repeat(64);
+    const plan = new RunPlan({
+      line: "Line:publish@1", epoch: "fixture-epoch", inputs: {}, inputRequires: {}, budgetCapUsd: 2, budgetItems: [], outputs: {}, keep: [],
+      nodes: ["z-first", "a-second"].map((id) => ({ id, kind: "station", step: id, station, role: "sink",
+        params: {}, templated: [], inputs: [], deps: [], budgetUsd: 0, implicit: false, resolution: null })),
+    });
+    const link = async (unitId: string, tail: string) => {
+      const unit = units.find((item) => item.unitId === unitId)!;
+      const internal = await runs.create(plan, { inputs: {}, trigger: { on: "business", token: "trigger-secret" } });
+      await runs.transition(internal.id, "RUNNING");
+      const job = await jobs.create({ station, epoch: plan.epoch, inputs: {}, params: {} });
+      await runs.submitNode(internal.id, "z-first", { jobId: job.id, reservedUsd: 0.25 });
+      await runs.settleNode(internal.id, "z-first", { id: job.id, state: "SEALED", costUsd: 0.125, outputs: { result: [output] } });
+      await runs.completeNode(internal.id, "a-second", { result: [output] });
+      await runs.transition(internal.id, "FAILING", "provider failed", undefined, { code: "SINK_FAILED", secret: "failure-secret" });
+      await runs.transition(internal.id, "FAILED");
+      const { receipt } = await receipts.claim({ station, key: "receipt-key-" + tail, jobId: job.id, runId: internal.id, inputs: {}, verifyMethod: "fixture" });
+      await receipts.publish(receipt.id, { target: "provider-secret", locator: { token: "locator-secret" } });
+      await store.db.query("INSERT INTO async_business_registry_runs(unit_run_id,business_run_id,legacy_run_id) VALUES (?,?,?)")
+        .run(unit.id, run.id, internal.id);
+      return { internal, unit, job, receipt, sequence: (await runs.events(internal.id)).at(-1)!.seq };
+    };
+    const visible = await link("visible-project-unit", "visible");
+    const hidden = await link("hidden-project-unit", "hidden");
+    const { receipt: duplicate } = await receipts.claim({ station, key: "reused-key", jobId: "previous-job", inputs: {}, verifyMethod: "fixture" });
+    await jobs.appendEvent(visible.job.id, "sink.duplicate", { receipt: duplicate.id });
+    const fetch = (path: string, token: string) => app.fetch(new Request("http://remote.example" + path, { headers: { authorization: "Bearer " + token } }));
+    const path = "/api/v1/runs/" + run.id + "/evidence";
+    const response = await fetch(path, "project-reader");
+    expect(response.status).toBe(200);
+    const raw = await response.text();
+    expect(raw.includes(hidden.internal.id)).toBe(false);
+    expect(raw.includes("-secret")).toBe(false);
+    expect(raw.includes("receipt-key")).toBe(false);
+    const value = JSON.parse(raw);
+    expect(value.units.map((item: { id: string }) => item.id)).toEqual([visible.unit.id]);
+    expect(value.registry_runs).toEqual([{
+      unit_run_id: visible.unit.id, id: visible.internal.id, line: plan.line, epoch: plan.epoch, state: "FAILED",
+      trigger: { on: "business", business_run_id: run.id, unit_run_id: visible.unit.id }, outputs: {}, error: { code: "SINK_FAILED" },
+      nodes: [
+        { node_id: "z-first", job_id: visible.job.id, state: "DONE", outputs: { result: [output] }, error: null, cache_hit: false },
+        { node_id: "a-second", job_id: null, state: "DONE", outputs: { result: [output] }, error: null, cache_hit: false },
+      ],
+      budget: { cap_usd: 2, spent_usd: 0.125, reserved_usd: 0, remaining_usd: 1.875 },
+      receipts: [visible.receipt.id, duplicate.id].sort(), as_of_seq: visible.sequence,
+    }]);
+    expect((await fetch(path + "?project_id=hidden-project", "project-reader")).status).toBe(403);
+    expect((await fetch("/api/v1/runs/" + visible.internal.id + "/evidence", "system-reader")).status).toBe(404);
+    const broad = await fetch(path, "system-reader");
+    expect(broad.status).toBe(200);
+    expect((await broad.json() as { registry_runs: unknown[] }).registry_runs).toHaveLength(2);
+
+    const mailbox = openForemanMailbox({ inboxId: "trusted-result", readOnly: true, resultRunId: run.id, projectId: "visible-project",
+      systems: new Set([system.id]), projectSystem: () => system.id }, (request) => {
+      const url = new URL(request.url);
+      return fetch(url.pathname + url.search, "system-reader");
+    });
+    try {
+      const request = async (id: string, runId: string) => {
+        const input = join(mailbox.root, "requests", id + ".json");
+        const output = join(mailbox.root, "responses", id + ".json");
+        writeFileSync(input + ".part", JSON.stringify({ id, op: "business.run.show", args: { runId } }));
+        renameSync(input + ".part", input);
+        await mailbox.flush();
+        if (!existsSync(output)) await mailbox.flush();
+        return JSON.parse(readFileSync(output, "utf8"));
+      };
+      expect(await request("r-" + "1".repeat(32), run.id)).toEqual({ id: "r-" + "1".repeat(32), ok: true, result: value, error: null });
+      expect(await request("r-" + "2".repeat(32), visible.internal.id)).toMatchObject({ ok: false, error: { code: "FOREMAN_OPERATION_INVALID" } });
+    } finally {
+      await mailbox.stop();
+      mailbox.remove();
+    }
+  } finally {
+    await app.shutdown();
+    rmSync(root, { recursive: true, force: true });
+    if (previousScopes === undefined) delete process.env.MAO_AUTH_SCOPES_JSON; else process.env.MAO_AUTH_SCOPES_JSON = previousScopes;
   }
 });
 

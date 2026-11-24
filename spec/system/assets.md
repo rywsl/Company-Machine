@@ -142,6 +142,8 @@ factory package import SRC ROOT --bindings FILE --by NAME [--timeout S] [--json]
 
 `--expect none` 对应 `None`，不是字符串。JSON 文件用 UTF-8 读取；命令行不接受秘密值。成功退出 0；`evaluate` 的终态 fail、`verify` 的 `ok=false` 退出 1；用法错误退出 2；其余错误沿用既有 FactoryError 呈现规则。
 
+当前 Bun 宿主入口 `factory asset put FILE --by NAME` 和 `factory knowledge authorize ID --by NAME` 支持 `factory` 范围内的 Registry 工位契约。登记冻结内容地址，授权从活动 epoch 固定工位 Gate、输出类型、校验器和样例文件摘要，并在提交时核对活动指针。工位契约可按摘要复验标准是否变化。Turn 场景、带物料或执行证据的登记、试验和正式知识晋升仍需对应的运行事实接线。
+
 MCP 新工具（仅 assets 已启用时加入 tools/list；未启用时保持旧工具表）：
 
 | 角色 | 工具与参数（未标可选的为必填） |
