@@ -140,6 +140,19 @@ test("gives container Harness configuration a writable temporary home", () => {
   expect(result.env.HOME).not.toBe("/configured");
 });
 
+test("enables Node environment proxy for DeepSeek only on the managed egress path", () => {
+  const image = "registry.example/harness@sha256:" + "a".repeat(64);
+  const options = { containerImage: image, network: "egress" as const, env: { HTTPS_PROXY: "http://127.0.0.1:18080" } };
+  const relay = { image, network: "container:managed-relay" };
+  const result = harnessProcessCommand(["deepseek-harness"], options, relay);
+  expect(result.env).toMatchObject({ NODE_USE_ENV_PROXY: "1", HTTPS_PROXY: options.env.HTTPS_PROXY });
+  expect(result.command).toContain("NODE_USE_ENV_PROXY");
+  expect(result.command).toContain(relay.network);
+  expect(harnessProcessCommand(["deepseek-harness"], { containerImage: image, network: "none", env: {} }).env.NODE_USE_ENV_PROXY).toBeUndefined();
+  expect(harnessProcessCommand(["deepseek-harness"], { env: {} }).env.NODE_USE_ENV_PROXY).toBeUndefined();
+  expect(harnessProcessCommand(["codex"], options, relay).env.NODE_USE_ENV_PROXY).toBeUndefined();
+});
+
 test("gives a trusted Foreman a root-only private workspace without host engine access", () => {
   const workspace = mkdtempSync(join(realpathSync(tmpdir()), "mao-foreman-workspace-"));
   const image = "registry.example/foreman@sha256:" + "a".repeat(64);

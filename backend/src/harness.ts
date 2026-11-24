@@ -527,8 +527,9 @@ export class OfficialCliTransport implements HarnessTransport {
 
 export function harnessProcessCommand(
   argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "network" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles" | "piModelsFile" | "kimiConfigFile">,
+  relay?: Pick<HarnessRelay, "network" | "image">,
 ): { command: string[]; env: Record<string, string> } {
-  const { command, env } = processCommand(argv, options);
+  const { command, env } = processCommand(argv, options, relay);
   return { command, env };
 }
 
@@ -552,7 +553,7 @@ function materialMountPath(path: string) {
 
 function processCommand(
   argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "pullPolicy" | "network" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles" | "piModelsFile" | "kimiConfigFile">,
-  relay?: HarnessRelay, containerName?: string, checkpoint?: ReturnType<typeof openDeepSeekOperatorCheckpoint>,
+  relay?: Pick<HarnessRelay, "network" | "image">, containerName?: string, checkpoint?: ReturnType<typeof openDeepSeekOperatorCheckpoint>,
 ) {
   const hostEnv = ((globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {});
   const env: Record<string, string> = {};
@@ -560,11 +561,14 @@ function processCommand(
     const value = hostEnv[key];
     if (typeof value === "string") env[key] = value;
   }
-  const configured = options.env;
   const image = options.containerImage;
   validateImage(image);
   if (options.trustedForeman && !image) throw new Error("Trusted Foreman requires a pinned container image");
   const network = options.network ?? "none";
+  // DeepSeek's Node fetch needs an explicit switch to use the managed proxy.
+  const configured = image && network === "egress" && relay && basename(argv[0] ?? "") === "deepseek-harness"
+    ? { ...options.env, NODE_USE_ENV_PROXY: "1" }
+    : options.env;
   if (network !== "none" && network !== "egress" && network !== "bridge") throw new Error("Harness network must be none, egress, or bridge");
   if (network === "bridge" && !options.trustedForeman) throw new Error("Bridge network is reserved for a trusted Foreman");
   if (image && network === "egress" && !relay) throw new Error("Harness egress requires a verified isolated relay");
