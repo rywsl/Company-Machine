@@ -131,8 +131,9 @@ export const importBusinessPackage = (file: File) =>
   api<{ system: { id: string; name: string }; acceptance: "needs_acceptance" }>("/api/v1/business-systems/import-package", {
     method: "POST", headers: { "Content-Type": "application/x-tar" }, body: file,
   });
-export const acceptBusinessPackage = (systemId: string, bindings: { registry_root?: string; kernel_inputs?: unknown }) =>
-  api<{ state: "accepted"; admitted: number }>(`/api/v1/business-systems/${encodeURIComponent(systemId)}/accept`, {
+export const acceptBusinessPackage = (systemId: string, bindings: { registry_root?: string; kernel_inputs?: unknown; inputs?: string[]; run_key?: string }) =>
+  api<{ state: "accepted"; admitted: number; acceptanceRunId?: string }
+    | { state: "needs_acceptance"; runStatus: "not_started" | "queued" | "running" | "completed" | "failed" | "cancelled"; runId?: string }>(`/api/v1/business-systems/${encodeURIComponent(systemId)}/accept`, {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(bindings),
   });
 

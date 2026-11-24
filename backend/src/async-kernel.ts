@@ -148,11 +148,19 @@ export class AsyncBusinessKernel {
     };
   }
 
-  /** Verify the buyer's Registry and material bindings without running a Line or a Sink. */
-  async acceptPortableSystem(system: BusinessSystem): Promise<{ epoch?: string; admitted: number }> {
+  /** Pin the representative Line and validate the imported material before scheduling it. */
+  async acceptPortableSystem(system: BusinessSystem, admitInputs: boolean): Promise<{ epoch?: string; admitted: number; kernel?: Record<string, unknown> }> {
     const binding = businessKernelBinding(system);
     if (!binding) return { admitted: 0 };
-    const { plan, inputs } = await this.selectLine(binding.registryRoot, binding.line, binding.inputs ?? {}, {});
+    const { plan, inputs, route } = await this.selectLine(binding.registryRoot, binding.line, binding.inputs ?? {}, {});
+    const kernel = {
+      registry_root: "registry://configured", epoch: plan.epoch, line: plan.line, execution: "legacy", inputs,
+      ...(route ? { registry_route: route } : {}),
+      ...(binding.variants ? { variants: binding.variants } : {}),
+      ...(binding.budgetCapUsd === undefined ? {} : { budget_cap_usd: binding.budgetCapUsd }),
+      use_cache: false, sink_mode: "dry-run",
+    };
+    if (!admitInputs) return { epoch: plan.epoch, admitted: 0, kernel };
     const records = await this.options.store.listBusinessSystemArtifacts(system.id);
     return this.snapshots.withSnapshot(plan.epoch, async (snapshot) => {
       const refs = Object.values(inputs).flat();
@@ -170,7 +178,7 @@ export class AsyncBusinessKernel {
         await this.admitMaterial(snapshot, item, nominalTypeId(type));
         admitted++;
       }
-      return { epoch: plan.epoch, admitted };
+      return { epoch: plan.epoch, admitted, kernel };
     });
   }
 

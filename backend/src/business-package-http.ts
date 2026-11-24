@@ -1,11 +1,11 @@
 import { lstatSync, mkdtempSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { join } from "node:path";
 import type { AsyncBusinessStore } from "./async-db";
 import {
   acceptAsyncBusinessSystem, createAsyncBusinessPackage, exportAsyncBusinessSystem, exportPortableRegistry,
-  importAsyncBusinessSystem, installPortableRegistry, validatePortableBusinessDocument,
+  importAsyncBusinessSystem, installPortableRegistry, packageAcceptanceBindings, validatePortableBusinessDocument, type PackageAcceptanceValidation,
 } from "./async-portability";
 import { businessPackageBlob, installPortableBlob, readBusinessPackage } from "./business-package";
 import { FactoryError } from "./legacy/errors";
@@ -21,7 +21,8 @@ type PackageOptions = {
 type ImportOptions = PackageOptions & { validateGraph: (graph: unknown) => string | undefined };
 type AcceptanceOptions = Pick<PackageOptions, "store" | "secret"> & {
   allowRegistryOverride: boolean;
-  validate: (system: BusinessSystem) => Promise<{ epoch?: string; admitted: number }>;
+  validate: (system: BusinessSystem, admitInputs: boolean) => Promise<PackageAcceptanceValidation>;
+  dispatch: (runId: string) => void;
 };
 type Archive = new (files: Record<string, Uint8Array>) => { blob(): Promise<Blob> };
 
@@ -166,25 +167,13 @@ export async function acceptBusinessPackageRequest(systemId: string, request: Re
   try {
     const bytes = await readBounded(request, 64 * 1024);
     const raw: unknown = bytes.length ? JSON.parse(new TextDecoder().decode(bytes)) : {};
-    if (!raw || typeof raw !== "object" || Array.isArray(raw) || Object.keys(raw).some((key) => key !== "registry_root" && key !== "kernel_inputs")) {
-      return failure(400, "PACKAGE_BINDINGS_INVALID", "买方绑定只接受 Registry 路径和端口物料");
-    }
-    const bindings = raw as Record<string, unknown>;
-    const registry = bindings.registry_root;
-    if (registry !== undefined && !options.allowRegistryOverride) return failure(403, "FORBIDDEN_ROLE", "只有管理员可以指定买方 Registry 路径");
-    if (registry !== undefined && (typeof registry !== "string" || registry.includes("\0") || !isAbsolute(registry))) {
-      return failure(400, "PACKAGE_BINDINGS_INVALID", "买方 Registry 路径须为绝对路径");
-    }
-    const inputs = bindings.kernel_inputs;
-    if (inputs !== undefined) {
-      const validRef = (ref: unknown) => typeof ref === "string" && Boolean(ref.trim());
-      if (!inputs || typeof inputs !== "object" || Array.isArray(inputs)
-        || Object.entries(inputs).some(([port, refs]) => !port.trim() || !(validRef(refs) || Array.isArray(refs) && refs.every(validRef)))) {
-        return failure(400, "PACKAGE_BINDINGS_INVALID", "端口物料须按端口名提供引用或引用数组");
-      }
-    }
+    const bindings = packageAcceptanceBindings(raw);
+    if (!bindings) return failure(400, "PACKAGE_BINDINGS_INVALID", "请检查买方 Registry、验收运行键和输入物料的格式");
+    if (bindings.registry_root !== undefined && !options.allowRegistryOverride) return failure(403, "FORBIDDEN_ROLE", "只有管理员可以指定买方 Registry 路径");
     if (!await options.store.getBusinessSystem(systemId)) return missingSystem();
-    return json(await acceptAsyncBusinessSystem(options.store, systemId, options.secret, options.validate, bindings));
+    const result = await acceptAsyncBusinessSystem(options.store, systemId, options.secret, options.validate, bindings);
+    if (bindings.run_key && result.runStatus === "queued" && typeof result.runId === "string") options.dispatch(result.runId);
+    return json(result, result.state === "needs_acceptance" && ["queued", "running"].includes(String(result.runStatus)) ? 202 : 200);
   } catch (error) {
     if (error instanceof SyntaxError) return failure(400, "PACKAGE_BINDINGS_INVALID", "买方绑定须为有效的 JSON 对象");
     if (error instanceof FactoryError && error.code === "PACKAGE_TOO_LARGE") return failure(413, "PACKAGE_BINDINGS_INVALID", "买方绑定超出大小限制");
@@ -193,6 +182,8 @@ export async function acceptBusinessPackageRequest(systemId: string, request: Re
     if (message === "bind a buyer Registry before accepting this business system") return failure(409, "PACKAGE_REGISTRY_REQUIRED", "请先绑定买方 Registry");
     if (message.startsWith("business system does not have a pending package acceptance")) return failure(409, "PACKAGE_NOT_PENDING", "此厂区没有待验收的业务包");
     if (message.endsWith("changed during acceptance")) return failure(409, "PACKAGE_ACCEPTANCE_CHANGED", "验收期间绑定或资源已变更，请重试");
+    if (message === "another package acceptance run is active") return failure(409, "PACKAGE_ACCEPTANCE_RUNNING", "已有进行中的买方验收运行");
+    if (message === "package acceptance input is outside the buyer business system") return failure(400, "PACKAGE_BINDINGS_INVALID", "验收输入必须属于买方厂区");
     return failure(409, "PACKAGE_ACCEPTANCE_FAILED", "买方验收失败，请检查 Registry 和端口物料绑定");
   }
 }

@@ -20,7 +20,7 @@ import { createStorageProviders, probeStorageStatus, storageStatus } from "./sto
 import { ProviderError, migrateStorage, resolveStorageProviderConfig } from "./storage";
 import { createAsyncStorageProviders, closeAsyncStorage } from "./storage-factory";
 import { openAsyncBusinessStore } from "./async-db";
-import { acceptAsyncBusinessSystem, createAsyncBusinessPackage, exportAsyncBusinessSystem, exportPortableRegistry, importAsyncBusinessSystem, installPortableRegistry, validatePortableBusinessDocument } from "./async-portability";
+import { acceptAsyncBusinessSystem, createAsyncBusinessPackage, exportAsyncBusinessSystem, exportPortableRegistry, importAsyncBusinessSystem, installPortableRegistry, packageAcceptanceBindings, validatePortableBusinessDocument } from "./async-portability";
 import { AsyncBusinessKernel } from "./async-kernel";
 import { createPlatformBackup, restorePlatformBackup, verifyPlatformBackup } from "./platform-backup";
 export { CliUsageError } from "./station-cli";
@@ -585,19 +585,16 @@ async function runBusinessAcceptance(args: string[]): Promise<number> {
     throw new CliUsageError("business accept expects ID [--bindings FILE]");
   }
   if (process.env.MAO_ASYNC_SQL !== "1") throw new CliUsageError("business acceptance requires MAO_ASYNC_SQL=1");
-  const raw: unknown = bindingFile ? JSON.parse(await Bun.file(bindingFile).text()) : undefined;
-  if (raw !== undefined && (!raw || typeof raw !== "object" || Array.isArray(raw)
-    || Object.keys(raw).some((key) => key !== "registry_root" && key !== "kernel_inputs"))) {
-    throw new CliUsageError("bindings must be an object with registry_root or kernel_inputs");
-  }
+  const bindings = packageAcceptanceBindings(bindingFile ? JSON.parse(await Bun.file(bindingFile).text()) : {});
+  if (!bindings) throw new CliUsageError("invalid package bindings; use registry_root, kernel_inputs, inputs, or run_key");
   const root = resolve(process.env.FACTORY_ROOT ?? ".factory");
   const storage = createAsyncStorageProviders({ root });
   const store = await openAsyncBusinessStore(storage);
   const kernel = await AsyncBusinessKernel.open({ store, root, blob: storage.blob });
   try {
-    const report = await acceptAsyncBusinessSystem(store, id, storage.secret, (system) => kernel.acceptPortableSystem(system), raw as Record<string, unknown> | undefined);
+    const report = await acceptAsyncBusinessSystem(store, id, storage.secret, (system, admitInputs) => kernel.acceptPortableSystem(system, admitInputs), bindings);
     console.log(JSON.stringify(report, null, 2));
-    return 0;
+    return report.runStatus === "failed" || report.runStatus === "cancelled" ? 1 : 0;
   } finally {
     await kernel.close();
     await store.close();

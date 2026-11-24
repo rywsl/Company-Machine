@@ -2,7 +2,7 @@ import { repositoryReference } from "./project-sources";
 import { webStaticResponse } from "./web-static";
 import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { AsyncBusinessStore, openAsyncBusinessStore, type RuntimeControlEffects } from "./async-db";
+import { AsyncBusinessStore, openAsyncBusinessStore, packageAcceptanceTrigger, type RuntimeControlEffects } from "./async-db";
 import { readBusinessGraphInputChanges } from "./business-graph-shadow";
 import { executeOfflineGraphPlan, readGraphShadowCases, readGraphShadowProviderApproval } from "./business-graph-harness-shadow";
 import { createAsyncStorageProviders, closeAsyncStorage, type AsyncStorageFactoryOptions } from "./storage-factory";
@@ -942,7 +942,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           if (denied) return denied;
           return acceptBusinessPackageRequest(systemId, request, {
             store: business, secret: storage.secret, allowRegistryOverride: roleAllowed(),
-            validate: (system) => kernel.acceptPortableSystem(system),
+            validate: (system, admitInputs) => kernel.acceptPortableSystem(system, admitInputs),
+            dispatch: (runId) => dispatch("operator", runId, baseStore, dispatchers),
           });
         }
       }
@@ -1472,6 +1473,9 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const existing = await business.getBusinessRun(runId);
          if (!existing) return response({ error: "run was not found" }, 404);
          if (!hasWholeSystemScope(existing.businessSystemId)) return response({ code: "FORBIDDEN_SCOPE", message: "只有业务系统范围凭据可以控制整单运行" }, 403);
+        if (existing.trigger === packageAcceptanceTrigger && runAction[2] === "retry") {
+          return response({ code: "PACKAGE_ACCEPTANCE_RETRY_REQUIRED", message: "请在业务包验收入口发起新的验收运行" }, 409);
+        }
         if (runAction[2] === "dispatch" && existing && !["queued", "running"].includes(existing.status)) {
           return response({ code: "RUN_NOT_DISPATCHABLE", message: `运行当前状态不可派发: ${existing.status}` }, 409);
         }
@@ -1496,6 +1500,9 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
          if (!hasWholeSystemScope(run.businessSystemId) && (!target.projectId || !(await visibleAsyncProject(target.projectId)))) {
            return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该项目权限" }, 403);
          }
+        if (run.trigger === packageAcceptanceTrigger) {
+          return response({ code: "PACKAGE_ACCEPTANCE_WORKER_REQUIRED", message: "验收工位须由买方运行器完成" }, 409);
+        }
         const sessionId = typeof input.session_id === "string" ? input.session_id : typeof input.sessionId === "string" ? input.sessionId : undefined;
          if (current.status !== "running" || !sessionId || sessionId !== current.sessionId) return response({ code: "UNIT_RUN_FENCE", message: "UnitRun session does not own the active claim" }, 409);
          const status = input.status ?? "completed";

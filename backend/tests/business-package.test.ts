@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { createApp } from "../src/server";
 import { businessPackageBlob, createBusinessPackage, readBusinessPackage } from "../src/business-package";
 import { digestBytes } from "../src/legacy/foundation";
@@ -12,6 +12,17 @@ import { LocalBlobProvider } from "../src/providers";
 import { createAsyncApp } from "../src/async-server";
 import { openAsyncBusinessStore } from "../src/async-db";
 import { closeAsyncStorage, createAsyncStorageProviders } from "../src/storage-factory";
+import { LocalProvider } from "../src/legacy/sandbox";
+import type { AsyncBusinessStore } from "../src/async-db";
+
+async function waitForAcceptanceRun(store: AsyncBusinessStore, id: string) {
+  for (let tick = 0; tick < 300; tick++) {
+    const run = await store.getBusinessRun(id);
+    if (run && ["completed", "failed", "cancelled"].includes(run.status)) return run;
+    await new Promise<void>((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error("buyer acceptance Run did not finish");
+}
 
 function factory(root: string) {
   const database = join(root, "factory.db");
@@ -22,7 +33,15 @@ function factory(root: string) {
 test("Web package transfer verifies CAS files and gates buyer runs on acceptance", { timeout: 30_000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-web-package-"));
   const seller = createAsyncApp({ root: join(root, "seller"), dispatchers: {} });
-  const buyer = createAsyncApp({ root: join(root, "buyer"), dispatchers: {} });
+  let operatorStarts = 0;
+  const buyer = createAsyncApp({ root: join(root, "buyer"), spawn: async () => {
+    operatorStarts++;
+    const records = operatorStarts === 1 ? [] : [{ type: "mao.record", kind: "report", ref: "material://buyer-result", summary: "Buyer output" }];
+    return {
+      stdout: new Blob([...records, { type: "result", result: "done" }].map((value) => JSON.stringify(value) + "\n")).stream(),
+      exited: Promise.resolve(0), kill() {},
+    };
+  } });
   const request = (path: string, init?: RequestInit) => new Request("http://localhost/api/v1/business-systems" + path, init);
   try {
     const source = await seller.store;
@@ -50,9 +69,36 @@ test("Web package transfer verifies CAS files and gates buyer runs on acceptance
       method: "POST", headers: { "content-type": "application/json" }, body: "{}",
     }));
     expect(await (await createRun()).json()).toMatchObject({ code: "BUSINESS_ACCEPTANCE_REQUIRED" });
-    const accepted = await buyer.fetch(request(`/${result.system.id}/accept`, { method: "POST" }));
+    const target = await buyer.store;
+    const accept = (runKey?: string) => buyer.fetch(request(`/${result.system.id}/accept`, {
+      method: "POST", body: JSON.stringify(runKey ? { run_key: runKey } : {}),
+    }));
+    expect(await (await accept()).json()).toEqual({ state: "needs_acceptance", runStatus: "not_started" });
+    expect(await target.listBusinessRuns(result.system.id)).toEqual([]);
+    const operator = (await target.listBusinessUnits(result.system.id)).find(({ kind }) => kind === "operator")!;
+    await target.saveHarnessProfile({ role: "operator", runtime: "claude-code", model: "fixture" });
+    await target.updateOperatorBinding(result.system.id, operator.id, { harnessRuntime: "claude-code", model: "fixture" });
+    const first = await accept("first-attempt");
+    expect(first.status).toBe(202);
+    const failure = await first.json() as { runId: string };
+    expect((await waitForAcceptanceRun(target, failure.runId)).status).toBe("failed");
+    expect(await (await accept("first-attempt")).json()).toMatchObject({ state: "needs_acceptance", runStatus: "failed", runId: failure.runId });
+    expect(await (await createRun()).json()).toMatchObject({ code: "BUSINESS_ACCEPTANCE_REQUIRED" });
+    const [start, duplicate] = await Promise.all([accept("second-attempt"), accept("second-attempt")]);
+    const second = await start.json() as { runId: string };
+    expect(await duplicate.json()).toMatchObject({ runId: second.runId });
+    expect(second.runId).not.toBe(failure.runId);
+    expect((await waitForAcceptanceRun(target, second.runId)).status).toBe("completed");
+    await target.updateOperatorBinding(result.system.id, operator.id, { harnessRuntime: "claude-code", model: "different-model" });
+    expect(await (await accept()).json()).toMatchObject({ code: "PACKAGE_ACCEPTANCE_CHANGED" });
+    expect(await (await createRun()).json()).toMatchObject({ code: "BUSINESS_ACCEPTANCE_REQUIRED" });
+    await target.updateOperatorBinding(result.system.id, operator.id, { harnessRuntime: "claude-code", model: "fixture" });
+    const accepted = await accept();
     expect(accepted.status).toBe(200);
-    expect(await accepted.json()).toMatchObject({ state: "accepted", admitted: 0 });
+    expect(await accepted.json()).toMatchObject({ state: "accepted", admitted: 0, acceptanceRunId: second.runId });
+    expect(await (await accept("second-attempt")).json()).toMatchObject({ state: "accepted", acceptanceRunId: second.runId });
+    expect(operatorStarts).toBe(2);
+    expect((await target.listUnitRuns(second.runId)).find(({ unitId }) => unitId === operator.id)?.outputs).toEqual(["material://buyer-result"]);
     const queued = await createRun();
     expect(queued.status).toBe(202);
     expect(await queued.json()).toMatchObject({ businessSystemId: result.system.id });
@@ -200,11 +246,18 @@ test("async CLI roundtrip preserves default scheduling and accepts a Registry wi
   const registry = join(sellerRoot, "registry");
   cpSync(join(import.meta.dir, "../../tests/fixtures/registry-m2"), registry, { recursive: true });
   try {
+    const notes = join(buyerRoot, "notes");
+    mkdirSync(notes, { recursive: true });
+    await Bun.write(join(notes, "input.txt"), "buyer supplied note\n");
+    const line = join(registry, "lines", "note-every.yaml");
+    await Bun.write(line, (await Bun.file(line).text()).replace("/tmp/notes", JSON.stringify(notes.replaceAll("\\", "/"))));
     const storage = createAsyncStorageProviders({ root: sellerRoot, env: asyncEnv(sellerRoot) });
     const store = await openAsyncBusinessStore(storage);
     let systemId = "";
     try {
-      const system = await store.createBusinessSystem({ name: "Portable async", metadata: { kernel: { registry_root: registry, line: "note-trigger@1" } } });
+      const system = await store.createBusinessSystem({ name: "Portable async", metadata: {
+        kernel: { registry_root: registry, line: "note-every@1" },
+      } });
       systemId = system.id;
       const project = await store.createProject({ businessSystemId: system.id, name: "Selected" });
       await store.createBusinessUnit({ id: "work-unit", businessSystemId: system.id, projectId: project.id, kind: "machine", name: "Work", status: "ready", metadata: {} });
@@ -223,19 +276,31 @@ test("async CLI roundtrip preserves default scheduling and accepts a Registry wi
     expect(imported.stderr).toBe("");
     const report = JSON.parse(imported.stdout);
     expect(report.acceptance).toBe("needs_acceptance");
-    const accepted = await providerCli(buyerRoot, true, ["business", "accept", report.system.id]);
-    expect(accepted.stderr).toBe("");
-    const acceptance = JSON.parse(accepted.stdout);
-    expect(acceptance).toMatchObject({ state: "accepted", admitted: 0 });
-    expect(acceptance.epoch).toMatch(/^e-/);
-    const buyer = createAsyncApp({ root: buyerRoot, env: asyncEnv(buyerRoot) });
+    const bindings = join(root, "bindings.json");
+    await Bun.write(bindings, JSON.stringify({ run_key: "buyer-registry" }));
+    const start = await providerCli(buyerRoot, true, ["business", "accept", report.system.id, "--bindings", bindings]);
+    expect(start.stderr).toBe("");
+    expect(start.code).toBe(0);
+    const pending = JSON.parse(start.stdout);
+    expect(pending).toMatchObject({ state: "needs_acceptance", runStatus: "queued" });
+    const buyer = createAsyncApp({ root: buyerRoot, env: asyncEnv(buyerRoot), runtime: new LocalProvider({
+      "count-text": [Bun.argv[0], resolve("tests/fakes/tools/count_text.ts")],
+      "pull-notes": [Bun.argv[0], resolve("tests/fakes/tools/pull_notes.ts")],
+    }) });
     try {
+      await buyer.recoverQueuedWork();
+      expect((await waitForAcceptanceRun(await buyer.store, pending.runId)).status).toBe("completed");
+      const accepted = await providerCli(buyerRoot, true, ["business", "accept", report.system.id, "--bindings", bindings]);
+      expect(accepted.stderr).toBe("");
+      const acceptance = JSON.parse(accepted.stdout);
+      expect(acceptance).toMatchObject({ state: "accepted", admitted: 0, acceptanceRunId: pending.runId });
+      expect(acceptance.epoch).toMatch(/^e-/);
       const run = await buyer.fetch(new Request("http://localhost/api/v1/business-systems/" + report.system.id + "/runs", {
         method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ dispatch: false }),
       }));
       expect(run.status).toBe(202);
       const runRecord = await run.json() as { id: string; status: string; metadata: unknown };
-      expect(runRecord).toMatchObject({ status: "queued", metadata: { kernel: { line: "Line:note-trigger@1" } } });
+      expect(runRecord).toMatchObject({ status: "queued", metadata: { kernel: { line: "Line:note-every@1" } } });
       expect(await (await buyer.store).listUnitRuns(runRecord.id)).toHaveLength(1);
     } finally { await buyer.shutdown(); }
   } finally {
