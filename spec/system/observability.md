@@ -93,6 +93,8 @@ factory events [--since ISO] [--kind PREFIX] [--limit N] [--json]
 
 Bun 的 `factory status` 保留 `businessSystems` 和 `foremanInbox` 计数，并从只读 SQLite 快照读取 Job、Run、审批、ChangeSet 和持久化安全模式。业务数据库单独配置时，从该库读取业务系统和 Foreman 投递队列。队列的 `queued` 和 `claimed` 分别计作 `open` 和 `taken`。费用来自已经写入的成本。旧库有模型用量或厂长会话成本时使用这些记录，并去除与 Job 成本重叠的项目。Bun 的官方 Harness 会话开始事件计入 `mao_foreman_sessions_total` 的 `started` 样本。服务在线指标来自已持久化的有效租约。命令能读取尚未初始化的工厂路径并返回空计数。
 
+配置 PostgreSQL 或 MySQL 状态库时，`factory status` 和 `factory metrics` 通过 Bun SQL 连接该状态库，使用同一条只读聚合查询取得各指标。`--root` 指定本地工厂配置和心跳文件路径。两个命令可读取仅有查询权限的数据库账号。
+
 ### 4.2 告警
 
 按下表顺序生成，`alerts` 保持这个顺序：

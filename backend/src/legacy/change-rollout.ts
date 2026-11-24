@@ -18,7 +18,7 @@ export class GovernanceSafeMode {
   constructor(private readonly context: Context) {
     context.db.exec(`
       CREATE TABLE IF NOT EXISTS governance_mode (
-        id INTEGER PRIMARY KEY CHECK (id=1), level INTEGER NOT NULL, since TEXT, until TEXT, on_flag INTEGER NOT NULL
+        id INTEGER PRIMARY KEY CHECK (id=1), level INTEGER NOT NULL, since TEXT, "until" TEXT, on_flag INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS governance_changeset_events_time ON events(kind,at);
     `);
@@ -26,7 +26,7 @@ export class GovernanceSafeMode {
 
   current(): SafeModeStatus {
     const row = this.context.db.query<Omit<SafeModeStatus, "on"> & { on_flag: number }>(
-      "SELECT level, since, until, on_flag FROM governance_mode WHERE id=1",
+      'SELECT level, since, "until", on_flag FROM governance_mode WHERE id=1',
     ).get();
     if (!row) return { on: false, level: 0, since: null, until: null };
     const { on_flag, ...status } = row;
@@ -54,10 +54,10 @@ export class GovernanceSafeMode {
         next.until = utcIso(new Date(Math.min(now.getTime() + cooldown, 8.64e15)));
       }
       if (db.query("SELECT id FROM governance_mode WHERE id=1").get()) {
-        db.query("UPDATE governance_mode SET level=?,since=?,until=?,on_flag=? WHERE id=1")
+        db.query('UPDATE governance_mode SET level=?,since=?,"until"=?,on_flag=? WHERE id=1')
           .run(next.level, next.since, next.until, Number(next.on));
       } else {
-        db.query("INSERT INTO governance_mode (id, level, since, until, on_flag) VALUES (1, ?, ?, ?, ?)")
+        db.query('INSERT INTO governance_mode (id, level, since, "until", on_flag) VALUES (1, ?, ?, ?, ?)')
           .run(next.level, next.since, next.until, Number(next.on));
       }
       writeGovernanceEvent(db, ids.new("ev"), at, "governance.safe_mode", { ...next, reason });

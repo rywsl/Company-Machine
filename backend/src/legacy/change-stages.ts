@@ -2,12 +2,13 @@ import type { ContainerProvider } from "../../runtime/podman";
 import { selectedContainerProvider } from "../../runtime/selected";
 import { governanceLimits, object } from "./change-facts";
 import { GovernanceSafeMode, runMetrics, sloViolation } from "./change-rollout";
+import { ChangeStageLease, initChangeStageLeases } from "./change-stage-lease";
 import { runShadowWith, type ShadowExecution } from "./change-shadow";
 import { verificationReject, verifyChangeSet, type VerificationContracts, type VerificationOutcome } from "./change-verification";
 import type { ChangeSet, ChangeSetStore } from "./changesets";
 import { ContractRunner } from "./contract";
 import { ConversionStore } from "./conversion-requests";
-import { hasLateBlockedRuns, rebuildResolvedRuns } from "./conversion-rebuild";
+import { hasLateBlockedRuns, prepareConversionRebuild, rebuildResolvedRuns } from "./conversion-rebuild";
 import { FactoryError } from "./errors";
 import { writeGovernanceEvent } from "./event-sequence";
 import { canonicalJson, parseDuration, utcIso } from "./foundation";
@@ -27,7 +28,7 @@ export class ChangeSetStages {
   private readonly safeMode: GovernanceSafeMode;
 
   constructor(readonly store: ChangeSetStore, readonly options: Options = {}) {
-    store.context.db.exec(`CREATE TABLE IF NOT EXISTS changeset_stage_locks (id TEXT PRIMARY KEY, pid INTEGER NOT NULL)`);
+    initChangeStageLeases(store.context.db);
     this.safeMode = new GovernanceSafeMode(store.context);
   }
 
@@ -53,10 +54,16 @@ export class ChangeSetStages {
     if (epoch) {
       const active = this.store.context.db.query<{ id: string }>("SELECT id FROM changesets WHERE state='active' AND \"commit\"=? ORDER BY activated_at DESC LIMIT 1").get(epoch);
       if (active && hasLateBlockedRuns(this.store.context, epoch, active.id)) {
-        const snapshot = await this.store.epochs.materialize(epoch);
-        this.store.context.db.transaction(() => {
-          if (this.store.epochs.pointers().active === epoch) rebuildResolvedRuns(this.store.context, snapshot, active.id);
-        }).immediate();
+        const lease = ChangeStageLease.acquire(this.store.context.db, active.id);
+        if (lease) {
+          try {
+            const snapshot = await this.store.epochs.materialize(epoch);
+            const rebuild = prepareConversionRebuild(this.store.context);
+            lease.write(() => {
+              if (this.store.epochs.pointers().active === epoch) rebuildResolvedRuns(this.store.context, snapshot, active.id, rebuild);
+            });
+          } finally { lease.close(); }
+        }
       }
     }
     return changed;
@@ -67,26 +74,27 @@ export class ChangeSetStages {
   }
 
   private async advanceOne(id: string, fromTick: boolean): Promise<ChangeSet | undefined> {
-    if (!this.tryLock(id)) {
+    const lease = ChangeStageLease.acquire(this.store.context.db, id);
+    if (!lease) {
       if (fromTick) return;
       throw new FactoryError("CHANGESET_STATE_INVALID", "变更已有推进进程", { id });
     }
     try {
       const before = this.store.get(id);
-      const after = await this.advanceLocked(before, fromTick);
+      const after = await this.advanceLocked(lease, before, fromTick);
       if (!fromTick || (after && (after.state !== before.state || canonicalJson(after.report) !== canonicalJson(before.report)))) return after;
     } finally {
-      this.store.context.db.query("DELETE FROM changeset_stage_locks WHERE id = ? AND pid = ?").run(id, process.pid);
+      lease.close();
     }
   }
 
-  private async advanceLocked(change: ChangeSet, fromTick: boolean): Promise<ChangeSet | undefined> {
-    if (change.state === "draft") change = this.transition(change, "verifying", { stage: "verifying", ok: null, code: null, detail: {} });
-    if (change.state === "verifying") return this.verify(change);
-    if (change.state === "verified" || (change.state === "shadow" && change.report.ok !== true)) return this.shadow(change);
-    if (change.state === "shadow") return this.afterShadow(change);
-    if (change.state === "canary") return this.canary(change);
-    if (change.state === "active") return this.observe(change, !fromTick);
+  private async advanceLocked(lease: ChangeStageLease, change: ChangeSet, fromTick: boolean): Promise<ChangeSet | undefined> {
+    if (change.state === "draft") change = lease.write(() => this.transition(change, "verifying", { stage: "verifying", ok: null, code: null, detail: {} }));
+    if (change.state === "verifying") return this.verify(lease, change);
+    if (change.state === "verified" || (change.state === "shadow" && change.report.ok !== true)) return this.shadow(lease, change);
+    if (change.state === "shadow") return this.afterShadow(lease, change);
+    if (change.state === "canary") return this.canary(lease, change);
+    if (change.state === "active") return this.observe(lease, change, !fromTick);
     if (change.state === "rolled-back" || change.state === "rejected") await this.store.epochs.syncRefs();
     if (!fromTick) throw new FactoryError("CHANGESET_STATE_INVALID", "当前状态不能推进", { id: change.id, state: change.state });
   }
@@ -95,7 +103,7 @@ export class ChangeSetStages {
     return Number(change.risk_tier?.slice(1)) >= 2 && this.safeMode.evaluate().on;
   }
 
-  private async verify(change: ChangeSet): Promise<ChangeSet> {
+  private async verify(lease: ChangeStageLease, change: ChangeSet): Promise<ChangeSet> {
     const { epochs, context } = this.store;
     const base = await epochs.materialize(change.base_epoch);
     let candidate: Snapshot;
@@ -103,30 +111,30 @@ export class ChangeSetStages {
     catch (error) {
       if (error instanceof FactoryError && error.code === "REGISTRY_INVALID") {
         const rejected = verificationReject(error.code, { diags: error.detail.diags ?? [] });
-        return this.transition(change, rejected.state, rejected.report);
+        return lease.write(() => this.transition(change, rejected.state, rejected.report));
       }
       throw error;
     }
     const outcome = await verifyChangeSet(context, change, base, candidate, () => this.contracts(candidate), this.options.timeoutSeconds ?? 60);
-    return this.transition(change, outcome.state, outcome.report, outcome);
+    return lease.write(() => this.transition(change, outcome.state, outcome.report, outcome));
   }
 
-  private async shadow(change: ChangeSet): Promise<ChangeSet> {
+  private async shadow(lease: ChangeStageLease, change: ChangeSet): Promise<ChangeSet> {
     const { epochs, context } = this.store;
-    if (this.safeModeHolds(change)) return this.wait(change, "safe-mode");
+    if (this.safeModeHolds(change)) return lease.write(() => this.wait(change, "safe-mode"));
     const candidateRef = epochs.pointers().candidate;
     if (change.base_epoch !== epochs.current()) {
-      const rejected = context.db.transaction(() => this.rejectStale(change)).immediate();
+      const rejected = lease.write(() => this.rejectStale(change));
       await epochs.syncRefs();
       return rejected;
     }
-    if (candidateRef && candidateRef !== change.commit) return this.wait(change, "queued");
+    if (candidateRef && candidateRef !== change.commit) return lease.write(() => this.wait(change, "queued"));
     const active = await epochs.materialize(change.base_epoch);
     const candidate = await epochs.materialize(change.commit);
     const rollout = object(object(change.document.spec).rollout);
     const shadow = object(rollout.shadow);
     const goldenOnly = change.risk_tier === "T1" && shadow.runs === undefined;
-    const claimed = context.db.transaction(() => {
+    const claimed = lease.write(() => {
       if (this.safeModeHolds(change)) return { change: this.wait(change, "safe-mode"), run: false };
       if (epochs.current() !== change.base_epoch) return { change: this.rejectStale(change), run: false };
       if (change.reviews_required > 0 && this.store.approvals(change.id, candidate).length < change.reviews_required) {
@@ -146,7 +154,7 @@ export class ChangeSetStages {
       if (count >= governanceLimits().concurrent_rollouts || (pointer && pointer !== change.commit)) return { change: this.wait(change, "queued"), run: false };
       if (!epochs.updateRolloutPointers(change.base_epoch, change.commit, "stage")) return { change: this.rejectStale(change), run: false };
       return { change: change.state === "shadow" ? change : this.transition(change, "shadow", { ...change.report, stage: "shadow", ok: null, code: null }), run: true };
-    }).immediate();
+    });
     if (!claimed.run) {
       if (claimed.change.state === "rejected") await epochs.syncRefs();
       return claimed.change;
@@ -165,55 +173,53 @@ export class ChangeSetStages {
       if (!(error instanceof FactoryError)) throw error;
       detail = { cause: error.code };
     }
-    const result = context.db.transaction(() => {
+    const result = lease.write(() => {
       if (change.base_epoch !== epochs.current()) return this.rejectStale(change);
       if (!ok) epochs.updateRolloutPointers(change.base_epoch, change.commit, "discard");
       return this.transition(change, ok ? "shadow" : "rejected", { ...change.report, stage: "shadow", ok, code: ok ? null : "SHADOW_FAILED", detail });
-    }).immediate();
+    });
     if (result.state === "rejected") await epochs.syncRefs();
     return result;
   }
 
+  /** Called inside the stage lease's transaction. */
   private wait(change: ChangeSet, reason: string): ChangeSet {
     if (change.report.reason === reason) return change;
     const { db, clock } = this.store.context;
-    return db.transaction(() => {
-      if (this.store.get(change.id).state !== change.state) throw new FactoryError("CHANGESET_STATE_INVALID", "变更已被其他进程推进", { id: change.id });
-      db.query("UPDATE changesets SET report=?, updated_at=? WHERE id=?")
-        .run(canonicalJson({ ...change.report, reason }), utcIso(clock.now()), change.id);
-      return this.store.get(change.id);
-    }).immediate();
+    if (this.store.get(change.id).state !== change.state) throw new FactoryError("CHANGESET_STATE_INVALID", "变更已被其他进程推进", { id: change.id });
+    db.query("UPDATE changesets SET report=?, updated_at=? WHERE id=?")
+      .run(canonicalJson({ ...change.report, reason }), utcIso(clock.now()), change.id);
+    return this.store.get(change.id);
   }
 
-  private async afterShadow(change: ChangeSet): Promise<ChangeSet> {
-    if (this.store.freezeUntil()) return this.wait(change, "freeze");
-    if (!Array.isArray(change.report.stages) || !change.report.stages.includes("canary")) return this.completeRollout(change, "promote");
-    const { db } = this.store.context;
-    const canary = db.transaction(() => {
+  private async afterShadow(lease: ChangeStageLease, change: ChangeSet): Promise<ChangeSet> {
+    if (this.store.freezeUntil()) return lease.write(() => this.wait(change, "freeze"));
+    if (!Array.isArray(change.report.stages) || !change.report.stages.includes("canary")) return this.completeRollout(lease, change, "promote");
+    const canary = lease.write(() => {
       if (this.safeModeHolds(change)) return this.wait(change, "safe-mode");
       const pointers = this.store.epochs.pointers();
       if (pointers.active !== change.base_epoch || pointers.candidate !== change.commit) {
         return this.rejectStale(change);
       }
       return this.transition(change, "canary", { ...change.report, stage: "canary", ok: null, code: null, detail: {} }, undefined, "stage");
-    }).immediate();
+    });
     await this.store.epochs.syncRefs();
     return canary;
   }
 
-  private async canary(change: ChangeSet): Promise<ChangeSet> {
+  private async canary(lease: ChangeStageLease, change: ChangeSet): Promise<ChangeSet> {
     const rollout = object(object(change.document.spec).rollout);
     const minimum = Number(object(rollout.canary).min_runs ?? 1) * Number(change.report.multiplier ?? 1);
     const metrics = runMetrics(this.store.context, change.commit, change.stage_started_at ?? change.updated_at);
     const violation = metrics.runs >= minimum ? sloViolation(metrics, object(rollout.slo)) : undefined;
-    if (violation) return this.completeRollout(change, "discard", violation);
-    if (this.safeModeHolds(change)) return this.wait(change, "safe-mode");
-    if (metrics.runs < minimum) return this.wait(change, "samples");
-    if (this.store.freezeUntil()) return this.wait(change, "freeze");
-    return this.completeRollout(change, "promote");
+    if (violation) return this.completeRollout(lease, change, "discard", violation);
+    if (this.safeModeHolds(change)) return lease.write(() => this.wait(change, "safe-mode"));
+    if (metrics.runs < minimum) return lease.write(() => this.wait(change, "samples"));
+    if (this.store.freezeUntil()) return lease.write(() => this.wait(change, "freeze"));
+    return this.completeRollout(lease, change, "promote");
   }
 
-  private async observe(change: ChangeSet, syncRefs: boolean): Promise<ChangeSet> {
+  private async observe(lease: ChangeStageLease, change: ChangeSet, syncRefs: boolean): Promise<ChangeSet> {
     // Retry publishing durable SQLite pointers after an interrupted ref update.
     if (syncRefs) await this.store.epochs.syncRefs();
     if (change.report.stage === "observe" && change.report.ok === true) return change;
@@ -225,9 +231,9 @@ export class ChangeSetStages {
     const finished = elapsedMs >= parseDuration(String(rollout.observe ?? "1h")) * multiplier * 1_000;
     const metrics = runMetrics(this.store.context, change.commit, started);
     const violation = sloViolation(metrics, object(rollout.slo));
-    if (violation && (finished || metrics.runs >= minimum)) return this.completeRollout(change, "rollback", violation);
+    if (violation && (finished || metrics.runs >= minimum)) return this.completeRollout(lease, change, "rollback", violation);
     if (!finished) return change;
-    return this.transition(change, "active", { ...change.report, stage: "observe", ok: true, code: null, detail: { metrics } });
+    return lease.write(() => this.transition(change, "active", { ...change.report, stage: "observe", ok: true, code: null, detail: { metrics } }));
   }
 
   private rejectStale(change: ChangeSet): ChangeSet {
@@ -236,21 +242,24 @@ export class ChangeSetStages {
       detail: { base_epoch: change.base_epoch, active: this.store.epochs.current() } });
   }
 
-  private async completeRollout(change: ChangeSet, outcome: "promote" | "discard" | "rollback", violation?: Data): Promise<ChangeSet> {
+  private async completeRollout(lease: ChangeStageLease, change: ChangeSet, outcome: "promote" | "discard" | "rollback", violation?: Data): Promise<ChangeSet> {
     const { epochs, context } = this.store;
     const candidate = outcome === "promote" ? await epochs.materialize(change.commit) : undefined;
     const restored = outcome === "rollback" ? await epochs.materialize(change.base_epoch) : undefined;
-    const completed = context.db.transaction(() => {
+    // MySQL DDL implicitly commits. Finish schema preparation before fencing pointer and stage writes.
+    const rebuild = candidate && prepareConversionRebuild(context);
+    const conversions = restored && new ConversionStore(context);
+    const completed = lease.write(() => {
       if (outcome === "promote" && this.safeModeHolds(change)) return this.wait(change, "safe-mode");
       if (!epochs.updateRolloutPointers(change.base_epoch, change.commit, outcome)) return this.rejectStale(change);
-      if (candidate) {
-        new ConversionStore(context).resolveMatching(change.id, candidate);
-        rebuildResolvedRuns(context, candidate, change.id);
+      if (candidate && rebuild) {
+        rebuild.conversions.resolveMatching(change.id, candidate);
+        rebuildResolvedRuns(context, candidate, change.id, rebuild);
         return this.transition(change, "active", { ...change.report, stage: "active", ok: true, code: null, detail: {} }, undefined, "active");
       }
-      if (restored) new ConversionStore(context).restoreAfterRollback(change.id, restored);
+      if (restored && conversions) conversions.restoreAfterRollback(change.id, restored);
       return this.transition(change, "rolled-back", { ...change.report, ok: false, code: "SLO_ROLLBACK", detail: violation ?? {} });
-    }).immediate();
+    });
     await epochs.syncRefs();
     return completed;
   }
@@ -264,39 +273,18 @@ export class ChangeSetStages {
     return this.options.contracts ? this.options.contracts(snapshot) : new ContractRunner(await this.runner(snapshot));
   }
 
+  /** Called inside the stage lease's transaction. */
   private transition(current: ChangeSet, to: string, report: Data, outcome?: VerificationOutcome, stamp?: "stage" | "active"): ChangeSet {
     const { db, clock, ids } = this.store.context;
-    return db.transaction(() => {
-      const at = utcIso(clock.now());
-      if (this.store.get(current.id).state !== current.state) throw new FactoryError("CHANGESET_STATE_INVALID", "变更已被其他进程推进", { id: current.id });
-      delete report.reason;
-      db.query(`UPDATE changesets SET state = ?, report = ?, updated_at = ?, risk_tier = ?, reviews_required = ?,
-        proposer_runtime = ?, stage_started_at = ?, activated_at = ? WHERE id = ?`)
-        .run(to, canonicalJson(report), at, outcome?.tier ?? current.risk_tier, outcome?.reviews ?? current.reviews_required,
-          outcome?.runtime === undefined ? current.proposer_runtime : outcome.runtime,
-          stamp ? at : current.stage_started_at, stamp === "active" ? at : current.activated_at, current.id);
-      writeGovernanceEvent(db, ids.new("ev"), at, "changeset.state", { id: current.id, from: current.state, to, code: report.code ?? null });
-      return this.store.get(current.id);
-    }).immediate();
-  }
-
-  private tryLock(id: string): boolean {
-    const { db } = this.store.context;
-    return db.transaction(() => {
-      const lock = db.query<{ pid: number }>("SELECT pid FROM changeset_stage_locks WHERE id = ?").get(id);
-      if (lock) {
-        try {
-          process.kill(lock.pid, 0);
-          return false;
-        } catch (error) {
-          const code = (error as { code?: unknown }).code;
-          if (code === "EPERM") return false;
-          if (code !== "ESRCH") throw error;
-        }
-      }
-      const updated = db.query("UPDATE changeset_stage_locks SET pid=? WHERE id=?").run(process.pid, id);
-      if (!updated.changes) db.query("INSERT INTO changeset_stage_locks (id, pid) VALUES (?, ?)").run(id, process.pid);
-      return true;
-    }).immediate();
+    const at = utcIso(clock.now());
+    if (this.store.get(current.id).state !== current.state) throw new FactoryError("CHANGESET_STATE_INVALID", "变更已被其他进程推进", { id: current.id });
+    delete report.reason;
+    db.query(`UPDATE changesets SET state = ?, report = ?, updated_at = ?, risk_tier = ?, reviews_required = ?,
+      proposer_runtime = ?, stage_started_at = ?, activated_at = ? WHERE id = ?`)
+      .run(to, canonicalJson(report), at, outcome?.tier ?? current.risk_tier, outcome?.reviews ?? current.reviews_required,
+        outcome?.runtime === undefined ? current.proposer_runtime : outcome.runtime,
+        stamp ? at : current.stage_started_at, stamp === "active" ? at : current.activated_at, current.id);
+    writeGovernanceEvent(db, ids.new("ev"), at, "changeset.state", { id: current.id, from: current.state, to, code: report.code ?? null });
+    return this.store.get(current.id);
   }
 }
