@@ -33,6 +33,21 @@ test("local SQLite provider preserves the legacy FACTORY_DB_PATH override", () =
   }
 });
 
+test("local CAS converges concurrent publications of one immutable blob", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-shared-cas-"));
+  const one = new LocalBlobProvider(root);
+  const two = new LocalBlobProvider(root);
+  try {
+    const bytes = new TextEncoder().encode("concurrent Registry snapshot fixture");
+    const digests = await Promise.all(Array.from({ length: 16 }, (_, attempt) =>
+      (attempt % 2 === 0 ? one : two).put(bytes)));
+    expect(new Set(digests).size).toBe(1);
+    expect(await two.get(digests[0])).toEqual(bytes);
+  } finally {
+    rmSync(root, { recursive: true, force: true, maxRetries: 4, retryDelay: 80 });
+  }
+});
+
 test("OpenBao KV and transit use the HTTP API without exposing the token", async () => {
   const observed: Request[] = [];
   const server = Bun.serve({ port: 0, async fetch(request) {

@@ -9,7 +9,7 @@ import { ConversionStore, conversionDocument } from "./legacy/conversion-request
 import { FactoryError } from "./legacy/errors";
 import { RandomIds } from "./legacy/foundation";
 import { Warehouse } from "./legacy/warehouse";
-import { businessPackageBlob, createBusinessPackage, publishBusinessDirectory, readBusinessPackage, registerVerifiedArtifactFiles } from "./business-package";
+import { businessPackageBlob, createBusinessPackage, installPortableBlob, publishBusinessDirectory, readBusinessPackage, registerVerifiedArtifactFiles } from "./business-package";
 import { exportBusinessSystemAsync, importBusinessSystem } from "./business-portability";
 import { parseRepositoryRegistration } from "./project-registration";
 import { projectCredentialName } from "./operator";
@@ -20,7 +20,8 @@ import { createStorageProviders, probeStorageStatus, storageStatus } from "./sto
 import { ProviderError, migrateStorage, resolveStorageProviderConfig } from "./storage";
 import { createAsyncStorageProviders, closeAsyncStorage } from "./storage-factory";
 import { openAsyncBusinessStore } from "./async-db";
-import { createAsyncBusinessPackage, exportAsyncBusinessSystem, importAsyncBusinessSystem } from "./async-portability";
+import { acceptAsyncBusinessSystem, createAsyncBusinessPackage, exportAsyncBusinessSystem, exportPortableRegistry, importAsyncBusinessSystem, installPortableRegistry, validatePortableBusinessDocument } from "./async-portability";
+import { AsyncBusinessKernel } from "./async-kernel";
 import { createPlatformBackup, restorePlatformBackup, verifyPlatformBackup } from "./platform-backup";
 export { CliUsageError } from "./station-cli";
 
@@ -38,13 +39,13 @@ function values(args: string[], name: string): string[] {
 export function usage(scope?: string): string {
   if (scope && isStationScope(scope)) return stationUsage(scope);
   if (scope === "project") return `factory project commands\n  register --repo URL [--name NAME] [--system ID]\n  intake --name NAME [--repo URL | --folder PATH | --file PATH | --file-ref REF]\n  fetch PROJECT SHA256 --output PATH\n  secret request PROJECT --name KEY --purpose PURPOSE`;
-  if (scope === "business") return `factory business commands\n  units ID\n  bind ID UNIT --harness ID [--model ID]\n  run ID [--input REF]\n  runs ID\n  improvements ID\n  improvement-plan ID --decision retry|new_run|patch_machine|patch_operator|combined\n  revisions ID\n  controls ID\n  revision-create ID --target-kind machine|operator --target-id ID --patch-summary TEXT\n  control-request ID --target-kind machine|operator --target-id ID --kind patch|restart\n  control-apply ID --control-id ID\n  export ID [--package DEST]\n  verify PACKAGE\n  import PACKAGE --root NEW_ROOT\n  graph ID [--file PATH]\n  artifact PROJECT_ID --file PATH\n  conversion ID --kind KIND --summary TEXT [--input REF] [--output REF]`;
+  if (scope === "business") return `factory business commands\n  units ID\n  bind ID UNIT --harness ID [--model ID]\n  run ID [--input REF]\n  runs ID\n  improvements ID\n  improvement-plan ID --decision retry|new_run|patch_machine|patch_operator|combined\n  revisions ID\n  controls ID\n  revision-create ID --target-kind machine|operator --target-id ID --patch-summary TEXT\n  control-request ID --target-kind machine|operator --target-id ID --kind patch|restart\n  control-apply ID --control-id ID\n  export ID [--package DEST]\n  verify PACKAGE\n  import PACKAGE --root NEW_ROOT\n  accept ID [--bindings FILE]\n  graph ID [--file PATH]\n  artifact PROJECT_ID --file PATH\n  conversion ID --kind KIND --summary TEXT [--input REF] [--output REF]`;
   if (scope === "foreman") return `factory foreman commands\n  inbox [--limit N]\n  claim ID\n  done ID\n  conversion ls [--status open|in_progress|resolved] [--root PATH]`;
   if (scope === "runtime") return `factory runtime commands\n  status\n  ensure-ready\n  doctor [--image DIGEST]`;
   if (scope === "storage") return `factory storage commands\n  status [--json]\n  verify [--json]\n  migrate [--dry-run] [--json] [--root PATH]`;
   if (scope === "platform") return `factory platform commands\n  backup create DEST [--root ROOT]\n  backup verify DEST\n  backup restore DEST --root ROOT`;
   if (scope === "registry") return "factory registry check PATH [--json] [--strict]";
-  return `factory-bun commands\n  web\n  serve\n  status\n  runtime status\n  runtime ensure-ready\n  runtime doctor [--image REPOSITORY@sha256:DIGEST]\n  project register --repo URL [--name NAME] [--system ID]\n  project intake --name NAME [--repo URL | --folder PATH | --file-ref REF]\n  project secret request PROJECT --name KEY --purpose PURPOSE\n  business units ID\n  business bind ID UNIT --harness ID [--model ID]\n  business run ID [--input REF]\n  business runs ID\n  business improvements ID\n  business improvement-plan ID --decision retry|new_run|patch_machine|patch_operator|combined\n  business revisions ID\n  business controls ID\n  business revision-create ID --target-kind machine|operator --target-id ID --patch-summary TEXT\n  business control-request ID --target-kind machine|operator --target-id ID --kind patch|restart\n  business control-apply ID --control-id ID\n  business export ID\n  platform backup create DEST [--root ROOT]\n  platform backup verify DEST\n  platform backup restore DEST --root ROOT\n  business graph ID [--file PATH]\n  business artifact PROJECT_ID --file PATH\n  business conversion ID --kind KIND --summary TEXT [--input REF] [--output REF]\n  registry check PATH [--json] [--strict]\n  bean help\n  job help\n  foreman inbox [--limit N]\n  foreman claim ID\n  foreman done ID\n  talk send TEXT\n  talk reply TEXT --turn-id ID`;
+  return `factory-bun commands\n  web\n  serve\n  status\n  runtime status\n  runtime ensure-ready\n  runtime doctor [--image REPOSITORY@sha256:DIGEST]\n  project register --repo URL [--name NAME] [--system ID]\n  project intake --name NAME [--repo URL | --folder PATH | --file-ref REF]\n  project secret request PROJECT --name KEY --purpose PURPOSE\n  business units ID\n  business bind ID UNIT --harness ID [--model ID]\n  business run ID [--input REF]\n  business runs ID\n  business improvements ID\n  business improvement-plan ID --decision retry|new_run|patch_machine|patch_operator|combined\n  business revisions ID\n  business controls ID\n  business revision-create ID --target-kind machine|operator --target-id ID --patch-summary TEXT\n  business control-request ID --target-kind machine|operator --target-id ID --kind patch|restart\n  business control-apply ID --control-id ID\n  business export ID [--package DEST]\n  business verify PACKAGE\n  business import PACKAGE --root NEW_ROOT\n  business accept ID [--bindings FILE]\n  platform backup create DEST [--root ROOT]\n  platform backup verify DEST\n  platform backup restore DEST --root ROOT\n  business graph ID [--file PATH]\n  business artifact PROJECT_ID --file PATH\n  business conversion ID --kind KIND --summary TEXT [--input REF] [--output REF]\n  registry check PATH [--json] [--strict]\n  bean help\n  job help\n  foreman inbox [--limit N]\n  foreman claim ID\n  foreman done ID\n  talk send TEXT\n  talk reply TEXT --turn-id ID`;
 }
 
 function requireValue(args: string[], name: string): string {
@@ -106,11 +107,12 @@ async function runAsyncProductionBusinessExport(args: string[]): Promise<number>
   const store = await openAsyncBusinessStore(storage);
   try {
     const secretValues: string[] = [];
-    const document = await exportAsyncBusinessSystem(store, id, (ref) => storage.secret.get(ref), { nodes: [], edges: [] }, (value) => secretValues.push(value));
+    const document = await exportAsyncBusinessSystem(store, id, (ref) => storage.secret.get(ref), undefined, (value) => secretValues.push(value));
     if (!document) throw new Error("business system was not found");
     if (args.length === 4) {
-      const blobProvider = storage.blob.kind === "local" ? undefined : storage.blob;
-      console.log(JSON.stringify(await createAsyncBusinessPackage(args[3], document, root, secretValues, blobProvider), null, 2));
+      const registry = await exportPortableRegistry(store, id, root, storage.blob);
+      if (registry) document.registry = registry;
+      console.log(JSON.stringify(await createAsyncBusinessPackage(args[3], document, root, secretValues, storage.blob), null, 2));
     } else console.log(JSON.stringify(document, null, 2));
     return 0;
   } finally {
@@ -144,7 +146,7 @@ async function runPlatformBackupCli(args: string[]): Promise<number> {
   const storage = createAsyncStorageProviders({ root, env: environment });
   const store = await openAsyncBusinessStore(storage);
   try {
-    const context = { store, blob: storage.blob, readSecret: (ref: string) => storage.secret.get(ref), stateProvider: storage.config.state, blobProvider: storage.config.blob };
+    const context = { store, blob: storage.blob, readSecret: (ref: string) => storage.secret.get(ref), stateProvider: storage.config.state, blobProvider: storage.config.blob, root, validateGraph: validateDag };
     if (operation === "create") {
       const report = await createPlatformBackup(resolve(destination), context);
       console.log(JSON.stringify(report, null, 2));
@@ -230,10 +232,11 @@ async function runCommand(argv: string[]): Promise<number> {
     console.log(JSON.stringify(result, null, 2));
     return 0;
   }
+  if (command === "business" && args[0] === "accept") return runBusinessAcceptance(args.slice(1));
   if (isStationScope(command) || ["--root", "--registry", "--provider", "--local-commands", "--epoch", "--json"].includes(command)) {
     return runStationCli(argv);
   }
-  if (command === "business" && args[0] === "export" && process.env.MAO_STORAGE_MODE === "production") {
+  if (command === "business" && args[0] === "export" && (process.env.MAO_STORAGE_MODE === "production" || process.env.MAO_ASYNC_SQL === "1")) {
     requireAsyncRemoteProductionState();
     return process.env.MAO_ASYNC_SQL === "1" ? runAsyncProductionBusinessExport(args) : runProductionBusinessExport(args);
   }
@@ -575,60 +578,74 @@ async function runStorageCommand(args: string[]): Promise<number> {
   } finally { storage.state.close(); }
 }
 
+async function runBusinessAcceptance(args: string[]): Promise<number> {
+  const [id, ...flags] = args;
+  const bindingFile = value(flags, "--bindings");
+  if (!id || id.startsWith("--") || (flags.length && (flags.length !== 2 || flags[0] !== "--bindings" || !bindingFile))) {
+    throw new CliUsageError("business accept expects ID [--bindings FILE]");
+  }
+  if (process.env.MAO_ASYNC_SQL !== "1") throw new CliUsageError("business acceptance requires MAO_ASYNC_SQL=1");
+  const raw: unknown = bindingFile ? JSON.parse(await Bun.file(bindingFile).text()) : undefined;
+  if (raw !== undefined && (!raw || typeof raw !== "object" || Array.isArray(raw)
+    || Object.keys(raw).some((key) => key !== "registry_root" && key !== "kernel_inputs"))) {
+    throw new CliUsageError("bindings must be an object with registry_root or kernel_inputs");
+  }
+  const root = resolve(process.env.FACTORY_ROOT ?? ".factory");
+  const storage = createAsyncStorageProviders({ root });
+  const store = await openAsyncBusinessStore(storage);
+  const kernel = await AsyncBusinessKernel.open({ store, root, blob: storage.blob });
+  try {
+    const report = await acceptAsyncBusinessSystem(store, id, storage.secret, (system) => kernel.acceptPortableSystem(system), raw as Record<string, unknown> | undefined);
+    console.log(JSON.stringify(report, null, 2));
+    return 0;
+  } finally {
+    await kernel.close();
+    await store.close();
+    await closeAsyncStorage(storage);
+  }
+}
+
 async function importBusinessPackage(source: string, destination: string) {
   const verified = await readBusinessPackage(source);
+  const document = verified.document as Record<string, unknown>;
+  validatePortableBusinessDocument(document, validateDag);
   if (process.env.MAO_STORAGE_MODE === "production") requireAsyncRemoteProductionState();
-  if (process.env.MAO_STORAGE_MODE === "production" && process.env.MAO_ASYNC_SQL === "1") {
+  if (process.env.MAO_ASYNC_SQL === "1") {
     const root = resolve(destination);
     const environment = { ...process.env, FACTORY_ROOT: root };
     const storage = createAsyncStorageProviders({ root, env: environment });
     const store = await openAsyncBusinessStore(storage);
-    const installed = new Set<string>();
     try {
-      for (const { digest, size } of verified.blobs) {
-        const before = await storage.blob.head(digest);
-        const actual = await storage.blob.putFile(businessPackageBlob(verified.root, digest));
-        if (actual !== digest) throw new FactoryError("PACKAGE_CORRUPT", "安装时内容摘要不匹配", { digest });
-        if (!before) installed.add(digest);
-        void size;
+      for (const blob of verified.blobs) {
+        await installPortableBlob(storage.blob, businessPackageBlob(verified.root, blob.digest), blob);
       }
-      const system = await importAsyncBusinessSystem(store, verified.document as Record<string, unknown>, {
+      const registryRoot = await installPortableRegistry(document, root, storage.blob);
+      const system = await importAsyncBusinessSystem(store, document, {
         blobSizes: new Map(verified.blobs.map(({ digest, size }) => [digest, size])),
-        validateGraph: validateDag,
+        validateGraph: validateDag, registryRoot, requireAcceptance: true,
       });
-      return { root, system, acceptance: "not_run", storage: storage.config };
-    } catch (error) {
-      for (const digest of installed) {
-        try { await storage.blob.remove?.(digest); } catch { /* preserve original import error */ }
-      }
-      throw error;
+      return { root, system, acceptance: "needs_acceptance", storage: storage.config };
     } finally {
       await store.close();
       await closeAsyncStorage(storage);
     }
   }
+  if (Array.isArray(document.ingress) && document.ingress.length
+    || Array.isArray(document.deliveryWebhooks) && document.deliveryWebhooks.length
+    || document.registry !== undefined) throw new CliUsageError("this package requires MAO_ASYNC_SQL=1 to restore its bindings");
   if (process.env.MAO_STORAGE_MODE === "production") {
     const root = resolve(destination);
     const environment = { ...process.env, FACTORY_ROOT: root };
     const storage = createStorageProviders({ root, env: environment });
     const store = new SqliteStore(":memory:", ":memory:", { database: storage.state.database });
-    const installed = new Set<string>();
     try {
-      for (const { digest, size } of verified.blobs) {
-        const before = await storage.blob.head(digest);
-        const actual = await storage.blob.putFile(businessPackageBlob(verified.root, digest));
-        if (actual !== digest) throw new FactoryError("PACKAGE_CORRUPT", "安装时内容摘要不匹配", { digest });
-        if (!before) installed.add(digest);
-        store.recordIntakeUpload(digest, size);
+      for (const blob of verified.blobs) {
+        await installPortableBlob(storage.blob, businessPackageBlob(verified.root, blob.digest), blob);
+        store.recordIntakeUpload(blob.digest, blob.size);
       }
       const system = importBusinessSystem(store, verified.document as Record<string, unknown>, validateDag);
       registerVerifiedArtifactFiles(store, system.id, verified.blobs);
       return { root, system, acceptance: "not_run", storage: storage.config };
-    } catch (error) {
-      for (const digest of installed) {
-        try { await storage.blob.remove?.(digest); } catch { /* preserve the original import error */ }
-      }
-      throw error;
     } finally {
       store.close();
       storage.state.close();

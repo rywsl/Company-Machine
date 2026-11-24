@@ -1,11 +1,13 @@
 import { createHash } from "node:crypto";
-import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { lstatSync } from "node:fs";
+import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { randomUuid, canonicalJson } from "./legacy/foundation";
 import { ProviderError } from "./provider-errors";
 import type { BlobProvider } from "./providers";
 import { AsyncBusinessStore } from "./async-db";
-import { exportAsyncBusinessSystem, importAsyncBusinessSystem } from "./async-portability";
+import { exportAsyncBusinessSystem, exportPortableRegistry, importAsyncBusinessSystem, installPortableRegistry, validatePortableBusinessDocument } from "./async-portability";
+import { inspectPortableFile, installPortableBlob } from "./business-package";
 
 export const PLATFORM_BACKUP_FORMAT = "mao-platform-backup/1" as const;
 const digestPattern = /^sha256:[0-9a-f]{64}$/;
@@ -31,6 +33,8 @@ export type PlatformBackupContext = {
   stateProvider?: string;
   blobProvider?: string;
   fallbackGraph?: unknown;
+  root?: string;
+  validateGraph?: (graph: unknown) => string | undefined;
 };
 
 export type PlatformBackupVerification = { ok: boolean; problems: Array<{ kind: string; path: string }>; manifest?: PlatformBackupManifest };
@@ -44,7 +48,7 @@ function ensureDigest(value: unknown): string {
 }
 
 async function pathKind(path: string): Promise<"missing" | "file" | "directory"> {
-  try { const info = await stat(path); return info.isFile() ? "file" : info.isDirectory() ? "directory" : "missing"; }
+  try { const info = lstatSync(path); return info.isFile() ? "file" : info.isDirectory() ? "directory" : "missing"; }
   catch (error) { if ((error as { code?: string }).code === "ENOENT") return "missing"; throw error; }
 }
 
@@ -72,14 +76,31 @@ async function publishStage(stage: string, destination: string): Promise<void> {
 }
 
 async function loadManifest(root: string): Promise<PlatformBackupManifest> {
-  const raw = JSON.parse(await readFile(join(root, "manifest.json"), "utf8")) as Partial<PlatformBackupManifest>;
+  const path = join(root, "manifest.json");
+  if (await pathKind(path) !== "file") fail("platform backup manifest must be a regular file");
+  const raw = JSON.parse(await readFile(path, "utf8")) as Partial<PlatformBackupManifest>;
   if (raw.format !== PLATFORM_BACKUP_FORMAT || !Array.isArray(raw.systems) || !Array.isArray(raw.blobs) || !Array.isArray(raw.files)) {
     fail("platform backup manifest is invalid");
   }
   if (!raw.protection || raw.protection.mode !== "plaintext" || raw.protection.envelope !== "portable") fail("platform backup protection is invalid");
   if (!raw.isolation || raw.isolation.scope !== "platform" || raw.isolation.identities !== "remapped" || raw.isolation.secrets !== "references-only" || raw.isolation.runtime !== "reset" || raw.isolation.host !== "omitted") fail("platform backup isolation is invalid");
+  if (raw.source?.systemCount !== raw.systems.length) fail("platform backup source count is invalid");
   const paths = [...raw.files.map((item) => item.path), ...raw.systems.map((item) => item.path), ...raw.blobs.map((item) => item.path)];
-  if (paths.some((path) => typeof path !== "string" || !relativePathPattern.test(path) || path.split("/").some((part) => part === "." || part === ".." || !part))) fail("platform backup path is invalid");
+  if (paths.some((path) => typeof path !== "string" || !relativePathPattern.test(path) || path.split("/").some((part) => part === "." || part === ".." || /[:\0]/.test(part)))) fail("platform backup path is invalid");
+  const files = new Map(raw.files.map((file) => [file.path.toLowerCase(), file]));
+  const entries = [...raw.systems, ...raw.blobs];
+  if (files.size !== raw.files.length || entries.length !== files.size
+    || new Set(entries.map(({ path }) => path.toLowerCase())).size !== entries.length
+    || new Set(raw.systems.map(({ sourceId }) => sourceId)).size !== raw.systems.length) fail("platform backup files are not a closed set");
+  for (const system of raw.systems) {
+    if (typeof system.sourceId !== "string" || !system.sourceId || !/^systems\/\d+\.json$/.test(system.path)) fail("platform backup system entry is invalid");
+  }
+  for (const entry of entries) {
+    ensureDigest(entry.digest);
+    if (!Number.isSafeInteger(entry.size) || entry.size < 0) fail("platform backup file size is invalid");
+    const file = files.get(entry.path.toLowerCase());
+    if (!file || file.path !== entry.path || file.digest !== entry.digest || file.size !== entry.size) fail("platform backup file entry does not match its manifest");
+  }
   return raw as PlatformBackupManifest;
 }
 
@@ -90,26 +111,37 @@ export async function verifyPlatformBackup(destination: string): Promise<Platfor
   try { manifest = await loadManifest(root); }
   catch { return { ok: false, problems: [{ kind: "manifest", path: "manifest.json" }] }; }
   const problems: Array<{ kind: string; path: string }> = [];
-  const listed = new Set<string>(["manifest.json"]);
-  for (const file of manifest.files) {
-    listed.add(file.path);
-    const actualPath = join(root, file.path);
-    if (await pathKind(actualPath) !== "file") { problems.push({ kind: "missing", path: file.path }); continue; }
-    const actual = await digestFile(actualPath);
-    if (actual.digest !== file.digest || actual.size !== file.size) problems.push({ kind: "mismatch", path: file.path });
-  }
+  const listed = new Set<string>(["manifest.json", ...manifest.files.map(({ path }) => path)]);
+  const regularFiles = new Set<string>();
   async function walk(directory: string, relative = ""): Promise<void> {
     for (const entry of await readdir(directory, { withFileTypes: true })) {
       const path = relative ? `${relative}/${entry.name}` : entry.name;
-      if (entry.isDirectory()) await walk(join(directory, entry.name), path);
-      else if (entry.isFile() && !listed.has(path)) problems.push({ kind: "extra", path });
+      if (entry.isDirectory() && (path === "systems" || path === "blobs")) await walk(join(directory, entry.name), path);
+      else if (entry.isFile() && listed.has(path)) regularFiles.add(path);
+      else problems.push({ kind: "extra", path });
     }
   }
   await walk(root);
+  for (const file of manifest.files) {
+    if (!regularFiles.has(file.path)) { problems.push({ kind: "missing", path: file.path }); continue; }
+    const actual = await digestFile(join(root, file.path));
+    if (actual.digest !== file.digest || actual.size !== file.size) problems.push({ kind: "mismatch", path: file.path });
+  }
+  const references = new Set<string>();
   for (const system of manifest.systems) {
-    try { JSON.parse(await readFile(join(root, system.path), "utf8")); }
+    if (!regularFiles.has(system.path)) continue;
+    try {
+      const document = JSON.parse(await readFile(join(root, system.path), "utf8"));
+      validatePortableBusinessDocument(document);
+      casReferences(document, references);
+    }
     catch { problems.push({ kind: "document", path: system.path }); }
   }
+  const listedBlobs = new Map(manifest.blobs.map((blob) => [blob.digest, blob]));
+  for (const blob of manifest.blobs) {
+    if (!references.has(blob.digest) || blob.path !== "blobs/" + blob.digest.slice(7)) problems.push({ kind: "blob", path: blob.path });
+  }
+  for (const digest of references) if (!listedBlobs.has(digest)) problems.push({ kind: "blob", path: digest });
   return { ok: problems.length === 0, problems: problems.sort((a, b) => `${a.kind}:${a.path}`.localeCompare(`${b.kind}:${b.path}`)), manifest };
 }
 
@@ -121,12 +153,13 @@ export async function createPlatformBackup(destination: string, context: Platfor
   const stage = join(parent, `.${basename(target)}-${randomUuid()}`);
   await mkdir(stage);
   try {
+    const secrets = new Set<string>();
     const exported = await context.store.transaction(async (transaction) => {
       const snapshotStore = new AsyncBusinessStore(transaction, { clock: context.store.clock, uuid: context.store.uuid });
       const systems = await snapshotStore.listBusinessSystems();
       const documents: Array<{ id: string; document: Record<string, unknown> }> = [];
       for (const system of systems) {
-        const document = await exportAsyncBusinessSystem(snapshotStore, system.id, context.readSecret ?? (async () => undefined), context.fallbackGraph);
+        const document = await exportAsyncBusinessSystem(snapshotStore, system.id, context.readSecret ?? (async () => undefined), context.fallbackGraph, (value) => secrets.add(value));
         if (document) documents.push({ id: system.id, document: JSON.parse(JSON.stringify(document)) as Record<string, unknown> });
       }
       return documents;
@@ -138,18 +171,20 @@ export async function createPlatformBackup(destination: string, context: Platfor
     for (let index = 0; index < exported.length; index += 1) {
       const system = exported[index];
       const document = system.document;
+      const registry = context.root && await exportPortableRegistry(context.store, system.id, context.root, context.blob);
+      if (registry) document.registry = registry;
       const path = `systems/${String(index + 1).padStart(6, "0")}.json`;
       const portableDocument = JSON.parse(JSON.stringify(document)) as Record<string, unknown>;
       const bytes = new TextEncoder().encode(`${canonicalJson(portableDocument)}\n`);
       await writeFile(join(stage, path), bytes, { flag: "wx" });
-      const description = await digestFile(join(stage, path));
+      const description = await inspectPortableFile(join(stage, path), [...secrets]);
       systemFiles.push({ sourceId: system.id, path, digest: description.digest, size: description.size });
       for (const digest of casReferences(document)) {
         ensureDigest(digest);
         if (blobMap.has(digest)) continue;
         const blobPath = `blobs/${digest.slice(7)}`;
         await context.blob.getFile(digest, join(stage, blobPath));
-        const actual = await digestFile(join(stage, blobPath));
+        const actual = await inspectPortableFile(join(stage, blobPath), [...secrets]);
         if (actual.digest !== digest) fail("platform backup blob digest mismatch", { digest });
         blobMap.set(digest, { digest, path: blobPath, size: actual.size });
       }
@@ -180,31 +215,29 @@ export async function restorePlatformBackup(destination: string, context: Platfo
   const verification = await verifyPlatformBackup(destination);
   if (!verification.ok || !verification.manifest) throw new ProviderError("PROVIDER_CONFIG_INVALID", "platform backup verification failed", { problems: verification.problems });
   const manifest = verification.manifest;
-  const createdBlobs: string[] = [];
-  try {
-    for (const blob of manifest.blobs) {
-      const before = await context.blob.head(blob.digest);
-      if (!before) {
-        const actual = await context.blob.putFile(join(resolve(destination), blob.path));
-        if (actual !== blob.digest) throw new ProviderError("CAS_CONFLICT", "platform backup blob digest mismatch", { digest: blob.digest });
-        createdBlobs.push(blob.digest);
-      } else if (before.size !== blob.size) throw new ProviderError("CAS_CONFLICT", "existing blob size does not match platform backup", { digest: blob.digest });
-    }
-    const blobProblems = await context.blob.verify(manifest.blobs.map((blob) => blob.digest));
-    if (blobProblems.length) throw new ProviderError("CAS_INTEGRITY_FAILED", "platform backup blob verification failed", { problems: blobProblems });
-    const imported = await context.store.transaction(async (transaction) => {
-      const results: Array<{ id: string; name: string }> = [];
-      for (const system of manifest.systems) {
-        const document = JSON.parse(await readFile(join(resolve(destination), system.path), "utf8")) as Record<string, unknown>;
-        const imported = await importAsyncBusinessSystem(context.store, document, { blobSizes: new Map(manifest.blobs.map((blob) => [blob.digest, blob.size])), transaction, appendEvent: false });
-        await context.store.appendEventInTransaction(transaction, "business.system.imported", { businessSystemId: imported.id, sourceSchema: PLATFORM_BACKUP_FORMAT });
-        results.push(imported);
-      }
-      return results;
-    });
-    return { imported, blobs: manifest.blobs.length };
-  } catch (error) {
-    for (const digest of createdBlobs) { try { await context.blob.remove?.(digest); } catch { /* preserve original failure */ } }
-    throw error;
+  const root = resolve(destination);
+  const documents = await Promise.all(manifest.systems.map(async ({ path }) => {
+    const document = JSON.parse(await readFile(join(root, path), "utf8")) as Record<string, unknown>;
+    validatePortableBusinessDocument(document, context.validateGraph);
+    return document;
+  }));
+  // CAS objects can be shared by restores using independent state databases.
+  // Only a collector with that full reference scope can safely delete an object.
+  for (const blob of manifest.blobs) {
+    await installPortableBlob(context.blob, join(root, blob.path), blob);
   }
+  const registries = await Promise.all(documents.map((document) => installPortableRegistry(document, context.root, context.blob)));
+  const blobSizes = new Map(manifest.blobs.map((blob) => [blob.digest, blob.size]));
+  const imported = await context.store.transaction(async (transaction) => {
+    const results: Array<{ id: string; name: string }> = [];
+    for (const [index, document] of documents.entries()) {
+      const imported = await importAsyncBusinessSystem(context.store, document, {
+        blobSizes, transaction, appendEvent: false, registryRoot: registries[index], requireAcceptance: true,
+      });
+      await context.store.appendEventInTransaction(transaction, "business.system.imported", { businessSystemId: imported.id, sourceSchema: PLATFORM_BACKUP_FORMAT });
+      results.push(imported);
+    }
+    return results;
+  });
+  return { imported, blobs: manifest.blobs.length };
 }

@@ -2,7 +2,8 @@ import type { Context } from "./context";
 import { governanceLimits } from "./change-facts";
 import { JobStore } from "./jobs";
 import { RunStore } from "./runs";
-import { canonicalJson, digestBytes, utcIso } from "./foundation";
+import { writeGovernanceEvent } from "./event-sequence";
+import { digestBytes, utcIso } from "./foundation";
 import { buildInClause } from "../sql";
 import { hasTable } from "./schema";
 
@@ -29,7 +30,7 @@ export class GovernanceSafeMode {
     ).get();
     if (!row) return { on: false, level: 0, since: null, until: null };
     const { on_flag, ...status } = row;
-    return { ...status, on: on_flag === 1 };
+    return { ...status, level: Number(status.level), on: Number(on_flag) === 1 };
   }
 
   evaluate(): SafeModeStatus {
@@ -59,8 +60,7 @@ export class GovernanceSafeMode {
         db.query("INSERT INTO governance_mode (id, level, since, until, on_flag) VALUES (1, ?, ?, ?, ?)")
           .run(next.level, next.since, next.until, Number(next.on));
       }
-      db.query("INSERT INTO events (id,at,kind,job_id,data) VALUES (?,?,'governance.safe_mode',NULL,?)")
-        .run(ids.new("ev"), at, canonicalJson({ ...next, reason }));
+      writeGovernanceEvent(db, ids.new("ev"), at, "governance.safe_mode", { ...next, reason });
       return next;
     }).immediate();
   }

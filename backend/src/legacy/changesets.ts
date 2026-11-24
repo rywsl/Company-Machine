@@ -4,6 +4,7 @@ import { validate } from "../../mrl/factory/schema";
 import { governanceLimits, object } from "./change-facts";
 import type { Context } from "./context";
 import { FactoryError } from "./errors";
+import { writeGovernanceEvent } from "./event-sequence";
 import { canonicalBytes, canonicalJson, digestBytes, parseDuration, utcIso } from "./foundation";
 import type { EpochStore } from "./registry-epochs";
 import type { Snapshot } from "./snapshot";
@@ -32,7 +33,7 @@ const gitObjectId = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const allowedSlo = new Set(["success_rate", "gate_reject_rate", "cost_per_run_usd"]);
 
 function decodeRow(row: ChangeSetRow): ChangeSet {
-  return { ...row, document: JSON.parse(row.document), report: JSON.parse(row.report || "{}") };
+  return { ...row, reviews_required: Number(row.reviews_required), document: JSON.parse(row.document), report: JSON.parse(row.report || "{}") };
 }
 
 function checkDocument(document: unknown): { document: Data; base: string; intent: string } {
@@ -92,6 +93,8 @@ async function git(registry: string, args: string[], timeoutMs: number, environm
 
 export class ChangeSetStore {
   constructor(readonly context: Context, readonly epochs: EpochStore) {
+    const mysql = context.db.dialect === "mysql";
+    const reviewKey = mysql ? "VARCHAR(128)" : "TEXT";
     context.db.exec(`
       CREATE TABLE IF NOT EXISTS changesets (
         id TEXT PRIMARY KEY, base_epoch TEXT NOT NULL, source_commit TEXT NOT NULL, "commit" TEXT NOT NULL UNIQUE,
@@ -100,10 +103,10 @@ export class ChangeSetStore {
         stage_started_at TEXT, activated_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS changesets_state ON changesets(state);
-      CREATE INDEX IF NOT EXISTS changesets_activated ON changesets(activated_at);
+      CREATE INDEX IF NOT EXISTS changesets_activated ON changesets(activated_at${mysql ? "(64)" : ""});
       CREATE TABLE IF NOT EXISTS reviews (
-        id TEXT PRIMARY KEY, changeset_id TEXT NOT NULL REFERENCES changesets(id),
-        runtime TEXT NOT NULL, runtime_digest TEXT NOT NULL, verdict TEXT NOT NULL,
+        id TEXT PRIMARY KEY, changeset_id ${reviewKey} NOT NULL REFERENCES changesets(id),
+        runtime ${reviewKey} NOT NULL, runtime_digest TEXT NOT NULL, verdict TEXT NOT NULL,
         note TEXT NOT NULL, by TEXT NOT NULL, at TEXT NOT NULL,
         UNIQUE(changeset_id, runtime)
       );
@@ -157,8 +160,7 @@ export class ChangeSetStore {
         db.query("INSERT INTO reviews (id,changeset_id,runtime,runtime_digest,verdict,note,by,at) VALUES (?,?,?,?,?,?,?,?)")
           .run(reviewId, id, runtime, digest, review.verdict, review.note, review.by, at);
       }
-      db.query("INSERT INTO events (id, at, kind, job_id, data) VALUES (?, ?, 'changeset.review', NULL, ?)")
-        .run(ids.new("ev"), at, canonicalJson({ id, review: reviewId, runtime, verdict: review.verdict }));
+      writeGovernanceEvent(db, ids.new("ev"), at, "changeset.review", { id, review: reviewId, runtime, verdict: review.verdict });
       return reviewId;
     }).immediate();
   }
@@ -183,8 +185,7 @@ export class ChangeSetStore {
       }
       const at = utcIso(clock.now());
       db.query("UPDATE changesets SET state='withdrawn', updated_at=? WHERE id=?").run(at, id);
-      db.query("INSERT INTO events (id, at, kind, job_id, data) VALUES (?, ?, 'changeset.state', NULL, ?)")
-        .run(ids.new("ev"), at, canonicalJson({ id, from: current.state, to: "withdrawn", code: "WITHDRAWN", by }));
+      writeGovernanceEvent(db, ids.new("ev"), at, "changeset.state", { id, from: current.state, to: "withdrawn", code: "WITHDRAWN", by });
       return this.get(id);
     }).immediate();
   }
@@ -232,8 +233,7 @@ export class ChangeSetStore {
           (id, base_epoch, source_commit, "commit", state, proposer, proposer_runtime, document, created_at, updated_at)
           VALUES (?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?)`)
           .run(id, active, source, commit, options.by, runtime, canonicalJson(checked.document), now, now);
-        db.query("INSERT INTO events (id, at, kind, job_id, data) VALUES (?, ?, 'changeset.proposed', NULL, ?)")
-          .run(ids.new("ev"), now, canonicalJson({ id, base_epoch: active, source_commit: source, commit, by: options.by }));
+        writeGovernanceEvent(db, ids.new("ev"), now, "changeset.proposed", { id, base_epoch: active, source_commit: source, commit, by: options.by });
       }).immediate();
     } catch (error) {
       await git(this.epochs.registry, ["update-ref", "-d", ref, commit], Math.min(seconds * 1_000, 5_000)).catch(() => {});

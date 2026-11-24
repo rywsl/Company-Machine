@@ -1,11 +1,23 @@
 # 当前代码断点与未闭环清单
 
-截至 2026-11-25，审计基线为 `main` 的 `26c513f`。预配置 Registry 脚本产线已在真实 Kiri 跑通开单、Gate、封存和下载。DeepSeek Foreman 也已通过 PostgreSQL 生产入口完成一次真实模型轮次。项目仍无法从常规接入稳定走到首次开工、无人恢复、外部交付和买方重新准入。
+初始审计基线为 `main` 的 `26c513f`。预配置 Registry 脚本产线在真实 Kiri 跑通开单、Gate、封存和下载，DeepSeek Foreman 在 PostgreSQL 生产入口完成真实模型轮次。基线的常规接入、无人恢复、外部交付和买方重新准入均有断点。后续复验结果见下节。
 
 **实测**表示该行为在前轮隔离环境中复现。**源码**表示现有实现足以定位缺口，尚无独立实验。**待验收**表示缺少对应环境或完整链路证据。编译、握手、校验、出站调用和业务终态分别核定。下表保留审计时的现象，已完成的修复见本节。
 
 - Web 服务入口现已统一提供构建产物，CLI 补齐 factory web。异步 SSE 使用持续连接。OpenBao 可用性检查验证配置的 token。相关回归随本阶段交付。
 - MySQL、PostgreSQL 空库由异步生产入口独立完成建表与启动。异步项目接入原子保存系统、默认工位、依赖和厂长轮次。Ingress 拒绝响应保持稳定，Webhook 按持久游标、退避时间、数据库认领和取消状态交付。
+
+## 修复后复验
+
+| 链路 | 结果 | 复验范围 |
+| --- | --- | --- |
+| DeepSeek Operator 生产凭据到产物 | 通过 | 从 `backend/src/index.ts` 启动生产模式，使用真实 PostgreSQL、发布版官方 ACP 和真实 DeepSeek 上游。通过 HTTP 预先填写项目密钥，常规开单返回 202，Run 完成并封存一项产物。运行时自动关联项目密钥，使用原生启动器。该轮本地 Blob 和 SecretProvider 为明确的部署覆盖项。证据 `deepseek-actual-acp/postgres-remediation-operator.jsonl`。 |
+| Registry 组合部署 | 通过 | PostgreSQL 16.16、RustFS 1.0.6 S3、OpenBao 2.7.3 KV/Transit 和 Kiri 同时工作。远程 `epoch init` 和重入恢复成功，Run 固定到同一 Git commit，两次 Gate 沙箱通过，HTTP 下载 200 且字节一致。证据 `execution/postgres-s3-openbao-kiri-remediation.json`。 |
+| Web 业务流程 | 通过 | 异步真实 Chromium 覆盖厂区范围和 SSE、失败工位定位、草稿发布与回滚、Bearer 下载、原 TAR 上传、不同目标厂区以及买方验收。API 回归校验业务包 CAS 字节一致及截断包拒绝。证据 `operator/verify-web-patch-browser.txt`、`operator/verify-web-package-browser.txt`。 |
+| 运行配置、控制和恢复 | 回归通过 | Run 保存工位、Harness profile、凭据引用和当前修订，过期领取用官方会话 ID 和固定模型继续。无有效恢复游标时保留可诊断失败。两个状态库连接实测撤销旧领取并阻止旧结果写入。补丁与重启仅重派目标工位，反馈决策并发重复仅创建一单。 [执行回归](../backend/tests/async-coordinators.test.ts) · [控制回归](../backend/tests/async-foreman-control.test.ts) |
+| 业务包和平台迁移 | 回归通过 | 真实 CLI 往返保留缺省 DAG、业务 CAS 和精确 Registry；买方通过本地资源重绑定和 Registry Gate 后准入。恢复入站及交付配置时保持禁用，买方验收完成后启用。失败恢复保留其他状态库已经采用的共享 CAS 对象。 [业务包回归](../backend/tests/business-package.test.ts) · [备份回归](../backend/tests/platform-backup.test.ts) |
+| 文件来源与普通 Operator Gate | 回归通过 | Machine 校验本地来源，Operator 启动边界取得来源的只读挂载及物料授权。声明输出 Gate 的工位执行记录类型、记录引用和实际暂存文件校验。来源测试通过注入 launcher 读取已校验的目录。 [协调器回归](../backend/tests/async-coordinators.test.ts) |
+| 其他官方 Harness | 有限实测 | 官方 Kimi 0.28.1、Qwen 0.28.4 与本地模型夹具完成协议和进程复验。DeepSeek Desktop 原生 ACP、headless 与发布版适配器均已复验。供应商账号、角色及部署环境的完整覆盖见下文。 |
 
 ## 生产入口与数据库
 
@@ -99,9 +111,10 @@
 
 ## 尚缺的验收证据
 
-- **真实生产组合。** 已实测 PostgreSQL 生产入口、OpenBao、Kiri 脚本产线和真实 DeepSeek Foreman。S3 与这些组件的同一部署运行、真实容器 Foreman 邮箱、长任务、生产故障恢复、SLO 和最终业务交付仍缺完整见证。S3 测试镜像拉取失败。 [部署说明](../deploy/README.md#L3) · [容器验收契约](../spec/system/testing.md#L91)
-- **供应商与角色覆盖。** DeepSeek Operator 的真实业务出口已证实失败。Kimi 只确认真实二进制的认证配置差异与建会话，Qwen 真实 CLI/ACP 使用本地模型夹具。ZCode 和 Pi 缺可核验真机执行。现有结果无法据此关闭这些供应商的端到端验收。 [Harness 声明](../backend/src/harness.ts#L105)
-- **标准验收覆盖边界。** 该基线已有 `verify:bun` 通过 631 项活动验收、18 项策略和 719 项 MRL，后端类型检查与 Web 构建通过。空库生产入口、真实浏览器故障反馈和真实官方模型不在同一标准命令链内。历史 M17 真实产品见证仍处待重放。 [验收入口](../tools/harness.ts#L79) · [历史见证](journal/2026-11-24-m17-replay.md#L21) · [既有登记](known-issues-2026-11-24.md)
+- **生产故障与业务时长。** 已实测生产 Registry 组合与真实 DeepSeek Operator 的各自终点。长任务、主机或容器故障下的供应商会话续接、跨主机共享状态、恢复时的容量及 SLO 仍待测。 [部署说明](../deploy/README.md) · [容器验收契约](../spec/system/testing.md)
+- **供应商与角色覆盖。** DeepSeek 官方服务通过 Foreman 和 Operator 两条实测。Kimi、Qwen 的真实二进制使用本地供应商夹具。ZCode 和 Pi 缺真机记录。机器环境中曾映射的另一枚 DeepSeek AK 已实测获得上游 401。 [Harness 声明](../backend/src/harness.ts) · [凭据解析](../backend/src/foreman-credentials.ts)
+- **治理范围。** 业务图草稿经 DAG 和工位一致性校验后可发布、追溯和回滚。Registry ChangeSet 继续负责 Registry 文件的 GoldenSet、影子执行和签核。普通业务 DAG 缺少可执行的业务样本映射和影子运行结果。 [Registry ChangeSet 回归](../backend/tests/changesets.test.ts)
+- **验收覆盖。** 标准命令覆盖活动验收、策略、MRL、类型与 Web 构建。真实数据库、Chromium 和上游模型使用独立见证，历史 M17 真实产品见证仍待重放。 [验收入口](../tools/harness.ts) · [历史见证](journal/2026-11-24-m17-replay.md) · [既有登记](known-issues-2026-11-24.md)
 
 ## 原始证据索引
 

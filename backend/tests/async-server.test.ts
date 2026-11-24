@@ -6,6 +6,7 @@ import { createHmac } from "node:crypto";
 import { createAsyncApp, startAsyncServer } from "../src/async-server";
 import { controlPlaneMode } from "../src/index";
 import { RunPlan } from "../src/legacy/runplan";
+import { acceptAsyncBusinessSystem, importAsyncBusinessSystem } from "../src/async-portability";
 
 test("production defaults to the complete control loop and opts into async workers explicitly", () => {
   expect(() => controlPlaneMode({ MAO_STORAGE_MODE: "production" })).toThrow(/MAO_ASYNC_SQL=1/);
@@ -204,6 +205,51 @@ test("createAsyncApp accepts an authenticated ingress and exposes delivery contr
     expect(status.status).toBe(200);
     expect((await status.json() as { status: string }).status).toBe("queued");
   } finally { await app.shutdown(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test("pending business acceptance blocks connector creation and delivery activation", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-connector-acceptance-"));
+  const app = createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" } });
+  const send = (path: string, method: string, input: Record<string, unknown>) =>
+    app.fetch(new Request("http://localhost" + path, { method, headers: { "content-type": "application/json" }, body: JSON.stringify(input) }));
+  try {
+    const store = await app.store;
+    const sellerProjectId = "seller-project";
+    const system = await importAsyncBusinessSystem(store, {
+      schema: "mao.business-system/1", system: { name: "Pending connectors" },
+      projects: [{ id: sellerProjectId, name: "Project" }],
+      deliveryWebhooks: [{
+        targetUrl: "https://example.com/imported", eventTypes: ["run.completed"], projectId: sellerProjectId, authKind: "bearer",
+        enabled: true, maxAttempts: 3, backoffSeconds: 2, timeoutSeconds: 10,
+      }],
+    }, { requireAcceptance: true });
+    const [project] = await store.listProjects(system.id);
+    const [subscription] = await store.listDeliveryWebhooks(system.id);
+    const base = "/api/async/business-systems/" + system.id;
+    const deliveryPath = "/api/async/delivery-webhooks/" + subscription.id;
+    const route = { route: "new-ingress", project_id: project.id, secret_ref: "vault://new-ingress" };
+    const delivery = { target_url: "https://example.com/new", event_types: ["run.completed"], secret_ref: "vault://new-delivery" };
+    for (const [path, method, payload] of [[base + "/ingress", "POST", route], [base + "/delivery-webhooks", "POST", delivery], [deliveryPath, "PATCH", { enabled: true }]] as const) {
+      const rejected = await send(path, method, payload);
+      expect(rejected.status).toBe(409);
+      expect(await rejected.json()).toMatchObject({ code: "BUSINESS_ACCEPTANCE_REQUIRED" });
+    }
+    expect((await send(deliveryPath, "PATCH", { enabled: false, max_attempts: 5 })).status).toBe(200);
+    expect((await store.getDeliveryWebhook(String(subscription.id)))?.enabled).toBe(0);
+    expect(await store.listIngressRoutes(system.id)).toHaveLength(0);
+    expect(await store.listDeliveryWebhooks(system.id)).toHaveLength(1);
+
+    const [request] = await store.listSecretRequests(project.id);
+    await app.storage.secret.put(request.vaultRef, "configured-buyer-key");
+    await store.markSecretAvailable(request.id);
+    await acceptAsyncBusinessSystem(store, system.id, app.storage.secret, async () => ({ admitted: 0 }));
+    expect((await send(deliveryPath, "PATCH", { enabled: true })).status).toBe(200);
+    expect((await send(base + "/ingress", "POST", route)).status).toBe(201);
+    expect((await send(base + "/delivery-webhooks", "POST", delivery)).status).toBe(201);
+  } finally {
+    await app.shutdown();
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
 });
 
 test("createAsyncApp keeps production business writes on the Promise-only path", async () => {

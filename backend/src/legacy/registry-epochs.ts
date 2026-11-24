@@ -2,6 +2,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, r
 import { dirname, join, resolve } from "node:path";
 import type { Context } from "./context";
 import { FactoryError } from "./errors";
+import { seedLegacyEventSequence, writeGovernanceEvent } from "./event-sequence";
 import { canonicalJson, utcIso } from "./foundation";
 import { readGovernedRegistry } from "./registry-config";
 import { loadSnapshot, Snapshot } from "./snapshot";
@@ -59,13 +60,7 @@ export class EpochStore {
       );
       CREATE TABLE IF NOT EXISTS legacy_sequences (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
     `);
-    if (!context.db.query("SELECT 1 FROM legacy_sequences WHERE name = 'events'").get()) {
-      context.db.query("INSERT INTO legacy_sequences(name,value) SELECT 'events',COALESCE(MAX(seq),0) FROM events").run();
-    }
-    const eventMax = Number(context.db.query<{ value: number }>("SELECT COALESCE(MAX(seq),0) AS value FROM events").get()?.value ?? 0);
-    if (Number(context.db.query<{ value: number }>("SELECT value FROM legacy_sequences WHERE name='events'").get()?.value ?? 0) < eventMax) {
-      context.db.query("UPDATE legacy_sequences SET value=? WHERE name='events'").run(eventMax);
-    }
+    context.db.query(seedLegacyEventSequence(context.db.dialect)).run();
   }
 
   static async open(context: Context, options: EpochOptions = {}): Promise<EpochStore> {
@@ -374,8 +369,6 @@ export class EpochStore {
 
   private event(kind: string, data: object): void {
     const { db, clock, ids } = this.context;
-    const seq = db.query<{ value: number }>("SELECT COALESCE(MAX(seq),0)+1 AS value FROM events").get()?.value ?? 1;
-    db.query("INSERT INTO events (seq,id,at,kind,job_id,data) VALUES (?, ?, ?, ?, NULL, ?)")
-      .run(seq, ids.new("ev"), utcIso(clock.now()), kind, canonicalJson(data));
+    writeGovernanceEvent(db, ids.new("ev"), utcIso(clock.now()), kind, data);
   }
 }

@@ -1,0 +1,157 @@
+import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { AsyncOperatorCoordinator } from "../src/async-coordinators";
+import { AsyncBusinessStore } from "../src/async-db";
+import { AsyncProviderStateDatabase } from "../src/state-database";
+import { BunSqliteStateProvider } from "../src/storage-bun-sql";
+
+async function factory(dsn = "sqlite://:memory:") {
+  const db = AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn }));
+  const store = await AsyncBusinessStore.open(db);
+  const system = await store.createBusinessSystem({ name: "Feedback factory" });
+  const project = await store.createProject({ businessSystemId: system.id, name: "Project" });
+  const unit = await store.createBusinessUnit({ id: "fixture-machine", businessSystemId: system.id, projectId: project.id, kind: "machine", name: "Machine", status: "ready", metadata: {} });
+  return { store, system, project, unit };
+}
+
+test("new_run converts feedback to exactly one runnable work item with its material", async () => {
+  const { store, system, project } = await factory();
+  try {
+    const material = await store.createArtifact({ projectId: project.id, kind: "input", ref: "material://notes", recordType: "material", status: "sealed", metadata: {} });
+    const feedback = "Rebuild from revised notes";
+    const queued = await store.enqueueForemanTalk({ body: feedback }, { businessSystemId: system.id, projectId: project.id, feedback, materialRefs: [material.ref] });
+    const id = queued.improvement!.id;
+    expect((await store.getTalkMessage(queued.envelope.messageId))?.metadata).toMatchObject({ improvement_id: id, material_refs: [material.ref] });
+    expect((await store.eventsAfter()).find(({ type }) => type === "business.improvement.created")?.data).toMatchObject({ id, feedback });
+    const results = await Promise.all([
+      store.planImprovement(system.id, id, { decision: "new_run" }),
+      store.planImprovement(system.id, id, { decision: "new_run" }),
+    ]);
+    const [run] = await store.listBusinessRuns(system.id);
+    expect(results.map((item) => item?.targetRunId)).toEqual([run.id, run.id]);
+    expect(await store.listBusinessRuns(system.id)).toHaveLength(1);
+    expect(results.flatMap((item) => item?.dispatchRunIds ?? [])).toEqual([run.id]);
+    expect(run).toMatchObject({ trigger: "improvement", metadata: { improvement_id: id }, status: "queued" });
+    const [pending] = await store.listUnitRuns(run.id);
+    expect(pending.inputs).toEqual([material.ref]);
+    expect(await store.listImprovements(system.id)).toMatchObject([{ targetRunId: run.id, status: "planned" }]);
+    await store.claimUnitRun(run.id, pending.unitId, "production-claim");
+    expect(await store.listImprovements(system.id)).toMatchObject([{ status: "running" }]);
+    await store.completeUnitRun(pending.id, "completed", [], undefined, "production-claim");
+    expect(await store.listImprovements(system.id)).toMatchObject([{ status: "completed" }]);
+  } finally { await store.close(); }
+});
+
+test("a worker detects its claim being revoked through a separate state connection", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-claim-fence-"));
+  const dsn = "sqlite://" + join(root, "state.db");
+  const { store, system, unit } = await factory(dsn);
+  const other = await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn })));
+  let start!: (claimId: string) => void;
+  const started = new Promise<string>((resolve) => { start = resolve; });
+  let reportAbort!: (reason: Error) => void;
+  const aborted = new Promise<Error>((resolve) => { reportAbort = resolve; });
+  const worker = new AsyncOperatorCoordinator({ store, machine: async (_runId, unitRunId, state, claimId, signal) => {
+    await new Promise<void>((resolve) => {
+      signal?.addEventListener("abort", () => {
+        reportAbort(signal.reason);
+        resolve();
+      }, { once: true });
+      start(claimId);
+    });
+    await state.completeUnitRun(unitRunId, "completed", ["stale-output"], undefined, claimId);
+  } });
+  try {
+    const run = await store.createBusinessRun({ businessSystemId: system.id });
+    const [unitRun] = await store.listUnitRuns(run.id);
+    const execution = worker.dispatch(run.id);
+    const oldClaim = await started;
+    const request = await other.createControl({ businessSystemId: system.id, targetKind: "machine", targetId: unit.id, kind: "restart", scope: "running" });
+    const applied = await other.applyControl(system.id, request.id);
+    expect(applied?.interrupted).toEqual([{ runId: run.id, unitRunId: unitRun.id, sessionId: oldClaim }]);
+    expect(await other.claimUnitRun(run.id, unit.id, "replacement")).toMatchObject({ id: unitRun.id, sessionId: "replacement" });
+    expect((await aborted).message).toBe("unit-run-claim-lost");
+    await execution;
+    expect(await other.getUnitRun(run.id, unitRun.id)).toMatchObject({ status: "running", sessionId: "replacement", outputs: [] });
+  } finally {
+    await worker.close();
+    await store.close();
+    await other.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("runtime restart aborts the selected machine worker and dispatches its replacement", async () => {
+  const { store, system, project, unit } = await factory();
+  const sibling = await store.createBusinessUnit({ id: "machine-sibling", businessSystemId: system.id, projectId: project.id, kind: "machine", name: "Sibling", status: "ready", metadata: {} });
+  const run = await store.createBusinessRun({ businessSystemId: system.id });
+  const runs = await store.listUnitRuns(run.id);
+  const target = runs.find(({ unitId }) => unit.id === unitId)!;
+  const other = runs.find(({ unitId }) => sibling.id === unitId)!;
+  let startTarget!: () => void;
+  let startSibling!: () => void;
+  let finishSibling!: () => void;
+  const targetStarted = new Promise<void>((resolve) => { startTarget = resolve; });
+  const siblingStarted = new Promise<void>((resolve) => { startSibling = resolve; });
+  const siblingReleased = new Promise<void>((resolve) => { finishSibling = resolve; });
+  let targetAttempts = 0;
+  let aborts = 0;
+  const coordinator = new AsyncOperatorCoordinator({ store, machine: async (_runId, unitRunId, state, claimId, signal) => {
+    if (unitRunId === target.id && ++targetAttempts === 1) {
+      await new Promise<void>((resolve) => {
+        signal?.addEventListener("abort", () => { aborts++; resolve(); }, { once: true });
+        startTarget();
+      });
+      return;
+    }
+    if (unitRunId === other.id) {
+      startSibling();
+      await siblingReleased;
+      signal?.throwIfAborted();
+    }
+    await state.completeUnitRun(unitRunId, "completed", [], undefined, claimId);
+  } });
+  try {
+    const dispatch = coordinator.dispatch(run.id);
+    await Promise.all([targetStarted, siblingStarted]);
+    const request = await store.createControl({ businessSystemId: system.id, targetKind: "machine", targetId: unit.id, kind: "restart", scope: "running" });
+    const result = await store.applyControl(system.id, request.id);
+    await Promise.all((result?.interrupted ?? []).map((claim) => coordinator.cancelUnitRun(claim)));
+    expect(aborts).toBe(1);
+    expect((await store.getUnitRun(run.id, other.id))?.status).toBe("running");
+    finishSibling();
+    await dispatch;
+    expect(targetAttempts).toBe(2);
+    expect((await store.getBusinessRun(run.id))?.status).toBe("completed");
+  } finally {
+    finishSibling();
+    await coordinator.close();
+    await store.close();
+  }
+});
+
+test("a runtime revision preserves the target identity and restarts only its old claim", async () => {
+  const { store, system, project, unit } = await factory();
+  try {
+    const sibling = await store.createBusinessUnit({ id: "fixture-sibling", businessSystemId: system.id, projectId: project.id, kind: "machine", name: "Sibling", status: "ready", metadata: {} });
+    const run = await store.createBusinessRun({ businessSystemId: system.id });
+    const [old, other] = await Promise.all([
+      store.claimUnitRun(run.id, unit.id, "old-machinery"),
+      store.claimUnitRun(run.id, sibling.id, "sibling-machinery"),
+    ]);
+    const revision = await store.createRevision({ businessSystemId: system.id, targetKind: "machine", targetId: unit.id, patchSummary: "Reconfigure machine", activate: false });
+    const control = await store.createControl({ businessSystemId: system.id, targetKind: "machine", targetId: unit.id, revisionId: revision.id, scope: "running", kind: "patch" });
+    expect(await store.applyControl("other-system", control.id)).toBeUndefined();
+    const applied = await store.applyControl(system.id, control.id);
+    expect(applied).toMatchObject({ status: "applied", dispatchRunIds: [run.id], interrupted: [{ runId: run.id, unitRunId: old!.id, sessionId: old!.sessionId }] });
+    expect(await store.getUnitRun(run.id, other!.id)).toMatchObject({ status: "running", sessionId: other!.sessionId });
+    expect(await store.completeUnitRun(old!.id, "completed", [], undefined, old!.sessionId)).toBeUndefined();
+    const renewed = await store.claimUnitRun(run.id, unit.id, "renewed-machinery");
+    expect(renewed).toMatchObject({ id: old!.id, unitId: unit.id, sessionId: "renewed-machinery" });
+    expect(await store.getUnitExecution(old!.id)).toMatchObject({ revision: { id: revision.id } });
+    expect(await store.applyControl(system.id, control.id)).toMatchObject({ status: "applied", dispatchRunIds: [], interrupted: [] });
+    expect(await store.listRevisions(system.id)).toMatchObject([{ id: revision.id, status: "active" }]);
+  } finally { await store.close(); }
+});

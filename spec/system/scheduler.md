@@ -325,6 +325,10 @@ Bun 用 Job 所属快照的工位、机器和 `Policy.spec.egress.providers` 匹
 
 工位在制品见第 5.3 节第 5 步。`wip.station` 可用带版本的工位引用或裸名称。裸名称匹配该工位的所有版本。未配置 `wip` 的工位不限队列长度。
 
+Promise-only Registry 入口在声明了 `scheduler.json` 时执行全局资源池、隔舱和工位在制品上限。工位认领记录按冻结快照登记请求的 CPU、内存和 GPU，数据库在同一事务内完成容量判断和认领。没有配置文件时，既有流程仍可执行，认领记录仍保存工位资源需求。
+
+异步触发器用非终态 Run 数量判断 Bean 和 cron 的创建余量。已创建的手工和业务 Run 在执行前还要取得持久的根 Run 名额，子产线继承根 Run 的名额。名额跨进程保留到终态。容器运行时暂时不可用时，Registry 工作者等待运行时恢复后继续派发。
+
 ### 5.6 cron
 
 产线集合与 `TriggerEngine` 相同：快照中 `lifecycle == active` 的 Line，按 Spec 键升序。触发器 `on: cron` 的 `schedule` 必须匹配 `^every:[0-9]+(ms|s|m|h|d)$`。时长部分交给 `parse_duration`。其他写法：写 `scheduler.cron` 失败事件，`code=CRON_INVALID`，跳过这一条，不中断其余产线。

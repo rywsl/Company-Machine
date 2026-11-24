@@ -3,7 +3,7 @@ import { lstatSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync } fr
 import { copyFile } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { FactoryError } from "./legacy/errors";
-import { canonicalJson } from "./legacy/foundation";
+import { canonicalJson, digestBytes } from "./legacy/foundation";
 import type { SqliteStore } from "./db";
 import type { BlobProvider } from "./providers";
 
@@ -58,8 +58,15 @@ export async function publishBusinessDirectory<T>(destination: string, build: (s
   const stage = mkdtempSync(prefix);
   try {
     const result = await build(stage);
-    requireFresh(target);
-    renameSync(stage, target);
+    for (let attempt = 0; ; attempt++) {
+      requireFresh(target);
+      try { renameSync(stage, target); break; }
+      catch (error) {
+        const code = (error as { code?: string }).code;
+        if (process.platform !== "win32" || attempt === 6 || !["EBUSY", "EPERM", "EACCES", "ENOTEMPTY"].includes(code ?? "")) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 25 * 2 ** attempt));
+      }
+    }
     return result;
   } finally {
     if (resolve(stage).startsWith(prefix) && dirname(resolve(stage)) + sep === parent + sep) {
@@ -90,7 +97,7 @@ export function businessPackageBlob(root: string, digest: string): string {
   return join(root, "blobs", digest.slice(7));
 }
 
-async function inspect(path: string, secrets: readonly string[] = []): Promise<FileDescription> {
+export async function inspectPortableFile(path: string, secrets: readonly string[] = []): Promise<FileDescription> {
   if (kind(path) !== "file") invalid("expected regular file");
   const hash = createHash("sha256");
   const tokens = secrets.filter(Boolean).map((secret) => Buffer.from(secret, "utf8"));
@@ -109,11 +116,26 @@ async function inspect(path: string, secrets: readonly string[] = []): Promise<F
   return { digest: `sha256:${hash.digest("hex")}`, size };
 }
 
+export async function installPortableBlob(blob: BlobProvider, source: string, expected: FileDescription): Promise<void> {
+  const actual = await inspectPortableFile(source);
+  if (actual.digest !== expected.digest || actual.size !== expected.size) invalid("source blob checksum");
+  let installed: string;
+  try {
+    installed = await blob.putFile(source);
+  } catch (error) {
+    // Another restore may have published these bytes into the same CAS.
+    const existing = await blob.get(expected.digest).catch(() => undefined);
+    if (!existing || existing.byteLength !== expected.size || digestBytes(existing) !== expected.digest) throw error;
+    installed = expected.digest;
+  }
+  if (installed !== expected.digest) invalid("installed blob checksum");
+}
+
 export async function createBusinessPackage(destination: string, document: unknown, warehouseRoot: string, secrets: readonly string[], blobProvider?: BlobProvider) {
   return publishBusinessDirectory(destination, async (stage) => {
     const doc = join(stage, documentName);
     await Bun.write(doc, `${canonicalJson(document)}\n`);
-    const description = await inspect(doc, secrets);
+    const description = await inspectPortableFile(doc, secrets);
     const digests = referencedDigests(document);
     const blobs: FileDescription[] = [];
     const cas = join(warehouseRoot, "cas");
@@ -133,7 +155,7 @@ export async function createBusinessPackage(destination: string, document: unkno
         if (kind(source) !== "file") invalid("missing CAS payload");
         await copyFile(source, destination);
       }
-      const blob = await inspect(destination, secrets);
+      const blob = await inspectPortableFile(destination, secrets);
       if (blob.digest !== digest) invalid("CAS digest mismatch");
       blobs.push(blob);
     }
@@ -189,7 +211,7 @@ export async function readBusinessPackage(directory: string) {
     const files = readdirSync(join(root, "blobs")).sort();
     if (canonicalJson(files) !== canonicalJson(closure.map((digest) => digest.slice(7)))) invalid("unexpected blob files");
     for (const blob of data.blobs) {
-      const actual = await inspect(businessPackageBlob(root, blob.digest));
+      const actual = await inspectPortableFile(businessPackageBlob(root, blob.digest));
       if (actual.digest !== blob.digest || actual.size !== blob.size) invalid("blob checksum");
     }
   }

@@ -51,6 +51,7 @@ export interface HarnessSessionRequest {
   cwd: string;
   env?: Record<string, string>;
   resumeId?: string;
+  requireSessionResume?: boolean;
   containerImage?: string;
   network?: "none" | "egress" | "bridge";
   egressBaseUrl?: string;
@@ -81,6 +82,7 @@ export function harnessFailureReason(event: HarnessEvent): string {
 
 export interface HarnessSession {
   readonly id: string;
+  readonly officialSessionId?: string;
   events(): AsyncIterable<HarnessEvent>;
   close(): Promise<void>;
 }

@@ -2,18 +2,22 @@ import { repositoryReference } from "./project-sources";
 import { webStaticResponse } from "./web-static";
 import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { AsyncBusinessStore, openAsyncBusinessStore } from "./async-db";
+import { AsyncBusinessStore, openAsyncBusinessStore, type RuntimeControlEffects } from "./async-db";
 import { createAsyncStorageProviders, closeAsyncStorage, type AsyncStorageFactoryOptions } from "./storage-factory";
 import type { AsyncStorageProviders } from "./storage-factory";
-import type { Artifact, BusinessConversion, HarnessProfile } from "./models";
+import type { Artifact, BusinessConversion, Event, HarnessProfile } from "./models";
 import { officialHarnesses, resolveHarnessExecutable } from "./harness";
+import { operatorBindingView, parseOperatorBinding } from "./operator-binding";
+
 import { verifyHarness } from "./harness-verification";
 import { AsyncIngressService } from "./ingress";
 import { AsyncDeliveryWebhookManager } from "./delivery-webhooks";
 import { createPlatformBackup, restorePlatformBackup, verifyPlatformBackup } from "./platform-backup";
+import { acceptBusinessPackageRequest, exportBusinessPackageResponse, importBusinessPackageRequest } from "./business-package-http";
 import { createAsyncDispatchers, executeAsyncMachine, type AsyncCoordinatorOptions, type AsyncLegacyRuntime } from "./async-coordinators";
 import { AsyncBusinessKernel } from "./async-kernel";
 import { createMaterialFileStage } from "./material-files";
+import { prepareProjectSources, type PrepareProjectSources } from "./project-source-mounts";
 import type { AcpSpawn } from "./acp";
 import type { OfficialSpawn } from "./harness";
 import type { RunPlan } from "./legacy/runplan";
@@ -51,6 +55,9 @@ function asyncConstitutionProjection(root: string): { available: boolean; status
     : { available: false, status: "uninitialized", epoch: null, version: null, recent_change: null };
 }
 const redactError = (value: string): string => value.replace(/(api[_-]?key|secret|token|password|authorization|cookie)\s*[:=]\s*\S+/gi, "$1=[REDACTED]").replace(/[A-Za-z]:\\[^\s]+/g, "[PATH]");
+const bindingProfiles = (profiles: Array<Record<string, unknown>>) => profiles.flatMap(({ id, role, runtime, model }) =>
+  typeof id === "string" && typeof role === "string" && typeof runtime === "string"
+    ? [{ id, role, runtime, model: typeof model === "string" ? model : "" }] : []);
 function validateAsyncGraph(value: unknown): string | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return "graph must be an object";
   const graph = value as { nodes?: unknown; edges?: unknown };
@@ -177,6 +184,7 @@ export interface AsyncDispatchers {
   operator?: (runId: string, store: AsyncBusinessStore) => Promise<void> | void;
   machine?: AsyncCoordinatorOptions["machine"];
   cancelRun?: (runId: string) => Promise<void> | void;
+  cancelUnitRun?: (claim: RuntimeControlEffects["interrupted"][number]) => Promise<void> | void;
   cancelForeman?: (inboxId: string) => Promise<void> | void;
   close?: () => Promise<void> | void;
 }
@@ -237,21 +245,33 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     },
   }));
   const legacyPromise = kernelPromise.then((kernel) => kernel.legacy);
+  const prepareSources: PrepareProjectSources = (project, settings) => prepareProjectSources(project, async (digest) => {
+    const info = await storage.blob.head(digest);
+    if (!info) return undefined;
+    return { path: await (await legacyPromise).warehouse.ensureLocal(digest), size: info.size };
+  }, [asyncRoot], { sourceCacheRoot: join(asyncRoot, "source-cache"), ...settings });
   const mailboxRequests = new WeakSet<Request>();
   const deliveryPromise = storePromise.then((store) => new AsyncDeliveryWebhookManager(store, storage.secret));
   const dispatchersPromise: Promise<AsyncDispatchers> = Promise.all([storePromise, kernelPromise]).then(([store, kernel]) => options.dispatchers ?? createAsyncDispatchers({
     store, cwd: options.cwd, spawn: options.spawn, acpSpawn: options.acpSpawn,
     ensureRuntime, readSecret: options.readSecret ?? ((ref) => storage.secret.get(ref)),
+    prepareSources,
     foremanFetch: (request) => {
       mailboxRequests.add(request);
       return fetch(request);
+    },
+    registerRepository: async ({ name, repoUrl, systemId }) => {
+      const intake = await store.onboardProject({ name, repoUrl, businessSystemId: systemId }, false);
+      const project = intake?.project;
+      return project?.businessSystemId ? { projectId: project.id, systemId: project.businessSystemId } : undefined;
     },
     materialStage: () => createMaterialFileStage(storage.blob),
     machine: async (runId, unitRunId, workerStore, claimId, signal) => {
       const run = await workerStore.getBusinessRun(runId);
       const binding = run?.metadata.kernel as { execution?: string } | undefined;
       if (binding?.execution !== "legacy") {
-        await (options.machine ?? executeAsyncMachine)(runId, unitRunId, workerStore, claimId, signal);
+        if (options.machine) await options.machine(runId, unitRunId, workerStore, claimId, signal);
+        else await executeAsyncMachine(runId, unitRunId, workerStore, claimId, prepareSources, signal);
         return;
       }
       const result = await kernel.execute(runId, unitRunId, signal, claimId);
@@ -306,6 +326,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     await business.recoverStaleForemanClaims(cutoff);
     await business.recoverStaleUnitRuns(cutoff);
     await business.resumeResourceRuns();
+    if (await business.hasRuntimeWaitingRuns()) {
+      const available = await ensureRuntime().then(() => true, () => false);
+      if (available) await business.resumeRuntimeRuns();
+    }
     await (await ingressPromise).recoverStagedRequests();
     for (const runId of await business.listRecoverableBusinessRunIds()) dispatch("operator", runId, business, dispatchers);
     if ((await business.listHarnessProfiles()).some((profile) => profile.role === "foreman") || options.dispatchers?.foreman) {
@@ -338,6 +362,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           const health = await runtime.health();
           return response({ ready: health.available, runtime: runtime.name }, health.available ? 200 : 503);
         }
+        if (method === "POST" && url.pathname === "/api/async/business-systems/import-package") {
+          if (principal?.role !== "admin") return response({ code: "FORBIDDEN_ROLE", message: "只有管理员可以导入业务包" }, 403);
+          return importBusinessPackageRequest(request, { store: business, root: asyncRoot, blob: storage.blob, secret: storage.secret, validateGraph: validateAsyncGraph });
+        }
         if (principal?.scoped && principal.role !== "admin") {
           const systemPath = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)/);
           const systemId = systemPath ? decodeURIComponent(systemPath[1]) : undefined;
@@ -352,6 +380,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         }
       const body = async () => textBody(request);
       const id = (value: string) => decodeURIComponent(value);
+      const webSystemFilter = url.searchParams.get("business_system_id");
+      const webProjectFilter = url.searchParams.get("project_id");
+      const matchesWebScope = (systemId: unknown, projectId: unknown) =>
+        (!webSystemFilter || webSystemFilter === systemId) && (!webProjectFilter || webProjectFilter === projectId);
       const visibleAsyncSystems = async () => {
         const systems = await business.listBusinessSystems();
         if (!principal?.scoped || principal.role === "admin") return systems;
@@ -396,6 +428,20 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       const roleDenied = (...roles: AuthRole[]) => !roleAllowed(...roles)
         ? response({ code: "FORBIDDEN_ROLE", message: "当前凭据角色不能执行此操作" }, 403)
         : undefined;
+      const admissionDenied = async (systemId: string) => {
+        const system = await business.getBusinessSystem(systemId);
+        return (system?.metadata.portability as { state?: string } | undefined)?.state === "needs_acceptance"
+          ? response({ code: "BUSINESS_ACCEPTANCE_REQUIRED", message: "业务系统需要在当前环境通过买方验收" }, 409) : undefined;
+      };
+      const dispatchControlEffects = async ({ interrupted, dispatchRunIds }: RuntimeControlEffects) => {
+        for (const claim of interrupted) await dispatchers.cancelUnitRun?.(claim);
+        for (const runId of new Set(dispatchRunIds)) dispatch("operator", runId, business, dispatchers);
+      };
+      const runtimeProcedureError = (error: unknown) => {
+        if (!(error instanceof Error) || !/^(?:IMPROVEMENT_[A-Z_]+|RUNTIME_[A-Z_]+|BUSINESS_ACCEPTANCE_REQUIRED)$/.test(error.message)) throw error;
+        const conflict = /(?:_PENDING|_CONFLICT|_RETRYABLE|_PLANNED|_REQUIRED|_APPLIED)$/.test(error.message);
+        return response({ code: error.message, message: error.message }, conflict ? 409 : 400);
+      };
       if (method === "POST" && url.pathname === "/api/async/runtime/ensure-ready") {
         const denied = roleDenied();
         if (denied) return denied;
@@ -409,23 +455,42 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         }
       }
       const visibleTalk = async (message: { metadata: Record<string, unknown> }) => {
-        if (!principal?.scoped || principal.role === "admin") return true;
         const projectId = typeof message.metadata.project_id === "string" ? message.metadata.project_id : undefined;
         const systemId = typeof message.metadata.business_system_id === "string" ? message.metadata.business_system_id : undefined;
+        if (!matchesWebScope(systemId, projectId)) return false;
+        if (!principal?.scoped || principal.role === "admin") return true;
         return projectId ? visibleAsyncProject(projectId) : Boolean(systemId && hasWholeSystemScope(systemId));
       };
-      const visibleForeman = async (envelope: { id: string }) => {
-        if (!principal?.scoped || principal.role === "admin") return true;
-        const messages = await business.listTalkMessages(500);
-        const message = messages.find((item) => item.metadata.inbox_id === envelope.id);
+      const visibleForeman = async (envelope: { messageId: string }) => {
+        if (!webSystemFilter && !webProjectFilter && (!principal?.scoped || principal.role === "admin")) return true;
+        const message = await business.getTalkMessage(envelope.messageId);
         return Boolean(message && await visibleTalk(message));
       };
       const visibleEvent = async (event: { data: unknown }) => {
-        if (!principal?.scoped || principal.role === "admin") return true;
         const data = event.data && typeof event.data === "object" && !Array.isArray(event.data) ? event.data as Record<string, unknown> : {};
-        const projectId = typeof data.project_id === "string" ? data.project_id : typeof data.projectId === "string" ? data.projectId : undefined;
-        const systemId = typeof data.business_system_id === "string" ? data.business_system_id : typeof data.businessSystemId === "string" ? data.businessSystemId : undefined;
+        const metadata = data.metadata && typeof data.metadata === "object" ? data.metadata as Record<string, unknown> : {};
+        const eventProject = data.project_id ?? data.projectId ?? metadata.project_id;
+        const projectId = typeof eventProject === "string" ? eventProject : undefined;
+        const eventSystem = data.business_system_id ?? data.businessSystemId ?? metadata.business_system_id;
+        const systemId = typeof eventSystem === "string" ? eventSystem : projectId ? (await business.getProject(projectId))?.businessSystemId : undefined;
+        if (!matchesWebScope(systemId, projectId)) return false;
+        if (!principal?.scoped || principal.role === "admin") return true;
         return projectId ? visibleAsyncProject(projectId) : Boolean(systemId && hasWholeSystemScope(systemId));
+      };
+      const eventPage = async (limit: number, after?: number, types?: Set<string>) => {
+        const forwards = after !== undefined;
+        let cursor = after;
+        const page: Event[] = [];
+        for (;;) {
+          const batch = forwards ? await business.eventsAfter(cursor, limit) : (await business.recentEvents(limit, cursor)).reverse();
+          for (const event of batch) {
+            if (types?.size && !types.has(event.type) || !await visibleEvent(event)) continue;
+            page.push(event);
+            if (page.length === limit) return forwards ? page : page.reverse();
+          }
+          if (batch.length < limit) return forwards ? page : page.reverse();
+          cursor = batch.at(-1)?.seq;
+        }
       };
       const legacyRun = url.pathname.match(/^\/api\/async\/legacy\/runs\/([^/]+)\/dispatch$/);
       if (legacyRun && method === "POST") {
@@ -456,7 +521,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           return response({ code: error.code, message: redactError(error.message) }, error.code === "APPROVAL_NOT_FOUND" ? 404 : 409);
         }
       }
-      const platformContext = { store: business, blob: storage.blob, readSecret: (ref: string) => storage.secret.get(ref), stateProvider: storage.config.state, blobProvider: storage.config.blob };
+      const platformContext = { store: business, blob: storage.blob, readSecret: (ref: string) => storage.secret.get(ref), stateProvider: storage.config.state, blobProvider: storage.config.blob, root: asyncRoot, validateGraph: validateAsyncGraph };
       if (url.pathname === "/api/async/platform-backups" && method === "POST") {
         const denied = roleDenied();
         if (denied) return denied;
@@ -501,6 +566,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const project = projectId ? await business.getProject(projectId) : undefined;
          if (!project || project.businessSystemId !== id(ingressSystem[1])) return response({ error: "project_id must belong to the business system" }, 400);
          if (!(await visibleAsyncProject(project.id))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该项目权限" }, 403);
+        const needsAcceptance = await admissionDenied(id(ingressSystem[1]));
+        if (needsAcceptance) return needsAcceptance;
         if (typeof input.route !== "string" || typeof input.secret_ref !== "string") return response({ error: "route and secret_ref are required" }, 400);
         if (input.input_port !== undefined && typeof input.input_port !== "string") return response({ error: "input_port must be a string" }, 400);
         try { const safeInteger = (value: unknown, fallback: number) => typeof value === "number" && Number.isSafeInteger(value) ? value : fallback; return response(await ingress.createRoute({ businessSystemId: id(ingressSystem[1]), projectId: project.id, route: input.route, sourceKind: typeof input.source_kind === "string" ? input.source_kind : "external.material", targetLine: typeof input.target_line === "string" ? input.target_line : undefined, inputPort: typeof input.input_port === "string" ? input.input_port : undefined, authKind: input.auth_kind === "hmac-sha256" ? "hmac-sha256" : "bearer", secretRef: input.secret_ref, authHeader: typeof input.auth_header === "string" ? input.auth_header.toLowerCase() : undefined, bodyLimit: safeInteger(input.body_limit, 5 * 1024 * 1024), rateLimit: safeInteger(input.rate_limit, 60), replayWindowSeconds: safeInteger(input.replay_window_seconds, 300), enabled: input.enabled !== false }), 201); }
@@ -539,76 +606,134 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const scope = await systemScope(systemId);
         return response({ items: scope.whole ? items : items.filter((item) => item.projectId && scope.projectIds.has(item.projectId)) });
       }
-      if (deliveryCollection && method === "POST") { const denied = roleDenied("operator"); if (denied) return denied; const systemId = id(deliveryCollection[1]); const input = await body(); try { const projectId = typeof input.project_id === "string" ? input.project_id : undefined; if (!hasWholeSystemScope(systemId) && (!projectId || !(await visibleAsyncProject(projectId)))) return response({ code: "FORBIDDEN_SCOPE", message: "project-only 凭据只能操作自己的项目" }, 403); if (projectId) { const project = await business.getProject(projectId); if (!project || project.businessSystemId !== systemId) return response({ error: "project_id must belong to the business system" }, 400); } const numberOrUndefined = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? value : undefined; return response(await deliveries.create({ businessSystemId: systemId, projectId, targetUrl: String(input.target_url ?? ""), eventTypes: Array.isArray(input.event_types) ? input.event_types.filter((value): value is string => typeof value === "string") : [], secretRef: String(input.secret_ref ?? ""), authKind: input.auth_kind === "bearer" ? "bearer" : "hmac-sha256", maxAttempts: numberOrUndefined(input.max_attempts), backoffSeconds: numberOrUndefined(input.backoff_seconds), timeoutSeconds: numberOrUndefined(input.timeout_seconds) }), 201); } catch (error) { return response({ code: "DELIVERY_WEBHOOK_INVALID", message: error instanceof Error ? error.message : "invalid delivery webhook" }, 400); } }
+      if (deliveryCollection && method === "POST") {
+        const denied = roleDenied("operator");
+        if (denied) return denied;
+        const systemId = id(deliveryCollection[1]);
+        const input = await body();
+        const projectId = typeof input.project_id === "string" ? input.project_id : undefined;
+        if (!hasWholeSystemScope(systemId) && (!projectId || !(await visibleAsyncProject(projectId)))) return response({ code: "FORBIDDEN_SCOPE", message: "project-only 凭据只能操作自己的项目" }, 403);
+        if (projectId) {
+          const project = await business.getProject(projectId);
+          if (!project || project.businessSystemId !== systemId) return response({ error: "project_id must belong to the business system" }, 400);
+        }
+        const needsAcceptance = await admissionDenied(systemId);
+        if (needsAcceptance) return needsAcceptance;
+        const numberOrUndefined = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? value : undefined;
+        try {
+          return response(await deliveries.create({
+            businessSystemId: systemId, projectId, targetUrl: String(input.target_url ?? ""),
+            eventTypes: Array.isArray(input.event_types) ? input.event_types.filter((value): value is string => typeof value === "string") : [],
+            secretRef: String(input.secret_ref ?? ""), authKind: input.auth_kind === "bearer" ? "bearer" : "hmac-sha256",
+            maxAttempts: numberOrUndefined(input.max_attempts), backoffSeconds: numberOrUndefined(input.backoff_seconds), timeoutSeconds: numberOrUndefined(input.timeout_seconds),
+          }), 201);
+        } catch (error) {
+          return response({ code: "DELIVERY_WEBHOOK_INVALID", message: error instanceof Error ? error.message : "invalid delivery webhook" }, 400);
+        }
+      }
       const deliveryWebhook = url.pathname.match(/^\/api\/async\/delivery-webhooks\/([^/]+)$/);
-      if (deliveryWebhook && (method === "PATCH" || method === "DELETE")) { const denied = roleDenied("operator"); if (denied) return denied; const subscription = await deliveries.get(id(deliveryWebhook[1])); if (!subscription) return response({ error: "delivery webhook was not found" }, 404); if (!hasWholeSystemScope(subscription.businessSystemId) && (!subscription.projectId || !(await visibleAsyncProject(subscription.projectId)))) return response({ code: "FORBIDDEN_SCOPE", message: "project-only 凭据只能操作自己的项目" }, 403); if (method === "PATCH") return response((await deliveries.update(id(deliveryWebhook[1]), await body())) ?? { error: "delivery webhook was not found" }, 200); return response({ deleted: await deliveries.remove(id(deliveryWebhook[1])) }); }
+      if (deliveryWebhook && (method === "PATCH" || method === "DELETE")) {
+        const denied = roleDenied("operator");
+        if (denied) return denied;
+        const subscriptionId = id(deliveryWebhook[1]);
+        const subscription = await deliveries.get(subscriptionId);
+        if (!subscription) return response({ error: "delivery webhook was not found" }, 404);
+        if (!hasWholeSystemScope(subscription.businessSystemId) && (!subscription.projectId || !(await visibleAsyncProject(subscription.projectId)))) return response({ code: "FORBIDDEN_SCOPE", message: "project-only 凭据只能操作自己的项目" }, 403);
+        if (method === "DELETE") return response({ deleted: await deliveries.remove(subscriptionId) });
+        const input = await body();
+        if (input.enabled === true) {
+          const needsAcceptance = await admissionDenied(subscription.businessSystemId);
+          if (needsAcceptance) return needsAcceptance;
+        }
+        return response((await deliveries.update(subscriptionId, input)) ?? { error: "delivery webhook was not found" }, 200);
+      }
       const deliveryPath = url.pathname.match(/^\/api\/async\/deliveries\/([^/]+)(?:\/(retry|cancel))?$/);
       if (deliveryPath && method === "GET" && !deliveryPath[2]) { const item = await deliveries.getDelivery(id(deliveryPath[1])); const subscription = item ? await deliveries.get(item.subscriptionId) : undefined; if (subscription && !hasWholeSystemScope(subscription.businessSystemId) && (!subscription.projectId || !(await visibleAsyncProject(subscription.projectId)))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该项目权限" }, 403); return response(item ?? { error: "delivery was not found" }, item ? 200 : 404); }
       if (deliveryPath && method === "POST" && deliveryPath[2]) { const denied = roleDenied("operator"); if (denied) return denied; const existing = await deliveries.getDelivery(id(deliveryPath[1])); const subscription = existing ? await deliveries.get(existing.subscriptionId) : undefined; if (subscription && !hasWholeSystemScope(subscription.businessSystemId) && (!subscription.projectId || !(await visibleAsyncProject(subscription.projectId)))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该项目权限" }, 403); const item = deliveryPath[2] === "retry" ? await deliveries.retry(id(deliveryPath[1])) : await deliveries.cancel(id(deliveryPath[1])); return item ? response(item, deliveryPath[2] === "retry" ? 202 : 200) : response({ error: "delivery was not found" }, 404); }
       const assetView = (artifact: Artifact, businessSystemId?: string) => ({
         id: artifact.id, business_system_id: businessSystemId, type: artifact.kind, record_type: artifact.recordType,
         ref: artifact.ref, title: artifact.title, description: artifact.description, summary: artifact.summary,
-        purpose: artifact.purpose, status: artifact.status, files: artifact.files ?? [], inputs: artifact.inputs ?? [],
+        purpose: artifact.purpose, status: artifact.status, files: (artifact.files ?? []).map((file) => {
+          const digest = typeof file.ref === "string" && /sha256:[0-9a-f]{64}$/.exec(file.ref)?.[0];
+          return digest ? { ...file, download: `/api/v1/projects/${encodeURIComponent(artifact.projectId)}/artifacts/${encodeURIComponent(artifact.id)}/files/${digest}` } : file;
+        }), inputs: artifact.inputs ?? [],
         outputs: artifact.outputs ?? [], lineage: artifact.lineage ?? [], sealed: artifact.status === "sealed", expired: false,
         created_at: artifact.createdAt, source: artifact.producer ? { node: artifact.producer.machine ?? artifact.producer.operator } : null,
       });
       const graphFor = async (systemId?: string) => {
+        const position = (index: number, authored?: unknown) => {
+          const value = authored as { x?: unknown; y?: unknown } | undefined;
+          return typeof value?.x === "number" && Number.isFinite(value.x) && typeof value.y === "number" && Number.isFinite(value.y)
+            ? { x: value.x, y: value.y } : { x: 60 + (index % 3) * 250, y: 60 + Math.floor(index / 3) * 150 };
+        };
         if (!systemId) {
           const systems = await business.listBusinessSystems();
-          return { scope: "factory", id: "factory", title: "Factory", nodes: systems.map((item) => ({ id: item.id, type: "workarea", group: "factory", label: item.name, status: item.status })), edges: [] };
+          return { scope: "factory", id: "factory", title: "Factory", nodes: systems.map((item, index) => ({ id: item.id, type: "workarea", group: "factory", label: item.name, status: item.status, position: position(index, item.metadata.position) })), edges: [] };
         }
         const system = await business.getBusinessSystem(systemId);
         if (!system) return undefined;
         const units = await business.listBusinessUnits(systemId);
         const authored = system.metadata.graph && typeof system.metadata.graph === "object" ? system.metadata.graph as Record<string, unknown> : {};
-        const nodes = Array.isArray(authored.nodes) && authored.nodes.length
-          ? authored.nodes.filter((node) => node && typeof node === "object").map((node: any) => ({ id: String(node.id), type: node.type === "machine" ? "machine" : "operator", group: systemId, label: String(node.label ?? units.find((unit) => unit.id === node.id)?.name ?? node.id), status: units.find((unit) => unit.id === node.id)?.status }))
-          : units.map((unit) => ({ id: unit.id, type: unit.kind, group: systemId, label: unit.name, status: unit.status }));
-        const edges = Array.isArray(authored.edges) ? authored.edges.filter((edge) => edge && typeof edge === "object").map((edge: any, index) => ({ id: String(edge.id ?? `${edge.source}-${edge.target}-${index}`), source: String(edge.source), target: String(edge.target), kind: String(edge.kind ?? "material"), status: edge.status })) : [];
+        const unitById = new Map(units.map((unit) => [unit.id, unit]));
+        const profiles = bindingProfiles(await business.listHarnessProfiles());
+        const authoredNodes = Array.isArray(authored.nodes) ? authored.nodes : units.map((unit) => ({ id: unit.id }));
+        const nodes = authoredNodes.flatMap((node: any, index) => {
+          const unit = node && unitById.get(String(node.id));
+          if (!unit) return [];
+          return [{ id: unit.id, type: unit.kind, group: systemId, label: String(node.label ?? unit.name), status: unit.status,
+            position: position(index, node.position ?? unit.metadata.position), metadata: node.metadata ?? unit.metadata,
+            ...(unit.kind === "operator" ? { operatorBinding: operatorBindingView(unit, profiles) } : {}) }];
+        });
+        const edges = Array.isArray(authored.edges) ? authored.edges.filter((edge) => edge && typeof edge === "object").map((edge: any, index) => ({ id: String(edge.id ?? `${edge.source}-${edge.target}-${index}`), source: String(edge.source), target: String(edge.target), kind: String(edge.kind ?? "material"), status: edge.status, condition: edge.condition, metadata: edge.metadata })) : [];
         return { scope: "workarea", id: system.id, title: system.name, nodes, edges, metadata: system.metadata };
       };
       const webBootstrap = async () => {
-        const systems = await visibleAsyncSystems();
-        const visibleProjectIds = new Set((await Promise.all((await business.listProjects()).map(async (project) => await visibleAsyncProject(project.id) ? project.id : undefined))).filter((value): value is string => Boolean(value)));
+        const eventCursor = await business.latestEventSequence();
+        const allSystems = await visibleAsyncSystems();
+        const systems = allSystems.filter((system) => !webSystemFilter || system.id === webSystemFilter);
+        const selectedProjects = (await business.listProjects()).filter((project) => matchesWebScope(project.businessSystemId, project.id));
+        const visibleProjectIds = new Set((await Promise.all(selectedProjects.map(async (project) => await visibleAsyncProject(project.id) ? project.id : undefined))).filter((value): value is string => Boolean(value)));
         const [assets, talk, events, signals, profiles, secrets, inbox, runGroups] = await Promise.all([
           Promise.all(systems.map((system) => business.listBusinessSystemArtifacts(system.id))).then((groups) => groups.flatMap((items, index) => items.filter((item) => visibleProjectIds.has(item.projectId)).map((item) => assetView(item, systems[index].id)))),
-          business.listTalkMessages(80).then((items) => items.filter((item) => {
-            const systemId = typeof item.metadata.business_system_id === "string" ? item.metadata.business_system_id : undefined;
-            const projectId = typeof item.metadata.project_id === "string" ? item.metadata.project_id : undefined;
-            return !principal?.scoped || (projectId ? visibleProjectIds.has(projectId) : Boolean(systemId && hasWholeSystemScope(systemId)));
-          })),
-          business.eventsAfter(0, 100).then((items) => items.filter((item) => {
-            const data = item.data && typeof item.data === "object" && !Array.isArray(item.data) ? item.data as Record<string, unknown> : {};
-            const systemId = typeof data.business_system_id === "string" ? data.business_system_id : typeof data.businessSystemId === "string" ? data.businessSystemId : undefined;
-            const projectId = typeof data.project_id === "string" ? data.project_id : typeof data.projectId === "string" ? data.projectId : undefined;
-            return !principal?.scoped || (projectId ? visibleProjectIds.has(projectId) : Boolean(systemId && hasWholeSystemScope(systemId)));
-          })),
-          business.listOperatorSignals().then((items) => principal?.scoped ? Promise.all(items.map(async (item) => {
-            if (!systems.some((system) => system.id === item.businessSystemId)) return undefined;
-            if (hasWholeSystemScope(String(item.businessSystemId))) return item;
-            return typeof item.projectId === "string" && visibleProjectIds.has(item.projectId) ? item : undefined;
-          })).then((values) => values.filter((item): item is NonNullable<typeof item> => Boolean(item))) : items),
-          business.listHarnessProfiles(), business.listSecretRequests().then((items) => principal?.scoped ? items.filter((item) => visibleProjectIds.has(item.projectId)) : items),
-          business.listForemanInbox(80).then(async (items) => principal?.scoped ? (await Promise.all(items.map(async (item) => await visibleForeman(item) ? item : undefined))).filter((item): item is NonNullable<typeof item> => Boolean(item)) : items),
+          business.listTalkMessages(80).then(async (items) => (await Promise.all(items.map(async (item) => await visibleTalk(item) ? item : undefined))).filter((item): item is NonNullable<typeof item> => Boolean(item))),
+          eventPage(100),
+          business.listOperatorSignals().then((items) => items.filter((item) => matchesWebScope(item.businessSystemId, item.projectId)
+            && (hasWholeSystemScope(String(item.businessSystemId)) || typeof item.projectId === "string" && visibleProjectIds.has(item.projectId)))),
+          business.listHarnessProfiles(), business.listSecretRequests().then((items) => items.filter((item) => visibleProjectIds.has(item.projectId))),
+          business.listForemanInbox(80).then(async (items) => (await Promise.all(items.map(async (item) => await visibleForeman(item) ? item : undefined))).filter((item): item is NonNullable<typeof item> => Boolean(item))),
           Promise.all(systems.map(async (system) => {
             const scope = await systemScope(system.id);
             const units = await business.listBusinessUnits(system.id);
-            const visibleUnitIds = new Set((scope.whole ? units : units.filter((unit) => Boolean(unit.projectId && scope.projectIds.has(unit.projectId)))).map((unit) => unit.id));
-            return visibleSystemRuns(system.id, visibleUnitIds, scope.whole);
+            const visibleUnitIds = new Set(units.filter((unit) => (!webProjectFilter || unit.projectId === webProjectFilter)
+              && (scope.whole || Boolean(unit.projectId && scope.projectIds.has(unit.projectId)))).map((unit) => unit.id));
+            return visibleSystemRuns(system.id, visibleUnitIds, scope.whole && !webProjectFilter);
           })),
         ]);
         const factoryGraph = (await graphFor()) ?? { scope: "factory", id: "factory", title: "Factory", nodes: [], edges: [] };
+        const [improvements, revisions, controls, providerHealth] = await Promise.all([
+          Promise.all(systems.map(async (system) => (await business.listImprovements(system.id)).filter((item) =>
+            matchesWebScope(system.id, item.projectId) && (hasWholeSystemScope(system.id) || Boolean(item.projectId && visibleProjectIds.has(item.projectId)))))).then((groups) => groups.flat()),
+          Promise.all(systems.filter((system) => !webProjectFilter && hasWholeSystemScope(system.id)).map((system) => business.listRevisions(system.id))).then((groups) => groups.flat()),
+          Promise.all(systems.filter((system) => !webProjectFilter && hasWholeSystemScope(system.id)).map((system) => business.listControls(system.id))).then((groups) => groups.flat()),
+          runtime.health().then((result) => result.available, () => false),
+        ]);
         const constitution = asyncConstitutionProjection(asyncRoot);
-        const allowedSystems = new Set(systems.map((system) => system.id));
+        const allowedSystems = new Set(allSystems.map((system) => system.id));
         const factory = { ...factoryGraph, nodes: factoryGraph.nodes.filter((node) => allowedSystems.has(node.id)) };
         const runs = runGroups.flat();
         const runStatus = Object.fromEntries(runs.reduce((counts, run) => counts.set(run.status, (counts.get(run.status) ?? 0) + 1), new Map<string, number>()));
         return {
-          version: "async-bun/1", eventCursor: events.at(-1)?.seq ?? 0, pendingForemanReplies: Object.fromEntries(inbox.filter((item) => item.status === "queued").map((item) => [item.id, item.text])), foremanTurns: inbox,
+          version: "async-bun/1", eventCursor, pendingForemanReplies: {}, foremanTurns: inbox,
+          businessPackages: {
+            import: roleAllowed(),
+            export: systems.filter(({ id }) => hasWholeSystemScope(id)).map(({ id }) => id),
+            accept: roleAllowed("foreman") ? systems.filter(({ id }) => hasWholeSystemScope(id)).map(({ id }) => id) : [],
+          },
           connection: { state: "connected" }, status: { at: business.timestamp(), runs: runStatus }, graph: { factory }, assets,
-          assetTotal: assets.length, assetOlderCursor: null, logs: events.map((event) => ({ id: event.id, kind: event.type, at: event.createdAt, data: event.data })), talk,
+          assetTotal: assets.length, assetOlderCursor: null, logs: events.map((event) => ({ id: event.id, seq: event.seq, kind: event.type, at: event.createdAt, data: event.data })), talk,
+          improvements, runtime_revisions: revisions, runtime_controls: controls,
           harnesses: officialHarnesses().map((item) => ({ id: item.id, name: item.displayName, kind: "agent-cli", source: "official", roles: ["operator", "foreman"], available: Boolean(Bun.which(resolveHarnessExecutable(item))), host_available: Boolean(Bun.which(resolveHarnessExecutable(item))), capabilities: { acp: item.transportPreference === "acp", resume: item.supportsResume, stream: true } })),
-          harness_profiles: profiles, dependencies: { harnesses: [], storage: { mode: storage.config.mode, state: await storage.state.status(), blob: storage.blob.status(), secret: storage.secret.status(), kms: storage.kms.status() } },
+          harness_profiles: profiles, dependencies: { harnesses: [], [runtime.name]: { name: runtime.name, state: providerHealth ? "online" : "offline" }, storage: { mode: storage.config.mode, state: await storage.state.status(), blob: storage.blob.status(), secret: storage.secret.status(), kms: storage.kms.status() } },
           foreman: { configured: profiles.some((profile) => profile.role === "foreman"), setup_required: !profiles.some((profile) => profile.role === "foreman"), runtime: profiles.find((profile) => profile.role === "foreman")?.runtime ?? null, model: profiles.find((profile) => profile.role === "foreman")?.model ?? null, profile: profiles.find((profile) => profile.role === "foreman") ?? null }, secrets, constitution, operator_signals: signals,
         };
       };
@@ -624,15 +749,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         return response(graph);
       }
       if (url.pathname === "/api/web/talk" && method === "GET") {
-        const systems = await visibleAsyncSystems();
-        const projects = new Set((await business.listProjects()).filter((project) => !principal?.scoped || principal.role === "admin" || principal.projects?.has("*") || principal.projects?.has(project.id) || (project.businessSystemId && explicitSystemScope(principal, project.businessSystemId))).map((project) => project.id));
         const messages = await business.listTalkMessages(listLimit(url.searchParams.get("limit"), 80));
-        return response(messages.filter((item) => {
-          if (!principal?.scoped || principal.role === "admin") return true;
-          const projectId = typeof item.metadata.project_id === "string" ? item.metadata.project_id : undefined;
-          const systemId = typeof item.metadata.business_system_id === "string" ? item.metadata.business_system_id : undefined;
-          return projectId ? projects.has(projectId) : Boolean(systemId && hasWholeSystemScope(systemId));
-        }));
+        return response((await Promise.all(messages.map(async (item) => await visibleTalk(item) ? item : undefined))).filter(Boolean));
       }
       if (url.pathname === "/api/web/talk" && method === "POST") {
         const denied = roleDenied("foreman", "operator");
@@ -667,16 +785,18 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         return response({ state: "accepted", message: queued.message, foremanTurn: { id: queued.envelope.id, messageId: queued.message.id, status: "queued", cancellable: true, queuedAt: queued.envelope.queuedAt, businessStatus: queued.envelope.businessStatus } }, 202);
       }
       if (url.pathname === "/api/web/logs" && method === "GET") {
-        const events = await business.eventsAfter(Number(url.searchParams.get("since") ?? 0), listLimit(url.searchParams.get("limit"), 100));
-        const visible = (await Promise.all(events.map(async (event) => await visibleEvent(event) ? event : undefined))).filter((event): event is NonNullable<typeof event> => Boolean(event));
-        return response(visible.map((event) => ({ id: event.id, kind: event.type, at: event.createdAt, data: event.data })));
+        const since = url.searchParams.get("since");
+        const limit = listLimit(url.searchParams.get("limit"), 100);
+        const cursor = Number(since ?? 0);
+        if (!Number.isSafeInteger(cursor) || cursor < 0) return response({ error: "invalid event cursor" }, 400);
+        const events = await eventPage(limit, since === null ? undefined : cursor);
+        return response(events.map((event) => ({ id: event.id, seq: event.seq, kind: event.type, at: event.createdAt, data: event.data })));
       }
       if (url.pathname === "/api/web/assets/page" && method === "GET") {
-        const systems = await visibleAsyncSystems();
+        const systems = (await visibleAsyncSystems()).filter((system) => !webSystemFilter || system.id === webSystemFilter);
          const assets = (await Promise.all(systems.map(async (system) => {
            const items = await business.listBusinessSystemArtifacts(system.id);
-           if (!principal?.scoped || principal.role === "admin" || hasWholeSystemScope(system.id)) return items;
-           return (await Promise.all(items.map(async (item) => await visibleAsyncProject(item.projectId) ? item : undefined))).filter((item): item is NonNullable<typeof item> => Boolean(item));
+           return (await Promise.all(items.map(async (item) => matchesWebScope(system.id, item.projectId) && await visibleAsyncProject(item.projectId) ? item : undefined))).filter((item): item is NonNullable<typeof item> => Boolean(item));
          }))).flatMap((items, index) => items.map((item) => assetView(item, systems[index].id)))
           .sort((left, right) => String(left.created_at).localeCompare(String(right.created_at)) || String(left.id).localeCompare(String(right.id)));
         const limit = listLimit(url.searchParams.get("limit"), 100);
@@ -763,6 +883,22 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         return response({ profile: requested, state: "requested" }, 202);
       }
       if (url.pathname === "/api/async/business-systems" && method === "GET") return response({ items: await visibleAsyncSystems() });
+      const packageMatch = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/(package|accept)$/);
+      if (packageMatch) {
+        const systemId = id(packageMatch[1]);
+        if (!hasWholeSystemScope(systemId)) return response({ code: "FORBIDDEN_SCOPE", message: "需要完整业务系统权限" }, 403);
+        if (method === "GET" && packageMatch[2] === "package") {
+          return exportBusinessPackageResponse(systemId, { store: business, root: asyncRoot, blob: storage.blob, secret: storage.secret });
+        }
+        if (method === "POST" && packageMatch[2] === "accept") {
+          const denied = roleDenied("foreman");
+          if (denied) return denied;
+          return acceptBusinessPackageRequest(systemId, request, {
+            store: business, secret: storage.secret, allowRegistryOverride: roleAllowed(),
+            validate: (system) => kernel.acceptPortableSystem(system),
+          });
+        }
+      }
       if (url.pathname === "/api/async/business-systems" && method === "POST") {
         const denied = roleDenied();
         if (denied) return denied;
@@ -820,7 +956,50 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
          } else if (!hasWholeSystemScope(systemId)) return response({ code: "FORBIDDEN_SCOPE", message: "project-only 凭据必须指定自己的项目" }, 403);
         return response(await business.createBusinessUnit({ id: input.id, businessSystemId: systemId, projectId, kind: input.kind as "operator" | "machine", name: input.name, harnessRuntime: typeof input.harnessRuntime === "string" ? input.harnessRuntime : typeof input.harness_runtime === "string" ? input.harness_runtime : undefined, model: typeof input.model === "string" ? input.model : undefined, machineRef: typeof input.machineRef === "string" ? input.machineRef : typeof input.machine_ref === "string" ? input.machine_ref : undefined, status: input.status === "ready" || input.status === "running" || input.status === "blocked" || input.status === "archived" ? input.status : "pending", metadata: input.metadata && typeof input.metadata === "object" ? input.metadata as Record<string, unknown> : {} }), 201);
       }
+      const bindingMatch = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/units\/([^/]+)\/binding$/);
+      if (bindingMatch && method === "PATCH") {
+        const denied = roleDenied("foreman");
+        if (denied) return denied;
+        const systemId = id(bindingMatch[1]);
+        const unitId = id(bindingMatch[2]);
+        const unit = await business.getBusinessUnit(unitId);
+        if (!unit || unit.businessSystemId !== systemId || unit.kind !== "operator") return response({ error: "operator was not found" }, 404);
+        if (!hasWholeSystemScope(systemId) && (!unit.projectId || !await visibleAsyncProject(unit.projectId))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该项目权限" }, 403);
+        const input = parseOperatorBinding(await body());
+        if (!input) return response({ error: "invalid operator binding" }, 400);
+        const updated = await business.updateOperatorBinding(systemId, unitId, input);
+        if (!updated) return response({ error: "operator was not found" }, 404);
+        const binding = operatorBindingView(updated, bindingProfiles(await business.listHarnessProfiles()));
+        await business.appendEvent("business-unit.binding.changed", { unitId, businessSystemId: systemId, projectId: unit.projectId, binding });
+        return response({ unit: updated, binding });
+      }
       const graphMatch = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/graph$/);
+      const graphReleaseMatch = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/graph\/releases(?:\/([^/]+)\/(publish|rollback))?$/);
+      if (graphReleaseMatch && (method === "GET" || method === "POST")) {
+        const systemId = id(graphReleaseMatch[1]);
+        if (!hasWholeSystemScope(systemId)) return response({ code: "FORBIDDEN_SCOPE", message: "只有业务系统范围凭据可以管理图版本" }, 403);
+        if (method === "GET" && !graphReleaseMatch[2]) {
+          const releases = await business.listGraphReleases(systemId);
+          return releases ? response(releases) : response({ error: "business system was not found" }, 404);
+        }
+        if (method !== "POST") return response({ error: "route not found" }, 404);
+        const denied = roleDenied("operator", "foreman");
+        if (denied) return denied;
+        let result: Awaited<ReturnType<AsyncBusinessStore["changeGraphRelease"]>>;
+        if (graphReleaseMatch[2]) {
+          const kind = graphReleaseMatch[3] === "publish" ? "publish" : "rollback";
+          result = await business.changeGraphRelease(systemId, { kind, id: id(graphReleaseMatch[2]) });
+        } else {
+          const input = await body();
+          const error = validateAsyncGraph(input.graph);
+          if (error) return response({ error }, 400);
+          result = await business.changeGraphRelease(systemId, { kind: "draft", graph: input.graph as Record<string, unknown> });
+        }
+        if (result.release) return response(result.release, graphReleaseMatch[2] ? 200 : 201);
+        if (result.error === "stale") return response({ code: "GRAPH_RELEASE_STALE", message: "当前生效图已经变化，请根据最新版本重新保存草稿" }, 409);
+        if (result.error === "units") return response({ code: "GRAPH_RELEASE_UNITS_INVALID", message: "图中的工位必须属于当前业务系统且类型匹配" }, 400);
+        return response({ error: "business system or graph release was not found" }, 404);
+      }
       if (graphMatch && method === "GET") {
         const systemId = id(graphMatch[1]);
         const system = await business.getBusinessSystem(systemId);
@@ -839,7 +1018,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         return response(graph ?? { nodes: visibleUnits.map((unit) => ({ id: unit.id, type: unit.kind, label: unit.name, status: unit.status })), edges: [] });
       }
       if (graphMatch && (method === "POST" || method === "PATCH")) {
-        const denied = roleDenied("operator");
+        const denied = roleDenied("operator", "foreman");
         if (denied) return denied;
         const systemId = id(graphMatch[1]);
          if (!hasWholeSystemScope(systemId)) return response({ code: "FORBIDDEN_SCOPE", message: "只有业务系统范围凭据可以修改业务图" }, 403);
@@ -847,14 +1026,9 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const graph = input.graph && typeof input.graph === "object" ? input.graph as Record<string, unknown> : input;
         const graphError = validateAsyncGraph(graph);
         if (graphError) return response({ error: graphError }, 400);
-        const units = await business.listBusinessUnits(systemId);
-        const unitById = new Map(units.map((unit) => [unit.id, unit]));
-        for (const node of (graph as { nodes: Array<{ id: string; type?: unknown }> }).nodes) {
-          const unit = unitById.get(node.id);
-          if (!unit) return response({ error: "graph nodes must reference units in the business system" }, 400);
-          if (node.type !== undefined && node.type !== unit.kind) return response({ error: "graph node type must match its business unit" }, 400);
-        }
-         const item = await business.updateBusinessSystemMetadata(systemId, { graph });
+        const result = await business.changeGraphRelease(systemId, { kind: "apply", graph });
+        if (result.error === "units") return response({ error: "graph nodes must reference matching units in the business system" }, 400);
+        const item = result.release ? await business.getBusinessSystem(systemId) : undefined;
         return item ? response(item) : response({ error: "business system was not found" }, 404);
       }
       if (url.pathname === "/api/async/projects" && method === "GET") {
@@ -1002,7 +1176,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (!(await visibleForeman(existing))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务范围权限" }, 403);
         const cancelled = await business.cancelForemanMessage(inboxId);
         if (cancelled?.status === "cancelled") await dispatchers.cancelForeman?.(inboxId);
-        return response(cancelled);
+        return response({ foremanTurn: cancelled });
       }
       const improvementMatch = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/improvements(?:\/([^/]+))?$/);
       if (improvementMatch && method === "GET") {
@@ -1023,17 +1197,45 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
            if (!project || project.businessSystemId !== systemId) return response({ code: "PROJECT_SYSTEM_MISMATCH", message: "project_id must belong to the business system" }, 400);
          }
          if (!hasWholeSystemScope(systemId) && (typeof input.project_id !== "string" || !(await visibleAsyncProject(input.project_id)))) return response({ code: "FORBIDDEN_SCOPE", message: "project-only 凭据只能操作自己的项目" }, 403);
-         return response(await business.createImprovement({ businessSystemId: systemId, projectId: input.project_id, sourceRunId: input.source_run_id, artifactRefs: input.artifact_refs, materialRefs: input.material_refs, feedback: input.feedback }), 201);
+        try {
+          const projectId = typeof input.project_id === "string" ? input.project_id : undefined;
+          const queued = await business.enqueueForemanTalk({
+            body: input.feedback.trim(), metadata: { source: "business-improvement", business_system_id: systemId, project_id: projectId },
+          }, {
+            businessSystemId: systemId, projectId,
+            sourceRunId: typeof input.source_run_id === "string" ? input.source_run_id : undefined,
+            artifactRefs: stringRefs(input.artifact_refs), materialRefs: stringRefs(input.material_refs),
+            feedback: input.feedback.trim(),
+          });
+          dispatch("foreman", queued.envelope.id, business, dispatchers);
+          return response(queued.improvement, 201);
+        } catch (error) { return runtimeProcedureError(error); }
       }
       if (improvementMatch && method === "PATCH" && improvementMatch[2]) {
         const denied = roleDenied("foreman");
         if (denied) return denied;
-         const improvementId = id(improvementMatch[2]);
-         const current = (await business.listImprovements(id(improvementMatch[1]))).find((item) => item.id === improvementId);
-         if (!current) return response({ error: "improvement was not found" }, 404);
-         if (!hasWholeSystemScope(id(improvementMatch[1])) && (typeof current.projectId !== "string" || !(await visibleAsyncProject(current.projectId)))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该项目权限" }, 403);
-         const updated = await business.updateImprovement(improvementId, await body());
-        return updated ? response(updated) : response({ error: "improvement was not found" }, 404);
+        const systemId = id(improvementMatch[1]);
+        if (!hasWholeSystemScope(systemId)) return response({ code: "FORBIDDEN_SCOPE", message: "只有业务系统范围凭据可以执行改进方案" }, 403);
+        const improvementId = id(improvementMatch[2]);
+        const current = (await business.listImprovements(systemId)).find((item) => item.id === improvementId);
+        if (!current) return response({ error: "improvement was not found" }, 404);
+        const input = await body();
+        let pin: Awaited<ReturnType<AsyncBusinessKernel["pin"]>>;
+        if (current.status === "requested" && (input.decision === "new_run" || input.decision === "combined")) {
+          const system = await business.getBusinessSystem(systemId);
+          if (!system) return response({ error: "business system was not found" }, 404);
+          const needsAcceptance = await admissionDenied(systemId);
+          if (needsAcceptance) return needsAcceptance;
+          try { pin = await kernel.pin(system, { runInputs: current.materialRefs }); }
+          catch (error) { return response({ code: "BUSINESS_KERNEL_INVALID", message: redactError(error instanceof Error ? error.message : String(error)) }, 400); }
+        }
+        try {
+          const updated = await business.planImprovement(systemId, improvementId, input, pin ? { ...pin } : undefined);
+          if (!updated) return response({ error: "improvement was not found" }, 404);
+          const { interrupted, dispatchRunIds, ...view } = updated;
+          await dispatchControlEffects({ interrupted, dispatchRunIds });
+          return response(view);
+        } catch (error) { return runtimeProcedureError(error); }
       }
       const revisionsMatch = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/runtime\/(revisions|controls)(?:\/([^/]+))?$/);
       if (revisionsMatch && method === "GET") {
@@ -1047,11 +1249,25 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const systemId = id(revisionsMatch[1]);
         if (!hasWholeSystemScope(systemId)) return response({ code: "FORBIDDEN_SCOPE", message: "只有业务系统范围凭据可以修改运行时控制" }, 403);
         const input = await body();
-        if (revisionsMatch[2] === "revisions") return response(await business.createRevision({ ...input, businessSystemId: systemId }), 201);
-        return response(await business.createControl({ ...input, businessSystemId: systemId }), 201);
+        try {
+          if (revisionsMatch[2] === "revisions") return response(await business.createRevision({ ...input, businessSystemId: systemId }), 201);
+          return response(await business.createControl({ ...input, businessSystemId: systemId }), 201);
+        } catch (error) { return runtimeProcedureError(error); }
       }
       const controlApply = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/runtime\/controls\/([^/]+)\/apply$/);
-      if (controlApply && method === "POST") { const denied = roleDenied("foreman"); if (denied) return denied; if (!hasWholeSystemScope(id(controlApply[1]))) return response({ code: "FORBIDDEN_SCOPE", message: "只有业务系统范围凭据可以应用运行时控制" }, 403); return response((await business.applyControl(id(controlApply[2]))) ?? { error: "control was not found" }, 200); }
+      if (controlApply && method === "POST") {
+        const denied = roleDenied("foreman");
+        if (denied) return denied;
+        const systemId = id(controlApply[1]);
+        if (!hasWholeSystemScope(systemId)) return response({ code: "FORBIDDEN_SCOPE", message: "只有业务系统范围凭据可以应用运行时控制" }, 403);
+        try {
+          const applied = await business.applyControl(systemId, id(controlApply[2]));
+          if (!applied) return response({ error: "control was not found" }, 404);
+          const { interrupted, dispatchRunIds, ...view } = applied;
+          await dispatchControlEffects({ interrupted, dispatchRunIds });
+          return response(view);
+        } catch (error) { return runtimeProcedureError(error); }
+      }
       const signalPath = url.pathname.match(/^\/api\/async\/operator\/signals$/);
        if (signalPath && method === "GET") { const systemId = url.searchParams.get("business_system_id"); if (systemId && !(await visibleAsyncSystem(systemId))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403); const items = await business.listOperatorSignals(systemId ?? undefined); return response({ items: principal?.scoped && principal.role !== "admin" ? (await Promise.all(items.map(async (item) => { if (!await visibleAsyncSystem(String(item.businessSystemId))) return undefined; if (hasWholeSystemScope(String(item.businessSystemId))) return item; return typeof item.projectId === "string" && await visibleAsyncProject(item.projectId) ? item : undefined; }))).filter((item): item is NonNullable<typeof item> => Boolean(item)) : items }); }
       if (signalPath && method === "POST") {
@@ -1107,6 +1323,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const input = await body();
          const system = await business.getBusinessSystem(id(systemRuns[1]));
          if (!system) return response({ error: "business system was not found" }, 404);
+         const needsAcceptance = await admissionDenied(system.id);
+         if (needsAcceptance) return needsAcceptance;
          const inputs = stringRefs(input.inputs);
          const portInputs = kernelPortInputs(input.kernel_inputs);
          if (input.kernel_inputs !== undefined && (!portInputs || !system.metadata.kernel)) {
@@ -1133,6 +1351,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
            }
            result = await business.createBusinessRunResult({ businessSystemId: system.id, trigger: typeof input.trigger === "string" ? input.trigger : "manual", metadata, externalId, idempotencyKey, inputs, dispatch: input.dispatch !== false });
         } catch (error) {
+          if (error instanceof Error && error.message === "BUSINESS_ACCEPTANCE_REQUIRED") return response({ code: "BUSINESS_ACCEPTANCE_REQUIRED", message: "业务系统需要在当前环境通过买方验收" }, 409);
           if (error instanceof Error && error.message.includes("address different business runs")) return response({ error: error.message }, 409);
           throw error;
         }
@@ -1200,38 +1419,40 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const encoder = new TextEncoder();
          let cursor = Number(request.headers.get("last-event-id") ?? url.searchParams.get("after") ?? url.searchParams.get("cursor") ?? 0);
          if (!Number.isSafeInteger(cursor) || cursor < 0) return response({ error: "invalid event cursor" }, 400);
-        const systemFilter = url.searchParams.get("business_system_id");
-        const projectFilter = url.searchParams.get("project_id");
         const typeFilter = new Set((url.searchParams.get("event_type") ?? url.searchParams.get("event_types") ?? "").split(",").map((value) => value.trim()).filter(Boolean));
-        const visible = (event: { type: string; data: unknown }) => {
-          const data = event.data && typeof event.data === "object" && !Array.isArray(event.data) ? event.data as Record<string, unknown> : {};
-          const system = typeof data.business_system_id === "string" ? data.business_system_id : typeof data.businessSystemId === "string" ? data.businessSystemId : undefined;
-          const project = typeof data.project_id === "string" ? data.project_id : typeof data.projectId === "string" ? data.projectId : undefined;
-          return (!systemFilter || system === systemFilter) && (!projectFilter || project === projectFilter) && (!typeFilter.size || typeFilter.has(event.type));
-        };
+        let disconnected = false;
         const stream = new ReadableStream<Uint8Array>({
           async start(controller) {
             try {
-              while (!request.signal.aborted) {
+              controller.enqueue(encoder.encode(": connected\n\n"));
+              let heartbeat = business.clock.now().getTime();
+              while (!disconnected && !request.signal.aborted) {
                 const events = await business.eventsAfter(cursor, 100);
-                for (const event of (await Promise.all(events.filter(visible).map(async (event) => await visibleEvent(event) ? event : undefined))).filter((event): event is NonNullable<typeof event> => Boolean(event))) {
+                for (const event of events) {
+                  if (disconnected || request.signal.aborted) break;
+                  if (typeFilter.size && !typeFilter.has(event.type) || !await visibleEvent(event)) continue;
                   controller.enqueue(encoder.encode(`id: ${event.seq}\nevent: mao.event\ndata: ${JSON.stringify({ ...(event.data && typeof event.data === "object" ? event.data : { value: event.data }), type: event.type })}\n\n`));
                 }
                 cursor = events.at(-1)?.seq ?? cursor;
+                const now = business.clock.now().getTime();
+                if (!disconnected && now - heartbeat >= 15_000) {
+                  controller.enqueue(encoder.encode(": heartbeat\n\n"));
+                  heartbeat = now;
+                }
                 await new Promise((resolve) => setTimeout(resolve, 250));
               }
-            } catch (error) { controller.error(error); }
+            } catch (error) { if (!disconnected && !request.signal.aborted) controller.error(error); }
             finally { try { controller.close(); } catch { /* client already disconnected */ } }
           },
-          cancel() {},
+          cancel() { disconnected = true; },
         });
         return new Response(stream, { headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache", connection: "keep-alive" } });
       }
       if (url.pathname === "/api/async/events" && method === "GET") {
-        const events = await business.eventsAfter(Number(request.headers.get("last-event-id") ?? url.searchParams.get("after") ?? 0), Number(url.searchParams.get("limit") ?? 100));
-        const systemFilter = url.searchParams.get("business_system_id"); const projectFilter = url.searchParams.get("project_id"); const typeFilter = new Set((url.searchParams.get("event_type") ?? url.searchParams.get("event_types") ?? "").split(",").map((value) => value.trim()).filter(Boolean));
-        const filtered = (await Promise.all(events.filter((event) => { const data = event.data && typeof event.data === "object" && !Array.isArray(event.data) ? event.data as Record<string, unknown> : {}; const system = typeof data.business_system_id === "string" ? data.business_system_id : typeof data.businessSystemId === "string" ? data.businessSystemId : undefined; const project = typeof data.project_id === "string" ? data.project_id : typeof data.projectId === "string" ? data.projectId : undefined; return (!systemFilter || system === systemFilter) && (!projectFilter || project === projectFilter) && (!typeFilter.size || typeFilter.has(event.type)); }).map(async (event) => await visibleEvent(event) ? event : undefined))).filter((event): event is NonNullable<typeof event> => Boolean(event));
-        return response({ items: filtered });
+        const cursor = Number(request.headers.get("last-event-id") ?? url.searchParams.get("after") ?? url.searchParams.get("cursor") ?? 0);
+        if (!Number.isSafeInteger(cursor) || cursor < 0) return response({ error: "invalid event cursor" }, 400);
+        const typeFilter = new Set((url.searchParams.get("event_type") ?? url.searchParams.get("event_types") ?? "").split(",").map((value) => value.trim()).filter(Boolean));
+        return response({ items: await eventPage(listLimit(url.searchParams.get("limit"), 100), cursor, typeFilter) });
       }
       if (url.pathname === "/api/async/artifacts" && method === "GET") {
         const projectId = url.searchParams.get("project_id");

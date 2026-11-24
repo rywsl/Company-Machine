@@ -45,6 +45,7 @@ export interface Graph {
 export interface EventRecord {
   id: string;
   kind: string;
+  seq?: number;
   at?: string;
   run_id?: string;
   job_id?: string;
@@ -79,6 +80,8 @@ export interface BusinessRun {
   units: UnitRun[];
 }
 
+export type BusinessRunSummary = Omit<BusinessRun, "units"> & { units?: UnitRun[] };
+
 export interface StreamEvent {
   id?: string;
   type: string;
@@ -89,6 +92,7 @@ export interface StreamEvent {
 export interface AssetRecord {
   id: string;
   business_system_id?: string;
+  project_id?: string;
   type: string;
   record_type?: "artifact" | "material" | string;
   ref?: string;
@@ -211,6 +215,7 @@ export interface OperatorSignal {
 
 export interface Bootstrap {
   version: string;
+  businessPackages?: { import: boolean; export: string[]; accept: string[] };
   eventCursor?: number;
   pendingForemanReplies?: Record<string, string>;
   foremanTurns?: ForemanTurn[];

@@ -411,7 +411,11 @@ bindings 的输入文件格式为 `{resources: {key: {kind, fingerprint, ref?, s
 
 ### 5.8 导出、校验与买家接手
 
-活动 Bun 业务包沿用 `mao.business-system/1` 业务文档。`factory business export ID --package DEST` 将该文档、文档中的 `cas://sha256:…` 引用对应的文件和 SHA-256 清单写入新目录，格式为 `mao.business-package/1`。清单声明 `protection: { mode: "plaintext", envelope: "portable" }` 和 `isolation: { scope: "business", identities: "remapped", secrets: "references-only", runtime: "reset", host: "omitted" }`。这表示包只携带业务闭包，目标平台必须重新生成业务、项目、工位和记录标识，不继承卖方运行队列、会话、主机路径、用户目录、Vault 值或容器状态。缺少 isolation 的旧版清单按这个固定的便携语义读取。未来公钥保护只能扩展 `protection` envelope，读取方必须先验证并解密整个 envelope，未知或未实现的保护模式必须拒绝导入，不能把密文当作明文解析。文件名由内容摘要确定。导出扫描所选项目已配置的密钥值，发现匹配便终止发布。注入 `BlobProvider` 时，引用文件可以直接从对象存储导出，平台不要求先复制到本地 CAS。`factory business verify PACKAGE` 检查文件集合、文档引用、大小、摘要和 isolation 契约，校验报告显示 `acceptance: "not_run"`。`factory business import PACKAGE --root NEW_ROOT` 在本地模式使用同级临时目录安装文件和业务定义。在生产模式，导入把包内 blob 写入活动 `BlobProvider`，并在目标 `StateProvider` 事务中创建新的业务系统，密钥只创建待配置申请。状态事务失败时只清理本次新写入且此前不存在的 blob，已有对象和源平台数据保持不变。买方获得新的业务和工位标识，以及待配置的密钥申请。导入的运行摘要可用于查看历史，执行队列从空状态开始。本入口提供业务定义与文件的跨工厂移交，M16 的披露审核、授权与契约验收使用以下规范。
+活动 Bun 业务包沿用 `mao.business-system/1` 业务文档。`factory business export ID --package DEST` 将该文档、文档中的 `cas://sha256:…` 引用对应的文件和 SHA-256 清单写入新目录，格式为 `mao.business-package/1`。清单声明 `protection: { mode: "plaintext", envelope: "portable" }` 和 `isolation: { scope: "business", identities: "remapped", secrets: "references-only", runtime: "reset", host: "omitted" }`。这表示包只携带业务闭包，目标平台必须重新生成业务、项目、工位和记录标识，不继承卖方运行队列、会话、主机路径、用户目录、Vault 值或容器状态。缺少 isolation 的旧版清单按这个固定的便携语义读取。未来公钥保护只能扩展 `protection` envelope，读取方必须先验证并解密整个 envelope，未知或未实现的保护模式必须拒绝导入，不能把密文当作明文解析。文件名由内容摘要确定。导出扫描所选项目已配置的密钥值，发现匹配便终止发布。注入 `BlobProvider` 时，引用文件可以直接从对象存储导出，平台不要求先复制到本地 CAS。`factory business verify PACKAGE` 检查文件集合、文档引用、大小、摘要和 isolation 契约，校验报告显示 `acceptance: "not_run"`。异步业务包包含绑定 Registry 的文件清单、Ingress 和 Delivery 配置。
+
+`factory business import PACKAGE --root NEW_ROOT` 在本地模式使用同级临时目录安装文件和业务定义。在异步生产模式，导入向活动 `BlobProvider` 发布不可变对象并安装可移植 Registry，再在目标 `StateProvider` 事务中创建业务系统及资源申请。事务失败时回滚状态。已发布的 CAS 对象可能被其他状态库引用，由覆盖全部引用的垃圾回收器清理。买方获得新的业务、工位和 Vault 引用。导入的运行摘要可用于查看历史，执行队列从空状态开始。异步导入报告 `acceptance: "needs_acceptance"`。
+
+买方配置申请的资源后，执行 `factory business accept ID [--bindings FILE]` 完成验收。绑定文件可以用 `registry_root` 指定买方 Registry 的绝对路径，并用 `kernel_inputs` 按端口绑定买方物料引用。验收冻结 Registry 并运行适用的物料 Gate。通过后开放排产并恢复原先启用的连接。M16 的披露审核、授权与契约验收使用以下规范。
 
 Bun 导出从所选工厂的 CAS 读取引用文件。CAS 目录、摘要目录及摘要分桶都必须是实际目录。遇到通过符号链接或目录联接点提供的路径时，导出失败并清理本次临时目录。
 

@@ -10,6 +10,7 @@ import { LocalProvider } from "../src/legacy/sandbox";
 import { LocalBlobProvider } from "../src/providers";
 import { AsyncProviderStateDatabase } from "../src/state-database";
 import { BunSqliteStateProvider } from "../src/storage-bun-sql";
+import type { ContainerProvider, SandboxSpec } from "../runtime/podman";
 
 test("resumes a frozen Registry through the async business kernel and publishes file grants", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-async-kernel-"));
@@ -150,9 +151,32 @@ spec:
 test("async public Run and Ingress execute a Registry station and serve the sealed output bytes", { timeout: 15_000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-async-kernel-api-"));
   const command = (name: string) => [Bun.argv[0], resolve(`tests/fakes/tools/${name}.ts`)];
-  const runtime = new LocalProvider({ "count-text": command("count_text"), "upper-text": command("upper_text") });
+  let readClaims: (() => Promise<unknown[]>) | undefined;
+  const recordedClaims: unknown[][] = [];
+  let available = false;
+  let checks = 0;
+  class ObservedProvider extends LocalProvider {
+    override async open(spec: SandboxSpec) {
+      if (spec.cpus) recordedClaims.push(await readClaims!());
+      return super.open(spec);
+    }
+  }
+  const container = new ObservedProvider({ "count-text": command("count_text"), "upper-text": command("upper_text") });
+  const runtime: ContainerProvider = new Proxy(container as ContainerProvider, {
+    get(target, key) {
+      if (key === "ensureReady") return async () => {
+        checks++;
+        return { ...await target.ensureReady(), available };
+      };
+      const value = Reflect.get(target, key);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
   const app = createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root }, runtime });
   try {
+    await Bun.write(join(root, "scheduler.json"), JSON.stringify({
+      pools: { cpu: 1, memory_mb: 256, gpu: 0 }, wip: [{ station: "upper", max: 1 }], run_cap: 1,
+    }));
     const registry = join(root, "registry");
     cpSync(resolve("tests/fixtures/registry-m2"), registry, { recursive: true });
     await Bun.write(join(registry, "lines", "api.yaml"), `apiVersion: mao/v1
@@ -167,6 +191,7 @@ spec:
     upper: {station: upper@1, in: {note: $inputs.note}}
 `);
     const store = await app.store;
+    readClaims = () => store.db.query("SELECT cpu,memory_mb,gpu,pool FROM async_schedule_claims").all();
     const system = await store.createBusinessSystem({ name: "Registry API" });
     const project = await store.createProject({ businessSystemId: system.id, name: "API project" });
     const bytes = new TextEncoder().encode("handoff\n");
@@ -193,6 +218,11 @@ spec:
     const created = await app.fetch(new Request(`http://localhost/api/v1/business-systems/${system.id}/runs`, { method: "POST", body: "{}" }));
     expect(created.status).toBe(202);
     const run = await created.json() as { id: string };
+    for (let attempt = 0; attempt < 100 && checks === 0; attempt++) await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    expect(checks).toBeGreaterThan(0);
+    expect((await store.getBusinessRun(run.id))?.status).toBe("running");
+    expect(recordedClaims).toEqual([]);
+    available = true;
     expect(await outputText(run.id)).toBe("HANDOFF\n");
 
     await store.updateBusinessSystemMetadata(system.id, { kernel: { registry_root: registry, line: "async-api@1" } });
@@ -214,6 +244,7 @@ spec:
     expect(ingress.status).toBe(202);
     const accepted = await ingress.json() as { run_id: string };
     expect(await outputText(accepted.run_id)).toBe(json.toUpperCase());
+    expect(recordedClaims).toEqual(Array.from({ length: 2 }, () => [{ cpu: 1, memory_mb: 256, gpu: 0, pool: "*" }]));
   } finally {
     await app.shutdown();
     await rm(root, { recursive: true, force: true, maxRetries: 4, retryDelay: 80 });
@@ -253,6 +284,9 @@ test("selects the governed canary and fires the active Registry triggers once", 
     const system = await store.createBusinessSystem({ name: "Governed fixture" });
     const configured = (await store.updateBusinessSystemMetadata(system.id, { kernel: { registry_root: registry, line: "note-trigger@1" } }))!;
     kernel = await AsyncBusinessKernel.open({ store, blob, root, provider: new LocalProvider() });
+    // A database written by an older governance CLI can have events beyond the counter.
+    await database.query("INSERT INTO events(seq,id,at,kind,data) VALUES (?,?,?,?,?)")
+      .run(100, "legacy-epoch-event", store.timestamp(), "epoch.pointer", "{}");
     expect(await kernel.pin(configured, { inputs: { note: "material://canary" } })).toMatchObject({ epoch: candidate });
     await database.query("UPDATE changesets SET state=?").run("shadow");
     expect(await kernel.pin(configured)).toMatchObject({ epoch: active });
@@ -266,6 +300,7 @@ test("selects the governed canary and fires the active Registry triggers once", 
     const runs = await kernel.runs.list();
     expect(runs.filter(({ line, epoch, trigger }) => line === "Line:note-trigger@1" && epoch === active && trigger.bean === bean.id)).toHaveLength(1);
     expect(runs.filter(({ line, epoch, trigger }) => line === "Line:note-every@1" && epoch === active && trigger.on === "cron")).toHaveLength(1);
+    expect(await database.query<{ seq: number }>("SELECT MIN(seq) AS seq FROM events WHERE run_id IS NOT NULL").get()).toEqual({ seq: 101 });
   } finally {
     await kernel?.close();
     await store.close();

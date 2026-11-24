@@ -6,7 +6,8 @@ import { canonicalJson, utcIso } from "./foundation";
 import { terminalStates, type Job, type JobState } from "./jobs";
 import { LineRunner } from "./line-runner";
 import type { Runner } from "./runner";
-import { AdmissionProtections, nonnegative, parseAdmission, parsePools, resources, type AdmissionConfig, type Pools, type Resources } from "./scheduler-protections";
+import { AdmissionProtections, resources, type Resources } from "./scheduler-protections";
+import { assignSchedulerPool, parseSchedulerConfig, stationDemand, type Demand, type SchedulerConfig } from "./scheduler-config";
 import type { Snapshot } from "./snapshot";
 import { TriggerEngine } from "./triggers";
 import { tableColumns } from "./schema";
@@ -22,14 +23,7 @@ type Options = {
   resolveRunner?: (epoch: string) => Promise<Runner>;
 };
 
-export interface SchedulerConfig extends AdmissionConfig {
-  pools?: Pools;
-  wip?: Array<{ station: string; max: number }>;
-  run_cap?: number | null;
-  cron?: boolean;
-}
-
-export interface Demand extends Resources { pool: string; }
+export type { Demand, SchedulerConfig } from "./scheduler-config";
 
 export interface DeadLetter {
   jobId: string;
@@ -65,33 +59,6 @@ function object(value: unknown): value is JsonObject {
 function liveProcess(pid: number): boolean {
   try { process.kill(pid, 0); return true; }
   catch (error) { return (error as { code?: string }).code !== "ESRCH"; }
-}
-
-function parseConfig(value: unknown): SchedulerConfig {
-  const invalid = (reason: string): never => {
-    throw new FactoryError("SCHEDULER_CONFIG_INVALID", "调度器配置不合法", { reason });
-  };
-  if (!object(value)) return invalid("配置必须为对象");
-  const result: SchedulerConfig = {};
-  if (value.pools !== undefined) result.pools = parsePools(value.pools, "pools");
-  if (value.wip !== undefined) {
-    if (!Array.isArray(value.wip)) return invalid("wip 必须为列表");
-    result.wip = value.wip.map((item) => {
-      if (!object(item) || typeof item.station !== "string" || !item.station || !nonnegative(item.max, true)) {
-        return invalid("wip 条目需要 station 和非负整数 max");
-      }
-      return { station: item.station, max: item.max };
-    });
-  }
-  if (value.run_cap !== undefined) {
-    if (value.run_cap !== null && !nonnegative(value.run_cap, true)) return invalid("run_cap");
-    result.run_cap = value.run_cap;
-  }
-  if (value.cron !== undefined) {
-    if (typeof value.cron !== "boolean") return invalid("cron");
-    result.cron = value.cron;
-  }
-  return { ...result, ...parseAdmission(value, result.pools) };
 }
 
 export class Scheduler {
@@ -133,7 +100,7 @@ export class Scheduler {
   }
 
   configure(config: SchedulerConfig): void {
-    this.config = parseConfig(config);
+    this.config = parseSchedulerConfig(config);
     this.demands.clear();
   }
 
@@ -147,7 +114,7 @@ export class Scheduler {
       if (error instanceof SyntaxError) throw new FactoryError("SCHEDULER_CONFIG_INVALID", "scheduler.json 不是有效 JSON", { path });
       throw error;
     }
-    this.config = parseConfig(config);
+    this.config = parseSchedulerConfig(config);
     this.demands.clear();
   }
 
@@ -157,43 +124,10 @@ export class Scheduler {
     const key = snapshot.epoch + ":" + stationKey;
     let need = this.demands.get(key);
     if (!need) {
-      need = this.stationDemand(stationKey, snapshot);
+      need = stationDemand(stationKey, snapshot);
       this.demands.set(key, need);
     }
-    const matched = config.compartments?.find((compartment) => need.pool
-      ? compartment.name === need.pool : compartment.match.line === line);
-    if (need.pool && need.pool !== "*" && !matched) {
-      throw new FactoryError("SCHEDULER_CAPACITY_UNSET", "调度隔舱未配置", { station: stationKey, pool: need.pool });
-    }
-    const demand = { ...need, pool: matched?.name ?? "*" };
-    for (const [field, resource] of resources) {
-      if (demand[field] > 0 && (config.pools?.[resource] === undefined || (matched && matched.pools[resource] === undefined))) {
-        throw new FactoryError("SCHEDULER_CAPACITY_UNSET", "调度资源容量未配置", { station: stationKey, resource, pool: demand.pool });
-      }
-    }
-    return demand;
-  }
-
-  private stationDemand(stationKey: string, snapshot: Snapshot): Resources & { pool?: string } {
-    const station = snapshot.spec(stationKey);
-    const machine = snapshot.spec(snapshot.key("Machine", station.machine));
-    const policy = snapshot.spec(snapshot.key("Policy", station.policy));
-    const declaration = { ...machine.runtime?.resources, ...policy.resources };
-    const cpu = declaration.cpus ?? 0;
-    const invalid = (key: string) => new FactoryError(
-      "SCHEDULER_RESOURCE_INVALID", "工位资源格式不合法", { station: stationKey, key },
-    );
-    if (!nonnegative(cpu)) throw invalid("cpus");
-    const ram = declaration.memory;
-    const match = typeof ram === "string" ? /^(\d+)(Mi|Gi)$/.exec(ram) : null;
-    if (ram !== undefined && ram !== 0 && !match) throw invalid("memory");
-    const memoryMb = match ? Number(match[1]) * (match[2] === "Gi" ? 1024 : 1) : 0;
-    if (!nonnegative(memoryMb, true)) throw invalid("memory");
-    const gpuValue = declaration.gpu ?? "none";
-    const gpu = typeof gpuValue === "string" ? gpuValue === "none" || gpuValue === "" ? 0 : 1 : gpuValue;
-    if (!nonnegative(gpu, true)) throw invalid("gpu");
-
-    return { cpu, memoryMb, gpu, pool: typeof policy.resources?.pool === "string" ? policy.resources.pool : undefined };
+    return assignSchedulerPool(config, stationKey, need, line);
   }
 
   enqueue(jobIds: readonly string[]): void {

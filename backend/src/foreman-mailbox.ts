@@ -2,7 +2,7 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CtlServer, type CtlResponse } from "./legacy/factoryctl";
-import { parseRepositoryRegistration, type RegisterRepository } from "./project-registration";
+import { parseRepositoryRegistration, type RegisterRepository, type RegisterRepositoryAsync } from "./project-registration";
 
 export const foremanMailboxTarget = "/mao/foreman";
 
@@ -144,13 +144,14 @@ function operation(op: string, args: Record<string, unknown>, scope: Scope): Ope
 }
 
 function reported(op: string, value: unknown): unknown {
+  const items = object(value) && Array.isArray(value.items) ? value.items : value;
   if (op === "business.units") {
-    if (!Array.isArray(value)) return [];
-    return value.filter(object).map(({ id, kind, projectId, name, status }) => ({ id, kind, projectId, name, status }));
+    if (!Array.isArray(items)) return [];
+    return items.filter(object).map(({ id, kind, projectId, name, status }) => ({ id, kind, projectId, name, status }));
   }
   if (["business.runs", "business.artifacts", "business.materials", "business.conversions", "business.improvements", "business.revisions", "business.controls"].includes(op)) {
-    if (!Array.isArray(value)) return [];
-    return value.map((item) => {
+    if (!Array.isArray(items)) return [];
+    return items.map((item) => {
       if (!object(item)) return null;
       const { id, status, trigger, ref, kind, summary, record_type: recordType, recordType: camelRecordType, units, inputs, outputs } = item;
       if (op === "business.improvements") return {
@@ -204,7 +205,7 @@ function denied(id: string, code: string, message: string): CtlResponse {
   return { id, ok: false, result: null, error: { code, message } };
 }
 
-export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, registerRepository?: RegisterRepository) {
+export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, registerRepository?: RegisterRepository | RegisterRepositoryAsync) {
   const root = mkdtempSync(join(tmpdir(), "mao-foreman-"));
   let active = true;
   let stopped: Promise<void> | undefined;
@@ -227,7 +228,7 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
           if (!registerRepository || !input || (input.systemId !== undefined && !systems.has(input.systemId))) {
             return denied(id, "FOREMAN_OPERATION_INVALID", "登记需要无凭据的仓库 URL，指定业务系统时须在当前轮范围内");
           }
-          const result = registrations.get(id) ?? registerRepository(input);
+          const result = registrations.get(id) ?? await registerRepository(input);
           if (!result) return denied(id, "FOREMAN_OPERATION_FAILED", "目标业务系统已不存在");
           registrations.set(id, result);
           systems.add(result.systemId);

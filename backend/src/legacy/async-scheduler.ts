@@ -1,11 +1,13 @@
 import type { AsyncStateDatabase } from "../state-database";
 import { FactoryError } from "./errors";
 import { canonicalJson, type Clock, type IdSource, utcIso } from "./foundation";
+import { resources, type Pools } from "./scheduler-protections";
 
 type JsonObject = Record<string, unknown>;
 type QueueRow = { job_id: string; epoch: string; station: string; line: string | null; enqueued_at: string; status: string };
 export type AsyncScheduleJob = { id: string; epoch: string; station: string; line?: string | null; state: string };
 export type AsyncClaim = { jobId: string; station: string; owner: string; cpu: number; memoryMb: number; gpu: number; pool: string };
+export type AsyncClaimLimits = { pools?: Pools; compartment?: Pools; wip?: readonly { station: string; max: number }[] };
 export type AsyncDeadLetter = { jobId: string; station: string; errorCode: string; error: JsonObject; at: string };
 export type AsyncTriggerCursor = { name: string; seq: number };
 
@@ -46,6 +48,8 @@ const insertTables = {
   async_schedule_queue: ["job_id", "epoch", "station", "line", "enqueued_at", "status"],
   async_dispatches: ["job_id", "status", "attempt", "updated_at", "error"],
   async_schedule_claims: ["job_id", "station", "owner", "cpu", "memory_mb", "gpu", "pool", "claimed_at"],
+  async_schedule_admission: ["id"],
+  async_schedule_runs: ["run_id"],
   async_dead_letters: ["job_id", "station", "error_code", "error", "at"],
   async_trigger_pending: ["seq", "bean_id"],
   async_trigger_cursors: ["name", "seq"],
@@ -78,6 +82,8 @@ export class AsyncSchedulerRepository {
     const schema = `
       CREATE TABLE IF NOT EXISTS async_schedule_queue (job_id VARCHAR(255) PRIMARY KEY, epoch VARCHAR(255) NOT NULL, station VARCHAR(255) NOT NULL, line VARCHAR(255), enqueued_at VARCHAR(64) NOT NULL, status VARCHAR(32) NOT NULL DEFAULT 'queued');
       CREATE TABLE IF NOT EXISTS async_schedule_claims (job_id VARCHAR(255) PRIMARY KEY, station VARCHAR(255) NOT NULL, owner VARCHAR(255) NOT NULL, cpu DOUBLE NOT NULL, memory_mb BIGINT NOT NULL, gpu BIGINT NOT NULL, pool VARCHAR(255) NOT NULL, claimed_at VARCHAR(64) NOT NULL);
+      CREATE TABLE IF NOT EXISTS async_schedule_admission (id INTEGER PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS async_schedule_runs (run_id VARCHAR(255) PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS async_dead_letters (job_id VARCHAR(255) PRIMARY KEY, station VARCHAR(255) NOT NULL, error_code VARCHAR(255) NOT NULL, error TEXT NOT NULL, at VARCHAR(64) NOT NULL);
       CREATE TABLE IF NOT EXISTS async_trigger_pending (seq BIGINT PRIMARY KEY, bean_id VARCHAR(255) NOT NULL UNIQUE);
       CREATE TABLE IF NOT EXISTS async_trigger_cursors (name VARCHAR(255) PRIMARY KEY, seq BIGINT NOT NULL);
@@ -93,6 +99,7 @@ export class AsyncSchedulerRepository {
       try { await this.db.exec(statement); }
       catch (error) { if (!/already exists|duplicate|exists/i.test(providerErrorText(error))) throw error; }
     }
+    await this.db.query(insertIgnore(this.db.dialect, "async_schedule_admission", ["id"])).run(1);
   }
 
   private now(): string { return utcIso(this.clock.now()); }
@@ -119,8 +126,38 @@ export class AsyncSchedulerRepository {
     return rows.map((row) => ({ id: row.job_id, epoch: row.epoch, station: row.station, line: row.line, state: row.status }));
   }
 
-  async claim(claim: AsyncClaim): Promise<boolean> {
-    return this.db.transaction(async (db) => {
+  private async admit(work: (db: AsyncStateDatabase) => Promise<boolean>): Promise<boolean> {
+    try {
+      return await this.db.transaction(async (db) => {
+        // Use a write lock so capacity checks are serialized across connections.
+        await db.query("UPDATE async_schedule_admission SET id=id WHERE id=1").run();
+        return work(db);
+      });
+    } catch (error) {
+      // SQLite may fail a concurrent write immediately. The caller will poll
+      // again, as it does when capacity is unavailable.
+      if (this.db.dialect === "sqlite" && /database is locked/i.test(providerErrorText(error))) return false;
+      throw error;
+    }
+  }
+
+  async admitRun(runId: string, limit: number): Promise<boolean> {
+    return this.admit(async (db) => {
+      await db.query("DELETE FROM async_schedule_runs WHERE NOT EXISTS (SELECT 1 FROM runs WHERE id=async_schedule_runs.run_id AND state NOT IN ('SUCCEEDED','FAILED','CANCELLED'))").run();
+      const lock = db.dialect === "sqlite" ? "" : " FOR UPDATE";
+      const admitted = await db.query<{ run_id: string }>(`SELECT run_id FROM async_schedule_runs${lock}`).all();
+      if (admitted.some(({ run_id }) => run_id === runId)) return true;
+      if (admitted.length >= limit) return false;
+      const run = await db.query("SELECT 1 FROM runs WHERE id=? AND state NOT IN ('SUCCEEDED','FAILED','CANCELLED')").get(runId);
+      if (!run) return false;
+      await db.query(insertIgnore(db.dialect, "async_schedule_runs", ["run_id"])).run(runId);
+      return true;
+    });
+  }
+
+  async claim(claim: AsyncClaim, limits?: AsyncClaimLimits): Promise<boolean> {
+    return this.admit(async (db) => {
+      if (limits && !await this.fitsLimits(db, claim, limits)) return false;
       const queued = await db.query("UPDATE async_schedule_queue SET status='claimed' WHERE job_id=? AND status='queued'").run(claim.jobId);
       if (!queued.changes) return false;
       await db.query("INSERT INTO async_schedule_claims(job_id,station,owner,cpu,memory_mb,gpu,pool,claimed_at) VALUES (?,?,?,?,?,?,?,?)")
@@ -128,6 +165,22 @@ export class AsyncSchedulerRepository {
       await db.query("UPDATE async_dispatches SET status='claimed',attempt=attempt+1,updated_at=? WHERE job_id=?").run(this.now(), claim.jobId);
       return true;
     });
+  }
+
+  private async fitsLimits(db: AsyncStateDatabase, claim: AsyncClaim, limits: AsyncClaimLimits): Promise<boolean> {
+    type Active = { station: string; pool: string; cpu: number; memory_mb: number; gpu: number };
+    const lock = db.dialect === "sqlite" ? "" : " FOR UPDATE";
+    const rows = await db.query<Active>(`SELECT station,pool,cpu,memory_mb,gpu FROM async_schedule_claims${lock}`).all();
+    const local = rows.filter(({ pool }) => pool === claim.pool);
+    for (const [field, column] of resources) {
+      const total = (claims: readonly Active[]) => claims.reduce((sum, row) => sum + Number(row[column]), 0) + claim[field];
+      const globalCap = limits.pools?.[column];
+      if (globalCap != null && total(rows) > globalCap) return false;
+      const localCap = limits.compartment?.[column];
+      if (localCap != null && total(local) > localCap) return false;
+    }
+    return (limits.wip ?? []).every(({ station, max }) =>
+      rows.filter((row) => row.station === station || row.station.split("@", 1)[0] === station).length < max);
   }
 
   async assertOwner(db: AsyncStateDatabase, jobId: string, owner: string, claimedAt?: string): Promise<boolean> {

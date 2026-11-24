@@ -118,6 +118,8 @@ Legacy station 的核心 Job 状态现在也提供 `AsyncJobRepository` Promise-
 
 `AsyncRunRepository` 为 Legacy Run 提供同一 Promise-only 边界。它覆盖 Run 创建、计划摘要校验、节点读取、事件分页、状态迁移和并发序号分配，并复用 `runs`、`run_nodes`、`run_node_jobs`、`events` 与 `legacy_sequences` 表。它不包装同步 `RunStore`，PostgreSQL、MySQL 的索引和重复迁移差异只在异步初始化边界处理。它还负责校验已编译 Planner 计划的 line、epoch 和 digest，写入 `run_plan_attachments` 并恢复附加节点。Registry 工位执行时，`AsyncBusinessKernel` 使用冻结快照编译 Planner 产出的 Plan Bean，并在封存 Job 的事务中挂接附加计划。已有冻结计划也可通过 resolver 提供。
 
+Epoch、ChangeSet、治理安全模式和异步 Registry Run 共用 `legacy_sequences` 的事件计数器。状态写入、序号分配和事件追加在同一数据库事务内完成，分配从已写入的最大序号继续兼容旧数据。
+
 `AsyncWarehouse` 为 Legacy Bean、CAS 和血缘提供 Promise-only 边界。它逐语句初始化 `beans`、`payload_files`、`seals`、`lineage` 和 `bean_labels`，兼容旧版 `payload_files.position`，并通过参数绑定执行 Bean 登记、内容寻址、列表过滤、批量封存、facts 冲突检查、血缘替换和双向遍历。`warehouse_sequences` 负责跨 provider 的封存序号，并从旧版整数 `seals.id` 的最大值继续。文件写入、物化和校验只通过活动 `BlobProvider` 或平台管理的本地 CAS 目录完成。异步 Registry 的 Runner、Gate 和 Sink 路径使用 `AsyncWarehouse`。
 
 `AsyncApprovalRepository` 为 Legacy 审批请求、幂等 request ID、决定、超时和脱敏 payload 提供 Promise-only SQL 边界。审批状态和超时使用统一参数化 Repository，生产 async facade 会初始化该边界，不能把同步 `Approvals` 注入远程 provider。

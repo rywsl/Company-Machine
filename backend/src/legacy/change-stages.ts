@@ -9,6 +9,7 @@ import { ContractRunner } from "./contract";
 import { ConversionStore } from "./conversion-requests";
 import { hasLateBlockedRuns, rebuildResolvedRuns } from "./conversion-rebuild";
 import { FactoryError } from "./errors";
+import { writeGovernanceEvent } from "./event-sequence";
 import { canonicalJson, parseDuration, utcIso } from "./foundation";
 import { Runner } from "./runner";
 import type { Snapshot } from "./snapshot";
@@ -274,8 +275,7 @@ export class ChangeSetStages {
         .run(to, canonicalJson(report), at, outcome?.tier ?? current.risk_tier, outcome?.reviews ?? current.reviews_required,
           outcome?.runtime === undefined ? current.proposer_runtime : outcome.runtime,
           stamp ? at : current.stage_started_at, stamp === "active" ? at : current.activated_at, current.id);
-      db.query("INSERT INTO events (id, at, kind, job_id, data) VALUES (?, ?, 'changeset.state', NULL, ?)")
-        .run(ids.new("ev"), at, canonicalJson({ id: current.id, from: current.state, to, code: report.code ?? null }));
+      writeGovernanceEvent(db, ids.new("ev"), at, "changeset.state", { id: current.id, from: current.state, to, code: report.code ?? null });
       return this.store.get(current.id);
     }).immediate();
   }

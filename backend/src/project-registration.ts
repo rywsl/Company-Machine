@@ -4,7 +4,9 @@ interface RepositoryRegistration {
   systemId?: string;
 }
 
-export type RegisterRepository = (input: RepositoryRegistration) => { projectId: string; systemId: string } | undefined;
+type RegisteredRepository = { projectId: string; systemId: string } | undefined;
+export type RegisterRepository = (input: RepositoryRegistration) => RegisteredRepository;
+export type RegisterRepositoryAsync = (input: RepositoryRegistration) => Promise<RegisteredRepository>;
 
 export function parseRepositoryRegistration(args: { repoUrl?: unknown; name?: unknown; systemId?: unknown }): RepositoryRegistration | undefined {
   const { repoUrl, name, systemId } = args;

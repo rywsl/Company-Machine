@@ -1,11 +1,12 @@
 import type { AsyncStateDatabase } from "../state-database";
 import { FactoryError } from "./errors";
+import { advanceLegacyEventSequence, insertLegacyEvent, seedLegacyEventSequence } from "./event-sequence";
 import { canonicalJson, digestBytes, utcIso, type Clock, type IdSource } from "./foundation";
 import { RunPlan } from "./runplan";
 import type { Job } from "./jobs";
 import type { NodeState, Run, RunEvent, RunNode, RunState } from "./runs";
 import { attachedPlanNodes } from "./dynamic-plan";
-import { assertIdentifier, insertIgnore } from "../sql";
+import { assertIdentifier } from "../sql";
 
 type PortIds = Record<string, string[]>;
 type JsonObject = Record<string, unknown>;
@@ -146,12 +147,7 @@ export class AsyncRunRepository {
       try { await this.db.exec(`ALTER TABLE ${assertIdentifier(table, "table")} ADD COLUMN ${assertIdentifier(column, "column")} ${definition}`); }
       catch (error) { if (!/duplicate column|column .* already exists|duplicate field/i.test(errorText(error))) throw error; }
     }
-    await this.db.query(insertIgnore(this.db.dialect === "postgres" ? "postgres" : this.db.dialect === "mysql" ? "mysql" : "sqlite", "legacy_sequences", ["name", "value"], ["name"], ["?", "?"])).run("events", 0);
-    const maxEvent = await this.db.query<{ value: number }>("SELECT COALESCE(MAX(seq),0) AS value FROM events").get();
-    const currentEvent = await this.db.query<{ value: number }>("SELECT value FROM legacy_sequences WHERE name=?").get("events");
-    if (Number(maxEvent?.value ?? 0) > Number(currentEvent?.value ?? 0)) {
-      await this.db.query("UPDATE legacy_sequences SET value=? WHERE name=?").run(Number(maxEvent?.value ?? 0), "events");
-    }
+    await this.db.query(seedLegacyEventSequence(this.db.dialect)).run();
   }
 
   private now(): string { return utcIso(this.clock.now()); }
@@ -476,13 +472,7 @@ export class AsyncRunRepository {
   }
 
   private async event(db: AsyncStateDatabase, runId: string, kind: string, data: JsonObject, at: string): Promise<void> {
-    await db.query(insertIgnore(db.dialect === "postgres" ? "postgres" : db.dialect === "mysql" ? "mysql" : "sqlite", "legacy_sequences", ["name", "value"], ["name"], ["?", "?"])).run("events", 0);
-    const row = await db.query<{ value: number }>(db.dialect === "postgres" || db.dialect === "mysql"
-      ? "SELECT value FROM legacy_sequences WHERE name=? FOR UPDATE"
-      : "SELECT value FROM legacy_sequences WHERE name=?").get("events");
-    const seq = Number(row?.value ?? 0) + 1;
-    if (!seq) throw new FactoryError("RUN_STATE_INVALID", "无法分配 run event 序号", { runId });
-    await db.query("UPDATE legacy_sequences SET value=? WHERE name=?").run(seq, "events");
-    await db.query("INSERT INTO events(seq,id,at,kind,job_id,data,run_id) VALUES (?,?,?,?,?,?,?)").run(seq, this.ids.new("event"), at, kind, null, canonicalJson(data), runId);
+    await db.query(advanceLegacyEventSequence).run();
+    await db.query(insertLegacyEvent).run(this.ids.new("event"), at, kind, null, canonicalJson(data), runId);
   }
 }
