@@ -15,6 +15,7 @@ declare module "bun:sqlite" {
 
   export class Database {
     constructor(path: string, options?: number | { create?: boolean; readonly?: boolean });
+    static deserialize(bytes: Uint8Array, readonly?: boolean): Database;
     exec(sql: string): void;
     transaction<T>(callback: () => T): { (): T; immediate(): T };
     prepare<T = any>(sql: string): Statement<T>;
@@ -42,7 +43,8 @@ declare module "node:crypto" {
 }
 
 declare module "node:fs" {
-  export const openSync: (path: string, flags: string) => number;
+  export const openSync: (path: string, flags: string | number) => number;
+  export const fstatSync: (fd: number) => ReturnType<typeof lstatSync>;
   export const closeSync: (fd: number) => void;
   export const rmdirSync: (path: string) => void;
   export const appendFileSync: (path: string, data: string, options?: string) => void;
@@ -78,6 +80,7 @@ declare module "node:os" {
 
 declare module "node:path" {
   export const sep: string;
+  export const parse: (path: string) => { root: string; dir: string; base: string; ext: string; name: string };
   export const isAbsolute: (path: string) => boolean;
   export const dirname: (path: string) => string;
   export const extname: (path: string) => string;
@@ -125,12 +128,16 @@ declare const Bun: {
   build(options: { entrypoints: string[]; target: "bun" }): Promise<{ outputs: Blob[] }>;
   Glob: new (pattern: string) => { match(path: string): boolean };
   YAML: { parse(source: string): unknown; stringify(value: unknown): string };
-  spawnSync(argv: string[], options?: { stdout?: "pipe" | "inherit"; stderr?: "pipe" | "inherit"; env?: Record<string, string> }): { exitCode: number; stdout: Uint8Array; stderr: Uint8Array };
+  spawnSync(argv: string[], options?: { cwd?: string; stdout?: "pipe" | "inherit"; stderr?: "pipe" | "inherit" | "ignore";
+    env?: Record<string, string | undefined>; timeout?: number }): { exitCode: number; stdout: Uint8Array; stderr: Uint8Array };
+  spawn(argv: string[], options: { cwd?: string; env?: Record<string, string | undefined>; stdout: "pipe"; stderr: "ignore" }): {
+    stdout: ReadableStream<Uint8Array>; pid: number; exitCode: number | null; exited: Promise<number>; kill(): void;
+  };
   serve(options: { port: number; hostname?: string; fetch: (request: Request, server: { timeout(request: Request, seconds: number): void }) => Response | Promise<Response> }): { url: URL; port: number; stop(): void };
   file(path: string): Blob;
   write(path: string, source: unknown): Promise<number>;
 };
-declare const process: { env: Record<string, string | undefined>; platform: string; pid: number; getuid?(): number; kill(pid: number, signal: 0): boolean; cwd(): string; exit(code?: number): never; exitCode?: number; stdout: { write(value: string): boolean }; stderr: { write(value: string): boolean } };
+declare const process: { env: Record<string, string | undefined>; execPath: string; platform: string; pid: number; getuid?(): number; kill(pid: number, signal: 0): boolean; cwd(): string; exit(code?: number): never; exitCode?: number; stdout: { write(value: string): boolean }; stderr: { write(value: string): boolean } };
 declare const Buffer: {
   from(value: any, encoding?: string): any;
   from(value: ArrayBufferLike, offset: number, length: number): any;

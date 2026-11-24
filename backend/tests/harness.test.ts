@@ -66,6 +66,37 @@ test("retains bounded redacted stderr on an official CLI failure", async () => {
   }]);
 });
 
+test("retains only the final session-matched Claude CLI cost report after reading stdout", async () => {
+  const sessionId = "claude-session";
+  const initial = { type: "system", subtype: "init", session_id: sessionId };
+  const result = { type: "result", subtype: "success", session_id: sessionId, total_cost_usd: 0.0145637 };
+  const run = async (records: unknown[], runtime: "claude-code" | "codex" = "claude-code", resumeId?: string) => {
+    const transport = new OfficialCliTransport(officialHarness(runtime)!, () => ({
+      stdout: new Response(records.map((record) => JSON.stringify(record)).join("\n")).body!,
+      exited: Promise.resolve(0),
+      kill() {},
+    }));
+    const session = await transport.start({ ...acpRequest, resumeId });
+    expect(session.reportedCost).toBeUndefined();
+    await collectPrompt(session);
+    return session.reportedCost;
+  };
+  expect(await run([initial, { ...result, total_cost_usd: 0.02 }, result])).toEqual({
+    source: "claude-cli-result", sessionId, amountMicrousd: 14564,
+  });
+  expect(await run([initial, { ...result, total_cost_usd: 0, is_error: true }])).toMatchObject({ amountMicrousd: 0 });
+  for (const invalid of [
+    { ...result, total_cost_usd: undefined, usage: { total_cost_usd: 10 } },
+    { ...result, total_cost_usd: -1 },
+    { ...result, total_cost_usd: 1e20 },
+    { ...result, total_cost_usd: "0.01" },
+    { ...result, session_id: "unrelated-session" },
+  ]) expect(await run([initial, result, invalid])).toBeUndefined();
+  expect(await run([initial, result], "codex")).toBeUndefined();
+  expect(await run([initial, result], "claude-code", "pinned-session")).toBeUndefined();
+  expect(await run([initial, { type: "assistant", message: { content: [{ text: JSON.stringify(result) }] } }])).toBeUndefined();
+});
+
 test("finds the Windows native Claude executable in PATH or next to the official npm shim", () => {
   const root = mkdtempSync(join(tmpdir(), "mao-claude-executable-"));
   try {

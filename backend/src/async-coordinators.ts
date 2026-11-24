@@ -399,6 +399,7 @@ export class AsyncForemanCoordinator {
         }
         if (event.type === "session.failed") failure = redactForemanText(harnessFailureReason(event), credential?.value);
       }
+      if (session.reportedCost && !await store.recordHarnessCostReceipt("foreman", id, claimToken, session.reportedCost)) return;
       await turn.close();
       if (failure) {
         await this.options.store.failForemanMessage(id, failure, claimToken);
@@ -777,6 +778,7 @@ export class AsyncOperatorCoordinator {
         if (event.type === "session.finished") finished = true;
       }
       await verifyOwnership();
+      if (session.reportedCost && !await store.recordHarnessCostReceipt("operator", claimed.id, claimId, session.reportedCost)) return;
       const tail = redactors.reduce((text, redactor) => redactor.write(text) + redactor.finish(), "");
       if (tail) await store.appendEvent("operator.message.delta", { runId: claimed.runId, businessSystemId: unit.businessSystemId, projectId, unitRunId: claimed.id, unitId: unit.id, sessionId: session.id, text: tail });
       const drainedSessionId = requested.size && finished && !failure && !artifacts.length ? execution.resumeId : undefined;

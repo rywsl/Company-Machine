@@ -1,5 +1,7 @@
 # M17 基础跑单与真实见证交接
 
+当前 Bun 协议入口为 `bun tools/m17-witness.ts protocol DESTINATION CONFIG`。它启动隔离的工厂 CLI 和控制面，从本次 SQLite 快照核验目标发现及新 Run 事件。配置预检用 `bun tools/m17-witness.ts preflight MODE CONFIG`，`MODE` 可以为 `protocol`、`c10` 或 `matrix`。当前协议报告范围为 `witness_protocol`，正式产品资格及多周期真实见证由 C10 和四格验收继续跟踪。 [协议回归](../backend/tests/m17-witness.test.ts)
+
 本页补清2026-11-17现场发现的两类问题：基础使用被完整验收库存混淆；两个live入口只有写blocked和抛异常，没有实际见证执行分支。用户要先使用基础跑单流水线，接入材料优先复用项目和已提供Grok上下文，不要求用户重新搜集已有配置。
 
 ## 0. 当前可执行任务：M17-13

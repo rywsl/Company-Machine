@@ -142,7 +142,9 @@ factory package import SRC ROOT --bindings FILE --by NAME [--timeout S] [--json]
 
 `--expect none` 对应 `None`，不是字符串。JSON 文件用 UTF-8 读取；命令行不接受秘密值。成功退出 0；`evaluate` 的终态 fail、`verify` 的 `ok=false` 退出 1；用法错误退出 2；其余错误沿用既有 FactoryError 呈现规则。
 
-当前 Bun 宿主入口 `factory asset put FILE --by NAME` 和 `factory knowledge authorize ID --by NAME` 支持 `factory` 范围内的 Registry 工位契约。登记冻结内容地址，授权从活动 epoch 固定工位 Gate、输出类型、校验器和样例文件摘要，并在提交时核对活动指针。工位契约可按摘要复验标准是否变化。`asset put` 也可登记 `objective`，其契约引用必须已获授权，并与 `requires` 边一起持久化。Turn 场景、带物料或执行证据的登记、试验和正式知识晋升仍需对应的运行事实接线。
+当前 Bun 宿主入口 `factory asset put FILE --by NAME` 和 `factory knowledge authorize ID --by NAME` 支持 `factory` 范围内的 Registry 工位契约。登记冻结内容地址，授权从活动 epoch 固定工位 Gate、输出类型、校验器和样例文件摘要，并在提交时核对活动指针。工位契约可按摘要复验标准是否变化。`asset put` 也可登记 `objective`，其契约引用必须已获授权，并与 `requires` 边一起持久化。
+
+宿主可用 `asset put` 登记 `factory` 或对应工位范围内的 `evidence` 资产，再用 `asset show ID` 读取登记文档。此入口接受具有终态事件的 Job，核对产出 Job 的血缘和封存记录。显式 Bean 必须属于引用 Job 的输入或输出。登记同时核对关联物料的封存、过期及 CAS 文件存在性和大小，并保存 Job、关联物料和未释放资产的引用边。内容地址、引用边和 `asset.created` 事件一起提交。目录保留、依赖闭包、Turn 试验和正式知识晋升另有运行时要求。
 
 MCP 新工具（仅 assets 已启用时加入 tools/list；未启用时保持旧工具表）：
 
