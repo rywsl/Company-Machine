@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { validate } from "../../mrl/factory/schema";
 import { governanceLimits, object } from "./change-facts";
+import { ChangeStageLease, initChangeStageLeases } from "./change-stage-lease";
 import type { Context } from "./context";
 import { FactoryError } from "./errors";
 import { writeGovernanceEvent } from "./event-sequence";
@@ -11,6 +12,7 @@ import type { Snapshot } from "./snapshot";
 
 type Data = Record<string, unknown>;
 type Review = { runtime: string; verdict: string; note: string; by: string };
+type Signoff = { decision: "approve" | "deny"; by: string; note: string; at: string };
 interface ChangeSetRow {
   id: string;
   base_epoch: string;
@@ -111,6 +113,10 @@ export class ChangeSetStore {
         note TEXT NOT NULL, by TEXT NOT NULL, at TEXT NOT NULL,
         UNIQUE(changeset_id, runtime)
       );
+      CREATE TABLE IF NOT EXISTS changeset_signoffs (
+        changeset_id VARCHAR(128) PRIMARY KEY, decision VARCHAR(16) NOT NULL CHECK (decision IN ('approve', 'deny')),
+        "by" TEXT NOT NULL, note TEXT NOT NULL, at VARCHAR(64) NOT NULL
+      );
     `);
   }
 
@@ -125,6 +131,32 @@ export class ChangeSetStore {
     const rows = state === undefined ? db.query<ChangeSetRow>("SELECT * FROM changesets ORDER BY id").all()
       : db.query<ChangeSetRow>("SELECT * FROM changesets WHERE state = ? ORDER BY id").all(state);
     return rows.map(decodeRow);
+  }
+
+  signoffOf(id: string): Signoff | undefined {
+    return this.context.db.query<Signoff>('SELECT decision,"by",note,at FROM changeset_signoffs WHERE changeset_id=?').get(id) ?? undefined;
+  }
+
+  signoff(id: string, decision: string, by: string, note: string): ChangeSet {
+    const { db, ids, clock } = this.context;
+    this.get(id);
+    initChangeStageLeases(db);
+    const lease = ChangeStageLease.acquire(db, id);
+    if (!lease) throw new FactoryError("CHANGESET_STATE_INVALID", "变更已有推进进程", { id });
+    try {
+      return lease.write(() => {
+        const change = this.get(id);
+        if (change.state !== "verified") throw new FactoryError("CHANGESET_STATE_INVALID", "当前状态不能签核", { id, state: change.state });
+        const reason = !/^human:\S+$/u.test(by) ? "by" : decision !== "approve" && decision !== "deny" ? "decision"
+          : Array.from(note).length > 2000 ? "note" : undefined;
+        if (reason) throw new FactoryError("SIGNOFF_INVALID", "人工签核不合法", { id, reason });
+        if (this.signoffOf(id)) throw new FactoryError("CHANGESET_STATE_INVALID", "变更已有人工签核", { id });
+        const at = utcIso(clock.now());
+        db.query('INSERT INTO changeset_signoffs (changeset_id,decision,"by",note,at) VALUES (?,?,?,?,?)').run(id, decision, by, note, at);
+        writeGovernanceEvent(db, ids.new("ev"), at, "changeset.signoff", { id, decision, by });
+        return change;
+      });
+    } finally { lease.close(); }
   }
 
   async addReview(id: string, review: Review): Promise<string> {

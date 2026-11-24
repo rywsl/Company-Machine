@@ -1,7 +1,10 @@
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import type { ContainerProvider } from "../../runtime/podman";
 import { selectedContainerProvider } from "../../runtime/selected";
 import { governanceLimits, object } from "./change-facts";
 import { GovernanceSafeMode, runMetrics, sloViolation } from "./change-rollout";
+import { changeSignoffPolicy, type ChangeSignoffMode } from "./change-signoff";
 import { ChangeStageLease, initChangeStageLeases } from "./change-stage-lease";
 import { runShadowWith, type ShadowExecution } from "./change-shadow";
 import { verificationReject, verifyChangeSet, type VerificationContracts, type VerificationOutcome } from "./change-verification";
@@ -147,13 +150,11 @@ export class ChangeSetStages {
   private async shadow(lease: ChangeStageLease, change: ChangeSet): Promise<ChangeSet> {
     const { epochs, context } = this.store;
     if (this.safeModeHolds(change)) return lease.write(() => this.wait(change, "safe-mode"));
-    const candidateRef = epochs.pointers().candidate;
     if (change.base_epoch !== epochs.current()) {
       const rejected = lease.write(() => this.rejectStale(change));
       await epochs.syncRefs();
       return rejected;
     }
-    if (candidateRef && candidateRef !== change.commit) return lease.write(() => this.wait(change, "queued"));
     const active = await epochs.materialize(change.base_epoch);
     const candidate = await epochs.materialize(change.commit);
     const rollout = object(object(change.document.spec).rollout);
@@ -162,8 +163,21 @@ export class ChangeSetStages {
     const claimed = lease.write(() => {
       if (this.safeModeHolds(change)) return { change: this.wait(change, "safe-mode"), run: false };
       if (epochs.current() !== change.base_epoch) return { change: this.rejectStale(change), run: false };
-      if (change.reviews_required > 0 && this.store.approvals(change.id, candidate).length < change.reviews_required) {
-        return { change: this.wait(change, "reviews"), run: false };
+      if (change.state === "verified") {
+        const configPath = join(context.root, "factory.json");
+        const config = existsSync(configPath) ? object(JSON.parse(readFileSync(configPath, "utf8"))) : {};
+        const mode = changeSignoffPolicy(config)(change.risk_tier ?? "");
+        if (mode === "review" && change.reviews_required > 0 && this.store.approvals(change.id, candidate).length < change.reviews_required) {
+          return { change: this.wait(change, "reviews", mode), run: false };
+        }
+        if (mode === "human") {
+          const signoff = this.store.signoffOf(change.id);
+          if (!signoff) return { change: this.wait(change, "signoff", mode), run: false };
+          if (signoff.decision === "deny") {
+            const { reason: _previousReason, ...report } = change.report;
+            return { change: this.transition(change, "rejected", { ...report, signoff: mode, ok: false, code: "SIGNOFF_DENIED", detail: { by: signoff.by } }), run: false };
+          }
+        }
       }
       const count = context.db.query<{ id: string; state: string; report: string }>(
         "SELECT id,state,report FROM changesets WHERE id <> ?",
@@ -178,7 +192,8 @@ export class ChangeSetStages {
       const pointer = epochs.pointers().candidate;
       if (count >= governanceLimits().concurrent_rollouts || (pointer && pointer !== change.commit)) return { change: this.wait(change, "queued"), run: false };
       if (!epochs.updateRolloutPointers(change.base_epoch, change.commit, "stage")) return { change: this.rejectStale(change), run: false };
-      return { change: change.state === "shadow" ? change : this.transition(change, "shadow", { ...change.report, stage: "shadow", ok: null, code: null }), run: true };
+      const { reason: _previousReason, signoff: _previousSignoff, ...report } = change.report;
+      return { change: change.state === "shadow" ? change : this.transition(change, "shadow", { ...report, stage: "shadow", ok: null, code: null }), run: true };
     });
     if (!claimed.run) {
       if (claimed.change.state === "rejected") await epochs.syncRefs();
@@ -208,12 +223,13 @@ export class ChangeSetStages {
   }
 
   /** Called inside the stage lease's transaction. */
-  private wait(change: ChangeSet, reason: string): ChangeSet {
-    if (change.report.reason === reason) return change;
+  private wait(change: ChangeSet, reason: string, signoff?: ChangeSignoffMode): ChangeSet {
+    if (change.report.reason === reason && change.report.signoff === signoff) return change;
     const { db, clock } = this.store.context;
     if (this.store.get(change.id).state !== change.state) throw new FactoryError("CHANGESET_STATE_INVALID", "变更已被其他进程推进", { id: change.id });
+    const { signoff: _previousSignoff, ...report } = change.report;
     db.query("UPDATE changesets SET report=?, updated_at=? WHERE id=?")
-      .run(canonicalJson({ ...change.report, reason }), utcIso(clock.now()), change.id);
+      .run(canonicalJson({ ...report, reason, ...(signoff ? { signoff } : {}) }), utcIso(clock.now()), change.id);
     return this.store.get(change.id);
   }
 

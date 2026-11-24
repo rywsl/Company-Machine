@@ -18,6 +18,7 @@ type GovernanceCliOptions = {
 export const changesetCommands = { governance: ["tick", "continue", "review-once", "safe-mode"], changeset: [
   "propose FILE --commit COMMIT --by ACTOR", "ls [--state STATE]", "show ID", "advance ID",
   "review ID --runtime RUNTIME --verdict approve|deny --by ACTOR [--note TEXT]", "withdraw ID --by ACTOR",
+  "signoff ID approve|deny --by human:NAME [--note TEXT]",
 ] };
 
 export async function runGovernanceCli(context: Context, operation: string, args: string[], options: GovernanceCliOptions = {}): Promise<number> {
@@ -45,15 +46,17 @@ export async function runChangeSetCli(context: Context, operation: string, args:
   const usage = (message: string) => new FactoryError("CLI_USAGE", message);
   const optionNames: Record<string, string[]> = {
     ls: ["--state"], propose: ["--commit", "--by"], review: ["--runtime", "--verdict", "--by", "--note"],
-    withdraw: ["--by"], advance: [], show: [],
+    withdraw: ["--by"], advance: [], show: [], signoff: ["--by", "--note"],
   };
   if (!Object.hasOwn(optionNames, operation)) throw usage(`Unknown changeset command: ${operation}`);
   const allowed = new Set(optionNames[operation]);
   const flags = new Map<string, string>();
   let target: string | undefined;
+  let decision: string | undefined;
   for (let i = 0; i < args.length; i++) {
     const token = args[i];
     if (!token.startsWith("-") && target === undefined && operation !== "ls") { target = token; continue; }
+    if (!token.startsWith("-") && decision === undefined && operation === "signoff") { decision = token; continue; }
     if (!allowed.has(token) || flags.has(token)) throw usage(`Unexpected changeset argument: ${token}`);
     const value = args[++i];
     if (!value || value.startsWith("-")) throw usage(`${token} requires a value`);
@@ -65,6 +68,7 @@ export async function runChangeSetCli(context: Context, operation: string, args:
   const runtime = flags.get("--runtime"), verdict = flags.get("--verdict");
   if (operation === "review" && (!runtime || !verdict || !by)) throw usage("review requires --runtime, --verdict, and --by");
   if (operation === "withdraw" && !by) throw usage("withdraw requires --by");
+  if (operation === "signoff" && (!decision || !by)) throw usage("signoff requires a decision and --by");
   const changesets = new ChangeSetStore(context, await EpochStore.open(context, options));
   if (operation === "propose") {
     let documents;
@@ -79,6 +83,8 @@ export async function runChangeSetCli(context: Context, operation: string, args:
     console.log(canonicalJson({ id }));
   } else if (operation === "withdraw") {
     console.log(canonicalJson(changesets.withdraw(target!, by!)));
+  } else if (operation === "signoff") {
+    console.log(canonicalJson(changesets.signoff(target!, decision!, by!, flags.get("--note") ?? "")));
   } else {
     console.log(canonicalJson(operation === "show" ? changesets.get(target!) : changesets.list(flags.get("--state"))));
   }

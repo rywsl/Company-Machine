@@ -1,0 +1,20 @@
+[Unit]
+Description=Run one independent MAO Registry review
+Wants=network-online.target
+After=network-online.target mao-control-plane.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/mao
+EnvironmentFile=-%h/.config/mao/control-plane.env
+EnvironmentFile=%h/.config/mao/registry-review.env
+Environment=PATH=%h/.bun/bin:/usr/local/bin:/usr/bin:/bin
+Environment=FACTORY_ROOT=%h/.local/share/mao
+Environment=TMPDIR=%t/mao-governance-review
+UnsetEnvironment=FACTORY_REGISTRY MAO_HARNESS_EGRESS_HOSTS
+RuntimeDirectory=mao-governance-review
+RuntimeDirectoryMode=0700
+ExecStart=/usr/bin/env bun run backend/src/cli.ts governance review-once
+TimeoutStartSec=35min
+NoNewPrivileges=true
+PrivateTmp=true
