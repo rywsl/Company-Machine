@@ -3,6 +3,8 @@
 __pycache__/
 *.pyc
 
+.DS_Store
+
 # Local temporary files and generated run output
 tmp/
 output/
