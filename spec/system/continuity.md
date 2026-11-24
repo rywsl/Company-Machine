@@ -162,6 +162,8 @@ outbox.kind 仅 `epoch_refs`、`rebuild_run`、`agent_mail`；effect_key 分别�
 
 M16 扩展 kind `objective` 的 data：`{intent,observation_scope,contract}`，intent 非空宏观方向，observation_scope 非空来源/限制文本，contract 是已由人授权的 M16 contract 资产 id。它不是预填具体任务列表。
 
+Bun 由宿主 `factory asset put` 登记该资产版本。目标文档与已授权契约的依赖边在同一事务保存，重复登记保留首次登记信息。
+
 grant 固定字段：`{agents:[name],lines:[完整Line key],total_usd,daily_usd,every_s,expires_at,max_cycle_s,extensions?}`。数组非空去重；agents/lines 必须存在于当前 active，且至少一对 worker 的 Agent.lines 包含允许 line；金额正数，60<=every_s<=86400，max_cycle_s>=60 且有限，expires_at 在将来；负责人固定 foreman。长期授权只允许这些集合的交集，Registry 更新不得超出 grant 的精确集合或下述预授权扩展范围。grant 变化需新 objective 资产版本并单独授权；撤销旧目标后可授权新版本。authorize 还固定 contract standards 的摘要，不允许换标准而继续旧授权。
 
 extensions 缺省为空；可选结构 `{agent_prefixes:[name前缀],line_prefixes:[name前缀],max_risk_tier:T1|T2|T3,policies:[完整Policy key]}`。前缀只匹配 Registry metadata.name，以点分命名空间边界匹配，例如 research. 仅匹配 research.*；禁止空串/*。授权时固定 policies 的内容摘要，后续 policy 同 key 改内容不得沿用。目标内新建/升级岗位与产线需在前缀内、依赖闭包只用这些固定 Policy、每个实际 ChangeSet 风险不高于上限并通过原治理签核；不是靠自然语言允许任意能力。新增 Agent/Line 激活时写 objective_bindings，定时/入站/下游触发不得变成无来源的 legacy 工作；没有计划 task 时只向目标负责人发观察事件，不直接开生产 run。超出扩展范围才需要新的人的授权；范围内的业务扩展可以自主完成。
