@@ -139,6 +139,7 @@ export class OpenBaoKmsProvider implements KmsProvider, SecretProvider {
     if (!configured.available) return configured;
     try {
       await this.request("GET", "sys/health", undefined, { unauthenticated: true });
+      await this.request("GET", "auth/token/lookup-self");
       return { kind: this.kind, mode: "production", available: true };
     } catch (error) {
       return { kind: this.kind, mode: "production", available: false, code: "PROVIDER_UNAVAILABLE", reason: error instanceof Error ? error.message : String(error) };

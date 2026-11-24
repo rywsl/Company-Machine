@@ -1,3 +1,4 @@
+import { webStaticResponse } from "./web-static";
 import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { AsyncBusinessStore, openAsyncBusinessStore } from "./async-db";
@@ -1291,6 +1292,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (ready) for (const runId of await business.resumeResourceRuns(record.id)) dispatch("operator", runId, business, dispatchers);
         return ready ? response(ready) : response({ error: "secret request changed while becoming ready" }, 409);
       }
+      if (method === "GET" && !url.pathname.startsWith("/api/")) return webStaticResponse(url.pathname, options.env?.MAO_WEB_DIST);
       return response({ error: "route not found" }, 404);
     } catch (error) {
       const message = redactError(error instanceof Error ? error.message : String(error));
@@ -1322,7 +1324,11 @@ export async function startAsyncServer(options: AsyncBusinessAppOptions & { port
   const server = Bun.serve({
     port: options.port ?? Number(process.env.PORT ?? 8787),
     hostname: options.hostname ?? process.env.HOST ?? "127.0.0.1",
-    fetch: app.fetch,
+    fetch(request, server) {
+      const path = new URL(request.url).pathname;
+      if (request.method === "GET" && (path === "/api/v1/events" || path === "/api/async/events")) server.timeout(request, 0);
+      return app.fetch(request);
+    },
   });
   const polling = setInterval(() => {
     void app.recoverQueuedWork().catch((error) => {

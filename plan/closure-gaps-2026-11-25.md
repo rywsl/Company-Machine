@@ -1,0 +1,112 @@
+# 当前代码断点与未闭环清单
+
+截至 2026-11-25，审计基线为 `main` 的 `26c513f`。预配置 Registry 脚本产线已在真实 Kiri 跑通开单、Gate、封存和下载。DeepSeek Foreman 也已通过 PostgreSQL 生产入口完成一次真实模型轮次。项目仍无法从常规接入稳定走到首次开工、无人恢复、外部交付和买方重新准入。
+
+**实测**表示该行为在前轮隔离环境中复现。**源码**表示现有实现足以定位缺口，尚无独立实验。**待验收**表示缺少对应环境或完整链路证据。编译、握手、校验、出站调用和业务终态分别核定。下表保留审计时的现象，已完成的修复见本节。
+
+- Web 服务入口现已统一提供构建产物，CLI 补齐 factory web。异步 SSE 使用持续连接。OpenBao 可用性检查验证配置的 token。相关回归随本阶段交付。
+
+## 生产入口与数据库
+
+| 断点 | 证据 | 观察与影响 | 源码 |
+| --- | --- | --- | --- |
+| MySQL 空库无法启动异步控制面 | 实测 | MySQL 8.4.13 在有效 TLS 连接下拒绝 `run_nodes.run_id LONGTEXT` 参与主键。单独初始化仓库时，`bean_labels.key LONGTEXT` 同样被拒绝。生产启动在监听 HTTP 前失败。 | [Run DDL](../backend/src/legacy/async-runs.ts#L119) · [仓库 DDL](../backend/src/legacy/async-warehouse.ts#L85) · [启动](../backend/src/async-server.ts#L1318) |
+| SQL 兼容性验收掩盖异步冷启动故障 | 源码、实测对照 | 兼容性工具先用同步 Legacy 初始化同一数据库。表已存在时，随后异步 `CREATE TABLE IF NOT EXISTS` 不会执行相同的建表路径。独立兼容性通过与 MySQL 空库启动失败均已观察到。 | [兼容性执行顺序](../tools/sql-compatibility-harness.ts#L584) |
+| PostgreSQL 的 Registry 发布状态和运行状态分叉 | 实测 | 真实 PostgreSQL 16.16 可启动并创建业务系统。相同根目录执行 `epoch init` 退出 0，随后提交 Registry Run 返回 400，提示没有已激活 epoch。CLI 用本地 Context，异步执行从当前 StateProvider 读取。 | [治理 CLI](../backend/src/station-cli.ts#L183) · [本地 Context](../backend/src/legacy/context.ts#L25) · [读取 epoch](../backend/src/async-kernel.ts#L156) |
+| 生产异步入口不提供 Web 首页 | 实测 | 默认同步入口提供构建后的页面。使用相同构建时，异步模式及实际 PostgreSQL 生产模式访问 `/` 均返回 404。远程生产状态配置要求走异步入口。 | [模式选择](../backend/src/index.ts#L21) · [异步路由](../backend/src/async-server.ts#L1294) · [同步静态服务](../backend/src/server.ts#L1953) |
+| 正式 Web 命令和规范不一致 | 源码 | Web 规范仍写 `factory web`，当前 CLI 声明和分发使用 `serve`。按规范命令无法进入页面。 | [Web 规范](../spec/system/web-app.md#L232) · [CLI 帮助](../backend/src/cli.ts#L47) · [服务分发](../backend/src/cli.ts#L248) |
+| OpenBao 可用性无法反映应用凭据状态 | 实测 | 真实 OpenBao 可正常完成 KV、Transit 和轮转。凭据不能完成应用读取时，可用性探测仍返回真。该检查依据未认证的 `sys/health`。 | [可用性探测](../backend/src/storage-openbao.ts#L137) |
+
+## 项目接入、Web 和运行反馈
+
+| 断点 | 证据 | 观察与影响 | 源码 |
+| --- | --- | --- | --- |
+| 异步项目接入无法自动进入首次开工 | 实测 | 接入返回 201，但仅登记项目和来源。工厂层接入可留下无系统的项目，已有系统的对照中工位和 Foreman inbox 均为零，随后 Run 返回 202 后以零工位失败。提前布置工位可以排队。前端可留空名称，异步接入会拒绝。 | [异步接入](../backend/src/async-server.ts#L873) · [数据库写入](../backend/src/async-db.ts#L651) · [同步对照](../backend/src/server.ts#L1400) |
+| Web 画布未实现完整的业务图编辑与发布 | 源码 | 画布支持拖动布局和查看节点，关闭节点连接和边重连。端口编辑、草稿、发布差异、发布历史及回滚没有一条可从画布完成的路径。直接图更新见下节。 | [画布](../frontend/src/App.tsx#L124) · [异步图路由](../backend/src/async-server.ts#L839) |
+| 异步图缺少前端要求的节点位置和绑定投影 | 源码 | 异步图节点未完整投影条件等画布字段，也缺少 `position` 和 `operatorBinding`。React Flow 依赖前者，节点详情依赖后者进入正常的绑定编辑。 | [异步图投影](../backend/src/async-server.ts#L553) · [画布节点](../frontend/src/App.tsx#L65) · [绑定表单](../frontend/src/App.tsx#L551) |
+| 异步 Foreman 对话不收束 | 实测 | Chromium 收到答复，原消息与回复仍均显示“处理中”。后端增量名和前端订阅不一致，异步完成事件也缺少状态并使用回复消息 ID，前端无法更新原轮次。 | [增量](../backend/src/async-coordinators.ts#L270) · [终态](../backend/src/async-db.ts#L1299) · [前端事件](../frontend/src/App.tsx#L895) |
+| 异步 Foreman 失败和取消反馈缺少前端所需字段 | 源码 | 失败事件字段不足，取消接口返回的 envelope 与前端读取的 `foremanTurn` 结构不同。用户取消后，状态不能通过该响应正确合并。 | [失败事件](../backend/src/async-db.ts#L1405) · [取消接口](../backend/src/async-server.ts#L978) · [前端取消](../frontend/src/App.tsx#L1078) |
+| 异步 SSE 空闲连接提前结束 | 实测 | 真实 Bun 服务日志报 10 秒请求超时，客户端观察约 11.5 秒结束。同步入口为 SSE 禁用了请求超时。 | [异步监听](../backend/src/async-server.ts#L1318) · [同步监听](../backend/src/server.ts#L2747) |
+| 页面不能定位大多数失败工位和原因 | 实测 | 默认 Chromium 页面可开单，已有 Harness 不匹配专用诊断，其他失败主要只显示整单状态、单元数和重试。单元的 `project-source-unavailable`、`predecessor-failed` 只能从 Run 详情 API 取得。 | [运行摘要](../frontend/src/App.tsx#L524) · [运行详情](../backend/src/server.ts#L1287) |
+| Web 厂区切换未贯通读模型与事件筛选 | 源码 | 前端读请求带厂区或项目范围，多个 Web 聚合入口按授权可见集合返回数据，SSE 客户端也未按所选厂区限定订阅。事件可能混入当前厂区的日志或对话展示，切换还可能从首屏游标重播。切换请求完成前可以继续呈现上一厂区的图及操作区。 | [前端范围](../frontend/src/api.ts#L5) · [SSE 客户端](../frontend/src/api.ts#L159) · [异步 Web 聚合](../backend/src/async-server.ts#L568) · [厂区切换](../frontend/src/App.tsx#L1032) |
+| 异步首屏缺运行改进、修订和控制投影 | 源码 | 前端读取改进、运行时修订和运行控制字段，异步首屏未返回这些集合。排队中的用户原文被投影到待完成的厂长回复字段。 | [异步首屏](../backend/src/async-server.ts#L604) · [前端运行反馈](../frontend/src/App.tsx#L496) · [对话首屏](../frontend/src/App.tsx#L870) |
+| Dashboard 统计与服务状态投影不一致 | 源码 | 异步聚合使用小写运行状态，前端读取大写键，活动运行可能显示为零。同步首屏状态主要给出时间，连接和自治状态仍依赖待观测或固定展示。 | [前端统计](../frontend/src/App.tsx#L105) · [异步聚合](../backend/src/async-server.ts#L602) · [同步状态](../backend/src/server.ts#L1881) |
+| 异步日志与物料列表无法完整跟进新事件 | 源码 | 异步日志无游标时读取最早 100 条，前端刷新未推进该读取游标。新建物料事件也未触发资产刷新，与已有的产物事件处理不同。 | [日志读取](../backend/src/async-server.ts#L667) · [物料事件](../backend/src/async-db.ts#L703) · [前端刷新](../frontend/src/App.tsx#L980) |
+| 受保护部署的文件下载未贯通前端 | 源码 | 异步文件投影未生成 UI 需要的 `download`。同步页面使用原生下载链接，Bearer 由请求辅助函数注入，普通链接不经过该函数。 | [异步资产投影](../backend/src/async-server.ts#L546) · [附件链接](../frontend/src/App.tsx#L784) · [请求认证](../frontend/src/api.ts#L26) |
+| 业务包交接缺少完整 Web 工作流 | 源码 | 资产页面没有选包导出、导入预检、冲突处理、资源重绑定及重新准入的连续流程。现有 CLI 的包级断点见下文。 | [资产页面](../frontend/src/App.tsx#L769) · [包 CLI](../backend/src/cli.ts#L205) |
+
+## Registry、工位与无人恢复
+
+| 断点 | 证据 | 观察与影响 | 源码 |
+| --- | --- | --- | --- |
+| 异步工位调度未执行全局配额 | 实测 | 配置 1 CPU、单工位并发 1 和 Run 上限 1 后，两单同时获准进入沙箱。每个沙箱请求 1 CPU、256 MiB，SQL 认领均按零资源计。 | [认领传参](../backend/src/async-kernel.ts#L447) · [调度认领](../backend/src/legacy/async-scheduler.ts#L122) · [沙箱资源](../backend/src/legacy/station-attempt.ts#L193) |
+| 容器运行时恢复后，等待工位无法自行继续 | 实测 | 重开服务并做两轮常规恢复，工位仍为 `waiting_resources`。显式调用 `runtime/ensure-ready` 后才启动一次 Harness 并完成。 | [常规恢复](../backend/src/async-server.ts#L299) · [显式就绪](../backend/src/async-server.ts#L397) · [等待状态](../backend/src/async-coordinators.ts#L423) |
+| 普通异步 Operator 重启后丢失原会话 | 实测 | 过期认领可以回收，但同一 Run 的新尝试创建新会话，启动命令没有恢复参数。业务副作用与会话续接的完整语义未见端到端验收。 | [租约回收](../backend/src/async-db.ts#L961) · [会话启动](../backend/src/async-coordinators.ts#L459) |
+| Run 未冻结完整工位与 Harness 配置 | 实测 | Run 固化 DAG 边和工位集合，派发时重新读取现行绑定和 profile。停机期间修改模型后，同一 Run 的恢复尝试改用新模型。 | [运行计划](../backend/src/async-db.ts#L829) · [派发配置](../backend/src/async-coordinators.ts#L348) |
+| 异步普通 Machine 封存声明，容器 Operator 缺项目来源 | 实测 | 测试已登记真实本地文件夹。Machine 报告完成，来源激活物料文件数为零，Operator 收到目录类型声明，项目文件和物料输入挂载均为空。 | [来源激活](../backend/src/async-coordinators.ts#L127) · [Operator 挂载](../backend/src/async-coordinators.ts#L450) · [来源投影](../backend/src/project-sources.ts#L41) |
+| 普通 Operator 缺少与 Registry 工位同类的业务准入 | 源码 | 普通 Operator 以会话成功、记录及引用合格完成。Registry 工位有独立产出 Gate。普通路径缺少同等业务验收，不能仅凭记录存在判断交付质量。 | [普通工位完成](../backend/src/async-coordinators.ts#L529) · [Registry Gate](../backend/src/legacy/async-runner.ts#L412) |
+
+## Harness、ACP 与凭据
+
+| 断点 | 证据 | 观察与影响 | 源码 |
+| --- | --- | --- | --- |
+| DeepSeek Desktop CLI 发现与启动参数不匹配 | 实测 | 官方 `dsh` 0.2.2-rc.5 的 `--profile acp` 完成握手及建会话。项目发现列表缺少该入口。原生 headless 拒绝通用 CLI 分支生成的 `--output-format stream-json`。 | [定义与发现](../backend/src/harness.ts#L107) · [CLI 参数](../backend/src/harness.ts#L176) |
+| 异步本机 ACP 判定与 Web 验证不同 | 实测 | 真实 `dsh-acp` 或 Kimi 在 PATH 时，常规异步运行仍可报 ACP unavailable。异步路径只看注入启动器、镜像或显式开关。验证和同步执行还查宿主可执行文件。 | [异步选择](../backend/src/async-coordinators.ts#L159) · [验证选择](../backend/src/harness-verification.ts#L34) · [同步选择](../backend/src/foreman.ts#L166) |
+| 原生 DeepSeek ACP 模型短名不能解析 | 实测 | 原生入口返回 JSON 元组模型 ID，短名 `deepseek-v4-flash` 被拒，精确元组推进到 prompt。发布版 `dsh-acp` 则使用带 `::` 的模型 ID。 | [模型匹配](../backend/src/acp.ts#L121) |
+| DeepSeek 异步 Operator 默认思考强度不兼容 | 实测 | 真发布版适配器拒绝默认 `medium`，在 prompt 前失败。显式 `high` 可完成同类会话。 | [默认参数](../backend/src/async-coordinators.ts#L469) · [能力校验](../backend/src/acp.ts#L260) |
+| DeepSeek 冷启动验证窗口不足 | 实测 | 发布版适配器首次解包约 98 秒，Web 验证默认 45 秒。预热后的同一适配器完成验证。 | [验证计时](../backend/src/harness-verification.ts#L65) |
+| Kimi 运行时读取不到原生生成配置中的 AK | 实测 | Kimi 0.28.1 上，部署 AK 已选中，生成的 `api_key_env` 让 `session/new` 返回 Authentication required，本地 provider 收到零请求。同一隔离配置只改用 `api_key` 后可建立会话。 | [Kimi 配置生成](../backend/src/harness.ts#L617) |
+| ACP 标准文本回复未进入 Operator 产物通道 | 实测 | 真 DeepSeek 与真 Qwen ACP 都将 JSONL 放在标准 `agent_message_chunk`。项目仅解成文本。真实 DeepSeek 上游返回 200 后，Operator 仍以无记录失败。私有顶层 `mao.record` 的受控对照可封存。文本形式的资源请求和信号受同一事件分流约束。 | [ACP 事件解码](../backend/src/acp.ts#L162) · [Operator 记录和终态](../backend/src/async-coordinators.ts#L491) |
+| 异步 Operator 可以忽略显式模型绑定 | 实测 | 仅广告旧 `models` 字段的 ACP 替身在默认模型完成运行。异步调用漏传强制模型选择，通用客户端仅从支持的配置选项读取并切换模型。 | [协商](../backend/src/acp.ts#L240) · [异步请求](../backend/src/async-coordinators.ts#L461) · [同步请求](../backend/src/operator.ts#L324) |
+| ACP 上游错误在业务终态中丢失诊断细节 | 实测 | 实际 DeepSeek 401 和建会话错误可退化为普通失败或 JSON-RPC `-32000`。受控拒绝场景的 `refusal` 也仅保留通用业务失败原因。 | [协议错误](../backend/src/acp.ts#L181) · [停止原因](../backend/src/acp.ts#L375) · [业务失败](../backend/src/async-coordinators.ts#L529) |
+| Foreman 不自动采用标准宿主 AK 变量 | 实测 | 机器有 `DEEPSEEK_API_KEY` 时，生产子进程不自动继承，需要部署映射或 profile Vault。映射后，机器环境凭据确实到达请求头但收到 401。另一本机已保存凭据通过同一路径返回 200，并在实际 PostgreSQL 生产入口完成 Talk。401 是凭据现场证据。 | [厂长凭据解析](../backend/src/foreman-credentials.ts#L50) · [子进程环境](../backend/src/harness.ts#L422) |
+| Operator 已保存的项目 AK 无法为新单完成模型启动 | 实测、源码 | 真 DeepSeek 新单未收到已保存 AK，在建会话时失败。测试将 AK 关联当前 UnitRun 后，恢复时出站头匹配且上游返回 200。同步和异步源码都按当前关联加载资源。新单不会继承另一 UnitRun 的关联。 | [异步加载](../backend/src/async-coordinators.ts#L437) · [资源关联](../backend/src/async-db.ts#L1056) · [同步加载](../backend/src/operator.ts#L319) · [同步关联查询](../backend/src/db.ts#L1747) |
+| Operator profile 和验证状态无法证明生产凭据可用 | 实测 | profile 显示已配密钥，受控 Web 验证可以返回 verified，实际子进程却无模型 AK。验证借用只为 Foreman 解析凭据的函数，独立工具也有继承 shell 环境的分支。 | [验证凭据](../backend/src/harness-verification.ts#L23) · [角色限制](../backend/src/foreman-credentials.ts#L50) · [独立探针](../tools/verify-official-harness.ts#L90) |
+| Qwen、Pi 和 ZCode 的 profile Base URL 缺少专用映射 | 源码、Qwen 实测 | Qwen 0.28.4 使用显式注入地址和合成 AK，真 CLI 可交付记录，真 ACP 可完成本地 prompt。Web profile 地址当前未因选择这些 Harness 自动翻译到对应进程变量。 | [路由环境变量](../backend/src/harness.ts#L155) |
+
+## Foreman 自治和结构变更
+
+| 断点 | 证据 | 观察与影响 | 源码 |
+| --- | --- | --- | --- |
+| 异步 Foreman 邮箱无法完成正常项目维护 | 实测 | HTTP 路由已有工位和改进记录，邮箱读取返回零项。邮箱只解包数组，异步路由返回 `{items}`。登记项目缺少回调，绑定 Harness 返回 404。 | [邮箱命令](../backend/src/foreman-mailbox.ts#L128) · [异步邮箱构造](../backend/src/async-coordinators.ts#L233) · [异步工位路由](../backend/src/async-server.ts#L798) |
+| 反馈决策 `new_run` 不创建目标运行 | 实测 | PATCH 返回 200 并保存决策，`targetRunId` 为空，运行总数不变。 | [改进接口](../backend/src/async-server.ts#L1011) · [改进持久化](../backend/src/async-db.ts#L1505) |
+| 异步热补丁与重启的 `applied` 状态没有执行效果 | 实测 | 补丁应用后修订保持 `draft`。重启应用后 UnitRun 保持原运行状态及会话。 | [应用接口](../backend/src/async-server.ts#L1036) · [应用写入](../backend/src/async-db.ts#L1545) |
+| 业务 DAG 更新未进入 ChangeSet 治理 | 实测 | 环图会被拒绝，已有 Run 保留旧边。合法更新直接改当前图，新 Run 立即使用该图。Registry 本地 GoldenSet、影子验证、审批和回滚有独立正例，业务图入口没有经过它们。 | [业务图写入](../backend/src/async-server.ts#L839) · [冻结边](../backend/src/async-db.ts#L834) · [Registry 验证](../backend/tests/changesets.test.ts#L240) |
+
+## Ingress、Webhook 和外部交付
+
+| 断点 | 证据 | 观察与影响 | 源码 |
+| --- | --- | --- | --- |
+| 无效 Ingress 重发变成成功响应 | 实测 | 同键同内容的无效 JSON 首次 422，重发 200 且 `accepted: true`。有效请求并发去重和暂存恢复已有正例。 | [重复响应](../backend/src/ingress.ts#L220) |
+| 已提交事件可能在重启后永久漏投 | 实测 | 完成事件已经提交，但建立投递记录前中断。重开后事件仍在，Webhook 无记录。新事件可以正常签名投递。 | [提交后通知](../backend/src/async-db.ts#L117) · [启动恢复](../backend/src/delivery-webhooks.ts#L259) |
+| 退避中的 Webhook 重启后可能不再执行 | 实测 | 启动时未到期的记录被排除。推进时钟到期后仍不执行，第二次重启才发送。 | [恢复筛选](../backend/src/async-db.ts#L1629) · [周期恢复](../backend/src/async-server.ts#L1327) |
+| HTTP 失败重复计算尝试次数 | 实测 | 配置最多两次，首次 503 就进入 failed。持久化尝试数仍为 1。 | [计数](../backend/src/async-db.ts#L1660) · [失败分支](../backend/src/delivery-webhooks.ts#L308) |
+| 迟到的回执覆盖取消终态 | 实测 | 取消接口已返回 `cancelled`，放行迟到的 HTTP 200 后状态变为 `delivered`。 | [取消与投递](../backend/src/delivery-webhooks.ts#L306) · [终态写入](../backend/src/async-db.ts#L1664) |
+| Run 完成交付回调遗漏产物引用 | 实测 | Run 完成事件包含 `outputs`，回调从 `artifact_refs` 等字段构造列表，已封存产物存在时回调列表仍为空。 | [完成事件](../backend/src/async-db.ts#L1393) · [投递字段](../backend/src/delivery-webhooks.ts#L307) |
+| 多实例投递缺少数据库层条件认领 | 源码 | 并发去重依靠单进程内存集合。数据库将记录改成 delivering 时缺少当前状态条件。多个投递管理器共享库时存在重复发送窗口。 | [进程内认领](../backend/src/delivery-webhooks.ts#L256) · [数据库写入](../backend/src/async-db.ts#L1660) |
+
+## 业务包、迁移与备份
+
+| 断点 | 证据 | 观察与影响 | 源码 |
+| --- | --- | --- | --- |
+| 异步业务包正常导出失败 | 实测 | 带工位的常规系统执行 `business export --package` 退出 1。规范 JSON 序列化拒绝导出对象中的 `undefined`，未生成目标包。 | [CLI 出包](../backend/src/cli.ts#L109) · [规范序列化](../backend/src/business-package.ts#L115) |
+| 缺省 DAG 在业务包往返中变成显式空图 | 实测 | 源端无显式图时能调度已有工位。通过 JSON 导出及底层写包器完成打包后，买方仍有工位记录，但新 Run 以零工位失败。平台备份也继承该路径。 | [缺省图导出](../backend/src/async-portability.ts#L96) · [导入投影](../backend/src/async-portability.ts#L178) · [排产选择](../backend/src/async-db.ts#L834) |
+| 买方重绑定和重新准入缺少完成路径 | 源码、实测 | 包的校验和安装可成功，返回的 `acceptance` 为 `not_run`。缺少买方端把资源绑定、Gate 实跑和投产状态串成一个工作流的证据。 | [校验返回](../backend/src/cli.ts#L213) · [安装返回](../backend/src/cli.ts#L598) · [资产规范](../spec/system/assets.md#L414) |
+| 平台备份未恢复接入和交付配置 | 实测 | 备份验证及两套业务安装均成功，但源端各一个 Ingress 路由和 Delivery 订阅，恢复后各为零。此处为平台迁移包路径。 | [备份导出内容](../backend/src/platform-backup.ts#L124) · [恢复](../backend/src/platform-backup.ts#L157) |
+| 平台备份后的 Registry 仍依赖卖方绝对路径 | 实测 | 有效显式图的源 Run 可排队。恢复时没有安装独立 Registry，目标仍持有源环境路径。源 Registry 离线后买方 Run 返回 400。 | [备份内容](../backend/src/platform-backup.ts#L124) · [元数据恢复](../backend/src/async-portability.ts#L178) · [Registry 选择](../backend/src/business-kernel-bridge.ts#L32) |
+| 并发恢复的一次回滚会破坏已提交的 CAS 引用 | 实测 | 两次恢复共享 BlobProvider。B 已提交且产物能读到文件，先写 Blob 的 A 回滚后删除了 B 正在引用的对象。单次恢复失败能正确回滚的对照通过。 | [回滚清理](../backend/src/platform-backup.ts#L183) |
+
+## 尚缺的验收证据
+
+- **真实生产组合。** 已实测 PostgreSQL 生产入口、OpenBao、Kiri 脚本产线和真实 DeepSeek Foreman。S3 与这些组件的同一部署运行、真实容器 Foreman 邮箱、长任务、生产故障恢复、SLO 和最终业务交付仍缺完整见证。S3 测试镜像拉取失败。 [部署说明](../deploy/README.md#L3) · [容器验收契约](../spec/system/testing.md#L91)
+- **供应商与角色覆盖。** DeepSeek Operator 的真实业务出口已证实失败。Kimi 只确认真实二进制的认证配置差异与建会话，Qwen 真实 CLI/ACP 使用本地模型夹具。ZCode 和 Pi 缺可核验真机执行。现有结果无法据此关闭这些供应商的端到端验收。 [Harness 声明](../backend/src/harness.ts#L105)
+- **标准验收覆盖边界。** 该基线已有 `verify:bun` 通过 631 项活动验收、18 项策略和 719 项 MRL，后端类型检查与 Web 构建通过。空库生产入口、真实浏览器故障反馈和真实官方模型不在同一标准命令链内。历史 M17 真实产品见证仍处待重放。 [验收入口](../tools/harness.ts#L79) · [历史见证](journal/2026-11-24-m17-replay.md#L21) · [既有登记](known-issues-2026-11-24.md)
+
+## 原始证据索引
+
+以下文件名位于本机审计归档。原始 JSON 记录测试入口、观测和源码基线，配套脚本可用于重跑。
+
+- `闭环实证审计.md`、`snapshot-comparison.json`、`verify-bun.log`。覆盖主分支对照、42 项前轮判定和标准验收。
+- `mysql-production-results.json`、`postgres-production-results.json`、`openbao-results.json`、`operator/README.md`、`execution/README.md`。覆盖真实数据库、Vault 服务、HTTP、Chromium、调度和 Kiri。
+- `Harness生产注入与ACP复现.md`、`deepseek-actual-acp/postgres-entry-results.jsonl`、`deepseek-actual-acp/production-operator-results.jsonl`、`deepseek-cli/README.md`、`acp-other/README.md`、`acp-other/kimi-provider-config-results.jsonl`、`harness-credential-results.json`。覆盖真实进程、官方调用和凭据对照。
+- `ingress-delivery-results.json`、`governance-results.json`、`governance-restore-atomicity.json`。覆盖回调故障、Foreman 治理、业务包和并发恢复。

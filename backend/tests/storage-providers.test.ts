@@ -63,6 +63,26 @@ test("OpenBao KV and transit use the HTTP API without exposing the token", async
   } finally { server.stop(); }
 });
 
+test("OpenBao readiness checks the configured application token on a healthy service", async () => {
+  const server = Bun.serve({ port: 0, fetch(request) {
+    const path = new URL(request.url).pathname;
+    if (path === "/v1/sys/health") return Response.json({ sealed: false });
+    if (path === "/v1/auth/token/lookup-self" && request.headers.get("x-vault-token") === "fixture-current") {
+      return Response.json({ data: { renewable: false } });
+    }
+    return Response.json({ errors: ["permission denied"] }, { status: 403 });
+  } });
+  try {
+    const addr = String(server.url);
+    const current = new OpenBaoKmsProvider({ addr, token: "fixture-current" });
+    const expired = new OpenBaoKmsProvider({ addr, token: "fixture-expired" });
+    expect(await current.checkAvailability()).toMatchObject({ available: true });
+    expect(await expired.checkAvailability()).toMatchObject({ available: false, code: "PROVIDER_UNAVAILABLE" });
+  } finally {
+    server.stop();
+  }
+});
+
 test("local KMS returns opaque audit references and preserves AES-GCM behavior", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-kms-"));
   const storage = createStorageProviders({ root, env: {} as NodeJS.ProcessEnv });
