@@ -184,6 +184,8 @@ MCP 进程是随 `factoryctl` 一起装进镜像的标准库脚本，监听容�
 4. 把 poll 的 JSON 作为 `response` 求值 `done`。真则进入 fetch。假则继续。求值错误 → `SERVICE_FAILED`，不要当成“未完成”。
 5. 从进入 poll 到 `done` 为真的墙钟时间（`clock.monotonic`）超过 `timeout_s` → `SERVICE_TIMEOUT`。job `DEAD`，不重试（与超时的普通工位相同，除非工位自己的 `retries` 允许；那部分仍由 `runner.md` 决定）。
 6. `fetch` 表达式得到 URL 或沙箱内绝对路径的列表。URL 必须是 `http://127.0.0.1:<port>/...` 或机器 service 名的容器内地址。其他主机 → `SERVICE_FAILED`（防止配方把取回指到公网，绕过出网策略）。路径必须在 `/workspace` 或服务自己的数据目录下，由 `factoryctl` 复制到 `/factory/out/<port>/`。
+
+异步 Runner 在取得 `task_id` 后才重试失败的 GET 轮询和取回。每次操作最多执行三次，共享本轮的轮询和取回期限，保持原任务 ID。已确认提交的任务如果耗尽读重试，保留实际读错误并结束该 Job。提交结果未知时继续记录 `SERVICE_OUTCOME_UNKNOWN`，等待对账。
 7. 复制完成后 `phase = done`。出厂检验仍由 `Gate.inspect` 做。网关不封存 Bean。
 
 脚本工位走完 1–7 即结束，不启动 operator CLI。agent 工位在容器起来之后还按 `operator.md` 启动 CLI，MCP 清单指向沙箱内适配器；长任务的 submit/poll/fetch 仍由网关状态机执行，不交给模型决定何时算完成。
