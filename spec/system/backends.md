@@ -225,6 +225,7 @@ S3 凭据只在签名请求时从环境读取。请求头、签名字符串、�
 
 - `status` 返回当前模式、各 provider 名称、配置完整性、连接状态和非敏感原因。
 - `migrate` 在目标 provider 会话适配器可用后复制状态行、对象和密钥引用。密钥明文不能进入迁移报告，OpenBao 迁移只复制引用或通过 provider 内部轮换复制密文。
+- SQLite 状态行读取使用同一个只读事务。迁移到远程状态库时，在写入目标之前检查未过期的有效目标授权、未结束的目标周期及 Run、需要对账的目标外部操作和待确认的恢复代次。发现上述状态即返回 `MIGRATE_UNSUPPORTED`。`--dry-run` 可继续生成源清单。
 - 迁移完成后计算状态行数、规范摘要、对象数量和对象摘要。所有摘要一致后才写入活动 provider 指针。
 - `verify` 对当前活动 provider 重算上述摘要并报告差异。校验失败退出失败状态，不修改数据和活动指针。
 - 迁移失败保留本地 provider、原数据和旧指针。目标 provider 的部分数据可以保留用于诊断，但不能自动切换。迁移使用 `${FACTORY_ROOT}/storage-migration.lock` 做互斥，已有锁时返回 `MIGRATE_IN_PROGRESS`。
@@ -251,6 +252,7 @@ S3 凭据只在签名请求时从环境读取。请求头、签名字符串、�
 | `CAS_MISSING` | 索引存在但对象或本地缓存缺失 |
 | `CAS_INTEGRITY_FAILED` | 读取对象的摘要或长度校验失败 |
 | `MIGRATE_VERIFY_FAILED` | 迁移后的行数、摘要或对象集合不一致 |
+| `MIGRATE_UNSUPPORTED` | 迁移到远程状态库时，检测到仍需停止或移交的目标状态 |
 | `MIGRATE_IN_PROGRESS` | 已有未完成迁移锁 |
 | `KMS_OPERATION_FAILED` | OpenBao 或本地 KMS 的加密、签名、HMAC 或轮换失败 |
 

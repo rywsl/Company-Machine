@@ -166,7 +166,7 @@ function hasObjectives(db: Database, known: Set<string>): boolean {
     || known.has("objective_restore_state") && db.query("SELECT 1 FROM objective_restore_state WHERE singleton=1").get());
 }
 
-function assertObjectiveOperationsResolved(db: Database, known: Set<string>): void {
+export function assertObjectiveOperationsResolved(db: Database, known: ReadonlySet<string>): void {
   if (!known.has("execution_origins")) return;
   if (known.has("job_events")) {
     const events = db.query<{ job_id: string; kind: string; data: string }>(`

@@ -101,6 +101,7 @@ function validateSession(bytes: Uint8Array, sessionId: string): void {
   let records = 0;
   let completedTurns = 0;
   let activeTurns = 0;
+  let finalTurnInterrupted = false;
   while (start < log.length) {
     const end = log.indexOf("\n", start);
     if (end - start > maxRecordBytes || ++records > maxRecords) throw new Error("operator-session-checkpoint-too-large");
@@ -116,10 +117,13 @@ function validateSession(bytes: Uint8Array, sessionId: string): void {
       if (activeTurns < 1) throw new Error("operator-session-checkpoint-partial");
       activeTurns--;
       completedTurns++;
+      finalTurnInterrupted = record.data?.reason?.kind === "interrupted";
     }
     start = end + 1;
   }
   if (activeTurns || !completedTurns) throw new Error("operator-session-checkpoint-partial");
+  // ACP restore can append this end marker without finishing the prompt.
+  if (finalTurnInterrupted) throw new Error("operator-session-checkpoint-interrupted");
 }
 
 type Handle = Awaited<ReturnType<typeof open>> & { readonly fd: number };

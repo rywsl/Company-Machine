@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { assertObjectiveOperationsResolved } from "./backup";
+import { FactoryError } from "./legacy/errors";
 import { canonicalJson, randomUuid, utcIso, SystemClock, type Clock } from "./legacy/foundation";
 import { ManagedDatabase } from "./sqlite";
 import { VaultStore } from "./vault";
@@ -71,6 +73,39 @@ function sourceTables(database: ManagedDatabase): Array<{ table: SqliteTable; co
   });
 }
 
+function assertObjectiveMigrationSafe(source: ManagedDatabase, known: ReadonlySet<string>, at: string): void {
+  const refuse = (reason: string): never => {
+    throw new ProviderError("MIGRATE_UNSUPPORTED", "目标状态仍需要完成停机或移交，不能迁移到远程数据库", { reason });
+  };
+  if (known.has("objective_restore_state") && source.query(`
+    SELECT 1 FROM objective_restore_state WHERE singleton=1 AND COALESCE(accepted_at,'')='' LIMIT 1
+  `).get()) refuse("restore_needs_acceptance");
+  if (known.has("objectives") && source.query(`
+    SELECT 1 FROM objectives WHERE state='active' AND json_extract(grant_json,'$.expires_at')>? LIMIT 1
+  `).get(at)) refuse("active_objective_grant");
+  if (known.has("objective_cycles") && source.query(`
+    SELECT 1 FROM objective_cycles WHERE state IN ('discovering','executing') LIMIT 1
+  `).get()) refuse("unfinished_objective_cycle");
+  if (known.has("runs")) {
+    if (source.query(`
+      SELECT 1 FROM runs WHERE state IN ('PENDING','RUNNING','FAILING','CANCELLING') AND json_extract(trigger,'$.on')='objective' LIMIT 1
+    `).get()) refuse("unfinished_objective_run");
+    if (known.has("execution_origins") && source.query(`
+      SELECT 1 FROM runs JOIN execution_origins AS origin ON origin.kind='run' AND origin.execution_id=runs.id
+      WHERE runs.state IN ('PENDING','RUNNING','FAILING','CANCELLING') LIMIT 1
+    `).get()) refuse("unfinished_objective_run");
+    if (known.has("run_requests") && source.query(`
+      SELECT 1 FROM runs JOIN run_requests AS request ON request.run_id=runs.id
+      WHERE request.cycle_id IS NOT NULL AND runs.state IN ('PENDING','RUNNING','FAILING','CANCELLING') LIMIT 1
+    `).get()) refuse("unfinished_objective_run");
+  }
+  try { assertObjectiveOperationsResolved(source, known); }
+  catch (error) {
+    if (error instanceof FactoryError && error.code === "BACKUP_EXTERNAL_UNRESOLVED") refuse("unresolved_objective_operation");
+    throw error;
+  }
+}
+
 function tableDigest(rows: Array<Record<string, unknown>>): string {
   const normalized = rows.map((row) => Object.fromEntries(Object.entries(row).sort(([left], [right]) => left.localeCompare(right))));
   normalized.sort((left, right) => canonicalJson(left).localeCompare(canonicalJson(right)));
@@ -126,8 +161,14 @@ export async function migrateStorage(options: StorageMigrationOptions): Promise<
   }
   let source: ManagedDatabase | undefined;
   try {
-    source = new ManagedDatabase(sourceDatabase);
-    const tables = sourceTables(source);
+    const database = source = new ManagedDatabase(sourceDatabase, { readonly: true });
+    const tables = database.transaction(() => {
+      const snapshot = sourceTables(database);
+      if (!options.dryRun && options.target.config.state !== "sqlite") {
+        assertObjectiveMigrationSafe(database, new Set(snapshot.map(({ table }) => table.name)), utcIso(clock.now()));
+      }
+      return snapshot;
+    })();
     const tableReports = tables.map(({ table, rows }) => ({ name: table.name, rows: rows.length, digest: tableDigest(rows) }));
     const blobs = blobRecords(sourceCas);
     const sourceVault = options.sourceVault ?? new VaultStore(join(root, "vault.json"), join(root, "vault.key"));

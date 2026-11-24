@@ -7,6 +7,7 @@ export type ProviderErrorCode =
   | "SECRET_NOT_FOUND"
   | "KMS_ERROR"
   | "KMS_OPERATION_FAILED"
+  | "MIGRATE_UNSUPPORTED"
   | "MIGRATE_VERIFY_FAILED"
   | "MIGRATE_IN_PROGRESS";
 
