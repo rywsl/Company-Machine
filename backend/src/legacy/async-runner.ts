@@ -32,7 +32,7 @@ export type AsyncRunnerOptions = {
   receipts: AsyncReceiptRepository;
   provider: ContainerProvider;
   instances?: Parameters<typeof runStationAttempt>[1]["instances"];
-  onOperatorSignal?: (signal: Record<string, unknown>, resume: () => void) => void | Promise<void>;
+  onOperatorSignal?: (payload: Record<string, unknown>, resume: () => void, signal?: AbortSignal) => void | Promise<void>;
   onPlan?: (snapshot: Snapshot, job: Job, report: GateReport, warehouse: AsyncWarehouse) => Promise<PlanCommit | undefined>;
 };
 
@@ -359,9 +359,10 @@ class AsyncJobExecution {
       this.signal?.addEventListener("abort", resolve, { once: true });
       try {
         if (requiresAction) await this.transition(job.id, "AWAITING_FOREMAN", { error: { code: "WAITING_FOREMAN", message: summary } });
-        await this.options.onOperatorSignal(notification, resolve);
+        await this.options.onOperatorSignal(notification, resolve, this.signal);
         if (requiresAction) {
           if (!this.signal?.aborted) await promise;
+          this.signal?.throwIfAborted();
           await this.transition(job.id, "RUNNING");
         }
       } finally { this.signal?.removeEventListener("abort", resolve); }

@@ -224,9 +224,15 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   // pool.  This also makes a failed business migration fail the whole async
   // application before any legacy repository can be exposed.
   const registryWaiters = new Map<string, Set<() => void>>();
+  const resumeAppliedRegistryWaiter = async (store: AsyncBusinessStore, id: string) => {
+    if (!registryWaiters.has(id) || (await store.getForemanMessage(id))?.businessStatus !== "applied") return;
+    const callbacks = registryWaiters.get(id);
+    registryWaiters.delete(id);
+    for (const resume of callbacks ?? []) resume();
+  };
   const kernelPromise = storePromise.then((store) => AsyncBusinessKernel.open({
     store, blob: storage.blob, root: asyncRoot, provider: runtime, planResolver: options.legacyPlanResolver,
-    onOperatorSignal: async (payload, resume) => {
+    onOperatorSignal: async (payload, resume, signal) => {
       if (typeof payload.runId !== "string" || typeof payload.unitRunId !== "string" || typeof payload.claimId !== "string") {
         resume();
         return;
@@ -238,10 +244,20 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         resume();
         return;
       }
-      const callbacks = registryWaiters.get(queued.envelope.id) ?? new Set();
-      callbacks.add(resume);
-      registryWaiters.set(queued.envelope.id, callbacks);
-      dispatch("foreman", queued.envelope.id, store, await dispatchersPromise);
+      const id = queued.envelope.id;
+      const callbacks = registryWaiters.get(id) ?? new Set();
+      const remove = () => {
+        signal?.removeEventListener("abort", remove);
+        callbacks.delete(settle);
+        if (!callbacks.size && registryWaiters.get(id) === callbacks) registryWaiters.delete(id);
+      };
+      const settle = () => { remove(); resume(); };
+      if (signal?.aborted) return;
+      callbacks.add(settle);
+      registryWaiters.set(id, callbacks);
+      signal?.addEventListener("abort", remove, { once: true });
+      await resumeAppliedRegistryWaiter(store, id);
+      if (registryWaiters.has(id)) dispatch("foreman", id, store, await dispatchersPromise);
     },
   }));
   const legacyPromise = kernelPromise.then((kernel) => kernel.legacy);
@@ -282,10 +298,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   const unsubscribeRegistry = storePromise.then((store) => store.onEvent(async (event) => {
     if (event.type !== "foreman.message.completed") return;
     const data = event.data as { id?: string };
-    if (!data.id || !registryWaiters.has(data.id)) return;
-    if ((await store.getForemanMessage(data.id))?.businessStatus !== "applied") return;
-    for (const resume of registryWaiters.get(data.id) ?? []) resume();
-    registryWaiters.delete(data.id);
+    if (data.id) await resumeAppliedRegistryWaiter(store, data.id);
   }));
   let stopped = false;
   let recovery: Promise<void> | undefined;
@@ -321,6 +334,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   const recoverQueuedWork = () => recovery ??= (async () => {
     if (stopped) return;
     const [business, dispatchers] = await Promise.all([storePromise, dispatchersPromise]);
+    // In-process listeners do not fire when another control-plane replica commits the reply.
+    for (const id of registryWaiters.keys()) await resumeAppliedRegistryWaiter(business, id);
     await (await kernelPromise).recover();
     const cutoff = new Date(business.clock.now().getTime() - 15 * 60_000).toISOString();
     await business.recoverStaleForemanClaims(cutoff);
