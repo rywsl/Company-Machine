@@ -46,7 +46,27 @@ type Assignment = {
   worker: ObjectiveWorkerBinding;
 };
 export type ObjectiveWorkerClaim = { assignment: Assignment; owner: string; generation: number; claim_until: string; turn_id: string };
+export type ObjectiveTaskResult = {
+  kind: "objective_task_result"; objective_id: string; cycle_id: string; task_id: string; run_id: string;
+  state: "SUCCEEDED" | "FAILED" | "CANCELLED"; epoch: string; event_id: string; event_seq: number; recorded_at: string;
+};
 type RunRequest = { line: string; inputs: Record<string, string | string[]>; requestKey: string; cycleId?: string; taskId?: string };
+type TerminalTask = Pick<ObjectiveTaskResult, "objective_id" | "cycle_id" | "task_id" | "run_id" | "state" | "epoch"> & {
+  message_id: string; spent_usd: number | string;
+};
+const unsettledTask = `
+  SELECT cycle.objective_id,dispatch.cycle_id,dispatch.task_id,dispatch.message_id,runs.id AS run_id,runs.state,runs.epoch,runs.spent_usd
+  FROM objective_dispatches AS dispatch
+  JOIN objective_cycles AS cycle ON cycle.id=dispatch.cycle_id AND cycle.plan_asset=dispatch.plan_asset
+  JOIN objectives AS target ON target.id=cycle.objective_id
+  JOIN run_requests AS request ON request.cycle_id=dispatch.cycle_id AND request.task_id=dispatch.task_id
+  JOIN runs ON runs.id=request.run_id AND runs.epoch=dispatch.epoch
+  JOIN execution_origins AS origin ON origin.kind='run' AND origin.execution_id=runs.id
+    AND origin.objective_id=cycle.objective_id AND origin.cycle_id=dispatch.cycle_id AND origin.task_id=dispatch.task_id
+  LEFT JOIN objective_task_results AS result ON result.cycle_id=dispatch.cycle_id AND result.task_id=dispatch.task_id
+  WHERE dispatch.state IN ('claimed','done') AND runs.state IN ('SUCCEEDED','FAILED','CANCELLED') AND result.run_id IS NULL
+    AND EXISTS (SELECT 1 FROM events WHERE events.run_id=runs.id AND events.kind='run.state')
+`;
 const taskIdPattern = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/;
 
 function forbidden(id: string, reason: string): never {
@@ -112,6 +132,12 @@ export class ObjectiveTaskDispatchStore {
     await db.exec(`CREATE TABLE IF NOT EXISTS run_requests (
       agent VARCHAR(128) NOT NULL, request_key VARCHAR(128) NOT NULL, args_digest VARCHAR(128) NOT NULL, run_id VARCHAR(128) NOT NULL UNIQUE,
       cycle_id VARCHAR(128), task_id VARCHAR(128), PRIMARY KEY(agent,request_key), UNIQUE(cycle_id,task_id)
+    )`);
+    await db.exec(`CREATE TABLE IF NOT EXISTS objective_task_results (
+      cycle_id VARCHAR(128) NOT NULL, task_id VARCHAR(128) NOT NULL, objective_id VARCHAR(128) NOT NULL,
+      run_id VARCHAR(128) NOT NULL UNIQUE, state VARCHAR(32) NOT NULL, epoch VARCHAR(128) NOT NULL,
+      event_id VARCHAR(128) NOT NULL UNIQUE, event_seq BIGINT NOT NULL, recorded_at VARCHAR(64) NOT NULL,
+      PRIMARY KEY(cycle_id,task_id)
     )`);
     return new ObjectiveTaskDispatchStore(db, clock, await ObjectiveContractAuthority.open(db, clock), await ObjectiveBudgetLedger.open(db, clock));
   }
@@ -265,17 +291,25 @@ export class ObjectiveTaskDispatchStore {
   }
 
   async settleRuns(limit: number): Promise<void> {
-    const rows = await this.db.query<{ objective_id: string; message_id: string; spent_usd: number | string }>(`
-      SELECT cycle.objective_id,dispatch.message_id,runs.spent_usd FROM objective_dispatches AS dispatch
-      JOIN objective_cycles AS cycle ON cycle.id=dispatch.cycle_id
-      JOIN run_requests AS requests ON requests.cycle_id=dispatch.cycle_id AND requests.task_id=dispatch.task_id
-      JOIN runs ON runs.id=requests.run_id
-      WHERE dispatch.state='claimed' AND runs.state IN ('SUCCEEDED','FAILED','CANCELLED')
-      ORDER BY dispatch.cycle_id,dispatch.task_id LIMIT ?
-    `).all(limit);
-    for (const { objective_id, message_id, spent_usd } of rows) {
-      await this.budget.finish(objective_id, "objective-run:" + message_id, "settle", Number(spent_usd));
-      await this.db.query("UPDATE objective_dispatches SET state='done',owner=NULL,claim_until=NULL WHERE message_id=? AND state='claimed'").run(message_id);
+    const pending = await this.db.query<TerminalTask>(unsettledTask + " ORDER BY dispatch.cycle_id,dispatch.task_id LIMIT ?").all(limit);
+    for (const task of pending) {
+      await objectiveWrite(this.db, async (db) => {
+        await db.query("UPDATE objectives SET state=state WHERE id=?").run(task.objective_id);
+        const settled = await db.query<TerminalTask>(unsettledTask + " AND dispatch.message_id=?").get(task.message_id);
+        if (!settled || settled.objective_id !== task.objective_id) return;
+        const event = await db.query<{ id: string; seq: number | bigint | string; data: string }>(
+          "SELECT id,seq,data FROM events WHERE run_id=? AND kind='run.state' ORDER BY seq DESC LIMIT 1",
+        ).get(settled.run_id);
+        const seq = Number(event?.seq);
+        if (!event || !Number.isSafeInteger(seq) || seq < 1 || JSON.parse(event.data).to !== settled.state) return;
+        await this.budget.finish(settled.objective_id, "objective-run:" + settled.message_id, "settle", Number(settled.spent_usd), db);
+        await db.query(`
+          INSERT INTO objective_task_results(cycle_id,task_id,objective_id,run_id,state,epoch,event_id,event_seq,recorded_at)
+          VALUES (?,?,?,?,?,?,?,?,?)
+        `).run(settled.cycle_id, settled.task_id, settled.objective_id, settled.run_id, settled.state, settled.epoch,
+          event.id, seq, utcIso(this.clock.now()));
+        await db.query("UPDATE objective_dispatches SET state='done',owner=NULL,claim_until=NULL WHERE message_id=? AND state='claimed'").run(settled.message_id);
+      });
     }
   }
 

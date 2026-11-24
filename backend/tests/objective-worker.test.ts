@@ -48,6 +48,12 @@ test("async recovery drives an objective from discovery through Worker submissio
         expect(options.containerImage).toBe(plannerImage);
         const candidate = data.candidates.find((item: { subject: string }) => item.subject === "station:upper@1");
         expect(candidate?.id).toBeTruthy();
+        expect(data.task_results).toMatchObject([{
+          kind: "objective_task_result", objective_id: data.objective_id, cycle_id: data.cycle_id,
+          task_id: candidate.task_id, run_id: candidate.run_id, state: "SUCCEEDED", epoch: data.epoch,
+        }]);
+        expect(data.task_results[0].event_id).toBeTruthy();
+        expect(data.task_results[0].event_seq).toBeGreaterThan(0);
         response = { uppercase: { kind: "job", id: candidate.id } };
       } else {
         phases.push("discovery");
