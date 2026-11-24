@@ -6,7 +6,7 @@ import { createHmac } from "node:crypto";
 import { createAsyncApp, startAsyncServer } from "../src/async-server";
 import { controlPlaneMode } from "../src/index";
 import { RunPlan } from "../src/legacy/runplan";
-import { acceptAsyncBusinessSystem, importAsyncBusinessSystem } from "../src/async-portability";
+import { importAsyncBusinessSystem } from "../src/async-portability";
 
 test("production defaults to the complete control loop and opts into async workers explicitly", () => {
   expect(() => controlPlaneMode({ MAO_STORAGE_MODE: "production" })).toThrow(/MAO_ASYNC_SQL=1/);
@@ -218,6 +218,7 @@ test("pending business acceptance blocks connector creation and delivery activat
     const system = await importAsyncBusinessSystem(store, {
       schema: "mao.business-system/1", system: { name: "Pending connectors" },
       projects: [{ id: sellerProjectId, name: "Project" }],
+      units: [{ id: "seller-unit", name: "Machine", kind: "machine", projectId: sellerProjectId, status: "ready" }],
       deliveryWebhooks: [{
         targetUrl: "https://example.com/imported", eventTypes: ["run.completed"], projectId: sellerProjectId, authKind: "bearer",
         enabled: true, maxAttempts: 3, backoffSeconds: 2, timeoutSeconds: 10,
@@ -242,7 +243,13 @@ test("pending business acceptance blocks connector creation and delivery activat
     const [request] = await store.listSecretRequests(project.id);
     await app.storage.secret.put(request.vaultRef, "configured-buyer-key");
     await store.markSecretAvailable(request.id);
-    await acceptAsyncBusinessSystem(store, system.id, app.storage.secret, async () => ({ admitted: 0 }));
+    const started = await send(base + "/accept", "POST", { run_key: "connectors" });
+    expect(started.status).toBe(202);
+    const { runId } = await started.json() as { runId: string };
+    for (let tick = 0; tick < 50 && (await store.getBusinessRun(runId))?.status !== "completed"; tick++) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    }
+    expect(await (await send(base + "/accept", "POST", {})).json()).toMatchObject({ state: "accepted", acceptanceRunId: runId });
     expect((await send(deliveryPath, "PATCH", { enabled: true })).status).toBe(200);
     expect((await send(base + "/ingress", "POST", route)).status).toBe(201);
     expect((await send(base + "/delivery-webhooks", "POST", delivery)).status).toBe(201);

@@ -14,11 +14,12 @@ export function BusinessPackagePanel({ action, systemId, allowRegistryOverride, 
   const [file, setFile] = useState<File>();
   const [registry, setRegistry] = useState("");
   const [inputs, setInputs] = useState("");
+  const [businessInputs, setBusinessInputs] = useState("");
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const importing = action === "import";
-  const submit = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
+  const pendingText = { not_started: "尚未启动验收", queued: "验收已排队", running: "验收运行中", completed: "验收运行已完成", failed: "验收运行失败", cancelled: "验收运行已取消" };
+  const submit = async (start: boolean) => {
     setMessage("");
     setBusy(true);
     try {
@@ -31,12 +32,19 @@ export function BusinessPackagePanel({ action, systemId, allowRegistryOverride, 
           try { kernelInputs = JSON.parse(inputs); }
           catch { setMessage("端口物料须为有效的 JSON 对象"); return; }
         }
+        const refs = businessInputs.split("\n").map((ref) => ref.trim()).filter(Boolean);
         const result = await acceptBusinessPackage(systemId, {
           ...(registry.trim() ? { registry_root: registry.trim() } : {}),
           ...(kernelInputs === undefined ? {} : { kernel_inputs: kernelInputs }),
+          ...(refs.length ? { inputs: refs } : {}),
+          ...(start ? { run_key: crypto.randomUUID() } : {}),
         });
-        setMessage(`验收通过，已准入 ${result.admitted} 项物料`);
-        onAccepted();
+        if (result.state === "accepted") {
+          setMessage(`验收通过，已准入 ${result.admitted} 项物料`);
+          onAccepted();
+        } else {
+          setMessage(result.runId ? `${pendingText[result.runStatus]}（${result.runId}）` : pendingText[result.runStatus]);
+        }
       }
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "业务包操作失败");
@@ -44,11 +52,15 @@ export function BusinessPackagePanel({ action, systemId, allowRegistryOverride, 
       setBusy(false);
     }
   };
+  const onSubmit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    void submit(!importing);
+  };
   const title = importing ? "导入业务包" : "买方验收";
   return <aside className="context-drawer" aria-label={title}>
     <button className="icon-button" onClick={onClose} aria-label="关闭详情">×</button>
     <h2>{title}</h2>
-    <form className="intake-form" onSubmit={submit}>
+    <form className="intake-form" onSubmit={onSubmit}>
       {importing ? <label className="config-field"><span>业务包 TAR（最多 64 MiB）</span>
         <input type="file" accept=".tar,application/x-tar" onChange={(event) => setFile(event.target.files?.[0])} required />
       </label> : <>
@@ -59,8 +71,12 @@ export function BusinessPackagePanel({ action, systemId, allowRegistryOverride, 
         <label className="config-field"><span>Registry 端口物料（可选 JSON）</span>
           <textarea value={inputs} onChange={(event) => setInputs(event.target.value)} placeholder='{"input":"material://…"}' />
         </label>
+        <label className="config-field"><span>普通产线验收物料（可选，每行一项）</span>
+          <textarea value={businessInputs} onChange={(event) => setBusinessInputs(event.target.value)} placeholder="material://…" />
+        </label>
       </>}
-      <button className="primary-button" type="submit" disabled={busy || (importing && !file)}>{busy ? "处理中…" : title}</button>
+      <button className="primary-button" type="submit" disabled={busy || (importing && !file)}>{busy ? "处理中…" : importing ? title : "启动验收运行"}</button>
+      {!importing && <button type="button" disabled={busy} onClick={() => void submit(false)}>检查验收结果</button>}
     </form>
     {message && <div className="context-note" role="status">{message}</div>}
   </aside>;

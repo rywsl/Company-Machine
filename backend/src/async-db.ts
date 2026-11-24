@@ -17,6 +17,8 @@ import type { DeepSeekCheckpointReceipt, DeepSeekCheckpointSource, DeepSeekCheck
 export const operatorHarnessWaitReasons: readonly string[] = ["operator-harness-not-configured", "operator-harness-mismatch"];
 const operatorHarnessWaitClause = buildInClause(operatorHarnessWaitReasons);
 const dispatchWaitClause = buildInClause([...operatorHarnessWaitReasons, "machine-dispatcher-not-configured"]);
+export const packageAcceptanceTrigger = "package-acceptance";
+const packageAcceptanceKeyPrefix = packageAcceptanceTrigger + ":";
 
 class ForemanMailboxRejection extends Error {
   constructor(readonly reply: CtlResponse) { super("Foreman mailbox write rejected"); }
@@ -1323,6 +1325,7 @@ export class AsyncBusinessStore {
   }
 
   async createBusinessRunResult(input: { businessSystemId: string; trigger?: string; metadata?: Record<string, unknown>; externalId?: string; idempotencyKey?: string; inputs?: string[]; dispatch?: boolean }, foremanInboxId?: string): Promise<{ run: BusinessRun; duplicate: boolean }> {
+    if (input.trigger === packageAcceptanceTrigger) throw new Error("BUSINESS_IDEMPOTENCY_RESERVED");
     if (foremanInboxId) {
       return this.atomic(async (transaction) => {
         const source = await transaction.query<{ metadata: string }>(`SELECT talk.metadata FROM foreman_outbox AS inbox
@@ -1346,7 +1349,8 @@ export class AsyncBusinessStore {
     }
     const externalId = input.externalId?.trim() || undefined;
     const idempotencyKey = input.idempotencyKey?.trim() || undefined;
-    if (idempotencyKey?.toLowerCase().startsWith("foreman:")) throw new Error("BUSINESS_IDEMPOTENCY_RESERVED");
+    const key = idempotencyKey?.toLowerCase();
+    if (key?.startsWith("foreman:") || key?.startsWith(packageAcceptanceKeyPrefix)) throw new Error("BUSINESS_IDEMPOTENCY_RESERVED");
     const existingByExternal = externalId ? await this.findBusinessRun({ businessSystemId: input.businessSystemId, externalId }) : undefined;
     const existingByIdempotency = idempotencyKey ? await this.findBusinessRun({ businessSystemId: input.businessSystemId, idempotencyKey }) : undefined;
     if (existingByExternal && existingByIdempotency && existingByExternal.id !== existingByIdempotency.id) throw new Error("external_id and idempotency_key address different business runs");
@@ -1367,14 +1371,68 @@ export class AsyncBusinessStore {
     }
   }
 
-  private async insertBusinessRun(transaction: AsyncStateDatabase, input: { businessSystemId: string; trigger?: string; metadata?: Record<string, unknown>; externalId?: string; idempotencyKey?: string; inputs?: string[]; dispatch?: boolean }): Promise<BusinessRun> {
+  async findPackageAcceptanceRun(systemId: string, key?: string, db = this.db): Promise<BusinessRun | undefined> {
+    const select = `SELECT * FROM business_runs WHERE business_system_id=? AND ${this.triggerColumn}=?`;
+    const row = key === undefined
+      ? await db.query(select + " ORDER BY created_at DESC,id DESC LIMIT 1").get(systemId, packageAcceptanceTrigger)
+      : await db.query(select + " AND idempotency_key=?").get(systemId, packageAcceptanceTrigger, packageAcceptanceKeyPrefix + key);
+    return row ? this.businessRunFromRow(row) : undefined;
+  }
+
+  async startPackageAcceptanceRun(system: BusinessSystem, key: string, metadata: Record<string, unknown>, inputs: string[]): Promise<BusinessRun> {
+    return this.atomic(async (db) => {
+      await db.query("UPDATE business_systems SET updated_at=updated_at WHERE id=?").run(system.id);
+      const current = await db.query<{ metadata: string }>("SELECT metadata FROM business_systems WHERE id=?").get(system.id);
+      if (!current || current.metadata !== json(system.metadata)) throw new Error("business system changed during acceptance");
+      const previous = await this.findPackageAcceptanceRun(system.id, key, db);
+      if (previous) return previous;
+      const running = await db.query(`SELECT id FROM business_runs WHERE business_system_id=? AND ${this.triggerColumn}=? AND status IN ('queued','running')`)
+        .get(system.id, packageAcceptanceTrigger);
+      if (running) throw new Error("another package acceptance run is active");
+      return this.insertBusinessRun(db, {
+        businessSystemId: system.id, trigger: packageAcceptanceTrigger, idempotencyKey: packageAcceptanceKeyPrefix + key,
+        metadata, inputs,
+      }, true);
+    });
+  }
+
+  async verifyPackageAcceptanceExecution(systemId: string, runId: string, db: AsyncStateDatabase): Promise<void> {
+    const run = await db.query<{ status: string }>(`SELECT status FROM business_runs WHERE id=? AND business_system_id=? AND ${this.triggerColumn}=?`)
+      .get(runId, systemId, packageAcceptanceTrigger);
+    const rows = await db.query<{ id: string; unit_id: string; status: string }>("SELECT id,unit_id,status FROM unit_runs WHERE run_id=?").all(runId);
+    if (run?.status !== "completed" || !rows.length || rows.some(({ status }) => status !== "completed")) {
+      throw new Error("package acceptance run did not complete");
+    }
+    const system = await db.query<{ metadata: string }>("SELECT metadata FROM business_systems WHERE id=?").get(systemId);
+    const graph = businessGraph(parseJson(system?.metadata).graph);
+    const current = (await db.query<{ id: string }>("SELECT id FROM business_units WHERE business_system_id=? AND status<>'archived'").all(systemId))
+      .filter(({ id }) => !graph.nodes || graph.nodes.has(id));
+    if (current.length !== rows.length || current.some(({ id }) => !rows.some(({ unit_id }) => unit_id === id))) {
+      throw new Error("buyer units changed during acceptance");
+    }
+    for (const { id, unit_id } of rows) {
+      const unit = await this.getExecutionUnit(db, unit_id);
+      const executed = await this.getUnitExecution(id, db);
+      if (!unit || !executed) throw new Error("buyer units changed during acceptance");
+      const snapshot = await this.captureUnitExecution(db, unit);
+      const configuration = ({ unit, profile, credentialRef, revision }: UnitExecution) => {
+        const { status: _status, updatedAt: _updatedAt, ...definition } = unit;
+        return { definition, profile, credentialRef, revision };
+      };
+      if (json(configuration(snapshot)) !== json(configuration(executed))) {
+        throw new Error("buyer execution configuration changed during acceptance");
+      }
+    }
+  }
+
+  private async insertBusinessRun(transaction: AsyncStateDatabase, input: { businessSystemId: string; trigger?: string; metadata?: Record<string, unknown>; externalId?: string; idempotencyKey?: string; inputs?: string[]; dispatch?: boolean }, packageAcceptance = false): Promise<BusinessRun> {
     await verifyRegistryRunRoute(transaction, input.metadata?.kernel);
     const { externalId, idempotencyKey } = input;
     const timestamp = this.timestamp();
     const system = await transaction.query<{ metadata: string }>("SELECT metadata FROM business_systems WHERE id=?").get(input.businessSystemId);
     if (!system) throw new Error("business system was not found");
     const metadata = parseJson(system.metadata);
-    if ((metadata.portability as { state?: string } | undefined)?.state === "needs_acceptance") {
+    if (((metadata.portability as { state?: string } | undefined)?.state === "needs_acceptance") !== packageAcceptance) {
       throw new Error("BUSINESS_ACCEPTANCE_REQUIRED");
     }
     const graph = businessGraph(metadata.graph);
@@ -1560,7 +1618,7 @@ export class AsyncBusinessStore {
     return this.atomic((transaction) => this.createBusinessConversionInTransaction(transaction, input));
   }
 
-  private async createBusinessConversionInTransaction(transaction: AsyncStateDatabase, input: ConversionInput): Promise<BusinessConversion> {
+  private async createBusinessConversionInTransaction(transaction: AsyncStateDatabase, input: ConversionInput, runId?: string): Promise<BusinessConversion> {
     const timestamp = this.timestamp();
     const value: BusinessConversion = { ...input, id: this.uuid(), createdAt: timestamp, updatedAt: timestamp };
     const inputJson = json(value.inputs);
@@ -1578,12 +1636,12 @@ export class AsyncBusinessStore {
       }
       const result = { id: existing.id, businessSystemId: existing.business_system_id, kind: existing.kind, summary: existing.summary, status,
         inputs: JSON.parse(existing.inputs), outputs: JSON.parse(existing.outputs), producer, metadata, createdAt: existing.created_at, updatedAt };
-      if (status === "completed" && existing.status !== "completed") await this.appendEventWith(transaction, "conversion.completed", { conversionId: result.id, businessSystemId: result.businessSystemId, kind: result.kind, summary: result.summary, inputs: result.inputs, outputs: result.outputs });
+      if (status === "completed" && existing.status !== "completed") await this.appendEventWith(transaction, "conversion.completed", { conversionId: result.id, businessSystemId: result.businessSystemId, kind: result.kind, summary: result.summary, inputs: result.inputs, outputs: result.outputs, runId });
       return result;
     }
     await transaction.query("INSERT INTO business_conversions(id,business_system_id,kind,summary,status,inputs,outputs,identity_digest,producer,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
       .run(value.id, value.businessSystemId, value.kind, value.summary, value.status, inputJson, outputJson, identityDigest, value.producer ? json(value.producer) : null, json(value.metadata), timestamp, timestamp);
-    if (value.status === "completed") await this.appendEventWith(transaction, "conversion.completed", { conversionId: value.id, businessSystemId: value.businessSystemId, kind: value.kind, summary: value.summary, inputs: value.inputs, outputs: value.outputs });
+    if (value.status === "completed") await this.appendEventWith(transaction, "conversion.completed", { conversionId: value.id, businessSystemId: value.businessSystemId, kind: value.kind, summary: value.summary, inputs: value.inputs, outputs: value.outputs, runId });
     return value;
   }
 
@@ -2160,7 +2218,7 @@ export class AsyncBusinessStore {
           }
           committedOutputs.add(output);
           if (conversion) await this.createBusinessConversionInTransaction(transaction, { ...conversion, businessSystemId: run.businessSystemId,
-            status: "completed", outputs: [output], metadata: { ...conversion.metadata, artifact_id: artifact.id, run_id: run.id } });
+            status: "completed", outputs: [output], metadata: { ...conversion.metadata, artifact_id: artifact.id, run_id: run.id } }, run.id);
         }
       }
       await transaction.query("UPDATE unit_runs SET status=?,outputs=?,error=?,updated_at=? WHERE id=?")
@@ -2606,6 +2664,9 @@ export class AsyncBusinessStore {
   }
 
   async listEventDeliveryWebhooks(businessSystemId: string, event: Event): Promise<Array<Record<string, unknown>>> {
+    const data = event.data as { runId?: unknown; run_id?: unknown } | null;
+    const runId = data?.runId ?? data?.run_id;
+    if (typeof runId === "string" && (await this.getBusinessRun(runId))?.trigger === packageAcceptanceTrigger) return [];
     return this.db.query(`SELECT * FROM delivery_webhooks WHERE business_system_id=? AND enabled=1
       AND (after_event_seq<? OR (after_event_seq IS NULL AND created_at<=?)) ORDER BY created_at,id`)
       .all(businessSystemId, event.seq, event.createdAt);

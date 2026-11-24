@@ -417,7 +417,9 @@ bindings 的输入文件格式为 `{resources: {key: {kind, fingerprint, ref?, s
 
 `factory business import PACKAGE --root NEW_ROOT` 在本地模式使用同级临时目录安装文件和业务定义。在异步生产模式，导入向活动 `BlobProvider` 发布不可变对象并安装可移植 Registry，再在目标 `StateProvider` 事务中创建业务系统及资源申请。事务失败时回滚状态。已发布的 CAS 对象可能被其他状态库引用，由覆盖全部引用的垃圾回收器清理。买方获得新的业务、工位和 Vault 引用。导入的运行摘要可用于查看历史，执行队列从空状态开始。异步导入报告 `acceptance: "needs_acceptance"`。
 
-买方配置申请的资源后，执行 `factory business accept ID [--bindings FILE]` 完成验收。绑定文件可以用 `registry_root` 指定买方 Registry 的绝对路径，并用 `kernel_inputs` 按端口绑定买方物料引用。验收冻结 Registry 并运行适用的物料 Gate。通过后开放排产并恢复原先启用的连接。M16 的披露审核、授权与契约验收使用以下规范。
+买方配置资源后，可以在 Web 启动验收运行，或执行 `factory business accept ID --bindings FILE`。绑定文件用 `run_key` 标识一次验收运行。Registry 业务可以指定买方 `registry_root` 绝对路径和 `kernel_inputs` 端口物料。普通业务可以用 `inputs` 提供买方物料引用。重复提交同一运行键返回同一次尝试。
+
+买方运行器执行所选业务图。Registry 验收使用冻结的产线和物料 Gate，以 dry-run 验证 Sink。等待期间，普通开单和恢复的连接保持停用。用相同绑定复查验收，平台核对运行终态、工位、运行配置和买方资源，持久记录验收 Run ID，再开放排产和原先启用的连接。失败尝试保留运行记录，使用新运行键重新启动验收。M16 的披露审核、授权与契约验收使用以下规范。
 
 Bun 导出从所选工厂的 CAS 读取引用文件。CAS 目录、摘要目录及摘要分桶都必须是实际目录。遇到通过符号链接或目录联接点提供的路径时，导出失败并清理本次临时目录。
 

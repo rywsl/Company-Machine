@@ -8,6 +8,7 @@ import { openAsyncBusinessStore } from "../src/async-db";
 import { createPlatformBackup, restorePlatformBackup, verifyPlatformBackup } from "../src/platform-backup";
 import { acceptAsyncBusinessSystem } from "../src/async-portability";
 import { AsyncBusinessKernel } from "../src/async-kernel";
+import { AsyncOperatorCoordinator } from "../src/async-coordinators";
 import { LocalProvider } from "../src/legacy/sandbox";
 
 const env = (root: string): NodeJS.ProcessEnv => ({ MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: `sqlite://${join(root, "state.db")}` });
@@ -122,11 +123,14 @@ test("restored connectors use buyer secrets and activate after the Registry Gate
   const backup = join(root, "backup");
   const registry = join(sourceRoot, "registry");
   cpSync(resolve("tests/fixtures/registry-m2"), registry, { recursive: true });
+  const line = join(registry, "lines", "note-trigger.yaml");
+  writeFileSync(line, readFileSync(line, "utf8").replace("  trigger:", "    outputs: {result: {from: upper.note, type: note.text@1}}\n  trigger:"));
   const sourceStorage = createAsyncStorageProviders({ root: sourceRoot, env: env(sourceRoot) });
   const targetStorage = createAsyncStorageProviders({ root: targetRoot, env: env(targetRoot) });
   const source = await openAsyncBusinessStore(sourceStorage);
   const target = await openAsyncBusinessStore(targetStorage);
   let kernel: AsyncBusinessKernel | undefined;
+  let worker: AsyncOperatorCoordinator | undefined;
   try {
     const system = await source.createBusinessSystem({ name: "Connected system", metadata: {
       kernel: { registry_root: registry, line: "note-trigger@1", inputs: { note: "material://portable-note" } },
@@ -146,7 +150,7 @@ test("restored connectors use buyer secrets and activate after the Registry Gate
       authKind: "bearer", secretRef: oldIngressRef, targetLine: "note-trigger@1", inputPort: "note", bodyLimit: 1024, rateLimit: 10, replayWindowSeconds: 60, enabled: true });
     const time = source.timestamp();
     await source.createDeliveryWebhook({ id: "portable-delivery", businessSystemId: system.id, projectId: project.id, targetUrl: "https://example.com/portable-delivery",
-      eventTypes: JSON.stringify(["run.completed"]), secretRef: oldDeliveryRef, authKind: "bearer", enabled: true,
+      eventTypes: JSON.stringify(["run.completed", "conversion.completed"]), secretRef: oldDeliveryRef, authKind: "bearer", enabled: true,
       maxAttempts: 3, backoffSeconds: 1, timeoutSeconds: 5, createdAt: time, updatedAt: time });
 
     await createPlatformBackup(backup, { store: source, blob: sourceStorage.blob, root: sourceRoot, readSecret: (ref) => sourceStorage.secret.get(ref) });
@@ -161,9 +165,11 @@ test("restored connectors use buyer secrets and activate after the Registry Gate
     await target.updateBusinessSystemMetadata(id, { portability: { state: "accepted" } });
     await expect(target.createBusinessRunResult({ businessSystemId: id })).rejects.toThrow("BUSINESS_ACCEPTANCE_REQUIRED");
     kernel = await AsyncBusinessKernel.open({ store: target, blob: targetStorage.blob, root: targetRoot,
-      provider: new LocalProvider({ "count-text": [Bun.argv[0], resolve("tests/fakes/tools/count_text.ts")] }) });
-    const validate = (item: Parameters<AsyncBusinessKernel["acceptPortableSystem"]>[0]) => kernel!.acceptPortableSystem(item);
-    await expect(acceptAsyncBusinessSystem(target, id, targetStorage.secret, validate)).rejects.toThrow("buyer resources must be configured");
+      provider: new LocalProvider({ "count-text": [Bun.argv[0], resolve("tests/fakes/tools/count_text.ts")],
+        "upper-text": [Bun.argv[0], resolve("tests/fakes/tools/upper_text.ts")] }) });
+    const validate = (item: Parameters<AsyncBusinessKernel["acceptPortableSystem"]>[0], admitInputs: boolean) => kernel!.acceptPortableSystem(item, admitInputs);
+    const runKey = "buyer-restore";
+    await expect(acceptAsyncBusinessSystem(target, id, targetStorage.secret, validate, { run_key: runKey })).rejects.toThrow("buyer resources must be configured");
     const [restoredProject] = await target.listProjects(id);
     const requests = await target.listSecretRequests(restoredProject.id);
     expect(requests).toHaveLength(2);
@@ -171,14 +177,30 @@ test("restored connectors use buyer secrets and activate after the Registry Gate
       await targetStorage.secret.put(request.vaultRef, "buyer-credential-" + index);
       await target.markSecretAvailable(request.id);
     }
-    await expect(acceptAsyncBusinessSystem(target, id, targetStorage.secret, validate, { kernel_inputs: { note: "material://unknown" } })).rejects.toThrow();
+    await expect(acceptAsyncBusinessSystem(target, id, targetStorage.secret, validate, { run_key: runKey, kernel_inputs: { note: "material://unknown" } })).rejects.toThrow();
     expect((await target.listIngressRoutes(id))[0].enabled).toBe(false);
     expect((await target.listDeliveryWebhooks(id))[0].enabled).toBe(0);
-    expect(await acceptAsyncBusinessSystem(target, id, targetStorage.secret, validate)).toMatchObject({ state: "accepted", admitted: 1 });
+    const pending = await acceptAsyncBusinessSystem(target, id, targetStorage.secret, validate, { run_key: runKey });
+    expect(pending).toMatchObject({ state: "needs_acceptance", runStatus: "queued" });
+    expect((await target.listDeliveryWebhooks(id))[0].enabled).toBe(0);
+    worker = new AsyncOperatorCoordinator({ store: target, machine: async (runId, unitId, store, claimId, signal) => {
+      const result = await kernel!.execute(runId, unitId, signal, claimId);
+      await store.completeUnitRun(unitId, "completed", result.outputs, undefined, claimId, result.artifacts);
+    } });
+    await worker.dispatch(String(pending.runId));
+    expect((await target.getBusinessRun(String(pending.runId)))?.status).toBe("completed");
+    expect(await acceptAsyncBusinessSystem(target, id, targetStorage.secret, validate, { run_key: runKey })).toMatchObject({
+      state: "accepted", admitted: 1, acceptanceRunId: pending.runId,
+    });
     expect((await target.listIngressRoutes(id))[0].enabled).toBe(true);
     expect((await target.listDeliveryWebhooks(id))[0].enabled).toBe(1);
+    const acceptanceEvents = (await target.eventsAfter()).filter(({ type, data }) =>
+      ["run.completed", "conversion.completed"].includes(type) && (data as { runId?: string }).runId === pending.runId);
+    expect(acceptanceEvents.map(({ type }) => type).sort()).toEqual(["conversion.completed", "run.completed"]);
+    for (const event of acceptanceEvents) expect(await target.listEventDeliveryWebhooks(id, event)).toEqual([]);
     expect((await target.createBusinessRunResult({ businessSystemId: id })).run.status).toBe("queued");
   } finally {
+    await worker?.close();
     await kernel?.close();
     await source.close(); await target.close();
     await closeAsyncStorage(sourceStorage); await closeAsyncStorage(targetStorage);

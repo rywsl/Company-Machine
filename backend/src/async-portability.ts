@@ -10,9 +10,10 @@ import { projectCredentialName } from "./operator";
 import { AsyncRegistrySnapshots } from "./legacy/async-registry-snapshots";
 import { canonicalBytes, digestBytes } from "./legacy/foundation";
 import { readGovernedRegistry } from "./legacy/registry-config";
+import { verifyRegistryRunRoute } from "./registry-run-route";
 import { loadRegistryTree, readRegistryTree } from "./legacy/snapshot";
 import { DELIVERY_EVENT_TYPES } from "./delivery-webhooks";
-import type { BusinessSystem } from "./models";
+import type { BusinessRun, BusinessSystem } from "./models";
 import type { SecretProvider } from "./providers";
 
 type Json = Record<string, unknown>;
@@ -456,18 +457,40 @@ export async function createAsyncBusinessPackage(destination: string, document: 
 }
 
 /** Checks the buyer's resources before atomically making the installation runnable. */
+export type PackageAcceptanceBindings = { registry_root?: string; kernel_inputs?: Json; run_key?: string; inputs?: string[] };
+export type PackageAcceptanceValidation = { epoch?: string; admitted: number; kernel?: Json };
+export function packageAcceptanceBindings(value: unknown): PackageAcceptanceBindings | undefined {
+  const bindings = object(value);
+  if (!bindings || Object.keys(bindings).some((key) => !["registry_root", "kernel_inputs", "run_key", "inputs"].includes(key))) return;
+  const { registry_root, kernel_inputs, run_key, inputs } = bindings;
+  const validRef = (ref: unknown): ref is string => typeof ref === "string" && Boolean(ref.trim());
+  if (registry_root !== undefined && (typeof registry_root !== "string" || registry_root.includes("\0") || !isAbsolute(registry_root))) return;
+  if (run_key !== undefined && (typeof run_key !== "string" || !/^[a-z0-9][a-z0-9._-]{0,95}$/.test(run_key))) return;
+  if (inputs !== undefined && (!Array.isArray(inputs) || !inputs.every(validRef))) return;
+  if (kernel_inputs !== undefined && (!object(kernel_inputs) || Object.entries(kernel_inputs as Json)
+    .some(([port, refs]) => !port.trim() || !(validRef(refs) || Array.isArray(refs) && refs.every(validRef))))) return;
+  return bindings as PackageAcceptanceBindings;
+}
+
+function pendingPackageAcceptance(run?: BusinessRun): Json {
+  return { state: "needs_acceptance", runStatus: run?.status ?? "not_started", ...(run ? { runId: run.id } : {}) };
+}
+
 export async function acceptAsyncBusinessSystem(
   store: AsyncBusinessStore,
   id: string,
   secrets: SecretProvider,
-  validate: (system: BusinessSystem) => Promise<{ epoch?: string; admitted: number }>,
-  bindings?: Json,
+  validate: (system: BusinessSystem, admitInputs: boolean) => Promise<PackageAcceptanceValidation>,
+  bindings: PackageAcceptanceBindings = {},
 ): Promise<Json> {
   const system = await store.getBusinessSystem(id);
   if (!system) throw new Error("business system was not found");
   const state = object(system.metadata.portability);
   if (state?.state === "accepted") return state;
   if (state?.state !== "needs_acceptance") throw new Error("business system does not have a pending package acceptance");
+  const previous = await store.findPackageAcceptanceRun(id, bindings.run_key);
+  if (previous && previous.status !== "completed") return pendingPackageAcceptance(previous);
+  if (!previous && !bindings.run_key) return pendingPackageAcceptance();
   const { portable_registry_binding: missingRegistry, ...metadata } = system.metadata;
   const kernel = object(metadata.kernel ?? missingRegistry);
   if (bindings?.registry_root !== undefined && (typeof bindings.registry_root !== "string" || !isAbsolute(bindings.registry_root))) {
@@ -479,6 +502,8 @@ export async function acceptAsyncBusinessSystem(
   const buyerMetadata = { ...metadata, ...(kernel ? { kernel: { ...kernel, registry_root: registry,
     ...(bindings?.kernel_inputs === undefined ? {} : { inputs: bindings.kernel_inputs }) } } : {}) };
   const projects = await store.listProjects(id);
+  const sources = (await Promise.all(projects.map(({ id }) => store.listProjectSources(id))))
+    .flat().sort((left, right) => left.id.localeCompare(right.id));
   const requests = (await Promise.all(projects.map(({ id }) => store.listSecretRequests(id)))).flat().filter((request) => {
     const connector = object(request.metadata.connector);
     return connector ? connector.enabled === true : request.status === "requested" || request.status === "available";
@@ -488,8 +513,25 @@ export async function acceptAsyncBusinessSystem(
     if (request.status !== "available" || !await secrets.has(request.vaultRef)) missing.push(request.name);
   }
   if (missing.length) throw new Error("buyer resources must be configured: " + [...new Set(missing)].join(", "));
-  const result = await validate({ ...system, metadata: buyerMetadata });
-  const accepted = { state: "accepted", acceptedAt: store.timestamp(), ...result };
+  const { kernel: execution, epoch, admitted } = await validate({ ...system, metadata: buyerMetadata }, !previous);
+  if (kernel && execution?.execution !== "legacy") throw new Error("bind executable buyer Registry inputs before accepting this business system");
+  const inputs = [...new Set(bindings.inputs ?? [])];
+  const invalid = await store.invalidBusinessInputRefs(id, inputs);
+  if (invalid.length) throw new Error("package acceptance input is outside the buyer business system");
+  const { registry_route: _route, ...executionBinding } = execution ?? {};
+  const context = digestBytes(canonicalBytes(JSON.parse(JSON.stringify({
+    metadata: buyerMetadata, inputs, executionBinding, sources,
+    resources: requests.map(({ id, vaultRef, updatedAt }) => ({ id, vaultRef, updatedAt })).sort((left, right) => left.id.localeCompare(right.id)),
+  }))));
+  if (!previous) {
+    const run = await store.startPackageAcceptanceRun(system, bindings.run_key!, {
+      packageAcceptanceContext: context, packageAdmittedMaterials: admitted, ...(execution ? { kernel: execution } : {}),
+    }, inputs);
+    return pendingPackageAcceptance(run);
+  }
+  if (previous.metadata.packageAcceptanceContext !== context) throw new Error("buyer bindings changed during acceptance");
+  const accepted = { state: "accepted", acceptedAt: store.timestamp(), acceptanceRunId: previous.id,
+    admitted: previous.metadata.packageAdmittedMaterials, ...(epoch ? { epoch } : {}) };
   return store.transaction(async (db) => {
     await db.query("UPDATE business_systems SET updated_at=updated_at WHERE id=?").run(id);
     const row = await db.query<{ metadata: string }>("SELECT metadata FROM business_systems WHERE id=?").get(id);
@@ -497,8 +539,10 @@ export async function acceptAsyncBusinessSystem(
     const currentState = object(current?.portability);
     if (currentState?.state === "accepted") return currentState;
     if (!current || JSON.stringify(current) !== JSON.stringify(system.metadata)) throw new Error("business system changed during acceptance");
+    await verifyRegistryRunRoute(db, execution);
+    await store.verifyPackageAcceptanceExecution(id, previous.id, db);
     for (const request of requests) {
-      const active = await db.query("SELECT id FROM secret_requests WHERE id=? AND status='available' AND vault_ref=?").get(request.id, request.vaultRef);
+      const active = await db.query("SELECT id FROM secret_requests WHERE id=? AND status='available' AND vault_ref=? AND updated_at=?").get(request.id, request.vaultRef, request.updatedAt);
       if (!active) throw new Error("buyer resources changed during acceptance");
       const connector = object(request.metadata.connector);
       if (connector?.enabled !== true || typeof connector.id !== "string") continue;
