@@ -617,15 +617,17 @@ test("a recovered container DeepSeek Operator requests its original session stor
   const root = mkdtempSync(join(tmpdir(), "mao-async-deepseek-checkpoint-"));
   const requests: Array<{ method: string; sessionId?: string }> = [];
   const image = `registry.example/deepseek@sha256:${"a".repeat(64)}`;
+  const engineId = "e".repeat(64);
   const app = createAsyncApp({
     root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" },
     ensureRuntime: async () => {},
     acpSpawn: async (_argv, { deepSeekOperatorCheckpoint, trustedForeman }) => {
       expect(trustedForeman).toBeUndefined();
-      expect(deepSeekOperatorCheckpoint).toMatchObject({ root, required: true });
+      expect(deepSeekOperatorCheckpoint).toMatchObject({ root, required: true, engineId });
       expect(deepSeekOperatorCheckpoint?.binding.slice(1, 3)).toEqual([image, "fixture-model"]);
       expect(deepSeekOperatorCheckpoint?.unitRunId).toBe(unitRunId);
       expect(deepSeekOperatorCheckpoint?.claimId).not.toBe("expired-claim");
+      await deepSeekOperatorCheckpoint?.bindEngine(engineId);
       let output!: ReadableStreamDefaultController<Uint8Array>;
       const encoder = new TextEncoder();
       const decoder = new TextDecoder();
@@ -655,6 +657,7 @@ test("a recovered container DeepSeek Operator requests its original session stor
     const run = await store.createBusinessRun({ businessSystemId: system.id });
     const claimed = await store.claimUnitRun(run.id, unit.id, "expired-claim");
     unitRunId = claimed!.id;
+    await store.bindUnitCheckpointEngine(unitRunId, "expired-claim", engineId);
     await store.saveUnitOfficialSession(unitRunId, "expired-claim", "official-cursor");
     await store.recoverStaleUnitRuns("9999-01-01T00:00:00.000Z");
     await app.recoverQueuedWork();

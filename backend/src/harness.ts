@@ -17,7 +17,7 @@ import { materialInputRoot, materialOutputRoot, type MaterialInputMount } from "
 import { randomUuid, SystemClock, type Clock } from "./legacy/foundation";
 import { operatorMailboxEnv, operatorMailboxTarget, platformContractEnv, platformContractTarget } from "./platform-contract";
 import { stageZCodeProfile, zcodeCliPrefix, zcodeNativeRequirement } from "./zcode-harness";
-import { deepSeekContainerHome, openDeepSeekOperatorCheckpoint, type DeepSeekOperatorCheckpoint } from "./deepseek-checkpoint";
+import { deepSeekContainerHome, identifyDeepSeekCheckpointEngine, openDeepSeekOperatorCheckpoint, requireDeepSeekCheckpointFiles, type DeepSeekOperatorCheckpoint } from "./deepseek-checkpoint";
 
 export const harnessControlPlaneRoot = resolve(import.meta.dir, "../..");
 
@@ -699,16 +699,23 @@ export async function spawnOfficialProcess(
   validateImage(image);
   if (options.pullPolicy === "never" && (!image || needsRelay)) throw new Error("Local-only Harness launches require a fixed image without relay egress");
   let checkpoint: ReturnType<typeof openDeepSeekOperatorCheckpoint> | undefined;
-  if (options.deepSeekOperatorCheckpoint && supportsLocalProjectMounts()) {
-    if (!image || options.trustedForeman || basename(argv[0] ?? "") !== "deepseek-harness") {
-      throw new Error("Invalid DeepSeek Operator session storage scope");
-    }
-    checkpoint = openDeepSeekOperatorCheckpoint(options.deepSeekOperatorCheckpoint);
+  const checkpointScope = options.deepSeekOperatorCheckpoint;
+  const localCheckpoint = checkpointScope && supportsLocalProjectMounts() ? checkpointScope : undefined;
+  if (checkpointScope?.engineId && !localCheckpoint) throw new Error("operator-session-engine-unavailable");
+  if (localCheckpoint && (!image || options.trustedForeman || basename(argv[0] ?? "") !== "deepseek-harness")) {
+    throw new Error("Invalid DeepSeek Operator session storage scope");
   }
   let temporaryConfig: TemporaryHarnessConfig | undefined;
   let relay: HarnessRelay | undefined;
   try {
     const initial = image ? processCommand(argv, needsRelay ? { ...effectiveOptions, network: "none" } : effectiveOptions) : undefined;
+    if (localCheckpoint && initial) {
+      const engine = await identifyDeepSeekCheckpointEngine(initial.engine, initial.engineEnv ? "kiri" : "podman", initial.env);
+      if (localCheckpoint.engineId && localCheckpoint.engineId !== engine) throw new Error("operator-session-engine-mismatch");
+      if (localCheckpoint.required) requireDeepSeekCheckpointFiles(localCheckpoint);
+      await localCheckpoint.bindEngine(engine);
+      checkpoint = openDeepSeekOperatorCheckpoint(localCheckpoint);
+    }
     const resolvedImage = image && initial && options.pullPolicy !== "never" ? await ensureContainerImage(image, initial.engine, initial.engineEnv) : image;
     const egressBaseUrl = effectiveOptions.egressBaseUrl || kimiProviderBaseUrl(argv, effectiveOptions);
     relay = needsRelay && resolvedImage ? await prepareEgress(resolvedImage, egressBaseUrl) : undefined;
@@ -734,12 +741,12 @@ export async function spawnOfficialProcess(
       ? windowsClaudeExecutable(Bun.which("claude"))
       : undefined;
     const launch = claude ? [claude, ...command.slice(1)] : windowsHarnessCommand(command, env, image);
-    await checkpoint?.beforeLaunch(engine, engineEnv);
+    await checkpoint?.beforeLaunch(engine, env);
     const child = bun.spawn(launch, { cwd: options.cwd, env, stdout: options.stdout, stdin: options.stdin ?? "ignore", stderr: "pipe" });
     let cleanup: Promise<void> | undefined;
     const removeContainer = () => cleanup ??= (async () => {
       try {
-        if (checkpoint) await checkpoint.close(engine, engineEnv);
+        if (checkpoint) await checkpoint.close(engine, env);
         else if (relay) await relay.close();
         else if (containerName) await runCommand([...engine, "rm", "-f", containerName], { timeoutMs: 15_000, env: engineEnv });
       } finally {
