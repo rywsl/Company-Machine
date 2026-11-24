@@ -373,6 +373,69 @@ test("records independent reviews and uses canary SLO samples before promotion",
   } finally { w.close(); }
 });
 
+test("governance continue advances accepted stages and resumes Git refs without starting approval or shadow work", { timeout: 120_000 }, async () => {
+  const w = await world();
+  try {
+    const path = "machines/toolbox/machine.yaml";
+    const machine = readFileSync(join(w.registry, path), "utf8");
+    const source = await commitFile(w.registry, path, machine + "\n---\n" + machine.replace("version: 1", "version: 2").replace("09b42648636a8405", "19b42648636a8405"));
+    const draft = await w.changesets.propose(document(w.base, { changes: [{ op: "upsert", kind: "Machine", name: "toolbox" }] }), source, { by: "fake-agent@1" });
+    const continueGovernance = async () => expect(await runFactoryCli(["governance", "continue", "--root", w.root])).toBe(0);
+    let shadowInterrupted = true;
+    const stages = new ChangeSetStages(w.changesets, {
+      contracts: () => contracts("pass"),
+      shadow: async () => {
+        if (shadowInterrupted) throw new Error("shadow worker was interrupted");
+        return { ok: true, runs: 0, regressions: [], spent_usd: 0 };
+      },
+    });
+
+    await continueGovernance();
+    expect(w.changesets.get(draft.id).state).toBe("draft");
+    expect(await stages.advance(draft.id)).toMatchObject({ state: "verified", reviews_required: 1 });
+    await continueGovernance();
+    expect(w.changesets.get(draft.id).state).toBe("verified");
+    expect(w.epochs.pointers().candidate).toBeNull();
+
+    await w.changesets.addReview(draft.id, { runtime: "script@1", verdict: "approve", note: "", by: "reviewer" });
+    await expect(stages.advance(draft.id)).rejects.toThrow("shadow worker was interrupted");
+    await continueGovernance();
+    expect(w.changesets.get(draft.id)).toMatchObject({ state: "shadow", report: { ok: null } });
+    shadowInterrupted = false;
+    expect(await stages.advance(draft.id)).toMatchObject({ state: "shadow", report: { ok: true } });
+
+    const lease = ChangeStageLease.acquire(w.context.db, draft.id)!;
+    try {
+      await continueGovernance();
+      expect(w.changesets.get(draft.id).state).toBe("shadow");
+    } finally { lease.close(); }
+
+    await continueGovernance();
+    const canary = w.changesets.get(draft.id);
+    expect(canary.state).toBe("canary");
+    await continueGovernance();
+    expect(w.changesets.get(draft.id)).toMatchObject({ state: "canary", report: { reason: "samples" } });
+    for (const id of ["canary-1", "canary-2"]) {
+      recordSample(w.context, { id, epoch: draft.commit, state: "SUCCEEDED", at: canary.stage_started_at! });
+    }
+
+    await continueGovernance();
+    const active = w.changesets.get(draft.id);
+    expect(active.state).toBe("active");
+    await git(w.registry, "update-ref", "refs/factory/active", w.base);
+    await continueGovernance();
+    expect(await git(w.registry, "rev-parse", "refs/factory/active")).toBe(draft.commit);
+    for (const id of ["observe-1", "observe-2"]) {
+      recordSample(w.context, { id, epoch: draft.commit, state: "FAILED", at: active.activated_at! });
+    }
+
+    await continueGovernance();
+    expect(w.changesets.get(draft.id)).toMatchObject({ state: "rolled-back", report: { code: "SLO_ROLLBACK" } });
+    expect(w.epochs.pointers()).toEqual({ active: w.base, candidate: null, previous: draft.commit });
+    expect(await git(w.registry, "rev-parse", "refs/factory/active")).toBe(w.base);
+  } finally { w.close(); }
+});
+
 test("rebuilds blocked Runs once in the promoted epoch and catches late settlement", { timeout: 120_000 }, async () => {
   const w = await world();
   try {
