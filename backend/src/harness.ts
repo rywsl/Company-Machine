@@ -60,6 +60,7 @@ export interface HarnessSessionRequest {
   pullPolicy?: "never";
   network?: "none" | "egress" | "bridge";
   egressBaseUrl?: string;
+  egressScope?: "base-url";
   foremanMailbox?: string;
   platformContractRoot?: string;
   operatorMailbox?: string;
@@ -108,7 +109,7 @@ export type OfficialProcess = {
   kill(): void | Promise<void>;
 };
 
-type SpawnOptions = Pick<HarnessSessionRequest, "cwd" | "containerImage" | "deepSeekOperatorCheckpoint" | "pullPolicy" | "network" | "egressBaseUrl" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles">
+type SpawnOptions = Pick<HarnessSessionRequest, "cwd" | "containerImage" | "deepSeekOperatorCheckpoint" | "pullPolicy" | "network" | "egressBaseUrl" | "egressScope" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles">
   & { env: Record<string, string>; stdout: "pipe"; stdin?: "pipe"; piModelsFile?: string; kimiConfigFile?: string; zcodeModel?: string };
 type HarnessRelay = Awaited<ReturnType<typeof prepareHarnessEgress>>;
 export type OfficialSpawn = (argv: string[], options: SpawnOptions) => OfficialProcess | Promise<OfficialProcess>;
@@ -515,7 +516,8 @@ export class OfficialCliTransport implements HarnessTransport {
       cwd: request.cwd, env: request.env ?? {}, stdout: "pipe", stdin: "pipe", containerImage: request.containerImage,
       pullPolicy: request.pullPolicy,
       ...(this.definition.id === "zcode" ? { zcodeModel: request.model } : {}),
-      network: request.network, egressBaseUrl: request.egressBaseUrl, foremanMailbox: request.foremanMailbox, projectSources: request.projectSources,
+      network: request.network, egressBaseUrl: request.egressBaseUrl, egressScope: request.egressScope,
+      foremanMailbox: request.foremanMailbox, projectSources: request.projectSources,
       materialFiles: request.materialFiles, platformContractRoot: request.platformContractRoot, operatorMailbox: request.operatorMailbox,
       trustedForeman: request.trustedForeman, foremanWorkspace: request.foremanWorkspace,
     });
@@ -697,7 +699,12 @@ export async function spawnOfficialProcess(
     : options;
   const needsRelay = image !== undefined && effectiveOptions.network === "egress";
   validateImage(image);
-  if (options.pullPolicy === "never" && (!image || needsRelay)) throw new Error("Local-only Harness launches require a fixed image without relay egress");
+  if (options.egressScope && (!needsRelay || options.pullPolicy !== "never" || !options.egressBaseUrl)) {
+    throw new Error("Fixed Harness egress requires a pinned local image and an explicit Base URL");
+  }
+  if (options.pullPolicy === "never" && (!image || (needsRelay && !options.egressScope))) {
+    throw new Error("Local-only Harness launches require a fixed image and an explicit relay destination");
+  }
   let checkpoint: ReturnType<typeof openDeepSeekOperatorCheckpoint> | undefined;
   const checkpointScope = options.deepSeekOperatorCheckpoint;
   const localCheckpoint = checkpointScope && supportsLocalProjectMounts() ? checkpointScope : undefined;
@@ -724,7 +731,7 @@ export async function spawnOfficialProcess(
     }
     const resolvedImage = image && initial && options.pullPolicy !== "never" ? await ensureContainerImage(image, initial.engine, initial.engineEnv) : image;
     const egressBaseUrl = effectiveOptions.egressBaseUrl || kimiProviderBaseUrl(argv, effectiveOptions);
-    relay = needsRelay && resolvedImage ? await prepareEgress(resolvedImage, egressBaseUrl) : undefined;
+    relay = needsRelay && resolvedImage ? await prepareEgress(resolvedImage, egressBaseUrl, undefined, options.egressScope) : undefined;
     const launchOptions = {
       ...effectiveOptions, env: relay?.env(effectiveOptions.env) ?? effectiveOptions.env, containerImage: resolvedImage,
     };

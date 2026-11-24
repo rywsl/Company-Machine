@@ -1,5 +1,7 @@
 import { AcpTransport, defaultAcpSpawn, withKimiCliFallback, type AcpSpawn } from "./acp";
-import { harnessEndpointEnv, OfficialCliTransport, resolveOfficialHarness, supportsLocalProjectMounts, type HarnessDefinition, type HarnessEvent, type HarnessTransport, type OfficialSpawn } from "./harness";
+import { harnessCredentialVariable, harnessEndpointEnv, OfficialCliTransport, resolveOfficialHarness, supportsLocalProjectMounts, type HarnessDefinition, type HarnessEvent, type HarnessTransport, type OfficialSpawn } from "./harness";
+import { harnessEgressPlan } from "./harness-sandbox";
+import { FactoryError } from "./legacy/errors";
 import { HarnessTurn } from "./harness-turn";
 import { canonicalBytes, digestBytes, SystemClock, type Clock } from "./legacy/foundation";
 
@@ -27,8 +29,16 @@ export type ShadowOperatorCase = {
   model: string;
   image: string;
   baseUrl?: string;
+  network?: "none" | "egress";
   task: string;
   outputDigests: string[];
+};
+
+export type GraphShadowProviderApproval = {
+  systemId: string;
+  fixtureDigest: string;
+  baseUrl: string;
+  credentialRef: string;
 };
 
 type ShadowOptions = {
@@ -36,6 +46,8 @@ type ShadowOptions = {
   /** The caller verifies the local runtime and the preloaded image before launching. */
   openTransport: (definition: HarnessDefinition, turn: HarnessTurn) => HarnessTransport;
   timeoutSeconds?: number;
+  approval?: GraphShadowProviderApproval;
+  readSecret?: (ref: string) => Promise<string | undefined>;
 };
 
 export type ShadowOperatorResult = {
@@ -53,7 +65,7 @@ export const graphShadowDeclarations = `CREATE TABLE IF NOT EXISTS business_grap
 
 export type OfflineGraphPlan = {
   digest: string;
-  cases: Array<{ sample: ShadowOperatorCase; binding?: ShadowOperatorBinding }>;
+  cases: Array<{ sample: ShadowOperatorCase; binding?: ShadowOperatorBinding; approval?: GraphShadowProviderApproval }>;
 };
 
 export type OfflineGraphEvidence = {
@@ -73,35 +85,70 @@ export function claimOfflineGraphPlan(plan: OfflineGraphPlan, prior: OfflineGrap
   } satisfies OfflineGraphEvidence;
 }
 
-export function readGraphShadowCases(value: unknown): ShadowOperatorCase[] | undefined {
+export function readGraphShadowCases(value: unknown, allowProviderSamples = false): ShadowOperatorCase[] | undefined {
   if (value === undefined) return [];
   if (!Array.isArray(value) || value.length > 10) return undefined;
   const seen = new Set<string>();
   const cases: ShadowOperatorCase[] = [];
   for (const item of value) {
     if (!item || typeof item !== "object" || Array.isArray(item)) return undefined;
-    const { unitId, profileId, runtime, model, image, baseUrl, task, outputDigests } = item;
+    const { unitId, profileId, runtime, model, image, baseUrl, network, task, outputDigests } = item;
+    const external = network === "egress";
+    if (network !== undefined && network !== "none" && !external) return undefined;
+    if (external && (!allowProviderSamples || typeof baseUrl !== "string" || !providerEndpoint(baseUrl))) return undefined;
     if ([unitId, profileId, runtime, model, image, task].some((field) => typeof field !== "string" || !field.trim())
-      || (baseUrl !== undefined && (typeof baseUrl !== "string" || (baseUrl && !loopbackEndpoint(baseUrl))))
+      || (!external && baseUrl !== undefined && (typeof baseUrl !== "string" || (baseUrl && !loopbackEndpoint(baseUrl))))
       || !imagePattern.test(image) || Buffer.byteLength(task) > 64 * 1024
       || !Array.isArray(outputDigests) || outputDigests.length < 1 || outputDigests.length > 50
       || outputDigests.some((digest: unknown) => typeof digest !== "string" || !digestPattern.test(digest))
       || seen.has(unitId)) return undefined;
     seen.add(unitId);
-    cases.push({ unitId, profileId, runtime, model, image, baseUrl: baseUrl || "", task, outputDigests });
+    cases.push({ unitId, profileId, runtime, model, image, baseUrl: baseUrl || "", task, outputDigests, ...(external ? { network } : {}) });
   }
   return cases;
+}
+
+function providerEndpoint(value: string): boolean {
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) return false;
+    harnessEgressPlan(value, "", "base-url");
+    return !loopbackEndpoint(value);
+  } catch { return false; }
+}
+
+export function readGraphShadowProviderApproval(value: string | undefined): GraphShadowProviderApproval | undefined {
+  if (!value) return;
+  const invalid = () => new FactoryError("GRAPH_SHADOW_PROVIDER_CONFIG_INVALID", "外部影子供应商配置无效");
+  let raw: GraphShadowProviderApproval;
+  try { raw = JSON.parse(value); }
+  catch { throw invalid(); }
+  if (!raw || typeof raw.systemId !== "string" || !raw.systemId.trim()
+    || typeof raw.fixtureDigest !== "string" || !digestPattern.test(raw.fixtureDigest)
+    || typeof raw.baseUrl !== "string" || !providerEndpoint(raw.baseUrl)
+    || typeof raw.credentialRef !== "string" || !/^vault:\/\/shadow\/[A-Za-z0-9_/-]+$/.test(raw.credentialRef)) throw invalid();
+  const { systemId, fixtureDigest, baseUrl, credentialRef } = raw;
+  return { systemId, fixtureDigest, baseUrl, credentialRef };
+}
+
+export function graphShadowFixtureDigest(sample: ShadowOperatorCase): string {
+  const { unitId, profileId, runtime, model, image, task } = sample;
+  return digestBytes(canonicalBytes({ unitId, profileId, runtime, model, image, baseUrl: sample.baseUrl ?? "", task,
+    expected: [...sample.outputDigests].sort(), ...(sample.network === "egress" ? { network: sample.network } : {}),
+  }));
 }
 
 export function prepareOfflineGraphPlan(graph: Record<string, unknown>, cases: OfflineGraphPlan["cases"]): OfflineGraphPlan {
   return { cases, digest: digestBytes(canonicalBytes(JSON.parse(JSON.stringify({ graph, cases })))) };
 }
 
-export async function executeOfflineGraphPlan(plan: OfflineGraphPlan, options: { cwd: string; spawn?: OfficialSpawn; acpSpawn?: AcpSpawn; clock?: Clock }): Promise<OfflineGraphEvidence> {
+export async function executeOfflineGraphPlan(plan: OfflineGraphPlan, options: {
+  cwd: string; spawn?: OfficialSpawn; acpSpawn?: AcpSpawn; clock?: Clock; readSecret?: ShadowOptions["readSecret"];
+}): Promise<OfflineGraphEvidence> {
   const cases: ShadowOperatorResult[] = [];
   const clock = options.clock ?? new SystemClock();
   const deadline = clock.now().getTime() + 60_000;
-  for (const { sample, binding } of plan.cases) {
+  for (const { sample, binding, approval } of plan.cases) {
     const timeLeft = Math.floor((deadline - clock.now().getTime()) / 1_000);
     if (timeLeft < 1) {
       cases.push({ unitId: sample.unitId, state: "not_performed", reason: "shadow_harness_timeout" });
@@ -114,6 +161,8 @@ export async function executeOfflineGraphPlan(plan: OfflineGraphPlan, options: {
     cases.push(await runBusinessGraphHarnessShadow(binding, sample, {
       cwd: options.cwd,
       timeoutSeconds: timeLeft,
+      approval,
+      readSecret: options.readSecret,
       openTransport: (definition, turn) => {
         const cli = new OfficialCliTransport(definition, turn.ownCliProcess(options.spawn));
         if (definition.transportPreference === "official-cli") return cli;
@@ -154,12 +203,13 @@ export async function runBusinessGraphHarnessShadow(binding: ShadowOperatorBindi
   const { unitId, profileId, runtime, model, image } = binding;
   const baseUrl = binding.baseUrl ?? "";
   const definition = resolveOfficialHarness(runtime);
-  if (!definition || !model.trim() || !image || !imagePattern.test(image) || binding.network !== "none"
+  const network = sample.network ?? "none";
+  if (!definition || !model.trim() || !image || !imagePattern.test(image) || binding.network !== network
     || unitId !== sample.unitId || profileId !== sample.profileId || runtime !== sample.runtime
     || model !== sample.model || image !== sample.image || baseUrl !== (sample.baseUrl ?? "")) {
     return { state: "not_performed", unitId, reason: "offline_binding_unavailable" };
   }
-  if (baseUrl && !loopbackEndpoint(baseUrl)) return { state: "not_performed", unitId, reason: "offline_provider_unavailable" };
+  if (network === "none" && baseUrl && !loopbackEndpoint(baseUrl)) return { state: "not_performed", unitId, reason: "offline_provider_unavailable" };
   const expected = [...sample.outputDigests].sort();
   if (!sample.task.trim() || Buffer.byteLength(sample.task) > 64 * 1024 || !expected.length
     || expected.length > 50 || expected.some((value) => !digestPattern.test(value))) {
@@ -168,7 +218,21 @@ export async function runBusinessGraphHarnessShadow(binding: ShadowOperatorBindi
 
   const timeout = options.timeoutSeconds ?? 60;
   if (!Number.isInteger(timeout) || timeout < 1 || timeout > 300) return { state: "not_performed", unitId, reason: "invalid_shadow_timeout" };
-  const sampleDigest = digestBytes(canonicalBytes({ unitId, profileId, runtime, model, image, baseUrl, task: sample.task, expected }));
+  const sampleDigest = graphShadowFixtureDigest(sample);
+  const credentialEnv: Record<string, string> = {};
+  if (network === "egress") {
+    const { approval, readSecret } = options;
+    const variable = harnessCredentialVariable(definition);
+    if (!approval || !readSecret || approval.fixtureDigest !== sampleDigest || approval.baseUrl !== baseUrl
+      || !providerEndpoint(baseUrl) || !variable || definition.id === "zcode") {
+      return { state: "not_performed", unitId, reason: "shadow_provider_unapproved" };
+    }
+    let credential: string | undefined;
+    try { credential = await readSecret(approval.credentialRef); }
+    catch { return { state: "not_performed", unitId, reason: "shadow_provider_unavailable" }; }
+    if (!credential?.trim()) return { state: "not_performed", unitId, reason: "shadow_provider_unavailable" };
+    credentialEnv[variable] = credential;
+  }
   const turn = new HarnessTurn(timeout);
   const outputDigests: string[] = [];
   const finish = (state: "passed" | "failed", reason?: string): ShadowOperatorResult => ({
@@ -177,14 +241,15 @@ export async function runBusinessGraphHarnessShadow(binding: ShadowOperatorBindi
   try {
     const session = await turn.start(options.openTransport(definition, turn), {
       task: sample.task,
-      contract: "执行离线验收样本。每个结果输出 mao.record，填写 kind、ref、record_type 和 summary。使用本轮提供的样本数据。",
+      contract: "执行合成验收样本。每个结果输出 mao.record，填写 kind、ref、record_type 和 summary。使用本轮提供的样本数据。",
       model,
       requireModelSelection: true,
       cwd: options.cwd,
       containerImage: image,
       pullPolicy: "never",
-      network: "none",
-      env: harnessEndpointEnv(definition, baseUrl),
+      network,
+      ...(network === "egress" ? { egressScope: "base-url" as const, egressBaseUrl: baseUrl } : {}),
+      env: { ...harnessEndpointEnv(definition, baseUrl), ...credentialEnv },
     });
     let completed = false;
     for await (const event of turn.events(session)) {

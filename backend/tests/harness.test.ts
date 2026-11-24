@@ -119,6 +119,10 @@ test("uses exact Harness profile and deployment hosts while refusing a named net
   expect(() => harnessEgressPlan("", "")).toThrow("MAO_HARNESS_EGRESS_HOSTS");
   expect(() => harnessEgressPlan("", "*.example.com")).toThrow("exact");
   expect(() => harnessEgressPlan("https://provider.example:8443", "")).toThrow("standard");
+  expect(harnessEgressPlan("https://provider.example/api", "unrelated.example", "base-url")).toMatchObject({
+    httpsOnly: true, allow: [{ tier: "providers", host: "provider.example", methods: ["*"] }],
+  });
+  expect(() => harnessEgressPlan("http://provider.example/api", "", "base-url")).toThrow("HTTPS");
   const image = "registry.example/harness@sha256:" + "a".repeat(64);
   expect(() => harnessProcessCommand(["codex"], {
     containerImage: image, network: "egress", env: { MAO_EGRESS_NETWORK: "bridge", HTTPS_PROXY: "http://legacy.example" },

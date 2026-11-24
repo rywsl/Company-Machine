@@ -10,7 +10,7 @@ import { buildInClause, insertIgnore, upsert } from "./sql";
 import type { OperatorHarnessMismatch } from "./operator-binding";
 import type { ImprovementRequest, RuntimeControlRequest, RuntimeRevision } from "./runtime-revisions";
 import { businessGraphMaterialIdentity, businessGraphSampleLimit, businessGraphSampleRefs, businessGraphSampleRows, mergeBusinessGraphInputs, runBusinessGraphShadow, type BusinessGraphInputChange, type BusinessGraphShadowReport } from "./business-graph-shadow";
-import { claimOfflineGraphPlan, graphShadowDeclarations, prepareOfflineGraphPlan, type OfflineGraphEvidence, type OfflineGraphPlan, type ShadowOperatorCase } from "./business-graph-harness-shadow";
+import { claimOfflineGraphPlan, graphShadowDeclarations, graphShadowFixtureDigest, prepareOfflineGraphPlan, type GraphShadowProviderApproval, type OfflineGraphEvidence, type OfflineGraphPlan, type ShadowOperatorCase } from "./business-graph-harness-shadow";
 import type { CtlResponse } from "./legacy/factoryctl";
 import type { DeepSeekCheckpointReceipt, DeepSeekCheckpointSource, DeepSeekCheckpointWriter } from "./deepseek-checkpoint-handoff";
 
@@ -147,18 +147,23 @@ function splitSqlScript(script: string): string[] {
  * transaction surface. A database supplied here must implement
  * `AsyncStateDatabase`, so PostgreSQL, MySQL and SQLite use identical code.
  */
+type BusinessStoreOptions = { clock?: Clock; uuid?: () => string; graphShadowProvider?: GraphShadowProviderApproval };
+
 export class AsyncBusinessStore {
   readonly clock: Clock;
   readonly uuid: () => string;
   private readonly eventListeners = new Set<(event: Event) => void | Promise<void>>();
   private readonly transactionEvents = new WeakMap<AsyncStateDatabase, Event[]>();
 
-  constructor(readonly db: AsyncStateDatabase, options: { clock?: Clock; uuid?: () => string } = {}) {
+  private readonly graphShadowProvider?: GraphShadowProviderApproval;
+
+  constructor(readonly db: AsyncStateDatabase, options: BusinessStoreOptions = {}) {
+    this.graphShadowProvider = options.graphShadowProvider;
     this.clock = options.clock ?? new SystemClock();
     this.uuid = options.uuid ?? randomUuid;
   }
 
-  static async open(db: AsyncStateDatabase, options: { clock?: Clock; uuid?: () => string } = {}): Promise<AsyncBusinessStore> {
+  static async open(db: AsyncStateDatabase, options: BusinessStoreOptions = {}): Promise<AsyncBusinessStore> {
     const store = new AsyncBusinessStore(db, options);
     await store.init();
     return store;
@@ -635,7 +640,7 @@ export class AsyncBusinessStore {
     }
     const profiles = await this.listHarnessProfiles(db);
     const cases: OfflineGraphPlan["cases"] = [];
-    for (const { unit_id, sample } of declarations) {
+    for (const { unit_id, sample: raw } of declarations) {
       const unit = await this.getExecutionUnit(db, unit_id);
       const profile = unit?.kind === "operator" && unit.status !== "archived" ? selectAsyncOperatorProfile(unit, profiles) : undefined;
       const model = unit?.model ?? profile?.model;
@@ -645,7 +650,11 @@ export class AsyncBusinessStore {
         profileVersion: typeof profile.updated_at === "string" ? profile.updated_at : undefined,
         revisionId: (await this.getExecutionRevision(db, unit))?.id,
       } : undefined;
-      cases.push({ sample: JSON.parse(sample) as ShadowOperatorCase, binding });
+      const sample = JSON.parse(raw) as ShadowOperatorCase;
+      const provider = this.graphShadowProvider;
+      const approval = sample.network === "egress" && provider?.systemId === systemId
+        && provider.baseUrl === sample.baseUrl && provider.fixtureDigest === graphShadowFixtureDigest(sample) ? provider : undefined;
+      cases.push({ sample, binding, approval });
     }
     return prepareOfflineGraphPlan(graph, cases);
   }
@@ -1919,7 +1928,7 @@ export class AsyncBusinessStore {
         ).get(inboxId, request.id);
         if (existing) return existing.digest === request.digest ? JSON.parse(existing.reply) as CtlResponse
           : reject("FOREMAN_REQUEST_CONFLICT", "请求 id 已用于不同的参数或操作");
-        const scoped = new AsyncBusinessStore(db, { clock: this.clock, uuid: this.uuid });
+        const scoped = new AsyncBusinessStore(db, { clock: this.clock, uuid: this.uuid, graphShadowProvider: this.graphShadowProvider });
         scoped.transactionEvents.set(db, this.transactionEvents.get(db)!);
         const reply = await apply(scoped);
         if (!reply.ok) throw new ForemanMailboxRejection(reply);
@@ -2733,7 +2742,7 @@ export class AsyncBusinessStore {
 }
 
 /** Opens the Promise-only business repository from the asynchronous provider registry. */
-export async function openAsyncBusinessStore(storage: AsyncStorageProviders, options: { clock?: Clock; uuid?: () => string } = {}): Promise<AsyncBusinessStore> {
+export async function openAsyncBusinessStore(storage: AsyncStorageProviders, options: BusinessStoreOptions = {}): Promise<AsyncBusinessStore> {
   const { AsyncProviderStateDatabase } = await import("./state-database");
   return AsyncBusinessStore.open(AsyncProviderStateDatabase.from(storage.state), options);
 }

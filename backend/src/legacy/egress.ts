@@ -18,6 +18,7 @@ export interface EgressPlan {
   readonly allow: readonly EgressRule[];
   readonly onUnlisted: "deny" | "ask";
   readonly monitored: boolean;
+  readonly httpsOnly?: true;
 }
 
 const defaultMethods: Record<EgressTier, readonly string[]> = {
@@ -151,7 +152,9 @@ export function matchesEgressAllowlist(plan: EgressPlan, target: string | URL, m
   let host: string | undefined;
   try {
     if (typeof target === "string" && (invalidUrlText.test(target) || !/^https?:\/\//i.test(target))) return false;
-    host = hostname(typeof target === "string" ? new URL(target) : target);
+    const url = typeof target === "string" ? new URL(target) : target;
+    if (plan.httpsOnly && url.protocol !== "https:") return false;
+    host = hostname(url);
   } catch { return false; }
   if (!host || (!host.includes(":") && (host.length > 253 || !host.split(".").every((label) => dnsLabel.test(label))))) return false;
   return plan.allow.some((rule) => matchesHost(rule.host, host)
