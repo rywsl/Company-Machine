@@ -6,6 +6,39 @@ import { AsyncBusinessStore } from "../src/async-db";
 import { AsyncProviderStateDatabase } from "../src/state-database";
 import { BunSqliteStateProvider } from "../src/storage-bun-sql";
 
+test("DeepSeek checkpoint engine identity survives reopening and fences replacement claims", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-checkpoint-engine-"));
+  const open = () => AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: `sqlite://${join(root, "factory.db")}` })));
+  const first = await open();
+  let second: AsyncBusinessStore | undefined;
+  try {
+    const system = await first.createBusinessSystem({ name: "Engine-bound checkpoint" });
+    const project = await first.createProject({ name: "Fixture", businessSystemId: system.id });
+    const unit = await first.createBusinessUnit({ id: "checkpoint-fixture", businessSystemId: system.id, projectId: project.id,
+      kind: "operator", name: "DeepSeek", status: "ready", metadata: {} });
+    const run = await first.createBusinessRun({ businessSystemId: system.id });
+    const original = (await first.claimUnitRun(run.id, unit.id, "old-claim"))!;
+    const originalEngine = "a".repeat(64);
+    const otherEngine = "b".repeat(64);
+    // Model a pre-upgrade local row that has only the official cursor.
+    await first.saveUnitOfficialSession(original.id, "old-claim", "legacy-cursor");
+    await first.bindUnitCheckpointEngine(original.id, "old-claim", originalEngine);
+    second = await open();
+    expect(await second.getUnitExecution(original.id)).toMatchObject({ checkpointEngine: originalEngine, resumeId: "legacy-cursor" });
+    await second.recoverStaleUnitRuns("9999-01-01T00:00:00.000Z");
+    await expect(first.bindUnitCheckpointEngine(original.id, "old-claim", otherEngine)).rejects.toThrow("unit-run-claim-lost");
+    const replacement = (await second.claimUnitRun(run.id, unit.id, "current-claim"))!;
+    expect(replacement.id).toBe(original.id);
+    await expect(second.bindUnitCheckpointEngine(original.id, "current-claim", otherEngine)).rejects.toThrow("operator-session-engine-mismatch");
+    await second.bindUnitCheckpointEngine(original.id, "current-claim", originalEngine);
+    expect(await second.getUnitExecution(original.id)).toMatchObject({ checkpointEngine: originalEngine, resumeId: "legacy-cursor" });
+  } finally {
+    await second?.close();
+    await first.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
+
 test("recovers one Foreman result for a trusted Run after reopening the database", async () => {
   const directory = mkdtempSync(join(tmpdir(), "mao-foreman-result-"));
   const open = () => AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: `sqlite://${join(directory, "factory.db")}` })));

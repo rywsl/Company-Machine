@@ -56,6 +56,7 @@ export type CommandResult = {
 export type CommandOptions = {
   timeoutMs?: number;
   env?: Record<string, string>;
+  inheritEnv?: boolean;
   logs?: LogPaths;
 };
 
@@ -158,7 +159,7 @@ export function resolvePodmanExecutable(configured?: string): string {
 export async function runCommand(argv: string[], options: CommandOptions = {}): Promise<CommandResult> {
   const bun = (globalThis as { Bun?: { spawn: (argv: string[], options: Record<string, unknown>) => any } }).Bun;
   if (!bun) throw new PodmanError("RUNTIME_UNAVAILABLE", "Bun runtime is required");
-  const env = options.env === undefined ? undefined : {
+  const env = options.inheritEnv === false ? options.env ?? {} : options.env === undefined ? undefined : {
     ...Object.fromEntries(Object.entries(environment()).filter((entry): entry is [string, string] => typeof entry[1] === "string")),
     ...options.env,
   };

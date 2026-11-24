@@ -62,6 +62,7 @@ type UnitExecution = {
   unit: BusinessUnit; profile?: AsyncHarnessProfile; credentialRef?: string;
   revision?: { id: string; summary: string; configuration: Record<string, unknown>; capabilities: Record<string, unknown> };
   resumeId?: string;
+  checkpointEngine?: string;
 };
 const selectAsyncOperatorProfile = (unit: BusinessUnit, profiles: readonly AsyncHarnessProfile[]) => {
   const configured = profiles.filter((profile) => profile.role === "operator");
@@ -257,7 +258,7 @@ export class AsyncBusinessStore {
         run_id TEXT PRIMARY KEY, edges TEXT NOT NULL, dispatch_allowed INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS async_unit_execution (
-        unit_run_id TEXT PRIMARY KEY, binding TEXT NOT NULL, official_session_id TEXT
+        unit_run_id TEXT PRIMARY KEY, binding TEXT NOT NULL, official_session_id TEXT, checkpoint_engine VARCHAR(64)
       );
       CREATE TABLE IF NOT EXISTS unit_secret_requests (
         unit_run_id TEXT NOT NULL, request_id TEXT NOT NULL, PRIMARY KEY (unit_run_id, request_id)
@@ -386,6 +387,7 @@ export class AsyncBusinessStore {
       "ALTER TABLE business_graph_releases ADD COLUMN shadow_report TEXT",
       `ALTER TABLE business_graph_releases ADD COLUMN offline_shadow ${this.dbDialect === "mysql" ? "LONGTEXT" : "TEXT"}`,
       `ALTER TABLE unit_runs ADD COLUMN waiting_foreman_id ${legacyColumnType}`,
+      "ALTER TABLE async_unit_execution ADD COLUMN checkpoint_engine VARCHAR(64)",
       `ALTER TABLE business_runs ADD COLUMN external_id ${legacyColumnType}`,
       `ALTER TABLE business_runs ADD COLUMN idempotency_key ${legacyColumnType}`,
       `ALTER TABLE operator_foreman_signals ADD COLUMN dedupe_key ${legacyColumnType}`,
@@ -1033,7 +1035,7 @@ export class AsyncBusinessStore {
   private async writeUnitExecution(db: AsyncStateDatabase, unitRunId: string, binding: UnitExecution) {
     const statement = upsert(this.dbDialect, "async_unit_execution",
       ["unit_run_id", "binding", "official_session_id"], ["unit_run_id"], ["binding", "official_session_id"]);
-    const { resumeId, ...snapshot } = binding;
+    const { resumeId, checkpointEngine: _checkpointEngine, ...snapshot } = binding;
     await db.query(statement).run(unitRunId, json(snapshot), resumeId ?? null);
   }
 
@@ -1044,12 +1046,28 @@ export class AsyncBusinessStore {
   }
 
   async getUnitExecution(unitRunId: string, db = this.db): Promise<UnitExecution | undefined> {
-    const row = await db.query<{ binding: string; official_session_id: string | null }>(
-      "SELECT binding,official_session_id FROM async_unit_execution WHERE unit_run_id=?",
+    const row = await db.query<{ binding: string; official_session_id: string | null; checkpoint_engine: string | null }>(
+      "SELECT binding,official_session_id,checkpoint_engine FROM async_unit_execution WHERE unit_run_id=?",
     ).get(unitRunId);
     if (!row) return undefined;
     const binding = JSON.parse(row.binding) as UnitExecution;
-    return { ...binding, resumeId: row.official_session_id ?? undefined };
+    return { ...binding, resumeId: row.official_session_id ?? undefined, checkpointEngine: row.checkpoint_engine ?? undefined };
+  }
+
+  async bindUnitCheckpointEngine(unitRunId: string, claimId: string, engineId: string): Promise<void> {
+    if (!/^[a-f0-9]{64}$/.test(engineId)) throw new Error("operator-session-engine-identity-unavailable");
+    await this.atomic(async (db) => {
+      const owner = await db.query("SELECT id FROM unit_runs WHERE id=? AND status='running' AND session_id=?" + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE"))
+        .get(unitRunId, claimId);
+      if (!owner) throw new Error("unit-run-claim-lost");
+      const execution = await this.getUnitExecution(unitRunId, db);
+      if (!execution) throw new Error("unit-execution-plan-unavailable");
+      if (execution.checkpointEngine && execution.checkpointEngine !== engineId) throw new Error("operator-session-engine-mismatch");
+      if (!execution.checkpointEngine && execution.resumeId && this.dbDialect !== "sqlite") throw new Error("operator-session-engine-unrecorded");
+      if (!execution.checkpointEngine) {
+        await db.query("UPDATE async_unit_execution SET checkpoint_engine=? WHERE unit_run_id=?").run(engineId, unitRunId);
+      }
+    });
   }
 
   async prepareUnitExecution(run: UnitRun): Promise<UnitExecution | undefined> {

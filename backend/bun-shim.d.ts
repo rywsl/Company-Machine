@@ -73,6 +73,7 @@ declare module "node:fs" {
 
 declare module "node:os" {
   export const tmpdir: () => string;
+  export const userInfo: () => { homedir: string; uid: number };
 }
 
 declare module "node:path" {

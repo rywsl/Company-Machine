@@ -30,6 +30,7 @@
 | 双副本恢复 | 实测、回归通过 | 同机两个隔离容器通过 PostgreSQL 共享运行状态。强制停止 worker A 后，B 读取原 ACP 夹具检查点，执行 `session/load` 并保存唯一一项产物。自然租约实验从停止到终态耗时 907.61 秒。双控制面回归还覆盖在 B 提交 Foreman 答复后，A 挂起的 Registry 工位自动恢复并封存。证据 `operator-replica-recovery/replica-natural-lease-result.json`。 |
 | DeepSeek Desktop 严格续接 | 夹具通过 | Desktop 0.2.2-rc.5 声明 `sessionCapabilities.resume`。控制面通过 `session/resume` 恢复精确游标，独立 ACP 进程使用隔离共享状态。首次和续接各发出一条认证请求，均收到结构化记录及成功终态。证据 `deepseek-cli/actual-dsh-resume-verified.json`。 |
 | DeepSeek 本地容器会话恢复 | 夹具通过 | 同一 Linux 容器引擎持久化每个 UnitRun 的会话目录。接管时校验数据库认领，旧容器按不可变 ID 清理。官方 `dsh-acp` 0.4.41 在预热镜像和回环模型下，从仍运行的旧容器接管精确游标并完成第二轮，验证旧句柄延迟清理及其他 UnitRun 的隔离。证据 `operator-replica-recovery/deepseek-official-container-loopback-resume.json`。 [镜像部署](../deploy/README.md) |
+| DeepSeek 容器恢复的引擎归属 | 官方 ACP 夹具、跨库回归通过 | 官方 `dsh-acp` 0.4.41 在 rootless Podman 和两个 SQLite 连接下续接精确游标。引擎身份不一致时，控制面在访问会话文件前停止。Kiri 本地 Unix socket 验证了无 `machine-id` 时的持久标识。PostgreSQL 和 MySQL 各通过 9 项迁移与认领检查。证据 `operator-replica-recovery/deepseek-official-guarded-checkpoint.json`、`operator-replica-recovery/kiri-checkpoint-identity.json`、`operator-replica-recovery/checkpoint-engine-postgres.json`、`operator-replica-recovery/checkpoint-engine-mysql.json`。 [运行规范](../spec/system/runtimes.md) |
 | DeepSeek 真实上游跨进程续接 | 通过 | 官方 `dsh-acp` 0.4.41 使用前次 PostgreSQL 生产验收的同一凭据来源和生产启动器。两个本机进程先后完成短轮次，第二次恢复相同会话 ID，并返回只在首轮给出的见证文本。证据 `operator-replica-recovery/deepseek-native-real-provider-resume.json`。 |
 | Foreman 作用域历史 | 实测、回归通过 | 异步 Foreman 按时间和 ID 分页，直到获得当前项目、厂区或全局范围内最近 12 条消息。130 条无关消息的回归覆盖相同时间戳、旧元数据及当前来信去重。PostgreSQL 与 MySQL 用同一索引定义验证对 240 条旧格式消息的分页读取。 [协调器回归](../backend/tests/async-coordinators.test.ts) |
 | Foreman 邮箱事务与开单重放 | 回归通过 | 异步邮箱将有效认领、请求摘要、业务写入和成功回执放在同一事务。接管后相同请求返回已保存回执，异参重放被拒绝，失败写入回滚，过期认领失去写入权。旧版本已入库的邮箱开单键可继续返回原 Run。 [HTTP 回归](../backend/tests/async-server.test.ts) |
@@ -144,7 +145,7 @@
 
 ## 尚缺的验收证据
 
-- **生产故障与业务时长。** 同机双副本自然到期及 DeepSeek 本地容器换进程已通过夹具验收。官方发布适配器在首轮写出会话内容前可能没有可恢复文件。跨物理主机共享状态、真实上游的长任务故障恢复、恢复容量及 SLO 仍待验收。 [部署说明](../deploy/README.md) · [容器验收契约](../spec/system/testing.md)
+- **生产故障与业务时长。** 同机双副本自然到期及 DeepSeek 本地容器换进程已通过夹具验收。官方发布适配器在首轮写出会话内容前可能没有可恢复文件，异地引擎目前会以可诊断状态停止。跨物理主机的会话交接、宿主完整重启、真实上游的长任务故障恢复、恢复容量及 SLO 仍待验收。 [部署说明](../deploy/README.md) · [容器验收契约](../spec/system/testing.md)
 - **Foreman 恢复边界。** 异步入口保存全局、厂区及项目各自的原生会话游标。临时配置的 Kimi 和容器轮次使用同范围持久历史恢复。异步邮箱写操作持久化事务回执，同步入口继续支持 `business.run` 重放。Registry 按精确 inbox 接管，资源修复结果由重派后的业务检查判定。 [Foreman 协调器](../backend/src/async-coordinators.ts) · [邮箱](../backend/src/foreman-mailbox.ts)
 - **供应商与角色覆盖。** DeepSeek 官方服务通过 Foreman 和 Operator 两条实测，Qwen、Pi 和 ZCode 通过 DashScope Operator 实测。Kimi 的真实二进制使用本地供应商夹具，真实 Kimi 上游待验收。Pi 自定义 Base URL 容器已验证同一 Linux 主机的只读挂载和 HTTPS egress。ZCode 容器路径取决于部署方提供的 Registry 运行时。机器环境中曾映射的另一枚 DeepSeek AK 已实测获得上游 401。 [Harness 声明](../backend/src/harness.ts) · [凭据解析](../backend/src/foreman-credentials.ts)
 - **治理范围。** 普通业务图发布具备物料路由回放和基于合成输入的离线 Harness 验收。连接外部供应商的影子执行还缺隔离推理通道及受控输入。Registry ChangeSet 负责 Registry 文件的 GoldenSet、影子执行和签核。 [普通图发布回归](../backend/tests/business-graph-harness-shadow.test.ts) · [Registry ChangeSet 回归](../backend/tests/changesets.test.ts)

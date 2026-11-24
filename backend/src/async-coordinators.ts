@@ -635,6 +635,8 @@ export class AsyncOperatorCoordinator {
             claimId,
             binding: [profile.id, profile.image, unit.model ?? profileText(profile, "model", ""), revision?.id ?? ""],
             required: recovering,
+            engineId: execution.checkpointEngine,
+            bindEngine: (engineId) => store.bindUnitCheckpointEngine(claimed.id, claimId, engineId),
             verifyClaim: verifyOwnership,
           },
         } : {}),
