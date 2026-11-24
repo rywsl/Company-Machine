@@ -18,6 +18,7 @@ import { createPlatformBackup, restorePlatformBackup, verifyPlatformBackup } fro
 import { acceptBusinessPackageRequest, exportBusinessPackageResponse, importBusinessPackageRequest } from "./business-package-http";
 import { createAsyncDispatchers, executeAsyncMachine, type AsyncCoordinatorOptions, type AsyncLegacyRuntime } from "./async-coordinators";
 import { AsyncBusinessKernel } from "./async-kernel";
+import { readBusinessRunEvidence } from "./run-evidence";
 import { createMaterialFileStage } from "./material-files";
 import { prepareProjectSources, type PrepareProjectSources } from "./project-source-mounts";
 import type { AcpSpawn } from "./acp";
@@ -1430,17 +1431,23 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
          }
         return response({ ...result.run, idempotent_replay: result.duplicate }, result.duplicate ? 200 : 202);
       }
-      const runMatch = url.pathname.match(/^\/api\/async\/runs\/([^/]+)$/);
+      const runMatch = url.pathname.match(/^\/api\/async\/runs\/([^/]+)(\/evidence)?$/);
       if (runMatch && method === "GET") {
         const run = await business.getBusinessRun(id(runMatch[1]));
         if (run && !(await visibleAsyncSystem(run.businessSystemId))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
         if (!run) return response({ error: "run was not found" }, 404);
         const scope = await systemScope(run.businessSystemId);
         const units = await business.listBusinessUnits(run.businessSystemId);
-        const visibleUnitIds = new Set((scope.whole ? units : units.filter((unit) => Boolean(unit.projectId && scope.projectIds.has(unit.projectId)))).map((unit) => unit.id));
+        const evidenceProject = runMatch[2] ? url.searchParams.get("project_id") : null;
+        const visibleUnitIds = new Set(units.filter((unit) =>
+          (scope.whole || Boolean(unit.projectId && scope.projectIds.has(unit.projectId)))
+          && (evidenceProject === null || unit.projectId === evidenceProject)).map((unit) => unit.id));
         const unitRuns = await business.listUnitRuns(run.id);
-        if (!scope.whole && !unitRuns.some((unitRun) => visibleUnitIds.has(unitRun.unitId))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该运行权限" }, 403);
-         return response({ ...run, units: (scope.whole ? unitRuns : unitRuns.filter((unitRun) => visibleUnitIds.has(unitRun.unitId))).map(publicUnit) });
+        const scoped = !scope.whole || evidenceProject !== null;
+        const visibleRuns = scoped ? unitRuns.filter((unitRun) => visibleUnitIds.has(unitRun.unitId)) : unitRuns;
+        if (scoped && !visibleRuns.length) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该运行权限" }, 403);
+        if (runMatch[2]) return response(await readBusinessRunEvidence(business.db, run, visibleRuns));
+        return response({ ...run, units: visibleRuns.map(publicUnit) });
       }
       const runAction = url.pathname.match(/^\/api\/async\/runs\/([^/]+)\/(dispatch|cancel|retry)$/);
       if (runAction && method === "POST") {

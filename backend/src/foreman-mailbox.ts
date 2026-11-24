@@ -78,7 +78,8 @@ function secretRequest(args: Record<string, unknown>, scope: Scope): Operation |
 function operation(id: string, op: string, args: Record<string, unknown>, scope: Scope): Operation | undefined {
   if (scope.readOnly) {
     if (op !== "business.run.show" || !identifier(args.runId) || args.runId !== scope.resultRunId) return;
-    return { method: "GET", path: "/api/v1/runs/" + encodeURIComponent(args.runId) };
+    const path = "/api/v1/runs/" + encodeURIComponent(args.runId) + "/evidence";
+    return { method: "GET", path: scope.projectId ? path + "?project_id=" + encodeURIComponent(scope.projectId) : path };
   }
   const { systemId, projectId, unitId, harness, model, graph, kind, ref, summary, recordType, files, inputs, outputs } = args;
   if (op === "project.secret.request") return secretRequest(args, scope);
@@ -218,6 +219,9 @@ function reported(op: string, value: unknown): unknown {
     }).filter(Boolean);
   }
   if (!object(value)) return null;
+  if (op === "business.run.show") {
+    return { id: value.id, status: value.status, trigger: value.trigger, units: value.units, registry_runs: value.registry_runs };
+  }
   if (op === "project.secret.request" || op === "project.resource.ready") {
     return { id: value.request_id ?? value.id, status: value.state ?? value.status };
   }

@@ -143,7 +143,8 @@ Kiri 厂长验收必须在 Linux 进程中执行。验收前用 `MAO_CONTAINER_R
 | `backend/tests/async-portability.test.ts` | Promise-only 业务包导出与导入的 ID 重映射、graph/lineage/file grant 重写、历史 Run 不入队、SecretProvider 脱敏、事务失败回滚和 BlobProvider 新对象清理 |
 | `backend/tests/db-portability.test.ts` | 同步 Repository 在 SQLite 方言边界上的参数绑定、事务和动态标识符安全回归 |
 | `backend/tests/async-server.test.ts` | Promise-only async server 的业务系统、项目、Talk、Foreman、平台备份、异步入站和幂等运行 HTTP 路由闭环 |
-| `backend/tests/async-security.test.ts` | Promise-only async 控制面 Bearer 身份认证、CSRF 写请求约束、公开 Ingress 和业务系统范围隔离 |
+| `backend/tests/async-security.test.ts` | Promise-only async 控制面 Bearer 身份认证、CSRF 写请求约束、公开 Ingress、业务系统范围隔离及 Run 证据的项目范围和凭据边界 |
+| `backend/tests/objective-authority.test.ts` | 工位契约内容寻址、活动 epoch 授权、标准变更后的失效、宿主 CLI 和密钥拒绝 |
 | `backend/tests/async-coordinators.test.ts` | 默认 Promise-only Foreman/Operator 执行器、官方 Harness 会话回执、缺失 Harness 时 queued waiting 以及配置后的自动恢复 |
 | `backend/tests/async-foreman-control.test.ts` | 反馈与厂长轮次关联、幂等创建改进运行、修订生效、精确终止和重派 |
 | `backend/tests/ingress.test.ts` | 认证入站 Webhook、JSON Material、幂等重复请求、BusinessRun 触发、二进制 CAS、文件下载和 AsyncIngressService Repository 边界 |

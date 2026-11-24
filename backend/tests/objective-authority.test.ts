@@ -1,0 +1,159 @@
+import { expect, test } from "bun:test";
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { VaultStore } from "../src/vault";
+import { ObjectiveContractAuthority } from "../src/objective-authority";
+import { loadSnapshot } from "../src/legacy/snapshot";
+import { AsyncProviderStateDatabase } from "../src/state-database";
+import { BunSqliteStateProvider } from "../src/storage-bun-sql";
+
+const fixture = "tests/fixtures/registry-m2";
+
+function contract() {
+  return {
+    key: "acceptance/uppercase",
+    kind: "contract",
+    summary: "Uppercase output retains its measured text facts.",
+    scope: { subject: "factory" },
+    data: {
+      registry: ["Policy:tool-default@1"],
+      files: ["fixtures/note/ok.txt"],
+      cases: [{
+        name: "uppercase", kind: "job", subject: "station:upper@1", tags: ["normal"], uses_target: true,
+        assert: "out.outputs.note[0].facts.has_lower == false",
+      }],
+    },
+  };
+}
+
+function database(dsn = "sqlite://:memory:") {
+  return AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn }));
+}
+
+test("host authority freezes the registry standards of an immutable factory job contract", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-objective-authority-"));
+  const registry = join(root, "registry");
+  cpSync(fixture, registry, { recursive: true });
+  const dsn = "sqlite://" + join(root, "authority.db");
+  const db = database(dsn);
+  let reopened: ReturnType<typeof database> | undefined;
+  try {
+    const authority = await ObjectiveContractAuthority.open(db);
+    const baseline = await loadSnapshot(registry);
+    const input = contract();
+    const asset = await authority.register(input, "fixture-author");
+    expect(asset.id).toMatch(/^asset:sha256:[a-f0-9]{64}$/);
+    expect(await authority.register({ ...input, data: { ...input.data, files: [...input.data.files, ...input.data.files] } }, "second-author")).toEqual(asset);
+    await expect(authority.requireAuthorized(asset.id, baseline)).rejects.toMatchObject({ code: "ASSET_NOT_AUTHORIZED" });
+    await db.exec('CREATE TABLE epoch_pointers (name VARCHAR(64) PRIMARY KEY, "commit" VARCHAR(128) NOT NULL)');
+    await db.query('INSERT INTO epoch_pointers(name,"commit") VALUES (?,?)').run("active", "previous");
+    await expect(authority.authorize(asset.id, baseline, "host-admin", { requireActiveEpoch: true })).rejects.toMatchObject({ code: "ASSET_CONTEXT_STALE" });
+    expect(await db.query("SELECT 1 FROM asset_authorizations").all()).toEqual([]);
+    await db.query('UPDATE epoch_pointers SET "commit"=? WHERE name=?').run(baseline.epoch, "active");
+    const authorization = await authority.authorize(asset.id, baseline, "host-admin", { requireActiveEpoch: true });
+    expect(authorization.by).toBe("host-admin");
+    expect(Object.keys(authorization.standards.registry)).toEqual(["Policy:tool-default@1", "Station:upper@1", "Type:note.text@1.0"]);
+    expect(Object.keys(authorization.standards.files)).toEqual(["fixtures/note/empty.txt", "fixtures/note/ok.txt"]);
+    expect(await authority.authorize(asset.id, baseline, "another-audit-label")).toEqual(authorization);
+
+    reopened = database(dsn);
+    const recovered = await ObjectiveContractAuthority.open(reopened);
+    writeFileSync(join(registry, "unrelated.txt"), "unrelated registry file");
+    expect(await recovered.requireAuthorized(asset.id, await loadSnapshot(registry))).toEqual(authorization);
+    writeFileSync(join(registry, "fixtures/note/empty.txt"), "the validator fixture changed");
+    const changedSample = await loadSnapshot(registry);
+    await expect(recovered.requireAuthorized(asset.id, changedSample)).rejects.toMatchObject({ code: "ASSET_CONTEXT_STALE" });
+    await expect(recovered.authorize(asset.id, changedSample, "host-admin")).rejects.toMatchObject({ code: "ASSET_CONTEXT_STALE" });
+    const revision = await recovered.register({ ...input, data: { ...input.data, revision: "Update validator fixture" } }, "fixture-author");
+    expect(revision.id).not.toBe(asset.id);
+    expect((await recovered.authorize(revision.id, changedSample, "host-admin")).standards_digest).not.toBe(authorization.standards_digest);
+
+    writeFileSync(join(registry, "fixtures/note/empty.txt"), readFileSync(join(fixture, "fixtures/note/empty.txt")));
+    const station = join(registry, "stations/upper.yaml");
+    writeFileSync(station, readFileSync(station, "utf8").replace("guarantees: [non_empty, shouting]", "guarantees: [non_empty]"));
+    await expect(recovered.requireAuthorized(asset.id, await loadSnapshot(registry))).rejects.toMatchObject({ code: "ASSET_CONTEXT_STALE" });
+  } finally {
+    await reopened?.close();
+    await db.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("authority rejects unsupported cases and invalid MRL before authorizing anything", async () => {
+  const db = database();
+  try {
+    const authority = await ObjectiveContractAuthority.open(db);
+    const input = contract();
+    for (const changed of [
+      { ...input, scope: { subject: "agent:fixture" } },
+      { ...input, evidence: [{ kind: "job", id: "self-report" }] },
+      { ...input, data: { ...input.data, cases: [{ ...input.data.cases[0], kind: "turn" }] } },
+      { ...input, data: { ...input.data, files: ["../other-factory.txt"] } },
+      { ...input, data: { ...input.data, cases: [{ ...input.data.cases[0], assert: "unexpected == false" }] } },
+    ]) {
+      await expect(authority.register(changed, "fixture")).rejects.toMatchObject({ code: "ASSET_CONTRACT_INVALID" });
+    }
+    expect(await db.query("SELECT 1 FROM asset_records").all()).toEqual([]);
+    const missing = await authority.register({ ...input, data: { ...input.data, registry: ["Policy:missing@1"] } }, "fixture");
+    await expect(authority.authorize(missing.id, await loadSnapshot(fixture), "host-admin")).rejects.toMatchObject({ code: "ASSET_CONTRACT_INVALID" });
+    expect(await db.query("SELECT 1 FROM asset_authorizations").all()).toEqual([]);
+  } finally {
+    await db.close();
+  }
+});
+
+test("host CLI registers a contract and authorizes the real active Registry snapshot", { timeout: 60_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-objective-cli-"));
+  const registry = join(root, "registry");
+  const file = join(root, "contract.json");
+  const databasePath = join(root, "factory.db");
+  const env = {
+    ...Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] =>
+      typeof entry[1] === "string" && entry[0] !== "FACTORY_REGISTRY")),
+    FACTORY_ROOT: root,
+    FACTORY_DB_PATH: databasePath,
+    BUSINESS_DB_PATH: databasePath,
+    MAO_SQLITE_DSN: "sqlite://" + databasePath,
+    MAO_STORAGE_MODE: "local",
+    MAO_STATE_PROVIDER: "sqlite",
+    MAO_BLOB_PROVIDER: "local",
+    MAO_SECRET_PROVIDER: "local",
+    MAO_VAULT_PATH: join(root, "vault.json"),
+    MAO_VAULT_KEY_PATH: join(root, "vault.key"),
+  };
+  const run = (argv: string[]) => {
+    const result = Bun.spawnSync(argv, { env, stdout: "pipe", stderr: "pipe" });
+    expect(new TextDecoder().decode(result.stderr)).toBe("");
+    expect(result.exitCode).toBe(0);
+    return new TextDecoder().decode(result.stdout).trim();
+  };
+  const git = (...args: string[]) => run(["git", "-C", registry, "-c", "core.autocrlf=false", ...args]);
+  const factory = (...args: string[]) => run([Bun.which("bun")!, "run", "backend/src/cli.ts", ...args]);
+  try {
+    cpSync(fixture, registry, { recursive: true });
+    writeFileSync(join(root, "factory.json"), JSON.stringify({
+      assets: { environment: { domain: "text" } }, governance: { registry: "registry" },
+    }));
+    writeFileSync(file, JSON.stringify(contract()));
+    git("init", "--quiet", "--initial-branch=main", "--template=");
+    git("add", ".");
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "Fixture");
+    factory("epoch", "init", git("rev-parse", "HEAD"));
+    const configuredValue = "contract-fixture-configured-credential";
+    new VaultStore(env.MAO_VAULT_PATH, env.MAO_VAULT_KEY_PATH, undefined, env).put("vault://fixture/contract", configuredValue);
+    writeFileSync(file, JSON.stringify({ ...contract(), summary: configuredValue }));
+    const rejected = Bun.spawnSync([Bun.which("bun")!, "run", "backend/src/cli.ts", "asset", "put", file, "--by", "human:author"], { env, stdout: "pipe", stderr: "pipe" });
+    expect(rejected.exitCode).toBe(1);
+    expect(new TextDecoder().decode(rejected.stderr)).toContain("资产登记包含已配置的密钥");
+    expect(new TextDecoder().decode(rejected.stderr)).not.toContain(configuredValue);
+    writeFileSync(file, JSON.stringify(contract()));
+    const registered = JSON.parse(factory("asset", "put", file, "--by", "human:author"));
+    const authorized = JSON.parse(factory("knowledge", "authorize", registered.id, "--by", "human:administrator"));
+    expect(authorized.asset_id).toBe(registered.id);
+    expect(authorized.by).toBe("human:administrator");
+    expect(authorized.standards.files["fixtures/note/empty.txt"]).toMatch(/^sha256:[a-f0-9]{64}$/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -37,6 +37,8 @@
 | Foreman 项目会话恢复 | 官方 ACP 夹具通过 | 官方 `dsh-acp` 0.4.41 使用回环供应商，从实际异步入口和 SQLite 创建项目会话。关闭并重开应用后，原项目续接同一个会话 ID，另一个项目取得独立会话。执行认领固定 profile 和凭据引用，成功答复与下轮游标一起提交。证据 `operator-replica-recovery/foreman-scoped-official-acp.json`。 [协调器回归](../backend/tests/async-coordinators.test.ts) |
 | Foreman 发起的 Run 结果回传 | 跨库夹具、回归通过 | 控制面在开单时记录可信来源，终态事件与回传任务一并落库。恢复时按原项目或厂区交付一次结果，保留原事件序号。PostgreSQL 16.16 和 MySQL 8.4.13 全新库各使用双连接执行 14 项断言，覆盖旧键兼容、并发重放及回传。证据 `operator-replica-recovery/foreman-result-extended-postgres.json`、`operator-replica-recovery/foreman-result-extended-mysql.json`。 [状态库回归](../backend/tests/async-db.test.ts) |
 | Registry 工位指标 | 跨库夹具、回归通过 | `factory metrics station` 在同一 SQL 快照读取当前工位版本、终态 Run、Gate 回执和事件水位。PostgreSQL 16.16 与 MySQL 8.4.13 通过真实 CLI 验证成功率、拒绝率及平均费用，覆盖取消、时间窗口和 Gate 拒绝后重试成功。证据 `execution/station-metrics-postgres.json`、`execution/station-metrics-mysql.json`。 [指标回归](../backend/tests/status.test.ts) |
+| Run 证据查询 | 跨库夹具、回归通过 | HTTP 和 Foreman 结果邮箱读取授权范围内的 Run、关联 Registry 节点、Job、费用、回执及事件水位。混合项目的回归确认邮箱只读本项目结果。PostgreSQL 和 MySQL 各通过 8 项验证。证据 `execution/run-evidence-postgres.json`、`execution/run-evidence-mysql.json`。 [权限回归](../backend/tests/async-security.test.ts) |
+| 工位契约登记与授权 | CLI 回归通过 | `factory asset put` 登记不可变工位契约，`factory knowledge authorize` 从当前 Registry 冻结标准。Git Registry 回归验证内容寻址、活动 epoch 约束、样例或 Gate 变更后失效，以及拒绝把已配置的密钥写进资产。 [资产回归](../backend/tests/objective-authority.test.ts) |
 | 普通业务图物料回放 | 回归通过 | 同步和异步发布基于最近成功 Run 的已封存物料，按候选拓扑核对输入依赖和物料身份。草稿随版本保留各工位结果，未覆盖的工位标记 `not_performed`，未声明的物料变化在发布时拒绝。 [发布回归](../backend/tests/business-graph-shadow.test.ts) |
 | 业务图离线 Harness 影子验收 | 夹具通过 | 同步和异步发布以声明的合成输入运行固定镜像，校验输出摘要。当前绑定、修订或样本变更后须重验。Kiri 容器以断网、只读根和非 root 身份运行。PostgreSQL 16.16、MySQL 8.4.13 TLS 空库各通过发布、拒绝直写和历史版本回滚的 9 项 HTTP 验证，生产 Run 和产物计数均为零。证据 `graph-postgres-offline-shadow.json`、`graph-mysql-offline-shadow.json`。 [发布回归](../backend/tests/business-graph-harness-shadow.test.ts) |
 | 业务包和平台迁移 | 回归通过 | 真实 CLI 往返保留缺省 DAG、业务 CAS 和精确 Registry；买方通过本地资源重绑定和 Registry Gate 后准入。恢复入站及交付配置时保持禁用，买方验收完成后启用。失败恢复保留其他状态库已经采用的共享 CAS 对象。 [业务包回归](../backend/tests/business-package.test.ts) · [备份回归](../backend/tests/platform-backup.test.ts) |
@@ -150,7 +152,7 @@
 - **供应商与角色覆盖。** DeepSeek 官方服务通过 Foreman 和 Operator 两条实测，Qwen、Pi 和 ZCode 通过 DashScope Operator 实测。Kimi 的真实二进制使用本地供应商夹具，真实 Kimi 上游待验收。Pi 自定义 Base URL 容器已验证同一 Linux 主机的只读挂载和 HTTPS egress。ZCode 容器路径取决于部署方提供的 Registry 运行时。机器环境中曾映射的另一枚 DeepSeek AK 已实测获得上游 401。 [Harness 声明](../backend/src/harness.ts) · [凭据解析](../backend/src/foreman-credentials.ts)
 - **治理范围。** 普通业务图发布具备物料路由回放和基于合成输入的离线 Harness 验收。连接外部供应商的影子执行还缺隔离推理通道及受控输入。Registry ChangeSet 负责 Registry 文件的 GoldenSet、影子执行和签核。 [普通图发布回归](../backend/tests/business-graph-harness-shadow.test.ts) · [Registry ChangeSet 回归](../backend/tests/changesets.test.ts)
 - **Registry 独立复核。** `factory governance review-once` 为固定候选提交签发独立 Harness 复核任务，按阶段租约记录提交及重试。SQLite 回归验证独立性、当前提交约束、过期回收和同一运行时重试。固定 Kimi 镜像验证邮箱及快照权限，Ubuntu systemd 用户定时器已实测调用真实 CLI。当前可访问环境缺少独立复核供应商凭据，真实模型投票待验收。 [复核入口](../backend/src/changeset-cli.ts) · [运行契约](../spec/system/supervisor.md)
-- **M17 历史门。** 活动 Bun 路径已接入异步 Foreman 邮箱开单的可信来源、终态回传及宿主工位指标查询。冻结规范定义的共享 MCP 查询、资产正式准入、持久目标周期、完整执行来源继承、计划、派工、评价和见证执行器仍待实现。原 C10 与四格真实产品见证待验收。 [验收入口](../tools/harness.ts) · [M17 任务](tasks/M17-08.md) · [历史见证](journal/2026-11-24-m17-replay.md)
+- **M17 历史门。** 活动 Bun 路径已接入异步 Foreman 开单来源、终态回传、授权 Run 证据、工位指标和宿主工位契约授权。独立 MCP、通用资产与证据准入、持久目标周期、完整执行来源继承、计划、派工、评价和见证执行器仍待实现。原 C10 与四格真实产品见证待验收。 [验收入口](../tools/harness.ts) · [M17 任务](tasks/M17-08.md) · [历史见证](journal/2026-11-24-m17-replay.md)
 
 ## 原始证据索引
 

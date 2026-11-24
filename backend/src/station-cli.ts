@@ -5,6 +5,7 @@ import { Context, FactoryError, Gate, JobStore, LineRunner, LocalProvider, RunSt
 import { compileDynamicRunPlan } from "./legacy/dynamic-switch";
 import { PodmanError, type ContainerProvider } from "../runtime/podman";
 import { Approvals, type ApprovalStatus } from "./legacy/approvals";
+import { assetCommands, runAssetCli } from "./asset-cli";
 import { JobCache, cacheableRoles, type InvalidationScope } from "./legacy/cache";
 import { ContractRunner, type ContractKind, type ContractResult } from "./legacy/contract";
 import { ReceiptStore } from "./legacy/connectors";
@@ -40,6 +41,7 @@ type Options = {
 };
 
 const commands = {
+  ...assetCommands,
   ...connectorCommands,
   ...changesetCommands,
   ...epochCommands,
@@ -254,6 +256,16 @@ export async function runStationCli(argv: string[]): Promise<number> {
   const registry = options.registry ?? process.env.FACTORY_REGISTRY ?? "registry";
   if (scope === "backup") return await runBackupCli(operation, args, root, options);
   if (scope === "gateway") return await runGatewayCli(operation, args);
+  if (scope === "asset" || scope === "knowledge") {
+    const expected = scope === "asset" ? "put" : "authorize";
+    const [target, ...flags] = args;
+    if (operation !== expected || !target || target.startsWith("--") || options.registry || options.epoch || options.provider || options.localCommands) {
+      throw new CliUsageError(`Expected factory ${scope} ${expected} ${scope === "asset" ? "FILE" : "ID"} --by NAME`);
+    }
+    const result = await runAssetCli(root, scope, target, required(readOptions(flags, ["--by"]), "--by"));
+    console.log(canonicalJson(result));
+    return 0;
+  }
   const isPlanning = scope === "line" && operation === "plan";
   if (isPlanning && (args.length !== 1 || args[0].startsWith("--"))) throw new CliUsageError("Line id is required");
   if (isPlanning && !options.epoch && !readGovernedRegistry(root)) return printPlan(await loadSnapshot(registry), args[0]);

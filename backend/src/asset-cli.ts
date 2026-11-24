@@ -1,0 +1,70 @@
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { AsyncRegistrySnapshots } from "./legacy/async-registry-snapshots";
+import { FactoryError } from "./legacy/errors";
+import { readGovernedRegistry } from "./legacy/registry-config";
+import { ObjectiveContractAuthority } from "./objective-authority";
+import { LocalSecretProvider } from "./providers";
+import { AsyncProviderStateDatabase, asyncTableColumns, type AsyncStateDatabase } from "./state-database";
+import { createAsyncStorageProviders, type AsyncStorageProviders } from "./storage-factory";
+
+export const assetCommands = { asset: ["put FILE --by NAME"], knowledge: ["authorize ID --by NAME"] };
+
+async function assetConfig(root: string) {
+  try {
+    return JSON.parse(await readFile(join(root, "factory.json"), "utf8"))?.assets?.environment;
+  } catch (error) {
+    if ((error as { code?: string }).code === "ENOENT") return undefined;
+    if (error instanceof SyntaxError) throw new FactoryError("ASSET_INVALID", "factory.json 不是有效 JSON", { field: "assets" });
+    throw error;
+  }
+}
+
+async function rejectKnownAssetSecrets(db: AsyncStateDatabase, secret: AsyncStorageProviders["secret"], payload: string): Promise<void> {
+  const refs = new Set(secret instanceof LocalSecretProvider ? secret.vault.refs() : []);
+  const inventories = [
+    ["secret_requests", "SELECT vault_ref AS ref FROM secret_requests"],
+    ["async_harness_profiles", "SELECT secret_ref AS ref FROM async_harness_profiles"],
+    ["ingress_routes", "SELECT secret_ref AS ref FROM ingress_routes"],
+    ["delivery_webhooks", "SELECT secret_ref AS ref FROM delivery_webhooks"],
+  ];
+  for (const [table, sql] of inventories) {
+    if (!(await asyncTableColumns(db, table)).size) continue;
+    for (const { ref } of await db.query<{ ref: string | null }>(sql).all()) if (ref) refs.add(ref);
+  }
+  for (const ref of refs) {
+    const value = await secret.get(ref);
+    if (value && payload.includes(JSON.stringify(value).slice(1, -1))) {
+      throw new FactoryError("ASSET_SECRET", "资产登记包含已配置的密钥", { path: "document" });
+    }
+  }
+}
+
+export async function runAssetCli(root: string, scope: "asset" | "knowledge", target: string, by: string) {
+  const environment = await assetConfig(root);
+  if (!environment || typeof environment !== "object" || Array.isArray(environment) || !Object.keys(environment).length) {
+    throw new FactoryError("ASSET_NOT_ENABLED", "在 factory.json 中配置 assets.environment 后才能登记与授权资产", { field: "assets.environment" });
+  }
+  let document: unknown;
+  if (scope === "asset") {
+    try { document = JSON.parse(await readFile(target, "utf8")); }
+    catch { throw new FactoryError("ASSET_INVALID", "无法读取资产 JSON 文件"); }
+  }
+  const storage = createAsyncStorageProviders({ root });
+  const db = AsyncProviderStateDatabase.from(storage.state);
+  try {
+    await rejectKnownAssetSecrets(db, storage.secret, JSON.stringify({ document, by, environment }));
+    const authority = await ObjectiveContractAuthority.open(db);
+    if (scope === "asset") return await authority.register(document, by);
+    const registry = readGovernedRegistry(root);
+    if (!registry || !(await asyncTableColumns(db, "epoch_pointers")).size) {
+      throw new FactoryError("EPOCH_UNSET", "没有已激活的 Registry epoch");
+    }
+    const active = await db.query<{ commit: string | null }>('SELECT "commit" FROM epoch_pointers WHERE name=?').get("active");
+    if (!active?.commit) throw new FactoryError("EPOCH_UNSET", "没有已激活的 Registry epoch");
+    const snapshots = new AsyncRegistrySnapshots(db, storage.blob);
+    await snapshots.init();
+    await snapshots.capture(registry.registry, active.commit);
+    return await snapshots.withSnapshot(active.commit, (snapshot) => authority.authorize(target, snapshot, by, { requireActiveEpoch: true }));
+  } finally { await db.close(); }
+}
