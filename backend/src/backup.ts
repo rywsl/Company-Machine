@@ -6,7 +6,7 @@ import { basename, dirname, join, resolve, sep } from "node:path";
 import type { Database } from "bun:sqlite";
 import { resolveGitExecutable } from "../runtime/git";
 import { FactoryError } from "./legacy/errors";
-import { canonicalJson, SystemClock, utcIso, type Clock } from "./legacy/foundation";
+import { canonicalJson, randomUuid, SystemClock, utcIso, type Clock } from "./legacy/foundation";
 import { readGovernedRegistry } from "./legacy/registry-config";
 import { ManagedDatabase } from "./sqlite";
 import { assertAllowedTable } from "./sql";
@@ -161,12 +161,97 @@ function tables(db: Database): Set<string> {
   return new Set(db.query<{ name: string }>("SELECT name FROM sqlite_schema WHERE type='table'").all().map(({ name }) => name));
 }
 
-function inspectDatabase(root: string, name: string): { liveBlobs: string[]; secrets: string[]; hasBusiness: boolean } {
+function hasObjectives(db: Database, known: Set<string>): boolean {
+  return known.has("objectives") && Boolean(db.query("SELECT 1 FROM objectives LIMIT 1").get()
+    || known.has("objective_restore_state") && db.query("SELECT 1 FROM objective_restore_state WHERE singleton=1").get());
+}
+
+function assertObjectiveOperationsResolved(db: Database, known: Set<string>): void {
+  if (!known.has("execution_origins")) return;
+  if (known.has("job_events")) {
+    const events = db.query<{ job_id: string; kind: string; data: string }>(`
+      SELECT event.job_id,event.kind,event.data FROM job_events AS event
+      JOIN execution_origins AS origin ON origin.kind='job' AND origin.execution_id=event.job_id
+      WHERE event.kind IN ('service.submit.started','service.submit','service.fetch') ORDER BY event.job_id,event.seq
+    `).all();
+    const pending = new Map<string, "started" | "submitted">();
+    for (const { job_id, kind, data } of events) {
+      const operation = pending.get(job_id);
+      if (kind === "service.submit.started" && !operation) pending.set(job_id, "started");
+      else if (kind === "service.submit" && operation !== "submitted") {
+        const { task_id } = JSON.parse(data);
+        pending.set(job_id, typeof task_id === "string" && task_id ? "submitted" : "started");
+      } else if (kind === "service.fetch" && operation === "submitted") pending.delete(job_id);
+      else if (kind !== "service.fetch") {
+        throw new FactoryError("BACKUP_EXTERNAL_UNRESOLVED", "目标服务操作仍需对账", { job_id, operation: "service" });
+      }
+    }
+    for (const job_id of pending.keys()) {
+      throw new FactoryError("BACKUP_EXTERNAL_UNRESOLVED", "目标服务操作仍需对账", { job_id, operation: "service" });
+    }
+  }
+  if (known.has("receipts")) {
+    const receipt = db.query<{ id: string; job_id: string }>(`
+      SELECT receipt.id,receipt.job_id FROM receipts AS receipt
+      JOIN execution_origins AS origin ON origin.kind='job' AND origin.execution_id=receipt.job_id
+      WHERE receipt.status IN ('claimed','published','failed') ORDER BY receipt.id LIMIT 1
+    `).get();
+    if (receipt) throw new FactoryError("BACKUP_EXTERNAL_UNRESOLVED", "目标 Sink 回执仍需核验", { job_id: receipt.job_id, receipt_id: receipt.id, operation: "sink" });
+  }
+}
+
+function objectiveSourceBarrier(source: string, at: string): ManagedDatabase | undefined {
+  if (!regularFile(source)) return undefined;
+  const reader = openReadonly(source);
+  try {
+    if (!hasObjectives(reader, tables(reader))) return undefined;
+  } catch (error) {
+    const code = (error as { code?: string }).code;
+    if (code === "SQLITE_NOTADB" || code === "SQLITE_CORRUPT") sourceCorrupt(source);
+    throw error;
+  } finally { reader.close(); }
+
+  const db = new ManagedDatabase(source);
+  try {
+    db.exec("PRAGMA busy_timeout=5000; PRAGMA trusted_schema=OFF; BEGIN IMMEDIATE");
+    const known = tables(db);
+    assertObjectiveOperationsResolved(db, known);
+    if (known.has("jobs") && db.query("SELECT id FROM jobs WHERE state IN ('PROVISIONING','RUNNING','GATING') LIMIT 1").get()) {
+      throw new FactoryError("BACKUP_BUSY", "目标检查点需要先停止执行中的 Job", { resource: "jobs" });
+    }
+    if (known.has("instances") && db.query("SELECT id FROM instances WHERE state<>'stopped' LIMIT 1").get()) {
+      throw new FactoryError("BACKUP_BUSY", "目标检查点需要先停止服务实例", { resource: "instances" });
+    }
+    if ((known.has("objective_dispatches") && db.query("SELECT 1 FROM objective_dispatches WHERE state='claimed' AND claim_until>? LIMIT 1").get(at))
+      || (known.has("objective_closeout_claims") && db.query("SELECT 1 FROM objective_closeout_claims WHERE claim_until>? LIMIT 1").get(at))) {
+      throw new FactoryError("BACKUP_BUSY", "目标检查点需要先结束有效的目标认领", { resource: "objectives" });
+    }
+    if (known.has("objective_cycle_inboxes") && known.has("foreman_outbox")) {
+      // Match the Foreman claim recovery cutoff in the async control plane.
+      const cutoff = utcIso(new Date(Date.parse(at) - 15 * 60_000));
+      const planner = db.query(`
+        SELECT 1 FROM foreman_outbox AS message JOIN objective_cycle_inboxes AS objective ON objective.inbox_id=message.id
+        WHERE message.status='claimed' AND (message.claimed_at IS NULL OR message.claimed_at>=?) LIMIT 1
+      `).get(cutoff);
+      if (planner) throw new FactoryError("BACKUP_BUSY", "目标检查点需要先结束 Foreman 计划认领", { resource: "objective-planner" });
+    }
+    return db;
+  } catch (error) {
+    db.close();
+    if ((error as { code?: string }).code === "SQLITE_BUSY") {
+      throw new FactoryError("BACKUP_BUSY", "SQLite 暂时无法取得目标检查点写屏障", { path: source });
+    }
+    throw error;
+  }
+}
+
+function inspectDatabase(root: string, name: string): { liveBlobs: string[]; secrets: string[]; hasBusiness: boolean; objectives: boolean } {
   const db = openReadonly(join(root, name));
   try {
     const integrity = db.query<{ integrity_check: string }>("PRAGMA integrity_check").all();
     if (integrity.length !== 1 || integrity[0].integrity_check !== "ok") throw new Error("SQLite integrity check failed");
     const known = tables(db);
+    const objectives = hasObjectives(db, known);
     const liveBlobs = known.has("payload_files") && known.has("beans") ? db.query<{ digest: string }>(`
       SELECT DISTINCT p.digest FROM payload_files p JOIN beans b ON b.id=p.bean_id WHERE b.expired_at IS NULL
     `).all().map(({ digest }) => digest) : [];
@@ -185,8 +270,25 @@ function inspectDatabase(root: string, name: string): { liveBlobs: string[]; sec
       `).all();
       for (const { digest } of files) liveBlobs.push(digest);
     }
+    if (objectives && known.has("async_registry_files") && known.has("runs")) {
+      const snapshots = db.query<{ files: string }>(`
+        SELECT files FROM async_registry_files AS snapshot WHERE EXISTS (
+          SELECT 1 FROM runs
+          WHERE runs.epoch=snapshot.epoch AND runs.state IN ('PENDING','RUNNING','FAILING','CANCELLING')
+            AND json_extract(runs.trigger,'$.on')='objective'
+        )
+      `).all();
+      for (const { files } of snapshots) {
+        const digests: unknown = JSON.parse(files);
+        if (!object(digests)) throw new Error("invalid Registry manifest");
+        for (const digest of Object.values(digests)) {
+          if (typeof digest !== "string" || !hashPattern.test(digest)) throw new Error("invalid Registry digest");
+          liveBlobs.push(digest);
+        }
+      }
+    }
     const secrets = known.has("secret_requests") ? db.query<{ name: string }>("SELECT DISTINCT name FROM secret_requests").all().map(({ name }) => name) : [];
-    return { liveBlobs, secrets, hasBusiness: known.has("business_systems") };
+    return { liveBlobs, secrets, hasBusiness: known.has("business_systems"), objectives };
   } finally { db.close(); }
 }
 
@@ -402,17 +504,26 @@ export async function createBackup(options: BackupOptions, destination: string):
   const source = regularFile(factory) ? factory : configuredBusiness ?? factory;
   const split = Boolean(configuredBusiness && !samePath(source, configuredBusiness));
   const stage = stageBeside(target);
+  const clock = options.clock ?? new SystemClock();
+  const barriers = new Map<string, ManagedDatabase>();
   try {
-    snapshotDatabase(source, join(stage, factoryName));
-    if (split && configuredBusiness) snapshotDatabase(configuredBusiness, join(stage, businessName));
-    const databases = [factoryName, ...(split ? [businessName] : [])];
+    const databases = [[factoryName, source], ...(split && configuredBusiness ? [[businessName, configuredBusiness]] : [])];
+    const checkpointAt = utcIso(clock.now());
+    for (const [name, path] of databases) {
+      const barrier = objectiveSourceBarrier(path, checkpointAt);
+      if (barrier) barriers.set(name, barrier);
+    }
+    for (const [name, path] of databases) snapshotDatabase(path, join(stage, name));
     const files: BackupFile[] = [];
     const needed = new Set<string>();
     const secretSet = new Set(secretNames(root));
     let hasBusiness = false;
-    for (const name of databases) {
+    for (const [name] of databases) {
       let summary;
       try { summary = inspectDatabase(stage, name); } catch { return sourceCorrupt(name); }
+      if (summary.objectives && !barriers.has(name)) {
+        throw new FactoryError("BACKUP_BUSY", "检查点开始后出现了目标状态", { database: name });
+      }
       if (name === businessName && !summary.hasBusiness) return sourceCorrupt(configuredBusiness ?? name);
       for (const secret of summary.secrets) secretSet.add(secret);
       for (const digest of summary.liveBlobs) needed.add(digest);
@@ -436,7 +547,7 @@ export async function createBackup(options: BackupOptions, destination: string):
     if (registry) files.push(await describeFile(stage, bundleName));
     files.sort((a, b) => a.path.localeCompare(b.path, "en"));
     const manifest: BackupManifest = {
-      format, created_at: utcIso((options.clock ?? new SystemClock()).now()), by: options.by ?? "human", files,
+      format, created_at: utcIso(clock.now()), by: options.by ?? "human", files,
       databases: { factory: factoryName, business: split ? businessName : hasBusiness ? factoryName : null },
       secrets: [...secretSet].sort(), with_logs: Boolean(options.withLogs),
       ...(registry ? { registry } : {}),
@@ -445,6 +556,7 @@ export async function createBackup(options: BackupOptions, destination: string):
     await publish(stage, target);
     return manifest;
   } catch (error) { return discardStage(stage, error); }
+  finally { for (const barrier of barriers.values()) barrier.close(); }
 }
 
 function object(value: unknown): value is Record<string, unknown> {
@@ -515,13 +627,152 @@ function restoredPath(path: string): string {
   return `${category}/${folder}/${id}/logs/${file.join("/")}`;
 }
 
-function clearHostState(stage: string, name: string): boolean {
+const restoreReason = "restore_needs_acceptance";
+
+function restoreObjectiveBudget(db: Database, known: Set<string>, at: string): void {
+  if (!known.has("budget_entries") || !known.has("objective_cycles")) return;
+  const open = db.query<{ scope: string; operation_id: string; amount_microusd: number }>(`
+    SELECT reserve.scope,reserve.operation_id,reserve.amount_microusd FROM budget_entries AS reserve
+    WHERE reserve.kind='reserve' AND reserve.scope GLOB 'objective:*' AND NOT EXISTS (
+      SELECT 1 FROM budget_entries AS settled
+      WHERE settled.operation_id=reserve.operation_id AND settled.scope=reserve.scope
+        AND settled.kind IN ('settle','release','unknown')
+    )
+  `).all();
+  const add = db.query("INSERT INTO budget_entries(id,operation_id,scope,kind,amount_microusd,at) VALUES(?,?,?,?,?,?)");
+  const findRun = known.has("objective_dispatches") && known.has("run_requests") && known.has("runs") ? db.query<{
+    state: string | null; spent_usd: number | null; run_id: string | null;
+  }>(`
+    SELECT runs.state,runs.spent_usd,request.run_id FROM objective_dispatches AS dispatch
+    JOIN objective_cycles AS cycle ON cycle.id=dispatch.cycle_id
+    LEFT JOIN run_requests AS request ON request.cycle_id=dispatch.cycle_id AND request.task_id=dispatch.task_id
+    LEFT JOIN runs ON runs.id=request.run_id
+    WHERE cycle.objective_id=? AND dispatch.message_id=?
+  `) : undefined;
+  const findCloseout = db.query("SELECT id FROM objective_cycles WHERE id=? AND objective_id=?");
+  for (const { scope, operation_id, amount_microusd } of open) {
+    const objectiveId = scope.slice("objective:".length);
+    if (amount_microusd === 0 && operation_id.startsWith("objective-closeout:")
+      && findCloseout.get(operation_id.slice("objective-closeout:".length), objectiveId)) {
+      add.run(randomUuid(), operation_id, scope, "release", 0, at);
+    } else if (operation_id.startsWith("objective-run:")) {
+      const run = findRun?.get(objectiveId, operation_id.slice("objective-run:".length));
+      if (!run) continue;
+      const actual = Math.round(Number(run.spent_usd) * 1_000_000);
+      if (!run.run_id) add.run(randomUuid(), operation_id, scope, "release", 0, at);
+      else if (run.state && ["SUCCEEDED", "FAILED", "CANCELLED"].includes(run.state) && Number.isSafeInteger(actual) && actual >= 0) {
+        add.run(randomUuid(), operation_id, scope, "settle", actual, at);
+      } else add.run(randomUuid(), operation_id, scope, "unknown", 0, at);
+    }
+  }
+}
+
+function resetObjectiveExecutions(db: Database, known: Set<string>, at: string): void {
+  const error = canonicalJson({ code: "RESTORE_CANCELLED" });
+  db.exec("CREATE TEMP TABLE restored_objective_runs(id TEXT PRIMARY KEY); CREATE TEMP TABLE restored_objective_jobs(id TEXT PRIMARY KEY)");
+  if (known.has("runs")) {
+    db.exec(`
+      INSERT INTO restored_objective_runs
+      SELECT id FROM runs WHERE state IN ('PENDING','RUNNING','FAILING','CANCELLING') AND json_extract(trigger,'$.on')='objective'
+    `);
+    if (known.has("execution_origins")) db.exec(`
+      INSERT OR IGNORE INTO restored_objective_runs
+      SELECT runs.id FROM runs JOIN execution_origins AS origin ON origin.kind='run' AND origin.execution_id=runs.id
+      WHERE runs.state IN ('PENDING','RUNNING','FAILING','CANCELLING')
+    `);
+    if (known.has("run_requests")) db.exec(`
+      INSERT OR IGNORE INTO restored_objective_runs
+      SELECT runs.id FROM runs JOIN run_requests AS request ON request.run_id=runs.id
+      WHERE request.cycle_id IS NOT NULL AND runs.state IN ('PENDING','RUNNING','FAILING','CANCELLING')
+    `);
+  }
+  if (known.has("jobs")) {
+    if (known.has("execution_origins")) db.exec(`
+      INSERT INTO restored_objective_jobs
+      SELECT jobs.id FROM jobs JOIN execution_origins AS origin ON origin.kind='job' AND origin.execution_id=jobs.id
+      WHERE jobs.state NOT IN ('SEALED','DEAD')
+    `);
+    if (known.has("run_node_jobs")) db.exec(`
+      INSERT OR IGNORE INTO restored_objective_jobs
+      SELECT DISTINCT jobs.id FROM jobs JOIN run_node_jobs AS node ON node.job_id=jobs.id
+      JOIN restored_objective_runs AS run ON run.id=node.run_id WHERE jobs.state NOT IN ('SEALED','DEAD')
+    `);
+    db.query(`
+      UPDATE jobs SET state='DEAD',error=?,updated_at=? WHERE id IN (SELECT id FROM restored_objective_jobs)
+    `).run(error, at);
+  }
+  if (known.has("runs")) db.query(`
+    UPDATE runs SET state='CANCELLED',error=?,reserved_usd=0,updated_at=? WHERE id IN (SELECT id FROM restored_objective_runs)
+  `).run(error, at);
+  if (known.has("run_nodes")) db.query(`
+    UPDATE run_nodes SET state='SKIPPED',error=?,reserved_usd=0,updated_at=?
+    WHERE run_id IN (SELECT id FROM restored_objective_runs) AND state IN ('WAITING','SUBMITTED')
+  `).run(error, at);
+  if (known.has("async_schedule_queue")) db.exec("DELETE FROM async_schedule_queue WHERE job_id IN (SELECT id FROM restored_objective_jobs)");
+  if (known.has("async_schedule_claims")) db.exec("DELETE FROM async_schedule_claims WHERE job_id IN (SELECT id FROM restored_objective_jobs)");
+  if (known.has("async_dispatches")) db.query(`
+    UPDATE async_dispatches SET status='dead',error=?,updated_at=? WHERE job_id IN (SELECT id FROM restored_objective_jobs)
+  `).run(error, at);
+  if (known.has("approvals")) db.query(`
+    UPDATE approvals SET status='denied',decision='deny',decided_by='system',note=?,decided_at=?
+    WHERE status='pending' AND job_id IN (SELECT id FROM restored_objective_jobs)
+  `).run(restoreReason, at);
+}
+
+function resetObjectiveState(db: Database, known: Set<string>, at: string): number | undefined {
+  if (!hasObjectives(db, known)) return undefined;
+  assertObjectiveOperationsResolved(db, known);
+  restoreObjectiveBudget(db, known, at);
+  resetObjectiveExecutions(db, known, at);
+  if (known.has("objective_cycles")) db.query(`
+    UPDATE objective_cycles SET state='failed',checks=json_insert(checks,'$[#]',json(?)),finished_at=?
+    WHERE state IN ('discovering','executing')
+  `).run(canonicalJson({ reason: restoreReason }), at);
+  if (known.has("objective_dispatches")) db.exec(`
+    UPDATE objective_dispatches SET state='failed',owner=NULL,claim_until=NULL WHERE state IN ('pending','claimed')
+  `);
+  if (known.has("objective_closeout_claims")) db.exec("DELETE FROM objective_closeout_claims");
+  if (known.has("objective_cycle_inboxes") && known.has("foreman_outbox")) {
+    db.query(`
+      UPDATE foreman_outbox SET status='cancelled',claimed_at=NULL,completed_at=?,last_event_at=?,
+        business_status='failed',business_reason=?
+      WHERE status IN ('queued','claimed') AND id IN (SELECT inbox_id FROM objective_cycle_inboxes)
+    `).run(at, at, restoreReason);
+    const columns = db.query<{ name: string }>("PRAGMA table_info(foreman_outbox)").all();
+    if (columns.some(({ name }) => name === "claim_token")) {
+      db.query(`
+        UPDATE foreman_outbox SET claim_token=NULL
+        WHERE status='cancelled' AND business_reason=? AND id IN (SELECT inbox_id FROM objective_cycle_inboxes)
+      `).run(restoreReason);
+    }
+  }
+  db.query(`
+    UPDATE objectives SET state='paused',active_cycle=NULL,reason=?,updated_at=?
+    WHERE state IN ('active','paused') AND json_extract(grant_json,'$.expires_at')>?
+  `).run(restoreReason, at, at);
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS objective_restore_state (
+      singleton INTEGER PRIMARY KEY CHECK(singleton=1), restore_generation INTEGER NOT NULL, accepted_at TEXT, accepted_by TEXT
+    )
+  `);
+  const previous = db.query<{ restore_generation: number }>("SELECT restore_generation FROM objective_restore_state WHERE singleton=1").get();
+  const generation = (previous?.restore_generation ?? 0) + 1;
+  if (!Number.isSafeInteger(generation) || generation < 1) throw new FactoryError("BACKUP_CORRUPT", "目标恢复代数无效");
+  db.query(`
+    INSERT INTO objective_restore_state(singleton,restore_generation,accepted_at,accepted_by) VALUES (1,?,NULL,NULL)
+    ON CONFLICT(singleton) DO UPDATE SET restore_generation=excluded.restore_generation,accepted_at=NULL,accepted_by=NULL
+  `).run(generation);
+  return generation;
+}
+
+function clearHostState(stage: string, name: string, at: string): { governed: boolean; restoreGeneration?: number } {
   const db = new ManagedDatabase(join(stage, name));
   try {
     db.exec("PRAGMA trusted_schema=OFF");
     const known = tables(db);
     const hostStateTables = ["job_execution_locks", "schedule_claims", "changeset_stage_locks", "leases"] as const;
-    db.transaction(() => {
+    const restoreGeneration = db.transaction(() => {
+      const generation = resetObjectiveState(db, known, at);
       for (const table of hostStateTables) {
         if (known.has(table)) db.exec(`DELETE FROM ${assertAllowedTable(table, hostStateTables)}`);
       }
@@ -536,8 +787,9 @@ function clearHostState(stage: string, name: string): boolean {
         db.exec("UPDATE foreman_outbox SET status='queued', claimed_at=NULL, started_at=NULL, last_event_at=NULL, completed_at=NULL, elapsed_ms=NULL, business_status='not_started', business_reason='restore-reset' WHERE status='claimed'");
       }
       if (known.has("secret_requests")) db.exec("UPDATE secret_requests SET status='requested' WHERE status='available'");
+      return generation;
     }).immediate();
-    return known.has("epoch_pointers") && Boolean(db.query("SELECT 1 FROM epoch_pointers WHERE name = 'active'").get());
+    return { governed: known.has("epoch_pointers") && Boolean(db.query("SELECT 1 FROM epoch_pointers WHERE name = 'active'").get()), restoreGeneration };
   } finally { db.close(); }
 }
 
@@ -560,11 +812,16 @@ export async function restoreBackup(destination: string, root: string) {
         throw new FactoryError("BACKUP_CORRUPT", "备份文件在恢复期间发生变化", { path: entry.path });
       }
     }
-    const governed = clearHostState(stage, factoryName);
-    if (manifest.databases.business === businessName) clearHostState(stage, businessName);
+    const at = utcIso(new SystemClock().now());
+    const factory = clearHostState(stage, factoryName, at);
+    const business = manifest.databases.business === businessName ? clearHostState(stage, businessName, at) : undefined;
+    const restoreGeneration = business?.restoreGeneration ?? factory.restoreGeneration;
+    if (business?.restoreGeneration !== undefined && factory.restoreGeneration !== undefined) {
+      throw new FactoryError("BACKUP_UNSUPPORTED", "一个检查点只能恢复一份目标状态库");
+    }
     if (manifest.registry) {
       await restoreRegistryBundle(stage, manifest.registry);
-      if (governed) await Bun.write(join(stage, "factory.json"), `${canonicalJson({ governance: { registry: "registry" } })}\n`);
+      if (factory.governed || business?.governed) await Bun.write(join(stage, "factory.json"), `${canonicalJson({ governance: { registry: "registry" } })}\n`);
       await retryWindowsFileOperation(() => rmSync(join(stage, bundleName)));
     }
     await publish(stage, target);
@@ -573,6 +830,7 @@ export async function restoreBackup(destination: string, root: string) {
       factory_database: join(target, factoryName),
       business_database: manifest.databases.business ? join(target, manifest.databases.business) : null,
       secrets_missing: manifest.secrets,
+      ...(restoreGeneration !== undefined ? { restore_generation: restoreGeneration } : {}),
       ...(manifest.registry ? { registry: join(target, "registry") } : {}),
     };
   } catch (error) { return discardStage(stage, error); }

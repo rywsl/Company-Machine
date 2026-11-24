@@ -1,10 +1,23 @@
 import { expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, rmSync, unlinkSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, rmSync, unlinkSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { AsyncBusinessStore } from "../src/async-db";
+import { AsyncBusinessKernel } from "../src/async-kernel";
 import { createBackup, restoreBackup, verifyBackup } from "../src/backup";
 import { SqliteStore } from "../src/db";
 import { Context } from "../src/legacy/context";
+import { canonicalJson } from "../src/legacy/foundation";
+import { compileRunPlan } from "../src/legacy/runplan";
+import { LocalProvider } from "../src/legacy/sandbox";
+import { ObjectiveContractAuthority } from "../src/objective-authority";
+import { ObjectiveBudgetLedger } from "../src/objective-budget";
+import { ObjectiveDiscovery } from "../src/objective-discovery";
+import { ObjectiveTaskDispatchStore } from "../src/objective-dispatch";
+import { ObjectiveGrantStore } from "../src/objective-grants";
+import { LocalBlobProvider } from "../src/providers";
+import { AsyncProviderStateDatabase } from "../src/state-database";
+import { BunSqliteStateProvider } from "../src/storage-bun-sql";
 import { runCommand, type CommandResult } from "../runtime/podman";
 import { resolveGitExecutable } from "../runtime/git";
 
@@ -62,7 +75,7 @@ async function git(root: string, ...args: string[]): Promise<string> {
 function assertCliExit(operation: string, result: CommandResult, expected: number): void {
   if (result.exitCode === expected) return;
   const decoder = new TextDecoder();
-  throw new Error(`factory backup ${operation} exited ${result.exitCode} (expected ${expected})\n${decoder.decode(result.stderr)}${decoder.decode(result.stdout)}`);
+  throw new Error(`factory command ${operation} exited ${result.exitCode} (expected ${expected})\n${decoder.decode(result.stderr)}${decoder.decode(result.stdout)}`);
 }
 
 async function registryFixture(root: string): Promise<string> {
@@ -328,6 +341,156 @@ test("creates, verifies and restores a checkpoint through the factory CLI", { ti
     assertCliExit("verify corrupt backup", corrupt, 1);
     expect(json(corrupt.stdout)).toMatchObject({ ok: false, problems: [{ kind: "extra", path: "extra.txt" }] });
   } finally { store.close(); }
+}));
+
+test("local CLI restore cancels copied Objective Runs and requires acceptance before resuming grants", { timeout: 120_000 }, async () => inTemporaryDirectory(async (root) => {
+  const source = resolve(root, "source");
+  const backup = resolve(root, "backup");
+  const restored = resolve(root, "restored");
+  const registry = join(source, "registry");
+  const config = { governance: { registry: "registry" }, foreman: { mode: "resident" }, continuity: { enabled: true },
+    assets: { environment: { domain: "text" } } };
+  cpSync("tests/fixtures/registry-m2", registry, { recursive: true });
+  mkdirSync(join(registry, "agents"));
+  await Bun.write(join(registry, "agents", "restore-review.yaml"), Bun.YAML.stringify({
+    apiVersion: "mao/v1", kind: "Agent", metadata: { name: "restore-review", version: 1 },
+    spec: { runtime: "script@1", charter: "Review local text", policy: "tool-default@1", lines: ["note-every@1"],
+      budget: { daily_usd: 1, turn_usd: 0.1, turn_timeout: "30s" } },
+  }));
+  await git(registry, "init", "--quiet", "--initial-branch=main", "--template=");
+  await git(registry, "add", ".");
+  await git(registry, "-c", "user.name=Backup Test", "-c", "user.email=backup@example.test", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "Objective Registry");
+  const epoch = await git(registry, "rev-parse", "HEAD");
+  await Bun.write(join(source, "factory.json"), canonicalJson(config));
+  const open = (path: string) => AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: `sqlite://${join(path, "factory.db")}` })));
+  const run = (path: string, args: string[]) => runCommand([Bun.argv[0], join(import.meta.dir, "../src/cli.ts"), ...args, "--root", path], {
+    env: { MAO_STORAGE_MODE: "local", MAO_STATE_PROVIDER: "sqlite", MAO_BLOB_PROVIDER: "local", MAO_SECRET_PROVIDER: "local",
+      MAO_SQLITE_DSN: `sqlite://${join(path, "factory.db")}`, BUSINESS_DB_PATH: join(path, "factory.db"), FACTORY_DB_PATH: join(path, "factory.db") },
+  });
+  const parse = (bytes: Uint8Array) => JSON.parse(new TextDecoder().decode(bytes));
+  const store = await open(source);
+  const blob = new LocalBlobProvider(join(source, "cas"));
+  const kernel = await AsyncBusinessKernel.open({ store, blob, root: source, provider: new LocalProvider({}) });
+  const at = "2026-01-01T00:00:00.000Z";
+  let activeId!: string;
+  let pendingId!: string;
+  let historicalId!: string;
+  let staleJobId!: string;
+  let inactive!: unknown[];
+  try {
+    const snapshot = await kernel.snapshots.capture(registry, epoch);
+    const { db, clock } = store;
+    await db.exec('CREATE TABLE epoch_pointers (name VARCHAR(64) PRIMARY KEY, "commit" VARCHAR(128) NOT NULL)');
+    await db.query('INSERT INTO epoch_pointers (name,"commit") VALUES (?,?)').run("active", epoch);
+    const grants = await ObjectiveGrantStore.open(db, clock);
+    const authority = await ObjectiveContractAuthority.open(db, clock);
+    const contract = await authority.register({
+      key: "restore/contract", kind: "contract", summary: "Verify local counts", scope: { subject: "factory" },
+      data: { cases: [{ name: "normal", kind: "job", subject: "station:note-to-text@1", tags: ["normal"], uses_target: true,
+        assert: "true" }] },
+    }, "human:author");
+    await kernel.snapshots.withSnapshot(epoch, (frozen) => authority.authorize(contract.id, frozen, "human:owner"));
+    const objective = await authority.registerObjective({
+      key: "restore/objective", kind: "objective", summary: "Review counted notes", scope: { subject: "factory" }, requires: [contract.id],
+      data: { contract: contract.id, intent: "Review counted notes", observation_scope: "Local Runs" },
+    }, "human:owner");
+    const grant = { agents: ["restore-review"], lines: ["Line:note-every@1"], total_usd: 1, daily_usd: 1, every_s: 300, max_cycle_s: 3600,
+      expires_at: "2099-01-01T00:00:00.000Z" };
+    activeId = (await kernel.snapshots.withSnapshot(epoch, (frozen) => grants.authorize(objective.id, grant, frozen, "human:owner"))).id;
+    await ObjectiveDiscovery.open(source, db, blob, clock);
+    await ObjectiveTaskDispatchStore.open(db, clock);
+    await db.exec("CREATE TABLE objective_closeout_claims(cycle_id TEXT PRIMARY KEY,owner TEXT NOT NULL,generation INTEGER NOT NULL,claim_until TEXT NOT NULL)");
+    await db.query("INSERT INTO objective_cycles(id,objective_id,number,state,checks,evidence,watermark,context,created_at) VALUES(?,?,1,'executing','[]','{}',0,?,?)")
+      .run("cycle", activeId, canonicalJson({ epoch }), at);
+    await db.query("UPDATE objectives SET active_cycle='cycle' WHERE id=?").run(activeId);
+    await db.query("INSERT INTO objective_closeout_claims VALUES('cycle','old-host',1,?)").run(at);
+    const { envelope } = await store.enqueueForemanTalk({ body: "Plan local work", role: "system", metadata: {} });
+    await db.query("INSERT INTO objective_cycle_inboxes VALUES('cycle',?,?,?)").run(envelope.id, activeId, at);
+    await store.claimForemanMessage(envelope.id, "planner-claim");
+    const activePlanner = await run(source, ["backup", "create", backup]);
+    assertCliExit("objective planner is still claimed", activePlanner, 1);
+    expect(new TextDecoder().decode(activePlanner.stderr)).toContain("先结束 Foreman 计划认领");
+    expect(existsSync(backup)).toBe(false);
+    await db.query("UPDATE foreman_outbox SET claimed_at=? WHERE id=?").run(at, envelope.id);
+    for (const state of ["expired", "revoked", "active"]) {
+      const ends = state === "revoked" ? grant.expires_at : at;
+      await db.query("INSERT INTO objectives VALUES(?,?,?,?,?,?,NULL,?,?,?)").run(`historic-${state}`, `asset-${state}`,
+        canonicalJson({ ...grant, expires_at: ends }), "{}", state, at, "historical", "human:old", at);
+    }
+    inactive = await db.query("SELECT * FROM objectives WHERE id LIKE 'historic-%' ORDER BY id").all();
+    await db.exec("CREATE TABLE objective_restore_state(singleton INTEGER PRIMARY KEY CHECK(singleton=1),restore_generation INTEGER NOT NULL,accepted_at TEXT,accepted_by TEXT)");
+    await db.query("INSERT INTO objective_restore_state VALUES (1,3,?,'old-host')").run(at);
+    const plan = compileRunPlan(snapshot, "note-every@1");
+    pendingId = (await kernel.runs.create(plan, { inputs: {}, trigger: { on: "objective" } })).id;
+    historicalId = (await kernel.runs.create(plan, { inputs: {}, trigger: { on: "objective" } })).id;
+    await db.query("UPDATE runs SET state='SUCCEEDED',spent_usd=0.2 WHERE id=?").run(historicalId);
+    const job = await kernel.jobs.create({ station: "Station:note-to-text@1", epoch, inputs: {}, params: {} });
+    staleJobId = job.id;
+    for (const [kind, id, task] of [["run", pendingId, "pending"], ["run", historicalId, "historical"], ["job", staleJobId, "pending"]]) {
+      await db.query("INSERT INTO execution_origins VALUES(?,?,?,'cycle',?,'objective','cycle')").run(kind, id, activeId, task);
+    }
+    const budget = await ObjectiveBudgetLedger.open(db, clock);
+    await budget.reserve(activeId, "objective-closeout:cycle", 0);
+    await budget.reserve(activeId, "unknown-external-charge", 0.1);
+    await budget.finish(activeId, "unknown-external-charge", "unknown");
+    await kernel.jobs.appendEvent(staleJobId, "service.submit.started", { attempt: 1 });
+    const refused = await run(source, ["backup", "create", backup]);
+    assertCliExit("unresolved service backup", refused, 1);
+    expect(new TextDecoder().decode(refused.stderr)).toContain("目标服务操作仍需对账");
+    expect(existsSync(backup)).toBe(false);
+    await kernel.jobs.appendEvent(staleJobId, "service.submit", { attempt: 1, task_id: "accounted-fixture-task" });
+    await kernel.jobs.appendEvent(staleJobId, "service.fetch", { count: 1 });
+    const created = await run(source, ["backup", "create", backup]);
+    assertCliExit("objective backup create", created, 0);
+    expect((await grants.get(activeId)).state).toBe("active");
+    expect((await kernel.runs.get(pendingId)).state).toBe("PENDING");
+  } finally {
+    await kernel.close();
+    await store.close();
+  }
+  const restoredResult = await run(restored, ["backup", "restore", backup]);
+  assertCliExit("objective backup restore", restoredResult, 0);
+  expect(parse(restoredResult.stdout)).toMatchObject({ root: restored, restore_generation: 4 });
+  await Bun.write(join(restored, "factory.json"), canonicalJson(config));
+
+  const copy = await open(restored);
+  const recovered = await AsyncBusinessKernel.open({ store: copy, root: restored, blob: new LocalBlobProvider(join(restored, "cas")),
+    provider: new LocalProvider({}) });
+  try {
+    const grants = await ObjectiveGrantStore.open(copy.db, copy.clock);
+    expect(await grants.get(activeId)).toMatchObject({ state: "paused", reason: "restore_needs_acceptance", active_cycle: null, reserved_usd: 0.1 });
+    expect(await copy.db.query("SELECT * FROM objectives WHERE id LIKE 'historic-%' ORDER BY id").all()).toEqual(inactive);
+    expect(await copy.db.query("SELECT state,checks FROM objective_cycles WHERE id='cycle'").get()).toEqual({
+      state: "failed", checks: canonicalJson([{ reason: "restore_needs_acceptance" }]),
+    });
+    expect(await copy.db.query("SELECT * FROM objective_closeout_claims").all()).toEqual([]);
+    expect(await copy.db.query("SELECT status,claim_token FROM foreman_outbox WHERE text='Plan local work'").get())
+      .toEqual({ status: "cancelled", claim_token: null });
+    expect(await copy.db.query("SELECT kind FROM budget_entries WHERE operation_id='unknown-external-charge' ORDER BY kind").all())
+      .toEqual([{ kind: "reserve" }, { kind: "unknown" }]);
+
+    await recovered.recover();
+    expect(await recovered.runs.get(pendingId)).toMatchObject({ state: "CANCELLED", error: { code: "RESTORE_CANCELLED" } });
+    expect(await recovered.runs.get(historicalId)).toMatchObject({ state: "SUCCEEDED", spentUsd: 0.2 });
+    expect(await recovered.jobs.get(staleJobId)).toMatchObject({ state: "DEAD", error: { code: "RESTORE_CANCELLED" } });
+    const resume = () => run(restored, ["objective", "resume", activeId, "--by", "human:owner"]);
+    const blocked = await resume();
+    assertCliExit("resume prior to host acceptance", blocked, 1);
+    expect(new TextDecoder().decode(blocked.stderr)).toContain("宿主必须先确认本次恢复");
+    const wrong = await run(restored, ["objective", "accept-restore", "3", "--by", "human:owner"]);
+    assertCliExit("accept obsolete restore generation", wrong, 1);
+    const accepted = await run(restored, ["objective", "accept-restore", "4", "--by", "human:owner"]);
+    assertCliExit("accept current restore generation", accepted, 0);
+    expect(parse(accepted.stdout)).toMatchObject({ restore_generation: 4, accepted_by: "human:owner" });
+    expect((await grants.get(activeId)).state).toBe("paused");
+    const resumed = await resume();
+    assertCliExit("resume accepted objective", resumed, 0);
+    expect(parse(resumed.stdout)).toMatchObject({ state: "active", active_cycle: null });
+    expect((await recovered.runs.get(pendingId)).state).toBe("CANCELLED");
+  } finally {
+    await recovered.close();
+    await copy.close();
+  }
 }));
 
 test("restores a Registry Git bundle including HEAD, tags and factory refs", { timeout: 120_000 }, async () => inTemporaryDirectory(async (root) => {

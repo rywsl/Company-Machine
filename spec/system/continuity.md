@@ -283,6 +283,8 @@ outbox 的领取必须有过期可重领的 owner/generation/claim_until，done 
 
 活动周期/dispatch/run/unknown service 与关联资产、执行日志、epoch 是 M16 保留根。data 中业务引用必须转为顶层 requires/beans/evidence 及现有反向边，注册和释放同 GC 写屏障；不能仅口头称“保留”。冷检查点照 M16 停机屏障保存；恢复副本清租约、递增 restore_generation，所有目标变 paused(reason=restore_needs_acceptance)，grant 不自动可用，outbox 只允许 refs 重建/结果对账，不发新的付费/生产动作。恢复验真并确认原工厂已停机或外部资源所有权已转移后，人通过已有验收流程及 objective resume 恢复原授权（已过期/撤销不恢复）；移交包不继承授权。已知 task_id 只对账/poll/fetch，unknown 不重发；不允许原工厂和恢复副本同时消费同一外部资源。
 
+本地 SQLite 冷恢复返回 `restore_generation`。管理员完成恢复验真并确认资源归属后，执行 `factory objective accept-restore GENERATION --by NAME`。确认只绑定本次恢复代次。原授权仍须用 `factory objective resume ID --by NAME` 恢复并重校 Registry 标准。冷恢复保留完成的历史记录，对副本中未完成的离线 Run 写入取消终态。业务移交包沿用自己的买方验收流程。
+
 
 ### 5.9 服务池输出隔离与旧验收矛盾（R01，M17-04）
 

@@ -2,8 +2,8 @@ import { FactoryError } from "./legacy/errors";
 import { canonicalBytes, canonicalJson, digestBytes, RandomIds, SystemClock, utcIso, type Clock } from "./legacy/foundation";
 import type { Snapshot } from "./legacy/snapshot";
 import { ObjectiveContractAuthority } from "./objective-authority";
-import { ObjectiveBudgetLedger } from "./objective-budget";
-import type { AsyncStateDatabase } from "./state-database";
+import { ObjectiveBudgetLedger, objectiveWrite } from "./objective-budget";
+import { asyncTableColumns, type AsyncStateDatabase } from "./state-database";
 
 type Data = Record<string, unknown>;
 type Extensions = { agent_prefixes: string[]; line_prefixes: string[]; max_risk_tier: "T1" | "T2" | "T3"; policies: string[] };
@@ -120,6 +120,37 @@ export class ObjectiveGrantStore {
 
   async list() { return Promise.all((await this.db.query<ObjectiveRow>("SELECT * FROM objectives ORDER BY id").all()).map((row) => this.result(row))); }
 
+  private async restoreState(db: AsyncStateDatabase) {
+    if (db.dialect === "postgres" || db.dialect === "mysql" || !(await asyncTableColumns(db, "objective_restore_state")).size) return;
+    const row = await db.query<{ restore_generation: number; accepted_at: string | null; accepted_by: string | null }>(
+      "SELECT restore_generation,accepted_at,accepted_by FROM objective_restore_state WHERE singleton=1",
+    ).get();
+    return row ? { restore_generation: row.restore_generation, accepted_at: row.accepted_at, accepted_by: row.accepted_by } : undefined;
+  }
+
+  private async requireRestoreAcceptance(db: AsyncStateDatabase) {
+    const state = await this.restoreState(db);
+    if (state && !state.accepted_at) {
+      throw new FactoryError("OBJECTIVE_STATE_INVALID", "宿主必须先确认本次恢复", { restore_generation: state.restore_generation, reason: "restore_needs_acceptance" });
+    }
+  }
+
+  async acceptRestore(generation: number, by: string) {
+    const author = actor(by);
+    if (!Number.isSafeInteger(generation) || generation <= 0) return invalid("restore_generation");
+    return objectiveWrite(this.db, async (db) => {
+      const current = await this.restoreState(db);
+      if (!current || current.restore_generation !== generation) {
+        throw new FactoryError("OBJECTIVE_STATE_INVALID", "恢复代次与本工厂不匹配", { restore_generation: generation, operation: "accept-restore" });
+      }
+      if (current.accepted_at) return current;
+      const at = utcIso(this.clock.now());
+      await db.query("UPDATE objective_restore_state SET accepted_at=?,accepted_by=? WHERE singleton=1 AND restore_generation=? AND accepted_at IS NULL")
+        .run(at, author, generation);
+      return { restore_generation: generation, accepted_at: at, accepted_by: author };
+    });
+  }
+
   async authorize(assetId: string, input: unknown, snapshot: Snapshot, by: string) {
     const asset = await this.assets.getObjective(assetId);
     const { grant, policies } = normalizeGrant(input, snapshot);
@@ -131,6 +162,7 @@ export class ObjectiveGrantStore {
       await db.query('UPDATE epoch_pointers SET "commit"="commit" WHERE name=?').run("active");
       const active = await db.query<{ epoch: string }>('SELECT "commit" AS epoch FROM epoch_pointers WHERE name=?').get("active");
       if (active?.epoch !== snapshot.epoch) throw new FactoryError("ASSET_CONTEXT_STALE", "已激活的 Registry epoch 已变化", { id: assetId });
+      await this.requireRestoreAcceptance(db);
       await this.assets.getObjective(assetId, db);
       const prior = await db.query<ObjectiveRow>("SELECT * FROM objectives WHERE asset_id=?").get(assetId);
       if (prior) {
@@ -150,7 +182,10 @@ export class ObjectiveGrantStore {
     const author = actor(by);
     if (action !== "resume" && !reason.trim()) return invalid("reason");
     return this.db.transaction(async (db) => {
-      if (action === "resume") await db.query('UPDATE epoch_pointers SET "commit"="commit" WHERE name=?').run("active");
+      if (action === "resume") {
+        await db.query('UPDATE epoch_pointers SET "commit"="commit" WHERE name=?').run("active");
+        await this.requireRestoreAcceptance(db);
+      }
       await db.query("UPDATE objectives SET state=state WHERE id=?").run(id);
       const row = await this.row(id, db);
       const current = await this.result(row, db);

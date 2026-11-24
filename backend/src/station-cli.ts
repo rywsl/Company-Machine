@@ -263,6 +263,10 @@ export async function runStationCli(argv: string[]): Promise<number> {
     const [id, ...flags] = args;
     if (operation === "ls" && !args.length) console.log(canonicalJson(await runObjectiveCli(root, operation, "", {})));
     else if (operation === "show" && id && !id.startsWith("--") && !flags.length) console.log(canonicalJson(await runObjectiveCli(root, operation, id, {})));
+    else if (operation === "accept-restore" && id && /^[1-9][0-9]*$/.test(id)) {
+      const parsed = readOptions(flags, ["--by"]);
+      console.log(canonicalJson(await runObjectiveCli(root, operation, id, { by: required(parsed, "--by") })));
+    }
     else if ((operation === "authorize" || operation === "pause" || operation === "resume" || operation === "revoke") && id && !id.startsWith("--")) {
       const allowed = operation === "authorize" ? ["--by", "--grant"] : operation === "resume" ? ["--by"] : ["--by", "--reason"];
       const parsed = readOptions(flags, allowed);
