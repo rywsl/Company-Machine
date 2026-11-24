@@ -121,21 +121,39 @@ export class AsyncSchedulerRepository {
 
   async claim(claim: AsyncClaim): Promise<boolean> {
     return this.db.transaction(async (db) => {
-      const row = await db.query("SELECT job_id FROM async_schedule_queue WHERE job_id=? AND status='queued'").get(claim.jobId);
-      if (!row) return false;
-      const existed = await db.query("SELECT 1 FROM async_schedule_claims WHERE job_id=?").get(claim.jobId);
-      await db.query(insertIgnore(db.dialect, "async_schedule_claims", ["job_id", "station", "owner", "cpu", "memory_mb", "gpu", "pool", "claimed_at"]))
+      const queued = await db.query("UPDATE async_schedule_queue SET status='claimed' WHERE job_id=? AND status='queued'").run(claim.jobId);
+      if (!queued.changes) return false;
+      await db.query("INSERT INTO async_schedule_claims(job_id,station,owner,cpu,memory_mb,gpu,pool,claimed_at) VALUES (?,?,?,?,?,?,?,?)")
         .run(claim.jobId, claim.station, claim.owner, claim.cpu, claim.memoryMb, claim.gpu, claim.pool, this.now());
-      if (existed) return false;
-      await db.query("UPDATE async_schedule_queue SET status='claimed' WHERE job_id=? AND status='queued'").run(claim.jobId);
       await db.query("UPDATE async_dispatches SET status='claimed',attempt=attempt+1,updated_at=? WHERE job_id=?").run(this.now(), claim.jobId);
       return true;
     });
   }
 
+  async assertOwner(db: AsyncStateDatabase, jobId: string, owner: string, claimedAt?: string): Promise<boolean> {
+    if (db.dialect === "sqlite") await db.query("UPDATE async_schedule_claims SET claimed_at=claimed_at WHERE job_id=? AND owner=?").run(jobId, owner);
+    const suffix = db.dialect === "sqlite" ? "" : " FOR UPDATE";
+    const claim = await db.query<{ claimed_at: string }>(`SELECT claimed_at FROM async_schedule_claims WHERE job_id=? AND owner=?${suffix}`).get(jobId, owner);
+    if (claimedAt !== undefined) return claim?.claimed_at === claimedAt;
+    if (!claim) throw new FactoryError("JOB_STATE_INVALID", "工位任务执行权已结束", { jobId });
+    return true;
+  }
+
+  async heartbeat(jobId: string, owner: string): Promise<void> {
+    await this.db.query("UPDATE async_schedule_claims SET claimed_at=? WHERE job_id=? AND owner=?").run(this.now(), jobId, owner);
+  }
+
+  async expired(before: string): Promise<Array<{ jobId: string; owner: string; claimedAt: string }>> {
+    const rows = await this.db.query<{ job_id: string; owner: string; claimed_at: string }>(
+      "SELECT job_id,owner,claimed_at FROM async_schedule_claims WHERE claimed_at<? ORDER BY claimed_at,job_id",
+    ).all(before);
+    return rows.map(({ job_id, owner, claimed_at }) => ({ jobId: job_id, owner, claimedAt: claimed_at }));
+  }
+
   async release(jobId: string, owner: string, status: "queued" | "completed" | "failed" = "queued", error?: string): Promise<void> {
     await this.db.transaction(async (db) => {
-      await db.query("DELETE FROM async_schedule_claims WHERE job_id=? AND owner=?").run(jobId, owner);
+      const released = await db.query("DELETE FROM async_schedule_claims WHERE job_id=? AND owner=?").run(jobId, owner);
+      if (!released.changes) return;
       if (status === "queued") {
         await db.query("UPDATE async_schedule_queue SET status='queued' WHERE job_id=?").run(jobId);
         await db.query("UPDATE async_dispatches SET status='queued',updated_at=?,error=? WHERE job_id=?").run(this.now(), error ?? null, jobId);

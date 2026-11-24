@@ -116,9 +116,9 @@ export interface KmsProvider {
 
 Legacy station 的核心 Job 状态现在也提供 `AsyncJobRepository` Promise-only 边界。它复用现有 `jobs`、`job_events` 和 `legacy_sequences` 表，使用参数绑定、事务和相同的状态迁移规则，恢复 `JOB_STATE_INVALID` 等领域错误。新的异步生产协调器应通过该 repository 访问 Job 状态，不能把 `AsyncStateDatabase` 包装成同步 `StateDatabase`。`JobStore`、`RunStore`、`Warehouse`、`ReceiptStore`、`Scheduler` 和 `TriggerEngine` 的同步 API 仍属于显式的本地 Legacy 兼容层，远程生产控制面不得隐式加载它们。其余 Legacy repository 按同一方式迁移后，才能移除该兼容边界。
 
-`AsyncRunRepository` 为 Legacy Run 提供同一 Promise-only 边界。它覆盖 Run 创建、计划摘要校验、节点读取、事件分页、状态迁移和并发序号分配，并复用 `runs`、`run_nodes`、`run_node_jobs`、`events` 与 `legacy_sequences` 表。它不包装同步 `RunStore`，PostgreSQL、MySQL 的索引和重复迁移差异只在异步初始化边界处理。它还负责校验已编译 Planner 计划的 line、epoch 和 digest，写入 `run_plan_attachments` 并恢复附加节点。Planner 计划由外部 resolver 提供，异步边界不自行调用 Registry `compilePlan`。
+`AsyncRunRepository` 为 Legacy Run 提供同一 Promise-only 边界。它覆盖 Run 创建、计划摘要校验、节点读取、事件分页、状态迁移和并发序号分配，并复用 `runs`、`run_nodes`、`run_node_jobs`、`events` 与 `legacy_sequences` 表。它不包装同步 `RunStore`，PostgreSQL、MySQL 的索引和重复迁移差异只在异步初始化边界处理。它还负责校验已编译 Planner 计划的 line、epoch 和 digest，写入 `run_plan_attachments` 并恢复附加节点。Registry 工位执行时，`AsyncBusinessKernel` 使用冻结快照编译 Planner 产出的 Plan Bean，并在封存 Job 的事务中挂接附加计划。已有冻结计划也可通过 resolver 提供。
 
-`AsyncWarehouse` 为 Legacy Bean、CAS 和血缘提供 Promise-only 边界。它逐语句初始化 `beans`、`payload_files`、`seals`、`lineage` 和 `bean_labels`，兼容旧版 `payload_files.position`，并通过参数绑定执行 Bean 登记、内容寻址、列表过滤、批量封存、facts 冲突检查、血缘替换和双向遍历。`warehouse_sequences` 负责跨 provider 的封存序号，并从旧版整数 `seals.id` 的最大值继续。文件写入、物化和校验只通过活动 `BlobProvider` 或平台管理的本地 CAS 目录完成。它不包装同步 `Warehouse`，远程生产控制面应使用 `AsyncWarehouse`，直到 Sink、Runner 和其余 Legacy 协调器完成同一边界迁移。
+`AsyncWarehouse` 为 Legacy Bean、CAS 和血缘提供 Promise-only 边界。它逐语句初始化 `beans`、`payload_files`、`seals`、`lineage` 和 `bean_labels`，兼容旧版 `payload_files.position`，并通过参数绑定执行 Bean 登记、内容寻址、列表过滤、批量封存、facts 冲突检查、血缘替换和双向遍历。`warehouse_sequences` 负责跨 provider 的封存序号，并从旧版整数 `seals.id` 的最大值继续。文件写入、物化和校验只通过活动 `BlobProvider` 或平台管理的本地 CAS 目录完成。异步 Registry 的 Runner、Gate 和 Sink 路径使用 `AsyncWarehouse`。
 
 `AsyncApprovalRepository` 为 Legacy 审批请求、幂等 request ID、决定、超时和脱敏 payload 提供 Promise-only SQL 边界。审批状态和超时使用统一参数化 Repository，生产 async facade 会初始化该边界，不能把同步 `Approvals` 注入远程 provider。
 
@@ -137,6 +137,10 @@ Legacy station 的核心 Job 状态现在也提供 `AsyncJobRepository` Promise-
 AsyncDeliveryWebhookManager 只能调用 AsyncBusinessStore 的交付 Repository 方法，订阅、投递、重试和回执 SQL 由 Repository 固定模板统一执行。交付管理器不直接持有异步数据库连接。
 
 生产异步入口的 `/api/v1` 路径映射到同一 Promise-only 业务面。它提供业务系统和 DAG、项目导入与来源、基础单元、产物与文件授权、物料转换、Run 与 UnitRun、项目密钥申请和资源恢复、Foreman Talk 与 inbox、事件读取以及业务系统汇总查询的读写路由。Talk 写入先持久化 Foreman inbox，异步执行器或外部 Foreman worker 可以通过 claim/complete 接口接管轮次，关闭服务器不会丢失排队意图。生产路径不通过同步 `createApp` 或同步 SQL 适配器回退。
+
+BusinessRun 创建时保存业务 DAG 和派发授权。显式设置 `dispatch: false` 的运行须经 Run dispatch 接口授权。工位完成后，协调器按冻结的依赖关系派发下游，将产物、文件授权、转换和完成事件一并提交。重启恢复已授权的运行，使等待资源的节点在资源可用时继续。
+
+绑定 Registry 的 BusinessRun 可通过 `kernel_inputs` 按产线端口提交引用。单端口产线也可使用 `inputs`。异步内核冻结 epoch，运行 Registry 工位和 Gate，并将封存 Bean 登记为业务物料。审批通过 `/api/v1/legacy/approvals` 查询和决策。复核决策使用 `by` 提交 `runtime:<name>@<major>`，同名 Runtime 每项审批只能投一票。服务工位恢复时继续轮询已登记的任务 ID。若提交结果未确认，重试要求先核对外部任务或 Sink 回执。
 
 Promise-only 入口同时提供 `/api/web/bootstrap`、`/api/web/graph`、`/api/web/talk`、`/api/web/assets/page`、`/api/web/logs`、`/api/web/secrets` 和 Harness 配置投影，前端不需要切换到另一套数据面。外部 Foreman worker 通过 `foreman/inbox/<id>/claim`、`reply`、`complete` 和 `cancel` 管理持久轮次，通过 Run dispatch、UnitRun complete、Operator signal、Improvement、Runtime revision 和 Runtime control 路由回写业务状态。`/api/v1/events` 在 SSE 请求下保持游标增量流，重新连接后从最后序号继续。
 

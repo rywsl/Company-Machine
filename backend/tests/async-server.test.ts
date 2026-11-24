@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { cpSync, mkdtempSync, rmSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { createHmac } from "node:crypto";
-import { createAsyncApp } from "../src/async-server";
+import { createAsyncApp, startAsyncServer } from "../src/async-server";
 import { controlPlaneMode } from "../src/index";
 import { RunPlan } from "../src/legacy/runplan";
 
@@ -43,6 +43,51 @@ test("createAsyncApp dispatches a legacy Run through the Promise-only facade", a
     const dispatched = await app.fetch(new Request(`http://localhost/api/async/legacy/runs/${run.id}/dispatch`, { method: "POST" }));
     expect(dispatched.status).toBe(200);
     expect((await dispatched.json() as { run_id: string; submitted_job_ids: string[] }).submitted_job_ids).toHaveLength(1);
+  } finally { await app.shutdown(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test("async Registry approval accepts distinct Runtime votes through the HTTP route", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-review-"));
+  const app = createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" } });
+  try {
+    const registry = join(root, "registry");
+    cpSync(resolve("tests/fixtures/registry-m2"), registry, { recursive: true });
+    const constitution = join(registry, "constitution", "invariants.mrl");
+    await Bun.write(constitution, (await Bun.file(constitution).text()) + '\nlimit("approval_review_quorum", 2.0).\n');
+    const store = await app.store;
+    const system = await store.createBusinessSystem({ name: "Review fixture", metadata: { kernel: { registry_root: registry, line: "note-trigger@1" } } });
+    const created = await app.fetch(new Request(`http://localhost/api/async/business-systems/${system.id}/runs`, {
+      method: "POST", body: JSON.stringify({ dispatch: false }),
+    }));
+    expect(created.status).toBe(202);
+    const { metadata } = await created.json() as { metadata: { kernel: { epoch: string } } };
+    const { jobs, approvals } = await app.legacy;
+    const job = await jobs.create({ station: "Station:upper@1", epoch: metadata.kernel.epoch, inputs: {}, params: {} });
+    const request = { jobId: job.id, attempt: 1, phase: "propose" as const, kind: "proposal", summary: "Proposal", costUsd: 0, payload: {} };
+    const review = await approvals.open({ ...request, route: "review" });
+    const approve = (id: string, by?: string) => app.fetch(new Request(`http://localhost/api/async/legacy/approvals/${id}/approve`, {
+      method: "POST", body: JSON.stringify({ by }),
+    }));
+
+    const missing = await approve(review.id);
+    expect(missing.status).toBe(409);
+    expect(await missing.json()).toMatchObject({ code: "APPROVAL_BY_INVALID" });
+    const first = await approve(review.id, "runtime:codex@1");
+    expect(first.status).toBe(200);
+    expect(await first.json()).toMatchObject({ status: "pending" });
+    const duplicate = await approve(review.id, "runtime:codex@2");
+    expect(duplicate.status).toBe(409);
+    expect(await duplicate.json()).toMatchObject({ code: "APPROVAL_STATE_INVALID" });
+    const second = await approve(review.id, "runtime:claude-code@1");
+    expect(second.status).toBe(200);
+    const approved = await second.json() as { status: string; decidedBy: string };
+    expect(approved.status).toBe("approved");
+    expect(approved.decidedBy.split(",").sort()).toEqual(["runtime:claude-code@1", "runtime:codex@1"]);
+
+    const ordinary = await approvals.open({ ...request, route: "foreman" });
+    const decided = await approve(ordinary.id, "runtime:codex@1");
+    expect(decided.status).toBe(200);
+    expect(await decided.json()).toMatchObject({ status: "approved", decidedBy: "human:control-plane" });
   } finally { await app.shutdown(); rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -192,4 +237,30 @@ test("createAsyncApp keeps an explicitly selected production provider bundle off
     expect(bootstrap.status).toBe(200);
     expect((await bootstrap.json() as { dependencies: { storage: { mode: string } } }).dependencies.storage.mode).toBe("production");
   } finally { await app.shutdown(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test("async server recovers authorized queued work and leaves explicit dispatch pending", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-restart-"));
+  const env = { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root };
+  const seed = createAsyncApp({ root, env });
+  const store = await seed.store;
+  const system = await store.createBusinessSystem({ name: "Recovery" });
+  const project = await store.createProject({ businessSystemId: system.id, name: "Machine" });
+  await store.createBusinessUnit({ id: "machine", businessSystemId: system.id, projectId: project.id, name: "Machine", kind: "machine", status: "ready", metadata: {} });
+  const automatic = await store.createBusinessRunResult({ businessSystemId: system.id });
+  const manual = await store.createBusinessRunResult({ businessSystemId: system.id, dispatch: false });
+  await seed.shutdown();
+  const server = await startAsyncServer({ root, env, port: 0 });
+  try {
+    const recovered = await server.app.store;
+    for (let attempt = 0; attempt < 100 && (await recovered.getBusinessRun(automatic.run.id))?.status !== "completed"; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect((await recovered.getBusinessRun(automatic.run.id))?.status).toBe("completed");
+    expect((await recovered.getBusinessRun(manual.run.id))?.status).toBe("queued");
+    expect((await recovered.listUnitRuns(manual.run.id))[0]?.status).toBe("queued");
+  } finally {
+    await server.shutdown();
+    rmSync(root, { recursive: true, force: true });
+  }
 });

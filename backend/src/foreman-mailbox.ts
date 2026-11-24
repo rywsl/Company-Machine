@@ -244,7 +244,7 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
           return denied(id, "FOREMAN_OPERATION_INVALID", "项目密钥名称无效");
         }
         if (!response.ok) return denied(id, "FOREMAN_OPERATION_FAILED", "业务操作失败（HTTP " + response.status + "）");
-        operationCount++;
+        if (request.method !== "GET") operationCount++;
         return { id, ok: true, result: reported(op, await response.json()), error: null };
       },
     }, { responseMode: 0o644 });

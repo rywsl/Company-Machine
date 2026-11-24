@@ -32,4 +32,22 @@ describe("Promise-only legacy receipts", () => {
     await expect(receipts.claim({ station: "Station:publish@1.0", key: "key-2", jobId: "job-3", inputs: {}, verifyMethod: "harness" })).rejects.toMatchObject({ code: "RECEIPT_UNVERIFIED_EXISTS" });
     await database.close();
   });
+
+  test("reserves a long key across receipt states and allows repeated voids", async () => {
+    const database = AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" }));
+    const clock = new FakeClock();
+    const ids = new CounterIds();
+    try {
+      let receipts = await AsyncReceiptRepository.open(database, clock, ids);
+      const request = { station: "Station:publish@1.0", key: "x".repeat(1024), inputs: {}, verifyMethod: "harness" };
+      const first = await receipts.claim({ ...request, jobId: "one" });
+      await receipts.publish(first.receipt.id, { target: "target", locator: {} });
+      receipts = await AsyncReceiptRepository.open(database, clock, ids);
+      await expect(receipts.claim({ ...request, jobId: "two" })).rejects.toMatchObject({ code: "IDEMPOTENCY_CONFLICT" });
+      await receipts.void(first.receipt.id, { by: "test", reason: "verified absent" });
+      const second = await receipts.claim({ ...request, jobId: "two" });
+      await receipts.void(second.receipt.id, { by: "test", reason: "verified absent" });
+      expect((await receipts.claim({ ...request, jobId: "three" })).kind).toBe("new");
+    } finally { await database.close(); }
+  });
 });

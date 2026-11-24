@@ -3,6 +3,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createAsyncApp } from "../src/async-server";
+import { AsyncOperatorCoordinator } from "../src/async-coordinators";
+import { createMaterialFileStage } from "../src/material-files";
 
 function processFor(lines: string[]) {
   const body = new TextEncoder().encode(`${lines.join("\n")}\n`);
@@ -66,7 +68,13 @@ test("async Operator coordinator dispatches graph Machine units and propagates o
   const app = createAsyncApp({
     root,
     env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" },
-    machine: async (_runId, unitRunId, store) => { await store.completeUnitRun(unitRunId, "completed", ["artifact://machine-output"]); },
+    machine: async (runId, unitRunId, store, claimId) => {
+      const run = (await store.getUnitRun(runId, unitRunId))!;
+      const unit = (await store.getBusinessUnit(run.unitId))!;
+      await store.completeUnitRun(unitRunId, "completed", [], undefined, claimId, [{
+        projectId: unit.projectId!, ref: `artifact://${unit.id}-output`, kind: "fixture", recordType: "artifact", metadata: {},
+      }]);
+    },
   });
   try {
     const json = async (path: string, init: RequestInit = {}) => {
@@ -75,8 +83,10 @@ test("async Operator coordinator dispatches graph Machine units and propagates o
     };
     const system = await json("/api/async/business-systems", { method: "POST", body: JSON.stringify({ name: "Machine graph" }) });
     const project = await json("/api/async/projects", { method: "POST", body: JSON.stringify({ business_system_id: system.body.id, name: "Machine project" }) });
+    await (await app.store).createArtifact({ projectId: project.body.id, ref: "material://input", kind: "fixture", recordType: "material", metadata: {} });
     await json(`/api/async/business-systems/${system.body.id}/units`, { method: "POST", body: JSON.stringify({ id: "machine-1", kind: "machine", name: "Machine", project_id: project.body.id }) });
-    await json(`/api/async/business-systems/${system.body.id}/graph`, { method: "POST", body: JSON.stringify({ nodes: [{ id: "machine-1", type: "machine" }], edges: [] }) });
+    await json(`/api/async/business-systems/${system.body.id}/units`, { method: "POST", body: JSON.stringify({ id: "machine-2", kind: "machine", name: "Consumer", project_id: project.body.id }) });
+    await json(`/api/async/business-systems/${system.body.id}/graph`, { method: "POST", body: JSON.stringify({ nodes: [{ id: "machine-1", type: "machine" }, { id: "machine-2", type: "machine" }], edges: [{ source: "machine-1", target: "machine-2" }] }) });
     const run = await json(`/api/async/business-systems/${system.body.id}/runs`, { method: "POST", body: JSON.stringify({ inputs: ["material://input"] }) });
     expect(run.status).toBe(202);
     for (let attempt = 0; attempt < 20; attempt += 1) {
@@ -86,7 +96,10 @@ test("async Operator coordinator dispatches graph Machine units and propagates o
     }
     const completed = await json(`/api/async/runs/${run.body.id}`);
     expect(completed.body.status).toBe("completed");
-    expect(completed.body.units[0].outputs).toEqual(["artifact://machine-output"]);
+    const first = completed.body.units.find(({ unitId }: { unitId: string }) => unitId === "machine-1");
+    const second = completed.body.units.find(({ unitId }: { unitId: string }) => unitId === "machine-2");
+    expect(first.outputs).toEqual(["artifact://machine-1-output"]);
+    expect(second.inputs).toEqual(["material://input", "artifact://machine-1-output"]);
   } finally {
     await app.shutdown();
     rmSync(root, { recursive: true, force: true });
@@ -114,6 +127,127 @@ test("async Operator coordinator does not fall back to an unrelated Harness prof
     const completed = await json(`/api/async/runs/${run.body.id}`);
     expect(completed.body.units[0]).toMatchObject({ status: "waiting_resources", error: "operator-harness-not-configured" });
   } finally {
+    await app.shutdown();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("async Operator waits for every linked project secret and retains only successful records", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-operator-secrets-"));
+  const app = createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" } });
+  const store = await app.store;
+  const environments: Array<Record<string, string>> = [];
+  const coordinator = new AsyncOperatorCoordinator({ store, readSecret: (ref) => app.storage.secret.get(ref), spawn: (_argv, options) => {
+    environments.push({ ...options.env });
+    const output = { type: "mao.record", record_type: "material", kind: "report", ref: "material://operator-output", summary: "Operator report" };
+    const events = environments.length === 1 ? [
+      output,
+      { type: "mao.secret_request", name: "PROJECT_FIRST_TOKEN" },
+      { type: "mao.secret_request", name: "PROJECT_SECOND_TOKEN" },
+    ] : [
+      { type: "mao.operator_signal", severity: "info", requires_action: false, summary: "Informational signal" },
+      { ...output, summary: options.env?.PROJECT_FIRST_TOKEN },
+    ];
+    return processFor([...events, { type: "result", result: "done" }].map((event) => JSON.stringify(event)));
+  } });
+  try {
+    const system = await store.createBusinessSystem({ name: "Secret waits" });
+    const project = await store.createProject({ businessSystemId: system.id, name: "Credential owner" });
+    await store.createBusinessUnit({ id: "secret-operator", businessSystemId: system.id, projectId: project.id, kind: "operator", name: "Operator", status: "ready", metadata: {} });
+    await store.saveHarnessProfile({ runtime: "claude-code", role: "operator", model: "test-model" });
+    const run = await store.createBusinessRun({ businessSystemId: system.id });
+    await coordinator.dispatch(run.id);
+    const [waiting] = await store.listUnitRuns(run.id);
+    expect(waiting).toMatchObject({ status: "waiting_resources", error: "waiting-project-secrets" });
+    expect(await store.listArtifacts(project.id)).toEqual([]);
+    const unrelated = await store.createSecretRequest({ projectId: project.id, name: "UNRELATED_TOKEN", vaultRef: "vault://unrelated" });
+    await app.storage.secret.put(unrelated.vaultRef, "unrelated-test-secret");
+    await store.markSecretAvailable(unrelated.id);
+    expect(await store.resumeResourceRuns(unrelated.id)).toEqual([]);
+    const requests = await store.unitSecretRequests(waiting.id, project.id);
+    expect(requests).toHaveLength(2);
+    const setAvailable = async (request: (typeof requests)[number]) => {
+      await app.storage.secret.put(request.vaultRef, `temporary-${request.name}`);
+      await store.markSecretAvailable(request.id);
+      return store.resumeResourceRuns(request.id);
+    };
+    expect(await setAvailable(requests[0])).toEqual([]);
+    await coordinator.dispatch(run.id);
+    expect(environments).toHaveLength(1);
+    expect(await setAvailable(requests[1])).toEqual([run.id]);
+    await coordinator.dispatch(run.id);
+    expect(environments[1]).toEqual({ PROJECT_FIRST_TOKEN: "temporary-PROJECT_FIRST_TOKEN", PROJECT_SECOND_TOKEN: "temporary-PROJECT_SECOND_TOKEN" });
+    expect((await store.getBusinessRun(run.id))?.status).toBe("completed");
+    expect(await store.listArtifacts(project.id)).toMatchObject([{ summary: "[REDACTED]" }]);
+    expect(await store.listQueuedForemanMessageIds()).toEqual([]);
+  } finally {
+    await coordinator.close();
+    await app.shutdown();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("async Operator fails a finished turn with no deliverable record", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-empty-turn-"));
+  const app = createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" } });
+  const store = await app.store;
+  const coordinator = new AsyncOperatorCoordinator({ store, spawn: () => processFor([JSON.stringify({ type: "result", result: "done" })]) });
+  try {
+    const system = await store.createBusinessSystem({ name: "Empty result" });
+    const project = await store.createProject({ businessSystemId: system.id, name: "Project" });
+    await store.createBusinessUnit({ id: "empty-operator", businessSystemId: system.id, projectId: project.id, kind: "operator", name: "Operator", status: "ready", metadata: {} });
+    await store.saveHarnessProfile({ runtime: "claude-code", role: "operator", model: "test-model" });
+    const run = await store.createBusinessRun({ businessSystemId: system.id });
+    await coordinator.dispatch(run.id);
+    expect((await store.getBusinessRun(run.id))?.status).toBe("failed");
+    expect(await store.listUnitRuns(run.id)).toMatchObject([{ status: "failed", error: "official-harness-produced-no-record", outputs: [] }]);
+  } finally {
+    await coordinator.close();
+    await app.shutdown();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("async Operator hands staged bytes through the business-scoped grant", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-staged-result-"));
+  const app = createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" } });
+  const store = await app.store;
+  const report = Uint8Array.from([0, 3, 255, 8]);
+  let downstreamRead = false;
+  const coordinator = new AsyncOperatorCoordinator({ store, materialStage: () => createMaterialFileStage(app.storage.blob), spawn: async (argv, options) => {
+    const stage = options.materialFiles!;
+    let files;
+    if (argv.at(-1)?.includes("Producer")) {
+      await Bun.write(join(stage.outputDirectory, "report.bin"), report);
+      files = [{ staged: "report.bin", path: "report.bin" }];
+    } else {
+      expect(stage.inputs).toHaveLength(1);
+      expect(argv.at(-1)).toContain("/mao/inputs/1");
+      expect(new Uint8Array(await Bun.file(stage.inputs[0].source).arrayBuffer())).toEqual(report);
+      downstreamRead = true;
+    }
+    return processFor([
+      JSON.stringify({ type: "mao.record", record_type: "material", kind: "report", ref: files ? "material://report" : "material://review", summary: "Deliverable", files }),
+      JSON.stringify({ type: "result", result: "done" }),
+    ]);
+  } });
+  try {
+    const nodes = [{ id: "producer" }, { id: "consumer" }];
+    const system = await store.createBusinessSystem({ name: "File handoff", metadata: { graph: { nodes, edges: [{ source: "producer", target: "consumer" }] } } });
+    const producer = await store.createProject({ businessSystemId: system.id, name: "Producer project" });
+    const consumer = await store.createProject({ businessSystemId: system.id, name: "Consumer project" });
+    await store.createBusinessUnit({ id: "producer", businessSystemId: system.id, projectId: producer.id, kind: "operator", name: "Producer", status: "ready", metadata: {} });
+    await store.createBusinessUnit({ id: "consumer", businessSystemId: system.id, projectId: consumer.id, kind: "operator", name: "Consumer", status: "ready", metadata: {} });
+    await store.saveHarnessProfile({ runtime: "claude-code", role: "operator", model: "test-model", image: `registry.example/operator@sha256:${"a".repeat(64)}` });
+    const run = await store.createBusinessRun({ businessSystemId: system.id });
+    await coordinator.dispatch(run.id);
+    expect((await store.getBusinessRun(run.id))?.status).toBe("completed");
+    expect(downstreamRead).toBe(true);
+    const [record] = await store.listArtifacts(producer.id);
+    expect(await store.artifactFileGrants([record.id], system.id)).toMatchObject([{ position: 0, size: report.length }]);
+    expect(await store.artifactFileGrants([record.id], "another-business")).toEqual([]);
+  } finally {
+    await coordinator.close();
     await app.shutdown();
     rmSync(root, { recursive: true, force: true });
   }

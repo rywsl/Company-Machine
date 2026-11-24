@@ -120,3 +120,38 @@ test("AsyncBusinessStore commits Operator records only with a completed UnitRun"
     expect((await store.listArtifacts(project.id)).map(({ ref }) => ref)).toEqual([record.ref]);
   } finally { await store.close(); }
 });
+
+test("AsyncBusinessStore freezes graph edges and fences stale completions with file grants", async () => {
+  const provider = new BunSqliteStateProvider({ dsn: "sqlite://:memory:" });
+  const store = await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(provider));
+  try {
+    const nodes = [{ id: "source" }, { id: "sink" }];
+    const edges = [{ source: "source", target: "sink" }];
+    const system = await store.createBusinessSystem({ name: "Frozen graph", metadata: { graph: { nodes, edges } } });
+    const project = await store.createProject({ businessSystemId: system.id, name: "Files" });
+    for (const { id } of nodes) await store.createBusinessUnit({ id, businessSystemId: system.id, projectId: project.id, kind: "machine", name: id, status: "ready", metadata: {} });
+    const run = await store.createBusinessRun({ businessSystemId: system.id, dispatch: false });
+    await store.updateBusinessSystemMetadata(system.id, { graph: { nodes, edges: [] } });
+    expect(await store.getBusinessRunPlan(run.id)).toEqual({ edges, dispatchAllowed: false });
+    expect(await store.listRecoverableBusinessRunIds()).toEqual([]);
+    expect(await store.claimUnitRun(run.id, "source", "first-attempt")).toBeUndefined();
+    await store.authorizeBusinessRun(run.id);
+    const first = (await store.claimUnitRun(run.id, "source", "first-attempt"))!;
+    await store.db.query("UPDATE unit_runs SET updated_at=? WHERE id=?").run("2026-01-01T00:00:00.000Z", first.id);
+    expect(await store.recoverStaleUnitRuns("2026-01-02T00:00:00.000Z")).toEqual([first.id]);
+    const renewed = (await store.claimUnitRun(run.id, "source", "new-attempt"))!;
+    expect(renewed.id).toBe(first.id);
+    const digest = "sha256:" + "1".repeat(64);
+    const draft = { projectId: project.id, recordType: "material" as const, kind: "report", ref: "material://report", metadata: {},
+      files: [{ digest, ref: `cas://${digest}`, path: "report.bin" }], fileGrants: [{ position: 0, digest, size: 1 }] };
+    expect(await store.completeUnitRun(first.id, "completed", [], undefined, "first-attempt", [draft])).toBeUndefined();
+    expect(await store.listArtifacts(project.id)).toEqual([]);
+    const completed = await store.completeUnitRun(renewed.id, "completed", [], undefined, "new-attempt", [draft]);
+    const [record] = await store.listArtifacts(project.id);
+    expect(completed?.outputs).toEqual([`material://${record.id}`]);
+    expect(await store.projectArtifactFile(project.id, record.id, digest)).toEqual({ size: 1, path: "report.bin" });
+    expect((await store.eventsAfter()).find(({ type }) => type === "material.created")?.data).toMatchObject({
+      businessSystemId: system.id, runId: run.id, material_refs: completed?.outputs, file_refs: [`cas://${digest}`],
+    });
+  } finally { await store.close(); }
+});

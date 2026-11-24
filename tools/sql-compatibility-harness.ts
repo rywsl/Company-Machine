@@ -1,8 +1,9 @@
 import { createHash, createHmac, randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { cpSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { AsyncBusinessStore } from "../backend/src/async-db";
+import { AsyncBusinessKernel } from "../backend/src/async-kernel";
 import { AsyncDeliveryWebhookManager } from "../backend/src/delivery-webhooks";
 import { AsyncIngressService } from "../backend/src/ingress";
 import { exportAsyncBusinessSystem, importAsyncBusinessSystem } from "../backend/src/async-portability";
@@ -483,6 +484,55 @@ async function runAsyncLegacyBusinessPath(provider: AsyncStateProvider, root: st
   return 31;
 }
 
+async function runAsyncKernelPath(store: AsyncBusinessStore, root: string): Promise<number> {
+  const blob = new LocalBlobProvider(join(root, "kernel-cas"));
+  const fixtureTool = (name: string) => [Bun.argv[0]!, join(import.meta.dir, "..", "tests", "fakes", "tools", `${name}.ts`)];
+  const kernel = await AsyncBusinessKernel.open({ store, root, blob, provider: new LocalProvider({
+    "upper-text": fixtureTool("upper_text"), "count-text": fixtureTool("count_text"),
+  }) });
+  try {
+    const system = await store.createBusinessSystem({ name: "Registry engine compatibility" });
+    const project = await store.createProject({ name: "Fixture project", businessSystemId: system.id });
+    const registry = join(root, "kernel-registry");
+    cpSync(join(import.meta.dir, "..", "tests", "fixtures", "registry-m2"), registry, { recursive: true });
+    const line = join(registry, "lines", "note-trigger.yaml");
+    // The local CAS is temporary even when the database retains older smoke runs.
+    const document = (await Bun.file(line).text()).replace(
+      "  trigger:", "    outputs: {result: {from: upper.note, type: note.text@1}}\n  trigger:",
+    );
+    await Bun.write(line, `${document}\n# Compatibility run ${project.id}\n`);
+    const inputText = `engine compatibility ${project.id}\n`;
+    const bytes = new TextEncoder().encode(inputText);
+    const digest = await blob.put(bytes);
+    const input = await store.createArtifact({ projectId: project.id, recordType: "material", kind: "note.text@1.0",
+      ref: `material://compatibility/${project.id}`, status: "sealed", files: [{ ref: `cas://${digest}`, digest, path: "note.txt" }], metadata: {} });
+    await store.registerArtifactFiles(input.id, [{ position: 0, digest, size: bytes.length }]);
+    const configured = await store.updateBusinessSystemMetadata(system.id, { kernel: {
+      registry_root: registry,
+      line: "note-trigger@1", inputs: { note: input.ref },
+    } });
+    if (!configured) throw new Error("async kernel missing business system");
+    const binding = await kernel.pin(configured);
+    const machine = await store.createBusinessUnit({ id: store.uuid(), businessSystemId: system.id, projectId: project.id,
+      name: "Registry Machine", kind: "machine", status: "ready", metadata: {} });
+    const run = await store.createBusinessRun({ businessSystemId: system.id, metadata: { kernel: binding }, inputs: [input.ref] });
+    const claim = await store.claimUnitRun(run.id, machine.id, store.uuid());
+    if (!claim) throw new Error("async kernel failed to claim Machine");
+    const result = await kernel.execute(run.id, claim.id, undefined, claim.sessionId);
+    if ((await kernel.runs.get(result.legacyRunId)).state !== "SUCCEEDED") throw new Error("async kernel execution did not succeed");
+    const settled = await store.completeUnitRun(claim.id, "completed", result.outputs, undefined, claim.sessionId, result.artifacts);
+    if (!settled || (await store.getBusinessRun(run.id))?.status !== "completed") throw new Error("async kernel did not settle business run");
+    const [output] = (await store.listArtifacts(project.id)).filter(({ ref }) => result.outputs.includes(ref));
+    const [grant] = output ? await store.artifactFileGrants([output.id], system.id) : [];
+    if (!grant || new TextDecoder().decode(await blob.get(grant.digest)) !== inputText.toUpperCase()) {
+      throw new Error("async kernel did not publish the expected file grant");
+    }
+    return 1;
+  } finally {
+    await kernel.close();
+  }
+}
+
 export async function runCompatibility(kind: DatabaseKind, env: NodeJS.ProcessEnv = process.env): Promise<HarnessReport> {
   const root = mkdtempSync(join(tmpdir(), "mao-sql-compat-"));
   const migrationSources = await Promise.all([
@@ -495,6 +545,10 @@ export async function runCompatibility(kind: DatabaseKind, env: NodeJS.ProcessEn
     Bun.file(join(import.meta.dir, "..", "backend", "src", "legacy", "async-scheduler.ts")).text(),
     Bun.file(join(import.meta.dir, "..", "backend", "src", "legacy", "async-cache.ts")).text(),
     Bun.file(join(import.meta.dir, "..", "backend", "src", "legacy", "async-line-runner.ts")).text(),
+    Bun.file(join(import.meta.dir, "..", "backend", "src", "legacy", "async-registry-snapshots.ts")).text(),
+    Bun.file(join(import.meta.dir, "..", "backend", "src", "legacy", "async-registry-triggers.ts")).text(),
+    Bun.file(join(import.meta.dir, "..", "backend", "src", "legacy", "async-instances.ts")).text(),
+    Bun.file(join(import.meta.dir, "..", "backend", "src", "async-kernel.ts")).text(),
   ]);
   const migrationDigest = hash(migrationSources.join("\n"));
   const report: HarnessReport = {
@@ -530,6 +584,7 @@ export async function runCompatibility(kind: DatabaseKind, env: NodeJS.ProcessEn
     report.business_paths.passed = await runBusinessPath(store, root);
     report.business_paths.passed += await runLegacyBusinessPath(kind, root, withPodmanLegacyPrefix(kind, env));
     report.business_paths.passed += await runAsyncLegacyBusinessPath(provider, root);
+    report.business_paths.passed += await runAsyncKernelPath(store, root);
     report.tests.passed += report.business_paths.passed;
   } catch (error) {
     report.tests.failed += 1; report.business_paths.failed += 1;

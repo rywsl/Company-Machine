@@ -134,6 +134,27 @@ export class AsyncJobRepository {
 
   async get(id: string): Promise<Job> { return this.getWith(this.db, id); }
 
+  async appendEvent(jobId: string, kind: string, data: unknown): Promise<void> {
+    await this.db.transaction((db) => this.event(db, jobId, kind, data, utcIso(this.clock.now())));
+  }
+
+  async countTransitions(jobId: string, state: JobState): Promise<number> {
+    const rows = await this.db.query<{ data: string }>("SELECT data FROM job_events WHERE job_id=? AND kind='job.state'").all(jobId);
+    return rows.filter((row) => JSON.parse(row.data).to === state).length;
+  }
+
+  async serviceSubmission(jobId: string, attempt: number): Promise<{ started: boolean; taskId?: string }> {
+    const rows = await this.db.query<{ kind: string; data: string }>("SELECT kind,data FROM job_events WHERE job_id=? AND kind IN ('service.submit.started','service.submit') ORDER BY seq DESC").all(jobId);
+    let started = false;
+    for (const row of rows) {
+      const event = JSON.parse(row.data);
+      if (event.attempt !== attempt) continue;
+      if (row.kind === "service.submit" && typeof event.task_id === "string" && event.task_id) return { started: true, taskId: event.task_id };
+      started = true;
+    }
+    return { started };
+  }
+
   async create(input: Pick<Job, "station" | "epoch" | "inputs" | "params" | "runValue" | "idempotencyKey" | "proposalOnly" | "timeoutMs"> & { phase?: JobPhase }): Promise<Job> {
     return this.db.transaction(async (db) => {
       const at = utcIso(this.clock.now());
@@ -157,17 +178,19 @@ export class AsyncJobRepository {
         (before.state === "RUNNING" || before.state === "AWAITING_APPROVAL" || before.state === "AWAITING_FOREMAN");
       if (!phaseSwitch && !proposalComplete) ensureEdge(before, state);
       const retry = state === "PENDING";
+      const { external, ...fields } = patch;
       const job: Job = {
-        ...before, ...patch, state,
+        ...before, ...fields, state,
         attempt: before.attempt + Number(retry),
         error: retry || state === "SEALED" ? undefined : patch.error ?? before.error,
         updatedAt: utcIso(this.clock.now()),
       };
-      await db.query("UPDATE jobs SET state=?,attempt=?,phase=?,outputs=?,cost_usd=?,error=?,feedback=?,updated_at=? WHERE id=?")
-        .run(state, job.attempt, job.phase, canonicalJson(job.outputs), job.costUsd, job.error ? canonicalJson(job.error) : null, job.feedback ?? null, job.updatedAt, id);
+      const changed = await db.query("UPDATE jobs SET state=?,attempt=?,phase=?,outputs=?,cost_usd=?,error=?,feedback=?,updated_at=? WHERE id=? AND state=? AND attempt=? AND phase=?")
+        .run(state, job.attempt, job.phase, canonicalJson(job.outputs), job.costUsd, job.error ? canonicalJson(job.error) : null, job.feedback ?? null, job.updatedAt, id, before.state, before.attempt, before.phase);
+      if (!changed.changes) throw new FactoryError("JOB_STATE_INVALID", "任务已由其他执行者推进", { jobId: id, state });
       await this.event(db, id, "job.state", { from: before.state, to: state, attempt: job.attempt }, job.updatedAt);
       if (job.phase !== before.phase) await this.event(db, id, "job.phase", { from: before.phase, to: job.phase, attempt: job.attempt }, job.updatedAt);
-      if (state === "SEALED") await this.event(db, id, "job.sealed", { outputs: job.outputs, ...(patch.external ? { external: patch.external, station: job.station, params: job.params } : {}) }, job.updatedAt);
+      if (state === "SEALED") await this.event(db, id, "job.sealed", { outputs: job.outputs, ...(external ? { external, station: job.station, params: job.params } : {}) }, job.updatedAt);
         return job;
       });
     } catch (error) {

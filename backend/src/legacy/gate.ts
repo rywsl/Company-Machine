@@ -167,12 +167,37 @@ export class Gate {
   private readonly predicates = new Map<string, ReturnType<typeof compile>>();
   private readonly contracts = new Map<string, TypeContract>();
   constructor(
-    readonly snapshot: Snapshot, readonly warehouse: Warehouse, readonly workdir: string,
+    readonly snapshot: Snapshot, readonly warehouse: Pick<Warehouse, "add" | "materialize"> & { get(id: string): Bean | Promise<Bean> }, readonly workdir: string,
     readonly provider?: ContainerProvider,
     private readonly timeoutMs = 60_000,
+    private readonly signal?: AbortSignal,
   ) {}
 
   checkInputs(stationRef: string, inputs: Record<string, string | string[]>, params: JsonObject = {}): Materials {
+    return this.checkInputsWithLookup(stationRef, inputs, params, (id) => {
+      const bean = this.warehouse.get(id);
+      if (bean instanceof Promise) throw new TypeError("use checkInputsAsync with an async Warehouse");
+      return bean;
+    });
+  }
+
+  async checkInputsAsync(stationRef: string, inputs: Record<string, string | string[]>, params: JsonObject = {}): Promise<Materials> {
+    const refs = new Set(Object.values(inputs).flat());
+    const beans = new Map<string, Bean>();
+    for (const id of refs) {
+      try { beans.set(id, await this.warehouse.get(id)); }
+      catch (error) {
+        if (!(error instanceof FactoryError) || error.code !== "BEAN_NOT_FOUND") throw error;
+      }
+    }
+    return this.checkInputsWithLookup(stationRef, inputs, params, (id) => {
+      const bean = beans.get(id);
+      if (!bean) throw new FactoryError("BEAN_NOT_FOUND", "找不到来料", { id });
+      return bean;
+    });
+  }
+
+  checkInputsWithLookup(stationRef: string, inputs: Record<string, string | string[]>, params: JsonObject, lookup: (id: string) => Bean): Materials {
     const station = this.snapshot.key("Station", stationRef);
     const spec = this.snapshot.spec(station);
     const declared: Record<string, Port> = spec.inputs ?? {};
@@ -195,7 +220,7 @@ export class Gate {
       const ids = Array.isArray(input) ? input : [input];
       const beans = ids.flatMap((id, index) => {
         let bean: Bean;
-        try { bean = this.warehouse.get(id); }
+        try { bean = lookup(id); }
         catch (error) {
           if (!(error instanceof FactoryError) || error.code !== "BEAN_NOT_FOUND") throw error;
           problem(port, index, "not_found", "Bean 不存在", id);
@@ -466,6 +491,7 @@ export class Gate {
     provider: ContainerProvider, workspace: string, ordinal: number, validator: Validator, declared: Record<string, MrlType>,
   ):
   Promise<{ ok: true; facts: JsonObject } | { ok: false; detail: string }> {
+    this.signal?.throwIfAborted();
     const name = "mao-gate-" + randomUuid();
     const stdout = join(workspace, String(ordinal) + ".out");
     const sandbox = await provider.open({
@@ -473,11 +499,16 @@ export class Gate {
       mounts: [{ source: join(workspace, "bean"), target: "/bean", readonly: true }],
     });
     let result: Awaited<ReturnType<typeof sandbox.exec>>;
+    const abort = () => { void sandbox.close().catch(() => {}); };
+    this.signal?.addEventListener("abort", abort, { once: true });
     try {
+      this.signal?.throwIfAborted();
       result = await sandbox.exec(validator.run, { timeoutMs: Math.min(60_000, this.timeoutMs), stdout, stderr: join(workspace, String(ordinal) + ".err") });
     } finally {
+      this.signal?.removeEventListener("abort", abort);
       await sandbox.close();
     }
+    this.signal?.throwIfAborted();
     if (result.timedOut || result.exitCode === null) return { ok: false, detail: INFRA + "超时" };
     if (result.exitCode !== 0 && result.exitCode !== 1) return { ok: false, detail: INFRA + "退出码 " + result.exitCode };
 

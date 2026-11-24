@@ -8,6 +8,7 @@ import type { Sandbox } from "../../runtime/podman";
 import { FactoryError } from "./errors";
 import { appendJobEvent } from "./jobs";
 import type { Context } from "./context";
+import type { Clock } from "./foundation";
 import type { Snapshot } from "./snapshot";
 import { recipeEnv } from "./values";
 
@@ -122,12 +123,21 @@ function renderCall(value: unknown, environment: EvalEnvironment): unknown {
   return value;
 }
 
+type ServiceEvents = { clock: Clock; event(jobId: string, type: string, data: Record<string, unknown>): void | Promise<void> };
+
 export class ServiceGateway {
-  constructor(private readonly context: Context, private readonly snapshot: Snapshot) {}
+  private readonly events: ServiceEvents;
+  constructor(context: Context | ServiceEvents, private readonly snapshot: Snapshot) {
+    this.events = "event" in context ? context : {
+      clock: context.clock,
+      event: (jobId, type, data) => appendJobEvent(context.db, context.ids, jobId, type, data, context.clock.now().toISOString()),
+    };
+  }
 
   async runRecipe(options: {
     stationKey: string; jobId: string; attempt: number; sandbox: Sandbox; inputs: Record<string, unknown>;
-    params: Record<string, unknown>; timeoutS: number; attemptRoot: string; outDir: string; ctlDir: string;
+    params: Record<string, unknown>; timeoutS: number; attemptRoot: string; outDir: string; ctlDir: string; signal?: AbortSignal;
+    resumeTaskId?: string;
   }): Promise<{ taskId: string; fetches: string[] }> {
     const state = { phase: "submit", task_id: "", polls: 0, last_status: null, fetches: [] as string[] };
     const serviceFile = join(options.ctlDir, "service.json");
@@ -140,7 +150,7 @@ export class ServiceGateway {
       (state as typeof state & { error?: typeof failure }).error = failure;
       await writeState().catch(() => {});
       try {
-        appendJobEvent(this.context.db, this.context.ids, options.jobId, "service.failed", { job: options.jobId, ...failure, task_id: state.task_id || undefined, polls: state.polls }, this.context.clock.now().toISOString());
+        await this.events.event(options.jobId, "service.failed", { job: options.jobId, ...failure, ...(state.task_id ? { task_id: state.task_id } : {}), polls: state.polls });
       } catch { /* Preserve the original service failure when event persistence fails. */ }
     };
     try {
@@ -160,6 +170,7 @@ export class ServiceGateway {
       const stdout = join(options.attemptRoot, "logs", "service.stdout");
       const stderr = join(options.attemptRoot, "logs", "service.stderr");
       const execute = async (args: string[]) => {
+        options.signal?.throwIfAborted();
         const result = await options.sandbox.exec(["/opt/factory/bin/factoryctl", "service", ...args], { timeoutMs: Math.max(1000, options.timeoutS * 1000), stdout, stderr });
         if (result.timedOut || result.exitCode !== 0) throw new FactoryError("SERVICE_FAILED", "factoryctl service 执行失败", { exit_code: result.exitCode, timed_out: result.timedOut });
         const text = existsSync(stdout) ? await Bun.file(stdout).text() : "";
@@ -174,24 +185,30 @@ export class ServiceGateway {
           throw new FactoryError("SERVICE_UNHEALTHY", "服务 OpenAPI 健康检查失败", { path: healthPath, reason: error instanceof FactoryError ? error.detail : error instanceof Error ? error.message : String(error) });
         }
       }
-      await writeState();
-      const submitted = await execute(["submit", "--method", longTask.submit.method, "--path", longTask.submit.path, "--body", "/factory/ctl/service-body.json"]);
-      const taskId = pointer(submitted, longTask.taskId);
-      if (typeof taskId !== "string" || !taskId) throw new FactoryError("SERVICE_FAILED", "响应中的 task_id 不是字符串");
+      let taskId = options.resumeTaskId;
+      if (!taskId) {
+        await writeState();
+        await this.events.event(options.jobId, "service.submit.started", { job: options.jobId, attempt: options.attempt });
+        const submitted = await execute(["submit", "--method", longTask.submit.method, "--path", longTask.submit.path, "--body", "/factory/ctl/service-body.json"]);
+        const parsedTaskId = pointer(submitted, longTask.taskId);
+        if (typeof parsedTaskId !== "string" || !parsedTaskId) throw new FactoryError("SERVICE_FAILED", "响应中的 task_id 不是字符串");
+        taskId = parsedTaskId;
+        await this.events.event(options.jobId, "service.submit", { job: options.jobId, attempt: options.attempt, task_id: taskId, method: longTask.submit.method, path: longTask.submit.path });
+      }
       state.task_id = taskId;
-      appendJobEvent(this.context.db, this.context.ids, options.jobId, "service.submit", { job: options.jobId, task_id: taskId, method: longTask.submit.method, path: longTask.submit.path }, this.context.clock.now().toISOString());
-      const started = this.context.clock.monotonic();
+      await writeState();
+      const started = this.events.clock.monotonic();
       let response: any = undefined;
       while (true) {
-        if (this.context.clock.monotonic() - started > options.timeoutS) throw new FactoryError("SERVICE_TIMEOUT", "服务任务超时", { job: options.jobId, polls: state.polls, timeout_s: options.timeoutS });
-        await this.context.clock.sleep(longTask.pollEvery);
+        if (this.events.clock.monotonic() - started > options.timeoutS) throw new FactoryError("SERVICE_TIMEOUT", "服务任务超时", { job: options.jobId, polls: state.polls, timeout_s: options.timeoutS });
+        await this.events.clock.sleep(longTask.pollEvery);
         state.phase = "poll";
         const pollPath = longTask.poll.path.replaceAll("{task_id}", encodeURIComponent(taskId));
         response = await execute(["poll", "--method", longTask.poll.method, "--path", pollPath]);
         state.polls += 1;
         state.last_status = response?.status ?? null;
         await writeState();
-        appendJobEvent(this.context.db, this.context.ids, options.jobId, "service.poll", { job: options.jobId, polls: state.polls }, this.context.clock.now().toISOString());
+        await this.events.event(options.jobId, "service.poll", { job: options.jobId, polls: state.polls });
         let done = false;
         try { done = compileExpr(longTask.done, { environment: { response: DYN }, expect: BOOL }).evaluate({ response } as EvalEnvironment) === true; }
         catch (error) { throw new FactoryError("SERVICE_FAILED", error instanceof Error ? error.message : "done 表达式失败"); }
@@ -217,7 +234,7 @@ export class ServiceGateway {
         }
         state.phase = "done";
         await writeState();
-        appendJobEvent(this.context.db, this.context.ids, options.jobId, "service.fetch", { job: options.jobId, count: state.fetches.length }, this.context.clock.now().toISOString());
+        await this.events.event(options.jobId, "service.fetch", { job: options.jobId, count: state.fetches.length });
         if (!fetches.length && Object.keys(outputs).length) throw new FactoryError("SERVICE_FAILED", "服务没有取回产物");
         return { taskId, fetches: state.fetches };
       }

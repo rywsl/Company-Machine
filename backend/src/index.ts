@@ -34,9 +34,8 @@ import { startServer } from "./server";
 import { startAsyncServer } from "./async-server";
 
 if (import.meta.main) {
-  // The default production entry keeps the complete Foreman/Operator control
-  // loop. MAO_ASYNC_SQL is an explicit Promise-only deployment mode for
-  // installations that provide an external Foreman/Operator worker.
+  // MAO_ASYNC_SQL selects the Promise-only control plane and its built-in
+  // Foreman, Operator and Registry workers.
   const app = controlPlaneMode() === "async" ? await startAsyncServer() : startServer();
   console.log(`backend listening on ${app.server.url}`);
 }
