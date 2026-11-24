@@ -237,7 +237,7 @@ ALTER TABLE runs ADD COLUMN sink_mode TEXT NOT NULL DEFAULT 'execute';
 | | `test_drift_ignores_working_tree` | 只写在 Registry 工作区（未提交）的 Baseline 不产生漂移发现 |
 
 ```
-uv run python tools/harness.py pytest tests/acceptance/m5/test_m5_01_corrections.py
+bun run verify:bun
 ```
 
 断言：`out.failed == 0 && out.errors == 0 && out.skipped == 0 && out.passed >= 9`。

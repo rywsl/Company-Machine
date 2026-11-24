@@ -149,7 +149,7 @@ $FACTORY_ROOT/
 
 | # | 미비점 | 보게 될 영향 |
 |---|---|---|
-| 1 | 싱크 영수증은 확보되지만 프로덕션 경로에서 게시되거나 검증되지 않습니다. `ReceiptStore.publish`, `ReceiptStore.settle`, `connectors.verify`는 `src/mao` 안에 호출하는 곳이 없습니다. | 싱크 job이 영수증 검증 없이 봉인됩니다. 같은 멱등성 키로 같은 싱크를 다시 실행하면 중복으로 인식되지 않고 `IDEMPOTENCY_CONFLICT`로 실패합니다. |
-| 2 | 프로덕션 코드 어디에서도 `LineRunner`에 `JobCache`를 넘기지 않습니다. | 동일한 transform job이라도 `cache_hit`는 항상 `false`이고 `factory cache ls`는 비어 있습니다. |
-| 3 | `factory trigger process`, 콘솔, ChangeSet 재빌드, 섀도 실행은 `ServiceGateway` 없이 `Runner`를 만듭니다. | 이 경로에서는 서비스(형태 B) 스테이션이 `FORM_UNSUPPORTED`로 실패합니다. |
-| 4 | `factory receipt {ls,show,verify,void}`와 `factory source run`(`spec/system/connectors.md`)이 구현되어 있지 않습니다. | CLI에서 영수증을 다시 검증하거나 무효화할 수 없습니다. |
+| 1 | Resolved in the current Bun baseline. Sink receipt publication, verification, idempotency and re-audit are wired through Runner. | Sink completion records a verified receipt and repeated keys are handled as duplicates. |
+| 2 | Resolved in the current Bun baseline. Station and line execution paths use JobCache. | Cache hits are persisted and exposed by cache commands and run output. |
+| 3 | Resolved in the current Bun baseline. Production Runner construction installs ServiceGateway. | Service stations execute submit, poll and fetch through the gateway. |
+| 4 | Resolved in the current Bun baseline. Connector CLI provides receipt listing, inspection, verification, voiding and Source execution. | Operators can re-verify or void receipts and run Source stations from the CLI. |

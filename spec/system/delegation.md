@@ -421,7 +421,7 @@ CREATE TABLE changeset_signoffs (
 | | `test_new_line_routes_to_candidate` | 金丝雀阶段的 ChangeSet 新增一条产线：`factory line run` 这条产线时，run 的 epoch 是候选 commit |
 | `tests/acceptance/m11/test_m11_09_onboarding.py` | `test_bypass_onboarding_walkthrough` | `bypass` 下的完整演练：厂长会话经 MCP 提议机器、策略、Sink 工位与产线（T3），不等复核经影子进入金丝雀；厂长会话申请秘密，人填值通过核验；产线两次运行都请求验证码协助，人回答后发布，回执核验带秘密经代理访问上游，run 落在候选 epoch；样本够了之后推广为 active |
 
-验收命令：`uv run python tools/harness.py pytest <文件>`，断言 `out.failed == 0 && out.errors == 0 && out.skipped == 0`，`passed` 不少于上表的行数。
+验收命令：`bun run verify:bun
 
 ---
 

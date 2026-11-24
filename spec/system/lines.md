@@ -510,7 +510,7 @@ raise FactoryError("RUN_STUCK", run=run_id)
 任务验收命令（每个文件）：
 
 ```
-uv run python tools/harness.py pytest tests/acceptance/m2/test_m2_01_runplan.py
+bun run verify:bun
 # 断言：out.failed == 0 && out.errors == 0 && out.skipped == 0 && out.passed >= 7
 ```
 

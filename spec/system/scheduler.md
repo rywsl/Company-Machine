@@ -421,7 +421,7 @@ Bun 对应验收位于 `backend/tests/legacy-scheduler.test.ts`，逐项映射�
 验收命令：
 
 ```
-uv run python tools/harness.py pytest tests/acceptance/m2/test_m2_12_scheduler.py
+bun run verify:bun
 ```
 
 断言：`out.failed == 0 && out.errors == 0 && out.skipped == 0 && out.passed >= 17`。

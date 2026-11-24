@@ -212,7 +212,7 @@ diag("E-PORT", S + "/admit", "没有输入端口的工位不能写 admit") :- st
 | | `test_line_node_fails_on_admit` | `factory line run vehicle-flash@1` 不匹配：run `FAILED`，退出 1，节点 `flash` `FAILED`、`job_id` 为空、`error.detail.problems` 是 `admit[0]`，`jobs` 表为空；匹配的一对 `SUCCEEDED` |
 | | `test_source_material_joins_existing_bean` | `vehicle-pull-flash@1`：Source 按车辆 facts 现拉固件，与接口里的车辆在 `flash` 汇合并 `SUCCEEDED`；平台不一致的车：`pull` 仍 `DONE`，`flash` `FAILED`（`admit[1]`），没有 job |
 
-验收命令：`uv run python tools/harness.py pytest <文件>`，断言 `out.failed == 0 && out.errors == 0 && out.skipped == 0`，`passed` 不少于上表的行数。
+验收命令：`bun run verify:bun
 
 ---
 

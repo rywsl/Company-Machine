@@ -1,4 +1,4 @@
-> **Migration notice.** The active control plane uses Bun + TypeScript with Podman or headless Kiri. This translated document retains historical Python milestone examples. Use the active English or Chinese guides for current commands.
+> **Migration notice.** This translation follows the active Bun + TypeScript entry points. Use the active English or Chinese guides for current commands.
 
 [English](../en/cli.md) | [日本語](../ja/cli.md) | [한국어](../ko/cli.md) | [Français](../fr/cli.md) | [Deutsch](../de/cli.md) | [Español](../es/cli.md) | [Português (BR)](../pt-BR/cli.md) | **Русский** | [简体中文](../zh-CN/cli.md)
 

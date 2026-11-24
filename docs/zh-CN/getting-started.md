@@ -1,6 +1,6 @@
 # 快速开始
 
-活动项目是 Bun + TypeScript 业务控制面。Python 源码和旧夹具归档在 `removed/python/`。
+活动项目是 Bun + TypeScript 业务控制面。
 
 ## 前置条件
 

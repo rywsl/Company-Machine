@@ -292,7 +292,7 @@ Bun 工位首次运行时，`installFactoryctl` 打包当前 `factoryctl.ts`，�
 
 Bun 的 `Context.open` 解析工厂路径，创建工厂数据库、CAS、作业目录、临时目录和工具目录，并绑定注入的运行时、时钟和 ID 源。打开目录和数据库时无需启动容器。
 
-以下 Python 接口和步骤对应归档实现。
+以下 旧接口和步骤对应归档实现。
 
 `Context.open(root, *, provider, clock=None, ids=None)`：
 
@@ -347,7 +347,7 @@ Bun 的 `Context.open` 解析工厂路径，创建工厂数据库、CAS、作业
 
 ## 7. 验收测试
 
-文件：`tests/acceptance/m1/test_m1_01_foundation.py`。运行方式：`uv run python tools/harness.py pytest tests/acceptance/m1/test_m1_01_foundation.py`。
+文件：`tests/acceptance/m1/test_m1_01_foundation.py`。运行方式：`bun run verify:bun
 
 | 测试 | 验证 |
 |---|---|

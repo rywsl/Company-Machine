@@ -1,6 +1,6 @@
 # 参考 OperatorRuntime：Codex CLI 非交互模式（spec/system/runtimes.md 4.1）。
 # 部署时复制进 Registry，并把注入卷的 digest 换成 images.md 构建出的引用。
-# CLI 版本固定在 tools/live_versions.json；参数以该版本为准。
+# CLI 参数由当前 Bun Harness 适配层和对应测试锁定。
 # Codex 没有追加系统提示的参数，工厂契约放在提示的开头。
 apiVersion: mao/v1
 kind: OperatorRuntime

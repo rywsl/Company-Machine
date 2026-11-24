@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { basename, join, relative } from "node:path";
+import { join, relative } from "node:path";
 import ts from "../frontend/node_modules/typescript/lib/typescript.js";
 import { listFiles } from "../backend/mrl/factory/paths";
 
@@ -101,20 +101,6 @@ function fileEncoding(options: ts.Expression | undefined, checker: ts.TypeChecke
   const property = checker.getPropertyOfType(type, "encoding");
   const encoding = property ? checker.getTypeOfSymbolAtLocation(property, value) : type;
   if (encoding.isStringLiteral()) return encoding.value;
-}
-
-export function archivedMigrationProblems(root: string): string[] {
-  const numbers = new Map<string, string>();
-  const problems: string[] = [];
-  for (const file of listFiles(join(root, "removed/python/src/mao/migrations")).sort()) {
-    if (!file.endsWith(".sql")) continue;
-    const path = relative(root, file).replaceAll("\\", "/");
-    const number = /^(\d{3})_[a-z][a-z0-9_]*\.sql$/.exec(basename(file))?.[1];
-    if (!number) problems.push(`${path}: 历史 SQL 迁移文件名应使用 NNN_<名字>.sql`);
-    else if (numbers.has(number)) problems.push(`${path}: 历史 SQL 迁移编号 ${number} 与 ${numbers.get(number)} 重复`);
-    else numbers.set(number, path);
-  }
-  return problems;
 }
 
 export function modulePolicyProblems(root: string, files: string[]): string[] {

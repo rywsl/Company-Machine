@@ -167,7 +167,7 @@ Bun 的 `factory events` 读取工厂事件表。`factory line events RUN` 按 `
 活动 Bun 验收位于 `backend/tests/status.test.ts` 和 `backend/tests/cli.test.ts`。覆盖状态和告警、当天费用、Prometheus 文本、初始化前只读访问，以及事件查询的时间、排序、范围和脱敏。
 
 ```
-uv run python tools/harness.py pytest tests/acceptance/m7/test_m7_01_status.py
+bun run verify:bun
 ```
 
 断言：`out.failed == 0 && out.errors == 0 && out.skipped == 0 && out.passed >= 6`。

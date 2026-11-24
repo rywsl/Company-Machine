@@ -1,6 +1,6 @@
 # Development
 
-The active product is Bun and TypeScript. The former Python implementation and its acceptance fixtures live under `removed/python/` as historical evidence.
+The active product is Bun and TypeScript. Earlier implementations can be inspected through Git history.
 
 ## Verify before submitting
 

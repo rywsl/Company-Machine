@@ -116,7 +116,14 @@ function canAccessProject(principal: AuthPrincipal, store: SqliteStore, projectI
 }
 
 function canAccessBusinessSystem(principal: AuthPrincipal, store: SqliteStore, businessSystemId: string): boolean {
-  return canAccessSystem(principal, businessSystemId)
+  // A business-system endpoint exposes the whole system graph and all of its
+  // projects. A project grant therefore cannot be widened into a system
+  // grant by discovering the project's parent system.
+  return canAccessSystem(principal, businessSystemId);
+}
+
+function canViewBusinessSystemProjection(principal: AuthPrincipal, store: SqliteStore, businessSystemId: string): boolean {
+  return canAccessBusinessSystem(principal, store, businessSystemId)
     || store.listProjects(businessSystemId).some((project) => canAccessProject(principal, store, project.id));
 }
 
@@ -127,7 +134,7 @@ function canMutate(principal: AuthPrincipal, role: "foreman" | "operator" = "ope
 function visibleBusinessSystemIds(principal: AuthPrincipal | undefined, store: SqliteStore): Set<string> | undefined {
   if (!principal?.scoped || principal.role === "admin") return undefined;
   const systems = new Set(store.listBusinessSystems()
-    .filter((system) => canAccessBusinessSystem(principal, store, system.id))
+    .filter((system) => canViewBusinessSystemProjection(principal, store, system.id))
     .map((system) => system.id));
   for (const project of store.listProjects()) {
     if (project.businessSystemId && canAccessProject(principal, store, project.id)) systems.add(project.businessSystemId);
@@ -135,10 +142,11 @@ function visibleBusinessSystemIds(principal: AuthPrincipal | undefined, store: S
   return systems;
 }
 
-function visibleProjectIds(store: SqliteStore, systems: Set<string> | undefined): Set<string> | undefined {
+function visibleProjectIds(principal: AuthPrincipal | undefined, store: SqliteStore, systems: Set<string> | undefined): Set<string> | undefined {
   if (!systems) return undefined;
   return new Set(store.listProjects()
-    .filter((project) => project.businessSystemId && systems.has(project.businessSystemId))
+    .filter((project) => project.businessSystemId && systems.has(project.businessSystemId)
+      && (!principal?.scoped || canAccessProject(principal, store, project.id)))
     .map((project) => project.id));
 }
 
@@ -212,7 +220,10 @@ function talkScopeMetadata(body: Record<string, unknown>, principal: AuthPrincip
     if (invalid.length) return { error: { error: "referenced records must belong to the current business system", detail: { refs: invalid } }, status: 400 };
   }
   if (principal?.scoped) {
-    if (systemId && !canAccessBusinessSystem(principal, store, systemId)) return { error: { code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, status: 403 };
+    if (systemId && !canAccessBusinessSystem(principal, store, systemId)
+      && !(requestedProject && project?.businessSystemId === systemId && canAccessProject(principal, store, requestedProject))) {
+      return { error: { code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, status: 403 };
+    }
     if (requestedProject && !canAccessProject(principal, store, requestedProject)) return { error: { code: "FORBIDDEN_SCOPE", message: "当前凭据没有该项目权限" }, status: 403 };
     if (principal.role !== "admin" && !systemId && !requestedProject) {
       return { error: { code: "SCOPE_REQUIRED", message: "范围凭据的厂长消息需要业务系统或项目上下文" }, status: 400 };
@@ -492,7 +503,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const rows = store.db.query<{ id: string; message_id: string }>(
         "SELECT id, message_id FROM foreman_outbox WHERE status='claimed' AND claimed_at IS NOT NULL AND claimed_at < ?",
       ).all(cutoff);
-      if (rows.length) store.db.query("UPDATE foreman_outbox SET status='queued', claimed_at=NULL WHERE status='claimed' AND claimed_at IS NOT NULL AND claimed_at < ?").run(cutoff);
+      if (rows.length) store.db.query("UPDATE foreman_outbox SET status='queued', claimed_at=NULL, claim_token=NULL WHERE status='claimed' AND claimed_at IS NOT NULL AND claimed_at < ?").run(cutoff);
       return rows.map(({ id, message_id: messageId }) => store.appendEvent("foreman.message.requeued", {
         id, messageId, reason: "STALE_CLAIM_RECOVERED", cutoff,
       }));
@@ -1803,7 +1814,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     if (url.pathname === "/api/web/assets" && request.method === "GET") {
       const limit = Math.trunc(Math.max(1, Number(url.searchParams.get("limit") ?? 100)));
       const systems = visibleBusinessSystemIds(principal, store);
-      return response(scopedAssets(store, Number.isSafeInteger(limit) ? limit : 100, visibleProjectIds(store, systems)));
+      return response(scopedAssets(store, Number.isSafeInteger(limit) ? limit : 100, visibleProjectIds(principal, store, systems)));
     }
     if (url.pathname === "/api/web/assets/page" && request.method === "GET") {
       const limit = assetPageLimit(url.searchParams.get("limit") ?? "100");
@@ -1812,7 +1823,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (limit === undefined || (token && !older)) return response({ error: "invalid asset page limit or cursor" }, 400);
       const systems = visibleBusinessSystemIds(principal, store);
       if (systems) {
-        const page = scopedAssetPage(store, limit, older, visibleProjectIds(store, systems));
+        const page = scopedAssetPage(store, limit, older, visibleProjectIds(principal, store, systems));
         const olderCursor = page?.older ? Buffer.from(JSON.stringify({ v: 1, ...page.older })).toString("base64url") : null;
         return response({ items: page?.items ?? [], total: page?.total ?? 0, olderCursor });
       }
@@ -1844,7 +1855,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const health = await runtimeHealth();
       const eventCursor = store.latestEventSequence();
       const systems = visibleBusinessSystemIds(principal, store);
-      const projects = visibleProjectIds(store, systems);
+      const projects = visibleProjectIds(principal, store, systems);
       const factoryGraph = systems ? scopedFactoryGraph(graphProjection(store, "factory", null), systems) : await factoryGraphProjection(store, storageRoot);
       const foremanProfile = store.listHarnessProfiles().find((profile) => profile.role === "foreman");
       const talk = scopedTalkMessages(store, 80, principal, systems);
@@ -2772,4 +2783,3 @@ export function startServer(options: BackendAppOptions & { port?: number; hostna
     throw error;
   }
 }
-

@@ -31,7 +31,6 @@
 |---|---|
 | 决定 ChangeSet 是否推进 | `governance.md`（发布循环）；值守只启动复核者，复核结论由复核者经 MCP 提交 |
 | 为 Claude Code、Codex 写真实的 runtime 文档、真实模型上游 | M6-02，`runtimes.md` |
-| Docker 上的端到端（真实 CLI） | M6-03，`live.md` |
 | 读 transcript 判断“厂长做得好不好” | 不做。结果只看退出码、MCP 上留下的动作 |
 | 让厂长直接执行 `advance`、合入、改宪法 | 禁止（`foreman.md` 第 1 章） |
 
@@ -306,8 +305,8 @@ runtime 文档的 `invoke.mcp`（schema 里是自由对象）决定写法：
 
 | `format` | 文件 | 命令行 | 环境变量 |
 |---|---|---|---|
-| `claude-json` | `ctl/mcp.json`：`{"mcpServers": {"factory": {"command": "python3", "args": ["/opt/factory/bin/factoryctl", "mcp"], "env": {"FACTORY_CTL": "/factory/ctl"}}}}` | 在 argv 末尾追加 `[invoke.mcp.flag, "/factory/ctl/mcp.json"]`；没有 `flag` → `INVOCATION_INVALID` | — |
-| `codex-toml` | `workspace/.codex/config.toml`：`[mcp_servers.factory]`，`command = "python3"`，`args = ["/opt/factory/bin/factoryctl", "mcp"]`，`env = { FACTORY_CTL = "/factory/ctl" }` | 不追加；有 `flag` → `INVOCATION_INVALID` | `CODEX_HOME=/workspace/.codex` |
+| `claude-json` | `ctl/mcp.json`：`{"mcpServers": {"factory": {"command": "/opt/factory/bin/factoryctl", "args": ["mcp"], "env": {"FACTORY_CTL": "/factory/ctl"}}}}` | 在 argv 末尾追加 `[invoke.mcp.flag, "/factory/ctl/mcp.json"]`；没有 `flag` → `INVOCATION_INVALID` | — |
+| `codex-toml` | `workspace/.codex/config.toml`：`[mcp_servers.factory]`，`command = "/opt/factory/bin/factoryctl"`，`args = ["mcp"]`，`env = { FACTORY_CTL = "/factory/ctl" }` | 不追加；有 `flag` → `INVOCATION_INVALID` | `CODEX_HOME=/workspace/.codex` |
 
 没有 `invoke.mcp`，或 `format` 是别的值 → `INVOCATION_INVALID`，`detail.reason` 写明。MCP 服务器名固定为 `factory`。
 

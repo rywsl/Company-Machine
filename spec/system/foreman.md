@@ -345,7 +345,7 @@ CREATE UNIQUE INDEX conversion_key ON conversion_requests(from_type, guarantees,
 | | `test_mcp_is_local_stdio` | `factory mcp` 的一次 `foreman.list` 不产生出站连接（测试用假网络钩子计数为 0） |
 
 ```
-uv run python tools/harness.py pytest tests/acceptance/m3/test_m3_05_foreman.py
+bun run verify:bun
 ```
 
 零失败、零跳过。

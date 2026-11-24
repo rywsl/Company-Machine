@@ -1,4 +1,4 @@
-> **Migration notice.** The active control plane uses Bun + TypeScript with Podman or headless Kiri. This translated document retains historical Python milestone examples. Use the active English or Chinese guides for current commands.
+> **Migration notice.** This translation follows the active Bun + TypeScript entry points. Use the active English or Chinese guides for current commands.
 
 [English](README.md) | [日本語](README_ja.md) | [한국어](README_ko.md) | **Français** | [Deutsch](README_de.md) | [Español](README_es.md) | [Português (BR)](README_pt-BR.md) | [Русский](README_ru.md) | [简体中文](README_zh-CN.md)
 
@@ -11,8 +11,7 @@
 </p>
 
 <p align="center">
-  <img alt="Python 3.12+" src="https://img.shields.io/badge/python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white">
-  <img alt="Dépendances d'exécution : 2" src="https://img.shields.io/badge/runtime%20deps-pyyaml%20%C2%B7%20jsonschema-0f172a?style=flat-square">
+  <img alt="Bun + TypeScript" src="https://img.shields.io/badge/Bun%20%2B%20TypeScript-active-f97316?style=flat-square&logo=bun&logoColor=white">`n  <img alt="Dépendances d'exécution : 2" src="https://img.shields.io/badge/runtime%20deps-pyyaml%20%C2%B7%20jsonschema-0f172a?style=flat-square">
   <img alt="1448 tests réussis" src="https://img.shields.io/badge/tests-1448%20passed-22c55e?style=flat-square">
   <img alt="Agents intégrés : 0" src="https://img.shields.io/badge/bundled%20agents-0-f43f5e?style=flat-square">
 </p>
@@ -63,7 +62,7 @@ Le pas-à-pas de [docs/fr/getting-started.md](docs/fr/getting-started.md) montre
 
 ### Prérequis
 
-- **Python 3.12+** et **[uv](https://docs.astral.sh/uv/)**
+- **Bun 1.3.14** for the active control plane
 - **Docker** (facultatif) : nécessaire pour le fournisseur de sandbox par défaut `docker` et pour les niveaux de tests Docker. Tout ce README fonctionne aussi avec `--provider local`.
 - **Un agent CLI** (facultatif) : Claude Code ou Codex pour de vraies stations. Les tests utilisent à la place un agent factice scripté.
 
@@ -74,8 +73,8 @@ git clone https://github.com/rywsl/Company-Machine.git
 cd Company-Machine
 uv sync
 
-uv run factory --version
-uv run mrl --version
+bun run factory --version
+bun run mrl --version
 bun run verify:bun     # check specs, implementation and acceptance tests
 ```
 
@@ -83,25 +82,25 @@ bun run verify:bun     # check specs, implementation and acceptance tests
 
 ```bash
 # 1. Compiler un registre (code 0 = aucune erreur, 3 = invalide)
-uv run factory check tests/fixtures/registry-m2
+bun run factory check tests/fixtures/registry-m2
 
 # 2. Importer du matériau, planifier et exécuter une ligne
-uv run factory --root .factory --registry <registry> --provider local --local-commands commands.json \
+bun run factory --root .factory --registry <registry> --provider local --local-commands commands.json \
     bean import --type agent.task@1 --file task.json=./task.json
-uv run factory ... line plan note-pipeline@1
-uv run factory ... line run  note-pipeline@1 --in task=sha256:...
+bun run factory ... line plan note-pipeline@1
+bun run factory ... line run  note-pipeline@1 --in task=sha256:...
 
 # 3. Inspecter
-uv run factory ... line nodes <run-id>
-uv run factory ... bean lineage --direction up <bean-id>
-uv run factory ... status
+bun run factory ... line nodes <run-id>
+bun run factory ... bean lineage --direction up <bean-id>
+bun run factory ... status
 ```
 
 `commands.json` associe les noms de commandes des recettes de machines à des commandes de l'hôte, pour le fournisseur local. Le guide de prise en main en génère un à partir des fixtures de test. Pour un fonctionnement sans surveillance, lancez le démon et la console en lecture seule :
 
 ```bash
-uv run factory serve                 # déclencheurs, exécutions, jobs, gouvernance, audit, canaris, tickets de réveil
-uv run factory console               # http://127.0.0.1:8090, jeton dans $FACTORY_ROOT/console.token
+bun run factory serve                 # déclencheurs, exécutions, jobs, gouvernance, audit, canaris, tickets de réveil
+bun run factory console               # http://127.0.0.1:8090, jeton dans $FACTORY_ROOT/console.token
 ```
 
 ---

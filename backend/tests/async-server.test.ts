@@ -46,6 +46,31 @@ test("createAsyncApp dispatches a legacy Run through the Promise-only facade", a
   } finally { await app.shutdown(); rmSync(root, { recursive: true, force: true }); }
 });
 
+test("async dispatch rejects a failed run instead of reporting a no-op success", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-dispatch-state-"));
+  let dispatches = 0;
+  const app = createAsyncApp({
+    root,
+    env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" },
+    dispatchers: { operator: async () => { dispatches += 1; } },
+  });
+  try {
+    const created = await app.fetch(new Request("http://localhost/api/async/business-systems", { method: "POST", body: JSON.stringify({ name: "Failed dispatch" }) }));
+    const system = await created.json() as { id: string };
+    const runResponse = await app.fetch(new Request(`http://localhost/api/async/business-systems/${system.id}/runs`, { method: "POST", body: JSON.stringify({}) }));
+    expect(runResponse.status).toBe(202);
+    const run = await runResponse.json() as { id: string; status: string };
+    expect(run.status).toBe("failed");
+
+    const dispatch = await app.fetch(new Request(`http://localhost/api/async/runs/${run.id}/dispatch`, { method: "POST" }));
+    expect(dispatch.status).toBe(409);
+    expect(await dispatch.json()).toMatchObject({ code: "RUN_NOT_DISPATCHABLE" });
+    expect(dispatches).toBe(0);
+    const current = await app.fetch(new Request(`http://localhost/api/async/runs/${run.id}`));
+    expect((await current.json() as { status: string }).status).toBe("failed");
+  } finally { await app.shutdown(); rmSync(root, { recursive: true, force: true }); }
+});
+
 test("createAsyncApp exposes scoped platform backup create, verify and restore routes", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-async-platform-backup-"));
   const app = createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:", MAO_PLATFORM_BACKUP_ROOT: join(root, "backups") } });
@@ -70,6 +95,7 @@ test("createAsyncApp accepts an authenticated ingress and exposes delivery contr
   try {
     const system = await (await app.fetch(new Request("http://localhost/api/async/business-systems", { method: "POST", body: JSON.stringify({ name: "Async ingress" }) }))).json() as { id: string };
     const project = await (await app.fetch(new Request("http://localhost/api/async/projects", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ business_system_id: system.id, name: "Ingress project" }) }))).json() as { id: string };
+    await app.fetch(new Request(`http://localhost/api/async/business-systems/${system.id}/units`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: "ingress-operator", kind: "operator", name: "Ingress operator", project_id: project.id, status: "ready" }) }));
     await app.storage.secret.put("vault://async-ingress", "async-secret");
     const route = await (await app.fetch(new Request(`http://localhost/api/async/business-systems/${system.id}/ingress`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ project_id: project.id, route: "async-events", auth_kind: "hmac-sha256", secret_ref: "vault://async-ingress" }) }))).json() as { route: string };
     const body = JSON.stringify({ hello: "async" });
@@ -125,7 +151,9 @@ test("createAsyncApp exposes the web projection and external Foreman control loo
     expect(reply.status).toBe(200);
     const bootstrap = await app.fetch(new Request("http://localhost/api/web/bootstrap"));
     expect(bootstrap.status).toBe(200);
-    expect((await bootstrap.json() as { talk: Array<{ body: string }> }).talk.map(({ body }) => body)).toContain("已完成规划");
+    const bootstrapBody = await bootstrap.json() as { talk: Array<{ body: string }>; constitution: { status: string } };
+    expect(bootstrapBody.talk.map(({ body }) => body)).toContain("已完成规划");
+    expect(bootstrapBody.constitution.status).toBe("unconfigured");
     const revision = await app.fetch(new Request("http://localhost/api/v1/business-systems/missing/runtime/revisions", { method: "GET" }));
     expect(revision.status).toBe(200);
     const events = await app.fetch(new Request("http://localhost/api/v1/events", { headers: { accept: "text/event-stream" } }));
@@ -141,6 +169,7 @@ test("createAsyncApp replays a BusinessRun by external and idempotency identity"
   try {
     const systemResponse = await app.fetch(new Request("http://localhost/api/async/business-systems", { method: "POST", body: JSON.stringify({ name: "Idempotent runs" }) }));
     const system = await systemResponse.json() as { id: string };
+    await app.fetch(new Request(`http://localhost/api/async/business-systems/${system.id}/units`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: "idempotent-operator", kind: "operator", name: "Idempotent operator", status: "ready" }) }));
     const makeRun = () => app.fetch(new Request(`http://localhost/api/async/business-systems/${system.id}/runs`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ external_id: "provider-event-1", idempotency_key: "provider-key-1", trigger: "webhook" }) }));
     const first = await makeRun();
     const second = await makeRun();

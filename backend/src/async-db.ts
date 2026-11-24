@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { randomUuid, SystemClock, type Clock } from "./legacy/foundation";
-import type { Artifact, BusinessConversion, BusinessRun, BusinessSystem, BusinessUnit, Event, ForemanEnvelope, Project, ProjectSource, SecretRequest, TalkMessage, UnitRun } from "./models";
+import type { Artifact, BusinessConversion, BusinessRun, BusinessSystem, BusinessUnit, Event, ForemanEnvelope, Project, ProjectSource, SecretRequest, SecretRequestStatus, TalkMessage, UnitRun } from "./models";
 import type { IngressRequest, IngressRoute } from "./db";
 import type { AsyncStorageProviders } from "./storage-factory";
 import type { AsyncStateDatabase } from "./state-database";
@@ -15,6 +15,8 @@ const parseJson = (value: unknown): Record<string, unknown> => {
     return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
   } catch { return {}; }
 };
+
+type ArtifactInput = Omit<Artifact, "id" | "createdAt">;
 
 export function businessConversionIdentity(businessSystemId: string, kind: string, summary: string, inputs: string, outputs: string): string {
   return createHash("sha256").update(JSON.stringify([businessSystemId, kind, summary, inputs, outputs])).digest("hex");
@@ -288,6 +290,7 @@ export class AsyncBusinessStore {
       `ALTER TABLE operator_foreman_signals ADD COLUMN foreman_inbox_id ${legacyColumnType}`,
       "ALTER TABLE operator_foreman_signals ADD COLUMN updated_at TEXT",
       `ALTER TABLE business_conversions ADD COLUMN identity_digest ${this.dbDialect === "mysql" ? "VARCHAR(128)" : "TEXT"}`,
+      `ALTER TABLE foreman_outbox ADD COLUMN claim_token ${legacyColumnType}`,
     ]) {
       try { await this.db.exec(statement); }
       catch (error) {
@@ -462,6 +465,16 @@ export class AsyncBusinessStore {
     return rows.map((row: any) => this.ingressRouteFromRow(row));
   }
 
+  async getIngressRoute(id: string): Promise<IngressRoute | undefined> {
+    const row = await this.db.query("SELECT * FROM ingress_routes WHERE id=?").get(id);
+    return row ? this.ingressRouteFromRow(row as any) : undefined;
+  }
+
+  async countRecentIngress(routeId: string, cutoff: string): Promise<number> {
+    const row = await this.db.query<{ count: number }>("SELECT COUNT(*) AS count FROM ingress_requests WHERE route_id=? AND received_at > ?").get(routeId, cutoff);
+    return Number(row?.count ?? 0);
+  }
+
   async createIngressRoute(input: Omit<IngressRoute, "id" | "createdAt" | "updatedAt">): Promise<IngressRoute> {
     const now = this.timestamp();
     const value: IngressRoute = { ...input, id: this.uuid(), createdAt: now, updatedAt: now };
@@ -518,16 +531,16 @@ export class AsyncBusinessStore {
     return this.getIngressRequest(id);
   }
 
-  async createIntake(input: { name: string; businessSystemId?: string; repoUrl?: string; localFolder?: string; fileRef?: string }): Promise<Project> {
+  async createIntake(input: { name: string; businessSystemId?: string; repoUrl?: string; localFolder?: string; fileRef?: string; fileRefs?: string[] }): Promise<Project> {
     return this.atomic(async (transaction) => {
       const timestamp = this.timestamp();
       const project: Project = { id: this.uuid(), businessSystemId: input.businessSystemId, name: input.name, metadata: {}, createdAt: timestamp, updatedAt: timestamp, sources: [], secretRequests: [] };
       await transaction.query("INSERT INTO projects(id,business_system_id,name,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?)").run(project.id, project.businessSystemId ?? null, project.name, "{}", timestamp, timestamp);
-      const source = input.repoUrl ? { kind: "repo_url", repoUrl: input.repoUrl } : input.localFolder ? { kind: "local_folder", localFolder: input.localFolder } : input.fileRef ? { kind: "uploaded_file", fileRef: input.fileRef } : undefined;
-      if (source) {
+      const sources = input.repoUrl ? [{ kind: "repo_url", repoUrl: input.repoUrl }] : input.localFolder ? [{ kind: "local_folder", localFolder: input.localFolder }] : (input.fileRefs?.length ? input.fileRefs : input.fileRef ? [input.fileRef] : []).map((fileRef) => ({ kind: "uploaded_file", fileRef }));
+      for (const source of sources) {
         const id = this.uuid();
         await transaction.query("INSERT INTO project_sources(id,project_id,kind,repo_url,file_ref,local_folder,metadata,created_at) VALUES (?,?,?,?,?,?,?,?)").run(id, project.id, source.kind, "repoUrl" in source ? source.repoUrl : null, "fileRef" in source ? source.fileRef : null, "localFolder" in source ? source.localFolder : null, "{}", timestamp);
-        project.sources = [{ id, projectId: project.id, kind: source.kind as ProjectSource["kind"], ...("repoUrl" in source ? { repoUrl: source.repoUrl } : {}), ...( "fileRef" in source ? { fileRef: source.fileRef } : {}), ...( "localFolder" in source ? { localFolder: source.localFolder } : {}), metadata: {}, createdAt: timestamp }];
+        project.sources.push({ id, projectId: project.id, kind: source.kind as ProjectSource["kind"], ...("repoUrl" in source ? { repoUrl: source.repoUrl } : {}), ...( "fileRef" in source ? { fileRef: source.fileRef } : {}), ...( "localFolder" in source ? { localFolder: source.localFolder } : {}), metadata: {}, createdAt: timestamp });
       }
       return project;
     });
@@ -559,17 +572,24 @@ export class AsyncBusinessStore {
     } : undefined;
   }
 
-  async createArtifact(input: Omit<Artifact, "id" | "createdAt">): Promise<Artifact> {
+  private async createArtifactInTransaction(transaction: AsyncStateDatabase, input: ArtifactInput): Promise<Artifact> {
+    const existing = await transaction.query("SELECT * FROM artifacts WHERE project_id=? AND ref=? ORDER BY created_at,id LIMIT 1").get(input.projectId, input.ref) as any;
+    if (existing) {
+      return { ...parseJson(existing.metadata), id: existing.id, projectId: existing.project_id, sourceId: existing.source_id ?? undefined,
+        kind: existing.kind, ref: existing.ref, createdAt: existing.created_at } as Artifact;
+    }
     const value: Artifact = { ...input, id: this.uuid(), createdAt: this.timestamp() };
-    await this.atomic(async (transaction) => {
-      await transaction.query("INSERT INTO artifacts(id,project_id,source_id,kind,ref,metadata,created_at) VALUES (?,?,?,?,?,?,?)")
-        .run(value.id, value.projectId, value.sourceId ?? null, value.kind, value.ref, json(value), value.createdAt);
-      await this.appendEventWith(transaction, value.recordType === "material" ? "material.created" : "artifact.created", {
-        artifactId: value.id, projectId: value.projectId, recordType: value.recordType, kind: value.kind, ref: value.ref,
-        summary: value.summary, files: value.files ?? [], inputs: value.inputs ?? [], outputs: value.outputs ?? [], lineage: value.lineage ?? [],
-      });
+    await transaction.query("INSERT INTO artifacts(id,project_id,source_id,kind,ref,metadata,created_at) VALUES (?,?,?,?,?,?,?)")
+      .run(value.id, value.projectId, value.sourceId ?? null, value.kind, value.ref, json(value), value.createdAt);
+    await this.appendEventWith(transaction, value.recordType === "material" ? "material.created" : "artifact.created", {
+      artifactId: value.id, projectId: value.projectId, recordType: value.recordType, kind: value.kind, ref: value.ref,
+      summary: value.summary, files: value.files ?? [], inputs: value.inputs ?? [], outputs: value.outputs ?? [], lineage: value.lineage ?? [],
     });
     return value;
+  }
+
+  async createArtifact(input: ArtifactInput): Promise<Artifact> {
+    return this.atomic((transaction) => this.createArtifactInTransaction(transaction, input));
   }
 
   async listArtifacts(projectId: string): Promise<Artifact[]> {
@@ -616,7 +636,7 @@ export class AsyncBusinessStore {
     return row ? this.businessRunFromRow(row) : undefined;
   }
 
-  async createBusinessRunResult(input: { businessSystemId: string; trigger?: string; metadata?: Record<string, unknown>; externalId?: string; idempotencyKey?: string }): Promise<{ run: BusinessRun; duplicate: boolean }> {
+  async createBusinessRunResult(input: { businessSystemId: string; trigger?: string; metadata?: Record<string, unknown>; externalId?: string; idempotencyKey?: string; inputs?: string[] }): Promise<{ run: BusinessRun; duplicate: boolean }> {
     const externalId = input.externalId?.trim() || undefined;
     const idempotencyKey = input.idempotencyKey?.trim() || undefined;
     const existingByExternal = externalId ? await this.findBusinessRun({ businessSystemId: input.businessSystemId, externalId }) : undefined;
@@ -625,16 +645,25 @@ export class AsyncBusinessStore {
     const existing = existingByIdempotency ?? existingByExternal;
     if (existing) return { run: existing, duplicate: true };
     const timestamp = this.timestamp();
-    const value: BusinessRun = { id: this.uuid(), businessSystemId: input.businessSystemId, status: "queued",
+    const units = await this.listBusinessUnits(input.businessSystemId);
+    const system = await this.getBusinessSystem(input.businessSystemId);
+    const graph = system?.metadata?.graph && typeof system.metadata.graph === "object" ? system.metadata.graph as Record<string, unknown> : undefined;
+    const graphNodes = Array.isArray(graph?.nodes)
+      ? new Set(graph.nodes.flatMap((node) => node && typeof node === "object" && typeof (node as Record<string, unknown>).id === "string" ? [String((node as Record<string, unknown>).id)] : []))
+      : undefined;
+    const executionUnits = units.filter((item) => item.status !== "archived" && (!graphNodes || graphNodes.has(item.id)));
+    const graphTargets = new Set(Array.isArray(graph?.edges)
+      ? graph.edges.flatMap((edge) => edge && typeof edge === "object" && typeof (edge as Record<string, unknown>).target === "string" && typeof (edge as Record<string, unknown>).source === "string" ? [String((edge as Record<string, unknown>).target)] : [])
+      : []);
+    const value: BusinessRun = { id: this.uuid(), businessSystemId: input.businessSystemId, status: executionUnits.length ? "queued" : "failed",
       externalId, idempotencyKey, trigger: input.trigger ?? "manual", metadata: input.metadata ?? {}, createdAt: timestamp, updatedAt: timestamp };
-    const units = await this.listBusinessUnits(value.businessSystemId);
     try {
       await this.atomic(async (transaction) => {
         await transaction.query(`INSERT INTO business_runs(id,business_system_id,status,${this.triggerColumn},metadata,external_id,idempotency_key,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)`)
           .run(value.id, value.businessSystemId, value.status, value.trigger, json(value.metadata), value.externalId ?? null, value.idempotencyKey ?? null, timestamp, timestamp);
-        for (const unit of units.filter((item) => item.status !== "archived")) {
-          await transaction.query("INSERT INTO unit_runs(id,run_id,unit_id,status,session_id,inputs,outputs,error,created_at,updated_at) VALUES (?,?,?,'queued',NULL,'[]','[]',NULL,?,?)")
-            .run(this.uuid(), value.id, unit.id, timestamp, timestamp);
+        for (const unit of executionUnits) {
+          await transaction.query("INSERT INTO unit_runs(id,run_id,unit_id,status,session_id,inputs,outputs,error,created_at,updated_at) VALUES (?,?,?,'queued',NULL,?,'[]',NULL,?,?)")
+            .run(this.uuid(), value.id, unit.id, json(graphTargets.has(unit.id) ? [] : (input.inputs ?? [])), timestamp, timestamp);
         }
         await this.appendEventWith(transaction, "run.created", {
           runId: value.id, businessSystemId: value.businessSystemId, externalId: value.externalId, idempotencyKey: value.idempotencyKey,
@@ -684,13 +713,37 @@ export class AsyncBusinessStore {
     return row ? { id: row.id, runId: row.run_id, unitId: row.unit_id, status: row.status, sessionId: row.session_id ?? undefined, inputs: JSON.parse(row.inputs), outputs: JSON.parse(row.outputs), error: row.error ?? undefined, createdAt: row.created_at, updatedAt: row.updated_at } : undefined;
   }
 
+  async setUnitRunInputs(id: string, inputs: string[]): Promise<boolean> {
+    const result = await this.db.query("UPDATE unit_runs SET inputs=?,updated_at=? WHERE id=? AND status IN ('queued','waiting_resources')")
+      .run(json(inputs), this.timestamp(), id);
+    return Boolean(result.changes);
+  }
+
   /** Atomically claims one queued unit for an async worker. */
   async claimUnitRun(runId: string, unitId: string, sessionId: string): Promise<UnitRun | undefined> {
     const at = this.timestamp();
     const result = await this.db.query("UPDATE unit_runs SET status='running',session_id=?,updated_at=? WHERE run_id=? AND unit_id=? AND status IN ('queued','waiting_resources')")
       .run(sessionId, at, runId, unitId);
     if (!result.changes) return undefined;
+    await this.db.query("UPDATE business_units SET status='running',updated_at=? WHERE id=?").run(at, unitId);
     return (await this.listUnitRuns(runId)).find((item) => item.unitId === unitId);
+  }
+
+  async recoverStaleUnitRuns(cutoff: string): Promise<string[]> {
+    return this.atomic(async (transaction) => {
+      const rows = await transaction.query<{ id: string; run_id: string }>(
+        "SELECT id,run_id FROM unit_runs WHERE status='running' AND updated_at < ?",
+      ).all(cutoff);
+      if (!rows.length) return [];
+      await transaction.query("UPDATE unit_runs SET status='queued',session_id=NULL,error='worker-stale-recovered',updated_at=? WHERE status='running' AND updated_at < ?")
+        .run(this.timestamp(), cutoff);
+      for (const row of rows) await this.appendEventWith(transaction, "run.unit.recovered", { runId: row.run_id, unitRunId: row.id, reason: "WORKER_STALE_RECOVERED" });
+      const runIds = [...new Set(rows.map((row) => row.run_id))];
+      for (const runId of runIds) {
+        await transaction.query("UPDATE business_runs SET status='queued',updated_at=? WHERE id=? AND status='running'").run(this.timestamp(), runId);
+      }
+      return rows.map((row) => row.id);
+    });
   }
 
   async noteUnitSession(id: string, sessionId: string): Promise<void> {
@@ -771,8 +824,18 @@ export class AsyncBusinessStore {
 
   async markSecretAvailable(id: string): Promise<SecretRequest | undefined> {
     const timestamp = this.timestamp();
-    await this.db.query("UPDATE secret_requests SET status='available',updated_at=? WHERE id=? AND status='requested'").run(timestamp, id);
-    return this.getSecretRequest(id);
+    const result = await this.db.query("UPDATE secret_requests SET status='available',updated_at=? WHERE id=? AND status='requested'").run(timestamp, id);
+    const value = await this.getSecretRequest(id);
+    if (result.changes && value) await this.appendEvent("secret.available", { id: value.id, projectId: value.projectId, name: value.name, status: value.status });
+    return value;
+  }
+
+  async setSecretStatus(id: string, status: SecretRequestStatus): Promise<SecretRequest | undefined> {
+    const timestamp = this.timestamp();
+    await this.db.query("UPDATE secret_requests SET status=?,updated_at=? WHERE id=?").run(status, timestamp, id);
+    const result = await this.getSecretRequest(id);
+    if (result) await this.appendEvent(`secret.${status}`, { id: result.id, projectId: result.projectId, name: result.name, status: result.status });
+    return result;
   }
 
   async addTalkMessage(input: { role?: string; body: string; metadata?: Record<string, unknown> }): Promise<TalkMessage> {
@@ -790,8 +853,13 @@ export class AsyncBusinessStore {
     return rows.map((row: any) => ({ id: row.id, role: row.role, body: row.body, metadata: parseJson(row.metadata), createdAt: row.created_at }));
   }
 
-  async enqueueForemanTalk(input: { role?: string; body: string; metadata?: Record<string, unknown> }): Promise<{ message: TalkMessage; envelope: ForemanEnvelope; events: Event[] }> {
+  async enqueueForemanTalk(input: { role?: string; body: string; metadata?: Record<string, unknown> }, improvement?: { businessSystemId: string; projectId?: string; sourceRunId?: string; artifactRefs?: string[]; materialRefs?: string[]; feedback: string; createdBy?: string }): Promise<{ message: TalkMessage; envelope: ForemanEnvelope; events: Event[] }> {
     return this.atomic(async (transaction) => {
+      if (improvement) {
+        const now = this.timestamp();
+        await transaction.query("INSERT INTO improvement_requests(id,business_system_id,project_id,source_run_id,artifact_refs,material_refs,feedback,status,created_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
+          .run(this.uuid(), improvement.businessSystemId, improvement.projectId ?? null, improvement.sourceRunId ?? null, json(improvement.artifactRefs ?? []), json(improvement.materialRefs ?? []), improvement.feedback, "requested", improvement.createdBy ?? "user", now, now);
+      }
       const message: TalkMessage = { id: this.uuid(), role: input.role ?? "user", body: input.body,
         metadata: input.metadata ?? {}, createdAt: this.timestamp() };
       await transaction.query("INSERT INTO business_talk_messages(id,role,body,metadata,created_at) VALUES (?,?,?,?,?)")
@@ -849,29 +917,51 @@ export class AsyncBusinessStore {
     return row ? this.envelopeFromRow(row) : undefined;
   }
 
-  async claimForemanMessage(id: string): Promise<ForemanEnvelope | undefined> {
+  async recoverStaleForemanClaims(cutoff: string): Promise<string[]> {
+    return this.atomic(async (transaction) => {
+      const rows = await transaction.query<{ id: string; message_id: string }>(
+        "SELECT id,message_id FROM foreman_outbox WHERE status='claimed' AND claimed_at IS NOT NULL AND claimed_at < ?",
+      ).all(cutoff);
+      if (!rows.length) return [];
+      const at = this.timestamp();
+      await transaction.query("UPDATE foreman_outbox SET status='queued',claim_token=NULL,claimed_at=NULL,last_event_at=?,business_status='not_started',business_reason='worker-stale-recovered' WHERE status='claimed' AND claimed_at IS NOT NULL AND claimed_at < ?")
+        .run(at, cutoff);
+      for (const row of rows) await this.appendEventWith(transaction, "foreman.message.requeued", { id: row.id, messageId: row.message_id, reason: "STALE_CLAIM_RECOVERED" });
+      return rows.map((row) => row.id);
+    });
+  }
+
+  async claimForemanMessage(id: string, claimToken = this.uuid()): Promise<ForemanEnvelope | undefined> {
     const at = this.timestamp();
-    const result = await this.db.query("UPDATE foreman_outbox SET status='claimed',claimed_at=?,started_at=COALESCE(started_at,?),last_event_at=?,business_status='in_progress' WHERE id=? AND status='queued'").run(at, at, at, id);
+    const result = await this.db.query("UPDATE foreman_outbox SET status='claimed',claim_token=?,claimed_at=?,started_at=COALESCE(started_at,?),last_event_at=?,business_status='in_progress' WHERE id=? AND status='queued'").run(claimToken, at, at, at, id);
     if (!result.changes) return undefined;
-    return this.getForemanMessage(id);
+    const value = await this.getForemanMessage(id);
+    if (value) await this.appendEvent("foreman.message.claimed", { id: value.id, messageId: value.messageId, status: value.status, claimedAt: value.claimedAt });
+    return value;
   }
 
-  async completeForemanMessage(id: string): Promise<ForemanEnvelope | undefined> {
+  async completeForemanMessage(id: string, claimToken?: string): Promise<ForemanEnvelope | undefined> {
     const at = this.timestamp();
-    await this.db.query("UPDATE foreman_outbox SET status='done',completed_at=?,last_event_at=?,business_status='no_change' WHERE id=? AND status IN ('queued','claimed')").run(at, at, id);
-    return this.getForemanMessage(id);
+    const predicate = claimToken ? "id=? AND status='claimed' AND claim_token=?" : "id=? AND status IN ('queued','claimed')";
+    const params = claimToken ? [at, at, id, claimToken] : [at, at, id];
+    const changed = await this.db.query(`UPDATE foreman_outbox SET status='done',completed_at=?,last_event_at=?,business_status='no_change' WHERE ${predicate}`).run(...params);
+    const value = await this.getForemanMessage(id);
+    if (changed.changes && value) await this.appendEvent("foreman.message.completed", { id: value.id, messageId: value.messageId, status: value.status });
+    return value;
   }
 
-  async replyForemanMessage(id: string, body: string, metadata: Record<string, unknown> = {}): Promise<{ message: TalkMessage; envelope: ForemanEnvelope } | undefined> {
+  async replyForemanMessage(id: string, body: string, metadata: Record<string, unknown> = {}, claimToken?: string): Promise<{ message: TalkMessage; envelope: ForemanEnvelope } | undefined> {
     return this.atomic(async (transaction) => {
       const current = await transaction.query("SELECT * FROM foreman_outbox WHERE id=?").get(id) as any;
-      if (!current || !["queued", "claimed"].includes(String(current.status))) return undefined;
+      if (!current || !["queued", "claimed"].includes(String(current.status)) || (claimToken && current.claim_token !== claimToken)) return undefined;
       const message: TalkMessage = { id: this.uuid(), role: "foreman", body, metadata: { ...metadata, inbox_id: id }, createdAt: this.timestamp() };
       await transaction.query("INSERT INTO business_talk_messages(id,role,body,metadata,created_at) VALUES (?,?,?,?,?)")
         .run(message.id, message.role, message.body, json(message.metadata), message.createdAt);
       const at = message.createdAt;
-      await transaction.query("UPDATE foreman_outbox SET status='done',completed_at=?,last_event_at=?,business_status='applied' WHERE id=? AND status IN ('queued','claimed')")
-        .run(at, at, id);
+      const predicate = claimToken ? "id=? AND status='claimed' AND claim_token=?" : "id=? AND status IN ('queued','claimed')";
+      const params = claimToken ? [at, at, id, claimToken] : [at, at, id];
+      await transaction.query(`UPDATE foreman_outbox SET status='done',completed_at=?,last_event_at=?,business_status='applied' WHERE ${predicate}`)
+        .run(...params);
       const envelopeRow = await transaction.query("SELECT * FROM foreman_outbox WHERE id=?").get(id) as any;
       await this.appendEventWith(transaction, "talk.message.created", message);
       await this.appendEventWith(transaction, "foreman.message.completed", { id, messageId: message.id });
@@ -881,14 +971,16 @@ export class AsyncBusinessStore {
 
   async cancelForemanMessage(id: string): Promise<ForemanEnvelope | undefined> {
     const at = this.timestamp();
-    await this.db.query("UPDATE foreman_outbox SET status='cancelled',completed_at=?,last_event_at=?,business_status='failed',business_reason=? WHERE id=? AND status IN ('queued','claimed')")
+    const changed = await this.db.query("UPDATE foreman_outbox SET status='cancelled',completed_at=?,last_event_at=?,business_status='failed',business_reason=? WHERE id=? AND status IN ('queued','claimed')")
       .run(at, at, "cancelled by control plane", id);
-    return this.getForemanMessage(id);
+    const value = await this.getForemanMessage(id);
+    if (changed.changes && value) await this.appendEvent("foreman.message.cancelled", { id: value.id, messageId: value.messageId, status: value.status });
+    return value;
   }
 
   async authorizeBusinessRun(id: string): Promise<BusinessRun | undefined> {
     const at = this.timestamp();
-    await this.db.query("UPDATE business_runs SET status=CASE WHEN status='queued' THEN 'running' ELSE status END,updated_at=? WHERE id=? AND status IN ('queued','running','failed')").run(at, id);
+    await this.db.query("UPDATE business_runs SET status=CASE WHEN status='queued' THEN 'running' ELSE status END,updated_at=? WHERE id=? AND status IN ('queued','running')").run(at, id);
     return this.getBusinessRun(id);
   }
 
@@ -912,12 +1004,24 @@ export class AsyncBusinessStore {
     return this.getBusinessRun(id);
   }
 
-  async completeUnitRun(id: string, status: string, outputs: string[] = [], error?: string): Promise<UnitRun | undefined> {
+  async completeUnitRun(id: string, status: string, outputs: string[] = [], error?: string, expectedSessionId?: string, artifacts: ArtifactInput[] = []): Promise<UnitRun | undefined> {
     const at = this.timestamp();
+    if (!["completed", "failed", "blocked", "waiting_resources", "cancelled"].includes(status)) return undefined;
     return this.atomic(async (transaction) => {
-      await transaction.query("UPDATE unit_runs SET status=?,outputs=?,error=?,updated_at=? WHERE id=?").run(status, json(outputs), error ?? null, at, id);
       const row = await transaction.query("SELECT * FROM unit_runs WHERE id=?").get(id) as any;
       if (!row) return undefined;
+      if (expectedSessionId && row.session_id !== expectedSessionId) return undefined;
+      if (!["queued", "running", "waiting_resources"].includes(String(row.status))) return undefined;
+      const committedArtifacts = status === "completed" ? artifacts : [];
+      for (const artifact of committedArtifacts) await this.createArtifactInTransaction(transaction, artifact);
+      const committedOutputs = status === "completed"
+        ? [...new Set([...outputs, ...committedArtifacts.map((artifact) => artifact.ref)])]
+        : outputs;
+      const updated = await transaction.query("UPDATE unit_runs SET status=?,outputs=?,error=?,updated_at=? WHERE id=? AND status IN ('queued','running','waiting_resources') AND (? IS NULL OR session_id=?)")
+        .run(status, json(committedOutputs), error ?? null, at, id, expectedSessionId ?? null, expectedSessionId ?? null);
+      if (!updated.changes) return undefined;
+      const unitStatus = status === "completed" ? "ready" : status === "failed" || status === "blocked" ? "blocked" : status === "cancelled" ? "pending" : "ready";
+      await transaction.query("UPDATE business_units SET status=?,updated_at=? WHERE id=?").run(unitStatus, at, row.unit_id);
       const unitRows = await transaction.query<{ status: string }>("SELECT status FROM unit_runs WHERE run_id=?").all(row.run_id);
       const runStatus = unitRows.some((item) => item.status === "failed" || item.status === "blocked")
         ? "failed"
@@ -925,7 +1029,7 @@ export class AsyncBusinessStore {
         ? "completed"
         : "running";
       await transaction.query("UPDATE business_runs SET status=?,updated_at=? WHERE id=? AND status NOT IN ('cancelled','completed')").run(runStatus, at, row.run_id);
-      const value = { id: row.id, runId: row.run_id, unitId: row.unit_id, status: row.status, sessionId: row.session_id ?? undefined, inputs: JSON.parse(row.inputs), outputs: JSON.parse(row.outputs), error: row.error ?? undefined, createdAt: row.created_at, updatedAt: row.updated_at } as UnitRun;
+      const value = { id: row.id, runId: row.run_id, unitId: row.unit_id, status, sessionId: row.session_id ?? undefined, inputs: JSON.parse(row.inputs), outputs: JSON.parse(json(committedOutputs)), error: error ?? undefined, createdAt: row.created_at, updatedAt: at } as UnitRun;
       await this.appendEventWith(transaction, runStatus === "completed" ? "run.completed" : runStatus === "failed" ? "run.failed" : "run.unit.completed", {
         runId: row.run_id, unitRunId: value.id, unitId: value.unitId, status: value.status, outputs: value.outputs, error: value.error,
       });
@@ -933,10 +1037,12 @@ export class AsyncBusinessStore {
     });
   }
 
-  async failForemanMessage(id: string, reason: string): Promise<ForemanEnvelope | undefined> {
+  async failForemanMessage(id: string, reason: string, claimToken?: string): Promise<ForemanEnvelope | undefined> {
     const at = this.timestamp();
-    await this.db.query("UPDATE foreman_outbox SET status='failed',completed_at=?,last_event_at=?,business_status='failed',business_reason=? WHERE id=? AND status IN ('queued','claimed')")
-      .run(at, at, reason, id);
+    const predicate = claimToken ? "id=? AND status='claimed' AND claim_token=?" : "id=? AND status IN ('queued','claimed')";
+    const params = claimToken ? [at, at, reason, id, claimToken] : [at, at, reason, id];
+    await this.db.query(`UPDATE foreman_outbox SET status='failed',completed_at=?,last_event_at=?,business_status='failed',business_reason=? WHERE ${predicate}`)
+      .run(...params);
     await this.appendEvent("foreman.message.failed", { id, reason });
     return this.getForemanMessage(id);
   }
@@ -965,6 +1071,8 @@ export class AsyncBusinessStore {
       refs: Array.isArray(input.refs) ? input.refs.filter((item): item is string => typeof item === "string") : [], source: String(input.source ?? "harness"), requiresAction: input.requiresAction !== false && input.requires_action !== false,
       dedupeKey, status: "queued", createdAt: this.timestamp(), updatedAt: this.timestamp(),
     };
+      await transaction.query("UPDATE unit_runs SET status='waiting_resources',error=?,updated_at=? WHERE id=? AND run_id=? AND status='running'")
+        .run(value.summary, value.updatedAt, value.unitRunId, value.runId);
       await transaction.query("INSERT INTO operator_foreman_signals(id,run_id,unit_run_id,unit_id,business_system_id,project_id,kind,severity,summary,detail,required_resource,requested_action,refs,source,requires_action,dedupe_key,status,foreman_inbox_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
         .run(value.id, value.runId, value.unitRunId, value.unitId, value.businessSystemId, value.projectId ?? null, value.kind, value.severity, value.summary, value.detail ?? null, value.requiredResource ?? null, value.requestedAction ?? null, json(value.refs), value.source, value.requiresAction ? 1 : 0, value.dedupeKey, value.status, null, value.createdAt, value.updatedAt);
       const message: TalkMessage = { id: this.uuid(), role: "operator", body: value.summary, metadata: { source: "operator", signal_id: value.id, signal_kind: value.kind, run_id: value.runId, unit_run_id: value.unitRunId, business_system_id: value.businessSystemId, project_id: value.projectId, refs: value.refs, detail: value.detail, required_resource: value.requiredResource, requested_action: value.requestedAction, requires_action: value.requiresAction }, createdAt: value.createdAt };
@@ -1089,6 +1197,15 @@ export class AsyncBusinessStore {
       .run(json(settings), this.timestamp(), id);
   }
 
+  async markHarnessVerification(id: string, state: string, reason?: string): Promise<Record<string, unknown> | undefined> {
+    const row = await this.db.query<{ settings?: string }>("SELECT settings FROM async_harness_profiles WHERE id=?").get(id);
+    if (!row) return undefined;
+    const settings = { ...parseJson(row.settings), verification: { state, reason, checkedAt: this.timestamp() } };
+    await this.db.query("UPDATE async_harness_profiles SET settings=?,updated_at=? WHERE id=?")
+      .run(json(settings), this.timestamp(), id);
+    return (await this.listHarnessProfiles()).find((profile) => profile.id === id);
+  }
+
   async ensureDeliverySchema(): Promise<void> {
     await this.db.exec("CREATE TABLE IF NOT EXISTS delivery_webhooks (id TEXT PRIMARY KEY,business_system_id TEXT NOT NULL,project_id TEXT,target_url TEXT NOT NULL,event_types TEXT NOT NULL,secret_ref TEXT NOT NULL,auth_kind TEXT NOT NULL,enabled INTEGER NOT NULL DEFAULT 1,max_attempts INTEGER NOT NULL DEFAULT 5,backoff_seconds INTEGER NOT NULL DEFAULT 30,timeout_seconds INTEGER NOT NULL DEFAULT 15,created_at TEXT NOT NULL,updated_at TEXT NOT NULL)");
     await this.db.exec("CREATE TABLE IF NOT EXISTS deliveries (id TEXT PRIMARY KEY,subscription_id TEXT NOT NULL,event_id TEXT NOT NULL,event_type TEXT NOT NULL,payload TEXT NOT NULL,status TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,next_attempt_at TEXT,last_error TEXT,response_status INTEGER,response_summary TEXT,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,UNIQUE(subscription_id,event_id))");
@@ -1123,7 +1240,7 @@ export class AsyncBusinessStore {
   }
 
   async listRecoverableDeliveries(): Promise<Array<Record<string, unknown>>> {
-    return this.db.query("SELECT * FROM deliveries WHERE status IN ('queued','delivering') ORDER BY created_at,id").all();
+    return this.db.query("SELECT * FROM deliveries WHERE status='delivering' OR (status='queued' AND (next_attempt_at IS NULL OR next_attempt_at <= ?)) ORDER BY created_at,id").all(this.timestamp());
   }
 
   async getDelivery(id: string): Promise<Record<string, unknown> | undefined> {

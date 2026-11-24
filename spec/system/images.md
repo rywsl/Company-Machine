@@ -241,7 +241,7 @@ GeoIP 请求失败、国家代码未知、候选全部失败或基础镜像不�
 | | `test_mcp_image_build` | 厂长会话（`source_repo` 为克隆）调用 `image_build`：取回克隆里的提交并构建成功；复核者的工具清单里没有 `image_build` |
 
 ```
-uv run python tools/harness.py pytest tests/acceptance/m6/test_m6_02_images.py
+bun run verify:bun
 ```
 
 断言：`out.failed == 0 && out.errors == 0 && out.skipped == 0 && out.passed >= 8`。

@@ -258,8 +258,8 @@ Plan 不合格不是上表的抛出路径：`compile_plan` 返回 `ok=False`，�
 | | `test_runtime_resolution_append_only` | 侧车里已有同键而链不同的行 → 抛 `RUN_PLAN_INVALID`，文件内容不变 |
 
 ```
-uv run python tools/harness.py pytest tests/acceptance/m4/test_m4_01_dynamic.py
-uv run python tools/harness.py pytest tests/acceptance/m4/test_m4_02_plan.py
+bun run verify:bun
+bun run verify:bun
 ```
 
 零失败、零跳过。

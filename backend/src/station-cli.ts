@@ -17,6 +17,7 @@ import { createBackup, restoreBackup, verifyBackup } from "./backup";
 import { tailEvents, type EventScope } from "./legacy/events";
 import { factoryStatus, renderMetrics } from "./legacy/status";
 import { ProviderError } from "./provider-errors";
+import { ServiceGateway, mcpManifest, openapiToTools } from "./legacy/service-gateway";
 
 export class CliUsageError extends Error {}
 
@@ -49,6 +50,8 @@ const commands = {
     "canary STATION [--timeout SECONDS]", "ls [--kind KIND] [--subject SUBJECT]", "show RESULT",
   ],
   backup: ["create DEST [--root ROOT] [--registry DIR] [--with-logs]", "verify DEST", "restore DEST --root NEW_ROOT"],
+  gateway: ["manifest OPENAPI [--allow OPERATION_ID]"] ,
+  instance: ["list [--station STATION] [--state STATE]", "restart INSTANCE_OR_STATION", "stop INSTANCE_OR_STATION"],
 };
 
 export function isStationScope(scope: string): scope is keyof typeof commands {
@@ -173,6 +176,7 @@ export async function runStationCli(argv: string[]): Promise<number> {
   }
   const registry = options.registry ?? process.env.FACTORY_REGISTRY ?? "registry";
   if (scope === "backup") return await runBackupCli(operation, args, root, options);
+  if (scope === "gateway") return await runGatewayCli(operation, args);
   const isPlanning = scope === "line" && operation === "plan";
   if (isPlanning && (args.length !== 1 || args[0].startsWith("--"))) throw new CliUsageError("Line id is required");
   if (isPlanning && !options.epoch && !readGovernedRegistry(root)) return printPlan(await loadSnapshot(registry), args[0]);
@@ -193,6 +197,7 @@ export async function runStationCli(argv: string[]): Promise<number> {
     if (scope === "approval") return await runApprovalCli(context, snapshots, operation, args);
     if (scope === "cache") return runCacheCli(context, operation, args);
     if (scope === "schedule") return await runScheduleCli(context, snapshots, operation, args, options);
+    if (scope === "instance") return await runInstanceCli(context, snapshots, operation, args, options);
     if (scope === "line") return await runLineCli(context, snapshots, operation, args, options);
     if (scope === "contract") return await runContractCli(context, snapshots, operation, args, options);
     if (scope === "bean" && operation === "lineage") {
@@ -237,7 +242,7 @@ export async function runStationCli(argv: string[]): Promise<number> {
     const snapshot = operation === "run"
       ? await snapshots.current()
       : await snapshots.saved(new JobStore(context.db, context.clock, context.ids).get(target).epoch);
-    const runner = new Runner(context, snapshot, await provider(options));
+    const runner = new Runner(context, snapshot, await provider(options), { gateway: new ServiceGateway(context, snapshot) });
     let id = target;
     let hit = false;
     if (operation === "run") {
@@ -314,7 +319,7 @@ async function runContractCli(context: Context, snapshots: RegistrySelection, op
     throw new CliUsageError(`unknown contract command: ${operation}`);
   }
   const snapshot = await snapshots.current();
-  const contract = new ContractRunner(new Runner(context, snapshot, await provider(options)));
+  const contract = new ContractRunner(new Runner(context, snapshot, await provider(options), { gateway: new ServiceGateway(context, snapshot) }));
   if (operation === "ls") {
     const fields = readOptions(args, ["--kind", "--subject"]);
     const kind = fields.has("--kind") ? required(fields, "--kind") : undefined;
@@ -417,15 +422,17 @@ async function runBackupCli(operation: string, args: string[], root: string, opt
 async function runScheduleCli(context: Context, snapshots: RegistrySelection, operation: string, args: string[], options: Options): Promise<number> {
   const snapshot = await snapshots.current();
   const runtime = await provider(options);
-  const runner = new Runner(context, snapshot, runtime);
+  const runner = new Runner(context, snapshot, runtime, { gateway: new ServiceGateway(context, snapshot) });
   const scheduler = new Scheduler(context, snapshot, runner, {
-    resolveRunner: async (epoch) => new Runner(context, await snapshots.saved(epoch), runtime),
+    resolveRunner: async (epoch) => { const saved = await snapshots.saved(epoch); return new Runner(context, saved, runtime, { gateway: new ServiceGateway(context, saved) }); },
   });
   const by = process.env.FACTORY_HUMAN_BY ?? "human";
   if (operation === "tick") {
     const fields = readOptions(args, ["--config"]);
     scheduler.loadConfig(fields.has("--config") ? required(fields, "--config") : undefined);
-    console.log(canonicalJson(await scheduler.tick()));
+    await runner.instances.recover();
+    const instances = await runner.instances.reconcile(snapshot);
+    console.log(canonicalJson({ ...(await scheduler.tick()), instances }));
   } else if (operation === "enqueue" && args.length && args.every((arg) => !arg.startsWith("--"))) {
     scheduler.enqueue(args);
     console.log(canonicalJson(scheduler.queued()));
@@ -443,6 +450,39 @@ async function runScheduleCli(context: Context, snapshots: RegistrySelection, op
     if (options.json) console.log(canonicalJson({ id, quarantined: scheduler.isQuarantined(id) }));
   } else throw new CliUsageError(`unknown schedule command or invalid arguments: ${operation}`);
   return 0;
+}
+
+async function runInstanceCli(context: Context, snapshots: RegistrySelection, operation: string, args: string[], options: Options): Promise<number> {
+  const snapshot = await snapshots.current();
+  const runtime = await provider(options);
+  const runner = new Runner(context, snapshot, runtime, { gateway: new ServiceGateway(context, snapshot) });
+  const instances = runner.instances as typeof runner.instances & {
+    restart?: (ref: string) => Promise<unknown>;
+  };
+  await instances.recover();
+  const print = (value: unknown) => console.log(canonicalJson(value));
+  if (operation === "list") {
+    const fields = readOptions(args, ["--station", "--state"]);
+    const station = fields.has("--station") ? required(fields, "--station") : undefined;
+    const state = fields.has("--state") ? required(fields, "--state") : undefined;
+    const allowed = ["starting", "ready", "busy", "failed", "crashed", "stopped"];
+    if (state !== undefined && !allowed.includes(state)) throw new CliUsageError("Invalid instance state");
+    const rows = instances.list(station, { includeStopped: true }).filter((record) => state === undefined || record.state === state);
+    print(rows);
+    return 0;
+  }
+  if (operation === "restart" || operation === "stop") {
+    if (args.length !== 1 || args[0].startsWith("--")) throw new CliUsageError("Instance id or station is required");
+    const ref = args[0];
+    if (operation === "restart") {
+      if (typeof instances.restart !== "function") throw new FactoryError("INSTANCE_UNSUPPORTED", "实例重启尚未接入");
+      print(await instances.restart(ref));
+    } else {
+      print(await instances.stop(ref));
+    }
+    return 0;
+  }
+  throw new CliUsageError(`unknown instance command: ${operation}`);
 }
 
 async function runLineCli(context: Context, snapshots: RegistrySelection, operation: string, args: string[], options: Options): Promise<number> {
@@ -480,7 +520,7 @@ async function runLineCli(context: Context, snapshots: RegistrySelection, operat
   const snapshot = operation === "exec"
     ? await snapshots.saved(store.get(target).epoch)
     : operation === "run" ? await snapshots.forLine(target, lineInputs) : await snapshots.current();
-  const lines = new LineRunner(new Runner(context, snapshot, await provider(options)));
+  const lines = new LineRunner(new Runner(context, snapshot, await provider(options), { gateway: new ServiceGateway(context, snapshot) }));
   if (operation === "rebuild") {
     print(lines.rebuild(target, by));
     return 0;
@@ -520,4 +560,17 @@ function runEventsCli(root: string, args: string[], scope?: EventScope): number 
     if (error instanceof FactoryError && error.code === "EVENTS_QUERY_INVALID") throw new CliUsageError(error.message);
     throw error;
   }
+}
+
+async function runGatewayCli(operation: string, args: string[]): Promise<number> {
+  if (operation !== "manifest") throw new CliUsageError(`unknown gateway command: ${operation}`);
+  const [document, ...rest] = args;
+  if (!document || document.startsWith("--")) throw new CliUsageError("OpenAPI document is required");
+  const fields = readOptions(rest, ["--allow"]);
+  let parsed: unknown;
+  try { parsed = JSON.parse(await Bun.file(document).text()); }
+  catch { throw new CliUsageError("OpenAPI document must be readable JSON"); }
+  const tools = openapiToTools(parsed, fields.has("--allow") ? fields.get("--allow") : undefined);
+  console.log(canonicalJson(mcpManifest(tools)));
+  return 0;
 }

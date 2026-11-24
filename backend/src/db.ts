@@ -378,6 +378,7 @@ export class SqliteStore {
     this.addColumnIfMissing("foreman_outbox", "business_status", "TEXT NOT NULL DEFAULT 'not_started'");
     this.addColumnIfMissing("foreman_outbox", "business_reason", "TEXT");
     this.addColumnIfMissing("foreman_outbox", "queue_seq", "INTEGER");
+    this.addColumnIfMissing("foreman_outbox", "claim_token", "TEXT");
     this.backfillForemanQueueSequence();
     const queueMax = Number(this.db.query<{ value: number }>("SELECT COALESCE(MAX(queue_seq),0) AS value FROM foreman_outbox").get()?.value ?? 0);
     this.db.query("UPDATE business_sequences SET value=? WHERE name=? AND value<?").run(queueMax, "foreman_outbox", queueMax);
@@ -1292,13 +1293,19 @@ export class SqliteStore {
       .run(sessionId, id, ownerToken);
   }
 
-  runningUnitRunOwners(scope: string): Array<UnitRunOwner & { unitRunId: string }> {
-    return this.db.query<UnitRunOwner & { unitRunId: string }>(`
+  runningUnitRunOwners(scope?: string): Array<UnitRunOwner & { unitRunId: string }> {
+    const query = scope === undefined ? `
+      SELECT owner.unit_run_id AS unitRunId, owner.token, owner.scope, owner.pid
+      FROM unit_run_owners AS owner JOIN unit_runs AS unit ON unit.id=owner.unit_run_id
+      WHERE unit.status='running'
+      ORDER BY owner.unit_run_id
+    ` : `
       SELECT owner.unit_run_id AS unitRunId, owner.token, owner.scope, owner.pid
       FROM unit_run_owners AS owner JOIN unit_runs AS unit ON unit.id=owner.unit_run_id
       WHERE owner.scope=? AND unit.status='running'
       ORDER BY owner.unit_run_id
-    `).all(scope);
+    `;
+    return (scope === undefined ? this.db.query<UnitRunOwner & { unitRunId: string }>(query).all() : this.db.query<UnitRunOwner & { unitRunId: string }>(query).all(scope));
   }
 
   ownsRunningUnitRun(id: string, token: string): boolean {
@@ -1974,10 +1981,10 @@ export class SqliteStore {
     `).all(...messageIds).map((row: any) => this.foremanEnvelopeFromRow(row));
   }
 
-  claimForemanMessage(id: string): ForemanEnvelope | undefined {
+  claimForemanMessage(id: string, claimToken = randomUuid()): ForemanEnvelope | undefined {
     const claimedAt = this.timestamp();
-    const changed = this.db.query("UPDATE foreman_outbox SET status='claimed',claimed_at=?,started_at=COALESCE(started_at,?),last_event_at=?,business_status='in_progress',business_reason=NULL WHERE id=? AND status='queued'")
-      .run(claimedAt, claimedAt, claimedAt, id);
+    const changed = this.db.query("UPDATE foreman_outbox SET status='claimed',claim_token=?,claimed_at=?,started_at=COALESCE(started_at,?),last_event_at=?,business_status='in_progress',business_reason=NULL WHERE id=? AND status='queued'")
+      .run(claimToken, claimedAt, claimedAt, claimedAt, id);
     if (!changed.changes) return undefined;
     const row = this.db.query("SELECT * FROM foreman_outbox WHERE id=?").get(id) as any;
     if (!row) return undefined;
@@ -2014,14 +2021,15 @@ export class SqliteStore {
     session?: { profileId: string; sessionId: string };
     businessStatus?: ForemanEnvelope["businessStatus"];
     businessReason?: string;
+    claimToken?: string;
   }): Event[] {
     return this.db.transaction(() => {
       const completedAt = this.timestamp();
-      const current = this.db.query<{ started_at: string | null; queued_at: string | null; created_at: string }>("SELECT started_at,queued_at,created_at FROM foreman_outbox WHERE id=? AND status='claimed'").get(id);
+      const current = this.db.query<{ started_at: string | null; queued_at: string | null; created_at: string }>("SELECT started_at,queued_at,created_at FROM foreman_outbox WHERE id=? AND status='claimed' AND (? IS NULL OR claim_token=?)").get(id, result.claimToken ?? null, result.claimToken ?? null);
       if (!current) return [];
       const elapsedMs = elapsedMilliseconds(current.started_at ?? current.queued_at ?? current.created_at, completedAt);
-      const completed = this.db.query("UPDATE foreman_outbox SET status='done',completed_at=?,last_event_at=?,elapsed_ms=?,business_status=?,business_reason=? WHERE id=? AND status='claimed'")
-        .run(completedAt, completedAt, elapsedMs, result.businessStatus ?? "no_change", result.businessReason ?? null, id);
+      const completed = this.db.query("UPDATE foreman_outbox SET status='done',completed_at=?,last_event_at=?,elapsed_ms=?,business_status=?,business_reason=? WHERE id=? AND status='claimed' AND (? IS NULL OR claim_token=?)")
+        .run(completedAt, completedAt, elapsedMs, result.businessStatus ?? "no_change", result.businessReason ?? null, id, result.claimToken ?? null, result.claimToken ?? null);
       if (!completed.changes) return [];
       this.db.query("UPDATE operator_foreman_signals SET status='resolved',updated_at=? WHERE foreman_inbox_id=? AND status IN ('queued','acknowledged')").run(completedAt, id);
       const events: Event[] = [];
@@ -2059,30 +2067,34 @@ export class SqliteStore {
     }).immediate();
   }
 
-  completeForemanMessage(id: string): ForemanEnvelope | undefined {
+  completeForemanMessage(id: string, claimToken?: string): ForemanEnvelope | undefined {
     const completedAt = this.timestamp();
     const current = this.db.query<{ started_at: string | null; queued_at: string | null; created_at: string }>(
-      "SELECT started_at,queued_at,created_at FROM foreman_outbox WHERE id=? AND status IN ('queued','claimed')",
-    ).get(id);
+      claimToken ? "SELECT started_at,queued_at,created_at FROM foreman_outbox WHERE id=? AND status='claimed' AND claim_token=?" : "SELECT started_at,queued_at,created_at FROM foreman_outbox WHERE id=? AND status IN ('queued','claimed')",
+    ).get(...(claimToken ? [id, claimToken] : [id]));
     if (!current) return undefined;
     const elapsedMs = elapsedMilliseconds(current.started_at ?? current.queued_at ?? current.created_at, completedAt);
-    this.db.query("UPDATE foreman_outbox SET status='done', completed_at=?, last_event_at=?, elapsed_ms=?, business_status='no_change' WHERE id=? AND status IN ('queued','claimed')")
-      .run(completedAt, completedAt, elapsedMs, id);
+    const update = claimToken
+      ? this.db.query("UPDATE foreman_outbox SET status='done', completed_at=?, last_event_at=?, elapsed_ms=?, business_status='no_change' WHERE id=? AND status='claimed' AND claim_token=?")
+      : this.db.query("UPDATE foreman_outbox SET status='done', completed_at=?, last_event_at=?, elapsed_ms=?, business_status='no_change' WHERE id=? AND status IN ('queued','claimed')");
+    update.run(...(claimToken ? [completedAt, completedAt, elapsedMs, id, claimToken] : [completedAt, completedAt, elapsedMs, id]));
     this.db.query("UPDATE operator_foreman_signals SET status='resolved',updated_at=? WHERE foreman_inbox_id=? AND status IN ('queued','acknowledged')").run(completedAt, id);
     const row = this.db.query("SELECT * FROM foreman_outbox WHERE id=?").get(id) as any;
     return row ? this.foremanEnvelopeFromRow(row) : undefined;
   }
 
-  failForemanMessage(id: string, failure?: { sessionId: string; harness: string; reason: string }): Event | undefined {
+  failForemanMessage(id: string, failure?: { sessionId: string; harness: string; reason: string }, claimToken?: string): Event | undefined {
     return this.db.transaction(() => {
       const completedAt = this.timestamp();
       const current = this.db.query<{ started_at: string | null; queued_at: string | null; created_at: string; message_id: string; status: string }>(
-        "SELECT started_at,queued_at,created_at,message_id,status FROM foreman_outbox WHERE id=?",
-      ).get(id);
+        claimToken ? "SELECT started_at,queued_at,created_at,message_id,status FROM foreman_outbox WHERE id=? AND claim_token=?" : "SELECT started_at,queued_at,created_at,message_id,status FROM foreman_outbox WHERE id=?",
+      ).get(...(claimToken ? [id, claimToken] : [id]));
       if (!current || current.status !== "claimed") return undefined;
       const elapsedMs = elapsedMilliseconds(current.started_at ?? current.queued_at ?? current.created_at, completedAt);
-      this.db.query("UPDATE foreman_outbox SET status='failed', completed_at=?, last_event_at=?, elapsed_ms=?, business_status='failed', business_reason=? WHERE id=? AND status='claimed'")
-        .run(completedAt, completedAt, elapsedMs, failure?.reason ?? "official-harness-failed", id);
+      const update = claimToken
+        ? this.db.query("UPDATE foreman_outbox SET status='failed', completed_at=?, last_event_at=?, elapsed_ms=?, business_status='failed', business_reason=? WHERE id=? AND status='claimed' AND claim_token=?")
+        : this.db.query("UPDATE foreman_outbox SET status='failed', completed_at=?, last_event_at=?, elapsed_ms=?, business_status='failed', business_reason=? WHERE id=? AND status='claimed'");
+      update.run(...(claimToken ? [completedAt, completedAt, elapsedMs, failure?.reason ?? "official-harness-failed", id, claimToken] : [completedAt, completedAt, elapsedMs, failure?.reason ?? "official-harness-failed", id]));
       const row = { message_id: current.message_id };
       if (!row || !failure) return undefined;
       this.db.query("UPDATE operator_foreman_signals SET status='acknowledged',updated_at=? WHERE foreman_inbox_id=? AND status='queued'").run(completedAt, id);
@@ -2299,4 +2311,3 @@ export class SqliteStore {
     }
   }
 }
-

@@ -1,4 +1,4 @@
-> **Migration notice.** The active control plane uses Bun + TypeScript with Podman or headless Kiri. This translated document retains historical Python milestone examples. Use the active English or Chinese guides for current commands.
+> **Migration notice.** This translation follows the active Bun + TypeScript entry points. Use the active English or Chinese guides for current commands.
 
 [English](../en/getting-started.md) | **日本語** | [한국어](../ko/getting-started.md) | [Français](../fr/getting-started.md) | [Deutsch](../de/getting-started.md) | [Español](../es/getting-started.md) | [Português (BR)](../pt-BR/getting-started.md) | [Русский](../ru/getting-started.md) | [简体中文](../zh-CN/getting-started.md)
 
@@ -12,7 +12,7 @@
 
 | ツール | 用途 | 備考 |
 |---|---|---|
-| Python 3.12+ | すべて | |
+| Bun 1.3.14 | active control plane |
 | [uv](https://docs.astral.sh/uv/) | 依存関係と仮想環境の管理 | `uv sync` でランタイムと開発グループを入れる |
 | Docker | 既定の `docker` プロバイダー、Docker テスト層、`serve` | このガイドでは任意 |
 | Claude Code / Codex | 実際のエージェントステーション | 任意。テストは `tests/fakes/fake_agent.py` を使う |
@@ -26,8 +26,8 @@ git clone https://github.com/rywsl/Company-Machine.git
 cd Company-Machine
 uv sync
 
-uv run factory --version                   # コントロールプレーン CLI
-uv run mrl --version                       # MRL ツールキット（"mrl 1.0.0" と表示）
+bun run factory --version                   # コントロールプレーン CLI
+bun run mrl --version                       # MRL ツールキット（"mrl 1.0.0" と表示）
 bun run verify:bun     # check spec and implementation consistency before commit or push
 ```
 
@@ -45,11 +45,11 @@ bun run verify:bun
 W=/tmp/mao-demo                            # 任意の一時ディレクトリ
 mkdir -p $W && cp -r tests/fixtures/registry-m2 $W/registry
 
-uv run python -c "import json; from tests.fakes.fakelib import local_commands; print(json.dumps(local_commands()))" > $W/commands.json
+bun run tools/verify-runtime.ts
 
 export FACTORY_ROOT=$W/factory             # 状態：SQLite、CAS、job の作業領域
 export FACTORY_REGISTRY=$W/registry        # 構造：Spec 群
-F="uv run factory --provider local --local-commands $W/commands.json"
+F="bun run factory --provider local --local-commands $W/commands.json"
 ```
 
 最初のステーション `write@1` は fake agent が操作します。その振る舞いはタスク Bean の `task.json` で決まります。このスクリプトは下書きを 1 つ書くだけです。
@@ -110,7 +110,7 @@ tools/factory/bin/  factoryctl。サンドボックスにマウントされる
 既定のプロバイダーは `docker` です。テストイメージを一度ビルドしたら、`--provider local` を外すだけです。
 
 ```bash
-uv run python tools/build_test_images.py   # mao-test/<名前>:dev をビルドし、image ID を表示
+bun run build:test-images   # mao-test/<名前>:dev をビルドし、image ID を表示
 bun run verify:bun     # check spec and implementation consistency before commit or push
 ```
 
@@ -124,10 +124,10 @@ Docker では、各ステーションが 1 つのコンテナとして動きま�
 ## 7. 無人運転
 
 ```bash
-uv run factory serve               # 1 つのプロセスで：トリガー、run、job、ガバナンス、監査、カナリア、ウェイクチケット
-uv run factory serve --once        # 1 ティックだけ。cron やデバッグに便利
-uv run factory console             # 読み取り専用 Web コンソール http://127.0.0.1:8090
-uv run factory metrics             # Prometheus テキスト形式
+bun run factory serve               # 1 つのプロセスで：トリガー、run、job、ガバナンス、監査、カナリア、ウェイクチケット
+bun run factory serve --once        # 1 ティックだけ。cron やデバッグに便利
+bun run factory console             # 読み取り専用 Web コンソール http://127.0.0.1:8090
+bun run factory metrics             # Prometheus テキスト形式
 ```
 
 コンソールは `127.0.0.1` にのみバインドし、`$FACTORY_ROOT/console.token` のトークンが必要です。

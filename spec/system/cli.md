@@ -48,7 +48,7 @@ Registry 检查独立于工厂存储执行。检查通过时退出码为 `0`，�
 
 ## 1. 目的与范围
 
-以下章节保留历史 Python M1 CLI 契约。活动 Bun 命令见第 0 章。
+以下章节保留历史 M1 CLI 契约。活动 Bun 命令见第 0 章。
 
 **做什么（M1）**
 
@@ -144,7 +144,7 @@ CLI 不发明新的业务错误码。它把下层的 `FactoryError.code` 放进 
 
 ## 7. 验收测试
 
-文件：`removed/python/tests/acceptance/m1/test_m1_09_cli.py`。
+活动验收文件位于 `backend/tests/cli.test.ts`。
 
 | 测试 | 验证 |
 |---|---|

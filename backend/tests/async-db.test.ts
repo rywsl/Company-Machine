@@ -29,7 +29,7 @@ test("AsyncBusinessStore keeps business and Foreman talk operations Promise-only
     expect((await store.listForemanInbox()).map(({ id }) => id)).toEqual([queued.envelope.id]);
     expect((await store.claimForemanMessage(queued.envelope.id))?.status).toBe("claimed");
     expect((await store.completeForemanMessage(queued.envelope.id))?.status).toBe("done");
-    expect((await store.eventsAfter()).map(({ type }) => type)).toEqual(["run.created", "run.completed", "artifact.created", "talk.message.created", "foreman.message.queued"]);
+    expect((await store.eventsAfter()).map(({ type }) => type)).toEqual(["run.created", "run.completed", "secret.available", "artifact.created", "talk.message.created", "foreman.message.queued", "foreman.message.claimed", "foreman.message.completed"]);
   } finally { await store.close(); }
 });
 
@@ -78,5 +78,45 @@ test("AsyncBusinessStore keeps conversion identity idempotent and business-scope
     expect(isolated.id).not.toBe(first.id);
     expect(await store.listBusinessConversions("system-a")).toHaveLength(1);
     expect((await store.eventsAfter()).filter(({ type }) => type === "conversion.completed")).toHaveLength(1);
+  } finally { await store.close(); }
+});
+
+test("AsyncBusinessStore preserves run inputs and fails runs without executable units", async () => {
+  const provider = new BunSqliteStateProvider({ dsn: "sqlite://:memory:" });
+  const store = await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(provider));
+  try {
+    const empty = await store.createBusinessSystem({ name: "Empty system" });
+    expect((await store.createBusinessRunResult({ businessSystemId: empty.id })).run.status).toBe("failed");
+
+    const system = await store.createBusinessSystem({ name: "Input system" });
+    const project = await store.createProject({ businessSystemId: system.id, name: "Input project" });
+    const unit = await store.createBusinessUnit({ id: "input-unit", businessSystemId: system.id, projectId: project.id, kind: "operator", name: "Input operator", status: "ready", metadata: {} });
+    const result = await store.createBusinessRunResult({ businessSystemId: system.id, inputs: ["material://input"] });
+    expect(result.run.status).toBe("queued");
+    expect((await store.listUnitRuns(result.run.id))[0]?.inputs).toEqual(["material://input"]);
+    expect((await store.listUnitRuns(result.run.id))[0]?.unitId).toBe(unit.id);
+  } finally { await store.close(); }
+});
+
+test("AsyncBusinessStore commits Operator records only with a completed UnitRun", async () => {
+  const provider = new BunSqliteStateProvider({ dsn: "sqlite://:memory:" });
+  const store = await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(provider));
+  try {
+    const system = await store.createBusinessSystem({ name: "Atomic records" });
+    const project = await store.createProject({ businessSystemId: system.id, name: "Atomic project" });
+    const unit = await store.createBusinessUnit({ id: "atomic-unit", businessSystemId: system.id, projectId: project.id, kind: "operator", name: "Operator", status: "ready", metadata: {} });
+    const failedRun = await store.createBusinessRun({ businessSystemId: system.id });
+    const failedUnitRun = await store.createUnitRun({ runId: failedRun.id, unitId: unit.id });
+    await store.claimUnitRun(failedRun.id, unit.id, "failed-session");
+    const record = { projectId: project.id, recordType: "artifact" as const, kind: "report", ref: "artifact://failed", status: "sealed", metadata: {} };
+    expect((await store.completeUnitRun(failedUnitRun.id, "failed", [], "harness-failed", "failed-session", [record]))?.status).toBe("failed");
+    expect(await store.listArtifacts(project.id)).toEqual([]);
+    expect((await store.eventsAfter()).some(({ type }) => type === "artifact.created")).toBe(false);
+
+    const successfulRun = await store.createBusinessRun({ businessSystemId: system.id });
+    const successfulUnitRun = await store.createUnitRun({ runId: successfulRun.id, unitId: unit.id });
+    await store.claimUnitRun(successfulRun.id, unit.id, "successful-session");
+    expect((await store.completeUnitRun(successfulUnitRun.id, "completed", [], undefined, "successful-session", [record]))?.outputs).toEqual([record.ref]);
+    expect((await store.listArtifacts(project.id)).map(({ ref }) => ref)).toEqual([record.ref]);
   } finally { await store.close(); }
 });

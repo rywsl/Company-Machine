@@ -230,11 +230,10 @@ S3 凭据只在签名请求时从环境读取。请求头、签名字符串、�
 
 验收覆盖默认本地模式离线、provider 选择、外部 provider 配置缺失、OpenBao HTTP 错误、S3 摘要校验、SQL 命令不可用和切换保护。
 
-历史后端验收的组件归属如下。它们保留在归档 Python 目录中作为兼容要求来源，是否已经有 Bun 等价证据由 `spec/system/testing.md` 的历史映射表单独决定。
+历史后端验收的组件归属如下。活动后端行为由 Bun 验收覆盖。
 
 | 历史验收文件 | 组件验收 obligation |
 | --- | --- |
-| `removed/python/tests/acceptance/m4/test_m4_04_backends.py` | `test_context_open_ignores_cloud_env`、`test_s3_put_get_roundtrip`、`test_cas_conflict`、`test_blob_path_is_local_file`、`test_config_rejects_inline_secret`、`test_psql_missing`、`test_placeholder_not_concatenated`、`test_migrate_verify_and_pointer`、`test_migrate_failure_keeps_pointer`、`test_pragma_not_sent`、`test_no_third_party_import` |
 
 ### 7.1 错误语义
 

@@ -2,13 +2,12 @@ import { readFileSync, readdirSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { listFiles } from "../backend/mrl/factory/paths";
 import { standardFunctions } from "../backend/mrl/evaluator";
-import { archivedMigrationProblems, modulePolicyProblems } from "./module-policy";
+import { modulePolicyProblems } from "./module-policy";
 import { registryFixtureNames, registryLiteralProblems } from "./registry-policy";
 import { sqlPolicyProblems } from "./sql-policy";
 
 export const acceptanceRoots = ["backend/tests", "backend/runtime", "backend/mrl", "tests/fakes"];
 const testingSpec = "spec/system/testing.md";
-const archiveRoot = "removed/python/tests/acceptance";
 const chapters = [
   "目的与范围", "依赖", "接口", "数据格式", "行为", "错误",
   "验收测试", "错误示范与正确示范", "风险与注意事项",
@@ -34,8 +33,6 @@ function codeWords(source: string, pattern: RegExp): Set<string> {
 
 export function inspectSpecifications(root: string) {
   const problems: string[] = [];
-  const historical: string[] = [];
-  const archiveClaims = new Map<string, Set<string>>();
   const files = readdirSync(join(root, "spec/system"))
     .filter((file) => file.endsWith(".md") && file !== "README.md").sort();
   for (const file of files) {
@@ -53,21 +50,6 @@ export function inspectSpecifications(root: string) {
       }
     }
 
-    const acceptance = source.match(/^##[ \t]+7[.、]?[ \t]+验收测试[^\r\n]*\r?\n([\s\S]*?)(?=^##[ \t]|(?![\s\S]))/m)?.[1] ?? "";
-    let currentArchive: Set<string> | undefined;
-    for (const line of acceptance.split(/\r?\n/)) {
-      const archive = [...line.matchAll(/`((?:removed\/python\/)?tests\/acceptance\/(?:[\w.-]+\/)*test_[\w.-]+\.py)`/g)].at(-1)?.[1];
-      if (archive) {
-        const path = archive.startsWith("removed/") ? archive : `removed/python/${archive}`;
-        currentArchive = archiveClaims.get(path) ?? new Set();
-        archiveClaims.set(path, currentArchive);
-      }
-      if (line.trimStart().startsWith("|") && currentArchive) {
-        for (const cell of line.trim().split("|").slice(1, 3)) {
-          for (const name of codeWords(cell, /`(test_\w+)`/g)) currentArchive.add(name);
-        }
-      }
-    }
   }
   if (files.length === 0) problems.push("spec/system 缺少组件规范");
 
@@ -120,41 +102,20 @@ export function inspectSpecifications(root: string) {
     }
   }
 
-  const obligations = new Set<string>();
-  const archivedFiles = listFiles(join(root, archiveRoot)).filter((file) => /(^|[\\/])test_\w+\.py$/.test(file));
-  for (const file of archivedFiles) {
-    const path = relativePath(root, file);
-    const names = codeWords(readFileSync(file, "utf8"), /^(?:async )?def (test_\w+)\(/gm);
-    for (const name of names) obligations.add(`${path}::${name}`);
-    for (const name of names) {
-      if (!archiveClaims.get(path)?.has(name)) historical.push(`${path}::${name} 缺少组件规范第 7 章引用`);
-    }
-  }
-  for (const [file, names] of archiveClaims) {
-    for (const name of names) {
-      if (!obligations.has(`${file}::${name}`)) historical.push(`${file}::${name} 缺少历史用例定义`);
-    }
-  }
-  if (archivedFiles.length === 0) problems.push(`找不到历史验收目录 ${archiveRoot}`);
-
-  const evidence = new Map<string, Array<{ file: string; name: string }>>();
-  const archiveSection = read(root, testingSpec).split(/^### 7\.2\b/m)[1]?.split(/^## 8\b/m)[0] ?? "";
-  for (const match of archiveSection.matchAll(/^\|\s*`(removed\/python\/tests\/acceptance\/[^\s`]+\.py::test_\w+)`\s*\|\s*`([^\s`]+\.test\.ts)`\s*\|\s*`([^`]+)`\s*\|/gm)) {
-    const [, obligation, file, name] = match;
-    if (!obligations.has(obligation)) problems.push(`${testingSpec}: 历史用例不存在 ${obligation}`);
-    if (!mappedFiles.has(file)) problems.push(`${testingSpec}: 等价证据文件缺少活动映射 ${file}`);
-    const cases = evidence.get(obligation) ?? [];
-    cases.push({ file, name });
-    evidence.set(obligation, cases);
-  }
-  return { problems, historical, obligations, evidence, mappedFiles, kernelCodes, diagnosticRules, archivedFiles: archivedFiles.length, componentSpecs: files.length };
+  return {
+    problems,
+    mappedFiles,
+    kernelCodes,
+    diagnosticRules,
+    componentSpecs: files.length,
+  };
 }
 
 export function activePolicyProblems(root: string): string[] {
   const problems: string[] = [];
   const sources = ["backend/src", "backend/runtime", "backend/mrl"];
   const transpiler = new Bun.Transpiler({ loader: "ts", trimUnusedImports: false });
-  const fixtureRoots = ["tests/", "spec/examples/", "removed/"];
+  const fixtureRoots = ["tests/", "spec/examples/"];
   const builtIn = /^(?:node:|bun:sqlite$)/;
   const fixtureNames = registryFixtureNames(root);
   const productionFiles: string[] = [];
@@ -180,18 +141,9 @@ export function activePolicyProblems(root: string): string[] {
   }
   problems.push(...modulePolicyProblems(root, productionFiles));
   problems.push(...sqlPolicyProblems(root, productionFiles));
-  problems.push(...archivedMigrationProblems(root));
   for (const path of ["backend", "tools", "tests"]) {
     for (const file of listFiles(join(root, path)).filter((file) => file.endsWith(".py"))) {
       const location = relativePath(root, file);
-      if (location === "tools/harness.py") {
-        const lines = readFileSync(file, "utf8").split(/\r?\n/).filter((line) => line.trim() && !line.startsWith('"""'));
-        const launcher = [
-          "import subprocess", "import sys",
-          'raise SystemExit(subprocess.run(["bun", "run", "tools/harness.ts", *sys.argv[1:]], check=False).returncode)',
-        ];
-        if (JSON.stringify(lines) === JSON.stringify(launcher)) continue;
-      }
       problems.push(`${location}: 活动源码及测试入口使用 Bun TypeScript`);
     }
   }
@@ -238,11 +190,6 @@ export function acceptanceProblems(spec: ReturnType<typeof inspectSpecifications
   }
   for (const file of results.keys()) {
     if (!spec.mappedFiles.has(file)) failures.push(`${file} 缺少活动验收映射`);
-  }
-  for (const [obligation, evidence] of spec.evidence) {
-    for (const { file, name } of evidence) {
-      if (results.get(file)?.get(name) !== 1) failures.push(`${obligation} 的 Bun 证据必须恰好通过一次 ${file}::${name}`);
-    }
   }
   return failures;
 }

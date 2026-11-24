@@ -49,6 +49,16 @@ test("scoped credentials cannot cross business systems or mutate global control"
     expect((await app.fetch(new Request(`http://localhost/api/v1/business-systems/${allowed.id}/runs`, {
       method: "POST", headers, body: JSON.stringify({ dispatch: false }),
     }))).status).toBe(403);
+    app.store.addArtifact({ projectId: allowedProject.id, recordType: "material", kind: "allowed", ref: "material://allowed", metadata: {}, status: "sealed" });
+    app.store.addArtifact({ projectId: deniedProject.id, recordType: "material", kind: "denied", ref: "material://denied", metadata: {}, status: "sealed" });
+    process.env.MAO_AUTH_SCOPES_JSON = JSON.stringify({
+      "scope-token": { role: "viewer", projects: [allowedProject.id] },
+    });
+    const projectAssets = await app.fetch(new Request("http://localhost/api/web/assets", { headers: { authorization: "Bearer scope-token" } }));
+    expect(projectAssets.status).toBe(200);
+    const projectAssetBody = await projectAssets.json() as Array<{ ref: string }>;
+    expect(projectAssetBody.map(({ ref }) => ref)).toEqual(["material://allowed"]);
+    expect((await app.fetch(new Request(`http://localhost/api/web/graph?scope=workarea&workarea=${allowed.id}`, { headers: { authorization: "Bearer scope-token" } }))).status).toBe(403);
     const missingCsrf = { authorization: "Bearer scope-token", "content-type": "application/json" };
     expect((await app.fetch(new Request(`http://localhost/api/v1/business-systems/${allowed.id}/graph`, {
       method: "POST", headers: missingCsrf, body: JSON.stringify({ graph: { nodes: [], edges: [] } }),

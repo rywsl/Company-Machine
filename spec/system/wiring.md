@@ -41,7 +41,7 @@ Bun 连接器入口见 `connectors.md`。`factory receipt void` 的 `--by` 可�
 |---|---|
 | `connectors.md` | `ReceiptStore`、`Claim`、`receipt.json`、核验配方约定 4.3、事件 4.4、错误码 |
 | `runner.md`、`jobs` | job 状态机、`_materialize` 的输入布局、`job.json` |
-| `factoryctl.md` | `factoryctl` 子命令约定（标准库、Python 3.8、退出码 2） |
+| `factoryctl.md` | `factoryctl` 子命令约定（Bun 客户端、退出码 2） |
 | `egress.md` | Sink 执行与核验共用的出网计划与秘密注入 |
 | `cache.md` | `JobCache`、`CACHEABLE_ROLES`、`material` / `lookup` / `bind` |
 | `closure.md` 5.3 | `open_runner` 装网关 |
@@ -158,7 +158,7 @@ Source 工位封存的每个 Bean，其 `bean.sealed` 事件的 `data` 在 `{bea
    Sink 不收货、不会进入 `REJECTED`；封存时是否附带空的出厂检验报告由实现决定。
 6. **崩溃恢复**：处于 `GATING` 的 Sink job，回执为 `published` 时从第 5 步重新核验；回执已是 `verified` 时直接封存。
 7. **`verify` 的实现**按第 4.2 节，在新沙箱里运行，不得读取执行沙箱的文件系统，不得根据回执内容或工位名在宿主上自行判断。回执状态不是 `published`、`verified`、`failed` 时抛 `RECEIPT_STATE_INVALID`（`op = "verify"`）。
-8. **`factoryctl receipt`**按第 4.1 节；它是沙箱内 `factoryctl` 的子命令，只用标准库、兼容 Python 3.8。
+8. **`factoryctl receipt`**按第 4.1 节；它是沙箱内 Bun `factoryctl` 的子命令。
 
 ### 5.2 命令（W-04、W-05）
 
@@ -230,7 +230,7 @@ Source 工位封存的每个 Bean，其 `bean.sealed` 事件的 `data` 在 `{bea
 | | `test_serve_tick_binds_cache_keys` | 守护进程按触发器执行的 run 登记了缓存键：随后 `factory line run` 同样输入命中守护进程那次的 job |
 | | `test_constructions_go_through_factories` | `src/mao` 里 `Runner(...)` 只在 `open_runner` 中、`LineRunner(...)` 只在 `open_line_runner` 中 |
 
-验收命令：`uv run python tools/harness.py pytest <文件>`，断言 `out.failed == 0 && out.errors == 0 && out.skipped == 0`，`passed` 不少于上表的行数。
+验收命令：`bun run verify:bun
 
 ---
 

@@ -1,4 +1,4 @@
-> **Migration notice.** The active control plane uses Bun + TypeScript with Podman or headless Kiri. This translated document retains historical Python milestone examples. Use the active English or Chinese guides for current commands.
+> **Migration notice.** This translation follows the active Bun + TypeScript entry points. Use the active English or Chinese guides for current commands.
 
 [English](README.md) | [日本語](README_ja.md) | [한국어](README_ko.md) | [Français](README_fr.md) | [Deutsch](README_de.md) | [Español](README_es.md) | [Português (BR)](README_pt-BR.md) | **Русский** | [简体中文](README_zh-CN.md)
 
@@ -11,8 +11,7 @@
 </p>
 
 <p align="center">
-  <img alt="Python 3.12+" src="https://img.shields.io/badge/python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white">
-  <img alt="Зависимостей времени выполнения: 2" src="https://img.shields.io/badge/runtime%20deps-pyyaml%20%C2%B7%20jsonschema-0f172a?style=flat-square">
+  <img alt="Bun + TypeScript" src="https://img.shields.io/badge/Bun%20%2B%20TypeScript-active-f97316?style=flat-square&logo=bun&logoColor=white">`n  <img alt="Зависимостей времени выполнения: 2" src="https://img.shields.io/badge/runtime%20deps-pyyaml%20%C2%B7%20jsonschema-0f172a?style=flat-square">
   <img alt="Пройдено 1448 тестов" src="https://img.shields.io/badge/tests-1448%20passed-22c55e?style=flat-square">
   <img alt="Встроенных агентов: 0" src="https://img.shields.io/badge/bundled%20agents-0-f43f5e?style=flat-square">
 </p>
@@ -63,7 +62,7 @@
 
 ### Требования
 
-- **Python 3.12+** и **[uv](https://docs.astral.sh/uv/)**
+- **Bun 1.3.14** for the active control plane
 - **Docker** (необязательно): нужен для провайдера песочниц `docker`, используемого по умолчанию, и для уровней тестов с Docker. Всё, что описано в этом README, работает и с `--provider local`.
 - **CLI агента** (необязательно): Claude Code или Codex для настоящих станций. Тесты вместо них используют сценарного фейкового агента.
 
@@ -74,8 +73,8 @@ git clone https://github.com/rywsl/Company-Machine.git
 cd Company-Machine
 uv sync
 
-uv run factory --version
-uv run mrl --version
+bun run factory --version
+bun run mrl --version
 bun run verify:bun     # check specs, implementation and acceptance tests
 ```
 
@@ -83,25 +82,25 @@ bun run verify:bun     # check specs, implementation and acceptance tests
 
 ```bash
 # 1. Скомпилировать реестр (код 0 = ошибок нет, 3 = реестр некорректен)
-uv run factory check tests/fixtures/registry-m2
+bun run factory check tests/fixtures/registry-m2
 
 # 2. Импортировать материал, спланировать и запустить линию
-uv run factory --root .factory --registry <registry> --provider local --local-commands commands.json \
+bun run factory --root .factory --registry <registry> --provider local --local-commands commands.json \
     bean import --type agent.task@1 --file task.json=./task.json
-uv run factory ... line plan note-pipeline@1
-uv run factory ... line run  note-pipeline@1 --in task=sha256:...
+bun run factory ... line plan note-pipeline@1
+bun run factory ... line run  note-pipeline@1 --in task=sha256:...
 
 # 3. Посмотреть результат
-uv run factory ... line nodes <run-id>
-uv run factory ... bean lineage --direction up <bean-id>
-uv run factory ... status
+bun run factory ... line nodes <run-id>
+bun run factory ... bean lineage --direction up <bean-id>
+bun run factory ... status
 ```
 
 `commands.json` сопоставляет имена команд из рецептов машин с командами хоста для локального провайдера. Руководство «Начало работы» генерирует такой файл из тестовых фикстур. Для работы без присмотра запустите демон и консоль только для чтения:
 
 ```bash
-uv run factory serve                 # триггеры, запуски, задания, управление, аудит, канарейки, тикеты пробуждения
-uv run factory console               # http://127.0.0.1:8090, токен в $FACTORY_ROOT/console.token
+bun run factory serve                 # триггеры, запуски, задания, управление, аудит, канарейки, тикеты пробуждения
+bun run factory console               # http://127.0.0.1:8090, токен в $FACTORY_ROOT/console.token
 ```
 
 ---

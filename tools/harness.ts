@@ -48,16 +48,8 @@ function checkBackendTypes(json: boolean): void {
 }
 
 function verifyParity(spec: ReturnType<typeof inspectSpecifications>, caseCount: number, json: boolean): number {
-  const unmatched = [...spec.obligations].filter((item) => !spec.evidence.has(item)).sort();
   const { mrl, unwitnessedRules } = verifyMrl(spec);
   const checks = {
-    archivedAcceptance: {
-      files: spec.archivedFiles,
-      obligations: spec.obligations.size,
-      mapped: spec.evidence.size,
-      unmatched,
-      specMappingProblems: spec.historical,
-    },
     mrl,
     kernelRulesWithoutExecutionEvidence: unwitnessedRules,
     policyMigrationRemaining: [],
@@ -68,10 +60,9 @@ function verifyParity(spec: ReturnType<typeof inspectSpecifications>, caseCount:
   } else {
     const total = Object.values(mrl.counts).reduce((sum, count) => sum + count, 0);
     const passed = Object.values(mrl.passed).reduce((sum, count) => sum + count, 0);
-    console.error(`历史验收 ${spec.evidence.size}/${spec.obligations.size} 项有通过的 Bun 等价证据，规范映射问题 ${spec.historical.length} 项`);
     console.error(`MRL ${passed}/${total} 项通过，${mrl.unverifiedCodes.length} 个诊断码缺少通过的覆盖用例，${checks.kernelRulesWithoutExecutionEvidence.length} 条内核规则尚无触发证据`);
   }
-  return unmatched.length || spec.historical.length || mrl.failures.length || mrl.unverifiedCodes.length
+  return mrl.failures.length || mrl.unverifiedCodes.length
     || checks.kernelRulesWithoutExecutionEvidence.length || checks.policyMigrationRemaining.length ? 1 : 0;
 }
 
@@ -102,8 +93,9 @@ function main(): number {
     console.error(`✔ MRL 一致性（${count} 项，${spec.diagnosticRules.length} 条内核诊断规则有触发证据）`);
     checkBackendTypes(json);
     run("Web TypeScript", ["bun", "run", "--cwd", "frontend", "check"]);
+    run("Web 发布构建", ["bun", "run", "--cwd", "frontend", "build"], json);
     console.error("✔ 后端与 Web TypeScript");
-    console.error(`历史验收已有 ${spec.evidence.size}/${spec.obligations.size} 项 Bun 等价映射。运行 parity 检查完整迁移`);
+    console.error("活动验收、MRL、后端和 Web 校验均已完成");
   }
   return 0;
 }

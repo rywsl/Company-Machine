@@ -4,6 +4,7 @@ import { FactoryError } from "./legacy/errors";
 import { canonicalJson } from "./legacy/foundation";
 import { dumpJob, JobStore } from "./legacy/jobs";
 import { Runner } from "./legacy/runner";
+import { ServiceGateway } from "./legacy/service-gateway";
 import type { RegistrySelection } from "./registry-selection";
 import type { ContainerProvider } from "../runtime/podman";
 
@@ -55,7 +56,7 @@ export async function runConnectorCli(context: Context, request: ConnectorOption
       try { return [name, JSON.parse(raw)]; }
       catch { usage(`--param requires valid JSON for ${name}`); }
     }));
-    const runner = new Runner(context, snapshot, await provider());
+    const runner = new Runner(context, snapshot, await provider(), { gateway: new ServiceGateway(context, snapshot) });
     const job = await runner.run(runner.submit(key, {}, params).id);
     console.log(canonicalJson(dumpJob(job)));
     return job.state === "SEALED" ? 0 : 1;

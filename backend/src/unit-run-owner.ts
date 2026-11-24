@@ -25,7 +25,7 @@ export function createUnitRunOwner(): UnitRunOwner {
   return { token: randomUuid(), scope: unitRunProcessScope, pid: process.pid };
 }
 
-export function unitRunOwnerExited(owner: UnitRunOwner, scope: string): boolean {
+export function unitRunOwnerExited(owner: UnitRunOwner, scope: string | null): boolean {
   if (owner.scope !== scope || !Number.isSafeInteger(owner.pid) || owner.pid <= 0 || owner.pid > 2147483647) return false;
   try {
     process.kill(owner.pid, 0);

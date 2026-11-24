@@ -1,4 +1,4 @@
-import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { compileTemplate } from "../../mrl/template";
 import { DYN } from "../../mrl/types";
@@ -12,13 +12,15 @@ import { FactoryError } from "./errors";
 import { CtlServer, harvest, readMailboxJson, type CtlRequest, type CtlResponse, type HarvestRequest } from "./factoryctl";
 import { parseDuration } from "./foundation";
 import { Gate } from "./gate";
-import { JobStore, terminalStates, type Job, type JobPhase } from "./jobs";
+import { appendJobEvent, JobStore, terminalStates, type Job, type JobPhase } from "./jobs";
 import { buildInvocation, expandControlVars, parseTranscript, renderBrief } from "./operator";
 import { recordPlanResolutions } from "./plan-resolutions";
 import { RunStore } from "./runs";
 import type { RunPlan } from "./runplan";
 import { sandboxResources } from "./sandbox";
 import { stationNetwork } from "./sandbox-egress";
+import { ServiceGateway } from "./service-gateway";
+import { Instances, instanceConfig, type InstanceLease } from "./instances";
 import { nominalTypeId, type Snapshot } from "./snapshot";
 import { inputsValue, paramsValue, recipeEnv } from "./values";
 import type { Bean } from "./warehouse";
@@ -78,12 +80,14 @@ export class Runner {
   readonly jobs: JobStore;
   readonly approvals: Approvals;
   readonly receipts: ReceiptStore;
+  readonly instances: Instances;
 
   constructor(readonly context: Context, readonly snapshot: Snapshot, readonly provider: ContainerProvider,
-    readonly options: { onOperatorSignal?: (signal: Record<string, unknown>, resume: () => void) => void | Promise<void> } = {}) {
+    readonly options: { onOperatorSignal?: (signal: Record<string, unknown>, resume: () => void) => void | Promise<void>; gateway?: ServiceGateway; instances?: Instances } = {}) {
     this.jobs = new JobStore(context.db, context.clock, context.ids);
     this.approvals = new Approvals(context, snapshot, this.jobs);
     this.receipts = new ReceiptStore(context);
+    this.instances = options.instances ?? new Instances(context, snapshot, provider, () => this);
   }
 
   submit(stationRef: string, inputs: Record<string, string | string[]>, params: Record<string, unknown>, runValue?: Record<string, unknown>,
@@ -120,7 +124,56 @@ export class Runner {
     });
   }
 
-  adopt(id: string): Job { return this.jobs.get(id); }
+  adopt(id: string): Job;
+  adopt(station: string, outDir: string, options?: { labels?: Record<string, string>; by?: string; trigger?: Record<string, unknown> }): Promise<Job>;
+  adopt(idOrStation: string, outDir?: string, options?: { labels?: Record<string, string>; by?: string; trigger?: Record<string, unknown> }): Job | Promise<Job> {
+    if (outDir === undefined) return this.jobs.get(idOrStation);
+    return this.adoptOutput(idOrStation, outDir, options);
+  }
+
+  private async adoptOutput(stationRef: string, sourceDir: string, options: { labels?: Record<string, string>; by?: string; trigger?: Record<string, unknown> } = {}): Promise<Job> {
+    const station = this.snapshot.key("Station", stationRef);
+    const spec = this.snapshot.spec(station);
+    if (spec.role !== "source") throw new FactoryError("EMIT_INVALID", "只有 source 工位可以接收实例产出", { reason: "role", station });
+    if (!existsSync(sourceDir) || !lstatSync(sourceDir).isDirectory()) {
+      throw new FactoryError("EMIT_INVALID", "实例产出目录不存在", { reason: "dir", path: sourceDir });
+    }
+    const job = this.jobs.create({ station, epoch: this.snapshot.epoch, inputs: {}, params: {} });
+    const attemptRoot = this.attemptPath(job);
+    const outDir = join(attemptRoot, "out");
+    mkdirSync(outDir, { recursive: true });
+    for (const name of readdirSync(sourceDir)) {
+      if (name === "." || name === "..") continue;
+      cpSync(join(sourceDir, name), join(outDir, name), { recursive: true, force: true, verbatimSymlinks: true });
+    }
+    appendJobEvent(this.context.db, this.context.ids, job.id, "job.adopted", {
+      job: job.id, station, by: options.by ?? "external", trigger: options.trigger ?? { on: "emit" },
+    }, this.context.clock.now().toISOString());
+    this.jobs.transition(job.id, "PROVISIONING");
+    this.jobs.transition(job.id, "RUNNING");
+    this.jobs.transition(job.id, "GATING");
+    const gate = new Gate(this.snapshot, this.context.warehouse, join(attemptRoot, "gate"), this.provider, job.timeoutMs);
+    const report = await gate.inspect(station, { jobId: job.id, attempt: job.attempt, outDir, inputs: {}, params: {} });
+    if (report.data.verdict !== "pass") {
+      const failed = this.jobs.transition(job.id, "DEAD", {
+        feedback: report.data.feedback,
+        error: { code: report.data.verdict === "error" ? "GATE_ERROR" : "GATE_REJECTED" },
+      });
+      throw new FactoryError("EMIT_INVALID", "实例产出未通过出厂检验", { reason: "gate", job: failed.id, feedback: report.data.feedback });
+    }
+    const seals = Object.values(report.data.outputs).flat().map((id): [string, Record<string, unknown>] => [id, report.data.facts[id] ?? {}]);
+    const sealed = this.context.db.transaction(() => {
+      this.context.warehouse.sealMany(seals, job.id, report.digest());
+      this.context.warehouse.recordLineage(job.id, {}, report.data.outputs);
+      recordSourceProvenance(this.context, job, report.data.outputs);
+      return this.jobs.transition(job.id, "SEALED", { outputs: report.data.outputs, external: true });
+    }).immediate();
+    const labels = options.labels ?? {};
+    for (const bean of Object.values(sealed.outputs).flat()) {
+      for (const [key, value] of Object.entries(labels)) this.context.warehouse.label(bean, key, value, options.by ?? `instance:${options.by ?? "external"}`);
+    }
+    return sealed;
+  }
 
   async run(id: string): Promise<Job> {
     const job = this.jobs.get(id);
@@ -130,7 +183,7 @@ export class Runner {
     if (station.role === "source") {
       const machine = this.snapshot.key("Machine", station.machine);
       const form = this.snapshot.spec(machine).form;
-      if (form === "service") {
+      if (form === "service" && !this.options.gateway) {
         throw new FactoryError("FORM_UNSUPPORTED", "Source 工位不支持服务型机器", { station: job.station, machine, form });
       }
     }
@@ -345,9 +398,13 @@ export class Runner {
     const volume = `mao-${job.id}-${job.attempt}-operator`;
     const factoryctl = await installFactoryctl(this.context.root);
     if (inject) await this.provider.prepareInjectVolume(inject.volume, volume);
-    const sandbox = await this.provider.open({
+    const sandboxSpec = {
       name: `mao-${job.id}-${job.attempt}`,
       image: machine.runtime?.image ?? "local",
+      command: Array.isArray(machine.runtime?.command) ? machine.runtime.command.filter((value: unknown): value is string => typeof value === "string") : undefined,
+      env: machine.form === "service" && machine.runtime?.service
+        ? { FACTORY_SERVICE_BASE_URL: `http://${machine.runtime.service.name}:${machine.runtime.service.port}` }
+        : undefined,
       mounts: [
         { source: inDir, target: "/factory/in", readonly: true },
         { source: outDir, target: "/factory/out", readonly: false },
@@ -359,13 +416,38 @@ export class Runner {
       workdir: "/workspace",
       ...network,
       ...sandboxResources(machine.runtime?.resources),
-    }).catch(async (error: unknown) => {
+    };
+    const mode = instanceConfig(machine).mode;
+    let lease: InstanceLease | undefined;
+    let sandbox: Sandbox;
+    try {
+      if (mode === "once") sandbox = await this.provider.open(sandboxSpec);
+      else {
+        lease = await this.instances.acquire(job, job.station, machine, sandboxSpec);
+        lease.stageIn(attemptRoot);
+        sandbox = lease.sandbox;
+      }
+    } catch (error) {
       if (inject) await this.provider.removeVolume(volume).catch(() => {});
       throw error;
-    });
+    }
+    const executionCtlDir = lease?.ctlDir ?? ctlDir;
+    const executionOutDir = lease?.outDir ?? outDir;
     const stdout = join(logs, "stdout");
-    const mailbox = this.mailbox(job, sandbox, loaded, attemptRoot);
+    const mailbox = this.mailbox(job, sandbox, loaded, attemptRoot, executionCtlDir);
+    let destroyInstance = false;
     try {
+      if (machine.form === "service") {
+        if (!this.options.gateway) throw new FactoryError("FORM_UNSUPPORTED", "当前调用方未安装 ServiceGateway", { station: job.station, machine: this.snapshot.key("Machine", station.machine), form: "service" });
+        if (job.state === "PROVISIONING") this.jobs.transition(job.id, "RUNNING");
+        await this.options.gateway.runRecipe({
+          stationKey: job.station, jobId: job.id, attempt: job.attempt, sandbox,
+          inputs: loaded, params: job.params, timeoutS: parseDuration(station.limits?.timeout ?? "0s"),
+          attemptRoot, outDir: executionOutDir, ctlDir: executionCtlDir,
+        });
+        lease?.stageOut(attemptRoot);
+        return this.jobs.transition(job.id, "GATING");
+      }
       if (job.state === "PROVISIONING") this.jobs.transition(job.id, "RUNNING");
       mailbox.start();
       const timeoutMs = Math.min(invocation.timeoutS * 1000, job.timeoutMs ?? Infinity);
@@ -380,6 +462,8 @@ export class Runner {
       } finally {
         await mailbox.stop();
       }
+      destroyInstance = result.timedOut;
+      lease?.stageOut(attemptRoot);
       if (!result.timedOut && process.platform === "linux" && process.getuid?.() !== 0 && this.provider.name !== "local") {
         const sharing = await sandbox.exec(["bun", "-e", SHARE_ATTEMPT_FILES], {
           timeoutMs: 30_000, stdout: join(logs, "permissions.stdout"), stderr: join(logs, "permissions.stderr"),
@@ -426,7 +510,11 @@ export class Runner {
       return this.jobs.transition(job.id, "GATING", { costUsd });
     } finally {
       try {
-        await sandbox.close();
+        if (lease) {
+          lease.stageOut(attemptRoot);
+          await this.instances.release(lease, destroyInstance);
+        }
+        else await sandbox.close();
         if (inject) {
           await this.provider.removeVolume(volume).catch((error: unknown) => {
             console.warn(`无法回收工位 ${job.id} 的操作工注入卷`, error instanceof Error ? error.message : String(error));
@@ -438,9 +526,9 @@ export class Runner {
     }
   }
 
-  private mailbox(job: Job, sandbox: Sandbox, inputs: Record<string, Bean | Bean[]>, root: string): CtlServer {
+  private mailbox(job: Job, sandbox: Sandbox, inputs: Record<string, Bean | Bean[]>, root: string, ctlDir = join(root, "ctl")): CtlServer {
     const pendingResponses = new Set<string>();
-    return new CtlServer(join(root, "ctl"), {
+    return new CtlServer(ctlDir, {
       handle: async ({ id, op, args }) => {
         if (op === "check") return this.preflight(job, sandbox, inputs, { id, op, args }, root);
         if (op === "operator.signal") {

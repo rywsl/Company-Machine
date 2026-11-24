@@ -149,7 +149,7 @@ Elles ont été découvertes en déroulant le pas-à-pas de cette documentation.
 
 | # | Lacune | Effet observable |
 |---|---|---|
-| 1 | Les reçus de sink sont réservés mais jamais publiés ni vérifiés sur le chemin de production : `ReceiptStore.publish`, `ReceiptStore.settle` et `connectors.verify` n'ont aucun appelant dans `src/mao`. | Les jobs de sink sont scellés sans vérification de reçu. Relancer le même sink avec la même clé d'idempotence échoue avec `IDEMPOTENCY_CONFLICT` au lieu d'être reconnu comme un doublon. |
-| 2 | Aucun code de production ne passe de `JobCache` à `LineRunner`. | `cache_hit` vaut toujours `false` et `factory cache ls` reste vide, même pour des jobs de transformation identiques. |
-| 3 | `factory trigger process`, la console, les reconstructions de ChangeSets et les exécutions shadow construisent `Runner` sans le `ServiceGateway`. | Les stations de type service (forme B) échouent avec `FORM_UNSUPPORTED` sur ces chemins. |
-| 4 | `factory receipt {ls,show,verify,void}` et `factory source run` (`spec/system/connectors.md`) ne sont pas implémentés. | Les reçus ne peuvent être ni revérifiés ni annulés depuis la CLI. |
+| 1 | Resolved in the current Bun baseline. Sink receipt publication, verification, idempotency and re-audit are wired through Runner. | Sink completion records a verified receipt and repeated keys are handled as duplicates. |
+| 2 | Resolved in the current Bun baseline. Station and line execution paths use JobCache. | Cache hits are persisted and exposed by cache commands and run output. |
+| 3 | Resolved in the current Bun baseline. Production Runner construction installs ServiceGateway. | Service stations execute submit, poll and fetch through the gateway. |
+| 4 | Resolved in the current Bun baseline. Connector CLI provides receipt listing, inspection, verification, voiding and Source execution. | Operators can re-verify or void receipts and run Source stations from the CLI. |

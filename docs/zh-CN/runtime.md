@@ -143,13 +143,13 @@ $FACTORY_ROOT/
 | `factory console` | 以本地网页呈现同样的数据 |
 | `factory bean lineage` / `factory cache explain` | 某个 Bean 为什么存在；某个 job 为什么被复用或没被复用 |
 
-## 6. 已知缺口（2026-11-13）
+## 6. 历史演练缺口
 
-下面四项是运行本文档的演练时发现的。它们是运行期缺陷，不是文档上的取舍，已提交给设计方和实现方跟进。上文描述的是规范规定的行为。
+2026-11-13 演练记录的以下四项路径，当前 Bun 实现和回归测试已经覆盖。
 
 | # | 缺口 | 你会看到的现象 |
 |---|---|---|
-| 1 | Sink 回执在生产路径上只被占用，从未发布或核验：`ReceiptStore.publish`、`ReceiptStore.settle`、`connectors.verify` 在 `src/mao` 中没有调用者 | Sink job 未经回执核验就封存；用同一个幂等键再次运行同一个 Sink 时，得到 `IDEMPOTENCY_CONFLICT`，而不是被识别为重复发布 |
-| 2 | 没有任何生产代码把 `JobCache` 传给 `LineRunner` | `cache_hit` 永远是 `false`，`factory cache ls` 始终为空，即使 transform job 完全相同 |
-| 3 | `factory trigger process`、控制台、ChangeSet 重建和影子运行构造 `Runner` 时没有接入 `ServiceGateway` | 这些路径上的服务型（B 形态）工位报 `FORM_UNSUPPORTED` |
-| 4 | `spec/system/connectors.md` 中的 `factory receipt {ls,show,verify,void}` 与 `factory source run` 没有实现 | 无法从命令行重新核验或作废回执 |
+| 1 | Resolved in the current Bun baseline. Sink receipt publication, verification, idempotency and re-audit are wired through Runner. | Sink completion records a verified receipt and repeated keys are handled as duplicates. |
+| 2 | Resolved in the current Bun baseline. Station and line execution paths use JobCache. | Cache hits are persisted and exposed by cache commands and run output. |
+| 3 | Resolved in the current Bun baseline. Production Runner construction installs ServiceGateway. | Service stations execute submit, poll and fetch through the gateway. |
+| 4 | Resolved in the current Bun baseline. Connector CLI provides receipt listing, inspection, verification, voiding and Source execution. | Operators can re-verify or void receipts and run Source stations from the CLI. |

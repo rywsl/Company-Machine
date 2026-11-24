@@ -1,6 +1,6 @@
 # Getting Started
 
-The active project is a Bun + TypeScript business control plane. Python source and legacy fixtures are archived under `removed/python/`.
+The active project is a Bun + TypeScript business control plane.
 
 ## Prerequisites
 

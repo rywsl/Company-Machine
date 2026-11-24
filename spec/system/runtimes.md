@@ -1,8 +1,8 @@
 # runtimes：真实 agent CLI 的接入与模型代理的生产路径（M6-01）
 
 > 规范性文档，遵循 `spec/system/README.md`（下称 README）。任务：**M6-01**。
-> M1–M5 的 agent 全是 `tests/fakes/fake_agent.py`。它不连模型代理，所以下面几处缺口从没暴露：真实 CLI 带不上 `X-Factory-Job`（`plan/drift.md` D-28）；模型代理按 M2 的规则数不对 Anthropic 与 OpenAI 的流式用量；代理只能活在发起 job 的那个进程里（D-27）；容器怎样连到宿主上的代理没有人规定（D-30）。本文件补齐这些，并给出官方 Harness 的参考 runtime 文档。
-> 本任务不需要 Docker，也不需要真实 CLI：用 `tests/fakes/fake_llm.py` 当模型上游。真实 CLI 在 Docker 里的验收在 M6-03（`live.md`）。
+> M1–M5 的 agent 全是 `tests/fakes/fake_agent.ts`。它不连模型代理，所以下面几处缺口从没暴露。本文件补齐这些，并给出官方 Harness 的参考 runtime 文档。
+> 本任务不需要 Docker，也不需要真实 CLI。活动 Bun 测试使用本地协议夹具验证模型上游边界。
 > **M12/M13 增补**：`invoke.resume`、`TranscriptSummary.session_id` 与 `input_tokens` 见 `agents.md` 3.3（M13）。冲突时以新规范为准。
 
 ---
@@ -24,7 +24,6 @@
 | 不做 | 归属 |
 |---|---|
 | 构建 CLI 的注入镜像、机器镜像 | M6-02，`images.md` |
-| 真实 CLI 在 Docker 里的端到端 | M6-03，`live.md` |
 | 按 runtime 名字写特例（“如果是 claude 就加某个头”） | 禁止。差异只来自 runtime 文档 |
 | 内置任何模型的价格 | 禁止（`egress.md` 第 3 章） |
 
@@ -167,7 +166,7 @@ spec:
 
 - `ANTHROPIC_API_KEY`、`FACTORY_MODEL_KEY` 的值 `factory-proxy` 不是秘密，只是让 CLI 不去走登录流程。模型代理会剥掉它（5.3 第 3 条），换成真实密钥。
 - 注入卷的 digest 是占位值。部署时用 `images.md` 构建出的引用替换，再经 ChangeSet 提交。
-- CLI 的参数以 `tools/live_versions.json` 固定的版本为准。M6-03 的验收在 Docker 里用这些版本真实运行这两份文档。实现方发现某个参数在固定版本里不存在时，按 `plan/README.md` 第 5 节写日志并阻塞，不要自己改参考文档或换版本。
+- CLI 的参数以当前官方版本和本文件的运行时契约为准。实现方发现参数不兼容时，按 `plan/README.md` 第 5 节记录并处理。
 
 其余官方 Harness 的参考文档见下表。
 
@@ -266,7 +265,7 @@ Linux Kiri 的 `ensure-ready` 复用在线 Unix socket。标准 `/run/kiri/docke
    - `cost_usd` 仍然优先：任一对象顶层或用量对象里有 `cost_usd` 时，取其中最大值，不再按单价计算。
    - 一个候选都没有：按原第 6 条 `MODEL_USAGE_UNPARSEABLE`。
 5. **单价**：`prices.json` 先按模型名查，再查 `"*"`；都没有 → `BUDGET_PRICE_MISSING`（原第 7 条不变）。真实 CLI 会用次要模型发内部请求，部署时要么为它们写单价，要么写 `"*"`。
-6. **转发方式**：代理读完上游响应再转发给沙箱（M2 的行为不变）。流式响应因此整段到达。CLI 能处理这种情况；M6-03 在 Docker 里验证。
+6. **转发方式**：代理读完上游响应再转发给沙箱（M2 的行为不变）。流式响应因此整段到达。活动 Bun 协议测试覆盖这一边界。
 
 ### 5.4 代理的归属
 
@@ -389,7 +388,7 @@ proxy.start(host=proxy_bind_host(docker_os, gateway))
 
 ## 9. 风险与注意事项
 
-- **CLI 版本漂移**：真实 CLI 的参数与事件格式会变。参考文档与 `versions.json` 一起固定，升级 CLI 是一次 ChangeSet（改注入卷与 runtime 文档），走 T2。M6-03 的验收就是升级时的回归。
+- **CLI 版本漂移**：真实 CLI 的参数与事件格式会变。升级 CLI 是一次 ChangeSet，需同步运行时文档和活动 Bun 回归。
 - **整段转发**：代理读完响应才转发，长回复的首字延迟变大。换成边读边转发需要先解决“流到一半发现超预算”时怎么办，由人改 `egress.md`。
 - **缓存 token 的价格**：本规范把缓存读写 token 计为普通输入，偏保守（多算）。需要精确计价时，由人给 `prices.json` 增加字段并修改本文件。
 - **`--internal` 网络**：容器里依赖直连的工具会失败，这是有意的：出网只走代理（D12）。

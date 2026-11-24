@@ -11,7 +11,7 @@
 - Gate 用实测 facts 检查 `always` 和 `guarantees`，以端口实际的标量或列表形状求值 `accept`，再检查 `meta_schema` 和同名元数据、事实是否一致。Bun 复用 Registry 的 JSON Schema 校验，元数据 schema 引用限于同一 schema 的 JSON Pointer。
 - `Gate.admitExternal(type, files, meta, jobId?, attempt?)` 复用结构、validator、属性和一致性检验，返回 `{ report, bean }`。只有检验通过时 `bean` 才有值，封存仍由调用方完成。 `report.data.facts` 提供封存事实。
 
-对应的 Bun 验收位于 `backend/tests/legacy-gate.test.ts`，沿用历史 Registry 和 validator 夹具。下列章节保留原始 Python 接口和验收映射。
+对应的 Bun 验收位于 `backend/tests/legacy-gate.test.ts`，沿用历史 Registry 和 validator 夹具。下列章节保留原始 旧接口和验收映射。
 
 ---
 
@@ -373,7 +373,7 @@ schema 通过且没有矛盾 → `ok=True`。没有 schema 也没有矛盾 → �
 文件：`tests/acceptance/m1/test_m1_06_gate.py`。
 
 ```bash
-uv run python tools/harness.py pytest tests/acceptance/m1/test_m1_06_gate.py
+bun run verify:bun
 ```
 
 测试自己提供一个满足 README 4.5 属性的 Provider，把 `count-text` 映射到 `write_count_text` 写出的脚本，并把 argv 里的 `/bean/...` 换成挂载源目录下的真实路径。Gate 的实现不得依赖这个映射。测试不要求 Docker，因此没有 `docker` 标记。

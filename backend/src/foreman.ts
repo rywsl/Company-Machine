@@ -13,6 +13,7 @@ import { HarnessTurn } from "./harness-turn";
 import { ForemanReplyRedactor, foremanCredentialAsync, redactForemanText } from "./foreman-credentials";
 import { writePlatformContract } from "./platform-contract";
 import { SourceFetcher } from "./source-fetcher";
+import { randomUuid } from "./legacy/foundation";
 
 export interface ForemanCoordinatorOptions {
   store: SqliteStore;
@@ -171,13 +172,14 @@ export class ForemanCoordinator {
     const kimiCliFallback = definition.id === "kimi-code"
       && Boolean(this.options.spawn || profile.image || Bun.which(resolveHarnessExecutable(definition)));
     if (definition.transportPreference === "acp" && !acpAvailable && !kimiCliFallback) {
-      const claimed = this.options.store.claimForemanMessage(id);
+      const claimToken = randomUuid();
+      const claimed = this.options.store.claimForemanMessage(id, claimToken);
       if (claimed) {
         const event = this.options.store.failForemanMessage(id, {
           sessionId: `${definition.id}:${claimed.messageId}`,
           harness: definition.id,
           reason: "official-acp-unavailable",
-        });
+        }, claimToken);
         if (event) this.options.events.notifyCommitted(event);
       }
       return;
@@ -194,7 +196,8 @@ export class ForemanCoordinator {
       }
     }
     if (this.closed) return;
-    const claimed = this.options.store.claimForemanMessage(id);
+    const claimToken = randomUuid();
+    const claimed = this.options.store.claimForemanMessage(id, claimToken);
     if (!claimed) return;
     const sessionId = `${definition.id}:${claimed.messageId}`;
     let turn = new HarnessTurn(profile.sessionTimeoutSeconds);
@@ -208,7 +211,7 @@ export class ForemanCoordinator {
     let persistentProfile = false;
     const stopped = () => this.closed || owner.cancelled;
     const fail = (reason: string) => {
-      const event = this.options.store.failForemanMessage(id, { sessionId, harness: definition.id, reason });
+      const event = this.options.store.failForemanMessage(id, { sessionId, harness: definition.id, reason }, claimToken);
       if (event) this.options.events.notifyCommitted(event);
     };
     try {
@@ -412,7 +415,9 @@ export class ForemanCoordinator {
         session: persistent && officialId ? { profileId: profile.id, sessionId: officialId } : undefined,
         businessStatus: mailbox && mailbox.operationCount > 0 ? "applied" : "no_change",
         businessReason: mailbox && mailbox.operationCount > 0 ? undefined : "本轮没有观察到业务写操作",
+        claimToken,
       });
+      if (!committed.length) return;
       for (const event of committed) this.options.events.notifyCommitted(event);
       const signalRunId = typeof message.run_id === "string" ? message.run_id : undefined;
       const signalUnitRunId = typeof message.unit_run_id === "string" ? message.unit_run_id : undefined;

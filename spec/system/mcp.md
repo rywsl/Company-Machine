@@ -203,7 +203,7 @@ factory mcp --role foreman|reviewer
 
 ### 5.5 `factoryctl mcp`
 
-沙箱内命令，单文件、只用标准库，兼容 Python 3.8（D7）。
+沙箱内命令使用单文件 Bun `factoryctl`（D7）。
 
 1. 读 `/factory/ctl/job.json` 的 `timeout_s` 作为每条请求的等待上限。文件不存在：退出码 4。
 2. 逐行读 stdin：
@@ -250,7 +250,7 @@ factory mcp --role foreman|reviewer
 | | `test_ctl_handler_rejects_other_ops` | `McpCtlHandler` 收到 `op == "check"` 回 `CTL_REQUEST_INVALID` |
 
 ```
-uv run python tools/harness.py pytest tests/acceptance/m5/test_m5_05_mcp.py
+bun run verify:bun
 ```
 
 断言：`out.failed == 0 && out.errors == 0 && out.skipped == 0 && out.passed >= 9`。

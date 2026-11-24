@@ -71,6 +71,20 @@ test("keeps Foreman queue sequence allocation monotonic across reopened stores",
   }
 });
 
+test("fences a stale Foreman claim after a replacement worker takes over", () => {
+  const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false });
+  try {
+    const queued = app.store.queueForemanMessage("fence-message", "fence");
+    expect(app.store.claimForemanMessage(queued.id, "old-claim")?.status).toBe("claimed");
+    app.store.db.query("UPDATE foreman_outbox SET status='queued',claim_token=NULL,claimed_at=NULL WHERE id=?").run(queued.id);
+    expect(app.store.claimForemanMessage(queued.id, "new-claim")?.status).toBe("claimed");
+    expect(app.store.completeForemanMessage(queued.id, "old-claim")).toBeUndefined();
+    expect(app.store.completeForemanMessage(queued.id, "new-claim")?.status).toBe("done");
+  } finally {
+    app.stop();
+  }
+});
+
 test("applies a container Foreman mailbox request within its intake scope", async () => {
   let root: string | undefined;
   let sourceOptions: { cloneRepositories?: boolean } | undefined;

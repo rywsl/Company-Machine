@@ -201,12 +201,12 @@ Docker Desktop 上 `--internal` 网络里的容器到不了 `host-gateway`，因
 | | `test_tick_failure_does_not_stop_serve` | 治理流水线每轮抛 `DOCKER_FAILED` 时 `serve` 继续运行并写 `serve.tick_failed`；`stop` 后正常收尾 |
 
 ```
-uv run python tools/harness.py pytest tests/acceptance/m8/test_m8_01_hardening.py
+bun run verify:bun
 ```
 
 断言：`out.failed == 0 && out.errors == 0 && out.skipped == 0 && out.passed >= 8`。
 
-M6 的实况夹具（`tests/acceptance/m6/live_world.py`）在 `serve` 段写入 `forwarder_image`，取 `tools/live_versions.json` 的 `base`（已固定 digest、带 `node`），因此 Docker Desktop 上的阶段门 M8 经由 M6 实况测试真实启动转发容器。
+旧 M6 实况夹具已退役。活动阶段门通过 Bun 运行时测试验证转发容器和固定镜像边界。
 
 R-04（Docker Desktop 转发）、R-07（竞态）、R-09 以及 Runner 的登记调用（5.2 第 1 条）没有确定性的验收，由阶段门审查代码确认，并由实现方在 `tests/system/` 写单元测试。
 

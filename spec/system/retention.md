@@ -242,7 +242,7 @@ Postgres 后端用同名迁移（`backends.md` 的迁移规则）。
 | | `test_directories` | 超龄终态 job 的 `workspace/` 被删而 `logs/` 保留；未终态 job 的目录不动；超龄会话目录被删、行保留 |
 
 ```
-uv run python tools/harness.py pytest tests/acceptance/m7/test_m7_03_retention.py
+bun run verify:bun
 ```
 
 断言：`out.failed == 0 && out.errors == 0 && out.skipped == 0 && out.passed >= 8`。

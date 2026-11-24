@@ -325,7 +325,7 @@ cron 与 bean 触发只经 active epoch 的 `Scheduler` 处理一次。其他 ep
 | | `test_process_executor` | `ProcessExecutor` 用真实子进程执行一个 `PENDING` job，`reap` 回收后 job 为 `SEALED` |
 
 ```
-uv run python tools/harness.py pytest tests/acceptance/m5/test_m5_04_daemon.py
+bun run verify:bun
 ```
 
 断言：`out.failed == 0 && out.errors == 0 && out.skipped == 0 && out.passed >= 9`。

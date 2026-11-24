@@ -5,6 +5,7 @@ import type { Context } from "./legacy/context";
 import { LineRunner } from "./legacy/line-runner";
 import type { Run } from "./legacy/runs";
 import { Runner } from "./legacy/runner";
+import { ServiceGateway } from "./legacy/service-gateway";
 import { loadSnapshot, RegistrySnapshotStore, type Snapshot } from "./legacy/snapshot";
 
 export type BusinessKernelBinding = {
@@ -144,7 +145,7 @@ export function createBusinessKernelExecution(context: Context, provider: Contai
       if (!kernel.inputs || Object.keys(kernel.inputs).length === 0) {
         throw new Error("business kernel execution requires kernel.inputs grouped by Line port");
       }
-      const runner = new Runner(context, kernel.snapshot, provider, { onOperatorSignal });
+      const runner = new Runner(context, kernel.snapshot, provider, { onOperatorSignal, gateway: new ServiceGateway(context, kernel.snapshot) });
       const line = new LineRunner(runner);
       const started = line.start(kernel.line, {
         inputs: kernel.inputs,
@@ -158,7 +159,7 @@ export function createBusinessKernelExecution(context: Context, provider: Contai
       return line.run(started.id);
     },
     async resume(kernel, runId) {
-      const runner = new Runner(context, kernel.snapshot, provider, { onOperatorSignal });
+      const runner = new Runner(context, kernel.snapshot, provider, { onOperatorSignal, gateway: new ServiceGateway(context, kernel.snapshot) });
       return new LineRunner(runner).run(runId);
     },
   };

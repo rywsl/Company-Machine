@@ -17,9 +17,9 @@
 
 对应验收位于 `backend/tests/legacy-operator.test.ts`，使用 `tests/fixtures/registry-m1` 的 `upper@1`、`writer@1` 以及 `tests/fixtures/transcripts/` 下的 Claude、Codex 成功和失败样本。Runner 当前通过此模块生成工位调用，转录结算和审批的运行时接线由 Runner 单独实现。
 
-## Python 历史规范
+## 历史规范
 
-下列章节保存 M1 原始契约和测试映射。Python 实现和测试位于 `removed/python/`。Bun 的接口和已迁移行为见上节。
+下列章节保存 M1 原始契约和测试映射。活动 Bun 接口和行为见上节，旧实现可通过 Git 历史查看。
 
 ---
 

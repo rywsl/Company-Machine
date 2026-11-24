@@ -66,6 +66,7 @@ export type CommandRunner = (
 
 export type Sandbox = {
   readonly name: string;
+  alive?(): Promise<boolean> | boolean;
   exec(
     argv: string[],
     options: {
@@ -97,6 +98,7 @@ export type ContainerProvider = {
   ensureImage?(image: string): Promise<string>;
   prepareInjectVolume(image: string, volume: string): Promise<void>;
   open(spec: SandboxSpec): Promise<Sandbox>;
+  attach?(spec: SandboxSpec): Promise<Sandbox>;
   removeVolume(name: string): Promise<boolean>;
   reap(jobId: string, attempt: number): Promise<number>;
 };
@@ -476,6 +478,15 @@ export class PodmanProvider implements ContainerProvider {
     }
   }
 
+  async attach(spec: SandboxSpec): Promise<Sandbox> {
+    await this.requireReady();
+    const result = await this.run(this.command("inspect", "--format", "{{.State.Running}}", spec.name), { timeoutMs: 30_000 });
+    if (result.exitCode !== 0 || text(result.stdout).toLowerCase() !== "true") {
+      throw new PodmanError("INSTANCE_LOST", "实例容器不存在或未运行", { sandbox: spec.name });
+    }
+    return new PodmanSandbox(this, spec.name);
+  }
+
   protected supportsIsolatedEgress(): boolean {
     const env = environment();
     return (this.platformOverride ?? platformName()) === "linux" && !env.CONTAINER_HOST && !env.CONTAINER_CONNECTION;
@@ -495,6 +506,11 @@ export class PodmanProvider implements ContainerProvider {
     if (result.exitCode !== 0 && !text(result.stderr).toLowerCase().includes("no such container")) {
       throw new PodmanError("PODMAN_FAILED", `${this.name} container removal failed`, { name, stderr: text(result.stderr) });
     }
+  }
+
+  async alive(name: string): Promise<boolean> {
+    const result = await this.run(this.command("inspect", "--format", "{{.State.Running}}", name), { timeoutMs: 30_000 });
+    return result.exitCode === 0 && text(result.stdout).toLowerCase() === "true";
   }
 
   async removeVolume(name: string): Promise<boolean> {
@@ -561,6 +577,7 @@ class PodmanSandbox implements Sandbox {
   private closed = false;
   private closing?: Promise<void>;
   constructor(private readonly provider: PodmanProvider, public readonly name: string, private readonly egress?: ContainerEgress) {}
+  alive(): Promise<boolean> { return this.provider.alive(this.name); }
   async exec(argv: string[], options: Parameters<Sandbox["exec"]>[1]): Promise<ExecResult> {
     if (this.closed) throw new PodmanError("SANDBOX_CLOSED", "Container sandbox is closed", { name: this.name });
     const result = await this.provider.exec(this.name, argv, options, this.egress);
@@ -587,4 +604,3 @@ async function writeBytes(path: string, bytes: Uint8Array): Promise<void> {
   if (!bun) throw new PodmanError("RUNTIME_UNAVAILABLE", "Bun runtime is required");
   await bun.write(path, bytes);
 }
-

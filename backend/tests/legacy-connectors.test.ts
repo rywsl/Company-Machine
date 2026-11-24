@@ -6,6 +6,7 @@ import { Context, CounterIds, FakeClock, LocalProvider, Runner, Snapshot, loadSn
 import { readReceiptPayload, ReceiptStore, renderReceiptPayload, sinkKey, verifyReceipt } from "../src/legacy/connectors";
 import { startEgressForwarder } from "../src/legacy/egress-forwarder";
 import { runCommand } from "../runtime/podman";
+import { ServiceGateway } from "../src/legacy/service-gateway";
 
 const registry = "tests/fixtures/registry-m2";
 const textType = "note.text@1.0";
@@ -326,6 +327,65 @@ test("rejects service Source execution and incomplete Source Run context before 
   expect(runner.jobs.get(service.id)).toMatchObject({ state: "PENDING", attempt: service.attempt });
   expect(existsSync(join(context.root, "jobs", service.id))).toBe(false);
   expect(launches).toBe(0);
+}));
+
+test("runs a service Source through the installed ServiceGateway", { timeout: 30_000 }, async () => setup(async (context) => {
+  const base = await loadSnapshot(registry);
+  let polls = 0;
+  const http = Bun.serve({ port: 0, fetch: async (request) => {
+    const path = new URL(request.url).pathname;
+    if (path === "/openapi.json") return Response.json({ openapi: "3.0.3", paths: {} });
+    if (path === "/submit") return Response.json({ id: "task-1" });
+    if (path === "/tasks/task-1") return Response.json(++polls > 1 ? { done: true, url: `http://127.0.0.1:${http.port}/artifact.txt` } : { done: false });
+    if (path === "/artifact.txt") return new Response("hello\n", { headers: { "content-type": "text/plain" } });
+    return new Response("missing", { status: 404 });
+  } });
+  try {
+    const docs = structuredClone(base.docs);
+    const machine = docs["Machine:servicebox@1"].spec;
+    machine.runtime.service = { name: "127.0.0.1", port: http.port };
+    machine.operate = { long_task: {
+      submit: "POST /submit", poll: "GET /tasks/{task_id}", task_id: "/id", done: "response.done == true", fetch: "[response.url]", poll_every: "1s",
+    } };
+    machine.recipes.pull.call = {};
+    const snapshot = new Snapshot(base.root, base.epoch, docs, base.result);
+    const runner = new Runner(context, snapshot, new LocalProvider(localCommands), { gateway: new ServiceGateway(context, snapshot) });
+    const job = await runner.run(runner.submit("service-source@1", {}, {}).id);
+    expect(job.state).toBe("SEALED");
+    expect(job.outputs.note).toHaveLength(1);
+    expect(await Bun.file(join(context.root, "jobs", job.id, "1", "out", "note", "note.txt")).text()).toBe("hello\n");
+    const serviceEvents = events(context, job.id);
+    expect(serviceEvents).toContain("service.submit");
+    expect(serviceEvents).toContain("service.poll");
+    expect(serviceEvents).toContain("service.fetch");
+  } finally { http.stop(); }
+}));
+
+test("records service timeout state and failure event", { timeout: 30_000 }, async () => setup(async (context) => {
+  const base = await loadSnapshot(registry);
+  const http = Bun.serve({ port: 0, fetch: async (request) => {
+    const path = new URL(request.url).pathname;
+    if (path === "/openapi.json") return Response.json({ openapi: "3.0.3", paths: {} });
+    if (path === "/submit") return Response.json({ id: "task-timeout" });
+    if (path === "/tasks/task-timeout") return Response.json({ done: false });
+    return new Response("missing", { status: 404 });
+  } });
+  try {
+    const docs = structuredClone(base.docs);
+    const machine = docs["Machine:servicebox@1"].spec;
+    machine.runtime.service = { name: "127.0.0.1", port: http.port };
+    machine.operate = { long_task: {
+      submit: "POST /submit", poll: "GET /tasks/{task_id}", task_id: "/id", done: "response.done == true", fetch: "[]", poll_every: "1s",
+    } };
+    machine.recipes.pull.call = {};
+    docs["Station:service-source@1"].spec.limits.timeout = "1s";
+    const snapshot = new Snapshot(base.root, base.epoch, docs, base.result);
+    const runner = new Runner(context, snapshot, new LocalProvider(localCommands), { gateway: new ServiceGateway(context, snapshot) });
+    const job = await runner.run(runner.submit("service-source@1", {}, {}).id);
+    expect(job).toMatchObject({ state: "DEAD", error: { code: "SERVICE_TIMEOUT" } });
+    expect(JSON.parse(await Bun.file(join(context.root, "jobs", job.id, "1", "ctl", "service.json")).text())).toMatchObject({ phase: "failed", task_id: "task-timeout", polls: 2, error: { code: "SERVICE_TIMEOUT" } });
+    expect(events(context, job.id)).toContain("service.failed");
+  } finally { http.stop(); }
 }));
 
 test("uses independent egress listeners for Sink publication and receipt verification", { timeout: 30_000 }, async () => setup(async (context) => {
