@@ -7,6 +7,8 @@ import { join, resolve } from "node:path";
 import { createApp } from "../src/server";
 import type { OfficialProcess } from "../src/harness";
 import { OperatorCoordinator, projectCredentialName } from "../src/operator";
+import { resolveOperatorBinding } from "../src/operator-binding";
+import type { HarnessProfile } from "../src/models";
 import { prepareProjectSources, type PreparedProjectSources } from "../src/project-source-mounts";
 import { Warehouse } from "../src/legacy/warehouse";
 import { createMaterialFileStage } from "../src/material-files";
@@ -334,6 +336,80 @@ describe("Bun business execution loop", () => {
       expect(projectCredentialName(name)).toBe(false);
     }
     expect(projectCredentialName("PUBLISH_TOKEN")).toBe(true);
+  });
+
+  test("reports an intake Operator Harness mismatch and retries after rebinding", async () => {
+    const root = mkdtempSync(join(tmpdir(), "mao-operator-mismatch-"));
+    const invocations: string[] = [];
+    const app = createApp({
+      dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root, dispatchWork: false,
+      vault: new VaultStore(join(root, "vault.json"), join(root, "vault.key")),
+      operator: { spawn: ([command]) => {
+        invocations.push(command);
+        return processForRecord();
+      } },
+    });
+    const request = (path: string, method = "GET", body?: unknown) => app.fetch(new Request(`http://localhost${path}`, {
+      method, headers: { "content-type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body),
+    }));
+    try {
+      const profile = await request("/api/web/harnesses/configure", "POST", { runtime: "claude-code", role: "operator", model: "fixture" });
+      expect(profile.status).toBe(200);
+      const intake = await request("/api/v1/projects/intake", "POST", { name: "Harness mismatch", repo_url: "https://example.test/project.git" });
+      expect(intake.status).toBe(201);
+      const project = await intake.json() as { id: string; businessSystemId: string };
+      const unitId = `${project.id}:operator`;
+      const systemRoute = `/api/v1/business-systems/${project.businessSystemId}`;
+      const graph = await request(`/api/web/graph?scope=workarea&workarea=${project.businessSystemId}`);
+      const { nodes } = await graph.json() as { nodes: Array<{ id: string }> };
+      const mismatch = {
+        reason: "operator-harness-mismatch", requiredRuntime: "codex", configuredRuntimes: ["claude-code"],
+      };
+      expect(nodes.find(({ id }) => id === unitId)).toMatchObject({ operatorBinding: { harnessRuntime: "codex", ...mismatch } });
+
+      const started = await request(`${systemRoute}/runs`, "POST", {});
+      expect(started.status).toBe(201);
+      const { id: runId, units } = await started.json() as { id: string; units: Array<{ id: string; unitId: string }> };
+      const unitRunId = units.find((unit) => unit.unitId === unitId)!.id;
+      await app.operator.dispatch(runId, unitRunId);
+      const runs = await request(`${systemRoute}/runs`);
+      const [run] = await runs.json() as Array<{ id: string; units: Array<{ id: string }> }>;
+      expect(run.units.find(({ id }) => id === unitRunId)).toMatchObject({ status: "blocked", error: mismatch.reason, outputs: [] });
+      expect(app.store.eventsAfter().find(({ type }) => type === "operator.run.blocked")?.data)
+        .toMatchObject({ runId, unitRunId, ...mismatch });
+      expect(app.store.eventsAfter().find(({ type }) => type === "operator.signal.created")?.data)
+        .toMatchObject({ runId, unitRunId, kind: "blocked", detail: mismatch.reason });
+      expect(invocations).toEqual([]);
+
+      const binding = await request(`${systemRoute}/units/${encodeURIComponent(unitId)}/binding`, "PATCH", { harness_runtime: "claude-code" });
+      expect(binding.status).toBe(200);
+      expect(await binding.json()).toMatchObject({ binding: { harnessRuntime: "claude-code", profileId: "operator:claude-code" } });
+      expect((await request(`/api/v1/runs/${runId}/retry`, "POST", {})).status).toBe(200);
+      await app.operator.dispatch(runId, unitRunId);
+      expect(app.store.getUnitRun(runId, unitRunId)?.status).toBe("completed");
+      expect(invocations).toEqual(["claude"]);
+    } finally {
+      await app.shutdown();
+    }
+  });
+
+  test("distinguishes Harness mismatch from other Operator binding errors", () => {
+    const codex: HarnessProfile = {
+      id: "operator:codex", runtime: "codex", role: "operator", model: "fixture", baseUrl: "", mode: "session",
+      sessionTimeoutSeconds: 600, updatedAt: "2026-11-24T00:00:00.000Z",
+    };
+    const claude = { ...codex, id: "operator:claude-code", runtime: "claude-code" };
+    const legacyClaude = { ...claude, id: "legacy-claude", runtime: "OperatorRuntime:Claude-Code@4" };
+    const pi = { ...codex, id: "operator:pi", runtime: "pi" };
+    const foreman = { ...codex, id: "foreman:codex", role: "foreman" };
+    const unknown = { ...codex, id: "operator:unknown", runtime: "unknown" };
+    expect(resolveOperatorBinding({ harnessRuntime: "codex" }, [foreman, unknown]))
+      .toEqual({ reason: "operator-harness-not-configured" });
+    expect(resolveOperatorBinding({ harnessRuntime: "OperatorRuntime:Codex@1" }, [pi, claude, legacyClaude, foreman, unknown]))
+      .toEqual({ reason: "operator-harness-mismatch", requiredRuntime: "codex", configuredRuntimes: ["claude-code", "pi"] });
+    expect(resolveOperatorBinding({ harnessRuntime: "unknown" }, [claude])).toEqual({ reason: "operator-harness-unsupported" });
+    expect(resolveOperatorBinding({}, [codex, claude])).toEqual({ reason: "operator-harness-ambiguous" });
+    expect(resolveOperatorBinding({ harnessRuntime: "codex", model: "-invalid" }, [codex, claude])).toEqual({ reason: "operator-model-invalid" });
   });
 
   test("persists a scoped Operator binding, projects it in the graph and invokes the exact model", async () => {
