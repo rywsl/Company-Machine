@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { main } from "../src/cli";
 import { ManagedDatabase } from "../src/sqlite";
 import { FakeClock } from "../src/legacy/foundation";
-import { factoryStatus } from "../src/legacy/status";
+import { factoryStatus, remoteFactoryStatus, renderMetrics } from "../src/legacy/status";
 
 const today = "2026-11-10T08:00:00.000Z";
 const yesterday = "2026-11-09T23:59:59.000Z";
@@ -144,5 +144,47 @@ test("emits the documented Prometheus families with sorted and escaped sample la
     expect(lines.filter((line) => line.startsWith("mao_jobs"))).toEqual(['mao_jobs{state="DEAD"} 1', 'mao_jobs{state="PENDING"} 1', 'mao_jobs{state="SEALED"} 2']);
     expect(lines).toContain('mao_runs{state="quote\\"\\\\line\\nsecond"} 1');
     expect(lines).toContain('mao_alerts{code="DLQ_NONEMPTY"} 1');
+  } finally { w.close(); }
+});
+
+test("remote status reads shared aggregates in one SELECT and preserves spending and alerts", async () => {
+  const w = fixture();
+  try {
+    w.db.query("INSERT INTO jobs VALUES ('job-1', 'DEAD', 0.25, ?)").run(today);
+    w.db.exec(`
+      INSERT INTO runs VALUES ('RUNNING');
+      INSERT INTO foreman_outbox VALUES ('queued'), ('claimed'), ('failed');
+      CREATE TABLE epoch_pointers (name TEXT PRIMARY KEY, "commit" TEXT NOT NULL);
+      INSERT INTO epoch_pointers VALUES ('active', 'active-epoch');
+      CREATE TABLE governance_mode (id INTEGER PRIMARY KEY, on_flag INTEGER, level INTEGER, since TEXT, until TEXT);
+      INSERT INTO governance_mode VALUES (1, 1, 2, NULL, NULL);
+      CREATE TABLE business_systems (id TEXT NOT NULL);
+      INSERT INTO business_systems VALUES ('fixture-system');
+      CREATE TABLE business_events (type TEXT NOT NULL);
+      INSERT INTO business_events VALUES ('foreman.session.started');
+      CREATE TABLE model_usage (job_id TEXT, at TEXT, cost_usd REAL);
+      CREATE TABLE foreman_sessions (id TEXT, state TEXT, started_at TEXT, cost_usd REAL);
+    `);
+    w.db.query("INSERT INTO model_usage VALUES ('job-1', ?, 0.4), ('session', ?, 0.5)").run(today, today);
+    w.db.query("INSERT INTO foreman_sessions VALUES ('session', 'ok', ?, 0.5)").run(today);
+
+    const calls: string[] = [];
+    const remote = await remoteFactoryStatus(w.root, {
+      kind: "postgres",
+      async query<T>(sql: string, params: readonly unknown[] = []): Promise<T[]> {
+        calls.push(sql);
+        if (sql.includes("information_schema.columns")) {
+          return w.db.query<T>(`SELECT entry.name AS table_name, item.name AS column_name
+            FROM sqlite_schema AS entry JOIN pragma_table_info(entry.name) AS item WHERE entry.type='table'`).all();
+        }
+        return w.db.query<T>(sql).all(...params);
+      },
+    }, clock);
+    const local = factoryStatus(w.paths, clock);
+    expect(remote).toEqual(local);
+    expect(remote.status).toMatchObject({ foremanInbox: 2, businessSystems: 1, spend: { today_usd: 0.9, foreman_today_usd: 0.5 } });
+    expect(renderMetrics(remote)).toContain('mao_foreman_sessions_total{state="started"} 1');
+    expect(calls).toHaveLength(2);
+    expect(calls.every((sql) => /^SELECT\b/.test(sql))).toBe(true);
   } finally { w.close(); }
 });

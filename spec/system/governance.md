@@ -477,7 +477,9 @@ Bun 的 `changeset advance ID` 持久化 `verifying`，通过候选 Git epoch、
 
 **影子运行**：`shadow.run(cs, candidate=..., active=..., rollout=document.spec.rollout, golden_only=(tier == "T1" and rollout.shadow 没有 runs))`。`report.ok` 为假、`spent_usd > rollout.shadow.budget_usd`、或 `regressions` 非空 → 失败。缺省实现 `LineShadowRunner`：
 
-Bun 的 `advance` 将候选快照中独立 Runtime 的有效批准计入复核门槛。候选位置由影子、金丝雀和观察阶段共享。重放按变更和基线运行 ID 恢复，Sink 使用 `dry-run`。通过影子后按风险阶段进入金丝雀或推广，封版期间保持当前阶段。候选位置、推广和回滚指针与阶段状态在同一 SQLite 事务中更新，再同步 `refs/factory/*`。
+Bun 的 `advance` 将候选快照中独立 Runtime 的有效批准计入复核门槛。候选位置由影子、金丝雀和观察阶段共享。重放按变更和基线运行 ID 恢复，Sink 使用 `dry-run`。通过影子后按风险阶段进入金丝雀或推广，封版期间保持当前阶段。候选位置、推广和回滚指针与阶段状态在同一状态库事务中更新，再同步 `refs/factory/*`。
+
+每个 ChangeSet 的推进由共享状态库中的独立令牌认领。数据库时钟确定租约期限，有效持有者定期续租。进程中止后，其他进程可以在到期时重新认领。阶段、候选指针和迟到运行的重建事务校验该令牌，过期持有者无法提交结果或清除继任者的租约。
 
 - 重放基线 epoch 最近 `rollout.shadow.runs` 个 `SUCCEEDED` run 的输入（`golden_only` 时改用相关 GoldenSet 的样例），在候选快照上新建 run，`trigger = "shadow:<cs_id>"`；
 - **Sink 换成空 Sink**：sink 步骤只走 `contract-tests.md` 的 `run_sink_dry_run`，绝不真实发布，也不写回执；
@@ -530,7 +532,7 @@ Bun 在 Planner 重试耗尽且缺失转换是最终节点失败原因时，将�
 - **生效**：等级 ≥ T2 的 ChangeSet 停在 `verified`（5.9），已经在 `shadow`、`canary` 的 T2+ 也不再推进；`active` 不会因此被移动（它已经是最近一个健康的 epoch）。T1 照常。
 - **退出**：`now >= until` 且进入条件都不再成立 → `safe := 0`（`level` 保留，下次进入冷却加倍）。条件仍成立时把 `until` 顺延一个冷却期。
 
-Bun 的 `factory governance tick` 评估安全模式，恢复同步 SQLite 指针与 Git 引用，然后按 ID 推进待处理的 ChangeSet，包括尚未结束的观察期。结果包含状态或报告有变化的 ChangeSet 并跳过其他进程正在推进的记录。直接执行 `factory changeset advance ID` 时，T2+ 的 `verified`、`shadow` 和 `canary` 推广仍经过安全模式检查。金丝雀和已激活版本继续检查 SLO，在违反阈值时允许回滚。
+Bun 的 `factory governance tick` 评估安全模式，恢复同步状态库指针与 Git 引用，然后按 ID 推进待处理的 ChangeSet，包括尚未结束的观察期。结果包含状态或报告有变化的 ChangeSet 并跳过其他进程正在推进的记录。直接执行 `factory changeset advance ID` 时，T2+ 的 `verified`、`shadow` 和 `canary` 推广仍经过安全模式检查。金丝雀和已激活版本继续检查 SLO，在违反阈值时允许回滚。
 
 `factory governance safe-mode` 读取持久化的 `{on, level, since, until}`。SQLite 在同一事务写入模式和 `governance.safe_mode` 事件。事件携带触发或延长的原因以及退出状态。归档数据库中的 `audit_findings` 表存在时，未关闭的 `wake` 发现也参与评估。Bun 通过治理事件记录这类变化，旧版 WakeQueue 唤醒票属于历史实现。
 

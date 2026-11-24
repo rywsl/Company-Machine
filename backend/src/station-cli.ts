@@ -15,11 +15,12 @@ import { readGovernedRegistry } from "./legacy/registry-config";
 import { RegistrySelection } from "./registry-selection";
 import { createBackup, restoreBackup, verifyBackup } from "./backup";
 import { tailEvents, type EventScope } from "./legacy/events";
-import { factoryStatus, renderMetrics } from "./legacy/status";
+import { factoryStatus, remoteFactoryStatus, renderMetrics } from "./legacy/status";
 import { ProviderError } from "./provider-errors";
 import { LocalBlobProvider, resolveStorageProviderConfig } from "./providers";
 import { S3BlobProvider } from "./storage-s3";
 import { stateProviderFor } from "./storage-sql";
+import { BunMysqlStateProvider, BunPostgresStateProvider } from "./storage-bun-sql";
 import { ServiceGateway, mcpManifest, openapiToTools } from "./legacy/service-gateway";
 
 export class CliUsageError extends Error {}
@@ -186,7 +187,13 @@ export async function runStationCli(argv: string[]): Promise<number> {
     if (operation) throw new CliUsageError(`Unexpected argument: ${operation}`);
     const factory = (options.root ? undefined : process.env.FACTORY_DB_PATH) ?? join(root, "factory.db");
     const business = (options.root ? undefined : process.env.BUSINESS_DB_PATH) ?? factory;
-    const health = factoryStatus({ root: options.root ?? process.env.FACTORY_ROOT ?? dirname(factory), factory, business });
+    const statusRoot = options.root ?? process.env.FACTORY_ROOT ?? dirname(factory);
+    const state = resolveStorageProviderConfig().state;
+    const health = state === "sqlite" ? factoryStatus({ root: statusRoot, factory, business }) : await (async () => {
+      const provider = state === "postgres" ? new BunPostgresStateProvider() : new BunMysqlStateProvider();
+      try { return await remoteFactoryStatus(statusRoot, provider); }
+      finally { await provider.close(); }
+    })();
     console.log(scope === "status" ? canonicalJson(health.status) : renderMetrics(health));
     return scope === "metrics" || health.status.ok ? 0 : 1;
   }

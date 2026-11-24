@@ -7,6 +7,7 @@ import { runChangeSetCli } from "../src/changeset-cli";
 import { main as runFactoryCli } from "../src/cli";
 import { diffChangeFacts, scoreChangeRisk } from "../src/legacy/change-facts";
 import { ChangeSetStore } from "../src/legacy/changesets";
+import { ChangeStageLease, initChangeStageLeases } from "../src/legacy/change-stage-lease";
 import { ChangeSetStages } from "../src/legacy/change-stages";
 import type { VerificationContracts } from "../src/legacy/change-verification";
 import { ContractRunner } from "../src/legacy/contract";
@@ -71,6 +72,42 @@ function recordSample(context: Context, options: { id: string; epoch: string; st
     VALUES (?, 'Line:note-pipeline@1', ?, ?, '{}', 'digest', '{}', 10, ?, '{}', ?, ?, ?)`)
     .run(id, epoch, state, cost, at, at, dryRun ? "dry-run" : "execute");
 }
+
+test("recovers a migrated stage lock and fences an older owner on independent connections", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-stage-lease-"));
+  const first = Context.open(root);
+  const second = Context.open(root);
+  let oldLease: ChangeStageLease | undefined;
+  let newLease: ChangeStageLease | undefined;
+  try {
+    first.db.exec(`
+      CREATE TABLE changeset_stage_locks (id TEXT PRIMARY KEY, pid INTEGER NOT NULL);
+      INSERT INTO changeset_stage_locks(id,pid) VALUES ('change',1);
+      CREATE TABLE stage_results (value TEXT NOT NULL);
+    `);
+    initChangeStageLeases(first.db);
+    initChangeStageLeases(second.db);
+    oldLease = ChangeStageLease.acquire(first.db, "change")!;
+    expect(oldLease).toBeDefined();
+    expect(ChangeStageLease.acquire(second.db, "change")).toBeUndefined();
+    second.db.query("UPDATE changeset_stage_locks SET expires_at=0 WHERE id=?").run("change");
+    newLease = ChangeStageLease.acquire(second.db, "change")!;
+    expect(newLease).toBeDefined();
+    expect(() => oldLease!.write(() => first.db.query("INSERT INTO stage_results VALUES (?)").run("stale")))
+      .toThrow("变更推进租约已失效");
+    oldLease.close();
+    oldLease = undefined;
+    expect(ChangeStageLease.acquire(first.db, "change")).toBeUndefined();
+    newLease.write(() => second.db.query("INSERT INTO stage_results VALUES (?)").run("current"));
+    expect(first.db.query("SELECT value FROM stage_results").all()).toEqual([{ value: "current" }]);
+  } finally {
+    oldLease?.close();
+    newLease?.close();
+    second.close();
+    first.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
 
 test("proposes a distinct control-plane commit and persists draft history", { timeout: 90_000 }, async () => {
   const w = await world();
