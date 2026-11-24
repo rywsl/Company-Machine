@@ -296,6 +296,7 @@ class AcpSession implements HarnessSession {
   }
 
   get id(): string { return this.sessionId; }
+  get officialSessionId(): string { return this.sessionId; }
 
   async initialize(request: HarnessSessionRequest, nativeModel: boolean, definition: HarnessDefinition): Promise<void> {
     const initialized = await this.request(1, "initialize", {
@@ -315,9 +316,11 @@ class AcpSession implements HarnessSession {
         sessionState = loaded;
       } catch (error) {
         if (!(error instanceof AcpRpcError)) throw error;
+        if (request.requireSessionResume) throw new Error("operator-session-resume-unavailable");
       }
     }
     if (!this.sessionId) {
+      if (request.requireSessionResume) throw new Error("operator-session-resume-unavailable");
       const created = await this.request(requestId(), "session/new", workspace);
       if (typeof created.sessionId !== "string" || !created.sessionId.trim()) throw new Error("ACP did not return a session id");
       this.sessionId = created.sessionId;
@@ -554,6 +557,7 @@ export function withKimiCliFallback(acp: AcpTransport, cli: HarnessTransport): H
         return await acp.start(request, signal);
       } catch (error) {
         signal?.throwIfAborted();
+        if (request.requireSessionResume) throw error;
         if (request.requireModelSelection && !(error instanceof AcpRpcError)) throw error;
         return cli.start({ ...request, resumeId: undefined });
       }

@@ -6,6 +6,7 @@ import type { AsyncStorageProviders } from "./storage-factory";
 import type { AsyncStateDatabase } from "./state-database";
 import { buildInClause, insertIgnore, upsert } from "./sql";
 import type { OperatorHarnessMismatch } from "./operator-binding";
+import type { ImprovementRequest, RuntimeControlRequest, RuntimeRevision } from "./runtime-revisions";
 
 export const operatorHarnessWaitReasons: readonly string[] = ["operator-harness-not-configured", "operator-harness-mismatch"];
 const operatorHarnessWaitClause = buildInClause(operatorHarnessWaitReasons);
@@ -26,6 +27,31 @@ export type AsyncArtifactFileGrant = { position: number; digest: string; size: n
 type ConversionInput = Omit<BusinessConversion, "id" | "createdAt" | "updatedAt">;
 export type AsyncUnitRunArtifact = ArtifactInput & { fileGrants?: readonly AsyncArtifactFileGrant[]; conversion?: Pick<ConversionInput, "kind" | "summary" | "inputs" | "producer" | "metadata"> };
 type RunEdge = { source: string; target: string };
+type ImprovementDraft = { businessSystemId: string; projectId?: string; sourceRunId?: string; artifactRefs?: string[]; materialRefs?: string[]; feedback: string; createdBy?: string };
+export type RuntimeControlEffects = {
+  dispatchRunIds: string[];
+  interrupted: Array<{ runId: string; unitRunId: string; sessionId: string }>;
+};
+const runtimeField = (input: Record<string, unknown>, camel: string, snake: string) => {
+  const value = input[camel] ?? input[snake];
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
+};
+type GraphReleaseRow = { id: string; graph: string; base_graph: string; base_release_id: string | null; created_at: string; published_at: string | null };
+const graphRelease = (row: GraphReleaseRow) => ({
+  id: row.id, graph: parseJson(row.graph), baseReleaseId: row.base_release_id,
+  status: row.published_at ? "published" as const : "draft" as const, createdAt: row.created_at, publishedAt: row.published_at,
+});
+export type AsyncHarnessProfile = Record<string, unknown> & { id: string; runtime: string; role: string; model?: string; base_url?: string; image?: string; network?: string };
+type UnitExecution = {
+  unit: BusinessUnit; profile?: AsyncHarnessProfile; credentialRef?: string;
+  revision?: { id: string; summary: string; configuration: Record<string, unknown>; capabilities: Record<string, unknown> };
+  resumeId?: string;
+};
+const selectAsyncOperatorProfile = (unit: BusinessUnit, profiles: readonly AsyncHarnessProfile[]) => {
+  const configured = profiles.filter((profile) => profile.role === "operator");
+  const runtime = unit.harnessRuntime;
+  return runtime ? configured.find((profile) => profile.id === runtime || profile.runtime === runtime) : configured.length === 1 ? configured[0] : undefined;
+};
 type ProjectIntakeInput = { name: string; businessSystemId?: string; repoUrl?: string; localFolder?: string; fileRef?: string; fileRefs?: string[] };
 const dueDelivery = "((status='queued' AND (next_attempt_at IS NULL OR next_attempt_at<=?)) OR (status='delivering' AND (claim_until IS NULL OR claim_until<=?)))";
 
@@ -164,6 +190,11 @@ export class AsyncBusinessStore {
         machine_ref TEXT, status TEXT NOT NULL, metadata TEXT NOT NULL DEFAULT '{}',
         created_at TEXT NOT NULL, updated_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS business_graph_releases (
+        id TEXT PRIMARY KEY, business_system_id TEXT NOT NULL, graph TEXT NOT NULL,
+        base_graph TEXT NOT NULL, base_release_id TEXT, created_at TEXT NOT NULL, published_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS async_graph_release_system ON business_graph_releases(business_system_id,created_at,id);
       CREATE TABLE IF NOT EXISTS artifacts (
         id TEXT PRIMARY KEY, project_id TEXT NOT NULL, source_id TEXT, kind TEXT NOT NULL,
         ref TEXT NOT NULL, metadata TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL
@@ -207,6 +238,9 @@ export class AsyncBusinessStore {
       );
       CREATE TABLE IF NOT EXISTS async_business_run_plans (
         run_id TEXT PRIMARY KEY, edges TEXT NOT NULL, dispatch_allowed INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS async_unit_execution (
+        unit_run_id TEXT PRIMARY KEY, binding TEXT NOT NULL, official_session_id TEXT
       );
       CREATE TABLE IF NOT EXISTS unit_secret_requests (
         unit_run_id TEXT NOT NULL, request_id TEXT NOT NULL, PRIMARY KEY (unit_run_id, request_id)
@@ -284,6 +318,7 @@ export class AsyncBusinessStore {
       );
       CREATE INDEX IF NOT EXISTS foreman_outbox_queue ON foreman_outbox(status, queue_seq, id);
       CREATE INDEX IF NOT EXISTS async_improvement_system ON improvement_requests(business_system_id,created_at,id);
+      CREATE INDEX IF NOT EXISTS async_improvement_target_run ON improvement_requests(target_run_id${this.dbDialect === "mysql" ? "(255)" : ""});
       CREATE INDEX IF NOT EXISTS async_revision_target ON runtime_revisions(business_system_id,target_kind,target_id,created_at,id);
       CREATE INDEX IF NOT EXISTS async_signal_system ON operator_foreman_signals(business_system_id,created_at,id);
       CREATE INDEX IF NOT EXISTS async_delivery_webhook_system ON delivery_webhooks(business_system_id,created_at,id);
@@ -431,12 +466,83 @@ export class AsyncBusinessStore {
   }
 
   async updateBusinessSystemMetadata(id: string, metadata: Record<string, unknown>): Promise<BusinessSystem | undefined> {
-    const current = await this.getBusinessSystem(id);
-    if (!current) return undefined;
-    const updatedAt = this.timestamp();
-    const merged = { ...current.metadata, ...metadata };
-    await this.db.query("UPDATE business_systems SET metadata=?,updated_at=? WHERE id=?").run(json(merged), updatedAt, id);
-    return { ...current, metadata: merged, updatedAt };
+    const { portability: _portability, portable_registry_binding: _registry, ...changes } = metadata;
+    return this.atomic(async (db) => {
+      await db.query("UPDATE business_systems SET updated_at=updated_at WHERE id=?").run(id);
+      const row = await db.query("SELECT * FROM business_systems WHERE id=?").get(id);
+      if (!row) return undefined;
+      const current = this.businessSystemFromRow(row);
+      const updatedAt = this.timestamp();
+      const { graph: requestedGraph, graphReleaseId: _release, ...fields } = changes;
+      const merged = { ...current.metadata, ...fields, ...(current.metadata.graphReleaseId || requestedGraph === undefined ? {} : { graph: requestedGraph }) };
+      await db.query("UPDATE business_systems SET metadata=?,updated_at=? WHERE id=?").run(json(merged), updatedAt, id);
+      return { ...current, metadata: merged, updatedAt };
+    });
+  }
+
+  async listGraphReleases(systemId: string) {
+    const system = await this.getBusinessSystem(systemId);
+    if (!system) return undefined;
+    const rows = await this.db.query<GraphReleaseRow>("SELECT * FROM business_graph_releases WHERE business_system_id=? ORDER BY created_at DESC,id DESC").all(systemId);
+    return { items: rows.map(graphRelease), activeReleaseId: system.metadata.graphReleaseId ?? null };
+  }
+
+  async changeGraphRelease(
+    systemId: string,
+    action: { kind: "draft" | "apply"; graph: Record<string, unknown> } | { kind: "publish" | "rollback"; id: string },
+  ) {
+    return this.atomic(async (db) => {
+      await db.query("UPDATE business_systems SET updated_at=updated_at WHERE id=?").run(systemId);
+      const row = await db.query<{ metadata: string }>("SELECT metadata FROM business_systems WHERE id=?").get(systemId);
+      if (!row) return { error: "system" as const };
+      const metadata = parseJson(row.metadata);
+      const units = await db.query<{ id: string; kind: string }>(
+        "SELECT id,kind FROM business_units WHERE business_system_id=? AND status<>'archived' ORDER BY created_at,id",
+      ).all(systemId);
+      const currentGraph = json(metadata.graph ?? { nodes: units.map(({ id, kind }) => ({ id, type: kind })), edges: [] });
+      let activeReleaseId = typeof metadata.graphReleaseId === "string" ? metadata.graphReleaseId : null;
+      const prior = "id" in action ? await db.query<GraphReleaseRow>(
+        "SELECT * FROM business_graph_releases WHERE business_system_id=? AND id=?",
+      ).get(systemId, action.id) : undefined;
+      if (action.kind === "publish") {
+        if (!prior) return { error: "release" as const };
+        if (prior.id === activeReleaseId) return { release: graphRelease(prior) };
+        if (prior.published_at || prior.base_release_id !== activeReleaseId || prior.base_graph !== currentGraph) return { error: "stale" as const };
+      }
+      if (action.kind === "rollback" && !prior?.published_at) return { error: "release" as const };
+      const graph = "graph" in action ? action.graph : parseJson(prior?.graph);
+      const allowed = new Map(units.map(({ id, kind }) => [id, kind]));
+      if (!Array.isArray(graph.nodes) || graph.nodes.some((node) => !allowed.has(node.id) || node.type !== undefined && node.type !== allowed.get(node.id))) {
+        return { error: "units" as const };
+      }
+      const now = this.timestamp();
+      if (action.kind !== "draft" && !activeReleaseId) {
+        activeReleaseId = this.uuid();
+        await db.query("INSERT INTO business_graph_releases(id,business_system_id,graph,base_graph,base_release_id,created_at,published_at) VALUES (?,?,?,?,?,?,?)")
+          .run(activeReleaseId, systemId, currentGraph, currentGraph, null, now, now);
+      }
+      const release = action.kind === "publish" && prior ? { ...prior, published_at: now } : {
+        id: this.uuid(), graph: json(graph), base_graph: currentGraph, base_release_id: activeReleaseId, created_at: now,
+        published_at: action.kind === "draft" ? null : now,
+      };
+      if (action.kind === "publish") {
+        await db.query("UPDATE business_graph_releases SET published_at=?,base_release_id=? WHERE id=?")
+          .run(now, activeReleaseId, release.id);
+        release.base_release_id = activeReleaseId;
+      } else {
+        await db.query("INSERT INTO business_graph_releases(id,business_system_id,graph,base_graph,base_release_id,created_at,published_at) VALUES (?,?,?,?,?,?,?)")
+          .run(release.id, systemId, release.graph, release.base_graph, release.base_release_id, release.created_at, release.published_at);
+      }
+      if (release.published_at) {
+        await db.query("UPDATE business_systems SET metadata=?,updated_at=? WHERE id=?")
+          .run(json({ ...metadata, graph, graphReleaseId: release.id }), now, systemId);
+      }
+      await this.appendEventWith(db, release.published_at ? "business.graph.published" : "business.graph.drafted", {
+        businessSystemId: systemId, releaseId: release.id, baseReleaseId: release.base_release_id,
+        ...(action.kind === "rollback" ? { rollbackReleaseId: action.id } : {}),
+      });
+      return { release: graphRelease(release) };
+    });
   }
 
   async listBusinessSystemSummaries(): Promise<Array<Pick<BusinessSystem, "id" | "name" | "status"> & { description?: string }>> {
@@ -677,7 +783,9 @@ export class AsyncBusinessStore {
     return project;
   }
 
-  async onboardProject(input: ProjectIntakeInput): Promise<{ project: Project; envelope: ForemanEnvelope } | undefined> {
+  async onboardProject(input: ProjectIntakeInput): Promise<{ project: Project; envelope: ForemanEnvelope } | undefined>;
+  async onboardProject(input: ProjectIntakeInput, notify: false): Promise<{ project: Project; envelope?: ForemanEnvelope } | undefined>;
+  async onboardProject(input: ProjectIntakeInput, notify = true): Promise<{ project: Project; envelope?: ForemanEnvelope } | undefined> {
     return this.atomic(async (transaction) => {
       let system: BusinessSystem;
       if (input.businessSystemId) {
@@ -708,10 +816,19 @@ export class AsyncBusinessStore {
           { id: machine.id, type: machine.kind }, { id: operator.id, type: operator.kind }],
         edges: [...(Array.isArray(authored?.edges) ? authored.edges : []), { source: machine.id, target: operator.id, kind: "material" }],
       };
+      const baseReleaseId = typeof system.metadata.graphReleaseId === "string" ? system.metadata.graphReleaseId : undefined;
+      const releaseId = baseReleaseId ? this.uuid() : undefined;
+      const updatedAt = this.timestamp();
+      if (releaseId) {
+        await transaction.query("INSERT INTO business_graph_releases(id,business_system_id,graph,base_graph,base_release_id,created_at,published_at) VALUES (?,?,?,?,?,?,?)")
+          .run(releaseId, system.id, json(graph), json(authored), baseReleaseId, updatedAt, updatedAt);
+        await this.appendEventWith(transaction, "business.graph.published", { businessSystemId: system.id, releaseId, baseReleaseId, source: "project-intake" });
+      }
       await transaction.query("UPDATE business_systems SET metadata=?,updated_at=? WHERE id=?")
-        .run(json({ ...system.metadata, graph }), this.timestamp(), system.id);
+        .run(json({ ...system.metadata, graph, ...(releaseId ? { graphReleaseId: releaseId } : {}) }), updatedAt, system.id);
       const metadata = { source: "project-intake", business_system_id: system.id, project_id: project.id };
       await this.appendEventWith(transaction, "project.intake.created", { projectId: project.id, businessSystemId: system.id });
+      if (!notify) return { project };
       const { envelope } = await this.insertForemanTalk(transaction, {
         body: "项目「" + project.name + "」已提交。请识别项目、配置 Operator 与 Machine，并说明生产所需的项目资源。",
         metadata,
@@ -736,14 +853,86 @@ export class AsyncBusinessStore {
       machineRef: row.machine_ref ?? undefined, status: row.status, metadata: parseJson(row.metadata), createdAt: row.created_at, updatedAt: row.updated_at }));
   }
 
+  async updateOperatorBinding(businessSystemId: string, id: string, binding: { harnessRuntime: string; model?: string }): Promise<BusinessUnit | undefined> {
+    const result = await this.db.query("UPDATE business_units SET harness_runtime=?, model=?, updated_at=? WHERE id=? AND business_system_id=? AND kind='operator'")
+      .run(binding.harnessRuntime, binding.model ?? null, this.timestamp(), id, businessSystemId);
+    return result.changes ? this.getBusinessUnit(id) : undefined;
+  }
+
   async getBusinessUnit(id: string): Promise<BusinessUnit | undefined> {
-    const row = await this.db.query("SELECT * FROM business_units WHERE id=?").get(id) as any;
+    return this.getExecutionUnit(this.db, id);
+  }
+
+  private async getExecutionUnit(db: AsyncStateDatabase, id: string): Promise<BusinessUnit | undefined> {
+    const row = await db.query("SELECT * FROM business_units WHERE id=?").get(id) as any;
     return row ? {
       id: row.id, businessSystemId: row.business_system_id, projectId: row.project_id ?? undefined,
       kind: row.kind, name: row.name, harnessRuntime: row.harness_runtime ?? undefined,
       model: row.model ?? undefined, machineRef: row.machine_ref ?? undefined, status: row.status,
       metadata: parseJson(row.metadata), createdAt: row.created_at, updatedAt: row.updated_at,
     } : undefined;
+  }
+
+  private async getExecutionRevision(db: AsyncStateDatabase, unit: BusinessUnit, id?: string) {
+    const query = db.query<{ id: string; patch_summary: string; configuration: string; capabilities: string }>(
+      "SELECT id,patch_summary,configuration,capabilities FROM runtime_revisions WHERE business_system_id=? AND target_kind=? AND target_id=? AND "
+      + (id ? "id=?" : "status='active' ORDER BY activated_at DESC,id DESC LIMIT 1"),
+    );
+    const row = await query.get(unit.businessSystemId, unit.kind, unit.id, ...(id ? [id] : []));
+    return row ? { id: row.id, summary: row.patch_summary, configuration: parseJson(row.configuration), capabilities: parseJson(row.capabilities) } : undefined;
+  }
+
+  private async writeUnitExecution(db: AsyncStateDatabase, unitRunId: string, binding: UnitExecution) {
+    const statement = upsert(this.dbDialect, "async_unit_execution",
+      ["unit_run_id", "binding", "official_session_id"], ["unit_run_id"], ["binding", "official_session_id"]);
+    const { resumeId, ...snapshot } = binding;
+    await db.query(statement).run(unitRunId, json(snapshot), resumeId ?? null);
+  }
+
+  private async captureUnitExecution(db: AsyncStateDatabase, unit: BusinessUnit): Promise<UnitExecution> {
+    const profile = unit.kind === "operator" ? selectAsyncOperatorProfile(unit, await this.listHarnessProfiles(db)) : undefined;
+    const credentialRef = profile ? await this.getHarnessProfileSecretRef(profile.id, db) : undefined;
+    return { unit, profile, credentialRef, revision: await this.getExecutionRevision(db, unit) };
+  }
+
+  async getUnitExecution(unitRunId: string, db = this.db): Promise<UnitExecution | undefined> {
+    const row = await db.query<{ binding: string; official_session_id: string | null }>(
+      "SELECT binding,official_session_id FROM async_unit_execution WHERE unit_run_id=?",
+    ).get(unitRunId);
+    if (!row) return undefined;
+    const binding = JSON.parse(row.binding) as UnitExecution;
+    return { ...binding, resumeId: row.official_session_id ?? undefined };
+  }
+
+  async prepareUnitExecution(run: UnitRun): Promise<UnitExecution | undefined> {
+    const current = await this.getUnitExecution(run.id);
+    if (current?.profile || current?.unit.kind === "machine") return current;
+    return this.atomic(async (db) => {
+      const lockedRun = await this.lockBusinessRun(db, run.runId);
+      if (!lockedRun || lockedRun.status === "cancelled") return undefined;
+      const pinned = await this.getUnitExecution(run.id, db);
+      if (pinned?.profile || pinned?.unit.kind === "machine") return pinned;
+      const latest = await this.getExecutionUnit(db, run.unitId);
+      if (!latest || latest.status === "archived") return undefined;
+      const unit = pinned ? { ...pinned.unit, harnessRuntime: latest.harnessRuntime, model: latest.model } : latest;
+      const binding = await this.captureUnitExecution(db, unit);
+      if (pinned) binding.revision = pinned.revision;
+      if (binding.profile || !pinned) await this.writeUnitExecution(db, run.id, binding);
+      return binding;
+    });
+  }
+
+  private async refreshUnitRuntimeBinding(db: AsyncStateDatabase, unitRunId: string, revisionId?: string): Promise<void> {
+    const binding = await this.getUnitExecution(unitRunId, db);
+    if (!binding) return;
+    if (revisionId) binding.revision = await this.getExecutionRevision(db, binding.unit, revisionId);
+    await this.writeUnitExecution(db, unitRunId, { ...binding, resumeId: undefined });
+  }
+
+  async saveUnitOfficialSession(unitRunId: string, claimId: string, sessionId: string) {
+    await this.db.query(`UPDATE async_unit_execution SET official_session_id=? WHERE unit_run_id=?
+      AND EXISTS (SELECT 1 FROM unit_runs WHERE id=? AND status='running' AND session_id=?)`)
+      .run(sessionId, unitRunId, unitRunId, claimId);
   }
 
   private async createArtifactInTransaction(transaction: AsyncStateDatabase, input: ArtifactInput, consequence?: { run?: BusinessRun; businessSystemId?: string; fileGrants?: readonly AsyncArtifactFileGrant[] }): Promise<Artifact> {
@@ -782,10 +971,10 @@ export class AsyncBusinessStore {
     return rows.map((row: any) => ({ ...parseJson(row.metadata), id: row.id, projectId: row.project_id, sourceId: row.source_id ?? undefined, kind: row.kind, ref: row.ref, createdAt: row.created_at } as Artifact));
   }
 
-  async resolveBusinessMaterialRefs(businessSystemId: string, refs: readonly string[]): Promise<Array<{ ref: string; record?: Artifact }>> {
-    const byId = this.db.query(`SELECT artifact.* FROM artifacts AS artifact JOIN projects AS project ON project.id=artifact.project_id
+  async resolveBusinessMaterialRefs(businessSystemId: string, refs: readonly string[], db = this.db): Promise<Array<{ ref: string; record?: Artifact }>> {
+    const byId = db.query(`SELECT artifact.* FROM artifacts AS artifact JOIN projects AS project ON project.id=artifact.project_id
       WHERE artifact.id=? AND project.business_system_id=?`);
-    const byRef = this.db.query(`SELECT artifact.* FROM artifacts AS artifact JOIN projects AS project ON project.id=artifact.project_id
+    const byRef = db.query(`SELECT artifact.* FROM artifacts AS artifact JOIN projects AS project ON project.id=artifact.project_id
       WHERE artifact.ref=? AND project.business_system_id=? ORDER BY artifact.created_at DESC,artifact.id DESC LIMIT 1`);
     return Promise.all([...new Set(refs)].map(async (ref) => {
       const row = await byId.get(ref.replace(/^(?:artifact|record|material):\/\//, ""), businessSystemId) ?? await byRef.get(ref, businessSystemId);
@@ -888,20 +1077,30 @@ export class AsyncBusinessStore {
     const timestamp = this.timestamp();
     const system = await transaction.query<{ metadata: string }>("SELECT metadata FROM business_systems WHERE id=?").get(input.businessSystemId);
     if (!system) throw new Error("business system was not found");
-    const graph = businessGraph(parseJson(system.metadata).graph);
+    const metadata = parseJson(system.metadata);
+    if ((metadata.portability as { state?: string } | undefined)?.state === "needs_acceptance") {
+      throw new Error("BUSINESS_ACCEPTANCE_REQUIRED");
+    }
+    const graph = businessGraph(metadata.graph);
     const units = await transaction.query<{ id: string }>("SELECT id FROM business_units WHERE business_system_id=? AND status<>'archived' ORDER BY created_at,id").all(input.businessSystemId);
     const executionUnits = units.filter(({ id }) => !graph.nodes || graph.nodes.has(id));
     const unitIds = new Set(executionUnits.map(({ id }) => id));
     const edges = graph.edges.filter(({ source, target }) => unitIds.has(source) && unitIds.has(target));
+    const { graphReleaseId: _suppliedRelease, ...runMetadata } = input.metadata ?? {};
     const value: BusinessRun = { id: this.uuid(), businessSystemId: input.businessSystemId, status: executionUnits.length ? "queued" : "failed",
-      externalId, idempotencyKey, trigger: input.trigger ?? "manual", metadata: input.metadata ?? {}, createdAt: timestamp, updatedAt: timestamp };
+      externalId, idempotencyKey, trigger: input.trigger ?? "manual",
+      metadata: { ...runMetadata, ...(typeof metadata.graphReleaseId === "string" ? { graphReleaseId: metadata.graphReleaseId } : {}) },
+      createdAt: timestamp, updatedAt: timestamp };
     await transaction.query(`INSERT INTO business_runs(id,business_system_id,status,${this.triggerColumn},metadata,external_id,idempotency_key,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)`)
       .run(value.id, value.businessSystemId, value.status, value.trigger, json(value.metadata), value.externalId ?? null, value.idempotencyKey ?? null, timestamp, timestamp);
     await transaction.query("INSERT INTO async_business_run_plans(run_id,edges,dispatch_allowed) VALUES (?,?,?)")
       .run(value.id, json(edges), input.dispatch === false ? 0 : 1);
     for (const unit of executionUnits) {
+      const unitRunId = this.uuid();
       await transaction.query("INSERT INTO unit_runs(id,run_id,unit_id,status,session_id,inputs,outputs,error,created_at,updated_at) VALUES (?,?,?,'queued',NULL,?,'[]',NULL,?,?)")
-        .run(this.uuid(), value.id, unit.id, json([...new Set(input.inputs ?? [])]), timestamp, timestamp);
+        .run(unitRunId, value.id, unit.id, json([...new Set(input.inputs ?? [])]), timestamp, timestamp);
+      const definition = await this.getExecutionUnit(transaction, unit.id);
+      if (definition) await this.writeUnitExecution(transaction, unitRunId, await this.captureUnitExecution(transaction, definition));
     }
     await this.appendEventWith(transaction, "run.created", {
       runId: value.id, businessSystemId: value.businessSystemId, externalId: value.externalId, idempotencyKey: value.idempotencyKey,
@@ -999,6 +1198,7 @@ export class AsyncBusinessStore {
       await transaction.query("UPDATE business_units SET status='running',updated_at=? WHERE id=?").run(at, unitId);
       if (run.status === "queued") {
         await transaction.query("UPDATE business_runs SET status='running',updated_at=? WHERE id=?").run(at, runId);
+        await this.updateLinkedImprovements(transaction, run, "running", at);
         await this.appendEventWith(transaction, "run.started", { runId, businessSystemId: run.businessSystemId });
       }
       const row = await transaction.query("SELECT * FROM unit_runs WHERE run_id=? AND unit_id=?").get(runId, unitId);
@@ -1013,6 +1213,10 @@ export class AsyncBusinessStore {
 
   async touchUnitRunClaim(id: string, claimId: string): Promise<void> {
     await this.db.query("UPDATE unit_runs SET updated_at=? WHERE id=? AND status='running' AND session_id=?").run(this.timestamp(), id, claimId);
+  }
+
+  async ownsUnitRunClaim(id: string, claimId: string): Promise<boolean> {
+    return Boolean(await this.db.query("SELECT id FROM unit_runs WHERE id=? AND status='running' AND session_id=?").get(id, claimId));
   }
 
   async recoverStaleUnitRuns(cutoff: string): Promise<string[]> {
@@ -1110,7 +1314,7 @@ export class AsyncBusinessStore {
     return row ? { id: row.id, projectId: row.project_id, name: row.name, vaultRef: row.vault_ref, status: row.status, metadata: parseJson(row.metadata), createdAt: row.created_at, updatedAt: row.updated_at } : undefined;
   }
 
-  async requestUnitSecret(unitRun: UnitRun, projectId: string, name: string, metadata: Record<string, unknown>): Promise<SecretRequest | undefined> {
+  async requestUnitSecret(unitRun: UnitRun, projectId: string, name: string, metadata: Record<string, unknown>, createIfMissing = true): Promise<SecretRequest | undefined> {
     return this.atomic(async (transaction) => {
       const run = await this.lockBusinessRun(transaction, unitRun.runId);
       if (!run || run.status === "cancelled" || !unitRun.sessionId) return undefined;
@@ -1118,6 +1322,7 @@ export class AsyncBusinessStore {
       if (!current) return undefined;
       const existing = await transaction.query<any>(`SELECT * FROM secret_requests WHERE project_id=? AND name=? AND status IN ('requested','available')
         ORDER BY CASE WHEN status='available' THEN 0 ELSE 1 END,created_at DESC,id DESC LIMIT 1`).get(projectId, name);
+      if (!existing && !createIfMissing) return undefined;
       const at = this.timestamp();
       const request: SecretRequest = existing ? { id: existing.id, projectId, name, vaultRef: existing.vault_ref, status: existing.status,
         metadata: parseJson(existing.metadata), createdAt: existing.created_at, updatedAt: existing.updated_at }
@@ -1208,14 +1413,13 @@ export class AsyncBusinessStore {
     return rows.map((row: any) => ({ id: row.id, role: row.role, body: row.body, metadata: parseJson(row.metadata), createdAt: row.created_at }));
   }
 
-  async enqueueForemanTalk(input: { role?: string; body: string; metadata?: Record<string, unknown> }, improvement?: { businessSystemId: string; projectId?: string; sourceRunId?: string; artifactRefs?: string[]; materialRefs?: string[]; feedback: string; createdBy?: string }): Promise<{ message: TalkMessage; envelope: ForemanEnvelope; events: Event[] }> {
+  async enqueueForemanTalk(input: { role?: string; body: string; metadata?: Record<string, unknown> }, improvement?: ImprovementDraft): Promise<{ message: TalkMessage; envelope: ForemanEnvelope; events: Event[]; improvement?: ImprovementRequest }> {
     return this.atomic(async (transaction) => {
-      if (improvement) {
-        const now = this.timestamp();
-        await transaction.query("INSERT INTO improvement_requests(id,business_system_id,project_id,source_run_id,artifact_refs,material_refs,feedback,status,created_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
-          .run(this.uuid(), improvement.businessSystemId, improvement.projectId ?? null, improvement.sourceRunId ?? null, json(improvement.artifactRefs ?? []), json(improvement.materialRefs ?? []), improvement.feedback, "requested", improvement.createdBy ?? "user", now, now);
-      }
-      return this.insertForemanTalk(transaction, input);
+      if (!improvement) return this.insertForemanTalk(transaction, input);
+      const value = await this.insertImprovement(transaction, improvement);
+      const metadata = { ...input.metadata, improvement_id: value.id, business_system_id: value.businessSystemId,
+        project_id: value.projectId, run_id: value.sourceRunId, artifact_refs: value.artifactRefs, material_refs: value.materialRefs, feedback: value.feedback };
+      return { ...await this.insertForemanTalk(transaction, { ...input, metadata }), improvement: value };
     });
   }
 
@@ -1292,6 +1496,12 @@ export class AsyncBusinessStore {
     });
   }
 
+  async hasRuntimeWaitingRuns(): Promise<boolean> {
+    return Boolean(await this.db.query(
+      "SELECT id FROM unit_runs WHERE status='waiting_resources' AND error='operator-runtime-unavailable' LIMIT 1",
+    ).get());
+  }
+
   async resumeRuntimeRuns(): Promise<string[]> {
     return this.atomic(async (transaction) => {
       const rows = await transaction.query<{ id: string; run_id: string }>("SELECT id,run_id FROM unit_runs WHERE status='waiting_resources' AND error='operator-runtime-unavailable'").all();
@@ -1345,9 +1555,15 @@ export class AsyncBusinessStore {
 
   async replyForemanMessage(id: string, body: string, metadata: Record<string, unknown> = {}, claimToken?: string, businessStatus: "applied" | "no_change" = "applied"): Promise<{ message: TalkMessage; envelope: ForemanEnvelope } | undefined> {
     return this.atomic(async (transaction) => {
-      const current = await transaction.query("SELECT * FROM foreman_outbox WHERE id=?").get(id) as any;
+      const current = await transaction.query("SELECT * FROM foreman_outbox WHERE id=?" + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE")).get(id) as any;
       if (!current || !["queued", "claimed"].includes(String(current.status)) || (claimToken && current.claim_token !== claimToken)) return undefined;
-      const message: TalkMessage = { id: this.uuid(), role: "foreman", body, metadata: { ...metadata, inbox_id: id }, createdAt: this.timestamp() };
+      const original = await transaction.query<{ metadata: string }>("SELECT metadata FROM business_talk_messages WHERE id=?").get(current.message_id);
+      const scope = parseJson(original?.metadata);
+      const message: TalkMessage = {
+        id: this.uuid(), role: "foreman", body,
+        metadata: { ...metadata, business_system_id: scope.business_system_id, project_id: scope.project_id, inbox_id: id },
+        createdAt: this.timestamp(),
+      };
       await transaction.query("INSERT INTO business_talk_messages(id,role,body,metadata,created_at) VALUES (?,?,?,?,?)")
         .run(message.id, message.role, message.body, json(message.metadata), message.createdAt);
       const at = message.createdAt;
@@ -1357,8 +1573,9 @@ export class AsyncBusinessStore {
         .run(...params);
       const envelopeRow = await transaction.query("SELECT * FROM foreman_outbox WHERE id=?").get(id) as any;
       await this.appendEventWith(transaction, "talk.message.created", message);
-      await this.appendEventWith(transaction, "foreman.message.completed", { id, messageId: message.id });
-      return { message, envelope: this.envelopeFromRow(envelopeRow) };
+      const envelope = this.envelopeFromRow(envelopeRow);
+      await this.appendEventWith(transaction, "foreman.message.completed", { ...envelope, inboxId: id, businessSystemId: scope.business_system_id, projectId: scope.project_id });
+      return { message, envelope };
     });
   }
 
@@ -1394,24 +1611,31 @@ export class AsyncBusinessStore {
       const updated = await transaction.query("UPDATE unit_runs SET status='cancelled',session_id=NULL,error='run-cancelled',updated_at=? WHERE run_id=? AND status IN ('queued','running','waiting_resources')").run(at, id);
       if (run.status === "failed" && !updated.changes) return;
       await transaction.query("UPDATE business_runs SET status='cancelled',updated_at=? WHERE id=?").run(at, id);
+      await this.updateLinkedImprovements(transaction, run, "failed", at);
       await this.appendEventWith(transaction, "business.run.cancelled", { runId: id, businessSystemId: run.businessSystemId });
     });
     return this.getBusinessRun(id);
   }
 
   async retryBusinessRun(id: string): Promise<BusinessRun | undefined> {
-    const at = this.timestamp();
     await this.atomic(async (transaction) => {
       const run = await this.lockBusinessRun(transaction, id);
-      if (!run || (run.status !== "failed" && run.status !== "cancelled")) return;
-      const updated = await transaction.query("UPDATE unit_runs SET status='queued',session_id=NULL,outputs='[]',error=NULL,updated_at=? WHERE run_id=? AND status<>'completed'").run(at, id);
-      if (!updated.changes) return;
-      await transaction.query("UPDATE business_runs SET status='queued',updated_at=? WHERE id=?").run(at, id);
-      await this.businessRunPlan(transaction, id);
-      await transaction.query("UPDATE async_business_run_plans SET dispatch_allowed=1 WHERE run_id=?").run(id);
-      await this.appendEventWith(transaction, "business.run.retried", { runId: id, businessSystemId: run.businessSystemId });
+      if (run) await this.retryBusinessRunIn(transaction, run);
     });
     return this.getBusinessRun(id);
+  }
+
+  private async retryBusinessRunIn(transaction: AsyncStateDatabase, run: BusinessRun): Promise<boolean> {
+    if (run.status !== "failed" && run.status !== "cancelled") return false;
+    const at = this.timestamp();
+    const updated = await transaction.query("UPDATE unit_runs SET status='queued',session_id=NULL,outputs='[]',error=NULL,updated_at=? WHERE run_id=? AND status<>'completed'").run(at, run.id);
+    if (!updated.changes) return false;
+    await transaction.query("UPDATE business_runs SET status='queued',updated_at=? WHERE id=?").run(at, run.id);
+    await this.updateLinkedImprovements(transaction, run, "planned", at);
+    await this.businessRunPlan(transaction, run.id);
+    await transaction.query("UPDATE async_business_run_plans SET dispatch_allowed=1 WHERE run_id=?").run(run.id);
+    await this.appendEventWith(transaction, "business.run.retried", { runId: run.id, businessSystemId: run.businessSystemId });
+    return true;
   }
 
   async completeUnitRun(id: string, status: string, outputs: string[] = [], error?: string | OperatorHarnessMismatch, expectedSessionId?: string, artifacts: readonly AsyncUnitRunArtifact[] = []): Promise<UnitRun | undefined> {
@@ -1424,10 +1648,10 @@ export class AsyncBusinessStore {
       const run = await this.lockBusinessRun(transaction, binding.run_id);
       if (!run || run.status === "cancelled" || run.status === "completed") return undefined;
       const claim = expectedSessionId === undefined ? "status='queued' AND session_id IS NULL" : "status='running' AND session_id=?";
-      const updated = await transaction.query(`UPDATE unit_runs SET status=?,outputs=?,error=?,updated_at=? WHERE id=? AND ${claim}`)
-        .run(status, json(outputs), errorCode ?? null, at, id, ...(expectedSessionId === undefined ? [] : [expectedSessionId]));
-      if (!updated.changes) return undefined;
-      const row = await transaction.query("SELECT * FROM unit_runs WHERE id=?").get(id) as any;
+      const params = [id, ...(expectedSessionId === undefined ? [] : [expectedSessionId])];
+      const row = await transaction.query(`SELECT * FROM unit_runs WHERE id=? AND ${claim}`
+        + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE")).get(...params) as any;
+      if (!row) return undefined;
       const committedOutputs = new Set(outputs);
       if (status === "completed") {
         for (const { fileGrants, conversion, ...draft } of artifacts) {
@@ -1441,8 +1665,9 @@ export class AsyncBusinessStore {
           if (conversion) await this.createBusinessConversionInTransaction(transaction, { ...conversion, businessSystemId: run.businessSystemId,
             status: "completed", outputs: [output], metadata: { ...conversion.metadata, artifact_id: artifact.id, run_id: run.id } });
         }
-        await transaction.query("UPDATE unit_runs SET outputs=? WHERE id=?").run(json([...committedOutputs]), id);
       }
+      await transaction.query("UPDATE unit_runs SET status=?,outputs=?,error=?,updated_at=? WHERE id=?")
+        .run(status, json([...committedOutputs]), errorCode ?? null, at, id);
       const unitStatus = status === "completed" ? "ready" : status === "cancelled" ? "pending" : "blocked";
       await transaction.query("UPDATE business_units SET status=?,updated_at=? WHERE id=? AND status<>'archived'").run(unitStatus, at, row.unit_id);
       const unitRows = await transaction.query<{ status: string }>("SELECT status FROM unit_runs WHERE run_id=?").all(row.run_id);
@@ -1450,13 +1675,14 @@ export class AsyncBusinessStore {
       const runStatus = inProgress ? "running" : unitRows.some(({ status }) => status === "failed" || status === "blocked")
         ? "failed" : unitRows.some(({ status }) => status === "cancelled") ? "cancelled" : "completed";
       await transaction.query("UPDATE business_runs SET status=?,updated_at=? WHERE id=?").run(runStatus, at, row.run_id);
-      const value = this.unitRunFromRow({ ...row, outputs: json([...committedOutputs]) });
+      const value = this.unitRunFromRow({ ...row, status, outputs: json([...committedOutputs]), error: errorCode, updated_at: at });
       const event = {
         runId: row.run_id, businessSystemId: run.businessSystemId, unitRunId: value.id, unitId: value.unitId,
         status: value.status, outputs: value.outputs, error: value.error,
         ...(typeof error === "object" ? { requiredRuntime: error.requiredRuntime, configuredRuntimes: error.configuredRuntimes } : {}),
       };
       if (run.status !== runStatus && runStatus !== "running") {
+        await this.updateLinkedImprovements(transaction, run, runStatus === "completed" ? "completed" : "failed", at);
         const allOutputs = await transaction.query<{ outputs: string }>("SELECT outputs FROM unit_runs WHERE run_id=? ORDER BY id").all(row.run_id);
         const outputs = [...new Set(allOutputs.flatMap(({ outputs }) => JSON.parse(outputs) as string[]))];
         await this.appendEventWith(transaction, `run.${runStatus}`, { ...event, outputs, status: runStatus });
@@ -1471,7 +1697,14 @@ export class AsyncBusinessStore {
     const params = claimToken ? [at, at, reason, id, claimToken] : [at, at, reason, id];
     await this.db.query(`UPDATE foreman_outbox SET status='failed',completed_at=?,last_event_at=?,business_status='failed',business_reason=? WHERE ${predicate}`)
       .run(...params);
-    await this.appendEvent("foreman.message.failed", { id, reason });
+    const failed = await this.getForemanMessage(id);
+    if (failed) {
+      const original = await this.getTalkMessage(failed.messageId);
+      await this.appendEvent("foreman.message.failed", {
+        ...failed, inboxId: id, reason, error: reason,
+        businessSystemId: original?.metadata.business_system_id, projectId: original?.metadata.project_id,
+      });
+    }
     return this.getForemanMessage(id);
   }
 
@@ -1551,39 +1784,148 @@ export class AsyncBusinessStore {
     return rows.map((row: any) => this.operatorSignalRow(row));
   }
 
-  async createImprovement(input: Record<string, unknown>): Promise<Record<string, unknown>> {
+  async createImprovement(input: Record<string, unknown>): Promise<ImprovementRequest> {
+    const refs = (value: unknown) => Array.isArray(value) ? value.filter((item): item is string => typeof item === "string" && !!item.trim()) : [];
+    return this.atomic((db) => this.insertImprovement(db, {
+      businessSystemId: String(input.businessSystemId ?? input.business_system_id),
+      projectId: runtimeField(input, "projectId", "project_id"), sourceRunId: runtimeField(input, "sourceRunId", "source_run_id"),
+      artifactRefs: refs(input.artifactRefs ?? input.artifact_refs), materialRefs: refs(input.materialRefs ?? input.material_refs),
+      feedback: typeof input.feedback === "string" ? input.feedback : "", createdBy: runtimeField(input, "createdBy", "created_by"),
+    }));
+  }
+
+  private async insertImprovement(db: AsyncStateDatabase, input: ImprovementDraft): Promise<ImprovementRequest> {
     const now = this.timestamp();
-    const value = { id: this.uuid(), businessSystemId: String(input.businessSystemId ?? input.business_system_id), projectId: typeof (input.projectId ?? input.project_id) === "string" ? String(input.projectId ?? input.project_id) : undefined, sourceRunId: typeof (input.sourceRunId ?? input.source_run_id) === "string" ? String(input.sourceRunId ?? input.source_run_id) : undefined, artifactRefs: Array.isArray(input.artifactRefs ?? input.artifact_refs) ? (input.artifactRefs ?? input.artifact_refs) as string[] : [], materialRefs: Array.isArray(input.materialRefs ?? input.material_refs) ? (input.materialRefs ?? input.material_refs) as string[] : [], feedback: String(input.feedback ?? ""), decision: undefined, targetRunId: undefined, status: "requested", createdBy: String(input.createdBy ?? input.created_by ?? "user"), createdAt: now, updatedAt: now };
-    await this.db.query("INSERT INTO improvement_requests(id,business_system_id,project_id,source_run_id,artifact_refs,material_refs,feedback,status,created_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
+    if (!input.feedback.trim()) throw new Error("IMPROVEMENT_FEEDBACK_REQUIRED");
+    const { businessSystemId, projectId, sourceRunId } = input;
+    if (!await db.query("SELECT id FROM business_systems WHERE id=?").get(businessSystemId)) throw new Error("IMPROVEMENT_SYSTEM_INVALID");
+    if (projectId && !await db.query("SELECT id FROM projects WHERE id=? AND business_system_id=?").get(projectId, businessSystemId)) throw new Error("IMPROVEMENT_PROJECT_INVALID");
+    if (sourceRunId && !await db.query("SELECT id FROM business_runs WHERE id=? AND business_system_id=?").get(sourceRunId, businessSystemId)) throw new Error("IMPROVEMENT_SOURCE_RUN_INVALID");
+    const artifactRefs = [...new Set(input.artifactRefs ?? [])];
+    const materialRefs = [...new Set(input.materialRefs ?? [])];
+    const references = await this.resolveBusinessMaterialRefs(businessSystemId, [...artifactRefs, ...materialRefs], db);
+    if (references.some(({ record }) => !record)) throw new Error("IMPROVEMENT_MATERIAL_INVALID");
+    const value: ImprovementRequest = { id: this.uuid(), businessSystemId, projectId, sourceRunId, artifactRefs, materialRefs,
+      feedback: input.feedback.trim(), status: "requested", createdBy: input.createdBy ?? "user", createdAt: now, updatedAt: now };
+    await db.query("INSERT INTO improvement_requests(id,business_system_id,project_id,source_run_id,artifact_refs,material_refs,feedback,status,created_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
       .run(value.id, value.businessSystemId, value.projectId ?? null, value.sourceRunId ?? null, json(value.artifactRefs), json(value.materialRefs), value.feedback, value.status, value.createdBy, now, now);
-    await this.appendEvent("business.improvement.created", value);
+    await this.appendEventWith(db, "business.improvement.created", value);
     return value;
   }
 
-  async listImprovements(businessSystemId: string): Promise<Array<Record<string, unknown>>> {
+  private improvementRow(row: any): ImprovementRequest {
+    return { id: row.id, businessSystemId: row.business_system_id, projectId: row.project_id ?? undefined, sourceRunId: row.source_run_id ?? undefined, artifactRefs: JSON.parse(row.artifact_refs || "[]"), materialRefs: JSON.parse(row.material_refs || "[]"), feedback: row.feedback, decision: row.decision ?? undefined, targetRunId: row.target_run_id ?? undefined, status: row.status, createdBy: row.created_by, createdAt: row.created_at, updatedAt: row.updated_at };
+  }
+
+  async listImprovements(businessSystemId: string): Promise<ImprovementRequest[]> {
     const rows = await this.db.query("SELECT * FROM improvement_requests WHERE business_system_id=? ORDER BY created_at,id").all(businessSystemId);
-    return rows.map((row: any) => ({ id: row.id, businessSystemId: row.business_system_id, projectId: row.project_id ?? undefined, sourceRunId: row.source_run_id ?? undefined, artifactRefs: JSON.parse(row.artifact_refs || "[]"), materialRefs: JSON.parse(row.material_refs || "[]"), feedback: row.feedback, decision: row.decision ?? undefined, targetRunId: row.target_run_id ?? undefined, status: row.status, createdBy: row.created_by, createdAt: row.created_at, updatedAt: row.updated_at }));
+    return rows.map((row) => this.improvementRow(row));
   }
 
-  async updateImprovement(id: string, patch: Record<string, unknown>): Promise<Record<string, unknown> | undefined> {
-    const now = this.timestamp();
-    await this.db.query("UPDATE improvement_requests SET decision=COALESCE(?,decision),target_run_id=COALESCE(?,target_run_id),status=COALESCE(?,status),updated_at=? WHERE id=?")
-      .run(typeof patch.decision === "string" ? patch.decision : null, typeof (patch.targetRunId ?? patch.target_run_id) === "string" ? String(patch.targetRunId ?? patch.target_run_id) : null, typeof patch.status === "string" ? patch.status : null, now, id);
-    const rows = await this.db.query("SELECT * FROM improvement_requests WHERE id=?").all(id);
-    const row: any = rows[0];
-    return row ? { id: row.id, businessSystemId: row.business_system_id, projectId: row.project_id ?? undefined, sourceRunId: row.source_run_id ?? undefined, artifactRefs: JSON.parse(row.artifact_refs || "[]"), materialRefs: JSON.parse(row.material_refs || "[]"), feedback: row.feedback, decision: row.decision ?? undefined, targetRunId: row.target_run_id ?? undefined, status: row.status, createdBy: row.created_by, createdAt: row.created_at, updatedAt: row.updated_at } : undefined;
-  }
-
-  async createRevision(input: Record<string, unknown>): Promise<Record<string, unknown>> {
-    const now = this.timestamp();
-    const value = { id: this.uuid(), businessSystemId: String(input.businessSystemId ?? input.business_system_id), targetKind: String(input.targetKind ?? input.target_kind), targetId: String(input.targetId ?? input.target_id), parentRevisionId: typeof (input.parentRevisionId ?? input.parent_revision_id) === "string" ? String(input.parentRevisionId ?? input.parent_revision_id) : undefined, capabilities: input.capabilities && typeof input.capabilities === "object" ? input.capabilities : {}, configuration: input.configuration && typeof input.configuration === "object" ? input.configuration : {}, patchSummary: String(input.patchSummary ?? input.patch_summary ?? ""), patchDigest: typeof (input.patchDigest ?? input.patch_digest) === "string" ? String(input.patchDigest ?? input.patch_digest) : undefined, createdBy: String(input.createdBy ?? input.created_by ?? "foreman"), status: input.activate === false ? "draft" : "active", createdAt: now, activatedAt: input.activate === false ? undefined : now };
-    await this.atomic(async (transaction) => {
-      if (value.status === "active") await transaction.query("UPDATE runtime_revisions SET status='superseded' WHERE business_system_id=? AND target_kind=? AND target_id=? AND status='active'").run(value.businessSystemId, value.targetKind, value.targetId);
-      await transaction.query("INSERT INTO runtime_revisions(id,business_system_id,target_kind,target_id,parent_revision_id,capabilities,configuration,patch_summary,patch_digest,created_by,status,created_at,activated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)")
-        .run(value.id, value.businessSystemId, value.targetKind, value.targetId, value.parentRevisionId ?? null, json(value.capabilities), json(value.configuration), value.patchSummary, value.patchDigest ?? null, value.createdBy, value.status, value.createdAt, value.activatedAt ?? null);
+  async planImprovement(businessSystemId: string, id: string, input: Record<string, unknown>, kernel?: Record<string, unknown>): Promise<(ImprovementRequest & RuntimeControlEffects) | undefined> {
+    const decision = input.decision as ImprovementRequest["decision"];
+    if (!decision || !["retry", "new_run", "patch_machine", "patch_operator", "combined"].includes(decision)) throw new Error("IMPROVEMENT_DECISION_INVALID");
+    return this.atomic(async (db) => {
+      await this.lockRuntimeSystem(db, businessSystemId);
+      const row = await db.query("SELECT * FROM improvement_requests WHERE business_system_id=? AND id=?").get(businessSystemId, id);
+      if (!row) return undefined;
+      const current = this.improvementRow(row);
+      const effects: RuntimeControlEffects = { dispatchRunIds: [], interrupted: [] };
+      if (current.status !== "requested") {
+        if (current.decision !== decision) throw new Error("IMPROVEMENT_ALREADY_PLANNED");
+        return { ...current, ...effects };
+      }
+      const requestedRunId = runtimeField(input, "targetRunId", "target_run_id");
+      const runId = requestedRunId ?? current.sourceRunId;
+      const source = runId ? await this.lockBusinessRun(db, runId) : undefined;
+      if (runId && source?.businessSystemId !== businessSystemId) throw new Error("IMPROVEMENT_TARGET_RUN_INVALID");
+      const patch = decision === "patch_machine" || decision === "patch_operator" || decision === "combined";
+      if (patch) {
+        const targetKind = runtimeField(input, "targetKind", "target_kind");
+        if ((decision === "patch_machine" && targetKind !== "machine") || (decision === "patch_operator" && targetKind !== "operator")) throw new Error("RUNTIME_TARGET_INVALID");
+        const revision = await this.insertRevision(db, { ...input, businessSystemId, targetKind, activate: false });
+        const control = await this.insertControl(db, { ...input, businessSystemId, targetKind, targetId: revision.targetId, revisionId: revision.id,
+          kind: "patch", reason: runtimeField(input, "reason", "reason") ?? "Artifact feedback" });
+        const applied = await this.applyControlIn(db, control);
+        effects.dispatchRunIds.push(...applied.dispatchRunIds);
+        effects.interrupted.push(...applied.interrupted);
+      }
+      let targetRunId: string | undefined;
+      let status: ImprovementRequest["status"] = "completed";
+      if ((decision === "retry" || decision === "combined") && source && await this.retryBusinessRunIn(db, source)) {
+        targetRunId = source.id;
+        status = "planned";
+        effects.dispatchRunIds.push(source.id);
+      } else if (decision === "retry") {
+        throw new Error("IMPROVEMENT_TARGET_RUN_NOT_RETRYABLE");
+      } else if (decision === "new_run" || decision === "combined") {
+        const refs = await this.resolveBusinessMaterialRefs(businessSystemId, current.materialRefs, db);
+        if (refs.some(({ record }) => !record)) throw new Error("IMPROVEMENT_MATERIAL_INVALID");
+        const run = await this.insertBusinessRun(db, { businessSystemId, trigger: "improvement", inputs: current.materialRefs,
+          metadata: { improvement_id: id, feedback: current.feedback, ...(kernel ? { kernel } : {}) } });
+        targetRunId = run.id;
+        status = run.status === "queued" ? "planned" : "failed";
+        if (run.status === "queued") effects.dispatchRunIds.push(run.id);
+      }
+      const updatedAt = this.timestamp();
+      await db.query("UPDATE improvement_requests SET decision=?,target_run_id=?,status=?,updated_at=? WHERE id=?").run(decision, targetRunId ?? null, status, updatedAt, id);
+      const result: ImprovementRequest = { ...current, decision, targetRunId, status, updatedAt };
+      await this.appendEventWith(db, "improvement.planned", result);
+      return { ...result, ...effects, dispatchRunIds: [...new Set(effects.dispatchRunIds)] };
     });
-    await this.appendEvent("runtime.revision.created", value);
+  }
+
+  private async updateLinkedImprovements(db: AsyncStateDatabase, run: BusinessRun, status: ImprovementRequest["status"], at: string): Promise<void> {
+    const changed = await db.query("UPDATE improvement_requests SET status=?,updated_at=? WHERE target_run_id=? AND business_system_id=? AND status<>?")
+      .run(status, at, run.id, run.businessSystemId, status);
+    if (changed.changes) await this.appendEventWith(db, "improvement.status.changed", { runId: run.id, businessSystemId: run.businessSystemId, status });
+  }
+
+  private async lockRuntimeSystem(db: AsyncStateDatabase, systemId: string): Promise<void> {
+    await db.query("UPDATE business_systems SET updated_at=updated_at WHERE id=?").run(systemId);
+  }
+
+  private async assertRuntimeTarget(db: AsyncStateDatabase, systemId: string, kind: string, id: string): Promise<void> {
+    if ((kind !== "machine" && kind !== "operator") || !await db.query("SELECT id FROM business_units WHERE business_system_id=? AND kind=? AND id=? AND status<>'archived'").get(systemId, kind, id)) {
+      throw new Error("RUNTIME_TARGET_INVALID");
+    }
+  }
+
+  async createRevision(input: Record<string, unknown>): Promise<RuntimeRevision> {
+    return this.atomic(async (db) => {
+      await this.lockRuntimeSystem(db, String(input.businessSystemId ?? input.business_system_id));
+      return this.insertRevision(db, input);
+    });
+  }
+
+  private async insertRevision(db: AsyncStateDatabase, input: Record<string, unknown>): Promise<RuntimeRevision> {
+    const now = this.timestamp();
+    const businessSystemId = String(input.businessSystemId ?? input.business_system_id);
+    const targetKind = String(input.targetKind ?? input.target_kind) as RuntimeRevision["targetKind"];
+    const targetId = String(input.targetId ?? input.target_id);
+    await this.assertRuntimeTarget(db, businessSystemId, targetKind, targetId);
+    const patchSummary = runtimeField(input, "patchSummary", "patch_summary");
+    if (!patchSummary) throw new Error("RUNTIME_PATCH_SUMMARY_REQUIRED");
+    const parentRevisionId = runtimeField(input, "parentRevisionId", "parent_revision_id") ?? (await db.query<{ id: string }>("SELECT id FROM runtime_revisions WHERE business_system_id=? AND target_kind=? AND target_id=? AND status='active' ORDER BY created_at DESC,id DESC LIMIT 1").get(businessSystemId, targetKind, targetId))?.id;
+    if (parentRevisionId) await this.assertRuntimeRevision(db, businessSystemId, targetKind, targetId, parentRevisionId);
+    const value: RuntimeRevision = { id: this.uuid(), businessSystemId, targetKind, targetId, parentRevisionId, capabilities: parseJson(json(input.capabilities)), configuration: parseJson(json(input.configuration)), patchSummary,
+      patchDigest: runtimeField(input, "patchDigest", "patch_digest"), createdBy: runtimeField(input, "createdBy", "created_by") ?? "foreman",
+      status: input.activate === false ? "draft" : "active", createdAt: now, activatedAt: input.activate === false ? undefined : now };
+    if (value.status === "active") await this.supersedeRuntimeRevisions(db, value);
+    await db.query("INSERT INTO runtime_revisions(id,business_system_id,target_kind,target_id,parent_revision_id,capabilities,configuration,patch_summary,patch_digest,created_by,status,created_at,activated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)")
+      .run(value.id, value.businessSystemId, value.targetKind, value.targetId, value.parentRevisionId ?? null, json(value.capabilities), json(value.configuration), value.patchSummary, value.patchDigest ?? null, value.createdBy, value.status, value.createdAt, value.activatedAt ?? null);
+    await this.appendEventWith(db, "runtime.revision.created", value);
     return value;
+  }
+
+  private async supersedeRuntimeRevisions(db: AsyncStateDatabase, value: Pick<RuntimeRevision, "businessSystemId" | "targetKind" | "targetId">): Promise<void> {
+    await db.query("UPDATE runtime_revisions SET status='superseded' WHERE business_system_id=? AND target_kind=? AND target_id=? AND status='active'").run(value.businessSystemId, value.targetKind, value.targetId);
+  }
+
+  private async assertRuntimeRevision(db: AsyncStateDatabase, systemId: string, kind: string, targetId: string, revisionId: string): Promise<void> {
+    if (!await db.query("SELECT id FROM runtime_revisions WHERE business_system_id=? AND target_kind=? AND target_id=? AND id=?").get(systemId, kind, targetId, revisionId)) {
+      throw new Error("RUNTIME_REVISION_INVALID");
+    }
   }
 
   async listRevisions(businessSystemId: string): Promise<Array<Record<string, unknown>>> {
@@ -1591,35 +1933,114 @@ export class AsyncBusinessStore {
     return rows.map((row: any) => ({ id: row.id, businessSystemId: row.business_system_id, targetKind: row.target_kind, targetId: row.target_id, parentRevisionId: row.parent_revision_id ?? undefined, capabilities: parseJson(row.capabilities), configuration: parseJson(row.configuration), patchSummary: row.patch_summary, patchDigest: row.patch_digest ?? undefined, createdBy: row.created_by, status: row.status, createdAt: row.created_at, activatedAt: row.activated_at ?? undefined }));
   }
 
-  async createControl(input: Record<string, unknown>): Promise<Record<string, unknown>> {
+  async createControl(input: Record<string, unknown>): Promise<RuntimeControlRequest> {
+    return this.atomic(async (db) => {
+      await this.lockRuntimeSystem(db, String(input.businessSystemId ?? input.business_system_id));
+      return this.insertControl(db, input);
+    });
+  }
+
+  private async insertControl(db: AsyncStateDatabase, input: Record<string, unknown>): Promise<RuntimeControlRequest> {
     const now = this.timestamp();
-    const value = { id: this.uuid(), businessSystemId: String(input.businessSystemId ?? input.business_system_id), targetKind: String(input.targetKind ?? input.target_kind), targetId: String(input.targetId ?? input.target_id), revisionId: typeof (input.revisionId ?? input.revision_id) === "string" ? String(input.revisionId ?? input.revision_id) : undefined, kind: String(input.kind), scope: String(input.scope ?? "queued"), reason: String(input.reason ?? "Foreman runtime control"), status: "requested", createdBy: String(input.createdBy ?? input.created_by ?? "foreman"), createdAt: now };
-    await this.db.query("INSERT INTO runtime_control_requests(id,business_system_id,target_kind,target_id,revision_id,kind,scope,reason,status,created_by,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
+    const businessSystemId = String(input.businessSystemId ?? input.business_system_id);
+    const targetKind = String(input.targetKind ?? input.target_kind) as RuntimeControlRequest["targetKind"];
+    const targetId = String(input.targetId ?? input.target_id);
+    const kind = input.kind;
+    const scope = input.scope ?? "queued";
+    const revisionId = runtimeField(input, "revisionId", "revision_id");
+    await this.assertRuntimeTarget(db, businessSystemId, targetKind, targetId);
+    if (kind !== "patch" && kind !== "restart") throw new Error("RUNTIME_CONTROL_INVALID");
+    if (scope !== "future" && scope !== "queued" && scope !== "running") throw new Error("RUNTIME_CONTROL_SCOPE_INVALID");
+    if (kind === "patch" && !revisionId) throw new Error("RUNTIME_REVISION_REQUIRED");
+    if (revisionId) await this.assertRuntimeRevision(db, businessSystemId, targetKind, targetId, revisionId);
+    const value: RuntimeControlRequest = { id: this.uuid(), businessSystemId, targetKind, targetId, revisionId, kind, scope, reason: runtimeField(input, "reason", "reason") ?? "Foreman runtime control",
+      status: "requested", createdBy: runtimeField(input, "createdBy", "created_by") ?? "foreman", createdAt: now };
+    await db.query("INSERT INTO runtime_control_requests(id,business_system_id,target_kind,target_id,revision_id,kind,scope,reason,status,created_by,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
       .run(value.id, value.businessSystemId, value.targetKind, value.targetId, value.revisionId ?? null, value.kind, value.scope, value.reason, value.status, value.createdBy, now);
-    await this.appendEvent("runtime.control.created", value);
+    await this.appendEventWith(db, "runtime.control.created", value);
     return value;
   }
 
-  async listControls(businessSystemId: string): Promise<Array<Record<string, unknown>>> {
+  private controlRow(row: any): RuntimeControlRequest {
+    return { id: row.id, businessSystemId: row.business_system_id, targetKind: row.target_kind, targetId: row.target_id, revisionId: row.revision_id ?? undefined, kind: row.kind, scope: row.scope, reason: row.reason, status: row.status, createdBy: row.created_by, createdAt: row.created_at, appliedAt: row.applied_at ?? undefined };
+  }
+
+  async listControls(businessSystemId: string): Promise<RuntimeControlRequest[]> {
     const rows = await this.db.query("SELECT * FROM runtime_control_requests WHERE business_system_id=? ORDER BY created_at,id").all(businessSystemId);
-    return rows.map((row: any) => ({ id: row.id, businessSystemId: row.business_system_id, targetKind: row.target_kind, targetId: row.target_id, revisionId: row.revision_id ?? undefined, kind: row.kind, scope: row.scope, reason: row.reason, status: row.status, createdBy: row.created_by, createdAt: row.created_at, appliedAt: row.applied_at ?? undefined }));
+    return rows.map((row) => this.controlRow(row));
   }
 
-  async applyControl(id: string): Promise<Record<string, unknown> | undefined> {
+  async applyControl(businessSystemId: string, id: string): Promise<(RuntimeControlRequest & RuntimeControlEffects) | undefined> {
+    return this.atomic(async (db) => {
+      await this.lockRuntimeSystem(db, businessSystemId);
+      const row = await db.query("SELECT * FROM runtime_control_requests WHERE business_system_id=? AND id=?").get(businessSystemId, id);
+      return row ? this.applyControlIn(db, this.controlRow(row)) : undefined;
+    });
+  }
+
+  private async applyControlIn(db: AsyncStateDatabase, control: RuntimeControlRequest): Promise<RuntimeControlRequest & RuntimeControlEffects> {
+    const effects: RuntimeControlEffects = { dispatchRunIds: [], interrupted: [] };
+    if (control.status !== "requested") return { ...control, ...effects };
+    await this.assertRuntimeTarget(db, control.businessSystemId, control.targetKind, control.targetId);
+    if (control.kind === "patch" && !control.revisionId) throw new Error("RUNTIME_REVISION_REQUIRED");
     const now = this.timestamp();
-    await this.db.query("UPDATE runtime_control_requests SET status='applied',applied_at=? WHERE id=? AND status='requested'").run(now, id);
-    const rows = await this.db.query("SELECT * FROM runtime_control_requests WHERE id=?").all(id);
-    const row: any = rows[0];
-    return row ? { id: row.id, businessSystemId: row.business_system_id, targetKind: row.target_kind, targetId: row.target_id, revisionId: row.revision_id ?? undefined, kind: row.kind, scope: row.scope, reason: row.reason, status: row.status, createdBy: row.created_by, createdAt: row.created_at, appliedAt: row.applied_at ?? undefined } : undefined;
+    if (control.revisionId) {
+      await this.assertRuntimeRevision(db, control.businessSystemId, control.targetKind, control.targetId, control.revisionId);
+      await this.supersedeRuntimeRevisions(db, control);
+      await db.query("UPDATE runtime_revisions SET status='active',activated_at=? WHERE id=?").run(now, control.revisionId);
+    }
+    if (control.scope !== "future") {
+      const candidates = await db.query<{ run_id: string }>(`SELECT unit.run_id FROM unit_runs AS unit JOIN business_runs AS run ON run.id=unit.run_id
+        WHERE run.business_system_id=? AND unit.unit_id=? AND run.status IN ('queued','running','failed') ORDER BY unit.run_id`).all(control.businessSystemId, control.targetId);
+      for (const { run_id: runId } of candidates) {
+        const run = await this.lockBusinessRun(db, runId);
+        if (!run || run.status === "completed" || run.status === "cancelled") continue;
+        const row = await db.query("SELECT * FROM unit_runs WHERE run_id=? AND unit_id=?").get(runId, control.targetId);
+        if (!row) continue;
+        const unit = this.unitRunFromRow(row);
+        if (unit.status === "completed" || unit.status === "cancelled" || (unit.status === "running" && control.scope !== "running")) continue;
+        const restart = unit.status === "running" || (control.kind === "restart" && unit.status === "failed");
+        if (control.revisionId || restart) await this.refreshUnitRuntimeBinding(db, unit.id, control.revisionId);
+        if (restart) {
+          await db.query("UPDATE unit_runs SET status='queued',session_id=NULL,outputs='[]',error=NULL,updated_at=? WHERE id=?").run(now, unit.id);
+          const { edges } = await this.businessRunPlan(db, runId);
+          const downstream = new Set<string>([unit.unitId]);
+          const frontier = [unit.unitId];
+          for (const source of frontier) {
+            for (const edge of edges.filter((item) => item.source === source && !downstream.has(item.target))) {
+              downstream.add(edge.target);
+              frontier.push(edge.target);
+            }
+          }
+          downstream.delete(unit.unitId);
+          if (downstream.size) {
+            const ids = buildInClause([...downstream]);
+            await db.query(`UPDATE unit_runs SET status='queued',error=NULL,updated_at=? WHERE run_id=? AND status='blocked' AND error='predecessor-failed' AND unit_id IN (${ids.sql})`)
+              .run(now, runId, ...ids.params);
+          }
+          if (run.status === "failed") {
+            await db.query("UPDATE business_runs SET status='queued',updated_at=? WHERE id=?").run(now, runId);
+            await this.updateLinkedImprovements(db, run, "planned", now);
+          }
+          if (unit.sessionId) effects.interrupted.push({ runId, unitRunId: unit.id, sessionId: unit.sessionId });
+          await this.appendEventWith(db, "run.unit.restarted", { runId, unitRunId: unit.id, unitId: unit.unitId, businessSystemId: run.businessSystemId, controlId: control.id });
+        }
+        if ((restart || unit.status === "queued") && (await this.businessRunPlan(db, runId)).dispatchAllowed) effects.dispatchRunIds.push(runId);
+      }
+    }
+    await db.query("UPDATE runtime_control_requests SET status='applied',applied_at=? WHERE id=?").run(now, control.id);
+    const result: RuntimeControlRequest = { ...control, status: "applied", appliedAt: now };
+    await this.appendEventWith(db, "runtime.control.applied", { ...result, dispatchRunIds: effects.dispatchRunIds });
+    return { ...result, ...effects };
   }
 
-  async listHarnessProfiles(): Promise<Array<Record<string, unknown>>> {
-    const rows = await this.db.query("SELECT * FROM async_harness_profiles ORDER BY role,runtime,id").all();
+  async listHarnessProfiles(db = this.db): Promise<AsyncHarnessProfile[]> {
+    const rows = await db.query("SELECT * FROM async_harness_profiles ORDER BY role,runtime,id").all();
     return rows.map((row: any) => ({ id: row.id, runtime: row.runtime, role: row.role, base_url: row.base_url, model: row.model, mode: row.mode, execution_mode: row.execution_mode ?? undefined, image: row.image ?? undefined, network: row.network ?? undefined, api_key_configured: Boolean(row.secret_ref), ...parseJson(row.settings), updated_at: row.updated_at }));
   }
 
-  async getHarnessProfileSecretRef(id: string): Promise<string | undefined> {
-    const row = await this.db.query("SELECT secret_ref FROM async_harness_profiles WHERE id=?").get(id) as { secret_ref?: string } | undefined;
+  async getHarnessProfileSecretRef(id: string, db = this.db): Promise<string | undefined> {
+    const row = await db.query("SELECT secret_ref FROM async_harness_profiles WHERE id=?").get(id) as { secret_ref?: string } | undefined;
     return row?.secret_ref || undefined;
   }
 
@@ -1789,6 +2210,18 @@ export class AsyncBusinessStore {
     const updated = await this.db.query(`UPDATE deliveries SET status='cancelled',next_attempt_at=NULL,claim_token=NULL,claim_until=NULL,updated_at=?
       WHERE id=? AND status IN ('queued','delivering')`).run(this.timestamp(), id);
     return Boolean(updated.changes);
+  }
+
+  async latestEventSequence(): Promise<number> {
+    const row = await this.db.query<{ value: number }>("SELECT value FROM business_sequences WHERE name='business_events'").get();
+    return Number(row?.value ?? 0);
+  }
+
+  async recentEvents(limit: number, before?: number): Promise<Event[]> {
+    const rows = before === undefined
+      ? await this.db.query("SELECT * FROM business_events ORDER BY seq DESC LIMIT ?").all(limit)
+      : await this.db.query("SELECT * FROM business_events WHERE seq<? ORDER BY seq DESC LIMIT ?").all(before, limit);
+    return rows.reverse().map((row: any) => ({ id: row.id, seq: Number(row.seq), type: row.type, data: JSON.parse(row.data), createdAt: row.created_at }));
   }
 
   async eventsAfter(seq = 0, limit = -1): Promise<Event[]> {

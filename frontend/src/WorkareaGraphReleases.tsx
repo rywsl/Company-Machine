@@ -1,0 +1,235 @@
+import { useEffect, useState } from "react";
+import { ApiError, api } from "./api";
+import type { Graph, GraphNode } from "./types";
+
+type DraftNode = { id: string; type: "operator" | "machine"; label?: string; position?: { x: number; y: number }; [key: string]: unknown };
+type DraftEdge = { id?: string; source: string; target: string; kind?: string; condition?: string | null; [key: string]: unknown };
+type DraftGraph = { nodes: DraftNode[]; edges: DraftEdge[]; [key: string]: unknown };
+type Release = { id: string; status: string; baseReleaseId?: string; graph: DraftGraph; createdAt?: string; publishedAt?: string };
+type ReleaseList = { activeReleaseId?: string | null; items: Release[] };
+type BusinessUnit = { id: string; kind: "operator" | "machine"; name: string };
+
+function fromProjection(graph: Graph): DraftGraph {
+  return {
+    nodes: graph.nodes.filter((node): node is GraphNode & { type: "operator" | "machine" } => node.type !== "workarea")
+      .map(({ id, type, label, position }) => ({ id, type, label, position })),
+    edges: graph.edges.map(({ id, source, target, kind, condition }) => ({ id, source, target, kind, condition })),
+  };
+}
+
+function edgeSignature(edge: DraftEdge): string {
+  return [edge.source, edge.target, edge.kind ?? "material", edge.condition ?? ""].join("\n");
+}
+
+function describeEdge(edge: DraftEdge): string {
+  return `${edge.source} → ${edge.target}${edge.condition ? ` · ${edge.condition}` : ""}`;
+}
+
+function edgeDifference(before: DraftGraph, after: DraftGraph) {
+  const previous = new Set(before.edges.map(edgeSignature));
+  const next = new Set(after.edges.map(edgeSignature));
+  return {
+    added: after.edges.filter((edge) => !previous.has(edgeSignature(edge))),
+    removed: before.edges.filter((edge) => !next.has(edgeSignature(edge))),
+  };
+}
+
+function validate(graph: DraftGraph): string | undefined {
+  if (!graph.nodes.length) return "至少添加一个运行单元。";
+  const outgoing = new Map(graph.nodes.map(({ id }) => [id, [] as string[]]));
+  const remaining = new Map(graph.nodes.map(({ id }) => [id, 0]));
+  const signatures = new Set<string>();
+  for (const edge of graph.edges) {
+    if (!outgoing.has(edge.source) || !remaining.has(edge.target)) return "每条连接都需要选择有效的起点和终点。";
+    const signature = edgeSignature(edge);
+    if (signatures.has(signature)) return "同一条连接只能添加一次。";
+    signatures.add(signature);
+    outgoing.get(edge.source)!.push(edge.target);
+    remaining.set(edge.target, remaining.get(edge.target)! + 1);
+  }
+  const ready = [...remaining].filter(([, count]) => count === 0).map(([id]) => id);
+  for (let index = 0; index < ready.length; index++) {
+    for (const target of outgoing.get(ready[index]) ?? []) {
+      const predecessors = remaining.get(target)! - 1;
+      remaining.set(target, predecessors);
+      if (!predecessors) ready.push(target);
+    }
+  }
+  return ready.length === graph.nodes.length ? undefined : "连接不能形成循环。";
+}
+
+export function WorkareaGraphReleases({ graph, positions, onPublished }: {
+  graph: Graph;
+  positions: Record<string, { x: number; y: number }>;
+  onPublished: () => void;
+}) {
+  const base = `/api/v1/business-systems/${encodeURIComponent(graph.id)}`;
+  const route = `${base}/graph/releases`;
+  const [open, setOpen] = useState(false);
+  const [releases, setReleases] = useState<ReleaseList>();
+  const [units, setUnits] = useState<BusinessUnit[]>([]);
+  const [working, setWorking] = useState<DraftGraph>(() => fromProjection(graph));
+  const [selected, setSelected] = useState<string>();
+  const [addUnit, setAddUnit] = useState("");
+  const [changed, setChanged] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [rollback, setRollback] = useState<Release>();
+  const activeGraph = releases?.items.find(({ id }) => id === releases.activeReleaseId)?.graph ?? fromProjection(graph);
+  const selectedRelease = releases?.items.find(({ id }) => id === selected);
+  const unusedUnits = units.filter((unit) => !working.nodes.some(({ id }) => id === unit.id));
+  const difference = edgeDifference(activeGraph, working);
+  const defect = validate(working);
+
+  useEffect(() => {
+    if (!open) return;
+    const controller = new AbortController();
+    void Promise.all([
+      api<ReleaseList>(route, { signal: controller.signal }),
+      api<BusinessUnit[] | { items: BusinessUnit[] }>(`${base}/units`, { signal: controller.signal }),
+    ]).then(([list, available]) => {
+      if (controller.signal.aborted) return;
+      setReleases(list);
+      setUnits(Array.isArray(available) ? available : available.items);
+      setWorking(list.items.find(({ id }) => id === list.activeReleaseId)?.graph ?? fromProjection(graph));
+    }).catch((cause) => {
+      if (controller.signal.aborted) return;
+      setError(cause instanceof ApiError && cause.status === 404 ? "当前服务未启用编排版本管理。" : cause instanceof Error ? cause.message : "无法读取编排版本。");
+    });
+    return () => controller.abort();
+  }, [base, open, route]);
+
+  const update = (next: DraftGraph) => {
+    setWorking(next);
+    setChanged(true);
+    setNotice("");
+  };
+  const editEdge = (index: number, patch: Partial<DraftEdge>) => update({
+    ...working, edges: working.edges.map((edge, itemIndex) => itemIndex === index ? { ...edge, ...patch } : edge),
+  });
+  const editNode = (id: string, patch: Partial<DraftNode>) => update({
+    ...working, nodes: working.nodes.map((node) => node.id === id ? { ...node, ...patch } : node),
+  });
+  const useRelease = (release?: Release) => {
+    setSelected(release?.id);
+    setWorking(release?.graph ?? activeGraph);
+    setChanged(false);
+    setNotice("");
+    setRollback(undefined);
+  };
+
+  async function act(action: "save" | "publish" | "rollback", target?: Release) {
+    if (busy || (action === "save" && defect) || (action !== "save" && !target)) return;
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const path = action === "save" ? route : `${route}/${encodeURIComponent(target!.id)}/${action}`;
+      const response = await api<Release | { release: Release }>(path, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(action === "save" ? { graph: working } : {}),
+      });
+      const release = "release" in response ? response.release : response;
+      setSelected(release.id);
+      setWorking(release.graph);
+      setChanged(false);
+      setRollback(undefined);
+      setReleases(await api<ReleaseList>(route));
+      setNotice(action === "save" ? "草案已保存。" : action === "publish" ? "版本已发布。" : "已从历史版本发布新的生效版本。");
+      if (action !== "save") onPublished();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "编排版本操作失败。");
+    } finally { setBusy(false); }
+  }
+
+  const toggle = () => {
+    if (open) { setOpen(false); return; }
+    setReleases(undefined);
+    setError("");
+    setNotice("");
+    setSelected(undefined);
+    setRollback(undefined);
+    setChanged(false);
+    setOpen(true);
+  };
+  return <>
+    <button type="button" className="secondary-button" aria-expanded={open} onClick={toggle}>编排版本</button>
+    {open && <aside className="context-drawer" aria-label="编排版本">
+      <button type="button" className="icon-button" aria-label="关闭编排版本" disabled={busy} onClick={() => setOpen(false)}>×</button>
+      <h2>编排版本</h2>
+      {(error || notice) && <div className="context-note" role="status">{error || notice}</div>}
+      {!releases && !error && <p role="status">正在读取编排版本…</p>}
+      {releases && <>
+        <label className="config-field"><span>版本</span><select value={selected ?? ""} disabled={busy} onChange={(event) => useRelease(releases.items.find(({ id }) => id === event.target.value))}>
+          <option value="">当前生效编排</option>
+          {releases.items.map((release) => <option key={release.id} value={release.id}>
+            {release.id === releases.activeReleaseId ? "生效" : release.status === "draft" ? "草案" : "历史"} · {release.publishedAt ?? release.createdAt ?? release.id}
+          </option>)}
+        </select></label>
+        <details className="detail-collapse" open><summary>运行单元和坐标</summary>
+          {working.nodes.map((node) => <fieldset key={node.id} className="config-advanced" disabled={busy}>
+            <legend>{node.type === "machine" ? "Machine" : "Operator"} · {node.id}</legend>
+            <label className="config-field"><span>名称</span><input value={node.label ?? node.id} onChange={(event) => editNode(node.id, { label: event.target.value })} /></label>
+            <div className="config-grid">
+              <label className="config-field"><span>横坐标</span><input type="number" value={node.position?.x ?? 0} onChange={(event) => editNode(node.id, { position: { x: Number(event.target.value), y: node.position?.y ?? 0 } })} /></label>
+              <label className="config-field"><span>纵坐标</span><input type="number" value={node.position?.y ?? 0} onChange={(event) => editNode(node.id, { position: { x: node.position?.x ?? 0, y: Number(event.target.value) } })} /></label>
+            </div>
+            <button type="button" className="text-button" onClick={() => update({ ...working, nodes: working.nodes.filter(({ id }) => id !== node.id), edges: working.edges.filter(({ source, target }) => source !== node.id && target !== node.id) })}>从草案移除</button>
+          </fieldset>)}
+          <div className="config-actions">
+            <label className="config-field"><span>可添加单元</span><select value={addUnit} onChange={(event) => setAddUnit(event.target.value)} disabled={busy}>
+              <option value="">选择已有项目单元</option>
+              {unusedUnits.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+            </select></label>
+            <button type="button" className="secondary-button" disabled={busy || !unusedUnits.some(({ id }) => id === addUnit)} onClick={() => {
+              const unit = unusedUnits.find(({ id }) => id === addUnit);
+              if (!unit) return;
+              update({ ...working, nodes: [...working.nodes, { id: unit.id, type: unit.kind, label: unit.name }] });
+              setAddUnit("");
+            }}>添加单元</button>
+            {Object.keys(positions).length > 0 && <button type="button" className="secondary-button" disabled={busy} onClick={() => update({
+              ...working, nodes: working.nodes.map((node) => positions[node.id] ? { ...node, position: positions[node.id] } : node),
+            })}>采用当前画布坐标</button>}
+          </div>
+        </details>
+        <details className="detail-collapse" open><summary>依赖连接</summary>
+          {working.edges.map((edge, index) => <fieldset key={edge.id ?? index} className="config-advanced" disabled={busy}>
+            <legend>{describeEdge(edge)}</legend>
+            <div className="config-grid">
+              <label className="config-field"><span>起点</span><select value={edge.source} onChange={(event) => editEdge(index, { source: event.target.value })}>
+                <option value="">请选择</option>{working.nodes.map(({ id, label }) => <option key={id} value={id}>{label ?? id}</option>)}</select></label>
+              <label className="config-field"><span>终点</span><select value={edge.target} onChange={(event) => editEdge(index, { target: event.target.value })}>
+                <option value="">请选择</option>{working.nodes.map(({ id, label }) => <option key={id} value={id}>{label ?? id}</option>)}</select></label>
+            </div>
+            <label className="config-field"><span>连接类型</span><select value={edge.kind ?? "material"} onChange={(event) => editEdge(index, { kind: event.target.value })}>
+              {!["material", "condition", "default"].includes(edge.kind ?? "material") && <option value={edge.kind}>{edge.kind}</option>}
+              <option value="material">物料</option><option value="condition">条件</option><option value="default">默认</option>
+            </select></label>
+            <label className="config-field"><span>条件标注</span><input value={edge.condition ?? ""} onChange={(event) => editEdge(index, { condition: event.target.value || null })} /></label>
+            <button type="button" className="text-button" onClick={() => update({ ...working, edges: working.edges.filter((_, itemIndex) => itemIndex !== index) })}>移除连接</button>
+          </fieldset>)}
+          <button type="button" className="secondary-button" disabled={busy || working.nodes.length < 2} onClick={() => update({
+            ...working, edges: [...working.edges, { id: crypto.randomUUID(), source: "", target: "", kind: "material" }],
+          })}>添加连接</button>
+        </details>
+        <details className="detail-collapse" open><summary>相对于生效版本的连接变化</summary>
+          {difference.added.length === 0 && difference.removed.length === 0 ? <p>连接没有变化。</p> : <ul className="check-list">
+            {difference.added.map((edge) => <li key={`add-${edgeSignature(edge)}`}>新增 {describeEdge(edge)}</li>)}
+            {difference.removed.map((edge) => <li key={`remove-${edgeSignature(edge)}`}>移除 {describeEdge(edge)}</li>)}
+          </ul>}
+        </details>
+        {defect && <div className="context-note">{defect}</div>}
+        <div className="config-actions">
+          <button type="button" className="secondary-button" disabled={busy || Boolean(defect) || (!changed && Boolean(selectedRelease))} onClick={() => void act("save")}>保存新草案</button>
+          {selectedRelease?.status === "draft" && <button type="button" className="primary-button" disabled={busy || changed || Boolean(defect)} onClick={() => void act("publish", selectedRelease)}>发布所选草案</button>}
+          {selectedRelease && selectedRelease.status !== "draft" && selectedRelease.id !== releases.activeReleaseId && <button type="button" className="secondary-button" disabled={busy || changed} onClick={() => setRollback(selectedRelease)}>选择回滚</button>}
+        </div>
+        {rollback && <div className="context-note">将历史版本 {rollback.id} 发布为新的生效版本。
+          <button type="button" className="text-button" disabled={busy} onClick={() => void act("rollback", rollback)}>确认回滚</button>
+          <button type="button" className="text-button" onClick={() => setRollback(undefined)}>取消</button>
+        </div>}
+      </>}
+    </aside>}
+  </>;
+}

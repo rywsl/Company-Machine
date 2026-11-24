@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createAsyncApp } from "../src/async-server";
@@ -333,6 +333,60 @@ test("async Operator hands staged bytes through the business-scoped grant", asyn
   }
 });
 
+test("async Operator publishes records and staged grants only after its declared output gate passes", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-output-gate-"));
+  const app = createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" } });
+  const store = await app.store;
+  const bytes = Uint8Array.from([3, 4, 5]);
+  const deliverable = { type: "mao.record", kind: "report", ref: "material://gate/report", summary: "Checked report",
+    files: [{ staged: "report.bin" }] };
+  let record: Record<string, unknown> = deliverable;
+  const coordinator = new AsyncOperatorCoordinator({ store,
+    materialStage: () => createMaterialFileStage(app.storage.blob),
+    spawn: async (argv, options) => {
+      expect(argv.at(-1)).toContain('"outputGate"');
+      await Bun.write(join(options.materialFiles!.outputDirectory, "report.bin"), bytes);
+      return processFor([JSON.stringify(record), JSON.stringify({ type: "result", result: "done" })]);
+    },
+  });
+  try {
+    const system = await store.createBusinessSystem({ name: "Gate factory" });
+    const project = await store.createProject({ businessSystemId: system.id, name: "Gate project" });
+    const other = await store.createBusinessSystem({ name: "Another factory" });
+    const otherProject = await store.createProject({ businessSystemId: other.id, name: "Unrelated project" });
+    const unrelated = await store.createArtifact({ projectId: otherProject.id, recordType: "material", kind: "source",
+      ref: "material://gate/external", summary: "Private", status: "sealed", metadata: {} });
+    const input = await store.createArtifact({ projectId: project.id, recordType: "material", kind: "source",
+      ref: "material://gate/input", summary: "Source", status: "sealed", metadata: {} });
+    await store.createBusinessUnit({ id: "gated-operator", businessSystemId: system.id, projectId: project.id, kind: "operator", name: "Gated",
+      status: "ready", metadata: { output_gate: { kind: "report", required_files: ["report.bin"] } } });
+    await store.saveHarnessProfile({ runtime: "claude-code", role: "operator", model: "test-model", image: `registry.example/operator@sha256:${"a".repeat(64)}` });
+    const cases: Array<[Record<string, unknown>, string]> = [
+      [{ ...deliverable, kind: "unexpected" }, "operator-output-gate-kind-mismatch"],
+      [{ ...deliverable, files: [{ ref: "cas://sha256:" + "a".repeat(64), path: "report.bin" }] }, "operator-output-gate-file-required"],
+      [{ ...deliverable, outputs: [unrelated.id] }, "operator-output-gate-ref-unavailable"],
+    ];
+    for (const [invalid, error] of cases) {
+      record = invalid;
+      const run = await store.createBusinessRun({ businessSystemId: system.id });
+      await coordinator.dispatch(run.id);
+      expect(await store.listUnitRuns(run.id)).toMatchObject([{ status: "failed", error, outputs: [] }]);
+      expect(await store.listArtifacts(project.id)).toEqual([input]);
+    }
+    record = { ...deliverable, inputs: [input.ref], outputs: [deliverable.ref] };
+    const run = await store.createBusinessRun({ businessSystemId: system.id });
+    await coordinator.dispatch(run.id);
+    expect((await store.getBusinessRun(run.id))?.status).toBe("completed");
+    const saved = (await store.listArtifacts(project.id)).find(({ ref }) => ref === deliverable.ref)!;
+    const [grant] = await store.artifactFileGrants([saved.id], system.id);
+    expect(await app.storage.blob.get(grant.digest)).toEqual(bytes);
+  } finally {
+    await coordinator.close();
+    await app.shutdown();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("async Foreman persists and resumes the official Harness session", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-async-coordinator-resume-"));
   const invocations: string[][] = [];
@@ -358,6 +412,86 @@ test("async Foreman persists and resumes the official Harness session", async ()
     }
     expect(invocations.length).toBe(2);
     expect(invocations[1]).toContain("--resume");
+  } finally {
+    await app.shutdown();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a reclaimed Operator uses the pinned profile and its official session cursor", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-pinned-"));
+  const calls: string[][] = [];
+  const app = createAsyncApp({
+    root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" },
+    spawn: async (argv) => {
+      calls.push(argv);
+      return processFor([JSON.stringify({ type: "mao.record", kind: "fixture", ref: "material://pinned", summary: "OK" }),
+        JSON.stringify({ type: "result", result: "OK", session_id: "previous-session" })]);
+    },
+  });
+  try {
+    const store = await app.store;
+    const system = await store.createBusinessSystem({ name: "Pinned fixture" });
+    const project = await store.createProject({ businessSystemId: system.id, name: "Project" });
+    const unit = await store.createBusinessUnit({ id: "pinned-unit", businessSystemId: system.id,
+      projectId: project.id, kind: "operator", status: "ready", name: "Fixture", metadata: {}, harnessRuntime: "claude-code" });
+    await store.saveHarnessProfile({ role: "operator", runtime: "claude-code", model: "original-model" });
+    const run = await store.createBusinessRun({ businessSystemId: system.id });
+    const claimed = await store.claimUnitRun(run.id, unit.id, "original-claim");
+    expect(claimed).toBeDefined();
+    await store.saveUnitOfficialSession(claimed!.id, "original-claim", "previous-session");
+    await store.saveHarnessProfile({ role: "operator", runtime: "claude-code", model: "replacement-model" });
+    await store.recoverStaleUnitRuns("9999-01-01T00:00:00.000Z");
+    await app.recoverQueuedWork();
+    for (let attempt = 0; attempt < 50 && (await store.getBusinessRun(run.id))?.status !== "completed"; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toContain("original-model");
+    expect(calls[0]).toContain("--resume");
+    expect(calls[0]).toContain("previous-session");
+    expect(await store.getBusinessRun(run.id)).toMatchObject({ status: "completed" });
+    expect(await store.getUnitRun(run.id, claimed!.id)).toMatchObject({ outputs: ["material://pinned"] });
+  } finally {
+    await app.shutdown();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("source-backed Machine validates the folder and Operator mounts the registered bytes", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-sources-"));
+  const state = join(root, "state");
+  const source = join(root, "source");
+  mkdirSync(source);
+  writeFileSync(join(source, "input.txt"), "registered input");
+  let mounted = "";
+  const app = createAsyncApp({
+    root: state, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: state, MAO_SQLITE_DSN: "sqlite://:memory:" },
+    ensureRuntime: async () => {},
+    spawn: async (_argv, { projectSources, materialFiles }) => {
+      expect(materialFiles).toBeDefined();
+      mounted = readFileSync(join(projectSources![0].source, "input.txt"), "utf8");
+      return processFor([JSON.stringify({ type: "mao.record", kind: "fixture", ref: "material://source-read", summary: "OK" }),
+        JSON.stringify({ type: "result", result: "OK" })]);
+    },
+  });
+  try {
+    const store = await app.store;
+    const intake = await app.fetch(new Request("http://localhost/api/v1/projects/intake", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name: "Source", local_folder: source }),
+    }));
+    expect(intake.status).toBe(201);
+    const project = await intake.json() as { id: string; businessSystemId: string };
+    await store.saveHarnessProfile({ role: "operator", runtime: "claude-code", model: "fixture", image: `registry.example/operator@sha256:${"a".repeat(64)}` });
+    const runResponse = await app.fetch(new Request(`http://localhost/api/v1/business-systems/${project.businessSystemId}/runs`, { method: "POST" }));
+    expect(runResponse.status).toBe(202);
+    const run = await runResponse.json() as { id: string };
+    for (let attempt = 0; attempt < 50 && (await store.getBusinessRun(run.id))?.status !== "completed"; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    expect(await store.getBusinessRun(run.id)).toMatchObject({ status: "completed" });
+    expect(mounted).toBe("registered input");
+    expect((await store.listArtifacts(project.id)).map(({ kind }) => kind)).toContain("source.activation");
   } finally {
     await app.shutdown();
     rmSync(root, { recursive: true, force: true });

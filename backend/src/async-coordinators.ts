@@ -1,6 +1,6 @@
-import { operatorHarnessWaitReasons, type AsyncBusinessStore, type AsyncUnitRunArtifact } from "./async-db";
-import { OfficialCliTransport, harnessControlPlaneRoot, harnessEndpointEnv, resolveOfficialHarness, type HarnessEvent, type OfficialSpawn } from "./harness";
-import { AcpTransport, defaultAcpSpawn } from "./acp";
+import { operatorHarnessWaitReasons, type AsyncBusinessStore, type AsyncHarnessProfile, type AsyncUnitRunArtifact } from "./async-db";
+import { OfficialCliTransport, harnessAcpAvailable, harnessControlPlaneRoot, harnessCredentialVariable, harnessEndpointEnv, harnessFailureReason, requireDeclaredTransport, resolveOfficialHarness, type HarnessEvent, type OfficialSpawn } from "./harness";
+import { AcpTransport, defaultAcpSpawn, withKimiCliFallback } from "./acp";
 import { HarnessTurn, validSessionTimeout } from "./harness-turn";
 import type { AcpSpawn } from "./acp";
 import type { Artifact, BusinessUnit, UnitRun } from "./models";
@@ -9,6 +9,8 @@ import { operatorHarnessMismatch } from "./operator-binding";
 import { projectSourceFacts } from "./project-sources";
 import { materialOutputRoot, type createMaterialFileStage, type StagedMaterialFile } from "./material-files";
 import { openForemanMailbox, foremanMailboxContract } from "./foreman-mailbox";
+import type { RegisterRepositoryAsync } from "./project-registration";
+import type { PrepareProjectSources, PreparedProjectSources } from "./project-source-mounts";
 import { foremanCredentialAsync, ForemanReplyRedactor, redactForemanText } from "./foreman-credentials";
 import { join } from "node:path";
 import { AsyncProviderStateDatabase } from "./state-database";
@@ -35,6 +37,8 @@ export interface AsyncCoordinatorOptions {
   machine?: (runId: string, unitRunId: string, store: AsyncBusinessStore, claimId: string, signal: AbortSignal) => Promise<void> | void;
   materialStage?: () => ReturnType<typeof createMaterialFileStage>;
   foremanFetch?: (request: Request) => Promise<Response>;
+  registerRepository?: RegisterRepositoryAsync;
+  prepareSources?: PrepareProjectSources;
 }
 
 export interface AsyncLegacyRuntime {
@@ -82,7 +86,8 @@ export async function createAsyncLegacyRuntime(options: {
   };
 }
 
-type Profile = Record<string, unknown> & { id: string; runtime: string; role: string; model?: string; base_url?: string; image?: string; network?: string };
+type Profile = AsyncHarnessProfile;
+type UnitExecution = NonNullable<Awaited<ReturnType<AsyncBusinessStore["getUnitExecution"]>>>;
 
 function profileNumber(profile: Profile, name: string, fallback: number): number {
   const value = profile[name] ?? (profile.settings as Record<string, unknown> | undefined)?.[name];
@@ -121,13 +126,41 @@ function recordFromEvent(event: HarnessEvent, projectId: string, unitId: string,
   };
 }
 
+function operatorOutputGate(value: unknown): { kind: string; required_files: string[] } | undefined {
+  if (value === undefined) return undefined;
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("operator-output-gate-invalid");
+  const { kind, required_files = [] } = value as Record<string, unknown>;
+  if (typeof kind !== "string" || !kind.trim() || !Array.isArray(required_files)
+    || required_files.some((path) => typeof path !== "string" || !path.trim())) throw new Error("operator-output-gate-invalid");
+  return { kind, required_files: [...new Set(required_files)] };
+}
+
+async function checkOperatorOutput(
+  store: AsyncBusinessStore, systemId: string, artifacts: readonly AsyncUnitRunArtifact[], gate: NonNullable<ReturnType<typeof operatorOutputGate>>,
+): Promise<void> {
+  const outputRefs = new Set(artifacts.map(({ ref }) => ref));
+  const referenced = [];
+  for (const artifact of artifacts) {
+    if (artifact.kind !== gate.kind) throw new Error("operator-output-gate-kind-mismatch");
+    const files = artifact.files as Array<Partial<StagedMaterialFile>> | undefined;
+    for (const path of gate.required_files) {
+      const matching = files?.filter((file) => (file.path ?? file.staged) === path) ?? [];
+      if (matching.length !== 1 || typeof matching[0].staged !== "string") throw new Error("operator-output-gate-file-required");
+    }
+    referenced.push(...(artifact.inputs ?? []), ...(artifact.lineage ?? []), ...(artifact.outputs ?? []).filter((ref) => !outputRefs.has(ref)));
+  }
+  const resolved = await store.resolveBusinessMaterialRefs(systemId, referenced);
+  if (resolved.some(({ record }) => !record)) throw new Error("operator-output-gate-ref-unavailable");
+}
+
 /** Executes the ordinary async Machine boundary by sealing the project's
  * declared source facts as a portable material. The legacy MachineExecutor
  * performs the same source activation before downstream Operators consume it.
  */
-export async function executeAsyncMachine(runId: string, unitRunId: string, store: AsyncBusinessStore, claimId: string): Promise<void> {
+export async function executeAsyncMachine(runId: string, unitRunId: string, store: AsyncBusinessStore, claimId: string, prepareSources?: PrepareProjectSources, signal?: AbortSignal): Promise<void> {
   const unitRun = await store.getUnitRun(runId, unitRunId);
-  const unit = unitRun ? await store.getBusinessUnit(unitRun.unitId) : undefined;
+  const binding = unitRun ? await store.getUnitExecution(unitRun.id) : undefined;
+  const unit = binding?.unit ?? (unitRun ? await store.getBusinessUnit(unitRun.unitId) : undefined);
   if (!unitRun || !unit || unit.kind !== "machine" || !unit.projectId) {
     if (unitRun) await store.completeUnitRun(unitRun.id, "failed", [], "machine-project-unavailable", claimId);
     return;
@@ -138,6 +171,14 @@ export async function executeAsyncMachine(runId: string, unitRunId: string, stor
     return;
   }
   const sources = await store.listProjectSources(project.id);
+  const prepared = await prepareSources?.({ ...project, sources }, { strict: true });
+  if (sources.length && !prepared) {
+    await store.completeUnitRun(unitRun.id, "failed", [], "project-source-unavailable", claimId);
+    return;
+  }
+  const facts = prepared?.facts ?? [];
+  prepared?.close();
+  signal?.throwIfAborted();
   const ref = `material://machine/${unitRun.id}`;
   const artifact: Parameters<AsyncBusinessStore["createArtifact"]>[0] = {
     projectId: project.id,
@@ -151,7 +192,7 @@ export async function executeAsyncMachine(runId: string, unitRunId: string, stor
     outputs: [],
     lineage: unitRun.inputs,
     producer: { machine: unit.id },
-    metadata: { schema: "mao.business-record/1", run_id: runId, unit_run_id: unitRun.id, sources: projectSourceFacts({ ...project, sources }, false) },
+    metadata: { schema: "mao.business-record/1", run_id: runId, unit_run_id: unitRun.id, sources: facts, revision: binding?.revision },
   };
   await store.completeUnitRun(unitRun.id, "completed", [], undefined, claimId, [artifact]);
 }
@@ -159,13 +200,15 @@ export async function executeAsyncMachine(runId: string, unitRunId: string, stor
 function transportFor(profile: Profile, spawn?: OfficialSpawn, acpSpawn?: AcpSpawn, turn?: HarnessTurn) {
   const definition = resolveOfficialHarness(profile.runtime);
   if (!definition) throw new Error(`unknown official Harness: ${profile.runtime}`);
-  const wantsAcp = definition.transportPreference === "acp";
-  const canAcp = Boolean(acpSpawn || profile.image || process.env.MAO_ACP_AVAILABLE === "1");
-  if (wantsAcp && canAcp) {
+  const canAcp = harnessAcpAvailable(definition, profile.image, Boolean(acpSpawn));
+  if (canAcp) {
     const start = acpSpawn ?? defaultAcpSpawn;
-    return { definition, transport: new AcpTransport(definition, turn ? turn.ownProcess(start) : start) };
+    const acp = new AcpTransport(definition, turn ? turn.ownProcess(start) : start);
+    if (definition.id !== "kimi-code") return { definition, transport: acp };
+    const cli = new OfficialCliTransport(definition, turn ? turn.ownCliProcess(spawn) : spawn);
+    return { definition, transport: withKimiCliFallback(acp, cli) };
   }
-  if (wantsAcp && !spawn && !profile.image) throw new Error("official ACP Harness is unavailable");
+  if (definition.id !== "kimi-code" || !spawn) requireDeclaredTransport(definition, canAcp);
   return { definition, transport: new OfficialCliTransport(definition, turn ? turn.ownCliProcess(spawn) : spawn) };
 }
 
@@ -232,7 +275,16 @@ export class AsyncForemanCoordinator {
       const systemId = typeof message?.metadata.business_system_id === "string" ? message.metadata.business_system_id : projectId ? projectSystem.get(projectId) : undefined;
       if (profile.image && this.options.foremanFetch) {
         const systems = new Set(systemId ? [systemId] : projectId ? [] : (await this.options.store.listBusinessSystems()).map(({ id }) => id));
-        mailbox = openForemanMailbox({ systems, projectId, projectSystem: (id) => projectSystem.get(id), redactText: (text) => redactForemanText(text, credential?.value) }, this.options.foremanFetch);
+        const register = this.options.registerRepository;
+        mailbox = openForemanMailbox(
+          { systems, projectId, projectSystem: (id) => projectSystem.get(id), redactText: (text) => redactForemanText(text, credential?.value) },
+          this.options.foremanFetch,
+          !projectId && register ? async (input) => {
+            const registered = await register(input);
+            if (registered) projectSystem.set(registered.projectId, registered.systemId);
+            return registered;
+          } : undefined,
+        );
       }
       const resumeId = !systemId && !projectId ? profileText(profile, "foreman_session_id", "") || undefined : undefined;
       const history = resumeId ? [] : (await this.options.store.listTalkMessages(24))
@@ -245,6 +297,7 @@ export class AsyncForemanCoordinator {
         task,
         contract: "你是厂长。通过官方 Harness 管理业务系统、Operator、Machine、DAG 和产物物料转换。只处理业务架构，内部工具和执行细节交给 Operator。用中文实时汇报进展。" + (mailbox ? ` ${foremanMailboxContract}` : ""),
         model: profileText(profile, "model", ""),
+        requireModelSelection: Boolean(profile.model),
         thinkingEffort: profileText(profile, "thinking_effort", "max"),
         contextTokens: profileNumber(profile, "context_tokens", 500000),
         maxTurns: profileNumber(profile, "max_turns", 20),
@@ -267,10 +320,12 @@ export class AsyncForemanCoordinator {
           const delta = redactor.write(eventText(event));
           if (delta) {
             text += delta;
-            await this.options.store.appendEvent("foreman.message.delta", { inboxId: id, sessionId: session.id, text: delta });
+            await this.options.store.appendEvent("foreman.reply.delta", {
+              inboxId: id, sessionId: session.id, businessSystemId: systemId, projectId, text: delta,
+            });
           }
         }
-        if (event.type === "session.failed") failure = typeof event.metadata?.reason === "string" ? redactForemanText(event.metadata.reason, credential?.value) : "official-harness-session-failed";
+        if (event.type === "session.failed") failure = redactForemanText(harnessFailureReason(event), credential?.value);
       }
       await turn.close();
       if (failure) {
@@ -304,7 +359,7 @@ export class AsyncForemanCoordinator {
 export class AsyncOperatorCoordinator {
   private readonly active = new Map<string, Promise<void>>();
   private readonly pending = new Set<string>();
-  private readonly claims = new Map<string, Set<AbortController>>();
+  private readonly claims = new Map<string, Map<string, { unitRunId: string; controller: AbortController; done: Promise<void> }>>();
   private closed = false;
 
   constructor(private readonly options: AsyncCoordinatorOptions, private readonly foreman?: AsyncForemanCoordinator) {}
@@ -323,7 +378,14 @@ export class AsyncOperatorCoordinator {
   }
 
   async cancelRun(runId: string): Promise<void> {
-    for (const claim of this.claims.get(runId) ?? []) claim.abort();
+    for (const claim of this.claims.get(runId)?.values() ?? []) claim.controller.abort();
+  }
+
+  async cancelUnitRun({ runId, unitRunId, sessionId }: { runId: string; unitRunId: string; sessionId: string }): Promise<void> {
+    const claim = this.claims.get(runId)?.get(sessionId);
+    if (claim?.unitRunId !== unitRunId) return;
+    claim.controller.abort();
+    await claim.done;
   }
 
   async close(): Promise<void> {
@@ -361,15 +423,14 @@ export class AsyncOperatorCoordinator {
         continue;
       }
       if (predecessors.some(({ status }) => status !== "completed")) continue;
-      const unit = await store.getBusinessUnit(queued.unitId);
+      const execution = await store.prepareUnitExecution(queued);
+      const unit = execution?.unit;
       if (!unit || unit.status === "archived" || (unit.kind === "operator" && !unit.projectId)) {
         const claim = waitingForHarness ? await store.claimUnitRun(runId, queued.unitId, randomUuid()) : undefined;
         progressed = Boolean(await store.completeUnitRun(queued.id, "blocked", [], "business-unit-unavailable", claim?.sessionId)) || progressed;
         continue;
       }
-      const profile = (unit.harnessRuntime
-        ? profiles.find((item) => item.role === "operator" && (item.id === unit.harnessRuntime || item.runtime === unit.harnessRuntime))
-        : profiles.find((item) => item.role === "operator")) as Profile | undefined;
+      const profile = execution.profile;
       const pendingReason = unit.kind === "machine" && !this.options.machine ? "machine-dispatcher-not-configured"
         : unit.kind === "operator" && !profile
           ? operatorHarnessMismatch(unit.harnessRuntime, profiles) ?? "operator-harness-not-configured"
@@ -382,7 +443,7 @@ export class AsyncOperatorCoordinator {
       const claimed = await store.claimUnitRun(runId, queued.unitId, claimId, predecessors.flatMap(({ outputs }) => outputs));
       if (claimed) {
         progressed = true;
-        workers.push(this.execute(claimed, unit, claimId, profile));
+        workers.push(this.execute(claimed, claimId, queued.error === "worker-stale-recovered"));
       }
     }
     const results = await Promise.allSettled(workers);
@@ -391,38 +452,66 @@ export class AsyncOperatorCoordinator {
     return progressed;
   }
 
-  private async execute(claimed: UnitRun, unit: BusinessUnit, claimId: string, profile?: Profile): Promise<void> {
+  private async execute(claimed: UnitRun, claimId: string, recovering: boolean): Promise<void> {
     const store = this.options.store;
     const controller = new AbortController();
-    const active = this.claims.get(claimed.runId) ?? new Set<AbortController>();
+    const active = this.claims.get(claimed.runId) ?? new Map();
     this.claims.set(claimed.runId, active);
-    active.add(controller);
+    let finish!: () => void;
+    const done = new Promise<void>((resolve) => { finish = resolve; });
+    active.set(claimId, { unitRunId: claimed.id, controller, done });
     if (this.closed) controller.abort();
-    const timer = setInterval(() => { void store.touchUnitRunClaim(claimed.id, claimId).catch(() => undefined); }, 30_000);
+    const verifyOwnership = async () => {
+      controller.signal.throwIfAborted();
+      if (!await store.ownsUnitRunClaim(claimed.id, claimId)) {
+        controller.abort(new Error("unit-run-claim-lost"));
+      }
+      controller.signal.throwIfAborted();
+    };
+    let polling = false;
+    let lastHeartbeat = store.clock.now().getTime();
+    const timer = setInterval(() => {
+      if (polling || controller.signal.aborted) return;
+      polling = true;
+      void verifyOwnership().then(async () => {
+        const now = store.clock.now().getTime();
+        if (now - lastHeartbeat < 30_000) return;
+        await store.touchUnitRunClaim(claimed.id, claimId);
+        lastHeartbeat = now;
+      }).catch(() => undefined).finally(() => { polling = false; });
+    }, 1_000);
     try {
       controller.signal.throwIfAborted();
+      const execution = await store.getUnitExecution(claimed.id);
+      if (!execution) throw new Error("unit-execution-plan-unavailable");
+      await verifyOwnership();
+      const { unit, profile } = execution;
       if (unit.kind === "machine" && this.options.machine) {
         await this.options.machine(claimed.runId, claimed.id, store, claimId, controller.signal);
         await store.completeUnitRun(claimed.id, "failed", [], "machine-dispatcher-produced-no-outcome", claimId);
-      } else if (profile) await this.executeOperator(claimed, unit, claimId, profile, controller.signal);
+      } else if (profile) await this.executeOperator(claimed, execution, claimId, profile, controller.signal, recovering, verifyOwnership);
     } catch (error) {
       if (!controller.signal.aborted) await store.completeUnitRun(claimed.id, "failed", [], error instanceof Error ? error.message : "worker-failed", claimId);
     } finally {
       clearInterval(timer);
-      active.delete(controller);
+      active.delete(claimId);
       if (!active.size) this.claims.delete(claimed.runId);
+      finish();
     }
   }
 
-  private async executeOperator(claimed: UnitRun, unit: BusinessUnit, claimId: string, profile: Profile, signal: AbortSignal): Promise<void> {
+  private async executeOperator(claimed: UnitRun, execution: UnitExecution, claimId: string, profile: Profile, signal: AbortSignal, recovering: boolean, verifyOwnership: () => Promise<void>): Promise<void> {
     const store = this.options.store;
+    const { unit, credentialRef: configuredRef, revision } = execution;
     const projectId = unit.projectId!;
     const credentials: Record<string, string> = Object.create(null);
     const turn = turnFor(profile);
     const stop = () => { void turn.close(); };
     signal.addEventListener("abort", stop, { once: true });
     let stage: ReturnType<typeof createMaterialFileStage> | undefined;
+    let sourceMounts: PreparedProjectSources | undefined;
     try {
+      const outputGate = operatorOutputGate(unit.metadata.output_gate);
       if (profile.image && this.options.ensureRuntime) {
         try { await turn.wait(this.options.ensureRuntime()); }
         catch {
@@ -435,6 +524,12 @@ export class AsyncOperatorCoordinator {
       const materials = await store.resolveBusinessMaterialRefs(unit.businessSystemId, claimed.inputs);
       if (materials.some(({ ref, record }) => !record && /^(?:artifact|record|material):\/\//.test(ref))) throw new Error("business-run-input-ref-unavailable");
       const requests = await store.unitSecretRequests(claimed.id, projectId);
+      const configured = resolveOfficialHarness(profile.runtime);
+      const credentialName = configured && harnessCredentialVariable(configured);
+      if (credentialName && !requests.some(({ name }) => name === credentialName)) {
+        const available = await store.requestUnitSecret(claimed, projectId, credentialName, {}, false);
+        if (available) requests.push(available);
+      }
       if (requests.some(({ status }) => status === "requested")) {
         await store.completeUnitRun(claimed.id, "waiting_resources", [], "waiting-project-secrets", claimId);
         return;
@@ -447,6 +542,18 @@ export class AsyncOperatorCoordinator {
         credentials[request.name] = value;
       }
 
+      if (credentialName && !credentials[credentialName]) {
+        if (configuredRef) {
+          const value = await this.options.readSecret?.(configuredRef);
+          if (!value) throw new Error("operator-profile-credential-unavailable");
+          credentials[credentialName] = value;
+        }
+      }
+      const sources = await store.listProjectSources(projectId);
+      if (profile.image && sources.length) {
+        sourceMounts = await this.options.prepareSources?.({ ...project, sources }, { strict: true });
+        if (!sourceMounts) throw new Error("project-source-unavailable");
+      }
       stage = profile.image ? this.options.materialStage?.() : undefined;
       const grants = stage ? await store.artifactFileGrants(materials.flatMap(({ record }) => record ? [record.id] : []), unit.businessSystemId) : [];
       const mounted = await stage?.prepareInputs(grants);
@@ -457,16 +564,24 @@ export class AsyncOperatorCoordinator {
       } : { ref });
       const environment = Object.values(credentials);
       const { definition, transport } = transportFor(profile, this.options.spawn, this.options.acpSpawn, turn);
-      signal.throwIfAborted();
+      if (recovering && (!definition.supportsResume || !execution.resumeId)) throw new Error("operator-session-checkpoint-unavailable");
+      await verifyOwnership();
       const session = await turn.start(transport, {
         task: "执行业务运行 " + claimed.runId + "。Operator " + unit.name + " 负责项目 " + projectId + "。\n" + JSON.stringify({
-          projectSources: projectSourceFacts({ ...project, sources: await store.listProjectSources(projectId) }, !profile.image),
+          projectSources: sourceMounts?.facts ?? projectSourceFacts({ ...project, sources }, !profile.image),
           materials: context,
+          runtimeRevision: revision,
+          ...(outputGate ? { outputGate } : {}),
         }),
         contract: "你是业务系统 Operator。使用官方 Harness 完成项目任务。每个交付物输出 mao.record JSONL，包含 kind、ref 和 summary。缺少项目密钥时输出 mao.secret_request，遇到其他资源边界时输出 mao.operator_signal。"
+          + (outputGate ? " 交付物须符合 outputGate 的 kind 和必选暂存文件路径，输入及血缘须引用当前业务系统物料。" : "")
+          + (recovering ? " 从已有会话继续。确认已经取得回执的外部操作，避免重复执行。" : "")
           + (stage ? " 使用 containerPath 读取已授权输入，生成的文件写入 " + materialOutputRoot + " 后通过 staged 文件名声明。" : ""),
         model: unit.model ?? profileText(profile, "model", ""),
-        thinkingEffort: profileText(profile, "thinking_effort", "medium"),
+        resumeId: definition.supportsResume ? execution.resumeId : undefined,
+        requireSessionResume: recovering,
+        requireModelSelection: Boolean(unit.model),
+        thinkingEffort: profileText(profile, "thinking_effort", definition.id === "deepseek-harness" ? "high" : "medium"),
         contextTokens: profileNumber(profile, "context_tokens", 256000),
         maxTurns: profileNumber(profile, "max_turns", 20),
         sessionBudgetUsd: profileNumber(profile, "session_budget_usd", 1),
@@ -475,14 +590,24 @@ export class AsyncOperatorCoordinator {
         network: profile.network === "egress" ? "egress" : "none",
         egressBaseUrl: profile.base_url,
         env: { ...credentials, ...harnessEndpointEnv(definition, profile.base_url ?? "") },
+        projectSources: sourceMounts?.mounts,
         materialFiles: stage ? { outputDirectory: stage.outputDirectory, inputs: mounted?.mounts ?? [] } : undefined,
       });
+      if (definition.supportsResume && session.officialSessionId) {
+        await store.saveUnitOfficialSession(claimed.id, claimId, session.officialSessionId);
+        execution.resumeId = session.officialSessionId;
+      }
       const artifacts: AsyncUnitRunArtifact[] = [];
       const redactors = environment.map((credential) => new ForemanReplyRedactor(credential));
       let finished = false;
       let failure: string | undefined;
       const requested = new Set<string>();
       for await (const emitted of turn.events(session)) {
+        await verifyOwnership();
+        if (definition.supportsResume && emitted.sessionId && emitted.sessionId !== execution.resumeId) {
+          await store.saveUnitOfficialSession(claimed.id, claimId, emitted.sessionId);
+          execution.resumeId = emitted.sessionId;
+        }
         const event = redactCredentialValues(emitted, environment) as HarnessEvent;
         if (emitted.type === "text.delta" && emitted.text) {
           const safe = redactForemanText(redactors.reduce((text, redactor) => redactor.write(text), emitted.text));
@@ -514,9 +639,10 @@ export class AsyncOperatorCoordinator {
             return;
           }
         }
-        if (event.type === "session.failed") failure = "official-harness-session-failed";
+        if (event.type === "session.failed") failure = harnessFailureReason(event);
         if (event.type === "session.finished") finished = true;
       }
+      await verifyOwnership();
       const tail = redactors.reduce((text, redactor) => redactor.write(text) + redactor.finish(), "");
       if (tail) await store.appendEvent("operator.message.delta", { runId: claimed.runId, businessSystemId: unit.businessSystemId, projectId, unitRunId: claimed.id, unitId: unit.id, sessionId: session.id, text: tail });
       await turn.close();
@@ -530,6 +656,7 @@ export class AsyncOperatorCoordinator {
         await store.completeUnitRun(claimed.id, "failed", [], failure ?? (finished ? "official-harness-produced-no-record" : "official-harness-did-not-finish"), claimId);
         return;
       }
+      if (outputGate) await checkOperatorOutput(store, unit.businessSystemId, artifacts, outputGate);
       for (const artifact of artifacts) {
         const inputs = [...new Set([...(artifact.inputs ?? []), ...(artifact.lineage ?? [])])];
         if (inputs.length) artifact.conversion = { kind: "record-production", summary: artifact.summary ?? artifact.title ?? artifact.kind,
@@ -551,7 +678,9 @@ export class AsyncOperatorCoordinator {
       }
     } finally {
       signal.removeEventListener("abort", stop);
-      try { await turn.close(); } finally { stage?.close(); }
+      try { await turn.close(); } finally {
+        try { stage?.close(); } finally { sourceMounts?.close(); }
+      }
     }
   }
 }
@@ -571,6 +700,7 @@ export function createAsyncDispatchers(options: AsyncCoordinatorOptions) {
     cancelForeman: (id: string) => foreman.cancel(id),
     operator: (runId: string) => operator.dispatch(runId),
     cancelRun: (runId: string) => operator.cancelRun(runId),
+    cancelUnitRun: (claim: Parameters<AsyncOperatorCoordinator["cancelUnitRun"]>[0]) => operator.cancelUnitRun(claim),
     ...(options.machine ? { machine: options.machine } : {}),
     close: async () => { await Promise.all([foreman.close(), operator.close()]); },
   };

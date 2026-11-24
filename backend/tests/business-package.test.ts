@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "../src/server";
@@ -9,12 +9,58 @@ import { Warehouse } from "../src/legacy/warehouse";
 import { createMaterialFileStage } from "../src/material-files";
 import { VaultStore } from "../src/vault";
 import { LocalBlobProvider } from "../src/providers";
+import { createAsyncApp } from "../src/async-server";
+import { openAsyncBusinessStore } from "../src/async-db";
+import { closeAsyncStorage, createAsyncStorageProviders } from "../src/storage-factory";
 
 function factory(root: string) {
   const database = join(root, "factory.db");
   return createApp({ storageRoot: root, dbPath: database, legacyPath: database, dispatchWork: false,
     vault: new VaultStore(join(root, "vault.json"), join(root, "vault.key")) });
 }
+
+test("Web package transfer verifies CAS files and gates buyer runs on acceptance", { timeout: 30_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-web-package-"));
+  const seller = createAsyncApp({ root: join(root, "seller"), dispatchers: {} });
+  const buyer = createAsyncApp({ root: join(root, "buyer"), dispatchers: {} });
+  const request = (path: string, init?: RequestInit) => new Request("http://localhost/api/v1/business-systems" + path, init);
+  try {
+    const source = await seller.store;
+    const selected = await source.createBusinessSystem({ name: "Portable web factory" });
+    const file = new TextEncoder().encode("portable web project bytes\n");
+    const digest = await seller.storage.blob.put(file);
+    await source.onboardProject({ businessSystemId: selected.id, name: "Source", fileRef: `cas://${digest}` }, false);
+    const downloaded = await seller.fetch(request(`/${selected.id}/package`));
+    expect(downloaded.status).toBe(200);
+    expect(downloaded.headers.get("content-disposition")).toContain(".mao.tar");
+    const archive = await downloaded.arrayBuffer();
+    const importPackage = (body: ArrayBuffer) => buyer.fetch(request("/import-package", {
+      method: "POST", headers: { "content-type": "application/x-tar" }, body,
+    }));
+    expect((await importPackage(archive.slice(0, 512))).status).toBe(400);
+    expect(await buyer.storage.blob.head(digest)).toBeUndefined();
+    const imported = await importPackage(archive);
+    expect(imported.status).toBe(201);
+    const result = await imported.json() as { system: { id: string; name: string }; acceptance: string };
+    expect(result.system.id).not.toBe(selected.id);
+    expect(result.system.name).toBe(selected.name);
+    expect(result.acceptance).toBe("needs_acceptance");
+    expect(await buyer.storage.blob.get(digest)).toEqual(file);
+    const createRun = () => buyer.fetch(request(`/${result.system.id}/runs`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: "{}",
+    }));
+    expect(await (await createRun()).json()).toMatchObject({ code: "BUSINESS_ACCEPTANCE_REQUIRED" });
+    const accepted = await buyer.fetch(request(`/${result.system.id}/accept`, { method: "POST" }));
+    expect(accepted.status).toBe(200);
+    expect(await accepted.json()).toMatchObject({ state: "accepted", admitted: 0 });
+    const queued = await createRun();
+    expect(queued.status).toBe(202);
+    expect(await queued.json()).toMatchObject({ businessSystemId: result.system.id });
+  } finally {
+    await Promise.all([seller.shutdown(), buyer.shutdown()]);
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
 
 async function cli(root: string, ...arguments_: string[]) {
   const bun = Bun as unknown as { spawn(argv: string[], options: object): { exited: Promise<number>; stdout: ReadableStream; stderr: ReadableStream } };
@@ -28,6 +74,15 @@ async function cli(root: string, ...arguments_: string[]) {
 }
 
 async function productionCli(root: string, ...arguments_: string[]) {
+  return providerCli(root, false, ["business", ...arguments_]);
+}
+
+const asyncEnv = (root: string) => ({
+  MAO_STORAGE_MODE: "production", MAO_STATE_PROVIDER: "sqlite", MAO_BLOB_PROVIDER: "local", MAO_SECRET_PROVIDER: "local",
+  MAO_ASYNC_SQL: "1", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://" + join(root, "factory.db"),
+});
+
+async function providerCli(root: string, asynchronous: boolean, arguments_: string[]) {
   const bun = Bun as unknown as { spawn(argv: string[], options: object): { exited: Promise<number>; stdout: ReadableStream; stderr: ReadableStream } };
   const environment = {
     ...process.env,
@@ -40,8 +95,10 @@ async function productionCli(root: string, ...arguments_: string[]) {
     BUSINESS_DB_PATH: join(root, "factory.db"),
     MAO_VAULT_PATH: join(root, "vault.json"),
     MAO_VAULT_KEY_PATH: join(root, "vault.key"),
+    MAO_ASYNC_SQL: asynchronous ? "1" : "0",
+    ...(asynchronous ? { MAO_SQLITE_DSN: asyncEnv(root).MAO_SQLITE_DSN } : {}),
   };
-  const child = bun.spawn([Bun.argv[0], "run", "backend/src/cli.ts", "business", ...arguments_], { env: environment, stdout: "pipe", stderr: "pipe" });
+  const child = bun.spawn([Bun.argv[0], "run", "backend/src/cli.ts", ...arguments_], { env: environment, stdout: "pipe", stderr: "pipe" });
   const [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
   return { code, stdout, stderr };
 }
@@ -133,6 +190,57 @@ test("moves selected business data and file bytes into a fresh factory root", { 
     expect((await cli(join(root, "isolated"), "import", packageRoot, "--root", rejectedRoot)).code).toBe(1);
     expect(existsSync(rejectedRoot)).toBe(false);
   } finally { seller.stop(); rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
+});
+
+test("async CLI roundtrip preserves default scheduling and accepts a Registry without the seller's path", { timeout: 60_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-package-async-roundtrip-"));
+  const sellerRoot = join(root, "seller");
+  const buyerRoot = join(root, "buyer");
+  const packageRoot = join(root, "package");
+  const registry = join(sellerRoot, "registry");
+  cpSync(join(import.meta.dir, "../../tests/fixtures/registry-m2"), registry, { recursive: true });
+  try {
+    const storage = createAsyncStorageProviders({ root: sellerRoot, env: asyncEnv(sellerRoot) });
+    const store = await openAsyncBusinessStore(storage);
+    let systemId = "";
+    try {
+      const system = await store.createBusinessSystem({ name: "Portable async", metadata: { kernel: { registry_root: registry, line: "note-trigger@1" } } });
+      systemId = system.id;
+      const project = await store.createProject({ businessSystemId: system.id, name: "Selected" });
+      await store.createBusinessUnit({ id: "work-unit", businessSystemId: system.id, projectId: project.id, kind: "machine", name: "Work", status: "ready", metadata: {} });
+    } finally { await store.close(); await closeAsyncStorage(storage); }
+    const exported = await providerCli(sellerRoot, true, ["business", "export", systemId, "--package", packageRoot]);
+    expect(exported.stderr).toBe("");
+    expect(exported.code).toBe(0);
+    const document = JSON.parse(await Bun.file(join(packageRoot, "business.json")).text());
+    expect(document.graphMode).toBe("default");
+    expect(document.registry?.treeDigest).toMatch(/^sha256:/);
+    expect(JSON.stringify(document)).not.toContain(JSON.stringify(registry).slice(1, -1));
+    renameSync(registry, registry + "-offline");
+    const verify = await providerCli(buyerRoot, true, ["business", "verify", packageRoot]);
+    expect(JSON.parse(verify.stdout)).toMatchObject({ ok: true, acceptance: "not_run" });
+    const imported = await providerCli(buyerRoot, true, ["business", "import", packageRoot, "--root", buyerRoot]);
+    expect(imported.stderr).toBe("");
+    const report = JSON.parse(imported.stdout);
+    expect(report.acceptance).toBe("needs_acceptance");
+    const accepted = await providerCli(buyerRoot, true, ["business", "accept", report.system.id]);
+    expect(accepted.stderr).toBe("");
+    const acceptance = JSON.parse(accepted.stdout);
+    expect(acceptance).toMatchObject({ state: "accepted", admitted: 0 });
+    expect(acceptance.epoch).toMatch(/^e-/);
+    const buyer = createAsyncApp({ root: buyerRoot, env: asyncEnv(buyerRoot) });
+    try {
+      const run = await buyer.fetch(new Request("http://localhost/api/v1/business-systems/" + report.system.id + "/runs", {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ dispatch: false }),
+      }));
+      expect(run.status).toBe(202);
+      const runRecord = await run.json() as { id: string; status: string; metadata: unknown };
+      expect(runRecord).toMatchObject({ status: "queued", metadata: { kernel: { line: "Line:note-trigger@1" } } });
+      expect(await (await buyer.store).listUnitRuns(runRecord.id)).toHaveLength(1);
+    } finally { await buyer.shutdown(); }
+  } finally {
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
 });
 
 test("rejects extra bytes, unsafe manifest paths and changed bytes before installing", { timeout: 60_000 }, async () => {
@@ -243,7 +351,7 @@ test("exports and imports a business package through the production-mode provide
   } finally { rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
 });
 
-test("cleans newly uploaded production blobs when the state import is rejected", { timeout: 60_000 }, async () => {
+test("rejects an invalid production graph before publishing CAS objects", { timeout: 60_000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-business-package-production-rollback-"));
   const packageRoot = join(root, "package");
   const targetRoot = join(root, "target");

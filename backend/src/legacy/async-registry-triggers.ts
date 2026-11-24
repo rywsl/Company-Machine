@@ -6,6 +6,7 @@ import { compileDynamicRunPlan } from "./dynamic-switch";
 import { parseDuration } from "./foundation";
 import type { RunPlan } from "./runplan";
 import { nominalTypeId, type Snapshot } from "./snapshot";
+import type { SchedulerConfig } from "./scheduler-config";
 
 type Trigger = { on: string; schedule?: string; type?: string; label?: string };
 type BeanRow = { id: string; type: string };
@@ -21,7 +22,7 @@ export class AsyncRegistryTriggers {
     await this.runs.db.query(insertIgnore(this.runs.db.dialect ?? "sqlite", "async_registry_trigger_scan", ["id", "after_id"], ["id"])).run(1, "");
   }
 
-  async tick(snapshot: Snapshot): Promise<void> {
+  async tick(snapshot: Snapshot, config: SchedulerConfig = {}): Promise<void> {
     const rules: BeanRule[] = [];
     const cron: Array<{ plan: RunPlan; schedule: string; interval: number }> = [];
     for (const key of snapshot.keys("Line")) {
@@ -32,10 +33,10 @@ export class AsyncRegistryTriggers {
       if (plan.budgetCapUsd === null) continue;
       const ports = Object.entries(plan.inputs);
       for (const trigger of triggers) {
-        if (trigger.on === "cron") {
+        if (trigger.on === "cron" && config.cron !== false) {
           const interval = /^every:(\d+(?:ms|s|m|h|d))$/.exec(trigger.schedule ?? "")?.[1];
           if (interval && !ports.length) cron.push({ plan, schedule: trigger.schedule!, interval: parseDuration(interval) * 1000 });
-        } else if (ports.length === 1 && trigger.type) {
+        } else if (trigger.on === "bean" && ports.length === 1 && trigger.type) {
           const [input, expected] = ports[0]!;
           const equal = trigger.label?.indexOf("=");
           if (equal === 0 || equal === -1) continue;
@@ -51,15 +52,19 @@ export class AsyncRegistryTriggers {
       if (pointer?.commit !== snapshot.epoch) return;
       const runs = new AsyncRunRepository(db, this.runs.clock, this.runs.ids);
       const scheduler = new AsyncSchedulerRepository(db, this.runs.clock, this.runs.ids);
+      const active = config.run_cap == null ? 0 : Number((await db.query<{ count: number }>(
+        "SELECT COUNT(*) AS count FROM runs WHERE state NOT IN ('SUCCEEDED','FAILED','CANCELLED')",
+      ).get())?.count ?? 0);
+      const limit = Math.min(runBatch, config.run_cap == null ? runBatch : config.run_cap - active);
       let created = 0;
       for (const action of cron) {
-        if (created >= runBatch) return;
+        if (created >= limit) return;
         if (action.interval <= 0 || !await scheduler.cronDue(action.plan.line, action.interval)) continue;
         const run = await runs.create(action.plan, { inputs: {}, trigger: { on: "cron", schedule: action.schedule, by: "scheduler" } });
         await scheduler.recordCron(action.plan.line, run.id);
         created++;
       }
-      if (rules.length && created < runBatch) await this.fireBeans(db, snapshot, rules, runs, scheduler, runBatch - created);
+      if (rules.length && created < limit) await this.fireBeans(db, snapshot, rules, runs, scheduler, limit - created);
     });
   }
 

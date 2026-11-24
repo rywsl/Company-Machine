@@ -1,8 +1,13 @@
 import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { AsyncProviderStateDatabase } from "../src/state-database";
 import { BunSqliteStateProvider } from "../src/storage-bun-sql";
 import { AsyncSchedulerRepository } from "../src/legacy/async-scheduler";
 import { CounterIds, FakeClock } from "../src/legacy/foundation";
+import { AsyncRunRepository } from "../src/legacy/async-runs";
+import { RunPlan } from "../src/legacy/runplan";
 
 test("Promise-only scheduler repository persists queue, claims, dead letters and dispatch state", async () => {
   const provider = new BunSqliteStateProvider({ dsn: "sqlite://:memory:" });
@@ -38,4 +43,52 @@ test("Promise-only scheduler repository keeps bean and cron trigger cursors idem
   await scheduler.recordCron("Line:note@1.0", "run-3", "2026-01-01T00:00:00.000Z");
   expect(await scheduler.cronDue("Line:note@1.0", 1000, new Date("2026-01-01T00:00:00.500Z"))).toBe(false);
   await db.close();
+});
+
+test("independent workers share Registry resource, WIP and Run capacity", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-scheduler-admission-"));
+  const dsn = "sqlite://" + join(root, "scheduler.db");
+  const db = AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn }));
+  const otherDb = AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn }));
+  const clock = new FakeClock();
+  const ids = new CounterIds();
+  try {
+    const one = await AsyncSchedulerRepository.open(db, clock, ids);
+    const two = await AsyncSchedulerRepository.open(otherDb, clock, ids);
+    const station = "Station:upper@1";
+    const first = { jobId: "job-1", station, owner: "one", cpu: 1, memoryMb: 256, gpu: 0, pool: "workspace" };
+    const second = { ...first, jobId: "job-2", owner: "two" };
+    const pending = [first, second].map(({ jobId }) => ({ id: jobId, station, epoch: "epoch-1", state: "PENDING" }));
+    await one.enqueue(pending);
+    const capacity = { pools: { cpu: 1, memory_mb: 256 }, compartment: { cpu: 1 } };
+    const race = await Promise.all([one.claim(first, capacity), two.claim(second, capacity)]);
+    expect(race.filter(Boolean)).toHaveLength(1);
+    const winner = race[0] ? first : second;
+    const waiting = race[0] ? second : first;
+    const blocked = race[0] ? two : one;
+    const wip = { pools: { cpu: 2 }, wip: [{ station: "Station:upper", max: 1 }] };
+    expect(await blocked.claim(waiting, wip)).toBe(false);
+    await one.release(winner.jobId, winner.owner, "completed");
+    expect(await blocked.claim(waiting, wip)).toBe(true);
+
+    const runs = await AsyncRunRepository.open(db, clock, ids);
+    const plan = new RunPlan({ line: "Line:fixture@1", epoch: "epoch-1", inputs: {}, inputRequires: {},
+      budgetCapUsd: 1, budgetItems: [], outputs: {}, keep: [], nodes: [] });
+    const firstRun = await runs.create(plan, { inputs: {} });
+    const secondRun = await runs.create(plan, { inputs: {} });
+    const admission = await Promise.all([one.admitRun(firstRun.id, 1), two.admitRun(secondRun.id, 1)]);
+    expect(admission.filter(Boolean)).toHaveLength(1);
+    const running = admission[0] ? firstRun : secondRun;
+    const queued = admission[0] ? secondRun : firstRun;
+    await runs.transition(running.id, "RUNNING");
+    // A Run retains its slot between station claims, including after a worker restart.
+    const resumed = await AsyncSchedulerRepository.open(otherDb, clock, ids);
+    expect(await resumed.admitRun(running.id, 1)).toBe(true);
+    expect(await resumed.admitRun(queued.id, 1)).toBe(false);
+    await runs.transition(running.id, "SUCCEEDED");
+    expect(await resumed.admitRun(queued.id, 1)).toBe(true);
+  } finally {
+    await Promise.all([db.close(), otherDb.close()]);
+    rmSync(root, { recursive: true, force: true });
+  }
 });

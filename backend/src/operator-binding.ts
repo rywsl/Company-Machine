@@ -12,8 +12,10 @@ export interface OperatorHarnessMismatch {
   configuredRuntimes: OfficialHarnessName[];
 }
 
-type Resolution =
-  | { definition: HarnessDefinition; profile: HarnessProfile; model: string; explicitModel: boolean }
+type BindingProfile = Pick<HarnessProfile, "id" | "runtime" | "role" | "model">;
+
+type Resolution<T extends BindingProfile> =
+  | { definition: HarnessDefinition; profile: T; model: string; explicitModel: boolean }
   | OperatorHarnessMismatch
   | { reason: "operator-harness-not-configured" | "operator-harness-unsupported" | "operator-harness-ambiguous" | "operator-model-invalid" };
 
@@ -58,10 +60,10 @@ export function parseOperatorBinding(value: unknown): OperatorBinding | undefine
   return { harnessRuntime: definition.id, model: model === "default" ? undefined : model };
 }
 
-export function resolveOperatorBinding(
+export function resolveOperatorBinding<T extends BindingProfile>(
   unit: Pick<BusinessUnit, "harnessRuntime" | "model">,
-  profiles: readonly HarnessProfile[],
-): Resolution {
+  profiles: readonly T[],
+): Resolution<T> {
   const requested = unit.harnessRuntime ? storedHarness(unit.harnessRuntime) : undefined;
   if (unit.harnessRuntime && !requested) return { reason: "operator-harness-unsupported" };
   const candidates = profiles.flatMap((profile) => {
@@ -83,7 +85,7 @@ export function resolveOperatorBinding(
   return model ? { ...resolved, model, explicitModel } : { reason: "operator-model-invalid" };
 }
 
-export function operatorBindingView(unit: BusinessUnit, profiles: readonly HarnessProfile[]) {
+export function operatorBindingView(unit: BusinessUnit, profiles: readonly BindingProfile[]) {
   const resolved = resolveOperatorBinding(unit, profiles);
   const model = unit.model?.trim();
   return {

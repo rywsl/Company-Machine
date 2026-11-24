@@ -17,6 +17,9 @@ import { createBackup, restoreBackup, verifyBackup } from "./backup";
 import { tailEvents, type EventScope } from "./legacy/events";
 import { factoryStatus, renderMetrics } from "./legacy/status";
 import { ProviderError } from "./provider-errors";
+import { LocalBlobProvider, resolveStorageProviderConfig } from "./providers";
+import { S3BlobProvider } from "./storage-s3";
+import { stateProviderFor } from "./storage-sql";
 import { ServiceGateway, mcpManifest, openapiToTools } from "./legacy/service-gateway";
 
 export class CliUsageError extends Error {}
@@ -148,6 +151,31 @@ async function provider(options: Options): Promise<ContainerProvider> {
   return new LocalProvider(Object.assign(Object.create(null), data));
 }
 
+function openStationContext(root: string, scope: string): { context: Context; close(): void } {
+  if (scope !== "epoch" && scope !== "changeset" && scope !== "governance") {
+    const context = Context.open(root);
+    return { context, close: () => context.close() };
+  }
+  const config = resolveStorageProviderConfig();
+  if (config.state === "sqlite") {
+    const context = Context.open(root);
+    return { context, close: () => context.close() };
+  }
+  const state = stateProviderFor(config.state, root);
+  try {
+    const status = state.status();
+    if (!status.available || !state.database) {
+      throw new ProviderError("PROVIDER_UNAVAILABLE", "Registry governance SQL provider is unavailable", { state: config.state, reason: status.reason });
+    }
+    const blob = config.blob === "local" ? new LocalBlobProvider(join(root, "cas")) : S3BlobProvider.fromEnvironment();
+    const context = Context.open(root, { database: state.database, provider: state, blob });
+    return { context, close: () => { try { context.close(); } finally { state.close(); } } };
+  } catch (error) {
+    state.close();
+    throw error;
+  }
+}
+
 export async function runStationCli(argv: string[]): Promise<number> {
   const { options, args: [scope, operation, ...args] } = parse(argv);
   if (!isStationScope(scope)) {
@@ -180,7 +208,7 @@ export async function runStationCli(argv: string[]): Promise<number> {
   const isPlanning = scope === "line" && operation === "plan";
   if (isPlanning && (args.length !== 1 || args[0].startsWith("--"))) throw new CliUsageError("Line id is required");
   if (isPlanning && !options.epoch && !readGovernedRegistry(root)) return printPlan(await loadSnapshot(registry), args[0]);
-  const context = Context.open(root);
+  const { context, close } = openStationContext(root, scope);
   const snapshots = new RegistrySelection(context, registry, options.epoch, options.registry ?? process.env.FACTORY_REGISTRY);
   try {
     if (isPlanning) return printPlan(await snapshots.current(), args[0]);
@@ -283,7 +311,7 @@ export async function runStationCli(argv: string[]): Promise<number> {
     }
     throw error;
   } finally {
-    context.close();
+    close();
   }
 }
 

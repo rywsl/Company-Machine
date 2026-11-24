@@ -1,5 +1,5 @@
 import { mkdtempSync } from "node:fs";
-import { rm } from "node:fs/promises";
+import { readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ContainerProvider } from "../runtime/podman";
@@ -35,6 +35,7 @@ import { readGovernedRegistry } from "./legacy/registry-config";
 import type { RunPlan } from "./legacy/runplan";
 import { runTerminalStates, type Run } from "./legacy/runs";
 import { nominalTypeId, type Snapshot } from "./legacy/snapshot";
+import { assignSchedulerPool, parseSchedulerConfig, stationDemand, type SchedulerConfig } from "./legacy/scheduler-config";
 import { beanValue } from "./legacy/values";
 
 type PortInputs = Record<string, string | string[]>;
@@ -63,11 +64,23 @@ function inputRecord(value: unknown): PortInputs | undefined {
   return Object.fromEntries(entries);
 }
 
+async function schedulerConfig(root: string): Promise<SchedulerConfig> {
+  try { return parseSchedulerConfig(JSON.parse(await readFile(join(root, "scheduler.json"), "utf8"))); }
+  catch (error) {
+    if ((error as { code?: string }).code === "ENOENT") return { pools: { cpu: null, memory_mb: null, gpu: null } };
+    if (error instanceof SyntaxError) throw new FactoryError("SCHEDULER_CONFIG_INVALID", "scheduler.json 不是有效 JSON");
+    throw error;
+  }
+}
+
 /** Same-provider business binding and durable worker for Registry Runs. */
 export class AsyncBusinessKernel {
   private readonly active = new Map<string, { controller: AbortController; work: Promise<Run> }>();
+  private readonly provider: ContainerProvider;
   readonly legacy: AsyncLegacyRuntime;
   private runner?: AsyncRunner;
+  private runtimeCheck?: Promise<boolean>;
+  private readyUntil = -Infinity;
   private closed = false;
 
   private constructor(
@@ -82,6 +95,7 @@ export class AsyncBusinessKernel {
     private readonly cache: AsyncJobCache,
     private readonly triggers: AsyncRegistryTriggers,
   ) {
+    this.provider = options.provider ?? selectedContainerProvider();
     this.legacy = { runs, jobs, warehouse, scheduler, approvals, receipts, cache,
       lineRunner: new AsyncLineRunner(runs, jobs, runs.clock, runs.ids, async (id) => beanValue(await warehouse.get(id)), options.planResolver),
       dispatchRun: (id) => this.dispatchRun(id), close: () => this.close(),
@@ -129,6 +143,32 @@ export class AsyncBusinessKernel {
       ...(binding.useCache !== undefined ? { use_cache: binding.useCache } : {}),
       ...(binding.sinkMode ? { sink_mode: binding.sinkMode } : {}),
     };
+  }
+
+  /** Verify the buyer's Registry and material bindings without running a Line or a Sink. */
+  async acceptPortableSystem(system: BusinessSystem): Promise<{ epoch?: string; admitted: number }> {
+    const binding = businessKernelBinding(system);
+    if (!binding) return { admitted: 0 };
+    const { plan, inputs } = await this.selectLine(binding.registryRoot, binding.line, binding.inputs ?? {}, {});
+    const records = await this.options.store.listBusinessSystemArtifacts(system.id);
+    return this.snapshots.withSnapshot(plan.epoch, async (snapshot) => {
+      const refs = Object.values(inputs).flat();
+      if (refs.length) {
+        const project = records.find((item) => [item.id, item.ref, `material://${item.id}`, `artifact://${item.id}`, `record://${item.id}`].includes(refs[0]));
+        if (!project) throw new FactoryError("RUN_INPUT_INVALID", "未找到买方绑定的准入物料");
+        await this.resolveInputs(snapshot, plan, inputs, system.id, project.projectId);
+      }
+      let admitted = refs.length;
+      for (const item of records) {
+        if (refs.some((ref) => [item.id, item.ref, `material://${item.id}`, `artifact://${item.id}`, `record://${item.id}`].includes(ref))) continue;
+        const type = typeof item.metadata.legacy_type === "string" ? item.metadata.legacy_type : item.kind;
+        if (!/^[\w.-]+@\d+\.\d+$/.test(type)) continue;
+        if (!Object.hasOwn(snapshot.docs, "Type:" + type)) throw new FactoryError("RUN_INPUT_INVALID", "买方 Registry 缺少导入物料类型");
+        await this.admitMaterial(snapshot, item, nominalTypeId(type));
+        admitted++;
+      }
+      return { epoch: plan.epoch, admitted };
+    });
   }
 
   private async selectLine(registry: string, line: string, provided: PortInputs, { runInputs, ingressRef, ingressPort }: PinOptions) {
@@ -194,6 +234,7 @@ export class AsyncBusinessKernel {
     signal?.throwIfAborted();
     let link = await this.link(unitRunId);
     if (!link) {
+      await this.waitForRuntime(signal);
       const linkedRun = await this.snapshots.withSnapshot(kernel.epoch, async (snapshot) => {
         const plan = compileDynamicRunPlan(snapshot, kernel.line as string);
         const inputs = await this.resolveInputs(snapshot, plan, references, businessRun.businessSystemId, unit.projectId!, signal);
@@ -244,6 +285,13 @@ export class AsyncBusinessKernel {
     const run = await this.runs.get(runId);
     if (!await this.snapshots.has(run.epoch)) return this.legacy.lineRunner.tick(runId);
     if (this.active.has(runId) || runTerminalStates.has(run.state)) return [];
+    if (run.state !== "CANCELLING") {
+      const { run_cap } = await schedulerConfig(this.options.root);
+      if (!await this.runtimeReady() || (run_cap != null && !await this.scheduler.admitRun(runId, run_cap))) {
+        this.driveInBackground(runId);
+        return [];
+      }
+    }
     const ids = await this.snapshots.withSnapshot(run.epoch, (snapshot) => this.lineRunner(snapshot).tick(runId));
     this.driveInBackground(runId);
     return ids;
@@ -321,8 +369,8 @@ export class AsyncBusinessKernel {
       const pointer = await db.query<{ commit: string }>('SELECT "commit" FROM epoch_pointers WHERE name=?').get("active");
       if (pointer?.commit) {
         const snapshot = await this.snapshots.capture(governed.registry, pointer.commit);
-        await this.triggers.tick(snapshot);
-        await this.snapshots.withSnapshot(snapshot.epoch, (frozen) => this.stationRunner().reconcileInstances(frozen));
+        await this.triggers.tick(snapshot, await schedulerConfig(this.options.root));
+        if (await this.runtimeReady()) await this.snapshots.withSnapshot(snapshot.epoch, (frozen) => this.stationRunner().reconcileInstances(frozen));
       }
     }
     const standalone = await this.options.store.db.query<{ id: string }>(`
@@ -355,7 +403,7 @@ export class AsyncBusinessKernel {
   private stationRunner(): AsyncRunner {
     return this.runner ??= new AsyncRunner({
       root: this.options.root, jobs: this.jobs, warehouse: this.warehouse, approvals: this.approvals, receipts: this.receipts,
-      provider: this.options.provider ?? selectedContainerProvider(),
+      provider: this.provider,
       onOperatorSignal: this.options.onOperatorSignal && (async (payload, resume) => {
         if (typeof payload.job_id !== "string") { resume(); return; }
         const owner = await this.options.store.db.query<{ run_id: string }>("SELECT run_id FROM run_nodes WHERE job_id=? AND state='SUBMITTED'").get(payload.job_id);
@@ -420,11 +468,43 @@ export class AsyncBusinessKernel {
     });
   }
 
+  private runtimeReady(): Promise<boolean> {
+    if (this.runs.clock.monotonic() < this.readyUntil) return Promise.resolve(true);
+    return this.runtimeCheck ??= this.provider.ensureReady().then(({ available }) => {
+      if (available) this.readyUntil = this.runs.clock.monotonic() + 1;
+      return available;
+    }).finally(() => { this.runtimeCheck = undefined; });
+  }
+
+  private async waitForRuntime(signal?: AbortSignal): Promise<void> {
+    while (!this.closed) {
+      signal?.throwIfAborted();
+      if (await this.runtimeReady()) return;
+      await new Promise<void>((resolve) => setTimeout(resolve, 500));
+    }
+    throw new FactoryError("RUN_STATE_INVALID", "Registry worker 已关闭");
+  }
+
   private async drain(runId: string, snapshot: Snapshot, signal: AbortSignal): Promise<Run> {
     const line = this.lineRunner(snapshot);
     const runner = this.stationRunner();
+    let admitted = false;
     for (;;) {
       signal.throwIfAborted();
+      const beforeTick = await this.runs.get(runId);
+      if (runTerminalStates.has(beforeTick.state)) return beforeTick;
+      if (beforeTick.state !== "CANCELLING" && !await this.runtimeReady()) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 500));
+        continue;
+      }
+      const config = beforeTick.state === "CANCELLING" ? undefined : await schedulerConfig(this.options.root);
+      if (!admitted && config?.run_cap != null) {
+        admitted = await this.scheduler.admitRun(runId, config.run_cap);
+        if (!admitted) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 100));
+          continue;
+        }
+      }
       try { await line.tick(runId); }
       catch (error) {
         if (!(error instanceof FactoryError) || (await this.runs.get(runId)).state !== "RUNNING") throw error;
@@ -444,10 +524,25 @@ export class AsyncBusinessKernel {
         if (job.state === "SEALED" || job.state === "DEAD") { progressed = true; continue; }
         const owner = randomUuid();
         await this.scheduler.enqueue([{ ...job, line: run.line }]);
-        if (!await this.scheduler.claim({ jobId, station: job.station, owner, cpu: 0, memoryMb: 0, gpu: 0, pool: "registry" })) continue;
+        const cancelling = run.state === "CANCELLING";
+        let need = { cpu: 0, memoryMb: 0, gpu: 0, pool: "*" };
+        if (!cancelling && config) {
+          try { need = assignSchedulerPool(config, job.station, stationDemand(job.station, snapshot), run.line); }
+          catch (error) {
+            if (!(error instanceof FactoryError) || error.code !== "SCHEDULER_CAPACITY_UNSET") throw error;
+            continue;
+          }
+        }
+        const limits = cancelling || !config ? undefined : {
+          pools: config.pools,
+          compartment: config.compartments?.find(({ name }) => name === need.pool)?.pools,
+          wip: config.wip?.map(({ station, max }) => ({ station: snapshot.key("Station", station), max }))
+            .filter(({ station }) => station === job.station || station === job.station.split("@", 1)[0]),
+        };
+        if (!await this.scheduler.claim({ jobId, station: job.station, owner, ...need }, limits)) continue;
         const heartbeat = setInterval(() => { void this.scheduler.heartbeat(jobId, owner).catch(() => undefined); }, 30_000);
         try {
-          const result = run.state === "CANCELLING"
+          const result = cancelling
             ? await this.options.store.db.transaction((db) => this.cancelJob(db, jobId, owner))
             : await runner.run(jobId, snapshot, signal, async (db) => {
               const current = await this.runs.getForUpdate(db, runId);
@@ -579,7 +674,7 @@ export class AsyncBusinessKernel {
         files[required[0].path] = destination;
       }
       const meta = material.metadata.legacy_meta;
-      const gate = new Gate(snapshot, this.warehouse, stage, this.options.provider ?? selectedContainerProvider());
+      const gate = new Gate(snapshot, this.warehouse, stage, this.provider);
       const { report, bean } = await gate.admitExternal(version, files, meta && typeof meta === "object" && !Array.isArray(meta) ? meta as Record<string, unknown> : {});
       if (!bean) throw new FactoryError("INTAKE_REJECTED", "业务物料未通过 Registry 来料检验", { feedback: report.data.feedback });
       await this.warehouse.sealMany([[bean.id, report.data.facts[bean.id] ?? {}]], null, report.digest());

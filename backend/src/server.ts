@@ -159,16 +159,43 @@ function scopedFactoryGraph<T extends { nodes?: Array<{ id: string }>; edges?: A
   return { ...graph, nodes, edges };
 }
 
-function scopedTalkMessages(store: SqliteStore, limit: number, principal: AuthPrincipal | undefined, systems: Set<string> | undefined) {
-  const messages = store.recentTalk(Math.max(limit * 4, limit));
-  if (!systems) return messages.slice(-limit);
+type WebReadScope = { systemId?: string; projectId?: string };
+
+function webReadScope(url: URL, principal: AuthPrincipal | undefined, store: SqliteStore): WebReadScope | Response {
+  const systemId = url.searchParams.get("business_system_id") ?? undefined;
+  const projectId = url.searchParams.get("project_id") ?? undefined;
+  if (systemId === "" || projectId === "") return response({ code: "INVALID_SCOPE", message: "业务范围标识不能为空" }, 400);
+  if (systemId && (!store.getBusinessSystem(systemId) || (principal && !canViewBusinessSystemProjection(principal, store, systemId)))) {
+    return response({ code: "FORBIDDEN_SCOPE", message: "无法读取该业务系统" }, 403);
+  }
+  const project = projectId ? store.getProject(projectId) : undefined;
+  if (projectId && (!project || (principal && !canAccessProject(principal, store, projectId)))) {
+    return response({ code: "FORBIDDEN_SCOPE", message: "无法读取该项目" }, 403);
+  }
+  if (systemId && project && project.businessSystemId !== systemId) return response({ code: "PROJECT_SYSTEM_MISMATCH", message: "项目不属于该业务系统" }, 400);
+  return { systemId: systemId ?? project?.businessSystemId, projectId };
+}
+
+function scopedTalkMessages(store: SqliteStore, limit: number, principal: AuthPrincipal | undefined, systems: Set<string> | undefined, filter: WebReadScope = {}) {
+  const messages = filter.systemId || filter.projectId ? store.listTalkMessages() : store.recentTalk(Math.max(limit * 4, limit));
+  if (!systems && !filter.systemId && !filter.projectId) return messages.slice(-limit);
   return messages.filter((message) => {
     const metadata = store.talkMessageMetadata(message.id);
     const projectId = typeof metadata.project_id === "string" ? metadata.project_id : undefined;
-    if (projectId) return canAccessProject(principal!, store, projectId);
-    const systemId = typeof metadata.business_system_id === "string" ? metadata.business_system_id : undefined;
-    return Boolean(systemId && systems.has(systemId));
+    const systemId = typeof metadata.business_system_id === "string" ? metadata.business_system_id : projectId ? store.getProject(projectId)?.businessSystemId : undefined;
+    if ((filter.projectId && projectId !== filter.projectId) || (filter.systemId && systemId !== filter.systemId)) return false;
+    if (!systems) return true;
+    if (projectId && principal) return canAccessProject(principal, store, projectId);
+    return Boolean(systemId && systems.has(systemId) && principal && canAccessSystem(principal, systemId));
   }).slice(-limit);
+}
+
+function webProjectIds(store: SqliteStore, principal: AuthPrincipal | undefined, systems: Set<string> | undefined, filter: WebReadScope) {
+  const allowed = visibleProjectIds(principal, store, systems);
+  if (!filter.systemId && !filter.projectId) return allowed;
+  return new Set(store.listProjects(filter.systemId)
+    .map(({ id }) => id)
+    .filter((id) => (!filter.projectId || id === filter.projectId) && (!allowed || allowed.has(id))));
 }
 
 function scopedAssets(store: SqliteStore, limit: number, projectIds: Set<string> | undefined) {
@@ -1672,15 +1699,18 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     if (url.pathname === "/api/web/talk" && request.method === "GET") {
       const requested = Number(url.searchParams.get("limit") ?? 80);
       const limit = Number.isFinite(requested) ? Math.max(1, Math.min(1000, Math.trunc(requested))) : 80;
-      return response(scopedTalkMessages(store, limit, principal, visibleBusinessSystemIds(principal, store)));
+      const filter = webReadScope(url, principal, store);
+      if (filter instanceof Response) return filter;
+      return response(scopedTalkMessages(store, limit, principal, visibleBusinessSystemIds(principal, store), filter));
     }
     if (url.pathname === "/api/web/logs" && request.method === "GET") {
       const requested = Number(url.searchParams.get("limit") ?? 100);
       const limit = Number.isSafeInteger(requested) ? Math.max(1, Math.min(1000, requested)) : 100;
       const since = url.searchParams.get("since");
       if (since !== null && (!/^\d+$/.test(since) || Number(since) > Number.MAX_SAFE_INTEGER)) return response({ code: "INVALID_CURSOR", message: "日志游标无效" }, 400);
-      const systems = visibleBusinessSystemIds(principal, store);
-      return response(systems ? scopedLogs(store, limit, principal, since === null ? undefined : Number(since)) : webLogs(store, limit, since === null ? undefined : Number(since)));
+      const filter = webReadScope(url, principal, store);
+      if (filter instanceof Response) return filter;
+      return response(webLogs(store, limit, since === null ? undefined : Number(since), webLogVisibility(store, principal, filter)));
     }
     if (url.pathname === "/api/web/graph" && request.method === "GET") {
       const scope = url.searchParams.get("scope") ?? "factory";
@@ -1823,8 +1853,11 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const older = token ? decodeAssetCursor(token) : undefined;
       if (limit === undefined || (token && !older)) return response({ error: "invalid asset page limit or cursor" }, 400);
       const systems = visibleBusinessSystemIds(principal, store);
-      if (systems) {
-        const page = scopedAssetPage(store, limit, older, visibleProjectIds(principal, store, systems));
+      const filter = webReadScope(url, principal, store);
+      if (filter instanceof Response) return filter;
+      const projects = webProjectIds(store, principal, systems, filter);
+      if (projects) {
+        const page = scopedAssetPage(store, limit, older, projects);
         const olderCursor = page?.older ? Buffer.from(JSON.stringify({ v: 1, ...page.older })).toString("base64url") : null;
         return response({ items: page?.items ?? [], total: page?.total ?? 0, olderCursor });
       }
@@ -1855,16 +1888,19 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (assetLimit !== null && limit === undefined) return response({ error: "invalid asset page limit" }, 400);
       const health = await runtimeHealth();
       const eventCursor = store.latestEventSequence();
+      const filter = webReadScope(url, principal, store);
+      if (filter instanceof Response) return filter;
       const systems = visibleBusinessSystemIds(principal, store);
-      const projects = visibleProjectIds(principal, store, systems);
+      const projects = webProjectIds(store, principal, systems, filter);
       const factoryGraph = systems ? scopedFactoryGraph(graphProjection(store, "factory", null), systems) : await factoryGraphProjection(store, storageRoot);
       const foremanProfile = store.listHarnessProfiles().find((profile) => profile.role === "foreman");
-      const talk = scopedTalkMessages(store, 80, principal, systems);
+      const talk = scopedTalkMessages(store, 80, principal, systems, filter);
       const foremanTurns = store.listForemanTurns(talk.map(({ id }) => id)).map((turn) => foreman.turnState(turn));
-      const scopedPage = systems && limit !== undefined ? scopedAssetPage(store, limit, undefined, projects) : undefined;
+      const turnIds = new Set(foremanTurns.map(({ id }) => id));
+      const scopedPage = projects && limit !== undefined ? scopedAssetPage(store, limit, undefined, projects) : undefined;
       const assetPage = limit === undefined ? undefined : scopedPage ?? webAssetPage(store, limit);
       const assets = assetPage ? assetPage.items : scopedAssets(store, 100, projects);
-      const logs = systems ? scopedLogs(store, 100, principal) : webLogs(store, 100);
+      const logs = webLogs(store, 100, undefined, webLogVisibility(store, principal, filter));
       const secrets = store.listSecretRequests().filter((secret) => !projects || projects.has(secret.projectId));
       const allProfiles = store.listHarnessProfiles();
       const harnesses = systems ? officialHarnesses([]) : officialHarnesses(allProfiles);
@@ -1874,13 +1910,19 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       })));
       const projectedProfiles = systems ? [] : await Promise.all(allProfiles.map((profile) => publicProfileAsync(profile, (ref) => storage.secret.get(ref))));
       const projectedForeman = systems ? null : await publicProfileAsync(foremanProfile, (ref) => storage.secret.get(ref));
-      const visibleSystems = systems ? [...systems] : store.listBusinessSystems().map((system) => system.id);
+      const visibleSystems = (systems ? [...systems] : store.listBusinessSystems().map((system) => system.id))
+        .filter((id) => !filter.systemId || id === filter.systemId);
       const improvements = visibleSystems.flatMap((systemId) => runtimeRevisions.listImprovements(systemId));
       const runtimeRevisionsView = visibleSystems.flatMap((systemId) => runtimeRevisions.list(systemId));
       const runtimeControls = visibleSystems.flatMap((systemId) => runtimeRevisions.controls(systemId));
       const operatorSignals = visibleSystems.flatMap((systemId) => store.listOperatorSignals(systemId, 100));
-      return response({ version: "backend-v1", connection: { state: "connected" }, status: { at: store.timestamp() },
-        eventCursor, foremanTurns, pendingForemanReplies: foreman.pendingReplies(),
+      const runs = new Map<string, number>();
+      for (const systemId of visibleSystems) {
+        if (principal && !canAccessSystem(principal, systemId)) continue;
+        for (const run of store.listBusinessRuns(systemId)) runs.set(run.status, (runs.get(run.status) ?? 0) + 1);
+      }
+      return response({ version: "backend-v1", connection: { state: "connected" }, status: { at: store.timestamp(), runs: Object.fromEntries(runs) },
+        eventCursor, foremanTurns, pendingForemanReplies: Object.fromEntries(Object.entries(foreman.pendingReplies()).filter(([id]) => turnIds.has(id))),
         graph: { factory: factoryGraph },
         assets, logs, talk, improvements, runtime_revisions: runtimeRevisionsView, runtime_controls: runtimeControls, operator_signals: operatorSignals,
         ...(assetPage && { assetTotal: assetPage.total, assetOlderCursor: "olderCursor" in assetPage ? assetPage.olderCursor : assetPage.older ? Buffer.from(JSON.stringify({ v: 1, ...assetPage.older })).toString("base64url") : null }),
@@ -1890,15 +1932,11 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     }
     if (url.pathname === "/api/v1/events" && request.method === "GET") {
       const signal = AbortSignal.any([request.signal, eventStreams.signal]);
-      const systemFilter = url.searchParams.get("business_system_id");
-      const projectFilter = url.searchParams.get("project_id");
+      const filter = webReadScope(url, principal, store);
+      if (filter instanceof Response) return filter;
       const typeFilter = new Set((url.searchParams.get("event_type") ?? url.searchParams.get("event_types") ?? "").split(",").map((value) => value.trim()).filter(Boolean));
-      const filtered = (event: Event) => {
-        const data = event.data && typeof event.data === "object" && !Array.isArray(event.data) ? event.data as Record<string, unknown> : {};
-        const system = typeof data.business_system_id === "string" ? data.business_system_id : typeof data.businessSystemId === "string" ? data.businessSystemId : undefined;
-        const project = typeof data.project_id === "string" ? data.project_id : typeof data.projectId === "string" ? data.projectId : undefined;
-        return (!systemFilter || system === systemFilter) && (!projectFilter || project === projectFilter) && (!typeFilter.size || typeFilter.has(event.type));
-      };
+      const filtered = (event: Event) => (!typeFilter.size || typeFilter.has(event.type))
+        && (event.type.startsWith("harness.profile.") || eventInWebScope(store, event, filter));
       if (principal?.scoped && principal.role !== "admin") {
         return eventsResponse(events, request.headers.get("last-event-id") ?? url.searchParams.get("cursor"), signal,
           {}, (event) => filtered(event) && scopedEventVisible(principal, store, event));
@@ -2192,6 +2230,7 @@ function projectWebAssets(store: SqliteStore, records: Artifact[], archived: Art
   const business = records.map((record) => ({
     id: record.id,
     business_system_id: store.getProject(record.projectId)?.businessSystemId,
+    project_id: record.projectId,
     type: record.kind,
     record_type: record.recordType,
     ref: record.ref,
@@ -2604,8 +2643,22 @@ async function saveProjectUploads(root: string, warehouse: Warehouse, store: Sql
   }
 }
 
-function webLogs(store: SqliteStore, limit: number, since?: number) {
+function webLogs(store: SqliteStore, limit: number, since?: number, visible?: (event: Event) => boolean) {
   store.syncLegacyEvents();
+  if (visible || since !== undefined) {
+    const events: Event[] = [];
+    const pageSize = Math.max(limit, 100);
+    let cursor = since ?? 0;
+    while (true) {
+      const page = store.eventsAfter(cursor, pageSize);
+      events.push(...(visible ? page.filter(visible) : page));
+      if (since === undefined && events.length > limit) events.splice(0, events.length - limit);
+      if (page.length < pageSize || (since !== undefined && events.length >= limit)) break;
+      cursor = page.at(-1)!.seq;
+    }
+    if (since !== undefined) events.length = Math.min(events.length, limit);
+    return events.map((event) => ({ id: event.id, seq: event.seq, cursor: String(event.seq), kind: event.type, at: event.createdAt, data: portableValue(event.data) }));
+  }
   const recent = store.recentEvents(limit);
   const bridged = recent.filter((event) => event.type.startsWith("legacy.")
     && event.data && typeof event.data === "object" && !Array.isArray(event.data)
@@ -2618,13 +2671,32 @@ function webLogs(store: SqliteStore, limit: number, since?: number) {
     .map((event) => ({ id: event.id, seq: event.seq, cursor: String(event.seq), kind: event.type, at: event.createdAt, data: portableValue(event.data) }));
 }
 
-function scopedLogs(store: SqliteStore, limit: number, principal: AuthPrincipal | undefined, since?: number) {
-  return webLogs(store, Math.max(limit * 4, limit), since)
-    .filter((event) => scopedEventVisible(principal!, store, {
-      id: String(event.id), seq: Number(event.seq ?? 0), type: String(event.kind),
-      data: event.data, createdAt: String(event.at ?? ""),
-    }))
-    .slice(-limit);
+function webLogVisibility(store: SqliteStore, principal: AuthPrincipal | undefined, scope: WebReadScope) {
+  if (!scope.systemId && !scope.projectId && (!principal?.scoped || principal.role === "admin")) return undefined;
+  return (event: Event) => eventInWebScope(store, event, scope) && (!principal || scopedEventVisible(principal, store, event));
+}
+
+function eventInWebScope(store: SqliteStore, event: Event, scope: WebReadScope): boolean {
+  if (!scope.systemId && !scope.projectId) return true;
+  const data = rowObject(event.data);
+  let metadata = rowObject(data.metadata);
+  const inboxId = data.inboxId ?? data.inbox_id ?? metadata.inbox_id ?? (event.type.startsWith("foreman.message.") ? data.id : undefined);
+  if (typeof inboxId === "string") {
+    const envelope = store.getForemanMessage(inboxId);
+    if (envelope) metadata = { ...store.talkMessageMetadata(envelope.messageId), ...metadata };
+  }
+  const project = data.projectId ?? data.project_id ?? metadata.project_id ?? (event.type.startsWith("project.") ? data.id : undefined);
+  const run = data.runId ?? data.run_id ?? metadata.run_id ?? (event.type.startsWith("business-run.") ? data.id : undefined);
+  const system = data.businessSystemId ?? data.business_system_id ?? data.systemId ?? data.system_id ?? metadata.business_system_id
+    ?? rowObject(data.binding).businessSystemId
+    ?? (typeof project === "string" ? store.getProject(project)?.businessSystemId : undefined)
+    ?? (typeof run === "string" ? store.getBusinessRun(run)?.businessSystemId : undefined)
+    ?? (event.type.startsWith("business-system.") ? data.id : undefined);
+  return (!scope.systemId || system === scope.systemId) && (!scope.projectId || project === scope.projectId);
+}
+
+function rowObject(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
 async function constitutionProjection(root: string) {

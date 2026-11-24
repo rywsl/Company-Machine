@@ -149,8 +149,15 @@ export class LocalBlobProvider implements BlobProvider {
     try {
       await rename(temporary, destination);
     } catch (error) {
-      if ((error as { code?: string }).code === "EEXIST") await rm(temporary, { force: true });
-      else { await rm(temporary, { force: true }); throw error; }
+      await rm(temporary, { force: true });
+      const code = (error as { code?: string }).code;
+      if (code !== "EEXIST" && code !== "EPERM" && code !== "EACCES") throw error;
+      // A concurrent publisher may have installed the same immutable blob
+      // before rename. Windows can report this as EPERM instead of EEXIST.
+      if (!statSync(destination, { throwIfNoEntry: false })?.isFile()) throw error;
+      if (digestBytes(new Uint8Array(await readFile(destination))) !== digest) {
+        throw new ProviderError("CAS_CONFLICT", "existing blob does not match its digest", { digest });
+      }
     }
     return digest;
   }

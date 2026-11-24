@@ -1,12 +1,23 @@
+import { existsSync } from "node:fs";
+import { mkdir } from "node:fs/promises";
+import { dirname, isAbsolute, join } from "node:path";
 import { businessConversionIdentity, type AsyncBusinessStore } from "./async-db";
 import type { AsyncStateDatabase } from "./state-database";
 import type { BlobProvider } from "./providers";
-import { businessPackageBlob, createBusinessPackage, readBusinessPackage } from "./business-package";
+import { businessPackageBlob, createBusinessPackage, publishBusinessDirectory, readBusinessPackage } from "./business-package";
 import { projectCredentialName } from "./operator";
+import { AsyncRegistrySnapshots } from "./legacy/async-registry-snapshots";
+import { canonicalBytes, digestBytes } from "./legacy/foundation";
+import { readGovernedRegistry } from "./legacy/registry-config";
+import { loadRegistryTree, readRegistryTree } from "./legacy/snapshot";
+import { DELIVERY_EVENT_TYPES } from "./delivery-webhooks";
+import type { BusinessSystem } from "./models";
+import type { SecretProvider } from "./providers";
 
 type Json = Record<string, unknown>;
 const schema = "mao.business-system/1";
-const sensitive = /(?:api[_-]?key|password|secret|token|authorization|cookie|vault[_-]?ref|local[_-]?folder|host[_-]?path|workspace[_-]?(?:path|root)|session[_-]?id)/i;
+const sensitive = /(?:api[_-]?key|password|secret|token|authorization|cookie|vault[_-]?ref|local[_-]?folder|host[_-]?path|(?:workspace|registry|factory)[_-]?(?:path|root)|session[_-]?id)/i;
+const portableDigest = /^sha256:[a-f0-9]{64}$/;
 
 function object(value: unknown): Json | undefined {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Json : undefined;
@@ -15,17 +26,169 @@ function object(value: unknown): Json | undefined {
 function scrub(value: unknown, secrets: readonly string[], key = ""): unknown {
   if (sensitive.test(key)) return undefined;
   if (typeof value === "string") {
+    if (/^(?:[A-Za-z]:[\\/]|[\\/]|~[\\/])/.test(value)) return undefined;
     let result = value;
     for (const secret of secrets) if (secret) result = result.replaceAll(secret, "[REDACTED]");
     return result.replace(/(?:file|vault|secret):\/\/[^\s]+/gi, "[REDACTED]");
   }
-  if (Array.isArray(value)) return value.map((item) => scrub(item, secrets));
+  if (Array.isArray(value)) return value.flatMap((item) => {
+    const safe = scrub(item, secrets);
+    return safe === undefined ? [] : [safe];
+  });
   const record = object(value);
   if (record) return Object.fromEntries(Object.entries(record).flatMap(([name, item]) => {
     const safe = scrub(item, secrets, name);
     return safe === undefined ? [] : [[name, safe]];
   }));
   return value;
+}
+
+function portableUrl(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  try {
+    const url = new URL(value);
+    if (!/^https?:$/.test(url.protocol) || url.username || url.password
+      || [...url.searchParams.keys()].some((key) => sensitive.test(key) || /^key$/i.test(key))) return undefined;
+    return value;
+  } catch { return undefined; }
+}
+
+export async function exportPortableRegistry(store: AsyncBusinessStore, systemId: string, root: string, blob: BlobProvider): Promise<Json | undefined> {
+  const kernel = object((await store.getBusinessSystem(systemId))?.metadata.kernel);
+  if (typeof kernel?.registry_root !== "string" || !isAbsolute(kernel.registry_root)) return undefined;
+  const registry = kernel.registry_root;
+  const governed = readGovernedRegistry(root)?.registry === registry;
+  if (!governed) {
+    const tree = await readRegistryTree(registry);
+    loadRegistryTree(tree);
+    for (const [path, digest] of Object.entries(tree.entries)) {
+      if (await blob.putFile(join(registry, ...path.split("/"))) !== digest) throw new Error("Registry file changed during export");
+    }
+    return { treeDigest: tree.digest, files: Object.fromEntries(Object.entries(tree.entries).map(([name, digest]) => [name, "cas://" + digest])) };
+  }
+  const snapshots = new AsyncRegistrySnapshots(store.db, blob);
+  await snapshots.init();
+  const active = await store.db.query<{ commit: string }>("SELECT \"commit\" FROM epoch_pointers WHERE name='active'").get();
+  if (!active) throw new Error("governed Registry has no active epoch");
+  const snapshot = await snapshots.capture(registry, active.commit);
+  const row = await store.db.query<{ files: string }>("SELECT files FROM async_registry_files WHERE epoch=?").get(snapshot.epoch);
+  if (!row) throw new Error("governed Registry did not freeze its files");
+  const files = Object.entries(JSON.parse(row.files) as Record<string, string>);
+  return { treeDigest: digestBytes(canonicalBytes(Object.fromEntries(files))), files: Object.fromEntries(files.map(([name, digest]) => [name, "cas://" + digest])) };
+}
+
+function portableRegistryEntries(value: unknown): { treeDigest: string; files: Record<string, string> } | undefined {
+  if (value === undefined) return undefined;
+  const registry = object(value);
+  const manifest = object(registry?.files);
+  if (!manifest || typeof registry?.treeDigest !== "string" || !portableDigest.test(registry.treeDigest)) throw new Error("invalid portable Registry manifest");
+  const paths = new Set<string>();
+  const files: Record<string, string> = Object.create(null);
+  for (const [path, ref] of Object.entries(manifest)) {
+    if (path.split("/").some((part) => !part || /^\.{1,2}$/.test(part) || /^\.git$/i.test(part) || /[\\:\0]/.test(part))
+      || paths.has(path.toLowerCase()) || typeof ref !== "string" || !ref.startsWith("cas://") || !portableDigest.test(ref.slice(6))) {
+      throw new Error("invalid portable Registry file");
+    }
+    paths.add(path.toLowerCase());
+    files[path] = ref.slice(6);
+  }
+  if (digestBytes(canonicalBytes(files)) !== registry.treeDigest) throw new Error("portable Registry manifest digest does not match");
+  return { treeDigest: registry.treeDigest, files };
+}
+
+export async function installPortableRegistry(document: Json, root: string | undefined, blob: BlobProvider): Promise<string | undefined> {
+  const registry = portableRegistryEntries(document.registry);
+  if (!registry) return undefined;
+  if (!root) throw new Error("the target root is required to install a portable Registry");
+  const destination = join(root, "imported-registries", registry.treeDigest.slice(7));
+  const verify = async (path: string) => {
+    const tree = await readRegistryTree(path);
+    if (tree.digest !== registry.treeDigest) throw new Error("portable Registry directory digest does not match");
+    loadRegistryTree(tree);
+  };
+  if (!existsSync(destination)) {
+    try {
+      await publishBusinessDirectory(destination, async (stage) => {
+        for (const [path, digest] of Object.entries(registry.files)) {
+          const file = join(stage, ...path.split("/"));
+          await mkdir(dirname(file), { recursive: true });
+          await blob.getFile(digest, file);
+        }
+        await verify(stage);
+      });
+    } catch (error) {
+      if (!existsSync(destination)) throw error;
+    }
+  }
+  await verify(destination);
+  return destination;
+}
+
+export function validatePortableBusinessDocument(document: Json, validateGraph?: (graph: unknown) => string | undefined): void {
+  const source = object(document.system);
+  if (document.schema !== schema || typeof source?.name !== "string" || !source.name.trim()) throw new Error("business system document schema or name is invalid");
+  const graph = document.graph ?? object(source.metadata)?.graph;
+  const error = graph === undefined ? undefined : validateGraph?.(graph);
+  if (error) throw new Error("business system graph is invalid: " + error);
+  portableRegistryEntries(document.registry);
+}
+
+async function importPortableConnectors(
+  db: AsyncStateDatabase, store: AsyncBusinessStore, document: Json, systemId: string, projectIds: ReadonlyMap<string, string>, at: string,
+): Promise<void> {
+  const ingress = rows(document.ingress, "ingress routes");
+  const deliveries = rows(document.deliveryWebhooks, "delivery webhooks");
+  if (!ingress.length && !deliveries.length) return;
+  let defaultProject = projectIds.values().next().value;
+  if (!defaultProject) {
+    defaultProject = store.uuid();
+    await db.query("INSERT INTO projects(id,business_system_id,name,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?)")
+      .run(defaultProject, systemId, "Connection resources", "{}", at, at);
+  }
+  const bind = async (projectId: string, kind: "ingress" | "delivery", connectorId: string, enabled: boolean) => {
+    const requestId = store.uuid();
+    const ref = "vault://secret/" + requestId;
+    const name = kind.toUpperCase() + "_" + connectorId.replace(/[^a-z0-9]/gi, "").slice(0, 40).toUpperCase();
+    await db.query("INSERT INTO secret_requests(id,project_id,name,vault_ref,status,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)")
+      .run(requestId, projectId, name, ref, "requested", JSON.stringify({ connector: { kind, id: connectorId, enabled } }), at, at);
+    return ref;
+  };
+  const integer = (value: unknown, min: number, max: number) => {
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < min || value > max) throw new Error("invalid portable connector limit");
+    return value;
+  };
+  const auth = (value: unknown) => {
+    if (value !== "hmac-sha256" && value !== "bearer") throw new Error("invalid portable connector authentication");
+    return value;
+  };
+  for (const route of ingress) {
+    const projectId = typeof route.projectId === "string" ? projectIds.get(route.projectId) : undefined;
+    if (!projectId || typeof route.route !== "string" || !/^[a-zA-Z0-9_.-]{1,100}$/.test(route.route)
+      || typeof route.sourceKind !== "string" || !route.sourceKind) throw new Error("invalid portable ingress route");
+    const routeId = store.uuid();
+    const ref = await bind(projectId, "ingress", routeId, route.enabled === true);
+    await db.query("INSERT INTO ingress_routes(id,business_system_id,project_id,route,source_kind,target_line,input_port,auth_kind,secret_ref,auth_header,body_limit,rate_limit,replay_window_s,enabled,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+      .run(routeId, systemId, projectId, route.route, route.sourceKind,
+        typeof route.targetLine === "string" ? route.targetLine : null,
+        typeof route.inputPort === "string" ? route.inputPort : null, auth(route.authKind), ref,
+        typeof route.authHeader === "string" && /^[a-zA-Z0-9-]+$/.test(route.authHeader) ? route.authHeader : null,
+        integer(route.bodyLimit, 1, 1_073_741_824), integer(route.rateLimit, 1, 100_000), integer(route.replayWindowSeconds, 1, 86_400), 0, at, at);
+  }
+  for (const delivery of deliveries) {
+    const projectId = typeof delivery.projectId === "string" ? projectIds.get(delivery.projectId) : undefined;
+    if (delivery.projectId !== undefined && !projectId) throw new Error("invalid portable delivery project");
+    const targetUrl = portableUrl(delivery.targetUrl);
+    const events = Array.isArray(delivery.eventTypes) ? delivery.eventTypes : [];
+    if (!targetUrl || !events.length || events.some((item) => !(DELIVERY_EVENT_TYPES as readonly unknown[]).includes(item))) {
+      throw new Error("invalid portable delivery webhook");
+    }
+    const deliveryId = store.uuid();
+    const ref = await bind(projectId ?? defaultProject, "delivery", deliveryId, delivery.enabled === true);
+    const sequence = await db.query<{ value: number }>("SELECT value FROM business_sequences WHERE name='business_events'").get();
+    await db.query("INSERT INTO delivery_webhooks(id,business_system_id,project_id,target_url,event_types,secret_ref,auth_kind,enabled,max_attempts,backoff_seconds,timeout_seconds,created_at,updated_at,after_event_seq) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+      .run(deliveryId, systemId, projectId ?? null, targetUrl, JSON.stringify(events), ref, auth(delivery.authKind), 0,
+        integer(delivery.maxAttempts, 1, 20), integer(delivery.backoffSeconds, 1, 86_400), integer(delivery.timeoutSeconds, 1, 300), at, at, Number(sequence?.value ?? 0));
+  }
 }
 
 function rows(value: unknown, name: string): Json[] {
@@ -63,42 +226,72 @@ export async function exportAsyncBusinessSystem(
   store: AsyncBusinessStore,
   businessSystemId: string,
   readSecret: (ref: string) => Promise<string | undefined>,
-  fallbackGraph: unknown = { nodes: [], edges: [] },
+  fallbackGraph?: unknown,
   onSecret?: (value: string) => void,
 ): Promise<Json | undefined> {
   const system = await store.getBusinessSystem(businessSystemId);
   if (!system) return undefined;
   const projects = await store.listProjects(businessSystemId);
+  const ingress = await store.listIngressRoutes(businessSystemId);
+  const deliveries = await store.listDeliveryWebhooks(businessSystemId);
+  const connectorRefs = new Set([
+    ...ingress.map(({ secretRef }) => secretRef),
+    ...deliveries.flatMap(({ secret_ref: ref }) => typeof ref === "string" ? [ref] : []),
+  ]);
   const secrets: string[] = [];
-  const projectDocuments = [];
-  for (const project of projects) {
-    const sources = await store.listProjectSources(project.id);
-    const requests = await store.listSecretRequests(project.id);
-    for (const request of requests) if (request.status === "available") {
-      const value = await readSecret(request.vaultRef);
-      if (value) { secrets.push(value); onSecret?.(value); }
-    }
-    projectDocuments.push({
-      id: project.id, name: project.name, metadata: scrub(project.metadata, secrets),
-      sources: sources.map((source) => ({ id: source.id, kind: source.kind, ref: source.kind === "repo_url" ? source.repoUrl : source.kind === "uploaded_file" ? source.fileRef : `intake://${project.id}`, metadata: scrub(source.metadata, secrets) })),
-      secretRequests: requests.map((request) => ({ id: request.id, name: request.name, status: "requested", metadata: scrub(request.metadata, secrets) })),
-    });
+  const projectStates = await Promise.all(projects.map(async (project) => ({
+    project, sources: await store.listProjectSources(project.id), requests: await store.listSecretRequests(project.id),
+  })));
+  const refs = new Set([
+    ...projectStates.flatMap(({ requests }) => requests.filter(({ status }) => status === "available").map(({ vaultRef }) => vaultRef)),
+    ...connectorRefs,
+  ]);
+  for (const ref of refs) {
+    const value = await readSecret(ref);
+    if (value) { secrets.push(value); onSecret?.(value); }
   }
+  const pendingAcceptance = object(system.metadata.portability)?.state === "needs_acceptance";
+  const pendingConnectors = new Set(projectStates.flatMap(({ requests }) => requests.flatMap((request) =>
+    object(request.metadata.connector)?.enabled === true ? [request.vaultRef] : [])));
+  const projectDocuments = projectStates.map(({ project, sources, requests }) => ({
+      id: project.id, name: scrub(project.name, secrets), metadata: scrub(project.metadata, secrets),
+      sources: sources.map((source) => ({
+        id: source.id, kind: source.kind,
+        ref: scrub(source.kind === "repo_url" ? portableUrl(source.repoUrl) : source.kind === "uploaded_file" ? source.fileRef : `intake://${project.id}`, secrets),
+        metadata: scrub(source.metadata, secrets),
+      })),
+      secretRequests: [...new Map(requests.filter((request) => !connectorRefs.has(request.vaultRef)
+        && !object(request.metadata.connector) && (request.status === "requested" || request.status === "available"))
+        .map((request) => [request.name, request])).values()].map((request) => ({
+        id: request.id, name: request.name, status: "requested", metadata: scrub(request.metadata, secrets),
+      })),
+  }));
   const units = await store.listBusinessUnits(businessSystemId);
   const artifacts = await store.listBusinessSystemArtifacts(businessSystemId);
   const conversions = await store.listBusinessConversions(businessSystemId);
   const runs = [];
   for (const run of await store.listBusinessRuns(businessSystemId)) runs.push({ ...run, units: await store.listUnitRuns(run.id) });
+  const { graph, portability: _portability, ...metadata } = system.metadata;
   return {
     schema,
     exportedAt: store.timestamp(),
-    system: { ...system, metadata: scrub(system.metadata, secrets) },
-    graph: scrub(system.metadata.graph ?? fallbackGraph, secrets),
+    system: scrub({ ...system, metadata }, secrets),
+    graphMode: graph === undefined ? "default" : "explicit",
+    graph: scrub(graph ?? fallbackGraph, secrets),
     units: units.map((unit) => scrub(unit, secrets)),
     projects: projectDocuments,
     records: artifacts.map((artifact) => ({ ...(object(scrub(artifact, secrets)) ?? {}), id: artifact.id, projectId: artifact.projectId, sourceId: artifact.sourceId })),
     conversions: conversions.map((conversion) => scrub(conversion, secrets)),
     runs: scrub(runs, secrets),
+    ingress: ingress.map(({ secretRef, ...route }) => scrub({ ...route, enabled: route.enabled || (pendingAcceptance && pendingConnectors.has(secretRef)) }, secrets)),
+    deliveryWebhooks: deliveries.map((item) => {
+      const raw = typeof item.event_types === "string" ? JSON.parse(item.event_types) as unknown : item.event_types;
+      return scrub({
+        id: item.id, projectId: item.project_id ?? undefined, targetUrl: portableUrl(item.target_url),
+        eventTypes: raw, authKind: item.auth_kind, enabled: Boolean(Number(item.enabled)) || (pendingAcceptance && pendingConnectors.has(String(item.secret_ref))),
+        maxAttempts: Number(item.max_attempts), backoffSeconds: Number(item.backoff_seconds), timeoutSeconds: Number(item.timeout_seconds),
+      }, secrets);
+    }),
   };
 }
 
@@ -106,8 +299,9 @@ export async function exportAsyncBusinessSystem(
 export async function importAsyncBusinessSystem(
   store: AsyncBusinessStore,
   document: Json,
-  options: { blobSizes?: ReadonlyMap<string, number>; validateGraph?: (graph: unknown) => string | undefined; transaction?: AsyncStateDatabase; appendEvent?: boolean } = {},
+  options: { blobSizes?: ReadonlyMap<string, number>; validateGraph?: (graph: unknown) => string | undefined; transaction?: AsyncStateDatabase; appendEvent?: boolean; registryRoot?: string; requireAcceptance?: boolean } = {},
 ): Promise<{ id: string; name: string }> {
+  validatePortableBusinessDocument(document, options.validateGraph);
   const source = object(document.system);
   if (document.schema !== schema || typeof source?.name !== "string" || !source.name.trim()) throw new Error("business system document schema or name is invalid");
   const projects = rows(document.projects, "projects");
@@ -115,11 +309,12 @@ export async function importAsyncBusinessSystem(
   const records = rows(document.records, "records");
   const conversions = rows(document.conversions, "conversions");
   const runs = rows(document.runs, "runs");
-  const sourceGraph = document.graph ?? object(source.metadata)?.graph;
-  if (sourceGraph !== undefined && options.validateGraph) {
-    const error = options.validateGraph(sourceGraph);
-    if (error) throw new Error("business system graph is invalid: " + error);
-  }
+  const originalGraph = object(source.metadata)?.graph;
+  const candidateGraph = document.graph ?? originalGraph;
+  const legacyEmpty = document.graphMode === undefined && originalGraph === undefined && units.length > 0
+    && Array.isArray(object(candidateGraph)?.nodes) && !(object(candidateGraph)!.nodes as unknown[]).length
+    && Array.isArray(object(candidateGraph)?.edges) && !(object(candidateGraph)!.edges as unknown[]).length;
+  const sourceGraph = document.graphMode === "default" || legacyEmpty ? undefined : candidateGraph;
   const ids = new Map<string, string>();
   const allocate = (oldId: unknown, newId = store.uuid()): string => {
     if (typeof oldId === "string" && oldId.length > 0) {
@@ -175,9 +370,19 @@ export async function importAsyncBusinessSystem(
     if (error) throw new Error("business system graph is invalid after import: " + error);
   }
   const importRows = async (database: AsyncStateDatabase) => {
-    const { graph: _oldGraph, graph_updated_by: _oldBy, imported_runs: _oldRuns, ...restMetadata } = sourceMetadata;
+    const { graph: _oldGraph, graph_updated_by: _oldBy, imported_runs: _oldRuns, portability: _oldPortability, kernel, ...restMetadata } = sourceMetadata;
+    const portableKernel = object(scrub(kernel, []));
+    const registryRequired = Boolean(portableKernel && !options.registryRoot);
+    const needsAcceptance = options.requireAcceptance || registryRequired;
     await database.query("INSERT INTO business_systems(id,name,description,status,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?)")
-      .run(systemId, source.name, typeof source.description === "string" ? source.description : null, source.status === "archived" ? "archived" : "active", JSON.stringify({ ...(rewrite(restMetadata, ids) as Json), ...(graph === undefined ? {} : { graph, graph_updated_by: "import" }), ...(runs.length ? { imported_runs: rewrite(runs, ids) } : {}) }), now, now);
+      .run(systemId, source.name, typeof source.description === "string" ? source.description : null, source.status === "archived" ? "archived" : "active", JSON.stringify({
+        ...(rewrite(scrub(restMetadata, []), ids) as Json),
+        ...(graph === undefined ? {} : { graph, graph_updated_by: "import" }),
+        ...(portableKernel && options.registryRoot ? { kernel: { ...(rewrite(portableKernel, ids) as Json), registry_root: options.registryRoot } } : {}),
+        ...(registryRequired ? { portable_registry_binding: rewrite(portableKernel, ids) } : {}),
+        ...(needsAcceptance ? { portability: { state: "needs_acceptance" } } : {}),
+        ...(runs.length ? { imported_runs: rewrite(runs, ids) } : {}),
+      }), now, now);
     for (const { project, id: projectId, sources } of projectRows) {
       if (typeof project.name !== "string" || !project.name.trim()) throw new Error("invalid project name");
       await database.query("INSERT INTO projects(id,business_system_id,name,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?)")
@@ -187,7 +392,7 @@ export async function importAsyncBusinessSystem(
         const kind = sourceValue.kind;
         const ref = importedReference(sourceValue.ref, ids);
         await database.query("INSERT INTO project_sources(id,project_id,kind,repo_url,file_ref,local_folder,metadata,created_at) VALUES (?,?,?,?,?,?,?,?)")
-          .run(sourceId, projectId, kind, kind === "repo_url" ? ref : null, kind === "uploaded_file" ? ref : null, null, JSON.stringify(rewrite(object(sourceValue.metadata) ?? {}, ids)), now);
+          .run(sourceId, projectId, kind, kind === "repo_url" ? portableUrl(ref) ?? null : null, kind === "uploaded_file" ? ref ?? null : null, null, JSON.stringify(rewrite(scrub(object(sourceValue.metadata) ?? {}, []), ids)), now);
       }
       for (const request of rows(project.secretRequests, "secret requests")) {
         if (!projectCredentialName(request.name)) throw new Error("invalid project credential name");
@@ -237,15 +442,72 @@ export async function importAsyncBusinessSystem(
         .run(id, systemId, rewritten.kind, rewritten.summary, ["running", "completed", "failed"].includes(String(rewritten.status)) ? String(rewritten.status) : "planned", inputs, outputs,
           businessConversionIdentity(systemId, rewritten.kind, rewritten.summary, inputs, outputs), rewritten.producer ? JSON.stringify(rewritten.producer) : null, JSON.stringify(object(rewritten.metadata) ?? {}), now, now);
     }
+    await importPortableConnectors(database, store, document, systemId, projectIds, now);
+    if (options.appendEvent !== false) await store.appendEventInTransaction(database, "business.system.imported", { businessSystemId: systemId, sourceSchema: schema });
   };
   if (options.transaction) await importRows(options.transaction);
   else await store.transaction(importRows);
-  if (options.appendEvent !== false) await store.appendEvent("business.system.imported", { businessSystemId: systemId, sourceSchema: schema });
   return { id: systemId, name: source.name };
 }
 
 export async function createAsyncBusinessPackage(destination: string, document: Json, root: string, secrets: readonly string[], blob: BlobProvider | undefined) {
-  return createBusinessPackage(destination, document, root, secrets, blob);
+  return createBusinessPackage(destination, JSON.parse(JSON.stringify(document)), root, secrets, blob);
+}
+
+/** Checks the buyer's resources before atomically making the installation runnable. */
+export async function acceptAsyncBusinessSystem(
+  store: AsyncBusinessStore,
+  id: string,
+  secrets: SecretProvider,
+  validate: (system: BusinessSystem) => Promise<{ epoch?: string; admitted: number }>,
+  bindings?: Json,
+): Promise<Json> {
+  const system = await store.getBusinessSystem(id);
+  if (!system) throw new Error("business system was not found");
+  const state = object(system.metadata.portability);
+  if (state?.state === "accepted") return state;
+  if (state?.state !== "needs_acceptance") throw new Error("business system does not have a pending package acceptance");
+  const { portable_registry_binding: missingRegistry, ...metadata } = system.metadata;
+  const kernel = object(metadata.kernel ?? missingRegistry);
+  if (bindings?.registry_root !== undefined && (typeof bindings.registry_root !== "string" || !isAbsolute(bindings.registry_root))) {
+    throw new Error("buyer Registry path must be absolute");
+  }
+  const registry = bindings?.registry_root ?? kernel?.registry_root;
+  if (kernel && typeof registry !== "string") throw new Error("bind a buyer Registry before accepting this business system");
+  if (bindings?.kernel_inputs !== undefined && !object(bindings.kernel_inputs)) throw new Error("Registry inputs must be grouped by port");
+  const buyerMetadata = { ...metadata, ...(kernel ? { kernel: { ...kernel, registry_root: registry,
+    ...(bindings?.kernel_inputs === undefined ? {} : { inputs: bindings.kernel_inputs }) } } : {}) };
+  const projects = await store.listProjects(id);
+  const requests = (await Promise.all(projects.map(({ id }) => store.listSecretRequests(id)))).flat().filter((request) => {
+    const connector = object(request.metadata.connector);
+    return connector ? connector.enabled === true : request.status === "requested" || request.status === "available";
+  });
+  const missing = [];
+  for (const request of requests) {
+    if (request.status !== "available" || !await secrets.has(request.vaultRef)) missing.push(request.name);
+  }
+  if (missing.length) throw new Error("buyer resources must be configured: " + [...new Set(missing)].join(", "));
+  const result = await validate({ ...system, metadata: buyerMetadata });
+  const accepted = { state: "accepted", acceptedAt: store.timestamp(), ...result };
+  return store.transaction(async (db) => {
+    await db.query("UPDATE business_systems SET updated_at=updated_at WHERE id=?").run(id);
+    const row = await db.query<{ metadata: string }>("SELECT metadata FROM business_systems WHERE id=?").get(id);
+    const current = row && JSON.parse(row.metadata) as Json;
+    const currentState = object(current?.portability);
+    if (currentState?.state === "accepted") return currentState;
+    if (!current || JSON.stringify(current) !== JSON.stringify(system.metadata)) throw new Error("business system changed during acceptance");
+    for (const request of requests) {
+      const active = await db.query("SELECT id FROM secret_requests WHERE id=? AND status='available' AND vault_ref=?").get(request.id, request.vaultRef);
+      if (!active) throw new Error("buyer resources changed during acceptance");
+      const connector = object(request.metadata.connector);
+      if (connector?.enabled !== true || typeof connector.id !== "string") continue;
+      if (connector.kind === "ingress") await db.query("UPDATE ingress_routes SET enabled=1 WHERE id=? AND business_system_id=? AND secret_ref=?").run(connector.id, id, request.vaultRef);
+      if (connector.kind === "delivery") await db.query("UPDATE delivery_webhooks SET enabled=1 WHERE id=? AND business_system_id=? AND secret_ref=?").run(connector.id, id, request.vaultRef);
+    }
+    await db.query("UPDATE business_systems SET metadata=?,updated_at=? WHERE id=?").run(JSON.stringify({ ...buyerMetadata, portability: accepted }), store.timestamp(), id);
+    await store.appendEventInTransaction(db, "business.system.accepted", { businessSystemId: id, ...accepted });
+    return accepted;
+  });
 }
 
 export { businessPackageBlob, readBusinessPackage };

@@ -23,6 +23,10 @@ Foreman 轮次流式写入增量回复和耗时状态。用户引用 artifact �
 
 Revision 保持 Machine 和 Operator 的业务身份稳定。Foreman 可以为任一节点创建 revision，选择 future、queued 或 running 范围的 patch 或 restart。restart 终止目标 UnitRun 或 Machine attempt，运行重新进入可派发路径。平台记录目标、原因、范围、状态和生效时间。
 
+异步控制面在同一事务内记录反馈决策及其新 Run、重试、修订和控制变化。重复提交同一反馈决策返回已有结果。关联 Run 的排队、执行和终态更新反馈状态，单独的补丁决策在控制生效后完成。
+
+新 Run 固定可执行单元和对应修订。future 使修订用于新 Run，queued 同时更新现有排队或等待的工位，running 同时更新运行中的目标工位并撤回该工位的领取凭据。旧领取凭据无法完成单元运行或提交产物。同一 Run 内的其他工位继续执行。
+
 ## 生产数据
 
 产物和物料是人类可读的业务记录，稳定引用文件和摘要。UI 把这些记录投影为拓扑、血缘、状态和时间线，不直接向用户展示原始 JSON。

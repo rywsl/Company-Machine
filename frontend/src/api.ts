@@ -1,4 +1,4 @@
-import type { AssetPageData, Bootstrap, BusinessRun, ForemanTurn, Graph, EventRecord, HarnessRecord, HarnessProfile, OperatorBindingView, SecretRecord, StreamEvent, TalkMessage } from "./types";
+import type { AssetPageData, Bootstrap, BusinessRun, BusinessRunSummary, ForemanTurn, Graph, EventRecord, HarnessRecord, HarnessProfile, OperatorBindingView, SecretRecord, StreamEvent, TalkMessage } from "./types";
 
 export type WebScope = { business_system_id?: string; project_id?: string };
 
@@ -55,13 +55,15 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
   return payload as T;
 }
 
-export const getBootstrap = (scope?: WebScope) => api<Bootstrap>(`/api/web/bootstrap?assetLimit=100${scopeQuery(scope)}`);
-export const getGraph = (scope: "factory" | "workarea", workarea?: string) =>
-  api<Graph>(`/api/web/graph?scope=${scope}${workarea ? `&workarea=${encodeURIComponent(workarea)}` : ""}`);
-export const getTalk = (scope?: WebScope) => api<TalkMessage[]>(`/api/web/talk?limit=80${scopeQuery(scope)}`);
+export const getBootstrap = (scope?: WebScope, signal?: AbortSignal) => api<Bootstrap>(`/api/web/bootstrap?assetLimit=100${scopeQuery(scope)}`, { signal });
+export const getGraph = (scope: "factory" | "workarea", workarea?: string, signal?: AbortSignal) =>
+  api<Graph>(`/api/web/graph?scope=${scope}${workarea ? `&workarea=${encodeURIComponent(workarea)}` : ""}`, { signal });
+export const getTalk = (scope?: WebScope, signal?: AbortSignal) => api<TalkMessage[]>(`/api/web/talk?limit=80${scopeQuery(scope)}`, { signal });
 export const getAssetsPage = (olderCursor?: string, signal?: AbortSignal, scope?: WebScope) =>
   api<AssetPageData>(`/api/web/assets/page?limit=100${olderCursor ? `&older=${encodeURIComponent(olderCursor)}` : ""}${scopeQuery(scope)}`, { signal });
-export const getLogs = (scope?: WebScope) => api<EventRecord[]>(`/api/web/logs?limit=100${scopeQuery(scope)}`);
+export const LOG_PAGE_SIZE = 100;
+export const getLogs = (scope?: WebScope, since?: number, signal?: AbortSignal) =>
+  api<EventRecord[]>(`/api/web/logs?limit=${LOG_PAGE_SIZE}${since === undefined ? "" : `&since=${since}`}${scopeQuery(scope)}`, { signal });
 export const getHarnesses = () => api<HarnessRecord[]>("/api/web/harnesses");
 export const configureHarness = (config: Record<string, unknown>) => api<{ profile: HarnessProfile; foreman: Bootstrap["foreman"] }>("/api/web/harnesses/configure", {
   method: "POST",
@@ -97,8 +99,42 @@ export const sendArtifactFeedback = (text: string, artifactRef: string, scope?: 
 export const cancelForemanTurn = (id: string) =>
   api<{ foremanTurn: ForemanTurn }>(`/api/v1/foreman/inbox/${encodeURIComponent(id)}/cancel`, { method: "POST" });
 
-export const getBusinessRuns = (systemId: string) =>
-  api<BusinessRun[]>(`/api/v1/business-systems/${encodeURIComponent(systemId)}/runs`);
+export async function getBusinessRuns(systemId: string, signal?: AbortSignal): Promise<BusinessRunSummary[]> {
+  const result = await api<BusinessRunSummary[] | { items: BusinessRunSummary[] }>(`/api/v1/business-systems/${encodeURIComponent(systemId)}/runs`, { signal });
+  return Array.isArray(result) ? result : result.items;
+}
+export const getBusinessRun = (runId: string, signal?: AbortSignal) =>
+  api<BusinessRun>(`/api/v1/runs/${encodeURIComponent(runId)}`, { signal });
+
+async function downloadFile(path: string, name: string, fallback: string, showServerError = false): Promise<void> {
+  const target = new URL(path, window.location.origin);
+  if (target.origin !== window.location.origin) throw new Error("文件下载地址无效");
+  const response = await fetch(target, { headers: authHeaders(), redirect: "error" });
+  if (!response.ok) {
+    const payload = showServerError ? await response.json().catch(() => null) : null;
+    throw new ApiError(typeof payload?.message === "string" ? payload.message : fallback, response.status, payload);
+  }
+  const href = URL.createObjectURL(await response.blob());
+  const link = document.createElement("a");
+  link.href = href;
+  link.download = name;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(href), 30_000);
+}
+
+export const downloadAssetFile = (path: string, name: string) => downloadFile(path, name, "无法下载资产文件");
+export const downloadBusinessPackage = (systemId: string) =>
+  downloadFile(`/api/v1/business-systems/${encodeURIComponent(systemId)}/package`, "business.mao.tar", "无法导出业务包", true);
+export const importBusinessPackage = (file: File) =>
+  api<{ system: { id: string; name: string }; acceptance: "needs_acceptance" }>("/api/v1/business-systems/import-package", {
+    method: "POST", headers: { "Content-Type": "application/x-tar" }, body: file,
+  });
+export const acceptBusinessPackage = (systemId: string, bindings: { registry_root?: string; kernel_inputs?: unknown }) =>
+  api<{ state: "accepted"; admitted: number }>(`/api/v1/business-systems/${encodeURIComponent(systemId)}/accept`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(bindings),
+  });
 
 export const createBusinessRun = (systemId: string, inputs: string[] = []) =>
   api<BusinessRun>(`/api/v1/business-systems/${encodeURIComponent(systemId)}/runs`, {
@@ -160,6 +196,7 @@ export function subscribeToEvents(
   onEvent: (event: StreamEvent) => void,
   onError?: (detail?: { fatal?: boolean; status?: number }) => void,
   cursor?: string,
+  scope?: WebScope,
 ): () => void {
   const controller = new AbortController();
   let closed = false;
@@ -183,6 +220,7 @@ export function subscribeToEvents(
     if (!data.length) return;
     try {
       const payload = JSON.parse(data.join("\n")) as Record<string, unknown>;
+      if (id && nextCursor && /^\d+$/.test(id) && /^\d+$/.test(nextCursor) && Number(id) <= Number(nextCursor)) return;
       if (id) nextCursor = id;
       retryDelayMs = 1_000;
       onEvent({ id: id || undefined, type: event, data: payload, at: typeof payload.at === "string" ? payload.at : undefined });
@@ -190,7 +228,7 @@ export function subscribeToEvents(
   };
   const connect = () => {
     if (closed) return;
-    const query = nextCursor ? `?cursor=${encodeURIComponent(nextCursor)}` : "";
+    const query = `?cursor=${encodeURIComponent(nextCursor ?? "0")}${scopeQuery(scope)}`;
     void fetch(`/api/v1/events${query}`, { headers: { ...authHeaders(), Accept: "text/event-stream" }, signal: controller.signal }).then(async (response) => {
     if (!response.ok || !response.body) {
       const clientError = response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429;

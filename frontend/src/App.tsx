@@ -16,11 +16,13 @@ import {
   type ReactFlowInstance,
   type Viewport,
 } from "@xyflow/react";
-import { ApiError, cancelBusinessRun, cancelForemanTurn, configureHarness, createBusinessRun, dispatchBusinessRun, ensureRuntime, getAssetsPage, getBootstrap, getBusinessRuns, getGraph, getLogs, getTalk, markProjectResourceReady, putProjectSecret, retryBusinessRun, sendArtifactFeedback, sendTalk, submitProjectIntake, subscribeToEvents, verifyHarness, type WebScope } from "./api";
+import { ApiError, LOG_PAGE_SIZE, cancelBusinessRun, cancelForemanTurn, configureHarness, createBusinessRun, dispatchBusinessRun, downloadAssetFile, ensureRuntime, getAssetsPage, getBootstrap, getBusinessRun, getBusinessRuns, getGraph, getLogs, getTalk, markProjectResourceReady, putProjectSecret, retryBusinessRun, sendArtifactFeedback, sendTalk, submitProjectIntake, subscribeToEvents, verifyHarness, type WebScope } from "./api";
 import { OperatorBindingForm } from "./OperatorBindingForm";
 import { WorkareaConversions } from "./WorkareaConversions";
+import { WorkareaGraphReleases } from "./WorkareaGraphReleases";
+import { BusinessPackageExport, BusinessPackagePanel } from "./WorkareaBusinessPackage";
 import { describeOperatorHarnessMismatch, operatorHarnessMismatch } from "./operator-harness";
-import type { AssetPageData, AssetRecord, Bootstrap, BusinessRun, DependencyStatus, EventRecord, ForemanTurn, Graph, GraphNode, HarnessProfile, LayoutGraph, LayoutState, OperatorBindingView, Page, Scope, SecretRecord, StorageProviderStatus, TalkMessage } from "./types";
+import type { AssetPageData, AssetRecord, Bootstrap, BusinessRun, BusinessRunSummary, DependencyStatus, EventRecord, ForemanTurn, Graph, GraphNode, HarnessProfile, LayoutGraph, LayoutState, OperatorBindingView, Page, Scope, SecretRecord, StorageProviderStatus, TalkMessage } from "./types";
 
 type FlowNodeData = { source: GraphNode };
 type FlowNode = Node<FlowNodeData>;
@@ -62,7 +64,17 @@ function semanticEntries(value: Record<string, unknown> | undefined): Array<[str
 }
 function graphKey(graph: Graph | null): string { return graph ? `${graph.scope}:${graph.id}` : "factory:factory"; }
 function graphLayout(layout: LayoutState, graph: Graph): LayoutGraph { return layout.graphs?.[graphKey(graph)] ?? { nodes: {}, viewport: { x: 0, y: 0, zoom: 1 } }; }
-function makeFlowNodes(graph: Graph, layout: LayoutState): FlowNode[] { const saved = graphLayout(layout, graph); return graph.nodes.map((source) => ({ id: source.id, type: source.type, position: saved.nodes[source.id] ?? source.position, data: { source }, draggable: true, selectable: true })); }
+function makeFlowNodes(graph: Graph, layout: LayoutState): FlowNode[] {
+  const saved = graphLayout(layout, graph);
+  return graph.nodes.map((source, index) => {
+    const position = saved.nodes[source.id] ?? source.position;
+    return {
+      id: source.id, type: source.type,
+      position: Number.isFinite(position?.x) && Number.isFinite(position?.y) ? position : { x: 80 + (index % 3) * 270, y: 80 + Math.floor(index / 3) * 150 },
+      data: { source }, draggable: true, selectable: true,
+    };
+  });
+}
 
 function edgeColor(kind: string): string { if (kind === "condition") return "#8a71e7"; if (kind === "default") return "#6e8795"; if (kind === "aggregate") return "#a7b6be"; return "#6390c8"; }
 function makeFlowEdges(graph: Graph): Edge[] { return graph.edges.map((edge) => { const color = edgeColor(edge.kind); return { id: edge.id, source: edge.source, target: edge.target, type: "smoothstep", animated: edge.status === "running", label: edge.condition || undefined, labelStyle: { fill: "#6c7a84", fontSize: 10, fontWeight: 600 }, labelBgStyle: { fill: "#f8fafb", fillOpacity: 0.96, color: "#dce4e8" }, labelBgPadding: [6, 3], labelBgBorderRadius: 5, style: { stroke: color, strokeWidth: edge.kind === "condition" ? 1.8 : 1.45 }, markerEnd: { type: MarkerType.ArrowClosed, color } }; }); }
@@ -101,11 +113,18 @@ function ErrorBanner({ message, onRetry }: { message: string; onRetry: () => voi
 function MetricCard({ label, value, note, tone }: { label: string; value: string | number; note: string; tone: string }): ReactElement { return <div className="metric-card"><span className="eyebrow">{label}</span><strong className={`metric-value ${tone}`}>{value}</strong><small>{note}</small></div>; }
 function SummaryItem({ label, value }: { label: string; value: string }): ReactElement { return <div><span>{label}</span><strong>{value}</strong></div>; }
 function EmptyState({ text }: { text: string }): ReactElement { return <div className="empty-state">{text}</div>; }
-function Dashboard({ bootstrap, onCompose, onIntake, onSecrets, onConstitution, onWorkarea, onForemanConfig }: { bootstrap: Bootstrap; onCompose: () => void; onIntake: () => void; onSecrets: () => void; onConstitution: () => void; onWorkarea: (id: string) => void; onForemanConfig: () => void }): ReactElement {
-  const status = bootstrap.status ?? {}; const runs = status.runs; const active = runs ? Number(runs.RUNNING ?? 0) + Number(runs.PENDING ?? 0) : undefined; const alerts = status.alerts; const exceptions = alerts ? alerts.length : undefined; const secrets = bootstrap.secrets ?? []; const configuredSecrets = secrets.filter((item) => item.configured).length; const factory = bootstrap.graph.factory;
-  return <section className="page dashboard-page"><div className="page-heading"><div><span className="eyebrow">FACTORY OVERVIEW</span><h1>看板</h1><p>工厂由 Foreman 驱动，人管理边界和方向。</p></div><div className="compose-actions"><button className="secondary-button" onClick={onIntake}>导入项目</button><ConnectionState state={bootstrap.connection.state} message={bootstrap.connection.message} /></div></div>
+function Dashboard({ bootstrap, onCompose, onIntake, onImportPackage, onSecrets, onConstitution, onWorkarea, onForemanConfig }: { bootstrap: Bootstrap; onCompose: () => void; onIntake: () => void; onImportPackage: () => void; onSecrets: () => void; onConstitution: () => void; onWorkarea: (id: string) => void; onForemanConfig: () => void }): ReactElement {
+  const status = bootstrap.status ?? {};
+  const runs = status.runs;
+  const active = runs ? (runs.running ?? runs.RUNNING ?? 0) + (runs.queued ?? runs.PENDING ?? 0) : undefined;
+  const completed = runs ? (runs.completed ?? runs.SUCCEEDED ?? 0) : undefined;
+  const exceptions = status.alerts?.length ?? (runs ? runs.failed ?? runs.FAILED ?? 0 : undefined);
+  const secrets = bootstrap.secrets ?? [];
+  const configuredSecrets = secrets.filter((item) => item.configured).length;
+  const factory = bootstrap.graph.factory;
+  return <section className="page dashboard-page"><div className="page-heading"><div><span className="eyebrow">FACTORY OVERVIEW</span><h1>看板</h1><p>工厂由 Foreman 驱动，人管理边界和方向。</p></div><div className="compose-actions">{bootstrap.businessPackages?.import && <button className="secondary-button" onClick={onImportPackage}>导入业务包</button>}<button className="secondary-button" onClick={onIntake}>导入项目</button><ConnectionState state={bootstrap.connection.state} message={bootstrap.connection.message} /></div></div>
     {!bootstrap.foreman.configured && <div className="setup-banner"><div><strong>先配置厂长 Harness</strong><span>Foreman 是本项目的自治入口，缺少配置时会主动提出后续依赖。</span></div><button className="primary-button" onClick={onForemanConfig}>进入编排配置</button></div>}
-    <div className="metric-grid"><MetricCard label="当前运行" value={active === undefined ? "待观测" : active} note={active === undefined ? "后端未提供运行汇总" : active ? "正在由员工处理" : "当前无运行"} tone={active === undefined ? "blue" : "running"} /><MetricCard label="自治完成" value="待观测" note="等待运行事实汇总" tone="blue" /><MetricCard label="厂区" value={factory.nodes.length} note="从现有执行图聚合" tone="violet" /><MetricCard label="异常" value={exceptions === undefined ? "待观测" : exceptions} note={exceptions === undefined ? "后端未提供异常汇总" : exceptions ? "进入日志上下文" : "Foreman 当前可继续"} tone={exceptions === undefined ? "blue" : exceptions ? "bad" : "good"} /><button className="metric-card metric-action" onClick={onSecrets}><span className="eyebrow">项目资源</span><strong className="metric-value violet">{configuredSecrets}/{secrets.length}</strong><small>查看项目资源请求</small></button></div>
+    <div className="metric-grid"><MetricCard label="当前运行" value={active ?? "待观测"} note={active === undefined ? "后端未提供运行汇总" : active ? "运行中或排队" : "当前无运行"} tone={active === undefined ? "blue" : "running"} /><MetricCard label="完成运行" value={completed ?? "待观测"} note="已完成的业务运行" tone="blue" /><MetricCard label="厂区" value={factory.nodes.length} note="从现有执行图聚合" tone="violet" /><MetricCard label="异常" value={exceptions ?? "待观测"} note={status.alerts ? "当前告警" : runs ? "失败的业务运行" : "等待异常汇总"} tone={exceptions === undefined ? "blue" : exceptions ? "bad" : "good"} /><button className="metric-card metric-action" onClick={onSecrets}><span className="eyebrow">项目资源</span><strong className="metric-value violet">{configuredSecrets}/{secrets.length}</strong><small>查看项目资源请求</small></button></div>
     <div className="dashboard-columns"><section className="panel overview-panel"><div className="panel-head"><div><span className="eyebrow">WORKAREAS</span><h2>厂区</h2></div><button className="text-button" onClick={onCompose}>打开编排 <span>→</span></button></div>{factory.nodes.length ? <div className="workarea-list">{factory.nodes.map((node) => <button className="workarea-row" key={node.id} onClick={() => onWorkarea(node.id)}><span className={`status-ring ${statusTone(node.status)}`} /><span className="row-main"><strong>{node.label}</strong><small>{display(node.metadata?.brief, "现有执行图聚合")}</small></span><span className={`row-state ${statusTone(node.status)}`}>{statusLabel(node.status)}</span><span className="chevron">›</span></button>)}</div> : <EmptyState text="当前 Registry 没有可展示的厂区。" />}</section>
       <section className="panel boundary-panel"><div className="panel-head"><div><span className="eyebrow">HUMAN BOUNDARY</span><h2>厂长边界</h2></div><span className="signal good" /></div><p>人决定工厂方向。厂长管理工位和业务流程，项目只申请运行所需的密钥。</p><div className="boundary-chain"><span>人</span><b>→</b><span>Foreman</span><b>→</b><span>Operator</span><b>→</b><span>Machine</span></div><button className="boundary-action" onClick={onConstitution}><span><strong>宪法</strong><small>{display(bootstrap.constitution.version, "未配置")} · {display(bootstrap.constitution.status, "边界状态未知")}</small></span><b>›</b></button></section></div>
     <section className="panel recent-panel"><div className="panel-head"><div><span className="eyebrow">RECENT ACTIVITY</span><h2>最近运行</h2></div><button className="text-button" onClick={onCompose}>进入编排</button></div><div className="recent-strip"><SummaryItem label="最近日志" value={`${bootstrap.logs.length} 条`} /><SummaryItem label="资产" value={`${bootstrap.assetTotal ?? bootstrap.assets.length} 项`} /><SummaryItem label="Foreman" value={bootstrap.foreman.configured ? "可用" : "待配置"} /><SummaryItem label="宪法" value={display(bootstrap.constitution.version, "未配置")} /></div></section></section>;
@@ -443,10 +462,61 @@ function ForemanPanel({ open, bootstrap, talk, turns, activity, onConfigureForem
 
 const businessRunLabels: Record<string, string> = {
   queued: "排队中", running: "运行中", completed: "已完成", failed: "失败", cancelled: "已取消",
+  blocked: "已阻塞", waiting_resources: "等待资源",
 };
 
-function BusinessRunsPanel({ businessSystemId, revision, bootstrap }: { businessSystemId: string; revision: number; bootstrap: Bootstrap }): ReactElement {
-  const [runs, setRuns] = useState<BusinessRun[]>([]);
+function BusinessRunDetails({ run, revision, assets, onClose, onOpenAsset }: {
+  run: BusinessRunSummary;
+  revision: number;
+  assets: AssetRecord[];
+  onClose: () => void;
+  onOpenAsset: (asset: AssetRecord) => void;
+}): ReactElement {
+  const [details, setDetails] = useState<BusinessRun>();
+  const [error, setError] = useState("");
+  const latest = details ?? run;
+  const refresh = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const next = await getBusinessRun(run.id, signal);
+      if (signal?.aborted) return;
+      setDetails(next);
+      setError("");
+    } catch (cause) {
+      if (!signal?.aborted) setError(cause instanceof Error ? cause.message : "无法读取运行详情");
+    }
+  }, [run.id]);
+  useEffect(() => {
+    const controller = new AbortController();
+    void refresh(controller.signal);
+    return () => controller.abort();
+  }, [refresh, revision, run.status, run.updatedAt]);
+  const materialRefs = (label: string, refs: string[]) => <div className="context-line">
+    <span>{label}</span>
+    {refs.length ? <ul className="check-list">{refs.map((ref) => {
+      const asset = assets.find((item) => item.ref === ref || `${item.record_type}://${item.id}` === ref);
+      return <li key={ref} className="breakable">{asset
+        ? <button className="text-button" onClick={() => { onClose(); onOpenAsset(asset); }}>{assetTitle(asset)}</button>
+        : <span>{ref}</span>}</li>;
+    })}</ul> : <strong>—</strong>}
+  </div>;
+  return <DetailDrawer title="业务运行详情" eyebrow="BUSINESS RUN" onClose={onClose}>
+    <div className="context-line"><span>状态</span><strong>{businessRunLabels[latest.status] ?? latest.status}</strong></div>
+    <div className="context-line"><span>运行标识</span><strong className="breakable">{latest.id}</strong></div>
+    <div className="context-line"><span>触发方式</span><strong>{latest.trigger}</strong></div>
+    {error && <div role="status" className="context-note">{error}<button className="text-button" onClick={() => void refresh()}>重试</button></div>}
+    {!latest.units && !error && <p role="status">正在读取运行单元…</p>}
+    {latest.units?.map((unit) => <details key={unit.id} className="detail-collapse" open={Boolean(unit.error)}>
+      <summary>{unit.unitId} · {businessRunLabels[unit.status] ?? unit.status}</summary>
+      {unit.error && <div className="context-note breakable">{unit.error === operatorHarnessMismatch ? describeOperatorHarnessMismatch() : unit.error}</div>}
+      {materialRefs("输入", unit.inputs)}
+      {materialRefs("产物", unit.outputs)}
+    </details>)}
+  </DetailDrawer>;
+}
+
+function BusinessRunsPanel({ businessSystemId, revision, bootstrap, onOpenAsset }: { businessSystemId: string; revision: number; bootstrap: Bootstrap; onOpenAsset: (asset: AssetRecord) => void }): ReactElement {
+  const [runs, setRuns] = useState<BusinessRunSummary[]>([]);
+  const [openRunId, setOpenRunId] = useState<string>();
   const [selectedInputs, setSelectedInputs] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState("");
@@ -454,7 +524,7 @@ function BusinessRunsPanel({ businessSystemId, revision, bootstrap }: { business
   const refresh = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
     try {
-      const next = await getBusinessRuns(businessSystemId);
+      const next = await getBusinessRuns(businessSystemId, signal);
       if (!signal?.aborted) { setRuns(next); setMessage(""); }
     } catch (error) {
       if (!signal?.aborted) setMessage(error instanceof Error ? error.message : "运行状态读取失败");
@@ -470,7 +540,7 @@ function BusinessRunsPanel({ businessSystemId, revision, bootstrap }: { business
     return () => { controller.abort(); window.clearInterval(timer); };
   }, [refresh, revision]);
 
-  const runAction = async (action: "dispatch" | "cancel" | "retry", run: BusinessRun) => {
+  const runAction = async (action: "dispatch" | "cancel" | "retry", run: BusinessRunSummary) => {
     setMessage("");
     try {
       if (action === "dispatch") await dispatchBusinessRun(run.id);
@@ -500,6 +570,7 @@ function BusinessRunsPanel({ businessSystemId, revision, bootstrap }: { business
   const materials = bootstrap.assets
     .filter((asset) => asset.business_system_id === businessSystemId && asset.record_type === "material")
     .map((asset) => ({ ...asset, inputRef: asset.ref ?? `material://${asset.id}` }));
+  const openRun = runs.find(({ id }) => id === openRunId);
   return <section className="panel business-runs-panel">
     <div className="panel-head"><div><span className="eyebrow">BUSINESS RUNS</span><h2>业务运行</h2></div><button type="button" className="secondary-button" onClick={() => void create()} disabled={loading}>开始运行</button></div>
     {materials.length > 0 && <details className="detail-collapse business-run-inputs">
@@ -513,7 +584,7 @@ function BusinessRunsPanel({ businessSystemId, revision, bootstrap }: { business
     {runs.length === 0 && !loading ? <EmptyState text="当前厂区还没有运行记录。" /> : <div className="business-run-list">{runs.slice(-8).reverse().map((run) => {
       const active = run.status === "queued" || run.status === "running";
       const label = businessRunLabels[run.status] ?? "待观测";
-      const mismatchedUnits = run.units.filter(({ error }) => error === operatorHarnessMismatch);
+      const mismatchedUnits = run.units?.filter(({ error }) => error === operatorHarnessMismatch) ?? [];
       return <div className="business-run-row" key={run.id}>
         <div>
           <strong>{label}</strong><small>{run.id}</small>
@@ -521,14 +592,16 @@ function BusinessRunsPanel({ businessSystemId, revision, bootstrap }: { business
             {describeOperatorHarnessMismatch()} {mismatchedUnits.map(({ unitId }) => unitId).join("、")}
           </small>}
         </div>
-        <span className={`status-badge ${run.status === "completed" ? "good" : run.status === "failed" ? "bad" : "warn"}`}>{run.units.length} 个单元</span>
+        {run.units && <span className={`status-badge ${run.status === "completed" ? "good" : run.status === "failed" ? "bad" : "warn"}`}>{run.units.length} 个单元</span>}
         <div className="business-run-actions">
+          <button type="button" className="text-button" onClick={() => setOpenRunId(run.id)}>详情</button>
           {run.status === "queued" && <button type="button" className="text-button" onClick={() => void runAction("dispatch", run)}>派发</button>}
           {active && <button type="button" className="text-button" onClick={() => void runAction("cancel", run)}>取消</button>}
           {run.status === "failed" && <button type="button" className="text-button" onClick={() => void runAction("retry", run)}>重试</button>}
         </div>
       </div>;
     })}</div>}
+    {openRun && <BusinessRunDetails key={openRun.id} run={openRun} revision={revision} assets={bootstrap.assets} onOpenAsset={onOpenAsset} onClose={() => setOpenRunId(undefined)} />}
     {(improvements.length > 0 || revisions.length > 0 || controls.length > 0 || signals.length > 0) && <div className="runtime-observation">
       <div className="panel-head"><div><span className="eyebrow">FOREMAN CHANGES</span><h3>产线调整</h3></div></div>
       {improvements.length > 0 && <div className="runtime-group"><strong>产物反馈</strong>{improvements.map((item) => <div className="runtime-row" key={item.id}><span>{item.feedback}</span><small>{item.decision ? `Foreman 已决定：${item.decision}` : "等待 Foreman 决定"} · {item.status}</small></div>)}</div>}
@@ -551,9 +624,9 @@ function NodeDetail({ node, bootstrap, onConfigureOperator, onBindingSaved, onCl
   return <aside className="detail-panel"><button className="icon-button" onClick={onClose} aria-label="关闭节点详情">×</button><span className="eyebrow">{operator ? "OPERATOR" : machine ? "MACHINE" : "WORKAREA"}</span><h2>{node.label}</h2><div className="detail-status"><span className={`status-dot ${statusTone(node.status)}`} /><strong>{statusLabel(node.status)}</strong><small>{display(metadata.recent_status, "最近状态待观测")}</small></div><div className="context-line"><span>输入</span><strong>{display(metadata.inputs, "由 Operator 管理")}</strong></div><div className="context-line"><span>输出</span><strong>{display(metadata.outputs, "由项目配置决定")}</strong></div>{(operator || machine) && <><div className="context-line"><span>项目摘要</span><strong>{display(metadata.project_summary ?? metadata.project, "由项目配置决定")}</strong></div><div className="context-line"><span>内部步骤</span><strong>{display(metadata.step_count, "0")}</strong></div></>}{operator && <>{node.operatorBinding ? <OperatorBindingForm key={node.id} unitId={node.id} binding={node.operatorBinding} harnesses={bootstrap.harnesses} profiles={bootstrap.harness_profiles ?? []} onConfigure={onConfigureOperator} onSaved={onBindingSaved} /> : <div className="detail-section"><span className="eyebrow">HARNESS CLI</span><div className="config-summary"><strong>{profile ? `${profile.runtime} · ${profile.model}` : "未配置"}</strong><small>{profile?.api_key_configured ? "API key 已配置" : "API key 待配置"} · {display(profile?.verification?.state, "未验证")}</small></div><button className="secondary-button" onClick={() => onConfigureOperator(harness || undefined)}>打开完整配置</button></div>}<div className="context-line"><span>职责</span><strong>{display(metadata.project, "由 Operator 与 Foreman 管理")}</strong></div><div className="context-line"><span>交付判断</span><strong>{display(metadata.delivery, "由 Foreman、Operator 和项目配置判断")}</strong></div></>}{machine && <><div className="context-line"><span>真实 Machine</span><strong>{display(metadata.machine_count, "0")}</strong></div><div className="context-line"><span>项目工具</span><strong>{display(metadata.project, "待识别")}</strong></div><div className="context-line"><span>Git 地址</span><strong className="mono breakable">{display(metadata.repos ?? metadata.repo, "未提供")}</strong></div><div className="context-line"><span>工作流文件</span><strong>{display(metadata.workflows ?? metadata.workflow, "由项目配置决定")}</strong></div><div className="context-note">{display(metadata.delivery, "Machine 是否承担交付由 Foreman、Operator 和项目配置判断")}</div></>}{node.type === "workarea" && <><div className="context-line"><span>活动节点</span><strong>{display(metadata.active, "0")}</strong></div><div className="context-line"><span>最近输出</span><strong>{display(metadata.latest, "暂无")}</strong></div></>}{internalSteps.length > 0 && <details className="detail-collapse" open><summary>内部步骤上下文</summary><ul className="check-list">{internalSteps.map((step, index) => <li key={`${display(step.name, "step")}-${index}`}><strong>{display(step.name, "未命名步骤")}</strong><small>{display(step.station, "未声明工位")} · {display(step.status, "待观测")}</small></li>)}</ul></details>}<details className="detail-collapse"><summary>节点标识与运行上下文</summary><div className="semantic-list"><div className="context-line"><span>节点标识</span><strong className="mono breakable">{node.id}</strong></div><div className="context-line"><span>所属图层</span><strong className="mono breakable">{node.group}</strong></div>{semanticEntries(metadata).map(([key, value]) => <div className="context-line" key={key}><span>{key}</span><strong>{value}</strong></div>)}</div></details></aside>;
 }
 
-function ComposePage({ bootstrap, graph, scope, layout, foremanOpen, selected, talk, foremanTurns, foremanActivity, runRevision, onCancelTalk, harnessConfigRole, harnessConfigRuntime, onToggleForeman, onBack, onLayout, onSelect, onOpenWorkarea, onConfigureForeman, onConfigureOperator, onBindingSaved, onCloseHarnessConfig, onHarnessProfileSaved, onSendTalk, onOpenSecret, onAddProject, materialConversions }: { bootstrap: Bootstrap; graph: Graph; scope: Scope; layout: LayoutState; foremanOpen: boolean; selected: GraphNode | null; talk: TalkMessage[]; foremanTurns: Record<string, ForemanTurn>; foremanActivity: Record<string, string>; runRevision: number; onCancelTalk: (id: string) => Promise<void>; harnessConfigRole: "operator" | "foreman" | null; harnessConfigRuntime: string; onToggleForeman: () => void; onBack: () => void; onLayout: (graph: Graph, nodes: FlowNode[], viewport: Viewport) => void; onSelect: (node: GraphNode | null) => void; onOpenWorkarea: (id: string) => void; onConfigureForeman: () => void; onConfigureOperator: (runtime?: string) => void; onBindingSaved: (unitId: string, binding: OperatorBindingView) => void; onCloseHarnessConfig: () => void; onHarnessProfileSaved: (profile: HarnessProfile, foreman: Bootstrap["foreman"]) => void; onSendTalk: (text: string) => Promise<void>; onOpenSecret: (request: SecretRecord) => void; onAddProject: () => void; materialConversions: ReactNode }): ReactElement {
+function ComposePage({ bootstrap, graph, scope, layout, foremanOpen, selected, talk, foremanTurns, foremanActivity, runRevision, onCancelTalk, harnessConfigRole, harnessConfigRuntime, onToggleForeman, onBack, onLayout, onSelect, onOpenWorkarea, onConfigureForeman, onConfigureOperator, onBindingSaved, onCloseHarnessConfig, onHarnessProfileSaved, onSendTalk, onOpenSecret, onOpenAsset, onAddProject, onGraphPublished, onAcceptPackage, materialConversions }: { bootstrap: Bootstrap; graph: Graph; scope: Scope; layout: LayoutState; foremanOpen: boolean; selected: GraphNode | null; talk: TalkMessage[]; foremanTurns: Record<string, ForemanTurn>; foremanActivity: Record<string, string>; runRevision: number; onCancelTalk: (id: string) => Promise<void>; harnessConfigRole: "operator" | "foreman" | null; harnessConfigRuntime: string; onToggleForeman: () => void; onBack: () => void; onLayout: (graph: Graph, nodes: FlowNode[], viewport: Viewport) => void; onSelect: (node: GraphNode | null) => void; onOpenWorkarea: (id: string) => void; onConfigureForeman: () => void; onConfigureOperator: (runtime?: string) => void; onBindingSaved: (unitId: string, binding: OperatorBindingView) => void; onCloseHarnessConfig: () => void; onHarnessProfileSaved: (profile: HarnessProfile, foreman: Bootstrap["foreman"]) => void; onSendTalk: (text: string) => Promise<void>; onOpenSecret: (request: SecretRecord) => void; onOpenAsset: (asset: AssetRecord) => void; onAddProject: () => void; onGraphPublished: () => void; onAcceptPackage: () => void; materialConversions: ReactNode }): ReactElement {
   const isBusinessSystem = scope === "workarea" && graph.metadata?.projection !== "web_read_model.registry_line";
-  return <section className="compose-page"><div className="compose-head"><div><span className="eyebrow">{scope === "factory" ? "FACTORY TOPOLOGY" : "WORKAREA TOPOLOGY"}</span><h1>{scope === "factory" ? "工厂" : graph.title}</h1><p>{scope === "factory" ? "厂区是现有执行图的聚合节点。双击进入内部。" : isBusinessSystem ? "每个项目有自己的 Operator 和 Machine。" : "Registry Line 的 Station、Machine 与运行状态。"}</p></div><div className="compose-actions">{scope === "workarea" && <><button className="secondary-button" onClick={onBack}>← 返回工厂</button>{isBusinessSystem && <><button className="secondary-button" onClick={onAddProject}>添加项目</button>{materialConversions}</>}</>}<button className={`foreman-toggle ${foremanOpen ? "active" : ""}`} onClick={onToggleForeman}><span className={`status-dot ${bootstrap.foreman.configured ? "good" : "warn"}`} />{foremanOpen ? "隐藏厂长" : "打开厂长"}</button></div></div><div className="compose-body"><CanvasView graph={graph} layout={layout} onLayout={onLayout} onSelect={onSelect} onOpenWorkarea={onOpenWorkarea} />{isBusinessSystem && <BusinessRunsPanel businessSystemId={graph.id} revision={runRevision} bootstrap={bootstrap} />}{foremanOpen && <ForemanPanel open={foremanOpen} bootstrap={bootstrap} talk={talk} turns={foremanTurns} activity={Object.values(foremanActivity).at(-1) ?? ""} onCancel={onCancelTalk} onConfigureForeman={onConfigureForeman} onClose={onToggleForeman} onSend={onSendTalk} onOpenSecret={onOpenSecret} />}{selected && !harnessConfigRole && <NodeDetail node={selected} bootstrap={bootstrap} onConfigureOperator={onConfigureOperator} onBindingSaved={onBindingSaved} onClose={() => onSelect(null)} />}{harnessConfigRole && <HarnessConfigPanel open role={harnessConfigRole} bootstrap={bootstrap} initialRuntime={harnessConfigRuntime} onClose={onCloseHarnessConfig} onSaved={onHarnessProfileSaved} />}</div></section>;
+  return <section className="compose-page"><div className="compose-head"><div><span className="eyebrow">{scope === "factory" ? "FACTORY TOPOLOGY" : "WORKAREA TOPOLOGY"}</span><h1>{scope === "factory" ? "工厂" : graph.title}</h1><p>{scope === "factory" ? "厂区是现有执行图的聚合节点。双击进入内部。" : isBusinessSystem ? "每个项目有自己的 Operator 和 Machine。" : "Registry Line 的 Station、Machine 与运行状态。"}</p></div><div className="compose-actions">{scope === "workarea" && <><button className="secondary-button" onClick={onBack}>← 返回工厂</button>{isBusinessSystem && <><button className="secondary-button" onClick={onAddProject}>添加项目</button>{materialConversions}{bootstrap.businessPackages?.export.includes(graph.id) && <BusinessPackageExport key={graph.id} systemId={graph.id} />}{(graph.metadata?.portability as { state?: string } | undefined)?.state === "needs_acceptance" && <><span className="row-state warn">待买方验收</span>{bootstrap.businessPackages?.accept.includes(graph.id) && <button className="secondary-button" onClick={onAcceptPackage}>买方验收</button>}</>}<WorkareaGraphReleases key={graph.id} graph={graph} positions={graphLayout(layout, graph).nodes} onPublished={onGraphPublished} /></>}</>}<button className={`foreman-toggle ${foremanOpen ? "active" : ""}`} onClick={onToggleForeman}><span className={`status-dot ${bootstrap.foreman.configured ? "good" : "warn"}`} />{foremanOpen ? "隐藏厂长" : "打开厂长"}</button></div></div><div className="compose-body"><CanvasView graph={graph} layout={layout} onLayout={onLayout} onSelect={onSelect} onOpenWorkarea={onOpenWorkarea} />{isBusinessSystem && <BusinessRunsPanel key={graph.id} businessSystemId={graph.id} revision={runRevision} bootstrap={bootstrap} onOpenAsset={onOpenAsset} />}{foremanOpen && <ForemanPanel open={foremanOpen} bootstrap={bootstrap} talk={talk} turns={foremanTurns} activity={Object.values(foremanActivity).at(-1) ?? ""} onCancel={onCancelTalk} onConfigureForeman={onConfigureForeman} onClose={onToggleForeman} onSend={onSendTalk} onOpenSecret={onOpenSecret} />}{selected && !harnessConfigRole && <NodeDetail node={selected} bootstrap={bootstrap} onConfigureOperator={onConfigureOperator} onBindingSaved={onBindingSaved} onClose={() => onSelect(null)} />}{harnessConfigRole && <HarnessConfigPanel open role={harnessConfigRole} bootstrap={bootstrap} initialRuntime={harnessConfigRuntime} onClose={onCloseHarnessConfig} onSaved={onHarnessProfileSaved} />}</div></section>;
 }
 
 function IntakePanel({ system, onClose, onSaved }: { system?: { id: string; title: string }; onClose: () => void; onSaved: () => Promise<void> }): ReactElement {
@@ -775,20 +848,30 @@ function SecretDrawer({ secret, requests, onSelect, onClose, onSaved }: { secret
 const artifactFileDownload = /^\/api\/v1\/projects\/[a-z0-9][a-z0-9_.-]*\/artifacts\/[a-z0-9][a-z0-9_.-]*\/files\/sha256(?::|%3a)[a-f0-9]{64}$/i;
 
 function AssetFiles({ files }: { files: NonNullable<AssetRecord["files"]> }) {
+  const [downloading, setDownloading] = useState<string>();
+  const [error, setError] = useState("");
+  async function download(url: string, name: string) {
+    setDownloading(url);
+    setError("");
+    try { await downloadAssetFile(url, name); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : "无法下载资产文件"); }
+    finally { setDownloading(undefined); }
+  }
   return <details className="detail-collapse" open>
     <summary>文件附件</summary>
     <ul className="check-list">
       {files.map((file, index) => {
         const basename = file.path && !file.path.includes("://") ? file.path.split(/[\\/]/).at(-1)?.trim() : undefined;
         const name = basename && !basename.includes(":") ? basename : "文件附件";
-        const download = file.download && artifactFileDownload.test(file.download) ? file.download : undefined;
+        const url = file.download && artifactFileDownload.test(file.download) ? file.download : undefined;
         const mediaType = file.mediaType && /^[\w.+-]+\/[\w.+-]+$/.test(file.mediaType) ? file.mediaType : undefined;
         return <li key={`${file.ref}-${index}`} className="breakable">
-          {download ? <a href={download} download aria-label={`下载 ${name}`}>{name}</a> : <strong>{name}</strong>}
+          {url ? <button className="text-button" type="button" onClick={() => void download(url, name)} disabled={Boolean(downloading)} aria-label={`下载 ${name}`}>{downloading === url ? "下载中…" : name}</button> : <strong>{name}</strong>}
           {mediaType && <>{" "}<small>{mediaType}</small></>}
         </li>;
       })}
     </ul>
+    {error && <div role="status" className="context-note">{error}</div>}
   </details>;
 }
 
@@ -798,7 +881,9 @@ function AssetDrawer({ asset, scope, onClose, onFeedback }: { asset: AssetRecord
   const [feedback, setFeedback] = useState("");
   const [sending, setSending] = useState(false);
   const [sent, setSent] = useState("");
-  const assetScope = scope ?? (asset.business_system_id ? { business_system_id: asset.business_system_id } : undefined);
+  const assetScope = asset.business_system_id || asset.project_id
+    ? { business_system_id: asset.business_system_id ?? scope?.business_system_id, project_id: asset.project_id }
+    : scope;
   const submitFeedback = async (event: React.FormEvent) => {
     event.preventDefault();
     const ref = asset.ref ?? `${asset.record_type ?? "artifact"}://${asset.id}`;
@@ -835,19 +920,23 @@ export function App(): ReactElement {
   const initialLayout = useRef(readLayout());
   const [page, setPage] = useState<Page>("dashboard"); const [bootstrap, setBootstrap] = useState<Bootstrap | null>(null); const [connection, setConnection] = useState("connecting"); const [error, setError] = useState(""); const [scope, setScope] = useState<Scope>("factory"); const [workarea, setWorkarea] = useState<string | null>(null); const [workareaGraph, setWorkareaGraph] = useState<Graph | null>(null); const [selected, setSelected] = useState<GraphNode | null>(null); const [layout, setLayout] = useState<LayoutState>(initialLayout.current); const [sidebarOpen, setSidebarOpen] = useState(false); const [sidebarDock, setSidebarDock] = useState<"left" | "right">(initialLayout.current.sidebarDock ?? "left"); const [maoTop, setMaoTop] = useState(initialLayout.current.maoTop ?? Math.round(window.innerHeight * 0.5)); const [foremanOpen, setForemanOpen] = useState(false); const [talk, setTalk] = useState<TalkMessage[]>([]); const [harnessConfigRole, setHarnessConfigRole] = useState<"operator" | "foreman" | null>(null); const [harnessConfigRuntime, setHarnessConfigRuntime] = useState(""); const [activeAsset, setActiveAsset] = useState<AssetRecord | null>(null); const [activeSecret, setActiveSecret] = useState<SecretRecord | null>(null); const [activeLog, setActiveLog] = useState<EventRecord | null>(null); const [constitutionOpen, setConstitutionOpen] = useState(false);
   const [intake, setIntake] = useState<{ system?: { id: string; title: string } } | null>(null);
+  const [packagePanel, setPackagePanel] = useState<{ action: "import" | "accept"; systemId?: string } | null>(null);
   const persistLayout = useCallback((next: LayoutState) => { setLayout(next); localStorage.setItem(LAYOUT_KEY, JSON.stringify(next)); }, []);
   const [liveReplies, setLiveReplies] = useState<Record<string, TalkMessage>>({});
   const [foremanActivity, setForemanActivity] = useState<Record<string, string>>({});
   const [foremanTurns, setForemanTurns] = useState<Record<string, ForemanTurn>>({});
   const cancelledTurns = useRef(new Set<string>());
-  const [eventCursor, setEventCursor] = useState<string>();
+  const [eventStart, setEventStart] = useState<{ scopeKey: string; cursor: string }>();
   const [workareaRevision, setWorkareaRevision] = useState(0);
   const [runRevision, setRunRevision] = useState(0);
   const [conversionRevision, setConversionRevision] = useState(0);
   const [assetRevision, setAssetRevision] = useState(0);
   const activeWorkarea = useRef<string | null>(null);
-  const startedEvents = useRef(false);
-  const activeWebScope = useCallback((): WebScope | undefined => scope === "workarea" && workarea ? { business_system_id: workarea } : undefined, [scope, workarea]);
+  const bootstrapRequest = useRef<AbortController | null>(null);
+  const logCursor = useRef<number | undefined>(undefined);
+  const scopeKey = scope === "workarea" ? workarea ?? "" : "";
+  const registryWorkarea = Boolean(bootstrap?.graph.factory.nodes.find((node) => node.id === scopeKey)?.metadata?.line);
+  const activeWebScope = useCallback((): WebScope | undefined => scopeKey && !registryWorkarea ? { business_system_id: scopeKey } : undefined, [scopeKey, registryWorkarea]);
   const rememberTurn = useCallback((turn: ForemanTurn) => {
     if (turn.status === "cancelled") {
       cancelledTurns.current.add(turn.id);
@@ -860,33 +949,38 @@ export function App(): ReactElement {
     });
   }, []);
   const retry = useCallback(async () => {
+    bootstrapRequest.current?.abort();
+    const request = new AbortController();
+    bootstrapRequest.current = request;
     setError("");
     setConnection("connecting");
     try {
-      const next = await getBootstrap(activeWebScope());
+      const next = await getBootstrap(activeWebScope(), request.signal);
+      if (request.signal.aborted) return;
       setBootstrap(next);
       setTalk(next.talk ?? []);
-      for (const turn of next.foremanTurns ?? []) rememberTurn(turn);
-      if (!startedEvents.current) {
-        setLiveReplies(Object.fromEntries(Object.entries(next.pendingForemanReplies ?? {}).filter(([id]) => !cancelledTurns.current.has(id)).map(([id, body]) => [id, {
-          id: `live-${id}`, role: "foreman", body, state: "回复中", metadata: { inbox_id: id },
-        }])));
-        setEventCursor(String(next.eventCursor ?? 0));
-        startedEvents.current = true;
-      }
+      setForemanTurns(Object.fromEntries((next.foremanTurns ?? []).map((turn) => [turn.messageId, turn])));
+      cancelledTurns.current = new Set((next.foremanTurns ?? []).filter(({ status }) => status === "cancelled").map(({ id }) => id));
+      setLiveReplies(Object.fromEntries(Object.entries(next.pendingForemanReplies ?? {}).filter(([id]) => !cancelledTurns.current.has(id)).map(([id, body]) => [id, {
+        id: `live-${id}`, role: "foreman", body, state: "回复中", metadata: { inbox_id: id },
+      }])));
+      logCursor.current = next.logs.reduce<number | undefined>((highest, event) => event.seq === undefined ? highest : Math.max(highest ?? 0, event.seq), undefined);
+      setEventStart({ scopeKey, cursor: String(next.eventCursor ?? 0) });
       setConnection(next.connection.state);
     } catch (cause) {
+      if (request.signal.aborted) return;
       setConnection("exception");
       setError(cause instanceof Error ? cause.message : "无法连接本地服务");
     }
-  }, [activeWebScope, rememberTurn]);
+  }, [activeWebScope, scopeKey]);
   const updateOperatorNode = useCallback((unitId: string, binding: OperatorBindingView) => {
     setWorkareaGraph((current) => current && current.id === binding.businessSystemId ? {
       ...current,
       nodes: current.nodes.map((node) => node.id === unitId ? { ...node, operatorBinding: binding } : node),
     } : current);
   }, []);
-  const refreshLive = useCallback(async (eventType: string, eventData?: Record<string, unknown>) => {
+  const refreshLive = useCallback(async (signal: AbortSignal, eventType: string, eventData?: Record<string, unknown>) => {
+    if (signal.aborted) return;
     setConnection("connected");
     const type = typeof eventData?.type === "string" ? eventData.type : eventType;
     const inboxId = typeof eventData?.inboxId === "string"
@@ -973,29 +1067,34 @@ export function App(): ReactElement {
     try {
       if (type === "harness.profile.saved" && eventData?.role === "operator") {
         if (activeWorkarea.current) setWorkareaRevision((revision) => revision + 1);
-        const next = await getBootstrap(activeWebScope());
+        const next = await getBootstrap(activeWebScope(), signal);
+        if (signal.aborted) return;
         setBootstrap((current) => current ? { ...current, harness_profiles: next.harness_profiles } : current);
         return;
       }
-      if (type === "artifact.created") {
+      if (type === "artifact.created" || type === "material.created") {
         setAssetRevision((revision) => revision + 1);
         return;
       }
       if (normalized.includes("talk")) {
-        const messages = await getTalk(activeWebScope());
+        const messages = await getTalk(activeWebScope(), signal);
+        if (signal.aborted) return;
         setTalk(messages);
         setBootstrap((current) => current ? { ...current, talk: messages } : current);
         return;
       }
       if (normalized.includes("event") || normalized.includes("log") || normalized.includes("run") || normalized.includes("job")) {
         if (normalized.includes("run") || normalized.includes("job")) setRunRevision((revision) => revision + 1);
-        const logs = await getLogs(activeWebScope());
-        setBootstrap((current) => current ? { ...current, logs } : current);
+        if (type.startsWith("business-run.")) {
+          const next = await getBootstrap(activeWebScope(), signal);
+          if (!signal.aborted) setBootstrap((current) => current ? { ...current, status: next.status } : current);
+        }
         return;
       }
       if (normalized.includes("graph") || normalized.includes("asset") || normalized.includes("secret") || normalized.includes("bootstrap") || normalized.includes("project") || normalized.includes("intake") || normalized.includes("business-system") || normalized.includes("conversion") || normalized.includes("runtime") || normalized.includes("improvement") || normalized.includes("operator.signal")) {
-        const next = await getBootstrap(activeWebScope());
-        setBootstrap(next);
+        const next = await getBootstrap(activeWebScope(), signal);
+        if (signal.aborted) return;
+        setBootstrap((current) => current ? { ...next, logs: current.logs } : next);
         setTalk(next.talk ?? []);
         for (const turn of next.foremanTurns ?? []) rememberTurn(turn);
         setConnection(next.connection.state);
@@ -1004,12 +1103,63 @@ export function App(): ReactElement {
       // SSE is an enhancement. The initial page remains usable while a later event is retried.
     }
   }, [activeWebScope, rememberTurn, updateOperatorNode]);
-  useEffect(() => { void retry(); }, [retry]);
-  useEffect(() => eventCursor === undefined ? undefined : subscribeToEvents((event) => { void refreshLive(event.type, event.data); }, (detail) => {
-    setConnection((current) => detail?.fatal ? "exception" : current === "exception" ? current : "degraded");
-  }, eventCursor), [eventCursor, refreshLive]);
   useEffect(() => {
-    if (!assetRevision) return;
+    void retry();
+    return () => bootstrapRequest.current?.abort();
+  }, [retry]);
+  useEffect(() => {
+    if (eventStart?.scopeKey !== scopeKey) return;
+    const controller = new AbortController();
+    let pending = false;
+    let refreshing = false;
+    let timer: number | undefined;
+    const refreshLogs = async () => {
+      refreshing = true;
+      pending = false;
+      try {
+        do {
+          const since = logCursor.current;
+          const logs = await getLogs(activeWebScope(), since, controller.signal);
+          if (controller.signal.aborted) return;
+          const next = logs.reduce((highest, event) => Math.max(highest, event.seq ?? 0), since ?? 0);
+          if (next > (since ?? 0)) logCursor.current = next;
+          setBootstrap((current) => {
+            if (!current) return current;
+            const merged = new Map((since === undefined ? [] : current.logs).map((event) => [event.id, event]));
+            for (const event of logs) merged.set(event.id, event);
+            return { ...current, logs: [...merged.values()].sort((left, right) => (left.seq ?? 0) - (right.seq ?? 0)).slice(-250) };
+          });
+          if (logs.length < LOG_PAGE_SIZE || next === (since ?? 0)) break;
+        } while (!controller.signal.aborted);
+      } catch {
+        // A subsequent event retries from the last successful cursor.
+      } finally {
+        refreshing = false;
+        if (pending && !controller.signal.aborted) scheduleLogs();
+      }
+    };
+    function scheduleLogs() {
+      pending = true;
+      if (refreshing || timer !== undefined) return;
+      timer = window.setTimeout(() => {
+        timer = undefined;
+        void refreshLogs();
+      }, 80);
+    }
+    const close = subscribeToEvents((event) => {
+      scheduleLogs();
+      void refreshLive(controller.signal, event.type, event.data);
+    }, (detail) => {
+      setConnection((current) => detail?.fatal ? "exception" : current === "exception" ? current : "degraded");
+    }, eventStart.cursor, activeWebScope());
+    return () => {
+      close();
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [activeWebScope, eventStart, refreshLive, scopeKey]);
+  useEffect(() => {
+    if (!assetRevision || eventStart?.scopeKey !== scopeKey) return;
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
       void getAssetsPage(undefined, controller.signal, activeWebScope()).then(({ items, total, olderCursor }) => {
@@ -1025,28 +1175,56 @@ export function App(): ReactElement {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [activeWebScope, assetRevision]);
+  }, [activeWebScope, assetRevision, eventStart, scopeKey]);
   useEffect(() => {
     activeWorkarea.current = page === "compose" && scope === "workarea" ? workarea : null;
     if (!activeWorkarea.current) return;
-    let current = true;
-    void getGraph("workarea", activeWorkarea.current).then((graph) => {
-      if (current) setWorkareaGraph(graph);
+    const controller = new AbortController();
+    void getGraph("workarea", activeWorkarea.current, controller.signal).then((graph) => {
+      if (!controller.signal.aborted) setWorkareaGraph(graph);
     }).catch((cause) => {
-      if (current) setError(cause instanceof Error ? cause.message : "厂区读取失败");
+      if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : "厂区读取失败");
     });
-    return () => { current = false; };
+    return () => controller.abort();
   }, [page, scope, workarea, workareaRevision]);
   useEffect(() => { const handleResize = () => setMaoTop((value) => Math.max(44, Math.min(window.innerHeight - 44, value))); window.addEventListener("resize", handleResize); return () => window.removeEventListener("resize", handleResize); }, []);
   useEffect(() => { localStorage.setItem(LAYOUT_KEY, JSON.stringify({ ...layout, sidebarDock, maoTop })); }, [layout, sidebarDock, maoTop]);
-  const factoryGraph = bootstrap?.graph.factory ?? null; const activeGraph = scope === "factory" ? factoryGraph : workareaGraph;
+  const factoryGraph = bootstrap?.graph.factory ?? null;
+  const activeGraph = scope === "factory" ? factoryGraph : workareaGraph?.id === workarea ? workareaGraph : null;
+  const scopeReady = eventStart?.scopeKey === scopeKey;
   const selectedNode = selected ? activeGraph?.nodes.find((node) => node.id === selected.id) ?? null : null;
-  const navigate = (next: Page) => { setPage(next); setSidebarOpen(false); setHarnessConfigRole(null); if (next !== "compose") { setSelected(null); setForemanOpen(false); } };
-  const openWorkarea = (id: string) => { setPage("compose"); setScope("workarea"); setWorkarea(id); setSelected(null); setError(""); };
-  const returnFactory = () => { setScope("factory"); setWorkarea(null); setWorkareaGraph(null); setSelected(null); };
-  const openForemanConfig = () => { setPage("compose"); setScope("factory"); setForemanOpen(true); setSelected(null); setHarnessConfigRuntime(bootstrap?.foreman.runtime ?? ""); setHarnessConfigRole("foreman"); };
+  const clearScopedSelection = () => {
+    setWorkareaGraph(null);
+    setSelected(null);
+    setPackagePanel(null);
+    setActiveAsset(null);
+    setActiveSecret(null);
+    setActiveLog(null);
+    setForemanActivity({});
+  };
+  const returnFactory = () => {
+    clearScopedSelection();
+    setScope("factory");
+    setWorkarea(null);
+  };
+  const navigate = (next: Page) => {
+    setPage(next);
+    setSidebarOpen(false);
+    setHarnessConfigRole(null);
+    if (next === "dashboard") returnFactory();
+    if (next !== "compose") { setSelected(null); setForemanOpen(false); }
+  };
+  const openWorkarea = (id: string) => {
+    setPage("compose");
+    if (workarea === id && scope === "workarea") return;
+    clearScopedSelection();
+    setScope("workarea");
+    setWorkarea(id);
+    setError("");
+  };
+  const openForemanConfig = () => { setPage("compose"); returnFactory(); setForemanOpen(true); setHarnessConfigRuntime(bootstrap?.foreman.runtime ?? ""); setHarnessConfigRole("foreman"); };
   const openOperatorConfig = (runtime?: string) => { setHarnessConfigRuntime(runtime ?? ""); setHarnessConfigRole("operator"); };
-  const openOperatorSettings = (runtime?: string) => { setPage("compose"); setScope("factory"); setForemanOpen(false); setSelected(null); setHarnessConfigRuntime(runtime ?? ""); setHarnessConfigRole("operator"); };
+  const openOperatorSettings = (runtime?: string) => { setPage("compose"); returnFactory(); setForemanOpen(false); setHarnessConfigRuntime(runtime ?? ""); setHarnessConfigRole("operator"); };
   const closeHarnessConfig = () => setHarnessConfigRole(null);
   const updateHarnessProfile = (profile: HarnessProfile, foreman: Bootstrap["foreman"]) => {
     setBootstrap((current) => {
@@ -1085,5 +1263,5 @@ export function App(): ReactElement {
     }
   };
   if (!bootstrap && connection === "connecting") return <div className="boot-screen"><div className="boot-mark">M</div><strong>正在连接本地工厂</strong><span>读取真实执行图与运行上下文…</span></div>;
-  return <div className={`app-shell dock-${sidebarDock}`}><Sidebar open={sidebarOpen} dock={sidebarDock} page={page} connection={connection} onClose={() => setSidebarOpen(false)} onNavigate={navigate} /><MaoButton dock={sidebarDock} top={maoTop} onToggle={() => setSidebarOpen((value) => !value)} onDock={(dock, top) => { setSidebarDock(dock); setMaoTop(top); }} /><main className="app-main">{error && <ErrorBanner message={error} onRetry={retry} />}{page === "dashboard" && bootstrap && <Dashboard bootstrap={bootstrap} onCompose={() => navigate("compose")} onIntake={() => setIntake({})} onSecrets={() => setActiveSecret(bootstrap.secrets.find((item) => !item.configured) ?? bootstrap.secrets[0] ?? null)} onConstitution={() => setConstitutionOpen(true)} onWorkarea={openWorkarea} onForemanConfig={openForemanConfig} />}{page === "compose" && bootstrap && activeGraph && <ComposePage bootstrap={bootstrap} graph={activeGraph} scope={scope} layout={layout} foremanOpen={foremanOpen} selected={selectedNode} talk={[...talk, ...Object.values(liveReplies)]} foremanTurns={foremanTurns} foremanActivity={foremanActivity} runRevision={runRevision} onCancelTalk={cancelTalk} harnessConfigRole={harnessConfigRole} harnessConfigRuntime={harnessConfigRuntime} onToggleForeman={() => setForemanOpen((value) => !value)} onBack={returnFactory} onLayout={updateGraphLayout} onSelect={setSelected} onOpenWorkarea={openWorkarea} onConfigureForeman={openForemanConfig} onConfigureOperator={openOperatorConfig} onBindingSaved={updateOperatorNode} onCloseHarnessConfig={closeHarnessConfig} onHarnessProfileSaved={updateHarnessProfile} onSendTalk={sendToForeman} onOpenSecret={setActiveSecret} materialConversions={workarea === activeGraph.id && <WorkareaConversions key={activeGraph.id} businessSystemId={activeGraph.id} revision={conversionRevision} />} onAddProject={() => { if (workarea === activeGraph.id) setIntake({ system: { id: activeGraph.id, title: activeGraph.title } }); }} />}{page === "settings" && bootstrap && <SettingsPage bootstrap={bootstrap} onRuntimeReady={retry} onConfigureForeman={openForemanConfig} onConfigureOperator={openOperatorSettings} />}{page === "assets" && bootstrap && <AssetsPage bootstrap={bootstrap} scope={activeWebScope()} onOpen={setActiveAsset} />}{page === "logs" && bootstrap && <LogsPage logs={bootstrap.logs} active={activeLog} onOpen={setActiveLog} />}</main>{intake && <IntakePanel system={intake.system} onClose={() => setIntake(null)} onSaved={retry} />}{activeSecret && <SecretDrawer key={activeSecret.id} secret={bootstrap?.secrets.find((item) => item.id === activeSecret.id) ?? activeSecret} requests={bootstrap?.secrets ?? []} onSelect={setActiveSecret} onClose={() => setActiveSecret(null)} onSaved={retry} />}{activeAsset && <AssetDrawer asset={activeAsset} scope={activeWebScope()} onFeedback={sendAssetFeedback} onClose={() => setActiveAsset(null)} />}{constitutionOpen && bootstrap && <ConstitutionDrawer bootstrap={bootstrap} onClose={() => setConstitutionOpen(false)} />}</div>;
+  return <div className={`app-shell dock-${sidebarDock}`}><Sidebar open={sidebarOpen} dock={sidebarDock} page={page} connection={connection} onClose={() => setSidebarOpen(false)} onNavigate={navigate} /><MaoButton dock={sidebarDock} top={maoTop} onToggle={() => setSidebarOpen((value) => !value)} onDock={(dock, top) => { setSidebarDock(dock); setMaoTop(top); }} /><main className="app-main">{error && <ErrorBanner message={error} onRetry={retry} />}{page === "dashboard" && scopeReady && bootstrap && <Dashboard bootstrap={bootstrap} onCompose={() => navigate("compose")} onIntake={() => setIntake({})} onImportPackage={() => setPackagePanel({ action: "import" })} onSecrets={() => setActiveSecret(bootstrap.secrets.find((item) => !item.configured) ?? bootstrap.secrets[0] ?? null)} onConstitution={() => setConstitutionOpen(true)} onWorkarea={openWorkarea} onForemanConfig={openForemanConfig} />}{page === "compose" && scopeReady && bootstrap && activeGraph && <ComposePage bootstrap={bootstrap} graph={activeGraph} scope={scope} layout={layout} foremanOpen={foremanOpen} selected={selectedNode} talk={[...talk, ...Object.values(liveReplies)]} foremanTurns={foremanTurns} foremanActivity={foremanActivity} runRevision={runRevision} onCancelTalk={cancelTalk} harnessConfigRole={harnessConfigRole} harnessConfigRuntime={harnessConfigRuntime} onToggleForeman={() => setForemanOpen((value) => !value)} onBack={returnFactory} onLayout={updateGraphLayout} onSelect={setSelected} onOpenWorkarea={openWorkarea} onConfigureForeman={openForemanConfig} onConfigureOperator={openOperatorConfig} onBindingSaved={updateOperatorNode} onCloseHarnessConfig={closeHarnessConfig} onHarnessProfileSaved={updateHarnessProfile} onSendTalk={sendToForeman} onOpenSecret={setActiveSecret} onOpenAsset={setActiveAsset} onAcceptPackage={() => setPackagePanel({ action: "accept", systemId: activeGraph.id })} onGraphPublished={() => { const key = graphKey(activeGraph); const saved = layout.graphs?.[key]; if (saved) persistLayout({ ...layout, graphs: { ...layout.graphs, [key]: { ...saved, nodes: {} } } }); setWorkareaRevision((revision) => revision + 1); }} materialConversions={workarea === activeGraph.id && <WorkareaConversions key={activeGraph.id} businessSystemId={activeGraph.id} revision={conversionRevision} />} onAddProject={() => { if (workarea === activeGraph.id) setIntake({ system: { id: activeGraph.id, title: activeGraph.title } }); }} />}{page === "settings" && scopeReady && bootstrap && <SettingsPage bootstrap={bootstrap} onRuntimeReady={retry} onConfigureForeman={openForemanConfig} onConfigureOperator={openOperatorSettings} />}{page === "assets" && scopeReady && bootstrap && <AssetsPage key={scopeKey} bootstrap={bootstrap} scope={activeWebScope()} onOpen={setActiveAsset} />}{page === "logs" && scopeReady && bootstrap && <LogsPage logs={bootstrap.logs} active={activeLog} onOpen={setActiveLog} />}{!error && (!scopeReady || (page === "compose" && !activeGraph)) && <EmptyState text="正在读取当前范围…" />}</main>{packagePanel && <BusinessPackagePanel key={packagePanel.systemId ?? "import"} action={packagePanel.action} systemId={packagePanel.systemId} allowRegistryOverride={bootstrap?.businessPackages?.import} onClose={() => setPackagePanel(null)} onImported={(id) => { setPackagePanel(null); openWorkarea(id); }} onAccepted={() => { setWorkareaRevision((revision) => revision + 1); void retry(); }} />}{intake && <IntakePanel system={intake.system} onClose={() => setIntake(null)} onSaved={retry} />}{activeSecret && <SecretDrawer key={activeSecret.id} secret={bootstrap?.secrets.find((item) => item.id === activeSecret.id) ?? activeSecret} requests={bootstrap?.secrets ?? []} onSelect={setActiveSecret} onClose={() => setActiveSecret(null)} onSaved={retry} />}{activeAsset && scopeReady && <AssetDrawer key={activeAsset.id} asset={activeAsset} scope={activeWebScope()} onFeedback={sendAssetFeedback} onClose={() => setActiveAsset(null)} />}{constitutionOpen && bootstrap && <ConstitutionDrawer bootstrap={bootstrap} onClose={() => setConstitutionOpen(false)} />}</div>;
 }
