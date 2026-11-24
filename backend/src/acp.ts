@@ -13,7 +13,7 @@ export type AcpInput = {
   end?(): Promise<void> | void;
 };
 
-export type AcpSpawn = (argv: string[], options: Pick<HarnessSessionRequest, "cwd" | "containerImage" | "network" | "egressBaseUrl" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles">
+export type AcpSpawn = (argv: string[], options: Pick<HarnessSessionRequest, "cwd" | "containerImage" | "pullPolicy" | "network" | "egressBaseUrl" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles">
   & { env: Record<string, string>; stdout: "pipe"; stdin: "pipe" }) => AcpProcess | Promise<AcpProcess>;
 
 const PROMPT_ID = 3;
@@ -525,6 +525,7 @@ export class AcpTransport implements HarnessTransport {
     const command = this.argvSuffix.length ? [this.definition.executable, ...this.argvSuffix] : [...officialAcpExecutable(this.definition, request.containerImage), ...args];
     const process = await this.spawn(command, {
       cwd: request.cwd, env: request.env ?? {}, stdout: "pipe", stdin: "pipe", containerImage: request.containerImage, network: request.network,
+      pullPolicy: request.pullPolicy,
       egressBaseUrl: request.egressBaseUrl, foremanMailbox: request.foremanMailbox, projectSources: request.projectSources,
       materialFiles: request.materialFiles, platformContractRoot: request.platformContractRoot, operatorMailbox: request.operatorMailbox,
       trustedForeman: request.trustedForeman, foremanWorkspace: request.foremanWorkspace,

@@ -4,10 +4,11 @@ import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { AsyncBusinessStore, openAsyncBusinessStore, type RuntimeControlEffects } from "./async-db";
 import { readBusinessGraphInputChanges } from "./business-graph-shadow";
+import { executeOfflineGraphPlan, readGraphShadowCases } from "./business-graph-harness-shadow";
 import { createAsyncStorageProviders, closeAsyncStorage, type AsyncStorageFactoryOptions } from "./storage-factory";
 import type { AsyncStorageProviders } from "./storage-factory";
 import type { Artifact, BusinessConversion, Event, HarnessProfile } from "./models";
-import { officialHarnesses, resolveHarnessExecutable } from "./harness";
+import { harnessControlPlaneRoot, officialHarnesses, resolveHarnessExecutable } from "./harness";
 import { operatorBindingView, parseOperatorBinding } from "./operator-binding";
 
 import { verifyHarness } from "./harness-verification";
@@ -991,7 +992,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         return response({ unit: updated, binding });
       }
       const graphMatch = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/graph$/);
-      const graphReleaseMatch = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/graph\/releases(?:\/([^/]+)\/(publish|rollback))?$/);
+      const graphReleaseMatch = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/graph\/releases(?:\/([^/]+)\/(publish|rollback|shadow))?$/);
       if (graphReleaseMatch && (method === "GET" || method === "POST")) {
         const systemId = id(graphReleaseMatch[1]);
         if (!hasWholeSystemScope(systemId)) return response({ code: "FORBIDDEN_SCOPE", message: "只有业务系统范围凭据可以管理图版本" }, 403);
@@ -1002,6 +1003,18 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (method !== "POST") return response({ error: "route not found" }, 404);
         const denied = roleDenied("operator", "foreman");
         if (denied) return denied;
+        if (graphReleaseMatch[2] && graphReleaseMatch[3] === "shadow") {
+          const releaseId = id(graphReleaseMatch[2]);
+          const claim = await business.claimGraphOfflineShadow(systemId, releaseId);
+          if (claim.error === "release") return response({ error: "business graph release was not found" }, 404);
+          if (claim.error === "samples") return response({ code: "GRAPH_OFFLINE_SAMPLES_REQUIRED", message: "该版本没有声明离线样本" }, 409);
+          if (claim.error === "running") return response({ code: "GRAPH_OFFLINE_SHADOW_RUNNING", message: "离线样本正在执行" }, 409);
+          const evidence = await executeOfflineGraphPlan(claim.plan, { cwd: options.cwd ?? harnessControlPlaneRoot, spawn: options.spawn, acpSpawn: options.acpSpawn });
+          if (!await business.saveGraphOfflineShadow(systemId, releaseId, claim.attemptId, evidence)) {
+            return response({ code: "GRAPH_OFFLINE_SHADOW_STALE", message: "影子执行期间图、样本或工位绑定发生变化" }, 409);
+          }
+          return response(evidence);
+        }
         let result: Awaited<ReturnType<AsyncBusinessStore["changeGraphRelease"]>>;
         if (graphReleaseMatch[2]) {
           const releaseId = id(graphReleaseMatch[2]);
@@ -1016,10 +1029,14 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           const input = await body();
           const error = validateAsyncGraph(input.graph);
           if (error) return response({ error }, 400);
-          result = await business.changeGraphRelease(systemId, { kind: "draft", graph: input.graph as Record<string, unknown> });
+          const offlineSamples = readGraphShadowCases(input.offlineSamples);
+          if (!offlineSamples) return response({ code: "GRAPH_OFFLINE_SAMPLES_INVALID", message: "离线样本格式无效" }, 400);
+          result = await business.changeGraphRelease(systemId, { kind: "draft", graph: input.graph as Record<string, unknown>, offlineSamples });
         }
         if (result.release) return response(result.release, graphReleaseMatch[2] ? 200 : 201);
         if (result.error === "stale") return response({ code: "GRAPH_RELEASE_STALE", message: "当前生效图已经变化，请根据最新版本重新保存草稿" }, 409);
+        if (result.error === "offline-required") return response({ code: "GRAPH_OFFLINE_SHADOW_REQUIRED", message: "已声明的离线样本须通过影子执行" }, 409);
+        if (result.error === "offline-samples") return response({ code: "GRAPH_OFFLINE_SAMPLES_INVALID", message: "离线样本必须关联本图的 Operator" }, 400);
         if (result.error === "shadow") return response({ code: "GRAPH_SHADOW_FAILED", message: "样本回放发现物料输入变化", shadow: result.shadow }, 409);
         if (result.error === "units") return response({ code: "GRAPH_RELEASE_UNITS_INVALID", message: "图中的工位必须属于当前业务系统且类型匹配" }, 400);
         return response({ error: "business system or graph release was not found" }, 404);
@@ -1051,6 +1068,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const graphError = validateAsyncGraph(graph);
         if (graphError) return response({ error: graphError }, 400);
         const result = await business.changeGraphRelease(systemId, { kind: "apply", graph });
+        if (result.error === "offline-required") return response({ code: "GRAPH_OFFLINE_SHADOW_REQUIRED", message: "已声明的离线样本须通过影子执行，请使用图版本发布入口" }, 409);
         if (result.error === "shadow") return response({ code: "GRAPH_SHADOW_FAILED", message: "样本回放发现物料输入变化", shadow: result.shadow }, 409);
         if (result.error === "units") return response({ error: "graph nodes must reference matching units in the business system" }, 400);
         const item = result.release ? await business.getBusinessSystem(systemId) : undefined;

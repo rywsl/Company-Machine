@@ -17,6 +17,10 @@
 
 样本显示物料输入变化时，普通发布和直接更新返回 `GRAPH_SHADOW_FAILED`。有意改变物料流时，可以在草稿发布请求中提交 `expectedInputChanges`。每项包含报告中的 `runId`、`unitId` 和 `inputDigests`，发布时按最新样本重新匹配。报告记录确认的输入变化和未覆盖工位。缺少有效样本、覆盖不全或采用了变化的物料输入时，发布记录标记 `not_performed`。回滚继承所选历史版本的报告。
 
+`POST /api/v1/business-systems/{id}/graph/releases` 的 `offlineSamples` 可为图中的 Operator 声明合成验收样本。每项提供 `unitId`、`profileId`、`runtime`、`model`、`image`、可选 `baseUrl`、`task` 和 `outputDigests`。每个输出摘要取 `{kind, recordType, summary}` 的规范 JSON 字节的 SHA-256，并带 `sha256:` 前缀。声明按工位持久保存，后续图包含该工位时继续要求离线验收。更新样本须在新草稿声明。
+
+`POST /api/v1/business-systems/{id}/graph/releases/{releaseId}/shadow` 使用生产选中的 Harness、模型和固定镜像执行合成样本。支持预载镜像和隔离的 Linux 容器，容器仅使用回环网络。当前执行从头读取合成任务并比对结构化记录，不带生产密钥、文件挂载、邮箱或会话。执行结果按图、样本、当前工位绑定和修订归档。发布或回滚包含声明工位的图时，当前版本须有全部通过且摘要匹配的执行结果。直接更新入口对这些图返回 `GRAPH_OFFLINE_SHADOW_REQUIRED`。声明工位以外的物料依赖继续使用封存物料回放验证。
+
 ## 对话与唤醒
 
 用户对话和 Operator 信号都进入持久化 Foreman inbox。Operator 信号按 UnitRun 和资源或引用去重。只有 requiresAction=true 的边界消息自动创建新的 Foreman 轮次，完成和产物信息作为可追溯上下文写入 talk。

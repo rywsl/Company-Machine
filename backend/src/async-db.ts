@@ -8,6 +8,7 @@ import { buildInClause, insertIgnore, upsert } from "./sql";
 import type { OperatorHarnessMismatch } from "./operator-binding";
 import type { ImprovementRequest, RuntimeControlRequest, RuntimeRevision } from "./runtime-revisions";
 import { businessGraphMaterialIdentity, businessGraphSampleLimit, businessGraphSampleRefs, businessGraphSampleRows, mergeBusinessGraphInputs, runBusinessGraphShadow, type BusinessGraphInputChange, type BusinessGraphShadowReport } from "./business-graph-shadow";
+import { claimOfflineGraphPlan, graphShadowDeclarations, prepareOfflineGraphPlan, type OfflineGraphEvidence, type OfflineGraphPlan, type ShadowOperatorCase } from "./business-graph-harness-shadow";
 
 export const operatorHarnessWaitReasons: readonly string[] = ["operator-harness-not-configured", "operator-harness-mismatch"];
 const operatorHarnessWaitClause = buildInClause(operatorHarnessWaitReasons);
@@ -37,11 +38,12 @@ const runtimeField = (input: Record<string, unknown>, camel: string, snake: stri
   const value = input[camel] ?? input[snake];
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
 };
-type GraphReleaseRow = { id: string; graph: string; base_graph: string; base_release_id: string | null; created_at: string; published_at: string | null; shadow_report?: string | null };
+type GraphReleaseRow = { id: string; graph: string; base_graph: string; base_release_id: string | null; created_at: string; published_at: string | null; shadow_report?: string | null; offline_shadow?: string | null };
 const graphRelease = (row: GraphReleaseRow) => ({
   id: row.id, graph: parseJson(row.graph), baseReleaseId: row.base_release_id,
   status: row.published_at ? "published" as const : "draft" as const, createdAt: row.created_at, publishedAt: row.published_at,
   ...(row.shadow_report ? { shadow: JSON.parse(row.shadow_report) as BusinessGraphShadowReport } : {}),
+  ...(row.offline_shadow ? { offlineShadow: JSON.parse(row.offline_shadow) as OfflineGraphEvidence } : {}),
 });
 export type AsyncHarnessProfile = Record<string, unknown> & { id: string; runtime: string; role: string; model?: string; base_url?: string; image?: string; network?: string };
 type UnitExecution = {
@@ -197,6 +199,7 @@ export class AsyncBusinessStore {
         base_graph TEXT NOT NULL, base_release_id TEXT, created_at TEXT NOT NULL, published_at TEXT
       );
       CREATE INDEX IF NOT EXISTS async_graph_release_system ON business_graph_releases(business_system_id,created_at,id);
+      ${graphShadowDeclarations};
       CREATE TABLE IF NOT EXISTS artifacts (
         id TEXT PRIMARY KEY, project_id TEXT NOT NULL, source_id TEXT, kind TEXT NOT NULL,
         ref TEXT NOT NULL, metadata TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL
@@ -351,6 +354,7 @@ export class AsyncBusinessStore {
     const legacyColumnType = this.dbDialect === "mysql" ? "VARCHAR(128)" : "TEXT";
     for (const statement of [
       "ALTER TABLE business_graph_releases ADD COLUMN shadow_report TEXT",
+      `ALTER TABLE business_graph_releases ADD COLUMN offline_shadow ${this.dbDialect === "mysql" ? "LONGTEXT" : "TEXT"}`,
       `ALTER TABLE unit_runs ADD COLUMN waiting_foreman_id ${legacyColumnType}`,
       `ALTER TABLE business_runs ADD COLUMN external_id ${legacyColumnType}`,
       `ALTER TABLE business_runs ADD COLUMN idempotency_key ${legacyColumnType}`,
@@ -478,7 +482,9 @@ export class AsyncBusinessStore {
       const current = this.businessSystemFromRow(row);
       const updatedAt = this.timestamp();
       const { graph: requestedGraph, graphReleaseId: _release, ...fields } = changes;
-      const merged = { ...current.metadata, ...fields, ...(current.metadata.graphReleaseId || requestedGraph === undefined ? {} : { graph: requestedGraph }) };
+      const graphControlled = current.metadata.graphReleaseId || (requestedGraph !== undefined
+        && await db.query("SELECT unit_id FROM business_graph_shadow_cases WHERE business_system_id=? LIMIT 1").get(id));
+      const merged = { ...current.metadata, ...fields, ...(graphControlled || requestedGraph === undefined ? {} : { graph: requestedGraph }) };
       await db.query("UPDATE business_systems SET metadata=?,updated_at=? WHERE id=?").run(json(merged), updatedAt, id);
       return { ...current, metadata: merged, updatedAt };
     });
@@ -493,7 +499,7 @@ export class AsyncBusinessStore {
 
   async changeGraphRelease(
     systemId: string,
-    action: { kind: "draft" | "apply"; graph: Record<string, unknown> } | { kind: "publish"; id: string; expectedInputChanges?: BusinessGraphInputChange[] } | { kind: "rollback"; id: string },
+    action: { kind: "draft"; graph: Record<string, unknown>; offlineSamples?: ShadowOperatorCase[] } | { kind: "apply"; graph: Record<string, unknown> } | { kind: "publish"; id: string; expectedInputChanges?: BusinessGraphInputChange[] } | { kind: "rollback"; id: string },
   ) {
     return this.atomic(async (db) => {
       await db.query("UPDATE business_systems SET updated_at=updated_at WHERE id=?").run(systemId);
@@ -520,6 +526,22 @@ export class AsyncBusinessStore {
         return { error: "units" as const };
       }
       const now = this.timestamp();
+      if (action.kind === "draft" && action.offlineSamples?.length) {
+        const graphUnits = new Set((graph.nodes as Array<{ id: string }>).map(({ id }) => id));
+        if (action.offlineSamples.some(({ unitId }) => allowed.get(unitId) !== "operator" || !graphUnits.has(unitId))) return { error: "offline-samples" as const };
+        const declaration = db.query(upsert(this.dbDialect, "business_graph_shadow_cases",
+          ["business_system_id", "unit_id", "sample"], ["business_system_id", "unit_id"], ["sample"]));
+        for (const sample of action.offlineSamples) await declaration.run(systemId, sample.unitId, json(sample));
+      }
+      const offlinePlan = await this.offlineGraphPlan(db, systemId, graph, true);
+      const priorOffline = prior?.offline_shadow ? JSON.parse(prior.offline_shadow) as OfflineGraphEvidence : undefined;
+      if (action.kind !== "draft" && offlinePlan.cases.length && (priorOffline?.digest !== offlinePlan.digest || priorOffline.state !== "passed")) {
+        return { error: "offline-required" as const };
+      }
+      const offlineEvidence = priorOffline ?? (offlinePlan.cases.length ? {
+        digest: offlinePlan.digest, state: "not_performed", cases: offlinePlan.cases.map(({ sample }) => ({ unitId: sample.unitId, state: "not_performed" })),
+      } satisfies OfflineGraphEvidence : undefined);
+      const offlineShadow = offlineEvidence ? json(offlineEvidence) : null;
       const shadow = action.kind === "rollback" ? graphRelease(prior!).shadow
         : await this.shadowBusinessGraph(db, systemId, graph, action.kind === "publish" ? action.expectedInputChanges : undefined);
       const shadowReport = shadow ? json(shadow) : null;
@@ -548,6 +570,7 @@ export class AsyncBusinessStore {
         await db.query("INSERT INTO business_graph_releases(id,business_system_id,graph,base_graph,base_release_id,created_at,published_at,shadow_report) VALUES (?,?,?,?,?,?,?,?)")
           .run(release.id, systemId, release.graph, release.base_graph, release.base_release_id, release.created_at, release.published_at, shadowReport);
       }
+      if (offlineShadow) await db.query("UPDATE business_graph_releases SET offline_shadow=? WHERE id=?").run(offlineShadow, release.id);
       if (release.published_at) {
         await db.query("UPDATE business_systems SET metadata=?,updated_at=? WHERE id=?")
           .run(json({ ...metadata, graph, graphReleaseId: release.id }), now, systemId);
@@ -557,7 +580,66 @@ export class AsyncBusinessStore {
         ...(shadow ? { shadow } : {}),
         ...(action.kind === "rollback" ? { rollbackReleaseId: action.id } : {}),
       });
-      return { release: graphRelease(release) };
+      return { release: graphRelease({ ...release, offline_shadow: offlineShadow }) };
+    });
+  }
+
+  private async offlineGraphPlan(db: AsyncStateDatabase, systemId: string, graph: Record<string, unknown>, lock = false): Promise<OfflineGraphPlan> {
+    const nodes = new Set((Array.isArray(graph.nodes) ? graph.nodes : []).map(({ id }) => id));
+    const declarations = (await db.query<{ unit_id: string; sample: string }>(
+      "SELECT unit_id,sample FROM business_graph_shadow_cases WHERE business_system_id=? ORDER BY unit_id",
+    ).all(systemId)).filter(({ unit_id }) => nodes.has(unit_id));
+    if (!declarations.length) return prepareOfflineGraphPlan(graph, []);
+    if (lock && this.dbDialect !== "sqlite") {
+      await db.query("SELECT id FROM async_harness_profiles WHERE role='operator' ORDER BY id FOR UPDATE").all();
+      const units = buildInClause(declarations.map(({ unit_id }) => unit_id));
+      await db.query(`SELECT id FROM business_units WHERE id IN (${units.sql}) ORDER BY id FOR UPDATE`).all(...units.params);
+    }
+    const profiles = await this.listHarnessProfiles(db);
+    const cases: OfflineGraphPlan["cases"] = [];
+    for (const { unit_id, sample } of declarations) {
+      const unit = await this.getExecutionUnit(db, unit_id);
+      const profile = unit?.kind === "operator" && unit.status !== "archived" ? selectAsyncOperatorProfile(unit, profiles) : undefined;
+      const model = unit?.model ?? profile?.model;
+      const binding = unit && profile && model ? {
+        unitId: unit.id, profileId: profile.id, runtime: profile.runtime, model,
+        image: profile.image, network: profile.network ?? "none", baseUrl: profile.base_url,
+        profileVersion: typeof profile.updated_at === "string" ? profile.updated_at : undefined,
+        revisionId: (await this.getExecutionRevision(db, unit))?.id,
+      } : undefined;
+      cases.push({ sample: JSON.parse(sample) as ShadowOperatorCase, binding });
+    }
+    return prepareOfflineGraphPlan(graph, cases);
+  }
+
+  async claimGraphOfflineShadow(systemId: string, releaseId: string) {
+    return this.atomic(async (db) => {
+      await db.query("UPDATE business_systems SET updated_at=updated_at WHERE id=?").run(systemId);
+      const row = await db.query<GraphReleaseRow>("SELECT * FROM business_graph_releases WHERE business_system_id=? AND id=?").get(systemId, releaseId);
+      if (!row) return { error: "release" as const };
+      const plan = await this.offlineGraphPlan(db, systemId, parseJson(row.graph), true);
+      if (!plan.cases.length) return { error: "samples" as const };
+      const prior = graphRelease(row).offlineShadow;
+      const claim = claimOfflineGraphPlan(plan, prior, this.uuid(), this.timestamp());
+      if (!claim) return { error: "running" as const };
+      await db.query("UPDATE business_graph_releases SET offline_shadow=? WHERE business_system_id=? AND id=?").run(json(claim), systemId, releaseId);
+      return { plan, attemptId: claim.attemptId };
+    });
+  }
+
+  async saveGraphOfflineShadow(systemId: string, releaseId: string, attemptId: string, evidence: OfflineGraphEvidence) {
+    return this.atomic(async (db) => {
+      await db.query("UPDATE business_systems SET updated_at=updated_at WHERE id=?").run(systemId);
+      const row = await db.query<GraphReleaseRow>("SELECT * FROM business_graph_releases WHERE business_system_id=? AND id=?").get(systemId, releaseId);
+      if (!row || graphRelease(row).offlineShadow?.attemptId !== attemptId) return false;
+      if ((await this.offlineGraphPlan(db, systemId, parseJson(row.graph), true)).digest !== evidence.digest) {
+        await db.query("UPDATE business_graph_releases SET offline_shadow=? WHERE business_system_id=? AND id=?")
+          .run(json({ ...evidence, state: "not_performed" }), systemId, releaseId);
+        return false;
+      }
+      await db.query("UPDATE business_graph_releases SET offline_shadow=? WHERE business_system_id=? AND id=?").run(json(evidence), systemId, releaseId);
+      await this.appendEventWith(db, "business.graph.offline_shadow.completed", { businessSystemId: systemId, releaseId, evidence });
+      return true;
     });
   }
 
