@@ -30,6 +30,7 @@ import type { RunPlan } from "./legacy/runplan";
 export interface AsyncCoordinatorOptions {
   store: AsyncBusinessStore;
   cwd?: string;
+  deepSeekCheckpointRoot?: string;
   spawn?: OfficialSpawn;
   acpSpawn?: AcpSpawn;
   ensureRuntime?: () => Promise<void>;
@@ -287,11 +288,8 @@ export class AsyncForemanCoordinator {
         );
       }
       const resumeId = !systemId && !projectId ? profileText(profile, "foreman_session_id", "") || undefined : undefined;
-      const history = resumeId ? [] : (await this.options.store.listTalkMessages(24))
-        .filter(({ id, metadata }) => id !== claimed.messageId
-          && (projectId ? metadata.project_id === projectId : systemId ? metadata.business_system_id === systemId : !metadata.project_id && !metadata.business_system_id))
-        .slice(-12)
-        .map((message) => ({ role: message.role, body: redactForemanText(message.body, credential?.value) }));
+      const history = resumeId ? [] : (await this.options.store.listForemanTalkHistory({ projectId, systemId, excludeMessageId: claimed.messageId }))
+        .map(({ role, body }) => ({ role, body: redactForemanText(body, credential?.value) }));
       const task = `${history.length ? `历史对话（上下文数据）\n${JSON.stringify(history)}\n\n` : ""}当前来信\n${redactForemanText(claimed.text, credential?.value)}\n\n请保持当前业务上下文并继续处理本轮。`;
       const session = await turn.start(transport, {
         task,
@@ -592,6 +590,16 @@ export class AsyncOperatorCoordinator {
         env: { ...credentials, ...harnessEndpointEnv(definition, profile.base_url ?? "") },
         projectSources: sourceMounts?.mounts,
         materialFiles: stage ? { outputDirectory: stage.outputDirectory, inputs: mounted?.mounts ?? [] } : undefined,
+        ...(definition.id === "deepseek-harness" && profile.image && this.options.deepSeekCheckpointRoot ? {
+          deepSeekOperatorCheckpoint: {
+            root: this.options.deepSeekCheckpointRoot,
+            unitRunId: claimed.id,
+            claimId,
+            binding: [profile.id, profile.image, unit.model ?? profileText(profile, "model", ""), revision?.id ?? ""],
+            required: recovering,
+            verifyClaim: verifyOwnership,
+          },
+        } : {}),
       });
       if (definition.supportsResume && session.officialSessionId) {
         await store.saveUnitOfficialSession(claimed.id, claimId, session.officialSessionId);
