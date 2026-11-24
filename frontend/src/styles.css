@@ -152,3 +152,7 @@ button:disabled { cursor: default; opacity: .55; }
 .harness-config-panel .context-note { margin: 14px 0 0; }
 .harness-config-panel .config-actions { margin-top: 16px; }
 .talk-message.historical { border-style: dashed; color: var(--faint); background: #f7f8f8; }
+.sidebar { overflow-y: auto; }
+.count-badge, .status-badge { white-space: nowrap; }
+@media (max-width: 900px) { .dependency-grid { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 720px) { .app-main { padding-top: 74px; } }

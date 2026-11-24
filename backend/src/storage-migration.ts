@@ -126,7 +126,7 @@ export async function migrateStorage(options: StorageMigrationOptions): Promise<
   }
   let source: ManagedDatabase | undefined;
   try {
-    source = new ManagedDatabase(sourceDatabase, { create: false, readonly: true });
+    source = new ManagedDatabase(sourceDatabase);
     const tables = sourceTables(source);
     const tableReports = tables.map(({ table, rows }) => ({ name: table.name, rows: rows.length, digest: tableDigest(rows) }));
     const blobs = blobRecords(sourceCas);

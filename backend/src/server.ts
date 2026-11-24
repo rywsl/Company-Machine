@@ -1955,8 +1955,8 @@ function staticResponse(pathname: string): Response {
   const candidate = normalize(join(root, relative));
   const normalizedRoot = normalize(root);
   if (!candidate.startsWith(`${normalizedRoot}\\`) && !candidate.startsWith(`${normalizedRoot}/`)) return new Response("not found", { status: 404 });
-  const file = existsSync(candidate) ? candidate : join(root, "index.html");
-  if (!existsSync(file)) return new Response("not found", { status: 404 });
+  const file = existsSync(candidate) ? candidate : extname(candidate) ? undefined : join(root, "index.html");
+  if (!file || !existsSync(file)) return new Response("not found", { status: 404 });
   const contentTypes: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".json": "application/json" };
   return new Response(Bun.file(file), { headers: { "content-type": contentTypes[extname(file)] ?? "application/octet-stream", "cache-control": "no-cache" } });
 }
