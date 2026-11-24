@@ -525,6 +525,16 @@ function clearHostState(stage: string, name: string): boolean {
       for (const table of hostStateTables) {
         if (known.has(table)) db.exec(`DELETE FROM ${assertAllowedTable(table, hostStateTables)}`);
       }
+      if (known.has("unit_run_owners")) db.exec("DELETE FROM unit_run_owners");
+      if (known.has("unit_runs")) {
+        db.exec("UPDATE unit_runs SET status='queued', session_id=NULL, error=coalesce(error, 'restore-reset') WHERE status='running'");
+      }
+      if (known.has("machine_attempts")) {
+        db.exec("UPDATE machine_attempts SET status='failed', error=coalesce(error, 'restore-reset'), finished_at=coalesce(finished_at, started_at) WHERE status='running'");
+      }
+      if (known.has("foreman_outbox")) {
+        db.exec("UPDATE foreman_outbox SET status='queued', claimed_at=NULL, started_at=NULL, last_event_at=NULL, completed_at=NULL, elapsed_ms=NULL, business_status='not_started', business_reason='restore-reset' WHERE status='claimed'");
+      }
       if (known.has("secret_requests")) db.exec("UPDATE secret_requests SET status='requested' WHERE status='available'");
     }).immediate();
     return known.has("epoch_pointers") && Boolean(db.query("SELECT 1 FROM epoch_pointers WHERE name = 'active'").get());

@@ -344,7 +344,7 @@ Machine Package 要回答六个问题：
 
 | 形态 | 例子 | 控制接口 | Operator 放在哪里 |
 |---|---|---|---|
-| **A `workspace`：智能体原生工作区** | OpenMontage | 仓库 + agent 指令文件 + 技能 + CLI/Python 工具 | 与产品放在**同一个沙箱**里，cwd 指向工作区。agent 需要使用产品的 shell、文件和运行时，所以拆不开 |
+| **A `workspace`：智能体原生工作区** | OpenMontage | 仓库 + agent 指令文件 + 技能 + CLI 工具 | 与产品放在**同一个沙箱**里，cwd 指向工作区。agent 需要使用产品的 shell、文件和运行时，所以拆不开 |
 | **B `service`：服务型** | MoneyPrinterTurbo、ComfyUI、带 MCP 的 Blender | REST / OpenAPI / MCP，异步任务 | 放在**单独的沙箱**里，经 Station Gateway 访问产品。Gateway 把 OpenAPI 转成 MCP 工具，并统一成“提交 → 轮询 → 取回”的长任务协议。参数是结构化的时候，脚本可以直接调用，不需要 agent |
 | **C `tool`：工具型** | ffmpeg、rclone、pandoc、git | CLI | 一般由 `script` 操作工直接执行 |
 
@@ -404,7 +404,7 @@ spec:
         使用 localization-dub 流水线，把 /factory/in/video 中的视频翻译并配音为 {{ params.target_language }}，
         字幕参考 /factory/in/subtitle。
   probe:
-    run: ["python", "-c", "from tools.tool_registry import registry; import json; registry.discover(); print(json.dumps(registry.support_envelope()))"]
+    run: ["bun", "-e", "import { registry } from './tools/tool_registry'; registry.discover(); console.log(JSON.stringify(registry.support_envelope()))"]
   conformance:
     - {name: zero-key-demo, run: ["make", "demo"], expect: {harvest: {video: video.mp4@1}}}
     - {name: contracts,     run: ["make", "test-contracts"]}
@@ -665,7 +665,7 @@ approval:
 │
 │  Operator 进程：claude -p …   （cwd = /workspace）
 │    ├─ 阅读产品自带的 CLAUDE.md / AGENT_GUIDE.md，以及 FACTORY_NOTES.md
-│    ├─ 运行产品的 CLI / Python 工具
+│    ├─ 运行产品的 CLI 工具
 │    └─ factoryctl inputs / check / submit / approval / fail ──▶ Station Gateway（sidecar）
 │
 ├─ 出网：经出网代理，按“域名 × 方法”放行并计量

@@ -162,13 +162,9 @@ test("Registry rejects empty, non-string, and non-array admission values at thei
   });
 });
 
-test("Bun runs every installed admission conformance case from the archived suite", async () => {
+test("Bun runs every installed admission conformance case", async () => {
   const root = resolve(".");
   const installed = join(root, "spec/mrl/conformance/factory/admit.yaml");
-  const archived = join(root, "removed/python/tests/acceptance/m14/admit.conformance.yaml");
-  const read = async (file: string) => (await Bun.file(file).text()).replaceAll("\r\n", "\n");
-  const [suite, original] = await Promise.all([read(installed), read(archived)]);
-  expect(suite).toBe(original);
   const result = runMrlConformance(root, new Set(), [installed]);
   expect(result.suites).toBe(1);
   expect(result.counts.factory).toBeGreaterThanOrEqual(6);

@@ -446,6 +446,7 @@ const businessRunLabels: Record<string, string> = {
 
 function BusinessRunsPanel({ businessSystemId, revision, bootstrap }: { businessSystemId: string; revision: number; bootstrap: Bootstrap }): ReactElement {
   const [runs, setRuns] = useState<BusinessRun[]>([]);
+  const [selectedInputs, setSelectedInputs] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState("");
 
@@ -483,7 +484,8 @@ function BusinessRunsPanel({ businessSystemId, revision, bootstrap }: { business
   const create = async () => {
     setMessage("");
     try {
-      await createBusinessRun(businessSystemId);
+      await createBusinessRun(businessSystemId, selectedInputs);
+      setSelectedInputs([]);
       await refresh();
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "无法创建运行");
@@ -494,8 +496,18 @@ function BusinessRunsPanel({ businessSystemId, revision, bootstrap }: { business
   const revisions = (bootstrap.runtime_revisions ?? []).filter((item) => item.businessSystemId === businessSystemId).slice(-4).reverse();
   const controls = (bootstrap.runtime_controls ?? []).filter((item) => item.businessSystemId === businessSystemId).slice(-4).reverse();
   const signals = (bootstrap.operator_signals ?? []).filter((item) => item.businessSystemId === businessSystemId).slice(-5).reverse();
+  const materials = bootstrap.assets
+    .filter((asset) => asset.business_system_id === businessSystemId && asset.record_type === "material")
+    .map((asset) => ({ ...asset, inputRef: asset.ref ?? `material://${asset.id}` }));
   return <section className="panel business-runs-panel">
     <div className="panel-head"><div><span className="eyebrow">BUSINESS RUNS</span><h2>业务运行</h2></div><button type="button" className="secondary-button" onClick={() => void create()} disabled={loading}>开始运行</button></div>
+    {materials.length > 0 && <details className="detail-collapse business-run-inputs">
+      <summary>选择输入物料{selectedInputs.length ? ` · 已选 ${selectedInputs.length} 项` : ""}</summary>
+      <div className="check-list">{materials.map((asset) => <label key={asset.id} className="config-field">
+        <span><input type="checkbox" checked={selectedInputs.includes(asset.inputRef)} onChange={(event) => setSelectedInputs((current) => event.target.checked ? [...current, asset.inputRef] : current.filter((value) => value !== asset.inputRef))} /> {asset.title ?? asset.summary ?? asset.type}</span>
+        <small>{asset.inputRef}</small>
+      </label>)}</div>
+    </details>}
     {message && <div className="context-note" role="status">{message}</div>}
     {runs.length === 0 && !loading ? <EmptyState text="当前厂区还没有运行记录。" /> : <div className="business-run-list">{runs.slice(-8).reverse().map((run) => {
       const active = run.status === "queued" || run.status === "running";
@@ -533,7 +545,8 @@ function NodeDetail({ node, bootstrap, onConfigureOperator, onBindingSaved, onCl
 }
 
 function ComposePage({ bootstrap, graph, scope, layout, foremanOpen, selected, talk, foremanTurns, foremanActivity, runRevision, onCancelTalk, harnessConfigRole, harnessConfigRuntime, onToggleForeman, onBack, onLayout, onSelect, onOpenWorkarea, onConfigureForeman, onConfigureOperator, onBindingSaved, onCloseHarnessConfig, onHarnessProfileSaved, onSendTalk, onOpenSecret, onAddProject, materialConversions }: { bootstrap: Bootstrap; graph: Graph; scope: Scope; layout: LayoutState; foremanOpen: boolean; selected: GraphNode | null; talk: TalkMessage[]; foremanTurns: Record<string, ForemanTurn>; foremanActivity: Record<string, string>; runRevision: number; onCancelTalk: (id: string) => Promise<void>; harnessConfigRole: "operator" | "foreman" | null; harnessConfigRuntime: string; onToggleForeman: () => void; onBack: () => void; onLayout: (graph: Graph, nodes: FlowNode[], viewport: Viewport) => void; onSelect: (node: GraphNode | null) => void; onOpenWorkarea: (id: string) => void; onConfigureForeman: () => void; onConfigureOperator: (runtime?: string) => void; onBindingSaved: (unitId: string, binding: OperatorBindingView) => void; onCloseHarnessConfig: () => void; onHarnessProfileSaved: (profile: HarnessProfile, foreman: Bootstrap["foreman"]) => void; onSendTalk: (text: string) => Promise<void>; onOpenSecret: (request: SecretRecord) => void; onAddProject: () => void; materialConversions: ReactNode }): ReactElement {
-  return <section className="compose-page"><div className="compose-head"><div><span className="eyebrow">{scope === "factory" ? "FACTORY TOPOLOGY" : "WORKAREA TOPOLOGY"}</span><h1>{scope === "factory" ? "工厂" : graph.title}</h1><p>{scope === "factory" ? "厂区是现有执行图的聚合节点。双击进入内部。" : "每个项目有自己的 Operator 和 Machine。"}</p></div><div className="compose-actions">{scope === "workarea" && <><button className="secondary-button" onClick={onBack}>← 返回工厂</button><button className="secondary-button" onClick={onAddProject}>添加项目</button>{materialConversions}</>}<button className={`foreman-toggle ${foremanOpen ? "active" : ""}`} onClick={onToggleForeman}><span className={`status-dot ${bootstrap.foreman.configured ? "good" : "warn"}`} />{foremanOpen ? "隐藏厂长" : "打开厂长"}</button></div></div><div className="compose-body"><CanvasView graph={graph} layout={layout} onLayout={onLayout} onSelect={onSelect} onOpenWorkarea={onOpenWorkarea} />{scope === "workarea" && <BusinessRunsPanel businessSystemId={graph.id} revision={runRevision} bootstrap={bootstrap} />}{foremanOpen && <ForemanPanel open={foremanOpen} bootstrap={bootstrap} talk={talk} turns={foremanTurns} activity={Object.values(foremanActivity).at(-1) ?? ""} onCancel={onCancelTalk} onConfigureForeman={onConfigureForeman} onClose={onToggleForeman} onSend={onSendTalk} onOpenSecret={onOpenSecret} />}{selected && !harnessConfigRole && <NodeDetail node={selected} bootstrap={bootstrap} onConfigureOperator={onConfigureOperator} onBindingSaved={onBindingSaved} onClose={() => onSelect(null)} />}{harnessConfigRole && <HarnessConfigPanel open role={harnessConfigRole} bootstrap={bootstrap} initialRuntime={harnessConfigRuntime} onClose={onCloseHarnessConfig} onSaved={onHarnessProfileSaved} />}</div></section>;
+  const isBusinessSystem = scope === "workarea" && graph.metadata?.projection !== "web_read_model.registry_line";
+  return <section className="compose-page"><div className="compose-head"><div><span className="eyebrow">{scope === "factory" ? "FACTORY TOPOLOGY" : "WORKAREA TOPOLOGY"}</span><h1>{scope === "factory" ? "工厂" : graph.title}</h1><p>{scope === "factory" ? "厂区是现有执行图的聚合节点。双击进入内部。" : isBusinessSystem ? "每个项目有自己的 Operator 和 Machine。" : "Registry Line 的 Station、Machine 与运行状态。"}</p></div><div className="compose-actions">{scope === "workarea" && <><button className="secondary-button" onClick={onBack}>← 返回工厂</button>{isBusinessSystem && <><button className="secondary-button" onClick={onAddProject}>添加项目</button>{materialConversions}</>}</>}<button className={`foreman-toggle ${foremanOpen ? "active" : ""}`} onClick={onToggleForeman}><span className={`status-dot ${bootstrap.foreman.configured ? "good" : "warn"}`} />{foremanOpen ? "隐藏厂长" : "打开厂长"}</button></div></div><div className="compose-body"><CanvasView graph={graph} layout={layout} onLayout={onLayout} onSelect={onSelect} onOpenWorkarea={onOpenWorkarea} />{isBusinessSystem && <BusinessRunsPanel businessSystemId={graph.id} revision={runRevision} bootstrap={bootstrap} />}{foremanOpen && <ForemanPanel open={foremanOpen} bootstrap={bootstrap} talk={talk} turns={foremanTurns} activity={Object.values(foremanActivity).at(-1) ?? ""} onCancel={onCancelTalk} onConfigureForeman={onConfigureForeman} onClose={onToggleForeman} onSend={onSendTalk} onOpenSecret={onOpenSecret} />}{selected && !harnessConfigRole && <NodeDetail node={selected} bootstrap={bootstrap} onConfigureOperator={onConfigureOperator} onBindingSaved={onBindingSaved} onClose={() => onSelect(null)} />}{harnessConfigRole && <HarnessConfigPanel open role={harnessConfigRole} bootstrap={bootstrap} initialRuntime={harnessConfigRuntime} onClose={onCloseHarnessConfig} onSaved={onHarnessProfileSaved} />}</div></section>;
 }
 
 function IntakePanel({ system, onClose, onSaved }: { system?: { id: string; title: string }; onClose: () => void; onSaved: () => Promise<void> }): ReactElement {
@@ -554,8 +567,13 @@ function IntakePanel({ system, onClose, onSaved }: { system?: { id: string; titl
     setMessage("");
     try {
       await submitProjectIntake({ business_system_id: system?.id, name: name.trim() || undefined, repo_url: repoUrl.trim() || undefined, local_folder: localFolder.trim() || undefined, files: fileRef.trim() ? [{ name: fileRef.trim(), ref: fileRef.trim() }] : undefined }, projectFiles);
-      setMessage("项目已进入 Foreman Intake 队列。");
       await onSaved();
+      setName("");
+      setRepoUrl("");
+      setLocalFolder("");
+      setFileRef("");
+      setProjectFiles([]);
+      onClose();
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "项目导入失败");
     } finally {
@@ -962,8 +980,8 @@ export function App(): ReactElement {
     }
   }, [activeWebScope, rememberTurn, updateOperatorNode]);
   useEffect(() => { void retry(); }, [retry]);
-  useEffect(() => eventCursor === undefined ? undefined : subscribeToEvents((event) => { void refreshLive(event.type, event.data); }, () => {
-    setConnection((current) => current === "exception" ? current : "degraded");
+  useEffect(() => eventCursor === undefined ? undefined : subscribeToEvents((event) => { void refreshLive(event.type, event.data); }, (detail) => {
+    setConnection((current) => detail?.fatal ? "exception" : current === "exception" ? current : "degraded");
   }, eventCursor), [eventCursor, refreshLive]);
   useEffect(() => {
     if (!assetRevision) return;

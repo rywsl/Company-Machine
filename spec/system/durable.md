@@ -235,7 +235,7 @@ CREATE TABLE leases (
 | | `test_killed_process_is_recovered` | 子进程 `factory job exec` 执行一个会睡眠的 agent job，`RUNNING` 时把子进程杀掉；时钟越过 TTL 后 `Recovery` 把它结案为重试或死信 |
 
 ```
-uv run python tools/harness.py pytest tests/acceptance/m5/test_m5_03_durable.py
+bun run verify:bun
 ```
 
 断言：`out.failed == 0 && out.errors == 0 && out.skipped == 0 && out.passed >= 9`。

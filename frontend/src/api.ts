@@ -158,13 +158,19 @@ export const markProjectResourceReady = (request_id: string) => api<{ request_id
 
 export function subscribeToEvents(
   onEvent: (event: StreamEvent) => void,
-  onError?: () => void,
+  onError?: (detail?: { fatal?: boolean; status?: number }) => void,
   cursor?: string,
 ): () => void {
   const controller = new AbortController();
   let closed = false;
   let nextCursor = cursor;
   let retryTimer: number | undefined;
+  let retryDelayMs = 1_000;
+  const scheduleRetry = () => {
+    if (closed) return;
+    retryTimer = window.setTimeout(connect, retryDelayMs);
+    retryDelayMs = Math.min(retryDelayMs * 2, 30_000);
+  };
   const parse = (frame: string) => {
     let id = "";
     let event = "message";
@@ -178,14 +184,22 @@ export function subscribeToEvents(
     try {
       const payload = JSON.parse(data.join("\n")) as Record<string, unknown>;
       if (id) nextCursor = id;
+      retryDelayMs = 1_000;
       onEvent({ id: id || undefined, type: event, data: payload, at: typeof payload.at === "string" ? payload.at : undefined });
     } catch { onError?.(); }
   };
   const connect = () => {
     if (closed) return;
     const query = nextCursor ? `?cursor=${encodeURIComponent(nextCursor)}` : "";
-    void fetch(`/api/v1/events${query}`, { headers: authHeaders(), signal: controller.signal }).then(async (response) => {
-    if (!response.ok || !response.body) throw new Error(`event stream failed: ${response.status}`);
+    void fetch(`/api/v1/events${query}`, { headers: { ...authHeaders(), Accept: "text/event-stream" }, signal: controller.signal }).then(async (response) => {
+    if (!response.ok || !response.body) {
+      const clientError = response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429;
+      if (clientError) {
+        onError?.({ fatal: true, status: response.status });
+        return;
+      }
+      throw new Error(`event stream failed: ${response.status}`);
+    }
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let pending = "";
@@ -202,13 +216,13 @@ export function subscribeToEvents(
       if (pending.trim()) parse(pending);
       if (!closed) {
         onError?.();
-        retryTimer = window.setTimeout(connect, 1_000);
+        scheduleRetry();
       }
     } finally { reader.releaseLock(); }
     }).catch(() => {
       if (!closed) {
         onError?.();
-        retryTimer = window.setTimeout(connect, 1_000);
+        scheduleRetry();
       }
     });
   };

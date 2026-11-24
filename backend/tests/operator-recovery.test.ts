@@ -67,10 +67,8 @@ test("startup settles only Operator claims whose local owner has exited", async 
     });
     const store = app.store;
     if (!unitRunProcessScope) {
-      expect(store.getUnitRun(run.id, interrupted.id)).toMatchObject({ status: "running", sessionId: "session-dead" });
-      expect(store.listReadyUnitRuns(run.id).map(({ unitId }) => unitId)).toEqual([independentId]);
-      expect(app.events.after().filter(({ type }) => type === "operator.run.failed")).toEqual([]);
-      expect(launches).toEqual([]);
+      expect(store.getUnitRun(run.id, interrupted.id)).toMatchObject({ status: "failed", error: "CONTROL_PLANE_RESTART", sessionId: "session-dead" });
+      expect(app.events.after().filter(({ type }) => type === "operator.run.failed").length).toBe(1);
       return;
     }
     const deadline = Date.now() + 2000;

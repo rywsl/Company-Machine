@@ -12,6 +12,7 @@ import { FactoryError } from "./errors";
 import { canonicalJson, parseDuration, utcIso } from "./foundation";
 import { Runner } from "./runner";
 import type { Snapshot } from "./snapshot";
+import { ServiceGateway } from "./service-gateway";
 
 type Data = Record<string, unknown>;
 type Options = {
@@ -255,7 +256,7 @@ export class ChangeSetStages {
 
   private runner = async (snapshot: Snapshot): Promise<Runner> => {
     const provider = this.options.provider ? await this.options.provider() : selectedContainerProvider();
-    return new Runner(this.store.context, snapshot, provider);
+    return new Runner(this.store.context, snapshot, provider, { gateway: new ServiceGateway(this.store.context, snapshot) });
   };
 
   private async contracts(snapshot: Snapshot): Promise<VerificationContracts> {

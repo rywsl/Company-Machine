@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { archivedMigrationProblems, modulePolicyProblems } from "./module-policy";
+import { modulePolicyProblems } from "./module-policy";
 
 function scan(files: Record<string, string>): string[] {
   const root = mkdtempSync(join(tmpdir(), "mao-module-policy-"));
@@ -126,20 +126,4 @@ test("checks explicit UTF-8, explained catch blocks, and the archived SQLite ver
     "backend/src/library.ts:9:20 空 catch 必须说明可忽略该错误的原因",
     "backend/src/library.ts:11:1 Bun 数据表初始化保留历史 SQLite user_version",
   ]);
-});
-
-test("checks numbering and uniqueness of archived SQL migration filenames", () => {
-  const root = mkdtempSync(join(tmpdir(), "mao-migration-policy-"));
-  try {
-    const archive = "removed/python/src/mao/migrations";
-    const directory = join(root, archive);
-    mkdirSync(directory, { recursive: true });
-    for (const file of ["002_jobs.sql", "002_runs.sql", "unversioned.sql", "README.md"]) {
-      writeFileSync(join(directory, file), "", "utf8");
-    }
-    expect(archivedMigrationProblems(root)).toEqual([
-      `${archive}/002_runs.sql: 历史 SQL 迁移编号 002 与 ${archive}/002_jobs.sql 重复`,
-      `${archive}/unversioned.sql: 历史 SQL 迁移文件名应使用 NNN_<名字>.sql`,
-    ]);
-  } finally { rmSync(root, { recursive: true, force: true }); }
 });

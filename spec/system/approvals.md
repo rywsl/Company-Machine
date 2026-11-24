@@ -454,7 +454,7 @@ diag("E-APPROVAL", S + "/phases", "写了 approval.propose，但 phases 不含 p
 验收命令：
 
 ```
-uv run python tools/harness.py pytest tests/acceptance/m2/test_m2_06_approvals.py
+bun run verify:bun
 ```
 
 断言：`out.failed == 0 && out.errors == 0 && out.skipped == 0 && out.passed >= 13`。

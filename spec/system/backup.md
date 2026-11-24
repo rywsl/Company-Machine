@@ -235,7 +235,7 @@ Bun 验收 `backend/tests/backup.test.ts` 验证在线共享库及独立库恢�
 | | `test_cli_roundtrip` | `factory backup create`、`verify`、`restore` 依次退出码 0，`--json` 输出分别是清单、`{"ok": true, ...}`、恢复报告 |
 
 ```
-uv run python tools/harness.py pytest tests/acceptance/m7/test_m7_04_backup.py
+bun run verify:bun
 ```
 
 断言：`out.failed == 0 && out.errors == 0 && out.skipped == 0 && out.passed >= 7`。

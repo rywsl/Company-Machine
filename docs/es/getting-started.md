@@ -1,4 +1,4 @@
-> **Migration notice.** The active control plane uses Bun + TypeScript with Podman or headless Kiri. This translated document retains historical Python milestone examples. Use the active English or Chinese guides for current commands.
+> **Migration notice.** This translation follows the active Bun + TypeScript entry points. Use the active English or Chinese guides for current commands.
 
 [English](../en/getting-started.md) | [日本語](../ja/getting-started.md) | [한국어](../ko/getting-started.md) | [Français](../fr/getting-started.md) | [Deutsch](../de/getting-started.md) | **Español** | [Português (BR)](../pt-BR/getting-started.md) | [Русский](../ru/getting-started.md) | [简体中文](../zh-CN/getting-started.md)
 
@@ -12,7 +12,7 @@ Esta guía instala el proyecto, ejecuta las comprobaciones y lanza una línea re
 
 | Herramienta | Necesaria para | Notas |
 |---|---|---|
-| Python 3.12+ | todo | |
+| Bun 1.3.14 | active control plane |
 | [uv](https://docs.astral.sh/uv/) | gestión de dependencias y del venv | `uv sync` instala los grupos runtime y dev |
 | Docker | el proveedor predeterminado `docker`, los niveles de pruebas con Docker, `serve` | opcional para esta guía |
 | Claude Code / Codex | estaciones con agentes reales | opcional; las pruebas usan `tests/fakes/fake_agent.py` |
@@ -26,8 +26,8 @@ git clone https://github.com/rywsl/Company-Machine.git
 cd Company-Machine
 uv sync
 
-uv run factory --version                   # CLI del plano de control
-uv run mrl --version                       # kit de herramientas MRL (imprime "mrl 1.0.0")
+bun run factory --version                   # CLI del plano de control
+bun run mrl --version                       # kit de herramientas MRL (imprime "mrl 1.0.0")
 bun run verify:bun     # check spec and implementation consistency before commit or push
 ```
 
@@ -45,11 +45,11 @@ El registro de fixtures `tests/fixtures/registry-m2` contiene máquinas pequeña
 W=/tmp/mao-demo                            # cualquier directorio temporal
 mkdir -p $W && cp -r tests/fixtures/registry-m2 $W/registry
 
-uv run python -c "import json; from tests.fakes.fakelib import local_commands; print(json.dumps(local_commands()))" > $W/commands.json
+bun run tools/verify-runtime.ts
 
 export FACTORY_ROOT=$W/factory             # estado: SQLite, CAS, espacios de trabajo de los jobs
 export FACTORY_REGISTRY=$W/registry        # estructura: las Specs
-F="uv run factory --provider local --local-commands $W/commands.json"
+F="bun run factory --provider local --local-commands $W/commands.json"
 ```
 
 La primera estación, `write@1`, la maneja el agente falso. Su comportamiento lo define el `task.json` del bean de tarea. Este guion escribe un borrador:
@@ -110,7 +110,7 @@ tools/factory/bin/  factoryctl, montado en los sandboxes
 El proveedor predeterminado es `docker`. Construye las imágenes de prueba una vez y después quita `--provider local`:
 
 ```bash
-uv run python tools/build_test_images.py   # construye mao-test/<name>:dev e imprime los ID de las imágenes
+bun run build:test-images   # construye mao-test/<name>:dev e imprime los ID de las imágenes
 bun run verify:bun     # check spec and implementation consistency before commit or push
 ```
 
@@ -119,10 +119,10 @@ En Docker, cada estación se ejecuta como un contenedor no root con `cap-drop AL
 ## 7. Funcionamiento desatendido
 
 ```bash
-uv run factory serve               # un solo proceso: disparadores, ejecuciones, jobs, gobernanza, auditoría, canarios, tickets de activación
-uv run factory serve --once        # un único tick, útil para cron o para depurar
-uv run factory console             # consola web de solo lectura en http://127.0.0.1:8090
-uv run factory metrics             # formato de texto de Prometheus
+bun run factory serve               # un solo proceso: disparadores, ejecuciones, jobs, gobernanza, auditoría, canarios, tickets de activación
+bun run factory serve --once        # un único tick, útil para cron o para depurar
+bun run factory console             # consola web de solo lectura en http://127.0.0.1:8090
+bun run factory metrics             # formato de texto de Prometheus
 ```
 
 La consola solo escucha en `127.0.0.1` y exige el token guardado en `$FACTORY_ROOT/console.token`.

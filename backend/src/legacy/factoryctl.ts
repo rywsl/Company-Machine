@@ -58,8 +58,101 @@ function submitArguments(args: string[]): { port: string; path: string; meta: Re
   }
   return { port, path, meta, json };
 }
+
+function emitArguments(args: string[]): { port: string; dir: string; labels: Record<string, string>; json: boolean } {
+  const labels: Record<string, string> = Object.create(null);
+  let port = "";
+  let dir = "";
+  let json = false;
+  for (let index = 0; index < args.length; index += 1) {
+    const flag = args[index];
+    if (flag === "--json") { json = true; continue; }
+    const value = args[++index];
+    if (!value || value.startsWith("--")) throw new FactoryError("CLI_USAGE", `${flag} 需要参数`);
+    if (flag === "--port") port = value;
+    else if (flag === "--dir") dir = value;
+    else if (flag === "--label") {
+      const split = value.indexOf("=");
+      if (split <= 0) throw new FactoryError("CLI_USAGE", "--label 需要 KEY=VALUE");
+      labels[value.slice(0, split)] = value.slice(split + 1);
+    } else throw new FactoryError("CLI_USAGE", "emit 参数不合法");
+  }
+  if (!pathSegment(port) || !dir) throw new FactoryError("CLI_USAGE", "emit 需要 --port 和 --dir");
+  return { port, dir, labels, json };
+}
 export function log(message: string): void { mkdirSync(ctlDir(), { recursive: true }); writeFileSync(join(ctlDir(), "log.jsonl"), `${JSON.stringify({ at: new Date().toISOString(), message })}\n`, { encoding: "utf8", flag: "a" }); }
 export function fail(reason: string): never { atomic(join(ctlDir(), "fail.json"), { reason }); throw new FactoryError("AGENT_ERROR", reason); }
+
+function serviceBaseUrl(): string {
+  const value = process.env.FACTORY_SERVICE_BASE_URL?.trim();
+  if (!value) throw new FactoryError("SERVICE_UNAVAILABLE", "缺少服务地址");
+  try {
+    const url = new URL(value);
+    if (!/^https?:$/.test(url.protocol) || url.username || url.password) throw new Error("invalid service URL");
+    return url.href.replace(/\/$/, "");
+  } catch { throw new FactoryError("SERVICE_UNAVAILABLE", "服务地址不合法"); }
+}
+
+function servicePath(value: unknown): string {
+  if (typeof value !== "string" || !value.startsWith("/") || value.startsWith("//") || /[\x00-\x1f]/.test(value)) {
+    throw new FactoryError("SERVICE_FAILED", "服务路径不合法");
+  }
+  return value;
+}
+
+async function serviceRequest(method: string, path: string, bodyPath?: string): Promise<unknown> {
+  const response = await fetch(new URL(servicePath(path), serviceBaseUrl()), {
+    method,
+    headers: bodyPath ? { "content-type": "application/json" } : undefined,
+    body: bodyPath ? await Bun.file(mapPath(bodyPath)).text() : undefined,
+  });
+  const text = await response.text();
+  let value: unknown = text;
+  try { value = text ? JSON.parse(text) : {}; } catch { /* Preserve plain service responses for diagnostics. */ }
+  if (!response.ok) throw new FactoryError("SERVICE_FAILED", `服务返回 HTTP ${response.status}`, { status: response.status });
+  return value;
+}
+
+function serviceArguments(argv: string[]): { action: string; method?: string; path?: string; body?: string; url?: string; dest?: string; out?: string } {
+  const action = argv[0];
+  if (!["submit", "poll", "fetch", "openapi"].includes(action)) throw new FactoryError("CLI_USAGE", "service 需要 submit、poll、fetch 或 openapi");
+  const result: { action: string; method?: string; path?: string; body?: string; url?: string; dest?: string; out?: string } = { action };
+  for (let index = 1; index < argv.length; index += 2) {
+    const flag = argv[index];
+    const value = argv[index + 1];
+    if (!value || !["--method", "--path", "--body", "--url", "--dest", "--out"].includes(flag)) throw new FactoryError("CLI_USAGE", "service 参数不合法");
+    if (flag === "--method") result.method = value;
+    else if (flag === "--path") result.path = value;
+    else if (flag === "--body") result.body = value;
+    else if (flag === "--url") result.url = value;
+    else if (flag === "--dest") result.dest = value;
+    else result.out = value;
+  }
+  return result;
+}
+
+async function serviceCommand(argv: string[]): Promise<void> {
+  const args = serviceArguments(argv);
+  if (args.action === "submit" || args.action === "poll") {
+    if (!args.method || !args.path) throw new FactoryError("CLI_USAGE", "service 请求需要 --method 和 --path");
+    const value = await serviceRequest(args.method.toUpperCase(), args.path, args.body);
+    process.stdout.write(`${JSON.stringify(value)}\n`);
+    return;
+  }
+  const destinationArgument = args.action === "openapi" ? args.out : args.dest;
+  if (!args.url || !destinationArgument) throw new FactoryError("CLI_USAGE", args.action === "openapi" ? "service openapi 需要 --url 和 --out" : "service fetch 需要 --url 和 --dest");
+  const url = new URL(args.url);
+  const base = new URL(serviceBaseUrl());
+  if (url.protocol !== base.protocol || url.hostname !== base.hostname || url.port !== base.port) {
+    throw new FactoryError("SERVICE_FAILED", "取回地址超出服务边界");
+  }
+  const response = await fetch(url);
+  if (!response.ok) throw new FactoryError("SERVICE_FAILED", `取回返回 HTTP ${response.status}`, { status: response.status });
+  const destination = mapPath(destinationArgument);
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  await Bun.write(destination, bytes);
+  process.stdout.write(`${JSON.stringify({ url: args.url, [args.action === "openapi" ? "out" : "dest"]: destinationArgument, bytes: bytes.byteLength })}\n`);
+}
 
 function publishReceipt(args: string[]): void {
   const payload: ReceiptPayload = { target: "", locator: {}, items: [], note: "" };
@@ -297,7 +390,7 @@ export interface CtlResponse {
   id: string;
   ok: boolean;
   result: unknown;
-  error: { code: string; message: string } | null;
+  error: { code: string; message: string; detail?: Record<string, unknown> } | null;
 }
 export interface CtlHandler {
   handle(request: CtlRequest): CtlResponse | undefined | Promise<CtlResponse | undefined>;
@@ -708,8 +801,19 @@ export async function main(argv = Bun.argv.slice(2)): Promise<number> {
       process.stdout.write((json ? JSON.stringify(result) : `submitted ${port} ${result.files[0]}`) + "\n");
       return 0;
     }
+    if (command === "emit") {
+      const args = emitArguments(argv.slice(1));
+      const response = await request("emit", { port: args.port, dir: args.dir, labels: args.labels }, { ctl: process.env.FACTORY_INSTANCE_CTL ?? process.env.FACTORY_CTL });
+      if (!response.ok) {
+        process.stderr.write((response.error?.message ?? "实例产出未被接受") + "\n");
+        return 1;
+      }
+      process.stdout.write(`${args.json ? JSON.stringify(response.result) : "emitted"}\n`);
+      return 0;
+    }
     if (command === "log") { log(argv.slice(1).join(" ")); return 0; }
     if (command === "receipt") { publishReceipt(argv.slice(1)); return 0; }
+    if (command === "service") { await serviceCommand(argv.slice(1)); return 0; }
     if (command === "harvest") { await harvest(); return 0; }
     if (command === "fail") { fail(argv.slice(1).join(" ")); }
     throw new FactoryError("CLI_USAGE", "未知 factoryctl 命令");

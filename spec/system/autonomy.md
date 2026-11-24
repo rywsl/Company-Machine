@@ -29,7 +29,6 @@
 
 | 不做 | 归属 |
 |---|---|
-| 真实 Claude Code / Codex、Docker 上的同一闭环 | M6-03，`live.md` |
 | 新的组件接口 | 不做。发现缺口时按 `plan/README.md` 第 5 节写日志并阻塞 |
 
 ---

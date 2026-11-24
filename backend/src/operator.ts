@@ -138,10 +138,15 @@ export class OperatorCoordinator {
   }
 
   reconcileInterruptedRuns(): void {
-    if (!unitRunProcessScope || this.closed) return;
+    if (this.closed) return;
     const { store, events } = this.options;
-    for (const owner of store.runningUnitRunOwners(unitRunProcessScope)) {
-      if (!unitRunOwnerExited(owner, unitRunProcessScope)) continue;
+    const owners = unitRunProcessScope ? store.runningUnitRunOwners(unitRunProcessScope) : store.runningUnitRunOwners();
+    for (const owner of owners) {
+      // Linux uses the PID namespace scope to avoid PID reuse across boots.
+      // Other supported hosts have no equivalent namespace, so inspect the
+      // persisted PID directly and only recover owners whose process exited.
+      if (unitRunProcessScope && !unitRunOwnerExited(owner, unitRunProcessScope)) continue;
+      if (!unitRunProcessScope && (owner.scope !== null || !unitRunOwnerExited(owner, null))) continue;
       const failed = store.interruptUnitRun(owner.unitRunId, owner.token);
       if (failed) events.notifyCommitted(failed);
     }
@@ -171,7 +176,7 @@ export class OperatorCoordinator {
   async restartUnit(unitId: string): Promise<void> {
     const unit = this.options.store.getBusinessUnit(unitId);
     if (!unit) return;
-    const owners = unitRunProcessScope ? this.options.store.runningUnitRunOwners(unitRunProcessScope) : [];
+    const owners = unitRunProcessScope ? this.options.store.runningUnitRunOwners(unitRunProcessScope) : this.options.store.runningUnitRunOwners();
     for (const run of this.options.store.listBusinessRuns(unit.businessSystemId)) {
       for (const unitRun of this.options.store.listUnitRuns(run.id).filter((item) => item.unitId === unitId)) {
         const owner = owners.find((item) => item.unitRunId === unitRun.id);

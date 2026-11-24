@@ -1,4 +1,4 @@
-> **Migration notice.** The active control plane uses Bun + TypeScript with Podman or headless Kiri. This translated document retains historical Python milestone examples. Use the active English or Chinese guides for current commands.
+> **Migration notice.** This translation follows the active Bun + TypeScript entry points. Use the active English or Chinese guides for current commands.
 
 [English](README.md) | [日本語](README_ja.md) | **한국어** | [Français](README_fr.md) | [Deutsch](README_de.md) | [Español](README_es.md) | [Português (BR)](README_pt-BR.md) | [Русский](README_ru.md) | [简体中文](README_zh-CN.md)
 
@@ -11,8 +11,7 @@
 </p>
 
 <p align="center">
-  <img alt="Python 3.12+" src="https://img.shields.io/badge/python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white">
-  <img alt="런타임 의존성 2개" src="https://img.shields.io/badge/runtime%20deps-pyyaml%20%C2%B7%20jsonschema-0f172a?style=flat-square">
+  <img alt="Bun + TypeScript" src="https://img.shields.io/badge/Bun%20%2B%20TypeScript-active-f97316?style=flat-square&logo=bun&logoColor=white">`n  <img alt="런타임 의존성 2개" src="https://img.shields.io/badge/runtime%20deps-pyyaml%20%C2%B7%20jsonschema-0f172a?style=flat-square">
   <img alt="테스트 1448개 통과" src="https://img.shields.io/badge/tests-1448%20passed-22c55e?style=flat-square">
   <img alt="내장 에이전트: 0" src="https://img.shields.io/badge/bundled%20agents-0-f43f5e?style=flat-square">
 </p>
@@ -63,7 +62,7 @@
 
 ### 사전 준비
 
-- **Python 3.12+**와 **[uv](https://docs.astral.sh/uv/)**
+- **Bun 1.3.14** for the active control plane
 - **Docker**(선택): 기본 `docker` 샌드박스 프로바이더와 Docker 테스트 계층에 필요합니다. 이 README의 내용은 모두 `--provider local`로도 동작합니다.
 - **에이전트 CLI**(선택): 실제 스테이션에는 Claude Code 또는 Codex를 씁니다. 테스트는 그 대신 스크립트형 가짜 에이전트를 사용합니다.
 
@@ -74,8 +73,8 @@ git clone https://github.com/rywsl/Company-Machine.git
 cd Company-Machine
 uv sync
 
-uv run factory --version
-uv run mrl --version
+bun run factory --version
+bun run mrl --version
 bun run verify:bun     # check specs, implementation and acceptance tests
 ```
 
@@ -83,25 +82,25 @@ bun run verify:bun     # check specs, implementation and acceptance tests
 
 ```bash
 # 1. 레지스트리 컴파일 (종료 코드 0 = 오류 없음, 3 = 유효하지 않음)
-uv run factory check tests/fixtures/registry-m2
+bun run factory check tests/fixtures/registry-m2
 
 # 2. 소재를 가져오고, 라인을 계획하고 실행
-uv run factory --root .factory --registry <registry> --provider local --local-commands commands.json \
+bun run factory --root .factory --registry <registry> --provider local --local-commands commands.json \
     bean import --type agent.task@1 --file task.json=./task.json
-uv run factory ... line plan note-pipeline@1
-uv run factory ... line run  note-pipeline@1 --in task=sha256:...
+bun run factory ... line plan note-pipeline@1
+bun run factory ... line run  note-pipeline@1 --in task=sha256:...
 
 # 3. 확인
-uv run factory ... line nodes <run-id>
-uv run factory ... bean lineage --direction up <bean-id>
-uv run factory ... status
+bun run factory ... line nodes <run-id>
+bun run factory ... bean lineage --direction up <bean-id>
+bun run factory ... status
 ```
 
 `commands.json`은 로컬 프로바이더용으로, 머신 레시피에 나오는 명령 이름을 호스트 명령에 대응시킵니다. 시작하기 가이드에서 테스트 fixture로부터 이 파일을 생성합니다. 무인 운영을 하려면 데몬과 읽기 전용 콘솔을 실행하세요.
 
 ```bash
-uv run factory serve                 # 트리거, 실행, job, 거버넌스, 감사, 카나리, 웨이크 티켓
-uv run factory console               # http://127.0.0.1:8090, 토큰은 $FACTORY_ROOT/console.token
+bun run factory serve                 # 트리거, 실행, job, 거버넌스, 감사, 카나리, 웨이크 티켓
+bun run factory console               # http://127.0.0.1:8090, 토큰은 $FACTORY_ROOT/console.token
 ```
 
 ---

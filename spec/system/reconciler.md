@@ -245,7 +245,7 @@ I14 的“再跑一次”必须用同一个 `check_registry`。禁止在调和�
 | | `test_i14_compares_tables` | 篡改 `epochs/<commit>/resolutions.json` 里某一行的 `chain` 之后，I14 发现出现，该文件不被覆盖 |
 
 ```
-uv run python tools/harness.py pytest tests/acceptance/m3/test_m3_04_reconciler.py
+bun run verify:bun
 ```
 
 零失败、零跳过。不在本文件规定通过条数的下限。

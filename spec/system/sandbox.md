@@ -25,7 +25,7 @@
 | 秘密注入 | M2（本组件不读取、不记录任何秘密） |
 | 资源队列、GPU、进程数以外的配额调度 | M2 调度器 |
 | 决定挂什么、跑什么命令 | `runner.md`、`gate.md` |
-| 在生产配置或 CLI 默认值里使用 `LocalProvider` | README D5。Bun 业务入口使用 Podman，Python 兼容 CLI 保留 `--provider docker` 以运行旧验收 |
+| 在生产配置或 CLI 默认值里使用 `LocalProvider` | README D5。Bun 业务入口使用 Podman，LocalProvider 仅用于测试 |
 
 安全基线不可降级（D11、R7）。下面任何一条都不允许因为“容器里写不了文件”或“需要 docker”而放开：
 
@@ -318,14 +318,13 @@ Bun Runner 在工位沙箱关闭后清理当前尝试的操作工注入卷。中
 
 没有任何隔离：没有只读、没有网络限制、没有 cgroup。只做两件事。
 
-**命令映射。** `exec` 的 `argv[0]` 先查映射，再做路径替换。默认映射：
+**命令映射。** `exec` 的 `argv[0]` 先查显式映射，再做路径替换。活动控制面不提供 Python 解释器映射：
 
 | argv[0] | 替换成 |
 |---|---|
-| `python3` | `[sys.executable]` |
-| `/opt/factory/bin/factoryctl` | `[sys.executable, str(root / "tools" / "factory" / "bin" / "factoryctl")]` |
+| `/opt/factory/bin/factoryctl` | `[Bun.argv[0], str(root / "tools" / "factory" / "bin" / "factoryctl")]`（Windows 本地测试） |
 
-构造参数 `commands` 里的键覆盖默认映射。值是参数列表，接到 argv 其余元素前面。`tests/fakes/fakelib.py` 的 `local_commands()` 就是这样把 `upper-text`、`count-text`、`check-task`、`/opt/operator/bin/fake-agent` 指到夹具脚本的。
+构造参数 `commands` 里的键提供测试命令映射。值是参数列表，接到 argv 其余元素前面。`tests/fakes/fakelib.ts` 的 `localCommands()` 就是这样把 `upper-text`、`count-text`、`check-task`、`/opt/operator/bin/fake-agent` 指到 Bun 夹具脚本的。
 
 **路径映射。** 从 `spec.mounts` 建立 `target → source`。另外把 `/tmp` 映射到 `root / "tmp" / "sandboxes" / spec.name / "tmp"`（不存在则创建，含 `home` 子目录）。按 target 长度从长到短替换 argv 和 env 值里的前缀：
 
@@ -336,8 +335,7 @@ Bun Runner 在工位沙箱关闭后清理当前尝试的操作工注入卷。中
 
 `exec` 的环境**不是**宿主环境的拷贝。只包含映射之后的沙箱 env，外加：
 
-- Windows 上如果宿主有 `SYSTEMROOT`、`WINDIR`、`PATHEXT`、`COMSPEC`，原样拷贝这四个，否则解释器启动不了；
-- `PYTHONIOENCODING=utf-8`。
+- Windows 上如果宿主有 `SYSTEMROOT`、`WINDIR`，原样拷贝这些变量，以便 Bun 子进程启动。
 
 工作目录是 `workdir`（缺省 `spec.workdir`）做同样的前缀替换。替换后的目录不存在则创建。
 
@@ -419,7 +417,7 @@ Podman 缺失、machine 未初始化、服务不可连接和镜像不可用都�
 | `test_build_run_argv_egress_switch_is_not_host` | 开关打开时网络是 `bridge`，安全标志仍在，仍然没有 `host` |
 | `test_build_run_argv_rejects_docker_sock` | 挂载源含 `docker.sock` → `SANDBOX_SPEC_INVALID`，不返回 argv |
 | `test_image_ref_invalid` | 5.3：`python:latest` → `IMAGE_REF_INVALID` |
-| `test_local_provider_rewrites_virtual_paths` | 5.6：`FACTORY_IN` 被换成 mount 的 source；`python3` 走当前解释器 |
+| `test_local_provider_rewrites_virtual_paths` | 5.6：`FACTORY_IN` 被换成 mount 的 source；显式命令映射使用 Bun 夹具 |
 | `test_docker_exec_is_non_root_without_sock` | `@pytest.mark.docker`。真的 `open`/`exec`：`id -u` 是 `10001`，容器里没有 `/var/run/docker.sock` |
 
 活动 Bun runtime 还覆盖 `test_requires_a_rootless_podman_service_on_linux`，锁定 Linux Podman 健康检查拒绝 rootful 或无法确认 rootless 的服务。

@@ -143,13 +143,13 @@ Data hygiene is handled by `factory gc [--dry-run]`, which applies retention, to
 | `factory console` | the same data as a local web page |
 | `factory bean lineage` / `factory cache explain` | why a bean exists; why a job was or was not reused |
 
-## 6. Known gaps (2026-11-13)
+## 6. Historical walkthrough gaps
 
-These were found while running the walkthrough for this documentation. They are runtime defects, not documentation choices, and are tracked for the designer and implementer. The guides above describe the intended behaviour.
+The 2026-11-13 walkthrough recorded the four items below. The current Bun implementation and regression suite cover these paths.
 
 | # | Gap | Effect you will see |
 |---|---|---|
-| 1 | Sink receipts are claimed but never published or verified on the production path: `ReceiptStore.publish`, `ReceiptStore.settle` and `connectors.verify` have no callers in `src/mao`. | Sink jobs seal without receipt verification. Running the same sink again with the same idempotency key fails with `IDEMPOTENCY_CONFLICT` instead of being recognised as a duplicate. |
-| 2 | No production code passes a `JobCache` to `LineRunner`. | `cache_hit` is always `false` and `factory cache ls` stays empty, even for identical transform jobs. |
-| 3 | `factory trigger process`, the console, ChangeSet rebuilds and shadow runs build `Runner` without the `ServiceGateway`. | Service (form B) stations fail with `FORM_UNSUPPORTED` on those paths. |
-| 4 | `factory receipt {ls,show,verify,void}` and `factory source run` (`spec/system/connectors.md`) are not implemented. | Receipts can't be re-verified or voided from the CLI. |
+| 1 | Resolved in the current Bun baseline. Sink receipt publication, verification, idempotency and re-audit are wired through Runner. | Sink completion records a verified receipt and repeated keys are handled as duplicates. |
+| 2 | Resolved in the current Bun baseline. Station and line execution paths use JobCache. | Cache hits are persisted and exposed by cache commands and run output. |
+| 3 | Resolved in the current Bun baseline. Production Runner construction installs ServiceGateway. | Service stations execute submit, poll and fetch through the gateway. |
+| 4 | Resolved in the current Bun baseline. Connector CLI provides receipt listing, inspection, verification, voiding and Source execution. | Operators can re-verify or void receipts and run Source stations from the CLI. |

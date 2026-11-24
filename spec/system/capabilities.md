@@ -380,7 +380,7 @@ runtime:
 | | `test_invalid_resources_fail_job` | `writable` 含 `/workspace/x`、`pids: 0`：job `FAILED`，`RESOURCES_INVALID`，`field` 正确 |
 | | `test_image_build_network_default` | 没有 `images` 段时，`ImageConfig.load(...).network == "default"`，构建 argv 里是 `--network default`；显式写 `none` 仍是 `none` |
 
-验收命令：`uv run python tools/harness.py pytest <文件>`，断言 `out.failed == 0 && out.errors == 0 && out.skipped == 0`，`passed` 不少于上表的行数。
+验收命令：`bun run verify:bun
 
 ---
 

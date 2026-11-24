@@ -1,4 +1,4 @@
-> **Migration notice.** The active control plane uses Bun + TypeScript with Podman or headless Kiri. This translated document retains historical Python milestone examples. Use the active English or Chinese guides for current commands.
+> **Migration notice.** This translation follows the active Bun + TypeScript entry points. Use the active English or Chinese guides for current commands.
 
 [English](../en/getting-started.md) | [日本語](../ja/getting-started.md) | [한국어](../ko/getting-started.md) | [Français](../fr/getting-started.md) | [Deutsch](../de/getting-started.md) | [Español](../es/getting-started.md) | [Português (BR)](../pt-BR/getting-started.md) | **Русский** | [简体中文](../zh-CN/getting-started.md)
 
@@ -12,7 +12,7 @@
 
 | Инструмент | Для чего нужен | Примечания |
 |---|---|---|
-| Python 3.12+ | для всего | |
+| Bun 1.3.14 | active control plane |
 | [uv](https://docs.astral.sh/uv/) | управление зависимостями и venv | `uv sync` устанавливает группы runtime и dev |
 | Docker | провайдер `docker` по умолчанию, уровни тестов с Docker, `serve` | для этого руководства не обязателен |
 | Claude Code / Codex | станции с настоящими агентами | необязательно; тесты используют `tests/fakes/fake_agent.py` |
@@ -26,8 +26,8 @@ git clone https://github.com/rywsl/Company-Machine.git
 cd Company-Machine
 uv sync
 
-uv run factory --version                   # CLI плоскости управления
-uv run mrl --version                       # инструментарий MRL (выводит "mrl 1.0.0")
+bun run factory --version                   # CLI плоскости управления
+bun run mrl --version                       # инструментарий MRL (выводит "mrl 1.0.0")
 bun run verify:bun     # check spec and implementation consistency before commit or push
 ```
 
@@ -45,11 +45,11 @@ bun run verify:bun
 W=/tmp/mao-demo                            # любой временный каталог
 mkdir -p $W && cp -r tests/fixtures/registry-m2 $W/registry
 
-uv run python -c "import json; from tests.fakes.fakelib import local_commands; print(json.dumps(local_commands()))" > $W/commands.json
+bun run tools/verify-runtime.ts
 
 export FACTORY_ROOT=$W/factory             # состояние: SQLite, CAS, рабочие каталоги заданий
 export FACTORY_REGISTRY=$W/registry        # структура: Spec
-F="uv run factory --provider local --local-commands $W/commands.json"
+F="bun run factory --provider local --local-commands $W/commands.json"
 ```
 
 Первой станцией, `write@1`, управляет фейковый агент. Его поведение задаётся файлом `task.json` в Bean с задачей. Этот сценарий пишет один черновик:
@@ -110,7 +110,7 @@ tools/factory/bin/  factoryctl, монтируется в песочницы
 Провайдер по умолчанию — `docker`. Один раз соберите тестовые образы, затем уберите `--provider local`:
 
 ```bash
-uv run python tools/build_test_images.py   # собирает mao-test/<name>:dev и выводит ID образов
+bun run build:test-images   # собирает mao-test/<name>:dev и выводит ID образов
 bun run verify:bun     # check spec and implementation consistency before commit or push
 ```
 
@@ -119,10 +119,10 @@ bun run verify:bun     # check spec and implementation consistency before commit
 ## 7. Работа без присмотра
 
 ```bash
-uv run factory serve               # один процесс: триггеры, запуски, задания, управление, аудит, канарейки, тикеты пробуждения
-uv run factory serve --once        # один такт; удобно для cron или отладки
-uv run factory console             # веб-консоль только для чтения на http://127.0.0.1:8090
-uv run factory metrics             # текстовый формат Prometheus
+bun run factory serve               # один процесс: триггеры, запуски, задания, управление, аудит, канарейки, тикеты пробуждения
+bun run factory serve --once        # один такт; удобно для cron или отладки
+bun run factory console             # веб-консоль только для чтения на http://127.0.0.1:8090
+bun run factory metrics             # текстовый формат Prometheus
 ```
 
 Консоль слушает только `127.0.0.1` и требует токен из `$FACTORY_ROOT/console.token`.

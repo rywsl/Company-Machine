@@ -145,6 +145,38 @@ test("backs up a shared WAL database and warehouse and restores business IDs and
   }
 }));
 
+test("restores execution ownership and requeues claimed work", async () => inTemporaryDirectory(async (root) => {
+  const source = join(root, "source");
+  const destination = join(root, "backup");
+  const restoreRoot = join(root, "restored");
+  const context = Context.open(source);
+  const store = new SqliteStore(join(source, "factory.db"), join(source, "factory.db"));
+  try {
+    const system = store.createBusinessSystem({ name: "Restore" });
+    store.createBusinessUnit({ id: "operator-restore", businessSystemId: system.id, kind: "operator", name: "Operator", status: "ready", metadata: {} });
+    const run = store.createBusinessRun(system.id)!;
+    const unitRun = store.listUnitRuns(run.id)[0]!;
+    store.db.query("UPDATE unit_runs SET status='running' WHERE id=?").run(unitRun.id);
+    store.db.query("INSERT INTO unit_run_owners(unit_run_id,token,scope,pid) VALUES (?,?,?,?)").run(unitRun.id, "old-owner", "old-scope", 12);
+    store.db.query("INSERT INTO machine_attempts(unit_run_id,attempt,session_id,owner_token,status,error,started_at,finished_at) VALUES (?,?,?,?,?,?,?,NULL)")
+      .run(unitRun.id, 1, "old-session", "old-owner", "running", null, "2026-11-24T00:00:00.000Z");
+    const message = store.addTalkMessage({ role: "user", body: "恢复这轮" });
+    const envelope = store.queueForemanMessage(message.id, message.body);
+    expect(store.claimForemanMessage(envelope.id)?.status).toBe("claimed");
+
+    await createBackup({ root: source }, destination);
+    await restoreBackup(destination, restoreRoot);
+
+    const restored = new SqliteStore(join(restoreRoot, "factory.db"), join(restoreRoot, "factory.db"));
+    try {
+      expect(restored.listUnitRuns(run.id)[0]?.status).toBe("queued");
+      expect(restored.db.query("SELECT * FROM unit_run_owners").all()).toEqual([]);
+      expect(restored.db.query("SELECT status,error FROM machine_attempts WHERE unit_run_id=?").get(unitRun.id)).toEqual({ status: "failed", error: "restore-reset" });
+      expect(restored.getForemanMessage(envelope.id)).toMatchObject({ status: "queued", claimedAt: undefined, businessStatus: "not_started" });
+    } finally { restored.close(); }
+  } finally { store.close(); context.close(); }
+}));
+
 test("reports corrupt and missing blobs, extra files, and unsafe paths before restore", async () => inTemporaryDirectory(async (root) => {
   const source = join(root, "source");
   const destination = join(root, "backup");

@@ -10,6 +10,7 @@ import { AdmissionProtections, nonnegative, parseAdmission, parsePools, resource
 import type { Snapshot } from "./snapshot";
 import { TriggerEngine } from "./triggers";
 import { tableColumns } from "./schema";
+import { instanceConfig } from "./instances";
 
 type JsonObject = Record<string, unknown>;
 type QueueEntry = { id: string; epoch: string; station: string; line: string | null; inputs: string; pid: number | null };
@@ -99,6 +100,7 @@ export class Scheduler {
   private readonly runners = new Map<string, Runner>();
   private readonly lines = new Map<string, LineRunner>();
   private readonly demands = new Map<string, Resources & { pool?: string }>();
+  private readonly recoveredInstances = new Set<string>();
   private readonly admission: AdmissionProtections;
 
   constructor(readonly context: Context, readonly snapshot: Snapshot, readonly runner: Runner, private readonly options: Options = {}) {
@@ -259,6 +261,7 @@ export class Scheduler {
     }).immediate();
     const dead = this.scanDead();
     const blockedEpochs = await this.prepareEpochs();
+    await this.maintainInstances();
     this.advanceRuns();
     if (options.pump === false) this.refreshAdmission();
     const pumped = options.pump === false ? [] : await this.pumpPrepared();
@@ -268,6 +271,16 @@ export class Scheduler {
     if (pumped.length) this.advanceRuns();
     return { expired, cron, triggered, pumped, dead: [...new Set(dead)].sort(),
       ...(Object.keys(blockedEpochs).length ? { blockedEpochs } : {}) };
+  }
+
+  private async maintainInstances(): Promise<void> {
+    for (const [epoch, runner] of this.runners) {
+      if (!this.recoveredInstances.has(epoch)) {
+        await runner.instances.recover();
+        this.recoveredInstances.add(epoch);
+      }
+      await runner.instances.reconcile(runner.snapshot);
+    }
   }
 
   private scheduledRuns(): Array<{ id: string; epoch: string }> {
@@ -456,7 +469,22 @@ export class Scheduler {
       }
       const priority = (pool: string) => compartments.get(pool)?.priority ?? 0;
       candidates.sort((a, b) => priority(b.need.pool) - priority(a.need.pool));
+      const instanceClaims = new Map<string, number>();
+      // Existing scheduler claims represent leases that have not completed
+      // yet, including claims made by another scheduler process. A station
+      // has one fixed instance mode in a snapshot, so counting these claims
+      // is safe for pooled capacity and ignored for once/resident stations.
+      for (const claim of active) instanceClaims.set(claim.station, (instanceClaims.get(claim.station) ?? 0) + 1);
       for (const { row, need, snapshot } of candidates) {
+        // Instance-backed stations have a second, station-local capacity
+        // constraint.  A resident station can only run when its resident
+        // instance is ready.  Pooled stations may admit up to pool_size
+        // concurrent leases and otherwise remain queued until a lease is
+        // released.  This check is deliberately performed before claiming
+        // the job so waiting jobs do not consume attempts or scheduler
+        // resources.
+        const claimedForStation = instanceClaims.get(row.station) ?? 0;
+        if (!this.instanceCapacityAvailable(row.station, snapshot, claimedForStation)) continue;
         const inputs = JSON.parse(row.inputs) as Record<string, string[]>;
         const rule = config.wip?.find(({ station }) => {
           const key = snapshot.key("Station", station);
@@ -476,10 +504,32 @@ export class Scheduler {
         claim.run(row.id, row.station, process.pid, need.cpu, need.memoryMb, need.gpu, need.pool);
         account(row.station, need);
         this.event("scheduler.admitted", { job: row.id, compartment: need.pool }, row.id);
+        instanceClaims.set(row.station, claimedForStation + 1);
         chosen.push(row.id);
       }
       return chosen;
     }).immediate();
+  }
+
+  private instanceCapacityAvailable(stationKey: string, snapshot: Snapshot, pendingClaims = 0): boolean {
+    const instances = this.runners.get(snapshot.epoch)?.instances ?? this.runner.instances;
+    if (!instances) return true;
+    try {
+      const station = snapshot.spec(stationKey);
+      const machineKey = snapshot.key("Machine", station.machine);
+      const machine = snapshot.spec(machineKey) as Record<string, any>;
+      const config = instanceConfig(machine);
+      if (config.mode === "once") return true;
+      const records = instances.list(stationKey);
+      if (config.mode === "resident") return records.some((record) => record.mode === "resident" && record.state === "ready");
+      const poolSize = config.poolSize;
+      const occupied = records.filter((record) => record.mode === "pooled" && (record.state === "busy" || record.state === "starting")).length;
+      return occupied + pendingClaims < poolSize;
+    } catch {
+      // Static validation in Runner will report malformed instance
+      // configuration. Scheduler leaves such jobs queued for that result.
+      return true;
+    }
   }
 
   private scanDead(): string[] {

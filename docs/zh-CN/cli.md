@@ -3,8 +3,7 @@
 # 命令行参考
 
 活动命令行运行在 Bun 上。工厂控制面入口是 `factory`，MRL 工具入口是
-`mrl`。完整的历史 Python 命令和旧参数保存在 `removed/python/`，用于迁移
-审计。
+`mrl`。旧命令实现可通过 Git 历史查看。
 
 ## 安装和入口
 
@@ -56,6 +55,4 @@ Bun MRL CLI 接受内联 JSON 映射，也接受 `@FILE` 文件引用。
 
 ## 历史参考
 
-旧 Python `factory`、`mrl` 和 `factoryctl` 实现保存在
-[`removed/python/`](../../removed/python/)。Bun 控制面和 `bun run verify:bun`
-都不会加载这些历史文件。
+旧命令实现可通过 Git 历史查看。Bun 控制面使用 `bun run verify:bun`。

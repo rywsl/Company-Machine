@@ -548,7 +548,7 @@ handler 每次轮询同一个请求 id 时，调用 `poll_handoff(ctx, Inbox.fin
 | | `test_handoff_screenshot_rules` | 截图不是 PNG：ctl 错误 `HANDOFF_SCREENSHOT_INVALID`，消息含 `format`；`answer` 是 `point` 却没有截图：消息含 `required`；都不开事项；`factoryctl handoff` 缺 `--answer` 退出码 2 |
 | | `test_console_screenshot_click` | 控制台详情页含 `<input type="image" name="point"`，`/inbox/<id>/screenshot` 返回 PNG，CSP 含 `img-src 'self'`；`POST point.x=…&point.y=…` 把点交给操作工 |
 
-验收命令：`uv run python tools/harness.py pytest <文件>`，断言 `out.failed == 0 && out.errors == 0 && out.skipped == 0`，`passed` 不少于上表的行数。
+验收命令：`bun run verify:bun
 
 ---
 

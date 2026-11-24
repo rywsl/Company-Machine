@@ -9,6 +9,8 @@ export * from "./gate";
 export * from "./operator";
 export * from "./jobs";
 export * from "./runner";
+export * from "./service-gateway";
+export * from "./instances";
 export * from "./runplan";
 export * from "./runs";
 export * from "./async-repositories";

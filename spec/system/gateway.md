@@ -229,7 +229,7 @@ M2 的 `FORM_UNSUPPORTED` 保留：网关未安装时仍抛它，`detail` 与 `c
 | | `test_pooled_reset_between_jobs` | 两个 job 之间执行了 `reset` 的参数列表；第一个 job 的输出目录不被第二个读取 |
 
 ```
-uv run python tools/harness.py pytest tests/acceptance/m4/test_m4_03_gateway.py
+bun run verify:bun
 ```
 
 零失败、零跳过。

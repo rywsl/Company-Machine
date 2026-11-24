@@ -24,7 +24,7 @@ Linux headless Kiri 由 `backend/runtime/kiri.ts` 通过官方 Docker API 兼容
 
 命令行入口是 `bun run factory registry check <registry>`，加上 `--json` 输出稳定的机器可读诊断。`backend/mrl/factory.test.ts` 使用 `tests/fixtures/registry-m1` 和 `tests/fixtures/registry-m2` 锁定 YAML、布局和 schema 阶段。内核事实抽取、宪法求值、表达式位置类型环境、转换解析和完整诊断排序仍需在后续阶段接入同一个 Registry 结果，不得恢复 Python 入口。
 
-旧 Python MRL 和 factory profile 实现只保存在 `removed/python/`，不参与活动控制面启动。表达式静态检查、模板 API、MRL-R 规则和 Registry 结构检查由 TypeScript 测试锁定边界。
+旧 MRL 和 factory profile 实现已从工作树移除。表达式静态检查、模板 API、MRL-R 规则和 Registry 结构检查由 TypeScript 测试锁定边界。
 
 ## 性能与安全约束
 
@@ -32,7 +32,7 @@ Linux headless Kiri 由 `backend/runtime/kiri.ts` 通过官方 Docker API 兼容
 
 ## 验证
 
-TypeScript 单元测试位于 `backend/mrl/mrl.test.ts`、`backend/mrl/checker.test.ts`、`backend/mrl/rules.test.ts` 和 `backend/mrl/factory.test.ts`。CLI 可用 `bun run mrl --help`、`bun run mrl eval`、`bun run mrl template`、`bun run mrl check`、`bun run mrl run` 和 `bun run factory registry check tests/fixtures/registry-m1` 验证。每次变更应运行 `bun test backend/mrl`，活动提交前运行 `bun run verify:bun`。历史 Python 参考实现和旧映射位于 `removed/python/`。
+TypeScript 单元测试位于 `backend/mrl/mrl.test.ts`、`backend/mrl/checker.test.ts`、`backend/mrl/rules.test.ts` 和 `backend/mrl/factory.test.ts`。CLI 可用 `bun run mrl --help`、`bun run mrl eval`、`bun run mrl template`、`bun run mrl check`、`bun run mrl run` 和 `bun run factory registry check tests/fixtures/registry-m1` 验证。每次变更应运行 `bun test backend/mrl`，活动提交前运行 `bun run verify:bun`。
 
 
 `createBusinessKernelExecution` 将提供按 Line 端口分组的 `metadata.kernel.inputs` 直接交给既有 `Runner`、`Gate` 和 `LineRunner`。服务将 legacy Run 的终态与 BusinessRun 的 Machine `unit_run` 收口。缺少 `inputs` 时只做快照校验，不能把校验误报为 Runner/Gate 已执行。

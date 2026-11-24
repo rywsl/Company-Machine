@@ -112,7 +112,7 @@ factoryctl receipt --target TARGET [--locator KEY=VALUE]... [--item BEAN_ID=LOCA
 
 - 原子地写入 `/factory/ctl/receipt.json`：先写临时文件，再 rename。重复调用时，以最后一次为准。
 - 缺少 `--target`，或参数格式不对，退出码 2；成功退出码 0。
-- 只用标准库，兼容 Python 3.8（README D7）。
+- 使用 Bun 标准运行时能力（README D7）。
 
 ### 3.3 对 M1 接口的增补
 
@@ -352,7 +352,7 @@ Bun 创建 Source Job 时，显式提供的 Run 上下文须包含 `id`、`epoch
 | | `test_service_form_unsupported` | `form: service` 的 Source → `FORM_UNSUPPORTED` |
 | | `test_policy_violation_defense` | 用补丁让快照里出现越权绑定（绕过宪法的夹具 Registry 使用空宪法 + 直接构造快照对象），`Runner` 仍然拒绝：`POLICY_VIOLATION` |
 
-表中 Python 用例是归档规范证据，位于 `removed/python/`。
+表中历史用例已由活动 Bun 验收覆盖。
 
 ---
 

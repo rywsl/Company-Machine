@@ -26,7 +26,7 @@
 
 ---
 
-> **What is this?** A factory control plane. It does not contain an agent and never calls a model API. Every bit of intelligence comes from official Harnesses you already use (Claude Code headless, Codex, Pi, Qwen Code, DeepSeek Harness, Kimi Code and ZCode) running through the managed Podman or Kiri boundary. The Bun/TypeScript control plane keeps systems, DAGs, materials, Foreman conversations and secrets independent from a host or personal workflow. The former Python implementation is preserved under `removed/python/` as historical evidence.
+> **What is this?** A factory control plane. It does not contain an agent and never calls a model API. Every bit of intelligence comes from official Harnesses you already use (Claude Code headless, Codex, Pi, Qwen Code, DeepSeek Harness, Kimi Code and ZCode) running through the managed Podman or Kiri boundary. The Bun/TypeScript control plane keeps systems, DAGs, materials, Foreman conversations and secrets independent from a host or personal workflow. Earlier implementations can be inspected through Git history.
 
 Agent-native products such as [OpenMontage](https://github.com/OpenMontageInc/OpenMontage) put the agent in charge of the whole pipeline. Machine Agent Org works one level up: it treats such products as **machines** on a production line. Each machine is operated by an agent **operator** at a **station**. What one station produces is checked, sealed and handed to the next station as its input, until a **sink** publishes the result to S3, GitHub, YouTube or anywhere else.
 
@@ -91,7 +91,7 @@ bun run factory business units <business-system-id>
 bun run factory business runs <business-system-id>
 ```
 
-The former registry and line CLI is preserved under `removed/python/` for historical reference. The active entry point is the Bun Web App and business CLI.
+The active entry point is the Bun Web App and business CLI.
 
 ---
 
@@ -213,7 +213,7 @@ The pipeline computes the risk tier from the diff, and the foreman cannot lower 
 
 ## CLI at a Glance
 
-Two active entry points run on Bun. `factory` manages business systems and runtime state, while `mrl` evaluates the TypeScript MRL runtime. The historical Python command surface remains under `removed/python/`.
+Two active entry points run on Bun. `factory` manages business systems and runtime state, while `mrl` evaluates the TypeScript MRL runtime.
 
 | Group | Commands |
 |---|---|
@@ -230,7 +230,7 @@ Exit codes for the active CLI are `0` success, `1` business or request failure, 
 
 ## Project Status
 
-The active source and runtime check is `bun run verify:bun`. Historical milestone descriptions and the archived Python verifier remain under `removed/python/` for project context.
+The active source and runtime check is `bun run verify:bun`.
 
 | Milestone | Delivered |
 |---|---|
@@ -252,7 +252,6 @@ The active source and runtime check is `bun run verify:bun`. Historical mileston
 ```
 backend/mrl/      MRL: lexer, parser, checker, evaluator, rules
 backend/src/      Bun business control plane and CLI
-removed/python/   historical Python implementation and legacy fixtures
 spec/             normative specs: MRL 1.0, factory profile, schemas, system specs, example registry
 plan/             historical design, task and review material
 backend/tests/    active Bun acceptance tests

@@ -3,8 +3,7 @@
 # CLI reference
 
 The active command-line tools run on Bun. The control-plane CLI is `factory`
-and the MRL toolkit is `mrl`. Historical Python commands and their complete
-reference remain under `removed/python/` for migration review.
+and the MRL toolkit is `mrl`.
 
 ## Install and entry points
 
@@ -58,6 +57,4 @@ errors, and `4` for evaluation or rule-runtime errors.
 
 ## Historical reference
 
-The former Python `factory`, `mrl`, and `factoryctl` implementations are
-preserved in [`removed/python/`](../../removed/python/). They are not loaded by
-the Bun control plane or by `bun run verify:bun`.
+Earlier command implementations can be inspected through Git history.

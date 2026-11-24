@@ -1,6 +1,6 @@
 # 开发
 
-活动产品使用 Bun 和 TypeScript。原 Python 实现和旧验收夹具保存在 `removed/python/`，只作为历史证据。
+活动产品使用 Bun 和 TypeScript。旧实现可通过 Git 历史查看。
 
 ## 提交前验证
 

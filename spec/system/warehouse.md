@@ -377,7 +377,7 @@ Bun 从源文件描述符分块读取，每一块同时写入工厂根目录下�
 文件：`tests/acceptance/m1/test_m1_03_warehouse.py`。
 
 ```bash
-uv run python tools/harness.py pytest tests/acceptance/m1/test_m1_03_warehouse.py
+bun run verify:bun
 ```
 
 | 测试 | 验证 |

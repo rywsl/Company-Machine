@@ -1,5 +1,5 @@
-import { existsSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { existsSync, mkdirSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import type { ContainerProvider, Sandbox, SandboxSpec } from "../../runtime/podman";
 import { spawnLoggedProcess, type LoggedProcess } from "../../runtime/process-logs";
 import { FactoryError } from "./errors";
@@ -45,10 +45,13 @@ const virtualEnvironment = {
   FACTORY_OUT: "/factory/out",
   FACTORY_CTL: "/factory/ctl",
   FACTORY_WORKSPACE: "/workspace",
+  FACTORY_INSTANCE_CTL: "/factory/instance/ctl",
+  FACTORY_STATE: "/factory/state",
 };
 
 function replacePath(value: string, mappings: Array<[string, string]>): string {
-  for (const [virtual, host] of mappings) if (value === virtual || value.startsWith(`${virtual}/`)) return `${host}${value.slice(virtual.length).replaceAll("/", process.platform === "win32" ? "\\" : "/")}`;
+  const normalized = value.replaceAll("\\", "/");
+  for (const [virtual, host] of mappings) if (normalized === virtual || normalized.startsWith(`${virtual}/`)) return `${host}${normalized.slice(virtual.length).replaceAll("/", process.platform === "win32" ? "\\" : "/")}`;
   return value;
 }
 function mapping(spec: SandboxSpec): Array<[string, string]> {
@@ -64,6 +67,9 @@ export class LocalProvider implements ContainerProvider {
   async open(spec: SandboxSpec): Promise<Sandbox> {
     return new LocalSandboxImpl(spec, this.commands, this.clock, await startLocalSandboxEgress(spec, this.startEgress));
   }
+  async attach(spec: SandboxSpec): Promise<Sandbox> {
+    return new LocalSandboxImpl(spec, this.commands, this.clock, undefined, false);
+  }
   async resolveImage(image: string): Promise<string> { return image; }
   async prepareInjectVolume(_image: string, _volume: string): Promise<void> {}
   async removeVolume(_name: string): Promise<boolean> { return false; }
@@ -73,22 +79,25 @@ export class LocalProvider implements ContainerProvider {
 class LocalSandboxImpl implements Sandbox {
   private readonly children = new Set<LoggedProcess>();
   private closing?: Promise<void>;
-  constructor(private readonly spec: SandboxSpec, private readonly commands: LocalCommandMap, private readonly clock: Clock, private readonly egress?: SandboxEgress) {}
+  private mainExited = false;
+  constructor(private readonly spec: SandboxSpec, private readonly commands: LocalCommandMap, private readonly clock: Clock, private readonly egress?: SandboxEgress, startMain = true) {
+    if (startMain && spec.command?.length) this.startMain(spec.command);
+  }
   get name(): string { return this.spec.name; }
+  alive(): boolean { return !this.closing && !this.mainExited; }
   async exec(argv: string[], options: Parameters<Sandbox["exec"]>[1]) {
     if (this.closing) throw new FactoryError("SANDBOX_CLOSED", "Local sandbox is closed", { name: this.name });
     if (!argv.length || options.timeoutMs <= 0) throw new FactoryError("SANDBOX_SPEC_INVALID", "Invalid local exec request");
     const mappings = mapping(this.spec);
-    const command = this.commands[argv[0]] ? [...this.commands[argv[0]], ...argv.slice(1).map((item) => replacePath(item, mappings))] : argv.map((item) => replacePath(item, mappings));
-    const environment: Record<string, string> = {};
-    for (const key of inheritedKeys) {
-      const value = process.env[key];
-      if (typeof value === "string") environment[key] = value;
+    let command = this.commands[argv[0]] ? [...this.commands[argv[0]], ...argv.slice(1).map((item) => replacePath(item, mappings))] : argv.map((item) => replacePath(item, mappings));
+    // The installed factoryctl is a shebang script without a Windows extension.
+    // Bun can execute it directly on POSIX, while Windows requires an explicit
+    // runtime invocation when the local provider maps the container path.
+    if (process.platform === "win32" && command.length > 0 && /(?:^|[\\/])factoryctl$/i.test(command[0]) && existsSync(command[0])) {
+      command = [Bun.argv[0], ...command];
     }
-    Object.assign(environment, this.spec.env, options.env);
-    for (const [key, value] of Object.entries(virtualEnvironment)) environment[key] = replacePath(value, mappings);
-    const factoryctl = replacePath("/opt/factory/bin/factoryctl", mappings);
-    if (factoryctl !== "/opt/factory/bin/factoryctl") environment.FACTORYCTL = factoryctl;
+    const environment = this.environment(mappings);
+    Object.assign(environment, options.env);
     const mappedWorkdir = replacePath(options.workdir ?? this.spec.workdir ?? "/workspace", mappings);
     const workdir = existsSync(mappedWorkdir) ? mappedWorkdir : dirname(resolve(options.stdout));
     const started = this.clock.monotonic();
@@ -101,6 +110,33 @@ class LocalSandboxImpl implements Sandbox {
       return { exitCode: timedOut ? null : exitCode, timedOut, durationMs: Math.round((this.clock.monotonic() - started) * 1000) };
     } finally { clearTimeout(timer); this.children.delete(child); }
   }
+
+  private environment(mappings: Array<[string, string]>): Record<string, string> {
+    const environment: Record<string, string> = {};
+    for (const key of inheritedKeys) {
+      const value = process.env[key];
+      if (typeof value === "string") environment[key] = value;
+    }
+    Object.assign(environment, this.spec.env);
+    for (const [key, value] of Object.entries(virtualEnvironment)) environment[key] = replacePath(value, mappings);
+    const factoryctl = replacePath("/opt/factory/bin/factoryctl", mappings);
+    if (factoryctl !== "/opt/factory/bin/factoryctl") environment.FACTORYCTL = factoryctl;
+    return environment;
+  }
+
+  private startMain(argv: string[]): void {
+    const mappings = mapping(this.spec);
+    let command = this.commands[argv[0]] ? [...this.commands[argv[0]], ...argv.slice(1).map((item) => replacePath(item, mappings))] : argv.map((item) => replacePath(item, mappings));
+    if (process.platform === "win32" && command.length > 0 && /(?:^|[\\/])factoryctl$/i.test(command[0]) && existsSync(command[0])) command = [Bun.argv[0], ...command];
+    const environment = this.environment(mappings);
+    const workdir = replacePath(this.spec.workdir ?? "/workspace", mappings);
+    const logRoot = resolve(this.spec.mounts.find((mount) => mount.target === "/factory/ctl")?.source ?? join("tmp", "sandboxes", this.name));
+    mkdirSync(logRoot, { recursive: true });
+    const child = spawnLoggedProcess(command, { stdout: join(logRoot, "main.stdout"), stderr: join(logRoot, "main.stderr") }, { cwd: existsSync(workdir) ? workdir : logRoot, env: this.egress?.env(environment) ?? environment });
+    this.children.add(child);
+    void child.exited.then(() => { this.mainExited = true; this.children.delete(child); });
+  }
+
   close(): Promise<void> {
     return this.closing ??= this.closeResources();
   }

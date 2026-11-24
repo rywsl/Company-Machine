@@ -222,7 +222,7 @@ Bun 的 `factory job run` 会绑定可复用工位的缓存键。传入 `--cache
 | `test_no_cache_still_binds` | `--no-cache` 的 job 也写入 `job_keys`，下一次可被复用 |
 | `test_factory_run_cache_flag` | `factory run` 默认不查缓存（M1 行为不变），`--cache` 时命中并输出被复用的 job id |
 
-验收命令：`uv run python tools/harness.py pytest tests/acceptance/m2/test_m2_05_cache.py`，断言 `out.failed == 0 && out.errors == 0 && out.skipped == 0 && out.passed >= 10`。
+验收命令：`bun run verify:bun
 
 ---
 

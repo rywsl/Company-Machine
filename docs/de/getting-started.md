@@ -1,4 +1,4 @@
-> **Migration notice.** The active control plane uses Bun + TypeScript with Podman or headless Kiri. This translated document retains historical Python milestone examples. Use the active English or Chinese guides for current commands.
+> **Migration notice.** This translation follows the active Bun + TypeScript entry points. Use the active English or Chinese guides for current commands.
 
 [English](../en/getting-started.md) | [日本語](../ja/getting-started.md) | [한국어](../ko/getting-started.md) | [Français](../fr/getting-started.md) | **Deutsch** | [Español](../es/getting-started.md) | [Português (BR)](../pt-BR/getting-started.md) | [Русский](../ru/getting-started.md) | [简体中文](../zh-CN/getting-started.md)
 
@@ -12,7 +12,7 @@ Diese Anleitung installiert das Projekt, führt die Prüfungen aus und startet �
 
 | Werkzeug | Benötigt für | Hinweise |
 |---|---|---|
-| Python 3.12+ | alles | |
+| Bun 1.3.14 | active control plane |
 | [uv](https://docs.astral.sh/uv/) | Verwaltung von Abhängigkeiten und venv | `uv sync` installiert die Runtime- und Dev-Gruppen |
 | Docker | den Standard-Provider `docker`, Docker-Teststufen, `serve` | für diese Anleitung optional |
 | Claude Code / Codex | echte Agentenstationen | optional; die Tests verwenden `tests/fakes/fake_agent.py` |
@@ -26,8 +26,8 @@ git clone https://github.com/rywsl/Company-Machine.git
 cd Company-Machine
 uv sync
 
-uv run factory --version                   # CLI der Steuerungsebene
-uv run mrl --version                       # MRL-Toolkit (gibt "mrl 1.0.0" aus)
+bun run factory --version                   # CLI der Steuerungsebene
+bun run mrl --version                       # MRL-Toolkit (gibt "mrl 1.0.0" aus)
 bun run verify:bun     # check spec and implementation consistency before commit or push
 ```
 
@@ -45,11 +45,11 @@ Die Fixture-Registry `tests/fixtures/registry-m2` enthält kleine Maschinen (`to
 W=/tmp/mao-demo                            # beliebiges temporäres Verzeichnis
 mkdir -p $W && cp -r tests/fixtures/registry-m2 $W/registry
 
-uv run python -c "import json; from tests.fakes.fakelib import local_commands; print(json.dumps(local_commands()))" > $W/commands.json
+bun run tools/verify-runtime.ts
 
 export FACTORY_ROOT=$W/factory             # Zustand: SQLite, CAS, Job-Arbeitsbereiche
 export FACTORY_REGISTRY=$W/registry        # Struktur: die Specs
-F="uv run factory --provider local --local-commands $W/commands.json"
+F="bun run factory --provider local --local-commands $W/commands.json"
 ```
 
 Die erste Station, `write@1`, wird vom Fake-Agenten bedient. Sein Verhalten ergibt sich aus der `task.json` der Task-Bean. Dieses Skript schreibt einen Entwurf:
@@ -110,7 +110,7 @@ tools/factory/bin/  factoryctl, in die Sandboxes eingehängt
 Der Standard-Provider ist `docker`. Bauen Sie die Test-Images einmal und lassen Sie dann `--provider local` weg:
 
 ```bash
-uv run python tools/build_test_images.py   # baut mao-test/<name>:dev und gibt die Image-IDs aus
+bun run build:test-images   # baut mao-test/<name>:dev und gibt die Image-IDs aus
 bun run verify:bun     # check spec and implementation consistency before commit or push
 ```
 
@@ -119,10 +119,10 @@ Unter Docker läuft jede Station als Container ohne Root-Rechte mit `cap-drop AL
 ## 7. Unbeaufsichtigt betreiben
 
 ```bash
-uv run factory serve               # ein Prozess: Trigger, Läufe, Jobs, Governance, Audit, Canaries, Weck-Tickets
-uv run factory serve --once        # ein einzelner Tick, praktisch für cron oder zum Debuggen
-uv run factory console             # schreibgeschützte Webkonsole unter http://127.0.0.1:8090
-uv run factory metrics             # Prometheus-Textformat
+bun run factory serve               # ein Prozess: Trigger, Läufe, Jobs, Governance, Audit, Canaries, Weck-Tickets
+bun run factory serve --once        # ein einzelner Tick, praktisch für cron oder zum Debuggen
+bun run factory console             # schreibgeschützte Webkonsole unter http://127.0.0.1:8090
+bun run factory metrics             # Prometheus-Textformat
 ```
 
 Die Konsole bindet sich nur an `127.0.0.1` und verlangt das in `$FACTORY_ROOT/console.token` gespeicherte Token.

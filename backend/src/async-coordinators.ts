@@ -17,7 +17,7 @@ import { AsyncApprovalRepository } from "./legacy/async-approvals";
 import { AsyncSchedulerRepository } from "./legacy/async-scheduler";
 import { AsyncJobCache } from "./legacy/async-cache";
 import { AsyncLineRunner } from "./legacy/async-line-runner";
-import { RandomIds, SystemClock, type Clock, type IdSource } from "./legacy/foundation";
+import { RandomIds, SystemClock, randomUuid, type Clock, type IdSource } from "./legacy/foundation";
 import type { RunPlan } from "./legacy/runplan";
 
 export interface AsyncCoordinatorOptions {
@@ -27,6 +27,7 @@ export interface AsyncCoordinatorOptions {
   acpSpawn?: AcpSpawn;
   ensureRuntime?: () => Promise<void>;
   readSecret?: (ref: string) => Promise<string | undefined>;
+  machine?: (runId: string, unitRunId: string, store: AsyncBusinessStore) => Promise<void> | void;
 }
 
 export interface AsyncLegacyRuntime {
@@ -111,6 +112,41 @@ function recordFromEvent(event: HarnessEvent, projectId: string, unitId: string,
   };
 }
 
+/** Executes the ordinary async Machine boundary by sealing the project's
+ * declared source facts as a portable material. The legacy MachineExecutor
+ * performs the same source activation before downstream Operators consume it.
+ */
+export async function executeAsyncMachine(runId: string, unitRunId: string, store: AsyncBusinessStore): Promise<void> {
+  const unitRun = await store.getUnitRun(runId, unitRunId);
+  const unit = unitRun ? await store.getBusinessUnit(unitRun.unitId) : undefined;
+  if (!unitRun || !unit || unit.kind !== "machine" || !unit.projectId) {
+    if (unitRun) await store.completeUnitRun(unitRun.id, "failed", [], "machine-project-unavailable");
+    return;
+  }
+  const project = await store.getProject(unit.projectId);
+  if (!project || project.businessSystemId !== unit.businessSystemId) {
+    await store.completeUnitRun(unitRun.id, "failed", [], "machine-project-unavailable");
+    return;
+  }
+  const sources = await store.listProjectSources(project.id);
+  const ref = `material://machine/${unitRun.id}`;
+  const artifact: Parameters<AsyncBusinessStore["createArtifact"]>[0] = {
+    projectId: project.id,
+    recordType: "material",
+    kind: "source.activation",
+    ref,
+    summary: `Machine ${unit.name} 已准备项目来源`,
+    purpose: "异步 Machine 来源激活",
+    status: "sealed",
+    inputs: unitRun.inputs,
+    outputs: [],
+    lineage: unitRun.inputs,
+    producer: { machine: unit.id },
+    metadata: { schema: "mao.business-record/1", run_id: runId, unit_run_id: unitRun.id, sources },
+  };
+  await store.completeUnitRun(unitRun.id, "completed", [artifact.ref], undefined, undefined, [artifact]);
+}
+
 function transportFor(profile: Profile, spawn?: OfficialSpawn, acpSpawn?: AcpSpawn) {
   const definition = resolveOfficialHarness(profile.runtime);
   if (!definition) throw new Error(`unknown official Harness: ${profile.runtime}`);
@@ -143,6 +179,7 @@ export class AsyncForemanCoordinator {
 
   private async run(id: string): Promise<void> {
     if (this.closed) return;
+    await this.options.store.recoverStaleForemanClaims(new Date(this.options.store.clock.now().getTime() - 15 * 60_000).toISOString());
     const envelope = await this.options.store.getForemanMessage(id);
     if (!envelope || envelope.status !== "queued") return;
     const profile = (await this.options.store.listHarnessProfiles()).find((item) => item.role === "foreman") as Profile | undefined;
@@ -153,7 +190,8 @@ export class AsyncForemanCoordinator {
       return;
     }
     if (profile.image && this.options.ensureRuntime) await this.options.ensureRuntime();
-    const claimed = await this.options.store.claimForemanMessage(id);
+    const claimToken = randomUuid();
+    const claimed = await this.options.store.claimForemanMessage(id, claimToken);
     if (!claimed) return;
     const turn = new HarnessTurn(profileNumber(profile, "timeout_seconds", 600));
     try {
@@ -199,15 +237,15 @@ export class AsyncForemanCoordinator {
       }
       await turn.close();
       if (failure) {
-        await this.options.store.failForemanMessage(id, failure);
+        await this.options.store.failForemanMessage(id, failure, claimToken);
         return;
       }
       text += redactor.finish();
       await this.options.store.saveHarnessProfileSession(profile.id, officialSessionId);
-      await this.options.store.replyForemanMessage(id, text.trim() || "已完成本轮处理。", { harness: definition.id, session_id: officialSessionId });
+      await this.options.store.replyForemanMessage(id, text.trim() || "已完成本轮处理。", { harness: definition.id, session_id: officialSessionId }, claimToken);
     } catch (error) {
       await turn.close();
-      await this.options.store.failForemanMessage(id, error instanceof Error ? error.message : String(error));
+      await this.options.store.failForemanMessage(id, error instanceof Error ? error.message : String(error), claimToken);
     }
   }
 }
@@ -230,26 +268,70 @@ export class AsyncOperatorCoordinator {
   async close(): Promise<void> { this.closed = true; await Promise.allSettled(this.active.values()); }
 
   private async run(runId: string): Promise<void> {
+    await this.options.store.recoverStaleUnitRuns(new Date(this.options.store.clock.now().getTime() - 15 * 60_000).toISOString());
     const run = await this.options.store.getBusinessRun(runId);
     if (!run || this.closed) return;
-    for (const queued of await this.options.store.listUnitRuns(runId)) {
-      if (this.closed || (queued.status !== "queued" && queued.status !== "waiting_resources")) continue;
-      const unit = await this.options.store.getBusinessUnit(queued.unitId);
-      if (!unit || unit.kind !== "operator" || !unit.projectId) {
-        await this.options.store.completeUnitRun(queued.id, "blocked", [], "operator-project-unavailable");
-        continue;
-      }
+    const system = await this.options.store.getBusinessSystem(run.businessSystemId);
+    const graph = system?.metadata?.graph && typeof system.metadata.graph === "object" ? system.metadata.graph as Record<string, unknown> : undefined;
+    const edges = Array.isArray(graph?.edges) ? graph.edges.flatMap((edge) => {
+      if (!edge || typeof edge !== "object") return [];
+      const value = edge as Record<string, unknown>;
+      return typeof value.source === "string" && typeof value.target === "string" ? [{ source: value.source, target: value.target }] : [];
+    }) : [];
+    let progressed = true;
+    while (progressed && !this.closed) {
+      progressed = false;
+      const unitRuns = await this.options.store.listUnitRuns(runId);
+      for (const queued of unitRuns) {
+        if (this.closed || (queued.status !== "queued" && queued.status !== "waiting_resources")) continue;
+        const predecessors = edges.filter((edge) => edge.target === queued.unitId).map((edge) => unitRuns.find((item) => item.unitId === edge.source)).filter((item): item is NonNullable<typeof item> => Boolean(item));
+        if (predecessors.some((item) => item.status === "failed" || item.status === "blocked")) {
+          await this.options.store.completeUnitRun(queued.id, "blocked", [], "predecessor-failed");
+          progressed = true;
+          continue;
+        }
+        if (predecessors.some((item) => item.status !== "completed")) continue;
+        const predecessorOutputs = predecessors.flatMap((item) => item.outputs);
+        if (predecessorOutputs.length) await this.options.store.setUnitRunInputs(queued.id, predecessorOutputs);
+        const unit = await this.options.store.getBusinessUnit(queued.unitId);
+        if (!unit) {
+          await this.options.store.completeUnitRun(queued.id, "blocked", [], "business-unit-unavailable");
+          progressed = true;
+          continue;
+        }
+        if (unit.kind === "machine") {
+          if (!this.options.machine) {
+            await this.options.store.completeUnitRun(queued.id, "waiting_resources", [], "machine-dispatcher-not-configured");
+          } else {
+            const claimed = await this.options.store.claimUnitRun(runId, unit.id, `machine:${queued.id}`);
+            if (claimed) {
+              progressed = true;
+              void Promise.resolve(this.options.machine(runId, claimed.id, this.options.store)).catch(async (error) => {
+                await this.options.store.completeUnitRun(claimed.id, "failed", [], error instanceof Error ? error.message : String(error));
+              });
+            }
+          }
+          continue;
+        }
+        if (unit.kind !== "operator" || !unit.projectId) {
+          await this.options.store.completeUnitRun(queued.id, "blocked", [], "operator-project-unavailable");
+          progressed = true;
+          continue;
+        }
       const profiles = await this.options.store.listHarnessProfiles();
-      const profile = (profiles.find((item) => item.id === unit.harnessRuntime || item.runtime === unit.harnessRuntime && item.role === "operator")
-        ?? profiles.find((item) => item.role === "operator")) as Profile | undefined;
+      const profile = (unit.harnessRuntime
+        ? profiles.find((item) => item.role === "operator" && (item.id === unit.harnessRuntime || item.runtime === unit.harnessRuntime))
+        : profiles.find((item) => item.role === "operator")) as Profile | undefined;
       if (!profile) {
         await this.options.store.completeUnitRun(queued.id, "waiting_resources", [], "operator-harness-not-configured");
         continue;
       }
       const claimed = await this.options.store.claimUnitRun(runId, unit.id, `${profile.runtime}:${queued.id}`);
       if (!claimed) continue;
+      progressed = true;
       const turn = new HarnessTurn(profileNumber(profile, "timeout_seconds", 600));
       const outputs: string[] = [];
+      const artifacts: Array<Omit<Artifact, "id" | "createdAt">> = [];
       try {
         const { definition, transport } = transportFor(profile, this.options.spawn, this.options.acpSpawn);
         const project = await this.options.store.getProject(unit.projectId);
@@ -274,8 +356,8 @@ export class AsyncOperatorCoordinator {
           if (event.type === "record") {
             const artifact = recordFromEvent(event, unit.projectId, unit.id, definition.id);
             if (artifact) {
-              const stored = await this.options.store.createArtifact(artifact);
-              outputs.push(stored.ref);
+              artifacts.push(artifact);
+              outputs.push(artifact.ref);
             }
           }
           if (event.type === "operator.signal") {
@@ -286,13 +368,14 @@ export class AsyncOperatorCoordinator {
           if (event.type === "session.failed") failed = "official-harness-session-failed";
         }
         await turn.close();
-        await this.options.store.completeUnitRun(queued.id, failed ? "failed" : "completed", outputs, failed);
+        await this.options.store.completeUnitRun(queued.id, failed ? "failed" : "completed", failed ? [] : outputs, failed, undefined, artifacts);
       } catch (error) {
         await turn.close();
-        await this.options.store.completeUnitRun(queued.id, "failed", outputs, error instanceof Error ? error.message : String(error));
+        await this.options.store.completeUnitRun(queued.id, "failed", [], error instanceof Error ? error.message : String(error));
       }
     }
   }
+}
 }
 
 export function createAsyncDispatchers(options: AsyncCoordinatorOptions) {
@@ -301,6 +384,7 @@ export function createAsyncDispatchers(options: AsyncCoordinatorOptions) {
   return {
     foreman: (id: string) => foreman.dispatch(id),
     operator: (runId: string) => operator.dispatch(runId),
+    ...(options.machine ? { machine: options.machine } : {}),
     close: async () => { await Promise.all([foreman.close(), operator.close()]); },
   };
 }

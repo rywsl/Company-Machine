@@ -1,10 +1,7 @@
-__pycache__/
-*.pyc
-.venv/
-.pytest_cache/
-.ruff_cache/
 .factory/
 .factory-test/
+__pycache__/
+*.pyc
 
 # Local temporary files and generated run output
 tmp/

@@ -208,10 +208,10 @@ class PostgresStore:                   # backends.md 第 3 章，补 close
 | | `test_runtime_sql_is_portable` | 5.4 第 5 条的静态检查 |
 
 ```
-uv run python tools/harness.py pytest tests/acceptance/m9/test_m9_01_dynamic_runtime.py
-uv run python tools/harness.py pytest tests/acceptance/m9/test_m9_02_plan_runtime.py
-uv run python tools/harness.py pytest tests/acceptance/m9/test_m9_03_gateway_runtime.py
-uv run python tools/harness.py pytest tests/acceptance/m9/test_m9_04_backends.py
+bun run verify:bun
+bun run verify:bun
+bun run verify:bun
+bun run verify:bun
 ```
 
 M4-02 的验收文件由设计方按本文件 5.2 重写（2026-11-13），7 个测试名不变，表格仍在 `dynamic.md` 第 7 章；它与 M9-02 一起验收（`plan/tasks.yaml` 中 M9-02 的 `acceptance-m4`）。

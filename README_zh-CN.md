@@ -86,7 +86,7 @@ bun run factory project intake --name "视频生产系统" --repo https://exampl
 bun run backend/src/index.ts
 ```
 
-项目来源、Operator、Machine、DAG、物料血缘、Foreman 对话、项目资源请求和运行时状态都从 Bun Web App 管理。Python 产线 CLI 和旧夹具保存在 `removed/python/`。
+项目来源、Operator、Machine、DAG、物料血缘、Foreman 对话、项目资源请求和运行时状态都从 Bun Web App 管理。旧实现可通过 Git 历史查看。
 
 ---
 
@@ -218,7 +218,7 @@ flowchart LR
 
 ## 命令行一览
 
-活动入口是 Bun 的 `factory` CLI、`mrl` CLI 和 Web App。业务命令使用 `business`、`project`、`foreman`、`runtime` 等分组，官方 Harness 由控制面分配，不由项目自建。历史 Python 命令保存在 `removed/python/`。
+活动入口是 Bun 的 `factory` CLI、`mrl` CLI 和 Web App。业务命令使用 `business`、`project`、`foreman`、`runtime` 等分组，官方 Harness 由控制面分配，不由项目自建。
 
 | 分组 | 命令 |
 |---|---|
@@ -243,7 +243,7 @@ flowchart LR
 
 ## 项目状态
 
-当前代码和 spec 的活动一致性检查命令是 `bun run verify:bun`。下面的里程碑说明作为项目历史背景保留，Python 实现与旧验收位于 `removed/python/`。
+当前代码和 spec 的活动一致性检查命令是 `bun run verify:bun`。下面的里程碑说明作为项目历史背景保留。
 
 | 里程碑 | 交付 |
 |---|---|
@@ -267,7 +267,6 @@ backend/mrl/      Bun MRL：词法、语法、检查器、求值器和规则
 backend/src/      Bun 工厂控制面、业务 API、厂长和官方 Harness 分配
 backend/runtime/  Podman 与 Kiri 运行时适配
 frontend/         Web App 与图形化业务投影
-removed/python/   历史 Python 实现、旧 CLI、旧验收和旧夹具
 spec/             规范：MRL 1.0、工厂 profile、schema、系统规范、示例 registry
 plan/             historical design, task and review material
 tests/            spec-linked acceptance tests, system tests and fixtures

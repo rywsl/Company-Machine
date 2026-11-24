@@ -417,9 +417,9 @@ open_line_runner(ctx, snapshot).start_run(
 | | `test_run_state_writes_back` | run 状态随后变化时，线程追加一条带同一 `run_id` 的状态消息 |
 
 ```text
-uv run python tools/harness.py pytest tests/acceptance/m15/test_m15_01_thread.py
-uv run python tools/harness.py pytest tests/acceptance/m15/test_m15_02_cards.py
-uv run python tools/harness.py pytest tests/acceptance/m15/test_m15_03_confirm.py
+bun run verify:bun
+bun run verify:bun
+bun run verify:bun
 ```
 
 断言分别是 `passed >= 10`、`passed >= 5`、`passed >= 6`，且 `failed == 0`、`errors == 0`、`skipped == 0`。阶段门 `acceptance-m15` 为 `passed >= 21`。

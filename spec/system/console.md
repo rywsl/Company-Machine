@@ -200,7 +200,7 @@ job 页面用 `ForemanQuery.job_transcript`（已打码）。会话页面读 `$F
 | | `test_pages_render` | 4.1 的每个页面对存在的对象返回 200 与正确的 `Content-Type`；不存在的 job、会话 → 404 |
 
 ```
-uv run python tools/harness.py pytest tests/acceptance/m7/test_m7_02_console.py
+bun run verify:bun
 ```
 
 断言：`out.failed == 0 && out.errors == 0 && out.skipped == 0 && out.passed >= 8`。
