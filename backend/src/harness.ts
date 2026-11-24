@@ -72,6 +72,13 @@ export interface HarnessEvent {
   metadata?: Record<string, unknown>;
 }
 
+export function harnessFailureReason(event: HarnessEvent): string {
+  const reason = event.metadata?.reason;
+  if (typeof reason === "string" && reason.trim()) return reason;
+  const stopReason = event.metadata?.stopReason;
+  return typeof stopReason === "string" ? `ACP stop reason: ${stopReason}` : "official-harness-session-failed";
+}
+
 export interface HarnessSession {
   readonly id: string;
   events(): AsyncIterable<HarnessEvent>;
@@ -104,7 +111,7 @@ const SENSITIVE_ENDPOINT_QUERY = /(?:api[_-]?key|secret|token|password|authoriza
 const DEFINITIONS: Record<OfficialHarnessName, HarnessDefinition> = {
   "claude-code": { id: "claude-code", displayName: "Claude Code", executable: "claude", transportPreference: "official-cli", transcriptFormat: "stream-json", supportsResume: true },
   codex: { id: "codex", displayName: "Codex", executable: "codex", transportPreference: "official-cli", transcriptFormat: "codex-jsonl", supportsResume: true },
-  "deepseek-harness": { id: "deepseek-harness", displayName: "DeepSeek Harness", executable: "deepseek-harness", aliases: ["dsh-acp"], transportPreference: "acp", transcriptFormat: "acp-events", supportsResume: true },
+  "deepseek-harness": { id: "deepseek-harness", displayName: "DeepSeek Harness", executable: "deepseek-harness", aliases: ["dsh-acp", "dsh"], transportPreference: "acp", transcriptFormat: "acp-events", supportsResume: true },
   zcode: { id: "zcode", displayName: "ZCode", executable: "zcode", transportPreference: "acp", transcriptFormat: "acp-events", supportsResume: true },
   "kimi-code": { id: "kimi-code", displayName: "Kimi Code", executable: "kimi", transportPreference: "acp", transcriptFormat: "acp-events", supportsResume: true },
   pi: { id: "pi", displayName: "Pi", executable: "pi", transportPreference: "official-cli", transcriptFormat: "stream-json", supportsResume: true },
@@ -125,13 +132,25 @@ export function resolveHarnessExecutable(definition: HarnessDefinition, containe
   return [definition.executable, ...(definition.aliases ?? [])].find((candidate) => Boolean(Bun.which(candidate))) ?? definition.executable;
 }
 
+export function harnessAcpAvailable(definition: HarnessDefinition, image?: string, injected = false): boolean {
+  return definition.transportPreference === "acp" && Boolean(
+    injected || image || process.env.MAO_ACP_AVAILABLE === "1" || Bun.which(resolveHarnessExecutable(definition)),
+  );
+}
+
+export function harnessCredentialVariable(definition: HarnessDefinition): string | undefined {
+  if (definition.id === "deepseek-harness") return "DEEPSEEK_API_KEY";
+  if (definition.id === "kimi-code") return "KIMI_API_KEY";
+  if (definition.id === "qwen-code") return "OPENAI_API_KEY";
+  if (definition.id === "codex") return "CODEX_API_KEY";
+  if (definition.id === "claude-code") return "ANTHROPIC_API_KEY";
+}
+
 /** Returns the official ACP process command, unwrapping the published Windows launcher when needed. */
 export function officialAcpExecutable(definition: HarnessDefinition, containerImage?: string): string[] {
   const executable = resolveHarnessExecutable(definition, containerImage);
-  if (definition.id === "deepseek-harness" && !containerImage && process.platform === "win32" && /\.cmd$/i.test(executable)) {
-    const node = Bun.which("node") ?? "node";
-    const script = resolve(join(dirname(executable), "..", "@openma", "deepseek-harness-acp", "dist", "bin.js"));
-    return [node, script];
+  if (definition.id === "deepseek-harness" && executable === "dsh") {
+    return ["dsh", "--profile", "acp"];
   }
   return [executable];
 }
@@ -160,7 +179,7 @@ export function harnessEndpointEnv(definition: HarnessDefinition, baseUrl: strin
     throw new Error("Harness Base URL must be an HTTP(S) address without credentials");
   }
   if (definition.id === "claude-code") return { ANTHROPIC_BASE_URL: baseUrl };
-  if (definition.id === "codex") return { OPENAI_BASE_URL: baseUrl };
+  if (definition.id === "codex" || definition.id === "qwen-code") return { OPENAI_BASE_URL: baseUrl };
   // Kimi Code accepts a provider base URL. For a host-only gateway, use its
   // OpenAI-compatible `/v1` route while preserving an explicit path.
   if (definition.id === "kimi-code") {
@@ -192,6 +211,9 @@ export function officialCliInvocation(definition: HarnessDefinition, request: Ha
     return [executable, "--print", "--model", request.model, ...effort, ...budget, ...context, ...trust, "--output-format", "stream-json", "--verbose", "--include-partial-messages", ...(request.resumeId ? ["--resume", request.resumeId] : []), "--", prompt];
   }
   if (definition.id === "kimi-code") return [executable, "--model", request.model, "--output-format", "stream-json", ...(request.resumeId ? ["--session", request.resumeId] : []), "--prompt", prompt];
+  if (definition.id === "deepseek-harness") {
+    return ["dsh", "--profile", "headless", "--json", ...(request.resumeId ? ["--session-id", request.resumeId] : []), "--", prompt];
+  }
   if (definition.id === "pi") return [executable, "--print", "--mode", "json", "--model", request.model, ...(request.resumeId ? ["--session", request.resumeId] : []), "--", prompt];
   if (definition.id === "qwen-code") return [executable, "-p", prompt, "--model", request.model, "--output-format", "stream-json"];
   return [executable, "-p", prompt, "--model", request.model, "--output-format", "stream-json"];
@@ -301,7 +323,7 @@ class OfficialCliSession implements HarnessSession {
   private reader?: ReadableStreamDefaultReader<Uint8Array>;
   private closing?: Promise<void>;
 
-  constructor(private readonly process: OfficialProcess, id: string) { this.id = id; }
+  constructor(private readonly process: OfficialProcess, id: string, private readonly deepSeekHeadless: boolean) { this.id = id; }
 
   async *events(): AsyncIterable<HarnessEvent> {
     if (this.closed) return;
@@ -312,9 +334,30 @@ class OfficialCliSession implements HarnessSession {
     let pending = "";
     let partial = false;
     let failed = false;
+    const deepSeekHeadless = this.deepSeekHeadless;
+    let officialSessionId: string | undefined;
     const decode = function* (line: string): Iterable<HarnessEvent> {
       const event = decodeOfficialLine(line);
       if (!event) return;
+      const deepSeekFinal = deepSeekHeadless && event.metadata?.type === "final";
+      if (deepSeekHeadless) {
+        officialSessionId = event.sessionId ?? officialSessionId;
+        event.sessionId = officialSessionId;
+        if (event.metadata?.type === "status") return;
+        if (event.metadata?.type === "text") {
+          partial = true;
+          yield event;
+          return;
+        }
+        if (deepSeekFinal) {
+          const reason = event.metadata?.reason as { kind?: string } | undefined;
+          if (reason?.kind !== "completed") {
+            failed = true;
+            yield { type: "session.failed", sessionId: officialSessionId, metadata: { reason: "DeepSeek headless ended without completing the turn" } };
+            return;
+          }
+        }
+      }
       if (event.type === "session.failed") failed = true;
       if (event.metadata?.partial === true) {
         partial = true;
@@ -325,7 +368,7 @@ class OfficialCliSession implements HarnessSession {
         const records = event.text.split(/\r?\n/).map((text) => text.trim()).filter(Boolean).map((text) => {
           if (!text.startsWith("{")) return { text };
           const record = decodeOfficialLine(text);
-          return record?.type === "record" || record?.type === "secret.request" ? { record } : { text };
+          return record?.type === "record" || record?.type === "secret.request" || record?.type === "operator.signal" ? { record } : { text };
         });
         for (const item of records) if (item.record) yield { ...item.record, sessionId: event.sessionId };
         if (records.some((item) => item.record)) event.text = records.flatMap((item) => item.text ?? []).join("\n");
@@ -333,6 +376,10 @@ class OfficialCliSession implements HarnessSession {
           partial = false;
           return;
         }
+      }
+      if (deepSeekFinal) {
+        yield { ...event, type: "session.finished", text: partial ? undefined : event.text };
+        return;
       }
       if (event.type !== "text.delta" || event.text || event.sessionId) yield event;
     };
@@ -386,7 +433,7 @@ export class OfficialCliTransport implements HarnessTransport {
       materialFiles: request.materialFiles, platformContractRoot: request.platformContractRoot, operatorMailbox: request.operatorMailbox,
       trustedForeman: request.trustedForeman, foremanWorkspace: request.foremanWorkspace,
     });
-    return new OfficialCliSession(process, request.resumeId ?? `${this.definition.id}:${this.clock.now().getTime()}`);
+    return new OfficialCliSession(process, request.resumeId ?? `${this.definition.id}:${this.clock.now().getTime()}`, this.definition.id === "deepseek-harness");
   }
 }
 
@@ -564,7 +611,7 @@ export async function spawnOfficialProcess(
     const claude = !image && process.platform === "win32" && command[0] === "claude"
       ? windowsClaudeExecutable(Bun.which("claude"))
       : undefined;
-    const launch = claude ? [claude, ...command.slice(1)] : windowsDshAcpCommand(command);
+    const launch = claude ? [claude, ...command.slice(1)] : windowsHarnessCommand(command, env, image);
     const child = bun.spawn(launch, { cwd: options.cwd, env, stdout: options.stdout, stdin: options.stdin ?? "ignore", stderr: "pipe" });
     let cleanup: Promise<void> | undefined;
     const removeContainer = () => cleanup ??= (async () => {
@@ -603,13 +650,26 @@ export async function spawnOfficialProcess(
   }
 }
 
-function windowsDshAcpCommand(command: string[]): string[] {
-  if (process.platform !== "win32" || basename(command[0] ?? "").toLowerCase() !== "dsh-acp") return command;
+function windowsHarnessCommand(command: string[], env: Record<string, string>, image?: string): string[] {
+  if (process.platform !== "win32" || image) return command;
+  const bin = basename(command[0] ?? "").toLowerCase().replace(/\.cmd$/, "");
+  if (bin !== "dsh" && bin !== "dsh-acp" && bin !== "qwen") return command;
   const launcher = Bun.which(command[0]);
+  if (!launcher || !/\.cmd$/i.test(launcher)) return command;
+  const directory = dirname(launcher);
+  const fileExists = (path: string) => statSync(path, { throwIfNoEntry: false })?.isFile() === true;
+  if (bin === "dsh") {
+    const executable = resolve(directory, "../../../../DeepSeek Harness.exe");
+    const entry = resolve(directory, "../../../app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js");
+    if (!fileExists(executable) || !fileExists(resolve(directory, "../../../app.asar"))) return command;
+    env.ELECTRON_RUN_AS_NODE = "1";
+    return [executable, "--expose-internals", entry, ...command.slice(1)];
+  }
   const node = Bun.which("node");
-  if (!launcher || !node) return command;
-  const packageEntry = join(dirname(launcher), "..", "@openma", "deepseek-harness-acp", "dist", "bin.js");
-  return statSync(packageEntry, { throwIfNoEntry: false })?.isFile() ? [node, packageEntry, ...command.slice(1)] : command;
+  if (!node) return command;
+  const packagePath = bin === "dsh-acp" ? "@openma/deepseek-harness-acp/dist/bin.js" : "@qwen-code/qwen-code/cli-entry.js";
+  const packageEntry = [resolve(directory, "..", packagePath), resolve(directory, "node_modules", packagePath)].find(fileExists);
+  return packageEntry ? [node, packageEntry, ...command.slice(1)] : command;
 }
 
 type TemporaryKimiConfig = { env: Record<string, string>; cleanup: () => void };
@@ -631,7 +691,7 @@ function prepareNativeKimiConfig(argv: readonly string[], options: Pick<SpawnOpt
     `default_model = ${escaped(model)}`,
     "[providers.\"mao\"]",
     "type = \"kimi\"",
-    "api_key_env = \"KIMI_API_KEY\"",
+    `api_key = ${escaped(apiKey)}`,
     `base_url = ${escaped(baseUrl.toString().replace(/\/$/, ""))}`,
     `[models.${escaped(model)}]`,
     "provider = \"mao\"",
@@ -640,7 +700,7 @@ function prepareNativeKimiConfig(argv: readonly string[], options: Pick<SpawnOpt
     "capabilities = [\"thinking\", \"tool_use\"]",
     "",
   ].join("\n");
-  writeFileSync(join(home, "config.toml"), source, "utf8");
+  writeFileSync(join(home, "config.toml"), source, { encoding: "utf8", mode: 0o600 });
   let cleaned = false;
   return {
     env: { KIMI_CODE_HOME: home },

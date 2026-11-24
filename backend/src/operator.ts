@@ -5,8 +5,8 @@ import type { OperatorSignalInput } from "./db";
 import { materialOutputRoot, type CollectedMaterialFile, type createMaterialFileStage, type StagedMaterialFile } from "./material-files";
 import { projectSourceFacts } from "./project-sources";
 import type { PrepareProjectSources, PreparedProjectSources } from "./project-source-mounts";
-import { AcpTransport, defaultAcpSpawn, type AcpSpawn } from "./acp";
-import { OfficialCliTransport, requireDeclaredTransport, harnessControlPlaneRoot, harnessEndpointEnv, resolveHarnessExecutable, type HarnessEvent, type OfficialSpawn } from "./harness";
+import { AcpTransport, defaultAcpSpawn, withKimiCliFallback, type AcpSpawn } from "./acp";
+import { OfficialCliTransport, requireDeclaredTransport, harnessAcpAvailable, harnessControlPlaneRoot, harnessCredentialVariable, harnessEndpointEnv, harnessFailureReason, type HarnessEvent, type OfficialSpawn } from "./harness";
 import { HarnessTurn } from "./harness-turn";
 import { resolveOperatorBinding } from "./operator-binding";
 import { createUnitRunOwner, unitRunOwnerExited, unitRunProcessScope } from "./unit-run-owner";
@@ -217,10 +217,7 @@ export class OperatorCoordinator {
     }
     const { definition, profile, model, explicitModel } = binding;
     const sessionId = `${definition.id}:${unitRun.id}`;
-    const acpAvailable = Boolean(
-      this.options.acpSpawn || process.env.MAO_ACP_AVAILABLE === "1" || profile.image
-        || (definition.transportPreference === "acp" && Boolean(Bun.which(resolveHarnessExecutable(definition, profile.image)))),
-    );
+    const acpAvailable = harnessAcpAvailable(definition, profile.image, Boolean(this.options.acpSpawn));
     let useAcp: boolean;
     try {
       useAcp = requireDeclaredTransport(definition, acpAvailable) === "acp";
@@ -240,9 +237,9 @@ export class OperatorCoordinator {
     const owner = createUnitRunOwner();
     const turn = new HarnessTurn(profile.sessionTimeoutSeconds);
     this.turns.set(unitRun.id, turn);
-    const transport = useAcp
-      ? new AcpTransport(definition, turn.ownProcess(this.options.acpSpawn ?? this.options.spawn ?? defaultAcpSpawn))
-      : new OfficialCliTransport(definition, turn.ownCliProcess(this.options.spawn), this.options.store.clock);
+    const cli = new OfficialCliTransport(definition, turn.ownCliProcess(this.options.spawn), this.options.store.clock);
+    const acp = useAcp ? new AcpTransport(definition, turn.ownProcess(this.options.acpSpawn ?? this.options.spawn ?? defaultAcpSpawn)) : undefined;
+    const transport = acp && definition.id === "kimi-code" ? withKimiCliFallback(acp, cli) : acp ?? cli;
     const outputIds = new Set(unitRun.outputs);
     const credentials: Record<string, string> = Object.create(null);
     const requested = new Set<string>();
@@ -316,7 +313,21 @@ export class OperatorCoordinator {
       materialStage = ownProject && profile.image ? this.options.materialStage?.() : undefined;
       const artifactIds = materials.flatMap(({ record }) => record ? [record.id] : []);
       const materialInputs = materialStage ? await turn.wait(materialStage.prepareInputs(this.options.store.artifactFileGrants(unit.businessSystemId, artifactIds))) : undefined;
-      for (const resource of this.options.store.unitSecretRequests(unitRun.id)) {
+      const resources = this.options.store.unitSecretRequests(unitRun.id);
+      const credentialName = harnessCredentialVariable(definition);
+      if (credentialName && !resources.some(({ name }) => name === credentialName)) {
+        const deploymentResource = ownProject?.secretRequests.find(({ name, status }) => name === credentialName && status === "available")
+          ?? ownProject?.secretRequests.find(({ name, status }) => name === credentialName && status === "requested");
+        if (deploymentResource) {
+          this.options.store.linkUnitSecret(unitRun.id, deploymentResource.id);
+          resources.push(deploymentResource);
+        }
+      }
+      if (resources.some(({ status }) => status === "requested")) {
+        this.options.store.completeUnitRun(unitRun.id, "waiting_resources", [], "waiting-project-secrets", owner.token);
+        return null;
+      }
+      for (const resource of resources) {
         if (resource.projectId !== unit.projectId || resource.status !== "available" || !projectCredentialName(resource.name)) continue;
         const value = await this.options.readSecret?.(resource.vaultRef);
         if (!value) throw new Error("project-credential-vault-entry-missing");
@@ -349,6 +360,7 @@ export class OperatorCoordinator {
       }
       const secretValues = Object.values(credentials);
       let failed = false;
+      let transportFailure: string | undefined;
       let finished = false;
       let recordsProduced = false;
       for await (const emitted of turn.events(session)) {
@@ -428,7 +440,10 @@ export class OperatorCoordinator {
         }
         const payload = { runId, unitRunId, unitId: unit.id, sessionId: event.sessionId ?? session.id, harness: definition.id, text: event.text, metadata: event.metadata };
         this.options.events.publish(`operator.session.${event.type}`, payload);
-        if (event.type === "session.failed") failed = true;
+        if (event.type === "session.failed") {
+          failed = true;
+          transportFailure = harnessFailureReason(event);
+        }
         if (event.type === "session.finished") finished = true;
       }
       if (this.closed || this.cancelledRuns.has(runId)) return;
@@ -492,7 +507,8 @@ export class OperatorCoordinator {
         for (const event of saved.events) this.options.events.notifyCommitted(event);
         completed = saved.completed;
       } else {
-        completed = this.options.store.completeUnitRun(unitRun.id, failed ? "failed" : "completed", [...outputIds], failed ? (recordsProduced ? "official-harness-failed" : "official-harness-produced-no-record") : undefined, owner.token);
+        const error = failed ? transportFailure ?? (recordsProduced ? "official-harness-failed" : "official-harness-produced-no-record") : undefined;
+        completed = this.options.store.completeUnitRun(unitRun.id, failed ? "failed" : "completed", [...outputIds], error, owner.token);
       }
       if (completed) {
         this.options.events.publish("operator.run.completed", completed);

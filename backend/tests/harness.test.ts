@@ -16,6 +16,7 @@ test("Harness endpoints reject credential-bearing query strings", () => {
   expect(() => harnessEndpointEnv(officialHarness("codex")!, "https://provider.example/v1?token=secret")).toThrow();
   expect(() => harnessEndpointEnv(officialHarness("kimi-code")!, "https://provider.example/acp?credential=secret")).toThrow();
   expect(harnessEndpointEnv(officialHarness("claude-code")!, "https://provider.example/v1?tenant=mao")).toEqual({ ANTHROPIC_BASE_URL: "https://provider.example/v1?tenant=mao" });
+  expect(harnessEndpointEnv(officialHarness("qwen-code")!, "https://provider.example/v1")).toEqual({ OPENAI_BASE_URL: "https://provider.example/v1" });
   expect(harnessEndpointEnv(officialHarness("kimi-code")!, "https://provider.example/coding/v1")).toEqual({
     KIMI_CODE_BASE_URL: "https://provider.example/coding/v1",
     KIMI_BASE_URL: "https://provider.example/coding/v1",
@@ -328,6 +329,26 @@ describe("official Harness boundary", () => {
     ]);
   });
 
+  test("decodes the native DeepSeek headless final record and terminal event", async () => {
+    const definition = officialHarness("deepseek-harness")!;
+    const record = JSON.stringify({ type: "mao.record", kind: "report" });
+    const transport = new OfficialCliTransport(definition, (argv) => {
+      expect(argv.slice(0, 7)).toEqual(["dsh", "--profile", "headless", "--json", "--session-id", "session", "--"]);
+      return {
+        stdout: new ReadableStream({ start(controller) {
+          controller.enqueue(frame({ type: "session", sessionId: "session" }));
+          controller.enqueue(frame({ type: "text", text: record }));
+          controller.enqueue(frame({ type: "final", sessionId: "session", reason: { kind: "completed" }, text: record }));
+          controller.close();
+        } }),
+        kill() {},
+      };
+    });
+    const events = await collectPrompt(await transport.start({ ...acpRequest, resumeId: "session" }));
+    expect(events.map(({ type }) => type)).toEqual(["session.started", "text.delta", "record", "session.finished"]);
+    expect(events[2]).toMatchObject({ sessionId: "session", metadata: { kind: "report" } });
+  });
+
   test("selects the exact advertised ACP model before sending the prompt", async () => {
     const definition = officialHarness("deepseek-harness")!;
     const option = { id: "backend-model", type: "select", category: "model", currentValue: "base",
@@ -365,6 +386,53 @@ describe("official Harness boundary", () => {
     expect(fixture.writes[2]).toMatchObject({ method: "session/set_config_option",
       params: { sessionId: "session", configId: "backend-model", value: "deepseek-official::deepseek-flash" } });
     await collectPrompt(session);
+  });
+
+  test("keeps a matching native DeepSeek model and uses its advertised reasoning option", async () => {
+    const model = JSON.stringify(["deepseek-official", "deepseek-v4-flash"]);
+    const fixture = terminalFixture([
+      frame({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }),
+      frame({ jsonrpc: "2.0", id: 2, result: { sessionId: "s", configOptions: [
+        { id: "model", category: "model", type: "select", currentValue: model, options: [{ value: model }] },
+        { id: "reasoning_effort", category: "thought_level", type: "select", currentValue: "high", options: [{ value: "high" }, { value: "max" }] },
+      ] } }),
+      frame({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } }),
+    ], false, officialHarness("deepseek-harness")!);
+    const session = await fixture.transport.start({ ...acpRequest, model: "deepseek-v4-flash", thinkingEffort: "medium", requireModelSelection: true });
+    await collectPrompt(session);
+    expect(fixture.writes.map(({ method }) => method)).toEqual(["initialize", "session/new", "session/prompt"]);
+  });
+
+  test("selects a model when the ACP agent only advertises legacy models", async () => {
+    const fixture = terminalFixture([
+      frame({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }),
+      frame({ jsonrpc: "2.0", id: 2, result: { sessionId: "s", models: {
+        currentModelId: "default", availableModels: [{ modelId: "default" }, { modelId: "explicit" }],
+      } } }),
+      frame({ jsonrpc: "2.0", id: 4, result: {} }),
+      frame({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } }),
+    ]);
+    const session = await fixture.transport.start({ ...acpRequest, model: "explicit", requireModelSelection: true });
+    await collectPrompt(session);
+    expect(fixture.writes[2]).toMatchObject({ method: "session/set_model", params: { sessionId: "s", modelId: "explicit" } });
+  });
+
+  test("decodes split structured lines from standard ACP assistant chunks", async () => {
+    const chunk = (text: string) => frame({ jsonrpc: "2.0", method: "session/update", params: {
+      sessionId: "s", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
+    } });
+    const fixture = terminalFixture([
+      frame({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }),
+      frame({ jsonrpc: "2.0", id: 2, result: { sessionId: "s" } }),
+      chunk("progress"), chunk("\n{\"type\":\"mao.re"), chunk("cord\",\"kind\":\"report\"}\n"),
+      chunk("{\"type\":\"mao.secret_request\",\"name\":\"FIXTURE_KEY\"}\n"),
+      chunk("{\"type\":\"mao.operator_signal\",\"summary\":\"fixture\"}"),
+      frame({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } }),
+    ]);
+    const events = await collectPrompt(await fixture.transport.start(acpRequest));
+    expect(events.map(({ type }) => type)).toEqual(["text.delta", "text.delta", "record", "secret.request", "operator.signal", "session.finished"]);
+    expect(events[2]).toMatchObject({ sessionId: "s", metadata: { kind: "report" } });
+    expect(events[3]).toMatchObject({ sessionId: "s", metadata: { name: "FIXTURE_KEY" } });
   });
 
   test("applies advertised ACP execution controls and reports missing capabilities", async () => {

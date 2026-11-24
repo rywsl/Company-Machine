@@ -8,7 +8,7 @@ import type { PrepareProjectSources, PreparedProjectSources } from "./project-so
 import { foremanMailboxContract, openForemanMailbox } from "./foreman-mailbox";
 import type { RegisterRepository } from "./project-registration";
 import { AcpTransport, defaultAcpSpawn, type AcpSpawn } from "./acp";
-import { OfficialCliTransport, harnessControlPlaneRoot, harnessEndpointEnv, resolveHarnessExecutable, resolveOfficialHarness, type HarnessSessionRequest, type OfficialSpawn } from "./harness";
+import { OfficialCliTransport, harnessAcpAvailable, harnessControlPlaneRoot, harnessEndpointEnv, harnessFailureReason, resolveHarnessExecutable, resolveOfficialHarness, type HarnessSessionRequest, type OfficialSpawn } from "./harness";
 import { HarnessTurn } from "./harness-turn";
 import { ForemanReplyRedactor, foremanCredentialAsync, redactForemanText } from "./foreman-credentials";
 import { writePlatformContract } from "./platform-contract";
@@ -162,10 +162,7 @@ export class ForemanCoordinator {
       this.options.events.publish("foreman.runtime.blocked", { inboxId: id, reason, executionMode });
       return;
     }
-    const acpAvailable = Boolean(
-      this.options.acpSpawn || process.env.MAO_ACP_AVAILABLE === "1" || profile.image
-        || (definition.transportPreference === "acp" && Boolean(Bun.which(resolveHarnessExecutable(definition)))),
-    );
+    const acpAvailable = harnessAcpAvailable(definition, profile.image, Boolean(this.options.acpSpawn));
     // Kimi Code exposes both the official ACP transport and its documented
     // stream-json CLI. If ACP is unavailable, retain the official CLI path as
     // a compatibility fallback instead of failing the whole Foreman turn.
@@ -298,6 +295,7 @@ export class ForemanCoordinator {
         task,
         contract,
         model: profile.model,
+        requireModelSelection: Boolean(profile.model),
         thinkingEffort: profile.thinkingEffort,
         contextTokens: profile.contextTokens,
         maxTurns: profile.maxTurns,
@@ -352,7 +350,7 @@ export class ForemanCoordinator {
           const text = event.text === undefined ? undefined : isReply ? redactor.write(event.text) : redactForemanText(event.text, credential?.value);
           if (event.type === "text.delta" && event.text) receivedDelta = true;
           if (event.type === "tool.started" || event.type === "tool.finished" || event.type === "record" || event.type === "secret.request") sideEffect = true;
-          if (event.type === "session.failed") failure = text || "official-harness-failed";
+          if (event.type === "session.failed") failure = text || redactForemanText(harnessFailureReason(event), credential?.value);
           const retryableFailure = event.type === "session.failed" && Boolean(attemptResumeId) && !sideEffect && !reply.trim();
           const payload = { inboxId: id, sessionId: idForEvent, harness: definition.id, text };
           if (!retryableFailure) {

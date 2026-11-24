@@ -1,5 +1,5 @@
 import type { HarnessDefinition, HarnessEvent, HarnessSession, HarnessSessionRequest, HarnessTransport } from "./harness";
-import { officialAcpExecutable, spawnOfficialProcess } from "./harness";
+import { decodeOfficialLine, officialAcpExecutable, spawnOfficialProcess } from "./harness";
 import { waitForHarness } from "./harness-turn";
 
 export type AcpProcess = {
@@ -119,22 +119,54 @@ function optionValues(options: unknown): string[] {
 }
 
 function modelKey(value: string): string {
-  const unqualified = value.includes("::") ? value.slice(value.lastIndexOf("::") + 2) : value;
+  const unqualified = modelParts(value)[1];
   return unqualified.toLowerCase().replace(/-v\d+(?:\.\d+)?(?=-|$)/g, "");
+}
+
+function modelVersion(value: string): string | undefined {
+  return modelParts(value)[1].match(/-v(\d+(?:\.\d+)?)(?=-|$)/i)?.[1];
+}
+
+function modelParts(value: string): [string | undefined, string] {
+  if (value.startsWith("[")) {
+    try {
+      const pair = JSON.parse(value) as unknown;
+      if (Array.isArray(pair) && pair.length === 2 && pair.every((part) => typeof part === "string")) return [pair[0], pair[1]];
+    } catch { /* An ordinary model ID may start with a bracket. */ }
+  }
+  const separator = value.lastIndexOf("::");
+  return separator < 0 ? [undefined, value] : [value.slice(0, separator), value.slice(separator + 2)];
 }
 
 function resolveRequestedModel(option: Record<string, unknown>, requested: string): string | undefined {
   const values = optionValues(option.options);
   if (values.includes(requested)) return requested;
   const current = option.currentValue ?? option.current_value;
-  if (typeof current === "string" && current.endsWith(`::${requested}`)) return current;
-  const matches = [...new Set(values.filter((value) => modelKey(value) === modelKey(requested)))];
-  if (matches.length > 1 && typeof current === "string" && current.includes("::")) {
-    const provider = current.slice(0, current.lastIndexOf("::") + 2);
-    const preferred = matches.filter((value) => value.startsWith(provider));
+  const [requestedProvider, requestedName] = modelParts(requested);
+  const candidates = [...new Set([...values, ...(typeof current === "string" ? [current] : [])])]
+    .filter((value) => !requestedProvider || modelParts(value)[0] === requestedProvider);
+  const exact = candidates.filter((value) => modelParts(value)[1] === requestedName);
+  const requestedVersion = modelVersion(requested);
+  const matches = exact.length ? exact : candidates.filter((value) => {
+    const candidateVersion = modelVersion(value);
+    return modelKey(value) === modelKey(requested) && (!requestedVersion || !candidateVersion || requestedVersion === candidateVersion);
+  });
+  if (matches.length > 1 && typeof current === "string") {
+    const provider = modelParts(current)[0];
+    const preferred = matches.filter((value) => modelParts(value)[0] === provider);
     if (preferred.length === 1) return preferred[0];
   }
   return matches.length === 1 ? matches[0] : undefined;
+}
+
+function legacyModelOption(state: Record<string, unknown>): Record<string, unknown> | undefined {
+  const models = object(state.models);
+  if (!models || typeof models.currentModelId !== "string" || !Array.isArray(models.availableModels)) return undefined;
+  const options = models.availableModels.flatMap((entry) => {
+    const value = object(entry)?.modelId;
+    return typeof value === "string" ? [{ value }] : [];
+  });
+  return { currentValue: models.currentModelId, options };
 }
 
 function decodeLine(line: string): Record<string, unknown> | undefined {
@@ -178,16 +210,70 @@ function decodeAcpEvent(message: Record<string, unknown>): HarnessEvent | null {
   return { type: eventType, sessionId: typeof params.sessionId === "string" ? params.sessionId : undefined, text, metadata: params };
 }
 
+class AcpTextRecords {
+  private atLineStart = true;
+  private candidate = "";
+
+  *write(event: HarnessEvent): Iterable<HarnessEvent> {
+    if (event.type !== "text.delta" || !event.text) {
+      yield event;
+      return;
+    }
+    // Stream ordinary prose and only buffer likely JSONL until its line ends.
+    for (const part of event.text.match(/[^\n]*\n|[^\n]+$/g) ?? []) {
+      const end = part.endsWith("\n");
+      if (!this.atLineStart) {
+        yield { ...event, text: part };
+        this.atLineStart = end;
+        continue;
+      }
+      const line = this.candidate + part;
+      const trimmed = line.trimStart();
+      if (!end && line.length <= MAX_FRAME_BYTES && (!trimmed || trimmed.startsWith("{"))) {
+        this.candidate = line;
+        continue;
+      }
+      this.candidate = "";
+      this.atLineStart = end;
+      if (end && line.length <= MAX_FRAME_BYTES) {
+        const record = this.structured(line, event.sessionId);
+        if (record) {
+          yield record;
+          continue;
+        }
+      }
+      yield { ...event, text: line };
+    }
+  }
+
+  finish(sessionId: string, completed: boolean): HarnessEvent | undefined {
+    const text = this.candidate;
+    this.candidate = "";
+    if (!text) return;
+    return (completed ? this.structured(text, sessionId) : undefined) ?? { type: "text.delta", text, sessionId };
+  }
+
+  private structured(text: string, sessionId?: string): HarnessEvent | undefined {
+    if (!text.trimStart().startsWith("{")) return;
+    const event = decodeOfficialLine(text);
+    const type = event?.metadata?.type;
+    if (!event || (type !== "mao.record" && type !== "record" && type !== "mao.secret_request" && type !== "mao.secret.request"
+      && type !== "secret.request" && type !== "mao.operator_signal" && type !== "operator.signal" && type !== "mao.ask" && type !== "ask")) return;
+    return { ...event, sessionId };
+  }
+}
+
 class AcpRpcError extends Error {
-  constructor(method: string, readonly code: number | undefined) {
-    super("ACP " + method + " failed" + (code === undefined ? "" : " (JSON-RPC " + code + ")"));
+  constructor(method: string, readonly code: number | undefined, classification?: string) {
+    super("ACP " + method + " failed" + (code === undefined ? "" : " (JSON-RPC " + code + ")") + (classification ? ": " + classification : ""));
   }
 }
 
 function responseResult(message: Record<string, unknown>, method: string): Record<string, unknown> {
   if (message.error !== undefined) {
     const error = object(message.error);
-    throw new AcpRpcError(method, typeof error?.code === "number" ? error.code : undefined);
+    const authentication = typeof error?.message === "string" && /authentication required|not authenticated|unauthorized|invalid api key/i.test(error.message);
+    throw new AcpRpcError(method, typeof error?.code === "number" ? error.code : undefined, authentication ? "authentication required" : undefined);
   }
   const result = object(message.result);
   if (!result) throw new Error("ACP returned an invalid " + method + " response");
@@ -211,7 +297,7 @@ class AcpSession implements HarnessSession {
 
   get id(): string { return this.sessionId; }
 
-  async initialize(request: HarnessSessionRequest, nativeModel: boolean): Promise<void> {
+  async initialize(request: HarnessSessionRequest, nativeModel: boolean, definition: HarnessDefinition): Promise<void> {
     const initialized = await this.request(1, "initialize", {
       protocolVersion: 1,
       clientInfo: { name: "machine-agent-org", version: "1" },
@@ -237,35 +323,48 @@ class AcpSession implements HarnessSession {
       this.sessionId = created.sessionId;
       sessionState = created;
     }
-    const option = modelOption(sessionState);
+    const configuredModel = modelOption(sessionState);
+    const option = configuredModel ?? legacyModelOption(sessionState);
     if (!option && request.requireModelSelection && !nativeModel) {
       throw new Error("此官方 Harness 未提供 ACP 模型选择");
     }
     const selectedModel = option ? resolveRequestedModel(option, request.model) : undefined;
-    if (option && option.currentValue !== request.model) {
-      if (typeof option.id !== "string" || !selectedModel) {
+    if (option && ((option.currentValue ?? option.current_value) !== selectedModel || selectedModel === undefined)) {
+      if (!selectedModel || (configuredModel && typeof option.id !== "string")) {
         const available = optionValues(option.options).slice(0, 12).join(",");
         throw new Error(`此官方 Harness 未提供配置的模型${available ? `（可选: ${available}）` : ""}`);
       }
-      const updated = await this.request(requestId(), "session/set_config_option", {
-        sessionId: this.id, configId: option.id, value: selectedModel,
-      });
-      const selectedModelOption = modelOption(updated);
-      const selectedModelValue = selectedModelOption?.currentValue ?? selectedModelOption?.current_value;
-      if (String(selectedModelValue) !== selectedModel) throw new Error("官方 Harness 未确认配置的模型");
-      sessionState = mergeConfigState(sessionState, updated);
+      if (configuredModel) {
+        const updated = await this.request(requestId(), "session/set_config_option", {
+          sessionId: this.id, configId: option.id, value: selectedModel,
+        });
+        const selectedModelOption = modelOption(updated);
+        const selectedModelValue = selectedModelOption?.currentValue ?? selectedModelOption?.current_value;
+        if (String(selectedModelValue) !== selectedModel) throw new Error("官方 Harness 未确认配置的模型");
+        sessionState = mergeConfigState(sessionState, updated);
+      } else {
+        const updated = await this.request(requestId(), "session/set_model", { sessionId: this.id, modelId: selectedModel });
+        const confirmed = legacyModelOption(updated)?.currentValue;
+        if (confirmed !== undefined && confirmed !== selectedModel) throw new Error("官方 Harness 未确认配置的模型");
+      }
     }
     const unsupported: string[] = [];
     let state = sessionState;
-    for (const [parameter, value] of requestedExecutionParameters(request)) {
+    for (const [parameter, requested] of requestedExecutionParameters(request)) {
       const executionOption = optionFor(state, parameter);
       if (!executionOption) {
         unsupported.push(executionParameterLabel(parameter));
         continue;
       }
+      const value = definition.id === "deepseek-harness" && parameter === "thinkingEffort"
+        && (requested === "medium" || requested === "max")
+        && !optionSupportsValue(executionOption, requested)
+        && optionSupportsValue(executionOption, "high") ? "high" : requested;
       if (typeof executionOption.id !== "string" || !optionSupportsValue(executionOption, value)) {
         throw new Error(`官方 Harness 不支持配置 ${executionParameterLabel(parameter)}`);
       }
+      const currentValue = executionOption.currentValue ?? executionOption.current_value;
+      if (String(currentValue) === String(value)) continue;
       const updated = await this.request(requestId(), "session/set_config_option", {
         sessionId: this.id, configId: executionOption.id, value: optionValue(executionOption, value),
       });
@@ -357,12 +456,13 @@ class AcpSession implements HarnessSession {
   }
 
   async *events(): AsyncIterable<HarnessEvent> {
+    const records = new AcpTextRecords();
     try {
       this.queuedBytes = 0;
       for (const event of this.queued.splice(0)) {
         if (this.closed) return;
         if (event.type !== "session.finished" && event.type !== "session.failed" && (!event.sessionId || event.sessionId === this.id)) {
-          yield { ...event, sessionId: this.id };
+          yield* records.write({ ...event, sessionId: this.id });
         }
       }
       while (!this.closed) {
@@ -375,6 +475,8 @@ class AcpSession implements HarnessSession {
           const { stopReason } = responseResult(message, "session/prompt");
           if (typeof stopReason !== "string" || !STOP_REASONS.has(stopReason)) throw new Error("ACP returned an invalid prompt stop reason");
           const type = stopReason === "end_turn" ? "session.finished" : "session.failed";
+          const tail = records.finish(this.id, type === "session.finished");
+          if (tail) yield tail;
           yield { type, sessionId: this.id, metadata: { stopReason } };
           return;
         }
@@ -382,11 +484,17 @@ class AcpSession implements HarnessSession {
         if (!event || (event.sessionId && event.sessionId !== this.id)) continue;
         const terminal = event.type === "session.finished" || event.type === "session.failed";
         if (terminal && message.jsonrpc === "2.0") continue;
-        yield { ...event, sessionId: this.id };
+        if (terminal) {
+          const tail = records.finish(this.id, event.type === "session.finished");
+          if (tail) yield tail;
+        }
+        yield* records.write({ ...event, sessionId: this.id });
         if (terminal) return;
       }
     } catch (error) {
       if (this.closed) return;
+      const tail = records.finish(this.id, false);
+      if (tail) yield tail;
       yield { type: "session.failed", sessionId: this.id, metadata: { reason: error instanceof Error ? error.message : "ACP transport failed" } };
     }
   }
@@ -422,7 +530,7 @@ export class AcpTransport implements HarnessTransport {
     let timeout: ReturnType<typeof setTimeout> | undefined;
     try {
       const startup = Promise.race([
-        session.initialize(request, nativeModel),
+        session.initialize(request, nativeModel, this.definition),
         new Promise<never>((_, reject) => {
           const limit = this.definition.id === "deepseek-harness" ? DEEPSEEK_START_TIMEOUT_MS : START_TIMEOUT_MS;
           timeout = setTimeout(() => reject(new Error("ACP session startup timed out")), limit);
@@ -437,6 +545,20 @@ export class AcpTransport implements HarnessTransport {
       clearTimeout(timeout);
     }
   }
+}
+
+export function withKimiCliFallback(acp: AcpTransport, cli: HarnessTransport): HarnessTransport {
+  return {
+    async start(request: HarnessSessionRequest, signal?: AbortSignal) {
+      try {
+        return await acp.start(request, signal);
+      } catch (error) {
+        signal?.throwIfAborted();
+        if (request.requireModelSelection && !(error instanceof AcpRpcError)) throw error;
+        return cli.start({ ...request, resumeId: undefined });
+      }
+    },
+  };
 }
 
 export function defaultAcpSpawn(argv: string[], options: Parameters<AcpSpawn>[1]): Promise<AcpProcess> {
