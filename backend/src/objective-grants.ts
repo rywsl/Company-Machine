@@ -2,6 +2,7 @@ import { FactoryError } from "./legacy/errors";
 import { canonicalBytes, canonicalJson, digestBytes, RandomIds, SystemClock, utcIso, type Clock } from "./legacy/foundation";
 import type { Snapshot } from "./legacy/snapshot";
 import { ObjectiveContractAuthority } from "./objective-authority";
+import { ObjectiveBudgetLedger } from "./objective-budget";
 import type { AsyncStateDatabase } from "./state-database";
 
 type Data = Record<string, unknown>;
@@ -85,7 +86,8 @@ function actor(value: string): string {
 }
 
 export class ObjectiveGrantStore {
-  private constructor(private readonly db: AsyncStateDatabase, private readonly assets: ObjectiveContractAuthority, private readonly clock: Clock) {}
+  private constructor(private readonly db: AsyncStateDatabase, private readonly assets: ObjectiveContractAuthority,
+    private readonly budget: ObjectiveBudgetLedger, private readonly clock: Clock) {}
 
   static async open(db: AsyncStateDatabase, clock: Clock = new SystemClock()) {
     const assets = await ObjectiveContractAuthority.open(db, clock);
@@ -98,14 +100,14 @@ export class ObjectiveGrantStore {
       state VARCHAR(32) NOT NULL, next_due_at VARCHAR(64) NOT NULL, active_cycle VARCHAR(128),
       reason TEXT NOT NULL, by_actor VARCHAR(255) NOT NULL, updated_at VARCHAR(64) NOT NULL
     )`);
-    return new ObjectiveGrantStore(db, assets, clock);
+    return new ObjectiveGrantStore(db, assets, await ObjectiveBudgetLedger.open(db, clock), clock);
   }
 
-  private result(row: ObjectiveRow) {
+  private async result(row: ObjectiveRow, db = this.db) {
     const grant = JSON.parse(row.grant_json) as Grant;
     const expired = row.state !== "revoked" && grant.expires_at <= utcIso(this.clock.now());
     return { id: row.id, asset_id: row.asset_id, grant, state: expired ? "expired" as const : row.state, next_due_at: row.next_due_at,
-      active_cycle: row.active_cycle, spent_usd: 0, reserved_usd: 0, reason: expired ? "authorization_expired" : row.reason };
+      active_cycle: row.active_cycle, ...(await this.budget.balances(row.id, db)), reason: expired ? "authorization_expired" : row.reason };
   }
 
   private async row(id: string, db = this.db): Promise<ObjectiveRow> {
@@ -116,7 +118,7 @@ export class ObjectiveGrantStore {
 
   async get(id: string) { return this.result(await this.row(id)); }
 
-  async list() { return (await this.db.query<ObjectiveRow>("SELECT * FROM objectives ORDER BY id").all()).map((row) => this.result(row)); }
+  async list() { return Promise.all((await this.db.query<ObjectiveRow>("SELECT * FROM objectives ORDER BY id").all()).map((row) => this.result(row))); }
 
   async authorize(assetId: string, input: unknown, snapshot: Snapshot, by: string) {
     const asset = await this.assets.getObjective(assetId);
@@ -133,14 +135,14 @@ export class ObjectiveGrantStore {
       const prior = await db.query<ObjectiveRow>("SELECT * FROM objectives WHERE asset_id=?").get(assetId);
       if (prior) {
         if (prior.grant_json !== serialized || prior.standards !== standards) throw new FactoryError("OBJECTIVE_STATE_INVALID", "相同目标版本已有不同授权", { id: prior.id });
-        return this.result(prior);
+        return this.result(prior, db);
       }
       const now = utcIso(this.clock.now());
       if (grant.expires_at <= now) return invalid("grant.expires_at");
       const id = new RandomIds().new("obj");
       await db.query("INSERT INTO objectives (id,asset_id,grant_json,standards,state,next_due_at,reason,by_actor,updated_at) VALUES (?,?,?,?,?,?,?,?,?)")
         .run(id, assetId, serialized, standards, "active", now, "", author, now);
-      return this.result(await this.row(id, db));
+      return this.result(await this.row(id, db), db);
     });
   }
 
@@ -150,7 +152,7 @@ export class ObjectiveGrantStore {
     return this.db.transaction(async (db) => {
       await db.query("UPDATE objectives SET state=state WHERE id=?").run(id);
       const row = await this.row(id, db);
-      const current = this.result(row);
+      const current = await this.result(row, db);
       const state = action === "pause" ? "paused" : action === "resume" ? "active" : "revoked";
       if (current.state === state) return current;
       if (current.state === "revoked" || current.state === "expired") {
@@ -170,7 +172,7 @@ export class ObjectiveGrantStore {
       }
       await db.query("UPDATE objectives SET state=?,reason=?,by_actor=?,updated_at=? WHERE id=?")
         .run(state, action === "resume" ? "" : reason.trim(), author, utcIso(this.clock.now()), id);
-      return this.result(await this.row(id, db));
+      return this.result(await this.row(id, db), db);
     });
   }
 }

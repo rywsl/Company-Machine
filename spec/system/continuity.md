@@ -118,7 +118,7 @@ factory objective resume ID --by NAME [--json]
 
 成功退出 0、evaluate failed 退出 1、用法错误 2；FactoryError 沿用现有 CLI 映射。authorize/revoke/resume 只有宿主管理 CLI；MCP 没有授权工具。常驻 foreman MCP 新增 `objective_get(objective_id)`、`objective_list()`、`objective_commit_plan(cycle_id,plan)`、`objective_dispatch(cycle_id,task_id)`、`objective_evaluate(cycle_id,evidence)`、`objective_pause(objective_id,reason)`。worker/reviewer 仅有 objective_get/list 只读；worker 的 scope 与派工以 §5.6 为准。工具仅在 continuity.enabled 时加入。
 
-Bun 的宿主 CLI 持久化版本化授权和控制状态。授权固定契约及扩展 Policy 摘要，校验活动 Registry 中的岗位和产线交集。重开或重试返回原授权，撤销后不可重新启用，恢复前重查当前标准。目标周期的发现、派工和实际费用由后续执行接线提供。
+Bun 的宿主 CLI 持久化版本化授权和控制状态。授权固定契约及扩展 Policy 摘要，校验活动 Registry 中的岗位和产线交集。重开或重试返回原授权，撤销后不可重新启用，恢复前重查当前标准。异步恢复泵按到期授权创建只读发现周期，在同一 SQL 快照抽取获准产线的终态生产 Run 及事件水位，并登记带真实 Run 引用的观察资产。预算账本保存预留、结算和未知结果，费用按预留当日计入日预算。模型派工及实际供应商费用回执仍需执行接线。
 
 ## 4. 数据格式
 
