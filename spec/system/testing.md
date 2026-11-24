@@ -146,6 +146,9 @@ Kiri 厂长验收必须在 Linux 进程中执行。验收前用 `MAO_CONTAINER_R
 | `backend/tests/async-security.test.ts` | Promise-only async 控制面 Bearer 身份认证、CSRF 写请求约束、公开 Ingress、业务系统范围隔离及 Run 证据的项目范围和凭据边界 |
 | `backend/tests/objective-authority.test.ts` | 工位契约和目标授权、密钥拒绝、恢复泵生成只读发现资产、事件水位、跨连接预算竞争和 UTC 日界 |
 | `backend/tests/objective-plan.test.ts` | 目标计划结构、资产与执行来源、Registry 授权交集、已封存物料、认领围栏、重复提交及阻塞周期结案 |
+| `backend/tests/objective-dispatch.test.ts` | 固定 Worker 运行时、跨连接认领、单次 Run 绑定、Job 来源、预算保留和结算、终态及撤销拒绝 |
+| `backend/tests/objective-evaluation.test.ts` | 受控 Job 证据、实际脚本和 Gate、来源链与事实校验、收尾租约接管和原子结算 |
+| `backend/tests/objective-worker.test.ts` | 两个异步入口的离线发现、Worker 开单、Registry 实际脚本工位、唯一 Run 及 Foreman 契约结案 |
 | `backend/tests/async-coordinators.test.ts` | 默认 Promise-only Foreman/Operator 执行器、官方 Harness 会话回执、缺失 Harness 时 queued waiting 以及配置后的自动恢复 |
 | `backend/tests/async-foreman-control.test.ts` | 反馈与厂长轮次关联、幂等创建改进运行、修订生效、精确终止和重派 |
 | `backend/tests/ingress.test.ts` | 认证入站 Webhook、JSON Material、幂等重复请求、BusinessRun 触发、二进制 CAS、文件下载和 AsyncIngressService Repository 边界 |

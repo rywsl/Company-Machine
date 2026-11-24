@@ -24,6 +24,17 @@ function operation(entries: BudgetEntry[]): { reserved: number; settled: number;
     terminal: Boolean(terminal), unknown: !terminal && entries.some(({ kind }) => kind === "unknown") };
 }
 
+export async function objectiveWrite<T>(database: AsyncStateDatabase, work: (db: AsyncStateDatabase) => Promise<T>): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try { return await database.transaction(work); }
+    catch (error) {
+      const busy = error instanceof ProviderError && /database (?:is locked|table is locked)|SQLITE_BUSY/i.test(String(error.detail.reason ?? ""));
+      if (!busy || database.dialect !== "sqlite" || attempt >= 5) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 10 * 2 ** attempt));
+    }
+  }
+}
+
 export class ObjectiveBudgetLedger {
   private constructor(private readonly db: AsyncStateDatabase, private readonly clock: Clock) {}
 
@@ -37,17 +48,6 @@ export class ObjectiveBudgetLedger {
   }
 
   private scope(id: string) { return `objective:${id}`; }
-
-  private async write<T>(work: (db: AsyncStateDatabase) => Promise<T>): Promise<T> {
-    for (let attempt = 0; ; attempt++) {
-      try { return await this.db.transaction(work); }
-      catch (error) {
-        const busy = error instanceof ProviderError && /database (?:is locked|table is locked)|SQLITE_BUSY/i.test(String(error.detail.reason ?? ""));
-        if (!busy || this.db.dialect !== "sqlite" || attempt >= 5) throw error;
-        await new Promise((resolve) => setTimeout(resolve, 10 * 2 ** attempt));
-      }
-    }
-  }
 
   private async entries(db: AsyncStateDatabase, id: string, operationId?: string) {
     if (operationId !== undefined) return db.query<BudgetEntry>("SELECT operation_id,kind,amount_microusd,at FROM budget_entries WHERE scope=? AND operation_id=?").all(this.scope(id), operationId);
@@ -112,12 +112,12 @@ export class ObjectiveBudgetLedger {
       await this.add(db, id, operationId, "reserve", amount, at);
       return { created: true, terminal: false, unknown: false };
     };
-    return transaction ? write(transaction) : this.write(write);
+    return transaction ? write(transaction) : objectiveWrite(this.db, write);
   }
 
-  async finish(id: string, operationId: string, kind: "settle" | "release" | "unknown", actualUsd = 0) {
+  async finish(id: string, operationId: string, kind: "settle" | "release" | "unknown", actualUsd = 0, transaction?: AsyncStateDatabase) {
     const actual = micros(actualUsd);
-    return this.write(async (db) => {
+    const write = async (db: AsyncStateDatabase) => {
       await db.query("UPDATE objectives SET state=state WHERE id=?").run(id);
       const entries = await this.entries(db, id, operationId);
       const current = operation(entries);
@@ -131,7 +131,8 @@ export class ObjectiveBudgetLedger {
         await db.query("UPDATE objectives SET state='paused',reason='billing_overrun',updated_at=? WHERE id=? AND state='active'")
           .run(utcIso(this.clock.now()), id);
       }
-    });
+    };
+    return transaction ? write(transaction) : objectiveWrite(this.db, write);
   }
 
   private conflict(id: string, operationId: string) {

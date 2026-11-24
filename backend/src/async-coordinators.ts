@@ -25,7 +25,7 @@ import { AsyncApprovalRepository } from "./legacy/async-approvals";
 import { AsyncSchedulerRepository } from "./legacy/async-scheduler";
 import { AsyncJobCache } from "./legacy/async-cache";
 import { AsyncLineRunner } from "./legacy/async-line-runner";
-import { RandomIds, SystemClock, randomUuid, type Clock, type IdSource } from "./legacy/foundation";
+import { canonicalBytes, digestBytes, RandomIds, SystemClock, randomUuid, type Clock, type IdSource } from "./legacy/foundation";
 import type { RunPlan } from "./legacy/runplan";
 import { DeepSeekCheckpointHandoffRun, type DeepSeekHandoffStorage } from "./deepseek-checkpoint-handoff";
 
@@ -43,7 +43,8 @@ export interface AsyncCoordinatorOptions {
   foremanFetch?: (request: Request) => Promise<Response>;
   foremanMutation?: (inboxId: string, claimToken: string, ...args: Parameters<ForemanMailboxMutation>) => ReturnType<ForemanMailboxMutation>;
   objectivePlanningEnabled?: () => Promise<boolean>;
-  commitObjectivePlan?: (claim: { inboxId: string; cycleId: string; claimToken: string }, input: unknown) => Promise<{ state: string; plan_asset: string | null }>;
+  objectiveWorkEnabled?: () => boolean;
+  commitObjectivePlan?: (claim: { inboxId: string; cycleId: string; claimToken: string }, input: unknown, foremanProfileDigest: string) => Promise<{ state: string; plan_asset: string | null }>;
   registerRepository?: RegisterRepositoryAsync;
   prepareSources?: PrepareProjectSources;
 }
@@ -222,6 +223,32 @@ function transportFor(profile: Profile, spawn?: OfficialSpawn, acpSpawn?: AcpSpa
 function turnFor(profile: Profile): HarnessTurn {
   const timeout = profileNumber(profile, "session_timeout_s", profileNumber(profile, "timeout_seconds", 600));
   return new HarnessTurn(validSessionTimeout(timeout) ? timeout : 600);
+}
+
+export function offlineObjectiveProfileDigest(profile: Profile): string {
+  return digestBytes(canonicalBytes({ runtime: profile.runtime, model: profile.model ?? "", image: profile.image, network: profile.network }));
+}
+
+export async function runOfflineObjectiveHarness(
+  turn: HarnessTurn, profile: Profile, task: string, contract: string,
+  options: Pick<AsyncCoordinatorOptions, "cwd" | "spawn" | "acpSpawn">,
+): Promise<unknown> {
+  const { transport } = transportFor(profile, options.spawn, options.acpSpawn, turn);
+  const session = await turn.start(transport, {
+    task, contract, model: profileText(profile, "model", ""), containerImage: profile.image,
+    cwd: options.cwd ?? harnessControlPlaneRoot, network: "none", pullPolicy: "never", env: {},
+  });
+  let output = "";
+  let complete = false;
+  for await (const event of turn.events(session)) {
+    if (event.type === "session.failed") throw new Error("objective-harness-session-failed");
+    if (event.type === "session.finished") complete = true;
+    if (event.type !== "text.delta" || !event.text) continue;
+    output += event.text;
+    if (Buffer.byteLength(output) > 64 * 1024) throw new Error("objective-harness-response-too-large");
+  }
+  if (!complete) throw new Error("objective-harness-did-not-finish");
+  return JSON.parse(output);
 }
 
 /** Promise-only Foreman execution for production Bun control planes. */
@@ -419,24 +446,13 @@ export class AsyncForemanCoordinator {
     }, 30_000);
     try {
       await this.options.ensureRuntime?.();
-      const { transport } = transportFor(profile, this.options.spawn, this.options.acpSpawn, turn);
       if (!await store.ownsForemanClaim(id, claimToken) || !(await store.getObjectiveCycleInbox(id))?.active) return;
-      const session = await turn.start(transport, {
-        task: objective.context,
-        contract: `你在离线环境下为目标 ${objective.objectiveId} 审阅冻结的运行记录，周期为 ${objective.cycleId}。只输出一个 JSON 对象，顶层字段为 key、kind（objective_plan）、summary、scope（subject 为 factory）、requires（目标资产和观察资产）。data 内包含 cycle_id、observations（asset_id 和 note）、candidates、selected、tasks、disposition、review_after_s 和 reason。disposition 使用 idle 或 blocked，candidates、selected 和 tasks 均为空数组。review_after_s 须在任务给出的 review_every_s 和 86400 之间。`,
-        model: profileText(profile, "model", ""), containerImage: profile.image, cwd: this.options.cwd ?? harnessControlPlaneRoot, network: "none", pullPolicy: "never", env: {},
-      });
-      let plan = "";
-      let complete = false;
-      for await (const event of turn.events(session)) {
-        if (event.type === "session.failed") throw new Error("objective-planner-session-failed");
-        if (event.type === "session.finished") complete = true;
-        if (event.type !== "text.delta" || !event.text) continue;
-        plan += event.text;
-        if (Buffer.byteLength(plan) > 64 * 1024) throw new Error("objective-plan-too-large");
-      }
-      if (!complete) throw new Error("objective-planner-did-not-finish");
-      const result = await commitObjectivePlan({ inboxId: id, cycleId: objective.cycleId, claimToken }, JSON.parse(plan));
+      const work = this.options.objectiveWorkEnabled?.() === true
+        ? "disposition 为 work 时，候选 id 和选中的 id 必须匹配。任务包含 id、candidate、agent、line、inputs。从冻结的 worker_lines 选择 Agent 和产线，从 available_inputs 选择已封存 Bean。"
+        : "disposition 使用 idle 或 blocked，candidates、selected 和 tasks 均为空数组。";
+      const plan = await runOfflineObjectiveHarness(turn, profile, objective.context,
+        `你在离线环境下为目标 ${objective.objectiveId} 审阅冻结的运行记录，周期为 ${objective.cycleId}。只输出一个 JSON 对象，顶层字段为 key、kind（objective_plan）、summary、scope（subject 为 factory）、requires（目标资产和观察资产）。data 内包含 cycle_id、observations（asset_id 和 note）、candidates、selected、tasks、disposition、review_after_s 和 reason。idle 和 blocked 的 selected 与 tasks 均为空。${work}review_after_s 须在任务给出的 review_every_s 和 86400 之间。`, this.options);
+      const result = await commitObjectivePlan({ inboxId: id, cycleId: objective.cycleId, claimToken }, plan, offlineObjectiveProfileDigest(profile));
       await store.replyForemanMessage(id, `目标计划已保存，周期状态为 ${result.state}。`, { plan_asset: result.plan_asset }, claimToken, "applied");
     } catch {
       await store.failForemanMessage(id, "objective-planner-failed", claimToken);

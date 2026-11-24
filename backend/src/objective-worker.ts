@@ -1,0 +1,95 @@
+import type { AcpSpawn } from "./acp";
+import { runOfflineObjectiveHarness } from "./async-coordinators";
+import type { AsyncBusinessStore, AsyncHarnessProfile } from "./async-db";
+import { withActiveAssetSnapshot } from "./asset-cli";
+import { resolveOfficialHarness, type OfficialSpawn } from "./harness";
+import { HarnessTurn } from "./harness-turn";
+import { FactoryError } from "./legacy/errors";
+import { canonicalJson, randomUuid } from "./legacy/foundation";
+import type { Snapshot } from "./legacy/snapshot";
+import { isOfflineObjectiveProfile } from "./objective-discovery";
+import { ObjectiveTaskDispatchStore, type ObjectiveWorkerBinding } from "./objective-dispatch";
+import type { BlobProvider } from "./providers";
+
+const leaseSeconds = 610;
+const concurrency = 4;
+
+export function offlineObjectiveWorkerProfile(snapshot: Snapshot, { agent_key, runtime_key }: ObjectiveWorkerBinding): AsyncHarnessProfile {
+  const agent = snapshot.doc(agent_key);
+  const runtime = snapshot.doc(runtime_key);
+  const definition = resolveOfficialHarness(runtime.metadata.name);
+  const image = runtime.spec.inject?.volume;
+  const allowed = runtime.spec.models_allowed as string[];
+  const model = agent.spec.model ?? (allowed?.length === 1 ? allowed[0] : undefined);
+  if (!definition || !isOfflineObjectiveProfile({ image, network: "none" }) || !model || !allowed?.includes(model)) {
+    throw new FactoryError("OBJECTIVE_FORBIDDEN", "目标 Worker 缺少固定的离线 Harness", { id: agent_key, reason: "offline-worker-unavailable" });
+  }
+  return { id: agent_key, runtime: definition.id, role: "worker", model, image, network: "none" };
+}
+
+export class OfflineObjectiveWorkers {
+  private readonly running = new Map<string, { turn?: HarnessTurn; done: Promise<void> }>();
+  private readonly owner = randomUuid();
+  private closed = false;
+
+  constructor(private readonly options: {
+    store: AsyncBusinessStore; dispatches: ObjectiveTaskDispatchStore; root: string; blob: BlobProvider;
+    ensureRuntime: () => Promise<void>; enabled: () => Promise<boolean>; cwd?: string; spawn?: OfficialSpawn; acpSpawn?: AcpSpawn;
+  }) {}
+
+  async recover() {
+    const slots = concurrency - this.running.size;
+    if (this.closed || slots <= 0) return;
+    const ids = await this.options.dispatches.listReady(concurrency);
+    for (const id of ids.filter((id) => !this.running.has(id)).slice(0, slots)) {
+      const entry = { done: Promise.resolve(), turn: undefined as HarnessTurn | undefined };
+      entry.done = this.run(id, entry).catch(async (error) => {
+        if (!this.closed) await this.options.store.appendEvent("objective.worker.dispatch.failed", {
+          message_id: id, code: error instanceof FactoryError ? error.code : "OBJECTIVE_WORKER_DISPATCH_FAILED",
+        });
+      }).finally(() => { this.running.delete(id); });
+      this.running.set(id, entry);
+      void entry.done.catch(() => { /* Dispatch will resume after a state store outage. */ });
+    }
+  }
+
+  private async run(id: string, entry: { turn?: HarnessTurn }) {
+    const { root, blob, store, dispatches, enabled } = this.options;
+    await this.options.ensureRuntime();
+    if (this.closed || !await enabled()) return;
+    await withActiveAssetSnapshot(store.db, blob, root, async (snapshot) => {
+      const claim = await dispatches.claim(snapshot, id, this.owner, leaseSeconds);
+      if (!claim || this.closed) return;
+      const { assignment } = claim;
+      const seconds = Math.min(600, Math.floor((Date.parse(claim.claim_until) - store.clock.now().getTime()) / 1000));
+      const turn = entry.turn = new HarnessTurn(Math.max(1, seconds));
+      try {
+        const profile = offlineObjectiveWorkerProfile(snapshot, assignment.worker);
+        const output = await runOfflineObjectiveHarness(turn, profile, canonicalJson({
+          task: assignment.task, plan_asset: assignment.plan_asset, cycle_id: assignment.cycle_id,
+          agent: assignment.worker.agent_key, charter: snapshot.doc(assignment.worker.agent_key).spec.charter,
+        }), "你正在处理已授权的目标任务。读取任务中的固定产线和物料。确认按原参数提交时仅输出 {\"action\":\"run_start\"}。无法执行时仅输出 {\"action\":\"blocked\"}。", this.options);
+        if (this.closed || !await enabled()) return;
+        if (canonicalJson(output) !== '{"action":"run_start"}') {
+          await dispatches.fail(snapshot, claim);
+          return;
+        }
+        await dispatches.startRun(snapshot, claim, { line: assignment.task.line, inputs: assignment.task.inputs, requestKey: assignment.message_id });
+      } catch (error) {
+        if (this.closed) return;
+        await dispatches.fail(snapshot, claim);
+        throw error;
+      } finally {
+        await turn.close();
+      }
+    });
+  }
+
+  async close() {
+    this.closed = true;
+    await Promise.allSettled([...this.running.values()].map(async ({ turn, done }) => {
+      await turn?.close();
+      await done;
+    }));
+  }
+}

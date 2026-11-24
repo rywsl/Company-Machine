@@ -16,17 +16,22 @@ import { AsyncIngressService } from "./ingress";
 import { AsyncDeliveryWebhookManager } from "./delivery-webhooks";
 import { createPlatformBackup, restorePlatformBackup, verifyPlatformBackup } from "./platform-backup";
 import { acceptBusinessPackageRequest, exportBusinessPackageResponse, importBusinessPackageRequest } from "./business-package-http";
-import { createAsyncDispatchers, executeAsyncMachine, type AsyncCoordinatorOptions, type AsyncLegacyRuntime } from "./async-coordinators";
+import { createAsyncDispatchers, executeAsyncMachine, offlineObjectiveProfileDigest, runOfflineObjectiveHarness, type AsyncCoordinatorOptions, type AsyncLegacyRuntime } from "./async-coordinators";
 import { AsyncBusinessKernel } from "./async-kernel";
 import { readAssetFactoryConfig, rejectKnownAssetSecrets, withActiveAssetSnapshot } from "./asset-cli";
 import { ObjectiveDiscovery, isOfflineObjectiveProfile } from "./objective-discovery";
+import { OfflineObjectiveCloseout } from "./objective-closeout";
+import { ObjectiveTaskDispatchStore } from "./objective-dispatch";
 import { commitObjectivePlan } from "./objective-plan-store";
+import { OfflineObjectiveWorkers, offlineObjectiveWorkerProfile } from "./objective-worker";
 import { asyncTableColumns } from "./state-database";
 import { readBusinessRunEvidence } from "./run-evidence";
 import { createMaterialFileStage } from "./material-files";
 import { prepareProjectSources, type PrepareProjectSources } from "./project-source-mounts";
 import type { AcpSpawn } from "./acp";
 import type { OfficialSpawn } from "./harness";
+import { HarnessTurn } from "./harness-turn";
+import { canonicalJson } from "./legacy/foundation";
 import type { RunPlan } from "./legacy/runplan";
 import { FactoryError } from "./legacy/errors";
 import { selectedContainerProvider } from "../runtime/selected";
@@ -289,6 +294,11 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     return project?.businessSystemId ? { projectId: project.id, systemId: project.businessSystemId } : undefined;
   };
   const deliveryPromise = storePromise.then((store) => new AsyncDeliveryWebhookManager(store, storage.secret));
+  const objectiveEnabled = async () => (await readAssetFactoryConfig(asyncRoot))?.continuity?.enabled === true;
+  let objectiveDispatches: ObjectiveTaskDispatchStore | undefined;
+  let objectiveWorkers: OfflineObjectiveWorkers | undefined;
+  let objectiveCloseout: OfflineObjectiveCloseout | undefined;
+  let closingObjectiveCycle: Promise<void> | undefined;
   const dispatchersPromise: Promise<AsyncDispatchers> = Promise.all([storePromise, kernelPromise]).then(([store, kernel]) => options.dispatchers ?? createAsyncDispatchers({
     store, cwd: options.cwd, spawn: options.spawn, acpSpawn: options.acpSpawn, deepSeekCheckpointRoot: asyncRoot,
     deepSeekHandoff: checkpointKey ? { keyId: checkpointKey, blob: storage.blob, kms: storage.kms } : undefined,
@@ -308,11 +318,13 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       if (reply.ok) await Promise.allSettled(afterCommit.map(async (effect) => effect()));
       return reply;
     },
-    objectivePlanningEnabled: async () => (await readAssetFactoryConfig(asyncRoot))?.continuity?.enabled === true,
-    commitObjectivePlan: async (claim, input) => {
-      if ((await readAssetFactoryConfig(asyncRoot))?.continuity?.enabled !== true) throw new FactoryError("CONTINUITY_CONFIG_INVALID", "目标规划未启用");
+    objectivePlanningEnabled: objectiveEnabled,
+    objectiveWorkEnabled: () => Boolean(objectiveWorkers && objectiveCloseout),
+    commitObjectivePlan: async (claim, input, foremanProfileDigest) => {
+      if (!await objectiveEnabled()) throw new FactoryError("CONTINUITY_CONFIG_INVALID", "目标规划未启用");
       await rejectKnownAssetSecrets(store.db, storage.secret, JSON.stringify(input));
-      return withActiveAssetSnapshot(store.db, storage.blob, asyncRoot, (snapshot) => commitObjectivePlan(store, snapshot, claim, input, null));
+      return withActiveAssetSnapshot(store.db, storage.blob, asyncRoot, (snapshot) => commitObjectivePlan(store, snapshot, claim, input,
+        objectiveCloseout ? 0 : null, objectiveCloseout ? offlineObjectiveWorkerProfile : undefined, foremanProfileDigest));
     },
     materialStage: () => createMaterialFileStage(storage.blob),
     machine: async (runId, unitRunId, workerStore, claimId, signal) => {
@@ -385,7 +397,42 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       const enabled = (await readAssetFactoryConfig(asyncRoot).catch(() => undefined))?.continuity?.enabled === true;
       if (enabled && (objectiveDiscovery || (await asyncTableColumns(business.db, "objectives")).size)) {
         objectiveDiscovery ??= await ObjectiveDiscovery.open(asyncRoot, business.db, storage.blob, business.clock);
+        if (!options.dispatchers) {
+          objectiveDispatches ??= await ObjectiveTaskDispatchStore.open(business.db, business.clock);
+          objectiveWorkers ??= new OfflineObjectiveWorkers({ store: business, dispatches: objectiveDispatches,
+            root: asyncRoot, blob: storage.blob, ensureRuntime, enabled: objectiveEnabled,
+            cwd: options.cwd, spawn: options.spawn, acpSpawn: options.acpSpawn });
+          objectiveCloseout ??= await OfflineObjectiveCloseout.open({ store: business, selectEvidence: async (_snapshot, request, signal) => {
+            const currentProfile = (await business.listHarnessProfiles()).find((item) => item.role === "foreman");
+            if (!currentProfile || !isOfflineObjectiveProfile(currentProfile) || offlineObjectiveProfileDigest(currentProfile) !== request.foreman_profile_digest
+              || !await objectiveEnabled()) throw new FactoryError("ASSET_CONTEXT_STALE", "目标收尾的 Foreman 配置已变化", { id: request.cycle_id });
+            const turn = new HarnessTurn(600);
+            const cancel = () => { void turn.close(); };
+            signal.addEventListener("abort", cancel, { once: true });
+            try {
+              signal.throwIfAborted();
+              await turn.wait(ensureRuntime());
+              return await runOfflineObjectiveHarness(turn, currentProfile, canonicalJson(request),
+                '按给定案例和候选 Job 选择证据。只输出 JSON 对象，键为案例名称，值为 {"kind":"job","id":"候选 Job ID"}。', options);
+            } finally {
+              signal.removeEventListener("abort", cancel);
+              await turn.close();
+            }
+          } });
+        }
         await objectiveDiscovery.collect();
+        if (objectiveDispatches && objectiveWorkers && objectiveCloseout) {
+          await objectiveDispatches.settleRuns(20);
+          await objectiveWorkers.recover();
+          const closeout = objectiveCloseout;
+          if (!closingObjectiveCycle && await closeout.hasReady()) {
+            closingObjectiveCycle = withActiveAssetSnapshot(business.db, storage.blob, asyncRoot, (snapshot) => closeout.tick(snapshot))
+              .catch(async (error) => {
+                if (!stopped) await business.appendEvent("objective.closeout.failed", { code: error instanceof FactoryError ? error.code : "OBJECTIVE_CLOSEOUT_FAILED" });
+              }).finally(() => { closingObjectiveCycle = undefined; });
+            void closingObjectiveCycle.catch(() => { /* The next recovery pass can retry the closeout. */ });
+          }
+        }
         const profile = (await business.listHarnessProfiles()).find((item) => item.role === "foreman");
         if (isOfflineObjectiveProfile(profile)) await business.deliverObjectiveCycleInboxes();
       }
@@ -1673,6 +1720,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     await Promise.allSettled([recovery]);
     await unsubscribeRegistry.then((unsubscribe) => unsubscribe());
     registryWaiters.clear();
+    await Promise.allSettled([objectiveWorkers?.close(), objectiveCloseout?.close(), closingObjectiveCycle]);
     await Promise.all([dispatchersPromise.then((value) => value.close?.()), kernelPromise.then((value) => value.close())]);
     await Promise.allSettled(activeDispatches.values());
     await deliveryPromise.then((value) => value.close());
