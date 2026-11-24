@@ -493,7 +493,7 @@ test("governance continue advances accepted stages and resumes Git refs without 
 test("supervised Registry review binds the isolated mailbox to the approved runtime and exact commit", { timeout: 120_000 }, async () => {
   const w = await world((registry) => {
     const template = readFileSync(join(registry, "runtimes/fake-agent.yaml"), "utf8");
-    for (const name of ["codex", "claude-code"]) {
+    for (const name of ["codex", "claude-code", "deepseek-harness"]) {
       writeFileSync(join(registry, "runtimes", `${name}.yaml`), template.replace("name: fake-agent,", `name: ${name},`));
     }
   });
@@ -575,7 +575,8 @@ test("supervised Registry review binds the isolated mailbox to the approved runt
     await expect(stale.runOnce()).rejects.toThrow("变更推进租约已失效");
     expect(w.changesets.approvals(second.id, await w.epochs.materialize(second.commit))).toEqual([]);
     expect(await worker.runOnce()).toBeNull();
-    expect(w.context.db.query("SELECT state FROM changeset_review_attempts WHERE changeset_id=?").get(second.id)).toEqual({ state: "interrupted" });
+    expect(w.context.db.query("SELECT state,failure_code FROM changeset_review_attempts WHERE changeset_id=?").get(second.id))
+      .toEqual({ state: "interrupted", failure_code: "lease_interrupted" });
     expect(launches).toBe(1);
 
     let retries = 0;
@@ -589,15 +590,64 @@ test("supervised Registry review binds the isolated mailbox to the approved runt
       },
     }));
     (w.context.clock as FakeClock).advance(30);
-    expect(await retrying.runOnce()).toMatchObject({ state: "failed" });
+    expect(await retrying.runOnce()).toMatchObject({ state: "failed", failure_code: "no_vote" });
     (w.context.clock as FakeClock).advance(59);
     expect(await retrying.runOnce()).toBeNull();
     (w.context.clock as FakeClock).advance(1);
-    expect(await retrying.runOnce()).toMatchObject({ state: "submitted" });
+    expect(await retrying.runOnce()).toMatchObject({ state: "submitted", failure_code: null });
     expect(await retrying.runOnce()).toBeNull();
     expect(w.context.db.query("SELECT state FROM changeset_review_attempts WHERE changeset_id=? ORDER BY attempt_no").all(second.id))
       .toEqual([{ state: "interrupted" }, { state: "failed" }, { state: "submitted" }]);
     expect(w.changesets.approvals(second.id, await w.epochs.materialize(second.commit))).toEqual(["OperatorRuntime:claude-code@1"]);
+
+    await git(w.registry, "switch", "-C", "candidate-work", w.base);
+    const source3 = await commitFile(w.registry, path, machine + "\n---\n" + machine.replace("version: 1", "version: 4").replace("09b42648636a8405", "39b42648636a8405"));
+    const third = await w.changesets.propose(document(w.base, {
+      changes: [{ op: "upsert", kind: "Machine", name: "toolbox" }],
+    }), source3, { by: "codex@1" });
+    expect((await stage.advance(third.id)).state).toBe("verified");
+    const launchFailure = new ChangeSetReviewer(w.changesets, () => ({
+      async start() { throw new Error("fixture launch detail " + credential); },
+    }));
+    expect(await launchFailure.runOnce()).toMatchObject({ state: "failed", failure_code: "launch_failed" });
+    (w.context.clock as FakeClock).advance(30);
+    const sessionFailure = new ChangeSetReviewer(w.changesets, () => ({
+      async start() {
+        return { id: "session-failure-fixture", close: async () => {}, async *events() {
+          yield { type: "session.failed" as const, metadata: { reason: "fixture session detail " + credential } };
+        } };
+      },
+    }));
+    expect(await sessionFailure.runOnce()).toMatchObject({ state: "failed", failure_code: "session_failed" });
+    (w.context.clock as FakeClock).advance(60);
+    profile.timeout_s = 1;
+    config("review");
+    const timeout = new ChangeSetReviewer(w.changesets, () => ({
+      start: () => new Promise(() => {}),
+    }));
+    expect(await timeout.runOnce()).toMatchObject({ state: "failed", failure_code: "session_timeout" });
+    expect(w.changesets.approvals(third.id, await w.epochs.materialize(third.commit))).toEqual([]);
+    expect(JSON.stringify(w.context.db.query("SELECT * FROM changeset_review_attempts").all())).not.toContain(credential);
+
+    writeFileSync(join(w.root, "factory.json"), JSON.stringify({
+      governance: { registry: "registry", reviewers: [{ runtime: "deepseek-harness@1", ...profile, timeout_s: 10 }] },
+    }));
+    const ballot = { type: "mao.review_vote", changeset_id: third.id, commit: third.commit, verdict: "approve", note: "Verified review stream" };
+    const streamed = new ChangeSetReviewer(w.changesets, () => ({
+      async start(request) {
+        expect(request.contract).toContain('"type":"mao.review_vote"');
+        expect(request.contract).toContain(third.commit);
+        const line = JSON.stringify(ballot);
+        return { id: "official-review-session", officialSessionId: "official-review-session", close: async () => {}, async *events() {
+          yield { type: "text.delta" as const, sessionId: "another-session", text: "must be ignored" };
+          yield { type: "text.delta" as const, sessionId: "official-review-session", text: line.slice(0, 41) };
+          yield { type: "text.delta" as const, sessionId: "official-review-session", text: line.slice(41) + "\n" };
+          yield { type: "session.finished" as const, sessionId: "official-review-session", metadata: { stopReason: "end_turn" } };
+        } };
+      },
+    }));
+    expect(await streamed.runOnce()).toMatchObject({ state: "submitted", failure_code: null, runtime: "OperatorRuntime:deepseek-harness@1" });
+    expect(w.changesets.approvals(third.id, await w.epochs.materialize(third.commit))).toEqual(["OperatorRuntime:deepseek-harness@1"]);
   } finally {
     if (previousCredential === undefined) delete process.env[credentialEnv];
     else process.env[credentialEnv] = previousCredential;
