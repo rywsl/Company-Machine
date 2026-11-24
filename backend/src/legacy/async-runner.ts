@@ -231,8 +231,12 @@ class AsyncJobExecution {
         if (role === "sink" && job.phase === "execute" && job.state !== "PROVISIONING") {
           return job.state === "GATING" ? this.transition(id, "DEAD", { error: failure }) : this.failSink(job, failure);
         }
-        if (service && job.state === "RUNNING" && (await this.jobs.serviceSubmission(id, job.attempt)).started) {
-          return this.transition(id, "DEAD", { error: { code: "SERVICE_OUTCOME_UNKNOWN", detail: { cause: failure } } });
+        if (service && job.state === "RUNNING") {
+          const submission = await this.jobs.serviceSubmission(id, job.attempt);
+          if (submission.started) {
+            const error = submission.taskId ? failure : { code: "SERVICE_OUTCOME_UNKNOWN", detail: { cause: failure } };
+            return this.transition(id, "DEAD", { error });
+          }
         }
         job = await this.transition(id, job.state === "PROVISIONING" && job.phase !== "propose" ? "DEAD" : "FAILED", { error: failure });
       }
@@ -257,7 +261,7 @@ class AsyncJobExecution {
     }, this.snapshot);
     return runStationAttempt(job, {
       root: this.root, snapshot: this.snapshot, warehouse: this.warehouse, provider: this.provider,
-      gateway, signal: this.signal, serviceTaskId, instances: this.options.instances,
+      gateway, signal: this.signal, serviceTaskId, retryServiceReads: true, instances: this.options.instances,
       loadInputs: (current) => this.loadInputs(current), getJob: (id) => this.jobs.get(id),
       transition: (id, status, patch) => this.transition(id, status, patch),
       listApprovals: (current) => this.approvals.list({ jobId: current.id, attempt: current.attempt }),

@@ -137,7 +137,7 @@ export class ServiceGateway {
   async runRecipe(options: {
     stationKey: string; jobId: string; attempt: number; sandbox: Sandbox; inputs: Record<string, unknown>;
     params: Record<string, unknown>; timeoutS: number; attemptRoot: string; outDir: string; ctlDir: string; signal?: AbortSignal;
-    resumeTaskId?: string;
+    resumeTaskId?: string; retryReads?: boolean;
   }): Promise<{ taskId: string; fetches: string[] }> {
     const state = { phase: "submit", task_id: "", polls: 0, last_status: null, fetches: [] as string[] };
     const serviceFile = join(options.ctlDir, "service.json");
@@ -169,9 +169,9 @@ export class ServiceGateway {
       await Bun.write(bodyPath, JSON.stringify(renderCall((recipe as Record<string, unknown>).call ?? {}, environment)));
       const stdout = join(options.attemptRoot, "logs", "service.stdout");
       const stderr = join(options.attemptRoot, "logs", "service.stderr");
-      const execute = async (args: string[]) => {
+      const execute = async (args: string[], timeoutMs = Math.max(1000, options.timeoutS * 1000)) => {
         options.signal?.throwIfAborted();
-        const result = await options.sandbox.exec(["/opt/factory/bin/factoryctl", "service", ...args], { timeoutMs: Math.max(1000, options.timeoutS * 1000), stdout, stderr });
+        const result = await options.sandbox.exec(["/opt/factory/bin/factoryctl", "service", ...args], { timeoutMs, stdout, stderr });
         if (result.timedOut || result.exitCode !== 0) throw new FactoryError("SERVICE_FAILED", "factoryctl service 执行失败", { exit_code: result.exitCode, timed_out: result.timedOut });
         const text = existsSync(stdout) ? await Bun.file(stdout).text() : "";
         try { return JSON.parse(text.trim().split(/\r?\n/).at(-1) || "{}"); } catch { throw new FactoryError("SERVICE_FAILED", "服务响应不是 JSON"); }
@@ -198,13 +198,31 @@ export class ServiceGateway {
       state.task_id = taskId;
       await writeState();
       const started = this.events.clock.monotonic();
+      const timeout = () => new FactoryError("SERVICE_TIMEOUT", "服务任务超时", { job: options.jobId, polls: state.polls, timeout_s: options.timeoutS });
+      const remaining = () => {
+        const seconds = options.timeoutS - (this.events.clock.monotonic() - started);
+        if (seconds <= 0) throw timeout();
+        return seconds;
+      };
+      const readResult = async (args: string[], retry: boolean) => {
+        if (!options.retryReads) return execute(args);
+        for (let attempt = 1; ; attempt++) {
+          try { return await execute(args, Math.max(1, Math.ceil(remaining() * 1000))); }
+          catch (error) {
+            if (!(error instanceof FactoryError) || error.code !== "SERVICE_FAILED") throw error;
+            if (error.detail?.timed_out === true) throw timeout();
+            if (!retry || attempt >= 3 || typeof error.detail?.exit_code !== "number") throw error;
+            await this.events.clock.sleep(Math.min(longTask.pollEvery, remaining()));
+          }
+        }
+      };
       let response: any = undefined;
       while (true) {
-        if (this.events.clock.monotonic() - started > options.timeoutS) throw new FactoryError("SERVICE_TIMEOUT", "服务任务超时", { job: options.jobId, polls: state.polls, timeout_s: options.timeoutS });
-        await this.events.clock.sleep(longTask.pollEvery);
+        if (!options.retryReads && this.events.clock.monotonic() - started > options.timeoutS) throw timeout();
+        await this.events.clock.sleep(options.retryReads ? Math.min(longTask.pollEvery, remaining()) : longTask.pollEvery);
         state.phase = "poll";
         const pollPath = longTask.poll.path.replaceAll("{task_id}", encodeURIComponent(taskId));
-        response = await execute(["poll", "--method", longTask.poll.method, "--path", pollPath]);
+        response = await readResult(["poll", "--method", longTask.poll.method, "--path", pollPath], longTask.poll.method === "GET");
         state.polls += 1;
         state.last_status = response?.status ?? null;
         await writeState();
@@ -229,7 +247,7 @@ export class ServiceGateway {
           // to the host mount. Node's Windows `join` would turn this into a
           // drive-relative path and bypass the virtual mount mapping.
           const destination = ["/factory/out", port, ...(listOutput ? [String(index)] : []), required.length === 1 ? basename(required[0].path) : `output-${index}`].join("/");
-          await execute(["fetch", "--url", url, "--dest", destination]);
+          await readResult(["fetch", "--url", url, "--dest", destination], true);
           state.fetches.push(url);
         }
         state.phase = "done";

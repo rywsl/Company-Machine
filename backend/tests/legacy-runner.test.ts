@@ -132,19 +132,27 @@ test("Promise-only Runner persists and resets a pooled instance across work", { 
   }
 });
 
-test("Promise-only Runner resumes polling a recorded service task without submitting twice", { timeout: 60_000 }, async () => {
+test("Promise-only Runner retries service reads using the recorded task without submitting twice", { timeout: 60_000 }, async () => {
   const root = mkdtempSync(join("tmp", "async-legacy-service-"));
   const db = AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" }));
   const clock = new FakeClock();
   const ids = new CounterIds();
   let submissions = 0;
   let polls = 0;
+  let downloads = 0;
+  let unavailable = false;
   const http = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (request) => {
     const path = new URL(request.url).pathname;
     if (path === "/openapi.json") return Response.json({ openapi: "3.0.3", paths: {} });
     if (path === "/submit") { submissions += 1; return Response.json({ id: "task-1" }); }
-    if (path === "/tasks/task-1") { polls += 1; return Response.json({ done: true, url: new URL("/artifact.txt", http.url).href }); }
-    if (path === "/artifact.txt") return new Response("hello\n");
+    if (path === "/tasks/task-1") {
+      if (++polls === 1 || unavailable) return new Response("temporarily unavailable", { status: 503 });
+      return Response.json({ done: true, url: new URL("/artifact.txt", http.url).href });
+    }
+    if (path === "/artifact.txt") {
+      if (++downloads === 1) return new Response("temporarily unavailable", { status: 503 });
+      return new Response("hello\n");
+    }
     return new Response("missing", { status: 404 });
   } });
   try {
@@ -171,7 +179,13 @@ test("Promise-only Runner resumes polling a recorded service task without submit
     await jobs.appendEvent(job.id, "service.submit", { attempt: job.attempt, task_id: "task-1" });
     expect(await runner.run(job.id, snapshot)).toMatchObject({ state: "SEALED", error: undefined });
     expect(submissions).toBe(1);
-    expect(polls).toBe(1);
+    expect(polls).toBe(2);
+    expect(downloads).toBe(2);
+    unavailable = true;
+    const second = await jobs.create({ station, epoch: snapshot.epoch, inputs: {}, params: {} });
+    expect(await runner.run(second.id, snapshot)).toMatchObject({ state: "DEAD", error: { code: "SERVICE_FAILED" } });
+    expect(submissions).toBe(2);
+    expect(polls).toBe(5);
   } finally {
     http.stop();
     await db.close();
