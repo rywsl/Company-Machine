@@ -132,6 +132,86 @@ test("async Operator coordinator does not fall back to an unrelated Harness prof
   }
 });
 
+async function checkAsyncHarnessWaitRecovery(resume: "configuration" | "startup recovery") {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-binding-resume-"));
+  const invocations: string[] = [];
+  const app = createAsyncApp({
+    root,
+    env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" },
+    spawn: (argv) => {
+      invocations.push(argv[0]);
+      return processFor([
+        JSON.stringify({ type: "mao.record", kind: "report", ref: "material://binding", summary: "Binding verified" }),
+        JSON.stringify({ type: "turn.completed" }),
+      ]);
+    },
+  });
+  try {
+    const store = await app.store;
+    const system = await store.createBusinessSystem({ name: "Binding recovery" });
+    const project = await store.createProject({ businessSystemId: system.id, name: "Binding project" });
+    await store.createBusinessUnit({ id: "operator-1", businessSystemId: system.id, projectId: project.id, kind: "operator", name: "Operator", harnessRuntime: "codex", status: "ready", metadata: {} });
+
+    const path = `http://localhost/api/async/business-systems/${system.id}/runs`;
+    const startRun = async () => {
+      const result = await app.fetch(new Request(path, { method: "POST" }));
+      expect(result.status).toBe(202);
+      return (await result.json() as { id: string }).id;
+    };
+    const configure = async (runtime: string) => {
+      const result = await app.fetch(new Request("http://localhost/api/web/harnesses/configure", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ runtime, role: "operator", model: "test-model" }),
+      }));
+      expect(result.status).toBe(200);
+    };
+    const waitForUnitStatus = async (runId: string, status: string) => {
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        const [unit] = await store.listUnitRuns(runId);
+        if (unit?.status === status) return unit;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      const [unit] = await store.listUnitRuns(runId);
+      expect(unit).toMatchObject({ status });
+      return unit;
+    };
+
+    const missing = await startRun();
+    expect(await waitForUnitStatus(missing, "waiting_resources")).toMatchObject({ error: "operator-harness-not-configured" });
+
+    await configure("claude-code");
+    const mismatched = await startRun();
+    expect(await waitForUnitStatus(mismatched, "waiting_resources")).toMatchObject({ error: "operator-harness-mismatch" });
+    const mismatchEvent = (await store.eventsAfter()).find(({ type, data }) => type === "run.unit.waiting_resources"
+      && (data as { runId: string }).runId === mismatched);
+    expect(mismatchEvent?.data).toMatchObject({ error: "operator-harness-mismatch", requiredRuntime: "codex", configuredRuntimes: ["claude-code"] });
+
+    await configure("kimi-code");
+    expect(await store.listUnitRuns(missing)).toMatchObject([{ status: "waiting_resources", error: "operator-harness-not-configured" }]);
+    expect(await store.listUnitRuns(mismatched)).toMatchObject([{ status: "waiting_resources", error: "operator-harness-mismatch" }]);
+    expect(invocations).toEqual([]);
+
+    if (resume === "configuration") await configure("codex");
+    else {
+      await store.saveHarnessProfile({ runtime: "codex", role: "operator", model: "test-model" });
+      await app.recoverQueuedWork();
+    }
+    for (const id of [missing, mismatched]) {
+      const unit = await waitForUnitStatus(id, "completed");
+      expect(unit.error).toBeUndefined();
+      expect(unit.outputs).toEqual(["material://binding"]);
+    }
+    expect(invocations).toEqual(["codex", "codex"]);
+  } finally {
+    await app.shutdown();
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+for (const resume of ["configuration", "startup recovery"] as const) {
+  test(`async Operator resumes missing and mismatched Harness waits through ${resume}`, () => checkAsyncHarnessWaitRecovery(resume));
+}
+
 test("async Operator waits for every linked project secret and retains only successful records", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-async-operator-secrets-"));
   const app = createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" } });

@@ -5,6 +5,11 @@ import type { IngressRequest, IngressRoute, IngressTargetBinding } from "./db";
 import type { AsyncStorageProviders } from "./storage-factory";
 import type { AsyncStateDatabase } from "./state-database";
 import { buildInClause, insertIgnore, upsert } from "./sql";
+import type { OperatorHarnessMismatch } from "./operator-binding";
+
+export const operatorHarnessWaitReasons: readonly string[] = ["operator-harness-not-configured", "operator-harness-mismatch"];
+const operatorHarnessWaitClause = buildInClause(operatorHarnessWaitReasons);
+const dispatchWaitClause = buildInClause([...operatorHarnessWaitReasons, "machine-dispatcher-not-configured"]);
 
 const json = (value: unknown): string => JSON.stringify(value ?? {});
 const booleanValue = (value: unknown): boolean => value === true || value === 1 || value === "1";
@@ -872,8 +877,8 @@ export class AsyncBusinessStore {
     const rows = await this.db.query<{ id: string }>(`SELECT run.id FROM business_runs AS run LEFT JOIN async_business_run_plans AS plan ON plan.run_id=run.id
       WHERE run.status IN ('queued','running','failed') AND COALESCE(plan.dispatch_allowed,1)=1
       AND EXISTS (SELECT 1 FROM unit_runs AS unit WHERE unit.run_id=run.id AND
-        (unit.status='queued' OR (unit.status='waiting_resources' AND unit.error IN ('operator-harness-not-configured','machine-dispatcher-not-configured'))))
-      ORDER BY run.created_at,run.id`).all();
+        (unit.status='queued' OR (unit.status='waiting_resources' AND unit.error IN (${dispatchWaitClause.sql}))))
+      ORDER BY run.created_at,run.id`).all(...dispatchWaitClause.params);
     return rows.map(({ id }) => id);
   }
 
@@ -931,7 +936,8 @@ export class AsyncBusinessStore {
       if (!pending) return undefined;
       const inputs = [...new Set([...(JSON.parse(pending.inputs) as string[]), ...upstreamOutputs])];
       const result = await transaction.query(`UPDATE unit_runs SET status='running',session_id=?,inputs=?,error=NULL,updated_at=? WHERE run_id=? AND unit_id=?
-        AND (status='queued' OR (status='waiting_resources' AND error IN ('operator-harness-not-configured','machine-dispatcher-not-configured')))`).run(sessionId, json(inputs), at, runId, unitId);
+        AND (status='queued' OR (status='waiting_resources' AND error IN (${dispatchWaitClause.sql})))`)
+        .run(sessionId, json(inputs), at, runId, unitId, ...dispatchWaitClause.params);
       if (!result.changes) return undefined;
       await transaction.query("UPDATE business_units SET status='running',updated_at=? WHERE id=?").run(at, unitId);
       if (run.status === "queued") {
@@ -1212,12 +1218,13 @@ export class AsyncBusinessStore {
   async resumeHarnessRuns(runtime: string, id: string): Promise<string[]> {
     return this.atomic(async (transaction) => {
       const rows = await transaction.query<{ id: string; run_id: string }>(`SELECT unit.id,unit.run_id FROM unit_runs AS unit JOIN business_units AS binding ON unit.unit_id=binding.id
-        WHERE unit.status='waiting_resources' AND unit.error='operator-harness-not-configured' AND binding.kind='operator'
-        AND (binding.harness_runtime IS NULL OR binding.harness_runtime IN (?,?))`).all(runtime, id);
+        WHERE unit.status='waiting_resources' AND unit.error IN (${operatorHarnessWaitClause.sql}) AND binding.kind='operator'
+        AND (binding.harness_runtime IS NULL OR binding.harness_runtime IN (?,?))`).all(...operatorHarnessWaitClause.params, runtime, id);
       const runIds = new Set<string>();
       for (const row of rows) {
-        const result = await transaction.query("UPDATE unit_runs SET status='queued',session_id=NULL,error=NULL,updated_at=? WHERE id=? AND status='waiting_resources' AND error='operator-harness-not-configured'")
-          .run(this.timestamp(), row.id);
+        const result = await transaction.query(`UPDATE unit_runs SET status='queued',session_id=NULL,error=NULL,updated_at=?
+          WHERE id=? AND status='waiting_resources' AND error IN (${operatorHarnessWaitClause.sql})`)
+          .run(this.timestamp(), row.id, ...operatorHarnessWaitClause.params);
         if (result.changes) runIds.add(row.run_id);
       }
       return [...runIds];
@@ -1346,9 +1353,10 @@ export class AsyncBusinessStore {
     return this.getBusinessRun(id);
   }
 
-  async completeUnitRun(id: string, status: string, outputs: string[] = [], error?: string, expectedSessionId?: string, artifacts: readonly AsyncUnitRunArtifact[] = []): Promise<UnitRun | undefined> {
+  async completeUnitRun(id: string, status: string, outputs: string[] = [], error?: string | OperatorHarnessMismatch, expectedSessionId?: string, artifacts: readonly AsyncUnitRunArtifact[] = []): Promise<UnitRun | undefined> {
     const at = this.timestamp();
     if (!["completed", "failed", "blocked", "waiting_resources", "cancelled"].includes(status)) return undefined;
+    const errorCode = typeof error === "object" ? error.reason : error;
     return this.atomic(async (transaction) => {
       const binding = await transaction.query<{ run_id: string }>("SELECT run_id FROM unit_runs WHERE id=?").get(id);
       if (!binding) return undefined;
@@ -1356,7 +1364,7 @@ export class AsyncBusinessStore {
       if (!run || run.status === "cancelled" || run.status === "completed") return undefined;
       const claim = expectedSessionId === undefined ? "status='queued' AND session_id IS NULL" : "status='running' AND session_id=?";
       const updated = await transaction.query(`UPDATE unit_runs SET status=?,outputs=?,error=?,updated_at=? WHERE id=? AND ${claim}`)
-        .run(status, json(outputs), error ?? null, at, id, ...(expectedSessionId === undefined ? [] : [expectedSessionId]));
+        .run(status, json(outputs), errorCode ?? null, at, id, ...(expectedSessionId === undefined ? [] : [expectedSessionId]));
       if (!updated.changes) return undefined;
       const row = await transaction.query("SELECT * FROM unit_runs WHERE id=?").get(id) as any;
       const committedOutputs = new Set(outputs);
@@ -1382,7 +1390,11 @@ export class AsyncBusinessStore {
         ? "failed" : unitRows.some(({ status }) => status === "cancelled") ? "cancelled" : "completed";
       await transaction.query("UPDATE business_runs SET status=?,updated_at=? WHERE id=?").run(runStatus, at, row.run_id);
       const value = this.unitRunFromRow({ ...row, outputs: json([...committedOutputs]) });
-      const event = { runId: row.run_id, businessSystemId: run.businessSystemId, unitRunId: value.id, unitId: value.unitId, status: value.status, outputs: value.outputs, error: value.error };
+      const event = {
+        runId: row.run_id, businessSystemId: run.businessSystemId, unitRunId: value.id, unitId: value.unitId,
+        status: value.status, outputs: value.outputs, error: value.error,
+        ...(typeof error === "object" ? { requiredRuntime: error.requiredRuntime, configuredRuntimes: error.configuredRuntimes } : {}),
+      };
       if (run.status !== runStatus && runStatus !== "running") {
         await this.appendEventWith(transaction, `run.${runStatus}`, { ...event, status: runStatus });
       } else await this.appendEventWith(transaction, `run.unit.${status}`, event);

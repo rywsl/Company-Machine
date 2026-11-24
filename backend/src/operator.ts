@@ -208,8 +208,11 @@ export class OperatorCoordinator {
     const binding = resolveOperatorBinding(unit, this.options.store.listHarnessProfiles());
     if ("reason" in binding) {
       this.options.store.completeUnitRun(unitRun.id, "blocked", [], binding.reason);
-      this.options.events.publish("operator.run.blocked", { runId, unitRunId, reason: binding.reason });
-      this.signal(unit, unitRun, "blocked", "blocking", "Operator Harness 无法绑定", { detail: binding.reason, requiresAction: true });
+      this.options.events.publish("operator.run.blocked", { runId, unitRunId, ...binding });
+      const summary = binding.reason === "operator-harness-mismatch"
+        ? `此 Operator 需要 ${binding.requiredRuntime}，已配置 ${binding.configuredRuntimes.join("、")}`
+        : "Operator Harness 无法绑定";
+      this.signal(unit, unitRun, "blocked", "blocking", summary, { detail: binding.reason, requiresAction: true });
       return;
     }
     const { definition, profile, model, explicitModel } = binding;
