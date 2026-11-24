@@ -25,6 +25,62 @@ test("web graph validates scope, workarea and edge kinds", async () => {
   } finally { app.stop(); }
 });
 
+test("local web graph releases publish, reject stale drafts, and roll back without changing prior runs", async () => {
+  const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false });
+  try {
+    const system = app.store.createBusinessSystem({ name: "Graph release factory" });
+    const project = app.store.createIntake({ business_system_id: system.id, name: "Release project" });
+    const machine = { id: `${project.id}:machine`, type: "machine", label: "Machine" };
+    const operator = { id: `${project.id}:operator`, type: "operator", label: "Operator" };
+    const base = `http://localhost/api/v1/business-systems/${system.id}/graph`;
+    const post = (route: string, body: object) => app.fetch(new Request(base + route, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    }));
+    const initial = { nodes: [machine, operator], edges: [{ source: machine.id, target: operator.id, kind: "material" }] };
+    const applied = await post("", { graph: initial, by: "fixture" });
+    expect(applied.status).toBe(200);
+    expect(await applied.json()).toMatchObject({ id: system.id, metadata: { graph_updated_by: "fixture" } });
+    const draftGraph = { nodes: [{ ...operator, label: "Published operator", position: { x: 12, y: 33 } }], edges: [] };
+    const draft = await post("/releases", { graph: draftGraph });
+    expect(draft.status).toBe(201);
+    const draftId = (await draft.json() as { id: string }).id;
+    const stale = await post("/releases", { graph: initial });
+    const staleId = (await stale.json() as { id: string }).id;
+    const before = app.store.createBusinessRun(system.id)!;
+    expect(app.store.listUnitRuns(before.id)).toHaveLength(2);
+    expect((await post(`/releases/${draftId}/publish`, {})).status).toBe(200);
+    expect((await post(`/releases/${staleId}/publish`, {})).status).toBe(409);
+    const during = app.store.createBusinessRun(system.id)!;
+    expect(during.metadata.graphReleaseId).toBe(draftId);
+    expect(app.store.listUnitRuns(during.id).map(({ unitId }) => unitId)).toEqual([operator.id]);
+    const projected = await app.fetch(new Request(`http://localhost/api/web/graph?scope=workarea&workarea=${system.id}`));
+    expect(await projected.json()).toMatchObject({ nodes: [{ id: operator.id, label: "Published operator", position: { x: 12, y: 33 } }] });
+    const rolledBack = await post(`/releases/${before.metadata.graphReleaseId}/rollback`, {});
+    expect(rolledBack.status).toBe(200);
+    const restored = await rolledBack.json() as { id: string; baseReleaseId: string };
+    expect(restored.id).not.toBe(before.metadata.graphReleaseId);
+    expect(restored.baseReleaseId).toBe(draftId);
+    const after = app.store.createBusinessRun(system.id)!;
+    expect(after.metadata.graphReleaseId).toBe(restored.id);
+    expect(app.store.listUnitRuns(after.id)).toHaveLength(2);
+    expect(app.store.listUnitRuns(during.id)).toHaveLength(1);
+    const listed = await app.fetch(new Request(base + "/releases"));
+    expect(await listed.json()).toMatchObject({ activeReleaseId: restored.id });
+    const exported = await app.fetch(new Request(`http://localhost/api/v1/business-systems/${system.id}/export`));
+    const older = await exported.json() as { system: { metadata: Record<string, unknown> }; runs: Array<{ metadata: Record<string, unknown> }> };
+    expect(JSON.stringify(older)).not.toContain(restored.id);
+    older.system.metadata.graphReleaseId = restored.id;
+    older.runs[0].metadata.graphReleaseId = restored.id;
+    const imported = await app.fetch(new Request("http://localhost/api/v1/business-systems/import", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(older),
+    }));
+    expect(imported.status).toBe(201);
+    const copy = await imported.json() as { system: { id: string } };
+    expect(JSON.stringify(app.store.getBusinessSystem(copy.system.id)?.metadata)).not.toContain(restored.id);
+    expect(app.store.listGraphReleases(copy.system.id)).toEqual({ items: [], activeReleaseId: null });
+  } finally { app.stop(); }
+});
+
 test("web logs honor an incremental cursor and talk replies expose the event cursor", async () => {
   const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false });
   try {

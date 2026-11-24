@@ -22,11 +22,17 @@ test("async business portability remaps business references across a provider bo
     const project = await source.createIntake({ name: "Source project", businessSystemId: system.id, repoUrl: "https://github.com/example/project.git" });
     const unit = await source.createBusinessUnit({ id: "unit-source", businessSystemId: system.id, projectId: project.id, kind: "operator", name: "Builder", harnessRuntime: "claude-code", model: "test-model", status: "ready", metadata: {} });
     const artifact = await source.createArtifact({ projectId: project.id, sourceId: project.sources[0]?.id, recordType: "material", kind: "source", ref: "material://source", summary: "Source material", status: "sealed", inputs: [project.id], outputs: [unit.id], lineage: ["artifact://source"], files: [], metadata: { project_id: project.id, unit_id: unit.id } });
-    await source.updateBusinessSystemMetadata(system.id, { graph: { nodes: [{ id: unit.id }], edges: [{ source: unit.id, target: unit.id }] } });
+    const published = await source.changeGraphRelease(system.id, { kind: "apply", graph: { nodes: [{ id: unit.id }], edges: [] } });
+    const releaseId = published.release!.id;
+    expect((await source.createBusinessRun({ businessSystemId: system.id })).metadata.graphReleaseId).toBe(releaseId);
 
     const document = await exportAsyncBusinessSystem(source, system.id, async () => undefined);
     expect(document).toBeDefined();
-    const imported = await importAsyncBusinessSystem(target, document!);
+    expect(JSON.stringify(document)).not.toContain(releaseId);
+    const older = JSON.parse(JSON.stringify(document));
+    older.system.metadata.graphReleaseId = releaseId;
+    older.runs[0].metadata.graphReleaseId = releaseId;
+    const imported = await importAsyncBusinessSystem(target, older);
     expect(imported.id).not.toBe(system.id);
     const importedProjects = await target.listProjects(imported.id);
     const importedUnits = await target.listBusinessUnits(imported.id);
@@ -38,6 +44,8 @@ test("async business portability remaps business references across a provider bo
     expect(importedArtifacts[0]?.id).not.toBe(artifact.id);
     expect(importedArtifacts[0]?.metadata).toMatchObject({ project_id: importedProjects[0].id, unit_id: importedUnits[0]?.id });
     const importedSystem = await target.getBusinessSystem(imported.id);
+    expect(JSON.stringify(importedSystem?.metadata)).not.toContain(releaseId);
+    expect(await target.listGraphReleases(imported.id)).toEqual({ items: [], activeReleaseId: null });
     const importedGraph = importedSystem?.metadata.graph as { nodes?: Array<{ id?: string }> } | undefined;
     expect(importedGraph?.nodes?.[0]?.id).toBe(importedUnits[0]?.id);
   } finally {
