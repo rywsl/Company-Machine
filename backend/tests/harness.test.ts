@@ -592,7 +592,14 @@ describe("official Harness boundary", () => {
       stdin: { write(data) { writes.push(new TextDecoder().decode(data)); }, end() {} },
       kill() {},
     }));
-    const session = await transport.start({ task: "构建项目", contract: "你是厂长", model: "kimi", cwd: "/workspace" });
+    const checkpoints: string[] = [];
+    const session = await transport.start({ task: "构建项目", contract: "你是厂长", model: "kimi", cwd: "/workspace",
+      onOfficialSession: async (id) => {
+        expect(writes.map((frame) => JSON.parse(frame).method)).toEqual(["initialize", "session/new"]);
+        checkpoints.push(id);
+      },
+    });
+    expect(checkpoints).toEqual(["s-1"]);
     expect(session.id).toBe("s-1");
     const events = [];
     for await (const event of session.events()) events.push(event);

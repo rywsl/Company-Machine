@@ -31,7 +31,9 @@
 | DeepSeek 本地容器会话恢复 | 夹具通过 | 同一 Linux 容器引擎持久化每个 UnitRun 的会话目录。接管时校验数据库认领，旧容器按不可变 ID 清理。官方 `dsh-acp` 0.4.41 在预热镜像和回环模型下，从仍运行的旧容器接管精确游标并完成第二轮，验证旧句柄延迟清理及其他 UnitRun 的隔离。证据 `operator-replica-recovery/deepseek-official-container-loopback-resume.json`。 [镜像部署](../deploy/README.md) |
 | DeepSeek 真实上游跨进程续接 | 通过 | 官方 `dsh-acp` 0.4.41 使用前次 PostgreSQL 生产验收的同一凭据来源和生产启动器。两个本机进程先后完成短轮次，第二次恢复相同会话 ID，并返回只在首轮给出的见证文本。证据 `operator-replica-recovery/deepseek-native-real-provider-resume.json`。 |
 | Foreman 作用域历史 | 实测、回归通过 | 异步 Foreman 按时间和 ID 分页，直到获得当前项目、厂区或全局范围内最近 12 条消息。130 条无关消息的回归覆盖相同时间戳、旧元数据及当前来信去重。PostgreSQL 与 MySQL 用同一索引定义验证对 240 条旧格式消息的分页读取。 [协调器回归](../backend/tests/async-coordinators.test.ts) |
-| Foreman 邮箱开单重放 | 回归通过 | 同一持久轮次在两个独立邮箱用同一请求 ID 开单，第二次返回原 Run。不同请求 ID 或不同轮次各自保留独立的开单身份。 [HTTP 回归](../backend/tests/async-server.test.ts) |
+| Foreman 邮箱事务与开单重放 | 回归通过 | 异步邮箱将有效认领、请求摘要、业务写入和成功回执放在同一事务。接管后相同请求返回已保存回执，异参重放被拒绝，失败写入回滚，过期认领失去写入权。旧版本已入库的邮箱开单键可继续返回原 Run。 [HTTP 回归](../backend/tests/async-server.test.ts) |
+| Foreman 项目会话恢复 | 官方 ACP 夹具通过 | 官方 `dsh-acp` 0.4.41 使用回环供应商，从实际异步入口和 SQLite 创建项目会话。关闭并重开应用后，原项目续接同一个会话 ID，另一个项目取得独立会话。执行认领固定 profile 和凭据引用，成功答复与下轮游标一起提交。证据 `operator-replica-recovery/foreman-scoped-official-acp.json`。 [协调器回归](../backend/tests/async-coordinators.test.ts) |
+| Foreman 发起的 Run 结果回传 | 跨库夹具、回归通过 | 控制面在开单时记录可信来源，终态事件与回传任务一并落库。恢复时按原项目或厂区交付一次结果，保留原事件序号。PostgreSQL 16.16 和 MySQL 8.4.13 全新库各使用双连接执行 12 项断言，覆盖并发重放及回传。证据 `operator-replica-recovery/foreman-result-postgres.json`、`operator-replica-recovery/foreman-result-mysql.json`。 [状态库回归](../backend/tests/async-db.test.ts) |
 | 普通业务图物料回放 | 回归通过 | 同步和异步发布基于最近成功 Run 的已封存物料，按候选拓扑核对输入依赖和物料身份。草稿随版本保留各工位结果，未覆盖的工位标记 `not_performed`，未声明的物料变化在发布时拒绝。 [发布回归](../backend/tests/business-graph-shadow.test.ts) |
 | 业务图离线 Harness 影子验收 | 夹具通过 | 同步和异步发布以声明的合成输入运行固定镜像，校验输出摘要。当前绑定、修订或样本变更后须重验。Kiri 容器以断网、只读根和非 root 身份运行。PostgreSQL 16.16、MySQL 8.4.13 TLS 空库各通过发布、拒绝直写和历史版本回滚的 9 项 HTTP 验证，生产 Run 和产物计数均为零。证据 `graph-postgres-offline-shadow.json`、`graph-mysql-offline-shadow.json`。 [发布回归](../backend/tests/business-graph-harness-shadow.test.ts) |
 | 业务包和平台迁移 | 回归通过 | 真实 CLI 往返保留缺省 DAG、业务 CAS 和精确 Registry；买方通过本地资源重绑定和 Registry Gate 后准入。恢复入站及交付配置时保持禁用，买方验收完成后启用。失败恢复保留其他状态库已经采用的共享 CAS 对象。 [业务包回归](../backend/tests/business-package.test.ts) · [备份回归](../backend/tests/platform-backup.test.ts) |
@@ -141,11 +143,11 @@
 ## 尚缺的验收证据
 
 - **生产故障与业务时长。** 同机双副本自然到期及 DeepSeek 本地容器换进程已通过夹具验收。官方发布适配器在首轮写出会话内容前可能没有可恢复文件。跨物理主机共享状态、真实上游的长任务故障恢复、恢复容量及 SLO 仍待验收。 [部署说明](../deploy/README.md) · [容器验收契约](../spec/system/testing.md)
-- **Foreman 恢复边界。** 厂区及项目轮次从持久消息重建上下文，原生会话游标当前仅在全局轮次保存。邮箱 `business.run` 以同一请求 ID 重放时返回原 Run，其他邮箱写操作仍缺通用持久回执和重放去重。Registry 按精确 inbox 接管，资源修复结果由重派后的业务检查判定。 [Foreman 协调器](../backend/src/async-coordinators.ts) · [邮箱](../backend/src/foreman-mailbox.ts)
+- **Foreman 恢复边界。** 异步入口保存全局、厂区及项目各自的原生会话游标。临时配置的 Kimi 和容器轮次使用同范围持久历史恢复。异步邮箱写操作持久化事务回执，同步入口继续支持 `business.run` 重放。Registry 按精确 inbox 接管，资源修复结果由重派后的业务检查判定。 [Foreman 协调器](../backend/src/async-coordinators.ts) · [邮箱](../backend/src/foreman-mailbox.ts)
 - **供应商与角色覆盖。** DeepSeek 官方服务通过 Foreman 和 Operator 两条实测，Qwen、Pi 和 ZCode 通过 DashScope Operator 实测。Kimi 的真实二进制使用本地供应商夹具，真实 Kimi 上游待验收。Pi 自定义 Base URL 容器已验证同一 Linux 主机的只读挂载和 HTTPS egress。ZCode 容器路径取决于部署方提供的 Registry 运行时。机器环境中曾映射的另一枚 DeepSeek AK 已实测获得上游 401。 [Harness 声明](../backend/src/harness.ts) · [凭据解析](../backend/src/foreman-credentials.ts)
 - **治理范围。** 普通业务图发布具备物料路由回放和基于合成输入的离线 Harness 验收。连接外部供应商的影子执行还缺隔离推理通道及受控输入。Registry ChangeSet 负责 Registry 文件的 GoldenSet、影子执行和签核。 [普通图发布回归](../backend/tests/business-graph-harness-shadow.test.ts) · [Registry ChangeSet 回归](../backend/tests/changesets.test.ts)
 - **Registry 独立复核。** `factory governance review-once` 为固定候选提交签发独立 Harness 复核任务，按阶段租约记录提交及重试。SQLite 回归验证独立性、当前提交约束、过期回收和同一运行时重试。固定 Kimi 镜像验证了邮箱及快照挂载权限，真实供应商复核和定时调度仍待验收。 [复核入口](../backend/src/changeset-cli.ts) · [运行契约](../spec/system/supervisor.md)
-- **M17 历史门。** 活动 Bun 路径尚缺冻结规范定义的持久目标周期、可信执行来源和目标计划、派工、评价接口。已退役的 Python 见证器也缺活动替代。原 C10 与四格真实产品见证仍待验收，现有标准命令不覆盖这些门槛。 [验收入口](../tools/harness.ts) · [M17 任务](tasks/M17-08.md) · [历史见证](journal/2026-11-24-m17-replay.md)
+- **M17 历史门。** 活动 Bun 路径已接入异步 Foreman 邮箱开单的可信来源及终态回传。冻结规范定义的资产正式准入、持久目标周期、完整执行来源继承、计划、派工、评价和见证执行器仍待实现。原 C10 与四格真实产品见证待验收。 [验收入口](../tools/harness.ts) · [M17 任务](tasks/M17-08.md) · [历史见证](journal/2026-11-24-m17-replay.md)
 
 ## 原始证据索引
 

@@ -45,6 +45,7 @@ type PinOptions = {
   line?: string;
   ingressRef?: string;
   ingressPort?: string;
+  database?: AsyncStateDatabase;
 };
 export type KernelArtifact = AsyncUnitRunArtifact;
 type Options = {
@@ -171,8 +172,8 @@ export class AsyncBusinessKernel {
     });
   }
 
-  private async selectLine(registry: string, line: string, provided: PortInputs, { runInputs, ingressRef, ingressPort }: PinOptions) {
-    const db = this.options.store.db;
+  private async selectLine(registry: string, line: string, provided: PortInputs, { runInputs, ingressRef, ingressPort, database }: PinOptions) {
+    const db = database ?? this.options.store.db;
     const pick = (snapshot: Snapshot) => {
       const plan = compileDynamicRunPlan(snapshot, line);
       const inputs = { ...provided };

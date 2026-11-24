@@ -457,6 +457,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     if (uploaded) return { path: await uploads().ensureLocal(digest), size: uploaded.size };
     }, [storageRoot, databasePath(store.dbPath), databasePath(store.legacyPath)], { sourceCacheRoot: join(storageRoot, "source-cache"), cloneRepositories: false, strict, ...sourceOptions });
   };
+  const foremanMailboxRequests = new WeakSet<Request>();
   const foreman = new ForemanCoordinator({
     store, events, ...options.foreman, ensureRuntime,
     runtimeContext: (businessSystemId) => ({
@@ -466,7 +467,10 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     }),
     readSecret: (ref) => storage.secret.get(ref),
     factoryEnv: { FACTORY_ROOT: storageRoot, FACTORY_DB_PATH: databasePath(store.legacyPath), BUSINESS_DB_PATH: databasePath(store.dbPath) },
-    fetchBusiness: (request) => fetch(request),
+    fetchBusiness: (request) => {
+      foremanMailboxRequests.add(request);
+      return fetch(request);
+    },
     prepareSources: options.foreman?.prepareSources ?? prepareSources,
     foremanWorkspaceRoot: join(storageRoot, "foreman", "workspaces"),
     registerRepository,
@@ -1360,6 +1364,9 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (!system) return response({ error: "business system was not found" }, 404);
       const externalId = typeof body.external_id === "string" && body.external_id.trim() ? body.external_id.trim() : undefined;
       const idempotencyKey = typeof body.idempotency_key === "string" && body.idempotency_key.trim() ? body.idempotency_key.trim() : undefined;
+      if (idempotencyKey?.toLowerCase().startsWith("foreman:") && !foremanMailboxRequests.has(request)) {
+        return response({ code: "BUSINESS_IDEMPOTENCY_RESERVED", message: "该幂等键前缀由厂长邮箱保留" }, 400);
+      }
       const existing = externalId || idempotencyKey ? store.findBusinessRun({ businessSystemId: runsMatch[1], externalId, idempotencyKey }) : undefined;
       let kernel;
       try {
@@ -1717,6 +1724,12 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以标记项目资源已准备" }, 403);
       const requestRecord = store.getSecretRequest(resourceReadyMatch[1]);
       if (!requestRecord) return response({ error: "resource request was not found" }, 404);
+      if (request.headers.has("content-type")) {
+        const body = await readJson(request);
+        if (body.project_id !== undefined && body.project_id !== requestRecord.projectId) {
+          return response({ error: "resource request was not found" }, 404);
+        }
+      }
       if (principal?.scoped && !canAccessProject(principal, store, requestRecord.projectId)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该项目权限" }, 403);
       if (requestRecord.metadata.kind !== "source-tool") return response({ error: "only source-tool resources can be marked ready" }, 400);
       if (requestRecord.status !== "requested") return response({ error: `resource request is ${requestRecord.status}` }, 409);

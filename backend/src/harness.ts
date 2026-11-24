@@ -54,6 +54,7 @@ export interface HarnessSessionRequest {
   env?: Record<string, string>;
   resumeId?: string;
   requireSessionResume?: boolean;
+  onOfficialSession?: (sessionId: string) => Promise<void>;
   containerImage?: string;
   deepSeekOperatorCheckpoint?: DeepSeekOperatorCheckpoint;
   pullPolicy?: "never";

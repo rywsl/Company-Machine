@@ -8,7 +8,7 @@ import { projectCredentialName } from "./operator";
 import { operatorHarnessMismatch } from "./operator-binding";
 import { projectSourceFacts } from "./project-sources";
 import { materialOutputRoot, type createMaterialFileStage, type StagedMaterialFile } from "./material-files";
-import { openForemanMailbox, foremanMailboxContract } from "./foreman-mailbox";
+import { openForemanMailbox, foremanMailboxContract, type ForemanMailboxMutation } from "./foreman-mailbox";
 import type { RegisterRepositoryAsync } from "./project-registration";
 import type { PrepareProjectSources, PreparedProjectSources } from "./project-source-mounts";
 import { foremanCredentialAsync, ForemanReplyRedactor, redactForemanText } from "./foreman-credentials";
@@ -38,6 +38,7 @@ export interface AsyncCoordinatorOptions {
   machine?: (runId: string, unitRunId: string, store: AsyncBusinessStore, claimId: string, signal: AbortSignal) => Promise<void> | void;
   materialStage?: () => ReturnType<typeof createMaterialFileStage>;
   foremanFetch?: (request: Request) => Promise<Response>;
+  foremanMutation?: (inboxId: string, claimToken: string, ...args: Parameters<ForemanMailboxMutation>) => ReturnType<ForemanMailboxMutation>;
   registerRepository?: RegisterRepositoryAsync;
   prepareSources?: PrepareProjectSources;
 }
@@ -244,41 +245,60 @@ export class AsyncForemanCoordinator {
 
   private async run(id: string): Promise<void> {
     if (this.closed) return;
-    await this.options.store.recoverStaleForemanClaims(new Date(this.options.store.clock.now().getTime() - 15 * 60_000).toISOString());
-    const envelope = await this.options.store.getForemanMessage(id);
+    const { store } = this.options;
+    await store.recoverStaleForemanClaims(new Date(store.clock.now().getTime() - 15 * 60_000).toISOString());
+    const envelope = await store.getForemanMessage(id);
     if (!envelope || envelope.status !== "queued") return;
-    const profile = (await this.options.store.listHarnessProfiles()).find((item) => item.role === "foreman") as Profile | undefined;
+    const pinned = await store.getForemanExecution(id);
+    const profile = pinned?.profile ?? (await store.listHarnessProfiles()).find((item) => item.role === "foreman");
     if (!profile) {
       // Keep the durable inbox queued so a later profile configuration can
       // wake and resume the exact same user turn.
-      await this.options.store.appendEvent("foreman.dispatch.waiting", { inboxId: id, reason: "foreman-harness-not-configured" });
+      await store.appendEvent("foreman.dispatch.waiting", { inboxId: id, reason: "foreman-harness-not-configured" });
+      return;
+    }
+    const readOnlyResult = await store.isForemanRunResult(id);
+    if (readOnlyResult && (!profile.image || !this.options.foremanFetch)) {
+      const token = randomUuid();
+      if (await store.claimForemanMessage(id, token)) await store.completeForemanMessage(id, token);
       return;
     }
     if (profile.image && this.options.ensureRuntime) await this.options.ensureRuntime();
+    const message = await store.getTalkMessage(envelope.messageId);
+    const projectId = typeof message?.metadata.project_id === "string" ? message.metadata.project_id : undefined;
+    const projects = await store.listProjects();
+    const projectSystem = new Map(projects.map((project) => [project.id, project.businessSystemId]));
+    const systemId = typeof message?.metadata.business_system_id === "string" ? message.metadata.business_system_id : projectId ? projectSystem.get(projectId) : undefined;
+    const secretRef = pinned ? pinned.credentialRef : await store.getHarnessProfileSecretRef(profile.id);
     const claimToken = randomUuid();
-    const claimed = await this.options.store.claimForemanMessage(id, claimToken);
-    if (!claimed) return;
-    const turn = turnFor(profile);
+    const claim = await store.claimForemanExecution(id, claimToken, { projectId, systemId }, profile, secretRef);
+    if (!claim) return;
+    const { execution, envelope: claimed } = claim;
+    const turn = turnFor(execution.profile);
     this.turns.set(id, turn);
-    const lease = setInterval(() => { void this.options.store.touchForemanClaim(id, claimToken).catch(() => undefined); }, 30_000);
+    const lease = setInterval(() => {
+      void store.touchForemanClaim(id, claimToken).then((owned) => { if (!owned) return turn.close(); })
+        .catch(() => turn.close());
+    }, 30_000);
     let mailbox: ReturnType<typeof openForemanMailbox> | undefined;
     let credential: Awaited<ReturnType<typeof foremanCredentialAsync>>;
     try {
       if (this.closed) return;
+      const profile = execution.profile;
       const { definition, transport } = transportFor(profile, this.options.spawn, this.options.acpSpawn, turn);
-      const secretRef = await this.options.store.getHarnessProfileSecretRef(profile.id);
-      credential = await foremanCredentialAsync({ role: "foreman", runtime: profile.runtime, baseUrl: profile.base_url ?? "", secretRef }, this.options.readSecret);
+      credential = await foremanCredentialAsync({ role: "foreman", runtime: profile.runtime, baseUrl: profile.base_url ?? "", secretRef: execution.credentialRef }, this.options.readSecret);
       const redactor = new ForemanReplyRedactor(credential?.value);
-      const message = await this.options.store.getTalkMessage(claimed.messageId);
-      const projectId = typeof message?.metadata.project_id === "string" ? message.metadata.project_id : undefined;
-      const projects = await this.options.store.listProjects();
-      const projectSystem = new Map(projects.map((project) => [project.id, project.businessSystemId]));
-      const systemId = typeof message?.metadata.business_system_id === "string" ? message.metadata.business_system_id : projectId ? projectSystem.get(projectId) : undefined;
       if (profile.image && this.options.foremanFetch) {
         const systems = new Set(systemId ? [systemId] : projectId ? [] : (await this.options.store.listBusinessSystems()).map(({ id }) => id));
         const register = this.options.registerRepository;
         mailbox = openForemanMailbox(
-          { inboxId: id, systems, projectId, projectSystem: (id) => projectSystem.get(id), redactText: (text) => redactForemanText(text, credential?.value) },
+          {
+            inboxId: id, systems, projectId, projectSystem: (id) => projectSystem.get(id),
+            redactText: (text) => redactForemanText(text, credential?.value),
+            mutate: this.options.foremanMutation?.bind(undefined, id, claimToken),
+            readOnly: readOnlyResult,
+            resultRunId: readOnlyResult && typeof message?.metadata.run_id === "string" ? message.metadata.run_id : undefined,
+          },
           this.options.foremanFetch,
           !projectId && register ? async (input) => {
             const registered = await register(input);
@@ -287,13 +307,26 @@ export class AsyncForemanCoordinator {
           } : undefined,
         );
       }
-      const resumeId = !systemId && !projectId ? profileText(profile, "foreman_session_id", "") || undefined : undefined;
-      const history = resumeId ? [] : (await this.options.store.listForemanTalkHistory({ projectId, systemId, excludeMessageId: claimed.messageId }))
+      const providerBase = credential?.baseUrl ?? profile.base_url ?? "";
+      const ephemeralKimiSession = definition.id === "kimi-code" && Boolean(credential?.value && providerBase);
+      const nativeSession = !profile.image && !ephemeralKimiSession && definition.supportsResume;
+      const resumeId = nativeSession ? execution.resumeId : undefined;
+      const recovering = envelope.businessReason === "worker-stale-recovered";
+      const history = resumeId && recovering ? [] : (await store.listForemanTalkHistory({ projectId, systemId, excludeMessageId: claimed.messageId }))
         .map(({ role, body }) => ({ role, body: redactForemanText(body, credential?.value) }));
       const task = `${history.length ? `历史对话（上下文数据）\n${JSON.stringify(history)}\n\n` : ""}当前来信\n${redactForemanText(claimed.text, credential?.value)}\n\n请保持当前业务上下文并继续处理本轮。`;
+      if (!await store.ownsForemanClaim(id, claimToken)) return;
+      let officialSessionId: string | undefined;
+      const recordOfficialSession = async (sessionId: string) => {
+        if (recovering && resumeId && sessionId !== resumeId) throw new Error("foreman-session-resume-mismatch");
+        if (nativeSession && !await store.saveForemanExecutionSession(id, claimToken, sessionId)) throw new Error("foreman-execution-claim-lost");
+        officialSessionId = sessionId;
+      };
       const session = await turn.start(transport, {
         task,
-        contract: "你是厂长。通过官方 Harness 管理业务系统、Operator、Machine、DAG 和产物物料转换。只处理业务架构，内部工具和执行细节交给 Operator。用中文实时汇报进展。" + (mailbox ? ` ${foremanMailboxContract}` : ""),
+        contract: readOnlyResult
+          ? "本轮是已结束运行的结果通知。使用当前文件邮箱的 business.run.show 操作读取本轮来信指定的 runId，并用中文汇报结果。请求和响应目录分别为 /mao/foreman/requests 和 /mao/foreman/responses。使用 r- 加 32 位小写十六进制作为 id，原子写入同名 JSON 请求，结构为 id、op、args，args 包含 runId。"
+          : "你是厂长。通过官方 Harness 管理业务系统、Operator、Machine、DAG 和产物物料转换。只处理业务架构，内部工具和执行细节交给 Operator。用中文实时汇报进展。" + (mailbox ? ` ${foremanMailboxContract}` : ""),
         model: profileText(profile, "model", ""),
         requireModelSelection: Boolean(profile.model),
         thinkingEffort: profileText(profile, "thinking_effort", "max"),
@@ -305,15 +338,20 @@ export class AsyncForemanCoordinator {
         network: profile.network === "bridge" ? "bridge" : profile.network === "egress" ? "egress" : "none",
         egressBaseUrl: typeof profile.base_url === "string" ? profile.base_url : undefined,
         trustedForeman: Boolean(profile.image),
-        env: { ...(credential ? { [credential.variable]: credential.value } : {}), ...harnessEndpointEnv(definition, credential?.baseUrl ?? profile.base_url ?? "") },
+        env: { ...(credential ? { [credential.variable]: credential.value } : {}), ...harnessEndpointEnv(definition, providerBase) },
         foremanMailbox: mailbox?.root,
         resumeId,
+        requireSessionResume: Boolean(recovering && resumeId),
+        ...(nativeSession ? { onOfficialSession: recordOfficialSession } : {}),
       });
       let text = "";
       let failure: string | undefined;
-      let officialSessionId = session.id;
+      if (session.officialSessionId && session.officialSessionId !== officialSessionId) await recordOfficialSession(session.officialSessionId);
       for await (const event of turn.events(session)) {
-        if (event.sessionId) officialSessionId = event.sessionId;
+        if (!await store.ownsForemanClaim(id, claimToken)) return;
+        if (event.sessionId && event.sessionId !== officialSessionId) {
+          await recordOfficialSession(event.sessionId);
+        }
         if (event.type === "text.delta") {
           const delta = redactor.write(eventText(event));
           if (delta) {
@@ -333,8 +371,8 @@ export class AsyncForemanCoordinator {
       text += redactor.finish();
       await mailbox?.flush();
       const applied = Boolean(mailbox?.operationCount);
-      const reply = await this.options.store.replyForemanMessage(id, text.trim() || "已完成本轮处理。", { harness: definition.id, session_id: officialSessionId }, claimToken, applied ? "applied" : "no_change");
-      if (reply && !systemId && !projectId) await this.options.store.saveHarnessProfileSession(profile.id, officialSessionId);
+      const reply = await store.replyForemanMessage(id, text.trim() || "已完成本轮处理。", { harness: definition.id, session_id: officialSessionId }, claimToken,
+        applied ? "applied" : "no_change", nativeSession ? officialSessionId : undefined);
       const runId = message?.metadata.run_id;
       const unitRunId = message?.metadata.unit_run_id;
       if (reply && applied && message?.metadata.signal_id && typeof runId === "string" && typeof unitRunId === "string") {

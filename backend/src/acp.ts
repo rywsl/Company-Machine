@@ -394,6 +394,7 @@ class AcpSession implements HarnessSession {
     if (unsupported.length && request.requireExecutionParameters) {
       throw new Error(`官方 Harness 未提供执行参数能力: ${unsupported.join(", ")}`);
     }
+    await request.onOfficialSession?.(this.id);
     await this.write({ jsonrpc: "2.0", id: PROMPT_ID, method: "session/prompt", params: {
       sessionId: this.id,
       prompt: [{ type: "text", text: request.contract + "\n\n" + request.task }],
