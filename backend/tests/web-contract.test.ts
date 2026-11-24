@@ -12,6 +12,12 @@ test("web graph validates scope, workarea and edge kinds", async () => {
     expect((await app.fetch(new Request("http://localhost/api/web/graph?scope=workarea"))).status).toBe(400);
     expect((await app.fetch(new Request("http://localhost/api/web/graph?scope=workarea&workarea=missing"))).status).toBe(404);
     const project = app.store.createIntake({ business_system_id: system.id, name: "Project", repo_url: "https://example.test/project.git" });
+    const secondProject = app.store.createIntake({ business_system_id: system.id, name: "Second project" });
+    const projected = await app.fetch(new Request(`http://localhost/api/web/graph?scope=workarea&workarea=${system.id}`));
+    const { nodes } = await projected.json() as { nodes: Array<{ group: string; position: { x: number; y: number } }> };
+    expect(new Set(nodes.map(({ group }) => group))).toEqual(new Set([project.id, secondProject.id]));
+    expect(nodes).toHaveLength(4);
+    expect(new Set(nodes.map(({ position }) => JSON.stringify(position))).size).toBe(4);
     const dangling = await app.fetch(new Request(`http://localhost/api/v1/business-systems/${system.id}/graph`, {
       method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ graph: { nodes: [{ id: `${project.id}:operator` }, { id: "ghost" }], edges: [{ source: "ghost", target: `${project.id}:operator` }] } }),
@@ -65,7 +71,7 @@ test("local web graph releases publish, reject stale drafts, and roll back witho
     expect(app.store.listUnitRuns(after.id)).toHaveLength(2);
     expect(app.store.listUnitRuns(during.id)).toHaveLength(1);
     const listed = await app.fetch(new Request(base + "/releases"));
-    expect(await listed.json()).toMatchObject({ activeReleaseId: restored.id });
+    expect(await listed.json()).toMatchObject({ activeReleaseId: restored.id, canEdit: true });
     const exported = await app.fetch(new Request(`http://localhost/api/v1/business-systems/${system.id}/export`));
     const older = await exported.json() as { system: { metadata: Record<string, unknown> }; runs: Array<{ metadata: Record<string, unknown> }> };
     expect(JSON.stringify(older)).not.toContain(restored.id);

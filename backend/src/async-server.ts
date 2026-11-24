@@ -998,7 +998,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (!hasWholeSystemScope(systemId)) return response({ code: "FORBIDDEN_SCOPE", message: "只有业务系统范围凭据可以管理图版本" }, 403);
         if (method === "GET" && !graphReleaseMatch[2]) {
           const releases = await business.listGraphReleases(systemId);
-          return releases ? response(releases) : response({ error: "business system was not found" }, 404);
+          return releases ? response({ ...releases, canEdit: roleAllowed("operator", "foreman") }) : response({ error: "business system was not found" }, 404);
         }
         if (method !== "POST") return response({ error: "route not found" }, 404);
         const denied = roleDenied("operator", "foreman");

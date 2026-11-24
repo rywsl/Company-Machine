@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, rmSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { runCommand } from "../runtime/podman";
 import { main } from "../src/cli";
@@ -24,6 +25,49 @@ async function capture(run: () => Promise<number>): Promise<{ code: number; outp
     console.error = error;
   }
 }
+
+test("factory web keeps serving the Web App and its JavaScript after launch", { timeout: 15_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-factory-web-"));
+  const repo = resolve(import.meta.dir, "../..");
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
+    /^(PATH|SystemRoot|WINDIR|PATHEXT|TEMP|TMP|HOME|USERPROFILE|APPDATA|LOCALAPPDATA)$/i.test(name)));
+  const bun = Bun as unknown as {
+    spawn(argv: string[], options: object): { stdout: ReadableStream<Uint8Array>; exited: Promise<number>; kill(): void };
+  };
+  const child = bun.spawn([Bun.argv[0], "run", "backend/src/cli.ts", "web"], {
+    cwd: repo, env: { ...env, FACTORY_ROOT: root, MAO_STORAGE_MODE: "local", PORT: "0" },
+    stdin: "ignore", stdout: "pipe", stderr: "inherit",
+  });
+  const output = child.stdout.getReader();
+  const startup = setTimeout(() => { void output.cancel(); }, 8_000);
+  try {
+    let origin: string | undefined;
+    let startupLog = "";
+    const decode = new TextDecoder();
+    while (!origin) {
+      const { value, done } = await output.read();
+      if (done) break;
+      startupLog += decode.decode(value, { stream: true });
+      origin = /listening on (http:\/\/127\.0\.0\.1:\d+)\/\r?\n/.exec(startupLog)?.[1];
+    }
+    clearTimeout(startup);
+    if (!origin) throw new Error("factory web did not announce a loopback listener");
+    const home = await fetch(origin, { signal: AbortSignal.timeout(2_500) });
+    expect(home.status).toBe(200);
+    const entry = /<script[^>]+src="([^"]+\.js)"/.exec(await home.text())?.[1];
+    if (!entry) throw new Error("Web App did not include a JavaScript entry point");
+    const script = await fetch(new URL(entry, origin), { signal: AbortSignal.timeout(2_500) });
+    expect(script.status).toBe(200);
+    expect(script.headers.get("content-type")).toContain("javascript");
+    expect((await script.arrayBuffer()).byteLength).toBeGreaterThan(0);
+  } finally {
+    clearTimeout(startup);
+    child.kill();
+    await child.exited;
+    await output.cancel();
+    rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
 
 test("tails read-only factory events in sequence with inclusive time, literal prefix, limit and redaction", async () => {
   const root = resolve("tmp", "event-evidence-" + randomUUID());

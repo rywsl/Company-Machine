@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import type { ReactElement, ReactNode } from "react";
 import { ApiError, api } from "./api";
 import type { Graph, GraphNode } from "./types";
 
@@ -22,8 +23,34 @@ type OfflineShadow = {
   cases: { unitId: string; state: "passed" | "failed" | "not_performed"; reason?: string }[];
 };
 type Release = { id: string; status: string; baseReleaseId?: string; graph: DraftGraph; createdAt?: string; publishedAt?: string; shadow?: ShadowReport; offlineShadow?: OfflineShadow };
-type ReleaseList = { activeReleaseId?: string | null; items: Release[] };
+type ReleaseList = { activeReleaseId?: string | null; items: Release[]; canEdit?: boolean };
 type BusinessUnit = { id: string; kind: "operator" | "machine"; name: string };
+type Connection = { source: string; target: string };
+export type GraphCanvasEditor = {
+  graph: Graph;
+  onConnect: (connection: Connection) => void;
+  onReconnect: (id: string, connection: Connection) => void;
+  onReturn: () => void;
+  error: string;
+};
+
+function previewGraph(graph: Graph, draft: DraftGraph): Graph {
+  const currentNodes = new Map(graph.nodes.map((node) => [node.id, node]));
+  const nodeIds = new Set(draft.nodes.map(({ id }) => id));
+  return {
+    ...graph,
+    nodes: draft.nodes.map(({ id, type, label, position }, index) => {
+      const current = currentNodes.get(id);
+      return {
+        ...current, id, type, group: current?.group ?? graph.id,
+        label: label ?? current?.label ?? id,
+        position: position ?? current?.position ?? { x: 80 + index % 3 * 270, y: 80 + Math.floor(index / 3) * 150 },
+      };
+    }),
+    edges: draft.edges.flatMap(({ source, target, kind, condition }, index) =>
+      nodeIds.has(source) && nodeIds.has(target) ? [{ id: String(index), source, target, kind: kind ?? "material", condition }] : []),
+  };
+}
 
 function fromProjection(graph: Graph): DraftGraph {
   return {
@@ -35,6 +62,13 @@ function fromProjection(graph: Graph): DraftGraph {
 
 function edgeSignature(edge: DraftEdge): string {
   return [edge.source, edge.target, edge.kind ?? "material", edge.condition ?? ""].join("\n");
+}
+
+function nextEdgeId(edges: DraftEdge[]): string {
+  const occupied = new Set(edges.map(({ id }) => id));
+  let index = edges.length;
+  while (occupied.has(`edge-${index}`)) index++;
+  return `edge-${index}`;
 }
 
 function describeEdge(edge: DraftEdge): string {
@@ -74,14 +108,17 @@ function validate(graph: DraftGraph): string | undefined {
   return ready.length === graph.nodes.length ? undefined : "连接不能形成循环。";
 }
 
-export function WorkareaGraphReleases({ graph, positions, onPublished }: {
+export function WorkareaGraphReleases({ graph, positions, onPublished, children }: {
   graph: Graph;
   positions: Record<string, { x: number; y: number }>;
   onPublished: () => void;
+  children: (controls: ReactNode, editor?: GraphCanvasEditor) => ReactElement;
 }) {
   const base = `/api/v1/business-systems/${encodeURIComponent(graph.id)}`;
   const route = `${base}/graph/releases`;
   const [open, setOpen] = useState(false);
+  const [editingCanvas, setEditingCanvas] = useState(false);
+  const [canvasError, setCanvasError] = useState("");
   const [releases, setReleases] = useState<ReleaseList>();
   const [units, setUnits] = useState<BusinessUnit[]>([]);
   const [working, setWorking] = useState<DraftGraph>(() => fromProjection(graph));
@@ -100,6 +137,7 @@ export function WorkareaGraphReleases({ graph, positions, onPublished }: {
   const unusedUnits = units.filter((unit) => !working.nodes.some(({ id }) => id === unit.id));
   const difference = edgeDifference(activeGraph, working);
   const defect = validate(working);
+  const canEdit = releases?.canEdit === true;
 
   useEffect(() => {
     if (!open) return;
@@ -124,6 +162,23 @@ export function WorkareaGraphReleases({ graph, positions, onPublished }: {
     setChanged(true);
     setNotice("");
   };
+  const editConnection = (connection: Connection, index?: number) => {
+    if (!canEdit || busy) return;
+    const prior = index === undefined ? undefined : working.edges[index];
+    if (prior?.source === connection.source && prior?.target === connection.target) return;
+    if (index !== undefined && !prior) return;
+    const edges = prior
+      ? working.edges.map((edge, item) => item === index ? { ...edge, ...connection } : edge)
+      : [...working.edges, { id: nextEdgeId(working.edges), kind: "material", ...connection }];
+    const next = { ...working, edges };
+    const error = validate(next);
+    setCanvasError(error ?? "");
+    if (!error) update(next);
+  };
+  const returnToReleases = () => {
+    setEditingCanvas(false);
+    setCanvasError("");
+  };
   const editEdge = (index: number, patch: Partial<DraftEdge>) => update({
     ...working, edges: working.edges.map((edge, itemIndex) => itemIndex === index ? { ...edge, ...patch } : edge),
   });
@@ -140,7 +195,7 @@ export function WorkareaGraphReleases({ graph, positions, onPublished }: {
   };
 
   async function act(action: "save" | "publish" | "rollback", target?: Release, expectedInputChanges?: InputChange[]) {
-    if (busy || (action === "save" && defect) || (action !== "save" && !target)) return;
+    if (!canEdit || busy || (action === "save" && defect) || (action !== "save" && !target)) return;
     setBusy(true);
     setError("");
     setNotice("");
@@ -170,7 +225,7 @@ export function WorkareaGraphReleases({ graph, positions, onPublished }: {
   }
 
   async function runOffline(target: Release) {
-    if (busy || changed) return;
+    if (!canEdit || busy || changed) return;
     setBusy(true);
     setError("");
     setNotice("");
@@ -183,6 +238,7 @@ export function WorkareaGraphReleases({ graph, positions, onPublished }: {
   }
 
   const toggle = () => {
+    if (editingCanvas) { returnToReleases(); return; }
     if (open) { setOpen(false); return; }
     setReleases(undefined);
     setError("");
@@ -193,9 +249,9 @@ export function WorkareaGraphReleases({ graph, positions, onPublished }: {
     setChanged(false);
     setOpen(true);
   };
-  return <>
+  const controls = <>
     <button type="button" className="secondary-button" aria-expanded={open} onClick={toggle}>编排版本</button>
-    {open && <aside className="context-drawer" aria-label="编排版本">
+    {open && !editingCanvas && <aside className="context-drawer" aria-label="编排版本">
       <button type="button" className="icon-button" aria-label="关闭编排版本" disabled={busy} onClick={() => setOpen(false)}>×</button>
       <h2>编排版本</h2>
       {(error || notice) && <div className="context-note" role="status">{error || notice}</div>}
@@ -207,8 +263,9 @@ export function WorkareaGraphReleases({ graph, positions, onPublished }: {
             {release.id === releases.activeReleaseId ? "生效" : release.status === "draft" ? "草案" : "历史"} · {release.publishedAt ?? release.createdAt ?? release.id}
           </option>)}
         </select></label>
+        {canEdit && <button type="button" className="secondary-button" disabled={busy || working.nodes.length < 2} onClick={() => setEditingCanvas(true)}>在画布编辑连接</button>}
         <details className="detail-collapse" open><summary>运行单元和坐标</summary>
-          {working.nodes.map((node) => <fieldset key={node.id} className="config-advanced" disabled={busy}>
+          {working.nodes.map((node) => <fieldset key={node.id} className="config-advanced" disabled={!canEdit || busy}>
             <legend>{node.type === "machine" ? "Machine" : "Operator"} · {node.id}</legend>
             <label className="config-field"><span>名称</span><input value={node.label ?? node.id} onChange={(event) => editNode(node.id, { label: event.target.value })} /></label>
             <div className="config-grid">
@@ -218,23 +275,23 @@ export function WorkareaGraphReleases({ graph, positions, onPublished }: {
             <button type="button" className="text-button" onClick={() => update({ ...working, nodes: working.nodes.filter(({ id }) => id !== node.id), edges: working.edges.filter(({ source, target }) => source !== node.id && target !== node.id) })}>从草案移除</button>
           </fieldset>)}
           <div className="config-actions">
-            <label className="config-field"><span>可添加单元</span><select value={addUnit} onChange={(event) => setAddUnit(event.target.value)} disabled={busy}>
+            <label className="config-field"><span>可添加单元</span><select value={addUnit} onChange={(event) => setAddUnit(event.target.value)} disabled={!canEdit || busy}>
               <option value="">选择已有项目单元</option>
               {unusedUnits.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
             </select></label>
-            <button type="button" className="secondary-button" disabled={busy || !unusedUnits.some(({ id }) => id === addUnit)} onClick={() => {
+            <button type="button" className="secondary-button" disabled={!canEdit || busy || !unusedUnits.some(({ id }) => id === addUnit)} onClick={() => {
               const unit = unusedUnits.find(({ id }) => id === addUnit);
               if (!unit) return;
               update({ ...working, nodes: [...working.nodes, { id: unit.id, type: unit.kind, label: unit.name }] });
               setAddUnit("");
             }}>添加单元</button>
-            {Object.keys(positions).length > 0 && <button type="button" className="secondary-button" disabled={busy} onClick={() => update({
+            {Object.keys(positions).length > 0 && <button type="button" className="secondary-button" disabled={!canEdit || busy} onClick={() => update({
               ...working, nodes: working.nodes.map((node) => positions[node.id] ? { ...node, position: positions[node.id] } : node),
             })}>采用当前画布坐标</button>}
           </div>
         </details>
         <details className="detail-collapse" open><summary>依赖连接</summary>
-          {working.edges.map((edge, index) => <fieldset key={edge.id ?? index} className="config-advanced" disabled={busy}>
+          {working.edges.map((edge, index) => <fieldset key={edge.id ?? index} className="config-advanced" disabled={!canEdit || busy}>
             <legend>{describeEdge(edge)}</legend>
             <div className="config-grid">
               <label className="config-field"><span>起点</span><select value={edge.source} onChange={(event) => editEdge(index, { source: event.target.value })}>
@@ -249,8 +306,8 @@ export function WorkareaGraphReleases({ graph, positions, onPublished }: {
             <label className="config-field"><span>条件标注</span><input value={edge.condition ?? ""} onChange={(event) => editEdge(index, { condition: event.target.value || null })} /></label>
             <button type="button" className="text-button" onClick={() => update({ ...working, edges: working.edges.filter((_, itemIndex) => itemIndex !== index) })}>移除连接</button>
           </fieldset>)}
-          <button type="button" className="secondary-button" disabled={busy || working.nodes.length < 2} onClick={() => update({
-            ...working, edges: [...working.edges, { id: crypto.randomUUID(), source: "", target: "", kind: "material" }],
+          <button type="button" className="secondary-button" disabled={!canEdit || busy || working.nodes.length < 2} onClick={() => update({
+            ...working, edges: [...working.edges, { id: nextEdgeId(working.edges), source: "", target: "", kind: "material" }],
           })}>添加连接</button>
         </details>
         <details className="detail-collapse" open><summary>相对于生效版本的连接变化</summary>
@@ -271,21 +328,21 @@ export function WorkareaGraphReleases({ graph, positions, onPublished }: {
           {shadow.acceptedInputChanges && <p>已记录 {shadow.acceptedInputChanges.length} 项预期物料变化。相应工位输出仍待验证。</p>}
         </details>}
         <details className="detail-collapse"><summary>离线 Harness 样本</summary>
-          <label className="config-field"><span>工位样本 JSON</span><textarea value={offlineSamples} disabled={busy} onChange={(event) => setOfflineSamples(event.target.value)} rows={4} /></label>
+          <label className="config-field"><span>工位样本 JSON</span><textarea value={offlineSamples} disabled={!canEdit || busy} onChange={(event) => setOfflineSamples(event.target.value)} rows={4} /></label>
           {offline && <ul className="check-list">{offline.cases.map(({ unitId, state, reason }) =>
             <li key={unitId}>{working.nodes.find(({ id }) => id === unitId)?.label ?? unitId} · {state === "passed" ? "通过" : state === "failed" ? "失败" : "待执行"}{reason ? ` · ${reason}` : ""}</li>
           )}</ul>}
-          {selectedRelease && <button type="button" className="secondary-button" disabled={busy || changed} onClick={() => void runOffline(selectedRelease)}>运行离线样本</button>}
+          {canEdit && selectedRelease && <button type="button" className="secondary-button" disabled={busy || changed} onClick={() => void runOffline(selectedRelease)}>运行离线样本</button>}
         </details>
         {defect && <div className="context-note">{defect}</div>}
-        <div className="config-actions">
+        {canEdit && <div className="config-actions">
           <button type="button" className="secondary-button" disabled={busy || Boolean(defect) || (!changed && Boolean(selectedRelease))} onClick={() => void act("save")}>保存新草案</button>
           {selectedRelease?.status === "draft" && <button type="button" className="primary-button" disabled={busy || changed || Boolean(defect)} onClick={() => {
             const changes = shadow?.issues.filter(({ reason }) => reason === "material_inputs_changed").map(({ runId, unitId, inputDigests }) => ({ runId, unitId, inputDigests }));
             void act("publish", selectedRelease, changes?.length ? changes : undefined);
           }}>{shadow?.issues.some(({ reason }) => reason === "material_inputs_changed") ? "发布并采用所列物料变化" : "发布所选草案"}</button>}
           {selectedRelease && selectedRelease.status !== "draft" && selectedRelease.id !== releases.activeReleaseId && <button type="button" className="secondary-button" disabled={busy || changed} onClick={() => setRollback(selectedRelease)}>选择回滚</button>}
-        </div>
+        </div>}
         {rollback && <div className="context-note">将历史版本 {rollback.id} 发布为新的生效版本。
           <button type="button" className="text-button" disabled={busy} onClick={() => void act("rollback", rollback)}>确认回滚</button>
           <button type="button" className="text-button" onClick={() => setRollback(undefined)}>取消</button>
@@ -293,4 +350,12 @@ export function WorkareaGraphReleases({ graph, positions, onPublished }: {
       </>}
     </aside>}
   </>;
+  const editor = open && editingCanvas && canEdit ? {
+    graph: previewGraph(graph, working),
+    onConnect: editConnection,
+    onReconnect: (id: string, connection: Connection) => editConnection(connection, Number(id)),
+    onReturn: returnToReleases,
+    error: canvasError,
+  } : undefined;
+  return children(controls, editor);
 }
