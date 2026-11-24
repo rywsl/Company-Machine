@@ -21,6 +21,10 @@
 
 `POST /api/v1/business-systems/{id}/graph/releases/{releaseId}/shadow` 使用生产选中的 Harness、模型和固定镜像执行合成样本。支持预载镜像和隔离的 Linux 容器，容器仅使用回环网络。当前执行从头读取合成任务并比对结构化记录，不带生产密钥、文件挂载、邮箱或会话。执行结果按图、样本、当前工位绑定和修订归档。发布或回滚包含声明工位的图时，当前版本须有全部通过且摘要匹配的执行结果。直接更新入口对这些图返回 `GRAPH_OFFLINE_SHADOW_REQUIRED`。声明工位以外的物料依赖继续使用封存物料回放验证。
 
+异步生产入口可用 `network: "egress"` 声明固定供应商合成验收，默认关闭。部署方在 `MAO_GRAPH_SHADOW_PROVIDER` 配置一个 JSON 对象，包含 `systemId`、`fixtureDigest`、`baseUrl` 和 `credentialRef`。样本摘要是 `{unitId,profileId,runtime,model,image,baseUrl,task,expected,network}` 规范 JSON 字节的 SHA-256，其中 `expected` 为排序后的 `outputDigests`。端点须与生产工位配置及授权完全一致。凭据从独立的 `vault://shadow/` 路径读取。
+
+外部样本使用预载且固定摘要的 Harness 和 `MAO_EGRESS_RELAY_IMAGE`。受管代理仅允许访问已批准的 HTTPS 主机。影子容器只接收合成任务和本轮凭据，输出仅保存结构化记录摘要。授权变化会使旧影子证据失效。同步入口支持离线样本。
+
 ## 对话与唤醒
 
 用户对话和 Operator 信号都进入持久化 Foreman inbox。Operator 信号按 UnitRun 和资源或引用去重。只有 requiresAction=true 的边界消息自动创建新的 Foreman 轮次，完成和产物信息作为可追溯上下文写入 talk。

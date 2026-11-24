@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runBusinessGraphHarnessShadow, type ShadowOperatorBinding, type ShadowOperatorCase } from "../src/business-graph-harness-shadow";
+import { graphShadowFixtureDigest, readGraphShadowCases, runBusinessGraphHarnessShadow, type ShadowOperatorBinding, type ShadowOperatorCase } from "../src/business-graph-harness-shadow";
 import { OfficialCliTransport, type OfficialSpawn } from "../src/harness";
 import { canonicalBytes, digestBytes } from "../src/legacy/foundation";
 import { createApp } from "../src/server";
@@ -10,7 +10,7 @@ import { createAsyncApp } from "../src/async-server";
 
 const binding = {
   unitId: "operator-test", profileId: "operator:claude-code", runtime: "claude-code", model: "fixture-model",
-  image: "local/shadow-fixture@sha256:" + "a".repeat(64), network: "none",
+  image: "local/shadow-fixture@sha256:" + "a".repeat(64), network: "none" as const,
 } satisfies ShadowOperatorBinding;
 const digest = digestBytes(canonicalBytes({ kind: "fixture.report", recordType: "artifact", summary: "accepted" }));
 const sample = { ...binding, task: "Report the expected result for the synthetic case.", outputDigests: [digest] } satisfies ShadowOperatorCase;
@@ -137,5 +137,68 @@ test("offline Harness shadow rejects missing, changed, and side-effectful record
       openTransport: (definition, turn) => new OfficialCliTransport(definition, turn.ownCliProcess(() => fakeCli([...events]))),
     });
     expect(result).toMatchObject({ state: "failed", reason });
+  }
+});
+
+test("async external shadow launches only a deployment-approved synthetic fixture with an isolated credential", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-external-shadow-"));
+  const systemId = "approved-shadow-system";
+  const baseUrl = "https://provider.example/api";
+  const providerSample = { ...sample, baseUrl, network: "egress" } satisfies ShadowOperatorCase;
+  expect(readGraphShadowCases([providerSample])).toBeUndefined();
+  expect(readGraphShadowCases([{ ...providerSample, baseUrl: "http://provider.example/api" }], true)).toBeUndefined();
+  expect(await runBusinessGraphHarnessShadow({ ...binding, baseUrl, network: "egress" }, providerSample, {
+    cwd: import.meta.dir,
+    openTransport: () => { throw new Error("Unapproved provider fixture reached transport"); },
+  })).toMatchObject({ state: "not_performed", reason: "shadow_provider_unapproved" });
+  const credentialRef = "vault://shadow/provider";
+  const credential = "fixture-only-credential";
+  let launched = 0;
+  const app = createAsyncApp({ root, env: {
+    MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:",
+    MAO_GRAPH_SHADOW_PROVIDER: JSON.stringify({ systemId, fixtureDigest: graphShadowFixtureDigest(providerSample), baseUrl, credentialRef }),
+  }, spawn: async (_argv, launch) => {
+    launched++;
+    expect(launch).toMatchObject({ network: "egress", egressScope: "base-url", egressBaseUrl: baseUrl,
+      pullPolicy: "never", containerImage: binding.image, env: { ANTHROPIC_BASE_URL: baseUrl, ANTHROPIC_API_KEY: credential } });
+    for (const mount of [launch.projectSources, launch.materialFiles, launch.foremanMailbox, launch.operatorMailbox, launch.trustedForeman]) {
+      expect(mount).toBeUndefined();
+    }
+    return fakeCli([record, success]);
+  } });
+  try {
+    const store = await app.store;
+    await store.createBusinessSystem({ id: systemId, name: "Shadow system" });
+    await store.createBusinessUnit({ id: binding.unitId, businessSystemId: systemId, kind: "operator", name: "Synthetic operator",
+      harnessRuntime: binding.runtime, model: binding.model, status: "ready", metadata: {} });
+    await store.saveHarnessProfile({ runtime: binding.runtime, role: "operator", base_url: baseUrl, model: binding.model,
+      mode: "session", image: binding.image, network: "egress" });
+    const graph = { nodes: [{ id: binding.unitId, type: "operator" }], edges: [] };
+    const request = async (suffix: string, payload: unknown) => {
+      const response = await app.fetch(new Request("http://localhost/api/v1/business-systems/" + systemId + "/graph/releases" + suffix, {
+        method: "POST", body: JSON.stringify(payload),
+      }));
+      return { status: response.status, value: await response.json() as Record<string, any> };
+    };
+    const draft = await request("", { graph, offlineSamples: [providerSample] });
+    expect(draft.status).toBe(201);
+    const route = "/" + draft.value.id;
+    expect(await request(route + "/shadow", {})).toMatchObject({ status: 200, value: { state: "not_performed", cases: [{ reason: "shadow_provider_unavailable" }] } });
+    expect(launched).toBe(0);
+    await app.storage.secret.put(credentialRef, credential);
+    const evidence = await request(route + "/shadow", {});
+    expect(evidence).toMatchObject({ status: 200, value: { state: "passed", cases: [{ sampleDigest: graphShadowFixtureDigest(providerSample) }] } });
+    expect(JSON.stringify(evidence).includes(credential)).toBe(false);
+    expect((await request(route + "/publish", {})).status).toBe(200);
+    expect(launched).toBe(1);
+    const changed = await request("", { graph, offlineSamples: [{ ...providerSample, task: "Caller-controlled text" }] });
+    expect(await request("/" + changed.value.id + "/shadow", {})).toMatchObject({ status: 200, value: { state: "not_performed", cases: [{ reason: "shadow_provider_unapproved" }] } });
+    expect((await request("/" + changed.value.id + "/publish", {})).status).toBe(409);
+    expect(launched).toBe(1);
+    expect(await store.listBusinessRuns(systemId)).toHaveLength(0);
+    expect(await store.listBusinessSystemArtifacts(systemId)).toHaveLength(0);
+  } finally {
+    await app.shutdown();
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

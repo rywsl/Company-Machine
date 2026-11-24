@@ -4,7 +4,7 @@ import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { AsyncBusinessStore, openAsyncBusinessStore, type RuntimeControlEffects } from "./async-db";
 import { readBusinessGraphInputChanges } from "./business-graph-shadow";
-import { executeOfflineGraphPlan, readGraphShadowCases } from "./business-graph-harness-shadow";
+import { executeOfflineGraphPlan, readGraphShadowCases, readGraphShadowProviderApproval } from "./business-graph-harness-shadow";
 import { createAsyncStorageProviders, closeAsyncStorage, type AsyncStorageFactoryOptions } from "./storage-factory";
 import type { AsyncStorageProviders } from "./storage-factory";
 import type { Artifact, BusinessConversion, Event, HarnessProfile } from "./models";
@@ -227,7 +227,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   });
   const asyncRoot = resolve(options.root ?? options.env?.FACTORY_ROOT ?? process.env.FACTORY_ROOT ?? ".factory");
   const platformBackupRoot = resolve(options.env?.MAO_PLATFORM_BACKUP_ROOT ?? process.env.MAO_PLATFORM_BACKUP_ROOT ?? join(options.root ?? options.env?.FACTORY_ROOT ?? process.env.FACTORY_ROOT ?? ".factory", "platform-backups"));
-  const storePromise = openAsyncBusinessStore(storage);
+  const graphShadowProvider = readGraphShadowProviderApproval((options.env ?? process.env).MAO_GRAPH_SHADOW_PROVIDER);
+  const storePromise = openAsyncBusinessStore(storage, { graphShadowProvider });
   // The legacy repositories share the same provider pool as the business
   // store.  Initialize them after the business schema has completed so that
   // startup never races two independent schema writers on one connection
@@ -1037,7 +1038,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           if (claim.error === "release") return response({ error: "business graph release was not found" }, 404);
           if (claim.error === "samples") return response({ code: "GRAPH_OFFLINE_SAMPLES_REQUIRED", message: "该版本没有声明离线样本" }, 409);
           if (claim.error === "running") return response({ code: "GRAPH_OFFLINE_SHADOW_RUNNING", message: "离线样本正在执行" }, 409);
-          const evidence = await executeOfflineGraphPlan(claim.plan, { cwd: options.cwd ?? harnessControlPlaneRoot, spawn: options.spawn, acpSpawn: options.acpSpawn });
+          const evidence = await executeOfflineGraphPlan(claim.plan, {
+            cwd: options.cwd ?? harnessControlPlaneRoot, spawn: options.spawn, acpSpawn: options.acpSpawn,
+            readSecret: (ref) => storage.secret.get(ref),
+          });
           if (!await business.saveGraphOfflineShadow(systemId, releaseId, claim.attemptId, evidence)) {
             return response({ code: "GRAPH_OFFLINE_SHADOW_STALE", message: "影子执行期间图、样本或工位绑定发生变化" }, 409);
           }
@@ -1057,7 +1061,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           const input = await body();
           const error = validateAsyncGraph(input.graph);
           if (error) return response({ error }, 400);
-          const offlineSamples = readGraphShadowCases(input.offlineSamples);
+          const offlineSamples = readGraphShadowCases(input.offlineSamples, true);
           if (!offlineSamples) return response({ code: "GRAPH_OFFLINE_SAMPLES_INVALID", message: "离线样本格式无效" }, 400);
           result = await business.changeGraphRelease(systemId, { kind: "draft", graph: input.graph as Record<string, unknown>, offlineSamples });
         }

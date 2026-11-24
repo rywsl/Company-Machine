@@ -8,7 +8,8 @@ import type { startEgressForwarder } from "./legacy/egress-forwarder";
 
 const domain = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
 
-export function harnessEgressPlan(baseUrl: string, configured: string): EgressPlan {
+export function harnessEgressPlan(baseUrl: string, configured: string, scope?: "base-url"): EgressPlan {
+  if (scope === "base-url" && !/^https:\/\//i.test(baseUrl)) throw new Error("Fixed Harness egress requires an HTTPS Base URL");
   const allowed = new Set<string>();
   if (baseUrl) {
     const base = new URL(baseUrl);
@@ -17,7 +18,7 @@ export function harnessEgressPlan(baseUrl: string, configured: string): EgressPl
     }
     allowed.add(base.hostname.replace(/\.$/, ""));
   }
-  for (const value of configured.split(",")) {
+  for (const value of (scope === "base-url" ? "" : configured).split(",")) {
     const host = value.trim().toLowerCase().replace(/\.$/, "");
     if (host) allowed.add(host);
   }
@@ -27,10 +28,11 @@ export function harnessEgressPlan(baseUrl: string, configured: string): EgressPl
   return {
     station: "harness", policy: "harness", network: "egress", monitored: false, onUnlisted: "deny",
     allow: [...allowed].sort().map((host) => ({ tier: "providers", host, methods: ["*"] })),
+    ...(scope === "base-url" ? { httpsOnly: true as const } : {}),
   };
 }
 
-export async function prepareHarnessEgress(image: string, baseUrl = "", startForwarder?: typeof startEgressForwarder) {
+export async function prepareHarnessEgress(image: string, baseUrl = "", startForwarder?: typeof startEgressForwarder, scope?: "base-url") {
   const env = process.env;
   const kind = env.MAO_CONTAINER_RUNTIME?.toLowerCase() ?? "podman";
   const kiri = kind === "kiri" ? resolveKiriClient() : undefined;
@@ -39,11 +41,14 @@ export async function prepareHarnessEgress(image: string, baseUrl = "", startFor
       || (kiri ? kiri.mode !== "linux-socket" : kind !== "podman" || env.CONTAINER_HOST || env.CONTAINER_CONNECTION)) {
     throw new Error("Harness egress requires a local Linux runtime and a pinned MAO_EGRESS_RELAY_IMAGE");
   }
-  const plan = harnessEgressPlan(baseUrl, env.MAO_HARNESS_EGRESS_HOSTS ?? "");
+  if (scope === "base-url" && !/@sha256:[0-9a-f]{64}$/.test(relayImage)) {
+    throw new Error("Fixed Harness egress requires a relay pinned by digest");
+  }
+  const plan = harnessEgressPlan(baseUrl, env.MAO_HARNESS_EGRESS_HOSTS ?? "", scope);
   const provider = selectedContainerProvider(kind);
   const ready = await provider.ensureReady();
   if (!ready.available) throw new Error(ready.reason ?? "Harness container runtime unavailable");
-  const ensureImage = (value: string) => provider.ensureImage ? provider.ensureImage(value) : provider.resolveImage(value);
+  const ensureImage = (value: string) => scope !== "base-url" && provider.ensureImage ? provider.ensureImage(value) : provider.resolveImage(value);
   const [resolved, resolvedRelay] = await Promise.all([ensureImage(image), ensureImage(relayImage)]);
   const prefix = kiri?.argv ?? [resolvePodmanExecutable()];
   const command = (...args: string[]) => [...prefix, ...args];
