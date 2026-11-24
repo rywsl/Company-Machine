@@ -1037,6 +1037,37 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       events.publish(`ingress.${ingressRequestAction[2]}`, { request_id: item.id, status: updated?.status });
       return response(updated);
     }
+    const graphReleaseMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/graph\/releases(?:\/([^/]+)\/(publish|rollback))?$/);
+    if (graphReleaseMatch && (request.method === "GET" || request.method === "POST")) {
+      const systemId = graphReleaseMatch[1];
+      if (principal?.scoped && !canAccessBusinessSystem(principal, store, systemId)) {
+        return response({ code: "FORBIDDEN_SCOPE", message: "只有业务系统范围凭据可以管理图版本" }, 403);
+      }
+      const releaseId = graphReleaseMatch[2];
+      if (request.method === "GET" && !releaseId) {
+        const releases = store.listGraphReleases(systemId);
+        return releases ? response(portableValue(releases)) : response({ error: "business system was not found" }, 404);
+      }
+      if (request.method !== "POST") return response({ error: "route not found" }, 404);
+      if (principal?.scoped && !canMutate(principal)) return response({ code: "FORBIDDEN_ROLE", message: "当前凭据不能管理图版本" }, 403);
+      let result: ReturnType<SqliteStore["changeGraphRelease"]>;
+      if (releaseId) {
+        const kind = graphReleaseMatch[3] === "publish" ? "publish" : "rollback";
+        result = store.changeGraphRelease(systemId, { kind, id: releaseId });
+      } else {
+        const body = await readJson(request);
+        const graphError = validateBusinessGraph(store, systemId, body.graph);
+        if (graphError) return response({ error: graphError }, store.getBusinessSystem(systemId) ? 400 : 404);
+        result = store.changeGraphRelease(systemId, { kind: "draft", graph: body.graph });
+      }
+      if (result.release) {
+        if (result.event) events.notifyCommitted(result.event);
+        return response(portableValue(result.release), releaseId ? 200 : 201);
+      }
+      if (result.error === "stale") return response({ code: "GRAPH_RELEASE_STALE", message: "当前生效图已经变化，请根据最新版本重新保存草稿" }, 409);
+      if (result.error === "units") return response({ code: "GRAPH_RELEASE_UNITS_INVALID", message: "图中的工位必须属于当前业务系统且类型匹配" }, 400);
+      return response({ error: "business system or graph release was not found" }, 404);
+    }
     const graphMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/graph$/);
     if (graphMatch && request.method === "GET") {
       if (principal?.scoped && !canAccessBusinessSystem(principal, store, graphMatch[1])) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
@@ -1051,10 +1082,10 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (!body.graph || typeof body.graph !== "object") return response({ error: "graph is required" }, 400);
       const graphError = validateBusinessGraph(store, graphMatch[1], body.graph);
       if (graphError) return response({ error: graphError }, 400);
-      const system = store.updateBusinessSystemMetadata(graphMatch[1], { graph: body.graph, graph_updated_by: body.by ?? "foreman" });
-      if (!system) return response({ error: "business system was not found" }, 404);
-      events.publish("business-system.graph.updated", { id: system.id, graph: portableValue(body.graph) });
-      return response(publicBusinessSystem(system), 200);
+      const result = store.changeGraphRelease(graphMatch[1], { kind: "apply", graph: body.graph, updatedBy: body.by ?? "foreman", publicGraph: portableValue(body.graph) });
+      if (!result.system) return response({ error: "business system was not found" }, 404);
+      if (result.event) events.notifyCommitted(result.event);
+      return response(publicBusinessSystem(result.system), 200);
     }
     const systemArtifactsMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/(artifacts|materials)$/);
     if (systemArtifactsMatch && request.method === "GET") {
@@ -2521,17 +2552,23 @@ function graphProjection(store: SqliteStore, scope: string, workarea: string | n
       }
     }
     const storedGraph = selectedSystem?.metadata.graph && typeof selectedSystem.metadata.graph === "object" ? selectedSystem.metadata.graph as { nodes?: unknown; edges?: unknown } : undefined;
+    const released = typeof selectedSystem?.metadata.graphReleaseId === "string" && Array.isArray(storedGraph?.nodes);
     const storedNodes = Array.isArray(storedGraph?.nodes) ? storedGraph.nodes.filter((node): node is Record<string, any> => Boolean(node && typeof node === "object" && typeof (node as any).id === "string")) : [];
+    const alias = new Map([["operator", units.find((unit) => unit.kind === "operator" && unit.status !== "archived")?.id], ["machine", units.find((unit) => unit.kind === "machine" && unit.status !== "archived")?.id]]);
     const storedById = new Map<string, Record<string, any>>();
-    for (const node of storedNodes) if (!storedById.has(node.id)) storedById.set(node.id, node);
+    for (const node of storedNodes) {
+      const id = alias.get(node.id) ?? node.id;
+      if (!storedById.has(id)) storedById.set(id, node);
+    }
     const profiles = operatorUnits.length ? store.listHarnessProfiles() : [];
-    const nodes = units.length ? units.map((unit, index) => {
+    const projectedUnits = released ? units.filter((unit) => unit.status !== "archived" && storedById.has(unit.id)) : units;
+    const nodes = units.length || released ? projectedUnits.map((unit, index) => {
       const saved = storedById.get(unit.id);
       return {
       id: unit.id,
       type: unit.kind,
       group: unit.projectId ?? unit.businessSystemId,
-      label: unit.kind === "operator" ? "Operator" : unit.name,
+      label: released && typeof saved?.label === "string" ? redactText(saved.label) : unit.kind === "operator" ? "Operator" : unit.name,
       position: saved?.position && typeof saved.position === "object" ? saved.position : { x: unit.kind === "operator" ? 170 : 470, y: 130 + Math.floor(index / 2) * 180 },
       status: unit.status === "pending" ? "waiting" : unit.status,
       metadata: { project: unit.name, harness: unit.harnessRuntime, model: unit.model, source_kind: unit.metadata.source_kind },
@@ -2542,7 +2579,6 @@ function graphProjection(store: SqliteStore, scope: string, workarea: string | n
       { id: `${project.id}:machine`, type: "machine", group: project.id, label: project.name, position: { x: 470, y: 130 + index * 180 }, status: "ready", metadata: { project: project.name, sources: project.sources.length } },
     ]);
     const validNodeIds = new Set(nodes.map((node) => node.id));
-    const alias = new Map([["operator", units.find((unit) => unit.kind === "operator")?.id], ["machine", units.find((unit) => unit.kind === "machine")?.id]]);
     const storedEdges = Array.isArray(storedGraph?.edges) ? storedGraph.edges.flatMap((edge): Array<Record<string, any>> => {
       if (!edge || typeof edge !== "object" || typeof (edge as any).source !== "string" || typeof (edge as any).target !== "string") return [];
       const source = alias.get((edge as any).source) ?? (edge as any).source;
@@ -2551,7 +2587,8 @@ function graphProjection(store: SqliteStore, scope: string, workarea: string | n
     }) : [];
     const authoredEdges = Array.isArray(storedGraph?.edges);
     const edges = authoredEdges ? storedEdges.map((edge) => ({ id: typeof edge.id === "string" ? edge.id : `${edge.source}:${edge.target}`, source: edge.source, target: edge.target, kind: edge.kind ?? "material", condition: edge.condition, status: edge.status ?? "ready" })) : operatorUnits.length ? operatorUnits.map((unit) => ({ id: `${unit.id}:machine-to-operator`, source: `${unit.projectId}:machine`, target: unit.id, kind: "material", condition: "项目物料", status: "ready" })) : selectedProjects.map((project) => ({ id: `${project.id}:machine-to-operator`, source: `${project.id}:machine`, target: `${project.id}:operator`, kind: "material", condition: "项目物料", status: "ready" }));
-    return { scope: "workarea", id: workarea, title: selectedSystem?.name ?? workarea, nodes, edges };
+    return { scope: "workarea", id: workarea, title: selectedSystem?.name ?? workarea, nodes, edges,
+      ...(released ? { metadata: { graphReleaseId: selectedSystem?.metadata.graphReleaseId } } : {}) };
   }
   const systems = store.listBusinessSystemSummaries();
   const projectCounts = store.countProjectsByBusinessSystem();

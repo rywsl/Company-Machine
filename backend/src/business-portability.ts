@@ -18,6 +18,14 @@ function object(value: unknown): Json | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Json : undefined;
 }
 
+export function withoutRunGraphRelease(value: unknown): unknown {
+  const run = object(value);
+  const data = object(run?.metadata);
+  if (!run || !data || !Object.hasOwn(data, "graphReleaseId")) return value;
+  const { graphReleaseId: _localRelease, ...metadata } = data;
+  return { ...run, metadata };
+}
+
 function rows(value: unknown, field: string): Json[] {
   if (value === undefined) return [];
   if (!Array.isArray(value) || value.some((item) => !object(item))) throw new Error("invalid business system " + field);
@@ -137,7 +145,7 @@ export function exportBusinessSystem(
     ...ownedProjects.flatMap((project) => [project.id, ...project.sources.map((source) => source.id)]),
   ]);
   const clean: Rewrite = (value) => typeof value === "string" && knownIds.has(value) ? value : text(value, secrets);
-  const { imported_runs: importedRuns, graph: _graph, ...systemMetadata } = system.metadata;
+  const { imported_runs: importedRuns, graph: _graph, graphReleaseId: _localRelease, ...systemMetadata } = system.metadata;
   const projects = ownedProjects.map((project) => ({
     id: project.id,
     name: clean(project.name),
@@ -173,7 +181,7 @@ export function exportBusinessSystem(
       ...recordsFields(record as unknown as Json, clean, "artifact://" + record.id),
     })),
     conversions: store.listBusinessConversions(id).map((conversion) => portable(conversion, clean)),
-    runs: portable([...(Array.isArray(importedRuns) ? importedRuns : []), ...liveHistory], clean),
+    runs: portable([...(Array.isArray(importedRuns) ? importedRuns : []), ...liveHistory].map(withoutRunGraphRelease), clean),
   };
 }
 
@@ -326,13 +334,13 @@ export function importBusinessSystem(store: SqliteStore, document: Json, validat
         producer: producer(conversion.producer, clean), metadata: metadata(conversion.metadata, clean),
       });
     }
-    const { graph: _oldGraph, graph_updated_by: _oldBy, imported_runs: _oldRuns, ...rest } = metadata(sourceSystem.metadata, clean);
+    const { graph: _oldGraph, graph_updated_by: _oldBy, graphReleaseId: _localRelease, imported_runs: _oldRuns, ...rest } = metadata(sourceSystem.metadata, clean);
     const graph = portable(sourceGraph, clean);
     if (graph !== undefined) {
       const error = validateGraph(graph);
       if (error) throw new Error("business system graph is invalid after import: " + error);
     }
-    const history = portable(rows(document.runs, "runs"), clean);
+    const history = portable(rows(document.runs, "runs").map(withoutRunGraphRelease), clean);
     return store.updateBusinessSystemMetadata(system.id, {
       ...rest,
       ...(graph === undefined ? {} : { graph, graph_updated_by: "import" }),

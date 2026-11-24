@@ -5,6 +5,7 @@ import { businessConversionIdentity, type AsyncBusinessStore } from "./async-db"
 import type { AsyncStateDatabase } from "./state-database";
 import type { BlobProvider } from "./providers";
 import { businessPackageBlob, createBusinessPackage, publishBusinessDirectory, readBusinessPackage } from "./business-package";
+import { withoutRunGraphRelease } from "./business-portability";
 import { projectCredentialName } from "./operator";
 import { AsyncRegistrySnapshots } from "./legacy/async-registry-snapshots";
 import { canonicalBytes, digestBytes } from "./legacy/foundation";
@@ -24,7 +25,7 @@ function object(value: unknown): Json | undefined {
 }
 
 function scrub(value: unknown, secrets: readonly string[], key = ""): unknown {
-  if (sensitive.test(key)) return undefined;
+  if (key === "graphReleaseId" || sensitive.test(key)) return undefined;
   if (typeof value === "string") {
     if (/^(?:[A-Za-z]:[\\/]|[\\/]|~[\\/])/.test(value)) return undefined;
     let result = value;
@@ -381,7 +382,7 @@ export async function importAsyncBusinessSystem(
         ...(portableKernel && options.registryRoot ? { kernel: { ...(rewrite(portableKernel, ids) as Json), registry_root: options.registryRoot } } : {}),
         ...(registryRequired ? { portable_registry_binding: rewrite(portableKernel, ids) } : {}),
         ...(needsAcceptance ? { portability: { state: "needs_acceptance" } } : {}),
-        ...(runs.length ? { imported_runs: rewrite(runs, ids) } : {}),
+        ...(runs.length ? { imported_runs: rewrite(runs.map(withoutRunGraphRelease), ids) } : {}),
       }), now, now);
     for (const { project, id: projectId, sources } of projectRows) {
       if (typeof project.name !== "string" || !project.name.trim()) throw new Error("invalid project name");

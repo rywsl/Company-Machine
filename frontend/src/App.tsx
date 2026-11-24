@@ -1031,8 +1031,8 @@ export function App(): ReactElement {
       if (eventData?.businessSystemId === activeWorkarea.current) setConversionRevision((revision) => revision + 1);
       return;
     }
-    if (type === "business-system.graph.updated") {
-      if (eventData?.id === activeWorkarea.current) setWorkareaRevision((revision) => revision + 1);
+    if (type === "business-system.graph.updated" || type === "business.graph.published") {
+      if ((eventData?.businessSystemId ?? eventData?.id) === activeWorkarea.current) setWorkareaRevision((revision) => revision + 1);
       return;
     }
     if (type === "harness.profile.verification.completed" && typeof eventData?.id === "string"

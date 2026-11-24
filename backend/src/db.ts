@@ -66,6 +66,17 @@ const parseList = (value: unknown): string[] => {
   }
 };
 
+type GraphReleaseRow = { id: string; graph: string; base_graph: string; base_release_id: string | null; created_at: string; published_at: string | null };
+type GraphReleaseAction =
+  | { kind: "draft"; graph: Record<string, unknown> }
+  | { kind: "apply"; graph: Record<string, unknown>; updatedBy: unknown; publicGraph: unknown }
+  | { kind: "publish" | "rollback"; id: string };
+
+const graphRelease = (row: GraphReleaseRow) => ({
+  id: row.id, graph: parseJson(row.graph), baseReleaseId: row.base_release_id,
+  status: row.published_at ? "published" as const : "draft" as const, createdAt: row.created_at, publishedAt: row.published_at,
+});
+
 function elapsedMilliseconds(start: string, end: string): number {
   const startMs = Date.parse(start);
   const endMs = Date.parse(end);
@@ -158,6 +169,11 @@ export class SqliteStore {
         id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT, status TEXT NOT NULL,
         metadata TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS business_graph_releases (
+        id TEXT PRIMARY KEY, business_system_id TEXT NOT NULL, graph TEXT NOT NULL,
+        base_graph TEXT NOT NULL, base_release_id TEXT, created_at TEXT NOT NULL, published_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS async_graph_release_system ON business_graph_releases(business_system_id,created_at,id);
       CREATE TABLE IF NOT EXISTS projects (
         id TEXT PRIMARY KEY, business_system_id TEXT, name TEXT NOT NULL,
         metadata TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
@@ -615,6 +631,66 @@ export class SqliteStore {
     return { id: current.id, name: current.name, description: current.description ?? undefined, status: current.status, metadata: merged, createdAt: current.created_at, updatedAt };
   }
 
+  listGraphReleases(systemId: string) {
+    const system = this.getBusinessSystem(systemId);
+    if (!system) return undefined;
+    const rows = this.db.query<GraphReleaseRow>("SELECT * FROM business_graph_releases WHERE business_system_id=? ORDER BY created_at DESC,id DESC").all(systemId);
+    return { items: rows.map(graphRelease), activeReleaseId: system.metadata.graphReleaseId ?? null };
+  }
+
+  changeGraphRelease(systemId: string, action: GraphReleaseAction) {
+    return this.db.transaction(() => {
+      const system = this.getBusinessSystem(systemId);
+      if (!system) return { error: "system" as const };
+      const metadata = system.metadata;
+      const units = this.listBusinessUnits(systemId).filter(({ status }) => status !== "archived");
+      const currentGraph = json(metadata.graph ?? {
+        nodes: units.map(({ id, kind }) => ({ id, type: kind })), edges: this.businessGraph(systemId).edges,
+      });
+      let activeId = typeof metadata.graphReleaseId === "string" ? metadata.graphReleaseId : null;
+      const prior = "id" in action ? this.db.query<GraphReleaseRow>(
+        "SELECT * FROM business_graph_releases WHERE business_system_id=? AND id=?",
+      ).get(systemId, action.id) : undefined;
+      if (action.kind === "publish") {
+        if (!prior) return { error: "release" as const };
+        if (prior.id === activeId) return { release: graphRelease(prior), system };
+        if (prior.published_at || prior.base_release_id !== activeId || prior.base_graph !== currentGraph) return { error: "stale" as const };
+      }
+      if (action.kind === "rollback" && !prior?.published_at) return { error: "release" as const };
+      const graph = ("graph" in action ? redactStoredValue(action.graph) : parseJson(prior?.graph)) as Record<string, unknown>;
+      if (action.kind === "draft" || action.kind === "publish") {
+        const allowed = new Map(units.map(({ id, kind }) => [id, kind]));
+        if (!Array.isArray(graph.nodes) || graph.nodes.some((node) => !node || !allowed.has(node.id) || node.type !== undefined && node.type !== allowed.get(node.id))) {
+          return { error: "units" as const };
+        }
+      }
+      const now = this.timestamp();
+      const insert = this.db.query("INSERT INTO business_graph_releases(id,business_system_id,graph,base_graph,base_release_id,created_at,published_at) VALUES (?,?,?,?,?,?,?)");
+      if (action.kind !== "draft" && !activeId) {
+        activeId = this.uuid();
+        insert.run(activeId, systemId, currentGraph, currentGraph, null, now, now);
+      }
+      const release = action.kind === "publish" && prior ? { ...prior, base_release_id: activeId, published_at: now } : {
+        id: this.uuid(), graph: json(graph), base_graph: currentGraph, base_release_id: activeId, created_at: now, published_at: action.kind === "draft" ? null : now,
+      };
+      if (action.kind === "publish") {
+        this.db.query("UPDATE business_graph_releases SET published_at=?,base_release_id=? WHERE id=?").run(now, activeId, release.id);
+      } else {
+        insert.run(release.id, systemId, release.graph, release.base_graph, release.base_release_id, release.created_at, release.published_at);
+      }
+      const updated = release.published_at ? this.updateBusinessSystemMetadata(systemId, {
+        graph, graphReleaseId: release.id, ...(action.kind === "apply" ? { graph_updated_by: action.updatedBy } : {}),
+      })! : system;
+      const event = action.kind === "apply"
+        ? this.appendEvent("business-system.graph.updated", { id: systemId, businessSystemId: systemId, graph: action.publicGraph })
+        : this.appendEvent(release.published_at ? "business.graph.published" : "business.graph.drafted", {
+          businessSystemId: systemId, releaseId: release.id, baseReleaseId: release.base_release_id,
+          ...(action.kind === "rollback" ? { rollbackReleaseId: action.id } : {}),
+        });
+      return { release: graphRelease(release), system: updated, event };
+    }).immediate();
+  }
+
   listHarnessProfiles(): HarnessProfile[] {
     return this.db.query("SELECT * FROM harness_profiles ORDER BY role, runtime").all().map((row: any) => ({
       id: row.id,
@@ -762,12 +838,15 @@ export class SqliteStore {
     if (existing) return existing;
     try {
       return this.db.transaction(() => {
-      if (!this.db.query("SELECT 1 FROM business_systems WHERE id = ?").get(businessSystemId)) return undefined;
+      const system = this.getBusinessSystem(businessSystemId);
+      if (!system) return undefined;
       const units = this.listBusinessUnits(businessSystemId).filter((unit) => unit.status !== "archived");
       const graph = this.businessGraph(businessSystemId);
       const executionUnits = graph.nodes ? units.filter((unit) => graph.nodes!.has(unit.id)) : units;
       const timestamp = this.timestamp();
-      const safeMetadata = redactStoredValue(metadata) as Record<string, unknown>;
+      const { graphReleaseId: _requestedRelease, ...runMetadata } = metadata;
+      const releaseId = system.metadata.graphReleaseId;
+      const safeMetadata = redactStoredValue({ ...runMetadata, ...(typeof releaseId === "string" ? { graphReleaseId: releaseId } : {}) }) as Record<string, unknown>;
       const run: BusinessRun = { id: this.uuid(), businessSystemId, externalId, idempotencyKey, status: executionUnits.length ? "queued" : "failed", trigger, metadata: safeMetadata, createdAt: timestamp, updatedAt: timestamp };
       this.db.query("INSERT INTO business_runs (id,business_system_id,status,trigger,metadata,external_id,idempotency_key,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)")
         .run(run.id, businessSystemId, run.status, trigger, json(safeMetadata), externalId ?? null, idempotencyKey ?? null, timestamp, timestamp);
