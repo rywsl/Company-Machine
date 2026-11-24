@@ -89,8 +89,16 @@ export function harnessFailureReason(event: HarnessEvent): string {
 export interface HarnessSession {
   readonly id: string;
   readonly officialSessionId?: string;
+  /** A result from an exhausted CLI stream. The official CLI reports the amount. */
+  readonly reportedCost?: HarnessCostReceipt;
   events(): AsyncIterable<HarnessEvent>;
   close(): Promise<void>;
+}
+
+export interface HarnessCostReceipt {
+  readonly source: "claude-cli-result";
+  readonly sessionId: string;
+  readonly amountMicrousd: number;
 }
 
 export interface HarnessTransport {
@@ -372,8 +380,17 @@ class OfficialCliSession implements HarnessSession {
   private closed = false;
   private reader?: ReadableStreamDefaultReader<Uint8Array>;
   private closing?: Promise<void>;
+  private cost?: HarnessCostReceipt;
 
-  constructor(private readonly process: OfficialProcess, id: string, private readonly runtime: OfficialHarnessName, private readonly ephemeralPi: boolean) { this.id = id; }
+  constructor(
+    private readonly process: OfficialProcess,
+    id: string,
+    private readonly runtime: OfficialHarnessName,
+    private readonly ephemeralPi: boolean,
+    private readonly resumeId?: string,
+  ) { this.id = id; }
+
+  get reportedCost(): HarnessCostReceipt | undefined { return this.cost; }
 
   async *events(): AsyncIterable<HarnessEvent> {
     if (this.closed) return;
@@ -388,12 +405,29 @@ class OfficialCliSession implements HarnessSession {
     const pi = this.runtime === "pi";
     const zcode = this.runtime === "zcode";
     const qwen = this.runtime === "qwen-code";
+    const claude = this.runtime === "claude-code";
     const ephemeralPi = this.ephemeralPi;
     let qwenCompleted = false;
     let officialSessionId: string | undefined;
+    let claudeSessionId = this.resumeId;
+    let conflictingClaudeSession = false;
+    let lastClaudeCost: HarnessCostReceipt | undefined;
     const decode = function* (line: string): Iterable<HarnessEvent> {
       const event = pi ? decodePiLine(line) : decodeOfficialLine(line);
       if (!event) return;
+      if (claude && event.metadata?.type === "system" && event.metadata.subtype === "init" && typeof event.metadata.session_id === "string") {
+        claudeSessionId ??= event.metadata.session_id;
+        conflictingClaudeSession ||= claudeSessionId !== event.metadata.session_id;
+      }
+      if (claude && event.metadata?.type === "result") {
+        const { session_id: sessionId, total_cost_usd: amount } = event.metadata;
+        lastClaudeCost = undefined;
+        if (typeof sessionId === "string" && /^[a-z0-9_-]{1,128}$/i.test(sessionId)
+          && (claudeSessionId === undefined || claudeSessionId === sessionId) && typeof amount === "number" && amount >= 0) {
+          const amountMicrousd = Math.round(amount * 1_000_000);
+          if (Number.isSafeInteger(amountMicrousd)) lastClaudeCost = { source: "claude-cli-result", sessionId, amountMicrousd };
+        }
+      }
       const deepSeekFinal = deepSeekHeadless && event.metadata?.type === "final";
       if (ephemeralPi) event.sessionId = undefined;
       else if (deepSeekHeadless || pi) {
@@ -468,6 +502,7 @@ class OfficialCliSession implements HarnessSession {
       pending += decoder.decode();
       if (pending && !zcode) yield* decode(pending);
       const exitCode = this.process.exited ? await this.process.exited : 0;
+      if (!this.closed && !conflictingClaudeSession) this.cost = lastClaudeCost;
       const stderr = await diagnostic;
       if (!this.closed && zcode && exitCode === 0) {
         const result = zcodeResult(pending);
@@ -521,7 +556,7 @@ export class OfficialCliTransport implements HarnessTransport {
       materialFiles: request.materialFiles, platformContractRoot: request.platformContractRoot, operatorMailbox: request.operatorMailbox,
       trustedForeman: request.trustedForeman, foremanWorkspace: request.foremanWorkspace,
     });
-    return new OfficialCliSession(process, request.resumeId ?? `${this.definition.id}:${this.clock.now().getTime()}`, this.definition.id, ephemeralPi);
+    return new OfficialCliSession(process, request.resumeId ?? `${this.definition.id}:${this.clock.now().getTime()}`, this.definition.id, ephemeralPi, request.resumeId);
   }
 }
 

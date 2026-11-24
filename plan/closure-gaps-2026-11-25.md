@@ -2,6 +2,8 @@
 
 初始审计基线为 `main` 的 `26c513f`。预配置 Registry 脚本产线在真实 Kiri 跑通开单、Gate、封存和下载，DeepSeek Foreman 在 PostgreSQL 生产入口完成真实模型轮次。基线的常规接入、无人恢复、外部交付和买方重新准入均有断点。后续复验结果见下节。
 
+当前判定为**尚未全部闭环**。已有生产入口实验通过的链路及其条件列在下表。跨物理主机、部分供应商和完整的 M17 产品验收仍有未完成项。
+
 **实测**表示该行为在前轮隔离环境中复现。**源码**表示现有实现足以定位缺口，尚无独立实验。**待验收**表示缺少对应环境或完整链路证据。编译、握手、校验、出站调用和业务终态分别核定。下表保留审计时的现象，已完成的修复见本节。
 
 - Web 服务入口现已统一提供构建产物，CLI 补齐 factory web。异步 SSE 使用持续连接。OpenBao 可用性检查验证配置的 token。相关回归随本阶段交付。
@@ -33,6 +35,7 @@
 | DeepSeek 容器恢复的引擎归属 | 官方 ACP 夹具、跨库回归通过 | 官方 `dsh-acp` 0.4.41 在 rootless Podman 和两个 SQLite 连接下续接精确游标。引擎身份不一致时，控制面在访问会话文件前停止。Kiri 本地 Unix socket 验证了无 `machine-id` 时的持久标识。PostgreSQL 和 MySQL 各通过 9 项迁移与认领检查。证据 `operator-replica-recovery/deepseek-official-guarded-checkpoint.json`、`operator-replica-recovery/kiri-checkpoint-identity.json`、`operator-replica-recovery/checkpoint-engine-postgres.json`、`operator-replica-recovery/checkpoint-engine-mysql.json`。 [运行规范](../spec/system/runtimes.md) |
 | DeepSeek 已完成轮次的加密交接 | 官方 ACP、共享存储夹具通过 | 两个独立 rootless Podman 引擎在同一物理主机接管一个等待项目凭据的 Run。源容器确认移除之后，控制面才通过 OpenBao 加密并发布会话到 RustFS，由 PostgreSQL 持久化认领和代次。目标端恢复原会话并封存唯一产物。证据 `operator-replica-recovery/deepseek-two-engine-shared-storage.json`。 [运行规范](../spec/system/runtimes.md) |
 | DeepSeek 中断后的轮次补交接 | 官方 ACP 夹具通过 | 源进程已经持久化完整轮次标记，尚未退出容器或发布检查点时中断。接任者通过原 Podman 引擎移除旧容器的不可变 ID，校验会话内容并发布加密检查点，随后续接同一会话并唯一封存产物。证据 `operator-replica-recovery/deepseek-stale-drained-salvage.json`。 [运行契约](../spec/system/runtimes.md) |
+| DeepSeek 中断轮次恢复 | 官方 ACP 夹具确认失败边界 | 在第二轮 ACP 已发内容增量时强制终止容器，磁盘保留本轮用户输入，已输出的增量尚未持久化。官方 `session/resume` 与 `session/load` 在各自副本追加 `reason.kind=interrupted` 的结束记录，期间零模型生成请求，也没有第二次 prompt 的终态。生产检查点在加密前拒绝开放轮次。证据 `operator-replica-recovery/deepseek-incomplete-turn-restore-without-prompt.json`。 |
 | DeepSeek 真实上游跨进程续接 | 通过 | 官方 `dsh-acp` 0.4.41 使用前次 PostgreSQL 生产验收的同一凭据来源和生产启动器。两个本机进程先后完成短轮次，第二次恢复相同会话 ID，并返回只在首轮给出的见证文本。证据 `operator-replica-recovery/deepseek-native-real-provider-resume.json`。 |
 | Foreman 作用域历史 | 实测、回归通过 | 异步 Foreman 按时间和 ID 分页，直到获得当前项目、厂区或全局范围内最近 12 条消息。130 条无关消息的回归覆盖相同时间戳、旧元数据及当前来信去重。PostgreSQL 与 MySQL 用同一索引定义验证对 240 条旧格式消息的分页读取。 [协调器回归](../backend/tests/async-coordinators.test.ts) |
 | Foreman 邮箱事务与开单重放 | 回归通过 | 异步邮箱将有效认领、请求摘要、业务写入和成功回执放在同一事务。接管后相同请求返回已保存回执，异参重放被拒绝，失败写入回滚，过期认领失去写入权。旧版本已入库的邮箱开单键可继续返回原 Run。 [HTTP 回归](../backend/tests/async-server.test.ts) |
@@ -47,6 +50,9 @@
 | Registry 定时 Run 双副本竞争 | MySQL 复现、修复后通过 | 旧代码允许两个副本从同一 `PENDING` 状态推进，其中一个撞上重复迁移，正常 Run 被标为失败。修复后在启动和成功结案各设置一次双连接同步点。实际 MySQL 8.4.13 TLS 上只创建一个 Job，Run 成功且每条状态边只写一次，未出现后台派工报错。证据 `execution/objective-offline-planner-mysql-concurrent-transition.txt`、`execution/objective-offline-planner-mysql-concurrent-transition-fixed.txt`。 [回归](../backend/tests/async-kernel.test.ts) |
 | Service 已知任务的读失败 | 本地服务夹具通过 | 取得任务 ID 后，旧 Runner 将一次轮询或取回失败记成提交结果未知并结束。真实服务命令在同一任务 ID 上重试 GET 轮询和取回。503 恢复后 Gate 成功封存，连续失败耗尽上限时保存实际失败原因。两种情形均只有一次提交。 [回归](../backend/tests/legacy-runner.test.ts) · [网关契约](../spec/system/gateway.md) |
 | 目标派工与结案 | 跨库夹具、回归通过 | 离线 Foreman 计划和 Worker 信封原子入库。两个异步入口使用隔离 Harness 进程夹具，派工关联唯一 Run，执行实际脚本工位和 Gate，记录 Job 来源。Foreman 选择候选 Job，控制面按已授权的契约和当次封存事实结案，释放预算预留并安排下一周期。PostgreSQL 16.16 和 MySQL 8.4.13 TLS 空库各通过 25 项常规恢复入口检查。回归覆盖旧认领、过期和撤销、缓存与伪造证据、当前尝试失败和结案接管。证据 `execution/objective-offline-work-postgres.json`、`execution/objective-offline-work-mysql.json`。 [入口回归](../backend/tests/objective-worker.test.ts) · [评价回归](../backend/tests/objective-evaluation.test.ts) |
+| Claude CLI 费用回执 | 跨库夹具、回归通过 | 普通异步 Foreman 和 Operator 从完整的官方 CLI 结构化结果读取显式费用，核对官方会话，并按控制面的调用认领持久化。PostgreSQL 和 MySQL 双连接实验覆盖明确零费用、字段缺失、重复写入、冲突及失效认领。费用来源为 CLI 报告，供应商账单仍待对账。证据 `execution/harness-cost-receipts-postgres.json`、`execution/harness-cost-receipts-mysql.json`。 [协调器回归](../backend/tests/async-coordinators.test.ts) |
+| Job 证据资产登记 | 真实 CLI、跨库夹具通过 | 从 Warehouse 输入运行实际工位并通过 Gate，再用 `asset put` 将有效的 Job、封存 Bean 及依赖边原子冻结，`asset show` 读取同一版本。回归覆盖伪造引用、未完成 Job、密钥、缺失 CAS 和并发重放。PostgreSQL 和 MySQL 各通过 25 项检查，涵盖同一资产的并发登记。证据 `execution/job-evidence-assets-postgres.json`、`execution/job-evidence-assets-mysql.json`。 [回归](../backend/tests/job-evidence-assets.test.ts) · [资产契约](../spec/system/assets.md) |
+| Bun M17 协议见证 | 独立子进程夹具通过 | 固定源码、Registry、目标、契约和授权后，启动真实 CLI 与生产控制面子进程。见证验证新发现周期及超过基线水位的 HTTP Run 事件，并用同次 SQLite 快照验真，拒绝旧报告和篡改。覆盖范围为 `witness_protocol`。 [工具](../tools/m17-witness.ts) · [回归](../backend/tests/m17-witness.test.ts) |
 | 金丝雀选版和开单竞争 | 跨库夹具、回归通过 | 入库事务重检 Registry active、candidate 和金丝雀状态，变化时拒绝新单，已入库的请求重放保留原 epoch。暂存 Ingress 能持久记录冲突。PostgreSQL 和 MySQL 各通过 8 项双连接验证。证据 `execution/registry-run-route-postgres.json`、`execution/registry-run-route-mysql.json`。 [执行回归](../backend/tests/async-kernel.test.ts) |
 | 普通业务图物料回放 | 回归通过 | 同步和异步发布基于最近成功 Run 的已封存物料，按候选拓扑核对输入依赖和物料身份。草稿随版本保留各工位结果，未覆盖的工位标记 `not_performed`，未声明的物料变化在发布时拒绝。 [发布回归](../backend/tests/business-graph-shadow.test.ts) |
 | 业务图离线 Harness 影子验收 | 夹具通过 | 同步和异步发布以声明的合成输入运行固定镜像，校验输出摘要。当前绑定、修订或样本变更后须重验。Kiri 容器以断网、只读根和非 root 身份运行。PostgreSQL 16.16、MySQL 8.4.13 TLS 空库各通过发布、拒绝直写和历史版本回滚的 9 项 HTTP 验证，生产 Run 和产物计数均为零。证据 `graph-postgres-offline-shadow.json`、`graph-mysql-offline-shadow.json`。 [发布回归](../backend/tests/business-graph-harness-shadow.test.ts) |
@@ -161,10 +167,10 @@
 
 - **生产故障与业务时长。** 同机双副本自然到期及 DeepSeek 两个引擎间的已完成轮次交接已通过夹具验收。已记录完整轮次但尚未发布的状态可从仍可达的原引擎补交接。首轮缺少完整轮次标记、原引擎不可达且无已发布检查点时保留诊断终态。六个现有 SSH 别名在同一端点收到连接拒绝。跨物理主机、宿主完整重启、真实上游长任务、恢复容量及 SLO 仍待验收。 [部署说明](../deploy/README.md) · [容器验收契约](../spec/system/testing.md)
 - **Foreman 恢复边界。** 异步入口保存全局、厂区及项目各自的原生会话游标。临时配置的 Kimi 和容器轮次使用同范围持久历史恢复。异步邮箱写操作持久化事务回执，同步入口继续支持 `business.run` 重放。Registry 按精确 inbox 接管，资源修复结果由重派后的业务检查判定。 [Foreman 协调器](../backend/src/async-coordinators.ts) · [邮箱](../backend/src/foreman-mailbox.ts)
-- **供应商与角色覆盖。** DeepSeek 官方服务通过 Foreman 和 Operator 两条实测，Qwen、Pi 和 ZCode 通过 DashScope Operator 实测。Kimi 的真实二进制使用本地供应商夹具，真实 Kimi 上游待验收。Pi 自定义 Base URL 容器已验证同一 Linux 主机的只读挂载和 HTTPS egress。ZCode 容器路径取决于部署方提供的 Registry 运行时。机器环境中曾映射的另一枚 DeepSeek AK 已实测获得上游 401。 [Harness 声明](../backend/src/harness.ts) · [凭据解析](../backend/src/foreman-credentials.ts)
+- **供应商与角色覆盖。** DeepSeek 官方服务通过 Foreman 和 Operator 两条实测，Qwen、Pi 和 ZCode 通过 DashScope Operator 实测。Kimi 的真实二进制通过本地供应商夹具。当前 Kimi 原生配置指向官方端点，API key 字段均为空，相关环境中没有找到现有引用，真实 Kimi 上游仍待验收。Pi 自定义 Base URL 容器已验证同一 Linux 主机的只读挂载和 HTTPS egress。ZCode 容器路径取决于部署方提供的 Registry 运行时。机器环境中曾映射的另一枚 DeepSeek AK 已实测获得上游 401。 [Harness 声明](../backend/src/harness.ts) · [凭据解析](../backend/src/foreman-credentials.ts)
 - **治理范围。** 普通图支持物料路由回放、离线 Harness 和异步受控外部影子。固定官方容器通过隔离 TLS 测试。真实计费供应商的影子运行仍待验收。Registry ChangeSet 继续负责 Registry 文件的 GoldenSet、影子执行和签核。 [普通图发布回归](../backend/tests/business-graph-harness-shadow.test.ts) · [Registry ChangeSet 回归](../backend/tests/changesets.test.ts)
 - **Registry 独立复核。** 官方 DeepSeek ACP 0.4.41 在 Linux 容器中成功创建会话，Node fetch 未启用环境代理时中继和供应商夹具均收到零请求。托管出网路径设置 `NODE_USE_ENV_PROXY=1` 后，同一官方镜像经真实 HTTPS 中继到达夹具，按预期发送认证请求并返回 `end_turn`。真实 Desktop 绑定通过 `review-once` 注入后，复核已收到 ACP 内容增量，50 秒内尚无 `end_turn`，数据库记录 `session_timeout` 和零票。将夹具结束帧延迟 22 秒时，15 秒配置写入零票，50 秒配置写入一票。供应商 HTTP 状态、计费及独立生产账户的完整投票仍待验收。证据 `execution/deepseek-review-node-proxy-diagnostic.json`、`execution/deepseek-review-managed-proxy-live-confirmation.json`、`execution/deepseek-review-delayed-terminal-fixture.ndjson`。 [复核入口](../backend/src/changeset-cli.ts) · [运行契约](../spec/system/supervisor.md)
-- **M17 历史门。** 活动 Bun 路径已接入 Foreman 来源与回传、Run 证据、工位契约、长期授权、发现、预算和离线 `work` 周期。离线范围包括受限的任务派发、Run 和 Job 来源、已授权领域断言、结案和本地 SQLite 冷恢复。通用常驻 Agent MCP、通用资产准入、服务工位和付费执行的来源与供应商费用约束、远程 SQL 目标冷迁移与见证执行器仍待实现。C10 和四格真实产品见证待验收。 [验收入口](../tools/harness.ts) · [M17 任务](tasks/M17-08.md) · [历史见证](journal/2026-11-24-m17-replay.md)
+- **M17 历史门。** 活动 Bun 路径已接入 Foreman 来源与回传、Run 证据、工位契约、Job 证据资产、长期授权、发现、预算和离线 `work` 周期。离线范围包括受限的任务派发、Run 和 Job 来源、已授权领域断言、结案、本地 SQLite 冷恢复及协议见证。通用常驻 Agent MCP、其他资产类型的准入与晋升、服务工位和付费执行的来源与供应商费用约束、远程 SQL 目标冷迁移及真实产品见证执行仍待实现。C10 和四格真实产品见证待验收。 [验收入口](../tools/harness.ts) · [M17 任务](tasks/M17-08.md) · [历史见证](journal/2026-11-24-m17-replay.md)
 
 ## 原始证据索引
 

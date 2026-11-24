@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { JobEvidenceAssetStore } from "./job-evidence-assets";
 import { AsyncRegistrySnapshots } from "./legacy/async-registry-snapshots";
 import { FactoryError } from "./legacy/errors";
 import { readGovernedRegistry } from "./legacy/registry-config";
@@ -9,7 +10,7 @@ import { LocalSecretProvider, type BlobProvider } from "./providers";
 import { AsyncProviderStateDatabase, asyncTableColumns, type AsyncStateDatabase } from "./state-database";
 import { createAsyncStorageProviders, type AsyncStorageProviders } from "./storage-factory";
 
-export const assetCommands = { asset: ["put FILE --by NAME"], knowledge: ["authorize ID --by NAME"] };
+export const assetCommands = { asset: ["put FILE --by NAME", "show ID"], knowledge: ["authorize ID --by NAME"] };
 
 export async function readAssetFactoryConfig(root: string) {
   try {
@@ -54,22 +55,29 @@ export async function withActiveAssetSnapshot<T>(db: AsyncStateDatabase, blob: B
   return snapshots.withSnapshot(active.commit, work);
 }
 
-export async function runAssetCli(root: string, scope: "asset" | "knowledge", target: string, by: string) {
+export async function runAssetCli(root: string, operation: "put" | "show" | "authorize", target: string, by?: string) {
   const environment = (await readAssetFactoryConfig(root))?.assets?.environment;
   if (!environment || typeof environment !== "object" || Array.isArray(environment) || !Object.keys(environment).length) {
     throw new FactoryError("ASSET_NOT_ENABLED", "在 factory.json 中配置 assets.environment 后才能登记与授权资产", { field: "assets.environment" });
   }
   let document: unknown;
-  if (scope === "asset") {
+  if (operation === "put") {
     try { document = JSON.parse(await readFile(target, "utf8")); }
     catch { throw new FactoryError("ASSET_INVALID", "无法读取资产 JSON 文件"); }
   }
   const storage = createAsyncStorageProviders({ root });
   const db = AsyncProviderStateDatabase.from(storage.state);
   try {
+    const evidence = new JobEvidenceAssetStore(db, root, storage.blob);
+    if (operation === "show") return await evidence.get(target);
+    if (!by) throw new FactoryError("ASSET_INVALID", "缺少宿主审计身份", { field: "by" });
+    if (operation === "put" && document && typeof document === "object" && "kind" in document && document.kind === "evidence") {
+      return await evidence.put(document, by, (transaction, serialized) =>
+        rejectKnownAssetSecrets(transaction, storage.secret, serialized + "\n" + JSON.stringify({ by, environment })));
+    }
     await rejectKnownAssetSecrets(db, storage.secret, JSON.stringify({ document, by, environment }));
     const authority = await ObjectiveContractAuthority.open(db);
-    if (scope === "asset") {
+    if (operation === "put") {
       if (document && typeof document === "object" && "kind" in document && document.kind === "objective") {
         return await authority.registerObjective(document, by);
       }

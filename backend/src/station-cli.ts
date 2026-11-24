@@ -278,12 +278,15 @@ export async function runStationCli(argv: string[]): Promise<number> {
     return 0;
   }
   if (scope === "asset" || scope === "knowledge") {
-    const expected = scope === "asset" ? "put" : "authorize";
     const [target, ...flags] = args;
-    if (operation !== expected || !target || target.startsWith("--") || options.registry || options.epoch || options.provider || options.localCommands) {
-      throw new CliUsageError(`Expected factory ${scope} ${expected} ${scope === "asset" ? "FILE" : "ID"} --by NAME`);
+    const action = scope === "asset" ? (operation === "put" || operation === "show" ? operation : undefined)
+      : (operation === "authorize" ? operation : undefined);
+    if (!action || !target || target.startsWith("--") || options.registry || options.epoch || options.provider || options.localCommands
+      || (operation === "show" && flags.length)) {
+      throw new CliUsageError(scope === "asset" ? "Expected factory asset put FILE --by NAME or asset show ID" : "Expected factory knowledge authorize ID --by NAME");
     }
-    const result = await runAssetCli(root, scope, target, required(readOptions(flags, ["--by"]), "--by"));
+    const by = action === "show" ? undefined : required(readOptions(flags, ["--by"]), "--by");
+    const result = await runAssetCli(root, action, target, by);
     console.log(canonicalJson(result));
     return 0;
   }

@@ -12,6 +12,7 @@ import type { ImprovementRequest, RuntimeControlRequest, RuntimeRevision } from 
 import { businessGraphMaterialIdentity, businessGraphSampleLimit, businessGraphSampleRefs, businessGraphSampleRows, mergeBusinessGraphInputs, runBusinessGraphShadow, type BusinessGraphInputChange, type BusinessGraphShadowReport } from "./business-graph-shadow";
 import { claimOfflineGraphPlan, graphShadowDeclarations, graphShadowFixtureDigest, prepareOfflineGraphPlan, type GraphShadowProviderApproval, type OfflineGraphEvidence, type OfflineGraphPlan, type ShadowOperatorCase } from "./business-graph-harness-shadow";
 import type { CtlResponse } from "./legacy/factoryctl";
+import type { HarnessCostReceipt } from "./harness";
 import type { DeepSeekCheckpointReceipt, DeepSeekCheckpointSource, DeepSeekCheckpointWriter } from "./deepseek-checkpoint-handoff";
 
 export const operatorHarnessWaitReasons: readonly string[] = ["operator-harness-not-configured", "operator-harness-mismatch"];
@@ -272,6 +273,11 @@ export class AsyncBusinessStore {
       );
       CREATE TABLE IF NOT EXISTS async_unit_checkpoint_handoff (
         unit_run_id TEXT PRIMARY KEY, state TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS async_harness_cost_receipts (
+        invocation_id VARCHAR(64) PRIMARY KEY, role VARCHAR(16) NOT NULL, owner_id VARCHAR(255) NOT NULL,
+        source VARCHAR(32) NOT NULL, official_session_id VARCHAR(128) NOT NULL,
+        amount_microusd BIGINT NOT NULL, created_at VARCHAR(64) NOT NULL
       );
       CREATE TABLE IF NOT EXISTS unit_secret_requests (
         unit_run_id TEXT NOT NULL, request_id TEXT NOT NULL, PRIMARY KEY (unit_run_id, request_id)
@@ -2128,6 +2134,36 @@ export class AsyncBusinessStore {
 
   async ownsForemanClaim(id: string, claimToken: string): Promise<boolean> {
     return Boolean(await this.db.query("SELECT id FROM foreman_outbox WHERE id=? AND status='claimed' AND claim_token=?").get(id, claimToken));
+  }
+
+  async recordHarnessCostReceipt(role: "foreman" | "operator", ownerId: string, claimId: string, receipt: HarnessCostReceipt): Promise<boolean> {
+    if (receipt.source !== "claude-cli-result" || !/^[a-z0-9_-]{1,128}$/i.test(receipt.sessionId)
+      || !Number.isSafeInteger(receipt.amountMicrousd) || receipt.amountMicrousd < 0) throw new Error("harness-cost-receipt-invalid");
+    const invocationId = createHash("sha256").update(json([role, ownerId, claimId])).digest("hex");
+    return this.atomic(async (db) => {
+      const local = this.dbDialect === "sqlite";
+      if (this.dbDialect === "sqlite") {
+        if (role === "foreman") await db.query("UPDATE foreman_outbox SET status=status WHERE id=?").run(ownerId);
+        else await db.query("UPDATE unit_runs SET status=status WHERE id=?").run(ownerId);
+      }
+      const claimQuery = role === "foreman"
+        ? local ? "SELECT id FROM foreman_outbox WHERE id=? AND status='claimed' AND claim_token=?"
+          : "SELECT id FROM foreman_outbox WHERE id=? AND status='claimed' AND claim_token=? FOR UPDATE"
+        : local ? "SELECT id FROM unit_runs WHERE id=? AND status='running' AND session_id=?"
+          : "SELECT id FROM unit_runs WHERE id=? AND status='running' AND session_id=? FOR UPDATE";
+      const owner = await db.query(claimQuery).get(ownerId, claimId);
+      if (!owner) return false;
+      const previous = await db.query<{ source: string; official_session_id: string; amount_microusd: number | bigint | string }>(
+        "SELECT source,official_session_id,amount_microusd FROM async_harness_cost_receipts WHERE invocation_id=?").get(invocationId);
+      if (previous) {
+        if (previous.source !== receipt.source || previous.official_session_id !== receipt.sessionId
+          || Number(previous.amount_microusd) !== receipt.amountMicrousd) throw new Error("harness-cost-receipt-conflict");
+        return true;
+      }
+      await db.query("INSERT INTO async_harness_cost_receipts(invocation_id,role,owner_id,source,official_session_id,amount_microusd,created_at) VALUES (?,?,?,?,?,?,?)")
+        .run(invocationId, role, ownerId, receipt.source, receipt.sessionId, receipt.amountMicrousd, this.timestamp());
+      return true;
+    });
   }
 
   async saveForemanExecutionSession(id: string, claimToken: string, sessionId: string): Promise<boolean> {

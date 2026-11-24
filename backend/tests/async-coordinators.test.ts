@@ -19,6 +19,54 @@ function processFor(lines: string[]) {
   };
 }
 
+test("persists one Claude CLI cost receipt per owned Foreman or Operator invocation", async () => {
+  const store = await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" })));
+  const sessionId = "claude-fixture-session";
+  const result = (cost?: number) => JSON.stringify({ type: "result", session_id: sessionId, total_cost_usd: cost });
+  let foremanInvocations = 0;
+  const foreman = new AsyncForemanCoordinator({ store, spawn: () => processFor([
+    JSON.stringify({ role: "assistant", content: "已完成" }),
+    result([0.010515, 0.010515, undefined][foremanInvocations++]),
+  ]) });
+  const operator = new AsyncOperatorCoordinator({ store, spawn: () => processFor([
+    JSON.stringify({ type: "mao.record", kind: "report", ref: "material://receipt", summary: "Delivered" }),
+    result(0),
+  ]) });
+  try {
+    await store.saveHarnessProfile({ role: "foreman", runtime: "claude-code", model: "fixture" });
+    await store.saveHarnessProfile({ role: "operator", runtime: "claude-code", model: "fixture" });
+    const system = await store.createBusinessSystem({ name: "Harness receipts" });
+    const project = await store.createProject({ businessSystemId: system.id, name: "Fixture" });
+    await store.createBusinessUnit({ id: "fixture-cost", businessSystemId: system.id, projectId: project.id, kind: "operator", name: "Operator", status: "ready", metadata: {} });
+    const foremanIds: string[] = [];
+    for (const body of ["first", "second", "without a result cost"]) {
+      const { envelope } = await store.enqueueForemanTalk({ body });
+      foremanIds.push(envelope.id);
+      await foreman.dispatch(envelope.id);
+      expect((await store.getForemanMessage(envelope.id))?.status).toBe("done");
+    }
+    const run = await store.createBusinessRun({ businessSystemId: system.id });
+    await operator.dispatch(run.id);
+    const [unit] = await store.listUnitRuns(run.id);
+    expect(unit?.status).toBe("completed");
+    const records = await store.db.query<{ invocation_id: string; role: string; owner_id: string; source: string; official_session_id: string; amount_microusd: number }>(
+      "SELECT invocation_id,role,owner_id,source,official_session_id,amount_microusd FROM async_harness_cost_receipts ORDER BY role,owner_id").all();
+    expect(records).toHaveLength(3);
+    expect(new Set(records.map(({ invocation_id }) => invocation_id)).size).toBe(3);
+    expect(records.every((entry) => entry.source === "claude-cli-result" && entry.official_session_id === sessionId)).toBe(true);
+    for (const ownerId of foremanIds.slice(0, 2)) {
+      expect(records.find(({ owner_id }) => owner_id === ownerId)).toMatchObject({ role: "foreman", amount_microusd: 10515 });
+    }
+    expect(records.find(({ role }) => role === "operator")).toMatchObject({ owner_id: unit!.id, amount_microusd: 0 });
+    expect(await store.recordHarnessCostReceipt("operator", unit!.id, unit!.sessionId!, {
+      source: "claude-cli-result", sessionId, amountMicrousd: 1,
+    })).toBe(false);
+  } finally {
+    await Promise.all([foreman.close(), operator.close()]);
+    await store.close();
+  }
+});
+
 test("async app wakes the built-in Foreman coordinator after profile configuration", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-async-coordinator-"));
   const app = createAsyncApp({
