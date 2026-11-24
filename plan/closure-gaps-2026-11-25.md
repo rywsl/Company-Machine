@@ -17,6 +17,7 @@
 | 固定版本 MySQL 复验 | 通过 | 同一提交 `3ee78e7`、官方 Bun 1.4.5、MySQL 8.4.13 TLS。空库与同库复跑均通过 54 项检查、52 条业务路径，迁移摘要一致，零失败及跳过。证据 `execution/mysql-fresh-3ee78e7-bun145.json`、`execution/mysql-repeat-3ee78e7-bun145.json`。 |
 | 远程 SQL 状态和指标 | 通过 | PostgreSQL 16.16 和 MySQL 8.4.13 上用只读账号运行 `factory status`、`factory metrics`。两条命令读取远程工厂的租约、治理、费用和告警，费用按来源去重，告警状态退出 1，指标导出退出 0，未创建本地数据库。证据 `execution/postgres-readonly-status.json`、`execution/mysql-readonly-status.json`。 |
 | 远程 Registry ChangeSet 推进 | 夹具通过 | PostgreSQL 16.16 和 MySQL 8.4.13 在异步运行表已存在时执行 `draft → verified → shadow → active`，数据库及 Git 活动指针一致。两套独立连接还验证竞争、租约到期接手和阻止旧持有者提交。契约与影子使用非模型夹具。证据 `execution/postgres-stage-lease.json`、`execution/mysql-stage-lease.json`。 |
+| Registry 已验收阶段后台推进 | 回归通过 | `factory governance continue` 只推进通过影子的变更、当前金丝雀和未完成观察的活动版本。独立进程入口验证租约互斥、样本不足时等待、推广、Git 引用修复和 SLO 失败回滚。部署提供由管理员在单个 Registry 节点启用的定时器。 [部署说明](../deploy/README.md) · [治理回归](../backend/tests/changesets.test.ts) |
 | Windows MySQL 生产直启 | 通过 | 同一 MySQL 8.4.13 TLS 端口及独立空库，Bun 1.3.14 在启动时超时，官方 Bun 1.4.5 通过健康检查并正常退出。1.4.5 真生产治理验证覆盖远程 epoch、后台恢复、Gate、封存下载和 ChangeSet 撤回。证据 `execution/mysql-windows-bun-version-comparison.json`、`execution/mysql-governed-upgraded-bun-remediation.json`。 |
 | Web 业务流程 | 通过 | 异步真实 Chromium 覆盖厂区范围和 SSE、失败工位定位、草稿发布与回滚、Bearer 下载、原 TAR 上传、不同目标厂区以及买方验收。API 回归校验业务包 CAS 字节一致及截断包拒绝。证据 `operator/verify-web-patch-browser.txt`、`operator/verify-web-package-browser.txt`。 |
 | 本地同步画布 | 通过 | Chromium 在本地 SQLite 同步入口发布两版，回滚后恢复首版图并获得独立发布 ID。同步及异步的业务包导出保留生效图，买方从自己的发布记录开始。证据 `operator/verify-web-sync-graph-browser.txt`。 |
@@ -39,7 +40,7 @@
 | ZCode 原生 CLI | 夹具通过 | 官方桌面包 4.0.0 内置 CLI 0.18.0。异步生产入口完成 Web 验证、Operator 开单和 Gate 封存，独立 CLI 进程续接同一会话。三次 OpenAI 兼容 HTTP 请求的认证头、路径和模型均匹配，持久会话文件未检出夹具密钥。证据 `acp-other/zcode-0.18.0-production-results.json`。 |
 | ZCode 生产凭据到产物 | 通过 | 官方 CLI 0.18.0 通过异步生产入口和项目 Vault 调用 DashScope `qwen-plus`，Run 完成并封存一项产物。证据 `acp-other/zcode-dashscope-production.json`。 |
 | Qwen 生产凭据到产物 | 通过 | 原生 Qwen 0.28.4 在 `backend/src/index.ts` 生产模式通过项目密钥接入 DashScope `qwen-plus`，Run 结束并封存一项产物。隔离环境首次认证需要显式 `--auth-type openai`，官方 `result` 已成功时，等待进程退出仍可能触发会话超时。合成供应商另验证 HTTP 路径、模型和注入的认证头。证据 `acp-other/qwen-dashscope-production.json`、`acp-other/qwen-loopback-production.json`。 |
-| Kimi 容器的凭据与 ACP 参数 | 夹具通过 | 官方 Kimi 0.28.1 从 Web 验证和 Operator 开单进入 Linux 容器。临时只读 TOML 注入凭据。ACP 根据声明将通用强度映射到 `thinking=on`，保留显式开关。经实际 TLS egress relay 发出的两次请求均匹配认证、路径及模型，Run 完成并清理临时凭据文件。证据 `execution/kimi-container-production-tls-verified.json`。 |
+| Kimi 容器的凭据与 ACP 参数 | 夹具通过 | 官方 Kimi 0.28.1 从 Web 验证和 Operator 开单进入 Linux 容器。临时只读 TOML 注入凭据。ACP 根据声明将通用强度映射到 `thinking=on`，保留显式开关。实际 TLS egress relay 上的两次请求均匹配认证、路径及模型。Run 完成，产物关联到 UnitRun，夹具预置文件下载返回 200 且字节一致，临时凭据文件已清理。证据 `execution/kimi-container-production-delivery-final.json`、`execution/kimi-container-config-cleanup.json`。 |
 
 ## 生产入口与数据库
 
@@ -140,7 +141,7 @@
 - **Foreman 恢复边界。** 厂区及项目轮次从持久消息重建上下文，原生会话游标当前仅在全局轮次保存。邮箱 `business.run` 以同一请求 ID 重放时返回原 Run，其他邮箱写操作仍缺通用持久回执和重放去重。Registry 按精确 inbox 接管，资源修复结果由重派后的业务检查判定。 [Foreman 协调器](../backend/src/async-coordinators.ts) · [邮箱](../backend/src/foreman-mailbox.ts)
 - **供应商与角色覆盖。** DeepSeek 官方服务通过 Foreman 和 Operator 两条实测，Qwen、Pi 和 ZCode 通过 DashScope Operator 实测。Kimi 的真实二进制使用本地供应商夹具，真实 Kimi 上游待验收。Pi 自定义 Base URL 容器已验证同一 Linux 主机的只读挂载和 HTTPS egress。ZCode 容器路径取决于部署方提供的 Registry 运行时。机器环境中曾映射的另一枚 DeepSeek AK 已实测获得上游 401。 [Harness 声明](../backend/src/harness.ts) · [凭据解析](../backend/src/foreman-credentials.ts)
 - **治理范围。** 普通业务图发布具备物料路由回放和基于合成输入的离线 Harness 验收。连接外部供应商的影子执行还缺隔离推理通道及受控输入。Registry ChangeSet 负责 Registry 文件的 GoldenSet、影子执行和签核。 [普通图发布回归](../backend/tests/business-graph-harness-shadow.test.ts) · [Registry ChangeSet 回归](../backend/tests/changesets.test.ts)
-- **Registry 自治推进。** 共享数据库的 ChangeSet CLI 推进和金丝雀路由已验证。后台恢复循环尚未触发阶段推进和独立复核。 [阶段命令](../backend/src/changeset-cli.ts) · [生产恢复](../backend/src/async-server.ts) · [自治契约](../spec/system/autonomy.md)
+- **Registry 独立复核。** 已验收阶段可由定时器执行。自动签发独立复核任务、按精确变更和运行时授权，以及可独立审计的复核回执仍待实现。 [阶段命令](../backend/src/changeset-cli.ts) · [自治契约](../spec/system/autonomy.md)
 - **M17 历史门。** 活动 Bun 路径尚缺冻结规范定义的持久目标周期、可信执行来源和目标计划、派工、评价接口。已退役的 Python 见证器也缺活动替代。原 C10 与四格真实产品见证仍待验收，现有标准命令不覆盖这些门槛。 [验收入口](../tools/harness.ts) · [M17 任务](tasks/M17-08.md) · [历史见证](journal/2026-11-24-m17-replay.md)
 
 ## 原始证据索引

@@ -14,19 +14,22 @@ type GovernanceCliOptions = {
   provider?: () => ContainerProvider | Promise<ContainerProvider>;
 };
 
-export const changesetCommands = { governance: ["tick", "safe-mode"], changeset: [
+export const changesetCommands = { governance: ["tick", "continue", "safe-mode"], changeset: [
   "propose FILE --commit COMMIT --by ACTOR", "ls [--state STATE]", "show ID", "advance ID",
   "review ID --runtime RUNTIME --verdict approve|deny --by ACTOR [--note TEXT]", "withdraw ID --by ACTOR",
 ] };
 
 export async function runGovernanceCli(context: Context, operation: string, args: string[], options: GovernanceCliOptions = {}): Promise<number> {
   if (args.length || !changesetCommands.governance.includes(operation)) {
-    throw new FactoryError("CLI_USAGE", "governance expects tick or safe-mode");
+    throw new FactoryError("CLI_USAGE", "governance expects tick, continue, or safe-mode");
   }
   const epochs = await EpochStore.open(context, options);
-  const result = operation === "safe-mode"
-    ? new GovernanceSafeMode(context).current()
-    : await new ChangeSetStages(new ChangeSetStore(context, epochs), { provider: options.provider }).tick();
+  if (operation === "safe-mode") {
+    console.log(canonicalJson(new GovernanceSafeMode(context).current()));
+    return 0;
+  }
+  const stages = new ChangeSetStages(new ChangeSetStore(context, epochs), { provider: options.provider });
+  const result = operation === "continue" ? await stages.continueAccepted() : await stages.tick();
   console.log(canonicalJson(result));
   return 0;
 }

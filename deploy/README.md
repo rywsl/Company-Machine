@@ -43,3 +43,18 @@ curl --fail http://127.0.0.1:3000/readyz
 ```
 
 `mao-control-plane.Containerfile` remains available for building a portable Web image. Running the full control plane inside a container requires an explicit host-path mapping design for Podman and local project mounts. The service unit above is the production path for the complete business workflow.
+
+## Registry rollout continuation
+
+Enable the timer on one host per factory, where `factory governance tick` can already use the configured Registry, state database and blob storage. Run it as the same user as the control plane. The timer uses the deployed `FACTORY_ROOT` and reads its Registry location from `factory.json`. SQLite uses `FACTORY_ROOT/factory.db`. PostgreSQL and MySQL use the existing governance CLI database clients and the connection configuration in `control-plane.env`.
+
+The timer runs `factory governance continue` after each inactive interval. It advances accepted shadows, applies canary SLO decisions, and completes or rolls back releases during observation. Administrators use the existing proposal, review and shadow commands to enter that flow. The per-ChangeSet lease coordinates the timer with manual commands. After an interruption, the next invocation reconciles Git refs with the database and can continue once the old lease expires.
+
+```bash
+cp deploy/mao-governance-continuation.service deploy/mao-governance-continuation.timer ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now mao-governance-continuation.timer
+systemctl --user list-timers mao-governance-continuation.timer
+```
+
+To stop scheduling while the current invocation finishes, run `systemctl --user disable --now mao-governance-continuation.timer`. Read stage transitions with `factory changeset show ID` and timer execution with `journalctl --user -u mao-governance-continuation.service`.

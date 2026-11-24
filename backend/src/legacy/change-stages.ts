@@ -17,12 +17,22 @@ import type { Snapshot } from "./snapshot";
 import { ServiceGateway } from "./service-gateway";
 
 type Data = Record<string, unknown>;
+type AdvanceMode = "manual" | "tick" | "continue";
 type Options = {
   provider?: () => ContainerProvider | Promise<ContainerProvider>;
   contracts?: (snapshot: Snapshot) => VerificationContracts | Promise<VerificationContracts>;
   shadow?: ShadowExecution;
   timeoutSeconds?: number;
 };
+
+function observationPending(report: Data): boolean {
+  return report.stage !== "observe" || (report.ok !== true && report.ok !== 1);
+}
+
+function continuationPending(state: string, report: Data): boolean {
+  return (state === "shadow" && report.ok === true) || state === "canary" ||
+    (state === "active" && observationPending(report));
+}
 
 export class ChangeSetStages {
   private readonly safeMode: GovernanceSafeMode;
@@ -40,14 +50,12 @@ export class ChangeSetStages {
     ).all().filter((row) => {
       if (["draft", "verifying", "verified", "shadow", "canary"].includes(row.state)) return true;
       if (row.state !== "active") return false;
-      try {
-        const report = JSON.parse(row.report) as Record<string, unknown>;
-        return !(report.stage === "observe" && (report.ok === true || report.ok === 1));
-      } catch { return true; }
+      try { return observationPending(object(JSON.parse(row.report))); }
+      catch { return true; }
     });
     const changed: ChangeSet[] = [];
     for (const { id } of rows) {
-      const advanced = await this.advanceOne(id, true);
+      const advanced = await this.advanceOne(id, "tick");
       if (advanced) changed.push(advanced);
     }
     const epoch = this.store.epochs.pointers().active;
@@ -69,20 +77,37 @@ export class ChangeSetStages {
     return changed;
   }
 
-  async advance(id: string): Promise<ChangeSet> {
-    return (await this.advanceOne(id, false))!;
+  async continueAccepted(): Promise<ChangeSet[]> {
+    // Retry Git mirror updates even if a prior invocation committed a terminal
+    // stage before it could publish the refs.
+    await this.store.epochs.syncRefs();
+    const rows = this.store.context.db.query<{ id: string; state: string; report: string }>(
+      "SELECT id,state,report FROM changesets WHERE state IN ('shadow','canary','active') ORDER BY id",
+    ).all();
+    const changed: ChangeSet[] = [];
+    for (const { id, state, report } of rows) {
+      if (!continuationPending(state, object(JSON.parse(report)))) continue;
+      const advanced = await this.advanceOne(id, "continue");
+      if (advanced) changed.push(advanced);
+    }
+    return changed;
   }
 
-  private async advanceOne(id: string, fromTick: boolean): Promise<ChangeSet | undefined> {
+  async advance(id: string): Promise<ChangeSet> {
+    return (await this.advanceOne(id, "manual"))!;
+  }
+
+  private async advanceOne(id: string, mode: AdvanceMode): Promise<ChangeSet | undefined> {
     const lease = ChangeStageLease.acquire(this.store.context.db, id);
     if (!lease) {
-      if (fromTick) return;
+      if (mode !== "manual") return;
       throw new FactoryError("CHANGESET_STATE_INVALID", "变更已有推进进程", { id });
     }
     try {
       const before = this.store.get(id);
-      const after = await this.advanceLocked(lease, before, fromTick);
-      if (!fromTick || (after && (after.state !== before.state || canonicalJson(after.report) !== canonicalJson(before.report)))) return after;
+      if (mode === "continue" && !continuationPending(before.state, before.report)) return;
+      const after = await this.advanceLocked(lease, before, mode !== "manual");
+      if (mode === "manual" || (after && (after.state !== before.state || canonicalJson(after.report) !== canonicalJson(before.report)))) return after;
     } finally {
       lease.close();
     }
