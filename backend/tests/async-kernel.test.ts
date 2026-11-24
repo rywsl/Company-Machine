@@ -360,9 +360,39 @@ test("selects the governed canary and fires the active Registry triggers once", 
     // A database written by an older governance CLI can have events beyond the counter.
     await database.query("INSERT INTO events(seq,id,at,kind,data) VALUES (?,?,?,?,?)")
       .run(100, "legacy-epoch-event", store.timestamp(), "epoch.pointer", "{}");
-    expect(await kernel.pin(configured, { inputs: { note: "material://canary" } })).toMatchObject({ epoch: candidate });
+    const canaryPin = await kernel.pin(configured, { inputs: { note: "material://canary" } });
+    expect(canaryPin).toMatchObject({ epoch: candidate });
+    const runInput = { businessSystemId: system.id, metadata: { kernel: canaryPin }, dispatch: false };
+    const admitted = await store.createBusinessRunResult({ ...runInput, idempotencyKey: "admitted-canary" });
+    expect(admitted.run.metadata.kernel).toMatchObject({ epoch: candidate });
+    expect(admitted.run.metadata.kernel).not.toHaveProperty("registry_route");
+    const ingress = await store.createIngressRequest({
+      routeId: "fixture-ingress", businessSystemId: system.id, projectId: "fixture-project",
+      status: "materializing", materialRef: "material://canary", bodySize: 0,
+      targetBinding: { route: "fixture", kernel: canaryPin },
+    });
     await database.query("UPDATE changesets SET state=?").run("shadow");
-    expect(await kernel.pin(configured)).toMatchObject({ epoch: active });
+    await expect(store.createBusinessRunResult({ ...runInput, idempotencyKey: "stale-canary" })).rejects.toMatchObject({ code: "REGISTRY_ROUTE_CHANGED" });
+    expect(await store.createBusinessRunResult({ ...runInput, idempotencyKey: "admitted-canary" })).toEqual({ run: admitted.run, duplicate: true });
+    expect(await store.enqueueStagedIngressRequest(ingress.id)).toMatchObject({ created: false, request: { status: "failed", error: "REGISTRY_ROUTE_CHANGED" } });
+    expect(await store.listStagedIngressRequestIds()).not.toContain(ingress.id);
+    expect(await store.listBusinessRuns(system.id)).toHaveLength(1);
+    const activePin = await kernel.pin(configured);
+    expect(activePin).toMatchObject({ epoch: active });
+    const inbox = (await store.enqueueForemanTalk({ body: "Open the current Registry Run" })).envelope;
+    await store.claimForemanMessage(inbox.id, "claimed");
+    const request = { id: "start", digest: "fixed" };
+    const start = () => store.applyForemanMailboxWrite(inbox.id, "claimed", request, async (scoped) => {
+      const pin = await kernel!.pin(configured, { database: scoped.db });
+      const result = await scoped.createBusinessRunResult({ ...runInput, metadata: { kernel: pin } }, inbox.id);
+      return { id: request.id, ok: true, result: result.run, error: null };
+    });
+    const fromForeman = await start();
+    expect(fromForeman).toMatchObject({ ok: true, result: { trigger: "foreman", metadata: { kernel: { epoch: active } } } });
+    await database.query("UPDATE changesets SET state=?").run("canary");
+    expect(await start()).toEqual(fromForeman);
+    await expect(store.createBusinessRunResult({ ...runInput, metadata: { kernel: activePin } })).rejects.toMatchObject({ code: "REGISTRY_ROUTE_CHANGED" });
+    await database.query("UPDATE changesets SET state=?").run("shadow");
     const file = join(registry, "bean.txt");
     await Bun.write(file, "note\n");
     const bean = await kernel.warehouse.add({ type: "note.text@1.0", files: { "note.txt": file } });

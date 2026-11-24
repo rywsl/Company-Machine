@@ -464,16 +464,25 @@ test("createAsyncApp replays a BusinessRun by external and idempotency identity"
     const systemResponse = await app.fetch(new Request("http://localhost/api/async/business-systems", { method: "POST", body: JSON.stringify({ name: "Idempotent runs" }) }));
     const system = await systemResponse.json() as { id: string };
     await app.fetch(new Request(`http://localhost/api/async/business-systems/${system.id}/units`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: "idempotent-operator", kind: "operator", name: "Idempotent operator", status: "ready" }) }));
-    const makeRun = () => app.fetch(new Request(`http://localhost/api/async/business-systems/${system.id}/runs`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ external_id: "provider-event-1", idempotency_key: "provider-key-1", trigger: "webhook" }) }));
+    const makeRun = () => app.fetch(new Request(`http://localhost/api/async/business-systems/${system.id}/runs`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({
+      external_id: "provider-event-1", idempotency_key: "provider-key-1", trigger: "webhook",
+      metadata: { kernel: { epoch: "supplied-candidate", registry_route: {} }, registry_route: {}, legacy_run_id: "supplied-run" },
+    }) }));
     const first = await makeRun();
     const second = await makeRun();
-    const firstBody = await first.json() as { id: string; idempotent_replay?: boolean; externalId?: string };
+    const firstBody = await first.json() as { id: string; idempotent_replay?: boolean; externalId?: string; metadata: Record<string, unknown> };
     const secondBody = await second.json() as { id: string; idempotent_replay?: boolean; externalId?: string };
     expect(first.status).toBe(202);
+    expect(firstBody.metadata).toEqual({});
     expect(second.status).toBe(200);
     expect(secondBody.id).toBe(firstBody.id);
     expect(secondBody.idempotent_replay).toBe(true);
     expect(secondBody.externalId).toBe("provider-event-1");
+    const store = await app.store;
+    await store.updateBusinessSystemMetadata(system.id, { portability: { state: "needs_acceptance" } });
+    const replayDuringAcceptance = await makeRun();
+    expect(replayDuringAcceptance.status).toBe(200);
+    expect(await replayDuringAcceptance.json()).toMatchObject({ id: firstBody.id, idempotent_replay: true });
     expect(dispatches).toBe(1);
   } finally { await app.shutdown(); rmSync(root, { recursive: true, force: true }); }
 });

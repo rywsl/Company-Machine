@@ -6,6 +6,7 @@ import { compileDynamicRunPlan } from "./legacy/dynamic-switch";
 import { PodmanError, type ContainerProvider } from "../runtime/podman";
 import { Approvals, type ApprovalStatus } from "./legacy/approvals";
 import { assetCommands, runAssetCli } from "./asset-cli";
+import { objectiveCommands, runObjectiveCli } from "./objective-cli";
 import { JobCache, cacheableRoles, type InvalidationScope } from "./legacy/cache";
 import { ContractRunner, type ContractKind, type ContractResult } from "./legacy/contract";
 import { ReceiptStore } from "./legacy/connectors";
@@ -42,6 +43,7 @@ type Options = {
 
 const commands = {
   ...assetCommands,
+  ...objectiveCommands,
   ...connectorCommands,
   ...changesetCommands,
   ...epochCommands,
@@ -256,6 +258,21 @@ export async function runStationCli(argv: string[]): Promise<number> {
   const registry = options.registry ?? process.env.FACTORY_REGISTRY ?? "registry";
   if (scope === "backup") return await runBackupCli(operation, args, root, options);
   if (scope === "gateway") return await runGatewayCli(operation, args);
+  if (scope === "objective") {
+    if (options.registry || options.epoch || options.provider || options.localCommands) throw new CliUsageError("objective uses the configured state and active Registry");
+    const [id, ...flags] = args;
+    if (operation === "ls" && !args.length) console.log(canonicalJson(await runObjectiveCli(root, operation, "", {})));
+    else if (operation === "show" && id && !id.startsWith("--") && !flags.length) console.log(canonicalJson(await runObjectiveCli(root, operation, id, {})));
+    else if ((operation === "authorize" || operation === "pause" || operation === "resume" || operation === "revoke") && id && !id.startsWith("--")) {
+      const allowed = operation === "authorize" ? ["--by", "--grant"] : operation === "resume" ? ["--by"] : ["--by", "--reason"];
+      const parsed = readOptions(flags, allowed);
+      console.log(canonicalJson(await runObjectiveCli(root, operation, id, {
+        by: required(parsed, "--by"), file: operation === "authorize" ? required(parsed, "--grant") : undefined,
+        reason: operation === "pause" || operation === "revoke" ? required(parsed, "--reason") : undefined,
+      })));
+    } else throw new CliUsageError("Unknown or incomplete objective command");
+    return 0;
+  }
   if (scope === "asset" || scope === "knowledge") {
     const expected = scope === "asset" ? "put" : "authorize";
     const [target, ...flags] = args;
