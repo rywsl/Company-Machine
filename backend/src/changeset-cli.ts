@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { loadDocuments } from "../mrl/factory/yamlio";
 import type { ContainerProvider } from "../runtime/podman";
+import { ChangeSetReviewer } from "./legacy/change-review";
 import { ChangeSetStages } from "./legacy/change-stages";
 import { GovernanceSafeMode } from "./legacy/change-rollout";
 import { ChangeSetStore } from "./legacy/changesets";
@@ -14,21 +15,27 @@ type GovernanceCliOptions = {
   provider?: () => ContainerProvider | Promise<ContainerProvider>;
 };
 
-export const changesetCommands = { governance: ["tick", "continue", "safe-mode"], changeset: [
+export const changesetCommands = { governance: ["tick", "continue", "review-once", "safe-mode"], changeset: [
   "propose FILE --commit COMMIT --by ACTOR", "ls [--state STATE]", "show ID", "advance ID",
   "review ID --runtime RUNTIME --verdict approve|deny --by ACTOR [--note TEXT]", "withdraw ID --by ACTOR",
 ] };
 
 export async function runGovernanceCli(context: Context, operation: string, args: string[], options: GovernanceCliOptions = {}): Promise<number> {
   if (args.length || !changesetCommands.governance.includes(operation)) {
-    throw new FactoryError("CLI_USAGE", "governance expects tick, continue, or safe-mode");
+    throw new FactoryError("CLI_USAGE", "governance expects tick, continue, review-once, or safe-mode");
   }
   const epochs = await EpochStore.open(context, options);
   if (operation === "safe-mode") {
     console.log(canonicalJson(new GovernanceSafeMode(context).current()));
     return 0;
   }
-  const stages = new ChangeSetStages(new ChangeSetStore(context, epochs), { provider: options.provider });
+  const changesets = new ChangeSetStore(context, epochs);
+  if (operation === "review-once") {
+    const result = await new ChangeSetReviewer(changesets).runOnce();
+    console.log(canonicalJson(result));
+    return result?.state === "failed" ? 1 : 0;
+  }
+  const stages = new ChangeSetStages(changesets, { provider: options.provider });
   const result = operation === "continue" ? await stages.continueAccepted() : await stages.tick();
   console.log(canonicalJson(result));
   return 0;

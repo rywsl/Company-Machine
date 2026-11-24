@@ -402,6 +402,27 @@ contract（两种角色相同）：
 
 模型取 `config.models[引用]`。
 
+#### Bun 的独立复核入口
+
+在 Registry 主机运行 `factory governance review-once`。命令按 ChangeSet ID 和管理员配置的复核运行时顺序，领取一项等待复核的已验证变更。显式配置为人工或自动签核的级别，以及 `autonomy.mode=bypass`，均跳过复核领取。
+
+`factory.json` 的 `governance.reviewers` 可配置如下。镜像使用实际的固定摘要，`credential_env` 指向宿主环境中的复核专用凭据。
+
+```json
+{
+  "runtime": "claude-code@1",
+  "model": "qualified-review-model",
+  "image": "registry.example/reviewer@sha256:<digest>",
+  "base_url": "https://review-provider.example/v1",
+  "credential_env": "MAO_REVIEWER_CLAUDE_API_KEY",
+  "timeout_s": 600
+}
+```
+
+复核运行时必须与提出者不同，是 active 和候选快照中内容一致的 `agent-cli`，并允许指定模型。本入口使用受支持的官方容器 Harness。会话仅挂载两个只读 Registry 快照及本次提交邮箱。通过该邮箱提交的 `review_submit` 参数是 `changeset_id`、`commit`、`verdict` 和 `note`。服务端从领取记录确定 runtime 和提交者。
+
+数据库按 ChangeSet、复核运行时和尝试次数记录每次领取。领取和投票都验证阶段租约及候选提交。投票与票据关闭同事务提交。失效的运行记录在下一次领取时标记为 `interrupted`。失败或中断后，同一运行时最多尝试三次，分别等待 30 秒和 60 秒再重试。等待期间可以领取其他合格复核。命令返回本次尝试结果，当前没有任务时返回 `null`。退出 1 表示本次运行未提交复核。
+
 ### 5.3 命令行与 MCP
 
 argv 是 `build_runtime_invocation` 的结果，按 4.6 追加 MCP 参数。会话不经过 shell。值守不解析 CLI 的私有参数，也不按 runtime 名字写特例：差异只来自 runtime 文档的 `invoke` 与 `invoke.mcp`。

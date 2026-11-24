@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runChangeSetCli } from "../src/changeset-cli";
@@ -9,6 +9,7 @@ import { diffChangeFacts, scoreChangeRisk } from "../src/legacy/change-facts";
 import { ChangeSetStore } from "../src/legacy/changesets";
 import { ChangeStageLease, initChangeStageLeases } from "../src/legacy/change-stage-lease";
 import { ChangeSetStages } from "../src/legacy/change-stages";
+import { ChangeSetReviewer } from "../src/legacy/change-review";
 import type { VerificationContracts } from "../src/legacy/change-verification";
 import { ContractRunner } from "../src/legacy/contract";
 import { Context } from "../src/legacy/context";
@@ -30,7 +31,7 @@ async function git(root: string, ...args: string[]): Promise<string> {
   return output.trim();
 }
 
-async function world() {
+async function world(prepareRegistry?: (registry: string) => void) {
   const root = mkdtempSync(join(tmpdir(), "mao-changeset-"));
   const context = Context.open(root, { clock: new FakeClock(new Date("2026-11-10T00:00:00Z")), ids: new CounterIds() });
   const registry = join(root, "registry");
@@ -38,6 +39,7 @@ async function world() {
   const close = () => { context.close(); rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 }); };
   try {
     cpSync("tests/fixtures/registry-m2", registry, { recursive: true });
+    prepareRegistry?.(registry);
     await git(registry, "init", "--initial-branch=main", "--template=");
     await git(registry, "add", ".");
     await git(registry, "commit", "-m", "Initial Registry");
@@ -434,6 +436,121 @@ test("governance continue advances accepted stages and resumes Git refs without 
     expect(w.epochs.pointers()).toEqual({ active: w.base, candidate: null, previous: draft.commit });
     expect(await git(w.registry, "rev-parse", "refs/factory/active")).toBe(w.base);
   } finally { w.close(); }
+});
+
+test("supervised Registry review binds the isolated mailbox to the approved runtime and exact commit", { timeout: 120_000 }, async () => {
+  const w = await world((registry) => {
+    const template = readFileSync(join(registry, "runtimes/fake-agent.yaml"), "utf8");
+    for (const name of ["codex", "claude-code"]) {
+      writeFileSync(join(registry, "runtimes", `${name}.yaml`), template.replace("name: fake-agent,", `name: ${name},`));
+    }
+  });
+  const credentialEnv = "MAO_REVIEWER_ACCEPTANCE_KEY";
+  const credential = "fixture-reviewer-credential";
+  const previousCredential = process.env[credentialEnv];
+  process.env[credentialEnv] = credential;
+  try {
+    const profile = { image: "reviewer@sha256:" + "1".repeat(64), model: "fake-model-1", base_url: "https://example.test/v1", credential_env: credentialEnv, timeout_s: 10 };
+    const config = (mode: "review" | "human") => writeFileSync(join(w.root, "factory.json"), JSON.stringify({
+      autonomy: { changesets: { T2: mode } },
+      governance: { registry: "registry", reviewers: [{ runtime: "codex@1", ...profile }, { runtime: "claude-code@1", ...profile }] },
+    }));
+    config("human");
+    const path = "machines/toolbox/machine.yaml";
+    const machine = readFileSync(join(w.registry, path), "utf8");
+    const source = await commitFile(w.registry, path, machine + "\n---\n" + machine.replace("version: 1", "version: 2").replace("09b42648636a8405", "19b42648636a8405"));
+    const change = await w.changesets.propose(document(w.base, {
+      changes: [{ op: "upsert", kind: "Machine", name: "toolbox" }],
+    }), source, { by: "codex@1" });
+    const stage = new ChangeSetStages(w.changesets, { contracts: () => contracts("pass") });
+    expect(await stage.advance(change.id)).toMatchObject({ state: "verified", reviews_required: 1 });
+    const submit = async (mailbox: string, n: number, args: Record<string, unknown>) => {
+      const id = "r-" + n.toString(16).padStart(32, "0");
+      const req = join(mailbox, "requests", id + ".json");
+      const res = join(mailbox, "responses", id + ".json");
+      writeFileSync(req + ".part", JSON.stringify({ id, op: "review_submit", args }));
+      renameSync(req + ".part", req);
+      for (let wait = 0; wait < 100 && !existsSync(res); wait++) await new Promise((resolve) => setTimeout(resolve, 10));
+      return JSON.parse(readFileSync(res, "utf8"));
+    };
+    let launches = 0;
+    const worker = new ChangeSetReviewer(w.changesets, (reviewer) => ({
+      async start(request) {
+        launches++;
+        expect(reviewer.runtime).toBe("claude-code@1");
+        expect(request.projectSources).toEqual([
+          { source: (await w.epochs.materialize(w.base)).root, index: 1 },
+          { source: (await w.epochs.materialize(change.commit)).root, index: 2 },
+        ]);
+        expect(request.containerImage).toBe(profile.image);
+        const mailbox = request.operatorMailbox!;
+        const args = { changeset_id: change.id, commit: change.commit, verdict: "approve", note: "Fixture inspected. " + credential };
+        expect((await submit(mailbox, 1, { ...args, changeset_id: "another-change" })).ok).toBe(false);
+        expect((await submit(mailbox, 2, { ...args, commit: w.base })).ok).toBe(false);
+        expect((await submit(mailbox, 3, { ...args, runtime: "codex@1" })).ok).toBe(false);
+        expect((await submit(mailbox, 4, args)).ok).toBe(true);
+        return { id: "fixture", async *events() {}, close: async () => {} };
+      },
+    }));
+    expect(await worker.runOnce()).toBeNull();
+    expect(launches).toBe(0);
+    config("review");
+    const result = await worker.runOnce();
+    expect(result).toMatchObject({ changeset_id: change.id, runtime: "OperatorRuntime:claude-code@1", state: "submitted" });
+    expect(await worker.runOnce()).toBeNull();
+    expect(launches).toBe(1);
+    expect(w.changesets.approvals(change.id, await w.epochs.materialize(change.commit))).toEqual(["OperatorRuntime:claude-code@1"]);
+    const review = w.context.db.query("SELECT runtime, verdict, note, by FROM reviews WHERE changeset_id=?").get(change.id);
+    expect(review).toMatchObject({ runtime: "OperatorRuntime:claude-code@1", verdict: "approve", by: "reviewer:OperatorRuntime:claude-code@1" });
+    expect(JSON.stringify(review)).not.toContain(credential);
+    expect(w.changesets.get(change.id).state).toBe("verified");
+
+    await git(w.registry, "switch", "-C", "candidate-work", w.base);
+    const source2 = await commitFile(w.registry, path, machine + "\n---\n" + machine.replace("version: 1", "version: 3").replace("09b42648636a8405", "29b42648636a8405"));
+    const second = await w.changesets.propose(document(w.base, {
+      changes: [{ op: "upsert", kind: "Machine", name: "toolbox" }],
+    }), source2, { by: "codex@1" });
+    expect((await stage.advance(second.id)).state).toBe("verified");
+    const stale = new ChangeSetReviewer(w.changesets, () => ({
+      async start(request) {
+        w.context.db.query("UPDATE changeset_stage_locks SET expires_at=0 WHERE id=?").run(second.id);
+        expect((await submit(request.operatorMailbox!, 5, {
+          changeset_id: second.id, commit: second.commit, verdict: "approve", note: "after expiry",
+        })).ok).toBe(false);
+        return { id: "stale-fixture", async *events() {}, close: async () => {} };
+      },
+    }));
+    await expect(stale.runOnce()).rejects.toThrow("变更推进租约已失效");
+    expect(w.changesets.approvals(second.id, await w.epochs.materialize(second.commit))).toEqual([]);
+    expect(await worker.runOnce()).toBeNull();
+    expect(w.context.db.query("SELECT state FROM changeset_review_attempts WHERE changeset_id=?").get(second.id)).toEqual({ state: "interrupted" });
+    expect(launches).toBe(1);
+
+    let retries = 0;
+    const retrying = new ChangeSetReviewer(w.changesets, () => ({
+      async start(request) {
+        retries++;
+        if (retries === 2) expect((await submit(request.operatorMailbox!, 6, {
+          changeset_id: second.id, commit: second.commit, verdict: "approve", note: "after a durable retry",
+        })).ok).toBe(true);
+        return { id: "retry-fixture", async *events() {}, close: async () => {} };
+      },
+    }));
+    (w.context.clock as FakeClock).advance(30);
+    expect(await retrying.runOnce()).toMatchObject({ state: "failed" });
+    (w.context.clock as FakeClock).advance(59);
+    expect(await retrying.runOnce()).toBeNull();
+    (w.context.clock as FakeClock).advance(1);
+    expect(await retrying.runOnce()).toMatchObject({ state: "submitted" });
+    expect(await retrying.runOnce()).toBeNull();
+    expect(w.context.db.query("SELECT state FROM changeset_review_attempts WHERE changeset_id=? ORDER BY attempt_no").all(second.id))
+      .toEqual([{ state: "interrupted" }, { state: "failed" }, { state: "submitted" }]);
+    expect(w.changesets.approvals(second.id, await w.epochs.materialize(second.commit))).toEqual(["OperatorRuntime:claude-code@1"]);
+  } finally {
+    if (previousCredential === undefined) delete process.env[credentialEnv];
+    else process.env[credentialEnv] = previousCredential;
+    w.close();
+  }
 });
 
 test("rebuilds blocked Runs once in the promoted epoch and catches late settlement", { timeout: 120_000 }, async () => {

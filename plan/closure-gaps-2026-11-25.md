@@ -144,7 +144,7 @@
 - **Foreman 恢复边界。** 厂区及项目轮次从持久消息重建上下文，原生会话游标当前仅在全局轮次保存。邮箱 `business.run` 以同一请求 ID 重放时返回原 Run，其他邮箱写操作仍缺通用持久回执和重放去重。Registry 按精确 inbox 接管，资源修复结果由重派后的业务检查判定。 [Foreman 协调器](../backend/src/async-coordinators.ts) · [邮箱](../backend/src/foreman-mailbox.ts)
 - **供应商与角色覆盖。** DeepSeek 官方服务通过 Foreman 和 Operator 两条实测，Qwen、Pi 和 ZCode 通过 DashScope Operator 实测。Kimi 的真实二进制使用本地供应商夹具，真实 Kimi 上游待验收。Pi 自定义 Base URL 容器已验证同一 Linux 主机的只读挂载和 HTTPS egress。ZCode 容器路径取决于部署方提供的 Registry 运行时。机器环境中曾映射的另一枚 DeepSeek AK 已实测获得上游 401。 [Harness 声明](../backend/src/harness.ts) · [凭据解析](../backend/src/foreman-credentials.ts)
 - **治理范围。** 普通业务图发布具备物料路由回放和基于合成输入的离线 Harness 验收。连接外部供应商的影子执行还缺隔离推理通道及受控输入。Registry ChangeSet 负责 Registry 文件的 GoldenSet、影子执行和签核。 [普通图发布回归](../backend/tests/business-graph-harness-shadow.test.ts) · [Registry ChangeSet 回归](../backend/tests/changesets.test.ts)
-- **Registry 独立复核。** 已验收阶段可由定时器执行。自动签发独立复核任务、按精确变更和运行时授权，以及可独立审计的复核回执仍待实现。 [阶段命令](../backend/src/changeset-cli.ts) · [自治契约](../spec/system/autonomy.md)
+- **Registry 独立复核。** `factory governance review-once` 为固定候选提交签发独立 Harness 复核任务，按阶段租约记录提交及重试。SQLite 回归验证独立性、当前提交约束、过期回收和同一运行时重试。固定 Kimi 镜像验证了邮箱及快照挂载权限，真实供应商复核和定时调度仍待验收。 [复核入口](../backend/src/changeset-cli.ts) · [运行契约](../spec/system/supervisor.md)
 - **M17 历史门。** 活动 Bun 路径尚缺冻结规范定义的持久目标周期、可信执行来源和目标计划、派工、评价接口。已退役的 Python 见证器也缺活动替代。原 C10 与四格真实产品见证仍待验收，现有标准命令不覆盖这些门槛。 [验收入口](../tools/harness.ts) · [M17 任务](tasks/M17-08.md) · [历史见证](journal/2026-11-24-m17-replay.md)
 
 ## 原始证据索引
