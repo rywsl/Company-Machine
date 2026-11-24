@@ -205,6 +205,8 @@ OperatorRuntime 的 `invoke` 增加可选的 `resume`：参数模板，变量与
 
 `spec/runtimes/claude-code.yaml`：`resume: [/opt/operator/bin/claude, --resume, "{{ session.id }}", -p, "{{ brief.task }}", ...]`，其余参数与 `argv` 相同。`codex.yaml`：`[..., exec, resume, "{{ session.id }}", "{{ brief.task }}", ...]`。Pi 的 `resume` 使用 `--session`。Qwen Code 的参考 runtime 不声明恢复。ACP Harness 的恢复由 `session/load` 能力声明，控制面只在官方 Harness 声明该能力时发送恢复请求。
 
+普通业务 Pi Harness 的自定义 Base URL 使用本机官方 CLI 的 OpenAI Chat Completions 配置。控制面为每次启动创建私有 `models.json`，通过进程环境传入 `OPENAI_API_KEY`，并将恢复用的会话放在工厂目录。容器内的自定义 Base URL 当前返回本机要求诊断。控制面只接受 Pi 已完成的助手消息作为交付内容。
+
 ### 3.4 MCP
 
 `Session` 增加最后一个字段 `agent: str | None = None`。角色增加 `agent`：`actor` 仍是 OperatorRuntime 引用，`agent` 是 Agent 名；`role == "agent"` 与 `agent` 非空必须同时成立，否则 `MCP_ACTOR_INVALID`。`agent` 角色可以只给 `session_id`（轮次 id）不给 `source_repo`：它没有 Registry 克隆，`mcp.md` 的“会话克隆不完整”检查只对另两个角色做。

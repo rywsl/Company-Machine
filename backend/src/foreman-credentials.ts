@@ -13,6 +13,10 @@ const deploymentCredentials = {
     key: "MAO_FOREMAN_CODEX_API_KEY", endpoint: "MAO_FOREMAN_CODEX_BASE_URL",
     variable: "CODEX_API_KEY", base: "https://api.openai.com/v1",
   },
+  pi: {
+    key: "MAO_FOREMAN_PI_API_KEY", endpoint: "MAO_FOREMAN_PI_BASE_URL",
+    variable: "OPENAI_API_KEY", base: "https://api.openai.com/v1",
+  },
 };
 
 function url(value: string): URL | undefined {
@@ -75,7 +79,7 @@ function resolveCredential(
     if (!url(baseUrl)) return;
     return { variable: "DEEPSEEK_API_KEY", value, baseUrl };
   }
-  if (id !== "claude-code" && id !== "codex") return;
+  if (id !== "claude-code" && id !== "codex" && id !== "pi") return;
   const config = deploymentCredentials[id];
   const value = (profile.secretRef ? secretValue : undefined) ?? process.env[config.key];
   if (!value?.trim()) return;
