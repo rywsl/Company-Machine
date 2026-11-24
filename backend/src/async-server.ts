@@ -18,6 +18,9 @@ import { createPlatformBackup, restorePlatformBackup, verifyPlatformBackup } fro
 import { acceptBusinessPackageRequest, exportBusinessPackageResponse, importBusinessPackageRequest } from "./business-package-http";
 import { createAsyncDispatchers, executeAsyncMachine, type AsyncCoordinatorOptions, type AsyncLegacyRuntime } from "./async-coordinators";
 import { AsyncBusinessKernel } from "./async-kernel";
+import { readAssetFactoryConfig } from "./asset-cli";
+import { ObjectiveDiscovery } from "./objective-discovery";
+import { asyncTableColumns } from "./state-database";
 import { readBusinessRunEvidence } from "./run-evidence";
 import { createMaterialFileStage } from "./material-files";
 import { prepareProjectSources, type PrepareProjectSources } from "./project-source-mounts";
@@ -325,6 +328,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   }));
   let stopped = false;
   let recovery: Promise<void> | undefined;
+  let objectiveDiscovery: ObjectiveDiscovery | undefined;
   const dispatch = (kind: "operator" | "foreman", itemId: string, business: AsyncBusinessStore, dispatchers: AsyncDispatchers) => {
     const worker = dispatchers[kind];
     const key = kind + ":" + itemId;
@@ -370,6 +374,15 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       if (available) await business.resumeRuntimeRuns();
     }
     await business.deliverForemanRunResults();
+    try {
+      const enabled = objectiveDiscovery || (await readAssetFactoryConfig(asyncRoot).catch(() => undefined))?.continuity?.enabled === true;
+      if (enabled && (objectiveDiscovery || (await asyncTableColumns(business.db, "objectives")).size)) {
+        objectiveDiscovery ??= await ObjectiveDiscovery.open(asyncRoot, business.db, storage.blob, business.clock);
+        await objectiveDiscovery.collect();
+      }
+    } catch (error) {
+      await business.appendEvent("objective.discovery.failed", { code: error instanceof FactoryError ? error.code : "OBJECTIVE_DISCOVERY_FAILED" });
+    }
     await (await ingressPromise).recoverStagedRequests();
     for (const runId of await business.listRecoverableBusinessRunIds()) dispatch("operator", runId, business, dispatchers);
     if ((await business.listHarnessProfiles()).some((profile) => profile.role === "foreman") || options.dispatchers?.foreman) {

@@ -3,7 +3,11 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { VaultStore } from "../src/vault";
+import { createAsyncApp } from "../src/async-server";
 import { ObjectiveContractAuthority } from "../src/objective-authority";
+import { ObjectiveBudgetLedger } from "../src/objective-budget";
+import { ObjectiveGrantStore } from "../src/objective-grants";
+import { canonicalJson, FakeClock } from "../src/legacy/foundation";
 import { loadSnapshot } from "../src/legacy/snapshot";
 import { AsyncProviderStateDatabase } from "../src/state-database";
 import { BunSqliteStateProvider } from "../src/storage-bun-sql";
@@ -30,6 +34,52 @@ function contract() {
 function database(dsn = "sqlite://:memory:") {
   return AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn }));
 }
+
+test("objective budget reservations remain single-use across workers, UTC midnight and restart", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-objective-budget-"));
+  const dsn = "sqlite://" + join(root, "objective.db");
+  const main = database(dsn);
+  const worker = database(dsn);
+  const clock = new FakeClock(new Date("2026-11-25T23:59:50.000Z"));
+  try {
+    const objectives = await ObjectiveGrantStore.open(main, clock);
+    const ledger = await ObjectiveBudgetLedger.open(main, clock);
+    const parallel = await ObjectiveBudgetLedger.open(worker, clock);
+    const id = "fixture-objective";
+    const grant = canonicalJson({ total_usd: 0.7, daily_usd: 0.4, expires_at: "2026-12-01T00:00:00.000Z" });
+    await main.query("INSERT INTO objectives (id,asset_id,grant_json,standards,state,next_due_at,reason,by_actor,updated_at) VALUES (?,?,?,?,?,?,?,?,?)")
+      .run(id, "fixture-asset", grant, "{}", "active", "2026-11-25T23:59:50.000Z", "", "human:fixture", "2026-11-25T23:59:50.000Z");
+    expect(await ledger.reserve(id, "first", 0.35)).toEqual({ created: true, terminal: false, unknown: false });
+    expect(await parallel.reserve(id, "first", 0.35)).toEqual({ created: false, terminal: false, unknown: false });
+    await expect(parallel.reserve(id, "first", 0.2)).rejects.toMatchObject({ code: "OBJECTIVE_STATE_INVALID" });
+    await expect(parallel.reserve(id, "too-much-today", 0.1)).rejects.toMatchObject({ code: "OBJECTIVE_BUDGET_EXCEEDED", detail: { scope: "daily" } });
+    await ledger.finish(id, "first", "unknown");
+    expect(await parallel.reserve(id, "first", 0.35)).toEqual({ created: false, terminal: false, unknown: true });
+    await expect(parallel.finish(id, "first", "release")).rejects.toMatchObject({ code: "OBJECTIVE_STATE_INVALID" });
+    expect(await objectives.get(id)).toMatchObject({ spent_usd: 0, reserved_usd: 0.35 });
+    clock.advance(15);
+    expect(await parallel.reserve(id, "new-day", 0.25)).toEqual({ created: true, terminal: false, unknown: false });
+    await parallel.finish(id, "first", "settle", 0.3);
+    expect(await objectives.get(id)).toMatchObject({ spent_usd: 0.3, reserved_usd: 0.25 });
+    await expect(ledger.reserve(id, "remaining-cap", 0.16)).rejects.toMatchObject({ code: "OBJECTIVE_BUDGET_EXCEEDED", detail: { scope: "total" } });
+    const race = await Promise.allSettled([ledger.reserve(id, "remaining-cap", 0.15), parallel.reserve(id, "rival", 0.15)]);
+    expect(race.filter(({ status }) => status === "fulfilled")).toHaveLength(1);
+    const rejected = race.find((outcome): outcome is PromiseRejectedResult => outcome.status === "rejected");
+    expect(rejected?.reason).toMatchObject({ code: "OBJECTIVE_BUDGET_EXCEEDED" });
+    const winner = race[0].status === "fulfilled" ? "remaining-cap" : "rival";
+    await ledger.finish(id, winner, "settle", 0.25);
+    expect(await objectives.get(id)).toMatchObject({ state: "paused", reason: "billing_overrun", spent_usd: 0.55, reserved_usd: 0.25 });
+    await objectives.change(id, "revoke", "human:fixture", "stop");
+    await ledger.finish(id, "new-day", "release");
+    await ledger.finish(id, "new-day", "release");
+    await expect(ledger.reserve(id, "after-revocation", 0)).rejects.toMatchObject({ code: "OBJECTIVE_FORBIDDEN" });
+    expect(await parallel.balances(id)).toEqual({ spent_usd: 0.55, reserved_usd: 0 });
+  } finally {
+    await worker.close();
+    await main.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("host authority freezes the registry standards of an immutable factory job contract", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-objective-authority-"));
@@ -175,6 +225,35 @@ test("host CLI freezes Registry contracts and manages durable versioned objectiv
     expect(activated).toMatchObject({ asset_id: version.id, grant, state: "active", active_cycle: null, spent_usd: 0, reserved_usd: 0 });
     expect(JSON.parse(factory("objective", "authorize", version.id, "--grant", grantFile, "--by", "human:retry"))).toEqual(activated);
     expect(JSON.parse(factory("objective", "ls"))).toEqual([activated]);
+    let dispatched = 0;
+    const options = { root, env, dispatchers: { foreman: async () => { dispatched++; } } };
+    const first = createAsyncApp(options);
+    const second = createAsyncApp(options);
+    try {
+      const store = await first.store;
+      await first.legacy;
+      await second.legacy;
+      const epoch = git("rev-parse", "HEAD");
+      for (const [id, line, sinkMode] of [["kept", "Line:note-pipeline@1", "execute"], ["foreign", "Line:unrelated@1", "execute"], ["shadow", "Line:note-pipeline@1", "dry-run"]]) {
+        await store.db.query("INSERT INTO runs (id,line,epoch,state,plan,plan_digest,inputs,budget_cap_usd,trigger,created_at,updated_at,sink_mode) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
+          .run(id, line, epoch, "SUCCEEDED", "{}", "fixture-digest", "{}", 0, "{}", activated.next_due_at, activated.next_due_at, sinkMode);
+      }
+      await first.recoverQueuedWork();
+      const cursor = await store.db.query<{ watermark: number }>("SELECT COALESCE(MAX(seq),0) AS watermark FROM events").get();
+      await second.recoverQueuedWork();
+      const cycles = await store.db.query<{ id: string; state: string; watermark: number; context: string }>(
+        "SELECT id,state,watermark,context FROM objective_cycles WHERE objective_id=?",
+      ).all(activated.id);
+      expect(cycles).toHaveLength(1);
+      expect(cycles[0]).toMatchObject({ state: "discovering", watermark: Number(cursor?.watermark) });
+      const discovery = JSON.parse(cycles[0].context);
+      expect(discovery).toMatchObject({ epoch, recent_runs: [{ id: "kept", line: "Line:note-pipeline@1" }] });
+      const observation = await store.db.query<{ document: string; by_actor: string }>("SELECT document,by_actor FROM asset_records WHERE id=?").get(discovery.observation_asset);
+      expect(observation?.by_actor).toBe("system:objective-discovery");
+      expect(JSON.parse(observation!.document)).toMatchObject({ evidence: [{ kind: "run", id: "kept" }], requires: [version.id], data: { cycle_id: cycles[0].id } });
+      expect(JSON.parse(factory("objective", "show", activated.id)).active_cycle).toBe(cycles[0].id);
+      expect(dispatched).toBe(0);
+    } finally { await first.shutdown(); await second.shutdown(); }
     expect(JSON.parse(factory("objective", "pause", activated.id, "--reason", "inspect", "--by", "human:owner"))).toMatchObject({ state: "paused", reason: "inspect" });
     expect(JSON.parse(factory("objective", "resume", activated.id, "--by", "human:owner"))).toMatchObject({ state: "active", next_due_at: activated.next_due_at });
     expect(JSON.parse(factory("objective", "revoke", activated.id, "--reason", "retired", "--by", "human:owner"))).toMatchObject({ state: "revoked", reason: "retired" });
