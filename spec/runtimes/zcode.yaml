@@ -1,5 +1,5 @@
-# 参考 OperatorRuntime：ZCode 的官方 ACP stdio 边界。
-# 具体模型和认证由官方 Harness 配置，控制面不猜测厂商 CLI 参数或调用模型 API。
+# 参考 OperatorRuntime：ZCode 官方 CLI 的无头调用。
+# 参考镜像需由部署方提供官方 CLI 和模型配置。普通业务 Web 配置使用原生 Harness。
 apiVersion: mao/v1
 kind: OperatorRuntime
 metadata: {name: zcode, version: 1}
@@ -9,9 +9,8 @@ spec:
     volume: mao-live/zcode@sha256:0000000000000000000000000000000000000000000000000000000000000000
     mount: /opt/operator
   invoke:
-    argv: [/opt/operator/bin/zcode]
-    resume: [/opt/operator/bin/zcode]
+    argv: [/opt/operator/bin/zcode, --prompt, "{{ brief.factory_contract }}\n\n{{ brief.task }}", --json, --no-color, --mode, guarded]
+    resume: [/opt/operator/bin/zcode, --prompt, "{{ brief.factory_contract }}\n\n{{ brief.task }}", --json, --no-color, --mode, guarded, --resume, "{{ session.id }}"]
   env:
     HOME: /workspace/.home
-  transcript: {format: acp-events, from: stdout}
   models_allowed: [configured]
