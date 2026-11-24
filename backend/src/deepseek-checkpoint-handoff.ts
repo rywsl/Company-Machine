@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { lstatSync, realpathSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { runCommand } from "../runtime/podman";
-import { identifyDeepSeekCheckpointEngine } from "./deepseek-checkpoint";
+import { existingDeepSeekHandoffSource, identifyDeepSeekCheckpointEngine } from "./deepseek-checkpoint";
 import { decryptDeepSeekCheckpoint, encryptDeepSeekCheckpoint, type DeepSeekCheckpointScope } from "./deepseek-checkpoint-transfer";
 import { randomUuid } from "./legacy/foundation";
 import type { KmsProvider } from "./providers";
@@ -37,6 +37,7 @@ export interface DeepSeekCheckpointWriter {
   bindingDigest: string;
   image: string;
   containerId?: string;
+  drainedSessionId?: string;
 }
 
 export interface DeepSeekCheckpointReceipt {
@@ -258,7 +259,8 @@ export class DeepSeekCheckpointHandoffRun {
     private readonly unitRunId: string,
     private readonly claimId: string,
     private readonly image: string,
-    private readonly receipt?: DeepSeekCheckpointReceipt,
+    private receipt?: DeepSeekCheckpointReceipt,
+    private readonly drained?: { root: string; source: DeepSeekCheckpointSource },
   ) {}
 
   private authority(): DeepSeekCheckpointHandoffAuthority {
@@ -278,6 +280,20 @@ export class DeepSeekCheckpointHandoffRun {
     const permitted = ["PATH", "HOME", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "USER", "LOGNAME"];
     const engine: LocalPodman = { kind: "podman", argv, env: Object.fromEntries(Object.entries(env).filter(([name]) => permitted.includes(name))) };
     const bindingDigest = digest(new TextEncoder().encode(JSON.stringify(binding)));
+    if (this.drained && !this.receipt) {
+      const { root: previousRoot, source } = this.drained;
+      if (source.engineId !== engineId || source.scope.bindingDigest !== bindingDigest || source.image !== this.image) {
+        throw new Error("operator-session-handoff-checkpoint-unavailable");
+      }
+      confirmSource(source);
+      await this.store.verifyUnitCheckpointExport(source, undefined, this.claimId);
+      await verifyLocal(engine, source.engineId);
+      const oldRoot = existingDeepSeekHandoffSource(previousRoot, this.unitRunId, binding, source.claimId);
+      // The previous container ID is pinned under the old claim before ACP starts.
+      await runCommand([...engine.argv, "--remote=false", "rm", "-f", source.containerId],
+        { env: engine.env, inheritEnv: false, timeoutMs: 15_000 });
+      this.receipt = await this.publishSource(engine, oldRoot, source, this.claimId);
+    }
     if (this.receipt) {
       const { blobDigest, envelopeDigest, source, keyId } = this.receipt;
       if (keyId !== this.storage.keyId || source.scope.bindingDigest !== bindingDigest || source.image !== this.image) {
@@ -301,6 +317,12 @@ export class DeepSeekCheckpointHandoffRun {
     local.containerId = containerId;
   }
 
+  async markDrained(sessionId: string): Promise<void> {
+    const local = this.local;
+    if (!local?.containerId) throw new Error("operator-session-handoff-container-unavailable");
+    await this.store.markUnitCheckpointDrained(this.unitRunId, this.claimId, local.generation, sessionId);
+  }
+
   async publish(sessionId: string): Promise<void> {
     const local = this.local;
     if (!local?.containerId) throw new Error("operator-session-handoff-container-unavailable");
@@ -308,8 +330,18 @@ export class DeepSeekCheckpointHandoffRun {
       image: this.image, engineId: local.engineId, claimId: this.claimId, containerId: local.containerId,
       scope: { unitRunId: this.unitRunId, sessionId, generation: local.generation, bindingDigest: local.bindingDigest },
     };
-    const { envelopeDigest, envelope } = await sealClosedDeepSeekHandoff(local.engine, local.root, source, this.authority(), this.storage.kms, this.storage.keyId);
+    await this.publishSource(local.engine, local.root, source);
+  }
+
+  private async publishSource(engine: LocalPodman, root: string, source: DeepSeekCheckpointSource, recoveryClaimId?: string): Promise<DeepSeekCheckpointReceipt> {
+    const authority = {
+      ...this.authority(),
+      verifyExport: (pinned: DeepSeekCheckpointSource) => this.store.verifyUnitCheckpointExport(pinned, undefined, recoveryClaimId),
+    };
+    const { envelopeDigest, envelope } = await sealClosedDeepSeekHandoff(engine, root, source, authority, this.storage.kms, this.storage.keyId);
     const blobDigest = await this.storage.blob.put(envelope, "sha256:" + envelopeDigest);
-    await this.store.verifyUnitCheckpointExport(source, { kind: "published", source, blobDigest, envelopeDigest, keyId: this.storage.keyId });
+    const receipt = { kind: "published" as const, source, blobDigest, envelopeDigest, keyId: this.storage.keyId };
+    await this.store.verifyUnitCheckpointExport(source, receipt, recoveryClaimId);
+    return receipt;
   }
 }

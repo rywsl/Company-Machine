@@ -72,11 +72,20 @@ export async function identifyDeepSeekCheckpointEngine(engine: string[], kind: "
   return scopeDigest(host, kind, socket, identity);
 }
 
-function checkpointDirectory(scope: DeepSeekOperatorCheckpoint, root: string) {
+function checkpointDirectory(scope: Pick<DeepSeekOperatorCheckpoint, "unitRunId" | "binding">, root: string) {
   const unit = scopeDigest(root, scope.unitRunId);
   const privateRoot = join(root, "deepseek-operator-sessions");
   const directory = join(privateRoot, scopeDigest(unit, ...scope.binding));
   return { unit, privateRoot, directory, source: join(directory, "sessions") };
+}
+
+export function existingDeepSeekHandoffSource(root: string, unitRunId: string, binding: string[], claimId: string): string {
+  const localScope = { unitRunId, binding: [...binding, claimId] };
+  const { source } = checkpointDirectory(localScope, realpathSync(resolve(root)));
+  if (!lstatSync(source, { throwIfNoEntry: false })?.isDirectory() || realpathSync(source) !== source) {
+    throw new Error("operator-session-storage-unavailable");
+  }
+  return source;
 }
 
 export function requireDeepSeekCheckpointFiles(scope: DeepSeekOperatorCheckpoint): void {

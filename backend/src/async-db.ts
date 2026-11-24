@@ -1112,6 +1112,28 @@ export class AsyncBusinessStore {
     return state?.kind === "published" ? state : undefined;
   }
 
+  async getDrainedUnitCheckpoint(unitRunId: string): Promise<DeepSeekCheckpointSource | undefined> {
+    const state = await this.checkpointHandoff(unitRunId);
+    if (state?.kind !== "source" || !state.containerId || !state.drainedSessionId) return undefined;
+    return {
+      image: state.image, engineId: state.engineId, claimId: state.claimId, containerId: state.containerId,
+      scope: { unitRunId, sessionId: state.drainedSessionId, generation: state.generation, bindingDigest: state.bindingDigest },
+    };
+  }
+
+  async markUnitCheckpointDrained(unitRunId: string, claimId: string, generation: number, sessionId: string): Promise<void> {
+    await this.atomic(async (db) => {
+      await this.lockCheckpointClaim(db, unitRunId, claimId);
+      const state = await this.checkpointHandoff(unitRunId, db);
+      const execution = await this.getUnitExecution(unitRunId, db);
+      if (state?.kind !== "source" || state.claimId !== claimId || state.generation !== generation || !state.containerId
+        || execution?.resumeId !== sessionId || (state.drainedSessionId && state.drainedSessionId !== sessionId)) {
+        throw new Error("operator-session-handoff-drain-lost");
+      }
+      await db.query("UPDATE async_unit_checkpoint_handoff SET state=? WHERE unit_run_id=?").run(json({ ...state, drainedSessionId: sessionId }), unitRunId);
+    });
+  }
+
   async verifyUnitCheckpointAdoption(unitRunId: string, claimId: string, receipt: DeepSeekCheckpointReceipt): Promise<void> {
     await this.atomic(async (db) => {
       await this.lockCheckpointClaim(db, unitRunId, claimId);
@@ -1142,15 +1164,16 @@ export class AsyncBusinessStore {
     });
   }
 
-  async verifyUnitCheckpointExport(source: DeepSeekCheckpointSource, publish?: DeepSeekCheckpointReceipt): Promise<void> {
+  async verifyUnitCheckpointExport(source: DeepSeekCheckpointSource, publish?: DeepSeekCheckpointReceipt, recoveryClaimId?: string): Promise<void> {
     await this.atomic(async (db) => {
       const { unitRunId, sessionId, generation, bindingDigest } = source.scope;
-      await this.lockCheckpointClaim(db, unitRunId, source.claimId);
+      await this.lockCheckpointClaim(db, unitRunId, recoveryClaimId ?? source.claimId);
       const writer = await this.checkpointHandoff(unitRunId, db);
       const execution = await this.getUnitExecution(unitRunId, db);
       if (writer?.kind !== "source" || writer.claimId !== source.claimId || writer.generation !== generation
         || writer.engineId !== source.engineId || writer.bindingDigest !== bindingDigest || writer.image !== source.image
-        || writer.containerId !== source.containerId || execution?.resumeId !== sessionId) {
+        || writer.containerId !== source.containerId || execution?.resumeId !== sessionId
+        || (recoveryClaimId !== undefined && (recoveryClaimId === source.claimId || writer.drainedSessionId !== sessionId))) {
         throw new Error("operator-session-handoff-export-lost");
       }
       if (publish) {

@@ -31,11 +31,19 @@ test("fences DeepSeek checkpoint publication and adoption to the matching UnitRu
     const envelopeDigest = "e".repeat(64);
     const receipt = { kind: "published" as const, source, envelopeDigest, blobDigest: `sha256:${envelopeDigest}`, keyId: "fixture" };
     await expect(first.verifyUnitCheckpointExport({ ...source, containerId: "f".repeat(64) }, receipt)).rejects.toThrow("operator-session-handoff-export-lost");
-    await first.verifyUnitCheckpointExport(source, receipt);
+    expect(await first.getDrainedUnitCheckpoint(unitRunId)).toBeUndefined();
+    await expect(first.verifyUnitCheckpointExport(source, undefined, claimId)).rejects.toThrow("operator-session-handoff-export-lost");
+    await first.markUnitCheckpointDrained(unitRunId, claimId, generation, sessionId);
+    expect(await second.getDrainedUnitCheckpoint(unitRunId)).toMatchObject({ containerId, scope: { generation, sessionId } });
     await second.recoverStaleUnitRuns("9999-01-01T00:00:00.000Z");
     const target = { ...writer, claimId: "provider-b", engineId: "f".repeat(64) };
     expect((await second.claimUnitRun(run.id, unit.id, target.claimId))?.id).toBe(unitRunId);
     await expect(first.verifyUnitCheckpointExport(source, receipt)).rejects.toThrow("unit-run-claim-lost");
+    await expect(first.markUnitCheckpointDrained(unitRunId, claimId, generation, sessionId)).rejects.toThrow("unit-run-claim-lost");
+    await expect(second.verifyUnitCheckpointExport({ ...source, scope: { ...source.scope, generation: generation + 1 } },
+      undefined, target.claimId)).rejects.toThrow("operator-session-handoff-export-lost");
+    await second.verifyUnitCheckpointExport(source, receipt, target.claimId);
+    expect(await second.getDrainedUnitCheckpoint(unitRunId)).toBeUndefined();
     await expect(second.verifyUnitCheckpointAdoption(unitRunId, target.claimId, { ...receipt, keyId: "unexpected" })).rejects.toThrow("operator-session-handoff-adoption-lost");
     const pinned = (await second.getUnitCheckpointReceipt(unitRunId))!;
     await second.verifyUnitCheckpointAdoption(unitRunId, target.claimId, pinned);
