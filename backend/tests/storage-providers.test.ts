@@ -515,6 +515,52 @@ test("dry-run migration never writes the active provider pointer", async () => {
   }
 });
 
+test("remote migration follows foreign keys and preserves numeric-looking text in typed MySQL verification", async () => {
+  const sourceRoot = mkdtempSync(join(tmpdir(), "mao-storage-ordered-source-"));
+  const targetRoot = mkdtempSync(join(tmpdir(), "mao-storage-ordered-target-"));
+  const source = new ManagedDatabase(join(sourceRoot, "factory.db"), { create: true });
+  const local = createStorageProviders({ root: targetRoot, env: {} as NodeJS.ProcessEnv });
+  const target: StorageProviders = { ...local, config: { ...local.config, mode: "production", state: "mysql" } };
+  const migrate = local.state.migrate.bind(local.state);
+  const query = local.state.query.bind(local.state);
+  local.state.migrate = (statements = []) => {
+    expect(statements.map((statement) => /^CREATE TABLE (\w+)/i.exec(statement)?.[1]))
+      .toEqual(["ordinary", "parent", "middle", "child"]);
+    return migrate(statements);
+  };
+  local.state.query = <T>(sql: string, params?: readonly unknown[]): T[] => {
+    const rows = query<Record<string, unknown>>(sql, params);
+    // Simulate the MySQL CLI's tabular output while the underlying SQLite
+    // fixture enforces foreign keys and runs the same JSON_OBJECT query.
+    return rows.map((row) => Object.fromEntries(Object.entries(row).map(([key, value]) => [
+      key, value === null ? null : String(value),
+    ]))) as T[];
+  };
+  try {
+    source.exec(`
+      CREATE TABLE parent(id TEXT PRIMARY KEY);
+      CREATE TABLE middle(id TEXT PRIMARY KEY, parent_id TEXT REFERENCES parent(id));
+      CREATE TABLE child(id TEXT PRIMARY KEY, middle_id TEXT REFERENCES middle(id), position INTEGER, label TEXT, optional TEXT);
+      CREATE TABLE ordinary(id TEXT PRIMARY KEY);
+      INSERT INTO parent VALUES ('parent');
+      INSERT INTO middle VALUES ('middle','parent');
+      INSERT INTO child VALUES ('child','middle',1,'001',NULL);
+      INSERT INTO ordinary VALUES ('ordinary');
+    `);
+    local.state.execute("PRAGMA foreign_keys=ON");
+    const report = await migrateStorage({ root: sourceRoot, target });
+    expect(report.switched).toBe(true);
+    expect(report.tables.map(({ name }) => name)).toEqual(["child", "middle", "ordinary", "parent"]);
+    expect(query("SELECT position,label,optional FROM child")).toEqual([{ position: 1, label: "001", optional: null }]);
+    expect(readActiveStoragePointer(sourceRoot)?.migration_digest).toBe(report.digest);
+  } finally {
+    source.close();
+    local.state.close();
+    rmSync(sourceRoot, { recursive: true, force: true });
+    rmSync(targetRoot, { recursive: true, force: true });
+  }
+});
+
 test("remote migration rejects actionable Objective state before mutating the target", async () => {
   const sourceRoot = mkdtempSync(join(tmpdir(), "mao-storage-objective-source-"));
   const targetRoot = mkdtempSync(join(tmpdir(), "mao-storage-objective-target-"));

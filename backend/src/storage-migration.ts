@@ -33,6 +33,7 @@ export interface StorageMigrationReport {
 
 type SqliteTable = { name: string; sql: string };
 type SqliteColumn = { name: string };
+type TableSnapshot = { table: SqliteTable; columns: string[]; references: string[]; rows: Array<Record<string, unknown>> };
 
 const digest = (value: unknown): string => `sha256:${createHash("sha256").update(canonicalJson(value)).digest("hex")}`;
 const identifier = (value: string): string => {
@@ -63,14 +64,33 @@ function blobRecords(root: string): Array<{ digest: string; path: string; size: 
   });
 }
 
-function sourceTables(database: ManagedDatabase): Array<{ table: SqliteTable; columns: string[]; rows: Array<Record<string, unknown>> }> {
+function sourceTables(database: ManagedDatabase): TableSnapshot[] {
   const tables = database.query<SqliteTable>("SELECT name,sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all();
   return tables.flatMap((table) => {
     if (!table.sql) return [];
     const columns = database.query<SqliteColumn>(`PRAGMA table_info(${identifier(table.name)})`).all().map(({ name }) => name);
+    const references = database.query<{ table: string }>(`PRAGMA foreign_key_list(${identifier(table.name)})`).all()
+      .map(({ table: referenced }) => referenced.toLowerCase());
     const rows = database.query<Record<string, unknown>>(`SELECT * FROM ${identifier(table.name)}`).all();
-    return [{ table, columns, rows }];
+    return [{ table, columns, references, rows }];
   });
+}
+
+function orderTables(tables: TableSnapshot[], target: StorageProviders["config"]["state"]): TableSnapshot[] {
+  if (target === "sqlite") return tables;
+  const pending = new Map(tables.map((entry) => [entry.table.name.toLowerCase(), entry]));
+  const ordered: TableSnapshot[] = [];
+  while (pending.size) {
+    const ready = [...pending].find(([name, { references }]) => references.every((reference) => reference === name || !pending.has(reference)));
+    if (!ready) {
+      throw new ProviderError("MIGRATE_UNSUPPORTED", "remote migration has cyclic foreign key dependencies", {
+        reason: "cyclic_foreign_keys", tables: [...pending.values()].map(({ table }) => table.name),
+      });
+    }
+    pending.delete(ready[0]);
+    ordered.push(ready[1]);
+  }
+  return ordered;
 }
 
 function assertObjectiveMigrationSafe(source: ManagedDatabase, known: ReadonlySet<string>, at: string): void {
@@ -112,12 +132,18 @@ function tableDigest(rows: Array<Record<string, unknown>>): string {
   return digest(normalized);
 }
 
-function targetTableRows(target: StorageProviders, tableName: string): Array<Record<string, unknown>> {
+function targetTableRows(target: StorageProviders, { table: { name }, columns }: TableSnapshot): Array<Record<string, unknown>> {
   try {
-    return target.state.query<Record<string, unknown>>(`SELECT * FROM ${identifier(tableName)}`);
+    const safeTable = identifier(name);
+    if (target.config.state !== "mysql") return target.state.query<Record<string, unknown>>(`SELECT * FROM ${safeTable}`);
+    // The MySQL CLI returns every field as text. Encode rows on the server to
+    // retain the distinction between numeric values and numeric-looking text.
+    const names = columns.map((column) => `?,${identifier(column)}`).join(",");
+    return target.state.query<{ migration_row: string }>(`SELECT JSON_OBJECT(${names}) AS migration_row FROM ${safeTable}`, columns)
+      .map(({ migration_row }) => JSON.parse(migration_row));
   } catch (error) {
     throw new ProviderError("MIGRATE_VERIFY_FAILED", "target table cannot be read after migration", {
-      table: tableName,
+      table: name,
       reason: error instanceof Error ? error.message : String(error),
     });
   }
@@ -182,9 +208,10 @@ export async function migrateStorage(options: StorageMigrationOptions): Promise<
       secrets: { count: refs.length, digest: digest(refs) },
     };
     if (!options.dryRun) {
-      options.target.state.migrate(tables.map(({ table }) => table.sql));
+      const ordered = orderTables(tables, options.target.config.state);
+      options.target.state.migrate(ordered.map(({ table }) => table.sql));
       options.target.state.transaction(() => {
-        for (const { table, columns, rows } of tables) {
+        for (const { table, columns, rows } of ordered) {
           if (!columns.length) continue;
           const names = columns.map(identifier).join(",");
           const placeholders = columns.map(() => "?").join(",");
@@ -202,10 +229,11 @@ export async function migrateStorage(options: StorageMigrationOptions): Promise<
       const stateProblems = options.target.state.verify();
       const blobProblems = await options.target.blob.verify(blobs.map(({ digest: value }) => value));
       const tableProblems: Array<Record<string, string>> = [];
-      for (const table of tableReports) {
-        const rows = targetTableRows(options.target, table.name);
-        if (rows.length !== table.rows || tableDigest(rows) !== table.digest) {
-          tableProblems.push({ kind: "table_mismatch", table: table.name, expected_rows: String(table.rows), actual_rows: String(rows.length) });
+      for (const [index, table] of tables.entries()) {
+        const expected = tableReports[index]!;
+        const rows = targetTableRows(options.target, table);
+        if (rows.length !== expected.rows || tableDigest(rows) !== expected.digest) {
+          tableProblems.push({ kind: "table_mismatch", table: expected.name, expected_rows: String(expected.rows), actual_rows: String(rows.length) });
         }
       }
       const secretProblems: Array<Record<string, string>> = [];
