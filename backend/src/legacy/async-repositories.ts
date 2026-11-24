@@ -190,7 +190,8 @@ export class AsyncJobRepository {
       const changed = await db.query("UPDATE jobs SET state=?,attempt=?,phase=?,outputs=?,cost_usd=?,error=?,feedback=?,updated_at=? WHERE id=? AND state=? AND attempt=? AND phase=?")
         .run(state, job.attempt, job.phase, canonicalJson(job.outputs), job.costUsd, job.error ? canonicalJson(job.error) : null, job.feedback ?? null, job.updatedAt, id, before.state, before.attempt, before.phase);
       if (!changed.changes) throw new FactoryError("JOB_STATE_INVALID", "任务已由其他执行者推进", { jobId: id, state });
-      await this.event(db, id, "job.state", { from: before.state, to: state, attempt: job.attempt }, job.updatedAt);
+      await this.event(db, id, "job.state", { from: before.state, to: state, attempt: job.attempt,
+        ...(state === "REJECTED" || patch.error?.code === "GATE_REJECTED" ? { gate_rejected: patch.error?.code === "GATE_REJECTED" } : {}) }, job.updatedAt);
       if (job.phase !== before.phase) await this.event(db, id, "job.phase", { from: before.phase, to: job.phase, attempt: job.attempt }, job.updatedAt);
       if (state === "SEALED") await this.event(db, id, "job.sealed", { outputs: job.outputs, ...(external ? { external, station: job.station, params: job.params } : {}) }, job.updatedAt);
         return job;

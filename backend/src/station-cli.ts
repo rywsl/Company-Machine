@@ -1,4 +1,5 @@
 import { dirname, join } from "node:path";
+import { existsSync } from "node:fs";
 import { selectedContainerProvider } from "../runtime/selected";
 import { Context, FactoryError, Gate, JobStore, LineRunner, LocalProvider, RunStore, Runner, canonicalJson, dumpJob, loadSnapshot, type RunState } from "./legacy";
 import { compileDynamicRunPlan } from "./legacy/dynamic-switch";
@@ -21,6 +22,10 @@ import { LocalBlobProvider, resolveStorageProviderConfig } from "./providers";
 import { S3BlobProvider } from "./storage-s3";
 import { stateProviderFor } from "./storage-sql";
 import { BunMysqlStateProvider, BunPostgresStateProvider } from "./storage-bun-sql";
+import { AsyncProviderStateDatabase, asyncTableColumns } from "./state-database";
+import { ManagedDatabase } from "./sqlite";
+import { hasTable } from "./legacy/schema";
+import { stationMetrics } from "./legacy/station-metrics";
 import { ServiceGateway, mcpManifest, openapiToTools } from "./legacy/service-gateway";
 
 export class CliUsageError extends Error {}
@@ -41,7 +46,7 @@ const commands = {
   bean: ["import --type TYPE --file PATH=HOST", "lineage BEAN --direction up|down"],
   events: ["[--since ISO] [--kind PREFIX] [--limit N]"],
   status: ["[--root PATH] [--json]"],
-  metrics: ["[--root PATH]"],
+  metrics: ["[--root PATH]", "station STATION METRIC [--since ISO] [--until ISO] [--root PATH]"],
   job: ["run STATION [--input PORT=BEAN] [--param NAME=JSON] [--cache]", "show JOB", "events JOB [--since ISO] [--kind PREFIX] [--limit N]", "exec JOB"],
   cache: ["ls [--station STATION]", "explain JOB", "invalidate (--key KEY|--job JOB|--station STATION|--bean BEAN) --reason TEXT"],
   line: ["plan LINE", "run LINE [--in PORT=BEAN] [--budget USD] [--variant STEP=VALUE] [--no-cache]", "exec RUN", "ls [--state STATE]", "show RUN", "nodes RUN", "events RUN [--since ISO] [--kind PREFIX] [--limit N]", "cancel RUN", "retry RUN NODE", "rebuild RUN"],
@@ -63,7 +68,8 @@ export function isStationScope(scope: string): scope is keyof typeof commands {
 }
 
 export function stationUsage(scope: keyof typeof commands): string {
-  if (scope === "events" || scope === "status" || scope === "metrics") return `factory ${scope} ${commands[scope][0]}`;
+  if (scope === "events" || scope === "status") return `factory ${scope} ${commands[scope][0]}`;
+  if (scope === "metrics") return commands.metrics.map((command) => `factory metrics ${command}`).join("\n");
   return `factory ${scope} commands\n  ${commands[scope].join("\n  ")}`;
 }
 
@@ -183,6 +189,42 @@ export async function runStationCli(argv: string[]): Promise<number> {
     throw new CliUsageError("Unknown factory command");
   }
   const root = options.root ?? process.env.FACTORY_ROOT ?? ".factory";
+  if (scope === "metrics" && operation === "station") {
+    const [station, metric, ...flags] = args;
+    if (!station || !metric || station.startsWith("--") || metric.startsWith("--") || options.registry || options.epoch || options.provider || options.localCommands) {
+      throw new CliUsageError("metrics station expects STATION METRIC [--since ISO] [--until ISO]");
+    }
+    const window = readOptions(flags, ["--since", "--until"]);
+    const since = window.has("--since") ? required(window, "--since") : undefined;
+    const until = window.has("--until") ? required(window, "--until") : undefined;
+    const state = resolveStorageProviderConfig().state;
+    if (state === "sqlite") {
+      const dsn = options.root ? undefined : process.env.MAO_SQLITE_DSN;
+      const factoryDatabase = process.env.MAO_ASYNC_SQL === "1"
+        ? process.env.BUSINESS_DB_PATH ?? process.env.FACTORY_DB_PATH : process.env.FACTORY_DB_PATH;
+      const databasePath = dsn?.replace(/^sqlite:\/\//i, "") ?? (options.root ? undefined : factoryDatabase) ?? join(root, "factory.db");
+      const snapshotRoot = options.root ?? process.env.FACTORY_ROOT ?? dirname(databasePath);
+      if (!existsSync(databasePath)) throw new FactoryError("EPOCH_UNSET", "没有已激活的 Registry epoch");
+      const database = new ManagedDatabase(databasePath, { readonly: true });
+      try {
+        const result = await stationMetrics({
+          hasTable: (table) => hasTable(database, table),
+          read: (sql, params) => database.query(sql).all(...params),
+        }, snapshotRoot, station, metric, { since, until });
+        console.log(canonicalJson(result));
+      } finally { database.close(); }
+    } else {
+      const database = AsyncProviderStateDatabase.from(state === "postgres" ? new BunPostgresStateProvider() : new BunMysqlStateProvider());
+      try {
+        const result = await stationMetrics({
+          hasTable: async (table) => (await asyncTableColumns(database, table)).size > 0,
+          read: (sql, params) => database.query(sql).all(...params),
+        }, root, station, metric, { since, until });
+        console.log(canonicalJson(result));
+      } finally { await database.close(); }
+    }
+    return 0;
+  }
   if ((scope === "status" || scope === "metrics") && operation !== "help" && operation !== "--help") {
     if (operation) throw new CliUsageError(`Unexpected argument: ${operation}`);
     const factory = (options.root ? undefined : process.env.FACTORY_DB_PATH) ?? join(root, "factory.db");

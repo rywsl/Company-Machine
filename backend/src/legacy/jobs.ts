@@ -198,7 +198,8 @@ export class JobStore {
       };
       this.db.query("UPDATE jobs SET state=?,attempt=?,phase=?,outputs=?,cost_usd=?,error=?,feedback=?,updated_at=? WHERE id=?")
         .run(state, job.attempt, job.phase, canonicalJson(job.outputs), job.costUsd, job.error ? canonicalJson(job.error) : null, job.feedback ?? null, job.updatedAt, id);
-      this.event(job, "job.state", { from: before.state, to: state, attempt: job.attempt });
+      this.event(job, "job.state", { from: before.state, to: state, attempt: job.attempt,
+        ...(state === "REJECTED" || patch.error?.code === "GATE_REJECTED" ? { gate_rejected: patch.error?.code === "GATE_REJECTED" } : {}) });
       if (job.phase !== before.phase) this.event(job, "job.phase", { from: before.phase, to: job.phase, attempt: job.attempt });
       if (state === "SEALED") {
         const provenance = external ? { external, station: job.station, params: job.params } : {};
