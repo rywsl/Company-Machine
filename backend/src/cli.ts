@@ -708,5 +708,6 @@ export async function main(argv = Bun.argv.slice(2)): Promise<number> {
 
 if (import.meta.main) {
   const code = await main();
-  if (Bun.argv[2] !== "serve" || code !== 0) process.exit(code);
+  const command = Bun.argv[2];
+  if (code !== 0 || (command !== "serve" && command !== "web")) process.exit(code);
 }

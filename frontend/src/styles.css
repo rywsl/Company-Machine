@@ -156,3 +156,23 @@ button:disabled { cursor: default; opacity: .55; }
 .count-badge, .status-badge { white-space: nowrap; }
 @media (max-width: 900px) { .dependency-grid { grid-template-columns: minmax(0, 1fr); } }
 @media (max-width: 720px) { .app-main { padding-top: 74px; } }
+
+.canvas-editing .react-flow__handle {
+  opacity: 1;
+  width: 12px;
+  height: 12px;
+  border: 2px solid #f8fafb;
+  background: var(--blue);
+  cursor: crosshair;
+}
+.canvas-editing .react-flow__handle:hover,
+.canvas-editing .react-flow__handle.valid { background: var(--green); }
+.canvas-editing .react-flow__edgeupdater { cursor: grab; }
+.canvas-editing .canvas-hint { display: inline; }
+.canvas-edit-error {
+  margin: 0;
+  padding: 8px 14px;
+  color: var(--ink);
+  background: #fffaf0;
+  font-size: 11px;
+}

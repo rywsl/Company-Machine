@@ -19,7 +19,7 @@ import {
 import { ApiError, LOG_PAGE_SIZE, cancelBusinessRun, cancelForemanTurn, configureHarness, createBusinessRun, dispatchBusinessRun, downloadAssetFile, ensureRuntime, getAssetsPage, getBootstrap, getBusinessRun, getBusinessRuns, getGraph, getLogs, getTalk, markProjectResourceReady, putProjectSecret, retryBusinessRun, sendArtifactFeedback, sendTalk, submitProjectIntake, subscribeToEvents, verifyHarness, type WebScope } from "./api";
 import { OperatorBindingForm } from "./OperatorBindingForm";
 import { WorkareaConversions } from "./WorkareaConversions";
-import { WorkareaGraphReleases } from "./WorkareaGraphReleases";
+import { WorkareaGraphReleases, type GraphCanvasEditor } from "./WorkareaGraphReleases";
 import { BusinessPackageExport, BusinessPackagePanel } from "./WorkareaBusinessPackage";
 import { describeOperatorHarnessMismatch, operatorHarnessMismatch } from "./operator-harness";
 import type { AssetPageData, AssetRecord, Bootstrap, BusinessRun, BusinessRunSummary, DependencyStatus, EventRecord, ForemanTurn, Graph, GraphNode, HarnessProfile, LayoutGraph, LayoutState, OperatorBindingView, Page, Scope, SecretRecord, StorageProviderStatus, TalkMessage } from "./types";
@@ -130,7 +130,7 @@ function Dashboard({ bootstrap, onCompose, onIntake, onImportPackage, onSecrets,
     <section className="panel recent-panel"><div className="panel-head"><div><span className="eyebrow">RECENT ACTIVITY</span><h2>最近运行</h2></div><button className="text-button" onClick={onCompose}>进入编排</button></div><div className="recent-strip"><SummaryItem label="最近日志" value={`${bootstrap.logs.length} 条`} /><SummaryItem label="资产" value={`${bootstrap.assetTotal ?? bootstrap.assets.length} 项`} /><SummaryItem label="Foreman" value={bootstrap.foreman.configured ? "可用" : "待配置"} /><SummaryItem label="宪法" value={display(bootstrap.constitution.version, "未配置")} /></div></section></section>;
 }
 
-function CanvasView({ graph, layout, onLayout, onSelect, onOpenWorkarea }: { graph: Graph; layout: LayoutState; onLayout: (graph: Graph, nodes: FlowNode[], viewport: Viewport) => void; onSelect: (node: GraphNode | null) => void; onOpenWorkarea: (id: string) => void }): ReactElement {
+function CanvasView({ graph, layout, onLayout, onSelect, onOpenWorkarea, editor }: { graph: Graph; layout: LayoutState; onLayout: (graph: Graph, nodes: FlowNode[], viewport: Viewport) => void; onSelect: (node: GraphNode | null) => void; onOpenWorkarea: (id: string) => void; editor?: GraphCanvasEditor }): ReactElement {
   const saved = graphLayout(layout, graph); const [nodes, setNodes] = useState<FlowNode[]>(() => makeFlowNodes(graph, layout)); const [flow, setFlow] = useState<ReactFlowInstance<FlowNode, Edge> | null>(null);
   useEffect(() => { setNodes(makeFlowNodes(graph, layout)); }, [graph, layout]);
   const edges = useMemo(() => makeFlowEdges(graph), [graph]);
@@ -139,8 +139,27 @@ function CanvasView({ graph, layout, onLayout, onSelect, onOpenWorkarea }: { gra
   const handleMoveEnd = useCallback((_: unknown, viewport: Viewport) => { onLayout(graph, nodes, viewport); }, [graph, nodes, onLayout]);
   const handleNodeClick = useCallback((_: React.MouseEvent, node: FlowNode) => onSelect(node.data.source), [onSelect]);
   const handleNodeDoubleClick = useCallback((_: React.MouseEvent, node: FlowNode) => { if (graph.scope === "factory" && node.data.source.type === "workarea") onOpenWorkarea(node.id); }, [graph.scope, onOpenWorkarea]);
-  return <div className="canvas-panel"><div className="canvas-tools"><span className="canvas-hint">{graph.scope === "factory" ? "双击厂区进入内部" : "Operator 管理 Machine，Foreman 处理细节"}</span><span className="zoom-readout">{Math.round((saved.viewport?.zoom ?? 1) * 100)}%</span><button onClick={() => flow?.zoomOut()} aria-label="缩小">−</button><button onClick={() => flow?.zoomIn()} aria-label="放大">＋</button><button onClick={() => flow?.fitView({ padding: 0.2 })} aria-label="适应画布">适应</button></div>
-    <div className="flow-shell">{graph.nodes.length ? <ReactFlow<FlowNode, Edge> key={graph.id} nodes={nodes} edges={edges} nodeTypes={nodeTypes} onInit={setFlow} onNodesChange={handleNodesChange} onNodeDragStop={handleNodeDragStop} onMoveEnd={handleMoveEnd} onNodeClick={handleNodeClick} onNodeDoubleClick={handleNodeDoubleClick} defaultViewport={saved.viewport} minZoom={0.35} maxZoom={1.8} fitView={false} nodesConnectable={false} edgesReconnectable={false} panOnDrag selectionOnDrag={false} zoomOnScroll zoomOnPinch zoomOnDoubleClick={false} proOptions={{ hideAttribution: true }}><Background color="#d8e0e4" gap={28} size={1} /><Controls showInteractive={false} position="bottom-right" /></ReactFlow> : <EmptyState text="没有可展示的拓扑" />}</div><div className="canvas-legend"><span><i className="legend-dot good" />运行状态</span><span><i className="legend-line" />物料流转</span><span><i className="legend-line condition" />条件表达</span></div></div>;
+  return <div className={editor ? "canvas-panel canvas-editing" : "canvas-panel"}>
+    <div className="canvas-tools">
+      <span className="canvas-hint">{editor ? "拖动节点右侧圆点新增连接，拖动连线端点修改连接。" : graph.scope === "factory" ? "双击厂区进入内部" : "Operator 管理 Machine，Foreman 处理细节"}</span>
+      {editor && <button type="button" onClick={editor.onReturn}>返回编排版本</button>}
+      <span className="zoom-readout">{Math.round((saved.viewport?.zoom ?? 1) * 100)}%</span>
+      <button onClick={() => flow?.zoomOut()} aria-label="缩小">−</button>
+      <button onClick={() => flow?.zoomIn()} aria-label="放大">＋</button>
+      <button onClick={() => flow?.fitView({ padding: 0.2 })} aria-label="适应画布">适应</button>
+    </div>
+    {editor?.error && <p className="canvas-edit-error" role="status">{editor.error}</p>}
+    <div className="flow-shell">{graph.nodes.length ? <ReactFlow<FlowNode, Edge>
+      key={graph.id} nodes={nodes} edges={edges} nodeTypes={nodeTypes}
+      onInit={setFlow} onNodesChange={handleNodesChange} onNodeDragStop={handleNodeDragStop} onMoveEnd={handleMoveEnd}
+      onNodeClick={editor ? undefined : handleNodeClick} onNodeDoubleClick={handleNodeDoubleClick}
+      defaultViewport={saved.viewport} minZoom={0.35} maxZoom={1.8} fitView={false}
+      nodesConnectable={Boolean(editor)} edgesReconnectable={Boolean(editor)}
+      onConnect={editor?.onConnect} onReconnect={editor && ((edge, connection) => editor.onReconnect(edge.id, connection))}
+      panOnDrag selectionOnDrag={false} zoomOnScroll zoomOnPinch zoomOnDoubleClick={false} proOptions={{ hideAttribution: true }}
+    ><Background color="#d8e0e4" gap={28} size={1} /><Controls showInteractive={false} position="bottom-right" /></ReactFlow> : <EmptyState text="没有可展示的拓扑" />}</div>
+    <div className="canvas-legend"><span><i className="legend-dot good" />运行状态</span><span><i className="legend-line" />物料流转</span><span><i className="legend-line condition" />条件表达</span></div>
+  </div>;
 }
 
 type HarnessForm = {
@@ -626,7 +645,41 @@ function NodeDetail({ node, bootstrap, onConfigureOperator, onBindingSaved, onCl
 
 function ComposePage({ bootstrap, graph, scope, layout, foremanOpen, selected, talk, foremanTurns, foremanActivity, runRevision, onCancelTalk, harnessConfigRole, harnessConfigRuntime, onToggleForeman, onBack, onLayout, onSelect, onOpenWorkarea, onConfigureForeman, onConfigureOperator, onBindingSaved, onCloseHarnessConfig, onHarnessProfileSaved, onSendTalk, onOpenSecret, onOpenAsset, onAddProject, onGraphPublished, onAcceptPackage, materialConversions }: { bootstrap: Bootstrap; graph: Graph; scope: Scope; layout: LayoutState; foremanOpen: boolean; selected: GraphNode | null; talk: TalkMessage[]; foremanTurns: Record<string, ForemanTurn>; foremanActivity: Record<string, string>; runRevision: number; onCancelTalk: (id: string) => Promise<void>; harnessConfigRole: "operator" | "foreman" | null; harnessConfigRuntime: string; onToggleForeman: () => void; onBack: () => void; onLayout: (graph: Graph, nodes: FlowNode[], viewport: Viewport) => void; onSelect: (node: GraphNode | null) => void; onOpenWorkarea: (id: string) => void; onConfigureForeman: () => void; onConfigureOperator: (runtime?: string) => void; onBindingSaved: (unitId: string, binding: OperatorBindingView) => void; onCloseHarnessConfig: () => void; onHarnessProfileSaved: (profile: HarnessProfile, foreman: Bootstrap["foreman"]) => void; onSendTalk: (text: string) => Promise<void>; onOpenSecret: (request: SecretRecord) => void; onOpenAsset: (asset: AssetRecord) => void; onAddProject: () => void; onGraphPublished: () => void; onAcceptPackage: () => void; materialConversions: ReactNode }): ReactElement {
   const isBusinessSystem = scope === "workarea" && graph.metadata?.projection !== "web_read_model.registry_line";
-  return <section className="compose-page"><div className="compose-head"><div><span className="eyebrow">{scope === "factory" ? "FACTORY TOPOLOGY" : "WORKAREA TOPOLOGY"}</span><h1>{scope === "factory" ? "工厂" : graph.title}</h1><p>{scope === "factory" ? "厂区是现有执行图的聚合节点。双击进入内部。" : isBusinessSystem ? "每个项目有自己的 Operator 和 Machine。" : "Registry Line 的 Station、Machine 与运行状态。"}</p></div><div className="compose-actions">{scope === "workarea" && <><button className="secondary-button" onClick={onBack}>← 返回工厂</button>{isBusinessSystem && <><button className="secondary-button" onClick={onAddProject}>添加项目</button>{materialConversions}{bootstrap.businessPackages?.export.includes(graph.id) && <BusinessPackageExport key={graph.id} systemId={graph.id} />}{(graph.metadata?.portability as { state?: string } | undefined)?.state === "needs_acceptance" && <><span className="row-state warn">待买方验收</span>{bootstrap.businessPackages?.accept.includes(graph.id) && <button className="secondary-button" onClick={onAcceptPackage}>买方验收</button>}</>}<WorkareaGraphReleases key={graph.id} graph={graph} positions={graphLayout(layout, graph).nodes} onPublished={onGraphPublished} /></>}</>}<button className={`foreman-toggle ${foremanOpen ? "active" : ""}`} onClick={onToggleForeman}><span className={`status-dot ${bootstrap.foreman.configured ? "good" : "warn"}`} />{foremanOpen ? "隐藏厂长" : "打开厂长"}</button></div></div><div className="compose-body"><CanvasView graph={graph} layout={layout} onLayout={onLayout} onSelect={onSelect} onOpenWorkarea={onOpenWorkarea} />{isBusinessSystem && <BusinessRunsPanel key={graph.id} businessSystemId={graph.id} revision={runRevision} bootstrap={bootstrap} onOpenAsset={onOpenAsset} />}{foremanOpen && <ForemanPanel open={foremanOpen} bootstrap={bootstrap} talk={talk} turns={foremanTurns} activity={Object.values(foremanActivity).at(-1) ?? ""} onCancel={onCancelTalk} onConfigureForeman={onConfigureForeman} onClose={onToggleForeman} onSend={onSendTalk} onOpenSecret={onOpenSecret} />}{selected && !harnessConfigRole && <NodeDetail node={selected} bootstrap={bootstrap} onConfigureOperator={onConfigureOperator} onBindingSaved={onBindingSaved} onClose={() => onSelect(null)} />}{harnessConfigRole && <HarnessConfigPanel open role={harnessConfigRole} bootstrap={bootstrap} initialRuntime={harnessConfigRuntime} onClose={onCloseHarnessConfig} onSaved={onHarnessProfileSaved} />}</div></section>;
+  const renderPage = (releaseControls?: ReactNode, editor?: GraphCanvasEditor) => <section className="compose-page">
+    <div className="compose-head">
+      <div>
+        <span className="eyebrow">{scope === "factory" ? "FACTORY TOPOLOGY" : "WORKAREA TOPOLOGY"}</span>
+        <h1>{scope === "factory" ? "工厂" : graph.title}</h1>
+        <p>{scope === "factory" ? "厂区是现有执行图的聚合节点。双击进入内部。" : isBusinessSystem ? "每个项目有自己的 Operator 和 Machine。" : "Registry Line 的 Station、Machine 与运行状态。"}</p>
+      </div>
+      <div className="compose-actions">
+        {scope === "workarea" && <button className="secondary-button" onClick={onBack}>← 返回工厂</button>}
+        {isBusinessSystem && <>
+          <button className="secondary-button" onClick={onAddProject}>添加项目</button>
+          {materialConversions}
+          {bootstrap.businessPackages?.export.includes(graph.id) && <BusinessPackageExport key={graph.id} systemId={graph.id} />}
+          {(graph.metadata?.portability as { state?: string } | undefined)?.state === "needs_acceptance" && <>
+            <span className="row-state warn">待买方验收</span>
+            {bootstrap.businessPackages?.accept.includes(graph.id) && <button className="secondary-button" onClick={onAcceptPackage}>买方验收</button>}
+          </>}
+          {releaseControls}
+        </>}
+        <button className={`foreman-toggle ${foremanOpen ? "active" : ""}`} onClick={onToggleForeman}>
+          <span className={`status-dot ${bootstrap.foreman.configured ? "good" : "warn"}`} />{foremanOpen ? "隐藏厂长" : "打开厂长"}
+        </button>
+      </div>
+    </div>
+    <div className="compose-body">
+      <CanvasView graph={editor?.graph ?? graph} layout={layout} onLayout={onLayout} onSelect={onSelect} onOpenWorkarea={onOpenWorkarea} editor={editor} />
+      {!editor && <>
+        {isBusinessSystem && <BusinessRunsPanel key={graph.id} businessSystemId={graph.id} revision={runRevision} bootstrap={bootstrap} onOpenAsset={onOpenAsset} />}
+        {foremanOpen && <ForemanPanel open={foremanOpen} bootstrap={bootstrap} talk={talk} turns={foremanTurns} activity={Object.values(foremanActivity).at(-1) ?? ""} onCancel={onCancelTalk} onConfigureForeman={onConfigureForeman} onClose={onToggleForeman} onSend={onSendTalk} onOpenSecret={onOpenSecret} />}
+        {selected && !harnessConfigRole && <NodeDetail node={selected} bootstrap={bootstrap} onConfigureOperator={onConfigureOperator} onBindingSaved={onBindingSaved} onClose={() => onSelect(null)} />}
+        {harnessConfigRole && <HarnessConfigPanel open role={harnessConfigRole} bootstrap={bootstrap} initialRuntime={harnessConfigRuntime} onClose={onCloseHarnessConfig} onSaved={onHarnessProfileSaved} />}
+      </>}
+    </div>
+  </section>;
+  return isBusinessSystem ? <WorkareaGraphReleases key={graph.id} graph={graph} positions={graphLayout(layout, graph).nodes} onPublished={onGraphPublished}>{renderPage}</WorkareaGraphReleases> : renderPage();
 }
 
 function IntakePanel({ system, onClose, onSaved }: { system?: { id: string; title: string }; onClose: () => void; onSaved: () => Promise<void> }): ReactElement {

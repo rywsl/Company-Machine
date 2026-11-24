@@ -1046,12 +1046,13 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         return response({ code: "FORBIDDEN_SCOPE", message: "只有业务系统范围凭据可以管理图版本" }, 403);
       }
       const releaseId = graphReleaseMatch[2];
+      const canEdit = !principal?.scoped || canMutate(principal);
       if (request.method === "GET" && !releaseId) {
         const releases = store.listGraphReleases(systemId);
-        return releases ? response(portableValue(releases)) : response({ error: "business system was not found" }, 404);
+        return releases ? response(portableValue({ ...releases, canEdit })) : response({ error: "business system was not found" }, 404);
       }
       if (request.method !== "POST") return response({ error: "route not found" }, 404);
-      if (principal?.scoped && !canMutate(principal)) return response({ code: "FORBIDDEN_ROLE", message: "当前凭据不能管理图版本" }, 403);
+      if (!canEdit) return response({ code: "FORBIDDEN_ROLE", message: "当前凭据不能管理图版本" }, 403);
       if (releaseId && graphReleaseMatch[3] === "shadow") {
         const claim = store.claimGraphOfflineShadow(systemId, releaseId);
         if (claim.error === "release") return response({ error: "business graph release was not found" }, 404);
@@ -2595,14 +2596,29 @@ function graphProjection(store: SqliteStore, scope: string, workarea: string | n
     }
     const profiles = operatorUnits.length ? store.listHarnessProfiles() : [];
     const projectedUnits = released ? units.filter((unit) => unit.status !== "archived" && storedById.has(unit.id)) : units;
-    const nodes = units.length || released ? projectedUnits.map((unit, index) => {
+    const authoredPositions = new Map(projectedUnits.flatMap(({ id }) => {
+      const position = storedById.get(id)?.position;
+      return Number.isFinite(position?.x) && Number.isFinite(position?.y) ? [[id, { x: position.x, y: position.y }] as const] : [];
+    }));
+    const occupied = [...authoredPositions.values()];
+    const unitPosition = (unit: typeof projectedUnits[number]) => {
+      const authored = authoredPositions.get(unit.id);
+      if (authored) return authored;
+      const x = unit.kind === "operator" ? 170 : 470;
+      let y = 130;
+      while (occupied.some((position) => Math.abs(x - position.x) < 210 && Math.abs(y - position.y) < 130)) y += 180;
+      const position = { x, y };
+      occupied.push(position);
+      return position;
+    };
+    const nodes = units.length || released ? projectedUnits.map((unit) => {
       const saved = storedById.get(unit.id);
       return {
       id: unit.id,
       type: unit.kind,
       group: unit.projectId ?? unit.businessSystemId,
       label: released && typeof saved?.label === "string" ? redactText(saved.label) : unit.kind === "operator" ? "Operator" : unit.name,
-      position: saved?.position && typeof saved.position === "object" ? saved.position : { x: unit.kind === "operator" ? 170 : 470, y: 130 + Math.floor(index / 2) * 180 },
+      position: unitPosition(unit),
       status: unit.status === "pending" ? "waiting" : unit.status,
       metadata: { project: unit.name, harness: unit.harnessRuntime, model: unit.model, source_kind: unit.metadata.source_kind },
       ...(unit.kind === "operator" ? { operatorBinding: operatorBindingView(unit, profiles) } : {}),
