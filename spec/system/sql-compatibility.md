@@ -22,7 +22,7 @@ Repository 只创建固定 SQL 模板与参数数组。SQLite、PostgreSQL 和 M
 
 异步迁移只忽略目标 provider 明确报告的“列或索引已经存在”结果。连接断开、权限错误、语法错误、锁超时和其他迁移异常必须向上返回，不能被初始化代码吞掉。重复初始化通过重新执行 schema 并由 provider `verify()` 校验来证明幂等性。
 
-`tools/sql-compatibility-harness.ts --database sqlite|postgres|mysql|all` 运行真实数据库路径。SQLite 使用 Bun.SQL 内存数据库，PostgreSQL 和 MySQL 使用 `MAO_POSTGRES_DSN` 与 `MAO_MYSQL_DSN`，并要求分别设置 `MAO_POSTGRES_IMAGE_DIGEST` 与 `MAO_MYSQL_IMAGE_DIGEST`。Harness 在初始化后重复执行 schema 初始化，并调用 provider verify，证明重复迁移和连接校验都成功。Legacy smoke 每次使用新的幂等键和回执键，因此可以在保留历史数据的远程数据库上重复运行，不依赖清空用户数据。报告中的 `database_version` 来自实际数据库版本，`image_digest` 记录固定测试镜像摘要，`migration_version` 标识已验证的活动 schema，`migration_digest` 是活动迁移源码摘要。Harness 覆盖业务系统、项目、Artifact、Material、BusinessRun、幂等键、事件追加、并发序号分配、HMAC Ingress、Ingress 重放保护、Delivery Webhook、交付回执，以及 Promise-only `AsyncRunRepository`、`AsyncWarehouse`、`AsyncReceiptRepository`、`AsyncApprovalRepository`、`AsyncSchedulerRepository`、`AsyncLineRunner`、已编译 Planner 附加计划和 `AsyncJobCache` 的 Job/Run、Bean/CAS、封存、血缘、物化、调度、审批、缓存和摘要校验。异步动态路径包含 Map 的展开、`max_parallel`、恢复和聚合，Subline 的父子 Run 结算，Until 的持久化迭代和重启恢复，Planner 的冻结计划挂接。Ingress 还覆盖 Bearer 二进制 CAS 摄入和文件摘要校验，Delivery Webhook 覆盖失败队列、手动重试和签名交付。Harness 还验证事务回滚后无残留写入。Harness 输出迁移摘要、schema 统计、安全检查和业务路径计数，当前每个数据库通过 52 项测试和 51 条业务路径。缺失或不可用的真实 provider 使命令失败，`skipped` 保持为零。
+`tools/sql-compatibility-harness.ts --database sqlite|postgres|mysql|all` 运行真实数据库路径。SQLite 使用 Bun.SQL 内存数据库，PostgreSQL 和 MySQL 使用 `MAO_POSTGRES_DSN` 与 `MAO_MYSQL_DSN`，并要求分别设置 `MAO_POSTGRES_IMAGE_DIGEST` 与 `MAO_MYSQL_IMAGE_DIGEST`。Harness 在初始化后重复执行 schema 初始化，并调用 provider verify，证明重复迁移和连接校验都成功。Legacy smoke 每次使用新的幂等键和回执键，因此可以在保留历史数据的远程数据库上重复运行，不依赖清空用户数据。报告中的 `database_version` 来自实际数据库版本，`image_digest` 记录固定测试镜像摘要，`migration_version` 标识已验证的活动 schema，`migration_digest` 是活动迁移源码摘要。Harness 覆盖业务系统、项目、Artifact、Material、BusinessRun、幂等键、事件追加、并发序号分配、HMAC Ingress、Ingress 重放保护、Delivery Webhook、交付回执，以及 Promise-only `AsyncRunRepository`、`AsyncWarehouse`、`AsyncReceiptRepository`、`AsyncApprovalRepository`、`AsyncSchedulerRepository`、`AsyncLineRunner`、已编译 Planner 附加计划和 `AsyncJobCache` 的 Job/Run、Bean/CAS、封存、血缘、物化、调度、审批、缓存和摘要校验。异步动态路径包含 Map 的展开、`max_parallel`、恢复和聚合，Subline 的父子 Run 结算，Until 的持久化迭代和重启恢复，Planner 的冻结计划挂接。Ingress 还覆盖 Bearer 二进制 CAS 摄入和文件摘要校验，Delivery Webhook 覆盖失败队列、手动重试和签名交付。Harness 还验证 Registry 脚本工位从入队到封存输出的执行，以及事务回滚后无残留写入。Harness 输出迁移摘要、schema 统计、安全检查和业务路径计数，每个数据库应通过 53 项测试和 52 条业务路径。缺失或不可用的真实 provider 使命令失败，`skipped` 保持为零。
 
 当宿主没有 `psql` 或 `mysql` CLI 时，Harness 会在检测到已运行的 Podman 容器后，为同步 Legacy 兼容边界生成受控的 argv 前缀。默认容器名为 `mao-sql-pg` 与 `mao-sql-mysql`，也可以通过 `MAO_POSTGRES_CONTAINER`、`MAO_MYSQL_CONTAINER` 或显式 `MAO_*_COMMAND_PREFIX` 覆盖。容器不存在时仍按 `PROVIDER_UNAVAILABLE` 失败，不能把异步路径通过当作同步 Legacy 的兼容性证明。同步 Legacy smoke 还会在同一 provider 上运行真实 `Runner`、`LineRunner` 和 Sink 回执路径，使用仓库内固定脚本 fixture，不以伪造的 Job 状态替代执行结果。
 
@@ -36,13 +36,13 @@ Legacy `JobCache` 的 JSON 输入输出校验在 Repository 适配器中完成�
 
 `AsyncJobRepository` 和 `AsyncWarehouse` 是 Legacy 生产异步迁移的 Promise-only 边界。`AsyncWarehouse` 使用参数化 SQL 读写 `beans`、`payload_files`、`seals`、`lineage` 和 `bean_labels`，按 UTF-8 字节顺序保存 `payload_files.position`，并通过活动 `BlobProvider` 完成 CAS 写入、读取、物化和校验。批量封存与血缘替换在同一异步事务中完成，facts 冲突和未知 Bean 必须回滚。`warehouse_sequences` 为封存主键提供跨 provider 的单调序号，并在旧版整数 `seals.id` 表上从已有最大值继续，避免迁移后重复主键。远程 provider 不得通过同步 `Warehouse` 或同步 `StateDatabase` 适配器伪装成异步路径。
 
-`AsyncReceiptRepository` 使用参数化 SQL 保存 Sink 回执。唯一约束由 `(station_name,idempotency_key,status)` 组成，以兼容 MySQL 的索引能力。claim 遇到并发唯一冲突时先回滚事务，再读取活动回执并返回 verified duplicate 或明确的 conflict/unverified 错误。publish、settle 和 void 只允许合法状态迁移，状态和幂等判断不能通过同步 `ReceiptStore` 回退。
+`AsyncReceiptRepository` 使用参数化 SQL 保存 Sink 回执。以工位名和完整幂等键计算的 SHA-256 摘要在活动认领表中唯一，完整键仍用于校验。认领和回执在同一事务内持久化。已有认领返回 verified duplicate 或明确的 conflict/unverified 错误。publish、settle 和 void 校验当前状态，void 在同一事务中释放认领。
 
 `AsyncSchedulerRepository` 使用 Promise-only SQL 保存异步队列、claim、dispatch、死信、Bean pending、trigger cursor、Bean fire、cron fire 和 quarantine。队列入队、claim/release、Bean fire、cron fire 与 quarantine/release 都是幂等操作，触发游标只允许单调前进。它只保存协调状态，脚本执行、Runner 调用和快照解析由上层异步协调器完成。
 
 `AsyncLineRunner` 只通过 `AsyncRunRepository` 和 `AsyncJobRepository` 读写 Run、RunNode 和 Job。节点依赖满足后才提交 Job，终态 Job 通过异步节点结算写入输出，节点全部完成后事务化更新 Run 输出和终态。它不直接持有数据库连接，也不复用同步 `LineRunner`。
 
-Switch 动态节点在异步边界内读取输入或上游物料引用，使用 MRL 条件选择分支，持久化 selected 参数，并把未选择的目标节点标记为 `SKIPPED`。Map 动态节点按输入或上游列表恢复展开实例，使用 `max_parallel` 控制站点提交并在所有站点完成后聚合输出。Until 动态节点按 `max_iter` 持久化 `@N` 迭代节点，重启后继续未完成迭代，并使用登记的物料值求值 `out` 和 `gate.attempt` 条件。Subline 动态节点验证冻结摘要和 epoch，创建子 Run，递归派发子节点并将终态输出或失败传回父 Run。Planner 动态节点只接受外部 resolver 提供的已编译冻结 `RunPlan`，校验 line、epoch、digest 后写入附件并恢复附加节点，不能在异步 Runner 内调用同步 `compilePlan`。
+Switch 动态节点在异步边界内读取输入或上游物料引用，使用 MRL 条件选择分支，持久化 selected 参数，并把未选择的目标节点标记为 `SKIPPED`。Map 动态节点按输入或上游列表恢复展开实例，使用 `max_parallel` 控制站点提交并在所有站点完成后聚合输出。Until 动态节点按 `max_iter` 持久化 `@N` 迭代节点，重启后继续未完成迭代，并使用登记的物料值求值 `out` 和 `gate.attempt` 条件。Subline 动态节点验证冻结摘要和 epoch，创建子 Run，递归派发子节点并将终态输出或失败传回父 Run。Planner 动态节点校验已编译 `RunPlan` 的 line、epoch 和 digest，写入附件并恢复附加节点。异步 Registry 执行从冻结快照编译封存前的 Plan Bean，并在同一事务挂接计划。已编译的冻结计划也可由 resolver 提供。
 
 `AsyncApprovalRepository` 通过 Promise-only SQL 保存审批请求、脱敏 payload、幂等 request ID、决定和超时状态。初始化将 PostgreSQL 的 `DOUBLE` 转为 `DOUBLE PRECISION`，并兼容历史 `approval_votes.by` 列与新 `by_actor` 列。`AsyncJobCache` 只通过 Promise-only Job/Bean 查询执行缓存绑定、命中、失效和解释。命中校验输出 Bean 的 sealed、过期和 quarantine 状态，跨 SQLite、PostgreSQL、MySQL 的缓存索引和序列由 provider-neutral schema 初始化。
 
@@ -97,7 +97,7 @@ SQLite 专用 `PRAGMA`、JSON 函数和锁语义只能保留在 SQLite Provider�
 
 同步 CLI provider 先对固定 SQL 模板执行方言转换，再绑定参数。方言转换不能读取或修改参数值中的 JSON、反引号、分号、`PRAGMA`、`WITHOUT ROWID`、`json_set` 或注释内容。绑定后的值只作为客户端命令的安全字面量进入 Legacy 兼容边界。
 
-MySQL 的索引列必须使用 provider 固定 allowlist 中的有限长度 `VARCHAR(128)`。未参与键的 JSON、payload、计划、回执和日志字段继续使用 `TEXT` 或 `LONGTEXT`。`idempotency_key` 等可能由业务模板生成的长值不能直接作为 MySQL 文本唯一键，Legacy Receipt 使用 `station_name` 与 `idempotency_digest` 建立唯一边界，并在查询时保留完整原值校验。诊断可以保留安全的列名，但不能保留 SQL 字面量、DSN 或凭据。
+MySQL 的索引列使用限定长度的列定义。未参与键的 JSON、payload、计划、回执和日志字段继续使用 `TEXT` 或 `LONGTEXT`。`idempotency_key` 等可能由业务模板生成的长值以摘要建立唯一边界，并在查询时保留完整原值校验。Bun.SQL MySQL 的 `affectedRows` 归一化为 Repository 使用的 `changes`，事务内外的条件写入都使用该结果判断状态是否推进。诊断可以保留安全的列名，SQL 字面量、DSN 和凭据应脱敏。
 
 `business_conversions` 在同步和异步 provider 上使用由业务系统、kind、summary、inputs 和 outputs 计算的 `identity_digest`。迁移先按完整字段去重，再回填摘要并建立唯一边界。摘要包含业务系统标识，因此相同转换不能跨业务系统合并。全新数据库和已有数据库都必须通过该迁移。
 

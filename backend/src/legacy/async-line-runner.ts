@@ -1,10 +1,16 @@
-import type { AsyncJobRepository } from "./async-repositories";
+import { AsyncJobRepository } from "./async-repositories";
+import { AsyncSchedulerRepository } from "./async-scheduler";
+import { AsyncJobCache } from "./async-cache";
+import { cacheableRoles } from "./cache";
+import type { Snapshot } from "./snapshot";
+import { paramsValue } from "./values";
 import { AsyncRunRepository } from "./async-runs";
 import { FactoryError } from "./errors";
 import { type Clock, type IdSource } from "./foundation";
 import type { Run, RunNode } from "./runs";
 import type { RunPlan, PlanNode } from "./runplan";
 import { compileExpr, type EvalEnvironment, type MrlValue } from "../../mrl/evaluator";
+import { compileTemplate } from "../../mrl/template";
 import { BOOL, DYN, INT, record } from "../../mrl/types";
 import { switchTargets } from "./dynamic-switch";
 import { mapCount, mapFamily } from "./dynamic-map";
@@ -14,6 +20,11 @@ import type { Job } from "./jobs";
 
 type PortIds = Record<string, string[]>;
 type JsonObject = Record<string, unknown>;
+type Execution = {
+  snapshot: Snapshot;
+  cache?: AsyncJobCache;
+  checkInputs(station: string, inputs: Record<string, string | string[]>, params: JsonObject): Promise<void>;
+};
 
 function nodeInputs(run: Run, node: PlanNode, nodes: ReadonlyMap<string, RunNode>, item?: string): Record<string, string[]> {
   const result: Record<string, string[]> = {};
@@ -27,11 +38,7 @@ function nodeInputs(run: Run, node: PlanNode, nodes: ReadonlyMap<string, RunNode
 }
 
 /**
- * Minimal Promise-only line coordinator.
- *
- * It owns durable RunNode and Job transitions while leaving Harness execution
- * to the caller. Dynamic Map expansion attaches additional nodes through
- * AsyncRunRepository without introducing synchronous SQL.
+ * Advances a frozen Run and submits ready Jobs in the async state provider.
  */
 export class AsyncLineRunner {
   constructor(
@@ -41,6 +48,7 @@ export class AsyncLineRunner {
     readonly ids: IdSource,
     readonly materialValue: (id: string) => Promise<unknown> = async (id) => ({ id }),
     readonly planResolver?: (id: string) => Promise<RunPlan>,
+    readonly execution?: Execution,
   ) {}
 
   async start(plan: RunPlan, options: { inputs: Record<string, string | readonly string[]>; budgetCapUsd?: number; trigger?: JsonObject; sinkMode?: "execute" | "dry-run" }): Promise<Run> {
@@ -57,6 +65,27 @@ export class AsyncLineRunner {
       if (node.state !== "SUBMITTED" || !node.jobId) continue;
       const job = await this.jobs.get(node.jobId);
       if (job.state === "SEALED" || job.state === "DEAD") nodes.set(node.nodeId, await this.runs.settleNode(runId, node.nodeId, job));
+    }
+    const failed = [...nodes.values()].find(({ state }) => state === "FAILED");
+    if (run.state === "RUNNING" && failed) {
+      run = await this.runs.transition(runId, "FAILING", "async node failed", undefined, failed.error ?? { code: "NODE_FAILED" });
+    }
+    if (run.state === "FAILING" || run.state === "CANCELLING") {
+      for (const node of nodes.values()) {
+        if (node.state !== "WAITING") continue;
+        const childId = node.params?.child_run;
+        if (typeof childId === "string") {
+          const child = await this.runs.get(childId);
+          if (["PENDING", "RUNNING", "FAILING"].includes(child.state)) await this.runs.transition(childId, "CANCELLING");
+          await this.tick(childId);
+          if (!["CANCELLED", "SUCCEEDED", "FAILED"].includes((await this.runs.get(childId)).state)) continue;
+          await this.runs.settleSubline(runId, node.nodeId, childId);
+        } else await this.runs.skipNode(runId, node.nodeId);
+      }
+      if ((await this.runs.nodes(runId)).every(({ state }) => state !== "WAITING" && state !== "SUBMITTED")) {
+        await this.runs.transition(runId, run.state === "FAILING" ? "FAILED" : "CANCELLED");
+      }
+      return [];
     }
     for (const planned of plan.nodes) {
       if (planned.role !== "planner") continue;
@@ -86,17 +115,24 @@ export class AsyncLineRunner {
         }
         continue;
       }
-      if (!planned.deps.every((dependency) => nodes.get(dependency)?.state === "DONE")) continue;
+      const readiness = this.readiness(plan, planned, nodes);
+      if (readiness === "waiting") continue;
+      if (readiness === "skipped") { await this.runs.skipNode(runId, planned.id); continue; }
       const childPlan = restoreSubline(planned.subline, run.epoch, planned.step);
       const childInputs = nodeInputs(run, planned, nodes);
-      const child = await this.runs.create(childPlan, {
-        inputs: childInputs,
-        budgetCapUsd: childPlan.budgetCapUsd ?? undefined,
-        useCache: run.useCache,
-        sinkMode: run.sinkMode,
-        trigger: { on: "subline", parent: runId, step: planned.id },
+      const child = await this.runs.db.transaction(async (db) => {
+        await db.query("UPDATE runs SET updated_at=updated_at WHERE id=?").run(runId);
+        const runs = new AsyncRunRepository(db, this.clock, this.ids);
+        const alreadyAttached = (await runs.node(runId, planned.id)).params?.child_run;
+        if (typeof alreadyAttached === "string") return runs.get(alreadyAttached);
+        const created = await runs.create(childPlan, {
+          inputs: childInputs, budgetCapUsd: childPlan.budgetCapUsd ?? undefined,
+          useCache: run.useCache, sinkMode: run.sinkMode,
+          trigger: { on: "subline", parent: runId, step: planned.id },
+        });
+        await runs.attachSubline(runId, planned.id, created);
+        return created;
       });
-      await this.runs.attachSubline(runId, planned.id, child);
       submitted.push(...await this.tick(child.id));
     }
     nodes = new Map((await this.runs.nodes(runId)).map((node) => [node.nodeId, node]));
@@ -105,7 +141,9 @@ export class AsyncLineRunner {
       const node = nodes.get(planned.id);
       if (!node || node.state !== "WAITING" || !planned.switch) continue;
       const definition = planned.switch;
-      if (!switchDepsReady(planned, nodes)) continue;
+      const readiness = this.readiness(plan, planned, nodes);
+      if (readiness === "waiting") continue;
+      if (readiness === "skipped") { await this.runs.skipNode(runId, planned.id); continue; }
       const sourceIds = definition.on.source === "input"
         ? run.inputs[definition.on.port] ?? []
         : nodes.get(definition.on.node)?.outputs[definition.on.port] ?? [];
@@ -122,18 +160,23 @@ export class AsyncLineRunner {
       }
       if (!switchTargets(definition).includes(selected)) throw new FactoryError("RUN_PLAN_INVALID", "switch 选中的步骤不在计划里", { step: planned.step, selected });
       await this.runs.completeNode(runId, planned.id, {}, { selected });
-      for (const target of switchTargets(definition)) {
-        if (target === selected) continue;
-        const targetNode = nodes.get(target);
-        if (targetNode?.state === "WAITING") await this.runs.skipNode(runId, target, { skippedBy: planned.id });
-      }
+      nodes.set(planned.id, await this.runs.node(runId, planned.id));
     }
     nodes = new Map((await this.runs.nodes(runId)).map((node) => [node.nodeId, node]));
     for (const planned of plan.nodes) {
       if (planned.kind !== "map") continue;
       const node = nodes.get(planned.id);
       if (!node || node.state !== "WAITING" || !planned.map) continue;
-      if (!planned.deps.every((dependency) => ["DONE", "SKIPPED"].includes(nodes.get(dependency)?.state ?? ""))) continue;
+      const dependencies = planned.deps.filter((dependency) => plan.nodes.find(({ id }) => id === dependency)?.mapInstance?.owner !== planned.id);
+      const readiness = this.readiness(plan, planned, nodes, dependencies);
+      if (readiness === "waiting") continue;
+      if (readiness === "skipped") {
+        await this.runs.skipNode(runId, planned.id);
+        for (const member of (plan.mapInstances(planned.id) ?? []).flat()) {
+          if (nodes.get(member.id)?.state === "WAITING") await this.runs.skipNode(runId, member.id);
+        }
+        continue;
+      }
       const definition = planned.map;
       const { over } = definition;
       const items = "items" in over ? over.items
@@ -148,7 +191,7 @@ export class AsyncLineRunner {
         await this.runs.prepareInstances(runId, planned.id, families.flatMap((family) => family.map((member) => member.id)));
         nodes = new Map((await this.runs.nodes(runId)).map((stored) => [stored.nodeId, stored]));
       }
-      let opened = 0;
+      let opened = families.reduce((count, family) => count + Number(family.some((member) => member.kind === "station" && nodes.get(member.id)?.state === "SUBMITTED")), 0);
       const submittedMap: string[] = [];
       for (const [index, family] of families.entries()) {
         const item = "items" in over ? undefined : String(items[index]);
@@ -157,19 +200,14 @@ export class AsyncLineRunner {
           if (!stored || stored.state !== "WAITING" || !member.deps.every((dependency) => ["DONE", "SKIPPED"].includes(nodes.get(dependency)?.state ?? ""))) continue;
           if (member.kind === "station" && opened >= definition.maxParallel) continue;
           const inputs = nodeInputs(run, member, nodes, item);
-          const job = await this.jobs.create({ station: member.station, epoch: plan.epoch, inputs, params: member.params });
-          try {
-            await this.runs.submitNode(runId, member.id, { params: member.params as JsonObject, reservedUsd: member.budgetUsd, jobId: job.id });
-            submittedMap.push(job.id);
-          } catch (error) {
-            await this.jobs.transition(job.id, "DEAD", { error: { code: error instanceof FactoryError ? error.code : "RUN_SUBMIT_FAILED" } });
-            throw error;
-          }
+          const alias = definition.as ? { [definition.as]: item ? await this.materialValue(item) : items[index] } : {};
+          const job = await this.submit(run, plan, member, inputs, alias);
+          if (job) submittedMap.push(job.id);
           if (member.kind === "station") opened += 1;
         }
       }
       const stationIds = families.flatMap((family) => family.filter((member) => member.kind === "station").map((member) => member.id));
-      if (stationIds.length && stationIds.every((id) => nodes.get(id)?.state === "DONE")) {
+      if (stationIds.every((id) => nodes.get(id)?.state === "DONE")) {
         const ports = new Set(stationIds.flatMap((id) => Object.keys(nodes.get(id)?.outputs ?? {})));
         const outputs = Object.fromEntries([...ports].map((port) => [port, stationIds.flatMap((id) => nodes.get(id)?.outputs[port] ?? [])]));
         await this.runs.completeNode(runId, planned.id, outputs);
@@ -180,7 +218,10 @@ export class AsyncLineRunner {
     for (const planned of plan.nodes) {
       if (planned.kind !== "until" || !planned.until) continue;
       const node = nodes.get(planned.id);
-      if (!node || node.state !== "WAITING" || !planned.deps.every((dependency) => nodes.get(dependency)?.state === "DONE")) continue;
+      if (!node || node.state !== "WAITING") continue;
+      const readiness = this.readiness(plan, planned, nodes);
+      if (readiness === "waiting") continue;
+      if (readiness === "skipped") { await this.runs.skipNode(runId, planned.id); continue; }
       let attempt = 1;
       while (attempt < planned.until.maxIter && nodes.has(untilIteration(planned, attempt + 1).id)) attempt += 1;
       const iteration = untilIteration(planned, attempt);
@@ -192,14 +233,8 @@ export class AsyncLineRunner {
       }
       if (!stored || stored.state === "WAITING") {
         const inputs = nodeInputs(run, iteration, nodes);
-        const job = await this.jobs.create({ station: iteration.station, epoch: plan.epoch, inputs, params: iteration.params });
-        try {
-          await this.runs.submitNode(runId, iteration.id, { params: iteration.params as JsonObject, reservedUsd: iteration.budgetUsd, jobId: job.id });
-          submitted.push(job.id);
-        } catch (error) {
-          await this.jobs.transition(job.id, "DEAD", { error: { code: error instanceof FactoryError ? error.code : "RUN_SUBMIT_FAILED" } });
-          throw error;
-        }
+        const job = await this.submit(run, plan, iteration, inputs);
+        if (job) submitted.push(job.id);
         continue;
       }
       if (stored.state !== "DONE") continue;
@@ -224,16 +259,15 @@ export class AsyncLineRunner {
     for (const planned of plan.nodes) {
       const node = nodes.get(planned.id);
       if (!node || node.state !== "WAITING" || planned.mapInstance || planned.kind !== "station" && planned.kind !== "converter") continue;
-      if (!planned.deps.every((dependency) => nodes.get(dependency)?.state === "DONE")) continue;
-      const inputs = nodeInputs(run, planned, nodes);
-      const job = await this.jobs.create({ station: planned.station, epoch: plan.epoch, inputs, params: planned.params });
-      try {
-        await this.runs.submitNode(runId, planned.id, { params: planned.params as JsonObject, reservedUsd: planned.budgetUsd, jobId: job.id });
-        submitted.push(job.id);
-      } catch (error) {
-        await this.jobs.transition(job.id, "DEAD", { error: { code: error instanceof FactoryError ? error.code : "RUN_SUBMIT_FAILED" } });
-        throw error;
+      const readiness = this.readiness(plan, planned, nodes);
+      if (readiness === "waiting") continue;
+      if (readiness === "skipped") {
+        nodes.set(planned.id, await this.runs.skipNode(runId, planned.id));
+        continue;
       }
+      const inputs = nodeInputs(run, planned, nodes);
+      const job = await this.submit(run, plan, planned, inputs);
+      if (job) submitted.push(job.id);
     }
     const current = await this.runs.get(runId);
     const currentNodes = await this.runs.nodes(runId);
@@ -243,12 +277,74 @@ export class AsyncLineRunner {
       await this.runs.transition(runId, "SUCCEEDED", "async line completed", outputs);
       return submitted;
     }
-    if (current.state === "RUNNING" && currentNodes.some((node) => node.state === "FAILED")) await this.runs.transition(runId, "FAILING", "async node failed");
-    else if (current.state === "FAILING" && currentNodes.every((node) => ["DONE", "FAILED", "SKIPPED"].includes(node.state))) await this.runs.transition(runId, "FAILED", "async node failed");
     return submitted;
   }
-}
 
-function switchDepsReady(node: PlanNode, nodes: ReadonlyMap<string, RunNode>): boolean {
-  return node.deps.every((dependency) => nodes.get(dependency)?.state === "DONE");
+  private readiness(plan: RunPlan, node: PlanNode, nodes: ReadonlyMap<string, RunNode>, dependencies = node.deps): "ready" | "waiting" | "skipped" {
+    if (dependencies.some((id) => !["DONE", "SKIPPED"].includes(nodes.get(id)?.state ?? ""))) return "waiting";
+    const controlling = dependencies.filter((id) => {
+      const definition = plan.nodes.find((candidate) => candidate.id === id)?.switch;
+      return definition && switchTargets(definition).includes(node.step);
+    });
+    if (controlling.length && !controlling.some((id) => nodes.get(id)?.params?.selected === node.step)) return "skipped";
+    const data = dependencies.filter((id) => !controlling.includes(id));
+    return data.length && data.every((id) => nodes.get(id)?.state === "SKIPPED") && !node.inputs.some(({ source }) => source === "input")
+      ? "skipped" : "ready";
+  }
+
+  private async submit(run: Run, plan: RunPlan, node: PlanNode, inputs: PortIds, extra: JsonObject = {}): Promise<Job | undefined> {
+    const runValue = { id: run.id, line: run.line, epoch: run.epoch, budget: {
+      cap_usd: run.budgetCapUsd, spent_usd: run.spentUsd, remaining_usd: run.budgetCapUsd - run.spentUsd,
+    } };
+    let params: JsonObject = { ...node.params };
+    try {
+      if (node.templated.length) {
+        const values = Object.fromEntries(await Promise.all(Object.entries(run.inputs).map(async ([port, ids]) => {
+          const materials = await Promise.all(ids.map((id) => this.materialValue(id)));
+          return [port, plan.inputs[port]?.startsWith("list<") ? materials : materials[0]];
+        })));
+        const environment = { run: DYN, inputs: DYN, ...Object.fromEntries(Object.keys(extra).map((key) => [key, DYN])) };
+        for (const name of node.templated) {
+          try {
+            params[name] = compileTemplate(String(params[name]), { environment }).render({ run: runValue, inputs: values, ...extra } as EvalEnvironment);
+          } catch (error) {
+            throw new FactoryError("PARAM_INVALID", "产线节点模板渲染失败", { node: node.id, param: name, reason: String(error) });
+          }
+        }
+      }
+      const spec = this.execution?.snapshot.spec(node.station);
+      if (this.execution) {
+        params = paramsValue(this.execution.snapshot, node.station, params);
+        const ports = Object.fromEntries(Object.entries(inputs).map(([port, ids]) => [port, spec.inputs?.[port]?.type.startsWith("list<") || ids.length !== 1 ? ids : ids[0]!]));
+        await this.execution.checkInputs(node.station, ports, params);
+      }
+      const material = this.execution?.cache && !/@\d+$/.test(node.id) && cacheableRoles.has(node.role)
+        ? this.execution.cache.material(this.execution.snapshot, node.station, inputs, params, { variant: run.variants[node.step] })
+        : undefined;
+      const cached = material && run.useCache ? await this.execution?.cache?.lookup(material.key()) : undefined;
+      return await this.runs.db.transaction(async (db) => {
+        await db.query("UPDATE runs SET updated_at=updated_at WHERE id=?").run(run.id);
+        const runs = new AsyncRunRepository(db, this.clock, this.ids);
+        if ((await runs.get(run.id)).state !== "RUNNING" || (await runs.node(run.id, node.id)).state !== "WAITING") return undefined;
+        if (cached) {
+          await runs.completeCachedNode(run.id, node.id, params, cached);
+          return undefined;
+        }
+        const proposalOnly = node.role === "sink" && run.sinkMode === "dry-run";
+        const proposal = Boolean(spec?.phases?.includes("propose"));
+        if (this.execution && proposalOnly && !proposal) throw new FactoryError("CONTRACT_SINK_NO_PROPOSE", "试运行需要两阶段 Sink 工位", { node: node.id });
+        const jobs = new AsyncJobRepository(db, this.clock, this.ids);
+        const job = await jobs.create({ station: node.station, epoch: run.epoch,
+          inputs, params, runValue, phase: proposal ? "propose" : "execute", proposalOnly });
+        await runs.submitNode(run.id, node.id, { params, reservedUsd: node.budgetUsd, jobId: job.id });
+        if (material) await new AsyncJobCache(db, this.clock, this.ids, jobs).bind(job.id, material);
+        if (this.execution) await new AsyncSchedulerRepository(db, this.clock, this.ids).enqueue([{ ...job, line: run.line }]);
+        return job;
+      });
+    } catch (error) {
+      if (!(error instanceof FactoryError)) throw error;
+      await this.runs.failNode(run.id, node.id, { code: error.code, message: error.message, detail: error.detail });
+      return undefined;
+    }
+  }
 }

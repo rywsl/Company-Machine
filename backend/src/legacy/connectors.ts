@@ -85,7 +85,7 @@ function stateError(receipt: Receipt, op: string): FactoryError {
   return new FactoryError("RECEIPT_STATE_INVALID", `回执状态 ${receipt.status} 不允许执行 ${op}`, { receipt: receipt.id, status: receipt.status, op });
 }
 
-function receiptIdentityDigest(station: string, key: string): string {
+export function receiptIdentityDigest(station: string, key: string): string {
   return createHash("sha256").update(`${station}\u0000${key}`).digest("hex");
 }
 
@@ -260,19 +260,28 @@ export function renderReceiptPayload(template: Pick<ReceiptPayload, "target" | "
 }
 
 export async function verifyReceipt(context: Context, snapshot: Snapshot, provider: ContainerProvider, receipt: Receipt): Promise<Verification> {
+  const jobs = new JobStore(context.db, context.clock, context.ids);
+  return verifyStationReceipt(context.root, context.warehouse, (id) => jobs.get(id), snapshot, provider, receipt);
+}
+
+export async function verifyStationReceipt(
+  factoryRoot: string, warehouse: Pick<Context["warehouse"], "materialize"> & { get(id: string): Bean | Promise<Bean> },
+  getJob: (id: string) => Job | Promise<Job>, snapshot: Snapshot, provider: ContainerProvider, receipt: Receipt, signal?: AbortSignal,
+): Promise<Verification> {
   if (!verifiable.includes(receipt.status)) throw stateError(receipt, "verify");
   try {
-    const job = new JobStore(context.db, context.clock, context.ids).get(receipt.job_id);
+    signal?.throwIfAborted();
+    const job = await getJob(receipt.job_id);
     const station = snapshot.spec(receipt.station);
     const machine = snapshot.spec(snapshot.key("Machine", station.machine));
     const recipe = machine.recipes?.[receipt.verify_method];
     if (!Array.isArray(recipe?.run) || !recipe.run.length || (!machine.runtime?.image && provider.name !== "local")) {
       throw new FactoryError("RECEIPT_VERIFY_RECIPE_INVALID", "核验配方缺少命令或镜像");
     }
-    const network = stationNetwork(context.root, snapshot, receipt.station);
+    const network = stationNetwork(factoryRoot, snapshot, receipt.station);
     const token = randomUuid().slice(0, 12);
     const principal = `${job.id}-verify-${token}`;
-    const root = join(context.root, "jobs", job.id, `verify-${token}`);
+    const root = join(factoryRoot, "jobs", job.id, `verify-${token}`);
     const inDir = join(root, "in");
     const outDir = join(root, "out");
     const ctlDir = join(root, "ctl");
@@ -289,8 +298,8 @@ export async function verifyReceipt(context: Context, snapshot: Snapshot, provid
       const beans: Bean[] = [];
       for (const [index, id] of ids.entries()) {
         const destination = list ? join(inDir, port, String(index)) : join(inDir, port);
-        await context.warehouse.materialize(id, destination, "port");
-        beans.push(context.warehouse.get(id));
+        await warehouse.materialize(id, destination, "port");
+        beans.push(await warehouse.get(id));
       }
       if (list) loaded[port] = beans;
       else if (beans.length) loaded[port] = beans[0];
@@ -299,7 +308,7 @@ export async function verifyReceipt(context: Context, snapshot: Snapshot, provid
       Bun.write(join(ctlDir, "receipt.json"), canonicalJson({ target: receipt.target, locator: receipt.locator, items: receipt.items, note: receipt.note ?? "" })),
       Bun.write(join(ctlDir, "job.json"), canonicalJson({ job_id: job.id, attempt: job.attempt, inputs: inputsValue(loaded), budget_usd: station.limits?.budget_usd ?? 0 })),
     ]);
-    const tools = join(context.root, "tools", "factory");
+    const tools = join(factoryRoot, "tools", "factory");
     const env = recipeEnv(loaded, job.params);
     const argv = recipe.run.map((word: string) => render(word, env));
     const sandbox = await provider.open({
@@ -314,15 +323,20 @@ export async function verifyReceipt(context: Context, snapshot: Snapshot, provid
       ],
     });
     let result;
+    const abort = () => { void sandbox.close().catch(() => {}); };
+    signal?.addEventListener("abort", abort, { once: true });
     try {
+      signal?.throwIfAborted();
       const timeoutMs = Math.min(300, parseDuration(station.limits?.timeout ?? "300s")) * 1000;
       result = await sandbox.exec(argv, {
         timeoutMs, stdout, stderr: join(root, "verify.stderr"),
         env: { FACTORY_JOB_ID: job.id, FACTORY_ATTEMPT: String(job.attempt) },
       });
     } finally {
+      signal?.removeEventListener("abort", abort);
       await sandbox.close();
     }
+    signal?.throwIfAborted();
     if (result.timedOut || (result.exitCode !== 0 && result.exitCode !== 1)) {
       throw new FactoryError("RECEIPT_VERIFY_ERROR", "回执核验设施故障", {
         receipt: receipt.id, cause: { exit_code: result.exitCode, timed_out: result.timedOut },

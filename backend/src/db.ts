@@ -99,14 +99,15 @@ export type IngressAuthKind = "bearer" | "hmac-sha256";
 export type IngressRequestStatus = "received" | "authenticated" | "materializing" | "queued" | "running" | "completed" | "failed" | "duplicate" | "rejected" | "cancelled";
 export interface IngressRoute {
   id: string; businessSystemId: string; projectId: string; route: string; sourceKind: string;
-  targetLine?: string; authKind: IngressAuthKind; secretRef: string; authHeader?: string;
+  targetLine?: string; inputPort?: string; authKind: IngressAuthKind; secretRef: string; authHeader?: string;
   bodyLimit: number; rateLimit: number; replayWindowSeconds: number; enabled: boolean;
   createdAt: string; updatedAt: string;
 }
+export type IngressTargetBinding = { route: string; line?: string; inputPort?: string; kernel?: Record<string, unknown> };
 export interface IngressRequest {
   id: string; routeId: string; businessSystemId: string; projectId: string; externalId?: string;
   idempotencyKey?: string; status: IngressRequestStatus; materialRef?: string; runId?: string;
-  contentType?: string; bodyDigest?: string; bodySize: number; error?: string;
+  contentType?: string; bodyDigest?: string; bodySize: number; error?: string; targetBinding?: IngressTargetBinding;
   receivedAt: string; updatedAt: string;
 }
 type BusinessAssetCursor = { source: "business"; createdAt: string; id: string };

@@ -7,7 +7,7 @@ import { FactoryError } from "./errors";
 import { canonicalBytes, canonicalJson, type Clock, type IdSource, digestBytes, randomUuid, utcIso } from "./foundation";
 import type { Bean, BeanDraft, FileRef } from "./warehouse";
 import { mediaTypeOf } from "./warehouse";
-import { insertIgnore } from "../sql";
+import { insertIgnore, upsert } from "../sql";
 
 const TYPE = /^[A-Za-z0-9][A-Za-z0-9._-]*@[0-9]+\.[0-9]+$/;
 const DIGEST = /^sha256:[0-9a-f]{64}$/;
@@ -162,6 +162,11 @@ export class AsyncWarehouse {
   }
 
   async get(id: string): Promise<Bean> { return this.beanWith(this.db, id); }
+
+  async label(id: string, key: string, value: string, by: string): Promise<void> {
+    await this.db.query(upsert(this.db.dialect ?? "sqlite", "bean_labels", ["bean_id", "key", "value", "set_by", "at"], ["bean_id", "key"], ["value", "set_by", "at"]))
+      .run(id, key, value, by, utcIso(this.clock.now()));
+  }
 
   async add(draft: BeanDraft): Promise<Bean> {
     if (!TYPE.test(draft.type)) throw new FactoryError("BEAN_TYPE_INVALID", "Bean 类型必须带 minor", { type: draft.type });

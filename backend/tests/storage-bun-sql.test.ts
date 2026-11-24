@@ -98,6 +98,23 @@ test("Bun MySQL provider keeps question-mark placeholders and performs idempoten
   } finally { await provider.close(); }
 });
 
+test("Bun MySQL provider reports affected rows for guarded writes inside and outside transactions", async () => {
+  class MysqlMutationSql extends FakeSql {
+    override async unsafe<T = Record<string, unknown>>(_sql: string, params: readonly unknown[] = []): Promise<T[]> {
+      return Object.assign([] as T[], { count: 0, affectedRows: params[0] === "claimed" ? 1 : 0 });
+    }
+  }
+  const provider = new BunMysqlStateProvider({ dsn: "mysql://user:password@db.example/factory", client: new MysqlMutationSql() });
+  try {
+    const update = "UPDATE jobs SET state='running' WHERE state=?";
+    expect((await provider.execute(update, ["claimed"])).changes).toBe(1);
+    await provider.transaction(async (transaction) => {
+      expect((await transaction.execute(update, ["claimed"])).changes).toBe(1);
+      expect((await transaction.execute(update, ["stale"])).changes).toBe(0);
+    });
+  } finally { await provider.close(); }
+});
+
 test("Bun MySQL provider quotes reserved trigger identifiers without changing literals or comments", async () => {
   const fake = new FakeSql();
   const provider = new BunMysqlStateProvider({ dsn: "mysql://user:password@db.example/factory", client: fake });

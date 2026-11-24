@@ -102,13 +102,58 @@ function decode(row: Row): Approval {
   };
 }
 
-function approvalPayload(value: OpenRequest["payload"]): ApprovalPayload {
+export function approvalPayload(value: OpenRequest["payload"]): ApprovalPayload {
   if (!value || typeof value.kind !== "string" || !value.kind.trim() || typeof value.summary !== "string" || !value.summary.trim()) {
     throw new FactoryError("APPROVAL_PAYLOAD_INVALID", "审批请求需要 kind 和 summary");
   }
   const cost = value.cost_usd === undefined ? 0 : value.cost_usd;
   if (!Number.isFinite(cost) || cost < 0) throw new FactoryError("APPROVAL_PAYLOAD_INVALID", "审批费用必须为有限非负数");
   return { kind: value.kind, summary: value.summary, cost_usd: cost };
+}
+
+export function approvalCtlResult(approval: Approval): { decision: ApprovalDecision | "timeout"; note: string; code: string } | null {
+  if (approval.status === "pending") return null;
+  if (approval.decidedBy === "timeout") return { decision: "timeout", note: approval.note, code: "APPROVAL_TIMEOUT" };
+  if (approval.status === "approved") return { decision: "approve", note: approval.note, code: "" };
+  if (approval.route === "missing") return { decision: "deny", note: "APPROVAL_RULE_MISSING", code: "APPROVAL_RULE_MISSING" };
+  if (approval.route === "review" && approval.decidedBy === "auto" && approval.note === "REVIEW_QUORUM_UNSET") {
+    return { decision: "deny", note: approval.note, code: "REVIEW_QUORUM_UNSET" };
+  }
+  const reviewDenial = approval.route === "review" && (approval.phase === "propose" || approval.decidedBy?.startsWith("runtime:"));
+  const code = reviewDenial ? "APPROVAL_REVIEW_SPLIT" : "APPROVAL_DENIED";
+  return { decision: "deny", note: approval.note, code };
+}
+
+export function resolveApprovalRoute(
+  snapshot: Snapshot, station: string, phase: Approval["phase"], rule: ApprovalRoute | { auto_if: string; else: ApprovalRoute } | undefined,
+  payload: ApprovalPayload | Omit<ProposalPayload, "plan">, options: ApprovalContext,
+): { route: ApprovalRoute; note: string } {
+  if (!rule || typeof rule === "string") return { route: rule ?? "missing", note: "" };
+  try {
+    const env = approvalEnv(phase, { ...payload }, options.inputs ?? {}, options.params ?? {});
+    const checked = snapshot.result.compiledSites.get(`${station}/approval.${phase}`);
+    const predicate = checked?.kind === "expression" && checked.source === rule.auto_if
+      ? checked : compileExpr(rule.auto_if, { environment: MRL_ENVIRONMENT[phase], expect: BOOL });
+    return { route: predicate.evaluate(env as EvalEnvironment) === true ? "auto" : rule.else, note: "" };
+  } catch {
+    return { route: rule.else === "auto" ? "foreman" : rule.else, note: "APPROVAL_EVAL_ERROR" };
+  }
+}
+
+export function approvalReviewQuorum(snapshot: Snapshot): number | undefined {
+  const values = new Set<unknown>();
+  for (const module of snapshot.result.registry.constitution) {
+    for (const rule of parseRuleModule(module.source, module.file).rules) {
+      if (rule.relation !== "limit" || rule.body.length || rule.head.length !== 2) continue;
+      const [name, value] = rule.head;
+      if (name.kind === "expression" && name.ast.kind === "literal" && name.ast.value === "approval_review_quorum" && value.kind === "expression") {
+        const quorum = evaluate(value.ast);
+        values.add(isMrlNumber(quorum) ? nativeNumber(quorum) : quorum);
+      }
+    }
+  }
+  const [value] = values;
+  return values.size === 1 && typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined;
 }
 
 export class Approvals {
@@ -175,7 +220,7 @@ export class Approvals {
         throw new FactoryError("APPROVAL_STATE_INVALID", "当前 Job 尝试无法开启审批", { jobId: job.id, attempt: options.attempt });
       }
       const settings = this.snapshot.spec(job.station).approval;
-      const { route, note } = this.resolveRoute(job.station, "in_run", settings?.in_run, payload, options);
+      const { route, note } = resolveApprovalRoute(this.snapshot, job.station, "in_run", settings?.in_run, payload, options);
       const id = ids.new("a");
       const requestId = options.requestId ?? id;
       const internalRequestId = "mailbox:" + canonicalJson([job.id, options.attempt, requestId]);
@@ -193,7 +238,7 @@ export class Approvals {
       const approval = this.get(id);
       if (route === "auto") return this.settle(approval, "approve", "auto", note, created);
       if (route === "missing") return this.settle(approval, "deny", "auto", "APPROVAL_RULE_MISSING", created);
-      if (route === "review" && this.reviewQuorum() === undefined) {
+      if (route === "review" && approvalReviewQuorum(this.snapshot) === undefined) {
         return this.settle(approval, "deny", "auto", "REVIEW_QUORUM_UNSET", created);
       }
       return approval;
@@ -225,8 +270,8 @@ export class Approvals {
       }
       const settings = this.snapshot.spec(job.station).approval;
       if (!settings?.propose) throw new FactoryError("APPROVAL_RULE_MISSING", "工位缺少方案审批规则", { station: job.station });
-      const { route, note } = this.resolveRoute(job.station, "propose", settings.propose, rulePayload, options);
-      if (route === "review" && this.reviewQuorum() === undefined) {
+      const { route, note } = resolveApprovalRoute(this.snapshot, job.station, "propose", settings.propose, rulePayload, options);
+      if (route === "review" && approvalReviewQuorum(this.snapshot) === undefined) {
         throw new FactoryError("REVIEW_QUORUM_UNSET", "复核法定人数没有设置", { station: job.station });
       }
       const at = clock.now();
@@ -356,55 +401,14 @@ export class Approvals {
     }).immediate();
   }
 
-  ctlResult(approval: Approval): { decision: ApprovalDecision | "timeout"; note: string; code: string } | null {
-    if (approval.status === "pending") return null;
-    if (approval.decidedBy === "timeout") return { decision: "timeout", note: approval.note, code: "APPROVAL_TIMEOUT" };
-    if (approval.status === "approved") return { decision: "approve", note: approval.note, code: "" };
-    if (approval.route === "missing") return { decision: "deny", note: "APPROVAL_RULE_MISSING", code: "APPROVAL_RULE_MISSING" };
-    if (approval.route === "review" && approval.decidedBy === "auto" && approval.note === "REVIEW_QUORUM_UNSET") {
-      return { decision: "deny", note: approval.note, code: "REVIEW_QUORUM_UNSET" };
-    }
-    const reviewDenial = approval.route === "review" && (approval.phase === "propose" || approval.decidedBy?.startsWith("runtime:"));
-    const code = reviewDenial ? "APPROVAL_REVIEW_SPLIT" : "APPROVAL_DENIED";
-    return { decision: "deny", note: approval.note, code };
-  }
-
-  private resolveRoute(
-    station: string, phase: Approval["phase"], rule: ApprovalRoute | { auto_if: string; else: ApprovalRoute } | undefined,
-    payload: ApprovalPayload | Omit<ProposalPayload, "plan">, options: ApprovalContext,
-  ): { route: ApprovalRoute; note: string } {
-    if (!rule || typeof rule === "string") return { route: rule ?? "missing", note: "" };
-    try {
-      const env = approvalEnv(phase, { ...payload }, options.inputs ?? {}, options.params ?? {});
-      const checked = this.snapshot.result.compiledSites.get(`${station}/approval.${phase}`);
-      const predicate = checked?.kind === "expression" && checked.source === rule.auto_if
-        ? checked : compileExpr(rule.auto_if, { environment: MRL_ENVIRONMENT[phase], expect: BOOL });
-      return { route: predicate.evaluate(env as EvalEnvironment) === true ? "auto" : rule.else, note: "" };
-    } catch {
-      return { route: rule.else === "auto" ? "foreman" : rule.else, note: "APPROVAL_EVAL_ERROR" };
-    }
-  }
-
-  private reviewQuorum(): number | undefined {
-    const values = new Set<unknown>();
-    for (const module of this.snapshot.result.registry.constitution) {
-      for (const rule of parseRuleModule(module.source, module.file).rules) {
-        if (rule.relation !== "limit" || rule.body.length || rule.head.length !== 2) continue;
-        const [name, value] = rule.head;
-        if (name.kind === "expression" && name.ast.kind === "literal" && name.ast.value === "approval_review_quorum" && value.kind === "expression") {
-          const quorum = evaluate(value.ast);
-          values.add(isMrlNumber(quorum) ? nativeNumber(quorum) : quorum);
-        }
-      }
-    }
-    const [value] = values;
-    return values.size === 1 && typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+  ctlResult(approval: Approval): ReturnType<typeof approvalCtlResult> {
+    return approvalCtlResult(approval);
   }
 
   private vote(approval: Approval, decision: ApprovalDecision, by: string, note: string, at: string): Approval {
     const runtime = /^runtime:([a-z][a-z0-9-]*)@[0-9]+$/.exec(by)?.[1];
     if (!runtime) throw new FactoryError("APPROVAL_BY_INVALID", "复核决定者必须包含 Runtime 名称和版本", { approvalId: approval.id });
-    const quorum = this.reviewQuorum();
+    const quorum = approvalReviewQuorum(this.snapshot);
     if (quorum === undefined) throw new FactoryError("REVIEW_QUORUM_UNSET", "复核法定人数没有设置", { approvalId: approval.id });
     if (this.votes(approval.id).some((item) => item.runtime === runtime)) {
       throw new FactoryError("APPROVAL_STATE_INVALID", "同一 Runtime 不能重复复核", { approvalId: approval.id, runtime });

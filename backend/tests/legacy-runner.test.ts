@@ -1,12 +1,183 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { Context, CounterIds, FakeClock, LocalProvider, Runner, loadSnapshot, Snapshot, terminalStates } from "../src/legacy";
 import type { SandboxSpec } from "../runtime/podman";
+import { AsyncProviderStateDatabase } from "../src/state-database";
+import { BunSqliteStateProvider } from "../src/storage-bun-sql";
+import { AsyncApprovalRepository } from "../src/legacy/async-approvals";
+import { AsyncReceiptRepository } from "../src/legacy/async-receipts";
+import { AsyncJobRepository } from "../src/legacy/async-repositories";
+import { AsyncRunner } from "../src/legacy/async-runner";
+import { AsyncWarehouse } from "../src/legacy/async-warehouse";
 
 const countText = [Bun.argv[0], join(import.meta.dir, "../../tests/fakes/tools/count_text.ts")];
 const scriptCommand = (name: string) => [Bun.argv[0], join(import.meta.dir, "../../tests/fakes", name)];
+
+test("Promise-only Runner gates and seals real output with lineage and fences a lost claim", { timeout: 60_000 }, async () => {
+  const root = mkdtempSync(join("tmp", "async-legacy-runner-"));
+  const db = AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" }));
+  const clock = new FakeClock();
+  const ids = new CounterIds();
+  try {
+    const snapshot = await loadSnapshot("tests/fixtures/registry-m1");
+    const jobs = await AsyncJobRepository.open(db, clock, ids);
+    const warehouse = await AsyncWarehouse.open(root, db, clock, ids);
+    const approvals = await AsyncApprovalRepository.open(db, clock, ids);
+    const receipts = await AsyncReceiptRepository.open(db, clock, ids);
+    const provider = new LocalProvider({ "upper-text": scriptCommand("tools/upper_text.ts"), "count-text": countText });
+    const runner = new AsyncRunner({ root, jobs, warehouse, approvals, receipts, provider });
+    const path = join(root, "note.txt");
+    await Bun.write(path, "hello\n");
+    const input = await warehouse.add({ type: "note.text@1.0", files: { "note.txt": path } });
+    const station = snapshot.key("Station", "upper@1");
+    await expect(runner.checkInputs(snapshot, station, { note: input.id })).rejects.toMatchObject({ code: "INTAKE_REJECTED" });
+    await warehouse.sealMany([[input.id, { chars: 5 }]], null, `sha256:${"a".repeat(64)}`);
+    const job = await jobs.create({ station, epoch: snapshot.epoch, inputs: { note: [input.id] }, params: {} });
+    await expect(runner.run(job.id, snapshot, undefined, async () => { throw new Error("owner lost"); })).rejects.toThrow("owner lost");
+    expect((await jobs.get(job.id)).state).toBe("PENDING");
+    const sealed = await runner.run(job.id, snapshot);
+    expect(sealed.state).toBe("SEALED");
+    const output = await warehouse.get(sealed.outputs.note[0]);
+    expect(output.sealed).toBe(true);
+    expect(await Bun.file(await warehouse.ensureLocal(output.payload[0].digest)).text()).toBe("HELLO\n");
+    expect((await warehouse.lineage(output.id, "up")).beans).toEqual([input.id]);
+  } finally {
+    await db.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 4, retryDelay: 75 });
+  }
+});
+
+test("Promise-only Runner waits for a persisted proposal, verifies the Sink and suppresses repeat publication", { timeout: 60_000 }, async () => {
+  const root = mkdtempSync(join("tmp", "async-legacy-sink-"));
+  const db = AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" }));
+  const clock = new FakeClock();
+  const ids = new CounterIds();
+  try {
+    const snapshot = await loadSnapshot("tests/fixtures/registry-m2");
+    const station = snapshot.key("Station", "publish-staged@1");
+    snapshot.docs[station].spec.approval.propose = "foreman";
+    const jobs = await AsyncJobRepository.open(db, clock, ids);
+    const warehouse = await AsyncWarehouse.open(root, db, clock, ids);
+    const approvals = await AsyncApprovalRepository.open(db, clock, ids);
+    const receipts = await AsyncReceiptRepository.open(db, clock, ids);
+    const provider = new LocalProvider(Object.fromEntries(["write-proposal", "publish-copy", "local-file-check"].map((name) =>
+      [name, scriptCommand(`tools/${name.replaceAll("-", "_")}.ts`)])));
+    const makeRunner = () => new AsyncRunner({ root, jobs, warehouse, approvals, receipts, provider });
+    const source = join(root, "input.txt");
+    const target = resolve(root, "published");
+    await Bun.write(source, "hello\n");
+    const input = await warehouse.add({ type: "note.text@1.0", files: { "note.txt": source } });
+    await warehouse.sealMany([[input.id, { chars: 5, lines: 1, has_lower: true }]], null, `sha256:${"a".repeat(64)}`);
+    const create = () => jobs.create({ station, epoch: snapshot.epoch, inputs: { note: [input.id] }, params: { dir: target } });
+    const job = await create();
+    expect((await makeRunner().run(job.id, snapshot)).state).toBe("AWAITING_APPROVAL");
+    expect(await receipts.forJob(job.id)).toBeUndefined();
+    const [proposal] = await approvals.list({ jobId: job.id, attempt: 1 });
+    await approvals.decide(proposal.id, "approve", { by: "operator" });
+    expect(await makeRunner().run(job.id, snapshot)).toMatchObject({ state: "SEALED", error: undefined });
+    expect((await receipts.forJob(job.id))?.status).toBe("verified");
+    expect(await Bun.file(join(target, "note.txt")).text()).toBe("hello\n");
+    const duplicate = await create();
+    expect((await makeRunner().run(duplicate.id, snapshot)).state).toBe("AWAITING_APPROVAL");
+    const [repeat] = await approvals.list({ jobId: duplicate.id, attempt: 1 });
+    await approvals.decide(repeat.id, "approve", { by: "operator" });
+    expect((await makeRunner().run(duplicate.id, snapshot)).state).toBe("SEALED");
+    expect(await receipts.list()).toHaveLength(1);
+  } finally {
+    await db.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 4, retryDelay: 75 });
+  }
+});
+
+test("Promise-only Runner persists and resets a pooled instance across work", { timeout: 60_000 }, async () => {
+  const root = mkdtempSync(join("tmp", "async-legacy-pooled-"));
+  const db = AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" }));
+  const clock = new FakeClock();
+  const ids = new CounterIds();
+  const jobs = await AsyncJobRepository.open(db, clock, ids);
+  const warehouse = await AsyncWarehouse.open(root, db, clock, ids);
+  const approvals = await AsyncApprovalRepository.open(db, clock, ids);
+  const receipts = await AsyncReceiptRepository.open(db, clock, ids);
+  const marker = resolve(root, "resets.txt");
+  const provider = new LocalProvider({
+    "upper-text": scriptCommand("tools/upper_text.ts"),
+    "count-text": countText,
+    reset: [Bun.argv[0], "-e", `const path = ${JSON.stringify(marker)}; const previous = await Bun.file(path).text().catch(() => ""); await Bun.write(path, previous + "x");`],
+  });
+  const runner = new AsyncRunner({ root, jobs, warehouse, approvals, receipts, provider });
+  try {
+    const base = await loadSnapshot("tests/fixtures/registry-m1");
+    const station = base.key("Station", "upper@1");
+    const docs = structuredClone(base.docs);
+    const machine = docs[base.key("Machine", base.spec(station).machine)].spec;
+    machine.runtime.instance = "pooled";
+    machine.runtime.reset = ["reset"];
+    const snapshot = new Snapshot(base.root, base.epoch, docs, base.result);
+    const path = join(root, "input.txt");
+    await Bun.write(path, "hello\n");
+    const input = await warehouse.add({ type: "note.text@1.0", files: { "note.txt": path } });
+    await warehouse.sealMany([[input.id, { chars: 5 }]], null, `sha256:${"a".repeat(64)}`);
+    for (const _ of [1, 2]) {
+      const job = await jobs.create({ station, epoch: snapshot.epoch, inputs: { note: [input.id] }, params: {} });
+      expect(await runner.run(job.id, snapshot)).toMatchObject({ state: "SEALED", error: undefined });
+    }
+    expect(await Bun.file(marker).text()).toBe("xx");
+    expect(await db.query("SELECT mode,state,jobs_served FROM instances").all()).toEqual([{ mode: "pooled", state: "ready", jobs_served: 2 }]);
+  } finally {
+    await runner.close();
+    await db.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 4, retryDelay: 75 });
+  }
+});
+
+test("Promise-only Runner resumes polling a recorded service task without submitting twice", { timeout: 60_000 }, async () => {
+  const root = mkdtempSync(join("tmp", "async-legacy-service-"));
+  const db = AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" }));
+  const clock = new FakeClock();
+  const ids = new CounterIds();
+  let submissions = 0;
+  let polls = 0;
+  const http = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (request) => {
+    const path = new URL(request.url).pathname;
+    if (path === "/openapi.json") return Response.json({ openapi: "3.0.3", paths: {} });
+    if (path === "/submit") { submissions += 1; return Response.json({ id: "task-1" }); }
+    if (path === "/tasks/task-1") { polls += 1; return Response.json({ done: true, url: new URL("/artifact.txt", http.url).href }); }
+    if (path === "/artifact.txt") return new Response("hello\n");
+    return new Response("missing", { status: 404 });
+  } });
+  try {
+    const base = await loadSnapshot("tests/fixtures/registry-m2");
+    const station = base.key("Station", "service-source@1");
+    const docs = structuredClone(base.docs);
+    const machine = docs[base.key("Machine", base.spec(station).machine)].spec;
+    machine.runtime.service = { name: "127.0.0.1", port: http.port };
+    machine.operate = { long_task: { submit: "POST /submit", poll: "GET /tasks/{task_id}", task_id: "/id",
+      done: "response.done == true", fetch: "[response.url]", poll_every: "1s" } };
+    machine.recipes.pull.call = {};
+    const snapshot = new Snapshot(base.root, base.epoch, docs, base.result);
+    const jobs = await AsyncJobRepository.open(db, clock, ids);
+    const warehouse = await AsyncWarehouse.open(root, db, clock, ids);
+    const approvals = await AsyncApprovalRepository.open(db, clock, ids);
+    const receipts = await AsyncReceiptRepository.open(db, clock, ids);
+    const provider = new LocalProvider({ "count-text": countText });
+    const runner = new AsyncRunner({ root, jobs, warehouse, approvals, receipts, provider });
+    const job = await jobs.create({ station, epoch: snapshot.epoch, inputs: {}, params: {} });
+    await jobs.transition(job.id, "PROVISIONING");
+    await jobs.transition(job.id, "RUNNING");
+    await jobs.appendEvent(job.id, "service.submit.started", { attempt: job.attempt });
+    await fetch(new URL("/submit", http.url), { method: "POST" });
+    await jobs.appendEvent(job.id, "service.submit", { attempt: job.attempt, task_id: "task-1" });
+    expect(await runner.run(job.id, snapshot)).toMatchObject({ state: "SEALED", error: undefined });
+    expect(submissions).toBe(1);
+    expect(polls).toBe(1);
+  } finally {
+    http.stop();
+    await db.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 4, retryDelay: 75 });
+  }
+});
 
 describe("Bun M1 Runner boundary", () => {
   test("treats only SEALED and DEAD jobs as terminal", () => {

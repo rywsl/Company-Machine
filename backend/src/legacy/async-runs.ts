@@ -28,7 +28,7 @@ type NodePatch = { params?: JsonObject; reservedUsd?: number; jobId?: string };
 
 const transitions: Record<RunState, readonly RunState[]> = {
   PENDING: ["RUNNING", "CANCELLING"], RUNNING: ["FAILING", "CANCELLING", "SUCCEEDED"],
-  FAILING: ["FAILED", "RUNNING"], CANCELLING: ["CANCELLED"], SUCCEEDED: [], FAILED: ["RUNNING"], CANCELLED: [],
+  FAILING: ["FAILED", "RUNNING", "CANCELLING"], CANCELLING: ["CANCELLED"], SUCCEEDED: [], FAILED: ["RUNNING"], CANCELLED: [],
 };
 
 function splitSqlScript(script: string): string[] {
@@ -164,6 +164,16 @@ export class AsyncRunRepository {
 
   async get(id: string): Promise<Run> { return this.getWith(this.db, id); }
 
+  async getForUpdate(db: AsyncStateDatabase, id: string): Promise<Run> {
+    if (db.dialect === "sqlite") {
+      await db.query("UPDATE runs SET state=state WHERE id=?").run(id);
+      return this.getWith(db, id);
+    }
+    const row = await db.query<RunRow>("SELECT * FROM runs WHERE id=? FOR UPDATE").get(id);
+    if (!row) throw new FactoryError("RUN_NOT_FOUND", "找不到 run " + id, { runId: id });
+    return decodeRun(row);
+  }
+
   async list(state?: RunState): Promise<Run[]> {
     const rows = state === undefined
       ? await this.db.query<RunRow>("SELECT * FROM runs ORDER BY id").all()
@@ -179,7 +189,7 @@ export class AsyncRunRepository {
     const sinkMode = options.sinkMode ?? "execute";
     if (sinkMode !== "execute" && sinkMode !== "dry-run") throw new FactoryError("RUN_INPUT_INVALID", "sinkMode 不合法", { sinkMode });
     const cap = options.budgetCapUsd ?? plan.budgetCapUsd;
-    if (cap === null || cap === undefined || !Number.isFinite(cap) || cap <= 0 || (plan.budgetCapUsd !== null && cap > plan.budgetCapUsd)) throw new FactoryError("RUN_BUDGET_INVALID", "run 预算不合法", { capUsd: cap });
+    if (cap === null || cap === undefined || !Number.isFinite(cap) || cap < 0 || (plan.budgetCapUsd !== null && cap > plan.budgetCapUsd)) throw new FactoryError("RUN_BUDGET_INVALID", "run 预算不合法", { capUsd: cap });
     const wire = canonicalJson(plan.toJSON());
     const digest = digestBytes(new TextEncoder().encode(wire));
     return this.db.transaction(async (db) => {
@@ -230,7 +240,7 @@ export class AsyncRunRepository {
     return this.db.transaction(async (db) => {
       const run = await this.getWith(db, runId);
       const node = await this.nodeWith(db, runId, nodeId);
-      if (job.state !== "SEALED" || node.state !== "DONE" || node.jobId !== job.id || job.epoch !== run.epoch
+      if (job.state !== "SEALED" || !["SUBMITTED", "DONE"].includes(node.state) || node.jobId !== job.id || job.epoch !== run.epoch
         || plan.epoch !== run.epoch || plan.line !== run.line || run.state !== "RUNNING") {
         throw new FactoryError("RUN_STATE_INVALID", "异步 planner 计划不能挂接", { runId, nodeId, jobId: job.id });
       }
@@ -249,7 +259,8 @@ export class AsyncRunRepository {
       }
       const attached = attachedPlanNodes(nodeId, plan);
       const total = attached.reduce((sum, member) => sum + (reserves.get(member.id) ?? 0), 0);
-      if (run.spentUsd + run.reservedUsd + total > run.budgetCapUsd + Number.EPSILON * Math.max(run.budgetCapUsd, run.spentUsd + run.reservedUsd + total) * 8) {
+      const projected = run.spentUsd + run.reservedUsd + total + (node.state === "SUBMITTED" ? job.costUsd - node.reservedUsd : 0);
+      if (projected > run.budgetCapUsd + Number.EPSILON * Math.max(run.budgetCapUsd, projected) * 8) {
         throw new FactoryError("RUN_BUDGET_EXHAUSTED", "planner 附加计划超出 run 预算", { runId, nodeId, need: total, cap: run.budgetCapUsd });
       }
       const now = this.now();
@@ -258,6 +269,7 @@ export class AsyncRunRepository {
       const insert = db.query("INSERT INTO run_nodes(run_id,node_id,ord,state,reserved_usd,updated_at) VALUES (?,?,?,'WAITING',?,?)");
       for (const [index, member] of attached.entries()) await insert.run(runId, member.id, Number(next?.ord ?? 0) + index, reserves.get(member.id) ?? 0, now);
       if (total) await db.query("UPDATE runs SET reserved_usd=reserved_usd+?,updated_at=? WHERE id=?").run(total, now, runId);
+      if (node.state === "SUBMITTED") await new AsyncRunRepository(db, this.clock, this.ids).settleNode(runId, nodeId, job);
       await this.event(db, runId, "run.plan", { node: nodeId, plan: beanId, digest }, now);
       return this.nodeWith(db, runId, nodeId);
     });
@@ -328,8 +340,25 @@ export class AsyncRunRepository {
       const now = this.now();
       await db.query("UPDATE run_nodes SET state='DONE',outputs=?,params=COALESCE(?,params),reserved_usd=0,updated_at=? WHERE run_id=? AND node_id=?")
         .run(canonicalJson(outputs), params === undefined ? null : canonicalJson(params), now, runId, nodeId);
+      if (node.reservedUsd) await db.query("UPDATE runs SET reserved_usd=reserved_usd-?,updated_at=? WHERE id=?").run(node.reservedUsd, now, runId);
       await this.event(db, runId, "run.node", { node: nodeId, from: node.state, to: "DONE" }, now);
       return this.nodeWith(db, runId, nodeId);
+    });
+  }
+
+  async completeCachedNode(runId: string, nodeId: string, params: JsonObject, job: Job): Promise<void> {
+    await this.db.transaction(async (db) => {
+      const run = await this.getWith(db, runId);
+      const node = await this.nodeWith(db, runId, nodeId);
+      if (run.state !== "RUNNING" || node.state !== "WAITING" || job.state !== "SEALED") {
+        throw new FactoryError("RUN_STATE_INVALID", "节点不能接受缓存产物", { runId, nodeId });
+      }
+      const now = this.now();
+      await db.query("UPDATE run_nodes SET state='DONE',job_id=?,cache_hit=1,outputs=?,params=?,reserved_usd=0,updated_at=? WHERE run_id=? AND node_id=?")
+        .run(job.id, canonicalJson(job.outputs), canonicalJson(params), now, runId, nodeId);
+      await db.query("INSERT INTO run_node_jobs(run_id,node_id,job_id,created_at) VALUES (?,?,?,?)").run(runId, nodeId, job.id, now);
+      if (node.reservedUsd) await db.query("UPDATE runs SET reserved_usd=reserved_usd-?,updated_at=? WHERE id=?").run(node.reservedUsd, now, runId);
+      await this.event(db, runId, "run.node", { node: nodeId, from: node.state, to: "DONE", job: job.id, cache_hit: true }, now);
     });
   }
 
@@ -342,10 +371,14 @@ export class AsyncRunRepository {
         || child.trigger.on !== "subline" || child.trigger.parent !== runId || child.trigger.step !== nodeId) {
         throw new FactoryError("RUN_STATE_INVALID", "异步子产线不能挂接", { runId, nodeId, child: child.id });
       }
+      const projected = run.spentUsd + run.reservedUsd + cap - node.reservedUsd;
+      if (projected > run.budgetCapUsd + Number.EPSILON * Math.max(run.budgetCapUsd, projected) * 8) {
+        throw new FactoryError("RUN_BUDGET_EXHAUSTED", "子产线预算超过 run 余量", { runId, nodeId, cap });
+      }
       const now = this.now();
       await db.query("UPDATE run_nodes SET params=?,reserved_usd=?,updated_at=? WHERE run_id=? AND node_id=?")
         .run(canonicalJson({ child_run: child.id }), cap, now, runId, nodeId);
-      await db.query("UPDATE runs SET reserved_usd=reserved_usd+?,updated_at=? WHERE id=?").run(cap, now, runId);
+      await db.query("UPDATE runs SET reserved_usd=reserved_usd+?,updated_at=? WHERE id=?").run(cap - node.reservedUsd, now, runId);
       await this.event(db, runId, "run.subline", { node: nodeId, child: child.id, epoch: child.epoch }, now);
       return this.nodeWith(db, runId, nodeId);
     });
@@ -394,7 +427,7 @@ export class AsyncRunRepository {
     return this.db.transaction(async (db) => {
       const run = await this.getWith(db, runId);
       const node = await this.nodeWith(db, runId, nodeId);
-      if (run.state !== "RUNNING" || node.state !== "WAITING") throw new FactoryError("RUN_STATE_INVALID", "节点不能跳过", { runId, nodeId, state: node.state });
+      if (!["RUNNING", "FAILING", "CANCELLING"].includes(run.state) || node.state !== "WAITING") throw new FactoryError("RUN_STATE_INVALID", "节点不能跳过", { runId, nodeId, state: node.state });
       const now = this.now();
       await db.query("UPDATE run_nodes SET state='SKIPPED',outputs='{}',params=COALESCE(?,params),reserved_usd=0,updated_at=? WHERE run_id=? AND node_id=?")
         .run(params === undefined ? null : canonicalJson(params), now, runId, nodeId);
@@ -430,13 +463,13 @@ export class AsyncRunRepository {
     return decodeNode(row);
   }
 
-  async transition(id: string, state: RunState, reason?: string, outputs?: PortIds): Promise<Run> {
+  async transition(id: string, state: RunState, reason?: string, outputs?: PortIds, error?: JsonObject): Promise<Run> {
     return this.db.transaction(async (db) => {
-      const run = await this.getWith(db, id);
+      const run = await this.getForUpdate(db, id);
       if (run.state === "FAILED" || !transitions[run.state].includes(state)) throw new FactoryError("RUN_STATE_INVALID", "run 状态迁移不合法", { runId: id, from: run.state, to: state });
       const now = this.now();
-      await db.query("UPDATE runs SET state=?,outputs=COALESCE(?,outputs),updated_at=? WHERE id=?")
-        .run(state, outputs === undefined ? null : canonicalJson(outputs), now, id);
+      await db.query("UPDATE runs SET state=?,outputs=COALESCE(?,outputs),error=COALESCE(?,error),updated_at=? WHERE id=?")
+        .run(state, outputs === undefined ? null : canonicalJson(outputs), error === undefined ? null : canonicalJson(error), now, id);
       await this.event(db, id, "run.state", { from: run.state, to: state, ...(reason ? { reason } : {}), ...(outputs ? { outputs } : {}) }, now);
       return this.getWith(db, id);
     });

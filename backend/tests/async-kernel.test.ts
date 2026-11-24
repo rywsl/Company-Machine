@@ -1,0 +1,274 @@
+import { expect, test } from "bun:test";
+import { cpSync, mkdtempSync } from "node:fs";
+import { rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { AsyncBusinessKernel } from "../src/async-kernel";
+import { createAsyncApp } from "../src/async-server";
+import { AsyncBusinessStore } from "../src/async-db";
+import { LocalProvider } from "../src/legacy/sandbox";
+import { LocalBlobProvider } from "../src/providers";
+import { AsyncProviderStateDatabase } from "../src/state-database";
+import { BunSqliteStateProvider } from "../src/storage-bun-sql";
+
+test("resumes a frozen Registry through the async business kernel and publishes file grants", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-kernel-"));
+  const database = AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" }));
+  const store = await AsyncBusinessStore.open(database);
+  const blob = new LocalBlobProvider(join(root, "cas"));
+  const command = (name: string) => [Bun.argv[0], resolve(`tests/fakes/tools/${name}.ts`)];
+  const provider = new LocalProvider({ "count-text": command("count_text"), "upper-text": command("upper_text") });
+  let kernel: AsyncBusinessKernel | undefined;
+  try {
+    const registry = join(root, "registry");
+    cpSync(resolve("tests/fixtures/registry-m2"), registry, { recursive: true });
+    await Bun.write(join(registry, "lines", "async-fixture.yaml"), `apiVersion: mao/v1
+kind: Line
+metadata: {name: async-fixture, version: 1}
+spec:
+  interface:
+    inputs: {note: {type: note.text@1, requires: [non_empty]}}
+    outputs: {result: {from: upper.note, type: note.text@1}}
+  budget: {cap_usd: 5.0}
+  steps:
+    upper:
+      station: upper@1
+      in: {note: $inputs.note}
+`);
+    const system = await store.createBusinessSystem({ name: "Async Registry fixture" });
+    const project = await store.createProject({ businessSystemId: system.id, name: "Fixture project" });
+    const bytes = new TextEncoder().encode("quiet\n");
+    const digest = await blob.put(bytes);
+    const material = await store.createArtifact({ projectId: project.id, recordType: "material", kind: "note.text@1.0", ref: "material://async-fixture",
+      status: "sealed", files: [{ ref: `cas://${digest}`, path: "note.txt", digest }], metadata: {} });
+    await store.registerArtifactFiles(material.id, [{ position: 0, digest, size: bytes.length }]);
+    const configured = (await store.updateBusinessSystemMetadata(system.id, { kernel: { registry_root: registry, line: "async-fixture@1", inputs: { note: material.ref } } }))!;
+    const unit = await store.createBusinessUnit({ id: "fixture-machine", businessSystemId: system.id, projectId: project.id, kind: "machine", name: "Registry", status: "ready", metadata: {} });
+    kernel = await AsyncBusinessKernel.open({ store, blob, root, provider });
+    const binding = await kernel.pin(configured);
+    expect(binding).toMatchObject({ execution: "legacy", line: "Line:async-fixture@1" });
+    expect(await kernel.pin(configured, { runInputs: ["material://manual"] })).toMatchObject({
+      execution: "legacy", inputs: { note: "material://manual" },
+    });
+    await expect(kernel.pin(configured, { runInputs: [material.ref, "material://manual"] })).rejects.toMatchObject({ code: "RUN_INPUT_INVALID" });
+    const twoPorts = { ...system, metadata: { kernel: { registry_root: registry, line: "note-two@1" } } };
+    await expect(kernel.pin(twoPorts, { runInputs: [material.ref] })).rejects.toMatchObject({ code: "RUN_INPUT_INVALID" });
+    await expect(kernel.pin(twoPorts, { ingressRef: material.ref })).rejects.toMatchObject({ code: "RUN_INPUT_INVALID" });
+    expect(await kernel.pin(twoPorts, { ingressRef: material.ref, ingressPort: "note" })).toMatchObject({
+      execution: "legacy", inputs: { note: material.ref },
+    });
+    expect(await kernel.pin(twoPorts, { ingressRef: material.ref, inputs: { task: "material://task" } })).toMatchObject({
+      execution: "legacy", inputs: { note: material.ref, task: "material://task" },
+    });
+    await expect(kernel.pin(twoPorts, { ingressRef: material.ref, ingressPort: "missing" })).rejects.toMatchObject({ code: "RUN_INPUT_INVALID" });
+    await expect(kernel.pin(twoPorts, { ingressRef: material.ref, ingressPort: "note", inputs: { note: "material://configured" } })).rejects.toMatchObject({ code: "RUN_INPUT_INVALID" });
+    const { run } = await store.createBusinessRunResult({ businessSystemId: system.id, metadata: { kernel: binding }, inputs: [material.ref] });
+    const claim = (await store.claimUnitRun(run.id, unit.id, "fixture-claim"))!;
+    await kernel.close();
+    await Bun.write(join(registry, "lines", "async-fixture.yaml"), "invalid after pinning");
+    kernel = await AsyncBusinessKernel.open({ store, blob, root, provider });
+    const result = await kernel.execute(run.id, claim.id, undefined, claim.sessionId);
+    expect(result.outputs).toHaveLength(1);
+    expect((await kernel.runs.get(result.legacyRunId)).state).toBe("SUCCEEDED");
+    expect(result.artifacts[0]?.fileGrants).toHaveLength(1);
+    const output = result.artifacts[0]!.fileGrants![0]!;
+    expect(new TextDecoder().decode(await blob.get(output.digest))).toBe("QUIET\n");
+    expect((await store.completeUnitRun(claim.id, "completed", result.outputs, undefined, claim.sessionId, result.artifacts))?.status).toBe("completed");
+    const projected = (await store.listArtifacts(project.id)).find(({ ref }) => ref === result.outputs[0])!;
+    expect(await store.artifactFileGrants([projected.id])).toMatchObject([{ digest: output.digest }]);
+  } finally {
+    await kernel?.close();
+    await store.close();
+    await rm(root, { recursive: true, force: true, maxRetries: 4, retryDelay: 80 });
+  }
+});
+
+test("cancels pending Registry approval and prevents a retry after an unresolved service submission", { timeout: 15_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-kernel-cancel-"));
+  const database = AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" }));
+  const store = await AsyncBusinessStore.open(database);
+  const blob = new LocalBlobProvider(join(root, "cas"));
+  const command = (name: string) => [Bun.argv[0], resolve(`tests/fakes/tools/${name}.ts`)];
+  const provider = new LocalProvider({ "count-text": command("count_text"), "write-proposal": command("write_proposal") });
+  const kernel = await AsyncBusinessKernel.open({ store, blob, root, provider });
+  let execution: ReturnType<typeof kernel.execute> | undefined;
+  try {
+    const registry = join(root, "registry");
+    cpSync(resolve("tests/fixtures/registry-m2"), registry, { recursive: true });
+    const station = join(registry, "stations", "quote.yaml");
+    const quote = await Bun.file(station).text();
+    await Bun.write(station, quote.replace(/propose: \{auto_if:.*\}/, "propose: foreman"));
+    await Bun.write(join(registry, "lines", "cancel.yaml"), `apiVersion: mao/v1
+kind: Line
+metadata: {name: cancel, version: 1}
+spec:
+  interface:
+    inputs: {note: {type: note.text@1, requires: [non_empty]}}
+    outputs: {result: {from: quote.note, type: note.text@1}}
+  budget: {cap_usd: 5.0}
+  steps:
+    quote: {station: quote@1, in: {note: $inputs.note}}
+`);
+    const system = await store.createBusinessSystem({ name: "Approval fixture" });
+    const project = await store.createProject({ businessSystemId: system.id, name: "Approval project" });
+    const bytes = new TextEncoder().encode("quote\n");
+    const digest = await blob.put(bytes);
+    const material = await store.createArtifact({ projectId: project.id, recordType: "material", kind: "note.text@1.0", ref: "material://quote",
+      status: "sealed", files: [{ ref: `cas://${digest}`, path: "note.txt", digest }], metadata: {} });
+    await store.registerArtifactFiles(material.id, [{ position: 0, digest, size: bytes.length }]);
+    const configured = (await store.updateBusinessSystemMetadata(system.id, { kernel: { registry_root: registry, line: "cancel@1", inputs: { note: material.ref } } }))!;
+    const unit = await store.createBusinessUnit({ id: "cancel-machine", businessSystemId: system.id, projectId: project.id, kind: "machine", name: "Registry", status: "ready", metadata: {} });
+    const binding = await kernel.pin(configured);
+    const { run } = await store.createBusinessRunResult({ businessSystemId: system.id, metadata: { kernel: binding }, inputs: [material.ref] });
+    const claim = (await store.claimUnitRun(run.id, unit.id, "cancel-claim"))!;
+    execution = kernel.execute(run.id, claim.id, undefined, claim.sessionId);
+    void execution.catch(() => undefined);
+    let [approval] = await kernel.approvals.list({ status: "pending" });
+    for (let attempt = 0; !approval && attempt < 200; attempt++) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 20));
+      [approval] = await kernel.approvals.list({ status: "pending" });
+    }
+    expect(approval?.phase).toBe("propose");
+    const job = await kernel.jobs.get(approval!.jobId);
+    await kernel.jobs.appendEvent(job.id, "service.submit.started", { job: job.id, attempt: job.attempt });
+    await store.cancelBusinessRun(run.id);
+    await kernel.cancel(run.id);
+    await expect(execution).rejects.toThrow();
+    expect((await kernel.approvals.get(approval!.id)).status).toBe("denied");
+    expect(await kernel.jobs.get(job.id)).toMatchObject({ state: "DEAD", error: { code: "SERVICE_OUTCOME_UNKNOWN" } });
+    expect((await kernel.runs.list())[0]?.state).toBe("CANCELLED");
+    await expect(kernel.retry(run.id)).rejects.toMatchObject({ code: "SERVICE_OUTCOME_UNKNOWN" });
+    expect(await kernel.runs.list()).toHaveLength(1);
+  } finally {
+    await kernel.close();
+    await execution?.catch(() => undefined);
+    await store.close();
+    await rm(root, { recursive: true, force: true, maxRetries: 4, retryDelay: 80 });
+  }
+});
+
+test("async public Run and Ingress execute a Registry station and serve the sealed output bytes", { timeout: 15_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-kernel-api-"));
+  const command = (name: string) => [Bun.argv[0], resolve(`tests/fakes/tools/${name}.ts`)];
+  const runtime = new LocalProvider({ "count-text": command("count_text"), "upper-text": command("upper_text") });
+  const app = createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root }, runtime });
+  try {
+    const registry = join(root, "registry");
+    cpSync(resolve("tests/fixtures/registry-m2"), registry, { recursive: true });
+    await Bun.write(join(registry, "lines", "api.yaml"), `apiVersion: mao/v1
+kind: Line
+metadata: {name: async-api, version: 1}
+spec:
+  interface:
+    inputs: {note: {type: note.text@1, requires: [non_empty]}}
+    outputs: {result: {from: upper.note, type: note.text@1}}
+  budget: {cap_usd: 5.0}
+  steps:
+    upper: {station: upper@1, in: {note: $inputs.note}}
+`);
+    const store = await app.store;
+    const system = await store.createBusinessSystem({ name: "Registry API" });
+    const project = await store.createProject({ businessSystemId: system.id, name: "API project" });
+    const bytes = new TextEncoder().encode("handoff\n");
+    const digest = await app.storage.blob.put(bytes);
+    const input = await store.createArtifact({ projectId: project.id, recordType: "material", kind: "note.text@1.0", ref: "material://api-input",
+      status: "sealed", files: [{ ref: `cas://${digest}`, path: "note.txt", digest }], metadata: {} });
+    await store.registerArtifactFiles(input.id, [{ position: 0, digest, size: bytes.length }]);
+    await store.updateBusinessSystemMetadata(system.id, { kernel: { registry_root: registry, line: "async-api@1", inputs: { note: input.ref } } });
+    await store.createBusinessUnit({ id: "registry-machine", businessSystemId: system.id, projectId: project.id, kind: "machine", name: "Registry", status: "ready", metadata: {} });
+    const outputText = async (runId: string) => {
+      for (let attempt = 0; attempt < 300; attempt++) {
+        const current = await store.getBusinessRun(runId);
+        if (current?.status === "failed" || current?.status === "completed") break;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      expect((await store.getBusinessRun(runId))?.status).toBe("completed");
+      const [unit] = await store.listUnitRuns(runId);
+      const output = (await store.listArtifacts(project.id)).find(({ ref }) => ref === unit?.outputs[0]);
+      expect(output?.status).toBe("sealed");
+      const file = await app.fetch(new Request(`http://localhost/api/v1/projects/${project.id}/artifacts/${output?.id}/files/${output?.files?.[0]?.digest}`));
+      expect(file.status).toBe(200);
+      return file.text();
+    };
+    const created = await app.fetch(new Request(`http://localhost/api/v1/business-systems/${system.id}/runs`, { method: "POST", body: "{}" }));
+    expect(created.status).toBe(202);
+    const run = await created.json() as { id: string };
+    expect(await outputText(run.id)).toBe("HANDOFF\n");
+
+    await store.updateBusinessSystemMetadata(system.id, { kernel: { registry_root: registry, line: "async-api@1" } });
+    await app.storage.secret.put("vault://registry-ingress", "fixture-ingress-secret");
+    const route = await app.fetch(new Request(`http://localhost/api/v1/business-systems/${system.id}/ingress`, {
+      method: "POST",
+      body: JSON.stringify({
+        project_id: project.id, route: "registry-input", secret_ref: "vault://registry-ingress",
+        target_line: "async-api@1", input_port: "note",
+      }),
+    }));
+    expect(route.status).toBe(201);
+    const json = '{ "message": "keep spacing" }\n';
+    const ingress = await app.fetch(new Request("http://localhost/api/v1/in/registry-input", {
+      method: "POST",
+      headers: { authorization: "Bearer fixture-ingress-secret", "content-type": "application/json", "content-length": String(Buffer.byteLength(json)) },
+      body: json,
+    }));
+    expect(ingress.status).toBe(202);
+    const accepted = await ingress.json() as { run_id: string };
+    expect(await outputText(accepted.run_id)).toBe(json.toUpperCase());
+  } finally {
+    await app.shutdown();
+    await rm(root, { recursive: true, force: true, maxRetries: 4, retryDelay: 80 });
+  }
+});
+
+test("selects the governed canary and fires the active Registry triggers once", { timeout: 30_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-registry-governed-"));
+  const database = AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" }));
+  const store = await AsyncBusinessStore.open(database);
+  const blob = new LocalBlobProvider(join(root, "cas"));
+  const registry = join(root, "registry");
+  const git = (...args: string[]) => {
+    const runtime = Bun as unknown as { spawnSync(argv: string[], options: object): { exitCode: number; stdout: Uint8Array; stderr: Uint8Array } };
+    const result = runtime.spawnSync(["git", "-C", registry, "-c", "user.name=Acceptance", "-c", "user.email=acceptance@example.invalid", "-c", "commit.gpgsign=false", ...args], { stdout: "pipe", stderr: "pipe" });
+    if (result.exitCode !== 0) throw new Error(new TextDecoder().decode(result.stderr));
+    return new TextDecoder().decode(result.stdout).trim();
+  };
+  let kernel: AsyncBusinessKernel | undefined;
+  try {
+    cpSync(resolve("tests/fixtures/registry-m2"), registry, { recursive: true });
+    git("init", "--initial-branch=main", "--template=");
+    git("add", ".");
+    git("commit", "-m", "Activate Registry");
+    const active = git("rev-parse", "HEAD");
+    await Bun.write(join(registry, "extra.txt"), "candidate support file");
+    git("add", ".");
+    git("commit", "-m", "Candidate Registry");
+    const candidate = git("rev-parse", "HEAD");
+    await Bun.write(join(root, "factory.json"), JSON.stringify({ governance: { registry: "registry" } }));
+    await database.exec('CREATE TABLE epoch_pointers (name TEXT PRIMARY KEY,"commit" TEXT NOT NULL)');
+    await database.query('INSERT INTO epoch_pointers(name,"commit") VALUES (?,?)').run("active", active);
+    await database.query('INSERT INTO epoch_pointers(name,"commit") VALUES (?,?)').run("candidate", candidate);
+    await database.exec('CREATE TABLE changesets ("commit" TEXT PRIMARY KEY,base_epoch TEXT NOT NULL,state TEXT NOT NULL,document TEXT NOT NULL)');
+    await database.query('INSERT INTO changesets("commit",base_epoch,state,document) VALUES (?,?,?,?)')
+      .run(candidate, active, "canary", JSON.stringify({ spec: { rollout: { canary: { percent: 100 } } } }));
+    const system = await store.createBusinessSystem({ name: "Governed fixture" });
+    const configured = (await store.updateBusinessSystemMetadata(system.id, { kernel: { registry_root: registry, line: "note-trigger@1" } }))!;
+    kernel = await AsyncBusinessKernel.open({ store, blob, root, provider: new LocalProvider() });
+    expect(await kernel.pin(configured, { inputs: { note: "material://canary" } })).toMatchObject({ epoch: candidate });
+    await database.query("UPDATE changesets SET state=?").run("shadow");
+    expect(await kernel.pin(configured)).toMatchObject({ epoch: active });
+    const file = join(registry, "bean.txt");
+    await Bun.write(file, "note\n");
+    const bean = await kernel.warehouse.add({ type: "note.text@1.0", files: { "note.txt": file } });
+    await kernel.warehouse.sealMany([[bean.id, { chars: 5, lines: 1, has_lower: true }]], null, `sha256:${"0".repeat(64)}`);
+    await database.query("INSERT INTO bean_labels(bean_id,key,value,set_by,at) VALUES (?,?,?,?,?)").run(bean.id, "line", "note-trigger", "fixture", store.timestamp());
+    await kernel.recover();
+    await kernel.recover();
+    const runs = await kernel.runs.list();
+    expect(runs.filter(({ line, epoch, trigger }) => line === "Line:note-trigger@1" && epoch === active && trigger.bean === bean.id)).toHaveLength(1);
+    expect(runs.filter(({ line, epoch, trigger }) => line === "Line:note-every@1" && epoch === active && trigger.on === "cron")).toHaveLength(1);
+  } finally {
+    await kernel?.close();
+    await store.close();
+    await rm(root, { recursive: true, force: true, maxRetries: 4, retryDelay: 80 });
+  }
+});

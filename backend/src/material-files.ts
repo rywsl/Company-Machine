@@ -1,9 +1,12 @@
 import { chmodSync, constants, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
-import { copyFile, open } from "node:fs/promises";
+import { copyFile, open, stat } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FactoryError } from "./legacy/errors";
+import { randomUuid } from "./legacy/foundation";
 import { mediaTypeOf, type Warehouse } from "./legacy/warehouse";
+import type { BlobProvider } from "./providers";
 
 export const materialInputRoot = "/mao/inputs";
 export const materialOutputRoot = "/mao/outputs";
@@ -58,7 +61,7 @@ function inspectMaterialChunks(credentials: readonly string[]): ((chunk: Uint8Ar
   };
 }
 
-export function createMaterialFileStage(warehouse: Warehouse) {
+export function createMaterialFileStage(storage: Pick<Warehouse, "ensureLocal" | "putOpenedFile"> | BlobProvider) {
   const root = mkdtempSync(join(realpathSync(tmpdir()), "mao-material-"));
   const outputDirectory = join(root, "outputs");
   let closed = false;
@@ -76,6 +79,43 @@ export function createMaterialFileStage(warehouse: Warehouse) {
     throw error;
   }
 
+  const ensureLocal = async (digest: string) => {
+    if ("ensureLocal" in storage) return storage.ensureLocal(digest);
+    const target = join(root, randomUuid());
+    await storage.getFile(digest, target);
+    return target;
+  };
+
+  const putOpenedFile: Warehouse["putOpenedFile"] = async (input, expectedSize, inspectChunk) => {
+    if ("putOpenedFile" in storage) return storage.putOpenedFile(input, expectedSize, inspectChunk);
+    const part = join(root, randomUuid());
+    const output = await open(part, "wx");
+    const hash = createHash("sha256");
+    const buffer = new Uint8Array(1024 * 1024);
+    let size = 0;
+    try {
+      for (;;) {
+        const { bytesRead } = await input.read(buffer, 0, buffer.length, size);
+        if (!bytesRead) break;
+        const chunk = buffer.subarray(0, bytesRead);
+        inspectChunk?.(chunk);
+        if (expectedSize !== undefined && size + bytesRead > expectedSize) throw new Error("staged output size changed");
+        let offset = 0;
+        while (offset < bytesRead) {
+          const { bytesWritten } = await output.write(buffer, offset, bytesRead - offset, null);
+          if (!bytesWritten) throw new Error("temporary output stopped accepting bytes");
+          offset += bytesWritten;
+        }
+        hash.update(chunk);
+        size += bytesRead;
+      }
+    } finally { await output.close(); }
+    if ((expectedSize !== undefined && size !== expectedSize) || (await stat(part)).size !== size) throw new Error("staged output size changed");
+    const digest = `sha256:${hash.digest("hex")}`;
+    if (await storage.putFile(part) !== digest) throw new Error("provider returned an unexpected blob digest");
+    return { digest, size };
+  };
+
   /** Collect only after the successful official turn and sandbox shutdown. */
   async function collect(entries: readonly StagedMaterialFile[], secretValues: readonly string[] = []): Promise<CollectedMaterialFile[]> {
     if (closed) throw new FactoryError("MATERIAL_STAGE_CLOSED", "物料暂存区已关闭");
@@ -92,7 +132,7 @@ export function createMaterialFileStage(warehouse: Warehouse) {
         let stored: MaterialBlobGrant;
         try {
           if (!sameFile(before, await input.stat())) throw new Error("staged file changed");
-          stored = await warehouse.putOpenedFile(input, before.size, inspectMaterialChunks(credentials));
+          stored = await putOpenedFile(input, before.size, inspectMaterialChunks(credentials));
           if (!sameFile(before, await input.stat())) throw new Error("staged file changed");
         } finally { await input.close(); }
         result.push({ ...stored, ref: "cas://" + stored.digest, path, mediaType: mediaTypeOf(path) });
@@ -116,7 +156,7 @@ export function createMaterialFileStage(warehouse: Warehouse) {
         let source: string;
         let stat: FileStat;
         try {
-          source = await warehouse.ensureLocal(grant.digest);
+          source = await ensureLocal(grant.digest);
           stat = lstatSync(source);
           if (!stat.isFile() || stat.isSymbolicLink() || stat.size !== grant.size) throw new Error("invalid CAS file");
           source = realpathSync(source);

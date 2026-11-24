@@ -47,6 +47,7 @@ export interface BunSqlStateProviderOptions {
 type SqlResult = Array<Record<string, unknown>> & {
   count?: number;
   changes?: number;
+  affectedRows?: number | bigint;
   lastInsertRowid?: number | bigint;
 };
 
@@ -229,7 +230,7 @@ function translate(kind: AsyncStateProvider["kind"], sql: string): string {
 
 function resultMetadata(result: unknown): { changes: number; lastInsertRowid?: number } {
   const metadata = result as SqlResult;
-  const changes = Number(metadata?.changes ?? metadata?.count ?? 0);
+  const changes = Number(metadata?.changes ?? metadata?.affectedRows ?? metadata?.count ?? 0);
   const rawLastInsert = metadata?.lastInsertRowid;
   const lastInsertRowid = rawLastInsert === undefined ? undefined : Number(rawLastInsert);
   return { changes: Number.isFinite(changes) ? changes : 0, ...(lastInsertRowid === undefined || !Number.isFinite(lastInsertRowid) ? {} : { lastInsertRowid }) };

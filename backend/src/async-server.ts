@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { AsyncBusinessStore, openAsyncBusinessStore } from "./async-db";
 import { createAsyncStorageProviders, closeAsyncStorage, type AsyncStorageFactoryOptions } from "./storage-factory";
@@ -9,13 +9,30 @@ import { verifyHarness } from "./harness-verification";
 import { AsyncIngressService } from "./ingress";
 import { AsyncDeliveryWebhookManager } from "./delivery-webhooks";
 import { createPlatformBackup, restorePlatformBackup, verifyPlatformBackup } from "./platform-backup";
-import { createAsyncDispatchers, createAsyncLegacyRuntime, executeAsyncMachine, type AsyncLegacyRuntime } from "./async-coordinators";
+import { createAsyncDispatchers, executeAsyncMachine, type AsyncCoordinatorOptions, type AsyncLegacyRuntime } from "./async-coordinators";
+import { AsyncBusinessKernel } from "./async-kernel";
+import { createMaterialFileStage } from "./material-files";
 import type { AcpSpawn } from "./acp";
 import type { OfficialSpawn } from "./harness";
 import type { RunPlan } from "./legacy/runplan";
+import { FactoryError } from "./legacy/errors";
+import { selectedContainerProvider } from "../runtime/selected";
+import type { ContainerProvider } from "../runtime/podman";
 
 const headers = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
 const response = (value: unknown, status = 200): Response => new Response(JSON.stringify(value), { status, headers });
+const stringRefs = (value: unknown): string[] => Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
+function kernelPortInputs(value: unknown): Record<string, string | string[]> | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const validRef = (ref: unknown) => typeof ref === "string" && ref.trim().length > 0;
+  const entries = Object.entries(value);
+  if (entries.some(([port, refs]) => !port.trim() || !(validRef(refs) || Array.isArray(refs) && refs.every(validRef)))) return undefined;
+  return Object.fromEntries(entries);
+}
+const publicUnit = <T extends { sessionId?: string }>(unit: T) => {
+  const { sessionId: _claim, ...visible } = unit;
+  return visible;
+};
 const platformBackupName = (value: unknown): string | undefined => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(value) ? value : undefined;
 
 function asyncConstitutionProjection(root: string): { available: boolean; status: string; epoch: string | null; version: string | null; recent_change: null } {
@@ -148,6 +165,7 @@ export interface AsyncBusinessApp {
   readonly store: Promise<AsyncBusinessStore>;
   readonly legacy: Promise<AsyncLegacyRuntime>;
   fetch(request: Request): Promise<Response>;
+  recoverQueuedWork(): Promise<void>;
   shutdown(): Promise<void>;
 }
 
@@ -155,7 +173,9 @@ export interface AsyncDispatchers {
   /** External workers own official Harness execution. The async control plane only persists and dispatches durable IDs. */
   foreman?: (inboxId: string, store: AsyncBusinessStore) => Promise<void> | void;
   operator?: (runId: string, store: AsyncBusinessStore) => Promise<void> | void;
-  machine?: (runId: string, unitRunId: string, store: AsyncBusinessStore) => Promise<void> | void;
+  machine?: AsyncCoordinatorOptions["machine"];
+  cancelRun?: (runId: string) => Promise<void> | void;
+  cancelForeman?: (inboxId: string) => Promise<void> | void;
   close?: () => Promise<void> | void;
 }
 
@@ -165,9 +185,10 @@ export type AsyncBusinessAppOptions = AsyncStorageFactoryOptions & {
   spawn?: OfficialSpawn;
   acpSpawn?: AcpSpawn;
   ensureRuntime?: () => Promise<void>;
+  runtime?: ContainerProvider;
   readSecret?: (ref: string) => Promise<string | undefined>;
   harnessVerificationTimeoutMs?: number;
-  machine?: (runId: string, unitRunId: string, store: AsyncBusinessStore) => Promise<void> | void;
+  machine?: AsyncCoordinatorOptions["machine"];
   legacyPlanResolver?: (id: string) => Promise<RunPlan>;
 };
 
@@ -179,6 +200,11 @@ export interface AsyncServer {
 
 export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusinessApp {
   const storage = createAsyncStorageProviders(options);
+  const runtime = options.runtime ?? selectedContainerProvider(options.env?.MAO_CONTAINER_RUNTIME?.toLowerCase());
+  const ensureRuntime = options.ensureRuntime ?? (async () => {
+    const health = await runtime.ensureReady();
+    if (!health.available) throw new Error(health.reason ?? "container runtime unavailable");
+  });
   const asyncRoot = resolve(options.root ?? options.env?.FACTORY_ROOT ?? process.env.FACTORY_ROOT ?? ".factory");
   const platformBackupRoot = resolve(options.env?.MAO_PLATFORM_BACKUP_ROOT ?? process.env.MAO_PLATFORM_BACKUP_ROOT ?? join(options.root ?? options.env?.FACTORY_ROOT ?? process.env.FACTORY_ROOT ?? ".factory", "platform-backups"));
   const storePromise = openAsyncBusinessStore(storage);
@@ -187,17 +213,103 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   // startup never races two independent schema writers on one connection
   // pool.  This also makes a failed business migration fail the whole async
   // application before any legacy repository can be exposed.
-  const legacyPromise = storePromise.then(() => createAsyncLegacyRuntime({
-    state: storage.state,
-    blob: storage.blob,
-    root: asyncRoot,
-    planResolver: options.legacyPlanResolver,
+  const registryWaiters = new Map<string, Set<() => void>>();
+  const kernelPromise = storePromise.then((store) => AsyncBusinessKernel.open({
+    store, blob: storage.blob, root: asyncRoot, provider: runtime, planResolver: options.legacyPlanResolver,
+    onOperatorSignal: async (payload, resume) => {
+      if (typeof payload.runId !== "string" || typeof payload.unitRunId !== "string" || typeof payload.claimId !== "string") {
+        resume();
+        return;
+      }
+      const queued = await store.recordOperatorSignalAndWake({
+        ...payload, id: undefined, severity: payload.requires_action === false ? "info" : "blocking",
+      }, payload.claimId);
+      if (!queued.envelope) {
+        resume();
+        return;
+      }
+      const callbacks = registryWaiters.get(queued.envelope.id) ?? new Set();
+      callbacks.add(resume);
+      registryWaiters.set(queued.envelope.id, callbacks);
+      dispatch("foreman", queued.envelope.id, store, await dispatchersPromise);
+    },
   }));
+  const legacyPromise = kernelPromise.then((kernel) => kernel.legacy);
+  const mailboxRequests = new WeakSet<Request>();
   const deliveryPromise = storePromise.then((store) => new AsyncDeliveryWebhookManager(store, storage.secret));
-  const dispatchersPromise = storePromise.then((store) => options.dispatchers ?? createAsyncDispatchers({
+  const dispatchersPromise: Promise<AsyncDispatchers> = Promise.all([storePromise, kernelPromise]).then(([store, kernel]) => options.dispatchers ?? createAsyncDispatchers({
     store, cwd: options.cwd, spawn: options.spawn, acpSpawn: options.acpSpawn,
-    ensureRuntime: options.ensureRuntime, readSecret: options.readSecret, machine: options.machine ?? executeAsyncMachine,
+    ensureRuntime, readSecret: options.readSecret ?? ((ref) => storage.secret.get(ref)),
+    foremanFetch: (request) => {
+      mailboxRequests.add(request);
+      return fetch(request);
+    },
+    materialStage: () => createMaterialFileStage(storage.blob),
+    machine: async (runId, unitRunId, workerStore, claimId, signal) => {
+      const run = await workerStore.getBusinessRun(runId);
+      const binding = run?.metadata.kernel as { execution?: string } | undefined;
+      if (binding?.execution !== "legacy") {
+        await (options.machine ?? executeAsyncMachine)(runId, unitRunId, workerStore, claimId, signal);
+        return;
+      }
+      const result = await kernel.execute(runId, unitRunId, signal, claimId);
+      await workerStore.completeUnitRun(unitRunId, "completed", result.outputs, undefined, claimId, result.artifacts);
+    },
   }));
+  const activeDispatches = new Map<string, Promise<void>>();
+  const unsubscribeRegistry = storePromise.then((store) => store.onEvent(async (event) => {
+    if (event.type !== "foreman.message.completed") return;
+    const data = event.data as { id?: string };
+    if (!data.id || !registryWaiters.has(data.id)) return;
+    if ((await store.getForemanMessage(data.id))?.businessStatus !== "applied") return;
+    for (const resume of registryWaiters.get(data.id) ?? []) resume();
+    registryWaiters.delete(data.id);
+  }));
+  let stopped = false;
+  let recovery: Promise<void> | undefined;
+  const dispatch = (kind: "operator" | "foreman", itemId: string, business: AsyncBusinessStore, dispatchers: AsyncDispatchers) => {
+    const worker = dispatchers[kind];
+    const key = kind + ":" + itemId;
+    if (stopped || !worker || (options.dispatchers && activeDispatches.has(key))) return;
+    const pending = Promise.resolve().then(() => worker(itemId, business)).catch(async (error) => {
+      if (!stopped) await business.appendEvent(kind + ".dispatch.failed", {
+        ...(kind === "operator" ? { runId: itemId } : { inboxId: itemId }),
+        reason: redactError(error instanceof Error ? error.message : String(error)),
+      });
+    }).finally(() => {
+      if (activeDispatches.get(key) === pending) activeDispatches.delete(key);
+    });
+    activeDispatches.set(key, pending);
+    void pending.catch(() => { /* The repository may be unavailable while reporting a dispatch failure. */ });
+  };
+  const cancelRun = async (runId: string) => {
+    const [kernel, dispatchers] = await Promise.all([kernelPromise, dispatchersPromise]);
+    await Promise.all([kernel.cancel(runId), dispatchers.cancelRun?.(runId)]);
+  };
+  const ingressPromise = Promise.all([storePromise, kernelPromise, dispatchersPromise]).then(([business, kernel, dispatchers]) =>
+    new AsyncIngressService(business, storage.secret, storage.blob,
+      (runId) => dispatch("operator", runId, business, dispatchers), cancelRun,
+      async (route, materialRef) => {
+        const system = await business.getBusinessSystem(route.businessSystemId);
+        return system && kernel.pin(system, {
+          line: route.targetLine, ingressPort: route.inputPort,
+          ...((route.targetLine || route.inputPort) ? { ingressRef: materialRef } : {}),
+        });
+      }));
+  const recoverQueuedWork = () => recovery ??= (async () => {
+    if (stopped) return;
+    const [business, dispatchers] = await Promise.all([storePromise, dispatchersPromise]);
+    await (await kernelPromise).recover();
+    const cutoff = new Date(business.clock.now().getTime() - 15 * 60_000).toISOString();
+    await business.recoverStaleForemanClaims(cutoff);
+    await business.recoverStaleUnitRuns(cutoff);
+    await business.resumeResourceRuns();
+    await (await ingressPromise).recoverStagedRequests();
+    for (const runId of await business.listRecoverableBusinessRunIds()) dispatch("operator", runId, business, dispatchers);
+    if ((await business.listHarnessProfiles()).some((profile) => profile.role === "foreman") || options.dispatchers?.foreman) {
+      for (const itemId of await business.listQueuedForemanMessageIds()) dispatch("foreman", itemId, business, dispatchers);
+    }
+  })().finally(() => { recovery = undefined; });
   const verificationJobs = new Map<string, AbortController>();
 
   const fetch = async (request: Request): Promise<Response> => {
@@ -209,13 +321,20 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     try {
       const business = await storePromise;
       const legacy = await legacyPromise;
+      const kernel = await kernelPromise;
       const dispatchers = await dispatchersPromise;
       const deliveries = await deliveryPromise;
-      const ingress = new AsyncIngressService(business, storage.secret, storage.blob, dispatchers.operator);
-        const principal = authenticateRequest(request);
+      const ingress = await ingressPromise;
+        const mailboxRequest = mailboxRequests.delete(request);
+        const principal: AuthPrincipal | undefined = mailboxRequest ? { role: "admin", scoped: false } : authenticateRequest(request);
         const publicIngress = method === "POST" && url.pathname.startsWith("/api/async/in/");
-        if ((url.pathname.startsWith("/api/") || url.pathname.startsWith("/api/web/")) && !publicIngress && (!principal || !authorizedRequest(request))) {
+        if (method === "GET" && url.pathname === "/healthz") return response({ ok: true });
+        if (url.pathname.startsWith("/api/") && !publicIngress && !mailboxRequest && (!principal || !authorizedRequest(request))) {
           return response({ code: "AUTH_REQUIRED", message: "需要本地身份或 Bearer token" }, 401);
+        }
+        if (method === "GET" && url.pathname === "/readyz") {
+          const health = await runtime.health();
+          return response({ ready: health.available, runtime: runtime.name }, health.available ? 200 : 503);
         }
         if (principal?.scoped && principal.role !== "admin") {
           const systemPath = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)/);
@@ -275,6 +394,18 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       const roleDenied = (...roles: AuthRole[]) => !roleAllowed(...roles)
         ? response({ code: "FORBIDDEN_ROLE", message: "当前凭据角色不能执行此操作" }, 403)
         : undefined;
+      if (method === "POST" && url.pathname === "/api/async/runtime/ensure-ready") {
+        const denied = roleDenied();
+        if (denied) return denied;
+        try {
+          await ensureRuntime();
+          await business.resumeRuntimeRuns();
+          await recoverQueuedWork();
+          return response({ dependency: { state: "online", provider: runtime.name } });
+        } catch (error) {
+          return response({ dependency: { state: "offline", provider: runtime.name, message: redactError(error instanceof Error ? error.message : String(error)) } }, 503);
+        }
+      }
       const visibleTalk = async (message: { metadata: Record<string, unknown> }) => {
         if (!principal?.scoped || principal.role === "admin") return true;
         const projectId = typeof message.metadata.project_id === "string" ? message.metadata.project_id : undefined;
@@ -296,10 +427,32 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       };
       const legacyRun = url.pathname.match(/^\/api\/async\/legacy\/runs\/([^/]+)\/dispatch$/);
       if (legacyRun && method === "POST") {
-        const denied = roleDenied("operator");
+        const denied = roleDenied();
         if (denied) return denied;
-        const submitted = await legacy.dispatchRun(id(legacyRun[1]));
+        const submitted = await kernel.dispatchRun(id(legacyRun[1]));
         return response({ run_id: id(legacyRun[1]), submitted_job_ids: submitted });
+      }
+      const approvalPath = url.pathname.match(/^\/api\/async\/legacy\/approvals(?:\/([^/]+)(?:\/(approve|deny))?)?$/);
+      if (approvalPath) {
+        const denied = roleDenied();
+        if (denied) return denied;
+        const [, approvalId, decision] = approvalPath;
+        try {
+          if (method === "GET" && !decision) {
+            if (approvalId) return response(await kernel.approvals.get(id(approvalId)));
+            return response({ items: await kernel.approvals.list({ jobId: url.searchParams.get("job_id") ?? undefined }) });
+          }
+          if (method === "POST" && approvalId && (decision === "approve" || decision === "deny")) {
+            const input = await body();
+            return response(await kernel.decideApproval(id(approvalId), decision, {
+              by: "human:control-plane", reviewer: typeof input.by === "string" ? input.by : undefined,
+              note: typeof input.note === "string" ? redactError(input.note) : undefined,
+            }));
+          }
+        } catch (error) {
+          if (!(error instanceof FactoryError)) throw error;
+          return response({ code: error.code, message: redactError(error.message) }, error.code === "APPROVAL_NOT_FOUND" ? 404 : 409);
+        }
       }
       const platformContext = { store: business, blob: storage.blob, readSecret: (ref: string) => storage.secret.get(ref), stateProvider: storage.config.state, blobProvider: storage.config.blob };
       if (url.pathname === "/api/async/platform-backups" && method === "POST") {
@@ -347,7 +500,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
          if (!project || project.businessSystemId !== id(ingressSystem[1])) return response({ error: "project_id must belong to the business system" }, 400);
          if (!(await visibleAsyncProject(project.id))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该项目权限" }, 403);
         if (typeof input.route !== "string" || typeof input.secret_ref !== "string") return response({ error: "route and secret_ref are required" }, 400);
-        try { const safeInteger = (value: unknown, fallback: number) => typeof value === "number" && Number.isSafeInteger(value) ? value : fallback; return response(await ingress.createRoute({ businessSystemId: id(ingressSystem[1]), projectId: project.id, route: input.route, sourceKind: typeof input.source_kind === "string" ? input.source_kind : "external.material", targetLine: typeof input.target_line === "string" ? input.target_line : undefined, authKind: input.auth_kind === "hmac-sha256" ? "hmac-sha256" : "bearer", secretRef: input.secret_ref, authHeader: typeof input.auth_header === "string" ? input.auth_header.toLowerCase() : undefined, bodyLimit: safeInteger(input.body_limit, 5 * 1024 * 1024), rateLimit: safeInteger(input.rate_limit, 60), replayWindowSeconds: safeInteger(input.replay_window_seconds, 300), enabled: input.enabled !== false }), 201); }
+        if (input.input_port !== undefined && typeof input.input_port !== "string") return response({ error: "input_port must be a string" }, 400);
+        try { const safeInteger = (value: unknown, fallback: number) => typeof value === "number" && Number.isSafeInteger(value) ? value : fallback; return response(await ingress.createRoute({ businessSystemId: id(ingressSystem[1]), projectId: project.id, route: input.route, sourceKind: typeof input.source_kind === "string" ? input.source_kind : "external.material", targetLine: typeof input.target_line === "string" ? input.target_line : undefined, inputPort: typeof input.input_port === "string" ? input.input_port : undefined, authKind: input.auth_kind === "hmac-sha256" ? "hmac-sha256" : "bearer", secretRef: input.secret_ref, authHeader: typeof input.auth_header === "string" ? input.auth_header.toLowerCase() : undefined, bodyLimit: safeInteger(input.body_limit, 5 * 1024 * 1024), rateLimit: safeInteger(input.rate_limit, 60), replayWindowSeconds: safeInteger(input.replay_window_seconds, 300), enabled: input.enabled !== false }), 201); }
         catch (error) { return response({ error: error instanceof Error ? error.message : "ingress route is invalid" }, 400); }
       }
       const ingressRequests = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/ingress\/requests$/);
@@ -369,6 +523,9 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (denied) return denied;
         const existing = await ingress.get(id(ingressRequest[1]));
         if (existing && !(await visibleAsyncProject(existing.projectId))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该项目权限" }, 403);
+        if (existing && (existing.runId || ingressRequest[2] === "retry") && !hasWholeSystemScope(existing.businessSystemId)) {
+          return response({ code: "FORBIDDEN_SCOPE", message: "只有业务系统范围凭据可以控制入站触发的运行" }, 403);
+        }
         const item = ingressRequest[2] === "retry" ? await ingress.retry(id(ingressRequest[1])) : await ingress.cancel(id(ingressRequest[1]));
         return item ? response(item) : response({ error: "ingress request was not found" }, 404);
       }
@@ -504,9 +661,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           materialRefs: Array.isArray(input.material_refs) ? input.material_refs.filter((value): value is string => typeof value === "string") : [],
           feedback,
         } : undefined);
-        if (dispatchers.foreman) void Promise.resolve(dispatchers.foreman(queued.envelope.id, business)).catch(async (error) => {
-          await business.appendEvent("foreman.dispatch.failed", { inboxId: queued.envelope.id, reason: error instanceof Error ? error.message : String(error) });
-        });
+        dispatch("foreman", queued.envelope.id, business, dispatchers);
         return response({ state: "accepted", message: queued.message, foremanTurn: { id: queued.envelope.id, messageId: queued.message.id, status: "queued", cancellable: true, queuedAt: queued.envelope.queuedAt, businessStatus: queued.envelope.businessStatus } }, 202);
       }
       if (url.pathname === "/api/web/logs" && method === "GET") {
@@ -557,16 +712,11 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (typeof input.api_key === "string" && input.api_key) return response({ error: "密钥必须通过项目资源请求写入保险箱" }, 400);
         const profile = await business.saveHarnessProfile({ ...input, base_url: typeof input.base_url === "string" ? input.base_url : "", model: input.model.trim(), secret_ref: typeof input.api_key_profile_id === "string" ? input.api_key_profile_id : undefined, api_key_configured: Boolean(input.api_key_profile_id) });
         if (profile.role === "foreman" && dispatchers.foreman) {
-          for (const queued of await business.listForemanInbox(200)) {
-            if (queued.status === "queued") void Promise.resolve(dispatchers.foreman(queued.id, business)).catch(() => undefined);
-          }
+          for (const inboxId of await business.listQueuedForemanMessageIds()) dispatch("foreman", inboxId, business, dispatchers);
         }
         if (profile.role === "operator" && dispatchers.operator) {
-          for (const system of await business.listBusinessSystems()) {
-            for (const run of await business.listBusinessRuns(system.id)) {
-              if (run.status === "queued" || run.status === "running") void Promise.resolve(dispatchers.operator(run.id, business)).catch(() => undefined);
-            }
-          }
+          await business.resumeHarnessRuns(String(profile.runtime), String(profile.id));
+          for (const runId of await business.listRecoverableBusinessRunIds()) dispatch("operator", runId, business, dispatchers);
         }
         return response({ profile, foreman: { configured: profile.role === "foreman", setup_required: profile.role !== "foreman" } });
       }
@@ -595,7 +745,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         verificationJobs.set(profileId, controller);
         await business.appendEvent("harness.profile.verification.requested", { id: profileId, runtime: profile.runtime, role: profile.role });
         void verifyHarness(profile, {
-          spawn: options.spawn, acpSpawn: options.acpSpawn, ensureRuntime: options.ensureRuntime ?? (async () => {}),
+           spawn: options.spawn, acpSpawn: options.acpSpawn, ensureRuntime,
           readSecret: options.readSecret ?? ((ref) => storage.secret.get(ref)), signal: controller.signal, timeoutMs: options.harnessVerificationTimeoutMs,
         }).then(async ({ state, reason }) => {
           if (verificationJobs.get(profileId) !== controller) return;
@@ -738,15 +888,38 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         return project ? response(project) : response({ error: "project was not found" }, 404);
       }
       const projectArtifacts = url.pathname.match(/^\/api\/async\/projects\/([^/]+)\/artifacts$/);
+      const artifactFile = url.pathname.match(/^\/api\/async\/projects\/([^/]+)\/artifacts\/([^/]+)\/files\/(sha256:[0-9a-f]{64})$/);
+      if (artifactFile && method === "GET") {
+        const projectId = id(artifactFile[1]);
+        if (!(await visibleAsyncProject(projectId))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该项目权限" }, 403);
+        const digest = artifactFile[3];
+        const grant = await business.projectArtifactFile(projectId, id(artifactFile[2]), digest);
+        if (!grant) return response({ error: "artifact file was not found" }, 404);
+        const path = await legacy.warehouse.ensureLocal(digest);
+        const file = lstatSync(path, { throwIfNoEntry: false });
+        if (!file?.isFile() || file.size !== grant.size) return response({ error: "artifact file was not found" }, 404);
+        const filename = grant.path?.split("/").at(-1) || digest;
+        return new Response(Bun.file(path), { headers: {
+          "content-type": "application/octet-stream",
+          "x-content-type-options": "nosniff",
+          "cache-control": "no-store",
+          "content-disposition": "attachment; filename*=UTF-8''" + encodeURIComponent(filename),
+        } });
+      }
       if (projectArtifacts && method === "GET") { if (!(await visibleAsyncProject(id(projectArtifacts[1])))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该项目权限" }, 403); return response({ items: await business.listArtifacts(id(projectArtifacts[1])) }); }
       if (projectArtifacts && method === "POST") {
         const denied = roleDenied("operator");
         if (denied) return denied;
         const projectId = id(projectArtifacts[1]);
-        if (!await business.getProject(projectId)) return response({ error: "project was not found" }, 404);
+        const project = await business.getProject(projectId);
+        if (!project) return response({ error: "project was not found" }, 404);
         if (!(await visibleAsyncProject(projectId))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该项目权限" }, 403);
         const input = await body();
         if (typeof input.kind !== "string" || typeof input.ref !== "string") return response({ error: "kind and ref are required" }, 400);
+        if (project.businessSystemId) {
+          const invalid = await business.invalidBusinessInputRefs(project.businessSystemId, [...stringRefs(input.inputs), ...stringRefs(input.lineage)]);
+          if (invalid.length) return response({ code: "BUSINESS_REFERENCE_INVALID", message: "物料或血缘引用不属于当前业务系统", refs: invalid }, 400);
+        }
         return response(await business.createArtifact({ projectId, sourceId: typeof input.sourceId === "string" ? input.sourceId : undefined, recordType: input.recordType === "artifact" || input.record_type === "artifact" ? "artifact" : "material", kind: input.kind, ref: input.ref, title: typeof input.title === "string" ? input.title : undefined, description: typeof input.description === "string" ? input.description : undefined, summary: typeof input.summary === "string" ? input.summary : undefined, purpose: typeof input.purpose === "string" ? input.purpose : undefined, status: typeof input.status === "string" ? input.status : "produced", producer: input.producer && typeof input.producer === "object" ? input.producer as Artifact["producer"] : undefined, files: Array.isArray(input.files) ? input.files as Artifact["files"] : undefined, inputs: Array.isArray(input.inputs) ? input.inputs.filter((value): value is string => typeof value === "string") : undefined, outputs: Array.isArray(input.outputs) ? input.outputs.filter((value): value is string => typeof value === "string") : undefined, lineage: Array.isArray(input.lineage) ? input.lineage.filter((value): value is string => typeof value === "string") : undefined, metadata: input.metadata && typeof input.metadata === "object" ? input.metadata as Record<string, unknown> : {} }), 201);
       }
       if (url.pathname === "/api/async/talk" && method === "POST") {
@@ -767,9 +940,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据必须绑定业务系统或项目范围" }, 403);
         }
         const queued = await business.enqueueForemanTalk({ body: input.body.trim(), role: typeof input.role === "string" ? input.role : "user", metadata });
-        if (dispatchers.foreman) void Promise.resolve(dispatchers.foreman(queued.envelope.id, business)).catch(async (error) => {
-          await business.appendEvent("foreman.dispatch.failed", { inboxId: queued.envelope.id, reason: error instanceof Error ? error.message : String(error) });
-        });
+        dispatch("foreman", queued.envelope.id, business, dispatchers);
         return response(queued, 202);
       }
       if (url.pathname === "/api/async/talk" && method === "GET") {
@@ -805,7 +976,17 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         return replied ? response(replied) : response({ error: "Foreman message was not found or is no longer actionable" }, 404);
       }
       const foremanCancel = url.pathname.match(/^\/api\/async\/foreman\/inbox\/([^/]+)\/cancel$/);
-      if (foremanCancel && method === "POST") { const denied = roleDenied("foreman"); if (denied) return denied; const existing = await business.getForemanMessage(id(foremanCancel[1])); if (existing && !(await visibleForeman(existing))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务范围权限" }, 403); return response((await business.cancelForemanMessage(id(foremanCancel[1]))) ?? { error: "Foreman message was not found" }, 200); }
+      if (foremanCancel && method === "POST") {
+        const denied = roleDenied("foreman");
+        if (denied) return denied;
+        const inboxId = id(foremanCancel[1]);
+        const existing = await business.getForemanMessage(inboxId);
+        if (!existing) return response({ error: "Foreman message was not found" }, 404);
+        if (!(await visibleForeman(existing))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务范围权限" }, 403);
+        const cancelled = await business.cancelForemanMessage(inboxId);
+        if (cancelled?.status === "cancelled") await dispatchers.cancelForeman?.(inboxId);
+        return response(cancelled);
+      }
       const improvementMatch = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/improvements(?:\/([^/]+))?$/);
       if (improvementMatch && method === "GET") {
         const systemId = id(improvementMatch[1]);
@@ -860,11 +1041,18 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const denied = roleDenied("operator");
         if (denied) return denied;
         const input = await body();
-        const systemId = typeof input.businessSystemId === "string" ? input.businessSystemId : typeof input.business_system_id === "string" ? input.business_system_id : undefined;
-         if (!systemId || !(await visibleAsyncSystem(systemId))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
-         if (!hasWholeSystemScope(systemId)) { const projectId = typeof input.projectId === "string" ? input.projectId : typeof input.project_id === "string" ? input.project_id : undefined; if (!projectId || !(await visibleAsyncProject(projectId))) return response({ code: "FORBIDDEN_SCOPE", message: "project-only 凭据只能操作自己的项目" }, 403); }
-        const signal = await business.recordOperatorSignalAndWake(input);
-        if (!signal.duplicate && signal.envelope && dispatchers.foreman) void Promise.resolve(dispatchers.foreman(signal.envelope.id, business)).catch(() => undefined);
+        const runId = input.runId ?? input.run_id;
+        const unitRunId = input.unitRunId ?? input.unit_run_id;
+        if (typeof runId !== "string" || typeof unitRunId !== "string") return response({ error: "run_id and unit_run_id are required" }, 400);
+        const [run, unitRun] = await Promise.all([business.getBusinessRun(runId), business.getUnitRun(runId, unitRunId)]);
+        const unit = unitRun && await business.getBusinessUnit(unitRun.unitId);
+        if (!run || !unit || unit.businessSystemId !== run.businessSystemId) return response({ error: "unit run was not found" }, 404);
+        if (!hasWholeSystemScope(run.businessSystemId) && (!unit.projectId || !(await visibleAsyncProject(unit.projectId)))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该项目权限" }, 403);
+        const signal = await business.recordOperatorSignalAndWake({
+          ...input, runId, unitRunId, unitId: unit.id, businessSystemId: run.businessSystemId,
+          projectId: unit.projectId, project_id: unit.projectId, dedupeKey: undefined, dedupe_key: undefined,
+        });
+        if (!signal.duplicate && signal.envelope) dispatch("foreman", signal.envelope.id, business, dispatchers);
         return response(signal.signal, signal.duplicate ? 200 : 201);
       }
       const systemArtifacts = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/(artifacts|materials|conversions|runs)$/);
@@ -890,6 +1078,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
          if (!hasWholeSystemScope(systemId)) return response({ code: "FORBIDDEN_SCOPE", message: "只有业务系统范围凭据可以创建业务转换" }, 403);
         const input = await body();
         if (typeof input.kind !== "string" || typeof input.summary !== "string") return response({ error: "kind and summary are required" }, 400);
+         const invalid = await business.invalidBusinessInputRefs(systemId, [...stringRefs(input.inputs), ...stringRefs(input.outputs)]);
+         if (invalid.length) return response({ code: "BUSINESS_REFERENCE_INVALID", message: "转换引用不属于当前业务系统", refs: invalid }, 400);
         return response(await business.createBusinessConversion({ businessSystemId: systemId, kind: input.kind, summary: input.summary, status: input.status === "running" || input.status === "completed" || input.status === "failed" ? input.status : "planned", inputs: Array.isArray(input.inputs) ? input.inputs.filter((value): value is string => typeof value === "string") : [], outputs: Array.isArray(input.outputs) ? input.outputs.filter((value): value is string => typeof value === "string") : [], producer: input.producer && typeof input.producer === "object" ? input.producer as BusinessConversion["producer"] : undefined, metadata: input.metadata && typeof input.metadata === "object" ? input.metadata as Record<string, unknown> : {} }), 201);
       }
       const systemRuns = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/runs$/);
@@ -898,19 +1088,38 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (denied) return denied;
          if (!hasWholeSystemScope(id(systemRuns[1]))) return response({ code: "FORBIDDEN_SCOPE", message: "只有业务系统范围凭据可以创建业务运行" }, 403);
         const input = await body();
+         const system = await business.getBusinessSystem(id(systemRuns[1]));
+         if (!system) return response({ error: "business system was not found" }, 404);
+         const inputs = stringRefs(input.inputs);
+         const portInputs = kernelPortInputs(input.kernel_inputs);
+         if (input.kernel_inputs !== undefined && (!portInputs || !system.metadata.kernel)) {
+           return response({ code: "BUSINESS_KERNEL_INVALID", message: "kernel_inputs 需要 Registry 绑定和有效的端口物料引用" }, 400);
+         }
+         const invalid = await business.invalidBusinessInputRefs(system.id, [...inputs, ...Object.values(portInputs ?? {}).flat()]);
+         if (invalid.length) return response({ code: "BUSINESS_REFERENCE_INVALID", message: "运行输入不属于当前业务系统", refs: invalid }, 400);
         const externalId = typeof (input.externalId ?? input.external_id) === "string" ? String(input.externalId ?? input.external_id).trim() : undefined;
         const idempotencyKey = typeof (input.idempotencyKey ?? input.idempotency_key) === "string" ? String(input.idempotencyKey ?? input.idempotency_key).trim() : undefined;
         if (externalId === "" || idempotencyKey === "") return response({ error: "external_id and idempotency_key must not be empty" }, 400);
         let result: Awaited<ReturnType<AsyncBusinessStore["createBusinessRunResult"]>>;
+         const metadata = input.metadata && typeof input.metadata === "object" ? { ...input.metadata } as Record<string, unknown> : {};
+         delete metadata.kernel;
+         delete metadata.legacy_run_id;
         try {
-          result = await business.createBusinessRunResult({ businessSystemId: id(systemRuns[1]), trigger: typeof input.trigger === "string" ? input.trigger : "manual", metadata: input.metadata && typeof input.metadata === "object" ? input.metadata as Record<string, unknown> : {}, externalId, idempotencyKey, inputs: Array.isArray(input.inputs) ? input.inputs.filter((value): value is string => typeof value === "string") : undefined });
+           const existing = await business.findBusinessRun({ businessSystemId: system.id, externalId, idempotencyKey });
+           if (!existing) {
+             try {
+               const binding = await kernel.pin(system, { inputs: portInputs, runInputs: portInputs ? undefined : inputs });
+               if (binding) metadata.kernel = binding;
+             } catch (error) {
+               return response({ code: "BUSINESS_KERNEL_INVALID", message: redactError(error instanceof Error ? error.message : String(error)) }, 400);
+             }
+           }
+           result = await business.createBusinessRunResult({ businessSystemId: system.id, trigger: typeof input.trigger === "string" ? input.trigger : "manual", metadata, externalId, idempotencyKey, inputs, dispatch: input.dispatch !== false });
         } catch (error) {
           if (error instanceof Error && error.message.includes("address different business runs")) return response({ error: error.message }, 409);
           throw error;
         }
-        if (!result.duplicate && result.run.status === "queued" && dispatchers.operator) void Promise.resolve(dispatchers.operator(result.run.id, business)).catch(async (error) => {
-          await business.appendEvent("operator.dispatch.failed", { runId: result.run.id, reason: error instanceof Error ? error.message : String(error) });
-        });
+         if (!result.duplicate && result.run.status === "queued" && input.dispatch !== false) dispatch("operator", result.run.id, business, dispatchers);
         return response({ ...result.run, idempotent_replay: result.duplicate }, result.duplicate ? 200 : 202);
       }
       const runMatch = url.pathname.match(/^\/api\/async\/runs\/([^/]+)$/);
@@ -923,7 +1132,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const visibleUnitIds = new Set((scope.whole ? units : units.filter((unit) => Boolean(unit.projectId && scope.projectIds.has(unit.projectId)))).map((unit) => unit.id));
         const unitRuns = await business.listUnitRuns(run.id);
         if (!scope.whole && !unitRuns.some((unitRun) => visibleUnitIds.has(unitRun.unitId))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该运行权限" }, 403);
-        return response({ ...run, units: scope.whole ? unitRuns : unitRuns.filter((unitRun) => visibleUnitIds.has(unitRun.unitId)) });
+         return response({ ...run, units: (scope.whole ? unitRuns : unitRuns.filter((unitRun) => visibleUnitIds.has(unitRun.unitId))).map(publicUnit) });
       }
       const runAction = url.pathname.match(/^\/api\/async\/runs\/([^/]+)\/(dispatch|cancel|retry)$/);
       if (runAction && method === "POST") {
@@ -931,16 +1140,16 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (denied) return denied;
         const runId = id(runAction[1]);
         const existing = await business.getBusinessRun(runId);
-        if (existing && !(await visibleAsyncSystem(existing.businessSystemId))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
+         if (!existing) return response({ error: "run was not found" }, 404);
+         if (!hasWholeSystemScope(existing.businessSystemId)) return response({ code: "FORBIDDEN_SCOPE", message: "只有业务系统范围凭据可以控制整单运行" }, 403);
         if (runAction[2] === "dispatch" && existing && !["queued", "running"].includes(existing.status)) {
           return response({ code: "RUN_NOT_DISPATCHABLE", message: `运行当前状态不可派发: ${existing.status}` }, 409);
         }
         const run = runAction[2] === "dispatch" ? await business.authorizeBusinessRun(runId) : runAction[2] === "cancel" ? await business.cancelBusinessRun(runId) : await business.retryBusinessRun(runId);
         if (!run) return response({ error: "run was not found" }, 404);
-        const shouldDispatch = runAction[2] === "dispatch" ? run.status === "running" : runAction[2] === "retry" ? run.status === "queued" : false;
-        if (shouldDispatch && dispatchers.operator) void Promise.resolve(dispatchers.operator(runId, business)).catch(async (error) => {
-          await business.appendEvent("operator.dispatch.failed", { runId, reason: error instanceof Error ? error.message : String(error) });
-        });
+         if (runAction[2] === "cancel" && run.status === "cancelled") await cancelRun(runId);
+         if (runAction[2] === "dispatch" && ["running", "queued"].includes(run.status)) dispatch("operator", runId, business, dispatchers);
+         if (runAction[2] === "retry" && ["failed", "cancelled"].includes(existing.status) && run.status === "queued") dispatch("operator", runId, business, dispatchers);
         return response(run);
       }
       const unitAction = url.pathname.match(/^\/api\/async\/runs\/([^/]+)\/units\/([^/]+)\/complete$/);
@@ -950,17 +1159,30 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const runId = id(unitAction[1]);
         const unitRunId = id(unitAction[2]);
         const run = await business.getBusinessRun(runId);
-        if (run && !(await visibleAsyncSystem(run.businessSystemId))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
         const current = await business.getUnitRun(runId, unitRunId);
-        if (!current) return response({ error: "unit run was not found for this business run" }, 404);
+         if (!run || !current) return response({ error: "unit run was not found for this business run" }, 404);
+         const target = await business.getBusinessUnit(current.unitId);
+         if (!target || target.businessSystemId !== run.businessSystemId) return response({ error: "business unit was not found" }, 404);
+         if (!hasWholeSystemScope(run.businessSystemId) && (!target.projectId || !(await visibleAsyncProject(target.projectId)))) {
+           return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该项目权限" }, 403);
+         }
         const sessionId = typeof input.session_id === "string" ? input.session_id : typeof input.sessionId === "string" ? input.sessionId : undefined;
-        if (current.status === "running" && (!sessionId || sessionId !== current.sessionId)) return response({ code: "UNIT_RUN_FENCE", message: "UnitRun session does not own the active claim" }, 409);
-        const unit = await business.completeUnitRun(unitRunId, typeof input.status === "string" ? input.status : "completed", Array.isArray(input.outputs) ? input.outputs.filter((value): value is string => typeof value === "string") : [], typeof input.error === "string" ? input.error : undefined, sessionId);
-        return unit ? response(unit) : response({ error: "unit run was not found" }, 404);
+         if (current.status !== "running" || !sessionId || sessionId !== current.sessionId) return response({ code: "UNIT_RUN_FENCE", message: "UnitRun session does not own the active claim" }, 409);
+         const status = input.status ?? "completed";
+         if (status !== "completed" && status !== "failed" && status !== "blocked" && status !== "waiting_resources" && status !== "cancelled") return response({ error: "invalid UnitRun status" }, 400);
+         const outputs = stringRefs(input.outputs);
+         const invalid = await business.invalidBusinessInputRefs(run.businessSystemId, outputs);
+         if (invalid.length) return response({ code: "BUSINESS_REFERENCE_INVALID", message: "产物引用不属于当前业务系统", refs: invalid }, 400);
+         if (status === "completed" && target.kind === "operator" && !outputs.length) return response({ code: "OPERATOR_OUTPUT_REQUIRED", message: "Operator 完成时需要提交产物" }, 400);
+         const unit = await business.completeUnitRun(unitRunId, status, outputs, typeof input.error === "string" ? redactError(input.error) : undefined, sessionId);
+         if (!unit) return response({ code: "UNIT_RUN_FENCE", message: "UnitRun session does not own the active claim" }, 409);
+         dispatch("operator", runId, business, dispatchers);
+         return response(publicUnit(unit));
       }
       if (url.pathname === "/api/async/events" && method === "GET" && request.headers.get("accept")?.includes("text/event-stream")) {
         const encoder = new TextEncoder();
-        let cursor = Number(request.headers.get("last-event-id") ?? url.searchParams.get("after") ?? 0);
+         let cursor = Number(request.headers.get("last-event-id") ?? url.searchParams.get("after") ?? url.searchParams.get("cursor") ?? 0);
+         if (!Number.isSafeInteger(cursor) || cursor < 0) return response({ error: "invalid event cursor" }, 400);
         const systemFilter = url.searchParams.get("business_system_id");
         const projectFilter = url.searchParams.get("project_id");
         const typeFilter = new Set((url.searchParams.get("event_type") ?? url.searchParams.get("event_types") ?? "").split(",").map((value) => value.trim()).filter(Boolean));
@@ -976,9 +1198,9 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
               while (!request.signal.aborted) {
                 const events = await business.eventsAfter(cursor, 100);
                 for (const event of (await Promise.all(events.filter(visible).map(async (event) => await visibleEvent(event) ? event : undefined))).filter((event): event is NonNullable<typeof event> => Boolean(event))) {
-                  cursor = event.seq;
                   controller.enqueue(encoder.encode(`id: ${event.seq}\nevent: mao.event\ndata: ${JSON.stringify({ ...(event.data && typeof event.data === "object" ? event.data : { value: event.data }), type: event.type })}\n\n`));
                 }
+                cursor = events.at(-1)?.seq ?? cursor;
                 await new Promise((resolve) => setTimeout(resolve, 250));
               }
             } catch (error) { controller.error(error); }
@@ -1036,11 +1258,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         await storage.secret.put(record.vaultRef, input.value);
         const available = await business.markSecretAvailable(record.id);
         if (!available) return response({ error: "secret request changed while writing" }, 409);
-        for (const system of await business.listBusinessSystems()) {
-          for (const run of await business.listBusinessRuns(system.id)) {
-            if ((run.status === "queued" || run.status === "running") && dispatchers.operator) void Promise.resolve(dispatchers.operator(run.id, business)).catch(() => undefined);
-          }
-        }
+        for (const runId of await business.resumeResourceRuns(record.id)) dispatch("operator", runId, business, dispatchers);
         return response(available);
       }
       const secretAction = url.pathname.match(/^\/api\/async\/secrets\/requests\/([^/]+)\/(deny|revoke|rotate)$/);
@@ -1070,14 +1288,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (record.status !== "requested") return response({ error: "secret request is no longer requested" }, 409);
         if (!await storage.secret.has(record.vaultRef)) return response({ error: "secret value is not available in SecretProvider" }, 409);
         const ready = await business.markSecretAvailable(record.id);
-        if (ready) {
-          const project = await business.getProject(record.projectId);
-          if (project?.businessSystemId && dispatchers.operator) {
-            for (const run of await business.listBusinessRuns(project.businessSystemId)) {
-              if (run.status === "queued" || run.status === "running") void Promise.resolve(dispatchers.operator(run.id, business)).catch(() => undefined);
-            }
-          }
-        }
+        if (ready) for (const runId of await business.resumeResourceRuns(record.id)) dispatch("operator", runId, business, dispatchers);
         return ready ? response(ready) : response({ error: "secret request changed while becoming ready" }, 409);
       }
       return response({ error: "route not found" }, 404);
@@ -1087,18 +1298,36 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     }
   };
 
-  return { storage, store: storePromise, legacy: legacyPromise, fetch, shutdown: async () => { for (const controller of verificationJobs.values()) controller.abort(); verificationJobs.clear(); await dispatchersPromise.then((value) => value.close?.()); await deliveryPromise.then((value) => value.close()); await legacyPromise.then((value) => value.close()); await storePromise.then((value) => value.close()); await closeAsyncStorage(storage); } };
+  let closing: Promise<void> | undefined;
+  return { storage, store: storePromise, legacy: legacyPromise, fetch, recoverQueuedWork, shutdown: () => closing ??= (async () => {
+    stopped = true;
+    for (const controller of verificationJobs.values()) controller.abort();
+    verificationJobs.clear();
+    await Promise.allSettled([recovery]);
+    await unsubscribeRegistry.then((unsubscribe) => unsubscribe());
+    registryWaiters.clear();
+    await Promise.all([dispatchersPromise.then((value) => value.close?.()), kernelPromise.then((value) => value.close())]);
+    await Promise.allSettled(activeDispatches.values());
+    await deliveryPromise.then((value) => value.close());
+    await storePromise.then((value) => value.close());
+    await closeAsyncStorage(storage);
+  })() };
 }
 
 /** Starts the Promise-only control plane without constructing the sync server. */
 export async function startAsyncServer(options: AsyncBusinessAppOptions & { port?: number; hostname?: string } = {}): Promise<AsyncServer> {
   const app = createAsyncApp(options);
-  await app.store;
-  await app.legacy;
+  await Promise.all([app.store, app.legacy]);
+  await app.recoverQueuedWork();
   const server = Bun.serve({
     port: options.port ?? Number(process.env.PORT ?? 8787),
     hostname: options.hostname ?? process.env.HOST ?? "127.0.0.1",
     fetch: app.fetch,
   });
-  return { app, server, shutdown: async () => { server.stop(); await app.shutdown(); } };
+  const polling = setInterval(() => {
+    void app.recoverQueuedWork().catch((error) => {
+      console.error("Async work recovery failed", redactError(error instanceof Error ? error.message : String(error)));
+    });
+  }, 5_000);
+  return { app, server, shutdown: async () => { clearInterval(polling); server.stop(); await app.shutdown(); } };
 }

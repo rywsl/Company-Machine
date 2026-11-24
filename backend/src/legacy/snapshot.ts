@@ -74,14 +74,15 @@ export class Snapshot {
   }
 }
 
-interface RegistryTree {
+export interface RegistryTree {
   root: string;
   epoch: string;
   digest: string;
+  entries: Record<string, string>;
   sources: Record<string, string>;
 }
 
-async function readRegistryTree(root: string): Promise<RegistryTree> {
+export async function readRegistryTree(root: string): Promise<RegistryTree> {
   const absolute = resolve(root);
   if (!existsSync(absolute)) throw new Error(`Registry root does not exist: ${root}`);
   const entries: Record<string, string> = Object.create(null);
@@ -97,12 +98,12 @@ async function readRegistryTree(root: string): Promise<RegistryTree> {
     }
   }
   const digest = digestBytes(canonicalBytes(entries));
-  return { root: absolute, epoch: epochOf(digest), digest, sources };
+  return { root: absolute, epoch: epochOf(digest), digest, entries, sources };
 }
 
 const epochOf = (digest: string) => `e-${digest.slice(7, 23)}`;
 
-function loadRegistryTree(tree: RegistryTree): Snapshot {
+export function loadRegistryTree(tree: RegistryTree): Snapshot {
   const result = checkRegistry(registryFromTexts(tree.root, tree.sources));
   const errors = result.diagnostics.filter((diagnostic) => diagnostic.severity === "error");
   if (errors.length) throw new FactoryError("REGISTRY_INVALID", `Registry 有 ${errors.length} 个错误，不能作为运行快照`, { diags: errors });
@@ -124,8 +125,15 @@ type FrozenResult = Omit<RegistryCheckResult, "root" | "registry" | "typeRelatio
   typeRelations?: RegistryCheckResult["typeRelations"];
   expressionSites?: RegistryCheckResult["expressionSites"];
 };
-type FrozenRow = { tree_digest: string; payload: string; payload_digest: string };
+export type FrozenRegistryRow = { tree_digest: string; payload: string; payload_digest: string };
 const frozenDigest = (treeDigest: string, payload: string) => digestBytes(new TextEncoder().encode(`${treeDigest}\n${payload}`));
+
+export function freezeRegistrySnapshot(snapshot: Snapshot, treeDigest: string): FrozenRegistryRow {
+  const { root: _resultRoot, registry, compiledSites: _compiledSites, ...result } = snapshot.result;
+  const { root: _registryRoot, ...parsedRegistry } = registry;
+  const payload = canonicalJson(clone({ version: 1, result: { ...result, registry: parsedRegistry } }));
+  return { tree_digest: treeDigest, payload, payload_digest: frozenDigest(treeDigest, payload) };
+}
 
 /** Persists the validated execution inputs that a Run or Job binds by epoch. */
 export class RegistrySnapshotStore {
@@ -145,7 +153,7 @@ export class RegistrySnapshotStore {
 
   async materialize(epoch: string, fallbackRegistry?: string): Promise<Snapshot> {
     const stored = this.find(epoch);
-    if (stored) return this.restore(epoch, stored);
+    if (stored) return restoreRegistrySnapshot(epoch, stored);
     if (!fallbackRegistry || !existsSync(resolve(fallbackRegistry))) {
       throw new FactoryError("EPOCH_NOT_FOUND", "找不到运行记录绑定的 Registry 快照", { epoch });
     }
@@ -156,39 +164,38 @@ export class RegistrySnapshotStore {
     return this.freeze(fallback);
   }
 
-  private find(epoch: string): FrozenRow | null {
-    return this.db.query<FrozenRow>("SELECT tree_digest, payload, payload_digest FROM registry_snapshots WHERE epoch = ?").get(epoch);
+  private find(epoch: string): FrozenRegistryRow | null {
+    return this.db.query<FrozenRegistryRow>("SELECT tree_digest, payload, payload_digest FROM registry_snapshots WHERE epoch = ?").get(epoch);
   }
 
   private freeze(tree: RegistryTree, root?: string): Snapshot {
     const existing = this.find(tree.epoch);
-    if (existing) return this.restore(tree.epoch, existing, tree.digest, root);
+    if (existing) return restoreRegistrySnapshot(tree.epoch, existing, tree.digest, root);
 
     const snapshot = loadRegistryTree(tree);
-    const { root: _resultRoot, registry, compiledSites: _compiledSites, ...result } = snapshot.result;
-    const { root: _registryRoot, ...parsedRegistry } = registry;
-    const payload = canonicalJson(clone({ version: 1, result: { ...result, registry: parsedRegistry } }));
+    const frozen = freezeRegistrySnapshot(snapshot, tree.digest);
     let inserted = false;
     this.db.transaction(() => {
       if (!this.find(tree.epoch)) {
         this.db.query("INSERT INTO registry_snapshots (epoch, tree_digest, payload, payload_digest) VALUES (?, ?, ?, ?)")
-          .run(tree.epoch, tree.digest, payload, frozenDigest(tree.digest, payload));
+          .run(tree.epoch, tree.digest, frozen.payload, frozen.payload_digest);
         inserted = true;
       }
     }).immediate();
     if (inserted && root !== undefined) return snapshot;
     if (inserted) {
       const frozenRoot = `registry:${tree.epoch}`;
-      return snapshotFromResult(tree.epoch, { ...snapshot.result, root: frozenRoot, registry: { ...registry, root: frozenRoot } });
+      return snapshotFromResult(tree.epoch, { ...snapshot.result, root: frozenRoot, registry: { ...snapshot.result.registry, root: frozenRoot } });
     }
-    return this.restore(tree.epoch, this.find(tree.epoch)!, tree.digest, root);
+    return restoreRegistrySnapshot(tree.epoch, this.find(tree.epoch)!, tree.digest, root);
   }
+}
 
-  private restore(epoch: string, row: FrozenRow, expectedDigest?: string, root = `registry:${epoch}`): Snapshot {
+export function restoreRegistrySnapshot(epoch: string, row: FrozenRegistryRow, expectedDigest?: string, root = `registry:${epoch}`): Snapshot {
     if (expectedDigest !== undefined && row.tree_digest !== expectedDigest) {
       throw new FactoryError("EPOCH_MISMATCH", "Registry 快照摘要冲突", { epoch });
     }
-    if (!/^sha256:[0-9a-f]{64}$/.test(row.tree_digest) || epochOf(row.tree_digest) !== epoch ||
+    if (!/^sha256:[0-9a-f]{64}$/.test(row.tree_digest) || (epochOf(row.tree_digest) !== epoch && !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(epoch)) ||
         frozenDigest(row.tree_digest, row.payload) !== row.payload_digest) {
       throw new FactoryError("EPOCH_CORRUPT", "Registry 快照的摘要不匹配", { epoch });
     }
@@ -204,5 +211,4 @@ export class RegistrySnapshotStore {
     } catch {
       throw new FactoryError("EPOCH_CORRUPT", "Registry 快照的格式无法读取", { epoch });
     }
-  }
 }
