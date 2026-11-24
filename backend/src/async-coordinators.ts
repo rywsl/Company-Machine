@@ -9,6 +9,7 @@ import { operatorHarnessMismatch } from "./operator-binding";
 import { projectSourceFacts } from "./project-sources";
 import { materialOutputRoot, type createMaterialFileStage, type StagedMaterialFile } from "./material-files";
 import { openForemanMailbox, foremanMailboxContract, type ForemanMailboxMutation } from "./foreman-mailbox";
+import { isOfflineObjectiveProfile } from "./objective-discovery";
 import type { RegisterRepositoryAsync } from "./project-registration";
 import type { PrepareProjectSources, PreparedProjectSources } from "./project-source-mounts";
 import { foremanCredentialAsync, ForemanReplyRedactor, redactForemanText } from "./foreman-credentials";
@@ -41,6 +42,8 @@ export interface AsyncCoordinatorOptions {
   materialStage?: () => ReturnType<typeof createMaterialFileStage>;
   foremanFetch?: (request: Request) => Promise<Response>;
   foremanMutation?: (inboxId: string, claimToken: string, ...args: Parameters<ForemanMailboxMutation>) => ReturnType<ForemanMailboxMutation>;
+  objectivePlanningEnabled?: () => Promise<boolean>;
+  commitObjectivePlan?: (claim: { inboxId: string; cycleId: string; claimToken: string }, input: unknown) => Promise<{ state: string; plan_asset: string | null }>;
   registerRepository?: RegisterRepositoryAsync;
   prepareSources?: PrepareProjectSources;
 }
@@ -253,6 +256,10 @@ export class AsyncForemanCoordinator {
     if (!envelope || envelope.status !== "queued") return;
     const pinned = await store.getForemanExecution(id);
     const profile = pinned?.profile ?? (await store.listHarnessProfiles()).find((item) => item.role === "foreman");
+    if (this.options.commitObjectivePlan) {
+      const objective = await store.getObjectiveCycleInbox(id);
+      if (objective) return this.runObjectivePlan(id, objective, profile);
+    }
     if (!profile) {
       // Keep the durable inbox queued so a later profile configuration can
       // wake and resume the exact same user turn.
@@ -389,6 +396,54 @@ export class AsyncForemanCoordinator {
       this.turns.delete(id);
       await Promise.allSettled([turn.close(), mailbox?.stop()]);
       mailbox?.remove();
+    }
+  }
+
+  private async runObjectivePlan(id: string, objective: NonNullable<Awaited<ReturnType<AsyncBusinessStore["getObjectiveCycleInbox"]>>>, profile?: AsyncHarnessProfile) {
+    const { store, commitObjectivePlan } = this.options;
+    const claimToken = randomUuid();
+    if (!objective.active) {
+      if (objective.committedPlan) {
+        if (await store.claimForemanMessage(id, claimToken)) {
+          await store.replyForemanMessage(id, `目标计划已保存，周期状态为 ${objective.state}。`, { plan_asset: objective.committedPlan }, claimToken, "applied");
+        }
+      } else await store.cancelForemanMessage(id);
+      return;
+    }
+    if (!commitObjectivePlan || !profile || !isOfflineObjectiveProfile(profile) || !await this.options.objectivePlanningEnabled?.()) return;
+    if (!await store.claimForemanMessage(id, claimToken)) return;
+    const turn = turnFor(profile);
+    this.turns.set(id, turn);
+    const lease = setInterval(() => {
+      void store.touchForemanClaim(id, claimToken).then((owned) => { if (!owned) return turn.close(); }).catch(() => turn.close());
+    }, 30_000);
+    try {
+      await this.options.ensureRuntime?.();
+      const { transport } = transportFor(profile, this.options.spawn, this.options.acpSpawn, turn);
+      if (!await store.ownsForemanClaim(id, claimToken) || !(await store.getObjectiveCycleInbox(id))?.active) return;
+      const session = await turn.start(transport, {
+        task: objective.context,
+        contract: `你在离线环境下为目标 ${objective.objectiveId} 审阅冻结的运行记录，周期为 ${objective.cycleId}。只输出一个 JSON 对象，顶层字段为 key、kind（objective_plan）、summary、scope（subject 为 factory）、requires（目标资产和观察资产）。data 内包含 cycle_id、observations（asset_id 和 note）、candidates、selected、tasks、disposition、review_after_s 和 reason。disposition 使用 idle 或 blocked，candidates、selected 和 tasks 均为空数组。review_after_s 须在任务给出的 review_every_s 和 86400 之间。`,
+        model: profileText(profile, "model", ""), containerImage: profile.image, cwd: this.options.cwd ?? harnessControlPlaneRoot, network: "none", pullPolicy: "never", env: {},
+      });
+      let plan = "";
+      let complete = false;
+      for await (const event of turn.events(session)) {
+        if (event.type === "session.failed") throw new Error("objective-planner-session-failed");
+        if (event.type === "session.finished") complete = true;
+        if (event.type !== "text.delta" || !event.text) continue;
+        plan += event.text;
+        if (Buffer.byteLength(plan) > 64 * 1024) throw new Error("objective-plan-too-large");
+      }
+      if (!complete) throw new Error("objective-planner-did-not-finish");
+      const result = await commitObjectivePlan({ inboxId: id, cycleId: objective.cycleId, claimToken }, JSON.parse(plan));
+      await store.replyForemanMessage(id, `目标计划已保存，周期状态为 ${result.state}。`, { plan_asset: result.plan_asset }, claimToken, "applied");
+    } catch {
+      await store.failForemanMessage(id, "objective-planner-failed", claimToken);
+    } finally {
+      clearInterval(lease);
+      this.turns.delete(id);
+      await turn.close();
     }
   }
 }

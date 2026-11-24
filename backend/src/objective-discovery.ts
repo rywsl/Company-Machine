@@ -27,6 +27,10 @@ export class ObjectiveDiscovery {
       watermark BIGINT NOT NULL, context TEXT NOT NULL, created_at VARCHAR(64) NOT NULL, finished_at VARCHAR(64),
       UNIQUE(objective_id,number)
     )`);
+    await db.exec(`CREATE TABLE IF NOT EXISTS objective_cycle_inboxes (
+      cycle_id VARCHAR(128) PRIMARY KEY, inbox_id VARCHAR(128) NOT NULL UNIQUE,
+      objective_id VARCHAR(128) NOT NULL, prepared_at VARCHAR(64) NOT NULL
+    )`);
     return new ObjectiveDiscovery(root, db, blob, clock, await ObjectiveContractAuthority.open(db, clock));
   }
 
@@ -107,7 +111,8 @@ export class ObjectiveDiscovery {
         await db.query("INSERT INTO asset_edges (asset_id,kind,ref_id) VALUES (?,?,?)").run(observationId, "run", runId);
       }
       const context = { epoch: snapshot.epoch, standards: JSON.parse(standards), observation_scope: document.data.observation_scope,
-        intent: document.data.intent, lines: grant.lines, recent_runs: recent, observation_asset: observationId };
+        intent: document.data.intent, objective_asset_id: live.asset_id, review_every_s: grant.every_s,
+        lines: grant.lines, recent_runs: recent, observation_asset: observationId };
       await db.query("INSERT INTO objective_cycles (id,objective_id,number,state,checks,evidence,watermark,context,created_at) VALUES (?,?,?,?,?,?,?,?,?)")
         .run(id, live.id, Number(prior) + 1, "discovering", "[]", "{}", watermark, canonicalJson(context), at);
       await db.query("UPDATE objectives SET active_cycle=?,updated_at=? WHERE id=?").run(id, at, live.id);
@@ -136,4 +141,8 @@ export class ObjectiveDiscovery {
         .run(expired && current.state !== "revoked" ? "expired" : current.state, reason, utcIso(new Date(Date.parse(at) + grant.every_s * 1_000)), at, id);
     });
   }
+}
+
+export function isOfflineObjectiveProfile(profile: { image?: unknown; network?: unknown } | undefined): boolean {
+  return profile?.network === "none" && typeof profile.image === "string" && /^[^\s@]+@sha256:[0-9a-f]{64}$/.test(profile.image);
 }

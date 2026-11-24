@@ -18,8 +18,9 @@ import { createPlatformBackup, restorePlatformBackup, verifyPlatformBackup } fro
 import { acceptBusinessPackageRequest, exportBusinessPackageResponse, importBusinessPackageRequest } from "./business-package-http";
 import { createAsyncDispatchers, executeAsyncMachine, type AsyncCoordinatorOptions, type AsyncLegacyRuntime } from "./async-coordinators";
 import { AsyncBusinessKernel } from "./async-kernel";
-import { readAssetFactoryConfig } from "./asset-cli";
-import { ObjectiveDiscovery } from "./objective-discovery";
+import { readAssetFactoryConfig, rejectKnownAssetSecrets, withActiveAssetSnapshot } from "./asset-cli";
+import { ObjectiveDiscovery, isOfflineObjectiveProfile } from "./objective-discovery";
+import { commitObjectivePlan } from "./objective-plan-store";
 import { asyncTableColumns } from "./state-database";
 import { readBusinessRunEvidence } from "./run-evidence";
 import { createMaterialFileStage } from "./material-files";
@@ -307,6 +308,12 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       if (reply.ok) await Promise.allSettled(afterCommit.map(async (effect) => effect()));
       return reply;
     },
+    objectivePlanningEnabled: async () => (await readAssetFactoryConfig(asyncRoot))?.continuity?.enabled === true,
+    commitObjectivePlan: async (claim, input) => {
+      if ((await readAssetFactoryConfig(asyncRoot))?.continuity?.enabled !== true) throw new FactoryError("CONTINUITY_CONFIG_INVALID", "目标规划未启用");
+      await rejectKnownAssetSecrets(store.db, storage.secret, JSON.stringify(input));
+      return withActiveAssetSnapshot(store.db, storage.blob, asyncRoot, (snapshot) => commitObjectivePlan(store, snapshot, claim, input, null));
+    },
     materialStage: () => createMaterialFileStage(storage.blob),
     machine: async (runId, unitRunId, workerStore, claimId, signal) => {
       const run = await workerStore.getBusinessRun(runId);
@@ -375,10 +382,12 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     }
     await business.deliverForemanRunResults();
     try {
-      const enabled = objectiveDiscovery || (await readAssetFactoryConfig(asyncRoot).catch(() => undefined))?.continuity?.enabled === true;
+      const enabled = (await readAssetFactoryConfig(asyncRoot).catch(() => undefined))?.continuity?.enabled === true;
       if (enabled && (objectiveDiscovery || (await asyncTableColumns(business.db, "objectives")).size)) {
         objectiveDiscovery ??= await ObjectiveDiscovery.open(asyncRoot, business.db, storage.blob, business.clock);
         await objectiveDiscovery.collect();
+        const profile = (await business.listHarnessProfiles()).find((item) => item.role === "foreman");
+        if (isOfflineObjectiveProfile(profile)) await business.deliverObjectiveCycleInboxes();
       }
     } catch (error) {
       await business.appendEvent("objective.discovery.failed", { code: error instanceof FactoryError ? error.code : "OBJECTIVE_DISCOVERY_FAILED" });
