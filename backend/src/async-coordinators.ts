@@ -340,7 +340,7 @@ export class AsyncForemanCoordinator {
       const runId = message?.metadata.run_id;
       const unitRunId = message?.metadata.unit_run_id;
       if (reply && applied && message?.metadata.signal_id && typeof runId === "string" && typeof unitRunId === "string") {
-        const resumed = await this.options.store.resumeForemanAction(runId, unitRunId);
+        const resumed = await this.options.store.resumeForemanAction(runId, unitRunId, id);
         if (resumed) void this.onProgress?.(runId).catch(() => undefined);
       }
     } catch (error) {

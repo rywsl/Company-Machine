@@ -5,7 +5,19 @@ import type { Graph, GraphNode } from "./types";
 type DraftNode = { id: string; type: "operator" | "machine"; label?: string; position?: { x: number; y: number }; [key: string]: unknown };
 type DraftEdge = { id?: string; source: string; target: string; kind?: string; condition?: string | null; [key: string]: unknown };
 type DraftGraph = { nodes: DraftNode[]; edges: DraftEdge[]; [key: string]: unknown };
-type Release = { id: string; status: string; baseReleaseId?: string; graph: DraftGraph; createdAt?: string; publishedAt?: string };
+type InputChange = { runId: string; unitId: string; inputDigests: string[] };
+type ShadowReport = {
+  state: "passed" | "failed" | "not_performed";
+  mode: "material_replay";
+  sampleRunIds: string[];
+  replayedUnits: number;
+  uncoveredUnitIds: string[];
+  omittedSampleUnitIds?: string[];
+  issues: (InputChange & { reason: string })[];
+  acceptedInputChanges?: InputChange[];
+  reason?: string;
+};
+type Release = { id: string; status: string; baseReleaseId?: string; graph: DraftGraph; createdAt?: string; publishedAt?: string; shadow?: ShadowReport };
 type ReleaseList = { activeReleaseId?: string | null; items: Release[] };
 type BusinessUnit = { id: string; kind: "operator" | "machine"; name: string };
 
@@ -78,6 +90,7 @@ export function WorkareaGraphReleases({ graph, positions, onPublished }: {
   const [rollback, setRollback] = useState<Release>();
   const activeGraph = releases?.items.find(({ id }) => id === releases.activeReleaseId)?.graph ?? fromProjection(graph);
   const selectedRelease = releases?.items.find(({ id }) => id === selected);
+  const shadow = changed ? undefined : (selectedRelease ?? releases?.items.find(({ id }) => id === releases.activeReleaseId))?.shadow;
   const unusedUnits = units.filter((unit) => !working.nodes.some(({ id }) => id === unit.id));
   const difference = edgeDifference(activeGraph, working);
   const defect = validate(working);
@@ -119,7 +132,7 @@ export function WorkareaGraphReleases({ graph, positions, onPublished }: {
     setRollback(undefined);
   };
 
-  async function act(action: "save" | "publish" | "rollback", target?: Release) {
+  async function act(action: "save" | "publish" | "rollback", target?: Release, expectedInputChanges?: InputChange[]) {
     if (busy || (action === "save" && defect) || (action !== "save" && !target)) return;
     setBusy(true);
     setError("");
@@ -128,7 +141,7 @@ export function WorkareaGraphReleases({ graph, positions, onPublished }: {
       const path = action === "save" ? route : `${route}/${encodeURIComponent(target!.id)}/${action}`;
       const response = await api<Release | { release: Release }>(path, {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(action === "save" ? { graph: working } : {}),
+        body: JSON.stringify(action === "save" ? { graph: working } : expectedInputChanges ? { expectedInputChanges } : {}),
       });
       const release = "release" in response ? response.release : response;
       setSelected(release.id);
@@ -140,6 +153,10 @@ export function WorkareaGraphReleases({ graph, positions, onPublished }: {
       if (action !== "save") onPublished();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "编排版本操作失败。");
+      if (cause instanceof ApiError && action === "publish" && target && cause.payload && typeof cause.payload === "object" && "shadow" in cause.payload) {
+        const report = cause.payload.shadow as ShadowReport;
+        setReleases((current) => current && { ...current, items: current.items.map((item) => item.id === target.id ? { ...item, shadow: report } : item) });
+      }
     } finally { setBusy(false); }
   }
 
@@ -219,10 +236,24 @@ export function WorkareaGraphReleases({ graph, positions, onPublished }: {
             {difference.removed.map((edge) => <li key={`remove-${edgeSignature(edge)}`}>移除 {describeEdge(edge)}</li>)}
           </ul>}
         </details>
+        {shadow && <details className="detail-collapse" open><summary>物料回放 · {shadow.state === "passed" ? "通过" : shadow.state === "failed" ? "失败" : "未完成验证"}</summary>
+          <p>{shadow.reason === "no_completed_runs" ? "暂无已完成运行可作样本。" :
+            shadow.reason === "no_material_samples" ? "已完成运行缺少可回放的封存物料。" :
+              `已回放 ${shadow.sampleRunIds.length} 个运行样本、${shadow.replayedUnits} 次工位执行记录。`}</p>
+          {shadow.uncoveredUnitIds.length > 0 && <p>未覆盖工位 {shadow.uncoveredUnitIds.map((id) => working.nodes.find((node) => node.id === id)?.label ?? id).join("、")}</p>}
+          {shadow.omittedSampleUnitIds && <p>样本中有产出的移除工位 {shadow.omittedSampleUnitIds.map((id) => activeGraph.nodes.find((node) => node.id === id)?.label ?? id).join("、")}</p>}
+          {shadow.issues.length > 0 && <ul className="check-list">
+            {shadow.issues.map(({ runId, unitId, reason }) => <li key={`${runId}:${unitId}:${reason}`}>{working.nodes.find(({ id }) => id === unitId)?.label ?? unitId} {reason === "material_inputs_changed" ? "的物料输入发生变化" : "的预期物料变化未匹配"} · 样本 {runId}</li>)}
+          </ul>}
+          {shadow.acceptedInputChanges && <p>已记录 {shadow.acceptedInputChanges.length} 项预期物料变化。相应工位输出仍待验证。</p>}
+        </details>}
         {defect && <div className="context-note">{defect}</div>}
         <div className="config-actions">
           <button type="button" className="secondary-button" disabled={busy || Boolean(defect) || (!changed && Boolean(selectedRelease))} onClick={() => void act("save")}>保存新草案</button>
-          {selectedRelease?.status === "draft" && <button type="button" className="primary-button" disabled={busy || changed || Boolean(defect)} onClick={() => void act("publish", selectedRelease)}>发布所选草案</button>}
+          {selectedRelease?.status === "draft" && <button type="button" className="primary-button" disabled={busy || changed || Boolean(defect)} onClick={() => {
+            const changes = shadow?.issues.filter(({ reason }) => reason === "material_inputs_changed").map(({ runId, unitId, inputDigests }) => ({ runId, unitId, inputDigests }));
+            void act("publish", selectedRelease, changes?.length ? changes : undefined);
+          }}>{shadow?.issues.some(({ reason }) => reason === "material_inputs_changed") ? "发布并采用所列物料变化" : "发布所选草案"}</button>}
           {selectedRelease && selectedRelease.status !== "draft" && selectedRelease.id !== releases.activeReleaseId && <button type="button" className="secondary-button" disabled={busy || changed} onClick={() => setRollback(selectedRelease)}>选择回滚</button>}
         </div>
         {rollback && <div className="context-note">将历史版本 {rollback.id} 发布为新的生效版本。

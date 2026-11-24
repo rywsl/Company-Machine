@@ -19,6 +19,7 @@
 | 容器 Foreman 邮箱 | 通过 | Kiri Linux socket 启动固定摘要的离线 Harness 夹具，真实挂载的邮箱完成工位读取、绑定与仓库登记，结果持久化且轮次为 `done/applied`。越权请求被拒绝，响应目录只读。 |
 | 运行配置、控制和恢复 | 回归通过 | Run 保存工位、Harness profile、凭据引用和当前修订，过期领取用官方会话 ID 和固定模型继续。无有效恢复游标时保留可诊断失败。两个状态库连接实测撤销旧领取并阻止旧结果写入。补丁与重启仅重派目标工位，反馈决策并发重复仅创建一单。 [执行回归](../backend/tests/async-coordinators.test.ts) · [控制回归](../backend/tests/async-foreman-control.test.ts) |
 | 双副本恢复 | 实测、回归通过 | 同机两个隔离容器通过 PostgreSQL 共享运行状态。强制停止 worker A，注入过期时间后，B 读取原 ACP 夹具检查点，执行 `session/load` 并保存唯一一项产物。双控制面回归还覆盖在 B 提交 Foreman 答复后，A 挂起的 Registry 工位自动恢复并封存。证据 `operator-replica-recovery/replica-recovery-result.json`。 |
+| 普通业务图物料回放 | 回归通过 | 同步和异步发布基于最近成功 Run 的已封存物料，按候选拓扑核对输入依赖和物料身份。草稿随版本保留各工位结果，未覆盖的工位标记 `not_performed`，未声明的物料变化在发布时拒绝。 [发布回归](../backend/tests/business-graph-shadow.test.ts) |
 | 业务包和平台迁移 | 回归通过 | 真实 CLI 往返保留缺省 DAG、业务 CAS 和精确 Registry；买方通过本地资源重绑定和 Registry Gate 后准入。恢复入站及交付配置时保持禁用，买方验收完成后启用。失败恢复保留其他状态库已经采用的共享 CAS 对象。 [业务包回归](../backend/tests/business-package.test.ts) · [备份回归](../backend/tests/platform-backup.test.ts) |
 | 文件来源与普通 Operator Gate | 回归通过 | Machine 校验本地来源，Operator 启动边界取得来源的只读挂载及物料授权。声明输出 Gate 的工位执行记录类型、记录引用和实际暂存文件校验。来源测试通过注入 launcher 读取已校验的目录。 [协调器回归](../backend/tests/async-coordinators.test.ts) |
 | 其他官方 Harness | 有限实测 | 官方 Kimi 0.28.1、Qwen 0.28.4 与本地模型夹具完成协议和进程复验。DeepSeek Desktop 原生 ACP、headless 与发布版适配器均已复验。供应商账号、角色及部署环境的完整覆盖见下文。 |
@@ -120,7 +121,7 @@
 - **生产故障与业务时长。** 已实测生产 Registry 组合与真实 DeepSeek Operator 的各自终点。长任务、主机或容器故障下的供应商会话续接、跨主机共享状态、恢复时的容量及 SLO 仍待测。 [部署说明](../deploy/README.md) · [容器验收契约](../spec/system/testing.md)
 - **Windows MySQL 独立启动。** Windows Bun 1.3.14 通过 Podman 回环端口转发直启，40 秒超时。MySQL 已执行首条 `CREATE TABLE IF NOT EXISTS beans` 并创建表，Bun 查询未返回。相同 MySQL 服务与等价 TLS 配置下，Linux Bun 通过容器网络命名空间成功启动。测试同时改变了 Bun 平台和端口路径。Bun MySQL 明确拒绝 `prepare:false`。证据 `execution/mysql-governed-diagnostic.json`、`execution/mysql-platform-comparison.json`。 [仓库初始化](../backend/src/legacy/async-warehouse.ts) · [兼容性入口](../tools/sql-compatibility-harness.ts)
 - **供应商与角色覆盖。** DeepSeek 官方服务通过 Foreman 和 Operator 两条实测。Kimi、Qwen 和 Pi 的真实二进制使用本地供应商夹具。Pi 自定义 Base URL 目前限原生 CLI，容器模式在启动前明确拒绝该组合。ZCode 缺可核验官方可执行文件。机器环境中曾映射的另一枚 DeepSeek AK 已实测获得上游 401。 [Harness 声明](../backend/src/harness.ts) · [凭据解析](../backend/src/foreman-credentials.ts)
-- **治理范围。** 业务图草稿经 DAG 和工位一致性校验后可发布、追溯和回滚。Registry ChangeSet 继续负责 Registry 文件的 GoldenSet、影子执行和签核。普通业务 DAG 缺少可执行的业务样本映射和影子运行结果。 [Registry ChangeSet 回归](../backend/tests/changesets.test.ts)
+- **治理范围。** 普通业务图发布已具备生产样本的物料路由回放。改线后需要执行新 Harness 才能验证新产物，当前报告把无法复用旧产物的工位记为 `not_performed`。Registry ChangeSet 负责 Registry 文件的 GoldenSet、影子执行和签核。 [普通图发布回归](../backend/tests/business-graph-shadow.test.ts) · [Registry ChangeSet 回归](../backend/tests/changesets.test.ts)
 - **验收覆盖。** 标准命令覆盖活动验收、策略、MRL、类型与 Web 构建。真实数据库、Chromium 和上游模型使用独立见证，历史 M17 真实产品见证仍待重放。 [验收入口](../tools/harness.ts) · [历史见证](journal/2026-11-24-m17-replay.md) · [既有登记](known-issues-2026-11-24.md)
 
 ## 原始证据索引

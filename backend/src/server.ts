@@ -3,6 +3,7 @@ import { EventBus } from "./event-bus";
 import { BUSINESS_RECORD_SCHEMA, SqliteStore, type AssetCursor } from "./db";
 import { UnavailableVaultStore, VaultStore, type VaultAccess } from "./vault";
 import { exportBusinessSystem, exportBusinessSystemAsync, importBusinessSystem } from "./business-portability";
+import { readBusinessGraphInputChanges } from "./business-graph-shadow";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { RandomIds, canonicalBytes, digestBytes, type Clock } from "./legacy/foundation";
@@ -1052,8 +1053,13 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (principal?.scoped && !canMutate(principal)) return response({ code: "FORBIDDEN_ROLE", message: "当前凭据不能管理图版本" }, 403);
       let result: ReturnType<SqliteStore["changeGraphRelease"]>;
       if (releaseId) {
-        const kind = graphReleaseMatch[3] === "publish" ? "publish" : "rollback";
-        result = store.changeGraphRelease(systemId, { kind, id: releaseId });
+        if (graphReleaseMatch[3] === "publish") {
+          const expectedInputChanges = readBusinessGraphInputChanges((await readJson(request)).expectedInputChanges);
+          if (!expectedInputChanges) return response({ code: "GRAPH_SHADOW_EXPECTATION_INVALID", message: "预期物料变化格式无效" }, 400);
+          result = store.changeGraphRelease(systemId, { kind: "publish", id: releaseId, expectedInputChanges });
+        } else {
+          result = store.changeGraphRelease(systemId, { kind: "rollback", id: releaseId });
+        }
       } else {
         const body = await readJson(request);
         const graphError = validateBusinessGraph(store, systemId, body.graph);
@@ -1065,6 +1071,10 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         return response(portableValue(result.release), releaseId ? 200 : 201);
       }
       if (result.error === "stale") return response({ code: "GRAPH_RELEASE_STALE", message: "当前生效图已经变化，请根据最新版本重新保存草稿" }, 409);
+      if (result.error === "shadow") {
+        events.notifyCommitted(result.event);
+        return response({ code: "GRAPH_SHADOW_FAILED", message: "样本回放发现物料输入变化", shadow: result.shadow }, 409);
+      }
       if (result.error === "units") return response({ code: "GRAPH_RELEASE_UNITS_INVALID", message: "图中的工位必须属于当前业务系统且类型匹配" }, 400);
       return response({ error: "business system or graph release was not found" }, 404);
     }
@@ -1083,6 +1093,10 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const graphError = validateBusinessGraph(store, graphMatch[1], body.graph);
       if (graphError) return response({ error: graphError }, 400);
       const result = store.changeGraphRelease(graphMatch[1], { kind: "apply", graph: body.graph, updatedBy: body.by ?? "foreman", publicGraph: portableValue(body.graph) });
+      if (result.error === "shadow") {
+        events.notifyCommitted(result.event);
+        return response({ code: "GRAPH_SHADOW_FAILED", message: "样本回放发现物料输入变化", shadow: result.shadow }, 409);
+      }
       if (!result.system) return response({ error: "business system was not found" }, 404);
       if (result.event) events.notifyCommitted(result.event);
       return response(publicBusinessSystem(result.system), 200);

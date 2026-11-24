@@ -7,6 +7,7 @@ import type { AsyncStateDatabase } from "./state-database";
 import { buildInClause, insertIgnore, upsert } from "./sql";
 import type { OperatorHarnessMismatch } from "./operator-binding";
 import type { ImprovementRequest, RuntimeControlRequest, RuntimeRevision } from "./runtime-revisions";
+import { businessGraphMaterialIdentity, businessGraphSampleLimit, businessGraphSampleRefs, businessGraphSampleRows, mergeBusinessGraphInputs, runBusinessGraphShadow, type BusinessGraphInputChange, type BusinessGraphShadowReport } from "./business-graph-shadow";
 
 export const operatorHarnessWaitReasons: readonly string[] = ["operator-harness-not-configured", "operator-harness-mismatch"];
 const operatorHarnessWaitClause = buildInClause(operatorHarnessWaitReasons);
@@ -36,10 +37,11 @@ const runtimeField = (input: Record<string, unknown>, camel: string, snake: stri
   const value = input[camel] ?? input[snake];
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
 };
-type GraphReleaseRow = { id: string; graph: string; base_graph: string; base_release_id: string | null; created_at: string; published_at: string | null };
+type GraphReleaseRow = { id: string; graph: string; base_graph: string; base_release_id: string | null; created_at: string; published_at: string | null; shadow_report?: string | null };
 const graphRelease = (row: GraphReleaseRow) => ({
   id: row.id, graph: parseJson(row.graph), baseReleaseId: row.base_release_id,
   status: row.published_at ? "published" as const : "draft" as const, createdAt: row.created_at, publishedAt: row.published_at,
+  ...(row.shadow_report ? { shadow: JSON.parse(row.shadow_report) as BusinessGraphShadowReport } : {}),
 });
 export type AsyncHarnessProfile = Record<string, unknown> & { id: string; runtime: string; role: string; model?: string; base_url?: string; image?: string; network?: string };
 type UnitExecution = {
@@ -348,6 +350,8 @@ export class AsyncBusinessStore {
     }
     const legacyColumnType = this.dbDialect === "mysql" ? "VARCHAR(128)" : "TEXT";
     for (const statement of [
+      "ALTER TABLE business_graph_releases ADD COLUMN shadow_report TEXT",
+      `ALTER TABLE unit_runs ADD COLUMN waiting_foreman_id ${legacyColumnType}`,
       `ALTER TABLE business_runs ADD COLUMN external_id ${legacyColumnType}`,
       `ALTER TABLE business_runs ADD COLUMN idempotency_key ${legacyColumnType}`,
       `ALTER TABLE operator_foreman_signals ADD COLUMN dedupe_key ${legacyColumnType}`,
@@ -489,7 +493,7 @@ export class AsyncBusinessStore {
 
   async changeGraphRelease(
     systemId: string,
-    action: { kind: "draft" | "apply"; graph: Record<string, unknown> } | { kind: "publish" | "rollback"; id: string },
+    action: { kind: "draft" | "apply"; graph: Record<string, unknown> } | { kind: "publish"; id: string; expectedInputChanges?: BusinessGraphInputChange[] } | { kind: "rollback"; id: string },
   ) {
     return this.atomic(async (db) => {
       await db.query("UPDATE business_systems SET updated_at=updated_at WHERE id=?").run(systemId);
@@ -516,22 +520,33 @@ export class AsyncBusinessStore {
         return { error: "units" as const };
       }
       const now = this.timestamp();
+      const shadow = action.kind === "rollback" ? graphRelease(prior!).shadow
+        : await this.shadowBusinessGraph(db, systemId, graph, action.kind === "publish" ? action.expectedInputChanges : undefined);
+      const shadowReport = shadow ? json(shadow) : null;
+      if (shadow?.state === "failed" && (action.kind === "apply" || action.kind === "publish")) {
+        const releaseId = prior?.id ?? this.uuid();
+        if (prior) await db.query("UPDATE business_graph_releases SET shadow_report=? WHERE id=?").run(shadowReport, releaseId);
+        else await db.query("INSERT INTO business_graph_releases(id,business_system_id,graph,base_graph,base_release_id,created_at,published_at,shadow_report) VALUES (?,?,?,?,?,?,?,?)")
+          .run(releaseId, systemId, json(graph), currentGraph, activeReleaseId, now, null, shadowReport);
+        await this.appendEventWith(db, "business.graph.shadow.failed", { businessSystemId: systemId, releaseId, shadow });
+        return { error: "shadow" as const, shadow };
+      }
       if (action.kind !== "draft" && !activeReleaseId) {
         activeReleaseId = this.uuid();
         await db.query("INSERT INTO business_graph_releases(id,business_system_id,graph,base_graph,base_release_id,created_at,published_at) VALUES (?,?,?,?,?,?,?)")
           .run(activeReleaseId, systemId, currentGraph, currentGraph, null, now, now);
       }
-      const release = action.kind === "publish" && prior ? { ...prior, published_at: now } : {
+      const release = action.kind === "publish" && prior ? { ...prior, published_at: now, shadow_report: shadowReport } : {
         id: this.uuid(), graph: json(graph), base_graph: currentGraph, base_release_id: activeReleaseId, created_at: now,
-        published_at: action.kind === "draft" ? null : now,
+        published_at: action.kind === "draft" ? null : now, shadow_report: shadowReport,
       };
       if (action.kind === "publish") {
-        await db.query("UPDATE business_graph_releases SET published_at=?,base_release_id=? WHERE id=?")
-          .run(now, activeReleaseId, release.id);
+        await db.query("UPDATE business_graph_releases SET published_at=?,base_release_id=?,shadow_report=? WHERE id=?")
+          .run(now, activeReleaseId, shadowReport, release.id);
         release.base_release_id = activeReleaseId;
       } else {
-        await db.query("INSERT INTO business_graph_releases(id,business_system_id,graph,base_graph,base_release_id,created_at,published_at) VALUES (?,?,?,?,?,?,?)")
-          .run(release.id, systemId, release.graph, release.base_graph, release.base_release_id, release.created_at, release.published_at);
+        await db.query("INSERT INTO business_graph_releases(id,business_system_id,graph,base_graph,base_release_id,created_at,published_at,shadow_report) VALUES (?,?,?,?,?,?,?,?)")
+          .run(release.id, systemId, release.graph, release.base_graph, release.base_release_id, release.created_at, release.published_at, shadowReport);
       }
       if (release.published_at) {
         await db.query("UPDATE business_systems SET metadata=?,updated_at=? WHERE id=?")
@@ -539,10 +554,31 @@ export class AsyncBusinessStore {
       }
       await this.appendEventWith(db, release.published_at ? "business.graph.published" : "business.graph.drafted", {
         businessSystemId: systemId, releaseId: release.id, baseReleaseId: release.base_release_id,
+        ...(shadow ? { shadow } : {}),
         ...(action.kind === "rollback" ? { rollbackReleaseId: action.id } : {}),
       });
       return { release: graphRelease(release) };
     });
+  }
+
+  private async shadowBusinessGraph(db: AsyncStateDatabase, systemId: string, graph: Record<string, unknown>, expectedInputChanges?: BusinessGraphInputChange[]): Promise<BusinessGraphShadowReport> {
+    const runs = await db.query<{ id: string }>(businessGraphSampleRows).all(systemId, businessGraphSampleLimit);
+    const plan = db.query<{ edges: string }>("SELECT edges FROM async_business_run_plans WHERE run_id=?");
+    const unitRuns = db.query("SELECT * FROM unit_runs WHERE run_id=? ORDER BY created_at,id");
+    const samples = await Promise.all(runs.map(async ({ id }) => {
+      const [row, units] = await Promise.all([plan.get(id), unitRuns.all(id)]);
+      return { id, edges: row ? JSON.parse(row.edges) as RunEdge[] : undefined, units: units.map((unit) => this.unitRunFromRow(unit)) };
+    }));
+    const records = await this.resolveBusinessMaterialRefs(systemId, businessGraphSampleRefs(samples), db);
+    const ids = [...new Set(records.flatMap(({ record }) => record ? [record.id] : []))];
+    const grants = await this.artifactFileGrants(ids, systemId, db);
+    const materials = new Map<string, string>();
+    for (const { ref, record } of records) {
+      if (!record) continue;
+      const identity = businessGraphMaterialIdentity(record, grants.filter(({ artifactId }) => artifactId === record.id));
+      if (identity) materials.set(ref, identity);
+    }
+    return runBusinessGraphShadow(graph, samples, materials, expectedInputChanges);
   }
 
   async listBusinessSystemSummaries(): Promise<Array<Pick<BusinessSystem, "id" | "name" | "status"> & { description?: string }>> {
@@ -1008,10 +1044,10 @@ export class AsyncBusinessStore {
     });
   }
 
-  async artifactFileGrants(artifactIds: readonly string[], businessSystemId?: string): Promise<Array<AsyncArtifactFileGrant & { artifactId: string }>> {
+  async artifactFileGrants(artifactIds: readonly string[], businessSystemId?: string, db = this.db): Promise<Array<AsyncArtifactFileGrant & { artifactId: string }>> {
     if (!artifactIds.length) return [];
     const inClause = buildInClause(artifactIds);
-    const rows = await this.db.query(`SELECT file_grant.artifact_id,file_grant.position,file_grant.digest,file_grant.size FROM artifact_file_grants AS file_grant
+    const rows = await db.query(`SELECT file_grant.artifact_id,file_grant.position,file_grant.digest,file_grant.size FROM artifact_file_grants AS file_grant
       JOIN artifacts AS artifact ON artifact.id=file_grant.artifact_id JOIN projects AS project ON project.id=artifact.project_id
       WHERE file_grant.artifact_id IN (${inClause.sql})${businessSystemId === undefined ? "" : " AND project.business_system_id=?"}
       ORDER BY file_grant.artifact_id,file_grant.position`).all(...inClause.params, ...(businessSystemId === undefined ? [] : [businessSystemId]));
@@ -1190,7 +1226,7 @@ export class AsyncBusinessStore {
       if (!run || run.status === "completed" || run.status === "cancelled" || !(await this.businessRunPlan(transaction, runId)).dispatchAllowed) return undefined;
       const pending = await transaction.query<{ inputs: string }>("SELECT inputs FROM unit_runs WHERE run_id=? AND unit_id=?").get(runId, unitId);
       if (!pending) return undefined;
-      const inputs = [...new Set([...(JSON.parse(pending.inputs) as string[]), ...upstreamOutputs])];
+      const inputs = mergeBusinessGraphInputs(JSON.parse(pending.inputs) as string[], upstreamOutputs);
       const result = await transaction.query(`UPDATE unit_runs SET status='running',session_id=?,inputs=?,error=NULL,updated_at=? WHERE run_id=? AND unit_id=?
         AND (status='queued' OR (status='waiting_resources' AND error IN (${dispatchWaitClause.sql})))`)
         .run(sessionId, json(inputs), at, runId, unitId, ...dispatchWaitClause.params);
@@ -1362,16 +1398,41 @@ export class AsyncBusinessStore {
     });
   }
 
-  async resumeForemanAction(runId: string, unitRunId: string): Promise<BusinessRun | undefined> {
+  async recoverAppliedForemanActions(): Promise<void> {
+    const applied = await this.db.query<{ run_id: string; unit_run_id: string; foreman_inbox_id: string }>(`
+      SELECT operator_signal.run_id,operator_signal.unit_run_id,operator_signal.foreman_inbox_id
+      FROM operator_foreman_signals operator_signal JOIN foreman_outbox reply ON reply.id=operator_signal.foreman_inbox_id
+      JOIN unit_runs unit ON unit.id=operator_signal.unit_run_id AND unit.run_id=operator_signal.run_id
+      WHERE operator_signal.status='queued' AND operator_signal.requires_action=1 AND reply.business_status='applied'
+        AND unit.status='waiting_resources' AND unit.error='waiting-foreman-action'
+        AND reply.id=COALESCE(unit.waiting_foreman_id, (
+          SELECT latest.id FROM foreman_outbox latest JOIN operator_foreman_signals prior ON prior.foreman_inbox_id=latest.id
+          WHERE prior.run_id=unit.run_id AND prior.unit_run_id=unit.id AND prior.requires_action=1 AND prior.status='queued'
+          ORDER BY latest.queue_seq DESC LIMIT 1
+        ))
+    `).all();
+    for (const row of applied) await this.resumeForemanAction(row.run_id, row.unit_run_id, row.foreman_inbox_id);
+  }
+
+  async resumeForemanAction(runId: string, unitRunId: string, inboxId: string): Promise<BusinessRun | undefined> {
     return this.atomic(async (transaction) => {
       const run = await this.lockBusinessRun(transaction, runId);
       if (!run || run.status === "cancelled" || run.status === "completed") return undefined;
+      const signal = await transaction.query<{ id: string }>(`
+        SELECT operator_signal.id FROM operator_foreman_signals operator_signal JOIN foreman_outbox reply ON reply.id=operator_signal.foreman_inbox_id
+        WHERE operator_signal.run_id=? AND operator_signal.unit_run_id=? AND operator_signal.foreman_inbox_id=? AND operator_signal.status='queued'
+          AND operator_signal.requires_action=1 AND reply.business_status='applied'
+      `).get(runId, unitRunId, inboxId);
+      if (!signal) return undefined;
       const at = this.timestamp();
-      const updated = await transaction.query("UPDATE unit_runs SET status='queued',session_id=NULL,error=NULL,updated_at=? WHERE id=? AND run_id=? AND status='waiting_resources' AND error='waiting-foreman-action'")
+      const paused = await transaction.query<{ waiting_foreman_id: string | null }>(
+        "SELECT waiting_foreman_id FROM unit_runs WHERE id=? AND run_id=? AND status='waiting_resources' AND error='waiting-foreman-action'",
+      ).get(unitRunId, runId);
+      if (!paused || (paused.waiting_foreman_id && paused.waiting_foreman_id !== inboxId)) return undefined;
+      const updated = await transaction.query("UPDATE unit_runs SET status='queued',session_id=NULL,error=NULL,waiting_foreman_id=NULL,updated_at=? WHERE id=? AND run_id=? AND status='waiting_resources' AND error='waiting-foreman-action'")
         .run(at, unitRunId, runId);
       if (!updated.changes) return undefined;
-      await transaction.query("UPDATE operator_foreman_signals SET status='resolved',updated_at=? WHERE run_id=? AND unit_run_id=? AND requires_action=1 AND status='queued'")
-        .run(at, runId, unitRunId);
+      await transaction.query("UPDATE operator_foreman_signals SET status='resolved',updated_at=? WHERE id=?").run(at, signal.id);
       await this.appendEventWith(transaction, "run.unit.resumed", { runId, unitRunId, businessSystemId: run.businessSystemId });
       return run;
     });
@@ -1719,17 +1780,18 @@ export class AsyncBusinessStore {
       const dedupeKey = createHash("sha256").update(identity).digest("hex");
       const runId = String(input.runId ?? input.run_id ?? "");
       const unitRunId = String(input.unitRunId ?? input.unit_run_id ?? "");
+      let pause: ((inboxId: string) => Promise<void>) | undefined;
       if (expectedSessionId) {
         const run = await this.lockBusinessRun(transaction, runId);
         const claim = run && await transaction.query<{ unit_id: string }>("SELECT unit_id FROM unit_runs WHERE id=? AND run_id=? AND status='running' AND session_id=?").get(unitRunId, runId, expectedSessionId);
         if (!claim) return { signal: {}, duplicate: true };
-        if (pauseReason) {
+        if (pauseReason) pause = async (inboxId) => {
           const at = this.timestamp();
-          await transaction.query("UPDATE unit_runs SET status='waiting_resources',error=?,updated_at=? WHERE id=? AND status='running' AND session_id=?")
-            .run(pauseReason, at, unitRunId, expectedSessionId);
+          await transaction.query("UPDATE unit_runs SET status='waiting_resources',error=?,waiting_foreman_id=?,updated_at=? WHERE id=? AND status='running' AND session_id=?")
+            .run(pauseReason, inboxId, at, unitRunId, expectedSessionId);
           await transaction.query("UPDATE business_units SET status='blocked',updated_at=? WHERE id=? AND status<>'archived'").run(at, claim.unit_id);
           await this.appendEventWith(transaction, "run.unit.waiting_resources", { runId, unitRunId, businessSystemId: run.businessSystemId, error: pauseReason });
-        }
+        };
       }
       const existing = await transaction.query("SELECT * FROM operator_foreman_signals WHERE dedupe_key IN (?,?) ORDER BY updated_at DESC,id DESC LIMIT 1").get(dedupeKey, identity) as any;
       if (existing) {
@@ -1739,6 +1801,7 @@ export class AsyncBusinessStore {
         } else {
           const signal = this.operatorSignalRow(existing);
           const envelope = existing.foreman_inbox_id ? await transaction.query("SELECT * FROM foreman_outbox WHERE id=?").get(existing.foreman_inbox_id).then((row) => row ? this.envelopeFromRow(row) : undefined) : undefined;
+          if (envelope) await pause?.(envelope.id);
           return { signal, envelope, duplicate: true };
         }
       }
@@ -1766,6 +1829,7 @@ export class AsyncBusinessStore {
       message.metadata = { ...message.metadata, inbox_id: envelope.id };
       await transaction.query("UPDATE business_talk_messages SET metadata=? WHERE id=?").run(json(message.metadata), message.id);
       await transaction.query("UPDATE operator_foreman_signals SET foreman_inbox_id=?,updated_at=? WHERE id=?").run(envelope.id, value.updatedAt, value.id);
+      await pause?.(envelope.id);
       await this.appendEventWith(transaction, "operator.signal.created", { ...value, foremanInboxId: envelope.id });
       await this.appendEventWith(transaction, "talk.message.created", message);
       await this.appendEventWith(transaction, "foreman.message.queued", envelope);
