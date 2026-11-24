@@ -12,6 +12,7 @@ import { operatorMailboxTarget } from "../platform-contract";
 import { projectSourceRoot } from "../project-source-mounts";
 import { object } from "./change-facts";
 import { ChangeStageLease, initChangeStageLeases } from "./change-stage-lease";
+import { changeSignoffPolicy } from "./change-signoff";
 import type { ChangeSet, ChangeSetStore } from "./changesets";
 import { FactoryError } from "./errors";
 import { writeGovernanceEvent } from "./event-sequence";
@@ -30,7 +31,7 @@ const initialRetryDelayMs = 30_000;
 
 function configuredReviewers(root: string): { reviewers: Reviewer[]; reviewRoute(tier: string): boolean } {
   const config = object(JSON.parse(readFileSync(join(root, "factory.json"), "utf8")));
-  const autonomy = object(config.autonomy);
+  const signoff = changeSignoffPolicy(config);
   const entries = object(config.governance).reviewers ?? [];
   if (!Array.isArray(entries)) throw new FactoryError("REVIEW_INVALID", "governance.reviewers 必须是数组");
   const reviewers = entries.map((raw, index) => {
@@ -49,7 +50,7 @@ function configuredReviewers(root: string): { reviewers: Reviewer[]; reviewRoute
   });
   return {
     reviewers,
-    reviewRoute: (tier) => autonomy.mode !== "bypass" && (object(autonomy.changesets)[tier] ?? "review") === "review",
+    reviewRoute: (tier) => signoff(tier) === "review",
   };
 }
 

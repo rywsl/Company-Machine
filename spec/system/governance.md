@@ -540,6 +540,8 @@ Bun 在 Planner 重试耗尽且缺失转换是最终节点失败原因时，将�
 
 Bun 的 `factory governance tick` 评估安全模式，恢复同步状态库指针与 Git 引用，然后按 ID 推进待处理的 ChangeSet，包括尚未结束的观察期。结果包含状态或报告有变化的 ChangeSet 并跳过其他进程正在推进的记录。直接执行 `factory changeset advance ID` 时，T2+ 的 `verified`、`shadow` 和 `canary` 推广仍经过安全模式检查。金丝雀和已激活版本继续检查 SLO，在违反阈值时允许回滚。
 
+Bun 的推进命令从 `factory.json` 读取 `autonomy` 签核配置。`human` 路由在已验证的变更报告中显示 `reason: "signoff"`，宿主管理员使用 `factory changeset signoff ID approve|deny --by human:NAME [--note TEXT]` 写入一次性决定，下次推进应用该决定。独立复核票由 `review` 路由使用。已进入影子阶段的变更按先前的批准继续。部署可启用独立复核定时器并用服务的 `supervised.conf` 覆盖项定时执行 `governance tick`。 [部署说明](../../deploy/README.md)
+
 `factory governance safe-mode` 读取持久化的 `{on, level, since, until}`。SQLite 在同一事务写入模式和 `governance.safe_mode` 事件。事件携带触发或延长的原因以及退出状态。归档数据库中的 `audit_findings` 表存在时，未关闭的 `wake` 发现也参与评估。Bun 通过治理事件记录这类变化，旧版 WakeQueue 唤醒票属于历史实现。
 
 ---

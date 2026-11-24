@@ -375,6 +375,58 @@ test("records independent reviews and uses canary SLO samples before promotion",
   } finally { w.close(); }
 });
 
+test("governance tick requires an explicit immutable human signoff even after a runtime review", { timeout: 90_000 }, async () => {
+  const w = await world();
+  try {
+    const path = "machines/toolbox/machine.yaml";
+    const machine = readFileSync(join(w.registry, path), "utf8");
+    const configure = (route: string) => writeFileSync(join(w.root, "factory.json"), JSON.stringify({ governance: { registry: "registry" }, autonomy: { changesets: { T2: route } } }));
+    const propose = async (digest: string) => w.changesets.propose(document(w.base, { changes: [{ op: "upsert", kind: "Machine", name: "toolbox" }] }),
+      await commitFile(w.registry, path, machine + "\n---\n" + machine.replace("version: 1", "version: 2").replace("09b42648636a8405", digest)), { by: "fake-agent@1" });
+    let shadowRuns = 0;
+    let interrupt = true;
+    const stages = new ChangeSetStages(w.changesets, {
+      contracts: () => contracts("pass"), shadow: async () => {
+        shadowRuns++;
+        if (interrupt) throw new Error("shadow worker interrupted");
+        return { ok: true, runs: 0, regressions: [], spent_usd: 0 };
+      },
+    });
+    const deny = await propose("19b42648636a8405");
+    expect(await stages.advance(deny.id)).toMatchObject({ state: "verified", risk_tier: "T2", reviews_required: 1 });
+    await w.changesets.addReview(deny.id, { runtime: "script@1", verdict: "approve", note: "", by: "reviewer" });
+    configure("invalid");
+    await expect(stages.tick()).rejects.toMatchObject({ code: "AUTONOMY_CONFIG_INVALID" });
+    configure("human");
+    const waiting = await stages.tick();
+    expect(waiting).toHaveLength(1);
+    expect(waiting[0]).toMatchObject({ state: "verified", report: { reason: "signoff", signoff: "human" } });
+    expect(w.epochs.pointers().candidate).toBeNull();
+    expect(shadowRuns).toBe(0);
+    expect(() => w.changesets.signoff(deny.id, "approve", "reviewer", "")).toThrow("人工签核不合法");
+    expect(await runChangeSetCli(w.context, "signoff", [deny.id, "deny", "--by", "human:owner"])).toBe(0);
+    expect(w.changesets.signoffOf(deny.id)).toMatchObject({ decision: "deny", by: "human:owner" });
+    expect(() => w.changesets.signoff(deny.id, "approve", "human:owner", "")).toThrow("变更已有人工签核");
+    const rejected = await stages.tick();
+    expect(rejected).toHaveLength(1);
+    expect(rejected[0]).toMatchObject({ state: "rejected", report: { code: "SIGNOFF_DENIED" } });
+    expect(w.epochs.pointers().candidate).toBeNull();
+    expect(shadowRuns).toBe(0);
+
+    const approve = await propose("29b42648636a8405");
+    expect(await stages.advance(approve.id)).toMatchObject({ state: "verified", reviews_required: 1 });
+    w.changesets.signoff(approve.id, "approve", "human:owner", "Proceed");
+    await expect(stages.tick()).rejects.toThrow("shadow worker interrupted");
+    expect(w.changesets.get(approve.id)).toMatchObject({ state: "shadow", report: { ok: null } });
+    configure("review");
+    interrupt = false;
+    const resumed = await stages.tick();
+    expect(resumed).toHaveLength(1);
+    expect(resumed[0]).toMatchObject({ state: "shadow", report: { ok: true } });
+    expect(shadowRuns).toBe(2);
+  } finally { w.close(); }
+});
+
 test("governance continue advances accepted stages and resumes Git refs without starting approval or shadow work", { timeout: 120_000 }, async () => {
   const w = await world();
   try {

@@ -58,3 +58,33 @@ systemctl --user list-timers mao-governance-continuation.timer
 ```
 
 To stop scheduling while the current invocation finishes, run `systemctl --user disable --now mao-governance-continuation.timer`. Read stage transitions with `factory changeset show ID` and timer execution with `journalctl --user -u mao-governance-continuation.service`.
+
+## Independent Registry reviews
+
+Configure `governance.reviewers` in `FACTORY_ROOT/factory.json` on the Registry host. Each reviewer uses an independent runtime, a digest-pinned official Harness image, an allowed model and an HTTPS provider endpoint. Use the local Linux runtime and set its pinned `MAO_EGRESS_RELAY_IMAGE` in `control-plane.env`. The review relay allows the configured provider host. Put the referenced `MAO_REVIEWER_*` bindings in an owner-readable `~/.config/mao/registry-review.env` file. The review service loads that file alongside the control plane's provider configuration. [Reviewer configuration](../spec/system/supervisor.md)
+
+Enable the review timer on one Registry host per factory. Each invocation claims at most one eligible review and releases the service before the timer can start it again. The worker stores review attempts and retry timing in the state database. The control plane and rollout continuation timer can run while a review is in progress.
+
+```bash
+cp deploy/mao-governance-review.service deploy/mao-governance-review.timer ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now mao-governance-review.timer
+systemctl --user list-timers mao-governance-review.timer
+```
+
+Use `journalctl --user -u mao-governance-review.service` to inspect review attempts. To suspend scheduling and let the current review finish, run `systemctl --user disable --now mao-governance-review.timer`.
+
+## Supervised Registry progression
+
+To schedule the full Registry stage loop, configure the independent review timer, install the rollout continuation units, and add the supervised service drop-in. The same rollout timer will invoke `factory governance tick`, which can verify drafts, run contracts, start authorized shadows, route canaries and observe active releases. The independent review timer supplies review votes through its own session and credentials. For a ChangeSet waiting on human signoff, use `factory changeset signoff ID approve --by human:NAME` or `factory changeset signoff ID deny --by human:NAME` on the Registry host. The next tick applies the recorded decision.
+
+Install the drop-in on the Registry host. Use the same runtime, state and Registry configuration as the manual `factory governance tick` command.
+
+```bash
+install -D -m 0644 deploy/mao-governance-continuation.service.d/supervised.conf \
+  ~/.config/systemd/user/mao-governance-continuation.service.d/supervised.conf
+systemctl --user daemon-reload
+systemctl --user enable --now mao-governance-continuation.timer mao-governance-review.timer
+```
+
+To return the rollout timer to accepted-only continuation, remove the `supervised.conf` drop-in and reload the user manager. The review timer has its own enable and disable controls.
