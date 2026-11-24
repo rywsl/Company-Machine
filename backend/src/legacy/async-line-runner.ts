@@ -58,7 +58,7 @@ export class AsyncLineRunner {
   async tick(runId: string): Promise<string[]> {
     let run = await this.runs.get(runId);
     let plan = await this.runs.executionPlan(runId);
-    if (run.state === "PENDING") run = await this.runs.transition(runId, "RUNNING");
+    if (run.state === "PENDING") run = await this.runs.transitionFrom(runId, "PENDING", "RUNNING");
     if (["SUCCEEDED", "FAILED", "CANCELLED"].includes(run.state)) return [];
     let nodes = new Map((await this.runs.nodes(runId)).map((node) => [node.nodeId, node]));
     for (const node of nodes.values()) {
@@ -68,7 +68,8 @@ export class AsyncLineRunner {
     }
     const failed = [...nodes.values()].find(({ state }) => state === "FAILED");
     if (run.state === "RUNNING" && failed) {
-      run = await this.runs.transition(runId, "FAILING", "async node failed", undefined, failed.error ?? { code: "NODE_FAILED" });
+      run = await this.runs.transitionFrom(runId, "RUNNING", "FAILING", "async node failed", undefined, failed.error ?? { code: "NODE_FAILED" });
+      if (["SUCCEEDED", "FAILED", "CANCELLED"].includes(run.state)) return [];
     }
     if (run.state === "FAILING" || run.state === "CANCELLING") {
       for (const node of nodes.values()) {
@@ -76,14 +77,14 @@ export class AsyncLineRunner {
         const childId = node.params?.child_run;
         if (typeof childId === "string") {
           const child = await this.runs.get(childId);
-          if (["PENDING", "RUNNING", "FAILING"].includes(child.state)) await this.runs.transition(childId, "CANCELLING");
+          if (["PENDING", "RUNNING", "FAILING"].includes(child.state)) await this.runs.transitionFrom(childId, child.state, "CANCELLING");
           await this.tick(childId);
           if (!["CANCELLED", "SUCCEEDED", "FAILED"].includes((await this.runs.get(childId)).state)) continue;
           await this.runs.settleSubline(runId, node.nodeId, childId);
         } else await this.runs.skipNode(runId, node.nodeId);
       }
       if ((await this.runs.nodes(runId)).every(({ state }) => state !== "WAITING" && state !== "SUBMITTED")) {
-        await this.runs.transition(runId, run.state === "FAILING" ? "FAILED" : "CANCELLED");
+        await this.runs.transitionFrom(runId, run.state, run.state === "FAILING" ? "FAILED" : "CANCELLED");
       }
       return [];
     }
@@ -274,7 +275,7 @@ export class AsyncLineRunner {
     if (current.state === "RUNNING" && currentNodes.every((node) => node.state === "DONE" || node.state === "SKIPPED")) {
       const outputs: PortIds = {};
       for (const [name, [nodeId, port]] of Object.entries(plan.outputs)) outputs[name] = currentNodes.find((node) => node.nodeId === nodeId)?.outputs[port] ?? [];
-      await this.runs.transition(runId, "SUCCEEDED", "async line completed", outputs);
+      await this.runs.transitionFrom(runId, "RUNNING", "SUCCEEDED", "async line completed", outputs);
       return submitted;
     }
     return submitted;

@@ -8,10 +8,72 @@ import { AsyncBusinessKernel } from "../src/async-kernel";
 import { createAsyncApp } from "../src/async-server";
 import { AsyncBusinessStore } from "../src/async-db";
 import { LocalProvider } from "../src/legacy/sandbox";
+import { compileRunPlan } from "../src/legacy/runplan";
 import { LocalBlobProvider } from "../src/providers";
 import { AsyncProviderStateDatabase } from "../src/state-database";
 import { BunSqliteStateProvider } from "../src/storage-bun-sql";
 import type { ContainerProvider, SandboxSpec } from "../runtime/podman";
+
+test("two Registry recovery workers can advance the same scheduled Run", { timeout: 15_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-kernel-replica-"));
+  const dsn = `sqlite://${join(root, "factory.db")}`;
+  const store = await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn })));
+  const blob = new LocalBlobProvider(join(root, "cas"));
+  const provider = new LocalProvider({
+    "count-text": [Bun.argv[0], resolve("tests/fakes/tools/count_text.ts")],
+    "pull-notes": [Bun.argv[0], "-e", 'await Bun.write(Bun.argv.at(-1), "scheduled note\\n")', "--"],
+  });
+  const kernels = [
+    await AsyncBusinessKernel.open({ store, blob, root, provider }),
+    await AsyncBusinessKernel.open({ store, blob, root, provider }),
+  ];
+  const gates = ["RUNNING", "SUCCEEDED"].map((state) => {
+    let release!: () => void;
+    const ready = new Promise<void>((resolve) => { release = resolve; });
+    return { state, release, ready, arrived: 0 };
+  });
+  try {
+    const registry = resolve("tests/fixtures/registry-m2");
+    const snapshot = await kernels[0]!.snapshots.capture(registry);
+    const run = await kernels[0]!.runs.create(compileRunPlan(snapshot, "note-every@1"), {
+      inputs: {}, trigger: { on: "cron", schedule: "every:1m" },
+    });
+    const waitForReplica = async (id: string, state: string) => {
+      const gate = gates.find((item) => item.state === state);
+      if (!gate || id !== run.id) return;
+      if (++gate.arrived === 2) gate.release();
+      await gate.ready;
+    };
+    for (const { runs } of kernels) {
+      const transition = runs.transition.bind(runs);
+      runs.transition = async (...args) => {
+        await waitForReplica(args[0], args[1]);
+        return transition(...args);
+      };
+      const transitionFrom = runs.transitionFrom.bind(runs);
+      runs.transitionFrom = async (...args) => {
+        await waitForReplica(args[0], args[2]);
+        return transitionFrom(...args);
+      };
+    }
+    await Promise.all(kernels.map((kernel) => kernel.recover()));
+    for (let attempt = 0; attempt < 250; attempt++) {
+      const state = (await kernels[0]!.runs.get(run.id)).state;
+      if (["SUCCEEDED", "FAILED", "CANCELLED"].includes(state)) break;
+      await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    }
+    expect(gates.map(({ arrived }) => arrived)).toEqual([2, 2]);
+    expect((await kernels[0]!.runs.get(run.id)).state).toBe("SUCCEEDED");
+    const events = await kernels[0]!.runs.events(run.id);
+    expect(events.filter(({ kind }) => kind === "run.state").map(({ data }) => data.to)).toEqual(["RUNNING", "SUCCEEDED"]);
+    expect(await store.db.query("SELECT id FROM jobs").all()).toHaveLength(1);
+  } finally {
+    for (const gate of gates) gate.release();
+    await Promise.all(kernels.map((kernel) => kernel.close()));
+    await store.close();
+    await rm(root, { recursive: true, force: true, maxRetries: 4, retryDelay: 80 });
+  }
+});
 
 test("resumes a frozen Registry through the async business kernel and publishes file grants", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-async-kernel-"));
