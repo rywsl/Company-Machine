@@ -7,10 +7,10 @@ import { createAsyncStorageProviders } from "./storage-factory";
 
 export const objectiveCommands = {
   objective: ["authorize ASSET --grant FILE --by NAME", "ls", "show ID", "pause ID --reason TEXT --by NAME",
-    "resume ID --by NAME", "revoke ID --reason TEXT --by NAME"],
+    "resume ID --by NAME", "revoke ID --reason TEXT --by NAME", "accept-restore GENERATION --by NAME"],
 };
 
-export type ObjectiveOperation = "authorize" | "ls" | "show" | "pause" | "resume" | "revoke";
+export type ObjectiveOperation = "authorize" | "ls" | "show" | "pause" | "resume" | "revoke" | "accept-restore";
 
 export async function runObjectiveCli(root: string, operation: ObjectiveOperation, id: string, flags: { by?: string; reason?: string; file?: string }) {
   const config = await readAssetFactoryConfig(root);
@@ -32,6 +32,7 @@ export async function runObjectiveCli(root: string, operation: ObjectiveOperatio
     if (operation === "ls") return await store.list();
     if (operation === "show") return await store.get(id);
     await rejectKnownAssetSecrets(db, storage.secret, JSON.stringify({ grant, by: flags.by, reason: flags.reason, environment }));
+    if (operation === "accept-restore") return await store.acceptRestore(Number(id), flags.by!);
     if (operation === "authorize") return await withActiveAssetSnapshot(db, storage.blob, root, (snapshot) => store.authorize(id, grant, snapshot, flags.by!));
     if (operation === "resume") return await withActiveAssetSnapshot(db, storage.blob, root, (snapshot) => store.change(id, operation, flags.by!, undefined, snapshot));
     return await store.change(id, operation, flags.by!, flags.reason);
