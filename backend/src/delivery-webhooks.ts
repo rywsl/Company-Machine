@@ -255,27 +255,81 @@ export function verifyDeliverySignature(secret: string, timestamp: string, body:
 /** Promise-only delivery manager for the Bun.SQL control plane. */
 export class AsyncDeliveryWebhookManager {
   private readonly unsubscribe: () => void;
-  private readonly inFlight = new Set<string>();
+  private readonly poller: ReturnType<typeof setInterval>;
+  private readonly inFlight = new Map<string, { controller: AbortController; task: Promise<void> }>();
+  private sweep: Promise<void> | undefined;
+  private wakeRequested = false;
+  private closed = false;
+
   constructor(private readonly store: AsyncBusinessStore, private readonly secrets: SecretProvider, private readonly fetcher: typeof fetch = fetch) {
-    this.unsubscribe = store.onEvent((event) => this.enqueue(event));
-    void this.recover();
+    this.unsubscribe = store.onEvent(() => this.wake());
+    this.poller = setInterval(() => this.wake(), 1_000);
+    (this.poller as unknown as { unref?(): void }).unref?.();
+    this.wake();
   }
-  async close(): Promise<void> { this.unsubscribe(); }
-  private async ready() { await this.store.ensureDeliverySchema(); }
-  private async recover(): Promise<void> {
-    await this.ready();
-    const rows = await this.store.listRecoverableDeliveries();
-    for (const row of rows) {
-      const record = this.delivery(row);
-      if (record.status === "delivering") await this.store.markDeliveryQueued(record.id, this.store.timestamp());
-      void this.deliver({ ...record, status: "queued" });
+
+  async close(): Promise<void> {
+    this.closed = true;
+    this.unsubscribe();
+    clearInterval(this.poller);
+    const work = [...this.inFlight.values()];
+    for (const { controller } of work) controller.abort();
+    await Promise.allSettled([this.sweep, ...work.map(({ task }) => task)]);
+  }
+
+  private wake(): void {
+    if (this.closed) return;
+    if (this.sweep) {
+      this.wakeRequested = true;
+      return;
+    }
+    this.sweep = this.poll().catch(() => {
+      // A failed scan leaves its cursor unchanged. The next poll retries that batch.
+    }).finally(() => {
+      this.sweep = undefined;
+      if (this.wakeRequested) {
+        this.wakeRequested = false;
+        this.wake();
+      }
+    });
+  }
+
+  private async poll(): Promise<void> {
+    const events = await this.store.eventsAfter(await this.store.deliveryEventCursor(), 100);
+    for (const event of events) {
+      if (this.closed) return;
+      await this.enqueue(event);
+    }
+    const last = events.at(-1);
+    // Every event up to this position has been examined. If the process stopped
+    // after an insert, replay uses the unique (subscription, event) constraint.
+    if (last) await this.store.advanceDeliveryEventCursor(last.seq);
+    if (this.closed || this.inFlight.size >= 16) return;
+    for (const row of await this.store.listRecoverableDeliveries()) {
+      if (this.closed || this.inFlight.size >= 16) break;
+      this.startDelivery(this.delivery(row));
     }
   }
   private subscription(row: any): DeliveryWebhookSubscription { return { id: row.id, businessSystemId: row.business_system_id, projectId: row.project_id ?? undefined, targetUrl: row.target_url, eventTypes: parse(row.event_types) ?? [], secretRef: row.secret_ref, authKind: row.auth_kind, enabled: row.enabled === true || row.enabled === 1 || row.enabled === "1", maxAttempts: Number(row.max_attempts), backoffSeconds: Number(row.backoff_seconds), timeoutSeconds: Number(row.timeout_seconds), createdAt: row.created_at, updatedAt: row.updated_at }; }
   private delivery(row: any): DeliveryRecord { return { id: row.id, subscriptionId: row.subscription_id, eventId: row.event_id, eventType: row.event_type, payload: parse(row.payload) ?? {}, status: row.status, attempts: Number(row.attempts), nextAttemptAt: row.next_attempt_at ?? undefined, lastError: row.last_error ?? undefined, responseStatus: row.response_status ?? undefined, responseSummary: row.response_summary ?? undefined, createdAt: row.created_at, updatedAt: row.updated_at }; }
-  async create(input: { businessSystemId: string; projectId?: string; targetUrl: string; eventTypes: string[]; secretRef: string; authKind?: DeliveryAuthKind; maxAttempts?: number; backoffSeconds?: number; timeoutSeconds?: number }) { await this.ready(); if (!/^https?:\/\//i.test(input.targetUrl)) throw new Error("target_url must be an HTTP(S) URL"); const events = [...new Set(input.eventTypes)].filter((item): item is DeliveryEventType => (DELIVERY_EVENT_TYPES as readonly string[]).includes(item)); if (!events.length || !input.secretRef) throw new Error("event_types and secret_ref are required"); const now = this.store.timestamp(); const value: DeliveryWebhookSubscription = { id: this.store.uuid(), businessSystemId: input.businessSystemId, projectId: input.projectId, targetUrl: input.targetUrl, eventTypes: events, secretRef: input.secretRef, authKind: input.authKind ?? "hmac-sha256", enabled: true, maxAttempts: Math.max(1, Math.min(20, Math.trunc(input.maxAttempts ?? 5))), backoffSeconds: Math.max(1, Math.min(86400, Math.trunc(input.backoffSeconds ?? 30))), timeoutSeconds: Math.max(1, Math.min(300, Math.trunc(input.timeoutSeconds ?? 15))), createdAt: now, updatedAt: now }; await this.store.createDeliveryWebhook({ ...value, eventTypes: JSON.stringify(value.eventTypes) }); return value; }
-  async list(systemId: string) { await this.ready(); return (await this.store.listDeliveryWebhooks(systemId)).map((row) => this.subscription(row)); }
-  async get(id: string) { await this.ready(); const row = await this.store.getDeliveryWebhook(id); return row ? this.subscription(row) : undefined; }
+  async create(input: { businessSystemId: string; projectId?: string; targetUrl: string; eventTypes: string[]; secretRef: string; authKind?: DeliveryAuthKind; maxAttempts?: number; backoffSeconds?: number; timeoutSeconds?: number }) {
+    if (!safeUrl(input.targetUrl)) throw new Error("target_url must be an HTTP(S) URL");
+    const eventTypes = [...new Set(input.eventTypes)].filter((item): item is DeliveryEventType => allowed.has(item));
+    if (!eventTypes.length || !input.secretRef) throw new Error("event_types and secret_ref are required");
+    const now = this.store.timestamp();
+    const value: DeliveryWebhookSubscription = {
+      id: this.store.uuid(), businessSystemId: input.businessSystemId, projectId: input.projectId,
+      targetUrl: input.targetUrl, eventTypes, secretRef: input.secretRef, authKind: input.authKind ?? "hmac-sha256",
+      enabled: true, maxAttempts: Math.max(1, Math.min(20, Math.trunc(input.maxAttempts ?? 5))),
+      backoffSeconds: Math.max(1, Math.min(86400, Math.trunc(input.backoffSeconds ?? 30))),
+      timeoutSeconds: Math.max(1, Math.min(300, Math.trunc(input.timeoutSeconds ?? 15))), createdAt: now, updatedAt: now,
+    };
+    await this.store.createDeliveryWebhook({ ...value, eventTypes: JSON.stringify(eventTypes) });
+    return value;
+  }
+
+  async list(systemId: string) { return (await this.store.listDeliveryWebhooks(systemId)).map((row) => this.subscription(row)); }
+  async get(id: string) { const row = await this.store.getDeliveryWebhook(id); return row ? this.subscription(row) : undefined; }
   async update(id: string, patch: Record<string, unknown>) {
     const current = await this.get(id); if (!current) return undefined;
     const targetUrl = typeof patch.target_url === "string" ? patch.target_url : current.targetUrl;
@@ -299,18 +353,125 @@ export class AsyncDeliveryWebhookManager {
       updatedAt: this.store.timestamp() };
     await this.store.updateDeliveryWebhook(id, { ...updated, eventTypes: JSON.stringify(updated.eventTypes) }); return this.get(id);
   }
-  async remove(id: string) { await this.ready(); return this.store.deleteDeliveryWebhook(id); }
-  async listDeliveries(subscriptionId?: string) { await this.ready(); return (await this.store.listDeliveries(subscriptionId)).map((row) => this.delivery(row)); }
-  async getDelivery(id: string) { await this.ready(); const row = await this.store.getDelivery(id); return row ? this.delivery(row) : undefined; }
-  async retry(id: string) { await this.ready(); await this.store.updateDelivery(id, { status: "queued", nextAttemptAt: null, lastError: null, responseStatus: null, responseSummary: null, updatedAt: this.store.timestamp() }); const value = await this.getDelivery(id); if (value) void this.deliver(value); return value; }
-  async cancel(id: string) { await this.ready(); await this.store.updateDelivery(id, { status: "cancelled", nextAttemptAt: null, updatedAt: this.store.timestamp() }); return this.getDelivery(id); }
-  private async enqueue(event: Event): Promise<void> { const allowed = new Set<string>(DELIVERY_EVENT_TYPES); if (event.type === "delivery.completed" || event.type === "delivery.failed") return; const type = event.type === "business-run.created" ? "run.created" : event.type === "business-run.completed" ? "run.completed" : event.type === "business-run.failed" ? "run.failed" : event.type === "business-conversion.created" ? "conversion.completed" : event.type === "improvement.planned" ? "improvement.created" : event.type; if (!allowed.has(type)) return; const data = event.data && typeof event.data === "object" && !Array.isArray(event.data) ? event.data as Record<string, unknown> : {}; const systemId = typeof data.businessSystemId === "string" ? data.businessSystemId : typeof data.business_system_id === "string" ? data.business_system_id : undefined; if (!systemId) return; const subscriptions = await this.list(systemId); for (const subscription of subscriptions.filter((item) => item.enabled && item.eventTypes.includes(type as DeliveryEventType) && (!item.projectId || item.projectId === data.projectId || item.projectId === data.project_id))) { const id = this.store.uuid(); const payload = { schema: "mao.delivery-event/1", event_id: event.id, event_type: type, occurred_at: event.createdAt, business_system_id: systemId, project_id: data.projectId ?? data.project_id, run_id: data.runId ?? data.run_id, artifact_refs: Array.isArray(data.artifact_refs) ? data.artifact_refs : [], material_refs: Array.isArray(data.material_refs) ? data.material_refs : [], file_refs: Array.isArray(data.file_refs) ? data.file_refs : [], status: data.status, lineage: Array.isArray(data.lineage) ? data.lineage : [], delivery_id: id }; const now = this.store.timestamp(); if (!await this.store.createDelivery({ id, subscriptionId: subscription.id, eventId: event.id, eventType: type, payload: JSON.stringify(payload), createdAt: now, updatedAt: now })) continue; const record = await this.getDelivery(id); if (record) void this.deliver(record); } }
-  private async deliver(record: DeliveryRecord): Promise<void> { if (this.inFlight.has(record.id)) return; this.inFlight.add(record.id); try { const subscription = await this.get(record.subscriptionId); if (!subscription || !subscription.enabled || record.status === "cancelled" || record.status === "delivered") return; const secret = await this.secrets.get(subscription.secretRef); if (!secret) { await this.fail(record, "delivery secret is unavailable", undefined, subscription); return; } const body = JSON.stringify(record.payload); const timestamp = String(Math.floor(this.store.clock.now().getTime() / 1000)); const headers: Record<string, string> = { "content-type": "application/json", "x-mao-event-id": record.eventId, "x-mao-timestamp": timestamp }; if (subscription.authKind === "hmac-sha256") headers["x-mao-signature"] = `sha256=${createHmac("sha256", secret).update(`${timestamp}.${body}`).digest("hex")}`; else headers.authorization = `Bearer ${secret}`; await this.store.markDeliveryDelivering(record.id, this.store.timestamp()); const controller = new AbortController(); const timer = setTimeout(() => controller.abort(), subscription.timeoutSeconds * 1000); let result: Response; try { result = await this.fetcher(subscription.targetUrl, { method: "POST", headers, body, signal: controller.signal }); } catch (error) { clearTimeout(timer); await this.fail(await this.getDelivery(record.id) ?? record, error instanceof Error ? error.message : "delivery request failed", undefined, subscription); return; } clearTimeout(timer); const summary = (await result.text().catch(() => "")).replace(/[\r\n]+/g, " ").slice(0, 500); if (result.ok) { await this.store.markDeliveryDelivered(record.id, result.status, summary, this.store.timestamp()); await this.store.appendEvent("delivery.completed", { delivery_id: record.id, business_system_id: subscription.businessSystemId, project_id: subscription.projectId, status: "delivered", event_id: record.eventId }); } else await this.fail(await this.getDelivery(record.id) ?? record, `HTTP ${result.status}`, result.status, subscription, summary); } finally { this.inFlight.delete(record.id); } }
-  private async fail(record: DeliveryRecord, error: string, responseStatus: number | undefined, subscription: DeliveryWebhookSubscription, summary?: string) {
-    const attempt = record.attempts + 1; const terminal = attempt >= subscription.maxAttempts;
-    const nextAttemptAt = terminal ? null : new Date(this.store.clock.now().getTime() + subscription.backoffSeconds * 1000 * 2 ** Math.min(attempt - 1, 8)).toISOString();
-    await this.store.updateDelivery(record.id, { status: terminal ? "failed" : "queued", nextAttemptAt, lastError: error.slice(0, 500), responseStatus: responseStatus ?? null, responseSummary: summary ?? null, updatedAt: this.store.timestamp() });
-    if (terminal) await this.store.appendEvent("delivery.failed", { delivery_id: record.id, business_system_id: subscription.businessSystemId, project_id: subscription.projectId, status: "failed", event_id: record.eventId });
-    else setTimeout(async () => { const current = await this.getDelivery(record.id); if (current?.status === "queued") void this.deliver(current); }, Math.min(subscription.backoffSeconds * 1000 * 2 ** Math.min(attempt - 1, 8), 60_000));
+  async remove(id: string) { return this.store.deleteDeliveryWebhook(id); }
+  async listDeliveries(subscriptionId?: string) { return (await this.store.listDeliveries(subscriptionId)).map((row) => this.delivery(row)); }
+  async getDelivery(id: string) { const row = await this.store.getDelivery(id); return row ? this.delivery(row) : undefined; }
+
+  async retry(id: string) {
+    const changed = await this.store.retryDelivery(id);
+    const record = await this.getDelivery(id);
+    if (changed && record) this.startDelivery(record);
+    return record;
+  }
+
+  async cancel(id: string) {
+    if (await this.store.cancelDelivery(id)) this.inFlight.get(id)?.controller.abort();
+    return this.getDelivery(id);
+  }
+
+  private async enqueue(event: Event): Promise<void> {
+    const aliases: Record<string, DeliveryEventType> = {
+      "business-run.created": "run.created", "business.run.retried": "run.created",
+      "business-run.completed": "run.completed", "business-run.failed": "run.failed",
+      "business.improvement.created": "improvement.created", "improvement.planned": "improvement.created",
+    };
+    const type = aliases[event.type] ?? event.type;
+    if (!allowed.has(type) || type === "delivery.completed" || type === "delivery.failed") return;
+    const data = event.data && typeof event.data === "object" && !Array.isArray(event.data) ? event.data as Record<string, unknown> : {};
+    const systemId = data.businessSystemId ?? data.business_system_id;
+    if (typeof systemId !== "string") return;
+    const subscriptions = (await this.store.listEventDeliveryWebhooks(systemId, event)).map((row) => this.subscription(row))
+      .filter(({ eventTypes }) => eventTypes.includes(type as DeliveryEventType));
+    if (!subscriptions.length) return;
+    const runId = data.runId ?? data.run_id;
+    const projectId = data.projectId ?? data.project_id;
+    const refs = (key: string) => Array.isArray(data[key]) ? data[key].filter((ref): ref is string => typeof ref === "string").slice(0, 100) : [];
+    const isRunResult = type === "run.completed" || type === "run.failed";
+    const outputs = new Set(isRunResult ? refs("outputs") : []);
+    if (type === "run.completed" && typeof runId === "string" && outputs.size < 100) {
+      // Before terminal events carried all outputs, they held the final unit's outputs only.
+      const run = await this.store.getBusinessRun(runId);
+      if (run?.businessSystemId === systemId && run.status === "completed") {
+        for (const unit of await this.store.listUnitRuns(runId)) {
+          for (const ref of unit.outputs) outputs.add(ref);
+        }
+      }
+    }
+    const resolved = (await this.store.resolveBusinessMaterialRefs(systemId, [...outputs].slice(0, 100)))
+      .flatMap(({ ref, record }) => record ? [{ ref, record }] : []);
+
+    for (const subscription of subscriptions) {
+      const records = subscription.projectId ? resolved.filter(({ record }) => record.projectId === subscription.projectId) : resolved;
+      if (subscription.projectId && subscription.projectId !== projectId && (projectId !== undefined || !records.length)) continue;
+      const id = this.store.uuid();
+      const unique = (values: string[]) => [...new Set(values)].slice(0, 100);
+      const payload = {
+        schema: "mao.delivery-event/1", event_id: event.id, event_type: type, occurred_at: event.createdAt,
+        business_system_id: systemId, project_id: projectId ?? subscription.projectId, run_id: runId, status: data.status, delivery_id: id,
+        artifact_refs: unique([...refs("artifact_refs"), ...records.filter(({ record }) => record.recordType === "artifact").map(({ ref }) => ref)]),
+        material_refs: unique([...refs("material_refs"), ...records.filter(({ record }) => record.recordType === "material").map(({ ref }) => ref)]),
+        file_refs: unique([...refs("file_refs"), ...records.flatMap(({ record }) => record.files?.map(({ ref }) => ref) ?? [])]),
+        lineage: unique([...refs("lineage"), ...records.flatMap(({ record }) => record.lineage ?? [])]),
+      };
+      const now = this.store.timestamp();
+      await this.store.createDelivery({ id, subscriptionId: subscription.id, eventId: event.id, eventType: type, payload: JSON.stringify(payload), createdAt: now, updatedAt: now });
+    }
+  }
+
+  private startDelivery(record: DeliveryRecord): void {
+    if (this.closed || this.inFlight.has(record.id) || this.inFlight.size >= 16) return;
+    const controller = new AbortController();
+    const task = this.deliver(record, controller).catch(() => {
+      // A failed settlement leaves its claim recoverable when the lease expires.
+    }).finally(() => { this.inFlight.delete(record.id); });
+    this.inFlight.set(record.id, { controller, task });
+  }
+
+  private async deliver(record: DeliveryRecord, controller: AbortController): Promise<void> {
+    const subscription = await this.get(record.subscriptionId);
+    if (!subscription?.enabled || controller.signal.aborted) return;
+    const eventData = { delivery_id: record.id, business_system_id: subscription.businessSystemId, project_id: subscription.projectId, event_id: record.eventId };
+    if (record.attempts >= subscription.maxAttempts) {
+      await this.store.failExhaustedDelivery(record.id, eventData);
+      return;
+    }
+    // Read the credential before owning a lease, since the provider has its own timeout.
+    const secret = await this.secrets.get(subscription.secretRef).catch(() => undefined);
+    if (controller.signal.aborted) return;
+    const token = this.store.uuid();
+    const claimUntil = new Date(this.store.clock.now().getTime() + (subscription.timeoutSeconds + 30) * 1000).toISOString();
+    const claimed = await this.store.claimDelivery(record.id, token, claimUntil);
+    if (!claimed) return;
+    const attempt = Number(claimed.attempts);
+    const fail = (error: string, responseStatus?: number, summary?: string) => {
+      const terminal = attempt >= subscription.maxAttempts;
+      const delay = subscription.backoffSeconds * 1000 * 2 ** Math.min(attempt - 1, 8);
+      const nextAttemptAt = terminal ? undefined : new Date(this.store.clock.now().getTime() + delay).toISOString();
+      return this.store.settleDelivery(record.id, token, { status: terminal ? "failed" : "queued", nextAttemptAt, error, responseStatus, summary }, eventData);
+    };
+    if (!secret) {
+      await fail("delivery secret is unavailable");
+      return;
+    }
+    const body = JSON.stringify(this.delivery(claimed).payload);
+    const timestamp = String(Math.floor(this.store.clock.now().getTime() / 1000));
+    const headers: Record<string, string> = { "content-type": "application/json", "x-mao-event-id": record.eventId, "x-mao-timestamp": timestamp };
+    if (subscription.authKind === "hmac-sha256") headers["x-mao-signature"] = `sha256=${createHmac("sha256", secret).update(`${timestamp}.${body}`).digest("hex")}`;
+    else headers.authorization = `Bearer ${secret}`;
+    const timer = setTimeout(() => controller.abort(), subscription.timeoutSeconds * 1000);
+    let outcome: { status: number; ok: boolean; summary: string };
+    try {
+      controller.signal.throwIfAborted();
+      const response = await this.fetcher(subscription.targetUrl, { method: "POST", headers, body, signal: controller.signal });
+      const summary = redact((await response.text()).replaceAll(secret, "[REDACTED]").replace(/[\r\n]+/g, " ")).slice(0, 500);
+      outcome = { status: response.status, ok: response.ok, summary };
+    } catch {
+      await fail(controller.signal.aborted ? "delivery request interrupted" : "delivery request failed");
+      return;
+    } finally {
+      clearTimeout(timer);
+    }
+    if (outcome.ok) await this.store.settleDelivery(record.id, token, { status: "delivered", responseStatus: outcome.status, summary: outcome.summary }, eventData);
+    else await fail(`HTTP ${outcome.status}`, outcome.status, outcome.summary);
   }
 }

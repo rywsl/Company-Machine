@@ -83,6 +83,9 @@ export class IngressService {
     const idempotencyKey = request.headers.get("idempotency-key") ?? externalId;
     const existing = this.options.store.findIngressRequest(route.id, idempotencyKey, externalId);
     if (existing) {
+      if (existing.status === "rejected") {
+        return { response: reply({ code: "INGRESS_PAYLOAD_INVALID", request_id: existing.id }, 422), request: existing, duplicate: true };
+      }
       const state = this.options.store.updateIngressRequest(existing.id, { status: "duplicate" }) ?? existing;
       return { response: this.acceptedResponse(state, true), request: state, duplicate: true };
     }
@@ -218,6 +221,7 @@ export class AsyncIngressService {
   }
 
   private duplicateResponse(request: IngressRequest) {
+    if (request.status === "rejected") return reply({ code: "INGRESS_PAYLOAD_INVALID", request_id: request.id }, 422);
     return reply({ accepted: true, duplicate: true, request_id: request.id, material_ref: request.materialRef ?? null,
       run_id: request.runId ?? null, status: "duplicate", status_url: "/api/async/ingress/" + request.id }, 200);
   }

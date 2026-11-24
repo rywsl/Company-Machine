@@ -5,6 +5,9 @@ import { tmpdir } from "node:os";
 import { BunMysqlStateProvider, BunPostgresStateProvider, BunSqliteStateProvider, type BunSqlClient } from "../src/storage-bun-sql";
 import { AsyncProviderStateDatabase } from "../src/state-database";
 import { closeAsyncStorage, createAsyncStorageProviders } from "../src/storage-factory";
+import { AsyncRunRepository } from "../src/legacy/async-runs";
+import { AsyncWarehouse } from "../src/legacy/async-warehouse";
+import { CounterIds, FakeClock } from "../src/legacy/foundation";
 
 class FakeSql implements BunSqlClient {
   readonly options = { max: 4, idleTimeout: 30_000 };
@@ -135,6 +138,28 @@ test("Bun MySQL provider quotes reserved label columns without changing DDL keyw
   expect(fake.queries.at(-1)?.sql).toContain("`value` TEXT NOT NULL");
   expect(fake.queries.at(-1)?.sql).toContain("`at` TEXT NOT NULL");
   expect(fake.queries.at(-1)?.sql).toContain("PRIMARY KEY(bean_id,`key`)");
+});
+
+test("fresh MySQL async Run and Warehouse schemas bound indexed identifiers", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-mysql-index-schema-"));
+  const fake = new FakeSql();
+  const provider = new BunMysqlStateProvider({ dsn: "mysql://user:password@localhost/db", client: fake });
+  const database = AsyncProviderStateDatabase.from(provider);
+  const clock = new FakeClock();
+  const ids = new CounterIds();
+  try {
+    await AsyncRunRepository.open(database, clock, ids);
+    await AsyncWarehouse.open(root, database, clock, ids);
+    const schema = (table: string) => fake.queries.find(({ sql }) => sql.startsWith("CREATE TABLE IF NOT EXISTS " + table + " ("))?.sql;
+    for (const table of ["run_nodes", "run_node_jobs", "run_plan_attachments", "events"]) {
+      expect(schema(table)).toContain("run_id VARCHAR(255)");
+    }
+    expect(schema("bean_labels")).toContain("PRIMARY KEY(bean_id,`key`)");
+    expect(schema("bean_labels")).toContain("`key` VARCHAR(255) NOT NULL");
+  } finally {
+    await database.close();
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("Bun MySQL provider translates quoted commit identifiers", async () => {

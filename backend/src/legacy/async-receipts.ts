@@ -76,12 +76,15 @@ export class AsyncReceiptRepository {
       CREATE TABLE IF NOT EXISTS receipts (
         id VARCHAR(255) PRIMARY KEY, station_name VARCHAR(255) NOT NULL, station VARCHAR(255) NOT NULL,
       idempotency_key TEXT NOT NULL, idempotency_digest VARCHAR(64), job_id VARCHAR(255) NOT NULL, run_id VARCHAR(255), inputs TEXT NOT NULL,
-        status VARCHAR(32) NOT NULL, target TEXT, locator TEXT NOT NULL, items TEXT NOT NULL, note TEXT,
+         status VARCHAR(32) NOT NULL, target TEXT, locator TEXT NOT NULL DEFAULT '{}', items TEXT NOT NULL DEFAULT '[]', note TEXT,
         verify_method VARCHAR(255) NOT NULL, verify_detail TEXT, verified_at VARCHAR(64), voided_by VARCHAR(255), void_reason TEXT,
         created_at TEXT NOT NULL, updated_at TEXT NOT NULL
       );
     `;
-    for (const statement of splitSqlScript(this.db.dialect === "mysql" ? schema.replace(/\bTEXT\b/g, "LONGTEXT") : schema)) await this.db.exec(statement);
+    const schemaSql = this.db.dialect === "mysql"
+      ? schema.replace(/\bTEXT\b/g, "LONGTEXT").replace(/LONGTEXT NOT NULL DEFAULT ('[^']*')/g, "LONGTEXT NOT NULL DEFAULT ($1)")
+      : schema;
+    for (const statement of splitSqlScript(schemaSql)) await this.db.exec(statement);
     await this.db.exec("CREATE TABLE IF NOT EXISTS async_receipt_claims (digest VARCHAR(64) PRIMARY KEY, receipt_id VARCHAR(255) NOT NULL UNIQUE)");
     if (!(await asyncTableColumns(this.db, "receipts")).has("idempotency_digest")) {
       try { await this.db.exec("ALTER TABLE receipts ADD COLUMN idempotency_digest VARCHAR(64)"); }

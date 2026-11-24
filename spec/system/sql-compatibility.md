@@ -14,7 +14,7 @@ Repository 依赖 `AsyncStateDatabase`、同步 `StateDatabase` 和 Provider 的
 
 ## 4. 数据格式
 
-兼容性报告使用 `mao.sql-compatibility/1`，只包含 provider、版本、迁移摘要、迁移后的表和索引计数、测试计数、安全状态和失败码，不包含 DSN 或凭据。表和索引统计在迁移完成后读取，不能用迁移前的空库计数代替。
+兼容性报告使用 `mao.sql-compatibility/1`，包含 provider、版本、迁移摘要、启动前表数、异步服务启动结果、迁移后的表和索引计数、测试计数、安全状态和失败码，不包含 DSN 或凭据。表和索引统计在迁移完成后读取，不能用迁移前的空库计数代替。
 
 ## 5. 行为
 
@@ -22,7 +22,7 @@ Repository 只创建固定 SQL 模板与参数数组。SQLite、PostgreSQL 和 M
 
 异步迁移只忽略目标 provider 明确报告的“列或索引已经存在”结果。连接断开、权限错误、语法错误、锁超时和其他迁移异常必须向上返回，不能被初始化代码吞掉。重复初始化通过重新执行 schema 并由 provider `verify()` 校验来证明幂等性。
 
-`tools/sql-compatibility-harness.ts --database sqlite|postgres|mysql|all` 运行真实数据库路径。SQLite 使用 Bun.SQL 内存数据库，PostgreSQL 和 MySQL 使用 `MAO_POSTGRES_DSN` 与 `MAO_MYSQL_DSN`，并要求分别设置 `MAO_POSTGRES_IMAGE_DIGEST` 与 `MAO_MYSQL_IMAGE_DIGEST`。Harness 在初始化后重复执行 schema 初始化，并调用 provider verify，证明重复迁移和连接校验都成功。Legacy smoke 每次使用新的幂等键和回执键，因此可以在保留历史数据的远程数据库上重复运行，不依赖清空用户数据。报告中的 `database_version` 来自实际数据库版本，`image_digest` 记录固定测试镜像摘要，`migration_version` 标识已验证的活动 schema，`migration_digest` 是活动迁移源码摘要。Harness 覆盖业务系统、项目、Artifact、Material、BusinessRun、幂等键、事件追加、并发序号分配、HMAC Ingress、Ingress 重放保护、Delivery Webhook、交付回执，以及 Promise-only `AsyncRunRepository`、`AsyncWarehouse`、`AsyncReceiptRepository`、`AsyncApprovalRepository`、`AsyncSchedulerRepository`、`AsyncLineRunner`、已编译 Planner 附加计划和 `AsyncJobCache` 的 Job/Run、Bean/CAS、封存、血缘、物化、调度、审批、缓存和摘要校验。异步动态路径包含 Map 的展开、`max_parallel`、恢复和聚合，Subline 的父子 Run 结算，Until 的持久化迭代和重启恢复，Planner 的冻结计划挂接。Ingress 还覆盖 Bearer 二进制 CAS 摄入和文件摘要校验，Delivery Webhook 覆盖失败队列、手动重试和签名交付。Harness 还验证 Registry 脚本工位从入队到封存输出的执行，以及事务回滚后无残留写入。Harness 输出迁移摘要、schema 统计、安全检查和业务路径计数，每个数据库应通过 53 项测试和 52 条业务路径。缺失或不可用的真实 provider 使命令失败，`skipped` 保持为零。
+`tools/sql-compatibility-harness.ts --database sqlite|postgres|mysql|all` 运行真实数据库路径。SQLite 使用临时 Bun.SQL 文件数据库，PostgreSQL 和 MySQL 使用 `MAO_POSTGRES_DSN` 与 `MAO_MYSQL_DSN`，并要求分别设置 `MAO_POSTGRES_IMAGE_DIGEST` 与 `MAO_MYSQL_IMAGE_DIGEST`。Harness 先运行异步服务启动入口，读取 HTTP /healthz，再开启后续数据库验证。报告中的 async_startup.initial_tables 记录启动前的表数，零表示本次验证了空库首次建表。异步服务启动先于同步 Legacy smoke，后续重新连接并执行 schema 初始化和 provider verify。Legacy smoke 每次使用新的幂等键和回执键，因此可以在保留历史数据的远程数据库上重复运行，不依赖清空用户数据。报告中的 `database_version` 来自实际数据库版本，`image_digest` 记录固定测试镜像摘要，`migration_version` 标识已验证的活动 schema，`migration_digest` 是活动迁移源码摘要。Harness 覆盖业务系统、项目、Artifact、Material、BusinessRun、幂等键、事件追加、并发序号分配、HMAC Ingress、Ingress 重放保护、Delivery Webhook、交付回执，以及 Promise-only `AsyncRunRepository`、`AsyncWarehouse`、`AsyncReceiptRepository`、`AsyncApprovalRepository`、`AsyncSchedulerRepository`、`AsyncLineRunner`、已编译 Planner 附加计划和 `AsyncJobCache` 的 Job/Run、Bean/CAS、封存、血缘、物化、调度、审批、缓存和摘要校验。异步动态路径包含 Map 的展开、`max_parallel`、恢复和聚合，Subline 的父子 Run 结算，Until 的持久化迭代和重启恢复，Planner 的冻结计划挂接。Ingress 还覆盖 Bearer 二进制 CAS 摄入和文件摘要校验，Delivery Webhook 覆盖失败队列、手动重试和签名交付。Harness 还验证 Registry 脚本工位从入队到封存输出的执行，以及事务回滚后无残留写入。Harness 输出迁移摘要、schema 统计、安全检查和业务路径计数，每个数据库应通过 54 项测试和 52 条业务路径。缺失或不可用的真实 provider 使命令失败，`skipped` 保持为零。
 
 当宿主没有 `psql` 或 `mysql` CLI 时，Harness 会在检测到已运行的 Podman 容器后，为同步 Legacy 兼容边界生成受控的 argv 前缀。默认容器名为 `mao-sql-pg` 与 `mao-sql-mysql`，也可以通过 `MAO_POSTGRES_CONTAINER`、`MAO_MYSQL_CONTAINER` 或显式 `MAO_*_COMMAND_PREFIX` 覆盖。容器不存在时仍按 `PROVIDER_UNAVAILABLE` 失败，不能把异步路径通过当作同步 Legacy 的兼容性证明。同步 Legacy smoke 还会在同一 provider 上运行真实 `Runner`、`LineRunner` 和 Sink 回执路径，使用仓库内固定脚本 fixture，不以伪造的 Job 状态替代执行结果。
 

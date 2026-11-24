@@ -10,6 +10,7 @@ test("SQL compatibility harness runs the SQLite business path and reports securi
   expect(report.business_paths.passed).toBeGreaterThan(0);
   expect(report.migration_version).toBe(1);
   expect(report.database_version).not.toBe("connected");
+  expect(report.async_startup).toEqual({ initial_tables: 0, status: "ready" });
 });
 
 test("SQL compatibility harness fails closed when PostgreSQL is unavailable", async () => {

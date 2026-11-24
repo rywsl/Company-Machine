@@ -77,17 +77,18 @@ export class AsyncWarehouse {
 
   async init(): Promise<void> {
     await mkdir(join(this.root, "cas"), { recursive: true });
+    const sealId = this.db.dialect === "mysql" ? "BIGINT AUTO_INCREMENT" : this.db.dialect === "postgres" ? "BIGSERIAL" : "TEXT";
     const schema = `
       CREATE TABLE IF NOT EXISTS beans (id TEXT PRIMARY KEY, type TEXT NOT NULL, meta_json TEXT NOT NULL, facts_json TEXT NOT NULL, sealed INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, expired_at TEXT);
       CREATE TABLE IF NOT EXISTS payload_files (bean_id TEXT NOT NULL, path TEXT NOT NULL, digest TEXT NOT NULL, size INTEGER NOT NULL, media_type TEXT NOT NULL, position INTEGER, PRIMARY KEY(bean_id,path));
-      CREATE TABLE IF NOT EXISTS seals (id TEXT PRIMARY KEY, bean_id TEXT NOT NULL, job_id TEXT, report_digest TEXT NOT NULL, facts_json TEXT NOT NULL, sealed_at TEXT NOT NULL, UNIQUE(bean_id, report_digest, job_id));
+      CREATE TABLE IF NOT EXISTS seals (id ${sealId} PRIMARY KEY, bean_id TEXT NOT NULL, job_id TEXT, report_digest TEXT NOT NULL, facts_json TEXT NOT NULL, sealed_at TEXT NOT NULL, UNIQUE(bean_id, report_digest, job_id));
       CREATE TABLE IF NOT EXISTS lineage (job_id TEXT NOT NULL, direction TEXT NOT NULL, port TEXT NOT NULL, ordinal INTEGER NOT NULL, bean_id TEXT NOT NULL, PRIMARY KEY(job_id,direction,port,ordinal));
       CREATE TABLE IF NOT EXISTS bean_labels (bean_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, set_by TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY(bean_id,key));
       CREATE TABLE IF NOT EXISTS warehouse_sequences (name TEXT PRIMARY KEY, value BIGINT NOT NULL);
     `;
     const schemaSql = this.db.dialect === "mysql"
       ? schema.replace(/\bTEXT\b/g, "LONGTEXT")
-        .replace(/\b(id|bean_id|type|path|digest|job_id|report_digest|created_at|sealed_at|set_by|name|direction|port|media_type)\s+LONGTEXT\b/gi, "$1 VARCHAR(255)")
+        .replace(/\b(id|bean_id|type|path|digest|job_id|report_digest|created_at|sealed_at|key|set_by|name|direction|port|media_type)\s+LONGTEXT\b/gi, "$1 VARCHAR(255)")
         .replace(/CREATE INDEX IF NOT EXISTS /g, "CREATE INDEX ")
       : schema;
     for (const statement of splitSqlScript(schemaSql)) await this.db.exec(statement);
