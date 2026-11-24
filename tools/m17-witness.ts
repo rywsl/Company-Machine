@@ -287,19 +287,22 @@ function isolateEnvironment(root: string): NodeJS.ProcessEnv {
     GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: join(root, "empty-git-config") };
 }
 
-async function localAddress(stdout: ReadableStream<Uint8Array>) {
+async function localAddress(stdout: ReadableStream<Uint8Array>, exited: Promise<number>) {
   const reader = stdout.getReader();
+  const startupDecoder = new TextDecoder("utf-8", { fatal: true });
   let stdoutText = "";
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(() => reject(new WitnessError("execution", "serve", "startup-timeout")), 20_000);
+    // The server announces its address only after opening the stores and recovering queued work.
+    timer = setTimeout(() => reject(new WitnessError("execution", "serve", "startup-timeout")), 60_000);
   });
+  const earlyExit = exited.then(() => failure("execution", "serve", "process-exited-before-listening"));
   try {
     for (;;) {
-      const chunk = await Promise.race([reader.read(), timeout]);
-      if (chunk.done) failure("execution", "serve", "process-exited-before-listening");
-      stdoutText += textDecoder.decode(chunk.value, { stream: true });
-      const match = /^backend listening on (http:\/\/127\.0\.0\.1:\d+\/)\r?$/m.exec(stdoutText);
+      const chunk = await Promise.race([reader.read(), earlyExit, timeout]);
+      if (chunk.done) return await Promise.race([earlyExit, timeout]);
+      stdoutText += startupDecoder.decode(chunk.value, { stream: true });
+      const match = /^backend listening on (http:\/\/127\.0\.0\.1:\d+\/)\r?\n/m.exec(stdoutText);
       if (match) return new URL(match[1]!);
       if (stdoutText.length > 4096) failure("execution", "serve", "invalid-startup-output");
     }
@@ -419,7 +422,7 @@ export async function runM17ProtocolWitness(path: string, destination: string) {
       cwd: sourceRoot, env, stdout: "pipe", stderr: "ignore",
     });
     try {
-      const url = await localAddress(server.stdout);
+      const url = await localAddress(server.stdout, server.exited);
       const health = await fetch(new URL("/healthz", url), { signal: AbortSignal.timeout(5000) });
       if (!health.ok) failure("execution", "serve", "health-unavailable");
       await health.arrayBuffer();
