@@ -322,6 +322,7 @@ export class AsyncBusinessStore {
         UNIQUE(subscription_id, event_id)
       );
       CREATE INDEX IF NOT EXISTS foreman_outbox_queue ON foreman_outbox(status, queue_seq, id);
+      CREATE INDEX IF NOT EXISTS async_talk_history ON business_talk_messages(created_at,id);
       CREATE INDEX IF NOT EXISTS async_improvement_system ON improvement_requests(business_system_id,created_at,id);
       CREATE INDEX IF NOT EXISTS async_improvement_target_run ON improvement_requests(target_run_id${this.dbDialect === "mysql" ? "(255)" : ""});
       CREATE INDEX IF NOT EXISTS async_revision_target ON runtime_revisions(business_system_id,target_kind,target_id,created_at,id);
@@ -1554,6 +1555,30 @@ export class AsyncBusinessStore {
       ? await this.db.query("SELECT * FROM business_talk_messages ORDER BY created_at,id").all()
       : (await this.db.query("SELECT * FROM business_talk_messages ORDER BY created_at DESC,id DESC LIMIT ?").all(limit)).reverse();
     return rows.map((row: any) => ({ id: row.id, role: row.role, body: row.body, metadata: parseJson(row.metadata), createdAt: row.created_at }));
+  }
+
+  async listForemanTalkHistory(scope: { projectId?: string; systemId?: string; excludeMessageId: string }): Promise<Array<Pick<TalkMessage, "role" | "body">>> {
+    type TalkHistoryRow = { id: string; created_at: string; metadata: string; role: string; body: string };
+    const history: Array<Pick<TalkMessage, "role" | "body">> = [];
+    const pageSize = 64;
+    const first = this.db.query<TalkHistoryRow>(`SELECT id,created_at,metadata,role,body FROM business_talk_messages
+      WHERE id<>? ORDER BY created_at DESC,id DESC LIMIT ?`);
+    const next = this.db.query<TalkHistoryRow>(`SELECT id,created_at,metadata,role,body FROM business_talk_messages
+      WHERE id<>? AND (created_at<? OR (created_at=? AND id<?)) ORDER BY created_at DESC,id DESC LIMIT ?`);
+    let page = await first.all(scope.excludeMessageId, pageSize);
+    for (;;) {
+      for (const row of page) {
+        const metadata = parseJson(row.metadata);
+        const matches = scope.projectId ? metadata.project_id === scope.projectId
+          : scope.systemId ? metadata.business_system_id === scope.systemId : !metadata.project_id && !metadata.business_system_id;
+        if (!matches) continue;
+        history.push({ role: row.role, body: row.body });
+        if (history.length === 12) return history.reverse();
+      }
+      if (page.length < pageSize) return history.reverse();
+      const cursor = page[page.length - 1];
+      page = await next.all(scope.excludeMessageId, cursor.created_at, cursor.created_at, cursor.id, pageSize);
+    }
   }
 
   async enqueueForemanTalk(input: { role?: string; body: string; metadata?: Record<string, unknown> }, improvement?: ImprovementDraft): Promise<{ message: TalkMessage; envelope: ForemanEnvelope; events: Event[]; improvement?: ImprovementRequest }> {

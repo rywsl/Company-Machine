@@ -17,6 +17,7 @@ import { materialInputRoot, materialOutputRoot, type MaterialInputMount } from "
 import { randomUuid, SystemClock, type Clock } from "./legacy/foundation";
 import { operatorMailboxEnv, operatorMailboxTarget, platformContractEnv, platformContractTarget } from "./platform-contract";
 import { stageZCodeProfile, zcodeCliPrefix, zcodeNativeRequirement } from "./zcode-harness";
+import { deepSeekContainerHome, openDeepSeekOperatorCheckpoint, type DeepSeekOperatorCheckpoint } from "./deepseek-checkpoint";
 
 export const harnessControlPlaneRoot = resolve(import.meta.dir, "../..");
 
@@ -54,6 +55,7 @@ export interface HarnessSessionRequest {
   resumeId?: string;
   requireSessionResume?: boolean;
   containerImage?: string;
+  deepSeekOperatorCheckpoint?: DeepSeekOperatorCheckpoint;
   pullPolicy?: "never";
   network?: "none" | "egress" | "bridge";
   egressBaseUrl?: string;
@@ -105,7 +107,7 @@ export type OfficialProcess = {
   kill(): void | Promise<void>;
 };
 
-type SpawnOptions = Pick<HarnessSessionRequest, "cwd" | "containerImage" | "pullPolicy" | "network" | "egressBaseUrl" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles">
+type SpawnOptions = Pick<HarnessSessionRequest, "cwd" | "containerImage" | "deepSeekOperatorCheckpoint" | "pullPolicy" | "network" | "egressBaseUrl" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles">
   & { env: Record<string, string>; stdout: "pipe"; stdin?: "pipe"; piModelsFile?: string; zcodeModel?: string };
 type HarnessRelay = Awaited<ReturnType<typeof prepareHarnessEgress>>;
 export type OfficialSpawn = (argv: string[], options: SpawnOptions) => OfficialProcess | Promise<OfficialProcess>;
@@ -545,7 +547,7 @@ function materialMountPath(path: string) {
 
 function processCommand(
   argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "pullPolicy" | "network" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles" | "piModelsFile">,
-  relay?: HarnessRelay, containerName?: string,
+  relay?: HarnessRelay, containerName?: string, checkpoint?: ReturnType<typeof openDeepSeekOperatorCheckpoint>,
 ) {
   const hostEnv = ((globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {});
   const env: Record<string, string> = {};
@@ -563,7 +565,7 @@ function processCommand(
   if (image && network === "egress" && !relay) throw new Error("Harness egress requires a verified isolated relay");
   const scratch = options.trustedForeman
     ? { HOME: "/root", XDG_CONFIG_HOME: "/root/.config", XDG_CACHE_HOME: "/root/.cache" }
-    : { HOME: "/tmp", XDG_CONFIG_HOME: "/tmp/.config", XDG_CACHE_HOME: "/tmp/.cache" };
+    : { HOME: "/tmp", XDG_CONFIG_HOME: "/tmp/.config", XDG_CACHE_HOME: "/tmp/.cache", ...(checkpoint ? { DSH_HOME: deepSeekContainerHome } : {}) };
   const envNames = Object.keys(configured).filter((name) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && !Object.hasOwn(scratch, name));
   if (image) for (const name of envNames) env[name] = configured[name];
   else Object.assign(env, configured);
@@ -571,6 +573,7 @@ function processCommand(
     ? resolveKiriClient()
     : undefined;
   const mounts: string[] = [];
+  if (checkpoint) mounts.push("--mount", `type=bind,source=${checkpoint.source},target=${deepSeekContainerHome}/sessions`);
   if (options.piModelsFile !== undefined) {
     if (!image || !supportsLocalProjectMounts()) throw new Error(piContainerMountRequirement);
     if (!materialMountPath(options.piModelsFile)?.isFile()) throw new Error("Pi model configuration requires a canonical local file");
@@ -653,7 +656,8 @@ function processCommand(
       ...workspaceTmpfs,
       "--network", relay?.network ?? (network === "none" ? "none" : "bridge"),
       ...(options.trustedForeman ? ["--user", "0:0"] : ["--user", "10001:10001", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only"]),
-      ...(containerName ? ["--name", containerName] : []), ...(relay || options.pullPolicy === "never" ? ["--pull=never"] : []),
+      ...(containerName ? ["--name", containerName] : []), ...(checkpoint ? ["--label", checkpoint.label] : []),
+      ...(relay || options.pullPolicy === "never" ? ["--pull=never"] : []),
       ...mounts, ...envFlags, ...scratchFlags, "--workdir", "/workspace", relay?.image ?? image, ...argv,
     ]
     : argv;
@@ -685,6 +689,13 @@ export async function spawnOfficialProcess(
   const needsRelay = image !== undefined && effectiveOptions.network === "egress";
   validateImage(image);
   if (options.pullPolicy === "never" && (!image || needsRelay)) throw new Error("Local-only Harness launches require a fixed image without relay egress");
+  let checkpoint: ReturnType<typeof openDeepSeekOperatorCheckpoint> | undefined;
+  if (options.deepSeekOperatorCheckpoint && supportsLocalProjectMounts()) {
+    if (!image || options.trustedForeman || basename(argv[0] ?? "") !== "deepseek-harness") {
+      throw new Error("Invalid DeepSeek Operator session storage scope");
+    }
+    checkpoint = openDeepSeekOperatorCheckpoint(options.deepSeekOperatorCheckpoint);
+  }
   const temporaryConfig: TemporaryHarnessConfig | undefined = options.zcodeModel !== undefined
     ? stageZCodeProfile(options.zcodeModel, options.env, join(harnessControlPlaneRoot, ".factory"))
     : preparePiConfig(argv, effectiveOptions) ?? prepareNativeKimiConfig(argv, effectiveOptions);
@@ -697,24 +708,27 @@ export async function spawnOfficialProcess(
     const resolvedImage = image && initial && options.pullPolicy !== "never" ? await ensureContainerImage(image, initial.engine, initial.engineEnv) : image;
     const launchOptions = { ...configuredOptions, containerImage: resolvedImage };
     relay = needsRelay && resolvedImage ? await prepareEgress(resolvedImage, effectiveOptions.egressBaseUrl) : undefined;
-    const containerName = relay?.name ?? (resolvedImage ? `mao-harness-${randomUuid()}` : undefined);
-    const { command, env, engine, engineEnv, redactions } = processCommand(argv, launchOptions, relay, containerName);
+    const containerName = checkpoint?.name ?? relay?.name ?? (resolvedImage ? `mao-harness-${randomUuid()}` : undefined);
+    const { command, env, engine, engineEnv, redactions } = processCommand(argv, launchOptions, relay, containerName, checkpoint);
     // The npm batch wrapper can interfere with prompts containing newlines.
     const claude = !image && process.platform === "win32" && command[0] === "claude"
       ? windowsClaudeExecutable(Bun.which("claude"))
       : undefined;
     const launch = claude ? [claude, ...command.slice(1)] : windowsHarnessCommand(command, env, image);
+    await checkpoint?.beforeLaunch(engine, engineEnv);
     const child = bun.spawn(launch, { cwd: options.cwd, env, stdout: options.stdout, stdin: options.stdin ?? "ignore", stderr: "pipe" });
     let cleanup: Promise<void> | undefined;
     const removeContainer = () => cleanup ??= (async () => {
       try {
-        if (relay) await relay.close();
+        if (checkpoint) await checkpoint.close(engine, engineEnv);
+        else if (relay) await relay.close();
         else if (containerName) await runCommand([...engine, "rm", "-f", containerName], { timeoutMs: 15_000, env: engineEnv });
       } finally {
+        if (checkpoint) await relay?.close();
         temporaryConfig?.cleanup();
       }
     })().catch(() => { /* The engine can disappear during app shutdown. */ });
-    if (relay) void (child.exited as Promise<number>).finally(removeContainer).catch(() => {});
+    if (relay || checkpoint) void (child.exited as Promise<number>).finally(removeContainer).catch(() => {});
     else if (temporaryConfig) void (child.exited as Promise<number>).finally(temporaryConfig.cleanup).catch(() => {});
     const stdin = child.stdin && typeof child.stdin.write === "function" ? {
       write: async (data: Uint8Array) => { await child.stdin.write(data); await child.stdin.flush?.(); },

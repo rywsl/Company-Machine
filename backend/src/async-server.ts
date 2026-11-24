@@ -271,7 +271,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   const mailboxRequests = new WeakSet<Request>();
   const deliveryPromise = storePromise.then((store) => new AsyncDeliveryWebhookManager(store, storage.secret));
   const dispatchersPromise: Promise<AsyncDispatchers> = Promise.all([storePromise, kernelPromise]).then(([store, kernel]) => options.dispatchers ?? createAsyncDispatchers({
-    store, cwd: options.cwd, spawn: options.spawn, acpSpawn: options.acpSpawn,
+    store, cwd: options.cwd, spawn: options.spawn, acpSpawn: options.acpSpawn, deepSeekCheckpointRoot: asyncRoot,
     ensureRuntime, readSecret: options.readSecret ?? ((ref) => storage.secret.get(ref)),
     prepareSources,
     foremanFetch: (request) => {

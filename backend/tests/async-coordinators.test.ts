@@ -3,7 +3,11 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createAsyncApp } from "../src/async-server";
-import { AsyncOperatorCoordinator } from "../src/async-coordinators";
+import { AsyncForemanCoordinator, AsyncOperatorCoordinator } from "../src/async-coordinators";
+import { AsyncBusinessStore } from "../src/async-db";
+import { FakeClock } from "../src/legacy/foundation";
+import { AsyncProviderStateDatabase } from "../src/state-database";
+import { BunSqliteStateProvider } from "../src/storage-bun-sql";
 import { createMaterialFileStage } from "../src/material-files";
 
 function processFor(lines: string[]) {
@@ -60,6 +64,55 @@ test("missing Foreman profile leaves a durable queued turn for later resume", as
   } finally {
     await app.shutdown();
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("async Foreman keeps the latest scoped history across unrelated global activity", async () => {
+  const clock = new FakeClock(new Date("2026-11-25T00:00:00.000Z"));
+  let nextId = 0;
+  const store = await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" })), {
+    clock, uuid: () => "fixture-" + String(++nextId).padStart(5, "0"),
+  });
+  let task = "";
+  const foreman = new AsyncForemanCoordinator({ store, spawn: (argv) => {
+    task = argv.at(-1) ?? "";
+    return processFor([JSON.stringify({ type: "result", result: "done" })]);
+  } });
+  try {
+    await store.saveHarnessProfile({ role: "foreman", runtime: "claude-code", model: "fixture" });
+    const system = await store.createBusinessSystem({ name: "Target system" });
+    const project = await store.createProject({ name: "Target project", businessSystemId: system.id });
+    const sibling = await store.createProject({ name: "Sibling project", businessSystemId: system.id });
+    const sameProject = { project_id: project.id, business_system_id: system.id };
+    for (let n = 0; n < 14; n++) {
+      // Older messages may have a project binding without a system binding.
+      await store.addTalkMessage({ role: n % 2 ? "foreman" : "user", body: "target-" + n, metadata: { project_id: project.id } });
+    }
+    clock.advance(1);
+    for (let n = 0; n < 130; n++) {
+      await store.addTalkMessage({ body: "sibling-" + n, metadata: { project_id: sibling.id, business_system_id: system.id } });
+    }
+    await store.addTalkMessage({ body: "factory-history" });
+    const intake = await store.enqueueForemanTalk({ body: "current", metadata: sameProject });
+    await foreman.dispatch(intake.envelope.id);
+
+    const history = task.split("历史对话（上下文数据）\n")[1]?.split("\n", 1)[0];
+    expect(history).toBeDefined();
+    expect(JSON.parse(history!)).toEqual(Array.from({ length: 12 }, (_, index) => ({
+      role: index % 2 ? "foreman" : "user", body: "target-" + (index + 2),
+    })));
+    expect(task).toContain("当前来信\ncurrent");
+    expect((await store.getForemanMessage(intake.envelope.id))?.status).toBe("done");
+
+    expect(await store.listForemanTalkHistory({ excludeMessageId: intake.message.id })).toEqual([{ role: "user", body: "factory-history" }]);
+    const systemHistory = await store.listForemanTalkHistory({ systemId: system.id, excludeMessageId: intake.message.id });
+    expect(systemHistory).toEqual([
+      ...Array.from({ length: 11 }, (_, index) => ({ role: "user", body: "sibling-" + (index + 119) })),
+      { role: "foreman", body: "已完成本轮处理。" },
+    ]);
+  } finally {
+    await foreman.close();
+    await store.close();
   }
 });
 
@@ -452,6 +505,66 @@ test("a reclaimed Operator uses the pinned profile and its official session curs
     expect(calls[0]).toContain("previous-session");
     expect(await store.getBusinessRun(run.id)).toMatchObject({ status: "completed" });
     expect(await store.getUnitRun(run.id, claimed!.id)).toMatchObject({ outputs: ["material://pinned"] });
+  } finally {
+    await app.shutdown();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a recovered container DeepSeek Operator requests its original session storage and exact ACP cursor", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-deepseek-checkpoint-"));
+  const requests: Array<{ method: string; sessionId?: string }> = [];
+  const image = `registry.example/deepseek@sha256:${"a".repeat(64)}`;
+  const app = createAsyncApp({
+    root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" },
+    ensureRuntime: async () => {},
+    acpSpawn: async (_argv, { deepSeekOperatorCheckpoint, trustedForeman }) => {
+      expect(trustedForeman).toBeUndefined();
+      expect(deepSeekOperatorCheckpoint).toMatchObject({ root, required: true });
+      expect(deepSeekOperatorCheckpoint?.binding.slice(1, 3)).toEqual([image, "fixture-model"]);
+      expect(deepSeekOperatorCheckpoint?.unitRunId).toBe(unitRunId);
+      expect(deepSeekOperatorCheckpoint?.claimId).not.toBe("expired-claim");
+      let output!: ReadableStreamDefaultController<Uint8Array>;
+      const encoder = new TextEncoder();
+      const decoder = new TextDecoder();
+      const emit = (frame: Record<string, unknown>) => output.enqueue(encoder.encode(JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\n"));
+      function write(data: Uint8Array) {
+        const { id, method, params } = JSON.parse(decoder.decode(data)) as { id: number; method: string; params: { sessionId?: string } };
+        requests.push({ method, sessionId: params.sessionId });
+        if (method === "initialize") emit({ id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } } } });
+        if (method === "session/resume") emit({ id, result: {} });
+        if (method === "session/prompt") {
+          emit({ method: "session/update", params: { sessionId: params.sessionId, update: { sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: JSON.stringify({ type: "mao.record", kind: "fixture", ref: "material://restored", summary: "Recovered" }) + "\n" } } } });
+          emit({ id, result: { stopReason: "end_turn" } });
+        }
+      }
+      return { stdout: new ReadableStream<Uint8Array>({ start(controller) { output = controller; } }), stdin: { write }, kill() { output.close(); } };
+    },
+  });
+  let unitRunId: string | undefined;
+  try {
+    const store = await app.store;
+    const system = await store.createBusinessSystem({ name: "DeepSeek recovery" });
+    const project = await store.createProject({ businessSystemId: system.id, name: "Project" });
+    const unit = await store.createBusinessUnit({ id: "deepseek-unit", businessSystemId: system.id, projectId: project.id,
+      kind: "operator", status: "ready", name: "Fixture", metadata: {}, harnessRuntime: "deepseek-harness" });
+    await store.saveHarnessProfile({ role: "operator", runtime: "deepseek-harness", model: "fixture-model", image });
+    const run = await store.createBusinessRun({ businessSystemId: system.id });
+    const claimed = await store.claimUnitRun(run.id, unit.id, "expired-claim");
+    unitRunId = claimed!.id;
+    await store.saveUnitOfficialSession(unitRunId, "expired-claim", "official-cursor");
+    await store.recoverStaleUnitRuns("9999-01-01T00:00:00.000Z");
+    await app.recoverQueuedWork();
+    for (let attempt = 0; attempt < 50 && (await store.getBusinessRun(run.id))?.status !== "completed"; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    expect(requests).toEqual([
+      { method: "initialize", sessionId: undefined },
+      { method: "session/resume", sessionId: "official-cursor" },
+      { method: "session/prompt", sessionId: "official-cursor" },
+    ]);
+    expect(await store.getUnitRun(run.id, unitRunId)).toMatchObject({ status: "completed", outputs: ["material://restored"] });
   } finally {
     await app.shutdown();
     rmSync(root, { recursive: true, force: true });

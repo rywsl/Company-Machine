@@ -184,6 +184,8 @@ Qwen Code 收到部署或项目注入的 `OPENAI_API_KEY` 时，调用方传递 
 
 活动 Bun 控制面只传递官方已确认的执行参数。Claude Code 的 `thinking_effort` 和 `session_budget_usd` 分别映射为 `--effort` 与 `--max-budget-usd`，Codex 的 `thinking_effort` 映射为 `-c model_reasoning_effort=...`。ACP 在 `session/new`、`session/resume` 或 `session/load` 返回 `configOptions` 后，按 Harness 声明的 option id 设置 `model`、`thinking_effort`、`context`、`max_turns` 和 `session_budget_usd`，未声明的选项不会伪造 CLI 参数。可信 Foreman 容器才允许 Claude Code `--dangerously-skip-permissions`、Codex `--dangerously-bypass-approvals-and-sandbox` 和 Kimi Code `--auto`，普通 Operator 与宿主执行不传入这些选项。
 
+异步控制面的本地 Linux DeepSeek Operator 容器把 `$DSH_HOME/sessions` 挂载到控制面根目录下的私有目录。目录按 UnitRun、固定 Harness profile、镜像、模型和修订确定。引擎使用与 UnitRun 对应的固定容器名。重新领取时，控制面核对数据库中的当前领取凭据，按不可变容器 ID 清理前一领取留下的同名容器，再沿用原会话 ID 和目录。缺少目录、引擎不能清理原容器或 ACP 无法恢复时，工位保留可诊断失败。该部署方式依赖同一个本地引擎与控制面状态目录。会话目录与容器的临时配置和凭据目录分开。
+
 ### 4.1.1 Bun 控制面运行时边界
 
 活动 Bun 控制面使用 `backend/src/harness.ts` 的同一份官方 Harness 目录。Operator 和 Foreman profile 提供 digest 固定的容器镜像时，镜像内 ACP 可执行文件满足 DeepSeek Harness、Kimi Code 和 ZCode 的 ACP 能力，不要求宿主 PATH 发现同名程序。没有镜像时，ACP 能力必须由注入的 ACP transport、`MAO_ACP_AVAILABLE=1` 或宿主 PATH 的官方程序明确提供，禁止把 ACP-only Harness 当作未知 CLI 启动。
