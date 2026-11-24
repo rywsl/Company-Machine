@@ -53,7 +53,7 @@ type Options = {
   root: string;
   provider?: ContainerProvider;
   planResolver?: (id: string) => Promise<RunPlan>;
-  onOperatorSignal?: (signal: Record<string, unknown>, resume: () => void) => void | Promise<void>;
+  onOperatorSignal?: (payload: Record<string, unknown>, resume: () => void, signal?: AbortSignal) => void | Promise<void>;
 };
 type Link = { unit_run_id: string; legacy_run_id: string; business_run_id: string; claim_session: string | null };
 
@@ -404,7 +404,7 @@ export class AsyncBusinessKernel {
     return this.runner ??= new AsyncRunner({
       root: this.options.root, jobs: this.jobs, warehouse: this.warehouse, approvals: this.approvals, receipts: this.receipts,
       provider: this.provider,
-      onOperatorSignal: this.options.onOperatorSignal && (async (payload, resume) => {
+      onOperatorSignal: this.options.onOperatorSignal && (async (payload, resume, signal) => {
         if (typeof payload.job_id !== "string") { resume(); return; }
         const owner = await this.options.store.db.query<{ run_id: string }>("SELECT run_id FROM run_nodes WHERE job_id=? AND state='SUBMITTED'").get(payload.job_id);
         if (!owner) { resume(); return; }
@@ -414,7 +414,7 @@ export class AsyncBusinessKernel {
         const runId = root.trigger.business_run_id;
         const unitRunId = root.trigger.unit_run_id;
         if (typeof runId !== "string" || typeof unitRunId !== "string") {
-          await this.options.onOperatorSignal!(context, resume);
+          await this.options.onOperatorSignal!(context, resume, signal);
           return;
         }
         const unitRun = await this.options.store.getUnitRun(runId, unitRunId);
@@ -423,7 +423,7 @@ export class AsyncBusinessKernel {
         const link = await this.link(unitRunId);
         if (!link || link.legacy_run_id !== root.id) { resume(); return; }
         await this.options.onOperatorSignal!({ ...context, runId, unitRunId, unitId: unit.id, projectId: unit.projectId,
-          businessSystemId: unit.businessSystemId, claimId: link.claim_session }, resume);
+          businessSystemId: unit.businessSystemId, claimId: link.claim_session }, resume, signal);
       }),
       onPlan: async (snapshot, job, report) => {
         const runId = job.runValue?.id;

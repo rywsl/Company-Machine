@@ -3,6 +3,7 @@ import { cpSync, mkdtempSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { AsyncBusinessKernel } from "../src/async-kernel";
 import { createAsyncApp } from "../src/async-server";
 import { AsyncBusinessStore } from "../src/async-db";
@@ -247,6 +248,78 @@ spec:
     expect(recordedClaims).toEqual(Array.from({ length: 2 }, () => [{ cpu: 1, memory_mb: 256, gpu: 0, pool: "*" }]));
   } finally {
     await app.shutdown();
+    await rm(root, { recursive: true, force: true, maxRetries: 4, retryDelay: 80 });
+  }
+});
+
+test("a Registry station resumes when another control plane applies the Foreman action", { timeout: 20_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-registry-foreman-"));
+  const database = join(root, "shared.db");
+  const registry = join(root, "registry");
+  const worker = join(root, "worker.ts");
+  const command = (name: string) => [Bun.argv[0], resolve(`tests/fakes/tools/${name}.ts`)];
+  const runtime = new LocalProvider({ "count-text": command("count_text"), "upper-text": [Bun.argv[0], worker] });
+  const env = { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: `sqlite://${database}` };
+  const stationApp = createAsyncApp({ root: join(root, "station"), env, runtime });
+  let foremanApp: ReturnType<typeof createAsyncApp> | undefined;
+  try {
+    cpSync(resolve("tests/fixtures/registry-m2"), registry, { recursive: true });
+    await Bun.write(join(registry, "lines", "signal.yaml"), `apiVersion: mao/v1
+kind: Line
+metadata: {name: async-signal, version: 1}
+spec:
+  interface:
+    inputs: {note: {type: note.text@1, requires: [non_empty]}}
+    outputs: {result: {from: upper.note, type: note.text@1}}
+  budget: {cap_usd: 5.0}
+  steps:
+    upper: {station: upper@1, in: {note: $inputs.note}}
+`);
+    const factoryctl = pathToFileURL(resolve("backend/src/legacy/factoryctl.ts")).href;
+    await Bun.write(worker, `import { main } from ${JSON.stringify(factoryctl)};
+const code = await main(["ask", "--summary", "Prepare the account", "--kind", "resource_request", "--json"]);
+if (code !== 0) process.exit(code);
+const [, , input, output] = Bun.argv;
+await Bun.write(output, (await Bun.file(input).text()).toUpperCase());
+`);
+    const store = await stationApp.store;
+    const system = await store.createBusinessSystem({ name: "Registry Foreman recovery" });
+    const project = await store.createProject({ businessSystemId: system.id, name: "Fixture" });
+    const bytes = new TextEncoder().encode("recover me\n");
+    const digest = await stationApp.storage.blob.put(bytes);
+    const artifact = await store.createArtifact({
+      projectId: project.id, recordType: "material", kind: "note.text@1.0", ref: "material://fixture",
+      status: "sealed", files: [{ ref: `cas://${digest}`, path: "note.txt", digest }], metadata: {},
+    });
+    await store.registerArtifactFiles(artifact.id, [{ position: 0, digest, size: bytes.length }]);
+    await store.updateBusinessSystemMetadata(system.id, { kernel: { registry_root: registry, line: "async-signal@1", inputs: { note: artifact.ref } } });
+    await store.createBusinessUnit({ id: "registry-machine", businessSystemId: system.id, projectId: project.id, kind: "machine", name: "Registry", status: "ready", metadata: {} });
+    const created = await stationApp.fetch(new Request(`http://localhost/api/v1/business-systems/${system.id}/runs`, { method: "POST", body: "{}" }));
+    expect(created.status).toBe(202);
+    const { id: runId } = await created.json() as { id: string };
+    let inboxId: string | undefined;
+    for (let attempt = 0; attempt < 200 && !inboxId; attempt++) {
+      [inboxId] = await store.listQueuedForemanMessageIds();
+      if (!inboxId) await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    }
+    expect(inboxId).toBeString();
+    expect((await store.getBusinessRun(runId))?.status).toBe("running");
+
+    foremanApp = createAsyncApp({ root: join(root, "foreman"), env, runtime });
+    const replied = await foremanApp.fetch(new Request(`http://localhost/api/v1/foreman/inbox/${inboxId}/reply`, {
+      method: "POST", body: JSON.stringify({ body: "Account prepared" }),
+    }));
+    expect(replied.status).toBe(200);
+    expect((await store.getBusinessRun(runId))?.status).toBe("running");
+    await stationApp.recoverQueuedWork();
+    for (let attempt = 0; attempt < 200 && (await store.getBusinessRun(runId))?.status === "running"; attempt++) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    }
+    expect((await store.getBusinessRun(runId))?.status).toBe("completed");
+    const output = (await store.listArtifacts(project.id)).find(({ id }) => id !== artifact.id);
+    expect(output?.status).toBe("sealed");
+  } finally {
+    await Promise.allSettled([stationApp.shutdown(), foremanApp?.shutdown()]);
     await rm(root, { recursive: true, force: true, maxRetries: 4, retryDelay: 80 });
   }
 });
