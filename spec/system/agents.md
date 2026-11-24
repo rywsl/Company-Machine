@@ -203,7 +203,7 @@ OperatorRuntime 的 `invoke` 增加可选的 `resume`：参数模板，变量与
 
 `parse_transcript` 的结果增加 `session_id: str | None`（最后一条带 `session_id` 的事件）与 `input_tokens: int`（`result` 事件 `usage.input_tokens`，没有为 0）。
 
-`spec/runtimes/claude-code.yaml`：`resume: [/opt/operator/bin/claude, --resume, "{{ session.id }}", -p, "{{ brief.task }}", ...]`，其余参数与 `argv` 相同。`codex.yaml`：`[..., exec, resume, "{{ session.id }}", "{{ brief.task }}", ...]`。Pi 的 `resume` 使用 `--session`。Qwen Code 的参考 runtime 不声明恢复。ACP Harness 的恢复由 `session/load` 能力声明，控制面只在官方 Harness 声明该能力时发送恢复请求。
+`spec/runtimes/claude-code.yaml`：`resume: [/opt/operator/bin/claude, --resume, "{{ session.id }}", -p, "{{ brief.task }}", ...]`，其余参数与 `argv` 相同。`codex.yaml`：`[..., exec, resume, "{{ session.id }}", "{{ brief.task }}", ...]`。Pi 的 `resume` 使用 `--session`。Qwen Code 的参考 runtime 不声明恢复。ACP Harness 可声明 `sessionCapabilities.resume` 或 `loadSession`，控制面据此发送 `session/resume` 或 `session/load`。严格恢复只接受原会话 ID。
 
 普通业务 Pi Harness 的自定义 Base URL 使用官方 CLI 的 OpenAI Chat Completions 配置。控制面为每次启动创建私有 `models.json`，通过进程环境传入 `OPENAI_API_KEY`。本机会话支持从工厂会话目录恢复。具有本机文件挂载能力的 Linux Podman 和 Kiri 容器只读挂载模型配置，出网模式使用平台的受控中继，Pi npm 镜像需要支持 `NODE_USE_ENV_PROXY` 的 Node.js。容器会话随启动实例结束。不具备本机文件挂载能力的运行时会报告具体原因。控制面只接受 Pi 已完成的助手消息作为交付内容。
 

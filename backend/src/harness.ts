@@ -231,7 +231,8 @@ export function officialCliInvocation(definition: HarnessDefinition, request: Ha
     ...(request.resumeId ? ["--session", request.resumeId] : []), prompt];
   if (definition.id === "zcode") return [...(zcodeCliPrefix() ?? [executable]), "--prompt", prompt, "--json", "--no-color",
     "--mode", request.trustedForeman ? "yolo" : "guarded", ...(request.resumeId ? ["--resume", request.resumeId] : [])];
-  if (definition.id === "qwen-code") return [executable, "-p", prompt, "--model", request.model, "--output-format", "stream-json"];
+  if (definition.id === "qwen-code") return [executable, "-p", prompt, "--model", request.model, "--output-format", "stream-json",
+    ...(request.env?.OPENAI_API_KEY ? ["--auth-type", "openai"] : [])];
   return [executable, "-p", prompt, "--model", request.model, "--output-format", "stream-json"];
 }
 
@@ -380,7 +381,9 @@ class OfficialCliSession implements HarnessSession {
     const deepSeekHeadless = this.runtime === "deepseek-harness";
     const pi = this.runtime === "pi";
     const zcode = this.runtime === "zcode";
+    const qwen = this.runtime === "qwen-code";
     const ephemeralPi = this.ephemeralPi;
+    let qwenCompleted = false;
     let officialSessionId: string | undefined;
     const decode = function* (line: string): Iterable<HarnessEvent> {
       const event = pi ? decodePiLine(line) : decodeOfficialLine(line);
@@ -408,6 +411,7 @@ class OfficialCliSession implements HarnessSession {
         }
       }
       if (event.type === "session.failed") failed = true;
+      if (qwen && event.metadata?.type === "result") qwenCompleted = true;
       if (event.metadata?.partial === true) {
         partial = true;
         yield event;
@@ -447,6 +451,11 @@ class OfficialCliSession implements HarnessSession {
         for (const line of lines) {
           if (line.length > 1024 * 1024) throw new Error("Official Harness emitted an oversized JSONL record");
           yield* decode(line);
+          // The CLI may keep background handles open after writing its final result.
+          if (qwenCompleted) {
+            void diagnostic.catch(() => { /* Closing the process can interrupt stderr. */ });
+            return;
+          }
         }
         if (pending.length > 1024 * 1024) throw new Error("Official Harness emitted an oversized JSONL record");
       }

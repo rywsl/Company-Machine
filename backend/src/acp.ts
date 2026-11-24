@@ -309,14 +309,23 @@ class AcpSession implements HarnessSession {
     let nextId = 2;
     const requestId = () => { if (nextId === PROMPT_ID) nextId++; return nextId++; };
     let sessionState: Record<string, unknown> = {};
-    if (request.resumeId && object(initialized.agentCapabilities)?.loadSession === true) {
-      try {
-        const loaded = await this.request(requestId(), "session/load", { ...workspace, sessionId: request.resumeId });
-        this.sessionId = typeof loaded.sessionId === "string" && loaded.sessionId.trim() ? loaded.sessionId : request.resumeId;
-        sessionState = loaded;
-      } catch (error) {
-        if (!(error instanceof AcpRpcError)) throw error;
-        if (request.requireSessionResume) throw new Error("operator-session-resume-unavailable");
+    const checkpoint = request.resumeId;
+    if (checkpoint) {
+      const capabilities = object(initialized.agentCapabilities);
+      const methods = [];
+      if (object(object(capabilities?.sessionCapabilities)?.resume)) methods.push("session/resume");
+      if (capabilities?.loadSession === true) methods.push("session/load");
+      for (const method of methods) {
+        try {
+          const restored = await this.request(requestId(), method, { ...workspace, sessionId: checkpoint });
+          const restoredId: string = typeof restored.sessionId === "string" && restored.sessionId.trim() ? restored.sessionId : checkpoint;
+          if (request.requireSessionResume && restoredId !== checkpoint) continue;
+          this.sessionId = restoredId;
+          sessionState = restored;
+          break;
+        } catch (error) {
+          if (!(error instanceof AcpRpcError)) throw error;
+        }
       }
     }
     if (!this.sessionId) {
@@ -445,8 +454,8 @@ class AcpSession implements HarnessSession {
       const message = await this.readMessage();
       if (!message) throw new Error("ACP closed before " + method + " response");
       if (message.id === id && !message.method) return responseResult(message, method);
-      // Updates replayed during session/load belong to the previous conversation.
-      if (method === "session/load" || "id" in message) continue;
+      // Updates replayed during session restoration belong to the previous conversation.
+      if (method === "session/load" || method === "session/resume" || "id" in message) continue;
       const event = decodeAcpEvent(message);
       if (!event) continue;
       this.queuedBytes += this.frameBytes;
