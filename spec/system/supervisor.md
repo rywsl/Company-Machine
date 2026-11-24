@@ -406,6 +406,8 @@ contract（两种角色相同）：
 
 在 Registry 主机运行 `factory governance review-once`。命令按 ChangeSet ID 和管理员配置的复核运行时顺序，领取一项等待复核的已验证变更。显式配置为人工或自动签核的级别，以及 `autonomy.mode=bypass`，均跳过复核领取。
 
+DeepSeek 复核会话可以通过单行 `mao.review_vote` JSON 提交选票。控制面在同一官方 ACP 会话确认 `end_turn` 后校验 ChangeSet ID、候选提交、投票值和说明，并按邮箱的同一租约事务保存。失败状态记录固定诊断码，包括 `launch_failed`、`session_failed`、`session_timeout`、`no_vote`、`mailbox_failed` 和 `lease_interrupted`。
+
 `factory.json` 的 `governance.reviewers` 可配置如下。镜像使用实际的固定摘要，`credential_env` 指向宿主环境中的复核专用凭据。
 
 ```json
