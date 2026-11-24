@@ -2,9 +2,9 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AcpTransport, defaultAcpSpawn, type AcpSpawn } from "./acp";
-import { OfficialCliTransport, requireDeclaredTransport, harnessEndpointEnv, resolveHarnessExecutable, resolveOfficialHarness, type HarnessSession, type OfficialSpawn } from "./harness";
+import { OfficialCliTransport, requireDeclaredTransport, harnessAcpAvailable, harnessCredentialVariable, harnessEndpointEnv, harnessFailureReason, resolveOfficialHarness, type HarnessSession, type OfficialSpawn } from "./harness";
 import type { HarnessProfile } from "./models";
-import { foremanCredentialAsync } from "./foreman-credentials";
+import { foremanCredentialAsync, redactForemanText } from "./foreman-credentials";
 
 const verificationReply = "MAO-OK";
 type Outcome = { state: "verified" | "failed"; reason: string };
@@ -24,18 +24,26 @@ export async function verifyHarness(profile: HarnessProfile, options: Verificati
   const definition = resolveOfficialHarness(profile.runtime);
   if (!definition) return failed("未找到配置的官方 Harness");
   let env: Record<string, string>;
-  const credential = await foremanCredentialAsync(profile, options.readSecret);
+  const variable = harnessCredentialVariable(definition);
+  const operatorKey = profile.role === "operator" && variable && profile.secretRef
+    ? await options.readSecret?.(profile.secretRef)
+    : undefined;
+  const credential = operatorKey && variable
+    ? { variable, value: operatorKey, baseUrl: profile.baseUrl }
+    : await foremanCredentialAsync(profile, options.readSecret);
   try {
     env = harnessEndpointEnv(definition, credential?.baseUrl ?? profile.baseUrl);
     if (credential) env[credential.variable] = credential.value;
   } catch {
     return failed("Harness Base URL 无效");
   }
-  const acpAvailable = Boolean(
-    options.acpSpawn || process.env.MAO_ACP_AVAILABLE === "1" || profile.image
-      || (definition.transportPreference === "acp" && Boolean(Bun.which(resolveHarnessExecutable(definition, profile.image)))),
-  );
-  const useAcp = requireDeclaredTransport(definition, acpAvailable) === "acp";
+  const acpAvailable = harnessAcpAvailable(definition, profile.image, Boolean(options.acpSpawn));
+  let useAcp: boolean;
+  try {
+    useAcp = requireDeclaredTransport(definition, acpAvailable) === "acp";
+  } catch (error) {
+    return failed(error instanceof Error ? error.message : "官方 Harness 传输不可用");
+  }
 
   let stopped = false;
   let workspace: string | undefined;
@@ -62,7 +70,7 @@ export async function verifyHarness(profile: HarnessProfile, options: Verificati
   const abort = () => interrupt("官方 Harness 验证已取消");
   if (options.signal.aborted) abort();
   options.signal.addEventListener("abort", abort, { once: true });
-  const timer = setTimeout(() => interrupt("官方 Harness 验证超时"), options.timeoutMs ?? 45_000);
+  const timer = setTimeout(() => interrupt("官方 Harness 验证超时"), options.timeoutMs ?? (definition.id === "deepseek-harness" ? 180_000 : 45_000));
   const acpSpawn = options.acpSpawn ?? (profile.role === "operator" ? options.spawn : undefined) ?? defaultAcpSpawn;
   const transport = useAcp
     ? new AcpTransport(definition, async (...args) => trackProcess(await acpSpawn(...args)))
@@ -84,6 +92,7 @@ export async function verifyHarness(profile: HarnessProfile, options: Verificati
       contract: "This is a text-only connectivity check. Do not use tools, files, or project resources.",
       task: `Reply with exactly ${verificationReply}.`,
       model: profile.model,
+      requireModelSelection: useAcp,
       thinkingEffort: profile.thinkingEffort,
       contextTokens: profile.contextTokens,
       maxTurns: profile.maxTurns,
@@ -107,8 +116,10 @@ export async function verifyHarness(profile: HarnessProfile, options: Verificati
     let reply = "";
     let finished = false;
     for await (const event of session.events()) {
-      if (event.type === "session.failed") return failed("官方 Harness 会话失败");
-      if (event.type === "tool.started" || event.type === "tool.finished" || event.type === "record" || event.type === "secret.request") {
+      if (event.type === "session.failed") {
+        return failed(useAcp ? redactForemanText(harnessFailureReason(event), credential?.value).slice(0, 400) : "官方 Harness 会话失败");
+      }
+      if (event.type === "tool.started" || event.type === "tool.finished" || event.type === "record" || event.type === "secret.request" || event.type === "operator.signal") {
         return failed("官方 Harness 验证应只返回文本");
       }
       if (event.type === "text.delta" && event.text) reply += event.text;
@@ -125,8 +136,10 @@ export async function verifyHarness(profile: HarnessProfile, options: Verificati
 
   try {
     return await Promise.race([interruption, probe()]);
-  } catch {
-    return failed("官方 Harness 无法完成验证");
+  } catch (error) {
+    return failed(useAcp && error instanceof Error
+      ? redactForemanText(error.message, credential?.value).slice(0, 400)
+      : "官方 Harness 无法完成验证");
   } finally {
     stopped = true;
     clearTimeout(timer);

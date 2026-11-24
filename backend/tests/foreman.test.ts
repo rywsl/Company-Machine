@@ -1135,6 +1135,8 @@ describe("Foreman official Harness dispatch", () => {
 
   test("fails an ACP-only Foreman explicitly instead of guessing CLI flags", async () => {
     const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false });
+    const which = Bun.which;
+    Bun.which = (name) => ["deepseek-harness", "dsh-acp", "dsh"].includes(name) ? null : which(name);
     try {
       app.store.saveHarnessProfile({ runtime: "deepseek-harness", role: "foreman", baseUrl: "", model: "fixture", mode: "session" });
       const queued = app.store.queueForemanMessage("acp-turn", "使用 DeepSeek Harness");
@@ -1142,6 +1144,7 @@ describe("Foreman official Harness dispatch", () => {
       expect(app.store.getForemanMessage(queued.id)?.status).toBe("failed");
       expect(app.store.eventsAfter().some(({ type, data }) => type === "foreman.session.failed" && JSON.stringify(data).includes("official-acp-unavailable"))).toBe(true);
     } finally {
+      Bun.which = which;
       app.stop();
     }
   });
