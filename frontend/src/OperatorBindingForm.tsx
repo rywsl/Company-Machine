@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { updateOperatorBinding } from "./api";
+import { describeOperatorHarnessMismatch, operatorHarnessMismatch } from "./operator-harness";
 import type { HarnessProfile, HarnessRecord, OperatorBindingView } from "./types";
 
 interface Props {
@@ -25,6 +26,9 @@ export function OperatorBindingForm({ unitId, binding, harnesses, profiles, onCo
   const [message, setMessage] = useState("");
   const profile = profiles.find((item) => item.role === "operator" && item.runtime === runtime);
   const runtimeAvailable = harnesses.some((item) => item.id === runtime);
+  const bindingMessage = binding.reason === operatorHarnessMismatch
+    ? describeOperatorHarnessMismatch(binding.requiredRuntime, binding.configuredRuntimes)
+    : binding.reason && status[binding.reason];
 
   useEffect(() => {
     setRuntime(binding.harnessRuntime ?? "");
@@ -66,7 +70,7 @@ export function OperatorBindingForm({ unitId, binding, harnesses, profiles, onCo
       </div>
     </form>
     {binding.effectiveModel && <div className="context-line"><span>当前生效模型</span><strong>{binding.effectiveModel}</strong></div>}
-    {binding.reason && status[binding.reason] && <div className="context-note">{status[binding.reason]}</div>}
+    {bindingMessage && <div className="context-note">{bindingMessage}</div>}
     {message && <div className="context-note" role="status">{message}</div>}
   </div>;
 }

@@ -8,6 +8,8 @@ export interface OperatorBindingView {
   effectiveModel?: string;
   profileId?: string;
   reason?: string;
+  requiredRuntime?: string;
+  configuredRuntimes?: string[];
 }
 
 export interface GraphNode {

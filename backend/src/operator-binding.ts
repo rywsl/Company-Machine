@@ -6,8 +6,15 @@ export interface OperatorBinding {
   model?: string;
 }
 
+export interface OperatorHarnessMismatch {
+  reason: "operator-harness-mismatch";
+  requiredRuntime: OfficialHarnessName;
+  configuredRuntimes: OfficialHarnessName[];
+}
+
 type Resolution =
   | { definition: HarnessDefinition; profile: HarnessProfile; model: string; explicitModel: boolean }
+  | OperatorHarnessMismatch
   | { reason: "operator-harness-not-configured" | "operator-harness-unsupported" | "operator-harness-ambiguous" | "operator-model-invalid" };
 
 const definitions = new Map(officialHarnesses().map((definition) => [definition.id as string, definition]));
@@ -16,6 +23,22 @@ const legacyRuntime = /^(?:OperatorRuntime:)?([a-z][a-z0-9-]*)(?:@[0-9]+)?$/i;
 function storedHarness(runtime: string): HarnessDefinition | undefined {
   const id = legacyRuntime.exec(runtime.trim())?.[1].toLowerCase();
   return id ? definitions.get(id) : undefined;
+}
+
+export function operatorHarnessMismatch(
+  runtime: string | undefined,
+  profiles: readonly { role?: unknown; runtime?: unknown }[],
+): OperatorHarnessMismatch | undefined {
+  const requiredRuntime = runtime ? storedHarness(runtime)?.id : undefined;
+  if (!requiredRuntime) return undefined;
+  const configured = new Set<OfficialHarnessName>();
+  for (const profile of profiles) {
+    if (profile.role !== "operator" || typeof profile.runtime !== "string") continue;
+    const definition = storedHarness(profile.runtime);
+    if (definition) configured.add(definition.id);
+  }
+  if (!configured.size || configured.has(requiredRuntime)) return undefined;
+  return { reason: "operator-harness-mismatch", requiredRuntime, configuredRuntimes: [...configured].sort() };
 }
 
 function modelId(value: unknown): string | undefined {
@@ -51,7 +74,10 @@ export function resolveOperatorBinding(
     ? candidates.find(({ profile }) => profile.id === `operator:${requested.id}`)
     : undefined;
   const resolved = selected ?? (candidates.length === 1 ? candidates[0] : undefined);
-  if (!resolved) return { reason: candidates.length ? "operator-harness-ambiguous" : "operator-harness-not-configured" };
+  if (!resolved) {
+    if (candidates.length) return { reason: "operator-harness-ambiguous" };
+    return operatorHarnessMismatch(unit.harnessRuntime, profiles) ?? { reason: "operator-harness-not-configured" };
+  }
   const explicitModel = unit.model !== undefined && unit.model.trim() !== "" && unit.model.trim() !== "default";
   const model = modelId(explicitModel ? unit.model : resolved.profile.model);
   return model ? { ...resolved, model, explicitModel } : { reason: "operator-model-invalid" };

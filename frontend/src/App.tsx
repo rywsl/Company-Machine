@@ -19,6 +19,7 @@ import {
 import { ApiError, cancelBusinessRun, cancelForemanTurn, configureHarness, createBusinessRun, dispatchBusinessRun, ensureRuntime, getAssetsPage, getBootstrap, getBusinessRuns, getGraph, getLogs, getTalk, markProjectResourceReady, putProjectSecret, retryBusinessRun, sendArtifactFeedback, sendTalk, submitProjectIntake, subscribeToEvents, verifyHarness, type WebScope } from "./api";
 import { OperatorBindingForm } from "./OperatorBindingForm";
 import { WorkareaConversions } from "./WorkareaConversions";
+import { describeOperatorHarnessMismatch, operatorHarnessMismatch } from "./operator-harness";
 import type { AssetPageData, AssetRecord, Bootstrap, BusinessRun, DependencyStatus, EventRecord, ForemanTurn, Graph, GraphNode, HarnessProfile, LayoutGraph, LayoutState, OperatorBindingView, Page, Scope, SecretRecord, StorageProviderStatus, TalkMessage } from "./types";
 
 type FlowNodeData = { source: GraphNode };
@@ -512,8 +513,14 @@ function BusinessRunsPanel({ businessSystemId, revision, bootstrap }: { business
     {runs.length === 0 && !loading ? <EmptyState text="当前厂区还没有运行记录。" /> : <div className="business-run-list">{runs.slice(-8).reverse().map((run) => {
       const active = run.status === "queued" || run.status === "running";
       const label = businessRunLabels[run.status] ?? "待观测";
+      const mismatchedUnits = run.units.filter(({ error }) => error === operatorHarnessMismatch);
       return <div className="business-run-row" key={run.id}>
-        <div><strong>{label}</strong><small>{run.id}</small></div>
+        <div>
+          <strong>{label}</strong><small>{run.id}</small>
+          {mismatchedUnits.length > 0 && <small className="breakable">
+            {describeOperatorHarnessMismatch()} {mismatchedUnits.map(({ unitId }) => unitId).join("、")}
+          </small>}
+        </div>
         <span className={`status-badge ${run.status === "completed" ? "good" : run.status === "failed" ? "bad" : "warn"}`}>{run.units.length} 个单元</span>
         <div className="business-run-actions">
           {run.status === "queued" && <button type="button" className="text-button" onClick={() => void runAction("dispatch", run)}>派发</button>}
@@ -699,7 +706,19 @@ function AssetsPage({ bootstrap, onOpen, scope }: { bootstrap: Bootstrap; onOpen
 }
 
 function LogsPage({ logs, active, onOpen }: { logs: EventRecord[]; active: EventRecord | null; onOpen: (item: EventRecord) => void }): ReactElement { return <section className="page list-page"><div className="page-heading"><div><span className="eyebrow">AUTONOMY LOG</span><h1>日志</h1><p>运行、验证、修复和异常统一进入时间线，不作为审批队列。</p></div><span className="count-badge">{logs.length} 条</span></div><div className="log-layout"><div className="panel list-panel log-list">{logs.length ? logs.slice().reverse().map((item, index) => <button className="log-row" key={item.id ?? index} onClick={() => onOpen(item)}><time>{display(item.at, "").slice(11, 19)}</time><span className={`signal ${statusTone(item.kind)}`} /><span><strong>{item.kind}</strong><small>{item.id}</small></span><b>›</b></button>) : <EmptyState text="还没有事件记录。" />}</div>{active ? <LogContext log={active} /> : <div className="panel log-placeholder"><span className="eyebrow">CONTEXT</span><h2>选择一条日志</h2><p>查看运行、ChangeSet、Epoch、验证和异常上下文。</p></div>}</div></section>; }
-function LogContext({ log }: { log: EventRecord }): ReactElement { return <div className="panel log-context"><span className="eyebrow">EVENT CONTEXT</span><h2>{log.kind}</h2><p>{log.id}</p><div className="context-line"><span>时间</span><strong>{display(log.at)}</strong></div><div className="context-line"><span>运行</span><strong>{display(log.run_id ?? log.job_id, "无")}</strong></div><details open><summary>事件摘要</summary><div className="semantic-list">{semanticEntries(log.data).map(([key, value]) => <div className="context-line" key={key}><span>{key}</span><strong>{value}</strong></div>)}</div></details></div>; }
+function LogContext({ log }: { log: EventRecord }): ReactElement {
+  const mismatch = log.data?.reason === operatorHarnessMismatch || log.data?.error === operatorHarnessMismatch;
+  const runId = log.run_id ?? log.data?.runId ?? log.data?.run_id ?? log.job_id;
+  return <div className="panel log-context">
+    <span className="eyebrow">EVENT CONTEXT</span><h2>{log.kind}</h2><p>{log.id}</p>
+    <div className="context-line"><span>时间</span><strong>{display(log.at)}</strong></div>
+    <div className="context-line"><span>运行</span><strong>{display(runId, "无")}</strong></div>
+    {mismatch && <div className="context-note">
+      {describeOperatorHarnessMismatch(log.data?.requiredRuntime, log.data?.configuredRuntimes)}
+    </div>}
+    <details open><summary>事件摘要</summary><div className="semantic-list">{semanticEntries(log.data).map(([key, value]) => <div className="context-line" key={key}><span>{key}</span><strong>{value}</strong></div>)}</div></details>
+  </div>;
+}
 function DetailDrawer({ title, eyebrow, onClose, children }: { title: string; eyebrow: string; onClose: () => void; children: ReactNode }): ReactElement { return <aside className="context-drawer"><button className="icon-button" onClick={onClose} aria-label="关闭详情">×</button><span className="eyebrow">{eyebrow}</span><h2>{title}</h2>{children}</aside>; }
 function SecretDrawer({ secret, requests, onSelect, onClose, onSaved }: { secret: SecretRecord; requests: SecretRecord[]; onSelect: (request: SecretRecord) => void; onClose: () => void; onSaved: () => Promise<void> }): ReactElement {
   const [value, setValue] = useState("");
@@ -952,6 +971,12 @@ export function App(): ReactElement {
     }
     const normalized = `${type} ${String(eventData?.kind ?? "")}`.toLowerCase();
     try {
+      if (type === "harness.profile.saved" && eventData?.role === "operator") {
+        if (activeWorkarea.current) setWorkareaRevision((revision) => revision + 1);
+        const next = await getBootstrap(activeWebScope());
+        setBootstrap((current) => current ? { ...current, harness_profiles: next.harness_profiles } : current);
+        return;
+      }
       if (type === "artifact.created") {
         setAssetRevision((revision) => revision + 1);
         return;
@@ -1023,7 +1048,14 @@ export function App(): ReactElement {
   const openOperatorConfig = (runtime?: string) => { setHarnessConfigRuntime(runtime ?? ""); setHarnessConfigRole("operator"); };
   const openOperatorSettings = (runtime?: string) => { setPage("compose"); setScope("factory"); setForemanOpen(false); setSelected(null); setHarnessConfigRuntime(runtime ?? ""); setHarnessConfigRole("operator"); };
   const closeHarnessConfig = () => setHarnessConfigRole(null);
-  const updateHarnessProfile = (profile: HarnessProfile, foreman: Bootstrap["foreman"]) => { setBootstrap((current) => { if (!current) return current; const profiles = [...(current.harness_profiles ?? []).filter((item) => item.id !== profile.id), profile]; return { ...current, harness_profiles: profiles, foreman }; }); };
+  const updateHarnessProfile = (profile: HarnessProfile, foreman: Bootstrap["foreman"]) => {
+    setBootstrap((current) => {
+      if (!current) return current;
+      const profiles = [...(current.harness_profiles ?? []).filter((item) => item.id !== profile.id), profile];
+      return { ...current, harness_profiles: profiles, foreman };
+    });
+    if (profile.role === "operator" && activeWorkarea.current) setWorkareaRevision((revision) => revision + 1);
+  };
   const updateGraphLayout = useCallback((graph: Graph, nodes: FlowNode[], viewport: Viewport) => { const current = { ...layout, graphs: { ...(layout.graphs ?? {}) } }; current.graphs![graphKey(graph)] = { nodes: Object.fromEntries(nodes.map((node) => [node.id, { x: node.position.x, y: node.position.y }])), viewport: { x: viewport.x, y: viewport.y, zoom: viewport.zoom } }; persistLayout(current); }, [layout, persistLayout]);
   const sendToForeman = async (text: string) => {
     try {
