@@ -4,6 +4,7 @@ import { canonicalBytes, canonicalJson, digestBytes, randomUuid, utcIso } from "
 import type { Snapshot } from "./legacy/snapshot";
 import { ObjectiveContractAuthority } from "./objective-authority";
 import { ObjectiveBudgetLedger } from "./objective-budget";
+import type { ObjectiveTaskResult } from "./objective-dispatch";
 import { evaluateObjectiveContract } from "./objective-evaluation";
 import { insertIgnore } from "./sql";
 import type { AsyncStateDatabase } from "./state-database";
@@ -18,6 +19,7 @@ export type ObjectiveCloseoutRequest = {
   plan_asset: string;
   epoch: string;
   foreman_profile_digest?: string;
+  task_results: ObjectiveTaskResult[];
   cases: Case[];
   candidates: Candidate[];
 };
@@ -43,6 +45,11 @@ const readyCycle = `
     AND (claim.cycle_id IS NULL OR (claim.generation<? AND claim.claim_until<=?))
     AND EXISTS (SELECT 1 FROM objective_dispatches AS task WHERE task.cycle_id=cycle.id)
     AND NOT EXISTS (SELECT 1 FROM objective_dispatches AS task WHERE task.cycle_id=cycle.id AND task.state NOT IN ('done','failed'))
+    AND NOT EXISTS (
+      SELECT 1 FROM objective_dispatches AS task
+      LEFT JOIN objective_task_results AS receipt ON receipt.cycle_id=task.cycle_id AND receipt.task_id=task.task_id
+      WHERE task.cycle_id=cycle.id AND task.state='done' AND receipt.run_id IS NULL
+    )
 `;
 
 function failure(reason: string): Result {
@@ -142,9 +149,24 @@ export class OfflineObjectiveCloseout {
       SELECT task.task_id FROM objective_dispatches AS task
       LEFT JOIN run_requests AS request ON request.cycle_id=task.cycle_id AND request.task_id=task.task_id
       LEFT JOIN runs AS execution ON execution.id=request.run_id
-      WHERE task.cycle_id=? AND (task.state='failed' OR execution.id IS NULL OR execution.state NOT IN ('SUCCEEDED','FAILED','CANCELLED')) LIMIT 1
-    `).get(claim.id);
+      LEFT JOIN objective_task_results AS receipt ON receipt.cycle_id=task.cycle_id AND receipt.task_id=task.task_id
+        AND receipt.run_id=execution.id AND receipt.state=execution.state AND receipt.epoch=execution.epoch AND receipt.objective_id=?
+      LEFT JOIN events AS terminal_event ON terminal_event.id=receipt.event_id AND terminal_event.seq=receipt.event_seq
+        AND terminal_event.run_id=receipt.run_id AND terminal_event.kind='run.state'
+      WHERE task.cycle_id=? AND (task.state='failed' OR terminal_event.id IS NULL) LIMIT 1
+    `).get(claim.objective_id, claim.id);
     if (missingResult) return;
+    const receipts = await db.query<Omit<ObjectiveTaskResult, "kind" | "event_seq"> & { event_seq: number | bigint | string }>(`
+      SELECT receipt.* FROM objective_task_results AS receipt
+      JOIN objective_dispatches AS task ON task.cycle_id=receipt.cycle_id AND task.task_id=receipt.task_id
+        AND task.plan_asset=? AND task.epoch=receipt.epoch AND task.state='done'
+      WHERE receipt.cycle_id=? AND receipt.objective_id=? AND receipt.epoch=?
+      ORDER BY receipt.task_id LIMIT ?
+    `).all(claim.plan_asset, claim.id, claim.objective_id, snapshot.epoch, maxCandidates + 1);
+    if (!receipts.length || receipts.length > maxCandidates) return;
+    const task_results = receipts.map((receipt): ObjectiveTaskResult => ({
+      kind: "objective_task_result", ...receipt, event_seq: Number(receipt.event_seq),
+    }));
     const rows = await db.query<Omit<Candidate, "subject"> & { station: string }>(`
       SELECT job.id,job.station,job.state,task.task_id,run.id AS run_id
       FROM objective_dispatches AS task
@@ -161,7 +183,7 @@ export class OfflineObjectiveCloseout {
     const candidates = rows.map(({ station, ...info }) => ({ ...info, subject: "station:" + station.replace(/^Station:/, "") }));
     if (candidates.length > maxCandidates || cases.length > maxCandidates || cases.some(({ subject }) => !candidates.some((candidate) => candidate.subject === subject))) return;
     return { cycle_id: claim.id, objective_id: claim.objective_id, plan_asset: claim.plan_asset, epoch: snapshot.epoch,
-      ...(context.foreman_profile_digest ? { foreman_profile_digest: context.foreman_profile_digest } : {}), cases, candidates };
+      ...(context.foreman_profile_digest ? { foreman_profile_digest: context.foreman_profile_digest } : {}), task_results, cases, candidates };
   }
 
   private async run(snapshot: Snapshot, controller: AbortController) {

@@ -80,7 +80,8 @@ test("objective task assignment pins the Registry Agent and fences two independe
     const task = { id: "task-1", candidate: "c1", agent: "text-worker", line, inputs: { note: bean.id } };
     // Freeze the admitted plan as a fixture. This test starts at the dispatch boundary.
     const plan = { kind: "objective_plan", data: { cycle_id: cycleId, disposition: "work", review_after_s: 600, tasks: [task,
-      { ...task, id: "pending-task" }, { ...task, id: "tool-only", agent: "script-worker" }, { ...task, id: "no-line", agent: "other-worker" }] } };
+      { ...task, id: "pending-task" }, { ...task, id: "cancel-task" },
+      { ...task, id: "tool-only", agent: "script-worker" }, { ...task, id: "no-line", agent: "other-worker" }] } };
     const planAsset = "asset:" + digestBytes(canonicalBytes(plan));
     await db.query("INSERT INTO asset_records (id,document,by_actor,created_at) VALUES (?,?,?,?)").run(planAsset, canonicalJson(plan), "foreman", at);
     await db.query("INSERT INTO objective_cycles (id,objective_id,number,state,plan_asset,checks,evidence,watermark,context,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)")
@@ -146,10 +147,43 @@ test("objective task assignment pins the Registry Agent and fences two independe
     await jobs.transition(submitted[0]!, "DEAD", { costUsd: 0 });
     await lineRunner.tick(run.id);
     expect((await runs.get(run.id)).state).toBe("FAILED");
-    await dispatches.settleRuns(10);
-    await second.settleRuns(10);
+    const event = await db.query<{ id: string; seq: number }>(
+      "SELECT id,seq FROM events WHERE run_id=? AND kind='run.state' ORDER BY seq DESC LIMIT 1",
+    ).get(run.id);
+    await db.exec(`CREATE TRIGGER reject_task_result BEFORE INSERT ON objective_task_results
+      BEGIN SELECT RAISE(ABORT, 'fixture rejection'); END`);
+    await expect(dispatches.settleRuns(10)).rejects.toThrow();
+    expect(await grants.get(grant.id)).toMatchObject({ reserved_usd: 0.25 });
+    expect(await db.query("SELECT state FROM objective_dispatches WHERE message_id=?").get(assigned.message_id)).toEqual({ state: "claimed" });
+    expect(await db.query("SELECT run_id FROM objective_task_results").all()).toEqual([]);
+    await db.exec("DROP TRIGGER reject_task_result");
+    await Promise.all([dispatches.settleRuns(10), second.settleRuns(10)]);
     expect(await grants.get(grant.id)).toMatchObject({ reserved_usd: 0, spent_usd: 0 });
     expect(await db.query("SELECT state FROM objective_dispatches WHERE message_id=?").get(assigned.message_id)).toEqual({ state: "done" });
+    const taskResults = () => db.query(
+      "SELECT objective_id,cycle_id,task_id,run_id,state,epoch,event_id,event_seq FROM objective_task_results",
+    ).all();
+    const receipt = { objective_id: grant.id, cycle_id: cycleId, task_id: task.id, run_id: run.id,
+      state: "FAILED", epoch: snapshot.epoch, event_id: event?.id, event_seq: event?.seq };
+    expect(await taskResults()).toEqual([receipt]);
+    // A task settled by the older runtime can recover the same receipt.
+    await db.query("DELETE FROM objective_task_results WHERE run_id=?").run(run.id);
+    await Promise.all([second.settleRuns(10), dispatches.settleRuns(10)]);
+    expect(await taskResults()).toEqual([receipt]);
+    expect(await db.query("SELECT kind FROM budget_entries WHERE operation_id=? AND kind='settle'").all("objective-run:" + assigned.message_id))
+      .toEqual([{ kind: "settle" }]);
+    const cancellation = await dispatches.dispatch(snapshot, foreman, "cancel-task");
+    const cancellationClaim = (await second.claim(snapshot, cancellation.message_id, "cancel-worker", 60))!;
+    const cancelled = await second.startRun(snapshot, cancellationClaim, { ...request, requestKey: "cancel-request" });
+    await runs.transition(cancelled.id, "CANCELLING");
+    await runs.transition(cancelled.id, "CANCELLED");
+    await Promise.all([second.settleRuns(10), dispatches.settleRuns(10)]);
+    const cancelledReceipt = await db.query(
+      "SELECT result.state,result.task_id,event.data FROM objective_task_results AS result JOIN events AS event ON event.id=result.event_id AND event.seq=result.event_seq WHERE result.run_id=?",
+    ).get(cancelled.id);
+    expect(cancelledReceipt).toMatchObject({ state: "CANCELLED", task_id: "cancel-task" });
+    expect(JSON.parse(cancelledReceipt.data)).toMatchObject({ to: "CANCELLED" });
+    expect(await taskResults()).toHaveLength(2);
     await db.query("UPDATE objective_cycles SET state='completed' WHERE id=?").run(cycleId);
     await expect(second.withClaim(snapshot, replacement, async () => "closed")).rejects.toMatchObject({ code: "OBJECTIVE_FORBIDDEN" });
     await db.query("UPDATE objective_cycles SET state='executing' WHERE id=?").run(cycleId);
