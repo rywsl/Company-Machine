@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { cpSync, mkdtempSync, rmSync } from "node:fs";
+import { cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { createHmac } from "node:crypto";
@@ -11,6 +11,31 @@ test("production defaults to the complete control loop and opts into async worke
   expect(() => controlPlaneMode({ MAO_STORAGE_MODE: "production" })).toThrow(/MAO_ASYNC_SQL=1/);
   expect(controlPlaneMode({ MAO_STORAGE_MODE: "production", MAO_STATE_PROVIDER: "sqlite" })).toBe("full");
   expect(controlPlaneMode({ MAO_STORAGE_MODE: "production", MAO_ASYNC_SQL: "1" })).toBe("async");
+});
+
+test("async HTTP serves the configured Web build and preserves API routing", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-web-"));
+  const document = "<!doctype html><main>MAO</main>";
+  writeFileSync(join(root, "index.html"), document);
+  writeFileSync(join(root, "fixture.js"), "export const ready = true;");
+  const app = await startAsyncServer({
+    root,
+    port: 0,
+    env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:", MAO_WEB_DIST: root },
+  });
+  try {
+    const index = await fetch(new URL("/", app.server.url));
+    expect(index.headers.get("content-type")).toBe("text/html; charset=utf-8");
+    expect(await index.text()).toBe(document);
+    const asset = await fetch(new URL("/fixture.js", app.server.url));
+    expect(asset.status).toBe(200);
+    expect(await asset.text()).toBe("export const ready = true;");
+    expect(await fetch(new URL("/api/v1/missing", app.server.url)).then((response) => response.status)).toBe(404);
+    expect(await fetch(new URL("/missing.js", app.server.url)).then((response) => response.status)).toBe(404);
+  } finally {
+    await app.shutdown();
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("createAsyncApp exposes Promise-only business and Foreman routes", async () => {

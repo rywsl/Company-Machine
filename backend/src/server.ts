@@ -1,9 +1,10 @@
+import { webStaticResponse } from "./web-static";
 import { EventBus } from "./event-bus";
 import { BUSINESS_RECORD_SCHEMA, SqliteStore, type AssetCursor } from "./db";
 import { UnavailableVaultStore, VaultStore, type VaultAccess } from "./vault";
 import { exportBusinessSystem, exportBusinessSystemAsync, importBusinessSystem } from "./business-portability";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { dirname, extname, join, normalize, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { RandomIds, canonicalBytes, digestBytes, type Clock } from "./legacy/foundation";
 import { Warehouse } from "./legacy/warehouse";
 import type { Artifact, BusinessConversion, BusinessSystem, Event, HarnessProfile, OperatorSignalKind, OperatorSignalSeverity, TalkMessage } from "./models";
@@ -1904,7 +1905,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       }
       return eventsResponse(events, request.headers.get("last-event-id") ?? url.searchParams.get("cursor"), signal, {}, filtered);
     }
-    if (request.method === "GET" && !url.pathname.startsWith("/api/")) return staticResponse(url.pathname);
+    if (request.method === "GET" && !url.pathname.startsWith("/api/")) return webStaticResponse(url.pathname);
     return response({ error: "not found" }, 404);
   };
   const fetch = async (request: Request): Promise<Response> => {
@@ -1947,18 +1948,6 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     store.close();
   };
   return { store, events, vault, storage, foreman, operator, runtimeRevisions, deliveries, ingress, registerRepository, fetch, recoverQueuedWork, stop, shutdown };
-}
-
-function staticResponse(pathname: string): Response {
-  const root = process.env.MAO_WEB_DIST ?? "frontend/dist";
-  const relative = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
-  const candidate = normalize(join(root, relative));
-  const normalizedRoot = normalize(root);
-  if (!candidate.startsWith(`${normalizedRoot}\\`) && !candidate.startsWith(`${normalizedRoot}/`)) return new Response("not found", { status: 404 });
-  const file = existsSync(candidate) ? candidate : extname(candidate) ? undefined : join(root, "index.html");
-  if (!file || !existsSync(file)) return new Response("not found", { status: 404 });
-  const contentTypes: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".json": "application/json" };
-  return new Response(Bun.file(file), { headers: { "content-type": contentTypes[extname(file)] ?? "application/octet-stream", "cache-control": "no-cache" } });
 }
 
 function officialHarnesses(profiles: readonly HarnessProfile[] = []) {

@@ -169,7 +169,7 @@ OpenBao provider 通过 `fetch` 调用 OpenBao HTTP API。Bun 进程不嵌入 Op
 
 provider 至少实现 KV Secret、Transit 加密和解密、签名、HMAC、轮换和审计引用。审计引用是不可逆的随机 ID 或 OpenBao 返回的审计 ID，不能包含密钥值。
 
-OpenBao 返回非成功 HTTP 状态、超时或证书错误时，provider 返回 `PROVIDER_UNAVAILABLE`。成功响应缺少 ciphertext、signature、HMAC 或明文字段时返回 `KMS_OPERATION_FAILED`。生产模式不得创建本地 Vault 作为回退。OpenBao 的明文只在调用边界短暂存在，响应 DTO 和事件只能携带 secret reference、状态和审计引用。
+OpenBao 返回非成功 HTTP 状态、超时或证书错误时，provider 返回 `PROVIDER_UNAVAILABLE`。可用性探测先检查服务健康，再使用配置的会话查询 auth/token/lookup-self。部署 token 需要该只读权限。成功响应缺少 ciphertext、signature、HMAC 或明文字段时返回 `KMS_OPERATION_FAILED`。生产模式不得创建本地 Vault 作为回退。OpenBao 的明文只在调用边界短暂存在，响应 DTO 和事件只能携带 secret reference、状态和审计引用。
 
 ## 4. 数据格式
 
