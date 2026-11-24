@@ -14,6 +14,7 @@
 | DeepSeek Operator 生产凭据到产物 | 通过 | 从 `backend/src/index.ts` 启动生产模式，使用真实 PostgreSQL、发布版官方 ACP 和真实 DeepSeek 上游。通过 HTTP 预先填写项目密钥，常规开单返回 202，Run 完成并封存一项产物。运行时自动关联项目密钥，使用原生启动器。该轮本地 Blob 和 SecretProvider 为明确的部署覆盖项。证据 `deepseek-actual-acp/postgres-remediation-operator.jsonl`。 |
 | Registry 组合部署 | 通过 | PostgreSQL 16.16、RustFS 1.0.6 S3、OpenBao 2.7.3 KV/Transit 和 Kiri 同时工作。远程 `epoch init` 和重入恢复成功，Run 固定到同一 Git commit，两次 Gate 沙箱通过，HTTP 下载 200 且字节一致。证据 `execution/postgres-s3-openbao-kiri-remediation.json`。 |
 | MySQL 兼容性门与 Linux 直启 | 通过 | MySQL 8.4.13 TLS 空库与同库复跑各通过 54 项检查、52 条业务路径。Linux Bun 1.3.14 在独立空库以生产入口启动，`/healthz` 返回 200。证据 `execution/mysql-platform-comparison.json`。 |
+| Windows MySQL 生产直启 | 通过 | 同一 MySQL 8.4.13 TLS 端口及独立空库，Bun 1.3.14 在启动时超时，官方 Bun 1.4.5 通过健康检查并正常退出。1.4.5 真生产治理验证覆盖远程 epoch、后台恢复、Gate、封存下载和 ChangeSet 撤回。证据 `execution/mysql-windows-bun-version-comparison.json`、`execution/mysql-governed-upgraded-bun-remediation.json`。 |
 | Web 业务流程 | 通过 | 异步真实 Chromium 覆盖厂区范围和 SSE、失败工位定位、草稿发布与回滚、Bearer 下载、原 TAR 上传、不同目标厂区以及买方验收。API 回归校验业务包 CAS 字节一致及截断包拒绝。证据 `operator/verify-web-patch-browser.txt`、`operator/verify-web-package-browser.txt`。 |
 | 本地同步画布 | 通过 | Chromium 在本地 SQLite 同步入口发布两版，回滚后恢复首版图并获得独立发布 ID。同步及异步的业务包导出保留生效图，买方从自己的发布记录开始。证据 `operator/verify-web-sync-graph-browser.txt`。 |
 | 容器 Foreman 邮箱 | 通过 | Kiri Linux socket 启动固定摘要的离线 Harness 夹具，真实挂载的邮箱完成工位读取、绑定与仓库登记，结果持久化且轮次为 `done/applied`。越权请求被拒绝，响应目录只读。 |
@@ -24,6 +25,7 @@
 | 文件来源与普通 Operator Gate | 回归通过 | Machine 校验本地来源，Operator 启动边界取得来源的只读挂载及物料授权。声明输出 Gate 的工位执行记录类型、记录引用和实际暂存文件校验。来源测试通过注入 launcher 读取已校验的目录。 [协调器回归](../backend/tests/async-coordinators.test.ts) |
 | 其他官方 Harness | 有限实测 | 官方 Kimi 0.28.1、Qwen 0.28.4 与本地模型夹具完成协议和进程复验。DeepSeek Desktop 原生 ACP、headless 与发布版适配器均已复验。供应商账号、角色及部署环境的完整覆盖见下文。 |
 | Pi 原生 CLI | 夹具通过 | Pi 0.73.1 和 1.6.0 从异步入口走完 profile 验证、Operator 开单、产物 Gate 和跨进程会话续接。真实 CLI 请求的路径、模型和合成认证均匹配。证据 `pi-official/pi-0.73.1-production-results.json`、`pi-official/pi-1.6.0-production-results.json`。 |
+| Pi 容器网关 | 夹具通过 | Linux 本地 Podman 使用 Pi 1.6.0、只读模型配置挂载和真实 egress relay。Web profile 验证成功，Operator Gate 通过并保存产物，两次实际 HTTPS 请求的认证头、路径与模型均匹配夹具。证据 `pi-official/pi-1.6.0-container-egress-results.json`。 |
 
 ## 生产入口与数据库
 
@@ -119,8 +121,7 @@
 ## 尚缺的验收证据
 
 - **生产故障与业务时长。** 已实测生产 Registry 组合与真实 DeepSeek Operator 的各自终点。长任务、主机或容器故障下的供应商会话续接、跨主机共享状态、恢复时的容量及 SLO 仍待测。 [部署说明](../deploy/README.md) · [容器验收契约](../spec/system/testing.md)
-- **Windows MySQL 独立启动。** Windows Bun 1.3.14 通过 Podman 回环端口转发直启，40 秒超时。MySQL 已执行首条 `CREATE TABLE IF NOT EXISTS beans` 并创建表，Bun 查询未返回。相同 MySQL 服务与等价 TLS 配置下，Linux Bun 通过容器网络命名空间成功启动。测试同时改变了 Bun 平台和端口路径。Bun MySQL 明确拒绝 `prepare:false`。证据 `execution/mysql-governed-diagnostic.json`、`execution/mysql-platform-comparison.json`。 [仓库初始化](../backend/src/legacy/async-warehouse.ts) · [兼容性入口](../tools/sql-compatibility-harness.ts)
-- **供应商与角色覆盖。** DeepSeek 官方服务通过 Foreman 和 Operator 两条实测。Kimi、Qwen 和 Pi 的真实二进制使用本地供应商夹具。Pi 自定义 Base URL 目前限原生 CLI，容器模式在启动前明确拒绝该组合。ZCode 缺可核验官方可执行文件。机器环境中曾映射的另一枚 DeepSeek AK 已实测获得上游 401。 [Harness 声明](../backend/src/harness.ts) · [凭据解析](../backend/src/foreman-credentials.ts)
+- **供应商与角色覆盖。** DeepSeek 官方服务通过 Foreman 和 Operator 两条实测。Kimi、Qwen 和 Pi 的真实二进制使用本地供应商夹具。Pi 自定义 Base URL 容器已验证同一 Linux 主机的只读挂载和 HTTPS egress。ZCode 4.0.0 官方桌面软件包发现内置 CLI，CLI 的生产工作流仍待验收。机器环境中曾映射的另一枚 DeepSeek AK 已实测获得上游 401。 [Harness 声明](../backend/src/harness.ts) · [凭据解析](../backend/src/foreman-credentials.ts)
 - **治理范围。** 普通业务图发布已具备生产样本的物料路由回放。改线后需要执行新 Harness 才能验证新产物，当前报告把无法复用旧产物的工位记为 `not_performed`。Registry ChangeSet 负责 Registry 文件的 GoldenSet、影子执行和签核。 [普通图发布回归](../backend/tests/business-graph-shadow.test.ts) · [Registry ChangeSet 回归](../backend/tests/changesets.test.ts)
 - **验收覆盖。** 标准命令覆盖活动验收、策略、MRL、类型与 Web 构建。真实数据库、Chromium 和上游模型使用独立见证，历史 M17 真实产品见证仍待重放。 [验收入口](../tools/harness.ts) · [历史见证](journal/2026-11-24-m17-replay.md) · [既有登记](known-issues-2026-11-24.md)
 

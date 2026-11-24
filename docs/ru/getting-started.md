@@ -12,7 +12,7 @@
 
 | Инструмент | Для чего нужен | Примечания |
 |---|---|---|
-| Bun 1.3.14 | active control plane |
+| Bun 1.4.5 | active control plane |
 | [uv](https://docs.astral.sh/uv/) | управление зависимостями и venv | `uv sync` устанавливает группы runtime и dev |
 | Docker | провайдер `docker` по умолчанию, уровни тестов с Docker, `serve` | для этого руководства не обязателен |
 | Claude Code / Codex | станции с настоящими агентами | необязательно; тесты используют `tests/fakes/fake_agent.py` |

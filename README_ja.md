@@ -62,7 +62,7 @@
 
 ### 前提条件
 
-- **Bun 1.3.14** for the active control plane
+- **Bun 1.4.5** for the active control plane
 - **Docker**（任意）：既定の `docker` サンドボックスプロバイダーと Docker テスト層で必要です。この README の内容はすべて `--provider local` でも動きます。
 - **エージェント CLI**（任意）：実際のステーションでは Claude Code か Codex を使います。テストはスクリプト化された fake agent で代用します。
 

@@ -12,7 +12,7 @@
 
 | 도구 | 용도 | 비고 |
 |---|---|---|
-| Bun 1.3.14 | active control plane |
+| Bun 1.4.5 | active control plane |
 | [uv](https://docs.astral.sh/uv/) | 의존성과 가상 환경 관리 | `uv sync`가 runtime과 dev 그룹을 설치 |
 | Docker | 기본 `docker` 프로바이더, Docker 테스트 계층, `serve` | 이 가이드에서는 선택 |
 | Claude Code / Codex | 실제 에이전트 스테이션 | 선택. 테스트는 `tests/fakes/fake_agent.py`를 사용 |

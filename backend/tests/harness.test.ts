@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { chooseTransport, decodeOfficialLine, harnessCredentialVariable, harnessEndpointEnv, harnessProcessCommand, officialCliInvocation, officialHarness, officialHarnesses, OfficialCliTransport, spawnOfficialProcess, windowsClaudeExecutable } from "../src/harness";
+import { chooseTransport, decodeOfficialLine, harnessCredentialVariable, harnessEndpointEnv, harnessProcessCommand, officialCliInvocation, officialHarness, officialHarnesses, OfficialCliTransport, spawnOfficialProcess, supportsLocalProjectMounts, windowsClaudeExecutable } from "../src/harness";
 import { harnessEgressPlan } from "../src/harness-sandbox";
 import { AcpTransport, decodeAcpLine } from "../src/acp";
 import type { HarnessEvent, HarnessSession } from "../src/harness";
@@ -508,7 +508,29 @@ describe("official Harness boundary", () => {
     expect(events.map(({ type, sessionId }) => [type, sessionId])).toEqual([
       ["session.started", "pi-fixture"], ["record", "pi-fixture"], ["session.finished", "pi-fixture"],
     ]);
-    await expect(transport.start({ ...request, containerImage: `pi@sha256:${"a".repeat(64)}` })).rejects.toThrow("require the native official CLI");
+    const containerRequest = { ...request, containerImage: `pi@sha256:${"a".repeat(64)}` };
+    if (!supportsLocalProjectMounts()) {
+      await expect(transport.start(containerRequest)).rejects.toThrow("require a local Linux container runtime");
+      return;
+    }
+    await expect(transport.start({ ...containerRequest, resumeId: "pi-fixture" })).rejects.toThrow("scoped to one launch");
+    const configDir = mkdtempSync(join(realpathSync(tmpdir()), "mao-test-pi-model-"));
+    try {
+      const modelsFile = join(configDir, "models.json");
+      writeFileSync(modelsFile, "{}", "utf8");
+      const configured = harnessProcessCommand(["pi"], { containerImage: containerRequest.containerImage, env: {}, piModelsFile: modelsFile });
+      expect(configured.command).toContain(`type=bind,source=${modelsFile},target=/tmp/models.json,readonly`);
+      expect(() => harnessProcessCommand(["pi"], { containerImage: containerRequest.containerImage, env: {}, piModelsFile: configDir })).toThrow("canonical local file");
+      const containerTransport = new OfficialCliTransport(definition, (argv) => {
+        expect(argv).toContain("--no-session");
+        return { stdout: new Blob([output]).stream(), kill() {} };
+      });
+      const containerSession = await containerTransport.start(containerRequest);
+      for await (const event of containerSession.events()) expect(event.sessionId).toBeUndefined();
+      await containerSession.close();
+    } finally {
+      rmSync(configDir, { recursive: true, force: true });
+    }
   });
 
   test("initializes ACP, creates a session and sends the prompt through stdin", async () => {

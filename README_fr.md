@@ -62,7 +62,7 @@ Le pas-à-pas de [docs/fr/getting-started.md](docs/fr/getting-started.md) montre
 
 ### Prérequis
 
-- **Bun 1.3.14** for the active control plane
+- **Bun 1.4.5** for the active control plane
 - **Docker** (facultatif) : nécessaire pour le fournisseur de sandbox par défaut `docker` et pour les niveaux de tests Docker. Tout ce README fonctionne aussi avec `--provider local`.
 - **Un agent CLI** (facultatif) : Claude Code ou Codex pour de vraies stations. Les tests utilisent à la place un agent factice scripté.
 

@@ -2,13 +2,13 @@
 
 The control plane is a Bun process and launches official Harnesses through the embedded rootless Podman or headless Kiri provider. The supported production topology runs Bun as the same user that owns the local container runtime. This keeps project and material bind mounts in one host path namespace.
 
-Build the production image with the repository's pinned Bun runtime and `bun.lock` frontend lockfile.
+Build the production image with Bun 1.4.5 and the repository's `bun.lock` frontend lockfile.
 
 ```bash
 podman build -f deploy/mao-control-plane.Containerfile -t localhost/mao-control-plane:latest .
 ```
 
-Install Bun and the repository under `~/mao`, then enable the user service. The service keeps SQLite, CAS and the encrypted vault under `~/.local/share/mao`. Runtime readiness is checked by the Bun control plane, so the same unit supports either rootless Podman or headless Kiri.
+Install Bun 1.4.5 and the repository under `~/mao`, then enable the user service. The service keeps SQLite, CAS and the encrypted vault under `~/.local/share/mao`. Runtime readiness is checked by the Bun control plane, so the same unit supports either rootless Podman or headless Kiri.
 
 ```bash
 mkdir -p ~/.config/systemd/user

@@ -4,7 +4,7 @@ The active project is a Bun + TypeScript business control plane.
 
 ## Prerequisites
 
-- Bun 1.3.14 (validated with this project; the Registry and fixtures use `Bun.YAML`)
+- Bun 1.4.5 (validated with this project. The Registry and fixtures use `Bun.YAML`.)
 - Podman 6 or Kiri 0.2+
 - An official Harness such as Claude Code, Codex, Pi, Qwen Code, DeepSeek Harness, Kimi Code or ZCode, when real operator sessions are needed
 

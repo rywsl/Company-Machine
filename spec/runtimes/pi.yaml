@@ -1,6 +1,6 @@
 # 参考 OperatorRuntime：Pi 官方 CLI 无头 JSON 模式（spec/system/runtimes.md 4.1）。
 # Pi 由官方 CLI 负责模型、工具和认证，控制面只接收 stdout JSONL。
-# 普通业务 Harness 的本机 Base URL 配置使用私有 models.json 和进程环境中的 OPENAI_API_KEY。
+# 普通业务 Harness 的 Base URL 配置使用私有 models.json 和进程环境中的 OPENAI_API_KEY。
 apiVersion: mao/v1
 kind: OperatorRuntime
 metadata: {name: pi, version: 1}

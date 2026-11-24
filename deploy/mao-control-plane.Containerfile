@@ -1,4 +1,4 @@
-ARG BASE_IMAGE=oven/bun:1.3.14
+ARG BASE_IMAGE=oven/bun:1.4.5
 
 FROM ${BASE_IMAGE} AS build
 WORKDIR /app

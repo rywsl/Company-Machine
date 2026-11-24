@@ -60,7 +60,7 @@ The walkthrough in [docs/en/getting-started.md](docs/en/getting-started.md) show
 
 ### Prerequisites
 
-- **Bun** for the business control plane and **Podman** or **Kiri** for managed sandboxes. The Kiri backend uses the official Linux headless service and its Unix socket. [Linux setup](docs/en/getting-started.md#use-headless-kiri-on-linux)
+- **Bun 1.4.5** for the business control plane and **Podman** or **Kiri** for managed sandboxes. The Kiri backend uses the official Linux headless service and its Unix socket. [Linux setup](docs/en/getting-started.md#use-headless-kiri-on-linux)
 - **An agent CLI** (optional): a configured official Harness for real stations. The tests use a scripted fake agent instead.
 
 ### Install and verify
