@@ -5,7 +5,6 @@ import { tmpdir } from "node:os";
 import { createHmac } from "node:crypto";
 import { createAsyncApp, startAsyncServer } from "../src/async-server";
 import { controlPlaneMode } from "../src/index";
-import { openForemanMailbox } from "../src/foreman-mailbox";
 import { RunPlan } from "../src/legacy/runplan";
 import { acceptAsyncBusinessSystem, importAsyncBusinessSystem } from "../src/async-portability";
 
@@ -304,50 +303,156 @@ test("createAsyncApp exposes the web projection and external Foreman control loo
   } finally { await app.shutdown(); rmSync(root, { recursive: true, force: true }); }
 });
 
-test("a replacement Foreman mailbox returns the original BusinessRun for the same inbox and request", async () => {
+test("the Foreman mailbox replays a pre-upgrade Run and keeps new request identities scoped", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-async-foreman-run-replay-"));
+  const legacyRequest = "r-" + "1".repeat(32);
+  const newRequest = "r-" + "2".repeat(32);
+  let systemId = "";
+  let reply: (ids: string[]) => void;
+  let commands: string[] = [];
   const app = createAsyncApp({
     root,
     env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" },
-    dispatchers: { operator: async () => {} },
+    ensureRuntime: async () => {},
+    spawn: async (_, options) => {
+      const result: string[] = [];
+      for (const id of commands) {
+        const request = join(options.foremanMailbox!, "requests", id + ".json");
+        const response = join(options.foremanMailbox!, "responses", id + ".json");
+        writeFileSync(request + ".part", JSON.stringify({ id, op: "business.run", args: { systemId } }));
+        renameSync(request + ".part", request);
+        for (let wait = 0; wait < 150 && !existsSync(response); wait++) {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        const received = JSON.parse(readFileSync(response, "utf8"));
+        expect(received).toMatchObject({ id, ok: true });
+        expect(typeof received.result?.id).toBe("string");
+        result.push(received.result.id);
+      }
+      reply(result);
+      return {
+        stdout: new ReadableStream<Uint8Array>({ start(controller) {
+          controller.enqueue(new TextEncoder().encode('{"type":"result","result":"done"}\n'));
+          controller.close();
+        } }),
+        exited: Promise.resolve(0), kill() {},
+      };
+    },
   });
   try {
     const store = await app.store;
     const system = await store.createBusinessSystem({ name: "Foreman Run replay" });
+    systemId = system.id;
+    await store.createBusinessUnit({ id: "upgrade-unit", businessSystemId: system.id, kind: "operator", name: "Operator", status: "ready", metadata: {} });
+    await store.saveHarnessProfile({ role: "foreman", runtime: "claude-code", model: "fixture", image: "local/foreman@sha256:" + "a".repeat(64) });
     const first = await store.enqueueForemanTalk({ body: "First turn" });
-    const second = await store.enqueueForemanTalk({ body: "Second turn" });
-    const firstRequest = "r-" + "1".repeat(32);
-    const secondRequest = "r-" + "2".repeat(32);
-    const requestRun = async (inboxId: string, id: string): Promise<string> => {
-      const mailbox = openForemanMailbox({ inboxId, systems: new Set([system.id]), projectSystem: () => system.id }, app.fetch);
-      try {
-        const request = join(mailbox.root, "requests", id + ".json");
-        writeFileSync(request + ".part", JSON.stringify({ id, op: "business.run", args: { systemId: system.id } }));
-        renameSync(request + ".part", request);
-        const response = join(mailbox.root, "responses", id + ".json");
-        await mailbox.flush();
-        if (!existsSync(response)) await mailbox.flush();
-        const reply = JSON.parse(readFileSync(response, "utf8"));
-        expect(reply.id).toBe(id);
-        expect(reply.ok).toBe(true);
-        expect(typeof reply.result?.id).toBe("string");
-        return reply.result.id;
-      } finally {
-        await mailbox.stop();
-        mailbox.remove();
-      }
+    const original = await store.createBusinessRun({ businessSystemId: system.id, trigger: "foreman", dispatch: false });
+    const key = `foreman:${first.envelope.id}:${legacyRequest}`;
+    await store.db.query("UPDATE business_runs SET idempotency_key=? WHERE id=?").run(key, original.id);
+    const reserved = await app.fetch(new Request(`http://localhost/api/v1/business-systems/${system.id}/runs`, {
+      method: "POST", body: JSON.stringify({ trigger: "foreman", idempotency_key: key.toUpperCase() }),
+    }));
+    expect(reserved.status).toBe(400);
+    expect(await reserved.json()).toMatchObject({ code: "BUSINESS_IDEMPOTENCY_RESERVED" });
+    const processTurn = async (ids: string[]) => {
+      commands = ids;
+      const complete = new Promise<string[]>((resolve) => { reply = resolve; });
+      await app.recoverQueuedWork();
+      return complete;
     };
-    const created = await requestRun(first.envelope.id, firstRequest);
-    expect(await requestRun(first.envelope.id, firstRequest)).toBe(created);
-    expect((await store.listBusinessRuns(system.id)).map(({ id }) => id)).toEqual([created]);
-
-    const otherRequest = await requestRun(first.envelope.id, secondRequest);
-    const otherTurn = await requestRun(second.envelope.id, firstRequest);
-    expect(new Set([created, otherRequest, otherTurn]).size).toBe(3);
-    expect((await store.listBusinessRuns(system.id)).map(({ id }) => id).sort()).toEqual([created, otherRequest, otherTurn].sort());
+    const [replayed, created] = await processTurn([legacyRequest, newRequest]);
+    expect(replayed === original.id).toBe(true);
+    expect(created).not.toBe(original.id);
+    for (let wait = 0; wait < 150 && (await store.getForemanMessage(first.envelope.id))?.status !== "done"; wait++) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    expect((await store.getForemanMessage(first.envelope.id))?.status).toBe("done");
+    await store.enqueueForemanTalk({ body: "Second turn" });
+    const [otherTurn] = await processTurn([legacyRequest]);
+    expect(new Set([replayed, created, otherTurn]).size).toBe(3);
+    expect((await store.listBusinessRuns(system.id)).map(({ id }) => id).sort()).toEqual([original.id, created, otherTurn].sort());
+    await store.cancelBusinessRun(original.id);
+    await store.deliverForemanRunResults();
+    expect((await store.listTalkMessages()).some(({ metadata }) => metadata.run_id === original.id && metadata.kind === "run_result")).toBe(false);
   } finally {
     await app.shutdown();
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("the async Foreman replays a committed artifact receipt after another control plane takes over", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-mailbox-receipt-"));
+  const env = { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: `sqlite://${join(root, "state.db").replaceAll("\\", "/")}` };
+  const id = "r-" + "3".repeat(32);
+  let projectId = "";
+  let resolveFirst!: (reply: unknown) => void;
+  let finishFirst!: () => void;
+  const firstReply = new Promise<unknown>((resolve) => { resolveFirst = resolve; });
+  const firstWait = new Promise<void>((resolve) => { finishFirst = resolve; });
+  const send = async (mailbox: string, commandId = id, summary = "Original report") => {
+    const input = join(mailbox, "requests", commandId + ".json");
+    const output = join(mailbox, "responses", commandId + ".json");
+    writeFileSync(input + ".tmp", JSON.stringify({ id: commandId, op: "business.artifact",
+      args: { projectId, ref: "material://mailbox-report", kind: "report", summary } }));
+    renameSync(input + ".tmp", input);
+    for (let i = 0; i < 150; i++) {
+      if (existsSync(output)) return JSON.parse(readFileSync(output, "utf8"));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    throw new Error("Foreman mailbox did not reply");
+  };
+  const finish = () => ({
+    stdout: new ReadableStream<Uint8Array>({ start(controller) {
+      controller.enqueue(new TextEncoder().encode('{"type":"result","result":"done"}\n'));
+      controller.close();
+    } }),
+    exited: Promise.resolve(0), kill() {},
+  });
+  const first = createAsyncApp({ root, env, ensureRuntime: async () => {}, spawn: async (_, options) => {
+    resolveFirst(await send(options.foremanMailbox!));
+    await firstWait;
+    return finish();
+  } });
+  let second: ReturnType<typeof createAsyncApp> | undefined;
+  try {
+    const store = await first.store;
+    const system = await store.createBusinessSystem({ name: "Mailbox receipt" });
+    const project = await store.createProject({ businessSystemId: system.id, name: "Mailbox project" });
+    projectId = project.id;
+    await store.saveHarnessProfile({ role: "foreman", runtime: "claude-code", model: "fixture", image: "local/reviewer@sha256:" + "a".repeat(64) });
+    const { envelope } = await store.enqueueForemanTalk({ body: "Prepare a report", metadata: { project_id: projectId, business_system_id: system.id } });
+    await first.recoverQueuedWork();
+    const initial = await firstReply;
+    expect(initial).toMatchObject({ ok: true, result: { ref: "material://mailbox-report" } });
+    const owner = await store.db.query<{ claim_token: string }>("SELECT claim_token FROM foreman_outbox WHERE id=?").get(envelope.id);
+    expect(owner?.claim_token).toBeDefined();
+    const changed = await store.applyForemanMailboxWrite(envelope.id, owner!.claim_token, { id, digest: "different" },
+      async () => { throw new Error("Conflicting request ran again"); });
+    expect(changed.error?.code).toBe("FOREMAN_REQUEST_CONFLICT");
+    const rejected = await store.applyForemanMailboxWrite(envelope.id, owner!.claim_token, { id: "rejected", digest: "test" }, async (transactional) => {
+      await transactional.createArtifact({ projectId, ref: "material://rolled-back", kind: "report", metadata: {} });
+      return { id: "rejected", ok: false, result: null, error: { code: "FIXTURE_REJECTED", message: "Fixture rejection" } };
+    });
+    expect(rejected.error?.code).toBe("FIXTURE_REJECTED");
+    expect((await store.listArtifacts(projectId)).map(({ ref }) => ref)).toEqual(["material://mailbox-report"]);
+    await store.db.query("UPDATE foreman_outbox SET claimed_at=? WHERE id=?").run("2000-01-01T00:00:00.000Z", envelope.id);
+    let resolveSecond!: (reply: unknown) => void;
+    const secondReply = new Promise<unknown>((resolve) => { resolveSecond = resolve; });
+    second = createAsyncApp({ root, env, ensureRuntime: async () => {}, spawn: async (_, options) => {
+      resolveSecond(await send(options.foremanMailbox!));
+      return finish();
+    } });
+    await second.recoverQueuedWork();
+    expect(await secondReply).toEqual(initial);
+    const stale = await store.applyForemanMailboxWrite(envelope.id, owner!.claim_token, { id, digest: "different" },
+      async () => { throw new Error("Stale request reached handler"); });
+    expect(stale.error?.code).toBe("FOREMAN_CLAIM_INACTIVE");
+    expect(await store.listArtifacts(projectId)).toMatchObject([{ ref: "material://mailbox-report", summary: "Original report" }]);
+    expect(await store.db.query("SELECT request_id FROM foreman_mailbox_receipts WHERE message_id=?").all(envelope.id)).toEqual([{ request_id: id }]);
+  } finally {
+    finishFirst();
+    await Promise.allSettled([first.shutdown(), second?.shutdown()]);
+    rmSync(root, { recursive: true, force: true, maxRetries: 3 });
   }
 });
 

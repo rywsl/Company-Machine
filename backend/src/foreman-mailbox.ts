@@ -1,7 +1,8 @@
 import { chmodSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CtlServer, type CtlResponse } from "./legacy/factoryctl";
+import { CtlServer, type CtlRequest, type CtlResponse } from "./legacy/factoryctl";
+import { canonicalBytes, digestBytes } from "./legacy/foundation";
 import { parseRepositoryRegistration, type RegisterRepository, type RegisterRepositoryAsync } from "./project-registration";
 
 export const foremanMailboxTarget = "/mao/foreman";
@@ -16,7 +17,7 @@ export const foremanMailboxContract = [
   "business.bind 使用 systemId、unitId、harness 和可选 model。",
   "business.artifact 使用 projectId、kind、ref、summary 和可选的 recordType、files。files 只含文件引用。",
   "business.conversion 使用 systemId、kind、summary 和可选 inputs、outputs。business.conversions 读取转换状态。business.runs 读取运行和 Operator 状态。business.artifacts 与 business.materials 读取业务记录。business.run 使用 systemId 和可选 inputs。",
-  "同一轮重试同一次 business.run 开单时复用原请求 id。需要另外开单时使用新 id。",
+  "同一轮重试业务写操作时复用原请求 id 和参数。执行另一项操作时使用新 id。",
   "business.improvements 读取产物改进请求。business.improvement.plan 使用 improvementId、decision（retry、new_run、patch_machine、patch_operator 或 combined）以及可选 targetRunId、targetKind、targetId、patchSummary、capabilities、configuration、scope、reason。",
   "business.revisions 读取 Machine 和 Operator revision。business.revision.create 创建 revision。business.controls 读取运行控制。business.control.request 创建 patch 或 restart 控制，business.control.apply 使其生效。",
   "来源工具准备完成后使用 project.resource.ready，提供 projectId 和 requestId，让等待中的 Operator 自动恢复。",
@@ -25,12 +26,23 @@ export const foremanMailboxContract = [
 ].join(" ");
 
 type FetchBusiness = (request: Request) => Promise<Response>;
+export type ForemanMailboxServices = {
+  fetchBusiness: FetchBusiness;
+  registerRepository?: RegisterRepository | RegisterRepositoryAsync;
+};
+export type ForemanMailboxMutation = (
+  request: { id: string; digest: string },
+  apply: (services: ForemanMailboxServices) => Promise<CtlResponse>,
+) => Promise<CtlResponse>;
 type Scope = {
   inboxId: string;
   systems: ReadonlySet<string>;
   projectSystem: (projectId: string) => string | undefined;
   projectId?: string;
   redactText?: (value: string) => string;
+  mutate?: ForemanMailboxMutation;
+  readOnly?: boolean;
+  resultRunId?: string;
 };
 type Operation = { method: "GET" | "POST" | "PATCH"; path: string; body?: Record<string, unknown> };
 
@@ -64,11 +76,15 @@ function secretRequest(args: Record<string, unknown>, scope: Scope): Operation |
 }
 
 function operation(id: string, op: string, args: Record<string, unknown>, scope: Scope): Operation | undefined {
+  if (scope.readOnly) {
+    if (op !== "business.run.show" || !identifier(args.runId) || args.runId !== scope.resultRunId) return;
+    return { method: "GET", path: "/api/v1/runs/" + encodeURIComponent(args.runId) };
+  }
   const { systemId, projectId, unitId, harness, model, graph, kind, ref, summary, recordType, files, inputs, outputs } = args;
   if (op === "project.secret.request") return secretRequest(args, scope);
   if (op === "project.resource.ready") {
     if (!projectInScope(args.projectId, scope) || !identifier(args.requestId)) return;
-    return { method: "POST", path: "/api/v1/secrets/requests/" + encodeURIComponent(args.requestId) + "/ready" };
+    return { method: "POST", path: "/api/v1/secrets/requests/" + encodeURIComponent(args.requestId) + "/ready", body: { project_id: args.projectId } };
   }
   if (op === "business.artifact") {
     if (!projectInScope(projectId, scope) || !reference(ref) || !text(kind) || !text(summary)) return;
@@ -202,7 +218,9 @@ function reported(op: string, value: unknown): unknown {
     }).filter(Boolean);
   }
   if (!object(value)) return null;
-  if (op === "project.secret.request" || op === "project.resource.ready") return { id: value.request_id, status: value.state };
+  if (op === "project.secret.request" || op === "project.resource.ready") {
+    return { id: value.request_id ?? value.id, status: value.state ?? value.status };
+  }
   if (op === "business.bind" && object(value.unit) && object(value.binding)) {
     return { id: value.unit.id, harness: value.binding.harnessRuntime, model: value.binding.model };
   }
@@ -225,36 +243,50 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
     chmodSync(requests, 0o1777);
     chmodSync(responses, 0o755);
     const systems = new Set(scope.systems);
-    const operations = { ...scope, systems };
-    const registrations = new Map<string, NonNullable<ReturnType<RegisterRepository>>>();
+    const registeredProjects = new Map<string, string>();
+    const operations = { ...scope, systems, projectSystem: (id: string) => registeredProjects.get(id) ?? scope.projectSystem(id) };
+    const services = { fetchBusiness, registerRepository };
+    const mutate = (request: CtlRequest, apply: (services: ForemanMailboxServices) => Promise<CtlResponse>) =>
+      scope.mutate ? scope.mutate({ id: request.id, digest: digestBytes(canonicalBytes(request)) }, apply) : apply(services);
     let operationCount = 0;
     const server = new CtlServer(root, {
-      async handle({ id, op, args }) {
+      async handle(command) {
+        const { id, op, args } = command;
         if (!active) return denied(id, "FOREMAN_MAILBOX_CLOSED", "厂长邮箱已关闭");
+        if (scope.readOnly && op !== "business.run.show") return denied(id, "FOREMAN_MAILBOX_READ_ONLY", "运行结果通知仅允许读取当前运行状态");
         if (op === "project.register") {
           const input = parseRepositoryRegistration(args);
           if (!registerRepository || !input || (input.systemId !== undefined && !systems.has(input.systemId))) {
             return denied(id, "FOREMAN_OPERATION_INVALID", "登记需要无凭据的仓库 URL，指定业务系统时须在当前轮范围内");
           }
-          const result = registrations.get(id) ?? await registerRepository(input);
-          if (!result) return denied(id, "FOREMAN_OPERATION_FAILED", "目标业务系统已不存在");
-          registrations.set(id, result);
-          systems.add(result.systemId);
-          operationCount++;
-          return { id, ok: true, result, error: null };
+          const reply = await mutate(command, async (services) => {
+            const result = await services.registerRepository?.(input);
+            return result ? { id, ok: true, result, error: null } : denied(id, "FOREMAN_OPERATION_FAILED", "目标业务系统已不存在");
+          });
+          if (reply.ok && object(reply.result) && typeof reply.result.systemId === "string") {
+            systems.add(reply.result.systemId);
+            if (typeof reply.result.projectId === "string") registeredProjects.set(reply.result.projectId, reply.result.systemId);
+            operationCount++;
+          }
+          return reply;
         }
         const request = operation(id, op, args, operations);
         if (!request) return denied(id, "FOREMAN_OPERATION_INVALID", "操作参数无效，或目标不在当前轮的范围内");
-        const response = await fetchBusiness(new Request("http://localhost" + request.path, {
-          method: request.method,
-          ...(request.body && { headers: { "content-type": "application/json" }, body: JSON.stringify(request.body) }),
-        }));
-        if (op === "project.secret.request" && response.status === 400) {
-          return denied(id, "FOREMAN_OPERATION_INVALID", "项目密钥名称无效");
-        }
-        if (!response.ok) return denied(id, "FOREMAN_OPERATION_FAILED", "业务操作失败（HTTP " + response.status + "）");
-        if (request.method !== "GET") operationCount++;
-        return { id, ok: true, result: reported(op, await response.json()), error: null };
+        const apply = async ({ fetchBusiness }: ForemanMailboxServices): Promise<CtlResponse> => {
+          const response = await fetchBusiness(new Request("http://localhost" + request.path, {
+            method: request.method,
+            ...(request.body && { headers: { "content-type": "application/json" }, body: JSON.stringify(request.body) }),
+          }));
+          if (op === "project.secret.request" && response.status === 400) {
+            return denied(id, "FOREMAN_OPERATION_INVALID", "项目密钥名称无效");
+          }
+          if (!response.ok) return denied(id, "FOREMAN_OPERATION_FAILED", "业务操作失败（HTTP " + response.status + "）");
+          return { id, ok: true, result: reported(op, await response.json()), error: null };
+        };
+        if (request.method === "GET") return apply(services);
+        const reply = await mutate(command, apply);
+        if (reply.ok) operationCount++;
+        return reply;
       },
     }, { responseMode: 0o644 });
     server.start();

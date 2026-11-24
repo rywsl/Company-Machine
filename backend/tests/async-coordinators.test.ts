@@ -446,7 +446,10 @@ test("async Foreman persists and resumes the official Harness session", async ()
   const app = createAsyncApp({
     root,
     env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" },
-    spawn: async (argv) => { invocations.push(argv); return processFor([JSON.stringify({ type: "assistant", content: "继续" }), JSON.stringify({ type: "result", result: "完成" })]); },
+    spawn: async (argv) => {
+      invocations.push(argv);
+      return processFor([JSON.stringify({ type: "result", result: "完成", session_id: "official-factory-session" })]);
+    },
   });
   try {
     await app.fetch(new Request("http://localhost/api/web/harnesses/configure", {
@@ -465,9 +468,108 @@ test("async Foreman persists and resumes the official Harness session", async ()
     }
     expect(invocations.length).toBe(2);
     expect(invocations[1]).toContain("--resume");
+    expect(invocations[1]).toContain("official-factory-session");
   } finally {
     await app.shutdown();
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("native Foreman resumes the exact scoped session after a coordinator restart", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-scoped-foreman-"));
+  const dsn = "sqlite://" + join(root, "state.db");
+  let store = await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn })));
+  const invocations: string[][] = [];
+  const spawn = (argv: string[]) => {
+    invocations.push(argv);
+    const resume = argv.indexOf("--resume");
+    const sessionId = resume >= 0 ? argv[resume + 1] : "official-session-" + invocations.length;
+    return processFor([JSON.stringify({ type: "result", result: "done", session_id: sessionId })]);
+  };
+  let foreman = new AsyncForemanCoordinator({ store, spawn });
+  try {
+    await store.saveHarnessProfile({ role: "foreman", runtime: "claude-code", model: "fixture", foreman_session_id: "legacy-factory" });
+    const system = await store.createBusinessSystem({ name: "Scoped factory" });
+    const target = await store.createProject({ name: "Target project", businessSystemId: system.id });
+    const sibling = await store.createProject({ name: "Sibling project", businessSystemId: system.id });
+    const scoped = { business_system_id: system.id, project_id: target.id };
+    const first = await store.enqueueForemanTalk({ body: "first", metadata: scoped });
+    await foreman.dispatch(first.envelope.id);
+    await foreman.close();
+    await store.close();
+    store = await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn })));
+    foreman = new AsyncForemanCoordinator({ store, spawn });
+    for (const [body, metadata] of [
+      ["sibling", { business_system_id: system.id, project_id: sibling.id }],
+      ["system", { business_system_id: system.id }],
+      ["factory", {}],
+      ["same project", { project_id: target.id }],
+    ] as const) {
+      const turn = await store.enqueueForemanTalk({ body, metadata });
+      await foreman.dispatch(turn.envelope.id);
+      expect((await store.getForemanMessage(turn.envelope.id))?.status).toBe("done");
+    }
+    expect(invocations.slice(0, 3).every((argv) => !argv.includes("--resume"))).toBe(true);
+    expect(invocations[3]).toContain("legacy-factory");
+    expect(invocations[4]).toContain("--resume");
+    expect(invocations[4]).toContain("official-session-1");
+    expect(invocations[4].at(-1)).not.toContain("sibling");
+    await store.saveHarnessProfile({ role: "foreman", runtime: "claude-code", model: "new-model" });
+    const replacement = await store.enqueueForemanTalk({ body: "new model", metadata: scoped });
+    await foreman.dispatch(replacement.envelope.id);
+    expect(invocations[5]).toContain("new-model");
+    expect(invocations[5]).not.toContain("--resume");
+    expect(invocations[5].at(-1)).toContain("first");
+  } finally {
+    await foreman.close();
+    await store.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
+
+test("a recovered Foreman turn keeps its pinned profile and fences a competing scope claim", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-scoped-foreman-claim-"));
+  const dsn = "sqlite://" + join(root, "state.db");
+  const first = await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn })));
+  const second = await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn })));
+  const invocations: string[][] = [];
+  const credentialRefs: string[] = [];
+  const foreman = new AsyncForemanCoordinator({ store: second,
+    spawn: (argv) => {
+      invocations.push(argv);
+      return processFor([JSON.stringify({ type: "result", result: "done", session_id: "live-official-session" })]);
+    },
+    readSecret: async (ref) => { credentialRefs.push(ref); return "synthetic-token"; },
+  });
+  try {
+    const system = await first.createBusinessSystem({ name: "Recovered factory" });
+    const scope = { systemId: system.id };
+    const metadata = { business_system_id: system.id };
+    await first.saveHarnessProfile({ role: "foreman", runtime: "claude-code", model: "original-model", secret_ref: "vault://first" });
+    const profile = (await first.listHarnessProfiles())[0];
+    const interrupted = await first.enqueueForemanTalk({ body: "interrupted turn", metadata });
+    const later = await first.enqueueForemanTalk({ body: "later turn", metadata });
+    expect(await first.claimForemanExecution(interrupted.envelope.id, "old-owner", scope, profile, "vault://first")).toBeDefined();
+    expect(await first.saveForemanExecutionSession(interrupted.envelope.id, "old-owner", "live-official-session")).toBe(true);
+    expect(await second.claimForemanExecution(later.envelope.id, "other-owner", scope, profile)).toBeUndefined();
+    await second.recoverStaleForemanClaims("9999-01-01T00:00:00.000Z");
+    expect(await second.claimForemanExecution(later.envelope.id, "other-owner", scope, profile)).toBeUndefined();
+    expect(await first.saveForemanExecutionSession(interrupted.envelope.id, "old-owner", "wrong-session")).toBe(false);
+    await second.saveHarnessProfile({ role: "foreman", runtime: "claude-code", model: "next-model", secret_ref: "vault://second" });
+    await foreman.dispatch(interrupted.envelope.id);
+    expect(invocations[0]).toContain("original-model");
+    expect(invocations[0]).toContain("live-official-session");
+    expect(credentialRefs).toEqual(["vault://first"]);
+    expect((await second.getForemanMessage(interrupted.envelope.id))?.status).toBe("done");
+    await foreman.dispatch(later.envelope.id);
+    expect(invocations[1]).toContain("next-model");
+    expect(invocations[1]).not.toContain("--resume");
+    expect(credentialRefs).toEqual(["vault://first", "vault://second"]);
+  } finally {
+    await foreman.close();
+    await second.close();
+    await first.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 3 });
   }
 });
 

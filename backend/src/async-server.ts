@@ -269,6 +269,12 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     return { path: await (await legacyPromise).warehouse.ensureLocal(digest), size: info.size };
   }, [asyncRoot], { sourceCacheRoot: join(asyncRoot, "source-cache"), ...settings });
   const mailboxRequests = new WeakSet<Request>();
+  type MailboxTransaction = { store: AsyncBusinessStore; inboxId: string; afterCommit: Array<() => Promise<void> | void> };
+  const registerRepository = async (store: AsyncBusinessStore, { name, repoUrl, systemId }: Parameters<NonNullable<AsyncCoordinatorOptions["registerRepository"]>>[0]) => {
+    const intake = await store.onboardProject({ name, repoUrl, businessSystemId: systemId }, false);
+    const project = intake?.project;
+    return project?.businessSystemId ? { projectId: project.id, systemId: project.businessSystemId } : undefined;
+  };
   const deliveryPromise = storePromise.then((store) => new AsyncDeliveryWebhookManager(store, storage.secret));
   const dispatchersPromise: Promise<AsyncDispatchers> = Promise.all([storePromise, kernelPromise]).then(([store, kernel]) => options.dispatchers ?? createAsyncDispatchers({
     store, cwd: options.cwd, spawn: options.spawn, acpSpawn: options.acpSpawn, deepSeekCheckpointRoot: asyncRoot,
@@ -278,10 +284,15 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       mailboxRequests.add(request);
       return fetch(request);
     },
-    registerRepository: async ({ name, repoUrl, systemId }) => {
-      const intake = await store.onboardProject({ name, repoUrl, businessSystemId: systemId }, false);
-      const project = intake?.project;
-      return project?.businessSystemId ? { projectId: project.id, systemId: project.businessSystemId } : undefined;
+    registerRepository: (input) => registerRepository(store, input),
+    foremanMutation: async (inboxId, token, request, apply) => {
+      const afterCommit: MailboxTransaction["afterCommit"] = [];
+      const reply = await store.applyForemanMailboxWrite(inboxId, token, request, (scoped) => apply({
+        fetchBusiness: (request) => serveRequest(request, { store: scoped, inboxId, afterCommit }),
+        registerRepository: (input) => registerRepository(scoped, input),
+      }));
+      if (reply.ok) await Promise.allSettled(afterCommit.map(async (effect) => effect()));
+      return reply;
     },
     materialStage: () => createMaterialFileStage(storage.blob),
     machine: async (runId, unitRunId, workerStore, claimId, signal) => {
@@ -348,6 +359,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       const available = await ensureRuntime().then(() => true, () => false);
       if (available) await business.resumeRuntimeRuns();
     }
+    await business.deliverForemanRunResults();
     await (await ingressPromise).recoverStagedRequests();
     for (const runId of await business.listRecoverableBusinessRunIds()) dispatch("operator", runId, business, dispatchers);
     if ((await business.listHarnessProfiles()).some((profile) => profile.role === "foreman") || options.dispatchers?.foreman) {
@@ -356,20 +368,22 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   })().finally(() => { recovery = undefined; });
   const verificationJobs = new Map<string, AbortController>();
 
-  const fetch = async (request: Request): Promise<Response> => {
+  const fetch = (request: Request): Promise<Response> => serveRequest(request);
+  const serveRequest = async (request: Request, mailboxTransaction?: MailboxTransaction): Promise<Response> => {
     const url = new URL(request.url);
     // Keep the async control plane reachable from clients that already use the
     // main API prefix while the legacy synchronous station routes are retired.
     if (url.pathname.startsWith("/api/v1/")) url.pathname = `/api/async/${url.pathname.slice("/api/v1/".length)}`;
     const method = request.method.toUpperCase();
     try {
-      const business = await storePromise;
+      const baseStore = await storePromise;
+      const business = mailboxTransaction?.store ?? baseStore;
       const legacy = await legacyPromise;
       const kernel = await kernelPromise;
       const dispatchers = await dispatchersPromise;
       const deliveries = await deliveryPromise;
       const ingress = await ingressPromise;
-        const mailboxRequest = mailboxRequests.delete(request);
+        const mailboxRequest = Boolean(mailboxTransaction) || mailboxRequests.delete(request);
         const principal: AuthPrincipal | undefined = mailboxRequest ? { role: "admin", scoped: false } : authenticateRequest(request);
         const publicIngress = method === "POST" && url.pathname.startsWith("/api/async/in/");
         if (method === "GET" && url.pathname === "/healthz") return response({ ok: true });
@@ -452,8 +466,12 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           ? response({ code: "BUSINESS_ACCEPTANCE_REQUIRED", message: "业务系统需要在当前环境通过买方验收" }, 409) : undefined;
       };
       const dispatchControlEffects = async ({ interrupted, dispatchRunIds }: RuntimeControlEffects) => {
-        for (const claim of interrupted) await dispatchers.cancelUnitRun?.(claim);
-        for (const runId of new Set(dispatchRunIds)) dispatch("operator", runId, business, dispatchers);
+        const apply = async () => {
+          for (const claim of interrupted) await dispatchers.cancelUnitRun?.(claim);
+          for (const runId of new Set(dispatchRunIds)) dispatch("operator", runId, baseStore, dispatchers);
+        };
+        if (mailboxTransaction) mailboxTransaction.afterCommit.push(apply);
+        else await apply();
       };
       const runtimeProcedureError = (error: unknown) => {
         if (!(error instanceof Error) || !/^(?:IMPROVEMENT_[A-Z_]+|RUNTIME_[A-Z_]+|BUSINESS_ACCEPTANCE_REQUIRED)$/.test(error.message)) throw error;
@@ -1269,7 +1287,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           if (!system) return response({ error: "business system was not found" }, 404);
           const needsAcceptance = await admissionDenied(systemId);
           if (needsAcceptance) return needsAcceptance;
-          try { pin = await kernel.pin(system, { runInputs: current.materialRefs }); }
+          try { pin = await kernel.pin(system, { runInputs: current.materialRefs, database: mailboxTransaction?.store.db }); }
           catch (error) { return response({ code: "BUSINESS_KERNEL_INVALID", message: redactError(error instanceof Error ? error.message : String(error)) }, 400); }
         }
         try {
@@ -1378,27 +1396,38 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const externalId = typeof (input.externalId ?? input.external_id) === "string" ? String(input.externalId ?? input.external_id).trim() : undefined;
         const idempotencyKey = typeof (input.idempotencyKey ?? input.idempotency_key) === "string" ? String(input.idempotencyKey ?? input.idempotency_key).trim() : undefined;
         if (externalId === "" || idempotencyKey === "") return response({ error: "external_id and idempotency_key must not be empty" }, 400);
+        if (!mailboxTransaction && idempotencyKey?.toLowerCase().startsWith("foreman:")) {
+          return response({ code: "BUSINESS_IDEMPOTENCY_RESERVED", message: "该幂等键前缀由厂长邮箱保留" }, 400);
+        }
         let result: Awaited<ReturnType<AsyncBusinessStore["createBusinessRunResult"]>>;
          const metadata = input.metadata && typeof input.metadata === "object" ? { ...input.metadata } as Record<string, unknown> : {};
          delete metadata.kernel;
          delete metadata.legacy_run_id;
         try {
-           const existing = await business.findBusinessRun({ businessSystemId: system.id, externalId, idempotencyKey });
+           const existing = mailboxTransaction
+             ? await business.findLegacyForemanBusinessRun(system.id, mailboxTransaction.inboxId, idempotencyKey)
+             : await business.findBusinessRun({ businessSystemId: system.id, externalId, idempotencyKey });
            if (!existing) {
              try {
-               const binding = await kernel.pin(system, { inputs: portInputs, runInputs: portInputs ? undefined : inputs });
+               const binding = await kernel.pin(system, {
+                 inputs: portInputs, runInputs: portInputs ? undefined : inputs, database: mailboxTransaction?.store.db,
+               });
                if (binding) metadata.kernel = binding;
              } catch (error) {
                return response({ code: "BUSINESS_KERNEL_INVALID", message: redactError(error instanceof Error ? error.message : String(error)) }, 400);
              }
            }
-           result = await business.createBusinessRunResult({ businessSystemId: system.id, trigger: typeof input.trigger === "string" ? input.trigger : "manual", metadata, externalId, idempotencyKey, inputs, dispatch: input.dispatch !== false });
+           result = await business.createBusinessRunResult({ businessSystemId: system.id, trigger: typeof input.trigger === "string" ? input.trigger : "manual", metadata, externalId, idempotencyKey, inputs, dispatch: input.dispatch !== false }, mailboxTransaction?.inboxId);
         } catch (error) {
           if (error instanceof Error && error.message === "BUSINESS_ACCEPTANCE_REQUIRED") return response({ code: "BUSINESS_ACCEPTANCE_REQUIRED", message: "业务系统需要在当前环境通过买方验收" }, 409);
           if (error instanceof Error && error.message.includes("address different business runs")) return response({ error: error.message }, 409);
           throw error;
         }
-         if (!result.duplicate && result.run.status === "queued" && input.dispatch !== false) dispatch("operator", result.run.id, business, dispatchers);
+         if (!result.duplicate && result.run.status === "queued" && input.dispatch !== false) {
+           const start = () => dispatch("operator", result.run.id, baseStore, dispatchers);
+           if (mailboxTransaction) mailboxTransaction.afterCommit.push(start);
+           else start();
+         }
         return response({ ...result.run, idempotent_replay: result.duplicate }, result.duplicate ? 200 : 202);
       }
       const runMatch = url.pathname.match(/^\/api\/async\/runs\/([^/]+)$/);
@@ -1565,11 +1594,16 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (denied) return denied;
         const record = await business.getSecretRequest(id(secretReady[1]));
         if (!record) return response({ error: "secret request was not found" }, 404);
+        if (mailboxRequest && (await body()).project_id !== record.projectId) return response({ error: "secret request was not found" }, 404);
         if (!(await visibleAsyncProject(record.projectId))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该项目权限" }, 403);
         if (record.status !== "requested") return response({ error: "secret request is no longer requested" }, 409);
         if (!await storage.secret.has(record.vaultRef)) return response({ error: "secret value is not available in SecretProvider" }, 409);
         const ready = await business.markSecretAvailable(record.id);
-        if (ready) for (const runId of await business.resumeResourceRuns(record.id)) dispatch("operator", runId, business, dispatchers);
+        if (ready) for (const runId of await business.resumeResourceRuns(record.id)) {
+          const start = () => dispatch("operator", runId, baseStore, dispatchers);
+          if (mailboxTransaction) mailboxTransaction.afterCommit.push(start);
+          else start();
+        }
         return ready ? response(ready) : response({ error: "secret request changed while becoming ready" }, 409);
       }
       if (method === "GET" && !url.pathname.startsWith("/api/")) return webStaticResponse(url.pathname, options.env?.MAO_WEB_DIST);

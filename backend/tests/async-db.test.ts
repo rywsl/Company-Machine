@@ -1,7 +1,102 @@
 import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { AsyncBusinessStore } from "../src/async-db";
 import { AsyncProviderStateDatabase } from "../src/state-database";
 import { BunSqliteStateProvider } from "../src/storage-bun-sql";
+
+test("recovers one Foreman result for a trusted Run after reopening the database", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "mao-foreman-result-"));
+  const open = () => AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: `sqlite://${join(directory, "factory.db")}` })));
+  const stores: AsyncBusinessStore[] = [];
+  try {
+    const store = await open();
+    stores.push(store);
+    const system = await store.createBusinessSystem({ name: "Result system" });
+    const project = await store.createProject({ businessSystemId: system.id, name: "Result project" });
+    const unit = await store.createBusinessUnit({ id: "result-unit", businessSystemId: system.id, projectId: project.id,
+      kind: "operator", name: "Operator", status: "ready", metadata: {} });
+    const { envelope: source } = await store.enqueueForemanTalk({ body: "Run the line",
+      metadata: { business_system_id: system.id, project_id: project.id } });
+    const token = "trusted-foreman-claim";
+    await store.claimForemanMessage(source.id, token);
+    const input = { businessSystemId: system.id, trigger: "foreman", metadata: { source_inbox_id: source.id } };
+    await expect(store.createBusinessRun({ ...input, idempotencyKey: `Foreman:${source.id}:start` })).rejects.toThrow("BUSINESS_IDEMPOTENCY_RESERVED");
+    const spoof = await store.createBusinessRun(input);
+    await store.cancelBusinessRun(spoof.id);
+
+    const write = () => store.applyForemanMailboxWrite(source.id, token, { id: "start", digest: "fixed-request" }, async (scoped) => {
+      const { run } = await scoped.createBusinessRunResult({ ...input, idempotencyKey: `foreman:${source.id}:start` }, source.id);
+      return { id: "start", ok: true, result: run.id, error: null };
+    });
+    const first = await write();
+    expect(first.ok).toBe(true);
+    expect(first.result).not.toBe(spoof.id);
+    expect(await write()).toEqual(first);
+    await store.completeForemanMessage(source.id, token);
+    const runId = first.result as string;
+    const claimed = await store.claimUnitRun(runId, unit.id, "completion-owner");
+    expect(claimed).toBeDefined();
+    expect(await store.completeUnitRun(claimed!.id, "completed", [], undefined, "stale-owner")).toBeUndefined();
+    await store.deliverForemanRunResults();
+    expect(await store.listForemanInbox()).toEqual([]);
+    await store.completeUnitRun(claimed!.id, "completed", ["artifact://published"], undefined, "completion-owner");
+    const terminal = (await store.eventsAfter()).find(({ type }) => type === "run.completed");
+    expect(terminal).toBeDefined();
+    expect(await store.listForemanInbox()).toEqual([]);
+    await store.close();
+    stores.pop();
+
+    const firstReplica = await open();
+    stores.push(firstReplica);
+    const secondReplica = await open();
+    stores.push(secondReplica);
+    await Promise.all(stores.map((replica) => replica.deliverForemanRunResults()));
+    await secondReplica.deliverForemanRunResults();
+    const inbox = await firstReplica.listForemanInbox();
+    expect(inbox).toHaveLength(1);
+    expect(await secondReplica.isForemanRunResult(inbox[0].id)).toBe(true);
+    expect(await secondReplica.isForemanRunResult(source.id)).toBe(false);
+    expect((await firstReplica.getTalkMessage(inbox[0].messageId))?.metadata).toMatchObject({
+      kind: "run_result", run_id: runId, status: "completed", event_seq: terminal!.seq, source_inbox_id: source.id,
+      business_system_id: system.id, project_id: project.id,
+    });
+  } finally {
+    await Promise.all(stores.map((store) => store.close()));
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("delivers Foreman results for cancelled Runs and Runs admitted with no executable units", async () => {
+  const store = await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" })));
+  try {
+    const empty = await store.createBusinessSystem({ name: "Empty line" });
+    const active = await store.createBusinessSystem({ name: "Active line" });
+    await store.createBusinessUnit({ id: "cancellable-unit", businessSystemId: active.id, kind: "operator", name: "Operator", status: "ready", metadata: {} });
+    const { envelope } = await store.enqueueForemanTalk({ body: "Run both lines" });
+    await store.claimForemanMessage(envelope.id, "foreman-owner");
+    const admit = async (id: string) => store.applyForemanMailboxWrite(envelope.id, "foreman-owner", { id, digest: id }, async (scoped) => {
+      const { run } = await scoped.createBusinessRunResult({ businessSystemId: id }, envelope.id);
+      return { id, ok: true, result: run, error: null };
+    });
+    const failed = (await admit(empty.id)).result as { id: string; status: string };
+    const cancelled = (await admit(active.id)).result as { id: string; status: string };
+    await store.completeForemanMessage(envelope.id, "foreman-owner");
+    expect(failed.status).toBe("failed");
+    expect((await store.cancelBusinessRun(cancelled.id))?.status).toBe("cancelled");
+    await store.cancelBusinessRun(cancelled.id);
+    await store.deliverForemanRunResults();
+    const inbox = await store.listForemanInbox();
+    const events = await store.eventsAfter();
+    expect(inbox).toHaveLength(2);
+    const records = await Promise.all(inbox.map((item) => store.getTalkMessage(item.messageId)));
+    expect(records.map((record) => record?.metadata)).toMatchObject([
+      { run_id: failed.id, status: "failed", event_seq: events.find(({ type }) => type === "run.failed")?.seq, business_system_id: empty.id },
+      { run_id: cancelled.id, status: "cancelled", event_seq: events.find(({ type }) => type === "business.run.cancelled")?.seq, business_system_id: active.id },
+    ]);
+  } finally { await store.close(); }
+});
 
 test("recovers an Operator waiting for an applied Foreman action and resolves only its signal", async () => {
   const store = await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" })));
