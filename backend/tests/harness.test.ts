@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { chooseTransport, decodeOfficialLine, harnessEndpointEnv, harnessProcessCommand, officialCliInvocation, officialHarness, officialHarnesses, OfficialCliTransport, spawnOfficialProcess, windowsClaudeExecutable } from "../src/harness";
+import { chooseTransport, decodeOfficialLine, harnessCredentialVariable, harnessEndpointEnv, harnessProcessCommand, officialCliInvocation, officialHarness, officialHarnesses, OfficialCliTransport, spawnOfficialProcess, windowsClaudeExecutable } from "../src/harness";
 import { harnessEgressPlan } from "../src/harness-sandbox";
 import { AcpTransport, decodeAcpLine } from "../src/acp";
 import type { HarnessEvent, HarnessSession } from "../src/harness";
@@ -319,10 +319,10 @@ describe("official Harness boundary", () => {
   test("uses the documented headless invocations for Pi and Qwen Code", () => {
     const request = { task: "build", contract: "write tests", model: "target/model", cwd: "/workspace" };
     expect(officialCliInvocation(officialHarness("pi")!, request)).toEqual([
-      "pi", "--print", "--mode", "json", "--model", "target/model", "--", "write tests\n\nbuild",
+      "pi", "--print", "--mode", "json", "--model", "target/model", "write tests\n\nbuild",
     ]);
     expect(officialCliInvocation(officialHarness("pi")!, { ...request, resumeId: "session-1" })).toEqual([
-      "pi", "--print", "--mode", "json", "--model", "target/model", "--session", "session-1", "--", "write tests\n\nbuild",
+      "pi", "--print", "--mode", "json", "--model", "target/model", "--session", "session-1", "write tests\n\nbuild",
     ]);
     expect(officialCliInvocation(officialHarness("qwen-code")!, request)).toEqual([
       "qwen", "-p", "write tests\n\nbuild", "--model", "target/model", "--output-format", "stream-json",
@@ -483,6 +483,32 @@ describe("official Harness boundary", () => {
     expect(decodeOfficialLine('{"type":"session","session":{"id":"pi-1"}}')).toMatchObject({ type: "session.started", sessionId: "pi-1" });
     expect(decodeOfficialLine('{"type":"message_update","sessionId":"pi-1","assistantMessageEvent":{"type":"text_delta","delta":"Pi 回复"}}')).toMatchObject({ type: "text.delta", sessionId: "pi-1", text: "Pi 回复" });
     expect(decodeOfficialLine('{"type":"agent_end","sessionId":"pi-1"}')).toMatchObject({ type: "session.finished", sessionId: "pi-1" });
+  });
+
+  test("Pi binds a profile endpoint and emits only completed assistant output", async () => {
+    const definition = officialHarness("pi")!;
+    expect(harnessCredentialVariable(definition)).toBe("OPENAI_API_KEY");
+    const request = { task: "probe", contract: "test", model: "fixture", cwd: "/workspace", env: harnessEndpointEnv(definition, "https://gateway.example/v1") };
+    expect(request.env).toEqual({ MAO_PI_BASE_URL: "https://gateway.example/v1" });
+    const output = [
+      { type: "session", id: "pi-fixture" },
+      { type: "message_end", message: { role: "user", content: [{ type: "text", text: "prompt echo" }] } },
+      { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "partial" } },
+      { type: "message_end", message: { role: "assistant", content: [{ type: "text", text: '{"type":"mao.record","kind":"fixture"}' }] } },
+      { type: "agent_end" },
+    ].map((event) => JSON.stringify(event)).join("\n");
+    const transport = new OfficialCliTransport(definition, (argv) => {
+      expect(argv).toEqual(["pi", "--print", "--mode", "json", "--provider", "openai", "--model", "fixture", "test\n\nprobe"]);
+      return { stdout: new Blob([output]).stream(), kill() {} };
+    });
+    const session = await transport.start(request);
+    const events = [];
+    for await (const event of session.events()) events.push(event);
+    await session.close();
+    expect(events.map(({ type, sessionId }) => [type, sessionId])).toEqual([
+      ["session.started", "pi-fixture"], ["record", "pi-fixture"], ["session.finished", "pi-fixture"],
+    ]);
+    await expect(transport.start({ ...request, containerImage: `pi@sha256:${"a".repeat(64)}` })).rejects.toThrow("require the native official CLI");
   });
 
   test("initializes ACP, creates a session and sends the prompt through stdin", async () => {
