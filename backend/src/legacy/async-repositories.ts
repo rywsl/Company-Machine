@@ -98,7 +98,9 @@ export class AsyncJobRepository {
     // sufficient for this fixed schema.
     const schemaSql = this.db.dialect === "mysql"
       ? schema.replace(/\bTEXT\b/g, "LONGTEXT")
-        .replace(/\b(id|station|epoch|state|job_id|kind|at|name|phase)\s+LONGTEXT\b/gi, "$1 VARCHAR(255)")
+        .replace(/\b(id|station|epoch|job_id|kind|at|name|phase)\s+LONGTEXT\b/gi, "$1 VARCHAR(255)")
+        .replace(/\bstate LONGTEXT\b/gi, "state VARCHAR(32)")
+        .replace(/\bupdated_at LONGTEXT\b/gi, "updated_at VARCHAR(64)")
         .replace(/LONGTEXT NOT NULL DEFAULT '[^']*'/gi, "LONGTEXT NOT NULL")
       : schema;
     for (const statement of splitSqlScript(schemaSql)) await this.db.exec(statement);

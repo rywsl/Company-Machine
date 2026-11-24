@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { AsyncBusinessStore } from "../backend/src/async-db";
 import { AsyncBusinessKernel } from "../backend/src/async-kernel";
+import { startAsyncServer, type AsyncServer } from "../backend/src/async-server";
 import { AsyncDeliveryWebhookManager } from "../backend/src/delivery-webhooks";
 import { AsyncIngressService } from "../backend/src/ingress";
 import { exportAsyncBusinessSystem, importAsyncBusinessSystem } from "../backend/src/async-portability";
@@ -43,6 +44,7 @@ type HarnessReport = {
   migration_digest: string;
   migration_version?: number;
   schema_counts?: { tables: number; indexes: number };
+  async_startup?: { initial_tables: number; status: "ready" };
   tests: { passed: number; failed: number; skipped: number };
   security: { parameter_binding: "passed" | "failed"; identifier_validation: "passed" | "failed"; injection_corpus: "passed" | "failed"; secret_redaction: "passed" | "failed" };
   business_paths: { passed: number; failed: number };
@@ -71,7 +73,7 @@ function argvDatabase(value: string | undefined): DatabaseKind[] {
 }
 
 function providerFor(kind: DatabaseKind, root: string, env: NodeJS.ProcessEnv): AsyncStateProvider {
-  if (kind === "sqlite") return new BunSqliteStateProvider({ env: { ...env, FACTORY_ROOT: root }, dsn: "sqlite://:memory:" });
+  if (kind === "sqlite") return new BunSqliteStateProvider({ env: { ...env, FACTORY_ROOT: root }, dsn: "sqlite://" + join(root, "async.db") });
   if (kind === "postgres") return new BunPostgresStateProvider({ env });
   return new BunMysqlStateProvider({ env });
 }
@@ -180,7 +182,11 @@ async function runBusinessPath(store: AsyncBusinessStore, root: string): Promise
     });
     const subscription = await delivery.create({ businessSystemId: system.id, projectId: project.id, targetUrl: "http://127.0.0.1/compatibility", eventTypes: ["run.created"], secretRef: ingressSecret, authKind: "hmac-sha256", maxAttempts: 2, backoffSeconds: 1, timeoutSeconds: 5 });
     await store.appendEvent("run.created", { businessSystemId: system.id, projectId: project.id, runId: run.run.id, status: "queued" });
-    for (let attempt = 0; attempt < 50 && deliveries.length === 0; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 2));
+    let deliveryRecord: Awaited<ReturnType<typeof delivery.getDelivery>>;
+    for (let attempt = 0; attempt < 100 && deliveryRecord?.status !== "delivered"; attempt += 1) {
+      deliveryRecord = (await delivery.listDeliveries(subscription.id))[0];
+      if (deliveryRecord?.status !== "delivered") await Bun.sleep(50);
+    }
     if (deliveries.length !== 1) throw new Error("delivery webhook path failed");
     const deliveredRequest = deliveries[0];
     const deliveredBody = await deliveredRequest.text();
@@ -188,7 +194,6 @@ async function runBusinessPath(store: AsyncBusinessStore, root: string): Promise
     const deliveredSignature = (deliveredRequest.headers.get("x-mao-signature") ?? "").replace(/^sha256=/i, "");
     const expectedSignature = createHmac("sha256", "compatibility-secret").update(`${deliveredTimestamp}.${deliveredBody}`).digest("hex");
     if (deliveredSignature !== expectedSignature) throw new Error("delivery signature path failed");
-    const deliveryRecord = await delivery.getDelivery((await delivery.listDeliveries(subscription.id))[0]?.id ?? "");
     if (deliveryRecord?.status !== "delivered") throw new Error("delivery receipt path failed");
     await delivery.close();
     let retryAttempts = 0;
@@ -199,13 +204,13 @@ async function runBusinessPath(store: AsyncBusinessStore, root: string): Promise
     const retrySubscription = await retryDelivery.create({ businessSystemId: system.id, projectId: project.id, targetUrl: "http://127.0.0.1/retry", eventTypes: ["run.failed"], secretRef: ingressSecret, authKind: "bearer", maxAttempts: 1, backoffSeconds: 1, timeoutSeconds: 5 });
     await store.appendEvent("run.failed", { businessSystemId: system.id, projectId: project.id, runId: run.run.id, status: "failed" });
     let retryRecord: Awaited<ReturnType<typeof retryDelivery.listDeliveries>>[number] | undefined;
-    for (let attempt = 0; attempt < 50 && retryRecord?.status !== "failed"; attempt += 1) {
-      await new Promise((resolve) => setTimeout(resolve, 2));
+    for (let attempt = 0; attempt < 100 && retryRecord?.status !== "failed"; attempt += 1) {
+      await Bun.sleep(50);
       retryRecord = (await retryDelivery.listDeliveries(retrySubscription.id))[0];
     }
     if (!retryRecord || retryRecord.status !== "failed") throw new Error("delivery failure queue path failed");
     await retryDelivery.retry(retryRecord.id);
-    for (let attempt = 0; attempt < 50 && (await retryDelivery.getDelivery(retryRecord.id))?.status !== "delivered"; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 2));
+    for (let attempt = 0; attempt < 100 && (await retryDelivery.getDelivery(retryRecord.id))?.status !== "delivered"; attempt += 1) await Bun.sleep(50);
     if ((await retryDelivery.getDelivery(retryRecord.id))?.status !== "delivered" || retryAttempts !== 2) throw new Error("delivery retry path failed");
     await retryDelivery.close();
     const portable = await exportAsyncBusinessSystem(store, system.id, async () => undefined);
@@ -558,6 +563,7 @@ export async function runCompatibility(kind: DatabaseKind, env: NodeJS.ProcessEn
     business_paths: { passed: 0, failed: 0 }, provider: { kind, available: false }, failures: [],
   };
   let provider: AsyncStateProvider | undefined;
+  let server: AsyncServer | undefined;
   try {
     provider = providerFor(kind, root, env);
     const status = await provider.status();
@@ -568,6 +574,20 @@ export async function runCompatibility(kind: DatabaseKind, env: NodeJS.ProcessEn
       throw new ProviderError("PROVIDER_CONFIG_INVALID", `${kind} compatibility harness requires a fixed image digest`, { name: kind === "postgres" ? "MAO_POSTGRES_IMAGE_DIGEST" : "MAO_MYSQL_IMAGE_DIGEST" });
     }
     report.image_digest = imageDigest;
+    const initial = await schemaCounts(provider);
+    // A synchronous Legacy smoke can precreate tables and mask invalid async DDL.
+    server = await startAsyncServer({
+      root, state: provider, runtime: new LocalProvider(), hostname: "127.0.0.1", port: 0,
+      env: { FACTORY_ROOT: root, MAO_STORAGE_MODE: kind === "sqlite" ? "local" : "production",
+        MAO_STATE_PROVIDER: kind, MAO_BLOB_PROVIDER: "local", MAO_SECRET_PROVIDER: "local" },
+    });
+    const health = await fetch(new URL("/healthz", server.server.url));
+    if (!health.ok) throw new Error("async control plane health check failed");
+    report.async_startup = { initial_tables: initial.tables, status: "ready" };
+    report.tests.passed += 1;
+    await server.shutdown();
+    server = undefined;
+    provider = providerFor(kind, root, env);
     const store = await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(provider));
     const providerProblems = await provider.verify();
     if (providerProblems.length) {
@@ -591,6 +611,7 @@ export async function runCompatibility(kind: DatabaseKind, env: NodeJS.ProcessEn
     const reason = error instanceof ProviderError && typeof error.detail.reason === "string" ? `: ${error.detail.reason}` : "";
     report.failures.push({ code: error instanceof ProviderError ? error.code : "COMPATIBILITY_FAILED", message: safeMessage((error instanceof Error ? error.message : String(error)) + reason) });
   } finally {
+    if (server) await server.shutdown().catch(() => {});
     if (provider) await provider.close().catch(() => {});
     rmSync(root, { recursive: true, force: true });
   }

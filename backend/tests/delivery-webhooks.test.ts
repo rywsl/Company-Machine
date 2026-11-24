@@ -1,8 +1,46 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { DeliveryWebhookManager } from "../src/delivery-webhooks";
+import { tmpdir } from "node:os";
+import { AsyncBusinessStore } from "../src/async-db";
+import { AsyncDeliveryWebhookManager, DeliveryWebhookManager, type DeliveryRecord } from "../src/delivery-webhooks";
 import { EventBus } from "../src/event-bus";
 import { SqliteStore } from "../src/db";
+import { FakeClock } from "../src/legacy/foundation";
+import type { SecretProvider } from "../src/providers";
+import { AsyncProviderStateDatabase } from "../src/state-database";
+import { BunSqliteStateProvider } from "../src/storage-bun-sql";
+
+const secret: SecretProvider = {
+  kind: "local", get: async () => "fixture-key", put: async () => {}, has: async () => true,
+  delete: async () => true, status: () => ({ kind: "local", mode: "local", available: true }),
+};
+
+function openAsyncStore(clock: FakeClock, path = ":memory:") {
+  return AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://" + path })), { clock });
+}
+
+function subscribe(manager: AsyncDeliveryWebhookManager, businessSystemId: string, settings: { projectId?: string; maxAttempts?: number; backoffSeconds?: number } = {}) {
+  return manager.create({ ...settings, businessSystemId, targetUrl: "https://receiver.example/hook", eventTypes: ["run.completed"], secretRef: "vault://test/delivery" });
+}
+
+const delay = (milliseconds: number) => new Promise<void>((resolve) => setTimeout(resolve, milliseconds));
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((finish) => { resolve = finish; });
+  return { promise, resolve };
+}
+
+async function awaitDelivery(manager: AsyncDeliveryWebhookManager, subscriptionId: string, ready: (record: DeliveryRecord) => boolean) {
+  const deadline = Date.now() + 3_000;
+  while (Date.now() < deadline) {
+    const row = (await manager.listDeliveries(subscriptionId)).find(ready);
+    if (row) return row;
+    await delay(10);
+  }
+  throw new Error("Expected delivery state did not appear");
+}
 
 describe("delivery webhook manager", () => {
   test("AsyncDeliveryWebhookManager uses AsyncBusinessStore Repository methods", async () => {
@@ -46,4 +84,139 @@ describe("delivery webhook manager", () => {
     manager.cancel(row.id); expect(manager.getDelivery(row.id)?.status).toBe("cancelled");
     manager.close(); await new Promise((resolve) => setTimeout(resolve, 10)); store.close();
   });
+});
+
+test("async webhook replays committed events after downtime without replaying events predating a subscription", async () => {
+  const clock = new FakeClock();
+  const store = await openAsyncStore(clock);
+  const idle = new AsyncDeliveryWebhookManager(store, secret);
+  const system = await store.createBusinessSystem({ name: "delivery" });
+  await store.appendEvent("run.completed", { businessSystemId: system.id, runId: "older" });
+  const subscription = await subscribe(idle, system.id);
+  await idle.close();
+  const committed = await store.appendEvent("run.completed", { businessSystemId: system.id, runId: "committed" });
+  const requests: Request[] = [];
+  const resumed = new AsyncDeliveryWebhookManager(store, secret, async (input, init) => {
+    requests.push(new Request(input, init));
+    return new Response("ok");
+  });
+  try {
+    const row = await awaitDelivery(resumed, subscription.id, ({ status }) => status === "delivered");
+    expect((await resumed.listDeliveries(subscription.id)).map(({ eventId }) => eventId)).toEqual([committed.id]);
+    expect(row.attempts).toBe(1);
+    expect(requests).toHaveLength(1);
+    expect(requests[0]?.headers.get("x-mao-signature")).toStartWith("sha256=");
+    expect((await store.eventsAfter()).filter(({ type }) => type === "delivery.completed")).toHaveLength(1);
+    expect(await store.deliveryEventCursor()).toBeGreaterThanOrEqual(committed.seq);
+  } finally { await resumed.close(); await store.close(); }
+});
+
+test("async webhook waits across a restart and counts each attempt once", async () => {
+  const clock = new FakeClock();
+  const store = await openAsyncStore(clock);
+  const system = await store.createBusinessSystem({ name: "delivery" });
+  let attempts = 0;
+  const fetcher: typeof fetch = async () => { attempts++; return new Response("retry", { status: 503 }); };
+  const initial = new AsyncDeliveryWebhookManager(store, secret, fetcher);
+  const subscription = await subscribe(initial, system.id, { maxAttempts: 2, backoffSeconds: 30 });
+  await store.appendEvent("run.completed", { businessSystemId: system.id, runId: "work" });
+  try {
+    const retry = await awaitDelivery(initial, subscription.id, ({ status, attempts }) => status === "queued" && attempts === 1);
+    expect(retry.nextAttemptAt).toBe(new Date(clock.now().getTime() + 30_000).toISOString());
+  } finally { await initial.close(); }
+  const resumed = new AsyncDeliveryWebhookManager(store, secret, fetcher);
+  try {
+    await delay(50);
+    expect(attempts).toBe(1);
+    clock.advance(30);
+    expect((await awaitDelivery(resumed, subscription.id, ({ status }) => status === "failed")).attempts).toBe(2);
+    expect(attempts).toBe(2);
+  } finally { await resumed.close(); await store.close(); }
+});
+
+test("async webhook claims a shared database once and does not overwrite cancellation", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-delivery-claim-"));
+  const clock = new FakeClock();
+  const path = join(root, "factory.db");
+  const storeA = await openAsyncStore(clock, path);
+  const storeB = await openAsyncStore(clock, path);
+  const response = deferred<Response>();
+  const entered = deferred<void>();
+  let sends = 0;
+  const fetcher: typeof fetch = () => { sends++; entered.resolve(); return response.promise; };
+  const managerA = new AsyncDeliveryWebhookManager(storeA, secret, fetcher);
+  const managerB = new AsyncDeliveryWebhookManager(storeB, secret, fetcher);
+  try {
+    const system = await storeA.createBusinessSystem({ name: "delivery" });
+    const subscription = await subscribe(managerA, system.id);
+    await storeA.appendEvent("run.completed", { businessSystemId: system.id, runId: "work" });
+    const claimed = await awaitDelivery(managerB, subscription.id, ({ status }) => status === "delivering");
+    await entered.promise;
+    // The second connection neither steals an active lease nor acquires the claim.
+    expect(await storeB.claimDelivery(claimed.id, "second-claim", new Date(clock.now().getTime() + 60_000).toISOString())).toBeUndefined();
+    expect((await managerB.cancel(claimed.id))?.status).toBe("cancelled");
+    response.resolve(new Response("late receipt"));
+    await Promise.all([managerA.close(), managerB.close()]);
+    expect(await managerB.getDelivery(claimed.id)).toMatchObject({ status: "cancelled", attempts: 1 });
+    expect(await managerB.retry(claimed.id)).toMatchObject({ status: "cancelled", attempts: 1 });
+    expect((await storeA.eventsAfter()).some(({ type }) => type === "delivery.completed")).toBe(false);
+    expect(sends).toBe(1);
+  } finally {
+    response.resolve(new Response("cleanup"));
+    await Promise.all([managerA.close(), managerB.close()]);
+    await Promise.all([storeA.close(), storeB.close()]);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("async webhook marks an expired final attempt failed without sending again", async () => {
+  const clock = new FakeClock();
+  const store = await openAsyncStore(clock);
+  const initial = new AsyncDeliveryWebhookManager(store, secret);
+  const system = await store.createBusinessSystem({ name: "delivery" });
+  const subscription = await subscribe(initial, system.id, { maxAttempts: 1 });
+  await initial.close();
+  const event = await store.appendEvent("run.completed", { businessSystemId: system.id, runId: "work" });
+  const now = store.timestamp();
+  await store.createDelivery({ id: "lost-worker", subscriptionId: subscription.id, eventId: event.id,
+    eventType: event.type, payload: "{}", createdAt: now, updatedAt: now });
+  const until = new Date(clock.now().getTime() + 1_000).toISOString();
+  expect(await store.claimDelivery("lost-worker", "lost-claim", until)).toMatchObject({ attempts: 1 });
+  clock.advance(2);
+  let sends = 0;
+  const restarted = new AsyncDeliveryWebhookManager(store, secret, async () => { sends++; return new Response("ok"); });
+  try {
+    expect((await awaitDelivery(restarted, subscription.id, ({ status }) => status === "failed")).attempts).toBe(1);
+    expect((await store.eventsAfter()).filter(({ type }) => type === "delivery.failed")).toHaveLength(1);
+    expect(sends).toBe(0);
+  } finally { await restarted.close(); await store.close(); }
+});
+
+test("async run completion delivery includes artifacts, materials and files from every unit", async () => {
+  const store = await openAsyncStore(new FakeClock());
+  const manager = new AsyncDeliveryWebhookManager(store, secret, async () => new Response("ok"));
+  try {
+    const system = await store.createBusinessSystem({ name: "delivery" });
+    const project = await store.createProject({ name: "work", businessSystemId: system.id });
+    const subscription = await subscribe(manager, system.id, { projectId: project.id });
+    for (const id of ["producer", "final"]) {
+      await store.createBusinessUnit({ id, name: id, businessSystemId: system.id, projectId: project.id, kind: "operator", status: "ready", metadata: {} });
+    }
+    const run = await store.createBusinessRun({ businessSystemId: system.id });
+    const first = (await store.claimUnitRun(run.id, "producer", "first"))!;
+    const last = (await store.claimUnitRun(run.id, "final", "last"))!;
+    const material = "material://fixture/a";
+    const artifact = "artifact://fixture/b";
+    const digest = "sha256:" + "a".repeat(64);
+    await store.completeUnitRun(first.id, "completed", [], undefined, "first", [
+      { projectId: project.id, kind: "report", recordType: "material", ref: material, metadata: {} },
+    ]);
+    await store.completeUnitRun(last.id, "completed", [], undefined, "last", [
+      { projectId: project.id, kind: "report", recordType: "artifact", ref: artifact, files: [{ ref: "cas://" + digest, digest }], metadata: {} },
+    ]);
+    const delivery = await awaitDelivery(manager, subscription.id, ({ status }) => status === "delivered");
+    expect(delivery.payload).toMatchObject({
+      run_id: run.id, project_id: project.id, artifact_refs: [artifact], material_refs: [material], file_refs: ["cas://" + digest],
+    });
+  } finally { await manager.close(); await store.close(); }
 });

@@ -1,3 +1,4 @@
+import { repositoryReference } from "./project-sources";
 import { webStaticResponse } from "./web-static";
 import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -871,16 +872,31 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
          if (businessSystemId && principal?.scoped && !explicitSystemScope(principal, businessSystemId)) return response({ code: "FORBIDDEN_SCOPE", message: "只有业务系统范围凭据可以创建项目" }, 403);
         return response(await business.createProject({ businessSystemId, name: String(input.name ?? "Project"), metadata: input.metadata && typeof input.metadata === "object" ? input.metadata as Record<string, unknown> : {} }), 201);
       }
-      const intake = url.pathname === "/api/async/projects/intake" && method === "POST";
-      if (intake) {
+      if (url.pathname === "/api/async/projects/intake" && method === "POST") {
         const denied = roleDenied("operator");
         if (denied) return denied;
         const input = await intakeBody(request, storage.blob);
-        if (typeof input.name !== "string" || !input.name.trim()) return response({ error: "name is required" }, 400);
-        const businessSystemId = typeof input.businessSystemId === "string" ? input.businessSystemId : typeof input.business_system_id === "string" ? input.business_system_id : undefined;
-        if (businessSystemId && !await business.getBusinessSystem(businessSystemId)) return response({ error: "business system was not found" }, 404);
-         if (businessSystemId && !hasWholeSystemScope(businessSystemId)) return response({ code: "FORBIDDEN_SCOPE", message: "只有业务系统范围凭据可以接入项目" }, 403);
-        return response(await business.createIntake({ name: input.name.trim(), businessSystemId, repoUrl: typeof input.repoUrl === "string" ? input.repoUrl : typeof input.repo_url === "string" ? input.repo_url : undefined, localFolder: typeof input.localFolder === "string" ? input.localFolder : typeof input.local_folder === "string" ? input.local_folder : undefined, fileRef: typeof input.fileRef === "string" ? input.fileRef : typeof input.file_ref === "string" ? input.file_ref : undefined, fileRefs: Array.isArray(input.file_refs) ? input.file_refs.filter((value): value is string => typeof value === "string") : undefined }), 201);
+        const text = (value: unknown) => typeof value === "string" && value.trim() ? value.trim() : undefined;
+        const businessSystemId = text(input.businessSystemId ?? input.business_system_id);
+        if (principal?.scoped && principal.role !== "admin" && (!businessSystemId || !hasWholeSystemScope(businessSystemId))) {
+          return response({ code: "FORBIDDEN_SCOPE", message: "只有业务系统范围凭据可以接入项目" }, 403);
+        }
+        const rawRepo = text(input.repoUrl ?? input.repo_url);
+        const repoUrl = repositoryReference(rawRepo, "intake");
+        if (rawRepo && !repoUrl) return response({ error: "invalid project repository reference" }, 400);
+        const localFolder = text(input.localFolder ?? input.local_folder);
+        const fileRef = text(input.fileRef ?? input.file_ref);
+        const fileRefs = [...stringRefs(input.file_refs), ...stringRefs(input.uploaded_file_refs)].filter((ref) => ref.trim());
+        if (!repoUrl && !localFolder && !fileRef && !fileRefs.length) return response({ error: "one project source is required" }, 400);
+        const name = text(input.name ?? input.project_name) ?? repoUrl?.split("/").at(-1)?.replace(/\.git$/i, "") ?? "新项目";
+        const intake = await business.onboardProject({ name, businessSystemId, repoUrl, localFolder, fileRef, fileRefs });
+        if (!intake) return response({ error: "business system was not found" }, 404);
+        const configured = (await business.listHarnessProfiles()).some((profile) => profile.role === "foreman");
+        dispatch("foreman", intake.envelope.id, business, dispatchers);
+        return response({
+          ...intake.project, project_id: intake.project.id, foreman_inbox_id: intake.envelope.id,
+          state: configured ? "accepted" : "waiting_foreman", setup_required: !configured, foreman_setup_required: !configured,
+        }, 201);
       }
       const projectMatch = url.pathname.match(/^\/api\/async\/projects\/([^/]+)$/);
       if (projectMatch && method === "GET") {

@@ -38,6 +38,31 @@ test("async HTTP serves the configured Web build and preserves API routing", asy
   }
 });
 
+test("project intake commits a runnable workarea and its Foreman turn", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-intake-"));
+  const app = createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" } });
+  const post = (path: string, body: unknown) => app.fetch(new Request("http://localhost" + path, { method: "POST", body: JSON.stringify(body) }));
+  try {
+    const result = await post("/api/v1/projects/intake", { repo_url: "https://example.test/example.git" });
+    expect(result.status).toBe(201);
+    const intake = await result.json() as { id: string; name: string; businessSystemId: string; project_id: string; state: string; foreman_inbox_id: string };
+    expect(intake).toMatchObject({ name: "example", project_id: intake.id, state: "waiting_foreman" });
+    const store = await app.store;
+    expect((await store.getForemanMessage(intake.foreman_inbox_id))?.status).toBe("queued");
+    const run = await post("/api/v1/business-systems/" + intake.businessSystemId + "/runs", { dispatch: false });
+    expect(run.status).toBe(202);
+    const runBody = await run.json() as { id: string; status: string };
+    expect(runBody.status).toBe("queued");
+    expect((await store.listUnitRuns(runBody.id)).map(({ unitId }) => unitId).sort()).toEqual([intake.id + ":machine", intake.id + ":operator"]);
+    expect((await store.getBusinessSystem(intake.businessSystemId))?.metadata.graph).toMatchObject({
+      edges: [{ source: intake.id + ":machine", target: intake.id + ":operator" }],
+    });
+  } finally {
+    await app.shutdown();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("createAsyncApp exposes Promise-only business and Foreman routes", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-async-route-"));
   const app = createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" } });

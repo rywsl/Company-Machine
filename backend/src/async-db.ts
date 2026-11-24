@@ -26,6 +26,8 @@ export type AsyncArtifactFileGrant = { position: number; digest: string; size: n
 type ConversionInput = Omit<BusinessConversion, "id" | "createdAt" | "updatedAt">;
 export type AsyncUnitRunArtifact = ArtifactInput & { fileGrants?: readonly AsyncArtifactFileGrant[]; conversion?: Pick<ConversionInput, "kind" | "summary" | "inputs" | "producer" | "metadata"> };
 type RunEdge = { source: string; target: string };
+type ProjectIntakeInput = { name: string; businessSystemId?: string; repoUrl?: string; localFolder?: string; fileRef?: string; fileRefs?: string[] };
+const dueDelivery = "((status='queued' AND (next_attempt_at IS NULL OR next_attempt_at<=?)) OR (status='delivering' AND (claim_until IS NULL OR claim_until<=?)))";
 
 function businessGraph(value: unknown) {
   const graph = value && typeof value === "object" ? value as Record<string, unknown> : undefined;
@@ -378,6 +380,7 @@ export class AsyncBusinessStore {
     for (const name of ["business_events", "foreman_outbox"] as const) {
       await this.db.query(insertIgnore(this.dbDialect, "business_sequences", ["name", "value"], ["name"], ["?", "?"])).run(name, 0);
     }
+    await this.ensureDeliverySchema();
   }
 
   private businessSystemFromRow(row: any): BusinessSystem {
@@ -446,12 +449,12 @@ export class AsyncBusinessStore {
     return new Map(rows.map(({ id, count }) => [id, Number(count)]));
   }
 
-  async createBusinessSystem(input: Partial<BusinessSystem> & { name: string }): Promise<BusinessSystem> {
+  async createBusinessSystem(input: Partial<BusinessSystem> & { name: string }, db = this.db): Promise<BusinessSystem> {
     const timestamp = this.timestamp();
     const value: BusinessSystem = { id: input.id ?? this.uuid(), name: input.name,
       description: input.description, status: input.status ?? "active", metadata: input.metadata ?? {},
       createdAt: timestamp, updatedAt: timestamp };
-    await this.db.query("INSERT INTO business_systems(id,name,description,status,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?)")
+    await db.query("INSERT INTO business_systems(id,name,description,status,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?)")
       .run(value.id, value.name, value.description ?? null, value.status, json(value.metadata), timestamp, timestamp);
     return value;
   }
@@ -648,25 +651,79 @@ export class AsyncBusinessStore {
     });
   }
 
-  async createIntake(input: { name: string; businessSystemId?: string; repoUrl?: string; localFolder?: string; fileRef?: string; fileRefs?: string[] }): Promise<Project> {
+  async createIntake(input: ProjectIntakeInput): Promise<Project> {
+    return this.atomic((transaction) => this.insertIntake(transaction, input));
+  }
+
+  private async insertIntake(transaction: AsyncStateDatabase, input: ProjectIntakeInput): Promise<Project> {
+    const timestamp = this.timestamp();
+    const project: Project = {
+      id: this.uuid(), businessSystemId: input.businessSystemId, name: input.name, metadata: {},
+      createdAt: timestamp, updatedAt: timestamp, sources: [], secretRequests: [],
+    };
+    await transaction.query("INSERT INTO projects(id,business_system_id,name,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?)")
+      .run(project.id, project.businessSystemId ?? null, project.name, "{}", timestamp, timestamp);
+    const sources: Array<Pick<ProjectSource, "kind" | "repoUrl" | "localFolder" | "fileRef">> = [];
+    if (input.repoUrl) sources.push({ kind: "repo_url", repoUrl: input.repoUrl });
+    if (input.localFolder) sources.push({ kind: "local_folder", localFolder: input.localFolder });
+    const files = new Set([...(input.fileRefs ?? []), ...(input.fileRef ? [input.fileRef] : [])]);
+    for (const fileRef of files) sources.push({ kind: "uploaded_file", fileRef });
+    for (const source of sources) {
+      const row = { ...source, id: this.uuid(), projectId: project.id, metadata: {}, createdAt: timestamp };
+      await transaction.query("INSERT INTO project_sources(id,project_id,kind,repo_url,file_ref,local_folder,metadata,created_at) VALUES (?,?,?,?,?,?,?,?)")
+        .run(row.id, row.projectId, row.kind, row.repoUrl ?? null, row.fileRef ?? null, row.localFolder ?? null, "{}", timestamp);
+      project.sources.push(row);
+    }
+    return project;
+  }
+
+  async onboardProject(input: ProjectIntakeInput): Promise<{ project: Project; envelope: ForemanEnvelope } | undefined> {
     return this.atomic(async (transaction) => {
-      const timestamp = this.timestamp();
-      const project: Project = { id: this.uuid(), businessSystemId: input.businessSystemId, name: input.name, metadata: {}, createdAt: timestamp, updatedAt: timestamp, sources: [], secretRequests: [] };
-      await transaction.query("INSERT INTO projects(id,business_system_id,name,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?)").run(project.id, project.businessSystemId ?? null, project.name, "{}", timestamp, timestamp);
-      const sources = input.repoUrl ? [{ kind: "repo_url", repoUrl: input.repoUrl }] : input.localFolder ? [{ kind: "local_folder", localFolder: input.localFolder }] : (input.fileRefs?.length ? input.fileRefs : input.fileRef ? [input.fileRef] : []).map((fileRef) => ({ kind: "uploaded_file", fileRef }));
-      for (const source of sources) {
-        const id = this.uuid();
-        await transaction.query("INSERT INTO project_sources(id,project_id,kind,repo_url,file_ref,local_folder,metadata,created_at) VALUES (?,?,?,?,?,?,?,?)").run(id, project.id, source.kind, "repoUrl" in source ? source.repoUrl : null, "fileRef" in source ? source.fileRef : null, "localFolder" in source ? source.localFolder : null, "{}", timestamp);
-        project.sources.push({ id, projectId: project.id, kind: source.kind as ProjectSource["kind"], ...("repoUrl" in source ? { repoUrl: source.repoUrl } : {}), ...( "fileRef" in source ? { fileRef: source.fileRef } : {}), ...( "localFolder" in source ? { localFolder: source.localFolder } : {}), metadata: {}, createdAt: timestamp });
+      let system: BusinessSystem;
+      if (input.businessSystemId) {
+        const row = await transaction.query(
+          "SELECT * FROM business_systems WHERE id=?" + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE"),
+        ).get(input.businessSystemId);
+        if (!row) return undefined;
+        system = this.businessSystemFromRow(row);
+      } else {
+        system = await this.createBusinessSystem({ name: input.name, metadata: { intake: true } }, transaction);
+        await this.appendEventWith(transaction, "business-system.created", system);
       }
-      return project;
+      const project = await this.insertIntake(transaction, { ...input, businessSystemId: system.id });
+      const existing = await transaction.query<{ id: string; kind: string }>(
+        "SELECT id,kind FROM business_units WHERE business_system_id=? AND status<>'archived' ORDER BY created_at,id",
+      ).all(system.id);
+      const machine = await this.createBusinessUnit({
+        id: project.id + ":machine", businessSystemId: system.id, projectId: project.id,
+        kind: "machine", name: project.name, status: "ready", metadata: { source: "intake" },
+      }, transaction);
+      const operator = await this.createBusinessUnit({
+        id: project.id + ":operator", businessSystemId: system.id, projectId: project.id,
+        kind: "operator", name: project.name + " Operator", status: "pending", metadata: { source: "intake" },
+      }, transaction);
+      const authored = system.metadata.graph as { nodes?: unknown[]; edges?: unknown[] } | undefined;
+      const graph = {
+        nodes: [...(Array.isArray(authored?.nodes) ? authored.nodes : existing.map((unit) => ({ id: unit.id, type: unit.kind }))),
+          { id: machine.id, type: machine.kind }, { id: operator.id, type: operator.kind }],
+        edges: [...(Array.isArray(authored?.edges) ? authored.edges : []), { source: machine.id, target: operator.id, kind: "material" }],
+      };
+      await transaction.query("UPDATE business_systems SET metadata=?,updated_at=? WHERE id=?")
+        .run(json({ ...system.metadata, graph }), this.timestamp(), system.id);
+      const metadata = { source: "project-intake", business_system_id: system.id, project_id: project.id };
+      await this.appendEventWith(transaction, "project.intake.created", { projectId: project.id, businessSystemId: system.id });
+      const { envelope } = await this.insertForemanTalk(transaction, {
+        body: "项目「" + project.name + "」已提交。请识别项目、配置 Operator 与 Machine，并说明生产所需的项目资源。",
+        metadata,
+      });
+      return { project, envelope };
     });
   }
 
-  async createBusinessUnit(input: Omit<BusinessUnit, "createdAt" | "updatedAt">): Promise<BusinessUnit> {
+  async createBusinessUnit(input: Omit<BusinessUnit, "createdAt" | "updatedAt">, db = this.db): Promise<BusinessUnit> {
     const timestamp = this.timestamp();
     const value: BusinessUnit = { ...input, createdAt: timestamp, updatedAt: timestamp };
-    await this.db.query("INSERT INTO business_units(id,business_system_id,project_id,kind,name,harness_runtime,model,machine_ref,status,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
+    await db.query("INSERT INTO business_units(id,business_system_id,project_id,kind,name,harness_runtime,model,machine_ref,status,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
       .run(value.id, value.businessSystemId, value.projectId ?? null, value.kind, value.name, value.harnessRuntime ?? null,
         value.model ?? null, value.machineRef ?? null, value.status, json(value.metadata), timestamp, timestamp);
     return value;
@@ -1158,23 +1215,27 @@ export class AsyncBusinessStore {
         await transaction.query("INSERT INTO improvement_requests(id,business_system_id,project_id,source_run_id,artifact_refs,material_refs,feedback,status,created_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
           .run(this.uuid(), improvement.businessSystemId, improvement.projectId ?? null, improvement.sourceRunId ?? null, json(improvement.artifactRefs ?? []), json(improvement.materialRefs ?? []), improvement.feedback, "requested", improvement.createdBy ?? "user", now, now);
       }
-      const message: TalkMessage = { id: this.uuid(), role: input.role ?? "user", body: input.body,
-        metadata: input.metadata ?? {}, createdAt: this.timestamp() };
-      await transaction.query("INSERT INTO business_talk_messages(id,role,body,metadata,created_at) VALUES (?,?,?,?,?)")
-        .run(message.id, message.role, message.body, json(message.metadata), message.createdAt);
-      const next = await this.nextSequence(transaction, "foreman_outbox");
-      const envelope: ForemanEnvelope = { id: this.uuid(), messageId: message.id, text: message.body, status: "queued",
-        createdAt: message.createdAt, queuedAt: message.createdAt, businessStatus: "not_started" };
-      await transaction.query("INSERT INTO foreman_outbox(id,message_id,text,status,created_at,queued_at,business_status,queue_seq) VALUES (?,?,?,?,?,?,?,?)")
-        .run(envelope.id, envelope.messageId, envelope.text, envelope.status, envelope.createdAt, envelope.queuedAt, envelope.businessStatus, next);
-      message.metadata = { ...message.metadata, inbox_id: envelope.id };
-      await transaction.query("UPDATE business_talk_messages SET metadata=? WHERE id=?").run(json(message.metadata), message.id);
-      const events = [
-        await this.appendEventWith(transaction, "talk.message.created", message),
-        await this.appendEventWith(transaction, "foreman.message.queued", envelope),
-      ];
-      return { message, envelope, events };
+      return this.insertForemanTalk(transaction, input);
     });
+  }
+
+  private async insertForemanTalk(transaction: AsyncStateDatabase, input: { role?: string; body: string; metadata?: Record<string, unknown> }): Promise<{ message: TalkMessage; envelope: ForemanEnvelope; events: Event[] }> {
+    const message: TalkMessage = { id: this.uuid(), role: input.role ?? "user", body: input.body,
+      metadata: input.metadata ?? {}, createdAt: this.timestamp() };
+    await transaction.query("INSERT INTO business_talk_messages(id,role,body,metadata,created_at) VALUES (?,?,?,?,?)")
+      .run(message.id, message.role, message.body, json(message.metadata), message.createdAt);
+    const next = await this.nextSequence(transaction, "foreman_outbox");
+    const envelope: ForemanEnvelope = { id: this.uuid(), messageId: message.id, text: message.body, status: "queued",
+      createdAt: message.createdAt, queuedAt: message.createdAt, businessStatus: "not_started" };
+    await transaction.query("INSERT INTO foreman_outbox(id,message_id,text,status,created_at,queued_at,business_status,queue_seq) VALUES (?,?,?,?,?,?,?,?)")
+      .run(envelope.id, envelope.messageId, envelope.text, envelope.status, envelope.createdAt, envelope.queuedAt, envelope.businessStatus, next);
+    message.metadata = { ...message.metadata, inbox_id: envelope.id };
+    await transaction.query("UPDATE business_talk_messages SET metadata=? WHERE id=?").run(json(message.metadata), message.id);
+    const events = [
+      await this.appendEventWith(transaction, "talk.message.created", message),
+      await this.appendEventWith(transaction, "foreman.message.queued", envelope),
+    ];
+    return { message, envelope, events };
   }
 
   private async appendEventWith(db: AsyncStateDatabase, type: string, data: unknown): Promise<Event> {
@@ -1396,7 +1457,9 @@ export class AsyncBusinessStore {
         ...(typeof error === "object" ? { requiredRuntime: error.requiredRuntime, configuredRuntimes: error.configuredRuntimes } : {}),
       };
       if (run.status !== runStatus && runStatus !== "running") {
-        await this.appendEventWith(transaction, `run.${runStatus}`, { ...event, status: runStatus });
+        const allOutputs = await transaction.query<{ outputs: string }>("SELECT outputs FROM unit_runs WHERE run_id=? ORDER BY id").all(row.run_id);
+        const outputs = [...new Set(allOutputs.flatMap(({ outputs }) => JSON.parse(outputs) as string[]))];
+        await this.appendEventWith(transaction, `run.${runStatus}`, { ...event, outputs, status: runStatus });
       } else await this.appendEventWith(transaction, `run.unit.${status}`, event);
       return value;
     });
@@ -1594,17 +1657,36 @@ export class AsyncBusinessStore {
   }
 
   async ensureDeliverySchema(): Promise<void> {
-    await this.db.exec("CREATE TABLE IF NOT EXISTS delivery_webhooks (id TEXT PRIMARY KEY,business_system_id TEXT NOT NULL,project_id TEXT,target_url TEXT NOT NULL,event_types TEXT NOT NULL,secret_ref TEXT NOT NULL,auth_kind TEXT NOT NULL,enabled INTEGER NOT NULL DEFAULT 1,max_attempts INTEGER NOT NULL DEFAULT 5,backoff_seconds INTEGER NOT NULL DEFAULT 30,timeout_seconds INTEGER NOT NULL DEFAULT 15,created_at TEXT NOT NULL,updated_at TEXT NOT NULL)");
-    await this.db.exec("CREATE TABLE IF NOT EXISTS deliveries (id TEXT PRIMARY KEY,subscription_id TEXT NOT NULL,event_id TEXT NOT NULL,event_type TEXT NOT NULL,payload TEXT NOT NULL,status TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,next_attempt_at TEXT,last_error TEXT,response_status INTEGER,response_summary TEXT,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,UNIQUE(subscription_id,event_id))");
+    const claimColumnType = this.dbDialect === "mysql" ? "VARCHAR(128)" : "TEXT";
+    for (const statement of [
+      "ALTER TABLE delivery_webhooks ADD COLUMN after_event_seq BIGINT",
+      `ALTER TABLE deliveries ADD COLUMN claim_token ${claimColumnType}`,
+      `ALTER TABLE deliveries ADD COLUMN claim_until ${claimColumnType}`,
+    ]) {
+      try { await this.db.exec(statement); }
+      catch (error) { if (!isAlreadyApplied(error, "column")) throw error; }
+    }
+    await this.db.query(insertIgnore(this.dbDialect, "business_sequences", ["name", "value"], ["name"])).run("delivery_event_cursor", 0);
   }
 
   async createDeliveryWebhook(input: Record<string, unknown>): Promise<void> {
-    await this.db.query("INSERT INTO delivery_webhooks(id,business_system_id,project_id,target_url,event_types,secret_ref,auth_kind,enabled,max_attempts,backoff_seconds,timeout_seconds,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)")
-      .run(String(input.id), String(input.businessSystemId), input.projectId ?? null, String(input.targetUrl), String(input.eventTypes), String(input.secretRef), String(input.authKind), input.enabled ? 1 : 0, Number(input.maxAttempts), Number(input.backoffSeconds), Number(input.timeoutSeconds), String(input.createdAt), String(input.updatedAt));
+    await this.atomic(async (db) => {
+      // Serialize with business event commits to define the first event this subscription can see.
+      await db.query("UPDATE business_sequences SET value=value WHERE name='business_events'").run();
+      const sequence = await db.query<{ value: number }>("SELECT value FROM business_sequences WHERE name='business_events'").get();
+      await db.query("INSERT INTO delivery_webhooks(id,business_system_id,project_id,target_url,event_types,secret_ref,auth_kind,enabled,max_attempts,backoff_seconds,timeout_seconds,created_at,updated_at,after_event_seq) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+        .run(String(input.id), String(input.businessSystemId), input.projectId ?? null, String(input.targetUrl), String(input.eventTypes), String(input.secretRef), String(input.authKind), input.enabled ? 1 : 0, Number(input.maxAttempts), Number(input.backoffSeconds), Number(input.timeoutSeconds), String(input.createdAt), String(input.updatedAt), Number(sequence?.value ?? 0));
+    });
   }
 
   async listDeliveryWebhooks(businessSystemId: string): Promise<Array<Record<string, unknown>>> {
     return this.db.query("SELECT * FROM delivery_webhooks WHERE business_system_id=? ORDER BY created_at,id").all(businessSystemId);
+  }
+
+  async listEventDeliveryWebhooks(businessSystemId: string, event: Event): Promise<Array<Record<string, unknown>>> {
+    return this.db.query(`SELECT * FROM delivery_webhooks WHERE business_system_id=? AND enabled=1
+      AND (after_event_seq<? OR (after_event_seq IS NULL AND created_at<=?)) ORDER BY created_at,id`)
+      .all(businessSystemId, event.seq, event.createdAt);
   }
 
   async getDeliveryWebhook(id: string): Promise<Record<string, unknown> | undefined> {
@@ -1627,7 +1709,10 @@ export class AsyncBusinessStore {
   }
 
   async listRecoverableDeliveries(): Promise<Array<Record<string, unknown>>> {
-    return this.db.query("SELECT * FROM deliveries WHERE status='delivering' OR (status='queued' AND (next_attempt_at IS NULL OR next_attempt_at <= ?)) ORDER BY created_at,id").all(this.timestamp());
+    const now = this.timestamp();
+    return this.db.query(`SELECT * FROM deliveries WHERE ${dueDelivery}
+      AND EXISTS (SELECT 1 FROM delivery_webhooks WHERE id=deliveries.subscription_id AND enabled=1)
+      ORDER BY created_at,id LIMIT 100`).all(now, now);
   }
 
   async getDelivery(id: string): Promise<Record<string, unknown> | undefined> {
@@ -1648,21 +1733,62 @@ export class AsyncBusinessStore {
     }
   }
 
-  async updateDelivery(id: string, input: Record<string, unknown>): Promise<void> {
-    await this.db.query("UPDATE deliveries SET status=?,next_attempt_at=?,last_error=?,response_status=?,response_summary=?,updated_at=? WHERE id=?")
-      .run(String(input.status), input.nextAttemptAt ?? null, input.lastError ?? null, input.responseStatus ?? null, input.responseSummary ?? null, String(input.updatedAt), id);
+  async deliveryEventCursor(): Promise<number> {
+    const row = await this.db.query<{ value: number }>("SELECT value FROM business_sequences WHERE name='delivery_event_cursor'").get();
+    return Number(row?.value ?? 0);
   }
 
-  async markDeliveryQueued(id: string, updatedAt: string): Promise<void> {
-    await this.db.query("UPDATE deliveries SET status='queued',updated_at=? WHERE id=?").run(updatedAt, id);
+  async advanceDeliveryEventCursor(seq: number): Promise<void> {
+    await this.db.query("UPDATE business_sequences SET value=? WHERE name='delivery_event_cursor' AND value<?").run(seq, seq);
   }
 
-  async markDeliveryDelivering(id: string, updatedAt: string): Promise<void> {
-    await this.db.query("UPDATE deliveries SET status='delivering',attempts=attempts+1,updated_at=? WHERE id=?").run(updatedAt, id);
+  async claimDelivery(id: string, token: string, claimUntil: string): Promise<Record<string, unknown> | undefined> {
+    const now = this.timestamp();
+    return this.atomic(async (db) => {
+      await db.query(`UPDATE deliveries SET status='delivering',attempts=attempts+1,next_attempt_at=NULL,claim_token=?,claim_until=?,updated_at=?
+        WHERE id=? AND ${dueDelivery} AND EXISTS (
+          SELECT 1 FROM delivery_webhooks WHERE id=deliveries.subscription_id AND enabled=1 AND max_attempts>deliveries.attempts)`)
+        .run(token, claimUntil, now, id, now, now);
+      return (await db.query("SELECT * FROM deliveries WHERE id=? AND claim_token=?").get(id, token)) ?? undefined;
+    });
   }
 
-  async markDeliveryDelivered(id: string, status: number, summary: string, updatedAt: string): Promise<void> {
-    await this.db.query("UPDATE deliveries SET status='delivered',response_status=?,response_summary=?,updated_at=? WHERE id=?").run(status, summary, updatedAt, id);
+  async settleDelivery(id: string, token: string, outcome: { status: "queued" | "failed" | "delivered"; nextAttemptAt?: string; error?: string; responseStatus?: number; summary?: string }, eventData: Record<string, unknown>): Promise<void> {
+    await this.atomic(async (db) => {
+      const updated = await db.query(`UPDATE deliveries SET status=?,next_attempt_at=?,last_error=?,response_status=?,response_summary=?,claim_token=NULL,claim_until=NULL,updated_at=?
+        WHERE id=? AND status='delivering' AND claim_token=?`)
+        .run(outcome.status, outcome.nextAttemptAt ?? null, outcome.error ?? null, outcome.responseStatus ?? null, outcome.summary ?? null, this.timestamp(), id, token);
+      if (updated.changes && outcome.status !== "queued") {
+        await this.appendEventWith(db, outcome.status === "delivered" ? "delivery.completed" : "delivery.failed", { ...eventData, status: outcome.status });
+      }
+    });
+  }
+
+  async failExhaustedDelivery(id: string, eventData: Record<string, unknown>): Promise<void> {
+    const now = this.timestamp();
+    await this.atomic(async (db) => {
+      if (this.dbDialect === "sqlite") await db.query("UPDATE deliveries SET updated_at=updated_at WHERE id=?").run(id);
+      const expired = await db.query(`SELECT id FROM deliveries WHERE id=? AND ${dueDelivery} AND EXISTS (
+        SELECT 1 FROM delivery_webhooks WHERE id=deliveries.subscription_id AND enabled=1 AND max_attempts<=deliveries.attempts)${this.dbDialect === "sqlite" ? "" : " FOR UPDATE"}`)
+        .get(id, now, now);
+      if (!expired) return;
+      await db.query("UPDATE deliveries SET status='failed',last_error=COALESCE(last_error,?),next_attempt_at=NULL,claim_token=NULL,claim_until=NULL,updated_at=? WHERE id=?")
+        .run("delivery attempt budget exhausted", now, id);
+      await this.appendEventWith(db, "delivery.failed", { ...eventData, status: "failed" });
+    });
+  }
+
+  async retryDelivery(id: string): Promise<boolean> {
+    const updated = await this.db.query(`UPDATE deliveries SET attempts=CASE WHEN status='failed' THEN 0 ELSE attempts END,status='queued',
+      next_attempt_at=NULL,last_error=NULL,response_status=NULL,response_summary=NULL,updated_at=?
+      WHERE id=? AND status IN ('queued','failed')`).run(this.timestamp(), id);
+    return Boolean(updated.changes);
+  }
+
+  async cancelDelivery(id: string): Promise<boolean> {
+    const updated = await this.db.query(`UPDATE deliveries SET status='cancelled',next_attempt_at=NULL,claim_token=NULL,claim_until=NULL,updated_at=?
+      WHERE id=? AND status IN ('queued','delivering')`).run(this.timestamp(), id);
+    return Boolean(updated.changes);
   }
 
   async eventsAfter(seq = 0, limit = -1): Promise<Event[]> {

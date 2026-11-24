@@ -131,8 +131,8 @@ export class AsyncRunRepository {
     `;
     const schemaSql = this.db.dialect === "mysql"
       ? schema.replace(/\bTEXT\b/g, "LONGTEXT")
-        .replace(/\b(id|line|epoch|plan_digest|job_id|node_id|state|kind|at|created_at|updated_at|sink_mode)\s+LONGTEXT\b/gi, "$1 VARCHAR(255)")
-        .replace(/LONGTEXT NOT NULL DEFAULT '[^']*'/gi, "LONGTEXT NOT NULL")
+        .replace(/\b(id|line|epoch|plan_digest|job_id|run_id|node_id|state|kind|at|created_at|updated_at|sink_mode)\s+LONGTEXT\b/gi, "$1 VARCHAR(255)")
+        .replace(/LONGTEXT NOT NULL DEFAULT ('[^']*')/gi, "LONGTEXT NOT NULL DEFAULT ($1)")
         .replace(/CREATE INDEX IF NOT EXISTS /g, "CREATE INDEX ")
       : schema;
     for (const statement of splitSqlScript(schemaSql)) {
@@ -141,7 +141,7 @@ export class AsyncRunRepository {
     }
     const sinkModeDefinition = this.db.dialect === "mysql" ? "VARCHAR(255) NOT NULL DEFAULT 'execute'" : "TEXT NOT NULL DEFAULT 'execute'";
     for (const [table, column, definition] of [
-      ["runs", "sink_mode", sinkModeDefinition], ["events", "run_id", "TEXT"],
+      ["runs", "sink_mode", sinkModeDefinition], ["events", "run_id", this.db.dialect === "mysql" ? "VARCHAR(255)" : "TEXT"],
     ] as const) {
       try { await this.db.exec(`ALTER TABLE ${assertIdentifier(table, "table")} ADD COLUMN ${assertIdentifier(column, "column")} ${definition}`); }
       catch (error) { if (!/duplicate column|column .* already exists|duplicate field/i.test(errorText(error))) throw error; }

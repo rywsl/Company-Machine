@@ -88,6 +88,9 @@ test("async ingress retries the frozen Registry binding and grants the original 
     expect(invalid.status).toBe(422);
     const invalidPayload = await invalid.json() as { code: string; request_id: string };
     expect(invalidPayload.code).toBe("INGRESS_PAYLOAD_INVALID");
+    const invalidReplay = await send("{", "invalid-json");
+    expect(invalidReplay.status).toBe(422);
+    expect(await invalidReplay.json()).toEqual(invalidPayload);
     expect(await ingress.get(invalidPayload.request_id)).toMatchObject({ status: "rejected", error: "invalid-json" });
     expect(await store.listArtifacts(project.id)).toEqual([]);
     expect(await store.listBusinessRuns(system.id)).toEqual([]);
