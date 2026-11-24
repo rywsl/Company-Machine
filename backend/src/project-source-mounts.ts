@@ -14,11 +14,16 @@ export const projectSourceRoot = "/mao/sources";
 type UploadedBlob = { path: string; size: number };
 type LookupUpload = (digest: string) => UploadedBlob | undefined | Promise<UploadedBlob | undefined>;
 
-function canonicalPath(path: string): string | undefined {
+function cleanPath(path: string): string | undefined {
   if (!isAbsolute(path) || /[,\u0000-\u001f\u007f]/.test(path) || path.split(/[\\/]/).some((part) => part === "..")) return;
+  return resolve(path);
+}
+
+function canonicalPath(path: string): string | undefined {
+  const resolved = cleanPath(path);
+  if (!resolved) return;
   try {
-    const resolved = resolve(path);
-    if (realpathSync(resolved) === resolved) return resolved;
+    return realpathSync(resolved);
   } catch { return; }
 }
 
@@ -28,9 +33,12 @@ function inside(directory: string, path: string): boolean {
 }
 
 function sourceFolder(folder: string, protectedPaths: readonly string[]): string | undefined {
-  const root = canonicalPath(folder);
-  if (!root || resolve(root, "..") === root) return;
-  if (protectedPaths.some((path) => inside(root, path) || inside(path, root))) return;
+  const root = cleanPath(folder);
+  const canonical = canonicalPath(folder);
+  if (!root || !canonical || resolve(canonical, "..") === canonical) return;
+  // Containment is checked on the resolved target so a symlink cannot expose a
+  // protected path, while the mount keeps the folder the operator registered.
+  if (protectedPaths.some((path) => inside(canonical, path) || inside(path, canonical))) return;
   try { return lstatSync(root).isDirectory() ? root : undefined; }
   catch { return; }
 }

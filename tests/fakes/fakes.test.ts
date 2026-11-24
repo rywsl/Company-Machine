@@ -34,7 +34,7 @@ describe("Bun fixture Harnesses", () => {
       await (await import("node:fs/promises")).mkdir(join(root, "task"), { recursive: true });
       await writeFile(script, JSON.stringify({ default: [{ do: "echo_task", path: "/factory/out/task.txt" }] }), "utf8");
       const result = await run([Bun.argv[0], join(import.meta.dir, "fake_agent.ts"), "-p", "build it", "--model", "fake-model"], {
-        env: { FACTORY_IN: root, FACTORY_OUT: root, FACTORY_JOB_ID: "fixture-job" },
+        env: { FACTORY_IN: root, FACTORY_OUT: root, FACTORY_WORKSPACE: root, FACTORY_JOB_ID: "fixture-job" },
       });
       const events = result.stdout.trim().split(/\r?\n/).map((line) => JSON.parse(line));
       expect(result.code).toBe(0);
