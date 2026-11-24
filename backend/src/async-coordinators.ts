@@ -1,10 +1,11 @@
-import type { AsyncBusinessStore, AsyncUnitRunArtifact } from "./async-db";
+import { operatorHarnessWaitReasons, type AsyncBusinessStore, type AsyncUnitRunArtifact } from "./async-db";
 import { OfficialCliTransport, harnessControlPlaneRoot, harnessEndpointEnv, resolveOfficialHarness, type HarnessEvent, type OfficialSpawn } from "./harness";
 import { AcpTransport, defaultAcpSpawn } from "./acp";
 import { HarnessTurn, validSessionTimeout } from "./harness-turn";
 import type { AcpSpawn } from "./acp";
 import type { Artifact, BusinessUnit, UnitRun } from "./models";
 import { projectCredentialName } from "./operator";
+import { operatorHarnessMismatch } from "./operator-binding";
 import { projectSourceFacts } from "./project-sources";
 import { materialOutputRoot, type createMaterialFileStage, type StagedMaterialFile } from "./material-files";
 import { openForemanMailbox, foremanMailboxContract } from "./foreman-mailbox";
@@ -350,7 +351,7 @@ export class AsyncOperatorCoordinator {
     const workers: Promise<void>[] = [];
     for (const queued of runs) {
       if (this.closed) break;
-      const waitingForHarness = queued.status === "waiting_resources" && queued.error === "operator-harness-not-configured";
+      const waitingForHarness = queued.status === "waiting_resources" && operatorHarnessWaitReasons.includes(queued.error ?? "");
       if (queued.status !== "queued" && !waitingForHarness) continue;
       const predecessors = edges.flatMap(({ source, target }) => target === queued.unitId && units.has(source) ? [units.get(source)!] : []);
       if (predecessors.some(({ status }) => status === "failed" || status === "blocked" || status === "cancelled")) {
@@ -370,7 +371,9 @@ export class AsyncOperatorCoordinator {
         ? profiles.find((item) => item.role === "operator" && (item.id === unit.harnessRuntime || item.runtime === unit.harnessRuntime))
         : profiles.find((item) => item.role === "operator")) as Profile | undefined;
       const pendingReason = unit.kind === "machine" && !this.options.machine ? "machine-dispatcher-not-configured"
-        : unit.kind === "operator" && !profile ? "operator-harness-not-configured" : undefined;
+        : unit.kind === "operator" && !profile
+          ? operatorHarnessMismatch(unit.harnessRuntime, profiles) ?? "operator-harness-not-configured"
+          : undefined;
       if (pendingReason) {
         if (queued.status === "queued") await store.completeUnitRun(queued.id, "waiting_resources", [], pendingReason);
         continue;
