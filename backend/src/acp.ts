@@ -368,10 +368,16 @@ class AcpSession implements HarnessSession {
         unsupported.push(executionParameterLabel(parameter));
         continue;
       }
-      const value = definition.id === "deepseek-harness" && parameter === "thinkingEffort"
+      let value = definition.id === "deepseek-harness" && parameter === "thinkingEffort"
         && (requested === "medium" || requested === "max")
         && !optionSupportsValue(executionOption, requested)
         && optionSupportsValue(executionOption, "high") ? "high" : requested;
+      if (definition.id === "kimi-code" && parameter === "thinkingEffort"
+        && executionOption.id === "thinking" && typeof requested === "string"
+        && ["minimal", "low", "medium", "high", "max"].includes(requested)) {
+        const choices = optionValues(executionOption.options);
+        if (choices.includes("on") && choices.every((choice) => choice === "on" || choice === "off")) value = "on";
+      }
       if (typeof executionOption.id !== "string" || !optionSupportsValue(executionOption, value)) {
         throw new Error(`官方 Harness 不支持配置 ${executionParameterLabel(parameter)}`);
       }

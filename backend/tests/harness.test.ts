@@ -620,6 +620,35 @@ describe("official Harness boundary", () => {
     expect(argv).toEqual(["kimi", "--model", "kimi", "--auto", "acp"]);
   });
 
+  test("maps Kimi effort levels to the advertised thinking switch and preserves explicit modes", async () => {
+    for (const [requested, choices, initial, selected] of [
+      ["medium", ["off", "on"], "off", "on"],
+      ["max", ["on"], "on", "on"],
+      ["off", ["off", "on"], "on", "off"],
+      ["medium", ["low", "high"], "low", undefined],
+    ] as const) {
+      const config = (currentValue: string) => [{
+        id: "thinking", type: "select", currentValue, options: choices.map(value => ({ value })),
+      }];
+      const { transport, writes } = terminalFixture([
+        frame({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }),
+        frame({ jsonrpc: "2.0", id: 2, result: { sessionId: "kimi-fixture", configOptions: config(initial) } }),
+        ...(selected && initial !== selected ? [frame({ jsonrpc: "2.0", id: 4, result: { configOptions: config(selected) } })] : []),
+        frame({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } }),
+      ], true);
+      const pending = transport.start({ ...acpRequest, thinkingEffort: requested });
+      if (!selected) {
+        await expect(pending).rejects.toThrow("不支持配置 thinking_effort");
+        expect(writes.map(({ method }) => method)).toEqual(["initialize", "session/new"]);
+        continue;
+      }
+      await collectPrompt(await pending);
+      const change = writes.find(({ method }) => method === "session/set_config_option");
+      expect(change?.params?.value).toBe(initial === selected ? undefined : selected);
+      expect(writes.at(-1)?.method).toBe("session/prompt");
+    }
+  });
+
   test("finishes an official ACP turn on the prompt response while stdout stays open", async () => {
     const update = frame({
       jsonrpc: "2.0", method: "session/update",
