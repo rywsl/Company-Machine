@@ -108,13 +108,15 @@ export type OfficialProcess = {
 };
 
 type SpawnOptions = Pick<HarnessSessionRequest, "cwd" | "containerImage" | "deepSeekOperatorCheckpoint" | "pullPolicy" | "network" | "egressBaseUrl" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles">
-  & { env: Record<string, string>; stdout: "pipe"; stdin?: "pipe"; piModelsFile?: string; zcodeModel?: string };
+  & { env: Record<string, string>; stdout: "pipe"; stdin?: "pipe"; piModelsFile?: string; kimiConfigFile?: string; zcodeModel?: string };
 type HarnessRelay = Awaited<ReturnType<typeof prepareHarnessEgress>>;
 export type OfficialSpawn = (argv: string[], options: SpawnOptions) => OfficialProcess | Promise<OfficialProcess>;
 const MAX_STDERR_BYTES = 16 * 1024;
 const SENSITIVE_ENDPOINT_QUERY = /(?:api[_-]?key|secret|token|password|authorization|credential)/i;
 export const piContainerMountRequirement = "Pi Base URL profiles require a local Linux container runtime for the private model configuration";
 const piContainerConfigRoot = "/tmp";
+const kimiContainerConfigRoot = "/tmp";
+const kimiDefaultBaseUrl = "https://api.kimi.com/coding/v1";
 
 const DEFINITIONS: Record<OfficialHarnessName, HarnessDefinition> = {
   "claude-code": { id: "claude-code", displayName: "Claude Code", executable: "claude", transportPreference: "official-cli", transcriptFormat: "stream-json", supportsResume: true },
@@ -521,7 +523,7 @@ export class OfficialCliTransport implements HarnessTransport {
 }
 
 export function harnessProcessCommand(
-  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "network" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles" | "piModelsFile">,
+  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "network" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles" | "piModelsFile" | "kimiConfigFile">,
 ): { command: string[]; env: Record<string, string> } {
   const { command, env } = processCommand(argv, options);
   return { command, env };
@@ -546,7 +548,7 @@ function materialMountPath(path: string) {
 }
 
 function processCommand(
-  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "pullPolicy" | "network" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles" | "piModelsFile">,
+  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "pullPolicy" | "network" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles" | "piModelsFile" | "kimiConfigFile">,
   relay?: HarnessRelay, containerName?: string, checkpoint?: ReturnType<typeof openDeepSeekOperatorCheckpoint>,
 ) {
   const hostEnv = ((globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {});
@@ -555,7 +557,7 @@ function processCommand(
     const value = hostEnv[key];
     if (typeof value === "string") env[key] = value;
   }
-  const configured = relay?.env(options.env) ?? options.env;
+  const configured = options.env;
   const image = options.containerImage;
   validateImage(image);
   if (options.trustedForeman && !image) throw new Error("Trusted Foreman requires a pinned container image");
@@ -578,6 +580,12 @@ function processCommand(
     if (!image || !supportsLocalProjectMounts()) throw new Error(piContainerMountRequirement);
     if (!materialMountPath(options.piModelsFile)?.isFile()) throw new Error("Pi model configuration requires a canonical local file");
     mounts.push("--mount", `type=bind,source=${options.piModelsFile},target=${piContainerConfigRoot}/models.json,readonly`);
+  }
+  if (options.kimiConfigFile !== undefined) {
+    if (!image || !supportsLocalProjectMounts() || !materialMountPath(options.kimiConfigFile)?.isFile()) {
+      throw new Error("Kimi provider configuration requires a canonical local Linux container file");
+    }
+    mounts.push("--mount", `type=bind,source=${options.kimiConfigFile},target=${kimiContainerConfigRoot}/config.toml,readonly`);
   }
   if (options.platformContractRoot !== undefined) {
     if (!image || !supportsLocalProjectMounts() || !materialMountPath(options.platformContractRoot)?.isDirectory()) {
@@ -696,18 +704,28 @@ export async function spawnOfficialProcess(
     }
     checkpoint = openDeepSeekOperatorCheckpoint(options.deepSeekOperatorCheckpoint);
   }
-  const temporaryConfig: TemporaryHarnessConfig | undefined = options.zcodeModel !== undefined
-    ? stageZCodeProfile(options.zcodeModel, options.env, join(harnessControlPlaneRoot, ".factory"))
-    : preparePiConfig(argv, effectiveOptions) ?? prepareNativeKimiConfig(argv, effectiveOptions);
-  const configuredOptions = temporaryConfig ? {
-    ...effectiveOptions, env: { ...effectiveOptions.env, ...temporaryConfig.env }, piModelsFile: temporaryConfig.piModelsFile,
-  } : effectiveOptions;
+  let temporaryConfig: TemporaryHarnessConfig | undefined;
   let relay: HarnessRelay | undefined;
   try {
-    const initial = image ? processCommand(argv, needsRelay ? { ...configuredOptions, network: "none" } : configuredOptions) : undefined;
+    const initial = image ? processCommand(argv, needsRelay ? { ...effectiveOptions, network: "none" } : effectiveOptions) : undefined;
     const resolvedImage = image && initial && options.pullPolicy !== "never" ? await ensureContainerImage(image, initial.engine, initial.engineEnv) : image;
-    const launchOptions = { ...configuredOptions, containerImage: resolvedImage };
-    relay = needsRelay && resolvedImage ? await prepareEgress(resolvedImage, effectiveOptions.egressBaseUrl) : undefined;
+    const egressBaseUrl = effectiveOptions.egressBaseUrl || kimiProviderBaseUrl(argv, effectiveOptions);
+    relay = needsRelay && resolvedImage ? await prepareEgress(resolvedImage, egressBaseUrl) : undefined;
+    const launchOptions = {
+      ...effectiveOptions, env: relay?.env(effectiveOptions.env) ?? effectiveOptions.env, containerImage: resolvedImage,
+    };
+    temporaryConfig = options.zcodeModel !== undefined
+      ? stageZCodeProfile(options.zcodeModel, options.env, join(harnessControlPlaneRoot, ".factory"))
+      : preparePiConfig(argv, launchOptions) ?? prepareKimiConfig(argv, launchOptions);
+    if (temporaryConfig) {
+      launchOptions.env = { ...launchOptions.env, ...temporaryConfig.env };
+      launchOptions.piModelsFile = temporaryConfig.piModelsFile;
+      launchOptions.kimiConfigFile = temporaryConfig.kimiConfigFile;
+      if (temporaryConfig.kimiConfigFile) {
+        delete launchOptions.env.KIMI_API_KEY;
+        delete launchOptions.env.KIMI_MODEL_API_KEY;
+      }
+    }
     const containerName = checkpoint?.name ?? relay?.name ?? (resolvedImage ? `mao-harness-${randomUuid()}` : undefined);
     const { command, env, engine, engineEnv, redactions } = processCommand(argv, launchOptions, relay, containerName, checkpoint);
     // The npm batch wrapper can interfere with prompts containing newlines.
@@ -750,7 +768,7 @@ export async function spawnOfficialProcess(
     }
     return {
       stdin, stdout: child.stdout as ReadableStream<Uint8Array>, stderr: child.stderr as ReadableStream<Uint8Array>,
-      stderrRedactions: redactions, exited: child.exited, kill: () => stopping ??= stop(),
+      stderrRedactions: [...redactions, ...(temporaryConfig?.redactions ?? [])], exited: child.exited, kill: () => stopping ??= stop(),
     };
   } catch (error) {
     await relay?.close().catch(() => {});
@@ -783,7 +801,7 @@ function windowsHarnessCommand(command: string[], env: Record<string, string>, i
   return packageEntry ? [node, packageEntry, ...command.slice(1)] : command;
 }
 
-type TemporaryHarnessConfig = { env: Record<string, string>; piModelsFile?: string; cleanup: () => void };
+type TemporaryHarnessConfig = { env: Record<string, string>; piModelsFile?: string; kimiConfigFile?: string; redactions?: readonly string[]; cleanup: () => void };
 
 function preparePiConfig(argv: readonly string[], options: Pick<SpawnOptions, "env" | "containerImage" | "network">): TemporaryHarnessConfig | undefined {
   const configuredBase = options.env.MAO_PI_BASE_URL;
@@ -817,25 +835,30 @@ function preparePiConfig(argv: readonly string[], options: Pick<SpawnOptions, "e
   }
 }
 
-function prepareNativeKimiConfig(argv: readonly string[], options: Pick<SpawnOptions, "env" | "containerImage">): TemporaryHarnessConfig | undefined {
-  if (options.containerImage || basename(argv[0] ?? "").toLowerCase() !== "kimi" || options.env?.KIMI_CODE_HOME) return undefined;
-  const apiKey = options.env?.KIMI_API_KEY ?? options.env?.KIMI_MODEL_API_KEY;
-  const configuredBase = options.env?.KIMI_CODE_BASE_URL ?? options.env?.KIMI_BASE_URL;
+function kimiProviderBaseUrl(argv: readonly string[], options: Pick<SpawnOptions, "env" | "containerImage">): string | undefined {
+  if (!/^kimi(?:\.exe)?$/i.test(basename(argv[0] ?? ""))) return undefined;
+  const env = options.env;
+  if (env.KIMI_CODE_HOME || !(env.KIMI_API_KEY ?? env.KIMI_MODEL_API_KEY)) return undefined;
+  return env.KIMI_CODE_BASE_URL || env.KIMI_BASE_URL || (options.containerImage ? kimiDefaultBaseUrl : undefined);
+}
+
+function prepareKimiConfig(argv: readonly string[], options: Pick<SpawnOptions, "env" | "containerImage" | "network">): TemporaryHarnessConfig | undefined {
+  const configuredBase = kimiProviderBaseUrl(argv, options);
+  const apiKey = options.env.KIMI_API_KEY ?? options.env.KIMI_MODEL_API_KEY;
   if (!apiKey || !configuredBase) return undefined;
-  let baseUrl: URL;
-  try { baseUrl = new URL(configuredBase); }
-  catch { return undefined; }
-  if (baseUrl.pathname === "" || baseUrl.pathname === "/") baseUrl.pathname = "/v1";
+  const container = Boolean(options.containerImage);
+  if (container && !supportsLocalProjectMounts()) return undefined;
+  const baseUrl = harnessEndpointEnv(DEFINITIONS["kimi-code"], configuredBase).KIMI_CODE_BASE_URL;
   const modelIndex = argv.indexOf("--model");
   const model = modelIndex >= 0 && typeof argv[modelIndex + 1] === "string" ? argv[modelIndex + 1] : "kimi-code/k3";
-  const home = mkdtempSync(join(tmpdir(), "mao-kimi-config-"));
+  const home = mkdtempSync(join(realpathSync(tmpdir()), "mao-kimi-config-"));
   const escaped = (value: string) => JSON.stringify(value);
   const source = [
     `default_model = ${escaped(model)}`,
     "[providers.\"mao\"]",
     "type = \"kimi\"",
     `api_key = ${escaped(apiKey)}`,
-    `base_url = ${escaped(baseUrl.toString().replace(/\/$/, ""))}`,
+    `base_url = ${escaped(baseUrl)}`,
     `[models.${escaped(model)}]`,
     "provider = \"mao\"",
     `model = ${escaped(model)}`,
@@ -843,12 +866,20 @@ function prepareNativeKimiConfig(argv: readonly string[], options: Pick<SpawnOpt
     "capabilities = [\"thinking\", \"tool_use\"]",
     "",
   ].join("\n");
-  writeFileSync(join(home, "config.toml"), source, { encoding: "utf8", mode: 0o600 });
-  let cleaned = false;
-  return {
-    env: { KIMI_CODE_HOME: home },
-    cleanup: () => { if (!cleaned) { cleaned = true; rmSync(home, { recursive: true, force: true, maxRetries: 3 }); } },
-  };
+  const configFile = join(home, "config.toml");
+  const cleanup = () => rmSync(home, { recursive: true, force: true, maxRetries: 3 });
+  try {
+    // The private temp directory protects the host file. The sandbox UID can
+    // read the mounted file while the surrounding container home stays writable.
+    writeFileSync(configFile, source, { encoding: "utf8", mode: container ? 0o644 : 0o600 });
+    const env = { KIMI_CODE_HOME: container ? kimiContainerConfigRoot : home };
+    return container
+      ? { env: { ...env, ...(options.network === "egress" ? { NODE_USE_ENV_PROXY: "1" } : {}) }, kimiConfigFile: configFile, redactions: [apiKey], cleanup }
+      : { env, cleanup };
+  } catch (error) {
+    cleanup();
+    throw error;
+  }
 }
 
 async function ensureContainerImage(image: string, engine: string[], engineEnv?: Record<string, string>): Promise<string> {
