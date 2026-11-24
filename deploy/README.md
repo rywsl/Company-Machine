@@ -2,6 +2,8 @@
 
 The control plane is a Bun process and launches official Harnesses through the embedded rootless Podman or headless Kiri provider. The supported production topology runs Bun as the same user that owns the local container runtime. This keeps project and material bind mounts in one host path namespace.
 
+For a pinned DeepSeek container image using `dsh-acp` 0.4.41, warm the vendor runtime during the image build and set `DSH_ACP_CACHE_DIR` in the image to that cache. Cold expansion of the bundled runtime can exhaust the Operator's 256 MiB `/tmp`. Keep the runtime cache in the image and let the control plane mount the separate UnitRun session directory at launch.
+
 Build the production image with Bun 1.4.5 and the repository's `bun.lock` frontend lockfile.
 
 ```bash

@@ -27,6 +27,8 @@
 
 Foreman 轮次流式写入增量回复和耗时状态。用户引用 artifact 或 material 发起普通对话时，平台登记 ImprovementRequest，并把引用的产物、血缘、Run 和 revision 上下文交给 Foreman。
 
+文件邮箱的 `business.run` 按业务系统、持久轮次 ID 和请求 ID 识别一次开单。轮次恢复后，重放同一请求 ID 时返回原 Run。新请求 ID 或新轮次可分别开单。
+
 ## 动态调整
 
 Revision 保持 Machine 和 Operator 的业务身份稳定。Foreman 可以为任一节点创建 revision，选择 future、queued 或 running 范围的 patch 或 restart。restart 终止目标 UnitRun 或 Machine attempt，运行重新进入可派发路径。平台记录目标、原因、范围、状态和生效时间。

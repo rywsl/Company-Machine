@@ -1,10 +1,11 @@
 import { expect, test } from "bun:test";
-import { cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { createHmac } from "node:crypto";
 import { createAsyncApp, startAsyncServer } from "../src/async-server";
 import { controlPlaneMode } from "../src/index";
+import { openForemanMailbox } from "../src/foreman-mailbox";
 import { RunPlan } from "../src/legacy/runplan";
 import { acceptAsyncBusinessSystem, importAsyncBusinessSystem } from "../src/async-portability";
 
@@ -301,6 +302,53 @@ test("createAsyncApp exposes the web projection and external Foreman control loo
     expect(events.headers.get("content-type")).toContain("text/event-stream");
     await events.body?.cancel();
   } finally { await app.shutdown(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test("a replacement Foreman mailbox returns the original BusinessRun for the same inbox and request", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-foreman-run-replay-"));
+  const app = createAsyncApp({
+    root,
+    env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" },
+    dispatchers: { operator: async () => {} },
+  });
+  try {
+    const store = await app.store;
+    const system = await store.createBusinessSystem({ name: "Foreman Run replay" });
+    const first = await store.enqueueForemanTalk({ body: "First turn" });
+    const second = await store.enqueueForemanTalk({ body: "Second turn" });
+    const firstRequest = "r-" + "1".repeat(32);
+    const secondRequest = "r-" + "2".repeat(32);
+    const requestRun = async (inboxId: string, id: string): Promise<string> => {
+      const mailbox = openForemanMailbox({ inboxId, systems: new Set([system.id]), projectSystem: () => system.id }, app.fetch);
+      try {
+        const request = join(mailbox.root, "requests", id + ".json");
+        writeFileSync(request + ".part", JSON.stringify({ id, op: "business.run", args: { systemId: system.id } }));
+        renameSync(request + ".part", request);
+        const response = join(mailbox.root, "responses", id + ".json");
+        await mailbox.flush();
+        if (!existsSync(response)) await mailbox.flush();
+        const reply = JSON.parse(readFileSync(response, "utf8"));
+        expect(reply.id).toBe(id);
+        expect(reply.ok).toBe(true);
+        expect(typeof reply.result?.id).toBe("string");
+        return reply.result.id;
+      } finally {
+        await mailbox.stop();
+        mailbox.remove();
+      }
+    };
+    const created = await requestRun(first.envelope.id, firstRequest);
+    expect(await requestRun(first.envelope.id, firstRequest)).toBe(created);
+    expect((await store.listBusinessRuns(system.id)).map(({ id }) => id)).toEqual([created]);
+
+    const otherRequest = await requestRun(first.envelope.id, secondRequest);
+    const otherTurn = await requestRun(second.envelope.id, firstRequest);
+    expect(new Set([created, otherRequest, otherTurn]).size).toBe(3);
+    expect((await store.listBusinessRuns(system.id)).map(({ id }) => id).sort()).toEqual([created, otherRequest, otherTurn].sort());
+  } finally {
+    await app.shutdown();
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("createAsyncApp replays a BusinessRun by external and idempotency identity", async () => {

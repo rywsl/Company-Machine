@@ -16,6 +16,7 @@ export const foremanMailboxContract = [
   "business.bind 使用 systemId、unitId、harness 和可选 model。",
   "business.artifact 使用 projectId、kind、ref、summary 和可选的 recordType、files。files 只含文件引用。",
   "business.conversion 使用 systemId、kind、summary 和可选 inputs、outputs。business.conversions 读取转换状态。business.runs 读取运行和 Operator 状态。business.artifacts 与 business.materials 读取业务记录。business.run 使用 systemId 和可选 inputs。",
+  "同一轮重试同一次 business.run 开单时复用原请求 id。需要另外开单时使用新 id。",
   "business.improvements 读取产物改进请求。business.improvement.plan 使用 improvementId、decision（retry、new_run、patch_machine、patch_operator 或 combined）以及可选 targetRunId、targetKind、targetId、patchSummary、capabilities、configuration、scope、reason。",
   "business.revisions 读取 Machine 和 Operator revision。business.revision.create 创建 revision。business.controls 读取运行控制。business.control.request 创建 patch 或 restart 控制，business.control.apply 使其生效。",
   "来源工具准备完成后使用 project.resource.ready，提供 projectId 和 requestId，让等待中的 Operator 自动恢复。",
@@ -25,6 +26,7 @@ export const foremanMailboxContract = [
 
 type FetchBusiness = (request: Request) => Promise<Response>;
 type Scope = {
+  inboxId: string;
   systems: ReadonlySet<string>;
   projectSystem: (projectId: string) => string | undefined;
   projectId?: string;
@@ -61,7 +63,7 @@ function secretRequest(args: Record<string, unknown>, scope: Scope): Operation |
   } };
 }
 
-function operation(op: string, args: Record<string, unknown>, scope: Scope): Operation | undefined {
+function operation(id: string, op: string, args: Record<string, unknown>, scope: Scope): Operation | undefined {
   const { systemId, projectId, unitId, harness, model, graph, kind, ref, summary, recordType, files, inputs, outputs } = args;
   if (op === "project.secret.request") return secretRequest(args, scope);
   if (op === "project.resource.ready") {
@@ -139,7 +141,13 @@ function operation(op: string, args: Record<string, unknown>, scope: Scope): Ope
       }
       return;
     case "business.run":
-      if (references(inputs)) return { method: "POST", path: path + "/runs", body: { trigger: "foreman", inputs } };
+      if (references(inputs)) {
+        return {
+          method: "POST",
+          path: path + "/runs",
+          body: { trigger: "foreman", inputs, idempotency_key: `foreman:${scope.inboxId}:${id}` },
+        };
+      }
   }
 }
 
@@ -235,7 +243,7 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
           operationCount++;
           return { id, ok: true, result, error: null };
         }
-        const request = operation(op, args, operations);
+        const request = operation(id, op, args, operations);
         if (!request) return denied(id, "FOREMAN_OPERATION_INVALID", "操作参数无效，或目标不在当前轮的范围内");
         const response = await fetchBusiness(new Request("http://localhost" + request.path, {
           method: request.method,

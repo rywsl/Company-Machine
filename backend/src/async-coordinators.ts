@@ -278,7 +278,7 @@ export class AsyncForemanCoordinator {
         const systems = new Set(systemId ? [systemId] : projectId ? [] : (await this.options.store.listBusinessSystems()).map(({ id }) => id));
         const register = this.options.registerRepository;
         mailbox = openForemanMailbox(
-          { systems, projectId, projectSystem: (id) => projectSystem.get(id), redactText: (text) => redactForemanText(text, credential?.value) },
+          { inboxId: id, systems, projectId, projectSystem: (id) => projectSystem.get(id), redactText: (text) => redactForemanText(text, credential?.value) },
           this.options.foremanFetch,
           !projectId && register ? async (input) => {
             const registered = await register(input);
