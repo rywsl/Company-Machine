@@ -184,12 +184,15 @@ factory changeset ls [--state S] [--json] factory changeset show ID [--json]
 factory changeset withdraw ID --by ACTOR  factory changeset advance ID
 factory changeset review ID --runtime RUNTIME --verdict approve|deny --by ACTOR [--note TEXT]
 factory governance tick [--json]          factory governance continue [--json]
+factory governance review-once [--json]
 factory governance safe-mode [--json]
 ```
 
 退出码沿用 README 4.10：业务拒绝（`FactoryError` 的业务码）1，用法 2，Registry 无效 3，Git 或环境故障 4。`epoch init`、`epoch adopt`、`epoch rollback` 是人的操作；厂长的操作面不暴露它们（`foreman.md` 3.3）。
 
 Bun 的 `factory governance continue` 同步数据库指针和 Git 镜像，然后检查影子报告已通过、处于金丝雀或尚待观察的 ChangeSet。取得该变更的阶段租约后重新检查，按现有样本要求、SLO、安全模式和封版条件推进一次。草案验证、复核和影子执行由原有治理入口负责。单个工厂可以在其 Registry 主机启用定时调用。
+
+Bun 的 `factory governance review-once` 为一个等待复核的已验证 ChangeSet 运行一次独立复核。管理员继续通过 `factory changeset review` 提交显式复核。复核进程的选取、持久票据和权限见 [supervisor.md](supervisor.md) 的 Bun 复核入口。
 
 ---
 

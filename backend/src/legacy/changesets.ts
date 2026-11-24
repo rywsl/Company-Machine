@@ -10,6 +10,7 @@ import type { EpochStore } from "./registry-epochs";
 import type { Snapshot } from "./snapshot";
 
 type Data = Record<string, unknown>;
+type Review = { runtime: string; verdict: string; note: string; by: string };
 interface ChangeSetRow {
   id: string;
   base_epoch: string;
@@ -126,43 +127,49 @@ export class ChangeSetStore {
     return rows.map(decodeRow);
   }
 
-  async addReview(id: string, review: { runtime: string; verdict: string; note: string; by: string }): Promise<string> {
-    const reviewable = (change: ChangeSet) => {
-      if (!["verified", "shadow", "canary"].includes(change.state)) {
-        throw new FactoryError("CHANGESET_STATE_INVALID", "当前状态不能复核", { id, state: change.state });
-      }
-    };
+  async addReview(id: string, review: Review): Promise<string> {
     const change = this.get(id);
-    reviewable(change);
+    this.assertReviewable(change);
+    const snapshot = await this.epochs.materialize(change.commit);
+    return this.context.db.transaction(() => this.writeReview(id, snapshot, review)).immediate();
+  }
+
+  private assertReviewable(change: ChangeSet): void {
+    if (!["verified", "shadow", "canary"].includes(change.state)) {
+      throw new FactoryError("CHANGESET_STATE_INVALID", "当前状态不能复核", { id: change.id, state: change.state });
+    }
+  }
+
+  /** Caller owns the transaction. A supervised vote never replaces a recorded vote. */
+  writeReview(id: string, snapshot: Snapshot, review: Review, preserveExisting = false): string {
+    const current = this.get(id);
+    this.assertReviewable(current);
+    if (snapshot.epoch !== current.commit) throw new FactoryError("EPOCH_MISMATCH", "复核需要候选快照", { id, epoch: snapshot.epoch });
     if (!["approve", "deny"].includes(review.verdict) || Array.from(review.note).length > 2000) {
       throw new FactoryError("REVIEW_INVALID", "复核不合法", { id, runtime: review.runtime });
     }
-    const snapshot = await this.epochs.materialize(change.commit);
     const runtime = snapshot.key("OperatorRuntime", review.runtime);
     if (!runtime.startsWith("OperatorRuntime:") || !Object.hasOwn(snapshot.docs, runtime)) {
       throw new FactoryError("REVIEW_INVALID", "复核运行时不存在", { id, runtime: review.runtime });
     }
     const digest = digestBytes(canonicalBytes(snapshot.doc(runtime)));
     const { db, ids, clock } = this.context;
-    return db.transaction(() => {
-      const current = this.get(id);
-      reviewable(current);
-      if (runtime === current.proposer_runtime) {
-        throw new FactoryError("REVIEW_SAME_RUNTIME", "提出者不能复核自己", { id, runtime });
-      }
-      const previous = db.query<{ id: string }>("SELECT id FROM reviews WHERE changeset_id=? AND runtime=?").get(id, runtime);
-      const reviewId = previous?.id ?? ids.new("rv");
-      const at = utcIso(clock.now());
-      if (previous) {
-        db.query("UPDATE reviews SET runtime_digest=?,verdict=?,note=?,by=?,at=? WHERE id=?")
-          .run(digest, review.verdict, review.note, review.by, at, reviewId);
-      } else {
-        db.query("INSERT INTO reviews (id,changeset_id,runtime,runtime_digest,verdict,note,by,at) VALUES (?,?,?,?,?,?,?,?)")
-          .run(reviewId, id, runtime, digest, review.verdict, review.note, review.by, at);
-      }
-      writeGovernanceEvent(db, ids.new("ev"), at, "changeset.review", { id, review: reviewId, runtime, verdict: review.verdict });
-      return reviewId;
-    }).immediate();
+    if (runtime === current.proposer_runtime) {
+      throw new FactoryError("REVIEW_SAME_RUNTIME", "提出者不能复核自己", { id, runtime });
+    }
+    const previous = db.query<{ id: string }>("SELECT id FROM reviews WHERE changeset_id=? AND runtime=?").get(id, runtime);
+    if (previous && preserveExisting) throw new FactoryError("REVIEW_INVALID", "该运行时已有复核记录", { id, runtime });
+    const reviewId = previous?.id ?? ids.new("rv");
+    const at = utcIso(clock.now());
+    if (previous) {
+      db.query("UPDATE reviews SET runtime_digest=?,verdict=?,note=?,by=?,at=? WHERE id=?")
+        .run(digest, review.verdict, review.note, review.by, at, reviewId);
+    } else {
+      db.query("INSERT INTO reviews (id,changeset_id,runtime,runtime_digest,verdict,note,by,at) VALUES (?,?,?,?,?,?,?,?)")
+        .run(reviewId, id, runtime, digest, review.verdict, review.note, review.by, at);
+    }
+    writeGovernanceEvent(db, ids.new("ev"), at, "changeset.review", { id, review: reviewId, runtime, verdict: review.verdict });
+    return reviewId;
   }
 
   approvals(id: string, candidate: Snapshot): string[] {
