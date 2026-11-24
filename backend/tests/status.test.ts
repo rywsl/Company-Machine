@@ -1,10 +1,16 @@
 import { expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { main } from "../src/cli";
 import { ManagedDatabase } from "../src/sqlite";
-import { FakeClock } from "../src/legacy/foundation";
+import { CounterIds, FakeClock } from "../src/legacy/foundation";
+import { AsyncRunRepository } from "../src/legacy/async-runs";
+import { AsyncJobRepository } from "../src/legacy/async-repositories";
+import { RunPlan } from "../src/legacy/runplan";
+import { freezeRegistrySnapshot, loadRegistryTree, readRegistryTree } from "../src/legacy/snapshot";
+import { AsyncProviderStateDatabase } from "../src/state-database";
+import { BunSqliteStateProvider } from "../src/storage-bun-sql";
 import { factoryStatus, remoteFactoryStatus, renderMetrics } from "../src/legacy/status";
 
 const today = "2026-11-10T08:00:00.000Z";
@@ -187,4 +193,85 @@ test("remote status reads shared aggregates in one SELECT and preserves spending
     expect(calls).toHaveLength(2);
     expect(calls.every((sql) => /^SELECT\b/.test(sql))).toBe(true);
   } finally { w.close(); }
+});
+
+test("station metrics use distinct scoped Run samples and persisted Gate history", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-station-metrics-"));
+  const database = AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: `sqlite://${join(root, "factory.db")}` }));
+  const clock = new FakeClock(new Date(today));
+  const ids = new CounterIds();
+  try {
+    const runs = await AsyncRunRepository.open(database, clock, ids);
+    const jobs = await AsyncJobRepository.open(database, clock, ids);
+    const station = "Station:upper@1";
+    const epoch = "a".repeat(40);
+    const tree = await readRegistryTree(resolve("tests/fixtures/registry-m2"));
+    const stored = freezeRegistrySnapshot(loadRegistryTree(tree), tree.digest);
+    await database.exec('CREATE TABLE epoch_pointers (name TEXT PRIMARY KEY,"commit" TEXT NOT NULL)');
+    await database.query('INSERT INTO epoch_pointers VALUES (?,?)').run("active", epoch);
+    await database.exec("CREATE TABLE registry_snapshots (epoch TEXT PRIMARY KEY,tree_digest TEXT NOT NULL,payload TEXT NOT NULL,payload_digest TEXT NOT NULL)");
+    await database.query("INSERT INTO registry_snapshots VALUES (?,?,?,?)").run(epoch, stored.tree_digest, stored.payload, stored.payload_digest);
+    const plan = (...stations: string[]) => new RunPlan({
+      line: "Line:fixture@1", epoch, inputs: {}, inputRequires: {}, budgetCapUsd: 10, budgetItems: [], outputs: {}, keep: [],
+      nodes: stations.map((station, index) => ({ id: `node-${index}`, kind: "station", step: `step-${index}`, station,
+        role: "worker", params: {}, templated: [], inputs: [], deps: [], budgetUsd: 0, implicit: false, resolution: null })),
+    });
+    const jobAtGate = async () => {
+      const job = await jobs.create({ station, epoch, inputs: {}, params: {} });
+      await jobs.transition(job.id, "PROVISIONING");
+      await jobs.transition(job.id, "RUNNING");
+      await jobs.transition(job.id, "GATING");
+      return job;
+    };
+    const success = await runs.create(plan(station, station), { inputs: {} });
+    await runs.transition(success.id, "RUNNING");
+    const retried = await jobAtGate();
+    await runs.submitNode(success.id, "node-0", { jobId: retried.id });
+    await jobs.transition(retried.id, "REJECTED", { error: { code: "GATE_REJECTED" } });
+    await jobs.transition(retried.id, "PENDING");
+    await jobs.transition(retried.id, "PROVISIONING");
+    await jobs.transition(retried.id, "RUNNING");
+    await jobs.transition(retried.id, "GATING");
+    const sealed = await jobs.transition(retried.id, "SEALED", { costUsd: 0.75 });
+    await runs.settleNode(success.id, "node-0", sealed);
+    await runs.completeCachedNode(success.id, "node-1", {}, sealed);
+    await runs.transition(success.id, "SUCCEEDED");
+    const cancelled = await runs.create(plan(station), { inputs: {} });
+    await runs.transition(cancelled.id, "CANCELLING");
+    await runs.transition(cancelled.id, "CANCELLED");
+    const invalid = await runs.create(plan(station), { inputs: {} });
+    await runs.transition(invalid.id, "RUNNING");
+    const malformedPlan = await jobAtGate();
+    await runs.submitNode(invalid.id, "node-0", { jobId: malformedPlan.id });
+    await jobs.transition(malformedPlan.id, "REJECTED", { error: { code: "PLAN_INVALID" } });
+    await runs.transition(invalid.id, "FAILING");
+    await runs.transition(invalid.id, "FAILED");
+    const otherVersion = await runs.create(plan("Station:upper@2"), { inputs: {} });
+    await runs.transition(otherVersion.id, "CANCELLING");
+    await runs.transition(otherVersion.id, "CANCELLED");
+    await runs.create(plan(station), { inputs: {} });
+    clock.advance(60);
+    const upperBound = await runs.create(plan(station), { inputs: {} });
+    await runs.transition(upperBound.id, "CANCELLING");
+    await runs.transition(upperBound.id, "CANCELLED");
+    const watermark = await database.query<{ seq: number }>("SELECT MAX(seq) AS seq FROM events").get();
+    const query = async (selected: string, metric: string, ...flags: string[]) => {
+      const result = await cli("metrics", "station", selected, metric, "--root", root, ...flags);
+      expect(result.code).toBe(0);
+      return JSON.parse(result.output);
+    };
+    const window = ["--since", "2026-11-10T09:00:00+01:00", "--until", "2026-11-10T08:01:00Z"];
+    const common = { station, sample_count: 3, since: today, until: "2026-11-10T08:01:00.000Z",
+      run_ids: [success.id, cancelled.id, invalid.id].sort(), as_of_seq: Number(watermark?.seq) };
+    expect(await query("upper@1", "success_rate", ...window)).toEqual({ ...common, metric: "success_rate", value: 1 / 3 });
+    expect(await query(station, "gate_reject_rate", ...window)).toEqual({ ...common, metric: "gate_reject_rate", value: 1 / 3 });
+    expect(await query(station, "cost_per_run_usd", ...window)).toEqual({ ...common, metric: "cost_per_run_usd", value: 0.25 });
+    expect(await query(station, "success_rate")).toMatchObject({ since: null, until: null, sample_count: 4,
+      run_ids: [...common.run_ids, upperBound.id].sort() });
+    expect(await query(station, "success_rate", "--until", today)).toMatchObject({ sample_count: 0, value: null, run_ids: [] });
+    expect((await cli("metrics", "station", "upper@2", "success_rate", "--root", root)).code).toBe(1);
+  } finally {
+    await database.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+  }
 });

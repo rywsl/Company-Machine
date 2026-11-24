@@ -186,6 +186,8 @@ disposition 为 work/idle/blocked；observations 非空且引用真实未释放�
 
 metrics 返回 `{station,metric,value,sample_count,since,until,run_ids,as_of_seq}`。station 解析为完整 active Station key。窗口 [since,until)，默认 since=null、until=null（在当前数据库快照内不限制时间上下界）；只读同一事务快照。按含该完整 Station key 节点的终态 run 去重；success_rate=SUCCEEDED/全部终态 run；gate_reject_rate=存在 Gate reject 事件的 run/全部终态 run（即使重试成功仍计该事件）；cost_per_run_usd=这些 run 的实际 spent_usd 之和/数量，不把工位单价混成全产线成本。CANCELLED 计分母但非成功。cache run 计一次、费用按实际入账；零样本 value=null，不伪装 0/1。返回 run_ids 支持审计，未来分页须另改契约。
 
+Bun 宿主查询使用 `factory metrics station STATION METRIC [--since ISO] [--until ISO]`，返回同一 JSON 结构。窗口依据 Run 的 `created_at`，两个边界均规范化为 UTC，`as_of_seq` 取同一数据库快照的 `events.seq` 水位。新 `job.state` 事件对拒绝记录 Gate 来源。未带来源的历史拒绝事件沿用治理查询的 `data.to == "REJECTED"` 口径。
+
 ## 5. 行为
 
 ### 5.1 投递、领取、排序和所有权
