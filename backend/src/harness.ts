@@ -701,7 +701,7 @@ export async function spawnOfficialProcess(
   let checkpoint: ReturnType<typeof openDeepSeekOperatorCheckpoint> | undefined;
   const checkpointScope = options.deepSeekOperatorCheckpoint;
   const localCheckpoint = checkpointScope && supportsLocalProjectMounts() ? checkpointScope : undefined;
-  if (checkpointScope?.engineId && !localCheckpoint) throw new Error("operator-session-engine-unavailable");
+  if ((checkpointScope?.engineId || checkpointScope?.handoff) && !localCheckpoint) throw new Error("operator-session-engine-unavailable");
   if (localCheckpoint && (!image || options.trustedForeman || basename(argv[0] ?? "") !== "deepseek-harness")) {
     throw new Error("Invalid DeepSeek Operator session storage scope");
   }
@@ -711,10 +711,16 @@ export async function spawnOfficialProcess(
     const initial = image ? processCommand(argv, needsRelay ? { ...effectiveOptions, network: "none" } : effectiveOptions) : undefined;
     if (localCheckpoint && initial) {
       const engine = await identifyDeepSeekCheckpointEngine(initial.engine, initial.engineEnv ? "kiri" : "podman", initial.env);
-      if (localCheckpoint.engineId && localCheckpoint.engineId !== engine) throw new Error("operator-session-engine-mismatch");
-      if (localCheckpoint.required) requireDeepSeekCheckpointFiles(localCheckpoint);
-      await localCheckpoint.bindEngine(engine);
-      checkpoint = openDeepSeekOperatorCheckpoint(localCheckpoint);
+      if (localCheckpoint.handoff) {
+        if (initial.engineEnv) throw new Error("operator-session-handoff-local-podman-required");
+        checkpoint = openDeepSeekOperatorCheckpoint({ ...localCheckpoint, required: false });
+        await localCheckpoint.handoff.prepare(checkpoint.source, initial.engine, initial.env, engine, localCheckpoint.binding);
+      } else {
+        if (localCheckpoint.engineId && localCheckpoint.engineId !== engine) throw new Error("operator-session-engine-mismatch");
+        if (localCheckpoint.required) requireDeepSeekCheckpointFiles(localCheckpoint);
+        await localCheckpoint.bindEngine(engine);
+        checkpoint = openDeepSeekOperatorCheckpoint(localCheckpoint);
+      }
     }
     const resolvedImage = image && initial && options.pullPolicy !== "never" ? await ensureContainerImage(image, initial.engine, initial.engineEnv) : image;
     const egressBaseUrl = effectiveOptions.egressBaseUrl || kimiProviderBaseUrl(argv, effectiveOptions);
@@ -756,6 +762,14 @@ export async function spawnOfficialProcess(
     })().catch(() => { /* The engine can disappear during app shutdown. */ });
     if (relay || checkpoint) void (child.exited as Promise<number>).finally(removeContainer).catch(() => {});
     else if (temporaryConfig) void (child.exited as Promise<number>).finally(temporaryConfig.cleanup).catch(() => {});
+    if (localCheckpoint?.handoff) {
+      try { await checkpoint!.recordContainer(engine, env); }
+      catch (error) {
+        child.kill();
+        await removeContainer();
+        throw error;
+      }
+    }
     const stdin = child.stdin && typeof child.stdin.write === "function" ? {
       write: async (data: Uint8Array) => { await child.stdin.write(data); await child.stdin.flush?.(); },
       end: async () => { await child.stdin.end?.(); },

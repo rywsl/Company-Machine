@@ -188,7 +188,9 @@ Kimi Code 本机进程和本地 Linux 容器使用平台临时生成的 provider
 
 异步控制面的本地 Linux DeepSeek Operator 容器把 `$DSH_HOME/sessions` 挂载到控制面根目录下的私有目录。目录按 UnitRun、固定 Harness profile、镜像、模型和修订确定。引擎使用与 UnitRun 对应的固定容器名。重新领取时，控制面核对数据库中的当前领取凭据，按不可变容器 ID 清理前一领取留下的同名容器，再沿用原会话 ID 和目录。缺少目录、引擎不能清理原容器或 ACP 无法恢复时，工位保留可诊断失败。该部署方式依赖同一个本地引擎与控制面状态目录。会话目录与容器的临时配置和凭据目录分开。
 
-控制面在打开会话目录前，通过当前 UnitRun 领取凭据保存 Linux 主机和本地引擎标识的摘要。主机使用唯一的 `machine-id`，缺少该值的 Linux 环境在服务用户的本机主目录下生成私有标识文件 `.mao-deepseek-engine-host-id`。每台主机保有独立的标识文件。Podman 使用本地 graph root，Kiri 使用本地 Unix socket 和运行时标识。主机重启后，主机和引擎标识保持一致即可沿用已有会话。摘要变化时，工位以 `operator-session-engine-mismatch` 终止。旧版 SQLite 状态可以从现有的会话目录确认并记录引擎。旧版 PostgreSQL 和 MySQL 已记录会话 ID 的工位如果缺少引擎摘要，以 `operator-session-engine-unrecorded` 终止。跨主机会话接管仍需独立的旧引擎写入隔离和受保护的会话状态交接。
+控制面在打开会话目录前，通过当前 UnitRun 领取凭据保存 Linux 主机和本地引擎标识的摘要。主机使用唯一的 `machine-id`，缺少该值的 Linux 环境在服务用户的本机主目录下生成私有标识文件 `.mao-deepseek-engine-host-id`。每台主机保有独立的标识文件。Podman 使用本地 graph root，Kiri 使用本地 Unix socket 和运行时标识。主机重启后，主机和引擎标识保持一致即可沿用已有会话。本地恢复时摘要变化，工位以 `operator-session-engine-mismatch` 终止。旧版 SQLite 状态可以从现有的会话目录确认并记录引擎。旧版 PostgreSQL 和 MySQL 已记录会话 ID 的工位如果缺少引擎摘要，以 `operator-session-engine-unrecorded` 终止。
+
+Linux 上的 rootless Podman 可以通过 `MAO_DEEPSEEK_CHECKPOINT_KEY_ID` 为 DeepSeek Operator 启用异步交接。各工人使用同一远程 SQL 状态库、S3 仓库和 OpenBao Transit 密钥。一次成功轮次请求缺少的项目密钥且尚未声明交付物时，源工人关闭 Harness，并以不可变容器 ID 确认其已移除。源工人通过原镜像中的 UID 10001 读取 `/tmp` 作用域下的原生会话文件。控制面验证文件，通过 KMS 加密并写入 CAS，再在当前认领下发布包含代次的收据。资源齐备后，后继工人核对原会话、绑定、代次和内容摘要，将会话恢复到当前认领专用目录，再以新代次启动容器并续接原 ACP 游标。缺少可信收据的中途故障保留诊断。Kiri 继续使用本地引擎恢复。
 
 ### 4.1.1 Bun 控制面运行时边界
 

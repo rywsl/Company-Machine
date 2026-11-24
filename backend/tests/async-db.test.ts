@@ -6,6 +6,50 @@ import { AsyncBusinessStore } from "../src/async-db";
 import { AsyncProviderStateDatabase } from "../src/state-database";
 import { BunSqliteStateProvider } from "../src/storage-bun-sql";
 
+test("fences DeepSeek checkpoint publication and adoption to the matching UnitRun claims", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-handoff-claim-"));
+  const open = () => AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: `sqlite://${join(root, "factory.db")}` })));
+  const first = await open();
+  const second = await open();
+  try {
+    const system = await first.createBusinessSystem({ name: "Checkpoint claim" });
+    const project = await first.createProject({ name: "Checkpoint", businessSystemId: system.id });
+    const unit = await first.createBusinessUnit({ id: "handoff-operator", businessSystemId: system.id, projectId: project.id,
+      kind: "operator", name: "DeepSeek", status: "ready", metadata: {} });
+    const run = await first.createBusinessRun({ businessSystemId: system.id });
+    const claimId = "provider-a";
+    const unitRunId = (await first.claimUnitRun(run.id, unit.id, claimId))!.id;
+    const writer = { claimId, engineId: "a".repeat(64), image: `localhost/deepseek@sha256:${"c".repeat(64)}`, bindingDigest: "b".repeat(64) };
+    const generation = await first.reserveUnitCheckpointWriter(unitRunId, writer);
+    expect(generation).toBe(1);
+    await expect(second.reserveUnitCheckpointWriter(unitRunId, writer)).rejects.toThrow("operator-session-handoff-writer-conflict");
+    const containerId = "d".repeat(64);
+    const sessionId = "checkpoint-session";
+    await first.recordUnitCheckpointContainer(unitRunId, claimId, generation, containerId);
+    await first.saveUnitOfficialSession(unitRunId, claimId, sessionId);
+    const source = { ...writer, containerId, scope: { unitRunId, sessionId, generation, bindingDigest: writer.bindingDigest } };
+    const envelopeDigest = "e".repeat(64);
+    const receipt = { kind: "published" as const, source, envelopeDigest, blobDigest: `sha256:${envelopeDigest}`, keyId: "fixture" };
+    await expect(first.verifyUnitCheckpointExport({ ...source, containerId: "f".repeat(64) }, receipt)).rejects.toThrow("operator-session-handoff-export-lost");
+    await first.verifyUnitCheckpointExport(source, receipt);
+    await second.recoverStaleUnitRuns("9999-01-01T00:00:00.000Z");
+    const target = { ...writer, claimId: "provider-b", engineId: "f".repeat(64) };
+    expect((await second.claimUnitRun(run.id, unit.id, target.claimId))?.id).toBe(unitRunId);
+    await expect(first.verifyUnitCheckpointExport(source, receipt)).rejects.toThrow("unit-run-claim-lost");
+    await expect(second.verifyUnitCheckpointAdoption(unitRunId, target.claimId, { ...receipt, keyId: "unexpected" })).rejects.toThrow("operator-session-handoff-adoption-lost");
+    const pinned = (await second.getUnitCheckpointReceipt(unitRunId))!;
+    await second.verifyUnitCheckpointAdoption(unitRunId, target.claimId, pinned);
+    expect(await second.reserveUnitCheckpointWriter(unitRunId, target, pinned)).toBe(2);
+    expect((await second.getUnitExecution(unitRunId))?.checkpointEngine).toBe(target.engineId);
+    await expect(second.verifyUnitCheckpointAdoption(unitRunId, target.claimId, pinned)).rejects.toThrow("operator-session-handoff-adoption-lost");
+    expect(await first.getUnitCheckpointReceipt(unitRunId)).toBeUndefined();
+  } finally {
+    await second.close();
+    await first.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
+
 test("DeepSeek checkpoint engine identity survives reopening and fences replacement claims", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-checkpoint-engine-"));
   const open = () => AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: `sqlite://${join(root, "factory.db")}` })));
