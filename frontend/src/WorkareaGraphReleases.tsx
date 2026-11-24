@@ -17,7 +17,11 @@ type ShadowReport = {
   acceptedInputChanges?: InputChange[];
   reason?: string;
 };
-type Release = { id: string; status: string; baseReleaseId?: string; graph: DraftGraph; createdAt?: string; publishedAt?: string; shadow?: ShadowReport };
+type OfflineShadow = {
+  state: "passed" | "failed" | "not_performed";
+  cases: { unitId: string; state: "passed" | "failed" | "not_performed"; reason?: string }[];
+};
+type Release = { id: string; status: string; baseReleaseId?: string; graph: DraftGraph; createdAt?: string; publishedAt?: string; shadow?: ShadowReport; offlineShadow?: OfflineShadow };
 type ReleaseList = { activeReleaseId?: string | null; items: Release[] };
 type BusinessUnit = { id: string; kind: "operator" | "machine"; name: string };
 
@@ -83,6 +87,7 @@ export function WorkareaGraphReleases({ graph, positions, onPublished }: {
   const [working, setWorking] = useState<DraftGraph>(() => fromProjection(graph));
   const [selected, setSelected] = useState<string>();
   const [addUnit, setAddUnit] = useState("");
+  const [offlineSamples, setOfflineSamples] = useState("");
   const [changed, setChanged] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -91,6 +96,7 @@ export function WorkareaGraphReleases({ graph, positions, onPublished }: {
   const activeGraph = releases?.items.find(({ id }) => id === releases.activeReleaseId)?.graph ?? fromProjection(graph);
   const selectedRelease = releases?.items.find(({ id }) => id === selected);
   const shadow = changed ? undefined : (selectedRelease ?? releases?.items.find(({ id }) => id === releases.activeReleaseId))?.shadow;
+  const offline = changed ? undefined : (selectedRelease ?? releases?.items.find(({ id }) => id === releases.activeReleaseId))?.offlineShadow;
   const unusedUnits = units.filter((unit) => !working.nodes.some(({ id }) => id === unit.id));
   const difference = edgeDifference(activeGraph, working);
   const defect = validate(working);
@@ -128,6 +134,7 @@ export function WorkareaGraphReleases({ graph, positions, onPublished }: {
     setSelected(release?.id);
     setWorking(release?.graph ?? activeGraph);
     setChanged(false);
+    setOfflineSamples("");
     setNotice("");
     setRollback(undefined);
   };
@@ -139,14 +146,16 @@ export function WorkareaGraphReleases({ graph, positions, onPublished }: {
     setNotice("");
     try {
       const path = action === "save" ? route : `${route}/${encodeURIComponent(target!.id)}/${action}`;
+      const draft = action === "save" ? { graph: working, ...(offlineSamples.trim() ? { offlineSamples: JSON.parse(offlineSamples) } : {}) } : undefined;
       const response = await api<Release | { release: Release }>(path, {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(action === "save" ? { graph: working } : expectedInputChanges ? { expectedInputChanges } : {}),
+        body: JSON.stringify(draft ?? (expectedInputChanges ? { expectedInputChanges } : {})),
       });
       const release = "release" in response ? response.release : response;
       setSelected(release.id);
       setWorking(release.graph);
       setChanged(false);
+      setOfflineSamples("");
       setRollback(undefined);
       setReleases(await api<ReleaseList>(route));
       setNotice(action === "save" ? "草案已保存。" : action === "publish" ? "版本已发布。" : "已从历史版本发布新的生效版本。");
@@ -160,12 +169,26 @@ export function WorkareaGraphReleases({ graph, positions, onPublished }: {
     } finally { setBusy(false); }
   }
 
+  async function runOffline(target: Release) {
+    if (busy || changed) return;
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const report = await api<OfflineShadow>(`${route}/${encodeURIComponent(target.id)}/shadow`, { method: "POST" });
+      setReleases((current) => current && { ...current, items: current.items.map((item) => item.id === target.id ? { ...item, offlineShadow: report } : item) });
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "离线影子执行失败。");
+    } finally { setBusy(false); }
+  }
+
   const toggle = () => {
     if (open) { setOpen(false); return; }
     setReleases(undefined);
     setError("");
     setNotice("");
     setSelected(undefined);
+    setOfflineSamples("");
     setRollback(undefined);
     setChanged(false);
     setOpen(true);
@@ -247,6 +270,13 @@ export function WorkareaGraphReleases({ graph, positions, onPublished }: {
           </ul>}
           {shadow.acceptedInputChanges && <p>已记录 {shadow.acceptedInputChanges.length} 项预期物料变化。相应工位输出仍待验证。</p>}
         </details>}
+        <details className="detail-collapse"><summary>离线 Harness 样本</summary>
+          <label className="config-field"><span>工位样本 JSON</span><textarea value={offlineSamples} disabled={busy} onChange={(event) => setOfflineSamples(event.target.value)} rows={4} /></label>
+          {offline && <ul className="check-list">{offline.cases.map(({ unitId, state, reason }) =>
+            <li key={unitId}>{working.nodes.find(({ id }) => id === unitId)?.label ?? unitId} · {state === "passed" ? "通过" : state === "failed" ? "失败" : "待执行"}{reason ? ` · ${reason}` : ""}</li>
+          )}</ul>}
+          {selectedRelease && <button type="button" className="secondary-button" disabled={busy || changed} onClick={() => void runOffline(selectedRelease)}>运行离线样本</button>}
+        </details>
         {defect && <div className="context-note">{defect}</div>}
         <div className="config-actions">
           <button type="button" className="secondary-button" disabled={busy || Boolean(defect) || (!changed && Boolean(selectedRelease))} onClick={() => void act("save")}>保存新草案</button>

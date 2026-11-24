@@ -4,6 +4,7 @@ import { BUSINESS_RECORD_SCHEMA, SqliteStore, type AssetCursor } from "./db";
 import { UnavailableVaultStore, VaultStore, type VaultAccess } from "./vault";
 import { exportBusinessSystem, exportBusinessSystemAsync, importBusinessSystem } from "./business-portability";
 import { readBusinessGraphInputChanges } from "./business-graph-shadow";
+import { executeOfflineGraphPlan, readGraphShadowCases } from "./business-graph-harness-shadow";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { RandomIds, canonicalBytes, digestBytes, type Clock } from "./legacy/foundation";
@@ -23,7 +24,7 @@ import { foremanCredentialAsync } from "./foreman-credentials";
 import { verifyHarness } from "./harness-verification";
 import { OperatorCoordinator, projectCredentialName, type OperatorCoordinatorOptions } from "./operator";
 import { operatorBindingView, parseOperatorBinding } from "./operator-binding";
-import { harnessEndpointEnv, officialHarness, officialHarnesses as harnessDefinitions, resolveHarnessExecutable, resolveOfficialHarness, supportsLocalProjectMounts, type OfficialSpawn } from "./harness";
+import { harnessControlPlaneRoot, harnessEndpointEnv, officialHarness, officialHarnesses as harnessDefinitions, resolveHarnessExecutable, resolveOfficialHarness, supportsLocalProjectMounts, type OfficialSpawn } from "./harness";
 import type { AcpSpawn } from "./acp";
 import { validSessionTimeout } from "./harness-turn";
 import { captureBusinessKernel, kernelRunMetadata, loadBusinessKernel, materializeBusinessKernel } from "./business-kernel-bridge";
@@ -1038,7 +1039,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       events.publish(`ingress.${ingressRequestAction[2]}`, { request_id: item.id, status: updated?.status });
       return response(updated);
     }
-    const graphReleaseMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/graph\/releases(?:\/([^/]+)\/(publish|rollback))?$/);
+    const graphReleaseMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/graph\/releases(?:\/([^/]+)\/(publish|rollback|shadow))?$/);
     if (graphReleaseMatch && (request.method === "GET" || request.method === "POST")) {
       const systemId = graphReleaseMatch[1];
       if (principal?.scoped && !canAccessBusinessSystem(principal, store, systemId)) {
@@ -1051,6 +1052,19 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       }
       if (request.method !== "POST") return response({ error: "route not found" }, 404);
       if (principal?.scoped && !canMutate(principal)) return response({ code: "FORBIDDEN_ROLE", message: "当前凭据不能管理图版本" }, 403);
+      if (releaseId && graphReleaseMatch[3] === "shadow") {
+        const claim = store.claimGraphOfflineShadow(systemId, releaseId);
+        if (claim.error === "release") return response({ error: "business graph release was not found" }, 404);
+        if (claim.error === "samples") return response({ code: "GRAPH_OFFLINE_SAMPLES_REQUIRED", message: "该版本没有声明离线样本" }, 409);
+        if (claim.error === "running") return response({ code: "GRAPH_OFFLINE_SHADOW_RUNNING", message: "离线样本正在执行" }, 409);
+        const evidence = await executeOfflineGraphPlan(claim.plan, {
+          cwd: options.operator?.cwd ?? harnessControlPlaneRoot, spawn: options.operator?.spawn, acpSpawn: options.operator?.acpSpawn,
+        });
+        const event = store.saveGraphOfflineShadow(systemId, releaseId, claim.attemptId, evidence);
+        if (!event) return response({ code: "GRAPH_OFFLINE_SHADOW_STALE", message: "影子执行期间图、样本或工位绑定发生变化" }, 409);
+        events.notifyCommitted(event);
+        return response(evidence);
+      }
       let result: ReturnType<SqliteStore["changeGraphRelease"]>;
       if (releaseId) {
         if (graphReleaseMatch[3] === "publish") {
@@ -1064,13 +1078,17 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         const body = await readJson(request);
         const graphError = validateBusinessGraph(store, systemId, body.graph);
         if (graphError) return response({ error: graphError }, store.getBusinessSystem(systemId) ? 400 : 404);
-        result = store.changeGraphRelease(systemId, { kind: "draft", graph: body.graph });
+        const offlineSamples = readGraphShadowCases(body.offlineSamples);
+        if (!offlineSamples) return response({ code: "GRAPH_OFFLINE_SAMPLES_INVALID", message: "离线样本格式无效" }, 400);
+        result = store.changeGraphRelease(systemId, { kind: "draft", graph: body.graph, offlineSamples });
       }
       if (result.release) {
         if (result.event) events.notifyCommitted(result.event);
         return response(portableValue(result.release), releaseId ? 200 : 201);
       }
       if (result.error === "stale") return response({ code: "GRAPH_RELEASE_STALE", message: "当前生效图已经变化，请根据最新版本重新保存草稿" }, 409);
+      if (result.error === "offline-required") return response({ code: "GRAPH_OFFLINE_SHADOW_REQUIRED", message: "已声明的离线样本须通过影子执行" }, 409);
+      if (result.error === "offline-samples") return response({ code: "GRAPH_OFFLINE_SAMPLES_INVALID", message: "离线样本必须关联本图的 Operator" }, 400);
       if (result.error === "shadow") {
         events.notifyCommitted(result.event);
         return response({ code: "GRAPH_SHADOW_FAILED", message: "样本回放发现物料输入变化", shadow: result.shadow }, 409);
@@ -1093,6 +1111,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const graphError = validateBusinessGraph(store, graphMatch[1], body.graph);
       if (graphError) return response({ error: graphError }, 400);
       const result = store.changeGraphRelease(graphMatch[1], { kind: "apply", graph: body.graph, updatedBy: body.by ?? "foreman", publicGraph: portableValue(body.graph) });
+      if (result.error === "offline-required") return response({ code: "GRAPH_OFFLINE_SHADOW_REQUIRED", message: "已声明的离线样本须通过影子执行，请使用图版本发布入口" }, 409);
       if (result.error === "shadow") {
         events.notifyCommitted(result.event);
         return response({ code: "GRAPH_SHADOW_FAILED", message: "样本回放发现物料输入变化", shadow: result.shadow }, 409);
