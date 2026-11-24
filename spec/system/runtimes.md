@@ -192,6 +192,8 @@ Kimi Code 本机进程和本地 Linux 容器使用平台临时生成的 provider
 
 Linux 上的 rootless Podman 可以通过 `MAO_DEEPSEEK_CHECKPOINT_KEY_ID` 为 DeepSeek Operator 启用异步交接。各工人使用同一远程 SQL 状态库、S3 仓库和 OpenBao Transit 密钥。一次成功轮次请求缺少的项目密钥且尚未声明交付物时，源工人关闭 Harness，并以不可变容器 ID 确认其已移除。源工人通过原镜像中的 UID 10001 读取 `/tmp` 作用域下的原生会话文件。控制面验证文件，通过 KMS 加密并写入 CAS，再在当前认领下发布包含代次的收据。资源齐备后，后继工人核对原会话、绑定、代次和内容摘要，将会话恢复到当前认领专用目录，再以新代次启动容器并续接原 ACP 游标。缺少可信收据的中途故障保留诊断。Kiri 继续使用本地引擎恢复。
 
+正常交接前，工人在数据库记录已完成并进入凭据等待边界的轮次。如果此后认领失效、收据尚未发布，后继工人可在原 Podman 引擎和原状态目录上回收该检查点。当前认领核验原代次、游标及容器 ID，移除旧容器并确认引擎已无该 ID，随后验证完整轮次并发布收据。缺少完成轮次记录、无法确认容器已移除、会话文件不完整或原引擎不可达时，工位保留诊断。
+
 ### 4.1.1 Bun 控制面运行时边界
 
 活动 Bun 控制面使用 `backend/src/harness.ts` 的同一份官方 Harness 目录。Operator 和 Foreman profile 提供 digest 固定的容器镜像时，镜像内 ACP 可执行文件满足 DeepSeek Harness、Kimi Code 和 ZCode 的 ACP 能力，不要求宿主 PATH 发现同名程序。没有镜像时，ACP 能力必须由注入的 ACP transport、`MAO_ACP_AVAILABLE=1` 或宿主 PATH 的官方程序明确提供，禁止把 ACP-only Harness 当作未知 CLI 启动。

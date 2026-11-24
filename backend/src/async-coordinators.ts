@@ -658,12 +658,18 @@ export class AsyncOperatorCoordinator {
       const environment = Object.values(credentials);
       const { definition, transport } = transportFor(profile, this.options.spawn, this.options.acpSpawn, turn);
       const receipt = await store.getUnitCheckpointReceipt(claimed.id);
-      const shared = definition.id === "deepseek-harness" && profile.image && this.options.deepSeekCheckpointRoot ? this.options.deepSeekHandoff : undefined;
-      const handoff = shared && profile.image ? new DeepSeekCheckpointHandoffRun(store, shared, claimed.id, claimId, profile.image, receipt) : undefined;
-      if (receipt && (!handoff || receipt.source.scope.sessionId !== execution.resumeId)) throw new Error("operator-session-handoff-receipt-unavailable");
-      if (handoff && recovering && !receipt) throw new Error("operator-session-handoff-checkpoint-unavailable");
-      const resuming = recovering || Boolean(receipt);
-      if (recovering && (!definition.supportsResume || !execution.resumeId)) throw new Error("operator-session-checkpoint-unavailable");
+      const checkpointRoot = this.options.deepSeekCheckpointRoot;
+      const shared = definition.id === "deepseek-harness" && profile.image && checkpointRoot ? this.options.deepSeekHandoff : undefined;
+      const drained = !receipt && shared && checkpointRoot ? await store.getDrainedUnitCheckpoint(claimed.id) : undefined;
+      const handoff = shared && profile.image
+        ? new DeepSeekCheckpointHandoffRun(store, shared, claimed.id, claimId, profile.image, receipt,
+          drained && checkpointRoot ? { root: checkpointRoot, source: drained } : undefined)
+        : undefined;
+      const checkpoint = receipt?.source ?? drained;
+      if (checkpoint && (!handoff || checkpoint.scope.sessionId !== execution.resumeId)) throw new Error("operator-session-handoff-receipt-unavailable");
+      if (handoff && recovering && !checkpoint) throw new Error("operator-session-handoff-checkpoint-unavailable");
+      const resuming = recovering || Boolean(checkpoint);
+      if (resuming && (!definition.supportsResume || !execution.resumeId)) throw new Error("operator-session-checkpoint-unavailable");
       await verifyOwnership();
       const session = await turn.start(transport, {
         task: "执行业务运行 " + claimed.runId + "。Operator " + unit.name + " 负责项目 " + projectId + "。\n" + JSON.stringify({
@@ -757,12 +763,12 @@ export class AsyncOperatorCoordinator {
       await verifyOwnership();
       const tail = redactors.reduce((text, redactor) => redactor.write(text) + redactor.finish(), "");
       if (tail) await store.appendEvent("operator.message.delta", { runId: claimed.runId, businessSystemId: unit.businessSystemId, projectId, unitRunId: claimed.id, unitId: unit.id, sessionId: session.id, text: tail });
+      const drainedSessionId = requested.size && finished && !failure && !artifacts.length ? execution.resumeId : undefined;
+      if (handoff && drainedSessionId) await handoff.markDrained(drainedSessionId);
       await turn.close();
       signal.throwIfAborted();
       if (requested.size) {
-        if (handoff && finished && !failure && !artifacts.length && execution.resumeId) {
-          await handoff.publish(execution.resumeId);
-        }
+        if (handoff && drainedSessionId) await handoff.publish(drainedSessionId);
         await store.completeUnitRun(claimed.id, "waiting_resources", [], "waiting-project-secrets", claimId);
         if ((await store.resumeResourceRuns()).includes(claimed.runId)) this.pending.add(claimed.runId);
         return;
