@@ -150,6 +150,7 @@ export class ObjectiveGrantStore {
     const author = actor(by);
     if (action !== "resume" && !reason.trim()) return invalid("reason");
     return this.db.transaction(async (db) => {
+      if (action === "resume") await db.query('UPDATE epoch_pointers SET "commit"="commit" WHERE name=?').run("active");
       await db.query("UPDATE objectives SET state=state WHERE id=?").run(id);
       const row = await this.row(id, db);
       const current = await this.result(row, db);
@@ -160,7 +161,6 @@ export class ObjectiveGrantStore {
       }
       if (action === "resume") {
         if (!snapshot) return invalid("epoch");
-        await db.query('UPDATE epoch_pointers SET "commit"="commit" WHERE name=?').run("active");
         const active = await db.query<{ epoch: string }>('SELECT "commit" AS epoch FROM epoch_pointers WHERE name=?').get("active");
         if (active?.epoch !== snapshot.epoch) throw new FactoryError("ASSET_CONTEXT_STALE", "已激活的 Registry epoch 已变化", { id });
         const asset = await this.assets.getObjective(row.asset_id, db);

@@ -5,7 +5,7 @@ import { randomUuid, SystemClock, type Clock } from "./legacy/foundation";
 import type { Artifact, BusinessConversion, BusinessRun, BusinessSystem, BusinessUnit, Event, ForemanEnvelope, Project, ProjectSource, SecretRequest, SecretRequestStatus, TalkMessage, UnitRun } from "./models";
 import type { IngressRequest, IngressRoute, IngressTargetBinding } from "./db";
 import type { AsyncStorageProviders } from "./storage-factory";
-import type { AsyncStateDatabase } from "./state-database";
+import { asyncTableColumns, type AsyncStateDatabase } from "./state-database";
 import { buildInClause, insertIgnore, upsert } from "./sql";
 import type { OperatorHarnessMismatch } from "./operator-binding";
 import type { ImprovementRequest, RuntimeControlRequest, RuntimeRevision } from "./runtime-revisions";
@@ -1859,6 +1859,35 @@ export class AsyncBusinessStore {
 
   async isForemanRunResult(inboxId: string): Promise<boolean> {
     return Boolean(await this.db.query("SELECT run_id FROM async_foreman_run_results WHERE result_inbox_id=?").get(inboxId));
+  }
+
+  async deliverObjectiveCycleInboxes(): Promise<void> {
+    const at = this.timestamp();
+    const due = await this.db.query<{ id: string; objective_id: string }>(`SELECT cycle.id,cycle.objective_id FROM objective_cycles AS cycle
+      JOIN objectives AS target ON target.id=cycle.objective_id AND target.active_cycle=cycle.id
+      LEFT JOIN objective_cycle_inboxes AS mailbox ON mailbox.cycle_id=cycle.id
+      WHERE target.state='active' AND cycle.state='discovering' AND mailbox.inbox_id IS NULL ORDER BY cycle.created_at,cycle.id LIMIT 20`).all();
+    for (const cycle of due) await this.atomic(async (db) => {
+      await db.query("UPDATE objectives SET state=state WHERE id=?").run(cycle.objective_id);
+      const target = await db.query<{ grant_json: string }>("SELECT grant_json FROM objectives WHERE id=? AND state='active' AND active_cycle=?").get(cycle.objective_id, cycle.id);
+      if (!target || JSON.parse(target.grant_json).expires_at <= at) return;
+      if (await db.query("SELECT inbox_id FROM objective_cycle_inboxes WHERE cycle_id=?").get(cycle.id)) return;
+      const { envelope } = await this.insertForemanTalk(db, { role: "system", body: `目标周期 ${cycle.id} 等待厂长审阅观察材料。`, metadata: { kind: "objective_discovery", cycle_id: cycle.id } });
+      await db.query("INSERT INTO objective_cycle_inboxes (cycle_id,inbox_id,objective_id,prepared_at) VALUES (?,?,?,?)")
+        .run(cycle.id, envelope.id, cycle.objective_id, at);
+    });
+  }
+
+  async getObjectiveCycleInbox(inboxId: string) {
+    if (!(await asyncTableColumns(this.db, "objective_cycle_inboxes")).size) return undefined;
+    const row = await this.db.query<{ cycle_id: string; objective_id: string; context: string; state: string; plan_asset: string | null; objective_state: string; grant_json: string; active_cycle: string | null }>(`SELECT mailbox.cycle_id,mailbox.objective_id,cycle.context,cycle.state,cycle.plan_asset,
+      target.state AS objective_state,target.grant_json,target.active_cycle FROM objective_cycle_inboxes AS mailbox
+      JOIN objective_cycles AS cycle ON cycle.id=mailbox.cycle_id
+      JOIN objectives AS target ON target.id=mailbox.objective_id WHERE mailbox.inbox_id=?`).get(inboxId);
+    if (!row) return undefined;
+    return { cycleId: row.cycle_id, objectiveId: row.objective_id, context: row.context, state: row.state, committedPlan: row.plan_asset,
+      active: row.state === "discovering" && row.objective_state === "active" && row.active_cycle === row.cycle_id
+        && JSON.parse(row.grant_json).expires_at > this.timestamp() };
   }
 
   async deliverForemanRunResults(): Promise<void> {
