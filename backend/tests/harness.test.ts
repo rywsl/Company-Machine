@@ -328,6 +328,28 @@ describe("official Harness boundary", () => {
     expect(officialCliInvocation(officialHarness("qwen-code")!, request)).toEqual([
       "qwen", "-p", "write tests\n\nbuild", "--model", "target/model", "--output-format", "stream-json",
     ]);
+    expect(officialCliInvocation(officialHarness("qwen-code")!, { ...request, env: { OPENAI_API_KEY: "fixture-only" } })).toEqual([
+      "qwen", "-p", "write tests\n\nbuild", "--model", "target/model", "--output-format", "stream-json", "--auth-type", "openai",
+    ]);
+  });
+
+  test("finishes Qwen on its result without waiting for stdout or the process to close", async () => {
+    const definition = officialHarness("qwen-code")!;
+    const record = JSON.stringify({ type: "mao.record", kind: "report" });
+    let stopped = false;
+    const transport = new OfficialCliTransport(definition, () => ({
+      stdout: new ReadableStream({ start(controller) {
+        controller.enqueue(frame({ type: "assistant", message: { content: [{ type: "text", text: record }] } }));
+        controller.enqueue(frame({ type: "result", subtype: "success", is_error: false }));
+      } }),
+      exited: new Promise<number>(() => {}),
+      kill() { stopped = true; },
+    }));
+    const session = await transport.start(acpRequest);
+    try {
+      expect((await collectPrompt(session)).map(({ type }) => type)).toEqual(["record", "session.finished"]);
+    } finally { await session.close(); }
+    expect(stopped).toBe(true);
   });
 
   test("decodes the native DeepSeek headless final record and terminal event", async () => {
@@ -636,6 +658,28 @@ describe("official Harness boundary", () => {
     expect(session.id).toBe("prior");
     expect(writes[1]).toMatchObject({ method: "session/load", params: { sessionId: "prior", mcpServers: [] } });
     expect(await collectPrompt(session)).toEqual([{ type: "session.finished", sessionId: "prior", metadata: { stopReason: "end_turn" } }]);
+  });
+
+  test("resumes the exact checkpoint through an advertised ACP session/resume capability", async () => {
+    const initialized = frame({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1,
+      agentCapabilities: { sessionCapabilities: { resume: {} } } } });
+    const { transport, writes } = terminalFixture([
+      initialized,
+      frame({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "prior", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "old reply" } } } }),
+      frame({ jsonrpc: "2.0", id: 2, result: {} }),
+      frame({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } }),
+    ], true);
+    const strict = { ...acpRequest, resumeId: "prior", requireSessionResume: true };
+    const session = await transport.start(strict);
+    expect(session.officialSessionId).toBe("prior");
+    expect(writes[1]).toMatchObject({ method: "session/resume", params: { sessionId: "prior", cwd: "/workspace", mcpServers: [] } });
+    expect(await collectPrompt(session)).toEqual([{ type: "session.finished", sessionId: "prior", metadata: { stopReason: "end_turn" } }]);
+
+    const changedId = terminalFixture([
+      initialized, frame({ jsonrpc: "2.0", id: 2, result: { sessionId: "different" } }),
+    ], true);
+    await expect(changedId.transport.start(strict)).rejects.toThrow("operator-session-resume-unavailable");
+    expect(changedId.writes.map(({ method }) => method)).toEqual(["initialize", "session/resume"]);
   });
 
   test("creates a new ACP session with a distinct request ID if the previous session cannot load", async () => {
