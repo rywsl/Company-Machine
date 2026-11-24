@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { VaultStore } from "../src/vault";
@@ -103,7 +103,7 @@ test("authority rejects unsupported cases and invalid MRL before authorizing any
   }
 });
 
-test("host CLI registers a contract and authorizes the real active Registry snapshot", { timeout: 60_000 }, async () => {
+test("host CLI freezes Registry contracts and manages durable versioned objective grants", { timeout: 60_000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-objective-cli-"));
   const registry = join(root, "registry");
   const file = join(root, "contract.json");
@@ -132,8 +132,15 @@ test("host CLI registers a contract and authorizes the real active Registry snap
   const factory = (...args: string[]) => run([Bun.which("bun")!, "run", "backend/src/cli.ts", ...args]);
   try {
     cpSync(fixture, registry, { recursive: true });
+    mkdirSync(join(registry, "agents"));
+    writeFileSync(join(registry, "agents", "text-reviewer.yaml"), Bun.YAML.stringify({
+      apiVersion: "mao/v1", kind: "Agent", metadata: { name: "text-reviewer", version: 1 },
+      spec: { runtime: "script@1", charter: "Verify text", policy: "tool-default@1", lines: ["note-pipeline@1"],
+        budget: { daily_usd: 1, turn_usd: 0.1, turn_timeout: "30s" } },
+    }));
     writeFileSync(join(root, "factory.json"), JSON.stringify({
       assets: { environment: { domain: "text" } }, governance: { registry: "registry" },
+      foreman: { mode: "resident" }, continuity: { enabled: true },
     }));
     writeFileSync(file, JSON.stringify(contract()));
     git("init", "--quiet", "--initial-branch=main", "--template=");
@@ -159,6 +166,21 @@ test("host CLI registers a contract and authorizes the real active Registry snap
     const version = JSON.parse(factory("asset", "put", file, "--by", "human:author"));
     expect(version.document.data).toEqual(objective.data);
     expect(JSON.parse(factory("asset", "put", file, "--by", "human:other"))).toEqual(version);
+    const grantFile = join(root, "grant.json");
+    const grant = { agents: ["text-reviewer"], lines: ["Line:note-pipeline@1"], total_usd: 1, daily_usd: 0.25, every_s: 300,
+      max_cycle_s: 3600, expires_at: "2099-01-01T00:00:00.000Z",
+      extensions: { agent_prefixes: ["text."], line_prefixes: ["text."], max_risk_tier: "T2", policies: ["Policy:tool-default@1"] } };
+    writeFileSync(grantFile, JSON.stringify(grant));
+    const activated = JSON.parse(factory("objective", "authorize", version.id, "--grant", grantFile, "--by", "human:owner"));
+    expect(activated).toMatchObject({ asset_id: version.id, grant, state: "active", active_cycle: null, spent_usd: 0, reserved_usd: 0 });
+    expect(JSON.parse(factory("objective", "authorize", version.id, "--grant", grantFile, "--by", "human:retry"))).toEqual(activated);
+    expect(JSON.parse(factory("objective", "ls"))).toEqual([activated]);
+    expect(JSON.parse(factory("objective", "pause", activated.id, "--reason", "inspect", "--by", "human:owner"))).toMatchObject({ state: "paused", reason: "inspect" });
+    expect(JSON.parse(factory("objective", "resume", activated.id, "--by", "human:owner"))).toMatchObject({ state: "active", next_due_at: activated.next_due_at });
+    expect(JSON.parse(factory("objective", "revoke", activated.id, "--reason", "retired", "--by", "human:owner"))).toMatchObject({ state: "revoked", reason: "retired" });
+    expect(JSON.parse(factory("objective", "show", activated.id))).toMatchObject({ state: "revoked" });
+    const invalidGrant = Bun.spawnSync([Bun.which("bun")!, "run", "backend/src/cli.ts", "objective", "resume", activated.id, "--by", "human:owner"], { env, stdout: "pipe", stderr: "pipe" });
+    expect(invalidGrant.exitCode).toBe(1);
     const persisted = database(env.MAO_SQLITE_DSN);
     try {
       expect(await persisted.query("SELECT kind,ref_id FROM asset_edges WHERE asset_id=?").all(version.id))

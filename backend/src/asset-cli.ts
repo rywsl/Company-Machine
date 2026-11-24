@@ -3,16 +3,17 @@ import { join } from "node:path";
 import { AsyncRegistrySnapshots } from "./legacy/async-registry-snapshots";
 import { FactoryError } from "./legacy/errors";
 import { readGovernedRegistry } from "./legacy/registry-config";
+import type { Snapshot } from "./legacy/snapshot";
 import { ObjectiveContractAuthority } from "./objective-authority";
-import { LocalSecretProvider } from "./providers";
+import { LocalSecretProvider, type BlobProvider } from "./providers";
 import { AsyncProviderStateDatabase, asyncTableColumns, type AsyncStateDatabase } from "./state-database";
 import { createAsyncStorageProviders, type AsyncStorageProviders } from "./storage-factory";
 
 export const assetCommands = { asset: ["put FILE --by NAME"], knowledge: ["authorize ID --by NAME"] };
 
-async function assetConfig(root: string) {
+export async function readAssetFactoryConfig(root: string) {
   try {
-    return JSON.parse(await readFile(join(root, "factory.json"), "utf8"))?.assets?.environment;
+    return JSON.parse(await readFile(join(root, "factory.json"), "utf8"));
   } catch (error) {
     if ((error as { code?: string }).code === "ENOENT") return undefined;
     if (error instanceof SyntaxError) throw new FactoryError("ASSET_INVALID", "factory.json 不是有效 JSON", { field: "assets" });
@@ -20,7 +21,7 @@ async function assetConfig(root: string) {
   }
 }
 
-async function rejectKnownAssetSecrets(db: AsyncStateDatabase, secret: AsyncStorageProviders["secret"], payload: string): Promise<void> {
+export async function rejectKnownAssetSecrets(db: AsyncStateDatabase, secret: AsyncStorageProviders["secret"], payload: string): Promise<void> {
   const refs = new Set(secret instanceof LocalSecretProvider ? secret.vault.refs() : []);
   const inventories = [
     ["secret_requests", "SELECT vault_ref AS ref FROM secret_requests"],
@@ -40,8 +41,21 @@ async function rejectKnownAssetSecrets(db: AsyncStateDatabase, secret: AsyncStor
   }
 }
 
+export async function withActiveAssetSnapshot<T>(db: AsyncStateDatabase, blob: BlobProvider, root: string, work: (snapshot: Snapshot) => Promise<T>): Promise<T> {
+  const registry = readGovernedRegistry(root);
+  if (!registry || !(await asyncTableColumns(db, "epoch_pointers")).size) {
+    throw new FactoryError("EPOCH_UNSET", "没有已激活的 Registry epoch");
+  }
+  const active = await db.query<{ commit: string | null }>('SELECT "commit" FROM epoch_pointers WHERE name=?').get("active");
+  if (!active?.commit) throw new FactoryError("EPOCH_UNSET", "没有已激活的 Registry epoch");
+  const snapshots = new AsyncRegistrySnapshots(db, blob);
+  await snapshots.init();
+  await snapshots.capture(registry.registry, active.commit);
+  return snapshots.withSnapshot(active.commit, work);
+}
+
 export async function runAssetCli(root: string, scope: "asset" | "knowledge", target: string, by: string) {
-  const environment = await assetConfig(root);
+  const environment = (await readAssetFactoryConfig(root))?.assets?.environment;
   if (!environment || typeof environment !== "object" || Array.isArray(environment) || !Object.keys(environment).length) {
     throw new FactoryError("ASSET_NOT_ENABLED", "在 factory.json 中配置 assets.environment 后才能登记与授权资产", { field: "assets.environment" });
   }
@@ -61,15 +75,6 @@ export async function runAssetCli(root: string, scope: "asset" | "knowledge", ta
       }
       return await authority.register(document, by);
     }
-    const registry = readGovernedRegistry(root);
-    if (!registry || !(await asyncTableColumns(db, "epoch_pointers")).size) {
-      throw new FactoryError("EPOCH_UNSET", "没有已激活的 Registry epoch");
-    }
-    const active = await db.query<{ commit: string | null }>('SELECT "commit" FROM epoch_pointers WHERE name=?').get("active");
-    if (!active?.commit) throw new FactoryError("EPOCH_UNSET", "没有已激活的 Registry epoch");
-    const snapshots = new AsyncRegistrySnapshots(db, storage.blob);
-    await snapshots.init();
-    await snapshots.capture(registry.registry, active.commit);
-    return await snapshots.withSnapshot(active.commit, (snapshot) => authority.authorize(target, snapshot, by, { requireActiveEpoch: true }));
+    return await withActiveAssetSnapshot(db, storage.blob, root, (snapshot) => authority.authorize(target, snapshot, by, { requireActiveEpoch: true }));
   } finally { await db.close(); }
 }

@@ -221,6 +221,7 @@ export class AsyncIngressService {
   }
 
   private duplicateResponse(request: IngressRequest) {
+    if (request.error === "REGISTRY_ROUTE_CHANGED") return reply({ code: request.error, request_id: request.id }, 409);
     if (request.status === "rejected") return reply({ code: "INGRESS_PAYLOAD_INVALID", request_id: request.id }, 422);
     return reply({ accepted: true, duplicate: true, request_id: request.id, material_ref: request.materialRef ?? null,
       run_id: request.runId ?? null, status: "duplicate", status_url: "/api/async/ingress/" + request.id }, 200);
@@ -294,6 +295,7 @@ export class AsyncIngressService {
       staged = true;
       const queued = await this.store.enqueueStagedIngressRequest(id);
       if (!queued) return reply({ code: "INGRESS_REQUEST_CHANGED", request_id: id }, 409);
+      if (queued.request.error === "REGISTRY_ROUTE_CHANGED") return reply({ code: queued.request.error, request_id: id }, 409);
       if (queued.created) this.dispatchQueued(queued.request);
       return reply({ accepted: true, duplicate: false, request_id: id, material_ref: materialRef, run_id: queued.request.runId, status: queued.request.status, status_url: "/api/async/ingress/" + id }, 202);
     } catch {

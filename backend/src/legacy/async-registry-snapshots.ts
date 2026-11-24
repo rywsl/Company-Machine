@@ -27,6 +27,12 @@ export class AsyncRegistrySnapshots {
     return Boolean(await this.find(epoch));
   }
 
+  async readFrozen(epoch: string): Promise<Snapshot | undefined> {
+    const row = await this.find(epoch);
+    if (!row || !await this.db.query("SELECT epoch FROM async_registry_files WHERE epoch=?").get(epoch)) return undefined;
+    return restoreRegistrySnapshot(epoch, row);
+  }
+
   async capture(registry: string, commit?: string): Promise<Snapshot> {
     if (!commit) return this.captureTree(registry);
     if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit)) throw new FactoryError("EPOCH_CORRUPT", "Registry commit 无效", { commit });

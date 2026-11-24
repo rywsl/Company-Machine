@@ -118,6 +118,8 @@ factory objective resume ID --by NAME [--json]
 
 成功退出 0、evaluate failed 退出 1、用法错误 2；FactoryError 沿用现有 CLI 映射。authorize/revoke/resume 只有宿主管理 CLI；MCP 没有授权工具。常驻 foreman MCP 新增 `objective_get(objective_id)`、`objective_list()`、`objective_commit_plan(cycle_id,plan)`、`objective_dispatch(cycle_id,task_id)`、`objective_evaluate(cycle_id,evidence)`、`objective_pause(objective_id,reason)`。worker/reviewer 仅有 objective_get/list 只读；worker 的 scope 与派工以 §5.6 为准。工具仅在 continuity.enabled 时加入。
 
+Bun 的宿主 CLI 持久化版本化授权和控制状态。授权固定契约及扩展 Policy 摘要，校验活动 Registry 中的岗位和产线交集。重开或重试返回原授权，撤销后不可重新启用，恢复前重查当前标准。目标周期的发现、派工和实际费用由后续执行接线提供。
+
 ## 4. 数据格式
 
 ### 4.1 配置与迁移
@@ -255,6 +257,8 @@ work计划在派工前为最终评价预留一次有效foreman轮上界 `closeou
 目标模式的 turn/run/服务必须有可验证最大费用上界，unknown 价格或供应商不能给出上界时拒绝新付费提交并标为 blocked；不支持从 token max 或 cfg 上限强制保证的费用必须显式报告不支持，不能把 turn_usd 当供应商保证。已发请求响应丢失计 unknown_cost 并保留上界，不能继续重复消费保留。非目标旧 job 的事后超限兼容按 §5.4，不把它误称为严格事前保证。最小预留单位、耗尽比较使用同一金额规范化与事务，补两个并发争用最后额度、跨午夜及失租结算测试。已有 turn 成功预留后，即使总 reserved 达上限，仍可在该预留内完成计划/idle/评价等不增加付费的收尾；只禁止新增付费保留。AgentHost 无 model_usage 时沿用 transcript 实际费用回退，有 model_usage 时以其为准，不能两者重复累计；离线假 CLI 报告费用只用于协议测试。
 
 ResultStore.start 先查 agent/request_key（目标另查cycle/task）：相同参数只读返回已有run及原epoch，不重新授权或分桶，异参冲突。仅对新请求，以 line + ":" + canonical_json(inputs) 调用 EpochRouter.choose(key,line=line)，与既有CLI/talk分桶一致；request_key只用于幂等。路由和授权在同一快照决议校验，提交前重检候选状态/版本，固定所选epoch创建run。已有线按既有分桶；新线只在 candidate 时仅在对应 ChangeSet 已满足签核且处于 canary、绑定同目标、风险/Policy/命名空间符合 extensions 时允许。可使用该已验证 candidate 中同一既有 worker 的 Agent.lines 来取得受限试运行权，runtime 身份仍来自已运行的 active 岗位；不调度未激活的新岗位。shadow 阶段不能当生产启动；回滚/退出 canary 后拒绝新的候选试运行。已取得 request_key 的重试返回原 run/epoch，不重新分桶或产生新 run；已开始的 run 按原快照继续或既有取消策略处理。该路径同时解决自主新线无金丝雀样本的接线缺口。
+
+Bun 异步业务开单在创建 Run 的事务内重检 Registry 的 active、candidate、ChangeSet 基准、金丝雀状态和比例。路由变化返回 `REGISTRY_ROUTE_CHANGED`，已落入库的幂等重放读取原 Run 的 epoch。尚未创建 Run 的暂存 Ingress 请求将此冲突持久化为失败。
 
 ### 5.8 评价、outbox 与冷恢复的精确边界
 

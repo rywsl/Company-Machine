@@ -475,6 +475,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         else await apply();
       };
       const runtimeProcedureError = (error: unknown) => {
+        if (error instanceof FactoryError && error.code === "REGISTRY_ROUTE_CHANGED") return response({ code: error.code, message: error.message }, 409);
         if (!(error instanceof Error) || !/^(?:IMPROVEMENT_[A-Z_]+|RUNTIME_[A-Z_]+|BUSINESS_ACCEPTANCE_REQUIRED)$/.test(error.message)) throw error;
         const conflict = /(?:_PENDING|_CONFLICT|_RETRYABLE|_PLANNED|_REQUIRED|_APPLIED)$/.test(error.message);
         return response({ code: error.message, message: error.message }, conflict ? 409 : 400);
@@ -1385,15 +1386,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const input = await body();
          const system = await business.getBusinessSystem(id(systemRuns[1]));
          if (!system) return response({ error: "business system was not found" }, 404);
-         const needsAcceptance = await admissionDenied(system.id);
-         if (needsAcceptance) return needsAcceptance;
          const inputs = stringRefs(input.inputs);
-         const portInputs = kernelPortInputs(input.kernel_inputs);
-         if (input.kernel_inputs !== undefined && (!portInputs || !system.metadata.kernel)) {
-           return response({ code: "BUSINESS_KERNEL_INVALID", message: "kernel_inputs 需要 Registry 绑定和有效的端口物料引用" }, 400);
-         }
-         const invalid = await business.invalidBusinessInputRefs(system.id, [...inputs, ...Object.values(portInputs ?? {}).flat()]);
-         if (invalid.length) return response({ code: "BUSINESS_REFERENCE_INVALID", message: "运行输入不属于当前业务系统", refs: invalid }, 400);
         const externalId = typeof (input.externalId ?? input.external_id) === "string" ? String(input.externalId ?? input.external_id).trim() : undefined;
         const idempotencyKey = typeof (input.idempotencyKey ?? input.idempotency_key) === "string" ? String(input.idempotencyKey ?? input.idempotency_key).trim() : undefined;
         if (externalId === "" || idempotencyKey === "") return response({ error: "external_id and idempotency_key must not be empty" }, 400);
@@ -1403,12 +1396,21 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         let result: Awaited<ReturnType<AsyncBusinessStore["createBusinessRunResult"]>>;
          const metadata = input.metadata && typeof input.metadata === "object" ? { ...input.metadata } as Record<string, unknown> : {};
          delete metadata.kernel;
+         delete metadata.registry_route;
          delete metadata.legacy_run_id;
         try {
            const existing = mailboxTransaction
              ? await business.findLegacyForemanBusinessRun(system.id, mailboxTransaction.inboxId, idempotencyKey)
              : await business.findBusinessRun({ businessSystemId: system.id, externalId, idempotencyKey });
            if (!existing) {
+             const needsAcceptance = await admissionDenied(system.id);
+             if (needsAcceptance) return needsAcceptance;
+             const portInputs = kernelPortInputs(input.kernel_inputs);
+             if (input.kernel_inputs !== undefined && (!portInputs || !system.metadata.kernel)) {
+               return response({ code: "BUSINESS_KERNEL_INVALID", message: "kernel_inputs 需要 Registry 绑定和有效的端口物料引用" }, 400);
+             }
+             const invalid = await business.invalidBusinessInputRefs(system.id, [...inputs, ...Object.values(portInputs ?? {}).flat()]);
+             if (invalid.length) return response({ code: "BUSINESS_REFERENCE_INVALID", message: "运行输入不属于当前业务系统", refs: invalid }, 400);
              try {
                const binding = await kernel.pin(system, {
                  inputs: portInputs, runInputs: portInputs ? undefined : inputs, database: mailboxTransaction?.store.db,
@@ -1420,6 +1422,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
            }
            result = await business.createBusinessRunResult({ businessSystemId: system.id, trigger: typeof input.trigger === "string" ? input.trigger : "manual", metadata, externalId, idempotencyKey, inputs, dispatch: input.dispatch !== false }, mailboxTransaction?.inboxId);
         } catch (error) {
+          if (error instanceof FactoryError && error.code === "REGISTRY_ROUTE_CHANGED") return response({ code: error.code, message: error.message }, 409);
           if (error instanceof Error && error.message === "BUSINESS_ACCEPTANCE_REQUIRED") return response({ code: "BUSINESS_ACCEPTANCE_REQUIRED", message: "业务系统需要在当前环境通过买方验收" }, 409);
           if (error instanceof Error && error.message.includes("address different business runs")) return response({ error: error.message }, 409);
           throw error;

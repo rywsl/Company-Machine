@@ -23,6 +23,7 @@ import { AsyncRunner } from "./legacy/async-runner";
 import { AsyncSchedulerRepository } from "./legacy/async-scheduler";
 import { AsyncWarehouse } from "./legacy/async-warehouse";
 import { canaryBucket } from "./legacy/change-rollout";
+import { readRegistryRunRoute } from "./registry-run-route";
 import { compileExpr, type EvalEnvironment } from "../mrl/evaluator";
 import { BOOL, DYN } from "../mrl/types";
 import { compilePlan, exceedsPlanBudget, planCost } from "./legacy/dynamic-plan";
@@ -133,11 +134,12 @@ export class AsyncBusinessKernel {
     }
     const line = options.line ?? binding.line;
     const providedInputs = { ...binding.inputs, ...options.inputs };
-    const { plan, inputs } = await this.selectLine(binding.registryRoot, line, providedInputs, options);
+    const { plan, inputs, route } = await this.selectLine(binding.registryRoot, line, providedInputs, options);
     // A configured Registry can also serve purely as validation context.
     const execute = options.inputs !== undefined || Boolean(options.runInputs?.length) || options.ingressRef !== undefined || binding.inputs !== undefined || Object.keys(plan.inputs).length === 0;
     return {
       registry_root: "registry://configured", epoch: plan.epoch, line: plan.line,
+      ...(route ? { registry_route: route } : {}),
       ...(execute ? { execution: "legacy", inputs } : {}),
       ...(binding.variants ? { variants: binding.variants } : {}),
       ...(binding.budgetCapUsd !== undefined ? { budget_cap_usd: binding.budgetCapUsd } : {}),
@@ -174,6 +176,7 @@ export class AsyncBusinessKernel {
 
   private async selectLine(registry: string, line: string, provided: PortInputs, { runInputs, ingressRef, ingressPort, database }: PinOptions) {
     const db = database ?? this.options.store.db;
+    const snapshots = database ? new AsyncRegistrySnapshots(database, this.options.blob) : this.snapshots;
     const pick = (snapshot: Snapshot) => {
       const plan = compileDynamicRunPlan(snapshot, line);
       const inputs = { ...provided };
@@ -195,26 +198,19 @@ export class AsyncBusinessKernel {
       return { plan, inputs };
     };
     const governed = readGovernedRegistry(this.options.root);
-    if (governed?.registry !== registry) return pick(await this.snapshots.capture(registry));
-    const pointers = (await asyncTableColumns(db, "epoch_pointers")).size
-      ? await db.query<{ name: string; commit: string }>('SELECT name,"commit" FROM epoch_pointers').all() : [];
-    const active = pointers.find(({ name }) => name === "active")?.commit;
+    if (governed?.registry !== registry) return { ...pick(await snapshots.capture(registry)), route: undefined };
+    const route = await readRegistryRunRoute(db);
+    const { active, candidate, canaryPercent } = route;
     if (!active) throw new FactoryError("EPOCH_UNSET", "没有已激活的 Registry epoch");
-    const candidate = pointers.find(({ name }) => name === "candidate")?.commit;
-    const activeSnapshot = await this.snapshots.capture(registry, active);
-    if (!candidate || !(await asyncTableColumns(db, "changesets")).size) return pick(activeSnapshot);
-    const row = await db.query<{ document: string }>(`SELECT document FROM changesets WHERE "commit"=? AND base_epoch=? AND state='canary'`).get(candidate, active);
-    let percent: unknown;
-    try { percent = row && JSON.parse(row.document).spec?.rollout?.canary?.percent; }
-    catch { percent = undefined; }
-    if (!Number.isInteger(percent) || Number(percent) < 1 || Number(percent) > 100) return pick(activeSnapshot);
+    const activeSnapshot = await snapshots.readFrozen(active) ?? await snapshots.capture(registry, active);
+    if (!candidate || canaryPercent === null) return { ...pick(activeSnapshot), route };
     const lineKey = activeSnapshot.key("Line", line);
     if (Object.hasOwn(activeSnapshot.docs, lineKey)) {
       const selected = pick(activeSnapshot);
-      if (canaryBucket(`${lineKey}:${canonicalJson(selected.inputs)}`) >= Number(percent)) return selected;
+      if (canaryBucket(`${lineKey}:${canonicalJson(selected.inputs)}`) >= canaryPercent) return { ...selected, route };
     }
-    const candidateSnapshot = await this.snapshots.capture(registry, candidate);
-    return pick(Object.hasOwn(candidateSnapshot.docs, lineKey) ? candidateSnapshot : activeSnapshot);
+    const candidateSnapshot = await snapshots.readFrozen(candidate) ?? await snapshots.capture(registry, candidate);
+    return { ...pick(Object.hasOwn(candidateSnapshot.docs, lineKey) ? candidateSnapshot : activeSnapshot), route };
   }
 
   async execute(runId: string, unitRunId: string, signal?: AbortSignal, attemptId?: string): Promise<{ outputs: string[]; artifacts: KernelArtifact[]; legacyRunId: string }> {

@@ -24,7 +24,7 @@ export type ObjectiveDocument = {
   beans: []; requires: [string]; evidence: [];
   data: { intent: string; observation_scope: string; contract: string };
 };
-type ObjectiveAsset = Omit<ContractAsset, "document"> & { document: ObjectiveDocument };
+export type ObjectiveAsset = Omit<ContractAsset, "document"> & { document: ObjectiveDocument };
 type ContractStandards = { registry: Record<string, string>; files: Record<string, string> };
 type Authorization = { asset_id: string; standards: ContractStandards; standards_digest: string; by: string; at: string };
 type AssetRow = { id: string; document: string; by_actor: string; created_at: string };
@@ -245,10 +245,17 @@ export class ObjectiveContractAuthority {
         .run(id, serialized, actor(by), utcIso(this.clock.now()));
       await db.query(insertIgnore(db.dialect ?? "sqlite", "asset_edges", ["asset_id", "kind", "ref_id"], ["asset_id", "kind", "ref_id"]))
         .run(id, "requires", contract);
-      const row = await db.query<AssetRow>("SELECT id,document,by_actor,created_at FROM asset_records WHERE id=? AND released_at IS NULL").get(id);
-      if (!row || row.document !== serialized) throw new FactoryError("ASSET_REFERENCE_INVALID", "目标资产内容摘要不匹配", { id });
-      return { id, document, by: row.by_actor, created_at: row.created_at, released: false };
+      return this.getObjective(id, db);
     });
+  }
+
+  async getObjective(id: string, db = this.db): Promise<ObjectiveAsset> {
+    const row = await db.query<AssetRow>("SELECT id,document,by_actor,created_at FROM asset_records WHERE id=? AND released_at IS NULL").get(id);
+    if (!row) throw new FactoryError("ASSET_NOT_FOUND", "找不到可用的目标资产", { id });
+    const document = normalizeObjective(JSON.parse(row.document));
+    const edge = await db.query("SELECT 1 AS linked FROM asset_edges WHERE asset_id=? AND kind='requires' AND ref_id=?").get(id, document.data.contract);
+    if ("asset:" + hash(document) !== row.id || !edge) throw new FactoryError("ASSET_REFERENCE_INVALID", "目标资产依赖或内容摘要不匹配", { id });
+    return { id, document, by: row.by_actor, created_at: row.created_at, released: false };
   }
 
   async authorize(id: string, snapshot: Snapshot, by: string, options: { requireActiveEpoch?: boolean } = {}): Promise<Authorization> {
@@ -271,9 +278,9 @@ export class ObjectiveContractAuthority {
     });
   }
 
-  async requireAuthorized(id: string, snapshot: Snapshot): Promise<Authorization> {
-    const { document } = await this.get(id);
-    const row = await this.db.query<AuthorizationRow>("SELECT asset_id,standards,by_actor,at FROM asset_authorizations WHERE asset_id=? AND kind='contract'").get(id);
+  async requireAuthorized(id: string, snapshot: Snapshot, db = this.db): Promise<Authorization> {
+    const { document } = await this.get(id, db);
+    const row = await db.query<AuthorizationRow>("SELECT asset_id,standards,by_actor,at FROM asset_authorizations WHERE asset_id=? AND kind='contract'").get(id);
     if (!row) throw new FactoryError("ASSET_NOT_AUTHORIZED", "契约尚未获得宿主授权", { id });
     let standards: ContractStandards;
     try { standards = await resolveStandards(document, snapshot); }

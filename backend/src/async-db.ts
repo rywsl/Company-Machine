@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { FactoryError } from "./legacy/errors";
+import { verifyRegistryRunRoute } from "./registry-run-route";
 import { randomUuid, SystemClock, type Clock } from "./legacy/foundation";
 import type { Artifact, BusinessConversion, BusinessRun, BusinessSystem, BusinessUnit, Event, ForemanEnvelope, Project, ProjectSource, SecretRequest, SecretRequestStatus, TalkMessage, UnitRun } from "./models";
 import type { IngressRequest, IngressRoute, IngressTargetBinding } from "./db";
@@ -884,6 +886,7 @@ export class AsyncBusinessStore {
 
   async enqueueStagedIngressRequest(id: string, retry = false): Promise<{ request: IngressRequest; created: boolean } | undefined> {
     return this.atomic(async (transaction) => {
+      if (this.dbDialect === "sqlite") await transaction.query("UPDATE ingress_requests SET status=status WHERE id=?").run(id);
       const row = await transaction.query(`SELECT * FROM ingress_requests WHERE id=?${this.dbDialect === "sqlite" ? "" : " FOR UPDATE"}`).get(id);
       if (!row) return undefined;
       const request = this.ingressRequestFromRow(row);
@@ -891,14 +894,22 @@ export class AsyncBusinessStore {
       const eligible = retry ? ["failed", "rejected", "cancelled"] : ["materializing"];
       if (!eligible.includes(request.status) || !request.materialRef || !request.targetBinding) return undefined;
       const target = request.targetBinding;
-      const run = await this.insertBusinessRun(transaction, {
-        businessSystemId: request.businessSystemId,
-        trigger: retry ? "ingress-retry" : "ingress",
-        externalId: request.externalId ? `${request.routeId}:${request.externalId}` : undefined,
-        idempotencyKey: request.idempotencyKey ? `${request.routeId}:${request.idempotencyKey}` : `ingress:${id}`,
-        metadata: { source_request_id: id, ingress_route: target.route, ...(target.kernel ? { kernel: target.kernel } : {}) },
-        inputs: [request.materialRef],
-      });
+      let run: BusinessRun;
+      try {
+        run = await this.insertBusinessRun(transaction, {
+          businessSystemId: request.businessSystemId,
+          trigger: retry ? "ingress-retry" : "ingress",
+          externalId: request.externalId ? `${request.routeId}:${request.externalId}` : undefined,
+          idempotencyKey: request.idempotencyKey ? `${request.routeId}:${request.idempotencyKey}` : `ingress:${id}`,
+          metadata: { source_request_id: id, ingress_route: target.route, ...(target.kernel ? { kernel: target.kernel } : {}) },
+          inputs: [request.materialRef],
+        });
+      } catch (error) {
+        if (!(error instanceof FactoryError) || error.code !== "REGISTRY_ROUTE_CHANGED") throw error;
+        const updatedAt = this.timestamp();
+        await transaction.query("UPDATE ingress_requests SET status='failed',error=?,updated_at=? WHERE id=?").run(error.code, updatedAt, id);
+        return { request: { ...request, status: "failed", error: error.code, updatedAt }, created: false };
+      }
       const at = this.timestamp();
       const error = run.status === "failed" ? "business-run-has-no-executable-units" : undefined;
       await transaction.query("UPDATE ingress_requests SET status=?,run_id=?,error=?,updated_at=? WHERE id=?")
@@ -1267,6 +1278,7 @@ export class AsyncBusinessStore {
   }
 
   private async insertBusinessRun(transaction: AsyncStateDatabase, input: { businessSystemId: string; trigger?: string; metadata?: Record<string, unknown>; externalId?: string; idempotencyKey?: string; inputs?: string[]; dispatch?: boolean }): Promise<BusinessRun> {
+    await verifyRegistryRunRoute(transaction, input.metadata?.kernel);
     const { externalId, idempotencyKey } = input;
     const timestamp = this.timestamp();
     const system = await transaction.query<{ metadata: string }>("SELECT metadata FROM business_systems WHERE id=?").get(input.businessSystemId);
@@ -1281,6 +1293,11 @@ export class AsyncBusinessStore {
     const unitIds = new Set(executionUnits.map(({ id }) => id));
     const edges = graph.edges.filter(({ source, target }) => unitIds.has(source) && unitIds.has(target));
     const { graphReleaseId: _suppliedRelease, ...runMetadata } = input.metadata ?? {};
+    const kernel = runMetadata.kernel;
+    if (kernel && typeof kernel === "object" && "registry_route" in kernel) {
+      const { registry_route: _routingWitness, ...binding } = kernel;
+      runMetadata.kernel = binding;
+    }
     const value: BusinessRun = { id: this.uuid(), businessSystemId: input.businessSystemId, status: executionUnits.length ? "queued" : "failed",
       externalId, idempotencyKey, trigger: input.trigger ?? "manual",
       metadata: { ...runMetadata, ...(typeof metadata.graphReleaseId === "string" ? { graphReleaseId: metadata.graphReleaseId } : {}) },
