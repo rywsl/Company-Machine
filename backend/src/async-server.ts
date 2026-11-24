@@ -3,6 +3,7 @@ import { webStaticResponse } from "./web-static";
 import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { AsyncBusinessStore, openAsyncBusinessStore, type RuntimeControlEffects } from "./async-db";
+import { readBusinessGraphInputChanges } from "./business-graph-shadow";
 import { createAsyncStorageProviders, closeAsyncStorage, type AsyncStorageFactoryOptions } from "./storage-factory";
 import type { AsyncStorageProviders } from "./storage-factory";
 import type { Artifact, BusinessConversion, Event, HarnessProfile } from "./models";
@@ -340,6 +341,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     const cutoff = new Date(business.clock.now().getTime() - 15 * 60_000).toISOString();
     await business.recoverStaleForemanClaims(cutoff);
     await business.recoverStaleUnitRuns(cutoff);
+    await business.recoverAppliedForemanActions();
     await business.resumeResourceRuns();
     if (await business.hasRuntimeWaitingRuns()) {
       const available = await ensureRuntime().then(() => true, () => false);
@@ -1002,8 +1004,14 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (denied) return denied;
         let result: Awaited<ReturnType<AsyncBusinessStore["changeGraphRelease"]>>;
         if (graphReleaseMatch[2]) {
-          const kind = graphReleaseMatch[3] === "publish" ? "publish" : "rollback";
-          result = await business.changeGraphRelease(systemId, { kind, id: id(graphReleaseMatch[2]) });
+          const releaseId = id(graphReleaseMatch[2]);
+          if (graphReleaseMatch[3] === "publish") {
+            const expectedInputChanges = readBusinessGraphInputChanges((await body()).expectedInputChanges);
+            if (!expectedInputChanges) return response({ code: "GRAPH_SHADOW_EXPECTATION_INVALID", message: "预期物料变化格式无效" }, 400);
+            result = await business.changeGraphRelease(systemId, { kind: "publish", id: releaseId, expectedInputChanges });
+          } else {
+            result = await business.changeGraphRelease(systemId, { kind: "rollback", id: releaseId });
+          }
         } else {
           const input = await body();
           const error = validateAsyncGraph(input.graph);
@@ -1012,6 +1020,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         }
         if (result.release) return response(result.release, graphReleaseMatch[2] ? 200 : 201);
         if (result.error === "stale") return response({ code: "GRAPH_RELEASE_STALE", message: "当前生效图已经变化，请根据最新版本重新保存草稿" }, 409);
+        if (result.error === "shadow") return response({ code: "GRAPH_SHADOW_FAILED", message: "样本回放发现物料输入变化", shadow: result.shadow }, 409);
         if (result.error === "units") return response({ code: "GRAPH_RELEASE_UNITS_INVALID", message: "图中的工位必须属于当前业务系统且类型匹配" }, 400);
         return response({ error: "business system or graph release was not found" }, 404);
       }
@@ -1042,6 +1051,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const graphError = validateAsyncGraph(graph);
         if (graphError) return response({ error: graphError }, 400);
         const result = await business.changeGraphRelease(systemId, { kind: "apply", graph });
+        if (result.error === "shadow") return response({ code: "GRAPH_SHADOW_FAILED", message: "样本回放发现物料输入变化", shadow: result.shadow }, 409);
         if (result.error === "units") return response({ error: "graph nodes must reference matching units in the business system" }, 400);
         const item = result.release ? await business.getBusinessSystem(systemId) : undefined;
         return item ? response(item) : response({ error: "business system was not found" }, 404);

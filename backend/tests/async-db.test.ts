@@ -3,6 +3,34 @@ import { AsyncBusinessStore } from "../src/async-db";
 import { AsyncProviderStateDatabase } from "../src/state-database";
 import { BunSqliteStateProvider } from "../src/storage-bun-sql";
 
+test("recovers an Operator waiting for an applied Foreman action and resolves only its signal", async () => {
+  const store = await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" })));
+  try {
+    const system = await store.createBusinessSystem({ name: "Foreman recovery" });
+    const project = await store.createProject({ name: "Fixture", businessSystemId: system.id });
+    const unit = await store.createBusinessUnit({ id: "recovery-operator", businessSystemId: system.id, projectId: project.id,
+      kind: "operator", name: "Operator", status: "ready", metadata: {} });
+    const run = await store.createBusinessRun({ businessSystemId: system.id });
+    const claimed = await store.claimUnitRun(run.id, unit.id, "first-attempt");
+    expect(claimed).toBeDefined();
+    const common = { runId: run.id, unitRunId: claimed!.id, unitId: unit.id, businessSystemId: system.id, projectId: project.id };
+    const older = await store.recordOperatorSignalAndWake({ ...common, summary: "Earlier request" });
+    const current = await store.recordOperatorSignalAndWake({ ...common, summary: "Prepare resource" }, "first-attempt", "waiting-foreman-action");
+    expect(current.envelope).toBeDefined();
+    await store.replyForemanMessage(older.envelope!.id, "Earlier request prepared");
+    await store.recoverAppliedForemanActions();
+    expect((await store.getUnitRun(run.id, claimed!.id))?.status).toBe("waiting_resources");
+    await store.replyForemanMessage(current.envelope!.id, "Prepared");
+    await store.recoverAppliedForemanActions();
+    await store.recoverAppliedForemanActions();
+    expect((await store.getUnitRun(run.id, claimed!.id))?.status).toBe("queued");
+    const signals = await store.listOperatorSignals(system.id);
+    expect(signals.find(({ id }) => id === current.signal.id)?.status).toBe("resolved");
+    expect(signals.find(({ id }) => id === older.signal.id)?.status).toBe("queued");
+    expect((await store.eventsAfter()).filter(({ type }) => type === "run.unit.resumed")).toHaveLength(1);
+  } finally { await store.close(); }
+});
+
 test("AsyncBusinessStore keeps business and Foreman talk operations Promise-only", async () => {
   const provider = new BunSqliteStateProvider({ dsn: "sqlite://:memory:" });
   const database = AsyncProviderStateDatabase.from(provider);

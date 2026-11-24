@@ -11,6 +11,7 @@ import { hasTable, tableColumns } from "./legacy/schema";
 import { defaultSessionTimeoutSeconds, validSessionTimeout } from "./harness-turn";
 import type { OperatorBinding } from "./operator-binding";
 import type { UnitRunOwner } from "./unit-run-owner";
+import { businessGraphMaterialIdentity, businessGraphSampleLimit, businessGraphSampleRefs, businessGraphSampleRows, mergeBusinessGraphInputs, runBusinessGraphShadow, type BusinessGraphInputChange, type BusinessGraphShadowReport } from "./business-graph-shadow";
 import type {
   Artifact,
   BusinessSystem,
@@ -66,15 +67,17 @@ const parseList = (value: unknown): string[] => {
   }
 };
 
-type GraphReleaseRow = { id: string; graph: string; base_graph: string; base_release_id: string | null; created_at: string; published_at: string | null };
+type GraphReleaseRow = { id: string; graph: string; base_graph: string; base_release_id: string | null; created_at: string; published_at: string | null; shadow_report?: string | null };
 type GraphReleaseAction =
   | { kind: "draft"; graph: Record<string, unknown> }
   | { kind: "apply"; graph: Record<string, unknown>; updatedBy: unknown; publicGraph: unknown }
-  | { kind: "publish" | "rollback"; id: string };
+  | { kind: "publish"; id: string; expectedInputChanges?: BusinessGraphInputChange[] }
+  | { kind: "rollback"; id: string };
 
 const graphRelease = (row: GraphReleaseRow) => ({
   id: row.id, graph: parseJson(row.graph), baseReleaseId: row.base_release_id,
   status: row.published_at ? "published" as const : "draft" as const, createdAt: row.created_at, publishedAt: row.published_at,
+  ...(row.shadow_report ? { shadow: JSON.parse(row.shadow_report) as BusinessGraphShadowReport } : {}),
 });
 
 function elapsedMilliseconds(start: string, end: string): number {
@@ -382,6 +385,7 @@ export class SqliteStore {
     this.db.query("UPDATE harness_profiles SET execution_mode=CASE WHEN role='foreman' THEN 'trusted_container' ELSE 'native_host' END WHERE execution_mode IS NULL").run();
     this.addColumnIfMissing("business_run_graphs", "edges_indexed", "INTEGER NOT NULL DEFAULT 0");
     this.addColumnIfMissing("business_run_graphs", "nodes", "TEXT");
+    this.addColumnIfMissing("business_graph_releases", "shadow_report", "TEXT");
     this.addColumnIfMissing("business_runs", "external_id", "TEXT");
     this.addColumnIfMissing("business_runs", "idempotency_key", "TEXT");
     this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS business_runs_external_id ON business_runs(business_system_id, external_id)");
@@ -665,30 +669,63 @@ export class SqliteStore {
         }
       }
       const now = this.timestamp();
-      const insert = this.db.query("INSERT INTO business_graph_releases(id,business_system_id,graph,base_graph,base_release_id,created_at,published_at) VALUES (?,?,?,?,?,?,?)");
+      const insert = this.db.query("INSERT INTO business_graph_releases(id,business_system_id,graph,base_graph,base_release_id,created_at,published_at,shadow_report) VALUES (?,?,?,?,?,?,?,?)");
+      const aliases = new Map<string, string>();
+      for (const unit of units) if (!aliases.has(unit.kind)) aliases.set(unit.kind, unit.id);
+      const normalize = (id: string) => aliases.get(id) ?? id;
+      const shadow = action.kind === "rollback" ? graphRelease(prior!).shadow : this.shadowBusinessGraph(systemId, {
+        nodes: (graph.nodes as Array<{ id: string }>).map(({ id }) => ({ id: normalize(id) })),
+        edges: (graph.edges as BusinessRunEdge[]).map(({ source, target }) => ({ source: normalize(source), target: normalize(target) })),
+      }, action.kind === "publish" ? action.expectedInputChanges : undefined);
+      const shadowReport = shadow ? json(shadow) : null;
+      if (shadow?.state === "failed" && (action.kind === "apply" || action.kind === "publish")) {
+        const releaseId = prior?.id ?? this.uuid();
+        if (prior) this.db.query("UPDATE business_graph_releases SET shadow_report=? WHERE id=?").run(shadowReport, releaseId);
+        else insert.run(releaseId, systemId, json(graph), currentGraph, activeId, now, null, shadowReport);
+        const event = this.appendEvent("business.graph.shadow.failed", { businessSystemId: systemId, releaseId, shadow });
+        return { error: "shadow" as const, event, shadow };
+      }
       if (action.kind !== "draft" && !activeId) {
         activeId = this.uuid();
-        insert.run(activeId, systemId, currentGraph, currentGraph, null, now, now);
+        insert.run(activeId, systemId, currentGraph, currentGraph, null, now, now, null);
       }
-      const release = action.kind === "publish" && prior ? { ...prior, base_release_id: activeId, published_at: now } : {
-        id: this.uuid(), graph: json(graph), base_graph: currentGraph, base_release_id: activeId, created_at: now, published_at: action.kind === "draft" ? null : now,
+      const release = action.kind === "publish" && prior ? { ...prior, base_release_id: activeId, published_at: now, shadow_report: shadowReport } : {
+        id: this.uuid(), graph: json(graph), base_graph: currentGraph, base_release_id: activeId, created_at: now, published_at: action.kind === "draft" ? null : now, shadow_report: shadowReport,
       };
       if (action.kind === "publish") {
-        this.db.query("UPDATE business_graph_releases SET published_at=?,base_release_id=? WHERE id=?").run(now, activeId, release.id);
+        this.db.query("UPDATE business_graph_releases SET published_at=?,base_release_id=?,shadow_report=? WHERE id=?").run(now, activeId, shadowReport, release.id);
       } else {
-        insert.run(release.id, systemId, release.graph, release.base_graph, release.base_release_id, release.created_at, release.published_at);
+        insert.run(release.id, systemId, release.graph, release.base_graph, release.base_release_id, release.created_at, release.published_at, shadowReport);
       }
       const updated = release.published_at ? this.updateBusinessSystemMetadata(systemId, {
         graph, graphReleaseId: release.id, ...(action.kind === "apply" ? { graph_updated_by: action.updatedBy } : {}),
       })! : system;
       const event = action.kind === "apply"
-        ? this.appendEvent("business-system.graph.updated", { id: systemId, businessSystemId: systemId, graph: action.publicGraph })
+        ? this.appendEvent("business-system.graph.updated", { id: systemId, businessSystemId: systemId, graph: action.publicGraph, releaseId: release.id, ...(shadow ? { shadow } : {}) })
         : this.appendEvent(release.published_at ? "business.graph.published" : "business.graph.drafted", {
           businessSystemId: systemId, releaseId: release.id, baseReleaseId: release.base_release_id,
+          ...(shadow ? { shadow } : {}),
           ...(action.kind === "rollback" ? { rollbackReleaseId: action.id } : {}),
         });
       return { release: graphRelease(release), system: updated, event };
     }).immediate();
+  }
+
+  private shadowBusinessGraph(systemId: string, graph: Record<string, unknown>, expectedInputChanges?: BusinessGraphInputChange[]): BusinessGraphShadowReport {
+    const runs = this.db.query<{ id: string }>(businessGraphSampleRows).all(systemId, businessGraphSampleLimit);
+    const plan = this.db.query<{ edges: string }>("SELECT edges FROM business_run_graphs WHERE run_id=?");
+    const samples = runs.map(({ id }) => {
+      const row = plan.get(id);
+      return { id, edges: row ? JSON.parse(row.edges) as BusinessRunEdge[] : undefined, units: this.listUnitRuns(id) };
+    });
+    const records = this.resolveBusinessMaterialRefs(systemId, businessGraphSampleRefs(samples));
+    const materials = new Map<string, string>();
+    for (const { ref, record } of records) {
+      if (!record) continue;
+      const identity = businessGraphMaterialIdentity(record, this.artifactFileGrants(systemId, [record.id]));
+      if (identity) materials.set(ref, identity);
+    }
+    return runBusinessGraphShadow(graph, samples, materials, expectedInputChanges);
   }
 
   listHarnessProfiles(): HarnessProfile[] {
@@ -1307,7 +1344,7 @@ export class SqliteStore {
   }
 
   private mergeUnitRunInputs(unit: UnitRun, outputs: string[]): void {
-    const inputs = [...new Set([...unit.inputs, ...outputs])];
+    const inputs = mergeBusinessGraphInputs(unit.inputs, outputs);
     if (inputs.length === unit.inputs.length && inputs.every((value, index) => value === unit.inputs[index])) return;
     this.db.query("UPDATE unit_runs SET inputs=?, updated_at=? WHERE id=? AND status='queued'").run(json(inputs), this.timestamp(), unit.id);
     unit.inputs = inputs;

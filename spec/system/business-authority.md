@@ -13,6 +13,10 @@
 
 业务图只展示业务级 Machine、Operator 和物料流转。一个开源项目及其工具组合保持为一个 Machine，内部工具安装、切换、重试、进程时序和脚本由 Machine 内部 Operator 处理。Foreman 只维护节点、输入输出关系和最少的转换，不微操内部步骤。
 
+普通业务 DAG 保存草稿和发布时，平台选取当前业务系统最近五个已完成 Run，以冻结边、工位输入输出、封存记录和 CAS 文件授权作为样本。候选图按依赖先后回放，并比较每个已覆盖工位的有序物料身份。回放使用已封存的输出，运行 Harness、调用 Sink 和生成新业务产物的步骤均不参与。候选版本与回放报告一起记录，已有 Run 继续使用原冻结拓扑。
+
+样本显示物料输入变化时，普通发布和直接更新返回 `GRAPH_SHADOW_FAILED`。有意改变物料流时，可以在草稿发布请求中提交 `expectedInputChanges`。每项包含报告中的 `runId`、`unitId` 和 `inputDigests`，发布时按最新样本重新匹配。报告记录确认的输入变化和未覆盖工位。缺少有效样本、覆盖不全或采用了变化的物料输入时，发布记录标记 `not_performed`。回滚继承所选历史版本的报告。
+
 ## 对话与唤醒
 
 用户对话和 Operator 信号都进入持久化 Foreman inbox。Operator 信号按 UnitRun 和资源或引用去重。只有 requiresAction=true 的边界消息自动创建新的 Foreman 轮次，完成和产物信息作为可追溯上下文写入 talk。
