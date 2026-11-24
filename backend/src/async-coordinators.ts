@@ -26,11 +26,13 @@ import { AsyncJobCache } from "./legacy/async-cache";
 import { AsyncLineRunner } from "./legacy/async-line-runner";
 import { RandomIds, SystemClock, randomUuid, type Clock, type IdSource } from "./legacy/foundation";
 import type { RunPlan } from "./legacy/runplan";
+import { DeepSeekCheckpointHandoffRun, type DeepSeekHandoffStorage } from "./deepseek-checkpoint-handoff";
 
 export interface AsyncCoordinatorOptions {
   store: AsyncBusinessStore;
   cwd?: string;
   deepSeekCheckpointRoot?: string;
+  deepSeekHandoff?: DeepSeekHandoffStorage;
   spawn?: OfficialSpawn;
   acpSpawn?: AcpSpawn;
   ensureRuntime?: () => Promise<void>;
@@ -600,6 +602,12 @@ export class AsyncOperatorCoordinator {
       } : { ref });
       const environment = Object.values(credentials);
       const { definition, transport } = transportFor(profile, this.options.spawn, this.options.acpSpawn, turn);
+      const receipt = await store.getUnitCheckpointReceipt(claimed.id);
+      const shared = definition.id === "deepseek-harness" && profile.image && this.options.deepSeekCheckpointRoot ? this.options.deepSeekHandoff : undefined;
+      const handoff = shared && profile.image ? new DeepSeekCheckpointHandoffRun(store, shared, claimed.id, claimId, profile.image, receipt) : undefined;
+      if (receipt && (!handoff || receipt.source.scope.sessionId !== execution.resumeId)) throw new Error("operator-session-handoff-receipt-unavailable");
+      if (handoff && recovering && !receipt) throw new Error("operator-session-handoff-checkpoint-unavailable");
+      const resuming = recovering || Boolean(receipt);
       if (recovering && (!definition.supportsResume || !execution.resumeId)) throw new Error("operator-session-checkpoint-unavailable");
       await verifyOwnership();
       const session = await turn.start(transport, {
@@ -611,11 +619,11 @@ export class AsyncOperatorCoordinator {
         }),
         contract: "你是业务系统 Operator。使用官方 Harness 完成项目任务。每个交付物输出 mao.record JSONL，包含 kind、ref 和 summary。缺少项目密钥时输出 mao.secret_request，遇到其他资源边界时输出 mao.operator_signal。"
           + (outputGate ? " 交付物须符合 outputGate 的 kind 和必选暂存文件路径，输入及血缘须引用当前业务系统物料。" : "")
-          + (recovering ? " 从已有会话继续。确认已经取得回执的外部操作，避免重复执行。" : "")
+          + (resuming ? " 从已有会话继续。确认已经取得回执的外部操作，避免重复执行。" : "")
           + (stage ? " 使用 containerPath 读取已授权输入，生成的文件写入 " + materialOutputRoot + " 后通过 staged 文件名声明。" : ""),
         model: unit.model ?? profileText(profile, "model", ""),
         resumeId: definition.supportsResume ? execution.resumeId : undefined,
-        requireSessionResume: recovering,
+        requireSessionResume: resuming,
         requireModelSelection: Boolean(unit.model),
         thinkingEffort: profileText(profile, "thinking_effort", definition.id === "deepseek-harness" ? "high" : "medium"),
         contextTokens: profileNumber(profile, "context_tokens", 256000),
@@ -638,6 +646,7 @@ export class AsyncOperatorCoordinator {
             engineId: execution.checkpointEngine,
             bindEngine: (engineId) => store.bindUnitCheckpointEngine(claimed.id, claimId, engineId),
             verifyClaim: verifyOwnership,
+            handoff,
           },
         } : {}),
       });
@@ -696,6 +705,9 @@ export class AsyncOperatorCoordinator {
       await turn.close();
       signal.throwIfAborted();
       if (requested.size) {
+        if (handoff && finished && !failure && !artifacts.length && execution.resumeId) {
+          await handoff.publish(execution.resumeId);
+        }
         await store.completeUnitRun(claimed.id, "waiting_resources", [], "waiting-project-secrets", claimId);
         if ((await store.resumeResourceRuns()).includes(claimed.runId)) this.pending.add(claimed.runId);
         return;

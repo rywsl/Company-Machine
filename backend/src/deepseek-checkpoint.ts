@@ -14,6 +14,10 @@ export interface DeepSeekOperatorCheckpoint {
   engineId?: string;
   bindEngine(engineId: string): Promise<void>;
   verifyClaim(): Promise<void>;
+  handoff?: {
+    prepare(root: string, argv: string[], env: Record<string, string>, engineId: string, binding: string[]): Promise<void>;
+    recordContainer(containerId: string): Promise<void>;
+  };
 }
 
 export const deepSeekContainerHome = "/tmp/.dsh";
@@ -93,7 +97,8 @@ export function openDeepSeekOperatorCheckpoint(scope: DeepSeekOperatorCheckpoint
   mkdirSync(root, { recursive: true, mode: 0o700 });
   const canonicalRoot = realpathSync(root);
   if (/[,\u0000-\u001f\u007f]/.test(canonicalRoot)) throw new Error("operator-session-storage-invalid");
-  const { unit, privateRoot, directory, source } = checkpointDirectory(scope, canonicalRoot);
+  const localScope = scope.handoff ? { ...scope, binding: [...scope.binding, scope.claimId] } : scope;
+  const { unit, privateRoot, directory, source } = checkpointDirectory(localScope, canonicalRoot);
   const name = "mao-deepseek-operator-" + unit.slice(0, 32);
   if (scope.required && !lstatSync(source, { throwIfNoEntry: false })) {
     throw new Error("operator-session-storage-unavailable");
@@ -125,6 +130,19 @@ export function openDeepSeekOperatorCheckpoint(scope: DeepSeekOperatorCheckpoint
     source,
     name,
     label: claimLabel + "=" + scope.claimId,
+    async recordContainer(engine: string[], env: Record<string, string>): Promise<void> {
+      if (!scope.handoff) return;
+      for (let attempt = 0; attempt < 30; attempt++) {
+        await scope.verifyClaim();
+        const container = await inspect(engine, env);
+        if (container?.claimId === scope.claimId) {
+          await scope.handoff.recordContainer(container.id);
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      throw new Error("operator-session-handoff-container-unavailable");
+    },
     async beforeLaunch(engine: string[], env?: Record<string, string>): Promise<void> {
       await scope.verifyClaim();
       if (!scope.required) return;

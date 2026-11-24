@@ -213,6 +213,13 @@ export interface AsyncServer {
 
 export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusinessApp {
   const storage = createAsyncStorageProviders(options);
+  const env = options.env ?? process.env;
+  const checkpointKey = env.MAO_DEEPSEEK_CHECKPOINT_KEY_ID?.trim();
+  if (checkpointKey && (storage.blob.kind !== "s3" || storage.kms.kind !== "openbao"
+    || storage.config.state === "sqlite" || process.platform !== "linux"
+    || (env.MAO_CONTAINER_RUNTIME?.toLowerCase() ?? "podman") !== "podman")) {
+    throw new Error("DeepSeek checkpoint handoff requires Linux Podman, remote SQL, S3 and OpenBao Transit");
+  }
   const runtime = options.runtime ?? selectedContainerProvider(options.env?.MAO_CONTAINER_RUNTIME?.toLowerCase());
   const ensureRuntime = options.ensureRuntime ?? (async () => {
     const health = await runtime.ensureReady();
@@ -279,6 +286,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   const deliveryPromise = storePromise.then((store) => new AsyncDeliveryWebhookManager(store, storage.secret));
   const dispatchersPromise: Promise<AsyncDispatchers> = Promise.all([storePromise, kernelPromise]).then(([store, kernel]) => options.dispatchers ?? createAsyncDispatchers({
     store, cwd: options.cwd, spawn: options.spawn, acpSpawn: options.acpSpawn, deepSeekCheckpointRoot: asyncRoot,
+    deepSeekHandoff: checkpointKey ? { keyId: checkpointKey, blob: storage.blob, kms: storage.kms } : undefined,
     ensureRuntime, readSecret: options.readSecret ?? ((ref) => storage.secret.get(ref)),
     prepareSources,
     foremanFetch: (request) => {

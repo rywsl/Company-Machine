@@ -12,6 +12,7 @@ import type { ImprovementRequest, RuntimeControlRequest, RuntimeRevision } from 
 import { businessGraphMaterialIdentity, businessGraphSampleLimit, businessGraphSampleRefs, businessGraphSampleRows, mergeBusinessGraphInputs, runBusinessGraphShadow, type BusinessGraphInputChange, type BusinessGraphShadowReport } from "./business-graph-shadow";
 import { claimOfflineGraphPlan, graphShadowDeclarations, prepareOfflineGraphPlan, type OfflineGraphEvidence, type OfflineGraphPlan, type ShadowOperatorCase } from "./business-graph-harness-shadow";
 import type { CtlResponse } from "./legacy/factoryctl";
+import type { DeepSeekCheckpointReceipt, DeepSeekCheckpointSource, DeepSeekCheckpointWriter } from "./deepseek-checkpoint-handoff";
 
 export const operatorHarnessWaitReasons: readonly string[] = ["operator-harness-not-configured", "operator-harness-mismatch"];
 const operatorHarnessWaitClause = buildInClause(operatorHarnessWaitReasons);
@@ -261,6 +262,9 @@ export class AsyncBusinessStore {
       );
       CREATE TABLE IF NOT EXISTS async_unit_execution (
         unit_run_id TEXT PRIMARY KEY, binding TEXT NOT NULL, official_session_id TEXT, checkpoint_engine VARCHAR(64)
+      );
+      CREATE TABLE IF NOT EXISTS async_unit_checkpoint_handoff (
+        unit_run_id TEXT PRIMARY KEY, state TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS unit_secret_requests (
         unit_run_id TEXT NOT NULL, request_id TEXT NOT NULL, PRIMARY KEY (unit_run_id, request_id)
@@ -1078,6 +1082,83 @@ export class AsyncBusinessStore {
       if (!execution.checkpointEngine) {
         await db.query("UPDATE async_unit_execution SET checkpoint_engine=? WHERE unit_run_id=?").run(engineId, unitRunId);
       }
+    });
+  }
+
+  private async lockCheckpointClaim(db: AsyncStateDatabase, unitRunId: string, claimId: string): Promise<void> {
+    const owner = await db.query("SELECT id FROM unit_runs WHERE id=? AND status='running' AND session_id=?"
+      + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE")).get(unitRunId, claimId);
+    if (!owner) throw new Error("unit-run-claim-lost");
+  }
+
+  private async checkpointHandoff(unitRunId: string, db = this.db): Promise<DeepSeekCheckpointWriter | DeepSeekCheckpointReceipt | undefined> {
+    const row = await db.query<{ state: string }>("SELECT state FROM async_unit_checkpoint_handoff WHERE unit_run_id=?").get(unitRunId);
+    return row ? JSON.parse(row.state) as DeepSeekCheckpointWriter | DeepSeekCheckpointReceipt : undefined;
+  }
+
+  async getUnitCheckpointReceipt(unitRunId: string): Promise<DeepSeekCheckpointReceipt | undefined> {
+    const state = await this.checkpointHandoff(unitRunId);
+    return state?.kind === "published" ? state : undefined;
+  }
+
+  async verifyUnitCheckpointAdoption(unitRunId: string, claimId: string, receipt: DeepSeekCheckpointReceipt): Promise<void> {
+    await this.atomic(async (db) => {
+      await this.lockCheckpointClaim(db, unitRunId, claimId);
+      const state = await this.checkpointHandoff(unitRunId, db);
+      if (state?.kind !== "published" || json(state) !== json(receipt)) throw new Error("operator-session-handoff-adoption-lost");
+    });
+  }
+
+  async reserveUnitCheckpointWriter(unitRunId: string, writer: Omit<DeepSeekCheckpointWriter, "kind" | "generation">, receipt?: DeepSeekCheckpointReceipt): Promise<number> {
+    return this.atomic(async (db) => {
+      await this.lockCheckpointClaim(db, unitRunId, writer.claimId);
+      const state = await this.checkpointHandoff(unitRunId, db);
+      if (receipt ? state?.kind !== "published" || json(state) !== json(receipt) : state !== undefined) {
+        throw new Error("operator-session-handoff-writer-conflict");
+      }
+      const execution = await this.getUnitExecution(unitRunId, db);
+      if (!execution || (receipt ? execution.resumeId !== receipt.source.scope.sessionId
+        || receipt.source.scope.bindingDigest !== writer.bindingDigest || receipt.source.image !== writer.image
+        : execution.resumeId || (execution.checkpointEngine && execution.checkpointEngine !== writer.engineId))) {
+        throw new Error("operator-session-handoff-binding-mismatch");
+      }
+      const generation = receipt ? receipt.source.scope.generation + 1 : 1;
+      const next: DeepSeekCheckpointWriter = { ...writer, kind: "source", generation };
+      const statement = upsert(this.dbDialect, "async_unit_checkpoint_handoff", ["unit_run_id", "state"], ["unit_run_id"], ["state"]);
+      await db.query(statement).run(unitRunId, json(next));
+      await db.query("UPDATE async_unit_execution SET checkpoint_engine=? WHERE unit_run_id=?").run(writer.engineId, unitRunId);
+      return generation;
+    });
+  }
+
+  async verifyUnitCheckpointExport(source: DeepSeekCheckpointSource, publish?: DeepSeekCheckpointReceipt): Promise<void> {
+    await this.atomic(async (db) => {
+      const { unitRunId, sessionId, generation, bindingDigest } = source.scope;
+      await this.lockCheckpointClaim(db, unitRunId, source.claimId);
+      const writer = await this.checkpointHandoff(unitRunId, db);
+      const execution = await this.getUnitExecution(unitRunId, db);
+      if (writer?.kind !== "source" || writer.claimId !== source.claimId || writer.generation !== generation
+        || writer.engineId !== source.engineId || writer.bindingDigest !== bindingDigest || writer.image !== source.image
+        || writer.containerId !== source.containerId || execution?.resumeId !== sessionId) {
+        throw new Error("operator-session-handoff-export-lost");
+      }
+      if (publish) {
+        if (json(publish.source) !== json(source) || publish.blobDigest !== "sha256:" + publish.envelopeDigest) {
+          throw new Error("operator-session-handoff-export-lost");
+        }
+        await db.query("UPDATE async_unit_checkpoint_handoff SET state=? WHERE unit_run_id=?").run(json(publish), unitRunId);
+      }
+    });
+  }
+
+  async recordUnitCheckpointContainer(unitRunId: string, claimId: string, generation: number, containerId: string): Promise<void> {
+    await this.atomic(async (db) => {
+      await this.lockCheckpointClaim(db, unitRunId, claimId);
+      const writer = await this.checkpointHandoff(unitRunId, db);
+      if (writer?.kind !== "source" || writer.claimId !== claimId || writer.generation !== generation || writer.containerId) {
+        throw new Error("operator-session-handoff-writer-lost");
+      }
+      await db.query("UPDATE async_unit_checkpoint_handoff SET state=? WHERE unit_run_id=?").run(json({ ...writer, containerId }), unitRunId);
     });
   }
 
