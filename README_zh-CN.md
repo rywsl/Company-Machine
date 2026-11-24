@@ -60,7 +60,7 @@
 
 ### 前置条件
 
-- **Bun** 和 **TypeScript**
+- **Bun 1.4.5** 和 **TypeScript**
 - **Podman 或 Kiri**：活动 Bun runtime。Linux 下设置 `MAO_CONTAINER_RUNTIME=kiri` 即可使用官方 Kiri headless 服务。
 - **agent CLI**（可选）：真实工位使用已配置的官方 Harness；测试用脚本化的 fake agent 代替。
 

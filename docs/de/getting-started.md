@@ -12,7 +12,7 @@ Diese Anleitung installiert das Projekt, führt die Prüfungen aus und startet �
 
 | Werkzeug | Benötigt für | Hinweise |
 |---|---|---|
-| Bun 1.3.14 | active control plane |
+| Bun 1.4.5 | active control plane |
 | [uv](https://docs.astral.sh/uv/) | Verwaltung von Abhängigkeiten und venv | `uv sync` installiert die Runtime- und Dev-Gruppen |
 | Docker | den Standard-Provider `docker`, Docker-Teststufen, `serve` | für diese Anleitung optional |
 | Claude Code / Codex | echte Agentenstationen | optional; die Tests verwenden `tests/fakes/fake_agent.py` |

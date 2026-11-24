@@ -4,7 +4,7 @@
 
 ## 前置条件
 
-- Bun 1.3.14（本项目验收版本，Registry 和夹具使用 `Bun.YAML`）
+- Bun 1.4.5（本项目验收版本，Registry 和夹具使用 `Bun.YAML`）
 - Podman 6 或 Kiri 0.2+
 - 需要真实 Operator 会话时使用 Claude Code、Codex、Pi、Qwen Code、DeepSeek Harness、Kimi Code 或 ZCode 等官方 Harness
 

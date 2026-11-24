@@ -44,7 +44,7 @@ function verifyMrl(spec: ReturnType<typeof inspectSpecifications>) {
 }
 
 function checkBackendTypes(json: boolean): void {
-  run("后端 TypeScript", ["bun", "run", "--cwd", "frontend", "tsc", "--noEmit", "-p", "../backend/tsconfig.json", "--pretty", "false"], json);
+  run("后端 TypeScript", [process.execPath, "run", "--cwd", "frontend", "tsc", "--noEmit", "-p", "../backend/tsconfig.json", "--pretty", "false"], json);
 }
 
 function verifyParity(spec: ReturnType<typeof inspectSpecifications>, caseCount: number, json: boolean): number {
@@ -92,8 +92,8 @@ function main(): number {
     const count = Object.values(mrl.passed).reduce((sum, value) => sum + value, 0);
     console.error(`✔ MRL 一致性（${count} 项，${spec.diagnosticRules.length} 条内核诊断规则有触发证据）`);
     checkBackendTypes(json);
-    run("Web TypeScript", ["bun", "run", "--cwd", "frontend", "check"]);
-    run("Web 发布构建", ["bun", "run", "--cwd", "frontend", "build"], json);
+    run("Web TypeScript", [process.execPath, "run", "--cwd", "frontend", "check"]);
+    run("Web 发布构建", [process.execPath, "run", "--cwd", "frontend", "build"], json);
     console.error("✔ 后端与 Web TypeScript");
     console.error("活动验收、MRL、后端和 Web 校验均已完成");
   }

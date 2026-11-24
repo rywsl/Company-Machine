@@ -104,12 +104,13 @@ export type OfficialProcess = {
 };
 
 type SpawnOptions = Pick<HarnessSessionRequest, "cwd" | "containerImage" | "network" | "egressBaseUrl" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles">
-  & { env: Record<string, string>; stdout: "pipe"; stdin?: "pipe" };
+  & { env: Record<string, string>; stdout: "pipe"; stdin?: "pipe"; piModelsFile?: string };
 type HarnessRelay = Awaited<ReturnType<typeof prepareHarnessEgress>>;
 export type OfficialSpawn = (argv: string[], options: SpawnOptions) => OfficialProcess | Promise<OfficialProcess>;
 const MAX_STDERR_BYTES = 16 * 1024;
 const SENSITIVE_ENDPOINT_QUERY = /(?:api[_-]?key|secret|token|password|authorization|credential)/i;
-export const piNativeBaseUrlRequirement = "Pi Base URL profiles require the native official CLI";
+export const piContainerMountRequirement = "Pi Base URL profiles require a local Linux container runtime for the private model configuration";
+const piContainerConfigRoot = "/tmp";
 
 const DEFINITIONS: Record<OfficialHarnessName, HarnessDefinition> = {
   "claude-code": { id: "claude-code", displayName: "Claude Code", executable: "claude", transportPreference: "official-cli", transcriptFormat: "stream-json", supportsResume: true },
@@ -219,7 +220,7 @@ export function officialCliInvocation(definition: HarnessDefinition, request: Ha
     return ["dsh", "--profile", "headless", "--json", ...(request.resumeId ? ["--session-id", request.resumeId] : []), "--", prompt];
   }
   if (definition.id === "pi") return [executable, "--print", "--mode", "json",
-    ...(request.env?.MAO_PI_BASE_URL ? ["--provider", "openai"] : []), "--model", request.model,
+    ...(request.env?.MAO_PI_BASE_URL ? ["--provider", "openai", ...(request.containerImage ? ["--no-session"] : [])] : []), "--model", request.model,
     ...(request.resumeId ? ["--session", request.resumeId] : []), prompt];
   if (definition.id === "qwen-code") return [executable, "-p", prompt, "--model", request.model, "--output-format", "stream-json"];
   return [executable, "-p", prompt, "--model", request.model, "--output-format", "stream-json"];
@@ -346,7 +347,7 @@ class OfficialCliSession implements HarnessSession {
   private reader?: ReadableStreamDefaultReader<Uint8Array>;
   private closing?: Promise<void>;
 
-  constructor(private readonly process: OfficialProcess, id: string, private readonly runtime: OfficialHarnessName) { this.id = id; }
+  constructor(private readonly process: OfficialProcess, id: string, private readonly runtime: OfficialHarnessName, private readonly ephemeralPi: boolean) { this.id = id; }
 
   async *events(): AsyncIterable<HarnessEvent> {
     if (this.closed) return;
@@ -359,12 +360,14 @@ class OfficialCliSession implements HarnessSession {
     let failed = false;
     const deepSeekHeadless = this.runtime === "deepseek-harness";
     const pi = this.runtime === "pi";
+    const ephemeralPi = this.ephemeralPi;
     let officialSessionId: string | undefined;
     const decode = function* (line: string): Iterable<HarnessEvent> {
       const event = pi ? decodePiLine(line) : decodeOfficialLine(line);
       if (!event) return;
       const deepSeekFinal = deepSeekHeadless && event.metadata?.type === "final";
-      if (deepSeekHeadless || pi) {
+      if (ephemeralPi) event.sessionId = undefined;
+      else if (deepSeekHeadless || pi) {
         officialSessionId = event.sessionId ?? officialSessionId;
         event.sessionId = officialSessionId;
       }
@@ -453,8 +456,10 @@ export class OfficialCliTransport implements HarnessTransport {
 
   async start(request: HarnessSessionRequest): Promise<HarnessSession> {
     assertOfficialCliExecutionParameters(this.definition, request);
-    if (this.definition.id === "pi" && request.env?.MAO_PI_BASE_URL && request.containerImage) {
-      throw new Error(piNativeBaseUrlRequirement);
+    const ephemeralPi = this.definition.id === "pi" && Boolean(request.env?.MAO_PI_BASE_URL && request.containerImage);
+    if (ephemeralPi) {
+      if (!supportsLocalProjectMounts()) throw new Error(piContainerMountRequirement);
+      if (request.resumeId || request.requireSessionResume) throw new Error("Pi sessions with a custom Base URL in a container are scoped to one launch");
     }
     const process = await this.spawn(officialCliInvocation(this.definition, request), {
       cwd: request.cwd, env: request.env ?? {}, stdout: "pipe", stdin: "pipe", containerImage: request.containerImage,
@@ -462,12 +467,12 @@ export class OfficialCliTransport implements HarnessTransport {
       materialFiles: request.materialFiles, platformContractRoot: request.platformContractRoot, operatorMailbox: request.operatorMailbox,
       trustedForeman: request.trustedForeman, foremanWorkspace: request.foremanWorkspace,
     });
-    return new OfficialCliSession(process, request.resumeId ?? `${this.definition.id}:${this.clock.now().getTime()}`, this.definition.id);
+    return new OfficialCliSession(process, request.resumeId ?? `${this.definition.id}:${this.clock.now().getTime()}`, this.definition.id, ephemeralPi);
   }
 }
 
 export function harnessProcessCommand(
-  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "network" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles">,
+  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "network" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles" | "piModelsFile">,
 ): { command: string[]; env: Record<string, string> } {
   const { command, env } = processCommand(argv, options);
   return { command, env };
@@ -492,7 +497,7 @@ function materialMountPath(path: string) {
 }
 
 function processCommand(
-  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "network" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles">,
+  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "network" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles" | "piModelsFile">,
   relay?: HarnessRelay, containerName?: string,
 ) {
   const hostEnv = ((globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {});
@@ -519,6 +524,11 @@ function processCommand(
     ? resolveKiriClient()
     : undefined;
   const mounts: string[] = [];
+  if (options.piModelsFile !== undefined) {
+    if (!image || !supportsLocalProjectMounts()) throw new Error(piContainerMountRequirement);
+    if (!materialMountPath(options.piModelsFile)?.isFile()) throw new Error("Pi model configuration requires a canonical local file");
+    mounts.push("--mount", `type=bind,source=${options.piModelsFile},target=${piContainerConfigRoot}/models.json,readonly`);
+  }
   if (options.platformContractRoot !== undefined) {
     if (!image || !supportsLocalProjectMounts() || !materialMountPath(options.platformContractRoot)?.isDirectory()) {
       throw new Error("Platform contract mounts require a canonical local Linux container directory");
@@ -627,14 +637,17 @@ export async function spawnOfficialProcess(
     : options;
   const needsRelay = image !== undefined && effectiveOptions.network === "egress";
   validateImage(image);
-  const initial = image ? processCommand(argv, effectiveOptions) : undefined;
-  const resolvedImage = image && initial ? await ensureContainerImage(image, initial.engine, initial.engineEnv) : image;
-  const resolvedOptions = resolvedImage === image ? effectiveOptions : { ...effectiveOptions, containerImage: resolvedImage };
-  const relay = needsRelay && resolvedImage ? await prepareEgress(resolvedImage, effectiveOptions.egressBaseUrl) : undefined;
-  const containerName = relay?.name ?? (resolvedImage ? `mao-harness-${randomUuid()}` : undefined);
-  const temporaryConfig = prepareNativePiConfig(argv, resolvedOptions) ?? prepareNativeKimiConfig(argv, resolvedOptions);
-  const launchOptions = temporaryConfig ? { ...resolvedOptions, env: { ...resolvedOptions.env, ...temporaryConfig.env } } : resolvedOptions;
+  const temporaryConfig = preparePiConfig(argv, effectiveOptions) ?? prepareNativeKimiConfig(argv, effectiveOptions);
+  const configuredOptions = temporaryConfig ? {
+    ...effectiveOptions, env: { ...effectiveOptions.env, ...temporaryConfig.env }, piModelsFile: temporaryConfig.piModelsFile,
+  } : effectiveOptions;
+  let relay: HarnessRelay | undefined;
   try {
+    const initial = image ? processCommand(argv, needsRelay ? { ...configuredOptions, network: "none" } : configuredOptions) : undefined;
+    const resolvedImage = image && initial ? await ensureContainerImage(image, initial.engine, initial.engineEnv) : image;
+    const launchOptions = { ...configuredOptions, containerImage: resolvedImage };
+    relay = needsRelay && resolvedImage ? await prepareEgress(resolvedImage, effectiveOptions.egressBaseUrl) : undefined;
+    const containerName = relay?.name ?? (resolvedImage ? `mao-harness-${randomUuid()}` : undefined);
     const { command, env, engine, engineEnv, redactions } = processCommand(argv, launchOptions, relay, containerName);
     // The npm batch wrapper can interfere with prompts containing newlines.
     const claude = !image && process.platform === "win32" && command[0] === "claude"
@@ -644,9 +657,12 @@ export async function spawnOfficialProcess(
     const child = bun.spawn(launch, { cwd: options.cwd, env, stdout: options.stdout, stdin: options.stdin ?? "ignore", stderr: "pipe" });
     let cleanup: Promise<void> | undefined;
     const removeContainer = () => cleanup ??= (async () => {
-      if (relay) await relay.close();
-      else if (containerName) await runCommand([...engine, "rm", "-f", containerName], { timeoutMs: 15_000, env: engineEnv });
-      temporaryConfig?.cleanup();
+      try {
+        if (relay) await relay.close();
+        else if (containerName) await runCommand([...engine, "rm", "-f", containerName], { timeoutMs: 15_000, env: engineEnv });
+      } finally {
+        temporaryConfig?.cleanup();
+      }
     })().catch(() => { /* The engine can disappear during app shutdown. */ });
     if (relay) void (child.exited as Promise<number>).finally(removeContainer).catch(() => {});
     else if (temporaryConfig) void (child.exited as Promise<number>).finally(temporaryConfig.cleanup).catch(() => {});
@@ -703,33 +719,38 @@ function windowsHarnessCommand(command: string[], env: Record<string, string>, i
   return packageEntry ? [node, packageEntry, ...command.slice(1)] : command;
 }
 
-type TemporaryHarnessConfig = { env: Record<string, string>; cleanup: () => void };
+type TemporaryHarnessConfig = { env: Record<string, string>; piModelsFile?: string; cleanup: () => void };
 
-function prepareNativePiConfig(argv: readonly string[], options: Pick<SpawnOptions, "env" | "containerImage">): TemporaryHarnessConfig | undefined {
+function preparePiConfig(argv: readonly string[], options: Pick<SpawnOptions, "env" | "containerImage" | "network">): TemporaryHarnessConfig | undefined {
   const configuredBase = options.env.MAO_PI_BASE_URL;
-  if (options.containerImage || !configuredBase || !/^pi(?:\.exe|\.cmd)?$/i.test(basename(argv[0] ?? ""))) return undefined;
+  if (!configuredBase || !/^pi(?:\.exe|\.cmd)?$/i.test(basename(argv[0] ?? ""))) return undefined;
+  const container = Boolean(options.containerImage);
+  if (container && !supportsLocalProjectMounts()) throw new Error(piContainerMountRequirement);
   if (!options.env.OPENAI_API_KEY) throw new Error("Pi Base URL profiles require an OpenAI-compatible API key");
   const modelIndex = argv.indexOf("--model");
   const model = modelIndex >= 0 ? argv[modelIndex + 1] : undefined;
   if (!model) throw new Error("Pi Base URL profiles require a model");
   const baseUrl = new URL(harnessEndpointEnv(DEFINITIONS.pi, configuredBase).MAO_PI_BASE_URL);
   if (baseUrl.pathname === "/") baseUrl.pathname = "/v1";
-  const sessions = resolve(process.env.FACTORY_ROOT ?? join(harnessControlPlaneRoot, ".factory"), "harness", "pi", "sessions");
-  mkdirSync(sessions, { recursive: true, mode: 0o700 });
-  const home = mkdtempSync(join(tmpdir(), "mao-pi-config-"));
+  const home = mkdtempSync(join(realpathSync(tmpdir()), "mao-pi-config-"));
   const cleanup = () => rmSync(home, { recursive: true, force: true, maxRetries: 3 });
+  const modelsFile = join(home, "models.json");
   try {
-    writeFileSync(join(home, "models.json"), JSON.stringify({
+    writeFileSync(modelsFile, JSON.stringify({
       providers: { openai: { baseUrl: baseUrl.toString().replace(/\/$/, ""), api: "openai-completions", models: [{
         id: model, name: model, reasoning: false, input: ["text"], contextWindow: 128000, maxTokens: 16384,
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       }] } },
-    }), { encoding: "utf8", mode: 0o600 });
+    }), { encoding: "utf8", mode: container ? 0o644 : 0o600 });
+    const env = { PI_CODING_AGENT_DIR: container ? piContainerConfigRoot : home, PI_SKIP_VERSION_CHECK: "1" };
+    if (container) return { env: { ...env, ...(options.network === "egress" ? { NODE_USE_ENV_PROXY: "1" } : {}) }, piModelsFile: modelsFile, cleanup };
+    const sessions = resolve(process.env.FACTORY_ROOT ?? join(harnessControlPlaneRoot, ".factory"), "harness", "pi", "sessions");
+    mkdirSync(sessions, { recursive: true, mode: 0o700 });
+    return { env: { ...env, PI_CODING_AGENT_SESSION_DIR: sessions }, cleanup };
   } catch (error) {
     cleanup();
     throw error;
   }
-  return { env: { PI_CODING_AGENT_DIR: home, PI_CODING_AGENT_SESSION_DIR: sessions, PI_SKIP_VERSION_CHECK: "1" }, cleanup };
 }
 
 function prepareNativeKimiConfig(argv: readonly string[], options: Pick<SpawnOptions, "env" | "containerImage">): TemporaryHarnessConfig | undefined {

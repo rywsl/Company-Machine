@@ -238,7 +238,8 @@ export class OperatorCoordinator {
     const turn = new HarnessTurn(profile.sessionTimeoutSeconds);
     this.turns.set(unitRun.id, turn);
     const cli = new OfficialCliTransport(definition, turn.ownCliProcess(this.options.spawn), this.options.store.clock);
-    const acp = useAcp ? new AcpTransport(definition, turn.ownProcess(this.options.acpSpawn ?? this.options.spawn ?? defaultAcpSpawn)) : undefined;
+    const acpSpawn: AcpSpawn = this.options.acpSpawn ?? this.options.spawn ?? defaultAcpSpawn;
+    const acp = useAcp ? new AcpTransport(definition, turn.ownProcess(acpSpawn)) : undefined;
     const transport = acp && definition.id === "kimi-code" ? withKimiCliFallback(acp, cli) : acp ?? cli;
     const outputIds = new Set(unitRun.outputs);
     const credentials: Record<string, string> = Object.create(null);

@@ -62,7 +62,7 @@ O passo a passo em [docs/pt-BR/getting-started.md](docs/pt-BR/getting-started.md
 
 ### Pré-requisitos
 
-- **Bun 1.3.14** for the active control plane
+- **Bun 1.4.5** for the active control plane
 - **Docker** (opcional): necessário para o provedor de sandbox padrão `docker` e para os níveis de teste com Docker. Tudo neste README também funciona com `--provider local`.
 - **Um agente CLI** (opcional): Claude Code ou Codex para estações reais. Os testes usam um agente falso roteirizado no lugar.
 

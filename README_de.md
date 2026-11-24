@@ -62,7 +62,7 @@ Die Schritt-für-Schritt-Anleitung in [docs/de/getting-started.md](docs/de/getti
 
 ### Voraussetzungen
 
-- **Bun 1.3.14** for the active control plane
+- **Bun 1.4.5** for the active control plane
 - **Docker** (optional): nötig für den Standard-Sandbox-Provider `docker` und die Docker-Teststufen. Alles in dieser README funktioniert auch mit `--provider local`.
 - **Eine Agenten-CLI** (optional): Claude Code oder Codex für echte Stationen. Die Tests verwenden stattdessen einen geskripteten Fake-Agenten.
 

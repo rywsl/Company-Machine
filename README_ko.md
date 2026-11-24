@@ -62,7 +62,7 @@
 
 ### 사전 준비
 
-- **Bun 1.3.14** for the active control plane
+- **Bun 1.4.5** for the active control plane
 - **Docker**(선택): 기본 `docker` 샌드박스 프로바이더와 Docker 테스트 계층에 필요합니다. 이 README의 내용은 모두 `--provider local`로도 동작합니다.
 - **에이전트 CLI**(선택): 실제 스테이션에는 Claude Code 또는 Codex를 씁니다. 테스트는 그 대신 스크립트형 가짜 에이전트를 사용합니다.
 
