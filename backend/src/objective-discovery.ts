@@ -3,9 +3,10 @@ import { FactoryError } from "./legacy/errors";
 import { canonicalBytes, canonicalJson, digestBytes, RandomIds, utcIso, type Clock } from "./legacy/foundation";
 import type { Snapshot } from "./legacy/snapshot";
 import { ObjectiveContractAuthority } from "./objective-authority";
+import { ObjectiveBudgetLedger, objectiveWrite } from "./objective-budget";
 import type { BlobProvider } from "./providers";
 import { buildInClause } from "./sql";
-import type { AsyncStateDatabase } from "./state-database";
+import { asyncTableColumns, type AsyncStateDatabase } from "./state-database";
 
 type DueGrant = { id: string; asset_id: string; grant_json: string; standards: string; next_due_at: string; active_cycle: string | null };
 type DiscoveryGrant = { agents: string[]; lines: string[]; every_s: number; expires_at: string; max_cycle_s: number;
@@ -87,11 +88,11 @@ export class ObjectiveDiscovery {
         return;
       }
       const lines = buildInClause(grant.lines);
-      const samples = await db.query<{ id: string | null; line: string | null; epoch: string | null; state: string | null; watermark: number }>(`WITH sample AS (
-        SELECT id,line,epoch,state,updated_at FROM runs
+      const samples = await db.query<{ id: string | null; line: string | null; epoch: string | null; state: string | null; outputs: string | null; watermark: number }>(`WITH sample AS (
+        SELECT id,line,epoch,state,outputs,updated_at FROM runs
         WHERE line IN (${lines.sql}) AND state IN ('SUCCEEDED','FAILED','CANCELLED') AND sink_mode<>'dry-run'
         ORDER BY updated_at DESC,id LIMIT 25
-      ) SELECT sample.id,sample.line,sample.epoch,sample.state,event_watermark.watermark FROM
+      ) SELECT sample.id,sample.line,sample.epoch,sample.state,sample.outputs,event_watermark.watermark FROM
         (SELECT COALESCE(MAX(seq),0) AS watermark FROM events) AS event_watermark LEFT JOIN sample ON 1=1
         ORDER BY sample.updated_at DESC,sample.id`).all(...lines.params);
       const watermark = Number(samples[0]?.watermark ?? 0);
@@ -110,9 +111,23 @@ export class ObjectiveDiscovery {
       for (const { id: runId } of observation.evidence) {
         await db.query("INSERT INTO asset_edges (asset_id,kind,ref_id) VALUES (?,?,?)").run(observationId, "run", runId);
       }
+      const inputIds = [...new Set(samples.flatMap(({ outputs }) => outputs ? Object.values(JSON.parse(outputs) as Record<string, string[]>).flat() : []))].slice(0, 100);
+      const inputFilter = buildInClause(inputIds);
+      const availableInputs = inputIds.length ? await db.query<{ id: string; type: string }>(`SELECT id,type FROM beans WHERE id IN (${inputFilter.sql}) AND sealed=1 AND expired_at IS NULL ORDER BY id`).all(...inputFilter.params) : [];
+      const workerLines = snapshot.keys("Agent").map((key) => snapshot.doc(key))
+        .filter(({ metadata }) => metadata.name !== "foreman" && (metadata.lifecycle ?? "active") === "active" && grant.agents.includes(metadata.name))
+        .sort((a, b) => Number(b.metadata.version) - Number(a.metadata.version));
+      const latest = new Map<string, string[]>();
+      for (const worker of workerLines) {
+        if (latest.has(worker.metadata.name)) continue;
+        const authorized = (worker.spec.lines ?? []).map((line: string) => snapshot.key("Line", line)).filter((line: string) => grant.lines.includes(line));
+        latest.set(worker.metadata.name, authorized);
+      }
       const context = { epoch: snapshot.epoch, standards: JSON.parse(standards), observation_scope: document.data.observation_scope,
         intent: document.data.intent, objective_asset_id: live.asset_id, review_every_s: grant.every_s,
-        lines: grant.lines, recent_runs: recent, observation_asset: observationId };
+        lines: grant.lines, recent_runs: recent, observation_asset: observationId,
+        available_inputs: availableInputs.map(({ id, type }) => ({ id, type })),
+        worker_lines: Object.fromEntries(latest) };
       await db.query("INSERT INTO objective_cycles (id,objective_id,number,state,checks,evidence,watermark,context,created_at) VALUES (?,?,?,?,?,?,?,?,?)")
         .run(id, live.id, Number(prior) + 1, "discovering", "[]", "{}", watermark, canonicalJson(context), at);
       await db.query("UPDATE objectives SET active_cycle=?,updated_at=? WHERE id=?").run(id, at, live.id);
@@ -123,22 +138,42 @@ export class ObjectiveDiscovery {
   private async closeExpired(at: string) {
     const active = await this.db.query<DueGrant>(`SELECT id,asset_id,grant_json,standards,next_due_at,active_cycle FROM objectives
       WHERE active_cycle IS NOT NULL ORDER BY id`).all();
-    for (const { id } of active) await this.db.transaction(async (db) => {
+    if (!active.length) return;
+    const hasDispatches = (await asyncTableColumns(this.db, "objective_dispatches")).size > 0;
+    const budget = hasDispatches ? await ObjectiveBudgetLedger.open(this.db, this.clock) : undefined;
+    for (const { id } of active) await objectiveWrite(this.db, async (db) => {
+      await db.query('UPDATE epoch_pointers SET "commit"="commit" WHERE name=?').run("active");
+      const epoch = await db.query<{ commit: string }>('SELECT "commit" FROM epoch_pointers WHERE name=?').get("active");
       await db.query("UPDATE objectives SET state=state WHERE id=?").run(id);
       const current = await db.query<{ state: string; grant_json: string; active_cycle: string | null }>("SELECT state,grant_json,active_cycle FROM objectives WHERE id=?").get(id);
       if (!current?.active_cycle) return;
-      const cycle = await db.query<{ state: string; created_at: string }>("SELECT state,created_at FROM objective_cycles WHERE id=? AND objective_id=?").get(current.active_cycle, id);
-      if (!cycle || cycle.state !== "discovering") return;
+      const cycle = await db.query<{ state: string; created_at: string; context: string; plan_asset: string | null }>(
+        "SELECT state,created_at,context,plan_asset FROM objective_cycles WHERE id=? AND objective_id=?",
+      ).get(current.active_cycle, id);
+      if (!cycle || (cycle.state !== "discovering" && cycle.state !== "executing")) return;
       const grant = JSON.parse(current.grant_json) as DiscoveryGrant;
       const expired = grant.expires_at <= at;
       const stopped = current.state === "revoked" || expired;
+      const stale = epoch?.commit !== JSON.parse(cycle.context).epoch;
       const elapsed = Date.parse(at) - Date.parse(cycle.created_at);
-      if (!stopped && (current.state === "paused" || elapsed < grant.max_cycle_s * 1_000)) return;
-      const reason = stopped ? "authorization_stopped" : "discovery_timeout";
-      await db.query("UPDATE objective_cycles SET state='failed',checks=?,finished_at=? WHERE id=? AND objective_id=? AND state='discovering'")
-        .run(canonicalJson([{ reason }]), at, current.active_cycle, id);
+      if (!stopped && !stale && (current.state === "paused" || elapsed < grant.max_cycle_s * 1_000)) return;
+      const reason = stopped ? "authorization_stopped" : stale ? "standards_stale" : cycle.state === "executing" ? "execution_timeout" : "discovery_timeout";
+      const state = stopped ? (expired && current.state !== "revoked" ? "expired" : current.state) : stale ? "paused" : current.state;
+      let interval = grant.every_s;
+      if (cycle.state === "executing" && budget) {
+        await db.query(`UPDATE objective_dispatches SET state='failed',owner=NULL,claim_until=NULL
+          WHERE cycle_id=? AND state IN ('pending','claimed') AND NOT EXISTS (
+            SELECT 1 FROM run_requests WHERE run_requests.cycle_id=objective_dispatches.cycle_id AND run_requests.task_id=objective_dispatches.task_id
+          )`).run(current.active_cycle);
+        await budget.finish(id, "objective-closeout:" + current.active_cycle, "release", 0, db);
+        const plan = await db.query<{ document: string }>("SELECT document FROM asset_records WHERE id=?").get(cycle.plan_asset);
+        const review = plan && JSON.parse(plan.document).data?.review_after_s;
+        if (Number.isSafeInteger(review) && review >= grant.every_s && review <= 86_400) interval = review;
+      }
+      await db.query("UPDATE objective_cycles SET state='failed',checks=?,finished_at=? WHERE id=? AND objective_id=? AND state=?")
+        .run(canonicalJson([{ reason }]), at, current.active_cycle, id, cycle.state);
       await db.query("UPDATE objectives SET state=?,active_cycle=NULL,reason=?,next_due_at=?,updated_at=? WHERE id=?")
-        .run(expired && current.state !== "revoked" ? "expired" : current.state, reason, utcIso(new Date(Date.parse(at) + grant.every_s * 1_000)), at, id);
+        .run(state, reason, utcIso(new Date(Date.parse(at) + interval * 1_000)), at, id);
     });
   }
 }

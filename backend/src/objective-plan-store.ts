@@ -5,6 +5,7 @@ import { canonicalBytes, canonicalJson, digestBytes, utcIso } from "./legacy/fou
 import type { Snapshot } from "./legacy/snapshot";
 import { ObjectiveContractAuthority } from "./objective-authority";
 import { ObjectiveBudgetLedger } from "./objective-budget";
+import { ObjectiveTaskDispatchStore, type ObjectiveWorkerBinding } from "./objective-dispatch";
 import { validateObjectivePlan, type ObjectivePlanContext } from "./objective-plan";
 import { insertIgnore } from "./sql";
 import type { AsyncStateDatabase } from "./state-database";
@@ -61,9 +62,11 @@ function cycleResult(cycle: CycleRow, target: ObjectiveRow) {
     plan_asset: cycle.plan_asset, checks: JSON.parse(cycle.checks), evidence: JSON.parse(cycle.evidence), next_due_at: target.next_due_at };
 }
 
-export async function commitObjectivePlan(store: AsyncBusinessStore, snapshot: Snapshot, claim: Claim, input: unknown, closeoutBoundUsd: number | null) {
+export async function commitObjectivePlan(store: AsyncBusinessStore, snapshot: Snapshot, claim: Claim, input: unknown, closeoutBoundUsd: number | null,
+  validateWorker?: (snapshot: Snapshot, worker: ObjectiveWorkerBinding) => void, foremanProfileDigest?: string) {
   const assets = await ObjectiveContractAuthority.open(store.db, store.clock);
   const budget = await ObjectiveBudgetLedger.open(store.db, store.clock);
+  const dispatches = closeoutBoundUsd === null ? undefined : await ObjectiveTaskDispatchStore.open(store.db, store.clock);
   return store.transaction(async (db) => {
     await db.query('UPDATE epoch_pointers SET "commit"="commit" WHERE name=?').run("active");
     const active = await db.query<{ epoch: string }>('SELECT "commit" AS epoch FROM epoch_pointers WHERE name=?').get("active");
@@ -120,8 +123,11 @@ export async function commitObjectivePlan(store: AsyncBusinessStore, snapshot: S
     }
     const work = plan.data.disposition === "work";
     if (work) {
-      if (closeoutBoundUsd === null) forbidden(cycle.id, "objective-dispatch-unavailable");
+      if (closeoutBoundUsd === null || !dispatches || !validateWorker) forbidden(cycle.id, "objective-dispatch-unavailable");
       await budget.reserve(target.id, "objective-closeout:" + cycle.id, closeoutBoundUsd, db);
+      for (const task of plan.data.tasks) {
+        await dispatches.stage(db, snapshot, { cycleId: cycle.id, objectiveId: target.id, planAsset: validated.id, grant }, task, validateWorker);
+      }
     }
     await db.query(insertIgnore(db.dialect ?? "sqlite", "asset_records", ["id", "document", "by_actor", "created_at"], ["id"]))
       .run(validated.id, canonicalJson(plan), "foreman", at);
@@ -130,8 +136,9 @@ export async function commitObjectivePlan(store: AsyncBusinessStore, snapshot: S
     for (const id of plan.beans) await db.query(edgeInsert).run(validated.id, "bean", id);
     for (const reference of plan.evidence) await db.query(edgeInsert).run(validated.id, reference.kind, reference.id);
     const state = work ? "executing" : plan.data.disposition;
-    await db.query("UPDATE objective_cycles SET state=?,plan_asset=?,finished_at=? WHERE id=? AND state='discovering'")
-      .run(state, validated.id, work ? null : at, cycle.id);
+    await db.query("UPDATE objective_cycles SET state=?,plan_asset=?,finished_at=?,context=? WHERE id=? AND state='discovering'")
+      .run(state, validated.id, work ? null : at,
+        work && foremanProfileDigest ? canonicalJson({ ...context, foreman_profile_digest: foremanProfileDigest }) : cycle.context, cycle.id);
     const nextDue = work ? target.next_due_at : utcIso(new Date(Date.parse(at) + plan.data.review_after_s * 1_000));
     if (!work) await db.query("UPDATE objectives SET active_cycle=NULL,reason=?,next_due_at=?,updated_at=? WHERE id=?")
       .run(state, nextDue, at, target.id);

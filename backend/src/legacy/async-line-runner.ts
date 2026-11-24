@@ -336,6 +336,14 @@ export class AsyncLineRunner {
         const jobs = new AsyncJobRepository(db, this.clock, this.ids);
         const job = await jobs.create({ station: node.station, epoch: run.epoch,
           inputs, params, runValue, phase: proposal ? "propose" : "execute", proposalOnly });
+        if (run.trigger.on === "objective") {
+          const origin = await db.query<{ objective_id: string; cycle_id: string; task_id: string }>(
+            "SELECT objective_id,cycle_id,task_id FROM execution_origins WHERE kind='run' AND execution_id=?",
+          ).get(run.id);
+          if (!origin) throw new FactoryError("RUN_STATE_INVALID", "目标 Run 缺少任务来源", { runId: run.id });
+          await db.query("INSERT INTO execution_origins(kind,execution_id,objective_id,cycle_id,task_id,parent_kind,parent_id) VALUES (?,?,?,?,?,?,?)")
+            .run("job", job.id, origin.objective_id, origin.cycle_id, origin.task_id, "run", run.id);
+        }
         await runs.submitNode(run.id, node.id, { params, reservedUsd: node.budgetUsd, jobId: job.id });
         if (material) await new AsyncJobCache(db, this.clock, this.ids, jobs).bind(job.id, material);
         if (this.execution) await new AsyncSchedulerRepository(db, this.clock, this.ids).enqueue([{ ...job, line: run.line }]);
