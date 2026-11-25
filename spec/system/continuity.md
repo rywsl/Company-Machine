@@ -122,6 +122,8 @@ Bun 的宿主 CLI 持久化版本化授权和控制状态。授权固定契约�
 
 配置固定镜像且明确断网的 Foreman profile 时，恢复泵为当前发现周期建立持久收件项。专用轮次使用冻结观察和现有授权创建计划，模型输出经过认领校验和引用准入。`idle` 或 `blocked` 安排下次复查，已有计划可在原轮次接管后回显。离线 `work` 与受约束的任务信封同事务保存。Worker 使用登记的 Agent、允许模型及预加载的固定 Harness 镜像，断网执行，只能提交计划中的原产线和原物料。该入口当前接受断网、逐 Job 的脚本 Transform 和 Converter 工位，要求产线声明费用上界，关闭缓存。Run、Job 与派工的来源由控制面落库。所有任务终态后，由固定 Foreman 选择 Job 引用，控制面按已授权的 MRL 契约及当次 Gate 封存事实评价、保存证据并安排下一周期。付费 Harness、服务工位、通用常驻 Agent MCP 和产品实证仍沿用下文完整契约。
 
+离线 Kimi Code Worker 可在 `OperatorRuntime.spec.invoke.mcp.format` 声明 `kimi-acp-run-start`。此入口要求本地 Linux 容器、预加载的固定镜像和镜像内 `/usr/local/bin/node`。控制面为该轮次提供独立 stdio MCP `factory`，只公开无参 `run_start`。ACP 只对已建立的会话中 `mcp__factory__run_start` 的新调用选择 `approve_once`。每次批准只提供一次调用许可。宿主从可信任务信封补齐参数，并在事务中验证现有认领和授权。该会话中已准入的调用可使用新的单次许可回显同一个 Run ID，包括 Run 已结算时。其他离线 Worker 保留 JSON 输出入口。
+
 ## 4. 数据格式
 
 ### 4.1 配置与迁移

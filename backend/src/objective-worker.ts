@@ -9,6 +9,7 @@ import { canonicalJson, randomUuid } from "./legacy/foundation";
 import type { Snapshot } from "./legacy/snapshot";
 import { isOfflineObjectiveProfile } from "./objective-discovery";
 import { ObjectiveTaskDispatchStore, type ObjectiveWorkerBinding } from "./objective-dispatch";
+import { objectiveWorkerMcpFormat, openObjectiveWorkerMcp } from "./objective-worker-mcp";
 import type { BlobProvider } from "./providers";
 
 const leaseSeconds = 610;
@@ -65,16 +66,38 @@ export class OfflineObjectiveWorkers {
       const turn = entry.turn = new HarnessTurn(Math.max(1, seconds));
       try {
         const profile = offlineObjectiveWorkerProfile(snapshot, assignment.worker);
-        const output = await runOfflineObjectiveHarness(turn, profile, canonicalJson({
+        const task = canonicalJson({
           task: assignment.task, plan_asset: assignment.plan_asset, cycle_id: assignment.cycle_id,
           agent: assignment.worker.agent_key, charter: snapshot.doc(assignment.worker.agent_key).spec.charter,
-        }), "你正在处理已授权的目标任务。读取任务中的固定产线和物料。确认按原参数提交时仅输出 {\"action\":\"run_start\"}。无法执行时仅输出 {\"action\":\"blocked\"}。", this.options);
+        });
+        const startAssignedRun = () => dispatches.startRun(snapshot, claim, {
+          line: assignment.task.line, inputs: assignment.task.inputs, requestKey: assignment.message_id,
+        });
+        const runtime = snapshot.doc(assignment.worker.runtime_key);
+        if (runtime.spec.invoke?.mcp?.format === objectiveWorkerMcpFormat) {
+          if (profile.runtime !== "kimi-code") throw new Error("Objective Worker MCP requires Kimi Code");
+          const mailbox = openObjectiveWorkerMcp(async () => {
+            if (this.closed || !await enabled() || this.closed) throw new Error("Objective Worker is unavailable");
+            return (await startAssignedRun()).id;
+          });
+          try {
+            await runOfflineObjectiveHarness(turn, profile, task,
+              "你正在处理已授权的目标任务。确认开工时调用 factory 的 run_start，无须传参。工具会使用当前任务的固定产线和物料。无法开工时直接说明原因。",
+              this.options, mailbox);
+          } finally {
+            await mailbox.close();
+          }
+          if (!mailbox.started() && !this.closed) await dispatches.fail(snapshot, claim);
+          return;
+        }
+        const output = await runOfflineObjectiveHarness(turn, profile, task,
+          "你正在处理已授权的目标任务。读取任务中的固定产线和物料。确认按原参数提交时仅输出 {\"action\":\"run_start\"}。无法执行时仅输出 {\"action\":\"blocked\"}。", this.options);
         if (this.closed || !await enabled()) return;
         if (canonicalJson(output) !== '{"action":"run_start"}') {
           await dispatches.fail(snapshot, claim);
           return;
         }
-        await dispatches.startRun(snapshot, claim, { line: assignment.task.line, inputs: assignment.task.inputs, requestKey: assignment.message_id });
+        await startAssignedRun();
       } catch (error) {
         if (this.closed) return;
         await dispatches.fail(snapshot, claim);
