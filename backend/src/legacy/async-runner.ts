@@ -15,7 +15,7 @@ import { digestFile, parseDuration, utcIso } from "./foundation";
 import { Gate, type GateReport } from "./gate";
 import { terminalStates, type Job, type JobState } from "./jobs";
 import { Instances, instanceConfig } from "./instances";
-import { ServiceGateway } from "./service-gateway";
+import { ServiceGateway, unavailableServiceOperator } from "./service-gateway";
 import type { Snapshot } from "./snapshot";
 import { runStationAttempt, stationAttemptPath, stationHarvestRequest, stationPreflight, type StationInputs } from "./station-attempt";
 import { paramsValue } from "./values";
@@ -51,9 +51,21 @@ export class AsyncRunner {
     const job = await this.options.jobs.get(jobId);
     if (terminalStates.has(job.state)) return job;
     if (job.epoch !== snapshot.epoch) throw new FactoryError("EPOCH_MISMATCH", "任务快照不匹配", { jobId });
-    if (ownership) await this.options.jobs.db.transaction(ownership);
     const station = snapshot.spec(job.station);
     const machine = snapshot.spec(snapshot.key("Machine", station.machine));
+    const error = unavailableServiceOperator(snapshot, job.station, station, machine.form);
+    if (error) {
+      return this.options.jobs.db.transaction(async (db) => {
+        await ownership?.(db);
+        signal?.throwIfAborted();
+        const jobs = new AsyncJobRepository(db, this.options.jobs.clock, this.options.jobs.ids);
+        const current = await jobs.get(jobId);
+        if (terminalStates.has(current.state)) return current;
+        if (current.state === "AWAITING_APPROVAL" || current.state === "AWAITING_FOREMAN") await jobs.transition(jobId, "FAILED", { error });
+        return jobs.transition(jobId, "DEAD", { error });
+      });
+    }
+    if (ownership) await this.options.jobs.db.transaction(ownership);
     let instances = this.options.instances;
     if (!instances && instanceConfig(machine).mode !== "once") {
       instances = await this.getInstances(this.activeInstanceSnapshot ?? snapshot);

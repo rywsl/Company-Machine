@@ -12,7 +12,7 @@ import { appendJobEvent, JobStore, terminalStates, type Job, type JobPhase } fro
 import { recordPlanResolutions } from "./plan-resolutions";
 import { RunStore } from "./runs";
 import type { RunPlan } from "./runplan";
-import { ServiceGateway } from "./service-gateway";
+import { ServiceGateway, unavailableServiceOperator } from "./service-gateway";
 import { Instances } from "./instances";
 import type { Snapshot } from "./snapshot";
 import { paramsValue } from "./values";
@@ -123,10 +123,11 @@ export class Runner {
     if (terminalStates.has(job.state)) return job;
     if (job.epoch !== this.snapshot.epoch) throw new FactoryError("EPOCH_MISMATCH", "Job snapshot does not match", { jobId: id });
     const station = this.snapshot.spec(job.station);
+    const machine = this.snapshot.key("Machine", station.machine);
+    const form = this.snapshot.spec(machine).form;
+    const error = unavailableServiceOperator(this.snapshot, job.station, station, form);
     if (station.role === "source") {
-      const machine = this.snapshot.key("Machine", station.machine);
-      const form = this.snapshot.spec(machine).form;
-      if (form === "service" && !this.options.gateway) {
+      if (form === "service" && !this.options.gateway && !error) {
         throw new FactoryError("FORM_UNSUPPORTED", "Source 工位不支持服务型机器", { station: job.station, machine, form });
       }
     }
@@ -136,6 +137,14 @@ export class Runner {
     this.jobs.acquireExecution(id);
 
     try {
+      if (error) {
+        return this.context.db.transaction(() => {
+          const current = this.jobs.get(id);
+          if (terminalStates.has(current.state)) return current;
+          if (current.state === "AWAITING_APPROVAL" || current.state === "AWAITING_FOREMAN") this.jobs.transition(id, "FAILED", { error });
+          return this.jobs.transition(id, "DEAD", { error });
+        }).immediate();
+      }
       return await this.runLoop(this.jobs.get(id));
     } finally {
       this.jobs.releaseExecution(id);

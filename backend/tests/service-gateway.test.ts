@@ -2,14 +2,14 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CounterIds, FakeClock, LocalProvider, loadSnapshot, Snapshot } from "../src/legacy";
+import { Context, CounterIds, FakeClock, LocalProvider, loadSnapshot, Runner, Snapshot } from "../src/legacy";
 import { AsyncApprovalRepository } from "../src/legacy/async-approvals";
 import { AsyncReceiptRepository } from "../src/legacy/async-receipts";
 import { AsyncJobRepository } from "../src/legacy/async-repositories";
 import { AsyncRunner } from "../src/legacy/async-runner";
 import { AsyncWarehouse } from "../src/legacy/async-warehouse";
 import { FactoryError } from "../src/legacy/errors";
-import { mcpManifest, openapiToTools } from "../src/legacy/service-gateway";
+import { mcpManifest, openapiToTools, ServiceGateway } from "../src/legacy/service-gateway";
 import { AsyncProviderStateDatabase } from "../src/state-database";
 import { BunSqliteStateProvider } from "../src/storage-bun-sql";
 import type { SandboxSpec } from "../runtime/podman";
@@ -55,6 +55,7 @@ test("AsyncRunner fetches a service workspace file through factoryctl and fences
   let source = "/workspace/generated/note.txt";
   let submissions = 0;
   let urlReads = 0;
+  let sandboxOpens = 0;
   const supplier = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
     switch (new URL(request.url).pathname) {
       case "/openapi.json": return Response.json({ openapi: "3.0.3", paths: {} });
@@ -69,6 +70,7 @@ test("AsyncRunner fetches a service workspace file through factoryctl and fences
   const ids = new CounterIds();
   class WorkspaceProvider extends LocalProvider {
     async open(spec: SandboxSpec) {
+      sandboxOpens++;
       const workspace = spec.mounts.find(({ target }) => target === "/workspace");
       const output = spec.mounts.find(({ target }) => target === "/factory/out");
       if (workspace && output) {
@@ -93,10 +95,11 @@ test("AsyncRunner fetches a service workspace file through factoryctl and fences
     const snapshot = new Snapshot(base.root, base.epoch, docs, base.result);
     const jobs = await AsyncJobRepository.open(db, clock, ids);
     const warehouse = await AsyncWarehouse.open(root, db, clock, ids);
+    const provider = new WorkspaceProvider({ "count-text": [Bun.argv[0], join(import.meta.dir, "../../tests/fakes/tools/count_text.ts")] });
     const runner = new AsyncRunner({
       root, jobs, warehouse, approvals: await AsyncApprovalRepository.open(db, clock, ids),
       receipts: await AsyncReceiptRepository.open(db, clock, ids),
-      provider: new WorkspaceProvider({ "count-text": [Bun.argv[0], join(import.meta.dir, "../../tests/fakes/tools/count_text.ts")] }),
+      provider,
     });
     const run = async () => runner.run((await jobs.create({ station, epoch: snapshot.epoch, inputs: {}, params: {} })).id, snapshot);
     const sealedText = async () => {
@@ -118,6 +121,27 @@ test("AsyncRunner fetches a service workspace file through factoryctl and fences
     expect(await sealedText()).toBe("from URL\n");
     expect(urlReads).toBe(1);
     expect(submissions).toBe(6);
+
+    docs[station].spec.operator = { runtime: "fake-agent@1", model: "fake-model-1", tools: ["submitTask", "pollTask"] };
+    docs[snapshot.key("OperatorRuntime", "fake-agent@1")].spec.invoke.mcp = { format: "claude-json", flag: "--mcp-config" };
+    machine.runtime.instance = "resident";
+    const priorOpens = sandboxOpens;
+    const unavailable = { state: "DEAD", attempt: 1, error: {
+      code: "SERVICE_AGENT_OPERATOR_UNAVAILABLE", detail: { station, runtime: "OperatorRuntime:fake-agent@1" },
+    } };
+    expect(await run()).toMatchObject(unavailable);
+    await runner.reconcileInstances(snapshot);
+    expect(sandboxOpens).toBe(priorOpens);
+    expect(submissions).toBe(6);
+
+    const local = Context.open(join(root, "synchronous"), { clock, ids });
+    try {
+      const synchronous = new Runner(local, snapshot, provider, { gateway: new ServiceGateway(local, snapshot) });
+      const job = synchronous.jobs.create({ station, epoch: snapshot.epoch, inputs: {}, params: {} });
+      expect(await synchronous.run(job.id)).toMatchObject(unavailable);
+      expect(sandboxOpens).toBe(priorOpens);
+      expect(submissions).toBe(6);
+    } finally { local.close(); }
   } finally {
     await db.close();
     supplier.stop();

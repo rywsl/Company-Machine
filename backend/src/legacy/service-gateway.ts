@@ -14,6 +14,17 @@ import { recipeEnv } from "./values";
 
 type LongTask = { submit: { method: string; path: string }; poll: { method: string; path: string }; taskId: string; done: string; fetch: string; pollEvery: number };
 
+export function unavailableServiceOperator(snapshot: Snapshot, stationRef: string, station: Record<string, any>, form: unknown) {
+  if (form !== "service") return;
+  const runtime = snapshot.key("OperatorRuntime", station.operator.runtime);
+  if (snapshot.spec(runtime).kind !== "agent-cli") return;
+  return {
+    code: "SERVICE_AGENT_OPERATOR_UNAVAILABLE",
+    message: "服务型 Agent 工位缺少隔离的 MCP 工具执行路径",
+    detail: { station: stationRef, runtime },
+  };
+}
+
 export type ServiceToolSpec = {
   name: string;
   method: "GET" | "POST" | "PUT" | "DELETE";

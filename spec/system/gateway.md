@@ -166,6 +166,8 @@ factory gateway manifest MACHINE@V [--json]
 
 容器参数仍由 `DockerProvider.build_run_argv` 产生。禁止额外添加 `-p`、`--network host`、`--privileged`。服务端口不映射到宿主。
 
+Bun 的 Service 工位在 `script` 运行时下执行长任务网关流程。声明 `agent-cli` 运行时的 Service 工位在准备沙箱或提交供应商任务前以 `SERVICE_AGENT_OPERATOR_UNAVAILABLE` 结束。启用该组合需要隔离的 MCP 工具执行路径，把授权工具绑定到本次工位和服务操作。
+
 ### 5.2 OpenAPI → 工具
 
 `openapi_to_tools`：
@@ -214,6 +216,7 @@ MCP 进程是随 `factoryctl` 一起装进镜像的标准库脚本，监听容�
 | `SERVICE_TIMEOUT` | poll 超过工位超时仍未 done | `job, polls, timeout_s` |
 | `SERVICE_FAILED` | 响应形状不对、done 求值失败、fetch 指向容器外主机、reset 非 0 | `job, reason` |
 | `MCP_TOOL_DENIED` | 沙箱内调用了清单之外的工具（写入日志与事件；不一定单独抛出） | `tool` |
+| `SERVICE_AGENT_OPERATOR_UNAVAILABLE` | Service 工位声明 `agent-cli` 且缺少隔离的工具执行路径 | `station, runtime` |
 
 M2 的 `FORM_UNSUPPORTED` 保留：网关未安装时仍抛它，`detail` 与 `connectors.md` 相同。
 

@@ -8,6 +8,7 @@ import type { Job } from "./jobs";
 import type { Snapshot } from "./snapshot";
 import { utcIso, type Clock, type IdSource } from "./foundation";
 import { CtlServer, type CtlResponse } from "./factoryctl";
+import { unavailableServiceOperator } from "./service-gateway";
 
 export type InstanceMode = "once" | "pooled" | "resident";
 
@@ -262,6 +263,7 @@ export class Instances {
     for (const station of this.desiredStations(snapshot)) {
       const found = await this.machineForStation(snapshot, station);
       if (!found || found.config.mode !== "resident") continue;
+      if (unavailableServiceOperator(snapshot, station, snapshot.spec(station), found.machine.form)) continue;
       desired.add(station);
       const { machine, config } = found;
       const digest = JSON.stringify({ station, machine, command: config.command });
