@@ -2,6 +2,8 @@
 
 当前 Bun 协议入口为 `bun tools/m17-witness.ts protocol DESTINATION CONFIG`。它启动隔离的工厂 CLI 和控制面，从本次 SQLite 快照核验目标发现及新 Run 事件。配置预检用 `bun tools/m17-witness.ts preflight MODE CONFIG`，`MODE` 可以为 `protocol`、`c10` 或 `matrix`。当前协议报告范围为 `witness_protocol`，正式产品资格及多周期真实见证由 C10 和四格验收继续跟踪。 [协议回归](../backend/tests/m17-witness.test.ts)
 
+正式见证的资源清单使用 `bun tools/m17-live-resources.ts c10 CONFIG` 或 `bun tools/m17-live-resources.ts matrix CONFIG`。命令读取固定提交的 Registry 和 `mao-deployment-1` 常驻部署清单，核对产线实际依赖、凭据引用、产品文件和资格凭据文件。四格模式同时检查厂根独立、领域和运行时交叉配置及冻结产品清单。清单状态表示引用可解析，资格、授权及供应商执行由后续见证核验。 [资源清单](../tools/m17-live-resources.ts)
+
 Linux 本地 Podman 可运行终态协议见证。部署清单使用 `mao-m17-terminal-deployment-1`，沿用协议清单字段，并提供 `foreman` 的 `runtime`、`model` 和预加载镜像摘要 `image`。资料清单使用 `mao-m17-terminal-source-1`，提供 `business_system_name` 和 `input` 的 `line`、`port`、`type`、`name`、`file`。当前覆盖一条授权线和一个任务。该线需公开接口输出，工位使用断网逐 Job 脚本，机器、验证器、Worker 和 Foreman 使用预加载镜像。见证通过 CLI 导入原始资料和执行种子 Run，再由 HTTP 入口配置 Foreman。控制面完成发现、计划、派工、Gate 和领域评价后，`terminal` 段核验已封存产物、合约检查、任务回执和原始终态事件。报告范围为 `witness_protocol`。 [见证入口](../tools/m17-witness.ts)
 
 本页补清2026-11-17现场发现的两类问题：基础使用被完整验收库存混淆；两个live入口只有写blocked和抛异常，没有实际见证执行分支。用户要先使用基础跑单流水线，接入材料优先复用项目和已提供Grok上下文，不要求用户重新搜集已有配置。
