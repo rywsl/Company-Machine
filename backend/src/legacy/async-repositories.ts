@@ -1,7 +1,7 @@
 import type { AsyncStateDatabase } from "../state-database";
 import { assertIdentifier, insertIgnore } from "../sql";
 import { FactoryError } from "./errors";
-import { canonicalJson, type Clock, type IdSource, utcIso } from "./foundation";
+import { canonicalBytes, canonicalJson, digestBytes, type Clock, type IdSource, utcIso } from "./foundation";
 import { ensureEdge, type Job, type JobPhase, type JobState } from "./jobs";
 
 type JobRow = {
@@ -11,6 +11,13 @@ type JobRow = {
   run_value: string | null; idempotency_key: string | null; phase: JobPhase;
   proposal_only: number | string | boolean; timeout_ms: number | null;
 };
+
+const serviceOperationKey = "execute";
+type ServiceOperationState = "prepared" | "submitting" | "submitted" | "polling" | "fetching" | "completed" | "outcome_unknown";
+type ServiceOperation = {
+  state: ServiceOperationState; task_id: string | null; request_digest: string; provider_digest: string;
+};
+type ServiceOutput = { path: string; digest: string };
 
 function decode(row: JobRow): Job {
   return {
@@ -91,6 +98,12 @@ export class AsyncJobRepository {
         id TEXT PRIMARY KEY, seq INTEGER, job_id TEXT NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL, at TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS legacy_sequences (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS service_operations (
+        job_id VARCHAR(255) NOT NULL, operation_key VARCHAR(64) NOT NULL, request_digest VARCHAR(71) NOT NULL,
+        provider_digest VARCHAR(71) NOT NULL, state VARCHAR(32) NOT NULL, idempotency_key VARCHAR(71) NOT NULL,
+        task_id TEXT, outputs TEXT NOT NULL, error TEXT, updated_at VARCHAR(64) NOT NULL,
+        PRIMARY KEY(job_id,operation_key)
+      );
     `;
     // Execute one statement per provider call. Bun.SQL accepts a single
     // statement for PostgreSQL and MySQL, and SQLite remains compatible with
@@ -145,16 +158,101 @@ export class AsyncJobRepository {
     return rows.filter((row) => JSON.parse(row.data).to === state).length;
   }
 
-  async serviceSubmission(jobId: string, attempt: number): Promise<{ started: boolean; taskId?: string }> {
-    const rows = await this.db.query<{ kind: string; data: string }>("SELECT kind,data FROM job_events WHERE job_id=? AND kind IN ('service.submit.started','service.submit') ORDER BY seq DESC").all(jobId);
-    let started = false;
+  private async legacyServiceOperation(jobId: string): Promise<{ state: ServiceOperationState; taskId: string | null }> {
+    const rows = await this.db.query<{ kind: string; data: string }>("SELECT kind,data FROM job_events WHERE job_id=? AND kind IN ('service.submit.started','service.submit') ORDER BY seq").all(jobId);
+    const unmatched = new Map<unknown, number>();
+    const tasks = new Set<string>();
     for (const row of rows) {
       const event = JSON.parse(row.data);
-      if (event.attempt !== attempt) continue;
-      if (row.kind === "service.submit" && typeof event.task_id === "string" && event.task_id) return { started: true, taskId: event.task_id };
-      started = true;
+      const pending = unmatched.get(event.attempt) ?? 0;
+      if (row.kind === "service.submit" && typeof event.task_id === "string" && event.task_id) {
+        tasks.add(event.task_id);
+        if (pending === 1) unmatched.delete(event.attempt);
+        if (pending > 1) unmatched.set(event.attempt, pending - 1);
+      } else {
+        unmatched.set(event.attempt, pending + 1);
+      }
     }
-    return { started };
+    if (unmatched.size || tasks.size > 1) return { state: "outcome_unknown", taskId: null };
+    const taskId = tasks.values().next().value ?? null;
+    return { state: taskId ? "submitted" : "prepared", taskId };
+  }
+
+  async prepareServiceOperation(jobId: string, requestDigest: string, providerDigest: string): Promise<ServiceOperation> {
+    const dialect = this.db.dialect ?? "sqlite";
+    const select = "SELECT state,task_id,request_digest,provider_digest FROM service_operations WHERE job_id=? AND operation_key=?";
+    const sql = dialect === "sqlite" ? select : select + " FOR UPDATE";
+    const operation = await this.db.query<ServiceOperation>(sql).get(jobId, serviceOperationKey);
+    if (operation) {
+      if (operation.request_digest !== requestDigest || operation.provider_digest !== providerDigest) {
+        throw new FactoryError("SERVICE_OPERATION_CONFLICT", "服务操作的请求或供应商配置已变化", { job: jobId });
+      }
+      return operation;
+    }
+    const { state, taskId } = await this.legacyServiceOperation(jobId);
+    const columns = ["job_id", "operation_key", "request_digest", "provider_digest", "state", "idempotency_key", "task_id", "outputs", "error", "updated_at"];
+    await this.db.query(insertIgnore(dialect, "service_operations", columns, ["job_id", "operation_key"]))
+      .run(jobId, serviceOperationKey, requestDigest, providerDigest, state, digestBytes(canonicalBytes([jobId, serviceOperationKey])),
+        taskId, "[]", state === "outcome_unknown" ? canonicalJson({ code: "SERVICE_OUTCOME_UNKNOWN" }) : null, utcIso(this.clock.now()));
+    const stored = await this.db.query<ServiceOperation>(sql).get(jobId, serviceOperationKey);
+    if (!stored || stored.request_digest !== requestDigest || stored.provider_digest !== providerDigest) {
+      throw new FactoryError("SERVICE_OPERATION_CONFLICT", "服务操作无法使用当前请求或供应商配置", { job: jobId });
+    }
+    return stored;
+  }
+
+  async assertServiceAttempt(jobId: string, attempt: number, state: "RUNNING" | "GATING"): Promise<void> {
+    const select = "SELECT id FROM jobs WHERE id=? AND state=? AND attempt=?";
+    const active = await this.db.query(this.db.dialect === "sqlite" || !this.db.dialect ? select : select + " FOR UPDATE").get(jobId, state, attempt);
+    if (!active) throw new FactoryError("SERVICE_OPERATION_CONFLICT", "服务工位尝试已失效", { job: jobId, attempt });
+  }
+
+  async serviceOperationState(jobId: string): Promise<ServiceOperationState | undefined> {
+    return (await this.db.query<{ state: ServiceOperationState }>("SELECT state FROM service_operations WHERE job_id=? AND operation_key=?")
+      .get(jobId, serviceOperationKey))?.state;
+  }
+
+  async serviceOutputCheckpoint(jobId: string): Promise<{ complete: boolean; outputs: ServiceOutput[] } | undefined> {
+    const operation = await this.db.query<{ state: ServiceOperationState; outputs: string }>(
+      "SELECT state,outputs FROM service_operations WHERE job_id=? AND operation_key=? AND task_id IS NOT NULL",
+    ).get(jobId, serviceOperationKey);
+    return operation ? { complete: operation.state === "completed", outputs: JSON.parse(operation.outputs) } : undefined;
+  }
+
+  async hasServiceSubmission(jobId: string): Promise<boolean> {
+    return ((await this.serviceOperationState(jobId)) ?? (await this.legacyServiceOperation(jobId)).state) !== "prepared";
+  }
+
+  async beginServiceSubmission(jobId: string, attempt: number): Promise<boolean> {
+    const updated = await this.db.query("UPDATE service_operations SET state='submitting',updated_at=? WHERE job_id=? AND operation_key=? AND state='prepared'")
+      .run(utcIso(this.clock.now()), jobId, serviceOperationKey);
+    if (!updated.changes) return false;
+    await this.appendEvent(jobId, "service.submit.started", { job: jobId, attempt });
+    return true;
+  }
+
+  async recordServiceTask(jobId: string, attempt: number, taskId: string, endpoint: { method: string; path: string }): Promise<void> {
+    const updated = await this.db.query("UPDATE service_operations SET state='submitted',task_id=?,updated_at=? WHERE job_id=? AND operation_key=? AND state='submitting'")
+      .run(taskId, utcIso(this.clock.now()), jobId, serviceOperationKey);
+    if (!updated.changes) throw new FactoryError("SERVICE_OPERATION_CONFLICT", "服务提交认领已失效", { job: jobId });
+    await this.appendEvent(jobId, "service.submit", { job: jobId, attempt, task_id: taskId, ...endpoint });
+  }
+
+  async markServiceOutcomeUnknown(jobId: string): Promise<void> {
+    const updated = await this.db.query("UPDATE service_operations SET state='outcome_unknown',error=?,updated_at=? WHERE job_id=? AND operation_key=? AND state='submitting'")
+      .run(canonicalJson({ code: "SERVICE_OUTCOME_UNKNOWN" }), utcIso(this.clock.now()), jobId, serviceOperationKey);
+    if (updated.changes) await this.appendEvent(jobId, "service.outcome_unknown", { job: jobId, operation_key: serviceOperationKey });
+  }
+
+  async recordServiceProgress(jobId: string, taskId: string, state: "polling" | "fetching" | "completed", outputs: ServiceOutput[] = []): Promise<void> {
+    const updated = await this.db.query("UPDATE service_operations SET state=?,outputs=?,updated_at=? WHERE job_id=? AND operation_key=? AND task_id=?")
+      .run(state, canonicalJson(outputs), utcIso(this.clock.now()), jobId, serviceOperationKey, taskId);
+    // A repeat poll/fetch can write the same values at the same clock tick.
+    if (!updated.changes) {
+      const row = await this.db.query("SELECT 1 FROM service_operations WHERE job_id=? AND operation_key=? AND task_id=?").get(jobId, serviceOperationKey, taskId);
+      if (!row) throw new FactoryError("SERVICE_OPERATION_CONFLICT", "服务任务 ID 已变化", { job: jobId });
+    }
+    if (state === "completed") await this.appendEvent(jobId, "service.fetch", { job: jobId, count: outputs.length });
   }
 
   async create(input: Pick<Job, "station" | "epoch" | "inputs" | "params" | "runValue" | "idempotencyKey" | "proposalOnly" | "timeoutMs"> & { phase?: JobPhase }): Promise<Job> {

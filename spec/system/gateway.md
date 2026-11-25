@@ -185,7 +185,11 @@ MCP 进程是随 `factoryctl` 一起装进镜像的标准库脚本，监听容�
 5. 从进入 poll 到 `done` 为真的墙钟时间（`clock.monotonic`）超过 `timeout_s` → `SERVICE_TIMEOUT`。job `DEAD`，不重试（与超时的普通工位相同，除非工位自己的 `retries` 允许；那部分仍由 `runner.md` 决定）。
 6. `fetch` 表达式得到 URL 或沙箱内绝对路径的列表。URL 必须是 `http://127.0.0.1:<port>/...` 或机器 service 名的容器内地址。其他主机 → `SERVICE_FAILED`（防止配方把取回指到公网，绕过出网策略）。路径必须在 `/workspace` 或服务自己的数据目录下，由 `factoryctl` 复制到 `/factory/out/<port>/`。
 
-异步 Runner 在取得 `task_id` 后才重试失败的 GET 轮询和取回。每次操作最多执行三次，共享本轮的轮询和取回期限，保持原任务 ID。已确认提交的任务如果耗尽读重试，保留实际读错误并结束该 Job。提交结果未知时继续记录 `SERVICE_OUTCOME_UNKNOWN`，等待对账。
+异步 Runner 在 `service_operations` 中为同一 Job 持久保存一个执行操作。首发前在当前执行认领的事务内写入 `submitting` 和提交事件。收到有效 `task_id` 后持久保存任务 ID，之后才轮询。操作记录标识、渲染请求摘要和供应商配置摘要均跨尝试固定，摘要变更返回 `SERVICE_OPERATION_CONFLICT`。
+
+已确认任务的 GET 轮询和取回每次最多执行三次，共享本轮的读操作期限。按工位策略重试失败或 Gate 拒绝时，下一尝试继续轮询并取回同一任务。取回使用同目录临时文件及原子重命名，记录相对路径和摘要后进入 Gate。旧 Job 可从各尝试的提交事件导入唯一已知任务。已标记发起但没有可确认任务 ID，或历史存在多个任务 ID 时，操作停在 `outcome_unknown`，Job 保存 `SERVICE_OUTCOME_UNKNOWN` 等待对账。现有服务契约尚无可自动对账的供应商幂等协议。
+
+接任者恢复已有下载清单的 `GATING` 工位时校验本地文件。文件缺失、摘要不符或取回中断时，从原任务重新取回后继续同一尝试的 Gate。
 7. 复制完成后 `phase = done`。出厂检验仍由 `Gate.inspect` 做。网关不封存 Bean。
 
 脚本工位走完 1–7 即结束，不启动 operator CLI。agent 工位在容器起来之后还按 `operator.md` 启动 CLI，MCP 清单指向沙箱内适配器；长任务的 submit/poll/fetch 仍由网关状态机执行，不交给模型决定何时算完成。
