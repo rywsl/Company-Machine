@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs";
 import { randomUUID } from "node:crypto";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Context, CounterIds, FakeClock, LocalProvider, Runner, loadSnapshot, Snapshot, terminalStates } from "../src/legacy";
 import type { SandboxSpec } from "../runtime/podman";
@@ -292,8 +293,8 @@ describe("Bun M1 Runner boundary", () => {
     } finally { context.close(); rmSync(root, { recursive: true, force: true }); }
   });
 
-  test("resumes a script Operator after Foreman releases its capability signal", { timeout: 60_000 }, async () => {
-    const root = join("tmp", `legacy-runner-foreman-${randomUUID()}`);
+  test("resumes a script Operator after its capability signal and surfaces a broken mailbox promptly", { timeout: 15_000 }, async () => {
+    const root = mkdtempSync(join(tmpdir(), "legacy-runner-foreman-"));
     const context = Context.open(root, { clock: new FakeClock(), ids: new CounterIds() });
     let signaled = false;
     try {
@@ -319,6 +320,24 @@ describe("Bun M1 Runner boundary", () => {
       const finished = await runner.run(runner.submit("writer@1", { task: input.id }, { topic: "恢复" }).id);
       expect(signaled).toBe(true);
       expect(finished.state).toBe("SEALED");
+
+      class BrokenMailboxProvider extends LocalProvider {
+        async open(spec: SandboxSpec) {
+          const ctl = spec.mounts.find(({ target }) => target === "/factory/ctl");
+          if (ctl) {
+            const responses = join(ctl.source, "responses");
+            renameSync(responses, join(ctl.source, "responses-disabled"));
+            await Bun.write(responses, "not a directory");
+          }
+          return super.open(spec);
+        }
+      }
+      const broken = new Runner(context, snapshot, new BrokenMailboxProvider({
+        "/opt/operator/bin/fake-agent": [Bun.argv[0], "-e", "await Bun.sleep(120_000)", "--"],
+        "count-text": countText,
+      }));
+      const waiting = broken.submit("writer@1", { task: input.id }, { topic: "邮箱失败" });
+      expect(await broken.run(waiting.id)).toMatchObject({ state: "DEAD", error: { code: "CTL_UNAVAILABLE" } });
     } finally {
       context.close();
       rmSync(root, { recursive: true, force: true });

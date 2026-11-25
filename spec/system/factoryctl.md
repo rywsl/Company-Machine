@@ -9,7 +9,7 @@
 
 `backend/src/legacy/factoryctl.ts` 提供 Bun 客户端和宿主 `CtlServer`。 `check` 和 `approval request` 原子写入请求文件后等待对应响应。预检结果通过响应的 `verdict` 传递，审批拒绝或超时以退出码 1 返回。 `budget --json` 优先读取宿主发布的 `budget.json`，否则显示 `job.json` 的上限，并将实际支出和余额显示为空。
 
-`CtlServer` 只扫描协议命名的请求文件，支持历史 8 位和当前 32 位十六进制请求 ID。读取前校验目录和文件类型，单个邮箱文件上限为 1 MiB。Linux 宿主按已打开的目录定位请求和响应，响应目录必须由宿主控制。成功持久化响应后调用可选的 `afterResponse`。 `stop` 可等待，现有轮询和回调结束后返回。
+`CtlServer` 只扫描协议命名的请求文件，支持历史 8 位和当前 32 位十六进制请求 ID。读取前校验目录和文件类型，单个邮箱文件上限为 1 MiB。Linux 宿主按已打开的目录定位请求和响应，响应目录必须由宿主控制。成功持久化响应后调用可选的 `afterResponse`。工位执行同时等待邮箱轮询和 Operator 进程。邮箱故障会结束本次尝试并回收沙箱。 `stop` 可等待，现有轮询和回调结束后返回。
 
 `factoryctl proposal --summary TEXT --cost-usd N --time-s N [--plan PATH]` 校验非负费用和预计时间，再原子写入 `proposal.json`。 `--plan` 读取可选的 JSON 对象并内嵌到方案里。宿主读取方案时拒绝链接和特殊文件。
 
