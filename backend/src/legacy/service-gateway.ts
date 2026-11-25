@@ -269,14 +269,19 @@ export class ServiceGateway {
         if (!fetches.length) throw new FactoryError("SERVICE_FAILED", "服务没有取回产物");
         await operation?.progress(taskId, "fetching");
         const outputPaths = new Set<string>();
-        for (const [index, url] of (fetches as string[]).entries()) {
+        for (const [index, source] of (fetches as string[]).entries()) {
           // Keep the container path POSIX-shaped until LocalProvider maps it
           // to the host mount. Node's Windows `join` would turn this into a
           // drive-relative path and bypass the virtual mount mapping.
           const path = [port, ...(listOutput ? [String(index)] : []), required.length === 1 ? basename(required[0].path) : `output-${index}`].join("/");
-          await readResult(["fetch", "--url", url, "--dest", `/factory/out/${path}`], true);
+          const destination = `/factory/out/${path}`;
+          const args = source.startsWith("/")
+            // Keep file arguments virtual so factoryctl can enforce the mount roots after sandbox entry.
+            ? [`--path=${source}`, `--dest=${destination}`]
+            : ["--url", source, "--dest", destination];
+          await readResult(["fetch", ...args], true);
           outputPaths.add(path);
-          state.fetches.push(url);
+          state.fetches.push(source);
         }
         state.phase = "done";
         await writeState();

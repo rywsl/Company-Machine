@@ -1,6 +1,18 @@
 import { expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { CounterIds, FakeClock, LocalProvider, loadSnapshot, Snapshot } from "../src/legacy";
+import { AsyncApprovalRepository } from "../src/legacy/async-approvals";
+import { AsyncReceiptRepository } from "../src/legacy/async-receipts";
+import { AsyncJobRepository } from "../src/legacy/async-repositories";
+import { AsyncRunner } from "../src/legacy/async-runner";
+import { AsyncWarehouse } from "../src/legacy/async-warehouse";
 import { FactoryError } from "../src/legacy/errors";
 import { mcpManifest, openapiToTools } from "../src/legacy/service-gateway";
+import { AsyncProviderStateDatabase } from "../src/state-database";
+import { BunSqliteStateProvider } from "../src/storage-bun-sql";
+import type { SandboxSpec } from "../runtime/podman";
 
 const document = {
   openapi: "3.0.3",
@@ -33,4 +45,82 @@ test("produces a stable Claude MCP manifest", () => {
   expect(mcpManifest(tools)).toEqual(mcpManifest(tools));
   expect(mcpManifest(tools)).toMatchObject({ mcpServers: { factory: { tools: [{ name: "submitTask", input_schema: { type: "object" } }] } } });
   expect(() => mcpManifest(tools, "unknown")).toThrow("不支持的 MCP manifest 格式");
+});
+
+test("AsyncRunner fetches a service workspace file through factoryctl and fences mount escapes", { timeout: 60_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-service-file-"));
+  const outside = join(root, "outside");
+  mkdirSync(outside);
+  await Bun.write(join(outside, "note.txt"), "outside\n");
+  let source = "/workspace/generated/note.txt";
+  let submissions = 0;
+  let urlReads = 0;
+  const supplier = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+    switch (new URL(request.url).pathname) {
+      case "/openapi.json": return Response.json({ openapi: "3.0.3", paths: {} });
+      case "/submit": submissions++; return Response.json({ id: "task-file" });
+      case "/tasks/task-file": return Response.json({ done: true, source });
+      case "/artifact.txt": urlReads++; return new Response("from URL\n");
+      default: return new Response(null, { status: 404 });
+    }
+  } });
+  const db = AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" }));
+  const clock = new FakeClock();
+  const ids = new CounterIds();
+  class WorkspaceProvider extends LocalProvider {
+    async open(spec: SandboxSpec) {
+      const workspace = spec.mounts.find(({ target }) => target === "/workspace");
+      const output = spec.mounts.find(({ target }) => target === "/factory/out");
+      if (workspace && output) {
+        await Bun.write(join(workspace.source, "generated", "note.txt"), "from workspace\n");
+        if (source === "/workspace/link/note.txt") symlinkSync(outside, join(workspace.source, "link"), "junction");
+        if (source === "/workspace/generated/target-link.txt") {
+          await Bun.write(join(workspace.source, "generated", "target-link.txt"), "must not overwrite\n");
+          symlinkSync(outside, join(output.source, "note"), "junction");
+        }
+      }
+      return super.open(spec);
+    }
+  }
+  try {
+    const base = await loadSnapshot("tests/fixtures/registry-m2");
+    const station = base.key("Station", "service-source@1");
+    const docs = structuredClone(base.docs);
+    const machine = docs[base.key("Machine", base.spec(station).machine)].spec;
+    machine.runtime.service = { name: "127.0.0.1", port: supplier.port };
+    machine.operate = { long_task: { submit: "POST /submit", poll: "GET /tasks/{task_id}", task_id: "/id",
+      done: "response.done == true", fetch: "[response.source]", poll_every: "1s" } };
+    const snapshot = new Snapshot(base.root, base.epoch, docs, base.result);
+    const jobs = await AsyncJobRepository.open(db, clock, ids);
+    const warehouse = await AsyncWarehouse.open(root, db, clock, ids);
+    const runner = new AsyncRunner({
+      root, jobs, warehouse, approvals: await AsyncApprovalRepository.open(db, clock, ids),
+      receipts: await AsyncReceiptRepository.open(db, clock, ids),
+      provider: new WorkspaceProvider({ "count-text": [Bun.argv[0], join(import.meta.dir, "../../tests/fakes/tools/count_text.ts")] }),
+    });
+    const run = async () => runner.run((await jobs.create({ station, epoch: snapshot.epoch, inputs: {}, params: {} })).id, snapshot);
+    const sealedText = async () => {
+      const job = await run();
+      expect(job.state).toBe("SEALED");
+      expect(await jobs.serviceOperationState(job.id)).toBe("completed");
+      const bean = await warehouse.get(job.outputs.note[0]);
+      return Bun.file(await warehouse.ensureLocal(bean.payload[0].digest)).text();
+    };
+    expect(await sealedText()).toBe("from workspace\n");
+    expect(urlReads).toBe(0);
+    for (const rejected of ["/workspace/../outside/note.txt", "/factory/in/note.txt", "/workspace/link/note.txt", "/workspace/generated/target-link.txt"]) {
+      source = rejected;
+      expect(await run()).toMatchObject({ state: "DEAD", error: { code: "SERVICE_FAILED" } });
+    }
+    expect(await Bun.file(join(outside, "note.txt")).text()).toBe("outside\n");
+    expect(urlReads).toBe(0);
+    source = new URL("/artifact.txt", supplier.url).href;
+    expect(await sealedText()).toBe("from URL\n");
+    expect(urlReads).toBe(1);
+    expect(submissions).toBe(6);
+  } finally {
+    await db.close();
+    supplier.stop();
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
 });

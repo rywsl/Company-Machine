@@ -117,9 +117,11 @@ function serviceArguments(argv: string[]): { action: string; method?: string; pa
   const action = argv[0];
   if (!["submit", "poll", "fetch", "openapi"].includes(action)) throw new FactoryError("CLI_USAGE", "service 需要 submit、poll、fetch 或 openapi");
   const result: { action: string; method?: string; path?: string; body?: string; url?: string; dest?: string; out?: string } = { action };
-  for (let index = 1; index < argv.length; index += 2) {
-    const flag = argv[index];
-    const value = argv[index + 1];
+  for (let index = 1; index < argv.length; index += 1) {
+    const argument = argv[index];
+    const split = action === "fetch" && /^--(?:path|dest)=/.test(argument) ? argument.indexOf("=") : -1;
+    const flag = split < 0 ? argument : argument.slice(0, split);
+    const value = split < 0 ? argv[++index] : argument.slice(split + 1);
     if (!value || !["--method", "--path", "--body", "--url", "--dest", "--out"].includes(flag)) throw new FactoryError("CLI_USAGE", "service 参数不合法");
     if (flag === "--method") result.method = value;
     else if (flag === "--path") result.path = value;
@@ -140,7 +142,12 @@ async function serviceCommand(argv: string[]): Promise<void> {
     return;
   }
   const destinationArgument = args.action === "openapi" ? args.out : args.dest;
-  if (!args.url || !destinationArgument) throw new FactoryError("CLI_USAGE", args.action === "openapi" ? "service openapi 需要 --url 和 --out" : "service fetch 需要 --url 和 --dest");
+  if (args.action === "fetch" && args.path && !args.url && destinationArgument) {
+    const bytes = await copyServiceWorkspaceFile(args.path, destinationArgument);
+    process.stdout.write(`${JSON.stringify({ path: args.path, dest: destinationArgument, bytes })}\n`);
+    return;
+  }
+  if (!args.url || !destinationArgument || args.path) throw new FactoryError("CLI_USAGE", args.action === "openapi" ? "service openapi 需要 --url 和 --out" : "service fetch 需要 --url 或 --path，以及 --dest");
   const url = new URL(args.url);
   const base = new URL(serviceBaseUrl());
   if (url.protocol !== base.protocol || url.hostname !== base.hostname || url.port !== base.port) {
@@ -288,6 +295,64 @@ async function stagedWrite(path: string, write: (scratch: string) => void | Prom
     renameSync(scratch, path);
   } finally {
     if (created && existsSync(scratch)) unlinkSync(scratch);
+  }
+}
+
+function serviceFileSegments(path: string, mount: string): string[] {
+  const parts = path.slice(mount.length + 1).split("/");
+  if (!path.startsWith(mount + "/") || !parts.every(pathSegment)) {
+    throw new FactoryError("SERVICE_FAILED", "服务文件路径超出沙箱挂载边界");
+  }
+  return parts;
+}
+
+function openServiceDirectory(path: string, create: boolean): MailboxDirectory {
+  if (!directory(path, create)) throw new Error("服务文件目录不存在");
+  if (process.platform !== "linux") return { path, close() {} };
+  const { O_RDONLY, O_DIRECTORY = 0, O_NOFOLLOW = 0 } = fs.constants;
+  const fd = fs.openSync(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+  if (!fs.fstatSync(fd).isDirectory()) {
+    fs.closeSync(fd);
+    throw new Error("服务文件目录无效");
+  }
+  return { path: "/proc/self/fd/" + fd, close: () => fs.closeSync(fd) };
+}
+
+async function copyServiceWorkspaceFile(source: string, dest: string): Promise<number> {
+  const sourceParts = serviceFileSegments(source, "/workspace");
+  const destParts = serviceFileSegments(dest, "/factory/out");
+  const sourceName = sourceParts.pop()!;
+  const destName = destParts.pop()!;
+  const opened: MailboxDirectory[] = [];
+  const openParent = (root: string, parts: string[], create: boolean) => {
+    let parent = openServiceDirectory(root, false);
+    opened.push(parent);
+    for (const name of parts) {
+      parent = openServiceDirectory(join(parent.path, name), create);
+      opened.push(parent);
+    }
+    return parent.path;
+  };
+  try {
+    const sourcePath = join(openParent(mapPath("/workspace"), sourceParts, false), sourceName);
+    const before = entry(sourcePath);
+    if (!before?.isFile() || before.nlink !== 1) throw new Error("服务源文件必须为普通文件");
+    const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+    const fd = fs.openSync(sourcePath, flags);
+    try {
+      const file = fs.fstatSync(fd);
+      if (!file.isFile() || file.nlink !== 1 || file.dev !== before.dev || file.ino !== before.ino) throw new Error("服务源文件已变化");
+      const target = join(openParent(mapPath("/factory/out"), destParts, true), destName);
+      const prior = entry(target);
+      if (prior && (!prior.isFile() || prior.nlink !== 1)) throw new Error("服务目标必须为普通文件");
+      const pinnedSource = process.platform === "linux" ? "/proc/self/fd/" + fd : sourcePath;
+      await stagedWrite(target, (scratch) => copyFile(pinnedSource, scratch, constants.COPYFILE_EXCL));
+      return file.size;
+    } finally { fs.closeSync(fd); }
+  } catch {
+    throw new FactoryError("SERVICE_FAILED", "无法取回沙箱工作区文件");
+  } finally {
+    for (const item of opened.reverse()) item.close();
   }
 }
 
