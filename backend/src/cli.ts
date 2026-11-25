@@ -18,6 +18,8 @@ import { CliUsageError, isStationScope, runStationCli, stationErrorExit, station
 import { selectedContainerProvider } from "../runtime/selected";
 import { createStorageProviders, probeStorageStatus, storageStatus } from "./storage-factory";
 import { ProviderError, migrateStorage, resolveStorageProviderConfig } from "./storage";
+import { inspectRemoteObjectiveMigration } from "./remote-storage-preflight";
+import { BunMysqlStateProvider, BunPostgresStateProvider } from "./storage-bun-sql";
 import { createAsyncStorageProviders, closeAsyncStorage } from "./storage-factory";
 import { openAsyncBusinessStore } from "./async-db";
 import { acceptAsyncBusinessSystem, createAsyncBusinessPackage, exportAsyncBusinessSystem, exportPortableRegistry, importAsyncBusinessSystem, installPortableRegistry, packageAcceptanceBindings, validatePortableBusinessDocument } from "./async-portability";
@@ -42,7 +44,7 @@ export function usage(scope?: string): string {
   if (scope === "business") return `factory business commands\n  units ID\n  bind ID UNIT --harness ID [--model ID]\n  run ID [--input REF]\n  runs ID\n  improvements ID\n  improvement-plan ID --decision retry|new_run|patch_machine|patch_operator|combined\n  revisions ID\n  controls ID\n  revision-create ID --target-kind machine|operator --target-id ID --patch-summary TEXT\n  control-request ID --target-kind machine|operator --target-id ID --kind patch|restart\n  control-apply ID --control-id ID\n  export ID [--package DEST]\n  verify PACKAGE\n  import PACKAGE --root NEW_ROOT\n  accept ID [--bindings FILE]\n  graph ID [--file PATH]\n  artifact PROJECT_ID --file PATH\n  conversion ID --kind KIND --summary TEXT [--input REF] [--output REF]`;
   if (scope === "foreman") return `factory foreman commands\n  inbox [--limit N]\n  claim ID\n  done ID\n  conversion ls [--status open|in_progress|resolved] [--root PATH]`;
   if (scope === "runtime") return `factory runtime commands\n  status\n  ensure-ready\n  doctor [--image DIGEST]`;
-  if (scope === "storage") return `factory storage commands\n  status [--json]\n  verify [--json]\n  migrate [--dry-run] [--json] [--root PATH]`;
+  if (scope === "storage") return `factory storage commands\n  status [--json]\n  verify [--json]\n  migrate [--dry-run] [--json] [--root PATH]\n  migrate --source postgres|mysql --dry-run [--json]`;
   if (scope === "platform") return `factory platform commands\n  backup create DEST [--root ROOT]\n  backup verify DEST\n  backup restore DEST --root ROOT`;
   if (scope === "registry") return "factory registry check PATH [--json] [--strict]";
   return `factory-bun commands\n  web\n  serve\n  status\n  runtime status\n  runtime ensure-ready\n  runtime doctor [--image REPOSITORY@sha256:DIGEST]\n  project register --repo URL [--name NAME] [--system ID]\n  project intake --name NAME [--repo URL | --folder PATH | --file-ref REF]\n  project secret request PROJECT --name KEY --purpose PURPOSE\n  business units ID\n  business bind ID UNIT --harness ID [--model ID]\n  business run ID [--input REF]\n  business runs ID\n  business improvements ID\n  business improvement-plan ID --decision retry|new_run|patch_machine|patch_operator|combined\n  business revisions ID\n  business controls ID\n  business revision-create ID --target-kind machine|operator --target-id ID --patch-summary TEXT\n  business control-request ID --target-kind machine|operator --target-id ID --kind patch|restart\n  business control-apply ID --control-id ID\n  business export ID [--package DEST]\n  business verify PACKAGE\n  business import PACKAGE --root NEW_ROOT\n  business accept ID [--bindings FILE]\n  platform backup create DEST [--root ROOT]\n  platform backup verify DEST\n  platform backup restore DEST --root ROOT\n  business graph ID [--file PATH]\n  business artifact PROJECT_ID --file PATH\n  business conversion ID --kind KIND --summary TEXT [--input REF] [--output REF]\n  registry check PATH [--json] [--strict]\n  bean help\n  job help\n  foreman inbox [--limit N]\n  foreman claim ID\n  foreman done ID\n  talk send TEXT\n  talk reply TEXT --turn-id ID`;
@@ -539,6 +541,31 @@ async function runStorageCommand(args: string[]): Promise<number> {
   const json = args.includes("--json");
   if (!operation || operation === "help" || operation === "--help") { console.log(usage("storage")); return 0; }
   if (!["status", "verify", "migrate"].includes(operation)) throw new CliUsageError(`unknown storage command: ${operation}`);
+  const sourceFlag = args.indexOf("--source");
+  if (sourceFlag >= 0) {
+    const kind = args[sourceFlag + 1];
+    if (operation !== "migrate" || (kind !== "postgres" && kind !== "mysql") || !args.includes("--dry-run")
+      || args.filter((item) => item === "--source").length !== 1
+      || args.some((item, index) => index !== sourceFlag + 1 && ![operation, "--json", "--dry-run", "--source"].includes(item))) {
+      throw new CliUsageError("storage migrate --source expects postgres or mysql and --dry-run");
+    }
+    const dsn = process.env.MAO_MIGRATION_SOURCE_DSN?.trim();
+    if (!dsn) throw new ProviderError("PROVIDER_CONFIG_INVALID", "MAO_MIGRATION_SOURCE_DSN is required");
+    const options = { dsn, max: 1, connectionTimeout: 10 };
+    const source = kind === "postgres" ? new BunPostgresStateProvider(options) : new BunMysqlStateProvider(options);
+    try {
+      const result = await inspectRemoteObjectiveMigration(source);
+      console.log(JSON.stringify(result, null, 2));
+      return result.eligible ? 0 : 1;
+    } finally {
+      // The read transaction has finished. Bound connection teardown so a
+      // stalled MySQL TLS close does not keep the CLI alive after its report.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const deadline = new Promise<void>((resolve) => { timer = setTimeout(resolve, 5_000); });
+      try { await Promise.race([source.close(), deadline]); }
+      finally { clearTimeout(timer); }
+    }
+  }
   const rootFlag = args.indexOf("--root");
   if (rootFlag >= 0 && (!args[rootFlag + 1] || args[rootFlag + 1].startsWith("--") || args.filter((item) => item === "--root").length !== 1)) {
     throw new CliUsageError("storage --root requires one path");
