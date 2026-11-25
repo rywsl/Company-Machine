@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { readAssetFactoryConfig, rejectKnownAssetSecrets, withActiveAssetSnapshot } from "./asset-cli";
 import { FactoryError } from "./legacy/errors";
-import { ObjectiveGrantStore } from "./objective-grants";
+import { ObjectiveGrantStore, requireObjectiveRestoreAcceptance } from "./objective-grants";
 import { releaseObjectiveSource } from "./objective-source-release";
 import { AsyncProviderStateDatabase } from "./state-database";
 import { createAsyncStorageProviders } from "./storage-factory";
@@ -37,7 +37,10 @@ export async function runObjectiveCli(root: string, operation: ObjectiveOperatio
     if (operation === "accept-restore") return await store.acceptRestore(Number(id), flags.by!);
     if (operation === "release-source") return await releaseObjectiveSource(db, id, flags.transferId!, flags.by!);
     if (operation === "authorize") return await withActiveAssetSnapshot(db, storage.blob, root, (snapshot) => store.authorize(id, grant, snapshot, flags.by!));
-    if (operation === "resume") return await withActiveAssetSnapshot(db, storage.blob, root, (snapshot) => store.change(id, operation, flags.by!, undefined, snapshot));
+    if (operation === "resume") {
+      await requireObjectiveRestoreAcceptance(db);
+      return await withActiveAssetSnapshot(db, storage.blob, root, (snapshot) => store.change(id, operation, flags.by!, undefined, snapshot));
+    }
     return await store.change(id, operation, flags.by!, flags.reason);
   } finally { await db.close(); }
 }
