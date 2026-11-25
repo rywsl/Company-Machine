@@ -8,7 +8,7 @@ import type { Sandbox } from "../../runtime/podman";
 import { FactoryError } from "./errors";
 import { appendJobEvent } from "./jobs";
 import type { Context } from "./context";
-import type { Clock } from "./foundation";
+import { canonicalBytes, digestBytes, digestFile, type Clock } from "./foundation";
 import type { Snapshot } from "./snapshot";
 import { recipeEnv } from "./values";
 
@@ -123,7 +123,16 @@ function renderCall(value: unknown, environment: EvalEnvironment): unknown {
   return value;
 }
 
-type ServiceEvents = { clock: Clock; event(jobId: string, type: string, data: Record<string, unknown>): void | Promise<void> };
+type ServiceEvents = {
+  clock: Clock;
+  event(jobId: string, type: string, data: Record<string, unknown>): void | Promise<void>;
+  operation?: {
+    prepare(requestDigest: string, providerDigest: string): Promise<{ state: string; task_id: string | null }>;
+    begin(): Promise<boolean>;
+    submitted(taskId: string, endpoint: LongTask["submit"]): Promise<void>;
+    progress(taskId: string, state: "polling" | "fetching" | "completed", outputs?: Array<{ path: string; digest: string }>): Promise<void>;
+  };
+};
 
 export class ServiceGateway {
   private readonly events: ServiceEvents;
@@ -137,7 +146,7 @@ export class ServiceGateway {
   async runRecipe(options: {
     stationKey: string; jobId: string; attempt: number; sandbox: Sandbox; inputs: Record<string, unknown>;
     params: Record<string, unknown>; timeoutS: number; attemptRoot: string; outDir: string; ctlDir: string; signal?: AbortSignal;
-    resumeTaskId?: string; retryReads?: boolean;
+    retryReads?: boolean;
   }): Promise<{ taskId: string; fetches: string[] }> {
     const state = { phase: "submit", task_id: "", polls: 0, last_status: null, fetches: [] as string[] };
     const serviceFile = join(options.ctlDir, "service.json");
@@ -166,7 +175,17 @@ export class ServiceGateway {
       if (!recipe || typeof recipe !== "object") throw new FactoryError("LONG_TASK_INVALID", "服务配方不存在");
       const environment = recipeEnv(options.inputs as any, options.params) as EvalEnvironment;
       const bodyPath = join(options.ctlDir, "service-body.json");
-      await Bun.write(bodyPath, JSON.stringify(renderCall((recipe as Record<string, unknown>).call ?? {}, environment)));
+      const body = renderCall((recipe as Record<string, unknown>).call ?? {}, environment);
+      const healthPath = typeof machine.operate?.openapi === "string" ? machine.operate.openapi : "/openapi.json";
+      const operation = this.events.operation;
+      const previous = await operation?.prepare(
+        digestBytes(canonicalBytes(body)),
+        digestBytes(canonicalBytes({ runtime, longTask, healthPath, epoch: this.snapshot.epoch, station: options.stationKey })),
+      );
+      if (previous?.state === "submitting" || previous?.state === "outcome_unknown") {
+        throw new FactoryError("SERVICE_OUTCOME_UNKNOWN", "供应商提交结果未知，须对账后继续", { job: options.jobId });
+      }
+      await Bun.write(bodyPath, JSON.stringify(body));
       const stdout = join(options.attemptRoot, "logs", "service.stdout");
       const stderr = join(options.attemptRoot, "logs", "service.stderr");
       const execute = async (args: string[], timeoutMs = Math.max(1000, options.timeoutS * 1000)) => {
@@ -176,7 +195,6 @@ export class ServiceGateway {
         const text = existsSync(stdout) ? await Bun.file(stdout).text() : "";
         try { return JSON.parse(text.trim().split(/\r?\n/).at(-1) || "{}"); } catch { throw new FactoryError("SERVICE_FAILED", "服务响应不是 JSON"); }
       };
-      const healthPath = typeof machine.operate?.openapi === "string" ? machine.operate.openapi : "/openapi.json";
       if (healthPath) {
         try {
           const healthUrl = new URL(healthPath, `http://${runtime.name}:${runtime.port}`).href;
@@ -185,18 +203,24 @@ export class ServiceGateway {
           throw new FactoryError("SERVICE_UNHEALTHY", "服务 OpenAPI 健康检查失败", { path: healthPath, reason: error instanceof FactoryError ? error.detail : error instanceof Error ? error.message : String(error) });
         }
       }
-      let taskId = options.resumeTaskId;
+      let taskId = previous?.task_id;
       if (!taskId) {
         await writeState();
-        await this.events.event(options.jobId, "service.submit.started", { job: options.jobId, attempt: options.attempt });
+        if (operation) {
+          if (!await operation.begin()) throw new FactoryError("SERVICE_OPERATION_CONFLICT", "服务提交已被认领", { job: options.jobId });
+        } else {
+          await this.events.event(options.jobId, "service.submit.started", { job: options.jobId, attempt: options.attempt });
+        }
         const submitted = await execute(["submit", "--method", longTask.submit.method, "--path", longTask.submit.path, "--body", "/factory/ctl/service-body.json"]);
         const parsedTaskId = pointer(submitted, longTask.taskId);
         if (typeof parsedTaskId !== "string" || !parsedTaskId) throw new FactoryError("SERVICE_FAILED", "响应中的 task_id 不是字符串");
         taskId = parsedTaskId;
-        await this.events.event(options.jobId, "service.submit", { job: options.jobId, attempt: options.attempt, task_id: taskId, method: longTask.submit.method, path: longTask.submit.path });
+        if (operation) await operation.submitted(taskId, longTask.submit);
+        else await this.events.event(options.jobId, "service.submit", { job: options.jobId, attempt: options.attempt, task_id: taskId, method: longTask.submit.method, path: longTask.submit.path });
       }
       state.task_id = taskId;
       await writeState();
+      await operation?.progress(taskId, "polling");
       const started = this.events.clock.monotonic();
       const timeout = () => new FactoryError("SERVICE_TIMEOUT", "服务任务超时", { job: options.jobId, polls: state.polls, timeout_s: options.timeoutS });
       const remaining = () => {
@@ -242,18 +266,26 @@ export class ServiceGateway {
         const listOutput = String(outputs[port].type ?? "").startsWith("list<");
         const payload = this.snapshot.spec(this.snapshot.typeKey(String(outputs[port].type).replace(/^list</, "").replace(/>$/, ""))).payload ?? [];
         const required = Array.isArray(payload) ? payload.filter((item: any) => item && item.required !== false && typeof item.path === "string" && !item.path.includes("*")) : [];
+        if (!fetches.length) throw new FactoryError("SERVICE_FAILED", "服务没有取回产物");
+        await operation?.progress(taskId, "fetching");
+        const outputPaths = new Set<string>();
         for (const [index, url] of (fetches as string[]).entries()) {
           // Keep the container path POSIX-shaped until LocalProvider maps it
           // to the host mount. Node's Windows `join` would turn this into a
           // drive-relative path and bypass the virtual mount mapping.
-          const destination = ["/factory/out", port, ...(listOutput ? [String(index)] : []), required.length === 1 ? basename(required[0].path) : `output-${index}`].join("/");
-          await readResult(["fetch", "--url", url, "--dest", destination], true);
+          const path = [port, ...(listOutput ? [String(index)] : []), required.length === 1 ? basename(required[0].path) : `output-${index}`].join("/");
+          await readResult(["fetch", "--url", url, "--dest", `/factory/out/${path}`], true);
+          outputPaths.add(path);
           state.fetches.push(url);
         }
         state.phase = "done";
         await writeState();
-        await this.events.event(options.jobId, "service.fetch", { job: options.jobId, count: state.fetches.length });
-        if (!fetches.length && Object.keys(outputs).length) throw new FactoryError("SERVICE_FAILED", "服务没有取回产物");
+        if (operation) {
+          const outputDigests = await Promise.all([...outputPaths].map(async (path) => ({ path, digest: await digestFile(join(options.outDir, path)) })));
+          await operation.progress(taskId, "completed", outputDigests);
+        } else {
+          await this.events.event(options.jobId, "service.fetch", { job: options.jobId, count: state.fetches.length });
+        }
         return { taskId, fetches: state.fetches };
       }
     } catch (error) {

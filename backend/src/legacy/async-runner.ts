@@ -11,7 +11,7 @@ import { AsyncWarehouse } from "./async-warehouse";
 import { readReceiptPayload, renderReceiptPayload, sinkKey, verifyStationReceipt } from "./connectors";
 import { FactoryError } from "./errors";
 import { CtlServer, harvest, type CtlResponse, type ProposalPayload } from "./factoryctl";
-import { parseDuration, utcIso } from "./foundation";
+import { digestFile, parseDuration, utcIso } from "./foundation";
 import { Gate, type GateReport } from "./gate";
 import { terminalStates, type Job, type JobState } from "./jobs";
 import { Instances, instanceConfig } from "./instances";
@@ -160,21 +160,11 @@ class AsyncJobExecution {
     if (role === "planner" && (!this.options.onPlan || typeof job.runValue?.id !== "string")) {
       return this.transition(id, "DEAD", { error: { code: "RUN_PLAN_INVALID", detail: { reason: "planner-outside-run" } } });
     }
-    let serviceTaskId: string | undefined;
     if (job.state === "GATING") await this.provider.reap(id, job.attempt);
     if (job.phase === "execute" && ["RUNNING", "AWAITING_APPROVAL", "AWAITING_FOREMAN"].includes(job.state)) {
       if (role === "sink") {
         await this.provider.reap(id, job.attempt);
         return this.failSink(job, { code: "OPERATOR_INTERRUPTED" });
-      }
-      if (service) {
-        const submission = await this.jobs.serviceSubmission(id, job.attempt);
-        if (submission.started && !submission.taskId) {
-          await this.provider.reap(id, job.attempt);
-          if (job.state !== "RUNNING") job = await this.transition(id, "FAILED", { error: { code: "SERVICE_OUTCOME_UNKNOWN" } });
-          return this.transition(id, "DEAD", { error: { code: "SERVICE_OUTCOME_UNKNOWN" } });
-        }
-        serviceTaskId = submission.taskId;
       }
     }
     while (!terminalStates.has(job.state)) {
@@ -220,7 +210,7 @@ class AsyncJobExecution {
           job = await this.claimSink(job, station.verify_receipt);
           if (terminalStates.has(job.state)) return job;
         }
-        if (job.state !== "GATING") job = await this.attempt(job, serviceTaskId);
+        if (job.state !== "GATING" || service && await this.serviceOutputsNeedRecovery(job)) job = await this.attempt(job);
         if (job.state === "AWAITING_APPROVAL") return job;
         if (job.state === "GATING") job = await this.finish(job);
       } catch (error) {
@@ -232,11 +222,16 @@ class AsyncJobExecution {
           return job.state === "GATING" ? this.transition(id, "DEAD", { error: failure }) : this.failSink(job, failure);
         }
         if (service && job.state === "RUNNING") {
-          const submission = await this.jobs.serviceSubmission(id, job.attempt);
-          if (submission.started) {
-            const error = submission.taskId ? failure : { code: "SERVICE_OUTCOME_UNKNOWN", detail: { cause: failure } };
-            return this.transition(id, "DEAD", { error });
-          }
+          job = await this.transaction(async (_db, jobs) => {
+            const state = await jobs.serviceOperationState(id);
+            if (state === "submitting" || state === "outcome_unknown") {
+              await jobs.markServiceOutcomeUnknown(id);
+              return jobs.transition(id, "DEAD", { error: { code: "SERVICE_OUTCOME_UNKNOWN", detail: { cause: failure } } });
+            }
+            if (failure.code === "SERVICE_OPERATION_CONFLICT") return jobs.transition(id, "DEAD", { error: failure });
+            return jobs.transition(id, "FAILED", { error: failure });
+          });
+          continue;
         }
         job = await this.transition(id, job.state === "PROVISIONING" && job.phase !== "propose" ? "DEAD" : "FAILED", { error: failure });
       }
@@ -254,14 +249,36 @@ class AsyncJobExecution {
     return new Gate(this.snapshot, this.warehouse, root, this.provider, job.timeoutMs, this.signal);
   }
 
-  private attempt(job: Job, serviceTaskId?: string): Promise<Job> {
+  private async serviceOutputsNeedRecovery(job: Job): Promise<boolean> {
+    const checkpoint = await this.jobs.serviceOutputCheckpoint(job.id);
+    if (!checkpoint) return false;
+    if (!checkpoint.complete || !checkpoint.outputs.length) return true;
+    const out = join(stationAttemptPath(this.root, job), "out");
+    for (const file of checkpoint.outputs) {
+      if (await digestFile(join(out, file.path)).catch(() => undefined) !== file.digest) return true;
+    }
+    return false;
+  }
+
+  private attempt(job: Job): Promise<Job> {
+    const recoveringGate = job.state === "GATING";
+    const operation = <T>(work: (jobs: AsyncJobRepository) => Promise<T>) => this.transaction(async (_db, jobs) => {
+      await jobs.assertServiceAttempt(job.id, job.attempt, recoveringGate ? "GATING" : "RUNNING");
+      return work(jobs);
+    });
     const gateway = new ServiceGateway({
       clock: this.jobs.clock,
       event: (id, kind, data) => this.transaction((_db, jobs) => jobs.appendEvent(id, kind, data)),
+      operation: {
+        prepare: (request, provider) => operation((jobs) => jobs.prepareServiceOperation(job.id, request, provider)),
+        begin: () => recoveringGate ? Promise.resolve(false) : operation((jobs) => jobs.beginServiceSubmission(job.id, job.attempt)),
+        submitted: (taskId, endpoint) => operation((jobs) => jobs.recordServiceTask(job.id, job.attempt, taskId, endpoint)),
+        progress: (taskId, state, outputs) => operation((jobs) => jobs.recordServiceProgress(job.id, taskId, state, outputs)),
+      },
     }, this.snapshot);
     return runStationAttempt(job, {
       root: this.root, snapshot: this.snapshot, warehouse: this.warehouse, provider: this.provider,
-      gateway, signal: this.signal, serviceTaskId, retryServiceReads: true, instances: this.options.instances,
+      gateway, signal: this.signal, retryServiceReads: true, instances: this.options.instances,
       loadInputs: (current) => this.loadInputs(current), getJob: (id) => this.jobs.get(id),
       transition: (id, status, patch) => this.transition(id, status, patch),
       listApprovals: (current) => this.approvals.list({ jobId: current.id, attempt: current.attempt }),

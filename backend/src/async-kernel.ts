@@ -347,7 +347,7 @@ export class AsyncBusinessKernel {
       if (!node.jobId) continue;
       const job = await jobs.get(node.jobId);
       if (job.state === "SEALED") continue;
-      if ((await jobs.serviceSubmission(job.id, job.attempt)).started) {
+      if (await jobs.hasServiceSubmission(job.id)) {
         throw new FactoryError("SERVICE_OUTCOME_UNKNOWN", "重新执行前需要核对外部服务任务", { jobId: job.id, runId });
       }
       if (await receipts.forJob(job.id)) {
@@ -592,8 +592,9 @@ export class AsyncBusinessKernel {
     const approvals = new AsyncApprovalRepository(db, this.approvals.clock, this.approvals.ids);
     await approvals.cancelPending(jobId, job.attempt, "Registry Run 已取消");
     const receipts = new AsyncReceiptRepository(db, this.receipts.clock, this.receipts.ids);
-    const code = (await jobs.serviceSubmission(jobId, job.attempt)).started ? "SERVICE_OUTCOME_UNKNOWN"
-      : await receipts.forJob(jobId) ? "SINK_OUTCOME_UNKNOWN" : "RUN_CANCELLED";
+    const serviceSubmitted = await jobs.hasServiceSubmission(jobId);
+    if (serviceSubmitted) await jobs.markServiceOutcomeUnknown(jobId);
+    const code = serviceSubmitted ? "SERVICE_OUTCOME_UNKNOWN" : await receipts.forJob(jobId) ? "SINK_OUTCOME_UNKNOWN" : "RUN_CANCELLED";
     return this.failJob(jobs, jobId, code);
   }
 

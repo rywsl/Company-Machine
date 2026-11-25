@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import * as fsModule from "node:fs";
 import { chmodSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { copyFile, readdir } from "node:fs/promises";
+import { copyFile, readdir, rename, rm } from "node:fs/promises";
 import { dirname, join, basename, resolve } from "node:path";
 import { FactoryError } from "./errors";
 import type { ReceiptItem, ReceiptPayload } from "./connectors";
@@ -150,7 +150,13 @@ async function serviceCommand(argv: string[]): Promise<void> {
   if (!response.ok) throw new FactoryError("SERVICE_FAILED", `取回返回 HTTP ${response.status}`, { status: response.status });
   const destination = mapPath(destinationArgument);
   const bytes = new Uint8Array(await response.arrayBuffer());
-  await Bun.write(destination, bytes);
+  const part = `${destination}.${randomUUID()}.part`;
+  try {
+    await Bun.write(part, bytes);
+    await rename(part, destination);
+  } finally {
+    await rm(part, { force: true });
+  }
   process.stdout.write(`${JSON.stringify({ url: args.url, [args.action === "openapi" ? "out" : "dest"]: destinationArgument, bytes: bytes.byteLength })}\n`);
 }
 

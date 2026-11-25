@@ -11,6 +11,8 @@ import { AsyncReceiptRepository } from "../src/legacy/async-receipts";
 import { AsyncJobRepository } from "../src/legacy/async-repositories";
 import { AsyncRunner } from "../src/legacy/async-runner";
 import { AsyncWarehouse } from "../src/legacy/async-warehouse";
+import { canonicalBytes, digestBytes } from "../src/legacy/foundation";
+import { stationAttemptPath } from "../src/legacy/station-attempt";
 
 const countText = [Bun.argv[0], join(import.meta.dir, "../../tests/fakes/tools/count_text.ts")];
 const scriptCommand = (name: string) => [Bun.argv[0], join(import.meta.dir, "../../tests/fakes", name)];
@@ -132,25 +134,30 @@ test("Promise-only Runner persists and resets a pooled instance across work", { 
   }
 });
 
-test("Promise-only Runner retries service reads using the recorded task without submitting twice", { timeout: 60_000 }, async () => {
+test("Promise-only Runner preserves service operations through read failures, Gate retries and claim loss", { timeout: 60_000 }, async () => {
   const root = mkdtempSync(join("tmp", "async-legacy-service-"));
   const db = AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" }));
   const clock = new FakeClock();
   const ids = new CounterIds();
-  let submissions = 0;
+  const submissions: unknown[] = [];
   let polls = 0;
   let downloads = 0;
   let unavailable = false;
-  const http = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (request) => {
+  let rejectDownload = false;
+  const http = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: async (request) => {
     const path = new URL(request.url).pathname;
     if (path === "/openapi.json") return Response.json({ openapi: "3.0.3", paths: {} });
-    if (path === "/submit") { submissions += 1; return Response.json({ id: "task-1" }); }
+    if (path === "/submit") { submissions.push(await request.json()); return Response.json({ id: "task-1" }); }
     if (path === "/tasks/task-1") {
       if (++polls === 1 || unavailable) return new Response("temporarily unavailable", { status: 503 });
       return Response.json({ done: true, url: new URL("/artifact.txt", http.url).href });
     }
     if (path === "/artifact.txt") {
       if (++downloads === 1) return new Response("temporarily unavailable", { status: 503 });
+      if (rejectDownload) {
+        rejectDownload = false;
+        return new Response("");
+      }
       return new Response("hello\n");
     }
     return new Response("missing", { status: 404 });
@@ -175,17 +182,75 @@ test("Promise-only Runner retries service reads using the recorded task without 
     await jobs.transition(job.id, "PROVISIONING");
     await jobs.transition(job.id, "RUNNING");
     await jobs.appendEvent(job.id, "service.submit.started", { attempt: job.attempt });
-    await fetch(new URL("/submit", http.url), { method: "POST" });
+    await fetch(new URL("/submit", http.url), { method: "POST", body: "{}" });
     await jobs.appendEvent(job.id, "service.submit", { attempt: job.attempt, task_id: "task-1" });
     expect(await runner.run(job.id, snapshot)).toMatchObject({ state: "SEALED", error: undefined });
-    expect(submissions).toBe(1);
+    expect(submissions).toHaveLength(1);
     expect(polls).toBe(2);
     expect(downloads).toBe(2);
     unavailable = true;
     const second = await jobs.create({ station, epoch: snapshot.epoch, inputs: {}, params: {} });
     expect(await runner.run(second.id, snapshot)).toMatchObject({ state: "DEAD", error: { code: "SERVICE_FAILED" } });
-    expect(submissions).toBe(2);
+    expect(submissions).toHaveLength(2);
     expect(polls).toBe(5);
+
+    unavailable = false;
+    rejectDownload = true;
+    docs[station].spec.limits.retries.rejected = 1;
+    const third = await jobs.create({ station, epoch: snapshot.epoch, inputs: {}, params: {} });
+    expect(await runner.run(third.id, snapshot)).toMatchObject({ state: "SEALED", attempt: 2 });
+    expect(await jobs.countTransitions(third.id, "REJECTED")).toBe(1);
+    expect(submissions).toHaveLength(3);
+    const journal = await db.query<{ request_digest: string; provider_digest: string; idempotency_key: string; outputs: string }>(
+      "SELECT * FROM service_operations WHERE job_id=?",
+    ).get(third.id);
+    const { request_digest: requestDigest, provider_digest: providerDigest, outputs } = journal!;
+    expect(journal).toMatchObject({
+      operation_key: "execute", state: "completed", task_id: "task-1",
+      idempotency_key: digestBytes(canonicalBytes([third.id, "execute"])),
+    });
+    expect(requestDigest).toMatch(/^sha256:[a-f0-9]{64}$/);
+    expect(providerDigest).toMatch(/^sha256:[a-f0-9]{64}$/);
+    expect(JSON.parse(outputs)).toEqual([{ path: "note/note.txt", digest: digestBytes(new TextEncoder().encode("hello\n")) }]);
+
+    const interrupted = await jobs.create({ station, epoch: snapshot.epoch, inputs: {}, params: {} });
+    await expect(runner.run(interrupted.id, snapshot, undefined, async () => {
+      if (submissions.length > 3) throw new Error("owner lost after submit");
+    })).rejects.toThrow("owner lost after submit");
+    expect(await jobs.serviceOperationState(interrupted.id)).toBe("submitting");
+    expect(await runner.run(interrupted.id, snapshot)).toMatchObject({ state: "DEAD", error: { code: "SERVICE_OUTCOME_UNKNOWN" } });
+    expect(await db.query("SELECT state, task_id FROM service_operations WHERE job_id=?").get(interrupted.id))
+      .toEqual({ state: "outcome_unknown", task_id: null });
+    expect(submissions).toHaveLength(4);
+
+    const legacy = await jobs.create({ station, epoch: snapshot.epoch, inputs: {}, params: {} });
+    await jobs.transition(legacy.id, "PROVISIONING");
+    await jobs.transition(legacy.id, "RUNNING");
+    await jobs.appendEvent(legacy.id, "service.submit.started", { attempt: 1 });
+    await jobs.transition(legacy.id, "FAILED");
+    await jobs.transition(legacy.id, "PENDING");
+    expect(await runner.run(legacy.id, snapshot)).toMatchObject({ state: "DEAD", error: { code: "SERVICE_OUTCOME_UNKNOWN" } });
+    expect(submissions).toHaveLength(4);
+
+    const changed = await jobs.create({ station, epoch: snapshot.epoch, inputs: {}, params: {} });
+    await jobs.transition(changed.id, "PROVISIONING");
+    await jobs.transition(changed.id, "RUNNING");
+    await db.transaction((tx) => new AsyncJobRepository(tx, clock, ids).prepareServiceOperation(changed.id, requestDigest, providerDigest));
+    machine.recipes.pull.call = { changed: true };
+    expect(await runner.run(changed.id, snapshot)).toMatchObject({ state: "DEAD", error: { code: "SERVICE_OPERATION_CONFLICT" } });
+    expect(submissions).toHaveLength(4);
+
+    machine.recipes.pull.call = {};
+    const gated = await jobs.create({ station, epoch: snapshot.epoch, inputs: {}, params: {} });
+    await expect(runner.run(gated.id, snapshot, undefined, async (tx) => {
+      if ((await new AsyncJobRepository(tx, clock, ids).get(gated.id)).state === "GATING") throw new Error("owner lost before seal");
+    })).rejects.toThrow("owner lost before seal");
+    expect(await jobs.get(gated.id)).toMatchObject({ state: "GATING", attempt: 1 });
+    const out = join(stationAttemptPath(root, gated), "out");
+    rmSync(out, { recursive: true, force: true });
+    expect(await runner.run(gated.id, snapshot)).toMatchObject({ state: "SEALED", attempt: 1 });
+    expect(await Bun.file(join(out, "note", "note.txt")).text()).toBe("hello\n");
+    expect(submissions).toHaveLength(5);
   } finally {
     http.stop();
     await db.close();

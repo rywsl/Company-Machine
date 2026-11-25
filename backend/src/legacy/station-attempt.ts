@@ -31,7 +31,6 @@ type StationAttemptOptions = {
   warehouse: Pick<Warehouse, "materialize">;
   gateway?: Pick<ServiceGateway, "runRecipe">;
   signal?: AbortSignal;
-  serviceTaskId?: string;
   retryServiceReads?: boolean;
   loadInputs(job: Job): StationInputs | Promise<StationInputs>;
   getJob(id: string): Job | Promise<Job>;
@@ -230,10 +229,10 @@ export async function runStationAttempt(job: Job, options: StationAttemptOptions
         stationKey: job.station, jobId: job.id, attempt: job.attempt, sandbox,
         inputs: loaded, params: job.params, timeoutS: parseDuration(station.limits?.timeout ?? "0s"),
         attemptRoot, outDir: executionOutDir, ctlDir: executionCtlDir, signal: options.signal,
-        resumeTaskId: options.serviceTaskId, retryReads: options.retryServiceReads,
+        retryReads: options.retryServiceReads,
       });
       lease?.stageOut(attemptRoot);
-      return options.transition(job.id, "GATING");
+      return job.state === "GATING" ? job : options.transition(job.id, "GATING");
     }
     if (job.state === "PROVISIONING") await options.transition(job.id, "RUNNING");
     mailbox.start();
