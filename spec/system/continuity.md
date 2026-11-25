@@ -85,6 +85,8 @@ start 返回原有 `{id,state}`；同一 agent/request_key、相同规范化参�
 
 新增 shared MCP `run_get(run_id)`；扩展 worker `run_start(line,inputs,request_key?,cycle_id?,task_id?)`，不加入 foreman。扩展 metrics_query 的 since/until 可选参数。
 
+离线 Kimi ACP Worker 可用 `run_get({run_id})` 查询同一 ACP 会话通过 `run_start` 已取得的 Run。控制面重查派工、开单绑定和所属 Worker 轮次，返回 `{run_id,state,as_of_seq}`，包含已持久化终态。两项工具各自消耗一次 ACP 会话授权。
+
 ### 3.4 宏观目标与周期（M17-07）
 
 ```python
@@ -290,6 +292,8 @@ outbox 的领取必须有过期可重领的 owner/generation/claim_until，done 
 本地 SQLite 冷恢复返回 `restore_generation`。管理员完成恢复验真并确认资源归属后，执行 `factory objective accept-restore GENERATION --by NAME`。确认只绑定本次恢复代次。原授权仍须用 `factory objective resume ID --by NAME` 恢复并重校 Registry 标准。冷恢复保留完成的历史记录，对副本中未完成的离线 Run 写入取消终态。业务移交包沿用自己的买方验收流程。
 
 PostgreSQL 和 MySQL 目标授权同样读取已登记的恢复代次。当前代次尚未确认时，CLI 阻止新增授权和恢复现有授权，控制面暂停目标发现与任务派工。并发确认只保留一个操作者及时间，重复确认返回该记录。没有恢复记录的工厂按原授权流程运行。
+
+完成暂停目标的快照验真后，源端管理员可在 PostgreSQL 或 MySQL 工厂执行 `factory objective release-source ID --transfer-id ID --by NAME`。该事务与授权、恢复授权、发现和派工按同一顺序锁定活动 Registry 指针和目标记录。核实周期、执行及外部操作已经收尾后，事务永久撤销所选源端授权，并记录移交标识、操作者和时间。重试同一目标及移交标识会返回原记录。同一次移交可用同一个标识释放多个目标。目标端的恢复代次须在其数据库中单独确认。
 
 
 ### 5.9 服务池输出隔离与旧验收矛盾（R01，M17-04）

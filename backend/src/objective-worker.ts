@@ -79,10 +79,20 @@ export class OfflineObjectiveWorkers {
           const mailbox = openObjectiveWorkerMcp(async () => {
             if (this.closed || !await enabled() || this.closed) throw new Error("Objective Worker is unavailable");
             return (await startAssignedRun()).id;
+          }, async (runId) => {
+            if (this.closed || !await enabled() || this.closed) return null;
+            const summary = await store.db.query<{ run_id: string; state: string; as_of_seq: number | string }>(`
+              SELECT run.id AS run_id,run.state,(SELECT COALESCE(MAX(seq),0) FROM events WHERE run_id=run.id) AS as_of_seq
+              FROM run_requests AS request JOIN runs AS run ON run.id=request.run_id
+              JOIN execution_origins AS origin ON origin.kind='run' AND origin.execution_id=run.id
+              WHERE run.id=? AND request.agent=? AND request.cycle_id=? AND request.task_id=? AND origin.objective_id=?
+                AND origin.parent_kind='turn' AND origin.parent_id=?
+            `).get(runId, assignment.task.agent, assignment.cycle_id, assignment.task_id, assignment.objective_id, claim.turn_id);
+            return summary && { ...summary, as_of_seq: Number(summary.as_of_seq) };
           });
           try {
             await runOfflineObjectiveHarness(turn, profile, task,
-              "你正在处理已授权的目标任务。确认开工时调用 factory 的 run_start，无须传参。工具会使用当前任务的固定产线和物料。无法开工时直接说明原因。",
+              "你正在处理已授权的目标任务。确认开工时调用 factory 的 run_start，无须传参。工具会使用当前任务的固定产线和物料。可用 run_get 查询本轮返回的 Run ID。无法开工时直接说明原因。",
               this.options, mailbox);
           } finally {
             await mailbox.close();
