@@ -88,6 +88,7 @@ class ServiceGateway:
 factoryctl service submit --method M --path P --body FILE
 factoryctl service poll --method M --path P
 factoryctl service fetch --url URL --dest PATH
+factoryctl service fetch --path /workspace/FILE --dest /factory/out/PORT/FILE
 factoryctl service openapi --url URL --out FILE
 ```
 
@@ -183,7 +184,7 @@ MCP 进程是随 `factoryctl` 一起装进镜像的标准库脚本，监听容�
 3. 写 `service.json` 的 `phase = poll`。之后每次 `clock.sleep(parse_duration(poll_every))`，再 poll 一次。
 4. 把 poll 的 JSON 作为 `response` 求值 `done`。真则进入 fetch。假则继续。求值错误 → `SERVICE_FAILED`，不要当成“未完成”。
 5. 从进入 poll 到 `done` 为真的墙钟时间（`clock.monotonic`）超过 `timeout_s` → `SERVICE_TIMEOUT`。job `DEAD`，不重试（与超时的普通工位相同，除非工位自己的 `retries` 允许；那部分仍由 `runner.md` 决定）。
-6. `fetch` 表达式得到 URL 或沙箱内绝对路径的列表。URL 必须是 `http://127.0.0.1:<port>/...` 或机器 service 名的容器内地址。其他主机 → `SERVICE_FAILED`（防止配方把取回指到公网，绕过出网策略）。路径必须在 `/workspace` 或服务自己的数据目录下，由 `factoryctl` 复制到 `/factory/out/<port>/`。
+6. `fetch` 表达式得到 URL 或沙箱内绝对路径的列表。URL 必须是 `http://127.0.0.1:<port>/...` 或机器 service 名的容器内地址。其他主机 → `SERVICE_FAILED`（防止配方把取回指到公网，绕过出网策略）。文件必须由服务写入工作区，取回路径从 `/workspace/` 开始。Bun 的 `factoryctl` 校验路径段及普通文件，从工作区原子复制到 `/factory/out/<port>/`。
 
 异步 Runner 在 `service_operations` 中为同一 Job 持久保存一个执行操作。首发前在当前执行认领的事务内写入 `submitting` 和提交事件。收到有效 `task_id` 后持久保存任务 ID，之后才轮询。操作记录标识、渲染请求摘要和供应商配置摘要均跨尝试固定，摘要变更返回 `SERVICE_OPERATION_CONFLICT`。
 
