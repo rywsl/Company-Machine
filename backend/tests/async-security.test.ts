@@ -5,6 +5,77 @@ import { tmpdir } from "node:os";
 import { createAsyncApp } from "../src/async-server";
 import { openForemanMailbox } from "../src/foreman-mailbox";
 import { RunPlan } from "../src/legacy/runplan";
+import { LocalKmsProvider, type SecretProvider } from "../src/providers";
+import { VaultStore } from "../src/vault";
+
+for (const kind of ["local", "openbao"] as const) {
+  test(`project secret mutations respect the ${kind} deployment namespace`, async () => {
+    const previous = { scopes: process.env.MAO_AUTH_SCOPES_JSON, csrf: process.env.MAO_CSRF_TOKEN };
+    const root = mkdtempSync(join(tmpdir(), "mao-deployment-vault-scope-"));
+    const projectId = "vault-scope-project";
+    const operator = "vault-scope-operator";
+    const admin = "vault-scope-admin";
+    process.env.MAO_AUTH_SCOPES_JSON = JSON.stringify({ [operator]: { role: "operator", projects: [projectId] }, [admin]: { role: "admin" } });
+    process.env.MAO_CSRF_TOKEN = "vault-scope-csrf";
+    const providerCalls: string[] = [];
+    const syntheticValues = new Map<string, string>();
+    const secret: SecretProvider = {
+      kind,
+      async put(ref, value) { providerCalls.push("put:" + ref); syntheticValues.set(ref, value); },
+      async get(ref) { providerCalls.push("get:" + ref); return syntheticValues.get(ref); },
+      async has(ref) { providerCalls.push("has:" + ref); return syntheticValues.has(ref); },
+      async delete(ref) { providerCalls.push("delete:" + ref); return syntheticValues.delete(ref); },
+      status() { return { kind, mode: "local", available: true }; },
+    };
+    const kms = new LocalKmsProvider(new VaultStore(join(root, "kms.json"), join(root, "kms.key"), undefined, {}));
+    const app = createAsyncApp({ root, secret, kms, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" } });
+    try {
+      const store = await app.store;
+      await store.createProject({ id: projectId, name: "Vault scope fixture" });
+      const requests = "/api/async/secrets/requests";
+      const post = async (path: string, payload: object, token = operator) => {
+        const response = await app.fetch(new Request("http://remote.example" + path, {
+          method: "POST", body: JSON.stringify(payload),
+          headers: { authorization: "Bearer " + token, "x-mao-csrf": "vault-scope-csrf", "content-type": "application/json" },
+        }));
+        return { status: response.status, body: await response.json() as { id: string; vaultRef: string; code?: string } };
+      };
+      const forbidden = { status: 403, body: { code: "FORBIDDEN_SECRET_NAMESPACE" } };
+      const reserved = ["vault://shadow/fixture", "vault://kms/key/fixture"];
+      if (kind === "openbao") reserved.push("vault://secret/shadow/fixture", "vault:///./kms/key/fixture");
+      for (const vaultRef of reserved) {
+        expect(await post(requests, { projectId, name: "RESERVED", vaultRef })).toMatchObject(forbidden);
+        const historical = await store.createSecretRequest({ projectId, name: "HISTORICAL", vaultRef });
+        for (const action of ["value", "ready", "deny", "revoke", "rotate"]) {
+          expect(await post(requests + "/" + historical.id + "/" + action, { value: "synthetic" })).toMatchObject(forbidden);
+        }
+        expect((await store.getSecretRequest(historical.id))?.status).toBe("requested");
+      }
+      expect(providerCalls).toEqual([]);
+      expect((await store.listSecretRequests(projectId)).map(({ name }) => name)).toEqual(reserved.map(() => "HISTORICAL"));
+
+      const ordinaryRef = kind === "local" ? "vault://secret/shadow/ordinary" : "vault://project/historical-fixture";
+      const ordinary = await post(requests, { projectId, name: "ORDINARY", vaultRef: ordinaryRef });
+      expect(ordinary).toMatchObject({ status: 201, body: { vaultRef: ordinaryRef } });
+      expect((await post(requests + "/" + ordinary.body.id + "/value", { value: "ordinary-fixture" })).status).toBe(200);
+      const generated = await post(requests, { projectId, name: "GENERATED" });
+      expect(generated.status).toBe(201);
+      expect(generated.body.vaultRef).toStartWith("vault://secret/");
+
+      const adminRef = "vault://shadow/admin-fixture";
+      const privileged = await post(requests, { projectId, name: "ADMIN", vaultRef: adminRef }, admin);
+      expect(privileged).toMatchObject({ status: 201, body: { vaultRef: adminRef } });
+      expect((await post(requests + "/" + privileged.body.id + "/value", { value: "admin-fixture" }, admin)).status).toBe(200);
+      expect(syntheticValues.get(ordinaryRef)).toBe("ordinary-fixture");
+      expect(syntheticValues.get(adminRef)).toBe("admin-fixture");
+    } finally {
+      await app.shutdown();
+      rmSync(root, { recursive: true, force: true });
+      if (previous.scopes === undefined) delete process.env.MAO_AUTH_SCOPES_JSON; else process.env.MAO_AUTH_SCOPES_JSON = previous.scopes;
+      if (previous.csrf === undefined) delete process.env.MAO_CSRF_TOKEN; else process.env.MAO_CSRF_TOKEN = previous.csrf;
+    }
+  });
+}
 
 test("async control plane requires bearer auth and CSRF on protected writes", async () => {
   const previous = {

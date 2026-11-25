@@ -1,7 +1,7 @@
 import { webStaticResponse } from "./web-static";
 import { EventBus } from "./event-bus";
 import { BUSINESS_RECORD_SCHEMA, SqliteStore, type AssetCursor } from "./db";
-import { UnavailableVaultStore, VaultStore, type VaultAccess } from "./vault";
+import { isDeploymentVaultReference, UnavailableVaultStore, VaultStore, type VaultAccess } from "./vault";
 import { exportBusinessSystem, exportBusinessSystemAsync, importBusinessSystem } from "./business-portability";
 import { readBusinessGraphInputChanges } from "./business-graph-shadow";
 import { executeOfflineGraphPlan, readGraphShadowCases } from "./business-graph-harness-shadow";
@@ -870,6 +870,10 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     const principal = authenticateRequest(request);
     const publicIngress = request.method === "POST" && (url.pathname.startsWith("/api/v1/in/") || url.pathname.startsWith("/api/async/in/"));
     if (url.pathname.startsWith("/api/") && !publicIngress && (!principal || !authorizedRequest(request))) return response({ code: "AUTH_REQUIRED", message: "需要本地身份或 Bearer token" }, 401);
+    const deploymentSecretDenied = (ref: string) => (foremanMailboxRequests.has(request) || (principal?.scoped && principal.role !== "admin"))
+      && isDeploymentVaultReference(ref, storage.secret.kind)
+      ? response({ code: "FORBIDDEN_SECRET_NAMESPACE", message: "只有管理员可以管理部署保留的密钥引用" }, 403)
+      : undefined;
     if (publicIngress) {
       const prefix = url.pathname.startsWith("/api/async/in/") ? "/api/async/in/" : "/api/v1/in/";
       const routeName = decodeURIComponent(url.pathname.slice(prefix.length));
@@ -1704,6 +1708,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const record = store.getSecretRequest(secretActionMatch[1]);
       if (!record) return response({ error: "secret request was not found" }, 404);
       if (principal?.scoped && !canAccessProject(principal, store, record.projectId)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该项目权限" }, 403);
+      const namespaceDenied = deploymentSecretDenied(record.vaultRef);
+      if (namespaceDenied) return namespaceDenied;
       if (secretActionMatch[2] === "rotate") {
         if (record.status === "revoked") return response({ error: "secret request is already revoked" }, 409);
         store.setSecretStatus(record.id, "revoked", "user", { reason: "rotation" });
@@ -1731,6 +1737,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         }
       }
       if (principal?.scoped && !canAccessProject(principal, store, requestRecord.projectId)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该项目权限" }, 403);
+      const namespaceDenied = deploymentSecretDenied(requestRecord.vaultRef);
+      if (namespaceDenied) return namespaceDenied;
       if (requestRecord.metadata.kind !== "source-tool") return response({ error: "only source-tool resources can be marked ready" }, 400);
       if (requestRecord.status !== "requested") return response({ error: `resource request is ${requestRecord.status}` }, 409);
       const { runIds, event } = store.db.transaction(() => {
@@ -1752,6 +1760,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const requestRecord = store.getSecretRequest(secretValueMatch[1]);
       if (!requestRecord) return response({ error: "secret request was not found" }, 404);
       if (principal?.scoped && !canAccessProject(principal, store, requestRecord.projectId)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该项目权限" }, 403);
+      const namespaceDenied = deploymentSecretDenied(requestRecord.vaultRef);
+      if (namespaceDenied) return namespaceDenied;
       const body = await readJson(request);
       if (typeof body.value !== "string" || body.value.length === 0) return response({ error: "value is required" }, 400);
       if (requestRecord.status !== "requested") return response({ error: `secret request is ${requestRecord.status}` }, 409);

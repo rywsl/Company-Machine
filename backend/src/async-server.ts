@@ -36,6 +36,7 @@ import type { RunPlan } from "./legacy/runplan";
 import { FactoryError } from "./legacy/errors";
 import { selectedContainerProvider } from "../runtime/selected";
 import type { ContainerProvider } from "../runtime/podman";
+import { isDeploymentVaultReference } from "./vault";
 
 const headers = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
 const response = (value: unknown, status = 200): Response => new Response(JSON.stringify(value), { status, headers });
@@ -538,6 +539,9 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       const roleAllowed = (...roles: AuthRole[]) => !principal?.scoped || principal.role === "admin" || roles.includes(principal.role);
       const roleDenied = (...roles: AuthRole[]) => !roleAllowed(...roles)
         ? response({ code: "FORBIDDEN_ROLE", message: "当前凭据角色不能执行此操作" }, 403)
+        : undefined;
+      const deploymentSecretDenied = (ref: string) => (mailboxRequest || !roleAllowed()) && isDeploymentVaultReference(ref, storage.secret.kind)
+        ? response({ code: "FORBIDDEN_SECRET_NAMESPACE", message: "只有管理员可以管理部署保留的密钥引用" }, 403)
         : undefined;
       const admissionDenied = async (systemId: string) => {
         const system = await business.getBusinessSystem(systemId);
@@ -1651,7 +1655,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const projectId = typeof input.projectId === "string" ? input.projectId : input.project_id as string;
         if (!await business.getProject(projectId)) return response({ error: "project was not found" }, 404);
         if (!(await visibleAsyncProject(projectId))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该项目权限" }, 403);
-        return response(await business.createSecretRequest({ projectId, name: input.name, vaultRef: typeof input.vaultRef === "string" ? input.vaultRef : `vault://secret/${business.uuid()}`, metadata: input.metadata && typeof input.metadata === "object" ? input.metadata as Record<string, unknown> : { purpose: input.purpose, scope: input.scope } }), 201);
+        const vaultRef = typeof input.vaultRef === "string" ? input.vaultRef : `vault://secret/${business.uuid()}`;
+        const namespaceDenied = deploymentSecretDenied(vaultRef);
+        if (namespaceDenied) return namespaceDenied;
+        return response(await business.createSecretRequest({ projectId, name: input.name, vaultRef, metadata: input.metadata && typeof input.metadata === "object" ? input.metadata as Record<string, unknown> : { purpose: input.purpose, scope: input.scope } }), 201);
       }
       const secretValue = url.pathname.match(/^\/api\/async\/secrets\/requests\/([^/]+)\/value$/);
       if (secretValue && method === "POST") {
@@ -1660,6 +1667,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const record = await business.getSecretRequest(id(secretValue[1]));
         if (!record) return response({ error: "secret request was not found" }, 404);
         if (!(await visibleAsyncProject(record.projectId))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该项目权限" }, 403);
+        const namespaceDenied = deploymentSecretDenied(record.vaultRef);
+        if (namespaceDenied) return namespaceDenied;
         if (record.status !== "requested") return response({ error: `secret request is ${record.status}` }, 409);
         const input = await body();
         if (typeof input.value !== "string" || !input.value) return response({ error: "value is required" }, 400);
@@ -1676,6 +1685,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const record = await business.getSecretRequest(id(secretAction[1]));
         if (!record) return response({ error: "secret request was not found" }, 404);
         if (!(await visibleAsyncProject(record.projectId))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该项目权限" }, 403);
+        const namespaceDenied = deploymentSecretDenied(record.vaultRef);
+        if (namespaceDenied) return namespaceDenied;
         if (secretAction[2] === "rotate") {
           await storage.secret.delete(record.vaultRef);
           const rotated = await business.createSecretRequest({ projectId: record.projectId, name: record.name, vaultRef: `vault://secret/${business.uuid()}`, metadata: { ...record.metadata, rotated_from: record.id } });
@@ -1694,6 +1705,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (!record) return response({ error: "secret request was not found" }, 404);
         if (mailboxRequest && (await body()).project_id !== record.projectId) return response({ error: "secret request was not found" }, 404);
         if (!(await visibleAsyncProject(record.projectId))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该项目权限" }, 403);
+        const namespaceDenied = deploymentSecretDenied(record.vaultRef);
+        if (namespaceDenied) return namespaceDenied;
         if (record.status !== "requested") return response({ error: "secret request is no longer requested" }, 409);
         if (!await storage.secret.has(record.vaultRef)) return response({ error: "secret value is not available in SecretProvider" }, 409);
         const ready = await business.markSecretAvailable(record.id);
