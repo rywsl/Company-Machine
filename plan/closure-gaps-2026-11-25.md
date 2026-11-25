@@ -163,18 +163,18 @@
 | 断点 | 证据 | 观察与影响 | 源码 |
 | --- | --- | --- | --- |
 | 无效 Ingress 重发变成成功响应 | 实测 | 同键同内容的无效 JSON 首次 422，重发 200 且 `accepted: true`。有效请求并发去重和暂存恢复已有正例。 | [重复响应](../backend/src/ingress.ts#L220) |
-| 已提交事件可能在重启后永久漏投 | 实测 | 完成事件已经提交，但建立投递记录前中断。重开后事件仍在，Webhook 无记录。新事件可以正常签名投递。 | [提交后通知](../backend/src/async-db.ts#L117) · [启动恢复](../backend/src/delivery-webhooks.ts#L259) |
-| 退避中的 Webhook 重启后可能不再执行 | 实测 | 启动时未到期的记录被排除。推进时钟到期后仍不执行，第二次重启才发送。 | [恢复筛选](../backend/src/async-db.ts#L1629) · [周期恢复](../backend/src/async-server.ts#L1327) |
-| HTTP 失败重复计算尝试次数 | 实测 | 配置最多两次，首次 503 就进入 failed。持久化尝试数仍为 1。 | [计数](../backend/src/async-db.ts#L1660) · [失败分支](../backend/src/delivery-webhooks.ts#L308) |
-| 迟到的回执覆盖取消终态 | 实测 | 取消接口已返回 `cancelled`，放行迟到的 HTTP 200 后状态变为 `delivered`。 | [取消与投递](../backend/src/delivery-webhooks.ts#L306) · [终态写入](../backend/src/async-db.ts#L1664) |
-| Run 完成交付回调遗漏产物引用 | 实测 | Run 完成事件包含 `outputs`，回调从 `artifact_refs` 等字段构造列表，已封存产物存在时回调列表仍为空。 | [完成事件](../backend/src/async-db.ts#L1393) · [投递字段](../backend/src/delivery-webhooks.ts#L307) |
-| 多实例投递缺少数据库层条件认领 | 源码 | 并发去重依靠单进程内存集合。数据库将记录改成 delivering 时缺少当前状态条件。多个投递管理器共享库时存在重复发送窗口。 | [进程内认领](../backend/src/delivery-webhooks.ts#L256) · [数据库写入](../backend/src/async-db.ts#L1660) |
+| 已提交事件可能在重启后永久漏投 | 修复后回归通过 | 交付游标只在所有订阅完成持久入队后推进。模拟入队数据库故障时游标停在事件之前，重启管理器重放事件并只建立一条投递记录。 | [回归](../backend/tests/delivery-webhooks.test.ts) · [交付游标](../backend/src/delivery-webhooks.ts#L298) |
+| 退避中的 Webhook 重启后可能不再执行 | 修复后回归通过 | `listRecoverableDeliveries` 按持久 `next_attempt_at` 过滤，重启保留退避时间。时钟到期后管理器自动认领并执行下一次发送。 | [回归](../backend/tests/delivery-webhooks.test.ts) · [恢复筛选](../backend/src/async-db.ts#L2782) |
+| HTTP 失败重复计算尝试次数 | 修复后回归通过 | 每次数据库条件认领原子递增 `attempts`，重启接管或失败结算不重复递增。两次上限实验记录 1、2 次尝试。 | [回归](../backend/tests/delivery-webhooks.test.ts) · [认领](../backend/src/async-db.ts#L2816) |
+| 迟到的回执覆盖取消终态 | 修复后回归通过 | 取消清除 claim token，迟到响应结算带旧 token，条件更新为零，`cancelled` 保持终态。共享数据库双管理器回归通过。 | [回归](../backend/tests/delivery-webhooks.test.ts) · [结算围栏](../backend/src/async-db.ts#L2827) |
+| Run 完成交付回调遗漏产物引用 | 修复后回归通过 | 完成事件缺少完整输出时，管理器读取所有 UnitRun 的封存记录并补齐 artifact、material、file 和 lineage 引用。 | [回归](../backend/tests/delivery-webhooks.test.ts) · [引用补齐](../backend/src/delivery-webhooks.ts#L217) |
+| 多实例投递缺少数据库层条件认领 | 修复后回归通过 | 多管理器共享数据库时只有一方取得 `delivering` 条件认领，另一方无法发送或覆盖结算。 | [回归](../backend/tests/delivery-webhooks.test.ts) · [条件认领](../backend/src/async-db.ts#L2816) |
 
 ## 业务包、迁移与备份
 
 | 断点 | 证据 | 观察与影响 | 源码 |
 | --- | --- | --- | --- |
-| 异步业务包正常导出失败 | 实测 | 带工位的常规系统执行 `business export --package` 退出 1。规范 JSON 序列化拒绝导出对象中的 `undefined`，未生成目标包。 | [CLI 出包](../backend/src/cli.ts#L109) · [规范序列化](../backend/src/business-package.ts#L115) |
+| 异步业务包正常导出失败 | 当前 HEAD 已闭环 | 旧审计曾在异步包导出遇到 `undefined` 序列化失败。当前异步 CLI 往返、CAS 文件校验、默认调度图、Registry 路径脱钩、买方验收和回滚均通过，未复现该故障。 | [业务包回归](../backend/tests/business-package.test.ts) · [异步移植回归](../backend/tests/async-portability.test.ts) |
 | 缺省 DAG 在业务包往返中变成显式空图 | 实测 | 源端无显式图时能调度已有工位。通过 JSON 导出及底层写包器完成打包后，买方仍有工位记录，但新 Run 以零工位失败。平台备份也继承该路径。 | [缺省图导出](../backend/src/async-portability.ts#L96) · [导入投影](../backend/src/async-portability.ts#L178) · [排产选择](../backend/src/async-db.ts#L834) |
 | 买方重绑定和重新准入缺少完成路径 | 源码、实测 | 包的校验和安装可成功，返回的 `acceptance` 为 `not_run`。缺少买方端把资源绑定、Gate 实跑和投产状态串成一个工作流的证据。 | [校验返回](../backend/src/cli.ts#L213) · [安装返回](../backend/src/cli.ts#L598) · [资产规范](../spec/system/assets.md#L414) |
 | 平台备份未恢复接入和交付配置 | 实测 | 备份验证及两套业务安装均成功，但源端各一个 Ingress 路由和 Delivery 订阅，恢复后各为零。此处为平台迁移包路径。 | [备份导出内容](../backend/src/platform-backup.ts#L124) · [恢复](../backend/src/platform-backup.ts#L157) |

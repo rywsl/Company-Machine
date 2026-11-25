@@ -111,6 +111,36 @@ test("async webhook replays committed events after downtime without replaying ev
   } finally { await resumed.close(); await store.close(); }
 });
 
+test("async webhook leaves the event cursor behind when durable enqueue fails and replays after restart", async () => {
+  const clock = new FakeClock();
+  const store = await openAsyncStore(clock);
+  const system = await store.createBusinessSystem({ name: "delivery" });
+  const initial = new AsyncDeliveryWebhookManager(store, secret);
+  const subscription = await subscribe(initial, system.id);
+  const originalCreate = store.createDelivery.bind(store);
+  let failed = true;
+  store.createDelivery = async (input: Record<string, unknown>) => {
+    if (failed) {
+      failed = false;
+      throw new Error("simulated delivery database outage");
+    }
+    return originalCreate(input);
+  };
+  const event = await store.appendEvent("run.completed", { businessSystemId: system.id, runId: "after-outage" });
+  await delay(40);
+  expect(await store.deliveryEventCursor()).toBeLessThan(event.seq);
+  expect(await store.listDeliveries(subscription.id)).toHaveLength(0);
+  await initial.close();
+  store.createDelivery = originalCreate;
+  const resumed = new AsyncDeliveryWebhookManager(store, secret, async () => new Response("ok"));
+  try {
+    const delivered = await awaitDelivery(resumed, subscription.id, ({ status }) => status === "delivered");
+    expect(delivered.eventId).toBe(event.id);
+    expect(delivered.attempts).toBe(1);
+    expect(await store.deliveryEventCursor()).toBeGreaterThanOrEqual(event.seq);
+  } finally { await resumed.close(); await store.close(); }
+});
+
 test("async webhook waits across a restart and counts each attempt once", async () => {
   const clock = new FakeClock();
   const store = await openAsyncStore(clock);
