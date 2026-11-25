@@ -147,7 +147,7 @@ Kiri 厂长验收必须在 Linux 进程中执行。验收前用 `MAO_CONTAINER_R
 | `backend/tests/objective-authority.test.ts` | 工位契约和目标授权、密钥拒绝、恢复泵生成只读发现资产、事件水位、跨连接预算竞争和 UTC 日界 |
 | `backend/tests/job-evidence-assets.test.ts` | 工位证据资产登记和读取、Job Gate 封存与物料引用、重复登记、密钥与缺引用拒绝 |
 | `backend/tests/objective-plan.test.ts` | 目标计划结构、资产与执行来源、Registry 授权交集、已封存物料、认领围栏、重复提交及阻塞周期结案 |
-| `backend/tests/m17-witness.test.ts` | M17 配置预检、真实 Bun 子进程证据、事件水位和协议快照校验 |
+| `backend/tests/m17-witness.test.ts` | M17 配置预检、终态见证的输入范围和固定镜像、真实 Bun 子进程证据、事件水位和协议快照校验 |
 | `backend/tests/objective-dispatch.test.ts` | 固定 Worker 运行时、跨连接认领、单次 Run 绑定、Job 来源、预算保留和结算、终态及撤销拒绝 |
 | `backend/tests/objective-worker-mcp.test.ts` | 经离线 Worker 入口注册 MCP、绑定 ACP 会话和单次授权、拒绝越权参数、终态后重复调用回显已准入 Run |
 | `backend/tests/objective-evaluation.test.ts` | 受控 Job 证据、实际脚本和 Gate、来源链与事实校验、收尾租约接管和原子结算 |
