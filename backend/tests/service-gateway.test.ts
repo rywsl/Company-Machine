@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CounterIds, FakeClock, LocalProvider, loadSnapshot, Snapshot } from "../src/legacy";
@@ -121,6 +121,88 @@ test("AsyncRunner fetches a service workspace file through factoryctl and fences
   } finally {
     await db.close();
     supplier.stop();
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("factoryctl service checks the configured origin at every redirect", { timeout: 60_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-service-redirect-"));
+  const bodyFile = join(root, "request.json");
+  await Bun.write(bodyFile, '{"task":"fixture"}');
+  let foreignRequests = 0;
+  let loopRequests = 0;
+  const foreign = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch() {
+    foreignRequests++;
+    return Response.json({ result: "wrong origin" });
+  } });
+  const supplier = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+    switch (new URL(request.url).pathname) {
+      case "/redirect/relative":
+        return new Response(null, { status: 308, headers: { location: "capture" } });
+      case "/redirect/capture":
+        return Response.json({ method: request.method, body: await request.text(), contentType: request.headers.get("content-type") });
+      case "/keep-method":
+        return new Response(null, { status: 307, headers: { location: "/redirect/capture" } });
+      case "/switch-method":
+        return new Response(null, { status: 303, headers: { location: "/redirect/capture" } });
+      case "/through-same-origin":
+        return new Response(null, { status: 307, headers: { location: "/outside-origin" } });
+      case "/outside-origin":
+        return new Response(null, { status: 307, headers: { location: foreign.url.href } });
+      case "/loop":
+        loopRequests++;
+        return new Response(null, { status: 302, headers: { location: "/loop" } });
+      default:
+        return new Response(null, { status: 404 });
+    }
+  } });
+  const run = async (action: string, args: string[]) => {
+    const child = Bun.spawn([Bun.argv[0], join(import.meta.dir, "../src/legacy/factoryctl.ts"), "service", action, ...args], {
+      env: { ...process.env, FACTORY_SERVICE_BASE_URL: supplier.url.href },
+      stdout: "pipe", stderr: "ignore",
+    });
+    const [exitCode, stdout] = await Promise.all([child.exited, new Response(child.stdout).text()]);
+    return { exitCode, stdout };
+  };
+  const readProtocol = async (action: string, path: string, method = "GET") => {
+    const reply = await run(action, ["--method", method, "--path", path, ...(method === "POST" ? ["--body", bodyFile] : [])]);
+    expect(reply.exitCode).toBe(0);
+    return JSON.parse(reply.stdout);
+  };
+  const capture = { method: "GET", body: "", contentType: null };
+  try {
+    expect(await readProtocol("submit", "/keep-method", "POST")).toEqual({
+      method: "POST", body: '{"task":"fixture"}', contentType: "application/json",
+    });
+    expect(await readProtocol("submit", "/switch-method", "POST")).toEqual(capture);
+    expect(await readProtocol("poll", "/redirect/relative")).toEqual(capture);
+    for (const [action, flag] of [["openapi", "--out"], ["fetch", "--dest"]]) {
+      const file = join(root, action + ".json");
+      const reply = await run(action, ["--url", new URL("/redirect/relative", supplier.url).href, flag, file]);
+      expect(reply.exitCode).toBe(0);
+      expect(JSON.parse(await Bun.file(file).text())).toEqual(capture);
+    }
+
+    const unavailable = join(root, "must-stay-absent.json");
+    const escapedUrl = new URL("/through-same-origin", supplier.url).href;
+    const commands: Array<[string, string[]]> = [
+      ["submit", ["--method", "POST", "--path", "/through-same-origin", "--body", bodyFile]],
+      ["poll", ["--method", "GET", "--path", "/through-same-origin"]],
+      ["openapi", ["--url", escapedUrl, "--out", unavailable]],
+      ["fetch", ["--url", escapedUrl, "--dest", unavailable]],
+    ];
+    for (const [action, args] of commands) {
+      const reply = await run(action, args);
+      expect(reply.exitCode).toBe(4);
+    }
+    expect(foreignRequests).toBe(0);
+    expect(existsSync(unavailable)).toBe(false);
+    const loop = await run("poll", ["--method", "GET", "--path", "/loop"]);
+    expect(loop.exitCode).toBe(4);
+    expect(loopRequests).toBe(21);
+  } finally {
+    supplier.stop();
+    foreign.stop();
     rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

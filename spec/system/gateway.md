@@ -94,6 +94,8 @@ factoryctl service openapi --url URL --out FILE
 
 请求与响应仍走 `/factory/ctl` 邮箱（D7）。`submit` / `poll` 的 HTTP 由沙箱内的 `factoryctl` 发往机器 `runtime.service` 声明的地址（示例：`http://127.0.0.1:8080`，仅容器内）。宿主看不到这个端口。
 
+`submit`、`poll`、`openapi` 和 URL 取回只向配置服务的同一协议、主机及有效端口发送请求。每次重定向都在发送前检查，最多跟随 20 次。同源重定向遵循标准 HTTP Fetch 的方法和请求体规则。
+
 宿主 `CtlHandler` 不代发 HTTP。它只记录邮箱里的状态，供审计。真正的 HTTP 在沙箱内完成。
 
 ### 3.2 CLI
