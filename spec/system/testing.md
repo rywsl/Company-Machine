@@ -195,7 +195,7 @@ Kiri 厂长验收必须在 Linux 进程中执行。验收前用 `MAO_CONTAINER_R
 | `backend/tests/admit-static.test.ts` | Registry CLI 准入表达式、诊断位置、严格模式和历史 conformance 用例 |
 | `backend/tests/legacy-harvest.test.ts` | 工位产物采集、路径边界、匹配顺序和异常结果 |
 | `backend/tests/legacy-connectors.test.ts` | Source 摄入与检验、Sink 幂等发布与核验、超时及拒绝的回执状态、回执血缘和沙箱命令 |
-| `backend/tests/service-gateway.test.ts` | ServiceGateway 的 OpenAPI 3.x 工具映射、allowlist 拒绝和稳定 Claude MCP manifest |
+| `backend/tests/service-gateway.test.ts` | OpenAPI 3.x 工具映射、allowlist、Claude MCP manifest、沙箱文件取回和服务重定向边界 |
 | `backend/tests/legacy-instances.test.ts` | pooled/resident 实例配置、租借复用、重置隔离、持久生命周期事件和本地驻留进程 |
 | `backend/tests/legacy-egress.test.ts` | Registry 出网策略编译、授权等级、域名与方法匹配、CONNECT 和非法配置 |
 | `backend/tests/legacy-egress-forwarder.test.ts` | 本地代理认证、域名和方法拒绝、地址固定、本地 HTTP 和 CONNECT 转发、Unix 套接字权限与清理 |

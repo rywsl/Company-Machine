@@ -83,13 +83,13 @@ function emitArguments(args: string[]): { port: string; dir: string; labels: Rec
 export function log(message: string): void { mkdirSync(ctlDir(), { recursive: true }); writeFileSync(join(ctlDir(), "log.jsonl"), `${JSON.stringify({ at: new Date().toISOString(), message })}\n`, { encoding: "utf8", flag: "a" }); }
 export function fail(reason: string): never { atomic(join(ctlDir(), "fail.json"), { reason }); throw new FactoryError("AGENT_ERROR", reason); }
 
-function serviceBaseUrl(): string {
+function serviceBaseUrl(): URL {
   const value = process.env.FACTORY_SERVICE_BASE_URL?.trim();
   if (!value) throw new FactoryError("SERVICE_UNAVAILABLE", "缺少服务地址");
   try {
     const url = new URL(value);
     if (!/^https?:$/.test(url.protocol) || url.username || url.password) throw new Error("invalid service URL");
-    return url.href.replace(/\/$/, "");
+    return url;
   } catch { throw new FactoryError("SERVICE_UNAVAILABLE", "服务地址不合法"); }
 }
 
@@ -100,12 +100,37 @@ function servicePath(value: unknown): string {
   return value;
 }
 
+const serviceRedirectStatuses = new Set([301, 302, 303, 307, 308]);
+const maxServiceRedirects = 20;
+
+async function fetchWithinService(base: URL, url: URL, method = "GET", body?: string): Promise<Response> {
+  for (let redirects = 0; ; redirects++) {
+    if (url.origin !== base.origin || url.protocol !== base.protocol || url.username || url.password) {
+      throw new FactoryError("SERVICE_FAILED", "请求地址超出服务边界");
+    }
+    const response = await fetch(url, {
+      method, body, headers: body === undefined ? undefined : { "content-type": "application/json" },
+      redirect: "manual",
+    });
+    const location = response.headers.get("location");
+    if (!serviceRedirectStatuses.has(response.status) || location === null) return response;
+    await response.body?.cancel();
+    if (redirects >= maxServiceRedirects) throw new FactoryError("SERVICE_FAILED", "服务重定向次数超限");
+    try { url = new URL(location, url); }
+    catch { throw new FactoryError("SERVICE_FAILED", "服务重定向地址不合法"); }
+    const switchToGet = (response.status === 301 || response.status === 302) && method === "POST"
+      || response.status === 303 && method !== "GET" && method !== "HEAD";
+    if (switchToGet) {
+      method = "GET";
+      body = undefined;
+    }
+  }
+}
+
 async function serviceRequest(method: string, path: string, bodyPath?: string): Promise<unknown> {
-  const response = await fetch(new URL(servicePath(path), serviceBaseUrl()), {
-    method,
-    headers: bodyPath ? { "content-type": "application/json" } : undefined,
-    body: bodyPath ? await Bun.file(mapPath(bodyPath)).text() : undefined,
-  });
+  const base = serviceBaseUrl();
+  const response = await fetchWithinService(base, new URL(servicePath(path), base), method,
+    bodyPath ? await Bun.file(mapPath(bodyPath)).text() : undefined);
   const text = await response.text();
   let value: unknown = text;
   try { value = text ? JSON.parse(text) : {}; } catch { /* Preserve plain service responses for diagnostics. */ }
@@ -148,12 +173,7 @@ async function serviceCommand(argv: string[]): Promise<void> {
     return;
   }
   if (!args.url || !destinationArgument || args.path) throw new FactoryError("CLI_USAGE", args.action === "openapi" ? "service openapi 需要 --url 和 --out" : "service fetch 需要 --url 或 --path，以及 --dest");
-  const url = new URL(args.url);
-  const base = new URL(serviceBaseUrl());
-  if (url.protocol !== base.protocol || url.hostname !== base.hostname || url.port !== base.port) {
-    throw new FactoryError("SERVICE_FAILED", "取回地址超出服务边界");
-  }
-  const response = await fetch(url);
+  const response = await fetchWithinService(serviceBaseUrl(), new URL(args.url));
   if (!response.ok) throw new FactoryError("SERVICE_FAILED", `取回返回 HTTP ${response.status}`, { status: response.status });
   const destination = mapPath(destinationArgument);
   const bytes = new Uint8Array(await response.arrayBuffer());
