@@ -6,13 +6,14 @@ import { materialOutputRoot, type CollectedMaterialFile, type createMaterialFile
 import { projectSourceFacts } from "./project-sources";
 import type { PrepareProjectSources, PreparedProjectSources } from "./project-source-mounts";
 import { AcpTransport, defaultAcpSpawn, withKimiCliFallback, type AcpSpawn } from "./acp";
-import { OfficialCliTransport, requireDeclaredTransport, harnessAcpAvailable, harnessControlPlaneRoot, harnessCredentialVariable, harnessEndpointEnv, harnessFailureReason, type HarnessEvent, type OfficialSpawn } from "./harness";
+import { OfficialCliTransport, requireDeclaredTransport, harnessAcpAvailable, harnessControlPlaneRoot, harnessCredentialVariable, harnessEndpointEnv, harnessFailureReason, type HarnessEvent, type OfficialSpawn, type OperatorSandboxMount } from "./harness";
 import { HarnessTurn } from "./harness-turn";
 import { resolveOperatorBinding } from "./operator-binding";
 import { createUnitRunOwner, unitRunOwnerExited, unitRunProcessScope } from "./unit-run-owner";
 import { SourceToolUnavailableError } from "./source-fetcher";
 import { join } from "node:path";
 import { openOperatorMailbox, writePlatformContract, type OperatorMailbox } from "./platform-contract";
+import { validateOperatorSandboxGrant, type OperatorSandboxGrant } from "./runtime-revisions";
 
 export interface OperatorCoordinatorOptions {
   store: SqliteStore;
@@ -49,6 +50,37 @@ function redactCredentialValues(value: unknown, secrets: string[]): unknown {
   return value;
 }
 
+function activeSandboxGrant(store: SqliteStore, unit: BusinessUnit): OperatorSandboxGrant | undefined {
+  try {
+    const row = store.db.query<{ configuration: string }>(
+      "SELECT configuration FROM runtime_revisions WHERE business_system_id=? AND target_kind='operator' AND target_id=? AND status='active' ORDER BY created_at DESC,id DESC LIMIT 1",
+    ).get(unit.businessSystemId, unit.id);
+    if (!row) return undefined;
+    const configuration = JSON.parse(row.configuration || "{}") as Record<string, unknown>;
+    const candidate = configuration.sandboxGrant ?? configuration.sandbox_grant;
+    return candidate === undefined ? undefined : validateOperatorSandboxGrant(candidate);
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith("PERMISSION_REQUEST_INVALID")) throw error;
+    return undefined;
+  }
+}
+
+function sandboxMountsForGrant(
+  grant: OperatorSandboxGrant | undefined,
+  sources: readonly { id: string }[],
+  prepared: PreparedProjectSources | undefined,
+): OperatorSandboxMount[] {
+  if (!grant?.writableMounts?.length) return [];
+  return grant.writableMounts.map((requested) => {
+    const numeric = /^source:?([0-9]+)$/.exec(requested.sourceRef)?.[1] ?? (/^[0-9]+$/.test(requested.sourceRef) ? requested.sourceRef : undefined);
+    const sourceId = sources.findIndex((source) => source.id === requested.sourceRef);
+    const index = numeric ? Number(numeric) : sourceId >= 0 ? sourceId + 1 : Number.NaN;
+    const mount = prepared?.mounts.find((item) => item.index === index);
+    if (!mount) throw new Error("operator-sandbox-mount-source-unavailable");
+    return { source: mount.source, target: requested.target, readonly: false };
+  });
+}
+
 /** Runs a business-system operator through an external official Harness. */
 export class OperatorCoordinator {
   private readonly active = new Map<string, Promise<void>>();
@@ -62,12 +94,12 @@ export class OperatorCoordinator {
     this.cwd = options.cwd ?? harnessControlPlaneRoot;
   }
 
-  private signal(unit: BusinessUnit, unitRun: UnitRun, kind: OperatorSignalKind, severity: OperatorSignalSeverity, summary: string, options: Partial<Pick<OperatorSignalInput, "detail" | "requiredResource" | "requestedAction" | "refs" | "requiresAction" | "source">> = {}): void {
+  private signal(unit: BusinessUnit, unitRun: UnitRun, kind: OperatorSignalKind, severity: OperatorSignalSeverity, summary: string, options: Partial<Pick<OperatorSignalInput, "detail" | "requiredResource" | "requestedAction" | "permissionRequest" | "refs" | "requiresAction" | "source">> = {}): void {
     try {
       const input: OperatorSignalInput = {
         runId: unitRun.runId, unitRunId: unitRun.id, unitId: unit.id, businessSystemId: unit.businessSystemId,
         projectId: unit.projectId, kind, severity, summary, detail: options.detail, requiredResource: options.requiredResource,
-        requestedAction: options.requestedAction, refs: options.refs ?? [], source: options.source ?? "platform",
+        requestedAction: options.requestedAction, permissionRequest: options.permissionRequest, refs: options.refs ?? [], source: options.source ?? "platform",
         requiresAction: options.requiresAction ?? (severity === "blocking" || severity === "error"),
         dedupeKey: `${unitRun.id}:${kind}:${options.requiredResource ?? options.refs?.join(",") ?? summary}`,
       };
@@ -98,6 +130,8 @@ export class OperatorCoordinator {
         : typeof metadata.requiredResource === "string" ? metadata.requiredResource : undefined,
       requestedAction: typeof metadata.requested_action === "string" ? metadata.requested_action
         : typeof metadata.requestedAction === "string" ? metadata.requestedAction : undefined,
+      permissionRequest: metadata.permission_request === undefined && metadata.permissionRequest === undefined
+        ? undefined : validateOperatorSandboxGrant(metadata.permission_request ?? metadata.permissionRequest),
       refs,
       requiresAction,
       source: metadata.source === "script" || metadata.source === "platform" ? metadata.source : "harness",
@@ -298,6 +332,8 @@ export class OperatorCoordinator {
             detail: typeof visible.detail === "string" ? visible.detail : undefined,
             requestedAction: typeof visible.requested_action === "string" ? visible.requested_action : undefined,
             requiredResource: typeof visible.required_resource === "string" ? visible.required_resource : undefined,
+            permissionRequest: visible.permission_request === undefined && visible.permissionRequest === undefined
+              ? undefined : validateOperatorSandboxGrant(visible.permission_request ?? visible.permissionRequest),
             requiresAction: visible.requires_action !== false,
             source: "script",
           });
@@ -334,6 +370,12 @@ export class OperatorCoordinator {
         if (!value) throw new Error("project-credential-vault-entry-missing");
         credentials[resource.name] = value;
       }
+      const sandboxGrant = activeSandboxGrant(this.options.store, unit);
+      if (sandboxGrant && !profile.image) {
+        this.options.store.completeUnitRun(unitRun.id, "waiting_resources", [], "SANDBOX_GRANT_UNSUPPORTED", owner.token);
+        return null;
+      }
+      const sandboxMounts = sandboxMountsForGrant(sandboxGrant, ownProject?.sources ?? [], sourceMounts);
       const session = await turn.start(transport, {
         task: this.taskFor(unit, runId, sources, materials, materialInputs?.files ?? []),
         contract: "你是业务系统 Operator。只使用官方 Harness 能力处理项目。每个可交付结果必须额外输出一行 JSONL，格式为 {\"type\":\"mao.record\",\"record_type\":\"material\",\"kind\":\"...\",\"ref\":\"...\",\"summary\":\"面向人的说明\",\"files\":[{\"ref\":\"...\",\"path\":\"...\"}]}。文件字段只放引用，不嵌入文件内容。缺少项目资源时输出 {\"type\":\"mao.secret_request\",\"name\":\"...\",\"purpose\":\"...\",\"scope\":\"...\"}，由项目资源请求流程向用户呈现。"
@@ -350,6 +392,8 @@ export class OperatorCoordinator {
         network: profile.network === "egress" ? "egress" : "none",
         egressBaseUrl: profile.baseUrl,
         projectSources: sourceMounts?.mounts,
+        operatorSandboxGrant: sandboxGrant,
+        operatorSandboxMounts: sandboxMounts,
         platformContractRoot: this.options.platformContractRoot ?? platformContractRoot,
         operatorMailbox: this.options.operatorMailbox ?? operatorMailbox?.root,
         materialFiles: materialStage ? { outputDirectory: materialStage.outputDirectory, inputs: materialInputs?.mounts ?? [] } : undefined,

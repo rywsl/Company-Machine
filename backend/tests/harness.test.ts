@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { chooseTransport, decodeOfficialLine, harnessCredentialVariable, harnessEndpointEnv, harnessProcessCommand, officialCliInvocation, officialHarness, officialHarnesses, OfficialCliTransport, spawnOfficialProcess, supportsLocalProjectMounts, windowsClaudeExecutable } from "../src/harness";
+import { chooseTransport, compileOperatorSandboxGrant, decodeOfficialLine, harnessCredentialVariable, harnessEndpointEnv, harnessProcessCommand, officialCliInvocation, officialHarness, officialHarnesses, OfficialCliTransport, spawnOfficialProcess, supportsLocalProjectMounts, windowsClaudeExecutable } from "../src/harness";
 import { harnessEgressPlan } from "../src/harness-sandbox";
 import { AcpTransport, decodeAcpLine } from "../src/acp";
 import type { HarnessEvent, HarnessSession } from "../src/harness";
@@ -204,6 +204,49 @@ test("gives a trusted Foreman a root-only private workspace without host engine 
   } finally {
     rmSync(workspace, { recursive: true, force: true });
   }
+});
+
+test("compiles an approved Operator sandbox grant into container flags and a tool manifest", async () => {
+  if (process.platform !== "linux") return;
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "mao-operator-grant-"));
+  const source = join(root, "source");
+  const platform = join(root, "platform");
+  mkdirSync(source);
+  mkdirSync(platform);
+  const image = "registry.example/operator@sha256:" + "a".repeat(64);
+  try {
+    const result = harnessProcessCommand(["claude"], {
+      containerImage: image, network: "none", env: {}, platformContractRoot: platform,
+      operatorSandboxGrant: {
+        runAs: "root", linuxCapabilities: ["CAP_CHOWN"], sourceWrite: true, noNewPrivileges: false, readOnly: false,
+        writableMounts: [{ sourceRef: "operator-cache", target: "/workspace/cache" }],
+        mcpTools: ["browser"], services: ["render"],
+      },
+      operatorSandboxMounts: [{ source, target: "/workspace/cache", readonly: false }],
+    });
+    expect(result.command).toContain("--user");
+    expect(result.command).toContain("0:0");
+    expect(result.command).toContain("--cap-add");
+    expect(result.command).toContain("CAP_CHOWN");
+    expect(result.command).toContain(`type=bind,source=${source},target=/workspace/cache`);
+    expect(result.command).not.toContain("--security-opt");
+    expect(result.command).not.toContain("--read-only");
+    expect(result.command).not.toContain("--privileged");
+    expect(result.command).not.toContain("host");
+    expect(Bun.file(join(platform, "tool-manifest.json"))).toBeTruthy();
+    expect(JSON.parse(await Bun.file(join(platform, "tool-manifest.json")).text())).toEqual({ version: 1, mcp: ["browser"], services: ["render"] });
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("rejects unresolved or unsafe Operator sandbox mounts", () => {
+  const image = "registry.example/operator@sha256:" + "a".repeat(64);
+  expect(() => harnessProcessCommand(["claude"], {
+    containerImage: image, network: "none", env: {},
+    operatorSandboxGrant: { writableMounts: [{ sourceRef: "workspace", target: "/workspace/cache" }] },
+  })).toThrow("unresolved");
+  expect(() => compileOperatorSandboxGrant({
+    runAs: "sandbox", writableMounts: [{ sourceRef: "workspace", target: "/workspace/cache" }],
+  }, [{ source: "/tmp/docker.sock", target: "/workspace/cache", readonly: false }])).toThrow("socket");
 });
 
 test("allows only a trusted Foreman to use the isolated bridge network", () => {

@@ -33,6 +33,7 @@ import type {
   OperatorSignalKind,
   OperatorSignalSeverity,
 } from "./models";
+import { validateOperatorSandboxGrant } from "./runtime-revisions";
 
 export const BUSINESS_RECORD_SCHEMA = "mao.business-record/1";
 
@@ -243,7 +244,7 @@ export class SqliteStore {
         id TEXT PRIMARY KEY, run_id TEXT NOT NULL, unit_run_id TEXT NOT NULL, unit_id TEXT NOT NULL,
         business_system_id TEXT NOT NULL, project_id TEXT, kind TEXT NOT NULL, severity TEXT NOT NULL,
         summary TEXT NOT NULL, detail TEXT, required_resource TEXT, requested_action TEXT,
-        refs TEXT NOT NULL DEFAULT '[]', source TEXT NOT NULL, requires_action INTEGER NOT NULL DEFAULT 0,
+        permission_request TEXT, refs TEXT NOT NULL DEFAULT '[]', source TEXT NOT NULL, requires_action INTEGER NOT NULL DEFAULT 0,
         dedupe_key TEXT NOT NULL UNIQUE, status TEXT NOT NULL DEFAULT 'queued', foreman_inbox_id TEXT,
         created_at TEXT NOT NULL, updated_at TEXT NOT NULL
       );
@@ -405,6 +406,7 @@ export class SqliteStore {
     this.addColumnIfMissing("foreman_outbox", "business_reason", "TEXT");
     this.addColumnIfMissing("foreman_outbox", "queue_seq", "INTEGER");
     this.addColumnIfMissing("foreman_outbox", "claim_token", "TEXT");
+    this.addColumnIfMissing("operator_foreman_signals", "permission_request", "TEXT");
     this.backfillForemanQueueSequence();
     const queueMax = Number(this.db.query<{ value: number }>("SELECT COALESCE(MAX(queue_seq),0) AS value FROM foreman_outbox").get()?.value ?? 0);
     this.db.query("UPDATE business_sequences SET value=? WHERE name=? AND value<?").run(queueMax, "foreman_outbox", queueMax);
@@ -2010,7 +2012,9 @@ export class SqliteStore {
       businessSystemId: row.business_system_id, projectId: row.project_id ?? undefined,
       kind: row.kind as OperatorSignalKind, severity: row.severity as OperatorSignalSeverity,
       summary: row.summary, detail: row.detail ?? undefined, requiredResource: row.required_resource ?? undefined,
-      requestedAction: row.requested_action ?? undefined, refs: parseList(row.refs), source: row.source,
+      requestedAction: row.requested_action ?? undefined,
+      permissionRequest: row.permission_request ? validateOperatorSandboxGrant(parseJson(row.permission_request)) : undefined,
+      refs: parseList(row.refs), source: row.source,
       requiresAction: Boolean(row.requires_action), dedupeKey: row.dedupe_key, status: row.status,
       createdAt: row.created_at,
     };
@@ -2040,19 +2044,22 @@ export class SqliteStore {
         return { signal, message: { id: message.id, role: message.role, body: message.body, metadata: parseJson(message.metadata), createdAt: message.created_at }, envelope, events: [], duplicate: true };
       }
       const createdAt = this.timestamp();
-      const signal: OperatorSignal = { ...input, id: this.uuid(), status: "queued", createdAt };
+      const permissionRequest = input.permissionRequest ? validateOperatorSandboxGrant(input.permissionRequest) : undefined;
+      if (permissionRequest && input.kind !== "permission_request") throw new Error("PERMISSION_REQUEST_INVALID:kind");
+      const signal: OperatorSignal = { ...input, ...(permissionRequest ? { permissionRequest } : {}), id: this.uuid(), status: "queued", createdAt };
       this.db.query(`INSERT INTO operator_foreman_signals
-        (id,run_id,unit_run_id,unit_id,business_system_id,project_id,kind,severity,summary,detail,required_resource,requested_action,refs,source,requires_action,dedupe_key,status,created_at,updated_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+        (id,run_id,unit_run_id,unit_id,business_system_id,project_id,kind,severity,summary,detail,required_resource,requested_action,permission_request,refs,source,requires_action,dedupe_key,status,created_at,updated_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
         .run(signal.id, signal.runId, signal.unitRunId, signal.unitId, signal.businessSystemId, signal.projectId ?? null,
           signal.kind, signal.severity, signal.summary, signal.detail ?? null, signal.requiredResource ?? null,
-          signal.requestedAction ?? null, json(signal.refs), signal.source, signal.requiresAction ? 1 : 0,
+          signal.requestedAction ?? null, permissionRequest ? json(permissionRequest) : null, json(signal.refs), signal.source, signal.requiresAction ? 1 : 0,
           signal.dedupeKey, signal.status, createdAt, createdAt);
       const message = this.addTalkMessage({ role: "operator", body: signal.summary, metadata: {
         source: "operator", signal_id: signal.id, signal_kind: signal.kind, severity: signal.severity,
         run_id: signal.runId, unit_run_id: signal.unitRunId, unit_id: signal.unitId,
         business_system_id: signal.businessSystemId, project_id: signal.projectId, refs: signal.refs,
         detail: signal.detail, required_resource: signal.requiredResource, requested_action: signal.requestedAction,
+        permission_request: signal.permissionRequest,
         requires_action: signal.requiresAction,
       } });
       this.bridgeHumanTalk(message.id, message.body, "operator");

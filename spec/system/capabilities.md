@@ -30,6 +30,8 @@
 - **沙箱资源（M11-08）**：机器 `runtime.resources` 的 `shm_mb`、`tmp_mb`、`pids`、`writable`。
 - **镜像构建（M11-08）**：`images.network` 缺省改为 `default`。
 
+业务 Operator 还可以使用厂长确认的 Runtime Revision grant。grant 按 Operator 绑定保存，只有对应的 control apply 后才进入容器启动参数。它可以声明 UID/GID、Linux capability、根文件系统读写状态、注册来源的写入方式、网络模式和 MCP/Service 工具清单。缺少 grant 时继续使用固定的非 root、cap-drop、no-new-privileges 和只读基线。grant 不得声明 `--privileged`、host network、`docker.sock` 或未校验的宿主路径。
+
 **不做什么**
 
 | 不做 | 原因 |

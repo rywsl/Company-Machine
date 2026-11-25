@@ -558,7 +558,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       };
       const runtimeProcedureError = (error: unknown) => {
         if (error instanceof FactoryError && error.code === "REGISTRY_ROUTE_CHANGED") return response({ code: error.code, message: error.message }, 409);
-        if (!(error instanceof Error) || !/^(?:IMPROVEMENT_[A-Z_]+|RUNTIME_[A-Z_]+|BUSINESS_ACCEPTANCE_REQUIRED)$/.test(error.message)) throw error;
+        if (!(error instanceof Error) || !/^(?:IMPROVEMENT_[A-Z_]+|RUNTIME_[A-Z_]+|PERMISSION_[A-Z_]+|BUSINESS_ACCEPTANCE_REQUIRED)(?::[A-Za-z]+)?$/.test(error.message)) throw error;
         const conflict = /(?:_PENDING|_CONFLICT|_RETRYABLE|_PLANNED|_REQUIRED|_APPLIED)$/.test(error.message);
         return response({ code: error.message, message: error.message }, conflict ? 409 : 400);
       };
@@ -1384,6 +1384,35 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           const { interrupted, dispatchRunIds, ...view } = updated;
           await dispatchControlEffects({ interrupted, dispatchRunIds });
           return response(view);
+        } catch (error) { return runtimeProcedureError(error); }
+      }
+      const permissionGrantMatch = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/runtime\/permission-grants$/);
+      if (permissionGrantMatch && method === "POST") {
+        const denied = roleDenied("foreman");
+        if (denied) return denied;
+        const systemId = id(permissionGrantMatch[1]);
+        if (!hasWholeSystemScope(systemId)) return response({ code: "FORBIDDEN_SCOPE", message: "只有业务系统范围凭据可以授予 Operator 权限" }, 403);
+        const input = await body();
+        if (typeof input.target_id !== "string" || !input.target_id.trim() || !input.grant || typeof input.grant !== "object" || Array.isArray(input.grant)) return response({ error: "target_id and grant are required" }, 400);
+        if (input.scope !== undefined && input.scope !== "future" && input.scope !== "queued" && input.scope !== "running") return response({ error: "scope must be future, queued, or running" }, 400);
+        const target = await business.getBusinessUnit(input.target_id);
+        if (!target || target.businessSystemId !== systemId || target.kind !== "operator") return response({ error: "permission grant target was not found in this business system" }, 404);
+        const service = business as unknown as { grantOperatorPermission?: (input: Record<string, unknown>) => Promise<unknown>; grantRuntimePermissions?: (input: Record<string, unknown>) => Promise<unknown> };
+        const grantRuntimePermissions = service.grantOperatorPermission ?? service.grantRuntimePermissions;
+        if (!grantRuntimePermissions) return response({ error: "runtime permission grants are unavailable" }, 501);
+        try {
+          const result = await grantRuntimePermissions.call(business, {
+            businessSystemId: systemId, targetId: input.target_id, targetKind: "operator", grant: input.grant,
+            scope: input.scope, signalId: input.signal_id, unitRunId: input.unit_run_id,
+            reason: typeof input.reason === "string" && input.reason.trim() ? input.reason.trim() : "Foreman permission grant",
+            patchSummary: typeof input.patch_summary === "string" && input.patch_summary.trim() ? input.patch_summary.trim() : "Operator permission grant",
+            createdBy: principal?.role ?? "foreman",
+          });
+          if (result && typeof result === "object") {
+            const effects = result as { interrupted?: RuntimeControlEffects["interrupted"]; dispatchRunIds?: string[] };
+            await dispatchControlEffects({ interrupted: effects.interrupted ?? [], dispatchRunIds: effects.dispatchRunIds ?? [] });
+          }
+          return response(result, 201);
         } catch (error) { return runtimeProcedureError(error); }
       }
       const revisionsMatch = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/runtime\/(revisions|controls)(?:\/([^/]+))?$/);
