@@ -5,6 +5,19 @@ import { randomUuid, SystemClock, utcIso, type Clock } from "./legacy/foundation
 
 type VaultRecord = { ref: string; iv: string; tag: string; ciphertext: string; updatedAt: string };
 
+export function openBaoVaultKey(ref: string): string {
+  return ref.slice("vault://".length).replace(/^secret\/+/, "").replace(/^\/+|\/+$/g, "");
+}
+
+export function isDeploymentVaultReference(ref: string, provider: "local" | "openbao"): boolean {
+  if (!ref.startsWith("vault://")) return false;
+  const key = provider === "openbao" ? openBaoVaultKey(ref) : ref.slice("vault://".length);
+  const namespace = provider === "openbao"
+    ? key.split("/").find((segment) => segment && segment !== ".")
+    : key.split("/", 1)[0];
+  return namespace === "shadow" || namespace === "kms";
+}
+
 export interface VaultAccess {
   put(ref: string, value: string): void;
   has(ref: string): boolean;

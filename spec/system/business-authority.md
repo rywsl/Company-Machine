@@ -25,6 +25,8 @@
 
 外部样本使用预载且固定摘要的 Harness 和 `MAO_EGRESS_RELAY_IMAGE`。受管代理仅允许访问已批准的 HTTPS 主机。影子容器只接收合成任务和本轮凭据，输出仅保存结构化记录摘要。授权变化会使旧影子证据失效。同步入口支持离线样本。
 
+`vault://shadow/` 和 `vault://kms/` 是部署保留的密钥命名空间。项目密钥接口在创建申请、提供密钥、标记就绪、拒绝、撤销和轮换时检查管理员权限，包括历史申请和 OpenBao 中指向同一保留路径的引用。部署方可以直接通过活动 SecretProvider 配置影子凭据。
+
 ## 对话与唤醒
 
 用户对话和 Operator 信号都进入持久化 Foreman inbox。Operator 信号按 UnitRun 和资源或引用去重。只有 requiresAction=true 的边界消息自动创建新的 Foreman 轮次，完成和产物信息作为可追溯上下文写入 talk。

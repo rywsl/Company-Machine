@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { ProviderError, providerFailure } from "./provider-errors";
 import type { KmsProvider, SecretProvider } from "./providers";
 import { randomUuid } from "./legacy/foundation";
+import { openBaoVaultKey } from "./vault";
 
 export interface OpenBaoOptions {
   addr: string;
@@ -177,7 +178,7 @@ export class OpenBaoKmsProvider implements KmsProvider, SecretProvider {
 
   private kvPath(ref: string): string {
     if (!ref.startsWith("vault://")) throw new ProviderError("PROVIDER_CONFIG_INVALID", "secret reference must start with vault://");
-    const raw = ref.slice("vault://".length).replace(/^secret\/+/, "").replace(/^\/+|\/+$/g, "");
+    const raw = openBaoVaultKey(ref);
     if (!raw || raw.includes("..") || /[?#]/.test(raw)) throw new ProviderError("PROVIDER_CONFIG_INVALID", "secret reference is invalid");
     return `${this.kvMount}/data/${raw.split("/").map(encodeURIComponent).join("/")}`;
   }

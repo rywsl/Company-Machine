@@ -1,6 +1,40 @@
 import { expect, test } from "bun:test";
 import { createApp } from "../src/server";
 
+test("scoped legacy secret governance protects persisted deployment references", async () => {
+  const previous = { scopes: process.env.MAO_AUTH_SCOPES_JSON, csrf: process.env.MAO_CSRF_TOKEN };
+  const projectId = "legacy-vault-scope";
+  process.env.MAO_AUTH_SCOPES_JSON = JSON.stringify({ "fixture-foreman": { role: "foreman", projects: [projectId] } });
+  process.env.MAO_CSRF_TOKEN = "legacy-vault-csrf";
+  const writes: string[] = [];
+  const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false, vault: {
+    put(ref) { writes.push(ref); },
+    delete(ref) { writes.push(ref); return true; },
+    get() { return undefined; },
+    has() { return false; },
+    refs() { return []; },
+  } });
+  try {
+    const system = app.store.createBusinessSystem({ name: "Legacy vault fixture" });
+    app.store.createIntake({ business_system_id: system.id, name: "Legacy vault project" }, { projectId, sourceIds: [] });
+    const historical = app.store.createSecretRequest({ projectId, name: "HISTORICAL", vaultRef: "vault://shadow/fixture", metadata: { kind: "source-tool" } });
+    const headers = { authorization: "Bearer fixture-foreman", "x-mao-csrf": "legacy-vault-csrf", "content-type": "application/json" };
+    for (const action of ["value", "ready", "deny", "revoke", "rotate"]) {
+      const response = await app.fetch(new Request("http://localhost/api/v1/secrets/requests/" + historical.id + "/" + action, {
+        method: "POST", headers, body: JSON.stringify({ project_id: projectId, value: "synthetic" }),
+      }));
+      expect(response.status).toBe(403);
+      expect(await response.json()).toMatchObject({ code: "FORBIDDEN_SECRET_NAMESPACE" });
+    }
+    expect(writes).toEqual([]);
+    expect(app.store.getSecretRequest(historical.id)?.status).toBe("requested");
+  } finally {
+    app.stop();
+    if (previous.scopes === undefined) delete process.env.MAO_AUTH_SCOPES_JSON; else process.env.MAO_AUTH_SCOPES_JSON = previous.scopes;
+    if (previous.csrf === undefined) delete process.env.MAO_CSRF_TOKEN; else process.env.MAO_CSRF_TOKEN = previous.csrf;
+  }
+});
+
 test("scoped credentials cannot cross business systems or mutate global control", async () => {
   const previous = {
     token: process.env.MAO_AUTH_TOKEN,
