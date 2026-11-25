@@ -1,10 +1,11 @@
 import { expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, rmSync, unlinkSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { AsyncBusinessStore } from "../src/async-db";
 import { AsyncBusinessKernel } from "../src/async-kernel";
-import { createBackup, restoreBackup, verifyBackup } from "../src/backup";
+import { assertObjectiveOperationsResolved, createBackup, restoreBackup, verifyBackup } from "../src/backup";
 import { SqliteStore } from "../src/db";
 import { Context } from "../src/legacy/context";
 import { canonicalJson } from "../src/legacy/foundation";
@@ -20,6 +21,26 @@ import { AsyncProviderStateDatabase } from "../src/state-database";
 import { BunSqliteStateProvider } from "../src/storage-bun-sql";
 import { runCommand, type CommandResult } from "../runtime/podman";
 import { resolveGitExecutable } from "../runtime/git";
+
+test("objective backup trusts the current service journal over an earlier fetch event", () => {
+  const db = new Database(":memory:");
+  try {
+    db.exec(`
+      CREATE TABLE execution_origins (kind TEXT, execution_id TEXT);
+      CREATE TABLE job_events (job_id TEXT, kind TEXT, data TEXT, seq INTEGER);
+      CREATE TABLE service_operations (job_id TEXT, state TEXT);
+      INSERT INTO execution_origins VALUES ('job','job-1');
+      INSERT INTO job_events VALUES ('job-1','service.submit','{"task_id":"task-1"}',1), ('job-1','service.fetch','{}',2);
+      INSERT INTO service_operations VALUES ('job-1','fetching'), ('other-job','submitting');
+    `);
+    const tables = new Set(["execution_origins", "job_events", "service_operations"]);
+    expect(() => assertObjectiveOperationsResolved(db, tables)).toThrow("目标服务操作仍需对账");
+    db.exec("UPDATE service_operations SET state='completed' WHERE job_id='job-1'");
+    assertObjectiveOperationsResolved(db, tables);
+  } finally {
+    db.close();
+  }
+});
 
 async function inTemporaryDirectory(run: (root: string) => Promise<void>): Promise<void> {
   const root = join("tmp", `backup-${randomUUID()}`);

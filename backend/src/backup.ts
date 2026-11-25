@@ -168,11 +168,22 @@ function hasObjectives(db: Database, known: Set<string>): boolean {
 
 export function assertObjectiveOperationsResolved(db: Database, known: ReadonlySet<string>): void {
   if (!known.has("execution_origins")) return;
+  const hasServiceJournal = known.has("service_operations");
+  if (hasServiceJournal) {
+    const operation = db.query<{ job_id: string }>(`
+      SELECT operation.job_id FROM service_operations AS operation
+      JOIN execution_origins AS origin ON origin.kind='job' AND origin.execution_id=operation.job_id
+      WHERE operation.state NOT IN ('prepared','completed') LIMIT 1
+    `).get();
+    if (operation) throw new FactoryError("BACKUP_EXTERNAL_UNRESOLVED", "目标服务操作仍需对账", { job_id: operation.job_id, operation: "service" });
+  }
   if (known.has("job_events")) {
+    const withoutJournal = hasServiceJournal
+      ? "AND NOT EXISTS (SELECT 1 FROM service_operations WHERE job_id=event.job_id)" : "";
     const events = db.query<{ job_id: string; kind: string; data: string }>(`
       SELECT event.job_id,event.kind,event.data FROM job_events AS event
       JOIN execution_origins AS origin ON origin.kind='job' AND origin.execution_id=event.job_id
-      WHERE event.kind IN ('service.submit.started','service.submit','service.fetch') ORDER BY event.job_id,event.seq
+      WHERE event.kind IN ('service.submit.started','service.submit','service.fetch') ${withoutJournal} ORDER BY event.job_id,event.seq
     `).all();
     const pending = new Map<string, "started" | "submitted">();
     for (const { job_id, kind, data } of events) {

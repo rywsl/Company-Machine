@@ -11,6 +11,8 @@ import { bindSqlParameters, MysqlStateProvider, PostgresStateProvider, normalize
 import { ManagedDatabase } from "../src/sqlite";
 import { createStorageProviders, type StorageProviders } from "../src/storage-factory";
 import { migrateStorage, readActiveStoragePointer } from "../src/storage-migration";
+import { inspectRemoteObjectiveMigration } from "../src/remote-storage-preflight";
+import type { AsyncStateProvider, AsyncStateTransaction } from "../src/storage-bun-sql";
 import { VaultStore } from "../src/vault";
 import { ProviderStateDatabase } from "../src/state-database";
 import { SqliteStore } from "../src/db";
@@ -513,6 +515,72 @@ test("dry-run migration never writes the active provider pointer", async () => {
     rmSync(sourceRoot, { recursive: true, force: true });
     rmSync(targetRoot, { recursive: true, force: true });
   }
+});
+
+test("remote Objective migration preflight reads its guards and digest from one source transaction", async () => {
+  let starts = 0;
+  let openGrant = false;
+  let fetching = false;
+  let visibility = true;
+  const operations: string[] = [];
+  const transaction = {
+    execute: async (statement: string) => {
+      operations.push(statement);
+      expect(statement).toBe("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
+      return { changes: 0 };
+    },
+    query: async (statement: string) => {
+      operations.push(statement);
+      if (statement.includes("information_schema.tables")) {
+        const tables = [
+          "asset_authorizations", "asset_edges", "asset_records", "async_registry_files", "budget_entries", "epoch_pointers",
+          "execution_origins", "foreman_outbox", "job_events", "jobs", "objective_closeout_claims", "objective_cycle_inboxes",
+          "objective_cycles", "objective_dispatches", "objective_task_results", "objectives", "receipts", "run_requests",
+          "runs", "service_operations",
+        ];
+        return tables.filter((name) => visibility || name !== "service_operations")
+          .map((name) => ({ name, engine: "PostgreSQL" }));
+      }
+      if (statement.includes("SELECT grant_json")) return openGrant ? [{ grant_json: '{"expires_at":"2099-01-01T00:00:00.000Z"}' }] : [];
+      if (statement.includes("FROM service_operations AS operation") && statement.includes("operation.state")) return fetching ? [1] : [];
+      if (statement.includes("FROM job_events AS event")) {
+        return openGrant ? [{ job_id: "fixture", data: "{}", kind: "service.submit.started" }] : [];
+      }
+      if (statement === "SELECT * FROM objectives") return [{ state: openGrant ? "active" : "paused" }];
+      return [];
+    },
+  } as AsyncStateTransaction;
+  const source: AsyncStateProvider = {
+    kind: "postgres",
+    close: async () => {},
+    query: async () => { throw new Error("source query escaped the snapshot"); },
+    execute: async () => { throw new Error("preflight attempted a source write"); },
+    migrate: async () => { throw new Error("preflight attempted a source migration"); },
+    verify: async () => [],
+    status: async () => ({ kind: "postgres", mode: "production", available: true }),
+    transaction: async <T>(work: (tx: AsyncStateTransaction) => T | Promise<T>) => {
+      starts++;
+      return work(transaction);
+    },
+  };
+  const paused = await inspectRemoteObjectiveMigration(source);
+  expect(paused).toMatchObject({ source: "postgres", dryRun: true, switched: false, eligible: true, blocked: [] });
+  expect(await inspectRemoteObjectiveMigration(source)).toEqual(paused);
+  openGrant = true;
+  const active = await inspectRemoteObjectiveMigration(source);
+  expect(active).toMatchObject({ eligible: false, blocked: ["active_objective_grant", "unresolved_objective_service"] });
+  expect(active.tables.find(({ name }) => name === "objectives")?.digest)
+    .not.toBe(paused.tables.find(({ name }) => name === "objectives")?.digest);
+  openGrant = false;
+  fetching = true;
+  expect(await inspectRemoteObjectiveMigration(source))
+    .toMatchObject({ eligible: false, blocked: ["unresolved_objective_service"] });
+  visibility = false;
+  await expect(inspectRemoteObjectiveMigration(source)).rejects.toMatchObject({
+    code: "MIGRATE_UNSUPPORTED", detail: { reason: "source_schema_incomplete", missing_tables: ["service_operations"] },
+  });
+  expect(starts).toBe(5);
+  expect(operations[0]).toMatch(/REPEATABLE READ READ ONLY/);
 });
 
 test("remote migration follows foreign keys and preserves numeric-looking text in typed MySQL verification", async () => {
