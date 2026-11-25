@@ -1,4 +1,5 @@
 import { canonicalJson, digestBytes, SystemClock, utcIso, type Clock } from "./legacy/foundation";
+import { inspectObjectiveSourceClosure, type ObjectiveClosureReaders } from "./objective-source-closure";
 import { ProviderError } from "./provider-errors";
 import { assertAllowedTable, buildInClause } from "./sql";
 import { AsyncProviderStateDatabase, type AsyncStateDatabase } from "./state-database";
@@ -104,7 +105,7 @@ function stableColumn(value: unknown): unknown {
   return value;
 }
 
-export async function inspectRemoteObjectiveMigration(source: AsyncStateProvider, clock: Clock = new SystemClock()) {
+export async function inspectRemoteObjectiveMigration(source: AsyncStateProvider, clock: Clock = new SystemClock(), readers?: ObjectiveClosureReaders) {
   if (source.kind === "sqlite") throw new ProviderError("MIGRATE_UNSUPPORTED", "Expected a PostgreSQL or MySQL migration source");
   const database = AsyncProviderStateDatabase.from(source);
   return database.transaction(async (db) => {
@@ -143,6 +144,8 @@ export async function inspectRemoteObjectiveMigration(source: AsyncStateProvider
       ))).sort();
       tables.push({ name, rows: rows.length, digest: digestBytes(new TextEncoder().encode(canonicalJson(encoded))) });
     }
-    return { source: source.kind, dryRun: true, switched: false, eligible: blocked.length === 0, blocked, tables };
+    const closure = readers === undefined ? undefined : await inspectObjectiveSourceClosure(db, readers);
+    return { source: source.kind, dryRun: true, switched: false, eligible: blocked.length === 0 && (closure?.complete ?? true),
+      blocked, tables, ...(closure ? { closure } : {}) };
   });
 }
