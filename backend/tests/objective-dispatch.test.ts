@@ -112,6 +112,14 @@ test("objective task assignment pins the Registry Agent and fences two independe
       worker: { agent_key: "Agent:text-worker@1", runtime_key: "OperatorRuntime:fake-agent@1" } });
     expect(replay).toEqual(assigned);
     expect(await second.listReady(10)).toEqual([assigned.message_id]);
+    await db.exec("CREATE TABLE objective_restore_state(singleton INTEGER PRIMARY KEY,restore_generation INTEGER,accepted_at TEXT,accepted_by TEXT)");
+    await db.query("INSERT INTO objective_restore_state VALUES(1,4,NULL,NULL)").run();
+    expect(await second.listReady(10)).toEqual([]);
+    await expect(second.claim(snapshot, assigned.message_id, "before-acceptance", 60)).rejects.toMatchObject({
+      code: "OBJECTIVE_STATE_INVALID", detail: { reason: "restore_needs_acceptance", restore_generation: 4 },
+    });
+    await grants.acceptRestore(4, "human:fixture");
+    expect(await second.listReady(10)).toEqual([assigned.message_id]);
     const contenders = await Promise.all([
       dispatches.claim(snapshot, assigned.message_id, "first", 60),
       second.claim(snapshot, assigned.message_id, "second", 60),

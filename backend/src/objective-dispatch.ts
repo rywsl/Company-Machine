@@ -7,6 +7,7 @@ import { canonicalBytes, canonicalJson, digestBytes, RandomIds, utcIso, type Clo
 import type { Snapshot } from "./legacy/snapshot";
 import { ObjectiveContractAuthority } from "./objective-authority";
 import { ObjectiveBudgetLedger, objectiveWrite } from "./objective-budget";
+import { initializeObjectiveRestoreState, readObjectiveRestoreState, requireObjectiveRestoreAcceptance } from "./objective-grants";
 import { readRegistryRunRoute } from "./registry-run-route";
 import type { AsyncStateDatabase } from "./state-database";
 
@@ -114,6 +115,7 @@ export class ObjectiveTaskDispatchStore {
     readonly assets: ObjectiveContractAuthority, readonly budget: ObjectiveBudgetLedger) {}
 
   static async open(db: AsyncStateDatabase, clock: Clock) {
+    await initializeObjectiveRestoreState(db);
     const schema = db.dialect === "mysql" ? `CREATE TABLE IF NOT EXISTS objective_dispatches (
       cycle_id VARCHAR(128) NOT NULL, task_id VARCHAR(128) NOT NULL, message_id VARCHAR(128) NOT NULL UNIQUE,
       plan_asset VARCHAR(128) NOT NULL, epoch VARCHAR(128) NOT NULL, payload MEDIUMTEXT NOT NULL, state VARCHAR(32) NOT NULL,
@@ -144,6 +146,7 @@ export class ObjectiveTaskDispatchStore {
 
   private async fenceEpoch(db: AsyncStateDatabase, snapshot: Snapshot, id: string) {
     await db.query('UPDATE epoch_pointers SET "commit"="commit" WHERE name=?').run("active");
+    await requireObjectiveRestoreAcceptance(db);
     const active = await db.query<{ epoch: string }>('SELECT "commit" AS epoch FROM epoch_pointers WHERE name=?').get("active");
     if (active?.epoch !== snapshot.epoch) throw new FactoryError("ASSET_CONTEXT_STALE", "目标任务的 Registry 已变化", { id });
   }
@@ -222,6 +225,8 @@ export class ObjectiveTaskDispatchStore {
   }
 
   async listReady(limit: number): Promise<string[]> {
+    const restore = await readObjectiveRestoreState(this.db);
+    if (restore && !restore.accepted_at) return [];
     const rows = await this.db.query<{ message_id: string }>(`
       SELECT dispatch.message_id FROM objective_dispatches AS dispatch JOIN objective_cycles AS cycle ON cycle.id=dispatch.cycle_id
       JOIN objectives AS target ON target.id=cycle.objective_id

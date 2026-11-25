@@ -9,7 +9,7 @@ import { ObjectiveBudgetLedger } from "../src/objective-budget";
 import { ObjectiveGrantStore } from "../src/objective-grants";
 import { canonicalJson, FakeClock } from "../src/legacy/foundation";
 import { loadSnapshot } from "../src/legacy/snapshot";
-import { AsyncProviderStateDatabase } from "../src/state-database";
+import { AsyncProviderStateDatabase, type AsyncStateDatabase } from "../src/state-database";
 import { BunSqliteStateProvider } from "../src/storage-bun-sql";
 
 const fixture = "tests/fixtures/registry-m2";
@@ -34,6 +34,47 @@ function contract() {
 function database(dsn = "sqlite://:memory:") {
   return AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn }));
 }
+
+test("remote Objective restore acceptance fences resume and records one actor per generation", async () => {
+  for (const dialect of ["postgres", "mysql"] as const) {
+    const fixture = database();
+    const clock = new FakeClock(new Date("2026-11-25T00:00:00.000Z"));
+    let lockedReads = 0;
+    const remote = (db: AsyncStateDatabase): AsyncStateDatabase => ({
+      dialect,
+      exec: db.exec.bind(db),
+      query: <T>(sql: string) => {
+        if (sql.endsWith(" FOR UPDATE")) lockedReads++;
+        return db.query<T>(sql.replace(/ FOR UPDATE$/, ""));
+      },
+      transaction: (work) => db.transaction((tx) => work(remote(tx))),
+      close: db.close.bind(db),
+    });
+    try {
+      const store = await ObjectiveGrantStore.open(remote(fixture), clock);
+      await fixture.exec('CREATE TABLE epoch_pointers (name VARCHAR(64) PRIMARY KEY, "commit" VARCHAR(128) NOT NULL)');
+      await fixture.query("INSERT INTO objectives VALUES(?,?,?,?,?,?,NULL,?,?,?)")
+        .run("fixture", "asset", '{"expires_at":"2099-01-01T00:00:00.000Z"}', "{}", "paused",
+          "2026-11-25T00:00:00.000Z", "restore_needs_acceptance", "human:source", "2026-11-25T00:00:00.000Z");
+      const resume = () => store.change("fixture", "resume", "human:tester");
+      await expect(resume()).rejects.toMatchObject({ code: "OBJECTIVE_INVALID", detail: { field: "epoch" } });
+      await fixture.query("INSERT INTO objective_restore_state VALUES(1,4,NULL,NULL)").run();
+      await expect(resume()).rejects.toMatchObject({
+        code: "OBJECTIVE_STATE_INVALID", detail: { reason: "restore_needs_acceptance", restore_generation: 4 },
+      });
+      await expect(store.acceptRestore(3, "human:tester")).rejects.toMatchObject({ code: "OBJECTIVE_STATE_INVALID" });
+      const results = await Promise.all([store.acceptRestore(4, "human:first"), store.acceptRestore(4, "human:second")]);
+      expect(results[0]).toMatchObject({ restore_generation: 4, accepted_at: "2026-11-25T00:00:00.000Z" });
+      expect(results[1]).toEqual(results[0]);
+      await expect(resume()).rejects.toMatchObject({ code: "OBJECTIVE_INVALID", detail: { field: "epoch" } });
+      await fixture.query("UPDATE objective_restore_state SET restore_generation=5,accepted_at=NULL,accepted_by=NULL").run();
+      await expect(resume()).rejects.toMatchObject({
+        code: "OBJECTIVE_STATE_INVALID", detail: { reason: "restore_needs_acceptance", restore_generation: 5 },
+      });
+      expect(lockedReads).toBeGreaterThan(0);
+    } finally { await fixture.close(); }
+  }
+});
 
 test("objective budget reservations remain single-use across workers, UTC midnight and restart", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-objective-budget-"));
@@ -238,6 +279,11 @@ test("host CLI freezes Registry contracts and manages durable versioned objectiv
         await store.db.query("INSERT INTO runs (id,line,epoch,state,plan,plan_digest,inputs,budget_cap_usd,trigger,created_at,updated_at,sink_mode) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
           .run(id, line, epoch, "SUCCEEDED", "{}", "fixture-digest", "{}", 0, "{}", activated.next_due_at, activated.next_due_at, sinkMode);
       }
+      await store.db.exec("CREATE TABLE objective_restore_state(singleton INTEGER PRIMARY KEY,restore_generation INTEGER,accepted_at TEXT,accepted_by TEXT)");
+      await store.db.query("INSERT INTO objective_restore_state VALUES(1,4,NULL,NULL)").run();
+      await first.recoverQueuedWork();
+      expect(await store.db.query("SELECT id FROM objective_cycles").all()).toEqual([]);
+      await (await ObjectiveGrantStore.open(store.db)).acceptRestore(4, "human:owner");
       await first.recoverQueuedWork();
       const cursor = await store.db.query<{ watermark: number }>("SELECT COALESCE(MAX(seq),0) AS watermark FROM events").get();
       await second.recoverQueuedWork();

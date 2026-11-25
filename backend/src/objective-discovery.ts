@@ -4,6 +4,7 @@ import { canonicalBytes, canonicalJson, digestBytes, RandomIds, utcIso, type Clo
 import type { Snapshot } from "./legacy/snapshot";
 import { ObjectiveContractAuthority } from "./objective-authority";
 import { ObjectiveBudgetLedger, objectiveWrite } from "./objective-budget";
+import { initializeObjectiveRestoreState, readObjectiveRestoreState } from "./objective-grants";
 import type { BlobProvider } from "./providers";
 import { buildInClause } from "./sql";
 import { asyncTableColumns, type AsyncStateDatabase } from "./state-database";
@@ -17,6 +18,7 @@ export class ObjectiveDiscovery {
     private readonly clock: Clock, private readonly assets: ObjectiveContractAuthority) {}
 
   static async open(root: string, db: AsyncStateDatabase, blob: BlobProvider, clock: Clock) {
+    await initializeObjectiveRestoreState(db);
     await db.exec(db.dialect === "mysql" ? `CREATE TABLE IF NOT EXISTS objective_cycles (
       id VARCHAR(128) PRIMARY KEY, objective_id VARCHAR(128) NOT NULL, number INTEGER NOT NULL,
       state VARCHAR(32) NOT NULL, plan_asset VARCHAR(128), checks LONGTEXT NOT NULL, evidence LONGTEXT NOT NULL,
@@ -43,6 +45,8 @@ export class ObjectiveDiscovery {
       throw new FactoryError("CONTINUITY_CONFIG_INVALID", "目标发现需启用资产、常驻 Foreman 和 Registry");
     }
     const at = utcIso(this.clock.now());
+    const restore = await readObjectiveRestoreState(this.db);
+    if (restore && !restore.accepted_at) return [];
     await this.closeExpired(at);
     const due = await this.db.query<DueGrant>(`SELECT id,asset_id,grant_json,standards,next_due_at,active_cycle FROM objectives
       WHERE state='active' AND active_cycle IS NULL AND next_due_at<=? ORDER BY next_due_at,id LIMIT 20`).all(at);
@@ -60,6 +64,8 @@ export class ObjectiveDiscovery {
   private async openCycle(target: DueGrant, snapshot: Snapshot, at: string): Promise<string | undefined> {
     return this.db.transaction(async (db) => {
       await db.query('UPDATE epoch_pointers SET "commit"="commit" WHERE name=?').run("active");
+      const restore = await readObjectiveRestoreState(db, true);
+      if (restore && !restore.accepted_at) return;
       const active = await db.query<{ epoch: string }>('SELECT "commit" AS epoch FROM epoch_pointers WHERE name=?').get("active");
       if (active?.epoch !== snapshot.epoch) return;
       await db.query("UPDATE objectives SET state=state WHERE id=?").run(target.id);

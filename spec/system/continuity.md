@@ -289,6 +289,8 @@ outbox 的领取必须有过期可重领的 owner/generation/claim_until，done 
 
 本地 SQLite 冷恢复返回 `restore_generation`。管理员完成恢复验真并确认资源归属后，执行 `factory objective accept-restore GENERATION --by NAME`。确认只绑定本次恢复代次。原授权仍须用 `factory objective resume ID --by NAME` 恢复并重校 Registry 标准。冷恢复保留完成的历史记录，对副本中未完成的离线 Run 写入取消终态。业务移交包沿用自己的买方验收流程。
 
+PostgreSQL 和 MySQL 目标授权同样读取已登记的恢复代次。当前代次尚未确认时，CLI 阻止新增授权和恢复现有授权，控制面暂停目标发现与任务派工。并发确认只保留一个操作者及时间，重复确认返回该记录。没有恢复记录的工厂按原授权流程运行。
+
 
 ### 5.9 服务池输出隔离与旧验收矛盾（R01，M17-04）
 
