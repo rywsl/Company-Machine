@@ -93,7 +93,7 @@ async function prepare(root: string, db: AsyncProviderStateDatabase, clock: Fake
   });
 }
 
-test("offline objective Worker scopes Kimi ACP run_start to its current assignment and replays one Run", { timeout: 25_000 }, async () => {
+test("offline objective Worker scopes Kimi ACP run_start and run_get to its assigned Run", { timeout: 25_000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-worker-mcp-test-"));
   const db = AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://" + join(root, "state.db") }));
   const clock = new FakeClock(new Date(at));
@@ -102,6 +102,7 @@ test("offline objective Worker scopes Kimi ACP run_start to its current assignme
   try {
     const fixture = await prepare(root, db, clock, image);
     const results: any[] = [];
+    const reads: any[] = [];
     const permissions: any[] = [];
     let fallback = false;
     const sessionId = "current-official-session";
@@ -121,6 +122,8 @@ test("offline objective Worker scopes Kimi ACP run_start to its current assignme
           options: [{ optionId: "approve_once", kind }, { optionId: "approve_always", kind: "allow_always" }] },
       });
       const call = (args: object = {}) => mcp("tools/call", { name: "run_start", arguments: args });
+      const read = (run_id: string) => mcp("tools/call", { name: "run_get", arguments: { run_id } });
+      let runId: string;
       return { stdout, kill() {}, stdin: { async write(bytes) {
         const frame = JSON.parse(new TextDecoder().decode(bytes));
         switch (frame.method) {
@@ -130,7 +133,7 @@ test("offline objective Worker scopes Kimi ACP run_start to its current assignme
           case "session/new":
             expect(frame.params.mcpServers).toEqual([{ name: "factory", command: "/usr/local/bin/node", args: ["/factory/objective-worker/bridge.mjs"], env: [] }]);
             expect((await mcp("initialize")).message.result.capabilities).toEqual({ tools: {} });
-            expect((await mcp("tools/list")).message.result.tools.map(({ name }: { name: string }) => name)).toEqual(["run_start"]);
+            expect((await mcp("tools/list")).message.result.tools.map(({ name }: { name: string }) => name)).toEqual(["run_start", "run_get"]);
             results.push((await call()).message.result);
             emit({ id: frame.id, result: { sessionId } });
             break;
@@ -146,7 +149,8 @@ test("offline objective Worker scopes Kimi ACP run_start to its current assignme
               results.push((await call({ line: "Line:outside@1" })).message.error);
               results.push((await call()).message.result);
               results.push((await call()).message.result);
-              const { run_id: runId } = JSON.parse(results[2].content[0].text);
+              runId = JSON.parse(results[2].content[0].text).run_id;
+              reads.push((await read(runId)).message.result);
               expect(await fixture.grants.get(fixture.grant.id)).toMatchObject({ reserved_usd: 0.25, spent_usd: 0 });
               const runs = await AsyncRunRepository.open(db, clock, new RandomIds());
               await runs.transition(runId, "CANCELLING");
@@ -155,6 +159,14 @@ test("offline objective Worker scopes Kimi ACP run_start to its current assignme
               permission("second", "mcp__factory__run_start");
             } else if (frame.id === "second") {
               results.push((await call()).message.result);
+              permission("read-wrong", "mcp__factory__run_get");
+            } else if (frame.id === "read-wrong") {
+              reads.push((await read("another-run")).message.result);
+              permission("read-exact", "mcp__factory__run_get");
+            } else if (frame.id === "read-exact") {
+              results.push((await call()).message.result);
+              reads.push((await read(runId)).message.result);
+              reads.push((await read(runId)).message.result);
               emit({ id: 3, result: { stopReason: "refusal" } });
             }
         }
@@ -171,7 +183,7 @@ test("offline objective Worker scopes Kimi ACP run_start to its current assignme
     expect(permissions.slice(0, 3)).toMatchObject([
       { id: "wrong-tool", error: { code: -32601 } }, { id: "wrong-session", error: { code: -32601 } }, { id: "wrong-option", error: { code: -32601 } },
     ]);
-    expect(permissions.slice(3)).toMatchObject(["first", "second"].map((id) => ({
+    expect(permissions.slice(3)).toMatchObject(["first", "second", "read-wrong", "read-exact"].map((id) => ({
       id, result: { outcome: { outcome: "selected", optionId: "approve_once" } },
     })));
     expect(results[0]).toMatchObject({ isError: true });
@@ -180,6 +192,12 @@ test("offline objective Worker scopes Kimi ACP run_start to its current assignme
     expect(actualRun.run_id).toBeTruthy();
     expect(results[3]).toMatchObject({ isError: true });
     expect(results[4]).toEqual(results[2]);
+    expect(results[5]).toMatchObject({ isError: true });
+    expect(reads[0]).toMatchObject({ isError: true });
+    expect(reads[1]).toMatchObject({ isError: true });
+    expect(JSON.parse(reads[2].content[0].text)).toMatchObject({ run_id: actualRun.run_id, state: "CANCELLED" });
+    expect(JSON.parse(reads[2].content[0].text).as_of_seq).toBeGreaterThan(0);
+    expect(reads[3]).toMatchObject({ isError: true });
     expect(await db.query("SELECT run_id,request_key FROM run_requests").all()).toEqual([{ run_id: actualRun.run_id, request_key: fixture.assignment.message_id }]);
     expect(await db.query("SELECT objective_id,cycle_id,task_id,parent_kind,parent_id FROM execution_origins WHERE kind='run' AND execution_id=?").get(actualRun.run_id))
       .toEqual({ objective_id: fixture.grant.id, cycle_id: "cycle-1", task_id: "task-1", parent_kind: "turn", parent_id: fixture.assignment.message_id + "/1" });

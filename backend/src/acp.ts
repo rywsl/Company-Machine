@@ -1,7 +1,7 @@
 import type { HarnessDefinition, HarnessEvent, HarnessSession, HarnessSessionRequest, HarnessTransport } from "./harness";
 import { decodeOfficialLine, officialAcpExecutable, spawnOfficialProcess } from "./harness";
 import { waitForHarness } from "./harness-turn";
-import { objectiveWorkerAcpTool, objectiveWorkerMcpNode, objectiveWorkerMcpTarget, type ObjectiveWorkerMcp } from "./objective-worker-mcp";
+import { objectiveWorkerToolFromTitle, objectiveWorkerMcpNode, objectiveWorkerMcpTarget, type ObjectiveWorkerMcp } from "./objective-worker-mcp";
 
 export type AcpProcess = {
   stdout: ReadableStream<Uint8Array>;
@@ -465,11 +465,12 @@ class AcpSession implements HarnessSession {
     if (!this.workerMcp || message.method !== "session/request_permission" || !this.sessionId) return false;
     const params = object(message.params);
     const toolCall = object(params?.toolCall);
-    if (params?.sessionId !== this.sessionId || toolCall?.title !== objectiveWorkerAcpTool
-      || typeof toolCall.toolCallId !== "string" || !toolCall.toolCallId.trim() || toolCall.toolCallId.length > 256
+    const tool = objectiveWorkerToolFromTitle(toolCall?.title);
+    if (params?.sessionId !== this.sessionId || !tool
+      || typeof toolCall?.toolCallId !== "string" || !toolCall.toolCallId.trim() || toolCall.toolCallId.length > 256
       || !Array.isArray(params.options)) return false;
     const choices = params.options.map(object).filter((option) => option?.optionId === "approve_once");
-    return choices.length === 1 && choices[0]?.kind === "allow_once" && this.workerMcp.allowOnce(this.sessionId, toolCall.toolCallId);
+    return choices.length === 1 && choices[0]?.kind === "allow_once" && this.workerMcp.allowOnce(this.sessionId, toolCall.toolCallId, tool);
   }
 
   private async request(id: number, method: string, params: Record<string, unknown>): Promise<Record<string, unknown>> {

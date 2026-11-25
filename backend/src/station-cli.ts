@@ -267,6 +267,12 @@ export async function runStationCli(argv: string[]): Promise<number> {
       const parsed = readOptions(flags, ["--by"]);
       console.log(canonicalJson(await runObjectiveCli(root, operation, id, { by: required(parsed, "--by") })));
     }
+    else if (operation === "release-source" && id && !id.startsWith("--")) {
+      const parsed = readOptions(flags, ["--by", "--transfer-id"]);
+      console.log(canonicalJson(await runObjectiveCli(root, operation, id, {
+        by: required(parsed, "--by"), transferId: required(parsed, "--transfer-id"),
+      })));
+    }
     else if ((operation === "authorize" || operation === "pause" || operation === "resume" || operation === "revoke") && id && !id.startsWith("--")) {
       const allowed = operation === "authorize" ? ["--by", "--grant"] : operation === "resume" ? ["--by"] : ["--by", "--reason"];
       const parsed = readOptions(flags, allowed);

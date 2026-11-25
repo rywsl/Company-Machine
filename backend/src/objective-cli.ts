@@ -2,17 +2,19 @@ import { readFile } from "node:fs/promises";
 import { readAssetFactoryConfig, rejectKnownAssetSecrets, withActiveAssetSnapshot } from "./asset-cli";
 import { FactoryError } from "./legacy/errors";
 import { ObjectiveGrantStore } from "./objective-grants";
+import { releaseObjectiveSource } from "./objective-source-release";
 import { AsyncProviderStateDatabase } from "./state-database";
 import { createAsyncStorageProviders } from "./storage-factory";
 
 export const objectiveCommands = {
   objective: ["authorize ASSET --grant FILE --by NAME", "ls", "show ID", "pause ID --reason TEXT --by NAME",
-    "resume ID --by NAME", "revoke ID --reason TEXT --by NAME", "accept-restore GENERATION --by NAME"],
+    "resume ID --by NAME", "revoke ID --reason TEXT --by NAME", "accept-restore GENERATION --by NAME",
+    "release-source ID --transfer-id ID --by NAME"],
 };
 
-export type ObjectiveOperation = "authorize" | "ls" | "show" | "pause" | "resume" | "revoke" | "accept-restore";
+export type ObjectiveOperation = "authorize" | "ls" | "show" | "pause" | "resume" | "revoke" | "accept-restore" | "release-source";
 
-export async function runObjectiveCli(root: string, operation: ObjectiveOperation, id: string, flags: { by?: string; reason?: string; file?: string }) {
+export async function runObjectiveCli(root: string, operation: ObjectiveOperation, id: string, flags: { by?: string; reason?: string; file?: string; transferId?: string }) {
   const config = await readAssetFactoryConfig(root);
   const environment = config?.assets?.environment;
   if (["authorize", "resume"].includes(operation) && (config?.continuity?.enabled !== true || config?.foreman?.mode !== "resident"
@@ -31,8 +33,9 @@ export async function runObjectiveCli(root: string, operation: ObjectiveOperatio
     const store = await ObjectiveGrantStore.open(db);
     if (operation === "ls") return await store.list();
     if (operation === "show") return await store.get(id);
-    await rejectKnownAssetSecrets(db, storage.secret, JSON.stringify({ grant, by: flags.by, reason: flags.reason, environment }));
+    await rejectKnownAssetSecrets(db, storage.secret, JSON.stringify({ grant, by: flags.by, reason: flags.reason, transferId: flags.transferId, environment }));
     if (operation === "accept-restore") return await store.acceptRestore(Number(id), flags.by!);
+    if (operation === "release-source") return await releaseObjectiveSource(db, id, flags.transferId!, flags.by!);
     if (operation === "authorize") return await withActiveAssetSnapshot(db, storage.blob, root, (snapshot) => store.authorize(id, grant, snapshot, flags.by!));
     if (operation === "resume") return await withActiveAssetSnapshot(db, storage.blob, root, (snapshot) => store.change(id, operation, flags.by!, undefined, snapshot));
     return await store.change(id, operation, flags.by!, flags.reason);
