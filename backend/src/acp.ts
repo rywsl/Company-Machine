@@ -1,6 +1,7 @@
 import type { HarnessDefinition, HarnessEvent, HarnessSession, HarnessSessionRequest, HarnessTransport } from "./harness";
 import { decodeOfficialLine, officialAcpExecutable, spawnOfficialProcess } from "./harness";
 import { waitForHarness } from "./harness-turn";
+import { objectiveWorkerAcpTool, objectiveWorkerMcpNode, objectiveWorkerMcpTarget, type ObjectiveWorkerMcp } from "./objective-worker-mcp";
 
 export type AcpProcess = {
   stdout: ReadableStream<Uint8Array>;
@@ -14,7 +15,7 @@ export type AcpInput = {
 };
 
 export type AcpSpawn = (argv: string[], options: Pick<HarnessSessionRequest, "cwd" | "containerImage" | "deepSeekOperatorCheckpoint" | "pullPolicy" | "network" | "egressBaseUrl" | "egressScope" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles">
-  & { env: Record<string, string>; stdout: "pipe"; stdin: "pipe" }) => AcpProcess | Promise<AcpProcess>;
+  & { env: Record<string, string>; stdout: "pipe"; stdin: "pipe"; objectiveWorkerMailbox?: string }) => AcpProcess | Promise<AcpProcess>;
 
 const PROMPT_ID = 3;
 const START_TIMEOUT_MS = 30_000;
@@ -291,7 +292,7 @@ class AcpSession implements HarnessSession {
   private queuedBytes = 0;
   private frameBytes = 0;
 
-  constructor(private readonly process: AcpProcess) {
+  constructor(private readonly process: AcpProcess, private readonly workerMcp?: ObjectiveWorkerMcp) {
     this.reader = process.stdout.getReader();
   }
 
@@ -305,7 +306,9 @@ class AcpSession implements HarnessSession {
       clientCapabilities: {},
     });
     if (initialized.protocolVersion !== 1) throw new Error("ACP agent did not negotiate protocol version 1");
-    const workspace = { cwd: request.containerImage ? "/tmp" : request.cwd, mcpServers: [] };
+    const workspace = { cwd: request.containerImage ? "/tmp" : request.cwd, mcpServers: this.workerMcp ? [{
+      name: "factory", command: objectiveWorkerMcpNode, args: [objectiveWorkerMcpTarget + "/bridge.mjs"], env: [],
+    }] : [] };
     let nextId = 2;
     const requestId = () => { if (nextId === PROMPT_ID) nextId++; return nextId++; };
     let sessionState: Record<string, unknown> = {};
@@ -395,6 +398,7 @@ class AcpSession implements HarnessSession {
       throw new Error(`官方 Harness 未提供执行参数能力: ${unsupported.join(", ")}`);
     }
     await request.onOfficialSession?.(this.id);
+    this.workerMcp?.bind(this.id);
     await this.write({ jsonrpc: "2.0", id: PROMPT_ID, method: "session/prompt", params: {
       sessionId: this.id,
       prompt: [{ type: "text", text: request.contract + "\n\n" + request.task }],
@@ -446,13 +450,26 @@ class AcpSession implements HarnessSession {
       const message = decodeLine(line);
       if (!message) throw new Error("Invalid ACP JSON-RPC message");
       if (typeof message.method === "string" && (typeof message.id === "number" || typeof message.id === "string")) {
-        // Answer unsupported client methods so the Agent can complete its turn.
-        await this.write({ jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "Client method not supported" } });
+        const permitted = this.allowWorkerPermission(message);
+        await this.write({ jsonrpc: "2.0", id: message.id, ...(permitted
+          ? { result: { outcome: { outcome: "selected", optionId: "approve_once" } } }
+          : { error: { code: -32601, message: "Client method not supported" } }) });
         continue;
       }
       return message;
     }
     return undefined;
+  }
+
+  private allowWorkerPermission(message: Record<string, unknown>): boolean {
+    if (!this.workerMcp || message.method !== "session/request_permission" || !this.sessionId) return false;
+    const params = object(message.params);
+    const toolCall = object(params?.toolCall);
+    if (params?.sessionId !== this.sessionId || toolCall?.title !== objectiveWorkerAcpTool
+      || typeof toolCall.toolCallId !== "string" || !toolCall.toolCallId.trim() || toolCall.toolCallId.length > 256
+      || !Array.isArray(params.options)) return false;
+    const choices = params.options.map(object).filter((option) => option?.optionId === "approve_once");
+    return choices.length === 1 && choices[0]?.kind === "allow_once" && this.workerMcp.allowOnce(this.sessionId, toolCall.toolCallId);
   }
 
   private async request(id: number, method: string, params: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -536,6 +553,9 @@ export class AcpTransport implements HarnessTransport {
 
   async start(request: HarnessSessionRequest, signal?: AbortSignal): Promise<HarnessSession> {
     const nativeModel = !this.argvSuffix.length && this.definition.id === "kimi-code";
+    if (request.objectiveWorkerMcp && (!nativeModel || !request.containerImage || request.network !== "none" || request.trustedForeman || request.resumeId)) {
+      throw new Error("Objective Worker MCP requires a new offline Kimi Code ACP session");
+    }
     const args = this.argvSuffix.length ? this.argvSuffix
       : nativeModel ? ["--model", request.model, ...(request.trustedForeman ? ["--auto"] : []), "acp"] : [];
     const command = this.argvSuffix.length ? [this.definition.executable, ...this.argvSuffix] : [...officialAcpExecutable(this.definition, request.containerImage), ...args];
@@ -546,8 +566,9 @@ export class AcpTransport implements HarnessTransport {
       foremanMailbox: request.foremanMailbox, projectSources: request.projectSources,
       materialFiles: request.materialFiles, platformContractRoot: request.platformContractRoot, operatorMailbox: request.operatorMailbox,
       trustedForeman: request.trustedForeman, foremanWorkspace: request.foremanWorkspace,
+      ...(request.objectiveWorkerMcp && { objectiveWorkerMailbox: request.objectiveWorkerMcp.root }),
     });
-    const session = new AcpSession(process);
+    const session = new AcpSession(process, request.objectiveWorkerMcp);
     let timeout: ReturnType<typeof setTimeout> | undefined;
     try {
       const startup = Promise.race([
@@ -575,7 +596,7 @@ export function withKimiCliFallback(acp: AcpTransport, cli: HarnessTransport): H
         return await acp.start(request, signal);
       } catch (error) {
         signal?.throwIfAborted();
-        if (request.requireSessionResume) throw error;
+        if (request.requireSessionResume || request.objectiveWorkerMcp) throw error;
         if (request.requireModelSelection && !(error instanceof AcpRpcError)) throw error;
         return cli.start({ ...request, resumeId: undefined });
       }

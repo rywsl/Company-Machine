@@ -12,6 +12,7 @@ import { openForemanMailbox, foremanMailboxContract, type ForemanMailboxMutation
 import { isOfflineObjectiveProfile } from "./objective-discovery";
 import type { RegisterRepositoryAsync } from "./project-registration";
 import type { PrepareProjectSources, PreparedProjectSources } from "./project-source-mounts";
+import type { ObjectiveWorkerMcp } from "./objective-worker-mcp";
 import { foremanCredentialAsync, ForemanReplyRedactor, redactForemanText } from "./foreman-credentials";
 import { join } from "node:path";
 import { AsyncProviderStateDatabase } from "./state-database";
@@ -232,11 +233,13 @@ export function offlineObjectiveProfileDigest(profile: Profile): string {
 export async function runOfflineObjectiveHarness(
   turn: HarnessTurn, profile: Profile, task: string, contract: string,
   options: Pick<AsyncCoordinatorOptions, "cwd" | "spawn" | "acpSpawn">,
+  objectiveWorkerMcp?: ObjectiveWorkerMcp,
 ): Promise<unknown> {
   const { transport } = transportFor(profile, options.spawn, options.acpSpawn, turn);
   const session = await turn.start(transport, {
     task, contract, model: profileText(profile, "model", ""), containerImage: profile.image,
     cwd: options.cwd ?? harnessControlPlaneRoot, network: "none", pullPolicy: "never", env: {},
+    ...(objectiveWorkerMcp && { objectiveWorkerMcp }),
   });
   let output = "";
   let complete = false;
@@ -248,7 +251,7 @@ export async function runOfflineObjectiveHarness(
     if (Buffer.byteLength(output) > 64 * 1024) throw new Error("objective-harness-response-too-large");
   }
   if (!complete) throw new Error("objective-harness-did-not-finish");
-  return JSON.parse(output);
+  return objectiveWorkerMcp ? undefined : JSON.parse(output);
 }
 
 /** Promise-only Foreman execution for production Bun control planes. */

@@ -18,6 +18,7 @@ import { randomUuid, SystemClock, type Clock } from "./legacy/foundation";
 import { operatorMailboxEnv, operatorMailboxTarget, platformContractEnv, platformContractTarget } from "./platform-contract";
 import { stageZCodeProfile, zcodeCliPrefix, zcodeNativeRequirement } from "./zcode-harness";
 import { deepSeekContainerHome, identifyDeepSeekCheckpointEngine, openDeepSeekOperatorCheckpoint, requireDeepSeekCheckpointFiles, type DeepSeekOperatorCheckpoint } from "./deepseek-checkpoint";
+import { objectiveWorkerMcpBridge, objectiveWorkerMcpTarget, type ObjectiveWorkerMcp } from "./objective-worker-mcp";
 
 export const harnessControlPlaneRoot = resolve(import.meta.dir, "../..");
 
@@ -64,6 +65,7 @@ export interface HarnessSessionRequest {
   foremanMailbox?: string;
   platformContractRoot?: string;
   operatorMailbox?: string;
+  objectiveWorkerMcp?: ObjectiveWorkerMcp;
   /** A trusted Foreman container gets a writable private root and root UID. */
   trustedForeman?: boolean;
   /** Host directory isolated for a trusted Foreman container's workspace. */
@@ -118,7 +120,7 @@ export type OfficialProcess = {
 };
 
 type SpawnOptions = Pick<HarnessSessionRequest, "cwd" | "containerImage" | "deepSeekOperatorCheckpoint" | "pullPolicy" | "network" | "egressBaseUrl" | "egressScope" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles">
-  & { env: Record<string, string>; stdout: "pipe"; stdin?: "pipe"; piModelsFile?: string; kimiConfigFile?: string; zcodeModel?: string };
+  & { env: Record<string, string>; stdout: "pipe"; stdin?: "pipe"; piModelsFile?: string; kimiConfigFile?: string; zcodeModel?: string; objectiveWorkerMailbox?: string };
 type HarnessRelay = Awaited<ReturnType<typeof prepareHarnessEgress>>;
 export type OfficialSpawn = (argv: string[], options: SpawnOptions) => OfficialProcess | Promise<OfficialProcess>;
 const MAX_STDERR_BYTES = 16 * 1024;
@@ -561,7 +563,7 @@ export class OfficialCliTransport implements HarnessTransport {
 }
 
 export function harnessProcessCommand(
-  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "network" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles" | "piModelsFile" | "kimiConfigFile">,
+  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "network" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles" | "piModelsFile" | "kimiConfigFile" | "objectiveWorkerMailbox">,
   relay?: Pick<HarnessRelay, "network" | "image">,
 ): { command: string[]; env: Record<string, string> } {
   const { command, env } = processCommand(argv, options, relay);
@@ -587,7 +589,7 @@ function materialMountPath(path: string) {
 }
 
 function processCommand(
-  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "pullPolicy" | "network" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles" | "piModelsFile" | "kimiConfigFile">,
+  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "pullPolicy" | "network" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles" | "piModelsFile" | "kimiConfigFile" | "objectiveWorkerMailbox">,
   relay?: Pick<HarnessRelay, "network" | "image">, containerName?: string, checkpoint?: ReturnType<typeof openDeepSeekOperatorCheckpoint>,
 ) {
   const hostEnv = ((globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {});
@@ -635,6 +637,21 @@ function processCommand(
     }
     mounts.push("--mount", "type=bind,source=" + options.platformContractRoot + ",target=" + platformContractTarget + ",readonly");
     env[platformContractEnv] = platformContractTarget;
+  }
+  if (options.objectiveWorkerMailbox !== undefined) {
+    if (!image || network !== "none" || !supportsLocalProjectMounts() || options.trustedForeman || options.foremanMailbox || options.operatorMailbox) {
+      throw new Error("Objective Worker MCP requires an isolated local Linux container");
+    }
+    const requests = join(options.objectiveWorkerMailbox, "requests");
+    const responses = join(options.objectiveWorkerMailbox, "responses");
+    if (!materialMountPath(requests)?.isDirectory() || !materialMountPath(responses)?.isDirectory() || !materialMountPath(objectiveWorkerMcpBridge)?.isFile()) {
+      throw new Error("Objective Worker MCP requires canonical mailbox directories and bridge");
+    }
+    mounts.push(
+      "--mount", "type=bind,source=" + requests + ",target=" + objectiveWorkerMcpTarget + "/requests",
+      "--mount", "type=bind,source=" + responses + ",target=" + objectiveWorkerMcpTarget + "/responses,readonly",
+      "--mount", "type=bind,source=" + objectiveWorkerMcpBridge + ",target=" + objectiveWorkerMcpTarget + "/bridge.mjs,readonly",
+    );
   }
   if (options.operatorMailbox !== undefined) {
     const root = options.operatorMailbox;
