@@ -119,3 +119,28 @@ test("M17 protocol witness starts the current Async entry and verifies a fresh g
     expect(verifyM17ProtocolWitness(result, expected)).toBe(false);
   } finally { rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
 });
+
+test("M17 terminal preflight binds an offline Foreman image and the selected raw input", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-witness-terminal-"));
+  try {
+    const { paths, config, save } = await fixture(root);
+    const deployment = join(root, "deployment.json");
+    const schedule = join(root, "schedule.json");
+    const image = "localhost/witness@sha256:" + "a".repeat(64);
+    const manifest = { schema_version: "mao-m17-terminal-deployment-1", registry_root: "registry", contract_file: "contract.json",
+      runtime_ref: config.c10.runtime_ref, domain_id: "text", foreman: { runtime: "claude-code", model: "fixture", image } };
+    const source = { schema_version: "mao-m17-terminal-source-1", business_system_name: "Terminal fixture",
+      input: { line: "Line:note-pipeline@1", port: "note", type: "note.text@1", name: "note.txt", file: "source.txt" } };
+    save(deployment, manifest);
+    save(schedule, source);
+    expect(preflightM17Witness(paths.config, "protocol")).toMatchObject({ status: "blocked", field: "source_schedule.input.file" });
+    writeFileSync(join(root, "source.txt"), "A fresh source note\n");
+    expect(preflightM17Witness(paths.config, "protocol")).toMatchObject({ status: "ready", input: { terminal: { foreman: manifest.foreman, line: source.input.line } } });
+    expect(preflightM17Witness(paths.config, "c10")).toMatchObject({ status: "failed", reason_kind: "implementation" });
+    save(schedule, { ...source, input: { ...source.input, line: "Line:outside@1" } });
+    expect(preflightM17Witness(paths.config, "protocol")).toMatchObject({ status: "failed", diagnostic: "input-outside-terminal-scope" });
+    save(schedule, source);
+    save(deployment, { ...manifest, foreman: { ...manifest.foreman, image: "localhost/witness:latest" } });
+    expect(preflightM17Witness(paths.config, "protocol")).toMatchObject({ status: "failed", diagnostic: "invalid-offline-foreman" });
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

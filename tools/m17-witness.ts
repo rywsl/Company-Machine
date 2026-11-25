@@ -2,7 +2,10 @@ import { Database } from "bun:sqlite";
 import { constants, existsSync, lstatSync, mkdirSync, openSync, closeSync, fstatSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { canonicalBytes, canonicalJson, digestBytes, randomUuid } from "../backend/src/legacy/foundation";
-import { loadSnapshot } from "../backend/src/legacy/snapshot";
+import { loadSnapshot, nominalTypeId } from "../backend/src/legacy/snapshot";
+import { compileDynamicRunPlan } from "../backend/src/legacy/dynamic-switch";
+import { compileEgress } from "../backend/src/legacy/egress";
+import { officialHarness } from "../backend/src/harness";
 
 const configVersion = "mao-m17-witness-config-1";
 const protocolVersion = "mao-m17-witness-protocol-1";
@@ -16,6 +19,8 @@ type Config = { project_root: string; c10: Cell | null; cells: EntryCell[]; auth
 type Data = Record<string, unknown>;
 type Mode = "protocol" | "c10" | "matrix";
 type Reason = "configuration" | "implementation" | "resource" | "authorization" | "execution" | "evidence";
+const imagePattern = /^[^\s@]+@sha256:[a-f0-9]{64}$/;
+const namePattern = /^[a-z][a-z0-9_.-]{0,95}$/;
 
 class WitnessError extends Error {
   constructor(readonly reason_kind: Reason, readonly field: string, readonly diagnostic: string) {
@@ -190,10 +195,12 @@ function preflightCell(config: Config, cell: Cell, mode: Mode, now: number) {
   if (mode !== "protocol") {
     return { cell, grant, objective, manifest, schedule, budget };
   }
-  if (manifest.value.schema_version !== "mao-m17-protocol-deployment-1") {
+  const terminal = manifest.value.schema_version === "mao-m17-terminal-deployment-1";
+  if (!terminal && manifest.value.schema_version !== "mao-m17-protocol-deployment-1") {
     failure("implementation", "deployment_manifest.schema_version", "protocol-deployment-adapter-unavailable");
   }
-  object(manifest.value, "deployment_manifest", ["schema_version", "registry_root", "contract_file", "runtime_ref", "domain_id"]);
+  const manifestFields = ["schema_version", "registry_root", "contract_file", "runtime_ref", "domain_id"];
+  object(manifest.value, "deployment_manifest", terminal ? [...manifestFields, "foreman"] : manifestFields);
   if (manifest.value.runtime_ref !== cell.runtime_ref || manifest.value.domain_id !== cell.domain_id) {
     failure("configuration", "deployment_manifest", "deployment-selection-conflict");
   }
@@ -201,10 +208,28 @@ function preflightCell(config: Config, cell: Cell, mode: Mode, now: number) {
   const registry = resolve(base, string(manifest.value.registry_root, "deployment_manifest.registry_root"));
   if (!inspectPath(registry, "deployment_manifest.registry_root").isDirectory()) failure("configuration", "deployment_manifest.registry_root", "expected-directory");
   const contract = readObject(resolve(base, string(manifest.value.contract_file, "deployment_manifest.contract_file")), "deployment_manifest.contract_file");
-  object(schedule.value, "source_schedule", ["schema_version", "business_system_name"]);
-  if (schedule.value.schema_version !== "mao-m17-protocol-source-1") failure("configuration", "source_schedule.schema_version", "unexpected-schema-version");
+  const scheduleFields = ["schema_version", "business_system_name"];
+  object(schedule.value, "source_schedule", terminal ? [...scheduleFields, "input"] : scheduleFields);
+  const expectedSchedule = terminal ? "mao-m17-terminal-source-1" : "mao-m17-protocol-source-1";
+  if (schedule.value.schema_version !== expectedSchedule) failure("configuration", "source_schedule.schema_version", "unexpected-schema-version");
   const businessName = string(schedule.value.business_system_name, "source_schedule.business_system_name");
-  return { cell, grant, objective, manifest, schedule, budget, registry, contract, businessName };
+  if (!terminal) return { cell, grant, objective, manifest, schedule, budget, registry, contract, businessName };
+  const foreman = object(manifest.value.foreman, "deployment_manifest.foreman", ["runtime", "model", "image"]);
+  const runtime = string(foreman.runtime, "deployment_manifest.foreman.runtime");
+  const model = string(foreman.model, "deployment_manifest.foreman.model");
+  const image = string(foreman.image, "deployment_manifest.foreman.image");
+  if (!officialHarness(runtime) || !imagePattern.test(image)) failure("configuration", "deployment_manifest.foreman", "invalid-offline-foreman");
+  const source = object(schedule.value.input, "source_schedule.input", ["line", "port", "type", "name", "file"]);
+  const line = key(source.line, "Line", "source_schedule.input.line");
+  const port = string(source.port, "source_schedule.input.port");
+  const type = string(source.type, "source_schedule.input.type");
+  const name = string(source.name, "source_schedule.input.name");
+  if (!lines.includes(line) || lines.length !== 1 || !namePattern.test(port) || !namePattern.test(name) || type.startsWith("-")) {
+    failure("configuration", "source_schedule.input", "input-outside-terminal-scope");
+  }
+  const rawInput = readPinned(resolve(dirname(cell.source_schedule), string(source.file, "source_schedule.input.file")), "source_schedule.input.file");
+  return { cell, grant, objective, manifest, schedule, budget, registry, contract, businessName,
+    terminal: { foreman: { runtime, model, image }, line, port, type, name, rawInput } };
 }
 
 export function preflightM17Witness(path: string, mode: Mode, now = Date.now()) {
@@ -238,8 +263,8 @@ export function preflightM17Witness(path: string, mode: Mode, now = Date.now()) 
   }
 }
 
-function command(argv: string[], cwd: string, env?: NodeJS.ProcessEnv) {
-  const result = Bun.spawnSync(argv, { cwd, env, stdout: "pipe", stderr: "ignore", timeout: 30_000 });
+function command(argv: string[], cwd: string, env?: NodeJS.ProcessEnv, timeout = 30_000) {
+  const result = Bun.spawnSync(argv, { cwd, env, stdout: "pipe", stderr: "ignore", timeout });
   if (result.exitCode !== 0) failure("execution", "subprocess", "command-failed");
   return textDecoder.decode(result.stdout).trimEnd();
 }
@@ -320,6 +345,14 @@ type ProtocolReport = {
   observation: { epoch: string; objective_id: string; objective_asset: string; cycle_id: string; legacy_before: number;
     business_before: number; business_seq: number; business_id: string; business_run_id: string; server_pid: number };
   snapshot: { name: "factory-snapshot.db"; digest: string };
+  terminal?: TerminalEvidence;
+};
+
+type TerminalInput = { seedRun: string; inputBean: string; inputName: string; inputPort: string; inputDigest: string; line: string; contractId: string };
+type TerminalEvidence = {
+  seed_run: string; input_bean: string; input_digest: string; plan_asset: string;
+  task_id: string; run_id: string; run_event: string; run_event_seq: number; cycle_event: string;
+  cases: Array<{ name: string; job_id: string; output_beans: string[] }>;
 };
 
 function nextSequence(db: Database, relation: "events" | "business_events") {
@@ -340,9 +373,79 @@ function runEvent(db: Database, baseline: number, systemId: string, runId: strin
   ).get(baseline, systemId, runId);
 }
 
+function terminalEvidence(db: Database, cycleId: string, report: Pick<ProtocolReport, "started_at" | "ended_at">,
+  observation: ProtocolReport["observation"], input: TerminalInput): TerminalEvidence | undefined {
+  const cycle = db.query<{ watermark: number; created_at: string; finished_at: string; plan_asset: string; checks: string; evidence: string }>(`
+    SELECT cycle.watermark,cycle.created_at,cycle.finished_at,cycle.plan_asset,cycle.checks,cycle.evidence FROM objective_cycles AS cycle
+    JOIN objectives AS target ON target.id=cycle.objective_id AND target.asset_id=?
+    WHERE cycle.id=? AND target.id=? AND cycle.state='completed' AND json_extract(cycle.context,'$.epoch')=?
+  `).get(observation.objective_asset, cycleId, observation.objective_id, observation.epoch);
+  if (!cycle || cycle.watermark < observation.legacy_before || cycle.created_at < report.started_at || cycle.finished_at > report.ended_at) return;
+  const seed = db.query<{ outputs: string }>(`
+    SELECT seed.outputs FROM runs AS seed JOIN events AS event ON event.run_id=seed.id AND event.kind='run.created'
+    JOIN payload_files AS file ON file.bean_id=? AND file.path=? AND file.digest=?
+    JOIN beans AS bean ON bean.id=file.bean_id AND bean.sealed=1
+    WHERE seed.id=? AND seed.line=? AND seed.epoch=? AND seed.state='SUCCEEDED'
+      AND event.seq>? AND event.seq<=? AND seed.created_at>=? AND seed.updated_at<=?
+      AND EXISTS (SELECT 1 FROM json_each(json_extract(seed.inputs,?)) WHERE value=file.bean_id)
+  `).get(input.inputBean, input.inputName, input.inputDigest, input.seedRun, input.line, observation.epoch,
+    observation.legacy_before, cycle.watermark, report.started_at, cycle.created_at, "$." + input.inputPort);
+  const receipt = db.query<{ task_id: string; run_id: string; event_id: string; event_seq: number; inputs: string }>(`
+    SELECT receipt.task_id,receipt.run_id,receipt.event_id,receipt.event_seq,run.inputs
+    FROM objective_task_results AS receipt
+    JOIN runs AS run ON run.id=receipt.run_id AND run.state=receipt.state AND run.epoch=receipt.epoch
+    JOIN events AS event ON event.id=receipt.event_id AND event.seq=receipt.event_seq AND event.run_id=run.id
+      AND event.kind='run.state' AND json_extract(event.data,'$.to')='SUCCEEDED'
+    JOIN objective_dispatches AS dispatch ON dispatch.cycle_id=receipt.cycle_id AND dispatch.task_id=receipt.task_id
+      AND dispatch.plan_asset=? AND dispatch.state='done'
+    JOIN events AS created ON created.run_id=run.id AND created.kind='run.created' AND created.seq>?
+    WHERE receipt.cycle_id=? AND receipt.objective_id=? AND receipt.state='SUCCEEDED' AND receipt.epoch=?
+      AND run.id<>? AND run.line=? AND run.created_at>=? AND event.at<=? AND receipt.event_seq>created.seq
+  `).get(cycle.plan_asset, cycle.watermark, cycleId, observation.objective_id, observation.epoch, input.seedRun,
+    input.line, cycle.created_at, cycle.finished_at);
+  const cycleEvent = db.query<{ id: string }>(`
+    SELECT id FROM business_events WHERE seq>? AND type='objective.cycle.completed' AND created_at>=? AND created_at<=?
+      AND json_extract(data,'$.cycle_id')=? AND json_extract(data,'$.objective_id')=? AND json_extract(data,'$.plan_asset')=?
+  `).get(observation.business_before, cycle.finished_at, report.ended_at, cycleId, observation.objective_id, cycle.plan_asset);
+  const contract = db.query<{ document: string }>(`
+    SELECT contract.document FROM asset_records AS target JOIN asset_edges AS edge ON edge.asset_id=target.id AND edge.kind='requires'
+    JOIN asset_records AS contract ON contract.id=edge.ref_id JOIN asset_authorizations AS authority ON authority.asset_id=contract.id AND authority.kind='contract'
+    WHERE target.id=? AND contract.id=? AND target.released_at IS NULL AND contract.released_at IS NULL
+  `).get(observation.objective_asset, input.contractId);
+  if (!seed || !receipt || !cycleEvent || !contract) return;
+  const seedOutputs = Object.values(JSON.parse(seed.outputs) as Record<string, string[]>).flat();
+  const workerInputs = Object.values(JSON.parse(receipt.inputs) as Record<string, string[]>).flat();
+  if (!workerInputs.length || workerInputs.some((bean) => !seedOutputs.includes(bean))) return;
+  const required = (JSON.parse(contract.document) as { data: { cases: Array<{ name: string; subject: string }> } }).data.cases;
+  const checks = JSON.parse(cycle.checks) as Array<{ case: string; passed: boolean; reason: string }>;
+  const evidence = JSON.parse(cycle.evidence) as Record<string, { kind: string; id: string }>;
+  if (!required.length || checks.length !== required.length || Object.keys(evidence).length !== required.length) return;
+  const cases = [];
+  for (const { name, subject } of required) {
+    if (!checks.some((check) => check.case === name && check.passed === true && check.reason === "passed") || evidence[name]?.kind !== "job") return;
+    const job = db.query<{ id: string; outputs: string }>(`
+      SELECT job.id,job.outputs FROM execution_origins AS origin
+      JOIN jobs AS job ON job.id=origin.execution_id AND job.epoch=? AND job.state='SEALED' AND job.phase='execute'
+      JOIN run_nodes AS node ON node.job_id=job.id AND node.run_id=origin.parent_id AND node.cache_hit=0 AND node.state='DONE'
+      JOIN asset_edges AS edge ON edge.asset_id=? AND edge.kind='job' AND edge.ref_id=job.id
+      WHERE origin.kind='job' AND origin.parent_kind='run' AND origin.parent_id=? AND origin.objective_id=? AND origin.cycle_id=? AND origin.task_id=?
+        AND job.id=? AND job.station=? AND job.created_at>=? AND job.updated_at<=?
+    `).get(observation.epoch, cycle.plan_asset, receipt.run_id, observation.objective_id, cycleId, receipt.task_id,
+      evidence[name].id, subject.replace(/^station:/, "Station:"), cycle.created_at, cycle.finished_at);
+    if (!job) return;
+    const output_beans = Object.values(JSON.parse(job.outputs) as Record<string, string[]>).flat();
+    if (!output_beans.length || output_beans.some((bean) => !db.query(`SELECT seal.bean_id FROM seals AS seal
+      JOIN beans AS bean ON bean.id=seal.bean_id AND bean.sealed=1 WHERE seal.job_id=? AND seal.bean_id=? AND seal.sealed_at>=? AND seal.sealed_at<=?`
+    ).get(job.id, bean, cycle.created_at, cycle.finished_at))) return;
+    cases.push({ name, job_id: job.id, output_beans });
+  }
+  return { seed_run: input.seedRun, input_bean: input.inputBean, input_digest: input.inputDigest, plan_asset: cycle.plan_asset,
+    task_id: receipt.task_id, run_id: receipt.run_id, run_event: receipt.event_id, run_event_seq: receipt.event_seq, cycle_event: cycleEvent.id, cases };
+}
+
 export function verifyM17ProtocolWitness(input: unknown, expected: {
   runId: string; startedAt: string; sourceDigest: string; configDigest: string; root: string;
-  legacyBefore: number; businessBefore: number;
+  legacyBefore: number; businessBefore: number; terminal?: TerminalInput;
 }): boolean {
   if (!input || typeof input !== "object") return false;
   const report = input as ProtocolReport;
@@ -360,17 +463,79 @@ export function verifyM17ProtocolWitness(input: unknown, expected: {
     const db = Database.deserialize(pinned.data, true);
     try {
       const { observation } = report;
-      const cycle = observedCycle(db, observation.objective_id);
       const event = runEvent(db, observation.business_before, observation.business_id, observation.business_run_id);
+      if (!event || Number(event.seq) !== observation.business_seq || event.created_at < report.started_at || event.created_at > report.ended_at) return false;
+      if (expected.terminal) {
+        const terminal = terminalEvidence(db, observation.cycle_id, report, observation, expected.terminal);
+        return Boolean(terminal && report.terminal && canonicalJson(terminal) === canonicalJson(report.terminal));
+      }
+      if (report.terminal !== undefined) return false;
+      const cycle = observedCycle(db, observation.objective_id);
       const context = cycle ? JSON.parse(cycle.context) : undefined;
       return !!cycle && cycle.id === observation.cycle_id && cycle.created_at >= report.started_at && cycle.created_at <= report.ended_at
         && Number(cycle.watermark) >= observation.legacy_before && context.epoch === observation.epoch
-        && context.objective_asset_id === observation.objective_asset
-        && !!event && Number(event.seq) === observation.business_seq && event.created_at >= report.started_at && event.created_at <= report.ended_at;
+        && context.objective_asset_id === observation.objective_asset;
     } finally { db.close(); }
   } catch {
     return false;
   }
+}
+
+function requireLocalTerminalImages(snapshot: Awaited<ReturnType<typeof loadSnapshot>>, line: string, inputType: string, foremanImage: string,
+  workerRuntime: string, cwd: string, env: NodeJS.ProcessEnv) {
+  if (process.platform !== "linux") failure("resource", "terminal", "local-linux-podman-required");
+  const plan = compileDynamicRunPlan(snapshot, line);
+  if (!plan.nodes.length || !Object.keys(plan.outputs).length || plan.budgetCapUsd === null) {
+    failure("configuration", "source_schedule.input.line", "offline-line-with-observable-output-required");
+  }
+  const workerImage = snapshot.spec(workerRuntime).inject?.volume;
+  const images = new Set([foremanImage, workerImage]);
+  const types = new Set([inputType]);
+  for (const node of plan.nodes) {
+    if (node.kind !== "station" && node.kind !== "converter") failure("configuration", "source_schedule.input.line", "offline-line-required");
+    const station = snapshot.spec(node.station);
+    const machine = snapshot.spec(snapshot.key("Machine", station.machine));
+    const runtime = snapshot.spec(snapshot.key("OperatorRuntime", station.operator?.runtime));
+    if (!["transform", "converter"].includes(node.role) || machine.form !== "tool" || (machine.runtime?.instance ?? "per_job") !== "per_job"
+      || runtime.kind !== "script" || compileEgress(snapshot, node.station, {}).network !== "none") {
+      failure("configuration", "source_schedule.input.line", "offline-line-required");
+    }
+    images.add(machine.runtime.image);
+    for (const declaration of [...Object.values(station.inputs ?? {}), ...Object.values(station.outputs ?? {})] as Array<{ type: string }>) {
+      types.add(declaration.type.replace(/^list<(.+)>$/, "$1"));
+    }
+  }
+  for (const type of types) {
+    for (const validator of snapshot.validators(type)) images.add(validator.image);
+  }
+  const materialTypes = new Set([...types].map(nominalTypeId));
+  for (const lineKey of snapshot.keys("Line")) {
+    const triggers = snapshot.spec(lineKey).trigger as Array<{ on: string; type?: string; label?: string }> | undefined;
+    if (triggers?.some((trigger) => trigger.on === "bean" && !trigger.label && trigger.type
+      && [...materialTypes].some((type) => type === nominalTypeId(trigger.type!) || snapshot.isSubtype(type, nominalTypeId(trigger.type!))))) {
+      failure("configuration", "deployment_manifest.registry_root", "terminal-material-would-start-an-unscoped-line");
+    }
+  }
+  for (const image of images) {
+    if (typeof image !== "string" || !imagePattern.test(image)) failure("configuration", "deployment_manifest", "terminal-image-not-pinned");
+    const check = Bun.spawnSync(["podman", "image", "inspect", "--format", "{{.Id}}", image], { cwd, env, stdout: "pipe", stderr: "ignore", timeout: 10_000 });
+    if (check.exitCode !== 0) failure("resource", "deployment_manifest", "terminal-image-not-preloaded");
+  }
+}
+
+async function waitForTerminalCycle(db: Database, objectiveId: string) {
+  const deadline = performance.now() + 150_000;
+  const cycle = db.query<{ id: string; state: string }>("SELECT id,state FROM objective_cycles WHERE objective_id=? ORDER BY number LIMIT 1");
+  const failedPlanner = db.query(`SELECT mail.id FROM objective_cycle_inboxes AS link
+    JOIN foreman_outbox AS mail ON mail.id=link.inbox_id WHERE link.cycle_id=? AND mail.status='failed'`);
+  while (performance.now() < deadline) {
+    const found = cycle.get(objectiveId);
+    if (found?.state === "completed") return found.id;
+    if (found?.state === "failed" || found?.state === "idle" || found?.state === "blocked") failure("evidence", "terminal", "objective-cycle-did-not-complete");
+    if (found?.state === "discovering" && failedPlanner.get(found.id)) failure("execution", "terminal", "objective-planner-failed");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  return failure("evidence", "terminal", "objective-cycle-timeout");
 }
 
 export async function runM17ProtocolWitness(path: string, destination: string) {
@@ -393,10 +558,15 @@ export async function runM17ProtocolWitness(path: string, destination: string) {
     const registrySnapshot = await loadSnapshot(registry);
     if (!Object.hasOwn(registrySnapshot.docs, input.cell.runtime_ref)) failure("resource", "c10.runtime_ref", "selected-runtime-unavailable");
     const env = isolateEnvironment(factory);
+    const terminal = "terminal" in input ? input.terminal : undefined;
+    if (terminal) requireLocalTerminalImages(registrySnapshot, terminal.line, terminal.type, terminal.foreman.image, input.cell.runtime_ref, sourceRoot, env);
     writeFileSync(join(factory, "empty-git-config"), "", { flag: "wx" });
     writeFileSync(join(factory, "factory.json"), canonicalJson({
       assets: { environment: { domain: input.cell.domain_id } }, governance: { registry: "registry" },
       foreman: { mode: "resident" }, continuity: { enabled: true },
+    }), { flag: "wx" });
+    if (terminal) writeFileSync(join(factory, "scheduler.json"), canonicalJson({
+      cron: false, pools: { cpu: null, memory_mb: null, gpu: null },
     }), { flag: "wx" });
     for (const [name, data] of [["contract", input.contract.data], ["objective", input.objective.data], ["grant", input.grant.data]] as const) {
       writeFileSync(join(output, name + ".json"), data, { flag: "wx" });
@@ -418,6 +588,18 @@ export async function runM17ProtocolWitness(path: string, destination: string) {
     const legacyBefore = nextSequence(state, "events");
     const businessBefore = nextSequence(state, "business_events");
     state.close();
+    let terminalInput: TerminalInput | undefined;
+    if (terminal) {
+      const raw = join(output, "source-input");
+      writeFileSync(raw, terminal.rawInput.data, { flag: "wx" });
+      const runCli = (...args: string[]) => JSON.parse(command([process.execPath, "run", join(sourceRoot, "backend", "src", "cli.ts"), ...args], sourceRoot, env, 60_000));
+      const bean = runCli("bean", "import", "--json", "--type", terminal.type, "--file", terminal.name + "=" + raw);
+      const seed = runCli("line", "run", terminal.line, "--in", terminal.port + "=" + bean.id, "--no-cache");
+      if (seed.state !== "SUCCEEDED" || typeof bean.id !== "string" || typeof seed.id !== "string"
+        || !Object.values(seed.outputs ?? {}).flat().length) failure("evidence", "terminal", "seed-run-output-missing");
+      terminalInput = { seedRun: seed.id, inputBean: bean.id, inputName: terminal.name, inputPort: terminal.port, inputDigest: terminal.rawInput.digest,
+        line: terminal.line, contractId: registered.id };
+    }
     const server = Bun.spawn([process.execPath, "run", join(sourceRoot, "backend", "src", "index.ts")], {
       cwd: sourceRoot, env, stdout: "pipe", stderr: "ignore",
     });
@@ -426,6 +608,13 @@ export async function runM17ProtocolWitness(path: string, destination: string) {
       const health = await fetch(new URL("/healthz", url), { signal: AbortSignal.timeout(5000) });
       if (!health.ok) failure("execution", "serve", "health-unavailable");
       await health.arrayBuffer();
+      if (terminal) {
+        const configured = await fetch(new URL("/api/web/harnesses/configure", url), { method: "POST",
+          headers: { "content-type": "application/json" }, body: JSON.stringify({ ...terminal.foreman, role: "foreman", network: "none" }),
+          signal: AbortSignal.timeout(5000) });
+        if (!configured.ok) failure("execution", "terminal", "offline-foreman-configuration-rejected");
+        await configured.arrayBuffer();
+      }
       const response = await fetch(new URL("/api/async/business-systems", url), { method: "POST",
         headers: { "content-type": "application/json" }, body: JSON.stringify({ name: input.businessName }), signal: AbortSignal.timeout(5000) });
       if (response.status !== 201) failure("execution", "source_schedule", "stimulus-rejected");
@@ -436,25 +625,35 @@ export async function runM17ProtocolWitness(path: string, destination: string) {
       const run = await admitted.json() as { id: string };
       const snapshot = join(output, "factory-snapshot.db");
       const db = new Database(join(factory, "factory.db"), { readonly: true });
-      let cycle: ReturnType<typeof observedCycle>;
+      let cycleId: string;
       let event: ReturnType<typeof runEvent>;
+      let evidence: TerminalEvidence | undefined;
+      const observation = { epoch, objective_id: authorization.id, objective_asset: objective.id, legacy_before: legacyBefore,
+        business_before: businessBefore, business_id: business.id, business_run_id: run.id, server_pid: server.pid };
       try {
-        cycle = observedCycle(db, authorization.id);
+        cycleId = terminalInput ? await waitForTerminalCycle(db, authorization.id) : observedCycle(db, authorization.id)?.id ?? "";
         event = runEvent(db, businessBefore, business.id, run.id);
-        if (!cycle || !event) failure("evidence", "snapshot", "fresh-cycle-or-event-missing");
+        if (!cycleId || !event) failure("evidence", "snapshot", "fresh-cycle-or-event-missing");
         db.query("VACUUM INTO ?").run(snapshot);
       } finally { db.close(); }
+      const endedAt = new Date().toISOString();
+      const observationWithCycle = { ...observation, cycle_id: cycleId, business_seq: Number(event.seq) };
+      if (terminalInput) {
+        const consistent = new Database(snapshot, { readonly: true });
+        try { evidence = terminalEvidence(consistent, cycleId, { started_at: startedAt, ended_at: endedAt }, observationWithCycle, terminalInput); }
+        finally { consistent.close(); }
+        if (!evidence) failure("evidence", "terminal", "terminal-evidence-incomplete");
+      }
       const report: ProtocolReport = {
         schema_version: protocolVersion, status: "passed", scope: "witness_protocol", run_id: runId,
-        started_at: startedAt, ended_at: new Date().toISOString(), source: { ...source, registry_digest: registryDigest },
+        started_at: startedAt, ended_at: endedAt, source: { ...source, registry_digest: registryDigest },
         pins: { config: ready.digest, manifest: input.manifest.digest, grant: input.grant.digest, objective: input.objective.digest,
           contract: input.contract.digest, schedule: input.schedule.digest, ...(input.budget && { deployment_budget: input.budget.digest }) },
-        observation: { epoch, objective_id: authorization.id, objective_asset: objective.id, cycle_id: cycle.id, legacy_before: legacyBefore,
-          business_before: businessBefore, business_seq: Number(event.seq), business_id: business.id, business_run_id: run.id, server_pid: server.pid },
+        observation: observationWithCycle, ...(evidence && { terminal: evidence }),
         snapshot: { name: "factory-snapshot.db", digest: readPinned(snapshot, "snapshot").digest },
       };
       if (!verifyM17ProtocolWitness(report, { runId, startedAt, sourceDigest: source.digest, configDigest: ready.digest, root: output,
-        legacyBefore, businessBefore })) {
+        legacyBefore, businessBefore, terminal: terminalInput })) {
         failure("evidence", "snapshot", "fresh-evidence-verification-failed");
       }
       writeFileSync(join(output, "witness-protocol.json"), canonicalJson(report) + "\n", { flag: "wx" });
@@ -464,7 +663,8 @@ export async function runM17ProtocolWitness(path: string, destination: string) {
       await server.exited;
     }
   } catch (error) {
-    if (error instanceof WitnessError) return { status: "failed" as const, reason_kind: error.reason_kind, field: error.field, diagnostic: error.diagnostic };
+    if (error instanceof WitnessError) return { status: error.reason_kind === "resource" ? "blocked" as const : "failed" as const,
+      reason_kind: error.reason_kind, field: error.field, diagnostic: error.diagnostic };
     return { status: "failed" as const, reason_kind: "execution" as const, field: "protocol", diagnostic: "protocol-execution-failed" };
   }
 }
