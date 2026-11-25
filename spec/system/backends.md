@@ -227,6 +227,7 @@ S3 凭据只在签名请求时从环境读取。请求头、签名字符串、�
 - `migrate` 在目标 provider 会话适配器可用后复制状态行、对象和密钥引用。密钥明文不能进入迁移报告，OpenBao 迁移只复制引用或通过 provider 内部轮换复制密文。
 - SQLite 状态行读取使用同一个只读事务。迁移到远程状态库时，在写入目标之前检查未过期的有效目标授权、未结束的目标周期及 Run、需要对账的目标外部操作和待确认的恢复代次。发现上述状态即返回 `MIGRATE_UNSUPPORTED`。`--dry-run` 可继续生成源清单。
 - `factory storage migrate --source postgres|mysql --dry-run` 从 `MAO_MIGRATION_SOURCE_DSN` 读取远程源。在同一个一致性事务内检查目标授权、周期、执行认领、Run、Job、待确认恢复代次和外部操作，并给出状态表的行数和摘要，包括任务结果和服务操作。缺少当前工厂的必需表或读取权限时返回失败。出现阻断事项时返回 1。PostgreSQL 使用只读 REPEATABLE READ 事务，MySQL 使用 REPEATABLE READ 会话和 InnoDB 表。该命令只连接源端。
+- 加上 `--source-closure` 可清点目标及其历史证据引用的 CAS、冻结 Registry 与 Vault 引用。报告包含冻结文件清单及 Vault 引用的摘要。源 S3 读取使用 `MAO_MIGRATION_SOURCE_S3_ENDPOINT`、`MAO_MIGRATION_SOURCE_S3_BUCKET`、`MAO_MIGRATION_SOURCE_S3_ACCESS_KEY` 和 `MAO_MIGRATION_SOURCE_S3_SECRET_KEY`，可选后缀为 `PREFIX`、`REGION`、`ADDRESSING` 和 `SESSION_TOKEN`。源 Vault 读取使用 `MAO_MIGRATION_SOURCE_OPENBAO_ADDR` 和 `MAO_MIGRATION_SOURCE_OPENBAO_TOKEN`，可选后缀为 `KV_MOUNT`。调用方也可注入读取能力。无法核验的引用会使清单标记为不完整，CLI 返回 1。
 - 迁移完成后计算状态行数、规范摘要、对象数量和对象摘要。所有摘要一致后才写入活动 provider 指针。
 - `verify` 对当前活动 provider 重算上述摘要并报告差异。校验失败退出失败状态，不修改数据和活动指针。
 - 迁移失败保留本地 provider、原数据和旧指针。目标 provider 的部分数据可以保留用于诊断，但不能自动切换。迁移使用 `${FACTORY_ROOT}/storage-migration.lock` 做互斥，已有锁时返回 `MIGRATE_IN_PROGRESS`。
