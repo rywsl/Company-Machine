@@ -197,6 +197,7 @@ export interface OperatorSignal {
   detail?: string;
   requiredResource?: string;
   requestedAction?: string;
+  permissionRequest?: import("./runtime-revisions").OperatorSandboxGrant;
   refs: string[];
   source: "harness" | "script" | "platform";
   requiresAction: boolean;

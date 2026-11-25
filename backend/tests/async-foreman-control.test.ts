@@ -155,3 +155,29 @@ test("a runtime revision preserves the target identity and restarts only its old
     expect(await store.listRevisions(system.id)).toMatchObject([{ id: revision.id, status: "active" }]);
   } finally { await store.close(); }
 });
+
+test("an approved Operator permission request commits a revision and resumes the blocked UnitRun atomically", async () => {
+  const { store, system, project } = await factory();
+  const operator = await store.createBusinessUnit({ id: "permission-operator", businessSystemId: system.id, projectId: project.id, kind: "operator", name: "Permission Operator", status: "ready", metadata: {} });
+  try {
+    const run = await store.createBusinessRun({ businessSystemId: system.id });
+    const unitRun = (await store.listUnitRuns(run.id)).find(({ unitId }) => unitId === operator.id)!;
+    expect(await store.claimUnitRun(run.id, operator.id, "blocked-session")).toMatchObject({ id: unitRun.id });
+    const requested = await store.recordOperatorSignalAndWake({
+      runId: run.id, unitRunId: unitRun.id, unitId: operator.id, businessSystemId: system.id, projectId: project.id,
+      kind: "permission_request", severity: "blocking", summary: "需要写入项目来源", source: "harness", requiresAction: true,
+      permission_request: { runAs: "sandbox", sourceWrite: true, network: "egress" },
+    }, "blocked-session", "waiting-foreman-action");
+    expect(requested.signal).toMatchObject({ kind: "permission_request", permissionRequest: { sourceWrite: true, network: "egress" } });
+    const granted = await store.grantOperatorPermission({
+      businessSystemId: system.id, targetId: operator.id, signalId: requested.signal.id,
+      grant: { runAs: "sandbox", sourceWrite: true, network: "egress" }, scope: "queued", reason: "Foreman approved the requested source write",
+    });
+    expect(granted.revision).toMatchObject({ targetKind: "operator", targetId: operator.id, status: "active" });
+    expect(granted).toMatchObject({ status: "applied", dispatchRunIds: [run.id], permissionGrant: { signalId: requested.signal.id } });
+    expect(await store.getUnitRun(run.id, unitRun.id)).toMatchObject({ status: "queued", error: undefined, sessionId: undefined });
+    expect((await store.listOperatorSignals(system.id)).find((item) => item.id === requested.signal.id)).toMatchObject({ status: "resolved" });
+    expect((await store.eventsAfter()).some(({ type, data }) => type === "operator.permission.granted" && (data as any).signalId === requested.signal.id)).toBe(true);
+    expect(await store.grantOperatorPermission({ businessSystemId: system.id, targetId: operator.id, signalId: requested.signal.id, grant: { sourceWrite: true, network: "egress" } })).toMatchObject({ permissionGrant: { id: granted.permissionGrant.id }, revision: { id: granted.revision.id } });
+  } finally { await store.close(); }
+});

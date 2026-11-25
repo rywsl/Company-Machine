@@ -33,6 +33,8 @@
 - argv 里禁止出现 `docker.sock`、`--privileged`、`--network host`、`--cap-add`；
 - 禁止 `-v`（Windows 盘符有歧义，R5），只用 `--mount`。
 
+Bun 业务 Operator 的活动 Runtime Revision 可以由 Foreman grant 覆盖用户、capability、只读状态、注册来源挂载和网络参数。该覆盖只在固定 digest 镜像中生效，并且仍通过 canonical path、容器目标路径、网络模式和 socket 检查。`--privileged`、`--network host`、`docker.sock`、任意设备和未校验宿主路径始终拒绝。没有活动 grant 时使用上述固定基线。
+
 ---
 
 ## 2. 依赖

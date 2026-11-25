@@ -11,6 +11,8 @@
 
 活动 Bun Foreman 由 `backend/src/foreman.ts` 把用户对话和 Operator 信号分配给用户配置的官方 Harness。Foreman 是业务系统最高权力，负责最简业务 DAG、Machine 与 Operator 的 revision、重试、热补丁和重启。风险动作记录审计事件并继续执行，不自动向人升级。人通过普通对话、资源面板和产物反馈提供目标与资源，Foreman 无法解决的资源问题保持为可见等待状态。一个项目及其工具组合保持为一个 Machine，内部时序交给 Operator。
 
+厂长可以直接执行 `business permission-grant` CLI 或等价的 `business.permission.grant` mailbox 操作确认 Operator 权限请求。授权事务同时创建并激活 Operator revision、应用 `queued`、`running` 或 `future` control、记录 grant digest，并恢复关联的 `waiting-foreman-action` UnitRun。
+
 ---
 
 ## 1. 目的与范围

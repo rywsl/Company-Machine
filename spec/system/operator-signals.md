@@ -4,7 +4,7 @@ Operator 运行期间遇到能力边界、缺少资源、权限请求、失败�
 
 ## 消息字段
 
-每条消息包含 `runId`、`unitRunId`、`unitId`、`businessSystemId`、面向人的 `summary`，可选的 `detail`、`requiredResource`、`requestedAction` 和文件或物料 `refs`。`kind` 支持 `permission_request`、`secret_request`、`resource_request`、`blocked`、`failed`、`artifact_produced`、`completed` 和 `question`。`severity` 支持 `info`、`warning`、`blocking` 和 `error`。
+每条消息包含 `runId`、`unitRunId`、`unitId`、`businessSystemId`、面向人的 `summary`，可选的 `detail`、`requiredResource`、`requestedAction` 和文件或物料 `refs`。`kind` 支持 `permission_request`、`secret_request`、`resource_request`、`blocked`、`failed`、`artifact_produced`、`completed` 和 `question`。`severity` 支持 `info`、`warning`、`blocking` 和 `error`。`permission_request` 可以增加结构化 `permissionRequest`，字段包括 `runAs`、`uid`、`gid`、`linuxCapabilities`、`noNewPrivileges`、`readOnly`、`writableMounts`、`sourceWrite`、`mcpTools`、`services` 和 `network`。
 
 Harness 可以通过 `mao.operator_signal` 事件发送消息。脚本 Operator 使用同一平台消息端口，平台写入 `MAO_PLATFORM_CONTRACT_ROOT/AGENTS.md` 和按需读取的 `contract/` 文件，项目自身的 `AGENTS.md` 与文档仍属于项目输入。
 
@@ -19,6 +19,8 @@ Legacy/script Operator 使用同一条恢复语义。`factoryctl ask` 返回前�
 ## 安全边界
 
 消息、事件和数据库只保存资源名称、引用和摘要，不保存密钥值。Foreman 是业务系统的最高执行权主体。平台记录操作和失败，能力边界由 Operator 向 Foreman 报告并由 Foreman 决策恢复、重试、修改 Machine 或 Operator。
+
+厂长确认权限请求时直接执行 `factory business permission-grant <system-id> --target-id <operator-id> --grant-file <path> [--scope queued|running|future]`。该命令原子创建并激活 Operator revision、应用 runtime control、记录 grant digest，并恢复关联的等待 UnitRun。没有固定容器镜像的 Operator 保持等待并记录 `SANDBOX_GRANT_UNSUPPORTED`。
 
 ## 1. 目的与范围
 

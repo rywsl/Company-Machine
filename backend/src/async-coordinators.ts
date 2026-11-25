@@ -1,5 +1,5 @@
 import { operatorHarnessWaitReasons, type AsyncBusinessStore, type AsyncHarnessProfile, type AsyncUnitRunArtifact } from "./async-db";
-import { OfficialCliTransport, harnessAcpAvailable, harnessControlPlaneRoot, harnessCredentialVariable, harnessEndpointEnv, harnessFailureReason, requireDeclaredTransport, resolveOfficialHarness, type HarnessEvent, type OfficialSpawn } from "./harness";
+import { OfficialCliTransport, harnessAcpAvailable, harnessControlPlaneRoot, harnessCredentialVariable, harnessEndpointEnv, harnessFailureReason, requireDeclaredTransport, resolveOfficialHarness, type HarnessEvent, type OfficialSpawn, type OperatorSandboxMount } from "./harness";
 import { AcpTransport, defaultAcpSpawn, withKimiCliFallback } from "./acp";
 import { HarnessTurn, validSessionTimeout } from "./harness-turn";
 import type { AcpSpawn } from "./acp";
@@ -29,6 +29,7 @@ import { AsyncLineRunner } from "./legacy/async-line-runner";
 import { canonicalBytes, digestBytes, RandomIds, SystemClock, randomUuid, type Clock, type IdSource } from "./legacy/foundation";
 import type { RunPlan } from "./legacy/runplan";
 import { DeepSeekCheckpointHandoffRun, type DeepSeekHandoffStorage } from "./deepseek-checkpoint-handoff";
+import { validateOperatorSandboxGrant, type OperatorSandboxGrant } from "./runtime-revisions";
 
 export interface AsyncCoordinatorOptions {
   store: AsyncBusinessStore;
@@ -106,6 +107,27 @@ function profileNumber(profile: Profile, name: string, fallback: number): number
 function profileText(profile: Profile, name: string, fallback: string): string {
   const value = profile[name] ?? (profile.settings as Record<string, unknown> | undefined)?.[name];
   return typeof value === "string" && value ? value : fallback;
+}
+
+function sandboxGrantFromRevision(revision: UnitExecution["revision"]): OperatorSandboxGrant | undefined {
+  const candidate = revision?.configuration?.sandboxGrant ?? revision?.configuration?.sandbox_grant;
+  return candidate === undefined ? undefined : validateOperatorSandboxGrant(candidate);
+}
+
+function sandboxMountsForGrant(
+  grant: OperatorSandboxGrant | undefined,
+  sources: readonly { id: string }[],
+  prepared: PreparedProjectSources | undefined,
+): OperatorSandboxMount[] {
+  if (!grant?.writableMounts?.length) return [];
+  return grant.writableMounts.map((requested) => {
+    const index = /^source:?([0-9]+)$/.exec(requested.sourceRef)?.[1] ?? (/^[0-9]+$/.test(requested.sourceRef) ? requested.sourceRef : undefined);
+    const sourceId = sources.findIndex((source) => source.id === requested.sourceRef);
+    const sourceIndex = index ? Number(index) : sourceId >= 0 ? sourceId + 1 : Number.NaN;
+    const mount = prepared?.mounts.find((item) => item.index === sourceIndex);
+    if (!mount) throw new Error("operator-sandbox-mount-source-unavailable");
+    return { source: mount.source, target: requested.target, readonly: false };
+  });
 }
 
 function eventText(event: HarnessEvent): string {
@@ -667,6 +689,12 @@ export class AsyncOperatorCoordinator {
         sourceMounts = await this.options.prepareSources?.({ ...project, sources }, { strict: true });
         if (!sourceMounts) throw new Error("project-source-unavailable");
       }
+      const sandboxGrant = sandboxGrantFromRevision(revision);
+      if (sandboxGrant && !profile.image) {
+        await store.completeUnitRun(claimed.id, "waiting_resources", [], "SANDBOX_GRANT_UNSUPPORTED", claimId);
+        return;
+      }
+      const sandboxMounts = sandboxMountsForGrant(sandboxGrant, sources, sourceMounts);
       stage = profile.image ? this.options.materialStage?.() : undefined;
       const grants = stage ? await store.artifactFileGrants(materials.flatMap(({ record }) => record ? [record.id] : []), unit.businessSystemId) : [];
       const mounted = await stage?.prepareInputs(grants);
@@ -716,6 +744,8 @@ export class AsyncOperatorCoordinator {
         egressBaseUrl: profile.base_url,
         env: { ...credentials, ...harnessEndpointEnv(definition, profile.base_url ?? "") },
         projectSources: sourceMounts?.mounts,
+        operatorSandboxGrant: sandboxGrant,
+        operatorSandboxMounts: sandboxMounts,
         materialFiles: stage ? { outputDirectory: stage.outputDirectory, inputs: mounted?.mounts ?? [] } : undefined,
         ...(definition.id === "deepseek-harness" && profile.image && this.options.deepSeekCheckpointRoot ? {
           deepSeekOperatorCheckpoint: {

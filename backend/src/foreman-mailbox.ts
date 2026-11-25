@@ -19,7 +19,7 @@ export const foremanMailboxContract = [
   "business.conversion 使用 systemId、kind、summary 和可选 inputs、outputs。business.conversions 读取转换状态。business.runs 读取运行和 Operator 状态。business.artifacts 与 business.materials 读取业务记录。business.run 使用 systemId 和可选 inputs。",
   "同一轮重试业务写操作时复用原请求 id 和参数。执行另一项操作时使用新 id。",
   "business.improvements 读取产物改进请求。business.improvement.plan 使用 improvementId、decision（retry、new_run、patch_machine、patch_operator 或 combined）以及可选 targetRunId、targetKind、targetId、patchSummary、capabilities、configuration、scope、reason。",
-  "business.revisions 读取 Machine 和 Operator revision。business.revision.create 创建 revision。business.controls 读取运行控制。business.control.request 创建 patch 或 restart 控制，business.control.apply 使其生效。",
+  "business.revisions 读取 Machine 和 Operator revision。business.revision.create 创建 revision。business.controls 读取运行控制。business.control.request 创建 patch 或 restart 控制，business.control.apply 使其生效。business.permission.grant 原子确认 Operator 权限申请并按 scope 重启。",
   "来源工具准备完成后使用 project.resource.ready，提供 projectId 和 requestId，让等待中的 Operator 自动恢复。",
   "缺少必要密钥时使用 project.secret.request，提供 projectId、name 和可选 purpose、scope。每次申请一个所需密钥。响应只包含请求 id 和状态，请勿传入密钥值。",
   "文件和物料使用引用。",
@@ -132,6 +132,19 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
   if (op === "business.control.apply") {
     if (!identifier(args.controlId)) return;
     return { method: "POST", path: path + "/runtime/controls/" + encodeURIComponent(args.controlId) + "/apply" };
+  }
+  if (op === "business.permission.grant") {
+    if (!identifier(args.targetId) || !object(args.grant)) return;
+    if (args.scope !== undefined && args.scope !== "future" && args.scope !== "queued" && args.scope !== "running") return;
+    if (args.signalId !== undefined && !identifier(args.signalId)) return;
+    if (args.unitRunId !== undefined && !identifier(args.unitRunId)) return;
+    if (args.reason !== undefined && !text(args.reason)) return;
+    if (args.patchSummary !== undefined && !text(args.patchSummary)) return;
+    return { method: "POST", path: path + "/runtime/permission-grants", body: {
+      target_id: args.targetId, scope: args.scope, grant: args.grant,
+      signal_id: args.signalId, unit_run_id: args.unitRunId, reason: args.reason,
+      patch_summary: args.patchSummary,
+    } };
   }
   switch (op) {
     case "business.units":

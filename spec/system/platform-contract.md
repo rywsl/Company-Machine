@@ -10,6 +10,8 @@ Operator 和脚本使用同一个消息端口。遇到能力边界、缺少资�
 
 Foreman 是业务系统的最高权力。风险操作记录原因、目标和影响范围，记录本身不形成额外的人机审批门槛。Foreman 只维护最简业务 DAG。一个开源项目及其工具组合保持为一个 Machine，工具安装、切换、重试和时序由 Machine 内部 Operator 负责。
 
+Operator 的活动 Runtime Revision 可以附带 Foreman 确认的 sandbox grant。平台把有效的 MCP 和 Service 工具清单写入本轮只读契约目录的 `tool-manifest.json`，并把授权挂载和容器参数交给受管 Harness。没有活动 grant 时使用固定 Operator 沙箱基线。
+
 产物反馈引用稳定的 artifact 或 material。Foreman 可以重试原运行、创建改进运行，或修改 Machine、Operator 的内部 revision。业务节点的可见身份保持稳定，revision 记录目标、原因、范围和生效时间。
 
 平台只负责在 Harness 之间分发信息，不实现自有 Harness 或模型服务。生产数据和文件通过平台引用、摘要和受控挂载传递。
@@ -19,6 +21,8 @@ Foreman 是业务系统的最高权力。风险操作记录原因、目标和影
 用户可以在产物详情中提交改进意见，平台把稳定的 `artifact://` 或 `material://` 引用、可选 Run 引用和反馈文本写入 ImprovementRequest，并创建一轮 Foreman 对话。Foreman 通过 ImprovementRequest 的规划入口选择重试原 Run、创建 improvement Run 或创建 Machine、Operator revision。API 入口为 `POST /api/v1/business-systems/{id}/improvements`，规划入口为对应请求的 `PATCH`。
 
 可信容器 Foreman 通过 mailbox 使用 `business.improvements`、`business.improvement.plan`、`business.revisions`、`business.revision.create`、`business.controls`、`business.control.request` 和 `business.control.apply`。native Foreman 通过同等的 `factory business` 命令访问这些入口。来源工具准备完成后，Foreman 使用 `project.resource.ready` 恢复等待中的 Operator。
+
+权限阻塞使用 `business.permission.grant` mailbox 操作或 `factory business permission-grant` CLI。该操作把 grant、revision、control、等待恢复和审计写入同一授权闭环。
 
 Revision 保持 Machine 或 Operator 的业务节点身份不变。运行时控制记录目标、原因、范围和状态，restart 应用时终止目标 UnitRun 或 Machine attempt，平台重新派发失败运行。风险操作进入事件审计，不创建额外的人机审批队列。
 

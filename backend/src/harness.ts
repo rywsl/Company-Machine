@@ -15,10 +15,71 @@ import { foremanMailboxTarget } from "./foreman-mailbox";
 import { projectSourceRoot, type ProjectSourceMount } from "./project-source-mounts";
 import { materialInputRoot, materialOutputRoot, type MaterialInputMount } from "./material-files";
 import { randomUuid, SystemClock, type Clock } from "./legacy/foundation";
-import { operatorMailboxEnv, operatorMailboxTarget, platformContractEnv, platformContractTarget } from "./platform-contract";
+import { operatorMailboxEnv, operatorMailboxTarget, operatorToolManifestEnv, operatorToolManifestTarget, platformContractEnv, platformContractTarget, writeOperatorToolManifest, type OperatorToolManifest as PlatformOperatorToolManifest } from "./platform-contract";
 import { stageZCodeProfile, zcodeCliPrefix, zcodeNativeRequirement } from "./zcode-harness";
 import { deepSeekContainerHome, identifyDeepSeekCheckpointEngine, openDeepSeekOperatorCheckpoint, requireDeepSeekCheckpointFiles, type DeepSeekOperatorCheckpoint } from "./deepseek-checkpoint";
 import { objectiveWorkerMcpBridge, objectiveWorkerMcpTarget, type ObjectiveWorkerMcp } from "./objective-worker-mcp";
+import { validateOperatorSandboxGrant, type OperatorSandboxGrant } from "./runtime-revisions";
+
+export type { OperatorSandboxGrant };
+
+export interface OperatorSandboxMount {
+  source: string;
+  target: string;
+  readonly?: boolean;
+}
+
+type CompiledOperatorSandboxGrant = {
+  uid: number;
+  gid: number;
+  capabilities: string[];
+  noNewPrivileges: boolean;
+  readOnly: boolean;
+  sourceWrite: boolean;
+  mounts: OperatorSandboxMount[];
+  network?: OperatorSandboxGrant["network"];
+  tools: PlatformOperatorToolManifest;
+};
+
+function validateOperatorPath(path: string, label: string): string {
+  if (!isAbsolute(path) || /[,\u0000-\u001f\u007f]/.test(path) || (label !== "mount source" && path.includes(":")) || path.split(/[\\/]/).some((part) => part === "..")) {
+    throw new Error(`Invalid Operator sandbox ${label}`);
+  }
+  return path;
+}
+
+export function compileOperatorSandboxGrant(input?: OperatorSandboxGrant, resolvedMounts: readonly OperatorSandboxMount[] = []): CompiledOperatorSandboxGrant {
+  if (input === undefined) return {
+    uid: 10001, gid: 10001, capabilities: [], noNewPrivileges: true, readOnly: true, sourceWrite: false, mounts: [],
+    tools: { mcp: [], services: [] },
+  };
+  const grant = validateOperatorSandboxGrant(input);
+  if (!grant.writableMounts && resolvedMounts.length) throw new Error("Operator sandbox mounts are not authorized");
+  if (grant.writableMounts && grant.writableMounts.length !== resolvedMounts.length) throw new Error("Operator sandbox mount sources are unresolved");
+  if (grant.writableMounts && grant.writableMounts.some((authorized, index) => authorized.target !== resolvedMounts[index]?.target)) {
+    throw new Error("Operator sandbox mount target does not match its grant");
+  }
+  if (grant.writableMounts && resolvedMounts.some((mount) => mount.readonly !== false)) throw new Error("Operator sandbox writable mount must be read-write");
+  const mounts = [...resolvedMounts].map((mount) => {
+    if (!mount || typeof mount !== "object" || Array.isArray(mount) || typeof mount.source !== "string" || typeof mount.target !== "string") {
+      throw new Error("Invalid Operator sandbox mount");
+    }
+    const source = validateOperatorPath(mount.source, "mount source");
+    const target = validateOperatorPath(mount.target, "mount target");
+    if (target === "/" || /(?:^|[\\/])(?:docker|podman)\.sock$/i.test(source) || /(?:^|[\\/])(?:docker|podman)\.sock$/i.test(target)) {
+      throw new Error("Operator sandbox socket mounts are forbidden");
+    }
+    if (realpathSync(source) !== source || !statSync(source, { throwIfNoEntry: false })) throw new Error("Operator sandbox mount source is unavailable");
+    return { source, target, readonly: mount.readonly !== false };
+  });
+  const uid = grant.uid ?? (grant.runAs === "root" ? 0 : 10001);
+  const gid = grant.gid ?? (grant.runAs === "root" ? 0 : 10001);
+  if ((grant.linuxCapabilities ?? []).some((capability) => !/^CAP_[A-Z0-9_]+$/.test(capability))) throw new Error("Invalid Operator sandbox capability");
+  return {
+    uid, gid, capabilities: [...(grant.linuxCapabilities ?? [])], noNewPrivileges: grant.noNewPrivileges ?? true, readOnly: grant.readOnly ?? true, sourceWrite: grant.sourceWrite === true,
+    mounts, network: grant.network, tools: { mcp: [...(grant.mcpTools ?? [])], services: [...(grant.services ?? [])] },
+  };
+}
 
 export const harnessControlPlaneRoot = resolve(import.meta.dir, "../..");
 
@@ -66,6 +127,10 @@ export interface HarnessSessionRequest {
   platformContractRoot?: string;
   operatorMailbox?: string;
   objectiveWorkerMcp?: ObjectiveWorkerMcp;
+  /** Foreman-approved Operator container changes. */
+  operatorSandboxGrant?: OperatorSandboxGrant;
+  /** Canonical host paths resolved from grant writableMounts by the execution context. */
+  operatorSandboxMounts?: readonly OperatorSandboxMount[];
   /** A trusted Foreman container gets a writable private root and root UID. */
   trustedForeman?: boolean;
   /** Host directory isolated for a trusted Foreman container's workspace. */
@@ -119,7 +184,7 @@ export type OfficialProcess = {
   kill(): void | Promise<void>;
 };
 
-type SpawnOptions = Pick<HarnessSessionRequest, "cwd" | "containerImage" | "deepSeekOperatorCheckpoint" | "pullPolicy" | "network" | "egressBaseUrl" | "egressScope" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles">
+type SpawnOptions = Pick<HarnessSessionRequest, "cwd" | "containerImage" | "deepSeekOperatorCheckpoint" | "pullPolicy" | "network" | "egressBaseUrl" | "egressScope" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts">
   & { env: Record<string, string>; stdout: "pipe"; stdin?: "pipe"; piModelsFile?: string; kimiConfigFile?: string; zcodeModel?: string; objectiveWorkerMailbox?: string };
 type HarnessRelay = Awaited<ReturnType<typeof prepareHarnessEgress>>;
 export type OfficialSpawn = (argv: string[], options: SpawnOptions) => OfficialProcess | Promise<OfficialProcess>;
@@ -556,14 +621,14 @@ export class OfficialCliTransport implements HarnessTransport {
       network: request.network, egressBaseUrl: request.egressBaseUrl, egressScope: request.egressScope,
       foremanMailbox: request.foremanMailbox, projectSources: request.projectSources,
       materialFiles: request.materialFiles, platformContractRoot: request.platformContractRoot, operatorMailbox: request.operatorMailbox,
-      trustedForeman: request.trustedForeman, foremanWorkspace: request.foremanWorkspace,
+      trustedForeman: request.trustedForeman, foremanWorkspace: request.foremanWorkspace, operatorSandboxGrant: request.operatorSandboxGrant, operatorSandboxMounts: request.operatorSandboxMounts,
     });
     return new OfficialCliSession(process, request.resumeId ?? `${this.definition.id}:${this.clock.now().getTime()}`, this.definition.id, ephemeralPi, request.resumeId);
   }
 }
 
 export function harnessProcessCommand(
-  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "network" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles" | "piModelsFile" | "kimiConfigFile" | "objectiveWorkerMailbox">,
+  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "network" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts" | "piModelsFile" | "kimiConfigFile" | "objectiveWorkerMailbox">,
   relay?: Pick<HarnessRelay, "network" | "image">,
 ): { command: string[]; env: Record<string, string> } {
   const { command, env } = processCommand(argv, options, relay);
@@ -589,7 +654,7 @@ function materialMountPath(path: string) {
 }
 
 function processCommand(
-  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "pullPolicy" | "network" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles" | "piModelsFile" | "kimiConfigFile" | "objectiveWorkerMailbox">,
+  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "pullPolicy" | "network" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts" | "piModelsFile" | "kimiConfigFile" | "objectiveWorkerMailbox">,
   relay?: Pick<HarnessRelay, "network" | "image">, containerName?: string, checkpoint?: ReturnType<typeof openDeepSeekOperatorCheckpoint>,
 ) {
   const hostEnv = ((globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {});
@@ -601,13 +666,17 @@ function processCommand(
   const image = options.containerImage;
   validateImage(image);
   if (options.trustedForeman && !image) throw new Error("Trusted Foreman requires a pinned container image");
-  const network = options.network ?? "none";
+  if (options.operatorSandboxGrant && !image) throw new Error("SANDBOX_GRANT_UNSUPPORTED");
+  const grant = compileOperatorSandboxGrant(options.operatorSandboxGrant, options.operatorSandboxMounts);
+  if (options.trustedForeman && options.operatorSandboxGrant) throw new Error("Trusted Foreman cannot use an Operator sandbox grant");
+  if ((grant.tools.mcp.length || grant.tools.services.length) && !options.platformContractRoot) throw new Error("Operator tool grants require a platform contract mount");
+  const network = grant.network ?? options.network ?? "none";
   // DeepSeek's Node fetch needs an explicit switch to use the managed proxy.
   const configured = image && network === "egress" && relay && basename(argv[0] ?? "") === "deepseek-harness"
     ? { ...options.env, NODE_USE_ENV_PROXY: "1" }
     : options.env;
   if (network !== "none" && network !== "egress" && network !== "bridge") throw new Error("Harness network must be none, egress, or bridge");
-  if (network === "bridge" && !options.trustedForeman) throw new Error("Bridge network is reserved for a trusted Foreman");
+  if (network === "bridge" && !options.trustedForeman && !options.operatorSandboxGrant) throw new Error("Bridge network requires a trusted Foreman or explicit Operator sandbox grant");
   if (image && network === "egress" && !relay) throw new Error("Harness egress requires a verified isolated relay");
   const scratch = options.trustedForeman
     ? { HOME: "/root", XDG_CONFIG_HOME: "/root/.config", XDG_CACHE_HOME: "/root/.cache" }
@@ -637,6 +706,10 @@ function processCommand(
     }
     mounts.push("--mount", "type=bind,source=" + options.platformContractRoot + ",target=" + platformContractTarget + ",readonly");
     env[platformContractEnv] = platformContractTarget;
+    if (grant.tools.mcp.length || grant.tools.services.length) {
+      writeOperatorToolManifest(options.platformContractRoot, grant.tools);
+      env[operatorToolManifestEnv] = operatorToolManifestTarget;
+    }
   }
   if (options.objectiveWorkerMailbox !== undefined) {
     if (!image || network !== "none" || !supportsLocalProjectMounts() || options.trustedForeman || options.foremanMailbox || options.operatorMailbox) {
@@ -712,7 +785,13 @@ function processCommand(
       if (realpathSync(source) !== source) throw new Error("Not a canonical source");
     } catch { throw new Error("Project source mount is no longer available"); }
     indexes.add(index);
-    mounts.push("--mount", "type=bind,source=" + source + ",target=" + projectSourceRoot + "/" + index + ",readonly");
+    mounts.push("--mount", "type=bind,source=" + source + ",target=" + projectSourceRoot + "/" + index + (grant.sourceWrite ? "" : ",readonly"));
+  }
+  if (grant.mounts.length) {
+    if (!image || !supportsLocalProjectMounts()) throw new Error("Operator sandbox mounts require a local Linux container runtime");
+    for (const mount of grant.mounts) {
+      mounts.push("--mount", `type=bind,source=${mount.source},target=${mount.target}${mount.readonly ? ",readonly" : ""}`);
+    }
   }
   const envFlags = envNames.flatMap((name) => ["--env", name]);
   const scratchFlags = Object.entries(scratch).flatMap(([name, value]) => ["--env", `${name}=${value}`]);
@@ -722,7 +801,10 @@ function processCommand(
       ...engine, "run", "--rm", "-i", "--init", "--pids-limit", "256", "--tmpfs", "/tmp:rw,nosuid,size=256m",
       ...workspaceTmpfs,
       "--network", relay?.network ?? (network === "none" ? "none" : "bridge"),
-      ...(options.trustedForeman ? ["--user", "0:0"] : ["--user", "10001:10001", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only"]),
+      ...(options.trustedForeman
+        ? ["--user", "0:0"]
+        : ["--user", `${grant.uid}:${grant.gid}`, "--cap-drop", "ALL", ...grant.capabilities.flatMap((capability) => ["--cap-add", capability]),
+          ...(grant.noNewPrivileges ? ["--security-opt", "no-new-privileges"] : []), ...(grant.readOnly ? ["--read-only"] : [])]),
       ...(containerName ? ["--name", containerName] : []), ...(checkpoint ? ["--label", checkpoint.label] : []),
       ...(relay || options.pullPolicy === "never" ? ["--pull=never"] : []),
       ...mounts, ...envFlags, ...scratchFlags, "--workdir", "/workspace", relay?.image ?? image, ...argv,
@@ -750,9 +832,12 @@ export async function spawnOfficialProcess(
   const bun = (globalThis as { Bun?: { spawn: (argv: string[], options: Record<string, unknown>) => any } }).Bun;
   if (!bun) throw new Error("Bun runtime is required");
   const image = options.containerImage;
-  const effectiveOptions = options.trustedForeman && options.network === "egress"
+  if (options.operatorSandboxGrant && !image) throw new Error("SANDBOX_GRANT_UNSUPPORTED");
+  const grant = compileOperatorSandboxGrant(options.operatorSandboxGrant, options.operatorSandboxMounts);
+  const requestedNetwork = grant.network ?? options.network;
+  const effectiveOptions = options.trustedForeman && requestedNetwork === "egress"
     ? { ...options, network: "bridge" as const }
-    : options;
+    : { ...options, network: requestedNetwork };
   const needsRelay = image !== undefined && effectiveOptions.network === "egress";
   validateImage(image);
   if (options.egressScope && (!needsRelay || options.pullPolicy !== "never" || !options.egressBaseUrl)) {
@@ -771,7 +856,9 @@ export async function spawnOfficialProcess(
   let temporaryConfig: TemporaryHarnessConfig | undefined;
   let relay: HarnessRelay | undefined;
   try {
-    const initial = image ? processCommand(argv, needsRelay ? { ...effectiveOptions, network: "none" } : effectiveOptions) : undefined;
+    const initial = image ? processCommand(argv, needsRelay
+      ? { ...effectiveOptions, network: "none", operatorSandboxGrant: effectiveOptions.operatorSandboxGrant ? { ...effectiveOptions.operatorSandboxGrant, network: "none" } : undefined }
+      : effectiveOptions) : undefined;
     if (localCheckpoint && initial) {
       const engine = await identifyDeepSeekCheckpointEngine(initial.engine, initial.engineEnv ? "kiri" : "podman", initial.env);
       if (localCheckpoint.handoff) {

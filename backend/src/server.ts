@@ -1260,6 +1260,34 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       dispatchForemanIfConfigured(talk.envelope.id);
       return response({ improvement: requestRecord, message: talk.message, foremanTurn: foreman.turnState(talk.envelope) }, 201);
     }
+    const permissionGrantMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/runtime\/permission-grants$/);
+    if (permissionGrantMatch && request.method === "POST") {
+      if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以授予 Operator 权限" }, 403);
+      const systemId = decodeURIComponent(permissionGrantMatch[1]);
+      if (principal?.scoped && !canAccessBusinessSystem(principal, store, systemId)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
+      if (!store.getBusinessSystem(systemId)) return response({ error: "business system was not found" }, 404);
+      const body = await readJson(request);
+      if (typeof body.target_id !== "string" || !body.target_id.trim() || !body.grant || typeof body.grant !== "object" || Array.isArray(body.grant)) return response({ error: "target_id and grant are required" }, 400);
+      if (body.scope !== undefined && body.scope !== "future" && body.scope !== "queued" && body.scope !== "running") return response({ error: "scope must be future, queued, or running" }, 400);
+      const target = store.getBusinessUnit(body.target_id);
+      if (!target || target.businessSystemId !== systemId || target.kind !== "operator") return response({ error: "permission grant target was not found in this business system" }, 404);
+      const service = runtimeRevisions as unknown as { grantOperatorPermission?: (input: Record<string, unknown>) => unknown; grantRuntimePermissions?: (input: Record<string, unknown>) => unknown };
+      const grantRuntimePermissions = service.grantOperatorPermission ?? service.grantRuntimePermissions;
+      if (!grantRuntimePermissions) return response({ error: "runtime permission grants are unavailable" }, 501);
+      try {
+        const result = await grantRuntimePermissions.call(runtimeRevisions, {
+          businessSystemId: systemId, targetId: body.target_id, targetKind: "operator", grant: portableValue(body.grant),
+          scope: body.scope, signalId: body.signal_id, unitRunId: body.unit_run_id,
+          reason: redactText(typeof body.reason === "string" ? body.reason : "Foreman permission grant"),
+          patchSummary: redactText(typeof body.patch_summary === "string" && body.patch_summary.trim() ? body.patch_summary : "Operator permission grant"),
+          createdBy: principal?.role ?? "foreman",
+        });
+        const effects = result && typeof result === "object" ? result as { dispatchRunIds?: string[]; interrupted?: Array<{ runId: string; unitRunId: string; sessionId: string }> } : {};
+        if (effects.interrupted?.length) await operator.restartUnit(body.target_id);
+        for (const runId of new Set(effects.dispatchRunIds ?? [])) dispatchOperatorRun(runId);
+        return response(result, 201);
+      } catch (error) { return response({ error: redactText(error instanceof Error ? error.message : String(error)) }, 400); }
+    }
     const revisionMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/runtime\/(revisions|controls)(?:\/([^/]+))?$/);
     if (revisionMatch && request.method === "GET") {
       const systemId = decodeURIComponent(revisionMatch[1]);

@@ -7,8 +7,23 @@ export const platformContractTarget = "/factory/ctl/platform";
 export const platformContractEnv = "MAO_PLATFORM_CONTRACT_ROOT";
 export const operatorMailboxTarget = "/factory/operator";
 export const operatorMailboxEnv = "MAO_OPERATOR_MAILBOX";
+export const operatorToolManifestTarget = platformContractTarget + "/tool-manifest.json";
+export const operatorToolManifestEnv = "MAO_OPERATOR_TOOL_MANIFEST";
 
 export type PlatformContractRole = "operator" | "foreman" | "script";
+
+export interface OperatorToolManifest {
+  mcp: readonly string[];
+  services: readonly string[];
+}
+
+export function writeOperatorToolManifest(root: string, manifest: OperatorToolManifest): string {
+  const directory = resolve(root);
+  mkdirSync(directory, { recursive: true, mode: 0o755 });
+  const path = join(directory, "tool-manifest.json");
+  writeFileSync(path, `${JSON.stringify({ version: 1, mcp: [...manifest.mcp], services: [...manifest.services] })}\n`, { encoding: "utf8", mode: 0o644 });
+  return path;
+}
 
 const CONTRACTS: Record<string, string> = {
   "message-port.md": [
@@ -56,6 +71,7 @@ const CONTRACTS: Record<string, string> = {
     "# Paths and mounts",
     "",
     "Platform contract files are read from MAO_PLATFORM_CONTRACT_ROOT.",
+    "When present, MAO_OPERATOR_TOOL_MANIFEST points to the Foreman-approved MCP and Service tool manifest.",
     "Operator messages use MAO_OPERATOR_MAILBOX. Project documentation remains project input.",
     "Do not write platform contract files or access paths outside the declared workspace and mounts.",
   ].join("\n"),
