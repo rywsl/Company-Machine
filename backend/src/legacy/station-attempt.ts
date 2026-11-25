@@ -235,16 +235,22 @@ export async function runStationAttempt(job: Job, options: StationAttemptOptions
       return job.state === "GATING" ? job : options.transition(job.id, "GATING");
     }
     if (job.state === "PROVISIONING") await options.transition(job.id, "RUNNING");
-    mailbox.start();
     const timeoutMs = Math.min(invocation.timeoutS * 1000, job.timeoutMs ?? Infinity);
     let result: Awaited<ReturnType<Sandbox["exec"]>>;
     try {
-      result = await sandbox.exec(invocation.argv, {
+      const polling = mailbox.start().catch((error: unknown) => {
+        destroyInstance = true;
+        throw error;
+      });
+      const execution = sandbox.exec(invocation.argv, {
         timeoutMs,
         stdout,
         stderr: join(logs, "stderr"),
         env: { ...invocation.env, ...control },
       });
+      const settled = await Promise.race([execution, polling]);
+      if (!settled) throw new FactoryError("CTL_UNAVAILABLE", "工位邮箱已停止");
+      result = settled;
     } finally {
       await mailbox.stop();
     }

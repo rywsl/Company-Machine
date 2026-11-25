@@ -631,15 +631,16 @@ export class CtlServer {
     }
   }
 
-  start(intervalMs = POLL_MS): void {
+  start(intervalMs = POLL_MS): Promise<void> {
     if (this.loop) throw new Error("CtlServer already running");
     if (!Number.isFinite(intervalMs) || intervalMs <= 0) throw new RangeError("intervalMs must be positive");
     const cancel = new AbortController();
     this.cancel = cancel;
     this.loop = this.pollLoop(cancel.signal, intervalMs);
     void this.loop.catch(() => {
-      // stop() propagates a failed poll after the active operation has stopped.
+      // Callers can await the loop or observe its rejection when they stop it.
     });
+    return this.loop;
   }
 
   async stop(): Promise<void> {
