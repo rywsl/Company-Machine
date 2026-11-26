@@ -52,6 +52,8 @@ rel source_name(line: string, src_kind: string, src_step: string, src_port: stri
 source_name(L, K, S, P, N) :- bind(L, _, _, K, S, P), N = K == "input" ? "$inputs." + P : (K == "item" ? "$item" : S + "." + P).
 source_name(L, K, S, P, N) :- map_over(L, _, K, S, P), N = K == "input" ? "$inputs." + P : (K == "item" ? "$item" : S + "." + P).
 source_name(L, K, S, P, N) :- switch_on(L, _, K, S, P), N = K == "input" ? "$inputs." + P : (K == "item" ? "$item" : S + "." + P).
+source_name(L, "input", "", P, "$inputs." + P) :- line_input(L, P, _, _).
+source_name(L, "step", S, P, S + "." + P) :- line_output(L, _, S, P).
 
 rel step_required_in(line: string, step: string, port: string).
 step_required_in(L, St, P) :- step(L, St, "station", Ref), resolved("Station", Ref, K), in_port(K, P, _, false, _).
@@ -59,6 +61,22 @@ step_required_in(L, St, P) :- step(L, St, "subline", Ref), resolved("Line", Ref,
 
 rel bound(line: string, step: string, port: string).
 bound(L, St, P) :- bind(L, St, P, _, _, _).
+
+// ---------- 外部协作包络 ----------
+diag("E-COORDINATION", L + "/coordination", "协作包络的上下文引用不能为空") :-
+    line_coordination(L, C, _, _, _, _, _), C == "".
+diag("E-COORDINATION", L + "/coordination", "协作包络的实现版本不能为空") :-
+    line_coordination(L, _, _, _, _, _, V), V == "".
+diag("E-COORDINATION", L + "/coordination", "协作参与步骤不存在：" + St) :-
+    coordination_participant(L, St, _), !has_step(L, St).
+diag("E-COORDINATION", L + "/coordination", "协作参与工位不存在：" + Ref) :-
+    coordination_participant_station(L, Ref, _), !resolved("Station", Ref, _).
+diag("E-COORDINATION", L + "/coordination", "协作包络必须设置正的轮次、步骤和预算上限") :-
+    line_coordination(L, _, R, S, B, _, _), (R < 1 || S < 1 || B <= 0).
+diag("E-COORDINATION", L + "/coordination", "协作预算超过产线预算上限") :-
+    line_coordination(L, _, _, _, B, _, _), line_budget(L, Cap), B > Cap.
+diag("E-COORDINATION", L + "/coordination", "协作结果来源不存在：" + Ref) :-
+    coordination_result(L, Ref), !source_name(L, _, _, _, Ref).
 
 // ---------- 绑定 ----------
 diag("E-UNBOUND", L + "/steps." + St + ".in", "必填输入 " + P + " 没有连接") :-

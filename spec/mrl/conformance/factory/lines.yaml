@@ -138,6 +138,50 @@ cases:
     expect:
       codes: [W-NO-BUDGET]
 
+  # ---------- 外部协作包络 ----------
+  - id: coordination-context-required
+    patch:
+      - {file: lines/explainer-multilang.yaml, set: {spec.coordination: {context_ref: " ", participants: [{step: explainer, role: analyst}], max_rounds: 2, max_steps: 4, budget_usd: 1, implementation: {id: blackboard, version: "1"}}}}
+    expect:
+      codes: [E-COORDINATION]
+      diags: [{code: E-COORDINATION, subject: "Line:explainer-multilang@5/coordination", message: "上下文引用不能为空"}]
+  - id: coordination-implementation-version-required
+    patch:
+      - {file: lines/explainer-multilang.yaml, set: {spec.coordination: {context_ref: coordination://case, participants: [{step: explainer, role: analyst}], max_rounds: 2, max_steps: 4, budget_usd: 1, implementation: {id: blackboard, version: " "}}}}
+    expect:
+      codes: [E-COORDINATION]
+      diags: [{code: E-COORDINATION, subject: "Line:explainer-multilang@5/coordination", message: "实现版本不能为空"}]
+  - id: coordination-step-must-exist
+    patch:
+      - {file: lines/explainer-multilang.yaml, set: {spec.coordination: {context_ref: coordination://case, participants: [{step: missing, role: analyst}], max_rounds: 2, max_steps: 4, budget_usd: 1, implementation: {id: blackboard, version: "1"}}}}
+    expect:
+      codes: [E-COORDINATION]
+      diags: [{code: E-COORDINATION, subject: "Line:explainer-multilang@5/coordination", message: "协作参与步骤不存在"}]
+  - id: coordination-station-must-exist
+    patch:
+      - {file: lines/explainer-multilang.yaml, set: {spec.coordination: {context_ref: coordination://case, participants: [{station: missing-station@1, role: critic}], max_rounds: 2, max_steps: 4, budget_usd: 1, implementation: {id: blackboard, version: "1"}}}}
+    expect:
+      codes: [E-COORDINATION, E-REF]
+      diags: [{code: E-COORDINATION, subject: "Line:explainer-multilang@5/coordination", message: "协作参与工位不存在"}]
+  - id: coordination-bounds-required
+    patch:
+      - {file: lines/explainer-multilang.yaml, set: {spec.coordination: {context_ref: coordination://case, participants: [{step: explainer, role: analyst}], max_rounds: 2, max_steps: 4, budget_usd: 0, implementation: {id: blackboard, version: "1"}}}}
+    expect:
+      codes: [E-COORDINATION]
+      diags: [{code: E-COORDINATION, subject: "Line:explainer-multilang@5/coordination", message: "正的轮次、步骤和预算上限"}]
+  - id: coordination-budget-within-line
+    patch:
+      - {file: lines/explainer-multilang.yaml, set: {spec.coordination: {context_ref: coordination://case, participants: [{step: explainer, role: analyst}], max_rounds: 2, max_steps: 4, budget_usd: 13, implementation: {id: blackboard, version: "1"}}}}
+    expect:
+      codes: [E-COORDINATION]
+      diags: [{code: E-COORDINATION, subject: "Line:explainer-multilang@5/coordination", message: "超过产线预算上限"}]
+  - id: coordination-result-must-exist
+    patch:
+      - {file: lines/explainer-multilang.yaml, set: {spec.coordination: {context_ref: coordination://case, participants: [{step: explainer, role: analyst}], max_rounds: 2, max_steps: 4, budget_usd: 1, result: missing.output, implementation: {id: blackboard, version: "1"}}}}
+    expect:
+      codes: [E-COORDINATION]
+      diags: [{code: E-COORDINATION, subject: "Line:explainer-multilang@5/coordination", message: "协作结果来源不存在"}]
+
   # ---------- 类型与契约：转换解析（架构文档 7.3、9.3、13.2） ----------
   - id: contract-violation
     description: 架构文档 7.3：vertical 删掉了 has_audio、not_silent 两个保证

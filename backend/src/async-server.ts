@@ -23,6 +23,7 @@ import { readAssetFactoryConfig, rejectKnownAssetSecrets, withActiveAssetSnapsho
 import { ObjectiveDiscovery, isOfflineObjectiveProfile } from "./objective-discovery";
 import { OfflineObjectiveCloseout } from "./objective-closeout";
 import { ObjectiveTaskDispatchStore } from "./objective-dispatch";
+import { ObjectiveRuleStore } from "./objective-rules";
 import { commitObjectivePlan } from "./objective-plan-store";
 import { OfflineObjectiveWorkers, offlineObjectiveWorkerProfile } from "./objective-worker";
 import { asyncTableColumns } from "./state-database";
@@ -303,6 +304,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   let objectiveDispatches: ObjectiveTaskDispatchStore | undefined;
   let objectiveWorkers: OfflineObjectiveWorkers | undefined;
   let objectiveCloseout: OfflineObjectiveCloseout | undefined;
+  let objectiveRules: ObjectiveRuleStore | undefined;
   let closingObjectiveCycle: Promise<void> | undefined;
   const dispatchersPromise: Promise<AsyncDispatchers> = Promise.all([storePromise, kernelPromise]).then(([store, kernel]) => options.dispatchers ?? createAsyncDispatchers({
     store, cwd: options.cwd, spawn: options.spawn, acpSpawn: options.acpSpawn, deepSeekCheckpointRoot: asyncRoot,
@@ -404,6 +406,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       const enabled = (await readAssetFactoryConfig(asyncRoot).catch(() => undefined))?.continuity?.enabled === true;
       if (enabled && (objectiveDiscovery || (await asyncTableColumns(business.db, "objectives")).size)) {
         objectiveDiscovery ??= await ObjectiveDiscovery.open(asyncRoot, business.db, storage.blob, business.clock);
+        objectiveRules ??= await ObjectiveRuleStore.open(business.db, business.clock);
         if (!options.dispatchers) {
           objectiveDispatches ??= await ObjectiveTaskDispatchStore.open(business.db, business.clock);
           objectiveWorkers ??= new OfflineObjectiveWorkers({ store: business, dispatches: objectiveDispatches,
@@ -438,6 +441,17 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
                 if (!stopped) await business.appendEvent("objective.closeout.failed", { code: error instanceof FactoryError ? error.code : "OBJECTIVE_CLOSEOUT_FAILED" });
               }).finally(() => { closingObjectiveCycle = undefined; });
             void closingObjectiveCycle.catch(() => { /* The next recovery pass can retry the closeout. */ });
+          }
+        }
+        if (objectiveRules) {
+          const requests = await objectiveRules.drainBusinessEvents(100);
+          for (const request of requests) {
+            const envelope = await business.enqueueObjectiveRuleRequest(request.id,
+              `目标规则 ${request.ruleId} 已触发 ${request.action}，请处理预算或运行控制请求。`,
+              { kind: "objective_rule", objective_id: request.objectiveId, action: request.action,
+                ...(request.cycleId === undefined ? {} : { cycle_id: request.cycleId }),
+                ...(request.amountUsd === undefined ? {} : { amount_usd: request.amountUsd }), payload: request.payload });
+            if (envelope) await objectiveRules.markNotified(request.id, envelope.id);
           }
         }
         const profile = (await business.listHarnessProfiles()).find((item) => item.role === "foreman");

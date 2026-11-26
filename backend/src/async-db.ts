@@ -279,6 +279,7 @@ export class AsyncBusinessStore {
       CREATE TABLE IF NOT EXISTS unit_runs (
         id TEXT PRIMARY KEY, run_id TEXT NOT NULL, unit_id TEXT NOT NULL, status TEXT NOT NULL,
         session_id TEXT, inputs TEXT NOT NULL DEFAULT '[]', outputs TEXT NOT NULL DEFAULT '[]', error TEXT,
+        coordination_id TEXT, context_ref TEXT,
         created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(run_id, unit_id)
       );
       CREATE TABLE IF NOT EXISTS async_business_run_plans (
@@ -460,6 +461,8 @@ export class AsyncBusinessStore {
       "ALTER TABLE business_graph_releases ADD COLUMN shadow_report TEXT",
       `ALTER TABLE business_graph_releases ADD COLUMN offline_shadow ${this.dbDialect === "mysql" ? "LONGTEXT" : "TEXT"}`,
       `ALTER TABLE unit_runs ADD COLUMN waiting_foreman_id ${legacyColumnType}`,
+      `ALTER TABLE unit_runs ADD COLUMN coordination_id ${legacyColumnType}`,
+      `ALTER TABLE unit_runs ADD COLUMN context_ref ${this.dbDialect === "mysql" ? "LONGTEXT" : "TEXT"}`,
       "ALTER TABLE async_unit_execution ADD COLUMN checkpoint_engine VARCHAR(64)",
       `ALTER TABLE business_runs ADD COLUMN external_id ${legacyColumnType}`,
       `ALTER TABLE business_runs ADD COLUMN idempotency_key ${legacyColumnType}`,
@@ -1541,18 +1544,26 @@ export class AsyncBusinessStore {
       const { registry_route: _routingWitness, ...binding } = kernel;
       runMetadata.kernel = binding;
     }
+    const coordination = runMetadata.coordination && typeof runMetadata.coordination === "object" && !Array.isArray(runMetadata.coordination)
+      ? runMetadata.coordination as Record<string, unknown> : undefined;
+    const requestedCoordinationId = typeof runMetadata.coordination_id === "string" ? runMetadata.coordination_id
+      : typeof coordination?.coordination_id === "string" ? coordination.coordination_id : undefined;
+    const contextRef = typeof runMetadata.context_ref === "string" ? runMetadata.context_ref
+      : typeof coordination?.context_ref === "string" ? coordination.context_ref
+      : typeof coordination?.contextRef === "string" ? coordination.contextRef : undefined;
     const value: BusinessRun = { id: this.uuid(), businessSystemId: input.businessSystemId, status: executionUnits.length ? "queued" : "failed",
       externalId, idempotencyKey, trigger: input.trigger ?? "manual",
       metadata: { ...runMetadata, ...(typeof metadata.graphReleaseId === "string" ? { graphReleaseId: metadata.graphReleaseId } : {}) },
       createdAt: timestamp, updatedAt: timestamp };
+    const coordinationId = requestedCoordinationId ?? (contextRef === undefined ? undefined : value.id);
     await transaction.query(`INSERT INTO business_runs(id,business_system_id,status,${this.triggerColumn},metadata,external_id,idempotency_key,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)`)
       .run(value.id, value.businessSystemId, value.status, value.trigger, json(value.metadata), value.externalId ?? null, value.idempotencyKey ?? null, timestamp, timestamp);
     await transaction.query("INSERT INTO async_business_run_plans(run_id,edges,dispatch_allowed) VALUES (?,?,?)")
       .run(value.id, json(edges), input.dispatch === false ? 0 : 1);
     for (const unit of executionUnits) {
       const unitRunId = this.uuid();
-      await transaction.query("INSERT INTO unit_runs(id,run_id,unit_id,status,session_id,inputs,outputs,error,created_at,updated_at) VALUES (?,?,?,'queued',NULL,?,'[]',NULL,?,?)")
-        .run(unitRunId, value.id, unit.id, json([...new Set(input.inputs ?? [])]), timestamp, timestamp);
+      await transaction.query("INSERT INTO unit_runs(id,run_id,unit_id,status,session_id,inputs,outputs,error,coordination_id,context_ref,created_at,updated_at) VALUES (?,?,?,'queued',NULL,?,'[]',NULL,?,?,?,?)")
+        .run(unitRunId, value.id, unit.id, json([...new Set(input.inputs ?? [])]), coordinationId ?? null, contextRef ?? null, timestamp, timestamp);
       const definition = await this.getExecutionUnit(transaction, unit.id);
       if (definition) await this.writeUnitExecution(transaction, unitRunId, await this.captureUnitExecution(transaction, definition));
     }
@@ -1610,8 +1621,18 @@ export class AsyncBusinessStore {
 
   async createUnitRun(input: { runId: string; unitId: string; inputs?: string[] }): Promise<UnitRun> {
     const timestamp = this.timestamp();
-    const value: UnitRun = { id: this.uuid(), runId: input.runId, unitId: input.unitId, status: "queued", inputs: input.inputs ?? [], outputs: [], createdAt: timestamp, updatedAt: timestamp };
-    await this.db.query(insertIgnore(this.dbDialect, "unit_runs", ["id", "run_id", "unit_id", "status", "session_id", "inputs", "outputs", "error", "created_at", "updated_at"], ["run_id", "unit_id"], ["?", "?", "?", "'queued'", "NULL", "?", "'[]'", "NULL", "?", "?"])).run(value.id, value.runId, value.unitId, json(value.inputs), timestamp, timestamp);
+    const run = await this.db.query<{ metadata: string }>("SELECT metadata FROM business_runs WHERE id=?").get(input.runId);
+    const metadata = run ? parseJson(run.metadata) : {};
+    const coordination = metadata.coordination && typeof metadata.coordination === "object" && !Array.isArray(metadata.coordination) ? metadata.coordination as Record<string, unknown> : undefined;
+    const requestedCoordinationId = typeof metadata.coordination_id === "string" ? metadata.coordination_id
+      : typeof coordination?.coordination_id === "string" ? coordination.coordination_id : undefined;
+    const contextRef = typeof metadata.context_ref === "string" ? metadata.context_ref
+      : typeof coordination?.context_ref === "string" ? coordination.context_ref
+      : typeof coordination?.contextRef === "string" ? coordination.contextRef : undefined;
+    const coordinationId = requestedCoordinationId ?? (contextRef === undefined ? undefined : input.runId);
+    const value: UnitRun = { id: this.uuid(), runId: input.runId, unitId: input.unitId, status: "queued", inputs: input.inputs ?? [], outputs: [],
+      ...(coordinationId === undefined ? {} : { coordinationId }), ...(contextRef === undefined ? {} : { contextRef }), createdAt: timestamp, updatedAt: timestamp };
+    await this.db.query(insertIgnore(this.dbDialect, "unit_runs", ["id", "run_id", "unit_id", "status", "session_id", "inputs", "outputs", "error", "coordination_id", "context_ref", "created_at", "updated_at"], ["run_id", "unit_id"], ["?", "?", "?", "'queued'", "NULL", "?", "'[]'", "NULL", "?", "?", "?", "?"])).run(value.id, value.runId, value.unitId, json(value.inputs), coordinationId ?? null, contextRef ?? null, timestamp, timestamp);
     return (await this.listUnitRuns(value.runId)).find((item) => item.unitId === value.unitId) ?? value;
   }
 
@@ -1627,7 +1648,10 @@ export class AsyncBusinessStore {
 
   private unitRunFromRow(row: any): UnitRun {
     return { id: row.id, runId: row.run_id, unitId: row.unit_id, status: row.status, sessionId: row.session_id ?? undefined,
-      inputs: JSON.parse(row.inputs), outputs: JSON.parse(row.outputs), error: row.error ?? undefined, createdAt: row.created_at, updatedAt: row.updated_at };
+      inputs: JSON.parse(row.inputs), outputs: JSON.parse(row.outputs), error: row.error ?? undefined,
+      ...(row.coordination_id === null || row.coordination_id === undefined ? {} : { coordinationId: row.coordination_id }),
+      ...(row.context_ref === null || row.context_ref === undefined ? {} : { contextRef: row.context_ref }),
+      createdAt: row.created_at, updatedAt: row.updated_at };
   }
 
   async setUnitRunInputs(id: string, inputs: string[]): Promise<boolean> {
@@ -2161,6 +2185,17 @@ export class AsyncBusinessStore {
     });
   }
 
+  async enqueueObjectiveRuleRequest(requestId: string, body: string, metadata: Record<string, unknown> = {}): Promise<ForemanEnvelope | undefined> {
+    return this.atomic(async (transaction) => {
+      const existing = await transaction.query<{ foreman_inbox_id: string | null }>("SELECT foreman_inbox_id FROM objective_rule_requests WHERE id=?").get(requestId);
+      if (!existing) return undefined;
+      if (existing.foreman_inbox_id) return this.envelopeFromRow(await transaction.query("SELECT * FROM foreman_outbox WHERE id=?").get(existing.foreman_inbox_id));
+      const { envelope } = await this.insertForemanTalk(transaction, { role: "system", body, metadata: { ...metadata, objective_rule_request_id: requestId } });
+      await transaction.query("UPDATE objective_rule_requests SET status='notified',foreman_inbox_id=? WHERE id=? AND status='pending'").run(envelope.id, requestId);
+      return envelope;
+    });
+  }
+
   private async insertForemanTalk(transaction: AsyncStateDatabase, input: { role?: string; body: string; metadata?: Record<string, unknown> }): Promise<{ message: TalkMessage; envelope: ForemanEnvelope; events: Event[] }> {
     const message: TalkMessage = { id: this.uuid(), role: input.role ?? "user", body: input.body,
       metadata: input.metadata ?? {}, createdAt: this.timestamp() };
@@ -2252,9 +2287,29 @@ export class AsyncBusinessStore {
   }
 
   private async appendEventWith(db: AsyncStateDatabase, type: string, data: unknown): Promise<Event> {
-    const event: Event = { id: this.uuid(), seq: 0, type, data, createdAt: this.timestamp() };
+    let enriched = data;
+    if (data && typeof data === "object" && !Array.isArray(data)) {
+      const record = data as Record<string, unknown>;
+      const unitRunId = typeof record.unitRunId === "string" ? record.unitRunId : typeof record.unit_run_id === "string" ? record.unit_run_id : undefined;
+      const runId = typeof record.runId === "string" ? record.runId : typeof record.run_id === "string" ? record.run_id : undefined;
+      const coordination = unitRunId
+        ? await db.query<{ coordination_id: string | null; context_ref: string | null }>("SELECT coordination_id,context_ref FROM unit_runs WHERE id=?").get(unitRunId)
+        : runId
+        ? await db.query<{ metadata: string }>("SELECT metadata FROM business_runs WHERE id=?").get(runId).then((row) => {
+            const metadata = row ? parseJson(row.metadata) : {};
+            const value = metadata.coordination && typeof metadata.coordination === "object" && !Array.isArray(metadata.coordination) ? metadata.coordination as Record<string, unknown> : undefined;
+            const id = typeof metadata.coordination_id === "string" ? metadata.coordination_id : typeof value?.coordination_id === "string" ? value.coordination_id : undefined;
+            const ref = typeof metadata.context_ref === "string" ? metadata.context_ref : typeof value?.context_ref === "string" ? value.context_ref : typeof value?.contextRef === "string" ? value.contextRef : undefined;
+            return { coordination_id: id ?? (ref === undefined ? null : runId ?? null), context_ref: ref ?? null };
+          })
+        : undefined;
+      if (coordination?.coordination_id || coordination?.context_ref) {
+        enriched = { ...record, ...(coordination.coordination_id ? { coordination_id: coordination.coordination_id } : {}), ...(coordination.context_ref ? { context_ref: coordination.context_ref } : {}) };
+      }
+    }
+    const event: Event = { id: this.uuid(), seq: 0, type, data: enriched, createdAt: this.timestamp() };
     const next = await this.nextSequence(db, "business_events");
-    await db.query("INSERT INTO business_events(seq,id,type,data,created_at) VALUES (?,?,?,?,?)").run(next, event.id, type, json(data), event.createdAt);
+    await db.query("INSERT INTO business_events(seq,id,type,data,created_at) VALUES (?,?,?,?,?)").run(next, event.id, type, json(enriched), event.createdAt);
     event.seq = next;
     const current = this.transactionEvents.get(db);
     if (current) current.push(event);

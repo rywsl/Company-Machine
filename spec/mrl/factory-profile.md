@@ -227,6 +227,11 @@ texpr ::= "any" | name [ "@" major [ "." minor ] ] | "list<" texpr ">" | "ref<" 
 | `line_output(K, P, step, port)` | `spec.interface.outputs.P.from`（`步骤.端口`） |
 | `line_output_type(K, P, texpr)` | `spec.interface.outputs.P.type`（可选） |
 | `line_budget(K, usd)` | `spec.budget.cap_usd` |
+| `line_coordination(K, context_ref, max_rounds, max_steps, budget_usd, implementation, implementation_version)` | `spec.coordination` 的不透明上下文、轮次、步骤、预算与外部实现摘要 |
+| `coordination_participant(K, S, role)` | `spec.coordination.participants[]` |
+| `coordination_participant_station(K, station, role)` | `spec.coordination.participants[]` 中的工位引用 |
+| `coordination_result(K, source)` | `spec.coordination.result`（可选） |
+| `coordination_event(K, event)` | `spec.coordination.events[]`（可选） |
 | `step(K, S, kind, target)` | kind 为 `station` / `subline` / `switch`；target 为原样引用，switch 为空串；引用 Station 或 Line（主体 `K/steps.S`） |
 | `bind(K, S, P, src_kind, src_step, src_port)` | `steps.S.in.P`；来源写法见下表 |
 | `bind_via(K, S, P, mode, chain)` | 没有 via：`auto`、`[]`；`via: none`：`none`、`[]`；`via: [...]`：`explicit`、该列表（每项引用 Station，主体 `K/steps.S.in.P.via[i]`） |
@@ -538,6 +543,7 @@ missing   ['non_empty']
 | `E-CONVERTER` | error | converter 结构不合要求：没有 converts、端口不是唯一的 `in`/`out`、converts 与端口类型不一致、没有 equivalence、没有正样例、输出可选；非 converter 声明了 converts | 按 9.2 节的 converter 定义修正 |
 | `E-PERMISSION` | error | 策略不适用于工位角色；模型不在 `models_allowed` 中；agent-cli 工位没有指定 model；（宪法）出网或凭据越级 | 换策略或模型；越级的问题交给人 |
 | `W-NO-BUDGET` | warning | agent 驱动的工位没有 `budget_usd`；产线没有 `budget.cap_usd` | 设置预算上限 |
+| `E-COORDINATION` | error | 外部协作包络的上下文、参与步骤、结果来源或边界不合法 | 修正协作声明并设置有限上限 |
 | `E-RECEIPT` | error | Sink 的 `verify_receipt` 不是其机器的配方、该配方没有 `run`，或声明了 `outputs`（M2-09 登记） | 在机器里补核验配方：有 `run`、没有 `outputs` |
 | `E-APPROVAL` | error | 两阶段工位的 `phases` 与 `approval.propose` 不一致（M2-09 登记） | 两者同时写或同时去掉 |
 

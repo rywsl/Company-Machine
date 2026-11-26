@@ -8,7 +8,7 @@ import { AsyncRunRepository } from "./async-runs";
 import { FactoryError } from "./errors";
 import { type Clock, type IdSource } from "./foundation";
 import type { Run, RunNode } from "./runs";
-import type { RunPlan, PlanNode } from "./runplan";
+import type { RunPlan, PlanNode, CoordinationSpec } from "./runplan";
 import { compileExpr, type EvalEnvironment, type MrlValue } from "../../mrl/evaluator";
 import { compileTemplate } from "../../mrl/template";
 import { BOOL, DYN, INT, record } from "../../mrl/types";
@@ -51,7 +51,7 @@ export class AsyncLineRunner {
     readonly execution?: Execution,
   ) {}
 
-  async start(plan: RunPlan, options: { inputs: Record<string, string | readonly string[]>; budgetCapUsd?: number; trigger?: JsonObject; sinkMode?: "execute" | "dry-run" }): Promise<Run> {
+  async start(plan: RunPlan, options: { inputs: Record<string, string | readonly string[]>; budgetCapUsd?: number; trigger?: JsonObject; sinkMode?: "execute" | "dry-run"; coordination?: CoordinationSpec }): Promise<Run> {
     return this.runs.create(plan, options);
   }
 
@@ -129,6 +129,7 @@ export class AsyncLineRunner {
         const created = await runs.create(childPlan, {
           inputs: childInputs, budgetCapUsd: childPlan.budgetCapUsd ?? undefined,
           useCache: run.useCache, sinkMode: run.sinkMode,
+          coordination: childPlan.coordination ?? run.coordination,
           trigger: { on: "subline", parent: runId, step: planned.id },
         });
         await runs.attachSubline(runId, planned.id, created);
@@ -294,7 +295,8 @@ export class AsyncLineRunner {
   }
 
   private async submit(run: Run, plan: RunPlan, node: PlanNode, inputs: PortIds, extra: JsonObject = {}): Promise<Job | undefined> {
-    const runValue = { id: run.id, line: run.line, epoch: run.epoch, budget: {
+    const runValue = { id: run.id, line: run.line, epoch: run.epoch,
+      ...(run.coordination ? { coordination_id: run.id, context_ref: run.coordination.contextRef, coordination: run.coordination } : {}), budget: {
       cap_usd: run.budgetCapUsd, spent_usd: run.spentUsd, remaining_usd: run.budgetCapUsd - run.spentUsd,
     } };
     let params: JsonObject = { ...node.params };
@@ -307,7 +309,7 @@ export class AsyncLineRunner {
         const environment = { run: DYN, inputs: DYN, ...Object.fromEntries(Object.keys(extra).map((key) => [key, DYN])) };
         for (const name of node.templated) {
           try {
-            params[name] = compileTemplate(String(params[name]), { environment }).render({ run: runValue, inputs: values, ...extra } as EvalEnvironment);
+            params[name] = compileTemplate(String(params[name]), { environment }).render({ run: runValue, inputs: values, ...extra } as unknown as EvalEnvironment);
           } catch (error) {
             throw new FactoryError("PARAM_INVALID", "产线节点模板渲染失败", { node: node.id, param: name, reason: String(error) });
           }

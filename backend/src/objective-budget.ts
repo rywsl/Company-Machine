@@ -1,5 +1,5 @@
 import { FactoryError } from "./legacy/errors";
-import { RandomIds, utcIso, type Clock } from "./legacy/foundation";
+import { RandomIds, canonicalJson, utcIso, type Clock } from "./legacy/foundation";
 import { ProviderError } from "./provider-errors";
 import type { AsyncStateDatabase } from "./state-database";
 
@@ -43,7 +43,12 @@ export class ObjectiveBudgetLedger {
       id VARCHAR(128) PRIMARY KEY, operation_id VARCHAR(128) NOT NULL, scope VARCHAR(128) NOT NULL,
       kind VARCHAR(32) NOT NULL, amount_microusd BIGINT NOT NULL, at VARCHAR(64) NOT NULL,
       UNIQUE(scope,operation_id,kind)
-    )`);
+    ); CREATE TABLE IF NOT EXISTS business_events (
+      seq BIGINT PRIMARY KEY, id VARCHAR(128) NOT NULL UNIQUE, type VARCHAR(128) NOT NULL, data TEXT NOT NULL, created_at VARCHAR(64) NOT NULL
+    ); CREATE TABLE IF NOT EXISTS business_sequences (name VARCHAR(128) PRIMARY KEY, value BIGINT NOT NULL)`);
+    if (!await db.query("SELECT value FROM business_sequences WHERE name='business_events'").get()) {
+      await db.query("INSERT INTO business_sequences(name,value) VALUES ('business_events',0)").run();
+    }
     return new ObjectiveBudgetLedger(db, clock);
   }
 
@@ -80,9 +85,39 @@ export class ObjectiveBudgetLedger {
     return { spent_usd: spent / microsPerDollar, reserved_usd: reserved / microsPerDollar };
   }
 
+  async summary(id: string, db = this.db) {
+    const row = await db.query<{ grant_json: string }>("SELECT grant_json FROM objectives WHERE id=?").get(id);
+    if (!row) throw new FactoryError("OBJECTIVE_NOT_FOUND", "找不到目标授权", { id });
+    const grant = JSON.parse(row.grant_json) as ObjectiveBudget;
+    const at = utcIso(this.clock.now());
+    const totals = this.totals(await this.entries(db, id), at.slice(0, 10));
+    return {
+      authorization: { total_usd: grant.total_usd, daily_usd: grant.daily_usd, expires_at: grant.expires_at },
+      spent_usd: totals.spent / microsPerDollar, reserved_usd: totals.reserved / microsPerDollar,
+      remaining_usd: Math.max(0, micros(grant.total_usd) - totals.spent - totals.reserved) / microsPerDollar,
+      daily_remaining_usd: Math.max(0, micros(grant.daily_usd) - totals.spentToday - totals.reservedToday) / microsPerDollar,
+    };
+  }
+
   private add(db: AsyncStateDatabase, id: string, operationId: string, kind: Kind, amount: number, at: string) {
     return db.query("INSERT INTO budget_entries (id,operation_id,scope,kind,amount_microusd,at) VALUES (?,?,?,?,?,?)")
       .run(new RandomIds().new("cost"), operationId, this.scope(id), kind, amount, at);
+  }
+
+  private async businessEvent(db: AsyncStateDatabase, type: "budget.reserved" | "budget.settled", data: Record<string, unknown>, at: string): Promise<void> {
+    try {
+      const sequence = await db.query<{ value: number | string | bigint }>("SELECT value FROM business_sequences WHERE name='business_events'").get();
+      if (!sequence) return;
+      const maximum = Number((await db.query<{ value: number | string | bigint }>("SELECT COALESCE(MAX(seq),0) AS value FROM business_events").get())?.value ?? 0);
+      const next = Math.max(Number(sequence.value), maximum) + 1;
+      await db.query("UPDATE business_sequences SET value=? WHERE name='business_events'").run(next);
+      await db.query("INSERT INTO business_events(seq,id,type,data,created_at) VALUES (?,?,?,?,?)")
+        .run(next, new RandomIds().new("evt"), type, canonicalJson(data), at);
+    } catch (error) {
+      const detail = error && typeof error === "object" && "detail" in error ? (error as { detail?: { reason?: unknown } }).detail?.reason : undefined;
+      if (/no such table|does not exist|unknown table|unknown column|business_sequences|business_events/i.test(String(detail ?? error))) return;
+      throw error;
+    }
   }
 
   async reserve(id: string, operationId: string, boundUsd: number, transaction?: AsyncStateDatabase) {
@@ -110,6 +145,7 @@ export class ObjectiveBudgetLedger {
         throw new FactoryError("OBJECTIVE_BUDGET_EXCEEDED", "目标剩余预算不足", { id, scope: total <= daily ? "total" : "daily", remaining_usd: Math.max(0, Math.min(total, daily)) / microsPerDollar });
       }
       await this.add(db, id, operationId, "reserve", amount, at);
+      await this.businessEvent(db, "budget.reserved", { objective_id: id, operation_id: operationId, amount_usd: boundUsd }, at);
       return { created: true, terminal: false, unknown: false };
     };
     return transaction ? write(transaction) : objectiveWrite(this.db, write);
@@ -126,7 +162,9 @@ export class ObjectiveBudgetLedger {
       if (!current || current.terminal || (kind !== "settle" && actual !== 0) || (current.unknown && kind === "release")) {
         throw this.conflict(id, operationId);
       }
-      await this.add(db, id, operationId, kind, actual, utcIso(this.clock.now()));
+      const at = utcIso(this.clock.now());
+      await this.add(db, id, operationId, kind, actual, at);
+      if (kind === "settle") await this.businessEvent(db, "budget.settled", { objective_id: id, operation_id: operationId, amount_usd: actualUsd }, at);
       if (kind === "settle" && actual > current.reserved) {
         await db.query("UPDATE objectives SET state='paused',reason='billing_overrun',updated_at=? WHERE id=? AND state='active'")
           .run(utcIso(this.clock.now()), id);

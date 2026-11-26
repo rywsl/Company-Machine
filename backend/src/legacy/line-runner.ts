@@ -113,6 +113,7 @@ export class LineRunner {
               const childInputs = this.nodeInputs(run, planned, nodes, Object.fromEntries(Object.entries(childPlan.inputs).map(([port, type]) => [port, { type }])));
               const link = this.runs.attachSubline(id, planned.id, childPlan.budgetCapUsd ?? 0, () => this.startPlan(childPlan, {
                 inputs: childInputs, useCache: run.useCache, sinkMode: run.sinkMode,
+                coordination: childPlan.coordination ?? run.coordination,
                 trigger: { on: "subline", parent: id, step: planned.id },
               }));
               nodes.set(planned.id, link);
@@ -362,7 +363,7 @@ export class LineRunner {
     const environment = { run: DYN, inputs: DYN, ...Object.fromEntries(Object.keys(extra).map((key) => [key, DYN])) };
     for (const name of node.templated) {
       try {
-        params[name] = compileTemplate(String(params[name]), { environment }).render(values as EvalEnvironment);
+        params[name] = compileTemplate(String(params[name]), { environment }).render(values as unknown as EvalEnvironment);
       } catch (error) {
         throw new FactoryError("PARAM_INVALID", "产线节点模板渲染失败", { node: node.id, param: name, reason: String(error) });
       }
@@ -418,7 +419,8 @@ export function rebuildLineRun(context: Context, snapshot: Snapshot, runs: RunSt
 }
 
 function runValue(run: Run) {
-  return { id: run.id, line: run.line, epoch: run.epoch, budget: {
+  return { id: run.id, line: run.line, epoch: run.epoch,
+    ...(run.coordination ? { coordination_id: run.id, context_ref: run.coordination.contextRef, coordination: run.coordination } : {}), budget: {
     cap_usd: run.budgetCapUsd, spent_usd: run.spentUsd, remaining_usd: run.budgetCapUsd - run.spentUsd,
   } };
 }

@@ -42,6 +42,7 @@ code("E-CONTRACT", "error", "下游的 requires 没有被覆盖").
 code("E-VIA", "error", "显式指定的转换链不可用").
 code("E-ORPHAN", "error", "终端物料没有去处：既不被消费，也没有标记 keep").
 code("E-BUDGET", "error", "各步骤预算之和超过产线预算").
+code("E-COORDINATION", "error", "外部协作包络的参与者、边界或结果引用不合法").
 code("I-CONVERT", "info", "边上插入了转换（自动解析或显式指定）").
 
 // 宪法

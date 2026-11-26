@@ -57,6 +57,31 @@ describe("Bun static RunPlan", () => {
     expect(restored.node("upper").inputs[0].outPort).toBe("out");
   });
 
+  test("carries an external coordination envelope through the frozen plan", async () => {
+    const base = await loadSnapshot("tests/fixtures/registry-m2");
+    const snapshot = change(base, (docs) => {
+      docs["Line:note-pipeline@1"].spec.coordination = {
+        context_ref: "coordination://opaque/context-1",
+        participants: [{ step: "write", role: "analyst" }, { station: "upper@1", role: "critic" }],
+        max_rounds: 3, max_steps: 6, budget_usd: 2,
+        implementation: { id: "external.blackboard", version: "1" }, events: ["started", "completed"],
+      };
+    });
+    const plan = compileRunPlan(snapshot, "note-pipeline@1");
+    expect(plan.coordination).toMatchObject({ contextRef: "coordination://opaque/context-1", maxRounds: 3, maxSteps: 6 });
+    expect(plan.toJSON().coordination).toEqual({
+      context_ref: "coordination://opaque/context-1",
+      participants: [{ role: "analyst", step: "write" }, { role: "critic", station: "upper@1" }],
+      max_rounds: 3, max_steps: 6, budget_usd: 2,
+      implementation: { id: "external.blackboard", version: "1" }, events: ["completed", "started"],
+    });
+    expect(RunPlan.fromJSON(JSON.parse(JSON.stringify(plan))).coordination).toEqual(plan.coordination);
+    const invalidParticipant = change(snapshot, (docs) => { docs["Line:note-pipeline@1"].spec.coordination.participants = [{ step: "missing", role: "analyst" }]; });
+    checkError(() => compileRunPlan(invalidParticipant, "note-pipeline@1"), "RUN_PLAN_INVALID");
+    const invalidBounds = change(snapshot, (docs) => { docs["Line:note-pipeline@1"].spec.coordination.max_rounds = 0; });
+    checkError(() => compileRunPlan(invalidBounds, "note-pipeline@1"), "RUN_PLAN_INVALID");
+  });
+
   test("injects a converter while retaining wire resolution and its budget item", async () => {
     const base = await loadSnapshot("spec/examples/registry");
     const snapshot = change(base, (docs) => {

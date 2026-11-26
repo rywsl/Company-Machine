@@ -17,7 +17,8 @@
           "additionalProperties": false,
           "properties": {
             "steps": {"type": "object", "minProperties": 1},
-            "keep": {"type": "array", "items": {"type": "string"}}
+            "keep": {"type": "array", "items": {"type": "string"}},
+            "coordination": {"$ref": "line.schema.json#/$defs/coordination"}
           }
         }
       }
