@@ -180,6 +180,36 @@ export interface ForemanEnvelope {
   businessReason?: string;
 }
 
+export type ActionRequestStatus = "open" | "applied" | "waiting_human" | "failed" | "cancelled";
+export type ActionReceiptOutcome = "applied" | "no_change" | "failed";
+
+/** Durable recovery handle for a capability or resource action. */
+export interface ActionRequest {
+  id: string;
+  correlationId: string;
+  source: "operator_signal" | "foreman" | "system";
+  sourceId: string;
+  runId?: string;
+  unitRunId?: string;
+  foremanInboxId?: string;
+  kind: string;
+  summary: string;
+  payload: Record<string, unknown>;
+  status: ActionRequestStatus;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ActionReceipt {
+  id: string;
+  actionId: string;
+  correlationId: string;
+  outcome: ActionReceiptOutcome;
+  result: Record<string, unknown>;
+  reason?: string;
+  createdAt: string;
+}
+
 export type OperatorSignalKind = "permission_request" | "secret_request" | "resource_request" | "blocked" | "failed" | "artifact_produced" | "completed" | "question";
 export type OperatorSignalSeverity = "info" | "warning" | "blocking" | "error";
 export type OperatorSignalStatus = "queued" | "acknowledged" | "resolved" | "denied" | "expired" | "cancelled";

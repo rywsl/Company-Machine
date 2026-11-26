@@ -1,0 +1,82 @@
+export type HumanActionCardKind = "secret_request" | "foreman_unavailable" | "foreman_failed" | "capability_resolution" | "constitution_request";
+export type HumanActionCardStatus = "open" | "claimed" | "answered" | "validated" | "applied" | "cancelled" | "expired" | "rejected";
+
+export interface HumanActionCard {
+  id: string;
+  correlationId: string;
+  kind: HumanActionCardKind;
+  status: HumanActionCardStatus;
+  businessSystemId?: string;
+  projectId?: string;
+  sourceRef?: string;
+  title: string;
+  summary: string;
+  detail?: string;
+  payload: Record<string, unknown>;
+  answerSchema: Record<string, unknown>;
+  idempotencyKey: string;
+  expiresAt?: string;
+  claimExpiresAt?: string;
+  claimToken?: string;
+  claimedBy?: string;
+  answer?: Record<string, unknown>;
+  answeredBy?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+function boundedSeconds(value: string | undefined, fallback: number, maximum: number): number {
+  const parsed = value === undefined ? Number.NaN : Number(value);
+  return Number.isFinite(parsed) && parsed >= 0 && parsed <= maximum ? Math.trunc(parsed) : fallback;
+}
+
+/** Delay before a missing Foreman becomes a user-facing card. Zero preserves immediate handling. */
+export function foremanUnavailableGraceSeconds(env: NodeJS.ProcessEnv = process.env): number {
+  return boundedSeconds(env.MAO_FOREMAN_UNAVAILABLE_GRACE_S, 0, 86_400);
+}
+
+/** Lifetime of an unanswered card. Zero disables automatic expiry. */
+export function humanActionCardTtlSeconds(env: NodeJS.ProcessEnv = process.env): number {
+  return boundedSeconds(env.MAO_HUMAN_ACTION_CARD_TTL_S, 7 * 86_400, 31 * 86_400);
+}
+
+/** Lease duration for a claimed card before it is returned to the open queue. */
+export function humanActionClaimTimeoutSeconds(env: NodeJS.ProcessEnv = process.env): number {
+  return boundedSeconds(env.MAO_HUMAN_ACTION_CLAIM_TIMEOUT_S, 15 * 60, 7 * 86_400);
+}
+
+export function validateHumanActionAnswer(card: Pick<HumanActionCard, "kind" | "payload">, input: unknown): Record<string, unknown> {
+  if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("HUMAN_ACTION_ANSWER_INVALID");
+  const value = input as Record<string, unknown>;
+  if (card.kind === "secret_request") {
+    if (typeof value.value !== "string" || !value.value) throw new Error("HUMAN_ACTION_SECRET_REQUIRED");
+    return { state: "available", request_id: card.payload.request_id };
+  }
+  const action = value.action;
+  const allowed = card.kind === "foreman_unavailable" ? ["configure", "acknowledge", "defer"]
+    : card.kind === "foreman_failed" ? ["retry", "acknowledge", "defer"]
+      : card.kind === "capability_resolution" ? ["provision_trusted_image", "narrow_grant", "deny_and_adapt_operator", "human_policy_change", "defer"]
+        : card.kind === "constitution_request" ? ["submit", "defer"] : [];
+  if (typeof action !== "string" || !allowed.includes(action)) throw new Error("HUMAN_ACTION_OPTION_INVALID");
+  if (card.kind === "capability_resolution" && action === "provision_trusted_image") {
+    if (typeof value.image !== "string" || !/^.+@sha256:[a-f0-9]{64}$/i.test(value.image.trim())) throw new Error("HUMAN_ACTION_IMAGE_DIGEST_REQUIRED");
+    return { action, image: value.image.trim() };
+  }
+  if (card.kind === "capability_resolution" && action === "narrow_grant") {
+    if (!value.grant || typeof value.grant !== "object" || Array.isArray(value.grant)) throw new Error("HUMAN_ACTION_GRANT_REQUIRED");
+    return { action, grant: value.grant };
+  }
+  if (card.kind === "constitution_request" && action === "submit") {
+    const option = value.option;
+    if (typeof option !== "string" || !["tighten_boundary", "expand_capability", "change_policy", "other"].includes(option)) throw new Error("HUMAN_ACTION_CONSTITUTION_OPTION_INVALID");
+    if (value.comment !== undefined && (typeof value.comment !== "string" || value.comment.length > 2000)) throw new Error("HUMAN_ACTION_COMMENT_INVALID");
+    const comment = typeof value.comment === "string" ? redactHumanActionText(value.comment) : undefined;
+    return { action, option, ...(comment ? { comment } : {}) };
+  }
+  return { action };
+}
+
+export function redactHumanActionText(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  return value.replace(/(api[_-]?key|secret|token|password|authorization|cookie)\s*[:=]\s*\S+/gi, "$1=[REDACTED]");
+}

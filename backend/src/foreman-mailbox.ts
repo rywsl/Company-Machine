@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { CtlServer, type CtlRequest, type CtlResponse } from "./legacy/factoryctl";
 import { canonicalBytes, digestBytes } from "./legacy/foundation";
 import { parseRepositoryRegistration, type RegisterRepository, type RegisterRepositoryAsync } from "./project-registration";
+import { readBusinessGraphInputChanges } from "./business-graph-shadow";
 
 export const foremanMailboxTarget = "/mao/foreman";
 
@@ -13,6 +14,7 @@ export const foremanMailboxContract = [
   "选择本轮唯一的 r- 加 32 个小写十六进制字符作为 id。先写临时文件，再以 0644 权限原子重命名为 <id>.json。",
   "请求 JSON 包含 id、op 和 args。等待并读取 responses/<id>.json 的 ok、result 和 error 后再继续。",
   "business.units 使用 systemId。business.graph 使用 systemId 和 graph。",
+  "business.graph.release.publish 使用 systemId、releaseId 和可选 expectedInputChanges。business.graph.release.rollback 使用 systemId 和 releaseId。business.graph.release.shadow 使用 systemId 和 releaseId 运行声明的离线影子验证。",
   "普通对话可用 project.register 登记仓库，传入 repoUrl 和可选 name。提供当前轮可见的 systemId 把项目添加到该业务系统，省略时新建业务系统。响应提供 projectId 和 systemId，后续操作直接使用这些 ID。",
   "business.bind 使用 systemId、unitId、harness 和可选 model。",
   "business.artifact 使用 projectId、kind、ref、summary 和可选的 recordType、files。files 只含文件引用。",
@@ -146,6 +148,17 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
       patch_summary: args.patchSummary,
     } };
   }
+  if (op === "business.graph.release.publish" || op === "business.graph.release.rollback" || op === "business.graph.release.shadow") {
+    if (!identifier(args.releaseId)) return;
+    const releasePath = path + "/graph/releases/" + encodeURIComponent(args.releaseId);
+    if (op === "business.graph.release.publish") {
+      const expectedInputChanges = readBusinessGraphInputChanges(args.expectedInputChanges);
+      if (expectedInputChanges === undefined) return;
+      return { method: "POST", path: releasePath + "/publish", body: { expectedInputChanges } };
+    }
+    if (op === "business.graph.release.rollback") return { method: "POST", path: releasePath + "/rollback" };
+    return { method: "POST", path: releasePath + "/shadow" };
+  }
   switch (op) {
     case "business.units":
       return { method: "GET", path: path + "/units" };
@@ -240,6 +253,17 @@ function reported(op: string, value: unknown): unknown {
   }
   if (op === "business.bind" && object(value.unit) && object(value.binding)) {
     return { id: value.unit.id, harness: value.binding.harnessRuntime, model: value.binding.model };
+  }
+  if (["business.graph.release.publish", "business.graph.release.rollback", "business.graph.release.shadow"].includes(op)) {
+    return {
+      id: value.id,
+      status: value.status,
+      base_release_id: value.baseReleaseId,
+      created_at: value.createdAt,
+      published_at: value.publishedAt,
+      ...(value.shadow !== undefined ? { shadow: value.shadow } : {}),
+      ...(value.offlineShadow !== undefined ? { offline_shadow: value.offlineShadow } : {}),
+    };
   }
   return { id: value.id, status: value.status, ref: value.ref };
 }

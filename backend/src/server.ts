@@ -23,7 +23,7 @@ import type { RegisterRepository } from "./project-registration";
 import { foremanCredentialAsync } from "./foreman-credentials";
 import { verifyHarness } from "./harness-verification";
 import { OperatorCoordinator, projectCredentialName, type OperatorCoordinatorOptions } from "./operator";
-import { operatorBindingView, parseOperatorBinding } from "./operator-binding";
+import { operatorBindingView, parseOperatorBinding, resolveOperatorBinding } from "./operator-binding";
 import { harnessControlPlaneRoot, harnessEndpointEnv, officialHarness, officialHarnesses as harnessDefinitions, resolveHarnessExecutable, resolveOfficialHarness, supportsLocalProjectMounts, type OfficialSpawn } from "./harness";
 import type { AcpSpawn } from "./acp";
 import { validSessionTimeout } from "./harness-turn";
@@ -36,9 +36,11 @@ import type { ContainerProvider } from "../runtime/podman";
 import { EpochStore } from "./legacy/registry-epochs";
 import { readGovernedRegistry } from "./legacy/registry-config";
 import { loadSnapshot, type Snapshot } from "./legacy/snapshot";
-import { RuntimeRevisionStore } from "./runtime-revisions";
+import { RuntimeRevisionStore, validateOperatorSandboxGrant } from "./runtime-revisions";
 import { IngressService } from "./ingress";
 import { DeliveryWebhookManager, DELIVERY_EVENT_TYPES, type DeliveryAuthKind, type DeliveryEventType } from "./delivery-webhooks";
+import { foremanUnavailableGraceSeconds, validateHumanActionAnswer } from "./human-action-cards";
+import { runProjectSecretValidator } from "./secret-validator";
 
 function defaultHeaders(): Record<string, string> {
   return { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
@@ -856,8 +858,14 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   const recoverQueuedWork = () => {
     if (stopped || options.dispatchWork === false) return;
     recoverStaleForemanClaims();
+    store.expireHumanActionCards(store.timestamp());
+    store.recoverAppliedForemanActions();
+    store.reconcileCapabilityResolutionCards();
     if (hasForeman()) {
       for (const id of store.listQueuedForemanMessageIds()) runInBackground(foreman.dispatch(id));
+    } else {
+      const grace = foremanUnavailableGraceSeconds();
+      for (const id of store.listQueuedForemanMessageIds()) store.ensureForemanUnavailableCard(id, grace);
     }
     store.resumeResourceRuns();
     for (const id of store.listRecoverableBusinessRunIds()) dispatchOperatorRun(id);
@@ -1271,12 +1279,22 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (body.scope !== undefined && body.scope !== "future" && body.scope !== "queued" && body.scope !== "running") return response({ error: "scope must be future, queued, or running" }, 400);
       const target = store.getBusinessUnit(body.target_id);
       if (!target || target.businessSystemId !== systemId || target.kind !== "operator") return response({ error: "permission grant target was not found in this business system" }, 404);
+      let requestedGrant;
+      try { requestedGrant = validateOperatorSandboxGrant(body.grant); }
+      catch (error) { return response({ error: redactText(error instanceof Error ? error.message : "invalid permission grant") }, 400); }
+      const binding = resolveOperatorBinding(target, store.listHarnessProfiles());
+      const signal = store.listOperatorSignals(systemId, 500).reverse().find((item) => item.kind === "permission_request" && item.unitId === target.id && (!body.signal_id || item.id === body.signal_id));
+      if (!("reason" in binding) && Object.keys(requestedGrant).length > 0 && !binding.profile.image && signal) {
+        const card = store.prepareCapabilityResolution({ businessSystemId: systemId, targetId: target.id, unitRunId: typeof body.unit_run_id === "string" ? body.unit_run_id : signal.unitRunId,
+          signalId: signal.id, profileId: binding.profile.id, projectId: target.projectId, grant: requestedGrant });
+        if (card) return response({ state: "needs_human", card, action_request_id: card.payload.source_action_id }, 202);
+      }
       const service = runtimeRevisions as unknown as { grantOperatorPermission?: (input: Record<string, unknown>) => unknown; grantRuntimePermissions?: (input: Record<string, unknown>) => unknown };
       const grantRuntimePermissions = service.grantOperatorPermission ?? service.grantRuntimePermissions;
       if (!grantRuntimePermissions) return response({ error: "runtime permission grants are unavailable" }, 501);
       try {
         const result = await grantRuntimePermissions.call(runtimeRevisions, {
-          businessSystemId: systemId, targetId: body.target_id, targetKind: "operator", grant: portableValue(body.grant),
+          businessSystemId: systemId, targetId: body.target_id, targetKind: "operator", grant: portableValue(requestedGrant),
           scope: body.scope, signalId: body.signal_id, unitRunId: body.unit_run_id,
           reason: redactText(typeof body.reason === "string" ? body.reason : "Foreman permission grant"),
           patchSummary: redactText(typeof body.patch_summary === "string" && body.patch_summary.trim() ? body.patch_summary : "Operator permission grant"),
@@ -1645,6 +1663,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       for (const event of committed) events.notifyCommitted(event);
       if (improvement) events.publish("improvement.requested", { ...improvement, talk_id: message.id, foreman_inbox_id: envelope.id });
       dispatchForemanIfConfigured(envelope.id);
+      if (!hasForeman() && foremanUnavailableGraceSeconds() === 0) store.ensureForemanUnavailableCard(envelope.id, 0);
       return response({ ...foremanQueueState(), message, foremanTurn: foreman.turnState(envelope) }, 201);
     }
     if (url.pathname === "/api/v1/talk" && request.method === "GET") {
@@ -1662,6 +1681,142 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const signals = store.listOperatorSignals(requestedSystem, Number(url.searchParams.get("limit") ?? 100))
         .filter((signal) => !systems || systems.has(signal.businessSystemId));
       return response(signals);
+    }
+    if (url.pathname === "/api/v1/action-requests" && request.method === "GET") {
+      const requestedSystem = url.searchParams.get("business_system_id") ?? undefined;
+      if (principal?.scoped && principal.role !== "admin" && requestedSystem && !canAccessSystem(principal, requestedSystem)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
+      const systems = visibleBusinessSystemIds(principal, store);
+      const items = store.listActionRequests().filter((item) => {
+        const systemId = typeof item.payload.businessSystemId === "string" ? item.payload.businessSystemId : undefined;
+        return (!requestedSystem || systemId === requestedSystem) && (!systems || !systemId || systems.has(systemId));
+      });
+      return response(items);
+    }
+    const humanActionEvidencePath = url.pathname.match(/^\/api\/v1\/human-actions\/([^/]+)\/evidence$/);
+    if (humanActionEvidencePath && request.method === "GET") {
+      const card = store.listHumanActionCards(500).find((item) => item.id === humanActionEvidencePath[1]);
+      if (!card) return response({ error: "human action card was not found" }, 404);
+      if (principal?.scoped && card.businessSystemId && !canAccessSystem(principal, card.businessSystemId)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该人工事项权限" }, 403);
+      const unitRunId = typeof card.payload.unit_run_id === "string" ? card.payload.unit_run_id : undefined;
+      const actionRequests = store.listActionRequests().filter((item) => item.correlationId === card.correlationId || item.foremanInboxId === card.sourceRef || item.unitRunId === unitRunId);
+      const receipts = actionRequests.map((item) => store.getActionReceipt(item.id)).filter((item): item is NonNullable<typeof item> => Boolean(item));
+      const validatorRuns = store.db.query("SELECT id,validator_id,request_id,card_id,status,verification_digest,reason,created_at,updated_at FROM validator_runs WHERE card_id=? ORDER BY created_at,id").all(card.id).map((row: any) => ({ id: row.id, validatorId: row.validator_id, requestId: row.request_id, cardId: row.card_id, status: row.status, verificationDigest: row.verification_digest ?? undefined, reason: row.reason ?? undefined, createdAt: row.created_at, updatedAt: row.updated_at }));
+      const events = store.recentEvents(500).filter((event) => {
+        if (!event.data || typeof event.data !== "object" || Array.isArray(event.data)) return false;
+        const data = event.data as Record<string, unknown>;
+        const refs = [card.correlationId, card.id, card.sourceRef].filter((value): value is string => Boolean(value));
+        return [data.correlationId, data.correlation_id, data.id, data.cardId, data.card_id, data.unitRunId, data.unit_run_id, data.inboxId, data.inbox_id]
+          .some((value) => typeof value === "string" && refs.includes(value));
+      }).map((event) => {
+        const data = event.data && typeof event.data === "object" && !Array.isArray(event.data) ? event.data as Record<string, unknown> : {};
+        return { id: event.id, seq: event.seq, type: event.type, createdAt: event.createdAt, correlationId: typeof data.correlationId === "string" ? data.correlationId : undefined, cardId: data.id === card.id || data.cardId === card.id ? card.id : undefined, status: typeof data.status === "string" ? data.status : undefined };
+      });
+      return response({ card, actionRequests, receipts, validatorRuns, events });
+    }
+    const humanActionPath = url.pathname.match(/^\/api\/v1\/human-actions(?:\/([^/]+)\/(claim|answer|cancel))?$/);
+    if (humanActionPath && request.method === "GET" && !humanActionPath[1]) {
+      const scope = webReadScope(url, principal, store);
+      if (scope instanceof Response) return scope;
+      const systems = visibleBusinessSystemIds(principal, store);
+      return response(store.listHumanActionCards(Number(url.searchParams.get("limit") ?? 100), scope.systemId, scope.projectId)
+        .filter((card) => !systems || !card.businessSystemId || systems.has(card.businessSystemId)));
+    }
+    if (humanActionPath && request.method === "POST" && humanActionPath[1]) {
+      const card = store.listHumanActionCards(500).find((item) => item.id === humanActionPath[1]);
+      if (!card) return response({ error: "human action card was not found" }, 404);
+      if (principal?.scoped && card.businessSystemId && !canAccessSystem(principal, card.businessSystemId)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该人工事项权限" }, 403);
+      const action = humanActionPath[2];
+      const input = await readJson(request);
+      const by = typeof input.by === "string" && input.by.trim() ? input.by.trim() : "human";
+      if (action === "claim") {
+        const claimed = store.claimHumanActionCard(card.id, by);
+        if (claimed) events.publish("human-action.updated", { id: claimed.id, kind: claimed.kind, status: claimed.status, businessSystemId: claimed.businessSystemId, projectId: claimed.projectId });
+        return claimed?.status === "claimed" ? response(claimed) : response({ error: "human action card is no longer open" }, 409);
+      }
+      if (action === "cancel") {
+        const cancelled = store.cancelHumanActionCard(card.id, by);
+        if (cancelled) events.publish("human-action.updated", { id: cancelled.id, kind: cancelled.kind, status: cancelled.status, businessSystemId: cancelled.businessSystemId, projectId: cancelled.projectId });
+        return cancelled ? response(cancelled) : response({ error: "human action card could not be cancelled" }, 409);
+      }
+      if (action === "answer") {
+        const token = typeof input.claim_token === "string" ? input.claim_token : "";
+        if (!token) return response({ error: "claim_token is required" }, 400);
+        if ((card.status === "answered" || card.status === "validated" || card.status === "applied") && card.claimToken === token) {
+          if (card.kind === "secret_request") {
+            const requestId = typeof card.payload.request_id === "string" ? card.payload.request_id : "";
+            if (requestId) store.resumeResourceRuns(requestId);
+          }
+          return response(card);
+        }
+        let safeAnswer: Record<string, unknown>;
+        try { safeAnswer = validateHumanActionAnswer(card, input.answer); }
+        catch (error) { return response({ code: error instanceof Error ? error.message : "HUMAN_ACTION_ANSWER_INVALID", message: "人工事项回答格式无效" }, 400); }
+        if (safeAnswer.action === "defer" || card.kind === "foreman_unavailable" && safeAnswer.action === "acknowledge") {
+          const deferred = store.deferHumanActionCard(card.id, token, by);
+          if (!deferred) return response({ error: "human action card claim is invalid or expired" }, 409);
+          events.publish("human-action.updated", { id: deferred.id, kind: deferred.kind, status: deferred.status, businessSystemId: deferred.businessSystemId, projectId: deferred.projectId });
+          return response(deferred);
+        }
+        if (card.kind === "secret_request") {
+          const requestId = typeof card.payload.request_id === "string" ? card.payload.request_id : "";
+          const value = input.answer && typeof input.answer === "object" && typeof (input.answer as any).value === "string" ? (input.answer as any).value : "";
+          const requestRecord = store.getSecretRequest(requestId);
+          if (!requestRecord || (requestRecord.status !== "requested" && requestRecord.status !== "available") || (requestRecord.status === "requested" && !value)) return response({ error: "secret request is no longer available" }, 409);
+          if (requestRecord.status === "requested") {
+            const namespaceDenied = deploymentSecretDenied(requestRecord.vaultRef);
+            if (namespaceDenied) return namespaceDenied;
+            try { await storage.secret.put(requestRecord.vaultRef, value); } catch (error) { return response({ error: error instanceof Error ? error.message : "secret storage failed" }, 503); }
+            const validation = await runProjectSecretValidator({
+              name: requestRecord.name,
+              value,
+              readSecret: () => storage.secret.get(requestRecord.vaultRef),
+            });
+            store.recordSecretValidatorRun({ requestId: requestRecord.id, cardId: card.id, validatorId: validation.validatorId,
+              status: validation.ok ? "passed" : "failed", verificationDigest: validation.verificationDigest, reason: validation.code });
+            if (!validation.ok) {
+              try { await storage.secret.delete(requestRecord.vaultRef); } catch { /* keep the request pending for a safe retry */ }
+              const reopened = store.deferHumanActionCard(card.id, token, by);
+              if (reopened) events.publish("human-action.updated", { id: reopened.id, kind: reopened.kind, status: reopened.status, businessSystemId: reopened.businessSystemId, projectId: reopened.projectId });
+              return response({ code: "SECRET_VALIDATION_FAILED", validator: validation.validatorId, reason: validation.code }, 422);
+            }
+            store.markSecretAvailable(requestRecord.id);
+          }
+        }
+        if (card.kind === "capability_resolution" && safeAnswer.action === "provision_trusted_image") {
+          const profileId = typeof card.payload.profile_id === "string" ? card.payload.profile_id : "";
+          const profile = store.listHarnessProfiles().find((item) => item.id === profileId && item.role === "operator");
+          if (!profile) return response({ error: "operator harness profile is no longer available" }, 409);
+          store.saveHarnessProfile({ ...profile, image: String(safeAnswer.image), verification: { state: "unverified", reason: "image supplied by capability resolution", checkedAt: store.timestamp() } });
+        }
+        if (card.kind === "capability_resolution" && ["narrow_grant", "deny_and_adapt_operator", "human_policy_change"].includes(String(safeAnswer.action))) {
+          const unitRunId = typeof card.payload.unit_run_id === "string" ? card.payload.unit_run_id : "";
+          if (!unitRunId) return response({ error: "capability card is missing its UnitRun" }, 409);
+          try { store.resolveCapabilityRun(unitRunId, String(safeAnswer.action), safeAnswer.grant, typeof card.payload.source_action_id === "string" ? card.payload.source_action_id : undefined); }
+          catch (error) { return response({ code: error instanceof Error ? error.message : "CAPABILITY_RESOLUTION_FAILED", message: "能力处理未应用" }, 409); }
+          if (safeAnswer.action === "human_policy_change") store.createHumanActionCard({
+            kind: "constitution_request", title: "沙箱策略变更申请", summary: "当前 Operator 需要人工调整能力策略",
+            detail: "请在治理事项中审查该 Operator 的沙箱权限边界。", businessSystemId: card.businessSystemId, projectId: card.projectId,
+            sourceRef: card.sourceRef, payload: { option: "change_policy", unit_run_id: unitRunId, source_card_id: card.id },
+            answerSchema: { type: "object", required: ["action", "option"], properties: { action: { enum: ["submit"] }, option: { enum: ["change_policy"] }, comment: { type: "string", maxLength: 2000 } } },
+            idempotencyKey: `capability-policy:${unitRunId}`,
+          });
+        }
+        const answered = store.answerHumanActionCard(card.id, token, safeAnswer, by);
+        if (!answered) return response({ error: "human action card claim is invalid or expired" }, 409);
+        if (card.kind === "secret_request") {
+          const requestId = typeof card.payload.request_id === "string" ? card.payload.request_id : "";
+          if (requestId) store.resumeResourceRuns(requestId);
+        }
+        if (card.kind === "capability_resolution" && safeAnswer.action === "provision_trusted_image") {
+          const unitRunId = typeof card.payload.unit_run_id === "string" ? card.payload.unit_run_id : "";
+          if (unitRunId) for (const runId of store.resumeCapabilityRun(unitRunId, typeof card.payload.source_action_id === "string" ? card.payload.source_action_id : undefined)) dispatchOperatorRun(runId);
+        }
+        if (card.kind === "foreman_unavailable" && safeAnswer.action === "configure" && card.sourceRef) runInBackground(foreman.dispatch(card.sourceRef));
+        if (card.kind === "foreman_failed" && safeAnswer.action === "retry" && card.sourceRef) runInBackground(foreman.dispatch(card.sourceRef));
+        if (card.kind === "constitution_request" && safeAnswer.action === "submit") events.publish("constitution.request.submitted", { id: card.id, correlationId: card.correlationId, option: safeAnswer.option, comment: safeAnswer.comment, status: answered.status });
+        events.publish("human-action.updated", { id: answered.id, kind: answered.kind, status: answered.status, businessSystemId: answered.businessSystemId, projectId: answered.projectId });
+        return response(answered);
+      }
     }
     if (url.pathname === "/api/v1/talk/reply" && request.method === "POST") {
       const body = await readJson(request);
@@ -1798,6 +1953,12 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       } catch (error) {
         return response({ error: error instanceof Error ? error.message : "secret storage failed" }, 503);
       }
+      const validation = await runProjectSecretValidator({ name: requestRecord.name, value: body.value, readSecret: () => storage.secret.get(requestRecord.vaultRef) });
+      store.recordSecretValidatorRun({ requestId: requestRecord.id, validatorId: validation.validatorId, status: validation.ok ? "passed" : "failed", verificationDigest: validation.verificationDigest, reason: validation.code });
+      if (!validation.ok) {
+        try { await storage.secret.delete(requestRecord.vaultRef); } catch { /* keep the request pending for a safe retry */ }
+        return response({ code: "SECRET_VALIDATION_FAILED", validator: validation.validatorId, reason: validation.code }, 422);
+      }
       const { runIds, event } = store.db.transaction(() => {
         const available = store.markSecretAvailable(requestRecord.id);
         if (!available) throw new Error("secret request changed while writing");
@@ -1844,6 +2005,20 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     }
     if (url.pathname === "/api/web/constitution" && request.method === "GET") {
       return response(await constitutionProjection(storageRoot));
+    }
+    if (url.pathname === "/api/v1/constitution/requests" && request.method === "POST") {
+      const body = await readJson(request);
+      const option = typeof body.option === "string" ? body.option : "";
+      if (!["tighten_boundary", "expand_capability", "change_policy", "other"].includes(option)) return response({ error: "option is invalid" }, 400);
+      const comment = typeof body.comment === "string" ? redactText(body.comment).slice(0, 2000) : undefined;
+      const card = store.createHumanActionCard({
+        kind: "constitution_request", title: "宪法修改申请", summary: `申请类型 ${option}`,
+        detail: comment, payload: { option, comment, requested_by: typeof body.by === "string" ? redactText(body.by) : "human" },
+        answerSchema: { type: "object", required: ["action", "option"], properties: { action: { enum: ["submit"] }, option: { enum: ["tighten_boundary", "expand_capability", "change_policy", "other"] }, comment: { type: "string", maxLength: 2000 } } },
+        idempotencyKey: typeof body.idempotency_key === "string" && body.idempotency_key.trim() ? `constitution-request:${body.idempotency_key.trim()}` : `constitution-request:${store.uuid()}`,
+      });
+      events.publish("constitution.requested", { id: card.id, correlationId: card.correlationId, option, status: card.status });
+      return response(card, 201);
     }
     if (url.pathname === "/api/web/harnesses" && request.method === "GET") {
       if (principal?.scoped && principal.role !== "admin") return response({ code: "FORBIDDEN_ROLE", message: "只有管理员凭据可以读取全局 Harness 配置" }, 403);
@@ -1996,7 +2171,15 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       for (const event of committed) events.notifyCommitted(event);
       if (improvement) events.publish("improvement.requested", { ...improvement, talk_id: message.id, foreman_inbox_id: envelope.id });
       dispatchForemanIfConfigured(envelope.id);
-      return response({ ...foremanQueueState(), message, eventCursor: store.latestEventSequence(), foremanTurn: foreman.turnState(envelope) }, 201);
+      const queueState = foremanQueueState();
+      if (queueState.state !== "accepted" && (queueState.state !== "waiting_foreman" || foremanUnavailableGraceSeconds() === 0)) store.createHumanActionCard({
+        kind: "foreman_unavailable", title: "Foreman 运行环境待处理", summary: queueState.state === "waiting_foreman" ? "尚未配置 Foreman Harness" : "Foreman 可信运行环境尚未就绪",
+        detail: queueState.state === "waiting_foreman" ? "配置官方 Harness 后可继续处理本轮。" : "配置 digest 固定的可信 Harness 镜像后可继续处理本轮。",
+        businessSystemId: typeof metadata.business_system_id === "string" ? metadata.business_system_id : undefined,
+        projectId: typeof metadata.project_id === "string" ? metadata.project_id : undefined, sourceRef: envelope.id,
+        payload: { state: queueState.state, inbox_id: envelope.id }, answerSchema: { type: "object", required: ["action"], properties: { action: { enum: ["configure", "acknowledge"] } } }, idempotencyKey: `foreman-unavailable:${envelope.id}`,
+      });
+      return response({ ...queueState, message, eventCursor: store.latestEventSequence(), foremanTurn: foreman.turnState(envelope) }, 201);
     }
     if (url.pathname === "/api/web/bootstrap" && request.method === "GET") {
       const assetLimit = url.searchParams.get("assetLimit");
@@ -2032,6 +2215,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const runtimeRevisionsView = visibleSystems.flatMap((systemId) => runtimeRevisions.list(systemId));
       const runtimeControls = visibleSystems.flatMap((systemId) => runtimeRevisions.controls(systemId));
       const operatorSignals = visibleSystems.flatMap((systemId) => store.listOperatorSignals(systemId, 100));
+      const humanActionCards = store.listHumanActionCards(100).filter((card) => !systems || !card.businessSystemId || systems.has(card.businessSystemId));
       const runs = new Map<string, number>();
       for (const systemId of visibleSystems) {
         if (principal && !canAccessSystem(principal, systemId)) continue;
@@ -2040,7 +2224,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       return response({ version: "backend-v1", connection: { state: "connected" }, status: { at: store.timestamp(), runs: Object.fromEntries(runs) },
         eventCursor, foremanTurns, pendingForemanReplies: Object.fromEntries(Object.entries(foreman.pendingReplies()).filter(([id]) => turnIds.has(id))),
         graph: { factory: factoryGraph },
-        assets, logs, talk, improvements, runtime_revisions: runtimeRevisionsView, runtime_controls: runtimeControls, operator_signals: operatorSignals,
+         assets, logs, talk, improvements, runtime_revisions: runtimeRevisionsView, runtime_controls: runtimeControls, operator_signals: operatorSignals, human_action_cards: humanActionCards,
         ...(assetPage && { assetTotal: assetPage.total, assetOlderCursor: "olderCursor" in assetPage ? assetPage.olderCursor : assetPage.older ? Buffer.from(JSON.stringify({ v: 1, ...assetPage.older })).toString("base64url") : null }),
         harnesses: projectedHarnesses, harness_profiles: projectedProfiles, secrets: secrets.map(publicSecretRequest),
         dependencies: { [provider]: runtimeDependency(health, provider), podman: provider === "podman" ? runtimeDependency(health, provider) : { state: "inactive", provider: "podman", message: "当前使用 Kiri" }, kiri: provider === "kiri" ? runtimeDependency(health, provider) : { state: "inactive", provider: "kiri", message: "当前使用 Podman" }, harnesses: officialHarnesses(allProfiles).map((item) => ({ id: item.id, name: item.name, state: item.available ? "available" : item.container_configured ? "configured" : "unavailable" })), storage: await probeStorageStatus(storage) },

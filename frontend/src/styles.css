@@ -40,6 +40,22 @@ button:disabled { cursor: default; opacity: .55; }
 .status-dot.bad, .signal.bad, .status-ring.bad { background: var(--red); box-shadow: 0 0 0 4px rgba(183,97,104,.13); }
 .signal { width: 7px; height: 7px; display: inline-block; border-radius: 50%; background: #a7b2b9; }
 .panel, .metric-card { border: 1px solid rgba(203,214,220,.88); border-radius: 14px; background: linear-gradient(145deg, rgba(250,252,253,.92), rgba(238,243,246,.76)); box-shadow: var(--shadow); }
+.human-actions-panel { margin-bottom: 18px; padding: 18px 20px; }
+.human-actions-list { display: grid; gap: 12px; }
+.human-action-card { padding: 13px 14px; border: 1px solid var(--line-soft); border-radius: 10px; background: rgba(255,255,255,.78); }
+.human-action-card small { display: block; margin-top: 4px; color: var(--muted); line-height: 1.45; }
+.human-action-card .config-field { margin-top: 10px; }
+.human-action-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 9px; margin-top: 10px; }
+.human-action-actions .primary-button { width: auto; margin-top: 0; }
+.human-action-evidence { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line-soft); }
+.human-action-evidence summary { cursor: pointer; color: var(--muted); font-size: 11px; }
+.human-actions-history { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line-soft); }
+.human-actions-history summary { cursor: pointer; color: var(--muted); font-size: 11px; }
+.human-actions-history-list { display: grid; gap: 8px; margin-top: 10px; }
+.human-actions-history-row { display: grid; grid-template-columns: minmax(0,1fr) auto auto auto; align-items: center; gap: 10px; padding: 9px 0; border-top: 1px solid var(--line-soft); }
+.human-actions-history-row strong, .human-actions-history-row small { display: block; }
+.human-actions-history-row small { margin-top: 3px; color: var(--muted); }
+.history-evidence-count { color: var(--muted); font-size: 10px; }
 .metric-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 13px; margin-bottom: 18px; }
 .metric-card { min-height: 145px; padding: 20px; text-align: left; }
 .metric-card small { display: block; margin-top: 15px; color: var(--faint); font-size: 10px; line-height: 1.5; }
@@ -140,8 +156,8 @@ button:disabled { cursor: default; opacity: .55; }
 .config-intro { margin: 0 0 18px; color: var(--muted); font-size: 11px; line-height: 1.65; }
 .config-field { display: grid; gap: 6px; margin-top: 12px; }
 .config-field > span { color: var(--muted); font-size: 10px; font-weight: 600; }
-.config-field input, .config-field select { width: 100%; min-height: 37px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; outline: none; color: var(--ink); background: rgba(255,255,255,.84); font-size: 11px; }
-.config-field input:focus, .config-field select:focus { border-color: #8baac4; box-shadow: 0 0 0 3px rgba(95,143,201,.1); }
+.config-field input, .config-field select, .config-field textarea { width: 100%; min-height: 37px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; outline: none; color: var(--ink); background: rgba(255,255,255,.84); font-size: 11px; }
+.config-field input:focus, .config-field select:focus, .config-field textarea:focus { border-color: #8baac4; box-shadow: 0 0 0 3px rgba(95,143,201,.1); }
 .field-hint { color: var(--faint); font-size: 9px; line-height: 1.45; }
 .config-advanced { margin-top: 15px; border-top: 1px solid var(--line-soft); border-bottom: 1px solid var(--line-soft); }
 .config-advanced summary { display: flex; align-items: center; justify-content: space-between; padding: 13px 0; color: var(--muted); cursor: pointer; font-size: 10px; font-weight: 600; }

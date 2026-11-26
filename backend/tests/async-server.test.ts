@@ -387,6 +387,57 @@ test("the Foreman mailbox replays a pre-upgrade Run and keeps new request identi
   }
 });
 
+test("the async Foreman mailbox rolls back a scoped business graph release", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-graph-release-mailbox-"));
+  let systemId = "";
+  let releaseId = "";
+  let received: { ok: boolean; result?: Record<string, unknown>; error?: unknown } | undefined;
+  const app = createAsyncApp({
+    root,
+    env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" },
+    ensureRuntime: async () => {},
+    spawn: async (_, options) => {
+      const id = "r-" + "a".repeat(32);
+      const request = join(options.foremanMailbox!, "requests", id + ".json");
+      const response = join(options.foremanMailbox!, "responses", id + ".json");
+      writeFileSync(request + ".part", JSON.stringify({ id, op: "business.graph.release.rollback", args: { systemId, releaseId } }));
+      renameSync(request + ".part", request);
+      for (let wait = 0; wait < 150 && !existsSync(response); wait++) await new Promise((resolve) => setTimeout(resolve, 20));
+      received = JSON.parse(readFileSync(response, "utf8"));
+      return {
+        stdout: new ReadableStream<Uint8Array>({ start(controller) {
+          controller.enqueue(new TextEncoder().encode('{"type":"result","result":"rolled back"}\n'));
+          controller.close();
+        } }),
+        exited: Promise.resolve(0), kill() {},
+      };
+    },
+  });
+  try {
+    const store = await app.store;
+    const system = await store.createBusinessSystem({ name: "Graph release mailbox" });
+    systemId = system.id;
+    await store.createBusinessUnit({ id: "graph-machine", businessSystemId: system.id, kind: "machine", name: "Machine", status: "ready", metadata: {} });
+    await store.createBusinessUnit({ id: "graph-operator", businessSystemId: system.id, kind: "operator", name: "Operator", status: "ready", metadata: {} });
+    const graph = { nodes: [{ id: "graph-machine", type: "machine" }, { id: "graph-operator", type: "operator" }], edges: [{ source: "graph-machine", target: "graph-operator" }] };
+    const applied = await store.changeGraphRelease(system.id, { kind: "apply", graph });
+    if (!applied.release) throw new Error("Expected graph release");
+    releaseId = applied.release.id;
+    await store.saveHarnessProfile({ role: "foreman", runtime: "claude-code", model: "fixture", image: "local/foreman@sha256:" + "a".repeat(64) });
+    const queued = await store.enqueueForemanTalk({ body: "回滚业务图", metadata: { business_system_id: system.id } });
+    await app.recoverQueuedWork();
+    for (let wait = 0; wait < 150 && (await store.getForemanMessage(queued.envelope.id))?.status !== "done"; wait++) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    expect((await store.getForemanMessage(queued.envelope.id))?.status).toBe("done");
+    expect(received).toMatchObject({ ok: true, result: { status: "published" } });
+    expect((await store.listGraphReleases(system.id))?.activeReleaseId).not.toBe(releaseId);
+  } finally {
+    await app.shutdown();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("the async Foreman replays a committed artifact receipt after another control plane takes over", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-mailbox-receipt-"));
   const env = { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: `sqlite://${join(root, "state.db").replaceAll("\\", "/")}` };

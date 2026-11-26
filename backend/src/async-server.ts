@@ -26,6 +26,8 @@ import { commitObjectivePlan } from "./objective-plan-store";
 import { OfflineObjectiveWorkers, offlineObjectiveWorkerProfile } from "./objective-worker";
 import { asyncTableColumns } from "./state-database";
 import { readBusinessRunEvidence } from "./run-evidence";
+import { foremanUnavailableGraceSeconds, redactHumanActionText, validateHumanActionAnswer } from "./human-action-cards";
+import { runProjectSecretValidator } from "./secret-validator";
 import { createMaterialFileStage } from "./material-files";
 import { prepareProjectSources, type PrepareProjectSources } from "./project-source-mounts";
 import type { AcpSpawn } from "./acp";
@@ -37,6 +39,7 @@ import { FactoryError } from "./legacy/errors";
 import { selectedContainerProvider } from "../runtime/selected";
 import type { ContainerProvider } from "../runtime/podman";
 import { isDeploymentVaultReference } from "./vault";
+import { validateOperatorSandboxGrant } from "./runtime-revisions";
 
 const headers = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
 const response = (value: unknown, status = 200): Response => new Response(JSON.stringify(value), { status, headers });
@@ -386,8 +389,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     await (await kernelPromise).recover();
     const cutoff = new Date(business.clock.now().getTime() - 15 * 60_000).toISOString();
     await business.recoverStaleForemanClaims(cutoff);
+    await business.expireHumanActionCards(business.clock.now().toISOString());
     await business.recoverStaleUnitRuns(cutoff);
     await business.recoverAppliedForemanActions();
+    await business.reconcileCapabilityResolutionCards();
     await business.resumeResourceRuns();
     if (await business.hasRuntimeWaitingRuns()) {
       const available = await ensureRuntime().then(() => true, () => false);
@@ -442,8 +447,12 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     }
     await (await ingressPromise).recoverStagedRequests();
     for (const runId of await business.listRecoverableBusinessRunIds()) dispatch("operator", runId, business, dispatchers);
-    if ((await business.listHarnessProfiles()).some((profile) => profile.role === "foreman") || options.dispatchers?.foreman) {
+    const foremanConfigured = (await business.listHarnessProfiles()).some((profile) => profile.role === "foreman");
+    if (foremanConfigured || options.dispatchers?.foreman) {
       for (const itemId of await business.listQueuedForemanMessageIds()) dispatch("foreman", itemId, business, dispatchers);
+    } else {
+      const grace = foremanUnavailableGraceSeconds();
+      for (const itemId of await business.listQueuedForemanMessageIds()) await business.ensureForemanUnavailableCard(itemId, grace);
     }
   })().finally(() => { recovery = undefined; });
   const verificationJobs = new Map<string, AbortController>();
@@ -813,7 +822,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const systems = allSystems.filter((system) => !webSystemFilter || system.id === webSystemFilter);
         const selectedProjects = (await business.listProjects()).filter((project) => matchesWebScope(project.businessSystemId, project.id));
         const visibleProjectIds = new Set((await Promise.all(selectedProjects.map(async (project) => await visibleAsyncProject(project.id) ? project.id : undefined))).filter((value): value is string => Boolean(value)));
-        const [assets, talk, events, signals, profiles, secrets, inbox, runGroups] = await Promise.all([
+        const [assets, talk, events, signals, profiles, secrets, inbox, humanActionCards, runGroups] = await Promise.all([
           Promise.all(systems.map((system) => business.listBusinessSystemArtifacts(system.id))).then((groups) => groups.flatMap((items, index) => items.filter((item) => visibleProjectIds.has(item.projectId)).map((item) => assetView(item, systems[index].id)))),
           business.listTalkMessages(80).then(async (items) => (await Promise.all(items.map(async (item) => await visibleTalk(item) ? item : undefined))).filter((item): item is NonNullable<typeof item> => Boolean(item))),
           eventPage(100),
@@ -821,6 +830,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
             && (hasWholeSystemScope(String(item.businessSystemId)) || typeof item.projectId === "string" && visibleProjectIds.has(item.projectId)))),
           business.listHarnessProfiles(), business.listSecretRequests().then((items) => items.filter((item) => visibleProjectIds.has(item.projectId))),
           business.listForemanInbox(80).then(async (items) => (await Promise.all(items.map(async (item) => await visibleForeman(item) ? item : undefined))).filter((item): item is NonNullable<typeof item> => Boolean(item))),
+          business.listHumanActionCards(100).then((items) => items.filter((item) => !item.businessSystemId || systems.some((system) => system.id === item.businessSystemId) && (!item.projectId || visibleProjectIds.has(item.projectId)))),
           Promise.all(systems.map(async (system) => {
             const scope = await systemScope(system.id);
             const units = await business.listBusinessUnits(system.id);
@@ -851,10 +861,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           },
           connection: { state: "connected" }, status: { at: business.timestamp(), runs: runStatus }, graph: { factory }, assets,
           assetTotal: assets.length, assetOlderCursor: null, logs: events.map((event) => ({ id: event.id, seq: event.seq, kind: event.type, at: event.createdAt, data: event.data })), talk,
-          improvements, runtime_revisions: revisions, runtime_controls: controls,
+          improvements, runtime_revisions: revisions, runtime_controls: controls, human_action_cards: humanActionCards,
           harnesses: officialHarnesses().map((item) => ({ id: item.id, name: item.displayName, kind: "agent-cli", source: "official", roles: ["operator", "foreman"], available: Boolean(Bun.which(resolveHarnessExecutable(item))), host_available: Boolean(Bun.which(resolveHarnessExecutable(item))), capabilities: { acp: item.transportPreference === "acp", resume: item.supportsResume, stream: true } })),
           harness_profiles: profiles, dependencies: { harnesses: [], [runtime.name]: { name: runtime.name, state: providerHealth ? "online" : "offline" }, storage: { mode: storage.config.mode, state: await storage.state.status(), blob: storage.blob.status(), secret: storage.secret.status(), kms: storage.kms.status() } },
-          foreman: { configured: profiles.some((profile) => profile.role === "foreman"), setup_required: !profiles.some((profile) => profile.role === "foreman"), runtime: profiles.find((profile) => profile.role === "foreman")?.runtime ?? null, model: profiles.find((profile) => profile.role === "foreman")?.model ?? null, profile: profiles.find((profile) => profile.role === "foreman") ?? null }, secrets, constitution, operator_signals: signals,
+           foreman: { configured: profiles.some((profile) => profile.role === "foreman"), setup_required: !profiles.some((profile) => profile.role === "foreman"), runtime: profiles.find((profile) => profile.role === "foreman")?.runtime ?? null, model: profiles.find((profile) => profile.role === "foreman")?.model ?? null, profile: profiles.find((profile) => profile.role === "foreman") ?? null }, secrets, constitution, operator_signals: signals,
         };
       };
       if (url.pathname === "/api/web/bootstrap" && method === "GET") return response(await webBootstrap());
@@ -901,8 +911,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           materialRefs: Array.isArray(input.material_refs) ? input.material_refs.filter((value): value is string => typeof value === "string") : [],
           feedback,
         } : undefined);
+        const foremanProfile = (await business.listHarnessProfiles()).find((profile) => profile.role === "foreman");
+        if (!foremanProfile && foremanUnavailableGraceSeconds() === 0) await business.ensureForemanUnavailableCard(queued.envelope.id, 0);
         dispatch("foreman", queued.envelope.id, business, dispatchers);
-        return response({ state: "accepted", message: queued.message, foremanTurn: { id: queued.envelope.id, messageId: queued.message.id, status: "queued", cancellable: true, queuedAt: queued.envelope.queuedAt, businessStatus: queued.envelope.businessStatus } }, 202);
+        return response({ state: foremanProfile ? "accepted" : "waiting_foreman", setup_required: !foremanProfile, message: queued.message, foremanTurn: { id: queued.envelope.id, messageId: queued.message.id, status: "queued", cancellable: true, queuedAt: queued.envelope.queuedAt, businessStatus: queued.envelope.businessStatus } }, 202);
       }
       if (url.pathname === "/api/web/logs" && method === "GET") {
         const since = url.searchParams.get("since");
@@ -1280,6 +1292,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据必须绑定业务系统或项目范围" }, 403);
         }
         const queued = await business.enqueueForemanTalk({ body: input.body.trim(), role: typeof input.role === "string" ? input.role : "user", metadata });
+        if (!(await business.listHarnessProfiles()).some((profile) => profile.role === "foreman") && foremanUnavailableGraceSeconds() === 0) await business.ensureForemanUnavailableCard(queued.envelope.id, 0);
         dispatch("foreman", queued.envelope.id, business, dispatchers);
         return response(queued, 202);
       }
@@ -1397,12 +1410,28 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (input.scope !== undefined && input.scope !== "future" && input.scope !== "queued" && input.scope !== "running") return response({ error: "scope must be future, queued, or running" }, 400);
         const target = await business.getBusinessUnit(input.target_id);
         if (!target || target.businessSystemId !== systemId || target.kind !== "operator") return response({ error: "permission grant target was not found in this business system" }, 404);
+        let requestedGrant;
+        try { requestedGrant = validateOperatorSandboxGrant(input.grant); }
+        catch (error) { return response({ error: redactError(error instanceof Error ? error.message : "invalid permission grant") }, 400); }
+        const profiles = await business.listHarnessProfiles();
+        const normalizedRuntime = target.harnessRuntime?.trim().replace(/^OperatorRuntime:/i, "").replace(/@[0-9]+$/, "").toLowerCase();
+        const profile = normalizedRuntime
+          ? profiles.find((item) => item.role === "operator" && (item.id === `operator:${normalizedRuntime}` || item.runtime.toLowerCase() === normalizedRuntime))
+          : profiles.filter((item) => item.role === "operator").length === 1 ? profiles.find((item) => item.role === "operator") : undefined;
+        const signals = await business.listOperatorSignals(systemId);
+        const signal = [...signals].reverse().find((item) => item.kind === "permission_request" && item.unitId === target.id && (!input.signal_id || item.id === input.signal_id));
+        const signalUnitRunId = typeof signal?.unitRunId === "string" ? signal.unitRunId : undefined;
+        if (Object.keys(requestedGrant).length > 0 && profile && !profile.image && signal && signalUnitRunId) {
+          const card = await business.prepareCapabilityResolution({ businessSystemId: systemId, targetId: target.id, unitRunId: typeof input.unit_run_id === "string" ? input.unit_run_id : signalUnitRunId,
+            signalId: typeof signal.id === "string" ? signal.id : undefined, profileId: profile.id, projectId: target.projectId, grant: requestedGrant });
+          if (card) return response({ state: "needs_human", card, action_request_id: card.payload.source_action_id }, 202);
+        }
         const service = business as unknown as { grantOperatorPermission?: (input: Record<string, unknown>) => Promise<unknown>; grantRuntimePermissions?: (input: Record<string, unknown>) => Promise<unknown> };
         const grantRuntimePermissions = service.grantOperatorPermission ?? service.grantRuntimePermissions;
         if (!grantRuntimePermissions) return response({ error: "runtime permission grants are unavailable" }, 501);
         try {
           const result = await grantRuntimePermissions.call(business, {
-            businessSystemId: systemId, targetId: input.target_id, targetKind: "operator", grant: input.grant,
+            businessSystemId: systemId, targetId: input.target_id, targetKind: "operator", grant: requestedGrant,
             scope: input.scope, signalId: input.signal_id, unitRunId: input.unit_run_id,
             reason: typeof input.reason === "string" && input.reason.trim() ? input.reason.trim() : "Foreman permission grant",
             patchSummary: typeof input.patch_summary === "string" && input.patch_summary.trim() ? input.patch_summary.trim() : "Operator permission grant",
@@ -1466,6 +1495,137 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (!signal.duplicate && signal.envelope) dispatch("foreman", signal.envelope.id, business, dispatchers);
         return response(signal.signal, signal.duplicate ? 200 : 201);
       }
+       if ((url.pathname === "/api/async/action-requests" || url.pathname === "/api/v1/action-requests") && method === "GET") {
+         const items = await business.listActionRequests();
+         return response({ items: (await Promise.all(items.map(async (item) => {
+           const systemId = typeof item.payload.businessSystemId === "string" ? item.payload.businessSystemId : undefined;
+           if (systemId && !(await visibleAsyncSystem(systemId))) return undefined;
+           return item;
+         }))).filter((item): item is NonNullable<typeof item> => Boolean(item)) });
+       }
+       const humanActionEvidencePath = url.pathname.match(/^\/api\/(?:async|v1)\/human-actions\/([^/]+)\/evidence$/);
+       if (humanActionEvidencePath && method === "GET") {
+         const card = (await business.listHumanActionCards(500)).find((item) => item.id === id(humanActionEvidencePath[1]));
+         if (!card) return response({ error: "human action card was not found" }, 404);
+         if (card.businessSystemId && !(await visibleAsyncSystem(card.businessSystemId))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该人工事项权限" }, 403);
+         const unitRunId = typeof card.payload.unit_run_id === "string" ? card.payload.unit_run_id : undefined;
+         const actionRequests = (await business.listActionRequests()).filter((item) => item.correlationId === card.correlationId || item.foremanInboxId === card.sourceRef || item.unitRunId === unitRunId);
+         const receipts = (await Promise.all(actionRequests.map((item) => business.getActionReceipt(item.id)))).filter((item): item is NonNullable<typeof item> => Boolean(item));
+         const validatorRuns = (await business.db.query("SELECT id,validator_id,request_id,card_id,status,verification_digest,reason,created_at,updated_at FROM validator_runs WHERE card_id=? ORDER BY created_at,id").all(card.id)).map((row: any) => ({ id: row.id, validatorId: row.validator_id, requestId: row.request_id, cardId: row.card_id, status: row.status, verificationDigest: row.verification_digest ?? undefined, reason: row.reason ?? undefined, createdAt: row.created_at, updatedAt: row.updated_at }));
+         const events = (await business.recentEvents(500)).filter((event) => {
+           if (!event.data || typeof event.data !== "object" || Array.isArray(event.data)) return false;
+           const data = event.data as Record<string, unknown>;
+           const refs = [card.correlationId, card.id, card.sourceRef].filter((value): value is string => Boolean(value));
+           return [data.correlationId, data.correlation_id, data.id, data.cardId, data.card_id, data.unitRunId, data.unit_run_id, data.inboxId, data.inbox_id]
+             .some((value) => typeof value === "string" && refs.includes(value));
+         }).map((event) => {
+           const data = event.data && typeof event.data === "object" && !Array.isArray(event.data) ? event.data as Record<string, unknown> : {};
+           return { id: event.id, seq: event.seq, type: event.type, createdAt: event.createdAt, correlationId: typeof data.correlationId === "string" ? data.correlationId : undefined, cardId: data.id === card.id || data.cardId === card.id ? card.id : undefined, status: typeof data.status === "string" ? data.status : undefined };
+         });
+         return response({ card, actionRequests, receipts, validatorRuns, events });
+       }
+       const humanActionPath = url.pathname.match(/^\/api\/(?:async|v1)\/human-actions(?:\/([^/]+)\/(claim|answer|cancel))?$/);
+       if (humanActionPath && method === "GET" && !humanActionPath[1]) {
+         const items = await business.listHumanActionCards(listLimit(url.searchParams.get("limit")));
+         return response({ items: (await Promise.all(items.map(async (item) => {
+           if (item.businessSystemId && !(await visibleAsyncSystem(item.businessSystemId))) return undefined;
+           if (item.projectId && !(await visibleAsyncProject(item.projectId))) return undefined;
+           return item;
+         }))).filter((item): item is NonNullable<typeof item> => Boolean(item)) });
+       }
+       if (humanActionPath && method === "POST" && humanActionPath[1]) {
+         const items = await business.listHumanActionCards(500);
+         const card = items.find((item) => item.id === id(humanActionPath[1]));
+         if (!card) return response({ error: "human action card was not found" }, 404);
+         if (card.businessSystemId && !(await visibleAsyncSystem(card.businessSystemId))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该人工事项权限" }, 403);
+         const input = await body();
+         const by = typeof input.by === "string" && input.by.trim() ? input.by.trim() : "human";
+         if (humanActionPath[2] === "claim") {
+           const claimed = await business.claimHumanActionCard(card.id, by);
+           if (claimed) await business.appendEvent("human-action.updated", { id: claimed.id, kind: claimed.kind, status: claimed.status, businessSystemId: claimed.businessSystemId, projectId: claimed.projectId });
+           return claimed?.status === "claimed" ? response(claimed) : response({ error: "human action card is no longer open" }, 409);
+         }
+         if (humanActionPath[2] === "cancel") {
+           const cancelled = await business.cancelHumanActionCard(card.id, by);
+           if (cancelled) await business.appendEvent("human-action.updated", { id: cancelled.id, kind: cancelled.kind, status: cancelled.status, businessSystemId: cancelled.businessSystemId, projectId: cancelled.projectId });
+           return cancelled ? response(cancelled) : response({ error: "human action card could not be cancelled" }, 409);
+         }
+         const token = typeof input.claim_token === "string" ? input.claim_token : "";
+         if (!token) return response({ error: "claim_token is required" }, 400);
+         if ((card.status === "answered" || card.status === "validated" || card.status === "applied") && card.claimToken === token) {
+           if (card.kind === "secret_request") {
+             const requestId = typeof card.payload.request_id === "string" ? card.payload.request_id : "";
+             if (requestId) await business.resumeResourceRuns(requestId);
+           }
+           return response(card);
+         }
+         let safeAnswer: Record<string, unknown>;
+         try { safeAnswer = validateHumanActionAnswer(card, input.answer); }
+         catch (error) { return response({ code: error instanceof Error ? error.message : "HUMAN_ACTION_ANSWER_INVALID", message: "人工事项回答格式无效" }, 400); }
+         if (safeAnswer.action === "defer" || card.kind === "foreman_unavailable" && safeAnswer.action === "acknowledge") {
+           const deferred = await business.deferHumanActionCard(card.id, token, by);
+           if (!deferred) return response({ error: "human action card claim is invalid or expired" }, 409);
+           await business.appendEvent("human-action.updated", { id: deferred.id, kind: deferred.kind, status: deferred.status, businessSystemId: deferred.businessSystemId, projectId: deferred.projectId });
+           return response(deferred);
+         }
+         if (card.kind === "secret_request") {
+           const requestId = typeof card.payload.request_id === "string" ? card.payload.request_id : "";
+           const value = input.answer && typeof input.answer === "object" && typeof (input.answer as any).value === "string" ? (input.answer as any).value : "";
+           const requestRecord = await business.getSecretRequest(requestId);
+           if (!requestRecord || (requestRecord.status !== "requested" && requestRecord.status !== "available") || (requestRecord.status === "requested" && !value)) return response({ error: "secret request is no longer available" }, 409);
+           if (requestRecord.status === "requested") {
+             try { await storage.secret.put(requestRecord.vaultRef, value); } catch (error) { return response({ error: error instanceof Error ? error.message : "secret storage failed" }, 503); }
+             const validation = await runProjectSecretValidator({
+               name: requestRecord.name,
+               value,
+               readSecret: () => storage.secret.get(requestRecord.vaultRef),
+             });
+             await business.recordSecretValidatorRun({ requestId: requestRecord.id, cardId: card.id, validatorId: validation.validatorId,
+               status: validation.ok ? "passed" : "failed", verificationDigest: validation.verificationDigest, reason: validation.code });
+             if (!validation.ok) {
+               try { await storage.secret.delete(requestRecord.vaultRef); } catch { /* keep the request pending for a safe retry */ }
+               const reopened = await business.deferHumanActionCard(card.id, token, by);
+               if (reopened) await business.appendEvent("human-action.updated", { id: reopened.id, kind: reopened.kind, status: reopened.status, businessSystemId: reopened.businessSystemId, projectId: reopened.projectId });
+               return response({ code: "SECRET_VALIDATION_FAILED", validator: validation.validatorId, reason: validation.code }, 422);
+             }
+             await business.markSecretAvailable(requestRecord.id);
+           }
+         }
+         if (card.kind === "capability_resolution" && safeAnswer.action === "provision_trusted_image") {
+           const profileId = typeof card.payload.profile_id === "string" ? card.payload.profile_id : "";
+           const profile = (await business.listHarnessProfiles()).find((item) => item.id === profileId && item.role === "operator");
+           if (!profile) return response({ error: "operator harness profile is no longer available" }, 409);
+           await business.saveHarnessProfile({ ...profile, image: String(safeAnswer.image), verification: { state: "unverified", reason: "image supplied by capability resolution", checked_at: business.timestamp() } });
+         }
+         if (card.kind === "capability_resolution" && ["narrow_grant", "deny_and_adapt_operator", "human_policy_change"].includes(String(safeAnswer.action))) {
+           const unitRunId = typeof card.payload.unit_run_id === "string" ? card.payload.unit_run_id : "";
+           if (!unitRunId) return response({ error: "capability card is missing its UnitRun" }, 409);
+           try { await business.resolveCapabilityRun(unitRunId, String(safeAnswer.action), safeAnswer.grant, typeof card.payload.source_action_id === "string" ? card.payload.source_action_id : undefined); }
+           catch (error) { return response({ code: error instanceof Error ? error.message : "CAPABILITY_RESOLUTION_FAILED", message: "能力处理未应用" }, 409); }
+           if (safeAnswer.action === "human_policy_change") await business.createHumanActionCard({
+             kind: "constitution_request", title: "沙箱策略变更申请", summary: "当前 Operator 需要人工调整能力策略",
+             detail: "请在治理事项中审查该 Operator 的沙箱权限边界。", businessSystemId: card.businessSystemId, projectId: card.projectId,
+             sourceRef: card.sourceRef, payload: { option: "change_policy", unit_run_id: unitRunId, source_card_id: card.id },
+             answerSchema: { type: "object", required: ["action", "option"], properties: { action: { enum: ["submit"] }, option: { enum: ["change_policy"] }, comment: { type: "string", maxLength: 2000 } } },
+             idempotencyKey: `capability-policy:${unitRunId}`,
+           });
+         }
+         const answered = await business.answerHumanActionCard(card.id, token, safeAnswer, by);
+         if (!answered) return response({ error: "human action card claim is invalid or expired" }, 409);
+         if (card.kind === "secret_request") {
+           const requestId = typeof card.payload.request_id === "string" ? card.payload.request_id : "";
+           if (requestId) await business.resumeResourceRuns(requestId);
+         }
+         if (card.kind === "capability_resolution" && safeAnswer.action === "provision_trusted_image") {
+           const unitRunId = typeof card.payload.unit_run_id === "string" ? card.payload.unit_run_id : "";
+           if (unitRunId) for (const runId of await business.resumeCapabilityRun(unitRunId, typeof card.payload.source_action_id === "string" ? card.payload.source_action_id : undefined)) dispatch("operator", runId, business, dispatchers);
+         }
+         if (card.kind === "foreman_unavailable" && safeAnswer.action === "configure" && card.sourceRef) dispatch("foreman", card.sourceRef, business, dispatchers);
+         if (card.kind === "foreman_failed" && safeAnswer.action === "retry" && card.sourceRef) dispatch("foreman", card.sourceRef, business, dispatchers);
+         if (card.kind === "constitution_request" && safeAnswer.action === "submit") await business.appendEvent("constitution.request.submitted", { id: card.id, correlationId: card.correlationId, option: safeAnswer.option, comment: safeAnswer.comment, status: answered.status });
+         await business.appendEvent("human-action.updated", { id: answered.id, kind: answered.kind, status: answered.status, businessSystemId: answered.businessSystemId, projectId: answered.projectId });
+         return response(answered);
+       }
       const systemArtifacts = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/(artifacts|materials|conversions|runs)$/);
       if (systemArtifacts && method === "GET") {
         const systemId = id(systemArtifacts[1]);
@@ -1689,6 +1849,21 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (namespaceDenied) return namespaceDenied;
         return response(await business.createSecretRequest({ projectId, name: input.name, vaultRef, metadata: input.metadata && typeof input.metadata === "object" ? input.metadata as Record<string, unknown> : { purpose: input.purpose, scope: input.scope } }), 201);
       }
+      if ((url.pathname === "/api/async/constitution/requests" || url.pathname === "/api/v1/constitution/requests") && method === "POST") {
+        const input = await body();
+        const option = typeof input.option === "string" ? input.option : "";
+        if (!["tighten_boundary", "expand_capability", "change_policy", "other"].includes(option)) return response({ error: "option is invalid" }, 400);
+        const comment = typeof input.comment === "string" ? redactHumanActionText(input.comment.slice(0, 2000)) : undefined;
+        const requestedBy = typeof input.by === "string" ? redactHumanActionText(input.by) || "human" : "human";
+        const card = await business.createHumanActionCard({
+          kind: "constitution_request", title: "宪法修改申请", summary: `申请类型 ${option}`, detail: comment,
+          payload: { option, comment, requested_by: requestedBy },
+          answerSchema: { type: "object", required: ["action", "option"], properties: { action: { enum: ["submit"] }, option: { enum: ["tighten_boundary", "expand_capability", "change_policy", "other"] }, comment: { type: "string", maxLength: 2000 } } },
+          idempotencyKey: typeof input.idempotency_key === "string" && input.idempotency_key.trim() ? `constitution-request:${input.idempotency_key.trim()}` : `constitution-request:${business.uuid()}`,
+        });
+        await business.appendEvent("constitution.requested", { id: card.id, correlationId: card.correlationId, option, status: card.status });
+        return response(card, 201);
+      }
       const secretValue = url.pathname.match(/^\/api\/async\/secrets\/requests\/([^/]+)\/value$/);
       if (secretValue && method === "POST") {
         const denied = roleDenied("operator");
@@ -1702,6 +1877,12 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const input = await body();
         if (typeof input.value !== "string" || !input.value) return response({ error: "value is required" }, 400);
         await storage.secret.put(record.vaultRef, input.value);
+        const validation = await runProjectSecretValidator({ name: record.name, value: input.value, readSecret: () => storage.secret.get(record.vaultRef) });
+        await business.recordSecretValidatorRun({ requestId: record.id, validatorId: validation.validatorId, status: validation.ok ? "passed" : "failed", verificationDigest: validation.verificationDigest, reason: validation.code });
+        if (!validation.ok) {
+          try { await storage.secret.delete(record.vaultRef); } catch { /* keep the request pending for a safe retry */ }
+          return response({ code: "SECRET_VALIDATION_FAILED", validator: validation.validatorId, reason: validation.code }, 422);
+        }
         const available = await business.markSecretAvailable(record.id);
         if (!available) return response({ error: "secret request changed while writing" }, 409);
         for (const runId of await business.resumeResourceRuns(record.id)) dispatch("operator", runId, business, dispatchers);

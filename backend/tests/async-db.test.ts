@@ -8,6 +8,7 @@ import { BunSqliteStateProvider } from "../src/storage-bun-sql";
 import { decryptDeepSeekCheckpoint, encryptDeepSeekCheckpoint } from "../src/deepseek-checkpoint-transfer";
 import { LocalKmsProvider } from "../src/providers";
 import { VaultStore } from "../src/vault";
+import { FakeClock } from "../src/legacy/foundation";
 
 test("rejects the final interrupted turn appended by dsh-acp restore", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-vendor-turn-end-"));
@@ -240,6 +241,75 @@ test("recovers an Operator waiting for an applied Foreman action and resolves on
     expect(signals.find(({ id }) => id === current.signal.id)?.status).toBe("resolved");
     expect(signals.find(({ id }) => id === older.signal.id)?.status).toBe("queued");
     expect((await store.eventsAfter()).filter(({ type }) => type === "run.unit.resumed")).toHaveLength(1);
+  } finally { await store.close(); }
+});
+
+test("persists no-change and failed Foreman action receipts without resolving the signal", async () => {
+  const store = await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" })));
+  try {
+    const first = await store.recordOperatorSignalAndWake({
+      runId: "run-no-change", unitRunId: "unit-no-change", unitId: "unit", businessSystemId: "system",
+      kind: "resource_request", severity: "blocking", summary: "Need resource", requiresAction: true,
+      source: "platform", dedupeKey: "action-no-change",
+    });
+    await store.claimForemanMessage(first.envelope!.id, "no-change-claim");
+    await store.replyForemanMessage(first.envelope!.id, "请补充资源", {}, "no-change-claim", "no_change");
+    expect(await store.getActionRequest(`action:${first.signal.id}`)).toMatchObject({ status: "waiting_human" });
+    expect(await store.getActionReceipt(`action:${first.signal.id}`)).toMatchObject({ outcome: "no_change" });
+    expect((await store.listOperatorSignals("system")).find(({ id }) => id === first.signal.id)?.status).toBe("queued");
+
+    const second = await store.recordOperatorSignalAndWake({
+      runId: "run-failed", unitRunId: "unit-failed", unitId: "unit", businessSystemId: "system",
+      kind: "resource_request", severity: "blocking", summary: "Need another resource", requiresAction: true,
+      source: "platform", dedupeKey: "action-failed",
+    });
+    await store.claimForemanMessage(second.envelope!.id, "failed-claim");
+    await store.failForemanMessage(second.envelope!.id, "Harness unavailable api_key=secret-value", "failed-claim");
+    expect(await store.getActionRequest(`action:${second.signal.id}`)).toMatchObject({ status: "failed" });
+    expect(await store.getActionReceipt(`action:${second.signal.id}`)).toMatchObject({ outcome: "failed", reason: "Harness unavailable api_key=[REDACTED]" });
+    const cards = await store.listHumanActionCards();
+    expect(cards.filter(({ kind, sourceRef }) => kind === "foreman_failed" && sourceRef === second.envelope!.id)).toHaveLength(1);
+    expect(cards.find(({ sourceRef }) => sourceRef === second.envelope!.id)?.detail).toBe("Harness unavailable api_key=[REDACTED]");
+  } finally {
+    await store.close();
+  }
+});
+
+test("HumanActionCard answer is idempotent for the same claim token", async () => {
+  const store = await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" })));
+  try {
+    const card = await store.createHumanActionCard({ kind: "foreman_failed", title: "需要处理", summary: "Harness 失败", idempotencyKey: "hac-idempotent" });
+    const claimed = await store.claimHumanActionCard(card.id, "tester");
+    expect(claimed?.status).toBe("claimed");
+    const first = await store.answerHumanActionCard(card.id, claimed!.claimToken!, { action: "acknowledge" }, "tester");
+    const second = await store.answerHumanActionCard(card.id, claimed!.claimToken!, { action: "acknowledge" }, "tester");
+    expect(first?.status).toBe("answered");
+    expect(second).toMatchObject({ id: card.id, status: "answered", claimToken: claimed!.claimToken });
+  } finally { await store.close(); }
+});
+
+test("Foreman unavailable grace and HumanActionCard lease recovery survive polling restart", async () => {
+  const clock = new FakeClock();
+  const store = await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" })), { clock });
+  try {
+    const queued = await store.enqueueForemanTalk({ body: "等待 Foreman", metadata: {} });
+    expect(await store.ensureForemanUnavailableCard(queued.envelope.id, 60)).toBeUndefined();
+    clock.advance(61);
+    const unavailable = await store.ensureForemanUnavailableCard(queued.envelope.id, 60);
+    expect(unavailable).toMatchObject({ kind: "foreman_unavailable", sourceRef: queued.envelope.id });
+    expect(await store.ensureForemanUnavailableCard(queued.envelope.id, 60)).toMatchObject({ id: unavailable!.id });
+
+    const expiresAt = new Date(Date.parse(clock.now().toISOString()) + 1_000 * 1_000).toISOString();
+    const card = await store.createHumanActionCard({ kind: "foreman_failed", title: "失败", summary: "需要处理", expiresAt, idempotencyKey: "lease-recovery" });
+    const claimed = await store.claimHumanActionCard(card.id, "tester");
+    expect(claimed?.status).toBe("claimed");
+    clock.advance(901);
+    expect((await store.expireHumanActionCards())?.reclaimed).toContain(card.id);
+    expect((await store.listHumanActionCards()).find(({ id }) => id === card.id)?.status).toBe("open");
+    clock.advance(200);
+    expect((await store.expireHumanActionCards())?.expired).toContain(card.id);
+    expect((await store.listHumanActionCards()).find(({ id }) => id === card.id)?.status).toBe("expired");
+    expect((await store.listHumanActionCards()).some(({ id, idempotencyKey, status }) => id !== card.id && idempotencyKey.startsWith("lease-recovery:expiry:") && status === "open")).toBe(true);
   } finally { await store.close(); }
 });
 

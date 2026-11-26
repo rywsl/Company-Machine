@@ -213,6 +213,38 @@ export interface OperatorSignal {
   createdAt: string;
 }
 
+export interface HumanActionCard {
+  id: string;
+  correlationId?: string;
+  kind: "secret_request" | "foreman_unavailable" | "foreman_failed" | "capability_resolution" | "constitution_request" | string;
+  status: "open" | "claimed" | "answered" | "cancelled" | string;
+  businessSystemId?: string;
+  projectId?: string;
+  sourceRef?: string;
+  title: string;
+  summary: string;
+  detail?: string;
+  payload: Record<string, unknown>;
+  answerSchema: Record<string, unknown>;
+  idempotencyKey: string;
+  expiresAt?: string;
+  claimExpiresAt?: string;
+  claimToken?: string;
+  claimedBy?: string;
+  answer?: Record<string, unknown>;
+  answeredBy?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface HumanActionEvidence {
+  card: HumanActionCard;
+  actionRequests: Array<{ id: string; correlationId?: string; kind?: string; status?: string; summary?: string; createdAt?: string; updatedAt?: string }>;
+  receipts: Array<{ id: string; actionId: string; outcome: string; reason?: string; createdAt: string }>;
+  validatorRuns: Array<{ id: string; validatorId: string; requestId: string; cardId?: string; status: string; verificationDigest?: string; reason?: string; createdAt: string; updatedAt: string }>;
+  events: Array<{ id: string; seq: number; type: string; createdAt: string; correlationId?: string; cardId?: string; status?: string }>;
+}
+
 export interface Bootstrap {
   version: string;
   businessPackages?: { import: boolean; export: string[]; accept: string[] };
@@ -233,6 +265,7 @@ export interface Bootstrap {
   runtime_revisions?: RuntimeRevisionView[];
   runtime_controls?: RuntimeControlView[];
   operator_signals?: OperatorSignal[];
+  human_action_cards?: HumanActionCard[];
   assetTotal?: number;
   assetOlderCursor?: string | null;
   logs: EventRecord[];
