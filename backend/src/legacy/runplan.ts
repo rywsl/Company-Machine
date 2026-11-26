@@ -14,6 +14,60 @@ export interface Binding {
   readonly outPort: string;
 }
 
+export interface CoordinationParticipant {
+  readonly step?: string;
+  readonly station?: string;
+  readonly role: string;
+}
+
+export interface CoordinationSpec {
+  readonly contextRef: string;
+  readonly participants: readonly CoordinationParticipant[];
+  readonly maxRounds: number;
+  readonly maxSteps: number;
+  readonly budgetUsd: number;
+  readonly implementation: { readonly id: string; readonly version: string };
+  readonly result?: string;
+  readonly events: readonly string[];
+}
+
+type CoordinationJSON = {
+  context_ref: string;
+  participants: ReadonlyArray<{ step?: string; station?: string; role: string }>;
+  max_rounds: number;
+  max_steps: number;
+  budget_usd: number;
+  implementation: { id: string; version: string };
+  result?: string;
+  events?: readonly string[];
+};
+
+function coordinationFromJSON(value: CoordinationJSON): CoordinationSpec {
+  return {
+    contextRef: value.context_ref,
+    participants: value.participants.map(({ step, station, role }) => ({ ...(step ? { step } : { station: station! }), role })),
+    maxRounds: value.max_rounds,
+    maxSteps: value.max_steps,
+    budgetUsd: value.budget_usd,
+    implementation: { id: value.implementation.id, version: value.implementation.version },
+    ...(value.result === undefined ? {} : { result: value.result }),
+    events: [...(value.events ?? [])],
+  };
+}
+
+function coordinationToJSON(value: CoordinationSpec): CoordinationJSON {
+  return {
+    context_ref: value.contextRef,
+    participants: value.participants.map(({ step, station, role }) => ({ ...(step ? { step } : { station: station! }), role })),
+    max_rounds: value.maxRounds,
+    max_steps: value.maxSteps,
+    budget_usd: value.budgetUsd,
+    implementation: { id: value.implementation.id, version: value.implementation.version },
+    ...(value.result === undefined ? {} : { result: value.result }),
+    events: [...value.events],
+  };
+}
+
 export interface PlanNode {
   readonly id: string;
   readonly kind: "station" | "converter" | "switch" | "until" | "subline" | "map";
@@ -49,6 +103,7 @@ interface Plan {
   readonly inputRequires: Readonly<Record<string, readonly string[]>>;
   readonly budgetCapUsd: number | null;
   readonly budgetItems: readonly BudgetItem[];
+  readonly coordination?: CoordinationSpec;
 }
 
 export class RunPlan implements Plan {
@@ -61,6 +116,7 @@ export class RunPlan implements Plan {
   readonly inputRequires: Plan["inputRequires"];
   readonly budgetCapUsd: number | null;
   readonly budgetItems: Plan["budgetItems"];
+  readonly coordination?: CoordinationSpec;
 
   private readonly nodesById: ReadonlyMap<string, PlanNode>;
   private readonly mapInstancesByOwner = new Map<string, PlanNode[][]>();
@@ -76,6 +132,7 @@ export class RunPlan implements Plan {
     this.inputRequires = value.inputRequires;
     this.budgetCapUsd = value.budgetCapUsd;
     this.budgetItems = value.budgetItems;
+    this.coordination = value.coordination;
     this.nodesById = new Map(this.nodes.map((node) => [node.id, node]));
     for (const node of this.nodes) {
       if (!node.mapInstance) continue;
@@ -94,6 +151,7 @@ export class RunPlan implements Plan {
       inputRequires: value.input_requires,
       budgetCapUsd: value.budget_cap_usd,
       budgetItems: value.budget_items,
+      coordination: value.coordination ? coordinationFromJSON(value.coordination) : undefined,
       outputs: value.outputs,
       keep: value.keep,
       nodes: value.nodes.map(({ inputs, budget_usd, map_instance, ...node }) => ({
@@ -144,6 +202,7 @@ export class RunPlan implements Plan {
       })),
       outputs: this.outputs,
       keep: this.keep,
+      ...(this.coordination ? { coordination: coordinationToJSON(this.coordination) } : {}),
     });
   }
 
@@ -191,6 +250,16 @@ interface LineSpec {
   interface?: { inputs?: Record<string, LineInput>; outputs?: Record<string, LineOutput> };
   keep?: string[];
   budget?: { cap_usd: number };
+  coordination?: {
+    context_ref: string;
+    participants: Array<{ step?: string; station?: string; role: string }>;
+    max_rounds: number;
+    max_steps: number;
+    budget_usd: number;
+    implementation: { id: string; version: string };
+    result?: string;
+    events?: string[];
+  };
 }
 
 interface Step {
@@ -736,6 +805,7 @@ export function compileWiredRunPlan(snapshot: Snapshot, lineRef: string, subline
   if (document.metadata?.lifecycle === "retired") return invalid(line, "产线已退役");
   const spec = document.spec as LineSpec;
   const steps = stationSteps(snapshot, line, spec, sublines);
+  const coordination = readCoordination(snapshot, line, spec, steps);
   const types = new LineTypes(snapshot, line);
   const converters = converterLibrary(snapshot, types, line);
   const inputs = spec.interface?.inputs ?? {};
@@ -763,5 +833,50 @@ export function compileWiredRunPlan(snapshot: Snapshot, lineRef: string, subline
     inputRequires: Object.fromEntries(Object.entries(inputs).map(([name, input]) => [name, input.requires ?? []])),
     budgetCapUsd: spec.budget?.cap_usd ?? null,
     budgetItems: reconcileBudget(line, nodes, steps, wiring, converters),
+    ...(coordination ? { coordination } : {}),
   });
+}
+
+function readCoordination(snapshot: Snapshot, line: string, spec: LineSpec, steps: ReadonlyMap<string, Step>): CoordinationSpec | undefined {
+  const raw = spec.coordination;
+  if (!raw) return undefined;
+  if (!raw.context_ref.trim() || raw.context_ref.length > 512 || !Number.isSafeInteger(raw.max_rounds) || raw.max_rounds < 1 || raw.max_rounds > 100
+    || !Number.isSafeInteger(raw.max_steps) || raw.max_steps < 1 || raw.max_steps > 10_000
+    || !Number.isFinite(raw.budget_usd) || raw.budget_usd < 0
+    || !raw.implementation?.id?.trim() || raw.implementation.id.length > 256 || !raw.implementation?.version?.trim() || raw.implementation.version.length > 128
+    || !Array.isArray(raw.participants) || raw.participants.length === 0) {
+    return invalid(line, "协作包络的边界或实现标识不合法");
+  }
+  if (spec.budget?.cap_usd !== undefined && raw.budget_usd > spec.budget.cap_usd) {
+    return invalid(line, "协作预算不能超过产线预算上限", { coordination: raw.budget_usd, line: spec.budget.cap_usd });
+  }
+  const seen = new Set<string>();
+  for (const participant of raw.participants ?? []) {
+    const subject = participant.step ?? participant.station;
+    const identity = participant.step ? `step:${participant.step}` : participant.station ? `station:${participant.station}` : "";
+    if (!subject || !participant.role || participant.role.length > 256 || seen.has(identity) || (participant.step && participant.station)) {
+      return invalid(line, "协作参与者必须唯一且包含步骤或工位", { participant: subject });
+    }
+    seen.add(identity);
+    if (participant.step && !steps.has(participant.step)) return invalid(line, "协作参与步骤不存在", { step: participant.step });
+    if (participant.station) {
+      const station = snapshot.key("Station", participant.station);
+      const document = snapshot.docs[station];
+      if (!document || document.metadata?.lifecycle === "retired") return invalid(line, "协作参与工位不存在或已退役", { station });
+    }
+  }
+  const events = [...new Set(raw.events ?? [])].sort(compare);
+  const allowed = new Set(["started", "progress", "blocked", "completed", "failed", "cancelled"]);
+  if (events.some((event) => !allowed.has(event))) return invalid(line, "协作事件类型不受支持", { events });
+  if (raw.result !== undefined && !raw.result.trim()) return invalid(line, "协作结果来源不能为空");
+  return {
+    contextRef: raw.context_ref,
+    participants: raw.participants.map(({ step, station, role }) => ({ ...(step ? { step } : { station: station! }), role })),
+    maxRounds: raw.max_rounds,
+    maxSteps: raw.max_steps,
+    budgetUsd: raw.budget_usd,
+    implementation: { id: raw.implementation.id, version: raw.implementation.version },
+    ...(raw.result ? { result: raw.result } : {}),
+    events,
+  };
 }

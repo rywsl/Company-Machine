@@ -144,6 +144,13 @@ export class ObjectiveTaskDispatchStore {
     return new ObjectiveTaskDispatchStore(db, clock, await ObjectiveContractAuthority.open(db, clock), await ObjectiveBudgetLedger.open(db, clock));
   }
 
+  private async appendBusinessEvent(db: AsyncStateDatabase, type: string, data: Record<string, unknown>): Promise<void> {
+    await db.query("UPDATE business_sequences SET value=value+1 WHERE name='business_events'").run();
+    const seq = Number((await db.query<{ value: number }>("SELECT value FROM business_sequences WHERE name='business_events'").get())?.value ?? 1);
+    await db.query("INSERT INTO business_events(seq,id,type,data,created_at) VALUES (?,?,?,?,?)")
+      .run(seq, new RandomIds().new("evt"), type, canonicalJson(data), utcIso(this.clock.now()));
+  }
+
   private async fenceEpoch(db: AsyncStateDatabase, snapshot: Snapshot, id: string) {
     await db.query('UPDATE epoch_pointers SET "commit"="commit" WHERE name=?').run("active");
     await requireObjectiveRestoreAcceptance(db);
@@ -313,6 +320,10 @@ export class ObjectiveTaskDispatchStore {
           VALUES (?,?,?,?,?,?,?,?,?)
         `).run(settled.cycle_id, settled.task_id, settled.objective_id, settled.run_id, settled.state, settled.epoch,
           event.id, seq, utcIso(this.clock.now()));
+        await this.appendBusinessEvent(db, "objective.task.completed", {
+          objective_id: settled.objective_id, cycle_id: settled.cycle_id, task_id: settled.task_id, run_id: settled.run_id,
+          state: settled.state, epoch: settled.epoch, event_id: event.id, event_seq: seq, spent_usd: Number(settled.spent_usd),
+        });
         await db.query("UPDATE objective_dispatches SET state='done',owner=NULL,claim_until=NULL WHERE message_id=? AND state='claimed'").run(settled.message_id);
       });
     }

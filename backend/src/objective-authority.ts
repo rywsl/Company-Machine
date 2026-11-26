@@ -5,6 +5,7 @@ import { canonicalBytes, canonicalJson, digestBytes, SystemClock, utcIso, type C
 import { nominalTypeId, readRegistryTree, type Snapshot } from "./legacy/snapshot";
 import { insertIgnore } from "./sql";
 import type { AsyncStateDatabase } from "./state-database";
+import { normalizeObjectiveRules, type ObjectiveRule } from "./objective-rules";
 
 type Data = Record<string, unknown>;
 type JobCase = { name: string; kind: "job"; subject: string; tags: string[]; uses_target: boolean; assert: string };
@@ -22,7 +23,7 @@ type ContractAsset = { id: string; document: ContractDocument; by: string; creat
 export type ObjectiveDocument = {
   key: string; kind: "objective"; summary: string; scope: { subject: "factory"; conditions?: string };
   beans: []; requires: [string]; evidence: [];
-  data: { intent: string; observation_scope: string; contract: string };
+  data: { intent: string; observation_scope: string; contract: string; rules?: ObjectiveRule[] };
 };
 export type ObjectiveAsset = Omit<ContractAsset, "document"> & { document: ObjectiveDocument };
 type ContractStandards = { registry: Record<string, string>; files: Record<string, string> };
@@ -112,7 +113,7 @@ function normalizeObjective(input: unknown): ObjectiveDocument {
   if (!namePattern.test(key)) return reject("key", "invalid-key");
   const scope = record(doc.scope, ["subject", "conditions"], "scope", reject);
   if (scope.subject !== "factory") return reject("scope.subject", "factory-scope-required");
-  const data = record(doc.data, ["intent", "observation_scope", "contract"], "data", reject);
+  const data = record(doc.data, ["intent", "observation_scope", "contract", "rules"], "data", reject);
   const contract = text(data.contract, "data.contract", reject);
   if (!/^asset:sha256:[a-f0-9]{64}$/.test(contract)) return reject("data.contract", "contract-identity-required");
   if (!Array.isArray(doc.requires) || !doc.requires.length || doc.requires.some((asset) => asset !== contract)) {
@@ -126,7 +127,8 @@ function normalizeObjective(input: unknown): ObjectiveDocument {
     key, kind: "objective", summary: text(doc.summary, "summary", reject),
     scope: { subject: "factory", ...(scope.conditions === undefined ? {} : { conditions: text(scope.conditions, "scope.conditions", reject) }) },
     beans: [], requires: [contract], evidence: [],
-    data: { intent: text(data.intent, "data.intent", reject), observation_scope: text(data.observation_scope, "data.observation_scope", reject), contract },
+    data: { intent: text(data.intent, "data.intent", reject), observation_scope: text(data.observation_scope, "data.observation_scope", reject), contract,
+      ...(data.rules === undefined ? {} : { rules: normalizeObjectiveRules(data.rules) }) },
   };
 }
 

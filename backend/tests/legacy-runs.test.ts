@@ -7,7 +7,7 @@ import { Context } from "../src/legacy/context";
 import { FactoryError } from "../src/legacy/errors";
 import { CounterIds, FakeClock } from "../src/legacy/foundation";
 import { JobStore } from "../src/legacy/jobs";
-import { compileRunPlan } from "../src/legacy/runplan";
+import { compileRunPlan, RunPlan } from "../src/legacy/runplan";
 import { RunStore } from "../src/legacy/runs";
 import { loadSnapshot } from "../src/legacy/snapshot";
 
@@ -50,6 +50,35 @@ describe("Bun RunStore", () => {
       expect(store.events(run.id).map(({ kind, data }) => ({ kind, data })).slice(2)).toEqual([{
         kind: "run.node", data: { node: first.id, from: "WAITING", to: "DONE", job: job.id, cache_hit: true },
       }]);
+    } finally { db.close(); }
+  });
+
+  test("persists coordination context across runs, jobs and run events", async () => {
+    const db = new Database(":memory:");
+    const ids = new CounterIds();
+    const clock = new FakeClock();
+    try {
+      const snapshot = await loadSnapshot("tests/fixtures/registry-m2");
+      const base = compileRunPlan(snapshot, "note-two@1");
+      const plan = new RunPlan({
+        ...base, coordination: {
+          contextRef: "coordination://opaque/run-1", participants: [{ step: base.nodes[0]!.step, role: "analyst" }],
+          maxRounds: 2, maxSteps: 4, budgetUsd: 1, implementation: { id: "external.test", version: "1" }, events: ["completed"],
+        },
+      });
+      const store = new RunStore(db, clock, ids);
+      const jobs = new JobStore(db, clock, ids);
+      const run = store.create(plan, { inputs: { note: "bean-1", task: "task-1" }, budgetCapUsd: 1 });
+      expect(run.coordination?.contextRef).toBe("coordination://opaque/run-1");
+      expect(store.events(run.id)[0]?.data).toMatchObject({ coordination_id: run.id, context_ref: "coordination://opaque/run-1" });
+      store.transition(run.id, "RUNNING");
+      const node = plan.nodes[0]!;
+      const submitted = store.submitNode(run.id, node.id, { params: {}, reservedUsd: 0 }, () => jobs.create({
+        station: node.station, epoch: plan.epoch, inputs: {}, params: {}, runValue: {
+          coordination_id: run.id, context_ref: run.coordination!.contextRef,
+        },
+      }));
+      expect(jobs.get(submitted.jobId!).runValue).toMatchObject({ coordination_id: run.id, context_ref: "coordination://opaque/run-1" });
     } finally { db.close(); }
   });
 

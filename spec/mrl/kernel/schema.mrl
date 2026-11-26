@@ -83,6 +83,11 @@ module kernel.schema.
 @input rel line_output(line: string, port: string, step: string, src_port: string).
 @input rel line_output_type(line: string, port: string, texpr: string).
 @input rel line_budget(line: string, usd: float).
+@input rel line_coordination(line: string, context_ref: string, max_rounds: int, max_steps: int, budget_usd: float, implementation: string, implementation_version: string).
+@input rel coordination_participant(line: string, step: string, role: string).
+@input rel coordination_participant_station(line: string, station: string, role: string).
+@input rel coordination_result(line: string, source: string).
+@input rel coordination_event(line: string, event: string).
 @doc("产线步骤：kind 为 station/subline/switch；target 为书写原样的引用（switch 为空串）")
 @input rel step(line: string, step: string, kind: string, target: string).
 @doc("输入绑定：src_kind 为 input/step/item；input 时 src_step 为空串、src_port 为接口输入名")

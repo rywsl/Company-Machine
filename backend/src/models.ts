@@ -54,6 +54,8 @@ export interface UnitRun {
   inputs: string[];
   outputs: string[];
   error?: string;
+  coordinationId?: string;
+  contextRef?: string;
   createdAt: string;
   updatedAt: string;
 }

@@ -3,7 +3,7 @@ import { FactoryError } from "./errors";
 import { canonicalJson, digestBytes, utcIso, type Clock, type IdSource } from "./foundation";
 import type { Job } from "./jobs";
 import { attachedPlanNodes } from "./dynamic-plan";
-import { RunPlan } from "./runplan";
+import { RunPlan, type CoordinationSpec } from "./runplan";
 import { ensureColumn } from "./schema";
 import { insertIgnore } from "../sql";
 
@@ -41,6 +41,7 @@ export interface Run {
   rebuiltFrom: string | null;
   useCache: boolean;
   sinkMode: SinkMode;
+  coordination?: CoordinationSpec;
   createdAt: string;
   updatedAt: string;
 }
@@ -75,6 +76,7 @@ interface RunOptions {
   rebuiltFrom?: string;
   useCache?: boolean;
   sinkMode?: SinkMode;
+  coordination?: CoordinationSpec;
 }
 
 type RunPatch = Partial<Pick<Run, "error" | "outputs">> & { reason?: string };
@@ -82,7 +84,7 @@ type RunRow = {
   id: string; line: string; epoch: string; state: RunState; plan_digest: string;
   inputs: string; variants: string; budget_cap_usd: number; spent_usd: number; reserved_usd: number;
   outputs: string; error: string | null; trigger: string; rebuilt_from: string | null; use_cache: number | string | boolean;
-  sink_mode: SinkMode; created_at: string; updated_at: string;
+  sink_mode: SinkMode; coordination: string | null; created_at: string; updated_at: string;
 };
 type NodeRow = {
   run_id: string; node_id: string; state: NodeState; job_id: string | null; cache_hit: number | string | boolean;
@@ -96,6 +98,7 @@ function decodeRun(row: RunRow): Run {
     spentUsd: Number(row.spent_usd), reservedUsd: Number(row.reserved_usd), outputs: JSON.parse(row.outputs),
     error: row.error === null ? null : JSON.parse(row.error), trigger: JSON.parse(row.trigger),
     rebuiltFrom: row.rebuilt_from, useCache: row.use_cache === true || row.use_cache === 1 || row.use_cache === "1", sinkMode: row.sink_mode,
+    ...(row.coordination ? { coordination: JSON.parse(row.coordination) as CoordinationSpec } : {}),
     createdAt: row.created_at, updatedAt: row.updated_at,
   };
 }
@@ -145,7 +148,7 @@ export class RunStore {
           budget_cap_usd REAL NOT NULL, spent_usd REAL NOT NULL DEFAULT 0, reserved_usd REAL NOT NULL DEFAULT 0,
           outputs TEXT NOT NULL DEFAULT '{}', error TEXT, trigger TEXT NOT NULL, rebuilt_from TEXT REFERENCES runs(id),
           use_cache INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
-          sink_mode TEXT NOT NULL DEFAULT 'execute'
+          sink_mode TEXT NOT NULL DEFAULT 'execute', coordination TEXT
         );
         CREATE INDEX IF NOT EXISTS runs_state_id ON runs(state, id);
         CREATE TABLE IF NOT EXISTS run_nodes (
@@ -179,6 +182,7 @@ export class RunStore {
         db.query("UPDATE legacy_sequences SET value=? WHERE name='events'").run(eventMax);
       }
       ensureColumn(db, "runs", "sink_mode", "TEXT NOT NULL DEFAULT 'execute'");
+      ensureColumn(db, "runs", "coordination", "TEXT");
       ensureColumn(db, "events", "run_id", "TEXT");
       db.exec("CREATE INDEX IF NOT EXISTS events_run ON events(run_id, seq)");
     }).immediate();
@@ -202,14 +206,21 @@ export class RunStore {
       const previous = options.rebuiltFrom ? this.get(options.rebuiltFrom) : undefined;
       if (previous && (previous.line !== plan.line || !runTerminalStates.has(previous.state))) this.invalidState(previous, "rebuild");
       const cap = budgetCap(plan, options.budgetCapUsd, previous?.budgetCapUsd);
+      const coordination = options.coordination ?? plan.coordination;
+      if (coordination && (!Number.isSafeInteger(coordination.maxRounds) || coordination.maxRounds < 1
+        || !Number.isSafeInteger(coordination.maxSteps) || coordination.maxSteps < 1
+        || !Number.isFinite(coordination.budgetUsd) || coordination.budgetUsd < 0 || coordination.budgetUsd > cap)) {
+        throw new FactoryError("RUN_BUDGET_INVALID", "协作包络预算或边界超出 run 上限", { runId: plan.line, budgetUsd: coordination.budgetUsd, capUsd: cap });
+      }
       const id = this.ids.new("r");
       const now = this.now();
       this.db.query(`
         INSERT INTO runs (id, line, epoch, state, plan, plan_digest, inputs, variants,
-                          budget_cap_usd, trigger, rebuilt_from, use_cache, created_at, updated_at, sink_mode)
-        VALUES (?, ?, ?, 'PENDING', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                           budget_cap_usd, trigger, rebuilt_from, use_cache, created_at, updated_at, sink_mode, coordination)
+        VALUES (?, ?, ?, 'PENDING', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(id, plan.line, plan.epoch, wire, digest, canonicalJson(inputs), canonicalJson(variants),
-        cap, canonicalJson(trigger), options.rebuiltFrom ?? null, Number(options.useCache ?? true), now, now, sinkMode);
+        cap, canonicalJson(trigger), options.rebuiltFrom ?? null, Number(options.useCache ?? true), now, now, sinkMode,
+        coordination ? canonicalJson(coordination) : null);
       const insert = this.db.query(`
         INSERT INTO run_nodes (run_id, node_id, ord, state, updated_at)
         VALUES (?, ?, ?, 'WAITING', ?)
@@ -217,6 +228,7 @@ export class RunStore {
       plan.nodes.forEach((node, ordinal) => insert.run(id, node.id, ordinal, now));
       this.event(id, "run.created", {
         line: plan.line, epoch: plan.epoch, plan_digest: digest, inputs, budget_cap_usd: cap, trigger,
+        ...(coordination ? { coordination } : {}),
       }, now);
       return this.get(id);
     }).immediate();
@@ -623,15 +635,51 @@ export class RunStore {
     let seq = Math.max(current, maximum) + 1;
     const eventId = this.ids.new("ev");
     const insert = insertIgnore(dialect, "events", ["seq", "id", "at", "kind", "data", "run_id"], ["seq"], ["?", "?", "?", "?", "?", "?"]);
-    const payload = canonicalJson(data);
+    const row = this.db.query<{ coordination: string | null; trigger: string; line: string }>("SELECT coordination,trigger,line FROM runs WHERE id=?").get(runId);
+    let coordination: CoordinationSpec | undefined;
+    if (row?.coordination) {
+      try { coordination = JSON.parse(row.coordination) as CoordinationSpec; } catch { coordination = undefined; }
+    }
+    const payload = canonicalJson(coordination
+      ? { ...data, coordination_id: runId, context_ref: coordination.contextRef }
+      : data);
     for (let attempt = 0; attempt < 32; attempt += 1) {
       this.db.query("UPDATE legacy_sequences SET value=? WHERE name=?").run(seq, "events");
       this.db.query(insert).run(seq, eventId, at, kind, payload, runId);
       const existing = this.db.query<{ id: string; run_id: string }>("SELECT id,run_id FROM events WHERE seq=?").get(seq);
-      if (!existing || existing.id === eventId) return;
+      if (!existing || existing.id === eventId) {
+        if (coordination && (kind === "run.created" || kind === "run.state")) {
+          const terminal = data.to === "SUCCEEDED" ? "collaboration.completed" : data.to === "FAILED" ? "collaboration.failed" : data.to === "CANCELLED" ? "collaboration.cancelled" : undefined;
+          if (kind === "run.created" || terminal) {
+            let trigger: JsonObject = {};
+            try { trigger = JSON.parse(row?.trigger ?? "{}"); } catch { trigger = {}; }
+            this.coordinationEvent(terminal ?? "collaboration.started", {
+              coordination_id: runId, context_ref: coordination.contextRef, run_id: runId, line: row?.line ?? "",
+              ...(typeof trigger.objective_id === "string" ? { objective_id: trigger.objective_id } : {}),
+              ...(typeof trigger.cycle_id === "string" ? { cycle_id: trigger.cycle_id } : {}),
+              ...(terminal ? { state: data.to } : {}),
+            }, at);
+          }
+        }
+        return;
+      }
       seq += 1;
     }
     throw new FactoryError("RUN_STATE_INVALID", "无法分配唯一 run event 序号", { runId });
+  }
+
+  private coordinationEvent(type: string, data: JsonObject, at: string): void {
+    try {
+      const sequence = this.db.query<{ value: number }>("SELECT value FROM business_sequences WHERE name=?").get("business_events");
+      if (!sequence) return;
+      const maximum = Number(this.db.query<{ value: number }>("SELECT COALESCE(MAX(seq),0) AS value FROM business_events").get()?.value ?? 0);
+      const next = Math.max(Number(sequence.value), maximum) + 1;
+      this.db.query("UPDATE business_sequences SET value=? WHERE name=?").run(next, "business_events");
+      this.db.query("INSERT INTO business_events(seq,id,type,data,created_at) VALUES (?,?,?,?,?)")
+        .run(next, this.ids.new("evt"), type, canonicalJson(data), at);
+    } catch {
+      // Legacy-only databases may not have the business event journal.
+    }
   }
 
   private nodeEvent(node: RunNode, state: NodeState, jobId: string | null, at: string, cacheHit = node.cacheHit): void {

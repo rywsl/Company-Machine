@@ -38,6 +38,7 @@ type PlanDocument = {
       in?: Record<string, string | { via?: unknown }>;
     }>;
     keep?: string[];
+    coordination?: Record<string, unknown>;
   };
 };
 
@@ -186,6 +187,12 @@ export function compilePlan(snapshot: Snapshot, document: unknown, options: {
   if (bounds.max_steps !== undefined && expanded > bounds.max_steps) add("PLAN_BOUNDS", "steps", `展开 ${expanded} 步，超过 max_steps ${bounds.max_steps}`);
   const need = planCost(compiled);
   const remaining = options.remainingUsd ?? run.budgetCapUsd - run.spentUsd - run.reservedUsd;
+  if (compiled.coordination && expanded > compiled.coordination.maxSteps) {
+    add("PLAN_BOUNDS", "coordination.max_steps", `展开 ${expanded} 步，超过协作上限 ${compiled.coordination.maxSteps} 步`);
+  }
+  if (compiled.coordination && exceedsPlanBudget(compiled.coordination.budgetUsd, remaining)) {
+    add("PLAN_BUDGET", "coordination.budget_usd", `需要 ${compiled.coordination.budgetUsd} USD，超过 Run 剩余预算 ${remaining} USD`);
+  }
   if (bounds.budget_usd !== undefined && exceedsPlanBudget(need, bounds.budget_usd)) add("PLAN_BUDGET", "budget", `需要 ${need} USD，超过 planner 上限 ${bounds.budget_usd} USD`);
   if (!options.deferRunBudget && exceedsPlanBudget(need, remaining)) add("PLAN_BUDGET", "budget", `需要 ${need} USD，超过 Run 剩余预算 ${remaining} USD`);
   return finish(diagnostics.length ? null : new RunPlan({ ...compiled, line: run.line }), resolutions);

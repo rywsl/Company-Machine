@@ -148,6 +148,7 @@ Kiri 厂长验收必须在 Linux 进程中执行。验收前用 `MAO_CONTAINER_R
 | `backend/tests/async-server.test.ts` | Promise-only async server 的业务系统、项目、Talk、Foreman、平台备份、异步入站和幂等运行 HTTP 路由闭环 |
 | `backend/tests/async-security.test.ts` | Promise-only async 控制面 Bearer 身份认证、CSRF 写请求约束、公开 Ingress、业务系统范围隔离及 Run 证据的项目范围和凭据边界 |
 | `backend/tests/objective-authority.test.ts` | 工位契约和目标授权、密钥拒绝、恢复泵生成只读发现资产、事件水位、跨连接预算竞争和 UTC 日界 |
+| `backend/tests/objective-rules.test.ts` | 目标规则的有限事实求值、成功率阈值、预算请求创建和事件去重 |
 | `backend/tests/objective-source-closure.test.ts` | 远程目标历史的 CAS、冻结 Registry 和 Vault 引用校验，隔离源读取配置与目标配置 |
 | `backend/tests/objective-source-release.test.ts` | 远程目标源端释放、暂停及未收尾检查、移交标识重放、并发放行和独立目标恢复代次 |
 | `backend/tests/job-evidence-assets.test.ts` | 工位证据资产登记和读取、Job Gate 封存与物料引用、重复登记、密钥与缺引用拒绝 |

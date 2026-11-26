@@ -2,7 +2,7 @@ import type { AsyncStateDatabase } from "../state-database";
 import { FactoryError } from "./errors";
 import { advanceLegacyEventSequence, insertLegacyEvent, seedLegacyEventSequence } from "./event-sequence";
 import { canonicalJson, digestBytes, utcIso, type Clock, type IdSource } from "./foundation";
-import { RunPlan } from "./runplan";
+import { RunPlan, type CoordinationSpec } from "./runplan";
 import type { Job } from "./jobs";
 import type { NodeState, Run, RunEvent, RunNode, RunState } from "./runs";
 import { attachedPlanNodes } from "./dynamic-plan";
@@ -13,7 +13,7 @@ type JsonObject = Record<string, unknown>;
 type RunRow = {
   id: string; line: string; epoch: string; state: RunState; plan_digest: string; inputs: string; variants: string;
   budget_cap_usd: number; spent_usd: number; reserved_usd: number; outputs: string; error: string | null;
-  trigger: string; rebuilt_from: string | null; use_cache: number | string | boolean; sink_mode: "execute" | "dry-run";
+  trigger: string; rebuilt_from: string | null; use_cache: number | string | boolean; sink_mode: "execute" | "dry-run"; coordination: string | null;
   created_at: string; updated_at: string;
 };
 type NodeRow = {
@@ -22,7 +22,7 @@ type NodeRow = {
 };
 type RunOptions = {
   inputs: Record<string, string | readonly string[]>; variants?: Record<string, string>; budgetCapUsd?: number;
-  trigger?: JsonObject; rebuiltFrom?: string; useCache?: boolean; sinkMode?: "execute" | "dry-run";
+  trigger?: JsonObject; rebuiltFrom?: string; useCache?: boolean; sinkMode?: "execute" | "dry-run"; coordination?: CoordinationSpec;
 };
 
 type NodePatch = { params?: JsonObject; reservedUsd?: number; jobId?: string };
@@ -65,6 +65,7 @@ function decodeRun(row: RunRow): Run {
     spentUsd: Number(row.spent_usd), reservedUsd: Number(row.reserved_usd), outputs: JSON.parse(row.outputs),
     error: row.error === null ? null : JSON.parse(row.error), trigger: JSON.parse(row.trigger), rebuiltFrom: row.rebuilt_from,
     useCache: row.use_cache === true || row.use_cache === 1 || row.use_cache === "1", sinkMode: row.sink_mode,
+    ...(row.coordination ? { coordination: JSON.parse(row.coordination) as CoordinationSpec } : {}),
     createdAt: row.created_at, updatedAt: row.updated_at,
   };
 }
@@ -115,7 +116,7 @@ export class AsyncRunRepository {
         budget_cap_usd REAL NOT NULL, spent_usd REAL NOT NULL DEFAULT 0, reserved_usd REAL NOT NULL DEFAULT 0,
         outputs TEXT NOT NULL DEFAULT '{}', error TEXT, trigger TEXT NOT NULL, rebuilt_from TEXT,
         use_cache INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
-        sink_mode TEXT NOT NULL DEFAULT 'execute'
+        sink_mode TEXT NOT NULL DEFAULT 'execute', coordination TEXT
       );
       CREATE TABLE IF NOT EXISTS run_nodes (
         run_id TEXT NOT NULL, node_id TEXT NOT NULL, ord INTEGER NOT NULL, state TEXT NOT NULL, job_id TEXT,
@@ -142,7 +143,8 @@ export class AsyncRunRepository {
     }
     const sinkModeDefinition = this.db.dialect === "mysql" ? "VARCHAR(255) NOT NULL DEFAULT 'execute'" : "TEXT NOT NULL DEFAULT 'execute'";
     for (const [table, column, definition] of [
-      ["runs", "sink_mode", sinkModeDefinition], ["events", "run_id", this.db.dialect === "mysql" ? "VARCHAR(255)" : "TEXT"],
+      ["runs", "sink_mode", sinkModeDefinition], ["runs", "coordination", this.db.dialect === "mysql" ? "LONGTEXT" : "TEXT"],
+      ["events", "run_id", this.db.dialect === "mysql" ? "VARCHAR(255)" : "TEXT"],
     ] as const) {
       try { await this.db.exec(`ALTER TABLE ${assertIdentifier(table, "table")} ADD COLUMN ${assertIdentifier(column, "column")} ${definition}`); }
       catch (error) { if (!/duplicate column|column .* already exists|duplicate field/i.test(errorText(error))) throw error; }
@@ -186,6 +188,12 @@ export class AsyncRunRepository {
     if (sinkMode !== "execute" && sinkMode !== "dry-run") throw new FactoryError("RUN_INPUT_INVALID", "sinkMode 不合法", { sinkMode });
     const cap = options.budgetCapUsd ?? plan.budgetCapUsd;
     if (cap === null || cap === undefined || !Number.isFinite(cap) || cap < 0 || (plan.budgetCapUsd !== null && cap > plan.budgetCapUsd)) throw new FactoryError("RUN_BUDGET_INVALID", "run 预算不合法", { capUsd: cap });
+    const coordination = options.coordination ?? plan.coordination;
+    if (coordination && (!Number.isSafeInteger(coordination.maxRounds) || coordination.maxRounds < 1
+      || !Number.isSafeInteger(coordination.maxSteps) || coordination.maxSteps < 1
+      || !Number.isFinite(coordination.budgetUsd) || coordination.budgetUsd < 0 || coordination.budgetUsd > cap)) {
+      throw new FactoryError("RUN_BUDGET_INVALID", "协作包络预算或边界超出 run 上限", { line: plan.line, budgetUsd: coordination.budgetUsd, capUsd: cap });
+    }
     const wire = canonicalJson(plan.toJSON());
     const digest = digestBytes(new TextEncoder().encode(wire));
     return this.db.transaction(async (db) => {
@@ -193,10 +201,12 @@ export class AsyncRunRepository {
       if (previous && (previous.line !== plan.line || !["SUCCEEDED", "FAILED", "CANCELLED"].includes(previous.state))) throw new FactoryError("RUN_STATE_INVALID", "只能从终态 run 重建", { runId: previous.id });
       const id = this.ids.new("r");
       const now = this.now();
-      await db.query("INSERT INTO runs (id,line,epoch,state,plan,plan_digest,inputs,variants,budget_cap_usd,trigger,rebuilt_from,use_cache,created_at,updated_at,sink_mode) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
-        .run(id, plan.line, plan.epoch, "PENDING", wire, digest, canonicalJson(inputs), canonicalJson(variants), cap, canonicalJson(options.trigger ?? { on: "manual", by: "" }), options.rebuiltFrom ?? null, Number(options.useCache ?? true), now, now, sinkMode);
+      await db.query("INSERT INTO runs (id,line,epoch,state,plan,plan_digest,inputs,variants,budget_cap_usd,trigger,rebuilt_from,use_cache,created_at,updated_at,sink_mode,coordination) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+        .run(id, plan.line, plan.epoch, "PENDING", wire, digest, canonicalJson(inputs), canonicalJson(variants), cap, canonicalJson(options.trigger ?? { on: "manual", by: "" }), options.rebuiltFrom ?? null, Number(options.useCache ?? true), now, now, sinkMode,
+          coordination ? canonicalJson(coordination) : null);
       for (const [ord, node] of plan.nodes.entries()) await db.query("INSERT INTO run_nodes(run_id,node_id,ord,state,updated_at) VALUES (?,?,?,'WAITING',?)").run(id, node.id, ord, now);
-      await this.event(db, id, "run.created", { line: plan.line, epoch: plan.epoch, plan_digest: digest, inputs, budget_cap_usd: cap, trigger: options.trigger ?? { on: "manual", by: "" } }, now);
+      await this.event(db, id, "run.created", { line: plan.line, epoch: plan.epoch, plan_digest: digest, inputs, budget_cap_usd: cap, trigger: options.trigger ?? { on: "manual", by: "" },
+        ...(coordination ? { coordination } : {}) }, now);
       return this.getWith(db, id);
     });
   }
@@ -482,6 +492,41 @@ export class AsyncRunRepository {
 
   private async event(db: AsyncStateDatabase, runId: string, kind: string, data: JsonObject, at: string): Promise<void> {
     await db.query(advanceLegacyEventSequence).run();
-    await db.query(insertLegacyEvent).run(this.ids.new("event"), at, kind, null, canonicalJson(data), runId);
+    const row = await db.query<{ coordination: string | null; trigger: string; line: string }>("SELECT coordination,trigger,line FROM runs WHERE id=?").get(runId);
+    let coordination: CoordinationSpec | undefined;
+    if (row?.coordination) {
+      try { coordination = JSON.parse(row.coordination) as CoordinationSpec; } catch { coordination = undefined; }
+    }
+    await db.query(insertLegacyEvent).run(this.ids.new("event"), at, kind, null,
+      canonicalJson(coordination ? { ...data, coordination_id: runId, context_ref: coordination.contextRef } : data), runId);
+    if (coordination && (kind === "run.created" || kind === "run.state")) {
+      const terminal = data.to === "SUCCEEDED" ? "collaboration.completed" : data.to === "FAILED" ? "collaboration.failed" : data.to === "CANCELLED" ? "collaboration.cancelled" : undefined;
+      if (kind === "run.created" || terminal) {
+        let trigger: JsonObject = {};
+        try { trigger = JSON.parse(row?.trigger ?? "{}"); } catch { trigger = {}; }
+        await this.coordinationEvent(db, terminal ?? "collaboration.started", {
+          coordination_id: runId, context_ref: coordination.contextRef, run_id: runId, line: row?.line ?? "",
+          ...(typeof trigger.objective_id === "string" ? { objective_id: trigger.objective_id } : {}),
+          ...(typeof trigger.cycle_id === "string" ? { cycle_id: trigger.cycle_id } : {}),
+          ...(terminal ? { state: data.to } : {}),
+        }, at);
+      }
+    }
+  }
+
+  private async coordinationEvent(db: AsyncStateDatabase, type: string, data: JsonObject, at: string): Promise<void> {
+    try {
+      const sequence = await db.query<{ value: number | string | bigint }>("SELECT value FROM business_sequences WHERE name='business_events'").get();
+      if (!sequence) return;
+      const maximum = Number((await db.query<{ value: number | string | bigint }>("SELECT COALESCE(MAX(seq),0) AS value FROM business_events").get())?.value ?? 0);
+      const next = Math.max(Number(sequence.value), maximum) + 1;
+      await db.query("UPDATE business_sequences SET value=? WHERE name='business_events'").run(next);
+      await db.query("INSERT INTO business_events(seq,id,type,data,created_at) VALUES (?,?,?,?,?)")
+        .run(next, this.ids.new("event"), type, canonicalJson(data), at);
+    } catch (error) {
+      const detail = error && typeof error === "object" && "detail" in error ? (error as { detail?: { reason?: unknown } }).detail?.reason : undefined;
+      if (/no such table|does not exist|unknown table|unknown column|business_sequences|business_events/i.test(String(detail ?? error))) return;
+      throw error;
+    }
   }
 }

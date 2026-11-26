@@ -291,6 +291,23 @@ class ReferenceFactsBuilder {
         this.add("line", key);
         const budget = record(spec.budget).cap_usd;
         if (typeof budget === "number") this.add("line_budget", key, budget);
+        const coordination = record(spec.coordination);
+        if (Object.keys(coordination).length) {
+          const implementation = record(coordination.implementation);
+          this.add("line_coordination", key, String(coordination.context_ref ?? "").trim(), Number(coordination.max_rounds),
+            Number(coordination.max_steps), Number(coordination.budget_usd), String(implementation.id ?? "").trim(), String(implementation.version ?? "").trim());
+          for (const participant of array(coordination.participants)) {
+            const item = record(participant);
+            if (typeof item.step === "string") this.add("coordination_participant", key, item.step, String(item.role ?? ""));
+            if (typeof item.station === "string") {
+              reference(item.station, "Station", "coordination.participants", "coordination.participant.station");
+              this.add("coordination_participant_station", key, item.station, String(item.role ?? ""));
+            }
+          }
+          if (typeof coordination.result === "string") this.add("coordination_result", key, coordination.result);
+          for (const event of strings(coordination.events)) this.add("coordination_event", key, event);
+          locate("coordination");
+        }
         locate("budget");
         const io = record(spec.interface);
         for (const [port, definition] of Object.entries(record(io.inputs))) {
