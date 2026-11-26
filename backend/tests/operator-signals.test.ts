@@ -32,6 +32,20 @@ describe("Operator signals", () => {
     }))).toMatchObject({ type: "operator.signal", metadata: { kind: "permission_request" } });
   });
 
+  test("keeps a text-only Foreman reply open for a later action", () => {
+    const store = new SqliteStore(":memory:");
+    const signal = store.enqueueOperatorSignal({
+      runId: "run-text", unitRunId: "unit-text", unitId: "unit", businessSystemId: "system", kind: "resource_request",
+      severity: "blocking", summary: "需要项目工具", refs: [], source: "platform", requiresAction: true, dedupeKey: "text-only-action",
+    });
+    expect(store.claimForemanMessage(signal.envelope.id)?.status).toBe("claimed");
+    store.finishForemanTurn(signal.envelope.id, { businessStatus: "no_change", businessReason: "仅回复了说明" });
+    expect(store.getActionRequest(`action:${signal.signal.id}`)).toMatchObject({ status: "waiting_human" });
+    expect(store.getActionReceipt(`action:${signal.signal.id}`)).toMatchObject({ outcome: "no_change", reason: "仅回复了说明" });
+    expect(store.listOperatorSignals("system")[0]?.status).toBe("acknowledged");
+    store.close();
+  });
+
   test("applies a sync sandbox grant and requeues the waiting UnitRun", () => {
     const store = new SqliteStore(":memory:");
     const system = store.createBusinessSystem({ name: "Grant system" });
@@ -51,5 +65,29 @@ describe("Operator signals", () => {
     expect(applied.revision.configuration).toMatchObject({ sandboxGrant: { runAs: "root", readOnly: false } });
     expect(store.getUnitRun(run.id, unitRun.id)).toMatchObject({ status: "queued", error: undefined });
     expect(store.listOperatorSignals(system.id)).toMatchObject([{ status: "resolved" }]);
+  });
+
+  test("preflights a sandbox grant before activating a revision when the Operator has no image", () => {
+    const store = new SqliteStore(":memory:");
+    const system = store.createBusinessSystem({ name: "Preflight system" });
+    store.saveHarnessProfile({ runtime: "claude-code", role: "operator", baseUrl: "", model: "fixture", mode: "session" });
+    const unit = store.createBusinessUnit({ id: "preflight-operator", businessSystemId: system.id, kind: "operator", name: "Operator", harnessRuntime: "claude-code", status: "ready", metadata: {} });
+    const run = store.createBusinessRun(system.id, "manual", {}, [], true)!;
+    const unitRun = store.listUnitRuns(run.id)[0]!;
+    store.db.query("UPDATE unit_runs SET status='waiting_resources',error='waiting-foreman-action' WHERE id=?").run(unitRun.id);
+    const signal = store.enqueueOperatorSignal({
+      runId: run.id, unitRunId: unitRun.id, unitId: unit.id, businessSystemId: system.id, kind: "permission_request",
+      severity: "blocking", summary: "需要 root", refs: [], source: "platform", requiresAction: true, dedupeKey: "preflight-signal",
+    });
+    const result = new RuntimeRevisionStore(store).grantOperatorPermission({
+      businessSystemId: system.id, targetId: unit.id, signalId: signal.signal.id,
+      grant: { runAs: "root", linuxCapabilities: ["CAP_CHOWN"] }, scope: "queued",
+    });
+    expect(result).toMatchObject({ needsHuman: true, state: "needs_human" });
+    expect(store.db.query("SELECT COUNT(*) AS count FROM runtime_permission_grants").get()).toMatchObject({ count: 0 });
+    expect(store.getUnitRun(run.id, unitRun.id)).toMatchObject({ status: "waiting_resources", error: "SANDBOX_GRANT_UNSUPPORTED" });
+    expect(store.listHumanActionCards().find((card) => card.kind === "capability_resolution")).toBeDefined();
+    expect(store.getActionReceipt(`action:${signal.signal.id}`)).toMatchObject({ outcome: "no_change" });
+    store.close();
   });
 });

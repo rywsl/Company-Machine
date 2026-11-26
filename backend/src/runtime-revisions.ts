@@ -136,6 +136,13 @@ export interface RuntimePermissionGrant {
   createdAt: string;
 }
 
+export interface CapabilityResolutionRequired {
+  needsHuman: true;
+  state: "needs_human";
+  cardId: string;
+  actionRequestId?: string;
+}
+
 export interface ImprovementRequest {
   id: string;
   businessSystemId: string;
@@ -164,6 +171,15 @@ function parseList(value: unknown): string[] {
   if (typeof value !== "string") return [];
   try { const parsed = JSON.parse(value); return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : []; }
   catch { return []; }
+}
+
+function operatorProfileWithoutImage(store: SqliteStore, target: { harnessRuntime?: string }): { id: string; image?: string } | undefined {
+  const profiles = store.listHarnessProfiles().filter((profile) => profile.role === "operator");
+  const normalized = target.harnessRuntime?.trim().replace(/^OperatorRuntime:/i, "").replace(/@[0-9]+$/, "").toLowerCase();
+  const selected = target.harnessRuntime
+    ? profiles.find((profile) => profile.id === `operator:${normalized}` || profile.runtime.toLowerCase() === normalized)
+    : profiles.length === 1 ? profiles[0] : undefined;
+  return selected ? { id: selected.id, image: selected.image } : undefined;
 }
 
 /** Durable Foreman-controlled revisions while preserving one business Machine or Operator node. */
@@ -295,6 +311,24 @@ export class RuntimeRevisionStore {
     dispatchRunIds: string[];
     interrupted: Array<{ runId: string; unitRunId: string; sessionId: string }>;
   } {
+    const businessSystemId = String(input.businessSystemId ?? input.business_system_id ?? "");
+    const targetId = String(input.targetId ?? input.target_id ?? "");
+    const target = this.store.getBusinessUnit(targetId);
+    const grant = validateOperatorSandboxGrant(input.grant ?? input.permissionRequest ?? input.permission_request);
+    if (target && target.businessSystemId === businessSystemId && target.kind === "operator" && Object.keys(grant).length > 0) {
+      const profile = operatorProfileWithoutImage(this.store, target);
+      if (profile && !profile.image) {
+        const signalId = typeof (input.signalId ?? input.signal_id) === "string" ? String(input.signalId ?? input.signal_id) : undefined;
+        const signal = signalId
+          ? this.store.listOperatorSignals(businessSystemId, 500).find((item) => item.id === signalId)
+          : this.store.listOperatorSignals(businessSystemId, 500).reverse().find((item) => item.kind === "permission_request" && item.unitId === targetId);
+        const unitRunId = typeof (input.unitRunId ?? input.unit_run_id) === "string" ? String(input.unitRunId ?? input.unit_run_id) : signal?.unitRunId;
+        if (unitRunId) {
+          const card = this.store.prepareCapabilityResolution({ businessSystemId, targetId, unitRunId, signalId: signal?.id, profileId: profile.id, projectId: target.projectId, grant });
+          if (card) return { needsHuman: true, state: "needs_human", cardId: card.id, actionRequestId: typeof card.payload.source_action_id === "string" ? card.payload.source_action_id : undefined } as any;
+        }
+      }
+    }
     return this.store.db.transaction(() => {
       const businessSystemId = String(input.businessSystemId ?? input.business_system_id ?? "");
       const targetId = String(input.targetId ?? input.target_id ?? "");

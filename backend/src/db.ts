@@ -16,6 +16,10 @@ import { claimOfflineGraphPlan, graphShadowDeclarations, prepareOfflineGraphPlan
 import { resolveOperatorBinding } from "./operator-binding";
 import type {
   Artifact,
+  ActionReceipt,
+  ActionReceiptOutcome,
+  ActionRequest,
+  ActionRequestStatus,
   BusinessSystem,
   BusinessConversion,
   BusinessRun,
@@ -34,6 +38,7 @@ import type {
   OperatorSignalSeverity,
 } from "./models";
 import { validateOperatorSandboxGrant } from "./runtime-revisions";
+import { humanActionClaimTimeoutSeconds, humanActionCardTtlSeconds, redactHumanActionText, type HumanActionCard, type HumanActionCardKind } from "./human-action-cards";
 
 export const BUSINESS_RECORD_SCHEMA = "mao.business-record/1";
 
@@ -209,6 +214,26 @@ export class SqliteStore {
         unit_run_id TEXT, actor TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS secret_audit_request ON secret_audit(request_id, created_at, id);
+      CREATE TABLE IF NOT EXISTS human_action_cards (
+        id TEXT PRIMARY KEY, correlation_id TEXT, kind TEXT NOT NULL, status TEXT NOT NULL,
+        business_system_id TEXT, project_id TEXT, source_ref TEXT,
+        title TEXT NOT NULL, summary TEXT NOT NULL, detail TEXT,
+        payload TEXT NOT NULL DEFAULT '{}', answer_schema TEXT NOT NULL DEFAULT '{}',
+        idempotency_key TEXT NOT NULL UNIQUE, claim_token TEXT, claimed_by TEXT,
+        answer TEXT, answered_by TEXT, expires_at TEXT, claim_expires_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS human_action_cards_status ON human_action_cards(status, created_at, id);
+      CREATE TABLE IF NOT EXISTS human_action_answers (
+        id TEXT PRIMARY KEY, card_id TEXT NOT NULL, claim_token TEXT NOT NULL,
+        answer TEXT NOT NULL, answered_by TEXT NOT NULL, created_at TEXT NOT NULL,
+        UNIQUE(card_id, claim_token)
+      );
+      CREATE TABLE IF NOT EXISTS validator_runs (
+        id TEXT PRIMARY KEY, validator_id TEXT NOT NULL, request_id TEXT NOT NULL,
+        card_id TEXT, status TEXT NOT NULL, verification_digest TEXT, reason TEXT,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS validator_runs_request ON validator_runs(request_id, created_at, id);
       CREATE TABLE IF NOT EXISTS harness_profiles (
         id TEXT PRIMARY KEY, runtime TEXT NOT NULL, role TEXT NOT NULL, base_url TEXT NOT NULL,
         model TEXT NOT NULL, mode TEXT NOT NULL, execution_mode TEXT, image TEXT, network TEXT, secret_ref TEXT,
@@ -247,6 +272,17 @@ export class SqliteStore {
         permission_request TEXT, refs TEXT NOT NULL DEFAULT '[]', source TEXT NOT NULL, requires_action INTEGER NOT NULL DEFAULT 0,
         dedupe_key TEXT NOT NULL UNIQUE, status TEXT NOT NULL DEFAULT 'queued', foreman_inbox_id TEXT,
         created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS action_requests (
+        id TEXT PRIMARY KEY, correlation_id TEXT, source TEXT NOT NULL, source_id TEXT NOT NULL,
+        run_id TEXT, unit_run_id TEXT, foreman_inbox_id TEXT, kind TEXT NOT NULL,
+        summary TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '{}', status TEXT NOT NULL,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+        UNIQUE(source, source_id)
+      );
+      CREATE TABLE IF NOT EXISTS action_receipts (
+        id TEXT PRIMARY KEY, correlation_id TEXT, action_id TEXT NOT NULL UNIQUE, outcome TEXT NOT NULL,
+        result TEXT NOT NULL DEFAULT '{}', reason TEXT, created_at TEXT NOT NULL
       );
       -- The legacy factory database already owns foreman_sessions with a
       -- different schema. Keep that table available to the legacy status and
@@ -336,6 +372,8 @@ export class SqliteStore {
       CREATE INDEX IF NOT EXISTS foreman_outbox_status ON foreman_outbox(status, created_at, id);
       CREATE INDEX IF NOT EXISTS foreman_outbox_message ON foreman_outbox(message_id);
       CREATE INDEX IF NOT EXISTS operator_foreman_signals_unit ON operator_foreman_signals(unit_run_id, created_at, id);
+      CREATE INDEX IF NOT EXISTS action_requests_status ON action_requests(status, created_at, id);
+      CREATE INDEX IF NOT EXISTS action_requests_unit ON action_requests(unit_run_id, updated_at, id);
       CREATE INDEX IF NOT EXISTS business_units_system ON business_units(business_system_id, kind, created_at, id);
       CREATE INDEX IF NOT EXISTS business_runs_system ON business_runs(business_system_id, created_at, id);
       CREATE INDEX IF NOT EXISTS unit_runs_run ON unit_runs(run_id, status, created_at, id);
@@ -406,6 +444,11 @@ export class SqliteStore {
     this.addColumnIfMissing("foreman_outbox", "business_reason", "TEXT");
     this.addColumnIfMissing("foreman_outbox", "queue_seq", "INTEGER");
     this.addColumnIfMissing("foreman_outbox", "claim_token", "TEXT");
+    this.addColumnIfMissing("human_action_cards", "correlation_id", "TEXT");
+    this.addColumnIfMissing("human_action_cards", "expires_at", "TEXT");
+    this.addColumnIfMissing("human_action_cards", "claim_expires_at", "TEXT");
+    this.addColumnIfMissing("action_requests", "correlation_id", "TEXT");
+    this.addColumnIfMissing("action_receipts", "correlation_id", "TEXT");
     this.addColumnIfMissing("operator_foreman_signals", "permission_request", "TEXT");
     this.backfillForemanQueueSequence();
     const queueMax = Number(this.db.query<{ value: number }>("SELECT COALESCE(MAX(queue_seq),0) AS value FROM foreman_outbox").get()?.value ?? 0);
@@ -1032,7 +1075,7 @@ export class SqliteStore {
   }
 
   /** Resumes an Operator that paused while waiting for a Foreman capability action. */
-  resumeForemanAction(runId: string, unitRunId: string): BusinessRun | undefined {
+  resumeForemanAction(runId: string, unitRunId: string, foremanInboxId?: string): BusinessRun | undefined {
     return this.db.transaction(() => {
       const run = this.getBusinessRun(runId);
       const unitRun = this.getUnitRun(runId, unitRunId);
@@ -1040,9 +1083,25 @@ export class SqliteStore {
       const timestamp = this.timestamp();
       this.db.query("UPDATE unit_runs SET status='queued', session_id=NULL, outputs='[]', error=NULL, updated_at=? WHERE id=? AND run_id=? AND status='waiting_resources'").run(timestamp, unitRunId, runId);
       this.db.query("UPDATE business_runs SET status='queued', updated_at=? WHERE id=?").run(timestamp, runId);
+      if (foremanInboxId) {
+        this.db.query("UPDATE operator_foreman_signals SET status='resolved',updated_at=? WHERE run_id=? AND unit_run_id=? AND foreman_inbox_id=? AND status IN ('queued','acknowledged')")
+          .run(timestamp, runId, unitRunId, foremanInboxId);
+      }
       this.authorizeBusinessRunDispatch(runId);
       return this.getBusinessRun(runId);
     }).immediate();
+  }
+
+  recoverAppliedForemanActions(): void {
+    const rows = this.db.query<{ run_id: string; unit_run_id: string; foreman_inbox_id: string; action_id: string }>(`
+      SELECT action.run_id, action.unit_run_id, action.foreman_inbox_id, action.id AS action_id
+      FROM action_requests AS action
+      JOIN action_receipts AS receipt ON receipt.action_id=action.id AND receipt.outcome='applied'
+      JOIN unit_runs AS unit ON unit.id=action.unit_run_id AND unit.run_id=action.run_id
+      WHERE action.status='applied' AND unit.status='waiting_resources' AND unit.error='waiting-foreman-action'
+        AND action.foreman_inbox_id IS NOT NULL
+    `).all();
+    for (const row of rows) this.resumeForemanAction(row.run_id, row.unit_run_id, row.foreman_inbox_id);
   }
 
   listRecoverableBusinessRunIds(): string[] {
@@ -1917,6 +1976,14 @@ export class SqliteStore {
       this.db.query("INSERT INTO secret_requests (id,project_id,name,vault_ref,status,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)")
         .run(value.id, value.projectId, value.name, value.vaultRef, value.status, json(value.metadata), timestamp, timestamp);
       this.recordSecretAudit(value.id, "requested", "control", undefined, { name: value.name });
+      if (value.status === "requested") {
+        const cardAt = this.timestamp();
+        const cardPayload = { request_id: value.id, name: value.name, scope: value.metadata.scope };
+        const cardSchema = { type: "object", required: ["value"], properties: { value: { type: "secret" } } };
+        this.db.query("INSERT OR IGNORE INTO human_action_cards(id,kind,status,project_id,source_ref,title,summary,detail,payload,answer_schema,idempotency_key,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)")
+          .run(this.uuid(), "secret_request", "open", value.projectId, value.id, "项目资源待配置", `项目需要配置 ${value.name}`,
+            typeof value.metadata.purpose === "string" ? value.metadata.purpose : null, json(cardPayload), json(cardSchema), `secret-request:${value.id}`, cardAt, cardAt);
+      }
       return value;
     }).immediate();
   }
@@ -1976,6 +2043,62 @@ export class SqliteStore {
     return [...new Set(rows.map(({ run_id }) => run_id))];
   }
 
+  resumeCapabilityRun(unitRunId: string, actionId?: string): string[] {
+    return this.db.transaction(() => {
+      const row = this.db.query<{ run_id: string }>("SELECT run_id FROM unit_runs WHERE id=? AND status='waiting_resources' AND error='SANDBOX_GRANT_UNSUPPORTED'").get(unitRunId);
+      if (!row) return [];
+      const at = this.timestamp();
+      this.db.query("UPDATE unit_runs SET status='queued',session_id=NULL,error=NULL,updated_at=? WHERE id=? AND status='waiting_resources' AND error='SANDBOX_GRANT_UNSUPPORTED'").run(at, unitRunId);
+      this.db.query("UPDATE business_runs SET status='queued',updated_at=? WHERE id=? AND status IN ('running','failed')").run(at, row.run_id);
+      this.appendEvent("run.unit.resumed", { runId: row.run_id, unitRunId, reason: "human-capability-resolution" });
+      if (actionId) this.recordActionReceiptInTransaction(actionId, "applied", { action: "provision_trusted_image", unitRunId, dispatchRunIds: [row.run_id] }, undefined, at);
+      return [row.run_id];
+    }).immediate();
+  }
+
+  /** Applies a structured answer to a missing sandbox capability without entering the Foreman prompt. */
+  resolveCapabilityRun(unitRunId: string, action: string, grant?: unknown, actionId?: string): string[] {
+    return this.db.transaction(() => {
+      const row = this.db.query<{ run_id: string; business_system_id: string; unit_id: string }>(
+        "SELECT unit.run_id,run.business_system_id,unit.unit_id FROM unit_runs AS unit JOIN business_runs AS run ON run.id=unit.run_id WHERE unit.id=? AND unit.status='waiting_resources' AND unit.error='SANDBOX_GRANT_UNSUPPORTED'",
+      ).get(unitRunId);
+      if (!row) return [];
+      const at = this.timestamp();
+      if (action === "deny_and_adapt_operator") {
+        this.db.query("UPDATE unit_runs SET status='blocked',error='CAPABILITY_DENIED_ADAPT_OPERATOR',updated_at=? WHERE id=? AND status='waiting_resources' AND error='SANDBOX_GRANT_UNSUPPORTED'").run(at, unitRunId);
+        this.db.query("UPDATE business_units SET status='blocked',updated_at=? WHERE id=?").run(at, row.unit_id);
+        this.db.query("UPDATE business_runs SET status='failed',updated_at=? WHERE id=? AND status NOT IN ('completed','cancelled')").run(at, row.run_id);
+        this.appendEvent("run.unit.blocked", { runId: row.run_id, unitRunId, businessSystemId: row.business_system_id, error: "CAPABILITY_DENIED_ADAPT_OPERATOR" });
+        if (actionId) this.recordActionReceiptInTransaction(actionId, "applied", { action, unitRunId, result: "blocked" }, undefined, at);
+        return [];
+      }
+      if (action === "human_policy_change") {
+        this.appendEvent("capability.policy.change.requested", { runId: row.run_id, unitRunId, businessSystemId: row.business_system_id, unitId: row.unit_id, reason: "SANDBOX_GRANT_UNSUPPORTED" });
+        if (actionId) this.recordActionReceiptInTransaction(actionId, "applied", { action, unitRunId, result: "policy_change_requested" }, undefined, at);
+        return [];
+      }
+      if (action !== "narrow_grant") return [];
+      const narrowed = validateOperatorSandboxGrant(grant ?? {});
+      if (Object.keys(narrowed).length) throw new Error("CAPABILITY_NARROW_REQUIRES_NO_CONTAINER_GRANT");
+      const current = this.db.query<any>("SELECT * FROM runtime_revisions WHERE business_system_id=? AND target_kind='operator' AND target_id=? AND status='active' ORDER BY created_at DESC,id DESC LIMIT 1").get(row.business_system_id, row.unit_id);
+      const revisionId = this.uuid();
+      const controlId = this.uuid();
+      const summary = "Remove unsupported sandbox grant and continue with native Operator";
+      this.db.query("INSERT INTO runtime_revisions(id,business_system_id,target_kind,target_id,parent_revision_id,capabilities,configuration,patch_summary,patch_digest,created_by,status,created_at,activated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)")
+        .run(revisionId, row.business_system_id, "operator", row.unit_id, current?.id ?? null, "{}", "{}", summary, null, "human:capability-card", "active", at, at);
+      this.db.query("UPDATE runtime_revisions SET status='superseded' WHERE business_system_id=? AND target_kind='operator' AND target_id=? AND status='active' AND id<>?").run(row.business_system_id, row.unit_id, revisionId);
+      this.db.query("INSERT INTO runtime_control_requests(id,business_system_id,target_kind,target_id,revision_id,kind,scope,reason,status,created_by,created_at,applied_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
+        .run(controlId, row.business_system_id, "operator", row.unit_id, revisionId, "patch", "queued", summary, "applied", "human:capability-card", at, at);
+      this.db.query("UPDATE unit_runs SET status='queued',session_id=NULL,error=NULL,updated_at=? WHERE id=? AND status='waiting_resources' AND error='SANDBOX_GRANT_UNSUPPORTED'").run(at, unitRunId);
+      this.db.query("UPDATE business_runs SET status='queued',updated_at=? WHERE id=? AND status NOT IN ('completed','cancelled')").run(at, row.run_id);
+      this.authorizeBusinessRunDispatch(row.run_id);
+      this.appendEvent("runtime.control.applied", { id: controlId, businessSystemId: row.business_system_id, targetId: row.unit_id, revisionId, reason: summary, createdBy: "human:capability-card", dispatchRunIds: [row.run_id] });
+      this.appendEvent("run.unit.resumed", { runId: row.run_id, unitRunId, businessSystemId: row.business_system_id, reason: "human-capability-narrow-grant", revisionId });
+      if (actionId) this.recordActionReceiptInTransaction(actionId, "applied", { action, unitRunId, revisionId, dispatchRunIds: [row.run_id] }, undefined, at);
+      return [row.run_id];
+    }).immediate();
+  }
+
   private foremanEnvelopeFromRow(row: any): ForemanEnvelope {
     return {
       id: row.id,
@@ -2033,6 +2156,63 @@ export class SqliteStore {
     return rows.reverse().map((row: any) => this.operatorSignalFromRow(row));
   }
 
+  private actionRequestFromRow(row: any): ActionRequest {
+    return {
+      id: row.id, correlationId: row.correlation_id ?? `corr:${row.id}`, source: row.source, sourceId: row.source_id,
+      runId: row.run_id ?? undefined, unitRunId: row.unit_run_id ?? undefined,
+      foremanInboxId: row.foreman_inbox_id ?? undefined, kind: row.kind, summary: row.summary,
+      payload: parseJson(row.payload), status: row.status, createdAt: row.created_at, updatedAt: row.updated_at,
+    };
+  }
+
+  private actionReceiptFromRow(row: any): ActionReceipt {
+    return { id: row.id, actionId: row.action_id, correlationId: row.correlation_id ?? `corr:${row.action_id}`, outcome: row.outcome, result: parseJson(row.result), reason: row.reason ?? undefined, createdAt: row.created_at };
+  }
+
+  getActionRequest(id: string): ActionRequest | undefined {
+    const row = this.db.query("SELECT * FROM action_requests WHERE id=?").get(id);
+    return row ? this.actionRequestFromRow(row) : undefined;
+  }
+
+  getActionReceipt(actionId: string): ActionReceipt | undefined {
+    const row = this.db.query("SELECT * FROM action_receipts WHERE action_id=?").get(actionId);
+    return row ? this.actionReceiptFromRow(row) : undefined;
+  }
+
+  listActionRequests(status?: ActionRequestStatus): ActionRequest[] {
+    const rows = status
+      ? this.db.query("SELECT * FROM action_requests WHERE status=? ORDER BY created_at,id").all(status)
+      : this.db.query("SELECT * FROM action_requests ORDER BY created_at,id").all();
+    return rows.map((row: any) => this.actionRequestFromRow(row));
+  }
+
+  private ensureActionForSignal(signal: OperatorSignal, foremanInboxId: string, at: string): void {
+    const actionId = `action:${signal.id}`;
+    this.db.query(`INSERT OR IGNORE INTO action_requests
+      (id,correlation_id,source,source_id,run_id,unit_run_id,foreman_inbox_id,kind,summary,payload,status,created_at,updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+      .run(actionId, `corr:${signal.id}`, "operator_signal", signal.id, signal.runId, signal.unitRunId, foremanInboxId, signal.kind, signal.summary,
+        json({ businessSystemId: signal.businessSystemId, projectId: signal.projectId, severity: signal.severity, detail: signal.detail, requiredResource: signal.requiredResource, requestedAction: signal.requestedAction, refs: signal.refs, permissionRequest: signal.permissionRequest }),
+        "open", at, at);
+    this.db.query("UPDATE action_requests SET foreman_inbox_id=?,updated_at=? WHERE id=? AND foreman_inbox_id IS NULL")
+      .run(foremanInboxId, at, actionId);
+  }
+
+  private recordActionReceiptInTransaction(actionId: string, outcome: ActionReceiptOutcome, result: Record<string, unknown> = {}, reason?: string, at = this.timestamp()): ActionReceipt | undefined {
+    const action = this.db.query("SELECT id,correlation_id FROM action_requests WHERE id=?").get(actionId) as { id: string; correlation_id?: string } | undefined;
+    if (!action) return undefined;
+    const receiptId = `receipt:${actionId}`;
+    this.db.query(`INSERT OR REPLACE INTO action_receipts(id,correlation_id,action_id,outcome,result,reason,created_at)
+      VALUES (?,?,?,?,?,?,?)`).run(receiptId, action.correlation_id ?? `corr:${actionId}`, actionId, outcome, json(result), reason ?? null, at);
+    const status: ActionRequestStatus = outcome === "applied" ? "applied" : outcome === "no_change" ? "waiting_human" : "failed";
+    this.db.query("UPDATE action_requests SET status=?,updated_at=? WHERE id=?").run(status, at, actionId);
+    return this.actionReceiptFromRow(this.db.query("SELECT * FROM action_receipts WHERE action_id=?").get(actionId));
+  }
+
+  recordActionReceipt(actionId: string, outcome: ActionReceiptOutcome, result: Record<string, unknown> = {}, reason?: string): ActionReceipt | undefined {
+    return this.db.transaction(() => this.recordActionReceiptInTransaction(actionId, outcome, result, reason)).immediate();
+  }
+
   enqueueOperatorSignal(input: OperatorSignalInput): { signal: OperatorSignal; message: TalkMessage; envelope: ForemanEnvelope; events: Event[]; duplicate: boolean } {
     return this.db.transaction(() => {
       const existing = this.db.query("SELECT * FROM operator_foreman_signals WHERE dedupe_key=?").get(input.dedupeKey) as any;
@@ -2067,6 +2247,7 @@ export class SqliteStore {
       message.metadata = { ...message.metadata, inbox_id: envelope.id };
       this.db.query("UPDATE business_talk_messages SET metadata=? WHERE id=?").run(json(message.metadata), message.id);
       this.db.query("UPDATE operator_foreman_signals SET foreman_inbox_id=?,updated_at=? WHERE id=?").run(envelope.id, createdAt, signal.id);
+      if (signal.requiresAction) this.ensureActionForSignal(signal, envelope.id, createdAt);
       const events = [
         this.appendEvent("operator.signal.created", signal),
         this.appendEvent("talk.message.created", message),
@@ -2231,7 +2412,20 @@ export class SqliteStore {
       const completed = this.db.query("UPDATE foreman_outbox SET status='done',completed_at=?,last_event_at=?,elapsed_ms=?,business_status=?,business_reason=? WHERE id=? AND status='claimed' AND (? IS NULL OR claim_token=?)")
         .run(completedAt, completedAt, elapsedMs, result.businessStatus ?? "no_change", result.businessReason ?? null, id, result.claimToken ?? null, result.claimToken ?? null);
       if (!completed.changes) return [];
-      this.db.query("UPDATE operator_foreman_signals SET status='resolved',updated_at=? WHERE foreman_inbox_id=? AND status IN ('queued','acknowledged')").run(completedAt, id);
+      const linkedSignals = this.db.query<{ id: string; requires_action: number }>(
+        "SELECT id,requires_action FROM operator_foreman_signals WHERE foreman_inbox_id=? AND status IN ('queued','acknowledged')",
+      ).all(id);
+      if (Object.hasOwn(result, "businessStatus")) {
+        const outcome: ActionReceiptOutcome = result.businessStatus === "applied" ? "applied" : result.businessStatus === "failed" ? "failed" : "no_change";
+        for (const signal of linkedSignals) {
+          if (signal.requires_action) this.recordActionReceiptInTransaction(`action:${signal.id}`, outcome, {}, result.businessReason, completedAt);
+        }
+        if (outcome === "failed") {
+          this.db.query("UPDATE operator_foreman_signals SET status='acknowledged',updated_at=? WHERE foreman_inbox_id=? AND status='queued'").run(completedAt, id);
+        }
+      } else {
+        this.db.query("UPDATE operator_foreman_signals SET status='resolved',updated_at=? WHERE foreman_inbox_id=? AND status IN ('queued','acknowledged')").run(completedAt, id);
+      }
       const events: Event[] = [];
       if (result.session) this.saveForemanSession(result.session.profileId, result.session.sessionId);
       if (result.reply) {
@@ -2283,6 +2477,177 @@ export class SqliteStore {
     return row ? this.foremanEnvelopeFromRow(row) : undefined;
   }
 
+  createHumanActionCard(input: {
+    kind: HumanActionCardKind; title: string; summary: string; detail?: string;
+    businessSystemId?: string; projectId?: string; sourceRef?: string;
+    payload?: Record<string, unknown>; answerSchema?: Record<string, unknown>; idempotencyKey: string; expiresAt?: string;
+  }): HumanActionCard {
+    return this.db.transaction(() => {
+      const existing = this.db.query("SELECT * FROM human_action_cards WHERE idempotency_key=?").get(input.idempotencyKey) as any;
+      if (existing) return this.humanActionCardFromRow(existing);
+      const at = this.timestamp();
+      const ttl = humanActionCardTtlSeconds();
+      const expiresAt = input.expiresAt ?? (ttl > 0 ? new Date(Date.parse(at) + ttl * 1_000).toISOString() : undefined);
+      const value = { id: this.uuid(), kind: input.kind, status: "open" as const, businessSystemId: input.businessSystemId,
+        correlationId: input.sourceRef ? `corr:${input.sourceRef}` : `corr:${input.idempotencyKey}`,
+        projectId: input.projectId, sourceRef: input.sourceRef, title: input.title, summary: input.summary,
+        detail: input.detail, payload: input.payload ?? {}, answerSchema: input.answerSchema ?? {}, idempotencyKey: input.idempotencyKey, expiresAt,
+        createdAt: at, updatedAt: at } satisfies HumanActionCard;
+      this.db.query("INSERT INTO human_action_cards(id,correlation_id,kind,status,business_system_id,project_id,source_ref,title,summary,detail,payload,answer_schema,idempotency_key,expires_at,claim_expires_at,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+        .run(value.id, value.correlationId, value.kind, value.status, value.businessSystemId ?? null, value.projectId ?? null, value.sourceRef ?? null, value.title, value.summary, value.detail ?? null, json(value.payload), json(value.answerSchema), value.idempotencyKey, value.expiresAt ?? null, null, at, at);
+      return value;
+    }).immediate();
+  }
+
+  /**
+   * Pause a run before a sandbox grant is activated and create the one
+   * deterministic capability card that can resume it. The card is written
+   * after the pause transaction so a process crash leaves a recoverable
+   * SANDBOX_GRANT_UNSUPPORTED wait for startup reconciliation.
+   */
+  prepareCapabilityResolution(input: {
+    businessSystemId: string; targetId: string; unitRunId: string; grant: unknown; signalId?: string; profileId?: string; projectId?: string;
+  }): HumanActionCard | undefined {
+    const validated = validateOperatorSandboxGrant(input.grant);
+    const signal = input.signalId
+      ? this.db.query<any>("SELECT id,unit_run_id,run_id,project_id FROM operator_foreman_signals WHERE id=? AND business_system_id=? AND unit_id=? AND kind='permission_request' AND requires_action=1").get(input.signalId, input.businessSystemId, input.targetId)
+      : this.db.query<any>("SELECT id,unit_run_id,run_id,project_id FROM operator_foreman_signals WHERE business_system_id=? AND unit_id=? AND unit_run_id=? AND kind='permission_request' AND requires_action=1 ORDER BY created_at DESC,id DESC LIMIT 1").get(input.businessSystemId, input.targetId, input.unitRunId);
+    const signalId = signal?.id as string | undefined;
+    if (signal && signal.unit_run_id !== input.unitRunId) return undefined;
+    const actionId = signalId ? `action:${signalId}` : undefined;
+    const changed = this.db.transaction(() => {
+      const row = this.db.query<any>("SELECT status,run_id FROM unit_runs WHERE id=?").get(input.unitRunId);
+      if (signal && row?.run_id !== signal.run_id) return false;
+      if (!row || ["completed", "cancelled"].includes(row.status)) return false;
+      const at = this.timestamp();
+      this.db.query("UPDATE unit_runs SET status='waiting_resources',error='SANDBOX_GRANT_UNSUPPORTED',updated_at=? WHERE id=? AND status NOT IN ('completed','cancelled')").run(at, input.unitRunId);
+      if (actionId) this.recordActionReceiptInTransaction(actionId, "no_change", { reason: "SANDBOX_GRANT_UNSUPPORTED" }, "capability-resolution-required", at);
+      this.appendEvent("capability.resolution.requested", { businessSystemId: input.businessSystemId, targetId: input.targetId, unitRunId: input.unitRunId, signalId, reason: "SANDBOX_GRANT_UNSUPPORTED" });
+      return true;
+    }).immediate();
+    if (!changed) return this.listHumanActionCards(500).find((card) => card.idempotencyKey === `capability-resolution:${input.unitRunId}:sandbox-grant`);
+    return this.createHumanActionCard({
+      kind: "capability_resolution", title: "Operator 沙箱能力需要处理",
+      summary: "当前 Operator 没有固定容器镜像，已批准的沙箱权限无法安全执行。",
+      detail: "请选择可信镜像、缩小权限、改写 Operator、提交策略变更或暂缓处理。系统不会在未满足能力条件时继续执行。",
+      businessSystemId: input.businessSystemId, projectId: input.projectId ?? signal?.project_id ?? this.getBusinessUnit(input.targetId)?.projectId,
+      sourceRef: input.unitRunId,
+      payload: { unit_run_id: input.unitRunId, unit_id: input.targetId, profile_id: input.profileId, grant: validated, reason: "SANDBOX_GRANT_UNSUPPORTED", source_action_id: actionId,
+        options: ["provision_trusted_image", "narrow_grant", "deny_and_adapt_operator", "human_policy_change", "defer"] },
+      answerSchema: { type: "object", required: ["action"], properties: { action: { enum: ["provision_trusted_image", "narrow_grant", "deny_and_adapt_operator", "human_policy_change", "defer"] } } },
+      idempotencyKey: `capability-resolution:${input.unitRunId}:sandbox-grant`,
+    });
+  }
+
+  reconcileCapabilityResolutionCards(): void {
+    let rows: Array<{ business_system_id: string; unit_id: string; unit_run_id: string; project_id: string | null; grant: string; signal_id: string | null }> = [];
+    try {
+      rows = this.db.query<{ business_system_id: string; unit_id: string; unit_run_id: string; project_id: string | null; grant: string; signal_id: string | null }>(`
+        SELECT run.business_system_id,unit.unit_id,unit.id AS unit_run_id,binding.project_id,COALESCE(signal.permission_request,revision.configuration) AS grant,signal.id AS signal_id
+        FROM unit_runs unit JOIN business_runs run ON run.id=unit.run_id JOIN business_units binding ON binding.id=unit.unit_id
+        LEFT JOIN operator_foreman_signals signal ON signal.unit_run_id=unit.id AND signal.kind='permission_request' AND signal.requires_action=1
+        LEFT JOIN runtime_revisions revision ON revision.business_system_id=run.business_system_id AND revision.target_kind='operator' AND revision.target_id=unit.unit_id AND revision.status='active'
+        WHERE unit.status='waiting_resources' AND unit.error='SANDBOX_GRANT_UNSUPPORTED'
+        ORDER BY unit.id`).all() as any;
+    } catch { return; }
+    for (const row of rows) {
+      const parsed = parseJson(row.grant);
+      const grant = parsed.sandboxGrant ?? parsed.sandbox_grant ?? parsed;
+      try { this.prepareCapabilityResolution({ businessSystemId: row.business_system_id, targetId: row.unit_id, unitRunId: row.unit_run_id, projectId: row.project_id ?? undefined, grant, signalId: row.signal_id ?? undefined }); } catch { /* retain the durable wait for a later diagnostic */ }
+    }
+  }
+
+  listHumanActionCards(limit = 100, businessSystemId?: string, projectId?: string): HumanActionCard[] {
+    const bounded = Math.max(1, Math.min(500, Math.trunc(limit)));
+    const rows = businessSystemId || projectId
+      ? this.db.query("SELECT * FROM human_action_cards WHERE (? IS NULL OR business_system_id=?) AND (? IS NULL OR project_id=?) ORDER BY created_at DESC,id DESC LIMIT ?").all(businessSystemId ?? null, businessSystemId ?? null, projectId ?? null, projectId ?? null, bounded)
+      : this.db.query("SELECT * FROM human_action_cards ORDER BY created_at DESC,id DESC LIMIT ?").all(bounded);
+    return rows.map((row: any) => this.humanActionCardFromRow(row));
+  }
+
+  ensureForemanUnavailableCard(inboxId: string, graceSeconds: number): HumanActionCard | undefined {
+    const envelope = this.getForemanMessage(inboxId);
+    if (!envelope || envelope.status !== "queued") return undefined;
+    const queuedAt = envelope.queuedAt ?? envelope.createdAt;
+    if (graceSeconds > 0 && Date.parse(this.timestamp()) < Date.parse(queuedAt) + graceSeconds * 1_000) return undefined;
+    const metadata = this.talkMessageMetadata(envelope.messageId);
+    return this.createHumanActionCard({ kind: "foreman_unavailable", title: "Foreman 运行环境待处理", summary: "尚未配置 Foreman Harness", detail: graceSeconds > 0 ? `Foreman 在 ${graceSeconds} 秒等待窗口后仍不可用。` : "配置官方 Harness 后可继续处理本轮。",
+      businessSystemId: typeof metadata.business_system_id === "string" ? metadata.business_system_id : undefined,
+      projectId: typeof metadata.project_id === "string" ? metadata.project_id : undefined, sourceRef: inboxId,
+      payload: { state: "waiting_foreman", inbox_id: inboxId, grace_seconds: graceSeconds }, answerSchema: { type: "object", required: ["action"], properties: { action: { enum: ["configure", "acknowledge"] } } }, idempotencyKey: `foreman-unavailable:${inboxId}` });
+  }
+
+  claimHumanActionCard(id: string, by: string): HumanActionCard | undefined {
+    const token = this.uuid();
+    const at = this.timestamp();
+    this.expireHumanActionCards(at);
+    const lease = humanActionClaimTimeoutSeconds();
+    const claimExpiresAt = lease > 0 ? new Date(Date.parse(at) + lease * 1_000).toISOString() : null;
+    const changed = this.db.query("UPDATE human_action_cards SET status='claimed',claim_token=?,claimed_by=?,claim_expires_at=?,updated_at=? WHERE id=? AND status='open'").run(token, by, claimExpiresAt, at, id);
+    if (!changed.changes) return undefined;
+    const row = this.db.query("SELECT * FROM human_action_cards WHERE id=?").get(id) as any;
+    return row ? this.humanActionCardFromRow(row) : undefined;
+  }
+
+  answerHumanActionCard(id: string, claimToken: string, answer: Record<string, unknown>, by: string): HumanActionCard | undefined {
+    const at = this.timestamp();
+    const existing = this.db.query("SELECT * FROM human_action_cards WHERE id=?").get(id) as any;
+    if (existing?.status === "answered" || existing?.status === "validated" || existing?.status === "applied") {
+      return existing.claim_token === claimToken ? this.humanActionCardFromRow(existing) : undefined;
+    }
+    const changed = this.db.query("UPDATE human_action_cards SET status='answered',answer=?,answered_by=?,updated_at=? WHERE id=? AND status='claimed' AND claim_token=?")
+      .run(json(answer), by, at, id, claimToken);
+    if (!changed.changes) return undefined;
+    this.db.query("INSERT OR IGNORE INTO human_action_answers(id,card_id,claim_token,answer,answered_by,created_at) VALUES (?,?,?,?,?,?)")
+      .run(this.uuid(), id, claimToken, json(answer), by, at);
+    const row = this.db.query("SELECT * FROM human_action_cards WHERE id=?").get(id) as any;
+    return row ? this.humanActionCardFromRow(row) : undefined;
+  }
+
+  cancelHumanActionCard(id: string, by: string): HumanActionCard | undefined {
+    const at = this.timestamp();
+    const changed = this.db.query("UPDATE human_action_cards SET status='cancelled',answered_by=?,updated_at=? WHERE id=? AND status IN ('open','claimed')").run(by, at, id);
+    if (!changed.changes) return undefined;
+    const row = this.db.query("SELECT * FROM human_action_cards WHERE id=?").get(id) as any;
+    return row ? this.humanActionCardFromRow(row) : undefined;
+  }
+
+  expireHumanActionCards(now = this.timestamp()): { expired: string[]; reclaimed: string[] } {
+    const reclaimed = this.db.query<{ id: string }>("SELECT id FROM human_action_cards WHERE status='claimed' AND claim_expires_at IS NOT NULL AND claim_expires_at<=? AND (expires_at IS NULL OR expires_at>?)").all(now, now).map(({ id }) => id);
+    if (reclaimed.length) this.db.query("UPDATE human_action_cards SET status='open',claim_token=NULL,claimed_by=NULL,claim_expires_at=NULL,updated_at=? WHERE status='claimed' AND claim_expires_at IS NOT NULL AND claim_expires_at<=? AND (expires_at IS NULL OR expires_at>?)").run(now, now, now);
+    const expiredRows = this.db.query<any>("SELECT * FROM human_action_cards WHERE status IN ('open','claimed') AND expires_at IS NOT NULL AND expires_at<=?").all(now);
+    const expired = expiredRows.map(({ id }) => id as string);
+    if (expired.length) this.db.query("UPDATE human_action_cards SET status='expired',claim_token=NULL,claimed_by=NULL,claim_expires_at=NULL,updated_at=? WHERE status IN ('open','claimed') AND expires_at IS NOT NULL AND expires_at<=?").run(now, now);
+    const ttl = humanActionCardTtlSeconds();
+    if (ttl > 0) for (const row of expiredRows) {
+      const reissueKey = `${row.idempotency_key}:expiry:${row.id}`;
+      const expiresAt = new Date(Date.parse(now) + ttl * 1_000).toISOString();
+      this.db.query("INSERT OR IGNORE INTO human_action_cards(id,correlation_id,kind,status,business_system_id,project_id,source_ref,title,summary,detail,payload,answer_schema,idempotency_key,expires_at,claim_expires_at,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+        .run(this.uuid(), row.correlation_id, row.kind, "open", row.business_system_id, row.project_id, row.source_ref, row.title, row.summary, row.detail,
+          row.payload, row.answer_schema, reissueKey, expiresAt, null, now, now);
+    }
+    return { expired, reclaimed };
+  }
+
+  deferHumanActionCard(id: string, claimToken: string, by: string): HumanActionCard | undefined {
+    const at = this.timestamp();
+    const changed = this.db.query("UPDATE human_action_cards SET status='open',claim_token=NULL,claimed_by=NULL,answer=NULL,answered_by=?,updated_at=? WHERE id=? AND status='claimed' AND claim_token=?")
+      .run(by, at, id, claimToken);
+    if (!changed.changes) return undefined;
+    const row = this.db.query("SELECT * FROM human_action_cards WHERE id=?").get(id) as any;
+    return row ? this.humanActionCardFromRow(row) : undefined;
+  }
+
+  private humanActionCardFromRow(row: any): HumanActionCard {
+    return { id: row.id, correlationId: row.correlation_id ?? (row.source_ref ? `corr:${row.source_ref}` : `corr:${row.id}`), kind: row.kind, status: row.status, businessSystemId: row.business_system_id ?? undefined,
+      projectId: row.project_id ?? undefined, sourceRef: row.source_ref ?? undefined, title: row.title, summary: row.summary,
+      detail: row.detail ?? undefined, payload: parseJson(row.payload), answerSchema: parseJson(row.answer_schema),
+      idempotencyKey: row.idempotency_key, claimToken: row.claim_token ?? undefined, claimedBy: row.claimed_by ?? undefined,
+      answer: row.answer ? parseJson(row.answer) : undefined, answeredBy: row.answered_by ?? undefined,
+      expiresAt: row.expires_at ?? undefined, claimExpiresAt: row.claim_expires_at ?? undefined,
+      createdAt: row.created_at, updatedAt: row.updated_at };
+  }
+
   failForemanMessage(id: string, failure?: { sessionId: string; harness: string; reason: string }, claimToken?: string): Event | undefined {
     return this.db.transaction(() => {
       const completedAt = this.timestamp();
@@ -2291,16 +2656,30 @@ export class SqliteStore {
       ).get(...(claimToken ? [id, claimToken] : [id]));
       if (!current || current.status !== "claimed") return undefined;
       const elapsedMs = elapsedMilliseconds(current.started_at ?? current.queued_at ?? current.created_at, completedAt);
+      const safeReason = redactHumanActionText(failure?.reason ?? "official-harness-failed") ?? "official-harness-failed";
       const update = claimToken
         ? this.db.query("UPDATE foreman_outbox SET status='failed', completed_at=?, last_event_at=?, elapsed_ms=?, business_status='failed', business_reason=? WHERE id=? AND status='claimed' AND claim_token=?")
         : this.db.query("UPDATE foreman_outbox SET status='failed', completed_at=?, last_event_at=?, elapsed_ms=?, business_status='failed', business_reason=? WHERE id=? AND status='claimed'");
-      update.run(...(claimToken ? [completedAt, completedAt, elapsedMs, failure?.reason ?? "official-harness-failed", id, claimToken] : [completedAt, completedAt, elapsedMs, failure?.reason ?? "official-harness-failed", id]));
+      update.run(...(claimToken ? [completedAt, completedAt, elapsedMs, safeReason, id, claimToken] : [completedAt, completedAt, elapsedMs, safeReason, id]));
       const row = { message_id: current.message_id };
-      if (!row || !failure) return undefined;
+      const safeFailure = {
+        sessionId: failure?.sessionId ?? `${id}:unknown`,
+        harness: failure?.harness ?? "unknown",
+        reason: safeReason,
+      };
+      const metadata = this.talkMessageMetadata(current.message_id);
+      this.db.query("INSERT OR IGNORE INTO human_action_cards(id,kind,status,business_system_id,project_id,source_ref,title,summary,detail,payload,answer_schema,idempotency_key,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+        .run(this.uuid(), "foreman_failed", "open", typeof metadata.business_system_id === "string" ? metadata.business_system_id : null,
+          typeof metadata.project_id === "string" ? metadata.project_id : null, id, "Foreman 本轮处理失败", "Foreman 未能完成本轮处理", safeFailure.reason,
+          json({ inbox_id: id, reason: safeFailure.reason, session_id: safeFailure.sessionId, harness: safeFailure.harness }),
+          json({ type: "object", required: ["action"], properties: { action: { enum: ["retry", "acknowledge"] } } }),
+          `foreman-failed:${id}`, completedAt, completedAt);
+      const linkedSignals = this.db.query<{ id: string }>("SELECT id FROM operator_foreman_signals WHERE foreman_inbox_id=? AND requires_action=1 AND status IN ('queued','acknowledged')").all(id);
+      for (const signal of linkedSignals) this.recordActionReceiptInTransaction(`action:${signal.id}`, "failed", {}, safeFailure.reason, completedAt);
       this.db.query("UPDATE operator_foreman_signals SET status='acknowledged',updated_at=? WHERE foreman_inbox_id=? AND status='queued'").run(completedAt, id);
       const envelope = this.foremanEnvelopeFromRow(this.db.query("SELECT * FROM foreman_outbox WHERE id=?").get(id));
       return this.appendEvent("foreman.session.failed", {
-        ...failure, ...envelope, inboxId: id, id, messageId: row.message_id, status: "failed", cancellable: false,
+        ...safeFailure, ...envelope, inboxId: id, id, messageId: row.message_id, status: "failed", cancellable: false,
       });
     }).immediate();
   }
@@ -2335,6 +2714,14 @@ export class SqliteStore {
     this.db.query("UPDATE secret_requests SET status = 'available', updated_at = ? WHERE id = ? AND status = 'requested'").run(timestamp, id);
     this.recordSecretAudit(id, "available", "user");
     return this.getSecretRequest(id);
+  }
+
+  recordSecretValidatorRun(input: { requestId: string; cardId?: string; validatorId: string; status: "passed" | "failed" | "inconclusive"; verificationDigest?: string; reason?: string }): { id: string; requestId: string; cardId?: string; validatorId: string; status: string; verificationDigest?: string; reason?: string; createdAt: string; updatedAt: string } {
+    const at = this.timestamp();
+    const value = { id: this.uuid(), requestId: input.requestId, cardId: input.cardId, validatorId: input.validatorId, status: input.status, verificationDigest: input.verificationDigest, reason: input.reason, createdAt: at, updatedAt: at };
+    this.db.query("INSERT INTO validator_runs(id,validator_id,request_id,card_id,status,verification_digest,reason,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)")
+      .run(value.id, value.validatorId, value.requestId, value.cardId ?? null, value.status, value.verificationDigest ?? null, value.reason ?? null, at, at);
+    return value;
   }
 
   setSecretStatus(id: string, status: SecretRequest["status"], actor = "user", detail: Record<string, unknown> = {}): SecretRequest | undefined {

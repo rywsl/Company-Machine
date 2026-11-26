@@ -1,4 +1,4 @@
-import type { AssetPageData, Bootstrap, BusinessRun, BusinessRunSummary, ForemanTurn, Graph, EventRecord, HarnessRecord, HarnessProfile, OperatorBindingView, SecretRecord, StreamEvent, TalkMessage } from "./types";
+import type { AssetPageData, Bootstrap, BusinessRun, BusinessRunSummary, ForemanTurn, Graph, EventRecord, HarnessRecord, HarnessProfile, HumanActionCard, HumanActionEvidence, OperatorBindingView, SecretRecord, StreamEvent, TalkMessage } from "./types";
 
 export type WebScope = { business_system_id?: string; project_id?: string };
 
@@ -98,6 +98,31 @@ export const sendArtifactFeedback = (text: string, artifactRef: string, scope?: 
 });
 export const cancelForemanTurn = (id: string) =>
   api<{ foremanTurn: ForemanTurn }>(`/api/v1/foreman/inbox/${encodeURIComponent(id)}/cancel`, { method: "POST" });
+
+export const listHumanActionCards = (scope?: WebScope, signal?: AbortSignal) =>
+  api<HumanActionCard[] | { items: HumanActionCard[] }>(`/api/v1/human-actions?limit=100${scopeQuery(scope)}`, { signal })
+    .then((result) => Array.isArray(result) ? result : result.items);
+export const getHumanActionEvidence = (id: string) => api<HumanActionEvidence>(`/api/v1/human-actions/${encodeURIComponent(id)}/evidence`);
+
+export const claimHumanActionCard = (id: string, by = "human") =>
+  api<HumanActionCard>(`/api/v1/human-actions/${encodeURIComponent(id)}/claim`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ by }),
+  });
+
+export const answerHumanActionCard = (id: string, claimToken: string, answer: Record<string, unknown>, by = "human") =>
+  api<HumanActionCard>(`/api/v1/human-actions/${encodeURIComponent(id)}/answer`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ claim_token: claimToken, answer, by }),
+  });
+
+export const cancelHumanActionCard = (id: string, by = "human") =>
+  api<HumanActionCard>(`/api/v1/human-actions/${encodeURIComponent(id)}/cancel`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ by }),
+  });
+
+export const createConstitutionRequest = (option: string, comment?: string) =>
+  api<HumanActionCard>("/api/v1/constitution/requests", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ option, comment }),
+  });
 
 export async function getBusinessRuns(systemId: string, signal?: AbortSignal): Promise<BusinessRunSummary[]> {
   const result = await api<BusinessRunSummary[] | { items: BusinessRunSummary[] }>(`/api/v1/business-systems/${encodeURIComponent(systemId)}/runs`, { signal });

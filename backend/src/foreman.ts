@@ -211,6 +211,13 @@ export class ForemanCoordinator {
     const fail = (reason: string) => {
       const event = this.options.store.failForemanMessage(id, { sessionId, harness: definition.id, reason }, claimToken);
       if (event) this.options.events.notifyCommitted(event);
+      const metadata = this.options.store.talkMessageMetadata(claimed.messageId);
+      this.options.store.createHumanActionCard({
+        kind: "foreman_failed", title: "Foreman 本轮处理失败", summary: "Foreman 未能完成本轮处理",
+        detail: reason, businessSystemId: typeof metadata.business_system_id === "string" ? metadata.business_system_id : undefined,
+        projectId: typeof metadata.project_id === "string" ? metadata.project_id : undefined, sourceRef: id,
+        payload: { inbox_id: id, reason }, answerSchema: { type: "object", required: ["action"], properties: { action: { enum: ["retry", "acknowledge"] } } }, idempotencyKey: `foreman-failed:${id}`,
+      });
     };
     try {
       this.options.events.publish("foreman.message.claim", { ...claimed, cancellable: true });
@@ -412,8 +419,8 @@ export class ForemanCoordinator {
       const committed = this.options.store.finishForemanTurn(id, {
         reply: replyBody ? { body: replyBody, metadata: { turn_id: officialId ?? id, harness: definition.id } } : undefined,
         session: persistent && officialId ? { profileId: profile.id, sessionId: officialId } : undefined,
-        businessStatus: mailbox && mailbox.operationCount > 0 ? "applied" : "no_change",
-        businessReason: mailbox && mailbox.operationCount > 0 ? undefined : "本轮没有观察到业务写操作",
+        businessStatus: mailbox && mailbox.operationCount > 0 || result.sideEffect ? "applied" : "no_change",
+        businessReason: mailbox && mailbox.operationCount > 0 || result.sideEffect ? undefined : "本轮没有观察到业务写操作",
         claimToken,
       });
       if (!committed.length) return;
@@ -427,7 +434,7 @@ export class ForemanCoordinator {
       // A text-only reply leaves the run waiting for the next Foreman action.
       if (signalId && signalRunId && ((mailbox?.operationCount ?? 0) > 0 || result.sideEffect)) {
         const resumed = signalUnitRunId
-          ? this.options.store.resumeForemanAction(signalRunId, signalUnitRunId)
+          ? this.options.store.resumeForemanAction(signalRunId, signalUnitRunId, id)
           : this.options.store.retryBusinessRun(signalRunId);
         if (resumed?.status === "queued") {
           if (signalUnitRunId) await this.options.resumeOperator?.(signalRunId, signalUnitRunId);

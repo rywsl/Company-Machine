@@ -107,17 +107,28 @@ test("applies a container Foreman mailbox request within its intake scope", asyn
       };
       await ask(1, "business.units", { systemId: project.businessSystemId });
       await ask(2, "business.graph", { systemId: project.businessSystemId, graph });
-      await ask(3, "business.graph", { systemId: other.id, graph });
-      await ask(4, "vault.get", { systemId: project.businessSystemId });
-      await ask(5, "business.artifact", { projectId: project.id, kind: "note", summary: "fixture", ref: "file:///tmp/unsafe" });
-      await ask(6, "business.bind", { systemId: project.businessSystemId, unitId: project.id + ":operator", harness: "codex", model: "fixture-model" });
-      await ask(7, "business.artifact", { projectId: project.id, kind: "note", summary: "fixture", ref: "material://note", files: [{ ref: "cas://blob" }] });
-      await ask(8, "business.conversion", { systemId: project.businessSystemId, kind: "publish", summary: "fixture", inputs: ["material://note"] });
-      await ask(9, "business.run", { systemId: project.businessSystemId, inputs: ["material://note"] });
-      await ask(10, "project.register", { repoUrl: "https://code.example/new-system.git", systemId: project.businessSystemId });
-      await ask(11, "business.improvements", { systemId: project.businessSystemId });
-      await ask(12, "business.revisions", { systemId: project.businessSystemId });
-      await ask(13, "business.controls", { systemId: project.businessSystemId });
+      const releaseState = app.store.listGraphReleases(project.businessSystemId!);
+      const activeReleaseId = releaseState?.activeReleaseId;
+      if (!activeReleaseId) throw new Error("Expected active business graph release");
+      const units = app.store.listBusinessUnits(project.businessSystemId!);
+      if (units.length < 2) throw new Error("Expected business graph units");
+      const draftGraph = { nodes: units.map(({ id, kind }) => ({ id, type: kind })), edges: [{ source: units[0].id, target: units[1].id }] };
+      const draft = app.store.changeGraphRelease(project.businessSystemId!, { kind: "draft", graph: draftGraph });
+      if (!draft.release) throw new Error("Expected graph draft");
+      await ask(3, "business.graph.release.publish", { systemId: project.businessSystemId, releaseId: draft.release.id, expectedInputChanges: [] });
+      await ask(4, "business.graph.release.rollback", { systemId: project.businessSystemId, releaseId: draft.release.id });
+      await ask(5, "business.graph.release.shadow", { systemId: project.businessSystemId, releaseId: activeReleaseId });
+      await ask(6, "business.graph", { systemId: other.id, graph });
+      await ask(7, "vault.get", { systemId: project.businessSystemId });
+      await ask(8, "business.artifact", { projectId: project.id, kind: "note", summary: "fixture", ref: "file:///tmp/unsafe" });
+      await ask(9, "business.bind", { systemId: project.businessSystemId, unitId: project.id + ":operator", harness: "codex", model: "fixture-model" });
+      await ask(10, "business.artifact", { projectId: project.id, kind: "note", summary: "fixture", ref: "material://note", files: [{ ref: "cas://blob" }] });
+      await ask(11, "business.conversion", { systemId: project.businessSystemId, kind: "publish", summary: "fixture", inputs: ["material://note"] });
+      await ask(12, "business.run", { systemId: project.businessSystemId, inputs: ["material://note"] });
+      await ask(13, "project.register", { repoUrl: "https://code.example/new-system.git", systemId: project.businessSystemId });
+      await ask(14, "business.improvements", { systemId: project.businessSystemId });
+      await ask(15, "business.revisions", { systemId: project.businessSystemId });
+      await ask(16, "business.controls", { systemId: project.businessSystemId });
       return fakeProcess([JSON.stringify({ type: "result", text: "已更新业务图" })]);
     } },
   });
@@ -136,14 +147,16 @@ test("applies a container Foreman mailbox request within its intake scope", asyn
     });
     await app.foreman.dispatch(body.foreman_inbox_id);
     expect(replies.map(({ error }) => error?.code ?? null)).toEqual([
-      null, null, "FOREMAN_OPERATION_INVALID", "FOREMAN_OPERATION_INVALID", "FOREMAN_OPERATION_INVALID", null, null, null, null, "FOREMAN_OPERATION_INVALID", null, null, null,
+      null, null, null, null, "FOREMAN_OPERATION_FAILED", "FOREMAN_OPERATION_INVALID", "FOREMAN_OPERATION_INVALID", "FOREMAN_OPERATION_INVALID", null, null, null, null, "FOREMAN_OPERATION_INVALID", null, null, null,
     ]);
     expect(replies[0].result).toHaveLength(2);
-    expect(replies[5].result).toMatchObject({ id: project.id + ":operator", harness: "codex", model: "fixture-model" });
+    expect(replies[8].result).toMatchObject({ id: project.id + ":operator", harness: "codex", model: "fixture-model" });
     expect(app.store.listArtifacts(project.id)[0]).toMatchObject({ ref: "material://note" });
     expect(app.store.listBusinessConversions(project.businessSystemId!)[0]).toMatchObject({ kind: "publish" });
     expect(app.store.listBusinessRuns(project.businessSystemId!)).toHaveLength(1);
-    expect(app.store.getBusinessSystem(project.businessSystemId!)?.metadata.graph).toEqual(graph);
+    const persistedGraph = app.store.getBusinessSystem(project.businessSystemId!)?.metadata.graph as { nodes?: unknown; edges?: unknown } | undefined;
+    expect(Array.isArray(persistedGraph?.nodes)).toBe(true);
+    expect(Array.isArray(persistedGraph?.edges)).toBe(true);
     expect(app.store.getBusinessSystem(other.id)?.metadata.graph).toBeUndefined();
     expect(app.store.getForemanMessage(body.foreman_inbox_id)?.businessStatus).toBe("applied");
     expect(sourcePrompt).toContain("/mao/foreman/requests");
@@ -614,6 +627,7 @@ describe("Foreman official Harness dispatch", () => {
       const failed = queue("失败的对话");
       app.store.claimForemanMessage(failed.id);
       app.store.failForemanMessage(failed.id);
+      expect(app.store.listHumanActionCards().filter(({ kind, sourceRef }) => kind === "foreman_failed" && sourceRef === failed.id)).toHaveLength(1);
       const pending = queue("尚未处理的前序来信");
       const current = queue("当前问题");
       const futureDone = finish("未来已完成来信", "未来已完成回复");

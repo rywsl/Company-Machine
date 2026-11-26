@@ -330,6 +330,11 @@ export class AsyncForemanCoordinator {
     const projects = await store.listProjects();
     const projectSystem = new Map(projects.map((project) => [project.id, project.businessSystemId]));
     const systemId = typeof message?.metadata.business_system_id === "string" ? message.metadata.business_system_id : projectId ? projectSystem.get(projectId) : undefined;
+      const recordForemanFailureCard = async (reason: string) => {
+        await store.createHumanActionCard({ kind: "foreman_failed", title: "Foreman 本轮处理失败", summary: "Foreman 未能完成本轮处理", detail: reason,
+          businessSystemId: systemId, projectId, sourceRef: id, payload: { inbox_id: id, reason },
+          answerSchema: { type: "object", required: ["action"], properties: { action: { enum: ["retry", "acknowledge"] } } }, idempotencyKey: `foreman-failed:${id}` });
+      };
     const secretRef = pinned ? pinned.credentialRef : await store.getHarnessProfileSecretRef(profile.id);
     const claimToken = randomUuid();
     const claim = await store.claimForemanExecution(id, claimToken, { projectId, systemId }, profile, secretRef);
@@ -428,6 +433,7 @@ export class AsyncForemanCoordinator {
       await turn.close();
       if (failure) {
         await this.options.store.failForemanMessage(id, failure, claimToken);
+        await recordForemanFailureCard(failure);
         return;
       }
       text += redactor.finish();
@@ -443,7 +449,11 @@ export class AsyncForemanCoordinator {
       }
     } catch (error) {
       await turn.close();
-      if (!this.closed) await this.options.store.failForemanMessage(id, redactForemanText(error instanceof Error ? error.message : String(error), credential?.value), claimToken);
+      if (!this.closed) {
+        const reason = redactForemanText(error instanceof Error ? error.message : String(error), credential?.value);
+        await this.options.store.failForemanMessage(id, reason, claimToken);
+        await recordForemanFailureCard(reason);
+      }
     } finally {
       clearInterval(lease);
       this.turns.delete(id);
@@ -691,7 +701,9 @@ export class AsyncOperatorCoordinator {
       }
       const sandboxGrant = sandboxGrantFromRevision(revision);
       if (sandboxGrant && !profile.image) {
-        await store.completeUnitRun(claimed.id, "waiting_resources", [], "SANDBOX_GRANT_UNSUPPORTED", claimId);
+        const waiting = await store.completeUnitRun(claimed.id, "waiting_resources", [], "SANDBOX_GRANT_UNSUPPORTED", claimId);
+        if (!waiting) return;
+        await store.prepareCapabilityResolution({ businessSystemId: unit.businessSystemId, targetId: unit.id, unitRunId: claimed.id, projectId, profileId: profile.id, grant: sandboxGrant });
         return;
       }
       const sandboxMounts = sandboxMountsForGrant(sandboxGrant, sources, sourceMounts);

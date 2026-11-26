@@ -2,6 +2,8 @@
 
 `plan/` 保存项目设计、历史任务卡、阶段记录和审查资料。当前实现不要求先领取任务或先写 spec，代码、spec 与验收测试可以根据验证结果交替修改。
 
+当前闭环设计见 [Foreman 闭环治理与人工边界设计](design-foreman-closed-loop-2026-11-26.md)。该文档记录了活动 Bun 基线、三方 agent 评审、最终取舍、分阶段实施和验收门禁。
+
 ## 当前工作流
 
 1. 按需要阅读相关 spec、实现和验收测试。
@@ -10,10 +12,10 @@
 4. 提交或推送前运行：
 
    ```bash
-   uv run python tools/harness.py verify
+   bun run verify:bun
    ```
 
-`verify` 是当前唯一的 harness 入口。它会检查以下内容：
+`bun run verify:bun` 是当前仓库的标准校验入口。它会检查以下内容：
 
 - MRL 规范中的错误码和标准库函数是否覆盖实现登记；
 - factory profile 中的诊断码和输入关系是否覆盖实现；
