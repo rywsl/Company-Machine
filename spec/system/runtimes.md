@@ -12,7 +12,7 @@
 **做什么（M6-01）**
 
 - 控制面变量 `${...}`：runtime 模板渲染之后、启动之前由控制面替换（5.1）。
-- 参考 runtime 文档 `spec/runtimes/*.yaml`（4.1）。覆盖 Claude Code、Codex、Pi、Qwen Code 的官方 CLI，以及 DeepSeek Harness、Kimi Code、ZCode 的官方 ACP stdio 边界。
+- 参考 runtime 文档 `spec/runtimes/*.yaml`（4.1）。覆盖 ACP 优先的 Claude Code、Codex、Pi、Qwen Code、DeepSeek Harness、Kimi Code、ZCode 和 Antigravity CLI，并保留各自官方 CLI 作为 ACP 启动失败时的退化路径。
 - transcript 格式 `codex-jsonl`（5.2）。
 - 模型代理：上游 URL 的拼接、可计量路径、流式用量的取法、客户端鉴权头的剥离（5.3）。
 - 代理归 `factory serve` 所有，`job exec` 子进程与值守经 `serve.json` 发现（5.4）。
@@ -177,6 +177,9 @@ spec:
 | DeepSeek Harness | 官方 `deepseek-harness` 或发布的 `dsh-acp` ACP 入口 | ACP | ACP JSON-RPC 事件 | 使用 ACP 声明的 `session/resume` 或 `session/load` |
 | Kimi Code | `kimi --model MODEL acp`，失败时使用官方 `kimi --model MODEL --output-format stream-json --prompt PROMPT` | ACP，官方 CLI fallback | ACP JSON-RPC 或官方 JSONL 事件 | 使用 ACP 声明的 `session/resume` 或 `session/load`，CLI fallback 只在 Kimi 官方入口可用时启用 |
 | ZCode | `zcode --prompt PROMPT --json --no-color --mode guarded` | 官方原生 CLI | stdout 完整 JSON 对象，读取 `sessionId` 和 `response` | `--resume SESSION`，由本机 CLI 维护会话 |
+| Antigravity CLI | `agy acp`，失败时使用官方 `agy` 的 JSON 输出入口 | ACP，官方 CLI fallback | ACP JSON-RPC 或官方 JSONL 事件 | 使用 ACP 的 `session/load` 或 `session/resume` |
+
+Antigravity CLI 的 provider 配置由控制面在 `<HOME>/.gemini/antigravity-cli/settings.json` 写入 `{ "modelProvider": "gemini" }`，并注入 `GOOGLE_GEMINI_BASE_URL` 与 `GEMINI_API_KEY`。Windows 的用户配置根目录对应 `%USERPROFILE%\\.gemini\\antigravity-cli`，Linux 和 macOS 对应 `$HOME/.gemini/antigravity-cli`。本次启动使用隔离的临时 HOME，避免读取或修改宿主登录状态。该路径使用 Gemini-compatible Base URL 与 API key，不依赖 Google OAuth 会话。容器将 settings.json 只读挂载到容器 HOME 的同一路径。
 
 DeepSeek 官方发布的 `@openma/deepseek-harness-acp` 使用 `dsh-acp` 作为标准 ACP 入口，控制面把它作为 `deepseek-harness` 的官方别名发现。DeepSeek 官方 ACP 适配器默认使用 Messages API 地址 `https://api.deepseek.com/anthropic`，部署时把官方发行物提供的可执行文件放在注入卷中，并让 ACP 进程自行完成供应商认证。ZCode 桌面发行包附带可直接调用的 CLI 入口与模型目录配置，普通业务 profile 的部署配置见 agents.md。Kimi Code 的 CLI fallback 只调用其官方 `--output-format stream-json` 入口，平台不实现 Kimi 的模型循环。Qwen 的 `qwen serve` HTTP/SSE 服务属于实验能力，不接入本项目的 stdio ACP 适配器。
 

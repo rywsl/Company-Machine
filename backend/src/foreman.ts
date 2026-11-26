@@ -164,12 +164,8 @@ export class ForemanCoordinator {
       return;
     }
     const acpAvailable = harnessAcpAvailable(definition, profile.image, Boolean(this.options.acpSpawn));
-    // Kimi Code exposes both the official ACP transport and its documented
-    // stream-json CLI. If ACP is unavailable, retain the official CLI path as
-    // a compatibility fallback instead of failing the whole Foreman turn.
-    const kimiCliFallback = definition.id === "kimi-code"
-      && Boolean(this.options.spawn || profile.image || Bun.which(resolveHarnessExecutable(definition)));
-    if (definition.transportPreference === "acp" && !acpAvailable && !kimiCliFallback) {
+    const cliAvailable = Boolean(this.options.spawn || profile.image || Bun.which(resolveHarnessExecutable(definition)));
+    if (definition.transportPreference === "acp" && !acpAvailable && !cliAvailable) {
       const claimToken = randomUuid();
       const claimed = this.options.store.claimForemanMessage(id, claimToken);
       if (claimed) {
@@ -396,10 +392,10 @@ export class ForemanCoordinator {
         owner.resume = undefined;
         result = await executeAttempt();
       }
-      // Kimi's ACP may be installed but fail during startup due to a provider
-      // or version mismatch. Retry once through Kimi's documented official
-      // stream-json CLI before reporting the turn failed.
-      if (result.failure && definition.id === "kimi-code" && !result.sideEffect && !result.reply.trim()) {
+      // Any ACP-first Harness may retry through its documented CLI after an
+      // ACP startup failure. AcpTransport classifies post-prompt failures and
+      // the attempt itself never retries those after a side effect.
+      if (result.failure && definition.cliFallback && useAcp && !result.sideEffect && !result.reply.trim()) {
         await turn.close();
         turn = new HarnessTurn(profile.sessionTimeoutSeconds);
         owner.turn = turn;

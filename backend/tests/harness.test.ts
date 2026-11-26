@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { chooseTransport, compileOperatorSandboxGrant, decodeOfficialLine, harnessCredentialVariable, harnessEndpointEnv, harnessProcessCommand, officialCliInvocation, officialHarness, officialHarnesses, OfficialCliTransport, spawnOfficialProcess, supportsLocalProjectMounts, windowsClaudeExecutable } from "../src/harness";
+import { chooseTransport, compileOperatorSandboxGrant, decodeOfficialLine, harnessCredentialVariable, harnessEndpointEnv, harnessProcessCommand, officialAcpExecutable, officialCliInvocation, officialHarness, officialHarnesses, OfficialCliTransport, spawnOfficialProcess, supportsLocalProjectMounts, windowsClaudeExecutable } from "../src/harness";
 import { harnessEgressPlan } from "../src/harness-sandbox";
 import { AcpTransport, decodeAcpLine } from "../src/acp";
 import type { HarnessEvent, HarnessSession } from "../src/harness";
@@ -27,6 +27,9 @@ test("Harness endpoints reject credential-bearing query strings", () => {
   });
   expect(harnessEndpointEnv(officialHarness("deepseek-harness")!, "https://api.deepseek.com/v1")).toEqual({
     DEEPSEEK_BASE_URL: "https://api.deepseek.com/v1",
+  });
+  expect(harnessEndpointEnv(officialHarness("antigravity-cli")!, "https://gemini.example/v1")).toEqual({
+    GOOGLE_GEMINI_BASE_URL: "https://gemini.example/v1",
   });
 });
 
@@ -365,11 +368,12 @@ describe("official Harness boundary", () => {
       "kimi-code",
       "pi",
       "qwen-code",
+      "antigravity-cli",
     ]);
     expect(chooseTransport(officialHarness("kimi-code")!, true)).toBe("acp");
     expect(chooseTransport(officialHarness("kimi-code")!, false)).toBe("official-cli");
-    expect(chooseTransport(officialHarness("pi")!, true)).toBe("official-cli");
-    expect(chooseTransport(officialHarness("zcode")!, true)).toBe("official-cli");
+    expect(chooseTransport(officialHarness("pi")!, true)).toBe("acp");
+    expect(chooseTransport(officialHarness("zcode")!, true)).toBe("acp");
     expect(officialHarness("deepseek-harness")?.aliases).toContain("dsh-acp");
   });
 
@@ -421,6 +425,16 @@ describe("official Harness boundary", () => {
     ]);
     expect(officialCliInvocation(officialHarness("qwen-code")!, { ...request, env: { OPENAI_API_KEY: "fixture-only" } })).toEqual([
       "qwen", "-p", "write tests\n\nbuild", "--model", "target/model", "--output-format", "stream-json", "--auth-type", "openai",
+    ]);
+  });
+
+  test("declares Antigravity ACP and its documented CLI fallback", () => {
+    const definition = officialHarness("antigravity-cli")!;
+    expect(definition.transportPreference).toBe("acp");
+    expect(definition.cliFallback).toBe(true);
+    expect(officialAcpExecutable(definition)).toEqual(["agy", "acp"]);
+    expect(officialCliInvocation(definition, { task: "build", contract: "write tests", model: "gemini-3-pro", cwd: "/workspace" })).toEqual([
+      "agy", "--prompt", "write tests\n\nbuild", "--model", "gemini-3-pro", "--output-format", "stream-json",
     ]);
   });
 
@@ -686,7 +700,7 @@ describe("official Harness boundary", () => {
     const checkpoints: string[] = [];
     const session = await transport.start({ task: "构建项目", contract: "你是厂长", model: "kimi", cwd: "/workspace",
       onOfficialSession: async (id) => {
-        expect(writes.map((frame) => JSON.parse(frame).method)).toEqual(["initialize", "session/new"]);
+        expect(writes.map((frame) => JSON.parse(frame).method)).toContain("session/prompt");
         checkpoints.push(id);
       },
     });

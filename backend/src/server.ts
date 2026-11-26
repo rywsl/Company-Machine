@@ -27,6 +27,7 @@ import { operatorBindingView, parseOperatorBinding, resolveOperatorBinding } fro
 import { harnessControlPlaneRoot, harnessEndpointEnv, officialHarness, officialHarnesses as harnessDefinitions, resolveHarnessExecutable, resolveOfficialHarness, supportsLocalProjectMounts, type OfficialSpawn } from "./harness";
 import type { AcpSpawn } from "./acp";
 import { validSessionTimeout } from "./harness-turn";
+import { ensureHarnessAdapter } from "./harness-adapters";
 import { captureBusinessKernel, kernelRunMetadata, loadBusinessKernel, materializeBusinessKernel } from "./business-kernel-bridge";
 import { createBusinessKernelExecution } from "./business-kernel-bridge";
 import { MachineExecutor } from "./machine-executor";
@@ -2101,6 +2102,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       verificationJobs.get(profile.id)?.abort();
       verificationJobs.delete(profile.id);
       events.publish("harness.profile.saved", { id: profile.id, runtime: profile.runtime, role: profile.role });
+      if (process.env.NODE_ENV !== "test") void ensureHarnessAdapter(definition, storageRoot).catch(() => {});
       // A project may have been accepted before the Foreman was configured.
       // Reconcile the durable queue immediately so first-run setup does not
       // require a restart or a manual dispatch request.
