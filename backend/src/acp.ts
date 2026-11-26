@@ -270,6 +270,14 @@ class AcpRpcError extends Error {
   }
 }
 
+/** ACP failed before the business prompt was submitted and may safely fall back. */
+export class AcpStartupError extends Error {
+  constructor(message: string, readonly cause?: unknown) {
+    super(message);
+    this.name = "AcpStartupError";
+  }
+}
+
 function responseResult(message: Record<string, unknown>, method: string): Record<string, unknown> {
   if (message.error !== undefined) {
     const error = object(message.error);
@@ -291,6 +299,9 @@ class AcpSession implements HarnessSession {
   private readonly queued: HarnessEvent[] = [];
   private queuedBytes = 0;
   private frameBytes = 0;
+  private promptStarted = false;
+
+  get promptSubmitted(): boolean { return this.promptStarted; }
 
   constructor(private readonly process: AcpProcess, private readonly workerMcp?: ObjectiveWorkerMcp) {
     this.reader = process.stdout.getReader();
@@ -397,12 +408,13 @@ class AcpSession implements HarnessSession {
     if (unsupported.length && request.requireExecutionParameters) {
       throw new Error(`官方 Harness 未提供执行参数能力: ${unsupported.join(", ")}`);
     }
-    await request.onOfficialSession?.(this.id);
     this.workerMcp?.bind(this.id);
+    this.promptStarted = true;
     await this.write({ jsonrpc: "2.0", id: PROMPT_ID, method: "session/prompt", params: {
       sessionId: this.id,
       prompt: [{ type: "text", text: request.contract + "\n\n" + request.task }],
     } });
+    await request.onOfficialSession?.(this.id);
   }
 
   private async write(message: Record<string, unknown>): Promise<void> {
@@ -583,6 +595,7 @@ export class AcpTransport implements HarnessTransport {
       return session;
     } catch (error) {
       await session.close();
+      if (!session.promptSubmitted) throw new AcpStartupError(error instanceof Error ? error.message : "ACP startup failed", error);
       throw error;
     } finally {
       clearTimeout(timeout);
@@ -590,7 +603,7 @@ export class AcpTransport implements HarnessTransport {
   }
 }
 
-export function withKimiCliFallback(acp: AcpTransport, cli: HarnessTransport): HarnessTransport {
+export function withAcpFallback(acp: AcpTransport, cli: HarnessTransport): HarnessTransport {
   return {
     async start(request: HarnessSessionRequest, signal?: AbortSignal) {
       try {
@@ -598,12 +611,15 @@ export function withKimiCliFallback(acp: AcpTransport, cli: HarnessTransport): H
       } catch (error) {
         signal?.throwIfAborted();
         if (request.requireSessionResume || request.objectiveWorkerMcp) throw error;
-        if (request.requireModelSelection && !(error instanceof AcpRpcError)) throw error;
+        if (!(error instanceof AcpStartupError)) throw error;
         return cli.start({ ...request, resumeId: undefined });
       }
     },
   };
 }
+
+/** @deprecated Use withAcpFallback for every ACP-first Harness. */
+export const withKimiCliFallback = withAcpFallback;
 
 export function defaultAcpSpawn(argv: string[], options: Parameters<AcpSpawn>[1]): Promise<AcpProcess> {
   return spawnOfficialProcess(argv, options);

@@ -1,7 +1,7 @@
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { AcpTransport, defaultAcpSpawn, withKimiCliFallback } from "../acp";
+import { AcpTransport, defaultAcpSpawn, withAcpFallback } from "../acp";
 import { redactForemanText } from "../foreman-credentials";
 import {
   harnessAcpAvailable, harnessCredentialVariable, harnessEndpointEnv, OfficialCliTransport,
@@ -65,7 +65,7 @@ function reviewerTransport({ definition, image }: Reviewer, turn: HarnessTurn): 
   const cli = new OfficialCliTransport(definition, turn.ownCliProcess());
   if (kind === "official-cli") return cli;
   const acp = new AcpTransport(definition, turn.ownProcess(defaultAcpSpawn));
-  return definition.id === "kimi-code" ? withKimiCliFallback(acp, cli) : acp;
+  return definition.cliFallback ? withAcpFallback(acp, cli) : acp;
 }
 
 function sameRuntime(reviewer: Reviewer, active: Snapshot, candidate: Snapshot, runtime: string): boolean {

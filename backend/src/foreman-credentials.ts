@@ -21,6 +21,10 @@ const deploymentCredentials = {
     key: "MAO_FOREMAN_ZCODE_API_KEY", endpoint: "MAO_FOREMAN_ZCODE_BASE_URL",
     variable: "OPENAI_API_KEY", base: "https://api.z.ai/api/coding/paas/v4",
   },
+  "antigravity-cli": {
+    key: "MAO_FOREMAN_ANTIGRAVITY_API_KEY", endpoint: "MAO_FOREMAN_ANTIGRAVITY_BASE_URL",
+    variable: "GEMINI_API_KEY", base: "https://generativelanguage.googleapis.com",
+  },
 };
 
 function url(value: string): URL | undefined {
@@ -83,7 +87,7 @@ function resolveCredential(
     if (!url(baseUrl)) return;
     return { variable: "DEEPSEEK_API_KEY", value, baseUrl };
   }
-  if (id !== "claude-code" && id !== "codex" && id !== "pi" && id !== "zcode") return;
+  if (id !== "claude-code" && id !== "codex" && id !== "pi" && id !== "zcode" && id !== "antigravity-cli") return;
   const config = deploymentCredentials[id];
   const value = (profile.secretRef ? secretValue : undefined) ?? process.env[config.key];
   if (!value?.trim()) return;

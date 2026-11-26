@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AcpTransport, defaultAcpSpawn, type AcpSpawn } from "./acp";
+import { AcpTransport, defaultAcpSpawn, withAcpFallback, type AcpSpawn } from "./acp";
 import { OfficialCliTransport, requireDeclaredTransport, harnessAcpAvailable, harnessCredentialVariable, harnessEndpointEnv, harnessFailureReason, piContainerMountRequirement, resolveOfficialHarness, supportsLocalProjectMounts, type HarnessSession, type OfficialSpawn } from "./harness";
 import type { HarnessProfile } from "./models";
 import { foremanCredentialAsync, redactForemanText } from "./foreman-credentials";
@@ -75,9 +75,10 @@ export async function verifyHarness(profile: HarnessProfile, options: Verificati
   options.signal.addEventListener("abort", abort, { once: true });
   const timer = setTimeout(() => interrupt("官方 Harness 验证超时"), options.timeoutMs ?? (definition.id === "deepseek-harness" ? 180_000 : 45_000));
   const acpSpawn = options.acpSpawn ?? (profile.role === "operator" ? options.spawn : undefined) ?? defaultAcpSpawn;
+  const cli = new OfficialCliTransport(definition, options.spawn);
   const transport = useAcp
-    ? new AcpTransport(definition, async (...args) => trackProcess(await acpSpawn(...args)))
-    : new OfficialCliTransport(definition, options.spawn);
+    ? withAcpFallback(new AcpTransport(definition, async (...args) => trackProcess(await acpSpawn(...args))), cli)
+    : cli;
 
   async function probe(): Promise<Outcome> {
     if (stopped) return failed("官方 Harness 验证已取消");

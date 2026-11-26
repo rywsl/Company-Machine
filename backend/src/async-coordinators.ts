@@ -1,6 +1,6 @@
 import { operatorHarnessWaitReasons, type AsyncBusinessStore, type AsyncHarnessProfile, type AsyncUnitRunArtifact } from "./async-db";
 import { OfficialCliTransport, harnessAcpAvailable, harnessControlPlaneRoot, harnessCredentialVariable, harnessEndpointEnv, harnessFailureReason, requireDeclaredTransport, resolveOfficialHarness, type HarnessEvent, type OfficialSpawn, type OperatorSandboxMount } from "./harness";
-import { AcpTransport, defaultAcpSpawn, withKimiCliFallback } from "./acp";
+import { AcpTransport, defaultAcpSpawn, withAcpFallback } from "./acp";
 import { HarnessTurn, validSessionTimeout } from "./harness-turn";
 import type { AcpSpawn } from "./acp";
 import type { Artifact, BusinessUnit, UnitRun } from "./models";
@@ -235,9 +235,9 @@ function transportFor(profile: Profile, spawn?: OfficialSpawn, acpSpawn?: AcpSpa
   if (canAcp) {
     const start = acpSpawn ?? defaultAcpSpawn;
     const acp = new AcpTransport(definition, turn ? turn.ownProcess(start) : start);
-    if (definition.id !== "kimi-code") return { definition, transport: acp };
+    if (!definition.cliFallback) return { definition, transport: acp };
     const cli = new OfficialCliTransport(definition, turn ? turn.ownCliProcess(spawn) : spawn);
-    return { definition, transport: withKimiCliFallback(acp, cli) };
+    return { definition, transport: withAcpFallback(acp, cli) };
   }
   if (definition.id !== "kimi-code" || !spawn) requireDeclaredTransport(definition, canAcp);
   return { definition, transport: new OfficialCliTransport(definition, turn ? turn.ownCliProcess(spawn) : spawn) };

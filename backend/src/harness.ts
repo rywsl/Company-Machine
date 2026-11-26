@@ -83,7 +83,7 @@ export function compileOperatorSandboxGrant(input?: OperatorSandboxGrant, resolv
 
 export const harnessControlPlaneRoot = resolve(import.meta.dir, "../..");
 
-export type OfficialHarnessName = "claude-code" | "codex" | "deepseek-harness" | "zcode" | "kimi-code" | "pi" | "qwen-code";
+export type OfficialHarnessName = "claude-code" | "codex" | "deepseek-harness" | "zcode" | "kimi-code" | "pi" | "qwen-code" | "antigravity-cli";
 export type HarnessTransportKind = "acp" | "official-cli";
 
 export interface HarnessDefinition {
@@ -92,6 +92,14 @@ export interface HarnessDefinition {
   executable: string;
   /** Official published aliases used by distributions with a different bin name. */
   aliases?: readonly string[];
+  /** ACP adapter executable. Adapters are provisioned separately from the CLI. */
+  acpExecutable?: string;
+  acpAliases?: readonly string[];
+  acpArgs?: readonly string[];
+  /** ACP executable is a separately injected adapter and is not implied by a CLI image. */
+  acpExternal?: boolean;
+  /** A failed ACP startup may retry through this Harness's documented CLI. */
+  cliFallback: boolean;
   transportPreference: HarnessTransportKind;
   transcriptFormat: "json" | "stream-json" | "codex-jsonl" | "acp-events";
   supportsResume: boolean;
@@ -185,7 +193,7 @@ export type OfficialProcess = {
 };
 
 type SpawnOptions = Pick<HarnessSessionRequest, "cwd" | "containerImage" | "deepSeekOperatorCheckpoint" | "pullPolicy" | "network" | "egressBaseUrl" | "egressScope" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts">
-  & { env: Record<string, string>; stdout: "pipe"; stdin?: "pipe"; piModelsFile?: string; kimiConfigFile?: string; zcodeModel?: string; objectiveWorkerMailbox?: string };
+  & { env: Record<string, string>; stdout: "pipe"; stdin?: "pipe"; piModelsFile?: string; kimiConfigFile?: string; antigravitySettingsFile?: string; zcodeModel?: string; objectiveWorkerMailbox?: string };
 type HarnessRelay = Awaited<ReturnType<typeof prepareHarnessEgress>>;
 export type OfficialSpawn = (argv: string[], options: SpawnOptions) => OfficialProcess | Promise<OfficialProcess>;
 const MAX_STDERR_BYTES = 16 * 1024;
@@ -196,13 +204,14 @@ const kimiContainerConfigRoot = "/tmp";
 const kimiDefaultBaseUrl = "https://api.kimi.com/coding/v1";
 
 const DEFINITIONS: Record<OfficialHarnessName, HarnessDefinition> = {
-  "claude-code": { id: "claude-code", displayName: "Claude Code", executable: "claude", transportPreference: "official-cli", transcriptFormat: "stream-json", supportsResume: true },
-  codex: { id: "codex", displayName: "Codex", executable: "codex", transportPreference: "official-cli", transcriptFormat: "codex-jsonl", supportsResume: true },
-  "deepseek-harness": { id: "deepseek-harness", displayName: "DeepSeek Harness", executable: "deepseek-harness", aliases: ["dsh-acp", "dsh"], transportPreference: "acp", transcriptFormat: "acp-events", supportsResume: true },
-  zcode: { id: "zcode", displayName: "ZCode", executable: "zcode", transportPreference: "official-cli", transcriptFormat: "json", supportsResume: true },
-  "kimi-code": { id: "kimi-code", displayName: "Kimi Code", executable: "kimi", transportPreference: "acp", transcriptFormat: "acp-events", supportsResume: true },
-  pi: { id: "pi", displayName: "Pi", executable: "pi", transportPreference: "official-cli", transcriptFormat: "stream-json", supportsResume: true },
-  "qwen-code": { id: "qwen-code", displayName: "Qwen Code", executable: "qwen", transportPreference: "official-cli", transcriptFormat: "stream-json", supportsResume: false },
+  "claude-code": { id: "claude-code", displayName: "Claude Code", executable: "claude", acpExecutable: "claude-agent-acp", acpExternal: true, transportPreference: "acp", transcriptFormat: "stream-json", supportsResume: true, cliFallback: true },
+  codex: { id: "codex", displayName: "Codex", executable: "codex", acpExecutable: "codex-acp", acpExternal: true, transportPreference: "acp", transcriptFormat: "codex-jsonl", supportsResume: true, cliFallback: true },
+  "deepseek-harness": { id: "deepseek-harness", displayName: "DeepSeek Harness", executable: "deepseek-harness", aliases: ["dsh-acp", "dsh"], acpExecutable: "dsh-acp", acpAliases: ["dsh"], acpArgs: ["--profile", "acp"], transportPreference: "acp", transcriptFormat: "acp-events", supportsResume: true, cliFallback: true },
+  zcode: { id: "zcode", displayName: "ZCode", executable: "zcode", acpExecutable: "zcode-acp-server", acpExternal: true, transportPreference: "acp", transcriptFormat: "json", supportsResume: true, cliFallback: true },
+  "kimi-code": { id: "kimi-code", displayName: "Kimi Code", executable: "kimi", transportPreference: "acp", transcriptFormat: "acp-events", supportsResume: true, cliFallback: true },
+  pi: { id: "pi", displayName: "Pi", executable: "pi", acpExecutable: "openma-pi-acp", acpExternal: true, transportPreference: "acp", transcriptFormat: "stream-json", supportsResume: true, cliFallback: true },
+  "qwen-code": { id: "qwen-code", displayName: "Qwen Code", executable: "qwen", acpArgs: ["--acp"], transportPreference: "acp", transcriptFormat: "stream-json", supportsResume: false, cliFallback: true },
+  "antigravity-cli": { id: "antigravity-cli", displayName: "Antigravity CLI", executable: "agy", acpArgs: ["acp"], transportPreference: "acp", transcriptFormat: "acp-events", supportsResume: true, cliFallback: true },
 };
 
 export function officialHarnesses(): HarnessDefinition[] {
@@ -223,9 +232,15 @@ export function resolveHarnessExecutable(definition: HarnessDefinition, containe
   return [definition.executable, ...(definition.aliases ?? [])].find((candidate) => Boolean(Bun.which(candidate))) ?? definition.executable;
 }
 
+function resolveAcpExecutable(definition: HarnessDefinition, containerImage?: string): string {
+  if (containerImage) return definition.acpExecutable ?? definition.executable;
+  const candidates = [definition.acpExecutable, ...(definition.acpAliases ?? [])].filter((value): value is string => Boolean(value));
+  return candidates.find((candidate) => Boolean(Bun.which(candidate))) ?? candidates[0] ?? definition.executable;
+}
+
 export function harnessAcpAvailable(definition: HarnessDefinition, image?: string, injected = false): boolean {
   return definition.transportPreference === "acp" && Boolean(
-    injected || image || process.env.MAO_ACP_AVAILABLE === "1" || Bun.which(resolveHarnessExecutable(definition)),
+    injected || (Boolean(image) && !definition.acpExternal) || process.env.MAO_ACP_AVAILABLE === "1" || Bun.which(resolveAcpExecutable(definition)),
   );
 }
 
@@ -235,15 +250,13 @@ export function harnessCredentialVariable(definition: HarnessDefinition): string
   if (definition.id === "qwen-code" || definition.id === "pi" || definition.id === "zcode") return "OPENAI_API_KEY";
   if (definition.id === "codex") return "CODEX_API_KEY";
   if (definition.id === "claude-code") return "ANTHROPIC_API_KEY";
+  if (definition.id === "antigravity-cli") return "GEMINI_API_KEY";
 }
 
 /** Returns the official ACP process command, unwrapping the published Windows launcher when needed. */
 export function officialAcpExecutable(definition: HarnessDefinition, containerImage?: string): string[] {
-  const executable = resolveHarnessExecutable(definition, containerImage);
-  if (definition.id === "deepseek-harness" && executable === "dsh") {
-    return ["dsh", "--profile", "acp"];
-  }
-  return [executable];
+  const executable = resolveAcpExecutable(definition, containerImage);
+  return [executable, ...(definition.acpArgs ?? [])];
 }
 
 export function chooseTransport(definition: HarnessDefinition, acpAvailable: boolean): HarnessTransportKind {
@@ -256,10 +269,9 @@ export function chooseTransport(definition: HarnessDefinition, acpAvailable: boo
  * only need to inspect the declared preference.
  */
 export function requireDeclaredTransport(definition: HarnessDefinition, acpAvailable: boolean): HarnessTransportKind {
-  if (definition.transportPreference === "acp" && !acpAvailable) {
-    throw new Error(`${definition.displayName} requires the official ACP transport`);
-  }
-  return definition.transportPreference;
+  if (definition.transportPreference === "acp" && acpAvailable) return "acp";
+  if (definition.cliFallback) return "official-cli";
+  throw new Error(`${definition.displayName} has no available declared transport`);
 }
 
 export function harnessEndpointEnv(definition: HarnessDefinition, baseUrl: string): Record<string, string> {
@@ -282,6 +294,7 @@ export function harnessEndpointEnv(definition: HarnessDefinition, baseUrl: strin
   if (definition.id === "deepseek-harness") return { DEEPSEEK_BASE_URL: baseUrl };
   if (definition.id === "pi") return { MAO_PI_BASE_URL: baseUrl };
   if (definition.id === "zcode") return { MAO_ZCODE_BASE_URL: baseUrl };
+  if (definition.id === "antigravity-cli") return { GOOGLE_GEMINI_BASE_URL: baseUrl };
   return {};
 }
 
@@ -304,6 +317,7 @@ export function officialCliInvocation(definition: HarnessDefinition, request: Ha
     return [executable, "--print", "--model", request.model, ...effort, ...budget, ...context, ...trust, "--output-format", "stream-json", "--verbose", "--include-partial-messages", ...(request.resumeId ? ["--resume", request.resumeId] : []), "--", prompt];
   }
   if (definition.id === "kimi-code") return [executable, "--model", request.model, "--output-format", "stream-json", ...(request.resumeId ? ["--session", request.resumeId] : []), "--prompt", prompt];
+  if (definition.id === "antigravity-cli") return [executable, "--prompt", prompt, "--model", request.model, "--output-format", "stream-json", ...(request.resumeId ? ["--conversation", request.resumeId] : [])];
   if (definition.id === "deepseek-harness") {
     return ["dsh", "--profile", "headless", "--json", ...(request.resumeId ? ["--session-id", request.resumeId] : []), "--", prompt];
   }
@@ -628,7 +642,7 @@ export class OfficialCliTransport implements HarnessTransport {
 }
 
 export function harnessProcessCommand(
-  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "network" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts" | "piModelsFile" | "kimiConfigFile" | "objectiveWorkerMailbox">,
+  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "network" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts" | "piModelsFile" | "kimiConfigFile" | "antigravitySettingsFile" | "objectiveWorkerMailbox">,
   relay?: Pick<HarnessRelay, "network" | "image">,
 ): { command: string[]; env: Record<string, string> } {
   const { command, env } = processCommand(argv, options, relay);
@@ -654,7 +668,7 @@ function materialMountPath(path: string) {
 }
 
 function processCommand(
-  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "pullPolicy" | "network" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts" | "piModelsFile" | "kimiConfigFile" | "objectiveWorkerMailbox">,
+  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "pullPolicy" | "network" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts" | "piModelsFile" | "kimiConfigFile" | "antigravitySettingsFile" | "objectiveWorkerMailbox">,
   relay?: Pick<HarnessRelay, "network" | "image">, containerName?: string, checkpoint?: ReturnType<typeof openDeepSeekOperatorCheckpoint>,
 ) {
   const hostEnv = ((globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {});
@@ -699,6 +713,12 @@ function processCommand(
       throw new Error("Kimi provider configuration requires a canonical local Linux container file");
     }
     mounts.push("--mount", `type=bind,source=${options.kimiConfigFile},target=${kimiContainerConfigRoot}/config.toml,readonly`);
+  }
+  if (options.antigravitySettingsFile !== undefined) {
+    if (!image || !supportsLocalProjectMounts() || !materialMountPath(options.antigravitySettingsFile)?.isFile()) {
+      throw new Error("Antigravity settings require a canonical local Linux container file");
+    }
+    mounts.push("--mount", `type=bind,source=${options.antigravitySettingsFile},target=/tmp/.gemini/antigravity-cli/settings.json,readonly`);
   }
   if (options.platformContractRoot !== undefined) {
     if (!image || !supportsLocalProjectMounts() || !materialMountPath(options.platformContractRoot)?.isDirectory()) {
@@ -880,11 +900,12 @@ export async function spawnOfficialProcess(
     };
     temporaryConfig = options.zcodeModel !== undefined
       ? stageZCodeProfile(options.zcodeModel, options.env, join(harnessControlPlaneRoot, ".factory"))
-      : preparePiConfig(argv, launchOptions) ?? prepareKimiConfig(argv, launchOptions);
+      : preparePiConfig(argv, launchOptions) ?? prepareKimiConfig(argv, launchOptions) ?? prepareAntigravityConfig(argv, launchOptions);
     if (temporaryConfig) {
       launchOptions.env = { ...launchOptions.env, ...temporaryConfig.env };
       launchOptions.piModelsFile = temporaryConfig.piModelsFile;
       launchOptions.kimiConfigFile = temporaryConfig.kimiConfigFile;
+      launchOptions.antigravitySettingsFile = temporaryConfig.antigravitySettingsFile;
       if (temporaryConfig.kimiConfigFile) {
         delete launchOptions.env.KIMI_API_KEY;
         delete launchOptions.env.KIMI_MODEL_API_KEY;
@@ -952,7 +973,7 @@ export async function spawnOfficialProcess(
 function windowsHarnessCommand(command: string[], env: Record<string, string>, image?: string): string[] {
   if (process.platform !== "win32" || image) return command;
   const bin = basename(command[0] ?? "").toLowerCase().replace(/\.cmd$/, "");
-  if (bin !== "dsh" && bin !== "dsh-acp" && bin !== "qwen" && bin !== "pi") return command;
+  if (bin !== "dsh" && bin !== "dsh-acp" && bin !== "qwen" && bin !== "pi" && bin !== "agy" && bin !== "agy-acp" && bin !== "claude-agent-acp" && bin !== "codex-acp" && bin !== "openma-pi-acp" && bin !== "zcode-acp-server") return command;
   const launcher = Bun.which(command[0]);
   if (!launcher || !/\.cmd$/i.test(launcher)) return command;
   const directory = dirname(launcher);
@@ -968,12 +989,18 @@ function windowsHarnessCommand(command: string[], env: Record<string, string>, i
   if (!node) return command;
   const packagePaths = bin === "pi"
     ? ["@earendil-works/pi-coding-agent/dist/bundle/cli.js", "@mariozechner/pi-coding-agent/dist/cli.js"]
-    : [bin === "dsh-acp" ? "@openma/deepseek-harness-acp/dist/bin.js" : "@qwen-code/qwen-code/cli-entry.js"];
+    : bin === "dsh-acp" ? ["@openma/deepseek-harness-acp/dist/bin.js"]
+      : bin === "qwen" ? ["@qwen-code/qwen-code/cli-entry.js"]
+        : bin === "claude-agent-acp" ? ["@agentclientprotocol/claude-agent-acp/dist/index.js"]
+            : bin === "codex-acp" ? ["@agentclientprotocol/codex-acp/dist/index.js"]
+              : bin === "openma-pi-acp" ? ["@openma/pi-acp/dist/index.js"]
+                : bin === "agy-acp" ? ["agy-acp/dist/main.js"]
+                  : ["zcode-acp-server/dist/cli.js", "zcode-acp-server/dist/index.js"];
   const packageEntry = packagePaths.flatMap((path) => [resolve(directory, "..", path), resolve(directory, "node_modules", path)]).find(fileExists);
   return packageEntry ? [node, packageEntry, ...command.slice(1)] : command;
 }
 
-type TemporaryHarnessConfig = { env: Record<string, string>; piModelsFile?: string; kimiConfigFile?: string; redactions?: readonly string[]; cleanup: () => void };
+type TemporaryHarnessConfig = { env: Record<string, string>; piModelsFile?: string; kimiConfigFile?: string; antigravitySettingsFile?: string; redactions?: readonly string[]; cleanup: () => void };
 
 function preparePiConfig(argv: readonly string[], options: Pick<SpawnOptions, "env" | "containerImage" | "network">): TemporaryHarnessConfig | undefined {
   const configuredBase = options.env.MAO_PI_BASE_URL;
@@ -1048,6 +1075,38 @@ function prepareKimiConfig(argv: readonly string[], options: Pick<SpawnOptions, 
     return container
       ? { env: { ...env, ...(options.network === "egress" ? { NODE_USE_ENV_PROXY: "1" } : {}) }, kimiConfigFile: configFile, redactions: [apiKey], cleanup }
       : { env, cleanup };
+  } catch (error) {
+    cleanup();
+    throw error;
+  }
+}
+
+function prepareAntigravityConfig(argv: readonly string[], options: Pick<SpawnOptions, "env" | "containerImage" | "network">): TemporaryHarnessConfig | undefined {
+  // The official ACP entry point is `agy acp`. Provisioned ACP adapters may
+  // expose the equivalent `agy-acp` launcher, so both commands must receive
+  // the same isolated HOME and provider settings before startup.
+  if (!/^agy(?:-acp)?(?:\.exe|\.cmd)?$/i.test(basename(argv[0] ?? ""))) return undefined;
+  const baseUrl = options.env.GOOGLE_GEMINI_BASE_URL;
+  const apiKey = options.env.GEMINI_API_KEY;
+  if (!baseUrl || !apiKey) throw new Error("Antigravity Gemini provider requires GOOGLE_GEMINI_BASE_URL and GEMINI_API_KEY");
+  const container = Boolean(options.containerImage);
+  if (container && !supportsLocalProjectMounts()) throw new Error("Antigravity settings require a local Linux container runtime");
+  const home = mkdtempSync(join(realpathSync(tmpdir()), "mao-antigravity-config-"));
+  const configDirectory = join(home, ".gemini", "antigravity-cli");
+  mkdirSync(configDirectory, { recursive: true, mode: 0o700 });
+  const settingsFile = join(configDirectory, "settings.json");
+  const settings = JSON.stringify({ modelProvider: "gemini" });
+  const cleanup = () => rmSync(home, { recursive: true, force: true, maxRetries: 3 });
+  try {
+    writeFileSync(settingsFile, settings, { encoding: "utf8", mode: container ? 0o644 : 0o600 });
+    const env = {
+      GOOGLE_GEMINI_BASE_URL: baseUrl,
+      GEMINI_API_KEY: apiKey,
+      ...(container ? { HOME: "/tmp" } : { HOME: home, USERPROFILE: home }),
+    };
+    return container
+      ? { env: { ...env, ...(options.network === "egress" ? { NODE_USE_ENV_PROXY: "1" } : {}) }, antigravitySettingsFile: settingsFile, redactions: [apiKey], cleanup }
+      : { env, antigravitySettingsFile: settingsFile, redactions: [apiKey], cleanup };
   } catch (error) {
     cleanup();
     throw error;

@@ -5,7 +5,7 @@ import type { OperatorSignalInput } from "./db";
 import { materialOutputRoot, type CollectedMaterialFile, type createMaterialFileStage, type StagedMaterialFile } from "./material-files";
 import { projectSourceFacts } from "./project-sources";
 import type { PrepareProjectSources, PreparedProjectSources } from "./project-source-mounts";
-import { AcpTransport, defaultAcpSpawn, withKimiCliFallback, type AcpSpawn } from "./acp";
+import { AcpTransport, defaultAcpSpawn, withAcpFallback, type AcpSpawn } from "./acp";
 import { OfficialCliTransport, requireDeclaredTransport, harnessAcpAvailable, harnessControlPlaneRoot, harnessCredentialVariable, harnessEndpointEnv, harnessFailureReason, type HarnessEvent, type OfficialSpawn, type OperatorSandboxMount } from "./harness";
 import { HarnessTurn } from "./harness-turn";
 import { resolveOperatorBinding } from "./operator-binding";
@@ -261,20 +261,13 @@ export class OperatorCoordinator {
       this.signal(unit, unitRun, "blocked", "blocking", "Operator Harness 传输不可用", { detail: error instanceof Error ? error.message : "official-acp-unavailable", requiresAction: true });
       return;
     }
-    if (explicitModel && definition.transportPreference === "acp" && !useAcp) {
-      const reason = "operator-harness-requires-acp-for-model";
-      this.options.store.completeUnitRun(unitRun.id, "blocked", [], reason);
-      this.options.events.publish("operator.run.blocked", { runId, unitRunId, reason });
-      this.signal(unit, unitRun, "permission_request", "blocking", "Operator 需要支持当前模型的 Harness 传输", { detail: reason, requestedAction: "配置官方 ACP Harness", requiresAction: true });
-      return;
-    }
     const owner = createUnitRunOwner();
     const turn = new HarnessTurn(profile.sessionTimeoutSeconds);
     this.turns.set(unitRun.id, turn);
     const cli = new OfficialCliTransport(definition, turn.ownCliProcess(this.options.spawn), this.options.store.clock);
     const acpSpawn: AcpSpawn = this.options.acpSpawn ?? this.options.spawn ?? defaultAcpSpawn;
     const acp = useAcp ? new AcpTransport(definition, turn.ownProcess(acpSpawn)) : undefined;
-    const transport = acp && definition.id === "kimi-code" ? withKimiCliFallback(acp, cli) : acp ?? cli;
+    const transport = acp && definition.cliFallback ? withAcpFallback(acp, cli) : acp ?? cli;
     const outputIds = new Set(unitRun.outputs);
     const credentials: Record<string, string> = Object.create(null);
     const requested = new Set<string>();

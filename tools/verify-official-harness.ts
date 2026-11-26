@@ -49,6 +49,13 @@ function requestedTransports(args: string[], definition: HarnessDefinition): Arr
 function requestedForemanWitness(args: string[]): boolean { return hasFlag(args, "--foreman-witness"); }
 function missingCredential(text: string): boolean { return /(api[ _-]?key|credential|unauthori[sz]ed|authentication|auth[_ -]?required|not authenticated|login[_ -]?required|401|403|forbidden|missing.*(key|token|credential))/i.test(text); }
 
+function antigravityProviderEnv(definition: HarnessDefinition): Record<string, string> {
+  if (definition.id !== "antigravity-cli") return {};
+  const baseUrl = process.env.GOOGLE_GEMINI_BASE_URL ?? process.env.MAO_FOREMAN_ANTIGRAVITY_BASE_URL ?? "";
+  const apiKey = process.env.GEMINI_API_KEY ?? process.env.MAO_FOREMAN_ANTIGRAVITY_API_KEY ?? "";
+  return baseUrl && apiKey ? { GOOGLE_GEMINI_BASE_URL: baseUrl, GEMINI_API_KEY: apiKey } : {};
+}
+
 async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try { return await Promise.race([promise, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(message)), timeoutMs); })]); }
@@ -85,16 +92,18 @@ class LineReader {
   }
 }
 
-function acpArgs(definition: HarnessDefinition): string[] { return definition.id === "kimi-code" ? ["acp"] : []; }
-
-async function probeAcp(definition: HarnessDefinition, executable: string, witness: boolean, recordWitness: boolean): Promise<{ state: ProbeState; prompt?: "verified" | "failed"; record?: "verified" | "missing" | "failed"; error?: string }> {
+async function probeAcp(definition: HarnessDefinition, witness: boolean, recordWitness: boolean): Promise<{ state: ProbeState; prompt?: "verified" | "failed"; record?: "verified" | "missing" | "failed"; error?: string }> {
   const deepseekEnv = definition.id === "deepseek-harness" ? {
     ...(process.env.MAO_FOREMAN_DEEPSEEK_BASE_URL ? { DEEPSEEK_BASE_URL: process.env.MAO_FOREMAN_DEEPSEEK_BASE_URL } : {}),
     ...(process.env.MAO_FOREMAN_DEEPSEEK_API_KEY ? { DEEPSEEK_API_KEY: process.env.MAO_FOREMAN_DEEPSEEK_API_KEY } : {}),
   } : {};
-  const command = [...officialAcpExecutable(definition), ...acpArgs(definition)];
-  const childProcess = definition.id === "deepseek-harness" && Object.keys(deepseekEnv).length
-    ? await spawnOfficialProcess(command, { cwd: process.cwd(), env: deepseekEnv, stdin: "pipe", stdout: "pipe" })
+  const providerEnv = { ...deepseekEnv, ...antigravityProviderEnv(definition) };
+  if (definition.id === "antigravity-cli" && (!providerEnv.GOOGLE_GEMINI_BASE_URL || !providerEnv.GEMINI_API_KEY)) {
+    return { state: "missing_credentials", error: "official Harness credentials are unavailable" };
+  }
+  const command = officialAcpExecutable(definition);
+  const childProcess = (definition.id === "deepseek-harness" || definition.id === "antigravity-cli") && Object.keys(providerEnv).length
+    ? await spawnOfficialProcess(command, { cwd: process.cwd(), env: providerEnv, stdin: "pipe", stdout: "pipe" })
     : Bun.spawn(command, { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
   const workspace = mkdtempSync(join(tmpdir(), "mao-official-harness-"));
   const reader = new LineReader(childProcess.stdout);
@@ -164,7 +173,10 @@ async function probeCli(definition: HarnessDefinition, witness: boolean, recordW
     ...harnessEndpointEnv(definition, process.env.MAO_FOREMAN_KIMI_BASE_URL ?? process.env.KIMI_CODE_BASE_URL ?? process.env.KIMI_BASE_URL ?? ""),
     ...(process.env.MAO_FOREMAN_KIMI_API_KEY || process.env.KIMI_API_KEY ? { KIMI_API_KEY: process.env.MAO_FOREMAN_KIMI_API_KEY ?? process.env.KIMI_API_KEY } : {}),
     ...(process.env.KIMI_CODE_HOME ? { KIMI_CODE_HOME: process.env.KIMI_CODE_HOME } : {}),
-  } : {};
+  } : antigravityProviderEnv(definition);
+  if (definition.id === "antigravity-cli" && (!configuredEnv.GOOGLE_GEMINI_BASE_URL || !configuredEnv.GEMINI_API_KEY)) {
+    return { state: "missing_credentials", error: "official Harness credentials are unavailable" };
+  }
   let child: Awaited<ReturnType<typeof spawnOfficialProcess>> | undefined;
   let session: Awaited<ReturnType<OfficialCliTransport["start"]>> | undefined;
   try {
@@ -237,7 +249,7 @@ async function probe(definition: HarnessDefinition, witness: boolean, recordWitn
     result.version = await probeVersion(executable);
     for (const transport of transports) {
       const witnessResult = transport === "acp"
-        ? await probeAcp(definition, executable, witness, recordWitness)
+        ? await probeAcp(definition, witness, recordWitness)
         : await probeCli(definition, witness, recordWitness, model);
       result[transport] = witnessResult.state;
       result[`${transport}_prompt`] = witnessResult.prompt;

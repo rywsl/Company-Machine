@@ -10,6 +10,7 @@ import type { AsyncStorageProviders } from "./storage-factory";
 import type { Artifact, BusinessConversion, Event, HarnessProfile } from "./models";
 import { harnessControlPlaneRoot, officialHarnesses, resolveHarnessExecutable } from "./harness";
 import { operatorBindingView, parseOperatorBinding } from "./operator-binding";
+import { ensureHarnessAdapter } from "./harness-adapters";
 
 import { verifyHarness } from "./harness-verification";
 import { AsyncIngressService } from "./ingress";
@@ -965,6 +966,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (typeof input.runtime !== "string" || typeof input.role !== "string" || typeof input.model !== "string" || !input.model.trim()) return response({ error: "runtime, role, and model are required" }, 400);
         if (typeof input.api_key === "string" && input.api_key) return response({ error: "密钥必须通过项目资源请求写入保险箱" }, 400);
         const profile = await business.saveHarnessProfile({ ...input, base_url: typeof input.base_url === "string" ? input.base_url : "", model: input.model.trim(), secret_ref: typeof input.api_key_profile_id === "string" ? input.api_key_profile_id : undefined, api_key_configured: Boolean(input.api_key_profile_id) });
+        const adapterDefinition = officialHarnesses().find((item) => item.id === profile.runtime);
+        if (adapterDefinition && process.env.NODE_ENV !== "test") void ensureHarnessAdapter(adapterDefinition, asyncRoot).catch(() => {});
         if (profile.role === "foreman" && dispatchers.foreman) {
           for (const inboxId of await business.listQueuedForemanMessageIds()) dispatch("foreman", inboxId, business, dispatchers);
         }
