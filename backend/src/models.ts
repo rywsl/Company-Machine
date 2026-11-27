@@ -259,7 +259,7 @@ export interface HarnessProfile {
   image?: string;
   network?: string;
   secretRef?: string;
-  verification?: { state: string; reason?: string; checkedAt: string };
+  verification?: { state: string; reason?: string; reasonCode?: string; responseKind?: string; responseText?: string; checkedAt: string };
   updatedAt: string;
 }
 

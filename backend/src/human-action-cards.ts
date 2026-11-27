@@ -26,6 +26,11 @@ export interface HumanActionCard {
   answeredBy?: string;
   createdAt: string;
   updatedAt: string;
+  /** Presentation hints are persisted inside payload for old database compatibility. */
+  priority?: "normal" | "important" | "blocking";
+  presentation?: "inline" | "modal" | "inbox";
+  deferredUntil?: string;
+  affectedRoutes?: Array<{ label: string; page: string; params?: Record<string, string> }>;
 }
 
 function boundedSeconds(value: string | undefined, fallback: number, maximum: number): number {

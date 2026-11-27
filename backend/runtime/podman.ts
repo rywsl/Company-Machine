@@ -280,6 +280,7 @@ export class PodmanProvider implements ContainerProvider {
   private readonly platformOverride: string | undefined;
   private readonly relayImage: string | undefined;
   private readonly startForwarder: typeof startEgressForwarder | undefined;
+  private readonly dockerhubMirror: string | undefined;
 
   constructor(options: {
     executable?: string;
@@ -294,6 +295,7 @@ export class PodmanProvider implements ContainerProvider {
     clock?: Clock;
     relayImage?: string;
     startForwarder?: typeof startEgressForwarder;
+    dockerhubMirror?: string;
   } = {}) {
     this.executable = resolvePodmanExecutable(options.executable);
     this.allowUnproxiedEgress = options.allowUnproxiedEgress ?? false;
@@ -313,6 +315,7 @@ export class PodmanProvider implements ContainerProvider {
     this.clock = options.clock ?? new SystemClock();
     this.relayImage = options.relayImage ?? environment().MAO_EGRESS_RELAY_IMAGE;
     this.startForwarder = options.startForwarder;
+    this.dockerhubMirror = options.dockerhubMirror;
   }
 
   protected command(...args: string[]): string[] {
@@ -420,7 +423,7 @@ export class PodmanProvider implements ContainerProvider {
     catch (error) {
       if (!(error instanceof PodmanError) || error.code !== "IMAGE_NOT_FOUND") throw error;
     }
-    const candidate = await resolveDockerHubImage(image);
+    const candidate = await resolveDockerHubImage(image, this.dockerhubMirror ? { mirror: this.dockerhubMirror } : {});
     const pulled = await this.run(this.command("pull", candidate), { timeoutMs: 10 * 60_000 });
     if (pulled.exitCode !== 0) throw new PodmanError("IMAGE_PULL_FAILED", `Image pull failed in ${this.name}`, { image, candidate, stderr: text(pulled.stderr) });
     const resolved = await this.resolveImage(candidate).catch(() => undefined);

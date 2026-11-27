@@ -8,7 +8,9 @@ import { foremanCredentialAsync, redactForemanText } from "./foreman-credentials
 import { zcodeNativeRequirement } from "./zcode-harness";
 
 const verificationReply = "MAO-OK";
-type Outcome = { state: "verified" | "failed"; reason: string };
+export type HarnessVerificationReasonCode = "HARNESS_NOT_FOUND" | "BASE_URL_INVALID" | "CREDENTIAL_MISSING" | "RUNTIME_UNAVAILABLE" | "TRANSPORT_UNAVAILABLE" | "TEXT_ONLY_REQUIRED" | "TEXT_MISMATCH" | "SESSION_FAILED" | "TIMEOUT" | "CANCELLED" | "HARNESS_ERROR";
+export type HarnessVerificationResponseKind = "text" | "tool" | "record" | "secret_request" | "operator_signal" | "empty";
+type Outcome = { state: "verified" | "failed"; reason: string; reasonCode: HarnessVerificationReasonCode; responseKind: HarnessVerificationResponseKind; responseText?: string };
 
 interface VerificationOptions {
   spawn?: OfficialSpawn;
@@ -19,11 +21,11 @@ interface VerificationOptions {
   readSecret?: (ref: string) => Promise<string | undefined>;
 }
 
-const failed = (reason: string): Outcome => ({ state: "failed", reason });
+const failed = (reason: string, reasonCode: HarnessVerificationReasonCode, responseKind: HarnessVerificationResponseKind = "empty"): Outcome => ({ state: "failed", reason, reasonCode, responseKind });
 
 export async function verifyHarness(profile: HarnessProfile, options: VerificationOptions): Promise<Outcome> {
   const definition = resolveOfficialHarness(profile.runtime);
-  if (!definition) return failed("未找到配置的官方 Harness");
+  if (!definition) return failed("未找到配置的官方 Harness", "HARNESS_NOT_FOUND");
   let env: Record<string, string>;
   const variable = harnessCredentialVariable(definition);
   const operatorKey = profile.role === "operator" && variable && profile.secretRef
@@ -36,16 +38,16 @@ export async function verifyHarness(profile: HarnessProfile, options: Verificati
     env = harnessEndpointEnv(definition, credential?.baseUrl ?? profile.baseUrl);
     if (credential) env[credential.variable] = credential.value;
   } catch {
-    return failed("Harness Base URL 无效");
+    return failed("Harness Base URL 无效", "BASE_URL_INVALID");
   }
-  if (definition.id === "pi" && env.MAO_PI_BASE_URL && profile.image && !supportsLocalProjectMounts()) return failed(piContainerMountRequirement);
-  if (definition.id === "zcode" && profile.image) return failed(zcodeNativeRequirement);
+  if (definition.id === "pi" && env.MAO_PI_BASE_URL && profile.image && !supportsLocalProjectMounts()) return failed(piContainerMountRequirement, "HARNESS_ERROR");
+  if (definition.id === "zcode" && profile.image) return failed(zcodeNativeRequirement, "HARNESS_ERROR");
   const acpAvailable = harnessAcpAvailable(definition, profile.image, Boolean(options.acpSpawn));
   let useAcp: boolean;
   try {
     useAcp = requireDeclaredTransport(definition, acpAvailable) === "acp";
   } catch (error) {
-    return failed(error instanceof Error ? error.message : "官方 Harness 传输不可用");
+    return failed(error instanceof Error ? error.message : "官方 Harness 传输不可用", "TRANSPORT_UNAVAILABLE");
   }
 
   let stopped = false;
@@ -66,14 +68,14 @@ export async function verifyHarness(profile: HarnessProfile, options: Verificati
 
   let finishInterruption!: (outcome: Outcome) => void;
   const interruption = new Promise<Outcome>((resolve) => { finishInterruption = resolve; });
-  function interrupt(reason: string) {
+  function interrupt(reason: string, reasonCode: HarnessVerificationReasonCode) {
     stopped = true;
-    finishInterruption(failed(reason));
+    finishInterruption(failed(reason, reasonCode));
   }
-  const abort = () => interrupt("官方 Harness 验证已取消");
+  const abort = () => interrupt("官方 Harness 验证已取消", "CANCELLED");
   if (options.signal.aborted) abort();
   options.signal.addEventListener("abort", abort, { once: true });
-  const timer = setTimeout(() => interrupt("官方 Harness 验证超时"), options.timeoutMs ?? (definition.id === "deepseek-harness" ? 180_000 : 45_000));
+  const timer = setTimeout(() => interrupt("官方 Harness 验证超时", "TIMEOUT"), options.timeoutMs ?? (definition.id === "deepseek-harness" ? 180_000 : 45_000));
   const acpSpawn = options.acpSpawn ?? (profile.role === "operator" ? options.spawn : undefined) ?? defaultAcpSpawn;
   const cli = new OfficialCliTransport(definition, options.spawn);
   const transport = useAcp
@@ -81,15 +83,15 @@ export async function verifyHarness(profile: HarnessProfile, options: Verificati
     : cli;
 
   async function probe(): Promise<Outcome> {
-    if (stopped) return failed("官方 Harness 验证已取消");
+    if (stopped) return failed("官方 Harness 验证已取消", "CANCELLED");
     if (profile.image) {
       try {
         await options.ensureRuntime();
       } catch {
-        return failed("容器运行时未就绪");
+        return failed("容器运行时未就绪", "RUNTIME_UNAVAILABLE");
       }
     }
-    if (stopped) return failed("官方 Harness 验证已取消");
+    if (stopped) return failed("官方 Harness 验证已取消", "CANCELLED");
 
     workspace = mkdtempSync(join(tmpdir(), "mao-harness-verify-"));
     const started = await transport.start({
@@ -99,7 +101,6 @@ export async function verifyHarness(profile: HarnessProfile, options: Verificati
       requireModelSelection: useAcp,
       thinkingEffort: profile.thinkingEffort,
       contextTokens: profile.contextTokens,
-      maxTurns: profile.maxTurns,
       sessionBudgetUsd: profile.sessionBudgetUsd,
       cwd: workspace,
       env,
@@ -113,7 +114,7 @@ export async function verifyHarness(profile: HarnessProfile, options: Verificati
     });
     if (stopped) {
       await started.close();
-      return failed("官方 Harness 验证已取消");
+      return failed("官方 Harness 验证已取消", "CANCELLED");
     }
     session = started;
 
@@ -121,21 +122,22 @@ export async function verifyHarness(profile: HarnessProfile, options: Verificati
     let finished = false;
     for await (const event of session.events()) {
       if (event.type === "session.failed") {
-        return failed(useAcp ? redactForemanText(harnessFailureReason(event), credential?.value).slice(0, 400) : "官方 Harness 会话失败");
+        return failed(useAcp ? redactForemanText(harnessFailureReason(event), credential?.value).slice(0, 400) : "官方 Harness 会话失败", "SESSION_FAILED");
       }
       if (event.type === "tool.started" || event.type === "tool.finished" || event.type === "record" || event.type === "secret.request" || event.type === "operator.signal") {
-        return failed("官方 Harness 验证应只返回文本");
+        const responseKind = event.type === "record" ? "record" : event.type === "secret.request" ? "secret_request" : event.type === "operator.signal" ? "operator_signal" : "tool";
+        return failed("官方 Harness 验证应只返回文本", "TEXT_ONLY_REQUIRED", responseKind);
       }
       if (event.type === "text.delta" && event.text) reply += event.text;
       if (event.type === "session.finished") {
         finished = true;
         if (!reply && event.text) reply = event.text;
       }
-      if (reply.length > 128) return failed("官方 Harness 未返回预期文本");
+      if (reply.length > 128) return failed("官方 Harness 未返回预期文本", "TEXT_MISMATCH", "text");
     }
     return finished && reply.trim() === verificationReply
-      ? { state: "verified", reason: "官方 Harness 已返回验证响应" }
-      : failed("官方 Harness 未返回预期文本");
+      ? { state: "verified", reason: "官方 Harness 已返回验证响应", reasonCode: "TEXT_ONLY_REQUIRED", responseKind: "text", responseText: reply.trim() }
+      : failed("官方 Harness 未返回预期文本", "TEXT_MISMATCH", reply ? "text" : "empty");
   }
 
   try {
@@ -143,7 +145,7 @@ export async function verifyHarness(profile: HarnessProfile, options: Verificati
   } catch (error) {
     return failed(useAcp && error instanceof Error
       ? redactForemanText(error.message, credential?.value).slice(0, 400)
-      : "官方 Harness 无法完成验证");
+      : "官方 Harness 无法完成验证", "HARNESS_ERROR");
   } finally {
     stopped = true;
     clearTimeout(timer);

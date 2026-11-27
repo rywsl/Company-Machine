@@ -27,6 +27,7 @@ export const foremanMailboxContract = [
   "platform.settings.get 读取平台非机密配置。platform.settings.patch 修改非机密平台配置（runtime、sandbox、acp、autonomy）。",
   "platform.harness.configure 配置非机密的官方 Harness profile（role、runtime、model、base_url、thinking_effort、context 等）。需要用户填写 Harness API Key 时使用 platform.credential.prompt 弹出被动密钥输入与验证卡片。",
   "用户要求修改宪法规则时使用 platform.constitution.propose 提交 mrlSource 与 summary，平台执行 MRL 静态检查通过后向用户弹出被动签批卡片。",
+  "platform.constitution.draft.save 保存自然语言宪法草案。Foreman 负责补充 compiledMrl 后再次调用同一操作，平台只接受内核校验通过的编译结果。",
   "文件和物料使用引用。",
 ].join(" ");
 
@@ -50,7 +51,7 @@ type Scope = {
   readOnly?: boolean;
   resultRunId?: string;
 };
-type Operation = { method: "GET" | "POST" | "PATCH"; path: string; body?: Record<string, unknown> };
+type Operation = { method: "GET" | "POST" | "PATCH" | "PUT"; path: string; body?: Record<string, unknown> };
 
 const object = (value: unknown): value is Record<string, unknown> =>
   Boolean(value && typeof value === "object" && !Array.isArray(value));
@@ -137,6 +138,19 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
         inbox_id: scope.inboxId,
       },
     };
+  }
+  if (op === "platform.constitution.draft.save") {
+    const naturalText = typeof args.naturalText === "string" ? args.naturalText : typeof args.natural_text === "string" ? args.natural_text : "";
+    if (!text(naturalText)) return;
+    if (args.variables !== undefined && !Array.isArray(args.variables)) return;
+    if (args.references !== undefined && !Array.isArray(args.references)) return;
+    const compiledMrl = typeof args.compiledMrl === "string" ? args.compiledMrl : typeof args.compiled_mrl === "string" ? args.compiled_mrl : undefined;
+    return { method: "PUT", path: "/api/v1/constitution/drafts", body: {
+      natural_text: naturalText,
+      variables: args.variables,
+      references: args.references,
+      ...(compiledMrl ? { compiled_mrl: compiledMrl } : {}),
+    } };
   }
   if (op === "project.secret.request") return secretRequest(args, scope);
   if (op === "project.resource.ready") {
@@ -302,7 +316,7 @@ function reported(op: string, value: unknown): unknown {
   if (op === "business.run.show") {
     return { id: value.id, status: value.status, trigger: value.trigger, units: value.units, registry_runs: value.registry_runs };
   }
-  if (op === "project.secret.request" || op === "project.resource.ready" || op === "platform.credential.prompt" || op === "platform.constitution.propose") {
+  if (op === "project.secret.request" || op === "project.resource.ready" || op === "platform.credential.prompt" || op === "platform.constitution.propose" || op === "platform.constitution.draft.save") {
     return { id: value.request_id ?? value.id, status: value.state ?? value.status, ...(value.diagnostics ? { diagnostics: value.diagnostics } : {}) };
   }
   if (op === "platform.settings.get" || op === "platform.settings.patch" || op === "platform.harness.configure") {

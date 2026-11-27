@@ -45,6 +45,9 @@ import { validateOperatorSandboxGrant } from "./runtime-revisions";
 import { defaultPlatformSettings, mergePlatformSettings, setActivePlatformSettingsOverride, validatePlatformSettingsPatch, type PlatformSettingsPatch } from "./platform-settings";
 import { evaluateMrlSandbox, inspectConstitutionSource, validateConstitutionMrl, writeConstitutionFile } from "./mrl-governance-api";
 import { officialHarness } from "./harness";
+import { buildConstitutionDraft } from "./constitution-draft";
+import { defaultTrustedForemanImage, trustedForemanImageProjection } from "./trusted-foreman-image";
+import { buildWebMentionTree } from "./web-mentions";
 
 const headers = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
 const response = (value: unknown, status = 200): Response => new Response(JSON.stringify(value), { status, headers });
@@ -265,7 +268,11 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     || (env.MAO_CONTAINER_RUNTIME?.toLowerCase() ?? "podman") !== "podman")) {
     throw new Error("DeepSeek checkpoint handoff requires Linux Podman, remote SQL, S3 and OpenBao Transit");
   }
-  const runtime = options.runtime ?? selectedContainerProvider(options.env?.MAO_CONTAINER_RUNTIME?.toLowerCase());
+  let runtime = options.runtime ?? selectedContainerProvider(options.env?.MAO_CONTAINER_RUNTIME?.toLowerCase());
+  const refreshRuntimeFromSettings = () => {
+    if (options.runtime) return;
+    runtime = selectedContainerProvider();
+  };
   const ensureRuntime = options.ensureRuntime ?? (async () => {
     const health = await runtime.ensureReady();
     if (!health.available) throw new Error(health.reason ?? "container runtime unavailable");
@@ -902,10 +909,22 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           runtime.health().then((result) => result.available, () => false),
         ]);
         const constitution = asyncConstitutionProjection(asyncRoot);
+        const storedPlatform = await business.getPlatformRecord("platform_settings");
+        const platformSettings = mergePlatformSettings(defaultPlatformSettings(), storedPlatform?.value as PlatformSettingsPatch | undefined, storedPlatform?.updatedAt);
         const allowedSystems = new Set(allSystems.map((system) => system.id));
         const factory = { ...factoryGraph, nodes: factoryGraph.nodes.filter((node) => allowedSystems.has(node.id)) };
         const runs = runGroups.flat();
         const runStatus = Object.fromEntries(runs.reduce((counts, run) => counts.set(run.status, (counts.get(run.status) ?? 0) + 1), new Map<string, number>()));
+        const pendingActions = humanActionCards.filter((card) => card.status === "open" || card.status === "claimed").length;
+        const dashboard = {
+          observedAt: business.timestamp(),
+          running: Number(runStatus.running ?? 0) + Number(runStatus.queued ?? 0),
+          completed: Number(runStatus.completed ?? 0),
+          workareas: systems.length,
+          exceptions: Number(runStatus.failed ?? 0) + signals.filter((signal) => signal.severity === "error" || signal.severity === "blocking").length,
+          pendingActions,
+          routes: { running: { page: "logs", filter: "run" }, completed: { page: "assets" }, workareas: { page: "compose" }, exceptions: { page: "logs", filter: "security" } },
+        };
         const assetTotal = assets.length;
         const assetWindow = assets.slice(-50);
         const assetFirst = assetWindow[0];
@@ -919,12 +938,18 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
             export: systems.filter(({ id }) => hasWholeSystemScope(id)).map(({ id }) => id),
             accept: roleAllowed("foreman") ? systems.filter(({ id }) => hasWholeSystemScope(id)).map(({ id }) => id) : [],
           },
-          connection: { state: "connected" }, status: { at: business.timestamp(), runs: runStatus }, graph: { factory }, assets: assetWindow,
+          connection: { state: "connected" }, status: { at: business.timestamp(), runs: runStatus }, dashboard, graph: { factory }, assets: assetWindow,
           assetTotal, assetOlderCursor, logs: events.slice(-50).map((event) => ({ id: event.id, seq: event.seq, kind: event.type, at: event.createdAt, data: event.data })), talk,
           improvements, runtime_revisions: revisions, runtime_controls: controls, human_action_cards: humanActionCards,
           harnesses: asyncHarnessProjection(),
-          harness_profiles: profiles, dependencies: { harnesses: asyncHarnessProjection(), [runtime.name]: { name: runtime.name, state: providerHealth ? "online" : "offline" }, storage: { mode: storage.config.mode, state: await storage.state.status(), blob: storage.blob.status(), secret: storage.secret.status(), kms: storage.kms.status() } },
-           foreman: { configured: profiles.some((profile) => profile.role === "foreman"), setup_required: !profiles.some((profile) => profile.role === "foreman"), runtime: profiles.find((profile) => profile.role === "foreman")?.runtime ?? null, model: profiles.find((profile) => profile.role === "foreman")?.model ?? null, profile: profiles.find((profile) => profile.role === "foreman") ?? null }, secrets, constitution, operator_signals: signals,
+          harness_profiles: profiles, dependencies: {
+            harnesses: asyncHarnessProjection(),
+            podman: { name: "podman", state: runtime.name === "podman" ? providerHealth ? "online" : "offline" : "inactive", message: runtime.name === "podman" ? undefined : "当前使用 Kiri" },
+            kiri: { name: "kiri", state: runtime.name === "kiri" ? providerHealth ? "online" : "offline" : "inactive", message: runtime.name === "kiri" ? undefined : "当前使用 Podman" },
+            [runtime.name]: { name: runtime.name, state: providerHealth ? "online" : "offline" },
+            storage: { mode: storage.config.mode, state: await storage.state.status(), blob: storage.blob.status(), secret: storage.secret.status(), kms: storage.kms.status() },
+          },
+          foreman: { configured: profiles.some((profile) => profile.role === "foreman"), setup_required: !profiles.some((profile) => profile.role === "foreman"), runtime: profiles.find((profile) => profile.role === "foreman")?.runtime ?? null, model: profiles.find((profile) => profile.role === "foreman")?.model ?? null, mode: profiles.find((profile) => profile.role === "foreman")?.mode ?? null, runtime_provider: runtime.name, profile: profiles.find((profile) => profile.role === "foreman") ?? null }, secrets, platform_settings: platformSettings, trusted_foreman_image: trustedForemanImageProjection(), constitution, operator_signals: signals,
         };
       };
       if (url.pathname === "/api/web/bootstrap" && method === "GET") return response(await webBootstrap());
@@ -937,6 +962,19 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           return response({ ...graph, nodes: graph.nodes.filter((node) => systems.has(node.id)) });
         }
         return response(graph);
+      }
+      if (url.pathname === "/api/web/mentions" && method === "GET") {
+        const scope = url.searchParams.get("scope") ?? "factory";
+        if (scope !== "factory" && scope !== "workarea") return response({ code: "INVALID_MENTION_SCOPE", message: "scope 必须是 factory 或 workarea" }, 400);
+        const workarea = url.searchParams.get("workarea");
+        if (scope === "workarea" && !workarea) return response({ code: "WORKAREA_REQUIRED", message: "workarea 引用需要业务系统标识" }, 400);
+        if (workarea && !(await visibleAsyncSystem(workarea))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
+        const bootstrap = await webBootstrap();
+        const graph = scope === "workarea"
+          ? await graphFor(workarea ?? undefined)
+          : bootstrap.graph.factory;
+        if (!graph) return response({ code: "WORKAREA_NOT_FOUND", message: "厂区不存在" }, 404);
+        return response(buildWebMentionTree({ graph, assets: bootstrap.assets, logs: bootstrap.logs, query: url.searchParams.get("q") ?? "" }));
       }
       if (url.pathname === "/api/web/talk" && method === "GET") {
         const messages = await business.listTalkMessages(listLimit(url.searchParams.get("limit"), 80));
@@ -1066,7 +1104,9 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const input = await body();
         if (typeof input.runtime !== "string" || typeof input.role !== "string" || typeof input.model !== "string" || !input.model.trim()) return response({ error: "runtime, role, and model are required" }, 400);
         if (typeof input.api_key === "string" && input.api_key) return response({ error: "密钥必须通过项目资源请求写入保险箱" }, 400);
-        const profile = await business.saveHarnessProfile({ ...input, base_url: typeof input.base_url === "string" ? input.base_url : "", model: input.model.trim(), secret_ref: typeof input.api_key_profile_id === "string" ? input.api_key_profile_id : undefined, api_key_configured: Boolean(input.api_key_profile_id) });
+        const requestedImage = typeof input.image === "string" ? input.image.trim() : "";
+        const image = requestedImage || (input.role === "foreman" && input.execution_mode !== "native_host" ? defaultTrustedForemanImage() : undefined);
+        const profile = await business.saveHarnessProfile({ ...input, image, base_url: typeof input.base_url === "string" ? input.base_url : "", model: input.model.trim(), secret_ref: typeof input.api_key_profile_id === "string" ? input.api_key_profile_id : undefined, api_key_configured: Boolean(input.api_key_profile_id) });
         const adapterDefinition = officialHarnesses().find((item) => item.id === profile.runtime);
         if (adapterDefinition && process.env.NODE_ENV !== "test") void ensureHarnessAdapter(adapterDefinition, asyncRoot).catch(() => {});
         if (profile.role === "foreman" && dispatchers.foreman) {
@@ -1105,10 +1145,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         void verifyHarness(profile, {
            spawn: options.spawn, acpSpawn: options.acpSpawn, ensureRuntime,
           readSecret: options.readSecret ?? ((ref) => storage.secret.get(ref)), signal: controller.signal, timeoutMs: options.harnessVerificationTimeoutMs,
-        }).then(async ({ state, reason }) => {
+        }).then(async ({ state, reason, reasonCode, responseKind, responseText }) => {
           if (verificationJobs.get(profileId) !== controller) return;
           verificationJobs.delete(profileId);
-          const completed = await business.markHarnessVerification(profileId, state, reason);
+          const completed = await business.markHarnessVerification(profileId, state, reason, { reasonCode, responseKind, responseText });
           if (completed) await business.appendEvent("harness.profile.verification.completed", { id: profileId, runtime: profile.runtime, role: profile.role, verification: completed.verification });
         }).catch(async (error) => {
           if (verificationJobs.get(profileId) !== controller) return;
@@ -2022,12 +2062,34 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         };
         const saved = await business.setPlatformRecord("platform_settings", mergedPatch as unknown as Record<string, unknown>);
         setActivePlatformSettingsOverride(mergedPatch);
+        refreshRuntimeFromSettings();
         await business.appendEvent("platform.settings.updated", { updatedAt: saved.updatedAt });
         return response(mergePlatformSettings(defaultPlatformSettings(env), mergedPatch, saved.updatedAt));
       }
       if ((url.pathname === "/api/async/constitution" || url.pathname === "/api/v1/constitution") && method === "GET") {
         const stored = await business.getPlatformRecord("constitution_mrl");
-        return response(inspectConstitutionSource(asyncRoot, stored ? { source: String(stored.value.source ?? ""), updatedAt: stored.updatedAt } : null));
+        const view = inspectConstitutionSource(asyncRoot, stored ? { source: String(stored.value.source ?? ""), updatedAt: stored.updatedAt } : null);
+        const draft = stored?.value.draft && typeof stored.value.draft === "object" ? stored.value.draft : undefined;
+        return response({ ...view, draft });
+      }
+      if ((url.pathname === "/api/async/constitution/drafts" || url.pathname === "/api/v1/constitution/drafts") && method === "PUT") {
+        const denied = roleDenied("foreman");
+        if (denied) return denied;
+        const input = await body();
+        const stored = await business.getPlatformRecord("constitution_mrl");
+        const currentSource = typeof stored?.value.source === "string" ? stored.value.source : "";
+        const built = buildConstitutionDraft(input, currentSource, business.timestamp());
+        if (!built.draft) return response({ code: "CONSTITUTION_DRAFT_INVALID", message: built.error ?? "宪法自然语言草案无效", diagnostics: built.check.diagnostics }, 422);
+        const saved = await business.setPlatformRecord("constitution_mrl", { source: built.draft.compiledMrl, digest: built.draft.compiledDigest, draft: built.draft, by: "foreman" });
+        await business.appendEvent("constitution.draft.updated", { digest: built.draft.compiledDigest, status: built.draft.status, by: "foreman" });
+        if (built.draft.status === "pending_review") {
+          const queued = await business.enqueueForemanTalk({
+            body: `请处理新的宪法自然语言草案。使用 platform.constitution.draft.save 编译并校验，完成后提交签批卡。草案内容如下：\n${built.draft.naturalText}`,
+            metadata: { constitution_draft: true, constitution_natural_text: built.draft.naturalText, constitution_variables: built.draft.variables, constitution_references: built.draft.references },
+          });
+          dispatch("foreman", queued.envelope.id, business, dispatchers);
+        }
+        return response({ draft: built.draft, validation: built.check, updatedAt: saved.updatedAt });
       }
       if ((url.pathname === "/api/async/constitution" || url.pathname === "/api/v1/constitution") && method === "PUT") {
         const denied = roleDenied();

@@ -25,7 +25,7 @@ export function AskForemanButton({
       }}
     >
       <span className="ask-foreman-at">@</span>
-      <span>{label}</span>
+      {!compact && <span>{label}</span>}
     </button>
   );
 }

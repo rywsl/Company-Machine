@@ -24,6 +24,7 @@ export type KiriProviderOptions = KiriClientOptions & {
   egressEnv?: Record<string, string>;
   relayImage?: string;
   startForwarder?: NonNullable<ConstructorParameters<typeof PodmanProvider>[0]>["startForwarder"];
+  dockerhubMirror?: string;
 };
 
 const SERVICE_SOCKET = "/run/kiri/docker.sock";
@@ -158,6 +159,7 @@ export class KiriProvider extends PodmanProvider {
       clock: options.clock,
       relayImage: options.relayImage,
       startForwarder: options.startForwarder,
+      dockerhubMirror: options.dockerhubMirror,
     });
     this.client = client;
     this.commandRunner = runner;

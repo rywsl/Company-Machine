@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState, type ReactElement } from "react";
+import type { WebScope } from "../api";
 import type {
   Bootstrap,
   ContextReference,
@@ -10,6 +11,8 @@ import type {
 } from "../types";
 import { PassiveActionCard, PassiveSecretRequestCard } from "./PassiveActionCard";
 import { ReferenceChipBar } from "./ReferenceChipBar";
+import { MarkdownRenderer } from "./MarkdownRenderer";
+import { MentionPicker } from "./MentionPicker";
 
 const foremanTurnStatus: Record<ForemanTurn["status"], { rank: number; label: string }> = {
   queued: { rank: 0, label: "排队中" },
@@ -135,10 +138,13 @@ export function ForemanCopilotDock({
   onRefresh,
   onClose,
   onSend,
+  onAddReference,
   onCancel,
+  scope,
 }: {
   open: boolean;
   scopeTitle?: string;
+  scope?: WebScope;
   bootstrap: Bootstrap;
   talk: TalkMessage[];
   turns: Record<string, ForemanTurn>;
@@ -152,12 +158,14 @@ export function ForemanCopilotDock({
   onRefresh: () => Promise<void>;
   onClose: () => void;
   onSend: (text: string, refs?: ContextReference[]) => Promise<void>;
+  onAddReference: (ref: ContextReference) => void;
   onCancel: (id: string) => Promise<void>;
 }): ReactElement | null {
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
   const [cancelling, setCancelling] = useState<string>();
   const [clock, setClock] = useState(() => Date.now());
+  const [mentionQuery, setMentionQuery] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -218,6 +226,19 @@ export function ForemanCopilotDock({
     } finally {
       setSending(false);
     }
+  };
+
+  const handleTextChange = (value: string) => {
+    setText(value);
+    const match = value.match(/(?:^|\s)@([^\s@]*)$/);
+    setMentionQuery(match ? match[1] : null);
+  };
+  const selectMention = (ref: ContextReference) => {
+    const match = text.match(/(?:^|\s)@([^\s@]*)$/);
+    const next = match ? `${text.slice(0, match.index!)} @${ref.label} ` : `${text} @${ref.label} `;
+    setText(next);
+    setMentionQuery(null);
+    onAddReference(ref);
   };
 
   const elapsed = (at?: string) => {
@@ -362,7 +383,7 @@ export function ForemanCopilotDock({
                     ))}
                   </div>
                 )}
-                <p>{String(item.body ?? "—")}</p>
+                <MarkdownRenderer source={String(item.body ?? "—")} />
                 <small>
                   {historicalOrphan
                     ? "历史孤立记录 · 不参与当前业务"
@@ -454,12 +475,15 @@ export function ForemanCopilotDock({
 
       <form className="talk-form" onSubmit={submit}>
         <ReferenceChipBar references={references} onRemove={onRemoveReference} onClear={onClearReferences} />
+        <div className="talk-input-wrap">
         <textarea
           value={text}
-          onChange={(event) => setText(event.target.value)}
+          onChange={(event) => handleTextChange(event.target.value)}
           placeholder="告诉 Foreman 你想让工厂完成什么（也可让我帮你修改底层配置或申请密钥）…"
           rows={3}
         />
+        {mentionQuery !== null && <MentionPicker query={mentionQuery} scope={scope} graph={bootstrap.graph.workarea ?? bootstrap.graph.factory} assets={bootstrap.assets} logs={bootstrap.logs} onSelect={selectMention} onClose={() => setMentionQuery(null)} />}
+        </div>
         <button className="primary-button" type="submit" disabled={!text.trim() || sending}>
           {sending ? "发送中…" : "发送给 Foreman"}
         </button>

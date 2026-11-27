@@ -1948,13 +1948,18 @@ export class AsyncBusinessStore {
   }
 
   private humanActionCardFromRow(row: any): HumanActionCard {
+    const payload = parseJson(row.payload) as Record<string, unknown>;
     return { id: row.id, correlationId: row.correlation_id ?? (row.source_ref ? `corr:${row.source_ref}` : `corr:${row.id}`), kind: row.kind, status: row.status, businessSystemId: row.business_system_id ?? undefined,
       projectId: row.project_id ?? undefined, sourceRef: row.source_ref ?? undefined, title: row.title, summary: row.summary,
       detail: row.detail ?? undefined, payload: parseJson(row.payload), answerSchema: parseJson(row.answer_schema),
       idempotencyKey: row.idempotency_key, claimToken: row.claim_token ?? undefined, claimedBy: row.claimed_by ?? undefined,
       answer: row.answer ? parseJson(row.answer) : undefined, answeredBy: row.answered_by ?? undefined,
       expiresAt: row.expires_at ?? undefined, claimExpiresAt: row.claim_expires_at ?? undefined,
-      createdAt: row.created_at, updatedAt: row.updated_at };
+      createdAt: row.created_at, updatedAt: row.updated_at,
+      priority: payload.priority === "blocking" || payload.priority === "important" ? payload.priority : "normal",
+      presentation: payload.presentation === "modal" || payload.presentation === "inbox" ? payload.presentation : "inline",
+      deferredUntil: typeof payload.deferred_until === "string" ? payload.deferred_until : undefined,
+      affectedRoutes: Array.isArray(payload.affected_routes) ? payload.affected_routes as HumanActionCard["affectedRoutes"] : undefined };
   }
 
   async getSecretRequest(id: string): Promise<SecretRequest | undefined> {
@@ -3252,10 +3257,10 @@ export class AsyncBusinessStore {
       .run(json(settings), this.timestamp(), id);
   }
 
-  async markHarnessVerification(id: string, state: string, reason?: string): Promise<Record<string, unknown> | undefined> {
+  async markHarnessVerification(id: string, state: string, reason?: string, details?: { reasonCode?: string; responseKind?: string; responseText?: string }): Promise<Record<string, unknown> | undefined> {
     const row = await this.db.query<{ settings?: string }>("SELECT settings FROM async_harness_profiles WHERE id=?").get(id);
     if (!row) return undefined;
-    const settings = { ...parseJson(row.settings), verification: { state, reason, checkedAt: this.timestamp() } };
+    const settings = { ...parseJson(row.settings), verification: { state, reason, ...details, checkedAt: this.timestamp() } };
     await this.db.query("UPDATE async_harness_profiles SET settings=?,updated_at=? WHERE id=?")
       .run(json(settings), this.timestamp(), id);
     return (await this.listHarnessProfiles()).find((profile) => profile.id === id);

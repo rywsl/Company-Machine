@@ -6,6 +6,7 @@ import type {
   BusinessSystemDetail,
   ConstitutionValidationResult,
   ConstitutionView,
+  ConstitutionDraft,
   ContextReference,
   DeliverySummaryRecord,
   DeliveryWebhookRecord,
@@ -20,6 +21,7 @@ import type {
   IngressRouteRecord,
   LogPageData,
   MrlEvaluationResult,
+  MentionNode,
   OperatorBindingView,
   PlatformSettings,
   SecretRecord,
@@ -83,6 +85,12 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
 }
 
 export const getBootstrap = (scope?: WebScope, signal?: AbortSignal) => api<Bootstrap>(`/api/web/bootstrap?assetLimit=${PAGE_SIZE}${scopeQuery(scope)}`, { signal });
+export const getMentions = (query = "", scope?: WebScope, signal?: AbortSignal) => {
+  const params = new URLSearchParams({ q: query });
+  if (scope?.business_system_id) params.set("business_system_id", scope.business_system_id);
+  if (scope?.project_id) params.set("project_id", scope.project_id);
+  return api<MentionNode[]>(`/api/web/mentions?${params.toString()}`, { signal });
+};
 export const getGraph = (scope: "factory" | "workarea", workarea?: string, signal?: AbortSignal) =>
   api<Graph>(`/api/web/graph?scope=${scope}${workarea ? `&workarea=${encodeURIComponent(workarea)}` : ""}`, { signal });
 export const getTalk = (scope?: WebScope, signal?: AbortSignal) => api<TalkMessage[]>(`/api/web/talk?limit=80${scopeQuery(scope)}`, { signal });
@@ -209,6 +217,14 @@ export const proposeConstitutionSource = (source: string, summary?: string) =>
   api<{ id: string; status: string; card: HumanActionCard; validation: ConstitutionValidationResult }>("/api/v1/constitution/proposals", {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ source, summary }),
   });
+
+export const saveConstitutionDraft = (payload: {
+  natural_text: string;
+  variables?: Array<{ name: string; label?: string; type?: string; value?: unknown; editable?: boolean }>;
+  references?: ContextReference[];
+}) => api<{ draft: ConstitutionDraft; validation?: ConstitutionValidationResult; updatedAt?: string }>("/api/v1/constitution/drafts", {
+  method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+});
 
 export const evaluateMrl = (payload: { mode: "eval" | "template" | "rules"; source: string; env?: Record<string, unknown>; types?: Record<string, string>; budget?: number }) =>
   api<MrlEvaluationResult>("/api/v1/mrl/evaluate", {

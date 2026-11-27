@@ -46,7 +46,7 @@ M18 的正式实现依赖 M17 阶段门通过。纯 UI demo 用于交互确认�
 
 侧边栏默认完全离屏。收起后保留一个可发现、可拖动的 `MAO` 悬浮按钮。按钮释放在窗口左半区时侧边栏从左侧滑入，释放在窗口右半区时从右侧滑入。按钮的垂直位置和停靠侧属于本地交互偏好。
 
-Foreman 对话不属于侧边栏栏目。Foreman 只在编排画布中出现，并且默认隐藏。Foreman 对话开关与侧边栏开关相互独立。
+Foreman 对话不属于侧边栏栏目。Foreman 通过右上角固定图标唤起，在编排页面以右侧约 48% 宽度的面板出现，其他页面使用同一套模态面板。Foreman 对话开关与侧边栏开关相互独立。
 
 ### 3.3 编排上下文接口
 
@@ -67,7 +67,7 @@ Foreman 对话不属于侧边栏栏目。Foreman 只在编排画布中出现，�
 
 ### 3.4 上下文详情接口
 
-看板卡片、资产行、日志条目、节点详情和异常上下文都可以打开渐进式详情，默认呈现精简摘要，按需展开直至系统最底层边界（官方 Harness、ACP 协议与按需适配器、容器沙箱与出网代理、宪法与 MRL 编译器）。所有核心实体支持一键 `@引用` 附加到 Foreman 对话输入区。资源配置与机密数据绑定可从节点、设置面板或 Foreman 主动推送的被动结构化操作卡（`harness_credential`、`secret_request`、`constitution_proposal`、`capability_resolution`）进入，不设置独立密码柜导航栏目。密钥值不得出现在节点、日志、资产或普通运行状态中。
+看板卡片、资产行、日志条目、节点详情和异常上下文都可以打开渐进式详情，默认呈现精简摘要，按需展开直至系统最底层边界（官方 Harness、ACP 协议与按需适配器、容器沙箱与出网代理、宪法自然语言草案及其只读编译结果）。所有核心实体支持一键 `@引用` 附加到 Foreman 对话输入区，输入 `@` 时显示带搜索的树形引用面板。资源配置与机密数据绑定可从节点、设置面板或 Foreman 主动推送的被动结构化操作卡（`harness_credential`、`secret_request`、`constitution_proposal`、`capability_resolution`）进入，不设置独立密码柜导航栏目。密钥值不得出现在节点、日志、资产或普通运行状态中。
 
 ## 4. 数据格式
 
@@ -141,7 +141,7 @@ Operator 详情可以展示负责的项目或目标、Harness、输入输出契�
 
 ### 5.3 Foreman 自治
 
-Foreman 对话位于编排画布左侧，实时拓扑位于右侧。对话默认隐藏，隐藏只影响画布中的对话面板，不影响侧边栏。用户描述目标后，Foreman 可以自动解析目标、创建厂区、装配 Operator 和 Machine、检查 Harness 能力、应用拓扑、运行、验证、修复和恢复。
+Foreman 对话位于编排画布右侧，默认占约 48% 宽度，实时拓扑位于左侧。对话默认隐藏，隐藏只影响对话面板，不影响右上角全局唤起。用户描述目标后，Foreman 可以自动解析目标、创建厂区、装配 Operator 和 Machine、检查 Harness 能力、应用拓扑、运行、验证、修复和恢复。
 
 Foreman 可以处理普通连接调整、资源请求、机器替换、流程修改、条件分支和运行恢复。只要 Foreman 仍然可以运行，页面应展示其处理进度和结果，不把问题变成人工审批。
 
@@ -285,7 +285,7 @@ Web App 不新增 Factory 或 Workarea 数据表。后端适配层从当前 Epoc
 
 ### 11.3 写入边界
 
-普通浏览器操作只修改本地布局偏好。Foreman 目标、Harness 替换意图和资源请求通过现有 Foreman 邮箱或 talk 入口进入自治链路。浏览器不直接修改 Registry、RunPlan、Line、Machine、Operator、Secret 或 Constitution，也不直接调用 LLM API。
+普通浏览器操作只修改本地布局偏好和宪法自然语言草案。Foreman 目标、Harness 替换意图、资源请求和自然语言草案编译通过现有 Foreman 邮箱或 talk 入口进入自治链路。浏览器不直接修改 Registry、RunPlan、Line、Machine、Operator、Secret 或已生效 Constitution，也不直接调用 LLM API。
 
 `POST /api/web/talk` 成功只表示消息已经写入本地 Foreman 输入队列。前端优先订阅 SSE 事件流，断线时使用 `Last-Event-ID` 或事件游标补齐结果。SSE 建立连接时必须先登记订阅再回放游标，回放与实时事件按序去重，不能因连接建立竞态丢失 Foreman 增量。serve 未运行、Foreman 不可用、宪法冲突和不可恢复异常必须进入异常上下文。
 
@@ -404,7 +404,7 @@ Intake 会为每个项目建立一个 Operator 单元和一个 Machine 单元。
 
 - `GET /api/v1/platform/settings` 与 `PATCH /api/v1/platform/settings` 提供零重启的平台底座热配置，持久化于 `platform_kv` 并立即刷新内存活动覆盖，覆盖容器运行时选择（`podman`/`kiri`）、Podman/Docker 可执行路径、Kiri 套接字与传输模式、出网代理镜像、全局出网域名白名单、按需安装 ACP 适配器的 NPM Registry 以及各官方 Harness 的可执行文件或 ACP 启动命令覆写。厂长可通过邮箱操作 `platform.settings.get`、`platform.settings.patch` 与 `platform.harness.configure` 协助用户热调整配置。
 - `POST /api/v1/harnesses/credentials` 支持直接将官方 Harness API Key 加密写入本地保险箱并保存或更新对应 Harness profile，无需依赖重启或外部环境变量。`POST /api/v1/harnesses/credential-prompts` 与厂长邮箱操作 `platform.credential.prompt` 可生成类型为 `harness_credential` 的被动结构化 `HumanActionCard`，用户在对话内直接填入密钥并确认后，控制面自动写入保险箱并恢复排队的厂长或工位任务。`POST /api/v1/harnesses/<runtime>/install-adapter` 支持按需安装官方 ACP 适配器，`POST /api/v1/foreman/sessions/reset` 支持清空失效的厂长恢复会话。
-- `GET /api/v1/constitution` 与 `PUT /api/v1/constitution` 提供宪法原文、MRL 静态分析、编译摘要与热保存；保存前必须通过内置 MRL 引擎静态校验，语法或规则错误返回 `400`。`POST /api/v1/constitution/proposals` 与厂长邮箱操作 `platform.constitution.propose` 先执行 MRL 静态校验，通过后创建类型为 `constitution_proposal` 的 L0 被动结构化 `HumanActionCard`，经用户签批后原子落盘生效。`POST /api/v1/mrl/evaluate` 提供无副作用的 MRL 规则沙箱试运行，返回 `decision`、命中规则、原因与轨迹。
+- `GET /api/v1/constitution` 返回自然语言草案、当前编译摘要和只读 MRL 证据。`PUT /api/v1/constitution/drafts` 接收自然语言描述、结构化变量和引用。Foreman 通过 `platform.constitution.draft.save` 补充编译结果，内置 MRL 引擎执行静态校验，校验通过后才进入签批流程。`POST /api/v1/constitution/proposals` 与厂长邮箱操作 `platform.constitution.propose` 继续支持已编译结果的兼容签批。普通用户界面不提供 MRL 源码编辑器和 MRL Playground。`POST /api/v1/mrl/evaluate` 保留为受权限控制的技术诊断接口。
 - `POST /api/web/talk` 支持附带结构化实体引用数组 `references`（如厂区、Operator、Machine、运行、日志或底层设置项），控制面将其存入消息元数据并注入厂长提示词上下文。厂长执行过程中的 ACP/CLI 工具调用（`foreman.session.tool.started`、`foreman.session.tool.finished`）与控制面邮箱操作（`foreman.mailbox.op`）均持久化工具名、操作名与状态，前端在厂长回复下方默认折叠摘要、按需展开真实调用轨迹。
 
 前端 API 请求可从 `VITE_MAO_AUTH_TOKEN`、`VITE_MAO_CSRF_TOKEN` 或本地 `mao-auth-token`、`mao-csrf-token` 存储读取平台凭据。事件流使用带 Bearer header 的 fetch SSE，并从最后游标自动重连，不能依赖无法附加凭据的原生 EventSource。
@@ -419,7 +419,7 @@ Operator 完成时，SQLite 在同一个事务里保存运行输出、用状态�
 
 配置厂长或 Operator 时，首屏只要求三类连接信息。用户可以填写或选择 `Base URL`、项目资源中的 `API key` 和 `Model`。每个字段都提供已保存配置的可选项。选择已保存项只引用其保险箱引用或脱敏值，页面和 API 永远不返回 API key 明文。Harness 适配器、运行时和连接方式由所选官方 Harness 能力解析，页面不能要求用户填写 CLI 参数或内部协议细节。
 
-运行参数归入“设置”的高级配置。`image`、`network`、`mode`、`max_turns`、`session_timeout_s`、`session_budget_usd`、`daily_budget_usd`、`max_attempts` 和 `backoff_s` 由厂长与 Operator 共用。`thinking_effort` 与 `context` 必须按 Harness profile 分别保存和读取，允许每个 Agent 根据任务选择适配值。页面应使用可读标签显示这些值，不把高级参数堆叠在基础连接表单中。Foreman 的 `thinking_effort` 默认值为 `max`、`context` 默认值为 `500000`，Operator 默认值为 `medium`、`context` 默认值为 `256000`，历史配置缺少字段时按各自角色默认值读取并在下一次保存时补齐。
+运行参数归入“设置”的高级配置。`image`、`network`、`mode`、`session_timeout_s`、`session_budget_usd`、`daily_budget_usd`、`max_attempts` 和 `backoff_s` 由厂长与 Operator 共用。对话轮数和上下文压缩交给底层 Harness，旧 `max_turns` 字段只用于兼容读取。`thinking_effort` 与 `context` 必须按 Harness profile 分别保存和读取，允许每个 Agent 根据任务选择适配值。页面应使用可读标签、中文说明和悬浮提示显示这些值，不把高级参数堆叠在基础连接表单中。Foreman 的 `thinking_effort` 默认值为 `max`、`context` 默认值为 `500000`，Operator 默认值为 `medium`、`context` 默认值为 `256000`，历史配置缺少字段时按各自角色默认值读取并在下一次保存时补齐。
 
 Foreman profile 的 `execution_mode` 默认为 `trusted_container`，并且要求 digest 固定的官方 Harness 镜像。镜像尚未配置或运行时未就绪时，bootstrap 和对话轮次分别报告 `waiting_configuration` 或 `blocked_environment`，消息保持可恢复的 `queued` 状态，业务结果不能标记为已应用。显式选择 `native_host` 才允许使用本机官方 Harness。可信容器以 root、bridge 和项目独立工作区运行，前端显示该运行模式和阻塞原因，但不把容器内工具安装细节拆成额外的用户配置项。
 
