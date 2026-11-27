@@ -18,6 +18,7 @@ import type {
   HumanActionEvidence,
   IngressRequestRecord,
   IngressRouteRecord,
+  LogPageData,
   MrlEvaluationResult,
   OperatorBindingView,
   PlatformSettings,
@@ -81,15 +82,42 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
   return payload as T;
 }
 
-export const getBootstrap = (scope?: WebScope, signal?: AbortSignal) => api<Bootstrap>(`/api/web/bootstrap?assetLimit=100${scopeQuery(scope)}`, { signal });
+export const getBootstrap = (scope?: WebScope, signal?: AbortSignal) => api<Bootstrap>(`/api/web/bootstrap?assetLimit=${PAGE_SIZE}${scopeQuery(scope)}`, { signal });
 export const getGraph = (scope: "factory" | "workarea", workarea?: string, signal?: AbortSignal) =>
   api<Graph>(`/api/web/graph?scope=${scope}${workarea ? `&workarea=${encodeURIComponent(workarea)}` : ""}`, { signal });
 export const getTalk = (scope?: WebScope, signal?: AbortSignal) => api<TalkMessage[]>(`/api/web/talk?limit=80${scopeQuery(scope)}`, { signal });
-export const getAssetsPage = (olderCursor?: string, signal?: AbortSignal, scope?: WebScope) =>
-  api<AssetPageData>(`/api/web/assets/page?limit=100${olderCursor ? `&older=${encodeURIComponent(olderCursor)}` : ""}${scopeQuery(scope)}`, { signal });
+export const PAGE_SIZE = 50;
+export type CursorDirection = "older" | "newer";
+export const getAssetsPage = (options: {
+  cursor?: string;
+  direction?: CursorDirection;
+  signal?: AbortSignal;
+  scope?: WebScope;
+} = {}) => {
+  const params = new URLSearchParams({ limit: String(PAGE_SIZE) });
+  if (options.cursor) {
+    params.set("cursor", options.cursor);
+    params.set("direction", options.direction ?? "older");
+  }
+  return api<AssetPageData>(`/api/web/assets/page?${params.toString()}${scopeQuery(options.scope)}`, { signal: options.signal });
+};
 export const LOG_PAGE_SIZE = 100;
 export const getLogs = (scope?: WebScope, since?: number, signal?: AbortSignal) =>
   api<EventRecord[]>(`/api/web/logs?limit=${LOG_PAGE_SIZE}${since === undefined ? "" : `&since=${since}`}${scopeQuery(scope)}`, { signal });
+export const getLogsPage = (options: {
+  cursor?: string;
+  direction?: CursorDirection;
+  category?: "all" | "run" | "foreman" | "security";
+  signal?: AbortSignal;
+  scope?: WebScope;
+} = {}) => {
+  const params = new URLSearchParams({ limit: String(PAGE_SIZE), category: options.category ?? "all" });
+  if (options.cursor) {
+    params.set("cursor", options.cursor);
+    params.set("direction", options.direction ?? "older");
+  }
+  return api<LogPageData>(`/api/web/logs/page?${params.toString()}${scopeQuery(options.scope)}`, { signal: options.signal });
+};
 export const getHarnesses = () => api<HarnessRecord[]>("/api/web/harnesses");
 export const configureHarness = (config: Record<string, unknown>) => api<{ profile: HarnessProfile; foreman: Bootstrap["foreman"] }>("/api/web/harnesses/configure", {
   method: "POST",

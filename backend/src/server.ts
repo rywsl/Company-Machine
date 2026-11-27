@@ -24,7 +24,7 @@ import { foremanCredentialAsync } from "./foreman-credentials";
 import { verifyHarness } from "./harness-verification";
 import { OperatorCoordinator, projectCredentialName, type OperatorCoordinatorOptions } from "./operator";
 import { operatorBindingView, parseOperatorBinding, resolveOperatorBinding } from "./operator-binding";
-import { harnessControlPlaneRoot, harnessEndpointEnv, officialHarness, officialHarnesses as harnessDefinitions, resolveHarnessExecutable, resolveOfficialHarness, supportsLocalProjectMounts, type OfficialSpawn } from "./harness";
+import { harnessControlPlaneRoot, harnessEndpointEnv, inspectHarnessTransport, officialHarness, officialHarnesses as harnessDefinitions, resolveHarnessExecutable, resolveOfficialHarness, supportsLocalProjectMounts, type HarnessDefinition, type OfficialSpawn } from "./harness";
 import type { AcpSpawn } from "./acp";
 import { validSessionTimeout } from "./harness-turn";
 import { ensureHarnessAdapter } from "./harness-adapters";
@@ -2212,6 +2212,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       try {
         const receipt = await ensureHarnessAdapter(definition, storageRoot);
         if (!receipt) return response({ ok: true, runtime: definition.id, builtIn: true, message: `${definition.displayName} 使用内置 ACP 支持，无需额外适配器包` });
+        activateInstalledAcpAdapter(store, definition, receipt);
         events.publish("harness.adapter.installed", { runtime: definition.id, package: receipt.package, version: receipt.version });
         return response({ ok: true, receipt });
       } catch (error) {
@@ -2434,10 +2435,11 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       return response(scopedAssets(store, Number.isSafeInteger(limit) ? limit : 100, visibleProjectIds(principal, store, systems)));
     }
     if (url.pathname === "/api/web/assets/page" && request.method === "GET") {
-      const limit = assetPageLimit(url.searchParams.get("limit") ?? "100");
-      const token = url.searchParams.get("older");
+      const limit = assetPageLimit(url.searchParams.get("limit") ?? "50");
+      const token = url.searchParams.get("cursor") ?? url.searchParams.get("older");
+      const direction = url.searchParams.get("direction") ?? "older";
       const older = token ? decodeAssetCursor(token) : undefined;
-      if (limit === undefined || (token && !older)) return response({ error: "invalid asset page limit or cursor" }, 400);
+      if (limit === undefined || (token && (!older || direction !== "older"))) return response({ error: "invalid asset page limit or cursor" }, 400);
       const systems = visibleBusinessSystemIds(principal, store);
       const filter = webReadScope(url, principal, store);
       if (filter instanceof Response) return filter;
@@ -2448,6 +2450,20 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         return response({ items: page?.items ?? [], total: page?.total ?? 0, olderCursor });
       }
       return response(webAssetPage(store, limit, older));
+    }
+    if (url.pathname === "/api/web/logs/page" && request.method === "GET") {
+      const requested = Number(url.searchParams.get("limit") ?? "50");
+      const limit = Number.isSafeInteger(requested) ? Math.max(1, Math.min(100, requested)) : undefined;
+      const token = url.searchParams.get("cursor");
+      const direction = url.searchParams.get("direction") ?? "older";
+      const category = url.searchParams.get("category") ?? "all";
+      const cursor = token === null ? undefined : /^\d+$/.test(token) ? Number(token) : undefined;
+      if (limit === undefined || (token !== null && cursor === undefined) || direction !== "older" || !["all", "run", "foreman", "security"].includes(category)) {
+        return response({ code: "INVALID_CURSOR", message: "日志分页参数无效" }, 400);
+      }
+      const filter = webReadScope(url, principal, store);
+      if (filter instanceof Response) return filter;
+      return response(webLogPage(store, limit, cursor, webLogVisibility(store, principal, filter), category as WebLogCategory));
     }
     if (url.pathname === "/api/web/secrets" && request.method === "GET") {
       if (principal?.scoped && principal.role !== "admin") return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有全局密钥列表权限" }, 403);
@@ -2494,7 +2510,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const scopedPage = projects && limit !== undefined ? scopedAssetPage(store, limit, undefined, projects) : undefined;
       const assetPage = limit === undefined ? undefined : scopedPage ?? webAssetPage(store, limit);
       const assets = assetPage ? assetPage.items : scopedAssets(store, 100, projects);
-      const logs = webLogs(store, 100, undefined, webLogVisibility(store, principal, filter));
+      const logs = webLogs(store, 50, undefined, webLogVisibility(store, principal, filter));
       const secrets = store.listSecretRequests().filter((secret) => !projects || projects.has(secret.projectId));
       const allProfiles = store.listHarnessProfiles();
       const harnesses = systems ? officialHarnesses([]) : officialHarnesses(allProfiles);
@@ -2522,7 +2538,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
          assets, logs, talk, improvements, runtime_revisions: runtimeRevisionsView, runtime_controls: runtimeControls, operator_signals: operatorSignals, human_action_cards: humanActionCards,
         ...(assetPage && { assetTotal: assetPage.total, assetOlderCursor: "olderCursor" in assetPage ? assetPage.olderCursor : assetPage.older ? Buffer.from(JSON.stringify({ v: 1, ...assetPage.older })).toString("base64url") : null }),
         harnesses: projectedHarnesses, harness_profiles: projectedProfiles, secrets: secrets.map(publicSecretRequest),
-        dependencies: { [provider]: runtimeDependency(health, provider), podman: provider === "podman" ? runtimeDependency(health, provider) : { state: "inactive", provider: "podman", message: "当前使用 Kiri" }, kiri: provider === "kiri" ? runtimeDependency(health, provider) : { state: "inactive", provider: "kiri", message: "当前使用 Podman" }, harnesses: officialHarnesses(allProfiles).map((item) => ({ id: item.id, name: item.name, state: item.available ? "available" : item.container_configured ? "configured" : "unavailable" })), storage: await probeStorageStatus(storage) },
+        dependencies: { [provider]: runtimeDependency(health, provider), podman: provider === "podman" ? runtimeDependency(health, provider) : { state: "inactive", provider: "podman", message: "当前使用 Kiri" }, kiri: provider === "kiri" ? runtimeDependency(health, provider) : { state: "inactive", provider: "kiri", message: "当前使用 Podman" }, harnesses: officialHarnesses(allProfiles), storage: await probeStorageStatus(storage) },
         foreman: { configured: Boolean(foremanProfile), setup_required: !foremanProfile, runtime: systems ? null : foremanProfile?.runtime ?? null, model: systems ? null : foremanProfile?.model ?? null, mode: systems ? null : foremanProfile?.mode ?? null, runtime_state: projectedForeman?.foreman_runtime?.state, runtime_reason: projectedForeman?.foreman_runtime?.reason, runtime_provider: provider, profile: projectedForeman },
         platform_settings: systems ? undefined : readPlatformSettings(),
         constitution: await constitutionProjection(storageRoot, store) });
@@ -2586,13 +2602,35 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
 }
 
 function officialHarnesses(profiles: readonly HarnessProfile[] = []) {
-  return harnessDefinitions().map((definition) => ({
-    id: definition.id, name: definition.displayName, kind: "agent-cli", source: "official",
-    roles: ["operator", "foreman"], available: Boolean(Bun.which(resolveHarnessExecutable(definition))),
-    host_available: Boolean(Bun.which(resolveHarnessExecutable(definition))),
-    container_configured: profiles.some((profile) => profile.runtime === definition.id && Boolean(profile.image)),
-    capabilities: { acp: definition.transportPreference === "acp", resume: definition.supportsResume, stream: true },
-  }));
+  return harnessDefinitions().map((definition) => {
+    const containerConfigured = profiles.some((profile) => profile.runtime === definition.id && Boolean(profile.image));
+    const transport = inspectHarnessTransport(definition, containerConfigured ? "configured" : undefined);
+    const state = transport.acpAvailable || transport.cliAvailable
+      ? transport.acpAvailable ? "available" : "cli_only"
+      : definition.acpExternal && definition.acpExecutable ? "needs_install" : "unavailable";
+    return {
+      id: definition.id, name: definition.displayName, kind: "agent-cli", source: "official",
+      roles: ["operator", "foreman"], available: transport.cliAvailable, host_available: transport.cliAvailable,
+      container_configured: containerConfigured,
+      state,
+      cli: { state: transport.cliAvailable ? "available" : "missing", executable: transport.cliExecutable, reason: transport.cliAvailable ? undefined : "未找到官方 CLI，可填写可执行文件路径" },
+      acp: { state: transport.acpAvailable ? "available" : definition.transportPreference === "acp" ? "missing" : "unsupported", executable: transport.acpExecutable, reason: transport.acpAvailable ? undefined : definition.acpExternal ? "ACP 适配器未安装或路径未配置" : "官方 Harness 的 ACP 入口未找到" },
+      effective_transport: transport.effectiveTransport,
+      capabilities: { acp: definition.transportPreference === "acp", resume: definition.supportsResume, stream: true },
+    };
+  });
+}
+
+function activateInstalledAcpAdapter(store: SqliteStore, definition: HarnessDefinition, receipt: { path: string }) {
+  const base = resolve(receipt.path, "node_modules", ".bin", definition.acpExecutable ?? definition.executable);
+  const executable = existsSync(base) ? base : existsSync(`${base}.cmd`) ? `${base}.cmd` : base;
+  const current = (store.getPlatformRecord("platform_settings")?.value ?? {}) as PlatformSettingsPatch;
+  const overrides = { ...(current.acp?.overrides ?? {}) };
+  overrides[definition.id] = { ...(overrides[definition.id] ?? {}), acpExecutable: executable };
+  store.setPlatformRecord("platform_settings", {
+    ...current,
+    acp: { ...(current.acp ?? {}), overrides },
+  } as unknown as Record<string, unknown>);
 }
 
 async function publicProfileAsync(profile?: HarnessProfile, readSecret?: (ref: string) => Promise<string | undefined>) {
@@ -3287,6 +3325,48 @@ function webLogs(store: SqliteStore, limit: number, since?: number, visible?: (e
     .filter((event) => since === undefined || event.seq > since)
     .slice(-limit)
     .map((event) => ({ id: event.id, seq: event.seq, cursor: String(event.seq), kind: event.type, at: event.createdAt, data: portableValue(event.data) }));
+}
+
+type WebLogCategory = "all" | "run" | "foreman" | "security";
+
+function webLogCategoryMatches(event: Event, category: WebLogCategory): boolean {
+  if (category === "all") return true;
+  const kind = event.type.toLowerCase();
+  if (category === "run") return kind.includes("run") || kind.includes("machine") || kind.includes("operator") || kind.includes("artifact");
+  if (category === "foreman") return kind.includes("foreman") || kind.includes("talk") || kind.includes("improvement");
+  return kind.includes("secret") || kind.includes("constitution") || kind.includes("human-action") || kind.includes("ingress");
+}
+
+function webLogPage(
+  store: SqliteStore,
+  limit: number,
+  before?: number,
+  visible?: (event: Event) => boolean,
+  category: WebLogCategory = "all",
+) {
+  store.syncLegacyEvents();
+  const items: Event[] = [];
+  let cursor = before;
+  let hasOlder = false;
+  while (items.length < limit) {
+    const batch = store.recentEvents(Math.max(limit, 100), cursor);
+    if (!batch.length) break;
+    const filtered = batch.filter((event) => webLogCategoryMatches(event, category) && (!visible || visible(event)));
+    items.unshift(...filtered);
+    if (batch.length < Math.max(limit, 100)) break;
+    cursor = batch[0]?.seq;
+  }
+  const page = items.slice(-limit);
+  const first = page[0];
+  if (first) {
+    const probe = store.recentEvents(1, first.seq);
+    hasOlder = probe.length > 0;
+  }
+  return {
+    items: page.map((event) => ({ id: event.id, seq: event.seq, cursor: String(event.seq), kind: event.type, at: event.createdAt, data: portableValue(event.data) })),
+    olderCursor: hasOlder && first ? String(first.seq) : null,
+    newerCursor: null,
+  };
 }
 
 function webLogVisibility(store: SqliteStore, principal: AuthPrincipal | undefined, scope: WebReadScope) {

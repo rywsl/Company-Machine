@@ -2804,8 +2804,11 @@ export class SqliteStore {
     }));
   }
 
-  recentEvents(limit: number): Event[] {
-    return this.db.query("SELECT * FROM business_events ORDER BY seq DESC LIMIT ?").all(limit).reverse().map((row: any) => ({
+  recentEvents(limit: number, before?: number): Event[] {
+    const rows = before === undefined
+      ? this.db.query("SELECT * FROM business_events ORDER BY seq DESC LIMIT ?").all(limit)
+      : this.db.query("SELECT * FROM business_events WHERE seq < ? ORDER BY seq DESC LIMIT ?").all(before, limit);
+    return rows.reverse().map((row: any) => ({
       id: row.id, seq: Number(row.seq), type: row.type, data: JSON.parse(row.data), createdAt: row.created_at,
     }));
   }

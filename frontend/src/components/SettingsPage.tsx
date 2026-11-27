@@ -3,6 +3,7 @@ import {
   ensureRuntime,
   evaluateMrl,
   getConstitutionSource,
+  getHarnesses,
   getPlatformSettings,
   installHarnessAdapter,
   proposeConstitutionSource,
@@ -27,6 +28,10 @@ const STATUS_LABELS: Record<string, string> = {
   online: "在线",
   available: "可用",
   configured: "已配置",
+  acp_available: "ACP 可用",
+  cli_only: "CLI 可用",
+  needs_install: "待安装 ACP",
+  needs_config: "待配置",
   offline: "离线",
   unavailable: "不可用",
   inactive: "未启用",
@@ -40,13 +45,17 @@ function statusLabel(status: unknown): string {
 function statusTone(status: unknown): "good" | "warn" | "bad" | "quiet" {
   const value = String(status ?? "").toLowerCase();
   if (["connected", "online", "available", "configured", "ready", "active", "passed"].includes(value)) return "good";
-  if (["waiting", "pending", "requested", "unconfigured"].includes(value)) return "warn";
+  if (["waiting", "pending", "requested", "unconfigured", "needs_install", "needs_config"].includes(value)) return "warn";
   if (["offline", "unavailable", "failed", "invalid", "exception"].includes(value)) return "bad";
   return "quiet";
 }
 
 function DependencyState({ item }: { item: DependencyStatus }): ReactElement {
-  return <span className={`status-badge ${statusTone(item.state)}`}>{statusLabel(item.state)}</span>;
+  return (
+    <span className={`status-badge ${statusTone(item.state)}`} title={item.message}>
+      {statusLabel(item.state)}
+    </span>
+  );
 }
 
 function StorageState({ label, item }: { label: string; item?: StorageProviderStatus }): ReactElement {
@@ -78,6 +87,7 @@ export function SettingsPage({
   onAskForeman: (ref: ContextReference) => void;
 }): ReactElement {
   const dependencies = bootstrap.dependencies ?? { harnesses: [], podman: { state: "unknown", message: "尚未读取" } };
+  const [harnessStatuses, setHarnessStatuses] = useState(dependencies.harnesses);
   const runtime =
     [dependencies.kiri, dependencies.podman, dependencies.docker].find((item) => item && item.state !== "inactive") ?? {
       state: "unknown",
@@ -104,6 +114,10 @@ export function SettingsPage({
   const [savingCred, setSavingCred] = useState(false);
   const [credMessage, setCredMessage] = useState("");
   const [installingAdapter, setInstallingAdapter] = useState<string>();
+
+  useEffect(() => {
+    setHarnessStatuses(dependencies.harnesses);
+  }, [bootstrap.dependencies]);
 
   // Constitution & MRL floor state
   const [constitutionSource, setConstitutionSource] = useState(bootstrap.constitution.source ?? "");
@@ -205,6 +219,20 @@ export function SettingsPage({
       setPlatformMessage(error instanceof Error ? error.message : "ACP 适配器安装失败");
     } finally {
       setInstallingAdapter(undefined);
+    }
+  };
+
+  const handleProbeHarnesses = async () => {
+    setPlatformMessage("");
+    try {
+      const next = await getHarnesses();
+      setHarnessStatuses(next.map((item) => ({
+        ...item,
+        state: item.state ?? (item.available ? "available" : "unavailable"),
+      })));
+      setPlatformMessage("ACP 与 CLI 状态已重新探测。");
+    } catch (error) {
+      setPlatformMessage(error instanceof Error ? error.message : "Harness 状态探测失败");
     }
   };
 
@@ -397,18 +425,25 @@ export function SettingsPage({
               <span className="eyebrow">AGENT HARNESSES</span>
               <h2>Harness</h2>
             </div>
-            <span className="count-badge">{dependencies.harnesses.length} 个</span>
+            <div className="compose-actions">
+              <span className="count-badge">{harnessStatuses.length} 个</span>
+              <button type="button" className="text-button" onClick={() => void handleProbeHarnesses()}>检测 ACP</button>
+            </div>
           </div>
-          {dependencies.harnesses.length ? (
+          {harnessStatuses.length ? (
             <div className="dependency-list">
-              {dependencies.harnesses.map((item) => (
+              {harnessStatuses.map((item) => (
                 <div className="dependency-row" key={item.id}>
                   <span>
                     <strong>{item.name}</strong>
-                    <small>{item.version ? String(item.version) : "官方 ACP / CLI"}</small>
+                    <small>
+                      {item.effective_transport === "acp" ? "当前生效 · ACP" : item.effective_transport === "official-cli" ? "当前生效 · 官方 CLI" : "未找到可用传输"}
+                      {item.acp?.executable ? ` · ${item.acp.executable}` : ""}
+                      {item.acp?.reason ? ` · ${item.acp.reason}` : ""}
+                    </small>
                   </span>
                   <div className="compose-actions">
-                    <DependencyState item={item} />
+                    <DependencyState item={{ ...item, state: item.state ?? (item.available ? "available" : "unavailable") }} />
                     {item.id && (
                       <button
                         type="button"
@@ -416,7 +451,7 @@ export function SettingsPage({
                         disabled={installingAdapter === item.id}
                         onClick={() => void handleInstallAdapter(item.id!)}
                       >
-                        {installingAdapter === item.id ? "安装中…" : "装 ACP"}
+                        {installingAdapter === item.id ? "安装中…" : item.state === "available" ? "重装 ACP" : "装 ACP"}
                       </button>
                     )}
                   </div>
