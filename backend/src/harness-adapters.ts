@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { harnessControlPlaneRoot, type HarnessDefinition } from "./harness";
+import { getActivePlatformSettings } from "./platform-settings";
 
 type AdapterPackage = { name: string; bin: string; node: string };
 export type HarnessAdapterReceipt = { runtime: string; package: string; version: string; integrity: string; path: string; registry: string };
@@ -15,7 +16,7 @@ const PACKAGES: Partial<Record<HarnessDefinition["id"], AdapterPackage>> = {
 };
 
 function registry(): string {
-  const configured = process.env.MAO_NPM_REGISTRY?.trim();
+  const configured = process.env.MAO_NPM_REGISTRY?.trim() || getActivePlatformSettings().acp.npmRegistry?.trim();
   if (configured) return configured.replace(/\/+$/, "");
   return process.env.MAO_GEOIP_COUNTRY?.trim().toUpperCase() === "CN"
     ? "https://registry.npmmirror.com"

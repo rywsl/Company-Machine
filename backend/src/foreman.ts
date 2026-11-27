@@ -265,6 +265,10 @@ export class ForemanCoordinator {
           inboxId: id, systems: new Set(systems.map(({ id }) => id)), projectId: project?.id,
           projectSystem: (id) => this.options.store.getProject(id)?.businessSystemId,
           redactText: (text) => redactForemanText(text, credential?.value),
+          onOperation: (record) => {
+            const event = this.options.store.appendEvent("foreman.mailbox.op", record);
+            this.options.events.notifyCommitted(event);
+          },
         }, this.options.fetchBusiness, intake ? undefined : this.options.registerRepository);
         owner.stopMailbox = mailbox.stop;
       }
@@ -282,7 +286,10 @@ export class ForemanCoordinator {
         units: this.options.store.listUnitRuns(referencedRun.id).map((unit) => ({ id: unit.id, unit_id: unit.unitId, status: unit.status, inputs: unit.inputs, outputs: unit.outputs, error: unit.error })),
       } : undefined;
       const runtimeContext = referencedSystemId ? this.options.runtimeContext?.(referencedSystemId) : undefined;
-      const referenceContext = referencedRecords.length || runContext || runtimeContext ? `\n\n本次来信引用的业务上下文（平台记录）\n${JSON.stringify({ artifacts: referencedRecords, run: runContext, runtime: runtimeContext })}` : "";
+      const explicitRefs = Array.isArray(message.references)
+        ? message.references.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object" && !Array.isArray(item))).slice(0, 16)
+        : [];
+      const referenceContext = referencedRecords.length || runContext || runtimeContext || explicitRefs.length ? `\n\n本次来信引用的业务上下文（平台记录）\n${JSON.stringify({ artifacts: referencedRecords, run: runContext, runtime: runtimeContext, references: explicitRefs })}` : "";
       const projectContext = project
         ? `\n\n本次项目 ID ${project.id}${project.businessSystemId ? `\n本次业务系统 ID ${project.businessSystemId}` : ""}`
         : "";
@@ -356,7 +363,19 @@ export class ForemanCoordinator {
           if (event.type === "tool.started" || event.type === "tool.finished" || event.type === "record" || event.type === "secret.request") sideEffect = true;
           if (event.type === "session.failed") failure = text || redactForemanText(harnessFailureReason(event), credential?.value);
           const retryableFailure = event.type === "session.failed" && Boolean(attemptResumeId) && !sideEffect && !reply.trim();
-          const payload = { inboxId: id, sessionId: idForEvent, harness: definition.id, text };
+          const meta = event.metadata && typeof event.metadata === "object" && !Array.isArray(event.metadata) ? event.metadata as Record<string, unknown> : undefined;
+          const updateMeta = meta?.update && typeof meta.update === "object" && !Array.isArray(meta.update) ? meta.update as Record<string, unknown> : undefined;
+          const toolName = [updateMeta?.title, updateMeta?.toolName, updateMeta?.name, updateMeta?.kind, meta?.toolName, meta?.tool, meta?.name]
+            .find((candidate): candidate is string => typeof candidate === "string" && candidate.trim().length > 0);
+          const toolCallId = [updateMeta?.toolCallId, updateMeta?.id, meta?.toolCallId, meta?.callId]
+            .find((candidate): candidate is string => typeof candidate === "string" && candidate.trim().length > 0);
+          const toolStatus = typeof updateMeta?.status === "string" ? updateMeta.status : typeof meta?.status === "string" ? meta.status : undefined;
+          const payload = {
+            inboxId: id, sessionId: idForEvent, harness: definition.id, text,
+            ...(toolName ? { toolName: redactForemanText(toolName, credential?.value).slice(0, 160) } : {}),
+            ...(toolCallId ? { toolCallId: redactForemanText(toolCallId, credential?.value).slice(0, 120) } : {}),
+            ...(toolStatus ? { toolStatus: redactForemanText(toolStatus, credential?.value).slice(0, 64) } : {}),
+          };
           if (!retryableFailure) {
             const sessionType = `foreman.session.${event.type}`;
             if (isReply && text) {
@@ -366,6 +385,9 @@ export class ForemanCoordinator {
               ])();
               appendReply(text);
               for (const update of committed) this.options.events.notifyCommitted(update);
+            } else if (event.type === "tool.started" || event.type === "tool.finished") {
+              const recorded = this.options.store.appendEvent(sessionType, payload);
+              this.options.events.notifyCommitted(recorded);
             } else {
               this.options.events.publish(sessionType, payload);
             }

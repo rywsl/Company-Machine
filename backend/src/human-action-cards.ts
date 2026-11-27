@@ -1,4 +1,7 @@
-export type HumanActionCardKind = "secret_request" | "foreman_unavailable" | "foreman_failed" | "capability_resolution" | "constitution_request";
+import { validateOperatorSandboxGrant } from "./runtime-revisions";
+import { getActivePlatformSettings } from "./platform-settings";
+
+export type HumanActionCardKind = "secret_request" | "foreman_unavailable" | "foreman_failed" | "capability_resolution" | "constitution_request" | "harness_credential" | "constitution_proposal";
 export type HumanActionCardStatus = "open" | "claimed" | "answered" | "validated" | "applied" | "cancelled" | "expired" | "rejected";
 
 export interface HumanActionCard {
@@ -32,7 +35,10 @@ function boundedSeconds(value: string | undefined, fallback: number, maximum: nu
 
 /** Delay before a missing Foreman becomes a user-facing card. Zero preserves immediate handling. */
 export function foremanUnavailableGraceSeconds(env: NodeJS.ProcessEnv = process.env): number {
-  return boundedSeconds(env.MAO_FOREMAN_UNAVAILABLE_GRACE_S, 0, 86_400);
+  if (env.MAO_FOREMAN_UNAVAILABLE_GRACE_S !== undefined) {
+    return boundedSeconds(env.MAO_FOREMAN_UNAVAILABLE_GRACE_S, 0, 86_400);
+  }
+  return getActivePlatformSettings(env).sandbox.foremanUnavailableGraceSeconds;
 }
 
 /** Lifetime of an unanswered card. Zero disables automatic expiry. */
@@ -51,6 +57,23 @@ export function validateHumanActionAnswer(card: Pick<HumanActionCard, "kind" | "
   if (card.kind === "secret_request") {
     if (typeof value.value !== "string" || !value.value) throw new Error("HUMAN_ACTION_SECRET_REQUIRED");
     return { state: "available", request_id: card.payload.request_id };
+  }
+  if (card.kind === "harness_credential") {
+    if (value.action === "defer") return { action: "defer" };
+    if (typeof value.value !== "string" || !value.value.trim()) throw new Error("HUMAN_ACTION_SECRET_REQUIRED");
+    return {
+      action: "set_credential",
+      role: card.payload.role,
+      runtime: card.payload.runtime,
+      model: typeof value.model === "string" && value.model.trim() ? value.model.trim() : card.payload.model,
+      base_url: typeof value.base_url === "string" ? value.base_url.trim() : card.payload.base_url,
+    };
+  }
+  if (card.kind === "constitution_proposal") {
+    const action = value.action;
+    if (action !== "approve" && action !== "reject" && action !== "defer") throw new Error("HUMAN_ACTION_OPTION_INVALID");
+    const comment = typeof value.comment === "string" ? redactHumanActionText(value.comment)?.slice(0, 2000) : undefined;
+    return { action, ...(comment ? { comment } : {}) };
   }
   const action = value.action;
   const allowed = card.kind === "foreman_unavailable" ? ["configure", "acknowledge", "defer"]

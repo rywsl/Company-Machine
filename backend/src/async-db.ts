@@ -423,6 +423,9 @@ export class AsyncBusinessStore {
         response_status INTEGER, response_summary TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
         UNIQUE(subscription_id, event_id)
       );
+      CREATE TABLE IF NOT EXISTS platform_kv (
+        key TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '{}', updated_at TEXT NOT NULL
+      );
       CREATE INDEX IF NOT EXISTS foreman_outbox_queue ON foreman_outbox(status, queue_seq, id);
       CREATE INDEX IF NOT EXISTS async_talk_history ON business_talk_messages(created_at,id);
       CREATE INDEX IF NOT EXISTS async_improvement_system ON improvement_requests(business_system_id,created_at,id);
@@ -437,7 +440,7 @@ export class AsyncBusinessStore {
     const schemaSql = this.dbDialect === "mysql"
       ? schema
         .replace(/\bTEXT\b/g, "LONGTEXT")
-        .replace(/\b(id|business_system_id|project_id|route_id|external_id|idempotency_key|dedupe_key|unit_id|unit_run_id|request_id|run_id|target_run_id|artifact_id|digest|identity_digest|source_key|legacy_id|message_id|target_id|revision_id|control_id|action_id|nonce|route|status|created_at|updated_at|received_at|queued_at|type|kind|name|target_kind|scope|role|runtime|business_status|event_id|subscription_id|card_id|claim_token|source|source_id)\s+LONGTEXT\b/g, "$1 VARCHAR(255)")
+        .replace(/\b(id|business_system_id|project_id|route_id|external_id|idempotency_key|dedupe_key|unit_id|unit_run_id|request_id|run_id|target_run_id|artifact_id|digest|identity_digest|source_key|legacy_id|message_id|target_id|revision_id|control_id|action_id|nonce|route|status|created_at|updated_at|received_at|queued_at|type|kind|name|target_kind|scope|role|runtime|business_status|event_id|subscription_id|card_id|claim_token|source|source_id|key)\s+LONGTEXT\b/g, "$1 VARCHAR(255)")
         .replace(/VARCHAR\(255\)/g, "VARCHAR(128)")
         .replace(/\btrigger\s+LONGTEXT\b/g, "`trigger` LONGTEXT")
         .replace(/LONGTEXT NOT NULL DEFAULT '[^']*'/g, "LONGTEXT NOT NULL")
@@ -3413,6 +3416,26 @@ export class AsyncBusinessStore {
       ? await this.db.query("SELECT * FROM business_events WHERE seq>? ORDER BY seq").all(seq)
       : await this.db.query("SELECT * FROM business_events WHERE seq>? ORDER BY seq LIMIT ?").all(seq, limit);
     return rows.map((row: any) => ({ id: row.id, seq: Number(row.seq), type: row.type, data: JSON.parse(row.data), createdAt: row.created_at }));
+  }
+
+  async getPlatformRecord(key: string): Promise<{ value: Record<string, unknown>; updatedAt: string } | undefined> {
+    const kCol = this.dbDialect === "mysql" ? "`key`" : "key";
+    const row = await this.db.query<{ value: string; updated_at: string }>(`SELECT value, updated_at FROM platform_kv WHERE ${kCol}=?`).get(key);
+    if (!row) return undefined;
+    return { value: parseJson(row.value), updatedAt: row.updated_at };
+  }
+
+  async setPlatformRecord(key: string, data: Record<string, unknown>): Promise<{ value: Record<string, unknown>; updatedAt: string }> {
+    const updatedAt = this.timestamp();
+    await this.db.query(upsert(this.dbDialect, "platform_kv", ["key", "value", "updated_at"], ["key"], ["value", "updated_at"]))
+      .run(key, json(data), updatedAt);
+    return { value: data, updatedAt };
+  }
+
+  async clearForemanSessions(): Promise<number> {
+    const rows = await this.db.query("SELECT scope_key FROM async_foreman_sessions").all();
+    if (rows.length) await this.db.query("DELETE FROM async_foreman_sessions").run();
+    return rows.length;
   }
 
   async close(): Promise<void> { await this.db.close(); }

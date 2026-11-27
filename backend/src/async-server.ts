@@ -42,6 +42,9 @@ import { selectedContainerProvider } from "../runtime/selected";
 import type { ContainerProvider } from "../runtime/podman";
 import { isDeploymentVaultReference } from "./vault";
 import { validateOperatorSandboxGrant } from "./runtime-revisions";
+import { defaultPlatformSettings, mergePlatformSettings, setActivePlatformSettingsOverride, validatePlatformSettingsPatch, type PlatformSettingsPatch } from "./platform-settings";
+import { evaluateMrlSandbox, inspectConstitutionSource, validateConstitutionMrl, writeConstitutionFile } from "./mrl-governance-api";
+import { officialHarness } from "./harness";
 
 const headers = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
 const response = (value: unknown, status = 200): Response => new Response(JSON.stringify(value), { status, headers });
@@ -743,6 +746,15 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         return item ? response(item) : response({ error: "ingress request was not found" }, 404);
       }
       const deliveryCollection = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/delivery-webhooks$/);
+      const asyncSystemDeliveries = url.pathname.match(/^\/api\/(?:async|v1)\/business-systems\/([^/]+)\/deliveries$/);
+      if (asyncSystemDeliveries && method === "GET") {
+        const systemId = id(asyncSystemDeliveries[1]);
+        if (!await business.getBusinessSystem(systemId)) return response({ error: "business system was not found" }, 404);
+        if (!(await visibleAsyncSystem(systemId))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
+        const scope = await systemScope(systemId);
+        const items = await deliveries.listSystemDeliveries(systemId);
+        return response(scope.whole ? items : items.filter((item) => item.projectId && scope.projectIds.has(item.projectId)));
+      }
       if (deliveryCollection && method === "GET") {
         const systemId = id(deliveryCollection[1]);
         if (!(await visibleAsyncSystem(systemId))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
@@ -913,10 +925,16 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (principal?.scoped && principal.role !== "admin" && !explicitSystemScope(principal, businessSystemId ?? "")) {
           if (!businessSystemId || !projectId) return response({ code: "FORBIDDEN_SCOPE", message: "project-only 凭据必须指定自己的项目" }, 403);
         }
+        const references = Array.isArray(input.references)
+          ? input.references
+            .filter((item: unknown): item is Record<string, unknown> => Boolean(item && typeof item === "object" && !Array.isArray(item)))
+            .slice(0, 16)
+          : undefined;
         const metadata = {
           ...(businessSystemId ? { business_system_id: businessSystemId } : {}),
           ...(projectId ? { project_id: projectId } : {}),
           ...(feedback ? { feedback, artifact_refs: Array.isArray(input.artifact_refs) ? input.artifact_refs : [] } : {}),
+          ...(references?.length ? { references } : {}),
         };
         const queued = await business.enqueueForemanTalk({ body: input.text.trim(), role: "user", metadata }, feedback && businessSystemId ? {
           businessSystemId,
@@ -1627,8 +1645,41 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
              idempotencyKey: `capability-policy:${unitRunId}`,
            });
          }
+         if (card.kind === "harness_credential" && safeAnswer.action === "set_credential") {
+           const role = card.payload.role === "foreman" ? "foreman" : "operator";
+           const definition = typeof card.payload.runtime === "string" ? officialHarness(card.payload.runtime) : undefined;
+           const secretValue = input.answer && typeof input.answer === "object" && typeof (input.answer as any).value === "string" ? (input.answer as any).value.trim() : "";
+           if (!definition || !secretValue) return response({ error: "Harness runtime and API key are required" }, 400);
+           const vaultRef = `vault://harness/${role}/${definition.id}/${business.uuid()}`;
+           await storage.secret.put(vaultRef, secretValue);
+           const requestedModel = typeof safeAnswer.model === "string" && safeAnswer.model.trim()
+             ? safeAnswer.model.trim()
+             : (typeof card.payload.model === "string" && card.payload.model.trim() ? card.payload.model.trim() : "default");
+           const requestedBaseUrl = typeof safeAnswer.base_url === "string"
+             ? safeAnswer.base_url.trim()
+             : (typeof card.payload.base_url === "string" ? card.payload.base_url.trim() : "");
+           const savedProfile = await business.saveHarnessProfile({
+             runtime: definition.id, role, base_url: requestedBaseUrl, model: requestedModel, secret_ref: vaultRef, api_key_configured: true,
+           });
+           await business.appendEvent("harness.profile.saved", { id: savedProfile.id, runtime: savedProfile.runtime, role: savedProfile.role });
+         }
+         if (card.kind === "constitution_proposal") {
+           if (safeAnswer.action === "approve") {
+             const proposedSource = typeof card.payload.source === "string" ? card.payload.source : "";
+             const check = validateConstitutionMrl(proposedSource);
+             if (!check.ok) return response({ code: "CONSTITUTION_MRL_INVALID", message: "宪法 MRL 校验未通过", diagnostics: check.diagnostics }, 422);
+             await business.setPlatformRecord("constitution_mrl", { source: proposedSource, digest: check.digest, by });
+             try { writeConstitutionFile(asyncRoot, proposedSource); } catch { /* keep platform_kv */ }
+             await business.appendEvent("constitution.updated", { id: card.id, digest: check.digest, rules: check.rules, limits: check.limits, by });
+           } else if (safeAnswer.action === "reject") {
+             await business.appendEvent("constitution.proposal.rejected", { id: card.id, by, comment: safeAnswer.comment });
+           }
+         }
          const answered = await business.answerHumanActionCard(card.id, token, safeAnswer, by);
          if (!answered) return response({ error: "human action card claim is invalid or expired" }, 409);
+         if (card.kind === "harness_credential" && safeAnswer.action === "set_credential") {
+           if (card.sourceRef) dispatch("foreman", card.sourceRef, business, dispatchers);
+         }
          if (card.kind === "secret_request") {
            const requestId = typeof card.payload.request_id === "string" ? card.payload.request_id : "";
            if (requestId) await business.resumeResourceRuns(requestId);
@@ -1865,6 +1916,165 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const namespaceDenied = deploymentSecretDenied(vaultRef);
         if (namespaceDenied) return namespaceDenied;
         return response(await business.createSecretRequest({ projectId, name: input.name, vaultRef, metadata: input.metadata && typeof input.metadata === "object" ? input.metadata as Record<string, unknown> : { purpose: input.purpose, scope: input.scope } }), 201);
+      }
+      if ((url.pathname === "/api/async/platform/settings" || url.pathname === "/api/v1/platform/settings") && method === "GET") {
+        const denied = roleDenied("foreman");
+        if (denied) return denied;
+        const stored = await business.getPlatformRecord("platform_settings");
+        const patch = (stored?.value ?? {}) as PlatformSettingsPatch;
+        setActivePlatformSettingsOverride(patch);
+        return response(mergePlatformSettings(defaultPlatformSettings(env), patch, stored?.updatedAt));
+      }
+      if ((url.pathname === "/api/async/platform/settings" || url.pathname === "/api/v1/platform/settings") && method === "PATCH") {
+        if (!mailboxRequest) {
+          const denied = roleDenied();
+          if (denied) return denied;
+        }
+        let validatedPatch: PlatformSettingsPatch;
+        try {
+          validatedPatch = validatePlatformSettingsPatch(await body());
+        } catch (error) {
+          return response({ code: "PLATFORM_SETTINGS_INVALID", message: error instanceof Error ? error.message : "平台配置格式无效" }, 400);
+        }
+        const existing = ((await business.getPlatformRecord("platform_settings"))?.value ?? {}) as PlatformSettingsPatch;
+        const mergedPatch: PlatformSettingsPatch = {
+          runtime: { ...(existing.runtime ?? {}), ...(validatedPatch.runtime ?? {}) },
+          sandbox: { ...(existing.sandbox ?? {}), ...(validatedPatch.sandbox ?? {}) },
+          acp: {
+            ...(existing.acp ?? {}),
+            ...(validatedPatch.acp ?? {}),
+            overrides: { ...(existing.acp?.overrides ?? {}), ...(validatedPatch.acp?.overrides ?? {}) },
+          },
+          autonomy: {
+            ...(existing.autonomy ?? {}),
+            ...(validatedPatch.autonomy ?? {}),
+            changesets: { ...(existing.autonomy?.changesets ?? {}), ...(validatedPatch.autonomy?.changesets ?? {}) },
+          },
+        };
+        const saved = await business.setPlatformRecord("platform_settings", mergedPatch as unknown as Record<string, unknown>);
+        setActivePlatformSettingsOverride(mergedPatch);
+        await business.appendEvent("platform.settings.updated", { updatedAt: saved.updatedAt });
+        return response(mergePlatformSettings(defaultPlatformSettings(env), mergedPatch, saved.updatedAt));
+      }
+      if ((url.pathname === "/api/async/constitution" || url.pathname === "/api/v1/constitution") && method === "GET") {
+        const stored = await business.getPlatformRecord("constitution_mrl");
+        return response(inspectConstitutionSource(asyncRoot, stored ? { source: String(stored.value.source ?? ""), updatedAt: stored.updatedAt } : null));
+      }
+      if ((url.pathname === "/api/async/constitution" || url.pathname === "/api/v1/constitution") && method === "PUT") {
+        const denied = roleDenied();
+        if (denied) return denied;
+        const input = await body();
+        const source = typeof input.source === "string" ? input.source : "";
+        const check = validateConstitutionMrl(source);
+        if (!check.ok) return response({ code: "CONSTITUTION_MRL_INVALID", message: "宪法 MRL 静态检查未通过", ...check }, 422);
+        const saved = await business.setPlatformRecord("constitution_mrl", { source, digest: check.digest, by: "admin" });
+        try { writeConstitutionFile(asyncRoot, source); } catch { /* keep durable platform_kv record */ }
+        await business.appendEvent("constitution.updated", { digest: check.digest, rules: check.rules, limits: check.limits, by: "admin" });
+        return response({ ...inspectConstitutionSource(asyncRoot, { source, updatedAt: saved.updatedAt }), validation: check });
+      }
+      if ((url.pathname === "/api/async/constitution/proposals" || url.pathname === "/api/v1/constitution/proposals") && method === "POST") {
+        const denied = roleDenied("foreman");
+        if (denied) return denied;
+        const input = await body();
+        const source = typeof input.source === "string" ? input.source : "";
+        const summary = typeof input.summary === "string" && input.summary.trim() ? redactHumanActionText(input.summary.trim().slice(0, 300)) ?? "厂长提交宪法 MRL 修订草案" : "厂长提交宪法 MRL 修订草案";
+        const check = validateConstitutionMrl(source);
+        if (!check.ok) return response({ code: "CONSTITUTION_MRL_INVALID", message: "宪法草案未通过 MRL 静态检查", diagnostics: check.diagnostics }, 422);
+        const stored = await business.getPlatformRecord("constitution_mrl");
+        const currentView = inspectConstitutionSource(asyncRoot, stored ? { source: String(stored.value.source ?? ""), updatedAt: stored.updatedAt } : null);
+        const inboxId = typeof input.inbox_id === "string" ? input.inbox_id : mailboxTransaction?.inboxId;
+        const card = await business.createHumanActionCard({
+          kind: "constitution_proposal",
+          title: "确认签署宪法 MRL 修订草案",
+          summary,
+          detail: `已通过 MRL 静态检查（${check.rules} 条规则，${check.limits.length} 项数值上限）。确认签署后将立即生效。`,
+          sourceRef: inboxId,
+          payload: { source, previous_source: currentView.source, digest: check.digest, rules: check.rules, limits: check.limits, inbox_id: inboxId },
+          answerSchema: { type: "object", required: ["action"], properties: { action: { enum: ["approve", "reject", "defer"] }, comment: { type: "string", maxLength: 2000 } } },
+          idempotencyKey: `constitution-proposal:${check.digest}:${inboxId ?? business.uuid()}`,
+        });
+        await business.appendEvent("human-action.created", { id: card.id, kind: card.kind, status: card.status });
+        return response({ id: card.id, status: card.status, card, validation: check }, 201);
+      }
+      if ((url.pathname === "/api/async/mrl/evaluate" || url.pathname === "/api/v1/mrl/evaluate") && method === "POST") {
+        if (principal?.scoped && principal.role === "viewer") return response({ code: "FORBIDDEN_ROLE", message: "当前凭据没有 MRL 求值权限" }, 403);
+        const input = await body();
+        const result = evaluateMrlSandbox({
+          mode: input.mode === "template" || input.mode === "rules" ? input.mode : "eval",
+          source: typeof input.source === "string" ? input.source : "",
+          env: input.env && typeof input.env === "object" && !Array.isArray(input.env) ? input.env as Record<string, unknown> : undefined,
+          types: input.types && typeof input.types === "object" && !Array.isArray(input.types) ? input.types as Record<string, string> : undefined,
+          budget: typeof input.budget === "number" ? input.budget : undefined,
+        });
+        return response(result, result.ok ? 200 : 422);
+      }
+      if ((url.pathname === "/api/async/harnesses/credentials" || url.pathname === "/api/v1/harnesses/credentials") && method === "POST") {
+        const denied = roleDenied();
+        if (denied) return denied;
+        const input = await body();
+        const role = input.role === "foreman" ? "foreman" : input.role === "operator" ? "operator" : undefined;
+        const definition = typeof input.runtime === "string" ? officialHarness(input.runtime) : undefined;
+        const value = typeof input.value === "string" ? input.value.trim() : "";
+        if (!role || !definition || !value) return response({ error: "role, runtime, and value are required" }, 400);
+        const vaultRef = `vault://harness/${role}/${definition.id}/${business.uuid()}`;
+        await storage.secret.put(vaultRef, value);
+        const model = typeof input.model === "string" && input.model.trim() ? input.model.trim() : "default";
+        const baseUrl = typeof input.base_url === "string" ? input.base_url.trim() : "";
+        const profile = await business.saveHarnessProfile({
+          runtime: definition.id, role, base_url: baseUrl, model, secret_ref: vaultRef, api_key_configured: true,
+        });
+        await business.appendEvent("harness.profile.saved", { id: profile.id, runtime: profile.runtime, role: profile.role });
+        return response({ ok: true, profile });
+      }
+      if ((url.pathname === "/api/async/harnesses/credential-prompts" || url.pathname === "/api/v1/harnesses/credential-prompts") && method === "POST") {
+        const denied = roleDenied("foreman");
+        if (denied) return denied;
+        const input = await body();
+        const role = input.role === "foreman" ? "foreman" : input.role === "operator" ? "operator" : undefined;
+        const definition = typeof input.runtime === "string" ? officialHarness(input.runtime) : undefined;
+        if (!role || !definition) return response({ error: "valid role and official runtime are required" }, 400);
+        const purpose = typeof input.purpose === "string" && input.purpose.trim()
+          ? redactHumanActionText(input.purpose.trim().slice(0, 240)) ?? `为 ${definition.displayName} 配置保险箱凭据`
+          : `为 ${role === "foreman" ? "厂长 (Foreman)" : "操作工 (Operator)"} 配置 ${definition.displayName} 保险箱凭据`;
+        const inboxId = typeof input.inbox_id === "string" ? input.inbox_id : mailboxTransaction?.inboxId;
+        const card = await business.createHumanActionCard({
+          kind: "harness_credential",
+          title: `${definition.displayName} 凭据配置`,
+          summary: purpose,
+          detail: "密钥将直接加密存入本地 Vault 保险箱并自动验证连通性，不会进入对话或日志。",
+          sourceRef: inboxId,
+          payload: {
+            role, runtime: definition.id, display_name: definition.displayName,
+            model: typeof input.model === "string" ? input.model : undefined,
+            base_url: typeof input.base_url === "string" ? input.base_url : undefined,
+            inbox_id: inboxId,
+          },
+          answerSchema: {
+            type: "object", required: ["value"],
+            properties: { value: { type: "string", minLength: 1 }, model: { type: "string" }, base_url: { type: "string" } },
+          },
+          idempotencyKey: `harness-credential:${role}:${definition.id}:${inboxId ?? "manual"}`,
+        });
+        await business.appendEvent("human-action.created", { id: card.id, kind: card.kind, status: card.status });
+        return response({ id: card.id, status: card.status, card }, 201);
+      }
+      if ((url.pathname === "/api/async/foreman/sessions/reset" || url.pathname === "/api/v1/foreman/sessions/reset") && method === "POST") {
+        const denied = roleDenied();
+        if (denied) return denied;
+        const cleared = await business.clearForemanSessions();
+        await business.appendEvent("foreman.sessions.reset", { cleared });
+        return response({ ok: true, cleared });
+      }
+      const asyncInstallAdapter = url.pathname.match(/^\/api\/(?:async|v1)\/harnesses\/([^/]+)\/install-adapter$/);
+      if (asyncInstallAdapter && method === "POST") {
+        const denied = roleDenied();
+        if (denied) return denied;
+        const definition = officialHarness(id(asyncInstallAdapter[1]));
+        if (!definition) return response({ error: "unknown official Harness" }, 404);
+        const receipt = await ensureHarnessAdapter(definition, asyncRoot);
+        if (!receipt) return response({ ok: true, runtime: definition.id, builtIn: true, message: `${definition.displayName} 使用内置 ACP 支持，无需额外适配器包` });
+        await business.appendEvent("harness.adapter.installed", { runtime: definition.id, package: receipt.package, version: receipt.version });
+        return response({ ok: true, runtime: definition.id, receipt });
       }
       if ((url.pathname === "/api/async/constitution/requests" || url.pathname === "/api/v1/constitution/requests") && method === "POST") {
         const input = await body();

@@ -24,6 +24,9 @@ export const foremanMailboxContract = [
   "business.revisions 读取 Machine 和 Operator revision。business.revision.create 创建 revision。business.controls 读取运行控制。business.control.request 创建 patch 或 restart 控制，business.control.apply 使其生效。business.permission.grant 原子确认 Operator 权限申请并按 scope 重启。",
   "来源工具准备完成后使用 project.resource.ready，提供 projectId 和 requestId，让等待中的 Operator 自动恢复。",
   "缺少必要密钥时使用 project.secret.request，提供 projectId、name 和可选 purpose、scope。每次申请一个所需密钥。响应只包含请求 id 和状态，请勿传入密钥值。",
+  "platform.settings.get 读取平台非机密配置。platform.settings.patch 修改非机密平台配置（runtime、sandbox、acp、autonomy）。",
+  "platform.harness.configure 配置非机密的官方 Harness profile（role、runtime、model、base_url、thinking_effort、context 等）。需要用户填写 Harness API Key 时使用 platform.credential.prompt 弹出被动密钥输入与验证卡片。",
+  "用户要求修改宪法规则时使用 platform.constitution.propose 提交 mrlSource 与 summary，平台执行 MRL 静态检查通过后向用户弹出被动签批卡片。",
   "文件和物料使用引用。",
 ].join(" ");
 
@@ -43,6 +46,7 @@ type Scope = {
   projectId?: string;
   redactText?: (value: string) => string;
   mutate?: ForemanMailboxMutation;
+  onOperation?: (record: { inboxId: string; id: string; op: string; ok: boolean; target?: string; code?: string }) => void;
   readOnly?: boolean;
   resultRunId?: string;
 };
@@ -84,6 +88,56 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
     return { method: "GET", path: scope.projectId ? path + "?project_id=" + encodeURIComponent(scope.projectId) : path };
   }
   const { systemId, projectId, unitId, harness, model, graph, kind, ref, summary, recordType, files, inputs, outputs } = args;
+  if (op === "platform.settings.get") return { method: "GET", path: "/api/v1/platform/settings" };
+  if (op === "platform.settings.patch") {
+    return { method: "PATCH", path: "/api/v1/platform/settings", body: args };
+  }
+  if (op === "platform.harness.configure") {
+    if ((args.role !== "foreman" && args.role !== "operator") || !text(args.runtime) || !text(args.model)) return;
+    return {
+      method: "POST",
+      path: "/api/web/harnesses/configure",
+      body: {
+        role: args.role,
+        runtime: args.runtime,
+        model: args.model,
+        ...(typeof args.baseUrl === "string" ? { base_url: args.baseUrl } : typeof args.base_url === "string" ? { base_url: args.base_url } : {}),
+        ...(typeof args.thinkingEffort === "string" ? { thinking_effort: args.thinkingEffort } : typeof args.thinking_effort === "string" ? { thinking_effort: args.thinking_effort } : {}),
+        ...(typeof args.context === "number" ? { context: args.context } : {}),
+        ...(typeof args.executionMode === "string" ? { execution_mode: args.executionMode } : typeof args.execution_mode === "string" ? { execution_mode: args.execution_mode } : {}),
+        ...(typeof args.image === "string" ? { image: args.image } : {}),
+        ...(typeof args.network === "string" ? { network: args.network } : {}),
+      },
+    };
+  }
+  if (op === "platform.credential.prompt") {
+    if ((args.role !== "foreman" && args.role !== "operator") || !text(args.runtime)) return;
+    return {
+      method: "POST",
+      path: "/api/v1/harnesses/credential-prompts",
+      body: {
+        role: args.role,
+        runtime: args.runtime,
+        ...(typeof args.model === "string" ? { model: args.model } : {}),
+        ...(typeof args.baseUrl === "string" ? { base_url: args.baseUrl } : typeof args.base_url === "string" ? { base_url: args.base_url } : {}),
+        ...(typeof args.purpose === "string" ? { purpose: args.purpose } : {}),
+        inbox_id: scope.inboxId,
+      },
+    };
+  }
+  if (op === "platform.constitution.propose") {
+    const mrlSource = typeof args.mrlSource === "string" ? args.mrlSource : typeof args.source === "string" ? args.source : "";
+    if (!mrlSource.trim()) return;
+    return {
+      method: "POST",
+      path: "/api/v1/constitution/proposals",
+      body: {
+        source: mrlSource,
+        summary: typeof args.summary === "string" ? args.summary : "厂长提交宪法 MRL 修订草案",
+        inbox_id: scope.inboxId,
+      },
+    };
+  }
   if (op === "project.secret.request") return secretRequest(args, scope);
   if (op === "project.resource.ready") {
     if (!projectInScope(args.projectId, scope) || !identifier(args.requestId)) return;
@@ -248,8 +302,11 @@ function reported(op: string, value: unknown): unknown {
   if (op === "business.run.show") {
     return { id: value.id, status: value.status, trigger: value.trigger, units: value.units, registry_runs: value.registry_runs };
   }
-  if (op === "project.secret.request" || op === "project.resource.ready") {
-    return { id: value.request_id ?? value.id, status: value.state ?? value.status };
+  if (op === "project.secret.request" || op === "project.resource.ready" || op === "platform.credential.prompt" || op === "platform.constitution.propose") {
+    return { id: value.request_id ?? value.id, status: value.state ?? value.status, ...(value.diagnostics ? { diagnostics: value.diagnostics } : {}) };
+  }
+  if (op === "platform.settings.get" || op === "platform.settings.patch" || op === "platform.harness.configure") {
+    return value;
   }
   if (op === "business.bind" && object(value.unit) && object(value.binding)) {
     return { id: value.unit.id, harness: value.binding.harnessRuntime, model: value.binding.model };
@@ -298,7 +355,9 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
         if (op === "project.register") {
           const input = parseRepositoryRegistration(args);
           if (!registerRepository || !input || (input.systemId !== undefined && !systems.has(input.systemId))) {
-            return denied(id, "FOREMAN_OPERATION_INVALID", "登记需要无凭据的仓库 URL，指定业务系统时须在当前轮范围内");
+            const failReply = denied(id, "FOREMAN_OPERATION_INVALID", "登记需要无凭据的仓库 URL，指定业务系统时须在当前轮范围内");
+            scope.onOperation?.({ inboxId: scope.inboxId, id, op, ok: false, code: "FOREMAN_OPERATION_INVALID" });
+            return failReply;
           }
           const reply = await mutate(command, async (services) => {
             const result = await services.registerRepository?.(input);
@@ -309,10 +368,15 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
             if (typeof reply.result.projectId === "string") registeredProjects.set(reply.result.projectId, reply.result.systemId);
             operationCount++;
           }
+          scope.onOperation?.({ inboxId: scope.inboxId, id, op, ok: reply.ok, target: input.repoUrl, code: reply.error?.code });
           return reply;
         }
         const request = operation(id, op, args, operations);
-        if (!request) return denied(id, "FOREMAN_OPERATION_INVALID", "操作参数无效，或目标不在当前轮的范围内");
+        if (!request) {
+          scope.onOperation?.({ inboxId: scope.inboxId, id, op, ok: false, code: "FOREMAN_OPERATION_INVALID" });
+          return denied(id, "FOREMAN_OPERATION_INVALID", "操作参数无效，或目标不在当前轮的范围内");
+        }
+        const targetSummary = [args.systemId, args.projectId, args.unitId, args.runtime, args.role].filter((v): v is string => typeof v === "string" && v.length > 0).join(":");
         const apply = async ({ fetchBusiness }: ForemanMailboxServices): Promise<CtlResponse> => {
           const response = await fetchBusiness(new Request("http://localhost" + request.path, {
             method: request.method,
@@ -324,9 +388,14 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
           if (!response.ok) return denied(id, "FOREMAN_OPERATION_FAILED", "业务操作失败（HTTP " + response.status + "）");
           return { id, ok: true, result: reported(op, await response.json()), error: null };
         };
-        if (request.method === "GET") return apply(services);
+        if (request.method === "GET") {
+          const readReply = await apply(services);
+          scope.onOperation?.({ inboxId: scope.inboxId, id, op, ok: readReply.ok, target: targetSummary || undefined, code: readReply.error?.code });
+          return readReply;
+        }
         const reply = await mutate(command, apply);
         if (reply.ok) operationCount++;
+        scope.onOperation?.({ inboxId: scope.inboxId, id, op, ok: reply.ok, target: targetSummary || undefined, code: reply.error?.code });
         return reply;
       },
     }, { responseMode: 0o644 });

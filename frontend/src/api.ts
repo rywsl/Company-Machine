@@ -1,4 +1,30 @@
-import type { AssetPageData, Bootstrap, BusinessRun, BusinessRunSummary, ForemanTurn, Graph, EventRecord, HarnessRecord, HarnessProfile, HumanActionCard, HumanActionEvidence, OperatorBindingView, SecretRecord, StreamEvent, TalkMessage } from "./types";
+import type {
+  AssetPageData,
+  Bootstrap,
+  BusinessRun,
+  BusinessRunSummary,
+  BusinessSystemDetail,
+  ConstitutionValidationResult,
+  ConstitutionView,
+  ContextReference,
+  DeliverySummaryRecord,
+  DeliveryWebhookRecord,
+  EventRecord,
+  ForemanTurn,
+  Graph,
+  HarnessProfile,
+  HarnessRecord,
+  HumanActionCard,
+  HumanActionEvidence,
+  IngressRequestRecord,
+  IngressRouteRecord,
+  MrlEvaluationResult,
+  OperatorBindingView,
+  PlatformSettings,
+  SecretRecord,
+  StreamEvent,
+  TalkMessage,
+} from "./types";
 
 export type WebScope = { business_system_id?: string; project_id?: string };
 
@@ -70,6 +96,25 @@ export const configureHarness = (config: Record<string, unknown>) => api<{ profi
   headers: { "Content-Type": "application/json" },
   body: JSON.stringify(config),
 });
+export const setHarnessCredential = (payload: { role: "foreman" | "operator"; runtime: string; value: string; model?: string; base_url?: string }) =>
+  api<{ ok: boolean; profile: HarnessProfile }>("/api/v1/harnesses/credentials", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+export const promptHarnessCredential = (payload: { role: "foreman" | "operator"; runtime: string; model?: string; base_url?: string; purpose?: string }) =>
+  api<{ id: string; status: string; card: HumanActionCard }>("/api/v1/harnesses/credential-prompts", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+export const installHarnessAdapter = (runtime: string) =>
+  api<{ ok: boolean; builtIn?: boolean; message?: string; receipt?: { runtime: string; package: string; version: string } }>(`/api/v1/harnesses/${encodeURIComponent(runtime)}/install-adapter`, {
+    method: "POST",
+  });
+export const resetForemanSessions = () =>
+  api<{ ok: boolean; cleared: number }>("/api/v1/foreman/sessions/reset", { method: "POST" });
+
 export const updateOperatorBinding = (systemId: string, unitId: string, harness: string, model?: string) =>
   api<{ binding: OperatorBindingView }>(`/api/v1/business-systems/${encodeURIComponent(systemId)}/units/${encodeURIComponent(unitId)}/binding`, {
     method: "PATCH",
@@ -86,10 +131,10 @@ export const ensureRuntime = () => api<{ dependency: { state: string; message?: 
   method: "POST",
   headers: { "Content-Type": "application/json" },
 });
-export const sendTalk = (text: string, scope?: WebScope) => api<{ state: string; message: TalkMessage; foremanTurn: ForemanTurn }>("/api/web/talk", {
+export const sendTalk = (text: string, scope?: WebScope, references?: ContextReference[]) => api<{ state: string; message: TalkMessage; foremanTurn: ForemanTurn }>("/api/web/talk", {
   method: "POST",
   headers: { "Content-Type": "application/json" },
-  body: JSON.stringify({ text, ...scope }),
+  body: JSON.stringify({ text, ...scope, ...(references?.length ? { references } : {}) }),
 });
 export const sendArtifactFeedback = (text: string, artifactRef: string, scope?: WebScope) => api<{ state: string; message: TalkMessage; foremanTurn: ForemanTurn }>("/api/web/talk", {
   method: "POST",
@@ -123,6 +168,101 @@ export const createConstitutionRequest = (option: string, comment?: string) =>
   api<HumanActionCard>("/api/v1/constitution/requests", {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ option, comment }),
   });
+
+export const getConstitutionSource = (signal?: AbortSignal) =>
+  api<ConstitutionView>("/api/v1/constitution", { signal });
+
+export const saveConstitutionSource = (source: string) =>
+  api<ConstitutionView & { validation: ConstitutionValidationResult }>("/api/v1/constitution", {
+    method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ source }),
+  });
+
+export const proposeConstitutionSource = (source: string, summary?: string) =>
+  api<{ id: string; status: string; card: HumanActionCard; validation: ConstitutionValidationResult }>("/api/v1/constitution/proposals", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ source, summary }),
+  });
+
+export const evaluateMrl = (payload: { mode: "eval" | "template" | "rules"; source: string; env?: Record<string, unknown>; types?: Record<string, string>; budget?: number }) =>
+  api<MrlEvaluationResult>("/api/v1/mrl/evaluate", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+  });
+
+export const getPlatformSettings = (signal?: AbortSignal) =>
+  api<PlatformSettings>("/api/v1/platform/settings", { signal });
+
+export const updatePlatformSettings = (patch: Record<string, unknown>) =>
+  api<PlatformSettings>("/api/v1/platform/settings", {
+    method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(patch),
+  });
+
+export const getBusinessSystem = (systemId: string, signal?: AbortSignal) =>
+  api<BusinessSystemDetail>(`/api/v1/business-systems/${encodeURIComponent(systemId)}`, { signal });
+
+export const getIngressRoutes = (systemId: string, signal?: AbortSignal) =>
+  api<IngressRouteRecord[]>(`/api/v1/business-systems/${encodeURIComponent(systemId)}/ingress`, { signal });
+
+export const createIngressRoute = (systemId: string, payload: {
+  project_id: string;
+  route: string;
+  auth_kind: "bearer" | "hmac-sha256";
+  secret_ref: string;
+  source_kind?: string;
+  auth_header?: string;
+  body_limit?: number;
+  rate_limit?: number;
+  replay_window_seconds?: number;
+  enabled?: boolean;
+}) => api<IngressRouteRecord>(`/api/v1/business-systems/${encodeURIComponent(systemId)}/ingress`, {
+  method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+});
+
+export const updateIngressRoute = (routeId: string, patch: { enabled?: boolean; secret_ref?: string; rate_limit?: number; body_limit?: number }) =>
+  api<IngressRouteRecord>(`/api/v1/ingress/routes/${encodeURIComponent(routeId)}`, {
+    method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(patch),
+  });
+
+export const getIngressRequests = (systemId: string, signal?: AbortSignal) =>
+  api<IngressRequestRecord[]>(`/api/v1/business-systems/${encodeURIComponent(systemId)}/ingress/requests?limit=50`, { signal });
+
+export const retryIngressRequest = (requestId: string) =>
+  api<IngressRequestRecord>(`/api/v1/ingress/${encodeURIComponent(requestId)}/retry`, { method: "POST" });
+
+export const cancelIngressRequest = (requestId: string) =>
+  api<IngressRequestRecord>(`/api/v1/ingress/${encodeURIComponent(requestId)}/cancel`, { method: "POST" });
+
+export const getDeliveryWebhooks = (systemId: string, signal?: AbortSignal) =>
+  api<DeliveryWebhookRecord[]>(`/api/v1/business-systems/${encodeURIComponent(systemId)}/delivery-webhooks`, { signal });
+
+export const createDeliveryWebhook = (systemId: string, payload: {
+  project_id?: string;
+  target_url: string;
+  event_types: string[];
+  secret_ref: string;
+  auth_kind?: "hmac-sha256" | "bearer";
+  enabled?: boolean;
+  max_attempts?: number;
+  backoff_seconds?: number;
+  timeout_seconds?: number;
+}) => api<DeliveryWebhookRecord>(`/api/v1/business-systems/${encodeURIComponent(systemId)}/delivery-webhooks`, {
+  method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+});
+
+export const updateDeliveryWebhook = (id: string, patch: { enabled?: boolean; target_url?: string; event_types?: string[] }) =>
+  api<DeliveryWebhookRecord>(`/api/v1/delivery-webhooks/${encodeURIComponent(id)}`, {
+    method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(patch),
+  });
+
+export const deleteDeliveryWebhook = (id: string) =>
+  api<{ deleted: boolean; id: string }>(`/api/v1/delivery-webhooks/${encodeURIComponent(id)}`, { method: "DELETE" });
+
+export const getBusinessDeliveries = (systemId: string, signal?: AbortSignal) =>
+  api<DeliverySummaryRecord[]>(`/api/v1/business-systems/${encodeURIComponent(systemId)}/deliveries`, { signal });
+
+export const retryDelivery = (id: string) =>
+  api<DeliverySummaryRecord>(`/api/v1/deliveries/${encodeURIComponent(id)}/retry`, { method: "POST" });
+
+export const cancelDelivery = (id: string) =>
+  api<DeliverySummaryRecord>(`/api/v1/deliveries/${encodeURIComponent(id)}/cancel`, { method: "POST" });
 
 export async function getBusinessRuns(systemId: string, signal?: AbortSignal): Promise<BusinessRunSummary[]> {
   const result = await api<BusinessRunSummary[] | { items: BusinessRunSummary[] }>(`/api/v1/business-systems/${encodeURIComponent(systemId)}/runs`, { signal });
@@ -256,33 +396,33 @@ export function subscribeToEvents(
     if (closed) return;
     const query = `?cursor=${encodeURIComponent(nextCursor ?? "0")}${scopeQuery(scope)}`;
     void fetch(`/api/v1/events${query}`, { headers: { ...authHeaders(), Accept: "text/event-stream" }, signal: controller.signal }).then(async (response) => {
-    if (!response.ok || !response.body) {
-      const clientError = response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429;
-      if (clientError) {
-        onError?.({ fatal: true, status: response.status });
-        return;
+      if (!response.ok || !response.body) {
+        const clientError = response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429;
+        if (clientError) {
+          onError?.({ fatal: true, status: response.status });
+          return;
+        }
+        throw new Error(`event stream failed: ${response.status}`);
       }
-      throw new Error(`event stream failed: ${response.status}`);
-    }
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let pending = "";
-    try {
-      while (!closed) {
-        const chunk = await reader.read();
-        if (chunk.done) break;
-        pending += decoder.decode(chunk.value, { stream: true });
-        const frames = pending.split(/\r?\n\r?\n/);
-        pending = frames.pop() ?? "";
-        for (const frame of frames) parse(frame);
-      }
-      pending += decoder.decode();
-      if (pending.trim()) parse(pending);
-      if (!closed) {
-        onError?.();
-        scheduleRetry();
-      }
-    } finally { reader.releaseLock(); }
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let pending = "";
+      try {
+        while (!closed) {
+          const chunk = await reader.read();
+          if (chunk.done) break;
+          pending += decoder.decode(chunk.value, { stream: true });
+          const frames = pending.split(/\r?\n\r?\n/);
+          pending = frames.pop() ?? "";
+          for (const frame of frames) parse(frame);
+        }
+        pending += decoder.decode();
+        if (pending.trim()) parse(pending);
+        if (!closed) {
+          onError?.();
+          scheduleRetry();
+        }
+      } finally { reader.releaseLock(); }
     }).catch(() => {
       if (!closed) {
         onError?.();

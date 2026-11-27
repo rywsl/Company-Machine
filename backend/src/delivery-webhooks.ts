@@ -139,6 +139,39 @@ export class DeliveryWebhookManager {
     return rows.map((row: any) => this.delivery(row));
   }
 
+  listSystemDeliveries(businessSystemId: string, limit = 100): Array<Omit<DeliveryRecord, "payload"> & { targetUrl?: string; projectId?: string; runId?: string; artifactRefs: string[]; materialRefs: string[]; fileRefs: string[] }> {
+    const subscriptions = new Map(this.list(businessSystemId).map((sub) => [sub.id, sub]));
+    if (!subscriptions.size) return [];
+    const items = this.listDeliveries()
+      .filter((item) => subscriptions.has(item.subscriptionId))
+      .slice(0, Math.max(1, Math.min(200, limit)));
+    return items.map((item) => {
+      const sub = subscriptions.get(item.subscriptionId);
+      const payload = item.payload ?? {};
+      const listRefs = (key: string) => Array.isArray(payload[key]) ? (payload[key] as unknown[]).filter((v): v is string => typeof v === "string") : [];
+      return {
+        id: item.id,
+        subscriptionId: item.subscriptionId,
+        eventId: item.eventId,
+        eventType: item.eventType,
+        status: item.status,
+        attempts: item.attempts,
+        nextAttemptAt: item.nextAttemptAt,
+        lastError: item.lastError,
+        responseStatus: item.responseStatus,
+        responseSummary: item.responseSummary,
+        createdAt: item.createdAt,
+        updatedAt: item.updatedAt,
+        targetUrl: sub?.targetUrl,
+        projectId: typeof payload.project_id === "string" ? payload.project_id : sub?.projectId,
+        runId: typeof payload.run_id === "string" ? payload.run_id : undefined,
+        artifactRefs: listRefs("artifact_refs"),
+        materialRefs: listRefs("material_refs"),
+        fileRefs: listRefs("file_refs"),
+      };
+    });
+  }
+
   async retry(id: string): Promise<DeliveryRecord | undefined> {
     const record = this.getDelivery(id); if (!record) return undefined;
     this.store.updateDelivery(id, { status: "queued", nextAttemptAt: null, lastError: null, updatedAt: this.store.timestamp() });
@@ -355,6 +388,38 @@ export class AsyncDeliveryWebhookManager {
   }
   async remove(id: string) { return this.store.deleteDeliveryWebhook(id); }
   async listDeliveries(subscriptionId?: string) { return (await this.store.listDeliveries(subscriptionId)).map((row) => this.delivery(row)); }
+  async listSystemDeliveries(businessSystemId: string, limit = 100) {
+    const subscriptions = new Map((await this.list(businessSystemId)).map((sub) => [sub.id, sub]));
+    if (!subscriptions.size) return [];
+    const items = (await this.listDeliveries())
+      .filter((item) => subscriptions.has(item.subscriptionId))
+      .slice(0, Math.max(1, Math.min(200, limit)));
+    return items.map((item) => {
+      const sub = subscriptions.get(item.subscriptionId);
+      const payload = item.payload ?? {};
+      const listRefs = (key: string) => Array.isArray(payload[key]) ? (payload[key] as unknown[]).filter((v): v is string => typeof v === "string") : [];
+      return {
+        id: item.id,
+        subscriptionId: item.subscriptionId,
+        eventId: item.eventId,
+        eventType: item.eventType,
+        status: item.status,
+        attempts: item.attempts,
+        nextAttemptAt: item.nextAttemptAt,
+        lastError: item.lastError,
+        responseStatus: item.responseStatus,
+        responseSummary: item.responseSummary,
+        createdAt: item.createdAt,
+        updatedAt: item.updatedAt,
+        targetUrl: sub?.targetUrl,
+        projectId: typeof payload.project_id === "string" ? payload.project_id : sub?.projectId,
+        runId: typeof payload.run_id === "string" ? payload.run_id : undefined,
+        artifactRefs: listRefs("artifact_refs"),
+        materialRefs: listRefs("material_refs"),
+        fileRefs: listRefs("file_refs"),
+      };
+    });
+  }
   async getDelivery(id: string) { const row = await this.store.getDelivery(id); return row ? this.delivery(row) : undefined; }
 
   async retry(id: string) {

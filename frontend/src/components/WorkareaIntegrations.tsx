@@ -1,0 +1,435 @@
+import { useCallback, useEffect, useState, type ReactElement } from "react";
+import {
+  cancelDelivery,
+  cancelIngressRequest,
+  createDeliveryWebhook,
+  createIngressRoute,
+  deleteDeliveryWebhook,
+  getBusinessDeliveries,
+  getBusinessSystem,
+  getDeliveryWebhooks,
+  getIngressRequests,
+  getIngressRoutes,
+  retryDelivery,
+  retryIngressRequest,
+  updateDeliveryWebhook,
+  updateIngressRoute,
+} from "../api";
+import type {
+  ContextReference,
+  DeliverySummaryRecord,
+  DeliveryWebhookRecord,
+  IngressRequestRecord,
+  IngressRouteRecord,
+  ProjectSummary,
+  SecretRecord,
+} from "../types";
+import { AskForemanButton } from "./ReferenceChipBar";
+
+const DELIVERY_EVENTS = [
+  { id: "run.completed", label: "运行完成" },
+  { id: "run.failed", label: "运行失败" },
+  { id: "artifact.created", label: "成品产出" },
+  { id: "material.created", label: "物料登记" },
+  { id: "conversion.completed", label: "转换完成" },
+];
+
+export function WorkareaIntegrations({
+  businessSystemId,
+  secrets,
+  revision,
+  onAskForeman,
+}: {
+  businessSystemId: string;
+  secrets: SecretRecord[];
+  revision: number;
+  onAskForeman?: (ref: ContextReference) => void;
+}): ReactElement {
+  const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [routes, setRoutes] = useState<IngressRouteRecord[]>([]);
+  const [requests, setRequests] = useState<IngressRequestRecord[]>([]);
+  const [webhooks, setWebhooks] = useState<DeliveryWebhookRecord[]>([]);
+  const [deliveries, setDeliveries] = useState<DeliverySummaryRecord[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [message, setMessage] = useState("");
+
+  // Ingress creation form
+  const [routeProjectId, setRouteProjectId] = useState("");
+  const [routeName, setRouteName] = useState("");
+  const [routeAuth, setRouteAuth] = useState<"hmac-sha256" | "bearer">("hmac-sha256");
+  const [routeSecretRef, setRouteSecretRef] = useState("vault://secret/ingress-default");
+
+  // Delivery webhook creation form
+  const [targetUrl, setTargetUrl] = useState("");
+  const [hookAuth, setHookAuth] = useState<"hmac-sha256" | "bearer">("hmac-sha256");
+  const [hookSecretRef, setHookSecretRef] = useState("vault://secret/delivery-default");
+  const [selectedEvents, setSelectedEvents] = useState<string[]>(["run.completed", "artifact.created"]);
+
+  const refresh = useCallback(async (signal?: AbortSignal) => {
+    setLoading(true);
+    try {
+      const [sys, rts, reqs, hooks, dels] = await Promise.all([
+        getBusinessSystem(businessSystemId, signal).catch(() => null),
+        getIngressRoutes(businessSystemId, signal).catch(() => []),
+        getIngressRequests(businessSystemId, signal).catch(() => []),
+        getDeliveryWebhooks(businessSystemId, signal).catch(() => []),
+        getBusinessDeliveries(businessSystemId, signal).catch(() => []),
+      ]);
+      if (signal?.aborted) return;
+      if (sys?.projects) {
+        setProjects(sys.projects);
+        setRouteProjectId((current) => current || sys.projects[0]?.id || "");
+      }
+      setRoutes(rts);
+      setRequests(reqs);
+      setWebhooks(hooks);
+      setDeliveries(dels);
+    } finally {
+      if (!signal?.aborted) setLoading(false);
+    }
+  }, [businessSystemId]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void refresh(controller.signal);
+    return () => controller.abort();
+  }, [refresh, revision]);
+
+  const handleCreateRoute = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!routeProjectId || !routeName.trim() || !routeSecretRef.trim()) {
+      setMessage("请选择所属项目并填写路由名称与密钥引用");
+      return;
+    }
+    setMessage("");
+    try {
+      await createIngressRoute(businessSystemId, {
+        project_id: routeProjectId,
+        route: routeName.trim().toLowerCase(),
+        auth_kind: routeAuth,
+        secret_ref: routeSecretRef.trim(),
+      });
+      setRouteName("");
+      setMessage("入站路由已创建");
+      await refresh();
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "入站路由创建失败");
+    }
+  };
+
+  const handleToggleRoute = async (route: IngressRouteRecord) => {
+    try {
+      await updateIngressRoute(route.id, { enabled: !route.enabled });
+      await refresh();
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "更新入站路由失败");
+    }
+  };
+
+  const handleCreateWebhook = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!targetUrl.trim() || !selectedEvents.length || !hookSecretRef.trim()) {
+      setMessage("请填写回调 URL、签名密钥引用并至少勾选一项事件");
+      return;
+    }
+    setMessage("");
+    try {
+      await createDeliveryWebhook(businessSystemId, {
+        target_url: targetUrl.trim(),
+        event_types: selectedEvents,
+        auth_kind: hookAuth,
+        secret_ref: hookSecretRef.trim(),
+      });
+      setTargetUrl("");
+      setMessage("出站交付订阅已创建");
+      await refresh();
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "出站交付订阅创建失败");
+    }
+  };
+
+  const handleToggleWebhook = async (hook: DeliveryWebhookRecord) => {
+    try {
+      await updateDeliveryWebhook(hook.id, { enabled: !hook.enabled });
+      await refresh();
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "更新出站订阅失败");
+    }
+  };
+
+  const handleDeleteWebhook = async (id: string) => {
+    try {
+      await deleteDeliveryWebhook(id);
+      await refresh();
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "删除出站订阅失败");
+    }
+  };
+
+  const availableSecretRefs = secrets
+    .filter((item) => item.configured && item.request?.id)
+    .map((item) => ({ label: `${item.request?.project_name ?? "项目"} · ${item.key}`, value: `vault://secret/${item.request?.id}` }));
+
+  return (
+    <div className="integrations-panel">
+      <div className="panel-head">
+        <div>
+          <span className="eyebrow">EXTERNAL INTEGRATIONS</span>
+          <h3>入站与出站集成</h3>
+        </div>
+        {onAskForeman && (
+          <AskForemanButton
+            compact
+            label="@让厂长配置集成"
+            reference={{
+              kind: "workarea",
+              id: businessSystemId,
+              label: `厂区 ${businessSystemId} 外部集成`,
+              summary: `入站路由 ${routes.length} 条，出站订阅 ${webhooks.length} 条`,
+              businessSystemId,
+            }}
+            onAsk={onAskForeman}
+          />
+        )}
+      </div>
+      <p className="field-hint">将外部 Webhook 接入产线触发运行，或将产线封存产物签名投递到下游系统。</p>
+      {message && (
+        <div className="context-note" role="status">
+          {message}
+        </div>
+      )}
+
+      <details className="detail-collapse" open>
+        <summary>入站网关（Ingress Routes · {routes.length}）</summary>
+        {routes.length > 0 ? (
+          <div className="integration-list">
+            {routes.map((route) => {
+              const auth = route.auth_kind ?? route.authKind ?? "hmac-sha256";
+              return (
+                <div className="integration-card" key={route.id}>
+                  <div className="runtime-row">
+                    <div>
+                      <strong className="mono">/api/v1/in/{route.route}</strong>
+                      <small>
+                        认证: {auth} · 限流: {route.rate_limit ?? route.rateLimit ?? 60}/min
+                      </small>
+                    </div>
+                    <span className={`status-badge ${route.enabled ? "good" : "warn"}`}>{route.enabled ? "启用" : "停用"}</span>
+                  </div>
+                  <div className="passive-card-actions">
+                    <button type="button" className="text-button" onClick={() => void handleToggleRoute(route)}>
+                      {route.enabled ? "停用路由" : "启用路由"}
+                    </button>
+                    <button
+                      type="button"
+                      className="text-button"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(`${window.location.origin}/api/v1/in/${route.route}`);
+                        setMessage(`已复制入站地址 /api/v1/in/${route.route}`);
+                      }}
+                    >
+                      复制地址
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <p className="field-hint">暂无入站路由。</p>
+        )}
+
+        <details className="config-advanced">
+          <summary>+ 新建入站路由</summary>
+          <form onSubmit={handleCreateRoute}>
+            <label className="config-field">
+              <span>归属项目</span>
+              <select value={routeProjectId} onChange={(e) => setRouteProjectId(e.target.value)} required>
+                <option value="">选择项目</option>
+                {projects.map((proj) => (
+                  <option key={proj.id} value={proj.id}>
+                    {proj.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <div className="config-grid">
+              <label className="config-field">
+                <span>路由名 (a-z0-9-)</span>
+                <input value={routeName} onChange={(e) => setRouteName(e.target.value)} placeholder="例如 webhook-orders" required />
+              </label>
+              <label className="config-field">
+                <span>认证方式</span>
+                <select value={routeAuth} onChange={(e) => setRouteAuth(e.target.value as "hmac-sha256" | "bearer")}>
+                  <option value="hmac-sha256">HMAC-SHA256</option>
+                  <option value="bearer">Bearer Token</option>
+                </select>
+              </label>
+            </div>
+            <label className="config-field">
+              <span>Vault 密钥引用</span>
+              <input
+                list="ingress-secret-refs"
+                value={routeSecretRef}
+                onChange={(e) => setRouteSecretRef(e.target.value)}
+                placeholder="vault://secret/..."
+                required
+              />
+              <datalist id="ingress-secret-refs">
+                {availableSecretRefs.map((item) => (
+                  <option key={item.value} value={item.value}>
+                    {item.label}
+                  </option>
+                ))}
+              </datalist>
+            </label>
+            <button type="submit" className="secondary-button" disabled={loading || !projects.length}>
+              创建入站路由
+            </button>
+          </form>
+        </details>
+
+        {requests.length > 0 && (
+          <div className="runtime-group">
+            <strong>最近入站请求（{requests.length}）</strong>
+            {requests.slice(0, 6).map((req) => (
+              <div className="runtime-row" key={req.id}>
+                <span>
+                  <strong className="mono">{req.status}</strong> · {req.materialRef ?? req.id}
+                </span>
+                <span className="business-run-actions">
+                  {["failed", "rejected", "cancelled"].includes(req.status) && (
+                    <button type="button" className="text-button" onClick={() => void retryIngressRequest(req.id).then(() => refresh())}>
+                      重试
+                    </button>
+                  )}
+                  {!["completed", "cancelled"].includes(req.status) && (
+                    <button type="button" className="text-button" onClick={() => void cancelIngressRequest(req.id).then(() => refresh())}>
+                      取消
+                    </button>
+                  )}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </details>
+
+      <details className="detail-collapse" open>
+        <summary>出站交付订阅（Delivery Webhooks · {webhooks.length}）</summary>
+        {webhooks.length > 0 ? (
+          <div className="integration-list">
+            {webhooks.map((hook) => (
+              <div className="integration-card" key={hook.id}>
+                <div className="runtime-row">
+                  <div>
+                    <strong className="breakable">{hook.targetUrl}</strong>
+                    <small>
+                      {hook.authKind} · 事件: {hook.eventTypes.join(", ")}
+                    </small>
+                  </div>
+                  <span className={`status-badge ${hook.enabled ? "good" : "warn"}`}>{hook.enabled ? "启用" : "停用"}</span>
+                </div>
+                <div className="passive-card-actions">
+                  <button type="button" className="text-button" onClick={() => void handleToggleWebhook(hook)}>
+                    {hook.enabled ? "停用" : "启用"}
+                  </button>
+                  <button type="button" className="text-button" onClick={() => void handleDeleteWebhook(hook.id)}>
+                    删除
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <p className="field-hint">暂无出站交付订阅。</p>
+        )}
+
+        <details className="config-advanced">
+          <summary>+ 新建出站交付订阅</summary>
+          <form onSubmit={handleCreateWebhook}>
+            <label className="config-field">
+              <span>回调 Target URL</span>
+              <input value={targetUrl} onChange={(e) => setTargetUrl(e.target.value)} placeholder="https://example.com/webhooks/mao" required />
+            </label>
+            <div className="config-grid">
+              <label className="config-field">
+                <span>签名方式</span>
+                <select value={hookAuth} onChange={(e) => setHookAuth(e.target.value as "hmac-sha256" | "bearer")}>
+                  <option value="hmac-sha256">HMAC-SHA256</option>
+                  <option value="bearer">Bearer Token</option>
+                </select>
+              </label>
+              <label className="config-field">
+                <span>签名密钥引用</span>
+                <input value={hookSecretRef} onChange={(e) => setHookSecretRef(e.target.value)} placeholder="vault://secret/..." required />
+              </label>
+            </div>
+            <div className="config-field">
+              <span>订阅事件</span>
+              <div className="chip-checkbox-group">
+                {DELIVERY_EVENTS.map((ev) => (
+                  <label key={ev.id} className="chip-checkbox">
+                    <input
+                      type="checkbox"
+                      checked={selectedEvents.includes(ev.id)}
+                      onChange={(e) =>
+                        setSelectedEvents((curr) => (e.target.checked ? [...curr, ev.id] : curr.filter((item) => item !== ev.id)))
+                      }
+                    />
+                    <span>{ev.label}</span>
+                  </label>
+                ))}
+              </div>
+            </div>
+            <button type="submit" className="secondary-button" disabled={loading}>
+              创建交付订阅
+            </button>
+          </form>
+        </details>
+
+        {deliveries.length > 0 && (
+          <div className="runtime-group">
+            <strong>最近投递记录（{deliveries.length}）</strong>
+            {deliveries.slice(0, 8).map((del) => (
+              <div className="integration-card" key={del.id}>
+                <div className="runtime-row">
+                  <div>
+                    <strong>
+                      {del.eventType} · {del.status}
+                    </strong>
+                    <small>
+                      尝试 {del.attempts} 次{del.responseStatus ? ` · HTTP ${del.responseStatus}` : ""}
+                      {del.lastError ? ` · ${del.lastError}` : ""}
+                    </small>
+                  </div>
+                  <span className="business-run-actions">
+                    {del.status === "failed" && (
+                      <button type="button" className="text-button" onClick={() => void retryDelivery(del.id).then(() => refresh())}>
+                        重试
+                      </button>
+                    )}
+                    {(del.status === "queued" || del.status === "delivering") && (
+                      <button type="button" className="text-button" onClick={() => void cancelDelivery(del.id).then(() => refresh())}>
+                        取消
+                      </button>
+                    )}
+                  </span>
+                </div>
+                {((del.artifactRefs?.length ?? 0) > 0 || (del.fileRefs?.length ?? 0) > 0) && (
+                  <div className="delivery-file-cards">
+                    {[...(del.artifactRefs ?? []), ...(del.fileRefs ?? [])].slice(0, 4).map((ref) => (
+                      <span className="asset-flow-node" key={ref}>
+                        {ref}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </details>
+    </div>
+  );
+}

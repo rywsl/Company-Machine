@@ -251,6 +251,9 @@ export class SqliteStore {
       CREATE TABLE IF NOT EXISTS business_sequences (
         name TEXT PRIMARY KEY, value INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS platform_kv (
+        key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS legacy_event_bridge (
         source_key TEXT NOT NULL, legacy_seq INTEGER NOT NULL, legacy_id TEXT NOT NULL,
         business_seq INTEGER NOT NULL, bridged_at TEXT NOT NULL,
@@ -2888,6 +2891,25 @@ export class SqliteStore {
 
   private hasLegacyTable(name: string) {
     return hasTable(this.legacy ?? this.db, name);
+  }
+
+  getPlatformRecord(key: string): { value: Record<string, unknown>; updatedAt: string } | undefined {
+    const row = this.db.query<{ value: string; updated_at: string }>("SELECT value, updated_at FROM platform_kv WHERE key=?").get(key);
+    if (!row) return undefined;
+    return { value: parseJson(row.value), updatedAt: row.updated_at };
+  }
+
+  setPlatformRecord(key: string, data: Record<string, unknown>): { value: Record<string, unknown>; updatedAt: string } {
+    const updatedAt = this.timestamp();
+    this.db.query(upsert(this.db.dialect ?? "sqlite", "platform_kv", ["key", "value", "updated_at"], ["key"], ["value", "updated_at"]))
+      .run(key, json(data), updatedAt);
+    return { value: data, updatedAt };
+  }
+
+  clearForemanSessions(): number {
+    const rows = this.db.query<{ profile_id: string }>("SELECT profile_id FROM business_foreman_sessions").all();
+    if (rows.length) this.db.query("DELETE FROM business_foreman_sessions").run();
+    return rows.length;
   }
 
   close() {

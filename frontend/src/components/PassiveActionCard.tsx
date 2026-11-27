@@ -1,0 +1,551 @@
+import { useState, type ReactElement } from "react";
+import {
+  answerHumanActionCard,
+  cancelHumanActionCard,
+  claimHumanActionCard,
+  ensureRuntime,
+  getHumanActionEvidence,
+  installHarnessAdapter,
+  markProjectResourceReady,
+  putProjectSecret,
+} from "../api";
+import type { ContextReference, HumanActionCard, HumanActionEvidence, SecretRecord } from "../types";
+import { AskForemanButton } from "./ReferenceChipBar";
+
+const KIND_BADGE: Record<string, { label: string; tone: "warn" | "bad" | "good" | "quiet" }> = {
+  secret_request: { label: "项目密钥", tone: "warn" },
+  harness_credential: { label: "Harness 凭据", tone: "warn" },
+  capability_resolution: { label: "沙箱能力决策", tone: "warn" },
+  constitution_proposal: { label: "宪法 MRL 签批", tone: "warn" },
+  constitution_request: { label: "治理申请", tone: "quiet" },
+  foreman_unavailable: { label: "厂长待就绪", tone: "warn" },
+  foreman_failed: { label: "厂长轮次异常", tone: "bad" },
+};
+
+export function PassiveActionCard({
+  card,
+  inline = false,
+  onChanged,
+  onConfigureForeman,
+  onOpenSettings,
+  onAskForeman,
+}: {
+  card: HumanActionCard;
+  inline?: boolean;
+  onChanged: () => Promise<void>;
+  onConfigureForeman?: () => void;
+  onOpenSettings?: (section?: string) => void;
+  onAskForeman?: (ref: ContextReference) => void;
+}): ReactElement {
+  const [inputValue, setInputValue] = useState("");
+  const [modelInput, setModelInput] = useState(typeof card.payload.model === "string" ? card.payload.model : "");
+  const [baseUrlInput, setBaseUrlInput] = useState(typeof card.payload.base_url === "string" ? card.payload.base_url : "");
+  const [commentInput, setCommentInput] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [feedback, setFeedback] = useState("");
+  const [evidence, setEvidence] = useState<HumanActionEvidence | null>(null);
+
+  const secret = card.kind === "secret_request";
+  const harnessCred = card.kind === "harness_credential";
+  const unavailable = card.kind === "foreman_unavailable";
+  const failed = card.kind === "foreman_failed";
+  const capability = card.kind === "capability_resolution";
+  const constitutionReq = card.kind === "constitution_request";
+  const constitutionProp = card.kind === "constitution_proposal";
+  const badge = KIND_BADGE[card.kind] ?? { label: card.kind, tone: "warn" as const };
+  const resolved = !["open", "claimed"].includes(card.status);
+
+  const claim = async () => (card.claimToken ? card : claimHumanActionCard(card.id));
+
+  const submitAnswer = async (answerPayload: Record<string, unknown>) => {
+    setBusy(true);
+    setFeedback("");
+    try {
+      const claimed = await claim();
+      if (!claimed.claimToken) throw new Error("无法认领该事项");
+      await answerHumanActionCard(card.id, claimed.claimToken, answerPayload);
+      setInputValue("");
+      setFeedback("已验证并生效，关联流程正在自动恢复。");
+      await onChanged();
+    } catch (error) {
+      setFeedback(error instanceof Error ? error.message : "操作未通过校验，请核对后重试");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCancel = async () => {
+    setBusy(true);
+    setFeedback("");
+    try {
+      await cancelHumanActionCard(card.id);
+      await onChanged();
+    } catch (error) {
+      setFeedback(error instanceof Error ? error.message : "无法取消该事项");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleEvidence = async () => {
+    if (evidence) {
+      setEvidence(null);
+      return;
+    }
+    setBusy(true);
+    setFeedback("");
+    try {
+      setEvidence(await getHumanActionEvidence(card.id));
+    } catch (error) {
+      setFeedback(error instanceof Error ? error.message : "证据读取失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleQuickInstallAdapter = async (runtimeId: string) => {
+    setBusy(true);
+    setFeedback("");
+    try {
+      const res = await installHarnessAdapter(runtimeId);
+      setFeedback(res.message ?? `已安装 ${res.receipt?.package ?? runtimeId} ACP 适配器`);
+      await onChanged();
+    } catch (error) {
+      setFeedback(error instanceof Error ? error.message : "ACP 适配器安装失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleQuickWakeRuntime = async () => {
+    setBusy(true);
+    setFeedback("");
+    try {
+      const res = await ensureRuntime();
+      setFeedback(res.dependency.message ?? "容器运行时已唤醒");
+      await onChanged();
+    } catch (error) {
+      setFeedback(error instanceof Error ? error.message : "容器运行时唤醒失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <article className={`passive-card ${inline ? "is-inline" : ""} ${resolved ? "is-resolved" : ""}`} data-card-kind={card.kind}>
+      <div className="passive-card-head">
+        <div className="passive-card-title-group">
+          <span className={`status-badge ${resolved ? "good" : badge.tone}`}>{resolved ? `已处理 (${card.status})` : badge.label}</span>
+          <strong>{card.title}</strong>
+        </div>
+        <div className="passive-card-tools">
+          {onAskForeman && (
+            <AskForemanButton
+              compact
+              reference={{
+                kind: "human_action",
+                id: card.id,
+                label: card.title,
+                summary: `${card.kind}: ${card.summary}`,
+                businessSystemId: card.businessSystemId,
+                projectId: card.projectId,
+              }}
+              onAsk={onAskForeman}
+            />
+          )}
+        </div>
+      </div>
+
+      <p className="passive-card-summary">{card.summary}</p>
+      {card.detail && <small className="passive-card-detail">{card.detail}</small>}
+
+      {!resolved && (secret || harnessCred) && (
+        <div className="passive-card-form">
+          {harnessCred && (
+            <div className="config-grid">
+              <label className="config-field">
+                <span>模型 (可选覆盖)</span>
+                <input
+                  value={modelInput}
+                  placeholder="默认模型"
+                  onChange={(e) => setModelInput(e.target.value)}
+                />
+              </label>
+              <label className="config-field">
+                <span>Base URL (可选网关)</span>
+                <input
+                  value={baseUrlInput}
+                  placeholder="默认官方地址"
+                  onChange={(e) => setBaseUrlInput(e.target.value)}
+                />
+              </label>
+            </div>
+          )}
+          <label className="config-field">
+            <span>{harnessCred ? `输入 ${String(card.payload.display_name ?? card.payload.runtime ?? "Harness")} API Key` : "输入项目密钥（直写 Vault 保险箱并自动校验）"}</span>
+            <div className="password-input-row">
+              <input
+                type={showPassword ? "text" : "password"}
+                value={inputValue}
+                autoComplete="off"
+                placeholder="sk-... / 凭据明文不会进入聊天或日志"
+                onChange={(e) => setInputValue(e.target.value)}
+              />
+              <button type="button" className="text-button" onClick={() => setShowPassword((v) => !v)}>
+                {showPassword ? "隐藏" : "显示"}
+              </button>
+            </div>
+          </label>
+        </div>
+      )}
+
+      {!resolved && capability && (
+        <div className="passive-card-form">
+          <label className="config-field">
+            <span>可信容器镜像（带 sha256 固定摘要）</span>
+            <input
+              value={inputValue}
+              placeholder="registry.example/operator@sha256:..."
+              onChange={(e) => setInputValue(e.target.value)}
+            />
+            <small className="field-hint">沙箱授权需要固定 digest 镜像，也可选择下方“收窄为无沙箱权限”直接继续运行。</small>
+          </label>
+        </div>
+      )}
+
+      {constitutionProp && typeof card.payload.source === "string" && (
+        <details className="detail-collapse passive-card-diff" open={!resolved}>
+          <summary>查看厂长拟定的宪法 MRL 源码与检查结果（{String(card.payload.rules ?? 0)} 条规则）</summary>
+          <pre className="mrl-code-preview">{card.payload.source}</pre>
+          {!resolved && (
+            <label className="config-field">
+              <span>签批备注（可选）</span>
+              <input
+                value={commentInput}
+                placeholder="填写签署或驳回理由…"
+                onChange={(e) => setCommentInput(e.target.value)}
+              />
+            </label>
+          )}
+        </details>
+      )}
+
+      {!resolved && (
+        <div className="passive-card-actions">
+          {secret && (
+            <button
+              type="button"
+              className="primary-button"
+              disabled={!inputValue.trim() || busy}
+              onClick={() => void submitAnswer({ value: inputValue })}
+            >
+              {busy ? "验证并写入中…" : "写入保险箱并验证恢复"}
+            </button>
+          )}
+
+          {harnessCred && (
+            <button
+              type="button"
+              className="primary-button"
+              disabled={!inputValue.trim() || busy}
+              onClick={() =>
+                void submitAnswer({
+                  value: inputValue,
+                  ...(modelInput.trim() ? { model: modelInput.trim() } : {}),
+                  ...(baseUrlInput.trim() ? { base_url: baseUrlInput.trim() } : {}),
+                })
+              }
+            >
+              {busy ? "绑定中…" : "存入保险箱并激活 Harness"}
+            </button>
+          )}
+
+          {unavailable && (
+            <>
+              <button
+                type="button"
+                className="primary-button"
+                disabled={busy}
+                onClick={() => {
+                  void submitAnswer({ action: "configure" }).then(() => onConfigureForeman?.());
+                }}
+              >
+                配置厂长 Harness
+              </button>
+              <button type="button" className="secondary-button" disabled={busy} onClick={() => void handleQuickWakeRuntime()}>
+                一键唤醒容器运行时
+              </button>
+              {onOpenSettings && (
+                <button type="button" className="text-button" onClick={() => onOpenSettings("runtime")}>
+                  底层运行时设置
+                </button>
+              )}
+            </>
+          )}
+
+          {failed && (
+            <>
+              <button type="button" className="primary-button" disabled={busy} onClick={() => void submitAnswer({ action: "retry" })}>
+                {busy ? "重试中…" : "重试本轮"}
+              </button>
+              {typeof card.payload.reason === "string" && card.payload.reason.includes("acp") && typeof card.payload.harness === "string" && (
+                <button type="button" className="secondary-button" disabled={busy} onClick={() => void handleQuickInstallAdapter(String(card.payload.harness))}>
+                  安装官方 ACP 适配器
+                </button>
+              )}
+              {onConfigureForeman && (
+                <button type="button" className="text-button" onClick={onConfigureForeman}>
+                  切换/编辑厂长配置
+                </button>
+              )}
+            </>
+          )}
+
+          {capability && (
+            <>
+              <button
+                type="button"
+                className="primary-button"
+                disabled={!inputValue.trim() || busy}
+                onClick={() => void submitAnswer({ action: "provision_trusted_image", image: inputValue.trim() })}
+              >
+                {busy ? "配置中…" : "使用镜像并恢复"}
+              </button>
+              <button type="button" className="secondary-button" disabled={busy} onClick={() => void submitAnswer({ action: "narrow_grant", grant: {} })}>
+                收窄为无沙箱权限
+              </button>
+              <button type="button" className="text-button" disabled={busy} onClick={() => void submitAnswer({ action: "deny_and_adapt_operator" })}>
+                拒绝并让 Operator 改写
+              </button>
+              <button type="button" className="text-button" disabled={busy} onClick={() => void submitAnswer({ action: "human_policy_change" })}>
+                转策略变更申请
+              </button>
+            </>
+          )}
+
+          {constitutionProp && (
+            <>
+              <button
+                type="button"
+                className="primary-button"
+                disabled={busy}
+                onClick={() => void submitAnswer({ action: "approve", ...(commentInput.trim() ? { comment: commentInput.trim() } : {}) })}
+              >
+                {busy ? "签署中…" : "确认签署并立即生效"}
+              </button>
+              <button
+                type="button"
+                className="secondary-button"
+                disabled={busy}
+                onClick={() => void submitAnswer({ action: "reject", ...(commentInput.trim() ? { comment: commentInput.trim() } : {}) })}
+              >
+                驳回草案
+              </button>
+              {onOpenSettings && (
+                <button type="button" className="text-button" onClick={() => onOpenSettings("constitution")}>
+                  在 MRL 编辑器中手动微调
+                </button>
+              )}
+            </>
+          )}
+
+          {constitutionReq && (
+            <button
+              type="button"
+              className="primary-button"
+              disabled={busy}
+              onClick={() => void submitAnswer({ action: "submit", option: card.payload.option ?? "change_policy", comment: card.payload.comment })}
+            >
+              提交治理申请
+            </button>
+          )}
+
+          {!secret && (
+            <button
+              type="button"
+              className="text-button"
+              disabled={busy}
+              onClick={() => void submitAnswer({ action: unavailable || failed ? "acknowledge" : "defer" })}
+            >
+              稍后处理
+            </button>
+          )}
+          <button type="button" className="text-button" disabled={busy} onClick={() => void handleEvidence()}>
+            {evidence ? "收起证据 ▴" : "查看证据 ▾"}
+          </button>
+          <button type="button" className="text-button" disabled={busy} onClick={() => void handleCancel()}>
+            取消事项
+          </button>
+        </div>
+      )}
+
+      {resolved && (
+        <div className="passive-card-actions">
+          <button type="button" className="text-button" disabled={busy} onClick={() => void handleEvidence()}>
+            {evidence ? "收起证据 ▴" : "查看证据 ▾"}
+          </button>
+        </div>
+      )}
+
+      {evidence && (
+        <details className="human-action-evidence" open>
+          <summary>底层证据链（Correlation & Receipts）</summary>
+          <div className="context-line">
+            <span>Correlation</span>
+            <strong className="mono breakable">{evidence.card.correlationId ?? "未声明"}</strong>
+          </div>
+          <div className="context-line">
+            <span>关联动作请求</span>
+            <strong>{evidence.actionRequests.length} 项</strong>
+          </div>
+          <div className="context-line">
+            <span>执行回执</span>
+            <strong>{evidence.receipts.length} 项</strong>
+          </div>
+          <div className="context-line">
+            <span>审计事件</span>
+            <strong>{evidence.events.length} 项</strong>
+          </div>
+          {evidence.validatorRuns.map((run) => (
+            <div className="context-line" key={run.id}>
+              <span>验证器 {run.validatorId}</span>
+              <strong>
+                {run.status}
+                {run.reason ? ` · ${run.reason}` : ""}
+              </strong>
+            </div>
+          ))}
+          {evidence.events.map((event) => (
+            <div className="context-line" key={event.id}>
+              <span>{event.type}</span>
+              <strong>{event.status ?? "已记录"}</strong>
+            </div>
+          ))}
+        </details>
+      )}
+
+      {feedback && (
+        <div className="context-note" role="status">
+          {feedback}
+        </div>
+      )}
+    </article>
+  );
+}
+
+export function PassiveSecretRequestCard({
+  secret,
+  onSaved,
+  onAskForeman,
+}: {
+  secret: SecretRecord;
+  onSaved: () => Promise<void>;
+  onAskForeman?: (ref: ContextReference) => void;
+}): ReactElement {
+  const [value, setValue] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [message, setMessage] = useState("");
+  const requestId = secret.request?.id;
+  const sourceTool = secret.kind === "source-tool";
+
+  const handleSaveSecret = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!requestId || !value.trim() || saving) return;
+    setSaving(true);
+    setMessage("");
+    try {
+      await putProjectSecret(requestId, value.trim());
+      setValue("");
+      setMessage("已写入项目保险箱并自动恢复等待工位。");
+      await onSaved();
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "密钥写入或验证失败");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleMarkToolReady = async () => {
+    if (!requestId || saving) return;
+    setSaving(true);
+    setMessage("");
+    try {
+      await markProjectResourceReady(requestId);
+      setMessage("来源工具已标记就绪，关联运行将自动恢复。");
+      await onSaved();
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "状态更新失败");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <article className="passive-card">
+      <div className="passive-card-head">
+        <div className="passive-card-title-group">
+          <span className={`status-badge ${secret.configured ? "good" : "warn"}`}>
+            {secret.configured ? "已就绪" : sourceTool ? "待准备宿主工具" : "项目需要配置资源"}
+          </span>
+          <strong>
+            {secret.request?.project_name ? `${secret.request.project_name} · ` : ""}
+            {secret.key}
+          </strong>
+        </div>
+        {onAskForeman && (
+          <AskForemanButton
+            compact
+            reference={{
+              kind: "setting",
+              id: secret.id,
+              label: `项目资源 ${secret.key}`,
+              summary: secret.request?.purpose ?? secret.usage_scope,
+              projectId: secret.request?.project_id,
+            }}
+            onAsk={onAskForeman}
+          />
+        )}
+      </div>
+      {secret.request?.purpose && <p className="passive-card-summary">{secret.request.purpose}</p>}
+      {secret.agent_generated_checks && secret.agent_generated_checks.length > 0 && (
+        <details className="detail-collapse">
+          <summary>Agent 生成的验证检查项（{secret.agent_generated_checks.length} 项）</summary>
+          <ul className="check-list">
+            {secret.agent_generated_checks.map((item, idx) => (
+              <li key={`${item}-${idx}`}>{item}</li>
+            ))}
+          </ul>
+        </details>
+      )}
+      {!secret.configured && requestId && sourceTool && (
+        <div className="passive-card-actions">
+          <button type="button" className="primary-button" disabled={saving} onClick={() => void handleMarkToolReady()}>
+            {saving ? "确认中…" : `已安装 ${secret.source_tool ?? secret.key}，标记就绪`}
+          </button>
+        </div>
+      )}
+      {!secret.configured && requestId && !sourceTool && (
+        <form className="passive-card-form" onSubmit={handleSaveSecret}>
+          <div className="password-input-row">
+            <input
+              type="password"
+              value={value}
+              autoComplete="off"
+              placeholder={`输入 ${secret.key} 的值（直写本地保险箱）`}
+              onChange={(e) => setValue(e.target.value)}
+            />
+            <button type="submit" className="primary-button" disabled={!value.trim() || saving}>
+              {saving ? "验证中…" : "存入保险箱"}
+            </button>
+          </div>
+        </form>
+      )}
+      {message && (
+        <div className="context-note" role="status">
+          {message}
+        </div>
+      )}
+    </article>
+  );
+}
