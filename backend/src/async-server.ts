@@ -46,7 +46,7 @@ import { defaultPlatformSettings, mergePlatformSettings, setActivePlatformSettin
 import { evaluateMrlSandbox, inspectConstitutionSource, validateConstitutionMrl, writeConstitutionFile } from "./mrl-governance-api";
 import { officialHarness } from "./harness";
 import { buildConstitutionDraft } from "./constitution-draft";
-import { defaultTrustedForemanImage, trustedForemanImageProjection } from "./trusted-foreman-image";
+import { defaultTrustedForemanImage, discoverNativeForemanRuntime, discoverTrustedForemanImage, trustedForemanImageProjection } from "./trusted-foreman-image";
 import { buildWebMentionTree } from "./web-mentions";
 
 const headers = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
@@ -281,6 +281,21 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   const platformBackupRoot = resolve(options.env?.MAO_PLATFORM_BACKUP_ROOT ?? process.env.MAO_PLATFORM_BACKUP_ROOT ?? join(options.root ?? options.env?.FACTORY_ROOT ?? process.env.FACTORY_ROOT ?? ".factory", "platform-backups"));
   const graphShadowProvider = readGraphShadowProviderApproval((options.env ?? process.env).MAO_GRAPH_SHADOW_PROVIDER);
   const storePromise = openAsyncBusinessStore(storage, { graphShadowProvider });
+  if (process.env.NODE_ENV !== "test") void storePromise.then(async (business) => {
+    const existing = (await business.listHarnessProfiles()).find((profile) => profile.role === "foreman");
+    const image = discoverTrustedForemanImage();
+    const autoNativeFallback = existing?.verification && typeof existing.verification === "object" && String((existing.verification as Record<string, unknown>).reason ?? "").includes("自动回退");
+    if (image && existing && !existing.image && (existing.execution_mode === "trusted_container" || autoNativeFallback)) {
+      await business.saveHarnessProfile({ ...existing, image, execution_mode: "trusted_container", network: existing.network ?? "bridge", verification: { state: "unverified", reason: "平台自动选择本机已安装的固定摘要镜像", checkedAt: business.timestamp() } });
+    } else if (!image && !process.env.MAO_TRUSTED_FOREMAN_IMAGE?.trim() && existing && existing.execution_mode === "trusted_container") {
+      await business.saveHarnessProfile({ ...existing, runtime: existing.runtime || discoverNativeForemanRuntime(), execution_mode: "native_host", image: undefined, network: "none", verification: { state: "unverified", reason: "未发现可用可信容器镜像，平台自动回退到本机官方 Harness", checkedAt: business.timestamp() } });
+    } else if (image && !existing) {
+      await business.saveHarnessProfile({ runtime: "claude-code", role: "foreman", base_url: "", model: "default", mode: "resident", execution_mode: "trusted_container", image, network: "bridge", verification: { state: "unverified", reason: "平台自动选择本机已安装的固定摘要镜像", checkedAt: business.timestamp() } });
+    } else if (!image && !existing) {
+      await business.saveHarnessProfile({ runtime: discoverNativeForemanRuntime(), role: "foreman", base_url: "", model: "default", mode: "resident", execution_mode: "native_host", network: "none", verification: { state: "unverified", reason: "未发现可信容器镜像，平台自动使用本机官方 Harness", checkedAt: business.timestamp() } });
+    }
+    await business.reconcileForemanUnavailableCards();
+  }).catch(() => undefined);
   // The legacy repositories share the same provider pool as the business
   // store.  Initialize them after the business schema has completed so that
   // startup never races two independent schema writers on one connection

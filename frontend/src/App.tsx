@@ -242,6 +242,7 @@ function ConnectionState({ state, message }: { state: string; message?: string }
 
 function Sidebar({
   open,
+  docking,
   dock,
   page,
   connection,
@@ -253,6 +254,7 @@ function Sidebar({
   onToggleForeman,
 }: {
   open: boolean;
+  docking?: boolean;
   dock: "left" | "right";
   page: Page;
   connection: string;
@@ -264,7 +266,7 @@ function Sidebar({
   onToggleForeman: () => void;
 }): ReactElement {
   return (
-    <aside className={`sidebar sidebar-${dock} ${open ? "is-open" : ""}`} aria-label="主导航">
+    <aside className={`sidebar sidebar-${dock} ${open ? "is-open" : ""} ${docking ? "is-docking" : ""}`} aria-label="主导航">
       <div className="sidebar-brand">
         <div className="brand-mark">M</div>
         <div>
@@ -325,15 +327,17 @@ function MaoButton({
   onDock: (dock: "left" | "right", top: number) => void;
 }): ReactElement {
   const pointer = useRef<{ startX: number; startY: number; top: number; moved: boolean } | null>(null);
+  const suppressClick = useRef(false);
   const [dragging, setDragging] = useState(false);
-  const [dragOffsetY, setDragOffsetY] = useState(0);
+  const [dragPoint, setDragPoint] = useState<{ x: number; y: number } | null>(null);
   const [previewDock, setPreviewDock] = useState(dock);
   const previewDockRef = useRef(dock);
   const handlePointerDown = (event: React.PointerEvent<HTMLButtonElement>) => {
+    suppressClick.current = false;
     pointer.current = { startX: event.clientX, startY: event.clientY, top, moved: false };
     setPreviewDock(dock);
     previewDockRef.current = dock;
-    setDragOffsetY(0);
+    setDragPoint({ x: event.clientX, y: event.clientY });
     event.currentTarget.setPointerCapture(event.pointerId);
   };
   const handlePointerMove = (event: React.PointerEvent<HTMLButtonElement>) => {
@@ -342,20 +346,21 @@ function MaoButton({
     const distance = Math.abs(event.clientX - current.startX) + Math.abs(event.clientY - current.startY);
     current.moved ||= distance > 4;
     if (!current.moved) return;
+    suppressClick.current = true;
     setDragging(true);
     setPreviewDock(event.clientX < window.innerWidth / 2 ? "left" : "right");
     previewDockRef.current = event.clientX < window.innerWidth / 2 ? "left" : "right";
-    setDragOffsetY(event.clientY - current.startY);
+    setDragPoint({ x: event.clientX, y: event.clientY });
   };
   const handlePointerUp = (event: React.PointerEvent<HTMLButtonElement>) => {
     const current = pointer.current;
     pointer.current = null;
     setDragging(false);
-    setDragOffsetY(0);
-    if (!current || !current.moved) {
-      if (current && !current.moved) onToggle();
-      return;
-    }
+    setDragPoint(null);
+    if (!current || !current.moved) return;
+    event.preventDefault();
+    event.stopPropagation();
+    suppressClick.current = true;
     onDock(
       previewDockRef.current,
       Math.max(44, Math.min(window.innerHeight - 44, current.top + event.clientY - current.startY)),
@@ -363,8 +368,10 @@ function MaoButton({
   };
   return (
     <button
-      className={`mao-float mao-${dock} ${dragging ? "is-dragging" : ""}`}
-      style={{ top, transform: dragging ? `translate3d(0, ${dragOffsetY}px, 0) translateY(-50%)` : undefined }}
+      className={`mao-float mao-${dragging ? previewDock : dock} ${dragging ? "is-dragging" : ""}`}
+      style={dragging && dragPoint
+        ? { left: dragPoint.x, right: "auto", top: dragPoint.y, transform: "translate(-50%, -50%)" }
+        : { top }}
       aria-grabbed={dragging}
       data-dock-preview={dragging ? previewDock : undefined}
       onContextMenu={(event) => event.preventDefault()}
@@ -373,10 +380,20 @@ function MaoButton({
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
+      onClick={(event) => {
+        if (!suppressClick.current) {
+          onToggle();
+          return;
+        }
+        event.preventDefault();
+        event.stopPropagation();
+        suppressClick.current = false;
+      }}
       onPointerCancel={() => {
+        if (pointer.current?.moved) suppressClick.current = true;
         pointer.current = null;
         setDragging(false);
-        setDragOffsetY(0);
+        setDragPoint(null);
       }}
     >
       <span>MAO</span>
@@ -782,13 +799,6 @@ function CanvasView({
   return (
     <div className={editor ? "canvas-panel canvas-editing" : "canvas-panel"}>
       <div className="canvas-tools">
-        <span className="canvas-hint">
-          {editor
-            ? "拖动节点右侧圆点新增连接，拖动连线端点修改连接。"
-            : graph.scope === "factory"
-              ? "双击厂区进入内部"
-              : "单击节点展开细节或 @引用给厂长，默认保持精简可视视图"}
-        </span>
         {editor && (
           <button type="button" onClick={editor.onReturn}>
             返回编排版本
@@ -1617,7 +1627,6 @@ function BusinessRunsPanel({
                           </button>
                         )}
                         <AskForemanButton
-                          compact
                           reference={{
                             kind: "run",
                             id: run.id,
@@ -1667,11 +1676,11 @@ function BusinessRunsPanel({
               )}
               {revisions.length > 0 && (
                 <div className="runtime-group">
-                  <strong>Machine / Operator revision</strong>
+                    <strong>机器与 Operator 调整</strong>
                   {revisions.map((item) => (
                     <div className="runtime-row" key={item.id}>
                       <span>
-                        {item.targetKind === "machine" ? "Machine" : "Operator"} · {item.patchSummary}
+                        {item.targetKind === "machine" ? "机器" : "Operator"} · {item.patchSummary}
                       </span>
                       <small>{item.status}</small>
                     </div>
@@ -1687,7 +1696,7 @@ function BusinessRunsPanel({
                         {item.kind === "restart" ? "重启" : "热补丁"} · {item.targetKind === "machine" ? "Machine" : "Operator"}
                       </span>
                       <small>
-                        {item.scope} · {item.status}
+                        {item.scope === "future" ? "后续运行" : item.scope === "queued" ? "排队中的运行" : item.scope === "running" ? "当前运行" : item.scope} · {statusLabel(item.status)}
                       </small>
                     </div>
                   ))}
@@ -1700,7 +1709,7 @@ function BusinessRunsPanel({
                     <div className="runtime-row" key={item.id}>
                       <span>{item.summary}</span>
                       <small>
-                        {item.severity} · {item.status}
+                        {item.severity === "blocking" ? "阻塞" : item.severity === "error" ? "错误" : item.severity === "warning" ? "警告" : "提示"} · {statusLabel(item.status)}
                         {item.requiredResource ? ` · 需要 ${item.requiredResource}` : ""}
                       </small>
                     </div>
@@ -1983,13 +1992,7 @@ function ComposePage({
         <div>
           <span className="eyebrow">{scope === "factory" ? "FACTORY TOPOLOGY" : "WORKAREA TOPOLOGY"}</span>
           <h1>{scope === "factory" ? "工厂" : graph.title}</h1>
-          <p>
-            {scope === "factory"
-              ? "厂区是现有执行图的聚合节点。双击进入内部。"
-              : isBusinessSystem
-                ? "每个项目有自己的 Operator 和 Machine。点击节点查看细节并可 @引用给厂长。"
-                : "Registry Line 的 Station、Machine 与运行状态。"}
-          </p>
+          <p className="compose-head-context" title="当前工作区拓扑与运行状态">{scope === "factory" ? "工厂拓扑" : graph.title}</p>
         </div>
         <div className="compose-actions">
           {scope === "workarea" && (
@@ -2509,11 +2512,13 @@ function LogsPage({
         </div>
         <span className="count-badge">当前页 {pageLogs.length} 条</span>
       </div>
+      <div className="panel log-filter-bar">
+        <div className="log-filters" role="tablist" aria-label="日志分类">
+          {([["all", "全部"], ["run", "运行与产物"], ["foreman", "厂长自治"], ["security", "安全与边界"]] as const).map(([value, label]) => <button key={value} type="button" className={`chip-button ${category === value ? "active" : ""}`} onClick={() => changeCategory(value)}>{label}</button>)}
+        </div>
+      </div>
       <div className="log-layout">
         <div className="panel list-panel log-list" aria-busy={pending}>
-          <div className="log-filters" role="tablist" aria-label="日志分类">
-            {([["all", "全部"], ["run", "运行与产物"], ["foreman", "厂长自治"], ["security", "安全与边界"]] as const).map(([value, label]) => <button key={value} type="button" className={`chip-button ${category === value ? "active" : ""}`} onClick={() => changeCategory(value)}>{label}</button>)}
-          </div>
           {pageLogs.length ? (
             pageLogs
               .map((item, index) => (
@@ -3023,6 +3028,7 @@ export function App(): ReactElement {
   const [layout, setLayout] = useState<LayoutState>(initialLayout.current);
   const [theme, setTheme] = useState<ThemeMode>(initialLayout.current.theme ?? "light");
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [sidebarDocking, setSidebarDocking] = useState(false);
   const [sidebarDock, setSidebarDock] = useState<"left" | "right">(initialLayout.current.sidebarDock ?? "left");
   const [maoTop, setMaoTop] = useState(initialLayout.current.maoTop ?? Math.round(window.innerHeight * 0.5));
   const [foremanOpen, setForemanOpen] = useState(false);
@@ -3574,7 +3580,10 @@ export function App(): ReactElement {
       current.some((item) => item.id === ref.id && item.kind === ref.kind) ? current : [...current, ref],
     );
     setForemanOpen(true);
-  }, []);
+    if (activeActionCardId) dismissedActionCards.current.add(activeActionCardId);
+    setActiveActionCardId(null);
+    setActiveSecret(null);
+  }, [activeActionCardId]);
 
   const handleRemoveReference = useCallback((id: string, kind: string) => {
     setReferences((current) => current.filter((item) => !(item.id === id && item.kind === kind)));
@@ -3655,6 +3664,7 @@ export function App(): ReactElement {
     <div className={`app-shell dock-${sidebarDock} theme-${theme}`}>
       <Sidebar
         open={sidebarOpen}
+        docking={sidebarDocking}
         dock={sidebarDock}
         page={page}
         connection={connection}
@@ -3671,8 +3681,10 @@ export function App(): ReactElement {
         badgeCount={pendingActionCount}
         onToggle={() => setSidebarOpen((value) => !value)}
         onDock={(dock, top) => {
+          setSidebarDocking(true);
           setSidebarDock(dock);
           setMaoTop(top);
+          window.requestAnimationFrame(() => setSidebarDocking(false));
         }}
       />
       <TopActions

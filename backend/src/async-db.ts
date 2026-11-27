@@ -81,15 +81,20 @@ type UnitExecution = {
 };
 const selectAsyncOperatorProfile = (unit: BusinessUnit, profiles: readonly AsyncHarnessProfile[]) => {
   const configured = profiles.filter((profile) => profile.role === "operator");
+  const fallback = profiles.filter((profile) => profile.role === "foreman");
   const runtime = unit.harnessRuntime;
-  return runtime ? configured.find((profile) => profile.id === runtime || profile.runtime === runtime) : configured.length === 1 ? configured[0] : undefined;
+  return runtime
+    ? configured.find((profile) => profile.id === runtime || profile.runtime === runtime) ?? (configured.length === 0 ? fallback.find((profile) => profile.id === runtime || profile.runtime === runtime) : undefined)
+    : configured.length === 1 ? configured[0] : configured.length === 0 && fallback.length === 1 ? fallback[0] : undefined;
 };
 const asyncOperatorProfileWithoutImage = (unit: BusinessUnit, profiles: readonly AsyncHarnessProfile[]) => {
   const configured = profiles.filter((profile) => profile.role === "operator");
+  const fallback = profiles.filter((profile) => profile.role === "foreman");
   const normalized = unit.harnessRuntime?.trim().replace(/^OperatorRuntime:/i, "").replace(/@[0-9]+$/, "").toLowerCase();
   return normalized
     ? configured.find((profile) => profile.id === `operator:${normalized}` || profile.runtime.toLowerCase() === normalized)
-    : configured.length === 1 ? configured[0] : undefined;
+      ?? (configured.length === 0 ? fallback.find((profile) => profile.id === `foreman:${normalized}` || profile.runtime.toLowerCase() === normalized) : undefined)
+    : configured.length === 1 ? configured[0] : configured.length === 0 && fallback.length === 1 ? fallback[0] : undefined;
 };
 type ProjectIntakeInput = { name: string; businessSystemId?: string; repoUrl?: string; localFolder?: string; fileRef?: string; fileRefs?: string[] };
 const dueDelivery = "((status='queued' AND (next_attempt_at IS NULL OR next_attempt_at<=?)) OR (status='delivering' AND (claim_until IS NULL OR claim_until<=?)))";
@@ -1886,6 +1891,14 @@ export class AsyncBusinessStore {
       businessSystemId: typeof metadata.business_system_id === "string" ? metadata.business_system_id : undefined,
       projectId: typeof metadata.project_id === "string" ? metadata.project_id : undefined, sourceRef: inboxId,
       payload: { state: "waiting_foreman", inbox_id: inboxId, grace_seconds: graceSeconds }, answerSchema: { type: "object", required: ["action"], properties: { action: { enum: ["configure", "acknowledge"] } } }, idempotencyKey: `foreman-unavailable:${inboxId}` });
+  }
+
+  async reconcileForemanUnavailableCards(): Promise<number> {
+    const profile = (await this.listHarnessProfiles()).find((item) => item.role === "foreman");
+    if (!profile || profile.execution_mode === "trusted_container" && !profile.image) return 0;
+    const at = this.timestamp();
+    return Number((await this.db.query("UPDATE human_action_cards SET status='cancelled',answer=?,answered_by='platform',updated_at=? WHERE kind IN ('foreman_unavailable','foreman_failed') AND status IN ('open','claimed') AND created_at<?")
+      .run(json({ action: "auto_resolved", reason: "Foreman 已自动选择可用运行环境" }), at, String(profile.updated_at ?? at))).changes ?? 0);
   }
 
   async claimHumanActionCard(id: string, by: string): Promise<HumanActionCard | undefined> {

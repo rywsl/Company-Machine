@@ -46,7 +46,7 @@ import { defaultPlatformSettings, mergePlatformSettings, setActivePlatformSettin
 import { evaluateMrlSandbox, inspectConstitutionSource, validateConstitutionMrl, writeConstitutionFile } from "./mrl-governance-api";
 import { buildConstitutionDraft } from "./constitution-draft";
 import { buildWebMentionTree } from "./web-mentions";
-import { defaultTrustedForemanImage, trustedForemanImageProjection } from "./trusted-foreman-image";
+import { defaultTrustedForemanImage, discoverNativeForemanRuntime, discoverTrustedForemanImage, trustedForemanImageProjection } from "./trusted-foreman-image";
 
 function defaultHeaders(): Record<string, string> {
   return { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
@@ -411,6 +411,21 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   const uploads = () => uploadWarehouse ??= new Warehouse(storageRoot, store.db, store.clock, new RandomIds(), storage.blob);
   let runtime = options.runtime ?? selectedContainerProvider();
   let provider = runtimeProvider(runtime);
+  if (process.env.NODE_ENV !== "test") {
+    const image = discoverTrustedForemanImage();
+    const existingForeman = store.listHarnessProfiles().find((profile) => profile.role === "foreman");
+    const autoNativeFallback = existingForeman?.verification?.reason?.includes("自动回退") === true;
+    if (image && existingForeman && !existingForeman.image && (existingForeman.executionMode === "trusted_container" || autoNativeFallback)) {
+      store.saveHarnessProfile({ ...existingForeman, image, executionMode: "trusted_container", network: existingForeman.network ?? "bridge", verification: { state: "unverified", reason: "平台自动选择本机已安装的固定摘要镜像", checkedAt: store.timestamp() } });
+    } else if (!image && !process.env.MAO_TRUSTED_FOREMAN_IMAGE?.trim() && existingForeman && existingForeman.executionMode === "trusted_container") {
+      store.saveHarnessProfile({ ...existingForeman, runtime: existingForeman.runtime || discoverNativeForemanRuntime(), executionMode: "native_host", image: undefined, network: "none", verification: { state: "unverified", reason: "未发现可用可信容器镜像，平台自动回退到本机官方 Harness", checkedAt: store.timestamp() } });
+    } else if (image && !existingForeman) {
+      store.saveHarnessProfile({ runtime: "claude-code", role: "foreman", baseUrl: "", model: "default", mode: "resident", executionMode: "trusted_container", image, network: "bridge", verification: { state: "unverified", reason: "平台自动选择本机已安装的固定摘要镜像", checkedAt: store.timestamp() } });
+    } else if (!image && !existingForeman) {
+      store.saveHarnessProfile({ runtime: discoverNativeForemanRuntime(), role: "foreman", baseUrl: "", model: "default", mode: "resident", executionMode: "native_host", network: "none", verification: { state: "unverified", reason: "未发现可信容器镜像，平台自动使用本机官方 Harness", checkedAt: store.timestamp() } });
+    }
+    store.reconcileForemanUnavailableCards();
+  }
   const refreshRuntimeFromSettings = () => {
     if (options.runtime) return;
     runtime = selectedContainerProvider();

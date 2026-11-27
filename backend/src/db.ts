@@ -2580,6 +2580,14 @@ export class SqliteStore {
       payload: { state: "waiting_foreman", inbox_id: inboxId, grace_seconds: graceSeconds }, answerSchema: { type: "object", required: ["action"], properties: { action: { enum: ["configure", "acknowledge"] } } }, idempotencyKey: `foreman-unavailable:${inboxId}` });
   }
 
+  reconcileForemanUnavailableCards(): number {
+    const profile = this.listHarnessProfiles().find((item) => item.role === "foreman");
+    if (!profile || profile.executionMode === "trusted_container" && !profile.image) return 0;
+    const at = this.timestamp();
+    return Number(this.db.query("UPDATE human_action_cards SET status='cancelled',answer=?,answered_by='platform',updated_at=? WHERE kind IN ('foreman_unavailable','foreman_failed') AND status IN ('open','claimed') AND created_at<?")
+      .run(json({ action: "auto_resolved", reason: "Foreman 已自动选择可用运行环境" }), at, profile.updatedAt).changes ?? 0);
+  }
+
   claimHumanActionCard(id: string, by: string): HumanActionCard | undefined {
     const token = this.uuid();
     const at = this.timestamp();
