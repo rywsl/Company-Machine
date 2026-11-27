@@ -292,7 +292,7 @@ export class OperatorCoordinator {
       if (this.closed || this.cancelledRuns.has(runId)) return null;
       claimed = this.options.store.claimUnitRun(runId, unit.id, sessionId, owner);
       if (!claimed) return;
-      this.options.events.publish("operator.run.claimed", { runId, unitRunId, unitId: unit.id, sessionId, harness: definition.id, model });
+      this.options.events.publish("operator.run.claimed", { runId, unitRunId, unitId: unit.id, sessionId, harness: definition.id, transport: useAcp ? "acp" : "official-cli", model });
       const project = this.options.store.getProject(unit.projectId);
       const ownProject = project?.businessSystemId === unit.businessSystemId ? project : undefined;
       // A trusted container Operator owns repository preparation. The control

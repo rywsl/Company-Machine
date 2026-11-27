@@ -8,7 +8,7 @@ import { executeOfflineGraphPlan, readGraphShadowCases, readGraphShadowProviderA
 import { createAsyncStorageProviders, closeAsyncStorage, type AsyncStorageFactoryOptions } from "./storage-factory";
 import type { AsyncStorageProviders } from "./storage-factory";
 import type { Artifact, BusinessConversion, Event, HarnessProfile } from "./models";
-import { harnessControlPlaneRoot, officialHarnesses, resolveHarnessExecutable } from "./harness";
+import { harnessControlPlaneRoot, inspectHarnessTransport, officialHarnesses, type HarnessDefinition } from "./harness";
 import { operatorBindingView, parseOperatorBinding } from "./operator-binding";
 import { ensureHarnessAdapter } from "./harness-adapters";
 
@@ -227,6 +227,33 @@ export interface AsyncServer {
   readonly app: AsyncBusinessApp;
   readonly server: ReturnType<typeof Bun.serve>;
   shutdown(): Promise<void>;
+}
+
+function asyncHarnessProjection() {
+  return officialHarnesses().map((item) => {
+    const transport = inspectHarnessTransport(item);
+    const state = transport.acpAvailable || transport.cliAvailable
+      ? transport.acpAvailable ? "available" : "cli_only"
+      : item.acpExternal && item.acpExecutable ? "needs_install" : "unavailable";
+    return {
+      id: item.id, name: item.displayName, kind: "agent-cli", source: "official", roles: ["operator", "foreman"],
+      available: transport.cliAvailable, host_available: transport.cliAvailable,
+      state,
+      cli: { state: transport.cliAvailable ? "available" : "missing", executable: transport.cliExecutable, reason: transport.cliAvailable ? undefined : "未找到官方 CLI，可填写可执行文件路径" },
+      acp: { state: transport.acpAvailable ? "available" : item.transportPreference === "acp" ? "missing" : "unsupported", executable: transport.acpExecutable, reason: transport.acpAvailable ? undefined : item.acpExternal ? "ACP 适配器未安装或路径未配置" : "官方 Harness 的 ACP 入口未找到" },
+      effective_transport: transport.effectiveTransport,
+      capabilities: { acp: item.transportPreference === "acp", resume: item.supportsResume, stream: true },
+    };
+  });
+}
+
+async function activateAsyncInstalledAcpAdapter(business: AsyncBusinessStore, definition: HarnessDefinition, receipt: { path: string }) {
+  const base = resolve(receipt.path, "node_modules", ".bin", definition.acpExecutable ?? definition.executable);
+  const executable = existsSync(base) ? base : existsSync(`${base}.cmd`) ? `${base}.cmd` : base;
+  const current = ((await business.getPlatformRecord("platform_settings"))?.value ?? {}) as PlatformSettingsPatch;
+  const overrides = { ...(current.acp?.overrides ?? {}) };
+  overrides[definition.id] = { ...(overrides[definition.id] ?? {}), acpExecutable: executable };
+  await business.setPlatformRecord("platform_settings", { ...current, acp: { ...(current.acp ?? {}), overrides } } as unknown as Record<string, unknown>);
 }
 
 export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusinessApp {
@@ -879,6 +906,12 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const factory = { ...factoryGraph, nodes: factoryGraph.nodes.filter((node) => allowedSystems.has(node.id)) };
         const runs = runGroups.flat();
         const runStatus = Object.fromEntries(runs.reduce((counts, run) => counts.set(run.status, (counts.get(run.status) ?? 0) + 1), new Map<string, number>()));
+        const assetTotal = assets.length;
+        const assetWindow = assets.slice(-50);
+        const assetFirst = assetWindow[0];
+        const assetOlderCursor = assetFirst && assetTotal > assetWindow.length
+          ? Buffer.from(JSON.stringify({ created_at: assetFirst.created_at, id: assetFirst.id })).toString("base64url")
+          : null;
         return {
           version: "async-bun/1", eventCursor, pendingForemanReplies: {}, foremanTurns: inbox,
           businessPackages: {
@@ -886,11 +919,11 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
             export: systems.filter(({ id }) => hasWholeSystemScope(id)).map(({ id }) => id),
             accept: roleAllowed("foreman") ? systems.filter(({ id }) => hasWholeSystemScope(id)).map(({ id }) => id) : [],
           },
-          connection: { state: "connected" }, status: { at: business.timestamp(), runs: runStatus }, graph: { factory }, assets,
-          assetTotal: assets.length, assetOlderCursor: null, logs: events.map((event) => ({ id: event.id, seq: event.seq, kind: event.type, at: event.createdAt, data: event.data })), talk,
+          connection: { state: "connected" }, status: { at: business.timestamp(), runs: runStatus }, graph: { factory }, assets: assetWindow,
+          assetTotal, assetOlderCursor, logs: events.slice(-50).map((event) => ({ id: event.id, seq: event.seq, kind: event.type, at: event.createdAt, data: event.data })), talk,
           improvements, runtime_revisions: revisions, runtime_controls: controls, human_action_cards: humanActionCards,
-          harnesses: officialHarnesses().map((item) => ({ id: item.id, name: item.displayName, kind: "agent-cli", source: "official", roles: ["operator", "foreman"], available: Boolean(Bun.which(resolveHarnessExecutable(item))), host_available: Boolean(Bun.which(resolveHarnessExecutable(item))), capabilities: { acp: item.transportPreference === "acp", resume: item.supportsResume, stream: true } })),
-          harness_profiles: profiles, dependencies: { harnesses: [], [runtime.name]: { name: runtime.name, state: providerHealth ? "online" : "offline" }, storage: { mode: storage.config.mode, state: await storage.state.status(), blob: storage.blob.status(), secret: storage.secret.status(), kms: storage.kms.status() } },
+          harnesses: asyncHarnessProjection(),
+          harness_profiles: profiles, dependencies: { harnesses: asyncHarnessProjection(), [runtime.name]: { name: runtime.name, state: providerHealth ? "online" : "offline" }, storage: { mode: storage.config.mode, state: await storage.state.status(), blob: storage.blob.status(), secret: storage.secret.status(), kms: storage.kms.status() } },
            foreman: { configured: profiles.some((profile) => profile.role === "foreman"), setup_required: !profiles.some((profile) => profile.role === "foreman"), runtime: profiles.find((profile) => profile.role === "foreman")?.runtime ?? null, model: profiles.find((profile) => profile.role === "foreman")?.model ?? null, profile: profiles.find((profile) => profile.role === "foreman") ?? null }, secrets, constitution, operator_signals: signals,
         };
       };
@@ -951,11 +984,47 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       }
       if (url.pathname === "/api/web/logs" && method === "GET") {
         const since = url.searchParams.get("since");
-        const limit = listLimit(url.searchParams.get("limit"), 100);
+        const limit = listLimit(url.searchParams.get("limit"), 50);
         const cursor = Number(since ?? 0);
         if (!Number.isSafeInteger(cursor) || cursor < 0) return response({ error: "invalid event cursor" }, 400);
         const events = await eventPage(limit, since === null ? undefined : cursor);
         return response(events.map((event) => ({ id: event.id, seq: event.seq, kind: event.type, at: event.createdAt, data: event.data })));
+      }
+      if (url.pathname === "/api/web/logs/page" && method === "GET") {
+        const limit = listLimit(url.searchParams.get("limit"), 50);
+        const token = url.searchParams.get("cursor");
+        const direction = url.searchParams.get("direction") ?? "older";
+        const category = url.searchParams.get("category") ?? "all";
+        const cursor = token === null ? undefined : /^\d+$/.test(token) ? Number(token) : undefined;
+        if ((token !== null && cursor === undefined) || direction !== "older" || !["all", "run", "foreman", "security"].includes(category)) {
+          return response({ code: "INVALID_CURSOR", message: "日志分页参数无效" }, 400);
+        }
+        const matchesCategory = (event: Event) => {
+          if (category === "all") return true;
+          const kind = event.type.toLowerCase();
+          if (category === "run") return kind.includes("run") || kind.includes("machine") || kind.includes("operator") || kind.includes("artifact");
+          if (category === "foreman") return kind.includes("foreman") || kind.includes("talk") || kind.includes("improvement");
+          return kind.includes("secret") || kind.includes("constitution") || kind.includes("human-action") || kind.includes("ingress");
+        };
+        const items: Event[] = [];
+        let before = cursor;
+        while (items.length < limit) {
+          const batch = await business.recentEvents(Math.max(limit, 100), before);
+          if (!batch.length) break;
+          for (const event of batch) if (matchesCategory(event) && await visibleEvent(event)) items.push(event);
+          if (batch.length < Math.max(limit, 100)) break;
+          before = batch[0]?.seq;
+        }
+        const page = items.slice(-limit);
+        const first = page[0];
+        const olderCursor = first && (await business.recentEvents(1, first.seq)).length
+          ? String(first.seq)
+          : null;
+        return response({
+          items: page.map((event) => ({ id: event.id, seq: event.seq, kind: event.type, at: event.createdAt, data: event.data })),
+          olderCursor,
+          newerCursor: null,
+        });
       }
       if (url.pathname === "/api/web/assets/page" && method === "GET") {
         const systems = (await visibleAsyncSystems()).filter((system) => !webSystemFilter || system.id === webSystemFilter);
@@ -990,7 +1059,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           : secrets;
         return response(visibleSecrets);
       }
-      if (url.pathname === "/api/web/harnesses" && method === "GET") return response(officialHarnesses().map((item) => ({ id: item.id, name: item.displayName, kind: "agent-cli", source: "official", roles: ["operator", "foreman"], available: Boolean(Bun.which(resolveHarnessExecutable(item))), host_available: Boolean(Bun.which(resolveHarnessExecutable(item))), capabilities: { acp: item.transportPreference === "acp", resume: item.supportsResume, stream: true } })));
+      if (url.pathname === "/api/web/harnesses" && method === "GET") return response(asyncHarnessProjection());
       if (url.pathname === "/api/web/harnesses/configure" && method === "POST") {
         const denied = roleDenied();
         if (denied) return denied;
@@ -2073,6 +2142,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (!definition) return response({ error: "unknown official Harness" }, 404);
         const receipt = await ensureHarnessAdapter(definition, asyncRoot);
         if (!receipt) return response({ ok: true, runtime: definition.id, builtIn: true, message: `${definition.displayName} 使用内置 ACP 支持，无需额外适配器包` });
+        await activateAsyncInstalledAcpAdapter(business, definition, receipt);
         await business.appendEvent("harness.adapter.installed", { runtime: definition.id, package: receipt.package, version: receipt.version });
         return response({ ok: true, runtime: definition.id, receipt });
       }

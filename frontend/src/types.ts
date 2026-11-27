@@ -129,6 +129,13 @@ export interface AssetPageData {
   items: AssetRecord[];
   total: number;
   olderCursor?: string | null;
+  newerCursor?: string | null;
+}
+
+export interface LogPageData {
+  items: EventRecord[];
+  olderCursor?: string | null;
+  newerCursor?: string | null;
 }
 
 export interface HarnessRecord {
@@ -141,6 +148,10 @@ export interface HarnessRecord {
   available?: boolean;
   host_available?: boolean;
   container_configured?: boolean;
+  state?: string;
+  cli?: { state: string; executable?: string; path?: string; reason?: string };
+  acp?: { state: string; executable?: string; path?: string; adapter?: string; reason?: string };
+  effective_transport?: "acp" | "official-cli" | "none";
   capabilities?: Record<string, boolean>;
   configuration?: HarnessProfile | null;
 }
@@ -148,11 +159,26 @@ export interface HarnessRecord {
 export interface DependencyStatus {
   state: string;
   provider?: string;
-  version?: string | null;
+  version?: string | number | null;
   message?: string;
   id?: string;
   name?: string;
+  available?: boolean;
   integrity?: Record<string, boolean>;
+  cli?: {
+    state: string;
+    executable?: string;
+    path?: string;
+    reason?: string;
+  };
+  acp?: {
+    state: string;
+    executable?: string;
+    path?: string;
+    adapter?: string;
+    reason?: string;
+  };
+  effective_transport?: "acp" | "official-cli" | "none";
 }
 
 export interface StorageProviderStatus {

@@ -246,16 +246,34 @@ export function resolveHarnessExecutable(definition: HarnessDefinition, containe
   return [definition.executable, ...(definition.aliases ?? [])].find((candidate) => Boolean(Bun.which(candidate))) ?? definition.executable;
 }
 
-function resolveAcpExecutable(definition: HarnessDefinition, containerImage?: string): string {
+export function resolveHarnessAcpExecutable(definition: HarnessDefinition, containerImage?: string): string {
   if (containerImage) return definition.acpExecutable ?? definition.executable;
   const candidates = [definition.acpExecutable, ...(definition.acpAliases ?? [])].filter((value): value is string => Boolean(value));
   return candidates.find((candidate) => Boolean(Bun.which(candidate))) ?? candidates[0] ?? definition.executable;
+}
+
+function resolveAcpExecutable(definition: HarnessDefinition, containerImage?: string): string {
+  return resolveHarnessAcpExecutable(definition, containerImage);
 }
 
 export function harnessAcpAvailable(definition: HarnessDefinition, image?: string, injected = false): boolean {
   return definition.transportPreference === "acp" && Boolean(
     injected || (Boolean(image) && !definition.acpExternal) || process.env.MAO_ACP_AVAILABLE === "1" || Bun.which(resolveAcpExecutable(definition)),
   );
+}
+
+export function inspectHarnessTransport(definition: HarnessDefinition, image?: string, injected = false) {
+  const cliExecutable = resolveHarnessExecutable(definition, image);
+  const acpExecutable = resolveHarnessAcpExecutable(definition, image);
+  const cliAvailable = Boolean(image || Bun.which(cliExecutable));
+  const acpAvailable = harnessAcpAvailable(definition, image, injected);
+  return {
+    cliAvailable,
+    cliExecutable,
+    acpAvailable,
+    acpExecutable,
+    effectiveTransport: acpAvailable ? "acp" as const : cliAvailable && definition.cliFallback ? "official-cli" as const : "none" as const,
+  };
 }
 
 export function harnessCredentialVariable(definition: HarnessDefinition): string | undefined {
@@ -269,7 +287,7 @@ export function harnessCredentialVariable(definition: HarnessDefinition): string
 
 /** Returns the official ACP process command, unwrapping the published Windows launcher when needed. */
 export function officialAcpExecutable(definition: HarnessDefinition, containerImage?: string): string[] {
-  const executable = resolveAcpExecutable(definition, containerImage);
+  const executable = resolveHarnessAcpExecutable(definition, containerImage);
   return [executable, ...(definition.acpArgs ?? [])];
 }
 

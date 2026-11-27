@@ -30,6 +30,7 @@ import {
   getBusinessRuns,
   getGraph,
   getLogs,
+  getLogsPage,
   getTalk,
   markProjectResourceReady,
   putProjectSecret,
@@ -67,6 +68,7 @@ import type {
   HumanActionCard,
   LayoutGraph,
   LayoutState,
+  LogPageData,
   OperatorBindingView,
   Page,
   Scope,
@@ -319,8 +321,15 @@ function MaoButton({
   onDock: (dock: "left" | "right", top: number) => void;
 }): ReactElement {
   const pointer = useRef<{ startX: number; startY: number; top: number; moved: boolean } | null>(null);
+  const [dragging, setDragging] = useState(false);
+  const [dragOffsetY, setDragOffsetY] = useState(0);
+  const [previewDock, setPreviewDock] = useState(dock);
+  const previewDockRef = useRef(dock);
   const handlePointerDown = (event: React.PointerEvent<HTMLButtonElement>) => {
     pointer.current = { startX: event.clientX, startY: event.clientY, top, moved: false };
+    setPreviewDock(dock);
+    previewDockRef.current = dock;
+    setDragOffsetY(0);
     event.currentTarget.setPointerCapture(event.pointerId);
   };
   const handlePointerMove = (event: React.PointerEvent<HTMLButtonElement>) => {
@@ -328,21 +337,33 @@ function MaoButton({
     if (!current) return;
     const distance = Math.abs(event.clientX - current.startX) + Math.abs(event.clientY - current.startY);
     current.moved ||= distance > 4;
-    if (current.moved)
-      onDock(
-        event.clientX < window.innerWidth / 2 ? "left" : "right",
-        Math.max(44, Math.min(window.innerHeight - 44, current.top + event.clientY - current.startY)),
-      );
+    if (!current.moved) return;
+    setDragging(true);
+    setPreviewDock(event.clientX < window.innerWidth / 2 ? "left" : "right");
+    previewDockRef.current = event.clientX < window.innerWidth / 2 ? "left" : "right";
+    setDragOffsetY(event.clientY - current.startY);
   };
-  const handlePointerUp = () => {
+  const handlePointerUp = (event: React.PointerEvent<HTMLButtonElement>) => {
     const current = pointer.current;
     pointer.current = null;
-    if (current && !current.moved) onToggle();
+    setDragging(false);
+    setDragOffsetY(0);
+    if (!current || !current.moved) {
+      if (current && !current.moved) onToggle();
+      return;
+    }
+    onDock(
+      previewDockRef.current,
+      Math.max(44, Math.min(window.innerHeight - 44, current.top + event.clientY - current.startY)),
+    );
   };
   return (
     <button
-      className={`mao-float mao-${dock}`}
-      style={{ top }}
+      className={`mao-float mao-${dock} ${dragging ? "is-dragging" : ""}`}
+      style={{ top, transform: dragging ? `translate3d(0, ${dragOffsetY}px, 0) translateY(-50%)` : undefined }}
+      aria-grabbed={dragging}
+      data-dock-preview={dragging ? previewDock : undefined}
+      onContextMenu={(event) => event.preventDefault()}
       aria-label="打开 MAO 侧边栏"
       title="拖动 MAO 调整停靠侧，点击打开侧边栏"
       onPointerDown={handlePointerDown}
@@ -350,6 +371,8 @@ function MaoButton({
       onPointerUp={handlePointerUp}
       onPointerCancel={() => {
         pointer.current = null;
+        setDragging(false);
+        setDragOffsetY(0);
       }}
     >
       <span>MAO</span>
@@ -2199,33 +2222,56 @@ function AssetsPage({
   onAskForeman: (ref: ContextReference) => void;
   scope?: WebScope;
 }): ReactElement {
-  const [olderPage, setOlderPage] = useState<AssetPageData>();
-  const [pendingCursor, setPendingCursor] = useState<string>();
+  const [pageData, setPageData] = useState<AssetPageData>({
+    items: bootstrap.assets,
+    total: bootstrap.assetTotal ?? bootstrap.assets.length,
+    olderCursor: bootstrap.assetOlderCursor,
+    newerCursor: null,
+  });
+  const [history, setHistory] = useState<AssetPageData[]>([]);
+  const [pending, setPending] = useState(false);
   const [failed, setFailed] = useState(false);
   const [filterKind, setFilterKind] = useState<"all" | "artifact" | "material">("all");
-  const rawAssets = olderPage?.items ?? bootstrap.assets;
+  const rawAssets = pageData.items;
   const assets = useMemo(
     () => (filterKind === "all" ? rawAssets : rawAssets.filter((a) => (a.record_type ?? "artifact") === filterKind)),
     [rawAssets, filterKind],
   );
-  const total = bootstrap.assetTotal ?? bootstrap.assets.length;
-  const olderCursor = olderPage ? olderPage.olderCursor : bootstrap.assetOlderCursor;
 
-  useEffect(() => {
-    if (!pendingCursor) return;
+  const loadPage = (cursor?: string, direction: "older" | "newer" = "older", record = true) => {
+    if (pending) return;
+    setPending(true);
+    setFailed(false);
     const controller = new AbortController();
-    void getAssetsPage(pendingCursor, controller.signal, scope)
+    void getAssetsPage({ cursor, direction, signal: controller.signal, scope })
       .then((page) => {
-        if (!controller.signal.aborted) setOlderPage(page);
+        if (controller.signal.aborted) return;
+        setPageData(page);
+        if (record && cursor) setHistory((current) => [...current, pageData]);
       })
       .catch(() => {
         if (!controller.signal.aborted) setFailed(true);
       })
       .finally(() => {
-        if (!controller.signal.aborted) setPendingCursor(undefined);
+        if (!controller.signal.aborted) setPending(false);
       });
-    return () => controller.abort();
-  }, [pendingCursor, scope]);
+  };
+
+  const returnLatest = () => {
+    if (pending) return;
+    setHistory([]);
+    loadPage();
+  };
+
+  useEffect(() => {
+    setPageData({
+      items: bootstrap.assets,
+      total: bootstrap.assetTotal ?? bootstrap.assets.length,
+      olderCursor: bootstrap.assetOlderCursor,
+      newerCursor: null,
+    });
+    setHistory([]);
+  }, [bootstrap.assets, bootstrap.assetOlderCursor, bootstrap.assetTotal, scope]);
 
   return (
     <section className="page list-page">
@@ -2259,41 +2305,40 @@ function AssetsPage({
               物料
             </button>
           </div>
-          <span className="count-badge">{total} 项</span>
+          <span className="count-badge">{pageData.total} 项 · 当前 {assets.length}</span>
         </div>
       </div>
-      {(olderPage || olderCursor) && (
+      {(pageData.olderCursor || history.length > 0) && (
         <nav className="asset-page-actions" aria-label="资产分页">
-          {olderPage && (
+          {history.length > 0 && (
             <button
               type="button"
               className="secondary-button"
+              disabled={pending}
               onClick={() => {
-                setPendingCursor(undefined);
-                setOlderPage(undefined);
-                setFailed(false);
+                const previous = history.at(-1);
+                setHistory((current) => current.slice(0, -1));
+                if (previous) setPageData(previous);
               }}
             >
-              返回最新
+              上一页
             </button>
           )}
-          {olderCursor && (
+          {pageData.olderCursor && (
             <button
               type="button"
-              className="secondary-button"
-              disabled={Boolean(pendingCursor)}
-              onClick={() => {
-                setFailed(false);
-                setPendingCursor(olderCursor);
-              }}
+              className="primary-button"
+              disabled={pending}
+              onClick={() => loadPage(pageData.olderCursor ?? undefined, "older")}
             >
-              {pendingCursor ? "读取中…" : "加载更早"}
+              {pending ? "读取中…" : "下一页"}
             </button>
           )}
+          {history.length > 0 && <button type="button" className="text-button" disabled={pending} onClick={returnLatest}>返回最新</button>}
           {failed && <span role="status">读取失败，请重试。</span>}
         </nav>
       )}
-      <div className="panel list-panel" aria-busy={Boolean(pendingCursor)}>
+      <div className="panel list-panel" aria-busy={pending}>
         <div className="list-head">
           <span>资产</span>
           <span>来源</span>
@@ -2342,22 +2387,61 @@ function LogsPage({
   active,
   onOpen,
   onAskForeman,
+  scope,
 }: {
   logs: EventRecord[];
   active: EventRecord | null;
   onOpen: (item: EventRecord) => void;
   onAskForeman: (ref: ContextReference) => void;
+  scope?: WebScope;
 }): ReactElement {
   const [category, setCategory] = useState<"all" | "run" | "foreman" | "security">("all");
-  const filteredLogs = useMemo(() => {
-    if (category === "all") return logs;
-    return logs.filter((item) => {
-      const k = item.kind.toLowerCase();
-      if (category === "run") return k.includes("run") || k.includes("machine") || k.includes("operator") || k.includes("artifact");
-      if (category === "foreman") return k.includes("foreman") || k.includes("talk") || k.includes("improvement");
-      return k.includes("secret") || k.includes("constitution") || k.includes("human-action") || k.includes("ingress");
-    });
-  }, [logs, category]);
+  const [pageData, setPageData] = useState<LogPageData>({ items: logs, olderCursor: null, newerCursor: null });
+  const [history, setHistory] = useState<LogPageData[]>([]);
+  const [pending, setPending] = useState(false);
+  const [failed, setFailed] = useState(false);
+
+  const loadPage = (cursor?: string, direction: "older" | "newer" = "older", record = true) => {
+    if (pending) return;
+    setPending(true);
+    setFailed(false);
+    const controller = new AbortController();
+    void getLogsPage({ cursor, direction, category, signal: controller.signal, scope })
+      .then((page) => {
+        if (controller.signal.aborted) return;
+        setPageData(page);
+        if (record && cursor) setHistory((current) => [...current, pageData]);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setFailed(true);
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setPending(false);
+      });
+  };
+
+  useEffect(() => {
+    setPageData({ items: logs, olderCursor: null, newerCursor: null });
+    setHistory([]);
+  }, [scope?.business_system_id, scope?.project_id]);
+
+  useEffect(() => {
+    loadPage();
+    // Category changes intentionally request the first server page.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [category]);
+
+  const pageLogs = useMemo(() => pageData.items.slice().reverse(), [pageData.items]);
+  const changeCategory = (next: typeof category) => {
+    if (next === category) return;
+    setCategory(next);
+  };
+
+  const returnLatest = () => {
+    if (pending) return;
+    setHistory([]);
+    loadPage(undefined, "older", false);
+  };
 
   return (
     <section className="page list-page">
@@ -2369,36 +2453,59 @@ function LogsPage({
         </div>
         <div className="compose-actions">
           <div className="filter-pill-group">
-            <button type="button" className={`chip-button ${category === "all" ? "active" : ""}`} onClick={() => setCategory("all")}>
+            <button type="button" className={`chip-button ${category === "all" ? "active" : ""}`} onClick={() => changeCategory("all")}>
               全部
             </button>
-            <button type="button" className={`chip-button ${category === "run" ? "active" : ""}`} onClick={() => setCategory("run")}>
+            <button type="button" className={`chip-button ${category === "run" ? "active" : ""}`} onClick={() => changeCategory("run")}>
               运行与产物
             </button>
             <button
               type="button"
               className={`chip-button ${category === "foreman" ? "active" : ""}`}
-              onClick={() => setCategory("foreman")}
+              onClick={() => changeCategory("foreman")}
             >
               厂长自治
             </button>
             <button
               type="button"
               className={`chip-button ${category === "security" ? "active" : ""}`}
-              onClick={() => setCategory("security")}
+              onClick={() => changeCategory("security")}
             >
               安全与边界
             </button>
           </div>
-          <span className="count-badge">{filteredLogs.length} 条</span>
+          <span className="count-badge">当前页 {pageLogs.length} 条</span>
         </div>
       </div>
+      {(pageData.olderCursor || history.length > 0) && (
+        <nav className="asset-page-actions" aria-label="日志分页">
+          {history.length > 0 && (
+            <button
+              type="button"
+              className="secondary-button"
+              disabled={pending}
+              onClick={() => {
+                const previous = history.at(-1);
+                setHistory((current) => current.slice(0, -1));
+                if (previous) setPageData(previous);
+              }}
+            >
+              上一页
+            </button>
+          )}
+          {pageData.olderCursor && (
+            <button type="button" className="primary-button" disabled={pending} onClick={() => loadPage(pageData.olderCursor ?? undefined, "older")}>
+              {pending ? "读取中…" : "下一页"}
+            </button>
+          )}
+          {history.length > 0 && <button type="button" className="text-button" disabled={pending} onClick={returnLatest}>返回最新</button>}
+          {failed && <span role="status">读取失败，请重试。</span>}
+        </nav>
+      )}
       <div className="log-layout">
-        <div className="panel list-panel log-list">
-          {filteredLogs.length ? (
-            filteredLogs
-              .slice()
-              .reverse()
+        <div className="panel list-panel log-list" aria-busy={pending}>
+          {pageLogs.length ? (
+            pageLogs
               .map((item, index) => (
                 <button className="log-row" key={item.id ?? index} onClick={() => onOpen(item)}>
                   <time>{display(item.at, "").slice(11, 19)}</time>
@@ -3277,7 +3384,7 @@ export function App(): ReactElement {
             for (const event of logs) merged.set(event.id, event);
             return {
               ...current,
-              logs: [...merged.values()].sort((left, right) => (left.seq ?? 0) - (right.seq ?? 0)).slice(-250),
+              logs: [...merged.values()].sort((left, right) => (left.seq ?? 0) - (right.seq ?? 0)).slice(-50),
             };
           });
           if (logs.length < LOG_PAGE_SIZE || next === (since ?? 0)) break;
@@ -3319,7 +3426,7 @@ export function App(): ReactElement {
     if (!assetRevision || eventStart?.scopeKey !== scopeKey) return;
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
-      void getAssetsPage(undefined, controller.signal, activeWebScope())
+      void getAssetsPage({ signal: controller.signal, scope: activeWebScope() })
         .then(({ items, total, olderCursor }) => {
           if (controller.signal.aborted) return;
           setBootstrap((current) =>
@@ -3419,8 +3526,8 @@ export function App(): ReactElement {
     setHarnessConfigRole("operator");
   };
   const openOperatorSettings = (runtime?: string) => {
-    setPage("compose");
-    returnFactory();
+    setPage("settings");
+    setSettingsSection("harness");
     setForemanOpen(false);
     setHarnessConfigRuntime(runtime ?? "");
     setHarnessConfigRole("operator");
@@ -3609,14 +3716,28 @@ export function App(): ReactElement {
           />
         )}
         {page === "settings" && scopeReady && bootstrap && (
-          <SettingsPage
-            bootstrap={bootstrap}
-            initialSection={settingsSection}
-            onRuntimeReady={retry}
-            onConfigureForeman={openForemanConfig}
-            onConfigureOperator={openOperatorSettings}
-            onAskForeman={handleAskForeman}
-          />
+          <>
+            <SettingsPage
+              bootstrap={bootstrap}
+              initialSection={settingsSection}
+              onRuntimeReady={retry}
+              onConfigureForeman={openForemanConfig}
+              onConfigureOperator={openOperatorSettings}
+              onAskForeman={handleAskForeman}
+            />
+            {harnessConfigRole && (
+              <div className="settings-harness-overlay">
+                <HarnessConfigPanel
+                  open
+                  role={harnessConfigRole}
+                  bootstrap={bootstrap}
+                  initialRuntime={harnessConfigRuntime}
+                  onClose={closeHarnessConfig}
+                  onSaved={updateHarnessProfile}
+                />
+              </div>
+            )}
+          </>
         )}
         {page === "assets" && scopeReady && bootstrap && (
           <AssetsPage
@@ -3628,7 +3749,7 @@ export function App(): ReactElement {
           />
         )}
         {page === "logs" && scopeReady && bootstrap && (
-          <LogsPage logs={bootstrap.logs} active={activeLog} onOpen={setActiveLog} onAskForeman={handleAskForeman} />
+          <LogsPage logs={bootstrap.logs} scope={activeWebScope()} active={activeLog} onOpen={setActiveLog} onAskForeman={handleAskForeman} />
         )}
         {!error && (!scopeReady || (page === "compose" && !activeGraph)) && <EmptyState text="正在读取当前范围…" />}
       </main>

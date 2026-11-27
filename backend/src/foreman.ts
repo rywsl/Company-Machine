@@ -218,7 +218,7 @@ export class ForemanCoordinator {
     try {
       this.options.events.publish("foreman.message.claim", { ...claimed, cancellable: true });
       if (stopped()) return;
-      this.options.events.publish("foreman.session.started", { inboxId: id, sessionId, harness: definition.id });
+      this.options.events.publish("foreman.session.started", { inboxId: id, sessionId, harness: definition.id, transport: useAcp ? "acp" : "official-cli" });
       if (stopped()) return;
       const persistent = !profile.image && (useAcp || definition.id === "codex" || definition.id === "claude-code");
       const resumeId = persistent && !this.activeProfiles.has(profile.id) ? this.options.store.foremanSession(profile.id) : undefined;
@@ -371,7 +371,7 @@ export class ForemanCoordinator {
             .find((candidate): candidate is string => typeof candidate === "string" && candidate.trim().length > 0);
           const toolStatus = typeof updateMeta?.status === "string" ? updateMeta.status : typeof meta?.status === "string" ? meta.status : undefined;
           const payload = {
-            inboxId: id, sessionId: idForEvent, harness: definition.id, text,
+            inboxId: id, sessionId: idForEvent, harness: definition.id, transport: attemptUsesAcp ? "acp" : "official-cli", text,
             ...(toolName ? { toolName: redactForemanText(toolName, credential?.value).slice(0, 160) } : {}),
             ...(toolCallId ? { toolCallId: redactForemanText(toolCallId, credential?.value).slice(0, 120) } : {}),
             ...(toolStatus ? { toolStatus: redactForemanText(toolStatus, credential?.value).slice(0, 64) } : {}),
@@ -397,7 +397,7 @@ export class ForemanCoordinator {
         const finalDelta = redactor.finish();
         if (finalDelta) {
           const event = this.options.store.appendEvent("foreman.reply.delta", {
-            inboxId: id, sessionId: attemptOfficialId ?? sessionId, harness: definition.id, text: finalDelta,
+            inboxId: id, sessionId: attemptOfficialId ?? sessionId, harness: definition.id, transport: useAcp ? "acp" : "official-cli", text: finalDelta,
           });
           appendReply(finalDelta);
           this.options.events.notifyCommitted(event);
