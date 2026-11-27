@@ -3,6 +3,7 @@ import { launchEgressRelay } from "../runtime/egress-relay";
 import { resolveKiriClient } from "../runtime/kiri";
 import { resolvePodmanExecutable, runCommand } from "../runtime/podman";
 import { selectedContainerProvider } from "../runtime/selected";
+import { getActivePlatformSettings } from "./platform-settings";
 import type { EgressPlan } from "./legacy/egress";
 import type { startEgressForwarder } from "./legacy/egress-forwarder";
 
@@ -34,9 +35,18 @@ export function harnessEgressPlan(baseUrl: string, configured: string, scope?: "
 
 export async function prepareHarnessEgress(image: string, baseUrl = "", startForwarder?: typeof startEgressForwarder, scope?: "base-url") {
   const env = process.env;
-  const kind = env.MAO_CONTAINER_RUNTIME?.toLowerCase() ?? "podman";
-  const kiri = kind === "kiri" ? resolveKiriClient() : undefined;
-  const relayImage = env.MAO_EGRESS_RELAY_IMAGE;
+  const active = getActivePlatformSettings(env);
+  const kind = (env.MAO_CONTAINER_RUNTIME?.toLowerCase() ?? active.runtime.provider ?? "podman") as "podman" | "kiri";
+  const kiriMode = active.runtime.kiriMode === "linux-socket"
+    ? "linux-socket"
+    : active.runtime.kiriMode === "wsl"
+      ? "kiri"
+      : undefined;
+  const kiri = kind === "kiri" ? resolveKiriClient({
+    ...(kiriMode ? { mode: kiriMode } : {}),
+    ...(active.runtime.kiriSocket ? { socket: active.runtime.kiriSocket } : {}),
+  }) : undefined;
+  const relayImage = env.MAO_EGRESS_RELAY_IMAGE ?? active.sandbox.egressRelayImage;
   if (process.platform !== "linux" || !relayImage
       || (kiri ? kiri.mode !== "linux-socket" : kind !== "podman" || env.CONTAINER_HOST || env.CONTAINER_CONNECTION)) {
     throw new Error("Harness egress requires a local Linux runtime and a pinned MAO_EGRESS_RELAY_IMAGE");
@@ -44,7 +54,8 @@ export async function prepareHarnessEgress(image: string, baseUrl = "", startFor
   if (scope === "base-url" && !/@sha256:[0-9a-f]{64}$/.test(relayImage)) {
     throw new Error("Fixed Harness egress requires a relay pinned by digest");
   }
-  const plan = harnessEgressPlan(baseUrl, env.MAO_HARNESS_EGRESS_HOSTS ?? "", scope);
+  const configuredHosts = [env.MAO_HARNESS_EGRESS_HOSTS ?? "", ...active.sandbox.egressAllowedHosts].filter(Boolean).join(",");
+  const plan = harnessEgressPlan(baseUrl, configuredHosts, scope);
   const provider = selectedContainerProvider(kind);
   const ready = await provider.ensureReady();
   if (!ready.available) throw new Error(ready.reason ?? "Harness container runtime unavailable");

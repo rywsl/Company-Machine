@@ -243,3 +243,145 @@ test("public business projections redact metadata secrets and keep platform runt
     else process.env.MAO_AUTH_SCOPES_JSON = previousScopes;
   }
 });
+
+test("zero-restart platform settings, passive credential and constitution cards, MRL sandbox, and system deliveries work end-to-end", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-web-hot-config-"));
+  const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root, dispatchWork: false });
+  try {
+    // 1. Hot platform settings GET & PATCH
+    const initialSettingsRes = await app.fetch(new Request("http://localhost/api/v1/platform/settings"));
+    expect(initialSettingsRes.status).toBe(200);
+    const patchedSettingsRes = await app.fetch(new Request("http://localhost/api/v1/platform/settings", {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        sandbox: { egressAllowedHosts: ["api.deepseek.com", "open.bigmodel.cn"] },
+        acp: { npmRegistry: "https://registry.npmjs.org" },
+      }),
+    }));
+    expect(patchedSettingsRes.status).toBe(200);
+    const patchedBody = await patchedSettingsRes.json() as { sandbox: { egressAllowedHosts: string[] }; acp: { npmRegistry: string } };
+    expect(patchedBody.sandbox.egressAllowedHosts).toEqual(["api.deepseek.com", "open.bigmodel.cn"]);
+    expect(patchedBody.acp.npmRegistry).toBe("https://registry.npmjs.org");
+
+    // 2. Passive harness credential prompt card & answer
+    const promptRes = await app.fetch(new Request("http://localhost/api/v1/harnesses/credential-prompts", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ runtime: "deepseek-harness", role: "foreman", model: "deepseek-chat", purpose: "Configure DeepSeek Foreman" }),
+    }));
+    expect(promptRes.status).toBe(201);
+    const promptBody = await promptRes.json() as { id: string; status: string; card: { id: string; kind: string } };
+    expect(promptBody.card.kind).toBe("harness_credential");
+    expect(promptBody.status).toBe("open");
+
+    const claimPromptRes = await app.fetch(new Request(`http://localhost/api/v1/human-actions/${promptBody.id}/claim`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({}),
+    }));
+    expect(claimPromptRes.status).toBe(200);
+    const claimedPrompt = await claimPromptRes.json() as { claimToken: string };
+
+    const answerCardRes = await app.fetch(new Request(`http://localhost/api/v1/human-actions/${promptBody.id}/answer`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        claim_token: claimedPrompt.claimToken,
+        answer: {
+          action: "set_credential",
+          value: "sk-test-passive-credential-value",
+          base_url: "https://api.deepseek.com/anthropic",
+          model: "deepseek-chat",
+        },
+      }),
+    }));
+    expect(answerCardRes.status).toBe(200);
+    const savedProfile = app.store.listHarnessProfiles().find((item) => item.id === "foreman:deepseek-harness");
+    expect(savedProfile?.secretRef).toBeTruthy();
+    expect(savedProfile?.model).toBe("deepseek-chat");
+
+    // 3. Constitution GET, MRL validation failure on invalid syntax, passive L0 proposal card, and MRL sandbox evaluation
+    const constGet = await app.fetch(new Request("http://localhost/api/v1/constitution"));
+    expect(constGet.status).toBe(200);
+    const constDoc = await constGet.json() as { available: boolean; status: string; source: string; rules: number };
+    expect(constDoc.available).toBe(true);
+    expect(constDoc.status).toBe("active");
+    expect(constDoc.rules).toBeGreaterThan(0);
+
+    const badProposal = await app.fetch(new Request("http://localhost/api/v1/constitution/proposals", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ source: "invalid_pred(X) :- unknown_relation(X)." }),
+    }));
+    expect(badProposal.status).toBe(422);
+
+    const nextConstitution = `${constDoc.source}\nlimit("custom_budget_usd", 50).\n`;
+    const proposalRes = await app.fetch(new Request("http://localhost/api/v1/constitution/proposals", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ summary: "Lower custom budget limit", source: nextConstitution }),
+    }));
+    expect(proposalRes.status).toBe(201);
+    const proposalBody = await proposalRes.json() as { id: string; card: { kind: string } };
+    expect(proposalBody.card.kind).toBe("constitution_proposal");
+
+    const claimProposalRes = await app.fetch(new Request(`http://localhost/api/v1/human-actions/${proposalBody.id}/claim`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({}),
+    }));
+    expect(claimProposalRes.status).toBe(200);
+    const claimedProposal = await claimProposalRes.json() as { claimToken: string };
+
+    const approveConstRes = await app.fetch(new Request(`http://localhost/api/v1/human-actions/${proposalBody.id}/answer`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ claim_token: claimedProposal.claimToken, answer: { action: "approve" } }),
+    }));
+    expect(approveConstRes.status).toBe(200);
+    const updatedConst = await (await app.fetch(new Request("http://localhost/api/v1/constitution"))).json() as { limits: Array<{ name: string; value: number | string }> };
+    expect(updatedConst.limits.some((item) => item.name === "custom_budget_usd" && item.value === 50)).toBe(true);
+
+    const mrlEvalRes = await app.fetch(new Request("http://localhost/api/v1/mrl/evaluate", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        mode: "eval",
+        source: "cost_usd > 50",
+        env: { cost_usd: 80 },
+        types: { cost_usd: "int" },
+      }),
+    }));
+    expect(mrlEvalRes.status).toBe(200);
+    const mrlEvalBody = await mrlEvalRes.json() as { ok: boolean; value: boolean };
+    expect(mrlEvalBody).toMatchObject({ ok: true, value: true });
+
+    // 4. System-level deliveries list and talk references
+    const system = app.store.createBusinessSystem({ name: "Delivery & Reference System" });
+    const deliveriesRes = await app.fetch(new Request(`http://localhost/api/v1/business-systems/${system.id}/deliveries`));
+    expect(deliveriesRes.status).toBe(200);
+    expect(await deliveriesRes.json()).toEqual([]);
+
+    const talkRes = await app.fetch(new Request("http://localhost/api/web/talk", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        text: "Check this workarea",
+        business_system_id: system.id,
+        references: [{ kind: "workarea", id: system.id, label: "Delivery & Reference System" }],
+      }),
+    }));
+    expect(talkRes.status).toBe(201);
+    const talkHistory = await (await app.fetch(new Request(`http://localhost/api/web/talk?business_system_id=${system.id}`))).json() as Array<{ metadata?: { references?: Array<{ id: string }> } }>;
+    expect(talkHistory.some((msg) => msg.metadata?.references?.[0]?.id === system.id)).toBe(true);
+  } finally {
+    await app.fetch(new Request("http://localhost/api/v1/platform/settings", {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sandbox: { egressAllowedHosts: [] }, acp: { npmRegistry: "" } }),
+    }));
+    app.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -1,5 +1,17 @@
 export type Page = "dashboard" | "compose" | "assets" | "logs" | "settings";
 export type Scope = "factory" | "workarea";
+export type ThemeMode = "light" | "dark";
+export type InspectorTab = "node" | "releases" | "conversions" | "integrations" | "package";
+export type BottomDockTab = "runs" | "actions" | "changes";
+
+export interface ContextReference {
+  kind: "workarea" | "operator" | "machine" | "run" | "unit_run" | "artifact" | "material" | "release" | "harness" | "constitution" | "setting" | string;
+  id: string;
+  label: string;
+  summary?: string;
+  businessSystemId?: string;
+  projectId?: string;
+}
 
 export interface OperatorBindingView {
   businessSystemId: string;
@@ -179,7 +191,7 @@ export interface HarnessProfile {
 export interface SecretRecord {
   id: string;
   key: string;
-  masked_value: string;
+  masked_value?: string;
   configured: boolean;
   usage_scope?: string;
   bound_objects?: string[];
@@ -216,8 +228,8 @@ export interface OperatorSignal {
 export interface HumanActionCard {
   id: string;
   correlationId?: string;
-  kind: "secret_request" | "foreman_unavailable" | "foreman_failed" | "capability_resolution" | "constitution_request" | string;
-  status: "open" | "claimed" | "answered" | "cancelled" | string;
+  kind: "secret_request" | "foreman_unavailable" | "foreman_failed" | "capability_resolution" | "constitution_request" | "harness_credential" | "constitution_proposal" | string;
+  status: "open" | "claimed" | "answered" | "validated" | "applied" | "cancelled" | "expired" | "rejected" | string;
   businessSystemId?: string;
   projectId?: string;
   sourceRef?: string;
@@ -243,6 +255,186 @@ export interface HumanActionEvidence {
   receipts: Array<{ id: string; actionId: string; outcome: string; reason?: string; createdAt: string }>;
   validatorRuns: Array<{ id: string; validatorId: string; requestId: string; cardId?: string; status: string; verificationDigest?: string; reason?: string; createdAt: string; updatedAt: string }>;
   events: Array<{ id: string; seq: number; type: string; createdAt: string; correlationId?: string; cardId?: string; status?: string }>;
+}
+
+export interface HarnessRuntimeOverride {
+  executable?: string;
+  acpExecutable?: string;
+  acpArgs?: string[];
+  transportPreference?: "acp" | "official-cli";
+  cliFallback?: boolean;
+}
+
+export interface PlatformSettings {
+  runtime: {
+    provider: "podman" | "kiri";
+    podmanExecutable?: string;
+    kiriMode?: "auto" | "linux-socket" | "wsl";
+    kiriSocket?: string;
+    dockerhubMirror?: string;
+  };
+  sandbox: {
+    egressRelayImage?: string;
+    egressAllowedHosts: string[];
+    defaultOperatorNetwork: "none" | "egress";
+    pidsLimit: number;
+    foremanClaimTimeoutSeconds: number;
+    foremanUnavailableGraceSeconds: number;
+  };
+  acp: {
+    npmRegistry?: string;
+    startTimeoutMs: number;
+    enableSessionResume: boolean;
+    overrides: Record<string, HarnessRuntimeOverride>;
+  };
+  autonomy: {
+    mode: "standard" | "bypass";
+    changesets: {
+      T0: "auto" | "review" | "human";
+      T1: "auto" | "review" | "human";
+      T2: "auto" | "review" | "human";
+      T3: "auto" | "review" | "human";
+    };
+  };
+  updatedAt?: string;
+}
+
+export interface ConstitutionView {
+  available?: boolean;
+  status?: string;
+  version?: string | null;
+  epoch?: string | null;
+  recent_change?: Record<string, unknown> | null;
+  source?: string;
+  source_kind?: "governed_registry" | "factory_custom" | "builtin_reference" | string;
+  digest?: string;
+  limits?: Array<{ name: string; value: number | string }>;
+  rules?: number;
+  relations?: number;
+  updatedAt?: string | null;
+}
+
+export interface ConstitutionValidationResult {
+  ok: boolean;
+  digest: string;
+  relations: number;
+  rules: number;
+  limits: Array<{ name: string; value: number | string }>;
+  warnings: Array<{ code: string; message: string; line?: number }>;
+  diagnostics: Array<{ code: string; message: string; line?: number; col?: number }>;
+}
+
+export interface MrlEvaluationResult {
+  ok: boolean;
+  mode?: "eval" | "template" | "rules";
+  value?: unknown;
+  type?: string;
+  digest?: string;
+  relations?: number;
+  rules?: number;
+  limits?: Array<{ name: string; value: number | string }>;
+  warnings?: Array<{ code: string; message: string; line?: number }>;
+  diagnostics?: Array<{ code: string; message: string; line?: number; col?: number }>;
+  error?: { code: string; message: string };
+}
+
+export interface IngressRouteRecord {
+  id: string;
+  businessSystemId?: string;
+  business_system_id?: string;
+  projectId?: string;
+  project_id?: string;
+  route: string;
+  sourceKind?: string;
+  targetLine?: string;
+  inputPort?: string;
+  authKind?: "bearer" | "hmac-sha256";
+  auth_kind?: "bearer" | "hmac-sha256";
+  secret_ref: string;
+  authHeader?: string;
+  bodyLimit?: number;
+  body_limit?: number;
+  rateLimit?: number;
+  rate_limit?: number;
+  replayWindowSeconds?: number;
+  replay_window_seconds?: number;
+  enabled: boolean;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface IngressRequestRecord {
+  id: string;
+  routeId: string;
+  businessSystemId: string;
+  projectId: string;
+  externalId?: string;
+  idempotencyKey?: string;
+  status: string;
+  materialRef?: string;
+  runId?: string;
+  contentType?: string;
+  bodyDigest?: string;
+  bodySize: number;
+  error?: string;
+  receivedAt: string;
+  updatedAt: string;
+}
+
+export interface DeliveryWebhookRecord {
+  id: string;
+  businessSystemId: string;
+  projectId?: string;
+  targetUrl: string;
+  eventTypes: string[];
+  secretRef: string;
+  authKind: "hmac-sha256" | "bearer";
+  enabled: boolean;
+  maxAttempts: number;
+  backoffSeconds: number;
+  timeoutSeconds: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DeliverySummaryRecord {
+  id: string;
+  subscriptionId: string;
+  eventId: string;
+  eventType: string;
+  status: "queued" | "delivering" | "delivered" | "failed" | "cancelled" | string;
+  attempts: number;
+  nextAttemptAt?: string;
+  lastError?: string;
+  responseStatus?: number;
+  responseSummary?: string;
+  targetUrl?: string;
+  projectId?: string;
+  runId?: string;
+  artifactRefs?: string[];
+  materialRefs?: string[];
+  fileRefs?: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ProjectSummary {
+  id: string;
+  businessSystemId?: string;
+  name: string;
+  sources?: Array<{ id?: string; kind: string; repoUrl?: string; fileRef?: string; metadata?: Record<string, unknown> }>;
+  createdAt?: string;
+}
+
+export interface BusinessSystemDetail {
+  id: string;
+  name: string;
+  description?: string;
+  status: string;
+  metadata?: Record<string, unknown>;
+  projects: ProjectSummary[];
+  artifacts?: AssetRecord[];
+  materials?: AssetRecord[];
 }
 
 export interface Bootstrap {
@@ -272,7 +464,19 @@ export interface Bootstrap {
   talk: TalkMessage[];
   harnesses: HarnessRecord[];
   harness_profiles?: HarnessProfile[];
-  dependencies?: { harnesses: DependencyStatus[]; podman?: DependencyStatus; kiri?: DependencyStatus; docker?: DependencyStatus; storage?: { mode?: string; state?: StorageProviderStatus; blob?: StorageProviderStatus; secret?: StorageProviderStatus; kms?: StorageProviderStatus } };
+  dependencies?: {
+    harnesses: DependencyStatus[];
+    podman?: DependencyStatus;
+    kiri?: DependencyStatus;
+    docker?: DependencyStatus;
+    storage?: {
+      mode?: string;
+      state?: StorageProviderStatus;
+      blob?: StorageProviderStatus;
+      secret?: StorageProviderStatus;
+      kms?: StorageProviderStatus;
+    };
+  };
   foreman: {
     configured?: boolean;
     setup_required?: boolean;
@@ -284,13 +488,9 @@ export interface Bootstrap {
     runtime_provider?: string;
     profile?: HarnessProfile | null;
   };
+  platform_settings?: PlatformSettings;
   secrets: SecretRecord[];
-  constitution: {
-    available?: boolean;
-    status?: string;
-    version?: string | null;
-    recent_change?: Record<string, unknown> | null;
-  };
+  constitution: ConstitutionView;
 }
 
 export interface TalkMessage {
@@ -364,7 +564,12 @@ export interface LayoutGraph {
 }
 
 export interface LayoutState {
+  theme?: ThemeMode;
   sidebarDock?: "left" | "right";
+  sidebarCollapsed?: boolean;
+  foremanOpen?: boolean;
+  bottomDockOpen?: boolean;
+  inspectorOpen?: boolean;
   maoTop?: number;
   graphs?: Record<string, LayoutGraph>;
 }

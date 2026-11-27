@@ -67,7 +67,7 @@ Foreman 对话不属于侧边栏栏目。Foreman 只在编排画布中出现，�
 
 ### 3.4 上下文详情接口
 
-看板卡片、资产行、日志条目、节点详情和异常上下文都可以打开渐进式详情。资源配置从 Operator 节点、Foreman 对话或日志上下文进入，不设置独立密码柜导航栏目。密钥值不得出现在节点、日志、资产或普通运行状态中。
+看板卡片、资产行、日志条目、节点详情和异常上下文都可以打开渐进式详情，默认呈现精简摘要，按需展开直至系统最底层边界（官方 Harness、ACP 协议与按需适配器、容器沙箱与出网代理、宪法与 MRL 编译器）。所有核心实体支持一键 `@引用` 附加到 Foreman 对话输入区。资源配置与机密数据绑定可从节点、设置面板或 Foreman 主动推送的被动结构化操作卡（`harness_credential`、`secret_request`、`constitution_proposal`、`capability_resolution`）进入，不设置独立密码柜导航栏目。密钥值不得出现在节点、日志、资产或普通运行状态中。
 
 ## 4. 数据格式
 
@@ -117,7 +117,7 @@ Machine 是否承担 sink 或交付语义由 Foreman 和项目配置根据现有
 
 ### 4.3 布局状态
 
-浏览器可以保存工厂层和每个厂区层的节点位置、缩放、平移、MAO 停靠侧、MAO 垂直位置和展开偏好。布局只服务于阅读和整理，不参与业务执行，不写入后端业务事实。
+浏览器可以保存工厂层和每个厂区层的节点位置、缩放、平移、MAO 停靠侧、MAO 垂直位置、展开偏好和浅色/深色双主题（Precision Light / Mission Control Dark）偏好。布局只服务于阅读和整理，不参与业务执行，不写入后端业务事实。
 
 ## 5. 行为
 
@@ -312,7 +312,7 @@ Web App 不新增 Factory 或 Workarea 数据表。后端适配层从当前 Epoc
 - 设置保存的 Harness profile 按角色和运行时生效。业务单元显式绑定某个运行时后，调度只使用该运行时的 Operator profile。若已配置其他官方 Operator 运行时且没有匹配项，绑定诊断使用 `operator-harness-mismatch`，并通过 `requiredRuntime` 和 `configuredRuntimes` 提供所需和已配置的官方运行时 ID。未配置 Operator profile 时仍使用 `operator-harness-not-configured`。厂区 Operator 详情用这两项字段说明不匹配，保存 Operator profile 后重新读取厂区绑定状态。
 - `GET/POST /api/v1/business-systems/<id>/runs` 创建和读取业务运行，`GET /api/v1/runs/<id>` 读取运行及 Operator 执行状态，`POST /api/v1/runs/<id>/dispatch` 通过官方 Operator Harness 推进待执行单元
 - 外部系统可通过 `POST /api/v1/in/<route>` 或 Promise-only 的 `/api/async/in/<route>` 认证摄入 Material，并通过对应的 ingress 状态、重试和取消接口观察处理结果。业务系统级入站路由只保存密钥引用，JSON 与二进制输入分别登记为语义 Material 或 CAS 文件引用。
-- 交付订阅通过 `POST/GET /api/v1/business-systems/<id>/delivery-webhooks` 或异步等价入口配置。交付状态、签名回调、失败重试和取消通过 `/deliveries/<id>` 查询，UI 显示交付状态和文件卡片，不展示原始 webhook JSON。
+- 交付订阅通过 `POST/GET /api/v1/business-systems/<id>/delivery-webhooks` 或异步等价入口配置。系统级交付记录通过 `GET /api/v1/business-systems/<id>/deliveries` 查询，单条交付状态、签名回调、失败重试和取消通过 `/deliveries/<id>` 查询，UI 显示交付状态和文件卡片，不展示原始 webhook JSON。
 - 业务系统可声明 `metadata.kernel = {registry_root, line, inputs?, factory_root?, variants?, budget_cap_usd?, sink_mode?}` 将 BusinessRun 绑定到 MAO Registry。运行创建前控制面加载真实 Snapshot，验证 Line、Station 和 Machine 引用，并把脱敏后的 line、epoch、station 与 machine 集合固定到该运行的 metadata。提供按 Line 端口分组的 legacy Bean `inputs` 时，运行会由既有 `Runner` 和 `LineRunner` 接管，Machine unit_run 进入 running，完成后以 legacy Bean 输出收口并继续业务 DAG。没有 inputs 的 kernel 绑定仍只执行快照校验，不得伪造 Runner/Gate 已执行。
 - legacy Runner 的每个封存 Bean 输出必须登记为当前业务系统的 `mao.business-record/1` Material，文件引用复用内容寻址摘要并授予业务项目下载权限，同时写入一条 `legacy-run-output` Conversion。重复恢复或重试必须按 legacy Bean ID 幂等复用已有 Material，不能重复生成产物或 Conversion。
 - kernel 输入可以引用当前业务系统的 `material://`、`artifact://` 或 `record://` 记录。记录带有 legacy Bean 时直接复用，其他记录必须通过已登记文件和 `legacy_type`、`legacy_meta`、`legacy_facts` 物化为封存 Bean，并登记 `material-to-legacy-bean` Conversion。缺少可验证 Bean 类型或文件授权时，运行在提交前失败。
@@ -400,7 +400,12 @@ Operator 详情把生效的 Harness 与模型和共享连接配置分别呈现�
 
 Intake 会为每个项目建立一个 Operator 单元和一个 Machine 单元。业务运行同时保留两类基础单元的生命周期，Machine 负责项目来源激活，Operator 负责通过官方 Harness 操作软件项目。Operator Harness 输出 `mao.record` 事件后，控制面把记录写入该项目并通过事件流返回产物或物料状态。
 
-容器运行时默认采用 Podman。设置 `MAO_CONTAINER_RUNTIME=kiri` 后，Linux 通过 `/run/kiri/docker.sock` 或自动发现的 headless Kiri 私有套接字与官方服务通信。Windows 上 Kiri 使用自己的 WSL 后端。沙箱保持非 root、只读根文件系统、能力降级、资源限制和无宿主套接字约束。
+容器运行时默认采用 Podman。设置 `MAO_CONTAINER_RUNTIME=kiri` 或通过平台热配置切换为 `kiri` 后，Linux 通过 `/run/kiri/docker.sock` 或自动发现的 headless Kiri 私有套接字与官方服务通信。Windows 上 Kiri 使用自己的 WSL 后端。沙箱保持非 root、只读根文件系统、能力降级、资源限制和无宿主套接字约束。
+
+- `GET /api/v1/platform/settings` 与 `PATCH /api/v1/platform/settings` 提供零重启的平台底座热配置，持久化于 `platform_kv` 并立即刷新内存活动覆盖，覆盖容器运行时选择（`podman`/`kiri`）、Podman/Docker 可执行路径、Kiri 套接字与传输模式、出网代理镜像、全局出网域名白名单、按需安装 ACP 适配器的 NPM Registry 以及各官方 Harness 的可执行文件或 ACP 启动命令覆写。厂长可通过邮箱操作 `platform.settings.get`、`platform.settings.patch` 与 `platform.harness.configure` 协助用户热调整配置。
+- `POST /api/v1/harnesses/credentials` 支持直接将官方 Harness API Key 加密写入本地保险箱并保存或更新对应 Harness profile，无需依赖重启或外部环境变量。`POST /api/v1/harnesses/credential-prompts` 与厂长邮箱操作 `platform.credential.prompt` 可生成类型为 `harness_credential` 的被动结构化 `HumanActionCard`，用户在对话内直接填入密钥并确认后，控制面自动写入保险箱并恢复排队的厂长或工位任务。`POST /api/v1/harnesses/<runtime>/install-adapter` 支持按需安装官方 ACP 适配器，`POST /api/v1/foreman/sessions/reset` 支持清空失效的厂长恢复会话。
+- `GET /api/v1/constitution` 与 `PUT /api/v1/constitution` 提供宪法原文、MRL 静态分析、编译摘要与热保存；保存前必须通过内置 MRL 引擎静态校验，语法或规则错误返回 `400`。`POST /api/v1/constitution/proposals` 与厂长邮箱操作 `platform.constitution.propose` 先执行 MRL 静态校验，通过后创建类型为 `constitution_proposal` 的 L0 被动结构化 `HumanActionCard`，经用户签批后原子落盘生效。`POST /api/v1/mrl/evaluate` 提供无副作用的 MRL 规则沙箱试运行，返回 `decision`、命中规则、原因与轨迹。
+- `POST /api/web/talk` 支持附带结构化实体引用数组 `references`（如厂区、Operator、Machine、运行、日志或底层设置项），控制面将其存入消息元数据并注入厂长提示词上下文。厂长执行过程中的 ACP/CLI 工具调用（`foreman.session.tool.started`、`foreman.session.tool.finished`）与控制面邮箱操作（`foreman.mailbox.op`）均持久化工具名、操作名与状态，前端在厂长回复下方默认折叠摘要、按需展开真实调用轨迹。
 
 前端 API 请求可从 `VITE_MAO_AUTH_TOKEN`、`VITE_MAO_CSRF_TOKEN` 或本地 `mao-auth-token`、`mao-csrf-token` 存储读取平台凭据。事件流使用带 Bearer header 的 fetch SSE，并从最后游标自动重连，不能依赖无法附加凭据的原生 EventSource。
 

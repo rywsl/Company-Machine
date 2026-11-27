@@ -89,13 +89,17 @@ function resolveCredential(
   }
   if (id !== "claude-code" && id !== "codex" && id !== "pi" && id !== "zcode" && id !== "antigravity-cli") return;
   const config = deploymentCredentials[id];
-  const value = (profile.secretRef ? secretValue : undefined) ?? process.env[config.key];
+  const fromVault = Boolean(profile.secretRef && secretValue?.trim());
+  const value = (fromVault ? secretValue : undefined) ?? process.env[config.key];
   if (!value?.trim()) return;
   const endpoint = url(profile.baseUrl || config.base);
-  const configured = process.env[config.endpoint];
-  const expected = url(configured || config.base);
-  if (!endpoint || !expected || endpoint.origin !== expected.origin) return;
-  if (configured && (endpoint.pathname.replace(/\/+$/, "") !== expected.pathname.replace(/\/+$/, "") || endpoint.search !== expected.search)) return;
+  if (!endpoint) return;
+  if (!fromVault) {
+    const configured = process.env[config.endpoint];
+    const expected = url(configured || config.base);
+    if (!expected || endpoint.origin !== expected.origin) return;
+    if (configured && (endpoint.pathname.replace(/\/+$/, "") !== expected.pathname.replace(/\/+$/, "") || endpoint.search !== expected.search)) return;
+  }
   return { variable: config.variable, value, baseUrl: profile.baseUrl || config.base };
 }
 

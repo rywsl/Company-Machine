@@ -1,0 +1,128 @@
+:root,
+[data-theme="light"] {
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-mono: "IBM Plex Mono", "JetBrains Mono", "SFMono-Regular", Consolas, monospace;
+
+  /* Precision Light Theme — Crisp Industrial Studio */
+  --bg-app: #f3f6f9;
+  --bg-app-gradient: radial-gradient(1200px 600px at 15% -10%, rgba(59, 118, 184, 0.08), transparent 65%),
+    radial-gradient(900px 500px at 88% 0%, rgba(109, 89, 212, 0.06), transparent 60%),
+    linear-gradient(180deg, #f5f8fb 0%, #eef2f6 100%);
+  --bg-canvas: #e9eff4;
+  --bg-surface: rgba(255, 255, 255, 0.88);
+  --bg-surface-strong: #ffffff;
+  --bg-surface-subtle: #f6f9fc;
+  --bg-elevated: rgba(252, 254, 255, 0.96);
+  --bg-input: #ffffff;
+  --bg-code: #f0f4f8;
+  --bg-hover: rgba(45, 114, 196, 0.07);
+  --bg-active: rgba(45, 114, 196, 0.13);
+
+  --border-subtle: rgba(188, 204, 216, 0.55);
+  --border-default: rgba(176, 194, 208, 0.82);
+  --border-strong: #8fa6b8;
+  --border-focus: #3474c4;
+
+  --text-primary: #111c24;
+  --text-secondary: #485b6a;
+  --text-muted: #768998;
+  --text-on-accent: #ffffff;
+
+  --accent-primary: #2b6cb0;
+  --accent-primary-hover: #215794;
+  --accent-gradient: linear-gradient(135deg, #3178c6 0%, #245ea3 100%);
+  --accent-violet: #6851d8;
+  --accent-cyan: #1f839c;
+
+  --status-good: #1f8868;
+  --status-good-bg: rgba(31, 136, 104, 0.11);
+  --status-good-border: rgba(31, 136, 104, 0.34);
+
+  --status-warn: #b77219;
+  --status-warn-bg: rgba(183, 114, 25, 0.12);
+  --status-warn-border: rgba(183, 114, 25, 0.36);
+
+  --status-bad: #c53b4b;
+  --status-bad-bg: rgba(197, 59, 75, 0.11);
+  --status-bad-border: rgba(197, 59, 75, 0.35);
+
+  --flow-dot: #c2cfd8;
+  --flow-node-bg: linear-gradient(160deg, #ffffff 0%, #f5f9fc 100%);
+  --flow-node-shadow: 0 10px 26px -4px rgba(20, 38, 52, 0.08), 0 2px 6px rgba(20, 38, 52, 0.04);
+
+  --shadow-sm: 0 2px 8px rgba(18, 34, 46, 0.05);
+  --shadow-md: 0 10px 28px -6px rgba(18, 34, 46, 0.08), 0 2px 6px rgba(18, 34, 46, 0.04);
+  --shadow-lg: 0 24px 60px -12px rgba(15, 29, 40, 0.16), 0 4px 16px rgba(15, 29, 40, 0.06);
+  --inset-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.85);
+
+  /* Legacy variable aliases for seamless compatibility */
+  --canvas: var(--bg-canvas);
+  --panel: var(--bg-surface);
+  --panel-strong: var(--bg-surface-strong);
+  --line: var(--border-default);
+  --line-soft: var(--border-subtle);
+  --ink: var(--text-primary);
+  --muted: var(--text-secondary);
+  --faint: var(--text-muted);
+  --blue: var(--accent-primary);
+  --violet: var(--accent-violet);
+  --green: var(--status-good);
+  --amber: var(--status-warn);
+  --red: var(--status-bad);
+  --shadow: var(--shadow-md);
+  --mono: var(--font-mono);
+}
+
+[data-theme="dark"] {
+  /* Mission Control Dark Theme — Deep Telemetry Cockpit */
+  --bg-app: #0a0f14;
+  --bg-app-gradient: radial-gradient(1100px 550px at 18% -10%, rgba(76, 143, 214, 0.13), transparent 65%),
+    radial-gradient(900px 500px at 85% -5%, rgba(141, 123, 240, 0.1), transparent 60%),
+    linear-gradient(180deg, #0b1117 0%, #080c11 100%);
+  --bg-canvas: #070b0f;
+  --bg-surface: rgba(18, 25, 33, 0.88);
+  --bg-surface-strong: #151e28;
+  --bg-surface-subtle: #10171f;
+  --bg-elevated: rgba(21, 30, 40, 0.95);
+  --bg-input: #0e141b;
+  --bg-code: #0b1016;
+  --bg-hover: rgba(88, 158, 235, 0.12);
+  --bg-active: rgba(88, 158, 235, 0.2);
+
+  --border-subtle: rgba(45, 62, 79, 0.65);
+  --border-default: rgba(56, 76, 96, 0.88);
+  --border-strong: #4c6680;
+  --border-focus: #5a9ee8;
+
+  --text-primary: #ecf2f8;
+  --text-secondary: #9fb1c1;
+  --text-muted: #6c8092;
+  --text-on-accent: #ffffff;
+
+  --accent-primary: #4b91db;
+  --accent-primary-hover: #62a3e8;
+  --accent-gradient: linear-gradient(135deg, #4f97e3 0%, #3779c2 100%);
+  --accent-violet: #9584f4;
+  --accent-cyan: #48b2cd;
+
+  --status-good: #3bc497;
+  --status-good-bg: rgba(59, 196, 151, 0.14);
+  --status-good-border: rgba(59, 196, 151, 0.4);
+
+  --status-warn: #e5a343;
+  --status-warn-bg: rgba(229, 163, 67, 0.14);
+  --status-warn-border: rgba(229, 163, 67, 0.4);
+
+  --status-bad: #ea6673;
+  --status-bad-bg: rgba(234, 102, 115, 0.15);
+  --status-bad-border: rgba(234, 102, 115, 0.42);
+
+  --flow-dot: #202d3a;
+  --flow-node-bg: linear-gradient(160deg, #19232f 0%, #121a23 100%);
+  --flow-node-shadow: 0 14px 32px -4px rgba(0, 0, 0, 0.52);
+
+  --shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.36);
+  --shadow-md: 0 14px 36px -6px rgba(0, 0, 0, 0.52);
+  --shadow-lg: 0 28px 68px -10px rgba(0, 0, 0, 0.72);
+  --inset-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}

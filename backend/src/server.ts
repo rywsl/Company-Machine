@@ -42,6 +42,8 @@ import { IngressService } from "./ingress";
 import { DeliveryWebhookManager, DELIVERY_EVENT_TYPES, type DeliveryAuthKind, type DeliveryEventType } from "./delivery-webhooks";
 import { foremanUnavailableGraceSeconds, validateHumanActionAnswer } from "./human-action-cards";
 import { runProjectSecretValidator } from "./secret-validator";
+import { defaultPlatformSettings, mergePlatformSettings, setActivePlatformSettingsOverride, validatePlatformSettingsPatch, type PlatformSettingsPatch } from "./platform-settings";
+import { evaluateMrlSandbox, inspectConstitutionSource, validateConstitutionMrl, writeConstitutionFile } from "./mrl-governance-api";
 
 function defaultHeaders(): Record<string, string> {
   return { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
@@ -262,10 +264,17 @@ function talkScopeMetadata(body: Record<string, unknown>, principal: AuthPrincip
       return { error: { code: "SCOPE_REQUIRED", message: "范围凭据的厂长消息需要业务系统或项目上下文" }, status: 400 };
     }
   }
+  const references = Array.isArray(body.references)
+    ? body.references
+      .filter((item: unknown): item is Record<string, unknown> => Boolean(item && typeof item === "object" && !Array.isArray(item)))
+      .slice(0, 16)
+      .map((item) => portableValue(item))
+    : undefined;
   return { metadata: {
     ...(systemId ? { business_system_id: systemId } : {}), ...(requestedProject ? { project_id: requestedProject } : {}),
     ...(runId ? { run_id: runId } : {}), ...(artifactRefs?.length ? { artifact_refs: artifactRefs } : {}),
     ...(materialRefs?.length ? { material_refs: materialRefs } : {}), ...(feedback ? { feedback } : {}),
+    ...(references?.length ? { references } : {}),
   } };
 }
 
@@ -387,6 +396,13 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   const events = new EventBus(store);
   const deliveries = new DeliveryWebhookManager(store, events, storage?.secret ?? new LocalSecretProvider(vault), globalThis.fetch, store.clock);
   const runtimeRevisions = new RuntimeRevisionStore(store);
+  const readPlatformSettings = () => {
+    const saved = store.getPlatformRecord("platform_settings");
+    const patch = (saved?.value ?? {}) as PlatformSettingsPatch;
+    setActivePlatformSettingsOverride(patch);
+    return mergePlatformSettings(defaultPlatformSettings(), patch, saved?.updatedAt);
+  };
+  readPlatformSettings();
   const eventStreams = new AbortController();
   let uploadWarehouse: Warehouse | undefined;
   const uploads = () => uploadWarehouse ??= new Warehouse(storageRoot, store.db, store.clock, new RandomIds(), storage.blob);
@@ -1465,6 +1481,13 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       return response({ ...publicBusinessRun(run), units: store.listUnitRuns(run.id).map(publicUnitRun) }, 200);
     }
     const deliveryWebhookCollection = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/delivery-webhooks$/);
+    const systemDeliveriesMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/deliveries$/);
+    if (systemDeliveriesMatch && request.method === "GET") {
+      const systemId = decodeURIComponent(systemDeliveriesMatch[1]);
+      if (!systemId || !store.getBusinessSystem(systemId)) return response({ error: "business system was not found" }, 404);
+      if (principal?.scoped && !canAccessBusinessSystem(principal, store, systemId)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
+      return response(deliveries.listSystemDeliveries(systemId).map((item) => portableValue(item)));
+    }
     if (deliveryWebhookCollection && request.method === "GET") {
       const systemId = decodeURIComponent(deliveryWebhookCollection[1]);
       if (!systemId || !store.getBusinessSystem(systemId)) return response({ error: "business system was not found" }, 404);
@@ -1802,11 +1825,69 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
             idempotencyKey: `capability-policy:${unitRunId}`,
           });
         }
+        if (card.kind === "harness_credential" && safeAnswer.action === "set_credential") {
+          const role = card.payload.role === "foreman" ? "foreman" : "operator";
+          const definition = typeof card.payload.runtime === "string" ? officialHarness(card.payload.runtime) : undefined;
+          const secretValue = input.answer && typeof input.answer === "object" && typeof (input.answer as any).value === "string" ? (input.answer as any).value.trim() : "";
+          if (!definition || !secretValue) return response({ error: "Harness runtime and API key are required" }, 400);
+          const profileId = `${role}:${definition.id}`;
+          const existingProfile = store.listHarnessProfiles().find((item) => item.id === profileId);
+          const vaultRef = existingProfile?.secretRef && !isDeploymentVaultReference(existingProfile.secretRef, storage.secret.kind)
+            ? existingProfile.secretRef
+            : `vault://harness/${role}/${definition.id}/${store.uuid()}`;
+          try { await storage.secret.put(vaultRef, secretValue); }
+          catch (error) { return response({ error: error instanceof Error ? error.message : "secret storage failed" }, 503); }
+          const requestedModel = typeof safeAnswer.model === "string" && safeAnswer.model.trim()
+            ? safeAnswer.model.trim()
+            : existingProfile?.model || (typeof card.payload.model === "string" && card.payload.model.trim() ? card.payload.model.trim() : "default");
+          const requestedBaseUrl = typeof safeAnswer.base_url === "string"
+            ? safeAnswer.base_url.trim()
+            : existingProfile?.baseUrl ?? (typeof card.payload.base_url === "string" ? card.payload.base_url.trim() : "");
+          const savedProfile = store.saveHarnessProfile({
+            runtime: definition.id,
+            role,
+            baseUrl: requestedBaseUrl,
+            model: requestedModel,
+            mode: existingProfile?.mode ?? "session",
+            executionMode: existingProfile?.executionMode ?? (role === "foreman" && existingProfile?.image ? "trusted_container" : "native_host"),
+            sessionTimeoutSeconds: existingProfile?.sessionTimeoutSeconds,
+            thinkingEffort: existingProfile?.thinkingEffort,
+            contextTokens: existingProfile?.contextTokens,
+            sessionBudgetUsd: existingProfile?.sessionBudgetUsd,
+            dailyBudgetUsd: existingProfile?.dailyBudgetUsd,
+            maxTurns: existingProfile?.maxTurns,
+            maxAttempts: existingProfile?.maxAttempts,
+            backoffSeconds: existingProfile?.backoffSeconds,
+            image: existingProfile?.image,
+            network: existingProfile?.network,
+            secretRef: vaultRef,
+            verification: { state: "pending", checkedAt: store.timestamp() },
+          });
+          events.publish("harness.profile.saved", { id: savedProfile.id, runtime: savedProfile.runtime, role: savedProfile.role });
+        }
+        if (card.kind === "constitution_proposal") {
+          if (safeAnswer.action === "approve") {
+            const proposedSource = typeof card.payload.source === "string" ? card.payload.source : "";
+            const check = validateConstitutionMrl(proposedSource);
+            if (!check.ok) {
+              return response({ code: "CONSTITUTION_MRL_INVALID", message: "宪法 MRL 校验未通过", diagnostics: check.diagnostics }, 422);
+            }
+            store.setPlatformRecord("constitution_mrl", { source: proposedSource, digest: check.digest, by });
+            try { writeConstitutionFile(storageRoot, proposedSource); } catch { /* in-memory or read-only storageRoot still keeps platform_kv */ }
+            events.publish("constitution.updated", { id: card.id, digest: check.digest, rules: check.rules, limits: check.limits, by });
+          } else if (safeAnswer.action === "reject") {
+            events.publish("constitution.proposal.rejected", { id: card.id, by, comment: safeAnswer.comment });
+          }
+        }
         const answered = store.answerHumanActionCard(card.id, token, safeAnswer, by);
         if (!answered) return response({ error: "human action card claim is invalid or expired" }, 409);
         if (card.kind === "secret_request") {
           const requestId = typeof card.payload.request_id === "string" ? card.payload.request_id : "";
           if (requestId) store.resumeResourceRuns(requestId);
+        }
+        if (card.kind === "harness_credential" && safeAnswer.action === "set_credential") {
+          recoverQueuedWork();
+          if (card.sourceRef) runInBackground(foreman.dispatch(card.sourceRef));
         }
         if (card.kind === "capability_resolution" && safeAnswer.action === "provision_trusted_image") {
           const unitRunId = typeof card.payload.unit_run_id === "string" ? card.payload.unit_run_id : "";
@@ -2005,7 +2086,219 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       return response(await factoryGraphProjection(store, storageRoot));
     }
     if (url.pathname === "/api/web/constitution" && request.method === "GET") {
-      return response(await constitutionProjection(storageRoot));
+      return response(await constitutionProjection(storageRoot, store));
+    }
+    if (url.pathname === "/api/v1/constitution" && request.method === "GET") {
+      return response(inspectConstitutionSource(storageRoot, store.getPlatformRecord("constitution_mrl") ? {
+        source: String(store.getPlatformRecord("constitution_mrl")?.value.source ?? ""),
+        updatedAt: store.getPlatformRecord("constitution_mrl")?.updatedAt,
+      } : null));
+    }
+    if (url.pathname === "/api/v1/constitution" && request.method === "PUT") {
+      if (principal?.scoped && principal.role !== "admin") return response({ code: "FORBIDDEN_ROLE", message: "只有管理员可以修改宪法" }, 403);
+      const body = await readJson(request);
+      const source = typeof body.source === "string" ? body.source : "";
+      const check = validateConstitutionMrl(source);
+      if (!check.ok) {
+        return response({ code: "CONSTITUTION_MRL_INVALID", message: "宪法 MRL 静态检查未通过", ...check }, 422);
+      }
+      const saved = store.setPlatformRecord("constitution_mrl", { source, digest: check.digest, by: "admin" });
+      try { writeConstitutionFile(storageRoot, source); } catch { /* keep durable platform_kv record */ }
+      events.publish("constitution.updated", { digest: check.digest, rules: check.rules, limits: check.limits, by: "admin" });
+      return response({ ...inspectConstitutionSource(storageRoot, { source, updatedAt: saved.updatedAt }), validation: check });
+    }
+    if (url.pathname === "/api/v1/constitution/proposals" && request.method === "POST") {
+      if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以提交宪法修订草案" }, 403);
+      const body = await readJson(request);
+      const source = typeof body.source === "string" ? body.source : "";
+      const summary = typeof body.summary === "string" && body.summary.trim() ? redactText(body.summary.trim()).slice(0, 300) : "厂长提交宪法 MRL 修订草案";
+      const check = validateConstitutionMrl(source);
+      if (!check.ok) {
+        return response({ code: "CONSTITUTION_MRL_INVALID", message: "宪法草案未通过 MRL 静态检查，请修正后再提交", diagnostics: check.diagnostics }, 422);
+      }
+      const currentView = inspectConstitutionSource(storageRoot, store.getPlatformRecord("constitution_mrl") ? {
+        source: String(store.getPlatformRecord("constitution_mrl")?.value.source ?? ""),
+        updatedAt: store.getPlatformRecord("constitution_mrl")?.updatedAt,
+      } : null);
+      const inboxId = typeof body.inbox_id === "string" ? body.inbox_id : undefined;
+      const card = store.createHumanActionCard({
+        kind: "constitution_proposal",
+        title: "确认签署宪法 MRL 修订草案",
+        summary,
+        detail: `已通过 MRL 静态检查（${check.rules} 条规则，${check.limits.length} 项数值上限）。确认签署后将立即生效。`,
+        sourceRef: inboxId,
+        payload: {
+          source,
+          previous_source: currentView.source,
+          digest: check.digest,
+          rules: check.rules,
+          limits: check.limits,
+          inbox_id: inboxId,
+        },
+        answerSchema: {
+          type: "object",
+          required: ["action"],
+          properties: {
+            action: { enum: ["approve", "reject", "defer"] },
+            comment: { type: "string", maxLength: 2000 },
+          },
+        },
+        idempotencyKey: `constitution-proposal:${check.digest}:${inboxId ?? store.uuid()}`,
+      });
+      events.publish("human-action.created", { id: card.id, kind: card.kind, status: card.status });
+      return response({ id: card.id, status: card.status, card, validation: check }, 201);
+    }
+    if (url.pathname === "/api/v1/mrl/evaluate" && request.method === "POST") {
+      if (principal?.scoped && principal.role === "viewer") return response({ code: "FORBIDDEN_ROLE", message: "当前凭据没有 MRL 求值权限" }, 403);
+      const body = await readJson(request);
+      const result = evaluateMrlSandbox({
+        mode: body.mode === "template" || body.mode === "rules" ? body.mode : "eval",
+        source: typeof body.source === "string" ? body.source : "",
+        env: body.env && typeof body.env === "object" && !Array.isArray(body.env) ? body.env as Record<string, unknown> : undefined,
+        types: body.types && typeof body.types === "object" && !Array.isArray(body.types) ? body.types as Record<string, string> : undefined,
+        budget: typeof body.budget === "number" ? body.budget : undefined,
+      });
+      return response(result, result.ok ? 200 : 422);
+    }
+    if (url.pathname === "/api/v1/platform/settings" && request.method === "GET") {
+      if (principal?.scoped && principal.role !== "admin" && principal.role !== "foreman") {
+        return response({ code: "FORBIDDEN_ROLE", message: "只有管理员或厂长可以读取平台底层配置" }, 403);
+      }
+      return response(readPlatformSettings());
+    }
+    if (url.pathname === "/api/v1/platform/settings" && request.method === "PATCH") {
+      if (principal?.scoped && principal.role !== "admin" && !foremanMailboxRequests.has(request)) {
+        return response({ code: "FORBIDDEN_ROLE", message: "只有管理员或受控厂长邮箱可以更新平台底层配置" }, 403);
+      }
+      const body = await readJson(request);
+      let validatedPatch: PlatformSettingsPatch;
+      try {
+        validatedPatch = validatePlatformSettingsPatch(body);
+      } catch (error) {
+        return response({ code: "PLATFORM_SETTINGS_INVALID", message: error instanceof Error ? error.message : "平台配置格式无效" }, 400);
+      }
+      const existing = (store.getPlatformRecord("platform_settings")?.value ?? {}) as PlatformSettingsPatch;
+      const mergedPatch: PlatformSettingsPatch = {
+        runtime: { ...(existing.runtime ?? {}), ...(validatedPatch.runtime ?? {}) },
+        sandbox: { ...(existing.sandbox ?? {}), ...(validatedPatch.sandbox ?? {}) },
+        acp: {
+          ...(existing.acp ?? {}),
+          ...(validatedPatch.acp ?? {}),
+          overrides: { ...(existing.acp?.overrides ?? {}), ...(validatedPatch.acp?.overrides ?? {}) },
+        },
+        autonomy: {
+          ...(existing.autonomy ?? {}),
+          ...(validatedPatch.autonomy ?? {}),
+          changesets: { ...(existing.autonomy?.changesets ?? {}), ...(validatedPatch.autonomy?.changesets ?? {}) },
+        },
+      };
+      store.setPlatformRecord("platform_settings", mergedPatch as unknown as Record<string, unknown>);
+      const next = readPlatformSettings();
+      runtimeCache = undefined;
+      events.publish("platform.settings.updated", { updatedAt: next.updatedAt });
+      return response(next);
+    }
+    if (url.pathname === "/api/v1/foreman/sessions/reset" && request.method === "POST") {
+      if (principal?.scoped && principal.role !== "admin") return response({ code: "FORBIDDEN_ROLE", message: "只有管理员可以重置厂长会话游标" }, 403);
+      const cleared = store.clearForemanSessions();
+      events.publish("foreman.sessions.reset", { cleared });
+      return response({ ok: true, cleared });
+    }
+    const installAdapterMatch = url.pathname.match(/^\/api\/v1\/harnesses\/([^/]+)\/install-adapter$/);
+    if (installAdapterMatch && request.method === "POST") {
+      if (principal?.scoped && principal.role !== "admin") return response({ code: "FORBIDDEN_ROLE", message: "只有管理员可以安装 ACP 适配器" }, 403);
+      const definition = officialHarness(decodeURIComponent(installAdapterMatch[1]));
+      if (!definition) return response({ error: "unknown official Harness" }, 404);
+      try {
+        const receipt = await ensureHarnessAdapter(definition, storageRoot);
+        if (!receipt) return response({ ok: true, runtime: definition.id, builtIn: true, message: `${definition.displayName} 使用内置 ACP 支持，无需额外适配器包` });
+        events.publish("harness.adapter.installed", { runtime: definition.id, package: receipt.package, version: receipt.version });
+        return response({ ok: true, receipt });
+      } catch (error) {
+        return response({ code: "ACP_ADAPTER_INSTALL_FAILED", message: error instanceof Error ? error.message : "ACP 适配器安装失败" }, 502);
+      }
+    }
+    if (url.pathname === "/api/v1/harnesses/credentials" && request.method === "POST") {
+      if (principal?.scoped && principal.role !== "admin") return response({ code: "FORBIDDEN_ROLE", message: "只有管理员可以写入 Harness 保险箱凭据" }, 403);
+      const body = await readJson(request);
+      const role = body.role === "foreman" ? "foreman" : body.role === "operator" ? "operator" : undefined;
+      const definition = typeof body.runtime === "string" ? officialHarness(body.runtime) : undefined;
+      const value = typeof body.value === "string" ? body.value.trim() : "";
+      if (!role || !definition || !value) return response({ error: "role, runtime, and value are required" }, 400);
+      const profileId = `${role}:${definition.id}`;
+      const existing = store.listHarnessProfiles().find((item) => item.id === profileId);
+      const vaultRef = existing?.secretRef && !isDeploymentVaultReference(existing.secretRef, storage.secret.kind)
+        ? existing.secretRef
+        : `vault://harness/${role}/${definition.id}/${store.uuid()}`;
+      try {
+        await storage.secret.put(vaultRef, value);
+      } catch (error) {
+        return response({ error: error instanceof Error ? error.message : "secret storage failed" }, 503);
+      }
+      const model = typeof body.model === "string" && body.model.trim() ? body.model.trim() : existing?.model || "default";
+      const baseUrl = typeof body.base_url === "string" ? body.base_url.trim() : existing?.baseUrl ?? "";
+      const profile = store.saveHarnessProfile({
+        runtime: definition.id,
+        role,
+        baseUrl,
+        model,
+        mode: existing?.mode ?? "session",
+        executionMode: existing?.executionMode ?? (role === "foreman" && existing?.image ? "trusted_container" : "native_host"),
+        sessionTimeoutSeconds: existing?.sessionTimeoutSeconds,
+        thinkingEffort: existing?.thinkingEffort,
+        contextTokens: existing?.contextTokens,
+        sessionBudgetUsd: existing?.sessionBudgetUsd,
+        dailyBudgetUsd: existing?.dailyBudgetUsd,
+        maxTurns: existing?.maxTurns,
+        maxAttempts: existing?.maxAttempts,
+        backoffSeconds: existing?.backoffSeconds,
+        image: existing?.image,
+        network: existing?.network,
+        secretRef: vaultRef,
+        verification: { state: "pending", checkedAt: store.timestamp() },
+      });
+      events.publish("harness.profile.saved", { id: profile.id, runtime: profile.runtime, role: profile.role });
+      recoverQueuedWork();
+      const publicProf = await publicProfileAsync(profile, (ref) => storage.secret.get(ref));
+      return response({ ok: true, profile: publicProf });
+    }
+    if (url.pathname === "/api/v1/harnesses/credential-prompts" && request.method === "POST") {
+      if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以发起凭据卡片" }, 403);
+      const body = await readJson(request);
+      const role = body.role === "foreman" ? "foreman" : body.role === "operator" ? "operator" : undefined;
+      const definition = typeof body.runtime === "string" ? officialHarness(body.runtime) : undefined;
+      if (!role || !definition) return response({ error: "valid role and official runtime are required" }, 400);
+      const purpose = typeof body.purpose === "string" && body.purpose.trim()
+        ? redactText(body.purpose.trim()).slice(0, 240)
+        : `为 ${role === "foreman" ? "厂长 (Foreman)" : "操作工 (Operator)"} 配置 ${definition.displayName} 保险箱凭据`;
+      const inboxId = typeof body.inbox_id === "string" ? body.inbox_id : undefined;
+      const card = store.createHumanActionCard({
+        kind: "harness_credential",
+        title: `${definition.displayName} 凭据配置`,
+        summary: purpose,
+        detail: "密钥将直接加密存入本地 Vault 保险箱并自动验证连通性，不会进入对话或日志。",
+        sourceRef: inboxId,
+        payload: {
+          role,
+          runtime: definition.id,
+          display_name: definition.displayName,
+          model: typeof body.model === "string" ? body.model : undefined,
+          base_url: typeof body.base_url === "string" ? body.base_url : undefined,
+          inbox_id: inboxId,
+        },
+        answerSchema: {
+          type: "object",
+          required: ["value"],
+          properties: {
+            value: { type: "string", minLength: 1 },
+            model: { type: "string" },
+            base_url: { type: "string" },
+          },
+        },
+        idempotencyKey: `harness-credential:${role}:${definition.id}:${inboxId ?? "manual"}`,
+      });
+      events.publish("human-action.created", { id: card.id, kind: card.kind, status: card.status });
+      return response({ id: card.id, status: card.status, card }, 201);
     }
     if (url.pathname === "/api/v1/constitution/requests" && request.method === "POST") {
       const body = await readJson(request);
@@ -2230,7 +2523,9 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         ...(assetPage && { assetTotal: assetPage.total, assetOlderCursor: "olderCursor" in assetPage ? assetPage.olderCursor : assetPage.older ? Buffer.from(JSON.stringify({ v: 1, ...assetPage.older })).toString("base64url") : null }),
         harnesses: projectedHarnesses, harness_profiles: projectedProfiles, secrets: secrets.map(publicSecretRequest),
         dependencies: { [provider]: runtimeDependency(health, provider), podman: provider === "podman" ? runtimeDependency(health, provider) : { state: "inactive", provider: "podman", message: "当前使用 Kiri" }, kiri: provider === "kiri" ? runtimeDependency(health, provider) : { state: "inactive", provider: "kiri", message: "当前使用 Podman" }, harnesses: officialHarnesses(allProfiles).map((item) => ({ id: item.id, name: item.name, state: item.available ? "available" : item.container_configured ? "configured" : "unavailable" })), storage: await probeStorageStatus(storage) },
-        foreman: { configured: Boolean(foremanProfile), setup_required: !foremanProfile, runtime: systems ? null : foremanProfile?.runtime ?? null, model: systems ? null : foremanProfile?.model ?? null, mode: systems ? null : foremanProfile?.mode ?? null, runtime_state: projectedForeman?.foreman_runtime?.state, runtime_reason: projectedForeman?.foreman_runtime?.reason, runtime_provider: provider, profile: projectedForeman }, constitution: await constitutionProjection(storageRoot) });
+        foreman: { configured: Boolean(foremanProfile), setup_required: !foremanProfile, runtime: systems ? null : foremanProfile?.runtime ?? null, model: systems ? null : foremanProfile?.model ?? null, mode: systems ? null : foremanProfile?.mode ?? null, runtime_state: projectedForeman?.foreman_runtime?.state, runtime_reason: projectedForeman?.foreman_runtime?.reason, runtime_provider: provider, profile: projectedForeman },
+        platform_settings: systems ? undefined : readPlatformSettings(),
+        constitution: await constitutionProjection(storageRoot, store) });
     }
     if (url.pathname === "/api/v1/events" && request.method === "GET") {
       const signal = AbortSignal.any([request.signal, eventStreams.signal]);
@@ -3022,15 +3317,34 @@ function rowObject(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
-async function constitutionProjection(root: string) {
+async function constitutionProjection(root: string, store?: SqliteStore) {
+  const savedRecord = store?.getPlatformRecord("constitution_mrl");
+  const sourceView = inspectConstitutionSource(root, savedRecord ? {
+    source: String(savedRecord.value.source ?? ""),
+    updatedAt: savedRecord.updatedAt,
+  } : null);
   const configured = readGovernedRegistry(root);
-  if (!configured) return { available: false, status: "unconfigured", epoch: null, version: null, recent_change: null };
+  if (!configured) {
+    return {
+      available: sourceView.available,
+      status: savedRecord || sourceView.sourceKind !== "builtin_reference" ? sourceView.status : "unconfigured",
+      epoch: savedRecord ? sourceView.digest.slice(0, 19) : null,
+      version: savedRecord ? sourceView.digest.slice(0, 19) : sourceView.sourceKind !== "builtin_reference" ? sourceView.digest.slice(0, 19) : null,
+      recent_change: savedRecord ? { kind: "constitution.updated", at: savedRecord.updatedAt, digest: sourceView.digest } : null,
+      source: sourceView.source,
+      source_kind: sourceView.sourceKind,
+      digest: sourceView.digest,
+      limits: sourceView.limits,
+      rules: sourceView.rules,
+      relations: sourceView.relations,
+    };
+  }
   let context: Context | undefined;
   try {
     context = Context.open(root);
     const epochs = await EpochStore.open(context, { registry: configured.registry });
     const active = epochs.pointers().active;
-    if (!active) return { available: false, status: "uninitialized", epoch: null, version: null, recent_change: null };
+    if (!active) return { available: false, status: "uninitialized", epoch: null, version: null, recent_change: null, source: sourceView.source, source_kind: sourceView.sourceKind, digest: sourceView.digest, limits: sourceView.limits, rules: sourceView.rules, relations: sourceView.relations };
     const row = context.db.query<{ kind: string; data: string; at: string }>(
       "SELECT kind,data,at FROM events WHERE kind LIKE 'epoch.%' ORDER BY seq DESC LIMIT 1",
     ).get();
@@ -3039,9 +3353,9 @@ async function constitutionProjection(root: string) {
       try { recentChange = { kind: row.kind, at: row.at, ...portableValue(JSON.parse(row.data)) }; }
       catch { recentChange = { kind: row.kind, at: row.at }; }
     }
-    return { available: true, status: "active", epoch: active, version: active, recent_change: recentChange };
+    return { available: true, status: "active", epoch: active, version: active, recent_change: recentChange, source: sourceView.source, source_kind: sourceView.sourceKind, digest: sourceView.digest, limits: sourceView.limits, rules: sourceView.rules, relations: sourceView.relations };
   } catch {
-    return { available: false, status: "unavailable", epoch: null, version: null, recent_change: null };
+    return { available: false, status: "unavailable", epoch: null, version: null, recent_change: null, source: sourceView.source, source_kind: sourceView.sourceKind, digest: sourceView.digest, limits: sourceView.limits, rules: sourceView.rules, relations: sourceView.relations };
   } finally {
     context?.close();
   }

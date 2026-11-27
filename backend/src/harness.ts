@@ -20,6 +20,7 @@ import { stageZCodeProfile, zcodeCliPrefix, zcodeNativeRequirement } from "./zco
 import { deepSeekContainerHome, identifyDeepSeekCheckpointEngine, openDeepSeekOperatorCheckpoint, requireDeepSeekCheckpointFiles, type DeepSeekOperatorCheckpoint } from "./deepseek-checkpoint";
 import { objectiveWorkerMcpBridge, objectiveWorkerMcpTarget, type ObjectiveWorkerMcp } from "./objective-worker-mcp";
 import { validateOperatorSandboxGrant, type OperatorSandboxGrant } from "./runtime-revisions";
+import { getActivePlatformSettings } from "./platform-settings";
 
 export type { OperatorSandboxGrant };
 
@@ -214,12 +215,25 @@ const DEFINITIONS: Record<OfficialHarnessName, HarnessDefinition> = {
   "antigravity-cli": { id: "antigravity-cli", displayName: "Antigravity CLI", executable: "agy", acpArgs: ["acp"], transportPreference: "acp", transcriptFormat: "acp-events", supportsResume: true, cliFallback: true },
 };
 
+function applyHarnessOverride(definition: HarnessDefinition): HarnessDefinition {
+  const override = getActivePlatformSettings().acp.overrides[definition.id];
+  if (!override) return definition;
+  return {
+    ...definition,
+    ...(override.executable ? { executable: override.executable } : {}),
+    ...(override.acpExecutable ? { acpExecutable: override.acpExecutable } : {}),
+    ...(override.acpArgs ? { acpArgs: override.acpArgs } : {}),
+    ...(override.transportPreference ? { transportPreference: override.transportPreference } : {}),
+    ...(override.cliFallback !== undefined ? { cliFallback: override.cliFallback } : {}),
+  };
+}
+
 export function officialHarnesses(): HarnessDefinition[] {
-  return Object.values(DEFINITIONS);
+  return Object.values(DEFINITIONS).map(applyHarnessOverride);
 }
 
 export function officialHarness(id: string): HarnessDefinition | undefined {
-  return Object.hasOwn(DEFINITIONS, id) ? DEFINITIONS[id as OfficialHarnessName] : undefined;
+  return Object.hasOwn(DEFINITIONS, id) ? applyHarnessOverride(DEFINITIONS[id as OfficialHarnessName]) : undefined;
 }
 
 /** Resolves an installed official executable while preserving the declared name for containers. */
