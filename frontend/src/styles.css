@@ -311,17 +311,36 @@ button:disabled {
   font-weight: 600;
   transition: border-color 0.15s, background-color 0.15s;
 }
+.ask-foreman-btn:not(.is-compact) {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  font-weight: 500;
+  text-decoration: none;
+}
+.ask-foreman-btn:not(.is-compact) .ask-foreman-at { color: var(--blue); }
 .ask-foreman-btn:hover {
   border-color: var(--blue);
   background: var(--bg-hover);
 }
 .ask-foreman-btn.is-compact {
-  width: 22px;
-  height: 22px;
-  justify-content: center;
-  padding: 0;
-  border-radius: 7px;
-  font-size: 12px;
+  width: auto;
+  height: auto;
+  justify-content: flex-start;
+  padding: 0 2px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  font-size: 11px;
+  font-weight: 500;
+  text-decoration: none;
+}
+.ask-foreman-btn.is-compact:hover,
+.ask-foreman-btn:not(.is-compact):hover {
+  border-color: transparent;
+  background: transparent;
+  color: var(--accent-primary-hover);
 }
 .ask-foreman-at {
   font-family: var(--mono);
@@ -536,6 +555,7 @@ button:disabled {
 }
 .workarea-row-wrap,
 .asset-row-wrap {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -543,6 +563,17 @@ button:disabled {
   border-top: 1px solid var(--line-soft);
   border-radius: 10px;
   transition: background-color 0.15s ease;
+}
+.workarea-row-wrap > .ask-foreman-btn,
+.asset-row-wrap > .ask-foreman-btn {
+  position: absolute;
+  top: 4px;
+  left: 10px;
+  z-index: 1;
+}
+.workarea-row-wrap > .workarea-row,
+.asset-row-wrap > .asset-row {
+  padding-top: 22px;
 }
 .workarea-row-wrap:hover,
 .asset-row-wrap:hover {
@@ -724,6 +755,9 @@ button:disabled {
 .sidebar-right {
   right: 18px;
   transform: translateX(calc(100% + 34px));
+}
+.sidebar.is-docking {
+  transition: none;
 }
 .sidebar-left.is-open,
 .sidebar-right.is-open {
@@ -1028,6 +1062,7 @@ button:disabled {
   color: var(--muted);
   font-size: 11px;
 }
+.compose-head-context { margin: 2px 0 0; color: var(--faint); font-size: 10px; }
 .zoom-readout {
   min-width: 38px;
   color: var(--faint);
@@ -1233,6 +1268,7 @@ button:disabled {
   padding: 24px 22px;
   overflow: auto;
 }
+.global-foreman-overlay { position: fixed; z-index: 120; inset: 0; pointer-events: none; }
 .global-foreman-overlay .foreman-panel {
   position: fixed;
   z-index: 75;
@@ -1241,6 +1277,7 @@ button:disabled {
   right: 20px;
   left: auto;
   width: min(48vw, calc(100vw - 40px));
+  pointer-events: auto;
 }
 .talk-input-wrap { position: relative; }
 .mention-picker { position: absolute; z-index: 30; left: 0; right: 0; bottom: calc(100% + 8px); max-height: 300px; overflow: hidden; border: 1px solid var(--line); border-radius: 12px; background: var(--bg-elevated); box-shadow: var(--shadow-lg); }
@@ -1302,6 +1339,15 @@ button:disabled {
 }
 .foreman-runtime-state {
   margin: 10px 20px 0;
+  color: var(--red);
+  border-color: var(--status-bad-border);
+  background: var(--status-bad-bg);
+}
+.foreman-setup-state {
+  margin: 10px 20px 0;
+  color: var(--red);
+  border-color: var(--status-bad-border);
+  background: var(--status-bad-bg);
 }
 .talk-list {
   flex: 1;
@@ -1566,6 +1612,8 @@ button:disabled {
   max-height: calc(100vh - 250px);
   overflow: auto;
 }
+.log-filter-bar { margin-bottom: 12px; padding: 10px 20px; }
+.log-filter-bar .log-filters { padding: 0; border-bottom: 0; }
 .log-filters { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 0 10px; border-bottom: 1px solid var(--line-soft); }
 .log-pagination { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line-soft); }
 .log-row {
@@ -1841,12 +1889,18 @@ button:disabled {
   padding: 16px 20px;
 }
 .business-run-row {
+  position: relative;
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto auto;
   gap: 14px;
   align-items: center;
-  padding: 12px 0;
+  padding: 26px 0 12px;
   border-top: 1px solid var(--line-soft);
+}
+.business-run-actions .ask-foreman-btn {
+  position: absolute;
+  top: 5px;
+  left: 0;
 }
 .business-run-row strong,
 .business-run-row small {

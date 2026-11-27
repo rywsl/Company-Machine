@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactElement } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactElement } from "react";
 import type { WebScope } from "../api";
 import type {
   Bootstrap,
@@ -49,32 +49,19 @@ function talkInboxId(message: TalkMessage, turns: Record<string, ForemanTurn>): 
 }
 
 function orderTalkMessages(messages: TalkMessage[], turns: Record<string, ForemanTurn>): TalkMessage[] {
-  const groups = new Map<string, { first: number; messages: TalkMessage[] }>();
-  const unbound: Array<{ index: number; message: TalkMessage }> = [];
-  messages.forEach((message, index) => {
+  const timestamp = (message: TalkMessage, index: number): number => {
+    const direct = Date.parse(String(message.createdAt ?? message.at ?? ""));
+    if (Number.isFinite(direct)) return direct;
     const inboxId = talkInboxId(message, turns);
-    if (!inboxId) {
-      unbound.push({ index, message });
-      return;
-    }
-    const group = groups.get(inboxId);
-    if (group) group.messages.push(message);
-    else groups.set(inboxId, { first: index, messages: [message] });
-  });
-  const ordered = [...groups.values()].sort((left, right) => {
-    const leftHuman = left.messages.find((message) => message.role === "user" || message.role === "human");
-    const rightHuman = right.messages.find((message) => message.role === "user" || message.role === "human");
-    const leftTime = Date.parse(leftHuman?.createdAt ?? "");
-    const rightTime = Date.parse(rightHuman?.createdAt ?? "");
-    if (Number.isFinite(leftTime) && Number.isFinite(rightTime) && leftTime !== rightTime) return leftTime - rightTime;
-    return left.first - right.first;
-  });
-  return ordered
-    .flatMap(({ messages: group }) => [
-      ...group.filter((message) => message.role === "user" || message.role === "human"),
-      ...group.filter((message) => message.role !== "user" && message.role !== "human"),
-    ])
-    .concat(unbound.sort((left, right) => left.index - right.index).map(({ message }) => message));
+    const turn = inboxId ? Object.values(turns).find((item) => item.id === inboxId) : undefined;
+    const turnTime = Date.parse(String(turn?.queuedAt ?? turn?.startedAt ?? ""));
+    return Number.isFinite(turnTime) ? turnTime : index;
+  };
+  return messages
+    .map((message, index) => ({ message, index, time: timestamp(message, index) }))
+    .sort((left, right) => left.time - right.time || left.index - right.index)
+    .map(({ message }) => message)
+    .slice(-40);
 }
 
 export interface TurnTraceStep {
@@ -166,6 +153,7 @@ export function ForemanCopilotDock({
   const [cancelling, setCancelling] = useState<string>();
   const [clock, setClock] = useState(() => Date.now());
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
+  const talkListRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -175,6 +163,15 @@ export function ForemanCopilotDock({
 
   const orderedTalk = useMemo(() => orderTalkMessages(talk, turns), [talk, turns]);
   const tracesByInbox = useMemo(() => collectTurnTraces(bootstrap.logs), [bootstrap.logs]);
+
+  useEffect(() => {
+    const list = talkListRef.current;
+    if (!list) return;
+    const frame = window.requestAnimationFrame(() => {
+      list.scrollTop = list.scrollHeight;
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [orderedTalk.length]);
 
   if (!open) return null;
 
@@ -186,8 +183,7 @@ export function ForemanCopilotDock({
     foreman.configured &&
       profile?.api_key_configured &&
       runtimeState !== "waiting_configuration" &&
-      runtimeState !== "blocked_environment" &&
-      runtimeState !== "native_unverified",
+      runtimeState !== "blocked_environment",
   );
   const chatStatus =
     runtimeState === "waiting_configuration"
@@ -195,7 +191,7 @@ export function ForemanCopilotDock({
       : runtimeState === "blocked_environment"
         ? "环境阻塞"
         : runtimeState === "native_unverified"
-          ? "等待能力验证"
+          ? chatReady ? "可对话" : "等待能力验证"
           : profile && !profile.api_key_configured
             ? "等待项目资源"
             : chatReady
@@ -228,6 +224,12 @@ export function ForemanCopilotDock({
     }
   };
 
+  const handleInputKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
+    event.preventDefault();
+    void submit(event);
+  };
+
   const handleTextChange = (value: string) => {
     setText(value);
     const match = value.match(/(?:^|\s)@([^\s@]*)$/);
@@ -241,25 +243,28 @@ export function ForemanCopilotDock({
     onAddReference(ref);
   };
 
-  const elapsed = (at?: string) => {
-    if (!at) return "";
-    const started = Date.parse(at);
-    if (!Number.isFinite(started)) return "";
-    const seconds = Math.max(0, Math.floor((clock - started) / 1_000));
+  const formatElapsed = (milliseconds: number) => {
+    const seconds = Math.max(0, Math.floor(milliseconds / 1_000));
     const minutes = Math.floor(seconds / 60);
     return `${String(minutes).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}`;
   };
 
+  const elapsed = (at?: string) => {
+    if (!at) return "";
+    const started = Date.parse(at);
+    return Number.isFinite(started) ? formatElapsed(clock - started) : "";
+  };
+
   const turnElapsed = (turn: ForemanTurn | undefined, message: TalkMessage) => {
     if (!turn) return "";
-    if (typeof turn.elapsedMs === "number") return elapsed(new Date(Date.now() - turn.elapsedMs).toISOString());
+    if (typeof turn.elapsedMs === "number" && Number.isFinite(turn.elapsedMs)) return formatElapsed(turn.elapsedMs);
     const start = turn.startedAt ?? turn.queuedAt ?? message.at ?? message.createdAt;
     if (turn.status === "queued" || turn.status === "claimed" || turn.status === "processing") return elapsed(start);
     if (turn.completedAt && start) {
       const duration = Date.parse(turn.completedAt) - Date.parse(start);
-      if (Number.isFinite(duration) && duration >= 0) return elapsed(new Date(Date.now() - duration).toISOString());
+      if (Number.isFinite(duration) && duration >= 0) return formatElapsed(duration);
     }
-    return elapsed(start);
+    return "";
   };
 
   const cardsByInbox = new Map<string, HumanActionCard[]>();
@@ -288,19 +293,6 @@ export function ForemanCopilotDock({
         <div>
           <span>Harness CLI</span>
           <strong>{foreman.configured ? `${foreman.runtime ?? "未选择"} · ${foreman.model ?? "默认"}` : "未配置"}</strong>
-          {profile && (
-            <small>
-              {runtimeState === "waiting_configuration"
-                ? "需要 digest 固定的可信 Harness 镜像"
-                : profile.image
-                  ? profile.api_key_configured
-                    ? "可信容器凭证已配置"
-                    : "可信容器凭证未配置"
-                  : profile.api_key_configured
-                    ? "本机官方 Harness 待能力验证"
-                    : "本机官方 Harness 未发现"}
-            </small>
-          )}
         </div>
         <div className="foreman-harness-actions">
           <span className={`connection-pill ${chatReady ? "good" : "warn"}`}>
@@ -313,21 +305,17 @@ export function ForemanCopilotDock({
         </div>
       </div>
 
-      {runtimeState && runtimeState !== "ready" && runtimeState !== "trusted_container" && (
+      {runtimeState === "blocked_environment" && (
         <div className="context-note foreman-runtime-state" role="status">
           <strong>
-            {runtimeState === "blocked_environment"
-              ? "Foreman 环境阻塞"
-              : runtimeState === "waiting_configuration"
-                ? "等待配置可信 Foreman"
-                : `Foreman 环境 ${runtimeState}`}
+            Foreman 环境阻塞
           </strong>
           {runtimeReason && <small>{runtimeReason}</small>}
         </div>
       )}
 
-      {foreman.setup_required && (
-        <div className="context-note">项目已启动，但厂长 Harness 尚未配置。先完成配置，Foreman 才能接管缺失依赖和运行验证。</div>
+      {foreman.setup_required && !runtimeState && (
+        <div className="context-note foreman-setup-state" role="status">厂长运行环境暂不可用，请检查本机 Harness 或项目资源。</div>
       )}
 
       {firstRequest && (
@@ -350,7 +338,7 @@ export function ForemanCopilotDock({
         </div>
       )}
 
-      <div className="talk-list">
+      <div className="talk-list" ref={talkListRef}>
         {orderedTalk.length ? (
           orderedTalk.map((item, index) => {
             const human = item.role === "human" || item.role === "user";
@@ -479,6 +467,7 @@ export function ForemanCopilotDock({
         <textarea
           value={text}
           onChange={(event) => handleTextChange(event.target.value)}
+          onKeyDown={handleInputKeyDown}
           placeholder="告诉 Foreman 你想让工厂完成什么（也可让我帮你修改底层配置或申请密钥）…"
           rows={3}
         />

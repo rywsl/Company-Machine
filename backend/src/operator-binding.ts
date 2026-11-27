@@ -12,7 +12,7 @@ export interface OperatorHarnessMismatch {
   configuredRuntimes: OfficialHarnessName[];
 }
 
-type BindingProfile = Pick<HarnessProfile, "id" | "runtime" | "role" | "model">;
+type BindingProfile = Pick<HarnessProfile, "id" | "runtime" | "role" | "model"> & { image?: string };
 
 type Resolution<T extends BindingProfile> =
   | { definition: HarnessDefinition; profile: T; model: string; explicitModel: boolean }
@@ -66,14 +66,17 @@ export function resolveOperatorBinding<T extends BindingProfile>(
 ): Resolution<T> {
   const requested = unit.harnessRuntime ? storedHarness(unit.harnessRuntime) : undefined;
   if (unit.harnessRuntime && !requested) return { reason: "operator-harness-unsupported" };
-  const candidates = profiles.flatMap((profile) => {
-    if (profile.role !== "operator") return [];
+  const candidateProfiles = profiles.some((profile) => profile.role === "operator")
+    ? profiles.filter((profile) => profile.role === "operator")
+    : profiles.filter((profile) => profile.role === "foreman");
+  const candidates = candidateProfiles.flatMap((profile) => {
+    if (profile.role !== "operator" && profile.role !== "foreman") return [];
     const definition = storedHarness(profile.runtime);
     if (!definition || (requested && definition.id !== requested.id)) return [];
     return [{ profile, definition }];
   });
   const selected = requested
-    ? candidates.find(({ profile }) => profile.id === `operator:${requested.id}`)
+    ? candidates.find(({ profile }) => profile.id === `operator:${requested.id}`) ?? candidates.find(({ profile }) => profile.id === `foreman:${requested.id}`)
     : undefined;
   const resolved = selected ?? (candidates.length === 1 ? candidates[0] : undefined);
   if (!resolved) {
