@@ -44,6 +44,7 @@ export type DockerHubMirrorOptions = {
   geoIpUrl?: string;
   geoIpUrls?: string[];
   mirrors?: string[];
+  mirror?: string;
   timeoutMs?: number;
 };
 
@@ -71,7 +72,7 @@ function mirrorHost(value: string): string | undefined {
 }
 
 function configuredMirrors(options: DockerHubMirrorOptions): string[] {
-  const source = options.mirrors ?? (env().MAO_DOCKERHUB_MIRRORS ?? DEFAULT_MIRRORS.join(","));
+  const source = options.mirror ? [options.mirror] : options.mirrors ?? (env().MAO_DOCKERHUB_MIRRORS ?? DEFAULT_MIRRORS.join(","));
   const values = Array.isArray(source) ? source : [source];
   return [...new Set(values.flatMap((value) => value.split(",")).map(mirrorHost).filter((value): value is string => Boolean(value)))];
 }

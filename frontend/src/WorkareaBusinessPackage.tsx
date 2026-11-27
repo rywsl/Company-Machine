@@ -98,10 +98,10 @@ export function BusinessPackagePanel({
         {importing ? (
           <>
             <p>导入可移植的 .mao.tar 商业业务包。系统将在单一事务内重建项目、Operator/Machine、DAG 与 CAS 物料闭包。</p>
-            <label className="config-field">
-              <span>业务包 TAR（最多 64 MiB）</span>
-              <input type="file" accept=".tar,application/x-tar" onChange={(event) => setFile(event.target.files?.[0])} required />
-            </label>
+            <div className="file-picker-card package-file-picker">
+              <div><strong>业务包 TAR</strong><small>{file ? `${file.name} · ${(file.size / 1024 / 1024).toFixed(1)} MiB` : "最多 64 MiB，点击选择文件"}</small></div>
+              <label className="secondary-button file-picker-button">选择文件<input className="visually-hidden-input" type="file" accept=".tar,application/x-tar" onChange={(event) => setFile(event.target.files?.[0])} required /></label>
+            </div>
           </>
         ) : (
           <>

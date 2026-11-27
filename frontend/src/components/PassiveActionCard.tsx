@@ -16,7 +16,7 @@ const KIND_BADGE: Record<string, { label: string; tone: "warn" | "bad" | "good" 
   secret_request: { label: "项目密钥", tone: "warn" },
   harness_credential: { label: "Harness 凭据", tone: "warn" },
   capability_resolution: { label: "沙箱能力决策", tone: "warn" },
-  constitution_proposal: { label: "宪法 MRL 签批", tone: "warn" },
+  constitution_proposal: { label: "宪法草案签批", tone: "warn" },
   constitution_request: { label: "治理申请", tone: "quiet" },
   foreman_unavailable: { label: "厂长待就绪", tone: "warn" },
   foreman_failed: { label: "厂长轮次异常", tone: "bad" },
@@ -173,7 +173,7 @@ export function PassiveActionCard({
                 />
               </label>
               <label className="config-field">
-                <span>Base URL (可选网关)</span>
+                <span title="可选的 Harness 服务入口地址">服务地址（可选网关）</span>
                 <input
                   value={baseUrlInput}
                   placeholder="默认官方地址"
@@ -216,7 +216,7 @@ export function PassiveActionCard({
 
       {constitutionProp && typeof card.payload.source === "string" && (
         <details className="detail-collapse passive-card-diff" open={!resolved}>
-          <summary>查看厂长拟定的宪法 MRL 源码与检查结果（{String(card.payload.rules ?? 0)} 条规则）</summary>
+          <summary>查看厂长拟定的编译结果与检查摘要（{String(card.payload.rules ?? 0)} 条规则）</summary>
           <pre className="mrl-code-preview">{card.payload.source}</pre>
           {!resolved && (
             <label className="config-field">
@@ -342,11 +342,6 @@ export function PassiveActionCard({
               >
                 驳回草案
               </button>
-              {onOpenSettings && (
-                <button type="button" className="text-button" onClick={() => onOpenSettings("constitution")}>
-                  在 MRL 编辑器中手动微调
-                </button>
-              )}
             </>
           )}
 

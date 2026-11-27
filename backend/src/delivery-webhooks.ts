@@ -11,6 +11,7 @@ export type DeliveryStatus = "queued" | "delivering" | "delivered" | "failed" | 
 export const DELIVERY_EVENT_TYPES = [
   "run.created", "run.started", "run.completed", "run.failed", "artifact.created", "material.created",
   "conversion.completed", "delivery.completed", "delivery.failed", "improvement.created",
+  "human-action.created", "human-action.resolved", "foreman.failed", "constitution.applied",
 ] as const;
 export type DeliveryEventType = typeof DELIVERY_EVENT_TYPES[number];
 
@@ -220,6 +221,13 @@ export class DeliveryWebhookManager {
     if (type === "machine.run.failed" || type === "business-run.failed") return "run.failed";
     if (type === "business-conversion.created" && data.status === "completed") return "conversion.completed";
     if (type === "improvement.planned" || type === "improvement.requested") return "improvement.created";
+    if (type === "human-action.updated") {
+      const status = typeof data.status === "string" ? data.status : "";
+      return ["answered", "validated", "applied", "cancelled", "expired", "rejected"].includes(status)
+        ? "human-action.resolved" : "human-action.created";
+    }
+    if (type === "foreman.session.failed" || type === "foreman.runtime.blocked") return "foreman.failed";
+    if (type === "constitution.updated") return "constitution.applied";
     return type;
   }
 
@@ -439,10 +447,15 @@ export class AsyncDeliveryWebhookManager {
       "business-run.created": "run.created", "business.run.retried": "run.created",
       "business-run.completed": "run.completed", "business-run.failed": "run.failed",
       "business.improvement.created": "improvement.created", "improvement.planned": "improvement.created",
+      "foreman.session.failed": "foreman.failed", "foreman.runtime.blocked": "foreman.failed",
+      "constitution.updated": "constitution.applied",
     };
-    const type = aliases[event.type] ?? event.type;
+    const rawData = event.data && typeof event.data === "object" && !Array.isArray(event.data) ? event.data as Record<string, unknown> : {};
+    const type = event.type === "human-action.updated"
+      ? (["answered", "validated", "applied", "cancelled", "expired", "rejected"].includes(String(rawData.status)) ? "human-action.resolved" : "human-action.created")
+      : aliases[event.type] ?? event.type;
     if (!allowed.has(type) || type === "delivery.completed" || type === "delivery.failed") return;
-    const data = event.data && typeof event.data === "object" && !Array.isArray(event.data) ? event.data as Record<string, unknown> : {};
+    const data = rawData;
     const systemId = data.businessSystemId ?? data.business_system_id;
     if (typeof systemId !== "string") return;
     const subscriptions = (await this.store.listEventDeliveryWebhooks(systemId, event)).map((row) => this.subscription(row))

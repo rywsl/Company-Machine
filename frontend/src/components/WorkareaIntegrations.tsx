@@ -32,6 +32,10 @@ const DELIVERY_EVENTS = [
   { id: "artifact.created", label: "成品产出" },
   { id: "material.created", label: "物料登记" },
   { id: "conversion.completed", label: "转换完成" },
+  { id: "human-action.created", label: "审批事项创建" },
+  { id: "human-action.resolved", label: "审批事项完成" },
+  { id: "foreman.failed", label: "Foreman 异常" },
+  { id: "constitution.applied", label: "宪法已应用" },
 ];
 
 export function WorkareaIntegrations({
@@ -349,7 +353,7 @@ export function WorkareaIntegrations({
           <summary>+ 新建出站交付订阅</summary>
           <form onSubmit={handleCreateWebhook}>
             <label className="config-field">
-              <span>回调 Target URL</span>
+              <span title="外部系统接收事件的地址">回调地址</span>
               <input value={targetUrl} onChange={(e) => setTargetUrl(e.target.value)} placeholder="https://example.com/webhooks/mao" required />
             </label>
             <div className="config-grid">

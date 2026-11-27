@@ -378,7 +378,6 @@ export class OperatorCoordinator {
         model,
         thinkingEffort: profile.thinkingEffort,
         contextTokens: profile.contextTokens,
-        maxTurns: profile.maxTurns,
         sessionBudgetUsd: profile.sessionBudgetUsd,
         requireModelSelection: explicitModel,
         env: { ...credentials, ...harnessEndpointEnv(definition, profile.baseUrl) },

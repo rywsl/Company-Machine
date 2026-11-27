@@ -905,10 +905,10 @@ export class SqliteStore {
     return { ...value, ...effective };
   }
 
-  markHarnessVerification(id: string, state: string, reason?: string): HarnessProfile | undefined {
+  markHarnessVerification(id: string, state: string, reason?: string, details?: { reasonCode?: string; responseKind?: string; responseText?: string }): HarnessProfile | undefined {
     const current = this.listHarnessProfiles().find((profile) => profile.id === id);
     if (!current) return undefined;
-    return this.saveHarnessProfile({ ...current, verification: { state, reason, checkedAt: this.timestamp() } });
+    return this.saveHarnessProfile({ ...current, verification: { state, reason, ...details, checkedAt: this.timestamp() } });
   }
 
   createIntake(input: IntakeInput, identity?: { projectId: string; sourceIds: readonly string[] }): Project {
@@ -2642,13 +2642,18 @@ export class SqliteStore {
   }
 
   private humanActionCardFromRow(row: any): HumanActionCard {
+    const payload = parseJson(row.payload) as Record<string, unknown>;
     return { id: row.id, correlationId: row.correlation_id ?? (row.source_ref ? `corr:${row.source_ref}` : `corr:${row.id}`), kind: row.kind, status: row.status, businessSystemId: row.business_system_id ?? undefined,
       projectId: row.project_id ?? undefined, sourceRef: row.source_ref ?? undefined, title: row.title, summary: row.summary,
       detail: row.detail ?? undefined, payload: parseJson(row.payload), answerSchema: parseJson(row.answer_schema),
       idempotencyKey: row.idempotency_key, claimToken: row.claim_token ?? undefined, claimedBy: row.claimed_by ?? undefined,
       answer: row.answer ? parseJson(row.answer) : undefined, answeredBy: row.answered_by ?? undefined,
       expiresAt: row.expires_at ?? undefined, claimExpiresAt: row.claim_expires_at ?? undefined,
-      createdAt: row.created_at, updatedAt: row.updated_at };
+      createdAt: row.created_at, updatedAt: row.updated_at,
+      priority: payload.priority === "blocking" || payload.priority === "important" ? payload.priority : "normal",
+      presentation: payload.presentation === "modal" || payload.presentation === "inbox" ? payload.presentation : "inline",
+      deferredUntil: typeof payload.deferred_until === "string" ? payload.deferred_until : undefined,
+      affectedRoutes: Array.isArray(payload.affected_routes) ? payload.affected_routes as HumanActionCard["affectedRoutes"] : undefined };
   }
 
   failForemanMessage(id: string, failure?: { sessionId: string; harness: string; reason: string }, claimToken?: string): Event | undefined {

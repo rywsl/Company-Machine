@@ -49,6 +49,7 @@ import { WorkareaGraphReleases, type GraphCanvasEditor } from "./WorkareaGraphRe
 import { BusinessPackageExport, BusinessPackagePanel } from "./WorkareaBusinessPackage";
 import { describeOperatorHarnessMismatch, operatorHarnessMismatch } from "./operator-harness";
 import { ForemanCopilotDock } from "./components/ForemanCopilotDock";
+import { ActionCardModal } from "./components/ActionCardModal";
 import { PassiveActionCard, PassiveSecretRequestCard } from "./components/PassiveActionCard";
 import { AskForemanButton } from "./components/ReferenceChipBar";
 import { SettingsPage } from "./components/SettingsPage";
@@ -290,14 +291,6 @@ function Sidebar({
           </button>
         ))}
       </nav>
-      <div className="sidebar-quick-actions">
-        <button type="button" className="secondary-button" onClick={onToggleForeman}>
-          唤起厂长副驾 (Ctrl+J)
-        </button>
-        <button type="button" className="secondary-button" onClick={onToggleTheme}>
-          {theme === "dark" ? "☀ 切换精密浅色" : "☾ 切换深色监控"}
-        </button>
-      </div>
       <div className="sidebar-foot">
         <span className={`status-dot ${statusTone(connection)}`} />
         <span>{statusLabel(connection)}</span>
@@ -305,6 +298,17 @@ function Sidebar({
       </div>
     </aside>
   );
+}
+
+function TopActions({ theme, pendingCount, foremanOpen, onToggleTheme, onToggleForeman }: { theme: ThemeMode; pendingCount: number; foremanOpen: boolean; onToggleTheme: () => void; onToggleForeman: () => void }): ReactElement {
+  return <div className="top-actions" aria-label="全局操作">
+    <button type="button" className={`top-action-icon ${foremanOpen ? "active" : ""}`} onClick={onToggleForeman} aria-label="打开厂长副驾" title="打开厂长副驾（Ctrl+J）">
+      <span className="top-action-symbol">✦</span>{pendingCount > 0 && <em>{pendingCount}</em>}
+    </button>
+    <button type="button" className="top-action-icon" onClick={onToggleTheme} aria-label="切换主题" title={theme === "dark" ? "切换浅色主题" : "切换深色主题"}>
+      <span className="top-action-symbol">{theme === "dark" ? "☼" : "☾"}</span>
+    </button>
+  </div>;
 }
 
 function MaoButton({
@@ -402,6 +406,13 @@ function MetricCard({ label, value, note, tone }: { label: string; value: string
     </div>
   );
 }
+function MetricActionCard({ label, value, note, tone, onClick }: { label: string; value: string | number; note: string; tone: string; onClick: () => void }): ReactElement {
+  return <button type="button" className="metric-card metric-action" onClick={onClick}>
+    <span className="eyebrow">{label}</span>
+    <strong className={`metric-value ${tone}`}>{value}</strong>
+    <small>{note}</small>
+  </button>;
+}
 function SummaryItem({ label, value }: { label: string; value: string }): ReactElement {
   return (
     <div>
@@ -421,6 +432,7 @@ function HumanActionCardsPanel({
   onConfigureForeman,
   onOpenSettings,
   onAskForeman,
+  onOpenCard,
 }: {
   cards: HumanActionCard[];
   secrets?: SecretRecord[];
@@ -428,6 +440,7 @@ function HumanActionCardsPanel({
   onConfigureForeman: () => void;
   onOpenSettings?: (section?: string) => void;
   onAskForeman?: (ref: ContextReference) => void;
+  onOpenCard?: (id: string) => void;
 }): ReactElement | null {
   const active = cards.filter((card) => card.status === "open" || card.status === "claimed");
   const history = cards
@@ -452,16 +465,13 @@ function HumanActionCardsPanel({
         <span className="count-badge">{active.length + standaloneSecrets.length} 项</span>
       </div>
       {(active.length > 0 || standaloneSecrets.length > 0) && (
-        <div className="human-actions-list">
+        <div className="human-actions-list human-actions-summary-list">
           {active.map((card) => (
-            <PassiveActionCard
-              key={card.id}
-              card={card}
-              onChanged={onChanged}
-              onConfigureForeman={onConfigureForeman}
-              onOpenSettings={onOpenSettings}
-              onAskForeman={onAskForeman}
-            />
+            <button type="button" className="human-action-summary" key={card.id} onClick={() => onOpenCard?.(card.id)}>
+              <span className={`status-badge ${card.priority === "blocking" ? "bad" : "warn"}`}>{card.priority === "blocking" ? "阻塞" : "待处理"}</span>
+              <div><strong>{card.title}</strong><small>{card.summary}</small></div>
+              <span className="chevron">›</span>
+            </button>
           ))}
           {standaloneSecrets.map((sec) => (
             <PassiveSecretRequestCard key={sec.id} secret={sec} onSaved={onChanged} onAskForeman={onAskForeman} />
@@ -502,6 +512,11 @@ function Dashboard({
   onSendQuickGoal,
   onAskForeman,
   onRefresh,
+  onOpenLogs,
+  onOpenRunning,
+  onOpenCompleted,
+  onOpenWorkareas,
+  onOpenCard,
 }: {
   bootstrap: Bootstrap;
   onCompose: () => void;
@@ -515,14 +530,19 @@ function Dashboard({
   onSendQuickGoal: (text: string) => Promise<void>;
   onAskForeman: (ref: ContextReference) => void;
   onRefresh: () => Promise<void>;
+  onOpenLogs: () => void;
+  onOpenRunning: () => void;
+  onOpenCompleted: () => void;
+  onOpenWorkareas: () => void;
+  onOpenCard: (id: string) => void;
 }): ReactElement {
   const [quickGoal, setQuickGoal] = useState("");
   const [sendingGoal, setSendingGoal] = useState(false);
   const status = bootstrap.status ?? {};
   const runs = status.runs;
-  const active = runs ? (runs.running ?? runs.RUNNING ?? 0) + (runs.queued ?? runs.PENDING ?? 0) : undefined;
-  const completed = runs ? (runs.completed ?? runs.SUCCEEDED ?? 0) : undefined;
-  const exceptions = status.alerts?.length ?? (runs ? runs.failed ?? runs.FAILED ?? 0 : undefined);
+  const active = bootstrap.dashboard?.running ?? (runs ? (runs.running ?? runs.RUNNING ?? 0) + (runs.queued ?? runs.PENDING ?? 0) : undefined);
+  const completed = bootstrap.dashboard?.completed ?? (runs ? (runs.completed ?? runs.SUCCEEDED ?? 0) : undefined);
+  const exceptions = bootstrap.dashboard?.exceptions ?? status.alerts?.length ?? (runs ? runs.failed ?? runs.FAILED ?? 0 : undefined);
   const secrets = bootstrap.secrets ?? [];
   const configuredSecrets = secrets.filter((item) => item.configured).length;
   const factory = bootstrap.graph.factory;
@@ -595,22 +615,25 @@ function Dashboard({
         onConfigureForeman={onForemanConfig}
         onOpenSettings={onOpenSettings}
         onAskForeman={onAskForeman}
+        onOpenCard={onOpenCard}
       />
 
       <div className="metric-grid">
-        <MetricCard
+        <MetricActionCard
           label="当前运行"
           value={active ?? "待观测"}
           note={active === undefined ? "后端未提供运行汇总" : active ? "运行中或排队" : "当前无运行"}
           tone={active === undefined ? "blue" : "running"}
+          onClick={onOpenRunning}
         />
-        <MetricCard label="完成运行" value={completed ?? "待观测"} note="已完成的业务运行" tone="blue" />
-        <MetricCard label="厂区" value={factory.nodes.length} note="从现有执行图聚合" tone="violet" />
-        <MetricCard
+        <MetricActionCard label="完成运行" value={completed ?? "待观测"} note="已完成的业务运行" tone="blue" onClick={onOpenCompleted} />
+        <MetricActionCard label="厂区" value={bootstrap.dashboard?.workareas ?? factory.nodes.length} note="从现有执行图聚合" tone="violet" onClick={onOpenWorkareas} />
+        <MetricActionCard
           label="异常"
           value={exceptions ?? "待观测"}
           note={status.alerts ? "当前告警" : runs ? "失败的业务运行" : "等待异常汇总"}
           tone={exceptions === undefined ? "blue" : exceptions ? "bad" : "good"}
+          onClick={onOpenLogs}
         />
         <button className="metric-card metric-action" onClick={onSecrets}>
           <span className="eyebrow">项目资源</span>
@@ -852,7 +875,6 @@ type HarnessForm = {
   session_timeout_s: string;
   session_budget_usd: string;
   daily_budget_usd: string;
-  max_turns: string;
   max_attempts: string;
   backoff_s: string;
   mode: string;
@@ -864,6 +886,7 @@ function emptyHarnessForm(
   runtime: string,
   profile?: HarnessProfile | null,
   sharedProfile?: HarnessProfile | null,
+  platformImage?: string,
 ): HarnessForm {
   const shared = role === "operator" ? sharedProfile : undefined;
   return {
@@ -873,15 +896,14 @@ function emptyHarnessForm(
     api_key: "",
     thinking_effort: profile?.thinking_effort ?? (role === "foreman" ? "max" : "medium"),
     context: String(profile?.context ?? (role === "foreman" ? 500000 : 256000)),
-    image: profile?.image ?? "",
+    image: profile?.image ?? platformImage ?? "",
     network: profile?.network ?? (role === "foreman" ? "bridge" : "egress"),
     session_timeout_s: String(profile?.session_timeout_s ?? shared?.session_timeout_s ?? 600),
     session_budget_usd: String(profile?.session_budget_usd ?? shared?.session_budget_usd ?? 1),
     daily_budget_usd: String(profile?.daily_budget_usd ?? shared?.daily_budget_usd ?? 10),
-    max_turns: String(profile?.max_turns ?? shared?.max_turns ?? 20),
     max_attempts: String(profile?.max_attempts ?? shared?.max_attempts ?? 2),
     backoff_s: String(profile?.backoff_s ?? shared?.backoff_s ?? 60),
-    mode: profile?.mode ?? (role === "foreman" ? "session" : "session"),
+    mode: role === "foreman" && profile?.mode === "resident" ? "resident" : "session",
     execution_mode: profile?.execution_mode ?? (role === "foreman" ? "trusted_container" : "native_host"),
   };
 }
@@ -906,7 +928,7 @@ function HarnessConfigPanel({
   const [selectedProfile, setSelectedProfile] = useState("");
   const sharedProfile = role === "operator" ? bootstrap.foreman.profile : undefined;
   const [form, setForm] = useState<HarnessForm>(() =>
-    emptyHarnessForm(role, initialRuntime ?? runtimes[0]?.id ?? "", undefined, sharedProfile),
+    emptyHarnessForm(role, initialRuntime ?? runtimes[0]?.id ?? "", undefined, sharedProfile, bootstrap.trusted_foreman_image?.image ?? undefined),
   );
   const [saving, setSaving] = useState(false);
   const [checking, setChecking] = useState(false);
@@ -925,7 +947,7 @@ function HarnessConfigPanel({
     const current = profiles.find((item) => item.runtime === initialRuntime) ?? profiles[0];
     setSelectedProfile(current?.id ?? "");
     setSavedProfile(current ?? null);
-    setForm(emptyHarnessForm(role, initialRuntime ?? runtimes[0]?.id ?? "", current, sharedProfile));
+    setForm(emptyHarnessForm(role, initialRuntime ?? runtimes[0]?.id ?? "", current, sharedProfile, bootstrap.trusted_foreman_image?.image ?? undefined));
     setApiKeySource(current?.api_key_configured ? current.id : "");
     setNewVaultKey("");
     setMessage("");
@@ -938,7 +960,7 @@ function HarnessConfigPanel({
     setSelectedProfile(id);
     setSavedProfile(profile ?? null);
     setApiKeySource(profile?.api_key_configured ? profile.id : "");
-    if (profile) setForm(emptyHarnessForm(role, profile.runtime, profile, sharedProfile));
+    if (profile) setForm(emptyHarnessForm(role, profile.runtime, profile, sharedProfile, bootstrap.trusted_foreman_image?.image ?? undefined));
   };
   const save = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -966,7 +988,6 @@ function HarnessConfigPanel({
         session_timeout_s: Number(form.session_timeout_s),
         session_budget_usd: Number(form.session_budget_usd),
         daily_budget_usd: Number(form.daily_budget_usd),
-        max_turns: Number(form.max_turns),
         max_attempts: Number(form.max_attempts),
         backoff_s: Number(form.backoff_s),
       });
@@ -1003,9 +1024,9 @@ function HarnessConfigPanel({
       <button className="icon-button" onClick={onClose} aria-label="关闭 Harness 配置">
         ×
       </button>
-      <span className="eyebrow">HARNESS CONFIGURATION</span>
+      <span className="eyebrow">Harness 配置</span>
       <h2>{role === "foreman" ? "配置厂长 Harness" : "配置 Operator Harness"}</h2>
-      <p className="config-intro">先选择 Base URL、API key 来源和模型。Harness Runtime 与运行参数在高级设置中管理。</p>
+      <p className="config-intro">配置连接方式和访问凭据。运行上下文压缩与对话轮数由底层 Harness 管理。</p>
       {profiles.length > 0 && (
         <label className="config-field">
           <span>已保存配置</span>
@@ -1021,7 +1042,7 @@ function HarnessConfigPanel({
       )}
       <form onSubmit={save}>
         <label className="config-field">
-          <span>Base URL</span>
+          <span title="可选的 Harness 服务入口地址">服务地址（Base URL）</span>
           <input
             list="harness-base-urls"
             value={form.base_url}
@@ -1035,9 +1056,9 @@ function HarnessConfigPanel({
           </datalist>
         </label>
         <label className="config-field">
-          <span>API key</span>
+          <span>API Key 来源</span>
           <select value={apiKeySource} onChange={(event) => setApiKeySource(event.target.value)}>
-            <option value="">由项目资源请求提供</option>
+            <option value="">等待项目资源请求</option>
             {profiles
               .filter((item) => item.api_key_configured)
               .map((item) => (
@@ -1046,10 +1067,10 @@ function HarnessConfigPanel({
                 </option>
               ))}
           </select>
-          <small className="field-hint">密钥值保存在项目资源保险箱，不会进入 Harness 配置表单。</small>
+          <small className="field-hint">Foreman 可以为项目发起资源申请，也可以由你在下方主动写入 Vault。</small>
         </label>
         <label className="config-field">
-          <span>直接写入新 API Key 到本地保险箱（可选）</span>
+          <span>主动写入 API Key</span>
           <input
             type="password"
             value={newVaultKey}
@@ -1057,9 +1078,10 @@ function HarnessConfigPanel({
             onChange={(e) => setNewVaultKey(e.target.value)}
             placeholder="填写则自动加密写入 Vault 并绑定此配置"
           />
+          <small className="field-hint">密钥只写入本地 Vault，页面和日志不会显示原文。</small>
         </label>
         <label className="config-field">
-          <span>Model</span>
+          <span>模型</span>
           <input
             list="harness-models"
             value={form.model}
@@ -1076,10 +1098,10 @@ function HarnessConfigPanel({
         <div className="context-note">项目缺少密钥时，Foreman 会创建项目资源请求并在此处显示状态。</div>
         <details className="config-advanced">
           <summary>
-            高级运行参数 <span>当前 profile 可独立调整 effort 与 context</span>
+            高级运行参数 <span>只有底层 Harness 支持的参数才会生效</span>
           </summary>
           <label className="config-field">
-            <span>Harness Runtime</span>
+            <span>Harness 运行器</span>
             <select value={form.runtime} onChange={(event) => update("runtime", event.target.value)} required>
               <option value="">选择 agent-cli runtime</option>
               {runtimes.map((item) => (
@@ -1101,29 +1123,33 @@ function HarnessConfigPanel({
           )}
           <div className="config-grid">
             <label className="config-field">
-              <span>Thinking effort</span>
-              <select value={form.thinking_effort} onChange={(event) => update("thinking_effort", event.target.value)}>
+              <span title="控制底层 Harness 的思考强度。可用值取决于 Harness。">思考强度</span>
+              <select title="控制底层 Harness 的思考强度" value={form.thinking_effort} onChange={(event) => update("thinking_effort", event.target.value)}>
                 {["minimal", "low", "medium", "high", "max"].map((item) => (
                   <option key={item}>{item}</option>
                 ))}
               </select>
             </label>
             <label className="config-field">
-              <span>Context</span>
-              <input type="number" min="1" value={form.context} onChange={(event) => update("context", event.target.value)} />
+              <span title="Harness 支持的上下文窗口大小。压缩由 Harness 自己处理。">上下文窗口</span>
+              <input title="Harness 支持的上下文窗口大小" type="number" min="1" value={form.context} onChange={(event) => update("context", event.target.value)} />
             </label>
           </div>
           <label className="config-field">
-            <span>Harness image</span>
+            <span title="可信容器使用的镜像引用，必须包含 sha256 固定摘要。">可信容器镜像</span>
             <input
               value={form.image}
               onChange={(event) => update("image", event.target.value)}
-              placeholder="可信容器需要 digest 固定镜像"
+              placeholder="registry/repository@sha256:64 位摘要"
             />
+            <small className="field-hint">
+              这是容器镜像引用，不是下载网页地址。平台默认状态：{bootstrap.trusted_foreman_image?.status === "ready" ? "已准备" : "待部署"}
+              {bootstrap.trusted_foreman_image?.version ? `，版本 ${bootstrap.trusted_foreman_image.version}` : ""}。
+            </small>
           </label>
           <div className="config-grid">
             <label className="config-field">
-              <span>Network</span>
+              <span title="none 禁止出网，egress 通过受控中继，bridge 仅用于可信 Foreman。">网络权限</span>
               <select value={form.network} onChange={(event) => update("network", event.target.value)}>
                 {role === "foreman" && <option value="bridge">bridge（可信厂长，可下载项目依赖）</option>}
                 <option value="egress">egress</option>
@@ -1131,20 +1157,16 @@ function HarnessConfigPanel({
               </select>
             </label>
             <label className="config-field">
-              <span>Mode</span>
-              <select value={form.mode} onChange={(event) => update("mode", event.target.value)}>
-                <option value="session">session</option>
-                <option value="resident">resident</option>
+              <span title="session 是单次前台会话，resident 是 Foreman 长期值守并消费邮箱。">会话方式</span>
+              <select title="选择会话方式" value={form.mode} onChange={(event) => update("mode", event.target.value)}>
+                <option value="session">单轮会话（session）</option>
+                {role === "foreman" && <option value="resident">常驻值守（resident）</option>}
               </select>
             </label>
           </div>
           <div className="config-grid">
             <label className="config-field">
-              <span>Max turns</span>
-              <input type="number" min="1" value={form.max_turns} onChange={(event) => update("max_turns", event.target.value)} />
-            </label>
-            <label className="config-field">
-              <span>Timeout seconds</span>
+              <span title="控制面等待当前会话结束的最长时间。">会话超时（秒）</span>
               <input
                 type="number"
                 min="1"
@@ -1155,7 +1177,7 @@ function HarnessConfigPanel({
           </div>
           <div className="config-grid">
             <label className="config-field">
-              <span>Session budget</span>
+              <span title="单次会话允许使用的费用上限">单次会话预算</span>
               <input
                 type="number"
                 min="0"
@@ -1165,7 +1187,7 @@ function HarnessConfigPanel({
               />
             </label>
             <label className="config-field">
-              <span>Daily budget</span>
+              <span title="每天允许使用的费用上限">每日预算</span>
               <input
                 type="number"
                 min="0"
@@ -1177,7 +1199,7 @@ function HarnessConfigPanel({
           </div>
           <div className="config-grid">
             <label className="config-field">
-              <span>Max attempts</span>
+              <span title="失败后自动重试的次数">失败重试次数</span>
               <input
                 type="number"
                 min="1"
@@ -1186,7 +1208,7 @@ function HarnessConfigPanel({
               />
             </label>
             <label className="config-field">
-              <span>Backoff seconds</span>
+              <span title="两次自动重试之间等待的秒数">重试间隔（秒）</span>
               <input type="number" min="0" value={form.backoff_s} onChange={(event) => update("backoff_s", event.target.value)} />
             </label>
           </div>
@@ -1204,7 +1226,10 @@ function HarnessConfigPanel({
       {verification && (
         <div className="context-line">
           <span>验证状态</span>
-          <strong>{display(verification.reason ?? verification.state, "待验证")}</strong>
+          <strong className={`status-badge ${verification.state === "verified" ? "good" : verification.state === "failed" ? "bad" : "warn"}`}>
+            {verification.state === "verified" ? "验证通过" : verification.state === "failed" ? "验证失败" : verification.state === "requested" || verification.state === "pending" ? "验证中" : "待验证"}
+          </strong>
+          {verification.reason && <small className="field-hint">{verification.reason}</small>}
         </div>
       )}
     </aside>
@@ -1776,7 +1801,7 @@ function NodeDetail({
               <div className="config-summary">
                 <strong>{profile ? `${profile.runtime} · ${profile.model}` : "未配置"}</strong>
                 <small>
-                  {profile?.api_key_configured ? "API key 已配置" : "API key 待配置"} ·{" "}
+                  {profile?.api_key_configured ? "API Key 已配置" : "API Key 待配置"} ·{" "}
                   {display(profile?.verification?.state, "未验证")}
                 </small>
               </div>
@@ -2002,10 +2027,6 @@ function ComposePage({
               {releaseControls}
             </>
           )}
-          <button className={`foreman-toggle ${foremanOpen ? "active" : ""}`} onClick={onToggleForeman}>
-            <span className={`status-dot ${bootstrap.foreman.configured ? "good" : "warn"}`} />
-            {foremanOpen ? "隐藏厂长" : "打开厂长"}
-          </button>
         </div>
       </div>
 
@@ -2034,6 +2055,7 @@ function ComposePage({
               <ForemanCopilotDock
                 open={foremanOpen}
                 scopeTitle={scope === "workarea" ? graph.title : "全局工厂"}
+                scope={scope === "workarea" ? { business_system_id: graph.id } : undefined}
                 bootstrap={bootstrap}
                 talk={talk}
                 turns={foremanTurns}
@@ -2041,6 +2063,7 @@ function ComposePage({
                 references={references}
                 onRemoveReference={onRemoveReference}
                 onClearReferences={onClearReferences}
+                onAddReference={onAskForeman}
                 onCancel={onCancelTalk}
                 onConfigureForeman={onConfigureForeman}
                 onOpenSettings={onOpenSettings}
@@ -2127,6 +2150,35 @@ function IntakePanel({
   const [projectFiles, setProjectFiles] = useState<File[]>([]);
   const [message, setMessage] = useState("");
   const [saving, setSaving] = useState(false);
+  const directoryInput = useRef<HTMLInputElement>(null);
+  const chooseFiles = (files: FileList | null) => setProjectFiles(Array.from(files ?? []));
+  const chooseDirectory = async () => {
+    const picker = (window as Window & { showDirectoryPicker?: () => Promise<any> }).showDirectoryPicker;
+    if (!picker) {
+      directoryInput.current?.click();
+      return;
+    }
+    try {
+      const handle = await picker();
+      const files: File[] = [];
+      const visit = async (directory: any, prefix: string): Promise<void> => {
+        for await (const entry of directory.values()) {
+          if (entry.kind === "file") {
+            const file = await entry.getFile();
+            Object.defineProperty(file, "webkitRelativePath", { value: `${prefix}/${file.name}` });
+            files.push(file);
+          } else if (entry.kind === "directory") {
+            await visit(entry, `${prefix}/${entry.name}`);
+          }
+        }
+      };
+      await visit(handle, handle.name);
+      setProjectFiles(files);
+      setLocalFolder(handle.name);
+    } catch (error) {
+      if ((error as { name?: string }).name !== "AbortError") setMessage("无法读取所选文件夹，请重试。");
+    }
+  };
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
     if (saving || (!repoUrl.trim() && !localFolder.trim() && !fileRef.trim() && !projectFiles.length)) {
@@ -2177,15 +2229,13 @@ function IntakePanel({
           <span>仓库链接</span>
           <input value={repoUrl} onChange={(event) => setRepoUrl(event.target.value)} placeholder="https://..." />
         </label>
-        <label className="config-field">
-          <span>本地文件夹</span>
-          <input value={localFolder} onChange={(event) => setLocalFolder(event.target.value)} placeholder="本地目录引用" />
-        </label>
-        <label className="config-field">
-          <span>项目文件</span>
-          <input type="file" multiple onChange={(event) => setProjectFiles(Array.from(event.currentTarget.files ?? []))} />
-        </label>
-        <label className="config-field">
+        <div className="file-picker-card" onDragOver={(event) => event.preventDefault()} onDrop={(event) => { event.preventDefault(); chooseFiles(event.dataTransfer.files); }}>
+          <div><strong>本地项目文件</strong><small>{projectFiles.length ? `已选择 ${projectFiles.length} 个文件` : "拖入文件，或点击选择"}</small></div>
+          <label className="secondary-button file-picker-button">选择文件<input className="visually-hidden-input" type="file" multiple onChange={(event) => chooseFiles(event.currentTarget.files)} /></label>
+          <button type="button" className="secondary-button file-picker-button" onClick={() => void chooseDirectory()}>选择文件夹</button>
+          <input ref={directoryInput} className="visually-hidden-input" type="file" multiple {...({ webkitdirectory: "true", directory: "" } as Record<string, string>)} onChange={(event) => { chooseFiles(event.currentTarget.files); setLocalFolder(Array.from(event.currentTarget.files ?? [])[0]?.webkitRelativePath?.split("/")[0] ?? "本地文件夹"); }} />
+        </div>
+        <label className="config-field advanced-reference-field">
           <span>已有文件引用</span>
           <input
             value={fileRef}
@@ -2388,14 +2438,16 @@ function LogsPage({
   onOpen,
   onAskForeman,
   scope,
+  initialCategory = "all",
 }: {
   logs: EventRecord[];
   active: EventRecord | null;
   onOpen: (item: EventRecord) => void;
   onAskForeman: (ref: ContextReference) => void;
   scope?: WebScope;
+  initialCategory?: "all" | "run" | "foreman" | "security";
 }): ReactElement {
-  const [category, setCategory] = useState<"all" | "run" | "foreman" | "security">("all");
+  const [category, setCategory] = useState<"all" | "run" | "foreman" | "security">(initialCategory);
   const [pageData, setPageData] = useState<LogPageData>({ items: logs, olderCursor: null, newerCursor: null });
   const [history, setHistory] = useState<LogPageData[]>([]);
   const [pending, setPending] = useState(false);
@@ -2426,6 +2478,10 @@ function LogsPage({
   }, [scope?.business_system_id, scope?.project_id]);
 
   useEffect(() => {
+    setCategory(initialCategory);
+  }, [initialCategory]);
+
+  useEffect(() => {
     loadPage();
     // Category changes intentionally request the first server page.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -2451,59 +2507,13 @@ function LogsPage({
           <h1>日志</h1>
           <p>运行、验证、修复和异常统一进入时间线，不作为审批队列。点击任意事件展开上下文。</p>
         </div>
-        <div className="compose-actions">
-          <div className="filter-pill-group">
-            <button type="button" className={`chip-button ${category === "all" ? "active" : ""}`} onClick={() => changeCategory("all")}>
-              全部
-            </button>
-            <button type="button" className={`chip-button ${category === "run" ? "active" : ""}`} onClick={() => changeCategory("run")}>
-              运行与产物
-            </button>
-            <button
-              type="button"
-              className={`chip-button ${category === "foreman" ? "active" : ""}`}
-              onClick={() => changeCategory("foreman")}
-            >
-              厂长自治
-            </button>
-            <button
-              type="button"
-              className={`chip-button ${category === "security" ? "active" : ""}`}
-              onClick={() => changeCategory("security")}
-            >
-              安全与边界
-            </button>
-          </div>
-          <span className="count-badge">当前页 {pageLogs.length} 条</span>
-        </div>
+        <span className="count-badge">当前页 {pageLogs.length} 条</span>
       </div>
-      {(pageData.olderCursor || history.length > 0) && (
-        <nav className="asset-page-actions" aria-label="日志分页">
-          {history.length > 0 && (
-            <button
-              type="button"
-              className="secondary-button"
-              disabled={pending}
-              onClick={() => {
-                const previous = history.at(-1);
-                setHistory((current) => current.slice(0, -1));
-                if (previous) setPageData(previous);
-              }}
-            >
-              上一页
-            </button>
-          )}
-          {pageData.olderCursor && (
-            <button type="button" className="primary-button" disabled={pending} onClick={() => loadPage(pageData.olderCursor ?? undefined, "older")}>
-              {pending ? "读取中…" : "下一页"}
-            </button>
-          )}
-          {history.length > 0 && <button type="button" className="text-button" disabled={pending} onClick={returnLatest}>返回最新</button>}
-          {failed && <span role="status">读取失败，请重试。</span>}
-        </nav>
-      )}
       <div className="log-layout">
         <div className="panel list-panel log-list" aria-busy={pending}>
+          <div className="log-filters" role="tablist" aria-label="日志分类">
+            {([["all", "全部"], ["run", "运行与产物"], ["foreman", "厂长自治"], ["security", "安全与边界"]] as const).map(([value, label]) => <button key={value} type="button" className={`chip-button ${category === value ? "active" : ""}`} onClick={() => changeCategory(value)}>{label}</button>)}
+          </div>
           {pageLogs.length ? (
             pageLogs
               .map((item, index) => (
@@ -2520,6 +2530,12 @@ function LogsPage({
           ) : (
             <EmptyState text="还没有事件记录。" />
           )}
+          {(pageData.olderCursor || history.length > 0) && <nav className="log-pagination" aria-label="日志分页">
+            {history.length > 0 && <button type="button" className="secondary-button" disabled={pending} onClick={() => { const previous = history.at(-1); setHistory((current) => current.slice(0, -1)); if (previous) setPageData(previous); }}>上一页</button>}
+            {pageData.olderCursor && <button type="button" className="primary-button" disabled={pending} onClick={() => loadPage(pageData.olderCursor ?? undefined, "older")}>{pending ? "读取中…" : "下一页"}</button>}
+            {history.length > 0 && <button type="button" className="text-button" disabled={pending} onClick={returnLatest}>返回最新</button>}
+            {failed && <span role="status">读取失败，请重试。</span>}
+          </nav>}
         </div>
         {active ? (
           <LogContext log={active} onAskForeman={onAskForeman} />
@@ -2928,12 +2944,10 @@ function AssetDrawer({
 function ConstitutionDrawer({
   bootstrap,
   onClose,
-  onOpenSettings,
   onSaved,
 }: {
   bootstrap: Bootstrap;
   onClose: () => void;
-  onOpenSettings: () => void;
   onSaved: () => Promise<void>;
 }): ReactElement {
   const constitution = bootstrap.constitution;
@@ -2969,19 +2983,7 @@ function ConstitutionDrawer({
         <strong>{display(constitution.recent_change, "暂无")}</strong>
       </div>
       <div className="context-note">
-        宪法变更可通过下方提交治理申请卡，也可以进入底层设置的 MRL 编译器在线编辑校验并立即生效。
-      </div>
-      <div className="passive-card-actions">
-        <button
-          type="button"
-          className="secondary-button"
-          onClick={() => {
-            onClose();
-            onOpenSettings();
-          }}
-        >
-          打开底层 MRL 宪法编辑器
-        </button>
+        宪法由自然语言草案、Foreman 编译结果和人工治理签批共同维护。当前页面展示状态和治理申请。
       </div>
       <label className="config-field">
         <span>申请类型</span>
@@ -3027,11 +3029,14 @@ export function App(): ReactElement {
   const [talk, setTalk] = useState<TalkMessage[]>([]);
   const [references, setReferences] = useState<ContextReference[]>([]);
   const [settingsSection, setSettingsSection] = useState<string>();
+  const [logCategory, setLogCategory] = useState<"all" | "run" | "foreman" | "security">("all");
   const [harnessConfigRole, setHarnessConfigRole] = useState<"operator" | "foreman" | null>(null);
   const [harnessConfigRuntime, setHarnessConfigRuntime] = useState("");
   const [activeAsset, setActiveAsset] = useState<AssetRecord | null>(null);
   const [activeSecret, setActiveSecret] = useState<SecretRecord | null>(null);
   const [activeLog, setActiveLog] = useState<EventRecord | null>(null);
+  const [activeActionCardId, setActiveActionCardId] = useState<string | null>(null);
+  const dismissedActionCards = useRef(new Set<string>());
   const [constitutionOpen, setConstitutionOpen] = useState(false);
   const [intake, setIntake] = useState<{ system?: { id: string; title: string } } | null>(null);
   const [packagePanel, setPackagePanel] = useState<{ action: "import" | "accept"; systemId?: string } | null>(null);
@@ -3063,6 +3068,21 @@ export function App(): ReactElement {
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
   }, [theme]);
+
+  useEffect(() => {
+    if (connection !== "connected") {
+      setActiveActionCardId(null);
+      return;
+    }
+    const cards = (bootstrap?.human_action_cards ?? [])
+      .filter((card) => (card.status === "open" || card.status === "claimed") && !dismissedActionCards.current.has(card.id))
+      .sort((left, right) => {
+        const priority = (value?: string) => value === "blocking" ? 0 : value === "important" ? 1 : 2;
+        return priority(left.priority) - priority(right.priority) || left.createdAt.localeCompare(right.createdAt);
+      });
+    if (activeActionCardId && !cards.some((card) => card.id === activeActionCardId)) setActiveActionCardId(null);
+    if (!activeActionCardId && cards[0]) setActiveActionCardId(cards[0].id);
+  }, [bootstrap?.human_action_cards, activeActionCardId, connection]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -3505,6 +3525,17 @@ export function App(): ReactElement {
     }
   };
 
+  const openDashboardRoute = (key: "running" | "completed" | "workareas" | "exceptions") => {
+    const route = bootstrap?.dashboard?.routes?.[key];
+    if (!route) {
+      if (key === "exceptions") { setLogCategory("security"); navigate("logs"); }
+      else navigate("compose");
+      return;
+    }
+    if (route.filter === "run" || route.filter === "security" || route.filter === "foreman") setLogCategory(route.filter);
+    navigate(route.page as Page);
+  };
+
   const openWorkarea = (id: string) => {
     setPage("compose");
     if (workarea === id && scope === "workarea") return;
@@ -3618,6 +3649,7 @@ export function App(): ReactElement {
   const pendingActionCount =
     (bootstrap?.human_action_cards ?? []).filter((c) => c.status === "open" || c.status === "claimed").length +
     (bootstrap?.secrets ?? []).filter((s) => !s.configured && s.request?.id).length;
+  const activeActionCard = bootstrap?.human_action_cards?.find((card) => card.id === activeActionCardId && (card.status === "open" || card.status === "claimed"));
 
   return (
     <div className={`app-shell dock-${sidebarDock} theme-${theme}`}>
@@ -3643,6 +3675,13 @@ export function App(): ReactElement {
           setMaoTop(top);
         }}
       />
+      <TopActions
+        theme={theme}
+        pendingCount={pendingActionCount}
+        foremanOpen={foremanOpen}
+        onToggleTheme={() => setTheme((curr) => (curr === "dark" ? "light" : "dark"))}
+        onToggleForeman={() => setForemanOpen((value) => !value)}
+      />
       <main className="app-main">
         {error && <ErrorBanner message={error} onRetry={retry} />}
         {page === "dashboard" && scopeReady && bootstrap && (
@@ -3662,6 +3701,11 @@ export function App(): ReactElement {
             }}
             onAskForeman={handleAskForeman}
             onRefresh={retry}
+            onOpenLogs={() => { setLogCategory("security"); navigate("logs"); }}
+            onOpenRunning={() => openDashboardRoute("running")}
+            onOpenCompleted={() => openDashboardRoute("completed")}
+            onOpenWorkareas={() => openDashboardRoute("workareas")}
+            onOpenCard={(id) => { dismissedActionCards.current.delete(id); setActiveActionCardId(id); }}
           />
         )}
         {page === "compose" && scopeReady && bootstrap && activeGraph && (
@@ -3749,7 +3793,7 @@ export function App(): ReactElement {
           />
         )}
         {page === "logs" && scopeReady && bootstrap && (
-          <LogsPage logs={bootstrap.logs} scope={activeWebScope()} active={activeLog} onOpen={setActiveLog} onAskForeman={handleAskForeman} />
+          <LogsPage logs={bootstrap.logs} scope={activeWebScope()} initialCategory={logCategory} active={activeLog} onOpen={setActiveLog} onAskForeman={handleAskForeman} />
         )}
         {!error && (!scopeReady || (page === "compose" && !activeGraph)) && <EmptyState text="正在读取当前范围…" />}
       </main>
@@ -3767,6 +3811,7 @@ export function App(): ReactElement {
             references={references}
             onRemoveReference={handleRemoveReference}
             onClearReferences={handleClearReferences}
+            onAddReference={handleAskForeman}
             onConfigureForeman={openForemanConfig}
             onOpenSecret={setActiveSecret}
             onOpenSettings={openSettingsSection}
@@ -3776,6 +3821,20 @@ export function App(): ReactElement {
             onCancel={cancelTalk}
           />
         </div>
+      )}
+
+      {activeActionCard && (
+        <ActionCardModal
+          card={activeActionCard}
+          onClose={() => {
+            dismissedActionCards.current.add(activeActionCard.id);
+            setActiveActionCardId(null);
+          }}
+          onChanged={retry}
+          onConfigureForeman={openForemanConfig}
+          onOpenSettings={openSettingsSection}
+          onAskForeman={handleAskForeman}
+        />
       )}
 
       {packagePanel && (
@@ -3831,7 +3890,6 @@ export function App(): ReactElement {
         <ConstitutionDrawer
           bootstrap={bootstrap}
           onClose={() => setConstitutionOpen(false)}
-          onOpenSettings={() => openSettingsSection("constitution")}
           onSaved={retry}
         />
       )}

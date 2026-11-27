@@ -1,23 +1,20 @@
 import { useEffect, useState, type ReactElement } from "react";
 import {
   ensureRuntime,
-  evaluateMrl,
   getConstitutionSource,
   getHarnesses,
   getPlatformSettings,
   installHarnessAdapter,
-  proposeConstitutionSource,
   resetForemanSessions,
-  saveConstitutionSource,
+  saveConstitutionDraft,
   setHarnessCredential,
   updatePlatformSettings,
 } from "../api";
 import type {
   Bootstrap,
-  ConstitutionValidationResult,
   ContextReference,
+  ConstitutionDraft,
   DependencyStatus,
-  MrlEvaluationResult,
   PlatformSettings,
   StorageProviderStatus,
 } from "../types";
@@ -88,12 +85,11 @@ export function SettingsPage({
 }): ReactElement {
   const dependencies = bootstrap.dependencies ?? { harnesses: [], podman: { state: "unknown", message: "尚未读取" } };
   const [harnessStatuses, setHarnessStatuses] = useState(dependencies.harnesses);
-  const runtime =
-    [dependencies.kiri, dependencies.podman, dependencies.docker].find((item) => item && item.state !== "inactive") ?? {
-      state: "unknown",
-      message: "尚未读取",
-    };
-  const runtimeLabel = runtime.provider === "kiri" ? "Kiri" : "Podman";
+  const selectedProvider = bootstrap.platform_settings?.runtime.provider;
+  const runtime = (selectedProvider === "kiri" ? dependencies.kiri : selectedProvider === "podman" ? dependencies.podman : undefined)
+    ?? [dependencies.kiri, dependencies.podman, dependencies.docker].find((item) => item && item.state !== "inactive")
+    ?? { state: "unknown", message: "尚未读取" };
+  const runtimeLabel = selectedProvider === "kiri" || runtime.provider === "kiri" ? "Kiri" : "Podman";
   const [checkingRuntime, setCheckingRuntime] = useState(false);
   const [runtimeMessage, setRuntimeMessage] = useState("");
 
@@ -119,20 +115,16 @@ export function SettingsPage({
     setHarnessStatuses(dependencies.harnesses);
   }, [bootstrap.dependencies]);
 
-  // Constitution & MRL floor state
-  const [constitutionSource, setConstitutionSource] = useState(bootstrap.constitution.source ?? "");
+  // Constitution natural-language draft state
+  const [constitutionDraft, setConstitutionDraft] = useState<ConstitutionDraft>(bootstrap.constitution.draft ?? {
+    naturalText: "请描述工厂必须遵守的边界、审批要求和资源上限。Foreman 会把这段描述编译为可验证的 MRL。",
+    variables: [],
+    status: "draft",
+  });
   const [constitutionDigest, setConstitutionDigest] = useState(bootstrap.constitution.digest ?? "");
   const [constitutionLimits, setConstitutionLimits] = useState(bootstrap.constitution.limits ?? []);
-  const [constitutionValidation, setConstitutionValidation] = useState<ConstitutionValidationResult | null>(null);
   const [savingConstitution, setSavingConstitution] = useState(false);
   const [constitutionMessage, setConstitutionMessage] = useState("");
-
-  // MRL Playground state
-  const [mrlMode, setMrlMode] = useState<"eval" | "template" | "rules">("eval");
-  const [mrlExpr, setMrlExpr] = useState('budget_usd <= 20.0 && role == "operator"');
-  const [mrlEnvJson, setMrlEnvJson] = useState('{"budget_usd": 12.5, "role": "operator"}');
-  const [mrlResult, setMrlResult] = useState<MrlEvaluationResult | null>(null);
-  const [runningMrl, setRunningMrl] = useState(false);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -146,7 +138,7 @@ export function SettingsPage({
     void getConstitutionSource(controller.signal)
       .then((res) => {
         if (controller.signal.aborted) return;
-        if (res.source) setConstitutionSource(res.source);
+        if (res.draft) setConstitutionDraft(res.draft);
         if (res.digest) setConstitutionDigest(res.digest);
         if (res.limits) setConstitutionLimits(res.limits);
       })
@@ -271,99 +263,48 @@ export function SettingsPage({
     }
   };
 
-  const handleValidateConstitution = async () => {
-    setConstitutionMessage("");
-    try {
-      const res = await evaluateMrl({ mode: "rules", source: constitutionSource });
-      setConstitutionValidation({
-        ok: res.ok,
-        digest: res.digest ?? "",
-        relations: res.relations ?? 0,
-        rules: res.rules ?? 0,
-        limits: res.limits ?? [],
-        warnings: res.warnings ?? [],
-        diagnostics: res.diagnostics ?? [],
-      });
-      setConstitutionMessage(res.ok ? `MRL 静态校验通过（${res.rules ?? 0} 条规则，${res.relations ?? 0} 个关系）` : "发现 MRL 静态检查错误，请修正后再保存");
-    } catch (error) {
-      setConstitutionMessage(error instanceof Error ? error.message : "MRL 校验请求失败");
-    }
-  };
-
   const handleSaveConstitution = async () => {
     setSavingConstitution(true);
     setConstitutionMessage("");
     try {
-      const res = await saveConstitutionSource(constitutionSource);
-      setConstitutionDigest(res.digest ?? "");
-      setConstitutionLimits(res.limits ?? []);
-      setConstitutionValidation(res.validation);
-      setConstitutionMessage("宪法 MRL 已通过内核静态检查并立即落盘生效！");
-      await onRuntimeReady();
-    } catch (error) {
-      setConstitutionMessage(error instanceof Error ? error.message : "宪法 MRL 保存失败（请确认语法与内核关系合法）");
-    } finally {
-      setSavingConstitution(false);
-    }
-  };
-
-  const handleProposeConstitutionCard = async () => {
-    setSavingConstitution(true);
-    setConstitutionMessage("");
-    try {
-      await proposeConstitutionSource(constitutionSource, "设置页提交宪法 MRL 修订签批卡");
-      setConstitutionMessage("已生成宪法修订被动签批卡并推送到待办收件箱。");
-      await onRuntimeReady();
-    } catch (error) {
-      setConstitutionMessage(error instanceof Error ? error.message : "草案未通过 MRL 静态检查");
-    } finally {
-      setSavingConstitution(false);
-    }
-  };
-
-  const handleRunMrlPlayground = async (event: React.FormEvent) => {
-    event.preventDefault();
-    setRunningMrl(true);
-    try {
-      let envObj: Record<string, unknown> = {};
-      if (mrlMode !== "rules" && mrlEnvJson.trim()) {
-        envObj = JSON.parse(mrlEnvJson) as Record<string, unknown>;
-      }
-      const res = await evaluateMrl({ mode: mrlMode, source: mrlExpr, env: envObj });
-      setMrlResult(res);
-    } catch (error) {
-      setMrlResult({
-        ok: false,
-        error: { code: "CLIENT-JSON-ERROR", message: error instanceof Error ? error.message : "输入环境变量须为合法 JSON" },
+      const res = await saveConstitutionDraft({
+        natural_text: constitutionDraft.naturalText,
+        variables: constitutionDraft.variables,
+        references: constitutionDraft.references,
       });
+      setConstitutionDraft(res.draft);
+      setConstitutionDigest(res.draft.compiledDigest ?? constitutionDigest);
+      setConstitutionMessage(res.draft.status === "pending_review" ? "自然语言草案已保存，等待 Foreman 编译和校验。" : "自然语言宪法草案已保存并完成校验。");
+      await onRuntimeReady();
+    } catch (error) {
+      setConstitutionMessage(error instanceof Error ? error.message : "自然语言宪法草案保存失败");
     } finally {
-      setRunningMrl(false);
+      setSavingConstitution(false);
     }
   };
 
   const foremanProfile = bootstrap.foreman.profile;
   const operatorProfiles = (bootstrap.harness_profiles ?? []).filter((item) => item.role === "operator");
   const sharedDefaults = [
-    ["Foreman thinking effort", foremanProfile?.thinking_effort ?? "max"],
-    ["Foreman context", foremanProfile?.context ?? 500000],
+    ["厂长思考强度", foremanProfile?.thinking_effort ?? "max"],
+    ["厂长上下文窗口", foremanProfile?.context ?? 500000],
     ...(operatorProfiles.length
       ? operatorProfiles.flatMap((profile) => [
-          [`Operator ${profile.runtime} thinking effort`, profile.thinking_effort ?? "medium"],
-          [`Operator ${profile.runtime} context`, profile.context ?? 256000],
+          [`Operator ${profile.runtime} 思考强度`, profile.thinking_effort ?? "medium"],
+          [`Operator ${profile.runtime} 上下文窗口`, profile.context ?? 256000],
         ])
       : [
-          ["Operator thinking effort", "medium"],
-          ["Operator context", 256000],
+          ["Operator 思考强度", "medium"],
+          ["Operator 上下文窗口", 256000],
         ]),
-    ["Harness image", foremanProfile?.image || "本机官方 Harness"],
-    ["Network", foremanProfile?.network || "bridge"],
-    ["Mode", foremanProfile?.mode || "session"],
-    ["Max turns", foremanProfile?.max_turns ?? 20],
-    ["Timeout seconds", foremanProfile?.session_timeout_s ?? 600],
-    ["Session budget", foremanProfile?.session_budget_usd ?? 1],
-    ["Daily budget", foremanProfile?.daily_budget_usd ?? 10],
-    ["Max attempts", foremanProfile?.max_attempts ?? 2],
-    ["Backoff seconds", foremanProfile?.backoff_s ?? 60],
+    ["可信容器镜像", foremanProfile?.image || "平台默认镜像"],
+    ["网络权限", foremanProfile?.network || "bridge"],
+    ["会话方式", foremanProfile?.mode === "resident" ? "常驻值守" : "单轮会话"],
+    ["会话超时", `${foremanProfile?.session_timeout_s ?? 600} 秒`],
+    ["单次预算", `$${foremanProfile?.session_budget_usd ?? 1}`],
+    ["每日预算", `$${foremanProfile?.daily_budget_usd ?? 10}`],
+    ["失败重试次数", foremanProfile?.max_attempts ?? 2],
+    ["重试间隔", `${foremanProfile?.backoff_s ?? 60} 秒`],
   ];
   const storage = dependencies.storage;
 
@@ -371,13 +312,14 @@ export function SettingsPage({
     <section className="page settings-page">
       <div className="page-heading">
         <div>
-          <span className="eyebrow">PROJECT DEPENDENCIES & SYSTEM FLOOR</span>
+          <span className="eyebrow">项目依赖与系统底座</span>
           <h1>设置</h1>
-          <p>默认只展示核心就绪状态。展开各层可直达官方 Harness、ACP 协议、容器沙箱与 MRL 宪法最底层，修改后免重启即时生效。</p>
+          <p>先查看核心就绪状态，再按需调整 Harness、ACP、容器沙箱、出网和宪法编译设置。修改会即时生效。</p>
         </div>
         <div className="compose-actions">
           <AskForemanButton
-            label="@让厂长诊断或修改设置"
+            compact
+            label="让厂长诊断或修改设置"
             reference={{
               kind: "setting",
               id: "platform:settings",
@@ -400,7 +342,7 @@ export function SettingsPage({
         <section className="panel dependency-card">
           <div className="panel-head">
             <div>
-              <span className="eyebrow">CONTAINER RUNTIME</span>
+              <span className="eyebrow">容器运行时</span>
               <h2>{runtimeLabel}</h2>
             </div>
             <DependencyState item={runtime} />
@@ -413,6 +355,19 @@ export function SettingsPage({
             <span>版本</span>
             <strong className="mono">{runtime.version ?? "—"}</strong>
           </div>
+          {platform && (
+            <label className="config-field runtime-choice-field">
+              <span title="切换后会重新探测并让后续任务使用所选运行时。">当前容器引擎</span>
+              <select
+                value={platform.runtime.provider}
+                onChange={(e) => setPlatform((curr) => curr ? { ...curr, runtime: { ...curr.runtime, provider: e.target.value as "podman" | "kiri" } } : curr)}
+              >
+                <option value="podman">Podman</option>
+                <option value="kiri">Kiri</option>
+              </select>
+              <small className="field-hint">切换后点击下方保存，状态和实际启动路径会一起更新。</small>
+            </label>
+          )}
           <button className="secondary-button" onClick={() => void startRuntime()} disabled={checkingRuntime}>
             {checkingRuntime ? "检查中…" : `尝试启动 ${runtimeLabel}`}
           </button>
@@ -422,7 +377,7 @@ export function SettingsPage({
         <section className="panel dependency-card">
           <div className="panel-head">
             <div>
-              <span className="eyebrow">AGENT HARNESSES</span>
+              <span className="eyebrow">Agent Harness</span>
               <h2>Harness</h2>
             </div>
             <div className="compose-actions">
@@ -467,7 +422,7 @@ export function SettingsPage({
           <section className="panel dependency-card">
             <div className="panel-head">
               <div>
-                <span className="eyebrow">STORAGE PROVIDERS</span>
+                <span className="eyebrow">存储与密钥</span>
                 <h2>存储与密钥</h2>
               </div>
               <span className="count-badge">{storage.mode || "local"}</span>
@@ -486,7 +441,7 @@ export function SettingsPage({
       <section className="panel shared-settings-card">
         <div className="panel-head">
           <div>
-            <span className="eyebrow">LAYER 1 · HARNESS & VAULT CREDENTIALS</span>
+            <span className="eyebrow">Harness 与 Vault 凭据</span>
             <h2>运行参数</h2>
           </div>
           <div className="compose-actions">
@@ -502,7 +457,7 @@ export function SettingsPage({
           </div>
         </div>
         <p className="settings-help">
-          除 Thinking effort 和 Context 外，其余运行参数由厂长与 Operator 共用。你也可以在下方折叠区直接向本地 Vault 保险箱写入任意官方 Harness 的 API Key，无需配置环境变量。
+          厂长与 Operator 共用超时、预算和重试策略，思考强度与上下文窗口按 Harness 分别保存。你也可以在下方直接向本地 Vault 写入官方 Harness 的 API Key。
         </p>
         <div className="shared-settings-grid">
           {sharedDefaults.map(([label, value]) => (
@@ -568,7 +523,7 @@ export function SettingsPage({
         <section className="panel shared-settings-card">
           <div className="panel-head">
             <div>
-              <span className="eyebrow">LAYER 2 & 3 · ACP TRANSPORT & SANDBOX EGRESS FLOOR</span>
+              <span className="eyebrow">ACP、容器引擎与沙箱出网</span>
               <h2>ACP 协议、容器引擎与沙箱出网底层</h2>
             </div>
             <AskForemanButton
@@ -577,20 +532,20 @@ export function SettingsPage({
                 kind: "setting",
                 id: "platform:acp-sandbox",
                 label: "ACP 与沙箱底层配置",
-                summary: `Provider=${platform.runtime.provider}, EgressHosts=${platform.sandbox.egressAllowedHosts.join(",")}`,
+                summary: `容器引擎=${platform.runtime.provider}，出网白名单=${platform.sandbox.egressAllowedHosts.join(",")}`,
               }}
               onAsk={onAskForeman}
             />
           </div>
           <p className="settings-help">
-            当宿主 PATH、容器套接字或出网代理拦截导致流程阻塞时，可在此直接覆盖可执行文件路径、切换 Podman/Kiri 或增补 Egress 白名单域名。
+            当宿主工具、容器套接字或出网代理导致流程阻塞时，可以在这里切换 Podman/Kiri、调整镜像源和补充出网白名单。
           </p>
 
           <details className="detail-collapse" open={initialSection === "runtime"}>
             <summary>容器运行时与沙箱出网白名单（Podman / Kiri / Egress Relay）</summary>
             <div className="config-grid">
               <label className="config-field">
-                <span>容器引擎 Provider</span>
+                <span title="选择承载沙箱的容器引擎">容器引擎</span>
                 <select
                   value={platform.runtime.provider}
                   onChange={(e) =>
@@ -705,7 +660,7 @@ export function SettingsPage({
             <summary>ACP 传输协议、NPM 适配器镜像源与各 Harness 可执行文件覆盖</summary>
             <div className="config-grid">
               <label className="config-field">
-                <span>ACP 适配器 NPM Registry 镜像源</span>
+                <span title="安装 ACP 适配器时使用的软件包镜像源">ACP 适配器软件包源</span>
                 <input
                   value={platform.acp.npmRegistry ?? ""}
                   placeholder="https://registry.npmmirror.com 或 https://registry.npmjs.org"
@@ -811,30 +766,32 @@ export function SettingsPage({
         </section>
       )}
 
-      {/* Layer 4: Constitution & MRL Compiler Floor */}
+      {/* Natural-language constitution editor */}
       <section className="panel shared-settings-card">
         <div className="panel-head">
           <div>
-            <span className="eyebrow">LAYER 4 · CONSTITUTION & MRL COMPILER FLOOR</span>
-            <h2>宪法（Constitution）与 MRL 规则引擎</h2>
+            <span className="eyebrow">工厂边界</span>
+            <h2>宪法自然语言</h2>
           </div>
           <div className="compose-actions">
-            <span className="count-badge">{constitutionDigest ? constitutionDigest.slice(0, 19) : "内置参考宪法"}</span>
+            <span className={`status-badge ${statusTone(constitutionDraft.status)}`} title="自然语言草案和编译结果的当前状态">
+              {constitutionDraft.status === "applied" ? "已生效" : constitutionDraft.status === "pending_review" ? "等待校验" : constitutionDraft.status === "valid" ? "已校验" : "草案"}
+            </span>
             <AskForemanButton
               compact
               label="@让厂长起草宪法修改"
               reference={{
                 kind: "constitution",
-                id: constitutionDigest || "constitution:invariants.mrl",
-                label: "工厂宪法 invariants.mrl",
-                summary: `当前规则数 ${bootstrap.constitution.rules ?? 0}，预算上限 ${constitutionLimits.map((l) => `${l.name}=${l.value}`).join(", ")}`,
+                id: constitutionDigest || "constitution:draft",
+                label: "工厂宪法自然语言草案",
+                summary: "让 Foreman 根据当前描述和引用提出可验证的边界变更",
               }}
               onAsk={onAskForeman}
             />
           </div>
         </div>
         <p className="settings-help">
-          宪法是工厂最高 L0 边界（用 MRL 规则编写，只能收紧诊断，不能绕过内核）。你可以在此直接编辑并通过 MRL 静态检查后立即生效，也可以让厂长起草修改并弹出被动签批卡确认。
+          用自然语言描述工厂必须遵守的边界、审批要求和资源上限。Foreman 会负责编译、校验并提交签批卡，底层规则只作为技术证据保存。
         </p>
 
         {constitutionLimits.length > 0 && (
@@ -849,35 +806,39 @@ export function SettingsPage({
         )}
 
         <details className="detail-collapse" open={initialSection === "constitution"}>
-          <summary>在线编辑生效宪法（constitution/invariants.mrl）与 MRL 静态检查</summary>
+          <summary>编辑自然语言草案</summary>
           <label className="config-field">
-            <span>宪法 MRL 源码</span>
+            <span>边界描述</span>
             <textarea
-              className="mono mrl-editor-textarea"
-              rows={12}
-              value={constitutionSource}
-              onChange={(e) => setConstitutionSource(e.target.value)}
+              rows={8}
+              value={constitutionDraft.naturalText}
+              onChange={(e) => setConstitutionDraft((current) => ({ ...current, naturalText: e.target.value, status: "draft" }))}
+              placeholder="例如：所有外部出网必须经过批准的白名单，单次运行预算不超过 20 美元，涉及生产发布的变更需要人工签批。"
             />
           </label>
+          <div className="parameter-chip-list" aria-label="宪法参数">
+            {constitutionDraft.variables.map((variable, index) => (
+              <label className="parameter-chip" key={`${variable.name}-${index}`} title="点击修改自然语言中的结构化参数">
+                <span>{variable.label ?? variable.name}</span>
+                <input
+                  value={String(variable.value ?? "")}
+                  onChange={(e) => setConstitutionDraft((current) => ({
+                    ...current,
+                    variables: current.variables.map((item, itemIndex) => itemIndex === index ? { ...item, value: e.target.value } : item),
+                    status: "draft",
+                  }))}
+                />
+              </label>
+            ))}
+          </div>
           <div className="passive-card-actions">
-            <button type="button" className="secondary-button" onClick={() => void handleValidateConstitution()}>
-              MRL 静态校验
-            </button>
             <button
               type="button"
               className="primary-button"
-              disabled={savingConstitution || !constitutionSource.trim()}
+              disabled={savingConstitution || !constitutionDraft.naturalText.trim()}
               onClick={() => void handleSaveConstitution()}
             >
-              {savingConstitution ? "校验并保存中…" : "直接保存并立即生效（管理员）"}
-            </button>
-            <button
-              type="button"
-              className="text-button"
-              disabled={savingConstitution || !constitutionSource.trim()}
-              onClick={() => void handleProposeConstitutionCard()}
-            >
-              生成被动签批卡
+              {savingConstitution ? "保存并交给 Foreman…" : "保存并交给 Foreman 校验"}
             </button>
           </div>
           {constitutionMessage && (
@@ -885,50 +846,14 @@ export function SettingsPage({
               {constitutionMessage}
             </div>
           )}
-          {constitutionValidation && constitutionValidation.diagnostics.length > 0 && (
-            <ul className="check-list">
-              {constitutionValidation.diagnostics.map((diag, idx) => (
-                <li key={`${diag.code}-${idx}`}>
-                  <strong className="mono">{diag.code}</strong>
-                  {diag.line ? ` (第 ${diag.line} 行)` : ""}: {diag.message}
-                </li>
-              ))}
-            </ul>
-          )}
         </details>
 
-        <details className="detail-collapse" open={initialSection === "mrl"}>
-          <summary>底层 MRL 表达式、模板与规则求值沙盘（MRL Runtime Playground）</summary>
-          <form onSubmit={handleRunMrlPlayground}>
-            <div className="config-grid">
-              <label className="config-field">
-                <span>求值模式</span>
-                <select value={mrlMode} onChange={(e) => setMrlMode(e.target.value as "eval" | "template" | "rules")}>
-                  <option value="eval">MRL 表达式求值 (eval)</option>
-                  <option value="template">MRL 模板渲染 (template)</option>
-                  <option value="rules">MRL 规则集静态检查 (check)</option>
-                </select>
-              </label>
-              {mrlMode !== "rules" && (
-                <label className="config-field">
-                  <span>环境变量 JSON (--env)</span>
-                  <input className="mono" value={mrlEnvJson} onChange={(e) => setMrlEnvJson(e.target.value)} />
-                </label>
-              )}
-            </div>
-            <label className="config-field">
-              <span>MRL 源码 / 表达式</span>
-              <textarea className="mono" rows={3} value={mrlExpr} onChange={(e) => setMrlExpr(e.target.value)} />
-            </label>
-            <div className="passive-card-actions">
-              <button type="submit" className="secondary-button" disabled={runningMrl}>
-                {runningMrl ? "求值中…" : "运行 MRL 求值"}
-              </button>
-            </div>
-          </form>
-          {mrlResult && (
-            <pre className="mrl-code-preview">{JSON.stringify(mrlResult, null, 2)}</pre>
-          )}
+        <details className="detail-collapse">
+          <summary>查看编译摘要和技术证据</summary>
+          <div className="context-line"><span>当前版本摘要</span><strong className="mono">{constitutionDigest || "待 Foreman 编译"}</strong></div>
+          <div className="context-line"><span>规则数量</span><strong>{bootstrap.constitution.rules ?? "待校验"}</strong></div>
+          <div className="context-line"><span>关系数量</span><strong>{bootstrap.constitution.relations ?? "待校验"}</strong></div>
+          {constitutionDraft.compiledMrl && <pre className="mrl-code-preview">{constitutionDraft.compiledMrl}</pre>}
         </details>
       </section>
     </section>

@@ -6,6 +6,8 @@ For a pinned DeepSeek container image using `dsh-acp` 0.4.41, warm the vendor ru
 
 Build the production image with Bun 1.4.5 and the repository's `bun.lock` frontend lockfile.
 
+Set `MAO_TRUSTED_FOREMAN_IMAGE` to the platform-owned digest-pinned Foreman image in the control-plane environment. The Harness form consumes this value as the default trusted image and only accepts a user override with the same digest format.
+
 ```bash
 podman build -f deploy/mao-control-plane.Containerfile -t localhost/mao-control-plane:latest .
 ```

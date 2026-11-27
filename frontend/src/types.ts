@@ -210,7 +210,7 @@ export interface HarnessProfile {
   execution_mode?: "trusted_container" | "native_host" | string;
   runtime_state?: string;
   runtime_reason?: string;
-  verification?: { state?: string; reason?: string; checked_at?: string | null; request_id?: string };
+  verification?: { state?: string; reason?: string; reasonCode?: string; responseKind?: string; responseText?: string; checked_at?: string | null; checkedAt?: string; request_id?: string };
   updated_at?: string;
 }
 
@@ -273,6 +273,10 @@ export interface HumanActionCard {
   answeredBy?: string;
   createdAt: string;
   updatedAt: string;
+  priority?: "normal" | "important" | "blocking";
+  presentation?: "inline" | "modal" | "inbox";
+  deferredUntil?: string;
+  affectedRoutes?: Array<{ label: string; page: string; params?: Record<string, string> }>;
 }
 
 export interface HumanActionEvidence {
@@ -338,6 +342,20 @@ export interface ConstitutionView {
   rules?: number;
   relations?: number;
   updatedAt?: string | null;
+  draft?: ConstitutionDraft;
+}
+
+export interface ConstitutionDraft {
+  id?: string;
+  naturalText: string;
+  variables: Array<{ name: string; label?: string; type?: string; value?: unknown; editable?: boolean }>;
+  references?: ContextReference[];
+  compiledMrl?: string;
+  compiledDigest?: string;
+  diagnostics?: Array<{ code: string; message: string; line?: number; col?: number }>;
+  status?: "draft" | "valid" | "pending_review" | "applied" | "rejected" | string;
+  sourceRevision?: string;
+  foremanReconciledAt?: string;
 }
 
 export interface ConstitutionValidationResult {
@@ -477,6 +495,15 @@ export interface Bootstrap {
     jobs?: Record<string, unknown>;
     [key: string]: unknown;
   };
+  dashboard?: {
+    observedAt?: string;
+    running?: number;
+    completed?: number;
+    workareas?: number;
+    exceptions?: number;
+    pendingActions?: number;
+    routes?: Record<string, { page: string; filter?: string }>;
+  };
   graph: { factory: Graph; workarea?: Graph | null };
   assets: AssetRecord[];
   improvements?: ImprovementRequest[];
@@ -515,8 +542,25 @@ export interface Bootstrap {
     profile?: HarnessProfile | null;
   };
   platform_settings?: PlatformSettings;
+  trusted_foreman_image?: {
+    image: string | null;
+    source: "platform_default" | "user_override" | string;
+    architectures: string[];
+    verifiedAt: string | null;
+    version: string | null;
+    status: "ready" | "pending_installation" | string;
+  };
   secrets: SecretRecord[];
   constitution: ConstitutionView;
+}
+
+export interface MentionNode {
+  kind: string;
+  id: string;
+  label: string;
+  summary?: string;
+  children?: MentionNode[];
+  capabilities?: string[];
 }
 
 export interface TalkMessage {
