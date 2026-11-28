@@ -234,7 +234,7 @@ const nodeTypes = { workarea: GraphNodeCard, operator: GraphNodeCard, machine: G
 function ConnectionState({ state, message }: { state: string; message?: string }): ReactElement {
   return (
     <span className={`connection-pill ${statusTone(state)}`} title={message}>
-      <span className="status-dot" />
+      <span className={`status-dot ${statusTone(state)}`} />
       {statusLabel(state)}
     </span>
   );
@@ -363,7 +363,7 @@ function MaoButton({
     suppressClick.current = true;
     onDock(
       previewDockRef.current,
-      Math.max(44, Math.min(window.innerHeight - 44, current.top + event.clientY - current.startY)),
+      Math.max(30, Math.min(window.innerHeight - 30, current.top + event.clientY - current.startY)),
     );
   };
   return (
@@ -666,25 +666,24 @@ function Dashboard({
           <div className="panel-head">
             <div>
               <span className="eyebrow">WORKAREAS</span>
-              <h2>厂区</h2>
+              <div className="inline-reference-title">
+                <AskForemanButton
+                  compact
+                  title="引用全部厂区向厂长提问"
+                  reference={{ kind: "workarea", id: "factory:workareas", label: "全部厂区", summary: `${factory.nodes.length} 个厂区` }}
+                  onAsk={onAskForeman}
+                />
+                <h2>厂区</h2>
+              </div>
             </div>
-            <button className="text-button" onClick={onCompose}>
-              打开编排 <span>→</span>
-            </button>
+            <div className="compose-actions">
+              <button className="text-button" onClick={onCompose}>打开编排 <span>→</span></button>
+            </div>
           </div>
           {factory.nodes.length ? (
             <div className="workarea-list">
               {factory.nodes.map((node) => (
                 <div className="workarea-row-wrap" key={node.id}>
-                  <button className="workarea-row" onClick={() => onWorkarea(node.id)}>
-                    <span className={`status-ring ${statusTone(node.status)}`} />
-                    <span className="row-main">
-                      <strong>{node.label}</strong>
-                      <small>{display(node.metadata?.brief ?? node.metadata?.description, "现有执行图聚合")}</small>
-                    </span>
-                    <span className={`row-state ${statusTone(node.status)}`}>{statusLabel(node.status)}</span>
-                    <span className="chevron">›</span>
-                  </button>
                   <AskForemanButton
                     compact
                     reference={{
@@ -696,6 +695,15 @@ function Dashboard({
                     }}
                     onAsk={onAskForeman}
                   />
+                  <button className="workarea-row" onClick={() => onWorkarea(node.id)}>
+                    <span className={`status-ring ${statusTone(node.status)}`} />
+                    <span className="row-main">
+                      <strong>{node.label}</strong>
+                      <small>{display(node.metadata?.brief ?? node.metadata?.description, "现有执行图聚合")}</small>
+                    </span>
+                    <span className={`row-state ${statusTone(node.status)}`}>{statusLabel(node.status)}</span>
+                    <span className="chevron">›</span>
+                  </button>
                 </div>
               ))}
             </div>
@@ -708,9 +716,19 @@ function Dashboard({
           <div className="panel-head">
             <div>
               <span className="eyebrow">HUMAN BOUNDARY</span>
-              <h2>厂长边界</h2>
+              <div className="inline-reference-title">
+                <AskForemanButton
+                  compact
+                  title="引用厂长边界向厂长提问"
+                  reference={{ kind: "constitution", id: "constitution:boundary", label: "厂长边界", summary: "人、Foreman、Operator 与 Machine 的治理边界" }}
+                  onAsk={onAskForeman}
+                />
+                <h2>厂长边界</h2>
+              </div>
             </div>
-            <span className="signal good" />
+            <div className="compose-actions">
+              <span className="signal good" />
+            </div>
           </div>
           <p>人决定工厂方向。厂长管理工位和业务流程，项目只申请运行所需的密钥。</p>
           <div className="boundary-chain">
@@ -738,11 +756,19 @@ function Dashboard({
         <div className="panel-head">
           <div>
             <span className="eyebrow">RECENT ACTIVITY</span>
-            <h2>最近运行</h2>
+              <div className="inline-reference-title">
+                <AskForemanButton
+                  compact
+                  title="引用最近活动向厂长提问"
+                  reference={{ kind: "setting", id: "factory:recent-activity", label: "最近活动", summary: `${bootstrap.logs.length} 条日志，${bootstrap.assetTotal ?? bootstrap.assets.length} 项资产` }}
+                  onAsk={onAskForeman}
+                />
+                <h2>最近运行</h2>
+              </div>
           </div>
-          <button className="text-button" onClick={onCompose}>
-            进入编排
-          </button>
+          <div className="compose-actions">
+            <button className="text-button" onClick={onCompose}>进入编排</button>
+          </div>
         </div>
         <div className="recent-strip">
           <SummaryItem label="最近日志" value={`${bootstrap.logs.length} 条`} />
@@ -925,6 +951,7 @@ function HarnessConfigPanel({
   initialRuntime,
   onClose,
   onSaved,
+  onAskForeman,
 }: {
   open: boolean;
   role: string;
@@ -932,6 +959,7 @@ function HarnessConfigPanel({
   initialRuntime?: string;
   onClose: () => void;
   onSaved: (profile: HarnessProfile, foreman: Bootstrap["foreman"]) => void;
+  onAskForeman: (ref: ContextReference) => void;
 }): ReactElement | null {
   const profiles = (bootstrap.harness_profiles ?? []).filter((item) => item.role === role);
   const runtimes = bootstrap.harnesses.filter((item) => item.kind === "agent-cli" || item.roles?.includes(role));
@@ -1035,7 +1063,15 @@ function HarnessConfigPanel({
         ×
       </button>
       <span className="eyebrow">Harness 配置</span>
-      <h2>{role === "foreman" ? "配置厂长 Harness" : "配置 Operator Harness"}</h2>
+      <div className="config-panel-title">
+        <AskForemanButton
+          compact
+          title="引用当前 Harness 配置向厂长提问"
+          reference={{ kind: "harness", id: `harness:${role}:${form.runtime || "new"}`, label: `${role === "foreman" ? "厂长" : "Operator"} Harness 配置`, summary: `${form.runtime || "未选择运行器"} · ${form.model || "未填写模型"}` }}
+          onAsk={onAskForeman}
+        />
+        <h2>{role === "foreman" ? "配置厂长 Harness" : "配置 Operator Harness"}</h2>
+      </div>
       <p className="config-intro">配置连接方式和访问凭据。运行上下文压缩与对话轮数由底层 Harness 管理。</p>
       {profiles.length > 0 && (
         <label className="config-field">
@@ -1753,14 +1789,9 @@ function NodeDetail({
         ×
       </button>
       <span className="eyebrow">{operator ? "OPERATOR" : machine ? "MACHINE" : "WORKAREA"}</span>
-      <h2>{node.label}</h2>
-      <div className="detail-status">
-        <span className={`status-dot ${statusTone(node.status)}`} />
-        <strong>{statusLabel(node.status)}</strong>
-        <small>{display(metadata.recent_status, "最近状态待观测")}</small>
-      </div>
-      <div className="passive-card-actions">
+      <div className="inline-reference-title detail-title">
         <AskForemanButton
+          compact
           label={`@引用此 ${operator ? "Operator" : machine ? "Machine" : "厂区"} 向厂长提意见`}
           reference={{
             kind: node.type,
@@ -1771,6 +1802,12 @@ function NodeDetail({
           }}
           onAsk={onAskForeman}
         />
+        <h2>{node.label}</h2>
+      </div>
+      <div className="detail-status">
+        <span className={`status-dot ${statusTone(node.status)}`} />
+        <strong>{statusLabel(node.status)}</strong>
+        <small>{display(metadata.recent_status, "最近状态待观测")}</small>
       </div>
       <div className="context-line">
         <span>输入</span>
@@ -1987,7 +2024,7 @@ function ComposePage({
     : [];
 
   const renderPage = (releaseControls?: ReactNode, editor?: GraphCanvasEditor) => (
-    <section className="compose-page">
+    <section className={`compose-page ${scope === "factory" ? "factory-compose-page" : "workarea-compose-page"}`}>
       <div className="compose-head">
         <div>
           <span className="eyebrow">{scope === "factory" ? "FACTORY TOPOLOGY" : "WORKAREA TOPOLOGY"}</span>
@@ -2058,7 +2095,6 @@ function ComposePage({
               <ForemanCopilotDock
                 open={foremanOpen}
                 scopeTitle={scope === "workarea" ? graph.title : "全局工厂"}
-                scope={scope === "workarea" ? { business_system_id: graph.id } : undefined}
                 bootstrap={bootstrap}
                 talk={talk}
                 turns={foremanTurns}
@@ -2094,6 +2130,7 @@ function ComposePage({
                 initialRuntime={harnessConfigRuntime}
                 onClose={onCloseHarnessConfig}
                 onSaved={onHarnessProfileSaved}
+                onAskForeman={onAskForeman}
               />
             )}
           </>
@@ -2401,18 +2438,6 @@ function AssetsPage({
         {assets.length ? (
           assets.map((asset) => (
             <div className="asset-row-wrap" key={asset.id}>
-              <button className="asset-row" onClick={() => onOpen(asset)}>
-                <span className="breakable">
-                  <strong>{assetTitle(asset)}</strong>
-                  <small>
-                    {assetRecordLabel(asset)}
-                    {assetTitle(asset) !== asset.type && ` · ${asset.type}`}
-                  </small>
-                </span>
-                <span>{display(asset.source?.node, "暂无来源")}</span>
-                <span className={`status-badge ${asset.sealed ? "good" : "warn"}`}>{asset.sealed ? "封存" : "处理中"}</span>
-                <b>›</b>
-              </button>
               <AskForemanButton
                 compact
                 reference={{
@@ -2425,6 +2450,18 @@ function AssetsPage({
                 }}
                 onAsk={onAskForeman}
               />
+              <button className="asset-row" onClick={() => onOpen(asset)}>
+                <span className="breakable">
+                  <strong>{assetTitle(asset)}</strong>
+                  <small>
+                    {assetRecordLabel(asset)}
+                    {assetTitle(asset) !== asset.type && ` · ${asset.type}`}
+                  </small>
+                </span>
+                <span>{display(asset.source?.node, "暂无来源")}</span>
+                <span className={`status-badge ${asset.sealed ? "good" : "warn"}`}>{asset.sealed ? "封存" : "处理中"}</span>
+                <b>›</b>
+              </button>
             </div>
           ))
         ) : (
@@ -2570,18 +2607,20 @@ function LogContext({
       <div className="panel-head">
         <div>
           <span className="eyebrow">EVENT CONTEXT</span>
-          <h2>{log.kind}</h2>
+          <div className="inline-reference-title">
+            <AskForemanButton
+              compact
+              reference={{
+                kind: "event",
+                id: log.id,
+                label: `事件 ${log.kind}`,
+                summary: `${display(log.at)} · ${display(log.data)}`,
+              }}
+              onAsk={onAskForeman}
+            />
+            <h2>{log.kind}</h2>
+          </div>
         </div>
-        <AskForemanButton
-          compact
-          reference={{
-            kind: "event",
-            id: log.id,
-            label: `事件 ${log.kind}`,
-            summary: `${display(log.at)} · ${display(log.data)}`,
-          }}
-          onAsk={onAskForeman}
-        />
       </div>
       <p>{log.id}</p>
       <div className="context-line">
@@ -3030,7 +3069,9 @@ export function App(): ReactElement {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [sidebarDocking, setSidebarDocking] = useState(false);
   const [sidebarDock, setSidebarDock] = useState<"left" | "right">(initialLayout.current.sidebarDock ?? "left");
-  const [maoTop, setMaoTop] = useState(initialLayout.current.maoTop ?? Math.round(window.innerHeight * 0.5));
+  const [maoTop, setMaoTop] = useState(
+    initialLayout.current.maoTop ?? Math.max(70, window.innerHeight - 82),
+  );
   const [foremanOpen, setForemanOpen] = useState(false);
   const [talk, setTalk] = useState<TalkMessage[]>([]);
   const [references, setReferences] = useState<ContextReference[]>([]);
@@ -3616,8 +3657,9 @@ export function App(): ReactElement {
 
   const sendToForeman = async (text: string, attachedRefs?: ContextReference[]) => {
     try {
-      const refScope = attachedRefs?.find((r) => r.businessSystemId)?.businessSystemId;
-      const targetScope = activeWebScope() ?? (refScope ? { business_system_id: refScope } : undefined);
+      const referencedScopes = new Set((attachedRefs ?? []).map((reference) => reference.businessSystemId).filter(Boolean));
+      const refScope = referencedScopes.size === 1 ? [...referencedScopes][0] : undefined;
+      const targetScope = referencedScopes.size > 1 ? undefined : refScope ? { business_system_id: refScope } : activeWebScope();
       const response = await sendTalk(text, targetScope, attachedRefs);
       if (response.foremanTurn) rememberTurn(response.foremanTurn);
       setTalk((items) => (items.some((item) => item.id === response.message.id) ? items : [...items, response.message]));
@@ -3675,18 +3717,20 @@ export function App(): ReactElement {
         onToggleTheme={() => setTheme((curr) => (curr === "dark" ? "light" : "dark"))}
         onToggleForeman={() => setForemanOpen((v) => !v)}
       />
-      <MaoButton
-        dock={sidebarDock}
-        top={maoTop}
-        badgeCount={pendingActionCount}
-        onToggle={() => setSidebarOpen((value) => !value)}
-        onDock={(dock, top) => {
-          setSidebarDocking(true);
-          setSidebarDock(dock);
-          setMaoTop(top);
-          window.requestAnimationFrame(() => setSidebarDocking(false));
-        }}
-      />
+      {!sidebarOpen && (
+        <MaoButton
+          dock={sidebarDock}
+          top={maoTop}
+          badgeCount={pendingActionCount}
+          onToggle={() => setSidebarOpen((value) => !value)}
+          onDock={(dock, top) => {
+            setSidebarDocking(true);
+            setSidebarDock(dock);
+            setMaoTop(top);
+            window.requestAnimationFrame(() => setSidebarDocking(false));
+          }}
+        />
+      )}
       <TopActions
         theme={theme}
         pendingCount={pendingActionCount}
@@ -3694,7 +3738,7 @@ export function App(): ReactElement {
         onToggleTheme={() => setTheme((curr) => (curr === "dark" ? "light" : "dark"))}
         onToggleForeman={() => setForemanOpen((value) => !value)}
       />
-      <main className="app-main">
+      <main className={`app-main ${page === "compose" ? "app-main-compose" : ""}`}>
         {error && <ErrorBanner message={error} onRetry={retry} />}
         {page === "dashboard" && scopeReady && bootstrap && (
           <Dashboard
@@ -3790,6 +3834,7 @@ export function App(): ReactElement {
                   initialRuntime={harnessConfigRuntime}
                   onClose={closeHarnessConfig}
                   onSaved={updateHarnessProfile}
+                  onAskForeman={handleAskForeman}
                 />
               </div>
             )}

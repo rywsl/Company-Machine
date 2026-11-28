@@ -1,5 +1,4 @@
 import { useEffect, useMemo, useRef, useState, type ReactElement } from "react";
-import type { WebScope } from "../api";
 import type {
   Bootstrap,
   ContextReference,
@@ -127,11 +126,9 @@ export function ForemanCopilotDock({
   onSend,
   onAddReference,
   onCancel,
-  scope,
 }: {
   open: boolean;
   scopeTitle?: string;
-  scope?: WebScope;
   bootstrap: Bootstrap;
   talk: TalkMessage[];
   turns: Record<string, ForemanTurn>;
@@ -471,7 +468,7 @@ export function ForemanCopilotDock({
           placeholder="告诉 Foreman 你想让工厂完成什么（也可让我帮你修改底层配置或申请密钥）…"
           rows={3}
         />
-        {mentionQuery !== null && <MentionPicker query={mentionQuery} scope={scope} graph={bootstrap.graph.workarea ?? bootstrap.graph.factory} assets={bootstrap.assets} logs={bootstrap.logs} onSelect={selectMention} onClose={() => setMentionQuery(null)} />}
+        {mentionQuery !== null && <MentionPicker query={mentionQuery} graph={bootstrap.graph.factory} assets={bootstrap.assets} logs={bootstrap.logs} onSelect={selectMention} onClose={() => setMentionQuery(null)} />}
         </div>
         <button className="primary-button" type="submit" disabled={!text.trim() || sending}>
           {sending ? "发送中…" : "发送给 Foreman"}

@@ -87,7 +87,11 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
 export const getBootstrap = (scope?: WebScope, signal?: AbortSignal) => api<Bootstrap>(`/api/web/bootstrap?assetLimit=${PAGE_SIZE}${scopeQuery(scope)}`, { signal });
 export const getMentions = (query = "", scope?: WebScope, signal?: AbortSignal) => {
   const params = new URLSearchParams({ q: query });
-  if (scope?.business_system_id) params.set("business_system_id", scope.business_system_id);
+  if (scope?.business_system_id) {
+    params.set("scope", "workarea");
+    params.set("workarea", scope.business_system_id);
+    params.set("business_system_id", scope.business_system_id);
+  }
   if (scope?.project_id) params.set("project_id", scope.project_id);
   return api<MentionNode[]>(`/api/web/mentions?${params.toString()}`, { signal });
 };
