@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { chooseTransport, compileOperatorSandboxGrant, decodeOfficialLine, harnessCredentialVariable, harnessEndpointEnv, harnessFailureReason, harnessProcessCommand, officialAcpExecutable, officialCliInvocation, officialHarness, officialHarnesses, OfficialCliTransport, spawnOfficialProcess, supportsContainerMounts, windowsClaudeExecutable } from "../src/harness";
+import { chooseTransport, compileOperatorSandboxGrant, decodeOfficialLine, foremanContainerNetwork, harnessCredentialVariable, harnessEndpointEnv, harnessFailureReason, harnessProcessCommand, officialAcpExecutable, officialCliInvocation, officialHarness, officialHarnesses, OfficialCliTransport, spawnOfficialProcess, supportsContainerMounts, windowsClaudeExecutable } from "../src/harness";
 import { harnessEgressPlan } from "../src/harness-sandbox";
 import { AcpTransport, decodeAcpLine } from "../src/acp";
 import type { HarnessEvent, HarnessSession } from "../src/harness";
@@ -214,6 +214,21 @@ test("gives a trusted Foreman a root-only private workspace without host engine 
   }
 });
 
+test("keeps trusted Foreman containers on a network that can reach their provider", () => {
+  const image = "registry.example/foreman@sha256:" + "a".repeat(64);
+  expect(foremanContainerNetwork(image, "none")).toBe("bridge");
+  expect(foremanContainerNetwork(image, undefined)).toBe("bridge");
+  expect(foremanContainerNetwork(undefined, "none")).toBe("none");
+});
+
+test("keeps CLI containers non-interactive while preserving ACP stdin", () => {
+  const image = "registry.example/foreman@sha256:" + "a".repeat(64);
+  const cli = harnessProcessCommand(["codex"], { containerImage: image, network: "bridge", trustedForeman: true, env: {} });
+  expect(cli.command).not.toContain("-i");
+  const acp = harnessProcessCommand(["codex-acp"], { containerImage: image, network: "bridge", stdin: "pipe", trustedForeman: true, env: {} });
+  expect(acp.command).toContain("-i");
+});
+
 test("compiles an approved Operator sandbox grant into container flags and a tool manifest", async () => {
   if (process.platform !== "linux") return;
   const root = mkdtempSync(join(realpathSync(tmpdir()), "mao-operator-grant-"));
@@ -407,6 +422,17 @@ describe("official Harness boundary", () => {
       task: "build", contract: "write tests", model: "pi", cwd: "/workspace", thinkingEffort: "high",
     });
     expect(pi).not.toContain("--effort");
+  });
+
+  test("configures a custom OpenAI-compatible provider for Codex", () => {
+    const codex = officialCliInvocation(officialHarness("codex")!, {
+      task: "build", contract: "write tests", model: "gpt-6.2-sol", cwd: "/workspace",
+      env: { OPENAI_BASE_URL: "https://gateway.example/v1", OPENAI_API_KEY: "fixture-only" },
+    });
+    expect(codex).toContain("model_provider=mao_openai");
+    expect(codex).toContain('model_providers.mao_openai.base_url="https://gateway.example/v1"');
+    expect(codex).toContain('model_providers.mao_openai.wire_api="responses"');
+    expect(codex).toContain('model_providers.mao_openai.env_key="OPENAI_API_KEY"');
   });
 
   test("enables official autonomous modes only for a trusted Foreman", () => {
@@ -605,6 +631,8 @@ describe("official Harness boundary", () => {
 
   test("maps official JSONL assistant records into realtime text events", () => {
     expect(decodeOfficialLine('{"type":"assistant","message":{"content":[{"type":"text","text":"已完成"}]}}')).toMatchObject({ type: "text.delta", text: "已完成" });
+    expect(decodeOfficialLine('{"type":"item.started","item":{"type":"command_execution","command":"bun -e \\\"console.log(1)\\\""}}')).toMatchObject({ type: "tool.started", metadata: { item: { type: "command_execution" } } });
+    expect(decodeOfficialLine('{"type":"item.completed","item":{"type":"command_execution","command":"bun -e \\\"console.log(1)\\\"","exit_code":0}}')).toMatchObject({ type: "tool.finished", metadata: { item: { type: "command_execution" } } });
     expect(decodeOfficialLine('{"type":"item.completed","item":{"type":"reasoning","text":"Planning repository inspection"}}')).toMatchObject({ type: "record", text: "Planning repository inspection" });
     expect(decodeOfficialLine('{"type":"result","text":"done"}')).toMatchObject({ type: "session.finished", text: "done" });
     expect(decodeOfficialLine('{"type":"mao.secret_request","name":"VIDEO_API_KEY"}')).toMatchObject({ type: "secret.request" });

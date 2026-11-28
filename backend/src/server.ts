@@ -24,7 +24,7 @@ import { foremanCredentialAsync } from "./foreman-credentials";
 import { verifyHarness } from "./harness-verification";
 import { OperatorCoordinator, projectCredentialName, type OperatorCoordinatorOptions } from "./operator";
 import { operatorBindingView, parseOperatorBinding, resolveOperatorBinding } from "./operator-binding";
-import { harnessControlPlaneRoot, harnessEndpointEnv, inspectHarnessTransport, officialHarness, officialHarnesses as harnessDefinitions, resolveHarnessExecutable, resolveOfficialHarness, supportsContainerMounts, type HarnessDefinition, type OfficialSpawn } from "./harness";
+import { foremanContainerNetwork, harnessControlPlaneRoot, harnessEndpointEnv, inspectHarnessTransport, officialHarness, officialHarnesses as harnessDefinitions, resolveHarnessExecutable, resolveOfficialHarness, supportsContainerMounts, type HarnessDefinition, type OfficialSpawn } from "./harness";
 import type { AcpSpawn } from "./acp";
 import { validSessionTimeout } from "./harness-turn";
 import { ensureHarnessAdapter } from "./harness-adapters";
@@ -417,7 +417,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     const existingForeman = store.listHarnessProfiles().find((profile) => profile.role === "foreman");
     const autoNativeFallback = existingForeman?.verification?.reason?.includes("自动回退") === true;
     if (image && existingForeman && !existingForeman.image && (existingForeman.executionMode === "trusted_container" || autoNativeFallback)) {
-      store.saveHarnessProfile({ ...existingForeman, image, executionMode: "trusted_container", network: existingForeman.network ?? "bridge", verification: { state: "unverified", reason: "平台自动选择本机已安装的固定摘要镜像", checkedAt: store.timestamp() } });
+      store.saveHarnessProfile({ ...existingForeman, image, executionMode: "trusted_container", network: foremanContainerNetwork(image, existingForeman.network), verification: { state: "unverified", reason: "平台自动选择本机已安装的固定摘要镜像", checkedAt: store.timestamp() } });
     } else if (!image && !process.env.MAO_TRUSTED_FOREMAN_IMAGE?.trim() && existingForeman && existingForeman.executionMode === "trusted_container") {
       store.saveHarnessProfile({ ...existingForeman, runtime: existingForeman.runtime || discoverNativeForemanRuntime(), executionMode: "native_host", image: undefined, network: "none", verification: { state: "unverified", reason: "未发现可用可信容器镜像，平台自动回退到本机官方 Harness", checkedAt: store.timestamp() } });
     } else if (image && !existingForeman) {
@@ -2480,7 +2480,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         secretRef,
         image: image || undefined,
         network: image
-          ? body.network === "egress" ? "egress" : body.network === "none" ? "none" : body.role === "foreman" && executionMode === "trusted_container" ? "bridge" : "none"
+          ? body.role === "foreman" && executionMode === "trusted_container" ? "bridge" : body.network === "egress" ? "egress" : "none"
           : undefined,
         verification: { state: "pending", checkedAt: store.timestamp() },
       });

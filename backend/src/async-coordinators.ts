@@ -1,5 +1,5 @@
 import { operatorHarnessWaitReasons, type AsyncBusinessStore, type AsyncHarnessProfile, type AsyncUnitRunArtifact } from "./async-db";
-import { OfficialCliTransport, harnessAcpAvailable, harnessControlPlaneRoot, harnessCredentialVariable, harnessEndpointEnv, harnessFailureReason, requireDeclaredTransport, resolveOfficialHarness, type HarnessEvent, type OfficialSpawn, type OperatorSandboxMount } from "./harness";
+import { OfficialCliTransport, foremanContainerNetwork, harnessAcpAvailable, harnessControlPlaneRoot, harnessCredentialVariable, harnessEndpointEnv, harnessFailureReason, requireDeclaredTransport, resolveOfficialHarness, type HarnessEvent, type OfficialSpawn, type OperatorSandboxMount } from "./harness";
 import { AcpTransport, defaultAcpSpawn, withAcpFallback } from "./acp";
 import { HarnessTurn, validSessionTimeout } from "./harness-turn";
 import type { AcpSpawn } from "./acp";
@@ -401,7 +401,7 @@ export class AsyncForemanCoordinator {
         sessionBudgetUsd: profileNumber(profile, "session_budget_usd", 1),
         cwd: this.options.cwd ?? harnessControlPlaneRoot,
         containerImage: typeof profile.image === "string" ? profile.image : undefined,
-        network: profile.network === "bridge" ? "bridge" : profile.network === "egress" ? "egress" : "none",
+        network: foremanContainerNetwork(profile.image, profile.network),
         egressBaseUrl: typeof profile.base_url === "string" ? profile.base_url : undefined,
         trustedForeman: Boolean(profile.image),
         env: { ...(credential ? { [credential.variable]: credential.value } : {}), ...harnessEndpointEnv(definition, providerBase) },
@@ -427,7 +427,10 @@ export class AsyncForemanCoordinator {
             });
           }
         }
-        if (event.type === "session.failed") failure = redactForemanText(harnessFailureReason(event), credential?.value);
+        if (event.type === "session.failed") {
+          failure = redactForemanText(harnessFailureReason(event), credential?.value);
+          break;
+        }
       }
       if (session.reportedCost && !await store.recordHarnessCostReceipt("foreman", id, claimToken, session.reportedCost)) return;
       await turn.close();
@@ -816,7 +819,10 @@ export class AsyncOperatorCoordinator {
             return;
           }
         }
-        if (event.type === "session.failed") failure = harnessFailureReason(event);
+        if (event.type === "session.failed") {
+          failure = harnessFailureReason(event);
+          break;
+        }
         if (event.type === "session.finished") finished = true;
       }
       await verifyOwnership();

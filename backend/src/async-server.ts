@@ -8,7 +8,7 @@ import { executeOfflineGraphPlan, readGraphShadowCases, readGraphShadowProviderA
 import { createAsyncStorageProviders, closeAsyncStorage, type AsyncStorageFactoryOptions } from "./storage-factory";
 import type { AsyncStorageProviders } from "./storage-factory";
 import type { Artifact, BusinessConversion, Event, HarnessProfile } from "./models";
-import { harnessControlPlaneRoot, harnessEndpointEnv, inspectHarnessTransport, officialHarnesses, type HarnessDefinition } from "./harness";
+import { foremanContainerNetwork, harnessControlPlaneRoot, harnessEndpointEnv, inspectHarnessTransport, officialHarnesses, type HarnessDefinition } from "./harness";
 import { operatorBindingView, parseOperatorBinding } from "./operator-binding";
 import { ensureHarnessAdapter } from "./harness-adapters";
 
@@ -288,7 +288,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     const image = discoverTrustedForemanImage();
     const autoNativeFallback = existing?.verification && typeof existing.verification === "object" && String((existing.verification as Record<string, unknown>).reason ?? "").includes("自动回退");
     if (image && existing && !existing.image && (existing.execution_mode === "trusted_container" || autoNativeFallback)) {
-      await business.saveHarnessProfile({ ...existing, image, execution_mode: "trusted_container", network: existing.network ?? "bridge", verification: { state: "unverified", reason: "平台自动选择本机已安装的固定摘要镜像", checkedAt: business.timestamp() } });
+      await business.saveHarnessProfile({ ...existing, image, execution_mode: "trusted_container", network: foremanContainerNetwork(image, existing.network), verification: { state: "unverified", reason: "平台自动选择本机已安装的固定摘要镜像", checkedAt: business.timestamp() } });
     } else if (!image && !process.env.MAO_TRUSTED_FOREMAN_IMAGE?.trim() && existing && existing.execution_mode === "trusted_container") {
       await business.saveHarnessProfile({ ...existing, runtime: existing.runtime || discoverNativeForemanRuntime(), execution_mode: "native_host", image: undefined, network: "none", verification: { state: "unverified", reason: "未发现可用可信容器镜像，平台自动回退到本机官方 Harness", checkedAt: business.timestamp() } });
     } else if (image && !existing) {
@@ -1167,7 +1167,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           secretRef = `vault://harness/${input.role}/${definition.id}/${business.uuid()}`;
           await storage.secret.put(secretRef, apiKey);
         } else if (!secretRef && typeof existing?.secret_ref === "string") secretRef = existing.secret_ref;
-        const profile = await business.saveHarnessProfile({ ...input, runtime: definition.id, interface_type: interfaceType as HarnessInterfaceType, image, execution_mode: executionMode, base_url: baseUrl, model, secret_ref: secretRef, api_key_configured: Boolean(secretRef) });
+        const network = image && input.role === "foreman" && executionMode === "trusted_container"
+          ? "bridge"
+          : typeof input.network === "string" ? input.network : undefined;
+        const profile = await business.saveHarnessProfile({ ...input, runtime: definition.id, interface_type: interfaceType as HarnessInterfaceType, image, execution_mode: executionMode, base_url: baseUrl, model, network, secret_ref: secretRef, api_key_configured: Boolean(secretRef) });
         const adapterDefinition = officialHarnesses().find((item) => item.id === profile.runtime);
         if (adapterDefinition && process.env.NODE_ENV !== "test") void ensureHarnessAdapter(adapterDefinition, asyncRoot).catch(() => {});
         if (profile.role === "foreman" && dispatchers.foreman) {

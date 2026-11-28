@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AcpTransport, defaultAcpSpawn, withAcpFallback, type AcpSpawn } from "./acp";
-import { OfficialCliTransport, requireDeclaredTransport, harnessAcpAvailable, harnessCredentialVariable, harnessEndpointEnv, harnessFailureReason, piContainerMountRequirement, resolveOfficialHarness, supportsContainerMounts, type HarnessSession, type OfficialSpawn } from "./harness";
+import { OfficialCliTransport, foremanContainerNetwork, requireDeclaredTransport, harnessAcpAvailable, harnessCredentialVariable, harnessEndpointEnv, harnessFailureReason, piContainerMountRequirement, resolveOfficialHarness, supportsContainerMounts, type HarnessSession, type OfficialSpawn } from "./harness";
 import type { HarnessProfile } from "./models";
 import { foremanCredentialAsync, redactForemanText } from "./foreman-credentials";
 import { zcodeNativeRequirement } from "./zcode-harness";
@@ -106,7 +106,7 @@ export async function verifyHarness(profile: HarnessProfile, options: Verificati
       env,
       containerImage: profile.image,
       network: profile.role === "foreman" && profile.image
-        ? (profile.network === "none" ? "none" : "bridge")
+        ? foremanContainerNetwork(profile.image, profile.network)
         : profile.network === "egress" ? "egress" : "none",
       egressBaseUrl: credential?.baseUrl ?? profile.baseUrl,
       trustedForeman: profile.role === "foreman" && Boolean(profile.image),

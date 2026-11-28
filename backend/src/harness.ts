@@ -158,6 +158,8 @@ export interface HarnessEvent {
 export function harnessFailureReason(event: HarnessEvent): string {
   const reason = event.metadata?.reason;
   if (typeof reason === "string" && reason.trim()) return reason;
+  const message = event.metadata?.message;
+  if (typeof message === "string" && message.trim()) return message;
   const stopReason = event.metadata?.stopReason;
   if (typeof stopReason === "string" && stopReason.trim()) return `ACP stop reason: ${stopReason}`;
   const stderr = event.metadata?.stderr;
@@ -196,7 +198,7 @@ export type OfficialProcess = {
 };
 
 type SpawnOptions = Pick<HarnessSessionRequest, "cwd" | "containerImage" | "deepSeekOperatorCheckpoint" | "pullPolicy" | "network" | "egressBaseUrl" | "egressScope" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts">
-  & { env: Record<string, string>; stdout: "pipe"; stdin?: "pipe"; piModelsFile?: string; kimiConfigFile?: string; antigravitySettingsFile?: string; zcodeModel?: string; objectiveWorkerMailbox?: string; containerImageLaunch?: string };
+  & { env: Record<string, string>; stdout: "pipe"; stdin?: "pipe" | "ignore"; piModelsFile?: string; kimiConfigFile?: string; antigravitySettingsFile?: string; zcodeModel?: string; objectiveWorkerMailbox?: string; containerImageLaunch?: string };
 type HarnessRelay = Awaited<ReturnType<typeof prepareHarnessEgress>>;
 export type OfficialSpawn = (argv: string[], options: SpawnOptions) => OfficialProcess | Promise<OfficialProcess>;
 const MAX_STDERR_BYTES = 16 * 1024;
@@ -282,7 +284,9 @@ export function harnessCredentialVariable(definition: HarnessDefinition): string
   if (definition.id === "deepseek-harness") return "DEEPSEEK_API_KEY";
   if (definition.id === "kimi-code") return "KIMI_API_KEY";
   if (definition.id === "qwen-code" || definition.id === "pi" || definition.id === "zcode") return "OPENAI_API_KEY";
-  if (definition.id === "codex") return "CODEX_API_KEY";
+  // Codex CLI reads OpenAI-compatible credentials from OPENAI_API_KEY.
+  // Keep the deployment-level MAO_FOREMAN_CODEX_API_KEY source separate.
+  if (definition.id === "codex") return "OPENAI_API_KEY";
   if (definition.id === "claude-code") return "ANTHROPIC_API_KEY";
   if (definition.id === "antigravity-cli") return "GEMINI_API_KEY";
 }
@@ -316,7 +320,11 @@ export function harnessEndpointEnv(definition: HarnessDefinition, baseUrl: strin
     throw new Error("Harness Base URL must be an HTTP(S) address without credentials");
   }
   if (definition.id === "claude-code") return { ANTHROPIC_BASE_URL: baseUrl };
-  if (definition.id === "codex" || definition.id === "qwen-code") return { OPENAI_BASE_URL: baseUrl };
+  if (definition.id === "codex" || definition.id === "qwen-code") {
+    const endpoint = new URL(baseUrl);
+    if (endpoint.pathname === "" || endpoint.pathname === "/") endpoint.pathname = "/v1";
+    return { OPENAI_BASE_URL: endpoint.toString().replace(/\/$/, "") };
+  }
   // Kimi Code accepts a provider base URL. For a host-only gateway, use its
   // OpenAI-compatible `/v1` route while preserving an explicit path.
   if (definition.id === "kimi-code") {
@@ -337,8 +345,18 @@ export function officialCliInvocation(definition: HarnessDefinition, request: Ha
   const executable = resolveHarnessExecutable(definition, request.containerImage);
   if (definition.id === "codex") {
     const reasoning = request.thinkingEffort ? ["-c", `model_reasoning_effort=${JSON.stringify(request.thinkingEffort)}`] : [];
+    // Codex does not consume OPENAI_BASE_URL as a provider override. Keep the
+    // user-supplied OpenAI-compatible endpoint isolated in a named provider so
+    // the official CLI sends Responses requests to the configured gateway.
+    const provider = request.env?.OPENAI_BASE_URL ? [
+      "-c", "model_provider=mao_openai",
+      "-c", 'model_providers.mao_openai.name="MAO OpenAI-compatible"',
+      "-c", `model_providers.mao_openai.base_url=${JSON.stringify(request.env.OPENAI_BASE_URL)}`,
+      "-c", 'model_providers.mao_openai.wire_api="responses"',
+      "-c", 'model_providers.mao_openai.env_key="OPENAI_API_KEY"',
+    ] : [];
     const trust = request.trustedForeman ? ["--dangerously-bypass-approvals-and-sandbox"] : [];
-    return [executable, "exec", ...(request.resumeId ? ["resume"] : []), "--json", "--skip-git-repo-check", ...trust, ...reasoning, "--model", request.model, ...(request.resumeId ? [request.resumeId] : []), prompt];
+    return [executable, "exec", ...(request.resumeId ? ["resume"] : []), "--json", "--skip-git-repo-check", ...trust, ...provider, ...reasoning, "--model", request.model, ...(request.resumeId ? [request.resumeId] : []), prompt];
   }
   if (definition.id === "claude-code") {
     const effort = request.thinkingEffort && ["low", "medium", "high", "xhigh", "max"].includes(request.thinkingEffort)
@@ -412,10 +430,11 @@ export function decodeOfficialLine(line: string): HarnessEvent | null {
       : typeof assistantMessageEvent?.delta === "string" ? assistantMessageEvent.delta
         : typeof item?.text === "string" ? item.text : typeof record.result === "string" ? record.result : contentText;
   const assistantEventType = typeof assistantMessageEvent?.type === "string" ? assistantMessageEvent.type : "";
-  if (type === "item.completed" && item?.type !== "agent_message") {
+  if ((type === "item.started" || type === "item.completed") && item?.type !== "agent_message") {
     const itemType = typeof item?.type === "string" ? item.type : "";
+    const toolItem = itemType.includes("tool") || itemType.includes("command");
     return {
-      type: itemType.includes("tool") || itemType.includes("command") ? "tool.finished" : "record",
+      type: toolItem ? type === "item.started" ? "tool.started" : "tool.finished" : "record",
       sessionId,
       text,
       metadata: record,
@@ -663,7 +682,9 @@ export class OfficialCliTransport implements HarnessTransport {
       if (request.resumeId || request.requireSessionResume) throw new Error("Pi sessions with a custom Base URL in a container are scoped to one launch");
     }
     const process = await this.spawn(officialCliInvocation(this.definition, request), {
-      cwd: request.cwd, env: request.env ?? {}, stdout: "pipe", stdin: "pipe", containerImage: request.containerImage,
+      // The prompt is passed as a CLI argument. Keeping stdin open makes
+      // Codex wait for an additional interactive prompt indefinitely.
+      cwd: request.cwd, env: request.env ?? {}, stdout: "pipe", stdin: "ignore", containerImage: request.containerImage,
       pullPolicy: request.pullPolicy,
       ...(this.definition.id === "zcode" ? { zcodeModel: request.model } : {}),
       network: request.network, egressBaseUrl: request.egressBaseUrl, egressScope: request.egressScope,
@@ -676,7 +697,7 @@ export class OfficialCliTransport implements HarnessTransport {
 }
 
 export function harnessProcessCommand(
-  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "network" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts" | "piModelsFile" | "kimiConfigFile" | "antigravitySettingsFile" | "objectiveWorkerMailbox" | "containerImageLaunch">,
+  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "network" | "stdin" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts" | "piModelsFile" | "kimiConfigFile" | "antigravitySettingsFile" | "objectiveWorkerMailbox" | "containerImageLaunch">,
   relay?: Pick<HarnessRelay, "network" | "image">,
 ): { command: string[]; env: Record<string, string> } {
   const { command, env } = processCommand(argv, options, relay);
@@ -713,6 +734,12 @@ export function supportsContainerMounts(): boolean {
   return runtime === "podman";
 }
 
+/** Trusted Foreman containers must be able to reach the configured provider. */
+export function foremanContainerNetwork(image: string | undefined, configured?: string): "none" | "bridge" {
+  if (image) return "bridge";
+  return configured === "bridge" ? "bridge" : "none";
+}
+
 function materialMountPath(path: string) {
   if (!isAbsolute(path) || /[,\u0000-\u001f\u007f]/.test(path) || resolve(path, "..") === path) return;
   const info = statSync(path, { throwIfNoEntry: false });
@@ -720,7 +747,7 @@ function materialMountPath(path: string) {
 }
 
 function processCommand(
-  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "containerImageLaunch" | "pullPolicy" | "network" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts" | "piModelsFile" | "kimiConfigFile" | "antigravitySettingsFile" | "objectiveWorkerMailbox">,
+  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "containerImageLaunch" | "pullPolicy" | "network" | "stdin" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts" | "piModelsFile" | "kimiConfigFile" | "antigravitySettingsFile" | "objectiveWorkerMailbox">,
   relay?: Pick<HarnessRelay, "network" | "image">, containerName?: string, checkpoint?: ReturnType<typeof openDeepSeekOperatorCheckpoint>,
 ) {
   const hostEnv = ((globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {});
@@ -871,7 +898,9 @@ function processCommand(
   const engine = kiri?.argv ?? [resolvePodmanExecutable(hostEnv.MAO_PODMAN_EXECUTABLE)];
   const command = image
     ? [
-      ...engine, "run", "--rm", "-i", "--init", "--pids-limit", "256", "--tmpfs", "/tmp:rw,nosuid,size=256m",
+      // Official CLI prompts are passed as argv. ACP keeps stdin attached
+      // for JSON-RPC, while CLI sessions leave it closed.
+      ...engine, "run", "--rm", ...(options.stdin === "pipe" ? ["-i"] : []), "--init", "--pids-limit", "256", "--tmpfs", "/tmp:rw,nosuid,size=256m",
       ...workspaceTmpfs,
       "--network", relay?.network ?? (network === "none" ? "none" : "bridge"),
       ...(options.trustedForeman
