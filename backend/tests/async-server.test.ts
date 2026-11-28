@@ -80,6 +80,33 @@ test("createAsyncApp exposes Promise-only business and Foreman routes", async ()
   } finally { await app.shutdown(); rmSync(root, { recursive: true, force: true }); }
 });
 
+test("human Foreman retry requeues the failed turn and dispatches it again", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-foreman-retry-"));
+  let dispatches = 0;
+  const app = createAsyncApp({
+    root,
+    env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" },
+    dispatchers: { foreman: async () => { dispatches += 1; } },
+  });
+  try {
+    const store = await app.store;
+    const queued = await store.enqueueForemanTalk({ body: "会失败的 Foreman 轮次", metadata: {} });
+    await store.claimForemanMessage(queued.envelope.id, "failed-claim");
+    await store.failForemanMessage(queued.envelope.id, "official-harness-failed", "failed-claim");
+    const card = (await store.listHumanActionCards()).find(({ sourceRef }) => sourceRef === queued.envelope.id)!;
+    const claimed = await app.fetch(new Request(`http://localhost/api/async/human-actions/${card.id}/claim`, { method: "POST", body: JSON.stringify({ by: "tester" }) }));
+    const claim = await claimed.json() as { claimToken: string };
+    const answered = await app.fetch(new Request(`http://localhost/api/async/human-actions/${card.id}/answer`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ claim_token: claim.claimToken, answer: { action: "retry" }, by: "tester" }),
+    }));
+    expect(answered.status).toBe(200);
+    expect(await answered.json()).toMatchObject({ status: "answered", answer: { action: "retry" }, answeredBy: "tester" });
+    expect((await store.getForemanMessage(queued.envelope.id))?.status).toBe("queued");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(dispatches).toBe(1);
+  } finally { await app.shutdown(); rmSync(root, { recursive: true, force: true }); }
+});
+
 test("createAsyncApp dispatches a legacy Run through the Promise-only facade", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-async-legacy-route-"));
   const app = createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" } });

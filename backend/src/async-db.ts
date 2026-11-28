@@ -65,7 +65,7 @@ const graphRelease = (row: GraphReleaseRow) => ({
   ...(row.shadow_report ? { shadow: JSON.parse(row.shadow_report) as BusinessGraphShadowReport } : {}),
   ...(row.offline_shadow ? { offlineShadow: JSON.parse(row.offline_shadow) as OfflineGraphEvidence } : {}),
 });
-export type AsyncHarnessProfile = Record<string, unknown> & { id: string; runtime: string; role: string; model?: string; base_url?: string; image?: string; network?: string };
+export type AsyncHarnessProfile = Record<string, unknown> & { id: string; runtime: string; role: string; interface_type?: string; model?: string; base_url?: string; image?: string; network?: string };
 type ForemanExecution = {
   profile: AsyncHarnessProfile;
   credentialRef?: string;
@@ -410,7 +410,7 @@ export class AsyncBusinessStore {
         result TEXT NOT NULL DEFAULT '{}', reason TEXT, created_at TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS async_harness_profiles (
-        id TEXT PRIMARY KEY, runtime TEXT NOT NULL, role TEXT NOT NULL, base_url TEXT NOT NULL DEFAULT '',
+        id TEXT PRIMARY KEY, runtime TEXT NOT NULL, role TEXT NOT NULL, interface_type TEXT NOT NULL DEFAULT 'openai', base_url TEXT NOT NULL DEFAULT '',
         model TEXT NOT NULL, mode TEXT NOT NULL, execution_mode TEXT, image TEXT, network TEXT,
         secret_ref TEXT, settings TEXT NOT NULL DEFAULT '{}', updated_at TEXT NOT NULL
       );
@@ -487,12 +487,15 @@ export class AsyncBusinessStore {
       `ALTER TABLE human_action_cards ADD COLUMN claim_expires_at ${legacyColumnType}`,
       `ALTER TABLE action_requests ADD COLUMN correlation_id ${legacyColumnType}`,
       `ALTER TABLE action_receipts ADD COLUMN correlation_id ${legacyColumnType}`,
+      `ALTER TABLE async_harness_profiles ADD COLUMN interface_type ${this.dbDialect === "mysql" ? "VARCHAR(32)" : "TEXT"} NOT NULL DEFAULT 'openai'`,
     ]) {
       try { await this.db.exec(statement); }
       catch (error) {
         if (!isAlreadyApplied(error, "column")) throw error;
       }
     }
+    await this.db.query("UPDATE async_harness_profiles SET interface_type='anthropic' WHERE (runtime='claude-code' OR runtime LIKE '%claude%') AND (interface_type IS NULL OR interface_type='openai')").run();
+    await this.db.query("UPDATE async_harness_profiles SET interface_type='gemini' WHERE (runtime='antigravity-cli' OR runtime LIKE '%gemini%') AND (interface_type IS NULL OR interface_type='openai')").run();
     // The signal wake-up columns were added after the initial async schema.
     // Backfill deterministic keys before adding the uniqueness boundary so an
     // upgraded local database remains replay-safe.
@@ -1929,7 +1932,7 @@ export class AsyncBusinessStore {
 
   async cancelHumanActionCard(id: string, by: string): Promise<HumanActionCard | undefined> {
     const at = this.timestamp();
-    const changed = await this.db.query("UPDATE human_action_cards SET status='cancelled',answered_by=?,updated_at=? WHERE id=? AND status IN ('open','claimed')").run(by, at, id);
+    const changed = await this.db.query("UPDATE human_action_cards SET status='cancelled',claim_token=NULL,claimed_by=NULL,claim_expires_at=NULL,answer=?,answered_by=?,updated_at=? WHERE id=? AND status IN ('open','claimed')").run(json({ action: "cancel" }), by, at, id);
     if (!changed.changes) return undefined;
     const row = await this.db.query("SELECT * FROM human_action_cards WHERE id=?").get(id) as any;
     return row ? this.humanActionCardFromRow(row) : undefined;
@@ -1937,8 +1940,8 @@ export class AsyncBusinessStore {
 
   async deferHumanActionCard(id: string, claimToken: string, by: string): Promise<HumanActionCard | undefined> {
     const at = this.timestamp();
-    const changed = await this.db.query("UPDATE human_action_cards SET status='open',claim_token=NULL,claimed_by=NULL,answer=NULL,answered_by=?,updated_at=? WHERE id=? AND status='claimed' AND claim_token=?")
-      .run(by, at, id, claimToken);
+    const changed = await this.db.query("UPDATE human_action_cards SET status='open',claim_token=NULL,claimed_by=NULL,claim_expires_at=NULL,answer=?,answered_by=?,updated_at=? WHERE id=? AND status='claimed' AND claim_token=?")
+      .run(json({ action: "defer" }), by, at, id, claimToken);
     if (!changed.changes) return undefined;
     const row = await this.db.query("SELECT * FROM human_action_cards WHERE id=?").get(id) as any;
     return row ? this.humanActionCardFromRow(row) : undefined;
@@ -1948,7 +1951,7 @@ export class AsyncBusinessStore {
     const reclaimedRows = await this.db.query<{ id: string }>("SELECT id FROM human_action_cards WHERE status='claimed' AND claim_expires_at IS NOT NULL AND claim_expires_at<=? AND (expires_at IS NULL OR expires_at>?)").all(now, now);
     if (reclaimedRows.length) await this.db.query("UPDATE human_action_cards SET status='open',claim_token=NULL,claimed_by=NULL,claim_expires_at=NULL,updated_at=? WHERE status='claimed' AND claim_expires_at IS NOT NULL AND claim_expires_at<=? AND (expires_at IS NULL OR expires_at>?)").run(now, now, now);
     const expiredRows = await this.db.query<any>("SELECT * FROM human_action_cards WHERE status IN ('open','claimed') AND expires_at IS NOT NULL AND expires_at<=?").all(now);
-    if (expiredRows.length) await this.db.query("UPDATE human_action_cards SET status='expired',claim_token=NULL,claimed_by=NULL,claim_expires_at=NULL,updated_at=? WHERE status IN ('open','claimed') AND expires_at IS NOT NULL AND expires_at<=?").run(now, now);
+    if (expiredRows.length) await this.db.query("UPDATE human_action_cards SET status='expired',claim_token=NULL,claimed_by=NULL,claim_expires_at=NULL,answer=COALESCE(answer,?),answered_by=COALESCE(answered_by,'platform'),updated_at=? WHERE status IN ('open','claimed') AND expires_at IS NOT NULL AND expires_at<=?").run(json({ action: "expired" }), now, now);
     const ttl = humanActionCardTtlSeconds();
     if (ttl > 0) for (const row of expiredRows) {
       const reissueKey = `${row.idempotency_key}:expiry:${row.id}`;
@@ -2619,6 +2622,18 @@ export class AsyncBusinessStore {
     return value;
   }
 
+  async retryForemanMessage(id: string, by = "human"): Promise<ForemanEnvelope | undefined> {
+    return this.atomic(async (transaction) => {
+      const at = this.timestamp();
+      const changed = await transaction.query("UPDATE foreman_outbox SET status='queued',queued_at=?,claimed_at=NULL,started_at=NULL,last_event_at=?,completed_at=NULL,elapsed_ms=NULL,business_status='not_started',business_reason=? WHERE id=? AND status='failed'")
+        .run(at, at, `retry requested by ${by}`, id);
+      if (!changed.changes) return undefined;
+      const envelope = this.envelopeFromRow(await transaction.query("SELECT * FROM foreman_outbox WHERE id=?").get(id));
+      await this.appendEventWith(transaction, "foreman.message.requeued", { ...envelope, inboxId: id, reason: "HUMAN_RETRY", by });
+      return envelope;
+    });
+  }
+
   async authorizeBusinessRun(id: string): Promise<BusinessRun | undefined> {
     return this.atomic(async (transaction) => {
       const run = await this.lockBusinessRun(transaction, id);
@@ -2720,31 +2735,37 @@ export class AsyncBusinessStore {
   }
 
   async failForemanMessage(id: string, reason: string, claimToken?: string): Promise<ForemanEnvelope | undefined> {
-    const safeReason = redactHumanActionText(reason) ?? "official-harness-failed";
-    const at = this.timestamp();
-    const predicate = claimToken ? "id=? AND status='claimed' AND claim_token=?" : "id=? AND status IN ('queued','claimed')";
-    const params = claimToken ? [at, at, safeReason, id, claimToken] : [at, at, safeReason, id];
-    await this.db.query(`UPDATE foreman_outbox SET status='failed',completed_at=?,last_event_at=?,business_status='failed',business_reason=? WHERE ${predicate}`)
-      .run(...params);
-    const failedSignals = await this.db.query<{ id: string }>("SELECT id FROM operator_foreman_signals WHERE foreman_inbox_id=? AND requires_action=1 AND status IN ('queued','acknowledged')").all(id);
-    for (const signal of failedSignals) await this.recordActionReceipt(`action:${signal.id}`, "failed", {}, safeReason);
-    const failed = await this.getForemanMessage(id);
-    if (failed) {
-      const original = await this.getTalkMessage(failed.messageId);
-      await this.createHumanActionCard({
+    return this.atomic(async (transaction) => {
+      const safeReason = redactHumanActionText(reason) ?? "official-harness-failed";
+      const at = this.timestamp();
+      const current = await transaction.query<{ message_id: string; status: string }>(
+        "SELECT message_id,status FROM foreman_outbox WHERE id=?" + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE"),
+      ).get(id);
+      if (!current || current.status !== "claimed") return undefined;
+      const predicate = claimToken ? "id=? AND status='claimed' AND claim_token=?" : "id=? AND status='claimed'";
+      const params = claimToken ? [at, at, safeReason, id, claimToken] : [at, at, safeReason, id];
+      const changed = await transaction.query(`UPDATE foreman_outbox SET status='failed',completed_at=?,last_event_at=?,business_status='failed',business_reason=? WHERE ${predicate}`)
+        .run(...params);
+      if (!changed.changes) return undefined;
+      const failed = this.envelopeFromRow(await transaction.query("SELECT * FROM foreman_outbox WHERE id=?").get(id));
+      const original = await transaction.query<{ metadata: string }>("SELECT metadata FROM business_talk_messages WHERE id=?").get(current.message_id);
+      const metadata = parseJson(original?.metadata);
+      await this.insertHumanActionCard(transaction, {
         kind: "foreman_failed", title: "Foreman 本轮处理失败", summary: "Foreman 未能完成本轮处理", detail: safeReason,
-        businessSystemId: typeof original?.metadata.business_system_id === "string" ? original.metadata.business_system_id : undefined,
-        projectId: typeof original?.metadata.project_id === "string" ? original.metadata.project_id : undefined,
+        businessSystemId: typeof metadata.business_system_id === "string" ? metadata.business_system_id : undefined,
+        projectId: typeof metadata.project_id === "string" ? metadata.project_id : undefined,
         sourceRef: id, payload: { inbox_id: id, reason: safeReason },
         answerSchema: { type: "object", required: ["action"], properties: { action: { enum: ["retry", "acknowledge"] } } },
-        idempotencyKey: `foreman-failed:${id}`,
+        idempotencyKey: `foreman-failed:${id}:${claimToken ?? this.uuid()}`,
       });
-      await this.appendEvent("foreman.message.failed", {
+      const failedSignals = await transaction.query<{ id: string }>("SELECT id FROM operator_foreman_signals WHERE foreman_inbox_id=? AND requires_action=1 AND status IN ('queued','acknowledged')").all(id);
+      for (const signal of failedSignals) await this.recordActionReceiptIn(transaction, `action:${signal.id}`, "failed", {}, safeReason, at);
+      await this.appendEventWith(transaction, "foreman.message.failed", {
         ...failed, inboxId: id, reason: safeReason, error: safeReason,
-        businessSystemId: original?.metadata.business_system_id, projectId: original?.metadata.project_id,
+        businessSystemId: metadata.business_system_id, projectId: metadata.project_id,
       });
-    }
-    return this.getForemanMessage(id);
+      return failed;
+    });
   }
 
   async recordOperatorSignal(input: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -3238,7 +3259,7 @@ export class AsyncBusinessStore {
 
   async listHarnessProfiles(db = this.db): Promise<AsyncHarnessProfile[]> {
     const rows = await db.query("SELECT * FROM async_harness_profiles ORDER BY role,runtime,id").all();
-    return rows.map((row: any) => ({ id: row.id, runtime: row.runtime, role: row.role, base_url: row.base_url, model: row.model, mode: row.mode, execution_mode: row.execution_mode ?? undefined, image: row.image ?? undefined, network: row.network ?? undefined, api_key_configured: Boolean(row.secret_ref), ...parseJson(row.settings), updated_at: row.updated_at }));
+    return rows.map((row: any) => ({ id: row.id, runtime: row.runtime, role: row.role, interface_type: row.interface_type === "anthropic" || row.interface_type === "gemini" ? row.interface_type : "openai", base_url: row.base_url, model: row.model, mode: row.mode, execution_mode: row.execution_mode ?? undefined, image: row.image ?? undefined, network: row.network ?? undefined, api_key_configured: Boolean(row.secret_ref), ...parseJson(row.settings), updated_at: row.updated_at }));
   }
 
   async getHarnessProfileSecretRef(id: string, db = this.db): Promise<string | undefined> {
@@ -3251,12 +3272,15 @@ export class AsyncBusinessStore {
     const role = String(input.role);
     const id = typeof input.id === "string" ? input.id : `${role}:${runtime}`;
     const updatedAt = this.timestamp();
-    const existing = await this.db.query<{ secret_ref?: string }>("SELECT secret_ref FROM async_harness_profiles WHERE id=?").get(id);
+    const existing = await this.db.query<{ secret_ref?: string; interface_type?: string }>("SELECT secret_ref,interface_type FROM async_harness_profiles WHERE id=?").get(id);
     const secretRef = typeof input.secret_ref === "string" ? input.secret_ref : existing?.secret_ref ?? null;
     const settings = { ...input };
-    delete settings.runtime; delete settings.role; delete settings.base_url; delete settings.model; delete settings.mode; delete settings.execution_mode; delete settings.image; delete settings.network; delete settings.secret_ref;
-    await this.db.query(upsert(this.dbDialect, "async_harness_profiles", ["id", "runtime", "role", "base_url", "model", "mode", "execution_mode", "image", "network", "secret_ref", "settings", "updated_at"], ["id"], ["runtime", "role", "base_url", "model", "mode", "execution_mode", "image", "network", "secret_ref", "settings", "updated_at"]))
-      .run(id, runtime, role, String(input.base_url ?? ""), String(input.model ?? ""), String(input.mode ?? "session"), typeof input.execution_mode === "string" ? input.execution_mode : null, typeof input.image === "string" && input.image ? input.image : null, typeof input.network === "string" ? input.network : null, secretRef, json(settings), updatedAt);
+    delete settings.runtime; delete settings.role; delete settings.interface_type; delete settings.base_url; delete settings.model; delete settings.mode; delete settings.execution_mode; delete settings.image; delete settings.network; delete settings.secret_ref; delete settings.api_key; delete settings.api_key_profile_id;
+    const interfaceType = input.interface_type === "anthropic" || input.interface_type === "gemini"
+      ? input.interface_type
+      : existing?.interface_type === "anthropic" || existing?.interface_type === "gemini" ? existing.interface_type : "openai";
+    await this.db.query(upsert(this.dbDialect, "async_harness_profiles", ["id", "runtime", "role", "interface_type", "base_url", "model", "mode", "execution_mode", "image", "network", "secret_ref", "settings", "updated_at"], ["id"], ["runtime", "role", "interface_type", "base_url", "model", "mode", "execution_mode", "image", "network", "secret_ref", "settings", "updated_at"]))
+      .run(id, runtime, role, interfaceType, String(input.base_url ?? ""), String(input.model ?? ""), String(input.mode ?? "session"), typeof input.execution_mode === "string" ? input.execution_mode : null, typeof input.image === "string" && input.image ? input.image : null, typeof input.network === "string" ? input.network : null, secretRef, json(settings), updatedAt);
     return (await this.listHarnessProfiles()).find((profile) => profile.id === id) ?? { id, runtime, role, updated_at: updatedAt };
   }
 

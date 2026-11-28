@@ -1,5 +1,5 @@
 import { AcpTransport, defaultAcpSpawn, withAcpFallback, type AcpSpawn } from "./acp";
-import { harnessCredentialVariable, harnessEndpointEnv, OfficialCliTransport, resolveOfficialHarness, supportsLocalProjectMounts, type HarnessDefinition, type HarnessEvent, type HarnessTransport, type OfficialSpawn } from "./harness";
+import { harnessCredentialVariable, harnessEndpointEnv, OfficialCliTransport, resolveOfficialHarness, supportsContainerMounts, type HarnessDefinition, type HarnessEvent, type HarnessTransport, type OfficialSpawn } from "./harness";
 import { harnessEgressPlan } from "./harness-sandbox";
 import { FactoryError } from "./legacy/errors";
 import { HarnessTurn } from "./harness-turn";
@@ -154,7 +154,7 @@ export async function executeOfflineGraphPlan(plan: OfflineGraphPlan, options: {
       cases.push({ unitId: sample.unitId, state: "not_performed", reason: "shadow_harness_timeout" });
       continue;
     }
-    if (!binding || (!options.spawn && !options.acpSpawn && !supportsLocalProjectMounts())) {
+    if (!binding || (!options.spawn && !options.acpSpawn && !supportsContainerMounts())) {
       cases.push({ unitId: sample.unitId, state: "not_performed", reason: binding ? "local_container_unavailable" : "offline_binding_unavailable" });
       continue;
     }

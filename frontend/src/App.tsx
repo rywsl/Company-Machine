@@ -20,6 +20,7 @@ import {
   cancelBusinessRun,
   cancelForemanTurn,
   configureHarness,
+  discoverHarnessModels,
   createBusinessRun,
   createConstitutionRequest,
   dispatchBusinessRun,
@@ -37,7 +38,6 @@ import {
   retryBusinessRun,
   sendArtifactFeedback,
   sendTalk,
-  setHarnessCredential,
   submitProjectIntake,
   subscribeToEvents,
   verifyHarness,
@@ -70,6 +70,7 @@ import type {
   LayoutGraph,
   LayoutState,
   LogPageData,
+  ModelCatalog,
   OperatorBindingView,
   Page,
   Scope,
@@ -901,6 +902,7 @@ function CanvasView({
 
 type HarnessForm = {
   runtime: string;
+  interface_type: "openai" | "anthropic" | "gemini";
   base_url: string;
   model: string;
   api_key: string;
@@ -927,6 +929,9 @@ function emptyHarnessForm(
   const shared = role === "operator" ? sharedProfile : undefined;
   return {
     runtime: profile?.runtime ?? runtime,
+    interface_type: profile?.interface_type === "anthropic" || profile?.interface_type === "gemini"
+      ? profile.interface_type
+      : profile?.runtime === "claude-code" ? "anthropic" : profile?.runtime === "antigravity-cli" ? "gemini" : "openai",
     base_url: profile?.base_url ?? "",
     model: profile?.model ?? "",
     api_key: "",
@@ -974,6 +979,8 @@ function HarnessConfigPanel({
   const [savedProfile, setSavedProfile] = useState<HarnessProfile | null>(null);
   const [apiKeySource, setApiKeySource] = useState("");
   const [newVaultKey, setNewVaultKey] = useState("");
+  const [catalog, setCatalog] = useState<ModelCatalog | null>(null);
+  const [discoveringModels, setDiscoveringModels] = useState(false);
   const persistedProfile = profiles.find((item) => item.id === savedProfile?.id);
   const verification =
     (persistedProfile?.verification?.checked_at ?? "") >= (savedProfile?.verification?.checked_at ?? "")
@@ -989,6 +996,7 @@ function HarnessConfigPanel({
     setApiKeySource(current?.api_key_configured ? current.id : "");
     setNewVaultKey("");
     setMessage("");
+    setCatalog(null);
   }, [open, role, initialRuntime, sharedProfile]);
 
   if (!open) return null;
@@ -998,6 +1006,7 @@ function HarnessConfigPanel({
     setSelectedProfile(id);
     setSavedProfile(profile ?? null);
     setApiKeySource(profile?.api_key_configured ? profile.id : "");
+    setCatalog(null);
     if (profile) setForm(emptyHarnessForm(role, profile.runtime, profile, sharedProfile, bootstrap.trusted_foreman_image?.image ?? undefined));
   };
   const save = async (event: React.FormEvent) => {
@@ -1005,23 +1014,11 @@ function HarnessConfigPanel({
     setSaving(true);
     setMessage("");
     try {
-      let keyProfileId = apiKeySource || undefined;
-      if (newVaultKey.trim()) {
-        const credResult = await setHarnessCredential({
-          role: role === "foreman" ? "foreman" : "operator",
-          runtime: form.runtime,
-          value: newVaultKey.trim(),
-          model: form.model,
-          base_url: form.base_url,
-        });
-        keyProfileId = credResult.profile.id;
-        setNewVaultKey("");
-      }
-      const { api_key: _apiKey, ...safeForm } = form;
       const result = await configureHarness({
-        ...safeForm,
+        ...form,
         role,
-        api_key_profile_id: keyProfileId,
+        api_key: newVaultKey.trim() || undefined,
+        api_key_profile_id: apiKeySource || undefined,
         context: Number(form.context),
         session_timeout_s: Number(form.session_timeout_s),
         session_budget_usd: Number(form.session_budget_usd),
@@ -1031,6 +1028,7 @@ function HarnessConfigPanel({
       });
       setSavedProfile(result.profile);
       setSelectedProfile(result.profile.id);
+      setNewVaultKey("");
       setMessage("配置已保存。可以验证连通性 harness 和模型连通性。");
       onSaved(result.profile, result.foreman);
     } catch (error) {
@@ -1038,6 +1036,38 @@ function HarnessConfigPanel({
     } finally {
       setSaving(false);
     }
+  };
+  const discover = async () => {
+    if (!form.base_url.trim() || !newVaultKey.trim()) {
+      setMessage("发现模型前需要填写接口类型、Base URL 和 API Key");
+      return;
+    }
+    setDiscoveringModels(true);
+    setMessage("");
+    try {
+      const result = await discoverHarnessModels({ interface_type: form.interface_type, base_url: form.base_url.trim(), api_key: newVaultKey.trim() });
+      setCatalog(result);
+      const first = result.models[0];
+      if (first) {
+        update("model", first.id);
+        update("runtime", first.candidates[0]?.runtime ?? form.runtime);
+      }
+      setMessage(`已发现 ${result.models.length} 个模型，请选择要使用的模型`);
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "模型目录请求失败");
+    } finally {
+      setDiscoveringModels(false);
+    }
+  };
+  const selectModel = (value: string) => {
+    update("model", value);
+    const selected = catalog?.models.find((item) => item.id === value);
+    const runtime = selected?.candidates[0]?.runtime;
+    if (runtime) update("runtime", runtime);
+  };
+  const selectInterface = (value: HarnessForm["interface_type"]) => {
+    update("interface_type", value);
+    setCatalog(null);
   };
   const verify = async () => {
     if (!savedProfile) {
@@ -1088,6 +1118,14 @@ function HarnessConfigPanel({
       )}
       <form onSubmit={save}>
         <label className="config-field">
+          <span>接口类型</span>
+          <select value={form.interface_type} onChange={(event) => selectInterface(event.target.value as HarnessForm["interface_type"])}>
+            <option value="openai">OpenAI Compatible</option>
+            <option value="anthropic">Anthropic Compatible</option>
+            <option value="gemini">Gemini Compatible</option>
+          </select>
+        </label>
+        <label className="config-field">
           <span title="可选的 Harness 服务入口地址">服务地址（Base URL）</span>
           <input
             list="harness-base-urls"
@@ -1126,17 +1164,20 @@ function HarnessConfigPanel({
           />
           <small className="field-hint">密钥只写入本地 Vault，页面和日志不会显示原文。</small>
         </label>
+        <button type="button" className="secondary-button" onClick={() => void discover()} disabled={discoveringModels}>
+          {discoveringModels ? "同步模型中…" : "同步可用模型"}
+        </button>
         <label className="config-field">
           <span>模型</span>
           <input
             list="harness-models"
             value={form.model}
-            onChange={(event) => update("model", event.target.value)}
+            onChange={(event) => selectModel(event.target.value)}
             placeholder="例如 claude-sonnet-5-5"
             required
           />
           <datalist id="harness-models">
-            {models.map((item) => (
+            {(catalog?.models.map((item) => item.id) ?? models).map((item) => (
               <option key={item} value={item} />
             ))}
           </datalist>
@@ -2273,7 +2314,7 @@ function IntakePanel({
           <div><strong>本地项目文件</strong><small>{projectFiles.length ? `已选择 ${projectFiles.length} 个文件` : "拖入文件，或点击选择"}</small></div>
           <label className="secondary-button file-picker-button">选择文件<input className="visually-hidden-input" type="file" multiple onChange={(event) => chooseFiles(event.currentTarget.files)} /></label>
           <button type="button" className="secondary-button file-picker-button" onClick={() => void chooseDirectory()}>选择文件夹</button>
-          <input ref={directoryInput} className="visually-hidden-input" type="file" multiple {...({ webkitdirectory: "true", directory: "" } as Record<string, string>)} onChange={(event) => { chooseFiles(event.currentTarget.files); setLocalFolder(Array.from(event.currentTarget.files ?? [])[0]?.webkitRelativePath?.split("/")[0] ?? "本地文件夹"); }} />
+          <input ref={directoryInput} className="directory-input" type="file" multiple {...({ webkitdirectory: "true", directory: "" } as Record<string, string>)} onChange={(event) => { chooseFiles(event.currentTarget.files); setLocalFolder(Array.from(event.currentTarget.files ?? [])[0]?.webkitRelativePath?.split("/")[0] ?? "本地文件夹"); }} />
         </div>
         <label className="config-field advanced-reference-field">
           <span>已有文件引用</span>

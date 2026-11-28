@@ -22,6 +22,34 @@ const KIND_BADGE: Record<string, { label: string; tone: "warn" | "bad" | "good" 
   foreman_failed: { label: "厂长轮次异常", tone: "bad" },
 };
 
+const ACTION_LABELS: Record<string, string> = {
+  retry: "重试本轮",
+  acknowledge: "确认已知悉",
+  defer: "稍后处理",
+  configure: "配置厂长 Harness",
+  set_credential: "存入保险箱并激活 Harness",
+  provision_trusted_image: "使用可信镜像并恢复",
+  narrow_grant: "收窄为无沙箱权限",
+  deny_and_adapt_operator: "拒绝并让 Operator 改写",
+  human_policy_change: "转策略变更申请",
+  submit: "提交治理申请",
+  approve: "确认签署并立即生效",
+  reject: "驳回草案",
+  cancel: "取消事项",
+  auto_resolved: "系统自动恢复",
+  expired: "事项自动过期",
+};
+
+function humanActionLabel(card: HumanActionCard): string | undefined {
+  const answer = card.answer;
+  if (!answer || typeof answer !== "object" || Array.isArray(answer)) return undefined;
+  const action = typeof answer.action === "string" ? answer.action : undefined;
+  if (action) return ACTION_LABELS[action] ?? action;
+  const state = typeof answer.state === "string" ? answer.state : undefined;
+  if (state === "available") return "配置资源并完成验证";
+  return state;
+}
+
 export function PassiveActionCard({
   card,
   inline = false,
@@ -55,6 +83,8 @@ export function PassiveActionCard({
   const constitutionProp = card.kind === "constitution_proposal";
   const badge = KIND_BADGE[card.kind] ?? { label: card.kind, tone: "warn" as const };
   const resolved = !["open", "claimed"].includes(card.status);
+  const actionLabel = humanActionLabel(card);
+  const actionActor = card.answeredBy === "human" ? "用户" : card.answeredBy;
 
   const claim = async () => (card.claimToken ? card : claimHumanActionCard(card.id));
 
@@ -158,6 +188,13 @@ export function PassiveActionCard({
 
       <p className="passive-card-summary">{card.summary}</p>
       {card.detail && <small className="passive-card-detail">{card.detail}</small>}
+      {actionLabel && (
+        <div className="context-line human-action-resolution">
+          <span>{resolved ? "处理方式" : "最近处理"}</span>
+          <strong>{actionLabel}</strong>
+          {actionActor && <small>由 {actionActor} 处理</small>}
+        </div>
+      )}
 
       {!resolved && (secret || harnessCred) && (
         <div className="passive-card-form">

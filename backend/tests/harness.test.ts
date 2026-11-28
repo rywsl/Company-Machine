@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { chooseTransport, compileOperatorSandboxGrant, decodeOfficialLine, harnessCredentialVariable, harnessEndpointEnv, harnessProcessCommand, officialAcpExecutable, officialCliInvocation, officialHarness, officialHarnesses, OfficialCliTransport, spawnOfficialProcess, supportsLocalProjectMounts, windowsClaudeExecutable } from "../src/harness";
+import { chooseTransport, compileOperatorSandboxGrant, decodeOfficialLine, harnessCredentialVariable, harnessEndpointEnv, harnessFailureReason, harnessProcessCommand, officialAcpExecutable, officialCliInvocation, officialHarness, officialHarnesses, OfficialCliTransport, spawnOfficialProcess, supportsContainerMounts, windowsClaudeExecutable } from "../src/harness";
 import { harnessEgressPlan } from "../src/harness-sandbox";
 import { AcpTransport, decodeAcpLine } from "../src/acp";
 import type { HarnessEvent, HarnessSession } from "../src/harness";
@@ -67,6 +67,11 @@ test("retains bounded redacted stderr on an official CLI failure", async () => {
     type: "session.failed",
     metadata: { exitCode: 1, stderr: "api_key=[REDACTED]\nprovider failed" },
   }]);
+});
+
+test("uses official CLI stderr when a failure event has no structured reason", () => {
+  expect(harnessFailureReason({ type: "session.failed", metadata: { stderr: "Script not found codex" } })).toBe("Script not found codex");
+  expect(harnessFailureReason({ type: "session.failed", metadata: { stderr: "  " } })).toBe("official-harness-session-failed");
 });
 
 test("retains only the final session-matched Claude CLI cost report after reading stdout", async () => {
@@ -278,15 +283,15 @@ test("mounts only validated Operator material files on a local Linux container e
     process.env.MAO_CONTAINER_RUNTIME = "podman";
     delete process.env.CONTAINER_HOST;
     delete process.env.CONTAINER_CONNECTION;
-    expect(() => harnessProcessCommand(["codex"], { env: {}, materialFiles })).toThrow("local Linux container runtime");
+    expect(() => harnessProcessCommand(["codex"], { env: {}, materialFiles })).toThrow("local container runtime");
     const command = (files = materialFiles, foremanMailbox?: string) =>
       harnessProcessCommand(["codex"], { containerImage: image, env: {}, materialFiles: files, foremanMailbox }).command;
-    if (process.platform !== "linux") {
-      expect(() => command()).toThrow("local Linux container runtime");
+    if (!supportsContainerMounts()) {
+      expect(() => command()).toThrow("local container runtime");
       return;
     }
     process.env.CONTAINER_HOST = "ssh://remote.example";
-    expect(() => command()).toThrow("local Linux container runtime");
+    expect(() => command()).toThrow("local container runtime");
     delete process.env.CONTAINER_HOST;
     for (const runtime of ["podman", "kiri"]) {
       process.env.MAO_CONTAINER_RUNTIME = runtime;
@@ -307,7 +312,7 @@ test("mounts only validated Operator material files on a local Linux container e
     expect(() => command({ ...materialFiles, inputs: [{ index: 1, source: outputDirectory }] })).toThrow("Invalid material input mount");
     expect(() => command(materialFiles, root)).toThrow("cannot be combined with a Foreman mailbox");
     process.env.MAO_KIRI_MODE = "docker-context";
-    expect(() => command()).toThrow("local Linux container runtime");
+    expect(() => command()).toThrow("local container runtime");
   } finally {
     for (const [key, value] of Object.entries({
       MAO_CONTAINER_RUNTIME: previous.runtime, CONTAINER_HOST: previous.connection,
@@ -637,8 +642,8 @@ describe("official Harness boundary", () => {
       ["session.started", "pi-fixture"], ["record", "pi-fixture"], ["session.finished", "pi-fixture"],
     ]);
     const containerRequest = { ...request, containerImage: `pi@sha256:${"a".repeat(64)}` };
-    if (!supportsLocalProjectMounts()) {
-      await expect(transport.start(containerRequest)).rejects.toThrow("require a local Linux container runtime");
+    if (!supportsContainerMounts()) {
+      await expect(transport.start(containerRequest)).rejects.toThrow("require a local container runtime");
       return;
     }
     await expect(transport.start({ ...containerRequest, resumeId: "pi-fixture" })).rejects.toThrow("scoped to one launch");

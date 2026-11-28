@@ -202,7 +202,7 @@ export async function executeAsyncMachine(runId: string, unitRunId: string, stor
     return;
   }
   const sources = await store.listProjectSources(project.id);
-  const prepared = await prepareSources?.({ ...project, sources }, { strict: true });
+  const prepared = await prepareSources?.({ ...project, sources }, { strict: true, cloneRepositories: false });
   if (sources.length && !prepared) {
     await store.completeUnitRun(unitRun.id, "failed", [], "project-source-unavailable", claimId);
     return;
@@ -292,6 +292,12 @@ export class AsyncForemanCoordinator {
     return work;
   }
 
+  async dispatchRetry(id: string): Promise<void> {
+    const existing = this.active.get(id);
+    if (existing) await existing.catch(() => undefined);
+    await this.dispatch(id);
+  }
+
   async close(): Promise<void> {
     this.closed = true;
     await Promise.allSettled([...this.turns.values()].map((turn) => turn.close()));
@@ -330,11 +336,6 @@ export class AsyncForemanCoordinator {
     const projects = await store.listProjects();
     const projectSystem = new Map(projects.map((project) => [project.id, project.businessSystemId]));
     const systemId = typeof message?.metadata.business_system_id === "string" ? message.metadata.business_system_id : projectId ? projectSystem.get(projectId) : undefined;
-      const recordForemanFailureCard = async (reason: string) => {
-        await store.createHumanActionCard({ kind: "foreman_failed", title: "Foreman 本轮处理失败", summary: "Foreman 未能完成本轮处理", detail: reason,
-          businessSystemId: systemId, projectId, sourceRef: id, payload: { inbox_id: id, reason },
-          answerSchema: { type: "object", required: ["action"], properties: { action: { enum: ["retry", "acknowledge"] } } }, idempotencyKey: `foreman-failed:${id}` });
-      };
     const secretRef = pinned ? pinned.credentialRef : await store.getHarnessProfileSecretRef(profile.id);
     const claimToken = randomUuid();
     const claim = await store.claimForemanExecution(id, claimToken, { projectId, systemId }, profile, secretRef);
@@ -432,7 +433,6 @@ export class AsyncForemanCoordinator {
       await turn.close();
       if (failure) {
         await this.options.store.failForemanMessage(id, failure, claimToken);
-        await recordForemanFailureCard(failure);
         return;
       }
       text += redactor.finish();
@@ -451,7 +451,6 @@ export class AsyncForemanCoordinator {
       if (!this.closed) {
         const reason = redactForemanText(error instanceof Error ? error.message : String(error), credential?.value);
         await this.options.store.failForemanMessage(id, reason, claimToken);
-        await recordForemanFailureCard(reason);
       }
     } finally {
       clearInterval(lease);
@@ -695,7 +694,7 @@ export class AsyncOperatorCoordinator {
       }
       const sources = await store.listProjectSources(projectId);
       if (profile.image && sources.length) {
-        sourceMounts = await this.options.prepareSources?.({ ...project, sources }, { strict: true });
+        sourceMounts = await this.options.prepareSources?.({ ...project, sources }, { strict: true, cloneRepositories: false });
         if (!sourceMounts) throw new Error("project-source-unavailable");
       }
       const sandboxGrant = sandboxGrantFromRevision(revision);
@@ -879,6 +878,7 @@ export function createAsyncDispatchers(options: AsyncCoordinatorOptions) {
   const operator = new AsyncOperatorCoordinator(options, foreman);
   return {
     foreman: (id: string) => foreman.dispatch(id),
+    retryForeman: (id: string) => foreman.dispatchRetry(id),
     cancelForeman: (id: string) => foreman.cancel(id),
     operator: (runId: string) => operator.dispatch(runId),
     cancelRun: (runId: string) => operator.cancelRun(runId),

@@ -651,6 +651,26 @@ describe("Foreman official Harness dispatch", () => {
       expect(prompts[1]).toContain("当前问题");
     } finally { app.stop(); }
   });
+
+  test("human Foreman retry requeues the failed turn and records the selected action", async () => {
+    const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false });
+    try {
+      const message = app.store.addTalkMessage({ body: "会失败的 Foreman 轮次", metadata: {} });
+      const envelope = app.store.queueForemanMessage(message.id, message.body);
+      app.store.claimForemanMessage(envelope.id, "failed-claim");
+      app.store.failForemanMessage(envelope.id, { sessionId: "fixture-session", harness: "claude-code", reason: "official-harness-failed" }, "failed-claim");
+      const card = app.store.listHumanActionCards().find(({ sourceRef }) => sourceRef === envelope.id)!;
+      const claimed = await app.fetch(new Request(`http://localhost/api/v1/human-actions/${card.id}/claim`, { method: "POST", body: JSON.stringify({ by: "tester" }) }));
+      const claim = await claimed.json() as { claimToken: string };
+      const answered = await app.fetch(new Request(`http://localhost/api/v1/human-actions/${card.id}/answer`, {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ claim_token: claim.claimToken, answer: { action: "retry" }, by: "tester" }),
+      }));
+      expect(answered.status).toBe(200);
+      expect(await answered.json()).toMatchObject({ status: "answered", answer: { action: "retry" }, answeredBy: "tester" });
+      expect(app.store.getForemanMessage(envelope.id)?.status).toBe("queued");
+    } finally { app.stop(); }
+  });
+
   test("binds each Foreman deployment credential to its vendor profile and endpoint", () => {
     const keys = ["MAO_FOREMAN_ANTHROPIC_API_KEY", "MAO_FOREMAN_ANTHROPIC_BASE_URL", "MAO_FOREMAN_CODEX_API_KEY", "MAO_FOREMAN_CODEX_BASE_URL", "MAO_FOREMAN_KIMI_API_KEY", "MAO_FOREMAN_KIMI_BASE_URL", "MAO_FOREMAN_DEEPSEEK_API_KEY", "MAO_FOREMAN_DEEPSEEK_BASE_URL"];
     const previous = keys.map((key) => process.env[key]);

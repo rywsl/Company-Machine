@@ -7,6 +7,7 @@ export * from "./platform-contract";
 export * from "./event-bus";
 export * from "./server";
 export * from "./harness";
+export * from "./harness-interfaces";
 export * from "./acp";
 export * from "./foreman";
 export * from "./operator";
