@@ -11,7 +11,7 @@ const deploymentCredentials = {
   },
   codex: {
     key: "MAO_FOREMAN_CODEX_API_KEY", endpoint: "MAO_FOREMAN_CODEX_BASE_URL",
-    variable: "CODEX_API_KEY", base: "https://api.openai.com/v1",
+    variable: "OPENAI_API_KEY", base: "https://api.openai.com/v1",
   },
   pi: {
     key: "MAO_FOREMAN_PI_API_KEY", endpoint: "MAO_FOREMAN_PI_BASE_URL",

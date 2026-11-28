@@ -691,7 +691,7 @@ describe("Foreman official Harness dispatch", () => {
       const codex = { ...profile, runtime: "codex" };
       expect(foremanCredential(codex)).toBeUndefined();
       expect(foremanCredential({ ...codex, baseUrl: "https://approved.example/other" })).toBeUndefined();
-      expect(foremanCredential({ ...codex, baseUrl: "https://approved.example/v1/" })).toEqual({ variable: "CODEX_API_KEY", value: "codex-fixture", baseUrl: "https://approved.example/v1/" });
+      expect(foremanCredential({ ...codex, baseUrl: "https://approved.example/v1/" })).toEqual({ variable: "OPENAI_API_KEY", value: "codex-fixture", baseUrl: "https://approved.example/v1/" });
       expect(foremanCredential({ ...codex, baseUrl: "https://approved.example/v1?api_key=secret" })).toBeUndefined();
       const kimi = { ...profile, runtime: "kimi-code" };
       expect(foremanCredential(kimi)).toEqual({ variable: "KIMI_API_KEY", value: "kimi-fixture", baseUrl: "https://kimi.example/coding" });

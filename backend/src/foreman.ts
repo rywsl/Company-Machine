@@ -8,7 +8,7 @@ import type { PrepareProjectSources, PreparedProjectSources } from "./project-so
 import { foremanMailboxContract, openForemanMailbox } from "./foreman-mailbox";
 import type { RegisterRepository } from "./project-registration";
 import { AcpTransport, defaultAcpSpawn, type AcpSpawn } from "./acp";
-import { OfficialCliTransport, harnessAcpAvailable, harnessControlPlaneRoot, harnessEndpointEnv, harnessFailureReason, resolveHarnessExecutable, resolveOfficialHarness, type HarnessSessionRequest, type OfficialSpawn } from "./harness";
+import { OfficialCliTransport, foremanContainerNetwork, harnessAcpAvailable, harnessControlPlaneRoot, harnessEndpointEnv, harnessFailureReason, resolveHarnessExecutable, resolveOfficialHarness, type HarnessSessionRequest, type OfficialSpawn } from "./harness";
 import { HarnessTurn } from "./harness-turn";
 import { ForemanReplyRedactor, foremanCredentialAsync, redactForemanText } from "./foreman-credentials";
 import { writePlatformContract } from "./platform-contract";
@@ -195,6 +195,21 @@ export class ForemanCoordinator {
         return;
       }
     }
+    const credential = await foremanCredentialAsync(profile, this.options.readSecret);
+    if (profile.image && !credential && !this.options.spawn) {
+      const claimToken = randomUuid();
+      const claimed = this.options.store.claimForemanMessage(id, claimToken);
+      if (claimed) {
+        const reason = "Foreman 接口密钥未配置，无法启动受控容器会话";
+        const event = this.options.store.failForemanMessage(id, {
+          sessionId: `${definition.id}:${claimed.messageId}`,
+          harness: definition.id,
+          reason,
+        }, claimToken);
+        if (event) this.options.events.notifyCommitted(event);
+      }
+      return;
+    }
     if (this.closed) return;
     const claimToken = randomUuid();
     const claimed = this.options.store.claimForemanMessage(id, claimToken);
@@ -203,7 +218,6 @@ export class ForemanCoordinator {
     let turn = new HarnessTurn(profile.sessionTimeoutSeconds);
     const owner: ActiveForemanTurn = { turn };
     this.turns.set(id, owner);
-    const credential = await foremanCredentialAsync(profile, this.options.readSecret);
     const useAcp = definition.transportPreference === "acp" && acpAvailable;
     let mailbox: ReturnType<typeof openForemanMailbox> | undefined;
     let sourceMounts: PreparedProjectSources | undefined;
@@ -324,7 +338,7 @@ export class ForemanCoordinator {
         cwd: this.cwd,
         resumeId: attemptResumeId,
         containerImage: profile.image,
-        network: profile.image ? (profile.network === "none" ? "none" : "bridge") : profile.network === "egress" ? "egress" : "none",
+        network: foremanContainerNetwork(profile.image, profile.network),
         egressBaseUrl: credential?.baseUrl ?? profile.baseUrl,
         foremanMailbox: mailbox?.root,
         trustedForeman: Boolean(profile.image),
@@ -366,11 +380,16 @@ export class ForemanCoordinator {
           const text = event.text === undefined ? undefined : isReply ? redactor.write(event.text) : redactForemanText(event.text, credential?.value);
           if (event.type === "text.delta" && event.text) receivedDelta = true;
           if (event.type === "tool.started" || event.type === "tool.finished" || event.type === "record" || event.type === "secret.request") sideEffect = true;
-          if (event.type === "session.failed") failure = text || redactForemanText(harnessFailureReason(event), credential?.value);
-          const retryableFailure = event.type === "session.failed" && Boolean(attemptResumeId) && !sideEffect && !reply.trim();
+          const failedEvent = event.type === "session.failed";
+          if (failedEvent) failure = text || redactForemanText(harnessFailureReason(event), credential?.value);
+          const retryableFailure = failedEvent && Boolean(attemptResumeId) && !sideEffect && !reply.trim();
           const meta = event.metadata && typeof event.metadata === "object" && !Array.isArray(event.metadata) ? event.metadata as Record<string, unknown> : undefined;
           const updateMeta = meta?.update && typeof meta.update === "object" && !Array.isArray(meta.update) ? meta.update as Record<string, unknown> : undefined;
-          const toolName = [updateMeta?.title, updateMeta?.toolName, updateMeta?.name, updateMeta?.kind, meta?.toolName, meta?.tool, meta?.name]
+          const itemMeta = meta?.item && typeof meta.item === "object" && !Array.isArray(meta.item) ? meta.item as Record<string, unknown> : undefined;
+          const command = [itemMeta?.command, itemMeta?.cmd]
+            .find((candidate): candidate is string => typeof candidate === "string" && candidate.trim().length > 0);
+          const toolName = [updateMeta?.title, updateMeta?.toolName, updateMeta?.name, updateMeta?.kind, meta?.toolName, meta?.tool, meta?.name,
+            itemMeta?.name, command ? `命令: ${command}` : undefined, itemMeta?.type ? `Harness: ${String(itemMeta.type)}` : undefined]
             .find((candidate): candidate is string => typeof candidate === "string" && candidate.trim().length > 0);
           const toolCallId = [updateMeta?.toolCallId, updateMeta?.id, meta?.toolCallId, meta?.callId]
             .find((candidate): candidate is string => typeof candidate === "string" && candidate.trim().length > 0);
@@ -380,6 +399,7 @@ export class ForemanCoordinator {
             ...(toolName ? { toolName: redactForemanText(toolName, credential?.value).slice(0, 160) } : {}),
             ...(toolCallId ? { toolCallId: redactForemanText(toolCallId, credential?.value).slice(0, 120) } : {}),
             ...(toolStatus ? { toolStatus: redactForemanText(toolStatus, credential?.value).slice(0, 64) } : {}),
+            ...(failedEvent ? { reason: redactForemanText(harnessFailureReason(event), credential?.value).slice(0, 400) } : {}),
           };
           if (!retryableFailure) {
             const sessionType = `foreman.session.${event.type}`;
@@ -397,7 +417,7 @@ export class ForemanCoordinator {
               this.options.events.publish(sessionType, payload);
             }
           }
-          if (event.type === "session.finished" && reply.trim()) break;
+          if (failedEvent || event.type === "session.finished" && reply.trim()) break;
         }
         const finalDelta = redactor.finish();
         if (finalDelta) {
