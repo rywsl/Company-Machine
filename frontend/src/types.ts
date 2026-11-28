@@ -559,6 +559,8 @@ export interface MentionNode {
   id: string;
   label: string;
   summary?: string;
+  businessSystemId?: string;
+  projectId?: string;
   children?: MentionNode[];
   capabilities?: string[];
 }
