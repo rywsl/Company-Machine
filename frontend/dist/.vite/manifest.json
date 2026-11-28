@@ -26,7 +26,7 @@
     "name": "rolldown-runtime"
   },
   "index.html": {
-    "file": "assets/index-Bg7fZTwn.js",
+    "file": "assets/index-Vs7xPh6o.js",
     "name": "index",
     "src": "index.html",
     "isEntry": true,
@@ -36,7 +36,7 @@
       "_react-vendor-BHgRd556.js"
     ],
     "css": [
-      "assets/index-DxDyc7Yp.css"
+      "assets/index-44o0xDc1.css"
     ]
   }
 }

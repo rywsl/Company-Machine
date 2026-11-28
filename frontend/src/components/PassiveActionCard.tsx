@@ -50,6 +50,8 @@ function humanActionLabel(card: HumanActionCard): string | undefined {
   return state;
 }
 
+type BusyAction = "answer" | "retry" | "cancel" | "evidence" | "runtime" | "adapter";
+
 export function PassiveActionCard({
   card,
   inline = false,
@@ -70,7 +72,8 @@ export function PassiveActionCard({
   const [baseUrlInput, setBaseUrlInput] = useState(typeof card.payload.base_url === "string" ? card.payload.base_url : "");
   const [commentInput, setCommentInput] = useState("");
   const [showPassword, setShowPassword] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [busyAction, setBusyAction] = useState<BusyAction | null>(null);
+  const [cancelledLocally, setCancelledLocally] = useState(false);
   const [feedback, setFeedback] = useState("");
   const [evidence, setEvidence] = useState<HumanActionEvidence | null>(null);
 
@@ -82,14 +85,15 @@ export function PassiveActionCard({
   const constitutionReq = card.kind === "constitution_request";
   const constitutionProp = card.kind === "constitution_proposal";
   const badge = KIND_BADGE[card.kind] ?? { label: card.kind, tone: "warn" as const };
-  const resolved = !["open", "claimed"].includes(card.status);
-  const actionLabel = humanActionLabel(card);
-  const actionActor = card.answeredBy === "human" ? "用户" : card.answeredBy;
+  const resolved = cancelledLocally || !["open", "claimed"].includes(card.status);
+  const actionLabel = cancelledLocally ? ACTION_LABELS.cancel : humanActionLabel(card);
+  const actionActor = cancelledLocally ? "用户" : card.answeredBy === "human" ? "用户" : card.answeredBy;
 
   const claim = async () => (card.claimToken ? card : claimHumanActionCard(card.id));
 
   const submitAnswer = async (answerPayload: Record<string, unknown>) => {
-    setBusy(true);
+    const action: BusyAction = answerPayload.action === "retry" ? "retry" : "answer";
+    setBusyAction(action);
     setFeedback("");
     try {
       const claimed = await claim();
@@ -101,20 +105,22 @@ export function PassiveActionCard({
     } catch (error) {
       setFeedback(error instanceof Error ? error.message : "操作未通过校验，请核对后重试");
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
 
   const handleCancel = async () => {
-    setBusy(true);
+    setBusyAction("cancel");
     setFeedback("");
     try {
       await cancelHumanActionCard(card.id);
-      await onChanged();
+      setCancelledLocally(true);
+      setFeedback("事项已取消。");
+      void onChanged().catch(() => undefined);
     } catch (error) {
       setFeedback(error instanceof Error ? error.message : "无法取消该事项");
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
 
@@ -123,19 +129,19 @@ export function PassiveActionCard({
       setEvidence(null);
       return;
     }
-    setBusy(true);
+    setBusyAction("evidence");
     setFeedback("");
     try {
       setEvidence(await getHumanActionEvidence(card.id));
     } catch (error) {
       setFeedback(error instanceof Error ? error.message : "证据读取失败");
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
 
   const handleQuickInstallAdapter = async (runtimeId: string) => {
-    setBusy(true);
+    setBusyAction("adapter");
     setFeedback("");
     try {
       const res = await installHarnessAdapter(runtimeId);
@@ -144,12 +150,12 @@ export function PassiveActionCard({
     } catch (error) {
       setFeedback(error instanceof Error ? error.message : "ACP 适配器安装失败");
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
 
   const handleQuickWakeRuntime = async () => {
-    setBusy(true);
+    setBusyAction("runtime");
     setFeedback("");
     try {
       const res = await ensureRuntime();
@@ -158,7 +164,7 @@ export function PassiveActionCard({
     } catch (error) {
       setFeedback(error instanceof Error ? error.message : "容器运行时唤醒失败");
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
 
@@ -166,7 +172,7 @@ export function PassiveActionCard({
     <article className={`passive-card ${inline ? "is-inline" : ""} ${resolved ? "is-resolved" : ""}`} data-card-kind={card.kind}>
       <div className="passive-card-head">
         <div className="passive-card-title-group">
-          <span className={`status-badge ${resolved ? "good" : badge.tone}`}>{resolved ? `已处理 (${card.status})` : badge.label}</span>
+          <span className={`status-badge ${resolved ? "good" : badge.tone}`}>{resolved ? `已处理 (${cancelledLocally ? "cancelled" : card.status})` : badge.label}</span>
           {onAskForeman && (
             <AskForemanButton
               compact
@@ -211,6 +217,11 @@ export function PassiveActionCard({
               <label className="config-field">
                 <span title="可选的 Harness 服务入口地址">服务地址（可选网关）</span>
                 <input
+                  name="project-service-base-url"
+                  autoComplete="off"
+                  data-form-type="other"
+                  data-lpignore="true"
+                  data-1p-ignore="true"
                   value={baseUrlInput}
                   placeholder="默认官方地址"
                   onChange={(e) => setBaseUrlInput(e.target.value)}
@@ -223,8 +234,13 @@ export function PassiveActionCard({
             <div className="password-input-row">
               <input
                 type={showPassword ? "text" : "password"}
+                name="project-secret-value"
                 value={inputValue}
-                autoComplete="off"
+                autoComplete="new-password"
+                data-form-type="other"
+                data-lpignore="true"
+                data-1p-ignore="true"
+                data-bwignore="true"
                 placeholder="sk-... / 凭据明文不会进入聊天或日志"
                 onChange={(e) => setInputValue(e.target.value)}
               />
@@ -273,10 +289,10 @@ export function PassiveActionCard({
             <button
               type="button"
               className="primary-button"
-              disabled={!inputValue.trim() || busy}
+              disabled={!inputValue.trim() || busyAction !== null}
               onClick={() => void submitAnswer({ value: inputValue })}
             >
-              {busy ? "验证并写入中…" : "写入保险箱并验证恢复"}
+              {busyAction === "answer" ? "验证并写入中…" : "写入保险箱并验证恢复"}
             </button>
           )}
 
@@ -284,7 +300,7 @@ export function PassiveActionCard({
             <button
               type="button"
               className="primary-button"
-              disabled={!inputValue.trim() || busy}
+              disabled={!inputValue.trim() || busyAction !== null}
               onClick={() =>
                 void submitAnswer({
                   value: inputValue,
@@ -293,7 +309,7 @@ export function PassiveActionCard({
                 })
               }
             >
-              {busy ? "绑定中…" : "存入保险箱并激活 Harness"}
+              {busyAction === "answer" ? "绑定中…" : "存入保险箱并激活 Harness"}
             </button>
           )}
 
@@ -302,15 +318,15 @@ export function PassiveActionCard({
               <button
                 type="button"
                 className="primary-button"
-                disabled={busy}
+                disabled={busyAction !== null}
                 onClick={() => {
                   void submitAnswer({ action: "configure" }).then(() => onConfigureForeman?.());
                 }}
               >
                 配置厂长 Harness
               </button>
-              <button type="button" className="secondary-button" disabled={busy} onClick={() => void handleQuickWakeRuntime()}>
-                一键唤醒容器运行时
+              <button type="button" className="secondary-button" disabled={busyAction !== null} onClick={() => void handleQuickWakeRuntime()}>
+                {busyAction === "runtime" ? "唤醒中…" : "一键唤醒容器运行时"}
               </button>
               {onOpenSettings && (
                 <button type="button" className="text-button" onClick={() => onOpenSettings("runtime")}>
@@ -322,12 +338,12 @@ export function PassiveActionCard({
 
           {failed && (
             <>
-              <button type="button" className="primary-button" disabled={busy} onClick={() => void submitAnswer({ action: "retry" })}>
-                {busy ? "重试中…" : "重试本轮"}
+              <button type="button" className="primary-button" disabled={busyAction !== null} onClick={() => void submitAnswer({ action: "retry" })}>
+                {busyAction === "retry" ? "重试中…" : "重试本轮"}
               </button>
               {typeof card.payload.reason === "string" && card.payload.reason.includes("acp") && typeof card.payload.harness === "string" && (
-                <button type="button" className="secondary-button" disabled={busy} onClick={() => void handleQuickInstallAdapter(String(card.payload.harness))}>
-                  安装官方 ACP 适配器
+                <button type="button" className="secondary-button" disabled={busyAction !== null} onClick={() => void handleQuickInstallAdapter(String(card.payload.harness))}>
+                  {busyAction === "adapter" ? "安装中…" : "安装官方 ACP 适配器"}
                 </button>
               )}
               {onConfigureForeman && (
@@ -343,18 +359,18 @@ export function PassiveActionCard({
               <button
                 type="button"
                 className="primary-button"
-                disabled={!inputValue.trim() || busy}
+                disabled={!inputValue.trim() || busyAction !== null}
                 onClick={() => void submitAnswer({ action: "provision_trusted_image", image: inputValue.trim() })}
               >
-                {busy ? "配置中…" : "使用镜像并恢复"}
+                {busyAction === "answer" ? "配置中…" : "使用镜像并恢复"}
               </button>
-              <button type="button" className="secondary-button" disabled={busy} onClick={() => void submitAnswer({ action: "narrow_grant", grant: {} })}>
+              <button type="button" className="secondary-button" disabled={busyAction !== null} onClick={() => void submitAnswer({ action: "narrow_grant", grant: {} })}>
                 收窄为无沙箱权限
               </button>
-              <button type="button" className="text-button" disabled={busy} onClick={() => void submitAnswer({ action: "deny_and_adapt_operator" })}>
+              <button type="button" className="text-button" disabled={busyAction !== null} onClick={() => void submitAnswer({ action: "deny_and_adapt_operator" })}>
                 拒绝并让 Operator 改写
               </button>
-              <button type="button" className="text-button" disabled={busy} onClick={() => void submitAnswer({ action: "human_policy_change" })}>
+              <button type="button" className="text-button" disabled={busyAction !== null} onClick={() => void submitAnswer({ action: "human_policy_change" })}>
                 转策略变更申请
               </button>
             </>
@@ -365,15 +381,15 @@ export function PassiveActionCard({
               <button
                 type="button"
                 className="primary-button"
-                disabled={busy}
+                disabled={busyAction !== null}
                 onClick={() => void submitAnswer({ action: "approve", ...(commentInput.trim() ? { comment: commentInput.trim() } : {}) })}
               >
-                {busy ? "签署中…" : "确认签署并立即生效"}
+                {busyAction === "answer" ? "签署中…" : "确认签署并立即生效"}
               </button>
               <button
                 type="button"
                 className="secondary-button"
-                disabled={busy}
+                disabled={busyAction !== null}
                 onClick={() => void submitAnswer({ action: "reject", ...(commentInput.trim() ? { comment: commentInput.trim() } : {}) })}
               >
                 驳回草案
@@ -385,7 +401,7 @@ export function PassiveActionCard({
             <button
               type="button"
               className="primary-button"
-              disabled={busy}
+              disabled={busyAction !== null}
               onClick={() => void submitAnswer({ action: "submit", option: card.payload.option ?? "change_policy", comment: card.payload.comment })}
             >
               提交治理申请
@@ -396,25 +412,25 @@ export function PassiveActionCard({
             <button
               type="button"
               className="text-button"
-              disabled={busy}
+              disabled={busyAction !== null}
               onClick={() => void submitAnswer({ action: unavailable || failed ? "acknowledge" : "defer" })}
             >
               稍后处理
             </button>
           )}
-          <button type="button" className="text-button" disabled={busy} onClick={() => void handleEvidence()}>
-            {evidence ? "收起证据 ▴" : "查看证据 ▾"}
+          <button type="button" className="text-button" disabled={busyAction !== null} onClick={() => void handleEvidence()}>
+            {busyAction === "evidence" ? "读取证据中…" : evidence ? "收起证据 ▴" : "查看证据 ▾"}
           </button>
-          <button type="button" className="text-button" disabled={busy} onClick={() => void handleCancel()}>
-            取消事项
+          <button type="button" className="text-button" disabled={busyAction !== null} onClick={() => void handleCancel()}>
+            {busyAction === "cancel" ? "取消中…" : "取消事项"}
           </button>
         </div>
       )}
 
       {resolved && (
         <div className="passive-card-actions">
-          <button type="button" className="text-button" disabled={busy} onClick={() => void handleEvidence()}>
-            {evidence ? "收起证据 ▴" : "查看证据 ▾"}
+          <button type="button" className="text-button" disabled={busyAction !== null} onClick={() => void handleEvidence()}>
+            {busyAction === "evidence" ? "读取证据中…" : evidence ? "收起证据 ▴" : "查看证据 ▾"}
           </button>
         </div>
       )}
@@ -561,8 +577,13 @@ export function PassiveSecretRequestCard({
           <div className="password-input-row">
             <input
               type="password"
+              name="project-secret-value"
               value={value}
-              autoComplete="off"
+              autoComplete="new-password"
+              data-form-type="other"
+              data-lpignore="true"
+              data-1p-ignore="true"
+              data-bwignore="true"
               placeholder={`输入 ${secret.key} 的值（直写本地保险箱）`}
               onChange={(e) => setValue(e.target.value)}
             />

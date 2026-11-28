@@ -71,6 +71,7 @@ import type {
   LayoutState,
   LogPageData,
   ModelCatalog,
+  ModelCatalogEntry,
   OperatorBindingView,
   Page,
   Scope,
@@ -981,6 +982,9 @@ function HarnessConfigPanel({
   const [newVaultKey, setNewVaultKey] = useState("");
   const [catalog, setCatalog] = useState<ModelCatalog | null>(null);
   const [discoveringModels, setDiscoveringModels] = useState(false);
+  const [modelPickerOpen, setModelPickerOpen] = useState(false);
+  const [modelQuery, setModelQuery] = useState("");
+  const modelPickerRef = useRef<HTMLDivElement | null>(null);
   const persistedProfile = profiles.find((item) => item.id === savedProfile?.id);
   const verification =
     (persistedProfile?.verification?.checked_at ?? "") >= (savedProfile?.verification?.checked_at ?? "")
@@ -997,7 +1001,18 @@ function HarnessConfigPanel({
     setNewVaultKey("");
     setMessage("");
     setCatalog(null);
+    setModelPickerOpen(false);
+    setModelQuery("");
   }, [open, role, initialRuntime, sharedProfile]);
+
+  useEffect(() => {
+    if (!modelPickerOpen) return;
+    const closePicker = (event: MouseEvent) => {
+      if (modelPickerRef.current && !modelPickerRef.current.contains(event.target as globalThis.Node)) setModelPickerOpen(false);
+    };
+    document.addEventListener("mousedown", closePicker);
+    return () => document.removeEventListener("mousedown", closePicker);
+  }, [modelPickerOpen]);
 
   if (!open) return null;
   const update = (key: keyof HarnessForm, value: string) => setForm((current) => ({ ...current, [key]: value }));
@@ -1007,6 +1022,8 @@ function HarnessConfigPanel({
     setSavedProfile(profile ?? null);
     setApiKeySource(profile?.api_key_configured ? profile.id : "");
     setCatalog(null);
+    setModelPickerOpen(false);
+    setModelQuery("");
     if (profile) setForm(emptyHarnessForm(role, profile.runtime, profile, sharedProfile, bootstrap.trusted_foreman_image?.image ?? undefined));
   };
   const save = async (event: React.FormEvent) => {
@@ -1061,6 +1078,8 @@ function HarnessConfigPanel({
   };
   const selectModel = (value: string) => {
     update("model", value);
+    setModelQuery("");
+    setModelPickerOpen(false);
     const selected = catalog?.models.find((item) => item.id === value);
     const runtime = selected?.candidates[0]?.runtime;
     if (runtime) update("runtime", runtime);
@@ -1087,6 +1106,16 @@ function HarnessConfigPanel({
   };
   const baseUrls = Array.from(new Set(profiles.map((item) => item.base_url).filter(Boolean)));
   const models = Array.from(new Set(profiles.map((item) => item.model).filter(Boolean)));
+  const modelOptions: ModelCatalogEntry[] = catalog?.models ?? models.map((id) => ({
+    id,
+    displayName: id,
+    interfaceType: form.interface_type,
+    candidates: [],
+  }));
+  const normalizedModelQuery = modelQuery.trim().toLowerCase();
+  const filteredModelOptions = normalizedModelQuery
+    ? modelOptions.filter((item) => `${item.displayName} ${item.id}`.toLowerCase().includes(normalizedModelQuery))
+    : modelOptions;
   return (
     <aside className="detail-panel harness-config-panel">
       <button className="icon-button" onClick={onClose} aria-label="关闭 Harness 配置">
@@ -1116,7 +1145,7 @@ function HarnessConfigPanel({
           </select>
         </label>
       )}
-      <form onSubmit={save}>
+      <form onSubmit={save} autoComplete="off">
         <label className="config-field">
           <span>接口类型</span>
           <select value={form.interface_type} onChange={(event) => selectInterface(event.target.value as HarnessForm["interface_type"])}>
@@ -1128,6 +1157,11 @@ function HarnessConfigPanel({
         <label className="config-field">
           <span title="可选的 Harness 服务入口地址">服务地址（Base URL）</span>
           <input
+            name="harness-base-url"
+            autoComplete="off"
+            data-form-type="other"
+            data-lpignore="true"
+            data-1p-ignore="true"
             list="harness-base-urls"
             value={form.base_url}
             onChange={(event) => update("base_url", event.target.value)}
@@ -1157,8 +1191,13 @@ function HarnessConfigPanel({
           <span>主动写入 API Key</span>
           <input
             type="password"
+            name="harness-api-key"
             value={newVaultKey}
-            autoComplete="off"
+            autoComplete="new-password"
+            data-form-type="other"
+            data-lpignore="true"
+            data-1p-ignore="true"
+            data-bwignore="true"
             onChange={(e) => setNewVaultKey(e.target.value)}
             placeholder="填写则自动加密写入 Vault 并绑定此配置"
           />
@@ -1167,21 +1206,52 @@ function HarnessConfigPanel({
         <button type="button" className="secondary-button" onClick={() => void discover()} disabled={discoveringModels}>
           {discoveringModels ? "同步模型中…" : "同步可用模型"}
         </button>
-        <label className="config-field">
+        <div className="config-field">
           <span>模型</span>
-          <input
-            list="harness-models"
-            value={form.model}
-            onChange={(event) => selectModel(event.target.value)}
-            placeholder="例如 claude-sonnet-5-5"
-            required
-          />
-          <datalist id="harness-models">
-            {(catalog?.models.map((item) => item.id) ?? models).map((item) => (
-              <option key={item} value={item} />
-            ))}
-          </datalist>
-        </label>
+          <div className={`model-picker ${modelPickerOpen ? "is-open" : ""}`} ref={modelPickerRef}>
+            <div className="model-picker-control">
+              <input
+                role="combobox"
+                aria-expanded={modelPickerOpen}
+                aria-controls="harness-model-options"
+                value={form.model}
+                onFocus={() => { setModelQuery(""); setModelPickerOpen(true); }}
+                onChange={(event) => { update("model", event.target.value); setModelQuery(event.target.value); setModelPickerOpen(true); }}
+                placeholder="例如 claude-sonnet-5-5"
+                required
+              />
+              <button type="button" aria-label="展开模型列表" onClick={() => { setModelQuery(""); setModelPickerOpen((current) => !current); }}>
+                {modelPickerOpen ? "⌃" : "⌄"}
+              </button>
+            </div>
+            {modelPickerOpen && (
+              <div className="model-picker-menu" id="harness-model-options" role="listbox">
+                <div className="model-picker-summary">
+                  <strong>{filteredModelOptions.length}</strong> / {modelOptions.length} 个模型可用
+                </div>
+                {filteredModelOptions.length > 0 ? filteredModelOptions.map((item) => (
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={form.model === item.id}
+                    className={`model-picker-option ${form.model === item.id ? "is-selected" : ""}`}
+                    key={item.id}
+                    onClick={() => selectModel(item.id)}
+                  >
+                    <span className="model-picker-option-main">
+                      <strong>{item.displayName || item.id}</strong>
+                      <code>{item.id}</code>
+                    </span>
+                    <span className="model-picker-option-meta">
+                      {item.candidates.length > 0 ? item.candidates.map((candidate) => candidate.runtime).join(" · ") : item.interfaceType}
+                    </span>
+                  </button>
+                )) : <div className="model-picker-empty">没有匹配的模型</div>}
+              </div>
+            )}
+          </div>
+          <small className="field-hint">已发现 {modelOptions.length} 个模型，可搜索模型 ID 或显示名称。</small>
+        </div>
         <div className="context-note">项目缺少密钥时，Foreman 会创建项目资源请求并在此处显示状态。</div>
         <details className="config-advanced">
           <summary>
@@ -1985,20 +2055,11 @@ function ComposePage({
   graph,
   scope,
   layout,
-  foremanOpen,
   selected,
-  talk,
-  foremanTurns,
-  foremanActivity,
-  references,
-  onRemoveReference,
-  onClearReferences,
   onAskForeman,
   runRevision,
-  onCancelTalk,
   harnessConfigRole,
   harnessConfigRuntime,
-  onToggleForeman,
   onBack,
   onLayout,
   onSelect,
@@ -2008,8 +2069,6 @@ function ComposePage({
   onBindingSaved,
   onCloseHarnessConfig,
   onHarnessProfileSaved,
-  onSendTalk,
-  onOpenSecret,
   onOpenAsset,
   onOpenSettings,
   onRefresh,
@@ -2022,20 +2081,11 @@ function ComposePage({
   graph: Graph;
   scope: Scope;
   layout: LayoutState;
-  foremanOpen: boolean;
   selected: GraphNode | null;
-  talk: TalkMessage[];
-  foremanTurns: Record<string, ForemanTurn>;
-  foremanActivity: Record<string, string>;
-  references: ContextReference[];
-  onRemoveReference: (id: string, kind: string) => void;
-  onClearReferences: () => void;
   onAskForeman: (ref: ContextReference) => void;
   runRevision: number;
-  onCancelTalk: (id: string) => Promise<void>;
   harnessConfigRole: "operator" | "foreman" | null;
   harnessConfigRuntime: string;
-  onToggleForeman: () => void;
   onBack: () => void;
   onLayout: (graph: Graph, nodes: FlowNode[], viewport: Viewport) => void;
   onSelect: (node: GraphNode | null) => void;
@@ -2045,8 +2095,6 @@ function ComposePage({
   onBindingSaved: (unitId: string, binding: OperatorBindingView) => void;
   onCloseHarnessConfig: () => void;
   onHarnessProfileSaved: (profile: HarnessProfile, foreman: Bootstrap["foreman"]) => void;
-  onSendTalk: (text: string, refs?: ContextReference[]) => Promise<void>;
-  onOpenSecret: (request: SecretRecord) => void;
   onOpenAsset: (asset: AssetRecord) => void;
   onOpenSettings: (section?: string) => void;
   onRefresh: () => Promise<void>;
@@ -2132,27 +2180,6 @@ function ComposePage({
         />
         {!editor && (
           <>
-            {foremanOpen && (
-              <ForemanCopilotDock
-                open={foremanOpen}
-                scopeTitle={scope === "workarea" ? graph.title : "全局工厂"}
-                bootstrap={bootstrap}
-                talk={talk}
-                turns={foremanTurns}
-                activity={Object.values(foremanActivity).at(-1) ?? ""}
-                references={references}
-                onRemoveReference={onRemoveReference}
-                onClearReferences={onClearReferences}
-                onAddReference={onAskForeman}
-                onCancel={onCancelTalk}
-                onConfigureForeman={onConfigureForeman}
-                onOpenSettings={onOpenSettings}
-                onRefresh={onRefresh}
-                onClose={onToggleForeman}
-                onSend={onSendTalk}
-                onOpenSecret={onOpenSecret}
-              />
-            )}
             {selected && !harnessConfigRole && (
               <NodeDetail
                 node={selected}
@@ -2827,7 +2854,17 @@ function SecretDrawer({
         <form className="secret-form" onSubmit={submit}>
           <label className="config-field">
             <span>填写这项项目密钥</span>
-            <input type="password" value={value} onChange={(event) => setValue(event.target.value)} autoComplete="off" />
+                <input
+                  type="password"
+                  name="project-secret-value"
+                  value={value}
+                  autoComplete="new-password"
+                  data-form-type="other"
+                  data-lpignore="true"
+                  data-1p-ignore="true"
+                  data-bwignore="true"
+                  onChange={(event) => setValue(event.target.value)}
+                />
           </label>
           <button className="primary-button" type="submit" disabled={!value || saving}>
             {saving ? "写入中…" : "写入保险箱"}
@@ -3636,11 +3673,12 @@ export function App(): ReactElement {
   const openForemanConfig = () => {
     setPage("compose");
     returnFactory();
-    setForemanOpen(true);
+    setForemanOpen(false);
     setHarnessConfigRuntime(bootstrap?.foreman.runtime ?? "");
     setHarnessConfigRole("foreman");
   };
   const openOperatorConfig = (runtime?: string) => {
+    setForemanOpen(false);
     setHarnessConfigRuntime(runtime ?? "");
     setHarnessConfigRole("operator");
   };
@@ -3655,7 +3693,11 @@ export function App(): ReactElement {
     setSettingsSection(section);
     setPage("settings");
   };
-  const closeHarnessConfig = () => setHarnessConfigRole(null);
+  const closeHarnessConfig = () => {
+    const role = harnessConfigRole;
+    setHarnessConfigRole(null);
+    if (role === "foreman") setForemanOpen(true);
+  };
 
   const handleAskForeman = useCallback((ref: ContextReference) => {
     setReferences((current) =>
@@ -3811,20 +3853,11 @@ export function App(): ReactElement {
             graph={activeGraph}
             scope={scope}
             layout={layout}
-            foremanOpen={foremanOpen}
             selected={selectedNode}
-            talk={[...talk, ...Object.values(liveReplies)]}
-            foremanTurns={foremanTurns}
-            foremanActivity={foremanActivity}
-            references={references}
-            onRemoveReference={handleRemoveReference}
-            onClearReferences={handleClearReferences}
             onAskForeman={handleAskForeman}
             runRevision={runRevision}
-            onCancelTalk={cancelTalk}
             harnessConfigRole={harnessConfigRole}
             harnessConfigRuntime={harnessConfigRuntime}
-            onToggleForeman={() => setForemanOpen((value) => !value)}
             onBack={returnFactory}
             onLayout={updateGraphLayout}
             onSelect={setSelected}
@@ -3834,8 +3867,6 @@ export function App(): ReactElement {
             onBindingSaved={updateOperatorNode}
             onCloseHarnessConfig={closeHarnessConfig}
             onHarnessProfileSaved={updateHarnessProfile}
-            onSendTalk={sendToForeman}
-            onOpenSecret={setActiveSecret}
             onOpenAsset={setActiveAsset}
             onOpenSettings={openSettingsSection}
             onRefresh={retry}
@@ -3896,8 +3927,8 @@ export function App(): ReactElement {
         {!error && (!scopeReady || (page === "compose" && !activeGraph)) && <EmptyState text="正在读取当前范围…" />}
       </main>
 
-      {/* Global Foreman Copilot Drawer when invoked outside the compose canvas */}
-      {page !== "compose" && foremanOpen && bootstrap && (
+      {/* Persistent Foreman Copilot Drawer shared by the dashboard and compose pages */}
+      {foremanOpen && bootstrap && (
         <div className="global-foreman-overlay">
           <ForemanCopilotDock
             open={foremanOpen}
@@ -3914,6 +3945,12 @@ export function App(): ReactElement {
             onOpenSecret={setActiveSecret}
             onOpenSettings={openSettingsSection}
             onRefresh={retry}
+            onClearAllCards={() => {
+              for (const card of bootstrap.human_action_cards ?? []) {
+                if (card.status === "open" || card.status === "claimed") dismissedActionCards.current.add(card.id);
+              }
+              setActiveActionCardId(null);
+            }}
             onClose={() => setForemanOpen(false)}
             onSend={sendToForeman}
             onCancel={cancelTalk}

@@ -507,7 +507,7 @@ export function SettingsPage({
 
         <details className="detail-collapse" open={initialSection === "harness"}>
           <summary>底层直配：向 Vault 保险箱写入或轮换官方 Harness API Key（免环境变量重启）</summary>
-          <form className="floor-form" onSubmit={handleSaveCredential}>
+          <form className="floor-form" onSubmit={handleSaveCredential} autoComplete="off">
             <div className="config-grid">
               <label className="config-field">
                 <span>目标角色</span>
@@ -532,7 +532,16 @@ export function SettingsPage({
               </label>
               <label className="config-field">
                 <span>自定义 Base URL（可选）</span>
-                <input value={credBaseUrl} onChange={(e) => setCredBaseUrl(e.target.value)} placeholder="留空使用官方默认地址" />
+                <input
+                  name="harness-base-url"
+                  autoComplete="off"
+                  data-form-type="other"
+                  data-lpignore="true"
+                  data-1p-ignore="true"
+                  value={credBaseUrl}
+                  onChange={(e) => setCredBaseUrl(e.target.value)}
+                  placeholder="留空使用官方默认地址"
+                />
               </label>
             </div>
             <label className="config-field">
@@ -540,8 +549,13 @@ export function SettingsPage({
               <div className="password-input-row">
                 <input
                   type="password"
+                  name="harness-api-key"
                   value={credValue}
-                  autoComplete="off"
+                  autoComplete="new-password"
+                  data-form-type="other"
+                  data-lpignore="true"
+                  data-1p-ignore="true"
+                  data-bwignore="true"
                   placeholder="输入对应官方 Harness 的 API Key…"
                   onChange={(e) => setCredValue(e.target.value)}
                 />
