@@ -137,9 +137,6 @@ export function PassiveActionCard({
       <div className="passive-card-head">
         <div className="passive-card-title-group">
           <span className={`status-badge ${resolved ? "good" : badge.tone}`}>{resolved ? `已处理 (${card.status})` : badge.label}</span>
-          <strong>{card.title}</strong>
-        </div>
-        <div className="passive-card-tools">
           {onAskForeman && (
             <AskForemanButton
               compact
@@ -154,7 +151,9 @@ export function PassiveActionCard({
               onAsk={onAskForeman}
             />
           )}
+          <strong>{card.title}</strong>
         </div>
+        <div className="passive-card-tools" />
       </div>
 
       <p className="passive-card-summary">{card.summary}</p>
@@ -483,24 +482,24 @@ export function PassiveSecretRequestCard({
           <span className={`status-badge ${secret.configured ? "good" : "warn"}`}>
             {secret.configured ? "已就绪" : sourceTool ? "待准备宿主工具" : "项目需要配置资源"}
           </span>
+          {onAskForeman && (
+            <AskForemanButton
+              compact
+              reference={{
+                kind: "setting",
+                id: secret.id,
+                label: `项目资源 ${secret.key}`,
+                summary: secret.request?.purpose ?? secret.usage_scope,
+                projectId: secret.request?.project_id,
+              }}
+              onAsk={onAskForeman}
+            />
+          )}
           <strong>
             {secret.request?.project_name ? `${secret.request.project_name} · ` : ""}
             {secret.key}
           </strong>
         </div>
-        {onAskForeman && (
-          <AskForemanButton
-            compact
-            reference={{
-              kind: "setting",
-              id: secret.id,
-              label: `项目资源 ${secret.key}`,
-              summary: secret.request?.purpose ?? secret.usage_scope,
-              projectId: secret.request?.project_id,
-            }}
-            onAsk={onAskForeman}
-          />
-        )}
       </div>
       {secret.request?.purpose && <p className="passive-card-summary">{secret.request.purpose}</p>}
       {secret.agent_generated_checks && secret.agent_generated_checks.length > 0 && (

@@ -3,7 +3,15 @@ import { getMentions } from "../api";
 import type { WebScope } from "../api";
 import type { AssetRecord, ContextReference, Graph, EventRecord, MentionNode } from "../types";
 
-type MentionTreeNode = { ref: ContextReference; children?: MentionTreeNode[] };
+type MentionTreeNode = {
+  ref: ContextReference;
+  children?: MentionTreeNode[];
+  capabilities?: string[];
+};
+
+function nodeKey(node: MentionTreeNode): string {
+  return `${node.ref.kind}:${node.ref.id}`;
+}
 
 function nodeMatches(node: MentionTreeNode, query: string): boolean {
   if (!query) return true;
@@ -11,18 +19,57 @@ function nodeMatches(node: MentionTreeNode, query: string): boolean {
   return text.includes(query) || Boolean(node.children?.some((child) => nodeMatches(child, query)));
 }
 
-function renderNode(node: MentionTreeNode, onSelect: (ref: ContextReference) => void, query: string, depth = 0): ReactElement {
+function hasMatchingChild(node: MentionTreeNode, query: string): boolean {
+  return Boolean(query && node.children?.some((child) => nodeMatches(child, query)));
+}
+
+function renderNode(
+  node: MentionTreeNode,
+  onSelect: (ref: ContextReference) => void,
+  query: string,
+  expanded: Set<string>,
+  onToggle: (key: string) => void,
+  depth = 0,
+): ReactElement {
   if (!nodeMatches(node, query)) return <></>;
-  return <div className="mention-tree-node" key={`${node.ref.kind}:${node.ref.id}`} style={{ marginLeft: depth * 10 }}>
-    <button type="button" className="mention-option" role="option" onClick={() => onSelect(node.ref)}>
-      <span className="mention-kind">{node.ref.kind}</span><strong>{node.ref.label}</strong><small>{node.ref.summary || ""}</small>
-    </button>
-    {node.children?.map((child) => renderNode(child, onSelect, query, depth + 1))}
-  </div>;
+  const key = nodeKey(node);
+  const branch = Boolean(node.children?.length);
+  const open = branch && (expanded.has(key) || hasMatchingChild(node, query));
+  const selectable = node.capabilities?.includes("ask") || node.capabilities?.includes("inspect");
+  return (
+    <div className="mention-tree-node" key={key} style={{ marginLeft: depth * 10 }}>
+      <div className={`mention-option-row ${branch ? "is-branch" : "is-leaf"}`}>
+        {branch ? (
+          <button
+            type="button"
+            className="mention-expand"
+            aria-label={open ? `收起 ${node.ref.label}` : `展开 ${node.ref.label}`}
+            aria-expanded={open}
+            onClick={() => onToggle(key)}
+          >
+            {open ? "⌄" : "›"}
+          </button>
+        ) : <span className="mention-expand-spacer" />}
+        <button
+          type="button"
+          className="mention-option"
+          role="option"
+          aria-selected={false}
+          onClick={() => (selectable ? onSelect(node.ref) : branch ? onToggle(key) : undefined)}
+        >
+          <span className="mention-kind">{node.ref.kind}</span>
+          <strong>{node.ref.label}</strong>
+          {(!branch || open) && <small>{node.ref.summary || ""}</small>}
+        </button>
+      </div>
+      {open && node.children?.map((child) => renderNode(child, onSelect, query, expanded, onToggle, depth + 1))}
+    </div>
+  );
 }
 
 export function MentionPicker({ query, scope, graph, assets, logs, onSelect, onClose }: { query: string; scope?: WebScope; graph?: Graph | null; assets: AssetRecord[]; logs: EventRecord[]; onSelect: (ref: ContextReference) => void; onClose: () => void }): ReactElement {
   const [remoteTree, setRemoteTree] = useState<MentionTreeNode[]>([]);
+  const [expanded, setExpanded] = useState<Set<string>>(new Set());
   useEffect(() => {
     const controller = new AbortController();
     void getMentions(query, scope, controller.signal)
@@ -30,44 +77,82 @@ export function MentionPicker({ query, scope, graph, assets, logs, onSelect, onC
       .catch(() => { if (!controller.signal.aborted) setRemoteTree([]); });
     return () => controller.abort();
   }, [query, scope?.business_system_id, scope?.project_id]);
-  const localTree = useMemo(() => {
-    const roots: MentionTreeNode[] = [];
-    if (graph) {
-      const root: MentionTreeNode = { ref: { kind: "workarea", id: graph.id, label: graph.title, summary: "当前范围" }, children: [] };
-      const byId = new Map<string, MentionTreeNode>();
-      for (const node of graph.nodes) {
-        const item = { ref: { kind: node.type, id: node.id, label: node.label, summary: String(node.metadata?.brief ?? node.status ?? "") }, children: [] };
-        byId.set(node.id, item);
-        root.children?.push(item);
-      }
-      for (const edge of graph.edges) {
-        const source = byId.get(edge.source);
-        const target = byId.get(edge.target);
-        if (source && target) {
-          source.children = source.children ?? [];
-          source.children.push(target);
-          root.children = root.children?.filter((item) => item !== target);
-        }
-      }
-      roots.push(root);
-    }
-    if (assets.length) roots.push({ ref: { kind: "assets", id: "assets", label: "资产与物料", summary: "当前范围内可引用的输入和输出" }, children: assets.slice(0, 30).map((asset) => ({ ref: { kind: asset.record_type ?? "artifact", id: asset.id, label: assetTitle(asset), summary: asset.summary ?? asset.description } })) });
-    if (logs.length) roots.push({ ref: { kind: "logs", id: "logs", label: "运行日志", summary: "最近的运行、Foreman 和边界事件" }, children: logs.slice(-20).reverse().map((log) => ({ ref: { kind: "log", id: log.id, label: log.kind, summary: log.at } })) });
-    return roots;
-  }, [assets, graph, logs]);
+
+  const localTree = useMemo(() => buildLocalTree(graph, assets, logs), [assets, graph, logs]);
   const tree = remoteTree.length ? remoteTree : localTree;
   const normalized = query.trim().toLowerCase();
-  return <div className="mention-picker" role="listbox" aria-label="选择要引用的对象">
-    <div className="mention-picker-head"><strong>引用对象</strong><button type="button" className="icon-button" onClick={onClose} aria-label="关闭引用选择">×</button></div>
-    <div className="mention-picker-tree">{tree.some((item) => nodeMatches(item, normalized)) ? tree.map((item) => renderNode(item, onSelect, normalized)) : <div className="empty-state">没有匹配的对象</div>}</div>
-  </div>;
+  const toggle = (key: string) => setExpanded((current) => {
+    const next = new Set(current);
+    if (next.has(key)) next.delete(key); else next.add(key);
+    return next;
+  });
+
+  return (
+    <div className="mention-picker" role="listbox" aria-label="选择要引用的对象">
+      <div className="mention-picker-head">
+        <div><strong>引用对象</strong><small>输入关键词筛选，展开后读取记录</small></div>
+        <button type="button" className="icon-button" onClick={onClose} aria-label="关闭引用选择">×</button>
+      </div>
+      <div className="mention-picker-tree">
+        {tree.some((item) => nodeMatches(item, normalized))
+          ? tree.map((item) => renderNode(item, onSelect, normalized, expanded, toggle))
+          : <div className="empty-state">没有匹配的对象</div>}
+      </div>
+    </div>
+  );
 }
 
 function toTreeNode(node: MentionNode): MentionTreeNode {
   return {
-    ref: { kind: node.kind, id: node.id, label: node.label, summary: node.summary },
+    ref: { kind: node.kind, id: node.id, label: node.label, summary: node.summary, businessSystemId: node.businessSystemId, projectId: node.projectId },
+    capabilities: node.capabilities,
     children: node.children?.map(toTreeNode),
   };
+}
+
+function buildLocalTree(graph: Graph | null | undefined, assets: AssetRecord[], logs: EventRecord[]): MentionTreeNode[] {
+  const roots: MentionTreeNode[] = [];
+  if (graph) {
+    const byId = new Map<string, MentionTreeNode>();
+    const children: MentionTreeNode[] = [];
+    for (const node of graph.nodes) {
+      const item: MentionTreeNode = {
+        ref: { kind: node.type, id: node.id, label: node.label, summary: String(node.metadata?.brief ?? node.status ?? "") },
+        capabilities: ["ask", "inspect"],
+        children: [],
+      };
+      byId.set(node.id, item);
+      children.push(item);
+    }
+    for (const edge of graph.edges) {
+      const source = byId.get(edge.source);
+      const target = byId.get(edge.target);
+      if (source && target) {
+        source.children?.push(target);
+        const index = children.indexOf(target);
+        if (index >= 0) children.splice(index, 1);
+      }
+    }
+    roots.push({
+      ref: { kind: "workarea", id: graph.id, label: graph.title, summary: "当前范围" },
+      capabilities: ["ask", "inspect"],
+      children: [{ ref: { kind: "group", id: `${graph.id}:topology`, label: "执行拓扑", summary: "按连接展开工位记录" }, children, capabilities: ["search"] }],
+    });
+  }
+  const artifacts = assets.filter((asset) => asset.record_type !== "material");
+  const materials = assets.filter((asset) => asset.record_type === "material");
+  const assetNode = (asset: AssetRecord): MentionTreeNode => ({
+    ref: { kind: asset.record_type ?? "artifact", id: asset.ref ?? asset.id, label: assetTitle(asset), summary: asset.summary ?? asset.description },
+    capabilities: ["ask", "inspect"],
+  });
+  const assetGroups = [
+    artifacts.length ? { ref: { kind: "group", id: "assets:artifacts", label: "成品产物", summary: "已封存或正在生成的产物记录" }, capabilities: ["search"], children: artifacts.map(assetNode) } : null,
+    materials.length ? { ref: { kind: "group", id: "assets:materials", label: "输入物料", summary: "运行输入和上游物料记录" }, capabilities: ["search"], children: materials.map(assetNode) } : null,
+  ].filter(Boolean) as MentionTreeNode[];
+  if (assetGroups.length) roots.push({ ref: { kind: "assets", id: "assets", label: "资产与物料", summary: "当前范围内可引用的输入和输出" }, capabilities: ["search"], children: assetGroups });
+  const logNodes: MentionTreeNode[] = logs.slice(-50).reverse().map((log) => ({ ref: { kind: "log", id: log.id, label: log.kind, summary: log.at }, capabilities: ["ask", "inspect"] }));
+  if (logNodes.length) roots.push({ ref: { kind: "logs", id: "logs", label: "运行日志", summary: "最近的运行和边界事件" }, capabilities: ["search", "inspect"], children: [{ ref: { kind: "group", id: "logs:recent", label: "最近事件", summary: "展开后读取日志记录" }, capabilities: ["search"], children: logNodes }] });
+  return roots;
 }
 
 function assetTitle(asset: AssetRecord): string { return asset.title?.trim() || asset.summary?.trim() || asset.type; }
