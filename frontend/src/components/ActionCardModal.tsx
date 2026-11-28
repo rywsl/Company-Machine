@@ -35,7 +35,11 @@ export function ActionCardModal({
           <PassiveActionCard
             card={card}
             inline
-            onChanged={async () => { await onChanged(); onClose(); }}
+            onChanged={() => {
+              onClose();
+              void onChanged().catch(() => undefined);
+              return Promise.resolve();
+            }}
             onConfigureForeman={onConfigureForeman}
             onOpenSettings={onOpenSettings}
             onAskForeman={onAskForeman}

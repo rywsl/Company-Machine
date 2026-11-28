@@ -63,6 +63,10 @@ function orderTalkMessages(messages: TalkMessage[], turns: Record<string, Forema
     .slice(-40);
 }
 
+function talkMessageKey(message: TalkMessage, index: number): string {
+  return message.id ?? `${message.role}:${message.createdAt ?? message.at ?? index}:${index}`;
+}
+
 export interface TurnTraceStep {
   id: string;
   kind: "tool" | "mailbox" | "session";
@@ -122,6 +126,7 @@ export function ForemanCopilotDock({
   onOpenSecret,
   onOpenSettings,
   onRefresh,
+  onClearAllCards,
   onClose,
   onSend,
   onAddReference,
@@ -140,6 +145,7 @@ export function ForemanCopilotDock({
   onOpenSecret: (request: SecretRecord) => void;
   onOpenSettings: (section?: string) => void;
   onRefresh: () => Promise<void>;
+  onClearAllCards?: () => void;
   onClose: () => void;
   onSend: (text: string, refs?: ContextReference[]) => Promise<void>;
   onAddReference: (ref: ContextReference) => void;
@@ -151,6 +157,26 @@ export function ForemanCopilotDock({
   const [clock, setClock] = useState(() => Date.now());
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const [attachments, setAttachments] = useState<File[]>([]);
+  const [clearMenuOpen, setClearMenuOpen] = useState(false);
+  const [confirmClearAll, setConfirmClearAll] = useState(false);
+  const [hiddenMessageIds, setHiddenMessageIds] = useState<Set<string>>(() => {
+    try {
+      const stored = window.localStorage.getItem(`mao.foreman.hidden.${scopeTitle ?? "global"}`);
+      const values = stored ? JSON.parse(stored) : [];
+      return new Set(Array.isArray(values) ? values.filter((value): value is string => typeof value === "string") : []);
+    } catch {
+      return new Set();
+    }
+  });
+  const [hiddenCardIds, setHiddenCardIds] = useState<Set<string>>(() => {
+    try {
+      const stored = window.localStorage.getItem(`mao.foreman.hidden-cards.${scopeTitle ?? "global"}`);
+      const values = stored ? JSON.parse(stored) : [];
+      return new Set(Array.isArray(values) ? values.filter((value): value is string => typeof value === "string") : []);
+    } catch {
+      return new Set();
+    }
+  });
   const talkListRef = useRef<HTMLDivElement | null>(null);
   const attachmentInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -161,6 +187,24 @@ export function ForemanCopilotDock({
   }, [open]);
 
   const orderedTalk = useMemo(() => orderTalkMessages(talk, turns), [talk, turns]);
+  useEffect(() => {
+    try {
+      const stored = window.localStorage.getItem(`mao.foreman.hidden.${scopeTitle ?? "global"}`);
+      const values = stored ? JSON.parse(stored) : [];
+      setHiddenMessageIds(new Set(Array.isArray(values) ? values.filter((value): value is string => typeof value === "string") : []));
+    } catch {
+      setHiddenMessageIds(new Set());
+    }
+  }, [scopeTitle]);
+  useEffect(() => {
+    try {
+      const stored = window.localStorage.getItem(`mao.foreman.hidden-cards.${scopeTitle ?? "global"}`);
+      const values = stored ? JSON.parse(stored) : [];
+      setHiddenCardIds(new Set(Array.isArray(values) ? values.filter((value): value is string => typeof value === "string") : []));
+    } catch {
+      setHiddenCardIds(new Set());
+    }
+  }, [scopeTitle]);
   const tracesByInbox = useMemo(() => collectTurnTraces(bootstrap.logs), [bootstrap.logs]);
 
   useEffect(() => {
@@ -192,14 +236,16 @@ export function ForemanCopilotDock({
         : runtimeState === "native_unverified"
           ? chatReady ? "可对话" : "等待能力验证"
           : profile && !profile.api_key_configured
-            ? "等待项目资源"
+            ? "等待接口密钥"
             : chatReady
               ? "可对话"
               : "待配置";
 
   const pendingSecrets = bootstrap.secrets.filter((item) => item.request?.id && !item.configured);
   const firstRequest = pendingSecrets[0];
-  const openCards = (bootstrap.human_action_cards ?? []).filter((c) => c.status === "open" || c.status === "claimed");
+  const openCards = (bootstrap.human_action_cards ?? []).filter((c) =>
+    (c.status === "open" || c.status === "claimed") && !hiddenCardIds.has(c.id),
+  );
 
   const cancel = async (id: string) => {
     setCancelling(id);
@@ -212,7 +258,7 @@ export function ForemanCopilotDock({
 
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
-    if ((!text.trim() && attachments.length === 0) || sending) return;
+    if (!chatReady || (!text.trim() && attachments.length === 0) || sending) return;
     setSending(true);
     try {
       const attachmentNote = attachments.length
@@ -280,6 +326,54 @@ export function ForemanCopilotDock({
     }
   }
 
+  const failedInboxIds = new Set(Object.values(turns).filter((turn) => turn.status === "failed").map((turn) => turn.id));
+  const failedMessageIds = new Set(
+    orderedTalk
+      .map((message, index) => {
+        const inboxId = talkInboxId(message, turns);
+        return inboxId && failedInboxIds.has(inboxId) ? talkMessageKey(message, index) : undefined;
+      })
+      .filter((value): value is string => Boolean(value)),
+  );
+  const visibleTalk = orderedTalk.filter((message, index) => !hiddenMessageIds.has(talkMessageKey(message, index)));
+  const clearMessages = (mode: "all" | "failed") => {
+    if (mode === "all") {
+      setConfirmClearAll(true);
+      setClearMenuOpen(false);
+      return;
+    }
+    const ids = [...failedMessageIds];
+    if (!ids.length) {
+      setClearMenuOpen(false);
+      return;
+    }
+    setHiddenMessageIds((current) => {
+      const next = new Set(current);
+      ids.forEach((id) => next.add(id));
+      try { window.localStorage.setItem(`mao.foreman.hidden.${scopeTitle ?? "global"}`, JSON.stringify([...next])); } catch { /* local view can still be cleared for this render */ }
+      return next;
+    });
+    setClearMenuOpen(false);
+  };
+  const confirmClearAllMessages = () => {
+    const messageIds = orderedTalk.map(talkMessageKey);
+    const cardIds = (bootstrap.human_action_cards ?? [])
+      .filter((card) => card.status === "open" || card.status === "claimed")
+      .map((card) => card.id);
+    setHiddenMessageIds((current) => {
+      const next = new Set([...current, ...messageIds]);
+      try { window.localStorage.setItem(`mao.foreman.hidden.${scopeTitle ?? "global"}`, JSON.stringify([...next])); } catch { /* keep the in-memory view cleared */ }
+      return next;
+    });
+    setHiddenCardIds((current) => {
+      const next = new Set([...current, ...cardIds]);
+      try { window.localStorage.setItem(`mao.foreman.hidden-cards.${scopeTitle ?? "global"}`, JSON.stringify([...next])); } catch { /* keep the in-memory cards cleared */ }
+      return next;
+    });
+    onClearAllCards?.();
+    setConfirmClearAll(false);
+  };
+
   return (
     <aside className="foreman-panel" aria-label="厂长对话面板">
       <div className="foreman-context-bar">
@@ -293,9 +387,22 @@ export function ForemanCopilotDock({
           <span className="eyebrow">FOREMAN COPILOT</span>
           <h2>厂长</h2>
         </div>
-        <button className="icon-button" onClick={onClose} aria-label="关闭厂长对话">
-          ×
-        </button>
+        <div className="foreman-panel-head-actions">
+          <div className="foreman-clear-menu-wrap">
+            <button type="button" className="text-button" onClick={() => setClearMenuOpen((open) => !open)} aria-expanded={clearMenuOpen} aria-haspopup="menu">
+              清空消息
+            </button>
+            {clearMenuOpen && (
+              <div className="foreman-clear-menu" role="menu">
+                <button type="button" role="menuitem" onClick={() => clearMessages("all")}>清空全部消息</button>
+                <button type="button" role="menuitem" onClick={() => clearMessages("failed")}>只清空失败信息</button>
+              </div>
+            )}
+          </div>
+          <button className="icon-button" onClick={onClose} aria-label="关闭厂长对话">
+            ×
+          </button>
+        </div>
       </div>
 
       <div className="foreman-harness">
@@ -348,8 +455,8 @@ export function ForemanCopilotDock({
       )}
 
       <div className="talk-list" ref={talkListRef}>
-        {orderedTalk.length ? (
-          orderedTalk.map((item, index) => {
+        {visibleTalk.length ? (
+          visibleTalk.map((item, index) => {
             const human = item.role === "human" || item.role === "user";
             const historicalOrphan = item.metadata?.historical_orphan === true || item.metadata?.historicalOrphan === true;
             const inboxId = talkInboxId(item, turns);
@@ -417,7 +524,7 @@ export function ForemanCopilotDock({
                   />
                 ))}
 
-                {turn?.cancellable && (foremanTurnStatus[turn.status]?.rank ?? 2) < 2 && (
+                {human && turn?.cancellable && (foremanTurnStatus[turn.status]?.rank ?? 2) < 2 && (
                   <button
                     type="button"
                     className="text-button"
@@ -451,7 +558,7 @@ export function ForemanCopilotDock({
         {openCards
           .filter((card) => {
             const ref = card.sourceRef ?? (typeof card.payload.inbox_id === "string" ? card.payload.inbox_id : undefined);
-            return !ref || !orderedTalk.some((msg) => msg.role !== "user" && msg.role !== "human" && talkInboxId(msg, turns) === ref);
+            return !ref || !visibleTalk.some((msg) => msg.role !== "user" && msg.role !== "human" && talkInboxId(msg, turns) === ref);
           })
           .slice(0, 3)
           .map((card) => (
@@ -492,9 +599,10 @@ export function ForemanCopilotDock({
           <div className="talk-input-wrap">
             <textarea
               value={text}
+              disabled={!chatReady}
               onChange={(event) => handleTextChange(event.target.value)}
               onKeyDown={handleInputKeyDown}
-              placeholder="和 Foreman 一起工作"
+              placeholder={chatReady ? "和 Foreman 一起工作" : "先配置 Foreman 的接口密钥"}
               rows={3}
             />
             {mentionQuery !== null && <MentionPicker query={mentionQuery} graph={bootstrap.graph.factory} assets={bootstrap.assets} logs={bootstrap.logs} onSelect={selectMention} onClose={() => setMentionQuery(null)} />}
@@ -505,6 +613,7 @@ export function ForemanCopilotDock({
               className="composer-add-button"
               aria-label="上传文件或图片"
               title="上传文件或图片"
+              disabled={!chatReady}
               onClick={() => attachmentInputRef.current?.click()}
             >
               +
@@ -526,12 +635,24 @@ export function ForemanCopilotDock({
               <strong>{foreman.model ?? profile?.model ?? "默认模型"}</strong>
               {profile?.thinking_effort && <small>{profile.thinking_effort}</small>}
             </span>
-            <button className="composer-submit" type="submit" disabled={(!text.trim() && attachments.length === 0) || sending} aria-label="发送给 Foreman">
+            <button className="composer-submit" type="submit" disabled={!chatReady || (!text.trim() && attachments.length === 0) || sending} aria-label="发送给 Foreman">
               {sending ? "…" : "↑"}
             </button>
           </div>
         </div>
       </form>
+      {confirmClearAll && (
+        <div className="foreman-clear-confirm-backdrop" role="presentation">
+          <section className="foreman-clear-confirm" role="dialog" aria-modal="true" aria-labelledby="foreman-clear-confirm-title">
+            <h3 id="foreman-clear-confirm-title">清空全部消息？</h3>
+            <p>这会从当前浏览器的厂长对话视图中移除全部消息，并隐藏对应的待处理卡片。</p>
+            <div className="foreman-clear-confirm-actions">
+              <button type="button" className="secondary-button" onClick={() => setConfirmClearAll(false)}>取消</button>
+              <button type="button" className="primary-button" onClick={confirmClearAllMessages}>确定清空</button>
+            </div>
+          </section>
+        </div>
+      )}
     </aside>
   );
 }
