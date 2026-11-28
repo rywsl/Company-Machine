@@ -179,22 +179,24 @@ export function WorkareaIntegrations({
       <div className="panel-head">
         <div>
           <span className="eyebrow">EXTERNAL INTEGRATIONS</span>
-          <h3>入站与出站集成</h3>
+          <div className="inline-reference-title">
+            {onAskForeman && (
+              <AskForemanButton
+                compact
+                label="@让厂长配置集成"
+                reference={{
+                  kind: "workarea",
+                  id: businessSystemId,
+                  label: `厂区 ${businessSystemId} 外部集成`,
+                  summary: `入站路由 ${routes.length} 条，出站订阅 ${webhooks.length} 条`,
+                  businessSystemId,
+                }}
+                onAsk={onAskForeman}
+              />
+            )}
+            <h3>入站与出站集成</h3>
+          </div>
         </div>
-        {onAskForeman && (
-          <AskForemanButton
-            compact
-            label="@让厂长配置集成"
-            reference={{
-              kind: "workarea",
-              id: businessSystemId,
-              label: `厂区 ${businessSystemId} 外部集成`,
-              summary: `入站路由 ${routes.length} 条，出站订阅 ${webhooks.length} 条`,
-              businessSystemId,
-            }}
-            onAsk={onAskForeman}
-          />
-        )}
       </div>
       <p className="field-hint">将外部 Webhook 接入产线触发运行，或将产线封存产物签名投递到下游系统。</p>
       {message && (

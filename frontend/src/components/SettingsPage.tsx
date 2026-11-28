@@ -313,22 +313,23 @@ export function SettingsPage({
       <div className="page-heading">
         <div>
           <span className="eyebrow">项目依赖与系统底座</span>
-          <h1>设置</h1>
+          <div className="inline-reference-title page-reference-title">
+            <AskForemanButton
+              compact
+              label="让厂长诊断或修改设置"
+              reference={{
+                kind: "setting",
+                id: "platform:settings",
+                label: "平台底层设置",
+                summary: `Runtime=${runtimeLabel}(${runtime.state}), Foreman=${bootstrap.foreman.configured ? "已配置" : "未配置"}`,
+              }}
+              onAsk={onAskForeman}
+            />
+            <h1>设置</h1>
+          </div>
           <p>先查看核心就绪状态，再按需调整 Harness、ACP、容器沙箱、出网和宪法编译设置。修改会即时生效。</p>
         </div>
-        <div className="compose-actions">
-          <AskForemanButton
-            compact
-            label="让厂长诊断或修改设置"
-            reference={{
-              kind: "setting",
-              id: "platform:settings",
-              label: "平台底层设置",
-              summary: `Runtime=${runtimeLabel}(${runtime.state}), Foreman=${bootstrap.foreman.configured ? "已配置" : "未配置"}`,
-            }}
-            onAsk={onAskForeman}
-          />
-        </div>
+        <div className="compose-actions" />
       </div>
 
       {platformMessage && (
@@ -343,9 +344,19 @@ export function SettingsPage({
           <div className="panel-head">
             <div>
               <span className="eyebrow">容器运行时</span>
-              <h2>{runtimeLabel}</h2>
+              <div className="inline-reference-title">
+                <AskForemanButton
+                  compact
+                  title="引用容器运行时配置"
+                  reference={{ kind: "setting", id: "platform:runtime", label: `${runtimeLabel} 容器运行时`, summary: runtime.message || statusLabel(runtime.state) }}
+                  onAsk={onAskForeman}
+                />
+                <h2>{runtimeLabel}</h2>
+              </div>
             </div>
-            <DependencyState item={runtime} />
+            <div className="compose-actions">
+              <DependencyState item={runtime} />
+            </div>
           </div>
           <div className="context-line">
             <span>状态</span>
@@ -378,7 +389,15 @@ export function SettingsPage({
           <div className="panel-head">
             <div>
               <span className="eyebrow">Agent Harness</span>
-              <h2>Harness</h2>
+              <div className="inline-reference-title">
+                <AskForemanButton
+                  compact
+                  title="引用全部 Harness 状态"
+                  reference={{ kind: "harness", id: "harness:catalog", label: "Agent Harness 状态", summary: `${harnessStatuses.length} 个 Harness` }}
+                  onAsk={onAskForeman}
+                />
+                <h2>Harness</h2>
+              </div>
             </div>
             <div className="compose-actions">
               <span className="count-badge">{harnessStatuses.length} 个</span>
@@ -423,9 +442,19 @@ export function SettingsPage({
             <div className="panel-head">
               <div>
                 <span className="eyebrow">存储与密钥</span>
+              <div className="inline-reference-title">
+                <AskForemanButton
+                  compact
+                  title="引用存储与密钥状态"
+                  reference={{ kind: "setting", id: "platform:storage", label: "存储与密钥", summary: `模式 ${storage.mode || "local"}` }}
+                  onAsk={onAskForeman}
+                />
                 <h2>存储与密钥</h2>
               </div>
-              <span className="count-badge">{storage.mode || "local"}</span>
+              </div>
+              <div className="compose-actions">
+                <span className="count-badge">{storage.mode || "local"}</span>
+              </div>
             </div>
             <div className="dependency-list">
               <StorageState label="状态库" item={storage.state} />
@@ -442,7 +471,15 @@ export function SettingsPage({
         <div className="panel-head">
           <div>
             <span className="eyebrow">Harness 与 Vault 凭据</span>
-            <h2>运行参数</h2>
+            <div className="inline-reference-title">
+              <AskForemanButton
+                compact
+                title="引用 Harness 与 Vault 运行参数"
+                reference={{ kind: "setting", id: "platform:harness-vault", label: "Harness 与 Vault 运行参数", summary: "厂长、Operator 和 Vault 凭据绑定" }}
+                onAsk={onAskForeman}
+              />
+              <h2>运行参数</h2>
+            </div>
           </div>
           <div className="compose-actions">
             <span className="count-badge">
@@ -524,18 +561,20 @@ export function SettingsPage({
           <div className="panel-head">
             <div>
               <span className="eyebrow">ACP、容器引擎与沙箱出网</span>
-              <h2>ACP 协议、容器引擎与沙箱出网底层</h2>
+              <div className="inline-reference-title">
+                <AskForemanButton
+                  compact
+                  reference={{
+                    kind: "setting",
+                    id: "platform:acp-sandbox",
+                    label: "ACP 与沙箱底层配置",
+                    summary: `容器引擎=${platform.runtime.provider}，出网白名单=${platform.sandbox.egressAllowedHosts.join(",")}`,
+                  }}
+                  onAsk={onAskForeman}
+                />
+                <h2>ACP 协议、容器引擎与沙箱出网底层</h2>
+              </div>
             </div>
-            <AskForemanButton
-              compact
-              reference={{
-                kind: "setting",
-                id: "platform:acp-sandbox",
-                label: "ACP 与沙箱底层配置",
-                summary: `容器引擎=${platform.runtime.provider}，出网白名单=${platform.sandbox.egressAllowedHosts.join(",")}`,
-              }}
-              onAsk={onAskForeman}
-            />
           </div>
           <p className="settings-help">
             当宿主工具、容器套接字或出网代理导致流程阻塞时，可以在这里切换 Podman/Kiri、调整镜像源和补充出网白名单。
@@ -771,23 +810,25 @@ export function SettingsPage({
         <div className="panel-head">
           <div>
             <span className="eyebrow">工厂边界</span>
-            <h2>宪法自然语言</h2>
+              <div className="inline-reference-title">
+                <AskForemanButton
+                  compact
+                  label="@让厂长起草宪法修改"
+                  reference={{
+                    kind: "constitution",
+                    id: constitutionDigest || "constitution:draft",
+                    label: "工厂宪法自然语言草案",
+                    summary: "让 Foreman 根据当前描述和引用提出可验证的边界变更",
+                  }}
+                  onAsk={onAskForeman}
+                />
+                <h2>宪法自然语言</h2>
+              </div>
           </div>
           <div className="compose-actions">
             <span className={`status-badge ${statusTone(constitutionDraft.status)}`} title="自然语言草案和编译结果的当前状态">
               {constitutionDraft.status === "applied" ? "已生效" : constitutionDraft.status === "pending_review" ? "等待校验" : constitutionDraft.status === "valid" ? "已校验" : "草案"}
             </span>
-            <AskForemanButton
-              compact
-              label="@让厂长起草宪法修改"
-              reference={{
-                kind: "constitution",
-                id: constitutionDigest || "constitution:draft",
-                label: "工厂宪法自然语言草案",
-                summary: "让 Foreman 根据当前描述和引用提出可验证的边界变更",
-              }}
-              onAsk={onAskForeman}
-            />
           </div>
         </div>
         <p className="settings-help">
