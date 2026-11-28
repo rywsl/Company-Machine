@@ -417,11 +417,11 @@ Operator 完成时，SQLite 在同一个事务里保存运行输出、用状态�
 
 ### 11.6 Harness 配置与对话反馈
 
-配置厂长或 Operator 时，首屏只要求三类连接信息。用户可以填写或选择 `Base URL`、项目资源中的 `API key` 和 `Model`。每个字段都提供已保存配置的可选项。选择已保存项只引用其保险箱引用或脱敏值，页面和 API 永远不返回 API key 明文。Harness 适配器、运行时和连接方式由所选官方 Harness 能力解析，页面不能要求用户填写 CLI 参数或内部协议细节。
+配置厂长或 Operator 时，首屏只要求接口类型、`Base URL`、项目资源中的 `API key` 和 `Model`。接口类型支持 OpenAI Compatible、Anthropic Compatible 和 Gemini Compatible。模型目录由对应接口的 `/v1/models` 或 `/v1beta/models` 自动同步，Harness 由接口类型和模型 ID 自动匹配。每个字段都提供已保存配置的可选项。选择已保存项只引用其保险箱引用或脱敏值，页面和 API 永远不返回 API key 明文。Harness 适配器、运行时、镜像和连接方式由平台自动准备，页面不能要求用户填写 CLI 参数或内部协议细节。
 
 运行参数归入“设置”的高级配置。`image`、`network`、`mode`、`session_timeout_s`、`session_budget_usd`、`daily_budget_usd`、`max_attempts` 和 `backoff_s` 由厂长与 Operator 共用。对话轮数和上下文压缩交给底层 Harness，旧 `max_turns` 字段只用于兼容读取。`thinking_effort` 与 `context` 必须按 Harness profile 分别保存和读取，允许每个 Agent 根据任务选择适配值。页面应使用可读标签、中文说明和悬浮提示显示这些值，不把高级参数堆叠在基础连接表单中。Foreman 的 `thinking_effort` 默认值为 `max`、`context` 默认值为 `500000`，Operator 默认值为 `medium`、`context` 默认值为 `256000`，历史配置缺少字段时按各自角色默认值读取并在下一次保存时补齐。
 
-Foreman profile 的 `execution_mode` 默认为 `trusted_container`，并且要求 digest 固定的官方 Harness 镜像。镜像尚未配置或运行时未就绪时，bootstrap 和对话轮次分别报告 `waiting_configuration` 或 `blocked_environment`，消息保持可恢复的 `queued` 状态，业务结果不能标记为已应用。显式选择 `native_host` 才允许使用本机官方 Harness。可信容器以 root、bridge 和项目独立工作区运行，前端显示该运行模式和阻塞原因，但不把容器内工具安装细节拆成额外的用户配置项。
+Foreman profile 的 `execution_mode` 默认为 `trusted_container`。平台自动探测并启动 Windows 或 Linux 容器运行时，首次使用时本地构建 digest 固定的官方 Harness 镜像并创建容器。镜像或运行时准备失败时，bootstrap 和对话轮次分别报告 `waiting_configuration` 或 `blocked_environment`，消息保持可恢复的 `queued` 状态，业务结果不能标记为已应用。显式选择 `native_host` 才允许使用本机官方 Harness。可信容器以 root、bridge 和项目独立工作区运行，前端显示自动准备阶段和阻塞原因，容器内工具安装细节不作为用户配置项。
 
 项目主动申请的密钥在 UI 中标记为“项目需要配置的资源”或等价文案，显示项目、用途、范围和状态。不得把资源请求显示成 Agent 向用户索取私人密钥，也不得要求用户预先配置未被当前项目触及的密钥。
 

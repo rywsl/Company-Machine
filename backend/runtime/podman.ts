@@ -97,6 +97,7 @@ export type ContainerProvider = {
   ensureReady(): Promise<RuntimeHealth>;
   resolveImage(image: string): Promise<string>;
   ensureImage?(image: string): Promise<string>;
+  buildImage?(context: string, tag: string, args?: Record<string, string>, containerfile?: string): Promise<string>;
   prepareInjectVolume(image: string, volume: string): Promise<void>;
   open(spec: SandboxSpec): Promise<Sandbox>;
   attach?(spec: SandboxSpec): Promise<Sandbox>;
@@ -431,6 +432,20 @@ export class PodmanProvider implements ContainerProvider {
     const actual = resolved?.includes("@") ? resolved.slice(resolved.indexOf("@") + 1).toLowerCase() : resolved?.toLowerCase();
     if (!resolved || (actual && actual !== expected)) throw new PodmanError("IMAGE_DIGEST_MISMATCH", `Image digest verification failed in ${this.name}`, { image, candidate, actual });
     return candidate;
+  }
+
+  async buildImage(context: string, tag: string, args: Record<string, string> = {}, containerfile?: string): Promise<string> {
+    if (!context.startsWith("/") && !/^[A-Za-z]:[\\/]/.test(context)) throw new PodmanError("IMAGE_BUILD_INVALID", "Image build context must be an absolute path", { context });
+    if (!/^[A-Za-z0-9][A-Za-z0-9_.\/-]{0,127}(:[A-Za-z0-9_.-]{1,64})?$/.test(tag)) throw new PodmanError("IMAGE_BUILD_INVALID", "Invalid image build tag", { tag });
+    await this.requireReady();
+    const buildArgs = Object.entries(args).flatMap(([key, value]) => ["--build-arg", `${key}=${value}`]);
+    const fileArgs = containerfile ? ["--file", containerfile] : [];
+    const built = await this.run(this.command("build", "--pull=missing", ...fileArgs, "--tag", tag, ...buildArgs, context), { timeoutMs: 30 * 60_000 });
+    if (built.exitCode !== 0) throw new PodmanError("IMAGE_BUILD_FAILED", `${this.name} image build failed`, { tag, stderr: text(built.stderr) });
+    const inspected = await this.run(this.command("image", "inspect", "--format", "{{.Id}}", tag), { timeoutMs: 60_000 });
+    const digest = parseImageId(text(inspected.stdout));
+    if (inspected.exitCode !== 0 || !digest) throw new PodmanError("IMAGE_BUILD_FAILED", `${this.name} image digest lookup failed`, { tag });
+    return `${tag}@${digest}`;
   }
 
   async prepareInjectVolume(image: string, volume: string): Promise<void> {

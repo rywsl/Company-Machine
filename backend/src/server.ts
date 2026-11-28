@@ -24,7 +24,7 @@ import { foremanCredentialAsync } from "./foreman-credentials";
 import { verifyHarness } from "./harness-verification";
 import { OperatorCoordinator, projectCredentialName, type OperatorCoordinatorOptions } from "./operator";
 import { operatorBindingView, parseOperatorBinding, resolveOperatorBinding } from "./operator-binding";
-import { harnessControlPlaneRoot, harnessEndpointEnv, inspectHarnessTransport, officialHarness, officialHarnesses as harnessDefinitions, resolveHarnessExecutable, resolveOfficialHarness, supportsLocalProjectMounts, type HarnessDefinition, type OfficialSpawn } from "./harness";
+import { harnessControlPlaneRoot, harnessEndpointEnv, inspectHarnessTransport, officialHarness, officialHarnesses as harnessDefinitions, resolveHarnessExecutable, resolveOfficialHarness, supportsContainerMounts, type HarnessDefinition, type OfficialSpawn } from "./harness";
 import type { AcpSpawn } from "./acp";
 import { validSessionTimeout } from "./harness-turn";
 import { ensureHarnessAdapter } from "./harness-adapters";
@@ -46,7 +46,8 @@ import { defaultPlatformSettings, mergePlatformSettings, setActivePlatformSettin
 import { evaluateMrlSandbox, inspectConstitutionSource, validateConstitutionMrl, writeConstitutionFile } from "./mrl-governance-api";
 import { buildConstitutionDraft } from "./constitution-draft";
 import { buildWebMentionTree } from "./web-mentions";
-import { defaultTrustedForemanImage, discoverNativeForemanRuntime, discoverTrustedForemanImage, trustedForemanImageProjection } from "./trusted-foreman-image";
+import { defaultTrustedForemanImage, discoverNativeForemanRuntime, discoverTrustedForemanImage, ensureManagedForemanImage, trustedForemanImageProjection } from "./trusted-foreman-image";
+import { discoverModelCatalog, harnessInterfaceForRuntime, modelHarnessCandidates, normalizeHarnessInterface, type HarnessInterfaceType } from "./harness-interfaces";
 
 function defaultHeaders(): Record<string, string> {
   return { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
@@ -487,10 +488,16 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     events.publish("project.intake.created", publicProject(project));
     return { projectId: project.id, systemId: system.id };
   };
-  const prepareSources: PrepareProjectSources = (project, sourceOptions) => prepareProjectSources(project, async (digest) => {
+  const prepareSources: PrepareProjectSources = (project, sourceOptions) => {
+    // Native Windows Harnesses keep repository preparation inside the official
+    // process. Container sessions explicitly pass cloneRepositories=false and
+    // use the desktop engine's host-path sharing capability.
+    if (process.platform === "win32" && sourceOptions?.cloneRepositories !== false) return Promise.resolve(undefined);
+    return prepareProjectSources(project, async (digest) => {
     const uploaded = store.db.query<{ size: number }>("SELECT size FROM intake_uploads WHERE digest=?").get(digest);
     if (uploaded) return { path: await uploads().ensureLocal(digest), size: uploaded.size };
-  }, [storageRoot, databasePath(store.dbPath), databasePath(store.legacyPath)], { sourceCacheRoot: join(storageRoot, "source-cache"), ...sourceOptions });
+    }, [storageRoot, databasePath(store.dbPath), databasePath(store.legacyPath)], { sourceCacheRoot: join(storageRoot, "source-cache"), ...sourceOptions });
+  };
   const prepareMachineSources: PrepareProjectSources = (project, sourceOptions) => {
     const trustedForeman = store.listHarnessProfiles().some((profile) => profile.role === "foreman" && profile.executionMode === "trusted_container" && Boolean(profile.image));
     const strict = trustedForeman || project.sources.some((source) => source.kind !== "repo_url");
@@ -533,9 +540,9 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     });
   };
   const operator = new OperatorCoordinator({
-    store, events, materialStage: () => supportsLocalProjectMounts() ? createMaterialFileStage(uploads()) : undefined,
+    store, events, materialStage: () => supportsContainerMounts() ? createMaterialFileStage(uploads()) : undefined,
     ...options.operator, onProgress: dispatchOperatorRun, ensureRuntime, readSecret: (ref) => storage.secret.get(ref),
-    prepareSources: options.operator?.prepareSources ?? (async (project) => supportsLocalProjectMounts() ? prepareSources(project) : undefined),
+    prepareSources: options.operator?.prepareSources ?? (async (project) => supportsContainerMounts() ? prepareSources(project) : undefined),
     onForemanSignal: (signal) => {
       const queued = store.enqueueOperatorSignal(signal);
       for (const event of queued.events) events.notifyCommitted(event);
@@ -1804,6 +1811,11 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
           events.publish("human-action.updated", { id: deferred.id, kind: deferred.kind, status: deferred.status, businessSystemId: deferred.businessSystemId, projectId: deferred.projectId });
           return response(deferred);
         }
+        if (card.kind === "foreman_failed" && safeAnswer.action === "retry") {
+          if (!card.sourceRef) return response({ error: "Foreman 轮次缺少可重试引用" }, 409);
+          const requeued = store.retryForemanMessage(card.sourceRef, by);
+          if (!requeued) return response({ error: "Foreman 轮次当前无法重试，请刷新后查看最新状态" }, 409);
+        }
         if (card.kind === "secret_request") {
           const requestId = typeof card.payload.request_id === "string" ? card.payload.request_id : "";
           const value = input.answer && typeof input.answer === "object" && typeof (input.answer as any).value === "string" ? (input.answer as any).value : "";
@@ -1869,6 +1881,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
           const savedProfile = store.saveHarnessProfile({
             runtime: definition.id,
             role,
+            interfaceType: harnessInterfaceForRuntime(definition.id),
             baseUrl: requestedBaseUrl,
             model: requestedModel,
             mode: existingProfile?.mode ?? "session",
@@ -1917,7 +1930,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
           if (unitRunId) for (const runId of store.resumeCapabilityRun(unitRunId, typeof card.payload.source_action_id === "string" ? card.payload.source_action_id : undefined)) dispatchOperatorRun(runId);
         }
         if (card.kind === "foreman_unavailable" && safeAnswer.action === "configure" && card.sourceRef) runInBackground(foreman.dispatch(card.sourceRef));
-        if (card.kind === "foreman_failed" && safeAnswer.action === "retry" && card.sourceRef) runInBackground(foreman.dispatch(card.sourceRef));
+        if (card.kind === "foreman_failed" && safeAnswer.action === "retry" && card.sourceRef) runInBackground(foreman.dispatchRetry(card.sourceRef));
         if (card.kind === "constitution_request" && safeAnswer.action === "submit") events.publish("constitution.request.submitted", { id: card.id, correlationId: card.correlationId, option: safeAnswer.option, comment: safeAnswer.comment, status: answered.status });
         events.publish("human-action.updated", { id: answered.id, kind: answered.kind, status: answered.status, businessSystemId: answered.businessSystemId, projectId: answered.projectId });
         return response(answered);
@@ -2299,6 +2312,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const profile = store.saveHarnessProfile({
         runtime: definition.id,
         role,
+        interfaceType: harnessInterfaceForRuntime(definition.id),
         baseUrl,
         model,
         mode: existing?.mode ?? "session",
@@ -2382,27 +2396,58 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       })));
       return response(projected);
     }
+    if (url.pathname === "/api/web/harnesses/discover-models" && request.method === "POST") {
+      if (principal?.scoped && principal.role !== "admin") return response({ code: "FORBIDDEN_ROLE", message: "只有管理员凭据可以发现模型" }, 403);
+      const input = await readJson(request);
+      const interfaceType = normalizeHarnessInterface(input.interface_type);
+      const baseUrl = typeof input.base_url === "string" ? input.base_url.trim() : "";
+      const apiKey = typeof input.api_key === "string" ? input.api_key.trim() : "";
+      if (!interfaceType || !baseUrl || !apiKey) return response({ error: "interface_type, base_url, and api_key are required" }, 400);
+      try {
+        const catalog = await discoverModelCatalog({ interfaceType, baseUrl, apiKey, now: () => store.timestamp() });
+        return response(catalog);
+      } catch (error) {
+        return response({ error: redactText(error instanceof Error ? error.message : "模型目录请求失败") }, 502);
+      }
+    }
     if (url.pathname === "/api/web/harnesses/configure" && request.method === "POST") {
       if (principal?.scoped && principal.role !== "admin") return response({ code: "FORBIDDEN_ROLE", message: "只有管理员凭据可以配置 Harness" }, 403);
       const body = await readJson(request);
-      const definition = typeof body.runtime === "string" ? officialHarness(body.runtime) : undefined;
-      if (!definition || (body.role !== "foreman" && body.role !== "operator") || typeof body.model !== "string" || !body.model.trim()) {
-        return response({ error: "runtime, role, and model are required" }, 400);
+      const interfaceType = normalizeHarnessInterface(body.interface_type)
+        ?? (typeof body.runtime === "string" ? harnessInterfaceForRuntime(body.runtime) : undefined);
+      const model = typeof body.model === "string" ? body.model.trim() : "";
+      const runtimeCandidate = typeof body.runtime === "string" ? body.runtime : undefined;
+      const inferredRuntime = runtimeCandidate ?? (interfaceType && modelHarnessCandidates(model, interfaceType)[0]?.runtime);
+      const definition = inferredRuntime ? officialHarness(inferredRuntime) : undefined;
+      if (!definition || (body.role !== "foreman" && body.role !== "operator") || !model || !interfaceType) {
+        return response({ error: "interface_type, role, and model are required" }, 400);
       }
-      if (typeof body.api_key === "string" && body.api_key.length > 0) return response({ error: "密钥必须通过项目资源请求写入保险箱" }, 400);
       const baseUrl = typeof body.base_url === "string" ? body.base_url.trim() : "";
       try { harnessEndpointEnv(definition, baseUrl); }
       catch { return response({ error: "invalid Harness base URL" }, 400); }
       const requestedImage = typeof body.image === "string" ? body.image.trim() : "";
-      const image = requestedImage || (body.role === "foreman" && body.execution_mode !== "native_host" ? defaultTrustedForemanImage() ?? "" : "");
-      if (image && !/^[^\s@]+@sha256:[0-9a-f]{64}$/.test(image)) return response({ error: "Harness image must be pinned by digest" }, 400);
       const executionMode = body.role === "foreman"
         ? body.execution_mode === "native_host" ? "native_host" : "trusted_container"
-        : "native_host";
+        : process.env.NODE_ENV !== "test" ? "trusted_container" : "native_host";
+      let image = requestedImage || (body.role === "foreman" && executionMode !== "native_host" ? defaultTrustedForemanImage() ?? "" : "");
+      if (!image && executionMode === "trusted_container" && process.env.NODE_ENV !== "test") {
+        try { image = await ensureManagedForemanImage(runtime as ContainerProvider, definition.id); }
+        catch (error) { return response({ code: "HARNESS_ENVIRONMENT_PREPARE_FAILED", message: redactText(error instanceof Error ? error.message : "Harness 镜像准备失败") }, 503); }
+      }
+      if (image && !/^[^\s@]+@sha256:[0-9a-f]{64}$/.test(image)) return response({ error: "Harness image must be pinned by digest" }, 400);
       const currentProfile = store.listHarnessProfiles().find((item) => item.id === `${body.role}:${definition.id}`);
       const sourceProfileId = typeof body.api_key_profile_id === "string" && body.api_key_profile_id.length > 0 ? body.api_key_profile_id : undefined;
       const sourceProfile = sourceProfileId ? store.listHarnessProfiles().find((item) => item.id === sourceProfileId && item.role === body.role) : undefined;
       if (sourceProfileId && !sourceProfile) return response({ error: "saved API key configuration was not found" }, 400);
+      let secretRef = sourceProfile?.secretRef ?? currentProfile?.secretRef;
+      const apiKey = typeof body.api_key === "string" ? body.api_key.trim() : "";
+      if (apiKey) {
+        secretRef = secretRef && !isDeploymentVaultReference(secretRef, storage.secret.kind)
+          ? secretRef
+          : `vault://harness/${body.role}/${definition.id}/${store.uuid()}`;
+        try { await storage.secret.put(secretRef, apiKey); }
+        catch (error) { return response({ error: error instanceof Error ? error.message : "secret storage failed" }, 503); }
+      }
       const sessionTimeoutSeconds = body.session_timeout_s;
       if (sessionTimeoutSeconds !== undefined && !validSessionTimeout(sessionTimeoutSeconds)) {
         return response({ error: "Harness session timeout must be a whole number of seconds from 1 to 2147483" }, 400);
@@ -2430,9 +2475,9 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         return response({ error: "max_turns and max_attempts must be positive whole numbers, backoff_s must be non-negative" }, 400);
       }
       const profile = store.saveHarnessProfile({
-        runtime: definition.id, role: body.role, baseUrl, model: body.model.trim(), mode: typeof body.mode === "string" ? body.mode : "session", executionMode,
+        runtime: definition.id, role: body.role, interfaceType: interfaceType as HarnessInterfaceType, baseUrl, model, mode: typeof body.mode === "string" ? body.mode : "session", executionMode,
         sessionTimeoutSeconds, thinkingEffort, contextTokens, sessionBudgetUsd, dailyBudgetUsd, maxTurns, maxAttempts, backoffSeconds,
-        secretRef: sourceProfile?.secretRef ?? currentProfile?.secretRef,
+        secretRef,
         image: image || undefined,
         network: image
           ? body.network === "egress" ? "egress" : body.network === "none" ? "none" : body.role === "foreman" && executionMode === "trusted_container" ? "bridge" : "none"
@@ -2712,12 +2757,12 @@ function activateInstalledAcpAdapter(store: SqliteStore, definition: HarnessDefi
 
 async function publicProfileAsync(profile?: HarnessProfile, readSecret?: (ref: string) => Promise<string | undefined>) {
   if (!profile) return null;
-  const { secretRef, ...safeProfile } = profile;
+  const { secretRef, interfaceType, ...safeProfile } = profile;
   const credential = await foremanCredentialAsync(profile, readSecret);
   const operatorSecretConfigured = profile.role === "operator" && Boolean(secretRef && readSecret && await readSecret(secretRef));
   const configured = profile.role === "foreman"
     ? profile.executionMode === "trusted_container"
-      ? Boolean(profile.image && (credential || profile.image))
+      ? Boolean(profile.image && credential)
       : Boolean(credential || (!profile.image && resolveOfficialHarness(profile.runtime) && Bun.which(resolveHarnessExecutable(resolveOfficialHarness(profile.runtime)!))))
     : operatorSecretConfigured;
   const foremanRuntime = profile.role === "foreman"
@@ -2729,6 +2774,7 @@ async function publicProfileAsync(profile?: HarnessProfile, readSecret?: (ref: s
     : undefined;
   return {
     ...safeProfile,
+    interface_type: interfaceType ?? "openai",
     execution_mode: profile.executionMode,
     base_url: profile.baseUrl,
     session_timeout_s: profile.sessionTimeoutSeconds,
@@ -3605,7 +3651,7 @@ export function startServer(options: BackendAppOptions & { port?: number; hostna
   try {
     server = Bun.serve({
       port: options.port ?? Number(process.env.PORT ?? 3000),
-      hostname: options.hostname ?? "127.0.0.1",
+      hostname: options.hostname ?? process.env.HOST ?? "127.0.0.1",
       fetch(request, server) {
         if (request.method === "GET" && new URL(request.url).pathname === "/api/v1/events") server.timeout(request, 0);
         return app.fetch(request);

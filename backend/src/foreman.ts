@@ -107,6 +107,12 @@ export class ForemanCoordinator {
     return work;
   }
 
+  async dispatchRetry(id: string): Promise<void> {
+    const existing = this.active.get(id);
+    if (existing) await existing.catch(() => undefined);
+    await this.dispatch(id);
+  }
+
   pendingReplies(): Record<string, string> { return Object.fromEntries(this.replies); }
 
   turnState(envelope: Omit<ForemanTurnState, "cancellable">): ForemanTurnState {

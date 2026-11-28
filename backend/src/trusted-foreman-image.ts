@@ -1,3 +1,7 @@
+import type { ContainerProvider } from "../runtime/podman";
+import { harnessControlPlaneRoot } from "./harness";
+import { join } from "node:path";
+
 const pinnedImagePattern = /^[^\s@]+@sha256:[0-9a-f]{64}$/i;
 
 export function defaultTrustedForemanImage(env: NodeJS.ProcessEnv = process.env): string | undefined {
@@ -51,5 +55,37 @@ export function trustedForemanImageProjection(env: NodeJS.ProcessEnv = process.e
     version: env.MAO_TRUSTED_FOREMAN_VERSION?.trim() || null,
     status: image ? "ready" as const : "pending_installation" as const,
   };
+}
+
+const managedPackages: Record<string, string> = {
+  "claude-code": "@anthropic-ai/claude-code",
+  codex: "@openai/codex",
+  "deepseek-harness": "deepseek-harness",
+  "kimi-code": "@moonshot-ai/kimi-cli",
+  zcode: "zcode",
+  pi: "@mariozechner/pi-coding-agent",
+  "qwen-code": "@qwen-code/qwen-code",
+  "antigravity-cli": "@google/gemini-cli",
+};
+
+const managedImages = new Map<string, Promise<string>>();
+
+export function ensureManagedForemanImage(provider: ContainerProvider, runtime: string): Promise<string> {
+  const existing = managedImages.get(runtime);
+  if (existing) return existing;
+  const packageName = managedPackages[runtime];
+  if (!packageName) return Promise.reject(new Error(`没有 ${runtime} 的受管 Harness 包清单`));
+  if (!provider.buildImage) return Promise.reject(new Error("当前容器运行时不支持自动构建 Harness 镜像"));
+  const work = provider.buildImage(
+    harnessControlPlaneRoot,
+    `localhost/mao-managed/foreman-${runtime}:latest`,
+    { HARNESS_RUNTIME: runtime, HARNESS_PACKAGE: packageName },
+    join(harnessControlPlaneRoot, "deploy", "mao-foreman.Containerfile"),
+  ).catch((error) => {
+    managedImages.delete(runtime);
+    throw error;
+  });
+  managedImages.set(runtime, work);
+  return work;
 }
 

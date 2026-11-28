@@ -21,6 +21,7 @@ import type {
   IngressRouteRecord,
   LogPageData,
   MrlEvaluationResult,
+  ModelCatalog,
   MentionNode,
   OperatorBindingView,
   PlatformSettings,
@@ -131,6 +132,12 @@ export const getLogsPage = (options: {
   return api<LogPageData>(`/api/web/logs/page?${params.toString()}${scopeQuery(options.scope)}`, { signal: options.signal });
 };
 export const getHarnesses = () => api<HarnessRecord[]>("/api/web/harnesses");
+export const discoverHarnessModels = (payload: { interface_type: "openai" | "anthropic" | "gemini"; base_url: string; api_key: string }) =>
+  api<ModelCatalog>("/api/web/harnesses/discover-models", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
 export const configureHarness = (config: Record<string, unknown>) => api<{ profile: HarnessProfile; foreman: Bootstrap["foreman"] }>("/api/web/harnesses/configure", {
   method: "POST",
   headers: { "Content-Type": "application/json" },

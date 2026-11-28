@@ -150,7 +150,9 @@ export function ForemanCopilotDock({
   const [cancelling, setCancelling] = useState<string>();
   const [clock, setClock] = useState(() => Date.now());
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
+  const [attachments, setAttachments] = useState<File[]>([]);
   const talkListRef = useRef<HTMLDivElement | null>(null);
+  const attachmentInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -210,11 +212,15 @@ export function ForemanCopilotDock({
 
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (!text.trim() || sending) return;
+    if ((!text.trim() && attachments.length === 0) || sending) return;
     setSending(true);
     try {
-      await onSend(text.trim(), references);
+      const attachmentNote = attachments.length
+        ? `\n\n附件：${attachments.map((file) => file.name).join("、")}`
+        : "";
+      await onSend(`${text.trim()}${attachmentNote}`.trim(), references);
       setText("");
+      setAttachments([]);
       onClearReferences();
     } finally {
       setSending(false);
@@ -276,9 +282,15 @@ export function ForemanCopilotDock({
 
   return (
     <aside className="foreman-panel" aria-label="厂长对话面板">
+      <div className="foreman-context-bar">
+        <span className="foreman-context-machine">▱ 此计算机</span>
+        <span className="foreman-context-divider">/</span>
+        <span className="foreman-context-scope">{scopeTitle || "全局工厂"}</span>
+        <button type="button" className="foreman-context-more" aria-label="更多对话选项">•••</button>
+      </div>
       <div className="panel-head">
         <div>
-          <span className="eyebrow">FOREMAN COPILOT · {scopeTitle || "全局工厂"}</span>
+          <span className="eyebrow">FOREMAN COPILOT</span>
           <h2>厂长</h2>
         </div>
         <button className="icon-button" onClick={onClose} aria-label="关闭厂长对话">
@@ -287,7 +299,7 @@ export function ForemanCopilotDock({
       </div>
 
       <div className="foreman-harness">
-        <div>
+        <div className="foreman-harness-info">
           <span>Harness CLI</span>
           <strong>{foreman.configured ? `${foreman.runtime ?? "未选择"} · ${foreman.model ?? "默认"}` : "未配置"}</strong>
         </div>
@@ -460,19 +472,65 @@ export function ForemanCopilotDock({
 
       <form className="talk-form" onSubmit={submit}>
         <ReferenceChipBar references={references} onRemove={onRemoveReference} onClear={onClearReferences} />
-        <div className="talk-input-wrap">
-        <textarea
-          value={text}
-          onChange={(event) => handleTextChange(event.target.value)}
-          onKeyDown={handleInputKeyDown}
-          placeholder="告诉 Foreman 你想让工厂完成什么（也可让我帮你修改底层配置或申请密钥）…"
-          rows={3}
-        />
-        {mentionQuery !== null && <MentionPicker query={mentionQuery} graph={bootstrap.graph.factory} assets={bootstrap.assets} logs={bootstrap.logs} onSelect={selectMention} onClose={() => setMentionQuery(null)} />}
+        <div className="talk-composer-shell">
+          {attachments.length > 0 && (
+            <div className="composer-file-list" aria-label="待上传附件">
+              {attachments.map((file) => (
+                <span className="composer-file-chip" key={`${file.name}:${file.size}:${file.lastModified}`}>
+                  <span title={file.name}>{file.name}</span>
+                  <button
+                    type="button"
+                    aria-label={`移除附件 ${file.name}`}
+                    onClick={() => setAttachments((current) => current.filter((item) => item !== file))}
+                  >
+                    ×
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+          <div className="talk-input-wrap">
+            <textarea
+              value={text}
+              onChange={(event) => handleTextChange(event.target.value)}
+              onKeyDown={handleInputKeyDown}
+              placeholder="和 Foreman 一起工作"
+              rows={3}
+            />
+            {mentionQuery !== null && <MentionPicker query={mentionQuery} graph={bootstrap.graph.factory} assets={bootstrap.assets} logs={bootstrap.logs} onSelect={selectMention} onClose={() => setMentionQuery(null)} />}
+          </div>
+          <div className="talk-composer-bar">
+            <button
+              type="button"
+              className="composer-add-button"
+              aria-label="上传文件或图片"
+              title="上传文件或图片"
+              onClick={() => attachmentInputRef.current?.click()}
+            >
+              +
+            </button>
+            <input
+              ref={attachmentInputRef}
+              className="composer-file-input"
+              type="file"
+              multiple
+              accept="image/*,.pdf,.txt,.md,.json,.csv,.zip"
+              onChange={(event) => {
+                const files = Array.from(event.currentTarget.files ?? []);
+                if (files.length) setAttachments((current) => [...current, ...files.filter((file) => !current.some((item) => item.name === file.name && item.size === file.size && item.lastModified === file.lastModified))]);
+                event.currentTarget.value = "";
+              }}
+            />
+            <span className="composer-access">完全访问</span>
+            <span className="composer-model">
+              <strong>{foreman.model ?? profile?.model ?? "默认模型"}</strong>
+              {profile?.thinking_effort && <small>{profile.thinking_effort}</small>}
+            </span>
+            <button className="composer-submit" type="submit" disabled={(!text.trim() && attachments.length === 0) || sending} aria-label="发送给 Foreman">
+              {sending ? "…" : "↑"}
+            </button>
+          </div>
         </div>
-        <button className="primary-button" type="submit" disabled={!text.trim() || sending}>
-          {sending ? "发送中…" : "发送给 Foreman"}
-        </button>
       </form>
     </aside>
   );

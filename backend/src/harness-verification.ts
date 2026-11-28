@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AcpTransport, defaultAcpSpawn, withAcpFallback, type AcpSpawn } from "./acp";
-import { OfficialCliTransport, requireDeclaredTransport, harnessAcpAvailable, harnessCredentialVariable, harnessEndpointEnv, harnessFailureReason, piContainerMountRequirement, resolveOfficialHarness, supportsLocalProjectMounts, type HarnessSession, type OfficialSpawn } from "./harness";
+import { OfficialCliTransport, requireDeclaredTransport, harnessAcpAvailable, harnessCredentialVariable, harnessEndpointEnv, harnessFailureReason, piContainerMountRequirement, resolveOfficialHarness, supportsContainerMounts, type HarnessSession, type OfficialSpawn } from "./harness";
 import type { HarnessProfile } from "./models";
 import { foremanCredentialAsync, redactForemanText } from "./foreman-credentials";
 import { zcodeNativeRequirement } from "./zcode-harness";
@@ -40,7 +40,7 @@ export async function verifyHarness(profile: HarnessProfile, options: Verificati
   } catch {
     return failed("Harness Base URL 无效", "BASE_URL_INVALID");
   }
-  if (definition.id === "pi" && env.MAO_PI_BASE_URL && profile.image && !supportsLocalProjectMounts()) return failed(piContainerMountRequirement, "HARNESS_ERROR");
+  if (definition.id === "pi" && env.MAO_PI_BASE_URL && profile.image && !supportsContainerMounts()) return failed(piContainerMountRequirement, "HARNESS_ERROR");
   if (definition.id === "zcode" && profile.image) return failed(zcodeNativeRequirement, "HARNESS_ERROR");
   const acpAvailable = harnessAcpAvailable(definition, profile.image, Boolean(options.acpSpawn));
   let useAcp: boolean;

@@ -288,6 +288,40 @@ test("HumanActionCard answer is idempotent for the same claim token", async () =
   } finally { await store.close(); }
 });
 
+test("records human action methods, requeues failed Foreman turns, and creates a fresh card on a later failure", async () => {
+  const store = await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" })));
+  try {
+    const queued = await store.enqueueForemanTalk({ body: "需要重试的 Foreman 轮次", metadata: {} });
+    const firstClaim = await store.claimForemanMessage(queued.envelope.id, "first-claim");
+    expect(firstClaim?.status).toBe("claimed");
+    await store.failForemanMessage(queued.envelope.id, "official-harness-failed", "first-claim");
+    const firstCard = (await store.listHumanActionCards()).find(({ sourceRef }) => sourceRef === queued.envelope.id)!;
+    const claimedCard = await store.claimHumanActionCard(firstCard.id, "tester");
+    const answered = await store.answerHumanActionCard(firstCard.id, claimedCard!.claimToken!, { action: "retry" }, "tester");
+    expect(answered).toMatchObject({ status: "answered", answer: { action: "retry" }, answeredBy: "tester" });
+
+    expect(await store.retryForemanMessage(queued.envelope.id, "tester")).toMatchObject({ id: queued.envelope.id, status: "queued" });
+    const secondClaim = await store.claimForemanMessage(queued.envelope.id, "second-claim");
+    expect(secondClaim?.status).toBe("claimed");
+    await store.failForemanMessage(queued.envelope.id, "official-harness-failed-again", "second-claim");
+    const cards = (await store.listHumanActionCards()).filter(({ sourceRef }) => sourceRef === queued.envelope.id);
+    expect(cards).toHaveLength(2);
+    expect(new Set(cards.map(({ idempotencyKey }) => idempotencyKey)).size).toBe(2);
+  } finally { await store.close(); }
+});
+
+test("persists defer and cancel methods on HumanActionCards", async () => {
+  const store = await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" })));
+  try {
+    const deferred = await store.createHumanActionCard({ kind: "foreman_failed", title: "需要处理", summary: "Harness 失败", idempotencyKey: "hac-defer-method" });
+    const deferredClaim = await store.claimHumanActionCard(deferred.id, "tester");
+    expect(await store.deferHumanActionCard(deferred.id, deferredClaim!.claimToken!, "tester")).toMatchObject({ status: "open", answer: { action: "defer" }, answeredBy: "tester" });
+
+    const cancelled = await store.createHumanActionCard({ kind: "foreman_failed", title: "需要取消", summary: "Harness 失败", idempotencyKey: "hac-cancel-method" });
+    expect(await store.cancelHumanActionCard(cancelled.id, "tester")).toMatchObject({ status: "cancelled", answer: { action: "cancel" }, answeredBy: "tester" });
+  } finally { await store.close(); }
+});
+
 test("Foreman unavailable grace and HumanActionCard lease recovery survive polling restart", async () => {
   const clock = new FakeClock();
   const store = await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" })), { clock });

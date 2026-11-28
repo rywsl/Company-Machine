@@ -193,6 +193,7 @@ export interface HarnessProfile {
   id: string;
   runtime: string;
   role: "operator" | "foreman" | string;
+  interface_type?: "openai" | "anthropic" | "gemini" | string;
   base_url: string;
   model: string;
   thinking_effort?: string;
@@ -212,6 +213,26 @@ export interface HarnessProfile {
   runtime_reason?: string;
   verification?: { state?: string; reason?: string; reasonCode?: string; responseKind?: string; responseText?: string; checked_at?: string | null; checkedAt?: string; request_id?: string };
   updated_at?: string;
+}
+
+export interface ModelHarnessCandidate {
+  runtime: string;
+  confidence: "high" | "medium" | "low";
+  reason: string;
+}
+
+export interface ModelCatalogEntry {
+  id: string;
+  displayName: string;
+  interfaceType: "openai" | "anthropic" | "gemini";
+  candidates: ModelHarnessCandidate[];
+}
+
+export interface ModelCatalog {
+  interfaceType: "openai" | "anthropic" | "gemini";
+  source: string;
+  fetchedAt: string;
+  models: ModelCatalogEntry[];
 }
 
 export interface SecretRecord {

@@ -1,0 +1,16 @@
+ARG BASE_IMAGE=oven/bun:1.4.5
+
+FROM ${BASE_IMAGE}
+ARG HARNESS_RUNTIME
+ARG HARNESS_PACKAGE
+
+ENV DISABLE_AUTOUPDATER=1 \
+    DISABLE_TELEMETRY=1 \
+    DISABLE_ERROR_REPORTING=1 \
+    PATH=/root/.bun/bin:${PATH}
+
+RUN test -n "${HARNESS_RUNTIME}" \
+  && test -n "${HARNESS_PACKAGE}" \
+  && bun add --global "${HARNESS_PACKAGE}"
+
+WORKDIR /workspace

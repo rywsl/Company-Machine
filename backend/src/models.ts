@@ -1,5 +1,7 @@
 /** Domain contracts shared by the storage and HTTP layers. */
 
+import type { HarnessInterfaceType } from "./harness-interfaces";
+
 export type BusinessSystemStatus = "active" | "archived";
 
 export interface BusinessSystem {
@@ -244,6 +246,7 @@ export interface HarnessProfile {
   id: string;
   runtime: string;
   role: "operator" | "foreman" | string;
+  interfaceType?: HarnessInterfaceType;
   baseUrl: string;
   model: string;
   mode: string;

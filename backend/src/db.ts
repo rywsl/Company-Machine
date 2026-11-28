@@ -235,7 +235,7 @@ export class SqliteStore {
       );
       CREATE INDEX IF NOT EXISTS validator_runs_request ON validator_runs(request_id, created_at, id);
       CREATE TABLE IF NOT EXISTS harness_profiles (
-        id TEXT PRIMARY KEY, runtime TEXT NOT NULL, role TEXT NOT NULL, base_url TEXT NOT NULL,
+        id TEXT PRIMARY KEY, runtime TEXT NOT NULL, role TEXT NOT NULL, interface_type TEXT NOT NULL DEFAULT 'openai', base_url TEXT NOT NULL,
         model TEXT NOT NULL, mode TEXT NOT NULL, execution_mode TEXT, image TEXT, network TEXT, secret_ref TEXT,
         verification TEXT NOT NULL DEFAULT '{}', updated_at TEXT NOT NULL,
         session_timeout_s INTEGER NOT NULL DEFAULT ${defaultSessionTimeoutSeconds},
@@ -428,6 +428,9 @@ export class SqliteStore {
     this.addColumnIfMissing("harness_profiles", "max_attempts", "INTEGER NOT NULL DEFAULT 2");
     this.addColumnIfMissing("harness_profiles", "backoff_s", "INTEGER NOT NULL DEFAULT 60");
     this.addColumnIfMissing("harness_profiles", "execution_mode", "TEXT");
+    this.addColumnIfMissing("harness_profiles", "interface_type", "TEXT NOT NULL DEFAULT 'openai'");
+    this.db.query("UPDATE harness_profiles SET interface_type='anthropic' WHERE (runtime='claude-code' OR runtime LIKE '%claude%') AND (interface_type IS NULL OR interface_type='openai')").run();
+    this.db.query("UPDATE harness_profiles SET interface_type='gemini' WHERE (runtime='antigravity-cli' OR runtime LIKE '%gemini%') AND (interface_type IS NULL OR interface_type='openai')").run();
     this.db.query("UPDATE harness_profiles SET execution_mode=CASE WHEN role='foreman' THEN 'trusted_container' ELSE 'native_host' END WHERE execution_mode IS NULL").run();
     this.addColumnIfMissing("business_run_graphs", "edges_indexed", "INTEGER NOT NULL DEFAULT 0");
     this.addColumnIfMissing("business_run_graphs", "nodes", "TEXT");
@@ -857,6 +860,7 @@ export class SqliteStore {
       id: row.id,
       runtime: row.runtime,
       role: row.role,
+      interfaceType: row.interface_type === "anthropic" || row.interface_type === "gemini" ? row.interface_type : "openai",
       baseUrl: row.base_url,
       model: row.model,
       mode: row.mode,
@@ -893,14 +897,17 @@ export class SqliteStore {
       maxAttempts: value.maxAttempts ?? existing?.max_attempts ?? 2,
       backoffSeconds: value.backoffSeconds ?? existing?.backoff_s ?? 60,
     };
-    const params = [value.runtime, value.role, value.baseUrl, value.model, value.mode, value.executionMode ?? "native_host", value.image ?? null,
+    const interfaceType = value.interfaceType === "anthropic" || value.interfaceType === "gemini"
+      ? value.interfaceType
+      : existing?.interface_type === "anthropic" || existing?.interface_type === "gemini" ? existing.interface_type : "openai";
+    const params = [value.runtime, value.role, interfaceType, value.baseUrl, value.model, value.mode, value.executionMode ?? "native_host", value.image ?? null,
       value.network ?? null, value.secretRef ?? null, json(value.verification ?? {}), updatedAt, effective.sessionTimeoutSeconds,
       effective.thinkingEffort, effective.contextTokens, effective.sessionBudgetUsd, effective.dailyBudgetUsd, effective.maxTurns,
       effective.maxAttempts, effective.backoffSeconds, value.id];
     if (existing) {
-      this.db.query(`UPDATE harness_profiles SET runtime=?,role=?,base_url=?,model=?,mode=?,execution_mode=?,image=?,network=?,secret_ref=?,verification=?,updated_at=?,session_timeout_s=?,thinking_effort=?,context_tokens=?,session_budget_usd=?,daily_budget_usd=?,max_turns=?,max_attempts=?,backoff_s=? WHERE id=?`).run(...params);
+      this.db.query(`UPDATE harness_profiles SET runtime=?,role=?,interface_type=?,base_url=?,model=?,mode=?,execution_mode=?,image=?,network=?,secret_ref=?,verification=?,updated_at=?,session_timeout_s=?,thinking_effort=?,context_tokens=?,session_budget_usd=?,daily_budget_usd=?,max_turns=?,max_attempts=?,backoff_s=? WHERE id=?`).run(...params);
     } else {
-      this.db.query(`INSERT INTO harness_profiles (runtime,role,base_url,model,mode,execution_mode,image,network,secret_ref,verification,updated_at,session_timeout_s,thinking_effort,context_tokens,session_budget_usd,daily_budget_usd,max_turns,max_attempts,backoff_s,id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(...params);
+      this.db.query(`INSERT INTO harness_profiles (runtime,role,interface_type,base_url,model,mode,execution_mode,image,network,secret_ref,verification,updated_at,session_timeout_s,thinking_effort,context_tokens,session_budget_usd,daily_budget_usd,max_turns,max_attempts,backoff_s,id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(...params);
     }
     return { ...value, ...effective };
   }
@@ -2480,6 +2487,18 @@ export class SqliteStore {
     return row ? this.foremanEnvelopeFromRow(row) : undefined;
   }
 
+  retryForemanMessage(id: string, by = "human"): ForemanEnvelope | undefined {
+    return this.db.transaction(() => {
+      const at = this.timestamp();
+      const changed = this.db.query("UPDATE foreman_outbox SET status='queued',queued_at=?,claimed_at=NULL,started_at=NULL,last_event_at=?,completed_at=NULL,elapsed_ms=NULL,business_status='not_started',business_reason=? WHERE id=? AND status='failed'")
+        .run(at, at, `retry requested by ${by}`, id);
+      if (!changed.changes) return undefined;
+      const envelope = this.foremanEnvelopeFromRow(this.db.query("SELECT * FROM foreman_outbox WHERE id=?").get(id));
+      this.appendEvent("foreman.message.requeued", { ...envelope, inboxId: id, reason: "HUMAN_RETRY", by });
+      return envelope;
+    }).immediate();
+  }
+
   createHumanActionCard(input: {
     kind: HumanActionCardKind; title: string; summary: string; detail?: string;
     businessSystemId?: string; projectId?: string; sourceRef?: string;
@@ -2617,7 +2636,7 @@ export class SqliteStore {
 
   cancelHumanActionCard(id: string, by: string): HumanActionCard | undefined {
     const at = this.timestamp();
-    const changed = this.db.query("UPDATE human_action_cards SET status='cancelled',answered_by=?,updated_at=? WHERE id=? AND status IN ('open','claimed')").run(by, at, id);
+    const changed = this.db.query("UPDATE human_action_cards SET status='cancelled',claim_token=NULL,claimed_by=NULL,claim_expires_at=NULL,answer=?,answered_by=?,updated_at=? WHERE id=? AND status IN ('open','claimed')").run(json({ action: "cancel" }), by, at, id);
     if (!changed.changes) return undefined;
     const row = this.db.query("SELECT * FROM human_action_cards WHERE id=?").get(id) as any;
     return row ? this.humanActionCardFromRow(row) : undefined;
@@ -2628,7 +2647,7 @@ export class SqliteStore {
     if (reclaimed.length) this.db.query("UPDATE human_action_cards SET status='open',claim_token=NULL,claimed_by=NULL,claim_expires_at=NULL,updated_at=? WHERE status='claimed' AND claim_expires_at IS NOT NULL AND claim_expires_at<=? AND (expires_at IS NULL OR expires_at>?)").run(now, now, now);
     const expiredRows = this.db.query<any>("SELECT * FROM human_action_cards WHERE status IN ('open','claimed') AND expires_at IS NOT NULL AND expires_at<=?").all(now);
     const expired = expiredRows.map(({ id }) => id as string);
-    if (expired.length) this.db.query("UPDATE human_action_cards SET status='expired',claim_token=NULL,claimed_by=NULL,claim_expires_at=NULL,updated_at=? WHERE status IN ('open','claimed') AND expires_at IS NOT NULL AND expires_at<=?").run(now, now);
+    if (expired.length) this.db.query("UPDATE human_action_cards SET status='expired',claim_token=NULL,claimed_by=NULL,claim_expires_at=NULL,answer=coalesce(answer,?),answered_by=coalesce(answered_by,'platform'),updated_at=? WHERE status IN ('open','claimed') AND expires_at IS NOT NULL AND expires_at<=?").run(json({ action: "expired" }), now, now);
     const ttl = humanActionCardTtlSeconds();
     if (ttl > 0) for (const row of expiredRows) {
       const reissueKey = `${row.idempotency_key}:expiry:${row.id}`;
@@ -2642,8 +2661,8 @@ export class SqliteStore {
 
   deferHumanActionCard(id: string, claimToken: string, by: string): HumanActionCard | undefined {
     const at = this.timestamp();
-    const changed = this.db.query("UPDATE human_action_cards SET status='open',claim_token=NULL,claimed_by=NULL,answer=NULL,answered_by=?,updated_at=? WHERE id=? AND status='claimed' AND claim_token=?")
-      .run(by, at, id, claimToken);
+    const changed = this.db.query("UPDATE human_action_cards SET status='open',claim_token=NULL,claimed_by=NULL,claim_expires_at=NULL,answer=?,answered_by=?,updated_at=? WHERE id=? AND status='claimed' AND claim_token=?")
+      .run(json({ action: "defer" }), by, at, id, claimToken);
     if (!changed.changes) return undefined;
     const row = this.db.query("SELECT * FROM human_action_cards WHERE id=?").get(id) as any;
     return row ? this.humanActionCardFromRow(row) : undefined;
@@ -2689,7 +2708,7 @@ export class SqliteStore {
           typeof metadata.project_id === "string" ? metadata.project_id : null, id, "Foreman 本轮处理失败", "Foreman 未能完成本轮处理", safeFailure.reason,
           json({ inbox_id: id, reason: safeFailure.reason, session_id: safeFailure.sessionId, harness: safeFailure.harness }),
           json({ type: "object", required: ["action"], properties: { action: { enum: ["retry", "acknowledge"] } } }),
-          `foreman-failed:${id}`, completedAt, completedAt);
+          `foreman-failed:${id}:${claimToken ?? this.uuid()}`, completedAt, completedAt);
       const linkedSignals = this.db.query<{ id: string }>("SELECT id FROM operator_foreman_signals WHERE foreman_inbox_id=? AND requires_action=1 AND status IN ('queued','acknowledged')").all(id);
       for (const signal of linkedSignals) this.recordActionReceiptInTransaction(`action:${signal.id}`, "failed", {}, safeFailure.reason, completedAt);
       this.db.query("UPDATE operator_foreman_signals SET status='acknowledged',updated_at=? WHERE foreman_inbox_id=? AND status='queued'").run(completedAt, id);

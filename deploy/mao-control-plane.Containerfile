@@ -15,6 +15,7 @@ ENV FACTORY_ROOT=/var/lib/mao \
     FACTORY_DB_PATH=/var/lib/mao/factory.db \
     BUSINESS_DB_PATH=/var/lib/mao/factory.db \
     MAO_WEB_DIST=/app/frontend/dist \
+    HOST=0.0.0.0 \
     PORT=3000
 EXPOSE 3000
 CMD ["bun", "run", "backend/src/index.ts"]
