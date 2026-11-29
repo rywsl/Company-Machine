@@ -1429,16 +1429,6 @@ button:disabled {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.foreman-context-more {
-  margin-left: auto;
-  padding: 2px 5px;
-  color: var(--faint);
-  background: transparent;
-  letter-spacing: 0.18em;
-}
-.foreman-context-more:hover {
-  color: var(--ink);
-}
 .foreman-panel .panel-head {
   padding: 10px 20px 14px;
   border-bottom: 1px solid var(--line-soft);
