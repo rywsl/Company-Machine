@@ -3364,3 +3364,34 @@ button:disabled {
     width: calc(100vw - 24px);
   }
 }
+.operator-script-section {
+  gap: 10px;
+  display: grid;
+}
+
+.operator-script-heading {
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  display: flex;
+}
+
+.operator-script-heading > div {
+  gap: 4px;
+  display: grid;
+}
+
+.readonly-monaco-editor {
+  min-height: 220px;
+  height: 300px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #1e1e1e;
+}
+
+.readonly-monaco-editor .monaco-editor,
+.readonly-monaco-editor .monaco-editor-background,
+.readonly-monaco-editor .margin {
+  background: #1e1e1e;
+}

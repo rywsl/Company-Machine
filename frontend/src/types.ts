@@ -9,6 +9,7 @@ export interface ContextReference {
   id: string;
   label: string;
   summary?: string;
+  details?: Record<string, unknown>;
   businessSystemId?: string;
   projectId?: string;
 }
