@@ -11,7 +11,14 @@ import { ensureColumn } from "./schema";
 
 const TYPE = /^[A-Za-z0-9][A-Za-z0-9._-]*@[0-9]+\.[0-9]+$/;
 const DIGEST = /^sha256:[0-9a-f]{64}$/;
-const MEDIA: Record<string, string> = { txt: "text/plain", json: "application/json", md: "text/markdown", mp4: "video/mp4", srt: "application/x-subrip", vtt: "text/vtt" };
+const MEDIA: Record<string, string> = {
+  aac: "audio/aac", avif: "image/avif", bmp: "image/bmp", css: "text/css", csv: "text/csv", gif: "image/gif",
+  htm: "text/html", html: "text/html", jpeg: "image/jpeg", jpg: "image/jpeg", js: "text/javascript", json: "application/json",
+  m4a: "audio/mp4", md: "text/markdown", markdown: "text/markdown", mov: "video/quicktime", mp3: "audio/mpeg", mp4: "video/mp4",
+  pdf: "application/pdf", png: "image/png", srt: "application/x-subrip", svg: "image/svg+xml", ts: "text/typescript", txt: "text/plain",
+  vtt: "text/vtt", wav: "audio/wav", webm: "video/webm", webp: "image/webp", xml: "application/xml", yaml: "application/yaml", yml: "application/yaml",
+};
+const MEDIA_EXTENSIONS: Record<string, string> = Object.fromEntries(Object.entries(MEDIA).map(([extension, mediaType]) => [mediaType, extension]));
 const bun = () => (globalThis as { Bun?: { file: (path: string) => unknown; write: (path: string, source: unknown) => Promise<number> } }).Bun;
 async function copyFile(source: string, destination: string): Promise<void> {
   const runtime = bun();
@@ -36,6 +43,16 @@ export function mediaTypeOf(path: string): string {
   const name = path.replaceAll("\\", "/").split("/").pop() ?? path;
   const dot = name.lastIndexOf(".");
   return dot < 0 ? "application/octet-stream" : MEDIA[name.slice(dot + 1).toLowerCase()] ?? "application/octet-stream";
+}
+export function extensionForMediaType(mediaType: string | undefined): string | undefined {
+  return mediaType ? MEDIA_EXTENSIONS[mediaType.toLowerCase()] : undefined;
+}
+export function fileDownloadName(path: string | undefined, mediaType: string | undefined, fallback: string): string {
+  const basename = path?.replaceAll("\\", "/").split("/").at(-1)?.trim();
+  const name = basename && !basename.includes(":") ? basename : fallback;
+  if (/\.[a-z0-9]{1,12}$/i.test(name)) return name;
+  const extension = extensionForMediaType(mediaType) ?? extensionForMediaType(mediaTypeOf(name));
+  return extension ? `${name}.${extension}` : name;
 }
 function checkPayloadPath(path: string): void {
   if (!path || path.startsWith("/") || /[\\:*?"<>|]/.test(path)) throw new FactoryError("PAYLOAD_PATH_INVALID", "payload 路径不合法", { path });

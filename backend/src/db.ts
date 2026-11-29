@@ -1849,7 +1849,7 @@ export class SqliteStore {
     `).all(...artifactIds, ...(businessSystemId === null ? [] : [businessSystemId]));
   }
 
-  projectArtifactFile(projectId: string, artifactId: string, digest: string): { size: number; path?: string } | undefined {
+  projectArtifactFile(projectId: string, artifactId: string, digest: string): { size: number; path?: string; mediaType?: string } | undefined {
     const row = this.db.query<{ size: number; position: number; metadata: string }>(`
       SELECT grant.size, grant.position, artifact.metadata
       FROM artifact_file_grants AS grant
@@ -1860,7 +1860,11 @@ export class SqliteStore {
     if (!row) return undefined;
     const files = parseJson(row.metadata).files;
     const file = Array.isArray(files) ? files[row.position] : undefined;
-    return { size: row.size, path: file && typeof (file as { path?: unknown }).path === "string" ? (file as { path: string }).path : undefined };
+    return {
+      size: row.size,
+      ...(file && typeof (file as { path?: unknown }).path === "string" ? { path: (file as { path: string }).path } : {}),
+      ...(file && typeof (file as { mediaType?: unknown }).mediaType === "string" ? { mediaType: (file as { mediaType: string }).mediaType } : {}),
+    };
   }
 
   listAllArtifacts(limit?: number, older?: BusinessAssetCursor): Artifact[] {
