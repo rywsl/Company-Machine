@@ -227,6 +227,69 @@ test("registers a repository from a general Foreman turn and uses its new scope"
   } finally { app.stop(); }
 });
 
+test("registers a requirements-only project without inventing a repository", async () => {
+  const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false, foreman: { spawn: async () => fakeProcess([JSON.stringify({ type: "result", text: "已创建" })]) } });
+  try {
+    app.store.saveHarnessProfile({ runtime: "codex", role: "foreman", baseUrl: "", model: "fixture", mode: "session" });
+    const posted = await app.fetch(new Request("http://localhost/api/web/talk", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: "请创建一个需求项目" }) }));
+    const body = await posted.json() as { foremanTurn: { id: string } };
+    const envelope = app.store.getForemanMessage(body.foremanTurn.id)!;
+    const root = mkdtempSync(join(tmpdir(), "mao-foreman-brief-"));
+    try {
+      const mailbox = (await import("../src/foreman-mailbox")).openForemanMailbox({ inboxId: envelope.id, systems: new Set(), projectSystem: () => undefined }, async (request) => app.fetch(request), app.registerRepository);
+      const result = await askMailbox(mailbox.root, 1, "project.register", { name: "需求项目", requirements: "生成一个网页并提供可下载成品" });
+      expect(result.ok).toBe(true);
+      const projectId = (result.result as { projectId: string }).projectId;
+      expect(app.store.getProject(projectId)?.sources).toEqual([]);
+      expect(app.store.getProject(projectId)?.metadata).toMatchObject({ requirements: "生成一个网页并提供可下载成品" });
+      await mailbox.stop();
+      mailbox.remove();
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  } finally { app.stop(); }
+});
+
+test("registers a text requirement without inventing a repository source", { timeout: 10_000 }, async () => {
+  let registration: { projectId: string; systemId: string } | undefined;
+  const graph = { nodes: [{ id: "operator" }, { id: "machine" }], edges: [{ source: "operator", target: "machine" }] };
+  const app = createApp({
+    dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false,
+    runtime: { health: async () => ({ available: true, platform: "linux", executable: "fixture", machine: null, rootless: null }) },
+    foreman: { spawn: async (_argv, options) => {
+      const root = options.foremanMailbox!;
+      const created = await askMailbox(root, 1, "project.register", {
+        name: "文本需求项目",
+        requirements: "生成一份可下载的定制页面成品",
+      });
+      expect(created.ok).toBe(true);
+      registration = created.result as typeof registration;
+      if (!registration) throw new Error("Expected text requirement registration");
+      const units = await askMailbox(root, 2, "business.units", { systemId: registration.systemId });
+      expect(units.result).toHaveLength(2);
+      expect((await askMailbox(root, 3, "business.graph", { systemId: registration.systemId, graph })).ok).toBe(true);
+      expect((await askMailbox(root, 4, "business.bind", { systemId: registration.systemId, unitId: registration.projectId + ":operator", harness: "codex" })).ok).toBe(true);
+      return fakeProcess([JSON.stringify({ type: "result", text: "已完成文本需求业务编排" })]);
+    } },
+  });
+  try {
+    app.store.saveHarnessProfile({
+      runtime: "claude-code", role: "foreman", baseUrl: "", model: "fixture", mode: "session",
+      image: "registry.example/foreman@sha256:" + "a".repeat(64),
+    });
+    const talk = await app.fetch(new Request("http://localhost/api/v1/talk", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: "用纯文本需求创建业务系统" }),
+    }));
+    expect(talk.status).toBe(201);
+    const [envelope] = app.store.listForemanInbox();
+    await app.foreman.dispatch(envelope.id);
+    expect(app.store.getForemanMessage(envelope.id)?.status).toBe("done");
+    if (!registration) throw new Error("Missing text registration");
+    expect(app.store.getProject(registration.projectId)).toMatchObject({
+      name: "文本需求项目", sources: [], metadata: { requirements: "生成一份可下载的定制页面成品" },
+    });
+    expect(app.store.getBusinessSystem(registration.systemId)?.metadata.graph).toEqual(graph);
+  } finally { app.stop(); }
+});
+
 test("adds a repo to an existing system in scope without opening another Foreman turn", { timeout: 10_000 }, async () => {
   let existingSystemId: string;
   let registeredProjectId: string | undefined;

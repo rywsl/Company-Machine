@@ -473,13 +473,13 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   };
   const verificationJobs = new Map<string, AbortController>();
   const databasePath = (path: string) => path === ":memory:" ? path : resolve(path);
-  const registerRepository: RegisterRepository = ({ name, repoUrl, systemId }) => {
+  const registerRepository: RegisterRepository = ({ name, repoUrl, requirements, systemId }) => {
     const recorded = store.db.transaction(() => {
       const system = systemId === undefined
         ? store.createBusinessSystem({ name, metadata: { intake: true } })
         : store.getBusinessSystem(systemId);
       if (!system) return undefined;
-      const project = store.createIntake({ name, repo_url: repoUrl, business_system_id: system.id });
+      const project = store.createIntake({ name, repo_url: repoUrl, requirements, business_system_id: system.id });
       return { system, project };
     }).immediate();
     if (!recorded) return undefined;
@@ -1573,7 +1573,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         try { form = await request.formData(); }
         catch { return response({ error: "invalid project upload" }, 400); }
         body = {};
-        for (const field of ["name", "repo_url", "local_folder", "business_system_id"]) {
+        for (const field of ["name", "repo_url", "local_folder", "business_system_id", "requirements"]) {
           const value = form.get(field);
           if (typeof value === "string" && value.trim()) body[field] = value.trim();
         }
@@ -1598,8 +1598,9 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         return response({ error: "project credential requests are invalid" }, 400);
       }
       if (files.length) body.files = await saveProjectUploads(storageRoot, uploads(), store, files);
-      if (!body.repo_url && !body.local_folder && !(Array.isArray(body.files) && body.files.length) && !(Array.isArray(body.uploaded_file_refs) && body.uploaded_file_refs.length)) {
-        return response({ error: "one project source is required" }, 400);
+      const requirements = typeof body.requirements === "string" && body.requirements.trim() ? body.requirements.trim() : undefined;
+      if (!body.repo_url && !body.local_folder && !(Array.isArray(body.files) && body.files.length) && !(Array.isArray(body.uploaded_file_refs) && body.uploaded_file_refs.length) && !requirements) {
+        return response({ error: "one project source or requirements is required" }, 400);
       }
       const recorded = store.db.transaction(() => {
         let createdSystem: BusinessSystem | undefined;
@@ -1609,8 +1610,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
           createdSystem = store.createBusinessSystem({ name, metadata: { intake: true } });
           systemId = createdSystem.id;
         } else if (!store.getBusinessSystem(systemId)) return undefined;
-        const project = store.createIntake({ ...body, business_system_id: systemId });
-        const text = `项目「${project.name}」已提交。请厂长识别项目、建立 Operator 与 Machine，搭建业务 DAG，并说明下一步需要的项目资源。项目引用 ${project.id}。`;
+        const project = store.createIntake({ ...body, requirements, business_system_id: systemId });
+        const text = `项目「${project.name}」已提交。请厂长识别项目、建立 Operator 与 Machine，搭建业务 DAG，并说明下一步需要的项目资源。${requirements ? ` 业务需求：${redactText(requirements)}` : ""} 项目引用 ${project.id}。`;
         const intakeMessage = store.addTalkMessage({ role: "user", body: text, metadata: { source: "project-intake", project_id: project.id } });
         store.bridgeHumanTalk(intakeMessage.id, intakeMessage.body);
         const intakeEnvelope = store.queueForemanMessage(intakeMessage.id, intakeMessage.body);
