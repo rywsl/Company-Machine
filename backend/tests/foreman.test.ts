@@ -353,8 +353,9 @@ test("guides a native Foreman to register repositories and read the assigned bus
     app.store.saveHarnessProfile({ runtime: "claude-code", role: "foreman", baseUrl: "", model: "fixture", mode: "session" });
     const general = app.store.queueForemanMessage("ordinary-turn", "登记仓库");
     await app.foreman.dispatch(general.id);
-    expect(prompts[0]).toContain("project register --repo <URL> [--name <名称>] [--system <system-id>]");
-    expect(prompts[0]).toContain("business graph <system-id>` 读取现有 DAG");
+    expect(prompts[0]).toContain("project.register");
+    expect(prompts[0]).toContain("MAO_FOREMAN_MAILBOX");
+    expect(prompts[0]).toContain("business.graph 使用 systemId");
     expect(prompts[0]).toContain(separate.id);
 
     const response = await app.fetch(new Request("http://localhost/api/v1/projects/intake", {
@@ -367,7 +368,7 @@ test("guides a native Foreman to register repositories and read the assigned bus
     expect(prompts[1]).toContain(`本次项目 ID ${projectId}`);
     expect(prompts[1]).toContain(`本次业务系统 ID ${assigned.id}`);
     expect(prompts[1]).toContain("https://example.test/assigned.git");
-    expect(prompts[1]).toContain("project secret request <project-id> --name <KEY> --purpose <用途>");
+    expect(prompts[1]).toContain("project.secret.request");
     expect(prompts[1]).not.toContain(separate.id);
     expect(prompts[1]).not.toContain("project register");
   } finally { app.stop(); }
