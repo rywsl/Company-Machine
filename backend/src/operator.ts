@@ -363,6 +363,14 @@ export class OperatorCoordinator {
         if (!value) throw new Error("project-credential-vault-entry-missing");
         credentials[resource.name] = value;
       }
+      // A project can use the automatically provisioned Foreman profile when
+      // no separate Operator profile exists. Reuse that profile's stored
+      // Harness credential so the Operator receives the same configured
+      // provider without requiring a second manual secret setup.
+      if (credentialName && !credentials[credentialName] && profile.secretRef && this.options.readSecret) {
+        const value = await this.options.readSecret(profile.secretRef);
+        if (value) credentials[credentialName] = value;
+      }
       const sandboxGrant = activeSandboxGrant(this.options.store, unit);
       if (sandboxGrant && !profile.image) {
         const waiting = this.options.store.completeUnitRun(unitRun.id, "waiting_resources", [], "SANDBOX_GRANT_UNSUPPORTED", owner.token);
@@ -372,8 +380,8 @@ export class OperatorCoordinator {
       }
       const sandboxMounts = sandboxMountsForGrant(sandboxGrant, ownProject?.sources ?? [], sourceMounts);
       const session = await turn.start(transport, {
-        task: this.taskFor(unit, runId, sources, materials, materialInputs?.files ?? []),
-        contract: "你是业务系统 Operator。只使用官方 Harness 能力处理项目。每个可交付结果必须额外输出一行 JSONL，格式为 {\"type\":\"mao.record\",\"record_type\":\"material\",\"kind\":\"...\",\"ref\":\"...\",\"summary\":\"面向人的说明\",\"files\":[{\"ref\":\"...\",\"path\":\"...\"}]}。文件字段只放引用，不嵌入文件内容。缺少项目资源时输出 {\"type\":\"mao.secret_request\",\"name\":\"...\",\"purpose\":\"...\",\"scope\":\"...\"}，由项目资源请求流程向用户呈现。"
+        task: this.taskFor(unit, runId, sources, materials, materialInputs?.files ?? [], ownProject?.metadata.requirements),
+        contract: "你是业务系统 Operator。只使用官方 Harness 能力处理项目。容器中的 /mao/outputs 是平台提供的可写暂存目录，使用 touch 或 node 写入并删除一个临时探针验证实际写入能力，不要用 test -w 的结果判断 Windows 容器挂载权限。然后使用 bun 或 node 等已安装工具生成文件，不要寻找控制面脚本或宿主路径，也不要为写入产物申请密钥。每个可交付结果必须额外输出一行 JSONL，格式为 {\"type\":\"mao.record\",\"record_type\":\"material\",\"kind\":\"...\",\"ref\":\"...\",\"summary\":\"面向人的说明\",\"files\":[{\"staged\":\"单层文件名\",\"path\":\"面向人的相对路径\"}]}。文件字段只放引用，不嵌入文件内容。缺少项目资源时输出 {\"type\":\"mao.secret_request\",\"name\":\"...\",\"purpose\":\"...\",\"scope\":\"...\"}，由项目资源请求流程向用户呈现。"
           + (materialStage ? `读取输入文件时使用其 containerPath。把本轮生成的文件写入 ${materialOutputRoot}，每项使用单层文件名，例如 {\"staged\":\"preview.mp4\",\"path\":\"preview.mp4\"}。成功后平台保存文件并生成内容引用。` : ""),
         model,
         thinkingEffort: profile.thinkingEffort,
@@ -383,8 +391,17 @@ export class OperatorCoordinator {
         env: { ...credentials, ...harnessEndpointEnv(definition, profile.baseUrl) },
         cwd: this.cwd,
         containerImage: profile.image,
-        network: profile.network === "egress" ? "egress" : "none",
+        // A Foreman profile is also the automatic Operator profile when no
+        // separate Operator configuration exists. Container Operators need
+        // the configured provider endpoint through the fixed egress relay.
+        network: profile.network === "egress"
+          ? "egress"
+          : profile.role === "foreman" && Boolean(profile.baseUrl)
+            ? profile.network === "bridge" ? "bridge" : "egress"
+            : "none",
         egressBaseUrl: profile.baseUrl,
+        allowContainerBridge: profile.role === "foreman" && profile.network === "bridge",
+        operatorWritableWorkspace: Boolean(profile.image && materialStage),
         projectSources: sourceMounts?.mounts,
         operatorSandboxGrant: sandboxGrant,
         operatorSandboxMounts: sandboxMounts,
@@ -612,7 +629,9 @@ export class OperatorCoordinator {
     }
   }
 
-  private taskFor(unit: BusinessUnit, runId: string, sources: ReturnType<typeof projectSourceFacts>, materials: MaterialRecord[], mounted: MountedFile[]): string {
+  private taskFor(unit: BusinessUnit, runId: string, sources: ReturnType<typeof projectSourceFacts>, materials: MaterialRecord[], mounted: MountedFile[], requirements?: unknown): string {
+    const project = unit.projectId ? this.options.store.getProject(unit.projectId) : undefined;
+    const projectRequirements = requirements ?? (typeof project?.metadata.requirements === "string" ? project.metadata.requirements.trim() : "");
     const positions = new Map(mounted.map((file) => [`${file.artifactId}:${file.position}`, file.containerPath]));
     const inputs = materials.map(({ ref, record }) => {
       if (!record) return { ref };
@@ -650,6 +669,8 @@ export class OperatorCoordinator {
     } : undefined;
     return [
       `执行业务运行 ${runId}。Operator ${unit.name} 负责项目 ${unit.projectId}。`,
+      ...(typeof projectRequirements === "string" && projectRequirements.trim() ? [`项目需求：${projectRequirements.trim()}`] : []),
+      ...(requirements ? [`项目需求：${requirements}`] : []),
       (() => {
         const kernel = this.options.store.getBusinessRun(runId)?.metadata.kernel;
         return kernel && typeof kernel === "object" ? `本次运行已固定 MAO 内核快照：${JSON.stringify(kernel)}` : "本次运行未声明 legacy MAO Registry 绑定。";

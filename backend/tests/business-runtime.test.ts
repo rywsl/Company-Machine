@@ -638,6 +638,38 @@ describe("Bun business execution loop", () => {
     }
   });
 
+  test("reuses the configured Foreman credential for an automatically bound Operator", async () => {
+    const root = mkdtempSync(join(tmpdir(), "mao-operator-profile-fallback-"));
+    const vault = new VaultStore(join(root, "vault.json"), join(root, "vault.key"));
+    const environments: Array<Record<string, string>> = [];
+    const app = createApp({
+      dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root, vault,
+      operator: { spawn: (_argv, options) => {
+        environments.push({ ...(options.env ?? {}) });
+        return processForRecord("cas://automatic-operator");
+      } },
+    });
+    try {
+      const system = app.store.createBusinessSystem({ name: "Automatic Operator" });
+      const project = app.store.createIntake({ business_system_id: system.id, name: "Configured project" });
+      const secretRef = "vault://harness/foreman/codex/fallback";
+      vault.put(secretRef, "operator-provider-secret");
+      app.store.saveHarnessProfile({
+        runtime: "codex", role: "foreman", baseUrl: "https://provider.example", model: "fixture", mode: "session",
+        executionMode: "trusted_container", image: `registry.example/foreman@sha256:${"a".repeat(64)}`, secretRef,
+      });
+      const run = app.store.createBusinessRun(system.id)!;
+      const unitRun = app.store.listUnitRuns(run.id).find(({ unitId }) => unitId === `${project.id}:operator`)!;
+      await app.operator.dispatch(run.id, unitRun.id);
+      expect(app.store.getUnitRun(run.id, unitRun.id)).toMatchObject({ status: "completed" });
+      expect(environments[0]).toMatchObject({ OPENAI_API_KEY: "operator-provider-secret", OPENAI_BASE_URL: "https://provider.example/v1" });
+      expect(app.store.listArtifacts(project.id)).toHaveLength(1);
+    } finally {
+      await app.shutdown();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   test("persists ordinary Machine attempts, resumes them, and retries failed source activation", async () => {
     const root = mkdtempSync(join(tmpdir(), "mao-machine-lifecycle-"));
     const dbPath = join(root, "business.db");
@@ -706,6 +738,43 @@ describe("Bun business execution loop", () => {
       expect(tasks[1]).toContain('"repository":"https://example.test/two.git"');
       expect(tasks[1]).not.toContain("repo-password");
       expect(tasks[1]).not.toContain("repo-secret");
+    } finally {
+      app.stop();
+      await rm(dbPath, { force: true });
+    }
+  });
+
+  test("activates a Machine successor after an Operator completes", async () => {
+    const dbPath = `.factory/business-dag-machine-${randomUUID()}.db`;
+    const app = createApp({ dbPath, legacyPath: dbPath, operator: { spawn: () => processForRecord("cas://operator-output") } });
+    const headers = { "content-type": "application/json" };
+    try {
+      const system = app.store.createBusinessSystem({ name: "Generic Operator Machine flow" });
+      const project = app.store.createIntake({
+        business_system_id: system.id,
+        name: "Requirements-only project",
+        requirements: "Produce a generic project material from this requirement.",
+      });
+      const operator = `${project.id}:operator`;
+      const machine = `${project.id}:machine`;
+      app.store.updateBusinessSystemMetadata(system.id, {
+        graph: { nodes: [{ id: operator, type: "operator" }, { id: machine, type: "machine" }], edges: [{ source: operator, target: machine }] },
+      });
+      app.store.saveHarnessProfile({ runtime: "codex", role: "operator", baseUrl: "https://example.invalid", model: "codex-test", mode: "session" });
+      const response = await app.fetch(new Request(`http://localhost/api/v1/business-systems/${system.id}/runs`, {
+        method: "POST", headers, body: JSON.stringify({}),
+      }));
+      expect(response.status).toBe(201);
+      const run = await response.json() as { id: string };
+      for (let attempt = 0; attempt < 50 && app.store.getBusinessRun(run.id)?.status !== "completed"; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      expect(app.store.getBusinessRun(run.id)?.status).toBe("completed");
+      expect(app.store.listUnitRuns(run.id).map(({ unitId, status }) => ({ unitId, status }))).toEqual([
+        { unitId: operator, status: "completed" },
+        { unitId: machine, status: "completed" },
+      ]);
+      expect(app.store.listArtifacts(project.id).some(({ kind }) => kind === "project.source")).toBe(true);
     } finally {
       app.stop();
       await rm(dbPath, { force: true });
