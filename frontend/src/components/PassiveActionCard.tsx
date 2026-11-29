@@ -94,14 +94,15 @@ export function PassiveActionCard({
   const submitAnswer = async (answerPayload: Record<string, unknown>) => {
     const action: BusyAction = answerPayload.action === "retry" ? "retry" : "answer";
     setBusyAction(action);
-    setFeedback("");
+    setFeedback(action === "retry" ? "正在提交重试请求…" : "");
     try {
       const claimed = await claim();
       if (!claimed.claimToken) throw new Error("无法认领该事项");
       await answerHumanActionCard(card.id, claimed.claimToken, answerPayload);
       setInputValue("");
-      setFeedback("已验证并生效，关联流程正在自动恢复。");
-      await onChanged();
+      setFeedback(action === "retry" ? "重试已提交，正在重新连接厂长。" : "已验证并生效，关联流程正在自动恢复。");
+      setBusyAction(null);
+      void onChanged().catch(() => undefined);
     } catch (error) {
       setFeedback(error instanceof Error ? error.message : "操作未通过校验，请核对后重试");
     } finally {

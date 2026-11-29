@@ -5,7 +5,6 @@ import {
   Background,
   Controls,
   Handle,
-  MarkerType,
   Position,
   ReactFlow,
   type Edge,
@@ -26,6 +25,7 @@ import {
   createConstitutionRequest,
   dispatchBusinessRun,
   downloadAssetFile,
+  fetchAssetFile,
   getAssetsPage,
   getBootstrap,
   getBusinessRun,
@@ -150,17 +150,40 @@ function graphKey(graph: Graph | null): string {
 function graphLayout(layout: LayoutState, graph: Graph): LayoutGraph {
   return layout.graphs?.[graphKey(graph)] ?? { nodes: {}, viewport: { x: 0, y: 0, zoom: 1 } };
 }
+
+function defaultGraphPosition(graph: Graph, node: GraphNode, index: number): { x: number; y: number } {
+  if (graph.scope !== "workarea" || node.type === "workarea") {
+    return { x: 80 + (index % 3) * 270, y: 80 + Math.floor(index / 3) * 150 };
+  }
+
+  const groups = [...new Set(graph.nodes.filter((item) => item.type !== "workarea").map((item) => item.group || item.id))];
+  const row = Math.max(0, groups.indexOf(node.group || node.id));
+  return { x: node.type === "operator" ? 170 : 470, y: 130 + row * 180 };
+}
+
 function makeFlowNodes(graph: Graph, layout: LayoutState): FlowNode[] {
   const saved = graphLayout(layout, graph);
   return graph.nodes.map((source, index) => {
-    const position = saved.nodes[source.id] ?? source.position;
+    const savedPosition = saved.nodes[source.id];
+    const peerType = source.type === "operator" ? "machine" : source.type === "machine" ? "operator" : undefined;
+    const peer = peerType ? graph.nodes.find((item) => item.group === source.group && item.type === peerType) : undefined;
+    const peerPosition = peer ? saved.nodes[peer.id] : undefined;
+    const columnsReversed = Boolean(
+      source.type !== "workarea" &&
+        savedPosition &&
+        peerPosition &&
+        (source.type === "operator" ? savedPosition.x > peerPosition.x : savedPosition.x < peerPosition.x),
+    );
+    const position = columnsReversed
+      ? defaultGraphPosition(graph, source, index)
+      : savedPosition ?? defaultGraphPosition(graph, source, index);
     return {
       id: source.id,
       type: source.type,
       position:
         Number.isFinite(position?.x) && Number.isFinite(position?.y)
           ? position
-          : { x: 80 + (index % 3) * 270, y: 80 + Math.floor(index / 3) * 150 },
+          : defaultGraphPosition(graph, source, index),
       data: { source },
       draggable: true,
       selectable: true,
@@ -175,13 +198,18 @@ function edgeColor(kind: string): string {
   return "#6390c8";
 }
 function makeFlowEdges(graph: Graph): Edge[] {
+  const nodes = new Map(graph.nodes.map((node) => [node.id, node]));
   return graph.edges.map((edge) => {
     const color = edgeColor(edge.kind);
+    const sourceNode = nodes.get(edge.source);
+    const targetNode = nodes.get(edge.target);
+    const operatorMachineEdge = sourceNode?.type === "machine" && targetNode?.type === "operator";
+    const directOperatorMachineEdge = operatorMachineEdge || sourceNode?.type === "operator" && targetNode?.type === "machine";
     return {
       id: edge.id,
-      source: edge.source,
-      target: edge.target,
-      type: "smoothstep",
+      source: operatorMachineEdge ? edge.target : edge.source,
+      target: operatorMachineEdge ? edge.source : edge.target,
+      type: directOperatorMachineEdge ? "straight" : "smoothstep",
       animated: edge.status === "running",
       label: edge.condition || undefined,
       labelStyle: { fill: "#6c7a84", fontSize: 10, fontWeight: 600 },
@@ -189,7 +217,6 @@ function makeFlowEdges(graph: Graph): Edge[] {
       labelBgPadding: [6, 3],
       labelBgBorderRadius: 5,
       style: { stroke: color, strokeWidth: edge.kind === "condition" ? 1.8 : 1.45 },
-      markerEnd: { type: MarkerType.ArrowClosed, color },
     };
   });
 }
@@ -969,8 +996,12 @@ function HarnessConfigPanel({
   onAskForeman: (ref: ContextReference) => void;
 }): ReactElement | null {
   const profiles = (bootstrap.harness_profiles ?? []).filter((item) => item.role === role);
+  const presetProfiles = (bootstrap.harness_profiles ?? []).filter((item) =>
+    (item.role === role || role === "operator") && (item.api_key_configured || Boolean(item.base_url)),
+  );
   const runtimes = bootstrap.harnesses.filter((item) => item.kind === "agent-cli" || item.roles?.includes(role));
   const [selectedProfile, setSelectedProfile] = useState("");
+  const [selectedPresetId, setSelectedPresetId] = useState("");
   const sharedProfile = role === "operator" ? bootstrap.foreman.profile : undefined;
   const [form, setForm] = useState<HarnessForm>(() =>
     emptyHarnessForm(role, initialRuntime ?? runtimes[0]?.id ?? "", undefined, sharedProfile, bootstrap.trusted_foreman_image?.image ?? undefined),
@@ -996,6 +1027,7 @@ function HarnessConfigPanel({
     if (!open) return;
     const current = profiles.find((item) => item.runtime === initialRuntime) ?? profiles[0];
     setSelectedProfile(current?.id ?? "");
+    setSelectedPresetId(current?.id ?? "");
     setSavedProfile(current ?? null);
     setForm(emptyHarnessForm(role, initialRuntime ?? runtimes[0]?.id ?? "", current, sharedProfile, bootstrap.trusted_foreman_image?.image ?? undefined));
     setApiKeySource(current?.api_key_configured ? current.id : "");
@@ -1020,12 +1052,29 @@ function HarnessConfigPanel({
   const loadProfile = (id: string) => {
     const profile = profiles.find((item) => item.id === id);
     setSelectedProfile(id);
+    setSelectedPresetId(id);
     setSavedProfile(profile ?? null);
     setApiKeySource(profile?.api_key_configured ? profile.id : "");
     setCatalog(null);
     setModelPickerOpen(false);
     setModelQuery("");
     if (profile) setForm(emptyHarnessForm(role, profile.runtime, profile, sharedProfile, bootstrap.trusted_foreman_image?.image ?? undefined));
+  };
+  const loadPreset = (id: string) => {
+    const profile = presetProfiles.find((item) => item.id === id);
+    setSelectedPresetId(id);
+    setCatalog(null);
+    setModelPickerOpen(false);
+    setModelQuery("");
+    if (!profile) {
+      const current = profiles.find((item) => item.id === selectedProfile);
+      setApiKeySource(current?.api_key_configured ? current.id : "");
+      setForm(emptyHarnessForm(role, initialRuntime ?? runtimes[0]?.id ?? "", current, sharedProfile, bootstrap.trusted_foreman_image?.image ?? undefined));
+      return;
+    }
+    const next = emptyHarnessForm(role, profile.runtime, profile, sharedProfile, bootstrap.trusted_foreman_image?.image ?? undefined);
+    setForm(next);
+    setApiKeySource(profile.api_key_configured ? profile.id : "");
   };
   const save = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -1056,14 +1105,19 @@ function HarnessConfigPanel({
     }
   };
   const discover = async () => {
-    if (!form.base_url.trim() || !newVaultKey.trim()) {
+    if (!form.base_url.trim() || (!newVaultKey.trim() && !apiKeySource)) {
       setMessage("发现模型前需要填写接口类型、Base URL 和 API Key");
       return;
     }
     setDiscoveringModels(true);
     setMessage("");
     try {
-      const result = await discoverHarnessModels({ interface_type: form.interface_type, base_url: form.base_url.trim(), api_key: newVaultKey.trim() });
+      const result = await discoverHarnessModels({
+        interface_type: form.interface_type,
+        base_url: form.base_url.trim(),
+        api_key: newVaultKey.trim() || undefined,
+        api_key_profile_id: newVaultKey.trim() ? undefined : apiKeySource,
+      });
       setCatalog(result);
       try { window.localStorage.setItem("mao.harness.model-catalog", JSON.stringify(result.models)); } catch { /* model choices remain available in this panel */ }
       const first = result.models[0];
@@ -1106,14 +1160,29 @@ function HarnessConfigPanel({
       setChecking(false);
     }
   };
-  const baseUrls = Array.from(new Set(profiles.map((item) => item.base_url).filter(Boolean)));
+  const baseUrls = Array.from(new Set(presetProfiles.map((item) => item.base_url).filter(Boolean)));
   const models = Array.from(new Set(profiles.map((item) => item.model).filter(Boolean)));
-  const modelOptions: ModelCatalogEntry[] = catalog?.models ?? models.map((id) => ({
-    id,
-    displayName: id,
-    interfaceType: form.interface_type,
-    candidates: [],
-  }));
+  const credentialProfiles = presetProfiles.filter((item) => item.api_key_configured);
+  const selectedCredential = credentialProfiles.find((item) => item.id === apiKeySource);
+  const storedModelOptions: ModelCatalogEntry[] = (() => {
+    try {
+      const value = JSON.parse(window.localStorage.getItem("mao.harness.model-catalog") ?? "[]");
+      return Array.isArray(value)
+        ? value.filter((item): item is ModelCatalogEntry => Boolean(item && typeof item.id === "string" && typeof item.displayName === "string" && Array.isArray(item.candidates)))
+        : [];
+    } catch {
+      return [];
+    }
+  })();
+  const modelOptions: ModelCatalogEntry[] = catalog?.models ?? Array.from(new Map([
+    ...storedModelOptions.map((item) => [item.id, item] as const),
+    ...models.map((id) => [id, {
+      id,
+      displayName: id,
+      interfaceType: form.interface_type,
+      candidates: [] as ModelCatalogEntry["candidates"],
+    }] as const),
+  ]).values());
   const normalizedModelQuery = modelQuery.trim().toLowerCase();
   const filteredModelOptions = normalizedModelQuery
     ? modelOptions.filter((item) => `${item.displayName} ${item.id}`.toLowerCase().includes(normalizedModelQuery))
@@ -1134,6 +1203,20 @@ function HarnessConfigPanel({
         <h2>{role === "foreman" ? "配置厂长 Harness" : "配置 Operator Harness"}</h2>
       </div>
       <p className="config-intro">配置连接方式和访问凭据。运行上下文压缩与对话轮数由底层 Harness 管理。</p>
+      {presetProfiles.length > 0 && (
+        <label className="config-field">
+          <span>使用已配置预设</span>
+          <select value={selectedPresetId} onChange={(event) => loadPreset(event.target.value)}>
+            <option value="">新建配置</option>
+            {presetProfiles.map((item) => (
+              <option key={item.id} value={item.id}>
+                {item.role === "foreman" ? "Foreman" : "Operator"} · {item.runtime} · {item.model}
+              </option>
+            ))}
+          </select>
+          <small className="field-hint">选择后沿用已保存的服务地址和凭据，可直接调整模型与思考强度。</small>
+        </label>
+      )}
       {profiles.length > 0 && (
         <label className="config-field">
           <span>已保存配置</span>
@@ -1157,7 +1240,10 @@ function HarnessConfigPanel({
           </select>
         </label>
         <label className="config-field">
-          <span title="可选的 Harness 服务入口地址">服务地址（Base URL）</span>
+          <span className="field-label-row">
+            <span title="可选的 Harness 服务入口地址">服务地址（Base URL）</span>
+            <strong className={form.base_url.trim() ? "field-configured" : "field-unconfigured"}>{form.base_url.trim() ? "已填写" : "未填写"}</strong>
+          </span>
           <input
             name="harness-base-url"
             autoComplete="off"
@@ -1176,18 +1262,22 @@ function HarnessConfigPanel({
           </datalist>
         </label>
         <label className="config-field">
-          <span>API Key 来源</span>
+          <span className="field-label-row">
+            <span>API Key 来源</span>
+            <strong className={selectedCredential ? "field-configured" : "field-unconfigured"}>{selectedCredential ? "已填写" : "未填写"}</strong>
+          </span>
           <select value={apiKeySource} onChange={(event) => setApiKeySource(event.target.value)}>
             <option value="">等待项目资源请求</option>
-            {profiles
-              .filter((item) => item.api_key_configured)
+            {credentialProfiles
               .map((item) => (
                 <option key={item.id} value={item.id}>
-                  已配置 · {item.runtime} · {item.model}
+                  已配置 · {item.role === "foreman" ? "Foreman" : "Operator"} · {item.runtime} · {item.model}
                 </option>
               ))}
           </select>
-          <small className="field-hint">Foreman 可以为项目发起资源申请，也可以由你在下方主动写入 Vault。</small>
+          <small className="field-hint">
+            {selectedCredential?.api_key_preview ? `已保存密钥：${selectedCredential.api_key_preview}` : selectedCredential ? "已保存密钥（已脱敏）" : "Foreman 可以为项目发起资源申请，也可以由你在下方主动写入 Vault。"}
+          </small>
         </label>
         <label className="config-field">
           <span>主动写入 API Key</span>
@@ -1611,6 +1701,144 @@ function BusinessRunDetails({
   );
 }
 
+type JsonPreviewState = { status: "idle" | "loading" | "ready" | "error"; value?: unknown; message?: string };
+
+function jsonPreviewText(value: unknown): string {
+  if (value === null || value === undefined) return "空";
+  if (typeof value === "string") return value;
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return "无法显示";
+  }
+}
+
+function isJsonObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function jsonPreviewFile(asset: AssetRecord): NonNullable<AssetRecord["files"]>[number] | undefined {
+  return asset.files?.find((file, index) => {
+    const name = assetFileName(file, index);
+    const mediaType = assetFileMediaType(file) ?? MEDIA_TYPE_BY_EXTENSION[fileExtension(name)];
+    return mediaType === "application/json" || fileExtension(name) === "json";
+  });
+}
+
+function JsonInputPreview({ asset }: { asset: AssetRecord }): ReactElement {
+  const [state, setState] = useState<JsonPreviewState>({ status: "idle" });
+  const file = jsonPreviewFile(asset);
+  useEffect(() => {
+    if (!file?.download || !artifactFileDownload.test(file.download)) {
+      setState({ status: "idle" });
+      return;
+    }
+    const controller = new AbortController();
+    setState({ status: "loading" });
+    void fetchAssetFile(file.download)
+      .then((blob) => blob.text())
+      .then((text) => {
+        if (controller.signal.aborted) return;
+        try {
+          setState({ status: "ready", value: JSON.parse(text) });
+        } catch {
+          setState({ status: "error", message: "JSON 内容无法解析" });
+        }
+      })
+      .catch((cause) => {
+        if (!controller.signal.aborted) setState({ status: "error", message: cause instanceof Error ? cause.message : "JSON 读取失败" });
+      });
+    return () => controller.abort();
+  }, [file?.download]);
+
+  if (!file) return <div className="material-preview-note">未发现 JSON 文件</div>;
+  if (!file.download || !artifactFileDownload.test(file.download)) return <div className="material-preview-note">JSON 文件尚未提供可读取地址</div>;
+  if (state.status === "loading") return <div className="material-preview-note">正在读取结构化字段…</div>;
+  if (state.status === "error") return <div className="material-preview-note bad">{state.message}</div>;
+  if (state.status !== "ready") return <div className="material-preview-note">等待读取结构化字段</div>;
+
+  const value = state.value;
+  if (Array.isArray(value) && value.every(isJsonObject)) {
+    const rows = value.slice(0, 8);
+    const columns = [...new Set(rows.flatMap((row) => Object.keys(row)))].slice(0, 8);
+    return (
+      <div className="material-json-preview">
+        <div className="material-preview-caption">JSON 表格 · {value.length} 条记录</div>
+        <div className="material-json-table-wrap">
+          <table className="material-json-table">
+            <thead><tr>{columns.map((column) => <th key={column}>{column}</th>)}</tr></thead>
+            <tbody>
+              {rows.map((row, index) => <tr key={index}>{columns.map((column) => <td key={column}>{jsonPreviewText(row[column])}</td>)}</tr>)}
+            </tbody>
+          </table>
+        </div>
+        {value.length > rows.length && <small className="material-preview-note">仅显示前 {rows.length} 条，打开物料可查看完整内容。</small>}
+      </div>
+    );
+  }
+  if (isJsonObject(value)) {
+    const entries = Object.entries(value).slice(0, 12);
+    return (
+      <div className="material-json-preview">
+        <div className="material-preview-caption">JSON 字段 · {Object.keys(value).length} 项</div>
+        <div className="material-json-fields">
+          {entries.map(([key, item]) => <div key={key}><span>{key}</span><strong>{jsonPreviewText(item)}</strong></div>)}
+        </div>
+        {Object.keys(value).length > entries.length && <small className="material-preview-note">仅显示前 {entries.length} 项，打开物料可查看完整内容。</small>}
+      </div>
+    );
+  }
+  return <pre className="material-json-value">{jsonPreviewText(value)}</pre>;
+}
+
+function MaterialInputCard({
+  asset,
+  inputRef,
+  selected,
+  onToggle,
+  onOpenAsset,
+  onAskForeman,
+}: {
+  asset: AssetRecord;
+  inputRef: string;
+  selected: boolean;
+  onToggle: (selected: boolean) => void;
+  onOpenAsset: (asset: AssetRecord) => void;
+  onAskForeman: (ref: ContextReference) => void;
+}): ReactElement {
+  const jsonFile = jsonPreviewFile(asset);
+  const fileNames = (asset.files ?? []).slice(0, 4).map((file, index) => assetFileName(file, index));
+  return (
+    <article className={`material-input-card ${selected ? "is-selected" : ""}`}>
+      <div className="material-input-card-head">
+        <label className="material-input-select">
+          <input type="checkbox" checked={selected} onChange={(event) => onToggle(event.target.checked)} />
+          <span>
+            <strong>{assetTitle(asset)}</strong>
+            <small>{asset.type} · {inputRef}</small>
+          </span>
+        </label>
+        <span className="status-badge good">{selected ? "本次运行已选" : "可作为输入"}</span>
+      </div>
+      <p className="material-input-summary">{display(asset.summary || asset.description, "暂无物料说明")}</p>
+      <div className="material-input-meta">
+        <span>{jsonFile ? "JSON 结构化物料" : "文件物料"}</span>
+        <span>{fileNames.length ? fileNames.join(" · ") : "无文件附件"}</span>
+      </div>
+      {jsonFile && <JsonInputPreview asset={asset} />}
+      <div className="material-input-actions">
+        <button type="button" className="text-button" onClick={() => onOpenAsset(asset)}>查看物料</button>
+        <AskForemanButton
+          label="引用给 Foreman"
+          reference={{ kind: "material", id: asset.ref ?? inputRef, label: assetTitle(asset), summary: display(asset.summary || asset.description, "输入物料"), businessSystemId: asset.business_system_id, projectId: asset.project_id }}
+          onAsk={onAskForeman}
+        />
+      </div>
+    </article>
+  );
+}
+
 function BusinessRunsPanel({
   businessSystemId,
   revision,
@@ -1630,6 +1858,7 @@ function BusinessRunsPanel({
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState("");
   const [expanded, setExpanded] = useState(true);
+  const [busyRunAction, setBusyRunAction] = useState<{ id: string; action: "dispatch" | "cancel" | "retry" } | null>(null);
 
   const refresh = useCallback(
     async (signal?: AbortSignal) => {
@@ -1662,14 +1891,19 @@ function BusinessRunsPanel({
   }, [refresh, revision]);
 
   const runAction = async (action: "dispatch" | "cancel" | "retry", run: BusinessRunSummary) => {
+    if (busyRunAction) return;
+    setBusyRunAction({ id: run.id, action });
     setMessage("");
     try {
       if (action === "dispatch") await dispatchBusinessRun(run.id);
       else if (action === "cancel") await cancelBusinessRun(run.id);
       else await retryBusinessRun(run.id);
-      await refresh();
+      setMessage(action === "retry" ? "重试已提交，正在重新派发运行。" : "操作已提交。");
+      void refresh().catch(() => undefined);
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "运行操作失败");
+    } finally {
+      setBusyRunAction(null);
     }
   };
 
@@ -1718,25 +1952,17 @@ function BusinessRunsPanel({
           {materials.length > 0 && (
             <details className="detail-collapse business-run-inputs">
               <summary>选择输入物料{selectedInputs.length ? ` · 已选 ${selectedInputs.length} 项` : ""}</summary>
-              <div className="check-list">
+              <div className="material-input-list">
                 {materials.map((asset) => (
-                  <label key={asset.id} className="config-field">
-                    <span>
-                      <input
-                        type="checkbox"
-                        checked={selectedInputs.includes(asset.inputRef)}
-                        onChange={(event) =>
-                          setSelectedInputs((current) =>
-                            event.target.checked
-                              ? [...current, asset.inputRef]
-                              : current.filter((value) => value !== asset.inputRef),
-                          )
-                        }
-                      />{" "}
-                      {asset.title ?? asset.summary ?? asset.type}
-                    </span>
-                    <small>{asset.inputRef}</small>
-                  </label>
+                  <MaterialInputCard
+                    key={asset.id}
+                    asset={asset}
+                    inputRef={asset.inputRef}
+                    selected={selectedInputs.includes(asset.inputRef)}
+                    onToggle={(checked) => setSelectedInputs((current) => checked ? [...current, asset.inputRef] : current.filter((value) => value !== asset.inputRef))}
+                    onOpenAsset={onOpenAsset}
+                    onAskForeman={onAskForeman}
+                  />
                 ))}
               </div>
             </details>
@@ -1780,18 +2006,18 @@ function BusinessRunsPanel({
                           详情
                         </button>
                         {run.status === "queued" && (
-                          <button type="button" className="text-button" onClick={() => void runAction("dispatch", run)}>
-                            派发
+                          <button type="button" className="text-button" disabled={busyRunAction !== null} onClick={() => void runAction("dispatch", run)}>
+                            {busyRunAction?.id === run.id && busyRunAction.action === "dispatch" ? "派发中…" : "派发"}
                           </button>
                         )}
                         {active && (
-                          <button type="button" className="text-button" onClick={() => void runAction("cancel", run)}>
-                            取消
+                          <button type="button" className="text-button" disabled={busyRunAction !== null} onClick={() => void runAction("cancel", run)}>
+                            {busyRunAction?.id === run.id && busyRunAction.action === "cancel" ? "取消中…" : "取消"}
                           </button>
                         )}
                         {run.status === "failed" && (
-                          <button type="button" className="text-button" onClick={() => void runAction("retry", run)}>
-                            重试
+                          <button type="button" className="text-button" disabled={busyRunAction !== null} onClick={() => void runAction("retry", run)}>
+                            {busyRunAction?.id === run.id && busyRunAction.action === "retry" ? "重试中…" : "重试"}
                           </button>
                         )}
                         <AskForemanButton
@@ -1898,6 +2124,7 @@ function BusinessRunsPanel({
 function NodeDetail({
   node,
   bootstrap,
+  onOpenAsset,
   onConfigureOperator,
   onBindingSaved,
   onAskForeman,
@@ -1905,6 +2132,7 @@ function NodeDetail({
 }: {
   node: GraphNode;
   bootstrap: Bootstrap;
+  onOpenAsset: (asset: AssetRecord) => void;
   onConfigureOperator: (runtime?: string) => void;
   onBindingSaved: (unitId: string, binding: OperatorBindingView) => void;
   onAskForeman: (ref: ContextReference) => void;
@@ -1918,6 +2146,11 @@ function NodeDetail({
   const internalSteps = Array.isArray(metadata.internal_steps)
     ? metadata.internal_steps.filter((item): item is Record<string, unknown> => typeof item === "object" && item !== null)
     : [];
+  const businessSystemId = node.operatorBinding?.businessSystemId ?? node.group;
+  const auditAssets = bootstrap.assets.filter((asset) => asset.business_system_id === businessSystemId || asset.project_id === node.group);
+  const inputAssets = auditAssets.filter((asset) => asset.record_type === "material");
+  const outputAssets = auditAssets.filter((asset) => asset.record_type !== "material");
+  const auditAssetsForNode = operator ? inputAssets : machine ? auditAssets : [];
   return (
     <aside className="detail-panel">
       <button className="icon-button" onClick={onClose} aria-label="关闭节点详情">
@@ -1946,17 +2179,17 @@ function NodeDetail({
       </div>
       <div className="context-line">
         <span>输入</span>
-        <strong>{display(metadata.inputs, "由 Operator 管理")}</strong>
+        <strong>{display(metadata.inputs, inputAssets.length ? `${inputAssets.length} 项已登记物料` : "未声明")}</strong>
       </div>
       <div className="context-line">
         <span>输出</span>
-        <strong>{display(metadata.outputs, "由项目配置决定")}</strong>
+        <strong>{display(metadata.outputs, outputAssets.length ? `${outputAssets.length} 项已登记产物` : "未声明")}</strong>
       </div>
       {(operator || machine) && (
         <>
           <div className="context-line">
             <span>项目摘要</span>
-            <strong>{display(metadata.project_summary ?? metadata.project, "由项目配置决定")}</strong>
+            <strong>{display(metadata.project_summary ?? metadata.project, "未声明")}</strong>
           </div>
           <div className="context-line">
             <span>内部步骤</span>
@@ -1997,7 +2230,7 @@ function NodeDetail({
           </div>
           <div className="context-line">
             <span>交付判断</span>
-            <strong>{display(metadata.delivery, "由 Foreman、Operator 和项目配置判断")}</strong>
+            <strong>{display(metadata.delivery, "未声明")}</strong>
           </div>
         </>
       )}
@@ -2017,12 +2250,36 @@ function NodeDetail({
           </div>
           <div className="context-line">
             <span>工作流文件</span>
-            <strong>{display(metadata.workflows ?? metadata.workflow, "由项目配置决定")}</strong>
+            <strong>{display(metadata.workflows ?? metadata.workflow, "未声明")}</strong>
           </div>
           <div className="context-note">
-            {display(metadata.delivery, "Machine 是否承担交付由 Foreman、Operator 和项目配置判断")}
+            {display(metadata.delivery, "未声明交付职责")}
           </div>
         </>
+      )}
+      {(operator || machine) && (
+        <section className="detail-section audit-evidence">
+          <span className="eyebrow">AUDIT EVIDENCE</span>
+          <div className="audit-evidence-heading">
+            <strong>当前范围内的已登记记录</strong>
+            <small>{auditAssetsForNode.length} 项</small>
+          </div>
+          {auditAssetsForNode.length > 0 ? (
+            <ul className="audit-evidence-list">
+              {auditAssetsForNode.slice(0, 8).map((asset) => (
+                <li key={asset.id}>
+                  <button type="button" className="text-button" onClick={() => onOpenAsset(asset)}>
+                    {assetTitle(asset)}
+                  </button>
+                  <small>{asset.record_type === "material" ? "输入物料" : "产物"} · {asset.type} · {display(asset.status, "未声明")}</small>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="audit-evidence-empty">当前范围没有可展示的登记记录。</p>
+          )}
+          {auditAssetsForNode.length > 8 && <small className="audit-evidence-more">还有 {auditAssetsForNode.length - 8} 项，请打开资产入口查看完整列表。</small>}
+        </section>
       )}
       {node.type === "workarea" && (
         <>
@@ -2208,6 +2465,7 @@ function ComposePage({
               <NodeDetail
                 node={selected}
                 bootstrap={bootstrap}
+                onOpenAsset={onOpenAsset}
                 onConfigureOperator={onConfigureOperator}
                 onBindingSaved={onBindingSaved}
                 onAskForeman={onAskForeman}
@@ -2905,11 +3163,271 @@ function SecretDrawer({
 }
 
 const artifactFileDownload =
-  /^\/api\/v1\/projects\/[a-z0-9][a-z0-9_.-]*\/artifacts\/[a-z0-9][a-z0-9_.-]*\/files\/sha256(?::|%3a)[a-f0-9]{64}$/i;
+  /^\/api\/v1\/projects\/[a-z0-9][a-z0-9_.-]*\/(?:artifacts\/[a-z0-9][a-z0-9_.-]*\/files\/|files\/)sha256(?::|%3a)[a-f0-9]{64}$/i;
 
-function AssetFiles({ files }: { files: NonNullable<AssetRecord["files"]> }) {
+type AssetPreviewKind = "text" | "html" | "image" | "video" | "audio" | "pdf" | "office" | "unsupported";
+
+const MEDIA_TYPE_BY_EXTENSION: Record<string, string> = {
+  aac: "audio/aac",
+  avif: "image/avif",
+  bmp: "image/bmp",
+  css: "text/css",
+  csv: "text/csv",
+  gif: "image/gif",
+  htm: "text/html",
+  html: "text/html",
+  jpeg: "image/jpeg",
+  jpg: "image/jpeg",
+  js: "text/javascript",
+  json: "application/json",
+  m4a: "audio/mp4",
+  md: "text/markdown",
+  markdown: "text/markdown",
+  mov: "video/quicktime",
+  mp3: "audio/mpeg",
+  mp4: "video/mp4",
+  pdf: "application/pdf",
+  png: "image/png",
+  svg: "image/svg+xml",
+  ts: "text/typescript",
+  txt: "text/plain",
+  wav: "audio/wav",
+  webm: "video/webm",
+  webp: "image/webp",
+  xml: "application/xml",
+  yaml: "application/yaml",
+  yml: "application/yaml",
+};
+
+const EXTENSION_BY_MEDIA_TYPE: Record<string, string> = {
+  "application/json": "json",
+  "application/pdf": "pdf",
+  "application/xml": "xml",
+  "application/yaml": "yaml",
+  "audio/aac": "aac",
+  "audio/mp3": "mp3",
+  "audio/mpeg": "mp3",
+  "audio/mp4": "m4a",
+  "audio/wav": "wav",
+  "image/avif": "avif",
+  "image/bmp": "bmp",
+  "image/gif": "gif",
+  "image/jpeg": "jpg",
+  "image/png": "png",
+  "image/svg+xml": "svg",
+  "image/webp": "webp",
+  "text/css": "css",
+  "text/csv": "csv",
+  "text/html": "html",
+  "text/javascript": "js",
+  "text/markdown": "md",
+  "text/plain": "txt",
+  "text/typescript": "ts",
+  "video/mp4": "mp4",
+  "video/quicktime": "mov",
+  "video/webm": "webm",
+};
+
+function fileExtension(name: string): string {
+  return name.toLowerCase().split(".").at(-1) ?? "";
+}
+
+function appendMediaTypeExtension(name: string, mediaType?: string): string {
+  if (/\.[a-z0-9]{1,12}$/i.test(name)) return name;
+  const extension = mediaType ? EXTENSION_BY_MEDIA_TYPE[mediaType.toLowerCase()] : undefined;
+  return extension ? `${name}.${extension}` : name;
+}
+
+function assetFileName(file: NonNullable<AssetRecord["files"]>[number], index: number): string {
+  const basename = file.path && !file.path.includes("://") ? file.path.split(/[\\/]/).at(-1)?.trim() : undefined;
+  const rawName = basename && !basename.includes(":") ? basename : `文件附件 ${index + 1}`;
+  const declaredMediaType = assetFileMediaType(file);
+  const inferredMediaType = MEDIA_TYPE_BY_EXTENSION[fileExtension(rawName)];
+  return appendMediaTypeExtension(rawName, declaredMediaType ?? inferredMediaType);
+}
+
+function assetFileMediaType(file: NonNullable<AssetRecord["files"]>[number]): string | undefined {
+  if (!file.mediaType || !/^[\w.+-]+\/[\w.+-]+$/.test(file.mediaType)) return undefined;
+  return file.mediaType.toLowerCase() === "application/octet-stream" ? undefined : file.mediaType.toLowerCase();
+}
+
+function assetFilePreviewKind(name: string, mediaType?: string): AssetPreviewKind {
+  const extension = fileExtension(name);
+  if (mediaType === "text/html" || mediaType === "application/xhtml+xml" || extension === "html" || extension === "htm") return "html";
+  if (mediaType?.startsWith("text/") || mediaType === "application/json" || mediaType === "application/xml" || ["txt", "md", "markdown", "csv", "json", "xml", "yaml", "yml", "log", "html", "css", "js", "ts"].includes(extension)) return "text";
+  if (mediaType?.startsWith("image/") || ["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "avif"].includes(extension)) return "image";
+  if (mediaType?.startsWith("video/") || ["mp4", "webm", "mov", "m4v", "ogg"].includes(extension)) return "video";
+  if (mediaType?.startsWith("audio/") || ["mp3", "wav", "m4a", "aac", "flac", "oga"].includes(extension)) return "audio";
+  if (mediaType === "application/pdf" || extension === "pdf") return "pdf";
+  if (["doc", "docx", "xls", "xlsx", "ppt", "pptx"].includes(extension) || mediaType?.includes("word") || mediaType?.includes("spreadsheet") || mediaType?.includes("presentation")) return "office";
+  return "unsupported";
+}
+
+function assetPreviewLabel(kind: AssetPreviewKind): string {
+  return kind === "text" ? "文本" : kind === "html" ? "HTML" : kind === "image" ? "图片" : kind === "video" ? "视频" : kind === "audio" ? "音频" : kind === "pdf" ? "PDF" : kind === "office" ? "Office" : "文件";
+}
+
+function rewriteHtmlAssetLinks(html: string, relatedFiles: ReadonlyMap<string, string>): string {
+  const document = new DOMParser().parseFromString(html, "text/html");
+  for (const script of document.querySelectorAll("script")) script.remove();
+  for (const element of document.querySelectorAll<HTMLElement>("[href], [src]")) {
+    const attribute = element.hasAttribute("href") ? "href" : "src";
+    const reference = element.getAttribute(attribute)?.trim();
+    if (!reference || /^(?:[a-z]+:|\/\/|#)/i.test(reference)) continue;
+    const [fileName] = reference.split("#", 1);
+    const name = fileName.replaceAll("\\", "/").split("/").at(-1) ?? fileName;
+    const target = relatedFiles.get(name);
+    if (target) {
+      element.setAttribute(attribute, target);
+      if (element.tagName === "A") {
+        element.setAttribute("data-mao-download-name", name);
+      }
+    }
+  }
+  if (relatedFiles.size) {
+    const bridge = document.createElement("script");
+    bridge.textContent = `document.addEventListener("click", function(event) {
+      var link = event.target.closest("a[data-mao-download-name]");
+      if (!link) return;
+      event.preventDefault();
+      parent.postMessage({ type: "mao-asset-download", name: link.getAttribute("data-mao-download-name") }, "*");
+    }, true);`;
+    document.body.append(bridge);
+  }
+  return `<!doctype html>${document.documentElement.outerHTML}`;
+}
+
+function AssetFilePreview({ file, name, url, mediaType, relatedFiles: relatedFileMap }: {
+  file: NonNullable<AssetRecord["files"]>[number];
+  name: string;
+  url: string;
+  mediaType?: string;
+  relatedFiles?: ReadonlyMap<string, string>;
+}): ReactElement {
+  const kind = assetFilePreviewKind(name, mediaType);
+  const [open, setOpen] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [text, setText] = useState("");
+  const [objectUrl, setObjectUrl] = useState<string>();
+  const relatedFiles = relatedFileMap ?? new Map<string, string>();
+  const htmlFrameRef = useRef<HTMLIFrameElement>(null);
+  const loaded = useRef(false);
+
+  useEffect(() => () => {
+    if (objectUrl) URL.revokeObjectURL(objectUrl);
+  }, [objectUrl]);
+
+  useEffect(() => {
+    if (!open) return;
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    window.addEventListener("keydown", closeOnEscape);
+    return () => window.removeEventListener("keydown", closeOnEscape);
+  }, [open]);
+
+  useEffect(() => {
+    if (!open || kind !== "html") return;
+    const handleMessage = (event: MessageEvent<{ type?: unknown; name?: unknown }>) => {
+      if (event.source !== htmlFrameRef.current?.contentWindow || event.data?.type !== "mao-asset-download") return;
+      const name = typeof event.data.name === "string" ? event.data.name : "";
+      const target = relatedFiles.get(name);
+      if (!target) return;
+      void downloadAssetFile(target, name).catch((cause) => {
+        setError(cause instanceof Error ? cause.message : "无法下载资产文件");
+      });
+    };
+    window.addEventListener("message", handleMessage);
+    return () => window.removeEventListener("message", handleMessage);
+  }, [kind, open, relatedFiles]);
+
+  const preview = async () => {
+    if (kind === "office") {
+      const viewerUrl = `https://view.officeapps.live.com/op/view.aspx?src=${encodeURIComponent(new URL(url, window.location.origin).toString())}`;
+      window.open(viewerUrl, "_blank", "noopener,noreferrer");
+      return;
+    }
+    setOpen(true);
+    if (loaded.current || loading || kind === "unsupported") return;
+    setLoading(true);
+    setError("");
+    try {
+      const blob = await fetchAssetFile(url);
+      const typedBlob = mediaType && blob.type !== mediaType ? new Blob([await blob.arrayBuffer()], { type: mediaType }) : blob;
+      if (kind === "text") {
+        const value = await typedBlob.text();
+        setText(value.slice(0, 2_000_000));
+      } else if (kind === "html") {
+        const value = rewriteHtmlAssetLinks(await typedBlob.text(), relatedFiles);
+        setObjectUrl(URL.createObjectURL(new Blob([value], { type: "text/html" })));
+      } else {
+        setObjectUrl(URL.createObjectURL(typedBlob));
+      }
+      loaded.current = true;
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "文件预览失败");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div className="asset-file-preview">
+      <div className="asset-file-actions">
+        <button type="button" className="text-button" onClick={() => void preview()} disabled={loading || kind === "unsupported"}>
+          {loading ? "加载预览中…" : open ? "刷新预览" : `预览${assetPreviewLabel(kind)}`}
+        </button>
+        {kind === "office" && <small>通过 Microsoft 365 Web Viewer 打开</small>}
+      </div>
+      {open && createPortal(
+        <div className="asset-preview-modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setOpen(false); }}>
+          <section className="asset-preview-modal" role="dialog" aria-modal="true" aria-labelledby="asset-preview-title">
+            <header className="asset-preview-modal-head">
+              <div>
+                <span className="eyebrow">FILE PREVIEW</span>
+                <h2 id="asset-preview-title">{name}</h2>
+                <small>{mediaType ?? "文件"}</small>
+              </div>
+              <button type="button" className="icon-button" onClick={() => setOpen(false)} aria-label="关闭预览">×</button>
+            </header>
+            <div className="asset-preview-modal-body">
+              {error && <div className="context-note" role="status">{error}</div>}
+              {!error && loading && <div className="asset-preview-loading">正在读取文件…</div>}
+              {!error && !loading && (
+                <div className={`asset-preview-surface asset-preview-surface-${kind}`}>
+                  {kind === "text" && <pre className="asset-preview-text">{text || "文件为空"}</pre>}
+                  {kind === "html" && objectUrl && <iframe ref={htmlFrameRef} className="asset-preview-frame" src={objectUrl} sandbox="allow-scripts" title={`预览 ${name}`} />}
+                  {kind === "image" && objectUrl && <img className="asset-preview-image" src={objectUrl} alt={name} />}
+                  {kind === "video" && objectUrl && <video className="asset-preview-media" src={objectUrl} controls preload="metadata" />}
+                  {kind === "audio" && objectUrl && <audio className="asset-preview-media" src={objectUrl} controls preload="metadata" />}
+                  {kind === "pdf" && objectUrl && <iframe className="asset-preview-frame" src={objectUrl} title={`预览 ${name}`} />}
+                  {!objectUrl && kind !== "text" && <span className="field-hint">文件内容为空</span>}
+                </div>
+              )}
+            </div>
+          </section>
+        </div>,
+        document.body,
+      )}
+      {file.digest && <small className="asset-file-digest">{file.digest}</small>}
+    </div>
+  );
+}
+
+function AssetFiles({ files, relatedAssets = [] }: { files: NonNullable<AssetRecord["files"]>; relatedAssets?: AssetRecord[] }) {
   const [downloading, setDownloading] = useState<string>();
   const [error, setError] = useState("");
+  const downloadableFiles = new Map<string, string>();
+  const addDownloadableFile = (file: NonNullable<AssetRecord["files"]>[number], index: number) => {
+    const name = assetFileName(file, index);
+    const url = file.download && artifactFileDownload.test(file.download) ? file.download : undefined;
+    if (url) downloadableFiles.set(name, url);
+  };
+  files.forEach((file, index) => {
+    addDownloadableFile(file, index);
+  });
+  relatedAssets.forEach((item) => item.files?.forEach(addDownloadableFile));
   async function download(url: string, name: string) {
     setDownloading(url);
     setError("");
@@ -2926,29 +3444,35 @@ function AssetFiles({ files }: { files: NonNullable<AssetRecord["files"]> }) {
       <summary>文件附件</summary>
       <ul className="check-list">
         {files.map((file, index) => {
-          const basename = file.path && !file.path.includes("://") ? file.path.split(/[\\/]/).at(-1)?.trim() : undefined;
-          const name = basename && !basename.includes(":") ? basename : "文件附件";
+          const name = assetFileName(file, index);
           const url = file.download && artifactFileDownload.test(file.download) ? file.download : undefined;
-          const mediaType = file.mediaType && /^[\w.+-]+\/[\w.+-]+$/.test(file.mediaType) ? file.mediaType : undefined;
+          const mediaType = assetFileMediaType(file);
+          const resolvedMediaType = mediaType ?? MEDIA_TYPE_BY_EXTENSION[fileExtension(name)];
           return (
             <li key={`${file.ref}-${index}`} className="breakable">
               {url ? (
-                <button
-                  className="text-button"
-                  type="button"
-                  onClick={() => void download(url, name)}
-                  disabled={Boolean(downloading)}
-                  aria-label={`下载 ${name}`}
-                >
-                  {downloading === url ? "下载中…" : name}
-                </button>
+                <div className="asset-file-entry">
+                  <div className="asset-file-heading">
+                    <strong>{name}</strong>
+                    <button
+                      className="text-button"
+                      type="button"
+                      onClick={() => void download(url, name)}
+                      disabled={Boolean(downloading)}
+                      aria-label={`下载 ${name}`}
+                    >
+                      {downloading === url ? "下载中…" : "下载"}
+                    </button>
+                  </div>
+                  <AssetFilePreview file={file} name={name} url={url} mediaType={resolvedMediaType} relatedFiles={downloadableFiles} />
+                </div>
               ) : (
                 <strong>{name}</strong>
               )}
-              {mediaType && (
+              {resolvedMediaType && (
                 <>
                   {" "}
-                  <small>{mediaType}</small>
+                  <small>{resolvedMediaType}</small>
                 </>
               )}
             </li>
@@ -2966,12 +3490,14 @@ function AssetFiles({ files }: { files: NonNullable<AssetRecord["files"]> }) {
 
 function AssetDrawer({
   asset,
+  relatedAssets,
   scope,
   onClose,
   onFeedback,
   onAskForeman,
 }: {
   asset: AssetRecord;
+  relatedAssets?: AssetRecord[];
   scope?: WebScope;
   onClose: () => void;
   onFeedback: (text: string, ref: string, scope?: WebScope) => Promise<void>;
@@ -3071,7 +3597,7 @@ function AssetDrawer({
           ))}
         </div>
       </section>
-      {asset.files?.length ? <AssetFiles files={asset.files} /> : null}
+      {asset.files?.length ? <AssetFiles files={asset.files} relatedAssets={relatedAssets} /> : null}
       <form className="secret-form" onSubmit={submitFeedback}>
         <label className="config-field">
           <span>对这个产物的改进意见</span>
@@ -3838,7 +4364,7 @@ export function App(): ReactElement {
   const activeActionCard = bootstrap?.human_action_cards?.find((card) => card.id === activeActionCardId && (card.status === "open" || card.status === "claimed"));
 
   return (
-    <div className={`app-shell dock-${sidebarDock} theme-${theme}`}>
+    <div className={`app-shell dock-${sidebarDock} theme-${theme} ${sidebarOpen ? "sidebar-open" : ""}`}>
       <Sidebar
         open={sidebarOpen}
         docking={sidebarDocking}
@@ -4068,6 +4594,7 @@ export function App(): ReactElement {
         <AssetDrawer
           key={activeAsset.id}
           asset={activeAsset}
+          relatedAssets={bootstrap?.assets ?? []}
           scope={activeWebScope()}
           onFeedback={sendAssetFeedback}
           onAskForeman={handleAskForeman}

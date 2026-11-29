@@ -132,7 +132,7 @@ export const getLogsPage = (options: {
   return api<LogPageData>(`/api/web/logs/page?${params.toString()}${scopeQuery(options.scope)}`, { signal: options.signal });
 };
 export const getHarnesses = () => api<HarnessRecord[]>("/api/web/harnesses");
-export const discoverHarnessModels = (payload: { interface_type: "openai" | "anthropic" | "gemini"; base_url: string; api_key: string }) =>
+export const discoverHarnessModels = (payload: { interface_type: "openai" | "anthropic" | "gemini"; base_url: string; api_key?: string; api_key_profile_id?: string }) =>
   api<ModelCatalog>("/api/web/harnesses/discover-models", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -334,10 +334,14 @@ async function downloadFile(path: string, name: string, fallback: string, showSe
     const payload = showServerError ? await response.json().catch(() => null) : null;
     throw new ApiError(typeof payload?.message === "string" ? payload.message : fallback, response.status, payload);
   }
+  const disposition = response.headers.get("content-disposition") ?? "";
+  const encodedName = disposition.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
+  const plainName = disposition.match(/filename="?([^";]+)"?/i)?.[1];
+  const serverName = encodedName ? decodeURIComponent(encodedName) : plainName;
   const href = URL.createObjectURL(await response.blob());
   const link = document.createElement("a");
   link.href = href;
-  link.download = name;
+  link.download = /\.[a-z0-9]{1,12}$/i.test(name) ? name : serverName || name || "下载文件";
   document.body.append(link);
   link.click();
   link.remove();
@@ -345,6 +349,13 @@ async function downloadFile(path: string, name: string, fallback: string, showSe
 }
 
 export const downloadAssetFile = (path: string, name: string) => downloadFile(path, name, "无法下载资产文件");
+export const fetchAssetFile = async (path: string): Promise<Blob> => {
+  const target = new URL(path, window.location.origin);
+  if (target.origin !== window.location.origin) throw new Error("文件预览地址无效");
+  const response = await fetch(target, { headers: authHeaders(), redirect: "error" });
+  if (!response.ok) throw new ApiError("无法读取资产文件", response.status, null);
+  return response.blob();
+};
 export const downloadBusinessPackage = (systemId: string) =>
   downloadFile(`/api/v1/business-systems/${encodeURIComponent(systemId)}/package`, "business.mao.tar", "无法导出业务包", true);
 export const importBusinessPackage = (file: File) =>
