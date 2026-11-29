@@ -108,6 +108,12 @@ export const getMentions = (query = "", scope?: WebScope, signal?: AbortSignal) 
 };
 export const getGraph = (scope: "factory" | "workarea", workarea?: string, signal?: AbortSignal) =>
   api<Graph>(`/api/web/graph?scope=${scope}${workarea ? `&workarea=${encodeURIComponent(workarea)}` : ""}`, { signal });
+export const updateBusinessSystemControl = (systemId: string, patch: { status?: "active" | "disabled" | "archived"; hidden?: boolean }) =>
+  api<{ id: string; status: string; hidden?: boolean; disabled?: boolean }>(`/api/v1/business-systems/${encodeURIComponent(systemId)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(patch),
+  });
 export const getTalk = (scope?: WebScope, signal?: AbortSignal) => api<TalkMessage[]>(`/api/web/talk?limit=80${scopeQuery(scope)}`, { signal });
 export const PAGE_SIZE = 50;
 export type CursorDirection = "older" | "newer";

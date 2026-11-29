@@ -522,6 +522,14 @@ export interface BusinessSystemDetail {
   materials?: AssetRecord[];
 }
 
+export interface HiddenWorkarea {
+  id: string;
+  name: string;
+  description?: string;
+  status: string;
+  hidden: boolean;
+}
+
 export interface Bootstrap {
   version: string;
   businessPackages?: { import: boolean; export: string[]; accept: string[] };
@@ -546,6 +554,7 @@ export interface Bootstrap {
     routes?: Record<string, { page: string; filter?: string }>;
   };
   graph: { factory: Graph; workarea?: Graph | null };
+  hidden_workareas?: HiddenWorkarea[];
   assets: AssetRecord[];
   improvements?: ImprovementRequest[];
   runtime_revisions?: RuntimeRevisionView[];
