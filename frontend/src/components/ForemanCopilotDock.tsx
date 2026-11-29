@@ -473,7 +473,6 @@ export function ForemanCopilotDock({
         <span className="foreman-context-machine">▱ 此计算机</span>
         <span className="foreman-context-divider">/</span>
         <span className="foreman-context-scope">{scopeTitle || "全局工厂"}</span>
-        <button type="button" className="foreman-context-more" aria-label="更多对话选项">•••</button>
       </div>
       <div className="panel-head">
         <div>
