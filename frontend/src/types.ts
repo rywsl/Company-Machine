@@ -122,7 +122,25 @@ export interface AssetRecord {
   expired: boolean;
   created_at?: string;
   meta?: Record<string, unknown>;
+  project_source?: ProjectSourceDetails;
   source?: { run?: string; node?: string } | null;
+}
+
+export interface ProjectSourceDetails {
+  project_id: string;
+  project_name: string;
+  requirements?: string;
+  metadata: Record<string, unknown>;
+  sources: Array<{
+    id: string;
+    kind: string;
+    repoUrl?: string;
+    fileRef?: string;
+    metadata: Record<string, unknown>;
+    createdAt?: string;
+  }>;
+  created_at?: string;
+  updated_at?: string;
 }
 
 export interface AssetPageData {

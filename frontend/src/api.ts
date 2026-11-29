@@ -25,6 +25,7 @@ import type {
   MentionNode,
   OperatorBindingView,
   PlatformSettings,
+  ProjectSourceDetails,
   SecretRecord,
   StreamEvent,
   TalkMessage,
@@ -86,6 +87,15 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
 }
 
 export const getBootstrap = (scope?: WebScope, signal?: AbortSignal) => api<Bootstrap>(`/api/web/bootstrap?assetLimit=${PAGE_SIZE}${scopeQuery(scope)}`, { signal });
+export const updateProjectSource = (projectId: string, payload: {
+  name?: string;
+  requirements?: string | null;
+  sources?: Array<{ id: string; repo_url?: string | null; file_ref?: string | null; metadata?: Record<string, unknown> }>;
+}) => api<{ id: string; name: string; metadata?: Record<string, unknown>; sources: ProjectSourceDetails["sources"] }>(`/api/v1/projects/${encodeURIComponent(projectId)}`, {
+  method: "PATCH",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify(payload),
+});
 export const getMentions = (query = "", scope?: WebScope, signal?: AbortSignal) => {
   const params = new URLSearchParams({ q: query });
   if (scope?.business_system_id) {
