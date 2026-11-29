@@ -7,7 +7,7 @@ const pinnedImagePattern = /^[^\s@]+@sha256:[0-9a-f]{64}$/i;
 export function isTestFixtureForemanImage(image: string | undefined): boolean {
   const normalized = image?.trim().toLowerCase();
   return normalized?.startsWith("localhost/mao-test/operator@") === true
-    || normalized?.startsWith("mao-test/operator@");
+    || normalized?.startsWith("mao-test/operator@") === true;
 }
 
 export function defaultTrustedForemanImage(env: NodeJS.ProcessEnv = process.env): string | undefined {
