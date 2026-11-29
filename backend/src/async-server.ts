@@ -11,7 +11,7 @@ import { businessSystemDisabled, businessSystemHidden, type Artifact, type Busin
 import { foremanContainerNetwork, harnessControlPlaneRoot, harnessEndpointEnv, inspectHarnessTransport, officialHarness, officialHarnesses, resolveHarnessExecutable, type HarnessDefinition } from "./harness";
 import { operatorBindingView, parseOperatorBinding } from "./operator-binding";
 import { ensureHarnessAdapter } from "./harness-adapters";
-import { fileDownloadName, mediaTypeOf } from "./legacy/warehouse";
+import { fileDownloadName, mediaTypeFromBytes, mediaTypeOf } from "./legacy/warehouse";
 
 import { verifyHarness } from "./harness-verification";
 import { AsyncIngressService } from "./ingress";
@@ -1580,7 +1580,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const file = lstatSync(path, { throwIfNoEntry: false });
         if (!file?.isFile() || file.size !== grant.size) return response({ error: "artifact file was not found" }, 404);
         const declaredMediaType = grant.mediaType && grant.mediaType !== "application/octet-stream" ? grant.mediaType : undefined;
-        const mediaType = declaredMediaType ?? mediaTypeOf(grant.path ?? digest);
+        const namedMediaType = mediaTypeOf(grant.path ?? digest);
+        const mediaType = declaredMediaType ?? (namedMediaType !== "application/octet-stream"
+          ? namedMediaType
+          : mediaTypeFromBytes(new Uint8Array(await Bun.file(path).slice(0, 1024).arrayBuffer())) ?? namedMediaType);
         const filename = fileDownloadName(grant.path, mediaType, `artifact-${artifactFile[2]}`);
         return new Response(Bun.file(path), { headers: {
           "content-type": mediaType,

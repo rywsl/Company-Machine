@@ -44,6 +44,12 @@ export function mediaTypeOf(path: string): string {
   const dot = name.lastIndexOf(".");
   return dot < 0 ? "application/octet-stream" : MEDIA[name.slice(dot + 1).toLowerCase()] ?? "application/octet-stream";
 }
+export function mediaTypeFromBytes(bytes: Uint8Array): string | undefined {
+  if (bytes.length >= 5 && new TextDecoder().decode(bytes.subarray(0, 5)) === "%PDF-") return "application/pdf";
+  const text = new TextDecoder().decode(bytes.subarray(0, 1024)).replace(/^\uFEFF/, "").trimStart();
+  if (/^<!doctype\s+html(?:\s|>)/i.test(text) || /^<html(?:\s|>)/i.test(text)) return "text/html";
+  return undefined;
+}
 export function extensionForMediaType(mediaType: string | undefined): string | undefined {
   return mediaType ? MEDIA_EXTENSIONS[mediaType.toLowerCase()] : undefined;
 }

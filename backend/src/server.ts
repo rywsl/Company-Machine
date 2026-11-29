@@ -8,7 +8,7 @@ import { executeOfflineGraphPlan, readGraphShadowCases } from "./business-graph-
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { RandomIds, canonicalBytes, digestBytes, type Clock } from "./legacy/foundation";
-import { fileDownloadName, mediaTypeOf, Warehouse } from "./legacy/warehouse";
+import { fileDownloadName, mediaTypeFromBytes, mediaTypeOf, Warehouse } from "./legacy/warehouse";
 import { businessSystemDisabled, businessSystemHidden, type Artifact, type BusinessConversion, type BusinessSystem, type Event, type HarnessProfile, type OperatorSignalKind, type OperatorSignalSeverity, type ProjectUpdate, type TalkMessage } from "./models";
 import type { RuntimeHealth } from "../runtime/podman";
 import { selectedContainerProvider } from "../runtime/selected";
@@ -1744,7 +1744,10 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const file = lstatSync(path, { throwIfNoEntry: false });
       if (!file?.isFile() || file.size !== grant.size) return response({ error: "artifact file was not found" }, 404);
       const declaredMediaType = grant.mediaType && grant.mediaType !== "application/octet-stream" ? grant.mediaType : undefined;
-      const mediaType = declaredMediaType ?? mediaTypeOf(grant.path ?? digest);
+      const namedMediaType = mediaTypeOf(grant.path ?? digest);
+      const mediaType = declaredMediaType ?? (namedMediaType !== "application/octet-stream"
+        ? namedMediaType
+        : mediaTypeFromBytes(new Uint8Array(await Bun.file(path).slice(0, 1024).arrayBuffer())) ?? namedMediaType);
       const filename = fileDownloadName(grant.path, mediaType, `artifact-${artifactId}`);
       return new Response(Bun.file(path), { headers: {
         "content-type": mediaType, "x-content-type-options": "nosniff", "cache-control": "no-store",
