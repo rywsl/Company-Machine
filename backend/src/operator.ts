@@ -1,6 +1,6 @@
 import type { EventBus } from "./event-bus";
 import type { ArtifactFileGrant, SqliteStore } from "./db";
-import type { Artifact, BusinessUnit, OperatorSignalKind, OperatorSignalSeverity, UnitRun } from "./models";
+import type { Artifact, BusinessUnit, Event, OperatorSignalKind, OperatorSignalSeverity, UnitRun } from "./models";
 import type { OperatorSignalInput } from "./db";
 import { materialOutputRoot, type CollectedMaterialFile, type createMaterialFileStage, type StagedMaterialFile } from "./material-files";
 import { projectSourceFacts } from "./project-sources";
@@ -12,6 +12,8 @@ import { resolveOperatorBinding } from "./operator-binding";
 import { createUnitRunOwner, unitRunOwnerExited, unitRunProcessScope } from "./unit-run-owner";
 import { SourceToolUnavailableError } from "./source-fetcher";
 import { join } from "node:path";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { openOperatorMailbox, writePlatformContract, type OperatorMailbox } from "./platform-contract";
 import { validateOperatorSandboxGrant, type OperatorSandboxGrant } from "./runtime-revisions";
 
@@ -37,6 +39,42 @@ type ArtifactDraft = Omit<Artifact, "id" | "createdAt">;
 type PendingFiles = { draft: ArtifactDraft; staged: Array<{ position: number; file: StagedMaterialFile }> };
 type MaterialRecord = ReturnType<SqliteStore["resolveBusinessMaterialRefs"]>[number];
 type MountedFile = ArtifactFileGrant & { containerPath: string };
+
+type ScriptOperator = { source: string; language: "javascript" };
+
+function scriptOperator(unit: BusinessUnit): ScriptOperator | undefined {
+  if (unit.metadata.operator_mode !== "script") return undefined;
+  const script = unit.metadata.script && typeof unit.metadata.script === "object" && !Array.isArray(unit.metadata.script)
+    ? unit.metadata.script as Record<string, unknown> : {};
+  return typeof script.source === "string" && script.source.trim()
+    ? { source: script.source, language: "javascript" }
+    : undefined;
+}
+
+function scriptRecord(value: unknown, projectId: string, unit: BusinessUnit): ArtifactDraft | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const item = value as Record<string, unknown>;
+  if (item.type !== undefined && item.type !== "mao.record") return undefined;
+  if (typeof item.kind !== "string" || typeof item.ref !== "string" || typeof item.summary !== "string" || !item.summary.trim()) return undefined;
+  if (item.files !== undefined && (!Array.isArray(item.files) || item.files.some((file) => !file || typeof file !== "object" || Array.isArray(file) || typeof (file as Record<string, unknown>).ref !== "string"))) return undefined;
+  return {
+    projectId,
+    recordType: item.record_type === "artifact" ? "artifact" : "material",
+    kind: item.kind,
+    ref: item.ref,
+    title: typeof item.title === "string" ? item.title : undefined,
+    description: typeof item.description === "string" ? item.description : undefined,
+    summary: item.summary,
+    purpose: typeof item.purpose === "string" ? item.purpose : undefined,
+    status: typeof item.status === "string" ? item.status : "produced",
+    producer: { operator: unit.id, machine: unit.machineRef, harness: "bun-script" },
+    files: Array.isArray(item.files) ? item.files as Artifact["files"] : undefined,
+    inputs: Array.isArray(item.inputs) ? item.inputs.filter((entry): entry is string => typeof entry === "string") : undefined,
+    outputs: Array.isArray(item.outputs) ? item.outputs.filter((entry): entry is string => typeof entry === "string") : undefined,
+    lineage: Array.isArray(item.lineage) ? item.lineage.filter((entry): entry is string => typeof entry === "string") : undefined,
+    metadata: item,
+  };
+}
 
 export function projectCredentialName(name: unknown): name is string {
   return typeof name === "string" && /^[A-Z][A-Z0-9_]{0,95}$/.test(name)
@@ -228,6 +266,117 @@ export class OperatorCoordinator {
     await Promise.allSettled(this.active.values());
   }
 
+  private async runScript(runId: string, unitRun: UnitRun, unit: BusinessUnit, script: ScriptOperator): Promise<string | null | undefined> {
+    if (!unit.projectId) throw new Error("operator-project-unavailable");
+    const projectId = unit.projectId;
+    const sessionId = `bun-script:${unitRun.id}`;
+    const owner = createUnitRunOwner();
+    const claimed = this.options.store.claimUnitRun(runId, unit.id, sessionId, owner);
+    if (!claimed) return;
+    const project = this.options.store.getProject(projectId);
+    const materials = this.options.store.resolveBusinessMaterialRefs(unit.businessSystemId, unitRun.inputs).map(({ ref, record }) => ({
+      ref,
+      record: record ? {
+        id: record.id, kind: record.kind, record_type: record.recordType, title: record.title,
+        description: record.description, summary: record.summary, purpose: record.purpose,
+        files: record.files,
+      } : undefined,
+    }));
+    const input = JSON.stringify({
+      version: 1,
+      runId,
+      unit: { id: unit.id, name: unit.name, projectId: unit.projectId, businessSystemId: unit.businessSystemId },
+      project: { id: project.id, name: project.name, requirements: project.metadata.requirements, sources: project.sources },
+      inputs: unitRun.inputs,
+      materials,
+    });
+    const root = mkdtempSync(join(tmpdir(), "mao-business-script-"));
+    const scriptPath = join(root, "operator.mjs");
+    const inputPath = join(root, "input.json");
+    writeFileSync(scriptPath, script.source, { encoding: "utf8", mode: 0o600 });
+    writeFileSync(inputPath, input, { encoding: "utf8", mode: 0o600 });
+    let child: ReturnType<typeof Bun.spawn> | undefined;
+    try {
+      child = Bun.spawn([process.execPath, scriptPath], {
+        cwd: this.cwd,
+        env: {
+          MAO_OPERATOR_MODE: "script",
+          MAO_BUSINESS_SYSTEM_ID: unit.businessSystemId,
+          MAO_PROJECT_ID: projectId,
+          MAO_SCRIPT_INPUT_FILE: inputPath,
+        },
+        stdout: "pipe",
+      });
+      const [stdout, exitCode] = await Promise.all([
+        new Response(child.stdout).text(),
+        child.exited,
+      ]);
+      if (exitCode !== 0) throw new Error(`脚本退出码 ${exitCode}`);
+      const records: ArtifactDraft[] = [];
+      let waitingForForeman = false;
+      for (const line of stdout.replace(/^\uFEFF/, "").split(/\r?\n/).map((item) => item.trim()).filter(Boolean)) {
+        let value: unknown;
+        try { value = JSON.parse(line); } catch { continue; }
+        if (value && typeof value === "object" && !Array.isArray(value) && (value as Record<string, unknown>).type === "mao.signal") {
+          const signal = value as Record<string, unknown>;
+          const summary = typeof signal.summary === "string" ? signal.summary.trim() : "";
+          if (!summary) continue;
+          const kind = this.isSignalKind(signal.kind) ? signal.kind : "question";
+          const severity = this.isSignalSeverity(signal.severity) ? signal.severity : "blocking";
+          const requiresAction = signal.requires_action !== false;
+          this.signal(unit, unitRun, kind, severity, summary, {
+            detail: typeof signal.detail === "string" ? signal.detail : undefined,
+            requiredResource: typeof signal.required_resource === "string" ? signal.required_resource : undefined,
+            requestedAction: typeof signal.requested_action === "string" ? signal.requested_action : undefined,
+            requiresAction,
+            source: "script",
+          });
+          waitingForForeman ||= requiresAction;
+          continue;
+        }
+        const record = scriptRecord(value, projectId, unit);
+        if (record) records.push(record);
+      }
+      if (waitingForForeman) {
+        const waiting = this.options.store.completeUnitRun(unitRun.id, "waiting_resources", [], "waiting-foreman-action", owner.token);
+        if (waiting) this.options.events.publish("operator.run.waiting_foreman", waiting);
+        return null;
+      }
+      if (!records.length) throw new Error("脚本没有输出 mao.record 记录");
+      const saved = this.options.store.db.transaction(() => {
+        const outputs: string[] = [];
+        const events: Event[] = [];
+        for (const draft of records) {
+          const invalidRefs = this.options.store.invalidBusinessInputRefs(unit.businessSystemId, [...(draft.inputs ?? []), ...(draft.lineage ?? [])]);
+          if (invalidRefs.length) throw new Error(`脚本引用了当前厂区之外的物料: ${invalidRefs.join(", ")}`);
+          const artifact = this.options.store.addArtifact(draft);
+          outputs.push(`${artifact.recordType}://${artifact.id}`);
+          events.push(this.options.store.appendEvent("artifact.created", artifact));
+        }
+        const completed = this.options.store.completeUnitRun(unitRun.id, "completed", outputs, undefined, owner.token);
+        return { completed, events };
+      }).immediate();
+      for (const event of saved.events) this.options.events.notifyCommitted(event);
+      if (saved.completed) {
+        this.options.events.publish("operator.run.completed", saved.completed);
+        this.signal(unit, unitRun, "completed", "info", "脚本 Operator 已完成本轮工作", { refs: saved.completed.outputs, requiresAction: false, source: "script" });
+        return saved.completed.id;
+      }
+      return null;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "脚本 Operator 执行失败";
+      const completed = this.options.store.completeUnitRun(unitRun.id, "failed", [], message, owner.token);
+      if (completed) {
+        this.options.events.publish("operator.run.failed", completed);
+        this.signal(unit, unitRun, "failed", "error", "脚本 Operator 执行失败", { detail: message, requiresAction: true, source: "script" });
+      }
+      return null;
+    } finally {
+      try { child?.kill(); } catch { /* process already exited */ }
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+
   private async run(runId: string, unitRunId: string): Promise<string | null | undefined> {
     if (this.closed || this.cancelledRuns.has(runId)) return;
     this.awaitingRuntime.delete(unitRunId);
@@ -238,6 +387,16 @@ export class OperatorCoordinator {
       this.options.store.completeUnitRun(unitRun.id, "blocked", [], "operator-project-unavailable");
       if (unit) this.signal(unit, unitRun, "blocked", "blocking", "Operator 缺少可用项目", { detail: "operator-project-unavailable", requiresAction: true });
       return;
+    }
+    if (unit.metadata.operator_mode === "script") {
+      const script = scriptOperator(unit);
+      if (!script) {
+        this.options.store.completeUnitRun(unitRun.id, "blocked", [], "script-source-missing");
+        this.options.events.publish("operator.run.blocked", { runId, unitRunId, reason: "script-source-missing" });
+        this.signal(unit, unitRun, "blocked", "blocking", "脚本 Operator 没有可执行代码", { detail: "script-source-missing", requiresAction: true, source: "script" });
+        return;
+      }
+      return this.runScript(runId, unitRun, unit, script);
     }
     const binding = resolveOperatorBinding(unit, this.options.store.listHarnessProfiles());
     if ("reason" in binding) {

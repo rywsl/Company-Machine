@@ -1177,9 +1177,24 @@ export class AsyncBusinessStore {
   }
 
   async updateOperatorBinding(businessSystemId: string, id: string, binding: { harnessRuntime: string; model?: string }): Promise<BusinessUnit | undefined> {
-    const result = await this.db.query("UPDATE business_units SET harness_runtime=?, model=?, updated_at=? WHERE id=? AND business_system_id=? AND kind='operator'")
-      .run(binding.harnessRuntime, binding.model ?? null, this.timestamp(), id, businessSystemId);
+    const current = await this.db.query("SELECT metadata FROM business_units WHERE id=? AND business_system_id=? AND kind='operator'").get(id, businessSystemId) as { metadata?: string } | undefined;
+    if (!current) return undefined;
+    const metadata = { ...parseJson(current.metadata), operator_mode: "harness" };
+    const result = await this.db.query("UPDATE business_units SET harness_runtime=?, model=?, metadata=?, updated_at=? WHERE id=? AND business_system_id=? AND kind='operator'")
+      .run(binding.harnessRuntime, binding.model ?? null, json(metadata), this.timestamp(), id, businessSystemId);
     return result.changes ? this.getBusinessUnit(id) : undefined;
+  }
+
+  async updateBusinessUnitScript(businessSystemId: string, id: string, source: string, updatedBy = "foreman"): Promise<BusinessUnit | undefined> {
+    return this.atomic(async (db) => {
+      const current = await db.query("SELECT * FROM business_units WHERE id=? AND business_system_id=? AND kind='operator'").get(id, businessSystemId) as any;
+      if (!current) return undefined;
+      const timestamp = this.timestamp();
+      const metadata = { ...parseJson(current.metadata), operator_mode: "script", script: { language: "javascript", source, updated_at: timestamp, updated_by: updatedBy } };
+      await db.query("UPDATE business_units SET metadata=?, updated_at=? WHERE id=? AND business_system_id=? AND kind='operator'")
+        .run(json(metadata), timestamp, id, businessSystemId);
+      return this.getBusinessUnit(id);
+    });
   }
 
   async getBusinessUnit(id: string): Promise<BusinessUnit | undefined> {

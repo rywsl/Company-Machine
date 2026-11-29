@@ -131,6 +131,8 @@ test("applies a container Foreman mailbox request within its intake scope", asyn
       await ask(16, "business.controls", { systemId: project.businessSystemId });
       await ask(17, "business.system.update", { systemId: project.businessSystemId, hidden: true });
       await ask(18, "business.system.update", { systemId: project.businessSystemId, status: "disabled" });
+      await ask(19, "business.script.update", { systemId: project.businessSystemId, unitId: project.id + ":operator", source: "console.log('script');" });
+      await ask(20, "business.script.get", { systemId: project.businessSystemId, unitId: project.id + ":operator" });
       return fakeProcess([JSON.stringify({ type: "result", text: "已更新业务图" })]);
     } },
   });
@@ -149,10 +151,12 @@ test("applies a container Foreman mailbox request within its intake scope", asyn
     });
     await app.foreman.dispatch(body.foreman_inbox_id);
     expect(replies.map(({ error }) => error?.code ?? null)).toEqual([
-      null, null, null, null, "FOREMAN_OPERATION_FAILED", "FOREMAN_OPERATION_INVALID", "FOREMAN_OPERATION_INVALID", "FOREMAN_OPERATION_INVALID", null, null, null, null, "FOREMAN_OPERATION_INVALID", null, null, null, null, null,
+      null, null, null, null, "FOREMAN_OPERATION_FAILED", "FOREMAN_OPERATION_INVALID", "FOREMAN_OPERATION_INVALID", "FOREMAN_OPERATION_INVALID", null, null, null, null, "FOREMAN_OPERATION_INVALID", null, null, null, null, null, null, null,
     ]);
     expect(replies[0].result).toHaveLength(2);
     expect(replies[8].result).toMatchObject({ id: project.id + ":operator", harness: "codex", model: "fixture-model" });
+    expect(replies[18].result).toMatchObject({ id: project.id + ":operator", language: "javascript" });
+    expect(replies[19].result).toMatchObject({ id: project.id + ":operator", source: "console.log('script');" });
     expect(app.store.listArtifacts(project.id)[0]).toMatchObject({ ref: "material://note" });
     expect(app.store.listBusinessConversions(project.businessSystemId!)[0]).toMatchObject({ kind: "publish" });
     expect(app.store.listBusinessRuns(project.businessSystemId!)).toHaveLength(1);

@@ -958,7 +958,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           const unit = node && unitById.get(String(node.id));
           if (!unit) return [];
           return [{ id: unit.id, type: unit.kind, group: systemId, label: String(node.label ?? unit.name), status: unit.status,
-            position: position(index, node.position ?? unit.metadata.position), metadata: node.metadata ?? unit.metadata,
+            position: position(index, node.position ?? unit.metadata.position), metadata: { ...unit.metadata, ...(node.metadata ?? {}) },
             ...(unit.kind === "operator" ? { operatorBinding: operatorBindingView(unit, profiles) } : {}) }];
         });
         const edges = Array.isArray(authored.edges) ? authored.edges.filter((edge) => edge && typeof edge === "object").map((edge: any, index) => ({ id: String(edge.id ?? `${edge.source}-${edge.target}-${index}`), source: String(edge.source), target: String(edge.target), kind: String(edge.kind ?? "material"), status: edge.status, condition: edge.condition, metadata: edge.metadata })) : [];
@@ -1390,6 +1390,31 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const binding = operatorBindingView(updated, bindingProfiles(await business.listHarnessProfiles()));
         await business.appendEvent("business-unit.binding.changed", { unitId, businessSystemId: systemId, projectId: unit.projectId, binding });
         return response({ unit: updated, binding });
+      }
+      const scriptMatch = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/units\/([^/]+)\/script$/);
+      if (scriptMatch && method === "GET") {
+        const systemId = id(scriptMatch[1]);
+        const unitId = id(scriptMatch[2]);
+        const unit = await business.getBusinessUnit(unitId);
+        if (!unit || unit.businessSystemId !== systemId || unit.kind !== "operator") return response({ error: "operator was not found" }, 404);
+        if (!hasWholeSystemScope(systemId) && (!unit.projectId || !await visibleAsyncProject(unit.projectId))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该项目权限" }, 403);
+        return response({ unit, script: unit.metadata.script });
+      }
+      if (scriptMatch && method === "PATCH") {
+        const denied = roleDenied("foreman");
+        if (denied) return denied;
+        const systemId = id(scriptMatch[1]);
+        const unitId = id(scriptMatch[2]);
+        const unit = await business.getBusinessUnit(unitId);
+        if (!unit || unit.businessSystemId !== systemId || unit.kind !== "operator") return response({ error: "operator was not found" }, 404);
+        if (!hasWholeSystemScope(systemId) && (!unit.projectId || !await visibleAsyncProject(unit.projectId))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该项目权限" }, 403);
+        const input = await body();
+        if (input.language !== undefined && input.language !== "javascript") return response({ error: "script language must be javascript" }, 400);
+        if (typeof input.source !== "string" || !input.source.trim() || input.source.length > 200_000) return response({ error: "script source must be a non-empty JavaScript string up to 200000 characters" }, 400);
+        const updated = await business.updateBusinessUnitScript(systemId, unitId, input.source, "foreman");
+        if (!updated) return response({ error: "operator was not found" }, 404);
+        await business.appendEvent("business-unit.script.changed", { unitId: updated.id, businessSystemId: updated.businessSystemId, projectId: updated.projectId });
+        return response({ unit: updated, script: updated.metadata.script });
       }
       const graphMatch = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/graph$/);
       const graphReleaseMatch = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/graph\/releases(?:\/([^/]+)\/(publish|rollback|shadow))?$/);
