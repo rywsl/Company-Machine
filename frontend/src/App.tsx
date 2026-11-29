@@ -56,6 +56,7 @@ import { ActionCardModal } from "./components/ActionCardModal";
 import { PassiveActionCard, PassiveSecretRequestCard } from "./components/PassiveActionCard";
 import { AskForemanButton } from "./components/ReferenceChipBar";
 import { SettingsPage } from "./components/SettingsPage";
+import { ReadonlyMonacoEditor } from "./components/ReadonlyMonacoEditor";
 import { WorkareaIntegrations } from "./components/WorkareaIntegrations";
 import type {
   AssetPageData,
@@ -2201,6 +2202,9 @@ function NodeDetail({
   const businessSystemId = node.type === "workarea" ? node.id : node.operatorBinding?.businessSystemId ?? node.group;
   const workareaStatus = node.type === "workarea" ? String(metadata.workarea_status ?? node.status ?? "active") : "active";
   const workareaHidden = node.type === "workarea" && metadata.hidden === true;
+  const scriptMetadata = operator && metadata.operator_mode === "script" && metadata.script && typeof metadata.script === "object" && !Array.isArray(metadata.script)
+    ? metadata.script as Record<string, unknown> : undefined;
+  const scriptSource = typeof scriptMetadata?.source === "string" ? scriptMetadata.source : undefined;
   const auditAssets = bootstrap.assets.filter((asset) => asset.business_system_id === businessSystemId || asset.project_id === node.group);
   const inputAssets = auditAssets.filter((asset) => asset.record_type === "material");
   const outputAssets = auditAssets.filter((asset) => asset.record_type !== "material");
@@ -2286,6 +2290,32 @@ function NodeDetail({
             <span>交付判断</span>
             <strong>{display(metadata.delivery, "未声明")}</strong>
           </div>
+          {scriptSource && (
+            <section className="detail-section operator-script-section">
+              <div className="operator-script-heading">
+                <div>
+                  <span className="eyebrow">SCRIPT OPERATOR · JAVASCRIPT</span>
+                  <strong>厂区脚本设置</strong>
+                </div>
+                <AskForemanButton
+                  compact
+                  label="@引用脚本向厂长提要求"
+                  reference={{
+                    kind: "operator_script",
+                    id: node.id,
+                    label: `${node.label} 的 JavaScript 脚本`,
+                    summary: "只读脚本。请通过厂长邮箱提出修改、审查或运行要求。",
+                    businessSystemId,
+                    projectId: typeof metadata.project_id === "string" ? metadata.project_id : undefined,
+                    details: { language: "javascript", source: scriptSource },
+                  }}
+                  onAsk={onAskForeman}
+                />
+              </div>
+              <ReadonlyMonacoEditor value={scriptSource} />
+              <small className="field-hint">脚本只读，修改需通过 @厂长流程完成。运行时由 Bun 执行。</small>
+            </section>
+          )}
         </>
       )}
       {machine && (
@@ -4133,6 +4163,10 @@ export function App(): ReactElement {
         typeof eventData.binding === "object"
       ) {
         updateOperatorNode(eventData.unitId, eventData.binding as OperatorBindingView);
+        return;
+      }
+      if (type === "business-unit.script.changed" && eventData?.businessSystemId === activeWorkarea.current) {
+        setWorkareaRevision((revision) => revision + 1);
         return;
       }
       if (type === "business-conversion.created") {
