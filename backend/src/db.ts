@@ -30,6 +30,7 @@ import type {
   MachineAttempt,
   Project,
   ProjectSource,
+  ProjectUpdate,
   SecretRequest,
   TalkMessage,
   UnitRun,
@@ -671,6 +672,39 @@ export class SqliteStore {
   getProject(id: string): Project | undefined {
     const row = this.db.query("SELECT * FROM projects WHERE id = ?").get(id) as any;
     return row ? this.projectFromRow(row) : undefined;
+  }
+
+  updateProject(id: string, input: ProjectUpdate): Project | undefined {
+    return this.db.transaction(() => {
+      const current = this.getProject(id);
+      if (!current) return undefined;
+      const timestamp = this.timestamp();
+      const name = input.name === undefined ? current.name : input.name;
+      const metadata = { ...current.metadata };
+      if (input.requirements !== undefined) {
+        if (input.requirements === null || input.requirements.trim() === "") delete metadata.requirements;
+        else metadata.requirements = input.requirements.trim();
+      }
+      const safeMetadata = redactStoredValue(metadata) as Record<string, unknown>;
+      this.db.query("UPDATE projects SET name=?, metadata=?, updated_at=? WHERE id=?")
+        .run(name, json(safeMetadata), timestamp, id);
+      if (name !== current.name) {
+        this.db.query("UPDATE business_units SET name=? WHERE project_id=? AND kind='operator' AND name=?")
+          .run(`${name} Operator`, id, `${current.name} Operator`);
+        this.db.query("UPDATE business_units SET name=? WHERE project_id=? AND kind='machine' AND name=?")
+          .run(name, id, current.name);
+      }
+      for (const patch of input.sources ?? []) {
+        const source = current.sources.find((item) => item.id === patch.id);
+        if (!source) throw new Error("project source was not found");
+        const repoUrl = patch.repoUrl === undefined ? source.repoUrl : patch.repoUrl ?? undefined;
+        const fileRef = patch.fileRef === undefined ? source.fileRef : patch.fileRef ?? undefined;
+        const sourceMetadata = patch.metadata === undefined ? source.metadata : Object.fromEntries(Object.entries(patch.metadata).map(([key, value]) => [key, value === "[REDACTED]" && source.metadata[key] !== undefined ? source.metadata[key] : value]));
+        this.db.query("UPDATE project_sources SET repo_url=?, file_ref=?, metadata=? WHERE id=? AND project_id=?")
+          .run(repoUrl ?? null, fileRef ?? null, json(redactStoredValue(sourceMetadata)), source.id, id);
+      }
+      return this.getProject(id);
+    }).immediate();
   }
 
   createBusinessSystem(input: Partial<BusinessSystem> & { name: string }): BusinessSystem {

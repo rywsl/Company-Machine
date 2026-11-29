@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { FactoryError } from "./legacy/errors";
 import { verifyRegistryRunRoute } from "./registry-run-route";
 import { randomUuid, SystemClock, type Clock } from "./legacy/foundation";
-import type { ActionReceipt, ActionReceiptOutcome, ActionRequest, ActionRequestStatus, Artifact, BusinessConversion, BusinessRun, BusinessSystem, BusinessUnit, Event, ForemanEnvelope, Project, ProjectSource, SecretRequest, SecretRequestStatus, TalkMessage, UnitRun } from "./models";
+import type { ActionReceipt, ActionReceiptOutcome, ActionRequest, ActionRequestStatus, Artifact, BusinessConversion, BusinessRun, BusinessSystem, BusinessUnit, Event, ForemanEnvelope, Project, ProjectSource, ProjectUpdate, SecretRequest, SecretRequestStatus, TalkMessage, UnitRun } from "./models";
 import type { IngressRequest, IngressRoute, IngressTargetBinding } from "./db";
 import type { AsyncStorageProviders } from "./storage-factory";
 import { asyncTableColumns, type AsyncStateDatabase } from "./state-database";
@@ -849,6 +849,51 @@ export class AsyncBusinessStore {
   async getProject(id: string): Promise<Project | undefined> {
     const row = await this.db.query("SELECT * FROM projects WHERE id=?").get(id);
     return row ? this.projectFromRow(row) : undefined;
+  }
+
+  async updateProject(id: string, input: ProjectUpdate): Promise<Project | undefined> {
+    return this.atomic(async (transaction) => {
+      const row = await transaction.query("SELECT * FROM projects WHERE id=?").get(id) as any;
+      if (!row) return undefined;
+      const sourceRows = await transaction.query("SELECT * FROM project_sources WHERE project_id=? ORDER BY created_at,id").all(id);
+      const current: Project = {
+        ...this.projectFromRow(row),
+        sources: sourceRows.map((item: any) => ({ id: item.id, projectId: item.project_id, kind: item.kind, repoUrl: item.repo_url ?? undefined,
+          fileRef: item.file_ref ?? undefined, localFolder: item.local_folder ?? undefined, metadata: redactStoredValue(parseJson(item.metadata)) as Record<string, unknown>, createdAt: item.created_at })),
+      };
+      const timestamp = this.timestamp();
+      const metadata = { ...current.metadata };
+      if (input.requirements !== undefined) {
+        if (input.requirements === null || input.requirements.trim() === "") delete metadata.requirements;
+        else metadata.requirements = input.requirements.trim();
+      }
+      const name = input.name === undefined ? current.name : input.name;
+      await transaction.query("UPDATE projects SET name=?,metadata=?,updated_at=? WHERE id=?")
+        .run(name, json(redactStoredValue(metadata)), timestamp, id);
+      if (name !== current.name) {
+        await transaction.query("UPDATE business_units SET name=? WHERE project_id=? AND kind='operator' AND name=?")
+          .run(`${name} Operator`, id, `${current.name} Operator`);
+        await transaction.query("UPDATE business_units SET name=? WHERE project_id=? AND kind='machine' AND name=?")
+          .run(name, id, current.name);
+      }
+      for (const patch of input.sources ?? []) {
+        const source = current.sources.find((item) => item.id === patch.id);
+        if (!source) throw new Error("project source was not found");
+        const repoUrl = patch.repoUrl === undefined ? source.repoUrl : patch.repoUrl ?? undefined;
+        const fileRef = patch.fileRef === undefined ? source.fileRef : patch.fileRef ?? undefined;
+        const sourceMetadata = patch.metadata === undefined ? source.metadata : Object.fromEntries(Object.entries(patch.metadata).map(([key, value]) => [key, value === "[REDACTED]" && source.metadata[key] !== undefined ? source.metadata[key] : value]));
+        await transaction.query("UPDATE project_sources SET repo_url=?,file_ref=?,metadata=? WHERE id=? AND project_id=?")
+          .run(repoUrl ?? null, fileRef ?? null, json(redactStoredValue(sourceMetadata)), source.id, id);
+      }
+      const updatedRow = await transaction.query("SELECT * FROM projects WHERE id=?").get(id);
+      if (!updatedRow) return undefined;
+      const updatedSources = await transaction.query("SELECT * FROM project_sources WHERE project_id=? ORDER BY created_at,id").all(id);
+      return {
+        ...this.projectFromRow(updatedRow),
+        sources: updatedSources.map((item: any) => ({ id: item.id, projectId: item.project_id, kind: item.kind, repoUrl: item.repo_url ?? undefined,
+          fileRef: item.file_ref ?? undefined, localFolder: item.local_folder ?? undefined, metadata: redactStoredValue(parseJson(item.metadata)) as Record<string, unknown>, createdAt: item.created_at })),
+      };
+    });
   }
 
   async listIngressRoutes(businessSystemId?: string): Promise<IngressRoute[]> {

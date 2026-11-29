@@ -194,6 +194,13 @@ async function intakeBody(request: Request, blob: { put(input: Uint8Array): Prom
   return result;
 }
 
+function publicAsyncProjectSource(source: any) {
+  const { localFolder: _localFolder, fileRef, ...portableSource } = source;
+  const publicFileRef = typeof fileRef === "string" && !/^(?:file|data|blob|javascript):/i.test(fileRef)
+    && !/^(?:[A-Za-z]:[\\/]|[\\/]{1,2})/.test(fileRef) ? fileRef : fileRef === undefined ? undefined : "[REDACTED]";
+  return { ...portableSource, ...(publicFileRef === undefined ? {} : { fileRef: publicFileRef }), repoUrl: repositoryReference(source.repoUrl) };
+}
+
 /** Promise-only production business control-plane boundary. */
 export interface AsyncBusinessApp {
   readonly storage: AsyncStorageProviders;
@@ -623,6 +630,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         }
       const body = async () => textBody(request);
       const id = (value: string) => decodeURIComponent(value);
+      const asyncProjectView = async (project: any) => ({
+        ...project,
+        sources: (await business.listProjectSources(project.id)).map(publicAsyncProjectSource),
+      });
       const webSystemFilter = url.searchParams.get("business_system_id");
       const webProjectFilter = url.searchParams.get("project_id");
       const matchesWebScope = (systemId: unknown, projectId: unknown) =>
@@ -1455,7 +1466,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const systemId = url.searchParams.get("business_system_id");
         if (systemId && principal?.scoped && !explicitSystemScope(principal, systemId)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
         const projects = await business.listProjects(systemId ?? undefined);
-        return response({ items: principal?.scoped && principal.role !== "admin" ? (await Promise.all(projects.map(async (project) => await visibleAsyncProject(project.id) ? project : undefined))).filter((project): project is NonNullable<typeof project> => Boolean(project)) : projects });
+        const visible = principal?.scoped && principal.role !== "admin" ? (await Promise.all(projects.map(async (project) => await visibleAsyncProject(project.id) ? project : undefined))).filter((project): project is NonNullable<typeof project> => Boolean(project)) : projects;
+        return response({ items: await Promise.all(visible.map(asyncProjectView)) });
       }
       if (url.pathname === "/api/async/projects" && method === "POST") {
         const denied = roleDenied("operator");
@@ -1494,10 +1506,52 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         }, 201);
       }
       const projectMatch = url.pathname.match(/^\/api\/async\/projects\/([^/]+)$/);
-      if (projectMatch && method === "GET") {
+      if (projectMatch && (method === "GET" || method === "PATCH")) {
         const project = await business.getProject(id(projectMatch[1]));
         if (project && !(await visibleAsyncProject(project.id))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该项目权限" }, 403);
-        return project ? response(project) : response({ error: "project was not found" }, 404);
+        if (!project) return response({ error: "project was not found" }, 404);
+        if (method === "GET") return response(await asyncProjectView(project));
+        const denied = roleDenied("foreman");
+        if (denied) return denied;
+        const input = await body();
+        const update: { name?: string; requirements?: string | null; sources?: Array<{ id: string; repoUrl?: string | null; fileRef?: string | null; metadata?: Record<string, unknown> }> } = {};
+        if (input.name !== undefined) {
+          if (typeof input.name !== "string" || !input.name.trim() || input.name.trim().length > 200) return response({ error: "name must be a non-empty string up to 200 characters" }, 400);
+          update.name = redactError(input.name.trim());
+        }
+        if (input.requirements !== undefined) {
+          if (input.requirements !== null && (typeof input.requirements !== "string" || input.requirements.length > 20000)) return response({ error: "requirements must be a string up to 20000 characters" }, 400);
+          update.requirements = input.requirements === null ? null : redactError(input.requirements.trim());
+        }
+        if (input.sources !== undefined) {
+          if (!Array.isArray(input.sources)) return response({ error: "sources must be an array" }, 400);
+          const sourceIds = new Set((await business.listProjectSources(project.id)).map((source) => source.id));
+          const patches = [];
+          for (const item of input.sources) {
+            if (!item || typeof item !== "object" || typeof item.id !== "string" || !sourceIds.has(item.id)) return response({ error: "each source patch requires a source id from this project" }, 400);
+            const patch: { id: string; repoUrl?: string | null; fileRef?: string | null; metadata?: Record<string, unknown> } = { id: item.id };
+            if (item.repo_url !== undefined) {
+              if (item.repo_url !== null && (!repositoryReference(item.repo_url, "intake") || typeof item.repo_url !== "string")) return response({ error: "source repository reference is invalid" }, 400);
+              patch.repoUrl = item.repo_url === null ? null : repositoryReference(item.repo_url, "intake");
+            }
+            if (item.file_ref !== undefined) {
+              if (item.file_ref !== null && (typeof item.file_ref !== "string" || !item.file_ref.trim() || /[\u0000-\u001f\u007f]/.test(item.file_ref) || /^(?:file|data|blob|javascript):/i.test(item.file_ref) || /^(?:[A-Za-z]:[\\/]|[\\/]{1,2})/.test(item.file_ref))) return response({ error: "source file reference is invalid" }, 400);
+              patch.fileRef = item.file_ref === null ? null : item.file_ref.trim();
+            }
+            if (item.metadata !== undefined) {
+              if (!item.metadata || typeof item.metadata !== "object" || Array.isArray(item.metadata)) return response({ error: "source metadata must be an object" }, 400);
+              patch.metadata = item.metadata as Record<string, unknown>;
+            }
+            patches.push(patch);
+          }
+          update.sources = patches;
+        }
+        try {
+          const updated = await business.updateProject(project.id, update);
+          return updated ? response(await asyncProjectView(updated)) : response({ error: "project was not found" }, 404);
+        } catch (error) {
+          return response({ error: redactError(error instanceof Error ? error.message : "project update failed") }, 400);
+        }
       }
       const projectArtifacts = url.pathname.match(/^\/api\/async\/projects\/([^/]+)\/artifacts$/);
       const artifactFile = url.pathname.match(/^\/api\/async\/projects\/([^/]+)\/artifacts\/([^/]+)\/files\/(sha256:[0-9a-f]{64})$/);
