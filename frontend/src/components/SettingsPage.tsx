@@ -14,6 +14,7 @@ import type {
   Bootstrap,
   ContextReference,
   ConstitutionDraft,
+  ConstitutionView,
   DependencyStatus,
   PlatformSettings,
   StorageProviderStatus,
@@ -45,6 +46,12 @@ function statusTone(status: unknown): "good" | "warn" | "bad" | "quiet" {
   if (["waiting", "pending", "requested", "unconfigured", "needs_install", "needs_config"].includes(value)) return "warn";
   if (["offline", "unavailable", "failed", "invalid", "exception"].includes(value)) return "bad";
   return "quiet";
+}
+
+function defaultConstitutionNaturalText(limits: ConstitutionView["limits"]): string {
+  const stationBudget = limits?.find((item) => item.name === "station_budget_usd")?.value ?? 20;
+  const lineBudget = limits?.find((item) => item.name === "line_budget_usd")?.value ?? 100;
+  return `工厂默认遵守以下边界：单个工位预算不得超过 ${stationBudget} USD，单条产线预算不得超过 ${lineBudget} USD。只有 source 工位可以使用 ingress，只有 sink 工位可以使用 publish 出网，converter 的出网只能是 none 或 providers。每个 sink 必须定义幂等键和回执核验。违反这些边界时只追加诊断，不能削弱内核规则。`;
 }
 
 function DependencyState({ item }: { item: DependencyStatus }): ReactElement {
@@ -117,7 +124,7 @@ export function SettingsPage({
 
   // Constitution natural-language draft state
   const [constitutionDraft, setConstitutionDraft] = useState<ConstitutionDraft>(bootstrap.constitution.draft ?? {
-    naturalText: "请描述工厂必须遵守的边界、审批要求和资源上限。Foreman 会把这段描述编译为可验证的 MRL。",
+    naturalText: defaultConstitutionNaturalText(bootstrap.constitution.limits),
     variables: [],
     status: "draft",
   });
@@ -138,7 +145,14 @@ export function SettingsPage({
     void getConstitutionSource(controller.signal)
       .then((res) => {
         if (controller.signal.aborted) return;
-        if (res.draft) setConstitutionDraft(res.draft);
+        if (res.draft) {
+          setConstitutionDraft(res.draft);
+        } else {
+          const bootstrapDefault = defaultConstitutionNaturalText(bootstrap.constitution.limits);
+          setConstitutionDraft((current) => current.naturalText.trim() && current.naturalText !== bootstrapDefault
+            ? current
+            : { ...current, naturalText: defaultConstitutionNaturalText(res.limits), status: "draft" });
+        }
         if (res.digest) setConstitutionDigest(res.digest);
         if (res.limits) setConstitutionLimits(res.limits);
       })
@@ -868,7 +882,6 @@ export function SettingsPage({
               rows={8}
               value={constitutionDraft.naturalText}
               onChange={(e) => setConstitutionDraft((current) => ({ ...current, naturalText: e.target.value, status: "draft" }))}
-              placeholder="例如：所有外部出网必须经过批准的白名单，单次运行预算不超过 20 美元，涉及生产发布的变更需要人工签批。"
             />
           </label>
           <div className="parameter-chip-list" aria-label="宪法参数">
