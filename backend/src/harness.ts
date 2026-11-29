@@ -860,14 +860,22 @@ function processCommand(
   }
   if (options.foremanMailbox !== undefined) {
     const root = options.foremanMailbox;
-    if (!image || !supportsContainerMounts() || !isAbsolute(root) || /[,\u0000]/.test(root)
-        || hostEnv.CONTAINER_HOST || hostEnv.CONTAINER_CONNECTION) {
-      throw new Error("Foreman mailbox requires a local container runtime with host path access");
+    if (!isAbsolute(root) || /[,\u0000]/.test(root) || !materialMountPath(root)?.isDirectory()) {
+      throw new Error("Foreman mailbox requires a canonical local directory");
     }
-    mounts.push(
-      "--mount", "type=bind,source=" + join(root, "requests") + ",target=" + foremanMailboxTarget + "/requests",
-      "--mount", "type=bind,source=" + join(root, "responses") + ",target=" + foremanMailboxTarget + "/responses,readonly",
-    );
+    if (image) {
+      if (!supportsContainerMounts() || hostEnv.CONTAINER_HOST || hostEnv.CONTAINER_CONNECTION) {
+        throw new Error("Foreman mailbox requires a local container runtime with host path access");
+      }
+      mounts.push(
+        "--mount", "type=bind,source=" + join(root, "requests") + ",target=" + foremanMailboxTarget + "/requests",
+        "--mount", "type=bind,source=" + join(root, "responses") + ",target=" + foremanMailboxTarget + "/responses,readonly",
+      );
+      env.MAO_FOREMAN_MAILBOX = foremanMailboxTarget;
+    } else {
+      env.MAO_FOREMAN_MAILBOX = root;
+      env.MAO_FOREMAN_MAILBOX_NATIVE = "1";
+    }
   }
   if (options.foremanWorkspace !== undefined) {
     if (!options.trustedForeman || !materialMountPath(options.foremanWorkspace)?.isDirectory()) {

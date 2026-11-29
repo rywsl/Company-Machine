@@ -9,9 +9,9 @@ import { readBusinessGraphInputChanges } from "./business-graph-shadow";
 export const foremanMailboxTarget = "/mao/foreman";
 
 export const foremanMailboxContract = [
-  "通过当前轮的 MAO 文件邮箱执行获准的业务操作。",
-  "请求目录是 /mao/foreman/requests，响应目录是 /mao/foreman/responses。",
-  "选择本轮唯一的 r- 加 32 个小写十六进制字符作为 id。先写临时文件，再以 0644 权限原子重命名为 <id>.json。",
+  "通过当前轮的 MAO 文件邮箱执行获准的业务操作。邮箱根目录使用环境变量 MAO_FOREMAN_MAILBOX，容器内通常是 /mao/foreman。",
+  "请求目录是邮箱根目录下的 requests，响应目录是邮箱根目录下的 responses。",
+  "选择本轮唯一的 r- 加 32 个小写十六进制字符作为 id。先写临时文件，再原子重命名为 <id>.json。Unix 环境可将文件设为 0644；Windows 原生 Harness 不要执行 chmod，平台会校验普通文件。",
   "请求 JSON 包含 id、op 和 args。等待并读取 responses/<id>.json 的 ok、result 和 error 后再继续。",
   "business.units 使用 systemId。business.units 返回的 projectId、unitId、kind、harnessRuntime 和 model 是后续编排的权威字段。business.graph 使用 systemId 和 graph。",
   "business.graph.release.publish 使用 systemId、releaseId 和可选 expectedInputChanges。business.graph.release.rollback 使用 systemId 和 releaseId。business.graph.release.shadow 使用 systemId 和 releaseId 运行声明的离线影子验证。",
