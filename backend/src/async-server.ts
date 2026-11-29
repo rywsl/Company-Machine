@@ -8,7 +8,7 @@ import { executeOfflineGraphPlan, readGraphShadowCases, readGraphShadowProviderA
 import { createAsyncStorageProviders, closeAsyncStorage, type AsyncStorageFactoryOptions } from "./storage-factory";
 import type { AsyncStorageProviders } from "./storage-factory";
 import type { Artifact, BusinessConversion, Event, HarnessProfile } from "./models";
-import { foremanContainerNetwork, harnessControlPlaneRoot, harnessEndpointEnv, inspectHarnessTransport, officialHarnesses, type HarnessDefinition } from "./harness";
+import { foremanContainerNetwork, harnessControlPlaneRoot, harnessEndpointEnv, inspectHarnessTransport, officialHarness, officialHarnesses, resolveHarnessExecutable, type HarnessDefinition } from "./harness";
 import { operatorBindingView, parseOperatorBinding } from "./operator-binding";
 import { ensureHarnessAdapter } from "./harness-adapters";
 import { fileDownloadName, mediaTypeOf } from "./legacy/warehouse";
@@ -45,7 +45,6 @@ import { isDeploymentVaultReference } from "./vault";
 import { validateOperatorSandboxGrant } from "./runtime-revisions";
 import { defaultPlatformSettings, mergePlatformSettings, setActivePlatformSettingsOverride, validatePlatformSettingsPatch, type PlatformSettingsPatch } from "./platform-settings";
 import { evaluateMrlSandbox, inspectConstitutionSource, validateConstitutionMrl, writeConstitutionFile } from "./mrl-governance-api";
-import { officialHarness } from "./harness";
 import { buildConstitutionDraft } from "./constitution-draft";
 import { defaultTrustedForemanImage, discoverNativeForemanRuntime, discoverTrustedForemanImage, ensureManagedForemanImage, isTestFixtureForemanImage, trustedForemanImageProjection } from "./trusted-foreman-image";
 import { buildWebMentionTree } from "./web-mentions";
@@ -272,7 +271,14 @@ async function projectAsyncHarnessProfile(
 ): Promise<Record<string, unknown>> {
   const secretRef = await business.getHarnessProfileSecretRef(String(profile.id));
   const preview = secretRef ? apiKeyPreview(await readSecret(secretRef)) : undefined;
-  return preview ? { ...profile, api_key_preview: preview } : profile;
+  const definition = officialHarness(String(profile.runtime));
+  const localConfigured = profile.execution_mode === "native_host"
+    && Boolean(definition && Bun.which(resolveHarnessExecutable(definition)));
+  return {
+    ...profile,
+    ...(preview ? { api_key_preview: preview } : {}),
+    local_configured: localConfigured,
+  };
 }
 
 async function activateAsyncInstalledAcpAdapter(business: AsyncBusinessStore, definition: HarnessDefinition, receipt: { path: string }) {
@@ -1213,7 +1219,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const requestedImage = typeof input.image === "string" ? input.image.trim() : "";
         const executionMode = input.role === "foreman"
           ? input.execution_mode === "native_host" ? "native_host" : "trusted_container"
-          : process.env.NODE_ENV !== "test" ? "trusted_container" : "native_host";
+          : input.execution_mode === "native_host" ? "native_host" : process.env.NODE_ENV !== "test" ? "trusted_container" : "native_host";
         let image = requestedImage || (input.role === "foreman" && executionMode !== "native_host" ? defaultTrustedForemanImage() : undefined);
         const baseUrl = typeof input.base_url === "string" ? input.base_url.trim() : "";
         try { harnessEndpointEnv(definition, baseUrl); }
