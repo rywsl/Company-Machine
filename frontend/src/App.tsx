@@ -41,6 +41,7 @@ import {
   sendTalk,
   submitProjectIntake,
   subscribeToEvents,
+  updateBusinessSystemControl,
   updateProjectSource,
   verifyHarness,
   type WebScope,
@@ -105,6 +106,8 @@ const STATUS_LABELS: Record<string, string> = {
   ready: "就绪",
   done: "已完成",
   failed: "失败",
+  disabled: "已禁用",
+  archived: "已归档",
   unknown: "待观测",
 };
 
@@ -123,7 +126,7 @@ function statusTone(status: unknown): "good" | "warn" | "bad" | "quiet" {
   const value = String(status ?? "").toLowerCase();
   if (["connected", "running", "ready", "done", "sealed"].includes(value)) return "good";
   if (["repairing", "validating", "degraded", "waiting", "pending"].includes(value)) return "warn";
-  if (["exception", "failed", "missing", "crashed"].includes(value)) return "bad";
+  if (["exception", "failed", "missing", "crashed", "disabled", "archived"].includes(value)) return "bad";
   return "quiet";
 }
 function display(value: unknown, fallback = "—"): string {
@@ -2175,6 +2178,7 @@ function NodeDetail({
   onConfigureOperator,
   onBindingSaved,
   onAskForeman,
+  onUpdateWorkarea,
   onClose,
 }: {
   node: GraphNode;
@@ -2183,6 +2187,7 @@ function NodeDetail({
   onConfigureOperator: (runtime?: string) => void;
   onBindingSaved: (unitId: string, binding: OperatorBindingView) => void;
   onAskForeman: (ref: ContextReference) => void;
+  onUpdateWorkarea: (systemId: string, patch: { status?: "active" | "disabled" | "archived"; hidden?: boolean }) => Promise<void>;
   onClose: () => void;
 }): ReactElement {
   const metadata = node.metadata ?? {};
@@ -2193,7 +2198,9 @@ function NodeDetail({
   const internalSteps = Array.isArray(metadata.internal_steps)
     ? metadata.internal_steps.filter((item): item is Record<string, unknown> => typeof item === "object" && item !== null)
     : [];
-  const businessSystemId = node.operatorBinding?.businessSystemId ?? node.group;
+  const businessSystemId = node.type === "workarea" ? node.id : node.operatorBinding?.businessSystemId ?? node.group;
+  const workareaStatus = node.type === "workarea" ? String(metadata.workarea_status ?? node.status ?? "active") : "active";
+  const workareaHidden = node.type === "workarea" && metadata.hidden === true;
   const auditAssets = bootstrap.assets.filter((asset) => asset.business_system_id === businessSystemId || asset.project_id === node.group);
   const inputAssets = auditAssets.filter((asset) => asset.record_type === "material");
   const outputAssets = auditAssets.filter((asset) => asset.record_type !== "material");
@@ -2338,6 +2345,22 @@ function NodeDetail({
             <span>最近输出</span>
             <strong>{display(metadata.latest, "暂无")}</strong>
           </div>
+          <section className="detail-section">
+            <span className="eyebrow">WORKAREA CONTROL</span>
+            <div className="context-line">
+              <span>厂区状态</span>
+              <strong>{statusLabel(workareaStatus)}</strong>
+            </div>
+            <div className="context-note">禁用后不会启动新的业务运行，隐藏后会从工厂拓扑中移除。</div>
+            <div className="compose-actions">
+              <button type="button" className="secondary-button" onClick={() => void onUpdateWorkarea(node.id, { status: workareaStatus === "disabled" ? "active" : "disabled" })}>
+                {workareaStatus === "disabled" ? "启用厂区" : "禁用厂区"}
+              </button>
+              <button type="button" className="secondary-button" onClick={() => void onUpdateWorkarea(node.id, { hidden: !workareaHidden })}>
+                {workareaHidden ? "显示厂区" : "隐藏厂区"}
+              </button>
+            </div>
+          </section>
         </>
       )}
       {internalSteps.length > 0 && (
@@ -2395,6 +2418,7 @@ function ComposePage({
   onConfigureForeman,
   onConfigureOperator,
   onBindingSaved,
+  onUpdateWorkarea,
   onCloseHarnessConfig,
   onHarnessProfileSaved,
   onOpenAsset,
@@ -2421,6 +2445,7 @@ function ComposePage({
   onConfigureForeman: () => void;
   onConfigureOperator: (runtime?: string) => void;
   onBindingSaved: (unitId: string, binding: OperatorBindingView) => void;
+  onUpdateWorkarea: (systemId: string, patch: { status?: "active" | "disabled" | "archived"; hidden?: boolean }) => Promise<void>;
   onCloseHarnessConfig: () => void;
   onHarnessProfileSaved: (profile: HarnessProfile, foreman: Bootstrap["foreman"]) => void;
   onOpenAsset: (asset: AssetRecord) => void;
@@ -2487,6 +2512,29 @@ function ComposePage({
         </div>
       </div>
 
+      {scope === "factory" && (bootstrap.hidden_workareas?.length ?? 0) > 0 && (
+        <section className="panel hidden-workareas-panel">
+          <div className="panel-head">
+            <div>
+              <span className="eyebrow">HIDDEN WORKAREAS</span>
+              <h2>已隐藏厂区（{bootstrap.hidden_workareas?.length ?? 0}）</h2>
+            </div>
+            <small>隐藏厂区仍可恢复和继续审计。</small>
+          </div>
+          <div className="hidden-workareas-list">
+            {bootstrap.hidden_workareas?.map((item) => (
+              <div className="hidden-workarea-row" key={item.id}>
+                <div>
+                  <strong>{item.name}</strong>
+                  <small>{statusLabel(item.status)} · {item.description || "暂无说明"}</small>
+                </div>
+                <button type="button" className="secondary-button" onClick={() => void onUpdateWorkarea(item.id, { hidden: false })}>显示厂区</button>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
       {isBusinessSystem && workareaCards.length > 0 && (
         <HumanActionCardsPanel
           cards={workareaCards}
@@ -2515,6 +2563,7 @@ function ComposePage({
                 onOpenAsset={onOpenAsset}
                 onConfigureOperator={onConfigureOperator}
                 onBindingSaved={onBindingSaved}
+                onUpdateWorkarea={onUpdateWorkarea}
                 onAskForeman={onAskForeman}
                 onClose={() => onSelect(null)}
               />
@@ -4448,6 +4497,13 @@ export function App(): ReactElement {
     if (profile.role === "operator" && activeWorkarea.current) setWorkareaRevision((revision) => revision + 1);
   };
 
+  const updateWorkareaControl = async (systemId: string, patch: { status?: "active" | "disabled" | "archived"; hidden?: boolean }) => {
+    await updateBusinessSystemControl(systemId, patch);
+    if (activeWorkarea.current === systemId) setWorkareaRevision((revision) => revision + 1);
+    await retry();
+    setSelected(null);
+  };
+
   const useLocalHarness = async (role: "foreman" | "operator", runtime: string) => {
     const current = bootstrap?.harness_profiles?.find((item) => item.role === role && item.runtime === runtime);
     const result = await configureHarness({
@@ -4633,6 +4689,7 @@ export function App(): ReactElement {
             onConfigureForeman={openForemanConfig}
             onConfigureOperator={openOperatorConfig}
             onBindingSaved={updateOperatorNode}
+            onUpdateWorkarea={updateWorkareaControl}
             onCloseHarnessConfig={closeHarnessConfig}
             onHarnessProfileSaved={updateHarnessProfile}
             onOpenAsset={setActiveAsset}
