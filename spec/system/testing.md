@@ -186,6 +186,7 @@ Kiri 厂长验收必须在 Linux 进程中执行。验收前用 `MAO_CONTAINER_R
 | `backend/tests/operator-recovery.test.ts` | Operator 领取归属、会话更新和结果提交的归属校验、Linux 确认原进程退出后的恢复及其他环境保留未知状态 |
 | `backend/tests/operator-signals.test.ts` | Operator → Foreman 信号去重、Harness 事件解码和统一消息链路 |
 | `backend/tests/harness.test.ts` | 七个官方 Harness 的目录、Claude/Codex 思考与预算参数、可信 Foreman 官方无人值守参数、Pi 与 Qwen Code CLI 参数、Windows 原生 Claude Code 路径、ACP 会话和执行参数协商、事件流、有界脱敏 stderr，以及可信 Foreman 的 root 工作区和隔离 bridge 网络边界 |
+| `backend/tests/trusted-foreman-image.test.ts` | 受管 Foreman 镜像按 Harness runtime 选择、拒绝 `mao-test/operator` 测试夹具，并清理历史错误镜像 |
 | `backend/tests/harness-verification.test.ts` | Harness 配置通过官方 CLI 和 ACP 验证，检查结果投影、运行时就绪、超时和配置更新 |
 | `backend/tests/deployment.test.ts` | 生产 systemd user service 不固定 Podman，Podman/Kiri readiness 由 Bun 控制面选择，生产镜像使用 Bun frozen lockfile 构建并排除运行态构建上下文 |
 | `tools/verify-official-harness.ts` | 真实官方 Harness 版本探测和声明传输握手；`--prompt-witness` 执行真实提示词会话，`--record-witness` 额外验证 `mao.record` 事件，`--acp-witness` 与 `--cli-witness` 可分别验证 ACP 和官方 CLI（Kimi CLI fallback）的真实会话，`--foreman-witness` 额外执行真实 `ForemanCoordinator` 轮次并检查 Talk 回执。DeepSeek Harness 同时发现官方 `deepseek-harness` 和 `dsh-acp` 入口，未配置本机凭据时输出 `missing_credentials` |
