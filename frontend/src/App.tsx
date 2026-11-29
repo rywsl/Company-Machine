@@ -4223,9 +4223,10 @@ export function App(): ReactElement {
   );
 
   useEffect(() => {
+    if (page === "compose" && scope === "workarea") return;
     void retry();
     return () => bootstrapRequest.current?.abort();
-  }, [retry]);
+  }, [page, retry, scope]);
 
   useEffect(() => {
     if (eventStart?.scopeKey !== scopeKey) return;
@@ -4321,7 +4322,9 @@ export function App(): ReactElement {
     const controller = new AbortController();
     void getGraph("workarea", activeWorkarea.current, controller.signal)
       .then((graph) => {
-        if (!controller.signal.aborted) setWorkareaGraph(graph);
+        if (controller.signal.aborted) return;
+        setWorkareaGraph(graph);
+        void retry();
       })
       .catch((cause) => {
         if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : "厂区读取失败");
@@ -4612,7 +4615,7 @@ export function App(): ReactElement {
             onOpenCard={(id) => { dismissedActionCards.current.delete(id); setActiveActionCardId(id); }}
           />
         )}
-        {page === "compose" && scopeReady && bootstrap && activeGraph && (
+        {page === "compose" && bootstrap && activeGraph && (
           <ComposePage
             bootstrap={bootstrap}
             graph={activeGraph}
@@ -4690,7 +4693,7 @@ export function App(): ReactElement {
         {page === "logs" && scopeReady && bootstrap && (
           <LogsPage logs={bootstrap.logs} scope={activeWebScope()} initialCategory={logCategory} active={activeLog} onOpen={setActiveLog} onAskForeman={handleAskForeman} />
         )}
-        {!error && (!scopeReady || (page === "compose" && !activeGraph)) && <EmptyState text="正在读取当前范围…" />}
+        {!error && (!bootstrap || (page !== "compose" && !scopeReady) || (page === "compose" && !activeGraph)) && <EmptyState text="正在读取当前范围…" />}
       </main>
 
       {/* Persistent Foreman Copilot Drawer shared by the dashboard and compose pages */}
