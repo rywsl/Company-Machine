@@ -103,6 +103,7 @@ function mergedConversionStatus(current: BusinessConversion["status"], incoming:
 export interface IntakeInput {
   name?: string;
   project_name?: string;
+  requirements?: string;
   business_system_id?: string;
   repo_url?: string;
   uploaded_file_refs?: string[];
@@ -920,7 +921,10 @@ export class SqliteStore {
 
   createIntake(input: IntakeInput, identity?: { projectId: string; sourceIds: readonly string[] }): Project {
     const timestamp = this.timestamp();
-    const projectMetadata = redactStoredValue(input.metadata ?? {}) as Record<string, unknown>;
+    const projectMetadata = redactStoredValue({
+      ...(input.metadata ?? {}),
+      ...(typeof input.requirements === "string" && input.requirements.trim() ? { requirements: input.requirements.trim() } : {}),
+    }) as Record<string, unknown>;
     const project: Project = { id: identity?.projectId ?? this.uuid(), businessSystemId: input.business_system_id,
       name: input.name ?? input.project_name ?? "Untitled project", metadata: projectMetadata,
       createdAt: timestamp, updatedAt: timestamp, sources: [], secretRequests: [] };
@@ -1277,7 +1281,24 @@ export class SqliteStore {
       if (completedUnitRunId && run.status === "running") {
         const completed = this.getUnitRun(runId, completedUnitRunId);
         const indexed = this.db.query("SELECT 1 FROM business_run_graphs WHERE run_id=? AND edges_indexed=1").get(runId);
-        if (completed?.status === "completed" && indexed) return this.listReadySuccessorUnitRuns(completed);
+        if (completed?.status === "completed" && indexed) {
+          const successors = this.listReadySuccessorUnitRuns(completed);
+          const machineSuccessors = successors.filter((item) => this.getBusinessUnit(item.unitId)?.kind === "machine");
+          if (machineSuccessors.length) {
+            const unitRuns = this.listUnitRuns(runId);
+            const byUnit = new Map(unitRuns.map((item) => [item.unitId, item]));
+            const predecessors = new Map<string, UnitRun[]>();
+            for (const { source, target } of this.runEdges(run)) {
+              const before = byUnit.get(source);
+              const after = byUnit.get(target);
+              if (!before || !after) continue;
+              if (!predecessors.has(target)) predecessors.set(target, []);
+              predecessors.get(target)!.push(before);
+            }
+            this.activateReadyMachineRuns(run, unitRuns, predecessors, new Set(machineSuccessors.map((item) => item.unitId)));
+          }
+          return this.listReadySuccessorUnitRuns(completed).filter((item) => this.getBusinessUnit(item.unitId)?.kind === "operator");
+        }
       }
       const unitRuns = this.listUnitRuns(runId);
       const byUnit = new Map(unitRuns.map((item) => [item.unitId, item]));
@@ -1409,7 +1430,7 @@ export class SqliteStore {
    * Unbound machines retain the deterministic source activation used by the
    * portable business path.
    */
-  private activateReadyMachineRuns(run: BusinessRun, unitRuns: UnitRun[], predecessors: Map<string, UnitRun[]>): void {
+  private activateReadyMachineRuns(run: BusinessRun, unitRuns: UnitRun[], predecessors: Map<string, UnitRun[]>, onlyUnitIds?: ReadonlySet<string>): void {
     const timestamp = this.timestamp();
     const activate = this.db.query("UPDATE unit_runs SET status=?, session_id=?, error=?, updated_at=? WHERE id=? AND status='queued'");
     const claimLegacy = this.db.query("UPDATE unit_runs SET status='running', session_id=?, error=NULL, updated_at=? WHERE id=? AND status='queued'");
@@ -1420,6 +1441,7 @@ export class SqliteStore {
     const graphUnits = graph.nodes ?? new Set(graph.edges.flatMap(({ source, target }) => [source, target]));
     for (const item of unitRuns) {
       if (item.status !== "queued") continue;
+      if (onlyUnitIds && !onlyUnitIds.has(item.unitId)) continue;
       const unit = this.getBusinessUnit(item.unitId);
       if (!unit || unit.kind !== "machine") continue;
       const required = predecessors.get(item.unitId) ?? [];

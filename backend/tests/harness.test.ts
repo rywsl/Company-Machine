@@ -6,10 +6,24 @@ import { chooseTransport, compileOperatorSandboxGrant, decodeOfficialLine, forem
 import { harnessEgressPlan } from "../src/harness-sandbox";
 import { AcpTransport, decodeAcpLine } from "../src/acp";
 import type { HarnessEvent, HarnessSession } from "../src/harness";
+import { writePlatformContract } from "../src/platform-contract";
 
 const acpRequest = { task: "构建项目", contract: "你是厂长", model: "kimi", cwd: "/workspace" };
 const acpDefinition = officialHarness("kimi-code")!;
 const encoder = new TextEncoder();
+
+test("Foreman platform contract prioritizes declared business operations over environment discovery", async () => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "mao-platform-contract-"));
+  try {
+    writePlatformContract(root, "foreman");
+    const instructions = await Bun.file(join(root, "AGENTS.md")).text();
+    expect(instructions).toContain("use the mounted platform mailbox or declared business API first");
+    expect(instructions).toContain("Do not run broad environment discovery");
+    expect(instructions).toContain("Read only the contract topic needed");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("Harness endpoints reject credential-bearing query strings", () => {
   expect(() => harnessEndpointEnv(officialHarness("claude-code")!, "https://provider.example/v1?api_key=secret")).toThrow();
@@ -312,10 +326,10 @@ test("mounts only validated Operator material files on a local Linux container e
       process.env.MAO_CONTAINER_RUNTIME = runtime;
       process.env.MAO_KIRI_MODE = "linux-socket";
       const argv = command();
-      expect(argv).toContain("--read-only");
+      expect(argv).not.toContain("--read-only");
       expect(argv).toContain("/workspace:rw,nosuid,size=256m");
       expect(argv.filter((_, index) => argv[index - 1] === "--mount")).toEqual([
-        `type=bind,source=${outputDirectory},target=/mao/outputs`,
+        `type=bind,source=${outputDirectory},target=/mao/outputs,rw`,
         `type=bind,source=${source},target=/mao/inputs/1,readonly`,
       ]);
     }

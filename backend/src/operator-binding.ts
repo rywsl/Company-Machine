@@ -12,7 +12,7 @@ export interface OperatorHarnessMismatch {
   configuredRuntimes: OfficialHarnessName[];
 }
 
-type BindingProfile = Pick<HarnessProfile, "id" | "runtime" | "role" | "model"> & { image?: string };
+type BindingProfile = Pick<HarnessProfile, "id" | "runtime" | "role" | "model"> & { image?: string; secretRef?: string };
 
 type Resolution<T extends BindingProfile> =
   | { definition: HarnessDefinition; profile: T; model: string; explicitModel: boolean }

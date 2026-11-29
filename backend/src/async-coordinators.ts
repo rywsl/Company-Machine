@@ -733,13 +733,15 @@ export class AsyncOperatorCoordinator {
       if (resuming && (!definition.supportsResume || !execution.resumeId)) throw new Error("operator-session-checkpoint-unavailable");
       await verifyOwnership();
       const session = await turn.start(transport, {
-        task: "执行业务运行 " + claimed.runId + "。Operator " + unit.name + " 负责项目 " + projectId + "。\n" + JSON.stringify({
+        task: "执行业务运行 " + claimed.runId + "。Operator " + unit.name + " 负责项目 " + projectId + "。"
+          + (typeof project.metadata.requirements === "string" && project.metadata.requirements.trim()
+            ? "\n项目需求：" + project.metadata.requirements.trim() : "") + "\n" + JSON.stringify({
           projectSources: sourceMounts?.facts ?? projectSourceFacts({ ...project, sources }, !profile.image),
           materials: context,
           runtimeRevision: revision,
           ...(outputGate ? { outputGate } : {}),
         }),
-        contract: "你是业务系统 Operator。使用官方 Harness 完成项目任务。每个交付物输出 mao.record JSONL，包含 kind、ref 和 summary。缺少项目密钥时输出 mao.secret_request，遇到其他资源边界时输出 mao.operator_signal。"
+        contract: "你是业务系统 Operator。使用官方 Harness 完成项目任务。容器中的 /mao/outputs 是平台提供的可写暂存目录，使用 touch 或 node 写入并删除一个临时探针验证实际写入能力，不要用 test -w 的结果判断 Windows 容器挂载权限。然后使用 bun 或 node 等已安装工具生成文件，不要寻找控制面脚本或宿主路径，也不要为写入产物申请密钥。每个交付物输出 mao.record JSONL，包含 kind、ref、summary 和 staged 文件名。缺少项目密钥时输出 mao.secret_request，遇到其他资源边界时输出 mao.operator_signal。"
           + (outputGate ? " 交付物须符合 outputGate 的 kind 和必选暂存文件路径，输入及血缘须引用当前业务系统物料。" : "")
           + (resuming ? " 从已有会话继续。确认已经取得回执的外部操作，避免重复执行。" : "")
           + (stage ? " 使用 containerPath 读取已授权输入，生成的文件写入 " + materialOutputRoot + " 后通过 staged 文件名声明。" : ""),
@@ -752,8 +754,14 @@ export class AsyncOperatorCoordinator {
         sessionBudgetUsd: profileNumber(profile, "session_budget_usd", 1),
         cwd: this.options.cwd ?? harnessControlPlaneRoot,
         containerImage: typeof profile.image === "string" ? profile.image : undefined,
-        network: profile.network === "egress" ? "egress" : "none",
+        network: profile.network === "egress"
+          ? "egress"
+          : profile.role === "foreman" && Boolean(profile.base_url)
+            ? profile.network === "bridge" ? "bridge" : "egress"
+            : "none",
         egressBaseUrl: profile.base_url,
+        allowContainerBridge: profile.role === "foreman" && profile.network === "bridge",
+        operatorWritableWorkspace: Boolean(profile.image && stage),
         env: { ...credentials, ...harnessEndpointEnv(definition, profile.base_url ?? "") },
         projectSources: sourceMounts?.mounts,
         operatorSandboxGrant: sandboxGrant,
