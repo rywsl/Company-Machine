@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { FactoryError } from "./legacy/errors";
 import { verifyRegistryRunRoute } from "./registry-run-route";
 import { randomUuid, SystemClock, type Clock } from "./legacy/foundation";
-import type { ActionReceipt, ActionReceiptOutcome, ActionRequest, ActionRequestStatus, Artifact, BusinessConversion, BusinessRun, BusinessSystem, BusinessUnit, Event, ForemanEnvelope, Project, ProjectSource, ProjectUpdate, SecretRequest, SecretRequestStatus, TalkMessage, UnitRun } from "./models";
+import { businessSystemDisabled, type ActionReceipt, type ActionReceiptOutcome, type ActionRequest, type ActionRequestStatus, type Artifact, type BusinessConversion, type BusinessRun, type BusinessSystem, type BusinessUnit, type Event, type ForemanEnvelope, type Project, type ProjectSource, type ProjectUpdate, type SecretRequest, type SecretRequestStatus, type TalkMessage, type UnitRun } from "./models";
 import type { IngressRequest, IngressRoute, IngressTargetBinding } from "./db";
 import type { AsyncStorageProviders } from "./storage-factory";
 import { asyncTableColumns, type AsyncStateDatabase } from "./state-database";
@@ -618,6 +618,21 @@ export class AsyncBusinessStore {
       const merged = { ...current.metadata, ...fields, ...(graphControlled || requestedGraph === undefined ? {} : { graph: requestedGraph }) };
       await db.query("UPDATE business_systems SET metadata=?,updated_at=? WHERE id=?").run(json(merged), updatedAt, id);
       return { ...current, metadata: merged, updatedAt };
+    });
+  }
+
+  async updateBusinessSystemControl(id: string, input: { status?: BusinessSystem["status"]; hidden?: boolean }): Promise<BusinessSystem | undefined> {
+    return this.atomic(async (db) => {
+      await db.query("UPDATE business_systems SET updated_at=updated_at WHERE id=?").run(id);
+      const row = await db.query("SELECT * FROM business_systems WHERE id=?").get(id);
+      if (!row) return undefined;
+      const current = this.businessSystemFromRow(row);
+      const status = input.status ?? current.status;
+      const metadata = { ...current.metadata, ...(input.hidden === undefined ? {} : { hidden: input.hidden }) };
+      const updatedAt = this.timestamp();
+      await db.query("UPDATE business_systems SET status=?,metadata=?,updated_at=? WHERE id=?")
+        .run(status, json(metadata), updatedAt, id);
+      return { ...current, status, metadata, updatedAt };
     });
   }
 
@@ -1588,9 +1603,10 @@ export class AsyncBusinessStore {
     await verifyRegistryRunRoute(transaction, input.metadata?.kernel);
     const { externalId, idempotencyKey } = input;
     const timestamp = this.timestamp();
-    const system = await transaction.query<{ metadata: string }>("SELECT metadata FROM business_systems WHERE id=?").get(input.businessSystemId);
+    const system = await transaction.query<{ metadata: string; status: string }>("SELECT metadata,status FROM business_systems WHERE id=?").get(input.businessSystemId);
     if (!system) throw new Error("business system was not found");
     const metadata = parseJson(system.metadata);
+    if (businessSystemDisabled({ status: system.status as BusinessSystem["status"] })) throw new Error("BUSINESS_SYSTEM_DISABLED");
     if (((metadata.portability as { state?: string } | undefined)?.state === "needs_acceptance") !== packageAcceptance) {
       throw new Error("BUSINESS_ACCEPTANCE_REQUIRED");
     }
@@ -1656,7 +1672,7 @@ export class AsyncBusinessStore {
   }
 
   async listRecoverableBusinessRunIds(): Promise<string[]> {
-    const rows = await this.db.query<{ id: string }>(`SELECT run.id FROM business_runs AS run LEFT JOIN async_business_run_plans AS plan ON plan.run_id=run.id
+    const rows = await this.db.query<{ id: string }>(`SELECT run.id FROM business_runs AS run JOIN business_systems AS system ON system.id=run.business_system_id AND system.status='active' LEFT JOIN async_business_run_plans AS plan ON plan.run_id=run.id
       WHERE run.status IN ('queued','running','failed') AND COALESCE(plan.dispatch_allowed,1)=1
       AND EXISTS (SELECT 1 FROM unit_runs AS unit WHERE unit.run_id=run.id AND
         (unit.status='queued' OR (unit.status='waiting_resources' AND unit.error IN (${dispatchWaitClause.sql}))))

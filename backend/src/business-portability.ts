@@ -275,7 +275,7 @@ export function importBusinessSystem(store: SqliteStore, document: Json, validat
   return store.db.transaction(() => {
     const system = store.createBusinessSystem({
       name: clean(sourceName)!, description: clean(sourceSystem.description),
-      status: sourceSystem.status === "archived" ? "archived" : "active",
+      status: sourceSystem.status === "archived" ? "archived" : sourceSystem.status === "disabled" ? "disabled" : "active",
     });
     if (typeof sourceSystem.id === "string") allocate(sourceSystem.id, system.id);
     for (const { project, id, sources } of projectRows) {

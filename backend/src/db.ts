@@ -38,6 +38,7 @@ import type {
   OperatorSignalKind,
   OperatorSignalSeverity,
 } from "./models";
+import { businessSystemDisabled, businessSystemHidden } from "./models";
 import { validateOperatorSandboxGrant } from "./runtime-revisions";
 import { humanActionClaimTimeoutSeconds, humanActionCardTtlSeconds, redactHumanActionText, type HumanActionCard, type HumanActionCardKind } from "./human-action-cards";
 
@@ -613,12 +614,18 @@ export class SqliteStore {
     this.db.query("UPDATE deliveries SET status='delivered',response_status=?,response_summary=?,updated_at=? WHERE id=?").run(status, summary, updatedAt, id);
   }
 
-  listBusinessSystemSummaries() {
+  listBusinessSystemSummaries(includeControls = false): Array<Pick<BusinessSystem, "id" | "name" | "status"> & { description?: string; hidden?: boolean }> {
     type Summary = Pick<BusinessSystem, "id" | "name" | "status">;
-    const rows = this.db.query<Summary & { description: string | null }>(
-      "SELECT id, name, description, status FROM business_systems ORDER BY created_at",
+    if (!includeControls) {
+      const rows = this.db.query<Summary & { description: string | null }>(
+        "SELECT id, name, description, status FROM business_systems ORDER BY created_at",
+      ).all();
+      return rows.map(({ description, ...summary }) => ({ ...summary, description: description ?? undefined }));
+    }
+    const rows = this.db.query<Summary & { description: string | null; metadata: string }>(
+      "SELECT id, name, description, status, metadata FROM business_systems ORDER BY created_at",
     ).all();
-    return rows.map(({ description, ...summary }) => ({ ...summary, description: description ?? undefined }));
+    return rows.map(({ description, metadata, ...summary }) => ({ ...summary, description: description ?? undefined, hidden: businessSystemHidden({ status: summary.status, metadata: parseJson(metadata) }) }));
   }
 
   getBusinessSystem(id: string): BusinessSystem | undefined {
@@ -724,6 +731,20 @@ export class SqliteStore {
     const updatedAt = this.timestamp();
     this.db.query("UPDATE business_systems SET metadata = ?, updated_at = ? WHERE id = ?").run(json(merged), updatedAt, id);
     return { id: current.id, name: current.name, description: current.description ?? undefined, status: current.status, metadata: merged, createdAt: current.created_at, updatedAt };
+  }
+
+  updateBusinessSystemControl(id: string, input: { status?: BusinessSystem["status"]; hidden?: boolean }): BusinessSystem | undefined {
+    return this.db.transaction(() => {
+      const current = this.getBusinessSystem(id);
+      if (!current) return undefined;
+      const status = input.status ?? current.status;
+      const metadata = { ...current.metadata };
+      if (input.hidden !== undefined) metadata.hidden = input.hidden;
+      const updatedAt = this.timestamp();
+      this.db.query("UPDATE business_systems SET status=?,metadata=?,updated_at=? WHERE id=?")
+        .run(status, json(redactStoredValue(metadata)), updatedAt, id);
+      return { ...current, status, metadata, updatedAt };
+    }).immediate();
   }
 
   listGraphReleases(systemId: string) {
@@ -1046,6 +1067,7 @@ export class SqliteStore {
       return this.db.transaction(() => {
       const system = this.getBusinessSystem(businessSystemId);
       if (!system) return undefined;
+      if (businessSystemDisabled(system)) throw new Error("BUSINESS_SYSTEM_DISABLED");
       const units = this.listBusinessUnits(businessSystemId).filter((unit) => unit.status !== "archived");
       const graph = this.businessGraph(businessSystemId);
       const executionUnits = graph.nodes ? units.filter((unit) => graph.nodes!.has(unit.id)) : units;
@@ -1156,6 +1178,7 @@ export class SqliteStore {
     return this.db.query<{ id: string }>(`
       SELECT run.id FROM (SELECT DISTINCT run_id FROM unit_runs WHERE status='queued') AS pending
       JOIN business_runs AS run ON run.id=pending.run_id
+      JOIN business_systems AS system ON system.id=run.business_system_id AND system.status='active'
       WHERE run.status IN ('queued','running','failed')
         AND NOT EXISTS (SELECT 1 FROM unit_runs WHERE run_id=run.id AND status='running')
         AND (

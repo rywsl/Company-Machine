@@ -377,7 +377,7 @@ export async function importAsyncBusinessSystem(
     const registryRequired = Boolean(portableKernel && !options.registryRoot);
     const needsAcceptance = options.requireAcceptance || registryRequired;
     await database.query("INSERT INTO business_systems(id,name,description,status,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?)")
-      .run(systemId, source.name, typeof source.description === "string" ? source.description : null, source.status === "archived" ? "archived" : "active", JSON.stringify({
+      .run(systemId, source.name, typeof source.description === "string" ? source.description : null, source.status === "archived" ? "archived" : source.status === "disabled" ? "disabled" : "active", JSON.stringify({
         ...(rewrite(scrub(restMetadata, []), ids) as Json),
         ...(graph === undefined ? {} : { graph, graph_updated_by: "import" }),
         ...(portableKernel && options.registryRoot ? { kernel: { ...(rewrite(portableKernel, ids) as Json), registry_root: options.registryRoot } } : {}),

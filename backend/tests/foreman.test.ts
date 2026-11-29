@@ -129,6 +129,8 @@ test("applies a container Foreman mailbox request within its intake scope", asyn
       await ask(14, "business.improvements", { systemId: project.businessSystemId });
       await ask(15, "business.revisions", { systemId: project.businessSystemId });
       await ask(16, "business.controls", { systemId: project.businessSystemId });
+      await ask(17, "business.system.update", { systemId: project.businessSystemId, hidden: true });
+      await ask(18, "business.system.update", { systemId: project.businessSystemId, status: "disabled" });
       return fakeProcess([JSON.stringify({ type: "result", text: "已更新业务图" })]);
     } },
   });
@@ -147,7 +149,7 @@ test("applies a container Foreman mailbox request within its intake scope", asyn
     });
     await app.foreman.dispatch(body.foreman_inbox_id);
     expect(replies.map(({ error }) => error?.code ?? null)).toEqual([
-      null, null, null, null, "FOREMAN_OPERATION_FAILED", "FOREMAN_OPERATION_INVALID", "FOREMAN_OPERATION_INVALID", "FOREMAN_OPERATION_INVALID", null, null, null, null, "FOREMAN_OPERATION_INVALID", null, null, null,
+      null, null, null, null, "FOREMAN_OPERATION_FAILED", "FOREMAN_OPERATION_INVALID", "FOREMAN_OPERATION_INVALID", "FOREMAN_OPERATION_INVALID", null, null, null, null, "FOREMAN_OPERATION_INVALID", null, null, null, null, null,
     ]);
     expect(replies[0].result).toHaveLength(2);
     expect(replies[8].result).toMatchObject({ id: project.id + ":operator", harness: "codex", model: "fixture-model" });
@@ -163,6 +165,8 @@ test("applies a container Foreman mailbox request within its intake scope", asyn
     expect(sourceOptions?.cloneRepositories).toBe(false);
     expect(sourcePrompt).not.toContain("其他业务");
     expect(app.store.getForemanMessage(body.foreman_inbox_id)?.status).toBe("done");
+    expect(app.store.getBusinessSystem(project.businessSystemId!)?.status).toBe("disabled");
+    expect(app.store.getBusinessSystem(project.businessSystemId!)?.metadata.hidden).toBe(true);
     expect(root && existsSync(root)).toBe(false);
   } finally { app.stop(); }
 });
