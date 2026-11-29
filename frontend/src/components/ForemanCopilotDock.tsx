@@ -67,79 +67,99 @@ function talkMessageKey(message: TalkMessage, index: number): string {
   return message.id ?? `${message.role}:${message.createdAt ?? message.at ?? index}:${index}`;
 }
 
-export interface TurnTraceStep {
+export interface ForemanTimelineItem {
   id: string;
-  kind: "tool" | "mailbox" | "session";
+  kind: "output" | "tool" | "mailbox";
+  body?: string;
   title: string;
   status: string;
   at?: string;
+  completedAt?: string;
   callId?: string;
 }
 
-function collectTurnTraces(logs: EventRecord[]): Map<string, TurnTraceStep[]> {
-  const byInbox = new Map<string, TurnTraceStep[]>();
-  const pendingTools = new Map<string, TurnTraceStep>();
+function collectForemanTimeline(logs: EventRecord[]): Map<string, ForemanTimelineItem[]> {
+  const byInbox = new Map<string, ForemanTimelineItem[]>();
+  const pendingTools = new Map<string, { key: string; item: ForemanTimelineItem }>();
   for (const log of logs) {
     const data = log.data ?? {};
     const inboxId = typeof data.inboxId === "string" ? data.inboxId : typeof data.inbox_id === "string" ? data.inbox_id : undefined;
     if (!inboxId) continue;
-    let step: TurnTraceStep | undefined;
+    const list = byInbox.get(inboxId) ?? [];
+    if (log.kind === "foreman.reply.delta" && typeof data.text === "string" && data.text) {
+      list.push({ id: log.id, kind: "output", body: data.text, title: "Foreman 输出", status: "输出中", at: log.at });
+      byInbox.set(inboxId, list);
+      continue;
+    }
     if (log.kind === "foreman.mailbox.op") {
       const op = typeof data.op === "string" ? data.op : "mailbox.op";
       const target = typeof data.target === "string" && data.target ? ` (${data.target})` : "";
-      const ok = data.ok !== false;
-      step = {
+      list.push({
         id: log.id,
         kind: "mailbox",
         title: `邮箱操作: ${op}${target}`,
-        status: ok ? "已生效" : String(data.code ?? "失败"),
+        status: data.ok === false ? String(data.code ?? "失败") : "已生效",
         at: log.at,
-      };
-    } else if (log.kind === "foreman.session.tool.started" || log.kind === "foreman.session.tool.finished") {
-      const toolName = typeof data.toolName === "string" && data.toolName ? data.toolName : "Harness Tool";
-      step = {
+      });
+      byInbox.set(inboxId, list);
+      continue;
+    }
+    if (log.kind !== "foreman.session.tool.started" && log.kind !== "foreman.session.tool.finished") continue;
+    const toolName = typeof data.toolName === "string" && data.toolName ? data.toolName : "Harness Tool";
+    const callId = typeof data.toolCallId === "string" ? data.toolCallId : typeof data.callId === "string" ? data.callId : undefined;
+    const toolKey = `${inboxId}:${callId ?? `工具调用: ${toolName}`}`;
+    if (log.kind === "foreman.session.tool.started") {
+      const item: ForemanTimelineItem = {
         id: log.id,
         kind: "tool",
         title: `工具调用: ${toolName}`,
-        status: log.kind.endsWith("started") ? "执行中" : String(data.toolStatus ?? "已完成"),
+        status: "执行中",
         at: log.at,
-        callId: typeof data.toolCallId === "string" ? data.toolCallId : typeof data.callId === "string" ? data.callId : undefined,
+        callId,
       };
+      pendingTools.set(toolKey, { key: toolKey, item });
+      list.push(item);
+      byInbox.set(inboxId, list);
+      continue;
     }
-    if (step) {
-      const list = byInbox.get(inboxId) ?? [];
-      if (step.kind === "tool") {
-        const toolKey = `${inboxId}:${step.callId ?? step.title}`;
-        if (log.kind === "foreman.session.tool.started") {
-          pendingTools.set(toolKey, step);
-          list.push(step);
-          byInbox.set(inboxId, list);
-          continue;
-        }
-        let started = pendingTools.get(toolKey);
-        let startedKey = started ? toolKey : undefined;
-        if (!started) {
-          for (const [candidateKey, candidate] of pendingTools) {
-            if (candidateKey.startsWith(`${inboxId}:`) && candidate.title === step.title) {
-              started = candidate;
-              startedKey = candidateKey;
-              break;
-            }
-          }
-        }
-        if (started) {
-          started.status = step.status;
-          started.at = step.at;
-          pendingTools.delete(startedKey ?? toolKey);
-          byInbox.set(inboxId, list);
-          continue;
+    let match = pendingTools.get(toolKey);
+    if (!match) {
+      for (const candidate of pendingTools.values()) {
+        if (candidate.key.startsWith(`${inboxId}:`) && candidate.item.title === `工具调用: ${toolName}`) {
+          match = candidate;
+          break;
         }
       }
-      list.push(step);
-      byInbox.set(inboxId, list);
     }
+    if (match) {
+      match.item.status = String(data.toolStatus ?? "已完成");
+      match.item.completedAt = log.at;
+      pendingTools.delete(match.key);
+    } else {
+      list.push({ id: log.id, kind: "tool", title: `工具调用: ${toolName}`, status: String(data.toolStatus ?? "已完成"), at: log.at, callId });
+    }
+    byInbox.set(inboxId, list);
   }
   return byInbox;
+}
+
+function timelineClock(at?: string): string {
+  if (!at) return "时间未知";
+  const date = new Date(at);
+  return Number.isNaN(date.getTime()) ? "时间未知" : date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
+
+function mergeTimelineOutput(items: ForemanTimelineItem[]): ForemanTimelineItem[] {
+  const merged: ForemanTimelineItem[] = [];
+  for (const item of items) {
+    const previous = merged.at(-1);
+    if (item.kind === "output" && previous?.kind === "output" && timelineClock(previous.at) === timelineClock(item.at)) {
+      previous.body = `${previous.body ?? ""}${item.body ?? ""}`;
+      continue;
+    }
+    merged.push({ ...item });
+  }
+  return merged;
 }
 
 export function ForemanCopilotDock({
@@ -241,7 +261,7 @@ export function ForemanCopilotDock({
       setHiddenCardIds(new Set());
     }
   }, [scopeTitle]);
-  const tracesByInbox = useMemo(() => collectTurnTraces(bootstrap.logs), [bootstrap.logs]);
+  const timelineByInbox = useMemo(() => collectForemanTimeline(bootstrap.logs), [bootstrap.logs]);
 
   useEffect(() => {
     const list = talkListRef.current;
@@ -539,7 +559,7 @@ export function ForemanCopilotDock({
                 : inboxId
                   ? Object.values(turns).find((candidate) => candidate.id === inboxId)
                   : undefined;
-            const traceSteps = !human && inboxId ? tracesByInbox.get(inboxId) ?? [] : [];
+            const timeline = !human && inboxId ? timelineByInbox.get(inboxId) ?? [] : [];
             const attachedCards = !human && inboxId ? cardsByInbox.get(inboxId) ?? [] : [];
             const msgRefs = Array.isArray(item.metadata?.references)
               ? (item.metadata.references as Array<{ kind?: string; label?: string; id?: string }>)
@@ -562,14 +582,50 @@ export function ForemanCopilotDock({
                 )}
                 {(() => {
                   const body = String(item.body ?? "—");
-                  const collapsible = body.length > 900 || body.split(/\r?\n/).length > 14;
-                  const rendered = <MarkdownRenderer source={body} />;
-                  return collapsible ? (
-                    <details className="talk-message-collapse" open={human}>
-                      <summary>{human ? "收起长消息" : `展开完整回复 · ${body.length} 字`}</summary>
-                      {rendered}
-                    </details>
-                  ) : rendered;
+                  if (human) {
+                    const collapsible = body.length > 900 || body.split(/\r?\n/).length > 14;
+                    const rendered = <MarkdownRenderer source={body} />;
+                    return collapsible ? (
+                      <details className="talk-message-collapse" open>
+                        <summary>{`收起长消息`}</summary>
+                        {rendered}
+                      </details>
+                    ) : rendered;
+                  }
+                  const fallbackOutput = { id: `${item.id ?? index}:fallback`, kind: "output" as const, body, title: "Foreman 输出", status: "已输出", at: item.createdAt ?? item.at };
+                  const outputTimeline = timeline.some((event) => event.kind === "output")
+                    ? mergeTimelineOutput(timeline)
+                    : [...timeline, fallbackOutput];
+                  return (
+                    <div className="foreman-timeline">
+                      {outputTimeline.map((event) => {
+                        if (event.kind === "output") {
+                          const eventBody = String(event.body ?? "—");
+                          const collapsible = eventBody.length > 900 || eventBody.split(/\r?\n/).length > 14;
+                          const rendered = <MarkdownRenderer source={eventBody} />;
+                          return (
+                            <div className="foreman-timeline-event foreman-timeline-output" key={event.id}>
+                              {collapsible ? (
+                                <details className="talk-message-collapse" open={human}>
+                                  <summary>{human ? "收起长消息" : `展开完整回复 · ${eventBody.length} 字`}</summary>
+                                  {rendered}
+                                </details>
+                              ) : rendered}
+                              <small className="foreman-timeline-time">{timelineClock(event.at)}</small>
+                            </div>
+                          );
+                        }
+                        return (
+                          <div className={`foreman-timeline-event foreman-timeline-${event.kind}`} key={event.id}>
+                            <span className="trace-badge">{event.kind === "mailbox" ? "MAILBOX" : "TOOL"}</span>
+                            <span className="trace-title">{event.title}</span>
+                            <strong className="trace-status">{event.status}</strong>
+                            <small className="foreman-timeline-time">开始 {timelineClock(event.at)}{event.completedAt ? ` · 完成 ${timelineClock(event.completedAt)}` : ""}</small>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  );
                 })()}
                 <small>
                   {historicalOrphan
@@ -578,23 +634,6 @@ export function ForemanCopilotDock({
                       ? `${foremanTurnStatus[turn.status]?.label ?? turn.status} · 已用时 ${turnElapsed(turn, item)}${turn.businessStatus ? ` · ${businessOutcomeLabel(turn.businessStatus)}` : ""}${turn.businessReason ? ` · ${turn.businessReason}` : ""}${turn.status === "failed" && turn.error ? ` · ${turn.error}` : ""}`
                       : String(item.state || "已接收")}
                 </small>
-
-                {traceSteps.length > 0 && (
-                  <details className="foreman-trace-details">
-                    <summary>
-                      查看厂长本轮操作轨迹（{traceSteps.length} 步工具/邮箱调用）
-                    </summary>
-                    <ul className="foreman-trace-list">
-                      {traceSteps.map((step) => (
-                        <li key={step.id}>
-                          <span className={`trace-badge ${step.kind}`}>{step.kind === "mailbox" ? "MAILBOX" : "TOOL"}</span>
-                          <span className="trace-title">{step.title}</span>
-                          <strong className="trace-status">{step.status}</strong>
-                        </li>
-                      ))}
-                    </ul>
-                  </details>
-                )}
 
                 {attachedCards.map((card) => (
                   <PassiveActionCard

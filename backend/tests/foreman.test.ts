@@ -810,40 +810,24 @@ describe("Foreman official Harness dispatch", () => {
     }
   });
 
-  test("times out a stalled Foreman turn and continues the queue", async () => {
-    let launches = 0;
-    let killed = 0;
-    const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false, foreman: { spawn: () => {
-      if (launches++ === 0) return { stdout: new ReadableStream(), kill: () => { killed++; } };
-      return fakeProcess([JSON.stringify({ type: "result", text: "后续已处理" })]);
-    } } });
+  test("does not impose the profile session timeout on a Foreman turn", async () => {
+    const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false, foreman: { spawn: () => ({
+      stdout: new ReadableStream({
+        start(controller) {
+          setTimeout(() => {
+            controller.enqueue(new TextEncoder().encode(`${JSON.stringify({ type: "result", text: "长任务已完成" })}\n`));
+            controller.close();
+          }, 1_100);
+        },
+      }),
+      kill() {},
+    }) } });
     try {
       app.store.saveHarnessProfile({ runtime: "claude-code", role: "foreman", baseUrl: "", model: "fixture", mode: "session", sessionTimeoutSeconds: 1 });
-      const first = app.store.queueForemanMessage("turn-slow", "等待响应");
-      const second = app.store.queueForemanMessage("turn-next", "继续处理");
-      await Promise.all([app.foreman.dispatch(first.id), app.foreman.dispatch(second.id)]);
-      expect(app.store.getForemanMessage(first.id)?.status).toBe("failed");
-      expect(app.store.getForemanMessage(second.id)?.status).toBe("done");
-      expect(app.events.after().find(({ type }) => type === "foreman.session.failed")?.data).toMatchObject({ inboxId: first.id, reason: "SESSION_TIMEOUT" });
-      expect(app.store.listTalkMessages().map(({ body }) => body)).toEqual(["后续已处理"]);
-      expect(killed).toBe(1);
-    } finally { app.stop(); }
-  });
-
-  test("terminates a child that finishes spawning after a Foreman timeout", async () => {
-    let publishProcess!: (process: OfficialProcess) => void;
-    let reportKill!: () => void;
-    const creation = new Promise<OfficialProcess>((resolve) => { publishProcess = resolve; });
-    const killed = new Promise<void>((resolve) => { reportKill = resolve; });
-    const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false, foreman: { spawn: () => creation } });
-    try {
-      app.store.saveHarnessProfile({ runtime: "claude-code", role: "foreman", baseUrl: "", model: "fixture", mode: "session", sessionTimeoutSeconds: 1 });
-      const envelope = app.store.queueForemanMessage("turn-late", "启动过慢");
+      const envelope = app.store.queueForemanMessage("turn-long", "执行长任务");
       await app.foreman.dispatch(envelope.id);
-      expect(app.store.getForemanMessage(envelope.id)?.status).toBe("failed");
-      publishProcess({ stdout: new ReadableStream(), kill: reportKill });
-      await killed;
-      expect(app.store.listTalkMessages()).toHaveLength(0);
+      expect(app.store.getForemanMessage(envelope.id)?.status).toBe("done");
+      expect(app.store.listTalkMessages().at(-1)?.body).toBe("长任务已完成");
     } finally { app.stop(); }
   });
 

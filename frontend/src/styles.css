@@ -1703,6 +1703,48 @@ button:disabled {
 .talk-message.agent .markdown-renderer p {
   color: var(--text-primary);
 }
+.foreman-timeline {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+.foreman-timeline-event {
+  min-width: 0;
+}
+.foreman-timeline-output {
+  padding-bottom: 9px;
+  border-bottom: 1px solid var(--line-soft);
+}
+.foreman-timeline-output:last-child {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+.foreman-timeline-tool,
+.foreman-timeline-mailbox {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 8px;
+  border: 1px solid var(--line-soft);
+  border-radius: 7px;
+  background: var(--bg-code);
+}
+.foreman-timeline-tool .trace-status,
+.foreman-timeline-mailbox .trace-status {
+  white-space: nowrap;
+}
+.foreman-timeline-time {
+  display: block;
+  margin-top: 6px;
+  color: var(--faint);
+  font: 9px var(--mono);
+}
+.foreman-timeline-tool .foreman-timeline-time,
+.foreman-timeline-mailbox .foreman-timeline-time {
+  margin-top: 0;
+  white-space: nowrap;
+}
 .talk-message.agent .markdown-renderer code {
   color: var(--text-primary);
   background: var(--bg-code);
