@@ -14,6 +14,30 @@ const unavailable: RuntimeHealth = {
 };
 
 describe("Bun Podman runtime boundary", () => {
+  test("web bootstrap does not wait for a passive runtime probe", async () => {
+    let completeProbe: (health: RuntimeHealth) => void = () => {};
+    const passive = new Promise<RuntimeHealth>((resolve) => { completeProbe = resolve; });
+    const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", runtime: {
+      name: "podman",
+      health: async () => passive,
+      ensureReady: async () => unavailable,
+    } });
+    try {
+      const response = await Promise.race([
+        app.fetch(new Request("http://localhost/api/web/bootstrap")),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("bootstrap waited for runtime probe")), 250)),
+      ]);
+      expect(response.status).toBe(200);
+      expect((await response.json() as { dependencies: { podman: { state: string; message: string } } }).dependencies.podman).toMatchObject({
+        state: "unknown",
+        message: "正在探测 Podman 运行时",
+      });
+    } finally {
+      completeProbe(unavailable);
+      app.stop();
+    }
+  });
+
   test("reports the embedded provider and caches health probes", async () => {
     const dbPath = `.factory/runtime-${randomUUID()}.db`;
     let probes = 0;
