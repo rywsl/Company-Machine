@@ -217,6 +217,7 @@ export interface HarnessProfile {
   thinking_effort?: string;
   context?: number;
   api_key_configured: boolean;
+  local_configured?: boolean;
   api_key_preview?: string;
   image?: string;
   network?: string;

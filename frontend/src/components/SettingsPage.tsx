@@ -104,6 +104,7 @@ export function SettingsPage({
   onRuntimeReady,
   onConfigureForeman,
   onConfigureOperator,
+  onUseLocalHarness,
   onAskForeman,
 }: {
   bootstrap: Bootstrap;
@@ -111,10 +112,11 @@ export function SettingsPage({
   onRuntimeReady: () => Promise<void>;
   onConfigureForeman: () => void;
   onConfigureOperator: (runtime?: string) => void;
+  onUseLocalHarness: (role: "foreman" | "operator", runtime: string) => Promise<void>;
   onAskForeman: (ref: ContextReference) => void;
 }): ReactElement {
   const dependencies = bootstrap.dependencies ?? { harnesses: [], podman: { state: "unknown", message: "尚未读取" } };
-  const [harnessStatuses, setHarnessStatuses] = useState(dependencies.harnesses);
+  const [harnessStatuses, setHarnessStatuses] = useState<Bootstrap["harnesses"]>(bootstrap.harnesses);
   const selectedProvider = bootstrap.platform_settings?.runtime.provider;
   const runtime = (selectedProvider === "kiri" ? dependencies.kiri : selectedProvider === "podman" ? dependencies.podman : undefined)
     ?? [dependencies.kiri, dependencies.podman, dependencies.docker].find((item) => item && item.state !== "inactive")
@@ -140,10 +142,11 @@ export function SettingsPage({
   const [savingCred, setSavingCred] = useState(false);
   const [credMessage, setCredMessage] = useState("");
   const [installingAdapter, setInstallingAdapter] = useState<string>();
+  const [localHarnessMessage, setLocalHarnessMessage] = useState("");
 
   useEffect(() => {
-    setHarnessStatuses(dependencies.harnesses);
-  }, [bootstrap.dependencies]);
+    setHarnessStatuses(bootstrap.harnesses);
+  }, [bootstrap.harnesses]);
 
   // Constitution natural-language draft state
   const [constitutionDraft, setConstitutionDraft] = useState<ConstitutionDraft>(bootstrap.constitution.draft ?? {
@@ -248,6 +251,16 @@ export function SettingsPage({
       setPlatformMessage(error instanceof Error ? error.message : "ACP 适配器安装失败");
     } finally {
       setInstallingAdapter(undefined);
+    }
+  };
+
+  const handleUseLocalHarness = async (role: "foreman" | "operator", runtime: string) => {
+    setLocalHarnessMessage("");
+    try {
+      await onUseLocalHarness(role, runtime);
+      setLocalHarnessMessage(`${runtime} 已绑定给${role === "foreman" ? "厂长" : "Operator"}，后续配置会继承本机 Harness。`);
+    } catch (error) {
+      setLocalHarnessMessage(error instanceof Error ? error.message : "本机 Harness 绑定失败");
     }
   };
 
@@ -456,14 +469,22 @@ export function SettingsPage({
                   <div className="compose-actions">
                     <DependencyState item={{ ...item, state: item.state ?? (item.available ? "available" : "unavailable") }} />
                     {item.id && (
-                      <button
-                        type="button"
-                        className="text-button"
-                        disabled={installingAdapter === item.id}
-                        onClick={() => void handleInstallAdapter(item.id!)}
-                      >
-                        {installingAdapter === item.id ? "安装中…" : item.state === "available" ? "重装 ACP" : "装 ACP"}
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          className="text-button"
+                          disabled={installingAdapter === item.id}
+                          onClick={() => void handleInstallAdapter(item.id!)}
+                        >
+                          {installingAdapter === item.id ? "安装中…" : item.state === "available" ? "重装 ACP" : "装 ACP"}
+                        </button>
+                        {item.host_available && (
+                          <>
+                            <button type="button" className="text-button" onClick={() => void handleUseLocalHarness("foreman", item.id!)}>厂长使用本机</button>
+                            <button type="button" className="text-button" onClick={() => void handleUseLocalHarness("operator", item.id!)}>Operator 使用本机</button>
+                          </>
+                        )}
+                      </>
                     )}
                   </div>
                 </div>
@@ -472,6 +493,7 @@ export function SettingsPage({
           ) : (
             <div className="empty-state">Registry 中没有发现 agent harness。</div>
           )}
+          {localHarnessMessage && <div className="context-note" role="status">{localHarnessMessage}</div>}
         </section>
 
         {storage && (
