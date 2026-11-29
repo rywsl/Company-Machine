@@ -1323,17 +1323,19 @@ function HarnessConfigPanel({
               </select>
             </label>
           </div>
-          <div className="config-grid">
-            <label className="config-field">
-              <span title="控制面等待当前会话结束的最长时间。">会话超时（秒）</span>
-              <input
-                type="number"
-                min="1"
-                value={form.session_timeout_s}
-                onChange={(event) => update("session_timeout_s", event.target.value)}
-              />
-            </label>
-          </div>
+          {role !== "foreman" && (
+            <div className="config-grid">
+              <label className="config-field">
+                <span title="控制面等待当前会话结束的最长时间。">会话超时（秒）</span>
+                <input
+                  type="number"
+                  min="1"
+                  value={form.session_timeout_s}
+                  onChange={(event) => update("session_timeout_s", event.target.value)}
+                />
+              </label>
+            </div>
+          )}
           <div className="config-grid">
             <label className="config-field">
               <span title="单次会话允许使用的费用上限">单次会话预算</span>

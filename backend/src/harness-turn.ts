@@ -24,13 +24,15 @@ export function waitForHarness<T>(work: Promise<T>, signal: AbortSignal): Promis
 /** Owns one official turn, including startup before a session is available. */
 export class HarnessTurn {
   private readonly cancellation = new AbortController();
-  private readonly deadline: ReturnType<typeof setTimeout>;
+  private readonly deadline?: ReturnType<typeof setTimeout>;
   private killProcess?: () => Promise<void>;
   private session?: HarnessSession;
   private closing?: Promise<void>;
 
-  constructor(timeoutSeconds: number) {
-    this.deadline = setTimeout(() => this.cancellation.abort(new Error("SESSION_TIMEOUT")), timeoutSeconds * 1000);
+  constructor(timeoutSeconds?: number) {
+    if (timeoutSeconds !== undefined && timeoutSeconds > 0) {
+      this.deadline = setTimeout(() => this.cancellation.abort(new Error("SESSION_TIMEOUT")), timeoutSeconds * 1000);
+    }
   }
 
   wait<T>(work: Promise<T>): Promise<T> {

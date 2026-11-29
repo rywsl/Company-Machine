@@ -300,7 +300,7 @@ export function SettingsPage({
     ["可信容器镜像", foremanProfile?.image || "平台默认镜像"],
     ["网络权限", foremanProfile?.network || "bridge"],
     ["会话方式", foremanProfile?.mode === "resident" ? "常驻值守" : "单轮会话"],
-    ["会话超时", `${foremanProfile?.session_timeout_s ?? 600} 秒`],
+    ["厂长会话超时", "无限制，由人工取消或服务关闭"],
     ["单次预算", `$${foremanProfile?.session_budget_usd ?? 1}`],
     ["每日预算", `$${foremanProfile?.daily_budget_usd ?? 10}`],
     ["失败重试次数", foremanProfile?.max_attempts ?? 2],

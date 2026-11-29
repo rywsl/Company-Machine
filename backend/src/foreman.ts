@@ -215,7 +215,7 @@ export class ForemanCoordinator {
     const claimed = this.options.store.claimForemanMessage(id, claimToken);
     if (!claimed) return;
     const sessionId = `${definition.id}:${claimed.messageId}`;
-    let turn = new HarnessTurn(profile.sessionTimeoutSeconds);
+    let turn = new HarnessTurn();
     const owner: ActiveForemanTurn = { turn };
     this.turns.set(id, owner);
     const useAcp = definition.transportPreference === "acp" && acpAvailable;
@@ -434,7 +434,7 @@ export class ForemanCoordinator {
       if (result.failure && resumeId && !result.sideEffect && !result.reply.trim()) {
         this.options.store.clearForemanSession(profile.id, resumeId);
         await turn.close();
-        turn = new HarnessTurn(profile.sessionTimeoutSeconds);
+        turn = new HarnessTurn();
         owner.turn = turn;
         owner.resume = undefined;
         result = await executeAttempt();
@@ -444,7 +444,7 @@ export class ForemanCoordinator {
       // the attempt itself never retries those after a side effect.
       if (result.failure && definition.cliFallback && useAcp && !result.sideEffect && !result.reply.trim()) {
         await turn.close();
-        turn = new HarnessTurn(profile.sessionTimeoutSeconds);
+        turn = new HarnessTurn();
         owner.turn = turn;
         owner.resume = undefined;
         result = await executeAttempt(undefined, true);

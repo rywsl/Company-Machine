@@ -248,6 +248,10 @@ function turnFor(profile: Profile): HarnessTurn {
   return new HarnessTurn(validSessionTimeout(timeout) ? timeout : 600);
 }
 
+function foremanTurn(): HarnessTurn {
+  return new HarnessTurn();
+}
+
 export function offlineObjectiveProfileDigest(profile: Profile): string {
   return digestBytes(canonicalBytes({ runtime: profile.runtime, model: profile.model ?? "", image: profile.image, network: profile.network }));
 }
@@ -341,7 +345,7 @@ export class AsyncForemanCoordinator {
     const claim = await store.claimForemanExecution(id, claimToken, { projectId, systemId }, profile, secretRef);
     if (!claim) return;
     const { execution, envelope: claimed } = claim;
-    const turn = turnFor(execution.profile);
+    const turn = foremanTurn();
     this.turns.set(id, turn);
     const lease = setInterval(() => {
       void store.touchForemanClaim(id, claimToken).then((owned) => { if (!owned) return turn.close(); })
