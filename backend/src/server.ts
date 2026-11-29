@@ -46,7 +46,7 @@ import { defaultPlatformSettings, mergePlatformSettings, setActivePlatformSettin
 import { evaluateMrlSandbox, inspectConstitutionSource, validateConstitutionMrl, writeConstitutionFile } from "./mrl-governance-api";
 import { buildConstitutionDraft } from "./constitution-draft";
 import { buildWebMentionTree } from "./web-mentions";
-import { defaultTrustedForemanImage, discoverNativeForemanRuntime, discoverTrustedForemanImage, ensureManagedForemanImage, trustedForemanImageProjection } from "./trusted-foreman-image";
+import { defaultTrustedForemanImage, discoverNativeForemanRuntime, discoverTrustedForemanImage, ensureManagedForemanImage, isTestFixtureForemanImage, trustedForemanImageProjection } from "./trusted-foreman-image";
 import { discoverModelCatalog, harnessInterfaceForRuntime, modelHarnessCandidates, normalizeHarnessInterface, type HarnessInterfaceType } from "./harness-interfaces";
 
 function defaultHeaders(): Record<string, string> {
@@ -413,8 +413,11 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   let runtime = options.runtime ?? selectedContainerProvider();
   let provider = runtimeProvider(runtime);
   if (process.env.NODE_ENV !== "test") {
-    const image = discoverTrustedForemanImage();
     const existingForeman = store.listHarnessProfiles().find((profile) => profile.role === "foreman");
+    const image = discoverTrustedForemanImage(process.env, existingForeman?.runtime);
+    if (existingForeman && isTestFixtureForemanImage(existingForeman.image)) {
+      store.saveHarnessProfile({ ...existingForeman, executionMode: "native_host", image: undefined, network: "none", verification: { state: "unverified", reason: "已忽略测试夹具镜像，平台自动回退到本机官方 Harness", checkedAt: store.timestamp() } });
+    }
     const autoNativeFallback = existingForeman?.verification?.reason?.includes("自动回退") === true;
     if (image && existingForeman && !existingForeman.image && (existingForeman.executionMode === "trusted_container" || autoNativeFallback)) {
       store.saveHarnessProfile({ ...existingForeman, image, executionMode: "trusted_container", network: foremanContainerNetwork(image, existingForeman.network), verification: { state: "unverified", reason: "平台自动选择本机已安装的固定摘要镜像", checkedAt: store.timestamp() } });
