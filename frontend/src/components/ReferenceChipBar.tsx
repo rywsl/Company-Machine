@@ -14,18 +14,21 @@ export function AskForemanButton({
   title?: string;
   compact?: boolean;
 }): ReactElement {
+  const visibleLabel = label.replace(/^@\s*/, "");
+  const accessibleLabel = title ?? `引用「${reference.label}」向厂长提要求`;
   return (
     <button
       type="button"
       className={`ask-foreman-btn ${compact ? "is-compact" : ""}`}
-      title={title ?? `引用「${reference.label}」向厂长提要求`}
+      title={accessibleLabel}
+      aria-label={accessibleLabel}
       onClick={(event) => {
         event.stopPropagation();
         onAsk(reference);
       }}
     >
       <span className="ask-foreman-at">@</span>
-      {!compact && <span>{label}</span>}
+      {!compact && <span>{visibleLabel}</span>}
     </button>
   );
 }

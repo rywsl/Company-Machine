@@ -2140,6 +2140,50 @@ button:disabled {
   background: var(--bg-elevated);
   box-shadow: var(--shadow-lg);
 }
+.context-drawer.run-detail-drawer {
+  width: min(620px, calc(100vw - 48px));
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+.run-detail-content {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 8px;
+  scrollbar-gutter: stable;
+}
+.run-unit-card {
+  margin-top: 14px;
+  padding: 0 14px;
+  border: 1px solid var(--line-soft);
+  border-radius: 12px;
+  background: var(--bg-surface-subtle);
+}
+.run-unit-card summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 13px 0;
+  cursor: pointer;
+  list-style: none;
+}
+.run-unit-card summary::-webkit-details-marker { display: none; }
+.run-unit-heading {
+  display: grid;
+  min-width: 0;
+  gap: 4px;
+}
+.run-unit-heading strong { color: var(--ink); font-size: 12px; }
+.run-unit-heading small {
+  overflow-wrap: anywhere;
+  color: var(--faint);
+  font: 9px var(--mono);
+}
+.run-unit-card .context-line { padding: 10px 0; }
+.run-unit-card .passive-card-actions { padding: 12px 0 14px; }
 .context-drawer > .icon-button {
   position: absolute;
   top: 16px;
@@ -2673,6 +2717,9 @@ button:disabled {
     top: 12px;
     right: 12px;
     bottom: 12px;
+    width: calc(100vw - 24px);
+  }
+  .context-drawer.run-detail-drawer {
     width: calc(100vw - 24px);
   }
 }

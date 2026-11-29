@@ -1,5 +1,6 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactElement, ReactNode } from "react";
+import { createPortal } from "react-dom";
 import {
   Background,
   Controls,
@@ -1523,7 +1524,7 @@ function BusinessRunDetails({
   );
 
   return (
-    <DetailDrawer title="业务运行详情" eyebrow="BUSINESS RUN" onClose={onClose}>
+    <DetailDrawer title="业务运行详情" eyebrow="BUSINESS RUN" className="run-detail-drawer" contentClassName="run-detail-content" onClose={onClose}>
       <div className="context-line">
         <span>状态</span>
         <strong>{businessRunLabels[latest.status] ?? latest.status}</strong>
@@ -1538,7 +1539,7 @@ function BusinessRunDetails({
       </div>
       <div className="passive-card-actions">
         <AskForemanButton
-          label="@引用该运行向厂长提问"
+          label="引用该运行向厂长提问"
           reference={{
             kind: "run",
             id: latest.id,
@@ -1558,34 +1559,51 @@ function BusinessRunDetails({
         </div>
       )}
       {!latest.units && !error && <p role="status">正在读取运行单元…</p>}
-      {latest.units?.map((unit) => (
-        <details key={unit.id} className="detail-collapse" open={Boolean(unit.error)}>
-          <summary>
-            {unit.unitId} · {businessRunLabels[unit.status] ?? unit.status}
-          </summary>
-          {unit.error && (
-            <div className="context-note breakable">
-              {unit.error === operatorHarnessMismatch ? describeOperatorHarnessMismatch() : unit.error}
+      {latest.units?.map((unit) => {
+        const unitKind = unit.unitId.endsWith(":operator") ? "Operator" : unit.unitId.endsWith(":machine") ? "Machine" : "业务工位";
+        const activity = unit.status === "running" ? "正在执行" : unit.status === "queued" ? "等待调度" : unit.status === "waiting_resources" ? "等待资源" : unit.status === "completed" ? "已完成" : unit.status === "failed" ? "执行失败" : unit.status === "blocked" ? "已阻塞" : unit.status;
+        return (
+          <details key={unit.id} className="run-unit-card" open={Boolean(unit.error) || unit.status === "running"}>
+            <summary>
+              <span className="run-unit-heading">
+                <strong>{unitKind}</strong>
+                <small>{unit.unitId}</small>
+              </span>
+              <span className={`status-badge ${unit.status === "completed" ? "good" : unit.status === "failed" || unit.status === "blocked" ? "bad" : "warn"}`}>{activity}</span>
+            </summary>
+            <div className="context-line">
+              <span>工位状态</span>
+              <strong>{businessRunLabels[unit.status] ?? unit.status}</strong>
             </div>
-          )}
-          {materialRefs("输入", unit.inputs)}
-          {materialRefs("产物", unit.outputs)}
-          <div className="passive-card-actions">
-            <AskForemanButton
-              compact
-              label="@让厂长排查此工位"
-              reference={{
-                kind: "unit_run",
-                id: unit.id,
-                label: `工位 ${unit.unitId}`,
-                summary: `状态 ${unit.status}${unit.error ? ` · 错误: ${unit.error}` : ""}`,
-                businessSystemId: latest.businessSystemId,
-              }}
-              onAsk={onAskForeman}
-            />
-          </div>
-        </details>
-      ))}
+            {unit.sessionId && (
+              <div className="context-line">
+                <span>运行会话</span>
+                <strong className="breakable">{unit.sessionId}</strong>
+              </div>
+            )}
+            {unit.error && (
+              <div className="context-note breakable">
+                {unit.error === operatorHarnessMismatch ? describeOperatorHarnessMismatch() : unit.error}
+              </div>
+            )}
+            {materialRefs("输入", unit.inputs)}
+            {materialRefs("产物", unit.outputs)}
+            <div className="passive-card-actions">
+              <AskForemanButton
+                label="让厂长排查此工位"
+                reference={{
+                  kind: "unit_run",
+                  id: unit.id,
+                  label: `工位 ${unit.unitId}`,
+                  summary: `状态 ${unit.status}${unit.error ? ` · 错误: ${unit.error}` : ""}`,
+                  businessSystemId: latest.businessSystemId,
+                }}
+                onAsk={onAskForeman}
+              />
+            </div>
+          </details>
+        );
+      })}
     </DetailDrawer>
   );
 }
@@ -1790,15 +1808,18 @@ function BusinessRunsPanel({
             </div>
           )}
           {openRun && (
-            <BusinessRunDetails
-              key={openRun.id}
-              run={openRun}
-              revision={revision}
-              assets={bootstrap.assets}
-              onOpenAsset={onOpenAsset}
-              onAskForeman={onAskForeman}
-              onClose={() => setOpenRunId(undefined)}
-            />
+            createPortal(
+              <BusinessRunDetails
+                key={openRun.id}
+                run={openRun}
+                revision={revision}
+                assets={bootstrap.assets}
+                onOpenAsset={onOpenAsset}
+                onAskForeman={onAskForeman}
+                onClose={() => setOpenRunId(undefined)}
+              />,
+              document.body,
+            )
           )}
           {(improvements.length > 0 || revisions.length > 0 || controls.length > 0 || signals.length > 0) && (
             <div className="runtime-observation">
@@ -2722,22 +2743,26 @@ function LogContext({
 function DetailDrawer({
   title,
   eyebrow,
+  className,
+  contentClassName,
   onClose,
   children,
 }: {
   title: string;
   eyebrow: string;
+  className?: string;
+  contentClassName?: string;
   onClose: () => void;
   children: ReactNode;
 }): ReactElement {
   return (
-    <aside className="context-drawer">
+    <aside className={`context-drawer${className ? ` ${className}` : ""}`}>
       <button className="icon-button" onClick={onClose} aria-label="关闭详情">
         ×
       </button>
       <span className="eyebrow">{eyebrow}</span>
       <h2>{title}</h2>
-      {children}
+      {contentClassName ? <div className={contentClassName}>{children}</div> : children}
     </aside>
   );
 }
