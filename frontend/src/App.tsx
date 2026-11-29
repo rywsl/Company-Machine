@@ -1065,6 +1065,7 @@ function HarnessConfigPanel({
     try {
       const result = await discoverHarnessModels({ interface_type: form.interface_type, base_url: form.base_url.trim(), api_key: newVaultKey.trim() });
       setCatalog(result);
+      try { window.localStorage.setItem("mao.harness.model-catalog", JSON.stringify(result.models)); } catch { /* model choices remain available in this panel */ }
       const first = result.models[0];
       if (first) {
         update("model", first.id);
@@ -3751,6 +3752,31 @@ export function App(): ReactElement {
     if (profile.role === "operator" && activeWorkarea.current) setWorkareaRevision((revision) => revision + 1);
   };
 
+  const updateForemanInline = async (patch: { model?: string; thinking_effort?: string; execution_mode?: "trusted_container" | "native_host" }) => {
+    const current = bootstrap?.foreman.profile;
+    if (!current) throw new Error("厂长尚未完成配置");
+    const executionMode = patch.execution_mode ?? current.execution_mode ?? "trusted_container";
+    const result = await configureHarness({
+      role: "foreman",
+      runtime: current.runtime,
+      interface_type: current.interface_type ?? "openai",
+      base_url: current.base_url,
+      model: patch.model ?? current.model,
+      thinking_effort: patch.thinking_effort ?? current.thinking_effort ?? "max",
+      context: current.context,
+      session_timeout_s: current.session_timeout_s,
+      session_budget_usd: current.session_budget_usd,
+      daily_budget_usd: current.daily_budget_usd,
+      max_attempts: current.max_attempts,
+      backoff_s: current.backoff_s,
+      mode: current.mode,
+      execution_mode: executionMode,
+      image: executionMode === "trusted_container" ? current.image : undefined,
+      network: executionMode === "trusted_container" ? current.network : "none",
+    });
+    updateHarnessProfile(result.profile, result.foreman);
+  };
+
   const updateGraphLayout = useCallback(
     (graph: Graph, nodes: FlowNode[], viewport: Viewport) => {
       const current = { ...layout, graphs: { ...(layout.graphs ?? {}) } };
@@ -3979,6 +4005,7 @@ export function App(): ReactElement {
             onClose={() => setForemanOpen(false)}
             onSend={sendToForeman}
             onCancel={cancelTalk}
+            onUpdateForeman={updateForemanInline}
           />
         </div>
       )}

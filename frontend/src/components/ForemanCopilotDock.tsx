@@ -73,10 +73,12 @@ export interface TurnTraceStep {
   title: string;
   status: string;
   at?: string;
+  callId?: string;
 }
 
 function collectTurnTraces(logs: EventRecord[]): Map<string, TurnTraceStep[]> {
   const byInbox = new Map<string, TurnTraceStep[]>();
+  const pendingTools = new Map<string, TurnTraceStep>();
   for (const log of logs) {
     const data = log.data ?? {};
     const inboxId = typeof data.inboxId === "string" ? data.inboxId : typeof data.inbox_id === "string" ? data.inbox_id : undefined;
@@ -101,10 +103,38 @@ function collectTurnTraces(logs: EventRecord[]): Map<string, TurnTraceStep[]> {
         title: `工具调用: ${toolName}`,
         status: log.kind.endsWith("started") ? "执行中" : String(data.toolStatus ?? "已完成"),
         at: log.at,
+        callId: typeof data.toolCallId === "string" ? data.toolCallId : typeof data.callId === "string" ? data.callId : undefined,
       };
     }
     if (step) {
       const list = byInbox.get(inboxId) ?? [];
+      if (step.kind === "tool") {
+        const toolKey = `${inboxId}:${step.callId ?? step.title}`;
+        if (log.kind === "foreman.session.tool.started") {
+          pendingTools.set(toolKey, step);
+          list.push(step);
+          byInbox.set(inboxId, list);
+          continue;
+        }
+        let started = pendingTools.get(toolKey);
+        let startedKey = started ? toolKey : undefined;
+        if (!started) {
+          for (const [candidateKey, candidate] of pendingTools) {
+            if (candidateKey.startsWith(`${inboxId}:`) && candidate.title === step.title) {
+              started = candidate;
+              startedKey = candidateKey;
+              break;
+            }
+          }
+        }
+        if (started) {
+          started.status = step.status;
+          started.at = step.at;
+          pendingTools.delete(startedKey ?? toolKey);
+          byInbox.set(inboxId, list);
+          continue;
+        }
+      }
       list.push(step);
       byInbox.set(inboxId, list);
     }
@@ -131,6 +161,7 @@ export function ForemanCopilotDock({
   onSend,
   onAddReference,
   onCancel,
+  onUpdateForeman,
 }: {
   open: boolean;
   scopeTitle?: string;
@@ -150,6 +181,7 @@ export function ForemanCopilotDock({
   onSend: (text: string, refs?: ContextReference[]) => Promise<void>;
   onAddReference: (ref: ContextReference) => void;
   onCancel: (id: string) => Promise<void>;
+  onUpdateForeman: (patch: { model?: string; thinking_effort?: string; execution_mode?: "trusted_container" | "native_host" }) => Promise<void>;
 }): ReactElement | null {
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
@@ -157,6 +189,10 @@ export function ForemanCopilotDock({
   const [clock, setClock] = useState(() => Date.now());
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const [attachments, setAttachments] = useState<File[]>([]);
+  const [dragActive, setDragActive] = useState(false);
+  const [composerMenu, setComposerMenu] = useState<"permission" | "model" | "thinking" | null>(null);
+  const [inlineSaving, setInlineSaving] = useState(false);
+  const [inlineMessage, setInlineMessage] = useState("");
   const [clearMenuOpen, setClearMenuOpen] = useState(false);
   const [confirmClearAll, setConfirmClearAll] = useState(false);
   const [hiddenMessageIds, setHiddenMessageIds] = useState<Set<string>>(() => {
@@ -243,6 +279,25 @@ export function ForemanCopilotDock({
 
   const pendingSecrets = bootstrap.secrets.filter((item) => item.request?.id && !item.configured);
   const firstRequest = pendingSecrets[0];
+  const executionMode = profile?.execution_mode === "trusted_container" ? "trusted_container" : "native_host";
+  const permissionLabel = executionMode === "trusted_container" ? "可信容器" : "本机 Harness";
+  const thinkingEffort = profile?.thinking_effort ?? "medium";
+  const storedModels = (() => {
+    try {
+      const value = window.localStorage.getItem("mao.harness.model-catalog");
+      const parsed = value ? JSON.parse(value) : [];
+      return Array.isArray(parsed)
+        ? parsed.filter((item): item is { id: string; displayName?: string } => Boolean(item && typeof item.id === "string"))
+        : [];
+    } catch {
+      return [];
+    }
+  })();
+  const modelOptions = Array.from(new Map([
+    ...storedModels.map((item) => [item.id, item] as const),
+    ...((bootstrap.harness_profiles ?? []).map((item) => [item.model, { id: item.model, displayName: item.model }] as const)),
+    ...(foreman.model ? [[foreman.model, { id: foreman.model, displayName: foreman.model }] as const] : []),
+  ].filter(([id]) => Boolean(id))).values());
   const openCards = (bootstrap.human_action_cards ?? []).filter((c) =>
     (c.status === "open" || c.status === "claimed") && !hiddenCardIds.has(c.id),
   );
@@ -270,6 +325,24 @@ export function ForemanCopilotDock({
       onClearReferences();
     } finally {
       setSending(false);
+    }
+  };
+
+  const addAttachments = (files: File[]) => {
+    const accepted = files.filter((file) => file.size > 0 && !attachments.some((item) => item.name === file.name && item.size === file.size && item.lastModified === file.lastModified));
+    if (accepted.length) setAttachments((current) => [...current, ...accepted]);
+  };
+
+  const updateInline = async (patch: { model?: string; thinking_effort?: string; execution_mode?: "trusted_container" | "native_host" }) => {
+    setInlineSaving(true);
+    setInlineMessage("");
+    try {
+      await onUpdateForeman(patch);
+      setComposerMenu(null);
+    } catch (cause) {
+      setInlineMessage(cause instanceof Error ? cause.message : "厂长配置更新失败");
+    } finally {
+      setInlineSaving(false);
     }
   };
 
@@ -356,7 +429,7 @@ export function ForemanCopilotDock({
     setClearMenuOpen(false);
   };
   const confirmClearAllMessages = () => {
-    const messageIds = orderedTalk.map(talkMessageKey);
+    const messageIds = orderedTalk.map((message, index) => talkMessageKey(message, index));
     const cardIds = (bootstrap.human_action_cards ?? [])
       .filter((card) => card.status === "open" || card.status === "claimed")
       .map((card) => card.id);
@@ -487,7 +560,17 @@ export function ForemanCopilotDock({
                     ))}
                   </div>
                 )}
-                <MarkdownRenderer source={String(item.body ?? "—")} />
+                {(() => {
+                  const body = String(item.body ?? "—");
+                  const collapsible = body.length > 900 || body.split(/\r?\n/).length > 14;
+                  const rendered = <MarkdownRenderer source={body} />;
+                  return collapsible ? (
+                    <details className="talk-message-collapse" open={human}>
+                      <summary>{human ? "收起长消息" : `展开完整回复 · ${body.length} 字`}</summary>
+                      {rendered}
+                    </details>
+                  ) : rendered;
+                })()}
                 <small>
                   {historicalOrphan
                     ? "历史孤立记录 · 不参与当前业务"
@@ -577,7 +660,14 @@ export function ForemanCopilotDock({
         )}
       </div>
 
-      <form className="talk-form" onSubmit={submit}>
+      <form
+        className={`talk-form ${dragActive ? "is-drag-active" : ""}`}
+        onSubmit={submit}
+        onDragEnter={(event) => { event.preventDefault(); setDragActive(true); }}
+        onDragOver={(event) => { event.preventDefault(); event.dataTransfer.dropEffect = "copy"; setDragActive(true); }}
+        onDragLeave={(event) => { if (event.currentTarget === event.target) setDragActive(false); }}
+        onDrop={(event) => { event.preventDefault(); setDragActive(false); addAttachments(Array.from(event.dataTransfer.files)); }}
+      >
         <ReferenceChipBar references={references} onRemove={onRemoveReference} onClear={onClearReferences} />
         <div className="talk-composer-shell">
           {attachments.length > 0 && (
@@ -626,19 +716,52 @@ export function ForemanCopilotDock({
               accept="image/*,.pdf,.txt,.md,.json,.csv,.zip"
               onChange={(event) => {
                 const files = Array.from(event.currentTarget.files ?? []);
-                if (files.length) setAttachments((current) => [...current, ...files.filter((file) => !current.some((item) => item.name === file.name && item.size === file.size && item.lastModified === file.lastModified))]);
+                if (files.length) addAttachments(files);
                 event.currentTarget.value = "";
               }}
             />
-            <span className="composer-access">完全访问</span>
-            <span className="composer-model">
-              <strong>{foreman.model ?? profile?.model ?? "默认模型"}</strong>
-              {profile?.thinking_effort && <small>{profile.thinking_effort}</small>}
-            </span>
+            <div className="composer-setting">
+              <button type="button" className="composer-setting-button" onClick={() => setComposerMenu(composerMenu === "permission" ? null : "permission")} disabled={inlineSaving}>
+                {permissionLabel}
+              </button>
+              {composerMenu === "permission" && (
+                <div className="composer-settings-menu permission-menu">
+                  <button type="button" className={executionMode === "trusted_container" ? "is-selected" : ""} onClick={() => void updateInline({ execution_mode: "trusted_container" })}>可信容器</button>
+                  <button type="button" className={executionMode === "native_host" ? "is-selected" : ""} onClick={() => void updateInline({ execution_mode: "native_host" })}>本机 Harness</button>
+                </div>
+              )}
+            </div>
+            <div className="composer-setting composer-model">
+              <button type="button" className="composer-setting-button" onClick={() => setComposerMenu(composerMenu === "model" ? null : "model")} disabled={inlineSaving}>
+                <strong>{foreman.model ?? profile?.model ?? "默认模型"}</strong>
+              </button>
+              {composerMenu === "model" && (
+                <div className="composer-settings-menu model-menu">
+                  <div className="composer-settings-heading">已同步模型</div>
+                  {modelOptions.length ? modelOptions.map((item) => (
+                    <button type="button" className={(foreman.model ?? profile?.model) === item.id ? "is-selected" : ""} key={item.id} onClick={() => void updateInline({ model: item.id })}>
+                      <strong>{item.displayName ?? item.id}</strong>
+                      <small>{item.id}</small>
+                    </button>
+                  )) : <span className="composer-settings-empty">请先在 Harness 配置中同步模型</span>}
+                </div>
+              )}
+            </div>
+            <div className="composer-setting composer-thinking">
+              <button type="button" className="composer-setting-button composer-thinking-button" onClick={() => setComposerMenu(composerMenu === "thinking" ? null : "thinking")} disabled={inlineSaving}>{thinkingEffort}</button>
+              {composerMenu === "thinking" && (
+                <div className="composer-settings-menu thinking-menu">
+                  {(["minimal", "low", "medium", "high", "max"] as const).map((item) => (
+                    <button type="button" className={thinkingEffort === item ? "is-selected" : ""} key={item} onClick={() => void updateInline({ thinking_effort: item })}>{item}</button>
+                  ))}
+                </div>
+              )}
+            </div>
             <button className="composer-submit" type="submit" disabled={!chatReady || (!text.trim() && attachments.length === 0) || sending} aria-label="发送给 Foreman">
               {sending ? "…" : "↑"}
             </button>
           </div>
+          {inlineMessage && <div className="composer-inline-message" role="status">{inlineMessage}</div>}
         </div>
       </form>
       {confirmClearAll && (
