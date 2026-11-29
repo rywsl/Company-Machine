@@ -303,7 +303,7 @@ describe("Bun business backend", () => {
         edges: [],
       });
       expect(queries.filter((sql) => /FROM business_systems/i.test(sql))).toEqual([
-        "SELECT id, name, description, status FROM business_systems ORDER BY created_at",
+        "SELECT id, name, description, status, metadata FROM business_systems ORDER BY created_at",
       ]);
       const full = await app.fetch(new Request("http://localhost/api/v1/business-systems"));
       expect(full.status).toBe(200);

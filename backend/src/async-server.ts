@@ -7,7 +7,7 @@ import { readBusinessGraphInputChanges } from "./business-graph-shadow";
 import { executeOfflineGraphPlan, readGraphShadowCases, readGraphShadowProviderApproval } from "./business-graph-harness-shadow";
 import { createAsyncStorageProviders, closeAsyncStorage, type AsyncStorageFactoryOptions } from "./storage-factory";
 import type { AsyncStorageProviders } from "./storage-factory";
-import type { Artifact, BusinessConversion, Event, HarnessProfile } from "./models";
+import { businessSystemDisabled, businessSystemHidden, type Artifact, type BusinessConversion, type Event, type HarnessProfile } from "./models";
 import { foremanContainerNetwork, harnessControlPlaneRoot, harnessEndpointEnv, inspectHarnessTransport, officialHarness, officialHarnesses, resolveHarnessExecutable, type HarnessDefinition } from "./harness";
 import { operatorBindingView, parseOperatorBinding } from "./operator-binding";
 import { ensureHarnessAdapter } from "./harness-adapters";
@@ -944,8 +944,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
             ? { x: value.x, y: value.y } : { x: 60 + (index % 3) * 250, y: 60 + Math.floor(index / 3) * 150 };
         };
         if (!systemId) {
-          const systems = await business.listBusinessSystems();
-          return { scope: "factory", id: "factory", title: "Factory", nodes: systems.map((item, index) => ({ id: item.id, type: "workarea", group: "factory", label: item.name, status: item.status, position: position(index, item.metadata.position) })), edges: [] };
+          const systems = (await business.listBusinessSystems()).filter((system) => !businessSystemHidden(system));
+          return { scope: "factory", id: "factory", title: "Factory", nodes: systems.map((item, index) => ({ id: item.id, type: "workarea", group: "factory", label: item.name, status: item.status === "active" ? "ready" : item.status, ...(item.status !== "active" ? { metadata: { workarea_status: item.status } } : {}), position: position(index, item.metadata.position) })), edges: [] };
         }
         const system = await business.getBusinessSystem(systemId);
         if (!system) return undefined;
@@ -962,7 +962,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
             ...(unit.kind === "operator" ? { operatorBinding: operatorBindingView(unit, profiles) } : {}) }];
         });
         const edges = Array.isArray(authored.edges) ? authored.edges.filter((edge) => edge && typeof edge === "object").map((edge: any, index) => ({ id: String(edge.id ?? `${edge.source}-${edge.target}-${index}`), source: String(edge.source), target: String(edge.target), kind: String(edge.kind ?? "material"), status: edge.status, condition: edge.condition, metadata: edge.metadata })) : [];
-        return { scope: "workarea", id: system.id, title: system.name, nodes, edges, metadata: system.metadata };
+        return { scope: "workarea", id: system.id, title: system.name, nodes, edges, ...(system.status !== "active" || typeof system.metadata.graphReleaseId === "string" ? { metadata: { ...(system.status !== "active" ? { workarea_status: system.status } : {}), ...(typeof system.metadata.graphReleaseId === "string" ? { graphReleaseId: system.metadata.graphReleaseId } : {}) } } : {}) };
       };
       const webBootstrap = async () => {
         const eventCursor = await business.latestEventSequence();
@@ -1006,6 +1006,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const runs = runGroups.flat();
         const runStatus = Object.fromEntries(runs.reduce((counts, run) => counts.set(run.status, (counts.get(run.status) ?? 0) + 1), new Map<string, number>()));
         const pendingActions = humanActionCards.filter((card) => card.status === "open" || card.status === "claimed").length;
+        const hiddenWorkareas = systems.filter((system) => businessSystemHidden(system))
+          .map((system) => ({ id: system.id, name: system.name, description: system.description, status: system.status, hidden: true }));
         const dashboard = {
           observedAt: business.timestamp(),
           running: Number(runStatus.running ?? 0) + Number(runStatus.queued ?? 0),
@@ -1029,6 +1031,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
             accept: roleAllowed("foreman") ? systems.filter(({ id }) => hasWholeSystemScope(id)).map(({ id }) => id) : [],
           },
           connection: { state: "connected" }, status: { at: business.timestamp(), runs: runStatus }, dashboard, graph: { factory }, assets: assetWindow,
+          hidden_workareas: hiddenWorkareas,
           assetTotal, assetOlderCursor, logs: events.slice(-50).map((event) => ({ id: event.id, seq: event.seq, kind: event.type, at: event.createdAt, data: event.data })), talk,
           improvements, runtime_revisions: revisions, runtime_controls: controls, human_action_cards: humanActionCards,
           harnesses: asyncHarnessProjection(),
@@ -1335,11 +1338,17 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
          return response({ ...item, projects: visibleProjects, units: visibleUnits, artifacts: artifacts.filter((artifact) => visibleProjectIds.has(artifact.projectId)), materials: artifacts.filter((artifact) => visibleProjectIds.has(artifact.projectId) && artifact.recordType === "material"), conversions: visibleConversions, runs: visibleRuns });
       }
       if (systemMatch && method === "PATCH") {
-        const denied = roleDenied();
+        const denied = roleDenied("foreman");
         if (denied) return denied;
          if (!hasWholeSystemScope(id(systemMatch[1]))) return response({ code: "FORBIDDEN_SCOPE", message: "只有业务系统范围凭据可以修改业务系统" }, 403);
         const input = await body();
-        const item = await business.updateBusinessSystemMetadata(id(systemMatch[1]), input.metadata && typeof input.metadata === "object" ? input.metadata as Record<string, unknown> : input);
+        const status = input.status === "active" || input.status === "disabled" || input.status === "archived" ? input.status : undefined;
+        const hidden = typeof input.hidden === "boolean" ? input.hidden : undefined;
+        if (input.status !== undefined && status === undefined || input.hidden !== undefined && hidden === undefined || status === undefined && hidden === undefined) {
+          return response({ code: "BUSINESS_SYSTEM_CONTROL_INVALID", message: "厂区状态或隐藏设置无效" }, 400);
+        }
+        const item = await business.updateBusinessSystemControl(id(systemMatch[1]), { status, hidden });
+        if (item) await business.appendEvent("business-system.updated", { id: item.id, status: item.status, hidden: businessSystemHidden(item) });
         return item ? response(item) : response({ error: "business system was not found" }, 404);
       }
       const unitsMatch = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/units$/);
@@ -2025,6 +2034,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const input = await body();
          const system = await business.getBusinessSystem(id(systemRuns[1]));
          if (!system) return response({ error: "business system was not found" }, 404);
+         if (businessSystemDisabled(system)) return response({ code: "BUSINESS_SYSTEM_DISABLED", message: "厂区已禁用，不能启动新的业务运行" }, 409);
          const inputs = stringRefs(input.inputs);
         const externalId = typeof (input.externalId ?? input.external_id) === "string" ? String(input.externalId ?? input.external_id).trim() : undefined;
         const idempotencyKey = typeof (input.idempotencyKey ?? input.idempotency_key) === "string" ? String(input.idempotencyKey ?? input.idempotency_key).trim() : undefined;
@@ -2099,6 +2109,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const existing = await business.getBusinessRun(runId);
          if (!existing) return response({ error: "run was not found" }, 404);
          if (!hasWholeSystemScope(existing.businessSystemId)) return response({ code: "FORBIDDEN_SCOPE", message: "只有业务系统范围凭据可以控制整单运行" }, 403);
+        const system = await business.getBusinessSystem(existing.businessSystemId);
+        if (system && businessSystemDisabled(system) && runAction[2] !== "cancel") return response({ code: "BUSINESS_SYSTEM_DISABLED", message: "厂区已禁用，不能派发或重试业务运行" }, 409);
         if (existing.trigger === packageAcceptanceTrigger && runAction[2] === "retry") {
           return response({ code: "PACKAGE_ACCEPTANCE_RETRY_REQUIRED", message: "请在业务包验收入口发起新的验收运行" }, 409);
         }

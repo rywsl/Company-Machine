@@ -9,7 +9,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { RandomIds, canonicalBytes, digestBytes, type Clock } from "./legacy/foundation";
 import { fileDownloadName, mediaTypeOf, Warehouse } from "./legacy/warehouse";
-import type { Artifact, BusinessConversion, BusinessSystem, Event, HarnessProfile, OperatorSignalKind, OperatorSignalSeverity, ProjectUpdate, TalkMessage } from "./models";
+import { businessSystemDisabled, businessSystemHidden, type Artifact, type BusinessConversion, type BusinessSystem, type Event, type HarnessProfile, type OperatorSignalKind, type OperatorSignalSeverity, type ProjectUpdate, type TalkMessage } from "./models";
 import type { RuntimeHealth } from "../runtime/podman";
 import { selectedContainerProvider } from "../runtime/selected";
 import { LocalSecretProvider, ProviderError, SqliteStateProvider, type StorageProviders } from "./storage";
@@ -1055,6 +1055,19 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       return response(publicBusinessSystem(system), 201);
     }
     const businessSystemMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)$/);
+    if (businessSystemMatch && request.method === "PATCH") {
+      if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以管理厂区状态" }, 403);
+      const body = await readJson(request);
+      const status = body.status === "active" || body.status === "disabled" || body.status === "archived" ? body.status : undefined;
+      const hidden = typeof body.hidden === "boolean" ? body.hidden : undefined;
+      if (body.status !== undefined && status === undefined || body.hidden !== undefined && hidden === undefined || status === undefined && hidden === undefined) {
+        return response({ code: "BUSINESS_SYSTEM_CONTROL_INVALID", message: "厂区状态或隐藏设置无效" }, 400);
+      }
+      const updated = store.updateBusinessSystemControl(businessSystemMatch[1], { status, hidden });
+      if (!updated) return response({ error: "business system was not found" }, 404);
+      events.publish("business-system.updated", { id: updated.id, status: updated.status, hidden: businessSystemHidden(updated) });
+      return response(publicBusinessSystem(updated));
+    }
     if (businessSystemMatch && request.method === "GET") {
       if (principal?.scoped && !canAccessBusinessSystem(principal, store, businessSystemMatch[1])) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
       const system = store.getBusinessSystem(businessSystemMatch[1]);
@@ -1477,6 +1490,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (invalidInputs.length) return response({ error: "business run inputs must belong to the current business system", detail: { refs: invalidInputs } }, 400);
       const system = store.getBusinessSystem(runsMatch[1]);
       if (!system) return response({ error: "business system was not found" }, 404);
+      if (businessSystemDisabled(system)) return response({ code: "BUSINESS_SYSTEM_DISABLED", message: "厂区已禁用，不能启动新的业务运行" }, 409);
       const externalId = typeof body.external_id === "string" && body.external_id.trim() ? body.external_id.trim() : undefined;
       const idempotencyKey = typeof body.idempotency_key === "string" && body.idempotency_key.trim() ? body.idempotency_key.trim() : undefined;
       if (idempotencyKey?.toLowerCase().startsWith("foreman:") && !foremanMailboxRequests.has(request)) {
@@ -1509,6 +1523,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (principal?.scoped && !canMutate(principal, "operator")) return response({ code: "FORBIDDEN_ROLE", message: "当前凭据没有派发业务运行权限" }, 403);
       const run = store.getBusinessRun(dispatchRunMatch[1]);
       if (!run) return response({ error: "business run was not found" }, 404);
+      const system = store.getBusinessSystem(run.businessSystemId);
+      if (system && businessSystemDisabled(system)) return response({ code: "BUSINESS_SYSTEM_DISABLED", message: "厂区已禁用，不能派发业务运行" }, 409);
       store.authorizeBusinessRunDispatch(run.id);
       dispatchOperatorRun(run.id);
       return response({ state: "dispatching", run_id: run.id }, 202);
@@ -1521,6 +1537,9 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         run = store.cancelBusinessRun(cancelRunMatch[1]);
         await Promise.all([operator.cancelRun(cancelRunMatch[1]), machineExecutor.cancelRun(cancelRunMatch[1])]);
       } else {
+        const existing = store.getBusinessRun(cancelRunMatch[1]);
+        const system = existing ? store.getBusinessSystem(existing.businessSystemId) : undefined;
+        if (system && businessSystemDisabled(system)) return response({ code: "BUSINESS_SYSTEM_DISABLED", message: "厂区已禁用，不能重试业务运行" }, 409);
         run = store.retryBusinessRun(cancelRunMatch[1]);
       }
       if (!run) return response({ error: "business run was not found" }, 404);
@@ -2717,6 +2736,9 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const runtimeControls = visibleSystems.flatMap((systemId) => runtimeRevisions.controls(systemId));
       const operatorSignals = visibleSystems.flatMap((systemId) => store.listOperatorSignals(systemId, 100));
       const humanActionCards = store.listHumanActionCards(100).filter((card) => !systems || !card.businessSystemId || systems.has(card.businessSystemId));
+      const hiddenWorkareas = store.listBusinessSystems()
+        .filter((system) => businessSystemHidden(system) && (!systems || systems.has(system.id)))
+        .map((system) => ({ id: system.id, name: system.name, description: system.description, status: system.status, hidden: true }));
       const runs = new Map<string, number>();
       for (const systemId of visibleSystems) {
         if (principal && !canAccessSystem(principal, systemId)) continue;
@@ -2738,6 +2760,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         dashboard,
         eventCursor, foremanTurns, pendingForemanReplies: Object.fromEntries(Object.entries(foreman.pendingReplies()).filter(([id]) => turnIds.has(id))),
         graph: { factory: factoryGraph },
+        hidden_workareas: hiddenWorkareas,
          assets, logs, talk, improvements, runtime_revisions: runtimeRevisionsView, runtime_controls: runtimeControls, operator_signals: operatorSignals, human_action_cards: humanActionCards,
         ...(assetPage && { assetTotal: assetPage.total, assetOlderCursor: "olderCursor" in assetPage ? assetPage.olderCursor : assetPage.older ? Buffer.from(JSON.stringify({ v: 1, ...assetPage.older })).toString("base64url") : null }),
         harnesses: projectedHarnesses, harness_profiles: projectedProfiles, secrets: secrets.map(publicSecretRequest),
@@ -2894,7 +2917,12 @@ function publicBusinessRun(run: any) {
 }
 
 function publicBusinessSystem(system: any) {
-  return { ...system, metadata: portableValue(system.metadata ?? {}) };
+  return {
+    ...system,
+    disabled: businessSystemDisabled(system),
+    hidden: businessSystemHidden(system),
+    metadata: portableValue(system.metadata ?? {}),
+  };
 }
 
 function publicConversion(conversion: any) {
@@ -3430,12 +3458,17 @@ function graphProjection(store: SqliteStore, scope: string, workarea: string | n
     }) : [];
     const authoredEdges = Array.isArray(storedGraph?.edges);
     const edges = authoredEdges ? storedEdges.map((edge) => ({ id: typeof edge.id === "string" ? edge.id : `${edge.source}:${edge.target}`, source: edge.source, target: edge.target, kind: edge.kind ?? "material", condition: edge.condition, status: edge.status ?? "ready" })) : operatorUnits.length ? operatorUnits.map((unit) => ({ id: `${unit.id}:machine-to-operator`, source: `${unit.projectId}:machine`, target: unit.id, kind: "material", condition: "项目物料", status: "ready" })) : selectedProjects.map((project) => ({ id: `${project.id}:machine-to-operator`, source: `${project.id}:machine`, target: `${project.id}:operator`, kind: "material", condition: "项目物料", status: "ready" }));
+    const workareaMetadata = selectedSystem ? {
+      ...(selectedSystem.status !== "active" ? { workarea_status: selectedSystem.status } : {}),
+      ...(businessSystemHidden(selectedSystem) ? { hidden: true } : {}),
+      ...(released ? { graphReleaseId: selectedSystem.metadata.graphReleaseId } : {}),
+    } : undefined;
     return { scope: "workarea", id: workarea, title: selectedSystem?.name ?? workarea, nodes, edges,
-      ...(released ? { metadata: { graphReleaseId: selectedSystem?.metadata.graphReleaseId } } : {}) };
+      ...(workareaMetadata ? { metadata: workareaMetadata } : {}) };
   }
-  const systems = store.listBusinessSystemSummaries();
+  const systems = store.listBusinessSystemSummaries(true).filter((system) => !system.hidden);
   const projectCounts = store.countProjectsByBusinessSystem();
-  return { scope: "factory", id: "factory", title: "工厂", nodes: systems.map((system, index) => ({ id: system.id, type: "workarea", group: "factory", label: system.name, position: { x: 180 + (index % 3) * 300, y: 160 + Math.floor(index / 3) * 200 }, status: system.status === "active" ? "ready" : "unknown", metadata: { description: system.description, project_count: projectCounts.get(system.id) ?? 0 } })), edges: [] };
+  return { scope: "factory", id: "factory", title: "工厂", nodes: systems.map((system, index) => ({ id: system.id, type: "workarea", group: "factory", label: system.name, position: { x: 180 + (index % 3) * 300, y: 160 + Math.floor(index / 3) * 200 }, status: system.status === "active" ? "ready" : system.status, metadata: { description: system.description, project_count: projectCounts.get(system.id) ?? 0, ...(system.status !== "active" ? { workarea_status: system.status } : {}) } })), edges: [] };
 }
 
 export function validateDag(value: unknown): string | undefined {

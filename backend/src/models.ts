@@ -2,7 +2,7 @@
 
 import type { HarnessInterfaceType } from "./harness-interfaces";
 
-export type BusinessSystemStatus = "active" | "archived";
+export type BusinessSystemStatus = "active" | "disabled" | "archived";
 
 export interface BusinessSystem {
   id: string;
@@ -12,6 +12,14 @@ export interface BusinessSystem {
   metadata: Record<string, unknown>;
   createdAt: string;
   updatedAt: string;
+}
+
+export function businessSystemDisabled(system: Pick<BusinessSystem, "status">): boolean {
+  return system.status === "disabled" || system.status === "archived";
+}
+
+export function businessSystemHidden(system: Pick<BusinessSystem, "status" | "metadata">): boolean {
+  return system.status === "archived" || system.metadata.hidden === true;
 }
 
 export type BusinessUnitKind = "operator" | "machine";

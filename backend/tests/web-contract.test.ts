@@ -31,6 +31,30 @@ test("web graph validates scope, workarea and edge kinds", async () => {
   } finally { app.stop(); }
 });
 
+test("workareas can be disabled and hidden without deleting their audit scope", async () => {
+  const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false });
+  try {
+    const system = app.store.createBusinessSystem({ name: "Debug workarea" });
+    app.store.createIntake({ business_system_id: system.id, name: "Debug project" });
+    const control = (body: object) => app.fetch(new Request(`http://localhost/api/v1/business-systems/${system.id}`, {
+      method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    }));
+    expect((await control({ hidden: true })).status).toBe(200);
+    const factory = await (await app.fetch(new Request("http://localhost/api/web/graph?scope=factory"))).json() as { nodes: Array<{ id: string }> };
+    expect(factory.nodes.some(({ id }) => id === system.id)).toBe(false);
+    const bootstrap = await (await app.fetch(new Request("http://localhost/api/web/bootstrap?assetLimit=10"))).json() as { hidden_workareas: Array<{ id: string; hidden: boolean }> };
+    expect(bootstrap.hidden_workareas).toContainEqual({ id: system.id, name: "Debug workarea", status: "active", hidden: true });
+    expect((await control({ status: "disabled", hidden: false })).status).toBe(200);
+    const run = await app.fetch(new Request(`http://localhost/api/v1/business-systems/${system.id}/runs`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({}),
+    }));
+    expect(run.status).toBe(409);
+    expect((await control({ status: "active" })).status).toBe(200);
+    const visible = await (await app.fetch(new Request("http://localhost/api/web/graph?scope=factory"))).json() as { nodes: Array<{ id: string }> };
+    expect(visible.nodes.some(({ id }) => id === system.id)).toBe(true);
+  } finally { app.stop(); }
+});
+
 test("local web graph releases publish, reject stale drafts, and roll back without changing prior runs", async () => {
   const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false });
   try {

@@ -14,6 +14,7 @@ export const foremanMailboxContract = [
   "选择本轮唯一的 r- 加 32 个小写十六进制字符作为 id。先写临时文件，再原子重命名为 <id>.json。Unix 环境可将文件设为 0644；Windows 原生 Harness 不要执行 chmod，平台会校验普通文件。",
   "请求 JSON 包含 id、op 和 args。等待并读取 responses/<id>.json 的 ok、result 和 error 后再继续。",
   "business.units 使用 systemId。business.units 返回的 projectId、unitId、kind、harnessRuntime 和 model 是后续编排的权威字段。business.graph 使用 systemId 和 graph。",
+  "business.system.update 使用 systemId，并可设置 status 为 active、disabled 或 archived，或设置 hidden 为 true/false。disabled 厂区不再启动新的业务运行，hidden 厂区从工厂拓扑中隐藏。",
   "business.graph.release.publish 使用 systemId、releaseId 和可选 expectedInputChanges。business.graph.release.rollback 使用 systemId 和 releaseId。business.graph.release.shadow 使用 systemId 和 releaseId 运行声明的离线影子验证。",
   "普通对话可用 project.register 登记仓库，传入 repoUrl 和可选 name，也可以传 requirements 创建无来源项目。提供当前轮可见的 systemId 把项目添加到该业务系统，省略时新建业务系统。响应提供 projectId 和 systemId，后续操作直接使用这些 ID。",
   "business.bind 使用 systemId、unitId、harness 和可选 model。",
@@ -167,6 +168,12 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
   }
   if (!identifier(systemId) || !scope.systems.has(systemId)) return;
   const path = "/api/v1/business-systems/" + systemId;
+  if (op === "business.system.update") {
+    const status = args.status;
+    const hidden = args.hidden;
+    if ((status !== undefined && status !== "active" && status !== "disabled" && status !== "archived") || (hidden !== undefined && typeof hidden !== "boolean") || (status === undefined && hidden === undefined)) return;
+    return { method: "PATCH", path, body: { ...(status === undefined ? {} : { status }), ...(hidden === undefined ? {} : { hidden }) } };
+  }
   if (op === "business.improvements") return { method: "GET", path: path + "/improvements" };
   if (op === "business.revisions") return { method: "GET", path: path + "/runtime/revisions" };
   if (op === "business.controls") return { method: "GET", path: path + "/runtime/controls" };
@@ -321,6 +328,16 @@ function reported(op: string, value: unknown): unknown {
   }
   if (op === "platform.settings.get" || op === "platform.settings.patch" || op === "platform.harness.configure") {
     return value;
+  }
+  if (op === "business.system.update") {
+    const metadata = object(value.metadata) ? value.metadata : {};
+    return {
+      id: value.id,
+      name: value.name,
+      status: value.status,
+      hidden: value.hidden === true || value.status === "archived" || metadata.hidden === true,
+      disabled: value.disabled === true || value.status === "disabled" || value.status === "archived",
+    };
   }
   if (op === "business.bind" && object(value.unit) && object(value.binding)) {
     return { id: value.unit.id, harness: value.binding.harnessRuntime, model: value.binding.model };
