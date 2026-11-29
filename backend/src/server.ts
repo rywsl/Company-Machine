@@ -335,12 +335,12 @@ function runtimeProvider(runtime: RuntimeProbe): string {
   return typeof runtime.name === "string" && runtime.name.length > 0 ? runtime.name : "podman";
 }
 
-function runtimeDependency(health: RuntimeHealth, provider = "podman") {
+function runtimeDependency(health: RuntimeHealth, provider = "podman", checking = false) {
   const label = provider === "kiri" ? "Kiri" : "Podman";
   return {
-    state: health.available ? "online" : "offline",
-    version: health.available ? "available" : null,
-    message: health.available ? `${label} 运行时在线` : `${label} 运行时不可用：${health.reason ?? "unknown"}`,
+    state: checking ? "unknown" : health.available ? "online" : "offline",
+    version: !checking && health.available ? "available" : null,
+    message: checking ? `正在探测 ${label} 运行时` : health.available ? `${label} 运行时在线` : `${label} 运行时不可用：${health.reason ?? "unknown"}`,
     provider,
     machine: health.machine,
     rootless: health.rootless,
@@ -437,6 +437,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   };
   let runtimeCache: { at: number; health: RuntimeHealth } | undefined;
   let runtimeHealthPromise: Promise<RuntimeHealth> | undefined;
+  let runtimeProbeNotification: Promise<void> | undefined;
   const runtimeHealth = async (refresh = false) => {
     if (!refresh && runtimeCache && store.clock.monotonic() - runtimeCache.at < 5) return runtimeCache.health;
     const previous = runtimeCache;
@@ -452,6 +453,15 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     } finally {
       if (runtimeHealthPromise === pending) runtimeHealthPromise = undefined;
     }
+  };
+  const warmRuntime = () => {
+    if (runtimeProbeNotification) return runtimeProbeNotification;
+    runtimeProbeNotification = runtimeHealth().then((health) => {
+      events.publish(`runtime.${provider}.checked`, runtimeDependency(health, provider));
+    }).catch(() => undefined).finally(() => {
+      runtimeProbeNotification = undefined;
+    });
+    return runtimeProbeNotification;
   };
   let runtimeReadyPromise: Promise<RuntimeHealth> | undefined;
   const ensureRuntimeHealth = async (): Promise<RuntimeHealth> => {
@@ -474,6 +484,10 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     const health = await ensureRuntimeHealth();
     if (!health.available) throw new Error(`${provider} runtime unavailable: ${health.reason ?? "unknown"}`);
   };
+  // Warm the passive runtime probe while the server finishes its normal startup
+  // work. The first web bootstrap can then reuse the result instead of waiting
+  // for a cold Podman CLI invocation.
+  if (process.env.NODE_ENV !== "test") void runtimeHealth().catch(() => undefined);
   const verificationJobs = new Map<string, AbortController>();
   const databasePath = (path: string) => path === ":memory:" ? path : resolve(path);
   const registerRepository: RegisterRepository = ({ name, repoUrl, requirements, systemId }) => {
@@ -2608,7 +2622,10 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const assetLimit = url.searchParams.get("assetLimit");
       const limit = assetLimit === null ? undefined : assetPageLimit(assetLimit);
       if (assetLimit !== null && limit === undefined) return response({ error: "invalid asset page limit" }, 400);
-      const health = await runtimeHealth();
+      const cachedHealth = runtimeCache?.health;
+      const runtimeChecking = !runtimeCache || store.clock.monotonic() - runtimeCache.at >= 5;
+      const health = cachedHealth ?? { available: false, platform: "unknown", executable: provider, machine: null, rootless: null };
+      if (runtimeChecking) void warmRuntime();
       const eventCursor = store.latestEventSequence();
       const filter = webReadScope(url, principal, store);
       if (filter instanceof Response) return filter;
@@ -2663,7 +2680,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
          assets, logs, talk, improvements, runtime_revisions: runtimeRevisionsView, runtime_controls: runtimeControls, operator_signals: operatorSignals, human_action_cards: humanActionCards,
         ...(assetPage && { assetTotal: assetPage.total, assetOlderCursor: "olderCursor" in assetPage ? assetPage.olderCursor : assetPage.older ? Buffer.from(JSON.stringify({ v: 1, ...assetPage.older })).toString("base64url") : null }),
         harnesses: projectedHarnesses, harness_profiles: projectedProfiles, secrets: secrets.map(publicSecretRequest),
-        dependencies: { [provider]: runtimeDependency(health, provider), podman: provider === "podman" ? runtimeDependency(health, provider) : { state: "inactive", provider: "podman", message: "当前使用 Kiri" }, kiri: provider === "kiri" ? runtimeDependency(health, provider) : { state: "inactive", provider: "kiri", message: "当前使用 Podman" }, harnesses: officialHarnesses(allProfiles), storage: await probeStorageStatus(storage) },
+        dependencies: { [provider]: runtimeDependency(health, provider, runtimeChecking), podman: provider === "podman" ? runtimeDependency(health, provider, runtimeChecking) : { state: "inactive", provider: "podman", message: "当前使用 Kiri" }, kiri: provider === "kiri" ? runtimeDependency(health, provider, runtimeChecking) : { state: "inactive", provider: "kiri", message: "当前使用 Podman" }, harnesses: officialHarnesses(allProfiles), storage: await probeStorageStatus(storage) },
         foreman: { configured: Boolean(foremanProfile), setup_required: !foremanProfile, runtime: systems ? null : foremanProfile?.runtime ?? null, model: systems ? null : foremanProfile?.model ?? null, mode: systems ? null : foremanProfile?.mode ?? null, runtime_state: projectedForeman?.foreman_runtime?.state, runtime_reason: projectedForeman?.foreman_runtime?.reason, runtime_provider: provider, profile: projectedForeman },
         platform_settings: systems ? undefined : readPlatformSettings(),
         trusted_foreman_image: systems ? undefined : trustedForemanImageProjection(),

@@ -35,11 +35,11 @@ import { prepareProjectSources, type PrepareProjectSources } from "./project-sou
 import type { AcpSpawn } from "./acp";
 import type { OfficialSpawn } from "./harness";
 import { HarnessTurn } from "./harness-turn";
-import { canonicalJson } from "./legacy/foundation";
+import { canonicalJson, type Clock } from "./legacy/foundation";
 import type { RunPlan } from "./legacy/runplan";
 import { FactoryError } from "./legacy/errors";
 import { selectedContainerProvider } from "../runtime/selected";
-import type { ContainerProvider } from "../runtime/podman";
+import type { ContainerProvider, RuntimeHealth } from "../runtime/podman";
 import { isDeploymentVaultReference } from "./vault";
 import { validateOperatorSandboxGrant } from "./runtime-revisions";
 import { defaultPlatformSettings, mergePlatformSettings, setActivePlatformSettingsOverride, validatePlatformSettingsPatch, type PlatformSettingsPatch } from "./platform-settings";
@@ -271,18 +271,44 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     throw new Error("DeepSeek checkpoint handoff requires Linux Podman, remote SQL, S3 and OpenBao Transit");
   }
   let runtime = options.runtime ?? selectedContainerProvider(options.env?.MAO_CONTAINER_RUNTIME?.toLowerCase());
+  let runtimeClock: Clock | undefined;
+  const runtimeNow = () => runtimeClock?.monotonic() ?? 0;
+  let runtimeCache: { at: number; health: RuntimeHealth } | undefined;
+  let runtimeHealthPromise: Promise<RuntimeHealth> | undefined;
   const refreshRuntimeFromSettings = () => {
     if (options.runtime) return;
     runtime = selectedContainerProvider();
+    runtimeCache = undefined;
+    runtimeHealthPromise = undefined;
+  };
+  const runtimeHealth = async (refresh = false): Promise<RuntimeHealth> => {
+    const now = runtimeNow();
+    if (!refresh && runtimeCache && now - runtimeCache.at < 5_000) return runtimeCache.health;
+    const previous = runtimeCache;
+    const pending = runtimeHealthPromise ?? (runtimeHealthPromise = (async () => {
+      const health = await runtime.health();
+      // A readiness probe can finish while an earlier passive probe is still running.
+      if (runtimeCache && runtimeCache !== previous) return runtimeCache.health;
+      runtimeCache = { at: runtimeNow(), health };
+      return health;
+    })());
+    try {
+      return await pending;
+    } finally {
+      if (runtimeHealthPromise === pending) runtimeHealthPromise = undefined;
+    }
   };
   const ensureRuntime = options.ensureRuntime ?? (async () => {
     const health = await runtime.ensureReady();
+    runtimeCache = { at: runtimeNow(), health };
     if (!health.available) throw new Error(health.reason ?? "container runtime unavailable");
   });
+  if (process.env.NODE_ENV !== "test") void runtimeHealth().catch(() => undefined);
   const asyncRoot = resolve(options.root ?? options.env?.FACTORY_ROOT ?? process.env.FACTORY_ROOT ?? ".factory");
   const platformBackupRoot = resolve(options.env?.MAO_PLATFORM_BACKUP_ROOT ?? process.env.MAO_PLATFORM_BACKUP_ROOT ?? join(options.root ?? options.env?.FACTORY_ROOT ?? process.env.FACTORY_ROOT ?? ".factory", "platform-backups"));
   const graphShadowProvider = readGraphShadowProviderApproval((options.env ?? process.env).MAO_GRAPH_SHADOW_PROVIDER);
   const storePromise = openAsyncBusinessStore(storage, { graphShadowProvider });
+  void storePromise.then((store) => { runtimeClock = store.clock; });
   if (process.env.NODE_ENV !== "test") void storePromise.then(async (business) => {
     const existing = (await business.listHarnessProfiles()).find((profile) => profile.role === "foreman");
     const image = discoverTrustedForemanImage(process.env, existing?.runtime);
@@ -560,7 +586,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           return response({ code: "AUTH_REQUIRED", message: "需要本地身份或 Bearer token" }, 401);
         }
         if (method === "GET" && url.pathname === "/readyz") {
-          const health = await runtime.health();
+          const health = await runtimeHealth();
           return response({ ready: health.available, runtime: runtime.name }, health.available ? 200 : 503);
         }
         if (method === "POST" && url.pathname === "/api/async/business-systems/import-package") {
@@ -934,7 +960,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
             matchesWebScope(system.id, item.projectId) && (hasWholeSystemScope(system.id) || Boolean(item.projectId && visibleProjectIds.has(item.projectId)))))).then((groups) => groups.flat()),
           Promise.all(systems.filter((system) => !webProjectFilter && hasWholeSystemScope(system.id)).map((system) => business.listRevisions(system.id))).then((groups) => groups.flat()),
           Promise.all(systems.filter((system) => !webProjectFilter && hasWholeSystemScope(system.id)).map((system) => business.listControls(system.id))).then((groups) => groups.flat()),
-          runtime.health().then((result) => result.available, () => false),
+          runtimeHealth().then((result) => result.available, () => false),
         ]);
         const constitution = asyncConstitutionProjection(asyncRoot);
         const storedPlatform = await business.getPlatformRecord("platform_settings");
