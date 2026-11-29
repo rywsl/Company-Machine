@@ -41,6 +41,7 @@ import {
   sendTalk,
   submitProjectIntake,
   subscribeToEvents,
+  updateProjectSource,
   verifyHarness,
   type WebScope,
 } from "./api";
@@ -75,6 +76,7 @@ import type {
   ModelCatalogEntry,
   OperatorBindingView,
   Page,
+  ProjectSourceDetails,
   Scope,
   SecretRecord,
   TalkMessage,
@@ -3488,6 +3490,122 @@ function AssetFiles({ files, relatedAssets = [] }: { files: NonNullable<AssetRec
   );
 }
 
+function projectSourceKindLabel(kind: string): string {
+  if (kind === "repo_url") return "代码仓库";
+  if (kind === "uploaded_file") return "上传文件";
+  if (kind === "local_folder") return "本地文件夹";
+  return kind;
+}
+
+function projectSourceMetadataValue(value: unknown): string {
+  if (typeof value === "string") return value;
+  try { return JSON.stringify(value); } catch { return String(value ?? ""); }
+}
+
+function ProjectSourceEditor({ details, onSaved }: { details: ProjectSourceDetails; onSaved: () => Promise<void> }): ReactElement {
+  const [projectName, setProjectName] = useState(details.project_name);
+  const [requirements, setRequirements] = useState(details.requirements ?? "");
+  const [sources, setSources] = useState(details.sources);
+  const [saving, setSaving] = useState(false);
+  const [message, setMessage] = useState("");
+
+  useEffect(() => {
+    setProjectName(details.project_name);
+    setRequirements(details.requirements ?? "");
+    setSources(details.sources);
+    setMessage("");
+  }, [details]);
+
+  const updateSource = (id: string, patch: Partial<ProjectSourceDetails["sources"][number]>) => {
+    setSources((current) => current.map((source) => source.id === id ? { ...source, ...patch } : source));
+  };
+  const updateMetadata = (id: string, key: string, value: string) => {
+    setSources((current) => current.map((source) => source.id === id ? { ...source, metadata: { ...source.metadata, [key]: value } } : source));
+  };
+  const save = async () => {
+    if (!projectName.trim() || saving) return;
+    setSaving(true);
+    setMessage("");
+    try {
+      const updated = await updateProjectSource(details.project_id, {
+        name: projectName.trim(),
+        requirements: requirements.trim() || null,
+        sources: sources.map((source) => ({
+          id: source.id,
+          metadata: source.metadata,
+          ...(source.kind === "repo_url" ? { repo_url: source.repoUrl?.trim() || null } : {}),
+          ...(source.kind === "uploaded_file" ? { file_ref: source.fileRef?.trim() || null } : {}),
+        })),
+      });
+      setProjectName(updated.name);
+      setSources(updated.sources);
+      setRequirements(typeof updated.metadata?.requirements === "string" ? updated.metadata.requirements : "");
+      await onSaved();
+      setMessage("项目来源已保存，审计信息已刷新。");
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "项目来源保存失败");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <section className="project-source-editor" aria-label="项目来源详情">
+      <div className="project-source-editor-head">
+        <div>
+          <span className="eyebrow">PROJECT SOURCE</span>
+          <h3>项目来源详情</h3>
+        </div>
+        <small>{sources.length} 个来源</small>
+      </div>
+      <label className="config-field">
+        <span>项目名称</span>
+        <input value={projectName} onChange={(event) => setProjectName(event.target.value)} maxLength={200} />
+      </label>
+      <label className="config-field">
+        <span>业务需求</span>
+        <textarea value={requirements} onChange={(event) => setRequirements(event.target.value)} rows={5} maxLength={20000} placeholder="项目接入时登记的需求内容" />
+      </label>
+      <div className="project-source-cards">
+        {sources.map((source) => (
+          <article className="project-source-card" key={source.id}>
+            <div className="project-source-card-head">
+              <strong>{projectSourceKindLabel(source.kind)}</strong>
+              <small className="mono breakable">{source.id}</small>
+            </div>
+            {source.kind === "repo_url" && (
+              <label className="config-field">
+                <span>仓库引用</span>
+                <input value={source.repoUrl ?? ""} onChange={(event) => updateSource(source.id, { repoUrl: event.target.value })} placeholder="https://…" />
+              </label>
+            )}
+            {source.kind === "uploaded_file" && (
+              <label className="config-field">
+                <span>文件引用</span>
+                <input value={source.fileRef ?? ""} onChange={(event) => updateSource(source.id, { fileRef: event.target.value })} placeholder="cas://…" />
+              </label>
+            )}
+            {source.kind === "local_folder" && <div className="project-source-readonly">本地文件夹由执行环境管理，宿主路径不会在审计界面公开。</div>}
+            <div className="project-source-metadata">
+              <span className="project-source-metadata-title">来源字段</span>
+              {Object.entries(source.metadata).length ? Object.entries(source.metadata).map(([key, value]) => (
+                <label className="project-source-metadata-row" key={key}>
+                  <span>{key.replaceAll("_", " ")}</span>
+                  <input value={projectSourceMetadataValue(value)} onChange={(event) => updateMetadata(source.id, key, event.target.value)} />
+                </label>
+              )) : <small className="field-hint">暂无扩展字段</small>}
+            </div>
+          </article>
+        ))}
+      </div>
+      <button className="primary-button" type="button" disabled={saving || !projectName.trim()} onClick={() => void save()}>
+        {saving ? "保存中…" : "保存项目来源"}
+      </button>
+      {message && <div className="context-note" role="status">{message}</div>}
+    </section>
+  );
+}
+
 function AssetDrawer({
   asset,
   relatedAssets,
@@ -3495,6 +3613,7 @@ function AssetDrawer({
   onClose,
   onFeedback,
   onAskForeman,
+  onProjectSourceSaved,
 }: {
   asset: AssetRecord;
   relatedAssets?: AssetRecord[];
@@ -3502,6 +3621,7 @@ function AssetDrawer({
   onClose: () => void;
   onFeedback: (text: string, ref: string, scope?: WebScope) => Promise<void>;
   onAskForeman: (ref: ContextReference) => void;
+  onProjectSourceSaved: () => Promise<void>;
 }): ReactElement {
   const lineage = [...new Set([...(asset.lineage ?? []), ...(asset.inputs ?? [])])];
   const outputs = [...new Set(asset.outputs ?? [])];
@@ -3597,6 +3717,7 @@ function AssetDrawer({
           ))}
         </div>
       </section>
+      {asset.project_source && <ProjectSourceEditor details={asset.project_source} onSaved={onProjectSourceSaved} />}
       {asset.files?.length ? <AssetFiles files={asset.files} relatedAssets={relatedAssets} /> : null}
       <form className="secret-form" onSubmit={submitFeedback}>
         <label className="config-field">
@@ -4598,6 +4719,7 @@ export function App(): ReactElement {
           scope={activeWebScope()}
           onFeedback={sendAssetFeedback}
           onAskForeman={handleAskForeman}
+          onProjectSourceSaved={retry}
           onClose={() => setActiveAsset(null)}
         />
       )}
