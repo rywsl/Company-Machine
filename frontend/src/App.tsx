@@ -999,11 +999,13 @@ function HarnessConfigPanel({
 }): ReactElement | null {
   const profiles = (bootstrap.harness_profiles ?? []).filter((item) => item.role === role);
   const presetProfiles = (bootstrap.harness_profiles ?? []).filter((item) =>
-    (item.role === role || role === "operator") && (item.api_key_configured || Boolean(item.base_url)),
+    (item.role === role || role === "operator") && (item.api_key_configured || Boolean(item.base_url) || item.local_configured || item.execution_mode === "native_host"),
   );
   const runtimes = bootstrap.harnesses.filter((item) => item.kind === "agent-cli" || item.roles?.includes(role));
+  const localRuntimes = runtimes.filter((item) => item.host_available && item.available !== false);
   const [selectedProfile, setSelectedProfile] = useState("");
   const [selectedPresetId, setSelectedPresetId] = useState("");
+  const [localMode, setLocalMode] = useState(false);
   const sharedProfile = role === "operator" ? bootstrap.foreman.profile : undefined;
   const [form, setForm] = useState<HarnessForm>(() =>
     emptyHarnessForm(role, initialRuntime ?? runtimes[0]?.id ?? "", undefined, sharedProfile, bootstrap.trusted_foreman_image?.image ?? undefined),
@@ -1032,6 +1034,7 @@ function HarnessConfigPanel({
     setSelectedPresetId(current?.id ?? "");
     setSavedProfile(current ?? null);
     setForm(emptyHarnessForm(role, initialRuntime ?? runtimes[0]?.id ?? "", current, sharedProfile, bootstrap.trusted_foreman_image?.image ?? undefined));
+    setLocalMode(Boolean(current?.local_configured || current?.execution_mode === "native_host" && !current.base_url && !current.api_key_configured));
     setApiKeySource(current?.api_key_configured ? current.id : "");
     setNewVaultKey("");
     setMessage("");
@@ -1056,6 +1059,7 @@ function HarnessConfigPanel({
     setSelectedProfile(id);
     setSelectedPresetId(id);
     setSavedProfile(profile ?? null);
+    setLocalMode(Boolean(profile?.local_configured || profile?.execution_mode === "native_host" && !profile.base_url && !profile.api_key_configured));
     setApiKeySource(profile?.api_key_configured ? profile.id : "");
     setCatalog(null);
     setModelPickerOpen(false);
@@ -1071,12 +1075,32 @@ function HarnessConfigPanel({
     if (!profile) {
       const current = profiles.find((item) => item.id === selectedProfile);
       setApiKeySource(current?.api_key_configured ? current.id : "");
+      setLocalMode(false);
       setForm(emptyHarnessForm(role, initialRuntime ?? runtimes[0]?.id ?? "", current, sharedProfile, bootstrap.trusted_foreman_image?.image ?? undefined));
       return;
     }
     const next = emptyHarnessForm(role, profile.runtime, profile, sharedProfile, bootstrap.trusted_foreman_image?.image ?? undefined);
     setForm(next);
+    setLocalMode(Boolean(profile.local_configured || profile.execution_mode === "native_host" && !profile.base_url && !profile.api_key_configured));
     setApiKeySource(profile.api_key_configured ? profile.id : "");
+  };
+  const loadLocalHarness = (runtime: string) => {
+    if (!runtime) {
+      setLocalMode(false);
+      return;
+    }
+    const profile = profiles.find((item) => item.runtime === runtime);
+    const next = emptyHarnessForm(role, runtime, profile, sharedProfile, bootstrap.trusted_foreman_image?.image ?? undefined);
+    setForm({ ...next, base_url: "", image: "", network: "none", execution_mode: "native_host", model: profile?.model || "default" });
+    setLocalMode(true);
+    setSelectedPresetId(profile?.id ?? "");
+    setSelectedProfile(profile?.id ?? "");
+    setSavedProfile(profile ?? null);
+    setApiKeySource("");
+    setNewVaultKey("");
+    setCatalog(null);
+    setModelPickerOpen(false);
+    setModelQuery("");
   };
   const save = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -1086,8 +1110,10 @@ function HarnessConfigPanel({
       const result = await configureHarness({
         ...form,
         role,
-        api_key: newVaultKey.trim() || undefined,
-        api_key_profile_id: apiKeySource || undefined,
+        base_url: localMode ? "" : form.base_url,
+        execution_mode: localMode ? "native_host" : form.execution_mode,
+        api_key: localMode ? undefined : newVaultKey.trim() || undefined,
+        api_key_profile_id: localMode ? undefined : apiKeySource || undefined,
         context: Number(form.context),
         session_timeout_s: Number(form.session_timeout_s),
         session_budget_usd: Number(form.session_budget_usd),
@@ -1107,6 +1133,10 @@ function HarnessConfigPanel({
     }
   };
   const discover = async () => {
+    if (localMode) {
+      setMessage("本地 Harness 会继承本机配置，无需填写 Base URL 或 API Key。");
+      return;
+    }
     if (!form.base_url.trim() || (!newVaultKey.trim() && !apiKeySource)) {
       setMessage("发现模型前需要填写接口类型、Base URL 和 API Key");
       return;
@@ -1233,15 +1263,30 @@ function HarnessConfigPanel({
         </label>
       )}
       <form onSubmit={save} autoComplete="off">
-        <label className="config-field">
-          <span>接口类型</span>
-          <select value={form.interface_type} onChange={(event) => selectInterface(event.target.value as HarnessForm["interface_type"])}>
-            <option value="openai">OpenAI Compatible</option>
-            <option value="anthropic">Anthropic Compatible</option>
-            <option value="gemini">Gemini Compatible</option>
-          </select>
-        </label>
-        <label className="config-field">
+        {localRuntimes.length > 0 && (
+          <label className="config-field">
+            <span>本机 Harness</span>
+            <select value={localMode ? form.runtime : ""} onChange={(event) => loadLocalHarness(event.target.value)}>
+              <option value="">远程或自定义配置</option>
+              {localRuntimes.map((item) => (
+                <option key={item.id} value={item.id}>{item.name} · 继承本机配置</option>
+              ))}
+            </select>
+            <small className="field-hint">选择后直接使用本机 Harness 的认证和服务配置，不需要填写 Base URL 或 API Key。</small>
+          </label>
+        )}
+        {localMode && <div className="context-note">当前使用本机 {runtimes.find((item) => item.id === form.runtime)?.name ?? form.runtime}，配置由本机 Harness 管理。</div>}
+        {!localMode && (
+          <label className="config-field">
+            <span>接口类型</span>
+            <select value={form.interface_type} onChange={(event) => selectInterface(event.target.value as HarnessForm["interface_type"])}>
+              <option value="openai">OpenAI Compatible</option>
+              <option value="anthropic">Anthropic Compatible</option>
+              <option value="gemini">Gemini Compatible</option>
+            </select>
+          </label>
+        )}
+        {!localMode && <label className="config-field">
           <span className="field-label-row">
             <span title="可选的 Harness 服务入口地址">服务地址（Base URL）</span>
             <strong className={form.base_url.trim() ? "field-configured" : "field-unconfigured"}>{form.base_url.trim() ? "已填写" : "未填写"}</strong>
@@ -1262,8 +1307,8 @@ function HarnessConfigPanel({
               <option key={item} value={item} />
             ))}
           </datalist>
-        </label>
-        <label className="config-field">
+        </label>}
+        {!localMode && <label className="config-field">
           <span className="field-label-row">
             <span>API Key 来源</span>
             <strong className={selectedCredential ? "field-configured" : "field-unconfigured"}>{selectedCredential ? "已填写" : "未填写"}</strong>
@@ -1280,8 +1325,8 @@ function HarnessConfigPanel({
           <small className="field-hint">
             {selectedCredential?.api_key_preview ? `已保存密钥：${selectedCredential.api_key_preview}` : selectedCredential ? "已保存密钥（已脱敏）" : "Foreman 可以为项目发起资源申请，也可以由你在下方主动写入 Vault。"}
           </small>
-        </label>
-        <label className="config-field">
+        </label>}
+        {!localMode && <label className="config-field">
           <span>主动写入 API Key</span>
           <input
             type="password"
@@ -1296,10 +1341,10 @@ function HarnessConfigPanel({
             placeholder="填写则自动加密写入 Vault 并绑定此配置"
           />
           <small className="field-hint">密钥只写入本地 Vault，页面和日志不会显示原文。</small>
-        </label>
-        <button type="button" className="secondary-button" onClick={() => void discover()} disabled={discoveringModels}>
+        </label>}
+        {!localMode && <button type="button" className="secondary-button" onClick={() => void discover()} disabled={discoveringModels}>
           {discoveringModels ? "同步模型中…" : "同步可用模型"}
-        </button>
+        </button>}
         <div className="config-field">
           <span>模型</span>
           <div className={`model-picker ${modelPickerOpen ? "is-open" : ""}`} ref={modelPickerRef}>
@@ -1366,7 +1411,7 @@ function HarnessConfigPanel({
           {role === "foreman" && (
             <label className="config-field">
               <span>Foreman 执行环境</span>
-              <select value={form.execution_mode} onChange={(event) => update("execution_mode", event.target.value)}>
+              <select value={form.execution_mode} onChange={(event) => { update("execution_mode", event.target.value); if (event.target.value !== "native_host") setLocalMode(false); }}>
                 <option value="trusted_container">可信容器（root、bridge、可安装项目依赖）</option>
                 <option value="native_host">本机官方 Harness（需通过能力探针）</option>
               </select>
@@ -4400,6 +4445,27 @@ export function App(): ReactElement {
     if (profile.role === "operator" && activeWorkarea.current) setWorkareaRevision((revision) => revision + 1);
   };
 
+  const useLocalHarness = async (role: "foreman" | "operator", runtime: string) => {
+    const current = bootstrap?.harness_profiles?.find((item) => item.role === role && item.runtime === runtime);
+    const result = await configureHarness({
+      role,
+      runtime,
+      model: current?.model || "default",
+      base_url: "",
+      execution_mode: "native_host",
+      mode: role === "foreman" ? "resident" : "session",
+      network: "none",
+      ...(current?.thinking_effort ? { thinking_effort: current.thinking_effort } : {}),
+      ...(current?.context ? { context: current.context } : {}),
+      ...(current?.session_timeout_s ? { session_timeout_s: current.session_timeout_s } : {}),
+      ...(current?.session_budget_usd !== undefined ? { session_budget_usd: current.session_budget_usd } : {}),
+      ...(current?.daily_budget_usd !== undefined ? { daily_budget_usd: current.daily_budget_usd } : {}),
+      ...(current?.max_attempts !== undefined ? { max_attempts: current.max_attempts } : {}),
+      ...(current?.backoff_s !== undefined ? { backoff_s: current.backoff_s } : {}),
+    });
+    updateHarnessProfile(result.profile, result.foreman);
+  };
+
   const updateForemanInline = async (patch: { model?: string; thinking_effort?: string; execution_mode?: "trusted_container" | "native_host" }) => {
     const current = bootstrap?.foreman.profile;
     if (!current) throw new Error("厂长尚未完成配置");
@@ -4594,6 +4660,7 @@ export function App(): ReactElement {
               onRuntimeReady={retry}
               onConfigureForeman={openForemanConfig}
               onConfigureOperator={openOperatorSettings}
+              onUseLocalHarness={useLocalHarness}
               onAskForeman={handleAskForeman}
             />
             {harnessConfigRole && (
