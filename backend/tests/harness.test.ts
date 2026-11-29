@@ -298,6 +298,16 @@ test("allows only a trusted Foreman to use the isolated bridge network", () => {
   })).toThrow("trusted Foreman");
 });
 
+test("passes a native Foreman mailbox through its local environment", () => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "mao-native-foreman-mailbox-"));
+  try {
+    const result = harnessProcessCommand(["codex"], { env: {}, foremanMailbox: root });
+    expect(result.env.MAO_FOREMAN_MAILBOX).toBe(root);
+    expect(result.env.MAO_FOREMAN_MAILBOX_NATIVE).toBe("1");
+    expect(result.command).not.toContain("--mount");
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("mounts only validated Operator material files on a local Linux container engine", () => {
   const root = mkdtempSync(join(realpathSync(tmpdir()), "mao-harness-material-"));
   const outputDirectory = join(root, "outputs");

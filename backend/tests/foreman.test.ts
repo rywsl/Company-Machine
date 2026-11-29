@@ -159,7 +159,7 @@ test("applies a container Foreman mailbox request within its intake scope", asyn
     expect(Array.isArray(persistedGraph?.edges)).toBe(true);
     expect(app.store.getBusinessSystem(other.id)?.metadata.graph).toBeUndefined();
     expect(app.store.getForemanMessage(body.foreman_inbox_id)?.businessStatus).toBe("applied");
-    expect(sourcePrompt).toContain("/mao/foreman/requests");
+    expect(sourcePrompt).toContain("MAO_FOREMAN_MAILBOX");
     expect(sourceOptions?.cloneRepositories).toBe(false);
     expect(sourcePrompt).not.toContain("其他业务");
     expect(app.store.getForemanMessage(body.foreman_inbox_id)?.status).toBe("done");

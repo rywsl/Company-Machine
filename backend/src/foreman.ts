@@ -280,7 +280,7 @@ export class ForemanCoordinator {
         : undefined;
       const intakeSystem = intake && project?.businessSystemId ? this.options.store.getBusinessSystem(project.businessSystemId) : undefined;
       const systems = intake ? (intakeSystem ? [intakeSystem] : []) : this.options.store.listBusinessSystemSummaries();
-      if (profile.image && this.options.fetchBusiness) {
+      if (this.options.fetchBusiness) {
         mailbox = openForemanMailbox({
           inboxId: id, systems: new Set(systems.map(({ id }) => id)), projectId: project?.id,
           projectSystem: (id) => this.options.store.getProject(id)?.businessSystemId,
