@@ -1397,14 +1397,18 @@ export class AsyncBusinessStore {
     return rows.map((row: any) => ({ artifactId: row.artifact_id, position: Number(row.position), digest: row.digest, size: Number(row.size) }));
   }
 
-  async projectArtifactFile(projectId: string, artifactId: string, digest: string): Promise<{ size: number; path?: string } | undefined> {
+  async projectArtifactFile(projectId: string, artifactId: string, digest: string): Promise<{ size: number; path?: string; mediaType?: string } | undefined> {
     const row = await this.db.query<{ size: number; position: number; metadata: string }>(`SELECT file_grant.size,file_grant.position,artifact.metadata
       FROM artifact_file_grants AS file_grant JOIN artifacts AS artifact ON artifact.id=file_grant.artifact_id
       WHERE artifact.project_id=? AND artifact.id=? AND file_grant.digest=? ORDER BY file_grant.position LIMIT 1`).get(projectId, artifactId, digest);
     if (!row) return undefined;
     const files = parseJson(row.metadata).files;
-    const path = Array.isArray(files) ? files[row.position]?.path : undefined;
-    return { size: Number(row.size), ...(typeof path === "string" ? { path } : {}) };
+    const file = Array.isArray(files) ? files[row.position] : undefined;
+    return {
+      size: Number(row.size),
+      ...(typeof file?.path === "string" ? { path: file.path } : {}),
+      ...(typeof file?.mediaType === "string" ? { mediaType: file.mediaType } : {}),
+    };
   }
 
   private async registerUnitArtifactFiles(transaction: AsyncStateDatabase, artifact: Artifact, grants: readonly AsyncArtifactFileGrant[]): Promise<void> {

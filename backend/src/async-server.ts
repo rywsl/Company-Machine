@@ -11,6 +11,7 @@ import type { Artifact, BusinessConversion, Event, HarnessProfile } from "./mode
 import { foremanContainerNetwork, harnessControlPlaneRoot, harnessEndpointEnv, inspectHarnessTransport, officialHarnesses, type HarnessDefinition } from "./harness";
 import { operatorBindingView, parseOperatorBinding } from "./operator-binding";
 import { ensureHarnessAdapter } from "./harness-adapters";
+import { fileDownloadName, mediaTypeOf } from "./legacy/warehouse";
 
 import { verifyHarness } from "./harness-verification";
 import { AsyncIngressService } from "./ingress";
@@ -250,6 +251,21 @@ function asyncHarnessProjection() {
       capabilities: { acp: item.transportPreference === "acp", resume: item.supportsResume, stream: true },
     };
   });
+}
+
+function apiKeyPreview(value: string | undefined): string | undefined {
+  if (!value) return undefined;
+  return value.length > 6 ? `${value.slice(0, 3)}***${value.slice(-3)}` : "***";
+}
+
+async function projectAsyncHarnessProfile(
+  profile: Record<string, unknown>,
+  business: AsyncBusinessStore,
+  readSecret: (ref: string) => Promise<string | undefined>,
+): Promise<Record<string, unknown>> {
+  const secretRef = await business.getHarnessProfileSecretRef(String(profile.id));
+  const preview = secretRef ? apiKeyPreview(await readSecret(secretRef)) : undefined;
+  return preview ? { ...profile, api_key_preview: preview } : profile;
 }
 
 async function activateAsyncInstalledAcpAdapter(business: AsyncBusinessStore, definition: HarnessDefinition, receipt: { path: string }) {
@@ -954,6 +970,9 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
             return visibleSystemRuns(system.id, visibleUnitIds, scope.whole && !webProjectFilter);
           })),
         ]);
+        const projectedProfiles = await Promise.all(profiles.map((profile) => projectAsyncHarnessProfile(profile, business, (ref) => storage.secret.get(ref))));
+        const foremanProfile = projectedProfiles.find((profile) => profile.role === "foreman");
+        const projectedInbox = inbox.map((item) => ({ ...item, cancellable: item.status === "queued" || item.status === "claimed" }));
         const factoryGraph = (await graphFor()) ?? { scope: "factory", id: "factory", title: "Factory", nodes: [], edges: [] };
         const [improvements, revisions, controls, providerHealth] = await Promise.all([
           Promise.all(systems.map(async (system) => (await business.listImprovements(system.id)).filter((item) =>
@@ -986,7 +1005,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           ? Buffer.from(JSON.stringify({ created_at: assetFirst.created_at, id: assetFirst.id })).toString("base64url")
           : null;
         return {
-          version: "async-bun/1", eventCursor, pendingForemanReplies: {}, foremanTurns: inbox,
+          version: "async-bun/1", eventCursor, pendingForemanReplies: {}, foremanTurns: projectedInbox,
           businessPackages: {
             import: roleAllowed(),
             export: systems.filter(({ id }) => hasWholeSystemScope(id)).map(({ id }) => id),
@@ -996,14 +1015,14 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           assetTotal, assetOlderCursor, logs: events.slice(-50).map((event) => ({ id: event.id, seq: event.seq, kind: event.type, at: event.createdAt, data: event.data })), talk,
           improvements, runtime_revisions: revisions, runtime_controls: controls, human_action_cards: humanActionCards,
           harnesses: asyncHarnessProjection(),
-          harness_profiles: profiles, dependencies: {
+          harness_profiles: projectedProfiles, dependencies: {
             harnesses: asyncHarnessProjection(),
             podman: { name: "podman", state: runtime.name === "podman" ? providerHealth ? "online" : "offline" : "inactive", message: runtime.name === "podman" ? undefined : "当前使用 Kiri" },
             kiri: { name: "kiri", state: runtime.name === "kiri" ? providerHealth ? "online" : "offline" : "inactive", message: runtime.name === "kiri" ? undefined : "当前使用 Podman" },
             [runtime.name]: { name: runtime.name, state: providerHealth ? "online" : "offline" },
             storage: { mode: storage.config.mode, state: await storage.state.status(), blob: storage.blob.status(), secret: storage.secret.status(), kms: storage.kms.status() },
           },
-          foreman: { configured: profiles.some((profile) => profile.role === "foreman"), setup_required: !profiles.some((profile) => profile.role === "foreman"), runtime: profiles.find((profile) => profile.role === "foreman")?.runtime ?? null, model: profiles.find((profile) => profile.role === "foreman")?.model ?? null, mode: profiles.find((profile) => profile.role === "foreman")?.mode ?? null, runtime_provider: runtime.name, profile: profiles.find((profile) => profile.role === "foreman") ?? null }, secrets, platform_settings: platformSettings, trusted_foreman_image: trustedForemanImageProjection(), constitution, operator_signals: signals,
+          foreman: { configured: Boolean(foremanProfile), setup_required: !foremanProfile, runtime: String(foremanProfile?.runtime ?? "") || null, model: String(foremanProfile?.model ?? "") || null, mode: String(foremanProfile?.mode ?? "") || null, runtime_provider: runtime.name, profile: foremanProfile ?? null }, secrets, platform_settings: platformSettings, trusted_foreman_image: trustedForemanImageProjection(), constitution, operator_signals: signals,
         };
       };
       if (url.pathname === "/api/web/bootstrap" && method === "GET") return response(await webBootstrap());
@@ -1158,7 +1177,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const input = await body();
         const interfaceType = normalizeHarnessInterface(input.interface_type);
         const baseUrl = typeof input.base_url === "string" ? input.base_url.trim() : "";
-        const apiKey = typeof input.api_key === "string" ? input.api_key.trim() : "";
+        const profileId = typeof input.api_key_profile_id === "string" ? input.api_key_profile_id.trim() : "";
+        const apiKey = typeof input.api_key === "string" && input.api_key.trim()
+          ? input.api_key.trim()
+          : profileId ? await business.getHarnessProfileSecretRef(profileId).then((ref) => ref ? storage.secret.get(ref) : undefined) ?? "" : "";
         if (!interfaceType || !baseUrl || !apiKey) return response({ error: "interface_type, base_url, and api_key are required" }, 400);
         try {
           return response(await discoverModelCatalog({ interfaceType, baseUrl, apiKey, now: () => business.timestamp() }));
@@ -1488,9 +1510,11 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const path = await legacy.warehouse.ensureLocal(digest);
         const file = lstatSync(path, { throwIfNoEntry: false });
         if (!file?.isFile() || file.size !== grant.size) return response({ error: "artifact file was not found" }, 404);
-        const filename = grant.path?.split("/").at(-1) || digest;
+        const declaredMediaType = grant.mediaType && grant.mediaType !== "application/octet-stream" ? grant.mediaType : undefined;
+        const mediaType = declaredMediaType ?? mediaTypeOf(grant.path ?? digest);
+        const filename = fileDownloadName(grant.path, mediaType, `artifact-${artifactFile[2]}`);
         return new Response(Bun.file(path), { headers: {
-          "content-type": "application/octet-stream",
+          "content-type": mediaType,
           "x-content-type-options": "nosniff",
           "cache-control": "no-store",
           "content-disposition": "attachment; filename*=UTF-8''" + encodeURIComponent(filename),

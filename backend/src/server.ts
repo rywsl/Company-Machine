@@ -8,7 +8,7 @@ import { executeOfflineGraphPlan, readGraphShadowCases } from "./business-graph-
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { RandomIds, canonicalBytes, digestBytes, type Clock } from "./legacy/foundation";
-import { Warehouse } from "./legacy/warehouse";
+import { fileDownloadName, mediaTypeOf, Warehouse } from "./legacy/warehouse";
 import type { Artifact, BusinessConversion, BusinessSystem, Event, HarnessProfile, OperatorSignalKind, OperatorSignalSeverity, TalkMessage } from "./models";
 import type { RuntimeHealth } from "../runtime/podman";
 import { selectedContainerProvider } from "../runtime/selected";
@@ -1673,9 +1673,11 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const path = await uploads().ensureLocal(digest);
       const file = lstatSync(path, { throwIfNoEntry: false });
       if (!file?.isFile() || file.size !== grant.size) return response({ error: "artifact file was not found" }, 404);
-      const filename = grant.path?.split("/").at(-1) || digest;
+      const declaredMediaType = grant.mediaType && grant.mediaType !== "application/octet-stream" ? grant.mediaType : undefined;
+      const mediaType = declaredMediaType ?? mediaTypeOf(grant.path ?? digest);
+      const filename = fileDownloadName(grant.path, mediaType, `artifact-${artifactId}`);
       return new Response(Bun.file(path), { headers: {
-        "content-type": "application/octet-stream", "x-content-type-options": "nosniff", "cache-control": "no-store",
+        "content-type": mediaType, "x-content-type-options": "nosniff", "cache-control": "no-store",
         "content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`,
       } });
     }
@@ -2420,7 +2422,11 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const input = await readJson(request);
       const interfaceType = normalizeHarnessInterface(input.interface_type);
       const baseUrl = typeof input.base_url === "string" ? input.base_url.trim() : "";
-      const apiKey = typeof input.api_key === "string" ? input.api_key.trim() : "";
+      const profileId = typeof input.api_key_profile_id === "string" ? input.api_key_profile_id.trim() : "";
+      const profile = profileId ? store.listHarnessProfiles().find((item) => item.id === profileId) : undefined;
+      const apiKey = typeof input.api_key === "string" && input.api_key.trim()
+        ? input.api_key.trim()
+        : profile?.secretRef ? await storage.secret.get(profile.secretRef) ?? "" : "";
       if (!interfaceType || !baseUrl || !apiKey) return response({ error: "interface_type, base_url, and api_key are required" }, 400);
       try {
         const catalog = await discoverModelCatalog({ interfaceType, baseUrl, apiKey, now: () => store.timestamp() });
@@ -2456,7 +2462,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (image && !/^[^\s@]+@sha256:[0-9a-f]{64}$/.test(image)) return response({ error: "Harness image must be pinned by digest" }, 400);
       const currentProfile = store.listHarnessProfiles().find((item) => item.id === `${body.role}:${definition.id}`);
       const sourceProfileId = typeof body.api_key_profile_id === "string" && body.api_key_profile_id.length > 0 ? body.api_key_profile_id : undefined;
-      const sourceProfile = sourceProfileId ? store.listHarnessProfiles().find((item) => item.id === sourceProfileId && item.role === body.role) : undefined;
+      const sourceProfile = sourceProfileId ? store.listHarnessProfiles().find((item) => item.id === sourceProfileId) : undefined;
       if (sourceProfileId && !sourceProfile) return response({ error: "saved API key configuration was not found" }, 400);
       let secretRef = sourceProfile?.secretRef ?? currentProfile?.secretRef;
       const apiKey = typeof body.api_key === "string" ? body.api_key.trim() : "";
@@ -2783,6 +2789,8 @@ function activateInstalledAcpAdapter(store: SqliteStore, definition: HarnessDefi
 async function publicProfileAsync(profile?: HarnessProfile, readSecret?: (ref: string) => Promise<string | undefined>) {
   if (!profile) return null;
   const { secretRef, interfaceType, ...safeProfile } = profile;
+  const secretValue = secretRef && readSecret ? await readSecret(secretRef) : undefined;
+  const apiKeyPreview = secretValue && secretValue.length > 6 ? `${secretValue.slice(0, 3)}***${secretValue.slice(-3)}` : secretValue ? "***" : undefined;
   const credential = await foremanCredentialAsync(profile, readSecret);
   const operatorSecretConfigured = profile.role === "operator" && Boolean(secretRef && readSecret && await readSecret(secretRef));
   const configured = profile.role === "foreman"
@@ -2811,6 +2819,7 @@ async function publicProfileAsync(profile?: HarnessProfile, readSecret?: (ref: s
     max_attempts: profile.maxAttempts ?? 2,
     backoff_s: profile.backoffSeconds ?? 60,
     api_key_configured: configured,
+    ...(apiKeyPreview ? { api_key_preview: apiKeyPreview } : {}),
     ...(foremanRuntime ? { foreman_runtime: foremanRuntime, runtime_state: foremanRuntime.state, runtime_reason: foremanRuntime.reason } : {}),
     updated_at: profile.updatedAt,
     verification: profile.verification ? { ...profile.verification, checked_at: profile.verification.checkedAt } : undefined,
