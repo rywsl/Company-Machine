@@ -46,7 +46,7 @@ import { defaultPlatformSettings, mergePlatformSettings, setActivePlatformSettin
 import { evaluateMrlSandbox, inspectConstitutionSource, validateConstitutionMrl, writeConstitutionFile } from "./mrl-governance-api";
 import { officialHarness } from "./harness";
 import { buildConstitutionDraft } from "./constitution-draft";
-import { defaultTrustedForemanImage, discoverNativeForemanRuntime, discoverTrustedForemanImage, ensureManagedForemanImage, trustedForemanImageProjection } from "./trusted-foreman-image";
+import { defaultTrustedForemanImage, discoverNativeForemanRuntime, discoverTrustedForemanImage, ensureManagedForemanImage, isTestFixtureForemanImage, trustedForemanImageProjection } from "./trusted-foreman-image";
 import { buildWebMentionTree } from "./web-mentions";
 import { discoverModelCatalog, harnessInterfaceForRuntime, modelHarnessCandidates, normalizeHarnessInterface, type HarnessInterfaceType } from "./harness-interfaces";
 
@@ -285,7 +285,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   const storePromise = openAsyncBusinessStore(storage, { graphShadowProvider });
   if (process.env.NODE_ENV !== "test") void storePromise.then(async (business) => {
     const existing = (await business.listHarnessProfiles()).find((profile) => profile.role === "foreman");
-    const image = discoverTrustedForemanImage();
+    const image = discoverTrustedForemanImage(process.env, existing?.runtime);
+    if (existing && isTestFixtureForemanImage(existing.image)) {
+      await business.saveHarnessProfile({ ...existing, execution_mode: "native_host", image: undefined, network: "none", verification: { state: "unverified", reason: "已忽略测试夹具镜像，平台自动回退到本机官方 Harness", checkedAt: business.timestamp() } });
+    }
     const autoNativeFallback = existing?.verification && typeof existing.verification === "object" && String((existing.verification as Record<string, unknown>).reason ?? "").includes("自动回退");
     if (image && existing && !existing.image && (existing.execution_mode === "trusted_container" || autoNativeFallback)) {
       await business.saveHarnessProfile({ ...existing, image, execution_mode: "trusted_container", network: foremanContainerNetwork(image, existing.network), verification: { state: "unverified", reason: "平台自动选择本机已安装的固定摘要镜像", checkedAt: business.timestamp() } });
