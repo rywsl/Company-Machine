@@ -3668,7 +3668,6 @@ export function App(): ReactElement {
 
   const navigate = (next: Page) => {
     setPage(next);
-    setSidebarOpen(false);
     setHarnessConfigRole(null);
     if (next === "dashboard") returnFactory();
     if (next !== "compose") {
