@@ -13,9 +13,9 @@ export const foremanMailboxContract = [
   "请求目录是 /mao/foreman/requests，响应目录是 /mao/foreman/responses。",
   "选择本轮唯一的 r- 加 32 个小写十六进制字符作为 id。先写临时文件，再以 0644 权限原子重命名为 <id>.json。",
   "请求 JSON 包含 id、op 和 args。等待并读取 responses/<id>.json 的 ok、result 和 error 后再继续。",
-  "business.units 使用 systemId。business.graph 使用 systemId 和 graph。",
+  "business.units 使用 systemId。business.units 返回的 projectId、unitId、kind、harnessRuntime 和 model 是后续编排的权威字段。business.graph 使用 systemId 和 graph。",
   "business.graph.release.publish 使用 systemId、releaseId 和可选 expectedInputChanges。business.graph.release.rollback 使用 systemId 和 releaseId。business.graph.release.shadow 使用 systemId 和 releaseId 运行声明的离线影子验证。",
-  "普通对话可用 project.register 登记仓库，传入 repoUrl 和可选 name。提供当前轮可见的 systemId 把项目添加到该业务系统，省略时新建业务系统。响应提供 projectId 和 systemId，后续操作直接使用这些 ID。",
+  "普通对话可用 project.register 登记仓库，传入 repoUrl 和可选 name，也可以传 requirements 创建无来源项目。提供当前轮可见的 systemId 把项目添加到该业务系统，省略时新建业务系统。响应提供 projectId 和 systemId，后续操作直接使用这些 ID。",
   "business.bind 使用 systemId、unitId、harness 和可选 model。",
   "business.artifact 使用 projectId、kind、ref、summary 和可选的 recordType、files。files 只含文件引用。",
   "business.conversion 使用 systemId、kind、summary 和可选 inputs、outputs。business.conversions 读取转换状态。business.runs 读取运行和 Operator 状态。business.artifacts 与 business.materials 读取业务记录。business.run 使用 systemId 和可选 inputs。",
@@ -369,7 +369,7 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
         if (op === "project.register") {
           const input = parseRepositoryRegistration(args);
           if (!registerRepository || !input || (input.systemId !== undefined && !systems.has(input.systemId))) {
-            const failReply = denied(id, "FOREMAN_OPERATION_INVALID", "登记需要无凭据的仓库 URL，指定业务系统时须在当前轮范围内");
+            const failReply = denied(id, "FOREMAN_OPERATION_INVALID", "登记需要合法仓库 URL 或 requirements，指定业务系统时须在当前轮范围内");
             scope.onOperation?.({ inboxId: scope.inboxId, id, op, ok: false, code: "FOREMAN_OPERATION_INVALID" });
             return failReply;
           }
@@ -382,7 +382,7 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
             if (typeof reply.result.projectId === "string") registeredProjects.set(reply.result.projectId, reply.result.systemId);
             operationCount++;
           }
-          scope.onOperation?.({ inboxId: scope.inboxId, id, op, ok: reply.ok, target: input.repoUrl, code: reply.error?.code });
+          scope.onOperation?.({ inboxId: scope.inboxId, id, op, ok: reply.ok, target: input.repoUrl ?? input.name, code: reply.error?.code });
           return reply;
         }
         const request = operation(id, op, args, operations);
@@ -399,7 +399,17 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
           if (op === "project.secret.request" && response.status === 400) {
             return denied(id, "FOREMAN_OPERATION_INVALID", "项目密钥名称无效");
           }
-          if (!response.ok) return denied(id, "FOREMAN_OPERATION_FAILED", "业务操作失败（HTTP " + response.status + "）");
+          if (!response.ok) {
+            let detail = "";
+            try {
+              const payload = await response.json() as unknown;
+              if (object(payload)) {
+                const value = [payload.message, payload.error, payload.code].find((item): item is string => typeof item === "string" && item.trim().length > 0);
+                if (value) detail = (scope.redactText?.(value) ?? value).slice(0, 400);
+              }
+            } catch { /* Preserve the stable status-only error when the response is not JSON. */ }
+            return denied(id, "FOREMAN_OPERATION_FAILED", `业务操作失败（HTTP ${response.status}）${detail ? `：${detail}` : ""}`);
+          }
           return { id, ok: true, result: reported(op, await response.json()), error: null };
         };
         if (request.method === "GET") {

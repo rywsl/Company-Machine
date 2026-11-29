@@ -180,7 +180,7 @@ async function intakeBody(request: Request, blob: { put(input: Uint8Array): Prom
   if (!contentType.startsWith("multipart/form-data")) return textBody(request);
   const form = await request.formData();
   const result: Record<string, unknown> = {};
-  for (const field of ["name", "business_system_id", "repo_url", "local_folder", "file_ref"]) {
+  for (const field of ["name", "business_system_id", "repo_url", "local_folder", "file_ref", "requirements"]) {
     const value = form.get(field);
     if (typeof value === "string" && value.trim()) result[field] = value.trim();
   }
@@ -351,8 +351,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   };
   const mailboxRequests = new WeakSet<Request>();
   type MailboxTransaction = { store: AsyncBusinessStore; inboxId: string; afterCommit: Array<() => Promise<void> | void> };
-  const registerRepository = async (store: AsyncBusinessStore, { name, repoUrl, systemId }: Parameters<NonNullable<AsyncCoordinatorOptions["registerRepository"]>>[0]) => {
-    const intake = await store.onboardProject({ name, repoUrl, businessSystemId: systemId }, false);
+  const registerRepository = async (store: AsyncBusinessStore, { name, repoUrl, requirements, systemId }: Parameters<NonNullable<AsyncCoordinatorOptions["registerRepository"]>>[0]) => {
+    const intake = await store.onboardProject({ name, repoUrl, requirements, businessSystemId: systemId }, false);
     const project = intake?.project;
     return project?.businessSystemId ? { projectId: project.id, systemId: project.businessSystemId } : undefined;
   };
@@ -1430,9 +1430,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const localFolder = text(input.localFolder ?? input.local_folder);
         const fileRef = text(input.fileRef ?? input.file_ref);
         const fileRefs = [...stringRefs(input.file_refs), ...stringRefs(input.uploaded_file_refs)].filter((ref) => ref.trim());
-        if (!repoUrl && !localFolder && !fileRef && !fileRefs.length) return response({ error: "one project source is required" }, 400);
+        const requirements = text(input.requirements);
+        if (!repoUrl && !localFolder && !fileRef && !fileRefs.length && !requirements) return response({ error: "one project source or requirements is required" }, 400);
         const name = text(input.name ?? input.project_name) ?? repoUrl?.split("/").at(-1)?.replace(/\.git$/i, "") ?? "新项目";
-        const intake = await business.onboardProject({ name, businessSystemId, repoUrl, localFolder, fileRef, fileRefs });
+        const intake = await business.onboardProject({ name, businessSystemId, requirements, repoUrl, localFolder, fileRef, fileRefs });
         if (!intake) return response({ error: "business system was not found" }, 404);
         const configured = (await business.listHarnessProfiles()).some((profile) => profile.role === "foreman");
         dispatch("foreman", intake.envelope.id, business, dispatchers);

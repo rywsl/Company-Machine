@@ -96,7 +96,7 @@ const asyncOperatorProfileWithoutImage = (unit: BusinessUnit, profiles: readonly
       ?? (configured.length === 0 ? fallback.find((profile) => profile.id === `foreman:${normalized}` || profile.runtime.toLowerCase() === normalized) : undefined)
     : configured.length === 1 ? configured[0] : configured.length === 0 && fallback.length === 1 ? fallback[0] : undefined;
 };
-type ProjectIntakeInput = { name: string; businessSystemId?: string; repoUrl?: string; localFolder?: string; fileRef?: string; fileRefs?: string[] };
+type ProjectIntakeInput = { name: string; businessSystemId?: string; requirements?: string; repoUrl?: string; localFolder?: string; fileRef?: string; fileRefs?: string[] };
 const dueDelivery = "((status='queued' AND (next_attempt_at IS NULL OR next_attempt_at<=?)) OR (status='delivering' AND (claim_until IS NULL OR claim_until<=?)))";
 
 function businessGraph(value: unknown) {
@@ -1026,7 +1026,8 @@ export class AsyncBusinessStore {
   private async insertIntake(transaction: AsyncStateDatabase, input: ProjectIntakeInput): Promise<Project> {
     const timestamp = this.timestamp();
     const project: Project = {
-      id: this.uuid(), businessSystemId: input.businessSystemId, name: input.name, metadata: {},
+      id: this.uuid(), businessSystemId: input.businessSystemId, name: input.name,
+      metadata: input.requirements?.trim() ? { requirements: input.requirements.trim() } : {},
       createdAt: timestamp, updatedAt: timestamp, sources: [], secretRequests: [],
     };
     await transaction.query("INSERT INTO projects(id,business_system_id,name,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?)")
@@ -1092,7 +1093,7 @@ export class AsyncBusinessStore {
       await this.appendEventWith(transaction, "project.intake.created", { projectId: project.id, businessSystemId: system.id });
       if (!notify) return { project };
       const { envelope } = await this.insertForemanTalk(transaction, {
-        body: "项目「" + project.name + "」已提交。请识别项目、配置 Operator 与 Machine，并说明生产所需的项目资源。",
+        body: "项目「" + project.name + "」已提交。请识别项目、配置 Operator 与 Machine，并说明生产所需的项目资源。" + (input.requirements?.trim() ? " 业务需求：" + input.requirements.trim() : ""),
         metadata,
       });
       return { project, envelope };
