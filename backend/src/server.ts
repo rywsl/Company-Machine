@@ -188,7 +188,12 @@ function webReadScope(url: URL, principal: AuthPrincipal | undefined, store: Sql
 }
 
 function scopedTalkMessages(store: SqliteStore, limit: number, principal: AuthPrincipal | undefined, systems: Set<string> | undefined, filter: WebReadScope = {}) {
-  const messages = filter.systemId || filter.projectId ? store.listTalkMessages() : store.recentTalk(Math.max(limit * 4, limit));
+  // A scoped bootstrap only needs the latest conversation window. Reading the
+  // complete talk table here made opening a busy workarea scale with the full
+  // factory history instead of the requested page size.
+  const messages = filter.systemId || filter.projectId
+    ? store.listTalkMessages(Math.max(limit * 4, limit))
+    : store.recentTalk(Math.max(limit * 4, limit));
   if (!systems && !filter.systemId && !filter.projectId) return messages.slice(-limit);
   return messages.filter((message) => {
     const metadata = store.talkMessageMetadata(message.id);
@@ -484,10 +489,6 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     const health = await ensureRuntimeHealth();
     if (!health.available) throw new Error(`${provider} runtime unavailable: ${health.reason ?? "unknown"}`);
   };
-  // Warm the passive runtime probe while the server finishes its normal startup
-  // work. The first web bootstrap can then reuse the result instead of waiting
-  // for a cold Podman CLI invocation.
-  if (process.env.NODE_ENV !== "test") void runtimeHealth().catch(() => undefined);
   const verificationJobs = new Map<string, AbortController>();
   const databasePath = (path: string) => path === ":memory:" ? path : resolve(path);
   const registerRepository: RegisterRepository = ({ name, repoUrl, requirements, systemId }) => {
@@ -2625,13 +2626,16 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const cachedHealth = runtimeCache?.health;
       const runtimeChecking = !runtimeCache || store.clock.monotonic() - runtimeCache.at >= 5;
       const health = cachedHealth ?? { available: false, platform: "unknown", executable: provider, machine: null, rootless: null };
-      if (runtimeChecking) void warmRuntime();
+      if (runtimeChecking) setTimeout(() => { void warmRuntime(); }, 0);
       const eventCursor = store.latestEventSequence();
       const filter = webReadScope(url, principal, store);
       if (filter instanceof Response) return filter;
       const systems = visibleBusinessSystemIds(principal, store);
       const projects = webProjectIds(store, principal, systems, filter);
-      const factoryGraph = systems ? scopedFactoryGraph(graphProjection(store, "factory", null), systems) : await factoryGraphProjection(store, storageRoot);
+      const scopedFactory = filter.systemId ? new Set([filter.systemId]) : undefined;
+      const factoryGraph = scopedFactory
+        ? scopedFactoryGraph(graphProjection(store, "factory", null), scopedFactory)
+        : systems ? scopedFactoryGraph(graphProjection(store, "factory", null), systems) : await factoryGraphProjection(store, storageRoot);
       const foremanProfile = store.listHarnessProfiles().find((profile) => profile.role === "foreman");
       const talk = scopedTalkMessages(store, 80, principal, systems, filter);
       const foremanTurns = store.listForemanTurns(talk.map(({ id }) => id)).map((turn) => foreman.turnState(turn));
@@ -3448,6 +3452,17 @@ function webLogs(store: SqliteStore, limit: number, since?: number, visible?: (e
   if (visible || since !== undefined) {
     const events: Event[] = [];
     const pageSize = Math.max(limit, 100);
+    if (visible && since === undefined) {
+      let before: number | undefined;
+      while (events.length < limit) {
+        const page = store.recentEvents(pageSize, before);
+        if (!page.length) break;
+        events.unshift(...page.filter(visible));
+        if (page.length < pageSize) break;
+        before = page[0]!.seq;
+      }
+      return events.slice(-limit).map((event) => ({ id: event.id, seq: event.seq, cursor: String(event.seq), kind: event.type, at: event.createdAt, data: portableValue(event.data) }));
+    }
     let cursor = since ?? 0;
     while (true) {
       const page = store.eventsAfter(cursor, pageSize);
