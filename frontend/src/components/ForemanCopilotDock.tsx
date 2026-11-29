@@ -547,8 +547,7 @@ export function ForemanCopilotDock({
       )}
 
       <div className="talk-list" ref={talkListRef}>
-        {visibleTalk.length ? (
-          visibleTalk.map((item, index) => {
+        {visibleTalk.map((item, index) => {
             const human = item.role === "human" || item.role === "user";
             const historicalOrphan = item.metadata?.historical_orphan === true || item.metadata?.historicalOrphan === true;
             const inboxId = talkInboxId(item, turns);
@@ -645,7 +644,7 @@ export function ForemanCopilotDock({
                   />
                 ))}
 
-                {human && turn?.cancellable && (foremanTurnStatus[turn.status]?.rank ?? 2) < 2 && (
+                {human && turn && (foremanTurnStatus[turn.status]?.rank ?? 2) < 2 && (
                   <button
                     type="button"
                     className="text-button"
@@ -657,23 +656,7 @@ export function ForemanCopilotDock({
                 )}
               </div>
             );
-          })
-        ) : (
-          <div className="talk-empty">
-            <span className="signal good" />
-            <div>
-              <p>描述目标，或点击任意节点/产物/设置上的「@引用」，厂长会自动装配并推进。</p>
-              <div className="quick-intent-chips">
-                <button type="button" className="chip-button" onClick={() => setText("帮我检查当前工厂的环境依赖与缺失凭据，弹出卡片让我补充")}>
-                  检查缺失凭据并弹卡
-                </button>
-                <button type="button" className="chip-button" onClick={() => setText("帮我审查当前厂区的 Operator 绑定与 DAG 连接")}>
-                  审查当前厂区拓扑
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
+        })}
 
         {/* Render any open cards that aren't bound to a specific message turn so the user never misses a passive prompt */}
         {openCards
