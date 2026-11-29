@@ -273,6 +273,36 @@ describe("Bun business backend", () => {
     }
   });
 
+  test("artifact downloads infer PDF and HTML names when records omit file metadata", async () => {
+    const root = mkdtempSync(join(tmpdir(), "mao-artifact-download-names-"));
+    const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root, dispatchWork: false });
+    try {
+      const project = app.store.createIntake({ name: "Download names", skip_default_units: true });
+      const pdfBytes = new TextEncoder().encode("%PDF-1.7\nfixture PDF\n");
+      const htmlBytes = new TextEncoder().encode("<!doctype html><html><body>fixture</body></html>");
+      const pdfDigest = await app.storage.blob.put(pdfBytes);
+      const htmlDigest = await app.storage.blob.put(htmlBytes);
+      const pdf = app.store.addArtifact({ projectId: project.id, kind: "report", ref: "artifact://pdf", summary: "PDF", files: [{ ref: `cas://${pdfDigest}`, digest: pdfDigest }], metadata: {} });
+      const html = app.store.addArtifact({ projectId: project.id, kind: "report", ref: "artifact://html", summary: "HTML", files: [{ ref: `cas://${htmlDigest}`, digest: htmlDigest }], metadata: {} });
+      app.store.registerArtifactFiles(pdf.id, [{ position: 0, digest: pdfDigest, size: pdfBytes.length }]);
+      app.store.registerArtifactFiles(html.id, [{ position: 0, digest: htmlDigest, size: htmlBytes.length }]);
+      const fetchFile = (artifactId: string, digest: string) => app.fetch(new Request(`http://localhost/api/v1/projects/${project.id}/artifacts/${artifactId}/files/${digest}`));
+
+      const pdfResponse = await fetchFile(pdf.id, pdfDigest);
+      expect(pdfResponse.headers.get("content-type")).toBe("application/pdf");
+      expect(pdfResponse.headers.get("content-disposition")).toContain(".pdf");
+      expect(new Uint8Array(await pdfResponse.arrayBuffer())).toEqual(pdfBytes);
+
+      const htmlResponse = await fetchFile(html.id, htmlDigest);
+      expect(htmlResponse.headers.get("content-type")).toBe("text/html");
+      expect(htmlResponse.headers.get("content-disposition")).toContain(".html");
+      expect(new Uint8Array(await htmlResponse.arrayBuffer())).toEqual(htmlBytes);
+    } finally {
+      app.stop();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   test("projects factory graph summaries while preserving the authored DAG on the full business API", async () => {
     const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false, clock: new FakeClock() });
     try {
