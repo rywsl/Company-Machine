@@ -9,7 +9,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { RandomIds, canonicalBytes, digestBytes, type Clock } from "./legacy/foundation";
 import { fileDownloadName, mediaTypeOf, Warehouse } from "./legacy/warehouse";
-import type { Artifact, BusinessConversion, BusinessSystem, Event, HarnessProfile, OperatorSignalKind, OperatorSignalSeverity, TalkMessage } from "./models";
+import type { Artifact, BusinessConversion, BusinessSystem, Event, HarnessProfile, OperatorSignalKind, OperatorSignalSeverity, ProjectUpdate, TalkMessage } from "./models";
 import type { RuntimeHealth } from "../runtime/podman";
 import { selectedContainerProvider } from "../runtime/selected";
 import { LocalSecretProvider, ProviderError, SqliteStateProvider, type StorageProviders } from "./storage";
@@ -1582,6 +1582,57 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (request.method === "POST" && deliveryMatch[2] === "cancel") return response(deliveries.cancel(id));
     }
     if (url.pathname === "/api/v1/projects" && request.method === "GET") return response(store.listProjects().map(publicProject));
+    const projectMatch = url.pathname.match(/^\/api\/v1\/projects\/([^/]+)$/);
+    if (projectMatch && (request.method === "GET" || request.method === "PATCH")) {
+      const projectId = decodeURIComponent(projectMatch[1]);
+      const project = store.getProject(projectId);
+      if (!project) return response({ error: "project was not found" }, 404);
+      if (principal?.scoped && !canAccessProject(principal, store, projectId)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该项目权限" }, 403);
+      if (request.method === "GET") return response(publicProject(project));
+      if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以编辑项目来源" }, 403);
+      const body = await readJson(request);
+      const update: ProjectUpdate = {};
+      if (body.name !== undefined) {
+        if (typeof body.name !== "string" || !body.name.trim() || body.name.trim().length > 200) return response({ error: "name must be a non-empty string up to 200 characters" }, 400);
+        update.name = redactText(body.name.trim());
+      }
+      if (body.requirements !== undefined) {
+        if (body.requirements !== null && (typeof body.requirements !== "string" || body.requirements.length > 20000)) return response({ error: "requirements must be a string up to 20000 characters" }, 400);
+        update.requirements = body.requirements === null ? null : redactText(body.requirements.trim());
+      }
+      if (body.sources !== undefined) {
+        if (!Array.isArray(body.sources)) return response({ error: "sources must be an array" }, 400);
+        const sourceIds = new Set(project.sources.map((source) => source.id));
+        const patches = [];
+        for (const item of body.sources) {
+          if (!item || typeof item !== "object" || typeof item.id !== "string" || !sourceIds.has(item.id)) return response({ error: "each source patch requires a source id from this project" }, 400);
+          const patch: { id: string; repoUrl?: string | null; fileRef?: string | null; metadata?: Record<string, unknown> } = { id: item.id };
+          if (item.repo_url !== undefined) {
+            if (item.repo_url !== null && (!repositoryReference(item.repo_url, "intake") || typeof item.repo_url !== "string")) return response({ error: "source repository reference is invalid" }, 400);
+            patch.repoUrl = item.repo_url === null ? null : repositoryReference(item.repo_url, "intake");
+          }
+          if (item.file_ref !== undefined) {
+            if (item.file_ref !== null && (typeof item.file_ref !== "string" || !item.file_ref.trim() || /[\u0000-\u001f\u007f]/.test(item.file_ref) || /^(?:file|data|blob|javascript):/i.test(item.file_ref) || /^(?:[A-Za-z]:[\\/]|[\\/]{1,2})/.test(item.file_ref))) return response({ error: "source file reference is invalid" }, 400);
+            patch.fileRef = item.file_ref === null ? null : item.file_ref.trim();
+          }
+          if (item.metadata !== undefined) {
+            if (!item.metadata || typeof item.metadata !== "object" || Array.isArray(item.metadata)) return response({ error: "source metadata must be an object" }, 400);
+            patch.metadata = item.metadata as Record<string, unknown>;
+          }
+          patches.push(patch);
+        }
+        update.sources = patches;
+      }
+      try {
+        const updated = store.updateProject(projectId, update);
+        if (!updated) return response({ error: "project was not found" }, 404);
+        const visible = publicProject(updated);
+        events.publish("project.updated", visible);
+        return response(visible);
+      } catch (error) {
+        return response({ error: error instanceof Error ? error.message : "project update failed" }, 400);
+      }
+    }
     if (url.pathname === "/api/v1/projects/intake" && request.method === "POST") {
       if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以接收新项目" }, 403);
       let body: Record<string, any>;
@@ -2858,21 +2909,35 @@ function publicConversion(conversion: any) {
   };
 }
 
+function publicProjectSource(source: any) {
+  const { localFolder: _localFolder, fileRef, ...portableSource } = source;
+  return {
+    ...portableSource,
+    ...(fileRef === undefined ? {} : { fileRef: publicReference(fileRef) }),
+    repoUrl: repositoryReference(source.repoUrl),
+    metadata: portableValue(source.metadata ?? {}),
+  };
+}
+
+function publicProjectSourceDetails(project: any) {
+  if (!project) return undefined;
+  const metadata = portableValue(project.metadata ?? {}) as Record<string, unknown>;
+  return {
+    project_id: project.id,
+    project_name: project.name,
+    requirements: typeof metadata.requirements === "string" ? metadata.requirements : undefined,
+    metadata,
+    sources: Array.isArray(project.sources) ? project.sources.map(publicProjectSource) : [],
+    created_at: project.createdAt,
+    updated_at: project.updatedAt,
+  };
+}
+
 function publicProject(project: any) {
   return {
     ...project,
     metadata: portableValue(project.metadata ?? {}),
-    sources: Array.isArray(project.sources)
-      ? project.sources.map((source: any) => {
-        const { localFolder: _localFolder, fileRef, ...portableSource } = source;
-        return {
-          ...portableSource,
-          ...(fileRef === undefined ? {} : { fileRef: publicReference(fileRef) }),
-          repoUrl: repositoryReference(source.repoUrl),
-          metadata: portableValue(source.metadata ?? {}),
-        };
-      })
-      : [],
+    sources: Array.isArray(project.sources) ? project.sources.map(publicProjectSource) : [],
     secretRequests: Array.isArray(project.secretRequests)
       ? project.secretRequests.map((request: any) => {
         const { vaultRef: _vaultRef, ...publicRequest } = request;
@@ -3019,36 +3084,40 @@ function projectWebAssets(store: SqliteStore, records: Artifact[], archived: Art
   });
   const grants = new Map(store.artifactFileGrants(null, records.map(({ id }) => id))
     .map(({ artifactId, position, digest }) => [`${artifactId}:${position}`, digest]));
-  const business = records.map((record) => ({
-    id: record.id,
-    business_system_id: store.getProject(record.projectId)?.businessSystemId,
-    project_id: record.projectId,
-    type: record.kind,
-    record_type: record.recordType,
-    ref: record.ref,
-    title: record.title,
-    description: record.description,
-    summary: record.summary,
-    purpose: record.purpose,
-    status: record.status,
-    validation_epoch: validationEpoch(record),
-    files: (record.files ?? []).flatMap((file, position) => {
-      if (typeof file?.ref !== "string") return [];
-      const { ref, path, mediaType, digest } = file;
-      const trustedDigest = grants.get(`${record.id}:${position}`);
-      const download = trustedDigest
-        ? `/api/v1/projects/${encodeURIComponent(record.projectId)}/artifacts/${encodeURIComponent(record.id)}/files/${trustedDigest}`
-        : undefined;
-      return [{ ...publicArtifactFile({ ref, path, mediaType, digest }), download }];
-    }),
-    inputs: publicReferences(record.inputs),
-    outputs: publicReferences(record.outputs),
-    lineage: publicReferences(record.lineage),
-    sealed: ["sealed", "produced", "completed"].includes(record.status ?? ""),
-    expired: false,
-    created_at: record.createdAt,
-    source: { node: record.producer?.operator, run: typeof record.metadata.run_id === "string" ? record.metadata.run_id : undefined },
-  }));
+  const business = records.map((record) => {
+    const project = store.getProject(record.projectId);
+    return {
+      ...(record.kind === "project.source" ? { project_source: publicProjectSourceDetails(project) } : {}),
+      id: record.id,
+      business_system_id: project?.businessSystemId,
+      project_id: record.projectId,
+      type: record.kind,
+      record_type: record.recordType,
+      ref: record.ref,
+      title: record.kind === "project.source" && project?.name ? `${project.name} 项目来源` : record.title,
+      description: record.description,
+      summary: record.summary,
+      purpose: record.purpose,
+      status: record.status,
+      validation_epoch: validationEpoch(record),
+      files: (record.files ?? []).flatMap((file, position) => {
+        if (typeof file?.ref !== "string") return [];
+        const { ref, path, mediaType, digest } = file;
+        const trustedDigest = grants.get(`${record.id}:${position}`);
+        const download = trustedDigest
+          ? `/api/v1/projects/${encodeURIComponent(record.projectId)}/artifacts/${encodeURIComponent(record.id)}/files/${trustedDigest}`
+          : undefined;
+        return [{ ...publicArtifactFile({ ref, path, mediaType, digest }), download }];
+      }),
+      inputs: publicReferences(record.inputs),
+      outputs: publicReferences(record.outputs),
+      lineage: publicReferences(record.lineage),
+      sealed: ["sealed", "produced", "completed"].includes(record.status ?? ""),
+      expired: false,
+      created_at: record.createdAt,
+      source: { node: record.producer?.operator, run: typeof record.metadata.run_id === "string" ? record.metadata.run_id : undefined },
+    };
+  });
   return [...legacy, ...business];
 }
 
