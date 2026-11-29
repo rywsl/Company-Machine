@@ -2504,7 +2504,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const requestedImage = typeof body.image === "string" ? body.image.trim() : "";
       const executionMode = body.role === "foreman"
         ? body.execution_mode === "native_host" ? "native_host" : "trusted_container"
-        : process.env.NODE_ENV !== "test" ? "trusted_container" : "native_host";
+        : body.execution_mode === "native_host" ? "native_host" : process.env.NODE_ENV !== "test" ? "trusted_container" : "native_host";
       let image = requestedImage || (body.role === "foreman" && executionMode !== "native_host" ? defaultTrustedForemanImage() ?? "" : "");
       if (!image && executionMode === "trusted_container" && process.env.NODE_ENV !== "test") {
         try { image = await ensureManagedForemanImage(runtime as ContainerProvider, definition.id); }
@@ -2843,12 +2843,9 @@ async function publicProfileAsync(profile?: HarnessProfile, readSecret?: (ref: s
   const secretValue = secretRef && readSecret ? await readSecret(secretRef) : undefined;
   const apiKeyPreview = secretValue && secretValue.length > 6 ? `${secretValue.slice(0, 3)}***${secretValue.slice(-3)}` : secretValue ? "***" : undefined;
   const credential = await foremanCredentialAsync(profile, readSecret);
+  const localHarnessConfigured = profile.executionMode === "native_host"
+    && Boolean(resolveOfficialHarness(profile.runtime) && Bun.which(resolveHarnessExecutable(resolveOfficialHarness(profile.runtime)!)));
   const operatorSecretConfigured = profile.role === "operator" && Boolean(secretRef && readSecret && await readSecret(secretRef));
-  const configured = profile.role === "foreman"
-    ? profile.executionMode === "trusted_container"
-      ? Boolean(profile.image && credential)
-      : Boolean(credential || (!profile.image && resolveOfficialHarness(profile.runtime) && Bun.which(resolveHarnessExecutable(resolveOfficialHarness(profile.runtime)!))))
-    : operatorSecretConfigured;
   const foremanRuntime = profile.role === "foreman"
     ? profile.executionMode === "native_host"
       ? { state: "native_unverified", reason: "本机官方 Harness 的仓库脚本执行能力尚未验证" }
@@ -2869,7 +2866,8 @@ async function publicProfileAsync(profile?: HarnessProfile, readSecret?: (ref: s
     max_turns: profile.maxTurns ?? 20,
     max_attempts: profile.maxAttempts ?? 2,
     backoff_s: profile.backoffSeconds ?? 60,
-    api_key_configured: configured,
+    api_key_configured: profile.role === "foreman" ? Boolean(credential) : operatorSecretConfigured,
+    local_configured: localHarnessConfigured,
     ...(apiKeyPreview ? { api_key_preview: apiKeyPreview } : {}),
     ...(foremanRuntime ? { foreman_runtime: foremanRuntime, runtime_state: foremanRuntime.state, runtime_reason: foremanRuntime.reason } : {}),
     updated_at: profile.updatedAt,
