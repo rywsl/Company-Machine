@@ -354,14 +354,52 @@ async function downloadFile(path: string, name: string, fallback: string, showSe
   const encodedName = disposition.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
   const plainName = disposition.match(/filename="?([^";]+)"?/i)?.[1];
   const serverName = encodedName ? decodeURIComponent(encodedName) : plainName;
-  const href = URL.createObjectURL(await response.blob());
+  const blob = await response.blob();
+  const contentType = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
+  const downloadName = await completeDownloadName(name, serverName, contentType, blob);
+  const href = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = href;
-  link.download = /\.[a-z0-9]{1,12}$/i.test(name) ? name : serverName || name || "下载文件";
+  link.download = downloadName;
   document.body.append(link);
   link.click();
   link.remove();
   window.setTimeout(() => URL.revokeObjectURL(href), 30_000);
+}
+
+const DOWNLOAD_EXTENSION_BY_MEDIA_TYPE: Record<string, string> = {
+  "application/pdf": "pdf",
+  "text/html": "html",
+  "application/xhtml+xml": "html",
+  "application/json": "json",
+  "text/plain": "txt",
+  "text/markdown": "md",
+  "text/csv": "csv",
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/gif": "gif",
+  "image/svg+xml": "svg",
+  "video/mp4": "mp4",
+  "audio/mpeg": "mp3",
+};
+
+function hasFileExtension(name: string): boolean {
+  return /\.[a-z0-9]{1,12}$/i.test(name);
+}
+
+async function sniffDownloadExtension(blob: Blob): Promise<string | undefined> {
+  const bytes = new Uint8Array(await blob.slice(0, 1024).arrayBuffer());
+  if (bytes.length >= 5 && new TextDecoder().decode(bytes.subarray(0, 5)) === "%PDF-") return "pdf";
+  const text = new TextDecoder().decode(bytes).replace(/^\uFEFF/, "").trimStart();
+  if (/^<!doctype\s+html(?:\s|>)/i.test(text) || /^<html(?:\s|>)/i.test(text)) return "html";
+  return undefined;
+}
+
+async function completeDownloadName(name: string, serverName: string | undefined, contentType: string | undefined, blob: Blob): Promise<string> {
+  const candidate = hasFileExtension(name) ? name : serverName || name || "下载文件";
+  if (hasFileExtension(candidate)) return candidate;
+  const extension = (contentType && DOWNLOAD_EXTENSION_BY_MEDIA_TYPE[contentType]) ?? await sniffDownloadExtension(blob);
+  return extension ? `${candidate}.${extension}` : candidate;
 }
 
 export const downloadAssetFile = (path: string, name: string) => downloadFile(path, name, "无法下载资产文件");

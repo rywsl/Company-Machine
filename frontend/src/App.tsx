@@ -3518,7 +3518,10 @@ function AssetFiles({ files, relatedAssets = [] }: { files: NonNullable<AssetRec
   const addDownloadableFile = (file: NonNullable<AssetRecord["files"]>[number], index: number) => {
     const name = assetFileName(file, index);
     const url = file.download && artifactFileDownload.test(file.download) ? file.download : undefined;
-    if (url) downloadableFiles.set(name, url);
+    if (!url) return;
+    downloadableFiles.set(name, url);
+    const rawPath = file.path && !file.path.includes("://") ? file.path.replaceAll("\\", "/").split("/").at(-1)?.trim() : undefined;
+    if (rawPath && rawPath !== name) downloadableFiles.set(rawPath, url);
   };
   files.forEach((file, index) => {
     addDownloadableFile(file, index);
