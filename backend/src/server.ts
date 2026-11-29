@@ -1477,6 +1477,28 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       events.publish("business-unit.binding.changed", { unitId, binding });
       return response({ unit: publicUnit(updated), binding });
     }
+    const scriptMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/units\/([^/]+)\/script$/);
+    if (scriptMatch && request.method === "GET") {
+      const unit = store.getBusinessUnit(decodeURIComponent(scriptMatch[2]));
+      if (!unit || unit.businessSystemId !== decodeURIComponent(scriptMatch[1]) || unit.kind !== "operator") return response({ error: "找不到此业务系统的 Operator" }, 404);
+      return response({ unit: publicUnit(unit), script: unit.metadata.script });
+    }
+    if (scriptMatch && request.method === "PATCH") {
+      if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以更新脚本 Operator" }, 403);
+      const input = await readJson(request);
+      if (input.language !== undefined && input.language !== "javascript") return response({ error: "script language must be javascript" }, 400);
+      if (typeof input.source !== "string" || !input.source.trim() || input.source.length > 200_000) return response({ error: "script source must be a non-empty JavaScript string up to 200000 characters" }, 400);
+      let systemId: string;
+      let unitId: string;
+      try {
+        systemId = decodeURIComponent(scriptMatch[1]);
+        unitId = decodeURIComponent(scriptMatch[2]);
+      } catch { return response({ error: "业务系统或 Operator 标识无效" }, 400); }
+      const updated = store.updateBusinessUnitScript(systemId, unitId, input.source, "foreman");
+      if (!updated) return response({ error: "找不到此业务系统的 Operator" }, 404);
+      events.publish("business-unit.script.changed", { unitId: updated.id, businessSystemId: updated.businessSystemId, projectId: updated.projectId });
+      return response({ unit: publicUnit(updated), script: updated.metadata.script });
+    }
     const runsMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/runs$/);
     if (runsMatch && request.method === "GET") {
       if (!store.getBusinessSystem(runsMatch[1])) return response({ error: "business system was not found" }, 404);
@@ -3445,7 +3467,7 @@ function graphProjection(store: SqliteStore, scope: string, workarea: string | n
       label: released && typeof saved?.label === "string" ? redactText(saved.label) : unit.kind === "operator" ? "Operator" : unit.name,
       position: unitPosition(unit),
       status: unit.status === "pending" ? "waiting" : unit.status,
-      metadata: { project: unit.name, harness: unit.harnessRuntime, model: unit.model, source_kind: unit.metadata.source_kind },
+      metadata: { ...(portableValue(unit.metadata ?? {}) as Record<string, unknown>), project: unit.name, harness: unit.harnessRuntime, model: unit.model, source_kind: unit.metadata.source_kind },
       ...(unit.kind === "operator" ? { operatorBinding: operatorBindingView(unit, profiles) } : {}),
       };
     }) : selectedProjects.flatMap((project, index) => [

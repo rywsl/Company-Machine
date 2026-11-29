@@ -1043,10 +1043,29 @@ export class SqliteStore {
 
   updateOperatorBinding(businessSystemId: string, id: string, binding: OperatorBinding): BusinessUnit | undefined {
     const timestamp = this.timestamp();
-    this.db.query("UPDATE business_units SET harness_runtime=?, model=?, updated_at=? WHERE id=? AND business_system_id=? AND kind='operator'")
-      .run(binding.harnessRuntime, binding.model ?? null, timestamp, id, businessSystemId);
+    const current = this.db.query("SELECT metadata FROM business_units WHERE id=? AND business_system_id=? AND kind='operator'").get(id, businessSystemId) as { metadata?: string } | undefined;
+    if (!current) return undefined;
+    const metadata = { ...parseJson(current.metadata), operator_mode: "harness" };
+    this.db.query("UPDATE business_units SET harness_runtime=?, model=?, metadata=?, updated_at=? WHERE id=? AND business_system_id=? AND kind='operator'")
+      .run(binding.harnessRuntime, binding.model ?? null, json(metadata), timestamp, id, businessSystemId);
     const row = this.db.query("SELECT * FROM business_units WHERE id=? AND business_system_id=? AND kind='operator'").get(id, businessSystemId);
     return row ? this.businessUnitFromRow(row) : undefined;
+  }
+
+  updateBusinessUnitScript(businessSystemId: string, id: string, source: string, updatedBy = "foreman"): BusinessUnit | undefined {
+    return this.db.transaction(() => {
+      const current = this.db.query("SELECT * FROM business_units WHERE id=? AND business_system_id=? AND kind='operator'").get(id, businessSystemId) as any;
+      if (!current) return undefined;
+      const timestamp = this.timestamp();
+      const metadata = redactStoredValue({
+        ...parseJson(current.metadata),
+        operator_mode: "script",
+        script: { language: "javascript", source, updated_at: timestamp, updated_by: updatedBy },
+      }) as Record<string, unknown>;
+      this.db.query("UPDATE business_units SET metadata=?, updated_at=? WHERE id=? AND business_system_id=? AND kind='operator'")
+        .run(json(metadata), timestamp, id, businessSystemId);
+      return this.businessUnitFromRow(this.db.query("SELECT * FROM business_units WHERE id=? AND business_system_id=? AND kind='operator'").get(id, businessSystemId));
+    }).immediate();
   }
 
   findBusinessRun(input: { businessSystemId: string; externalId?: string; idempotencyKey?: string }): BusinessRun | undefined {

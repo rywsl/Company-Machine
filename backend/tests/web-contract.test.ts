@@ -55,6 +55,25 @@ test("workareas can be disabled and hidden without deleting their audit scope", 
   } finally { app.stop(); }
 });
 
+test("script Operators are readable in the workarea and writable only through the Foreman script route", async () => {
+  const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false });
+  try {
+    const system = app.store.createBusinessSystem({ name: "Script settings" });
+    const project = app.store.createIntake({ business_system_id: system.id, name: "Script project", skip_default_units: true });
+    const unit = app.store.createBusinessUnit({ id: `${project.id}:operator`, businessSystemId: system.id, projectId: project.id, kind: "operator", name: "Script Operator", status: "pending", metadata: {} });
+    const source = "console.log(JSON.stringify({type: 'mao.record'}));";
+    const response = await app.fetch(new Request(`http://localhost/api/v1/business-systems/${system.id}/units/${unit.id}/script`, {
+      method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ language: "javascript", source }),
+    }));
+    expect(response.status).toBe(200);
+    const units = await (await app.fetch(new Request(`http://localhost/api/v1/business-systems/${system.id}/units`))).json() as Array<{ id: string; metadata: Record<string, any> }>;
+    expect(units.find(({ id }) => id === unit.id)?.metadata).toMatchObject({ operator_mode: "script", script: { language: "javascript", source } });
+    expect((await app.fetch(new Request(`http://localhost/api/v1/business-systems/${system.id}/units/${unit.id}/script`, {
+      method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ language: "python", source }),
+    }))).status).toBe(400);
+  } finally { app.stop(); }
+});
+
 test("local web graph releases publish, reject stale drafts, and roll back without changing prior runs", async () => {
   const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false });
   try {

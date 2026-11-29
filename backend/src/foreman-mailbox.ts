@@ -18,6 +18,7 @@ export const foremanMailboxContract = [
   "business.graph.release.publish 使用 systemId、releaseId 和可选 expectedInputChanges。business.graph.release.rollback 使用 systemId 和 releaseId。business.graph.release.shadow 使用 systemId 和 releaseId 运行声明的离线影子验证。",
   "普通对话可用 project.register 登记仓库，传入 repoUrl 和可选 name，也可以传 requirements 创建无来源项目。提供当前轮可见的 systemId 把项目添加到该业务系统，省略时新建业务系统。响应提供 projectId 和 systemId，后续操作直接使用这些 ID。",
   "business.bind 使用 systemId、unitId、harness 和可选 model。",
+  "business.script.get 使用 systemId 和 unitId 读取 JavaScript Operator 脚本。business.script.update 使用 systemId、unitId 和 source 更新脚本。脚本修改只能通过厂长邮箱完成，语言固定为 JavaScript。",
   "business.artifact 使用 projectId、kind、ref、summary 和可选的 recordType、files。files 只含文件引用。",
   "business.conversion 使用 systemId、kind、summary 和可选 inputs、outputs。business.conversions 读取转换状态。business.runs 读取运行和 Operator 状态。business.artifacts 与 business.materials 读取业务记录。business.run 使用 systemId 和可选 inputs。",
   "同一轮重试业务写操作时复用原请求 id 和参数。执行另一项操作时使用新 id。",
@@ -173,6 +174,13 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
     const hidden = args.hidden;
     if ((status !== undefined && status !== "active" && status !== "disabled" && status !== "archived") || (hidden !== undefined && typeof hidden !== "boolean") || (status === undefined && hidden === undefined)) return;
     return { method: "PATCH", path, body: { ...(status === undefined ? {} : { status }), ...(hidden === undefined ? {} : { hidden }) } };
+  }
+  if (op === "business.script.get" || op === "business.script.update") {
+    if (!identifier(unitId)) return;
+    const unitPath = path + "/units/" + encodeURIComponent(unitId) + "/script";
+    if (op === "business.script.get") return { method: "GET", path: unitPath };
+    if (typeof args.source !== "string" || !args.source.trim() || args.source.length > 200_000) return;
+    return { method: "PATCH", path: unitPath, body: { language: "javascript", source: args.source } };
   }
   if (op === "business.improvements") return { method: "GET", path: path + "/improvements" };
   if (op === "business.revisions") return { method: "GET", path: path + "/runtime/revisions" };
@@ -338,6 +346,16 @@ function reported(op: string, value: unknown): unknown {
       hidden: value.hidden === true || value.status === "archived" || metadata.hidden === true,
       disabled: value.disabled === true || value.status === "disabled" || value.status === "archived",
     };
+  }
+  if (op === "business.script.get") {
+    const unit = object(value.unit) ? value.unit : value;
+    const script = object(value.script) ? value.script : object(unit.metadata) && object(unit.metadata.script) ? unit.metadata.script : undefined;
+    return { id: unit.id, language: script?.language, source: script?.source, updated_at: script?.updated_at };
+  }
+  if (op === "business.script.update") {
+    const unit = object(value.unit) ? value.unit : value;
+    const script = object(value.script) ? value.script : object(unit.metadata) && object(unit.metadata.script) ? unit.metadata.script : undefined;
+    return { id: unit.id, status: unit.status, language: script?.language, updated_at: script?.updated_at };
   }
   if (op === "business.bind" && object(value.unit) && object(value.binding)) {
     return { id: value.unit.id, harness: value.binding.harnessRuntime, model: value.binding.model };

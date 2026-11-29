@@ -31,6 +31,30 @@ function processForForemanSignal(): OfficialProcess {
 }
 
 describe("Bun business execution loop", () => {
+  test("runs a pure JavaScript Operator through Bun and publishes its records", async () => {
+    const root = mkdtempSync(join(tmpdir(), "mao-script-operator-"));
+    const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root, dispatchWork: false });
+    try {
+      const system = app.store.createBusinessSystem({ name: "Script workarea" });
+      const project = app.store.createIntake({ name: "Script project", business_system_id: system.id, skip_default_units: true });
+      const unit = app.store.createBusinessUnit({ id: `${project.id}:operator`, businessSystemId: system.id, projectId: project.id, kind: "operator", name: "Script Operator", status: "pending", metadata: {} });
+      app.store.updateBusinessUnitScript(system.id, unit.id, [
+        "const input = await Bun.file(process.env.MAO_SCRIPT_INPUT_FILE).text();",
+        "const context = JSON.parse(input);",
+        "console.log(JSON.stringify({ type: 'mao.record', record_type: 'material', kind: 'script.result', ref: 'material://script-result', summary: `脚本收到 ${context.runId}`, files: [] }));",
+      ].join("\n"));
+      const run = app.store.createBusinessRun(system.id)!;
+      const unitRun = app.store.listUnitRuns(run.id)[0];
+      await app.operator.dispatch(run.id, unitRun.id);
+      expect(app.store.getUnitRun(run.id, unitRun.id)?.status).toBe("completed");
+      expect(app.store.listArtifacts(project.id)).toHaveLength(1);
+      expect(app.store.listArtifacts(project.id)[0].producer?.harness).toBe("bun-script");
+    } finally {
+      await app.stop();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   test("publishes staged Operator bytes and grants them to the dependent Operator and UI", async () => {
     const root = mkdtempSync(join(tmpdir(), "mao-material-handoff-"));
     const bytes = Uint8Array.from([0, 7, 128, 255, 13]);
