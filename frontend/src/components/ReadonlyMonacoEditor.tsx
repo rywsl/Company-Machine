@@ -12,6 +12,7 @@ export function ReadonlyMonacoEditor({ value, ariaLabel = "JavaScript 脚本" }:
     editor.current = monaco.editor.create(container.current, {
       model,
       ariaLabel,
+      theme: "vs-dark",
       readOnly: true,
       domReadOnly: true,
       automaticLayout: true,
