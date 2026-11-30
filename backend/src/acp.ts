@@ -19,7 +19,7 @@ export type AcpInput = {
 };
 
 export type AcpSpawn = (argv: string[], options: Pick<HarnessSessionRequest, "cwd" | "containerImage" | "deepSeekOperatorCheckpoint" | "pullPolicy" | "network" | "egressBaseUrl" | "egressScope" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "foremanHome" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts">
-  & { env: Record<string, string>; stdout: "pipe"; stdin: "pipe"; objectiveWorkerMailbox?: string; runtimeId?: string }) => AcpProcess | Promise<AcpProcess>;
+  & { env: Record<string, string>; stdout: "pipe"; stdin: "pipe"; objectiveWorkerMailbox?: string; runtimeId?: string; zcodeModel?: string }) => AcpProcess | Promise<AcpProcess>;
 
 const PROMPT_ID = 3;
 const START_TIMEOUT_MS = 30_000;
@@ -125,7 +125,7 @@ function optionValues(options: unknown): string[] {
 
 function modelKey(value: string): string {
   const unqualified = modelParts(value)[1];
-  return unqualified.toLowerCase().replace(/-v\d+(?:\.\d+)?(?=-|$)/g, "");
+  return unqualified.toLowerCase().replace(/\[[^\]]+\]$/g, "").replace(/-v\d+(?:\.\d+)?(?=-|$)/g, "");
 }
 
 function modelVersion(value: string): string | undefined {
@@ -143,7 +143,7 @@ function modelParts(value: string): [string | undefined, string] {
   return separator < 0 ? [undefined, value] : [value.slice(0, separator), value.slice(separator + 2)];
 }
 
-function resolveRequestedModel(option: Record<string, unknown>, requested: string): string | undefined {
+function resolveRequestedModel(option: Record<string, unknown>, requested: string, preferredReasoning?: string): string | undefined {
   const values = optionValues(option.options);
   if (values.includes(requested)) return requested;
   const current = option.currentValue ?? option.current_value;
@@ -156,6 +156,13 @@ function resolveRequestedModel(option: Record<string, unknown>, requested: strin
     const candidateVersion = modelVersion(value);
     return modelKey(value) === modelKey(requested) && (!requestedVersion || !candidateVersion || requestedVersion === candidateVersion);
   });
+  if (matches.length > 1 && preferredReasoning) {
+    const preferred = matches.filter((value) => {
+      const suffix = value.match(/\[([^\]]+)\]$/)?.[1]?.toLowerCase();
+      return suffix === preferredReasoning.toLowerCase();
+    });
+    if (preferred.length === 1) return preferred[0];
+  }
   if (matches.length > 1 && typeof current === "string") {
     const provider = modelParts(current)[0];
     const preferred = matches.filter((value) => modelParts(value)[0] === provider);
@@ -358,7 +365,7 @@ class AcpSession implements HarnessSession {
     if (!option && request.requireModelSelection && !nativeModel) {
       throw new Error("此官方 Harness 未提供 ACP 模型选择");
     }
-    const selectedModel = option ? resolveRequestedModel(option, request.model) : undefined;
+    const selectedModel = option ? resolveRequestedModel(option, request.model, request.thinkingEffort) : undefined;
     if (option && ((option.currentValue ?? option.current_value) !== selectedModel || selectedModel === undefined)) {
       if (!selectedModel || (configuredModel && typeof option.id !== "string")) {
         const available = optionValues(option.options).slice(0, 12).join(",");
@@ -585,6 +592,7 @@ export class AcpTransport implements HarnessTransport {
     }
     const process = await this.spawn(command, {
       runtimeId: this.definition.id,
+      ...(this.definition.id === "zcode" ? { zcodeModel: request.model } : {}),
       cwd: request.cwd, env: launchEnv, stdout: "pipe", stdin: "pipe", containerImage: request.containerImage, network: request.network,
       pullPolicy: request.pullPolicy, deepSeekOperatorCheckpoint: request.deepSeekOperatorCheckpoint,
       egressBaseUrl: request.egressBaseUrl, egressScope: request.egressScope,

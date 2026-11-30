@@ -1096,7 +1096,7 @@ type TemporaryHarnessConfig = { env: Record<string, string>; piModelsFile?: stri
 
 function preparePiConfig(argv: readonly string[], options: Pick<SpawnOptions, "env" | "containerImage" | "network">): TemporaryHarnessConfig | undefined {
   const configuredBase = options.env.MAO_PI_BASE_URL;
-  if (!configuredBase || !/^pi(?:\.exe|\.cmd)?$/i.test(basename(argv[0] ?? ""))) return undefined;
+  if (!configuredBase || !/^(?:pi|openma-pi-acp)(?:\.exe|\.cmd)?$/i.test(basename(argv[0] ?? ""))) return undefined;
   const container = Boolean(options.containerImage);
   if (container && !supportsContainerMounts()) throw new Error(piContainerMountRequirement);
   if (!options.env.OPENAI_API_KEY) throw new Error("Pi Base URL profiles require an OpenAI-compatible API key");

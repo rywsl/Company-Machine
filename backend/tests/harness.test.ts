@@ -31,6 +31,7 @@ test("Harness endpoints reject credential-bearing query strings", () => {
   expect(() => harnessEndpointEnv(officialHarness("kimi-code")!, "https://provider.example/acp?credential=secret")).toThrow();
   expect(harnessEndpointEnv(officialHarness("claude-code")!, "https://provider.example/v1?tenant=mao")).toEqual({ ANTHROPIC_BASE_URL: "https://provider.example/v1?tenant=mao" });
   expect(harnessEndpointEnv(officialHarness("qwen-code")!, "https://provider.example/v1")).toEqual({ OPENAI_BASE_URL: "https://provider.example/v1" });
+  expect(harnessEndpointEnv(officialHarness("codex")!, "https://openai.createsis.cn")).toEqual({ OPENAI_BASE_URL: "https://openai.createsis.cn/v1" });
   expect(harnessEndpointEnv(officialHarness("kimi-code")!, "https://provider.example/coding/v1")).toEqual({
     KIMI_CODE_BASE_URL: "https://provider.example/coding/v1",
     KIMI_BASE_URL: "https://provider.example/coding/v1",
@@ -571,6 +572,23 @@ describe("official Harness boundary", () => {
     const session = await fixture.transport.start({ ...acpRequest, model: "deepseek-v4-flash", requireModelSelection: true });
     expect(fixture.writes[2]).toMatchObject({ method: "session/set_config_option",
       params: { sessionId: "session", configId: "backend-model", value: "deepseek-official::deepseek-flash" } });
+    await collectPrompt(session);
+  });
+
+  test("selects the requested reasoning variant when an ACP provider advertises suffixed models", async () => {
+    const definition = officialHarness("codex")!;
+    const option = {
+      id: "model", type: "select", category: "model", currentValue: "gpt-6.2-sol[low]",
+      options: [{ value: "gpt-6.2-sol[low]" }, { value: "gpt-6.2-sol[medium]" }, { value: "gpt-6.2-sol[high]" }],
+    };
+    const fixture = terminalFixture([
+      frame({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }),
+      frame({ jsonrpc: "2.0", id: 2, result: { sessionId: "codex-session", configOptions: [option] } }),
+      frame({ jsonrpc: "2.0", id: 4, result: { configOptions: [{ ...option, currentValue: "gpt-6.2-sol[medium]" }] } }),
+      frame({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } }),
+    ], false, definition);
+    const session = await fixture.transport.start({ ...acpRequest, model: "gpt-6.2-sol", thinkingEffort: "medium", requireModelSelection: true });
+    expect(fixture.writes[2]).toMatchObject({ method: "session/set_config_option", params: { value: "gpt-6.2-sol[medium]" } });
     await collectPrompt(session);
   });
 
