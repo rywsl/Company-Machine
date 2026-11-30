@@ -43,7 +43,7 @@ import { selectedContainerProvider } from "../runtime/selected";
 import type { ContainerProvider, RuntimeHealth } from "../runtime/podman";
 import { isDeploymentVaultReference } from "./vault";
 import { validateOperatorSandboxGrant } from "./runtime-revisions";
-import { defaultPlatformSettings, getActivePlatformSettings, mergePlatformSettings, setActivePlatformSettingsOverride, validatePlatformSettingsPatch, type PlatformSettingsPatch } from "./platform-settings";
+import { defaultPlatformSettings, getActivePlatformSettings, mergePlatformSettings, setActivePlatformSettingsOverride, stripRemovedPlatformSettings, validatePlatformSettingsPatch, type PlatformSettingsPatch } from "./platform-settings";
 import { evaluateMrlSandbox, inspectConstitutionSource, validateConstitutionMrl, writeConstitutionFile } from "./mrl-governance-api";
 import { buildConstitutionDraft } from "./constitution-draft";
 import { defaultTrustedForemanImage, HarnessImagePreparation, ensureManagedForemanImage, needsManagedImageUpgrade, trustedForemanImageProjection } from "./trusted-foreman-image";
@@ -310,7 +310,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   const graphShadowProvider = readGraphShadowProviderApproval((options.env ?? process.env).MAO_GRAPH_SHADOW_PROVIDER);
   const storePromise = openAsyncBusinessStore(storage, { graphShadowProvider }).then(async store => {
     const saved = await store.getPlatformRecord("platform_settings");
-    setActivePlatformSettingsOverride((saved?.value ?? {}) as PlatformSettingsPatch);
+    setActivePlatformSettingsOverride(stripRemovedPlatformSettings(saved?.value));
     if (process.env.NODE_ENV !== "test") {
       for (const profile of await store.listHarnessProfiles()) {
         if (needsManagedImageUpgrade(profile.runtime, profile.image, profile.verification)) {
@@ -519,7 +519,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
             const currentProfile = (await business.listHarnessProfiles()).find((item) => item.role === "foreman");
             if (!currentProfile || !isOfflineObjectiveProfile(currentProfile) || offlineObjectiveProfileDigest(currentProfile) !== request.foreman_profile_digest
               || !await objectiveEnabled()) throw new FactoryError("ASSET_CONTEXT_STALE", "目标收尾的 Foreman 配置已变化", { id: request.cycle_id });
-            const turn = new HarnessTurn(600);
+            const turn = new HarnessTurn();
             const cancel = () => { void turn.close(); };
             signal.addEventListener("abort", cancel, { once: true });
             try {
@@ -983,7 +983,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         ]);
         const constitution = asyncConstitutionProjection(asyncRoot);
         const storedPlatform = await business.getPlatformRecord("platform_settings");
-        const platformSettings = mergePlatformSettings(defaultPlatformSettings(), storedPlatform?.value as PlatformSettingsPatch | undefined, storedPlatform?.updatedAt);
+        const platformSettings = mergePlatformSettings(defaultPlatformSettings(), stripRemovedPlatformSettings(storedPlatform?.value), storedPlatform?.updatedAt);
         const allowedSystems = new Set(allSystems.map((system) => system.id));
         const factory = { ...factoryGraph, nodes: factoryGraph.nodes.filter((node) => allowedSystems.has(node.id)) };
         const runs = runGroups.flat();
@@ -1255,9 +1255,9 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const profile: HarnessProfile = {
           id: String(existing.id), runtime: String(existing.runtime), role: String(existing.role), baseUrl: String(existing.base_url ?? ""),
           model: String(existing.model ?? ""), mode: String(existing.mode ?? "session"), executionMode: existing.execution_mode === "trusted_container" ? "trusted_container" : "native_host",
-          sessionTimeoutSeconds: Number(existing.session_timeout_s ?? 600), thinkingEffort: typeof existing.thinking_effort === "string" ? existing.thinking_effort : undefined,
+          thinkingEffort: typeof existing.thinking_effort === "string" ? existing.thinking_effort : undefined,
           contextTokens: Number(existing.context_tokens ?? 256000), sessionBudgetUsd: Number(existing.session_budget_usd ?? 1), dailyBudgetUsd: Number(existing.daily_budget_usd ?? 10),
-          maxTurns: Number(existing.max_turns ?? 20), maxAttempts: Number(existing.max_attempts ?? 2), backoffSeconds: Number(existing.backoff_s ?? 60),
+          maxTurns: Number(existing.max_turns ?? 20),
           image: typeof existing.image === "string" ? existing.image : undefined, network: typeof existing.network === "string" ? existing.network : undefined,
           secretRef, verification: existing.verification && typeof existing.verification === "object" ? existing.verification as HarnessProfile["verification"] : undefined,
           updatedAt: String(existing.updated_at ?? ""),
@@ -2247,7 +2247,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const denied = roleDenied("foreman");
         if (denied) return denied;
         const stored = await business.getPlatformRecord("platform_settings");
-        const patch = (stored?.value ?? {}) as PlatformSettingsPatch;
+        const patch = stripRemovedPlatformSettings(stored?.value);
         setActivePlatformSettingsOverride(patch);
         return response(mergePlatformSettings(defaultPlatformSettings(env), patch, stored?.updatedAt));
       }
@@ -2262,8 +2262,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         } catch (error) {
           return response({ code: "PLATFORM_SETTINGS_INVALID", message: error instanceof Error ? error.message : "平台配置格式无效" }, 400);
         }
-        const existing = ((await business.getPlatformRecord("platform_settings"))?.value ?? {}) as PlatformSettingsPatch;
+        const existing = stripRemovedPlatformSettings((await business.getPlatformRecord("platform_settings"))?.value);
         const mergedPatch: PlatformSettingsPatch = {
+          uiLocale: validatedPatch.uiLocale ?? existing.uiLocale,
+          promptLocale: validatedPatch.promptLocale ?? existing.promptLocale,
           runtime: { ...(existing.runtime ?? {}), ...(validatedPatch.runtime ?? {}) },
           sandbox: { ...(existing.sandbox ?? {}), ...(validatedPatch.sandbox ?? {}) },
           acp: {

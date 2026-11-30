@@ -5,7 +5,7 @@
 
 ## 当前业务基座补充
 
-活动 Bun 业务 Operator 还通过 `backend/src/operator.ts` 运行官方 Harness。它与脚本 Operator 共用 `operator.signal` 文件邮箱，使用 `factoryctl ask --summary ...` 发送能力边界、权限、资源、失败和完成消息。消息只唤醒 Foreman，不创建人工审批或高风险通知。Machine 的内部工具组合和时序由 Operator 管理，业务 DAG 只保留最简 Machine、Operator 和物料关系。具体字段和生命周期见 `platform-contract.md` 与 `operator-signals.md`。
+活动 Bun 业务 Operator 还通过 `backend/src/operator.ts` 运行官方 Harness。它与脚本 Operator 共用 `operator.signal` 文件邮箱，使用 `factoryctl ask --summary ...` 发送能力边界、权限、资源、失败和完成消息。消息只唤醒 Foreman，不创建人工审批或高风险通知。Machine 的内部工具组合和时序由 Operator 管理，业务 产线 只保留最简 Machine、Operator 和物料关系。具体字段和生命周期见 `platform-contract.md` 与 `operator-signals.md`。
 
 普通异步 Operator 可以在业务工位的 `metadata.output_gate` 中声明输出 Gate。`kind` 是每个交付记录必须匹配的类型，`required_files` 可列出每个记录所需的暂存文件路径。运行使用冻结的工位配置。控制面在写入任何交付记录前验证整批产物的类型、当前业务系统可解析的输入和血缘，以及当前业务系统或本批交付物可解析的输出引用。所需文件通过现有暂存收取流程计算 CAS 摘要并登记授权。验证失败将工位标记为失败，后继自然按依赖状态阻塞。没有声明 Gate 的工位使用基本记录及暂存文件校验。验收用例见 `backend/tests/async-coordinators.test.ts`。
 

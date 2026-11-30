@@ -62,8 +62,7 @@ export class OfflineObjectiveWorkers {
       const claim = await dispatches.claim(snapshot, id, this.owner, leaseSeconds);
       if (!claim || this.closed) return;
       const { assignment } = claim;
-      const seconds = Math.min(600, Math.floor((Date.parse(claim.claim_until) - store.clock.now().getTime()) / 1000));
-      const turn = entry.turn = new HarnessTurn(Math.max(1, seconds));
+      const turn = entry.turn = new HarnessTurn();
       try {
         const profile = offlineObjectiveWorkerProfile(snapshot, assignment.worker);
         const task = canonicalJson({

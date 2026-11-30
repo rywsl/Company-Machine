@@ -85,17 +85,18 @@ import type {
   TalkMessage,
   ThemeMode,
 } from "./types";
+import { t, translateDom, type Locale } from "./i18n";
 
 type FlowNodeData = { source: GraphNode };
 type FlowNode = Node<FlowNodeData>;
 
 const LAYOUT_KEY = "mao-m18-web-layout";
-const NAV: Array<{ id: Page; label: string; hint: string; glyph: string }> = [
-  { id: "dashboard", label: "看板", hint: "工厂概况", glyph: "◉" },
-  { id: "compose", label: "编排", hint: "工厂与厂区", glyph: "⌘" },
-  { id: "assets", label: "资产", hint: "输入与输出", glyph: "◇" },
-  { id: "logs", label: "日志", hint: "运行与自治", glyph: "≡" },
-  { id: "settings", label: "设置", hint: "项目依赖配置", glyph: "⚙" },
+const NAV: Array<{ id: Page; key: "navDashboard" | "navCompose" | "navAssets" | "navLogs" | "navSettings"; hint: "dashboardHint" | "composeHint" | "assetsHint" | "logsHint" | "settingsHint"; glyph: string }> = [
+  { id: "dashboard", key: "navDashboard", hint: "dashboardHint", glyph: "◉" },
+  { id: "compose", key: "navCompose", hint: "composeHint", glyph: "⌘" },
+  { id: "assets", key: "navAssets", hint: "assetsHint", glyph: "◇" },
+  { id: "logs", key: "navLogs", hint: "logsHint", glyph: "≡" },
+  { id: "settings", key: "navSettings", hint: "settingsHint", glyph: "⚙" },
 ];
 const STATUS_LABELS: Record<string, string> = {
   connected: "在线",
@@ -289,6 +290,7 @@ function Sidebar({
   onNavigate,
   onToggleTheme,
   onToggleForeman,
+  locale,
 }: {
   open: boolean;
   docking?: boolean;
@@ -301,6 +303,7 @@ function Sidebar({
   onNavigate: (page: Page) => void;
   onToggleTheme: () => void;
   onToggleForeman: () => void;
+  locale: Locale;
 }): ReactElement {
   return (
     <aside className={`sidebar sidebar-${dock} ${open ? "is-open" : ""} ${docking ? "is-docking" : ""}`} aria-label="主导航">
@@ -323,8 +326,8 @@ function Sidebar({
           >
             <span className="nav-glyph">{item.glyph}</span>
             <span>
-              <strong>{item.label}</strong>
-              <small>{item.hint}</small>
+              <strong>{t(locale, item.key)}</strong>
+              <small>{t(locale, item.hint)}</small>
             </span>
             {item.id === "dashboard" && pendingCount > 0 && <span className="nav-badge warn">{pendingCount}</span>}
           </button>
@@ -946,11 +949,8 @@ type HarnessForm = {
   context: string;
   image: string;
   network: string;
-  session_timeout_s: string;
   session_budget_usd: string;
   daily_budget_usd: string;
-  max_attempts: string;
-  backoff_s: string;
   mode: string;
   execution_mode: string;
 };
@@ -975,11 +975,8 @@ function emptyHarnessForm(
     context: String(profile?.context ?? (role === "foreman" ? 500000 : 256000)),
     image: profile?.image ?? platformImage ?? "",
     network: profile?.network ?? (role === "foreman" ? "bridge" : "egress"),
-    session_timeout_s: String(profile?.session_timeout_s ?? shared?.session_timeout_s ?? 600),
     session_budget_usd: String(profile?.session_budget_usd ?? shared?.session_budget_usd ?? 1),
     daily_budget_usd: String(profile?.daily_budget_usd ?? shared?.daily_budget_usd ?? 10),
-    max_attempts: String(profile?.max_attempts ?? shared?.max_attempts ?? 2),
-    backoff_s: String(profile?.backoff_s ?? shared?.backoff_s ?? 60),
     mode: role === "foreman" ? (profile?.mode ?? "resident") : "session",
     execution_mode: profile?.execution_mode ?? "trusted_container",
   };
@@ -1123,11 +1120,8 @@ function HarnessConfigPanel({
         api_key: localMode ? undefined : newVaultKey.trim() || undefined,
         api_key_profile_id: localMode ? undefined : apiKeySource || undefined,
         context: Number(form.context),
-        session_timeout_s: Number(form.session_timeout_s),
         session_budget_usd: Number(form.session_budget_usd),
         daily_budget_usd: Number(form.daily_budget_usd),
-        max_attempts: Number(form.max_attempts),
-        backoff_s: Number(form.backoff_s),
       });
       setSavedProfile(result.profile);
       setSelectedProfile(result.profile.id);
@@ -1456,19 +1450,6 @@ function HarnessConfigPanel({
               </select>
             </label>
           </div>
-          {role !== "foreman" && (
-            <div className="config-grid">
-              <label className="config-field">
-                <span title="控制面等待当前会话结束的最长时间。">会话超时（秒）</span>
-                <input
-                  type="number"
-                  min="1"
-                  value={form.session_timeout_s}
-                  onChange={(event) => update("session_timeout_s", event.target.value)}
-                />
-              </label>
-            </div>
-          )}
           <div className="config-grid">
             <label className="config-field">
               <span title="单次会话允许使用的费用上限">单次会话预算</span>
@@ -1489,21 +1470,6 @@ function HarnessConfigPanel({
                 value={form.daily_budget_usd}
                 onChange={(event) => update("daily_budget_usd", event.target.value)}
               />
-            </label>
-          </div>
-          <div className="config-grid">
-            <label className="config-field">
-              <span title="失败后自动重试的次数">失败重试次数</span>
-              <input
-                type="number"
-                min="1"
-                value={form.max_attempts}
-                onChange={(event) => update("max_attempts", event.target.value)}
-              />
-            </label>
-            <label className="config-field">
-              <span title="两次自动重试之间等待的秒数">重试间隔（秒）</span>
-              <input type="number" min="0" value={form.backoff_s} onChange={(event) => update("backoff_s", event.target.value)} />
             </label>
           </div>
         </details>
@@ -2727,7 +2693,7 @@ function IntakePanel({
           <strong>{system.title}</strong>
         </div>
       )}
-      <p>提供一个来源，Foreman 会继续识别项目、创建 Machine、绑定 Operator 并搭建业务 DAG。</p>
+      <p>提供一个来源，Foreman 会继续识别项目、创建 Machine、绑定 Operator 并搭建业务产线。</p>
       <form className="intake-form" onSubmit={submit}>
         <label className="config-field">
           <span>项目名称</span>
@@ -3938,6 +3904,7 @@ export function App(): ReactElement {
   const [selected, setSelected] = useState<GraphNode | null>(null);
   const [layout, setLayout] = useState<LayoutState>(initialLayout.current);
   const [theme, setTheme] = useState<ThemeMode>(initialLayout.current.theme ?? "light");
+  const [locale, setLocale] = useState<Locale>((initialLayout.current.uiLocale ?? "zh-CN") as Locale);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [sidebarDocking, setSidebarDocking] = useState(false);
   const [sidebarDock, setSidebarDock] = useState<"left" | "right">(initialLayout.current.sidebarDock ?? "left");
@@ -3987,6 +3954,16 @@ export function App(): ReactElement {
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
   }, [theme]);
+
+  useEffect(() => {
+    const configured = bootstrap?.platform_settings?.uiLocale;
+    if (configured && configured !== locale) setLocale(configured);
+  }, [bootstrap?.platform_settings?.uiLocale, locale]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => translateDom(locale), 0);
+    return () => window.clearTimeout(timer);
+  }, [locale, page, settingsSection, bootstrap?.eventCursor, bootstrap?.logs.length]);
 
   useEffect(() => {
     if (connection !== "connected") {
@@ -4553,11 +4530,8 @@ export function App(): ReactElement {
       model: patch.model ?? current.model,
       thinking_effort: patch.thinking_effort ?? current.thinking_effort ?? "max",
       context: current.context,
-      session_timeout_s: current.session_timeout_s,
       session_budget_usd: current.session_budget_usd,
       daily_budget_usd: current.daily_budget_usd,
-      max_attempts: current.max_attempts,
-      backoff_s: current.backoff_s,
       mode: current.mode,
       execution_mode: executionMode,
       image: executionMode === "trusted_container" ? current.image : undefined,
@@ -4639,6 +4613,7 @@ export function App(): ReactElement {
         page={page}
         connection={connection}
         theme={theme}
+        locale={locale}
         pendingCount={pendingActionCount}
         onClose={() => setSidebarOpen(false)}
         onNavigate={navigate}
@@ -4737,6 +4712,8 @@ export function App(): ReactElement {
           <>
             <SettingsPage
               bootstrap={bootstrap}
+              locale={locale}
+              onLocaleChange={(next) => { setLocale(next); persistLayout({ ...layout, uiLocale: next }); }}
               initialSection={settingsSection}
               onRuntimeReady={retry}
               onConfigureForeman={openForemanConfig}

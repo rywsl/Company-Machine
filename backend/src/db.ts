@@ -8,7 +8,6 @@ import type { StateDatabase } from "./state-database";
 import { assertIdentifier, insertIgnore, upsert } from "./sql";
 import { randomUuid, SystemClock, type Clock } from "./legacy/foundation";
 import { hasTable, tableColumns } from "./legacy/schema";
-import { defaultSessionTimeoutSeconds, validSessionTimeout } from "./harness-turn";
 import type { OperatorBinding } from "./operator-binding";
 import type { UnitRunOwner } from "./unit-run-owner";
 import { businessGraphMaterialIdentity, businessGraphSampleLimit, businessGraphSampleRefs, businessGraphSampleRows, mergeBusinessGraphInputs, runBusinessGraphShadow, type BusinessGraphInputChange, type BusinessGraphShadowReport } from "./business-graph-shadow";
@@ -241,11 +240,9 @@ export class SqliteStore {
         id TEXT PRIMARY KEY, runtime TEXT NOT NULL, role TEXT NOT NULL, interface_type TEXT NOT NULL DEFAULT 'openai', base_url TEXT NOT NULL,
         model TEXT NOT NULL, mode TEXT NOT NULL, execution_mode TEXT, image TEXT, network TEXT, secret_ref TEXT,
         verification TEXT NOT NULL DEFAULT '{}', updated_at TEXT NOT NULL,
-        session_timeout_s INTEGER NOT NULL DEFAULT ${defaultSessionTimeoutSeconds},
         thinking_effort TEXT NOT NULL DEFAULT 'medium', context_tokens INTEGER NOT NULL DEFAULT 256000,
         session_budget_usd REAL NOT NULL DEFAULT 1, daily_budget_usd REAL NOT NULL DEFAULT 10,
-        max_turns INTEGER NOT NULL DEFAULT 20, max_attempts INTEGER NOT NULL DEFAULT 2,
-        backoff_s INTEGER NOT NULL DEFAULT 60
+        max_turns INTEGER NOT NULL DEFAULT 20
       );
       CREATE TABLE IF NOT EXISTS business_events (
         seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, type TEXT NOT NULL,
@@ -420,7 +417,6 @@ export class SqliteStore {
       }
       this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS business_conversions_identity ON business_conversions(identity_digest)");
     }).immediate();
-    this.addColumnIfMissing("harness_profiles", "session_timeout_s", `INTEGER NOT NULL DEFAULT ${defaultSessionTimeoutSeconds}`);
     this.addColumnIfMissing("harness_profiles", "thinking_effort", "TEXT NOT NULL DEFAULT 'medium'");
     const hadContextTokens = tableColumns(this.db, "harness_profiles").has("context_tokens");
     this.addColumnIfMissing("harness_profiles", "context_tokens", "INTEGER NOT NULL DEFAULT 256000");
@@ -428,10 +424,26 @@ export class SqliteStore {
     this.addColumnIfMissing("harness_profiles", "session_budget_usd", "REAL NOT NULL DEFAULT 1");
     this.addColumnIfMissing("harness_profiles", "daily_budget_usd", "REAL NOT NULL DEFAULT 10");
     this.addColumnIfMissing("harness_profiles", "max_turns", "INTEGER NOT NULL DEFAULT 20");
-    this.addColumnIfMissing("harness_profiles", "max_attempts", "INTEGER NOT NULL DEFAULT 2");
-    this.addColumnIfMissing("harness_profiles", "backoff_s", "INTEGER NOT NULL DEFAULT 60");
     this.addColumnIfMissing("harness_profiles", "execution_mode", "TEXT");
     this.addColumnIfMissing("harness_profiles", "interface_type", "TEXT NOT NULL DEFAULT 'openai'");
+    const harnessColumns = tableColumns(this.db, "harness_profiles");
+    if (["session_timeout_s", "max_attempts", "backoff_s"].some((column) => harnessColumns.has(column))) {
+      this.db.transaction(() => {
+        this.db.exec("ALTER TABLE harness_profiles RENAME TO harness_profiles_legacy");
+        this.db.exec(`CREATE TABLE harness_profiles (
+          id TEXT PRIMARY KEY, runtime TEXT NOT NULL, role TEXT NOT NULL, interface_type TEXT NOT NULL DEFAULT 'openai', base_url TEXT NOT NULL,
+          model TEXT NOT NULL, mode TEXT NOT NULL, execution_mode TEXT, image TEXT, network TEXT, secret_ref TEXT,
+          verification TEXT NOT NULL DEFAULT '{}', updated_at TEXT NOT NULL,
+          thinking_effort TEXT NOT NULL DEFAULT 'medium', context_tokens INTEGER NOT NULL DEFAULT 256000,
+          session_budget_usd REAL NOT NULL DEFAULT 1, daily_budget_usd REAL NOT NULL DEFAULT 10,
+          max_turns INTEGER NOT NULL DEFAULT 20
+        )`);
+        this.db.exec(`INSERT INTO harness_profiles (id,runtime,role,interface_type,base_url,model,mode,execution_mode,image,network,secret_ref,verification,updated_at,thinking_effort,context_tokens,session_budget_usd,daily_budget_usd,max_turns)
+          SELECT id,runtime,role,interface_type,base_url,model,mode,execution_mode,image,network,secret_ref,verification,updated_at,thinking_effort,context_tokens,session_budget_usd,daily_budget_usd,max_turns
+          FROM harness_profiles_legacy`);
+        this.db.exec("DROP TABLE harness_profiles_legacy");
+      }).immediate();
+    }
     this.db.query("UPDATE harness_profiles SET interface_type='anthropic' WHERE (runtime='claude-code' OR runtime LIKE '%claude%') AND (interface_type IS NULL OR interface_type='openai')").run();
     this.db.query("UPDATE harness_profiles SET interface_type='gemini' WHERE (runtime='antigravity-cli' OR runtime LIKE '%gemini%') AND (interface_type IS NULL OR interface_type='openai')").run();
     this.db.query("UPDATE harness_profiles SET execution_mode=CASE WHEN role='foreman' THEN 'trusted_container' ELSE 'native_host' END WHERE execution_mode IS NULL").run();
@@ -921,14 +933,11 @@ export class SqliteStore {
       model: row.model,
       mode: row.mode,
       executionMode: row.execution_mode === "trusted_container" || row.image ? "trusted_container" : "native_host",
-      sessionTimeoutSeconds: row.session_timeout_s,
       thinkingEffort: row.thinking_effort ?? (row.role === "foreman" ? "max" : "medium"),
       contextTokens: row.context_tokens ?? defaultContextTokens(row.role),
       sessionBudgetUsd: row.session_budget_usd ?? 1,
       dailyBudgetUsd: row.daily_budget_usd ?? 10,
       maxTurns: row.max_turns ?? 20,
-      maxAttempts: row.max_attempts ?? 2,
-      backoffSeconds: row.backoff_s ?? 60,
       image: row.image ?? undefined,
       network: row.network ?? undefined,
       secretRef: row.secret_ref ?? undefined,
@@ -937,33 +946,27 @@ export class SqliteStore {
     }));
   }
 
-  saveHarnessProfile(input: Omit<HarnessProfile, "updatedAt" | "id" | "sessionTimeoutSeconds"> & { id?: string; sessionTimeoutSeconds?: number }): HarnessProfile {
-    const timeout = input.sessionTimeoutSeconds;
-    if (timeout !== undefined && !validSessionTimeout(timeout)) throw new RangeError("invalid Harness session timeout");
+  saveHarnessProfile(input: Omit<HarnessProfile, "updatedAt" | "id"> & { id?: string }): HarnessProfile {
     const updatedAt = this.timestamp();
     const value = { ...input, id: input.id ?? `${input.role}:${input.runtime}`, updatedAt };
     const existing = this.db.query<any>("SELECT * FROM harness_profiles WHERE id=?").get(value.id);
     const effective = {
-      sessionTimeoutSeconds: timeout ?? existing?.session_timeout_s ?? defaultSessionTimeoutSeconds,
       thinkingEffort: value.thinkingEffort ?? existing?.thinking_effort ?? (value.role === "foreman" ? "max" : "medium"),
       contextTokens: value.contextTokens ?? existing?.context_tokens ?? defaultContextTokens(value.role),
       sessionBudgetUsd: value.sessionBudgetUsd ?? existing?.session_budget_usd ?? 1,
       dailyBudgetUsd: value.dailyBudgetUsd ?? existing?.daily_budget_usd ?? 10,
       maxTurns: value.maxTurns ?? existing?.max_turns ?? 20,
-      maxAttempts: value.maxAttempts ?? existing?.max_attempts ?? 2,
-      backoffSeconds: value.backoffSeconds ?? existing?.backoff_s ?? 60,
     };
     const interfaceType = value.interfaceType === "anthropic" || value.interfaceType === "gemini"
       ? value.interfaceType
       : existing?.interface_type === "anthropic" || existing?.interface_type === "gemini" ? existing.interface_type : "openai";
     const params = [value.runtime, value.role, interfaceType, value.baseUrl, value.model, value.mode, value.executionMode ?? "native_host", value.image ?? null,
-      value.network ?? null, value.secretRef ?? null, json(value.verification ?? {}), updatedAt, effective.sessionTimeoutSeconds,
-      effective.thinkingEffort, effective.contextTokens, effective.sessionBudgetUsd, effective.dailyBudgetUsd, effective.maxTurns,
-      effective.maxAttempts, effective.backoffSeconds, value.id];
+      value.network ?? null, value.secretRef ?? null, json(value.verification ?? {}), updatedAt,
+      effective.thinkingEffort, effective.contextTokens, effective.sessionBudgetUsd, effective.dailyBudgetUsd, effective.maxTurns, value.id];
     if (existing) {
-      this.db.query(`UPDATE harness_profiles SET runtime=?,role=?,interface_type=?,base_url=?,model=?,mode=?,execution_mode=?,image=?,network=?,secret_ref=?,verification=?,updated_at=?,session_timeout_s=?,thinking_effort=?,context_tokens=?,session_budget_usd=?,daily_budget_usd=?,max_turns=?,max_attempts=?,backoff_s=? WHERE id=?`).run(...params);
+      this.db.query(`UPDATE harness_profiles SET runtime=?,role=?,interface_type=?,base_url=?,model=?,mode=?,execution_mode=?,image=?,network=?,secret_ref=?,verification=?,updated_at=?,thinking_effort=?,context_tokens=?,session_budget_usd=?,daily_budget_usd=?,max_turns=? WHERE id=?`).run(...params);
     } else {
-      this.db.query(`INSERT INTO harness_profiles (runtime,role,interface_type,base_url,model,mode,execution_mode,image,network,secret_ref,verification,updated_at,session_timeout_s,thinking_effort,context_tokens,session_budget_usd,daily_budget_usd,max_turns,max_attempts,backoff_s,id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(...params);
+      this.db.query(`INSERT INTO harness_profiles (runtime,role,interface_type,base_url,model,mode,execution_mode,image,network,secret_ref,verification,updated_at,thinking_effort,context_tokens,session_budget_usd,daily_budget_usd,max_turns,id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(...params);
     }
     return { ...value, ...effective };
   }
@@ -1595,7 +1598,7 @@ export class SqliteStore {
     unit.inputs = inputs;
   }
 
-  /** Propagate terminal failures through the DAG so a run cannot stay running forever. */
+  /** Propagate terminal failures through the production line so a run cannot stay running forever. */
   private reconcileBlockedUnitRuns(run: BusinessRun, unitRuns: UnitRun[], successors: Map<string, UnitRun[]>): void {
     const blocked = unitRuns.filter((item) => item.status === "failed" || item.status === "blocked");
     const timestamp = this.timestamp();

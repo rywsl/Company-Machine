@@ -707,7 +707,7 @@ describe("Foreman official Harness dispatch", () => {
       expect(current.createdAt).toBe(futureDone.createdAt);
       expect(app.store.listQueuedForemanMessageIds()).toEqual([pending.id, current.id, future.id]);
       await app.foreman.dispatch(current.id);
-      const history = prompts[0].split("历史对话（上下文数据，请以当前来信为准）\n")[1]?.split("\n", 1)[0];
+      const history = prompts[0].match(/(?:历史对话[^\n]*|Conversation history[^\n]*)\n(.*?)\n\n/s)?.[1];
       expect(JSON.parse(history)).toEqual([
         { user: "前序二", foreman: "回复二" }, { user: "前序三", foreman: "回复三" },
         { user: long, foreman: long }, { user: "私有项目接入说明", foreman: "私有项目接入回复" },
@@ -831,7 +831,7 @@ describe("Foreman official Harness dispatch", () => {
       kill() {},
     }) } });
     try {
-      app.store.saveHarnessProfile({ runtime: "claude-code", role: "foreman", baseUrl: "", model: "fixture", mode: "session", sessionTimeoutSeconds: 1 });
+      app.store.saveHarnessProfile({ runtime: "claude-code", role: "foreman", baseUrl: "", model: "fixture", mode: "session" });
       const envelope = app.store.queueForemanMessage("turn-long", "执行长任务");
       await app.foreman.dispatch(envelope.id);
       expect(app.store.getForemanMessage(envelope.id)?.status).toBe("done");
@@ -1002,7 +1002,7 @@ describe("Foreman official Harness dispatch", () => {
     }
   });
 
-  test("falls back to bounded history when an official resume cursor is rejected", async () => {
+  test("surfaces a rejected official resume cursor without an automatic fallback", async () => {
     const calls: string[][] = [];
     const sessionId = "resume-session-1";
     const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false, foreman: { spawn: (argv) => {
@@ -1026,13 +1026,11 @@ describe("Foreman official Harness dispatch", () => {
 
       const second = queue("继续初始上下文");
       await app.foreman.dispatch(second.id);
-      expect(calls).toHaveLength(3);
+      expect(calls).toHaveLength(2);
       expect(calls[1].slice(0, 3)).toEqual(["codex", "exec", "resume"]);
       expect(calls[1]).toContain(sessionId);
-      expect(calls[2]).not.toContain("resume");
-      expect(calls[2].at(-1)).toContain("建立初始上下文");
-      expect(app.store.foremanSession(profile.id)).toBe("fresh-session");
-      expect(app.store.getForemanMessage(second.id)?.status).toBe("done");
+      expect(app.store.foremanSession(profile.id)).toBe(sessionId);
+      expect(app.store.getForemanMessage(second.id)?.status).toBe("failed");
     } finally {
       await app.foreman.close();
       app.stop();
@@ -1064,7 +1062,7 @@ describe("Foreman official Harness dispatch", () => {
     }
   });
 
-  test("rolls back a Foreman reply and native session if persisting completion fails", async () => {
+  test("retains the official session cursor if persisting completion fails", async () => {
     const sessionId = "a9919900-0000-4111-9111-200000000000";
     const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false, foreman: {
       spawn: () => fakeProcess([
@@ -1087,7 +1085,7 @@ describe("Foreman official Harness dispatch", () => {
       `);
       await app.foreman.dispatch(first.id);
       expect(app.store.getForemanMessage(first.id)?.status).toBe("failed");
-      expect(app.store.foremanSession(profile.id)).toBe("previous-session");
+      expect(app.store.foremanSession(profile.id)).toBe(sessionId);
       expect(app.store.listTalkMessages()).toEqual([]);
       expect(app.events.after().map(({ type }) => type)).not.toContain("talk.foreman.replied");
       expect(terminalEvents).toEqual([]);

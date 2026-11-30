@@ -26,7 +26,6 @@ import { OperatorCoordinator, projectCredentialName, type OperatorCoordinatorOpt
 import { operatorBindingView, parseOperatorBinding, resolveOperatorBinding } from "./operator-binding";
 import { foremanContainerNetwork, harnessControlPlaneRoot, harnessEndpointEnv, harnessCatalog, officialHarness, supportsContainerMounts, type OfficialSpawn } from "./harness";
 import type { AcpSpawn } from "./acp";
-import { validSessionTimeout } from "./harness-turn";
 import { ensureHarnessAdapter } from "./harness-adapters";
 import { captureBusinessKernel, kernelRunMetadata, loadBusinessKernel, materializeBusinessKernel } from "./business-kernel-bridge";
 import { createBusinessKernelExecution } from "./business-kernel-bridge";
@@ -42,7 +41,7 @@ import { IngressService } from "./ingress";
 import { DeliveryWebhookManager, DELIVERY_EVENT_TYPES, type DeliveryAuthKind, type DeliveryEventType } from "./delivery-webhooks";
 import { foremanUnavailableGraceSeconds, validateHumanActionAnswer } from "./human-action-cards";
 import { runProjectSecretValidator } from "./secret-validator";
-import { defaultPlatformSettings, getActivePlatformSettings, mergePlatformSettings, setActivePlatformSettingsOverride, validatePlatformSettingsPatch, type PlatformSettingsPatch } from "./platform-settings";
+import { defaultPlatformSettings, getActivePlatformSettings, mergePlatformSettings, setActivePlatformSettingsOverride, stripRemovedPlatformSettings, validatePlatformSettingsPatch, type PlatformSettingsPatch } from "./platform-settings";
 import { evaluateMrlSandbox, inspectConstitutionSource, validateConstitutionMrl, writeConstitutionFile } from "./mrl-governance-api";
 import { buildConstitutionDraft } from "./constitution-draft";
 import { buildWebMentionTree } from "./web-mentions";
@@ -407,7 +406,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   const runtimeRevisions = new RuntimeRevisionStore(store);
   const readPlatformSettings = () => {
     const saved = store.getPlatformRecord("platform_settings");
-    const patch = (saved?.value ?? {}) as PlatformSettingsPatch;
+    const patch = stripRemovedPlatformSettings(saved?.value);
     setActivePlatformSettingsOverride(patch);
     return mergePlatformSettings(defaultPlatformSettings(), patch, saved?.updatedAt);
   };
@@ -1207,7 +1206,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     }
     if (graphMatch && request.method === "POST") {
       if (principal?.scoped && !canAccessBusinessSystem(principal, store, graphMatch[1])) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
-      if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以更新业务 DAG" }, 403);
+      if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以更新业务产线" }, 403);
       const body = await readJson(request);
       if (!body.graph || typeof body.graph !== "object") return response({ error: "graph is required" }, 400);
       const graphError = validateBusinessGraph(store, graphMatch[1], body.graph);
@@ -1728,7 +1727,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
           systemId = createdSystem.id;
         } else if (!store.getBusinessSystem(systemId)) return undefined;
         const project = store.createIntake({ ...body, requirements, business_system_id: systemId });
-        const text = `项目「${project.name}」已提交。请厂长识别项目、建立 Operator 与 Machine，搭建业务 DAG，并说明下一步需要的项目资源。${requirements ? ` 业务需求：${redactText(requirements)}` : ""} 项目引用 ${project.id}。`;
+        const text = `项目「${project.name}」已提交。请厂长识别项目、建立 Operator 与 Machine，搭建业务产线，并说明下一步需要的项目资源。${requirements ? ` 业务需求：${redactText(requirements)}` : ""} 项目引用 ${project.id}。`;
         const intakeMessage = store.addTalkMessage({ role: "user", body: text, metadata: { source: "project-intake", project_id: project.id } });
         store.bridgeHumanTalk(intakeMessage.id, intakeMessage.body);
         const intakeEnvelope = store.queueForemanMessage(intakeMessage.id, intakeMessage.body);
@@ -2009,14 +2008,11 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
             model: requestedModel,
             mode: existingProfile?.mode ?? "session",
             executionMode: existingProfile?.executionMode ?? (getActivePlatformSettings().acp.scope[definition.id] === "local" ? "native_host" : "trusted_container"),
-            sessionTimeoutSeconds: existingProfile?.sessionTimeoutSeconds,
             thinkingEffort: existingProfile?.thinkingEffort,
             contextTokens: existingProfile?.contextTokens,
             sessionBudgetUsd: existingProfile?.sessionBudgetUsd,
             dailyBudgetUsd: existingProfile?.dailyBudgetUsd,
             maxTurns: existingProfile?.maxTurns,
-            maxAttempts: existingProfile?.maxAttempts,
-            backoffSeconds: existingProfile?.backoffSeconds,
             image: existingProfile?.image,
             network: existingProfile?.network,
             secretRef: vaultRef,
@@ -2370,8 +2366,10 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       } catch (error) {
         return response({ code: "PLATFORM_SETTINGS_INVALID", message: error instanceof Error ? error.message : "平台配置格式无效" }, 400);
       }
-      const existing = (store.getPlatformRecord("platform_settings")?.value ?? {}) as PlatformSettingsPatch;
+      const existing = stripRemovedPlatformSettings(store.getPlatformRecord("platform_settings")?.value);
       const mergedPatch: PlatformSettingsPatch = {
+        uiLocale: validatedPatch.uiLocale ?? existing.uiLocale,
+        promptLocale: validatedPatch.promptLocale ?? existing.promptLocale,
         runtime: { ...(existing.runtime ?? {}), ...(validatedPatch.runtime ?? {}) },
         sandbox: { ...(existing.sandbox ?? {}), ...(validatedPatch.sandbox ?? {}) },
         acp: {
@@ -2447,14 +2445,11 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         model,
         mode: existing?.mode ?? "session",
         executionMode: existing?.executionMode ?? (getActivePlatformSettings().acp.scope[definition.id] === "local" ? "native_host" : "trusted_container"),
-        sessionTimeoutSeconds: existing?.sessionTimeoutSeconds,
         thinkingEffort: existing?.thinkingEffort,
         contextTokens: existing?.contextTokens,
         sessionBudgetUsd: existing?.sessionBudgetUsd,
         dailyBudgetUsd: existing?.dailyBudgetUsd,
         maxTurns: existing?.maxTurns,
-        maxAttempts: existing?.maxAttempts,
-        backoffSeconds: existing?.backoffSeconds,
         image: existing?.image,
         network: existing?.network,
         secretRef: vaultRef,
@@ -2578,10 +2573,6 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         try { await storage.secret.put(secretRef, apiKey); }
         catch (error) { return response({ error: error instanceof Error ? error.message : "secret storage failed" }, 503); }
       }
-      const sessionTimeoutSeconds = body.session_timeout_s;
-      if (sessionTimeoutSeconds !== undefined && !validSessionTimeout(sessionTimeoutSeconds)) {
-        return response({ error: "Harness session timeout must be a whole number of seconds from 1 to 2147483" }, 400);
-      }
       const thinkingEffort = body.thinking_effort === undefined ? undefined : body.thinking_effort;
       if (thinkingEffort !== undefined && (typeof thinkingEffort !== "string" || !["minimal", "low", "medium", "high", "max"].includes(thinkingEffort))) {
         return response({ error: "thinking_effort must be minimal, low, medium, high, or max" }, 400);
@@ -2597,17 +2588,13 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         return response({ error: "session and daily budgets must be non-negative numbers" }, 400);
       }
       const maxTurns = body.max_turns;
-      const maxAttempts = body.max_attempts;
-      const backoffSeconds = body.backoff_s;
-      if ((maxTurns !== undefined && (!Number.isInteger(maxTurns) || maxTurns < 1))
-        || (maxAttempts !== undefined && (!Number.isInteger(maxAttempts) || maxAttempts < 1))
-        || (backoffSeconds !== undefined && (!Number.isInteger(backoffSeconds) || backoffSeconds < 0))) {
-        return response({ error: "max_turns and max_attempts must be positive whole numbers, backoff_s must be non-negative" }, 400);
+      if (maxTurns !== undefined && (!Number.isInteger(maxTurns) || maxTurns < 1)) {
+        return response({ error: "max_turns must be a positive whole number" }, 400);
       }
       const profile = store.saveHarnessProfile({
         runtime: definition.id, role: body.role, interfaceType: interfaceType as HarnessInterfaceType, baseUrl, model,
         mode: typeof body.mode === "string" ? body.mode : currentProfile?.mode ?? (body.role === "foreman" ? "resident" : "session"), executionMode,
-        sessionTimeoutSeconds, thinkingEffort, contextTokens, sessionBudgetUsd, dailyBudgetUsd, maxTurns, maxAttempts, backoffSeconds,
+        thinkingEffort, contextTokens, sessionBudgetUsd, dailyBudgetUsd, maxTurns,
         secretRef,
         image: image || undefined,
         network: executionMode === "trusted_container"
@@ -2617,16 +2604,13 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       });
       if (executionMode === "trusted_container" && !image) prepareImages();
       const persistedProfile = store.listHarnessProfiles().find((item) => item.id === profile.id) ?? profile;
-      if (body.role === "foreman" && [sessionTimeoutSeconds, sessionBudgetUsd, dailyBudgetUsd, maxTurns, maxAttempts, backoffSeconds].some((value) => value !== undefined)) {
+      if (body.role === "foreman" && [sessionBudgetUsd, dailyBudgetUsd, maxTurns].some((value) => value !== undefined)) {
         const operatorProfile = store.listHarnessProfiles().find((item) => item.role === "operator");
         if (operatorProfile) store.saveHarnessProfile({
           ...operatorProfile,
-          sessionTimeoutSeconds: persistedProfile.sessionTimeoutSeconds,
           sessionBudgetUsd: persistedProfile.sessionBudgetUsd,
           dailyBudgetUsd: persistedProfile.dailyBudgetUsd,
           maxTurns: persistedProfile.maxTurns,
-          maxAttempts: persistedProfile.maxAttempts,
-          backoffSeconds: persistedProfile.backoffSeconds,
         });
       }
       verificationJobs.get(profile.id)?.abort();
@@ -2884,14 +2868,11 @@ async function publicProfileAsync(profile?: HarnessProfile, readSecret?: (ref: s
     interface_type: interfaceType ?? "openai",
     execution_mode: profile.executionMode,
     base_url: profile.baseUrl,
-    session_timeout_s: profile.sessionTimeoutSeconds,
     thinking_effort: profile.thinkingEffort ?? (profile.role === "foreman" ? "max" : "medium"),
     context: profile.contextTokens ?? (profile.role === "foreman" ? 500000 : 256000),
     session_budget_usd: profile.sessionBudgetUsd ?? 1,
     daily_budget_usd: profile.dailyBudgetUsd ?? 10,
     max_turns: profile.maxTurns ?? 20,
-    max_attempts: profile.maxAttempts ?? 2,
-    backoff_s: profile.backoffSeconds ?? 60,
     api_key_configured: profile.role === "foreman" ? Boolean(credential) : operatorSecretConfigured,
     local_configured: localHarnessConfigured,
     ...(apiKeyPreview ? { api_key_preview: apiKeyPreview } : {}),

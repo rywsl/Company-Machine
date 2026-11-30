@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { CtlServer } from "./legacy/factoryctl";
+import type { PlatformLocale } from "./platform-settings";
 
 export const platformContractTarget = "/factory/ctl/platform";
 export const platformContractEnv = "MAO_PLATFORM_CONTRACT_ROOT";
@@ -57,7 +58,7 @@ const CONTRACTS: Record<string, string> = {
   "business-graph.md": [
     "# Business graph",
     "",
-    "Keep the DAG at the business level. Represent a coherent open-source project and its tools as one Machine.",
+    "Keep the production line at the business level. Represent a coherent open-source project and its tools as one Machine.",
     "The Machine and its Operator own internal tool ordering, retries and process details. Do not expand those details into extra business nodes.",
     "Artifacts and materials are human-readable records with stable references. Files are attached by reference and digest.",
   ].join("\n"),
@@ -77,11 +78,25 @@ const CONTRACTS: Record<string, string> = {
   ].join("\n"),
 };
 
-export function writePlatformContract(root: string, role: PlatformContractRole): string {
+export function writePlatformContract(root: string, role: PlatformContractRole, locale: PlatformLocale = "zh-CN"): string {
   const directory = resolve(root);
   const contract = join(directory, "contract");
   mkdirSync(contract, { recursive: true, mode: 0o755 });
-  const agents = [
+  const agents = locale === "en-US" ? [
+    "# MAO platform role",
+    "",
+    `You are operating as the ${role} role inside the MAO platform.`,
+    role === "operator" || role === "script"
+      ? "The Foreman is the highest business authority. Report capability boundaries to the Foreman and continue when the Foreman resolves them."
+      : "Manage business systems at the business level and keep internal Machine and Operator details inside their revisions.",
+    "Use the topic files under contract/ only when their subject is needed.",
+    "For a user request, use the mounted platform mailbox or declared business API first. Do not search the host or container for undocumented entry points.",
+    "Do not run broad environment discovery such as find /, ps, env dumps, shell-history searches or recursive scans outside the declared workspace and mounts.",
+    "Read only the contract topic needed for the next business operation, then perform that operation and inspect its response before continuing.",
+    "The platform contract is authoritative for the role. Project AGENTS.md and project documentation describe project code and remain separate input.",
+    "Never place credentials or secret values in messages, records, events or logs.",
+    "",
+  ].join("\n") : [
     "# MAO platform role",
     "",
     `You are operating as the ${role} role inside the MAO platform.`,

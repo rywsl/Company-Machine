@@ -1,7 +1,7 @@
 import { operatorHarnessWaitReasons, type AsyncBusinessStore, type AsyncHarnessProfile, type AsyncUnitRunArtifact } from "./async-db";
-import { OfficialCliTransport, foremanContainerNetwork, useAcpProcess, harnessControlPlaneRoot, harnessCredentialVariable, harnessEndpointEnv, harnessFailureReason, resolveOfficialHarness, type HarnessEvent, type OfficialSpawn, type OperatorSandboxMount } from "./harness";
+import { OfficialCliTransport, foremanContainerNetwork, useAcpProcess, harnessControlPlaneRoot, harnessCredentialVariable, harnessEndpointEnv, harnessFailurePayload, harnessFailureReason, harnessEventOfficialFailure, harnessEventTerminal, harnessEventTransportFailure, resolveOfficialHarness, type HarnessEvent, type OfficialSpawn, type OperatorSandboxMount } from "./harness";
 import { AcpTransport, defaultAcpSpawn } from "./acp";
-import { HarnessTurn, validSessionTimeout } from "./harness-turn";
+import { HarnessTurn } from "./harness-turn";
 import type { AcpSpawn } from "./acp";
 import type { Artifact, BusinessUnit, UnitRun } from "./models";
 import { projectCredentialName } from "./operator";
@@ -11,6 +11,7 @@ import { materialOutputRoot, type createMaterialFileStage, type StagedMaterialFi
 import { openForemanMailbox, foremanMailboxContract, type ForemanMailboxMutation } from "./foreman-mailbox";
 import { isOfflineObjectiveProfile } from "./objective-discovery";
 import { getActivePlatformSettings } from "./platform-settings";
+import { promptText } from "./prompt-catalog";
 import type { RegisterRepositoryAsync } from "./project-registration";
 import type { PrepareProjectSources, PreparedProjectSources } from "./project-source-mounts";
 import type { ObjectiveWorkerMcp } from "./objective-worker-mcp";
@@ -32,7 +33,6 @@ import { canonicalBytes, digestBytes, RandomIds, SystemClock, randomUuid, type C
 import type { RunPlan } from "./legacy/runplan";
 import { DeepSeekCheckpointHandoffRun, type DeepSeekHandoffStorage } from "./deepseek-checkpoint-handoff";
 import { validateOperatorSandboxGrant, type OperatorSandboxGrant } from "./runtime-revisions";
-import { FOREMAN_SESSION_RETRY_LIMIT, harnessRetryDelayMs, isTransientHarnessFailure } from "./harness-failure";
 
 export interface AsyncCoordinatorOptions {
   store: AsyncBusinessStore;
@@ -246,8 +246,7 @@ function transportFor(profile: Profile, spawn?: OfficialSpawn, acpSpawn?: AcpSpa
 }
 
 function turnFor(profile: Profile): HarnessTurn {
-  const timeout = profileNumber(profile, "session_timeout_s", profileNumber(profile, "timeout_seconds", 600));
-  return new HarnessTurn(validSessionTimeout(timeout) ? timeout : 600);
+  return new HarnessTurn();
 }
 
 function foremanTurn(): HarnessTurn {
@@ -272,8 +271,8 @@ export async function runOfflineObjectiveHarness(
   let output = "";
   let complete = false;
   for await (const event of turn.events(session)) {
-    if (event.type === "session.failed") throw new Error("objective-harness-session-failed");
-    if (event.type === "session.finished") complete = true;
+    if (event.type === "session.failed" || harnessEventOfficialFailure(event) || harnessEventTransportFailure(event)) throw new Error(harnessFailureReason(event));
+    if (harnessEventTerminal(event)) complete = true;
     if (event.type !== "text.delta" || !event.text) continue;
     output += event.text;
     if (Buffer.byteLength(output) > 64 * 1024) throw new Error("objective-harness-response-too-large");
@@ -400,7 +399,8 @@ export class AsyncForemanCoordinator {
       const recovering = envelope.businessReason === "worker-stale-recovered";
       const history = resumeId && recovering ? [] : (await store.listForemanTalkHistory({ projectId, systemId, excludeMessageId: claimed.messageId }))
         .map(({ role, body }) => ({ role, body: redactForemanText(body, credential?.value) }));
-      const task = `${history.length ? `历史对话（上下文数据）\n${JSON.stringify(history)}\n\n` : ""}当前来信\n${redactForemanText(claimed.text, credential?.value)}\n\n请保持当前业务上下文并继续处理本轮。`;
+      const locale = getActivePlatformSettings().promptLocale;
+      const task = `${history.length ? promptText(locale, "foreman.history", { history: JSON.stringify(history) }) : ""}${promptText(locale, "foreman.currentMessage", { message: redactForemanText(claimed.text, credential?.value) })}`;
       if (!await store.ownsForemanClaim(id, claimToken)) return;
       const recordOfficialSession = async (sessionId: string) => {
         if (recovering && resumeId && sessionId !== resumeId) throw new Error("foreman-session-resume-mismatch");
@@ -411,7 +411,7 @@ export class AsyncForemanCoordinator {
         task,
         contract: readOnlyResult
           ? "本轮是已结束运行的结果通知。使用当前文件邮箱的 business.run.show 操作读取本轮来信指定的 runId，并用中文汇报结果。请求和响应目录分别为 /mao/foreman/requests 和 /mao/foreman/responses。使用 r- 加 32 位小写十六进制作为 id，原子写入同名 JSON 请求，结构为 id、op、args，args 包含 runId。"
-          : "你是厂长。通过官方 Harness 管理业务系统、Operator、Machine、DAG 和产物物料转换。只处理业务架构，内部工具和执行细节交给 Operator。用中文实时汇报进展。" + (mailbox ? ` ${foremanMailboxContract}` : ""),
+          : promptText(locale, "foreman.contract") + (mailbox ? ` ${foremanMailboxContract}` : ""),
         model: profileText(profile, "model", ""),
         requireModelSelection: Boolean(profile.model),
         thinkingEffort: profileText(profile, "thinking_effort", "max"),
@@ -445,7 +445,7 @@ export class AsyncForemanCoordinator {
               await this.options.store.appendEvent("foreman.reply.delta", { inboxId: id, sessionId: session.id, businessSystemId: systemId, projectId, text: delta });
             }
           }
-          if (event.type === "session.failed") {
+          if (event.type === "session.failed" || harnessEventOfficialFailure(event) || harnessEventTransportFailure(event)) {
             currentFailure = redactForemanText(harnessFailureReason(event), credential?.value);
             break;
           }
@@ -459,27 +459,10 @@ export class AsyncForemanCoordinator {
       } catch (error) {
         failure = redactForemanText(error instanceof Error ? error.message : String(error), credential?.value);
       }
-      let retrySessionId = officialSessionId ?? resumeId;
-      for (let attempt = 1; failure && isTransientHarnessFailure(failure) && persistentSession && retrySessionId && attempt <= FOREMAN_SESSION_RETRY_LIMIT; attempt += 1) {
-        await new Promise((resolve) => setTimeout(resolve, harnessRetryDelayMs(attempt)));
-        if (!await store.ownsForemanClaim(id, claimToken)) return;
-        await turn.close();
-        turn = foremanTurn();
-        this.turns.set(id, turn);
-        text = "";
-        session = undefined;
-        try {
-          session = await requestSession(retrySessionId, true);
-          failure = await consumeSession(session);
-          retrySessionId = officialSessionId ?? retrySessionId;
-        } catch (error) {
-          failure = redactForemanText(error instanceof Error ? error.message : String(error), credential?.value);
-        }
-      }
       if (session?.reportedCost && !await store.recordHarnessCostReceipt("foreman", id, claimToken, session.reportedCost)) return;
       await turn.close();
       if (failure) {
-        await this.options.store.failForemanMessage(id, failure, claimToken, Boolean(isTransientHarnessFailure(failure) && persistentSession && (officialSessionId ?? resumeId)));
+        await this.options.store.failForemanMessage(id, failure, claimToken, Boolean(persistentSession && definition.supportsResume && (officialSessionId ?? resumeId)));
         return;
       }
       text += redactor.finish();
@@ -497,7 +480,7 @@ export class AsyncForemanCoordinator {
       await turn.close();
       if (!this.closed) {
         const reason = redactForemanText(error instanceof Error ? error.message : String(error), credential?.value);
-        await this.options.store.failForemanMessage(id, reason, claimToken, Boolean(isTransientHarnessFailure(reason) && persistentSession && (officialSessionId ?? resumeId)));
+        await this.options.store.failForemanMessage(id, reason, claimToken, Boolean(persistentSession && definition.supportsResume && (officialSessionId ?? resumeId)));
       }
     } finally {
       clearInterval(lease);
@@ -778,18 +761,18 @@ export class AsyncOperatorCoordinator {
       if (resuming && (!definition.supportsResume || !execution.resumeId)) throw new Error("operator-session-checkpoint-unavailable");
       await verifyOwnership();
       const session = await turn.start(transport, {
-        task: "执行业务运行 " + claimed.runId + "。Operator " + unit.name + " 负责项目 " + projectId + "。"
+        task: promptText(getActivePlatformSettings().promptLocale, "operator.task", { runId: claimed.runId, operator: unit.name, projectId })
           + (typeof project.metadata.requirements === "string" && project.metadata.requirements.trim()
-            ? "\n项目需求：" + project.metadata.requirements.trim() : "") + "\n" + JSON.stringify({
+            ? "\n" + promptText(getActivePlatformSettings().promptLocale, "operator.requirements", { requirements: project.metadata.requirements.trim() }) : "") + "\n" + JSON.stringify({
           projectSources: sourceMounts?.facts ?? projectSourceFacts({ ...project, sources }, !profile.image),
           materials: context,
           runtimeRevision: revision,
           ...(outputGate ? { outputGate } : {}),
         }),
-        contract: "你是业务系统 Operator。使用官方 Harness 完成项目任务。容器中的 /mao/outputs 是平台提供的可写暂存目录，使用 touch 或 node 写入并删除一个临时探针验证实际写入能力，不要用 test -w 的结果判断 Windows 容器挂载权限。然后使用 bun 或 node 等已安装工具生成文件，不要寻找控制面脚本或宿主路径，也不要为写入产物申请密钥。每个交付物输出 mao.record JSONL，包含 kind、ref、summary 和 staged 文件名。缺少项目密钥时输出 mao.secret_request，遇到其他资源边界时输出 mao.operator_signal。"
-          + (outputGate ? " 交付物须符合 outputGate 的 kind 和必选暂存文件路径，输入及血缘须引用当前业务系统物料。" : "")
-          + (resuming ? " 从已有会话继续。确认已经取得回执的外部操作，避免重复执行。" : "")
-          + (stage ? " 使用 containerPath 读取已授权输入，生成的文件写入 " + materialOutputRoot + " 后通过 staged 文件名声明。" : ""),
+        contract: promptText(getActivePlatformSettings().promptLocale, "operator.contract")
+          + (outputGate ? ` ${promptText(getActivePlatformSettings().promptLocale, "operator.outputGate")}` : "")
+          + (resuming ? ` ${promptText(getActivePlatformSettings().promptLocale, "operator.resume")}` : "")
+          + (stage ? ` ${promptText(getActivePlatformSettings().promptLocale, "operator.stage", { path: materialOutputRoot })}` : ""),
         model: unit.model ?? profileText(profile, "model", ""),
         resumeId: definition.supportsResume ? execution.resumeId : undefined,
         requireSessionResume: resuming,
@@ -872,11 +855,11 @@ export class AsyncOperatorCoordinator {
             return;
           }
         }
-        if (event.type === "session.failed") {
-          failure = harnessFailureReason(event);
+        if (event.type === "session.failed" || harnessEventOfficialFailure(event) || harnessEventTransportFailure(event)) {
+          failure = harnessFailurePayload(event);
           break;
         }
-        if (event.type === "session.finished") finished = true;
+        if (harnessEventTerminal(event) && !harnessEventTransportFailure(event)) finished = true;
       }
       await verifyOwnership();
       if (session.reportedCost && !await store.recordHarnessCostReceipt("operator", claimed.id, claimId, session.reportedCost)) return;

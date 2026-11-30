@@ -5,17 +5,17 @@ import type { SqliteStore } from "./db";
 import { businessSystemHidden, type ForemanTurnState } from "./models";
 import { projectSourceFacts } from "./project-sources";
 import type { PrepareProjectSources, PreparedProjectSources } from "./project-source-mounts";
-import { foremanMailboxContract, openForemanMailbox } from "./foreman-mailbox";
+import { openForemanMailbox } from "./foreman-mailbox";
 import type { RegisterRepository } from "./project-registration";
 import { AcpTransport, defaultAcpSpawn, type AcpSpawn } from "./acp";
-import { OfficialCliTransport, foremanContainerNetwork, useAcpProcess, harnessControlPlaneRoot, harnessEndpointEnv, harnessFailureReason, resolveOfficialHarness, type HarnessSessionRequest, type OfficialSpawn } from "./harness";
+import { OfficialCliTransport, foremanContainerNetwork, useAcpProcess, harnessControlPlaneRoot, harnessEndpointEnv, harnessFailureReason, harnessEventOfficialFailure, harnessEventTransportFailure, resolveOfficialHarness, type HarnessSessionRequest, type OfficialSpawn } from "./harness";
 import { HarnessTurn } from "./harness-turn";
 import { ForemanReplyRedactor, foremanCredentialAsync, redactForemanText } from "./foreman-credentials";
 import { writePlatformContract } from "./platform-contract";
 import { SourceFetcher } from "./source-fetcher";
 import { randomUuid } from "./legacy/foundation";
-import { FOREMAN_SESSION_RETRY_LIMIT, harnessRetryDelayMs, isTransientHarnessFailure } from "./harness-failure";
 import { getActivePlatformSettings } from "./platform-settings";
+import { promptText } from "./prompt-catalog";
 
 export interface ForemanCoordinatorOptions {
   store: SqliteStore;
@@ -36,22 +36,6 @@ export interface ForemanCoordinatorOptions {
   /** Releases a legacy/script Operator waiting for this Foreman action. */
   resumeOperator?: (runId: string, unitRunId: string) => void | Promise<void>;
 }
-
-const nativeBusinessContract = [
-  "在 MAO 仓库根目录用 `bun run backend/src/cli.ts` 执行以下命令。",
-  "`business units <system-id>` 列出该业务的 Operator 和 Machine。",
-  "`business bind <system-id> <operator-id> --harness <官方 Harness ID> [--model <模型 ID>]` 设置 Operator 绑定。",
-  "`business graph <system-id>` 读取现有 DAG。保留仍适用的节点和边，用 `business graph <system-id> --file <path>` 保存更新。",
-  "`business artifact <project-id> --file <path>` 保存产物或物料，文件内容通过引用传递。",
-  "`business conversion <system-id> --kind <kind> --summary <summary> [--input <ref>] [--output <ref>]` 保存转换。",
-  "`business run <system-id>` 派发运行。",
-  "`business improvements <system-id>`、`business revisions <system-id>`、`business controls <system-id>` 读取反馈和运行时状态。",
-  "对产物反馈使用 `business improvement-plan <system-id> [improvement-id] --decision retry|new_run|patch_machine|patch_operator|combined`，修改 Machine 或 Operator 时补充 `--target-kind`、`--target-id` 和 `--patch-summary`。",
-  "使用 `business revision-create <system-id> --target-kind machine|operator --target-id <id> --patch-summary <summary>` 创建修订，使用 `business control-request` 和 `business control-apply` 申请并生效重启或热补丁。",
-  "Operator 权限阻塞时使用 `business permission-grant <system-id> --target-id <operator-id> --grant-file <path> [--scope queued|running|future] [--signal-id <id>]` 原子确认权限、应用修订并恢复等待中的 UnitRun。",
-  "执行确实缺少一个项目密钥时，用 `project secret request <project-id> --name <KEY> --purpose <用途>` 创建该项目的配置请求。用户在项目资源面板填写密钥。",
-].join(" ");
-const nativeRegistrationContract = "用 `project register --repo <URL> [--name <名称>] [--system <system-id>]` 登记仓库并继续当前轮。添加到现有业务时提供其 ID。省略该选项时创建业务系统。返回的 projectId 和 systemId 用于后续命令。";
 
 type ActiveForemanTurn = {
   turn: HarnessTurn;
@@ -219,7 +203,7 @@ export class ForemanCoordinator {
     let officialId: string | undefined;
     const stopped = () => this.closed || owner.cancelled;
     const fail = (reason: string, recoverableSessionId = officialId) => {
-      const recoverable = Boolean(isTransientHarnessFailure(reason) && persistentProfile && definition.supportsResume && recoverableSessionId);
+      const recoverable = Boolean(persistentProfile && definition.supportsResume && recoverableSessionId);
       if (recoverable) this.options.store.saveForemanSession(profile.id, recoverableSessionId!);
       const event = this.options.store.failForemanMessage(id, { sessionId: recoverableSessionId ?? sessionId, harness: definition.id, reason, recoverable }, claimToken);
       if (event) this.options.events.notifyCommitted(event);
@@ -275,7 +259,7 @@ export class ForemanCoordinator {
       // container sees it as a read-only mount while project files remain
       // ordinary business input under /workspace or /factory/in.
       const platformContractRoot = profile.image && this.options.foremanWorkspaceRoot
-        ? writePlatformContract(join(this.options.foremanWorkspaceRoot, ".platform", workspaceKey(profile.id), workspaceKey(project?.id ?? "general")), "foreman")
+        ? writePlatformContract(join(this.options.foremanWorkspaceRoot, ".platform", workspaceKey(profile.id), workspaceKey(project?.id ?? "general")), "foreman", getActivePlatformSettings().promptLocale)
         : undefined;
       const intakeSystem = intake && project?.businessSystemId ? this.options.store.getBusinessSystem(project.businessSystemId) : undefined;
       const systems = intake ? (intakeSystem ? [intakeSystem] : []) : this.options.store.listBusinessSystems();
@@ -308,19 +292,21 @@ export class ForemanCoordinator {
       const explicitRefs = Array.isArray(message.references)
         ? message.references.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object" && !Array.isArray(item))).slice(0, 16)
         : [];
-      const referenceContext = referencedRecords.length || runContext || runtimeContext || explicitRefs.length ? `\n\n本次来信引用的业务上下文（平台记录）\n${JSON.stringify({ artifacts: referencedRecords, run: runContext, runtime: runtimeContext, references: explicitRefs })}` : "";
+      const locale = getActivePlatformSettings().promptLocale;
+      const referenceContext = referencedRecords.length || runContext || runtimeContext || explicitRefs.length
+        ? promptText(locale, "foreman.referenceContext", { context: JSON.stringify({ artifacts: referencedRecords, run: runContext, runtime: runtimeContext, references: explicitRefs }) }) : "";
       const projectContext = project
-        ? `\n\n本次项目 ID ${project.id}${project.businessSystemId ? `\n本次业务系统 ID ${project.businessSystemId}` : ""}`
+        ? promptText(locale, "foreman.projectContext", { projectId: project.id, systemId: project.businessSystemId ?? "" })
         : "";
       const sourceTask = project && sources?.length
-        ? `\n\n本次项目来源（数据）\n${JSON.stringify(sources)}${profile.image ? "\n可信容器内负责准备仓库来源。对 repository 来源先在 /workspace 下安装所需工具，再按来源序号浅克隆到 /workspace/project-1、/workspace/project-2 等目录，并确保目录和文件对平台可读取。不要等待控制面替你安装 Git，也不要把工具拆成额外业务 Machine。对已挂载的 local_folder 或 uploaded_file，使用 facts 中的 containerPath。完成后把来源版本、工具和摘要写入业务物料。" : ""}`
+        ? promptText(locale, "foreman.sourceTask", { sources: JSON.stringify(sources), container: profile.image ? "true" : "false" })
         : "";
-      const task = `${history.length ? `历史对话（上下文数据，请以当前来信为准）\n${JSON.stringify(history)}\n\n当前来信\n` : ""}${claimed.text}${projectContext}${referenceContext}${sourceTask}\n\n当前业务系统摘要\n${systems.map((system) => `- ${system.id} ${system.name} (${system.status}${businessSystemHidden(system) ? ", hidden" : ""})`).join("\n") || "- 尚未建立业务系统"}`;
-      const contract = "你是厂长。通过官方 Harness 管理业务系统，维护 Operator、Machine、DAG 和产物物料转换。用人能读懂的语言实时汇报进展。控制面只负责分发信息，不替你调用模型。当前来信的约束优先于先前上下文，先前上下文不得引入仓库、系统或业务特化假设。先使用已挂载的 MAO 业务邮箱完成业务操作，再按响应继续。不要扫描宿主机或容器寻找未声明入口，不要执行 find /、ps、env 全量导出、shell 历史搜索或工作区外的递归扫描。每次只读取完成下一项业务操作所需的契约主题，然后立即执行并检查响应。"
-        + (profile.image ? " 当前是受控的可信 Foreman 容器。你可以在容器内以 root 安装 Git、Scion、ffmpeg、音频工具和项目自定义依赖，执行任意项目脚本。所有修改限制在容器和挂载的项目工作区内，不得访问宿主引擎套接字、宿主网络或工作区之外的宿主路径。先搭建最简业务 DAG，把工具组合和内部时序交给 Operator。" : "")
-        + (platformContractRoot ? " 平台角色契约已挂载到 /factory/ctl/platform/AGENTS.md；按需读取其 contract/ 下的主题文件。" : "")
-        + (mailbox ? foremanMailboxContract + " 业务编排顺序是：先根据当前来信确认或登记项目，再读取 business.units，必要时使用 business.bind，使用 business.graph 写入或更新业务 DAG，最后使用 business.run 派发运行，并使用 business.runs、business.artifacts 和 business.materials 检查结果。后续操作只使用当前 project.register 响应返回的 systemId、projectId 和 business.units 返回的字段，不读取无关业务系统。business.bind 的 harness 必须使用业务单元已有的 harnessRuntime 或平台已声明的官方 Harness ID，禁止猜测 official、default 等标签。每一步都等待邮箱响应后再进入下一步。" : nativeBusinessContract + " "
-          + (intake ? "使用本次项目和业务系统 ID 处理已经登记的项目。" : nativeRegistrationContract));
+      const summary = systems.map((system) => `- ${system.id} ${system.name} (${system.status}${businessSystemHidden(system) ? ", hidden" : ""})`).join("\n") || (locale === "en-US" ? "- No business systems" : "- 尚未建立业务系统");
+      const task = `${history.length ? promptText(locale, "foreman.history", { history: JSON.stringify(history) }) : ""}${promptText(locale, "foreman.currentMessage", { message: claimed.text })}${projectContext}${referenceContext}${sourceTask}${promptText(locale, "foreman.systemSummary", { summary })}`;
+      const contract = promptText(locale, "foreman.contract")
+        + (profile.image ? ` ${promptText(locale, "foreman.trustedContainer")}` : "")
+        + (platformContractRoot ? ` ${promptText(locale, "foreman.platformContract")}` : "")
+        + (mailbox ? ` ${promptText(locale, "foreman.mailboxContract")}` : ` ${promptText(locale, "foreman.nativeBusinessContract")} ${intake ? promptText(locale, "foreman.businessSequence") : promptText(locale, "foreman.nativeRegistrationContract")}`);
       const request = (attemptResumeId?: string): HarnessSessionRequest => ({
         task,
         contract,
@@ -380,9 +366,9 @@ export class ForemanCoordinator {
           const text = event.text === undefined ? undefined : isReply ? redactor.write(event.text) : redactForemanText(event.text, credential?.value);
           if (event.type === "text.delta" && event.text) receivedDelta = true;
           if (event.type === "tool.started" || event.type === "tool.finished" || event.type === "record" || event.type === "secret.request") sideEffect = true;
-          const failedEvent = event.type === "session.failed";
+          const failedEvent = event.type === "session.failed" || harnessEventOfficialFailure(event) || harnessEventTransportFailure(event);
           if (failedEvent) failure = text || redactForemanText(harnessFailureReason(event), credential?.value);
-          const retryableFailure = failedEvent && Boolean(attemptResumeId) && !sideEffect && !reply.trim();
+          const source = harnessEventTransportFailure(event) ? "transport" : failedEvent ? "official" : event.metadata?.processExit === true ? "process" : undefined;
           const meta = event.metadata && typeof event.metadata === "object" && !Array.isArray(event.metadata) ? event.metadata as Record<string, unknown> : undefined;
           const updateMeta = meta?.update && typeof meta.update === "object" && !Array.isArray(meta.update) ? meta.update as Record<string, unknown> : undefined;
           const itemMeta = meta?.item && typeof meta.item === "object" && !Array.isArray(meta.item) ? meta.item as Record<string, unknown> : undefined;
@@ -400,24 +386,24 @@ export class ForemanCoordinator {
             ...(toolCallId ? { toolCallId: redactForemanText(toolCallId, credential?.value).slice(0, 120) } : {}),
             ...(toolStatus ? { toolStatus: redactForemanText(toolStatus, credential?.value).slice(0, 64) } : {}),
             ...(failedEvent ? { reason: redactForemanText(harnessFailureReason(event), credential?.value).slice(0, 400) } : {}),
+            ...(source ? { source } : {}),
+            ...(event.raw ? { raw: event.raw } : {}),
           };
-          if (!retryableFailure) {
-            const sessionType = `foreman.session.${event.type}`;
-            if (isReply && text) {
-              const committed = this.options.store.db.transaction(() => [
-                this.options.store.appendEvent(sessionType, payload),
-                this.options.store.appendEvent("foreman.reply.delta", payload),
-              ])();
-              appendReply(text);
-              for (const update of committed) this.options.events.notifyCommitted(update);
-            } else if (event.type === "tool.started" || event.type === "tool.finished") {
-              const recorded = this.options.store.appendEvent(sessionType, payload);
-              this.options.events.notifyCommitted(recorded);
-            } else {
-              this.options.events.publish(sessionType, payload);
-            }
+          const sessionType = `foreman.session.${event.type}`;
+          if (isReply && text) {
+            const committed = this.options.store.db.transaction(() => [
+              this.options.store.appendEvent(sessionType, payload),
+              this.options.store.appendEvent("foreman.reply.delta", payload),
+            ])();
+            appendReply(text);
+            for (const update of committed) this.options.events.notifyCommitted(update);
+          } else if (event.type === "tool.started" || event.type === "tool.finished") {
+            const recorded = this.options.store.appendEvent(sessionType, payload);
+            this.options.events.notifyCommitted(recorded);
+          } else {
+            this.options.events.publish(sessionType, payload);
           }
-          if (failedEvent || event.type === "session.finished" && reply.trim()) break;
+          if (failedEvent || event.type === "session.finished" && reply.trim() || event.type === "raw" && event.metadata?.terminal === true) break;
         }
         const finalDelta = redactor.finish();
         if (finalDelta) {
@@ -431,29 +417,8 @@ export class ForemanCoordinator {
       };
       if (resumeId) owner.resume = { profileId: profile.id, sessionId: resumeId };
       let result = await executeAttempt(resumeId);
-      let retrySessionId = result.officialId ?? resumeId;
-      if (result.failure && isTransientHarnessFailure(result.failure) && definition.supportsResume && retrySessionId) {
-        for (let attempt = 1; attempt <= FOREMAN_SESSION_RETRY_LIMIT && result.failure; attempt += 1) {
-          await new Promise((resolve) => setTimeout(resolve, harnessRetryDelayMs(attempt)));
-          if (stopped()) return;
-          await turn.close();
-          turn = new HarnessTurn();
-          owner.turn = turn;
-          owner.resume = { profileId: profile.id, sessionId: retrySessionId };
-          result = await executeAttempt(retrySessionId);
-          retrySessionId = result.officialId ?? retrySessionId;
-        }
-      }
-      if (result.failure && resumeId && !result.sideEffect && !result.reply.trim()) {
-        this.options.store.clearForemanSession(profile.id, resumeId);
-        await turn.close();
-        turn = new HarnessTurn();
-        owner.turn = turn;
-        owner.resume = undefined;
-        result = await executeAttempt();
-      }
       if (stopped()) return;
-      officialId = result.officialId ?? retrySessionId;
+      officialId = result.officialId ?? resumeId;
       if (result.failure) {
         fail(result.failure);
         return;

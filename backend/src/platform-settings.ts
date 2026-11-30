@@ -4,16 +4,18 @@ export type PlatformContainerRuntime = "podman" | "kiri";
 export type PlatformKiriMode = "auto" | "linux-socket" | "wsl";
 export type PlatformAutonomyMode = "standard" | "bypass";
 export type PlatformSignoffMode = "auto" | "review" | "human";
+export type PlatformLocale = "zh-CN" | "en-US";
 
 export interface HarnessRuntimeOverride {
   executable?: string;
   acpExecutable?: string;
   acpArgs?: string[];
   transportPreference?: HarnessTransportKind;
-  cliFallback?: boolean;
 }
 
 export interface PlatformSettings {
+  uiLocale: PlatformLocale;
+  promptLocale: PlatformLocale;
   runtime: {
     provider: PlatformContainerRuntime;
     podmanExecutable?: string;
@@ -25,13 +27,11 @@ export interface PlatformSettings {
     egressRelayImage?: string;
     egressAllowedHosts: string[];
     defaultOperatorNetwork: "none" | "egress";
-    pidsLimit: number;
     foremanClaimTimeoutSeconds: number;
     foremanUnavailableGraceSeconds: number;
   };
   acp: {
     npmRegistry?: string;
-    startTimeoutMs: number;
     enableSessionResume: boolean;
     enabled: Partial<Record<OfficialHarnessName, boolean>>;
     scope: Partial<Record<OfficialHarnessName, "local" | "container">>;
@@ -50,6 +50,8 @@ export interface PlatformSettings {
 }
 
 export type PlatformSettingsPatch = {
+  uiLocale?: PlatformLocale;
+  promptLocale?: PlatformLocale;
   runtime?: Partial<PlatformSettings["runtime"]>;
   sandbox?: Partial<PlatformSettings["sandbox"]>;
   acp?: Partial<Omit<PlatformSettings["acp"], "overrides">> & {
@@ -146,6 +148,8 @@ export function defaultPlatformSettings(env: NodeJS.ProcessEnv = process.env): P
     .map((host) => host.trim().toLowerCase().replace(/\.$/, ""))
     .filter((host) => host.length > 0 && host.length <= 253 && domainPattern.test(host));
   return {
+    uiLocale: "zh-CN",
+    promptLocale: "zh-CN",
     runtime: {
       provider,
       podmanExecutable: cleanString(env.MAO_PODMAN_EXECUTABLE),
@@ -157,13 +161,11 @@ export function defaultPlatformSettings(env: NodeJS.ProcessEnv = process.env): P
       egressRelayImage: cleanString(env.MAO_EGRESS_RELAY_IMAGE),
       egressAllowedHosts: [...new Set(envHosts)],
       defaultOperatorNetwork: "none",
-      pidsLimit: 256,
       foremanClaimTimeoutSeconds: boundedInt(env.MAO_FOREMAN_CLAIM_TIMEOUT_S, 900, 30, 86_400),
       foremanUnavailableGraceSeconds: boundedInt(env.MAO_FOREMAN_UNAVAILABLE_GRACE_S, 0, 0, 86_400),
     },
     acp: {
       npmRegistry: cleanString(env.MAO_NPM_REGISTRY),
-      startTimeoutMs: 30_000,
       enableSessionResume: true,
       enabled: { ...DEFAULT_HARNESS_ENABLED },
       scope: {},
@@ -182,6 +184,14 @@ export function validatePlatformSettingsPatch(input: unknown): PlatformSettingsP
   }
   const source = input as Record<string, unknown>;
   const patch: PlatformSettingsPatch = {};
+
+  const locale = (value: unknown, field: string): PlatformLocale | undefined => {
+    if (value === undefined) return undefined;
+    if (value !== "zh-CN" && value !== "en-US") throw new Error(`${field} must be zh-CN or en-US`);
+    return value;
+  };
+  patch.uiLocale = locale(source.ui_locale ?? source.uiLocale, "ui_locale");
+  patch.promptLocale = locale(source.prompt_locale ?? source.promptLocale, "prompt_locale");
 
   if (source.runtime !== undefined) {
     if (!source.runtime || typeof source.runtime !== "object" || Array.isArray(source.runtime)) {
@@ -233,9 +243,6 @@ export function validatePlatformSettingsPatch(input: unknown): PlatformSettingsP
       if (net !== "none" && net !== "egress") throw new Error("sandbox.defaultOperatorNetwork must be none or egress");
       sandboxPatch.defaultOperatorNetwork = net;
     }
-    if ("pidsLimit" in sb || "pids_limit" in sb) {
-      sandboxPatch.pidsLimit = boundedInt(sb.pidsLimit ?? sb.pids_limit, 256, 32, 65_536, "sandbox.pidsLimit");
-    }
     if ("foremanClaimTimeoutSeconds" in sb || "foreman_claim_timeout_s" in sb) {
       sandboxPatch.foremanClaimTimeoutSeconds = boundedInt(sb.foremanClaimTimeoutSeconds ?? sb.foreman_claim_timeout_s, 900, 30, 86_400, "sandbox.foremanClaimTimeoutSeconds");
     }
@@ -253,9 +260,6 @@ export function validatePlatformSettingsPatch(input: unknown): PlatformSettingsP
     const acpPatch: NonNullable<PlatformSettingsPatch["acp"]> = {};
     if ("npmRegistry" in acp || "npm_registry" in acp) {
       acpPatch.npmRegistry = validateHttpOrigin(acp.npmRegistry ?? acp.npm_registry, "acp.npmRegistry");
-    }
-    if ("startTimeoutMs" in acp || "start_timeout_ms" in acp) {
-      acpPatch.startTimeoutMs = boundedInt(acp.startTimeoutMs ?? acp.start_timeout_ms, 30_000, 1_000, 600_000, "acp.startTimeoutMs");
     }
     if ("enableSessionResume" in acp || "enable_session_resume" in acp) {
       const resume = acp.enableSessionResume ?? acp.enable_session_resume;
@@ -325,11 +329,6 @@ export function validatePlatformSettingsPatch(input: unknown): PlatformSettingsP
           }
           if (pref) next.transportPreference = pref;
         }
-        if ("cliFallback" in item || "cli_fallback" in item) {
-          const fb = item.cliFallback ?? item.cli_fallback;
-          if (fb !== undefined && typeof fb !== "boolean") throw new Error(`acp.overrides.${def.id}.cliFallback must be a boolean`);
-          if (fb !== undefined) next.cliFallback = fb;
-        }
         validatedOverrides[def.id] = next;
       }
       acpPatch.overrides = validatedOverrides;
@@ -389,6 +388,8 @@ export function mergePlatformSettings(base: PlatformSettings, patch?: PlatformSe
     }
   }
   return {
+    uiLocale: patch.uiLocale ?? base.uiLocale,
+    promptLocale: patch.promptLocale ?? base.promptLocale,
     runtime: {
       provider: patch.runtime?.provider ?? base.runtime.provider,
       podmanExecutable: patch.runtime && "podmanExecutable" in patch.runtime ? patch.runtime.podmanExecutable : base.runtime.podmanExecutable,
@@ -400,13 +401,11 @@ export function mergePlatformSettings(base: PlatformSettings, patch?: PlatformSe
       egressRelayImage: patch.sandbox && "egressRelayImage" in patch.sandbox ? patch.sandbox.egressRelayImage : base.sandbox.egressRelayImage,
       egressAllowedHosts: patch.sandbox?.egressAllowedHosts ?? base.sandbox.egressAllowedHosts,
       defaultOperatorNetwork: patch.sandbox?.defaultOperatorNetwork ?? base.sandbox.defaultOperatorNetwork,
-      pidsLimit: patch.sandbox?.pidsLimit ?? base.sandbox.pidsLimit,
       foremanClaimTimeoutSeconds: patch.sandbox?.foremanClaimTimeoutSeconds ?? base.sandbox.foremanClaimTimeoutSeconds,
       foremanUnavailableGraceSeconds: patch.sandbox?.foremanUnavailableGraceSeconds ?? base.sandbox.foremanUnavailableGraceSeconds,
     },
     acp: {
       npmRegistry: patch.acp && "npmRegistry" in patch.acp ? patch.acp.npmRegistry : base.acp.npmRegistry,
-      startTimeoutMs: patch.acp?.startTimeoutMs ?? base.acp.startTimeoutMs,
       enableSessionResume: patch.acp?.enableSessionResume ?? base.acp.enableSessionResume,
       enabled,
       scope: { ...base.acp.scope, ...patch.acp?.scope },
@@ -421,6 +420,26 @@ export function mergePlatformSettings(base: PlatformSettings, patch?: PlatformSe
     },
     updatedAt: updatedAt ?? base.updatedAt,
   };
+}
+
+export function stripRemovedPlatformSettings(value: unknown): PlatformSettingsPatch {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  const source = value as Record<string, unknown>;
+  const next = JSON.parse(JSON.stringify(source)) as PlatformSettingsPatch;
+  const sandbox = next.sandbox as Record<string, unknown> | undefined;
+  const acp = next.acp as Record<string, unknown> | undefined;
+  if (sandbox) delete sandbox.pidsLimit;
+  if (sandbox) delete sandbox.pids_limit;
+  if (acp) delete acp.startTimeoutMs;
+  if (acp) delete acp.start_timeout_ms;
+  if (acp?.overrides && typeof acp.overrides === "object") {
+    for (const override of Object.values(acp.overrides as Record<string, unknown>)) {
+      if (!override || typeof override !== "object" || Array.isArray(override)) continue;
+      delete (override as Record<string, unknown>).cliFallback;
+      delete (override as Record<string, unknown>).cli_fallback;
+    }
+  }
+  return next;
 }
 
 export function setActivePlatformSettingsOverride(patch: PlatformSettingsPatch): void {

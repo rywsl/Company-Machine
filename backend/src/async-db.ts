@@ -3348,7 +3348,13 @@ export class AsyncBusinessStore {
 
   async listHarnessProfiles(db = this.db): Promise<AsyncHarnessProfile[]> {
     const rows = await db.query("SELECT * FROM async_harness_profiles ORDER BY role,runtime,id").all();
-    return rows.map((row: any) => ({ id: row.id, runtime: row.runtime, role: row.role, interface_type: row.interface_type === "anthropic" || row.interface_type === "gemini" ? row.interface_type : "openai", base_url: row.base_url, model: row.model, mode: row.mode, execution_mode: row.execution_mode ?? undefined, image: row.image ?? undefined, network: row.network ?? undefined, api_key_configured: Boolean(row.secret_ref), ...parseJson(row.settings), updated_at: row.updated_at }));
+    return rows.map((row: any) => {
+      const settings = parseJson(row.settings);
+      delete settings.session_timeout_s; delete settings.sessionTimeoutSeconds;
+      delete settings.max_attempts; delete settings.maxAttempts;
+      delete settings.backoff_s; delete settings.backoffSeconds;
+      return { id: row.id, runtime: row.runtime, role: row.role, interface_type: row.interface_type === "anthropic" || row.interface_type === "gemini" ? row.interface_type : "openai", base_url: row.base_url, model: row.model, mode: row.mode, execution_mode: row.execution_mode ?? undefined, image: row.image ?? undefined, network: row.network ?? undefined, api_key_configured: Boolean(row.secret_ref), ...settings, updated_at: row.updated_at };
+    });
   }
 
   async getHarnessProfileSecretRef(id: string, db = this.db): Promise<string | undefined> {
@@ -3365,6 +3371,9 @@ export class AsyncBusinessStore {
     const secretRef = typeof input.secret_ref === "string" ? input.secret_ref : existing?.secret_ref ?? null;
     const settings = { ...input };
     delete settings.runtime; delete settings.role; delete settings.interface_type; delete settings.base_url; delete settings.model; delete settings.mode; delete settings.execution_mode; delete settings.image; delete settings.network; delete settings.secret_ref; delete settings.api_key; delete settings.api_key_profile_id;
+    delete settings.session_timeout_s; delete settings.sessionTimeoutSeconds;
+    delete settings.max_attempts; delete settings.maxAttempts;
+    delete settings.backoff_s; delete settings.backoffSeconds;
     const interfaceType = input.interface_type === "anthropic" || input.interface_type === "gemini"
       ? input.interface_type
       : existing?.interface_type === "anthropic" || existing?.interface_type === "gemini" ? existing.interface_type : "openai";

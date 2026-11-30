@@ -138,9 +138,9 @@ Epoch、ChangeSet、治理安全模式和异步 Registry Run 共用 `legacy_sequ
 
 AsyncDeliveryWebhookManager 只能调用 AsyncBusinessStore 的交付 Repository 方法，订阅、投递、重试和回执 SQL 由 Repository 固定模板统一执行。交付管理器不直接持有异步数据库连接。
 
-生产异步入口的 `/api/v1` 路径映射到同一 Promise-only 业务面。它提供业务系统和 DAG、项目导入与来源、基础单元、产物与文件授权、物料转换、Run 与 UnitRun、项目密钥申请和资源恢复、Foreman Talk 与 inbox、事件读取以及业务系统汇总查询的读写路由。Talk 写入先持久化 Foreman inbox，异步执行器或外部 Foreman worker 可以通过 claim/complete 接口接管轮次，关闭服务器不会丢失排队意图。生产路径不通过同步 `createApp` 或同步 SQL 适配器回退。
+生产异步入口的 `/api/v1` 路径映射到同一 Promise-only 业务面。它提供业务系统和 产线、项目导入与来源、基础单元、产物与文件授权、物料转换、Run 与 UnitRun、项目密钥申请和资源恢复、Foreman Talk 与 inbox、事件读取以及业务系统汇总查询的读写路由。Talk 写入先持久化 Foreman inbox，异步执行器或外部 Foreman worker 可以通过 claim/complete 接口接管轮次，关闭服务器不会丢失排队意图。生产路径不通过同步 `createApp` 或同步 SQL 适配器回退。
 
-BusinessRun 创建时保存业务 DAG 和派发授权。显式设置 `dispatch: false` 的运行须经 Run dispatch 接口授权。工位完成后，协调器按冻结的依赖关系派发下游，将产物、文件授权、转换和完成事件一并提交。重启恢复已授权的运行，使等待资源的节点在资源可用时继续。
+BusinessRun 创建时保存业务 产线 和派发授权。显式设置 `dispatch: false` 的运行须经 Run dispatch 接口授权。工位完成后，协调器按冻结的依赖关系派发下游，将产物、文件授权、转换和完成事件一并提交。重启恢复已授权的运行，使等待资源的节点在资源可用时继续。
 
 绑定 Registry 的 BusinessRun 可通过 `kernel_inputs` 按产线端口提交引用。单端口产线也可使用 `inputs`。异步内核冻结 epoch，运行 Registry 工位和 Gate，并将封存 Bean 登记为业务物料。审批通过 `/api/v1/legacy/approvals` 查询和决策。复核决策使用 `by` 提交 `runtime:<name>@<major>`，同名 Runtime 每项审批只能投一票。服务工位恢复时继续轮询已登记的任务 ID。若提交结果未确认，重试要求先核对外部任务或 Sink 回执。
 
@@ -307,7 +307,7 @@ bun run build:web
 
 `MAO_ASYNC_SQL=1` 时，业务包的生产入口必须使用 Promise-only provider。`factory business export` 和 `factory business import` 通过 `exportBusinessSystemAsync`、`importBusinessSystemAsync` 与 `AsyncBusinessStore` 读取和写入状态，不能在同一进程中创建 `SqliteStore` 或调用同步数据库接口。Blob 和 Secret 访问同样从当前 provider registry 获取。
 
-异步导出包含所选业务系统的项目、Source、基础单元、DAG、Artifact、Material、Conversion、历史运行摘要和被授权的文件引用。导出前重写引用清单，文件内容通过活动 BlobProvider 读取并按摘要校验。密钥只导出待配置申请和脱敏引用，永不导出明文值。运行队列、Foreman session、Operator session、主机路径和原平台标识不属于可执行迁移闭包。
+异步导出包含所选业务系统的项目、Source、基础单元、产线、Artifact、Material、Conversion、历史运行摘要和被授权的文件引用。导出前重写引用清单，文件内容通过活动 BlobProvider 读取并按摘要校验。密钥只导出待配置申请和脱敏引用，永不导出明文值。运行队列、Foreman session、Operator session、主机路径和原平台标识不属于可执行迁移闭包。
 
 异步导入在目标状态事务中生成新的业务、项目、基础单元、Artifact、Material 和 Conversion 标识，并重写 graph、lineage、inputs、outputs、source refs 与文件授权。导入的运行只作为历史摘要保存，不进入新的运行队列。文件授权与业务记录在同一事务中提交，重复授权必须幂等。导入失败时回滚全部状态写入，并通过 BlobProvider 删除本次导入新写入且此前不存在的对象，不能删除共享对象或源平台对象。
 

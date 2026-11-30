@@ -333,7 +333,7 @@ test("keeps containerized Operators queued offline and resumes their DAG once af
   }
 });
 
-test("exhausting the startup deadline leaves an Operator queued and ignores late readiness", async () => {
+test("keeps an Operator queued until runtime readiness completes", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-runtime-deadline-"));
   const dbPath = join(root, "factory.db");
   const seed = new SqliteStore(dbPath, dbPath);
@@ -341,7 +341,7 @@ test("exhausting the startup deadline leaves an Operator queued and ignores late
   let resolveReady = () => {};
   try {
     seed.saveHarnessProfile({ runtime: "codex", role: "operator", baseUrl: "", model: "fixture", mode: "session",
-      image: `registry.example/harness@sha256:${"a".repeat(64)}`, sessionTimeoutSeconds: 1 });
+      image: `registry.example/harness@sha256:${"a".repeat(64)}` });
     const system = seed.createBusinessSystem({ name: "Startup deadline" });
     seed.createIntake({ business_system_id: system.id, name: "Queued Operator" });
     const run = seed.createBusinessRun(system.id, "test", {}, [], true)!;
@@ -357,11 +357,13 @@ test("exhausting the startup deadline leaves an Operator queued and ignores late
       operator: { spawn: () => { launches++; return fixtureProcess("Container turn completed"); } },
     });
     await waitFor(() => checks === 1);
-    await app.operator.dispatch(run.id);
+    const dispatch = app.operator.dispatch(run.id);
+    await waitFor(() => app!.store.listUnitRuns(run.id)[0]?.status === "waiting_resources" || app!.store.listUnitRuns(run.id)[0]?.status === "queued");
     expect(app.store.listUnitRuns(run.id)[0]?.status).toBe("queued");
     resolveReady();
+    await dispatch;
     await new Promise((resolve) => setTimeout(resolve, 15));
-    expect(launches).toBe(0);
+    expect(launches).toBe(1);
     expect((await fetch(new URL("/api/v1/runtime/ensure-ready", app.server.url), { method: "POST" })).status).toBe(200);
     const store = app.store;
     await waitFor(() => store.getBusinessRun(run.id)?.status === "completed");
