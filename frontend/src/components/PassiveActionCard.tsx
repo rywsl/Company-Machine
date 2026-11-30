@@ -24,6 +24,7 @@ const KIND_BADGE: Record<string, { label: string; tone: "warn" | "bad" | "good" 
 
 const ACTION_LABELS: Record<string, string> = {
   retry: "重试本轮",
+  recover_session: "恢复原会话继续",
   acknowledge: "确认已知悉",
   defer: "稍后处理",
   configure: "配置厂长 Harness",
@@ -92,15 +93,15 @@ export function PassiveActionCard({
   const claim = async () => (card.claimToken ? card : claimHumanActionCard(card.id));
 
   const submitAnswer = async (answerPayload: Record<string, unknown>) => {
-    const action: BusyAction = answerPayload.action === "retry" ? "retry" : "answer";
+    const action: BusyAction = answerPayload.action === "retry" || answerPayload.action === "recover_session" ? "retry" : "answer";
     setBusyAction(action);
-    setFeedback(action === "retry" ? "正在提交重试请求…" : "");
+    setFeedback(action === "retry" ? answerPayload.action === "recover_session" ? "正在恢复原会话…" : "正在提交重试请求…" : "");
     try {
       const claimed = await claim();
       if (!claimed.claimToken) throw new Error("无法认领该事项");
       await answerHumanActionCard(card.id, claimed.claimToken, answerPayload);
       setInputValue("");
-      setFeedback(action === "retry" ? "重试已提交，正在重新连接厂长。" : "已验证并生效，关联流程正在自动恢复。");
+      setFeedback(action === "retry" ? answerPayload.action === "recover_session" ? "已提交会话恢复，正在原会话中继续。" : "重试已提交，正在重新连接厂长。" : "已验证并生效，关联流程正在自动恢复。");
       setBusyAction(null);
       void onChanged().catch(() => undefined);
     } catch (error) {
@@ -339,6 +340,11 @@ export function PassiveActionCard({
 
           {failed && (
             <>
+              {card.payload.recoverable === true && (
+                <button type="button" className="primary-button" disabled={busyAction !== null} onClick={() => void submitAnswer({ action: "recover_session" })}>
+                  {busyAction === "retry" ? "恢复中…" : "恢复会话继续"}
+                </button>
+              )}
               <button type="button" className="primary-button" disabled={busyAction !== null} onClick={() => void submitAnswer({ action: "retry" })}>
                 {busyAction === "retry" ? "重试中…" : "重试本轮"}
               </button>
