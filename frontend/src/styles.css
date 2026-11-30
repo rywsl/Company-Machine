@@ -2820,6 +2820,47 @@ button:disabled {
   padding: 12px 0;
   border-top: 1px solid var(--line-soft);
 }
+.harness-choice-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 12px;
+}
+.harness-choice-row select {
+  background: var(--bg-input);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-default);
+  border-radius: 6px;
+  padding: 4px 6px;
+  font: inherit;
+}
+.harness-switch {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  color: var(--text-secondary);
+  background: transparent;
+  border: 0;
+  font: inherit;
+}
+.harness-switch i {
+  background: var(--border-strong);
+  width: 26px;
+  height: 16px;
+  border-radius: 10px;
+  padding: 3px;
+}
+.harness-switch i::after {
+  content: "";
+  display: block;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: white;
+}
+.harness-switch.is-on { color: var(--status-good); }
+.harness-switch.is-on i { background: var(--status-good); }
+.harness-switch.is-on i::after { transform: translateX(10px); }
 .dependency-row strong,
 .dependency-row small {
   display: block;

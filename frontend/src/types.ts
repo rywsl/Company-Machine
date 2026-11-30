@@ -167,6 +167,10 @@ export interface HarnessRecord {
   available?: boolean;
   host_available?: boolean;
   container_configured?: boolean;
+  container_available?: boolean;
+  enabled?: boolean;
+  execution_scope?: "container" | "local";
+  transport?: "acp";
   state?: string;
   cli?: { state: string; executable?: string; path?: string; reason?: string };
   acp?: { state: string; executable?: string; path?: string; adapter?: string; reason?: string };
@@ -357,6 +361,8 @@ export interface PlatformSettings {
     npmRegistry?: string;
     startTimeoutMs: number;
     enableSessionResume: boolean;
+    enabled: Record<string, boolean>;
+    scope: Record<string, "local" | "container">;
     overrides: Record<string, HarnessRuntimeOverride>;
   };
   autonomy: {

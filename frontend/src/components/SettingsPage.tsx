@@ -2,9 +2,7 @@ import { useEffect, useState, type ReactElement } from "react";
 import {
   ensureRuntime,
   getConstitutionSource,
-  getHarnesses,
   getPlatformSettings,
-  installHarnessAdapter,
   resetForemanSessions,
   saveConstitutionDraft,
   setHarnessCredential,
@@ -26,9 +24,6 @@ const STATUS_LABELS: Record<string, string> = {
   online: "在线",
   available: "可用",
   configured: "已配置",
-  acp_available: "ACP 可用",
-  cli_only: "CLI 可用",
-  needs_install: "待安装 ACP",
   needs_config: "待配置",
   offline: "离线",
   unavailable: "不可用",
@@ -104,7 +99,6 @@ export function SettingsPage({
   onRuntimeReady,
   onConfigureForeman,
   onConfigureOperator,
-  onUseLocalHarness,
   onAskForeman,
 }: {
   bootstrap: Bootstrap;
@@ -112,11 +106,10 @@ export function SettingsPage({
   onRuntimeReady: () => Promise<void>;
   onConfigureForeman: () => void;
   onConfigureOperator: (runtime?: string) => void;
-  onUseLocalHarness: (role: "foreman" | "operator", runtime: string) => Promise<void>;
   onAskForeman: (ref: ContextReference) => void;
 }): ReactElement {
   const dependencies = bootstrap.dependencies ?? { harnesses: [], podman: { state: "unknown", message: "尚未读取" } };
-  const [harnessStatuses, setHarnessStatuses] = useState<Bootstrap["harnesses"]>(bootstrap.harnesses);
+  const harnessStatuses = bootstrap.harnesses;
   const selectedProvider = bootstrap.platform_settings?.runtime.provider;
   const runtime = (selectedProvider === "kiri" ? dependencies.kiri : selectedProvider === "podman" ? dependencies.podman : undefined)
     ?? [dependencies.kiri, dependencies.podman, dependencies.docker].find((item) => item && item.state !== "inactive")
@@ -135,18 +128,12 @@ export function SettingsPage({
 
   // Quick Vault API Key binding for Harnesses
   const [credRole, setCredRole] = useState<"foreman" | "operator">("foreman");
-  const [credRuntime, setCredRuntime] = useState(bootstrap.foreman.runtime ?? bootstrap.harnesses[0]?.id ?? "claude-code");
+  const [credRuntime, setCredRuntime] = useState(bootstrap.harnesses.find(item => item.enabled)?.id ?? "");
   const [credModel, setCredModel] = useState(bootstrap.foreman.model ?? "");
   const [credBaseUrl, setCredBaseUrl] = useState(bootstrap.foreman.profile?.base_url ?? "");
   const [credValue, setCredValue] = useState("");
   const [savingCred, setSavingCred] = useState(false);
   const [credMessage, setCredMessage] = useState("");
-  const [installingAdapter, setInstallingAdapter] = useState<string>();
-  const [localHarnessMessage, setLocalHarnessMessage] = useState("");
-
-  useEffect(() => {
-    setHarnessStatuses(bootstrap.harnesses);
-  }, [bootstrap.harnesses]);
 
   // Constitution natural-language draft state
   const [constitutionDraft, setConstitutionDraft] = useState<ConstitutionDraft>(bootstrap.constitution.draft ?? {
@@ -240,66 +227,6 @@ export function SettingsPage({
     }
   };
 
-  const handleInstallAdapter = async (runtimeId: string) => {
-    setInstallingAdapter(runtimeId);
-    setPlatformMessage("");
-    try {
-      const res = await installHarnessAdapter(runtimeId);
-      setPlatformMessage(res.message ?? `已安装并校验 ${res.receipt?.package}@${res.receipt?.version}`);
-      await onRuntimeReady();
-    } catch (error) {
-      setPlatformMessage(error instanceof Error ? error.message : "ACP 适配器安装失败");
-    } finally {
-      setInstallingAdapter(undefined);
-    }
-  };
-
-  const handleUseLocalHarness = async (role: "foreman" | "operator", runtime: string) => {
-    setLocalHarnessMessage("");
-    try {
-      await onUseLocalHarness(role, runtime);
-      setLocalHarnessMessage(`${runtime} 已绑定给${role === "foreman" ? "厂长" : "Operator"}，后续配置会继承本机 Harness。`);
-    } catch (error) {
-      setLocalHarnessMessage(error instanceof Error ? error.message : "本机 Harness 绑定失败");
-    }
-  };
-
-  const handleProbeHarnesses = async () => {
-    setPlatformMessage("");
-    try {
-      const next = await getHarnesses();
-      setHarnessStatuses(next.map((item) => ({
-        ...item,
-        state: item.state ?? (item.available ? "available" : "unavailable"),
-      })));
-      setPlatformMessage("ACP 与 CLI 状态已重新探测。");
-    } catch (error) {
-      setPlatformMessage(error instanceof Error ? error.message : "Harness 状态探测失败");
-    }
-  };
-
-  const handleUpdateHarnessOverride = (
-    runtimeId: string,
-    patch: Partial<{
-      executable: string;
-      acpExecutable: string;
-      acpArgs: string[];
-      transportPreference: "acp" | "official-cli";
-      cliFallback: boolean;
-    }> | null,
-  ) => {
-    setPlatform((curr) => {
-      if (!curr) return curr;
-      const overrides = { ...(curr.acp.overrides ?? {}) };
-      if (patch === null) {
-        delete overrides[runtimeId];
-      } else {
-        overrides[runtimeId] = { ...(overrides[runtimeId] ?? {}), ...patch };
-      }
-      return { ...curr, acp: { ...curr.acp, overrides } };
-    });
-  };
-
   const handleResetForemanSessions = async () => {
     setSavingPlatform(true);
     setPlatformMessage("");
@@ -347,7 +274,7 @@ export function SettingsPage({
           ["Operator 思考强度", "medium"],
           ["Operator 上下文窗口", 256000],
         ]),
-    ["可信容器镜像", foremanProfile?.image || "平台默认镜像"],
+    ["厂长运行位置", foremanProfile?.execution_mode === "native_host" ? "本机" : "容器"],
     ["网络权限", foremanProfile?.network || "bridge"],
     ["会话方式", foremanProfile?.mode === "resident" ? "常驻值守" : "单轮会话"],
     ["厂长会话超时", "无限制，由人工取消或服务关闭"],
@@ -377,7 +304,7 @@ export function SettingsPage({
             />
             <h1>设置</h1>
           </div>
-          <p>先查看核心就绪状态，再按需调整 Harness、ACP、容器沙箱、出网和宪法编译设置。修改会即时生效。</p>
+          <p>先查看核心就绪状态，再按需调整 Harness、容器沙箱、出网和宪法编译设置。修改会即时生效。</p>
         </div>
         <div className="compose-actions" />
       </div>
@@ -438,7 +365,6 @@ export function SettingsPage({
         <section className="panel dependency-card">
           <div className="panel-head">
             <div>
-              <span className="eyebrow">Agent Harness</span>
               <div className="inline-reference-title">
                 <AskForemanButton
                   compact
@@ -451,49 +377,34 @@ export function SettingsPage({
             </div>
             <div className="compose-actions">
               <span className="count-badge">{harnessStatuses.length} 个</span>
-              <button type="button" className="text-button" onClick={() => void handleProbeHarnesses()}>检测 ACP</button>
             </div>
           </div>
           {harnessStatuses.length ? (
             <div className="dependency-list">
-              {harnessStatuses.map((item) => (
-                <div className="dependency-row" key={item.id}>
-                  <span>
+              {harnessStatuses.map(item => {
+                const enabled = platform?.acp.enabled[item.id] ?? item.enabled ?? false;
+                const scope = platform?.acp.scope?.[item.id] ?? item.execution_scope ?? "container";
+                return (
+                  <div className="dependency-row harness-choice-row" key={item.id}>
                     <strong>{item.name}</strong>
-                    <small>
-                      {item.effective_transport === "acp" ? "当前生效 · ACP" : item.effective_transport === "official-cli" ? "当前生效 · 官方 CLI" : "未找到可用传输"}
-                      {item.acp?.executable ? ` · ${item.acp.executable}` : ""}
-                      {item.acp?.reason ? ` · ${item.acp.reason}` : ""}
-                    </small>
-                  </span>
-                  <div className="compose-actions">
-                    <DependencyState item={{ ...item, state: item.state ?? (item.available ? "available" : "unavailable") }} />
-                    {item.id && (
-                      <>
-                        <button
-                          type="button"
-                          className="text-button"
-                          disabled={installingAdapter === item.id}
-                          onClick={() => void handleInstallAdapter(item.id!)}
-                        >
-                          {installingAdapter === item.id ? "安装中…" : item.state === "available" ? "重装 ACP" : "装 ACP"}
-                        </button>
-                        {item.host_available && (
-                          <>
-                            <button type="button" className="text-button" onClick={() => void handleUseLocalHarness("foreman", item.id!)}>厂长使用本机</button>
-                            <button type="button" className="text-button" onClick={() => void handleUseLocalHarness("operator", item.id!)}>Operator 使用本机</button>
-                          </>
-                        )}
-                      </>
-                    )}
+                    <select aria-label={item.name + " 默认运行位置"} value={scope} disabled={!platform || savingPlatform}
+                      onChange={event => void handleSavePlatform({ acp: { scope: { [item.id]: event.target.value } } }, "已保存默认运行位置")}>
+                      <option value="container">容器</option>
+                      <option value="local">本机</option>
+                    </select>
+                    <button type="button" role="switch" aria-checked={enabled} aria-label={item.name + " 启用状态"}
+                      className={`harness-switch ${enabled ? "is-on" : ""}`} disabled={!platform || savingPlatform}
+                      onClick={() => void handleSavePlatform({ acp: { enabled: { [item.id]: !enabled } } }, item.name + (enabled ? " 已停用" : " 已启用"))}>
+                      <i aria-hidden="true" />{enabled ? "已启用" : "未启用"}
+                    </button>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           ) : (
             <div className="empty-state">Registry 中没有发现 agent harness。</div>
           )}
-          {localHarnessMessage && <div className="context-note" role="status">{localHarnessMessage}</div>}
+
         </section>
 
         {storage && (
@@ -578,7 +489,7 @@ export function SettingsPage({
               <label className="config-field">
                 <span>官方 Harness</span>
                 <select value={credRuntime} onChange={(e) => setCredRuntime(e.target.value)}>
-                  {bootstrap.harnesses.map((h) => (
+                  {bootstrap.harnesses.filter(h => h.enabled).map((h) => (
                     <option key={h.id} value={h.id}>
                       {h.name} ({h.id})
                     </option>
@@ -628,24 +539,24 @@ export function SettingsPage({
         </details>
       </section>
 
-      {/* Layer 2 & Layer 3: ACP Protocol Floor & Container Sandbox / Egress Floor */}
+      {/* Layer 2 & Layer 3: Container Sandbox / Egress Floor */}
       {platform && (
         <section className="panel shared-settings-card">
           <div className="panel-head">
             <div>
-              <span className="eyebrow">ACP、容器引擎与沙箱出网</span>
+              <span className="eyebrow">容器引擎与沙箱出网</span>
               <div className="inline-reference-title">
                 <AskForemanButton
                   compact
                   reference={{
                     kind: "setting",
                     id: "platform:acp-sandbox",
-                    label: "ACP 与沙箱底层配置",
+                    label: "容器与沙箱底层配置",
                     summary: `容器引擎=${platform.runtime.provider}，出网白名单=${platform.sandbox.egressAllowedHosts.join(",")}`,
                   }}
                   onAsk={onAskForeman}
                 />
-                <h2>ACP 协议、容器引擎与沙箱出网底层</h2>
+                <h2>容器引擎与沙箱出网底层</h2>
               </div>
             </div>
           </div>
@@ -768,113 +679,11 @@ export function SettingsPage({
             </div>
           </details>
 
-          <details className="detail-collapse" open={initialSection === "acp"}>
-            <summary>ACP 传输协议、NPM 适配器镜像源与各 Harness 可执行文件覆盖</summary>
-            <div className="config-grid">
-              <label className="config-field">
-                <span title="安装 ACP 适配器时使用的软件包镜像源">ACP 适配器软件包源</span>
-                <input
-                  value={platform.acp.npmRegistry ?? ""}
-                  placeholder="https://registry.npmmirror.com 或 https://registry.npmjs.org"
-                  onChange={(e) =>
-                    setPlatform((curr) => (curr ? { ...curr, acp: { ...curr.acp, npmRegistry: e.target.value } } : curr))
-                  }
-                />
-              </label>
-              <label className="config-field">
-                <span>ACP 握手启动超时（毫秒）</span>
-                <input
-                  type="number"
-                  min={1000}
-                  max={600000}
-                  value={platform.acp.startTimeoutMs}
-                  onChange={(e) =>
-                    setPlatform((curr) => (curr ? { ...curr, acp: { ...curr.acp, startTimeoutMs: Number(e.target.value) } } : curr))
-                  }
-                />
-              </label>
-            </div>
-            <div className="integration-list">
-              {bootstrap.harnesses.map((h) => {
-                const ov = platform.acp.overrides?.[h.id] ?? {};
-                return (
-                  <div className="integration-card" key={h.id}>
-                    <div className="runtime-row">
-                      <strong>
-                        {h.name} <span className="mono">({h.id})</span>
-                      </strong>
-                      <button
-                        type="button"
-                        className="text-button"
-                        onClick={() => handleUpdateHarnessOverride(h.id, null)}
-                      >
-                        恢复官方默认
-                      </button>
-                    </div>
-                    <div className="config-grid">
-                      <label className="config-field">
-                        <span>CLI 可执行文件路径覆盖</span>
-                        <input
-                          value={ov.executable ?? ""}
-                          placeholder={`默认发现 ${h.id}`}
-                          onChange={(e) => handleUpdateHarnessOverride(h.id, { executable: e.target.value })}
-                        />
-                      </label>
-                      <label className="config-field">
-                        <span>ACP 适配器可执行文件路径覆盖</span>
-                        <input
-                          value={ov.acpExecutable ?? ""}
-                          placeholder="默认使用官方 ACP 入口"
-                          onChange={(e) => handleUpdateHarnessOverride(h.id, { acpExecutable: e.target.value })}
-                        />
-                      </label>
-                      <label className="config-field">
-                        <span>首选传输协议</span>
-                        <select
-                          value={ov.transportPreference ?? "acp"}
-                          onChange={(e) =>
-                            handleUpdateHarnessOverride(h.id, {
-                              transportPreference: e.target.value as "acp" | "official-cli",
-                            })
-                          }
-                        >
-                          <option value="acp">优先官方 ACP (JSON-RPC)</option>
-                          <option value="official-cli">强制使用官方 CLI</option>
-                        </select>
-                      </label>
-                      <label className="config-field">
-                        <span>ACP 失败允许退化到 CLI</span>
-                        <select
-                          value={ov.cliFallback === false ? "false" : "true"}
-                          onChange={(e) =>
-                            handleUpdateHarnessOverride(h.id, {
-                              cliFallback: e.target.value === "true",
-                            })
-                          }
-                        >
-                          <option value="true">允许启动阶段退化 (Fallback)</option>
-                          <option value="false">禁止退化（严格 ACP）</option>
-                        </select>
-                      </label>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-            <div className="passive-card-actions">
-              <button
-                type="button"
-                className="primary-button"
-                disabled={savingPlatform}
-                onClick={() => void handleSavePlatform({ acp: platform.acp })}
-              >
-                {savingPlatform ? "保存中…" : "保存 ACP 协议配置"}
-              </button>
-              <button type="button" className="secondary-button" disabled={savingPlatform} onClick={() => void handleResetForemanSessions()}>
-                重置本机厂长会话恢复游标
-              </button>
-            </div>
-          </details>
+          <div className="passive-card-actions">
+            <button type="button" className="secondary-button" disabled={savingPlatform} onClick={() => void handleResetForemanSessions()}>
+              重置本机厂长会话恢复游标
+            </button>
+          </div>
         </section>
       )}
 

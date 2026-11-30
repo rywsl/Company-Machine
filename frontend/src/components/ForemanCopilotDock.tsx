@@ -285,7 +285,7 @@ export function ForemanCopilotDock({
   const runtimeReason = foreman.runtime_reason ?? profile?.runtime_reason;
   const chatReady = Boolean(
     foreman.configured &&
-      profile?.api_key_configured &&
+      (profile?.api_key_configured || profile?.local_configured) &&
       runtimeState !== "waiting_configuration" &&
       runtimeState !== "blocked_environment",
   );
@@ -296,7 +296,7 @@ export function ForemanCopilotDock({
         ? "环境阻塞"
         : runtimeState === "native_unverified"
           ? chatReady ? "可对话" : "等待能力验证"
-          : profile && !profile.api_key_configured
+          : profile && !profile.api_key_configured && !profile.local_configured
             ? "等待接口密钥"
             : chatReady
               ? "可对话"
