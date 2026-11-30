@@ -2803,7 +2803,8 @@ button:disabled {
 }
 .dependency-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr));
+  align-items: start;
   gap: 16px;
 }
 .dependency-card {
@@ -2820,28 +2821,69 @@ button:disabled {
   padding: 12px 0;
   border-top: 1px solid var(--line-soft);
 }
-.harness-choice-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
-  align-items: center;
-  gap: 12px;
+.harness-card {
+  container-type: inline-size;
 }
-.harness-choice-row select {
+.harness-card .panel-head h2 {
+  margin: 0;
+}
+.harness-count {
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.harness-table {
+  width: 100%;
+  margin-top: 16px;
+  border-spacing: 0;
+  table-layout: fixed;
+  font-size: 13px;
+  line-height: 1.4;
+}
+.harness-location-col { width: 82px; }
+.harness-state-col { width: 80px; }
+.harness-table th, .harness-table td {
+  padding: 7px 8px;
+  text-align: left;
+  vertical-align: middle;
+}
+.harness-table thead th {
+  color: var(--text-secondary);
+  background: var(--bg-surface-subtle);
+  font-size: 12px;
+  font-weight: 500;
+}
+.harness-table thead th:first-child { border-radius: 6px 0 0 6px; }
+.harness-table thead th:last-child { border-radius: 0 6px 6px 0; }
+.harness-table tbody th {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.harness-table tbody tr + tr > * {
+  border-top: 1px solid var(--border-subtle);
+}
+.harness-table select {
+  width: 100%;
+  min-height: 30px;
   background: var(--bg-input);
   color: var(--text-secondary);
   border: 1px solid var(--border-default);
   border-radius: 6px;
-  padding: 4px 6px;
+  padding: 3px 5px;
   font: inherit;
 }
 .harness-switch {
   display: inline-flex;
-  gap: 6px;
+  gap: 5px;
   align-items: center;
+  min-height: 30px;
+  padding: 0;
+  white-space: nowrap;
   color: var(--text-secondary);
   background: transparent;
   border: 0;
-  font: inherit;
+  font: 12px var(--font-sans);
 }
 .harness-switch i {
   background: var(--border-strong);
@@ -2858,9 +2900,14 @@ button:disabled {
   border-radius: 50%;
   background: white;
 }
-.harness-switch.is-on { color: var(--status-good); }
-.harness-switch.is-on i { background: var(--status-good); }
-.harness-switch.is-on i::after { transform: translateX(10px); }
+.harness-switch[aria-checked="true"] { color: var(--status-good); }
+.harness-switch[aria-checked="true"] i { background: var(--status-good); }
+.harness-switch[aria-checked="true"] i::after { transform: translateX(10px); }
+@container (max-width: 290px) {
+  .harness-location-col { width: 66px; }
+  .harness-state-col { width: 75px; }
+  .harness-table th, .harness-table td { padding-inline: 4px; }
+}
 .dependency-row strong,
 .dependency-row small {
   display: block;
@@ -3374,6 +3421,14 @@ button:disabled {
   .app-main {
     padding: 68px 16px 48px;
   }
+  .app-shell:has(.settings-page) .mao-float {
+    width: 44px;
+    height: 48px;
+  }
+  .app-shell:has(.settings-page) .mao-left { left: 0; }
+  .app-shell:has(.settings-page) .mao-right { right: 0; }
+  .app-shell.dock-left:not(.sidebar-open) .settings-page { padding-left: 32px; }
+  .app-shell.dock-right:not(.sidebar-open) .settings-page { padding-right: 32px; }
   .page-heading,
   .compose-head {
     display: block;

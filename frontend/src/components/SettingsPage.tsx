@@ -362,49 +362,54 @@ export function SettingsPage({
           {runtimeMessage && <div className="context-note">{runtimeMessage}</div>}
         </section>
 
-        <section className="panel dependency-card">
+        <section className="panel dependency-card harness-card" aria-labelledby="harness-heading">
           <div className="panel-head">
-            <div>
-              <div className="inline-reference-title">
-                <AskForemanButton
-                  compact
-                  title="引用全部 Harness 状态"
-                  reference={{ kind: "harness", id: "harness:catalog", label: "Agent Harness 状态", summary: `${harnessStatuses.length} 个 Harness` }}
-                  onAsk={onAskForeman}
-                />
-                <h2>Harness</h2>
-              </div>
+            <div className="inline-reference-title">
+              <AskForemanButton
+                compact
+                title="引用全部 Harness 状态"
+                reference={{ kind: "harness", id: "harness:catalog", label: "Agent Harness 状态", summary: `${harnessStatuses.length} 个 Harness` }}
+                onAsk={onAskForeman}
+              />
+              <h2 id="harness-heading">Harness</h2>
             </div>
-            <div className="compose-actions">
-              <span className="count-badge">{harnessStatuses.length} 个</span>
-            </div>
+            <span className="harness-count">
+              已启用 {harnessStatuses.filter(item => platform?.acp.enabled[item.id] ?? item.enabled).length} / {harnessStatuses.length}
+            </span>
           </div>
           {harnessStatuses.length ? (
-            <div className="dependency-list">
-              {harnessStatuses.map(item => {
+            <table className="harness-table" aria-labelledby="harness-heading">
+              <colgroup><col /><col className="harness-location-col" /><col className="harness-state-col" /></colgroup>
+              <thead>
+                <tr><th scope="col">名称</th><th scope="col">运行位置</th><th scope="col">状态</th></tr>
+              </thead>
+              <tbody>{harnessStatuses.map(item => {
                 const enabled = platform?.acp.enabled[item.id] ?? item.enabled ?? false;
                 const scope = platform?.acp.scope?.[item.id] ?? item.execution_scope ?? "container";
                 return (
-                  <div className="dependency-row harness-choice-row" key={item.id}>
-                    <strong>{item.name}</strong>
-                    <select aria-label={item.name + " 默认运行位置"} value={scope} disabled={!platform || savingPlatform}
-                      onChange={event => void handleSavePlatform({ acp: { scope: { [item.id]: event.target.value } } }, "已保存默认运行位置")}>
-                      <option value="container">容器</option>
-                      <option value="local">本机</option>
-                    </select>
-                    <button type="button" role="switch" aria-checked={enabled} aria-label={item.name + " 启用状态"}
-                      className={`harness-switch ${enabled ? "is-on" : ""}`} disabled={!platform || savingPlatform}
-                      onClick={() => void handleSavePlatform({ acp: { enabled: { [item.id]: !enabled } } }, item.name + (enabled ? " 已停用" : " 已启用"))}>
-                      <i aria-hidden="true" />{enabled ? "已启用" : "未启用"}
-                    </button>
-                  </div>
+                  <tr key={item.id}>
+                    <th scope="row">{item.name}</th>
+                    <td>
+                      <select aria-label={item.name + " 默认运行位置"} value={scope} disabled={!platform || savingPlatform}
+                        onChange={event => void handleSavePlatform({ acp: { scope: { [item.id]: event.target.value } } }, "已保存默认运行位置")}>
+                        <option value="container">容器</option>
+                        <option value="local">本机</option>
+                      </select>
+                    </td>
+                    <td>
+                      <button type="button" role="switch" aria-checked={enabled} aria-label={item.name + " 启用状态"}
+                        className="harness-switch" disabled={!platform || savingPlatform}
+                        onClick={() => void handleSavePlatform({ acp: { enabled: { [item.id]: !enabled } } }, item.name + (enabled ? " 已停用" : " 已启用"))}>
+                        <i aria-hidden="true" />{enabled ? "已启用" : "未启用"}
+                      </button>
+                    </td>
+                  </tr>
                 );
-              })}
-            </div>
+              })}</tbody>
+            </table>
           ) : (
-            <div className="empty-state">Registry 中没有发现 agent harness。</div>
+            <div className="empty-state">暂无 Harness</div>
           )}
-
         </section>
 
         {storage && (
