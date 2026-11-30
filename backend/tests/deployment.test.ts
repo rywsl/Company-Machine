@@ -23,4 +23,11 @@ describe("production service runtime selection", () => {
     expect(ignore).toContain(".factory");
     expect(ignore).toContain("node_modules");
   });
+
+  test("builds managed Foreman images with a practical repository toolchain", () => {
+    const containerfile = readFileSync(resolve(import.meta.dir, "../../deploy/mao-foreman.Containerfile"), "utf8");
+    for (const tool of ["git", "git-lfs", "curl", "jq", "openssh-client", "python3", "make", "g++", "rsync"]) {
+      expect(containerfile).toContain(tool);
+    }
+  });
 });
