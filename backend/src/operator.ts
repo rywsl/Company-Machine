@@ -274,6 +274,7 @@ export class OperatorCoordinator {
     const claimed = this.options.store.claimUnitRun(runId, unit.id, sessionId, owner);
     if (!claimed) return;
     const project = this.options.store.getProject(projectId);
+    if (!project) throw new Error("operator-project-unavailable");
     const materials = this.options.store.resolveBusinessMaterialRefs(unit.businessSystemId, unitRun.inputs).map(({ ref, record }) => ({
       ref,
       record: record ? {
@@ -306,6 +307,7 @@ export class OperatorCoordinator {
           MAO_SCRIPT_INPUT_FILE: inputPath,
         },
         stdout: "pipe",
+        stderr: "ignore",
       });
       const [stdout, exitCode] = await Promise.all([
         new Response(child.stdout).text(),
