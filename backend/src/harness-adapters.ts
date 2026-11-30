@@ -1,75 +1,70 @@
+import { installNativeRelease } from "../../deploy/harness/native-release";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { harnessControlPlaneRoot, type HarnessDefinition } from "./harness";
+import type { HarnessDefinition } from "./harness";
 import { getActivePlatformSettings } from "./platform-settings";
 
-type AdapterPackage = { name: string; bin: string; node: string };
-export type HarnessAdapterReceipt = { runtime: string; package: string; version: string; integrity: string; path: string; registry: string };
+export const releaseDirectory = resolve(import.meta.dir, "../../deploy/harness");
+export const internationalRegistry = "https://registry.npmjs.org";
+export const domesticRegistry = "https://registry.npmmirror.com";
 
-const PACKAGES: Partial<Record<HarnessDefinition["id"], AdapterPackage>> = {
-  "claude-code": { name: "@agentclientprotocol/claude-agent-acp", bin: "claude-agent-acp", node: ">=22" },
-  codex: { name: "@agentclientprotocol/codex-acp", bin: "codex-acp", node: ">=22" },
-  pi: { name: "@openma/pi-acp", bin: "openma-pi-acp", node: ">=22.19" },
-  zcode: { name: "zcode-acp-server", bin: "zcode-acp-server", node: ">=22" },
-  "antigravity-cli": { name: "agy-acp", bin: "agy-acp", node: ">=22" },
-};
-
-function registry(): string {
-  const configured = process.env.MAO_NPM_REGISTRY?.trim() || getActivePlatformSettings().acp.npmRegistry?.trim();
-  if (configured) return configured.replace(/\/+$/, "");
-  return process.env.MAO_GEOIP_COUNTRY?.trim().toUpperCase() === "CN"
-    ? "https://registry.npmmirror.com"
-    : "https://registry.npmjs.org";
+export function packageSources(preferred = getActivePlatformSettings().acp.npmRegistry) {
+  return [...new Set([preferred || internationalRegistry, internationalRegistry, domesticRegistry])];
 }
 
-function packagePath(name: string): string {
-  return name.startsWith("@") ? `${encodeURIComponent(name.split("/")[0])}%2f${encodeURIComponent(name.split("/")[1])}` : encodeURIComponent(name);
+export async function fromPackageSource<T>(sources: string[], attempt: (source: string) => Promise<T>) {
+  let last: unknown;
+  for (const source of sources) {
+    try { return await attempt(source); } catch (error) { last = error; }
+  }
+  throw new Error("Harness 下载失败，请检查网络后重试", { cause: last });
 }
 
-function integrity(bytes: Uint8Array): string {
-  return `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
+const pending = new Map<string, Promise<string>>();
+export function bundledNode(root: string) {
+  const platform = process.platform === "win32" ? "win" : process.platform;
+  const name = platform === "darwin" && process.arch === "arm64" ? "node-bin-darwin-arm64" : `node-${platform}-${process.arch}`;
+  return join(root, "node_modules", name, "bin", process.platform === "win32" ? "node.exe" : "node");
 }
 
-export function harnessAdapterPackage(definition: HarnessDefinition): AdapterPackage | undefined {
-  return PACKAGES[definition.id];
+export function releaseEntry(root: string, definition: HarnessDefinition) {
+  const modules = join(root, "node_modules");
+  const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+  for (const pkg of Object.keys(manifest.dependencies)) {
+    const info = JSON.parse(readFileSync(join(modules, pkg, "package.json"), "utf8"));
+    const entry = info.bin?.[definition.acpExecutable ?? definition.executable];
+    if (entry) return join(modules, pkg, entry);
+  }
+  throw new Error(`${definition.displayName} 缺少启动入口`);
 }
 
-export async function ensureHarnessAdapter(definition: HarnessDefinition, root = process.env.FACTORY_ROOT ?? join(harnessControlPlaneRoot, ".factory")): Promise<HarnessAdapterReceipt | undefined> {
-  const packageInfo = harnessAdapterPackage(definition);
-  if (!packageInfo) return undefined;
-  const source = registry();
-  const metadataResponse = await fetch(`${source}/${packagePath(packageInfo.name)}`, { headers: { accept: "application/json" } });
-  if (!metadataResponse.ok) throw new Error(`Harness adapter registry lookup failed (${metadataResponse.status})`);
-  const metadata = await metadataResponse.json() as { "dist-tags"?: { latest?: string }; versions?: Record<string, { dist?: { tarball?: string; integrity?: string } }> };
-  const version = metadata["dist-tags"]?.latest;
-  const details = version ? metadata.versions?.[version] : undefined;
-  const tarball = details?.dist?.tarball;
-  const expected = details?.dist?.integrity;
-  if (!version || !tarball || !expected || !/^sha512-[A-Za-z0-9+/]+=*$/.test(expected)) throw new Error("Harness adapter metadata has no verifiable latest package");
-  const destination = resolve(root, "harness", "adapters", definition.id, version);
-  const receiptPath = join(destination, "adapter.tgz");
-  const existing = readFileSafe(receiptPath);
-  if (existing && integrity(existing) === expected) return { runtime: definition.id, package: packageInfo.name, version, integrity: expected, path: destination, registry: source };
-  const response = await fetch(tarball, { headers: { accept: "application/octet-stream" } });
-  if (!response.ok) throw new Error(`Harness adapter download failed (${response.status})`);
-  const bytes = new Uint8Array(await response.arrayBuffer());
-  if (integrity(bytes) !== expected) throw new Error("Harness adapter integrity verification failed");
-  mkdirSync(destination, { recursive: true });
-  const temporary = `${receiptPath}.tmp-${process.pid}`;
-  try {
-    writeFileSync(temporary, bytes, { mode: 0o600 });
-    renameSync(temporary, receiptPath);
-    writeFileSync(join(destination, "adapter.json"), JSON.stringify({ runtime: definition.id, package: packageInfo.name, version, integrity: expected, registry: source }), { encoding: "utf8", mode: 0o600 });
-    const npm = Bun.which("npm");
-    if (!npm) throw new Error("Node.js npm is required to install the ACP adapter");
-    const child = Bun.spawn([npm, "install", "--ignore-scripts", "--no-package-lock", "--prefix", destination, "--registry", source, `${packageInfo.name}@${version}`], { stdout: "pipe", stderr: "ignore" });
-    const exitCode = await child.exited;
-    if (exitCode !== 0) throw new Error("Harness ACP adapter installation failed");
-  } finally { rmSync(temporary, { force: true }); }
-  return { runtime: definition.id, package: packageInfo.name, version, integrity: expected, path: destination, registry: source };
-}
-
-function readFileSafe(path: string): Uint8Array | undefined {
-  try { return readFileSync(path); } catch { return undefined; }
+export async function ensureHarnessAdapter(definition: HarnessDefinition, root = process.env.FACTORY_ROOT ?? resolve(".factory")) {
+  const source = join(releaseDirectory, definition.id);
+  const lock = readFileSync(join(source, "bun.lock"));
+  const digest = createHash("sha256").update(lock).update(readFileSync(join(releaseDirectory, "native-release.ts"))).update(readFileSync(join(releaseDirectory, "antigravity-cli/binaries.json"))).digest("hex");
+  const destination = resolve(root, "harness", "releases", definition.id, process.platform + "-" + process.arch, digest);
+  const ready = () => existsSync(join(destination, "ready"));
+  if (ready()) return destination;
+  const existing = pending.get(destination);
+  if (existing) return existing;
+  const work = fromPackageSource(packageSources(), async registry => {
+    const parent = resolve(destination, "..");
+    mkdirSync(parent, { recursive: true });
+    const staging = mkdtempSync(join(parent, "install-"));
+    try {
+      for (const name of ["package.json", "bun.lock"]) copyFileSync(join(source, name), join(staging, name));
+      const child = Bun.spawn([process.execPath, "install", "--frozen-lockfile", "--ignore-scripts", "--registry", registry], {
+        cwd: staging, stdout: "ignore", stderr: "ignore", timeout: 180_000,
+      });
+      if (await child.exited !== 0 || !existsSync(bundledNode(staging))) throw new Error("受管运行包安装失败");
+      if (definition.id !== "antigravity-cli" && !existsSync(releaseEntry(staging, definition))) throw new Error("受管启动入口缺失");
+      await installNativeRelease(definition.id, staging);
+      await Bun.write(join(staging, "ready"), digest);
+      try { renameSync(staging, destination); } catch (error) { if (!ready()) throw error; }
+      return destination;
+    } finally { rmSync(staging, { recursive: true, force: true }); }
+  }).finally(() => pending.delete(destination));
+  pending.set(destination, work);
+  return work;
 }

@@ -214,6 +214,26 @@ test("Harness projection distinguishes host availability from configured contain
   } finally { app.stop(); }
 });
 
+test("Harness settings persist individual switches and move existing role profiles to the selected scope", async () => {
+  const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false });
+  const catalog = async () => (await (await app.fetch(new Request("http://localhost/api/web/harnesses"))).json()) as Array<{ id: string; enabled: boolean; execution_scope: string }>;
+  const patch = (acp: object) => app.fetch(new Request("http://localhost/api/v1/platform/settings", { method: "PATCH", body: JSON.stringify({ acp }) }));
+  try {
+    expect((await catalog()).filter(item => item.enabled).map(item => item.id)).toEqual(["codex"]);
+    for (const role of ["operator", "foreman"] as const) {
+      app.store.saveHarnessProfile({ runtime: "codex", role, baseUrl: "", model: "fixture", mode: "session", image: "registry.test/codex@sha256:" + "a".repeat(64) });
+    }
+    expect((await patch({ enabled: { pi: true }, scope: { codex: "local" } })).status).toBe(200);
+    expect((await patch({ enabled: { codex: false } })).status).toBe(200);
+    expect((await catalog()).filter(item => item.enabled).map(item => item.id)).toEqual(["pi"]);
+    expect((await catalog()).find(item => item.id === "codex")?.execution_scope).toBe("local");
+    expect(app.store.listHarnessProfiles().every(profile => profile.executionMode === "native_host" && !profile.image)).toBe(true);
+    expect((await patch({ scope: { codex: "container" } })).status).toBe(200);
+    expect(app.store.listHarnessProfiles().every(profile => profile.executionMode === "trusted_container")).toBe(true);
+    expect((await patch({ enabled: { pi: "yes" } })).status).toBe(400);
+  } finally { app.stop(); }
+});
+
 test("factory graph projects governed Registry Lines, explicit material edges, and legacy run status", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-web-registry-"));
   const registry = join(root, "registry");

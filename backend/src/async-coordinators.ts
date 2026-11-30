@@ -1,6 +1,6 @@
 import { operatorHarnessWaitReasons, type AsyncBusinessStore, type AsyncHarnessProfile, type AsyncUnitRunArtifact } from "./async-db";
-import { OfficialCliTransport, foremanContainerNetwork, harnessAcpAvailable, harnessControlPlaneRoot, harnessCredentialVariable, harnessEndpointEnv, harnessFailureReason, requireDeclaredTransport, resolveOfficialHarness, type HarnessEvent, type OfficialSpawn, type OperatorSandboxMount } from "./harness";
-import { AcpTransport, defaultAcpSpawn, withAcpFallback } from "./acp";
+import { OfficialCliTransport, foremanContainerNetwork, useAcpProcess, harnessControlPlaneRoot, harnessCredentialVariable, harnessEndpointEnv, harnessFailureReason, resolveOfficialHarness, type HarnessEvent, type OfficialSpawn, type OperatorSandboxMount } from "./harness";
+import { AcpTransport, defaultAcpSpawn } from "./acp";
 import { HarnessTurn, validSessionTimeout } from "./harness-turn";
 import type { AcpSpawn } from "./acp";
 import type { Artifact, BusinessUnit, UnitRun } from "./models";
@@ -10,6 +10,7 @@ import { projectSourceFacts } from "./project-sources";
 import { materialOutputRoot, type createMaterialFileStage, type StagedMaterialFile } from "./material-files";
 import { openForemanMailbox, foremanMailboxContract, type ForemanMailboxMutation } from "./foreman-mailbox";
 import { isOfflineObjectiveProfile } from "./objective-discovery";
+import { getActivePlatformSettings } from "./platform-settings";
 import type { RegisterRepositoryAsync } from "./project-registration";
 import type { PrepareProjectSources, PreparedProjectSources } from "./project-source-mounts";
 import type { ObjectiveWorkerMcp } from "./objective-worker-mcp";
@@ -234,15 +235,13 @@ export async function executeAsyncMachine(runId: string, unitRunId: string, stor
 function transportFor(profile: Profile, spawn?: OfficialSpawn, acpSpawn?: AcpSpawn, turn?: HarnessTurn) {
   const definition = resolveOfficialHarness(profile.runtime);
   if (!definition) throw new Error(`unknown official Harness: ${profile.runtime}`);
-  const canAcp = harnessAcpAvailable(definition, profile.image, Boolean(acpSpawn));
-  if (canAcp) {
-    const start = acpSpawn ?? defaultAcpSpawn;
-    const acp = new AcpTransport(definition, turn ? turn.ownProcess(start) : start);
-    if (!definition.cliFallback) return { definition, transport: acp };
-    const cli = new OfficialCliTransport(definition, turn ? turn.ownCliProcess(spawn) : spawn);
-    return { definition, transport: withAcpFallback(acp, cli) };
+  if (!spawn && !acpSpawn && !(getActivePlatformSettings().acp.enabled[definition.id] ?? definition.id === "codex")) {
+    throw new Error(`${definition.displayName} 尚未启用`);
   }
-  if (definition.id !== "kimi-code" || !spawn) requireDeclaredTransport(definition, canAcp);
+  if (useAcpProcess(spawn, acpSpawn)) {
+    const start = acpSpawn ?? defaultAcpSpawn;
+    return { definition, transport: new AcpTransport(definition, turn ? turn.ownProcess(start) : start) };
+  }
   return { definition, transport: new OfficialCliTransport(definition, turn ? turn.ownCliProcess(spawn) : spawn) };
 }
 
@@ -331,6 +330,7 @@ export class AsyncForemanCoordinator {
       await store.appendEvent("foreman.dispatch.waiting", { inboxId: id, reason: "foreman-harness-not-configured" });
       return;
     }
+    if (profile.execution_mode === "trusted_container" && !profile.image && !this.options.spawn && !this.options.acpSpawn) return;
     const readOnlyResult = await store.isForemanRunResult(id);
     if (readOnlyResult && (!profile.image || !this.options.foremanFetch)) {
       const token = randomUuid();
@@ -621,6 +621,7 @@ export class AsyncOperatorCoordinator {
         continue;
       }
       const profile = execution.profile;
+      if (profile?.execution_mode === "trusted_container" && !profile.image && !this.options.spawn && !this.options.acpSpawn) continue;
       const pendingReason = unit.kind === "machine" && !this.options.machine ? "machine-dispatcher-not-configured"
         : unit.kind === "operator" && !profile
           ? operatorHarnessMismatch(unit.harnessRuntime, profiles) ?? "operator-harness-not-configured"

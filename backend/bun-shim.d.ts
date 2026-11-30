@@ -80,6 +80,7 @@ declare module "node:os" {
 
 declare module "node:path" {
   export const sep: string;
+  export const delimiter: string;
   export const parse: (path: string) => { root: string; dir: string; base: string; ext: string; name: string };
   export const isAbsolute: (path: string) => boolean;
   export const dirname: (path: string) => string;
@@ -115,6 +116,8 @@ declare module "bun:test" {
 }
 
 declare const Bun: {
+  Archive: new (bytes: Uint8Array) => { files(): Promise<Map<string, File>> };
+  zstdDecompressSync(bytes: Uint8Array): Uint8Array;
   SQL: new (url: string, options?: Record<string, unknown>) => {
     unsafe<T = Record<string, unknown>>(sql: string, params?: readonly unknown[]): Promise<T[]>;
     begin<T>(work: (transaction: {
@@ -130,14 +133,14 @@ declare const Bun: {
   YAML: { parse(source: string): unknown; stringify(value: unknown): string };
   spawnSync(argv: string[], options?: { cwd?: string; stdout?: "pipe" | "inherit"; stderr?: "pipe" | "inherit" | "ignore";
     env?: Record<string, string | undefined>; timeout?: number }): { exitCode: number; stdout: Uint8Array; stderr: Uint8Array };
-  spawn(argv: string[], options: { cwd?: string; env?: Record<string, string | undefined>; stdout: "pipe"; stderr: "ignore" }): {
+  spawn(argv: string[], options: { cwd?: string; env?: Record<string, string | undefined>; stdout: "pipe" | "ignore"; stderr: "ignore"; timeout?: number }): {
     stdout: ReadableStream<Uint8Array>; pid: number; exitCode: number | null; exited: Promise<number>; kill(): void;
   };
   serve(options: { port: number; hostname?: string; fetch: (request: Request, server: { timeout(request: Request, seconds: number): void }) => Response | Promise<Response> }): { url: URL; port: number; stop(): void };
   file(path: string): Blob;
   write(path: string, source: unknown): Promise<number>;
 };
-declare const process: { env: Record<string, string | undefined>; execPath: string; platform: string; pid: number; getuid?(): number; kill(pid: number, signal: 0): boolean; cwd(): string; exit(code?: number): never; exitCode?: number; stdout: { write(value: string): boolean }; stderr: { write(value: string): boolean } };
+declare const process: { env: Record<string, string | undefined>; execPath: string; platform: string; arch: string; argv: string[]; pid: number; getuid?(): number; kill(pid: number, signal: 0): boolean; cwd(): string; exit(code?: number): never; exitCode?: number; stdout: { write(value: string): boolean }; stderr: { write(value: string): boolean } };
 declare const Buffer: {
   from(value: any, encoding?: string): any;
   from(value: ArrayBufferLike, offset: number, length: number): any;

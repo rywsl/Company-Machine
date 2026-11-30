@@ -8,13 +8,14 @@ import type { PrepareProjectSources, PreparedProjectSources } from "./project-so
 import { foremanMailboxContract, openForemanMailbox } from "./foreman-mailbox";
 import type { RegisterRepository } from "./project-registration";
 import { AcpTransport, defaultAcpSpawn, type AcpSpawn } from "./acp";
-import { OfficialCliTransport, foremanContainerNetwork, harnessAcpAvailable, harnessControlPlaneRoot, harnessEndpointEnv, harnessFailureReason, resolveHarnessExecutable, resolveOfficialHarness, type HarnessSessionRequest, type OfficialSpawn } from "./harness";
+import { OfficialCliTransport, foremanContainerNetwork, useAcpProcess, harnessControlPlaneRoot, harnessEndpointEnv, harnessFailureReason, resolveOfficialHarness, type HarnessSessionRequest, type OfficialSpawn } from "./harness";
 import { HarnessTurn } from "./harness-turn";
 import { ForemanReplyRedactor, foremanCredentialAsync, redactForemanText } from "./foreman-credentials";
 import { writePlatformContract } from "./platform-contract";
 import { SourceFetcher } from "./source-fetcher";
 import { randomUuid } from "./legacy/foundation";
 import { FOREMAN_SESSION_RETRY_LIMIT, harnessRetryDelayMs, isTransientHarnessFailure } from "./harness-failure";
+import { getActivePlatformSettings } from "./platform-settings";
 
 export interface ForemanCoordinatorOptions {
   store: SqliteStore;
@@ -163,26 +164,17 @@ export class ForemanCoordinator {
       this.options.events.publish("foreman.session.failed", { inboxId: id, reason: "foreman-harness-not-configured" });
       return;
     }
-    const executionMode = profile.executionMode ?? (profile.image ? "trusted_container" : "native_host");
-    if (executionMode === "trusted_container" && !profile.image) {
-      const reason = "可信 Foreman 尚未配置 digest 固定的 Harness 镜像";
+    if (!this.options.spawn && !this.options.acpSpawn && !(getActivePlatformSettings().acp.enabled[definition.id] ?? definition.id === "codex")) {
+      const reason = `${definition.displayName} 尚未启用`;
       this.options.store.setForemanBusinessStatus(id, "blocked_environment", reason);
-      this.options.events.publish("foreman.runtime.blocked", { inboxId: id, reason, executionMode });
+      this.options.events.publish("foreman.runtime.blocked", { inboxId: id, reason, executionMode: profile.executionMode ?? "trusted_container" });
       return;
     }
-    const acpAvailable = harnessAcpAvailable(definition, profile.image, Boolean(this.options.acpSpawn));
-    const cliAvailable = Boolean(this.options.spawn || profile.image || Bun.which(resolveHarnessExecutable(definition)));
-    if (definition.transportPreference === "acp" && !acpAvailable && !cliAvailable) {
-      const claimToken = randomUuid();
-      const claimed = this.options.store.claimForemanMessage(id, claimToken);
-      if (claimed) {
-        const event = this.options.store.failForemanMessage(id, {
-          sessionId: `${definition.id}:${claimed.messageId}`,
-          harness: definition.id,
-          reason: "official-acp-unavailable",
-        }, claimToken);
-        if (event) this.options.events.notifyCommitted(event);
-      }
+    const executionMode = profile.executionMode ?? (profile.image ? "trusted_container" : "native_host");
+    if (executionMode === "trusted_container" && !profile.image) {
+      const reason = "正在准备厂长运行环境";
+      this.options.store.setForemanBusinessStatus(id, "blocked_environment", reason);
+      this.options.events.publish("foreman.runtime.blocked", { inboxId: id, reason, executionMode });
       return;
     }
     if (profile.image && this.options.ensureRuntime) {
@@ -219,7 +211,7 @@ export class ForemanCoordinator {
     let turn = new HarnessTurn();
     const owner: ActiveForemanTurn = { turn };
     this.turns.set(id, owner);
-    const useAcp = definition.transportPreference === "acp" && acpAvailable;
+    const useAcp = useAcpProcess(this.options.spawn, this.options.acpSpawn);
     let mailbox: ReturnType<typeof openForemanMailbox> | undefined;
     let sourceMounts: PreparedProjectSources | undefined;
     let finishing = false;
@@ -356,8 +348,8 @@ export class ForemanCoordinator {
       });
       const safeSessionId = (value?: string) => value && (!credential || !value.includes(credential.value))
         && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,191}$/.test(value) ? value : undefined;
-      const executeAttempt = async (attemptResumeId?: string, cliFallback = false) => {
-        const attemptUsesAcp = useAcp && !cliFallback;
+      const executeAttempt = async (attemptResumeId?: string) => {
+        const attemptUsesAcp = useAcp;
         const transport = attemptUsesAcp
           ? new AcpTransport(definition, turn.ownProcess(this.options.acpSpawn ?? defaultAcpSpawn))
           : new OfficialCliTransport(definition, turn.ownCliProcess(this.options.spawn), this.options.store.clock);
@@ -459,16 +451,6 @@ export class ForemanCoordinator {
         owner.turn = turn;
         owner.resume = undefined;
         result = await executeAttempt();
-      }
-      // Any ACP-first Harness may retry through its documented CLI after an
-      // ACP startup failure. AcpTransport classifies post-prompt failures and
-      // the attempt itself never retries those after a side effect.
-      if (result.failure && definition.cliFallback && useAcp && !result.sideEffect && !result.reply.trim()) {
-        await turn.close();
-        turn = new HarnessTurn();
-        owner.turn = turn;
-        owner.resume = undefined;
-        result = await executeAttempt(undefined, true);
       }
       if (stopped()) return;
       officialId = result.officialId ?? retrySessionId;

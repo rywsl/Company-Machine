@@ -920,7 +920,7 @@ export class SqliteStore {
       baseUrl: row.base_url,
       model: row.model,
       mode: row.mode,
-      executionMode: row.execution_mode === "native_host" ? "native_host" : row.role === "foreman" ? "trusted_container" : "native_host",
+      executionMode: row.execution_mode === "trusted_container" || row.image ? "trusted_container" : "native_host",
       sessionTimeoutSeconds: row.session_timeout_s,
       thinkingEffort: row.thinking_effort ?? (row.role === "foreman" ? "max" : "medium"),
       contextTokens: row.context_tokens ?? defaultContextTokens(row.role),

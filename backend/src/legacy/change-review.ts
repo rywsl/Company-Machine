@@ -1,11 +1,11 @@
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { AcpTransport, defaultAcpSpawn, withAcpFallback } from "../acp";
+import { AcpTransport, defaultAcpSpawn } from "../acp";
 import { redactForemanText } from "../foreman-credentials";
 import {
-  harnessAcpAvailable, harnessCredentialVariable, harnessEndpointEnv, OfficialCliTransport,
-  officialHarness, requireDeclaredTransport, type HarnessDefinition, type HarnessTransport,
+  harnessCredentialVariable, harnessEndpointEnv,
+  officialHarness, type HarnessDefinition, type HarnessTransport,
 } from "../harness";
 import { HarnessTurn } from "../harness-turn";
 import { operatorMailboxTarget } from "../platform-contract";
@@ -60,12 +60,8 @@ function configuredReviewers(root: string): { reviewers: Reviewer[]; reviewRoute
   };
 }
 
-function reviewerTransport({ definition, image }: Reviewer, turn: HarnessTurn): HarnessTransport {
-  const kind = requireDeclaredTransport(definition, harnessAcpAvailable(definition, image));
-  const cli = new OfficialCliTransport(definition, turn.ownCliProcess());
-  if (kind === "official-cli") return cli;
-  const acp = new AcpTransport(definition, turn.ownProcess(defaultAcpSpawn));
-  return definition.cliFallback ? withAcpFallback(acp, cli) : acp;
+function reviewerTransport({ definition }: Reviewer, turn: HarnessTurn): HarnessTransport {
+  return new AcpTransport(definition, turn.ownProcess(defaultAcpSpawn));
 }
 
 function sameRuntime(reviewer: Reviewer, active: Snapshot, candidate: Snapshot, runtime: string): boolean {

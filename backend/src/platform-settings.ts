@@ -33,6 +33,8 @@ export interface PlatformSettings {
     npmRegistry?: string;
     startTimeoutMs: number;
     enableSessionResume: boolean;
+    enabled: Partial<Record<OfficialHarnessName, boolean>>;
+    scope: Partial<Record<OfficialHarnessName, "local" | "container">>;
     overrides: Partial<Record<OfficialHarnessName, HarnessRuntimeOverride>>;
   };
   autonomy: {
@@ -51,6 +53,7 @@ export type PlatformSettingsPatch = {
   runtime?: Partial<PlatformSettings["runtime"]>;
   sandbox?: Partial<PlatformSettings["sandbox"]>;
   acp?: Partial<Omit<PlatformSettings["acp"], "overrides">> & {
+    enabled?: Record<string, boolean>;
     overrides?: Record<string, Partial<HarnessRuntimeOverride> | null>;
   };
   autonomy?: Partial<Omit<PlatformSettings["autonomy"], "changesets">> & {
@@ -62,6 +65,17 @@ const domainPattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z
 const safePathPattern = /^[A-Za-z0-9_./:\\-]+$/;
 const safeArgPattern = /^[A-Za-z0-9_./:=@-]+$/;
 const pinnedImagePattern = /^[^\s@]+@sha256:[0-9a-f]{64}$/i;
+
+const DEFAULT_HARNESS_ENABLED: Partial<Record<OfficialHarnessName, boolean>> = {
+  codex: true,
+  "claude-code": false,
+  "deepseek-harness": false,
+  zcode: false,
+  "kimi-code": false,
+  pi: false,
+  "qwen-code": false,
+  "antigravity-cli": false,
+};
 
 let activeOverride: PlatformSettingsPatch = {};
 
@@ -151,6 +165,8 @@ export function defaultPlatformSettings(env: NodeJS.ProcessEnv = process.env): P
       npmRegistry: cleanString(env.MAO_NPM_REGISTRY),
       startTimeoutMs: 30_000,
       enableSessionResume: true,
+      enabled: { ...DEFAULT_HARNESS_ENABLED },
+      scope: {},
       overrides: {},
     },
     autonomy: {
@@ -246,6 +262,27 @@ export function validatePlatformSettingsPatch(input: unknown): PlatformSettingsP
       if (typeof resume !== "boolean") throw new Error("acp.enableSessionResume must be a boolean");
       acpPatch.enableSessionResume = resume;
     }
+    if (acp.scope !== undefined) {
+      if (!acp.scope || typeof acp.scope !== "object" || Array.isArray(acp.scope)) throw new Error("acp.scope must be an object");
+      acpPatch.scope = {};
+      for (const [id, scope] of Object.entries(acp.scope)) {
+        const definition = officialHarness(id);
+        if (!definition || (scope !== "local" && scope !== "container")) throw new Error("Invalid Harness or execution scope");
+        acpPatch.scope[definition.id] = scope;
+      }
+    }
+    if (acp.enabled !== undefined) {
+      if (!acp.enabled || typeof acp.enabled !== "object" || Array.isArray(acp.enabled)) {
+        throw new Error("acp.enabled must be an object");
+      }
+      const enabled: Record<string, boolean> = {};
+      for (const [runtimeId, value] of Object.entries(acp.enabled as Record<string, unknown>)) {
+        if (!officialHarness(runtimeId)) throw new Error(`Unknown official Harness in acp.enabled: ${runtimeId}`);
+        if (typeof value !== "boolean") throw new Error(`acp.enabled.${runtimeId} must be a boolean`);
+        enabled[runtimeId] = value;
+      }
+      acpPatch.enabled = enabled;
+    }
     if (acp.overrides !== undefined) {
       if (!acp.overrides || typeof acp.overrides !== "object" || Array.isArray(acp.overrides)) {
         throw new Error("acp.overrides must be an object");
@@ -335,6 +372,12 @@ export function validatePlatformSettingsPatch(input: unknown): PlatformSettingsP
 export function mergePlatformSettings(base: PlatformSettings, patch?: PlatformSettingsPatch, updatedAt?: string): PlatformSettings {
   if (!patch) return base;
   const overrides: Partial<Record<OfficialHarnessName, HarnessRuntimeOverride>> = { ...base.acp.overrides };
+  const enabled: Partial<Record<OfficialHarnessName, boolean>> = { ...base.acp.enabled };
+  if (patch.acp?.enabled) {
+    for (const [key, value] of Object.entries(patch.acp.enabled)) {
+      enabled[key as OfficialHarnessName] = value;
+    }
+  }
   if (patch.acp?.overrides) {
     for (const [key, value] of Object.entries(patch.acp.overrides)) {
       const runtimeKey = key as OfficialHarnessName;
@@ -365,6 +408,8 @@ export function mergePlatformSettings(base: PlatformSettings, patch?: PlatformSe
       npmRegistry: patch.acp && "npmRegistry" in patch.acp ? patch.acp.npmRegistry : base.acp.npmRegistry,
       startTimeoutMs: patch.acp?.startTimeoutMs ?? base.acp.startTimeoutMs,
       enableSessionResume: patch.acp?.enableSessionResume ?? base.acp.enableSessionResume,
+      enabled,
+      scope: { ...base.acp.scope, ...patch.acp?.scope },
       overrides,
     },
     autonomy: {

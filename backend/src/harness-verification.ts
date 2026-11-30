@@ -1,11 +1,10 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AcpTransport, defaultAcpSpawn, withAcpFallback, type AcpSpawn } from "./acp";
-import { OfficialCliTransport, foremanContainerNetwork, requireDeclaredTransport, harnessAcpAvailable, harnessCredentialVariable, harnessEndpointEnv, harnessFailureReason, piContainerMountRequirement, resolveOfficialHarness, supportsContainerMounts, type HarnessSession, type OfficialSpawn } from "./harness";
+import { AcpTransport, defaultAcpSpawn, type AcpSpawn } from "./acp";
+import { OfficialCliTransport, foremanContainerNetwork, useAcpProcess, harnessCredentialVariable, harnessEndpointEnv, harnessFailureReason, piContainerMountRequirement, resolveOfficialHarness, supportsContainerMounts, type HarnessSession, type OfficialSpawn } from "./harness";
 import type { HarnessProfile } from "./models";
 import { foremanCredentialAsync, redactForemanText } from "./foreman-credentials";
-import { zcodeNativeRequirement } from "./zcode-harness";
 
 const verificationReply = "MAO-OK";
 export type HarnessVerificationReasonCode = "HARNESS_NOT_FOUND" | "BASE_URL_INVALID" | "CREDENTIAL_MISSING" | "RUNTIME_UNAVAILABLE" | "TRANSPORT_UNAVAILABLE" | "TEXT_ONLY_REQUIRED" | "TEXT_MISMATCH" | "SESSION_FAILED" | "TIMEOUT" | "CANCELLED" | "HARNESS_ERROR";
@@ -41,14 +40,7 @@ export async function verifyHarness(profile: HarnessProfile, options: Verificati
     return failed("Harness Base URL 无效", "BASE_URL_INVALID");
   }
   if (definition.id === "pi" && env.MAO_PI_BASE_URL && profile.image && !supportsContainerMounts()) return failed(piContainerMountRequirement, "HARNESS_ERROR");
-  if (definition.id === "zcode" && profile.image) return failed(zcodeNativeRequirement, "HARNESS_ERROR");
-  const acpAvailable = harnessAcpAvailable(definition, profile.image, Boolean(options.acpSpawn));
-  let useAcp: boolean;
-  try {
-    useAcp = requireDeclaredTransport(definition, acpAvailable) === "acp";
-  } catch (error) {
-    return failed(error instanceof Error ? error.message : "官方 Harness 传输不可用", "TRANSPORT_UNAVAILABLE");
-  }
+  const useAcp = useAcpProcess(options.spawn, options.acpSpawn);
 
   let stopped = false;
   let workspace: string | undefined;
@@ -79,7 +71,7 @@ export async function verifyHarness(profile: HarnessProfile, options: Verificati
   const acpSpawn = options.acpSpawn ?? (profile.role === "operator" ? options.spawn : undefined) ?? defaultAcpSpawn;
   const cli = new OfficialCliTransport(definition, options.spawn);
   const transport = useAcp
-    ? withAcpFallback(new AcpTransport(definition, async (...args) => trackProcess(await acpSpawn(...args))), cli)
+    ? new AcpTransport(definition, async (...args) => trackProcess(await acpSpawn(...args)))
     : cli;
 
   async function probe(): Promise<Outcome> {
