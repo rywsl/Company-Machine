@@ -25,7 +25,7 @@ export function OperatorBindingForm({ unitId, binding, harnesses, profiles, onCo
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState("");
   const profile = profiles.find((item) => item.role === "operator" && item.runtime === runtime);
-  const runtimeAvailable = harnesses.some((item) => item.id === runtime);
+  const runtimeAvailable = harnesses.some((item) => item.id === runtime && item.enabled);
   const bindingMessage = binding.reason === operatorHarnessMismatch
     ? describeOperatorHarnessMismatch(binding.requiredRuntime, binding.configuredRuntimes)
     : binding.reason && status[binding.reason];
@@ -57,7 +57,7 @@ export function OperatorBindingForm({ unitId, binding, harnesses, profiles, onCo
         <span>官方 Harness</span>
         <select value={runtimeAvailable ? runtime : ""} onChange={(event) => setRuntime(event.target.value)} required>
           <option value="">选择 Harness</option>
-          {harnesses.map((harness) => <option key={harness.id} value={harness.id}>{harness.name}</option>)}
+          {harnesses.filter(h => h.enabled || h.id === runtime).map((harness) => <option key={harness.id} disabled={!harness.enabled} value={harness.id}>{harness.name}{!harness.enabled && " · 未启用"}</option>)}
         </select>
       </label>
       <label className="config-field">

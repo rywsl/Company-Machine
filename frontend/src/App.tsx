@@ -981,7 +981,7 @@ function emptyHarnessForm(
     max_attempts: String(profile?.max_attempts ?? shared?.max_attempts ?? 2),
     backoff_s: String(profile?.backoff_s ?? shared?.backoff_s ?? 60),
     mode: role === "foreman" ? (profile?.mode ?? "resident") : "session",
-    execution_mode: profile?.execution_mode ?? (role === "foreman" ? "trusted_container" : "native_host"),
+    execution_mode: profile?.execution_mode ?? "trusted_container",
   };
 }
 
@@ -1002,12 +1002,12 @@ function HarnessConfigPanel({
   onSaved: (profile: HarnessProfile, foreman: Bootstrap["foreman"]) => void;
   onAskForeman: (ref: ContextReference) => void;
 }): ReactElement | null {
-  const profiles = (bootstrap.harness_profiles ?? []).filter((item) => item.role === role);
+  const profiles = (bootstrap.harness_profiles ?? []).filter(item => item.role === role && bootstrap.harnesses.some(h => h.id === item.runtime && h.enabled));
   const presetProfiles = (bootstrap.harness_profiles ?? []).filter((item) =>
-    (item.role === role || role === "operator") && (item.api_key_configured || Boolean(item.base_url) || item.local_configured || item.execution_mode === "native_host"),
+    bootstrap.harnesses.some(h => h.id === item.runtime && h.enabled) && (item.role === role || role === "operator") && (item.api_key_configured || Boolean(item.base_url) || item.local_configured || item.execution_mode === "native_host"),
   );
-  const runtimes = bootstrap.harnesses.filter((item) => item.kind === "agent-cli" || item.roles?.includes(role));
-  const localRuntimes = runtimes.filter((item) => item.host_available && item.available !== false);
+  const runtimes = bootstrap.harnesses.filter(item => item.enabled && item.roles?.includes(role));
+  const localRuntimes = runtimes.filter(item => item.execution_scope === "local");
   const [selectedProfile, setSelectedProfile] = useState("");
   const [selectedPresetId, setSelectedPresetId] = useState("");
   const [localMode, setLocalMode] = useState(false);
@@ -1038,8 +1038,10 @@ function HarnessConfigPanel({
     setSelectedProfile(current?.id ?? "");
     setSelectedPresetId(current?.id ?? "");
     setSavedProfile(current ?? null);
-    setForm(emptyHarnessForm(role, initialRuntime ?? runtimes[0]?.id ?? "", current, sharedProfile, bootstrap.trusted_foreman_image?.image ?? undefined));
-    setLocalMode(Boolean(current?.local_configured || current?.execution_mode === "native_host" && !current.base_url && !current.api_key_configured));
+    const next = emptyHarnessForm(role, initialRuntime ?? runtimes[0]?.id ?? "", current, sharedProfile, bootstrap.trusted_foreman_image?.image ?? undefined);
+    const local = current ? current.execution_mode === "native_host" : runtimes.find(h => h.id === next.runtime)?.execution_scope === "local";
+    setForm(local ? { ...next, execution_mode: "native_host", image: "", model: next.model || "default" } : next);
+    setLocalMode(local);
     setApiKeySource(current?.api_key_configured ? current.id : "");
     setNewVaultKey("");
     setMessage("");
@@ -1092,6 +1094,7 @@ function HarnessConfigPanel({
   const loadLocalHarness = (runtime: string) => {
     if (!runtime) {
       setLocalMode(false);
+      update("execution_mode", "trusted_container");
       return;
     }
     const profile = profiles.find((item) => item.runtime === runtime);
@@ -1160,7 +1163,7 @@ function HarnessConfigPanel({
       const first = result.models[0];
       if (first) {
         update("model", first.id);
-        update("runtime", first.candidates[0]?.runtime ?? form.runtime);
+        update("runtime", first.candidates.find(candidate => runtimes.some(h => h.id === candidate.runtime))?.runtime ?? form.runtime);
       }
       setMessage(`已发现 ${result.models.length} 个模型，请选择要使用的模型`);
     } catch (error) {
@@ -1174,7 +1177,7 @@ function HarnessConfigPanel({
     setModelQuery("");
     setModelPickerOpen(false);
     const selected = catalog?.models.find((item) => item.id === value);
-    const runtime = selected?.candidates[0]?.runtime;
+    const runtime = selected?.candidates.find(candidate => runtimes.some(h => h.id === candidate.runtime))?.runtime;
     if (runtime) update("runtime", runtime);
   };
   const selectInterface = (value: HarnessForm["interface_type"]) => {
@@ -1404,7 +1407,7 @@ function HarnessConfigPanel({
           <label className="config-field">
             <span>Harness 运行器</span>
             <select value={form.runtime} onChange={(event) => update("runtime", event.target.value)} required>
-              <option value="">选择 agent-cli runtime</option>
+              <option value="">选择 Harness</option>
               {runtimes.map((item) => (
                 <option key={item.id} value={item.id}>
                   {item.name}
@@ -1417,8 +1420,8 @@ function HarnessConfigPanel({
             <label className="config-field">
               <span>Foreman 执行环境</span>
               <select value={form.execution_mode} onChange={(event) => { update("execution_mode", event.target.value); if (event.target.value !== "native_host") setLocalMode(false); }}>
-                <option value="trusted_container">可信容器（root、bridge、可安装项目依赖）</option>
-                <option value="native_host">本机官方 Harness（需通过能力探针）</option>
+                <option value="trusted_container">容器</option>
+                <option value="native_host">本机</option>
               </select>
             </label>
           )}
@@ -1436,18 +1439,6 @@ function HarnessConfigPanel({
               <input title="Harness 支持的上下文窗口大小" type="number" min="1" value={form.context} onChange={(event) => update("context", event.target.value)} />
             </label>
           </div>
-          <label className="config-field">
-            <span title="可信容器使用的镜像引用，必须包含 sha256 固定摘要。">可信容器镜像</span>
-            <input
-              value={form.image}
-              onChange={(event) => update("image", event.target.value)}
-              placeholder="registry/repository@sha256:64 位摘要"
-            />
-            <small className="field-hint">
-              这是容器镜像引用，不是下载网页地址。平台默认状态：{bootstrap.trusted_foreman_image?.status === "ready" ? "已准备" : "待部署"}
-              {bootstrap.trusted_foreman_image?.version ? `，版本 ${bootstrap.trusted_foreman_image.version}` : ""}。
-            </small>
-          </label>
           <div className="config-grid">
             <label className="config-field">
               <span title="none 禁止出网，egress 通过受控中继，bridge 仅用于可信 Foreman。">网络权限</span>
@@ -2270,7 +2261,7 @@ function NodeDetail({
             />
           ) : (
             <div className="detail-section">
-              <span className="eyebrow">HARNESS CLI</span>
+              <span className="eyebrow">HARNESS</span>
               <div className="config-summary">
                 <strong>{profile ? `${profile.runtime} · ${profile.model}` : "未配置"}</strong>
                 <small>
@@ -4550,27 +4541,6 @@ export function App(): ReactElement {
     setSelected(null);
   };
 
-  const useLocalHarness = async (role: "foreman" | "operator", runtime: string) => {
-    const current = bootstrap?.harness_profiles?.find((item) => item.role === role && item.runtime === runtime);
-    const result = await configureHarness({
-      role,
-      runtime,
-      model: current?.model || "default",
-      base_url: "",
-      execution_mode: "native_host",
-      mode: role === "foreman" ? "resident" : "session",
-      network: "none",
-      ...(current?.thinking_effort ? { thinking_effort: current.thinking_effort } : {}),
-      ...(current?.context ? { context: current.context } : {}),
-      ...(current?.session_timeout_s ? { session_timeout_s: current.session_timeout_s } : {}),
-      ...(current?.session_budget_usd !== undefined ? { session_budget_usd: current.session_budget_usd } : {}),
-      ...(current?.daily_budget_usd !== undefined ? { daily_budget_usd: current.daily_budget_usd } : {}),
-      ...(current?.max_attempts !== undefined ? { max_attempts: current.max_attempts } : {}),
-      ...(current?.backoff_s !== undefined ? { backoff_s: current.backoff_s } : {}),
-    });
-    updateHarnessProfile(result.profile, result.foreman);
-  };
-
   const updateForemanInline = async (patch: { model?: string; thinking_effort?: string; execution_mode?: "trusted_container" | "native_host" }) => {
     const current = bootstrap?.foreman.profile;
     if (!current) throw new Error("厂长尚未完成配置");
@@ -4771,7 +4741,6 @@ export function App(): ReactElement {
               onRuntimeReady={retry}
               onConfigureForeman={openForemanConfig}
               onConfigureOperator={openOperatorSettings}
-              onUseLocalHarness={useLocalHarness}
               onAskForeman={handleAskForeman}
             />
             {harnessConfigRole && (
