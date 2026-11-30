@@ -13,7 +13,7 @@
 **做什么（M4）**
 
 - 用与编译期相同的规则展开 `map`、`switch`、`until`、`subline`。内核已经检查过的约束（类型、无环、预算倍数、`max_items`）在运行期不另写一套。
-- planner 产出的 Plan 在封存前做 V1（schema）、V2（与产线相同的编译）和 `plan_bounds`。失败则 job `REJECTED`，反馈回到下一次 attempt。通过后把子 DAG 挂到**同一个 epoch** 的当前 run 上。
+- planner 产出的 Plan 在封存前做 V1（schema）、V2（与产线相同的编译）和 `plan_bounds`。失败则 job `REJECTED`，反馈回到下一次 attempt。通过后把子 产线 挂到**同一个 epoch** 的当前 run 上。
 - 运行期才出现的边，按 factory-profile 第 5 章的 `resolve` 追加到该 epoch 的解析表。已有行不改（I14）。
 
 **不做什么**
@@ -192,7 +192,7 @@ Bun 在父 RunPlan 中保存子计划及其摘要，编译时拒绝递归引用�
    - 嵌套：Plan 本身深度为 1。Plan 里的 `subline` 再加 1。出现 planner 角色的步骤 → `PLAN_BOUNDS`（禁止 Plan 再产出 Plan）。深度 `>` `max_depth` → `PLAN_BOUNDS`。
 4. **预算**。用与 `compile_run_plan` 相同的 `cost_item` 规则求和（含转换、含 map/until 倍数）。和 `>` `plan_bounds.budget_usd`（若声明了）→ `PLAN_BUDGET`。和 `>` `run.value()["budget"]["remaining_usd"]` → `PLAN_BUDGET`。等于允许。
 5. **V2**。把 Plan 的 steps 当作一条临时产线做与 5.2–5.4 相同的绑定、解析与环检查。解析只调用 factory-profile 的 `resolve`，并与“若这条边已在解析表里则必须得到同一条链”核对。表里没有的键可以追加（`origin: runtime`）。`no-converter` → 诊断 `E-NO-CONVERTER`，并 `ConversionStore.open_or_merge`。这使 `ok` 为假，job 走 `REJECTED`，**不**把父 run 登记进转换需求的 `blocked_runs`。planner 可以换一个不需要该转换的 Plan。
-6. 父产线里若有普通工位的输入绑到 planner 的 plan 端口：`compile_dynamic` 在编译父产线时就失败，错误码 `PLAN_SHAPE`。plan 端口不是下游物料。子 DAG 由本模块挂上，不通过 Bean 传递给另一个工位。
+6. 父产线里若有普通工位的输入绑到 planner 的 plan 端口：`compile_dynamic` 在编译父产线时就失败，错误码 `PLAN_SHAPE`。plan 端口不是下游物料。子 产线 由本模块挂上，不通过 Bean 传递给另一个工位。
 
 执行：
 

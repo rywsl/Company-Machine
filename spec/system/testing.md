@@ -94,11 +94,11 @@ MAO_CONTAINER_RUNTIME=kiri bun run tools/verify-runtime.ts --foreman
 
 Kiri 厂长验收必须在 Linux 进程中执行。验收前用 `MAO_CONTAINER_RUNTIME=kiri bun run factory runtime doctor` 确认 headless Unix socket、Linux 容器平台和 Docker API 均可用。Windows Podman 只覆盖工位路径，不能作为容器厂长邮箱的实机证据。
 
-设置 `MAO_CONTAINER_RUNTIME=podman` 可复用这套验收。容器内的 Bun 夹具通过厂长邮箱登记仓库、查询 Operator 和 Machine、保存 DAG，并为登记的项目申请一个必需密钥。重复申请应复用同一记录。夹具再把第二个仓库加入同一业务系统并读取四个基础单元。随后通过项目接收入口提交文件夹和私有 CAS 上传文件，验证两项来源的挂载只读、交付字节正确、该轮无法登记其他仓库，以及会话结束时邮箱和暂存文件已清理。夹具通过官方 CLI 的 JSONL 适配器返回回复，运行时无需模型凭证。
+设置 `MAO_CONTAINER_RUNTIME=podman` 可复用这套验收。容器内的 Bun 夹具通过厂长邮箱登记仓库、查询 Operator 和 Machine、保存 产线，并为登记的项目申请一个必需密钥。重复申请应复用同一记录。夹具再把第二个仓库加入同一业务系统并读取四个基础单元。随后通过项目接收入口提交文件夹和私有 CAS 上传文件，验证两项来源的挂载只读、交付字节正确、该轮无法登记其他仓库，以及会话结束时邮箱和暂存文件已清理。夹具通过官方 CLI 的 JSONL 适配器返回回复，运行时无需模型凭证。
 
-同一命令执行两个 Operator。上游暂存二进制产物并通过官方 CLI 的 JSONL 适配器声明文件。宿主核对 CAS 摘要、项目下载权限和所属业务系统。DAG 后继读取只读挂载并核对文件字节，结束后检查临时目录已清理。
+同一命令执行两个 Operator。上游暂存二进制产物并通过官方 CLI 的 JSONL 适配器声明文件。宿主核对 CAS 摘要、项目下载权限和所属业务系统。产线 后继读取只读挂载并核对文件字节，结束后检查临时目录已清理。
 
-厂长验收还会把登记的业务系统导出为业务包，在独立买方根目录完成静态校验和导入。买方不会继承卖方的运行队列、Harness 配置、来源主机路径或凭据值，项目密钥请求重新处于 `requested` 状态。随后买方只配置新的官方 Harness 镜像，创建一次业务运行，先让上游 Operator 读取导入包中的 CAS 物料，再让 DAG 后继读取上游新产物。Kiri Linux headless 与 Podman 均需通过这条路径，且验收结束后只保留买方 CAS，来源暂存和 Operator 物料暂存全部清理。
+厂长验收还会把登记的业务系统导出为业务包，在独立买方根目录完成静态校验和导入。买方不会继承卖方的运行队列、Harness 配置、来源主机路径或凭据值，项目密钥请求重新处于 `requested` 状态。随后买方只配置新的官方 Harness 镜像，创建一次业务运行，先让上游 Operator 读取导入包中的 CAS 物料，再让 产线 后继读取上游新产物。Kiri Linux headless 与 Podman 均需通过这条路径，且验收结束后只保留买方 CAS，来源暂存和 Operator 物料暂存全部清理。
 
 ### 5.2 端到端
 
@@ -127,6 +127,7 @@ Kiri 厂长验收必须在 Linux 进程中执行。验收前用 `MAO_CONTAINER_R
 | 文件 | 验证 |
 |---|---|
 | `backend/tests/api.test.ts` | 业务系统和项目接收、密钥保险箱与资源恢复、source-tool 资源就绪后的 UnitRun 恢复、资产限量与归档排序、对话入队及取消、SSE 分页回放与跨进程写入 |
+| `backend/tests/prompt-catalog.test.ts` | 独立 UI/提示词语言默认值、校验和英文提示词渲染 |
 | `backend/tests/storage-providers.test.ts` | 默认本地 provider 选择、远程生产状态的同步 `createApp` 拒绝、OpenBao KV/Transit HTTP 边界、S3 凭据错误、幂等读写与回滚删除、同步生产状态 provider 注入兼容，以及本地应用 provider 状态投影 |
 | `backend/tests/storage-bun-sql.test.ts` | Bun 原生 SQLite/PostgreSQL/MySQL 连接池、Promise-only 异步数据库边界、异步事务、占位符转换、MySQL 保留标识符转义、迁移、provider fail-closed，以及异步工厂不构造同步 CLI SQL provider 的静态门禁 |
 | `tools/sql-compatibility-harness.ts` | 真实 SQLite、PostgreSQL、MySQL provider 的异步服务启动、HTTP 健康检查、连接校验、重复 schema 初始化、迁移摘要和版本、表与索引统计、参数安全、幂等 BusinessRun、Artifact/Material、事件追加、并发序号分配、HMAC Ingress、Bearer 二进制 CAS 摄入、Ingress 重放保护、Delivery Webhook 失败重试、交付回执、Promise-only AsyncRunRepository、AsyncWarehouse、AsyncReceiptRepository、AsyncApprovalRepository、AsyncSchedulerRepository、AsyncLineRunner、AsyncJobCache 的 Job/Run、CAS/封存/血缘/物化、审批、调度、缓存和校验路径。动态异步路径还验证 Map 展开与 max_parallel 恢复、Subline 父子 Run、Until 迭代恢复和 Planner 冻结计划挂接、Registry 脚本工位从入队到封存输出的执行，以及通过同步 StateDatabase 注入的 Legacy JobStore、RunStore、LineRunner、Warehouse、ReceiptStore、TriggerEngine 和 Scheduler/Sink smoke。每个真实 provider 应达到 54 项测试和 52 条业务路径。真实 provider 不可用时失败且不产生隐藏 skip |
@@ -165,17 +166,16 @@ Kiri 厂长验收必须在 Linux 进程中执行。验收前用 `MAO_CONTAINER_R
 | `backend/tests/delivery-webhooks.test.ts` | Delivery Webhook HMAC 签名、状态持久化、失败重试和取消，以及 AsyncDeliveryWebhookManager 通过 AsyncBusinessStore Repository 访问 SQL 的边界 |
 | `backend/tests/backup.test.ts` | SQLite、CAS 与 Registry Git bundle 备份，检查原 ID、仓库与上传文件字节、Git 引用、凭据边界和损坏情况 |
 | `backend/tests/platform-backup.test.ts` | `mao-platform-backup/1` 多业务系统导出、CAS 闭集、目标 provider 导入、业务标识重映射以及多系统事务失败回滚 |
-| `backend/tests/business-records.test.ts` | 物料查询、业务 DAG 迁移与长链环路校验、跨平台 URI 凭据脱敏，以及同一 Conversion 从 planned/running 幂等升级为 completed 的状态合并 |
-| `backend/tests/business-runtime.test.ts` | 业务 DAG 节点集合限定执行范围、Operator 来源只读交接、缺少来源工具时的 waiting_resources 和资源请求、暂存物料的成功登记和下游挂载、文件下载授权、超时清理、启动前的运行时就绪和容器 Operator 的 ACP 能力边界 |
+| `backend/tests/business-records.test.ts` | 物料查询、业务 产线 迁移与长链环路校验、跨平台 URI 凭据脱敏，以及同一 Conversion 从 planned/running 幂等升级为 completed 的状态合并 |
+| `backend/tests/business-runtime.test.ts` | 业务 产线 节点集合限定执行范围、Operator 来源只读交接、缺少来源工具时的 waiting_resources 和资源请求、暂存物料的成功登记和下游挂载、文件下载授权、超时清理、启动前的运行时就绪和容器 Operator 的 ACP 能力边界 |
 | `backend/tests/business-graph-shadow.test.ts` | 同步和异步发布回放已封存物料，校验输入变化、未覆盖工位、预期改线与拒绝时的生效版本 |
 | `backend/tests/business-graph-harness-shadow.test.ts` | 同步和异步发布的离线 Harness 样本、固定启动配置、输出摘要、重复执行、绑定变化后的证据失效及异步外部合成样本的授权和凭据隔离 |
 | `backend/tests/material-files.test.ts` | 验证暂存普通文件、按摘要复用输入挂载、跨读取边界的密钥检测及临时文件清理 |
-| `backend/tests/cli.test.ts` | Bun 工厂命令、生产远程 provider 的同步 CLI 拒绝和 async server 边界、平台备份 CLI 的创建、校验和恢复、登记仓库与读取厂区 DAG、只读 Registry 检查与用法、缓存查询和失效、跨 epoch 重建、从冻结快照恢复审批和调度运行 |
+| `backend/tests/cli.test.ts` | Bun 工厂命令、生产远程 provider 的同步 CLI 拒绝和 async server 边界、平台备份 CLI 的创建、校验和恢复、登记仓库与读取厂区 产线、只读 Registry 检查与用法、缓存查询和失效、跨 epoch 重建、从冻结快照恢复审批和调度运行 |
 | `backend/tests/status.test.ts` | 工厂状态、按告警确定退出码、费用口径、Prometheus 文本及按活跃工位查询持久 Run 指标 |
 | `backend/tests/business-package.test.ts` | 业务包 CLI 跨目录移交、平台隔离清单、字节闭包校验、生产导入失败后的 blob 回滚、未来保护 envelope 拒绝和已知密钥拒绝 |
 | `backend/tests/changesets.test.ts` | ChangeSet 受理、Git 候选、MRL 风险、合同验证和影子运行 |
 | `backend/tests/foreman.test.ts` | 厂长队列、跨重开状态库的队列序号、运行中取消、官方 Harness 回复与完成事务、容器邮箱的业务持久化、厂区登记、单个项目密钥请求、项目来源交接和暂存文件清理 |
-| `backend/tests/harness-failure.test.ts` | 瞬时网络故障分类、MAO 或配置类终态故障排除，以及有界指数重试间隔 |
 | `backend/tests/conversion-requests.test.ts` | 转换需求跨重启合并，按冻结契约结案和回滚恢复，厂长 CLI 状态筛选 |
 | `backend/tests/server-recovery.test.ts` | 重开 SQLite 后恢复可派发的队列及密钥全部就绪的已授权工位，保留外部结果未知的执行状态，检查运行时就绪等待期间停止服务 |
 | `backend/tests/control-loop.test.ts` | 运行中取消停止官方 Harness、失败或取消后的单次重试，以及 JSON/SSE CORS 来源边界 |
@@ -190,7 +190,7 @@ Kiri 厂长验收必须在 Linux 进程中执行。验收前用 `MAO_CONTAINER_R
 | `backend/tests/trusted-foreman-image.test.ts` | 受管 Foreman 镜像按 Harness runtime 选择、拒绝 `mao-test/operator` 测试夹具，并清理历史错误镜像 |
 | `backend/tests/harness-verification.test.ts` | Harness 配置通过官方 CLI 和 ACP 验证，检查结果投影、运行时就绪、超时和配置更新 |
 | `backend/tests/deployment.test.ts` | 生产 systemd user service 不固定 Podman，Podman/Kiri readiness 由 Bun 控制面选择，生产镜像使用 Bun frozen lockfile 构建并排除运行态构建上下文 |
-| `tools/verify-official-harness.ts` | 真实官方 Harness 版本探测和声明传输握手；`--prompt-witness` 执行真实提示词会话，`--record-witness` 额外验证 `mao.record` 事件，`--acp-witness` 与 `--cli-witness` 可分别验证 ACP 和官方 CLI（Kimi CLI fallback）的真实会话，`--foreman-witness` 额外执行真实 `ForemanCoordinator` 轮次并检查 Talk 回执。DeepSeek Harness 同时发现官方 `deepseek-harness` 和 `dsh-acp` 入口，未配置本机凭据时输出 `missing_credentials` |
+| `tools/verify-official-harness.ts` | 真实官方 Harness 版本探测和声明传输握手；`--prompt-witness` 执行真实提示词会话，`--record-witness` 额外验证 `mao.record` 事件，`--acp-witness` 与 `--cli-witness` 可分别验证 ACP 和官方 CLI 的真实会话，`--foreman-witness` 额外执行真实 `ForemanCoordinator` 轮次并检查 Talk 回执。DeepSeek Harness 同时发现官方 `deepseek-harness` 和 `dsh-acp` 入口，未配置本机凭据时输出 `missing_credentials` |
 | `backend/tests/source-fetcher.test.ts` | 持久化源码缓存、GitHub archive fallback、归档路径校验和无 Git 工具诊断 |
 | `backend/tests/legacy-approvals.test.ts` | 工位审批的费用规则、尝试隔离、到期、缺失规则和不同 Runtime 的复核票数 |
 | `backend/tests/legacy-contract.test.ts` | validator 正反样例、GoldenSet、Baseline、转换等价、差分及 Sink 方案试运行恢复 |
@@ -286,7 +286,7 @@ await renderRegistry(dest, { images: await imageIds() });
 
 异步业务包测试运行在 `MAO_ASYNC_SQL=1` 下，并使用 Promise-only provider。最小闭环包括以下断言。
 
-- 导出闭包包含选定业务的项目、Source、基础单元、DAG、Artifact、Material、Conversion 和文件摘要，且不包含运行队列、Harness session、主机路径或明文密钥。
+- 导出闭包包含选定业务的项目、Source、基础单元、产线、Artifact、Material、Conversion 和文件摘要，且不包含运行队列、Harness session、主机路径或明文密钥。
 - 导入生成新的业务、项目、基础单元和记录标识，graph、lineage、inputs、outputs、Source 引用及文件授权全部重写，历史 Run 不进入执行队列。
 - 相同文件摘要的授权写入可重复执行，重复导入不会产生重复授权或重复 Blob。
 - 目标状态事务失败后状态完全回滚，只删除本次新写入且此前不存在的 Blob，源平台和共享 Blob 保持可用。

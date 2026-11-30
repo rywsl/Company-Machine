@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://mao.local/schemas/line.schema.json",
-  "title": "Line（产线：带类型的 DAG + 受限的动态构造）",
+  "title": "Line（产线：带类型的结构 + 受限的动态构造）",
   "type": "object",
   "required": ["apiVersion", "kind", "metadata", "spec"],
   "additionalProperties": false,

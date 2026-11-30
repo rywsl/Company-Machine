@@ -14,33 +14,26 @@ async function jsonResponse(response: Response) {
 }
 
 describe("Bun business backend", () => {
-  test("persists and reloads a validated Harness timeout from an older SQLite profile", async () => {
+  test("does not persist host timeout or retry controls in Harness profiles", async () => {
     const root = mkdtempSync(join(tmpdir(), "mao-harness-timeout-"));
     const dbPath = join(root, "factory.db");
-    const old = new SqliteStore(dbPath, dbPath);
-    old.saveHarnessProfile({ runtime: "claude-code", role: "foreman", baseUrl: "", model: "fixture", mode: "session" });
-    old.db.exec("ALTER TABLE harness_profiles DROP COLUMN session_timeout_s");
-    old.close();
     const app = createApp({ dbPath, legacyPath: dbPath, storageRoot: root, dispatchWork: false });
     const configure = (fields: object) => app.fetch(new Request("http://localhost/api/web/harnesses/configure", {
       method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ runtime: "claude-code", role: "foreman", model: "fixture", ...fields }),
     }));
     try {
-      expect(app.store.listHarnessProfiles()[0].sessionTimeoutSeconds).toBe(600);
-      for (const value of [0, 2_147_484, 1.5, "2", null]) {
-        expect((await configure({ session_timeout_s: value })).status).toBe(400);
-      }
-      const saved = await configure({ session_timeout_s: 45 });
-      expect((await jsonResponse(saved)).profile.session_timeout_s).toBe(45);
       app.store.saveHarnessProfile({ runtime: "codex", role: "operator", baseUrl: "", model: "operator-fixture", mode: "session", thinkingEffort: "low", contextTokens: 64000 });
-      const advanced = await configure({ thinking_effort: "max", context: 256000, session_budget_usd: 2, daily_budget_usd: 12, max_turns: 30, max_attempts: 3, backoff_s: 15 });
-      expect((await jsonResponse(advanced)).profile).toMatchObject({ thinking_effort: "max", context: 256000, session_budget_usd: 2, daily_budget_usd: 12, max_turns: 30, max_attempts: 3, backoff_s: 15 });
-      expect((await jsonResponse(await configure({ model: "other" }))).profile.session_timeout_s).toBe(45);
+      const advanced = await configure({ session_timeout_s: 45, thinking_effort: "max", context: 256000, session_budget_usd: 2, daily_budget_usd: 12, max_turns: 30, max_attempts: 3, backoff_s: 15 });
+      const advancedProfile = (await jsonResponse(advanced)).profile;
+      expect(advancedProfile).toMatchObject({ thinking_effort: "max", context: 256000, session_budget_usd: 2, daily_budget_usd: 12, max_turns: 30 });
+      expect(advancedProfile).not.toHaveProperty("session_timeout_s");
+      expect(advancedProfile).not.toHaveProperty("max_attempts");
+      expect(advancedProfile).not.toHaveProperty("backoff_s");
       const reopened = new SqliteStore(dbPath, dbPath);
       try {
-        expect(reopened.listHarnessProfiles().find((item) => item.role === "foreman")).toMatchObject({ sessionTimeoutSeconds: 45, model: "other", thinkingEffort: "max", contextTokens: 256000, sessionBudgetUsd: 2, dailyBudgetUsd: 12, maxTurns: 30, maxAttempts: 3, backoffSeconds: 15 });
-        expect(reopened.listHarnessProfiles().find((item) => item.role === "operator")).toMatchObject({ sessionTimeoutSeconds: 45, thinkingEffort: "low", contextTokens: 64000, sessionBudgetUsd: 2, dailyBudgetUsd: 12, maxTurns: 30, maxAttempts: 3, backoffSeconds: 15 });
+        expect(reopened.listHarnessProfiles().find((item) => item.role === "foreman")).toMatchObject({ thinkingEffort: "max", contextTokens: 256000, sessionBudgetUsd: 2, dailyBudgetUsd: 12, maxTurns: 30 });
+        expect(reopened.listHarnessProfiles().find((item) => item.role === "operator")).toMatchObject({ thinkingEffort: "low", contextTokens: 64000 });
       }
       finally { reopened.close(); }
     } finally { app.stop(); await rm(root, { recursive: true, force: true }); }

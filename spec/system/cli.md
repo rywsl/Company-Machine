@@ -18,8 +18,8 @@
 | `factory project register --repo URL [--name NAME] [--system ID]` | 供当前厂长轮登记无凭据仓库，输出 `projectId` 和 `systemId`，并由当前轮继续搭建。指定 `--system` 时添加到该业务系统，省略时新建。 |
 | `factory project secret request PROJECT --name KEY --purpose PURPOSE` | 为指定项目申请一个实际所需的密钥。用途使用一行文字。重复申请复用该项目的现有请求，命令输出请求 ID 与状态。 |
 | `factory project intake --file PATH`、`factory project fetch PROJECT SHA256 --output PATH` | 导入文件字节并通过稳定摘要取回。`--file` 可重复。 |
-| `factory business ...` | 读取或写入业务系统、DAG、运行、产物和转换。 |
-| `factory business graph ID [--file PATH]` | 读取已有 DAG。传入图文件时写入更新。 |
+| `factory business ...` | 读取或写入业务系统、产线、运行、产物和转换。 |
+| `factory business graph ID [--file PATH]` | 读取已有 产线。传入图文件时写入更新。 |
 | `factory registry check PATH [--json] [--strict]` | 通过 Bun MRL 只读检查 Registry 的结构、schema、引用与表达式。严格模式有警告时退出 1。JSON 中的 `counts` 按严重度统计诊断，`ok` 表示无错误。 |
 | `factory bean import --type TYPE --file PATH=HOST` | 检验并封存外部物料。可以重复传入 `--file`。 |
 | `factory bean lineage BEAN --direction up\|down` | 查询已封存物料的上下游工位和物料。 |

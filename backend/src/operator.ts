@@ -6,7 +6,7 @@ import { materialOutputRoot, type CollectedMaterialFile, type createMaterialFile
 import { projectSourceFacts } from "./project-sources";
 import type { PrepareProjectSources, PreparedProjectSources } from "./project-source-mounts";
 import { AcpTransport, defaultAcpSpawn, type AcpSpawn } from "./acp";
-import { OfficialCliTransport, useAcpProcess, harnessControlPlaneRoot, harnessCredentialVariable, harnessEndpointEnv, harnessFailureReason, type HarnessEvent, type OfficialSpawn, type OperatorSandboxMount } from "./harness";
+import { OfficialCliTransport, useAcpProcess, harnessControlPlaneRoot, harnessCredentialVariable, harnessEndpointEnv, harnessFailurePayload, harnessFailureReason, harnessEventOfficialFailure, harnessEventTerminal, harnessEventTransportFailure, type HarnessEvent, type OfficialSpawn, type OperatorSandboxMount } from "./harness";
 import { HarnessTurn } from "./harness-turn";
 import { resolveOperatorBinding } from "./operator-binding";
 import { createUnitRunOwner, unitRunOwnerExited, unitRunProcessScope } from "./unit-run-owner";
@@ -17,6 +17,7 @@ import { tmpdir } from "node:os";
 import { openOperatorMailbox, writePlatformContract, type OperatorMailbox } from "./platform-contract";
 import { validateOperatorSandboxGrant, type OperatorSandboxGrant } from "./runtime-revisions";
 import { getActivePlatformSettings } from "./platform-settings";
+import { promptText } from "./prompt-catalog";
 
 export interface OperatorCoordinatorOptions {
   store: SqliteStore;
@@ -423,7 +424,7 @@ export class OperatorCoordinator {
     const sessionId = `${definition.id}:${unitRun.id}`;
     const useAcp = useAcpProcess(this.options.spawn, this.options.acpSpawn);
     const owner = createUnitRunOwner();
-    const turn = new HarnessTurn(profile.sessionTimeoutSeconds);
+    const turn = new HarnessTurn();
     this.turns.set(unitRun.id, turn);
     const cli = new OfficialCliTransport(definition, turn.ownCliProcess(this.options.spawn), this.options.store.clock);
     const acpSpawn: AcpSpawn = this.options.acpSpawn ?? this.options.spawn ?? defaultAcpSpawn;
@@ -498,7 +499,7 @@ export class OperatorCoordinator {
         });
       }
       if (profile.image && !this.options.platformContractRoot && operatorMailbox) {
-        platformContractRoot = writePlatformContract(join(operatorMailbox.root, "platform"), "operator");
+        platformContractRoot = writePlatformContract(join(operatorMailbox.root, "platform"), "operator", getActivePlatformSettings().promptLocale);
       }
       const materials = this.options.store.resolveBusinessMaterialRefs(unit.businessSystemId, unitRun.inputs);
       materialStage = ownProject && profile.image ? this.options.materialStage?.() : undefined;
@@ -542,8 +543,8 @@ export class OperatorCoordinator {
       const sandboxMounts = sandboxMountsForGrant(sandboxGrant, ownProject?.sources ?? [], sourceMounts);
       const session = await turn.start(transport, {
         task: this.taskFor(unit, runId, sources, materials, materialInputs?.files ?? [], ownProject?.metadata.requirements),
-        contract: "你是业务系统 Operator。只使用官方 Harness 能力处理项目。容器中的 /mao/outputs 是平台提供的可写暂存目录，使用 touch 或 node 写入并删除一个临时探针验证实际写入能力，不要用 test -w 的结果判断 Windows 容器挂载权限。然后使用 bun 或 node 等已安装工具生成文件，不要寻找控制面脚本或宿主路径，也不要为写入产物申请密钥。每个可交付结果必须额外输出一行 JSONL，格式为 {\"type\":\"mao.record\",\"record_type\":\"material\",\"kind\":\"...\",\"ref\":\"...\",\"summary\":\"面向人的说明\",\"files\":[{\"staged\":\"单层文件名\",\"path\":\"面向人的相对路径\"}]}。文件字段只放引用，不嵌入文件内容。缺少项目资源时输出 {\"type\":\"mao.secret_request\",\"name\":\"...\",\"purpose\":\"...\",\"scope\":\"...\"}，由项目资源请求流程向用户呈现。"
-          + (materialStage ? `读取输入文件时使用其 containerPath。把本轮生成的文件写入 ${materialOutputRoot}，每项使用单层文件名，例如 {\"staged\":\"preview.mp4\",\"path\":\"preview.mp4\"}。成功后平台保存文件并生成内容引用。` : ""),
+        contract: promptText(getActivePlatformSettings().promptLocale, "operator.contract")
+          + (materialStage ? `${promptText(getActivePlatformSettings().promptLocale, "operator.stage", { path: materialOutputRoot })} 每项使用单层文件名，例如 {\"staged\":\"preview.mp4\",\"path\":\"preview.mp4\"}。成功后平台保存文件并生成内容引用。` : ""),
         model,
         thinkingEffort: profile.thinkingEffort,
         contextTokens: profile.contextTokens,
@@ -655,13 +656,14 @@ export class OperatorCoordinator {
           await turn.wait(session.close());
           break;
         }
-        const payload = { runId, unitRunId, unitId: unit.id, sessionId: event.sessionId ?? session.id, harness: definition.id, text: event.text, metadata: event.metadata };
+        const source = harnessEventTransportFailure(event) ? "transport" : event.type === "session.failed" || harnessEventOfficialFailure(event) ? "official" : event.metadata?.processExit === true ? "process" : undefined;
+        const payload = { runId, unitRunId, unitId: unit.id, sessionId: event.sessionId ?? session.id, harness: definition.id, text: event.text, metadata: event.metadata, ...(source ? { source } : {}), ...(event.raw ? { raw: event.raw } : {}) };
         this.options.events.publish(`operator.session.${event.type}`, payload);
-        if (event.type === "session.failed") {
+        if (event.type === "session.failed" || harnessEventOfficialFailure(event) || harnessEventTransportFailure(event)) {
           failed = true;
-          transportFailure = harnessFailureReason(event);
+          transportFailure = harnessFailurePayload(event);
         }
-        if (event.type === "session.finished") finished = true;
+        if (harnessEventTerminal(event) && !harnessEventTransportFailure(event)) finished = true;
       }
       if (this.closed || this.cancelledRuns.has(runId)) return;
       if (foremanActionRequested) {
@@ -828,17 +830,18 @@ export class OperatorCoordinator {
       capabilities: JSON.parse(machineRevision.capabilities || "{}"),
       configuration: JSON.parse(machineRevision.configuration || "{}"),
     } : undefined;
+    const locale = getActivePlatformSettings().promptLocale;
     return [
-      `执行业务运行 ${runId}。Operator ${unit.name} 负责项目 ${unit.projectId}。`,
-      ...(typeof projectRequirements === "string" && projectRequirements.trim() ? [`项目需求：${projectRequirements.trim()}`] : []),
-      ...(requirements ? [`项目需求：${requirements}`] : []),
+      promptText(locale, "operator.task", { runId, operator: unit.name, projectId: unit.projectId ?? "" }),
+      ...(typeof projectRequirements === "string" && projectRequirements.trim() ? [promptText(locale, "operator.requirements", { requirements: projectRequirements.trim() })] : []),
+      ...(requirements ? [promptText(locale, "operator.requirements", { requirements })] : []),
       (() => {
         const kernel = this.options.store.getBusinessRun(runId)?.metadata.kernel;
-        return kernel && typeof kernel === "object" ? `本次运行已固定 MAO 内核快照：${JSON.stringify(kernel)}` : "本次运行未声明 legacy MAO Registry 绑定。";
+        return kernel && typeof kernel === "object" ? promptText(locale, "operator.kernelBound", { kernel: JSON.stringify(kernel) }) : promptText(locale, "operator.kernelUnbound");
       })(),
-      "以下 JSON 描述项目来源和输入物料。使用其中的信息完成本次任务。",
+      promptText(locale, "operator.inputs"),
       JSON.stringify({ projectSources: sources, materials: inputs, runtimeRevision, machineRevision: activeMachineRevision }),
-      "完成后输出可交付物并说明结果。",
+      promptText(locale, "operator.complete"),
     ].join("\n");
   }
 

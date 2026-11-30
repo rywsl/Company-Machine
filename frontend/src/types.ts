@@ -226,12 +226,9 @@ export interface HarnessProfile {
   api_key_preview?: string;
   image?: string;
   network?: string;
-  session_timeout_s?: number;
   session_budget_usd?: number;
   daily_budget_usd?: number;
   max_turns?: number;
-  max_attempts?: number;
-  backoff_s?: number;
   mode?: string;
   execution_mode?: "trusted_container" | "native_host" | string;
   runtime_state?: string;
@@ -338,10 +335,11 @@ export interface HarnessRuntimeOverride {
   acpExecutable?: string;
   acpArgs?: string[];
   transportPreference?: "acp" | "official-cli";
-  cliFallback?: boolean;
 }
 
 export interface PlatformSettings {
+  uiLocale: "zh-CN" | "en-US";
+  promptLocale: "zh-CN" | "en-US";
   runtime: {
     provider: "podman" | "kiri";
     podmanExecutable?: string;
@@ -353,13 +351,11 @@ export interface PlatformSettings {
     egressRelayImage?: string;
     egressAllowedHosts: string[];
     defaultOperatorNetwork: "none" | "egress";
-    pidsLimit: number;
     foremanClaimTimeoutSeconds: number;
     foremanUnavailableGraceSeconds: number;
   };
   acp: {
     npmRegistry?: string;
-    startTimeoutMs: number;
     enableSessionResume: boolean;
     enabled: Record<string, boolean>;
     scope: Record<string, "local" | "container">;
@@ -694,6 +690,7 @@ export interface LayoutGraph {
 
 export interface LayoutState {
   theme?: ThemeMode;
+  uiLocale?: "zh-CN" | "en-US";
   sidebarDock?: "left" | "right";
   sidebarCollapsed?: boolean;
   foremanOpen?: boolean;

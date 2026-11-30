@@ -294,28 +294,6 @@ describe("Bun business execution loop", () => {
       await rm(root, { recursive: true, force: true });
     }
   });
-  test("times out an Operator during ACP startup and releases the child", async () => {
-    let killed = 0;
-    let readsCancelled = 0;
-    const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false, operator: { acpSpawn: () => ({
-      stdout: new ReadableStream({ cancel() { readsCancelled++; } }), stdin: { write() {} },
-      kill: () => { killed++; },
-    }) } });
-    try {
-      const system = app.store.createBusinessSystem({ name: "ACP startup" });
-      const project = app.store.createIntake({ business_system_id: system.id, name: "Example", repo_url: "https://example.test/project.git" });
-      app.store.saveHarnessProfile({ runtime: "kimi-code", role: "operator", baseUrl: "", model: "fixture", mode: "session", sessionTimeoutSeconds: 1 });
-      app.store.updateOperatorBinding(system.id, `${project.id}:operator`, { harnessRuntime: "kimi-code" });
-      const run = app.store.createBusinessRun(system.id)!;
-      await app.operator.dispatch(run.id);
-      expect(app.store.getBusinessRun(run.id)?.status).toBe("failed");
-      expect(app.store.listUnitRuns(run.id)[0]).toMatchObject({ status: "failed", error: "SESSION_TIMEOUT" });
-      expect(app.events.after().filter(({ type }) => type === "operator.run.failed")).toHaveLength(1);
-      expect(killed).toBe(1);
-      expect(readsCancelled).toBe(1);
-    } finally { app.stop(); }
-  });
-
   test("uses ACP from a configured Operator image without host ACP discovery", async () => {
     const previous = process.env.MAO_ACP_AVAILABLE;
     delete process.env.MAO_ACP_AVAILABLE;
@@ -420,7 +398,7 @@ describe("Bun business execution loop", () => {
   test("distinguishes Harness mismatch from other Operator binding errors", () => {
     const codex: HarnessProfile = {
       id: "operator:codex", runtime: "codex", role: "operator", model: "fixture", baseUrl: "", mode: "session",
-      sessionTimeoutSeconds: 600, updatedAt: "2026-11-24T00:00:00.000Z",
+      updatedAt: "2026-11-24T00:00:00.000Z",
     };
     const claude = { ...codex, id: "operator:claude-code", runtime: "claude-code" };
     const legacyClaude = { ...claude, id: "legacy-claude", runtime: "OperatorRuntime:Claude-Code@4" };

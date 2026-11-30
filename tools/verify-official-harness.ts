@@ -224,7 +224,7 @@ async function foremanWitness(definition: HarnessDefinition, model?: string): Pr
   const selectedModel = model ?? (definition.id === "kimi-code" ? "kimi-code/k3" : "deepseek-official::deepseek-flash");
   const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false });
   try {
-    app.store.saveHarnessProfile({ runtime: definition.id, role: "foreman", baseUrl, model: selectedModel, mode: "session", executionMode: "native_host", sessionTimeoutSeconds: 180 });
+    app.store.saveHarnessProfile({ runtime: definition.id, role: "foreman", baseUrl, model: selectedModel, mode: "session", executionMode: "native_host" });
     const queued = app.store.queueForemanMessage("official-foreman-witness", "Reply with exactly MAO-OK. Do not use tools.");
     await app.foreman.dispatch(queued.id);
     const envelope = app.store.getForemanMessage(queued.id);

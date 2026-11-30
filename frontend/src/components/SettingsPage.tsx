@@ -18,6 +18,7 @@ import type {
   StorageProviderStatus,
 } from "../types";
 import { AskForemanButton } from "./ReferenceChipBar";
+import { t, type Locale } from "../i18n";
 
 const STATUS_LABELS: Record<string, string> = {
   connected: "在线",
@@ -100,6 +101,8 @@ export function SettingsPage({
   onConfigureForeman,
   onConfigureOperator,
   onAskForeman,
+  locale,
+  onLocaleChange,
 }: {
   bootstrap: Bootstrap;
   initialSection?: string;
@@ -107,6 +110,8 @@ export function SettingsPage({
   onConfigureForeman: () => void;
   onConfigureOperator: (runtime?: string) => void;
   onAskForeman: (ref: ContextReference) => void;
+  locale: Locale;
+  onLocaleChange: (locale: Locale) => void;
 }): ReactElement {
   const dependencies = bootstrap.dependencies ?? { harnesses: [], podman: { state: "unknown", message: "尚未读取" } };
   const harnessStatuses = bootstrap.harnesses;
@@ -194,6 +199,7 @@ export function SettingsPage({
     try {
       const updated = await updatePlatformSettings(patch);
       setPlatform(updated);
+      if (updated.uiLocale !== locale) onLocaleChange(updated.uiLocale);
       setEgressHostsText(updated.sandbox.egressAllowedHosts.join(", "));
       setPlatformMessage(successNote);
       await onRuntimeReady();
@@ -277,11 +283,8 @@ export function SettingsPage({
     ["厂长运行位置", foremanProfile?.execution_mode === "native_host" ? "本机" : "容器"],
     ["网络权限", foremanProfile?.network || "bridge"],
     ["会话方式", foremanProfile?.mode === "resident" ? "常驻值守" : "单轮会话"],
-    ["厂长会话超时", "无限制，由人工取消或服务关闭"],
     ["单次预算", `$${foremanProfile?.session_budget_usd ?? 1}`],
     ["每日预算", `$${foremanProfile?.daily_budget_usd ?? 10}`],
-    ["失败重试次数", foremanProfile?.max_attempts ?? 2],
-    ["重试间隔", `${foremanProfile?.backoff_s ?? 60} 秒`],
   ];
   const storage = dependencies.storage;
 
@@ -308,6 +311,13 @@ export function SettingsPage({
         </div>
         <div className="compose-actions" />
       </div>
+      <section className="panel shared-settings-card">
+        <div className="panel-head"><div><span className="eyebrow">Language</span><h2>{t(locale, "settings")}</h2></div></div>
+        <div className="config-grid">
+          <label className="config-field"><span>{t(locale, "language")}</span><select value={platform?.uiLocale ?? locale} onChange={(event) => void handleSavePlatform({ ui_locale: event.target.value })}><option value="zh-CN">{t(locale, "chinese")}</option><option value="en-US">{t(locale, "english")}</option></select></label>
+          <label className="config-field"><span>{t(locale, "promptLanguage")}</span><select value={platform?.promptLocale ?? "zh-CN"} onChange={(event) => void handleSavePlatform({ prompt_locale: event.target.value })}><option value="zh-CN">{t(locale, "chinese")}</option><option value="en-US">{t(locale, "english")}</option></select></label>
+        </div>
+      </section>
 
       {platformMessage && (
         <div className="context-note" role="status">
@@ -469,7 +479,7 @@ export function SettingsPage({
           </div>
         </div>
         <p className="settings-help">
-          厂长与 Operator 共用超时、预算和重试策略，思考强度与上下文窗口按 Harness 分别保存。你也可以在下方直接向本地 Vault 写入官方 Harness 的 API Key。
+          厂长与 Operator 分别保存官方 Harness 的思考强度、上下文窗口和预算。会话终态、失败语义和重试语义由官方 Harness 直接决定。你也可以在下方直接向本地 Vault 写入官方 Harness 的 API Key。
         </p>
         <div className="shared-settings-grid">
           {sharedDefaults.map(([label, value]) => (
@@ -632,18 +642,6 @@ export function SettingsPage({
                   value={egressHostsText}
                   placeholder="api.anthropic.com, api.openai.com, api.deepseek.com"
                   onChange={(e) => setEgressHostsText(e.target.value)}
-                />
-              </label>
-              <label className="config-field">
-                <span>容器 PIDs 上限</span>
-                <input
-                  type="number"
-                  min={32}
-                  max={65536}
-                  value={platform.sandbox.pidsLimit}
-                  onChange={(e) =>
-                    setPlatform((curr) => (curr ? { ...curr, sandbox: { ...curr.sandbox, pidsLimit: Number(e.target.value) } } : curr))
-                  }
                 />
               </label>
               <label className="config-field">

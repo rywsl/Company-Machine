@@ -233,7 +233,7 @@ export async function runBusinessGraphHarnessShadow(binding: ShadowOperatorBindi
     if (!credential?.trim()) return { state: "not_performed", unitId, reason: "shadow_provider_unavailable" };
     credentialEnv[variable] = credential;
   }
-  const turn = new HarnessTurn(timeout);
+  const turn = new HarnessTurn();
   const outputDigests: string[] = [];
   const finish = (state: "passed" | "failed", reason?: string): ShadowOperatorResult => ({
     state, unitId, sampleDigest, outputDigests: [...outputDigests].sort(), ...(reason ? { reason } : {}),

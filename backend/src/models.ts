@@ -272,14 +272,11 @@ export interface HarnessProfile {
   model: string;
   mode: string;
   executionMode?: "trusted_container" | "native_host";
-  sessionTimeoutSeconds: number;
   thinkingEffort?: string;
   contextTokens?: number;
   sessionBudgetUsd?: number;
   dailyBudgetUsd?: number;
   maxTurns?: number;
-  maxAttempts?: number;
-  backoffSeconds?: number;
   image?: string;
   network?: string;
   secretRef?: string;

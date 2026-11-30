@@ -260,9 +260,9 @@ M18 的正式用户入口由 `factory web` 启动。默认服务绑定 `127.0.0.
 - Foreman 尚未配置时，消息仍持久化进入队列，响应状态为 `waiting_foreman` 并带 `setup_required=true`。页面把它显示为配置前等待，不能显示为已完成
 - 页面引导响应附带 SSE 游标和进行中的厂长回复。浏览器按邮箱消息 ID 累积 `foreman.reply.delta`，完成后用持久化消息替换流式内容，重连从已接收的事件继续。
 - 从同一 Harness 更新提取的会话事件与可见回复增量按顺序写入同一个 SQLite 事务，提交后通知 SSE 连接。刷新页面或断线重连使用相同的增量记录。
-- SSE 按游标分批从 SQLite 读取，单批最多 128 条，并随客户端读取推进。当前进程的事件直接唤醒等待中的流。CLI 在另一进程写入同一数据库的业务事件在空闲等待时每 250 毫秒检查一次。当前厂区收到对应 DAG 事件时重新读取图。断开连接或停止服务时释放订阅和计时器。
+- SSE 按游标分批从 SQLite 读取，单批最多 128 条，并随客户端读取推进。当前进程的事件直接唤醒等待中的流。CLI 在另一进程写入同一数据库的业务事件在空闲等待时每 250 毫秒检查一次。当前厂区收到对应 产线 事件时重新读取图。断开连接或停止服务时释放订阅和计时器。
 - 项目资源按项目和密钥名去重。资源卡显示发出请求的项目名称、密钥名称和用途，便于区分不同项目的同名密钥。工位发现缺失配置时等待本次执行所需的请求，全部可用后恢复调度，只向本次工位的 Harness 进程传入已绑定值。容器客户端连接和镜像认证配置由部署环境管理。消息和物料记录保存脱敏内容。
-- 业务运行在创建时保存 DAG 依赖边和双向查询索引。编辑业务系统图会作用于之后创建的运行，已启动运行按自己的依赖继续推进。旧运行首次重新核对就绪状态时，从其冻结的 DAG 补建索引。
+- 业务运行在创建时保存 产线 依赖边和双向查询索引。编辑业务系统图会作用于之后创建的运行，已启动运行按自己的依赖继续推进。旧运行首次重新核对就绪状态时，从其冻结的 产线 补建索引。
 - 宿主机上的厂长 Harness 继承当前工厂的数据目录和数据库路径，CLI 把厂长意图和已授权业务运行写入同一数据库。服务进程利用 SQLite `data_version` 发现其他连接的提交并恢复待调度项。领取仍以数据库状态为准，服务重启后继续处理符合条件的待执行项。
 - 手动导入支持仓库链接、本地目录引用和项目文件上传。仓库链接使用无凭证的 Git 地址，查询参数、片段和口令不进入项目登记。旧项目的仓库地址在 Web 投影和 Harness 上下文中移除凭证、查询参数和片段。项目文件通过 multipart 提交，内容进入 CAS。项目保留文件名、摘要及引用，厂长可取回有来源记录的文件。
 - 接收项目时，业务系统、项目、基础单元、厂长请求和相应事件在同一个 SQLite 事务提交。提交后按记录顺序通知页面和派发厂长请求。目标业务系统不存在或任一记录写入失败时，事务回滚。
@@ -298,7 +298,7 @@ Web App 不新增 Factory 或 Workarea 数据表。后端适配层从当前 Epoc
 生产 Web API 使用 Bun 与 TypeScript。默认数据库为 `.factory/factory.db`，新增业务表与旧 SQLite 数据共存，旧事件、资产和 talk 数据通过只读兼容投影进入 Web App。使用独立历史库时，控制面以只读 SQLite URI 打开已归档的数据库文件，支持包含空格的本机路径。
 
 - `GET /api/v1/business-systems` 与 `POST /api/v1/business-systems` 管理业务系统聚合
-- `GET /api/v1/projects` 与 `POST /api/v1/projects/intake` 接收仓库链接、项目文件引用或本地文件夹来源。Intake 成功后自动写入一条 Foreman 输入队列，厂长可继续识别项目、创建基础单元和搭建 DAG，即使当前还没有配置 Harness 也不能丢失这条意图
+- `GET /api/v1/projects` 与 `POST /api/v1/projects/intake` 接收仓库链接、项目文件引用或本地文件夹来源。Intake 成功后自动写入一条 Foreman 输入队列，厂长可继续识别项目、创建基础单元和搭建 产线，即使当前还没有配置 Harness 也不能丢失这条意图
 - 厂区内的「添加项目」把目标业务系统 ID 随项目来源提交。仓库和文件夹采用 JSON 请求，浏览器上传文件采用 multipart 请求，两种入口都在当前厂区新建项目基础单元。项目登记事件刷新当前厂区，产物登记事件更新资产页。
 - 项目公共投影只保留来源种类和可移植引用，`local_folder` 与保险箱引用不会返回给浏览器或业务系统导出
 - `GET /api/v1/business-systems/<id>` 返回业务系统、项目和 Artifact 摘要
@@ -306,32 +306,32 @@ Web App 不新增 Factory 或 Workarea 数据表。后端适配层从当前 Epoc
 - `GET/POST /api/v1/business-systems/<id>/conversions` 维护产物到物料的语义化转换记录。转换只引用记录或文件，不嵌入内容。没有 `inputs` 或 `lineage` 的外部初始 Material/Artifact 不自动生成 Conversion，单独的 `producer` 也不构成输入来源
 - 厂区的物料转换面板打开时读取该业务系统的记录，以输入引用、转换说明和状态、输出引用构成流程图。当前厂区收到转换事件时重新读取该面板。资产列表首选记录标题，其次使用业务摘要，记录标识可在详情中查看。
 - `GET /api/v1/business-systems/<id>/export` 导出可迁移的业务系统文档。输出保留仓库、内容寻址文件及其他可移植引用。本机路径、仓库凭据、项目密钥值和 Harness 会话号在导出时剥离或脱敏。本地文件夹保留待接入引用
-- `POST /api/v1/business-systems/import` 在一个事务中重建项目、来源、运行单元、物料记录、转换和 DAG，并重写相关 ID 与来源引用。导入前后复用图写入的节点唯一、边引用和无环校验。密钥按项目所需资源重新创建为待配置请求。历史运行作为归档来源保留，导入后的新运行使用重建的 DAG
+- `POST /api/v1/business-systems/import` 在一个事务中重建项目、来源、运行单元、物料记录、转换和 产线，并重写相关 ID 与来源引用。导入前后复用图写入的节点唯一、边引用和无环校验。密钥按项目所需资源重新创建为待配置请求。历史运行作为归档来源保留，导入后的新运行使用重建的 产线
 - `GET /api/v1/business-systems/<id>/units` 返回由 Operator 与 Machine 组成的业务基础单元。项目来源的宿主路径只用于内部执行，公共投影只返回来源种类
 - `PATCH /api/v1/business-systems/<id>/units/<unit-id>/binding` 更新该业务系统的 Operator。请求字段为 `harness_runtime` 和可空的 `model`。厂区节点详情和厂长的 `business bind` 使用同一入口。清空模型后继承该 Harness 配置的模型。绑定随业务单元导出
 - 设置保存的 Harness profile 按角色和运行时生效。业务单元显式绑定某个运行时后，调度只使用该运行时的 Operator profile。若已配置其他官方 Operator 运行时且没有匹配项，绑定诊断使用 `operator-harness-mismatch`，并通过 `requiredRuntime` 和 `configuredRuntimes` 提供所需和已配置的官方运行时 ID。未配置 Operator profile 时仍使用 `operator-harness-not-configured`。厂区 Operator 详情用这两项字段说明不匹配，保存 Operator profile 后重新读取厂区绑定状态。
 - `GET/POST /api/v1/business-systems/<id>/runs` 创建和读取业务运行，`GET /api/v1/runs/<id>` 读取运行及 Operator 执行状态，`POST /api/v1/runs/<id>/dispatch` 通过官方 Operator Harness 推进待执行单元
 - 外部系统可通过 `POST /api/v1/in/<route>` 或 Promise-only 的 `/api/async/in/<route>` 认证摄入 Material，并通过对应的 ingress 状态、重试和取消接口观察处理结果。业务系统级入站路由只保存密钥引用，JSON 与二进制输入分别登记为语义 Material 或 CAS 文件引用。
 - 交付订阅通过 `POST/GET /api/v1/business-systems/<id>/delivery-webhooks` 或异步等价入口配置。系统级交付记录通过 `GET /api/v1/business-systems/<id>/deliveries` 查询，单条交付状态、签名回调、失败重试和取消通过 `/deliveries/<id>` 查询，UI 显示交付状态和文件卡片，不展示原始 webhook JSON。
-- 业务系统可声明 `metadata.kernel = {registry_root, line, inputs?, factory_root?, variants?, budget_cap_usd?, sink_mode?}` 将 BusinessRun 绑定到 MAO Registry。运行创建前控制面加载真实 Snapshot，验证 Line、Station 和 Machine 引用，并把脱敏后的 line、epoch、station 与 machine 集合固定到该运行的 metadata。提供按 Line 端口分组的 legacy Bean `inputs` 时，运行会由既有 `Runner` 和 `LineRunner` 接管，Machine unit_run 进入 running，完成后以 legacy Bean 输出收口并继续业务 DAG。没有 inputs 的 kernel 绑定仍只执行快照校验，不得伪造 Runner/Gate 已执行。
+- 业务系统可声明 `metadata.kernel = {registry_root, line, inputs?, factory_root?, variants?, budget_cap_usd?, sink_mode?}` 将 BusinessRun 绑定到 MAO Registry。运行创建前控制面加载真实 Snapshot，验证 Line、Station 和 Machine 引用，并把脱敏后的 line、epoch、station 与 machine 集合固定到该运行的 metadata。提供按 Line 端口分组的 legacy Bean `inputs` 时，运行会由既有 `Runner` 和 `LineRunner` 接管，Machine unit_run 进入 running，完成后以 legacy Bean 输出收口并继续业务 产线。没有 inputs 的 kernel 绑定仍只执行快照校验，不得伪造 Runner/Gate 已执行。
 - legacy Runner 的每个封存 Bean 输出必须登记为当前业务系统的 `mao.business-record/1` Material，文件引用复用内容寻址摘要并授予业务项目下载权限，同时写入一条 `legacy-run-output` Conversion。重复恢复或重试必须按 legacy Bean ID 幂等复用已有 Material，不能重复生成产物或 Conversion。
 - kernel 输入可以引用当前业务系统的 `material://`、`artifact://` 或 `record://` 记录。记录带有 legacy Bean 时直接复用，其他记录必须通过已登记文件和 `legacy_type`、`legacy_meta`、`legacy_facts` 物化为封存 Bean，并登记 `material-to-legacy-bean` Conversion。缺少可验证 Bean 类型或文件授权时，运行在提交前失败。
-- Web 编排页读取业务运行列表并显示每个运行的状态和单元数量。`POST /api/v1/runs/<id>/cancel` 取消仍可控的业务运行，`POST /api/v1/runs/<id>/retry` 为失败运行创建可追踪的重试运行。取消请求会先停止本次运行仍在等待或读取输出的官方 Harness，并等待其控制面清理完成后返回，旧进程不能覆盖 `cancelled` 状态。取消后的重试清除本次取消标记，重新使用原始输入和 DAG，每个 Operator 最多启动一次新的 Harness 尝试，不重复登记已完成的 Machine 或 Conversion。后端未提供运行汇总时，看板显示“待观测”，不把缺失状态渲染为零。
+- Web 编排页读取业务运行列表并显示每个运行的状态和单元数量。`POST /api/v1/runs/<id>/cancel` 取消仍可控的业务运行，`POST /api/v1/runs/<id>/retry` 为失败运行创建可追踪的重试运行。取消请求会先停止本次运行仍在等待或读取输出的官方 Harness，并等待其控制面清理完成后返回，旧进程不能覆盖 `cancelled` 状态。取消后的重试清除本次取消标记，重新使用原始输入和 产线，每个 Operator 最多启动一次新的 Harness 尝试，不重复登记已完成的 Machine 或 Conversion。后端未提供运行汇总时，看板显示“待观测”，不把缺失状态渲染为零。
 - Operator 遇到 `operator-harness-mismatch` 时，默认控制面将单元运行置为 `blocked`，并在 `operator.run.blocked` 记录运行关联和当次匹配诊断。配置匹配的 profile 或更新单元绑定后，可以重试该运行。Promise-only 控制面将单元运行保留在 `waiting_resources`，保存匹配的 Operator profile 后重新派发。编排页标出 Harness 不匹配的运行单元，日志详情显示关联运行，并在事件提供运行时 ID 时显示当次诊断。
 - 创建业务运行默认同时记录派发授权。请求使用 `dispatch: false` 时保留待派发状态，直到调用显式派发接口。历史运行缺少派发记录且没有已完成的 Operator 时，继续通过显式接口派发。
-- 业务运行按 DAG 前置边决定就绪状态。每个未归档的 Operator 和 Machine 都在运行快照中拥有一个 `unit_run`。普通 Machine 在满足前置条件后由控制面执行确定性的项目来源激活，状态从 `queued` 进入 `running`，并持久化 `machine_attempts` 的 attempt、session 和终态。来源激活会验证本地文件夹与上传文件的可用性，仓库 URL 只作为已登记来源事实保留，实际项目操作仍由官方 Operator Harness 负责。控制面重启后按 `machine:<unit-run-id>` session 恢复未完成的 Machine，失败会写入 `machine.run.failed` 并通过业务运行的 retry 重新建立下一次 attempt。kernel `inputs` 绑定的 Machine 则进入 `running`，由 legacy `LineRunner` 驱动真实 Job、Gate 和 Bean 输出，完成或失败后再推进同一份业务 DAG。Operator 成功完成后，控制面通过该次运行的依赖边索引检查其直接后继。后继在全部前置基础单元完成后才能领用，输入先保留原有物料，再按依赖快照中的边顺序合并产物引用并去重。首次派发、启动恢复、资源恢复和失败会按完整运行重新核对就绪状态。
+- 业务运行按 产线 前置边决定就绪状态。每个未归档的 Operator 和 Machine 都在运行快照中拥有一个 `unit_run`。普通 Machine 在满足前置条件后由控制面执行确定性的项目来源激活，状态从 `queued` 进入 `running`，并持久化 `machine_attempts` 的 attempt、session 和终态。来源激活会验证本地文件夹与上传文件的可用性，仓库 URL 只作为已登记来源事实保留，实际项目操作仍由官方 Operator Harness 负责。控制面重启后按 `machine:<unit-run-id>` session 恢复未完成的 Machine，失败会写入 `machine.run.failed` 并通过业务运行的 retry 重新建立下一次 attempt。kernel `inputs` 绑定的 Machine 则进入 `running`，由 legacy `LineRunner` 驱动真实 Job、Gate 和 Bean 输出，完成或失败后再推进同一份业务 产线。Operator 成功完成后，控制面通过该次运行的依赖边索引检查其直接后继。后继在全部前置基础单元完成后才能领用，输入先保留原有物料，再按依赖快照中的边顺序合并产物引用并去重。首次派发、启动恢复、资源恢复和失败会按完整运行重新核对就绪状态。
 - 普通 Machine 来源激活成功后登记一份 `project.source` Material，作为 Operator 的稳定输入引用。重复恢复和重试复用同一项目来源 Material。取消运行会等待 Machine 来源准备和 Operator Harness 清理完成后再写入终态。
 - 前置 Operator 失败或被阻塞时，所有受影响的后继 Operator 必须进入 `blocked`，业务运行进入 `failed`，不能因没有新的可调度单元而永久停留在 `running`
 - `GET/POST /api/v1/projects/<id>/artifacts` 读写带摘要、用途、文件引用、输入输出和 lineage 的物料 JSON
 - Promise-only production API 创建 BusinessRun 时可提供业务系统范围内的 `external_id` 和 `idempotency_key`。相同标识会返回原运行并标记 `idempotent_replay`，不会再次调用 Operator dispatcher。外部标识冲突返回 409。
 - Promise-only store 对 `run.created`、`run.completed`、`run.failed`、`artifact.created`、`material.created` 和 `conversion.completed` 写入持久事件，外部 Sink/Delivery worker 从同一事件流消费语义化引用，不依赖重复扫描表。
 - `GET /api/v1/projects/<project-id>/artifacts/<artifact-id>/files/<sha256>` 通过项目与记录的文件授权返回下载。资产界面展示文件名和已授权下载入口。
-- `GET/POST /api/v1/business-systems/<id>/graph` 读取或接收外部 Foreman 维护的 DAG 快照。写入时节点标识唯一。带有节点类型的活动图必须引用当前业务系统的 Operator 或 Machine，声明的节点类型必须与基础单元一致，边必须引用图中存在的节点且不能形成自环，图必须无环。未带节点类型的历史快照可以继续使用 `operator` 和 `machine` 两个兼容别名，服务端会映射到当前基础单元，其他未知节点和边端点拒绝写入。
+- `GET/POST /api/v1/business-systems/<id>/graph` 读取或接收外部 Foreman 维护的 产线 快照。写入时节点标识唯一。带有节点类型的活动图必须引用当前业务系统的 Operator 或 Machine，声明的节点类型必须与基础单元一致，边必须引用图中存在的节点且不能形成自环，图必须无环。未带节点类型的历史快照可以继续使用 `operator` 和 `machine` 两个兼容别名，服务端会映射到当前基础单元，其他未知节点和边端点拒绝写入。
 
 Operator 详情把生效的 Harness 与模型和共享连接配置分别呈现。运行在领用单元时解析绑定，并记录官方 Harness ID 和生效的模型 ID。官方 CLI 接收模型参数。Claude Code 通过官方 `--effort` 和 `--max-budget-usd` 接收已声明的思考强度和单轮预算，Codex 通过官方 `-c model_reasoning_effort=...` 接收思考强度。ACP 使用 `session/new` 或 `session/load` 返回的配置选项，在 `session/prompt` 前按官方声明设置 `model`、思考强度、上下文窗口、最大轮数和单轮预算，未声明的能力不发送，要求强制配置时返回明确能力错误。Kimi Code 通过 `--model MODEL acp` 接收模型，Pi 通过 `--model MODEL` 接收模型，Qwen Code 通过 `--model MODEL` 接收模型。无法使用明确绑定的模型时，执行会报告原因。
 - `POST /api/v1/talk` 写入人的意图，`POST /api/v1/talk/reply` 接收外部 Foreman 的回复。没有厂长 profile 时返回 `waiting_foreman`，可信容器 profile 尚未配置 digest 镜像时返回 `waiting_foreman_runtime`，两种状态都保留可恢复的 `queued` 轮次，不能把未启动的业务报告为 `accepted`。
 - scoped Foreman 的对话写入必须带 `business_system_id` 或 `project_id`，邮箱操作和 SSE 事件按该业务上下文过滤。全局对话读取保留给管理员。
-- 业务系统、DAG、运行、基础单元和 Conversion 的公开响应统一经过字段级脱敏。平台 scoped viewer 不能读取平台机器、可执行文件和运行时连接细节，只有管理员可以读取或启动全局运行时。
+- 业务系统、产线、运行、基础单元和 Conversion 的公开响应统一经过字段级脱敏。平台 scoped viewer 不能读取平台机器、可执行文件和运行时连接细节，只有管理员可以读取或启动全局运行时。
 - 项目来源的 `fileRef`、运行输入输出、Conversion 输入输出和 Lineage 只公开可移植业务引用。绝对宿主路径、`file://`、`data:` 和其他本地定位在公开投影中替换为脱敏占位值。
 - `GET /api/v1/foreman/inbox`、`POST /api/v1/foreman/inbox/<id>/claim` 和 `POST /api/v1/foreman/inbox/<id>/done` 提供 Foreman 的持久信息分配队列
 - `POST /api/v1/foreman/inbox/<id>/dispatch` 将已入队意图交给配置好的官方 Harness。控制面只启动外部 Harness、转发事件和保存回复，不调用模型 API 或自建 Harness
@@ -340,33 +340,32 @@ Operator 详情把生效的 Harness 与模型和共享连接配置分别呈现�
 - `native_host` Operator 或显式要求平台预取的来源使用平台拥有的 SourceFetcher。SourceFetcher 使用持久化 `FACTORY_ROOT/source-cache`，优先使用无交互 Git 浅克隆，宿主缺少 Git 时对 GitHub HTTP(S) 来源使用官方仓库元数据和 codeload 归档，并校验归档路径、大小和摘要。来源 facts 记录工具、来源摘要和 revision，缓存目录不随 Harness 轮次清理。非 GitHub 来源缺少 Git 时产生 `SOURCE_TOOL_UNAVAILABLE`，Operator 将运行持久化为 `waiting_resources`，为项目创建 kind 为 `source-tool` 的资源请求并保留来源与工具名称。管理员或厂长在宿主准备工具后调用资源就绪入口，平台把请求标记为可用、重新排队原 UnitRun 并自动恢复 Operator。该请求不要求写入密钥值。
 - `trusted_container` Foreman 不依赖 SourceFetcher 预先下载仓库。仓库链接、上传文件和本地目录作为项目来源数据交给官方 Harness。Foreman 启动后可以在容器内以 root 使用 bridge 网络，自行安装 Git、Scion、ffmpeg、音频工具和项目自定义依赖，执行脚本、下载、检验和切换源码，并把需要多个工具协作的内部时序交给 Operator。平台只准备已登记的上传文件和本地目录挂载，工作区限制在该项目的容器目录内，不能访问宿主引擎套接字、宿主网络或工作区之外的宿主路径。平台不得在 Foreman 启动前替它决定项目内部工具和执行时序。Foreman 在 `/workspace/project-*` 完成的 repository checkout 会以固定 revision、摘要和工具信息采用到 `FACTORY_ROOT/source-cache`，后续 Machine 激活从该缓存只读挂载到 Operator 的 `/mao/sources/<序号>`，无需再次联网或依赖宿主 Git。缓存尚未出现时，平台保留原始来源事实，由 Operator 通过统一消息口向 Foreman 请求准备或补充来源。
 - 当 Machine 发现 Foreman 尚未采用项目来源时，UnitRun 进入 `waiting_resources`，并以 `project-source` 资源信号唤醒 Foreman。Foreman 完成来源准备并产生实际副作用后，平台重新派发原 Machine UnitRun，继续同一业务运行。
-- Bun HTTP 服务开始监听后，按持久队列顺序派发仍为 `queued` 的 Foreman 消息，并按正常 DAG 就绪规则推进已授权运行中的 `queued` 单元。历史运行中已完成的 Operator 可作为先前派发的依据。已领用的 Foreman 消息保留 `claimed` 状态，每个新领用的 Operator 单元在 SQLite 保存执行进程归属。Linux 服务启动时在同一内核启动和 PID 命名空间内检查归属，只有系统确认原 PID 已退出才将其置为 `failed` 并记录 `CONTROL_PLANE_RESTART`，保留已登记产物与会话编号。外部执行结果由用户核对后决定后续动作。活跃、无法核实以及历史没有归属记录的 `running` 单元保留原状态。等待资源的单元继续通过现有资源请求流程恢复。容器化 Operator 在领取单元前检查运行时。检查失败、超时或服务停止时，单元保留 `queued` 状态。成功执行 `POST /api/v1/runtime/ensure-ready` 后，通过正常 DAG 就绪规则恢复已授权的排队工作。服务在五秒内复用确认在线的运行时状态。
+- Bun HTTP 服务开始监听后，按持久队列顺序派发仍为 `queued` 的 Foreman 消息，并按正常 产线 就绪规则推进已授权运行中的 `queued` 单元。历史运行中已完成的 Operator 可作为先前派发的依据。已领用的 Foreman 消息保留 `claimed` 状态，每个新领用的 Operator 单元在 SQLite 保存执行进程归属。Linux 服务启动时在同一内核启动和 PID 命名空间内检查归属，只有系统确认原 PID 已退出才将其置为 `failed` 并记录 `CONTROL_PLANE_RESTART`，保留已登记产物与会话编号。外部执行结果由用户核对后决定后续动作。活跃、无法核实以及历史没有归属记录的 `running` 单元保留原状态。等待资源的单元继续通过现有资源请求流程恢复。容器化 Operator 在领取单元前检查运行时。检查失败、超时或服务停止时，单元保留 `queued` 状态。成功执行 `POST /api/v1/runtime/ensure-ready` 后，通过正常 产线 就绪规则恢复已授权的排队工作。服务在五秒内复用确认在线的运行时状态。
 - kernel 绑定的 Machine 运行在 `unit_run.session_id=legacy:<unit-run-id>` 下，并在 BusinessRun metadata 保存 legacy Run ID。控制面重启后按该 Run ID 调用既有 `LineRunner` 恢复，避免重新提交 Job；若崩溃发生在 Run ID 持久化之前，则启动一个新的 legacy Run 并把旧的 Machine 运行标为失败或由用户重试。
 - Operator Harness 可以输出 `mao.secret_request` 事件。控制面只创建项目资源请求和脱敏状态，用户在 UI 中补充所需资源，密钥值进入保险箱
-- ACP 传输必须通过官方 JSON-RPC 会话边界完成 `initialize`、`session/new` 或 `session/load`、`session/prompt`。业务请求进入官方 Harness 的 stdin，`session/update` 通知进入 SSE。控制面只解析协议事件，不实现模型循环。受管镜像固定安装官方 Harness 和 ACP 适配器，按发行锁文件校验软件包，首选源不可达时自动尝试另一个区域的源。容器内 ACP 启动失败时按原有会话重试逻辑处理，不切换到宿主机入口。
+- ACP 传输必须通过官方 JSON-RPC 会话边界完成 `initialize`、`session/new` 或 `session/load`、`session/prompt`。业务请求进入官方 Harness 的 stdin，`session/update` 通知进入 SSE。控制面只解析协议事件，不实现模型循环。受管镜像固定安装官方 Harness 和 ACP 适配器，按发行锁文件校验软件包，首选源不可达时自动尝试另一个区域的源。ACP 与官方 CLI 按选定入口独立运行，启动失败和会话终态由官方 Harness 原样决定。
 - Antigravity CLI 使用 `<HOME>/.gemini/antigravity-cli/settings.json` 中的 `{ "modelProvider": "gemini" }`，并注入 `GOOGLE_GEMINI_BASE_URL` 和 `GEMINI_API_KEY`。Windows 的原生路径为 `%USERPROFILE%\\.gemini\\antigravity-cli`，Linux 和 macOS 使用 `$HOME/.gemini/antigravity-cli`。控制面使用本轮临时 HOME，不调用 Google OAuth 登录流程。容器使用本轮临时 HOME 和只读 settings.json 挂载。
-- ACP 使用官方 `sessionId`。只有 Harness 在初始化中声明 `loadSession` 时才请求恢复会话，恢复时收到的历史通知不进入当前回复。`session/prompt` 响应中的 `end_turn` 结束当前轮，无须等待 stdout 关闭。其他停止原因、JSON-RPC 错误和提前 EOF 终止当前轮并保留原因。握手限时 30 秒，单条消息最大 1 MiB，启动前暂存最多 128 条通知和 4 MiB。
+- ACP 使用官方 `sessionId`。只有 Harness 在初始化中声明 `loadSession` 时才请求恢复会话，恢复时收到的历史通知不进入当前回复。控制面透传 `session/prompt` 响应、官方通知、JSON-RPC 错误、未知停止原因和 EOF 诊断，不添加启动、帧、队列或会话时限。
 - 可信 Foreman 容器只对官方 Harness 启用其公开的无人值守选项。Claude Code 使用 `--dangerously-skip-permissions`，Codex 使用 `--dangerously-bypass-approvals-and-sandbox`，Kimi Code ACP 使用 `--auto`。这些参数只由 digest 固定且标记为 `trustedForeman` 的容器请求传入，Operator 和宿主进程不能继承。
-- Harness profile 提供 digest 固定的 `image` 时，受管 Harness 和 ACP 使用活动容器运行时。启动前控制面检查本地镜像，缺失时按部署镜像策略拉取并再次校验原始 digest。拉取失败或摘要不一致时，运行保持未启动并返回明确的镜像诊断。Linux Kiri 默认以 `docker --host unix:///run/kiri/docker.sock run` 启动。Operator 沙箱使用非 root、只读根文件系统、`--init`、`--pids-limit 256`、`--tmpfs /tmp`、私有的 `--tmpfs /workspace` 和 `cap-drop ALL`，默认网络为 `none`。如果 profile 没有提供可信 Foreman 工作区绑定，控制面创建该私有工作区，确保官方 Harness 的默认工作目录始终存在。可信容器 Foreman 使用同一宿主路径命名空间下的独立工作区，以 root 身份运行并允许在容器私有根文件系统内安装和执行项目工具。可信 Foreman 默认使用容器 `bridge` 网络，使其可以自行下载仓库、包和项目工具。该网络只属于容器，禁止 `host` 网络，不能访问宿主引擎套接字，也不能挂载工作区之外的宿主路径。若显式选择 `none`，可信 Foreman 仍保持离线运行。官方 Harness 子进程的 stderr 只保留有界诊断，并在进入事件、日志和错误状态前替换部署凭据及常见密钥字段
+- Harness profile 提供 digest 固定的 `image` 时，受管 Harness 和 ACP 使用活动容器运行时。启动前控制面检查本地镜像，缺失时按部署镜像策略拉取并再次校验原始 digest。拉取失败或摘要不一致时，运行保持未启动并返回明确的镜像诊断。Linux Kiri 默认以 `docker --host unix:///run/kiri/docker.sock run` 启动。legacy 工厂作业沙箱继续使用自身的资源模型。官方 Harness 容器启动不添加默认 PID、内存或 tmpfs 大小上限，同时保留网络隔离、只读根文件系统、cap-drop、no-new-privileges、用户身份和挂载安全策略。可信容器 Foreman 使用独立工作区，以 root 身份运行并允许在容器私有根文件系统内安装和执行项目工具。可信 Foreman 默认使用容器 `bridge` 网络，使其可以自行下载仓库、包和项目工具。该网络只属于容器，禁止 `host` 网络，不能访问宿主引擎套接字，也不能挂载工作区之外的宿主路径。若显式选择 `none`，可信 Foreman 仍保持离线运行。官方 Harness 子进程的 stderr 诊断在进入事件、日志和错误状态前替换部署凭据及常见密钥字段
 - 容器内的 `HOME`、XDG 配置和缓存使用本轮的 `/tmp`。控制面给每个容器分配名称，会话停止时清理该名称对应的容器。
 - 容器 Operator Harness 选择 `egress` 时，启动器先确认隔离代理就绪，再把官方 CLI 的 JSONL 或 ACP 的双向标准流接入会话。出网目标取已保存的 Base URL 主机和部署方配置的 `MAO_HARNESS_EGRESS_HOSTS`。该路径使用本地固定的 `MAO_EGRESS_RELAY_IMAGE`。可信 Foreman 选择 `bridge` 时不经过该白名单代理，由容器网络提供下载自由度。会话结束或取消时清理隔离代理及容器。 [出网规范](egress.md)
 - Windows 原生 Claude Code 直接通过 PATH 找到的 `claude.exe` 启动。PATH 命中 npm 的 `claude.cmd` 时，优先启动同一安装目录下官方包附带的 `node_modules/@anthropic-ai/claude-code/bin/claude.exe`，使包含换行的提示词原样进入 CLI。找不到原生文件时沿用 PATH 启动。
 - 取消 Windows 原生 Harness 会终止控制面本次启动且仍在运行的进程树。取消官方 CLI 会话也会取消正在等待的输出读取，避免 npm 命令包装器的子进程持有管道导致会话无法结束。
 - 带 `image` 的 Foreman 和 Operator 会在启动官方 Harness 前调用当前 ContainerProvider 的 readiness。并发启动共享一次 readiness promise，失败时不会启动 Harness
-- Linux Kiri 与 Podman 中的容器厂长通过当前轮的文件邮箱管理业务。容器获得 `/mao/foreman/requests` 写入权限和 `/mao/foreman/responses` 读取权限。请求包含 `id`、`op` 和 `args`，写入临时文件后以 0644 权限原子重命名为 `<id>.json`。MAO 调用固定的业务 API 来查询工位、更新 DAG、绑定 Operator、登记产物与转换、派发运行，并在同名响应文件返回结果。项目接收轮的操作范围是该项目及其所属业务系统，普通厂长轮可操作当轮列出的业务系统。文件通过引用登记。正常结束后处理已提交请求，取消时停止接收新请求，然后清理本轮目录。官方 Harness 子进程的有界 stderr 诊断遵循与邮箱、事件相同的凭据脱敏边界。
+- Linux Kiri 与 Podman 中的容器厂长通过当前轮的文件邮箱管理业务。容器获得 `/mao/foreman/requests` 写入权限和 `/mao/foreman/responses` 读取权限。请求包含 `id`、`op` 和 `args`，写入临时文件后以 0644 权限原子重命名为 `<id>.json`。MAO 调用固定的业务 API 来查询工位、更新 产线、绑定 Operator、登记产物与转换、派发运行，并在同名响应文件返回结果。项目接收轮的操作范围是该项目及其所属业务系统，普通厂长轮可操作当轮列出的业务系统。文件通过引用登记。正常结束后处理已提交请求，取消时停止接收新请求，然后清理本轮目录。官方 Harness 子进程的有界 stderr 诊断遵循与邮箱、事件相同的凭据脱敏边界。
 - 厂长邮箱除了写入业务图、绑定、记录、转换和运行，还可以读取 `business.runs`、`business.artifacts`、`business.materials` 和 `business.conversions`。返回值只保留状态、标识、引用和面向人的摘要，厂长据此继续执行失败恢复和转换维护。
 - 厂长发现缺少必需配置时，使用邮箱操作 `project.secret.request` 为当前项目申请一个密钥，参数包括 `projectId`、`name` 和可选的 `purpose`、`scope`。响应只含请求 ID 和状态。项目接收轮只允许当前项目，普通对话轮可以操作该轮列出或新登记的业务系统中的项目。Web 收到 `secret.requested` 后更新厂长面板的项目资源入口，用户可查看请求项目和密钥名并在资源抽屉提交配置。
 - 原生厂长通过 `factory project secret request <project-id> --name <KEY> --purpose <用途>` 提交同样的项目资源请求。每次指定一个实际缺少的配置，返回请求 ID 和状态。
-- 在普通厂长对话中，`project.register` 使用 `repoUrl` 和可选的 `name`、`systemId` 登记仓库，返回 `projectId` 和 `systemId`。提供 `systemId` 时，该系统必须在当前轮范围内，包含本轮新建的系统。省略 `systemId` 时创建业务系统。可在同一轮使用返回的 ID 配置 Operator、DAG 和运行。省略名称时使用仓库路径最后一段并去除 `.git`。链接须为 HTTP(S)、SSH 或 Git URL，且不携带用户信息、查询参数或片段。登记后发布项目事件，当前厂长继续处理本轮。
-- Harness 配置的 `session_timeout_s` 为单轮会话的超时秒数，适用于 Foreman 与 Operator 启动官方 CLI、建立 ACP 会话和读取回复。现有配置与新建时省略此值的配置默认 600 秒。接口接受 1 至 2147483 的整数，更新时省略该项保留已保存值。超时记录 `SESSION_TIMEOUT` 并取消本轮子进程，后续已排队的工作继续处理。配置页的连通性验证有独立超时。
+- 在普通厂长对话中，`project.register` 使用 `repoUrl` 和可选的 `name`、`systemId` 登记仓库，返回 `projectId` 和 `systemId`。提供 `systemId` 时，该系统必须在当前轮范围内，包含本轮新建的系统。省略 `systemId` 时创建业务系统。可在同一轮使用返回的 ID 配置 Operator、产线 和运行。省略名称时使用仓库路径最后一段并去除 `.git`。链接须为 HTTP(S)、SSH 或 Git URL，且不携带用户信息、查询参数或片段。登记后发布项目事件，当前厂长继续处理本轮。
 - 同一 Foreman profile 的对话共享一条全局 transcript。容器厂长和没有可恢复官方会话的本机厂长从 SQLite 读取当前来信之前已完成的最近四轮对话，项目接入轮次也包含在其中，按入队顺序作为上下文数据传入。每条用户消息和回复最多读取一千个字符，并沿用厂长回复的脱敏规则。失败、取消和未完成轮次不进入历史。
-- 本机官方 Harness 优先使用官方协议确认的会话 ID 恢复对话。控制面生成的内部临时 ID 只能用于当前轮诊断，禁止保存到恢复游标或回复元数据。已保存会话恢复失败且尚未产生工具副作用时，控制面清除无效游标并自动以有限 transcript 重试当前轮一次。已经产生工具、记录、密钥请求或其他业务副作用的轮次保留失败终态，避免重复执行。
-- 本机厂长在普通对话中使用 `factory project register` 将仓库登记到指定业务系统或新建系统，并在同一轮继续搭建。修改 DAG 前，厂长可通过 `factory business graph <id>` 读取已有节点与边。接入已登记项目时，提示提供项目 ID、所属业务系统 ID 和来源说明。
+- 本机官方 Harness 优先使用官方协议确认的会话 ID 恢复对话。控制面生成的内部临时 ID 只能用于当前轮诊断，禁止保存到恢复游标或回复元数据。恢复失败时保留官方原始诊断和 cursor，用户可通过人工恢复或重新运行决定下一步。已经产生工具、记录、密钥请求或其他业务副作用的轮次保留失败终态，避免重复执行。
+- 本机厂长在普通对话中使用 `factory project register` 将仓库登记到指定业务系统或新建系统，并在同一轮继续搭建。修改 产线 前，厂长可通过 `factory business graph <id>` 读取已有节点与边。接入已登记项目时，提示提供项目 ID、所属业务系统 ID 和来源说明。
 - 启动官方 Harness 时只继承运行所需的基础环境和显式声明的变量。宿主环境中的其他密钥不会被批量转发
 - 无桌面部署可为厂长的 Claude Code 提供 `MAO_FOREMAN_ANTHROPIC_API_KEY`，并为 `codex exec` 提供 `MAO_FOREMAN_CODEX_API_KEY`。MAO 将其分别传给对应的 `ANTHROPIC_API_KEY` 或 `CODEX_API_KEY`，同样用于厂长的连通性验证。缺省匹配官方 HTTPS 服务。自定义 Base URL 须与部署方设置的 `MAO_FOREMAN_ANTHROPIC_BASE_URL` 或 `MAO_FOREMAN_CODEX_BASE_URL` 匹配。页面仅显示部署凭证是否可用于当前配置。厂长的实时回复、事件和会话标识会屏蔽已传入的凭证值。
 - Kimi Code 的厂长凭据可以使用部署方的 `MAO_FOREMAN_KIMI_API_KEY` 与可选 `MAO_FOREMAN_KIMI_BASE_URL`，平台将其临时映射为官方 `KIMI_API_KEY`、`KIMI_CODE_BASE_URL` 和 `KIMI_BASE_URL`。DeepSeek Harness 的官方 ACP 适配器可以使用 `MAO_FOREMAN_DEEPSEEK_API_KEY` 与可选 `MAO_FOREMAN_DEEPSEEK_BASE_URL`，平台将其映射为官方 `DEEPSEEK_API_KEY` 和 `DEEPSEEK_BASE_URL`，默认官方 Messages 地址为 `https://api.deepseek.com/anthropic`。调用方提供完整路径时保持原值，只有 host-only 的兼容网关才补 `/v1`。其他官方 Harness 的厂长凭据只能通过部署方显式设置 `MAO_FOREMAN_CREDENTIALS_JSON` 映射，映射必须声明 Harness ID、官方环境变量名、来源环境变量或项目 Vault 引用和可选 Base URL。控制面不猜测其他厂商变量、CLI 参数或认证方式，缺少声明时明确显示凭据未配置。
 - `POST /api/web/harnesses/verify` 为配置创建一次连通性检查，返回 `202` 和 `requested` 状态。同一配置的并发请求复用当前检查。检查通过官方 CLI 或 ACP 开一个新会话，在临时工作目录请求固定的简短文本。项目数据、保险箱凭据和已有会话都不进入检查。启动带 `image` 的 Harness 前同样检查运行时就绪。
-- `tools/verify-official-harness.ts` 默认探测本机官方版本和声明的传输握手。传入 `--prompt-witness` 才执行真实会话和固定文本回执，传入 `--record-witness` 还要求官方 Harness 返回可解析的 `mao.record` 产物事件。未登录或缺少 API key 时输出 `missing_credentials`，不把本机凭据缺失误判为控制面代码失败。可用 `--runtime` 和 `--model` 限定探测目标，提示词和记录只进入官方 Harness 进程。对同时支持 ACP 与官方 CLI 的 Harness（当前 Kimi Code）可额外传入 `--acp-witness` 或 `--cli-witness`，分别启动对应官方入口并在结果中记录 `acp_prompt`/`cli_prompt` 与 `acp_record`/`cli_record`，用于确认 ACP 失败后的 CLI fallback。
+- `tools/verify-official-harness.ts` 默认探测本机官方版本和声明的传输握手。传入 `--prompt-witness` 才执行真实会话和固定文本回执，传入 `--record-witness` 还要求官方 Harness 返回可解析的 `mao.record` 产物事件。未登录或缺少 API key 时输出 `missing_credentials`，不把本机凭据缺失误判为控制面代码失败。可用 `--runtime` 和 `--model` 限定探测目标，提示词和记录只进入官方 Harness 进程。对同时支持 ACP 与官方 CLI 的 Harness（当前 Kimi Code）可额外传入 `--acp-witness` 或 `--cli-witness`，分别启动对应官方入口并在结果中记录 `acp_prompt`/`cli_prompt` 与 `acp_record`/`cli_record`，用于分别验证用户选择的入口。
 - 连接就绪、会话启动及响应共用 45 秒时限。收到预期文本且会话正常结束后保存 `verified`，其他情况保存 `failed` 和固定说明。`harness.profile.verification.completed` 事件和配置读模型只提供验证状态、说明和时间。重新保存配置将取消原检查，旧结果不会覆盖新配置。
 - `GET /api/v1/events` 使用 SSE 推送 `mao.event`，事件数据携带真实类型、序号和聚合摘要
 - SSE 发生读取错误时，前端连接状态进入 `degraded`，恢复收到事件后回到 `connected`。发送 Foreman 消息失败时保留输入内容并显示错误，不能清空输入后伪装成已提交。
@@ -378,13 +377,13 @@ Operator 详情把生效的 Harness 与模型和共享连接配置分别呈现�
 - `POST /api/v1/secrets/requests` 创建项目资源请求，`POST /api/v1/secrets/requests/<id>/value` 将值直接加密写入本地保险箱。kind 为 `source-tool` 的资源使用 `POST /api/v1/secrets/requests/<id>/ready` 标记宿主工具已准备，不接收密钥值。资源可用后，SQLite 在同一事务内更新请求状态、记录可用事件并重新排队所需请求均已可用的工位。事件推送与派发在提交后执行。若保险箱已写入而 SQLite 提交失败，用户可重新提交同一请求。
 - 密钥请求状态支持 `requested`、`available`、`denied`、`revoked` 和 `expired`。已经 `available` 的请求不能覆盖写入，轮换必须先调用 `rotate` 生成新的请求和保险箱引用。`deny`、`revoke`、`rotate` 和 `audit` 路由只返回请求标识、状态和脱敏审计记录，审计记录不能包含密钥值。Operator 读取可用密钥时登记使用事件，并按项目请求和工位绑定范围恢复运行。
 - SecretRequest 元数据与审计明细在存储边界统一脱敏，历史记录读取也重新经过脱敏，避免内部 Harness 事件绕过 Web 路由保护。
-- 服务启动恢复时，已授权运行中等待资源的工位在所有已绑定的本项目请求均为可用时重新排队，再按 DAG 派发。缺少资源关联、请求仍未完成或归属其他项目的工位继续等待。
+- 服务启动恢复时，已授权运行中等待资源的工位在所有已绑定的本项目请求均为可用时重新排队，再按 产线 派发。缺少资源关联、请求仍未完成或归属其他项目的工位继续等待。
 
 本地保险箱将加密记录写入同目录的私有临时文件，再原子替换正式文件。首次写入时允许正式文件缺失。读取出错或记录格式损坏时停止写入，保留正式文件供恢复。
 
 本机回环地址默认采用单用户模式。设置 `MAO_AUTH_TOKEN` 后，API 和 SSE 必须使用对应的 Bearer token，写请求还需提供 `X-MAO-CSRF`，值由 `MAO_CSRF_TOKEN` 指定。绑定到非回环地址时也必须配置身份验证。CORS 不再默认开放到任意来源，跨源访问需要显式设置 `MAO_CORS_ORIGIN`。
 
-平台部署可以设置 `MAO_AUTH_SCOPES_JSON` 开启多主体范围控制。对象键是 Bearer token，值支持 `role`（`admin`、`foreman`、`operator`、`viewer`）、`business_systems` 和 `projects` 数组，数组中的 `*` 表示该维度的显式全范围授权。启用后即使请求来自回环地址也必须提供匹配的 Bearer token。业务系统、项目、运行和密钥请求按范围检查，DAG、Conversion、Harness 配置和厂长邮箱控制需要 `foreman` 或 `admin`，Harness 配置与业务系统导入需要 `admin`。范围凭据查询全局聚合投影会被拒绝，避免通过列表接口侧漏其他业务系统。
+平台部署可以设置 `MAO_AUTH_SCOPES_JSON` 开启多主体范围控制。对象键是 Bearer token，值支持 `role`（`admin`、`foreman`、`operator`、`viewer`）、`business_systems` 和 `projects` 数组，数组中的 `*` 表示该维度的显式全范围授权。启用后即使请求来自回环地址也必须提供匹配的 Bearer token。业务系统、项目、运行和密钥请求按范围检查，产线、Conversion、Harness 配置和厂长邮箱控制需要 `foreman` 或 `admin`，Harness 配置与业务系统导入需要 `admin`。范围凭据查询全局聚合投影会被拒绝，避免通过列表接口侧漏其他业务系统。
 
 密钥值只在保险箱写入请求中出现。数据库、事件、Harness、Foreman 和普通 UI 只接触保险箱引用与状态。UI 展示语义化字段、图表、时间线和文件引用，底层 JSON 不作为用户详情内容渲染。
 
@@ -411,7 +410,7 @@ Intake 会为每个项目建立一个 Operator 单元和一个 Machine 单元。
 
 后端性能基线由 `backend/bench.ts` 生成。交互 API 的本地单用户 p95 目标为 200ms，Foreman 首个事件目标为 1s，事件增量延迟目标为 2s。读模型在一次请求内复用状态、Harness、运行和资产来源查询，业务系统级产物与物料使用一次 JOIN 读取，项目来源与资源请求使用批量投影和索引，事件流使用游标增量发送。
 
-厂区和业务导出查询按业务系统 ID 限定项目、来源与密钥请求。工厂图只读取业务系统标识、名称、说明和状态，并用 SQL 聚合项目数量。普通厂长轮次使用同一份业务系统摘要。全量业务系统接口仍返回已保存的 DAG。运行历史用两次查询读取运行和对应基础单元，结果维持原有顺序。DAG 校验按边累计入度并迭代移除就绪节点，时间复杂度随节点和边线性增长。
+厂区和业务导出查询按业务系统 ID 限定项目、来源与密钥请求。工厂图只读取业务系统标识、名称、说明和状态，并用 SQL 聚合项目数量。普通厂长轮次使用同一份业务系统摘要。全量业务系统接口仍返回已保存的 产线。运行历史用两次查询读取运行和对应基础单元，结果维持原有顺序。产线 校验按边累计入度并迭代移除就绪节点，时间复杂度随节点和边线性增长。
 
 Operator 完成时，SQLite 在同一个事务里保存运行输出、用状态索引汇总业务运行状态并同步基础单元状态。普通成功路径按直接后继及其前置依赖读取数据，长链中的每次完成无需读取整个运行的单元列表。
 
@@ -419,7 +418,7 @@ Operator 完成时，SQLite 在同一个事务里保存运行输出、用状态�
 
 配置厂长或 Operator 时，首屏只要求接口类型、`Base URL`、项目资源中的 `API key` 和 `Model`。接口类型支持 OpenAI Compatible、Anthropic Compatible 和 Gemini Compatible。模型目录由对应接口的 `/v1/models` 或 `/v1beta/models` 自动同步，Harness 由接口类型和模型 ID 自动匹配。每个字段都提供已保存配置的可选项。选择已保存项只引用其保险箱引用或脱敏值，页面和 API 永远不返回 API key 明文。Harness 适配器、运行时、镜像和连接方式由平台自动准备，页面不能要求用户填写 CLI 参数或内部协议细节。
 
-运行参数归入“设置”的高级配置。`image`、`network`、`mode`、`session_timeout_s`、`session_budget_usd`、`daily_budget_usd`、`max_attempts` 和 `backoff_s` 由厂长与 Operator 共用。对话轮数和上下文压缩交给底层 Harness，旧 `max_turns` 字段只用于兼容读取。`thinking_effort` 与 `context` 必须按 Harness profile 分别保存和读取，允许每个 Agent 根据任务选择适配值。页面应使用可读标签、中文说明和悬浮提示显示这些值，不把高级参数堆叠在基础连接表单中。Foreman 的 `thinking_effort` 默认值为 `max`、`context` 默认值为 `500000`，Operator 默认值为 `medium`、`context` 默认值为 `256000`，历史配置缺少字段时按各自角色默认值读取并在下一次保存时补齐。
+运行参数归入“设置”的高级配置。`image`、`network`、`mode`、`session_budget_usd` 和 `daily_budget_usd` 由厂长与 Operator 共用。对话轮数和上下文压缩交给底层 Harness，旧 `max_turns` 字段只用于兼容读取。`thinking_effort` 与 `context` 必须按 Harness profile 分别保存和读取，允许每个 Agent 根据任务选择适配值。页面应使用可读标签、中文说明和悬浮提示显示这些值，不把高级参数堆叠在基础连接表单中。Foreman 的 `thinking_effort` 默认值为 `max`、`context` 默认值为 `500000`，Operator 默认值为 `medium`、`context` 默认值为 `256000`，历史配置缺少字段时按各自角色默认值读取并在下一次保存时补齐。
 
 Foreman profile 的 `execution_mode` 默认为 `trusted_container`。平台自动探测并启动 Windows 或 Linux 容器运行时，首次使用时本地构建 digest 固定的官方 Harness 镜像并创建容器。镜像或运行时准备失败时，bootstrap 和对话轮次分别报告 `waiting_configuration` 或 `blocked_environment`，消息保持可恢复的 `queued` 状态，业务结果不能标记为已应用。显式选择 `native_host` 才允许使用本机官方 Harness。可信容器以 root、bridge 和项目独立工作区运行，前端显示自动准备阶段和阻塞原因，容器内工具安装细节不作为用户配置项。
 
@@ -427,7 +426,7 @@ Foreman profile 的 `execution_mode` 默认为 `trusted_container`。平台自�
 
 每一轮 Foreman 对话必须持久化 `queued_at`、`started_at`、`last_event_at`、`completed_at`、`elapsed_ms` 和 `status`，并通过 `inbox_id` 把用户消息、流式回复、最终回复和终态绑定到同一轮。持久化队列序号必须独立于 SQLite `rowid`，让 PostgreSQL、MySQL 和 SQLite 保持相同的入队顺序。`status` 至少支持 `queued`、`processing`、`waiting_foreman`、`completed`、`failed`、`cancelled`。业务写入结果另存为 `business_status` 和脱敏的 `business_reason`，至少区分 `not_started`、`in_progress`、`applied`、`no_change`、`blocked_environment`、`blocked_input` 和 `failed`。前端在 `queued` 或 `processing` 状态显示从 `queued_at` 或 `started_at` 起算的实时计时，在重连时使用服务端时间戳恢复计时，不因刷新归零。收到 `foreman.reply.delta` 时更新 `last_event_at`，完成事件到达后用持久化回复替换临时增量，并在对话列表中紧跟对应的用户消息显示。
 
-若超过 `session_timeout_s` 仍未完成，控制面必须取消本轮官方 Harness 子进程，将状态写为 `failed`，错误原因为 `SESSION_TIMEOUT`，并通过 SSE 或下一次游标读取把终态推送给页面。Foreman 未配置时使用 `waiting_foreman`，页面显示配置入口和已等待时长。任何不可恢复的启动、协议、退出或持久化错误都必须在本轮内写入 `failed` 和脱敏原因，禁止让用户看到无限期的“处理中”。
+Foreman 未配置时使用 `waiting_foreman`，页面显示配置入口和已等待时长。任何不可恢复的启动、协议、退出或持久化错误都必须在本轮内写入 `failed` 和脱敏原因，禁止让用户看到无限期的“处理中”。
 
 ## 12. 真实 Web App 验收
 
@@ -447,7 +446,7 @@ Foreman profile 的 `execution_mode` 默认为 `trusted_container`。平台自�
 - Harness 基础配置只要求 Base URL、API key 和 Model，并为每个字段提供已保存配置的可选项，页面不显示 API key 明文
 - Foreman 与 Operator 共享容器、会话和预算等运行参数，`thinking_effort` 与 `context` 按各自 profile 独立配置，Foreman 默认 `thinking_effort=max`
 - Foreman 对话在页面显示入队、处理、等待、完成或失败状态及持续时间，刷新或 SSE 重连后计时连续
-- 官方 Harness 超时或退出会在 `session_timeout_s` 内进入带原因的失败终态，页面不会无限显示处理中
+- 官方 Harness 退出会进入带原因的失败终态，页面不会无限显示处理中
 - 带镜像的 Operator 启动前会等待运行时 readiness，运行时不可用时不启动 Harness。镜像内声明的官方 ACP 能力不依赖宿主 PATH
 - 并发的 runtime readiness 请求与带镜像的业务启动共享一次探测和启动操作
 - 项目资源请求只显示项目用途、范围、检查项和状态，密钥值进入保险箱

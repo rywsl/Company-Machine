@@ -286,7 +286,7 @@ async function verifyBusinessTransfer(
     const warehouse = new Warehouse(buyerRoot, buyer.store.db, buyer.store.clock);
     await chmod(warehouse.blobPath(digest), 0o600);
     buyer.store.saveHarnessProfile({
-      runtime: "codex", role: "operator", baseUrl: "", model: "fixture", mode: "session", image, sessionTimeoutSeconds: 45,
+      runtime: "codex", role: "operator", baseUrl: "", model: "fixture", mode: "session", image,
     });
     const input = `material://${material.id}`;
     const response = await buyer.fetch(new Request(`http://localhost/api/v1/business-systems/${buyerSystemId}/runs`, {
@@ -370,7 +370,7 @@ async function verifyForeman(provider: string): Promise<void> {
   let passed = false;
   try {
     app.store.saveHarnessProfile({
-      runtime: "claude-code", role: "foreman", baseUrl: "", model: "fixture", mode: "session", image, sessionTimeoutSeconds: 45,
+      runtime: "claude-code", role: "foreman", baseUrl: "", model: "fixture", mode: "session", image,
     });
     const dispatch = async (inboxId: string) => {
       await app.foreman.dispatch(inboxId);
@@ -412,7 +412,7 @@ async function verifyForeman(provider: string): Promise<void> {
     await dispatch(foreman_inbox_id);
     assert.equal(uploads.length, 1);
     app.store.saveHarnessProfile({
-      runtime: "codex", role: "operator", baseUrl: "", model: "fixture", mode: "session", image, sessionTimeoutSeconds: 45,
+      runtime: "codex", role: "operator", baseUrl: "", model: "fixture", mode: "session", image,
     });
     const intakeProject = app.store.getProject(project_id);
     assert.ok(intakeProject?.businessSystemId);
@@ -468,7 +468,7 @@ async function verifyForeman(provider: string): Promise<void> {
     assert.ok(app.store.listTalkMessages().filter(({ body }) => body === checkedReply).length >= 1);
     console.log(`${provider}: 厂长邮箱、仓库登记、业务图、项目密钥申请、项目来源挂载、Operator 间 CAS 文件交接和清理通过`);
     await verifyBusinessTransfer(app, { root, storageRoot, image, systemId, projectId: project_id, artifactId: artifact.id, digest });
-    console.log(`${provider}: 业务包 CLI 移交、买方 DAG、已导入 CAS 和项目凭据隔离通过`);
+    console.log(`${provider}: 业务包 CLI 移交、买方产线、已导入 CAS 和项目凭据隔离通过`);
     passed = true;
   } finally {
     app.stop();

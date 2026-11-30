@@ -8,7 +8,7 @@
 
 Operator 和脚本使用同一个消息端口。遇到能力边界、缺少资源、权限需求、失败或完成结果时，向 Foreman 发出人类可读消息，并引用文件、物料或运行记录。消息不得携带密钥值。Foreman 收到持久化消息后自行决定重试、等待资源、修改配置、热补丁或重启。
 
-Foreman 是业务系统的最高权力。风险操作记录原因、目标和影响范围，记录本身不形成额外的人机审批门槛。Foreman 只维护最简业务 DAG。一个开源项目及其工具组合保持为一个 Machine，工具安装、切换、重试和时序由 Machine 内部 Operator 负责。
+Foreman 是业务系统的最高权力。风险操作记录原因、目标和影响范围，记录本身不形成额外的人机审批门槛。Foreman 只维护最简业务 产线。一个开源项目及其工具组合保持为一个 Machine，工具安装、切换、重试和时序由 Machine 内部 Operator 负责。
 
 Operator 的活动 Runtime Revision 可以附带 Foreman 确认的 sandbox grant。平台把有效的 MCP 和 Service 工具清单写入本轮只读契约目录的 `tool-manifest.json`，并把授权挂载和容器参数交给受管 Harness。没有活动 grant 时使用固定 Operator 沙箱基线。
 

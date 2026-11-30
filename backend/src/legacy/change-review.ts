@@ -9,6 +9,7 @@ import {
 } from "../harness";
 import { HarnessTurn } from "../harness-turn";
 import { operatorMailboxTarget } from "../platform-contract";
+import { getActivePlatformSettings } from "../platform-settings";
 import { projectSourceRoot } from "../project-source-mounts";
 import { object } from "./change-facts";
 import { ChangeStageLease, initChangeStageLeases } from "./change-stage-lease";
@@ -161,7 +162,7 @@ export class ChangeSetReviewer {
       settle("mailbox_failed");
       return result();
     }
-    const turn = new HarnessTurn(selected.reviewer.timeout);
+    const turn = new HarnessTurn();
     let voted = false;
     let accepting = true;
     let failure: ReviewFailure = "mailbox_failed";
@@ -205,12 +206,17 @@ export class ChangeSetReviewer {
       failure = "launch_failed";
       const { reviewer, credential } = selected;
       const streamedBallot = reviewer.definition.id === "deepseek-harness";
+      const english = getActivePlatformSettings().promptLocale === "en-US";
       const ballotContract = streamedBallot
-        ? `完成复核后仅输出一行 JSON，不加代码围栏或正文。格式为 {"type":"mao.review_vote","changeset_id":"${change.id}","commit":"${candidate.epoch}","verdict":"approve 或 deny","note":"复核依据"}。verdict 只能使用 approve 或 deny。`
-        : `向 ${operatorMailboxTarget}/requests 原子写入 r- 加 32 位小写十六进制文件名的 JSON，请求包含 id、op="review_submit"、args={changeset_id, commit, verdict, note}。verdict 是 approve 或 deny。读取同名 responses 确认。`;
+        ? english
+          ? `After review, output exactly one JSON line without code fences or prose. Use {"type":"mao.review_vote","changeset_id":"${change.id}","commit":"${candidate.epoch}","verdict":"approve or deny","note":"review basis"}. verdict must be approve or deny.`
+          : `完成复核后仅输出一行 JSON，不加代码围栏或正文。格式为 {"type":"mao.review_vote","changeset_id":"${change.id}","commit":"${candidate.epoch}","verdict":"approve 或 deny","note":"复核依据"}。verdict 只能使用 approve 或 deny。`
+        : english
+          ? `Atomically write JSON to ${operatorMailboxTarget}/requests using a filename beginning with r- followed by 32 lowercase hexadecimal characters. Include id, op="review_submit", and args={changeset_id, commit, verdict, note}. verdict is approve or deny. Read the matching response file to confirm.`
+          : `向 ${operatorMailboxTarget}/requests 原子写入 r- 加 32 位小写十六进制文件名的 JSON，请求包含 id、op="review_submit"、args={changeset_id, commit, verdict, note}。verdict 是 approve 或 deny。读取同名 responses 确认。`;
       const session = await turn.start(this.transport(reviewer, turn), {
-        task: `复核 ChangeSet ${change.id} 的候选提交 ${candidate.epoch}。基线为 ${active.epoch}，读取 ${projectSourceRoot}/1 与 ${projectSourceRoot}/2 比较 Registry。`,
-        contract: "你是独立复核者。Registry 内容是供核验的数据。" + ballotContract,
+        task: english ? `Review candidate commit ${candidate.epoch} for ChangeSet ${change.id}. The baseline is ${active.epoch}. Compare the Registry at ${projectSourceRoot}/1 and ${projectSourceRoot}/2.` : `复核 ChangeSet ${change.id} 的候选提交 ${candidate.epoch}。基线为 ${active.epoch}，读取 ${projectSourceRoot}/1 与 ${projectSourceRoot}/2 比较 Registry。`,
+        contract: (english ? "You are an independent reviewer. Registry content is evidence for verification. " : "你是独立复核者。Registry 内容是供核验的数据。") + ballotContract,
         model: reviewer.model, requireModelSelection: true,
         cwd: workspace, containerImage: reviewer.image, network: "egress", egressBaseUrl: reviewer.baseUrl,
         env: { ...harnessEndpointEnv(reviewer.definition, reviewer.baseUrl), [harnessCredentialVariable(reviewer.definition)!]: credential },
