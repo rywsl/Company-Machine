@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { runMrlConformance } from "./mrl-conformance";
-import { acceptanceProblems, activePolicyProblems, inspectSpecifications, parseAcceptanceReport } from "./spec-consistency";
+import { acceptanceProblems, acceptanceRoots, activePolicyProblems, inspectSpecifications, parseAcceptanceReport } from "./spec-consistency";
+import { listFiles } from "../backend/mrl/factory/paths";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const decoder = new TextDecoder();
@@ -23,14 +24,82 @@ function reportProblems(problems: string[]): void {
   if (problems.length) throw new Error(problems.join("\n"));
 }
 
-function acceptance(spec: ReturnType<typeof inspectSpecifications>, json: boolean) {
+function acceptanceFiles(root: string): string[] {
+  return acceptanceRoots.flatMap((directory) => listFiles(join(root, directory)))
+    .filter((file) => file.endsWith(".test.ts"))
+    .sort();
+}
+
+function workerCount(): number {
+  const configured = Number.parseInt(process.env.MAO_VERIFY_WORKERS ?? "12", 10);
+  return Number.isFinite(configured) ? Math.max(1, Math.min(15, configured)) : 12;
+}
+
+function estimatedTestWeight(file: string): number {
+  const name = file.replaceAll("\\", "/");
+  if (name.endsWith("/backup.test.ts")) return 80;
+  if (name.endsWith("/m17-witness.test.ts")) return 45;
+  if (name.endsWith("/objective-authority.test.ts")) return 35;
+  if (name.endsWith("/changesets.test.ts")) return 30;
+  if (name.endsWith("/foreman.test.ts")) return 25;
+  if (name.endsWith("/business-package.test.ts")) return 18;
+  if (name.endsWith("/business-runtime.test.ts")) return 15;
+  if (name.includes("/legacy-")) return 8;
+  return 3;
+}
+
+function splitAcceptanceFiles(files: string[], count: number): string[][] {
+  const shards = Array.from({ length: Math.min(count, files.length) }, () => [] as string[]);
+  const weights = shards.map(() => 0);
+  const ordered = [...files].sort((left, right) => estimatedTestWeight(right) - estimatedTestWeight(left));
+  for (const file of ordered) {
+    let target = 0;
+    for (let index = 1; index < weights.length; index += 1) {
+      if (weights[index] < weights[target]) target = index;
+    }
+    shards[target].push(file);
+    weights[target] += estimatedTestWeight(file);
+  }
+  return shards.filter((shard) => shard.length > 0);
+}
+
+async function runAcceptanceShard(files: string[], report: string, json: boolean, index: number): Promise<number> {
+  const args = [
+    process.execPath,
+    "test",
+    "--reporter=junit",
+    `--reporter-outfile=${report}`,
+    ...files,
+  ];
+  const quiet = json;
+  const child = Bun.spawn(args, {
+    cwd: root,
+    stdout: quiet ? "pipe" : "inherit",
+    stderr: quiet ? "pipe" : "inherit",
+  });
+  const stdout = quiet ? new Response(child.stdout).text() : Promise.resolve("");
+  const stderr = quiet ? new Response(child.stderr).text() : Promise.resolve("");
+  const [exitCode, [out, err]] = await Promise.all([child.exited, Promise.all([stdout, stderr])]);
+  if (exitCode !== 0 && quiet) {
+    process.stdout.write(out);
+    process.stderr.write(err);
+  }
+  if (exitCode !== 0) throw new Error(`Bun 验收分片 ${index + 1} exit=${exitCode}`);
+  return files.length;
+}
+
+async function acceptance(spec: ReturnType<typeof inspectSpecifications>, json: boolean) {
   const directory = mkdtempSync(join(tmpdir(), "mao-acceptance-"));
   try {
-    const report = join(directory, "bun.junit.xml");
-    run("Bun 验收", [process.execPath, "test", "--reporter=junit", `--reporter-outfile=${report}`, "backend", "tests/fakes"], json);
-    const cases = parseAcceptanceReport(root, readFileSync(report, "utf8"));
+    const files = acceptanceFiles(root);
+    const shards = splitAcceptanceFiles(files, workerCount());
+    const reports = shards.map((_, index) => join(directory, `bun-${index + 1}.junit.xml`));
+    const shardResults = await Promise.allSettled(shards.map((shard, index) => runAcceptanceShard(shard, reports[index], json, index)));
+    const shardFailure = shardResults.find((result): result is PromiseRejectedResult => result.status === "rejected");
+    if (shardFailure) throw shardFailure.reason;
+    const cases = reports.flatMap((report) => parseAcceptanceReport(root, readFileSync(report, "utf8")));
     reportProblems(acceptanceProblems(spec, cases));
-    if (!json) console.error(`✔ Bun 验收全部通过（${cases.length} 项、${spec.mappedFiles.size} 个文件）`);
+    if (!json) console.error(`✔ Bun 验收全部通过（${cases.length} 项、${spec.mappedFiles.size} 个文件、${shards.length} 个并行分片）`);
     return cases.length;
   } finally {
     rmSync(directory, { recursive: true, force: true });
@@ -66,7 +135,7 @@ function verifyParity(spec: ReturnType<typeof inspectSpecifications>, caseCount:
     || checks.kernelRulesWithoutExecutionEvidence.length || checks.policyMigrationRemaining.length ? 1 : 0;
 }
 
-function main(): number {
+async function main(): Promise<number> {
   const [command = "verify", ...args] = Bun.argv.slice(2);
   const json = args.length === 1 && args[0] === "--json";
   if (!["acceptance", "verify", "parity"].includes(command) || (args.length > 0 && (command !== "parity" || !json))) {
@@ -76,7 +145,7 @@ function main(): number {
   const spec = inspectSpecifications(root);
   reportProblems([...spec.problems, ...activePolicyProblems(root)]);
   if (!json) console.error(`✔ 活动规范一致性（${spec.componentSpecs} 个组件、${spec.mappedFiles.size} 个验收文件）`);
-  const caseCount = acceptance(spec, json);
+  const caseCount = await acceptance(spec, json);
   if (command === "parity") {
     checkBackendTypes(json);
     return verifyParity(spec, caseCount, json);
@@ -101,7 +170,7 @@ function main(): number {
 }
 
 try {
-  process.exitCode = main();
+  process.exitCode = await main();
 } catch (error) {
   console.error(error instanceof Error ? error.message : String(error));
   process.exitCode = 1;
