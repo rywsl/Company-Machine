@@ -27,3 +27,4 @@ node_modules/
 !frontend/dist/
 !frontend/dist/**
 .playwright-cli/
+.codex/
