@@ -14,6 +14,7 @@ import { ForemanReplyRedactor, foremanCredentialAsync, redactForemanText } from 
 import { writePlatformContract } from "./platform-contract";
 import { SourceFetcher } from "./source-fetcher";
 import { randomUuid } from "./legacy/foundation";
+import { FOREMAN_SESSION_RETRY_LIMIT, harnessRetryDelayMs, isTransientHarnessFailure } from "./harness-failure";
 
 export interface ForemanCoordinatorOptions {
   store: SqliteStore;
@@ -223,16 +224,19 @@ export class ForemanCoordinator {
     let sourceMounts: PreparedProjectSources | undefined;
     let finishing = false;
     let persistentProfile = false;
+    let officialId: string | undefined;
     const stopped = () => this.closed || owner.cancelled;
-    const fail = (reason: string) => {
-      const event = this.options.store.failForemanMessage(id, { sessionId, harness: definition.id, reason }, claimToken);
+    const fail = (reason: string, recoverableSessionId = officialId) => {
+      const recoverable = Boolean(isTransientHarnessFailure(reason) && persistentProfile && definition.supportsResume && recoverableSessionId);
+      if (recoverable) this.options.store.saveForemanSession(profile.id, recoverableSessionId!);
+      const event = this.options.store.failForemanMessage(id, { sessionId: recoverableSessionId ?? sessionId, harness: definition.id, reason, recoverable }, claimToken);
       if (event) this.options.events.notifyCommitted(event);
       const metadata = this.options.store.talkMessageMetadata(claimed.messageId);
       this.options.store.createHumanActionCard({
         kind: "foreman_failed", title: "Foreman 本轮处理失败", summary: "Foreman 未能完成本轮处理",
         detail: reason, businessSystemId: typeof metadata.business_system_id === "string" ? metadata.business_system_id : undefined,
         projectId: typeof metadata.project_id === "string" ? metadata.project_id : undefined, sourceRef: id,
-        payload: { inbox_id: id, reason }, answerSchema: { type: "object", required: ["action"], properties: { action: { enum: ["retry", "acknowledge"] } } }, idempotencyKey: `foreman-failed:${id}`,
+        payload: { inbox_id: id, reason, recoverable }, answerSchema: { type: "object", required: ["action"], properties: { action: { enum: recoverable ? ["recover_session", "retry", "acknowledge"] : ["retry", "acknowledge"] } } }, idempotencyKey: `foreman-failed:${id}`,
       });
     };
     try {
@@ -246,7 +250,6 @@ export class ForemanCoordinator {
         persistentProfile = true;
         this.activeProfiles.add(profile.id);
       }
-      let officialId: string | undefined;
       const message = this.options.store.talkMessageMetadata(claimed.messageId);
       const intake = message.source === "project-intake";
       const history = this.options.store.previousForemanTurns(id).map(({ user, foreman }) => ({
@@ -431,6 +434,19 @@ export class ForemanCoordinator {
       };
       if (resumeId) owner.resume = { profileId: profile.id, sessionId: resumeId };
       let result = await executeAttempt(resumeId);
+      let retrySessionId = result.officialId ?? resumeId;
+      if (result.failure && isTransientHarnessFailure(result.failure) && definition.supportsResume && retrySessionId) {
+        for (let attempt = 1; attempt <= FOREMAN_SESSION_RETRY_LIMIT && result.failure; attempt += 1) {
+          await new Promise((resolve) => setTimeout(resolve, harnessRetryDelayMs(attempt)));
+          if (stopped()) return;
+          await turn.close();
+          turn = new HarnessTurn();
+          owner.turn = turn;
+          owner.resume = { profileId: profile.id, sessionId: retrySessionId };
+          result = await executeAttempt(retrySessionId);
+          retrySessionId = result.officialId ?? retrySessionId;
+        }
+      }
       if (result.failure && resumeId && !result.sideEffect && !result.reply.trim()) {
         this.options.store.clearForemanSession(profile.id, resumeId);
         await turn.close();
@@ -450,7 +466,7 @@ export class ForemanCoordinator {
         result = await executeAttempt(undefined, true);
       }
       if (stopped()) return;
-      officialId = result.officialId;
+      officialId = result.officialId ?? retrySessionId;
       if (result.failure) {
         fail(result.failure);
         return;

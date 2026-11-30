@@ -1927,7 +1927,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
            await business.appendEvent("human-action.updated", { id: deferred.id, kind: deferred.kind, status: deferred.status, businessSystemId: deferred.businessSystemId, projectId: deferred.projectId });
            return response(deferred);
          }
-         if (card.kind === "foreman_failed" && safeAnswer.action === "retry") {
+        if (card.kind === "foreman_failed" && (safeAnswer.action === "retry" || safeAnswer.action === "recover_session")) {
            if (!card.sourceRef) return response({ error: "Foreman 轮次缺少可重试引用" }, 409);
            const requeued = await business.retryForemanMessage(card.sourceRef, by);
            if (!requeued) return response({ error: "Foreman 轮次当前无法重试，请刷新后查看最新状态" }, 409);
@@ -2018,7 +2018,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
            if (unitRunId) for (const runId of await business.resumeCapabilityRun(unitRunId, typeof card.payload.source_action_id === "string" ? card.payload.source_action_id : undefined)) dispatch("operator", runId, business, dispatchers);
          }
          if (card.kind === "foreman_unavailable" && safeAnswer.action === "configure" && card.sourceRef) dispatch("foreman", card.sourceRef, business, dispatchers);
-         if (card.kind === "foreman_failed" && safeAnswer.action === "retry" && card.sourceRef) {
+         if (card.kind === "foreman_failed" && (safeAnswer.action === "retry" || safeAnswer.action === "recover_session") && card.sourceRef) {
            const retryForeman = dispatchers.retryForeman;
            if (retryForeman) void Promise.resolve(retryForeman(card.sourceRef, business)).catch(() => undefined);
            else dispatch("foreman", card.sourceRef, business, dispatchers, true);

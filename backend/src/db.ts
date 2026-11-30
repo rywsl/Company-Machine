@@ -2785,7 +2785,7 @@ export class SqliteStore {
       affectedRoutes: Array.isArray(payload.affected_routes) ? payload.affected_routes as HumanActionCard["affectedRoutes"] : undefined };
   }
 
-  failForemanMessage(id: string, failure?: { sessionId: string; harness: string; reason: string }, claimToken?: string): Event | undefined {
+  failForemanMessage(id: string, failure?: { sessionId: string; harness: string; reason: string; recoverable?: boolean }, claimToken?: string): Event | undefined {
     return this.db.transaction(() => {
       const completedAt = this.timestamp();
       const current = this.db.query<{ started_at: string | null; queued_at: string | null; created_at: string; message_id: string; status: string }>(
@@ -2803,13 +2803,14 @@ export class SqliteStore {
         sessionId: failure?.sessionId ?? `${id}:unknown`,
         harness: failure?.harness ?? "unknown",
         reason: safeReason,
+        recoverable: failure?.recoverable === true,
       };
       const metadata = this.talkMessageMetadata(current.message_id);
       this.db.query("INSERT OR IGNORE INTO human_action_cards(id,kind,status,business_system_id,project_id,source_ref,title,summary,detail,payload,answer_schema,idempotency_key,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
         .run(this.uuid(), "foreman_failed", "open", typeof metadata.business_system_id === "string" ? metadata.business_system_id : null,
           typeof metadata.project_id === "string" ? metadata.project_id : null, id, "Foreman 本轮处理失败", "Foreman 未能完成本轮处理", safeFailure.reason,
-          json({ inbox_id: id, reason: safeFailure.reason, session_id: safeFailure.sessionId, harness: safeFailure.harness }),
-          json({ type: "object", required: ["action"], properties: { action: { enum: ["retry", "acknowledge"] } } }),
+          json({ inbox_id: id, reason: safeFailure.reason, session_id: safeFailure.sessionId, harness: safeFailure.harness, recoverable: safeFailure.recoverable }),
+          json({ type: "object", required: ["action"], properties: { action: { enum: safeFailure.recoverable ? ["recover_session", "retry", "acknowledge"] : ["retry", "acknowledge"] } } }),
           `foreman-failed:${id}:${claimToken ?? this.uuid()}`, completedAt, completedAt);
       const linkedSignals = this.db.query<{ id: string }>("SELECT id FROM operator_foreman_signals WHERE foreman_inbox_id=? AND requires_action=1 AND status IN ('queued','acknowledged')").all(id);
       for (const signal of linkedSignals) this.recordActionReceiptInTransaction(`action:${signal.id}`, "failed", {}, safeFailure.reason, completedAt);

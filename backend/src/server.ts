@@ -1927,7 +1927,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
           events.publish("human-action.updated", { id: deferred.id, kind: deferred.kind, status: deferred.status, businessSystemId: deferred.businessSystemId, projectId: deferred.projectId });
           return response(deferred);
         }
-        if (card.kind === "foreman_failed" && safeAnswer.action === "retry") {
+        if (card.kind === "foreman_failed" && (safeAnswer.action === "retry" || safeAnswer.action === "recover_session")) {
           if (!card.sourceRef) return response({ error: "Foreman 轮次缺少可重试引用" }, 409);
           const requeued = store.retryForemanMessage(card.sourceRef, by);
           if (!requeued) return response({ error: "Foreman 轮次当前无法重试，请刷新后查看最新状态" }, 409);
@@ -2046,7 +2046,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
           if (unitRunId) for (const runId of store.resumeCapabilityRun(unitRunId, typeof card.payload.source_action_id === "string" ? card.payload.source_action_id : undefined)) dispatchOperatorRun(runId);
         }
         if (card.kind === "foreman_unavailable" && safeAnswer.action === "configure" && card.sourceRef) runInBackground(foreman.dispatch(card.sourceRef));
-        if (card.kind === "foreman_failed" && safeAnswer.action === "retry" && card.sourceRef) runInBackground(foreman.dispatchRetry(card.sourceRef));
+        if (card.kind === "foreman_failed" && (safeAnswer.action === "retry" || safeAnswer.action === "recover_session") && card.sourceRef) runInBackground(foreman.dispatchRetry(card.sourceRef));
         if (card.kind === "constitution_request" && safeAnswer.action === "submit") events.publish("constitution.request.submitted", { id: card.id, correlationId: card.correlationId, option: safeAnswer.option, comment: safeAnswer.comment, status: answered.status });
         events.publish("human-action.updated", { id: answered.id, kind: answered.kind, status: answered.status, businessSystemId: answered.businessSystemId, projectId: answered.projectId });
         return response(answered);

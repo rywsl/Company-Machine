@@ -30,6 +30,7 @@ import { canonicalBytes, digestBytes, RandomIds, SystemClock, randomUuid, type C
 import type { RunPlan } from "./legacy/runplan";
 import { DeepSeekCheckpointHandoffRun, type DeepSeekHandoffStorage } from "./deepseek-checkpoint-handoff";
 import { validateOperatorSandboxGrant, type OperatorSandboxGrant } from "./runtime-revisions";
+import { FOREMAN_SESSION_RETRY_LIMIT, harnessRetryDelayMs, isTransientHarnessFailure } from "./harness-failure";
 
 export interface AsyncCoordinatorOptions {
   store: AsyncBusinessStore;
@@ -345,7 +346,7 @@ export class AsyncForemanCoordinator {
     const claim = await store.claimForemanExecution(id, claimToken, { projectId, systemId }, profile, secretRef);
     if (!claim) return;
     const { execution, envelope: claimed } = claim;
-    const turn = foremanTurn();
+    let turn = foremanTurn();
     this.turns.set(id, turn);
     const lease = setInterval(() => {
       void store.touchForemanClaim(id, claimToken).then((owned) => { if (!owned) return turn.close(); })
@@ -353,6 +354,9 @@ export class AsyncForemanCoordinator {
     }, 30_000);
     let mailbox: ReturnType<typeof openForemanMailbox> | undefined;
     let credential: Awaited<ReturnType<typeof foremanCredentialAsync>>;
+    let nativeSession = false;
+    let resumeId: string | undefined;
+    let officialSessionId: string | undefined;
     try {
       if (this.closed) return;
       const profile = execution.profile;
@@ -380,20 +384,19 @@ export class AsyncForemanCoordinator {
       }
       const providerBase = credential?.baseUrl ?? profile.base_url ?? "";
       const ephemeralKimiSession = definition.id === "kimi-code" && Boolean(credential?.value && providerBase);
-      const nativeSession = !profile.image && !ephemeralKimiSession && definition.supportsResume;
-      const resumeId = nativeSession ? execution.resumeId : undefined;
+      nativeSession = !profile.image && !ephemeralKimiSession && definition.supportsResume;
+      resumeId = nativeSession ? execution.resumeId : undefined;
       const recovering = envelope.businessReason === "worker-stale-recovered";
       const history = resumeId && recovering ? [] : (await store.listForemanTalkHistory({ projectId, systemId, excludeMessageId: claimed.messageId }))
         .map(({ role, body }) => ({ role, body: redactForemanText(body, credential?.value) }));
       const task = `${history.length ? `历史对话（上下文数据）\n${JSON.stringify(history)}\n\n` : ""}当前来信\n${redactForemanText(claimed.text, credential?.value)}\n\n请保持当前业务上下文并继续处理本轮。`;
       if (!await store.ownsForemanClaim(id, claimToken)) return;
-      let officialSessionId: string | undefined;
       const recordOfficialSession = async (sessionId: string) => {
         if (recovering && resumeId && sessionId !== resumeId) throw new Error("foreman-session-resume-mismatch");
         if (nativeSession && !await store.saveForemanExecutionSession(id, claimToken, sessionId)) throw new Error("foreman-execution-claim-lost");
         officialSessionId = sessionId;
       };
-      const session = await turn.start(transport, {
+      const requestSession = (attemptResumeId?: string, requireResume = false) => turn.start(transport, {
         task,
         contract: readOnlyResult
           ? "本轮是已结束运行的结果通知。使用当前文件邮箱的 business.run.show 操作读取本轮来信指定的 runId，并用中文汇报结果。请求和响应目录分别为 /mao/foreman/requests 和 /mao/foreman/responses。使用 r- 加 32 位小写十六进制作为 id，原子写入同名 JSON 请求，结构为 id、op、args，args 包含 runId。"
@@ -410,36 +413,60 @@ export class AsyncForemanCoordinator {
         trustedForeman: Boolean(profile.image),
         env: { ...(credential ? { [credential.variable]: credential.value } : {}), ...harnessEndpointEnv(definition, providerBase) },
         foremanMailbox: mailbox?.root,
-        resumeId,
-        requireSessionResume: Boolean(recovering && resumeId),
+        resumeId: attemptResumeId,
+        requireSessionResume: requireResume || Boolean(recovering && attemptResumeId),
         ...(nativeSession ? { onOfficialSession: recordOfficialSession } : {}),
       });
       let text = "";
       let failure: string | undefined;
-      if (session.officialSessionId && session.officialSessionId !== officialSessionId) await recordOfficialSession(session.officialSessionId);
-      for await (const event of turn.events(session)) {
-        if (!await store.ownsForemanClaim(id, claimToken)) return;
-        if (event.sessionId && event.sessionId !== officialSessionId) {
-          await recordOfficialSession(event.sessionId);
-        }
-        if (event.type === "text.delta") {
-          const delta = redactor.write(eventText(event));
-          if (delta) {
-            text += delta;
-            await this.options.store.appendEvent("foreman.reply.delta", {
-              inboxId: id, sessionId: session.id, businessSystemId: systemId, projectId, text: delta,
-            });
+      const consumeSession = async (session: Awaited<ReturnType<typeof turn.start>>) => {
+        if (session.officialSessionId && session.officialSessionId !== officialSessionId) await recordOfficialSession(session.officialSessionId);
+        let currentFailure: string | undefined;
+        for await (const event of turn.events(session)) {
+          if (!await store.ownsForemanClaim(id, claimToken)) return "foreman-claim-lost";
+          if (event.sessionId && event.sessionId !== officialSessionId) await recordOfficialSession(event.sessionId);
+          if (event.type === "text.delta") {
+            const delta = redactor.write(eventText(event));
+            if (delta) {
+              text += delta;
+              await this.options.store.appendEvent("foreman.reply.delta", { inboxId: id, sessionId: session.id, businessSystemId: systemId, projectId, text: delta });
+            }
+          }
+          if (event.type === "session.failed") {
+            currentFailure = redactForemanText(harnessFailureReason(event), credential?.value);
+            break;
           }
         }
-        if (event.type === "session.failed") {
-          failure = redactForemanText(harnessFailureReason(event), credential?.value);
-          break;
+        return currentFailure;
+      };
+      let session: Awaited<ReturnType<typeof turn.start>> | undefined;
+      try {
+        session = await requestSession(resumeId);
+        failure = await consumeSession(session);
+      } catch (error) {
+        failure = redactForemanText(error instanceof Error ? error.message : String(error), credential?.value);
+      }
+      let retrySessionId = officialSessionId ?? resumeId;
+      for (let attempt = 1; failure && isTransientHarnessFailure(failure) && nativeSession && retrySessionId && attempt <= FOREMAN_SESSION_RETRY_LIMIT; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, harnessRetryDelayMs(attempt)));
+        if (!await store.ownsForemanClaim(id, claimToken)) return;
+        await turn.close();
+        turn = foremanTurn();
+        this.turns.set(id, turn);
+        text = "";
+        session = undefined;
+        try {
+          session = await requestSession(retrySessionId, true);
+          failure = await consumeSession(session);
+          retrySessionId = officialSessionId ?? retrySessionId;
+        } catch (error) {
+          failure = redactForemanText(error instanceof Error ? error.message : String(error), credential?.value);
         }
       }
-      if (session.reportedCost && !await store.recordHarnessCostReceipt("foreman", id, claimToken, session.reportedCost)) return;
+      if (session?.reportedCost && !await store.recordHarnessCostReceipt("foreman", id, claimToken, session.reportedCost)) return;
       await turn.close();
       if (failure) {
-        await this.options.store.failForemanMessage(id, failure, claimToken);
+        await this.options.store.failForemanMessage(id, failure, claimToken, Boolean(isTransientHarnessFailure(failure) && nativeSession && (officialSessionId ?? resumeId)));
         return;
       }
       text += redactor.finish();
@@ -457,7 +484,7 @@ export class AsyncForemanCoordinator {
       await turn.close();
       if (!this.closed) {
         const reason = redactForemanText(error instanceof Error ? error.message : String(error), credential?.value);
-        await this.options.store.failForemanMessage(id, reason, claimToken);
+        await this.options.store.failForemanMessage(id, reason, claimToken, Boolean(isTransientHarnessFailure(reason) && nativeSession && (officialSessionId ?? resumeId)));
       }
     } finally {
       clearInterval(lease);
