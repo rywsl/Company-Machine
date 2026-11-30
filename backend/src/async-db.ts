@@ -2815,7 +2815,7 @@ export class AsyncBusinessStore {
     });
   }
 
-  async failForemanMessage(id: string, reason: string, claimToken?: string): Promise<ForemanEnvelope | undefined> {
+  async failForemanMessage(id: string, reason: string, claimToken?: string, recoverable = false): Promise<ForemanEnvelope | undefined> {
     return this.atomic(async (transaction) => {
       const safeReason = redactHumanActionText(reason) ?? "official-harness-failed";
       const at = this.timestamp();
@@ -2835,8 +2835,8 @@ export class AsyncBusinessStore {
         kind: "foreman_failed", title: "Foreman 本轮处理失败", summary: "Foreman 未能完成本轮处理", detail: safeReason,
         businessSystemId: typeof metadata.business_system_id === "string" ? metadata.business_system_id : undefined,
         projectId: typeof metadata.project_id === "string" ? metadata.project_id : undefined,
-        sourceRef: id, payload: { inbox_id: id, reason: safeReason },
-        answerSchema: { type: "object", required: ["action"], properties: { action: { enum: ["retry", "acknowledge"] } } },
+        sourceRef: id, payload: { inbox_id: id, reason: safeReason, recoverable },
+        answerSchema: { type: "object", required: ["action"], properties: { action: { enum: recoverable ? ["recover_session", "retry", "acknowledge"] : ["retry", "acknowledge"] } } },
         idempotencyKey: `foreman-failed:${id}:${claimToken ?? this.uuid()}`,
       });
       const failedSignals = await transaction.query<{ id: string }>("SELECT id FROM operator_foreman_signals WHERE foreman_inbox_id=? AND requires_action=1 AND status IN ('queued','acknowledged')").all(id);
