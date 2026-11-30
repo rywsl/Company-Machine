@@ -128,8 +128,8 @@ export function buildKiriHarnessCommand(
   if (!networkName || !NAME.test(networkName) || networkName === "host") throw new Error("Managed Kiri egress network is unavailable");
   return {
     argv: [
-      ...client.argv, "run", "--rm", "-i", "--init", "--pids-limit", "256",
-      "--tmpfs", "/tmp:rw,nosuid,size=256m", "--network", networkName,
+      ...client.argv, "run", "--rm", "-i", "--init",
+      "--tmpfs", "/tmp:rw,nosuid", "--network", networkName,
       "--user", "10001:10001", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only",
       ...(options.envNames ?? []).flatMap((name) => ["--env", name]),
       image, ...argv,
