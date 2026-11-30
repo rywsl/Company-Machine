@@ -2595,7 +2595,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         return response({ error: "max_turns and max_attempts must be positive whole numbers, backoff_s must be non-negative" }, 400);
       }
       const profile = store.saveHarnessProfile({
-        runtime: definition.id, role: body.role, interfaceType: interfaceType as HarnessInterfaceType, baseUrl, model, mode: typeof body.mode === "string" ? body.mode : "session", executionMode,
+        runtime: definition.id, role: body.role, interfaceType: interfaceType as HarnessInterfaceType, baseUrl, model,
+        mode: typeof body.mode === "string" ? body.mode : currentProfile?.mode ?? (body.role === "foreman" ? "resident" : "session"), executionMode,
         sessionTimeoutSeconds, thinkingEffort, contextTokens, sessionBudgetUsd, dailyBudgetUsd, maxTurns, maxAttempts, backoffSeconds,
         secretRef,
         image: image || undefined,

@@ -423,6 +423,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   let closingObjectiveCycle: Promise<void> | undefined;
   const dispatchersPromise: Promise<AsyncDispatchers> = Promise.all([storePromise, kernelPromise]).then(([store, kernel]) => options.dispatchers ?? createAsyncDispatchers({
     store, cwd: options.cwd, spawn: options.spawn, acpSpawn: options.acpSpawn, deepSeekCheckpointRoot: asyncRoot,
+    foremanWorkspaceRoot: join(asyncRoot, "foreman", "workspaces"),
     deepSeekHandoff: checkpointKey ? { keyId: checkpointKey, blob: storage.blob, kms: storage.kms } : undefined,
     ensureRuntime, readSecret: options.readSecret ?? ((ref) => storage.secret.get(ref)),
     prepareSources,
@@ -1241,7 +1242,19 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const network = image && input.role === "foreman" && executionMode === "trusted_container"
           ? "bridge"
           : typeof input.network === "string" ? input.network : undefined;
-        const profile = await business.saveHarnessProfile({ ...input, runtime: definition.id, interface_type: interfaceType as HarnessInterfaceType, image, execution_mode: executionMode, base_url: baseUrl, model, network, secret_ref: secretRef, api_key_configured: Boolean(secretRef) });
+        const profile = await business.saveHarnessProfile({
+          ...input,
+          runtime: definition.id,
+          interface_type: interfaceType as HarnessInterfaceType,
+          image,
+          execution_mode: executionMode,
+          base_url: baseUrl,
+          model,
+          mode: typeof input.mode === "string" ? input.mode : existing?.mode ?? (input.role === "foreman" ? "resident" : "session"),
+          network,
+          secret_ref: secretRef,
+          api_key_configured: Boolean(secretRef),
+        });
         const adapterDefinition = officialHarnesses().find((item) => item.id === profile.runtime);
         if (adapterDefinition && process.env.NODE_ENV !== "test") void ensureHarnessAdapter(adapterDefinition, asyncRoot).catch(() => {});
         if (profile.role === "foreman" && dispatchers.foreman) {

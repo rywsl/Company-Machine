@@ -208,16 +208,18 @@ test("enables Node environment proxy for DeepSeek only on the managed egress pat
 
 test("gives a trusted Foreman a root-only private workspace without host engine access", () => {
   const workspace = mkdtempSync(join(realpathSync(tmpdir()), "mao-foreman-workspace-"));
+  const home = mkdtempSync(join(realpathSync(tmpdir()), "mao-foreman-home-"));
   const image = "registry.example/foreman@sha256:" + "a".repeat(64);
   try {
     const result = harnessProcessCommand(["claude"], {
-      containerImage: image, network: "none", env: {}, trustedForeman: true, foremanWorkspace: workspace,
+      containerImage: image, network: "none", env: {}, trustedForeman: true, foremanWorkspace: workspace, foremanHome: home,
     });
     expect(result.command).toContain("--user");
     expect(result.command).toContain("0:0");
     expect(result.command).toContain("--workdir");
     expect(result.command).toContain("/workspace");
     expect(result.command).toContain(`type=bind,source=${workspace},target=/workspace`);
+    expect(result.command).toContain(`type=bind,source=${home},target=/root`);
     expect(result.command).not.toContain("--read-only");
     expect(result.command).not.toContain("--cap-drop");
     expect(result.command).not.toContain("--privileged");
@@ -225,6 +227,7 @@ test("gives a trusted Foreman a root-only private workspace without host engine 
     expect(result.command).not.toContain("host");
   } finally {
     rmSync(workspace, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
   }
 });
 
