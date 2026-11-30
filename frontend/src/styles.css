@@ -1310,6 +1310,37 @@ button:disabled {
   border-color: var(--blue);
   box-shadow: 0 0 0 3px var(--bg-active), var(--flow-node-shadow);
 }
+.bundle-installation-state {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin: 10px 0 14px;
+}
+.bundle-installation-state small {
+  color: var(--faint);
+}
+.bundle-member-list {
+  display: grid;
+  gap: 10px;
+  margin: 12px 0;
+}
+.bundle-member-step {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--line-soft);
+  border-radius: 10px;
+  background: var(--bg-surface-subtle);
+}
+.bundle-member-step summary {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: pointer;
+}
+.bundle-member-step summary small {
+  color: var(--faint);
+}
 .graph-node-workarea {
   width: 254px;
   min-height: 132px;

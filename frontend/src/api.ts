@@ -1,6 +1,8 @@
 import type {
   AssetPageData,
   Bootstrap,
+  BusinessBundleInstallation,
+  BusinessBundleTarget,
   BusinessRun,
   BusinessRunSummary,
   BusinessSystemDetail,
@@ -367,6 +369,31 @@ async function downloadFile(path: string, name: string, fallback: string, showSe
   window.setTimeout(() => URL.revokeObjectURL(href), 30_000);
 }
 
+async function downloadRequest(path: string, init: RequestInit, name: string, fallback: string, showServerError = false): Promise<void> {
+  const target = new URL(path, window.location.origin);
+  if (target.origin !== window.location.origin) throw new Error("文件下载地址无效");
+  const response = await fetch(target, { ...init, headers: { ...authHeaders(), ...(init.headers ?? {}) }, redirect: "error" });
+  if (!response.ok) {
+    const payload = showServerError ? await response.json().catch(() => null) : null;
+    throw new ApiError(typeof payload?.message === "string" ? payload.message : fallback, response.status, payload);
+  }
+  const disposition = response.headers.get("content-disposition") ?? "";
+  const encodedName = disposition.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
+  const plainName = disposition.match(/filename="?([^";]+)"?/i)?.[1];
+  const serverName = encodedName ? decodeURIComponent(encodedName) : plainName;
+  const blob = await response.blob();
+  const contentType = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
+  const downloadName = await completeDownloadName(name, serverName, contentType, blob);
+  const href = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = href;
+  link.download = downloadName;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(href), 30_000);
+}
+
 const DOWNLOAD_EXTENSION_BY_MEDIA_TYPE: Record<string, string> = {
   "application/pdf": "pdf",
   "text/html": "html",
@@ -412,6 +439,31 @@ export const fetchAssetFile = async (path: string): Promise<Blob> => {
 };
 export const downloadBusinessPackage = (systemId: string) =>
   downloadFile(`/api/v1/business-systems/${encodeURIComponent(systemId)}/package`, "business.mao.tar", "无法导出业务包", true);
+export const downloadBusinessBundle = (targets: BusinessBundleTarget[]) =>
+  downloadRequest("/api/v1/business-bundles/export", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ targets }),
+  }, "mao-business-bundle.mao.zip", "无法导出厂区业务包", true);
+export const importBusinessBundle = (file: File) =>
+  api<{ installationId: string; acceptance?: string; state?: BusinessBundleInstallation["state"]; rollbackAvailable?: boolean; members?: BusinessBundleInstallation["members"]; systems?: Array<{ id: string; name: string; sourceId?: string; kind?: string }> }>("/api/v1/business-bundles/import", {
+    method: "POST", headers: { "Content-Type": "application/zip" }, body: file,
+  }).then((result) => ({
+    installationId: result.installationId,
+    state: result.state ?? "needs_acceptance",
+    members: result.members ?? (result.systems ?? []).map((system) => ({ id: system.id, name: system.name, sourceId: system.sourceId, sourceKind: system.kind, state: "needs_acceptance" })),
+    rollbackAvailable: result.rollbackAvailable ?? true,
+  }));
+export const getBusinessBundleInstallation = (installationId: string, signal?: AbortSignal) =>
+  api<BusinessBundleInstallation>(`/api/v1/business-bundles/${encodeURIComponent(installationId)}`, { signal });
+export const acceptBusinessBundle = (installationId: string, bindings: {
+  run_key: string;
+  members: Record<string, { registry_root?: string; kernel_inputs?: unknown; inputs?: string[] }>;
+}) => api<BusinessBundleInstallation>(`/api/v1/business-bundles/${encodeURIComponent(installationId)}/accept`, {
+  method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(bindings),
+});
+export const rollbackBusinessBundle = (installationId: string) =>
+  api<BusinessBundleInstallation>(`/api/v1/business-bundles/${encodeURIComponent(installationId)}/rollback`, { method: "POST" });
 export const importBusinessPackage = (file: File) =>
   api<{ system: { id: string; name: string }; acceptance: "needs_acceptance" }>("/api/v1/business-systems/import-package", {
     method: "POST", headers: { "Content-Type": "application/x-tar" }, body: file,

@@ -1,6 +1,14 @@
 import { useState, type FormEvent } from "react";
-import { acceptBusinessPackage, downloadBusinessPackage, importBusinessPackage } from "./api";
-import type { AssetRecord } from "./types";
+import {
+  acceptBusinessBundle,
+  acceptBusinessPackage,
+  downloadBusinessBundle,
+  downloadBusinessPackage,
+  importBusinessBundle,
+  importBusinessPackage,
+  rollbackBusinessBundle,
+} from "./api";
+import type { AssetRecord, BusinessBundleInstallation, BusinessBundleTarget } from "./types";
 
 type PackagePanelProps = {
   action: "import" | "accept";
@@ -9,8 +17,9 @@ type PackagePanelProps = {
   materials?: AssetRecord[];
   unconfiguredSecretCount?: number;
   onOpenSecrets?: () => void;
+  onOpenWorkarea?: (id: string) => void;
   onClose: () => void;
-  onImported: (id: string) => void;
+  onImported: (installation: BusinessBundleInstallation) => void;
   onAccepted: () => void;
 };
 
@@ -21,6 +30,7 @@ export function BusinessPackagePanel({
   materials = [],
   unconfiguredSecretCount = 0,
   onOpenSecrets,
+  onOpenWorkarea,
   onClose,
   onImported,
   onAccepted,
@@ -32,6 +42,10 @@ export function BusinessPackagePanel({
   const [selectedRefs, setSelectedRefs] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
+  const [installation, setInstallation] = useState<BusinessBundleInstallation | null>(null);
+  const [bundleRegistry, setBundleRegistry] = useState<Record<string, string>>({});
+  const [bundleInputs, setBundleInputs] = useState<Record<string, string>>({});
+  const [bundleRefs, setBundleRefs] = useState<Record<string, string>>({});
   const importing = action === "import";
   const pendingText = {
     not_started: "尚未启动验收",
@@ -45,9 +59,24 @@ export function BusinessPackagePanel({
     setMessage("");
     setBusy(true);
     try {
-      if (importing && file) {
-        const result = await importBusinessPackage(file);
-        onImported(result.system.id);
+      if (importing && file && !installation) {
+        const isZip = file.name.toLowerCase().endsWith(".zip") || file.type === "application/zip";
+        if (isZip) {
+          const result = await importBusinessBundle(file);
+          setInstallation(result);
+          onImported(result);
+          setMessage(`已导入 ${result.members.length} 个厂区，请完成买方配置`);
+        } else {
+          const result = await importBusinessPackage(file);
+          const single: BusinessBundleInstallation = {
+            installationId: "",
+            state: "needs_acceptance",
+            members: [{ id: result.system.id, name: result.system.name, state: "needs_acceptance" }],
+          };
+          setInstallation(single);
+          onImported(single);
+          setMessage("业务包已导入，请完成买方配置");
+        }
       } else if (!importing && systemId) {
         let kernelInputs: unknown;
         if (inputs.trim()) {
@@ -82,9 +111,54 @@ export function BusinessPackagePanel({
       setBusy(false);
     }
   };
+  const submitBundle = async (start: boolean) => {
+    if (!installation?.installationId) return;
+    setMessage("");
+    setBusy(true);
+    try {
+      const members = Object.fromEntries(installation.members.map((member) => {
+        let kernelInputs: unknown;
+        const rawInputs = bundleInputs[member.id]?.trim();
+        if (rawInputs) kernelInputs = JSON.parse(rawInputs);
+        const refs = (bundleRefs[member.id] ?? "").split("\n").map((ref) => ref.trim()).filter(Boolean);
+        return [member.id, {
+          ...(bundleRegistry[member.id]?.trim() ? { registry_root: bundleRegistry[member.id].trim() } : {}),
+          ...(kernelInputs === undefined ? {} : { kernel_inputs: kernelInputs }),
+          ...(refs.length ? { inputs: refs } : {}),
+        }];
+      }));
+      if (!start) {
+        setMessage("配置已暂存，请点击整包验收运行");
+        return;
+      }
+      const result = await acceptBusinessBundle(installation.installationId, { run_key: crypto.randomUUID(), members });
+      setInstallation(result);
+      setMessage(result.state === "accepted" ? "整包验收通过，所有厂区已开放运行" : result.message ?? "整包验收已提交");
+      if (result.state === "accepted") onAccepted();
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "整包验收失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+  const rollback = async () => {
+    if (!installation?.installationId || busy) return;
+    setBusy(true);
+    try {
+      const result = await rollbackBusinessBundle(installation.installationId);
+      setInstallation(result);
+      setMessage("已回退本次导入");
+      onAccepted();
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "导入回退失败");
+    } finally {
+      setBusy(false);
+    }
+  };
   const onSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    void submit(!importing);
+    if (importing && installation) void submitBundle(true);
+    else void submit(!importing);
   };
   const title = importing ? "导入业务包" : "买方验收";
   return (
@@ -95,13 +169,45 @@ export function BusinessPackagePanel({
       <span className="eyebrow">{importing ? "TURNKEY PACKAGE IMPORT" : "BUYER ACCEPTANCE WIZARD"}</span>
       <h2>{title}</h2>
       <form className="intake-form" onSubmit={onSubmit}>
-        {importing ? (
+        {importing && !installation ? (
           <>
-            <p>导入可移植的 .mao.tar 商业业务包。系统将在单一事务内重建项目、Operator/Machine、DAG 与 CAS 物料闭包。</p>
+            <p>导入可移植的 .mao.zip 或 .mao.tar 商业业务包。系统会在单一事务内重建项目、Operator/Machine、DAG 与 CAS 物料闭包。</p>
             <div className="file-picker-card package-file-picker">
-              <div><strong>业务包 TAR</strong><small>{file ? `${file.name} · ${(file.size / 1024 / 1024).toFixed(1)} MiB` : "最多 64 MiB，点击选择文件"}</small></div>
-              <label className="secondary-button file-picker-button">选择文件<input className="visually-hidden-input" type="file" accept=".tar,application/x-tar" onChange={(event) => setFile(event.target.files?.[0])} required /></label>
+              <div><strong>业务包 ZIP / TAR</strong><small>{file ? `${file.name} · ${(file.size / 1024 / 1024).toFixed(1)} MiB` : "最多 64 MiB，点击选择文件"}</small></div>
+              <label className="secondary-button file-picker-button">选择文件<input className="visually-hidden-input" type="file" accept=".zip,.tar,application/zip,application/x-tar" onChange={(event) => setFile(event.target.files?.[0])} required /></label>
             </div>
+          </>
+        ) : importing && installation ? (
+          <>
+            <p>这次导入包含 {installation.members.length} 个厂区。请逐项配置资源和 Operator，全部完成后再启动整包验收。</p>
+            <div className="bundle-installation-state">
+              <span className={`status-badge ${installation.state === "accepted" ? "good" : installation.state === "failed" ? "bad" : "warn"}`}>{installation.state}</span>
+              {installation.installationId && <small className="mono">安装实例 {installation.installationId}</small>}
+            </div>
+            <div className="bundle-member-list">
+              {installation.members.map((member) => (
+                <details className="wizard-step bundle-member-step" key={member.id} open>
+                  <summary><strong>{member.name}</strong><small>{member.sourceKind ?? "business_system"} · {member.state ?? "待配置"}</small></summary>
+                  {member.missing?.length ? <div className="context-note">待配置：{member.missing.join("、")}</div> : null}
+                  <label className="config-field">
+                    <span>买方 Registry 绝对路径（可选）</span>
+                    <input value={bundleRegistry[member.id] ?? ""} onChange={(event) => setBundleRegistry((current) => ({ ...current, [member.id]: event.target.value }))} />
+                  </label>
+                  <label className="config-field">
+                    <span>Registry 端口物料 JSON（可选）</span>
+                    <textarea value={bundleInputs[member.id] ?? ""} onChange={(event) => setBundleInputs((current) => ({ ...current, [member.id]: event.target.value }))} placeholder='{"input":"material://…"}' />
+                  </label>
+                  <label className="config-field">
+                    <span>普通产线验收物料（每行一项）</span>
+                    <textarea value={bundleRefs[member.id] ?? ""} onChange={(event) => setBundleRefs((current) => ({ ...current, [member.id]: event.target.value }))} placeholder="material://…" />
+                  </label>
+                  <small>项目密钥、连接器和 Operator Harness 需要在买方主机配置，密钥值不会写入业务包。</small>
+                  {onOpenWorkarea && <button type="button" className="text-button" onClick={() => onOpenWorkarea(member.id)}>打开厂区配置 Operator</button>}
+                </details>
+              ))}
+            </div>
+            {unconfiguredSecretCount > 0 && onOpenSecrets && <button type="button" className="text-button" onClick={onOpenSecrets}>打开项目资源配置（{unconfiguredSecretCount} 项待补充）</button>}
+            {installation.installationId && installation.rollbackAvailable !== false && <button type="button" className="secondary-button" disabled={busy} onClick={() => void rollback()}>回退本次导入</button>}
           </>
         ) : (
           <>
@@ -163,9 +269,12 @@ export function BusinessPackagePanel({
             </details>
           </>
         )}
-        <button className="primary-button" type="submit" disabled={busy || (importing && !file)}>
-          {busy ? "处理中…" : importing ? title : "启动验收运行"}
+        <button className="primary-button" type="submit" disabled={busy || (importing && !installation && !file)}>
+          {busy ? "处理中…" : importing && installation ? "启动整包验收运行" : importing ? title : "启动验收运行"}
         </button>
+        {importing && installation && (
+          <button type="button" className="secondary-button" disabled={busy} onClick={() => void submitBundle(false)}>保存配置检查</button>
+        )}
         {!importing && (
           <button type="button" className="secondary-button" disabled={busy} onClick={() => void submit(false)}>
             检查验收结果
@@ -205,6 +314,31 @@ export function BusinessPackageExport({ systemId }: { systemId: string }) {
           {message}
         </span>
       )}
+    </>
+  );
+}
+
+export function BusinessBundleExport({ targets }: { targets: BusinessBundleTarget[] }) {
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  const download = async () => {
+    if (!targets.length) return;
+    setBusy(true);
+    setMessage("");
+    try {
+      await downloadBusinessBundle(targets);
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "厂区业务包导出失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <>
+      <button className="secondary-button" onClick={() => void download()} disabled={busy}>
+        {busy ? "正在导出…" : `导出已选厂区（${targets.length}）`}
+      </button>
+      {message && <span className="context-note" role="alert">{message}</span>}
     </>
   );
 }
