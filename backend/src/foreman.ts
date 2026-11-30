@@ -93,11 +93,11 @@ export class ForemanCoordinator {
   dispatch(id: string): Promise<void> {
     const existing = this.active.get(id);
     if (existing) return existing;
-    // Native resumable sessions must remain ordered per profile. Container
-    // mailbox turns have isolated workspaces and can run concurrently. This
-    // replaces the old global queue, so one profile cannot hold other profiles.
+    // Every resumable Foreman profile must remain ordered, including trusted
+    // containers. A single official session cannot safely accept concurrent
+    // prompts, and the persisted cursor must always point at the latest turn.
     const profile = this.options.store.listHarnessProfiles().find((item) => item.role === "foreman");
-    const serializedProfile = profile && !profile.image ? profile.id : undefined;
+    const serializedProfile = profile?.id;
     const prior = serializedProfile ? this.profileTails.get(serializedProfile) : undefined;
     const work = (prior ?? Promise.resolve()).then(() => this.run(id)).finally(() => {
       this.active.delete(id);
@@ -244,7 +244,7 @@ export class ForemanCoordinator {
       if (stopped()) return;
       this.options.events.publish("foreman.session.started", { inboxId: id, sessionId, harness: definition.id, transport: useAcp ? "acp" : "official-cli" });
       if (stopped()) return;
-      const persistent = !profile.image && (useAcp || definition.id === "codex" || definition.id === "claude-code");
+      const persistent = definition.supportsResume && !(definition.id === "kimi-code" && Boolean(credential?.value && profile.baseUrl));
       const resumeId = persistent && !this.activeProfiles.has(profile.id) ? this.options.store.foremanSession(profile.id) : undefined;
       if (persistent) {
         persistentProfile = true;
@@ -275,6 +275,10 @@ export class ForemanCoordinator {
         ? join(this.options.foremanWorkspaceRoot, workspaceKey(profile.id), workspaceKey(project?.id ?? "general"))
         : undefined;
       if (workspace) mkdirSync(workspace, { recursive: true });
+      const foremanHome = profile.image && this.options.foremanWorkspaceRoot
+        ? join(this.options.foremanWorkspaceRoot, workspaceKey(profile.id), ".home")
+        : undefined;
+      if (foremanHome) mkdirSync(foremanHome, { recursive: true });
       // Keep the platform role contract outside the project source tree. The
       // container sees it as a read-only mount while project files remain
       // ordinary business input under /workspace or /factory/in.
@@ -346,6 +350,7 @@ export class ForemanCoordinator {
         foremanMailbox: mailbox?.root,
         trustedForeman: Boolean(profile.image),
         foremanWorkspace: workspace,
+        foremanHome,
         projectSources: sourceMounts?.mounts,
         platformContractRoot,
       });

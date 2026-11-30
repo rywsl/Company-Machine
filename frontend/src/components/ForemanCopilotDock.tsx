@@ -179,6 +179,7 @@ export function ForemanCopilotDock({
   onOpenSettings,
   onRefresh,
   onClearAllCards,
+  onNewSession,
   onClose,
   onSend,
   onAddReference,
@@ -199,6 +200,7 @@ export function ForemanCopilotDock({
   onOpenSettings: (section?: string) => void;
   onRefresh: () => Promise<void>;
   onClearAllCards?: () => void;
+  onNewSession: () => Promise<void>;
   onClose: () => void;
   onSend: (text: string, refs?: ContextReference[]) => Promise<void>;
   onAddReference: (ref: ContextReference) => void;
@@ -217,6 +219,7 @@ export function ForemanCopilotDock({
   const [inlineMessage, setInlineMessage] = useState("");
   const [clearMenuOpen, setClearMenuOpen] = useState(false);
   const [confirmClearAll, setConfirmClearAll] = useState(false);
+  const [startingNewSession, setStartingNewSession] = useState(false);
   const [hiddenMessageIds, setHiddenMessageIds] = useState<Set<string>>(() => {
     try {
       const stored = window.localStorage.getItem(`mao.foreman.hidden.${scopeTitle ?? "global"}`);
@@ -503,6 +506,18 @@ export function ForemanCopilotDock({
               </div>
             )}
           </div>
+          <button
+            type="button"
+            className="text-button"
+            disabled={startingNewSession}
+            onClick={() => {
+              setStartingNewSession(true);
+              void onNewSession().finally(() => setStartingNewSession(false));
+            }}
+            title="清除当前官方会话游标，下一条消息从新会话开始"
+          >
+            {startingNewSession ? "新建中…" : "新建会话"}
+          </button>
           <button className="icon-button" onClick={onClose} aria-label="关闭厂长对话">
             ×
           </button>

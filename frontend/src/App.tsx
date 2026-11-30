@@ -37,6 +37,7 @@ import {
   markProjectResourceReady,
   putProjectSecret,
   retryBusinessRun,
+  resetForemanSessions,
   sendArtifactFeedback,
   sendTalk,
   submitProjectIntake,
@@ -979,7 +980,7 @@ function emptyHarnessForm(
     daily_budget_usd: String(profile?.daily_budget_usd ?? shared?.daily_budget_usd ?? 10),
     max_attempts: String(profile?.max_attempts ?? shared?.max_attempts ?? 2),
     backoff_s: String(profile?.backoff_s ?? shared?.backoff_s ?? 60),
-    mode: role === "foreman" && profile?.mode === "resident" ? "resident" : "session",
+    mode: role === "foreman" ? (profile?.mode ?? "resident") : "session",
     execution_mode: profile?.execution_mode ?? (role === "foreman" ? "trusted_container" : "native_host"),
   };
 }
@@ -4595,6 +4596,11 @@ export function App(): ReactElement {
     updateHarnessProfile(result.profile, result.foreman);
   };
 
+  const startNewForemanSession = async () => {
+    await resetForemanSessions();
+    await retry();
+  };
+
   const updateGraphLayout = useCallback(
     (graph: Graph, nodes: FlowNode[], viewport: Viewport) => {
       const current = { ...layout, graphs: { ...(layout.graphs ?? {}) } };
@@ -4822,6 +4828,7 @@ export function App(): ReactElement {
               }
               setActiveActionCardId(null);
             }}
+            onNewSession={startNewForemanSession}
             onClose={() => setForemanOpen(false)}
             onSend={sendToForeman}
             onCancel={cancelTalk}
