@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AcpTransport, defaultAcpSpawn, type AcpSpawn } from "./acp";
-import { OfficialCliTransport, foremanContainerNetwork, useAcpProcess, harnessCredentialVariable, harnessEndpointEnv, harnessFailureReason, piContainerMountRequirement, resolveOfficialHarness, supportsContainerMounts, type HarnessSession, type OfficialSpawn } from "./harness";
+import { OfficialCliTransport, foremanContainerNetwork, useAcpProcess, harnessCredentialVariable, harnessEndpointEnv, harnessEventOfficialFailure, harnessEventTerminal, harnessEventTransportFailure, harnessFailureReason, piContainerMountRequirement, resolveOfficialHarness, supportsContainerMounts, type HarnessSession, type OfficialSpawn } from "./harness";
 import type { HarnessProfile } from "./models";
 import { foremanCredentialAsync, redactForemanText } from "./foreman-credentials";
 
@@ -113,7 +113,7 @@ export async function verifyHarness(profile: HarnessProfile, options: Verificati
     let reply = "";
     let finished = false;
     for await (const event of session.events()) {
-      if (event.type === "session.failed") {
+      if (event.type === "session.failed" || harnessEventOfficialFailure(event) || harnessEventTransportFailure(event)) {
         return failed(useAcp ? redactForemanText(harnessFailureReason(event), credential?.value).slice(0, 400) : "官方 Harness 会话失败", "SESSION_FAILED");
       }
       if (event.type === "tool.started" || event.type === "tool.finished" || event.type === "record" || event.type === "secret.request" || event.type === "operator.signal") {
@@ -121,7 +121,7 @@ export async function verifyHarness(profile: HarnessProfile, options: Verificati
         return failed("官方 Harness 验证应只返回文本", "TEXT_ONLY_REQUIRED", responseKind);
       }
       if (event.type === "text.delta" && event.text) reply += event.text;
-      if (event.type === "session.finished") {
+      if (harnessEventTerminal(event) && !harnessEventTransportFailure(event)) {
         finished = true;
         if (!reply && event.text) reply = event.text;
       }

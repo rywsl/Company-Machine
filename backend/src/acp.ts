@@ -22,12 +22,6 @@ export type AcpSpawn = (argv: string[], options: Pick<HarnessSessionRequest, "cw
   & { env: Record<string, string>; stdout: "pipe"; stdin: "pipe"; objectiveWorkerMailbox?: string; runtimeId?: string; zcodeModel?: string }) => AcpProcess | Promise<AcpProcess>;
 
 const PROMPT_ID = 3;
-const START_TIMEOUT_MS = 30_000;
-const DEEPSEEK_START_TIMEOUT_MS = 120_000;
-const MAX_FRAME_BYTES = 1024 * 1024;
-const MAX_PENDING_EVENTS = 128;
-const MAX_PENDING_BYTES = 4 * MAX_FRAME_BYTES;
-const STOP_REASONS = new Set(["end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"]);
 
 type ExecutionParameter = "thinkingEffort" | "contextTokens" | "maxTurns" | "sessionBudgetUsd";
 
@@ -218,8 +212,8 @@ function decodeAcpEvent(message: Record<string, unknown>): HarnessEvent | null {
   else if (method === "session/started" || method === "session.started" || method === "session/created") eventType = "session.started";
   else if (method === "session/complete" || method === "session/finished" || method === "session.finished") eventType = "session.finished";
   else if (method === "session/failed" || method === "session.failed" || method === "session/error") eventType = "session.failed";
-  else return null;
-  return { type: eventType, sessionId: typeof params.sessionId === "string" ? params.sessionId : undefined, text, metadata: params };
+  else return { type: "raw", sessionId: typeof params.sessionId === "string" ? params.sessionId : undefined, metadata: params, raw: message };
+  return { type: eventType, sessionId: typeof params.sessionId === "string" ? params.sessionId : undefined, text, metadata: params, raw: message };
 }
 
 class AcpTextRecords {
@@ -241,13 +235,13 @@ class AcpTextRecords {
       }
       const line = this.candidate + part;
       const trimmed = line.trimStart();
-      if (!end && line.length <= MAX_FRAME_BYTES && (!trimmed || trimmed.startsWith("{"))) {
+      if (!end && (!trimmed || trimmed.startsWith("{"))) {
         this.candidate = line;
         continue;
       }
       this.candidate = "";
       this.atLineStart = end;
-      if (end && line.length <= MAX_FRAME_BYTES) {
+      if (end) {
         const record = this.structured(line, event.sessionId);
         if (record) {
           yield record;
@@ -276,24 +270,20 @@ class AcpTextRecords {
 }
 
 class AcpRpcError extends Error {
-  constructor(method: string, readonly code: number | undefined, classification?: string) {
+  constructor(method: string, readonly code: number | undefined, classification?: string, readonly raw?: Record<string, unknown>) {
     super("ACP " + method + " failed" + (code === undefined ? "" : " (JSON-RPC " + code + ")") + (classification ? ": " + classification : ""));
   }
 }
 
-/** ACP failed before the business prompt was submitted and may safely fall back. */
-export class AcpStartupError extends Error {
-  constructor(message: string, readonly cause?: unknown) {
-    super(message);
-    this.name = "AcpStartupError";
-  }
+class AcpParseError extends Error {
+  constructor(message: string, readonly line: string) { super(message); }
 }
 
 function responseResult(message: Record<string, unknown>, method: string): Record<string, unknown> {
   if (message.error !== undefined) {
     const error = object(message.error);
     const authentication = typeof error?.message === "string" && /authentication required|not authenticated|unauthorized|invalid api key/i.test(error.message);
-    throw new AcpRpcError(method, typeof error?.code === "number" ? error.code : undefined, authentication ? "authentication required" : undefined);
+    throw new AcpRpcError(method, typeof error?.code === "number" ? error.code : undefined, authentication ? "authentication required" : undefined, message);
   }
   const result = object(message.result);
   if (!result) throw new Error("ACP returned an invalid " + method + " response");
@@ -308,8 +298,6 @@ class AcpSession implements HarnessSession {
   private chunk: Uint8Array | undefined;
   private offset = 0;
   private readonly queued: HarnessEvent[] = [];
-  private queuedBytes = 0;
-  private frameBytes = 0;
   private promptStarted = false;
 
   get promptSubmitted(): boolean { return this.promptStarted; }
@@ -430,9 +418,7 @@ class AcpSession implements HarnessSession {
 
   private async write(message: Record<string, unknown>): Promise<void> {
     if (!this.process.stdin) throw new Error("ACP process stdin is unavailable");
-    const bytes = new TextEncoder().encode(`${JSON.stringify(message)}\n`);
-    if (bytes.length - 1 > MAX_FRAME_BYTES) throw new Error("ACP message exceeds 1 MiB");
-    await this.process.stdin.write(bytes);
+    await this.process.stdin.write(new TextEncoder().encode(`${JSON.stringify(message)}\n`));
   }
 
   private async readLine(): Promise<string | undefined> {
@@ -443,7 +429,6 @@ class AcpSession implements HarnessSession {
         const next = await this.reader.read();
         if (next.done) {
           if (!length) return undefined;
-          this.frameBytes = length;
           fragments.push(this.decoder.decode());
           return fragments.join("");
         }
@@ -453,12 +438,10 @@ class AcpSession implements HarnessSession {
       const newline = this.chunk.indexOf(10, this.offset);
       const end = newline === -1 ? this.chunk.length : newline;
       length += end - this.offset;
-      if (length > MAX_FRAME_BYTES) throw new Error("ACP message exceeds 1 MiB");
       const text = this.decoder.decode(this.chunk.subarray(this.offset, end), { stream: newline === -1 });
       if (text) fragments.push(text);
       this.offset = newline === -1 ? end : end + 1;
       if (newline !== -1) {
-        this.frameBytes = length;
         const line = fragments.join("");
         return line.endsWith("\r") ? line.slice(0, -1) : line;
       }
@@ -471,7 +454,7 @@ class AcpSession implements HarnessSession {
       if (line === undefined || this.closed) return undefined;
       if (!line.trim()) continue;
       const message = decodeLine(line);
-      if (!message) throw new Error("Invalid ACP JSON-RPC message");
+      if (!message) throw new AcpParseError("Invalid ACP JSON-RPC message", line);
       if (typeof message.method === "string" && (typeof message.id === "number" || typeof message.id === "string")) {
         const permitted = this.allowWorkerPermission(message);
         await this.write({ jsonrpc: "2.0", id: message.id, ...(permitted
@@ -506,10 +489,6 @@ class AcpSession implements HarnessSession {
       if (method === "session/load" || method === "session/resume" || "id" in message) continue;
       const event = decodeAcpEvent(message);
       if (!event) continue;
-      this.queuedBytes += this.frameBytes;
-      if (this.queuedBytes > MAX_PENDING_BYTES || this.queued.length === MAX_PENDING_EVENTS) {
-        throw new Error("Too many ACP notifications before session startup");
-      }
       this.queued.push(event);
     }
     throw new Error("ACP session closed");
@@ -518,7 +497,6 @@ class AcpSession implements HarnessSession {
   async *events(): AsyncIterable<HarnessEvent> {
     const records = new AcpTextRecords();
     try {
-      this.queuedBytes = 0;
       for (const event of this.queued.splice(0)) {
         if (this.closed) return;
         if (event.type !== "session.finished" && event.type !== "session.failed" && (!event.sessionId || event.sessionId === this.id)) {
@@ -532,13 +510,26 @@ class AcpSession implements HarnessSession {
           throw new Error("ACP closed before session/prompt response");
         }
         if (message.id === PROMPT_ID) {
-          const { stopReason } = responseResult(message, "session/prompt");
-          if (typeof stopReason !== "string" || !STOP_REASONS.has(stopReason)) throw new Error("ACP returned an invalid prompt stop reason");
-          const type = stopReason === "end_turn" ? "session.finished" : "session.failed";
-          const tail = records.finish(this.id, type === "session.finished");
+          const result = object(message.result);
+          const rpcError = object(message.error);
+          const stopReason = result?.stopReason;
+          const reason = typeof rpcError?.message === "string" ? rpcError.message : rpcError ? "ACP session/prompt returned a JSON-RPC error" : undefined;
+          const tail = records.finish(this.id, !reason);
           if (tail) yield tail;
-          yield { type, sessionId: this.id, metadata: { stopReason } };
+          yield {
+            type: "raw", sessionId: this.id,
+            metadata: {
+              terminal: true,
+              ...(reason ? { transportError: reason, reason } : {}),
+              ...(stopReason !== undefined ? { stopReason } : {}),
+            },
+            raw: message,
+          };
           return;
+        }
+        if ("id" in message) {
+          yield { type: "raw", sessionId: this.id, metadata: { jsonrpcResponse: true }, raw: message };
+          continue;
         }
         const event = decodeAcpEvent(message);
         if (!event || (event.sessionId && event.sessionId !== this.id)) continue;
@@ -555,7 +546,15 @@ class AcpSession implements HarnessSession {
       if (this.closed) return;
       const tail = records.finish(this.id, false);
       if (tail) yield tail;
-      yield { type: "session.failed", sessionId: this.id, metadata: { reason: error instanceof Error ? error.message : "ACP transport failed" } };
+      yield {
+        type: "raw", sessionId: this.id,
+        metadata: {
+          terminal: true,
+          transportError: error instanceof Error ? error.message : "ACP transport failed",
+          ...(error instanceof AcpParseError ? { rawLine: error.line } : {}),
+        },
+        raw: error instanceof AcpParseError ? { line: error.line } : undefined,
+      };
     }
   }
 
@@ -602,44 +601,16 @@ export class AcpTransport implements HarnessTransport {
       ...(request.objectiveWorkerMcp && { objectiveWorkerMailbox: request.objectiveWorkerMcp.root }),
     });
     const session = new AcpSession(process, request.objectiveWorkerMcp);
-    let timeout: ReturnType<typeof setTimeout> | undefined;
     try {
-      const startup = Promise.race([
-        session.initialize(request, nativeModel, this.definition),
-        new Promise<never>((_, reject) => {
-          const limit = this.definition.id === "deepseek-harness" ? DEEPSEEK_START_TIMEOUT_MS : START_TIMEOUT_MS;
-          timeout = setTimeout(() => reject(new Error("ACP session startup timed out")), limit);
-        }),
-      ]);
+      const startup = session.initialize(request, nativeModel, this.definition);
       await (signal ? waitForHarness(startup, signal) : startup);
       return session;
     } catch (error) {
       await session.close();
-      if (!session.promptSubmitted) throw new AcpStartupError(error instanceof Error ? error.message : "ACP startup failed", error);
       throw error;
-    } finally {
-      clearTimeout(timeout);
     }
   }
 }
-
-export function withAcpFallback(acp: AcpTransport, cli: HarnessTransport): HarnessTransport {
-  return {
-    async start(request: HarnessSessionRequest, signal?: AbortSignal) {
-      try {
-        return await acp.start(request, signal);
-      } catch (error) {
-        signal?.throwIfAborted();
-        if (request.requireSessionResume || request.objectiveWorkerMcp) throw error;
-        if (!(error instanceof AcpStartupError)) throw error;
-        return cli.start({ ...request, resumeId: undefined });
-      }
-    },
-  };
-}
-
-/** @deprecated Use withAcpFallback for every ACP-first Harness. */
-export const withKimiCliFallback = withAcpFallback;
 
 export async function defaultAcpSpawn(argv: string[], options: Parameters<AcpSpawn>[1]): Promise<AcpProcess> {
   const definition = officialHarness(options.runtimeId ?? "");

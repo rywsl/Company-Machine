@@ -80,7 +80,7 @@ test("retains bounded redacted stderr on an official CLI failure", async () => {
   for await (const event of session.events()) events.push(event);
   expect(events).toEqual([{
     type: "session.failed",
-    metadata: { exitCode: 1, stderr: "api_key=[REDACTED]\nprovider failed" },
+    metadata: { source: "process", exitCode: 1, stderr: "api_key=[REDACTED]\nprovider failed" },
   }]);
 });
 
@@ -341,7 +341,7 @@ test("mounts only validated Operator material files on a local Linux container e
       process.env.MAO_KIRI_MODE = "linux-socket";
       const argv = command();
       expect(argv).not.toContain("--read-only");
-      expect(argv).toContain("/workspace:rw,nosuid,size=256m");
+      expect(argv).not.toContain("/workspace:rw,nosuid,size=256m");
       expect(argv.filter((_, index) => argv[index - 1] === "--mount")).toEqual([
         `type=bind,source=${outputDirectory},target=/mao/outputs,rw`,
         `type=bind,source=${source},target=/mao/inputs/1,readonly`,
@@ -419,7 +419,7 @@ describe("official Harness boundary", () => {
       "antigravity-cli",
     ]);
     expect(chooseTransport(officialHarness("kimi-code")!, true)).toBe("acp");
-    expect(chooseTransport(officialHarness("kimi-code")!, false)).toBe("official-cli");
+    expect(() => chooseTransport(officialHarness("kimi-code")!, false)).toThrow("ACP transport is unavailable");
     expect(chooseTransport(officialHarness("pi")!, true)).toBe("acp");
     expect(chooseTransport(officialHarness("zcode")!, true)).toBe("acp");
     expect(officialHarness("deepseek-harness")?.aliases).toContain("dsh-acp");
@@ -490,7 +490,6 @@ describe("official Harness boundary", () => {
   test("declares Antigravity ACP and its standalone diagnostic CLI", () => {
     const definition = officialHarness("antigravity-cli")!;
     expect(definition.transportPreference).toBe("acp");
-    expect(definition.cliFallback).toBe(false);
     expect(officialAcpExecutable(definition)).toEqual(["agy", "acp"]);
     expect(officialCliInvocation(definition, { task: "build", contract: "write tests", model: "gemini-3-pro", cwd: "/workspace" })).toEqual([
       "agy", "--prompt", "write tests\n\nbuild", "--model", "gemini-3-pro", "--output-format", "stream-json",
@@ -532,7 +531,7 @@ describe("official Harness boundary", () => {
       };
     });
     const events = await collectPrompt(await transport.start({ ...acpRequest, resumeId: "session" }));
-    expect(events.map(({ type }) => type)).toEqual(["session.started", "text.delta", "record", "session.finished"]);
+    expect(events.map(({ type }) => type)).toEqual(["session.started", "text.delta", "record", "text.delta", "raw"]);
     expect(events[2]).toMatchObject({ sessionId: "session", metadata: { kind: "report" } });
   });
 
@@ -634,7 +633,7 @@ describe("official Harness boundary", () => {
       frame({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } }),
     ]);
     const events = await collectPrompt(await fixture.transport.start(acpRequest));
-    expect(events.map(({ type }) => type)).toEqual(["text.delta", "text.delta", "record", "secret.request", "operator.signal", "session.finished"]);
+    expect(events.map(({ type }) => type)).toEqual(["text.delta", "text.delta", "record", "secret.request", "operator.signal", "raw"]);
     expect(events[2]).toMatchObject({ sessionId: "s", metadata: { kind: "report" } });
     expect(events[3]).toMatchObject({ sessionId: "s", metadata: { name: "FIXTURE_KEY" } });
   });
@@ -712,7 +711,7 @@ describe("official Harness boundary", () => {
     for await (const event of session.events()) events.push(event);
     await session.close();
     expect(events.map(({ type, sessionId }) => [type, sessionId])).toEqual([
-      ["session.started", "pi-fixture"], ["record", "pi-fixture"], ["session.finished", "pi-fixture"],
+      ["session.started", "pi-fixture"], ["raw", undefined], ["raw", undefined], ["record", "pi-fixture"], ["session.finished", "pi-fixture"],
     ]);
     const containerRequest = { ...request, containerImage: `pi@sha256:${"a".repeat(64)}` };
     if (!supportsContainerMounts()) {
@@ -757,7 +756,7 @@ describe("official Harness boundary", () => {
     for await (const event of session.events()) events.push(event);
     await session.close();
     expect(events.map(({ type, sessionId }) => [type, sessionId])).toEqual([
-      ["session.started", "sess_fixture"], ["record", "sess_fixture"], ["session.finished", "sess_fixture"],
+      ["session.started", "sess_fixture"], ["record", "sess_fixture"], ["raw", "sess_fixture"],
     ]);
     await expect(transport.start({ ...request, containerImage: `zcode@sha256:${"a".repeat(64)}` })).rejects.toThrow("requires the native official CLI");
   });
@@ -858,7 +857,8 @@ describe("official Harness boundary", () => {
     expect(session.id).toBe("real");
     expect(await collectPrompt(session)).toMatchObject([
       { type: "text.delta", sessionId: "real", text: "回复 😀" },
-      { type: "session.finished", sessionId: "real", metadata: { stopReason: "end_turn" } },
+      { type: "raw", sessionId: "real", metadata: { jsonrpcResponse: true } },
+      { type: "raw", sessionId: "real", metadata: { terminal: true, stopReason: "end_turn" } },
     ]);
     expect(writes.map((item) => item.method)).toEqual(["initialize", "session/new", "session/prompt", undefined]);
     expect(writes[2].params?.sessionId).toBe("real");
@@ -876,7 +876,7 @@ describe("official Harness boundary", () => {
     const session = await transport.start({ ...acpRequest, resumeId: "prior" });
     expect(session.id).toBe("prior");
     expect(writes[1]).toMatchObject({ method: "session/load", params: { sessionId: "prior", mcpServers: [] } });
-    expect(await collectPrompt(session)).toEqual([{ type: "session.finished", sessionId: "prior", metadata: { stopReason: "end_turn" } }]);
+    expect(await collectPrompt(session)).toMatchObject([{ type: "raw", sessionId: "prior", metadata: { terminal: true, stopReason: "end_turn" } }]);
   });
 
   test("resumes the exact checkpoint through an advertised ACP session/resume capability", async () => {
@@ -892,7 +892,7 @@ describe("official Harness boundary", () => {
     const session = await transport.start(strict);
     expect(session.officialSessionId).toBe("prior");
     expect(writes[1]).toMatchObject({ method: "session/resume", params: { sessionId: "prior", cwd: "/workspace", mcpServers: [] } });
-    expect(await collectPrompt(session)).toEqual([{ type: "session.finished", sessionId: "prior", metadata: { stopReason: "end_turn" } }]);
+    expect(await collectPrompt(session)).toMatchObject([{ type: "raw", sessionId: "prior", metadata: { terminal: true, stopReason: "end_turn" } }]);
 
     const changedId = terminalFixture([
       initialized, frame({ jsonrpc: "2.0", id: 2, result: { sessionId: "different" } }),
@@ -913,12 +913,12 @@ describe("official Harness boundary", () => {
     expect(writes.map(({ id, method }) => [id, method])).toEqual([
       [1, "initialize"], [2, "session/load"], [4, "session/new"], [3, "session/prompt"],
     ]);
-    expect(await collectPrompt(session)).toMatchObject([{ type: "session.finished", sessionId: "new-session" }]);
+    expect(await collectPrompt(session)).toMatchObject([{ type: "raw", sessionId: "new-session", metadata: { terminal: true } }]);
   });
 
   test("reports prompt errors and premature EOF as terminal failures", async () => {
     for (const [frameAfterStart, expected] of [
-      [frame({ jsonrpc: "2.0", id: 3, error: { code: -32603, message: "raw model error" } }), { reason: "ACP session/prompt failed (JSON-RPC -32603)" }],
+      [frame({ jsonrpc: "2.0", id: 3, error: { code: -32603, message: "raw model error" } }), { reason: "ACP session/prompt failed (JSON-RPC -32603)", transportError: "ACP session/prompt failed (JSON-RPC -32603)" }],
       [frame({ jsonrpc: "2.0", id: 3, result: { stopReason: "max_tokens" } }), { stopReason: "max_tokens" }],
       [undefined, { reason: "ACP closed before session/prompt response" }],
     ] as const) {
@@ -928,19 +928,21 @@ describe("official Harness boundary", () => {
         ...(frameAfterStart ? [frameAfterStart] : []),
       ], Boolean(frameAfterStart));
       const session = await transport.start(acpRequest);
-      expect(await collectPrompt(session)).toEqual([{ type: "session.failed", sessionId: "s", metadata: expected }]);
+      expect(await collectPrompt(session)).toMatchObject([{ type: "raw", sessionId: "s", metadata: expected.stopReason
+        ? { terminal: true, stopReason: expected.stopReason }
+        : { terminal: true, transportError: expect.any(String) } }]);
     }
   });
 
-  test("bounds an unterminated ACP frame split across chunks", async () => {
+  test("passes an oversized unterminated ACP frame to the protocol parser", async () => {
     const { transport, killed } = terminalFixture([
       frame({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }),
       frame({ jsonrpc: "2.0", id: 2, result: { sessionId: "s" } }),
       new Uint8Array(768 * 1024).fill(65),
       new Uint8Array(512 * 1024).fill(65),
-    ], true);
+    ], false);
     const session = await transport.start(acpRequest);
-    expect(await collectPrompt(session)).toEqual([{ type: "session.failed", sessionId: "s", metadata: { reason: "ACP message exceeds 1 MiB" } }]);
+    expect(await collectPrompt(session)).toMatchObject([{ type: "raw", sessionId: "s", metadata: { terminal: true, transportError: "Invalid ACP JSON-RPC message" } }]);
     expect(killed()).toBe(true);
   });
 

@@ -161,11 +161,14 @@ describe("KiriProvider", () => {
 
     const run = provider.buildRunArgv(spec);
     const harness = buildKiriHarnessCommand(spec.image, ["codex"], "none", options);
-    for (const argv of [run, harness.argv]) {
+    for (const [index, argv] of [run, harness.argv].entries()) {
       expect(argv.slice(0, 4)).toEqual([...prefix, "run"]);
       expect(argv[argv.indexOf("--user") + 1]).toBe("10001:10001");
       expect(argv[argv.indexOf("--cap-drop") + 1]).toBe("ALL");
-      expect(argv[argv.indexOf("--pids-limit") + 1]).toBe("256");
+      if (index === 1) {
+        expect(argv).not.toContain("--pids-limit");
+        expect(argv).toContain("/tmp:rw,nosuid");
+      }
       expect(argv[argv.indexOf("--network") + 1]).toBe("none");
       expect(argv).toContain("--init");
       expect(argv).toContain("--read-only");

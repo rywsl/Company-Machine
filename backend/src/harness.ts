@@ -99,8 +99,6 @@ export interface HarnessDefinition {
   acpArgs?: readonly string[];
   /** ACP executable is a separately injected adapter and is not implied by a CLI image. */
   acpExternal?: boolean;
-  /** A failed ACP startup may retry through this Harness's documented CLI. */
-  cliFallback: boolean;
   transportPreference: HarnessTransportKind;
   transcriptFormat: "json" | "stream-json" | "codex-jsonl" | "acp-events";
   supportsResume: boolean;
@@ -155,10 +153,32 @@ export interface HarnessSessionRequest {
 }
 
 export interface HarnessEvent {
-  type: "session.started" | "text.delta" | "record" | "secret.request" | "operator.signal" | "tool.started" | "tool.finished" | "session.finished" | "session.failed";
+  type: "session.started" | "text.delta" | "record" | "secret.request" | "operator.signal" | "tool.started" | "tool.finished" | "session.finished" | "session.failed" | "raw";
   sessionId?: string;
   text?: string;
   metadata?: Record<string, unknown>;
+  /** Original decoded event for transports that expose events beyond MAO's projection. */
+  raw?: Record<string, unknown>;
+}
+
+export function harnessEventTerminal(event: HarnessEvent): boolean {
+  return event.type === "session.finished" || event.type === "session.failed"
+    || (event.type === "raw" && event.metadata?.terminal === true);
+}
+
+export function harnessEventTransportFailure(event: HarnessEvent): boolean {
+  return (event.type === "raw" && typeof event.metadata?.transportError === "string")
+    || (event.type === "session.failed" && event.metadata?.source === "transport");
+}
+
+export function harnessEventOfficialFailure(event: HarnessEvent): boolean {
+  return (event.type === "session.failed" && event.metadata?.source !== "transport" && event.metadata?.source !== "process")
+    || (event.type === "raw" && event.metadata?.officialFailure === true);
+}
+
+export function harnessEventProcessExit(event: HarnessEvent): boolean {
+  return (event.type === "session.failed" && event.metadata?.source === "process")
+    || (event.type === "raw" && event.metadata?.processExit === true);
 }
 
 export function harnessFailureReason(event: HarnessEvent): string {
@@ -168,8 +188,16 @@ export function harnessFailureReason(event: HarnessEvent): string {
   if (typeof message === "string" && message.trim()) return message;
   const stopReason = event.metadata?.stopReason;
   if (typeof stopReason === "string" && stopReason.trim()) return `ACP stop reason: ${stopReason}`;
+  const transportError = event.metadata?.transportError;
+  if (typeof transportError === "string" && transportError.trim()) return transportError;
   const stderr = event.metadata?.stderr;
   return typeof stderr === "string" && stderr.trim() ? stderr.trim() : "official-harness-session-failed";
+}
+
+export function harnessFailurePayload(event: HarnessEvent): string {
+  const source = harnessEventTransportFailure(event) ? "transport"
+    : harnessEventProcessExit(event) ? "process" : "official";
+  return JSON.stringify({ source, reason: harnessFailureReason(event), ...(event.raw ? { raw: event.raw } : {}) });
 }
 
 export interface HarnessSession {
@@ -207,7 +235,6 @@ type SpawnOptions = Pick<HarnessSessionRequest, "cwd" | "containerImage" | "deep
   & { env: Record<string, string>; stdout: "pipe"; stdin?: "pipe" | "ignore"; piModelsFile?: string; kimiConfigFile?: string; antigravitySettingsFile?: string; zcodeModel?: string; objectiveWorkerMailbox?: string; containerImageLaunch?: string; localLaunch?: string[] };
 type HarnessRelay = Awaited<ReturnType<typeof prepareHarnessEgress>>;
 export type OfficialSpawn = (argv: string[], options: SpawnOptions) => OfficialProcess | Promise<OfficialProcess>;
-const MAX_STDERR_BYTES = 16 * 1024;
 const SENSITIVE_ENDPOINT_QUERY = /(?:api[_-]?key|secret|token|password|authorization|credential)/i;
 export const piContainerMountRequirement = "Pi Base URL profiles require a local Linux container runtime for the private model configuration";
 const piContainerConfigRoot = "/tmp";
@@ -215,14 +242,14 @@ const kimiContainerConfigRoot = "/tmp";
 const kimiDefaultBaseUrl = "https://api.kimi.com/coding/v1";
 
 const DEFINITIONS: Record<OfficialHarnessName, HarnessDefinition> = {
-  "claude-code": { id: "claude-code", displayName: "Claude Code", executable: "claude", acpExecutable: "claude-agent-acp", acpExternal: true, transportPreference: "acp", transcriptFormat: "stream-json", supportsResume: true, cliFallback: false },
-  codex: { id: "codex", displayName: "Codex", executable: "codex", acpExecutable: "codex-acp", acpExternal: true, transportPreference: "acp", transcriptFormat: "codex-jsonl", supportsResume: true, cliFallback: false },
-  "deepseek-harness": { id: "deepseek-harness", displayName: "DeepSeek Harness", executable: "deepseek-harness", aliases: ["dsh-acp", "dsh"], acpExecutable: "dsh-acp", acpAliases: ["dsh"], acpArgs: ["--profile", "acp"], transportPreference: "acp", transcriptFormat: "acp-events", supportsResume: true, cliFallback: false },
-  zcode: { id: "zcode", displayName: "ZCode", executable: "zcode", acpExecutable: "zcode-acp-server", acpExternal: true, transportPreference: "acp", transcriptFormat: "json", supportsResume: true, cliFallback: false },
-  "kimi-code": { id: "kimi-code", displayName: "Kimi Code", executable: "kimi", transportPreference: "acp", transcriptFormat: "acp-events", supportsResume: true, cliFallback: false },
-  pi: { id: "pi", displayName: "Pi", executable: "pi", acpExecutable: "openma-pi-acp", acpExternal: true, transportPreference: "acp", transcriptFormat: "stream-json", supportsResume: true, cliFallback: false },
-  "qwen-code": { id: "qwen-code", displayName: "Qwen Code", executable: "qwen", acpArgs: ["--acp"], transportPreference: "acp", transcriptFormat: "stream-json", supportsResume: false, cliFallback: false },
-  "antigravity-cli": { id: "antigravity-cli", displayName: "Antigravity CLI", executable: "agy", acpArgs: ["acp"], transportPreference: "acp", transcriptFormat: "acp-events", supportsResume: true, cliFallback: false },
+  "claude-code": { id: "claude-code", displayName: "Claude Code", executable: "claude", acpExecutable: "claude-agent-acp", acpExternal: true, transportPreference: "acp", transcriptFormat: "stream-json", supportsResume: true },
+  codex: { id: "codex", displayName: "Codex", executable: "codex", acpExecutable: "codex-acp", acpExternal: true, transportPreference: "acp", transcriptFormat: "codex-jsonl", supportsResume: true },
+  "deepseek-harness": { id: "deepseek-harness", displayName: "DeepSeek Harness", executable: "deepseek-harness", aliases: ["dsh-acp", "dsh"], acpExecutable: "dsh-acp", acpAliases: ["dsh"], acpArgs: ["--profile", "acp"], transportPreference: "acp", transcriptFormat: "acp-events", supportsResume: true },
+  zcode: { id: "zcode", displayName: "ZCode", executable: "zcode", acpExecutable: "zcode-acp-server", acpExternal: true, transportPreference: "acp", transcriptFormat: "json", supportsResume: true },
+  "kimi-code": { id: "kimi-code", displayName: "Kimi Code", executable: "kimi", transportPreference: "acp", transcriptFormat: "acp-events", supportsResume: true },
+  pi: { id: "pi", displayName: "Pi", executable: "pi", acpExecutable: "openma-pi-acp", acpExternal: true, transportPreference: "acp", transcriptFormat: "stream-json", supportsResume: true },
+  "qwen-code": { id: "qwen-code", displayName: "Qwen Code", executable: "qwen", acpArgs: ["--acp"], transportPreference: "acp", transcriptFormat: "stream-json", supportsResume: false },
+  "antigravity-cli": { id: "antigravity-cli", displayName: "Antigravity CLI", executable: "agy", acpArgs: ["acp"], transportPreference: "acp", transcriptFormat: "acp-events", supportsResume: true },
 };
 
 export function officialHarnesses(): HarnessDefinition[] {
@@ -287,7 +314,8 @@ export function officialAcpExecutable(definition: HarnessDefinition, containerIm
 }
 
 export function chooseTransport(definition: HarnessDefinition, acpAvailable: boolean): HarnessTransportKind {
-  return definition.transportPreference === "acp" && acpAvailable ? "acp" : "official-cli";
+  if (definition.transportPreference === "acp" && !acpAvailable) throw new Error(`${definition.displayName} ACP transport is unavailable`);
+  return definition.transportPreference;
 }
 
 /**
@@ -297,7 +325,6 @@ export function chooseTransport(definition: HarnessDefinition, acpAvailable: boo
  */
 export function requireDeclaredTransport(definition: HarnessDefinition, acpAvailable: boolean): HarnessTransportKind {
   if (definition.transportPreference === "acp" && acpAvailable) return "acp";
-  if (definition.cliFallback) return "official-cli";
   throw new Error(`${definition.displayName} has no available declared transport`);
 }
 
@@ -401,7 +428,7 @@ export function decodeOfficialLine(line: string): HarnessEvent | null {
   if (type === "stream_event") {
     const event = record.event as { type?: string; delta?: { type?: string; text?: string } } | undefined;
     return event?.type === "content_block_delta" && event.delta?.type === "text_delta" && typeof event.delta.text === "string"
-      ? { type: "text.delta", sessionId, text: event.delta.text, metadata: { partial: true } }
+      ? { type: "text.delta", sessionId, text: event.delta.text, metadata: { partial: true }, raw: record }
       : null;
   }
   if (type === "user") return null;
@@ -412,7 +439,7 @@ export function decodeOfficialLine(line: string): HarnessEvent | null {
   const role = typeof record.role === "string" ? record.role : "";
   const directContent = typeof record.content === "string" ? record.content : undefined;
   if (!type && role === "assistant" && directContent !== undefined) {
-    return { type: "text.delta", sessionId, text: directContent, metadata: record };
+    return { type: "text.delta", sessionId, text: directContent, metadata: record, raw: record };
   }
   const text = typeof record.text === "string" ? record.text : typeof record.delta === "string" ? record.delta
     : typeof assistantMessageEvent?.text === "string" ? assistantMessageEvent.text
@@ -427,6 +454,7 @@ export function decodeOfficialLine(line: string): HarnessEvent | null {
       sessionId,
       text,
       metadata: record,
+      raw: record,
     };
   }
   const eventType: HarnessEvent["type"] = type.includes("error") || type.includes("fail") || record.is_error === true ? "session.failed"
@@ -439,28 +467,19 @@ export function decodeOfficialLine(line: string): HarnessEvent | null {
       : type.includes("tool") && !type.includes("complete") ? "tool.started"
         : type.includes("complete") || type.includes("finish") || type.endsWith("_end") || type === "agent_settled" || type === "result" ? "session.finished"
           : "text.delta";
-  return { type: eventType, sessionId, text, metadata: record };
+  return { type: eventType, sessionId, text, metadata: record, raw: record };
 }
 
 async function readDiagnostic(stream: ReadableStream<Uint8Array> | undefined, redactions: readonly string[] = []): Promise<string | undefined> {
   if (!stream) return undefined;
   const reader = stream.getReader();
   const decoder = new TextDecoder();
-  let bytes = 0;
   let text = "";
   try {
-    while (bytes < MAX_STDERR_BYTES) {
+    while (true) {
       const next = await reader.read();
       if (next.done) break;
-      const remaining = MAX_STDERR_BYTES - bytes;
-      const chunk = next.value.subarray(0, remaining);
-      bytes += next.value.length;
-      text += decoder.decode(chunk, { stream: bytes < MAX_STDERR_BYTES });
-      if (next.value.length > remaining) {
-        await reader.cancel();
-        text += "\n[stderr truncated]";
-        break;
-      }
+      text += decoder.decode(next.value, { stream: true });
     }
     text += decoder.decode();
   } finally {
@@ -475,17 +494,18 @@ function decodePiLine(line: string): HarnessEvent | null {
   let event: { type?: string; id?: string; message?: { role?: string; content?: Array<{ type?: string; text?: string }>; stopReason?: string } } | null;
   try { event = JSON.parse(line); } catch { return null; }
   if (!event || typeof event !== "object") return null;
-  if (event.type === "session") return { type: "session.started", sessionId: typeof event.id === "string" ? event.id : undefined };
-  if (event.type === "tool_execution_start") return { type: "tool.started" };
-  if (event.type === "tool_execution_end") return { type: "tool.finished" };
-  if (event.type === "agent_end") return { type: "session.finished" };
+  const raw = event as unknown as Record<string, unknown>;
+  if (event.type === "session") return { type: "session.started", sessionId: typeof event.id === "string" ? event.id : undefined, raw };
+  if (event.type === "tool_execution_start") return { type: "tool.started", raw };
+  if (event.type === "tool_execution_end") return { type: "tool.finished", raw };
+  if (event.type === "agent_end") return { type: "session.finished", raw };
   if (event.type !== "message_end" || event.message?.role !== "assistant") return null;
   if (event.message.stopReason === "error" || event.message.stopReason === "aborted") {
-    return { type: "session.failed", metadata: { reason: "Pi did not complete the assistant message" } };
+    return { type: "raw", metadata: { terminal: true, officialFailure: true, stopReason: event.message.stopReason }, raw: event as unknown as Record<string, unknown> };
   }
   const text = Array.isArray(event.message.content)
     ? event.message.content.filter((part) => part?.type === "text" && typeof part.text === "string").map(({ text }) => text).join("") : "";
-  return text ? { type: "text.delta", text } : null;
+  return text ? { type: "text.delta", text, raw } : null;
 }
 
 function zcodeResult(body: string): { sessionId: string; response: string } | undefined {
@@ -537,7 +557,10 @@ class OfficialCliSession implements HarnessSession {
     let lastClaudeCost: HarnessCostReceipt | undefined;
     const decode = function* (line: string): Iterable<HarnessEvent> {
       const event = pi ? decodePiLine(line) : decodeOfficialLine(line);
-      if (!event) return;
+      if (!event) {
+        yield { type: "raw", metadata: { parseError: "Invalid official Harness record", rawLine: line }, raw: { line } };
+        return;
+      }
       if (claude && event.metadata?.type === "system" && event.metadata.subtype === "init" && typeof event.metadata.session_id === "string") {
         claudeSessionId ??= event.metadata.session_id;
         conflictingClaudeSession ||= claudeSessionId !== event.metadata.session_id;
@@ -568,7 +591,7 @@ class OfficialCliSession implements HarnessSession {
           const reason = event.metadata?.reason as { kind?: string } | undefined;
           if (reason?.kind !== "completed") {
             failed = true;
-            yield { type: "session.failed", sessionId: officialSessionId, metadata: { reason: "DeepSeek headless ended without completing the turn" } };
+            yield { type: "raw", sessionId: officialSessionId, metadata: { terminal: true, officialFailure: true, reason: "DeepSeek headless ended without completing the turn" }, raw: event.raw };
             return;
           }
         }
@@ -594,7 +617,8 @@ class OfficialCliSession implements HarnessSession {
         }
       }
       if (deepSeekFinal) {
-        yield { ...event, type: "session.finished", text: partial ? undefined : event.text };
+        yield event;
+        yield { type: "raw", sessionId: officialSessionId, metadata: { terminal: true, officialFinal: true }, raw: event.raw };
         return;
       }
       if (event.type !== "text.delta" || event.text || !pi && !zcode && event.sessionId) yield event;
@@ -606,13 +630,11 @@ class OfficialCliSession implements HarnessSession {
         if (chunk.done) break;
         pending += decoder.decode(chunk.value, { stream: true });
         if (zcode) {
-          if (pending.length > 1024 * 1024) throw new Error("Official ZCode emitted an oversized JSON result");
           continue;
         }
         const lines = pending.split(/\r?\n/);
         pending = lines.pop() ?? "";
         for (const line of lines) {
-          if (line.length > 1024 * 1024) throw new Error("Official Harness emitted an oversized JSONL record");
           yield* decode(line);
           // The CLI may keep background handles open after writing its final result.
           if (qwenCompleted) {
@@ -620,7 +642,6 @@ class OfficialCliSession implements HarnessSession {
             return;
           }
         }
-        if (pending.length > 1024 * 1024) throw new Error("Official Harness emitted an oversized JSONL record");
       }
       pending += decoder.decode();
       if (pending && !zcode) yield* decode(pending);
@@ -630,17 +651,17 @@ class OfficialCliSession implements HarnessSession {
       if (!this.closed && zcode && exitCode === 0) {
         const result = zcodeResult(pending);
         if (!result) {
-          yield { type: "session.failed", metadata: { reason: "Official ZCode did not emit a completed JSON result" } };
+          yield { type: "raw", metadata: { terminal: true, transportError: "Official ZCode did not emit a completed JSON result" }, raw: { body: pending } };
           return;
         }
         yield { type: "session.started", sessionId: result.sessionId };
         if (result.response) yield* decode(JSON.stringify({ type: "assistant", text: result.response, sessionId: result.sessionId }));
-        yield { type: "session.finished", sessionId: result.sessionId };
+        yield { type: "raw", sessionId: result.sessionId, metadata: { terminal: true, officialResult: true }, raw: { body: pending, sessionId: result.sessionId, response: result.response } };
         return;
       }
       if (!this.closed && !failed && exitCode !== 0) yield {
         type: "session.failed",
-        metadata: { exitCode, ...(stderr ? { stderr } : {}) },
+        metadata: { source: "process", exitCode, ...(stderr ? { stderr } : {}) },
       };
     } finally {
       this.reader = undefined;
@@ -877,9 +898,6 @@ function processCommand(
   // Official Harness images are not required to ship the platform workdir.
   // Give Operator sessions a private writable workspace while keeping the
   // trusted Foreman workspace bind mount authoritative when one is supplied.
-  const workspaceTmpfs = image && options.foremanWorkspace === undefined
-    ? ["--tmpfs", "/workspace:rw,nosuid,size=256m"]
-    : [];
   const indexes = new Set<number>();
   if (options.projectSources?.length && (!image || !supportsContainerMounts())) {
     throw new Error("Project source mounts require a local container runtime with host path access");
@@ -906,8 +924,7 @@ function processCommand(
     ? [
       // Official CLI prompts are passed as argv. ACP keeps stdin attached
       // for JSON-RPC, while CLI sessions leave it closed.
-      ...engine, "run", "--rm", ...(options.stdin === "pipe" ? ["-i"] : []), "--init", "--pids-limit", "256", "--tmpfs", "/tmp:rw,nosuid,size=256m",
-      ...workspaceTmpfs,
+      ...engine, "run", "--rm", ...(options.stdin === "pipe" ? ["-i"] : []), "--init",
       "--network", relay?.network ?? (network === "none" ? "none" : "bridge"),
       ...(options.trustedForeman
         ? ["--user", "0:0"]

@@ -1,11 +1,5 @@
 import { spawnOfficialProcess, type HarnessEvent, type HarnessSession, type HarnessSessionRequest, type OfficialSpawn } from "./harness";
 
-export const defaultSessionTimeoutSeconds = 600;
-
-export function validSessionTimeout(value: unknown): value is number {
-  return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 2_147_483;
-}
-
 export function waitForHarness<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   return new Promise((resolve, reject) => {
     const interrupt = () => reject(signal.reason);
@@ -24,16 +18,11 @@ export function waitForHarness<T>(work: Promise<T>, signal: AbortSignal): Promis
 /** Owns one official turn, including startup before a session is available. */
 export class HarnessTurn {
   private readonly cancellation = new AbortController();
-  private readonly deadline?: ReturnType<typeof setTimeout>;
   private killProcess?: () => Promise<void>;
   private session?: HarnessSession;
   private closing?: Promise<void>;
 
-  constructor(timeoutSeconds?: number) {
-    if (timeoutSeconds !== undefined && timeoutSeconds > 0) {
-      this.deadline = setTimeout(() => this.cancellation.abort(new Error("SESSION_TIMEOUT")), timeoutSeconds * 1000);
-    }
-  }
+  constructor() {}
 
   wait<T>(work: Promise<T>): Promise<T> {
     return waitForHarness(work, this.cancellation.signal);
@@ -91,15 +80,13 @@ export class HarnessTurn {
   }
 
   private async stop(): Promise<void> {
-    clearTimeout(this.deadline);
     this.cancellation.abort(new Error("SESSION_CANCELLED"));
-    // A slow process-tree or relay cleanup cannot block later turns indefinitely.
-    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      await Promise.race([
-        (this.session?.close() ?? this.killProcess?.())?.catch(() => undefined),
-        new Promise<void>((resolve) => { timer = setTimeout(resolve, 4000); }),
-      ]);
-    } finally { clearTimeout(timer); }
+      if (this.session) await this.session.close();
+      else await this.killProcess?.();
+    } catch {
+      // Explicit cancellation owns cleanup, while the official process decides
+      // how long its own shutdown takes.
+    }
   }
 }
