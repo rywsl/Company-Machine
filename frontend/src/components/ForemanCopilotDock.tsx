@@ -143,17 +143,19 @@ function collectForemanTimeline(logs: EventRecord[]): Map<string, ForemanTimelin
   return byInbox;
 }
 
-function timelineClock(at?: string): string {
-  if (!at) return "时间未知";
+function timelineClock(at?: string): string | undefined {
+  if (!at) return undefined;
   const date = new Date(at);
-  return Number.isNaN(date.getTime()) ? "时间未知" : date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  return Number.isNaN(date.getTime()) ? undefined : date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
 
 function mergeTimelineOutput(items: ForemanTimelineItem[]): ForemanTimelineItem[] {
   const merged: ForemanTimelineItem[] = [];
   for (const item of items) {
     const previous = merged.at(-1);
-    if (item.kind === "output" && previous?.kind === "output" && timelineClock(previous.at) === timelineClock(item.at)) {
+    const previousTime = timelineClock(previous?.at);
+    const itemTime = timelineClock(item.at);
+    if (item.kind === "output" && previous?.kind === "output" && previousTime && itemTime && previousTime === itemTime) {
       previous.body = `${previous.body ?? ""}${item.body ?? ""}`;
       continue;
     }
@@ -409,6 +411,16 @@ export function ForemanCopilotDock({
     return "";
   };
 
+  const turnStatusLine = (turn: ForemanTurn, message: TalkMessage) => {
+    const parts = [foremanTurnStatus[turn.status]?.label ?? turn.status];
+    const elapsedText = turnElapsed(turn, message);
+    if (elapsedText) parts.push(`已用时 ${elapsedText}`);
+    if (turn.businessStatus) parts.push(businessOutcomeLabel(turn.businessStatus));
+    if (turn.businessReason) parts.push(turn.businessReason);
+    if (turn.status === "failed" && turn.error) parts.push(turn.error);
+    return parts.join(" · ");
+  };
+
   const cardsByInbox = new Map<string, HumanActionCard[]>();
   for (const card of openCards) {
     const ref = card.sourceRef ?? (typeof card.payload.inbox_id === "string" ? card.payload.inbox_id : undefined);
@@ -590,7 +602,14 @@ export function ForemanCopilotDock({
                       </details>
                     ) : rendered;
                   }
-                  const fallbackOutput = { id: `${item.id ?? index}:fallback`, kind: "output" as const, body, title: "Foreman 输出", status: "已输出", at: item.createdAt ?? item.at };
+                  const fallbackOutput = {
+                    id: `${item.id ?? index}:fallback`,
+                    kind: "output" as const,
+                    body,
+                    title: "Foreman 输出",
+                    status: "已输出",
+                    at: item.createdAt ?? item.at ?? turn?.lastEventAt ?? turn?.startedAt ?? turn?.queuedAt,
+                  };
                   const outputTimeline = timeline.some((event) => event.kind === "output")
                     ? mergeTimelineOutput(timeline)
                     : [...timeline, fallbackOutput];
@@ -609,7 +628,7 @@ export function ForemanCopilotDock({
                                   {rendered}
                                 </details>
                               ) : rendered}
-                              <small className="foreman-timeline-time">{timelineClock(event.at)}</small>
+                              {timelineClock(event.at) && <small className="foreman-timeline-time">{timelineClock(event.at)}</small>}
                             </div>
                           );
                         }
@@ -618,7 +637,12 @@ export function ForemanCopilotDock({
                             <span className="trace-badge">{event.kind === "mailbox" ? "MAILBOX" : "TOOL"}</span>
                             <span className="trace-title">{event.title}</span>
                             <strong className="trace-status">{event.status}</strong>
-                            <small className="foreman-timeline-time">开始 {timelineClock(event.at)}{event.completedAt ? ` · 完成 ${timelineClock(event.completedAt)}` : ""}</small>
+                            {(timelineClock(event.at) || timelineClock(event.completedAt)) && (
+                              <small className="foreman-timeline-time">
+                                {timelineClock(event.at) ? `开始 ${timelineClock(event.at)}` : ""}
+                                {timelineClock(event.completedAt) ? `${timelineClock(event.at) ? " · " : ""}完成 ${timelineClock(event.completedAt)}` : ""}
+                              </small>
+                            )}
                           </div>
                         );
                       })}
@@ -629,7 +653,7 @@ export function ForemanCopilotDock({
                   {historicalOrphan
                     ? "历史孤立记录 · 不参与当前业务"
                     : turn
-                      ? `${foremanTurnStatus[turn.status]?.label ?? turn.status} · 已用时 ${turnElapsed(turn, item)}${turn.businessStatus ? ` · ${businessOutcomeLabel(turn.businessStatus)}` : ""}${turn.businessReason ? ` · ${turn.businessReason}` : ""}${turn.status === "failed" && turn.error ? ` · ${turn.error}` : ""}`
+                      ? turnStatusLine(turn, item)
                       : String(item.state || "已接收")}
                 </small>
 

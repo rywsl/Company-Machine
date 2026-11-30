@@ -4203,11 +4203,19 @@ export function App(): ReactElement {
       ) {
         const messageMetadata =
           eventData.metadata && typeof eventData.metadata === "object" ? (eventData.metadata as Record<string, unknown>) : {};
+        const messageAt = typeof eventData.createdAt === "string"
+          ? eventData.createdAt
+          : typeof eventData.created_at === "string"
+            ? eventData.created_at
+            : typeof eventData.at === "string"
+              ? eventData.at
+              : undefined;
         const message = {
           id: eventData.id,
           body: eventData.body,
           role: typeof eventData.role === "string" ? eventData.role : "foreman",
           metadata: typeof eventData.inboxId === "string" ? { ...messageMetadata, inbox_id: eventData.inboxId } : messageMetadata,
+          ...(messageAt ? { createdAt: messageAt, at: messageAt } : {}),
         };
         setTalk((current) => [...current.filter((item) => item.id !== message.id), message]);
         if (typeof inboxId === "string")
