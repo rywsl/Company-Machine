@@ -563,11 +563,11 @@ button:disabled {
   color: var(--red);
 }
 .metric-action {
-  transition: transform 0.18s ease, border-color 0.18s ease;
+  transition: border-color 0.18s ease, box-shadow 0.18s ease;
 }
 .metric-action:hover {
   border-color: var(--blue);
-  transform: translateY(-2px);
+  box-shadow: var(--inset-highlight), var(--shadow-md);
 }
 .dashboard-columns {
   display: grid;
@@ -1071,17 +1071,11 @@ button:disabled {
   box-shadow: var(--inset-highlight), var(--shadow-sm);
   font-size: 11px;
   font-weight: 600;
-  transition: transform 0.14s ease, border-color 0.14s ease, background-color 0.14s ease, box-shadow 0.14s ease;
+  transition: border-color 0.14s ease, background-color 0.14s ease, box-shadow 0.14s ease;
 }
 .secondary-button:hover:not(:disabled),
 .foreman-toggle:hover:not(:disabled) {
   border-color: var(--blue);
-  transform: translateY(-1px);
-}
-.secondary-button:active:not(:disabled),
-.foreman-toggle:active:not(:disabled),
-.primary-button:active:not(:disabled) {
-  transform: translateY(0);
 }
 .foreman-toggle {
   display: flex;
@@ -1284,7 +1278,7 @@ button:disabled {
   border-radius: 14px;
   background: var(--flow-node-bg);
   box-shadow: var(--inset-highlight), var(--flow-node-shadow);
-  transition: transform 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
 }
 .graph-node::before {
   content: "";
@@ -1304,7 +1298,6 @@ button:disabled {
 }
 .graph-node:hover {
   border-color: var(--border-strong);
-  transform: translateY(-1px);
 }
 .graph-node.is-selected {
   border-color: var(--blue);
@@ -2027,7 +2020,6 @@ button:disabled {
 }
 .composer-submit:hover:not(:disabled) {
   background: var(--accent-primary-hover);
-  transform: translateY(-1px);
 }
 .composer-submit:disabled {
   color: var(--text-primary);
@@ -2045,7 +2037,6 @@ button:disabled {
 }
 .primary-button:hover:not(:disabled) {
   background: var(--accent-primary-hover);
-  transform: translateY(-1px);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 6px 16px rgba(43, 108, 176, 0.32);
 }
 
