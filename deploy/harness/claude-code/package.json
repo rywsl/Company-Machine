@@ -1,0 +1,15 @@
+{
+  "name": "mao-runtime-claude-code",
+  "private": true,
+  "dependencies": {
+    "@agentclientprotocol/claude-agent-acp": "0.113.0"
+  },
+  "optionalDependencies": {
+    "node-win-x64": "22.22.0",
+    "node-win-arm64": "22.22.0",
+    "node-linux-x64": "22.22.0",
+    "node-linux-arm64": "22.22.0",
+    "node-darwin-x64": "22.22.0",
+    "node-bin-darwin-arm64": "22.22.0"
+  }
+}

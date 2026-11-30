@@ -1,0 +1,15 @@
+{
+  "name": "mao-runtime-kimi-code",
+  "private": true,
+  "dependencies": {
+    "@moonshot-ai/kimi-code": "2.8.1"
+  },
+  "optionalDependencies": {
+    "node-win-x64": "22.22.0",
+    "node-win-arm64": "22.22.0",
+    "node-linux-x64": "22.22.0",
+    "node-linux-arm64": "22.22.0",
+    "node-darwin-x64": "22.22.0",
+    "node-bin-darwin-arm64": "22.22.0"
+  }
+}

@@ -1,8 +1,8 @@
-ARG BASE_IMAGE=oven/bun:1.4.5
+ARG BASE_IMAGE=docker.io/oven/bun@sha256:3aa040e5445efa09d75bb428a64ba50db13e2b3ac9b6b0c7f145615f62b2ee18
 
 FROM ${BASE_IMAGE}
 ARG HARNESS_RUNTIME
-ARG HARNESS_PACKAGE
+ARG HARNESS_NPM_REGISTRY
 ARG HARNESS_EXECUTABLE
 
 ENV DISABLE_AUTOUPDATER=1 \
@@ -38,16 +38,22 @@ RUN set -eux; \
   && python3 --version \
   && curl --version
 
-# Official Harness packages publish Node shebangs. Bun provides the
-# compatible runtime in this minimal image, so expose it under the name
-# expected by those entry points.
-RUN test -n "${HARNESS_RUNTIME}" \
-  && test -n "${HARNESS_PACKAGE}" \
-  && test -n "${HARNESS_EXECUTABLE}" \
-  && bun add --global "${HARNESS_PACKAGE}" \
-  && ln -sf "$(command -v bun)" /usr/local/bin/node \
-  && chmod -R a+rX /opt/bun \
-  && test -x /usr/local/bin/node \
-  && command -v "${HARNESS_EXECUTABLE}"
+WORKDIR /opt/mao-harness
+COPY harness/${HARNESS_RUNTIME}/package.json harness/${HARNESS_RUNTIME}/bun.lock ./
+COPY harness/native-release.ts /opt/mao-installer/native-release.ts
+COPY harness/antigravity-cli/binaries.json /opt/mao-installer/antigravity-cli/binaries.json
+RUN set -eu; \
+    for registry in "${HARNESS_NPM_REGISTRY}" https://registry.npmmirror.com https://registry.npmjs.org; do \
+      if timeout 240 bun install --frozen-lockfile --ignore-scripts --registry "$registry"; then installed=yes; break; fi; \
+    done; \
+    test "${installed:-}" = yes; \
+    arch="$(uname -m)"; case "$arch" in x86_64) arch=x64;; aarch64) arch=arm64;; esac; \
+    ln -sf "/opt/mao-harness/node_modules/node-linux-$arch/bin/node" /usr/local/bin/node; \
+    bun /opt/mao-installer/native-release.ts "$HARNESS_RUNTIME" /opt/mao-harness; \
+    node --version
+ENV PATH=/opt/mao-harness:/opt/mao-harness/node_modules/.bin:/usr/local/bin:${PATH} \
+    ZCODE_BIN=/opt/mao-harness/glm/zcode.cjs \
+    PI_ACP_PI_PACKAGE_DIR=/opt/mao-harness/node_modules/@earendil-works/pi-coding-agent
+RUN command -v "${HARNESS_EXECUTABLE}"
 
 WORKDIR /workspace

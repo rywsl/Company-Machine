@@ -1360,11 +1360,19 @@ export class AsyncBusinessStore {
 
   async prepareUnitExecution(run: UnitRun): Promise<UnitExecution | undefined> {
     const current = await this.getUnitExecution(run.id);
-    if (current?.profile || current?.unit.kind === "machine") return current;
+    const awaitingImage = (binding?: UnitExecution) => binding?.profile?.execution_mode === "trusted_container" && !binding.profile.image;
+    if ((current?.profile && !awaitingImage(current)) || current?.unit.kind === "machine") return current;
     return this.atomic(async (db) => {
       const lockedRun = await this.lockBusinessRun(db, run.runId);
       if (!lockedRun || lockedRun.status === "cancelled") return undefined;
       const pinned = await this.getUnitExecution(run.id, db);
+      if (pinned?.profile && awaitingImage(pinned) && !pinned.resumeId) {
+        const ready = (await this.listHarnessProfiles(db)).find(item => item.id === pinned.profile!.id && item.runtime === pinned.profile!.runtime && item.execution_mode === "trusted_container" && item.image);
+        if (ready?.image) {
+          pinned.profile = { ...pinned.profile, image: ready.image };
+          await this.writeUnitExecution(db, run.id, pinned);
+        }
+      }
       if (pinned?.profile || pinned?.unit.kind === "machine") return pinned;
       const latest = await this.getExecutionUnit(db, run.unitId);
       if (!latest || latest.status === "archived") return undefined;
@@ -3548,9 +3556,9 @@ export class AsyncBusinessStore {
     return { value: parseJson(row.value), updatedAt: row.updated_at };
   }
 
-  async setPlatformRecord(key: string, data: Record<string, unknown>): Promise<{ value: Record<string, unknown>; updatedAt: string }> {
+  async setPlatformRecord(key: string, data: Record<string, unknown>, db = this.db): Promise<{ value: Record<string, unknown>; updatedAt: string }> {
     const updatedAt = this.timestamp();
-    await this.db.query(upsert(this.dbDialect, "platform_kv", ["key", "value", "updated_at"], ["key"], ["value", "updated_at"]))
+    await db.query(upsert(this.dbDialect, "platform_kv", ["key", "value", "updated_at"], ["key"], ["value", "updated_at"]))
       .run(key, json(data), updatedAt);
     return { value: data, updatedAt };
   }

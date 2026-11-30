@@ -1244,7 +1244,7 @@ describe("Foreman official Harness dispatch", () => {
       runtime: { health: async () => ({ available: false, platform: "linux", executable: "fixture", reason: "runtime offline", machine: null, rootless: null }), ensureReady: async () => ({ available: false, platform: "linux", executable: "fixture", reason: "runtime offline", machine: null, rootless: null }) },
     });
     try {
-      app.store.saveHarnessProfile({ runtime: "claude-code", role: "foreman", baseUrl: "", model: "fixture", mode: "session", executionMode: "trusted_container", image: "registry.example/foreman@sha256:" + "a".repeat(64), network: "bridge" });
+      app.store.saveHarnessProfile({ runtime: "codex", role: "foreman", baseUrl: "", model: "fixture", mode: "session", executionMode: "trusted_container", image: "registry.example/foreman@sha256:" + "a".repeat(64), network: "bridge" });
       const queued = app.store.queueForemanMessage("runtime-blocked", "继续执行");
       await app.foreman.dispatch(queued.id);
       expect(app.store.getForemanMessage(queued.id)).toMatchObject({ status: "queued", businessStatus: "blocked_environment", businessReason: "podman runtime unavailable: runtime offline" });
@@ -1254,7 +1254,7 @@ describe("Foreman official Harness dispatch", () => {
     }
   });
 
-  test("fails an ACP-only Foreman explicitly instead of guessing CLI flags", async () => {
+  test("keeps a disabled Foreman queued without probing host executables", async () => {
     const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false });
     const which = Bun.which;
     Bun.which = (name) => ["deepseek-harness", "dsh-acp", "dsh"].includes(name) ? null : which(name);
@@ -1262,15 +1262,15 @@ describe("Foreman official Harness dispatch", () => {
       app.store.saveHarnessProfile({ runtime: "deepseek-harness", role: "foreman", baseUrl: "", model: "fixture", mode: "session" });
       const queued = app.store.queueForemanMessage("acp-turn", "使用 DeepSeek Harness");
       await app.foreman.dispatch(queued.id);
-      expect(app.store.getForemanMessage(queued.id)?.status).toBe("failed");
-      expect(app.store.eventsAfter().some(({ type, data }) => type === "foreman.session.failed" && JSON.stringify(data).includes("official-acp-unavailable"))).toBe(true);
+      expect(app.store.getForemanMessage(queued.id)?.status).toBe("queued");
+      expect(app.store.eventsAfter().some(({ type, data }) => type === "foreman.runtime.blocked" && JSON.stringify(data).includes("尚未启用"))).toBe(true);
     } finally {
       Bun.which = which;
       app.stop();
     }
   });
 
-  test("falls back from a failed Kimi ACP startup to the official stream-json CLI", async () => {
+  test("preserves a failed Kimi ACP startup without launching a CLI", async () => {
     const cliArgv: string[][] = [];
     const app = createApp({
       dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false,
@@ -1289,11 +1289,8 @@ describe("Foreman official Harness dispatch", () => {
       app.store.saveHarnessProfile({ runtime: "kimi-code", role: "foreman", baseUrl: "", model: "fixture", mode: "session" });
       const queued = app.store.queueForemanMessage("kimi-fallback", "使用 Kimi 继续执行");
       await app.foreman.dispatch(queued.id);
-      expect(app.store.getForemanMessage(queued.id)).toMatchObject({ status: "done" });
-      expect(app.store.listTalkMessages().at(-1)?.body).toBe("Kimi CLI fallback 已完成");
-      expect(cliArgv).toHaveLength(1);
-      const invocation = cliArgv[0]!;
-      for (const argument of ["kimi", "--model", "fixture", "--output-format", "stream-json", "--prompt"]) expect(invocation).toContain(argument);
+      expect(app.store.getForemanMessage(queued.id)).toMatchObject({ status: "failed" });
+      expect(cliArgv).toHaveLength(0);
     } finally {
       app.stop();
     }

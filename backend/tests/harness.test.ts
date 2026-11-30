@@ -486,10 +486,10 @@ describe("official Harness boundary", () => {
     ]);
   });
 
-  test("declares Antigravity ACP and its documented CLI fallback", () => {
+  test("declares Antigravity ACP and its standalone diagnostic CLI", () => {
     const definition = officialHarness("antigravity-cli")!;
     expect(definition.transportPreference).toBe("acp");
-    expect(definition.cliFallback).toBe(true);
+    expect(definition.cliFallback).toBe(false);
     expect(officialAcpExecutable(definition)).toEqual(["agy", "acp"]);
     expect(officialCliInvocation(definition, { task: "build", contract: "write tests", model: "gemini-3-pro", cwd: "/workspace" })).toEqual([
       "agy", "--prompt", "write tests\n\nbuild", "--model", "gemini-3-pro", "--output-format", "stream-json",

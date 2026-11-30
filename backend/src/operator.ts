@@ -5,8 +5,8 @@ import type { OperatorSignalInput } from "./db";
 import { materialOutputRoot, type CollectedMaterialFile, type createMaterialFileStage, type StagedMaterialFile } from "./material-files";
 import { projectSourceFacts } from "./project-sources";
 import type { PrepareProjectSources, PreparedProjectSources } from "./project-source-mounts";
-import { AcpTransport, defaultAcpSpawn, withAcpFallback, type AcpSpawn } from "./acp";
-import { OfficialCliTransport, requireDeclaredTransport, harnessAcpAvailable, harnessControlPlaneRoot, harnessCredentialVariable, harnessEndpointEnv, harnessFailureReason, type HarnessEvent, type OfficialSpawn, type OperatorSandboxMount } from "./harness";
+import { AcpTransport, defaultAcpSpawn, type AcpSpawn } from "./acp";
+import { OfficialCliTransport, useAcpProcess, harnessControlPlaneRoot, harnessCredentialVariable, harnessEndpointEnv, harnessFailureReason, type HarnessEvent, type OfficialSpawn, type OperatorSandboxMount } from "./harness";
 import { HarnessTurn } from "./harness-turn";
 import { resolveOperatorBinding } from "./operator-binding";
 import { createUnitRunOwner, unitRunOwnerExited, unitRunProcessScope } from "./unit-run-owner";
@@ -16,6 +16,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { openOperatorMailbox, writePlatformContract, type OperatorMailbox } from "./platform-contract";
 import { validateOperatorSandboxGrant, type OperatorSandboxGrant } from "./runtime-revisions";
+import { getActivePlatformSettings } from "./platform-settings";
 
 export interface OperatorCoordinatorOptions {
   store: SqliteStore;
@@ -411,24 +412,23 @@ export class OperatorCoordinator {
       return;
     }
     const { definition, profile, model, explicitModel } = binding;
-    const sessionId = `${definition.id}:${unitRun.id}`;
-    const acpAvailable = harnessAcpAvailable(definition, profile.image, Boolean(this.options.acpSpawn));
-    let useAcp: boolean;
-    try {
-      useAcp = requireDeclaredTransport(definition, acpAvailable) === "acp";
-    } catch (error) {
-      this.options.store.completeUnitRun(unitRun.id, "blocked", [], error instanceof Error ? error.message : "official-acp-unavailable");
-      this.options.events.publish("operator.run.blocked", { runId, unitRunId, reason: error instanceof Error ? error.message : "official-acp-unavailable" });
-      this.signal(unit, unitRun, "blocked", "blocking", "Operator Harness 传输不可用", { detail: error instanceof Error ? error.message : "official-acp-unavailable", requiresAction: true });
+    if (!this.options.spawn && !this.options.acpSpawn && !(getActivePlatformSettings().acp.enabled[definition.id] ?? definition.id === "codex")) {
+      const reason = `${definition.displayName} 尚未启用`;
+      this.options.store.completeUnitRun(unitRun.id, "blocked", [], reason);
+      this.options.events.publish("operator.run.blocked", { runId, unitRunId, reason: "harness-disabled" });
+      this.signal(unit, unitRun, "blocked", "blocking", "Operator Harness 尚未启用", { detail: reason, requiresAction: true });
       return;
     }
+    if (profile.executionMode === "trusted_container" && !profile.image && !this.options.spawn && !this.options.acpSpawn) return null;
+    const sessionId = `${definition.id}:${unitRun.id}`;
+    const useAcp = useAcpProcess(this.options.spawn, this.options.acpSpawn);
     const owner = createUnitRunOwner();
     const turn = new HarnessTurn(profile.sessionTimeoutSeconds);
     this.turns.set(unitRun.id, turn);
     const cli = new OfficialCliTransport(definition, turn.ownCliProcess(this.options.spawn), this.options.store.clock);
     const acpSpawn: AcpSpawn = this.options.acpSpawn ?? this.options.spawn ?? defaultAcpSpawn;
     const acp = useAcp ? new AcpTransport(definition, turn.ownProcess(acpSpawn)) : undefined;
-    const transport = acp && definition.cliFallback ? withAcpFallback(acp, cli) : acp ?? cli;
+    const transport = acp ?? cli;
     const outputIds = new Set(unitRun.outputs);
     const credentials: Record<string, string> = Object.create(null);
     const requested = new Set<string>();

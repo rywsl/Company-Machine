@@ -324,7 +324,7 @@ describe("Bun business execution loop", () => {
     const app = createApp({
       dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false,
       runtime: { health: async () => ({ available: true, platform: "linux", executable: "kiri", machine: "linux-host", rootless: null }) },
-      operator: { spawn: (_argv, options) => ({
+      operator: { acpSpawn: (_argv, options) => ({
         stdout: new ReadableStream({ start(controller) { output = controller; } }),
         stdin: { write(data) {
           const request = JSON.parse(new TextDecoder().decode(data));

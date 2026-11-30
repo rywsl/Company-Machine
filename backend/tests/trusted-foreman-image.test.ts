@@ -1,9 +1,10 @@
+import { fromPackageSource, packageSources, domesticRegistry, internationalRegistry } from "../src/harness-adapters";
 import { describe, expect, test } from "bun:test";
 import { defaultTrustedForemanImage, discoverTrustedForemanImage, isTestFixtureForemanImage, managedForemanImageCandidate } from "../src/trusted-foreman-image";
 
 describe("trusted Foreman image discovery", () => {
   test("only names a managed image for the selected Harness runtime", () => {
-    expect(managedForemanImageCandidate("codex")).toBe("localhost/mao-managed/foreman-codex:latest");
+    expect(managedForemanImageCandidate("codex")).toBe("localhost/mao-managed/foreman-codex:acp");
     expect(managedForemanImageCandidate("mao-test/operator")).toBeUndefined();
     expect(managedForemanImageCandidate(undefined)).toBeUndefined();
   });
@@ -24,4 +25,18 @@ describe("trusted Foreman image discovery", () => {
     } as NodeJS.ProcessEnv;
     expect(defaultTrustedForemanImage(env)).toBeUndefined();
   });
+});
+
+test("retries the other package registry and preserves the chosen release", async () => {
+  for (const preferred of [internationalRegistry, domesticRegistry]) {
+    const sources = packageSources(preferred);
+    const attempted: string[] = [];
+    const release = await fromPackageSource(sources, async source => {
+      attempted.push(source);
+      if (source === preferred) throw new Error("simulated network outage");
+      return "locked-package";
+    });
+    expect(release).toBe("locked-package");
+    expect(attempted).toEqual([preferred, preferred === domesticRegistry ? internationalRegistry : domesticRegistry]);
+  }
 });

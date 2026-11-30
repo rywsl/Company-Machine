@@ -8,7 +8,7 @@ import { executeOfflineGraphPlan, readGraphShadowCases, readGraphShadowProviderA
 import { createAsyncStorageProviders, closeAsyncStorage, type AsyncStorageFactoryOptions } from "./storage-factory";
 import type { AsyncStorageProviders } from "./storage-factory";
 import { businessSystemDisabled, businessSystemHidden, type Artifact, type BusinessConversion, type Event, type HarnessProfile } from "./models";
-import { foremanContainerNetwork, harnessControlPlaneRoot, harnessEndpointEnv, inspectHarnessTransport, officialHarness, officialHarnesses, resolveHarnessExecutable, type HarnessDefinition } from "./harness";
+import { foremanContainerNetwork, harnessControlPlaneRoot, harnessEndpointEnv, harnessCatalog, officialHarness } from "./harness";
 import { operatorBindingView, parseOperatorBinding } from "./operator-binding";
 import { ensureHarnessAdapter } from "./harness-adapters";
 import { fileDownloadName, mediaTypeFromBytes, mediaTypeOf } from "./legacy/warehouse";
@@ -43,10 +43,10 @@ import { selectedContainerProvider } from "../runtime/selected";
 import type { ContainerProvider, RuntimeHealth } from "../runtime/podman";
 import { isDeploymentVaultReference } from "./vault";
 import { validateOperatorSandboxGrant } from "./runtime-revisions";
-import { defaultPlatformSettings, mergePlatformSettings, setActivePlatformSettingsOverride, validatePlatformSettingsPatch, type PlatformSettingsPatch } from "./platform-settings";
+import { defaultPlatformSettings, getActivePlatformSettings, mergePlatformSettings, setActivePlatformSettingsOverride, validatePlatformSettingsPatch, type PlatformSettingsPatch } from "./platform-settings";
 import { evaluateMrlSandbox, inspectConstitutionSource, validateConstitutionMrl, writeConstitutionFile } from "./mrl-governance-api";
 import { buildConstitutionDraft } from "./constitution-draft";
-import { defaultTrustedForemanImage, discoverNativeForemanRuntime, discoverTrustedForemanImage, ensureManagedForemanImage, isTestFixtureForemanImage, trustedForemanImageProjection } from "./trusted-foreman-image";
+import { defaultTrustedForemanImage, HarnessImagePreparation, ensureManagedForemanImage, needsManagedImageUpgrade, trustedForemanImageProjection } from "./trusted-foreman-image";
 import { buildWebMentionTree } from "./web-mentions";
 import { discoverModelCatalog, harnessInterfaceForRuntime, modelHarnessCandidates, normalizeHarnessInterface, type HarnessInterfaceType } from "./harness-interfaces";
 
@@ -241,24 +241,6 @@ export interface AsyncServer {
   shutdown(): Promise<void>;
 }
 
-function asyncHarnessProjection() {
-  return officialHarnesses().map((item) => {
-    const transport = inspectHarnessTransport(item);
-    const state = transport.acpAvailable || transport.cliAvailable
-      ? transport.acpAvailable ? "available" : "cli_only"
-      : item.acpExternal && item.acpExecutable ? "needs_install" : "unavailable";
-    return {
-      id: item.id, name: item.displayName, kind: "agent-cli", source: "official", roles: ["operator", "foreman"],
-      available: transport.cliAvailable, host_available: transport.cliAvailable,
-      state,
-      cli: { state: transport.cliAvailable ? "available" : "missing", executable: transport.cliExecutable, reason: transport.cliAvailable ? undefined : "未找到官方 CLI，可填写可执行文件路径" },
-      acp: { state: transport.acpAvailable ? "available" : item.transportPreference === "acp" ? "missing" : "unsupported", executable: transport.acpExecutable, reason: transport.acpAvailable ? undefined : item.acpExternal ? "ACP 适配器未安装或路径未配置" : "官方 Harness 的 ACP 入口未找到" },
-      effective_transport: transport.effectiveTransport,
-      capabilities: { acp: item.transportPreference === "acp", resume: item.supportsResume, stream: true },
-    };
-  });
-}
-
 function apiKeyPreview(value: string | undefined): string | undefined {
   if (!value) return undefined;
   return value.length > 6 ? `${value.slice(0, 3)}***${value.slice(-3)}` : "***";
@@ -271,23 +253,13 @@ async function projectAsyncHarnessProfile(
 ): Promise<Record<string, unknown>> {
   const secretRef = await business.getHarnessProfileSecretRef(String(profile.id));
   const preview = secretRef ? apiKeyPreview(await readSecret(secretRef)) : undefined;
-  const definition = officialHarness(String(profile.runtime));
-  const localConfigured = profile.execution_mode === "native_host"
-    && Boolean(definition && Bun.which(resolveHarnessExecutable(definition)));
+  const localConfigured = profile.execution_mode === "native_host";
   return {
     ...profile,
     ...(preview ? { api_key_preview: preview } : {}),
     local_configured: localConfigured,
+    api_key_configured: Boolean(profile.api_key_configured),
   };
-}
-
-async function activateAsyncInstalledAcpAdapter(business: AsyncBusinessStore, definition: HarnessDefinition, receipt: { path: string }) {
-  const base = resolve(receipt.path, "node_modules", ".bin", definition.acpExecutable ?? definition.executable);
-  const executable = existsSync(base) ? base : existsSync(`${base}.cmd`) ? `${base}.cmd` : base;
-  const current = ((await business.getPlatformRecord("platform_settings"))?.value ?? {}) as PlatformSettingsPatch;
-  const overrides = { ...(current.acp?.overrides ?? {}) };
-  overrides[definition.id] = { ...(overrides[definition.id] ?? {}), acpExecutable: executable };
-  await business.setPlatformRecord("platform_settings", { ...current, acp: { ...(current.acp ?? {}), overrides } } as unknown as Record<string, unknown>);
 }
 
 export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusinessApp {
@@ -336,26 +308,20 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   const asyncRoot = resolve(options.root ?? options.env?.FACTORY_ROOT ?? process.env.FACTORY_ROOT ?? ".factory");
   const platformBackupRoot = resolve(options.env?.MAO_PLATFORM_BACKUP_ROOT ?? process.env.MAO_PLATFORM_BACKUP_ROOT ?? join(options.root ?? options.env?.FACTORY_ROOT ?? process.env.FACTORY_ROOT ?? ".factory", "platform-backups"));
   const graphShadowProvider = readGraphShadowProviderApproval((options.env ?? process.env).MAO_GRAPH_SHADOW_PROVIDER);
-  const storePromise = openAsyncBusinessStore(storage, { graphShadowProvider });
-  void storePromise.then((store) => { runtimeClock = store.clock; });
-  if (process.env.NODE_ENV !== "test") void storePromise.then(async (business) => {
-    const existing = (await business.listHarnessProfiles()).find((profile) => profile.role === "foreman");
-    const image = discoverTrustedForemanImage(process.env, existing?.runtime);
-    if (existing && isTestFixtureForemanImage(existing.image)) {
-      await business.saveHarnessProfile({ ...existing, execution_mode: "native_host", image: undefined, network: "none", verification: { state: "unverified", reason: "已忽略测试夹具镜像，平台自动回退到本机官方 Harness", checkedAt: business.timestamp() } });
+  const storePromise = openAsyncBusinessStore(storage, { graphShadowProvider }).then(async store => {
+    const saved = await store.getPlatformRecord("platform_settings");
+    setActivePlatformSettingsOverride((saved?.value ?? {}) as PlatformSettingsPatch);
+    if (process.env.NODE_ENV !== "test") {
+      for (const profile of await store.listHarnessProfiles()) {
+        if (needsManagedImageUpgrade(profile.runtime, profile.image, profile.verification)) {
+          await store.saveHarnessProfile({ ...profile, image: undefined, execution_mode: "trusted_container", network: profile.role === "foreman" ? "bridge" : profile.network, verification: { state: "pending" } });
+        }
+      }
+      await store.reconcileForemanUnavailableCards();
     }
-    const autoNativeFallback = existing?.verification && typeof existing.verification === "object" && String((existing.verification as Record<string, unknown>).reason ?? "").includes("自动回退");
-    if (image && existing && !existing.image && (existing.execution_mode === "trusted_container" || autoNativeFallback)) {
-      await business.saveHarnessProfile({ ...existing, image, execution_mode: "trusted_container", network: foremanContainerNetwork(image, existing.network), verification: { state: "unverified", reason: "平台自动选择本机已安装的固定摘要镜像", checkedAt: business.timestamp() } });
-    } else if (!image && !process.env.MAO_TRUSTED_FOREMAN_IMAGE?.trim() && existing && existing.execution_mode === "trusted_container") {
-      await business.saveHarnessProfile({ ...existing, runtime: existing.runtime || discoverNativeForemanRuntime(), execution_mode: "native_host", image: undefined, network: "none", verification: { state: "unverified", reason: "未发现可用可信容器镜像，平台自动回退到本机官方 Harness", checkedAt: business.timestamp() } });
-    } else if (image && !existing) {
-      await business.saveHarnessProfile({ runtime: "claude-code", role: "foreman", base_url: "", model: "default", mode: "resident", execution_mode: "trusted_container", image, network: "bridge", verification: { state: "unverified", reason: "平台自动选择本机已安装的固定摘要镜像", checkedAt: business.timestamp() } });
-    } else if (!image && !existing) {
-      await business.saveHarnessProfile({ runtime: discoverNativeForemanRuntime(), role: "foreman", base_url: "", model: "default", mode: "resident", execution_mode: "native_host", network: "none", verification: { state: "unverified", reason: "未发现可信容器镜像，平台自动使用本机官方 Harness", checkedAt: business.timestamp() } });
-    }
-    await business.reconcileForemanUnavailableCards();
-  }).catch(() => undefined);
+    runtimeClock = store.clock;
+    return store;
+  });
   // The legacy repositories share the same provider pool as the business
   // store.  Initialize them after the business schema has completed so that
   // startup never races two independent schema writers on one connection
@@ -505,9 +471,25 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           ...((route.targetLine || route.inputPort) ? { ingressRef: materialRef } : {}),
         });
       }));
+  const preparations = new HarnessImagePreparation();
+  const prepareImages = async (business: AsyncBusinessStore) => {
+    if (!runtime.buildImage || options.spawn || options.acpSpawn || options.dispatchers) return;
+    for (const profile of await business.listHarnessProfiles()) {
+      const definition = officialHarness(profile.runtime);
+      if (!definition || profile.execution_mode !== "trusted_container" || profile.image || !getActivePlatformSettings().acp.enabled[definition.id]) continue;
+      preparations.schedule(profile.id, () => business.clock.monotonic(), async () => {
+        const image = await ensureManagedForemanImage(runtime, definition.id);
+        if (stopped) return;
+        await business.db.query("UPDATE async_harness_profiles SET image=? WHERE id=? AND execution_mode='trusted_container' AND image IS NULL AND runtime=?")
+          .run(image, profile.id, definition.id);
+        await business.appendEvent("harness.image.ready", { runtime: definition.id });
+      }, () => { if (!stopped) void business.appendEvent("harness.image.waiting", { runtime: definition.id }).catch(() => {}); });
+    }
+  };
   const recoverQueuedWork = () => recovery ??= (async () => {
     if (stopped) return;
     const [business, dispatchers] = await Promise.all([storePromise, dispatchersPromise]);
+    await prepareImages(business);
     // In-process listeners do not fire when another control-plane replica commits the reply.
     for (const id of registryWaiters.keys()) await resumeAppliedRegistryWaiter(business, id);
     await (await kernelPromise).recover();
@@ -1035,9 +1017,9 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           hidden_workareas: hiddenWorkareas,
           assetTotal, assetOlderCursor, logs: events.slice(-50).map((event) => ({ id: event.id, seq: event.seq, kind: event.type, at: event.createdAt, data: event.data })), talk,
           improvements, runtime_revisions: revisions, runtime_controls: controls, human_action_cards: humanActionCards,
-          harnesses: asyncHarnessProjection(),
+          harnesses: harnessCatalog(profiles, platformSettings),
           harness_profiles: projectedProfiles, dependencies: {
-            harnesses: asyncHarnessProjection(),
+            harnesses: harnessCatalog(profiles, platformSettings),
             podman: { name: "podman", state: runtime.name === "podman" ? providerHealth ? "online" : "offline" : "inactive", message: runtime.name === "podman" ? undefined : "当前使用 Kiri" },
             kiri: { name: "kiri", state: runtime.name === "kiri" ? providerHealth ? "online" : "offline" : "inactive", message: runtime.name === "kiri" ? undefined : "当前使用 Podman" },
             [runtime.name]: { name: runtime.name, state: providerHealth ? "online" : "offline" },
@@ -1191,7 +1173,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           : secrets;
         return response(visibleSecrets);
       }
-      if (url.pathname === "/api/web/harnesses" && method === "GET") return response(asyncHarnessProjection());
+      if (url.pathname === "/api/web/harnesses" && method === "GET") return response(harnessCatalog(await business.listHarnessProfiles()));
       if (url.pathname === "/api/web/harnesses/discover-models" && method === "POST") {
         const denied = roleDenied();
         if (denied) return denied;
@@ -1221,25 +1203,21 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const definition = officialHarness(inferredRuntime);
         if (!definition) return response({ error: "unknown official Harness" }, 400);
         const requestedImage = typeof input.image === "string" ? input.image.trim() : "";
-        const executionMode = input.role === "foreman"
-          ? input.execution_mode === "native_host" ? "native_host" : "trusted_container"
-          : input.execution_mode === "native_host" ? "native_host" : process.env.NODE_ENV !== "test" ? "trusted_container" : "native_host";
-        let image = requestedImage || (input.role === "foreman" && executionMode !== "native_host" ? defaultTrustedForemanImage() : undefined);
+        const defaultScope = getActivePlatformSettings().acp.scope[definition.id];
+        const executionMode = input.execution_mode === "native_host" || (!input.execution_mode && defaultScope === "local") ? "native_host" : "trusted_container";
+        const image = executionMode === "native_host" ? undefined : requestedImage || (input.role === "foreman" ? defaultTrustedForemanImage() : undefined);
         const baseUrl = typeof input.base_url === "string" ? input.base_url.trim() : "";
         try { harnessEndpointEnv(definition, baseUrl); }
         catch { return response({ error: "invalid Harness base URL" }, 400); }
         const existing = (await business.listHarnessProfiles()).find((profile) => profile.id === `${input.role}:${definition.id}`);
-        if (!image && executionMode === "trusted_container" && process.env.NODE_ENV !== "test") {
-          try { image = await ensureManagedForemanImage(runtime, definition.id); }
-          catch (error) { return response({ code: "HARNESS_ENVIRONMENT_PREPARE_FAILED", message: error instanceof Error ? error.message : "Harness 镜像准备失败" }, 503); }
-        }
+
         let secretRef = typeof input.api_key_profile_id === "string" ? await business.getHarnessProfileSecretRef(input.api_key_profile_id) : undefined;
         const apiKey = typeof input.api_key === "string" ? input.api_key.trim() : "";
         if (apiKey) {
           secretRef = `vault://harness/${input.role}/${definition.id}/${business.uuid()}`;
           await storage.secret.put(secretRef, apiKey);
         } else if (!secretRef && typeof existing?.secret_ref === "string") secretRef = existing.secret_ref;
-        const network = image && input.role === "foreman" && executionMode === "trusted_container"
+        const network = input.role === "foreman" && executionMode === "trusted_container"
           ? "bridge"
           : typeof input.network === "string" ? input.network : undefined;
         const profile = await business.saveHarnessProfile({
@@ -1255,8 +1233,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           secret_ref: secretRef,
           api_key_configured: Boolean(secretRef),
         });
-        const adapterDefinition = officialHarnesses().find((item) => item.id === profile.runtime);
-        if (adapterDefinition && process.env.NODE_ENV !== "test") void ensureHarnessAdapter(adapterDefinition, asyncRoot).catch(() => {});
+        if (!image && executionMode === "trusted_container") await prepareImages(business);
         if (profile.role === "foreman" && dispatchers.foreman) {
           for (const inboxId of await business.listQueuedForemanMessageIds()) dispatch("foreman", inboxId, business, dispatchers);
         }
@@ -2292,6 +2269,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           acp: {
             ...(existing.acp ?? {}),
             ...(validatedPatch.acp ?? {}),
+          enabled: { ...existing.acp?.enabled, ...validatedPatch.acp?.enabled },
+          scope: { ...existing.acp?.scope, ...validatedPatch.acp?.scope },
             overrides: { ...(existing.acp?.overrides ?? {}), ...(validatedPatch.acp?.overrides ?? {}) },
           },
           autonomy: {
@@ -2300,7 +2279,14 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
             changesets: { ...(existing.autonomy?.changesets ?? {}), ...(validatedPatch.autonomy?.changesets ?? {}) },
           },
         };
-        const saved = await business.setPlatformRecord("platform_settings", mergedPatch as unknown as Record<string, unknown>);
+        const saved = await business.db.transaction(async db => {
+          for (const [id, scope] of Object.entries(validatedPatch.acp?.scope ?? {})) {
+            const mode = scope === "local" ? "native_host" : "trusted_container";
+            await db.query("UPDATE async_harness_profiles SET execution_mode=?, image=NULL, network=CASE WHEN ?='native_host' THEN 'none' WHEN role='foreman' THEN 'bridge' ELSE 'egress' END WHERE runtime=? AND (execution_mode IS NULL OR execution_mode<>? OR (?='native_host' AND image IS NOT NULL))")
+              .run(mode, mode, id, mode, mode);
+          }
+          return business.setPlatformRecord("platform_settings", mergedPatch as unknown as Record<string, unknown>, db);
+        });
         setActivePlatformSettingsOverride(mergedPatch);
         refreshRuntimeFromSettings();
         await business.appendEvent("platform.settings.updated", { updatedAt: saved.updatedAt });
@@ -2392,7 +2378,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const model = typeof input.model === "string" && input.model.trim() ? input.model.trim() : "default";
         const baseUrl = typeof input.base_url === "string" ? input.base_url.trim() : "";
         const profile = await business.saveHarnessProfile({
+          execution_mode: getActivePlatformSettings().acp.scope[definition.id] === "local" ? "native_host" : "trusted_container",
+          ...(await business.listHarnessProfiles()).find(item => item.role === role && item.runtime === definition.id),
           runtime: definition.id, role, interface_type: harnessInterfaceForRuntime(definition.id), base_url: baseUrl, model, secret_ref: vaultRef, api_key_configured: true,
+
         });
         await business.appendEvent("harness.profile.saved", { id: profile.id, runtime: profile.runtime, role: profile.role });
         return response({ ok: true, profile });
@@ -2442,11 +2431,9 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (denied) return denied;
         const definition = officialHarness(id(asyncInstallAdapter[1]));
         if (!definition) return response({ error: "unknown official Harness" }, 404);
-        const receipt = await ensureHarnessAdapter(definition, asyncRoot);
-        if (!receipt) return response({ ok: true, runtime: definition.id, builtIn: true, message: `${definition.displayName} 使用内置 ACP 支持，无需额外适配器包` });
-        await activateAsyncInstalledAcpAdapter(business, definition, receipt);
-        await business.appendEvent("harness.adapter.installed", { runtime: definition.id, package: receipt.package, version: receipt.version });
-        return response({ ok: true, runtime: definition.id, receipt });
+        await ensureHarnessAdapter(definition, asyncRoot);
+        await business.appendEvent("harness.adapter.installed", { runtime: definition.id });
+        return response({ ok: true, runtime: definition.id });
       }
       if ((url.pathname === "/api/async/constitution/requests" || url.pathname === "/api/v1/constitution/requests") && method === "POST") {
         const input = await body();

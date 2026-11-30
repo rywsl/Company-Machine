@@ -1,4 +1,4 @@
-import { AcpTransport, defaultAcpSpawn, withAcpFallback, type AcpSpawn } from "./acp";
+import { AcpTransport, defaultAcpSpawn, type AcpSpawn } from "./acp";
 import { harnessCredentialVariable, harnessEndpointEnv, OfficialCliTransport, resolveOfficialHarness, supportsContainerMounts, type HarnessDefinition, type HarnessEvent, type HarnessTransport, type OfficialSpawn } from "./harness";
 import { harnessEgressPlan } from "./harness-sandbox";
 import { FactoryError } from "./legacy/errors";
@@ -166,9 +166,8 @@ export async function executeOfflineGraphPlan(plan: OfflineGraphPlan, options: {
       openTransport: (definition, turn) => {
         const cli = new OfficialCliTransport(definition, turn.ownCliProcess(options.spawn));
         if (!options.acpSpawn && options.spawn) return cli;
-        if (definition.transportPreference === "official-cli") return cli;
         const acp = new AcpTransport(definition, turn.ownProcess(options.acpSpawn ?? defaultAcpSpawn));
-        return definition.cliFallback ? withAcpFallback(acp, cli) : acp;
+        return acp;
       },
     }));
   }

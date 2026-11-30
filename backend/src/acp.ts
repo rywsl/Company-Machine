@@ -1,3 +1,7 @@
+import { delimiter, dirname, join } from "node:path";
+import { bundledNode, ensureHarnessAdapter, releaseEntry } from "./harness-adapters";
+import { officialHarness } from "./harness";
+import { getActivePlatformSettings } from "./platform-settings";
 import type { HarnessDefinition, HarnessEvent, HarnessSession, HarnessSessionRequest, HarnessTransport } from "./harness";
 import { decodeOfficialLine, officialAcpExecutable, spawnOfficialProcess } from "./harness";
 import { waitForHarness } from "./harness-turn";
@@ -15,7 +19,7 @@ export type AcpInput = {
 };
 
 export type AcpSpawn = (argv: string[], options: Pick<HarnessSessionRequest, "cwd" | "containerImage" | "deepSeekOperatorCheckpoint" | "pullPolicy" | "network" | "egressBaseUrl" | "egressScope" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "foremanHome" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts">
-  & { env: Record<string, string>; stdout: "pipe"; stdin: "pipe"; objectiveWorkerMailbox?: string }) => AcpProcess | Promise<AcpProcess>;
+  & { env: Record<string, string>; stdout: "pipe"; stdin: "pipe"; objectiveWorkerMailbox?: string; runtimeId?: string }) => AcpProcess | Promise<AcpProcess>;
 
 const PROMPT_ID = 3;
 const START_TIMEOUT_MS = 30_000;
@@ -572,8 +576,16 @@ export class AcpTransport implements HarnessTransport {
     const args = this.argvSuffix.length ? this.argvSuffix
       : nativeModel ? ["--model", request.model, ...(request.trustedForeman ? ["--auto"] : []), "acp"] : [];
     const command = this.argvSuffix.length ? [this.definition.executable, ...this.argvSuffix] : [...officialAcpExecutable(this.definition, request.containerImage), ...args];
+    const launchEnv = { ...request.env };
+    if (this.definition.id === "codex" && launchEnv.OPENAI_BASE_URL) {
+      launchEnv.MODEL_PROVIDER = "mao_openai";
+      launchEnv.CODEX_CONFIG = JSON.stringify({ model_provider: "mao_openai", model_providers: {
+        mao_openai: { name: "MAO", base_url: launchEnv.OPENAI_BASE_URL, env_key: "OPENAI_API_KEY", wire_api: "responses" },
+      } });
+    }
     const process = await this.spawn(command, {
-      cwd: request.cwd, env: request.env ?? {}, stdout: "pipe", stdin: "pipe", containerImage: request.containerImage, network: request.network,
+      runtimeId: this.definition.id,
+      cwd: request.cwd, env: launchEnv, stdout: "pipe", stdin: "pipe", containerImage: request.containerImage, network: request.network,
       pullPolicy: request.pullPolicy, deepSeekOperatorCheckpoint: request.deepSeekOperatorCheckpoint,
       egressBaseUrl: request.egressBaseUrl, egressScope: request.egressScope,
       foremanMailbox: request.foremanMailbox, projectSources: request.projectSources,
@@ -621,6 +633,20 @@ export function withAcpFallback(acp: AcpTransport, cli: HarnessTransport): Harne
 /** @deprecated Use withAcpFallback for every ACP-first Harness. */
 export const withKimiCliFallback = withAcpFallback;
 
-export function defaultAcpSpawn(argv: string[], options: Parameters<AcpSpawn>[1]): Promise<AcpProcess> {
+export async function defaultAcpSpawn(argv: string[], options: Parameters<AcpSpawn>[1]): Promise<AcpProcess> {
+  const definition = officialHarness(options.runtimeId ?? "");
+  if (!definition) throw new Error("Harness 未配置");
+  if (!getActivePlatformSettings().acp.enabled[definition.id]) throw new Error(definition.displayName + " 尚未启用");
+  if (!options.containerImage && !Bun.which(argv[0])) {
+    const root = await ensureHarnessAdapter(definition);
+    const node = bundledNode(root);
+    const launch = definition.id === "antigravity-cli"
+      ? [join(root, process.platform === "win32" ? "agy.exe" : "agy")]
+      : [node, releaseEntry(root, definition)];
+    const env = { ...options.env, PATH: [dirname(node), join(root, "node_modules", ".bin"), process.env.PATH].join(delimiter) };
+    if (definition.id === "pi") Object.assign(env, { PI_ACP_PI_PACKAGE_DIR: join(root, "node_modules", "@earendil-works/pi-coding-agent") });
+    if (definition.id === "zcode") Object.assign(env, { ZCODE_BIN: join(root, "glm/zcode.cjs") });
+    return spawnOfficialProcess(argv, { ...options, env, localLaunch: launch });
+  }
   return spawnOfficialProcess(argv, options);
 }

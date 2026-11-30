@@ -204,7 +204,7 @@ export type OfficialProcess = {
 };
 
 type SpawnOptions = Pick<HarnessSessionRequest, "cwd" | "containerImage" | "deepSeekOperatorCheckpoint" | "pullPolicy" | "network" | "egressBaseUrl" | "egressScope" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "allowContainerBridge" | "operatorWritableWorkspace" | "foremanWorkspace" | "foremanHome" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts">
-  & { env: Record<string, string>; stdout: "pipe"; stdin?: "pipe" | "ignore"; piModelsFile?: string; kimiConfigFile?: string; antigravitySettingsFile?: string; zcodeModel?: string; objectiveWorkerMailbox?: string; containerImageLaunch?: string };
+  & { env: Record<string, string>; stdout: "pipe"; stdin?: "pipe" | "ignore"; piModelsFile?: string; kimiConfigFile?: string; antigravitySettingsFile?: string; zcodeModel?: string; objectiveWorkerMailbox?: string; containerImageLaunch?: string; localLaunch?: string[] };
 type HarnessRelay = Awaited<ReturnType<typeof prepareHarnessEgress>>;
 export type OfficialSpawn = (argv: string[], options: SpawnOptions) => OfficialProcess | Promise<OfficialProcess>;
 const MAX_STDERR_BYTES = 16 * 1024;
@@ -215,35 +215,37 @@ const kimiContainerConfigRoot = "/tmp";
 const kimiDefaultBaseUrl = "https://api.kimi.com/coding/v1";
 
 const DEFINITIONS: Record<OfficialHarnessName, HarnessDefinition> = {
-  "claude-code": { id: "claude-code", displayName: "Claude Code", executable: "claude", acpExecutable: "claude-agent-acp", acpExternal: true, transportPreference: "acp", transcriptFormat: "stream-json", supportsResume: true, cliFallback: true },
-  codex: { id: "codex", displayName: "Codex", executable: "codex", acpExecutable: "codex-acp", acpExternal: true, transportPreference: "acp", transcriptFormat: "codex-jsonl", supportsResume: true, cliFallback: true },
-  "deepseek-harness": { id: "deepseek-harness", displayName: "DeepSeek Harness", executable: "deepseek-harness", aliases: ["dsh-acp", "dsh"], acpExecutable: "dsh-acp", acpAliases: ["dsh"], acpArgs: ["--profile", "acp"], transportPreference: "acp", transcriptFormat: "acp-events", supportsResume: true, cliFallback: true },
-  zcode: { id: "zcode", displayName: "ZCode", executable: "zcode", acpExecutable: "zcode-acp-server", acpExternal: true, transportPreference: "acp", transcriptFormat: "json", supportsResume: true, cliFallback: true },
-  "kimi-code": { id: "kimi-code", displayName: "Kimi Code", executable: "kimi", transportPreference: "acp", transcriptFormat: "acp-events", supportsResume: true, cliFallback: true },
-  pi: { id: "pi", displayName: "Pi", executable: "pi", acpExecutable: "openma-pi-acp", acpExternal: true, transportPreference: "acp", transcriptFormat: "stream-json", supportsResume: true, cliFallback: true },
-  "qwen-code": { id: "qwen-code", displayName: "Qwen Code", executable: "qwen", acpArgs: ["--acp"], transportPreference: "acp", transcriptFormat: "stream-json", supportsResume: false, cliFallback: true },
-  "antigravity-cli": { id: "antigravity-cli", displayName: "Antigravity CLI", executable: "agy", acpArgs: ["acp"], transportPreference: "acp", transcriptFormat: "acp-events", supportsResume: true, cliFallback: true },
+  "claude-code": { id: "claude-code", displayName: "Claude Code", executable: "claude", acpExecutable: "claude-agent-acp", acpExternal: true, transportPreference: "acp", transcriptFormat: "stream-json", supportsResume: true, cliFallback: false },
+  codex: { id: "codex", displayName: "Codex", executable: "codex", acpExecutable: "codex-acp", acpExternal: true, transportPreference: "acp", transcriptFormat: "codex-jsonl", supportsResume: true, cliFallback: false },
+  "deepseek-harness": { id: "deepseek-harness", displayName: "DeepSeek Harness", executable: "deepseek-harness", aliases: ["dsh-acp", "dsh"], acpExecutable: "dsh-acp", acpAliases: ["dsh"], acpArgs: ["--profile", "acp"], transportPreference: "acp", transcriptFormat: "acp-events", supportsResume: true, cliFallback: false },
+  zcode: { id: "zcode", displayName: "ZCode", executable: "zcode", acpExecutable: "zcode-acp-server", acpExternal: true, transportPreference: "acp", transcriptFormat: "json", supportsResume: true, cliFallback: false },
+  "kimi-code": { id: "kimi-code", displayName: "Kimi Code", executable: "kimi", transportPreference: "acp", transcriptFormat: "acp-events", supportsResume: true, cliFallback: false },
+  pi: { id: "pi", displayName: "Pi", executable: "pi", acpExecutable: "openma-pi-acp", acpExternal: true, transportPreference: "acp", transcriptFormat: "stream-json", supportsResume: true, cliFallback: false },
+  "qwen-code": { id: "qwen-code", displayName: "Qwen Code", executable: "qwen", acpArgs: ["--acp"], transportPreference: "acp", transcriptFormat: "stream-json", supportsResume: false, cliFallback: false },
+  "antigravity-cli": { id: "antigravity-cli", displayName: "Antigravity CLI", executable: "agy", acpArgs: ["acp"], transportPreference: "acp", transcriptFormat: "acp-events", supportsResume: true, cliFallback: false },
 };
 
-function applyHarnessOverride(definition: HarnessDefinition): HarnessDefinition {
-  const override = getActivePlatformSettings().acp.overrides[definition.id];
-  if (!override) return definition;
-  return {
-    ...definition,
-    ...(override.executable ? { executable: override.executable } : {}),
-    ...(override.acpExecutable ? { acpExecutable: override.acpExecutable } : {}),
-    ...(override.acpArgs ? { acpArgs: override.acpArgs } : {}),
-    ...(override.transportPreference ? { transportPreference: override.transportPreference } : {}),
-    ...(override.cliFallback !== undefined ? { cliFallback: override.cliFallback } : {}),
-  };
-}
-
 export function officialHarnesses(): HarnessDefinition[] {
-  return Object.values(DEFINITIONS).map(applyHarnessOverride);
+  return Object.values(DEFINITIONS);
 }
 
 export function officialHarness(id: string): HarnessDefinition | undefined {
-  return Object.hasOwn(DEFINITIONS, id) ? applyHarnessOverride(DEFINITIONS[id as OfficialHarnessName]) : undefined;
+  return Object.hasOwn(DEFINITIONS, id) ? DEFINITIONS[id as OfficialHarnessName] : undefined;
+}
+
+export function harnessCatalog(profiles: readonly { runtime?: unknown; image?: unknown; executionMode?: unknown; execution_mode?: unknown }[] = [], settings = getActivePlatformSettings()) {
+  return officialHarnesses().map(definition => {
+    const matching = profiles.filter(profile => profile.runtime === definition.id);
+    const enabled = Boolean(settings.acp.enabled[definition.id]);
+    const localOnly = matching.length > 0 && matching.every(profile => !profile.image && (profile.executionMode ?? profile.execution_mode) === "native_host");
+    const scope = settings.acp.scope[definition.id] ?? (localOnly ? "local" : "container");
+    return {
+      id: definition.id, name: definition.displayName, kind: "agent-cli", source: "official", roles: ["operator", "foreman"],
+      enabled, available: enabled, state: enabled ? "enabled" : "disabled", execution_scope: scope,
+      host_available: scope === "local", container_configured: matching.some(profile => Boolean(profile.image)),
+      capabilities: { resume: definition.supportsResume, stream: true },
+    };
+  });
 }
 
 /** Resolves an installed official executable while preserving the declared name for containers. */
@@ -262,28 +264,9 @@ export function resolveHarnessAcpExecutable(definition: HarnessDefinition, conta
   return candidates.find((candidate) => Boolean(Bun.which(candidate))) ?? candidates[0] ?? definition.executable;
 }
 
-function resolveAcpExecutable(definition: HarnessDefinition, containerImage?: string): string {
-  return resolveHarnessAcpExecutable(definition, containerImage);
-}
-
-export function harnessAcpAvailable(definition: HarnessDefinition, image?: string, injected = false): boolean {
-  return definition.transportPreference === "acp" && Boolean(
-    injected || (Boolean(image) && !definition.acpExternal) || process.env.MAO_ACP_AVAILABLE === "1" || Bun.which(resolveAcpExecutable(definition)),
-  );
-}
-
-export function inspectHarnessTransport(definition: HarnessDefinition, image?: string, injected = false) {
-  const cliExecutable = resolveHarnessExecutable(definition, image);
-  const acpExecutable = resolveHarnessAcpExecutable(definition, image);
-  const cliAvailable = Boolean(image || Bun.which(cliExecutable));
-  const acpAvailable = harnessAcpAvailable(definition, image, injected);
-  return {
-    cliAvailable,
-    cliExecutable,
-    acpAvailable,
-    acpExecutable,
-    effectiveTransport: acpAvailable ? "acp" as const : cliAvailable && definition.cliFallback ? "official-cli" as const : "none" as const,
-  };
+// An explicitly supplied transport owns its subprocess. Normal launches use ACP.
+export function useAcpProcess(cli?: OfficialSpawn, acp?: unknown): boolean {
+  return Boolean(acp) || !cli;
 }
 
 export function harnessCredentialVariable(definition: HarnessDefinition): string | undefined {
@@ -300,7 +283,7 @@ export function harnessCredentialVariable(definition: HarnessDefinition): string
 /** Returns the official ACP process command, unwrapping the published Windows launcher when needed. */
 export function officialAcpExecutable(definition: HarnessDefinition, containerImage?: string): string[] {
   const executable = resolveHarnessAcpExecutable(definition, containerImage);
-  return [executable, ...(definition.acpArgs ?? [])];
+  return [executable, ...(definition.id === "deepseek-harness" && basename(executable).startsWith("dsh-acp") ? [] : definition.acpArgs ?? [])];
 }
 
 export function chooseTransport(definition: HarnessDefinition, acpAvailable: boolean): HarnessTransportKind {
@@ -772,7 +755,7 @@ function processCommand(
   if ((grant.tools.mcp.length || grant.tools.services.length) && !options.platformContractRoot) throw new Error("Operator tool grants require a platform contract mount");
   const network = grant.network ?? options.network ?? "none";
   // DeepSeek's Node fetch needs an explicit switch to use the managed proxy.
-  const configured = image && network === "egress" && relay && basename(argv[0] ?? "") === "deepseek-harness"
+  const configured = image && network === "egress" && relay && ["deepseek-harness", "dsh-acp", "dsh"].includes(basename(argv[0] ?? ""))
     ? { ...options.env, NODE_USE_ENV_PROXY: "1" }
     : options.env;
   if (network !== "none" && network !== "egress" && network !== "bridge") throw new Error("Harness network must be none, egress, or bridge");
@@ -975,7 +958,7 @@ export async function spawnOfficialProcess(
   const checkpointScope = options.deepSeekOperatorCheckpoint;
   const localCheckpoint = checkpointScope && supportsContainerMounts() ? checkpointScope : undefined;
   if ((checkpointScope?.engineId || checkpointScope?.handoff) && !localCheckpoint) throw new Error("operator-session-engine-unavailable");
-  if (localCheckpoint && (!image || options.trustedForeman || basename(argv[0] ?? "") !== "deepseek-harness")) {
+  if (localCheckpoint && (!image || options.trustedForeman || !["deepseek-harness", "dsh-acp", "dsh"].includes(basename(argv[0] ?? "")))) {
     throw new Error("Invalid DeepSeek Operator session storage scope");
   }
   let temporaryConfig: TemporaryHarnessConfig | undefined;
@@ -1025,7 +1008,8 @@ export async function spawnOfficialProcess(
     const claude = !image && process.platform === "win32" && command[0] === "claude"
       ? windowsClaudeExecutable(Bun.which("claude"))
       : undefined;
-    const launch = claude ? [claude, ...command.slice(1)] : windowsHarnessCommand(command, env, image);
+    const launch = !image && options.localLaunch ? [...options.localLaunch, ...argv.slice(1)]
+      : claude ? [claude, ...command.slice(1)] : windowsHarnessCommand(command, env, image);
     await checkpoint?.beforeLaunch(engine, env);
     const child = bun.spawn(launch, { cwd: options.cwd, env, stdout: options.stdout, stdin: options.stdin ?? "ignore", stderr: "pipe" });
     let cleanup: Promise<void> | undefined;
