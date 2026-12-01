@@ -421,6 +421,14 @@ bindings 的输入文件格式为 `{resources: {key: {kind, fingerprint, ref?, s
 
 买方配置资源后，可以在 Web 启动验收运行，或执行 `factory business accept ID --bindings FILE`。绑定文件用 `run_key` 标识一次验收运行。Registry 业务可以指定买方 `registry_root` 绝对路径和 `kernel_inputs` 端口物料。普通业务可以用 `inputs` 提供买方物料引用。重复提交同一运行键返回同一次尝试。
 
+编排页面的多选导出使用 `mao.business-bundle/1`。工厂拓扑中的工作区节点可以通过 Shift 选择后合并为一个 ZIP 包。包内的 `systems/` 文件继续使用 `mao.business-system/1`，`manifest.json` 记录每个成员的来源标识、成员类型、摘要和大小，并在 `blobs/` 中对共享 CAS 文件去重。Registry 产线投影使用 `registry_line` 成员类型，导入时重建为待验收的业务系统包装，以便在买方 MAO 中独立配置和运行。
+
+Bundle 的 `protection` 仍使用 `mode: plaintext` 与 `envelope: portable`。读取方先完整校验 ZIP、manifest、成员文档、CAS 闭包和摘要，再执行任何安装。未知 envelope、加密条目、重复路径、路径穿越和超出归档上限的包必须拒绝。未来加解密、授权密钥和并发额度继续通过 protection 扩展实现。
+
+导出清洗器统一处理业务定义、Graph、Operator 文本、运行摘要和连接器配置中的敏感字段、内嵌凭据语法、授权 URL、主机路径和已配置密钥值。已知密钥出现在 JSON 或 CAS 文件时终止导出。导入只创建买方 Vault 引用，密钥值、卖方运行队列、会话和容器状态不进入包。
+
+Bundle 导入建立一个安装实例。所有成员在同一事务中校验和创建，任一成员失败时整体回滚。项目密钥、Operator Harness 与模型、Registry、连接器和输入物料配置完成后执行整包验收，只有全部成员验收成功才开放排产和连接。安装实例在正式业务运行开始前支持回退，回退会归档并隐藏本次导入的成员，保留审计记录，并将不再引用的 CAS 对象交给垃圾回收器。
+
 买方运行器执行所选业务图。Registry 验收使用冻结的产线和物料 Gate，以 dry-run 验证 Sink。等待期间，普通开单和恢复的连接保持停用。用相同绑定复查验收，平台核对运行终态、工位、运行配置和买方资源，持久记录验收 Run ID，再开放排产和原先启用的连接。失败尝试保留运行记录，使用新运行键重新启动验收。M16 的披露审核、授权与契约验收使用以下规范。
 
 Bun 导出从所选工厂的 CAS 读取引用文件。CAS 目录、摘要目录及摘要分桶都必须是实际目录。遇到通过符号链接或目录联接点提供的路径时，导出失败并清理本次临时目录。

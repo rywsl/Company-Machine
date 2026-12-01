@@ -1,18 +1,12 @@
 import type { SqliteStore } from "./db";
 import type { Artifact, BusinessConversion, BusinessSystem, ProjectSourceKind } from "./models";
 import { projectCredentialName } from "./operator";
+import { LOCAL_PATH, REDACTED, sanitizePortableText, sensitiveKey } from "./portable-sanitizer";
 
 type Json = Record<string, unknown>;
 type Rewrite = (value: unknown) => string | undefined;
 type GraphValidator = (graph: unknown) => string | undefined;
 const SCHEMA = "mao.business-system/1";
-const REDACTED = "[REDACTED]";
-const LOCAL_PATH = "[LOCAL_PATH]";
-const SENSITIVE = /^(?:api[_-]?key|(?:access|refresh|auth)[_-]?token|token|password|passwd|secret(?:s|[_-]?(?:value|ref|key))?|authorization|credentials?|cookie|vault[_-]?ref|local[_-]?folder|host[_-]?path|cwd|workspace(?:[_-]?(?:path|root))?|session[_-]?id)$/i;
-const SECRET_FIELD_SUFFIX = /(?:[_-](?:api[_-]?key|password|secret|access[_-]?key|token)|[_-]secret[_-]access[_-]key)$/i;
-const PRIVATE_TEXT = /\b(api[_-]?key|secret|token|password|authorization|cookie)(\s*[:=]\s*)(?:(?:bearer|basic)\s+)?(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi;
-const ADDRESS = /[a-z][a-z\d+.-]*:\/\/[^\s<>"']+|(?<![\w:/])(?:[a-z]:[\\/]|\\\\|\/(?!\/))[^\s<>"']*/gi;
-const sensitiveKey = (key: string) => SENSITIVE.test(key) || SECRET_FIELD_SUFFIX.test(key);
 
 function object(value: unknown): Json | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Json : undefined;
@@ -32,30 +26,9 @@ function rows(value: unknown, field: string): Json[] {
   return value as Json[];
 }
 
-function uri(value: string): string {
-  if (/^(?:file|vault|secret):\/\//i.test(value)) return value.startsWith("file:") ? LOCAL_PATH : REDACTED;
-  if (/^(?:cas|artifact|material|intake|project|unit|source|record):\/\//i.test(value)) return value;
-  if (!/^[a-z][a-z\d+.-]*:\/\//i.test(value)) return value;
-  try {
-    const parsed = new URL(value);
-    let changed = false;
-    if (parsed.password || (/^https?:$/.test(parsed.protocol) && parsed.username)) {
-      parsed.username = "";
-      parsed.password = "";
-      changed = true;
-    }
-    const keys: string[] = [];
-    parsed.searchParams.forEach((_value, key) => { if (sensitiveKey(key)) keys.push(key); });
-    for (const key of keys) { parsed.searchParams.delete(key); changed = true; }
-    return changed ? parsed.toString() : value;
-  } catch { return REDACTED; }
-}
-
 function text(value: unknown, secrets: readonly string[]): string | undefined {
   if (typeof value !== "string") return undefined;
-  const scrubbed = value.replace(PRIVATE_TEXT, "$1$2" + REDACTED).replace(ADDRESS, (token) =>
-    /^(?:[a-z][a-z\d+.-]*):\/\//i.test(token) ? uri(token) : LOCAL_PATH);
-  return secrets.reduce((current, secret) => current.replaceAll(secret, REDACTED), scrubbed);
+  return sanitizePortableText(value, secrets);
 }
 
 function portable(value: unknown, clean: Rewrite, key = ""): unknown {

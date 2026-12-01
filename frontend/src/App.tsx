@@ -50,7 +50,7 @@ import {
 import { OperatorBindingForm } from "./OperatorBindingForm";
 import { WorkareaConversions } from "./WorkareaConversions";
 import { WorkareaGraphReleases, type GraphCanvasEditor } from "./WorkareaGraphReleases";
-import { BusinessPackageExport, BusinessPackagePanel } from "./WorkareaBusinessPackage";
+import { BusinessBundleExport, BusinessPackageExport, BusinessPackagePanel } from "./WorkareaBusinessPackage";
 import { describeOperatorHarnessMismatch, operatorHarnessMismatch } from "./operator-harness";
 import { ForemanCopilotDock } from "./components/ForemanCopilotDock";
 import { ActionCardModal } from "./components/ActionCardModal";
@@ -826,6 +826,9 @@ function CanvasView({
   layout,
   onLayout,
   onSelect,
+  selectedNodeIds,
+  onToggleSelection,
+  onSetSelection,
   onOpenWorkarea,
   editor,
 }: {
@@ -833,15 +836,19 @@ function CanvasView({
   layout: LayoutState;
   onLayout: (graph: Graph, nodes: FlowNode[], viewport: Viewport) => void;
   onSelect: (node: GraphNode | null) => void;
+  selectedNodeIds: string[];
+  onToggleSelection: (node: GraphNode) => void;
+  onSetSelection: (node: GraphNode | null) => void;
   onOpenWorkarea: (id: string) => void;
   editor?: GraphCanvasEditor;
 }): ReactElement {
   const saved = graphLayout(layout, graph);
-  const [nodes, setNodes] = useState<FlowNode[]>(() => makeFlowNodes(graph, layout));
+  const selection = useMemo(() => new Set(selectedNodeIds), [selectedNodeIds]);
+  const [nodes, setNodes] = useState<FlowNode[]>(() => makeFlowNodes(graph, layout).map((node) => ({ ...node, selected: selection.has(node.id) })));
   const [flow, setFlow] = useState<ReactFlowInstance<FlowNode, Edge> | null>(null);
   useEffect(() => {
-    setNodes(makeFlowNodes(graph, layout));
-  }, [graph, layout]);
+    setNodes(makeFlowNodes(graph, layout).map((node) => ({ ...node, selected: selection.has(node.id) })));
+  }, [graph, layout, selection]);
   const edges = useMemo(() => makeFlowEdges(graph), [graph]);
   const handleNodesChange: OnNodesChange<FlowNode> = useCallback((changes) => {
     setNodes((current) => changes.applyTo(current));
@@ -855,7 +862,17 @@ function CanvasView({
     },
     [graph, nodes, onLayout],
   );
-  const handleNodeClick = useCallback((_: React.MouseEvent, node: FlowNode) => onSelect(node.data.source), [onSelect]);
+  const handleNodeClick = useCallback((event: React.MouseEvent, node: FlowNode) => {
+    if (graph.scope === "factory" && node.data.source.type === "workarea") {
+      if (event.shiftKey) {
+        onToggleSelection(node.data.source);
+        onSelect(null);
+        return;
+      }
+      onSetSelection(node.data.source);
+    }
+    onSelect(node.data.source);
+  }, [graph.scope, onSelect, onSetSelection, onToggleSelection]);
   const handleNodeDoubleClick = useCallback(
     (_: React.MouseEvent, node: FlowNode) => {
       if (graph.scope === "factory" && node.data.source.type === "workarea") onOpenWorkarea(node.id);
@@ -909,6 +926,8 @@ function CanvasView({
             onReconnect={editor && ((edge, connection) => editor.onReconnect(edge.id, connection))}
             panOnDrag
             selectionOnDrag={false}
+            selectionKeyCode="Shift"
+            multiSelectionKeyCode="Shift"
             zoomOnScroll
             zoomOnPinch
             zoomOnDoubleClick={false}
@@ -2395,6 +2414,7 @@ function ComposePage({
   scope,
   layout,
   selected,
+  selectedNodeIds,
   onAskForeman,
   runRevision,
   harnessConfigRole,
@@ -2402,6 +2422,9 @@ function ComposePage({
   onBack,
   onLayout,
   onSelect,
+  onToggleFactoryNode,
+  onSetFactorySelection,
+  onClearFactorySelection,
   onOpenWorkarea,
   onConfigureForeman,
   onConfigureOperator,
@@ -2422,6 +2445,7 @@ function ComposePage({
   scope: Scope;
   layout: LayoutState;
   selected: GraphNode | null;
+  selectedNodeIds: string[];
   onAskForeman: (ref: ContextReference) => void;
   runRevision: number;
   harnessConfigRole: "operator" | "foreman" | null;
@@ -2429,6 +2453,9 @@ function ComposePage({
   onBack: () => void;
   onLayout: (graph: Graph, nodes: FlowNode[], viewport: Viewport) => void;
   onSelect: (node: GraphNode | null) => void;
+  onToggleFactoryNode: (node: GraphNode) => void;
+  onSetFactorySelection: (node: GraphNode | null) => void;
+  onClearFactorySelection: () => void;
   onOpenWorkarea: (id: string) => void;
   onConfigureForeman: () => void;
   onConfigureOperator: (runtime?: string) => void;
@@ -2453,6 +2480,14 @@ function ComposePage({
       )
     : [];
 
+  const selectedTargets = selectedNodeIds.flatMap((id) => {
+    const node = graph.nodes.find((item) => item.id === id);
+    if (!node || node.type !== "workarea") return [];
+    const projection = String(node.metadata?.projection ?? "");
+    const kind = projection === "web_read_model.registry_line" || Boolean(node.metadata?.line) ? "registry_line" : "business_system";
+    return [{ id: node.id, kind, label: node.label }];
+  });
+
   const renderPage = (releaseControls?: ReactNode, editor?: GraphCanvasEditor) => (
     <section className={`compose-page ${scope === "factory" ? "factory-compose-page" : "workarea-compose-page"}`}>
       <div className="compose-head">
@@ -2462,6 +2497,13 @@ function ComposePage({
           <p className="compose-head-context" title="当前工作区拓扑与运行状态">{scope === "factory" ? "工厂拓扑" : graph.title}</p>
         </div>
         <div className="compose-actions">
+          {scope === "factory" && selectedTargets.length > 0 && (
+            <>
+              <span className="row-state good">已选 {selectedTargets.length} 个厂区</span>
+              <BusinessBundleExport targets={selectedTargets} />
+              <button type="button" className="text-button" onClick={onClearFactorySelection}>清空选择</button>
+            </>
+          )}
           {scope === "workarea" && (
             <button className="secondary-button" onClick={onBack}>
               ← 返回工厂
@@ -2539,6 +2581,9 @@ function ComposePage({
           layout={layout}
           onLayout={onLayout}
           onSelect={onSelect}
+            selectedNodeIds={selectedNodeIds}
+            onToggleSelection={onToggleFactoryNode}
+            onSetSelection={onSetFactorySelection}
           onOpenWorkarea={onOpenWorkarea}
           editor={editor}
         />
@@ -3902,6 +3947,7 @@ export function App(): ReactElement {
   const [workarea, setWorkarea] = useState<string | null>(null);
   const [workareaGraph, setWorkareaGraph] = useState<Graph | null>(null);
   const [selected, setSelected] = useState<GraphNode | null>(null);
+  const [selectedFactoryNodeIds, setSelectedFactoryNodeIds] = useState<string[]>([]);
   const [layout, setLayout] = useState<LayoutState>(initialLayout.current);
   const [theme, setTheme] = useState<ThemeMode>(initialLayout.current.theme ?? "light");
   const [locale, setLocale] = useState<Locale>((initialLayout.current.uiLocale ?? "zh-CN") as Locale);
@@ -4413,6 +4459,7 @@ export function App(): ReactElement {
   const clearScopedSelection = () => {
     setWorkareaGraph(null);
     setSelected(null);
+    setSelectedFactoryNodeIds([]);
     setPackagePanel(null);
     setActiveAsset(null);
     setActiveSecret(null);
@@ -4454,6 +4501,13 @@ export function App(): ReactElement {
     setWorkarea(id);
     setError("");
   };
+
+  const toggleFactoryNode = useCallback((node: GraphNode) => {
+    setSelectedFactoryNodeIds((current) => current.includes(node.id) ? current.filter((id) => id !== node.id) : [...current, node.id]);
+  }, []);
+  const setFactorySelection = useCallback((node: GraphNode | null) => {
+    setSelectedFactoryNodeIds(node ? [node.id] : []);
+  }, []);
 
   const openForemanConfig = () => {
     setPage("compose");
@@ -4674,6 +4728,7 @@ export function App(): ReactElement {
             scope={scope}
             layout={layout}
             selected={selectedNode}
+            selectedNodeIds={selectedFactoryNodeIds}
             onAskForeman={handleAskForeman}
             runRevision={runRevision}
             harnessConfigRole={harnessConfigRole}
@@ -4681,6 +4736,9 @@ export function App(): ReactElement {
             onBack={returnFactory}
             onLayout={updateGraphLayout}
             onSelect={setSelected}
+            onToggleFactoryNode={toggleFactoryNode}
+            onSetFactorySelection={setFactorySelection}
+            onClearFactorySelection={() => setSelectedFactoryNodeIds([])}
             onOpenWorkarea={openWorkarea}
             onConfigureForeman={openForemanConfig}
             onConfigureOperator={openOperatorConfig}
@@ -4814,10 +4872,15 @@ export function App(): ReactElement {
           onOpenSecrets={() =>
             setActiveSecret(bootstrap?.secrets.find((item) => !item.configured) ?? bootstrap?.secrets[0] ?? null)
           }
+          onOpenWorkarea={openWorkarea}
           onClose={() => setPackagePanel(null)}
-          onImported={(id) => {
-            setPackagePanel(null);
-            openWorkarea(id);
+          onImported={(installation) => {
+            void retry();
+            if (!installation.installationId) {
+              const id = installation.members[0]?.id;
+              setPackagePanel(null);
+              if (id) openWorkarea(id);
+            }
           }}
           onAccepted={() => {
             setWorkareaRevision((revision) => revision + 1);

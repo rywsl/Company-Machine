@@ -525,6 +525,35 @@ export interface BusinessSystemDetail {
   materials?: AssetRecord[];
 }
 
+export type BusinessBundleTargetKind = "business_system" | "registry_line" | string;
+
+export interface BusinessBundleTarget {
+  id: string;
+  kind: BusinessBundleTargetKind;
+  label?: string;
+}
+
+export interface BusinessBundleMember {
+  id: string;
+  name: string;
+  sourceId?: string;
+  sourceKind?: BusinessBundleTargetKind;
+  state?: string;
+  missing?: string[];
+  projectIds?: string[];
+  unitIds?: string[];
+  acceptanceRunId?: string;
+  runStatus?: string;
+}
+
+export interface BusinessBundleInstallation {
+  installationId: string;
+  state: "needs_acceptance" | "configuring" | "accepting" | "accepted" | "failed" | "rolled_back" | string;
+  members: BusinessBundleMember[];
+  rollbackAvailable?: boolean;
+  message?: string;
+}
+
 export interface HiddenWorkarea {
   id: string;
   name: string;
@@ -535,7 +564,12 @@ export interface HiddenWorkarea {
 
 export interface Bootstrap {
   version: string;
-  businessPackages?: { import: boolean; export: string[]; accept: string[] };
+  businessPackages?: {
+    import: boolean;
+    export: string[];
+    accept: string[];
+    exportTargets?: BusinessBundleTarget[];
+  };
   eventCursor?: number;
   pendingForemanReplies?: Record<string, string>;
   foremanTurns?: ForemanTurn[];
