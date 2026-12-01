@@ -25,6 +25,7 @@ import type {
   SecretRecord,
 } from "../types";
 import { AskForemanButton } from "./ReferenceChipBar";
+import { LoadingIndicator } from "./LoadingIndicator";
 
 const DELIVERY_EVENTS = [
   { id: "run.completed", label: "运行完成" },
@@ -59,6 +60,7 @@ export function WorkareaIntegrations({
   const [creatingWebhook, setCreatingWebhook] = useState(false);
   const [message, setMessage] = useState("");
   const [readMessage, setReadMessage] = useState("");
+  const [loading, setLoading] = useState(false);
 
   // Ingress creation form
   const [routeProjectId, setRouteProjectId] = useState("");
@@ -75,6 +77,7 @@ export function WorkareaIntegrations({
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
+    setLoading(true);
     void Promise.allSettled([
       getBusinessSystem(businessSystemId, signal),
       getIngressRoutes(businessSystemId, signal),
@@ -94,6 +97,7 @@ export function WorkareaIntegrations({
       if (nextWebhooks.status === "fulfilled") setWebhooks(nextWebhooks.value);
       if (nextDeliveries.status === "fulfilled") setDeliveries(nextDeliveries.value);
       setReadMessage(results.some((result) => result.status === "rejected") ? "部分集成数据暂时无法读取。" : "");
+      setLoading(false);
     });
     return () => controller.abort();
   }, [businessSystemId, revision, refreshRevision]);
@@ -191,6 +195,7 @@ export function WorkareaIntegrations({
         </div>
       </div>
       <p className="field-hint">将外部 Webhook 接入产线触发运行，或将产线封存产物签名投递到下游系统。</p>
+      {loading && <LoadingIndicator label="正在读取集成数据…" />}
       <small className="field-hint inline-save-status" role="status" title={notice}>{notice}</small>
 
       <details className="detail-collapse" open>

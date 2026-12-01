@@ -59,6 +59,7 @@ import { AskForemanButton } from "./components/ReferenceChipBar";
 import { SettingsPage } from "./components/SettingsPage";
 import { ReadonlyMonacoEditor } from "./components/ReadonlyMonacoEditor";
 import { WorkareaIntegrations } from "./components/WorkareaIntegrations";
+import { LoadingIndicator } from "./components/LoadingIndicator";
 import type {
   AssetPageData,
   AssetRecord,
@@ -1577,9 +1578,11 @@ function BusinessRunDetails({
 }): ReactElement {
   const [details, setDetails] = useState<BusinessRun>();
   const [error, setError] = useState("");
+  const [loading, setLoading] = useState(false);
   const latest = details ?? run;
   const refresh = useCallback(
     async (signal?: AbortSignal) => {
+      setLoading(true);
       try {
         const next = await getBusinessRun(run.id, signal);
         if (signal?.aborted) return;
@@ -1587,6 +1590,8 @@ function BusinessRunDetails({
         setError("");
       } catch (cause) {
         if (!signal?.aborted) setError(cause instanceof Error ? cause.message : "无法读取运行详情");
+      } finally {
+        if (!signal?.aborted) setLoading(false);
       }
     },
     [run.id],
@@ -1664,7 +1669,7 @@ function BusinessRunDetails({
           </button>
         </div>
       )}
-      {!latest.units && !error && <p role="status">正在读取运行单元…</p>}
+      {loading && <LoadingIndicator label="正在读取运行详情…" />}
       {latest.units?.map((unit) => {
         const unitKind = unit.unitId.endsWith(":operator") ? "Operator" : unit.unitId.endsWith(":machine") ? "Machine" : "业务工位";
         const activity = unit.status === "running" ? "正在执行" : unit.status === "queued" ? "等待调度" : unit.status === "waiting_resources" ? "等待资源" : unit.status === "completed" ? "已完成" : unit.status === "failed" ? "执行失败" : unit.status === "blocked" ? "已阻塞" : unit.status;
@@ -1767,7 +1772,7 @@ function JsonInputPreview({ asset }: { asset: AssetRecord }): ReactElement {
 
   if (!file) return <div className="material-preview-note">未发现 JSON 文件</div>;
   if (!file.download || !artifactFileDownload.test(file.download)) return <div className="material-preview-note">JSON 文件尚未提供可读取地址</div>;
-  if (state.status === "loading") return <div className="material-preview-note">正在读取结构化字段…</div>;
+  if (state.status === "loading") return <LoadingIndicator label="正在读取结构化字段…" />;
   if (state.status === "error") return <div className="material-preview-note bad">{state.message}</div>;
   if (state.status !== "ready") return <div className="material-preview-note">等待读取结构化字段</div>;
 
@@ -1962,6 +1967,7 @@ function BusinessRunsPanel({
 
       {expanded && (
         <div className="business-runs-content" role="region" aria-label="业务运行记录" tabIndex={0}>
+          {loading && <LoadingIndicator label="正在读取运行记录…" />}
           {materials.length > 0 && (
             <details className="detail-collapse business-run-inputs">
               <summary>选择输入物料{selectedInputs.length ? ` · 已选 ${selectedInputs.length} 项` : ""}</summary>
@@ -2773,11 +2779,13 @@ function AssetsPage({
   onOpen,
   onAskForeman,
   scope,
+  refreshing,
 }: {
   bootstrap: Bootstrap;
   onOpen: (asset: AssetRecord) => void;
   onAskForeman: (ref: ContextReference) => void;
   scope?: WebScope;
+  refreshing: boolean;
 }): ReactElement {
   const latestPage: AssetPageData = {
     items: bootstrap.assets,
@@ -2891,7 +2899,8 @@ function AssetsPage({
           {failed && <span role="status">读取失败，请重试。</span>}
         </nav>
       )}
-      <div className="panel list-panel" aria-busy={pending}>
+      <div className="panel list-panel" aria-busy={pending || (refreshing && !browsedPage)}>
+        {(pending || (refreshing && !browsedPage)) && <LoadingIndicator label="正在读取资产…" />}
         <div className="list-head">
           <span>资产</span>
           <span>来源</span>
@@ -2955,12 +2964,16 @@ function LogsPage({
   const [history, setHistory] = useState<LogPageData[]>([]);
   const [pending, setPending] = useState(false);
   const [failed, setFailed] = useState(false);
+  const pageRequest = useRef<AbortController | null>(null);
+  const lastRequest = useRef<{ cursor?: string; direction: "older" | "newer"; record: boolean }>({ direction: "older", record: false });
 
   const loadPage = (cursor?: string, direction: "older" | "newer" = "older", record = true) => {
-    if (pending) return;
+    pageRequest.current?.abort();
+    lastRequest.current = { cursor, direction, record };
     setPending(true);
     setFailed(false);
     const controller = new AbortController();
+    pageRequest.current = controller;
     void getLogsPage({ cursor, direction, category, signal: controller.signal, scope })
       .then((page) => {
         if (controller.signal.aborted) return;
@@ -2976,19 +2989,19 @@ function LogsPage({
   };
 
   useEffect(() => {
-    setPageData({ items: logs, olderCursor: null, newerCursor: null });
-    setHistory([]);
-  }, [scope?.business_system_id, scope?.project_id]);
-
-  useEffect(() => {
     setCategory(initialCategory);
   }, [initialCategory]);
 
   useEffect(() => {
+    setPageData({ items: [], olderCursor: null, newerCursor: null });
+  }, [scope?.business_system_id, scope?.project_id]);
+
+  useEffect(() => {
+    setHistory([]);
     loadPage();
-    // Category changes intentionally request the first server page.
+    return () => pageRequest.current?.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [category]);
+  }, [category, scope?.business_system_id, scope?.project_id]);
 
   const pageLogs = useMemo(() => pageData.items.slice().reverse(), [pageData.items]);
   const changeCategory = (next: typeof category) => {
@@ -3019,6 +3032,8 @@ function LogsPage({
       </div>
       <div className="log-layout">
         <div className="panel list-panel log-list" aria-busy={pending}>
+          {pending && <LoadingIndicator label="正在读取日志…" />}
+          {failed && <div className="context-note" role="status">读取失败，请重试。 <button type="button" className="text-button" onClick={() => { const request = lastRequest.current; loadPage(request.cursor, request.direction, request.record); }}>重试</button></div>}
           {pageLogs.length ? (
             pageLogs
               .map((item, index) => (
@@ -3032,14 +3047,13 @@ function LogsPage({
                   <b>›</b>
                 </button>
               ))
-          ) : (
+          ) : !pending && !failed ? (
             <EmptyState text="还没有事件记录。" />
-          )}
+          ) : null}
           {(pageData.olderCursor || history.length > 0) && <nav className="log-pagination" aria-label="日志分页">
             {history.length > 0 && <button type="button" className="secondary-button" disabled={pending} onClick={() => { const previous = history.at(-1); setHistory((current) => current.slice(0, -1)); if (previous) setPageData(previous); }}>上一页</button>}
             {pageData.olderCursor && <button type="button" className="primary-button" disabled={pending} onClick={() => loadPage(pageData.olderCursor ?? undefined, "older")}>{pending ? "读取中…" : "下一页"}</button>}
             {history.length > 0 && <button type="button" className="text-button" disabled={pending} onClick={returnLatest}>返回最新</button>}
-            {failed && <span role="status">读取失败，请重试。</span>}
           </nav>}
         </div>
         {active ? (
@@ -3506,7 +3520,7 @@ function AssetFilePreview({ file, name, url, mediaType, relatedFiles: relatedFil
             </header>
             <div className="asset-preview-modal-body">
               {error && <div className="context-note" role="status">{error}</div>}
-              {!error && loading && <div className="asset-preview-loading">正在读取文件…</div>}
+              {!error && loading && <LoadingIndicator label="正在读取文件…" />}
               {!error && !loading && (
                 <div className={`asset-preview-surface asset-preview-surface-${kind}`}>
                   {kind === "text" && <pre className="asset-preview-text">{text || "文件为空"}</pre>}
@@ -3970,6 +3984,7 @@ export function App(): ReactElement {
   const [runRevision, setRunRevision] = useState(0);
   const [conversionRevision, setConversionRevision] = useState(0);
   const [assetRevision, setAssetRevision] = useState(0);
+  const [assetsRefreshing, setAssetsRefreshing] = useState(false);
   const activeWorkarea = useRef<string | null>(null);
   const bootstrapRequest = useRef<AbortController | null>(null);
   const logCursor = useRef<number | undefined>(undefined);
@@ -4401,6 +4416,7 @@ export function App(): ReactElement {
     if (!assetRevision || eventStart?.scopeKey !== scopeKey) return;
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
+      setAssetsRefreshing(true);
       void getAssetsPage({ signal: controller.signal, scope: activeWebScope() })
         .then(({ items, total, olderCursor }) => {
           if (controller.signal.aborted) return;
@@ -4417,11 +4433,12 @@ export function App(): ReactElement {
         })
         .catch(() => {
           // Keep the previous page while a later event or retry refreshes the registry.
-        });
+        }).finally(() => { if (!controller.signal.aborted) setAssetsRefreshing(false); });
     }, 75);
     return () => {
       window.clearTimeout(timer);
       controller.abort();
+      setAssetsRefreshing(false);
     };
   }, [activeWebScope, assetRevision, eventStart, scopeKey]);
 
@@ -4799,6 +4816,7 @@ export function App(): ReactElement {
           <AssetsPage
             key={scopeKey}
             bootstrap={bootstrap}
+            refreshing={assetsRefreshing}
             scope={activeWebScope()}
             onOpen={setActiveAsset}
             onAskForeman={handleAskForeman}
@@ -4807,7 +4825,7 @@ export function App(): ReactElement {
         {page === "logs" && scopeReady && bootstrap && (
           <LogsPage logs={bootstrap.logs} scope={activeWebScope()} initialCategory={logCategory} active={activeLog} onOpen={setActiveLog} onAskForeman={handleAskForeman} />
         )}
-        {!error && (!bootstrap || (page !== "compose" && !scopeReady) || (page === "compose" && !activeGraph)) && <EmptyState text="正在读取当前范围…" />}
+        {!error && (!bootstrap || (page !== "compose" && !scopeReady) || (page === "compose" && !activeGraph)) && <LoadingIndicator label="正在读取当前范围…" />}
       </main>
 
       {/* Persistent Foreman Copilot Drawer shared by the dashboard and compose pages */}
