@@ -1031,13 +1031,13 @@ button:disabled {
 .mao-right {
   right: 14px;
 }
-.mao-float i {
+.mao-cat {
   position: absolute;
-  bottom: 8px;
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: var(--blue);
+  bottom: 5px;
+  width: 12px;
+  height: 12px;
+  fill: var(--blue);
+  pointer-events: none;
 }
 .mao-badge {
   position: absolute;
