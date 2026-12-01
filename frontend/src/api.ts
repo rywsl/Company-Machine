@@ -535,6 +535,7 @@ export function subscribeToEvents(
   onError?: (detail?: { fatal?: boolean; status?: number }) => void,
   cursor?: string,
   scope?: WebScope,
+  onOpen?: () => void,
 ): () => void {
   const controller = new AbortController();
   let closed = false;
@@ -569,6 +570,7 @@ export function subscribeToEvents(
     const query = `?cursor=${encodeURIComponent(nextCursor ?? "0")}${scopeQuery(scope)}`;
     void fetch(`/api/v1/events${query}`, { headers: { ...authHeaders(), Accept: "text/event-stream" }, signal: controller.signal }).then(async (response) => {
       if (!response.ok || !response.body) {
+        await response.body?.cancel();
         const clientError = response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429;
         if (clientError) {
           onError?.({ fatal: true, status: response.status });
@@ -576,10 +578,17 @@ export function subscribeToEvents(
         }
         throw new Error(`event stream failed: ${response.status}`);
       }
+      if (closed || !/^text\/event-stream(?:\s*;|$)/i.test(response.headers.get("content-type") ?? "")) {
+        await response.body.cancel();
+        if (closed) return;
+        throw new Error("invalid event stream content type");
+      }
       const reader = response.body.getReader();
+      const openedAt = performance.now();
       const decoder = new TextDecoder();
       let pending = "";
       try {
+        onOpen?.();
         while (!closed) {
           const chunk = await reader.read();
           if (chunk.done) break;
@@ -588,13 +597,11 @@ export function subscribeToEvents(
           pending = frames.pop() ?? "";
           for (const frame of frames) parse(frame);
         }
-        pending += decoder.decode();
-        if (pending.trim()) parse(pending);
-        if (!closed) {
-          onError?.();
-          scheduleRetry();
-        }
-      } finally { reader.releaseLock(); }
+        if (!closed) throw new Error("event stream closed");
+      } finally {
+        if (performance.now() - openedAt >= 10_000) retryDelayMs = 1_000;
+        reader.releaseLock();
+      }
     }).catch(() => {
       if (!closed) {
         onError?.();

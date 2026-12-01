@@ -10,6 +10,9 @@
     linear-gradient(180deg, #f5f8fb 0%, #eef2f6 100%);
   --bg-canvas: #e9eff4;
   --bg-surface: rgba(255, 255, 255, 0.88);
+  --bg-glass: rgba(255, 255, 255, 0.22);
+  --bg-glass-raised: rgba(249, 252, 255, 0.58);
+  --bg-glass-inset: rgba(255, 255, 255, 0.44);
   --bg-surface-strong: #ffffff;
   --bg-surface-subtle: #f6f9fc;
   --bg-elevated: rgba(252, 254, 255, 0.96);
@@ -81,6 +84,9 @@
     linear-gradient(180deg, #0b1117 0%, #080c11 100%);
   --bg-canvas: #070b0f;
   --bg-surface: rgba(18, 25, 33, 0.88);
+  --bg-glass: rgba(18, 25, 33, 0.28);
+  --bg-glass-raised: rgba(17, 25, 34, 0.66);
+  --bg-glass-inset: rgba(36, 50, 64, 0.40);
   --bg-surface-strong: #151e28;
   --bg-surface-subtle: #10171f;
   --bg-elevated: rgba(21, 30, 40, 0.95);

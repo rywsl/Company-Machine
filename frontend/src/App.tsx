@@ -1003,7 +1003,6 @@ function emptyHarnessForm(
 }
 
 function HarnessConfigPanel({
-  open,
   role,
   bootstrap,
   initialRuntime,
@@ -1011,7 +1010,6 @@ function HarnessConfigPanel({
   onSaved,
   onAskForeman,
 }: {
-  open: boolean;
   role: string;
   bootstrap: Bootstrap;
   initialRuntime?: string;
@@ -1025,18 +1023,23 @@ function HarnessConfigPanel({
   );
   const runtimes = bootstrap.harnesses.filter(item => item.enabled && item.roles?.includes(role));
   const localRuntimes = runtimes.filter(item => item.execution_scope === "local");
-  const [selectedProfile, setSelectedProfile] = useState("");
-  const [selectedPresetId, setSelectedPresetId] = useState("");
-  const [localMode, setLocalMode] = useState(false);
+  const initialProfile = profiles.find((item) => item.runtime === initialRuntime) ?? profiles[0];
+  const initialRuntimeId = initialRuntime ?? runtimes[0]?.id ?? "";
+  const [selectedProfile, setSelectedProfile] = useState(initialProfile?.id ?? "");
+  const [selectedPresetId, setSelectedPresetId] = useState(initialProfile?.id ?? "");
+  const [localMode, setLocalMode] = useState(() => initialProfile
+    ? initialProfile.execution_mode === "native_host"
+    : runtimes.find((item) => item.id === initialRuntimeId)?.execution_scope === "local");
   const sharedProfile = role === "operator" ? bootstrap.foreman.profile : undefined;
-  const [form, setForm] = useState<HarnessForm>(() =>
-    emptyHarnessForm(role, initialRuntime ?? runtimes[0]?.id ?? "", undefined, sharedProfile, bootstrap.trusted_foreman_image?.image ?? undefined),
-  );
+  const [form, setForm] = useState<HarnessForm>(() => {
+    const next = emptyHarnessForm(role, initialRuntimeId, initialProfile, sharedProfile, bootstrap.trusted_foreman_image?.image ?? undefined);
+    return localMode ? { ...next, execution_mode: "native_host", image: "", model: next.model || "default" } : next;
+  });
   const [saving, setSaving] = useState(false);
   const [checking, setChecking] = useState(false);
   const [message, setMessage] = useState("");
-  const [savedProfile, setSavedProfile] = useState<HarnessProfile | null>(null);
-  const [apiKeySource, setApiKeySource] = useState("");
+  const [savedProfile, setSavedProfile] = useState<HarnessProfile | null>(initialProfile ?? null);
+  const [apiKeySource, setApiKeySource] = useState(initialProfile?.api_key_configured ? initialProfile.id : "");
   const [newVaultKey, setNewVaultKey] = useState("");
   const [catalog, setCatalog] = useState<ModelCatalog | null>(null);
   const [discoveringModels, setDiscoveringModels] = useState(false);
@@ -1050,24 +1053,6 @@ function HarnessConfigPanel({
       : savedProfile?.verification;
 
   useEffect(() => {
-    if (!open) return;
-    const current = profiles.find((item) => item.runtime === initialRuntime) ?? profiles[0];
-    setSelectedProfile(current?.id ?? "");
-    setSelectedPresetId(current?.id ?? "");
-    setSavedProfile(current ?? null);
-    const next = emptyHarnessForm(role, initialRuntime ?? runtimes[0]?.id ?? "", current, sharedProfile, bootstrap.trusted_foreman_image?.image ?? undefined);
-    const local = current ? current.execution_mode === "native_host" : runtimes.find(h => h.id === next.runtime)?.execution_scope === "local";
-    setForm(local ? { ...next, execution_mode: "native_host", image: "", model: next.model || "default" } : next);
-    setLocalMode(local);
-    setApiKeySource(current?.api_key_configured ? current.id : "");
-    setNewVaultKey("");
-    setMessage("");
-    setCatalog(null);
-    setModelPickerOpen(false);
-    setModelQuery("");
-  }, [open, role, initialRuntime, sharedProfile]);
-
-  useEffect(() => {
     if (!modelPickerOpen) return;
     const closePicker = (event: MouseEvent) => {
       if (modelPickerRef.current && !modelPickerRef.current.contains(event.target as globalThis.Node)) setModelPickerOpen(false);
@@ -1076,7 +1061,6 @@ function HarnessConfigPanel({
     return () => document.removeEventListener("mousedown", closePicker);
   }, [modelPickerOpen]);
 
-  if (!open) return null;
   const update = (key: keyof HarnessForm, value: string) => setForm((current) => ({ ...current, [key]: value }));
   const loadProfile = (id: string) => {
     const profile = profiles.find((item) => item.id === id);
@@ -1965,7 +1949,7 @@ function BusinessRunsPanel({
             <span className="eyebrow">BUSINESS RUNS & SIGNALS</span>
             <h2>业务运行（{runs.length}）</h2>
           </div>
-          <button type="button" className="text-button" onClick={() => setExpanded((v) => !v)}>
+          <button type="button" className="text-button" aria-expanded={expanded} onClick={() => setExpanded((v) => !v)}>
             {expanded ? "收起控制台 ▾" : "展开控制台 ▴"}
           </button>
         </div>
@@ -1977,7 +1961,7 @@ function BusinessRunsPanel({
       </div>
 
       {expanded && (
-        <>
+        <div className="business-runs-content" role="region" aria-label="业务运行记录" tabIndex={0}>
           {materials.length > 0 && (
             <details className="detail-collapse business-run-inputs">
               <summary>选择输入物料{selectedInputs.length ? ` · 已选 ${selectedInputs.length} 项` : ""}</summary>
@@ -2144,7 +2128,7 @@ function BusinessRunsPanel({
               )}
             </div>
           )}
-        </>
+        </div>
       )}
     </section>
   );
@@ -2411,6 +2395,7 @@ function NodeDetail({
 
 function ComposePage({
   bootstrap,
+  locale,
   graph,
   scope,
   layout,
@@ -2442,6 +2427,7 @@ function ComposePage({
   materialConversions,
 }: {
   bootstrap: Bootstrap;
+  locale: Locale;
   graph: Graph;
   scope: Scope;
   layout: LayoutState;
@@ -2474,6 +2460,7 @@ function ComposePage({
 }): ReactElement {
   const isBusinessSystem = scope === "workarea" && graph.metadata?.projection !== "web_read_model.registry_line";
   const [integrationsOpen, setIntegrationsOpen] = useState(false);
+  const hiddenWorkareas = bootstrap.hidden_workareas ?? [];
 
   const workareaCards = isBusinessSystem
     ? (bootstrap.human_action_cards ?? []).filter(
@@ -2495,7 +2482,30 @@ function ComposePage({
         <div>
           <span className="eyebrow">{scope === "factory" ? "FACTORY PRODUCTION LINE" : "WORKAREA PRODUCTION LINE"}</span>
           <h1>{scope === "factory" ? "工厂" : graph.title}</h1>
-          <p className="compose-head-context" title="当前工作区产线与运行状态">{scope === "factory" ? "工厂产线" : graph.title}</p>
+          <div className="compose-head-context-row">
+            <p className="compose-head-context" title="当前工作区产线与运行状态">{scope === "factory" ? t(locale, "factoryProductionLine") : graph.title}</p>
+            {scope === "factory" && hiddenWorkareas.length > 0 && (
+              <details className="hidden-workareas-disclosure">
+                <summary>{t(locale, "hiddenUnitCount").replace("{count}", String(hiddenWorkareas.length))}</summary>
+                <div className="hidden-workareas-card">
+                  <p>{t(locale, "hiddenUnitsHint")}</p>
+                  <div className="hidden-workareas-list">
+                    {hiddenWorkareas.map((item) => (
+                      <div className="hidden-workarea-row" key={item.id}>
+                        <div>
+                          <strong>{item.name}</strong>
+                          <small>{statusLabel(item.status)} · {item.description || t(locale, "hiddenUnitNoDescription")}</small>
+                        </div>
+                        <button type="button" className="secondary-button" onClick={() => void onUpdateWorkarea(item.id, { hidden: false })}>
+                          {t(locale, "showProductionUnit")}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </details>
+            )}
+          </div>
         </div>
         <div className="compose-actions">
           {scope === "factory" && selectedTargets.length > 0 && (
@@ -2543,29 +2553,6 @@ function ComposePage({
         </div>
       </div>
 
-      {scope === "factory" && (bootstrap.hidden_workareas?.length ?? 0) > 0 && (
-        <section className="panel hidden-workareas-panel">
-          <div className="panel-head">
-            <div>
-              <span className="eyebrow">HIDDEN WORKAREAS</span>
-              <h2>已隐藏生产单元（{bootstrap.hidden_workareas?.length ?? 0}）</h2>
-            </div>
-            <small>隐藏生产单元仍可恢复和继续审计。</small>
-          </div>
-          <div className="hidden-workareas-list">
-            {bootstrap.hidden_workareas?.map((item) => (
-              <div className="hidden-workarea-row" key={item.id}>
-                <div>
-                  <strong>{item.name}</strong>
-                  <small>{statusLabel(item.status)} · {item.description || "暂无说明"}</small>
-                </div>
-                <button type="button" className="secondary-button" onClick={() => void onUpdateWorkarea(item.id, { hidden: false })}>显示生产单元</button>
-              </div>
-            ))}
-          </div>
-        </section>
-      )}
-
       {isBusinessSystem && workareaCards.length > 0 && (
         <HumanActionCardsPanel
           cards={workareaCards}
@@ -2604,7 +2591,7 @@ function ComposePage({
             )}
             {harnessConfigRole && (
               <HarnessConfigPanel
-                open
+                key={`${harnessConfigRole}:${harnessConfigRuntime}`}
                 role={harnessConfigRole}
                 bootstrap={bootstrap}
                 initialRuntime={harnessConfigRuntime}
@@ -2792,13 +2779,16 @@ function AssetsPage({
   onAskForeman: (ref: ContextReference) => void;
   scope?: WebScope;
 }): ReactElement {
-  const [pageData, setPageData] = useState<AssetPageData>({
+  const latestPage: AssetPageData = {
     items: bootstrap.assets,
     total: bootstrap.assetTotal ?? bootstrap.assets.length,
     olderCursor: bootstrap.assetOlderCursor,
     newerCursor: null,
-  });
-  const [history, setHistory] = useState<AssetPageData[]>([]);
+  };
+  const [browsedPage, setBrowsedPage] = useState<AssetPageData | null>(null);
+  const pageData = browsedPage ?? latestPage;
+  const [history, setHistory] = useState<(AssetPageData | null)[]>([]);
+  const pageRequest = useRef<AbortController | null>(null);
   const [pending, setPending] = useState(false);
   const [failed, setFailed] = useState(false);
   const [filterKind, setFilterKind] = useState<"all" | "artifact" | "material">("all");
@@ -2808,16 +2798,19 @@ function AssetsPage({
     [rawAssets, filterKind],
   );
 
-  const loadPage = (cursor?: string, direction: "older" | "newer" = "older", record = true) => {
+  useEffect(() => () => pageRequest.current?.abort(), []);
+
+  const loadPage = (cursor: string) => {
     if (pending) return;
     setPending(true);
     setFailed(false);
     const controller = new AbortController();
-    void getAssetsPage({ cursor, direction, signal: controller.signal, scope })
+    pageRequest.current = controller;
+    void getAssetsPage({ cursor, signal: controller.signal, scope })
       .then((page) => {
         if (controller.signal.aborted) return;
-        setPageData(page);
-        if (record && cursor) setHistory((current) => [...current, pageData]);
+        setBrowsedPage(page);
+        setHistory((current) => [...current, browsedPage]);
       })
       .catch(() => {
         if (!controller.signal.aborted) setFailed(true);
@@ -2828,20 +2821,10 @@ function AssetsPage({
   };
 
   const returnLatest = () => {
-    if (pending) return;
     setHistory([]);
-    loadPage();
+    setBrowsedPage(null);
+    setFailed(false);
   };
-
-  useEffect(() => {
-    setPageData({
-      items: bootstrap.assets,
-      total: bootstrap.assetTotal ?? bootstrap.assets.length,
-      olderCursor: bootstrap.assetOlderCursor,
-      newerCursor: null,
-    });
-    setHistory([]);
-  }, [bootstrap.assets, bootstrap.assetOlderCursor, bootstrap.assetTotal, scope]);
 
   return (
     <section className="page list-page">
@@ -2886,9 +2869,9 @@ function AssetsPage({
               className="secondary-button"
               disabled={pending}
               onClick={() => {
-                const previous = history.at(-1);
+                const previous = history.at(-1) ?? null;
                 setHistory((current) => current.slice(0, -1));
-                if (previous) setPageData(previous);
+                setBrowsedPage(previous);
               }}
             >
               上一页
@@ -2899,7 +2882,7 @@ function AssetsPage({
               type="button"
               className="primary-button"
               disabled={pending}
-              onClick={() => loadPage(pageData.olderCursor ?? undefined, "older")}
+              onClick={() => { if (pageData.olderCursor) loadPage(pageData.olderCursor); }}
             >
               {pending ? "读取中…" : "下一页"}
             </button>
@@ -3982,6 +3965,7 @@ export function App(): ReactElement {
   const [foremanTurns, setForemanTurns] = useState<Record<string, ForemanTurn>>({});
   const cancelledTurns = useRef(new Set<string>());
   const [eventStart, setEventStart] = useState<{ scopeKey: string; cursor: string }>();
+  const liveEventCursor = useRef<{ scopeKey: string; seq: number } | null>(null);
   const [workareaRevision, setWorkareaRevision] = useState(0);
   const [runRevision, setRunRevision] = useState(0);
   const [conversionRevision, setConversionRevision] = useState(0);
@@ -4007,9 +3991,13 @@ export function App(): ReactElement {
   }, [layout.showCatBackground]);
 
   useEffect(() => {
+    setActiveAsset(null);
+  }, [page]);
+
+  useEffect(() => {
     const configured = bootstrap?.platform_settings?.uiLocale;
-    if (configured && configured !== locale) setLocale(configured);
-  }, [bootstrap?.platform_settings?.uiLocale, locale]);
+    if (configured) setLocale(configured);
+  }, [bootstrap?.platform_settings?.uiLocale]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => translateDom(locale), 0);
@@ -4058,39 +4046,47 @@ export function App(): ReactElement {
     bootstrapRequest.current?.abort();
     const request = new AbortController();
     bootstrapRequest.current = request;
-    setError("");
-    setConnection("connecting");
     try {
       const next = await getBootstrap(activeWebScope(), request.signal);
       if (request.signal.aborted) return;
-      setBootstrap(next);
-      setTalk(next.talk ?? []);
-      setForemanTurns(Object.fromEntries((next.foremanTurns ?? []).map((turn) => [turn.messageId, turn])));
-      cancelledTurns.current = new Set(
-        (next.foremanTurns ?? []).filter(({ status }) => status === "cancelled").map(({ id }) => id),
-      );
-      setLiveReplies(
-        Object.fromEntries(
-          Object.entries(next.pendingForemanReplies ?? {})
-            .filter(([id]) => !cancelledTurns.current.has(id))
-            .map(([id, body]) => [
-              id,
-              {
-                id: `live-${id}`,
-                role: "foreman",
-                body,
-                state: "回复中",
-                metadata: { inbox_id: id },
-              },
-            ]),
-        ),
-      );
-      logCursor.current = next.logs.reduce<number | undefined>(
-        (highest, event) => (event.seq === undefined ? highest : Math.max(highest ?? 0, event.seq)),
-        undefined,
-      );
-      setEventStart({ scopeKey, cursor: String(next.eventCursor ?? 0) });
-      setConnection(next.connection.state);
+      const seq = Number(next.eventCursor ?? 0);
+      const live = liveEventCursor.current;
+      const newScope = live?.scopeKey !== scopeKey;
+      const snapshotIsCurrent = newScope || seq >= live.seq;
+      setError("");
+      setBootstrap((current) => (snapshotIsCurrent || !current ? next : { ...next, talk: current.talk, logs: current.logs }));
+      if (snapshotIsCurrent) {
+        setTalk(next.talk ?? []);
+        setForemanTurns(Object.fromEntries((next.foremanTurns ?? []).map((turn) => [turn.messageId, turn])));
+        cancelledTurns.current = new Set(
+          (next.foremanTurns ?? []).filter(({ status }) => status === "cancelled").map(({ id }) => id),
+        );
+      }
+      if (newScope) {
+        setLiveReplies(
+          Object.fromEntries(
+            Object.entries(next.pendingForemanReplies ?? {})
+              .filter(([id]) => !cancelledTurns.current.has(id))
+              .map(([id, body]) => [
+                id,
+                {
+                  id: `live-${id}`,
+                  role: "foreman",
+                  body,
+                  state: "回复中",
+                  metadata: { inbox_id: id },
+                },
+              ]),
+          ),
+        );
+        liveEventCursor.current = { scopeKey, seq };
+        logCursor.current = next.logs.reduce<number | undefined>(
+          (highest, event) => (event.seq === undefined ? highest : Math.max(highest ?? 0, event.seq)),
+          undefined,
+        );
+        setEventStart({ scopeKey, cursor: String(seq) });
+        setConnection(next.connection.state);
+      }
     } catch (cause) {
       if (request.signal.aborted) return;
       setConnection("exception");
@@ -4112,7 +4108,6 @@ export function App(): ReactElement {
   const refreshLive = useCallback(
     async (signal: AbortSignal, eventType: string, eventData?: Record<string, unknown>) => {
       if (signal.aborted) return;
-      setConnection("connected");
       const type = typeof eventData?.type === "string" ? eventData.type : eventType;
       const inboxId =
         typeof eventData?.inboxId === "string"
@@ -4327,7 +4322,6 @@ export function App(): ReactElement {
           setBootstrap((current) => (current ? { ...next, logs: current.logs } : next));
           setTalk(next.talk ?? []);
           for (const turn of next.foremanTurns ?? []) rememberTurn(turn);
-          setConnection(next.connection.state);
         }
       } catch {
         // SSE is an enhancement. The initial page remains usable while a later event is retried.
@@ -4337,10 +4331,9 @@ export function App(): ReactElement {
   );
 
   useEffect(() => {
-    if (page === "compose" && scope === "workarea") return;
     void retry();
     return () => bootstrapRequest.current?.abort();
-  }, [page, retry, scope]);
+  }, [retry]);
 
   useEffect(() => {
     if (eventStart?.scopeKey !== scopeKey) return;
@@ -4386,6 +4379,7 @@ export function App(): ReactElement {
     }
     const close = subscribeToEvents(
       (event) => {
+        if (event.id && /^\d+$/.test(event.id)) liveEventCursor.current = { scopeKey, seq: Number(event.id) };
         scheduleLogs();
         void refreshLive(controller.signal, event.type, event.data);
       },
@@ -4394,6 +4388,7 @@ export function App(): ReactElement {
       },
       eventStart.cursor,
       activeWebScope(),
+      () => setConnection("connected"),
     );
     return () => {
       close();
@@ -4438,7 +4433,6 @@ export function App(): ReactElement {
       .then((graph) => {
         if (controller.signal.aborted) return;
         setWorkareaGraph(graph);
-        void retry();
       })
       .catch((cause) => {
         if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : "生产单元读取失败");
@@ -4729,6 +4723,7 @@ export function App(): ReactElement {
         {page === "compose" && bootstrap && activeGraph && (
           <ComposePage
             bootstrap={bootstrap}
+            locale={locale}
             graph={activeGraph}
             scope={scope}
             layout={layout}
@@ -4788,7 +4783,7 @@ export function App(): ReactElement {
             {harnessConfigRole && (
               <div className="settings-harness-overlay">
                 <HarnessConfigPanel
-                  open
+                  key={`${harnessConfigRole}:${harnessConfigRuntime}`}
                   role={harnessConfigRole}
                   bootstrap={bootstrap}
                   initialRuntime={harnessConfigRuntime}
