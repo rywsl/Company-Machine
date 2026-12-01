@@ -18,6 +18,7 @@ import { AsyncIngressService } from "./ingress";
 import { AsyncDeliveryWebhookManager } from "./delivery-webhooks";
 import { createPlatformBackup, restorePlatformBackup, verifyPlatformBackup } from "./platform-backup";
 import { acceptBusinessPackageRequest, exportBusinessPackageResponse, importBusinessPackageRequest } from "./business-package-http";
+import { exportBusinessBundleResponse, importBusinessBundleResponse } from "./business-bundle-http";
 import { createAsyncDispatchers, executeAsyncMachine, offlineObjectiveProfileDigest, runOfflineObjectiveHarness, type AsyncCoordinatorOptions, type AsyncLegacyRuntime } from "./async-coordinators";
 import { AsyncBusinessKernel } from "./async-kernel";
 import { readAssetFactoryConfig, rejectKnownAssetSecrets, withActiveAssetSnapshot } from "./asset-cli";
@@ -671,13 +672,50 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       const roleDenied = (...roles: AuthRole[]) => !roleAllowed(...roles)
         ? response({ code: "FORBIDDEN_ROLE", message: "当前凭据角色不能执行此操作" }, 403)
         : undefined;
+      if (url.pathname === "/api/async/business-bundles/import" && method === "POST") {
+        if (principal?.role !== "admin") return response({ code: "FORBIDDEN_ROLE", message: "只有管理员可以导入业务 bundle" }, 403);
+        return importBusinessBundleResponse(request, { store: business, root: asyncRoot, blob: storage.blob, secret: storage.secret, validateGraph: validateAsyncGraph });
+      }
+      if (url.pathname === "/api/async/business-bundles/export" && method === "POST") {
+        if (principal?.scoped && principal.role !== "admin" && principal.role !== "foreman") return response({ code: "FORBIDDEN_ROLE", message: "当前凭据没有导出业务 bundle 权限" }, 403);
+        let input: unknown;
+        try { input = await request.json(); } catch { return response({ code: "BUNDLE_TARGETS_INVALID", message: "导出目标须为有效 JSON" }, 400); }
+        const rawTargets = input && typeof input === "object" && !Array.isArray(input) ? (input as Record<string, unknown>).targets : undefined;
+        if (!Array.isArray(rawTargets) || !rawTargets.length) return response({ code: "BUNDLE_TARGETS_INVALID", message: "导出目标不能为空" }, 400);
+        const allSystems = await business.listBusinessSystems();
+        for (const target of rawTargets) {
+          const raw = target && typeof target === "object" && !Array.isArray(target) ? target as Record<string, unknown> : undefined;
+          const requestedId = typeof raw?.id === "string" ? raw.id : undefined;
+          const kind = raw?.kind === "registry_line" ? "registry_line" : "business_system";
+          const targetSystem = kind === "registry_line"
+            ? allSystems.find((system) => {
+                const kernel = system.metadata.kernel && typeof system.metadata.kernel === "object" && !Array.isArray(system.metadata.kernel)
+                  ? system.metadata.kernel as Record<string, unknown> : undefined;
+                const line = typeof kernel?.line === "string" ? kernel.line : undefined;
+                return line === requestedId || line?.replace(/^Line:/i, "") === requestedId?.replace(/^Line:/i, "");
+              })
+            : allSystems.find((system) => system.id === requestedId);
+          if (!requestedId || !targetSystem || !hasWholeSystemScope(targetSystem.id)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有完整厂区导出权限" }, 403);
+        }
+        return exportBusinessBundleResponse(new Request(request.url, { method: "POST", body: JSON.stringify({ targets: rawTargets }), headers: { "content-type": "application/json" } }), {
+          store: business, root: asyncRoot, blob: storage.blob, secret: storage.secret, validateGraph: validateAsyncGraph,
+        });
+      }
       const deploymentSecretDenied = (ref: string) => (mailboxRequest || !roleAllowed()) && isDeploymentVaultReference(ref, storage.secret.kind)
         ? response({ code: "FORBIDDEN_SECRET_NAMESPACE", message: "只有管理员可以管理部署保留的密钥引用" }, 403)
         : undefined;
       const admissionDenied = async (systemId: string) => {
         const system = await business.getBusinessSystem(systemId);
-        return (system?.metadata.portability as { state?: string } | undefined)?.state === "needs_acceptance"
-          ? response({ code: "BUSINESS_ACCEPTANCE_REQUIRED", message: "业务系统需要在当前环境通过买方验收" }, 409) : undefined;
+        const portabilityState = (system?.metadata.portability as { state?: string } | undefined)?.state;
+        if (portabilityState === "needs_acceptance") return response({ code: "BUSINESS_ACCEPTANCE_REQUIRED", message: "业务系统需要在当前环境通过买方验收" }, 409);
+        const installationId = typeof system?.metadata.bundleInstallationId === "string" ? system.metadata.bundleInstallationId : undefined;
+        if (installationId) {
+          const members = (await business.listBusinessSystems()).filter((candidate) => candidate.metadata.bundleInstallationId === installationId);
+          if (members.some((candidate) => (candidate.metadata.portability as { state?: string } | undefined)?.state !== "accepted")) {
+            return response({ code: "BUSINESS_BUNDLE_ACCEPTANCE_REQUIRED", message: "整包验收尚未全部通过，暂不能启动厂区" }, 409);
+          }
+        }
+        return undefined;
       };
       const dispatchControlEffects = async ({ interrupted, dispatchRunIds }: RuntimeControlEffects) => {
         const apply = async () => {
@@ -1299,6 +1337,75 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
             validate: (system, admitInputs) => kernel.acceptPortableSystem(system, admitInputs),
             dispatch: (runId) => dispatch("operator", runId, baseStore, dispatchers),
           });
+        }
+      }
+      const bundleMatch = url.pathname.match(/^\/api\/async\/business-bundles\/([^/]+)(?:\/(accept|rollback))?$/);
+      if (bundleMatch) {
+        const installationId = id(bundleMatch[1]);
+        const systems = (await business.listBusinessSystems()).filter((system) => system.metadata.bundleInstallationId === installationId);
+        if (!systems.length) return response({ code: "BUNDLE_NOT_FOUND", message: "导入安装实例不存在" }, 404);
+        if (systems.some((system) => !hasWholeSystemScope(system.id))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有完整业务 bundle 权限" }, 403);
+        if (method === "GET" && !bundleMatch[2]) {
+          const members = await Promise.all(systems.map(async (system) => {
+            const projects = await business.listProjects(system.id);
+            const requests = (await Promise.all(projects.map((project) => business.listSecretRequests(project.id)))).flat();
+            const missing = requests.filter((item) => item.status !== "available").map((item) => item.name);
+            const units = await business.listBusinessUnits(system.id);
+            if (units.some((unit) => unit.kind === "operator" && !unit.harnessRuntime)) missing.push("Operator Harness");
+            const kernel = system.metadata.kernel && typeof system.metadata.kernel === "object" ? system.metadata.kernel as Record<string, unknown> : undefined;
+            if (kernel || system.metadata.portable_registry_binding) missing.push("买方 Registry");
+            return { id: system.id, name: system.name, sourceKind: system.metadata.bundleMemberKind, state: (system.metadata.portability as { state?: string } | undefined)?.state ?? "needs_acceptance", missing: [...new Set(missing)] };
+          }));
+          const state = members.every((member) => member.state === "accepted") ? "accepted" : members.some((member) => member.state === "failed") ? "failed" : "needs_acceptance";
+          return response({ installationId, state, members, rollbackAvailable: state !== "accepted" });
+        }
+        if (method === "POST" && bundleMatch[2] === "rollback") {
+          if (principal?.role !== "admin") return response({ code: "FORBIDDEN_ROLE", message: "只有管理员可以回退业务 bundle" }, 403);
+          const updated = [];
+          for (const system of systems) {
+            const item = await business.updateBusinessSystemControl(system.id, { status: "archived", hidden: true });
+            if (item) updated.push({ id: item.id, name: item.name, sourceKind: item.metadata.bundleMemberKind, state: "rolled_back" });
+          }
+          return response({ installationId, state: "rolled_back", rollbackAvailable: false, members: updated });
+        }
+        if (method === "POST" && bundleMatch[2] === "accept") {
+          const denied = roleDenied("foreman");
+          if (denied) return denied;
+          let payload: Record<string, unknown>;
+          try { payload = await request.json() as Record<string, unknown>; } catch { return response({ code: "BUNDLE_BINDINGS_INVALID", message: "整包绑定须为有效 JSON" }, 400); }
+          const membersInput = payload.members && typeof payload.members === "object" && !Array.isArray(payload.members) ? payload.members as Record<string, unknown> : {};
+          const runKey = typeof payload.run_key === "string" ? payload.run_key : undefined;
+          const initialStates = new Map(systems.map((system) => [system.id, (system.metadata.portability as { state?: string } | undefined)?.state]));
+          const results: Array<{ state?: string; [key: string]: unknown }> = [];
+          for (const system of systems) {
+            const bindings = membersInput[system.id] && typeof membersInput[system.id] === "object" && !Array.isArray(membersInput[system.id]) ? membersInput[system.id] as Record<string, unknown> : {};
+            const body = JSON.stringify({ ...bindings, ...(runKey ? { run_key: `${runKey}-${system.id.slice(0, 8)}` } : {}) });
+            const result = await acceptBusinessPackageRequest(system.id, new Request(request.url, { method: "POST", body, headers: { "content-type": "application/json" } }), {
+              store: business, secret: storage.secret, allowRegistryOverride: roleAllowed(),
+              validate: (candidate, admitInputs) => kernel.acceptPortableSystem(candidate, admitInputs),
+              dispatch: (runId) => dispatch("operator", runId, baseStore, dispatchers),
+            });
+            results.push(await result.json());
+          }
+          const accepted = results.every((item) => item && item.state === "accepted");
+          if (!accepted) {
+            await business.transaction(async (transaction) => {
+              for (const system of systems) {
+                if (initialStates.get(system.id) === "accepted") continue;
+                const row = await transaction.query<{ metadata: string }>("SELECT metadata FROM business_systems WHERE id=?").get(system.id);
+                if (!row) continue;
+                const metadata = JSON.parse(row.metadata) as Record<string, unknown>;
+                const portability = metadata.portability && typeof metadata.portability === "object" && !Array.isArray(metadata.portability)
+                  ? metadata.portability as Record<string, unknown> : {};
+                if (portability.state !== "accepted") continue;
+                await transaction.query("UPDATE business_systems SET metadata=?,updated_at=? WHERE id=?")
+                  .run(JSON.stringify({ ...metadata, portability: { state: "needs_acceptance" } }), business.timestamp(), system.id);
+                await transaction.query("UPDATE ingress_routes SET enabled=0 WHERE business_system_id=?").run(system.id);
+                await transaction.query("UPDATE delivery_webhooks SET enabled=0 WHERE business_system_id=?").run(system.id);
+              }
+            });
+          }
+          return response({ installationId, state: accepted ? "accepted" : "needs_acceptance", members: systems.map((system, index) => ({ id: system.id, name: system.name, sourceKind: system.metadata.bundleMemberKind, state: results[index]?.state ?? "needs_acceptance" })), message: accepted ? undefined : "仍有厂区未完成验收" }, accepted ? 200 : 202);
         }
       }
       if (url.pathname === "/api/async/business-systems" && method === "POST") {

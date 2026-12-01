@@ -15,10 +15,10 @@ import { loadRegistryTree, readRegistryTree } from "./legacy/snapshot";
 import { DELIVERY_EVENT_TYPES } from "./delivery-webhooks";
 import type { BusinessRun, BusinessSystem } from "./models";
 import type { SecretProvider } from "./providers";
+import { portableUri, sanitizePortableValue, sensitiveKey } from "./portable-sanitizer";
 
 type Json = Record<string, unknown>;
 const schema = "mao.business-system/1";
-const sensitive = /(?:api[_-]?key|password|secret|token|authorization|cookie|vault[_-]?ref|local[_-]?folder|host[_-]?path|(?:workspace|registry|factory)[_-]?(?:path|root)|session[_-]?id)/i;
 const portableDigest = /^sha256:[a-f0-9]{64}$/;
 
 function object(value: unknown): Json | undefined {
@@ -26,23 +26,7 @@ function object(value: unknown): Json | undefined {
 }
 
 function scrub(value: unknown, secrets: readonly string[], key = ""): unknown {
-  if (key === "graphReleaseId" || sensitive.test(key)) return undefined;
-  if (typeof value === "string") {
-    if (/^(?:[A-Za-z]:[\\/]|[\\/]|~[\\/])/.test(value)) return undefined;
-    let result = value;
-    for (const secret of secrets) if (secret) result = result.replaceAll(secret, "[REDACTED]");
-    return result.replace(/(?:file|vault|secret):\/\/[^\s]+/gi, "[REDACTED]");
-  }
-  if (Array.isArray(value)) return value.flatMap((item) => {
-    const safe = scrub(item, secrets);
-    return safe === undefined ? [] : [safe];
-  });
-  const record = object(value);
-  if (record) return Object.fromEntries(Object.entries(record).flatMap(([name, item]) => {
-    const safe = scrub(item, secrets, name);
-    return safe === undefined ? [] : [[name, safe]];
-  }));
-  return value;
+  return sanitizePortableValue(value, secrets, key);
 }
 
 function portableUrl(value: unknown): string | undefined {
@@ -50,8 +34,8 @@ function portableUrl(value: unknown): string | undefined {
   try {
     const url = new URL(value);
     if (!/^https?:$/.test(url.protocol) || url.username || url.password
-      || [...url.searchParams.keys()].some((key) => sensitive.test(key) || /^key$/i.test(key))) return undefined;
-    return value;
+      || [...url.searchParams.keys()].some((key) => sensitiveKey(key) || /^key$/i.test(key))) return undefined;
+    return portableUri(value);
   } catch { return undefined; }
 }
 
