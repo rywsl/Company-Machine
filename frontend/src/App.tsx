@@ -2142,6 +2142,7 @@ function BusinessRunsPanel({
 
 function NodeDetail({
   node,
+  graph,
   bootstrap,
   onOpenAsset,
   onConfigureOperator,
@@ -2151,6 +2152,7 @@ function NodeDetail({
   onClose,
 }: {
   node: GraphNode;
+  graph: Graph;
   bootstrap: Bootstrap;
   onOpenAsset: (asset: AssetRecord) => void;
   onConfigureOperator: (runtime?: string) => void;
@@ -2168,6 +2170,9 @@ function NodeDetail({
     ? metadata.internal_steps.filter((item): item is Record<string, unknown> => typeof item === "object" && item !== null)
     : [];
   const businessSystemId = node.type === "workarea" ? node.id : node.operatorBinding?.businessSystemId ?? node.group;
+  const referenceSystemId = node.type === "workarea"
+    ? (metadata.line ? undefined : node.id)
+    : node.operatorBinding?.businessSystemId ?? (graph.scope === "workarea" && !graph.metadata?.line ? graph.id : undefined);
   const workareaStatus = node.type === "workarea" ? String(metadata.workarea_status ?? node.status ?? "active") : "active";
   const workareaHidden = node.type === "workarea" && metadata.hidden === true;
   const scriptMetadata = operator && metadata.operator_mode === "script" && metadata.script && typeof metadata.script === "object" && !Array.isArray(metadata.script)
@@ -2192,7 +2197,7 @@ function NodeDetail({
             id: node.id,
             label: node.label,
             summary: `${node.type} (${statusLabel(node.status)}) · ${display(metadata.project, "")}`,
-            businessSystemId: node.operatorBinding?.businessSystemId ?? node.group,
+            businessSystemId: referenceSystemId,
           }}
           onAsk={onAskForeman}
         />
@@ -2586,6 +2591,7 @@ function ComposePage({
             {selected && !harnessConfigRole && (
               <NodeDetail
                 node={selected}
+                graph={graph}
                 bootstrap={bootstrap}
                 onOpenAsset={onOpenAsset}
                 onConfigureOperator={onConfigureOperator}
