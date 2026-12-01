@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { LoadingIndicator } from "./components/LoadingIndicator";
 import type { ReactElement, ReactNode } from "react";
 import { ApiError, api } from "./api";
 import type { Graph, GraphNode } from "./types";
@@ -255,7 +256,7 @@ export function WorkareaGraphReleases({ graph, positions, onPublished, children 
       <button type="button" className="icon-button" aria-label="关闭编排版本" disabled={busy} onClick={() => setOpen(false)}>×</button>
       <h2>编排版本</h2>
       {(error || notice) && <div className="context-note" role="status">{error || notice}</div>}
-      {!releases && !error && <p role="status">正在读取编排版本…</p>}
+      {!releases && !error && <LoadingIndicator label="正在读取编排版本…" />}
       {releases && <>
         <label className="config-field"><span>版本</span><select value={selected ?? ""} disabled={busy} onChange={(event) => useRelease(releases.items.find(({ id }) => id === event.target.value))}>
           <option value="">当前生效编排</option>

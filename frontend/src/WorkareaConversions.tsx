@@ -1,4 +1,5 @@
 import { useEffect, useId, useState } from "react";
+import { LoadingIndicator } from "./components/LoadingIndicator";
 import { api } from "./api";
 
 const statuses = {
@@ -46,10 +47,12 @@ export function WorkareaConversions({ businessSystemId, revision }: { businessSy
   const [open, setOpen] = useState(false);
   const [records, setRecords] = useState<Conversion[]>();
   const [failed, setFailed] = useState(false);
+  const [loading, setLoading] = useState(false);
 
   useEffect(() => {
     if (!open) return;
     const controller = new AbortController();
+    setLoading(true);
     const url = `/api/v1/business-systems/${encodeURIComponent(businessSystemId)}/conversions`;
     void api<Conversion[]>(url, { signal: controller.signal }).then((result) => {
       if (controller.signal.aborted) return;
@@ -57,7 +60,7 @@ export function WorkareaConversions({ businessSystemId, revision }: { businessSy
       setFailed(false);
     }).catch(() => {
       if (!controller.signal.aborted) setFailed(true);
-    });
+    }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
   }, [businessSystemId, open, revision]);
 
@@ -74,7 +77,7 @@ export function WorkareaConversions({ businessSystemId, revision }: { businessSy
       <button type="button" className="icon-button" onClick={() => setOpen(false)} aria-label="关闭物料转换">×</button>
       <h2 id={`${panelId}-title`}>物料转换</h2>
       {failed && <p role="status">无法读取物料转换。</p>}
-      {!failed && !records && <p role="status">正在读取物料转换…</p>}
+      {loading && <LoadingIndicator label="正在读取物料转换…" />}
       {!failed && records?.length === 0 && <p>当前生产单元还没有转换记录。</p>}
       {!!records?.length && <ul className="conversion-flows">
         {records.map((conversion) => <ConversionFlow key={conversion.id} conversion={conversion} />)}
