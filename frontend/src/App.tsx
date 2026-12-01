@@ -438,7 +438,7 @@ function MaoButton({
       }}
     >
       <span>MAO</span>
-      {badgeCount && badgeCount > 0 ? <em className="mao-badge">{badgeCount}</em> : <i />}
+      {badgeCount && badgeCount > 0 ? <em className="mao-badge">{badgeCount}</em> : <svg className="mao-cat" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11C3 8 3.5 3 5.5 2.5 7 2.1 10.1 4.6 12 5.8c1.9-1.2 5-3.7 6.5-3.3C20.5 3 21 8 21 11c0 6-3.6 10.5-9 10.5S3 17 3 11Z" /></svg>}
     </button>
   );
 }
