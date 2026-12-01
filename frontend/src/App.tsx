@@ -444,14 +444,15 @@ function MaoButton({
   );
 }
 
-function ErrorBanner({ message, onRetry }: { message: string; onRetry: () => void }): ReactElement {
+function ErrorBanner({ message, onDismiss }: { message: string; onDismiss: () => void }): ReactElement {
   return (
     <div className="error-banner">
-      <span className="signal bad" />
-      <strong>本地服务异常</strong>
-      <span>{message}</span>
-      <button className="text-button" onClick={onRetry}>
-        重试
+      <span className="signal bad" aria-hidden="true" />
+      <div className="error-banner-message" role="alert">
+        <strong>本地服务异常</strong>{" "}{message}
+      </div>
+      <button className="error-banner-close" type="button" aria-label="关闭警告" onClick={onDismiss}>
+        ×
       </button>
     </div>
   );
@@ -4682,6 +4683,7 @@ export function App(): ReactElement {
 
   return (
     <div className={`app-shell dock-${sidebarDock} theme-${theme} ${sidebarOpen ? "sidebar-open" : ""}`}>
+      {error && <ErrorBanner message={error} onDismiss={() => setError("")} />}
       <Sidebar
         open={sidebarOpen}
         docking={sidebarDocking}
@@ -4718,7 +4720,6 @@ export function App(): ReactElement {
         onToggleForeman={() => setForemanOpen((value) => !value)}
       />
       <main className={`app-main ${page === "compose" ? "app-main-compose" : ""}`}>
-        {error && <ErrorBanner message={error} onRetry={retry} />}
         {page === "dashboard" && scopeReady && bootstrap && (
           <Dashboard
             bootstrap={bootstrap}
