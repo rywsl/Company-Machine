@@ -7,6 +7,16 @@
     <meta name="description" content="MAO 本地自治工厂" />
     <title>MAO · 本地工厂</title>
     <link rel="icon" href="/favicon.svg" />
+    <script>
+      try {
+        const layout = JSON.parse(localStorage.getItem("mao-m18-web-layout") || "{}");
+        document.documentElement.dataset.theme = layout?.theme === "dark" ? "dark" : "light";
+        document.documentElement.dataset.catBackground = layout?.showCatBackground === false ? "off" : "on";
+      } catch {
+        document.documentElement.dataset.theme = "light";
+        document.documentElement.dataset.catBackground = "on";
+      }
+    </script>
   </head>
   <body>
     <div id="root"></div>

@@ -86,6 +86,7 @@ import type {
   ThemeMode,
 } from "./types";
 import { t, translateDom, type Locale } from "./i18n";
+import catBrand from "./assets/cat-brand.png";
 
 type FlowNodeData = { source: GraphNode };
 type FlowNode = Node<FlowNodeData>;
@@ -308,7 +309,7 @@ function Sidebar({
   return (
     <aside className={`sidebar sidebar-${dock} ${open ? "is-open" : ""} ${docking ? "is-docking" : ""}`} aria-label="主导航">
       <div className="sidebar-brand">
-        <div className="brand-mark">M</div>
+        <div className="brand-mark"><img src={catBrand} alt="" /></div>
         <div>
           <strong>MAO</strong>
           <small>machine agent org</small>
@@ -4002,6 +4003,10 @@ export function App(): ReactElement {
   }, [theme]);
 
   useEffect(() => {
+    document.documentElement.dataset.catBackground = layout.showCatBackground === false ? "off" : "on";
+  }, [layout.showCatBackground]);
+
+  useEffect(() => {
     const configured = bootstrap?.platform_settings?.uiLocale;
     if (configured && configured !== locale) setLocale(configured);
   }, [bootstrap?.platform_settings?.uiLocale, locale]);
@@ -4647,7 +4652,7 @@ export function App(): ReactElement {
   if (!bootstrap && connection === "connecting")
     return (
       <div className="boot-screen">
-        <div className="boot-mark">M</div>
+        <div className="boot-mark"><img src={catBrand} alt="" /></div>
         <strong>正在连接本地工厂</strong>
         <span>读取真实产线与运行上下文…</span>
       </div>
@@ -4772,6 +4777,8 @@ export function App(): ReactElement {
               bootstrap={bootstrap}
               locale={locale}
               onLocaleChange={(next) => { setLocale(next); persistLayout({ ...layout, uiLocale: next }); }}
+              showCatBackground={layout.showCatBackground !== false}
+              onShowCatBackgroundChange={(show) => persistLayout({ ...layout, showCatBackground: show })}
               initialSection={settingsSection}
               onRuntimeReady={retry}
               onConfigureForeman={openForemanConfig}

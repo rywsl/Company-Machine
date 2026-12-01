@@ -24,6 +24,34 @@ body {
   -moz-osx-font-smoothing: auto;
   transition: background-color 0.22s ease, color 0.22s ease;
 }
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background: url("./assets/cat-background-light.png") center / min(110vmin, 1100px) no-repeat;
+  opacity: 0.1;
+  transition: background-position 0.28s cubic-bezier(0.2, 0.8, 0.2, 1), opacity 0.2s ease;
+}
+body:has(.app-shell.sidebar-open.dock-left)::before {
+  background-position: calc(50% + 152px) center;
+}
+body:has(.app-shell.sidebar-open.dock-right)::before {
+  background-position: calc(50% - 152px) center;
+}
+[data-theme="dark"] body::before {
+  background-image: url("./assets/cat-background-dark.png");
+  opacity: 0.09;
+}
+[data-cat-background="off"] body::before {
+  opacity: 0;
+}
+#root {
+  position: relative;
+  z-index: 1;
+  background: transparent;
+}
 ::-webkit-scrollbar {
   width: 7px;
   height: 7px;
@@ -836,11 +864,14 @@ button:disabled {
   height: 34px;
   display: grid;
   place-items: center;
-  border: 1px solid var(--border-strong);
-  border-radius: 9px;
-  color: var(--ink);
-  background: var(--bg-surface-strong);
-  font-weight: 800;
+  flex: 0 0 auto;
+}
+.brand-mark img,
+.boot-mark img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
 }
 .sidebar-brand strong {
   display: block;
@@ -2723,7 +2754,7 @@ button:disabled {
   justify-items: center;
   gap: 10px;
   color: var(--muted);
-  background: var(--bg-app);
+  background: transparent;
 }
 .boot-mark {
   width: 54px;
@@ -3167,6 +3198,24 @@ button:disabled {
   margin-top: 18px;
   padding: 22px 24px;
 }
+.appearance-settings-card {
+  margin-bottom: 18px;
+}
+.appearance-setting {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+}
+.appearance-setting strong {
+  font-size: 13px;
+}
+.appearance-setting p {
+  margin: 5px 0 0;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
 .settings-help {
   margin: 8px 0 0;
   color: var(--muted);
@@ -3440,6 +3489,15 @@ button:disabled {
   .compose-body .foreman-panel { left: 10px; right: 10px; width: auto; }
 }
 @media (max-width: 720px) {
+  .app-shell.sidebar-open.dock-left .app-main,
+  .app-shell.sidebar-open.dock-right .app-main {
+    margin-left: 0;
+    margin-right: 0;
+  }
+  body:has(.app-shell.sidebar-open.dock-left)::before,
+  body:has(.app-shell.sidebar-open.dock-right)::before {
+    background-position: center;
+  }
   .app-main {
     padding: 68px 16px 48px;
   }
