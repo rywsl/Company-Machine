@@ -26,7 +26,7 @@
     "name": "rolldown-runtime"
   },
   "index.html": {
-    "file": "assets/index-Cjdb599i.js",
+    "file": "assets/index-BFdnjT96.js",
     "name": "index",
     "src": "index.html",
     "isEntry": true,
@@ -36,7 +36,24 @@
       "_react-vendor-C1jMzf8T.js"
     ],
     "css": [
-      "assets/index-CW1y6wT9.css"
+      "assets/index-DzPjiMWd.css"
+    ],
+    "assets": [
+      "assets/cat-brand-ukpxQd_V.png",
+      "assets/cat-background-light-BtwDrlJ_.png",
+      "assets/cat-background-dark-_sC8HYiz.png"
     ]
+  },
+  "src/assets/cat-background-dark.png": {
+    "file": "assets/cat-background-dark-_sC8HYiz.png",
+    "src": "src/assets/cat-background-dark.png"
+  },
+  "src/assets/cat-background-light.png": {
+    "file": "assets/cat-background-light-BtwDrlJ_.png",
+    "src": "src/assets/cat-background-light.png"
+  },
+  "src/assets/cat-brand.png": {
+    "file": "assets/cat-brand-ukpxQd_V.png",
+    "src": "src/assets/cat-brand.png"
   }
 }

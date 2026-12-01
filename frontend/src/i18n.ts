@@ -5,11 +5,13 @@ const catalog = {
     navDashboard: "看板", navCompose: "编排", navAssets: "资产", navLogs: "日志", navSettings: "设置",
     dashboardHint: "工厂概况", composeHint: "工厂与生产单元", assetsHint: "输入与输出", logsHint: "运行与自治", settingsHint: "项目依赖配置",
     settings: "设置", language: "界面语言", promptLanguage: "提示词语言", chinese: "简体中文", english: "English",
+    appearance: "外观", catBackground: "猫咪背景", catBackgroundHint: "在主页面和加载界面显示猫咪背景，仅保存在当前浏览器。", enabled: "开启", disabled: "关闭",
   },
   "en-US": {
     navDashboard: "Dashboard", navCompose: "Compose", navAssets: "Assets", navLogs: "Logs", navSettings: "Settings",
     dashboardHint: "Factory overview", composeHint: "Factory and workareas", assetsHint: "Inputs and outputs", logsHint: "Runs and autonomy", settingsHint: "Project dependencies",
     settings: "Settings", language: "Interface language", promptLanguage: "Prompt language", chinese: "简体中文", english: "English",
+    appearance: "Appearance", catBackground: "Cat background", catBackgroundHint: "Show the cat background on the main page and loading screen. Saved only in this browser.", enabled: "On", disabled: "Off",
   },
 } as const;
 

@@ -724,6 +724,7 @@ export interface LayoutGraph {
 
 export interface LayoutState {
   theme?: ThemeMode;
+  showCatBackground?: boolean;
   uiLocale?: "zh-CN" | "en-US";
   sidebarDock?: "left" | "right";
   sidebarCollapsed?: boolean;

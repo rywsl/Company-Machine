@@ -103,6 +103,8 @@ export function SettingsPage({
   onAskForeman,
   locale,
   onLocaleChange,
+  showCatBackground,
+  onShowCatBackgroundChange,
 }: {
   bootstrap: Bootstrap;
   initialSection?: string;
@@ -112,6 +114,8 @@ export function SettingsPage({
   onAskForeman: (ref: ContextReference) => void;
   locale: Locale;
   onLocaleChange: (locale: Locale) => void;
+  showCatBackground: boolean;
+  onShowCatBackgroundChange: (show: boolean) => void;
 }): ReactElement {
   const dependencies = bootstrap.dependencies ?? { harnesses: [], podman: { state: "unknown", message: "尚未读取" } };
   const harnessStatuses = bootstrap.harnesses;
@@ -316,6 +320,16 @@ export function SettingsPage({
         <div className="config-grid">
           <label className="config-field"><span>{t(locale, "language")}</span><select value={platform?.uiLocale ?? locale} onChange={(event) => void handleSavePlatform({ ui_locale: event.target.value })}><option value="zh-CN">{t(locale, "chinese")}</option><option value="en-US">{t(locale, "english")}</option></select></label>
           <label className="config-field"><span>{t(locale, "promptLanguage")}</span><select value={platform?.promptLocale ?? "zh-CN"} onChange={(event) => void handleSavePlatform({ prompt_locale: event.target.value })}><option value="zh-CN">{t(locale, "chinese")}</option><option value="en-US">{t(locale, "english")}</option></select></label>
+        </div>
+      </section>
+
+      <section className="panel shared-settings-card appearance-settings-card">
+        <div className="panel-head"><div><h2>{t(locale, "appearance")}</h2></div></div>
+        <div className="appearance-setting">
+          <div><strong>{t(locale, "catBackground")}</strong><p>{t(locale, "catBackgroundHint")}</p></div>
+          <button type="button" role="switch" className="harness-switch" aria-label={t(locale, "catBackground")} aria-checked={showCatBackground} onClick={() => onShowCatBackgroundChange(!showCatBackground)}>
+            <i aria-hidden="true" />{t(locale, showCatBackground ? "enabled" : "disabled")}
+          </button>
         </div>
       </section>
 
