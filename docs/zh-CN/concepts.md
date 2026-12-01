@@ -15,7 +15,7 @@ Machine Agent Org 的元模型很小。你能搭建的任何东西，无论是�
 | **Machine** | 现成产品 | 由 Machine Package 描述：按 digest 固定的镜像、配方、输入输出、probe、conformance 黄金样例 |
 | **Operator** | 驱动机器的一方 | agent CLI（Claude Code 无头模式、Codex）、脚本，或通过收件箱的人 |
 | **Station** | Recipe × Operator × Policy | 端口带类型<br>角色：`source`、`transform`、`sink`；`converter`、`judge`、`planner` 是特化的 transform |
-| **Line** | 由工位组成的带类型 DAG | 外加受限的动态构造；声明了接口的产线可以当作工位使用（`subline`） |
+| **Line** | 由工位组成的带类型产线结构 | 外加受限的动态构造；声明了接口的产线可以当作工位使用（`subline`） |
 | **Policy** | 权限 | 出网等级、密钥、预算、审批、发布、保留期 |
 
 元层之上还有三个概念：
@@ -113,7 +113,7 @@ spec:
 | `switch` | 按 MRL 条件选择一个分支 | 必须穷尽，并带 `default` |
 | `until` | 重复子步骤，直到 MRL 条件成立 | `max_iter`，用尽则 run 失败 |
 | `subline` | 在本次 run 的 epoch 内运行另一条产线 | 深度上限 |
-| `plan` | **planner** 工位产出 `Plan`（一个子 DAG） | 运行之前先经 V1/V2 编译，并对照 `plan_bounds` 检查 |
+| `plan` | **planner** 工位产出 `Plan`（一个子产线） | 运行之前先经 V1/V2 编译，并对照 `plan_bounds` 检查 |
 
 ## 6. Epoch：变更不打断正在运行的工作
 

@@ -1,21 +1,21 @@
 # M18 本地 Web App 用户入口与自治编排规范
 
-> 本规范定义本地 Web App 的交互边界。它把 BusinessSystem、项目来源、执行图、节点依赖、物料关系、运行状态和动态控制投影成用户可理解的工厂与厂区视图。BusinessSystem 是业务数据聚合，Line、Station、OperatorRuntime 和 Machine 继续承担执行事实。
+> 本规范定义本地 Web App 的交互边界。它把 BusinessSystem、项目来源、执行图、节点依赖、物料关系、运行状态和动态控制投影成用户可理解的工厂与生产单元视图。BusinessSystem 是业务数据聚合，Line、Station、OperatorRuntime 和 Machine 继续承担执行事实。
 
 ## 1. 目的与范围
 
-M18 提供一个面向本地部署的独立 Web App。默认模式下用户打开本地地址后直接进入看板，不经过登录、账号、租户或多用户流程。平台部署可以通过 API Bearer scope 开启受保护的业务系统和项目范围控制。Web App 是现有控制面的用户交互入口，浏览器中的工厂和厂区是执行图的聚合视图。
+M18 提供一个面向本地部署的独立 Web App。默认模式下用户打开本地地址后直接进入看板，不经过登录、账号、租户或多用户流程。平台部署可以通过 API Bearer scope 开启受保护的业务系统和项目范围控制。Web App 是现有控制面的用户交互入口，浏览器中的工厂和生产单元是执行图的聚合视图。
 
 产品关系固定为以下逻辑链路。
 
 ```text
 人 → 工厂与 Foreman
-Foreman → 创建厂区、管理 Operator 和 Machine、运行、验证、修复与恢复
+Foreman → 创建生产单元、管理 Operator 和 Machine、运行、验证、修复与恢复
 Operator → 项目执行、资源发现、资源请求与运行处理
 Machine → Operator 调用的开源项目、工作流或本地工具
 ```
 
-Foreman 是工厂创造者和自治中枢。只要其 Harness CLI 可以运行，Foreman 可以根据用户目标创建厂区、装配员工、调整执行关系、处理 Operator 资源请求、运行、验证、修复和继续推进。普通业务流程不进入人工审批队列。
+Foreman 是工厂创造者和自治中枢。只要其 Harness CLI 可以运行，Foreman 可以根据用户目标创建生产单元、装配员工、调整执行关系、处理 Operator 资源请求、运行、验证、修复和继续推进。普通业务流程不进入人工审批队列。
 
 M18 交付四个业务入口，顺序固定为看板、编排、资产、日志。设置作为最小的运行时和 Harness 依赖面板提供，不承载业务拓扑或独立的密钥柜导航。编排画布承担所有拓扑和节点配置，其他页面负责摘要和上下文进入。
 
@@ -52,8 +52,8 @@ Foreman 对话不属于侧边栏栏目。Foreman 通过右上角固定图标唤�
 
 编排页提供以下用户动作。
 
-- 在工厂层查看厂区聚合拓扑
-- 双击厂区进入厂区层
+- 在工厂层查看生产单元聚合拓扑
+- 双击生产单元进入生产单元层
 - 返回工厂层
 - 选择节点打开详情
 - 拖动节点整理布局
@@ -111,25 +111,25 @@ UI demo 和正式适配层使用接近以下形状的数据。
 
 工厂层的 `nodes` 中 `type` 只能是 `workarea`。工厂层禁止出现 Operator、Machine、Source、Sink、Validation、Gate、Instance、Asset 或其他辅助节点。
 
-厂区层的 `nodes` 中 `type` 只能是 `operator` 或 `machine`。厂区内禁止加入 Source、Sink、Validation、Gate、Instance、Asset 或第三类元素。Operator 与 Machine 是厂区画布的完整节点集合。
+生产单元层的 `nodes` 中 `type` 只能是 `operator` 或 `machine`。生产单元内禁止加入 Source、Sink、Validation、Gate、Instance、Asset 或第三类元素。Operator 与 Machine 是生产单元画布的完整节点集合。
 
 Machine 是否承担 sink 或交付语义由 Foreman 和项目配置根据现有执行关系判断。页面不提供人工 sink 开关，也不要求人决定交付角色。
 
 ### 4.3 布局状态
 
-浏览器可以保存工厂层和每个厂区层的节点位置、缩放、平移、MAO 停靠侧、MAO 垂直位置、展开偏好和浅色/深色双主题（Precision Light / Mission Control Dark）偏好。布局只服务于阅读和整理，不参与业务执行，不写入后端业务事实。
+浏览器可以保存工厂层和每个生产单元层的节点位置、缩放、平移、MAO 停靠侧、MAO 垂直位置、展开偏好和浅色/深色双主题（Precision Light / Mission Control Dark）偏好。布局只服务于阅读和整理，不参与业务执行，不写入后端业务事实。
 
 ## 5. 行为
 
 ### 5.1 工厂层
 
-工厂层展示输入入口、厂区节点、条件路径、默认路径、物料流转、聚合状态和交付结果的宏观关系。输入、输出和交付不转成可编辑的额外节点。厂区节点可以显示活动数量、运行、验证、修复、异常和最近输出的短摘要。
+工厂层展示输入入口、生产单元节点、条件路径、默认路径、物料流转、聚合状态和交付结果的宏观关系。输入、输出和交付不转成可编辑的额外节点。生产单元节点可以显示活动数量、运行、验证、修复、异常和最近输出的短摘要。
 
-单击厂区节点显示摘要。双击厂区节点进入对应厂区层。工厂层与厂区层必须互斥显示。
+单击生产单元节点显示摘要。双击生产单元节点进入对应生产单元层。工厂层与生产单元层必须互斥显示。
 
-### 5.2 厂区层
+### 5.2 生产单元层
 
-厂区层只展示 Operator 和 Machine。节点卡片只显示对应项目或职责、Harness 摘要和简短状态。复杂执行细节由 Operator 控制，进入节点详情、Foreman 对话和日志上下文，不把不属于项目能力的控制项塞入画布。Foreman 只维护最简的业务架构边界，一个需要多个工具协作的完整职责应归并为一个 Machine，由 Operator 负责其内部工具选择、顺序和恢复。
+生产单元层只展示 Operator 和 Machine。节点卡片只显示对应项目或职责、Harness 摘要和简短状态。复杂执行细节由 Operator 控制，进入节点详情、Foreman 对话和日志上下文，不把不属于项目能力的控制项塞入画布。Foreman 只维护最简的业务架构边界，一个需要多个工具协作的完整职责应归并为一个 Machine，由 Operator 负责其内部工具选择、顺序和恢复。
 
 Operator 详情可以展示负责的项目或目标、Harness、输入输出契约、最近验证和最近资源请求。Machine 详情可以展示开源项目、Git 地址、上传文件或工作流文件、输入类型、输出类型和当前验证摘要。Machine 详情不允许人设置 sink。
 
@@ -141,7 +141,7 @@ Operator 详情可以展示负责的项目或目标、Harness、输入输出契�
 
 ### 5.3 Foreman 自治
 
-Foreman 对话位于编排画布右侧，默认占约 48% 宽度，实时拓扑位于左侧。对话默认隐藏，隐藏只影响对话面板，不影响右上角全局唤起。用户描述目标后，Foreman 可以自动解析目标、创建厂区、装配 Operator 和 Machine、检查 Harness 能力、应用拓扑、运行、验证、修复和恢复。
+Foreman 对话位于编排画布右侧，默认占约 48% 宽度，实时拓扑位于左侧。对话默认隐藏，隐藏只影响对话面板，不影响右上角全局唤起。用户描述目标后，Foreman 可以自动解析目标、创建生产单元、装配 Operator 和 Machine、检查 Harness 能力、应用拓扑、运行、验证、修复和恢复。
 
 Foreman 可以处理普通连接调整、资源请求、机器替换、流程修改、条件分支和运行恢复。只要 Foreman 仍然可以运行，页面应展示其处理进度和结果，不把问题变成人工审批。
 
@@ -163,7 +163,7 @@ Operator 负责发现缺少的密钥或资源并主动提出请求。Foreman 根
 
 ### 5.7 画布交互
 
-画布支持节点自由拖动、画布平移、缩放和适应画布。节点拖动位移必须按当前缩放换算，只更新当前节点，不改变其他节点或视图层级。拖动结束静默保存，不显示位置更新提示。切换工厂层和厂区层后恢复各自布局，刷新后尽量恢复仍存在的布局。
+画布支持节点自由拖动、画布平移、缩放和适应画布。节点拖动位移必须按当前缩放换算，只更新当前节点，不改变其他节点或视图层级。拖动结束静默保存，不显示位置更新提示。切换工厂层和生产单元层后恢复各自布局，刷新后尽量恢复仍存在的布局。
 
 ## 6. 错误
 
@@ -186,10 +186,10 @@ Operator 负责发现缺少的密钥或资源并主动提出请求。Foreman 根
 1. 本地打开 Web App 默认进入看板，无登录界面。
 2. 侧边栏只有看板、编排、资产、日志四项且顺序正确。
 3. MAO 按钮可拖动，停靠侧和垂直位置可以恢复。
-4. 工厂层只显示厂区节点和显式边。
-5. 双击厂区后只显示 Operator 和 Machine。
-6. 厂区层不存在第三类节点。
-7. 工厂层和厂区层互斥显示，返回后恢复工厂层。
+4. 工厂层只显示生产单元节点和显式边。
+5. 双击生产单元后只显示 Operator 和 Machine。
+6. 生产单元层不存在第三类节点。
+7. 工厂层和生产单元层互斥显示，返回后恢复工厂层。
 8. 节点拖动不会跳动、重排其他节点或弹出位置提示。
 9. 画布支持平移、缩放和适应画布。
 10. Foreman 只在编排画布出现，并与侧边栏独立开关。
@@ -217,8 +217,8 @@ Foreman 生成拓扑后等待用户点击批准运行。
 ### 8.2 正确示范
 
 ```text
-工厂层只显示厂区节点和显式物料或条件边。
-进入厂区后只显示 Operator 与 Machine。
+工厂层只显示生产单元节点和显式物料或条件边。
+进入生产单元后只显示 Operator 与 Machine。
 Machine 的交付语义由 Foreman 根据项目配置和执行关系判断。
 Operator 发现资源缺口后主动提出请求，Foreman 继续处理。
 用户只在工厂、Foreman、宪法或不可恢复异常处介入。
@@ -243,24 +243,24 @@ M18 的正式用户入口由 `factory web` 启动。默认服务绑定 `127.0.0.
 
 真实前端通过以下同源 API 读取现有控制面事实。
 
-- `GET /api/web/bootstrap` 返回版本、运行连接状态、工厂图、厂区图、看板摘要、资产摘要、日志摘要、Harness 能力和当前宪法版本
+- `GET /api/web/bootstrap` 返回版本、运行连接状态、工厂图、生产单元图、看板摘要、资产摘要、日志摘要、Harness 能力和当前宪法版本
 - 受保护的范围凭据可以读取同一个 bootstrap，但只得到其授权业务系统和项目的工厂图、资产、日志、对话与项目资源状态。控制面按 `business_system_id` 过滤业务事实，范围凭据不能看到全局 Harness 配置、其他业务系统或其他项目的对话。
 - `GET /healthz` 返回控制面进程存活状态。`GET /readyz` 同时检查 SQLite 和当前 Podman/Kiri 运行时，运行时未就绪时返回 `503` 和恢复诊断
 - `GET /api/web/graph?scope=factory` 返回工厂层聚合图
-- `GET /api/web/graph?scope=workarea&workarea=<line-key>` 返回指定厂区内部图
+- `GET /api/web/graph?scope=workarea&workarea=<line-key>` 返回指定生产单元内部图
 - `GET /api/web/assets?limit=<n>` 返回脱敏后的资产摘要和来源引用，默认读取最近 100 条。SQLite 先按时间和标识倒序选择所需的业务资产，再用历史资产补足额度。响应沿用历史资产在前的展示顺序，附件授权只查询入选的资产。
 - 资产附件只公开业务相对路径和已授权的下载引用。绝对宿主路径、`file://` 引用以及其他本地存储定位不会进入 Web 投影。
 - 浏览器使用 `GET /api/web/bootstrap?assetLimit=100` 获取首屏资产。响应在 `assets` 中返回该窗口，同时提供总数 `assetTotal` 和 `assetOlderCursor`。省略 `assetLimit` 时，`assets` 返回完整列表。
 - `GET /api/web/assets/page?limit=100&older=<cursor>` 返回 `items`、`total` 与 `olderCursor`。页大小接受 1 至 100，游标为空时读取最新一页。资产按历史库和业务库的展示顺序分页。在浏览较早资产期间新增的较新记录可回到最新页查看，继续翻页仍从当前游标读取更早的记录。
 - `GET /api/web/logs?limit=<n>&since=<cursor>` 返回事件、运行、验证、修复、资源请求和异常摘要
 - `GET /api/web/talk` 返回最近的 Foreman 对话，默认 80 条，`limit` 接受 1 到 1000。查询先取活动消息，条数不足时从归档对话补齐。页面引导响应使用相同查询。
-- `GET /api/web/talk` 对范围凭据返回已授权业务上下文内的对话。进入具体厂区后，前端附带 `business_system_id`，以便保持当前 Foreman 线程上下文。
+- `GET /api/web/talk` 对范围凭据返回已授权业务上下文内的对话。进入具体生产单元后，前端附带 `business_system_id`，以便保持当前 Foreman 线程上下文。
 - `POST /api/web/talk` 接受 `{ "text": "...", "business_system_id": "...", "project_id": "..." }`，使用本地用户身份调用现有 `talk.post_human`，把消息投递给常驻 Foreman。范围凭据必须提供已授权的业务系统或项目上下文。控制面不在此请求中调用模型 API
 - `POST /api/web/talk` 的响应必须包含本轮 `foremanTurn` 标识、持久化消息标识、当前状态和事件游标。响应只确认消息已经入队，不等待官方 Harness 完成，也不能把排队状态伪装成已回复。
 - Foreman 尚未配置时，消息仍持久化进入队列，响应状态为 `waiting_foreman` 并带 `setup_required=true`。页面把它显示为配置前等待，不能显示为已完成
 - 页面引导响应附带 SSE 游标和进行中的厂长回复。浏览器按邮箱消息 ID 累积 `foreman.reply.delta`，完成后用持久化消息替换流式内容，重连从已接收的事件继续。
 - 从同一 Harness 更新提取的会话事件与可见回复增量按顺序写入同一个 SQLite 事务，提交后通知 SSE 连接。刷新页面或断线重连使用相同的增量记录。
-- SSE 按游标分批从 SQLite 读取，单批最多 128 条，并随客户端读取推进。当前进程的事件直接唤醒等待中的流。CLI 在另一进程写入同一数据库的业务事件在空闲等待时每 250 毫秒检查一次。当前厂区收到对应 产线 事件时重新读取图。断开连接或停止服务时释放订阅和计时器。
+- SSE 按游标分批从 SQLite 读取，单批最多 128 条，并随客户端读取推进。当前进程的事件直接唤醒等待中的流。CLI 在另一进程写入同一数据库的业务事件在空闲等待时每 250 毫秒检查一次。当前生产单元收到对应 产线 事件时重新读取图。断开连接或停止服务时释放订阅和计时器。
 - 项目资源按项目和密钥名去重。资源卡显示发出请求的项目名称、密钥名称和用途，便于区分不同项目的同名密钥。工位发现缺失配置时等待本次执行所需的请求，全部可用后恢复调度，只向本次工位的 Harness 进程传入已绑定值。容器客户端连接和镜像认证配置由部署环境管理。消息和物料记录保存脱敏内容。
 - 业务运行在创建时保存 产线 依赖边和双向查询索引。编辑业务系统图会作用于之后创建的运行，已启动运行按自己的依赖继续推进。旧运行首次重新核对就绪状态时，从其冻结的 产线 补建索引。
 - 宿主机上的厂长 Harness 继承当前工厂的数据目录和数据库路径，CLI 把厂长意图和已授权业务运行写入同一数据库。服务进程利用 SQLite `data_version` 发现其他连接的提交并恢复待调度项。领取仍以数据库状态为准，服务重启后继续处理符合条件的待执行项。
@@ -276,7 +276,7 @@ M18 的正式用户入口由 `factory web` 启动。默认服务绑定 `127.0.0.
 Web App 不新增 Factory 或 Workarea 数据表。后端适配层从当前 Epoch 的 Registry、Line、Station、Machine、OperatorRuntime、Agent、runs、run_nodes、events、wakes、talk_messages、beans 和 lineage 读取事实。
 
 - 工厂层的 `workarea` 节点由现有 `Line` 聚合而来，节点 id 使用 Line key，节点位置只来自浏览器布局
-- 厂区层的 Operator 和 Machine 节点由 Line step 引用的 Station、operator.runtime 和 machine 解析而来
+- 生产单元层的 Operator 和 Machine 节点由 Line step 引用的 Station、operator.runtime 和 machine 解析而来
 - Operator → Machine 边来自 Station 的实际绑定
 - Machine → Operator 边来自 Line step 的输入绑定、switch 条件、subline 关系或现有执行依赖
 - 无法从后端事实推导的边不生成。适配层不得按节点数组顺序补连续箭头
@@ -299,17 +299,17 @@ Web App 不新增 Factory 或 Workarea 数据表。后端适配层从当前 Epoc
 
 - `GET /api/v1/business-systems` 与 `POST /api/v1/business-systems` 管理业务系统聚合
 - `GET /api/v1/projects` 与 `POST /api/v1/projects/intake` 接收仓库链接、项目文件引用或本地文件夹来源。Intake 成功后自动写入一条 Foreman 输入队列，厂长可继续识别项目、创建基础单元和搭建 产线，即使当前还没有配置 Harness 也不能丢失这条意图
-- 厂区内的「添加项目」把目标业务系统 ID 随项目来源提交。仓库和文件夹采用 JSON 请求，浏览器上传文件采用 multipart 请求，两种入口都在当前厂区新建项目基础单元。项目登记事件刷新当前厂区，产物登记事件更新资产页。
+- 生产单元内的「添加项目」把目标业务系统 ID 随项目来源提交。仓库和文件夹采用 JSON 请求，浏览器上传文件采用 multipart 请求，两种入口都在当前生产单元新建项目基础单元。项目登记事件刷新当前生产单元，产物登记事件更新资产页。
 - 项目公共投影只保留来源种类和可移植引用，`local_folder` 与保险箱引用不会返回给浏览器或业务系统导出
 - `GET /api/v1/business-systems/<id>` 返回业务系统、项目和 Artifact 摘要
 - `GET /api/v1/business-systems/<id>/artifacts` 与 `/materials` 返回该业务系统闭包内的语义化记录。`/materials` 只返回 `record_type=material` 的来料或中间物料
 - `GET/POST /api/v1/business-systems/<id>/conversions` 维护产物到物料的语义化转换记录。转换只引用记录或文件，不嵌入内容。没有 `inputs` 或 `lineage` 的外部初始 Material/Artifact 不自动生成 Conversion，单独的 `producer` 也不构成输入来源
-- 厂区的物料转换面板打开时读取该业务系统的记录，以输入引用、转换说明和状态、输出引用构成流程图。当前厂区收到转换事件时重新读取该面板。资产列表首选记录标题，其次使用业务摘要，记录标识可在详情中查看。
+- 生产单元的物料转换面板打开时读取该业务系统的记录，以输入引用、转换说明和状态、输出引用构成流程图。当前生产单元收到转换事件时重新读取该面板。资产列表首选记录标题，其次使用业务摘要，记录标识可在详情中查看。
 - `GET /api/v1/business-systems/<id>/export` 导出可迁移的业务系统文档。输出保留仓库、内容寻址文件及其他可移植引用。本机路径、仓库凭据、项目密钥值和 Harness 会话号在导出时剥离或脱敏。本地文件夹保留待接入引用
 - `POST /api/v1/business-systems/import` 在一个事务中重建项目、来源、运行单元、物料记录、转换和 产线，并重写相关 ID 与来源引用。导入前后复用图写入的节点唯一、边引用和无环校验。密钥按项目所需资源重新创建为待配置请求。历史运行作为归档来源保留，导入后的新运行使用重建的 产线
 - `GET /api/v1/business-systems/<id>/units` 返回由 Operator 与 Machine 组成的业务基础单元。项目来源的宿主路径只用于内部执行，公共投影只返回来源种类
-- `PATCH /api/v1/business-systems/<id>/units/<unit-id>/binding` 更新该业务系统的 Operator。请求字段为 `harness_runtime` 和可空的 `model`。厂区节点详情和厂长的 `business bind` 使用同一入口。清空模型后继承该 Harness 配置的模型。绑定随业务单元导出
-- 设置保存的 Harness profile 按角色和运行时生效。业务单元显式绑定某个运行时后，调度只使用该运行时的 Operator profile。若已配置其他官方 Operator 运行时且没有匹配项，绑定诊断使用 `operator-harness-mismatch`，并通过 `requiredRuntime` 和 `configuredRuntimes` 提供所需和已配置的官方运行时 ID。未配置 Operator profile 时仍使用 `operator-harness-not-configured`。厂区 Operator 详情用这两项字段说明不匹配，保存 Operator profile 后重新读取厂区绑定状态。
+- `PATCH /api/v1/business-systems/<id>/units/<unit-id>/binding` 更新该业务系统的 Operator。请求字段为 `harness_runtime` 和可空的 `model`。生产单元节点详情和厂长的 `business bind` 使用同一入口。清空模型后继承该 Harness 配置的模型。绑定随业务单元导出
+- 设置保存的 Harness profile 按角色和运行时生效。业务单元显式绑定某个运行时后，调度只使用该运行时的 Operator profile。若已配置其他官方 Operator 运行时且没有匹配项，绑定诊断使用 `operator-harness-mismatch`，并通过 `requiredRuntime` 和 `configuredRuntimes` 提供所需和已配置的官方运行时 ID。未配置 Operator profile 时仍使用 `operator-harness-not-configured`。生产单元 Operator 详情用这两项字段说明不匹配，保存 Operator profile 后重新读取生产单元绑定状态。
 - `GET/POST /api/v1/business-systems/<id>/runs` 创建和读取业务运行，`GET /api/v1/runs/<id>` 读取运行及 Operator 执行状态，`POST /api/v1/runs/<id>/dispatch` 通过官方 Operator Harness 推进待执行单元
 - 外部系统可通过 `POST /api/v1/in/<route>` 或 Promise-only 的 `/api/async/in/<route>` 认证摄入 Material，并通过对应的 ingress 状态、重试和取消接口观察处理结果。业务系统级入站路由只保存密钥引用，JSON 与二进制输入分别登记为语义 Material 或 CAS 文件引用。
 - 交付订阅通过 `POST/GET /api/v1/business-systems/<id>/delivery-webhooks` 或异步等价入口配置。系统级交付记录通过 `GET /api/v1/business-systems/<id>/deliveries` 查询，单条交付状态、签名回调、失败重试和取消通过 `/deliveries/<id>` 查询，UI 显示交付状态和文件卡片，不展示原始 webhook JSON。
@@ -404,13 +404,13 @@ Intake 会为每个项目建立一个 Operator 单元和一个 Machine 单元。
 - `GET /api/v1/platform/settings` 与 `PATCH /api/v1/platform/settings` 提供零重启的平台底座热配置，持久化于 `platform_kv` 并立即刷新内存活动覆盖，覆盖容器运行时选择（`podman`/`kiri`）、Podman/Docker 可执行路径、Kiri 套接字与传输模式、出网代理镜像、全局出网域名白名单、按需安装 ACP 适配器的 NPM Registry 以及各官方 Harness 的启用状态。新环境默认仅 Codex 启用。设置页按 Harness 保存本机或容器的位置以及启用开关。选择位置会更新现有角色配置。容器镜像在后台准备，下载暂时失败后由恢复流程重试。厂长可通过邮箱操作 `platform.settings.get`、`platform.settings.patch` 与 `platform.harness.configure` 协助用户热调整配置。
 - `POST /api/v1/harnesses/credentials` 支持直接将官方 Harness API Key 加密写入本地保险箱并保存或更新对应 Harness profile，无需依赖重启或外部环境变量。`POST /api/v1/harnesses/credential-prompts` 与厂长邮箱操作 `platform.credential.prompt` 可生成类型为 `harness_credential` 的被动结构化 `HumanActionCard`，用户在对话内直接填入密钥并确认后，控制面自动写入保险箱并恢复排队的厂长或工位任务。`POST /api/v1/harnesses/<runtime>/install-adapter` 支持按需安装官方 ACP 适配器，`POST /api/v1/foreman/sessions/reset` 支持清空失效的厂长恢复会话。支持恢复的 Foreman 默认跨轮次复用同一官方会话，可信容器会持久化 Harness 的 HOME 与工作区；用户点击“新建会话”后才清除恢复游标并开始新的官方会话。
 - `GET /api/v1/constitution` 返回自然语言草案、当前编译摘要和只读 MRL 证据。`PUT /api/v1/constitution/drafts` 接收自然语言描述、结构化变量和引用。Foreman 通过 `platform.constitution.draft.save` 补充编译结果，内置 MRL 引擎执行静态校验，校验通过后才进入签批流程。`POST /api/v1/constitution/proposals` 与厂长邮箱操作 `platform.constitution.propose` 继续支持已编译结果的兼容签批。普通用户界面不提供 MRL 源码编辑器和 MRL Playground。`POST /api/v1/mrl/evaluate` 保留为受权限控制的技术诊断接口。
-- `POST /api/web/talk` 支持附带结构化实体引用数组 `references`（如厂区、Operator、Machine、运行、日志或底层设置项），控制面将其存入消息元数据并注入厂长提示词上下文。厂长执行过程中的 ACP/CLI 工具调用（`foreman.session.tool.started`、`foreman.session.tool.finished`）与控制面邮箱操作（`foreman.mailbox.op`）均持久化工具名、操作名与状态，前端在厂长回复下方默认折叠摘要、按需展开真实调用轨迹。
+- `POST /api/web/talk` 支持附带结构化实体引用数组 `references`（如生产单元、Operator、Machine、运行、日志或底层设置项），控制面将其存入消息元数据并注入厂长提示词上下文。厂长执行过程中的 ACP/CLI 工具调用（`foreman.session.tool.started`、`foreman.session.tool.finished`）与控制面邮箱操作（`foreman.mailbox.op`）均持久化工具名、操作名与状态，前端在厂长回复下方默认折叠摘要、按需展开真实调用轨迹。
 
 前端 API 请求可从 `VITE_MAO_AUTH_TOKEN`、`VITE_MAO_CSRF_TOKEN` 或本地 `mao-auth-token`、`mao-csrf-token` 存储读取平台凭据。事件流使用带 Bearer header 的 fetch SSE，并从最后游标自动重连，不能依赖无法附加凭据的原生 EventSource。
 
 后端性能基线由 `backend/bench.ts` 生成。交互 API 的本地单用户 p95 目标为 200ms，Foreman 首个事件目标为 1s，事件增量延迟目标为 2s。读模型在一次请求内复用状态、Harness、运行和资产来源查询，业务系统级产物与物料使用一次 JOIN 读取，项目来源与资源请求使用批量投影和索引，事件流使用游标增量发送。
 
-厂区和业务导出查询按业务系统 ID 限定项目、来源与密钥请求。工厂图只读取业务系统标识、名称、说明和状态，并用 SQL 聚合项目数量。普通厂长轮次使用同一份业务系统摘要。全量业务系统接口仍返回已保存的 产线。运行历史用两次查询读取运行和对应基础单元，结果维持原有顺序。产线 校验按边累计入度并迭代移除就绪节点，时间复杂度随节点和边线性增长。
+生产单元和业务导出查询按业务系统 ID 限定项目、来源与密钥请求。工厂图只读取业务系统标识、名称、说明和状态，并用 SQL 聚合项目数量。普通厂长轮次使用同一份业务系统摘要。全量业务系统接口仍返回已保存的 产线。运行历史用两次查询读取运行和对应基础单元，结果维持原有顺序。产线 校验按边累计入度并迭代移除就绪节点，时间复杂度随节点和边线性增长。
 
 Operator 完成时，SQLite 在同一个事务里保存运行输出、用状态索引汇总业务运行状态并同步基础单元状态。普通成功路径按直接后继及其前置依赖读取数据，长链中的每次完成无需读取整个运行的单元列表。
 
@@ -435,7 +435,7 @@ Foreman 未配置时使用 `waiting_foreman`，页面显示配置入口和已等
 - `factory web` 只监听本机回环地址，打开 `/` 直接返回 M18 前端
 - `/api/web/bootstrap` 能从真实 Context 返回图、运行、资产、日志和宪法摘要
 - 前端首屏由 API 数据驱动，不依赖写死的工厂节点或运行记录
-- 双击厂区后请求对应 `workarea` 图，工厂层和厂区层互斥
+- 双击生产单元后请求对应 `workarea` 图，工厂层和生产单元层互斥
 - 节点移动、缩放、平移和 MAO 偏好仍只保存在浏览器本地
 - Foreman 输入通过 `POST /api/web/talk` 进入现有消息链路，不调用控制面 LLM API
 - API 不要求登录，不返回秘密值，不暴露多用户入口

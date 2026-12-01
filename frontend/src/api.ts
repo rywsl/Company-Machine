@@ -444,7 +444,7 @@ export const downloadBusinessBundle = (targets: BusinessBundleTarget[]) =>
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ targets }),
-  }, "mao-business-bundle.mao.zip", "无法导出厂区业务包", true);
+  }, "mao-business-bundle.mao.zip", "无法导出生产单元业务包", true);
 export const importBusinessBundle = (file: File) =>
   api<{ installationId: string; acceptance?: string; state?: BusinessBundleInstallation["state"]; rollbackAvailable?: boolean; members?: BusinessBundleInstallation["members"]; systems?: Array<{ id: string; name: string; sourceId?: string; kind?: string }> }>("/api/v1/business-bundles/import", {
     method: "POST", headers: { "Content-Type": "application/zip" }, body: file,

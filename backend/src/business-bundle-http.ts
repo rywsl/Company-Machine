@@ -48,7 +48,7 @@ export async function exportBusinessBundleResponse(request: Request, options: Op
   try {
     const body = request.body ? await request.json() as Record<string, unknown> : {};
     const selected = targets(body.targets);
-    if (!selected) return failure(400, "BUNDLE_TARGETS_INVALID", "导出目标必须是非空厂区列表");
+    if (!selected) return failure(400, "BUNDLE_TARGETS_INVALID", "导出目标必须是非空生产单元列表");
     const result = await exportBusinessBundle(options, selected);
     return new Response(result.archive as unknown as BodyInit, { headers: {
       "content-type": mediaType,

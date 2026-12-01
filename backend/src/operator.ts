@@ -352,7 +352,7 @@ export class OperatorCoordinator {
         const events: Event[] = [];
         for (const draft of records) {
           const invalidRefs = this.options.store.invalidBusinessInputRefs(unit.businessSystemId, [...(draft.inputs ?? []), ...(draft.lineage ?? [])]);
-          if (invalidRefs.length) throw new Error(`脚本引用了当前厂区之外的物料: ${invalidRefs.join(", ")}`);
+          if (invalidRefs.length) throw new Error(`脚本引用了当前生产单元之外的物料: ${invalidRefs.join(", ")}`);
           const artifact = this.options.store.addArtifact(draft);
           outputs.push(`${artifact.recordType}://${artifact.id}`);
           events.push(this.options.store.appendEvent("artifact.created", artifact));

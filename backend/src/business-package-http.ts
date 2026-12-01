@@ -178,12 +178,12 @@ export async function acceptBusinessPackageRequest(systemId: string, request: Re
     if (error instanceof SyntaxError) return failure(400, "PACKAGE_BINDINGS_INVALID", "买方绑定须为有效的 JSON 对象");
     if (error instanceof FactoryError && error.code === "PACKAGE_TOO_LARGE") return failure(413, "PACKAGE_BINDINGS_INVALID", "买方绑定超出大小限制");
     const message = error instanceof Error ? error.message : "";
-    if (message.startsWith("buyer resources must be configured")) return failure(409, "PACKAGE_RESOURCES_REQUIRED", "请先配置该厂区缺少的项目资源");
+    if (message.startsWith("buyer resources must be configured")) return failure(409, "PACKAGE_RESOURCES_REQUIRED", "请先配置该生产单元缺少的项目资源");
     if (message === "bind a buyer Registry before accepting this business system") return failure(409, "PACKAGE_REGISTRY_REQUIRED", "请先绑定买方 Registry");
-    if (message.startsWith("business system does not have a pending package acceptance")) return failure(409, "PACKAGE_NOT_PENDING", "此厂区没有待验收的业务包");
+    if (message.startsWith("business system does not have a pending package acceptance")) return failure(409, "PACKAGE_NOT_PENDING", "此生产单元没有待验收的业务包");
     if (message.endsWith("changed during acceptance")) return failure(409, "PACKAGE_ACCEPTANCE_CHANGED", "验收期间绑定或资源已变更，请重试");
     if (message === "another package acceptance run is active") return failure(409, "PACKAGE_ACCEPTANCE_RUNNING", "已有进行中的买方验收运行");
-    if (message === "package acceptance input is outside the buyer business system") return failure(400, "PACKAGE_BINDINGS_INVALID", "验收输入必须属于买方厂区");
+    if (message === "package acceptance input is outside the buyer business system") return failure(400, "PACKAGE_BINDINGS_INVALID", "验收输入必须属于买方生产单元");
     return failure(409, "PACKAGE_ACCEPTANCE_FAILED", "买方验收失败，请检查 Registry 和端口物料绑定");
   }
 }

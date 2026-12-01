@@ -30,7 +30,7 @@ bun run mrl --help
 | `business run ID [--input REF]` | 创建业务运行并返回单元运行状态。 |
 | `business runs ID` | 列出业务运行及单元状态。 |
 | `business export ID` | 导出可移植的业务系统文档。 |
-| `business graph ID --file PATH` | 写入厂长维护的 DAG 文档。 |
+| `business graph ID --file PATH` | 写入厂长维护的产线文档。 |
 | `business artifact PROJECT_ID --file PATH` | 写入面向人和其他 Harness 的产物或物料。 |
 | `business conversion ID --kind KIND --summary TEXT` | 记录产物到物料的转换。 |
 | `foreman inbox [--limit N]` | 查看待处理的厂长消息。 |

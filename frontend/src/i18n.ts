@@ -3,7 +3,7 @@ export type Locale = "zh-CN" | "en-US";
 const catalog = {
   "zh-CN": {
     navDashboard: "看板", navCompose: "编排", navAssets: "资产", navLogs: "日志", navSettings: "设置",
-    dashboardHint: "工厂概况", composeHint: "工厂与厂区", assetsHint: "输入与输出", logsHint: "运行与自治", settingsHint: "项目依赖配置",
+    dashboardHint: "工厂概况", composeHint: "工厂与生产单元", assetsHint: "输入与输出", logsHint: "运行与自治", settingsHint: "项目依赖配置",
     settings: "设置", language: "界面语言", promptLanguage: "提示词语言", chinese: "简体中文", english: "English",
   },
   "en-US": {
@@ -30,13 +30,13 @@ const pageTextCatalog: Record<string, string> = {
   "工厂边界": "Factory boundary", "宪法自然语言": "Natural-language constitution", "默认边界": "Default boundary",
   "单工位预算上限": "Per-station budget limit", "单产线预算上限": "Per-production-line budget limit",
   "编辑自然语言草案": "Edit natural-language draft", "查看边界状态": "View boundary status",
-  "看板": "Dashboard", "工厂概况": "Factory overview", "编排": "Compose", "工厂与厂区": "Factory and workareas",
+  "看板": "Dashboard", "工厂概况": "Factory overview", "编排": "Compose", "工厂与生产单元": "Factory and production units",
   "资产": "Assets", "输入与输出": "Inputs and outputs", "日志": "Logs", "运行与自治": "Runs and autonomy",
   "项目依赖配置": "Project dependencies", "在线": "Online", "待观测": "Pending observation", "未配置": "Not configured",
   "当前运行": "Active runs", "当前无运行": "No active runs", "完成运行": "Completed runs", "已完成的业务运行": "Completed business runs",
-  "厂区": "Workareas", "从现有执行图聚合": "Aggregated from the current execution graph", "异常": "Exceptions", "失败的业务运行": "Failed business runs",
+  "生产单元": "Production units", "从现有产线聚合": "Aggregated from the current production line", "现有产线聚合": "Aggregated from the current production line", "由现有产线聚合": "Aggregated from the current production line", "异常": "Exceptions", "失败的业务运行": "Failed business runs",
   "项目资源": "Project resources", "查看项目资源请求": "View project resource requests", "暂无 Harness": "No Harness configured",
-  "没有可展示的拓扑": "No topology to display", "适应画布": "Fit canvas", "缩小": "Zoom out", "放大": "Zoom in",
+  "没有可展示的产线结构": "No production line structure to display", "适应画布": "Fit canvas", "缩小": "Zoom out", "放大": "Zoom in",
   "导入项目": "Import project", "交给 Foreman": "Send to Foreman", "先配置厂长 Harness": "Configure the Foreman Harness first",
   "进入编排配置": "Open composition settings", "底层保险箱直配": "Configure the Vault directly",
   "打开编排": "Open composition", "最近运行": "Recent runs", "最近日志": "Recent logs", "条": "items", "项": "items",

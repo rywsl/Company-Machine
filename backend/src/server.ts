@@ -981,7 +981,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         const requestedScope = url.searchParams.get("scope");
         const requestedWorkarea = url.searchParams.get("workarea");
         if (requestedScope !== "workarea" || !requestedWorkarea || !canAccessBusinessSystem(principal, store, requestedWorkarea)) {
-          return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据只能读取已授权厂区图" }, 403);
+          return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据只能读取已授权生产单元图" }, 403);
         }
       }
       if ((url.pathname.startsWith("/api/v1/foreman/") || url.pathname.startsWith("/api/v1/talk") || url.pathname === "/api/web/talk") && !canMutate(principal, "foreman")) {
@@ -1062,12 +1062,12 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     }
     const businessSystemMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)$/);
     if (businessSystemMatch && request.method === "PATCH") {
-      if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以管理厂区状态" }, 403);
+      if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以管理生产单元状态" }, 403);
       const body = await readJson(request);
       const status = body.status === "active" || body.status === "disabled" || body.status === "archived" ? body.status : undefined;
       const hidden = typeof body.hidden === "boolean" ? body.hidden : undefined;
       if (body.status !== undefined && status === undefined || body.hidden !== undefined && hidden === undefined || status === undefined && hidden === undefined) {
-        return response({ code: "BUSINESS_SYSTEM_CONTROL_INVALID", message: "厂区状态或隐藏设置无效" }, 400);
+        return response({ code: "BUSINESS_SYSTEM_CONTROL_INVALID", message: "生产单元状态或隐藏设置无效" }, 400);
       }
       const updated = store.updateBusinessSystemControl(businessSystemMatch[1], { status, hidden });
       if (!updated) return response({ error: "business system was not found" }, 404);
@@ -1518,7 +1518,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (invalidInputs.length) return response({ error: "business run inputs must belong to the current business system", detail: { refs: invalidInputs } }, 400);
       const system = store.getBusinessSystem(runsMatch[1]);
       if (!system) return response({ error: "business system was not found" }, 404);
-      if (businessSystemDisabled(system)) return response({ code: "BUSINESS_SYSTEM_DISABLED", message: "厂区已禁用，不能启动新的业务运行" }, 409);
+      if (businessSystemDisabled(system)) return response({ code: "BUSINESS_SYSTEM_DISABLED", message: "生产单元已禁用，不能启动新的业务运行" }, 409);
       const externalId = typeof body.external_id === "string" && body.external_id.trim() ? body.external_id.trim() : undefined;
       const idempotencyKey = typeof body.idempotency_key === "string" && body.idempotency_key.trim() ? body.idempotency_key.trim() : undefined;
       if (idempotencyKey?.toLowerCase().startsWith("foreman:") && !foremanMailboxRequests.has(request)) {
@@ -1552,7 +1552,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const run = store.getBusinessRun(dispatchRunMatch[1]);
       if (!run) return response({ error: "business run was not found" }, 404);
       const system = store.getBusinessSystem(run.businessSystemId);
-      if (system && businessSystemDisabled(system)) return response({ code: "BUSINESS_SYSTEM_DISABLED", message: "厂区已禁用，不能派发业务运行" }, 409);
+      if (system && businessSystemDisabled(system)) return response({ code: "BUSINESS_SYSTEM_DISABLED", message: "生产单元已禁用，不能派发业务运行" }, 409);
       store.authorizeBusinessRunDispatch(run.id);
       dispatchOperatorRun(run.id);
       return response({ state: "dispatching", run_id: run.id }, 202);
@@ -1567,7 +1567,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       } else {
         const existing = store.getBusinessRun(cancelRunMatch[1]);
         const system = existing ? store.getBusinessSystem(existing.businessSystemId) : undefined;
-        if (system && businessSystemDisabled(system)) return response({ code: "BUSINESS_SYSTEM_DISABLED", message: "厂区已禁用，不能重试业务运行" }, 409);
+        if (system && businessSystemDisabled(system)) return response({ code: "BUSINESS_SYSTEM_DISABLED", message: "生产单元已禁用，不能重试业务运行" }, 409);
         run = store.retryBusinessRun(cancelRunMatch[1]);
       }
       if (!run) return response({ error: "business run was not found" }, 404);
@@ -2236,7 +2236,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         const businessSystem = store.getBusinessSystem(workarea!);
         if (businessSystem) return response(graphProjection(store, scope, workarea));
         const registryGraph = await registryWorkareaProjection(store, storageRoot, workarea!);
-        return registryGraph ? response(registryGraph) : response({ code: "WORKAREA_NOT_FOUND", message: "厂区不存在" }, 404);
+        return registryGraph ? response(registryGraph) : response({ code: "WORKAREA_NOT_FOUND", message: "生产单元不存在" }, 404);
       }
       return response(await factoryGraphProjection(store, storageRoot));
     }
@@ -2250,7 +2250,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const graph = scope === "workarea"
         ? (store.getBusinessSystem(workarea!) ? graphProjection(store, scope, workarea) : await registryWorkareaProjection(store, storageRoot, workarea!))
         : (visibleBusinessSystemIds(principal, store) ? scopedFactoryGraph(graphProjection(store, "factory", null), visibleBusinessSystemIds(principal, store)!) : await factoryGraphProjection(store, storageRoot));
-      if (!graph) return response({ code: "WORKAREA_NOT_FOUND", message: "厂区不存在" }, 404);
+      if (!graph) return response({ code: "WORKAREA_NOT_FOUND", message: "生产单元不存在" }, 404);
       const projects = webProjectIds(store, principal, visibleBusinessSystemIds(principal, store), filter);
       const assetPage = scopedAssets(store, 100, projects);
       return response(buildWebMentionTree({ graph, assets: assetPage, logs: webLogs(store, 50, undefined, webLogVisibility(store, principal, filter)), query: url.searchParams.get("q") ?? "" }));

@@ -849,7 +849,7 @@ describe("Foreman official Harness dispatch", () => {
       foreman: { spawn: (_argv, options) => {
         factoryEnv = options.env;
         return fakeProcess([
-          JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "我会先建立厂区。" }] } }),
+          JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "我会先建立生产单元。" }] } }),
           JSON.stringify({ type: "result", text: "已开始" }),
         ]);
       } },
@@ -867,8 +867,8 @@ describe("Foreman official Harness dispatch", () => {
       const response = await app.fetch(new Request("http://localhost/api/v1/talk", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: "建立一个视频业务系统" }) }));
       expect(response.status).toBe(201);
       for (let attempt = 0; attempt < 20 && app.store.listTalkMessages().filter((item) => item.role === "foreman").length === 0; attempt++) await new Promise((resolve) => setTimeout(resolve, 5));
-      expect(app.store.listTalkMessages().some((item) => item.role === "foreman" && item.body.includes("我会先建立厂区。"))).toBe(true);
-      expect(committedReplies).toEqual(["我会先建立厂区。"]);
+      expect(app.store.listTalkMessages().some((item) => item.role === "foreman" && item.body.includes("我会先建立生产单元。"))).toBe(true);
+      expect(committedReplies).toEqual(["我会先建立生产单元。"]);
       expect(factoryEnv).toMatchObject({ FACTORY_ROOT: resolve(".factory"), BUSINESS_DB_PATH: resolve(dbPath), FACTORY_DB_PATH: resolve(dbPath) });
       expect(app.store.listForemanInbox()).toHaveLength(0);
     } finally {

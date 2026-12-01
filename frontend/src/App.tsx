@@ -232,13 +232,13 @@ function makeFlowEdges(graph: Graph): Edge[] {
 function GraphNodeCard({ data, selected }: NodeProps<FlowNode>): ReactElement {
   const node = data.source;
   const metadata = node.metadata ?? {};
-  const kindLabel = node.type === "workarea" ? "厂区" : node.type === "operator" ? "Operator" : "Machine";
+  const kindLabel = node.type === "workarea" ? "生产单元" : node.type === "operator" ? "Operator" : "Machine";
   const secondary =
     node.type === "operator"
       ? display(metadata.project, "职责由 Operator 管理")
       : node.type === "machine"
         ? display(metadata.project, "开源项目待识别")
-        : display(metadata.brief, "由现有执行图聚合");
+        : display(metadata.brief, "由现有产线聚合");
   const effectiveHarness = node.operatorBinding?.harnessRuntime ?? metadata.harness;
   const effectiveModel = node.operatorBinding?.effectiveModel ?? node.operatorBinding?.model ?? metadata.model;
   return (
@@ -684,7 +684,7 @@ function Dashboard({
           onClick={onOpenRunning}
         />
         <MetricActionCard label="完成运行" value={completed ?? "待观测"} note="已完成的业务运行" tone="blue" onClick={onOpenCompleted} />
-        <MetricActionCard label="厂区" value={bootstrap.dashboard?.workareas ?? factory.nodes.length} note="从现有执行图聚合" tone="violet" onClick={onOpenWorkareas} />
+        <MetricActionCard label="生产单元" value={bootstrap.dashboard?.workareas ?? factory.nodes.length} note="从现有产线聚合" tone="violet" onClick={onOpenWorkareas} />
         <MetricActionCard
           label="异常"
           value={exceptions ?? "待观测"}
@@ -709,11 +709,11 @@ function Dashboard({
               <div className="inline-reference-title">
                 <AskForemanButton
                   compact
-                  title="引用全部厂区向厂长提问"
-                  reference={{ kind: "workarea", id: "factory:workareas", label: "全部厂区", summary: `${factory.nodes.length} 个厂区` }}
+                  title="引用全部生产单元向厂长提问"
+                  reference={{ kind: "workarea", id: "factory:workareas", label: "全部生产单元", summary: `${factory.nodes.length} 个生产单元` }}
                   onAsk={onAskForeman}
                 />
-                <h2>厂区</h2>
+                <h2>生产单元</h2>
               </div>
             </div>
             <div className="compose-actions">
@@ -739,7 +739,7 @@ function Dashboard({
                     <span className={`status-ring ${statusTone(node.status)}`} />
                     <span className="row-main">
                       <strong>{node.label}</strong>
-                      <small>{display(node.metadata?.brief ?? node.metadata?.description, "现有执行图聚合")}</small>
+                      <small>{display(node.metadata?.brief ?? node.metadata?.description, "现有产线聚合")}</small>
                     </span>
                     <span className={`row-state ${statusTone(node.status)}`}>{statusLabel(node.status)}</span>
                     <span className="chevron">›</span>
@@ -748,7 +748,7 @@ function Dashboard({
               ))}
             </div>
           ) : (
-            <EmptyState text="当前 Registry 没有可展示的厂区。" />
+            <EmptyState text="当前 Registry 没有可展示的生产单元。" />
           )}
         </section>
 
@@ -937,7 +937,7 @@ function CanvasView({
             <Controls showInteractive={false} position="bottom-right" />
           </ReactFlow>
         ) : (
-          <EmptyState text="没有可展示的拓扑" />
+          <EmptyState text="没有可展示的产线结构" />
         )}
       </div>
       <div className="canvas-legend">
@@ -2001,7 +2001,7 @@ function BusinessRunsPanel({
             </div>
           )}
           {runs.length === 0 && !loading ? (
-            <EmptyState text="当前厂区还没有运行记录。" />
+            <EmptyState text="当前生产单元还没有运行记录。" />
           ) : (
             <div className="business-run-list">
               {runs
@@ -2195,7 +2195,7 @@ function NodeDetail({
       <div className="inline-reference-title detail-title">
         <AskForemanButton
           compact
-          label={`@引用此 ${operator ? "Operator" : machine ? "Machine" : "厂区"} 向厂长提意见`}
+          label={`@引用此 ${operator ? "Operator" : machine ? "Machine" : "生产单元"} 向厂长提意见`}
           reference={{
             kind: node.type,
             id: node.id,
@@ -2272,7 +2272,7 @@ function NodeDetail({
               <div className="operator-script-heading">
                 <div>
                   <span className="eyebrow">SCRIPT OPERATOR · JAVASCRIPT</span>
-                  <strong>厂区脚本设置</strong>
+                  <strong>生产单元脚本设置</strong>
                 </div>
                 <AskForemanButton
                   compact
@@ -2355,16 +2355,16 @@ function NodeDetail({
           <section className="detail-section">
             <span className="eyebrow">WORKAREA CONTROL</span>
             <div className="context-line">
-              <span>厂区状态</span>
+              <span>生产单元状态</span>
               <strong>{statusLabel(workareaStatus)}</strong>
             </div>
-            <div className="context-note">禁用后不会启动新的业务运行，隐藏后会从工厂拓扑中移除。</div>
+            <div className="context-note">禁用后不会启动新的业务运行，隐藏后会从工厂产线中移除。</div>
             <div className="compose-actions">
               <button type="button" className="secondary-button" onClick={() => void onUpdateWorkarea(node.id, { status: workareaStatus === "disabled" ? "active" : "disabled" })}>
-                {workareaStatus === "disabled" ? "启用厂区" : "禁用厂区"}
+                {workareaStatus === "disabled" ? "启用生产单元" : "禁用生产单元"}
               </button>
               <button type="button" className="secondary-button" onClick={() => void onUpdateWorkarea(node.id, { hidden: !workareaHidden })}>
-                {workareaHidden ? "显示厂区" : "隐藏厂区"}
+                {workareaHidden ? "显示生产单元" : "隐藏生产单元"}
               </button>
             </div>
           </section>
@@ -2492,14 +2492,14 @@ function ComposePage({
     <section className={`compose-page ${scope === "factory" ? "factory-compose-page" : "workarea-compose-page"}`}>
       <div className="compose-head">
         <div>
-          <span className="eyebrow">{scope === "factory" ? "FACTORY TOPOLOGY" : "WORKAREA TOPOLOGY"}</span>
+          <span className="eyebrow">{scope === "factory" ? "FACTORY PRODUCTION LINE" : "WORKAREA PRODUCTION LINE"}</span>
           <h1>{scope === "factory" ? "工厂" : graph.title}</h1>
-          <p className="compose-head-context" title="当前工作区拓扑与运行状态">{scope === "factory" ? "工厂拓扑" : graph.title}</p>
+          <p className="compose-head-context" title="当前工作区产线与运行状态">{scope === "factory" ? "工厂产线" : graph.title}</p>
         </div>
         <div className="compose-actions">
           {scope === "factory" && selectedTargets.length > 0 && (
             <>
-              <span className="row-state good">已选 {selectedTargets.length} 个厂区</span>
+              <span className="row-state good">已选 {selectedTargets.length} 个生产单元</span>
               <BusinessBundleExport targets={selectedTargets} />
               <button type="button" className="text-button" onClick={onClearFactorySelection}>清空选择</button>
             </>
@@ -2547,9 +2547,9 @@ function ComposePage({
           <div className="panel-head">
             <div>
               <span className="eyebrow">HIDDEN WORKAREAS</span>
-              <h2>已隐藏厂区（{bootstrap.hidden_workareas?.length ?? 0}）</h2>
+              <h2>已隐藏生产单元（{bootstrap.hidden_workareas?.length ?? 0}）</h2>
             </div>
-            <small>隐藏厂区仍可恢复和继续审计。</small>
+            <small>隐藏生产单元仍可恢复和继续审计。</small>
           </div>
           <div className="hidden-workareas-list">
             {bootstrap.hidden_workareas?.map((item) => (
@@ -2558,7 +2558,7 @@ function ComposePage({
                   <strong>{item.name}</strong>
                   <small>{statusLabel(item.status)} · {item.description || "暂无说明"}</small>
                 </div>
-                <button type="button" className="secondary-button" onClick={() => void onUpdateWorkarea(item.id, { hidden: false })}>显示厂区</button>
+                <button type="button" className="secondary-button" onClick={() => void onUpdateWorkarea(item.id, { hidden: false })}>显示生产单元</button>
               </div>
             ))}
           </div>
@@ -2731,10 +2731,10 @@ function IntakePanel({
     }
   };
   return (
-    <DetailDrawer title={system ? "向厂区添加项目" : "导入项目"} eyebrow="PROJECT INTAKE" onClose={onClose}>
+    <DetailDrawer title={system ? "向生产单元添加项目" : "导入项目"} eyebrow="PROJECT INTAKE" onClose={onClose}>
       {system && (
         <div className="context-line">
-          <span>目标厂区</span>
+          <span>目标生产单元</span>
           <strong>{system.title}</strong>
         </div>
       )}
@@ -4436,7 +4436,7 @@ export function App(): ReactElement {
         void retry();
       })
       .catch((cause) => {
-        if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : "厂区读取失败");
+        if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : "生产单元读取失败");
       });
     return () => controller.abort();
   }, [page, scope, workarea, workareaRevision]);
@@ -4649,7 +4649,7 @@ export function App(): ReactElement {
       <div className="boot-screen">
         <div className="boot-mark">M</div>
         <strong>正在连接本地工厂</strong>
-        <span>读取真实执行图与运行上下文…</span>
+        <span>读取真实产线与运行上下文…</span>
       </div>
     );
 
