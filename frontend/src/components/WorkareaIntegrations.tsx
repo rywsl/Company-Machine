@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ReactElement } from "react";
+import { useEffect, useState, type ReactElement } from "react";
 import {
   cancelDelivery,
   cancelIngressRequest,
@@ -54,8 +54,11 @@ export function WorkareaIntegrations({
   const [requests, setRequests] = useState<IngressRequestRecord[]>([]);
   const [webhooks, setWebhooks] = useState<DeliveryWebhookRecord[]>([]);
   const [deliveries, setDeliveries] = useState<DeliverySummaryRecord[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [refreshRevision, setRefreshRevision] = useState(0);
+  const [creatingRoute, setCreatingRoute] = useState(false);
+  const [creatingWebhook, setCreatingWebhook] = useState(false);
   const [message, setMessage] = useState("");
+  const [readMessage, setReadMessage] = useState("");
 
   // Ingress creation form
   const [routeProjectId, setRouteProjectId] = useState("");
@@ -69,42 +72,51 @@ export function WorkareaIntegrations({
   const [hookSecretRef, setHookSecretRef] = useState("vault://secret/delivery-default");
   const [selectedEvents, setSelectedEvents] = useState<string[]>(["run.completed", "artifact.created"]);
 
-  const refresh = useCallback(async (signal?: AbortSignal) => {
-    setLoading(true);
-    try {
-      const [sys, rts, reqs, hooks, dels] = await Promise.all([
-        getBusinessSystem(businessSystemId, signal).catch(() => null),
-        getIngressRoutes(businessSystemId, signal).catch(() => []),
-        getIngressRequests(businessSystemId, signal).catch(() => []),
-        getDeliveryWebhooks(businessSystemId, signal).catch(() => []),
-        getBusinessDeliveries(businessSystemId, signal).catch(() => []),
-      ]);
-      if (signal?.aborted) return;
-      if (sys?.projects) {
-        setProjects(sys.projects);
-        setRouteProjectId((current) => current || sys.projects[0]?.id || "");
-      }
-      setRoutes(rts);
-      setRequests(reqs);
-      setWebhooks(hooks);
-      setDeliveries(dels);
-    } finally {
-      if (!signal?.aborted) setLoading(false);
-    }
-  }, [businessSystemId]);
-
   useEffect(() => {
     const controller = new AbortController();
-    void refresh(controller.signal);
+    const { signal } = controller;
+    void Promise.allSettled([
+      getBusinessSystem(businessSystemId, signal),
+      getIngressRoutes(businessSystemId, signal),
+      getIngressRequests(businessSystemId, signal),
+      getDeliveryWebhooks(businessSystemId, signal),
+      getBusinessDeliveries(businessSystemId, signal),
+    ]).then((results) => {
+      if (signal.aborted) return;
+      const [system, nextRoutes, nextRequests, nextWebhooks, nextDeliveries] = results;
+      if (system.status === "fulfilled" && system.value.projects) {
+        const nextProjects = system.value.projects;
+        setProjects(nextProjects);
+        setRouteProjectId((current) => current || nextProjects[0]?.id || "");
+      }
+      if (nextRoutes.status === "fulfilled") setRoutes(nextRoutes.value);
+      if (nextRequests.status === "fulfilled") setRequests(nextRequests.value);
+      if (nextWebhooks.status === "fulfilled") setWebhooks(nextWebhooks.value);
+      if (nextDeliveries.status === "fulfilled") setDeliveries(nextDeliveries.value);
+      setReadMessage(results.some((result) => result.status === "rejected") ? "部分集成数据暂时无法读取。" : "");
+    });
     return () => controller.abort();
-  }, [refresh, revision]);
+  }, [businessSystemId, revision, refreshRevision]);
+
+  const refresh = () => setRefreshRevision((current) => current + 1);
+  const runAction = async (action: Promise<unknown>, fallback: string) => {
+    setMessage("");
+    try {
+      await action;
+      refresh();
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : fallback);
+    }
+  };
 
   const handleCreateRoute = async (event: React.FormEvent) => {
     event.preventDefault();
+    if (creatingRoute) return;
     if (!routeProjectId || !routeName.trim() || !routeSecretRef.trim()) {
       setMessage("请选择所属项目并填写路由名称与密钥引用");
       return;
     }
+    setCreatingRoute(true);
     setMessage("");
     try {
       await createIngressRoute(businessSystemId, {
@@ -113,29 +125,24 @@ export function WorkareaIntegrations({
         auth_kind: routeAuth,
         secret_ref: routeSecretRef.trim(),
       });
-      setRouteName("");
+      setRouteName((current) => current === routeName ? "" : current);
       setMessage("入站路由已创建");
-      await refresh();
+      refresh();
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "入站路由创建失败");
-    }
-  };
-
-  const handleToggleRoute = async (route: IngressRouteRecord) => {
-    try {
-      await updateIngressRoute(route.id, { enabled: !route.enabled });
-      await refresh();
-    } catch (error) {
-      setMessage(error instanceof Error ? error.message : "更新入站路由失败");
+    } finally {
+      setCreatingRoute(false);
     }
   };
 
   const handleCreateWebhook = async (event: React.FormEvent) => {
     event.preventDefault();
+    if (creatingWebhook) return;
     if (!targetUrl.trim() || !selectedEvents.length || !hookSecretRef.trim()) {
       setMessage("请填写回调 URL、签名密钥引用并至少勾选一项事件");
       return;
     }
+    setCreatingWebhook(true);
     setMessage("");
     try {
       await createDeliveryWebhook(businessSystemId, {
@@ -144,29 +151,13 @@ export function WorkareaIntegrations({
         auth_kind: hookAuth,
         secret_ref: hookSecretRef.trim(),
       });
-      setTargetUrl("");
+      setTargetUrl((current) => current === targetUrl ? "" : current);
       setMessage("出站交付订阅已创建");
-      await refresh();
+      refresh();
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "出站交付订阅创建失败");
-    }
-  };
-
-  const handleToggleWebhook = async (hook: DeliveryWebhookRecord) => {
-    try {
-      await updateDeliveryWebhook(hook.id, { enabled: !hook.enabled });
-      await refresh();
-    } catch (error) {
-      setMessage(error instanceof Error ? error.message : "更新出站订阅失败");
-    }
-  };
-
-  const handleDeleteWebhook = async (id: string) => {
-    try {
-      await deleteDeliveryWebhook(id);
-      await refresh();
-    } catch (error) {
-      setMessage(error instanceof Error ? error.message : "删除出站订阅失败");
+    } finally {
+      setCreatingWebhook(false);
     }
   };
 
@@ -174,6 +165,7 @@ export function WorkareaIntegrations({
     .filter((item) => item.configured && item.request?.id)
     .map((item) => ({ label: `${item.request?.project_name ?? "项目"} · ${item.key}`, value: `vault://secret/${item.request?.id}` }));
 
+  const notice = [message, readMessage].filter(Boolean).join(" ");
   return (
     <div className="integrations-panel">
       <div className="panel-head">
@@ -199,11 +191,7 @@ export function WorkareaIntegrations({
         </div>
       </div>
       <p className="field-hint">将外部 Webhook 接入产线触发运行，或将产线封存产物签名投递到下游系统。</p>
-      {message && (
-        <div className="context-note" role="status">
-          {message}
-        </div>
-      )}
+      <small className="field-hint inline-save-status" role="status" title={notice}>{notice}</small>
 
       <details className="detail-collapse" open>
         <summary>入站网关（Ingress Routes · {routes.length}）</summary>
@@ -223,7 +211,7 @@ export function WorkareaIntegrations({
                     <span className={`status-badge ${route.enabled ? "good" : "warn"}`}>{route.enabled ? "启用" : "停用"}</span>
                   </div>
                   <div className="passive-card-actions">
-                    <button type="button" className="text-button" onClick={() => void handleToggleRoute(route)}>
+                    <button type="button" className="text-button" onClick={() => void runAction(updateIngressRoute(route.id, { enabled: !route.enabled }), "更新入站路由失败")}>
                       {route.enabled ? "停用路由" : "启用路由"}
                     </button>
                     <button
@@ -289,7 +277,7 @@ export function WorkareaIntegrations({
                 ))}
               </datalist>
             </label>
-            <button type="submit" className="secondary-button" disabled={loading || !projects.length}>
+            <button type="submit" className="secondary-button" disabled={creatingRoute || !projects.length}>
               创建入站路由
             </button>
           </form>
@@ -305,12 +293,12 @@ export function WorkareaIntegrations({
                 </span>
                 <span className="business-run-actions">
                   {["failed", "rejected", "cancelled"].includes(req.status) && (
-                    <button type="button" className="text-button" onClick={() => void retryIngressRequest(req.id).then(() => refresh())}>
+                    <button type="button" className="text-button" onClick={() => void runAction(retryIngressRequest(req.id), "重试入站请求失败")}>
                       重试
                     </button>
                   )}
                   {!["completed", "cancelled"].includes(req.status) && (
-                    <button type="button" className="text-button" onClick={() => void cancelIngressRequest(req.id).then(() => refresh())}>
+                    <button type="button" className="text-button" onClick={() => void runAction(cancelIngressRequest(req.id), "取消入站请求失败")}>
                       取消
                     </button>
                   )}
@@ -337,10 +325,10 @@ export function WorkareaIntegrations({
                   <span className={`status-badge ${hook.enabled ? "good" : "warn"}`}>{hook.enabled ? "启用" : "停用"}</span>
                 </div>
                 <div className="passive-card-actions">
-                  <button type="button" className="text-button" onClick={() => void handleToggleWebhook(hook)}>
+                  <button type="button" className="text-button" onClick={() => void runAction(updateDeliveryWebhook(hook.id, { enabled: !hook.enabled }), "更新出站订阅失败")}>
                     {hook.enabled ? "停用" : "启用"}
                   </button>
-                  <button type="button" className="text-button" onClick={() => void handleDeleteWebhook(hook.id)}>
+                  <button type="button" className="text-button" onClick={() => void runAction(deleteDeliveryWebhook(hook.id), "删除出站订阅失败")}>
                     删除
                   </button>
                 </div>
@@ -388,7 +376,7 @@ export function WorkareaIntegrations({
                 ))}
               </div>
             </div>
-            <button type="submit" className="secondary-button" disabled={loading}>
+            <button type="submit" className="secondary-button" disabled={creatingWebhook}>
               创建交付订阅
             </button>
           </form>
@@ -411,12 +399,12 @@ export function WorkareaIntegrations({
                   </div>
                   <span className="business-run-actions">
                     {del.status === "failed" && (
-                      <button type="button" className="text-button" onClick={() => void retryDelivery(del.id).then(() => refresh())}>
+                      <button type="button" className="text-button" onClick={() => void runAction(retryDelivery(del.id), "重试投递失败")}>
                         重试
                       </button>
                     )}
                     {(del.status === "queued" || del.status === "delivering") && (
-                      <button type="button" className="text-button" onClick={() => void cancelDelivery(del.id).then(() => refresh())}>
+                      <button type="button" className="text-button" onClick={() => void runAction(cancelDelivery(del.id), "取消投递失败")}>
                         取消
                       </button>
                     )}

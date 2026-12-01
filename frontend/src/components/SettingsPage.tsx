@@ -32,6 +32,12 @@ const STATUS_LABELS: Record<string, string> = {
   unknown: "待观测",
 };
 
+type SettingsSection = "language" | "harness" | "runtime";
+
+function SaveStatus({ message }: { message?: string }): ReactElement {
+  return <small className="field-hint inline-save-status" role="status" title={message}>{message}</small>;
+}
+
 function statusLabel(status: unknown): string {
   return STATUS_LABELS[String(status ?? "")] ?? String(status || "未知");
 }
@@ -119,6 +125,22 @@ export function SettingsPage({
 }): ReactElement {
   const dependencies = bootstrap.dependencies ?? { harnesses: [], podman: { state: "unknown", message: "尚未读取" } };
   const harnessStatuses = bootstrap.harnesses;
+  const bootstrapPlatform = bootstrap.platform_settings;
+  const [lastPlatform, setLastPlatform] = useState<PlatformSettings>();
+  const platform = lastPlatform && (lastPlatform.updatedAt ?? "") >= (bootstrapPlatform?.updatedAt ?? "")
+    ? lastPlatform
+    : bootstrapPlatform;
+  const [savingSection, setSavingSection] = useState<SettingsSection>();
+  const [saveMessages, setSaveMessages] = useState<Partial<Record<SettingsSection, string>>>({});
+  const [runtimeEdits, setRuntimeEdits] = useState<Partial<PlatformSettings["runtime"]>>({});
+  const [sandboxEdits, setSandboxEdits] = useState<Partial<PlatformSettings["sandbox"]>>({});
+  const [egressHostsEdit, setEgressHostsEdit] = useState<string>();
+  const [resettingSessions, setResettingSessions] = useState(false);
+  const [resetMessage, setResetMessage] = useState("");
+  const runtimeDraft = platform && { ...platform.runtime, ...runtimeEdits };
+  const sandboxDraft = platform && { ...platform.sandbox, ...sandboxEdits };
+  const egressHostsText = egressHostsEdit ?? platform?.sandbox.egressAllowedHosts.join(", ") ?? "";
+  const enabledHarnesses = harnessStatuses.filter(item => platform?.acp.enabled[item.id] ?? item.enabled);
   const selectedProvider = bootstrap.platform_settings?.runtime.provider;
   const runtime = (selectedProvider === "kiri" ? dependencies.kiri : selectedProvider === "podman" ? dependencies.podman : undefined)
     ?? [dependencies.kiri, dependencies.podman, dependencies.docker].find((item) => item && item.state !== "inactive")
@@ -126,14 +148,6 @@ export function SettingsPage({
   const runtimeLabel = selectedProvider === "kiri" || runtime.provider === "kiri" ? "Kiri" : "Podman";
   const [checkingRuntime, setCheckingRuntime] = useState(false);
   const [runtimeMessage, setRuntimeMessage] = useState("");
-
-  // Platform settings hot state
-  const [platform, setPlatform] = useState<PlatformSettings | undefined>(bootstrap.platform_settings);
-  const [savingPlatform, setSavingPlatform] = useState(false);
-  const [platformMessage, setPlatformMessage] = useState("");
-  const [egressHostsText, setEgressHostsText] = useState(
-    (bootstrap.platform_settings?.sandbox.egressAllowedHosts ?? []).join(", "),
-  );
 
   // Quick Vault API Key binding for Harnesses
   const [credRole, setCredRole] = useState<"foreman" | "operator">("foreman");
@@ -143,6 +157,7 @@ export function SettingsPage({
   const [credValue, setCredValue] = useState("");
   const [savingCred, setSavingCred] = useState(false);
   const [credMessage, setCredMessage] = useState("");
+  const selectedCredRuntime = enabledHarnesses.some(item => item.id === credRuntime) ? credRuntime : "";
 
   // Constitution natural-language draft state
   const [constitutionDraft, setConstitutionDraft] = useState<ConstitutionDraft>(bootstrap.constitution.draft ?? {
@@ -155,25 +170,30 @@ export function SettingsPage({
   const [savingConstitution, setSavingConstitution] = useState(false);
   const [constitutionMessage, setConstitutionMessage] = useState("");
 
+  const hasBootstrapPlatform = Boolean(bootstrapPlatform);
   useEffect(() => {
+    if (hasBootstrapPlatform) return;
     const controller = new AbortController();
     void getPlatformSettings(controller.signal)
       .then((res) => {
-        if (controller.signal.aborted) return;
-        setPlatform(res);
-        setEgressHostsText(res.sandbox.egressAllowedHosts.join(", "));
+        if (!controller.signal.aborted) setLastPlatform((current) => current ?? res);
       })
       .catch(() => {});
+    return () => controller.abort();
+  }, [hasBootstrapPlatform]);
+
+  useEffect(() => {
+    const controller = new AbortController();
     void getConstitutionSource(controller.signal)
       .then((res) => {
         if (controller.signal.aborted) return;
-        if (res.draft) {
-          setConstitutionDraft(res.draft);
+        const draft = res.draft;
+        if (draft) {
+          setConstitutionDraft((current) => current.status === "draft" ? current : draft);
         } else {
-          const bootstrapDefault = defaultConstitutionNaturalText(bootstrap.constitution.limits);
-          setConstitutionDraft((current) => current.naturalText.trim() && current.naturalText !== bootstrapDefault
-            ? current
-            : { ...current, naturalText: defaultConstitutionNaturalText(res.limits), status: "default" });
+          setConstitutionDraft((current) => current.status === "default"
+            ? { ...current, naturalText: defaultConstitutionNaturalText(res.limits) }
+            : current);
         }
         if (res.limits) setConstitutionLimits(res.limits);
         setConstitutionLastEdited(constitutionEditedAt(res));
@@ -197,38 +217,51 @@ export function SettingsPage({
     }
   };
 
-  const handleSavePlatform = async (patch: Record<string, unknown>, successNote = "底层配置已热更新并立即生效（无需重启）") => {
-    setSavingPlatform(true);
-    setPlatformMessage("");
+  const handleSavePlatform = async (section: SettingsSection, patch: Record<string, unknown>, successNote: string) => {
+    if (savingSection) return false;
+    setSavingSection(section);
+    setSaveMessages((current) => ({ ...current, [section]: "" }));
     try {
       const updated = await updatePlatformSettings(patch);
-      setPlatform(updated);
+      setLastPlatform(updated);
       if (updated.uiLocale !== locale) onLocaleChange(updated.uiLocale);
-      setEgressHostsText(updated.sandbox.egressAllowedHosts.join(", "));
-      setPlatformMessage(successNote);
-      await onRuntimeReady();
+      setSaveMessages((current) => ({ ...current, [section]: successNote }));
+      return true;
     } catch (error) {
-      setPlatformMessage(error instanceof Error ? error.message : "底层配置保存失败");
+      setSaveMessages((current) => ({ ...current, [section]: error instanceof Error ? error.message : "底层配置保存失败" }));
+      return false;
     } finally {
-      setSavingPlatform(false);
+      setSavingSection(undefined);
     }
+  };
+
+  const handleSaveRuntimeSettings = async () => {
+    const sandbox = egressHostsEdit === undefined ? sandboxEdits : {
+      ...sandboxEdits,
+      egressAllowedHosts: egressHostsEdit.split(",").map((host) => host.trim()).filter(Boolean),
+    };
+    if (!await handleSavePlatform("runtime", { runtime: runtimeEdits, sandbox }, "容器与沙箱配置已保存")) return;
+    setRuntimeEdits((current) => current === runtimeEdits ? {} : current);
+    setSandboxEdits((current) => current === sandboxEdits ? {} : current);
+    setEgressHostsEdit((current) => current === egressHostsEdit ? undefined : current);
+    await onRuntimeReady();
   };
 
   const handleSaveCredential = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (!credRuntime || !credValue.trim() || savingCred) return;
+    if (!selectedCredRuntime || !credValue.trim() || savingCred) return;
     setSavingCred(true);
     setCredMessage("");
     try {
       await setHarnessCredential({
         role: credRole,
-        runtime: credRuntime,
+        runtime: selectedCredRuntime,
         value: credValue.trim(),
         ...(credModel.trim() ? { model: credModel.trim() } : {}),
         ...(credBaseUrl.trim() ? { base_url: credBaseUrl.trim() } : {}),
       });
-      setCredValue("");
-      setCredMessage(`已将 ${credRuntime} (${credRole}) API Key 加密写入本地 Vault 保险箱并即时生效。`);
+      setCredValue((current) => current === credValue ? "" : current);
+      setCredMessage(`已将 ${selectedCredRuntime} (${credRole}) API Key 加密写入本地 Vault 保险箱并即时生效。`);
       await onRuntimeReady();
     } catch (error) {
       setCredMessage(error instanceof Error ? error.message : "保险箱凭据写入失败");
@@ -238,15 +271,16 @@ export function SettingsPage({
   };
 
   const handleResetForemanSessions = async () => {
-    setSavingPlatform(true);
-    setPlatformMessage("");
+    if (resettingSessions) return;
+    setResettingSessions(true);
+    setResetMessage("");
     try {
       const res = await resetForemanSessions();
-      setPlatformMessage(`已重置 ${res.cleared} 个本机厂长持久化会话游标`);
+      setResetMessage(`已重置 ${res.cleared} 个本机厂长持久化会话游标`);
     } catch (error) {
-      setPlatformMessage(error instanceof Error ? error.message : "重置会话游标失败");
+      setResetMessage(error instanceof Error ? error.message : "重置会话游标失败");
     } finally {
-      setSavingPlatform(false);
+      setResettingSessions(false);
     }
   };
 
@@ -259,7 +293,7 @@ export function SettingsPage({
         variables: constitutionDraft.variables,
         references: constitutionDraft.references,
       });
-      setConstitutionDraft(res.draft);
+      setConstitutionDraft((current) => current === constitutionDraft ? res.draft : current);
       if (res.updatedAt) setConstitutionLastEdited(res.updatedAt);
       setConstitutionMessage(res.draft.status === "pending_review" ? "自然语言草案已保存，等待 Foreman 编译和校验。" : "自然语言宪法草案已保存并完成校验。");
       await onRuntimeReady();
@@ -318,9 +352,24 @@ export function SettingsPage({
       <section className="panel shared-settings-card">
         <div className="panel-head"><div><span className="eyebrow">Language</span><h2>{t(locale, "settings")}</h2></div></div>
         <div className="config-grid">
-          <label className="config-field"><span>{t(locale, "language")}</span><select value={platform?.uiLocale ?? locale} onChange={(event) => void handleSavePlatform({ ui_locale: event.target.value })}><option value="zh-CN">{t(locale, "chinese")}</option><option value="en-US">{t(locale, "english")}</option></select></label>
-          <label className="config-field"><span>{t(locale, "promptLanguage")}</span><select value={platform?.promptLocale ?? "zh-CN"} onChange={(event) => void handleSavePlatform({ prompt_locale: event.target.value })}><option value="zh-CN">{t(locale, "chinese")}</option><option value="en-US">{t(locale, "english")}</option></select></label>
+          <label className="config-field">
+            <span>{t(locale, "language")}</span>
+            <select value={platform?.uiLocale ?? locale} disabled={Boolean(savingSection)}
+              onChange={(event) => void handleSavePlatform("language", { ui_locale: event.target.value }, "界面语言已保存")}>
+              <option value="zh-CN">{t(locale, "chinese")}</option>
+              <option value="en-US">{t(locale, "english")}</option>
+            </select>
+          </label>
+          <label className="config-field">
+            <span>{t(locale, "promptLanguage")}</span>
+            <select value={platform?.promptLocale ?? "zh-CN"} disabled={Boolean(savingSection)}
+              onChange={(event) => void handleSavePlatform("language", { prompt_locale: event.target.value }, "提示词语言已保存")}>
+              <option value="zh-CN">{t(locale, "chinese")}</option>
+              <option value="en-US">{t(locale, "english")}</option>
+            </select>
+          </label>
         </div>
+        <SaveStatus message={saveMessages.language} />
       </section>
 
       <section className="panel shared-settings-card appearance-settings-card">
@@ -332,12 +381,6 @@ export function SettingsPage({
           </button>
         </div>
       </section>
-
-      {platformMessage && (
-        <div className="context-note" role="status">
-          {platformMessage}
-        </div>
-      )}
 
       {/* L0 Summary Cards */}
       <div className="dependency-grid">
@@ -367,12 +410,12 @@ export function SettingsPage({
             <span>版本</span>
             <strong className="mono">{runtime.version ?? "—"}</strong>
           </div>
-          {platform && (
+          {runtimeDraft && (
             <label className="config-field runtime-choice-field">
               <span title="切换后会重新探测并让后续任务使用所选运行时。">当前容器引擎</span>
               <select
-                value={platform.runtime.provider}
-                onChange={(e) => setPlatform((curr) => curr ? { ...curr, runtime: { ...curr.runtime, provider: e.target.value as "podman" | "kiri" } } : curr)}
+                value={runtimeDraft.provider}
+                onChange={(event) => setRuntimeEdits({ ...runtimeEdits, provider: event.target.value as "podman" | "kiri" })}
               >
                 <option value="podman">Podman</option>
                 <option value="kiri">Kiri</option>
@@ -383,7 +426,7 @@ export function SettingsPage({
           <button className="secondary-button" onClick={() => void startRuntime()} disabled={checkingRuntime}>
             {checkingRuntime ? "检查中…" : `尝试启动 ${runtimeLabel}`}
           </button>
-          {runtimeMessage && <div className="context-note">{runtimeMessage}</div>}
+          <SaveStatus message={runtimeMessage} />
         </section>
 
         <section className="panel dependency-card harness-card" aria-labelledby="harness-heading">
@@ -398,11 +441,11 @@ export function SettingsPage({
               <h2 id="harness-heading">Harness</h2>
             </div>
             <span className="harness-count">
-              已启用 {harnessStatuses.filter(item => platform?.acp.enabled[item.id] ?? item.enabled).length} / {harnessStatuses.length}
+              已启用 {enabledHarnesses.length} / {harnessStatuses.length}
             </span>
           </div>
           {harnessStatuses.length ? (
-            <table className="harness-table" aria-labelledby="harness-heading">
+            <table className="harness-table" aria-labelledby="harness-heading" aria-busy={savingSection === "harness"}>
               <colgroup><col /><col className="harness-location-col" /><col className="harness-state-col" /></colgroup>
               <thead>
                 <tr><th scope="col">名称</th><th scope="col">运行位置</th><th scope="col">状态</th></tr>
@@ -414,16 +457,18 @@ export function SettingsPage({
                   <tr key={item.id}>
                     <th scope="row">{item.name}</th>
                     <td>
-                      <select aria-label={item.name + " 默认运行位置"} value={scope} disabled={!platform || savingPlatform}
-                        onChange={event => void handleSavePlatform({ acp: { scope: { [item.id]: event.target.value } } }, "已保存默认运行位置")}>
+                      <select aria-label={item.name + " 默认运行位置"} value={scope} disabled={!platform || Boolean(savingSection)}
+                        onChange={event => void handleSavePlatform("harness", { acp: { scope: { [item.id]: event.target.value } } }, "已保存默认运行位置")}>
                         <option value="container">容器</option>
                         <option value="local">本机</option>
                       </select>
                     </td>
                     <td>
                       <button type="button" role="switch" aria-checked={enabled} aria-label={item.name + " 启用状态"}
-                        className="harness-switch" disabled={!platform || savingPlatform}
-                        onClick={() => void handleSavePlatform({ acp: { enabled: { [item.id]: !enabled } } }, item.name + (enabled ? " 已停用" : " 已启用"))}>
+                        className="harness-switch" aria-disabled={!platform || Boolean(savingSection)}
+                        onClick={() => {
+                          if (platform) void handleSavePlatform("harness", { acp: { enabled: { [item.id]: !enabled } } }, item.name + (enabled ? " 已停用" : " 已启用"));
+                        }}>
                         <i aria-hidden="true" />{enabled ? "已启用" : "未启用"}
                       </button>
                     </td>
@@ -434,6 +479,7 @@ export function SettingsPage({
           ) : (
             <div className="empty-state">暂无 Harness</div>
           )}
+          <SaveStatus message={saveMessages.harness} />
         </section>
 
         {storage && (
@@ -517,8 +563,9 @@ export function SettingsPage({
               </label>
               <label className="config-field">
                 <span>官方 Harness</span>
-                <select value={credRuntime} onChange={(e) => setCredRuntime(e.target.value)}>
-                  {bootstrap.harnesses.filter(h => h.enabled).map((h) => (
+                <select value={selectedCredRuntime} onChange={(e) => setCredRuntime(e.target.value)}>
+                  <option value="" disabled>选择已启用的 Harness</option>
+                  {enabledHarnesses.map((h) => (
                     <option key={h.id} value={h.id}>
                       {h.name} ({h.id})
                     </option>
@@ -558,18 +605,18 @@ export function SettingsPage({
                   placeholder="输入对应官方 Harness 的 API Key…"
                   onChange={(e) => setCredValue(e.target.value)}
                 />
-                <button type="submit" className="primary-button" disabled={!credValue.trim() || savingCred}>
+                <button type="submit" className="primary-button" disabled={!selectedCredRuntime || !credValue.trim() || savingCred}>
                   {savingCred ? "加密写入中…" : "写入保险箱并绑定"}
                 </button>
               </div>
             </label>
           </form>
-          {credMessage && <div className="context-note">{credMessage}</div>}
+          <SaveStatus message={credMessage} />
         </details>
       </section>
 
       {/* Layer 2 & Layer 3: Container Sandbox / Egress Floor */}
-      {platform && (
+      {runtimeDraft && sandboxDraft && (
         <section className="panel shared-settings-card">
           <div className="panel-head">
             <div>
@@ -581,7 +628,7 @@ export function SettingsPage({
                     kind: "setting",
                     id: "platform:acp-sandbox",
                     label: "容器与沙箱底层配置",
-                    summary: `容器引擎=${platform.runtime.provider}，出网白名单=${platform.sandbox.egressAllowedHosts.join(",")}`,
+                    summary: `容器引擎=${runtimeDraft.provider}，出网白名单=${egressHostsText}`,
                   }}
                   onAsk={onAskForeman}
                 />
@@ -599,10 +646,8 @@ export function SettingsPage({
               <label className="config-field">
                 <span title="选择承载沙箱的容器引擎">容器引擎</span>
                 <select
-                  value={platform.runtime.provider}
-                  onChange={(e) =>
-                    setPlatform((curr) => (curr ? { ...curr, runtime: { ...curr.runtime, provider: e.target.value as "podman" | "kiri" } } : curr))
-                  }
+                  value={runtimeDraft.provider}
+                  onChange={(event) => setRuntimeEdits({ ...runtimeEdits, provider: event.target.value as "podman" | "kiri" })}
                 >
                   <option value="podman">Podman (Rootless)</option>
                   <option value="kiri">Kiri (Headless / WSL)</option>
@@ -611,31 +656,25 @@ export function SettingsPage({
               <label className="config-field">
                 <span>Podman 可执行文件路径覆盖</span>
                 <input
-                  value={platform.runtime.podmanExecutable ?? ""}
+                  value={runtimeDraft.podmanExecutable ?? ""}
                   placeholder="默认从 PATH 解析 podman"
-                  onChange={(e) =>
-                    setPlatform((curr) => (curr ? { ...curr, runtime: { ...curr.runtime, podmanExecutable: e.target.value } } : curr))
-                  }
+                  onChange={(event) => setRuntimeEdits({ ...runtimeEdits, podmanExecutable: event.target.value })}
                 />
               </label>
               <label className="config-field">
                 <span>Kiri Unix Socket 路径覆盖</span>
                 <input
-                  value={platform.runtime.kiriSocket ?? ""}
+                  value={runtimeDraft.kiriSocket ?? ""}
                   placeholder="/run/kiri/docker.sock"
-                  onChange={(e) =>
-                    setPlatform((curr) => (curr ? { ...curr, runtime: { ...curr.runtime, kiriSocket: e.target.value } } : curr))
-                  }
+                  onChange={(event) => setRuntimeEdits({ ...runtimeEdits, kiriSocket: event.target.value })}
                 />
               </label>
               <label className="config-field">
                 <span>DockerHub 镜像源加速地址</span>
                 <input
-                  value={platform.runtime.dockerhubMirror ?? ""}
+                  value={runtimeDraft.dockerhubMirror ?? ""}
                   placeholder="https://mirror.example.com"
-                  onChange={(e) =>
-                    setPlatform((curr) => (curr ? { ...curr, runtime: { ...curr.runtime, dockerhubMirror: e.target.value } } : curr))
-                  }
+                  onChange={(event) => setRuntimeEdits({ ...runtimeEdits, dockerhubMirror: event.target.value })}
                 />
               </label>
             </div>
@@ -643,11 +682,9 @@ export function SettingsPage({
               <label className="config-field">
                 <span>Egress 隔离代理镜像（固定 sha256 digest）</span>
                 <input
-                  value={platform.sandbox.egressRelayImage ?? ""}
+                  value={sandboxDraft.egressRelayImage ?? ""}
                   placeholder="registry.example/egress-relay@sha256:..."
-                  onChange={(e) =>
-                    setPlatform((curr) => (curr ? { ...curr, sandbox: { ...curr.sandbox, egressRelayImage: e.target.value } } : curr))
-                  }
+                  onChange={(event) => setSandboxEdits({ ...sandboxEdits, egressRelayImage: event.target.value })}
                 />
               </label>
               <label className="config-field">
@@ -655,7 +692,7 @@ export function SettingsPage({
                 <input
                   value={egressHostsText}
                   placeholder="api.anthropic.com, api.openai.com, api.deepseek.com"
-                  onChange={(e) => setEgressHostsText(e.target.value)}
+                  onChange={(e) => setEgressHostsEdit(e.target.value)}
                 />
               </label>
               <label className="config-field">
@@ -664,12 +701,8 @@ export function SettingsPage({
                   type="number"
                   min={0}
                   max={86400}
-                  value={platform.sandbox.foremanUnavailableGraceSeconds}
-                  onChange={(e) =>
-                    setPlatform((curr) =>
-                      curr ? { ...curr, sandbox: { ...curr.sandbox, foremanUnavailableGraceSeconds: Number(e.target.value) } } : curr,
-                    )
-                  }
+                  value={sandboxDraft.foremanUnavailableGraceSeconds}
+                  onChange={(event) => setSandboxEdits({ ...sandboxEdits, foremanUnavailableGraceSeconds: Number(event.target.value) })}
                 />
               </label>
             </div>
@@ -677,30 +710,21 @@ export function SettingsPage({
               <button
                 type="button"
                 className="primary-button"
-                disabled={savingPlatform}
-                onClick={() =>
-                  void handleSavePlatform({
-                    runtime: platform.runtime,
-                    sandbox: {
-                      ...platform.sandbox,
-                      egressAllowedHosts: egressHostsText
-                        .split(",")
-                        .map((s) => s.trim())
-                        .filter(Boolean),
-                    },
-                  })
-                }
+                disabled={Boolean(savingSection)}
+                onClick={() => void handleSaveRuntimeSettings()}
               >
-                {savingPlatform ? "保存中…" : "热更新容器与沙箱配置"}
+                {savingSection === "runtime" ? "保存中…" : "热更新容器与沙箱配置"}
               </button>
             </div>
+            <SaveStatus message={saveMessages.runtime} />
           </details>
 
           <div className="passive-card-actions">
-            <button type="button" className="secondary-button" disabled={savingPlatform} onClick={() => void handleResetForemanSessions()}>
+            <button type="button" className="secondary-button" disabled={resettingSessions} onClick={() => void handleResetForemanSessions()}>
               重置本机厂长会话恢复游标
             </button>
           </div>
+          <SaveStatus message={resetMessage} />
         </section>
       )}
 
@@ -780,11 +804,7 @@ export function SettingsPage({
               {savingConstitution ? "保存并交给 Foreman…" : "保存并交给 Foreman 校验"}
             </button>
           </div>
-          {constitutionMessage && (
-            <div className="context-note" role="status">
-              {constitutionMessage}
-            </div>
-          )}
+          <SaveStatus message={constitutionMessage} />
         </details>
 
         <details className="detail-collapse">
