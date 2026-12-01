@@ -1058,7 +1058,7 @@ export async function spawnOfficialProcess(
     async function stop(): Promise<void> {
       if (resolvedImage && !relay && child.exitCode === 0) return; // The engine has already processed --rm.
       try {
-        if (!resolvedImage && process.platform === "win32" && child.exitCode === null && child.signalCode === null
+        if (!resolvedImage && process.platform === "win32" && child.exitCode == null && child.signalCode == null
             && Number.isSafeInteger(child.pid) && child.pid > 0) {
           // npm's Windows command wrapper and its native descendants can share the stdout pipe.
           const taskkill = resolve(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe");

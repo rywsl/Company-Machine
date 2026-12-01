@@ -708,7 +708,8 @@ describe("Foreman official Harness dispatch", () => {
       expect(app.store.listQueuedForemanMessageIds()).toEqual([pending.id, current.id, future.id]);
       await app.foreman.dispatch(current.id);
       const history = prompts[0].match(/(?:历史对话[^\n]*|Conversation history[^\n]*)\n(.*?)\n\n/s)?.[1];
-      expect(JSON.parse(history)).toEqual([
+      expect(history).toBeDefined();
+      expect(JSON.parse(history!)).toEqual([
         { user: "前序二", foreman: "回复二" }, { user: "前序三", foreman: "回复三" },
         { user: long, foreman: long }, { user: "私有项目接入说明", foreman: "私有项目接入回复" },
       ]);

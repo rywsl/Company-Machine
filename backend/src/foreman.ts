@@ -17,6 +17,13 @@ import { randomUuid } from "./legacy/foundation";
 import { getActivePlatformSettings } from "./platform-settings";
 import { promptText } from "./prompt-catalog";
 
+function redactForemanValue(value: unknown, credential?: string): unknown {
+  if (typeof value === "string") return redactForemanText(value, credential);
+  if (Array.isArray(value)) return value.map((item) => redactForemanValue(item, credential));
+  if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, redactForemanValue(item, credential)]));
+  return value;
+}
+
 export interface ForemanCoordinatorOptions {
   store: SqliteStore;
   events: EventBus;
@@ -387,7 +394,7 @@ export class ForemanCoordinator {
             ...(toolStatus ? { toolStatus: redactForemanText(toolStatus, credential?.value).slice(0, 64) } : {}),
             ...(failedEvent ? { reason: redactForemanText(harnessFailureReason(event), credential?.value).slice(0, 400) } : {}),
             ...(source ? { source } : {}),
-            ...(event.raw ? { raw: event.raw } : {}),
+            ...(event.raw && !isReply ? { raw: redactForemanValue(event.raw, credential?.value) } : {}),
           };
           const sessionType = `foreman.session.${event.type}`;
           if (isReply && text) {

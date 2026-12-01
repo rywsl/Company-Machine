@@ -119,6 +119,7 @@ test("scoped SSE filters foreign events and redacts event payloads", async () =>
     const response = await app.fetch(new Request("http://localhost/api/v1/events", { headers: { authorization: "Bearer viewer" } }));
     expect(response.status).toBe(200);
     const reader = response.body!.getReader();
+    expect(new TextDecoder().decode((await reader.read()).value)).toBe(": connected\n\n");
     const first = await reader.read();
     await reader.cancel();
     const text = new TextDecoder().decode(first.value);

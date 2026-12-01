@@ -834,7 +834,7 @@ export class OperatorCoordinator {
     return [
       promptText(locale, "operator.task", { runId, operator: unit.name, projectId: unit.projectId ?? "" }),
       ...(typeof projectRequirements === "string" && projectRequirements.trim() ? [promptText(locale, "operator.requirements", { requirements: projectRequirements.trim() })] : []),
-      ...(requirements ? [promptText(locale, "operator.requirements", { requirements })] : []),
+      ...(typeof requirements === "string" && requirements ? [promptText(locale, "operator.requirements", { requirements })] : []),
       (() => {
         const kernel = this.options.store.getBusinessRun(runId)?.metadata.kernel;
         return kernel && typeof kernel === "object" ? promptText(locale, "operator.kernelBound", { kernel: JSON.stringify(kernel) }) : promptText(locale, "operator.kernelUnbound");

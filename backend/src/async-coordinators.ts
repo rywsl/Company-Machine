@@ -480,7 +480,7 @@ export class AsyncForemanCoordinator {
       await turn.close();
       if (!this.closed) {
         const reason = redactForemanText(error instanceof Error ? error.message : String(error), credential?.value);
-        await this.options.store.failForemanMessage(id, reason, claimToken, Boolean(persistentSession && definition.supportsResume && (officialSessionId ?? resumeId)));
+        await this.options.store.failForemanMessage(id, reason, claimToken, Boolean(persistentSession && (officialSessionId ?? resumeId)));
       }
     } finally {
       clearInterval(lease);

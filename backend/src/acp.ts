@@ -521,6 +521,7 @@ class AcpSession implements HarnessSession {
             metadata: {
               terminal: true,
               ...(reason ? { transportError: reason, reason } : {}),
+              ...(stopReason === "refusal" ? { officialFailure: true } : {}),
               ...(stopReason !== undefined ? { stopReason } : {}),
             },
             raw: message,
