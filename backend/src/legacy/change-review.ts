@@ -163,6 +163,8 @@ export class ChangeSetReviewer {
       return result();
     }
     const turn = new HarnessTurn();
+    let timedOut = false;
+    const deadline = setTimeout(() => { timedOut = true; void turn.close(); }, selected.reviewer.timeout * 1000);
     let voted = false;
     let accepting = true;
     let failure: ReviewFailure = "mailbox_failed";
@@ -246,12 +248,14 @@ export class ChangeSetReviewer {
       if (accepting) failure = "no_vote";
     } catch (error) {
       accepting = false;
-      if (error instanceof Error) {
+      if (timedOut) failure = "session_timeout";
+      else if (error instanceof Error) {
         if (error.message === "SESSION_TIMEOUT" || error.message === "ACP session startup timed out") failure = "session_timeout";
         else if (failure === "launch_failed" && error.message.startsWith("ACP ")) failure = "session_failed";
       }
     }
     finally {
+      clearTimeout(deadline);
       await turn.close();
       await mailbox.pollOnce().catch(() => { if (accepting) failure = "mailbox_failed"; });
       await mailbox.stop().catch(() => { if (accepting) failure = "mailbox_failed"; });

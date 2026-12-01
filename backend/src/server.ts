@@ -1,5 +1,6 @@
 import { webStaticResponse } from "./web-static";
 import { EventBus } from "./event-bus";
+import { eventStreamResponse } from "./event-stream";
 import { BUSINESS_RECORD_SCHEMA, SqliteStore, type AssetCursor } from "./db";
 import { isDeploymentVaultReference, UnavailableVaultStore, VaultStore, type VaultAccess } from "./vault";
 import { exportBusinessSystem, exportBusinessSystemAsync, importBusinessSystem } from "./business-portability";
@@ -2791,17 +2792,21 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         constitution: await constitutionProjection(storageRoot, store) });
     }
     if (url.pathname === "/api/v1/events" && request.method === "GET") {
-      const signal = AbortSignal.any([request.signal, eventStreams.signal]);
       const filter = webReadScope(url, principal, store);
       if (filter instanceof Response) return filter;
+      const cursor = Number(request.headers.get("last-event-id") ?? url.searchParams.get("cursor"));
       const typeFilter = new Set((url.searchParams.get("event_type") ?? url.searchParams.get("event_types") ?? "").split(",").map((value) => value.trim()).filter(Boolean));
-      const filtered = (event: Event) => (!typeFilter.size || typeFilter.has(event.type))
-        && (event.type.startsWith("harness.profile.") || eventInWebScope(store, event, filter));
-      if (principal?.scoped && principal.role !== "admin") {
-        return eventsResponse(events, request.headers.get("last-event-id") ?? url.searchParams.get("cursor"), signal,
-          {}, (event) => filtered(event) && scopedEventVisible(principal, store, event));
-      }
-      return eventsResponse(events, request.headers.get("last-event-id") ?? url.searchParams.get("cursor"), signal, {}, filtered);
+      return eventStreamResponse({
+        cursor: Number.isSafeInteger(cursor) && cursor >= 0 ? cursor : 0,
+        clock: store.clock,
+        signal: AbortSignal.any([request.signal, eventStreams.signal]),
+        after: (sequence, limit) => events.after(sequence, limit),
+        subscribe: (wake) => events.subscribe(wake),
+        visible: (event) => (!typeFilter.size || typeFilter.has(event.type))
+          && (event.type.startsWith("harness.profile.") || eventInWebScope(store, event, filter))
+          && (!principal || scopedEventVisible(principal, store, event)),
+        project: portableValue,
+      });
     }
     if (request.method === "GET" && !url.pathname.startsWith("/api/")) return webStaticResponse(url.pathname);
     return response({ error: "not found" }, 404);
@@ -3716,62 +3721,6 @@ function scopedEventVisible(principal: AuthPrincipal, store: SqliteStore, event:
   if (event.type.startsWith("business-system.") && typeof data.id === "string") return canAccessSystem(principal, data.id);
   if (event.type.startsWith("project.") && typeof data.id === "string") return canAccessProject(principal, store, data.id);
   return false;
-}
-
-function eventsResponse(events: EventBus, cursor: string | null, signal: AbortSignal, cors: Record<string, string> = {}, visible?: (event: Event) => boolean): Response {
-  const startSequence = Number(cursor);
-  let sequence = Number.isSafeInteger(startSequence) && startSequence >= 0 ? startSequence : 0;
-  let page: Event[] = [];
-  let index = 0;
-  let closed = false;
-  let wake: (() => void) | undefined;
-  let cleanup = () => {};
-  const encoder = new TextEncoder();
-  const stream = new ReadableStream<Uint8Array>({
-    start(controller) {
-      const abort = () => { cleanup(); controller.close(); };
-      const unsubscribe = events.subscribe(() => wake?.());
-      cleanup = () => {
-        closed = true;
-        unsubscribe();
-        signal.removeEventListener("abort", abort);
-        page = [];
-        wake?.();
-      };
-      if (signal.aborted) abort();
-      else signal.addEventListener("abort", abort, { once: true });
-    },
-    async pull(controller) {
-      try {
-        while (!closed) {
-          if (index === page.length) {
-            page = events.after(sequence, 128);
-            index = 0;
-          }
-          const event = page[index];
-          if (event) {
-            index++;
-            sequence = event.seq;
-            if (visible && !visible(event)) continue;
-            const data = event.data && typeof event.data === "object" ? { ...event.data, type: event.type } : { type: event.type, value: event.data };
-            controller.enqueue(encoder.encode(`id: ${event.seq}\nevent: mao.event\ndata: ${JSON.stringify(portableValue(data))}\n\n`));
-            return;
-          }
-          // Local publishers wake immediately. A CLI writing the same database cannot notify this process.
-          await new Promise<void>((resolve) => {
-            const timer = setTimeout(resolve, 250);
-            wake = () => { clearTimeout(timer); resolve(); };
-          });
-          wake = undefined;
-        }
-      } catch (error) {
-        cleanup();
-        controller.error(error);
-      }
-    },
-    cancel() { cleanup(); },
-  });
-  return new Response(stream, { headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache", "connection": "keep-alive", ...cors } });
 }
 
 export function startServer(options: BackendAppOptions & { port?: number; hostname?: string } = {}) {

@@ -608,8 +608,9 @@ describe("Bun business backend", () => {
       app.events.publish("project.intake.created", { projectId: "p-1" });
       const response = await app.fetch(new Request("http://localhost/api/v1/events?cursor=0"));
       expect(response.headers.get("content-type")).toContain("text/event-stream");
-      const reader = response.body?.getReader();
-      const chunk = await reader?.read();
+      const reader = response.body!.getReader();
+      expect(new TextDecoder().decode((await reader.read()).value)).toBe(": connected\n\n");
+      const chunk = await reader.read();
       const text = new TextDecoder().decode(chunk?.value);
       expect(text).toContain("event: mao.event");
       expect(text).toContain('"type":"project.intake.created"');
@@ -632,6 +633,7 @@ describe("Bun business backend", () => {
       }));
       const reader = response.body!.getReader();
       const decoder = new TextDecoder();
+      expect(decoder.decode((await reader.read()).value)).toBe(": connected\n\n");
       const ids: number[] = [];
       for (let i = 12; i <= 141; i++) {
         const { value } = await reader.read();

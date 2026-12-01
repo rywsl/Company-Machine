@@ -928,9 +928,11 @@ describe("official Harness boundary", () => {
         ...(frameAfterStart ? [frameAfterStart] : []),
       ], Boolean(frameAfterStart));
       const session = await transport.start(acpRequest);
-      expect(await collectPrompt(session)).toMatchObject([{ type: "raw", sessionId: "s", metadata: expected.stopReason
+      const collected = await collectPrompt(session);
+      expect(collected).toMatchObject([{ type: "raw", sessionId: "s", metadata: expected.stopReason
         ? { terminal: true, stopReason: expected.stopReason }
-        : { terminal: true, transportError: expect.any(String) } }]);
+        : { terminal: true } }]);
+      if (!expected.stopReason) expect(typeof collected[0].metadata?.transportError).toBe("string");
     }
   });
 

@@ -3,6 +3,7 @@ import { webStaticResponse } from "./web-static";
 import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { AsyncBusinessStore, openAsyncBusinessStore, packageAcceptanceTrigger, type RuntimeControlEffects } from "./async-db";
+import { eventStreamResponse } from "./event-stream";
 import { readBusinessGraphInputChanges } from "./business-graph-shadow";
 import { executeOfflineGraphPlan, readGraphShadowCases, readGraphShadowProviderApproval } from "./business-graph-harness-shadow";
 import { createAsyncStorageProviders, closeAsyncStorage, type AsyncStorageFactoryOptions } from "./storage-factory";
@@ -430,6 +431,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     },
   }));
   const activeDispatches = new Map<string, Promise<void>>();
+  const eventStreams = new AbortController();
   const unsubscribeRegistry = storePromise.then((store) => store.onEvent(async (event) => {
     if (event.type !== "foreman.message.completed") return;
     const data = event.data as { id?: string };
@@ -2280,37 +2282,17 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
          return response(publicUnit(unit));
       }
       if (url.pathname === "/api/async/events" && method === "GET" && request.headers.get("accept")?.includes("text/event-stream")) {
-        const encoder = new TextEncoder();
-         let cursor = Number(request.headers.get("last-event-id") ?? url.searchParams.get("after") ?? url.searchParams.get("cursor") ?? 0);
-         if (!Number.isSafeInteger(cursor) || cursor < 0) return response({ error: "invalid event cursor" }, 400);
+        const cursor = Number(request.headers.get("last-event-id") ?? url.searchParams.get("after") ?? url.searchParams.get("cursor") ?? 0);
+        if (!Number.isSafeInteger(cursor) || cursor < 0) return response({ error: "invalid event cursor" }, 400);
         const typeFilter = new Set((url.searchParams.get("event_type") ?? url.searchParams.get("event_types") ?? "").split(",").map((value) => value.trim()).filter(Boolean));
-        let disconnected = false;
-        const stream = new ReadableStream<Uint8Array>({
-          async start(controller) {
-            try {
-              controller.enqueue(encoder.encode(": connected\n\n"));
-              let heartbeat = business.clock.now().getTime();
-              while (!disconnected && !request.signal.aborted) {
-                const events = await business.eventsAfter(cursor, 100);
-                for (const event of events) {
-                  if (disconnected || request.signal.aborted) break;
-                  if (typeFilter.size && !typeFilter.has(event.type) || !await visibleEvent(event)) continue;
-                  controller.enqueue(encoder.encode(`id: ${event.seq}\nevent: mao.event\ndata: ${JSON.stringify({ ...(event.data && typeof event.data === "object" ? event.data : { value: event.data }), type: event.type })}\n\n`));
-                }
-                cursor = events.at(-1)?.seq ?? cursor;
-                const now = business.clock.now().getTime();
-                if (!disconnected && now - heartbeat >= 15_000) {
-                  controller.enqueue(encoder.encode(": heartbeat\n\n"));
-                  heartbeat = now;
-                }
-                await new Promise((resolve) => setTimeout(resolve, 250));
-              }
-            } catch (error) { if (!disconnected && !request.signal.aborted) controller.error(error); }
-            finally { try { controller.close(); } catch { /* client already disconnected */ } }
-          },
-          cancel() { disconnected = true; },
+        return eventStreamResponse({
+          cursor,
+          clock: business.clock,
+          signal: AbortSignal.any([request.signal, eventStreams.signal]),
+          after: (sequence, limit) => business.eventsAfter(sequence, limit),
+          subscribe: (wake) => business.onEvent(wake),
+          visible: (event) => (!typeFilter.size || typeFilter.has(event.type)) && visibleEvent(event),
         });
-        return new Response(stream, { headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache", connection: "keep-alive" } });
       }
       if (url.pathname === "/api/async/events" && method === "GET") {
         const cursor = Number(request.headers.get("last-event-id") ?? url.searchParams.get("after") ?? url.searchParams.get("cursor") ?? 0);
@@ -2633,6 +2615,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   let closing: Promise<void> | undefined;
   return { storage, store: storePromise, legacy: legacyPromise, fetch, recoverQueuedWork, shutdown: () => closing ??= (async () => {
     stopped = true;
+    eventStreams.abort();
     for (const controller of verificationJobs.values()) controller.abort();
     verificationJobs.clear();
     await Promise.allSettled([recovery]);
