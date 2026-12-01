@@ -34,7 +34,7 @@ export function AskForemanButton({
 }
 
 const KIND_LABELS: Record<string, string> = {
-  workarea: "厂区",
+  workarea: "生产单元",
   operator: "Operator",
   operator_script: "脚本",
   machine: "Machine",

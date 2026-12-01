@@ -91,7 +91,7 @@ export function buildWebMentionTree(input: { graph?: GraphLike; assets?: unknown
       label: text(graph.title, graph.id),
       summary: "当前可见范围",
       capabilities: ["ask", "inspect"],
-      children: [{ kind: "group", id: `${graph.id}:topology`, label: "执行拓扑", summary: "按物料和条件连接的工位记录", capabilities: ["search"], children }],
+      children: [{ kind: "group", id: `${graph.id}:topology`, label: "产线结构", summary: "按物料和条件连接的工位记录", capabilities: ["search"], children }],
     });
   }
 

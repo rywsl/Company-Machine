@@ -187,7 +187,7 @@ export function WorkareaIntegrations({
                 reference={{
                   kind: "workarea",
                   id: businessSystemId,
-                  label: `厂区 ${businessSystemId} 外部集成`,
+                  label: `生产单元 ${businessSystemId} 外部集成`,
                   summary: `入站路由 ${routes.length} 条，出站订阅 ${webhooks.length} 条`,
                   businessSystemId,
                 }}

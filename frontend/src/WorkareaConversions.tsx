@@ -75,7 +75,7 @@ export function WorkareaConversions({ businessSystemId, revision }: { businessSy
       <h2 id={`${panelId}-title`}>物料转换</h2>
       {failed && <p role="status">无法读取物料转换。</p>}
       {!failed && !records && <p role="status">正在读取物料转换…</p>}
-      {!failed && records?.length === 0 && <p>当前厂区还没有转换记录。</p>}
+      {!failed && records?.length === 0 && <p>当前生产单元还没有转换记录。</p>}
       {!!records?.length && <ul className="conversion-flows">
         {records.map((conversion) => <ConversionFlow key={conversion.id} conversion={conversion} />)}
       </ul>}

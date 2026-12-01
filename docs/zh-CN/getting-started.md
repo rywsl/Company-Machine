@@ -97,4 +97,4 @@ bun run factory project intake --name "视频生产系统" --repo https://exampl
 bun run factory status
 ```
 
-Web App 提供同样的 Intake、厂长对话、DAG、物料血缘、项目资源请求和运行时设置。`bun run acceptance:bun` 运行活动 Bun 验收套件。
+Web App 提供同样的 Intake、厂长对话、产线、物料血缘、项目资源请求和运行时设置。`bun run acceptance:bun` 运行活动 Bun 验收套件。

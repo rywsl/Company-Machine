@@ -65,7 +65,7 @@ export function BusinessPackagePanel({
           const result = await importBusinessBundle(file);
           setInstallation(result);
           onImported(result);
-          setMessage(`已导入 ${result.members.length} 个厂区，请完成买方配置`);
+          setMessage(`已导入 ${result.members.length} 个生产单元，请完成买方配置`);
         } else {
           const result = await importBusinessPackage(file);
           const single: BusinessBundleInstallation = {
@@ -133,7 +133,7 @@ export function BusinessPackagePanel({
       }
       const result = await acceptBusinessBundle(installation.installationId, { run_key: crypto.randomUUID(), members });
       setInstallation(result);
-      setMessage(result.state === "accepted" ? "整包验收通过，所有厂区已开放运行" : result.message ?? "整包验收已提交");
+      setMessage(result.state === "accepted" ? "整包验收通过，所有生产单元已开放运行" : result.message ?? "整包验收已提交");
       if (result.state === "accepted") onAccepted();
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "整包验收失败");
@@ -171,7 +171,7 @@ export function BusinessPackagePanel({
       <form className="intake-form" onSubmit={onSubmit}>
         {importing && !installation ? (
           <>
-            <p>导入可移植的 .mao.zip 或 .mao.tar 商业业务包。系统会在单一事务内重建项目、Operator/Machine、DAG 与 CAS 物料闭包。</p>
+            <p>导入可移植的 .mao.zip 或 .mao.tar 商业业务包。系统会在单一事务内重建项目、Operator/Machine、产线与 CAS 物料闭包。</p>
             <div className="file-picker-card package-file-picker">
               <div><strong>业务包 ZIP / TAR</strong><small>{file ? `${file.name} · ${(file.size / 1024 / 1024).toFixed(1)} MiB` : "最多 64 MiB，点击选择文件"}</small></div>
               <label className="secondary-button file-picker-button">选择文件<input className="visually-hidden-input" type="file" accept=".zip,.tar,application/zip,application/x-tar" onChange={(event) => setFile(event.target.files?.[0])} required /></label>
@@ -179,7 +179,7 @@ export function BusinessPackagePanel({
           </>
         ) : importing && installation ? (
           <>
-            <p>这次导入包含 {installation.members.length} 个厂区。请逐项配置资源和 Operator，全部完成后再启动整包验收。</p>
+            <p>这次导入包含 {installation.members.length} 个生产单元。请逐项配置资源和 Operator，全部完成后再启动整包验收。</p>
             <div className="bundle-installation-state">
               <span className={`status-badge ${installation.state === "accepted" ? "good" : installation.state === "failed" ? "bad" : "warn"}`}>{installation.state}</span>
               {installation.installationId && <small className="mono">安装实例 {installation.installationId}</small>}
@@ -202,7 +202,7 @@ export function BusinessPackagePanel({
                     <textarea value={bundleRefs[member.id] ?? ""} onChange={(event) => setBundleRefs((current) => ({ ...current, [member.id]: event.target.value }))} placeholder="material://…" />
                   </label>
                   <small>项目密钥、连接器和 Operator Harness 需要在买方主机配置，密钥值不会写入业务包。</small>
-                  {onOpenWorkarea && <button type="button" className="text-button" onClick={() => onOpenWorkarea(member.id)}>打开厂区配置 Operator</button>}
+                  {onOpenWorkarea && <button type="button" className="text-button" onClick={() => onOpenWorkarea(member.id)}>打开生产单元配置 Operator</button>}
                 </details>
               ))}
             </div>
@@ -211,7 +211,7 @@ export function BusinessPackagePanel({
           </>
         ) : (
           <>
-            <p>请先在项目资源中配置此厂区需要的凭据，随后启动买方验收运行以核验产线交付质量。</p>
+            <p>请先在项目资源中配置此生产单元需要的凭据，随后启动买方验收运行以核验产线交付质量。</p>
             <div className="wizard-steps">
               <div className="wizard-step">
                 <strong>步骤 1 · 核对项目凭据</strong>
@@ -328,7 +328,7 @@ export function BusinessBundleExport({ targets }: { targets: BusinessBundleTarge
     try {
       await downloadBusinessBundle(targets);
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "厂区业务包导出失败");
+      setMessage(error instanceof Error ? error.message : "生产单元业务包导出失败");
     } finally {
       setBusy(false);
     }
@@ -336,7 +336,7 @@ export function BusinessBundleExport({ targets }: { targets: BusinessBundleTarge
   return (
     <>
       <button className="secondary-button" onClick={() => void download()} disabled={busy}>
-        {busy ? "正在导出…" : `导出已选厂区（${targets.length}）`}
+        {busy ? "正在导出…" : `导出已选生产单元（${targets.length}）`}
       </button>
       {message && <span className="context-note" role="alert">{message}</span>}
     </>

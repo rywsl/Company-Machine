@@ -136,7 +136,7 @@ function buildLocalTree(graph: Graph | null | undefined, assets: AssetRecord[], 
     roots.push({
       ref: { kind: "workarea", id: graph.id, label: graph.title, summary: "当前范围" },
       capabilities: ["ask", "inspect"],
-      children: [{ ref: { kind: "group", id: `${graph.id}:topology`, label: "执行拓扑", summary: "按连接展开工位记录" }, children, capabilities: ["search"] }],
+      children: [{ ref: { kind: "group", id: `${graph.id}:topology`, label: "产线结构", summary: "按连接展开工位记录" }, children, capabilities: ["search"] }],
     });
   }
   const artifacts = assets.filter((asset) => asset.record_type !== "material");

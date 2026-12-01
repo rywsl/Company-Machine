@@ -615,7 +615,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           }
           if (url.pathname === "/api/web/graph" && url.searchParams.get("scope") === "workarea") {
             const workarea = url.searchParams.get("workarea");
-            if (!workarea || !explicitSystemScope(principal, workarea)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据只能读取已授权厂区图" }, 403);
+            if (!workarea || !explicitSystemScope(principal, workarea)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据只能读取已授权生产单元图" }, 403);
           }
         }
       const body = async () => textBody(request);
@@ -695,7 +695,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
                 return line === requestedId || line?.replace(/^Line:/i, "") === requestedId?.replace(/^Line:/i, "");
               })
             : allSystems.find((system) => system.id === requestedId);
-          if (!requestedId || !targetSystem || !hasWholeSystemScope(targetSystem.id)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有完整厂区导出权限" }, 403);
+          if (!requestedId || !targetSystem || !hasWholeSystemScope(targetSystem.id)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有完整生产单元导出权限" }, 403);
         }
         return exportBusinessBundleResponse(new Request(request.url, { method: "POST", body: JSON.stringify({ targets: rawTargets }), headers: { "content-type": "application/json" } }), {
           store: business, root: asyncRoot, blob: storage.blob, secret: storage.secret, validateGraph: validateAsyncGraph,
@@ -712,7 +712,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (installationId) {
           const members = (await business.listBusinessSystems()).filter((candidate) => candidate.metadata.bundleInstallationId === installationId);
           if (members.some((candidate) => (candidate.metadata.portability as { state?: string } | undefined)?.state !== "accepted")) {
-            return response({ code: "BUSINESS_BUNDLE_ACCEPTANCE_REQUIRED", message: "整包验收尚未全部通过，暂不能启动厂区" }, 409);
+            return response({ code: "BUSINESS_BUNDLE_ACCEPTANCE_REQUIRED", message: "整包验收尚未全部通过，暂不能启动生产单元" }, 409);
           }
         }
         return undefined;
@@ -1087,7 +1087,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const graph = scope === "workarea"
           ? await graphFor(workarea ?? undefined)
           : bootstrap.graph.factory;
-        if (!graph) return response({ code: "WORKAREA_NOT_FOUND", message: "厂区不存在" }, 404);
+        if (!graph) return response({ code: "WORKAREA_NOT_FOUND", message: "生产单元不存在" }, 404);
         return response(buildWebMentionTree({ graph, assets: bootstrap.assets, logs: bootstrap.logs, query: url.searchParams.get("q") ?? "" }));
       }
       if (url.pathname === "/api/web/talk" && method === "GET") {
@@ -1405,7 +1405,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
               }
             });
           }
-          return response({ installationId, state: accepted ? "accepted" : "needs_acceptance", members: systems.map((system, index) => ({ id: system.id, name: system.name, sourceKind: system.metadata.bundleMemberKind, state: results[index]?.state ?? "needs_acceptance" })), message: accepted ? undefined : "仍有厂区未完成验收" }, accepted ? 200 : 202);
+          return response({ installationId, state: accepted ? "accepted" : "needs_acceptance", members: systems.map((system, index) => ({ id: system.id, name: system.name, sourceKind: system.metadata.bundleMemberKind, state: results[index]?.state ?? "needs_acceptance" })), message: accepted ? undefined : "仍有生产单元未完成验收" }, accepted ? 200 : 202);
         }
       }
       if (url.pathname === "/api/async/business-systems" && method === "POST") {
@@ -1442,7 +1442,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const status = input.status === "active" || input.status === "disabled" || input.status === "archived" ? input.status : undefined;
         const hidden = typeof input.hidden === "boolean" ? input.hidden : undefined;
         if (input.status !== undefined && status === undefined || input.hidden !== undefined && hidden === undefined || status === undefined && hidden === undefined) {
-          return response({ code: "BUSINESS_SYSTEM_CONTROL_INVALID", message: "厂区状态或隐藏设置无效" }, 400);
+          return response({ code: "BUSINESS_SYSTEM_CONTROL_INVALID", message: "生产单元状态或隐藏设置无效" }, 400);
         }
         const item = await business.updateBusinessSystemControl(id(systemMatch[1]), { status, hidden });
         if (item) await business.appendEvent("business-system.updated", { id: item.id, status: item.status, hidden: businessSystemHidden(item) });
@@ -2159,7 +2159,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const input = await body();
          const system = await business.getBusinessSystem(id(systemRuns[1]));
          if (!system) return response({ error: "business system was not found" }, 404);
-         if (businessSystemDisabled(system)) return response({ code: "BUSINESS_SYSTEM_DISABLED", message: "厂区已禁用，不能启动新的业务运行" }, 409);
+         if (businessSystemDisabled(system)) return response({ code: "BUSINESS_SYSTEM_DISABLED", message: "生产单元已禁用，不能启动新的业务运行" }, 409);
          const inputs = stringRefs(input.inputs);
         const externalId = typeof (input.externalId ?? input.external_id) === "string" ? String(input.externalId ?? input.external_id).trim() : undefined;
         const idempotencyKey = typeof (input.idempotencyKey ?? input.idempotency_key) === "string" ? String(input.idempotencyKey ?? input.idempotency_key).trim() : undefined;
@@ -2235,7 +2235,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
          if (!existing) return response({ error: "run was not found" }, 404);
          if (!hasWholeSystemScope(existing.businessSystemId)) return response({ code: "FORBIDDEN_SCOPE", message: "只有业务系统范围凭据可以控制整单运行" }, 403);
         const system = await business.getBusinessSystem(existing.businessSystemId);
-        if (system && businessSystemDisabled(system) && runAction[2] !== "cancel") return response({ code: "BUSINESS_SYSTEM_DISABLED", message: "厂区已禁用，不能派发或重试业务运行" }, 409);
+        if (system && businessSystemDisabled(system) && runAction[2] !== "cancel") return response({ code: "BUSINESS_SYSTEM_DISABLED", message: "生产单元已禁用，不能派发或重试业务运行" }, 409);
         if (existing.trigger === packageAcceptanceTrigger && runAction[2] === "retry") {
           return response({ code: "PACKAGE_ACCEPTANCE_RETRY_REQUIRED", message: "请在业务包验收入口发起新的验收运行" }, 409);
         }

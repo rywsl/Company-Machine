@@ -36,7 +36,7 @@
 | **Machine（机器）** | 用 *Machine Package* 描述的现成产品 | OpenMontage、MoneyPrinterTurbo、ffmpeg、rclone |
 | **Operator（操作工）** | 驱动机器的一方 | Claude Code、Codex、Pi、Qwen Code 等官方 Harness、脚本、人工收件箱 |
 | **Station（工位）** | Recipe × Operator × Policy，端口带类型 | `explainer@3`、`dub@2`、`publish-s3@2` |
-| **Line（产线）** | 由工位组成、带类型的 DAG，可含受限的动态结构 | `explainer-multilang@5` |
+| **Line（产线）** | 由工位组成、带类型的业务产线，可含受限的动态结构 | `explainer-multilang@5` |
 | **Source / Sink** | 从外部摄入 / 向外部发布的工位 | webhook 摄入 / S3、GitHub、YouTube |
 | **Foreman（厂长）** | 通过经过验证的 ChangeSet 维护工厂的外部 agent | 一个已配置官方 Harness 的会话 |
 
@@ -86,7 +86,7 @@ bun run factory project intake --name "视频生产系统" --repo https://exampl
 bun run backend/src/index.ts
 ```
 
-项目来源、Operator、Machine、DAG、物料血缘、Foreman 对话、项目资源请求和运行时状态都从 Bun Web App 管理。旧实现可通过 Git 历史查看。
+项目来源、Operator、Machine、产线、物料血缘、Foreman 对话、项目资源请求和运行时状态都从 Bun Web App 管理。旧实现可通过 Git 历史查看。
 
 ---
 
@@ -136,7 +136,7 @@ flowchart LR
 | 层 | 职责 | 主要代码 |
 |---|---|---|
 | **内核** | MRL 表达式、规则求值、业务记录和事件日志 | `backend/mrl/`、`backend/src/models.ts`、`backend/src/event-bus.ts` |
-| **业务结构层** | 业务系统、Operator、Machine、物料和 DAG 记录 | `backend/src/db.ts`、`backend/src/models.ts` |
+| **业务结构层** | 业务系统、Operator、Machine、物料和产线记录 | `backend/src/db.ts`、`backend/src/models.ts` |
 | **运行层** | 业务运行调度、前置物料检查、产物记录、实时事件 | `backend/src/server.ts`、`backend/src/foreman.ts` |
 | **适配层** | 官方 Harness/ACP、受控 Podman/Kiri、项目接入 | `backend/src/harness.ts`、`backend/src/acp.ts`、`backend/runtime/` |
 | **治理层** | 外部厂长对话、密钥请求状态和用户可见投影 | `backend/src/foreman.ts`、`backend/src/vault.ts`、`frontend/src/` |
