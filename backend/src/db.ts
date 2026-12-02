@@ -5,6 +5,11 @@ import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { ManagedDatabase } from "./sqlite";
 import type { StateDatabase } from "./state-database";
+import { factoryLinkFromRow, factoryLinkProblem, factoryLinksQuery, factoryLinksSchema, lockedFactoryLinksQueries, type FactoryLink, type FactoryLinkMutation, type FactoryLinkRow } from "./factory-links";
+import { runningUnitActivityProjects, unitActivityChangedEvent } from "./factory-workarea-counts";
+import { businessRunInputs, preserveBusinessRunParameters } from "./business-run-parameters";
+import { factoryInputAssetsQuery, factoryInputCandidates, factoryRunInputSchema, insertRunUpstreamInput, rawFactoryInputs, rawInputUnavailable, selectFactoryInputOutputs, selectLocalInputAssets, selectLocalInputOutputs, selectRunUpstreamInput, upstreamInputUnavailable, type FactoryInputAccess, type FactoryInputAssetRow, type FactoryInputOutputRow, type FactoryInputSelection, type RunMaterialReference } from "./factory-run-inputs";
+import { factoryRunContinuation, factoryRunDispatchEvent, factoryRunPlan, factoryRunSchema, factoryTargetUnavailable, insertFactoryRunContinuation, runAcceptanceFailure, selectFactoryRunContinuation, selectFactoryRunEdges, selectPendingFactoryRunContinuations, updateFactoryRunContinuation, type FactoryRunContinuationRow, type FactoryRunEdge, type FactoryRunRequest } from "./factory-run";
 import { assertIdentifier, insertIgnore, upsert } from "./sql";
 import { randomUuid, SystemClock, type Clock } from "./legacy/foundation";
 import { hasTable, tableColumns } from "./legacy/schema";
@@ -183,6 +188,7 @@ export class SqliteStore {
         id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT, status TEXT NOT NULL,
         metadata TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
       );
+      ${factoryLinksSchema}
       CREATE TABLE IF NOT EXISTS business_graph_releases (
         id TEXT PRIMARY KEY, business_system_id TEXT NOT NULL, graph TEXT NOT NULL,
         base_graph TEXT NOT NULL, base_release_id TEXT, created_at TEXT NOT NULL, published_at TEXT
@@ -311,6 +317,7 @@ export class SqliteStore {
       );
       -- Business run identity indexes are created after additive migrations below.
       CREATE TABLE IF NOT EXISTS business_run_dispatch (run_id TEXT PRIMARY KEY);
+      ${factoryRunSchema}
       CREATE TABLE IF NOT EXISTS business_run_graphs (run_id TEXT PRIMARY KEY, edges TEXT NOT NULL, nodes TEXT, edges_indexed INTEGER NOT NULL DEFAULT 0);
       CREATE TABLE IF NOT EXISTS business_run_edges (
         run_id TEXT NOT NULL, source_id TEXT NOT NULL, target_id TEXT NOT NULL, position INTEGER NOT NULL,
@@ -381,14 +388,18 @@ export class SqliteStore {
       CREATE INDEX IF NOT EXISTS business_runs_system ON business_runs(business_system_id, created_at, id);
       CREATE INDEX IF NOT EXISTS unit_runs_run ON unit_runs(run_id, status, created_at, id);
       CREATE INDEX IF NOT EXISTS unit_runs_history ON unit_runs(run_id, created_at, id);
+      CREATE INDEX IF NOT EXISTS unit_runs_activity ON unit_runs(status, run_id, unit_id);
       CREATE INDEX IF NOT EXISTS unit_runs_pending_dispatch ON unit_runs(run_id,status);
       CREATE INDEX IF NOT EXISTS unit_runs_waiting_resources ON unit_runs(run_id,status);
       CREATE INDEX IF NOT EXISTS unit_runs_unfinished ON unit_runs(run_id,status);
       CREATE INDEX IF NOT EXISTS business_conversions_system ON business_conversions(business_system_id, created_at, id);
       CREATE INDEX IF NOT EXISTS ingress_routes_system ON ingress_routes(business_system_id, route, id);
     `);
+    this.db.exec(factoryRunInputSchema);
     this.db.query(this.ignoreInsert("INSERT OR IGNORE INTO business_sequences(name,value) VALUES (?,?)"))
       .run("foreman_outbox", 0);
+    this.db.query(this.ignoreInsert("INSERT OR IGNORE INTO business_sequences(name,value) VALUES (?,?)"))
+      .run("factory_links", 0);
     const eventMax = Number(this.db.query<{ value: number }>("SELECT COALESCE(MAX(seq),0) AS value FROM business_events").get()?.value ?? 0);
     this.db.query(this.ignoreInsert("INSERT OR IGNORE INTO business_sequences(name,value) VALUES (?,?)"))
       .run("business_events", eventMax);
@@ -532,6 +543,33 @@ export class SqliteStore {
     return this.db.query("SELECT * FROM business_systems ORDER BY created_at").all().map((row) => this.businessSystemFromRow(row));
   }
 
+  listFactoryLinks(sourceSystemId?: string): FactoryLink[] {
+    const { sql, params } = factoryLinksQuery(sourceSystemId);
+    return this.db.query<FactoryLinkRow>(sql).all(...params).map(factoryLinkFromRow);
+  }
+
+  mutateFactoryLink(link: FactoryLink, connect: boolean): FactoryLinkMutation {
+    return this.db.transaction((): FactoryLinkMutation => {
+      this.db.query("UPDATE business_sequences SET value=value WHERE name='factory_links'").run();
+      const { sourceSystemId, targetSystemId } = link;
+      if (!this.getBusinessSystem(sourceSystemId) || !this.getBusinessSystem(targetSystemId)) {
+        return { code: "FACTORY_LINK_SYSTEM_NOT_FOUND" };
+      }
+      const queries = lockedFactoryLinksQueries(this.db.dialect);
+      const exists = this.db.query(queries.find).get(sourceSystemId, targetSystemId);
+      if (Boolean(exists) === connect) return { changed: false };
+      if (connect) {
+        const rows = this.db.query<FactoryLinkRow>(queries.list).all();
+        const problem = factoryLinkProblem(link, rows.map(factoryLinkFromRow));
+        if (problem) return { code: problem };
+        this.db.query("INSERT INTO factory_links(source_system_id,target_system_id) VALUES (?,?)").run(sourceSystemId, targetSystemId);
+      } else {
+        this.db.query("DELETE FROM factory_links WHERE source_system_id=? AND target_system_id=?").run(sourceSystemId, targetSystemId);
+      }
+      return { changed: true, event: this.appendEvent(connect ? "factory.link.connected" : "factory.link.disconnected", link) };
+    }).immediate();
+  }
+
   recordIntakeUpload(digest: string, size: number): void {
     const dialect = this.db.dialect === "postgres" || this.db.dialect === "mysql" ? this.db.dialect : "sqlite";
     this.db.query(insertIgnore(dialect, "intake_uploads", ["digest", "size"], ["digest"], ["?", "?"])).run(digest, size);
@@ -651,6 +689,10 @@ export class SqliteStore {
       WHERE business_system_id IS NOT NULL GROUP BY business_system_id
     `).all();
     return new Map(rows.map(({ id, count }) => [id, count]));
+  }
+
+  appendUnitActivityChanged(businessSystemId: string, projectId?: string | null): void {
+    this.appendEvent(unitActivityChangedEvent, { businessSystemId, ...(projectId ? { projectId } : {}) });
   }
 
   private businessSystemFromRow(row: any): BusinessSystem {
@@ -785,7 +827,9 @@ export class SqliteStore {
         if (prior.published_at || prior.base_release_id !== activeId || prior.base_graph !== currentGraph) return { error: "stale" as const };
       }
       if (action.kind === "rollback" && !prior?.published_at) return { error: "release" as const };
-      const graph = ("graph" in action ? redactStoredValue(action.graph) : parseJson(prior?.graph)) as Record<string, unknown>;
+      const graph = "graph" in action
+        ? redactStoredValue(preserveBusinessRunParameters(metadata.graph, action.graph)) as Record<string, unknown>
+        : parseJson(prior?.graph);
       if (action.kind === "draft" || action.kind === "publish") {
         const allowed = new Map(units.map(({ id, kind }) => [id, kind]));
         if (!Array.isArray(graph.nodes) || graph.nodes.some((node) => !node || !allowed.has(node.id) || node.type !== undefined && node.type !== allowed.get(node.id))) {
@@ -1080,7 +1124,7 @@ export class SqliteStore {
     return row ? this.businessRunFromRow(row) : undefined;
   }
 
-  createBusinessRun(businessSystemId: string, trigger = "manual", metadata: Record<string, unknown> = {}, inputs: string[] = [], dispatch = false, identity: { externalId?: string; idempotencyKey?: string } = {}): BusinessRun | undefined {
+  createBusinessRun(businessSystemId: string, trigger = "manual", metadata: Record<string, unknown> = {}, inputs: string[] = [], dispatch = false, identity: { externalId?: string; idempotencyKey?: string } = {}, factory?: FactoryRunRequest, options?: { factoryRootRunId?: string; parameters?: unknown; upstream?: FactoryInputSelection; rawInputs?: string[] }): BusinessRun | undefined {
     const externalId = identity.externalId?.trim() || undefined;
     const idempotencyKey = identity.idempotencyKey?.trim() || undefined;
     const existing = this.findBusinessRun({ businessSystemId, externalId, idempotencyKey });
@@ -1090,24 +1134,37 @@ export class SqliteStore {
       const system = this.getBusinessSystem(businessSystemId);
       if (!system) return undefined;
       if (businessSystemDisabled(system)) throw new Error("BUSINESS_SYSTEM_DISABLED");
+      const denied = factory && this.businessRunAcceptanceFailure(system);
+      if (denied) throw new Error(denied.code);
+      const selected = options?.upstream;
+      const upstream = selected?.refs.length ? this.factoryRunInputCandidates(businessSystemId, selected.canRead, selected.refs) : [];
+      const upstreamByRef = new Map(upstream.map((candidate) => [candidate.ref, candidate]));
+      if (selected?.refs.some((ref) => !upstreamByRef.has(ref))) throw new Error(upstreamInputUnavailable.code);
+      if (options?.rawInputs?.length) {
+        const raw = new Set(this.rawRunInputs(businessSystemId).map(({ id }) => `material://${id}`));
+        if (options.rawInputs.some((ref) => !raw.has(ref))) throw new Error(rawInputUnavailable.code);
+      }
+      const runInputs = businessRunInputs(system.metadata.graph, [...inputs, ...(options?.rawInputs ?? []), ...(selected?.refs ?? [])], options?.parameters);
       const units = this.listBusinessUnits(businessSystemId).filter((unit) => unit.status !== "archived");
       const graph = this.businessGraph(businessSystemId);
       const executionUnits = graph.nodes ? units.filter((unit) => graph.nodes!.has(unit.id)) : units;
       const timestamp = this.timestamp();
-      const { graphReleaseId: _requestedRelease, ...runMetadata } = metadata;
+      const { graphReleaseId: _requestedRelease, factoryMode: _suppliedMode, ...runMetadata } = metadata;
       const releaseId = system.metadata.graphReleaseId;
-      const safeMetadata = redactStoredValue({ ...runMetadata, ...(typeof releaseId === "string" ? { graphReleaseId: releaseId } : {}) }) as Record<string, unknown>;
+      const safeMetadata = redactStoredValue({ ...runMetadata, ...(factory ? { factoryMode: factory.mode } : {}), ...(typeof releaseId === "string" ? { graphReleaseId: releaseId } : {}) }) as Record<string, unknown>;
       const run: BusinessRun = { id: this.uuid(), businessSystemId, externalId, idempotencyKey, status: executionUnits.length ? "queued" : "failed", trigger, metadata: safeMetadata, createdAt: timestamp, updatedAt: timestamp };
       this.db.query("INSERT INTO business_runs (id,business_system_id,status,trigger,metadata,external_id,idempotency_key,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)")
         .run(run.id, businessSystemId, run.status, trigger, json(safeMetadata), externalId ?? null, idempotencyKey ?? null, timestamp, timestamp);
+      for (const { id, ref } of upstream) this.db.query(insertRunUpstreamInput).run(run.id, id, ref);
       if (dispatch && run.status === "queued") this.authorizeBusinessRunDispatch(run.id);
       const edges = graph.edges;
       this.db.query("INSERT INTO business_run_graphs (run_id, edges, nodes) VALUES (?,?,?)")
         .run(run.id, json(edges), graph.nodes ? json([...graph.nodes]) : null);
       this.indexRunEdges(run.id, edges);
       const insert = this.db.query("INSERT INTO unit_runs (id,run_id,unit_id,status,session_id,inputs,outputs,error,created_at,updated_at) VALUES (?,?,?,'queued',NULL,?,'[]',NULL,?,?)");
-      const serializedInputs = json(inputs);
+      const serializedInputs = json(runInputs);
       for (const unit of executionUnits) insert.run(this.uuid(), run.id, unit.id, serializedInputs, timestamp, timestamp);
+      if (factory?.mode === "start" && run.status === "queued") this.planFactoryRunContinuations(run, options?.factoryRootRunId, factory.canStartTarget);
       return run;
       }).immediate();
     } catch (error) {
@@ -1117,6 +1174,56 @@ export class SqliteStore {
       }
       throw error;
     }
+  }
+
+  businessRunAcceptanceFailure(system: BusinessSystem) {
+    return runAcceptanceFailure(system, typeof system.metadata.bundleInstallationId === "string" ? this.listBusinessSystems() : []);
+  }
+
+  private planFactoryRunContinuations(run: BusinessRun, rootRunId = run.id, canStartTarget?: FactoryRunRequest["canStartTarget"]): void {
+    let edges: FactoryRunEdge[];
+    if (rootRunId === run.id) {
+      edges = factoryRunPlan(this.db.query<FactoryRunEdge>(selectFactoryRunEdges).all(), run.businessSystemId, canStartTarget);
+      if (!edges.length) return;
+      this.db.query("INSERT INTO factory_run_plans(root_run_id,edges) VALUES (?,?)").run(rootRunId, json(edges));
+    } else {
+      const plan = this.db.query<{ edges: string }>("SELECT edges FROM factory_run_plans WHERE root_run_id=?").get(rootRunId);
+      edges = plan ? JSON.parse(plan.edges) as FactoryRunEdge[] : [];
+    }
+    const insert = this.db.query(insertFactoryRunContinuation);
+    for (const edge of edges) {
+      if (edge.source_system_id === run.businessSystemId) insert.run(run.id, edge.target_system_id, rootRunId);
+    }
+  }
+
+  listPendingFactoryRunContinuations(sourceRunId?: string) {
+    const sql = selectPendingFactoryRunContinuations + (sourceRunId ? " AND continuation.source_run_id=?" : "")
+      + " ORDER BY continuation.source_run_id,continuation.target_system_id";
+    return this.db.query<FactoryRunContinuationRow>(sql).all(...(sourceRunId ? [sourceRunId] : [])).map(factoryRunContinuation);
+  }
+
+  resolveFactoryRunContinuation(sourceRunId: string, targetSystemId: string, result: { metadata: Record<string, unknown> } | { reason: string }) {
+    return this.db.transaction(() => {
+      const sql = selectFactoryRunContinuation + (!this.db.dialect || this.db.dialect === "sqlite" ? "" : " FOR UPDATE");
+      const row = this.db.query<FactoryRunContinuationRow>(sql).get(sourceRunId, targetSystemId);
+      if (!row) return undefined;
+      const system = this.getBusinessSystem(targetSystemId);
+      const unavailable = factoryTargetUnavailable(system) ?? (system && this.businessRunAcceptanceFailure(system)?.code);
+      const run = "metadata" in result && !unavailable
+        ? this.createBusinessRun(targetSystemId, "factory-line", result.metadata, [], true, {}, { mode: "start" }, { factoryRootRunId: row.root_run_id }) : undefined;
+      const reason = unavailable ?? ("reason" in result ? result.reason : !run ? "BUSINESS_SYSTEM_NOT_FOUND" : run.status === "failed" ? "NO_EXECUTABLE_WORKSTATIONS" : undefined);
+      const status = reason ? "failed" : "started";
+      this.db.query(updateFactoryRunContinuation).run(status, run?.id ?? null, reason ?? null, sourceRunId, targetSystemId);
+      const events = [];
+      if (run) {
+        events.push(this.appendEvent("business-run.created", { ...run, units: this.listUnitRuns(run.id) }));
+        if (run.metadata.kernel && typeof run.metadata.kernel === "object") {
+          events.push(this.appendEvent("business-run.kernel.bound", { runId: run.id, ...run.metadata.kernel }));
+        }
+      }
+      events.push(this.appendEvent(factoryRunDispatchEvent, { ...factoryRunContinuation(row), status, childRunId: run?.id, reason }));
+      return { run, events };
+    }).immediate();
   }
 
   /**
@@ -1134,6 +1241,32 @@ export class SqliteStore {
     return invalid;
   }
 
+  factoryRunInputCandidates(targetSystemId: string, canRead: FactoryInputAccess, refs?: string[]) {
+    const { sql, params } = factoryInputAssetsQuery(targetSystemId, refs);
+    const assets = this.db.query<FactoryInputAssetRow>(sql).all(...params);
+    const outputs = assets.length ? this.db.query<FactoryInputOutputRow>(selectFactoryInputOutputs).all(targetSystemId) : [];
+    return factoryInputCandidates(assets, outputs, canRead, (row) => this.artifactFromRow(row));
+  }
+
+  rawRunInputs(systemId: string) {
+    const assets = this.db.query<FactoryInputAssetRow>(selectLocalInputAssets).all(systemId);
+    const outputs = assets.length ? this.db.query<FactoryInputOutputRow>(selectLocalInputOutputs).all(systemId) : [];
+    return rawFactoryInputs(assets, outputs, (row) => this.artifactFromRow(row));
+  }
+
+  resolveBusinessRunMaterialRefs(businessSystemId: string, runId: string, refs: readonly string[]): RunMaterialReference[] {
+    const upstream = this.db.query(selectRunUpstreamInput);
+    return this.resolveBusinessMaterialRefs(businessSystemId, refs).map(({ ref, record }) => {
+      const granted = upstream.get(runId, businessSystemId, ref);
+      return granted ? { ref, record: this.artifactFromRow(granted), upstream: true } : { ref, record };
+    });
+  }
+
+  invalidBusinessRunInputRefs(businessSystemId: string, runId: string, refs: readonly string[]): string[] {
+    return this.resolveBusinessRunMaterialRefs(businessSystemId, runId, refs.filter((ref) => /^(?:artifact|material|record):\/\//.test(ref)))
+      .flatMap(({ ref, record }) => record ? [] : [ref]);
+  }
+
   authorizeBusinessRunDispatch(runId: string): void {
     this.db.query(this.ignoreInsert("INSERT OR IGNORE INTO business_run_dispatch (run_id) SELECT id FROM business_runs WHERE id=? AND status IN ('queued','running','failed')")).run(runId);
   }
@@ -1143,11 +1276,13 @@ export class SqliteStore {
       const run = this.getBusinessRun(runId);
       if (!run || ["completed", "failed", "cancelled"].includes(run.status)) return run;
       const timestamp = this.timestamp();
+      const activeProjects = this.db.query<{project_id: string | null}>(runningUnitActivityProjects).all(runId);
       this.db.query("UPDATE business_runs SET status='cancelled', updated_at=? WHERE id=?").run(timestamp, runId);
       this.db.query("UPDATE unit_runs SET status='cancelled', error='run-cancelled', updated_at=? WHERE run_id=? AND status IN ('queued','running','waiting_resources')").run(timestamp, runId);
       this.db.query("UPDATE machine_attempts SET status='failed', error='run-cancelled', finished_at=? WHERE unit_run_id IN (SELECT id FROM unit_runs WHERE run_id=?) AND status='running'").run(timestamp, runId);
       this.db.query("DELETE FROM unit_run_owners WHERE unit_run_id IN (SELECT id FROM unit_runs WHERE run_id=?)").run(runId);
       this.db.query("DELETE FROM business_run_dispatch WHERE run_id=?").run(runId);
+      for (const { project_id } of activeProjects) this.appendUnitActivityChanged(run.businessSystemId, project_id);
       return this.getBusinessRun(runId);
     }).immediate();
   }
@@ -1157,11 +1292,13 @@ export class SqliteStore {
       const run = this.getBusinessRun(runId);
       if (!run || !["failed", "cancelled"].includes(run.status)) return run;
       const timestamp = this.timestamp();
+      const activeProjects = this.db.query<{project_id: string | null}>(runningUnitActivityProjects).all(runId);
       this.db.query("DELETE FROM unit_run_owners WHERE unit_run_id IN (SELECT id FROM unit_runs WHERE run_id=?)").run(runId);
       this.db.query("UPDATE machine_attempts SET status='failed', error=coalesce(error,'run-retried'), finished_at=? WHERE unit_run_id IN (SELECT id FROM unit_runs WHERE run_id=?) AND status='running'").run(timestamp, runId);
       this.db.query("UPDATE unit_runs SET status='queued', session_id=NULL, outputs='[]', error=NULL, updated_at=? WHERE run_id=? AND status!='completed'").run(timestamp, runId);
       this.db.query("UPDATE business_runs SET status='queued', updated_at=? WHERE id=?").run(timestamp, runId);
       this.authorizeBusinessRunDispatch(runId);
+      for (const { project_id } of activeProjects) this.appendUnitActivityChanged(run.businessSystemId, project_id);
       return this.getBusinessRun(runId);
     }).immediate();
   }
@@ -1555,6 +1692,7 @@ export class SqliteStore {
         item.sessionId = undefined;
         item.error = error;
       }
+      if (item.status === "running") this.appendUnitActivityChanged(run.businessSystemId, unit.projectId);
       item.updatedAt = timestamp;
     }
     if (unitRuns.some((item) => item.status === "running" || item.status === "completed" || item.status === "blocked")) {
@@ -1648,6 +1786,8 @@ export class SqliteStore {
       }
       this.db.query("UPDATE business_units SET status='running', updated_at=? WHERE id=?").run(timestamp, unitId);
       this.db.query("UPDATE business_runs SET status='running', updated_at=? WHERE id=? AND status='queued'").run(timestamp, runId);
+      const unit = this.getBusinessUnit(unitId);
+      if (unit) this.appendUnitActivityChanged(unit.businessSystemId, unit.projectId);
       return this.unitRunFromRow(row);
     }).immediate();
   }
@@ -1676,8 +1816,15 @@ export class SqliteStore {
   ownsRunningUnitRun(id: string, token: string): boolean {
     return Boolean(this.db.query(`
       SELECT 1 FROM unit_runs AS unit JOIN unit_run_owners AS owner ON owner.unit_run_id=unit.id
-      WHERE unit.id=? AND unit.status='running' AND owner.token=?
+      WHERE unit.id=? AND unit.status='running' AND owner.token=? AND (unit.error IS NULL OR unit.error<>'project-secret-updated')
     `).get(id, token));
+  }
+
+  unitSecretRestartPending(id: string, ownerToken: string): boolean {
+    return Boolean(this.db.query(`
+      SELECT 1 FROM unit_runs AS unit JOIN unit_run_owners AS owner ON owner.unit_run_id=unit.id
+      WHERE unit.id=? AND unit.status='running' AND owner.token=? AND unit.error='project-secret-updated'
+    `).get(id, ownerToken));
   }
 
   completeUnitRun(id: string, status: UnitRun["status"], outputs?: string[], error?: string, ownerToken?: string): UnitRun | undefined {
@@ -1685,11 +1832,11 @@ export class SqliteStore {
   }
 
   /** Returns a running unit to the durable queue after a Foreman restart control. */
-  requeueUnitRun(id: string): UnitRun | undefined {
+  requeueUnitRun(id: string, secretOwnerToken?: string): UnitRun | undefined {
     return this.db.transaction(() => {
       const timestamp = this.timestamp();
-      const current = this.db.query("SELECT id FROM unit_runs WHERE id=? AND status='running'").get(id) as { id: string } | null;
-      if (!current) return undefined;
+      const current = this.db.query<{ error: string | null }>("SELECT error FROM unit_runs WHERE id=? AND status='running'").get(id);
+      if (!current || (secretOwnerToken ? !this.unitSecretRestartPending(id, secretOwnerToken) : current.error === "project-secret-updated")) return undefined;
       this.db.query("UPDATE unit_runs SET status='queued',session_id=NULL,error=NULL,updated_at=? WHERE id=? AND status='running'").run(timestamp, id);
       const row = this.db.query("SELECT * FROM unit_runs WHERE id=?").get(id) as any;
       if (!row) return undefined;
@@ -1697,18 +1844,21 @@ export class SqliteStore {
       const unit = this.unitRunFromRow(row);
       this.db.query("UPDATE business_units SET status='ready', updated_at=? WHERE id=?").run(timestamp, unit.unitId);
       this.db.query("UPDATE business_runs SET status='running', updated_at=? WHERE id=? AND status!='completed'").run(timestamp, unit.runId);
+      const definition = this.getBusinessUnit(unit.unitId);
+      if (definition) this.appendUnitActivityChanged(definition.businessSystemId, definition.projectId);
+      if (secretOwnerToken) this.appendEvent("run.unit.restarted", { runId: unit.runId, businessSystemId: definition?.businessSystemId, unitRunId: id, reason: "project-secret-updated" });
       return unit;
     }).immediate();
   }
 
   interruptUnitRun(id: string, ownerToken: string): Event | undefined {
     return this.db.transaction(() => {
-      const interrupted = this.writeUnitRunOutcome(id, "failed", undefined, "CONTROL_PLANE_RESTART", ownerToken);
+      const interrupted = this.writeUnitRunOutcome(id, "failed", undefined, "CONTROL_PLANE_RESTART", ownerToken, true);
       if (interrupted) return this.appendEvent("operator.run.failed", interrupted);
     }).immediate();
   }
 
-  private writeUnitRunOutcome(id: string, status: UnitRun["status"], outputs: string[] | undefined, error?: string, token?: string): UnitRun | undefined {
+  private writeUnitRunOutcome(id: string, status: UnitRun["status"], outputs: string[] | undefined, error?: string, token?: string, interrupted = false): UnitRun | undefined {
     const timestamp = this.timestamp();
     const current = this.db.query(`
       SELECT * FROM unit_runs WHERE id=? AND (
@@ -1716,13 +1866,15 @@ export class SqliteStore {
         OR (status='running' AND EXISTS (SELECT 1 FROM unit_run_owners WHERE unit_run_id=unit_runs.id AND token=?))
       )
     `).get(id, token ?? null, token ?? null) as any;
-    if (!current) return undefined;
+    if (!current || (!interrupted && current.error === "project-secret-updated")) return undefined;
     this.db.query("UPDATE unit_runs SET status=?,outputs=coalesce(?,outputs),error=?,updated_at=? WHERE id=?")
       .run(status, outputs === undefined ? null : json(outputs), error ?? null, timestamp, id);
     const row = this.db.query("SELECT * FROM unit_runs WHERE id=?").get(id) as any;
     this.db.query("DELETE FROM unit_run_owners WHERE unit_run_id=?").run(id);
     const unit = this.unitRunFromRow(row);
-    if (status === "completed" && this.getBusinessUnit(unit.unitId)?.kind === "operator") {
+    const definition = this.getBusinessUnit(unit.unitId);
+    if (definition && current.status === "running" && status !== "running") this.appendUnitActivityChanged(definition.businessSystemId, definition.projectId);
+    if (status === "completed" && definition?.kind === "operator") {
       const sourceMachines = this.db.query<{ id: string }>(
         "SELECT id FROM unit_runs WHERE run_id=? AND status='running' AND session_id LIKE 'machine:%' AND id<>?",
       ).all(unit.runId, id);
@@ -1738,6 +1890,8 @@ export class SqliteStore {
         for (const { unit_id } of machineUnits) {
           this.db.query("UPDATE business_units SET status='ready', updated_at=? WHERE id=?")
             .run(timestamp, unit_id);
+          const machine = this.getBusinessUnit(unit_id);
+          if (machine) this.appendUnitActivityChanged(machine.businessSystemId, machine.projectId);
         }
       }
     }
@@ -1998,9 +2152,12 @@ export class SqliteStore {
     });
   }
 
-  createBusinessConversion(input: Omit<BusinessConversion, "id" | "createdAt" | "updatedAt">): BusinessConversion {
+  createBusinessConversion(input: Omit<BusinessConversion, "id" | "createdAt" | "updatedAt">, runId?: string): BusinessConversion {
     const safe = redactStoredValue(input) as Omit<BusinessConversion, "id" | "createdAt" | "updatedAt">;
-    const invalid = this.invalidBusinessInputRefs(safe.businessSystemId, [...safe.inputs, ...safe.outputs]);
+    const invalid = runId ? [
+      ...this.invalidBusinessRunInputRefs(safe.businessSystemId, runId, safe.inputs),
+      ...this.invalidBusinessInputRefs(safe.businessSystemId, safe.outputs),
+    ] : this.invalidBusinessInputRefs(safe.businessSystemId, [...safe.inputs, ...safe.outputs]);
     if (invalid.length) throw new Error("conversion input references are outside the business system");
     return this.db.transaction(() => {
       const inputJson = json(safe.inputs);
@@ -2061,7 +2218,7 @@ export class SqliteStore {
       id: row.id,
       projectId: row.project_id,
       sourceId: row.source_id ?? undefined,
-      recordType: metadata.record_type === "material" ? "material" : "artifact",
+      recordType: metadata.record_type === "material" || metadata.recordType === "material" ? "material" : "artifact",
       kind: row.kind,
       ref: row.ref,
       metadata,
@@ -2648,6 +2805,7 @@ export class SqliteStore {
       if (!row || ["completed", "cancelled"].includes(row.status)) return false;
       const at = this.timestamp();
       this.db.query("UPDATE unit_runs SET status='waiting_resources',error='SANDBOX_GRANT_UNSUPPORTED',updated_at=? WHERE id=? AND status NOT IN ('completed','cancelled')").run(at, input.unitRunId);
+      if (row.status === "running") this.appendUnitActivityChanged(input.businessSystemId, this.getBusinessUnit(input.targetId)?.projectId);
       if (actionId) this.recordActionReceiptInTransaction(actionId, "no_change", { reason: "SANDBOX_GRANT_UNSUPPORTED" }, "capability-resolution-required", at);
       this.appendEvent("capability.resolution.requested", { businessSystemId: input.businessSystemId, targetId: input.targetId, unitRunId: input.unitRunId, signalId, reason: "SANDBOX_GRANT_UNSUPPORTED" });
       return true;
@@ -2855,6 +3013,31 @@ export class SqliteStore {
     this.db.query("UPDATE secret_requests SET status = 'available', updated_at = ? WHERE id = ? AND status = 'requested'").run(timestamp, id);
     this.recordSecretAudit(id, "available", "user");
     return this.getSecretRequest(id);
+  }
+
+  replaceAvailableSecret(request: SecretRequest, stagedRef: string) {
+    return this.db.transaction(() => {
+      const updated = this.db.query("UPDATE secret_requests SET vault_ref=?,updated_at=? WHERE id=? AND status='available' AND vault_ref=?")
+        .run(stagedRef, this.timestamp(), request.id, request.vaultRef);
+      if (!updated.changes) return;
+      const restarted = this.db.query<{ id: string; ownerToken: string }>(`
+        SELECT unit.id,owner.token AS ownerToken FROM unit_secret_requests AS link JOIN unit_runs AS unit ON unit.id=link.unit_run_id
+        JOIN business_units AS binding ON binding.id=unit.unit_id JOIN business_runs AS run ON run.id=unit.run_id
+        JOIN unit_run_owners AS owner ON owner.unit_run_id=unit.id
+        WHERE link.request_id=? AND binding.project_id=? AND binding.kind='operator'
+          AND unit.status='running' AND run.status IN ('queued','running','failed')
+      `).all(request.id, request.projectId);
+      for (const { id } of restarted) this.db.query("UPDATE unit_runs SET error='project-secret-updated',updated_at=? WHERE id=?").run(this.timestamp(), id);
+      this.recordSecretAudit(request.id, "updated", "user");
+      const event = this.appendEvent("secret.updated", {
+        id: request.id, projectId: request.projectId, name: request.name, status: "available", restartedUnits: restarted.length,
+      });
+      return { restarted, event };
+    }).immediate();
+  }
+
+  hasProjectSecretReference(ref: string): boolean {
+    return Boolean(this.db.query("SELECT 1 FROM secret_requests WHERE vault_ref=?").get(ref));
   }
 
   recordSecretValidatorRun(input: { requestId: string; cardId?: string; validatorId: string; status: "passed" | "failed" | "inconclusive"; verificationDigest?: string; reason?: string }): { id: string; requestId: string; cardId?: string; validatorId: string; status: string; verificationDigest?: string; reason?: string; createdAt: string; updatedAt: string } {

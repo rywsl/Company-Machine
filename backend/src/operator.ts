@@ -29,7 +29,7 @@ export interface OperatorCoordinatorOptions {
   ensureRuntime?: () => Promise<void>;
   readSecret?: (ref: string) => Promise<string | undefined>;
   prepareSources?: PrepareProjectSources;
-  materialStage?: () => ReturnType<typeof createMaterialFileStage> | undefined;
+  materialStage?: (target?: "native") => ReturnType<typeof createMaterialFileStage> | undefined;
   onForemanSignal?: (signal: OperatorSignalInput) => void;
   /** Read-only platform role contract directory for container Operators. */
   platformContractRoot?: string;
@@ -39,8 +39,8 @@ export interface OperatorCoordinatorOptions {
 
 type ArtifactDraft = Omit<Artifact, "id" | "createdAt">;
 type PendingFiles = { draft: ArtifactDraft; staged: Array<{ position: number; file: StagedMaterialFile }> };
-type MaterialRecord = ReturnType<SqliteStore["resolveBusinessMaterialRefs"]>[number];
-type MountedFile = ArtifactFileGrant & { containerPath: string };
+type MaterialRecord = ReturnType<SqliteStore["resolveBusinessRunMaterialRefs"]>[number];
+type MountedFile = ArtifactFileGrant & { containerPath: string; localPath?: string };
 
 type ScriptOperator = { source: string; language: "javascript" };
 
@@ -197,13 +197,14 @@ export class OperatorCoordinator {
     if (existing) return existing;
     const runState = this.options.store.getBusinessRun(runId)?.status;
     if (runState === "queued" || (runState === "running" && unitRun.status === "queued")) this.cancelledRuns.delete(runId);
+    const restart = { ready: false };
     const advance = (completedUnitRunId?: string | null) => {
       this.active.delete(unitRun.id);
-      if (!this.closed && completedUnitRunId !== null) {
-        this.options.onProgress?.(runId, unitRunId ? completedUnitRunId : undefined);
+      if (!this.closed && (restart.ready || completedUnitRunId !== null)) {
+        this.options.onProgress?.(runId, unitRunId && !restart.ready ? completedUnitRunId ?? undefined : undefined);
       }
     };
-    const work = this.run(runId, unitRun.id).then(advance, (error) => {
+    const work = this.run(runId, unitRun.id, restart).then(advance, (error) => {
       advance();
       throw error;
     });
@@ -262,6 +263,13 @@ export class OperatorCoordinator {
     }
   }
 
+  async stopUnitsForSecretUpdate(claims: ReadonlyArray<{ id: string; ownerToken: string }>): Promise<void> {
+    const stopping = claims.filter(({ id, ownerToken }) => this.turns.has(id) && this.options.store.unitSecretRestartPending(id, ownerToken));
+    const work = stopping.map(({ id }) => this.active.get(id));
+    await Promise.all(stopping.map(({ id }) => this.turns.get(id)?.closeForRestart()));
+    await Promise.allSettled(work);
+  }
+
   async close(): Promise<void> {
     this.stop();
     await Promise.allSettled([...this.turns.values()].map((turn) => turn.close()));
@@ -277,29 +285,37 @@ export class OperatorCoordinator {
     if (!claimed) return;
     const project = this.options.store.getProject(projectId);
     if (!project) throw new Error("operator-project-unavailable");
-    const materials = this.options.store.resolveBusinessMaterialRefs(unit.businessSystemId, unitRun.inputs).map(({ ref, record }) => ({
-      ref,
-      record: record ? {
-        id: record.id, kind: record.kind, record_type: record.recordType, title: record.title,
-        description: record.description, summary: record.summary, purpose: record.purpose,
-        files: record.files,
-      } : undefined,
-    }));
-    const input = JSON.stringify({
-      version: 1,
-      runId,
-      unit: { id: unit.id, name: unit.name, projectId: unit.projectId, businessSystemId: unit.businessSystemId },
-      project: { id: project.id, name: project.name, requirements: project.metadata.requirements, sources: project.sources },
-      inputs: unitRun.inputs,
-      materials,
-    });
+    const resolvedMaterials = this.options.store.resolveBusinessRunMaterialRefs(unit.businessSystemId, runId, claimed.inputs);
+    const upstreamRefs = resolvedMaterials.flatMap(({ ref, record, upstream }) => upstream && record ? [ref] : []);
     const root = mkdtempSync(join(tmpdir(), "mao-business-script-"));
     const scriptPath = join(root, "operator.mjs");
     const inputPath = join(root, "input.json");
-    writeFileSync(scriptPath, script.source, { encoding: "utf8", mode: 0o600 });
-    writeFileSync(inputPath, input, { encoding: "utf8", mode: 0o600 });
     let child: ReturnType<typeof Bun.spawn> | undefined;
+    let inputStage: ReturnType<typeof createMaterialFileStage> | undefined;
     try {
+      const upstreamIds = resolvedMaterials.flatMap(({ record, upstream }) => upstream && record ? [record.id] : []);
+      const grants = this.options.store.artifactFileGrants(null, upstreamIds);
+      inputStage = grants.length ? this.options.materialStage?.("native") : undefined;
+      const staged = await inputStage?.prepareInputs(grants, { native: true });
+      const paths = new Map(staged?.files.map(({ artifactId, position, localPath }) => [`${artifactId}:${position}`, localPath]));
+      const materials = resolvedMaterials.map(({ ref, record }) => ({
+        ref,
+        record: record ? {
+          id: record.id, kind: record.kind, record_type: record.recordType, title: record.title,
+          description: record.description, summary: record.summary, purpose: record.purpose,
+          files: record.files?.map((file, index) => ({ ...file, localPath: paths.get(`${record.id}:${index}`) })),
+        } : undefined,
+      }));
+      const input = JSON.stringify({
+        version: 1,
+        runId,
+        unit: { id: unit.id, name: unit.name, projectId: unit.projectId, businessSystemId: unit.businessSystemId },
+        project: { id: project.id, name: project.name, requirements: project.metadata.requirements, sources: project.sources },
+        inputs: claimed.inputs,
+        materials,
+      });
+      writeFileSync(scriptPath, script.source, { encoding: "utf8", mode: 0o600 });
+      writeFileSync(inputPath, input, { encoding: "utf8", mode: 0o600 });
       child = Bun.spawn([process.execPath, scriptPath], {
         cwd: this.cwd,
         env: {
@@ -351,7 +367,8 @@ export class OperatorCoordinator {
         const outputs: string[] = [];
         const events: Event[] = [];
         for (const draft of records) {
-          const invalidRefs = this.options.store.invalidBusinessInputRefs(unit.businessSystemId, [...(draft.inputs ?? []), ...(draft.lineage ?? [])]);
+          if (upstreamRefs.length) draft.lineage = [...new Set([...(draft.lineage ?? []), ...upstreamRefs])];
+          const invalidRefs = this.options.store.invalidBusinessRunInputRefs(unit.businessSystemId, runId, [...(draft.inputs ?? []), ...(draft.lineage ?? [])]);
           if (invalidRefs.length) throw new Error(`脚本引用了当前生产单元之外的物料: ${invalidRefs.join(", ")}`);
           const artifact = this.options.store.addArtifact(draft);
           outputs.push(`${artifact.recordType}://${artifact.id}`);
@@ -377,11 +394,11 @@ export class OperatorCoordinator {
       return null;
     } finally {
       try { child?.kill(); } catch { /* process already exited */ }
-      rmSync(root, { recursive: true, force: true });
+      try { inputStage?.close(); } finally { rmSync(root, { recursive: true, force: true }); }
     }
   }
 
-  private async run(runId: string, unitRunId: string): Promise<string | null | undefined> {
+  private async run(runId: string, unitRunId: string, restart: { ready: boolean }): Promise<string | null | undefined> {
     if (this.closed || this.cancelledRuns.has(runId)) return;
     this.awaitingRuntime.delete(unitRunId);
     const unitRun = this.options.store.getUnitRun(runId, unitRunId);
@@ -426,6 +443,8 @@ export class OperatorCoordinator {
     const owner = createUnitRunOwner();
     const turn = new HarnessTurn();
     this.turns.set(unitRun.id, turn);
+    const secretRestartPending = () => this.options.store.unitSecretRestartPending(unitRun.id, owner.token);
+    let secretRestartTimer: ReturnType<typeof setInterval> | undefined;
     const cli = new OfficialCliTransport(definition, turn.ownCliProcess(this.options.spawn), this.options.store.clock);
     const acpSpawn: AcpSpawn = this.options.acpSpawn ?? this.options.spawn ?? defaultAcpSpawn;
     const acp = useAcp ? new AcpTransport(definition, turn.ownProcess(acpSpawn)) : undefined;
@@ -436,6 +455,7 @@ export class OperatorCoordinator {
     let recordedSessionId = sessionId;
     let sourceMounts: PreparedProjectSources | undefined;
     let materialStage: ReturnType<typeof createMaterialFileStage> | undefined;
+    let nativeInputStage: ReturnType<typeof createMaterialFileStage> | undefined;
     let operatorMailbox: OperatorMailbox | undefined;
     let platformContractRoot: string | undefined;
     let foremanActionRequested = false;
@@ -454,6 +474,9 @@ export class OperatorCoordinator {
       if (this.closed || this.cancelledRuns.has(runId)) return null;
       claimed = this.options.store.claimUnitRun(runId, unit.id, sessionId, owner);
       if (!claimed) return;
+      secretRestartTimer = setInterval(() => {
+        if (secretRestartPending()) void turn.closeForRestart();
+      }, 1_000);
       this.options.events.publish("operator.run.claimed", { runId, unitRunId, unitId: unit.id, sessionId, harness: definition.id, transport: useAcp ? "acp" : "official-cli", model });
       const project = this.options.store.getProject(unit.projectId);
       const ownProject = project?.businessSystemId === unit.businessSystemId ? project : undefined;
@@ -501,10 +524,14 @@ export class OperatorCoordinator {
       if (profile.image && !this.options.platformContractRoot && operatorMailbox) {
         platformContractRoot = writePlatformContract(join(operatorMailbox.root, "platform"), "operator", getActivePlatformSettings().promptLocale);
       }
-      const materials = this.options.store.resolveBusinessMaterialRefs(unit.businessSystemId, unitRun.inputs);
+      const materials = this.options.store.resolveBusinessRunMaterialRefs(unit.businessSystemId, runId, claimed.inputs);
+      const upstreamRefs = materials.flatMap(({ ref, record, upstream }) => upstream && record ? [ref] : []);
       materialStage = ownProject && profile.image ? this.options.materialStage?.() : undefined;
-      const artifactIds = materials.flatMap(({ record }) => record ? [record.id] : []);
-      const materialInputs = materialStage ? await turn.wait(materialStage.prepareInputs(this.options.store.artifactFileGrants(unit.businessSystemId, artifactIds))) : undefined;
+      const artifactIds = materials.flatMap(({ record, upstream }) => record && (materialStage || upstream) ? [record.id] : []);
+      const grants = this.options.store.artifactFileGrants(null, artifactIds);
+      if (!profile.image && grants.length) nativeInputStage = this.options.materialStage?.("native");
+      const inputStage = materialStage ?? nativeInputStage;
+      const materialInputs = inputStage ? await turn.wait(inputStage.prepareInputs(grants, { native: Boolean(nativeInputStage) })) : undefined;
       const resources = this.options.store.unitSecretRequests(unitRun.id);
       const credentialName = harnessCredentialVariable(definition);
       if (credentialName && !resources.some(({ name }) => name === credentialName)) {
@@ -582,7 +609,7 @@ export class OperatorCoordinator {
       let finished = false;
       let recordsProduced = false;
       for await (const emitted of turn.events(session)) {
-        if (this.closed) return;
+        if (this.closed || secretRestartPending()) return;
         const event = redactCredentialValues(emitted, secretValues) as HarnessEvent;
         if (event.sessionId && event.sessionId !== recordedSessionId) {
           this.options.store.noteUnitSession(unitRun.id, event.sessionId, owner.token);
@@ -594,7 +621,8 @@ export class OperatorCoordinator {
             failed = true;
           } else {
             recordsProduced = true;
-            const invalidRefs = this.options.store.invalidBusinessInputRefs(unit.businessSystemId, [
+            if (upstreamRefs.length) draft.lineage = [...new Set([...(draft.lineage ?? []), ...upstreamRefs])];
+            const invalidRefs = this.options.store.invalidBusinessRunInputRefs(unit.businessSystemId, runId, [
               ...(draft.inputs ?? []), ...(draft.lineage ?? []),
             ]);
             if (invalidRefs.length) {
@@ -625,7 +653,7 @@ export class OperatorCoordinator {
                   outputs: [artifact.ref],
                   producer: artifact.producer ? { operator: artifact.producer.operator, harness: artifact.producer.harness } : undefined,
                   metadata: { artifact_id: artifact.id, schema: "mao.business-record/1" },
-                });
+                }, runId);
                 this.options.events.publish("business-conversion.created", conversion);
               }
             }
@@ -716,7 +744,7 @@ export class OperatorCoordinator {
                 outputs: [artifact.ref],
                 producer: artifact.producer ? { operator: artifact.producer.operator, harness: artifact.producer.harness } : undefined,
                 metadata: { artifact_id: artifact.id, schema: "mao.business-record/1" },
-              });
+              }, runId);
               return [artifactEvent, store.appendEvent("business-conversion.created", conversion)];
             }
             return [artifactEvent];
@@ -741,7 +769,7 @@ export class OperatorCoordinator {
       }
       if (completed?.status === "completed") return completed.id;
     } catch (error) {
-      if (this.closed) return;
+      if (this.closed || this.cancelledRuns.has(runId)) return;
       if (!claimed) throw error;
       if (error instanceof SourceToolUnavailableError) {
         const request = this.options.store.createSourceToolRequest({
@@ -781,12 +809,19 @@ export class OperatorCoordinator {
       finishing = true;
       try { await turn.close(); }
       finally {
+        if (secretRestartTimer !== undefined) clearInterval(secretRestartTimer);
         this.turns.delete(unitRun.id);
         try { await operatorMailbox?.stop(); }
         finally {
           operatorMailbox?.remove();
           try { sourceMounts?.close(); }
-          finally { materialStage?.close(); }
+          finally {
+            try { materialStage?.close(); } finally { nativeInputStage?.close(); }
+            if (claimed && secretRestartPending()) {
+              await turn.closeForRestart();
+              restart.ready = Boolean(this.options.store.requeueUnitRun(unitRun.id, owner.token));
+            }
+          }
         }
       }
     }
@@ -795,15 +830,16 @@ export class OperatorCoordinator {
   private taskFor(unit: BusinessUnit, runId: string, sources: ReturnType<typeof projectSourceFacts>, materials: MaterialRecord[], mounted: MountedFile[], requirements?: unknown): string {
     const project = unit.projectId ? this.options.store.getProject(unit.projectId) : undefined;
     const projectRequirements = requirements ?? (typeof project?.metadata.requirements === "string" ? project.metadata.requirements.trim() : "");
-    const positions = new Map(mounted.map((file) => [`${file.artifactId}:${file.position}`, file.containerPath]));
+    const positions = new Map(mounted.map((file) => [`${file.artifactId}:${file.position}`, file]));
     const inputs = materials.map(({ ref, record }) => {
       if (!record) return { ref };
       return {
         ref, record_type: record.recordType, kind: record.kind, title: record.title,
         description: record.description, summary: record.summary, purpose: record.purpose,
-        files: record.files?.map(({ ref, path, mediaType, digest }, index) => ({
-          ref, path, mediaType, digest, containerPath: positions.get(`${record.id}:${index}`),
-        })),
+        files: record.files?.map(({ ref, path, mediaType, digest }, index) => {
+          const staged = positions.get(`${record.id}:${index}`);
+          return { ref, path, mediaType, digest, ...(staged?.localPath ? { localPath: staged.localPath } : { containerPath: staged?.containerPath }) };
+        }),
       };
     });
     let revision: { id: string; patch_summary: string; capabilities: string; configuration: string } | undefined;

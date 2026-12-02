@@ -3,10 +3,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CtlServer, type CtlRequest, type CtlResponse } from "./legacy/factoryctl";
 import { canonicalBytes, digestBytes } from "./legacy/foundation";
+import { parseFactoryLink } from "./factory-links";
 import { parseRepositoryRegistration, type RegisterRepository, type RegisterRepositoryAsync } from "./project-registration";
 import { readBusinessGraphInputChanges } from "./business-graph-shadow";
 
 export const foremanMailboxTarget = "/mao/foreman";
+
+const runSystemScopes = new WeakMap<Request, ReadonlySet<string>>();
+
+export function foremanMailboxRunSystems(request: Request): ReadonlySet<string> | undefined {
+  return runSystemScopes.get(request);
+}
 
 export const foremanMailboxContract = [
   "通过当前轮的 MAO 文件邮箱执行获准的业务操作。邮箱根目录使用环境变量 MAO_FOREMAN_MAILBOX，容器内通常是 /mao/foreman。",
@@ -14,13 +21,14 @@ export const foremanMailboxContract = [
   "选择本轮唯一的 r- 加 32 个小写十六进制字符作为 id。先写临时文件，再原子重命名为 <id>.json。Unix 环境可将文件设为 0644；Windows 原生 Harness 不要执行 chmod，平台会校验普通文件。",
   "请求 JSON 包含 id、op 和 args。等待并读取 responses/<id>.json 的 ok、result 和 error 后再继续。",
   "business.units 使用 systemId。business.units 返回的 projectId、unitId、kind、harnessRuntime 和 model 是后续编排的权威字段。business.graph 使用 systemId 和 graph。",
+  "工厂级跨生产单元编排用 factory.links 读取可选生产单元与已有有向连线。factory.link.connect 与 factory.link.disconnect 使用 sourceSystemId 和 targetSystemId。连线提交成功后工厂画布自动显示箭头。单元内工位仍使用 business.graph。",
   "business.system.update 使用 systemId，并可设置 status 为 active、disabled 或 archived，或设置 hidden 为 true/false。disabled 生产单元不再启动新的业务运行，hidden 生产单元从工厂产线中隐藏。",
   "business.graph.release.publish 使用 systemId、releaseId 和可选 expectedInputChanges。business.graph.release.rollback 使用 systemId 和 releaseId。business.graph.release.shadow 使用 systemId 和 releaseId 运行声明的离线影子验证。",
   "普通对话可用 project.register 登记仓库，传入 repoUrl 和可选 name，也可以传 requirements 创建无来源项目。提供当前轮可见的 systemId 把项目添加到该业务系统，省略时新建业务系统。响应提供 projectId 和 systemId，后续操作直接使用这些 ID。",
   "business.bind 使用 systemId、unitId、harness 和可选 model。",
   "business.script.get 使用 systemId 和 unitId 读取 JavaScript Operator 脚本。business.script.update 使用 systemId、unitId 和 source 更新脚本。脚本修改只能通过厂长邮箱完成，语言固定为 JavaScript。",
   "business.artifact 使用 projectId、kind、ref、summary 和可选的 recordType、files。files 只含文件引用。",
-  "business.conversion 使用 systemId、kind、summary 和可选 inputs、outputs。business.conversions 读取转换状态。business.runs 读取运行和 Operator 状态。business.artifacts 与 business.materials 读取业务记录。business.run 使用 systemId 和可选 inputs。",
+  "business.conversion 使用 systemId、kind、summary 和可选 inputs、outputs。business.conversions 读取转换状态。business.runs 读取运行和 Operator 状态。business.artifacts 与 business.materials 读取业务记录。business.run 使用 systemId 和可选 inputs、mode。mode 为 debug 时只运行该生产单元，为 start 时成功后继续产线。",
   "同一轮重试业务写操作时复用原请求 id 和参数。执行另一项操作时使用新 id。",
   "business.improvements 读取产物改进请求。business.improvement.plan 使用 improvementId、decision（retry、new_run、patch_machine、patch_operator 或 combined）以及可选 targetRunId、targetKind、targetId、patchSummary、capabilities、configuration、scope、reason。",
   "business.revisions 读取 Machine 和 Operator revision。business.revision.create 创建 revision。business.controls 读取运行控制。business.control.request 创建 patch 或 restart 控制，business.control.apply 使其生效。business.permission.grant 原子确认 Operator 权限申请并按 scope 重启。",
@@ -91,6 +99,13 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
     return { method: "GET", path: scope.projectId ? path + "?project_id=" + encodeURIComponent(scope.projectId) : path };
   }
   const { systemId, projectId, unitId, harness, model, graph, kind, ref, summary, recordType, files, inputs, outputs } = args;
+  if (op === "factory.links") return { method: "GET", path: "/api/v1/factory/links" };
+  if (op === "factory.link.connect" || op === "factory.link.disconnect") {
+    const link = parseFactoryLink(args);
+    if (!link || scope.projectId || !scope.systems.has(link.sourceSystemId) || !scope.systems.has(link.targetSystemId)) return;
+    const path = op === "factory.link.connect" ? "/api/v1/factory/links" : "/api/v1/factory/links/disconnect";
+    return { method: "POST", path, body: link };
+  }
   if (op === "platform.settings.get") return { method: "GET", path: "/api/v1/platform/settings" };
   if (op === "platform.settings.patch") {
     return { method: "PATCH", path: "/api/v1/platform/settings", body: args };
@@ -267,17 +282,26 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
       }
       return;
     case "business.run":
-      if (references(inputs)) {
+      if (references(inputs) && (args.mode === undefined || args.mode === "debug" || args.mode === "start")) {
         return {
           method: "POST",
           path: path + "/runs",
-          body: { trigger: "foreman", inputs, idempotency_key: `foreman:${scope.inboxId}:${id}` },
+          body: { trigger: "foreman", inputs, mode: args.mode, idempotency_key: `foreman:${scope.inboxId}:${id}` },
         };
       }
   }
 }
 
-function reported(op: string, value: unknown): unknown {
+function reported(op: string, value: unknown, scope: Scope): unknown {
+  if (op === "factory.links") {
+    const result = object(value) ? value : {};
+    const systems = Array.isArray(result.systems) ? result.systems.filter((item) => object(item) && typeof item.id === "string" && scope.systems.has(item.id)) : [];
+    const links = Array.isArray(result.links) ? result.links.filter((item) => {
+      const link = parseFactoryLink(item);
+      return link && scope.systems.has(link.sourceSystemId) && scope.systems.has(link.targetSystemId);
+    }) : [];
+    return { systems, links };
+  }
   const items = object(value) && Array.isArray(value.items) ? value.items : value;
   if (op === "business.units") {
     if (!Array.isArray(items)) return [];
@@ -328,6 +352,9 @@ function reported(op: string, value: unknown): unknown {
     }).filter(Boolean);
   }
   if (!object(value)) return null;
+  if (op === "factory.link.connect" || op === "factory.link.disconnect") {
+    return { ...parseFactoryLink(value), changed: value.changed === true };
+  }
   if (op === "business.run.show") {
     return { id: value.id, status: value.status, trigger: value.trigger, units: value.units, registry_runs: value.registry_runs };
   }
@@ -425,12 +452,14 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
           scope.onOperation?.({ inboxId: scope.inboxId, id, op, ok: false, code: "FOREMAN_OPERATION_INVALID" });
           return denied(id, "FOREMAN_OPERATION_INVALID", "操作参数无效，或目标不在当前轮的范围内");
         }
-        const targetSummary = [args.systemId, args.projectId, args.unitId, args.runtime, args.role].filter((v): v is string => typeof v === "string" && v.length > 0).join(":");
+        const targetSummary = [args.systemId, args.sourceSystemId, args.targetSystemId, args.runId, args.unitRunId, args.actionId, args.projectId, args.unitId, args.runtime, args.role].filter((v): v is string => typeof v === "string" && v.length > 0).join(":");
         const apply = async ({ fetchBusiness }: ForemanMailboxServices): Promise<CtlResponse> => {
-          const response = await fetchBusiness(new Request("http://localhost" + request.path, {
+          const businessRequest = new Request("http://localhost" + request.path, {
             method: request.method,
             ...(request.body && { headers: { "content-type": "application/json" }, body: JSON.stringify(request.body) }),
-          }));
+          });
+          if (op === "business.run") runSystemScopes.set(businessRequest, new Set(scope.projectId ? [] : systems));
+          const response = await fetchBusiness(businessRequest);
           if (op === "project.secret.request" && response.status === 400) {
             return denied(id, "FOREMAN_OPERATION_INVALID", "项目密钥名称无效");
           }
@@ -445,7 +474,7 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
             } catch { /* Preserve the stable status-only error when the response is not JSON. */ }
             return denied(id, "FOREMAN_OPERATION_FAILED", `业务操作失败（HTTP ${response.status}）${detail ? `：${detail}` : ""}`);
           }
-          return { id, ok: true, result: reported(op, await response.json()), error: null };
+          return { id, ok: true, result: reported(op, await response.json(), operations), error: null };
         };
         if (request.method === "GET") {
           const readReply = await apply(services);

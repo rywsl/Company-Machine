@@ -8,6 +8,108 @@ import { RunPlan } from "../src/legacy/runplan";
 import { LocalKmsProvider, type SecretProvider } from "../src/providers";
 import { VaultStore } from "../src/vault";
 
+test("async factory links serialize opposing writes and only project authorized endpoints", async () => {
+  const previous = { scopes: process.env.MAO_AUTH_SCOPES_JSON, csrf: process.env.MAO_CSRF_TOKEN };
+  const root = mkdtempSync(join(tmpdir(), "mao-async-factory-links-"));
+  const app = createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" } });
+  try {
+    const store = await app.store;
+    const a = await store.createBusinessSystem({ name: "First" });
+    const b = await store.createBusinessSystem({ name: "Second" });
+    const c = await store.createBusinessSystem({ name: "Third" });
+    const project = await store.createProject({ name: "Scoped", businessSystemId: a.id });
+    process.env.MAO_AUTH_SCOPES_JSON = JSON.stringify({
+      admin: { role: "admin" },
+      both: { role: "foreman", business_systems: [a.id, b.id, c.id] },
+      one: { role: "foreman", business_systems: [a.id] },
+      project: { role: "foreman", projects: [project.id], business_systems: [b.id] },
+    });
+    process.env.MAO_CSRF_TOKEN = "factory-link-csrf";
+    const link = { sourceSystemId: a.id, targetSystemId: b.id };
+    const reverse = { sourceSystemId: b.id, targetSystemId: a.id };
+    const request = (token: string, path: string, payload?: object) => app.fetch(new Request("http://remote.example" + path, {
+      headers: { authorization: "Bearer " + token, "x-mao-csrf": "factory-link-csrf", "content-type": "application/json" },
+      ...(payload ? { method: "POST", body: JSON.stringify(payload) } : {}),
+    }));
+    const path = "/api/v1/factory/links";
+    expect((await request("one", path, link)).status).toBe(403);
+    expect((await request("project", path, link)).status).toBe(403);
+    const contenders = await Promise.all([request("both", path, link), request("both", path, reverse)]);
+    expect(contenders.map((result) => result.status).sort()).toEqual([200, 409]);
+    const first = (await store.listFactoryLinks())[0];
+    expect((await request("both", path, { sourceSystemId: first.targetSystemId, targetSystemId: c.id })).status).toBe(200);
+    const indirectCycle = await request("both", path, { sourceSystemId: c.id, targetSystemId: first.sourceSystemId });
+    expect(await indirectCycle.json()).toMatchObject({ code: "FACTORY_LINK_CYCLE" });
+    expect((await request("admin", path, { sourceSystemId: c.id, targetSystemId: "missing" })).status).toBe(404);
+    expect(await (await request("one", path)).json()).toMatchObject({ systems: [{ id: a.id }], links: [] });
+    const arrow = { source: first.sourceSystemId, target: first.targetSystemId, metadata: { factory_link: true } };
+    const graph = await (await request("both", "/api/web/graph?scope=factory")).json();
+    expect(graph.edges.find((edge: { source: string; target: string }) => edge.source === arrow.source && edge.target === arrow.target)).toMatchObject(arrow);
+    expect((await (await request("one", "/api/web/graph?scope=factory")).json()).edges).toEqual([]);
+    expect((await (await request("one", "/api/web/bootstrap")).json()).graph.factory.edges).toEqual([]);
+    expect((await (await request("both", "/api/web/bootstrap")).json()).graph.factory.edges).toEqual(graph.edges);
+    expect((await (await request("one", "/api/v1/events?event_type=factory.link.connected")).json()).items).toEqual([]);
+    expect((await (await request("both", "/api/v1/events?event_type=factory.link.connected")).json()).items).toHaveLength(2);
+    expect((await request("one", path + "/disconnect", first)).status).toBe(403);
+    expect((await request("both", path + "/disconnect", first)).status).toBe(200);
+  } finally {
+    await app.shutdown();
+    rmSync(root, { recursive: true, force: true });
+    if (previous.scopes === undefined) delete process.env.MAO_AUTH_SCOPES_JSON; else process.env.MAO_AUTH_SCOPES_JSON = previous.scopes;
+    if (previous.csrf === undefined) delete process.env.MAO_CSRF_TOKEN; else process.env.MAO_CSRF_TOKEN = previous.csrf;
+  }
+});
+
+test("async factory counts are project scoped and refresh when visible workstations stop", async () => {
+  const oldScopes = process.env.MAO_AUTH_SCOPES_JSON;
+  const root = mkdtempSync(join(tmpdir(), "mao-async-factory-counts-"));
+  const app = createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" } });
+  try {
+    const store = await app.store;
+    const system = await store.createBusinessSystem({ name: "Production unit" });
+    const owned = await store.createProject({ name: "Visible project", businessSystemId: system.id });
+    const sibling = await store.createProject({ name: "Sibling project", businessSystemId: system.id });
+    for (const [id, projectId] of [["own", owned.id], ["sibling", sibling.id], ["unassigned", undefined]] as const) {
+      await store.createBusinessUnit({ id, businessSystemId: system.id, projectId, kind: "operator", name: id, status: "ready", metadata: {} });
+    }
+    process.env.MAO_AUTH_SCOPES_JSON = JSON.stringify({
+      whole: { role: "viewer", business_systems: [system.id] },
+      viewer: { role: "viewer", projects: [owned.id] },
+    });
+    const request = (token: string, path: string) => app.fetch(new Request("http://remote.example" + path, { headers: { authorization: "Bearer " + token } }));
+    const counts = async (token: string, path = "/api/web/graph?scope=factory") => {
+      const response = await request(token, path);
+      expect(response.status).toBe(200);
+      const value = await response.json();
+      return (value.graph?.factory ?? value).nodes.map(({ id, metadata }: { id: string; metadata: unknown }) => ({ id, metadata }));
+    };
+    const queued = await store.createBusinessRun({ businessSystemId: system.id });
+    const second = await store.createBusinessRun({ businessSystemId: system.id });
+    await expect(counts("whole")).resolves.toMatchObject([{ id: system.id, metadata: { active: 0, project_count: 2 } }]);
+    const first = (await store.claimUnitRun(queued.id, "own", "first"))!;
+    await store.claimUnitRun(second.id, "own", "second");
+    await store.claimUnitRun(second.id, "sibling", "sibling");
+    await store.claimUnitRun(queued.id, "unassigned", "unassigned");
+    await expect(counts("whole")).resolves.toMatchObject([{ id: system.id, metadata: { active: 3, project_count: 2 } }]);
+    await expect(counts("viewer")).resolves.toMatchObject([{ id: system.id, metadata: { active: 1, project_count: 1 } }]);
+    await expect(counts("viewer", "/api/web/bootstrap")).resolves.toMatchObject([{ id: system.id, metadata: { active: 1, project_count: 1 } }]);
+    await expect(counts("whole", "/api/web/bootstrap?project_id=" + owned.id)).resolves.toMatchObject([{ id: system.id, metadata: { active: 1, project_count: 1 } }]);
+    await store.completeUnitRun(first.id, "waiting_resources", [], undefined, "first");
+    await expect(counts("viewer")).resolves.toMatchObject([{ id: system.id, metadata: { active: 1, project_count: 1 } }]);
+    await store.cancelBusinessRun(second.id);
+    await expect(counts("viewer")).resolves.toMatchObject([{ id: system.id, metadata: { active: 0, project_count: 1 } }]);
+    const events = await (await request("viewer", "/api/v1/events?event_type=business-unit.activity.changed")).json();
+    expect(events.items.map(({ data }: { data: unknown }) => data)).toEqual(
+      Array.from({ length: 4 }, () => ({ businessSystemId: system.id, projectId: owned.id })),
+    );
+  } finally {
+    await app.shutdown();
+    rmSync(root, { recursive: true, force: true });
+    if (oldScopes === undefined) delete process.env.MAO_AUTH_SCOPES_JSON;
+    else process.env.MAO_AUTH_SCOPES_JSON = oldScopes;
+  }
+});
+
 for (const kind of ["local", "openbao"] as const) {
   test(`project secret mutations respect the ${kind} deployment namespace`, async () => {
     const previous = { scopes: process.env.MAO_AUTH_SCOPES_JSON, csrf: process.env.MAO_CSRF_TOKEN };

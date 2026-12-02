@@ -3,6 +3,9 @@ import { webStaticResponse } from "./web-static";
 import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { AsyncBusinessStore, openAsyncBusinessStore, packageAcceptanceTrigger, type RuntimeControlEffects } from "./async-db";
+import { factoryLinkEdges, factoryLinkListing, factoryLinkResponse, isFactoryLinkEvent, parseFactoryLink } from "./factory-links";
+import { countRunningFactoryWorkstations, factoryWorkareaCounts, factoryWorkareaCountsQuery, type FactoryWorkareaCountRow } from "./factory-workarea-counts";
+import { BusinessRunParameterError, businessRunParameters } from "./business-run-parameters";
 import { eventStreamResponse } from "./event-stream";
 import { readBusinessGraphInputChanges } from "./business-graph-shadow";
 import { executeOfflineGraphPlan, readGraphShadowCases, readGraphShadowProviderApproval } from "./business-graph-harness-shadow";
@@ -22,6 +25,7 @@ import { acceptBusinessPackageRequest, exportBusinessPackageResponse, importBusi
 import { exportBusinessBundleResponse, importBusinessBundleResponse } from "./business-bundle-http";
 import { createAsyncDispatchers, executeAsyncMachine, offlineObjectiveProfileDigest, runOfflineObjectiveHarness, type AsyncCoordinatorOptions, type AsyncLegacyRuntime } from "./async-coordinators";
 import { AsyncBusinessKernel } from "./async-kernel";
+import { runAcceptanceFailure, type FactoryRunContinuation } from "./factory-run";
 import { readAssetFactoryConfig, rejectKnownAssetSecrets, withActiveAssetSnapshot } from "./asset-cli";
 import { ObjectiveDiscovery, isOfflineObjectiveProfile } from "./objective-discovery";
 import { OfflineObjectiveCloseout } from "./objective-closeout";
@@ -31,8 +35,11 @@ import { commitObjectivePlan } from "./objective-plan-store";
 import { OfflineObjectiveWorkers, offlineObjectiveWorkerProfile } from "./objective-worker";
 import { asyncTableColumns } from "./state-database";
 import { readBusinessRunEvidence } from "./run-evidence";
+import { foremanMailboxRunSystems } from "./foreman-mailbox";
 import { foremanUnavailableGraceSeconds, redactHumanActionText, validateHumanActionAnswer } from "./human-action-cards";
 import { runProjectSecretValidator } from "./secret-validator";
+import { parseFactoryInputRefs, parseRawInputRefs, publicFactoryInputCandidates, rawInputInvalid, rawInputUnavailable, upstreamInputInvalid, upstreamInputUnavailable } from "./factory-run-inputs";
+import { ownedProjectSecretRef, replaceProjectSecret } from "./project-secret-update";
 import { createMaterialFileStage } from "./material-files";
 import { prepareProjectSources, type PrepareProjectSources } from "./project-source-mounts";
 import type { AcpSpawn } from "./acp";
@@ -431,8 +438,14 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     },
   }));
   const activeDispatches = new Map<string, Promise<void>>();
+  const activeFactoryContinuations = new Map<string, Promise<void>>();
   const eventStreams = new AbortController();
   const unsubscribeRegistry = storePromise.then((store) => store.onEvent(async (event) => {
+    if (event.type === "run.completed") {
+      const { runId } = event.data as { runId?: string };
+      if (runId) await drainFactoryContinuations(store, await dispatchersPromise, runId);
+      return;
+    }
     if (event.type !== "foreman.message.completed") return;
     const data = event.data as { id?: string };
     if (data.id) await resumeAppliedRegistryWaiter(store, data.id);
@@ -460,6 +473,50 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     activeDispatches.set(key, pending);
     void pending.catch(() => { /* The repository may be unavailable while reporting a dispatch failure. */ });
   };
+  const runAdmissionDenied = async (business: AsyncBusinessStore, systemId: string) => {
+    const system = await business.getBusinessSystem(systemId);
+    return runAcceptanceFailure(system, typeof system?.metadata.bundleInstallationId === "string" ? await business.listBusinessSystems() : []);
+  };
+  const startFactoryContinuation = async (business: AsyncBusinessStore, dispatchers: AsyncDispatchers, { sourceRunId, targetSystemId }: FactoryRunContinuation) => {
+    const system = await business.getBusinessSystem(targetSystemId);
+    let admission: { metadata: Record<string, unknown> } | { reason: string } = { metadata: {} };
+    if (system && !businessSystemDisabled(system)) {
+      const denied = await runAdmissionDenied(business, targetSystemId);
+      if (denied) admission = { reason: denied.code };
+      else {
+        try {
+          const binding = await (await kernelPromise).pin(system, { runInputs: [] });
+          if (binding) admission = { metadata: { kernel: binding } };
+        } catch {
+          admission = { reason: "BUSINESS_KERNEL_INVALID" };
+        }
+      }
+    }
+    if (stopped) return;
+    let run;
+    try {
+      run = await business.resolveFactoryRunContinuation(sourceRunId, targetSystemId, admission);
+    } catch (error) {
+      if (error instanceof Error && ["BUSINESS_SYSTEM_DISABLED", "BUSINESS_ACCEPTANCE_REQUIRED", "business system was not found"].includes(error.message)) {
+        run = await business.resolveFactoryRunContinuation(sourceRunId, targetSystemId, { reason: error.message });
+      } else throw error;
+    }
+    if (run?.status === "queued") dispatch("operator", run.id, business, dispatchers);
+  };
+  async function drainFactoryContinuations(business: AsyncBusinessStore, dispatchers: AsyncDispatchers, sourceRunId?: string) {
+    if (stopped) return;
+    const pending = await business.listPendingFactoryRunContinuations(sourceRunId);
+    await Promise.all(pending.map((continuation) => {
+      const key = JSON.stringify([continuation.sourceRunId, continuation.targetSystemId]);
+      const existing = activeFactoryContinuations.get(key);
+      if (existing) return existing;
+      const start = startFactoryContinuation(business, dispatchers, continuation).catch((error) => {
+        if (!stopped) console.error("Factory line dispatch failed", redactError(error instanceof Error ? error.message : String(error)));
+      }).finally(() => { activeFactoryContinuations.delete(key); });
+      activeFactoryContinuations.set(key, start);
+      return start;
+    }));
+  }
   const cancelRun = async (runId: string) => {
     const [kernel, dispatchers] = await Promise.all([kernelPromise, dispatchersPromise]);
     await Promise.all([kernel.cancel(runId), dispatchers.cancelRun?.(runId)]);
@@ -567,6 +624,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       await business.appendEvent("objective.discovery.failed", { code: error instanceof FactoryError ? error.code : "OBJECTIVE_DISCOVERY_FAILED" });
     }
     await (await ingressPromise).recoverStagedRequests();
+    await drainFactoryContinuations(business, dispatchers);
     for (const runId of await business.listRecoverableBusinessRunIds()) dispatch("operator", runId, business, dispatchers);
     const foremanConfigured = (await business.listHarnessProfiles()).some((profile) => profile.role === "foreman");
     if (foremanConfigured || options.dispatchers?.foreman) {
@@ -674,6 +732,22 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       const roleDenied = (...roles: AuthRole[]) => !roleAllowed(...roles)
         ? response({ code: "FORBIDDEN_ROLE", message: "当前凭据角色不能执行此操作" }, 403)
         : undefined;
+      if (url.pathname === "/api/async/factory/links" && method === "GET") {
+        const systems = (await visibleAsyncSystems()).filter((system) => !businessSystemHidden(system));
+        return response(factoryLinkListing(systems, await business.listFactoryLinks()));
+      }
+      if ((url.pathname === "/api/async/factory/links" || url.pathname === "/api/async/factory/links/disconnect") && method === "POST") {
+        const denied = roleDenied("foreman");
+        if (denied) return denied;
+        const link = parseFactoryLink(await body());
+        if (!link) return response({ code: "FACTORY_LINK_INVALID", message: "连线需要两个有效的生产单元标识" }, 400);
+        if (!hasWholeSystemScope(link.sourceSystemId) || !hasWholeSystemScope(link.targetSystemId)) {
+          return response({ code: "FORBIDDEN_SCOPE", message: "需要连线两端的完整生产单元权限" }, 403);
+        }
+        const result = await business.mutateFactoryLink(link, url.pathname === "/api/async/factory/links");
+        const { body: payload, status } = factoryLinkResponse(link, result);
+        return response(payload, status);
+      }
       if (url.pathname === "/api/async/business-bundles/import" && method === "POST") {
         if (principal?.role !== "admin") return response({ code: "FORBIDDEN_ROLE", message: "只有管理员可以导入业务 bundle" }, 403);
         return importBusinessBundleResponse(request, { store: business, root: asyncRoot, blob: storage.blob, secret: storage.secret, validateGraph: validateAsyncGraph });
@@ -707,17 +781,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         ? response({ code: "FORBIDDEN_SECRET_NAMESPACE", message: "只有管理员可以管理部署保留的密钥引用" }, 403)
         : undefined;
       const admissionDenied = async (systemId: string) => {
-        const system = await business.getBusinessSystem(systemId);
-        const portabilityState = (system?.metadata.portability as { state?: string } | undefined)?.state;
-        if (portabilityState === "needs_acceptance") return response({ code: "BUSINESS_ACCEPTANCE_REQUIRED", message: "业务系统需要在当前环境通过买方验收" }, 409);
-        const installationId = typeof system?.metadata.bundleInstallationId === "string" ? system.metadata.bundleInstallationId : undefined;
-        if (installationId) {
-          const members = (await business.listBusinessSystems()).filter((candidate) => candidate.metadata.bundleInstallationId === installationId);
-          if (members.some((candidate) => (candidate.metadata.portability as { state?: string } | undefined)?.state !== "accepted")) {
-            return response({ code: "BUSINESS_BUNDLE_ACCEPTANCE_REQUIRED", message: "整包验收尚未全部通过，暂不能启动生产单元" }, 409);
-          }
-        }
-        return undefined;
+        const denied = await runAdmissionDenied(business, systemId);
+        return denied ? response(denied, 409) : undefined;
       };
       const dispatchControlEffects = async ({ interrupted, dispatchRunIds }: RuntimeControlEffects) => {
         const apply = async () => {
@@ -757,7 +822,13 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const message = await business.getTalkMessage(envelope.messageId);
         return Boolean(message && await visibleTalk(message));
       };
-      const visibleEvent = async (event: { data: unknown }) => {
+      const visibleEvent = async (event: { type: string; data: unknown }) => {
+        if (isFactoryLinkEvent(event.type)) {
+          const link = parseFactoryLink(event.data);
+          if (!link || webProjectFilter || webSystemFilter && webSystemFilter !== link.sourceSystemId && webSystemFilter !== link.targetSystemId) return false;
+          if (!principal?.scoped || principal.role === "admin") return true;
+          return await visibleAsyncSystem(link.sourceSystemId) && await visibleAsyncSystem(link.targetSystemId);
+        }
         const data = event.data && typeof event.data === "object" && !Array.isArray(event.data) ? event.data as Record<string, unknown> : {};
         const metadata = data.metadata && typeof data.metadata === "object" ? data.metadata as Record<string, unknown> : {};
         const eventProject = data.project_id ?? data.projectId ?? metadata.project_id;
@@ -958,17 +1029,31 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           return digest ? { ...file, download: `/api/v1/projects/${encodeURIComponent(artifact.projectId)}/artifacts/${encodeURIComponent(artifact.id)}/files/${digest}` } : file;
         }), inputs: artifact.inputs ?? [],
         outputs: artifact.outputs ?? [], lineage: artifact.lineage ?? [], sealed: artifact.status === "sealed", expired: false,
-        created_at: artifact.createdAt, source: artifact.producer ? { node: artifact.producer.machine ?? artifact.producer.operator } : null,
+        created_at: artifact.createdAt, source: artifact.producer || typeof artifact.metadata.run_id === "string" ? {
+          node: artifact.producer?.operator ?? artifact.producer?.machine,
+          run: typeof artifact.metadata.run_id === "string" ? artifact.metadata.run_id : undefined,
+        } : null,
       });
-      const graphFor = async (systemId?: string) => {
+      const graphFor = async (systemId?: string, factorySystems?: ReadonlySet<string>) => {
         const position = (index: number, authored?: unknown) => {
           const value = authored as { x?: unknown; y?: unknown } | undefined;
           return typeof value?.x === "number" && Number.isFinite(value.x) && typeof value.y === "number" && Number.isFinite(value.y)
             ? { x: value.x, y: value.y } : { x: 60 + (index % 3) * 250, y: 60 + Math.floor(index / 3) * 150 };
         };
         if (!systemId) {
-          const systems = (await business.listBusinessSystems()).filter((system) => !businessSystemHidden(system));
-          return { scope: "factory", id: "factory", title: "Factory", nodes: systems.map((item, index) => ({ id: item.id, type: "workarea", group: "factory", label: item.name, status: item.status === "active" ? "ready" : item.status, ...(item.status !== "active" ? { metadata: { workarea_status: item.status } } : {}), position: position(index, item.metadata.position) })), edges: [] };
+          const [allSystems, rows, links] = await Promise.all([
+            business.listBusinessSystems(),
+            business.db.query<FactoryWorkareaCountRow>(factoryWorkareaCountsQuery).all(),
+            business.listFactoryLinks(),
+          ]);
+          const counts = factoryWorkareaCounts(rows, (id, projectId) => (!webProjectFilter || projectId === webProjectFilter)
+            && (hasWholeSystemScope(id) || Boolean(projectId && (principal?.projects?.has("*") || principal?.projects?.has(projectId)))));
+          const systems = allSystems.filter((system) => !businessSystemHidden(system));
+          const nodes = systems.map((item, index) => ({ id: item.id, type: "workarea", group: "factory", label: item.name, status: item.status === "active" ? "ready" : item.status,
+            metadata: { ...(counts.get(item.id) ?? { active: 0, project_count: 0 }), ...(item.status !== "active" ? { workarea_status: item.status } : {}) }, position: position(index, item.metadata.position) }))
+            .filter((node) => !factorySystems || factorySystems.has(node.id));
+          const edges = factoryLinkEdges(links, new Set(nodes.map((node) => node.id)));
+          return { scope: "factory", id: "factory", title: "Factory", nodes, edges };
         }
         const system = await business.getBusinessSystem(systemId);
         if (!system) return undefined;
@@ -985,7 +1070,13 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
             ...(unit.kind === "operator" ? { operatorBinding: operatorBindingView(unit, profiles) } : {}) }];
         });
         const edges = Array.isArray(authored.edges) ? authored.edges.filter((edge) => edge && typeof edge === "object").map((edge: any, index) => ({ id: String(edge.id ?? `${edge.source}-${edge.target}-${index}`), source: String(edge.source), target: String(edge.target), kind: String(edge.kind ?? "material"), status: edge.status, condition: edge.condition, metadata: edge.metadata })) : [];
-        return { scope: "workarea", id: system.id, title: system.name, nodes, edges, ...(system.status !== "active" || typeof system.metadata.graphReleaseId === "string" ? { metadata: { ...(system.status !== "active" ? { workarea_status: system.status } : {}), ...(typeof system.metadata.graphReleaseId === "string" ? { graphReleaseId: system.metadata.graphReleaseId } : {}) } } : {}) };
+        const inputParameters = businessRunParameters(authored);
+        const metadata = {
+          ...(system.status !== "active" ? { workarea_status: system.status } : {}),
+          ...(typeof system.metadata.graphReleaseId === "string" ? { graphReleaseId: system.metadata.graphReleaseId } : {}),
+          ...(inputParameters.length ? { inputParameters } : {}),
+        };
+        return { scope: "workarea", id: system.id, title: system.name, nodes, edges, ...(Object.keys(metadata).length ? { metadata } : {}) };
       };
       const webBootstrap = async () => {
         const eventCursor = await business.latestEventSequence();
@@ -1013,7 +1104,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const projectedProfiles = await Promise.all(profiles.map((profile) => projectAsyncHarnessProfile(profile, business, (ref) => storage.secret.get(ref))));
         const foremanProfile = projectedProfiles.find((profile) => profile.role === "foreman");
         const projectedInbox = inbox.map((item) => ({ ...item, cancellable: item.status === "queued" || item.status === "claimed" }));
-        const factoryGraph = (await graphFor()) ?? { scope: "factory", id: "factory", title: "Factory", nodes: [], edges: [] };
+        const allowedSystems = new Set(allSystems.map((system) => system.id));
+        const factory = (await graphFor(undefined, allowedSystems)) ?? { scope: "factory", id: "factory", title: "Factory", nodes: [], edges: [] };
         const [improvements, revisions, controls, providerHealth] = await Promise.all([
           Promise.all(systems.map(async (system) => (await business.listImprovements(system.id)).filter((item) =>
             matchesWebScope(system.id, item.projectId) && (hasWholeSystemScope(system.id) || Boolean(item.projectId && visibleProjectIds.has(item.projectId)))))).then((groups) => groups.flat()),
@@ -1024,8 +1116,6 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const constitution = asyncConstitutionProjection(asyncRoot);
         const storedPlatform = await business.getPlatformRecord("platform_settings");
         const platformSettings = mergePlatformSettings(defaultPlatformSettings(), stripRemovedPlatformSettings(storedPlatform?.value), storedPlatform?.updatedAt);
-        const allowedSystems = new Set(allSystems.map((system) => system.id));
-        const factory = { ...factoryGraph, nodes: factoryGraph.nodes.filter((node) => allowedSystems.has(node.id)) };
         const runs = runGroups.flat();
         const runStatus = Object.fromEntries(runs.reduce((counts, run) => counts.set(run.status, (counts.get(run.status) ?? 0) + 1), new Map<string, number>()));
         const pendingActions = humanActionCards.filter((card) => card.status === "open" || card.status === "claimed").length;
@@ -1033,12 +1123,12 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           .map((system) => ({ id: system.id, name: system.name, description: system.description, status: system.status, hidden: true }));
         const dashboard = {
           observedAt: business.timestamp(),
-          running: Number(runStatus.running ?? 0) + Number(runStatus.queued ?? 0),
+          running: countRunningFactoryWorkstations(factory.nodes),
           completed: Number(runStatus.completed ?? 0),
           workareas: systems.length,
           exceptions: Number(runStatus.failed ?? 0) + signals.filter((signal) => signal.severity === "error" || signal.severity === "blocking").length,
           pendingActions,
-          routes: { running: { page: "logs", filter: "run" }, completed: { page: "assets" }, workareas: { page: "compose" }, exceptions: { page: "logs", filter: "security" } },
+          routes: { running: { page: "compose", filter: "running" }, completed: { page: "assets" }, workareas: { page: "compose" }, exceptions: { page: "logs", filter: "security" } },
         };
         const assetTotal = assets.length;
         const assetWindow = assets.slice(-50);
@@ -1071,12 +1161,14 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       if (url.pathname === "/api/web/bootstrap" && method === "GET") return response(await webBootstrap());
       if (url.pathname === "/api/web/graph" && method === "GET") {
         const scope = url.searchParams.get("scope") ?? "factory";
-        const graph = await graphFor(scope === "workarea" ? url.searchParams.get("workarea") ?? undefined : undefined);
+        const workarea = url.searchParams.get("workarea");
+        if (scope !== "factory" && scope !== "workarea") return response({ code: "INVALID_GRAPH_SCOPE", message: "scope 必须是 factory 或 workarea" }, 400);
+        if (scope === "factory" && workarea) return response({ code: "INVALID_GRAPH_SCOPE", message: "factory 图不能指定 workarea" }, 400);
+        if (scope === "workarea" && !workarea) return response({ code: "WORKAREA_REQUIRED", message: "workarea 图需要业务系统标识" }, 400);
+        const factorySystems = scope === "factory" && principal?.scoped && principal.role !== "admin"
+          ? new Set((await visibleAsyncSystems()).map((system) => system.id)) : undefined;
+        const graph = await graphFor(workarea ?? undefined, factorySystems);
         if (!graph) return response({ error: "workarea was not found" }, 404);
-        if (scope === "factory" && principal?.scoped && principal.role !== "admin") {
-          const systems = new Set((await visibleAsyncSystems()).map((system) => system.id));
-          return response({ ...graph, nodes: graph.nodes.filter((node) => systems.has(node.id)) });
-        }
         return response(graph);
       }
       if (url.pathname === "/api/web/mentions" && method === "GET") {
@@ -2153,16 +2245,37 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
          if (invalid.length) return response({ code: "BUSINESS_REFERENCE_INVALID", message: "转换引用不属于当前业务系统", refs: invalid }, 400);
         return response(await business.createBusinessConversion({ businessSystemId: systemId, kind: input.kind, summary: input.summary, status: input.status === "running" || input.status === "completed" || input.status === "failed" ? input.status : "planned", inputs: Array.isArray(input.inputs) ? input.inputs.filter((value): value is string => typeof value === "string") : [], outputs: Array.isArray(input.outputs) ? input.outputs.filter((value): value is string => typeof value === "string") : [], producer: input.producer && typeof input.producer === "object" ? input.producer as BusinessConversion["producer"] : undefined, metadata: input.metadata && typeof input.metadata === "object" ? input.metadata as Record<string, unknown> : {} }), 201);
       }
+      const canReadUpstream = (sourceSystemId: string, projectId: string) => hasWholeSystemScope(sourceSystemId)
+        || Boolean(principal?.projects?.has("*") || principal?.projects?.has(projectId));
+      const runCandidates = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/run-input-candidates$/);
+      if (runCandidates && method === "GET") {
+        const systemId = id(runCandidates[1]);
+        if (!hasWholeSystemScope(systemId)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
+        if (!await business.getBusinessSystem(systemId)) return response({ error: "business system was not found" }, 404);
+        const [candidates, rawInputs] = await Promise.all([business.factoryRunInputCandidates(systemId, canReadUpstream), business.rawRunInputs(systemId)]);
+        return response(publicFactoryInputCandidates(candidates,
+          candidates.map(({ record, source_system_id }) => ({ ...assetView(record, source_system_id), project_id: record.projectId })),
+          rawInputs.map((record) => ({ ...assetView(record, systemId), project_id: record.projectId }))));
+      }
       const systemRuns = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/runs$/);
       if (systemRuns && method === "POST") {
         const denied = roleDenied("operator");
         if (denied) return denied;
          if (!hasWholeSystemScope(id(systemRuns[1]))) return response({ code: "FORBIDDEN_SCOPE", message: "只有业务系统范围凭据可以创建业务运行" }, 403);
         const input = await body();
+        const upstreamRefs = parseFactoryInputRefs(input.upstream_inputs);
+        if (!upstreamRefs) return response(upstreamInputInvalid, 400);
+        const rawRefs = parseRawInputRefs(input.raw_inputs);
+        if (!rawRefs) return response(rawInputInvalid, 400);
+        const mode = input.mode;
+        if (mode !== undefined && mode !== "debug" && mode !== "start") return response({ code: "FACTORY_RUN_MODE_INVALID", message: "运行模式须为 debug 或 start" }, 400);
+        const mailboxSystems = foremanMailboxRunSystems(request);
+        const canStartTarget = (targetId: string) => hasWholeSystemScope(targetId) && (!mailboxSystems || mailboxSystems.has(targetId));
+        if (mode === "start" && !canStartTarget(id(systemRuns[1]))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据需要完整生产单元权限才能启动产线" }, 403);
          const system = await business.getBusinessSystem(id(systemRuns[1]));
          if (!system) return response({ error: "business system was not found" }, 404);
          if (businessSystemDisabled(system)) return response({ code: "BUSINESS_SYSTEM_DISABLED", message: "生产单元已禁用，不能启动新的业务运行" }, 409);
-         const inputs = stringRefs(input.inputs);
+         const materialInputs = stringRefs(input.inputs);
         const externalId = typeof (input.externalId ?? input.external_id) === "string" ? String(input.externalId ?? input.external_id).trim() : undefined;
         const idempotencyKey = typeof (input.idempotencyKey ?? input.idempotency_key) === "string" ? String(input.idempotencyKey ?? input.idempotency_key).trim() : undefined;
         if (externalId === "" || idempotencyKey === "") return response({ error: "external_id and idempotency_key must not be empty" }, 400);
@@ -2185,19 +2298,30 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
              if (input.kernel_inputs !== undefined && (!portInputs || !system.metadata.kernel)) {
                return response({ code: "BUSINESS_KERNEL_INVALID", message: "kernel_inputs 需要 Registry 绑定和有效的端口物料引用" }, 400);
              }
-             const invalid = await business.invalidBusinessInputRefs(system.id, [...inputs, ...Object.values(portInputs ?? {}).flat()]);
+             const explicitPortRefs = Object.values(portInputs ?? {}).flat();
+             const invalid = await business.invalidBusinessInputRefs(system.id, [...materialInputs, ...explicitPortRefs.filter((ref) => !upstreamRefs.includes(ref))]);
              if (invalid.length) return response({ code: "BUSINESS_REFERENCE_INVALID", message: "运行输入不属于当前业务系统", refs: invalid }, 400);
              try {
                const binding = await kernel.pin(system, {
-                 inputs: portInputs, runInputs: portInputs ? undefined : inputs, database: mailboxTransaction?.store.db,
+                 inputs: portInputs, runInputs: portInputs ? undefined : materialInputs, database: mailboxTransaction?.store.db,
                });
+               if (binding?.execution === "legacy" && upstreamRefs.some((ref) => !explicitPortRefs.includes(ref))) {
+                 return response({ code: "BUSINESS_KERNEL_INVALID", message: "请通过 kernel_inputs 将每个所选上游产物绑定到 Registry 输入端口" }, 400);
+               }
                if (binding) metadata.kernel = binding;
              } catch (error) {
                return response({ code: "BUSINESS_KERNEL_INVALID", message: redactError(error instanceof Error ? error.message : String(error)) }, 400);
              }
            }
-           result = await business.createBusinessRunResult({ businessSystemId: system.id, trigger: typeof input.trigger === "string" ? input.trigger : "manual", metadata, externalId, idempotencyKey, inputs, dispatch: input.dispatch !== false }, mailboxTransaction?.inboxId);
+           result = await business.createBusinessRunResult({ businessSystemId: system.id, trigger: typeof input.trigger === "string" ? input.trigger : "manual", metadata, externalId, idempotencyKey, inputs: materialInputs, parameters: input.parameters, dispatch: input.dispatch !== false,
+             factory: mode ? { mode, canStartTarget } : undefined, rawInputs: rawRefs, upstream: { refs: upstreamRefs,
+               canRead: (sourceId, projectId) => canReadUpstream(sourceId, projectId) && (!mailboxSystems || mailboxSystems.has(sourceId)),
+             } }, mailboxTransaction?.inboxId);
         } catch (error) {
+          if (error instanceof BusinessRunParameterError) return response(error.toJSON(), 400);
+          if (error instanceof Error && error.message === upstreamInputUnavailable.code) return response(upstreamInputUnavailable, 409);
+          if (error instanceof Error && error.message === rawInputUnavailable.code) return response(rawInputUnavailable, 409);
+          if (error instanceof Error && error.message === "FACTORY_LINE_SCOPE_REQUIRED") return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据需要产线上各生产单元的完整权限" }, 403);
           if (error instanceof FactoryError && error.code === "REGISTRY_ROUTE_CHANGED") return response({ code: error.code, message: error.message }, 409);
           if (error instanceof Error && error.message === "BUSINESS_ACCEPTANCE_REQUIRED") return response({ code: "BUSINESS_ACCEPTANCE_REQUIRED", message: "业务系统需要在当前环境通过买方验收" }, 409);
           if (error instanceof Error && error.message.includes("address different business runs")) return response({ error: error.message }, 409);
@@ -2542,6 +2666,31 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         return response(card, 201);
       }
       const secretValue = url.pathname.match(/^\/api\/async\/secrets\/requests\/([^/]+)\/value$/);
+      if (secretValue && method === "PUT") {
+        const denied = roleDenied("foreman");
+        if (denied) return denied;
+        const record = await business.getSecretRequest(id(secretValue[1]));
+        if (!record) return response({ error: "secret request was not found" }, 404);
+        if (!(await visibleAsyncProject(record.projectId))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该项目权限" }, 403);
+        const namespaceDenied = deploymentSecretDenied(record.vaultRef);
+        if (namespaceDenied) return namespaceDenied;
+        if (record.metadata.kind === "source-tool") return response({ error: "source-tool resources do not accept values" }, 400);
+        if (record.status !== "available") return response({ error: `secret request is ${record.status}` }, 409);
+        const { value } = await body();
+        if (typeof value !== "string" || !value) return response({ error: "value is required" }, 400);
+        const stagedRef = `vault://secret/${business.uuid()}`;
+        const replacement = await replaceProjectSecret({
+          vault: storage.secret, name: record.name, value, stagedRef,
+          recordValidation: ({ validatorId, ok, verificationDigest, code }) => business.recordSecretValidatorRun({ requestId: record.id, validatorId, status: ok ? "passed" : "failed", verificationDigest, reason: code }),
+          commit: () => business.replaceAvailableSecret(record, stagedRef),
+        });
+        if (replacement.status === "invalid") return response({ code: "SECRET_VALIDATION_FAILED", validator: replacement.validation.validatorId, reason: replacement.validation.code }, 422);
+        if (replacement.status === "conflict") return response({ error: "secret request changed while writing" }, 409);
+        if (replacement.status !== "saved") return response({ error: "secret update failed" }, 503);
+        await dispatchControlEffects(replacement.result);
+        if (ownedProjectSecretRef(record.vaultRef) && !await business.hasProjectSecretReference(record.vaultRef)) await storage.secret.delete(record.vaultRef).catch(() => undefined);
+        return response({ request_id: record.id, state: "available", restarted_units: replacement.result.interrupted.length });
+      }
       if (secretValue && method === "POST") {
         const denied = roleDenied("operator");
         if (denied) return denied;
@@ -2623,7 +2772,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     registryWaiters.clear();
     await Promise.allSettled([objectiveWorkers?.close(), objectiveCloseout?.close(), closingObjectiveCycle]);
     await Promise.all([dispatchersPromise.then((value) => value.close?.()), kernelPromise.then((value) => value.close())]);
-    await Promise.allSettled(activeDispatches.values());
+    await Promise.allSettled([...activeDispatches.values(), ...activeFactoryContinuations.values()]);
     await deliveryPromise.then((value) => value.close());
     await storePromise.then((value) => value.close());
     await closeAsyncStorage(storage);

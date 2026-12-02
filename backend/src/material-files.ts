@@ -145,10 +145,10 @@ export function createMaterialFileStage(storage: Pick<Warehouse, "ensureLocal" |
   }
 
   /** The caller supplies only grants selected for the current Operator's authorized input records. */
-  async function prepareInputs<T extends MaterialBlobGrant>(grants: readonly T[]) {
+  async function prepareInputs<T extends MaterialBlobGrant>(grants: readonly T[], options?: { native?: boolean }) {
     if (closed) throw new FactoryError("MATERIAL_STAGE_CLOSED", "物料暂存区已关闭");
     const mounted = new Map<string, MaterialInputMount & { size: number }>();
-    const files: Array<T & { containerPath: string }> = [];
+    const files: Array<T & { containerPath: string; localPath?: string }> = [];
     let privateCopies: string | undefined;
     for (const grant of grants) {
       let mount = mounted.get(grant.digest);
@@ -164,7 +164,7 @@ export function createMaterialFileStage(storage: Pick<Warehouse, "ensureLocal" |
           throw new FactoryError("MATERIAL_FILE_UNAVAILABLE", "找不到与输入物料匹配的 CAS 文件", { digest: grant.digest });
         }
         const index = mounted.size + 1;
-        if ((stat.mode & 0o004) === 0) {
+        if (options?.native || (stat.mode & 0o004) === 0) {
           privateCopies ??= mkdtempSync(join(root, "input-"));
           const staged = join(privateCopies, String(index));
           await copyFile(source, staged);
@@ -177,7 +177,7 @@ export function createMaterialFileStage(storage: Pick<Warehouse, "ensureLocal" |
       if (mount.size !== grant.size) {
         throw new FactoryError("MATERIAL_FILE_UNAVAILABLE", "输入物料摘要的大小记录不一致", { digest: grant.digest });
       }
-      files.push({ ...grant, containerPath: materialInputRoot + "/" + mount.index });
+      files.push({ ...grant, containerPath: materialInputRoot + "/" + mount.index, ...(options?.native ? { localPath: mount.source } : {}) });
     }
     return { mounts: [...mounted.values()].map(({ source, index }) => ({ source, index })), files };
   }

@@ -320,8 +320,8 @@ describe("Bun business backend", () => {
       expect(await projected.json()).toEqual({
         scope: "factory", id: "factory", title: "工厂",
         nodes: [
-          { id: authored.id, type: "workarea", group: "factory", label: "Authored DAG", position: { x: 180, y: 160 }, status: "ready", metadata: { description: "Factory summary", project_count: 2 } },
-          { id: empty.id, type: "workarea", group: "factory", label: "Empty system", position: { x: 480, y: 160 }, status: "ready", metadata: { project_count: 0 } },
+          { id: authored.id, type: "workarea", group: "factory", label: "Authored DAG", position: { x: 180, y: 160 }, status: "ready", metadata: { description: "Factory summary", project_count: 2, active: 0 } },
+          { id: empty.id, type: "workarea", group: "factory", label: "Empty system", position: { x: 480, y: 160 }, status: "ready", metadata: { project_count: 0, active: 0 } },
         ],
         edges: [],
       });
@@ -477,6 +477,9 @@ describe("Bun business backend", () => {
       const resource = app.store.createSecretRequest({ projectId: project.id, name: "PROJECT_API_KEY", vaultRef: "vault://fixture/project" });
       app.store.linkUnitSecret(unit.id, resource.id);
       app.store.completeUnitRun(unit.id, "waiting_resources", ["material://retained"]);
+      const activityEvents = reader.eventsAfter();
+      expect(activityEvents.map(({ type }) => type)).toEqual(["business-unit.activity.changed", "business-unit.activity.changed"]);
+      const beforeSubmit = activityEvents[1].seq;
       const submit = (value: string) => app.fetch(new Request(`http://localhost/api/v1/secrets/requests/${resource.id}/value`, {
         method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ value }),
       }));
@@ -495,7 +498,7 @@ describe("Bun business backend", () => {
       expect(vault.get(resource.vaultRef)).toBe("before-retry");
       expect(reader.getSecretRequest(resource.id)?.status).toBe("requested");
       expect(reader.getUnitRun(run.id, unit.id)).toMatchObject({ status: "waiting_resources", sessionId: "waiting" });
-      expect(reader.eventsAfter()).toEqual([]);
+      expect(reader.eventsAfter(beforeSubmit)).toEqual([]);
       expect(notifications).toEqual([]);
 
       app.store.db.exec("DROP TRIGGER reject_available_event");
@@ -503,7 +506,7 @@ describe("Bun business backend", () => {
       expect(reader.getUnitRun(run.id, unit.id)).toMatchObject({ status: "queued", outputs: ["material://retained"] });
       expect(reader.getUnitRun(run.id, unit.id)?.sessionId).toBeUndefined();
       expect(notifications).toEqual([{ status: "available", unitStatus: "queued" }]);
-      expect(reader.eventsAfter()[0]).toMatchObject({
+      expect(reader.eventsAfter(beforeSubmit)[0]).toMatchObject({
         type: "secret.available", data: { id: resource.id, projectId: project.id, name: resource.name, status: "available" },
       });
       expect(JSON.stringify(reader.eventsAfter())).not.toContain(resource.vaultRef);
@@ -517,9 +520,62 @@ describe("Bun business backend", () => {
       }))).status).toBe(200);
       expect(vault.get(resource.vaultRef)).toBeUndefined();
       expect(vault.get(reader.getSecretRequest(rotatedBody.request_id)!.vaultRef)).toBe("rotated-value");
-      expect(reader.eventsAfter()).toHaveLength(3);
+      expect(reader.eventsAfter(beforeSubmit)).toHaveLength(3);
     } finally {
       reader.close();
+      app.stop();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("updates an available secret atomically and retains the linked Operator's claim until it stops", async () => {
+    const root = mkdtempSync(join(tmpdir(), "mao-available-secret-update-"));
+    const dbPath = join(root, "factory.db");
+    const vault = new VaultStore(join(root, "vault.json"), join(root, "vault.key"));
+    const app = createApp({ dbPath, legacyPath: dbPath, storageRoot: root, dispatchWork: false, vault });
+    const otherWorker = new SqliteStore(dbPath, dbPath);
+    try {
+      const { store } = app;
+      const system = store.createBusinessSystem({ name: "Running project resources" });
+      const project = store.createIntake({ business_system_id: system.id, name: "Credential project" });
+      const unrelated = store.createIntake({ business_system_id: system.id, name: "Other project" });
+      const run = store.createBusinessRun(system.id, "test", {}, [], true)!;
+      const owner = { token: "active-worker", pid: process.pid, scope: null };
+      const target = store.claimUnitRun(run.id, `${project.id}:operator`, "old-container", owner)!;
+      const other = store.claimUnitRun(run.id, `${unrelated.id}:operator`, "other-container")!;
+      const request = store.createSecretRequest({ projectId: project.id, name: "PROJECT_API_KEY", vaultRef: `vault://secret/${store.uuid()}` });
+      vault.put(request.vaultRef, "initial-fixture-value");
+      store.markSecretAvailable(request.id);
+      store.linkUnitSecret(target.id, request.id);
+      const update = (value: string) => app.fetch(new Request(`http://localhost/api/v1/secrets/requests/${request.id}/value`, {
+        method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ value }),
+      }));
+
+      store.db.exec(`CREATE TRIGGER reject_update_event BEFORE INSERT ON business_events WHEN NEW.type='secret.updated'
+        BEGIN SELECT RAISE(ABORT, 'cannot persist secret update'); END;`);
+      expect((await update("uncommitted-fixture-value")).status).toBe(503);
+      expect(vault.refs()).toEqual([request.vaultRef]);
+      expect(vault.get(request.vaultRef)).toBe("initial-fixture-value");
+      expect(store.getUnitRun(run.id, target.id)?.status).toBe("running");
+      store.db.exec("DROP TRIGGER reject_update_event");
+
+      const changes = await Promise.all([update("first-fixture-value"), update("second-fixture-value")]);
+      expect(changes.map(({ status }) => status).sort()).toEqual([200, 409]);
+      const saved = changes.find(({ ok }) => ok)!;
+      expect(await saved.json()).toEqual({ request_id: request.id, state: "available", restarted_units: 1 });
+      const ref = store.getSecretRequest(request.id)!.vaultRef;
+      expect(vault.refs()).toEqual([ref]);
+      expect(vault.get(ref)).toBe(changes[0].ok ? "first-fixture-value" : "second-fixture-value");
+      expect(otherWorker.getUnitRun(run.id, target.id)).toMatchObject({ status: "running", sessionId: "old-container" });
+      expect(otherWorker.claimUnitRun(run.id, target.unitId, "premature-replacement")).toBeUndefined();
+      expect(store.completeUnitRun(target.id, "completed", [], undefined, owner.token)).toBeUndefined();
+      expect(otherWorker.requeueUnitRun(target.id, "wrong-owner")).toBeUndefined();
+      expect(store.requeueUnitRun(target.id, owner.token)?.status).toBe("queued");
+      expect(otherWorker.claimUnitRun(run.id, target.unitId, "replacement")?.sessionId).toBe("replacement");
+      expect(store.getUnitRun(run.id, other.id)).toMatchObject({ status: "running", sessionId: "other-container" });
+      expect(JSON.stringify(app.events.after())).not.toContain("fixture-value");
+    } finally {
+      otherWorker.close();
       app.stop();
       await rm(root, { recursive: true, force: true });
     }
