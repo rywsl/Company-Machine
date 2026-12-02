@@ -53,6 +53,7 @@ import { defaultPlatformSettings, getActivePlatformSettings, mergePlatformSettin
 import { evaluateMrlSandbox, inspectConstitutionSource, validateConstitutionMrl, writeConstitutionFile } from "./mrl-governance-api";
 import { buildConstitutionDraft } from "./constitution-draft";
 import { buildWebMentionTree } from "./web-mentions";
+import { foremanTimelinePageSize, foremanTimelineQuery, projectForemanTimeline, readForemanTimelineQuery, type ForemanTimelineRow } from "./foreman-timeline";
 import { defaultTrustedForemanImage, HarnessImagePreparation, ensureManagedForemanImage, needsManagedImageUpgrade, trustedForemanImageProjection } from "./trusted-foreman-image";
 import { discoverModelCatalog, harnessInterfaceForRuntime, modelHarnessCandidates, normalizeHarnessInterface, type HarnessInterfaceType } from "./harness-interfaces";
 
@@ -203,7 +204,10 @@ function scopedTalkMessages(store: SqliteStore, limit: number, principal: AuthPr
     : store.recentTalk(Math.max(limit * 4, limit));
   if (!systems && !filter.systemId && !filter.projectId) return messages.slice(-limit);
   return messages.filter((message) => {
-    const metadata = store.talkMessageMetadata(message.id);
+    const own = message.metadata ?? {};
+    const inboxId = message.role === "foreman" ? own.inbox_id ?? own.turn_id : undefined;
+    const envelope = typeof inboxId === "string" ? store.getForemanMessage(inboxId) : undefined;
+    const metadata = envelope ? { ...store.talkMessageMetadata(envelope.messageId), ...own } : own;
     const projectId = typeof metadata.project_id === "string" ? metadata.project_id : undefined;
     const systemId = typeof metadata.business_system_id === "string" ? metadata.business_system_id : projectId ? store.getProject(projectId)?.businessSystemId : undefined;
     if ((filter.projectId && projectId !== filter.projectId) || (filter.systemId && systemId !== filter.systemId)) return false;
@@ -2828,6 +2832,24 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     if (url.pathname === "/api/web/secrets" && request.method === "GET") {
       if (principal?.scoped && principal.role !== "admin") return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有全局密钥列表权限" }, 403);
       return response(store.listSecretRequests().map(publicSecretRequest));
+    }
+    if (url.pathname === "/api/web/foreman/timeline" && request.method === "GET") {
+      const query = readForemanTimelineQuery(url);
+      if (!query) return response({ error: "invalid Foreman timeline query" }, 400);
+      const scope = webReadScope(url, principal, store);
+      if (scope instanceof Response) return scope;
+      const envelopes = query.ids.flatMap((id) => {
+        const turn = store.getForemanMessage(id);
+        if (!turn || (principal && !talkEnvelopeVisible(principal, store, turn))) return [];
+        const metadata = store.talkMessageMetadata(turn.messageId);
+        const projectId = typeof metadata.project_id === "string" ? metadata.project_id : undefined;
+        const systemId = metadata.business_system_id ?? (projectId ? store.getProject(projectId)?.businessSystemId : undefined);
+        if ((scope.systemId && systemId !== scope.systemId) || (scope.projectId && projectId !== scope.projectId)) return [];
+        return [turn];
+      });
+      const earliest = envelopes.map((turn) => turn.createdAt).sort()[0];
+      const rows = earliest ? store.db.query<ForemanTimelineRow>(foremanTimelineQuery).all(query.after, earliest, foremanTimelinePageSize) : [];
+      return response(projectForemanTimeline(rows, new Set(envelopes.map((turn) => turn.id)), query.after));
     }
     if (url.pathname === "/api/web/talk" && request.method === "POST") {
       const body = await readJson(request);
