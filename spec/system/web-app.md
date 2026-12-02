@@ -346,7 +346,7 @@ Web App 不新增 Factory 或 Workarea 数据表。后端适配层从当前 Epoc
 
 Operator 详情把生效的 Harness 与模型和共享连接配置分别呈现。运行在领用单元时解析绑定，并记录官方 Harness ID 和生效的模型 ID。官方 CLI 接收模型参数。Claude Code 通过官方 `--effort` 和 `--max-budget-usd` 接收已声明的思考强度和单轮预算，Codex 通过官方 `-c model_reasoning_effort=...` 接收思考强度。ACP 使用 `session/new` 或 `session/load` 返回的配置选项，在 `session/prompt` 前按官方声明设置 `model`、思考强度、上下文窗口、最大轮数和单轮预算，未声明的能力不发送，要求强制配置时返回明确能力错误。Kimi Code 通过 `--model MODEL acp` 接收模型，Pi 通过 `--model MODEL` 接收模型，Qwen Code 通过 `--model MODEL` 接收模型。无法使用明确绑定的模型时，执行会报告原因。
 - `POST /api/v1/talk` 写入人的意图，`POST /api/v1/talk/reply` 接收外部 Foreman 的回复。没有厂长 profile 时返回 `waiting_foreman`，可信容器 profile 尚未配置 digest 镜像时返回 `waiting_foreman_runtime`，两种状态都保留可恢复的 `queued` 轮次，不能把未启动的业务报告为 `accepted`。
-- 厂长对话按轮次回放已保存的回复、工具调用和邮箱操作。`GET /api/web/foreman/timeline` 按可访问的轮次和事件游标返回时间线，生产单元对话沿用原轮次的业务范围读取历史回复。
+- 厂长对话打开时定位到最新消息，历史时间线异步加载或流式回复增长时继续贴底。用户上滚查看历史期间保留阅读位置，回到底部后恢复跟随。回复中的连续工具调用和邮箱操作分组展示，历史轮次默认收起，当前响应轮次默认展开，均可手动切换。`GET /api/web/foreman/timeline` 按可访问的轮次和事件游标返回时间线，生产单元对话沿用原轮次的业务范围读取历史回复。
 - scoped Foreman 的对话写入必须带 `business_system_id` 或 `project_id`，邮箱操作和 SSE 事件按该业务上下文过滤。全局对话读取保留给管理员。
 - 业务系统、产线、运行、基础单元和 Conversion 的公开响应统一经过字段级脱敏。平台 scoped viewer 不能读取平台机器、可执行文件和运行时连接细节，只有管理员可以读取或启动全局运行时。
 - 项目来源的 `fileRef`、运行输入输出、Conversion 输入输出和 Lineage 只公开可移植业务引用。绝对宿主路径、`file://`、`data:` 和其他本地定位在公开投影中替换为脱敏占位值。
