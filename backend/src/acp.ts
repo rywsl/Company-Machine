@@ -6,6 +6,7 @@ import type { HarnessDefinition, HarnessEvent, HarnessSession, HarnessSessionReq
 import { decodeOfficialLine, officialAcpExecutable, spawnOfficialProcess } from "./harness";
 import { waitForHarness } from "./harness-turn";
 import { objectiveWorkerToolFromTitle, objectiveWorkerMcpNode, objectiveWorkerMcpTarget, type ObjectiveWorkerMcp } from "./objective-worker-mcp";
+import { materialOutputRoot } from "./material-files";
 
 export type AcpProcess = {
   stdout: ReadableStream<Uint8Array>;
@@ -216,16 +217,24 @@ function decodeAcpEvent(message: Record<string, unknown>): HarnessEvent | null {
   return { type: eventType, sessionId: typeof params.sessionId === "string" ? params.sessionId : undefined, text, metadata: params, raw: message };
 }
 
+const acpRecordPrefix = "mao.record";
+const acpPrefixedRecord = /^mao\.record[ \t]+(?=\{)/;
+
 class AcpTextRecords {
   private atLineStart = true;
   private candidate = "";
 
   *write(event: HarnessEvent): Iterable<HarnessEvent> {
     if (event.type !== "text.delta" || !event.text) {
+      if (event.type === "tool.started" || event.type === "tool.finished") {
+        const tail = this.finish(event.sessionId, true);
+        if (tail) yield tail;
+        this.atLineStart = true;
+      }
       yield event;
       return;
     }
-    // Stream ordinary prose and only buffer likely JSONL until its line ends.
+    // Stream ordinary prose and buffer only potential standalone records until the line ends.
     for (const part of event.text.match(/[^\n]*\n|[^\n]+$/g) ?? []) {
       const end = part.endsWith("\n");
       if (!this.atLineStart) {
@@ -235,7 +244,7 @@ class AcpTextRecords {
       }
       const line = this.candidate + part;
       const trimmed = line.trimStart();
-      if (!end && (!trimmed || trimmed.startsWith("{"))) {
+      if (!end && (trimmed.startsWith("{") || acpRecordPrefix.startsWith(trimmed) || /^mao\.record[ \t]+(?:\{|$)/.test(trimmed))) {
         this.candidate = line;
         continue;
       }
@@ -252,7 +261,7 @@ class AcpTextRecords {
     }
   }
 
-  finish(sessionId: string, completed: boolean): HarnessEvent | undefined {
+  finish(sessionId: string | undefined, completed: boolean): HarnessEvent | undefined {
     const text = this.candidate;
     this.candidate = "";
     if (!text) return;
@@ -260,8 +269,17 @@ class AcpTextRecords {
   }
 
   private structured(text: string, sessionId?: string): HarnessEvent | undefined {
-    if (!text.trimStart().startsWith("{")) return;
-    const event = decodeOfficialLine(text);
+    const line = text.trimStart();
+    let event: HarnessEvent | null;
+    if (line.startsWith("{")) {
+      event = decodeOfficialLine(line);
+    } else {
+      const prefixedRecord = line.match(acpPrefixedRecord);
+      if (!prefixedRecord) return;
+      const record = decodeLine(line.slice(prefixedRecord[0].length));
+      if (!record || (record.type !== undefined && record.type !== "mao.record" && record.type !== "record")) return;
+      event = decodeOfficialLine(JSON.stringify({ ...record, type: "mao.record" }));
+    }
     const type = event?.metadata?.type;
     if (!event || (type !== "mao.record" && type !== "record" && type !== "mao.secret_request" && type !== "mao.secret.request"
       && type !== "secret.request" && type !== "mao.operator_signal" && type !== "operator.signal" && type !== "mao.ask" && type !== "ask")) return;
@@ -316,9 +334,14 @@ class AcpSession implements HarnessSession {
       clientCapabilities: {},
     });
     if (initialized.protocolVersion !== 1) throw new Error("ACP agent did not negotiate protocol version 1");
-    const workspace = { cwd: request.containerImage ? "/tmp" : request.cwd, mcpServers: this.workerMcp ? [{
-      name: "factory", command: objectiveWorkerMcpNode, args: [objectiveWorkerMcpTarget + "/bridge.mjs"], env: [],
-    }] : [] };
+    const workspace = {
+      cwd: request.containerImage ? "/tmp" : request.cwd,
+      ...(definition.id === "codex" && request.containerImage && request.operatorWritableWorkspace && request.materialFiles && !request.trustedForeman
+        ? { additionalDirectories: [materialOutputRoot] } : {}),
+      mcpServers: this.workerMcp ? [{
+        name: "factory", command: objectiveWorkerMcpNode, args: [objectiveWorkerMcpTarget + "/bridge.mjs"], env: [],
+      }] : [],
+    };
     let nextId = 2;
     const requestId = () => { if (nextId === PROMPT_ID) nextId++; return nextId++; };
     let sessionState: Record<string, unknown> = {};

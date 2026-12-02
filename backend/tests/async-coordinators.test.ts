@@ -803,6 +803,34 @@ test("async Operator waits for every linked project secret and retains only succ
   }
 });
 
+test("async Operator rejects invalid record types and still accepts an omitted record_type", async () => {
+  const store = await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" })));
+  let recordType: string | undefined = "operator_signal";
+  const operator = new AsyncOperatorCoordinator({ store, spawn: () => processFor([
+    JSON.stringify({ type: "mao.record", record_type: recordType, kind: "test.record", ref: "record-test", summary: "Record type check" }),
+    JSON.stringify({ type: "result", result: "done" }),
+  ]) });
+  try {
+    const system = await store.createBusinessSystem({ name: "Record types" });
+    const project = await store.createProject({ name: "Project", businessSystemId: system.id });
+    await store.createBusinessUnit({ id: "reporter", businessSystemId: system.id, projectId: project.id, kind: "operator", name: "Reporter", status: "ready", metadata: {} });
+    await store.saveHarnessProfile({ role: "operator", runtime: "claude-code", model: "fixture" });
+    const execute = async () => {
+      const run = await store.createBusinessRun({ businessSystemId: system.id, dispatch: true });
+      await operator.dispatch(run.id);
+      return (await store.listUnitRuns(run.id))[0];
+    };
+    expect(await execute()).toMatchObject({ status: "failed", error: "official-harness-produced-invalid-record", outputs: [] });
+    expect(await store.listArtifacts(project.id)).toEqual([]);
+    recordType = undefined;
+    expect(await execute()).toMatchObject({ status: "completed" });
+    expect(await store.listArtifacts(project.id)).toMatchObject([{ recordType: "material", kind: "test.record" }]);
+  } finally {
+    await operator.close();
+    await store.close();
+  }
+});
+
 test("async project secret replacement waits for the owning worker to stop before another worker can claim it", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-async-project-secret-update-"));
   const app = createAsyncApp({ root, dispatchers: {}, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" } });

@@ -16,6 +16,8 @@ Operator 的活动 Runtime Revision 可以附带 Foreman 确认的 sandbox grant
 
 平台只负责在 Harness 之间分发信息，不实现自有 Harness 或模型服务。生产数据和文件通过平台引用、摘要和受控挂载传递。
 
+Operator 在助手回复中逐行输出独立 JSON 对象，通过 `"type":"mao.record"` 声明交付物。标准 ACP 的文本分段可以拆开一行，控制面按行拼合后识别记录，遇到工具调用时结束当前文本行。ACP 兼容独占一行的 `mao.record {…}` 声明，使用同一套业务记录和文件校验。`record_type` 可取 `artifact` 或 `material`，省略时按 `material` 处理。工位信号通过独立的 `mao.operator_signal` 事件发出。
+
 ## 反馈与运行时控制
 
 用户可以在产物详情中提交改进意见，平台把稳定的 `artifact://` 或 `material://` 引用、可选 Run 引用和反馈文本写入 ImprovementRequest，并创建一轮 Foreman 对话。Foreman 通过 ImprovementRequest 的规划入口选择重试原 Run、创建 improvement Run 或创建 Machine、Operator revision。API 入口为 `POST /api/v1/business-systems/{id}/improvements`，规划入口为对应请求的 `PATCH`。

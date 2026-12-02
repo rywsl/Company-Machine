@@ -700,6 +700,58 @@ describe("official Harness boundary", () => {
     expect(events[3]).toMatchObject({ sessionId: "s", metadata: { name: "FIXTURE_KEY" } });
   });
 
+  test("decodes a standalone ACP record prefix without consuming surrounding prose", async () => {
+    const chunk = (text: string) => frame({ jsonrpc: "2.0", method: "session/update", params: {
+      sessionId: "s", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
+    } });
+    const record = { kind: "report.html", ref: "report.html", summary: "HTML report", files: [{ staged: "report.html", path: "report.html" }] };
+    const json = JSON.stringify(record);
+    const prose = [
+      `Example mao.record ${json}\n`,
+      `mao.record ${json} explanation\n`,
+      'mao.record {"type":"mao.secret_request","name":"EXAMPLE"}\n',
+      "mao.record is the file declaration.\n",
+    ].join("");
+    const fixture = terminalFixture([
+      frame({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }),
+      frame({ jsonrpc: "2.0", id: 2, result: { sessionId: "s" } }),
+      chunk(prose), chunk("ma"), chunk("o.rec"), chunk("ord "), chunk(json.slice(0, 34)), chunk(json.slice(34) + "\r\n"),
+      chunk(`mao.record ${json.replaceAll("report.html", "second.html")}`),
+      frame({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } }),
+    ]);
+    const events = await collectPrompt(await fixture.transport.start(acpRequest));
+    expect(events.filter(({ type }) => type === "text.delta").map(({ text }) => text).join("")).toBe(prose);
+    expect(events.filter(({ type }) => type === "record")).toMatchObject([
+      { sessionId: "s", metadata: { ...record, type: "mao.record" } },
+      { sessionId: "s", metadata: { type: "mao.record", ref: "second.html" } },
+    ]);
+    expect(events.some(({ type }) => type === "secret.request")).toBe(false);
+  });
+
+  test("separates ACP assistant JSONL at tool boundaries", async () => {
+    const update = (update: Record<string, unknown>) => frame({
+      jsonrpc: "2.0", method: "session/update", params: { sessionId: "s", update },
+    });
+    const chunk = (text: string) => update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+    const tool = (sessionUpdate: string, status: string) => update({ sessionUpdate, status, toolCallId: "tool-1" });
+    const incomplete = '{"type":"mao.record",';
+    const fragment = '"kind":"should-not-be-joined"}';
+    const fixture = terminalFixture([
+      frame({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }),
+      frame({ jsonrpc: "2.0", id: 2, result: { sessionId: "s" } }),
+      chunk("I will check the file."), tool("tool_call", "in_progress"), tool("tool_call_update", "completed"),
+      chunk('{"type":"mao.record","kind":"first"}'), tool("tool_call", "in_progress"),
+      chunk(incomplete), tool("tool_call_update", "completed"),
+      chunk(fragment + '\nmao.record {"kind":"second"}'),
+      frame({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } }),
+    ]);
+    const events = await collectPrompt(await fixture.transport.start(acpRequest));
+    expect(events.filter(({ type }) => type === "record").map(({ metadata }) => metadata?.kind)).toEqual(["first", "second"]);
+    expect(events.filter(({ type }) => type === "text.delta").map(({ text }) => text)).toEqual([
+      "I will check the file.", incomplete, fragment + "\n",
+    ]);
+  });
+
   test("applies advertised ACP execution controls and reports missing capabilities", async () => {
     const definition = officialHarness("deepseek-harness")!;
     const options = [
@@ -1040,5 +1092,31 @@ describe("official Harness boundary", () => {
     });
     await (await cli.start(request)).close();
     expect(observed).toEqual(expected);
+  });
+
+  test("gives Codex ACP a writable root only for a mounted Operator output directory", async () => {
+    const containerImage = "registry.example/harness@sha256:" + "a".repeat(64);
+    const materialFiles = { outputDirectory: "/stage/outputs", inputs: [] };
+    const request = { ...acpRequest, containerImage, materialFiles, operatorWritableWorkspace: true };
+    for (const [definition, launch, expected] of [
+      [officialHarness("codex")!, request, ["/mao/outputs"]],
+      [officialHarness("codex")!, { ...request, materialFiles: undefined }, undefined],
+      [officialHarness("codex")!, { ...request, trustedForeman: true }, undefined],
+      [officialHarness("codex")!, { ...request, containerImage: undefined }, undefined],
+      [acpDefinition, request, undefined],
+    ] as const) {
+      const writes: Array<{ method: string; params?: { additionalDirectories?: string[] } }> = [];
+      const body = [
+        frame({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }),
+        frame({ jsonrpc: "2.0", id: 2, result: { sessionId: "s" } }),
+      ];
+      const transport = new AcpTransport(definition, () => ({
+        stdout: new ReadableStream({ start(controller) { body.forEach((line) => controller.enqueue(line)); controller.close(); } }),
+        stdin: { write(data) { writes.push(JSON.parse(new TextDecoder().decode(data))); } },
+        kill() {},
+      }));
+      await (await transport.start(launch)).close();
+      expect(writes.find(({ method }) => method === "session/new")?.params?.additionalDirectories).toEqual(expected);
+    }
   });
 });

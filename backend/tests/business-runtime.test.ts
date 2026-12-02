@@ -32,6 +32,37 @@ function processForForemanSignal(): OfficialProcess {
 }
 
 describe("Bun business execution loop", () => {
+  test("rejects a signal disguised as a record and accepts legacy material records", async () => {
+    const root = mkdtempSync(join(tmpdir(), "mao-operator-record-type-"));
+    let recordType: string | undefined = "operator_signal";
+    const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root, dispatchWork: false,
+      operator: { spawn: () => ({
+        stdout: new Response(JSON.stringify({ type: "mao.record", record_type: recordType, kind: "test.record", ref: "record-test", summary: "Record type check" })
+          + '\n{"type":"result","text":"done"}\n').body!, kill() {},
+      }) },
+    });
+    try {
+      const system = app.store.createBusinessSystem({ name: "Record types" });
+      const project = app.store.createIntake({ name: "Project", business_system_id: system.id, skip_default_units: true });
+      app.store.createBusinessUnit({ id: `${project.id}:operator`, businessSystemId: system.id, projectId: project.id, kind: "operator", name: "Operator", status: "pending", metadata: {} });
+      app.store.saveHarnessProfile({ runtime: "claude-code", role: "operator", baseUrl: "", model: "fixture", mode: "session" });
+      const execute = async () => {
+        const run = app.store.createBusinessRun(system.id)!;
+        const [unit] = app.store.listUnitRuns(run.id);
+        await app.operator.dispatch(run.id, unit.id);
+        return app.store.getUnitRun(run.id, unit.id);
+      };
+      expect(await execute()).toMatchObject({ status: "failed", error: "official-harness-produced-invalid-record", outputs: [] });
+      expect(app.store.listArtifacts(project.id)).toEqual([]);
+      recordType = undefined;
+      expect(await execute()).toMatchObject({ status: "completed" });
+      expect(app.store.listArtifacts(project.id)).toMatchObject([{ recordType: "material", kind: "test.record" }]);
+    } finally {
+      await app.stop();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   test("returns the Foreman decision and next step to the requesting script Operator", async () => {
     const root = mkdtempSync(join(tmpdir(), "mao-script-permission-feedback-"));
     const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root, dispatchWork: false,
