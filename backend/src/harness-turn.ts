@@ -19,8 +19,10 @@ export function waitForHarness<T>(work: Promise<T>, signal: AbortSignal): Promis
 export class HarnessTurn {
   private readonly cancellation = new AbortController();
   private killProcess?: () => Promise<void>;
+  private pendingProcess?: Promise<unknown>;
   private session?: HarnessSession;
   private closing?: Promise<void>;
+  private restartClose?: Promise<void>;
 
   constructor() {}
 
@@ -36,15 +38,18 @@ export class HarnessTurn {
     return async (...args: Args): Promise<Child> => {
       const { signal } = this.cancellation;
       signal.throwIfAborted();
-      const child = await spawn(...args);
-      let killed: Promise<void> | undefined;
-      const kill = () => killed ??= Promise.resolve().then(() => child.kill());
-      this.killProcess = kill;
-      if (signal.aborted) {
-        void kill().catch(() => undefined);
-        throw signal.reason;
-      }
-      return { ...child, kill };
+      const pending = Promise.resolve(spawn(...args)).then(async (child) => {
+        let killed: Promise<void> | undefined;
+        const kill = () => killed ??= Promise.resolve().then(() => child.kill());
+        this.killProcess = kill;
+        if (signal.aborted) {
+          await kill().catch(() => undefined);
+          throw signal.reason;
+        }
+        return { ...child, kill };
+      });
+      this.pendingProcess = pending;
+      return pending;
     };
   }
 
@@ -76,7 +81,12 @@ export class HarnessTurn {
   }
 
   close(): Promise<void> {
-    return this.closing ??= this.stop();
+    return this.restartClose ?? (this.closing ??= this.stop());
+  }
+
+  /** A replacement must wait for a process whose startup has not returned its handle yet. */
+  closeForRestart(): Promise<void> {
+    return this.restartClose ??= this.close().then(async () => { await this.pendingProcess?.catch(() => undefined); });
   }
 
   private async stop(): Promise<void> {

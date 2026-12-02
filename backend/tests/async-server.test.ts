@@ -58,6 +58,21 @@ test("project intake commits a runnable workarea and its Foreman turn", async ()
     expect((await store.getBusinessSystem(intake.businessSystemId))?.metadata.graph).toMatchObject({
       edges: [{ source: intake.id + ":machine", target: intake.id + ":operator" }],
     });
+    const bootstrap = async () => {
+      const response = await app.fetch(new Request("http://localhost/api/web/bootstrap"));
+      expect(response.status).toBe(200);
+      return response.json();
+    };
+    expect(await bootstrap()).toMatchObject({
+      dashboard: { running: 0, routes: { running: { page: "compose", filter: "running" } } },
+      graph: { factory: { nodes: [{ id: intake.businessSystemId, metadata: { active: 0 } }] } },
+    });
+    const workingRun = await store.createBusinessRun({ businessSystemId: intake.businessSystemId });
+    expect(await store.claimUnitRun(workingRun.id, intake.id + ":machine", "test-machine")).toBeDefined();
+    expect(await bootstrap()).toMatchObject({
+      dashboard: { running: 1 },
+      graph: { factory: { nodes: [{ id: intake.businessSystemId, metadata: { active: 1 } }] } },
+    });
   } finally {
     await app.shutdown();
     rmSync(root, { recursive: true, force: true });
@@ -209,6 +224,54 @@ test("createAsyncApp exposes scoped platform backup create, verify and restore r
     expect(restored.status).toBe(200);
     expect((await restored.json() as { imported: Array<{ name: string }> }).imported).toHaveLength(1);
     expect(system.id).toBeString();
+  } finally { await app.shutdown(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test("async workareas validate declared typed run parameters and use the existing worker inputs", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-run-parameters-"));
+  const app = createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" } });
+  try {
+    const store = await app.store;
+    const system = await store.createBusinessSystem({ name: "Parameterized queue", metadata: { graph: {
+      nodes: [{ id: "formatter" }], edges: [],
+      inputSchema: { type: "object", required: ["count"], properties: {
+        count: { type: "integer", minimum: 1 }, format: { type: "string", enum: ["PDF", "PNG"] },
+      } },
+    } } });
+    const project = await store.createProject({ businessSystemId: system.id, name: "Measurement data" });
+    await store.createArtifact({
+      projectId: project.id, kind: "measurement", recordType: "material", ref: "material://registered",
+      summary: "Registered measurement", status: "produced", metadata: {},
+    });
+    await store.createArtifact({
+      projectId: project.id, kind: "report", recordType: "material", ref: "material://generated",
+      summary: "Generated report", status: "produced", producer: { machine: "report-machine" }, metadata: { run_id: "report-run" },
+    });
+    const { items: assets } = await (await app.fetch(new Request("http://localhost/api/web/assets/page"))).json() as { items: Array<{ ref: string }> };
+    expect(assets.find(({ ref }) => ref === "material://registered")).toMatchObject({ status: "produced", source: null });
+    expect(assets.find(({ ref }) => ref === "material://generated")).toMatchObject({ source: { node: "report-machine", run: "report-run" } });
+    await store.createBusinessUnit({ id: "formatter", businessSystemId: system.id, kind: "operator", name: "Formatter", status: "ready", metadata: {} });
+    const appUrl = "http://localhost";
+    const graph = await app.fetch(new Request(`${appUrl}/api/web/graph?scope=workarea&workarea=${system.id}`));
+    expect(await graph.json()).toMatchObject({ metadata: { inputParameters: [
+      { key: "count", label: "count", type: "integer", required: true, minimum: 1 },
+      { key: "format", label: "format", type: "string", required: false, choices: ["PDF", "PNG"] },
+    ] } });
+    const draft = await store.changeGraphRelease(system.id, { kind: "draft", graph: { nodes: [{ id: "formatter" }], edges: [] } });
+    expect(draft.release?.graph).toMatchObject({ inputSchema: { required: ["count"] } });
+    expect((await store.changeGraphRelease(system.id, { kind: "publish", id: draft.release!.id })).release?.status).toBe("published");
+    const post = (parameters: object) => app.fetch(new Request(`${appUrl}/api/v1/business-systems/${system.id}/runs`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ mode: "start", dispatch: false, inputs: ["existing-input"], parameters }),
+    }));
+    expect((await post({ count: "2" })).status).toBe(400);
+    expect((await post({ count: 2, format: "unknown" })).status).toBe(400);
+    expect(await store.listBusinessRuns(system.id)).toEqual([]);
+    const accepted = await post({ count: 2, format: "PDF" });
+    expect(accepted.status).toBe(202);
+    const run = await accepted.json() as { id: string; metadata: Record<string, unknown> };
+    expect(run.metadata.factoryMode).toBe("start");
+    expect(await store.listUnitRuns(run.id)).toMatchObject([{ inputs: ["existing-input", "count=2", "format=PDF"] }]);
   } finally { await app.shutdown(); rmSync(root, { recursive: true, force: true }); }
 });
 

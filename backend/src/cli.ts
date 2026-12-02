@@ -42,13 +42,13 @@ function values(args: string[], name: string): string[] {
 export function usage(scope?: string): string {
   if (scope && isStationScope(scope)) return stationUsage(scope);
   if (scope === "project") return `factory project commands\n  register --repo URL [--name NAME] [--system ID]\n  intake --name NAME [--repo URL | --folder PATH | --file PATH | --file-ref REF]\n  fetch PROJECT SHA256 --output PATH\n  secret request PROJECT --name KEY --purpose PURPOSE`;
-  if (scope === "business") return `factory business commands\n  units ID\n  bind ID UNIT --harness ID [--model ID]\n  run ID [--input REF]\n  runs ID\n  improvements ID\n  improvement-plan ID --decision retry|new_run|patch_machine|patch_operator|combined\n  revisions ID\n  controls ID\n  permission-grant ID --target-id OPERATOR --grant JSON|--grant-file PATH [--scope future|queued|running]\n  revision-create ID --target-kind machine|operator --target-id ID --patch-summary TEXT\n  control-request ID --target-kind machine|operator --target-id ID --kind patch|restart\n  control-apply ID --control-id ID\n  export ID [--package DEST]\n  verify PACKAGE\n  import PACKAGE --root NEW_ROOT\n  accept ID [--bindings FILE]\n  graph ID [--file PATH]\n  artifact PROJECT_ID --file PATH\n  conversion ID --kind KIND --summary TEXT [--input REF] [--output REF]`;
+  if (scope === "business") return `factory business commands\n  units ID\n  bind ID UNIT --harness ID [--model ID]\n  links\n  link SOURCE_SYSTEM TARGET_SYSTEM\n  unlink SOURCE_SYSTEM TARGET_SYSTEM\n  run ID [--input REF] [--mode debug|start]\n  runs ID\n  improvements ID\n  improvement-plan ID --decision retry|new_run|patch_machine|patch_operator|combined\n  revisions ID\n  controls ID\n  permission-grant ID --target-id OPERATOR --grant JSON|--grant-file PATH [--scope future|queued|running]\n  revision-create ID --target-kind machine|operator --target-id ID --patch-summary TEXT\n  control-request ID --target-kind machine|operator --target-id ID --kind patch|restart\n  control-apply ID --control-id ID\n  export ID [--package DEST]\n  verify PACKAGE\n  import PACKAGE --root NEW_ROOT\n  accept ID [--bindings FILE]\n  graph ID [--file PATH]\n  artifact PROJECT_ID --file PATH\n  conversion ID --kind KIND --summary TEXT [--input REF] [--output REF]`;
   if (scope === "foreman") return `factory foreman commands\n  inbox [--limit N]\n  claim ID\n  done ID\n  conversion ls [--status open|in_progress|resolved] [--root PATH]`;
   if (scope === "runtime") return `factory runtime commands\n  status\n  ensure-ready\n  doctor [--image DIGEST]`;
   if (scope === "storage") return `factory storage commands\n  status [--json]\n  verify [--json]\n  migrate [--dry-run] [--json] [--root PATH]\n  migrate --source postgres|mysql --dry-run [--source-closure] [--json]`;
   if (scope === "platform") return `factory platform commands\n  backup create DEST [--root ROOT]\n  backup verify DEST\n  backup restore DEST --root ROOT`;
   if (scope === "registry") return "factory registry check PATH [--json] [--strict]";
-  return `factory-bun commands\n  web\n  serve\n  status\n  runtime status\n  runtime ensure-ready\n  runtime doctor [--image REPOSITORY@sha256:DIGEST]\n  project register --repo URL [--name NAME] [--system ID]\n  project intake --name NAME [--repo URL | --folder PATH | --file-ref REF]\n  project secret request PROJECT --name KEY --purpose PURPOSE\n  business units ID\n  business bind ID UNIT --harness ID [--model ID]\n  business run ID [--input REF]\n  business runs ID\n  business improvements ID\n  business improvement-plan ID --decision retry|new_run|patch_machine|patch_operator|combined\n  business revisions ID\n  business controls ID\n  business permission-grant ID --target-id OPERATOR --grant JSON|--grant-file PATH [--scope future|queued|running]\n  business revision-create ID --target-kind machine|operator --target-id ID --patch-summary TEXT\n  business control-request ID --target-kind machine|operator --target-id ID --kind patch|restart\n  business control-apply ID --control-id ID\n  business export ID [--package DEST]\n  business verify PACKAGE\n  business import PACKAGE --root NEW_ROOT\n  business accept ID [--bindings FILE]\n  platform backup create DEST [--root ROOT]\n  platform backup verify DEST\n  platform backup restore DEST --root ROOT\n  business graph ID [--file PATH]\n  business artifact PROJECT_ID --file PATH\n  business conversion ID --kind KIND --summary TEXT [--input REF] [--output REF]\n  registry check PATH [--json] [--strict]\n  bean help\n  job help\n  foreman inbox [--limit N]\n  foreman claim ID\n  foreman done ID\n  talk send TEXT\n  talk reply TEXT --turn-id ID`;
+  return `factory-bun commands\n  web\n  serve\n  status\n  runtime status\n  runtime ensure-ready\n  runtime doctor [--image REPOSITORY@sha256:DIGEST]\n  project register --repo URL [--name NAME] [--system ID]\n  project intake --name NAME [--repo URL | --folder PATH | --file-ref REF]\n  project secret request PROJECT --name KEY --purpose PURPOSE\n  business units ID\n  business bind ID UNIT --harness ID [--model ID]\n  business links\n  business link SOURCE_SYSTEM TARGET_SYSTEM\n  business unlink SOURCE_SYSTEM TARGET_SYSTEM\n  business run ID [--input REF] [--mode debug|start]\n  business runs ID\n  business improvements ID\n  business improvement-plan ID --decision retry|new_run|patch_machine|patch_operator|combined\n  business revisions ID\n  business controls ID\n  business permission-grant ID --target-id OPERATOR --grant JSON|--grant-file PATH [--scope future|queued|running]\n  business revision-create ID --target-kind machine|operator --target-id ID --patch-summary TEXT\n  business control-request ID --target-kind machine|operator --target-id ID --kind patch|restart\n  business control-apply ID --control-id ID\n  business export ID [--package DEST]\n  business verify PACKAGE\n  business import PACKAGE --root NEW_ROOT\n  business accept ID [--bindings FILE]\n  platform backup create DEST [--root ROOT]\n  platform backup verify DEST\n  platform backup restore DEST --root ROOT\n  business graph ID [--file PATH]\n  business artifact PROJECT_ID --file PATH\n  business conversion ID --kind KIND --summary TEXT [--input REF] [--output REF]\n  registry check PATH [--json] [--strict]\n  bean help\n  job help\n  foreman inbox [--limit N]\n  foreman claim ID\n  foreman done ID\n  talk send TEXT\n  talk reply TEXT --turn-id ID`;
 }
 
 function requireValue(args: string[], name: string): string {
@@ -65,7 +65,13 @@ async function requestJson(app: ReturnType<typeof createApp>, path: string, init
   const body = await result.text();
   let parsed: unknown;
   try { parsed = body ? JSON.parse(body) : {}; } catch { parsed = { error: body }; }
-  if (!result.ok) throw new Error(typeof parsed === "object" && parsed && "error" in parsed ? String((parsed as Record<string, unknown>).error) : `request failed with ${result.status}`);
+  if (!result.ok) {
+    if (parsed && typeof parsed === "object") {
+      if ("error" in parsed) throw new Error(String(parsed.error));
+      if ("message" in parsed && typeof parsed.message === "string") throw new Error(parsed.message);
+    }
+    throw new Error(`request failed with ${result.status}`);
+  }
   return parsed;
 }
 
@@ -374,6 +380,22 @@ async function runCommand(argv: string[]): Promise<number> {
     }
     if (command === "business") {
       const subcommand = args[0];
+      if (subcommand === "links" || subcommand === "link" || subcommand === "unlink") {
+        if (subcommand === "links") {
+          if (args.length !== 1) throw new CliUsageError("business links takes no arguments");
+          console.log(JSON.stringify(await requestJson(app, "/api/v1/factory/links"), null, 2));
+        } else {
+          const [, sourceSystemId, targetSystemId] = args;
+          if (args.length !== 3 || !sourceSystemId || !targetSystemId || sourceSystemId.startsWith("--") || targetSystemId.startsWith("--")) {
+            throw new CliUsageError(`business ${subcommand} expects SOURCE_SYSTEM TARGET_SYSTEM`);
+          }
+          const path = subcommand === "link" ? "/api/v1/factory/links" : "/api/v1/factory/links/disconnect";
+          console.log(JSON.stringify(await requestJson(app, path, {
+            method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ sourceSystemId, targetSystemId }),
+          }), null, 2));
+        }
+        return 0;
+      }
       if (subcommand === "bind") {
         const [, systemId, unitId, ...flags] = args;
         if (!systemId || !unitId || systemId.startsWith("--") || unitId.startsWith("--")) throw new CliUsageError("business system and Operator ids are required");
@@ -488,7 +510,11 @@ async function runCommand(argv: string[]): Promise<number> {
       if (subcommand === "run") {
         const id = args[1];
         if (!id) throw new CliUsageError("business system id is required");
-        console.log(JSON.stringify(await requestJson(app, `/api/v1/business-systems/${encodeURIComponent(id)}/runs`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ inputs: values(args, "--input") }) }), null, 2));
+        const mode = value(args, "--mode");
+        if (args.includes("--mode") && (args.filter((arg) => arg === "--mode").length !== 1 || (mode !== "debug" && mode !== "start"))) {
+          throw new CliUsageError("--mode expects debug or start");
+        }
+        console.log(JSON.stringify(await requestJson(app, `/api/v1/business-systems/${encodeURIComponent(id)}/runs`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ inputs: values(args, "--input"), mode }) }), null, 2));
         return 0;
       }
       if (subcommand === "graph" || subcommand === "artifact") {

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createAsyncApp } from "../src/async-server";
@@ -17,6 +17,12 @@ function processFor(lines: string[]) {
     exited: Promise.resolve(0),
     kill() {},
   };
+}
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => { resolve = done; });
+  return { promise, resolve };
 }
 
 test("persists one Claude CLI cost receipt per owned Foreman or Operator invocation", async () => {
@@ -368,6 +374,76 @@ test("async Operator waits for every linked project secret and retains only succ
   }
 });
 
+test("async project secret replacement waits for the owning worker to stop before another worker can claim it", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-project-secret-update-"));
+  const app = createAsyncApp({ root, dispatchers: {}, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" } });
+  const store = await app.store;
+  const firstLaunch = deferred();
+  const finishStartup = deferred();
+  const stopStarted = deferred();
+  const finishStop = deferred();
+  const environments: Array<string | undefined> = [];
+  const coordinator = new AsyncOperatorCoordinator({ store, readSecret: (ref) => app.storage.secret.get(ref), spawn: async (_argv, { env }) => {
+    environments.push(env?.ANTHROPIC_API_KEY);
+    if (environments.length === 1) {
+      firstLaunch.resolve();
+      await finishStartup.promise;
+      return {
+        stdout: new ReadableStream<Uint8Array>(),
+        kill: async () => { stopStarted.resolve(); await finishStop.promise; },
+      };
+    }
+    return processFor([
+      JSON.stringify({ type: "mao.record", record_type: "material", kind: "report", ref: "material://project-secret-output", summary: "Configured" }),
+      JSON.stringify({ type: "result", result: "done" }),
+    ]);
+  } });
+  const otherWorker = new AsyncOperatorCoordinator({ store, spawn: () => { throw new Error("replacement claimed before stop"); } });
+  try {
+    const system = await store.createBusinessSystem({ name: "Credential update" });
+    const project = await store.createProject({ businessSystemId: system.id, name: "Project" });
+    await store.createBusinessUnit({ id: "resource-update-operator", businessSystemId: system.id, projectId: project.id, kind: "operator", name: "Operator", status: "ready", metadata: {} });
+    await store.saveHarnessProfile({ runtime: "claude-code", role: "operator", model: "test-model" });
+    const request = await store.createSecretRequest({ projectId: project.id, name: "ANTHROPIC_API_KEY", vaultRef: `vault://secret/${store.uuid()}` });
+    await app.storage.secret.put(request.vaultRef, "fixture-before-update");
+    await store.markSecretAvailable(request.id);
+    const run = await store.createBusinessRun({ businessSystemId: system.id });
+    const work = coordinator.dispatch(run.id);
+    await firstLaunch.promise;
+    const [before] = await store.listUnitRuns(run.id);
+    const update = (value: string) => app.fetch(new Request(`http://localhost/api/v1/secrets/requests/${request.id}/value`, {
+      method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ value }),
+    }));
+    const invalid = await update("\u0000invalid");
+    expect(invalid.status).toBe(422);
+    expect(await app.storage.secret.get(request.vaultRef)).toBe("fixture-before-update");
+    expect(await store.ownsUnitRunClaim(before.id, before.sessionId!)).toBe(true);
+    const saved = await update("fixture-after-update");
+    expect(saved.status).toBe(200);
+    expect(await saved.json()).toEqual({ request_id: request.id, state: "available", restarted_units: 1 });
+    await otherWorker.dispatch(run.id);
+    expect(await store.getUnitRun(run.id, before.id)).toMatchObject({ status: "running", sessionId: before.sessionId });
+    finishStartup.resolve();
+    await stopStarted.promise;
+    await otherWorker.dispatch(run.id);
+    expect(await store.completeUnitRun(before.id, "completed", [], undefined, before.sessionId)).toBeUndefined();
+    expect(await store.getUnitRun(run.id, before.id)).toMatchObject({ status: "running", sessionId: before.sessionId });
+    expect(environments).toEqual(["fixture-before-update"]);
+    finishStop.resolve();
+    await work;
+    expect(environments).toEqual(["fixture-before-update", "fixture-after-update"]);
+    expect(await store.getUnitRun(run.id, before.id)).toMatchObject({ status: "completed" });
+    expect(await app.storage.secret.get(request.vaultRef)).toBeUndefined();
+  } finally {
+    finishStartup.resolve();
+    finishStop.resolve();
+    await coordinator.close();
+    await otherWorker.close();
+    await app.shutdown();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("async Operator fails a finished turn with no deliverable record", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-async-empty-turn-"));
   const app = createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" } });
@@ -395,10 +471,17 @@ test("async Operator hands staged bytes through the business-scoped grant", asyn
   const store = await app.store;
   const report = Uint8Array.from([0, 3, 255, 8]);
   let downstreamRead = false;
+  let nativeInputPath: string | undefined;
   const coordinator = new AsyncOperatorCoordinator({ store, materialStage: () => createMaterialFileStage(app.storage.blob), spawn: async (argv, options) => {
-    const stage = options.materialFiles!;
+    const stage = options.materialFiles;
+    const prompt = argv.at(-1)!;
     let files;
-    if (argv.at(-1)?.includes("Producer")) {
+    if (!stage) {
+      const inputPath = /"localPath":("(?:\\.|[^"\\])*")/.exec(prompt)?.[1];
+      expect(inputPath).toBeDefined();
+      nativeInputPath = JSON.parse(inputPath!) as string;
+      expect(new Uint8Array(await Bun.file(nativeInputPath).arrayBuffer())).toEqual(report);
+    } else if (prompt.includes("Producer")) {
       await Bun.write(join(stage.outputDirectory, "report.bin"), report);
       files = [{ staged: "report.bin", path: "report.bin" }];
     } else {
@@ -408,7 +491,7 @@ test("async Operator hands staged bytes through the business-scoped grant", asyn
       downstreamRead = true;
     }
     return processFor([
-      JSON.stringify({ type: "mao.record", record_type: "material", kind: "report", ref: files ? "material://report" : "material://review", summary: "Deliverable", files }),
+      JSON.stringify({ type: "mao.record", record_type: "material", kind: "report", ref: files ? "material://report" : stage ? "material://review" : "material://native-review", summary: "Deliverable", files }),
       JSON.stringify({ type: "result", result: "done" }),
     ]);
   } });
@@ -427,6 +510,29 @@ test("async Operator hands staged bytes through the business-scoped grant", asyn
     const [record] = await store.listArtifacts(producer.id);
     expect(await store.artifactFileGrants([record.id], system.id)).toMatchObject([{ position: 0, size: report.length }]);
     expect(await store.artifactFileGrants([record.id], "another-business")).toEqual([]);
+
+    const target = await store.createBusinessSystem({ name: "Downstream production unit" });
+    const targetProject = await store.createProject({ businessSystemId: target.id, name: "Selected input consumer" });
+    await store.createBusinessUnit({ id: "selected-consumer", businessSystemId: target.id, projectId: targetProject.id, kind: "operator", name: "Consumer", status: "ready", metadata: {} });
+    await store.mutateFactoryLink({ sourceSystemId: system.id, targetSystemId: target.id }, true);
+    const selectedRef = `material://${record.id}`;
+    const crossRun = await store.createBusinessRun({ businessSystemId: target.id, upstream: { refs: [selectedRef], canRead: () => true } });
+    downstreamRead = false;
+    await coordinator.dispatch(crossRun.id);
+    expect(downstreamRead).toBe(true);
+    expect((await store.getBusinessRun(crossRun.id))?.status).toBe("completed");
+    expect((await store.listArtifacts(targetProject.id))[0]?.lineage).toEqual([selectedRef]);
+    expect((await store.listBusinessConversions(target.id)).find(({ kind }) => kind === "record-production")?.inputs).toEqual([selectedRef]);
+    expect(await store.artifactFileGrants([record.id], target.id)).toEqual([]);
+
+    await store.saveHarnessProfile({ runtime: "claude-code", role: "operator", model: "test-model", execution_mode: "native_host" });
+    const nativeRun = await store.createBusinessRun({ businessSystemId: target.id, upstream: { refs: [selectedRef], canRead: () => true } });
+    await coordinator.dispatch(nativeRun.id);
+    const [nativeUnit] = await store.listUnitRuns(nativeRun.id);
+    expect(nativeUnit).toMatchObject({ status: "completed", error: undefined });
+    expect((await store.listArtifacts(targetProject.id)).find(({ ref }) => ref === "material://native-review")?.lineage).toEqual([selectedRef]);
+    expect(nativeInputPath).toBeDefined();
+    expect(existsSync(nativeInputPath!)).toBe(false);
   } finally {
     await coordinator.close();
     await app.shutdown();

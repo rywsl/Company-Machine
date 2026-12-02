@@ -288,6 +288,27 @@ spec:
     available = true;
     expect(await outputText(run.id)).toBe("HANDOFF\n");
 
+    const source = await store.createBusinessSystem({ name: "Registry upstream" });
+    const sourceProject = await store.createProject({ businessSystemId: source.id, name: "Upstream output" });
+    const selectedBytes = new TextEncoder().encode("from upstream\n");
+    const selectedDigest = await app.storage.blob.put(selectedBytes);
+    const selected = await store.createArtifact({ projectId: sourceProject.id, recordType: "artifact", kind: "note.text@1.0", ref: "artifact://registry-upstream",
+      status: "sealed", files: [{ ref: `cas://${selectedDigest}`, path: "note.txt", digest: selectedDigest }], metadata: {} });
+    await store.registerArtifactFiles(selected.id, [{ position: 0, digest: selectedDigest, size: selectedBytes.length }]);
+    await store.mutateFactoryLink({ sourceSystemId: source.id, targetSystemId: system.id }, true);
+    const selectedRef = `artifact://${selected.id}`;
+    const runRequest = (body: unknown) => app.fetch(new Request(`http://localhost/api/v1/business-systems/${system.id}/runs`, { method: "POST", body: JSON.stringify(body) }));
+    const unbound = await runRequest({ upstream_inputs: [selectedRef] });
+    expect(unbound.status).toBe(400);
+    expect(await unbound.json()).toMatchObject({ code: "BUSINESS_KERNEL_INVALID" });
+    expect((await runRequest({ kernel_inputs: { note: selectedRef } })).status).toBe(400);
+    const bound = await runRequest({ upstream_inputs: [selectedRef], kernel_inputs: { note: selectedRef } });
+    expect(bound.status).toBe(202);
+    const boundRun = await bound.json() as { id: string };
+    expect(await outputText(boundRun.id)).toBe("FROM UPSTREAM\n");
+    const boundUnit = (await store.listUnitRuns(boundRun.id))[0]!;
+    expect((await store.listArtifacts(project.id)).find(({ ref }) => ref === boundUnit.outputs[0])?.lineage).toContain(selectedRef);
+
     await store.updateBusinessSystemMetadata(system.id, { kernel: { registry_root: registry, line: "async-api@1" } });
     await app.storage.secret.put("vault://registry-ingress", "fixture-ingress-secret");
     const route = await app.fetch(new Request(`http://localhost/api/v1/business-systems/${system.id}/ingress`, {
@@ -307,7 +328,7 @@ spec:
     expect(ingress.status).toBe(202);
     const accepted = await ingress.json() as { run_id: string };
     expect(await outputText(accepted.run_id)).toBe(json.toUpperCase());
-    expect(recordedClaims).toEqual(Array.from({ length: 2 }, () => [{ cpu: 1, memory_mb: 256, gpu: 0, pool: "*" }]));
+    expect(recordedClaims).toEqual(Array.from({ length: 3 }, () => [{ cpu: 1, memory_mb: 256, gpu: 0, pool: "*" }]));
   } finally {
     await app.shutdown();
     await rm(root, { recursive: true, force: true, maxRetries: 4, retryDelay: 80 });

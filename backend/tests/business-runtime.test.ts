@@ -145,6 +145,37 @@ describe("Bun business execution loop", () => {
       expect(assets.find(({ id }) => id === material.id)?.files[0]).toMatchObject({ download: path });
       expect(assets.find(({ id }) => id === forged.id)?.files[0]).not.toHaveProperty("download");
 
+      const target = app.store.createBusinessSystem({ name: "Downstream production unit" });
+      const targetProject = app.store.createIntake({ name: "Selected input consumer", business_system_id: target.id });
+      app.store.updateBusinessSystemMetadata(target.id, { graph: {
+        nodes: [{ id: targetProject.id + ":operator" }], edges: [],
+      } });
+      app.store.mutateFactoryLink({ sourceSystemId: system.id, targetSystemId: target.id }, true);
+      const selectedRef = `material://${material.id}`;
+      const crossRun = app.store.createBusinessRun(target.id, "web", {}, [], false, {}, undefined, {
+        upstream: { refs: [selectedRef], canRead: () => true },
+      })!;
+      await app.operator.dispatch(crossRun.id, app.store.listReadyUnitRuns(crossRun.id)[0].id);
+      expect(consumerReads).toBe(2);
+      expect(app.store.getBusinessRun(crossRun.id)?.status).toBe("completed");
+      expect(app.store.listArtifacts(targetProject.id).find(({ ref }) => ref === "material://review")?.lineage).toEqual([selectedRef]);
+      expect(app.store.listBusinessConversions(target.id).find(({ kind }) => kind === "record-production")?.inputs).toEqual([selectedRef]);
+      expect(app.store.artifactFileGrants(target.id, [material.id])).toEqual([]);
+
+      app.store.updateBusinessUnitScript(target.id, targetProject.id + ":operator", [
+        "const input = await Bun.file(process.env.MAO_SCRIPT_INPUT_FILE).json();",
+        "const path = input.materials[0].record.files[0].localPath;",
+        "const bytes = [...new Uint8Array(await Bun.file(path).arrayBuffer())];",
+        `if (JSON.stringify(bytes) !== ${JSON.stringify(JSON.stringify([...bytes]))}) throw new Error("incorrect upstream bytes");`,
+        "console.log(JSON.stringify({ type: 'mao.record', kind: 'report', ref: 'material://script-review', summary: 'Read the selected upstream file' }));",
+      ].join("\n"));
+      const scriptRun = app.store.createBusinessRun(target.id, "web", {}, [], false, {}, undefined, {
+        upstream: { refs: [selectedRef], canRead: () => true },
+      })!;
+      await app.operator.dispatch(scriptRun.id, app.store.listReadyUnitRuns(scriptRun.id)[0].id);
+      expect(app.store.getBusinessRun(scriptRun.id)?.status).toBe("completed");
+      expect(app.store.listArtifacts(targetProject.id).find(({ ref }) => ref === "material://script-review")?.lineage).toEqual([selectedRef]);
+
       failProducer = true;
       const failed = app.store.createBusinessRun(system.id)!;
       await app.operator.dispatch(failed.id, app.store.listReadyUnitRuns(failed.id)[0].id);

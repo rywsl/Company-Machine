@@ -31,6 +31,66 @@ test("web graph validates scope, workarea and edge kinds", async () => {
   } finally { app.stop(); }
 });
 
+test("factory counts distinct running workstations and applies project-only permissions", async () => {
+  const oldScopes = process.env.MAO_AUTH_SCOPES_JSON;
+  const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false });
+  try {
+    const system = app.store.createBusinessSystem({ name: "Production unit" });
+    const owned = app.store.createIntake({ business_system_id: system.id, name: "Visible project" });
+    const sibling = app.store.createIntake({ business_system_id: system.id, name: "Sibling project" });
+    const unassigned = app.store.createBusinessUnit({ id: "unassigned", businessSystemId: system.id, kind: "operator", name: "Unassigned", status: "ready", metadata: {} });
+    process.env.MAO_AUTH_SCOPES_JSON = JSON.stringify({
+      whole: { role: "viewer", business_systems: [system.id] },
+      viewer: { role: "viewer", projects: [owned.id] },
+    });
+    const request = (token: string, path: string) => app.fetch(new Request("http://localhost" + path, { headers: { authorization: "Bearer " + token } }));
+    const counts = async (token: string, path = "/api/web/graph?scope=factory") => {
+      const response = await request(token, path);
+      expect(response.status).toBe(200);
+      const value = await response.json();
+      if (path.startsWith("/api/web/bootstrap")) {
+        const running = value.graph.factory.nodes.reduce((total: number, node: { metadata: { active: number } }) => total + node.metadata.active, 0);
+        expect(value.dashboard.running).toBe(running);
+        expect(value.dashboard.routes.running).toEqual({ page: "compose", filter: "running" });
+      }
+      return (value.graph?.factory ?? value).nodes.map(({ id, metadata }: { id: string; metadata: unknown }) => ({ id, metadata }));
+    };
+    await expect(counts("whole")).resolves.toMatchObject([{ id: system.id, metadata: { active: 0, project_count: 2 } }]);
+    const first = app.store.createBusinessRun(system.id)!;
+    const second = app.store.createBusinessRun(system.id)!;
+    await expect(counts("whole", "/api/web/bootstrap")).resolves.toMatchObject([{ id: system.id, metadata: { active: 0, project_count: 2 } }]);
+    const ownFirst = app.store.claimUnitRun(first.id, owned.id + ":operator", "first")!;
+    const ownSecond = app.store.claimUnitRun(second.id, owned.id + ":operator", "second")!;
+    app.store.claimUnitRun(first.id, sibling.id + ":operator", "sibling");
+    app.store.claimUnitRun(first.id, unassigned.id, "unassigned");
+    await expect(counts("whole")).resolves.toMatchObject([{ id: system.id, metadata: { active: 3, project_count: 2 } }]);
+    await expect(counts("viewer")).resolves.toMatchObject([{ id: system.id, metadata: { active: 1, project_count: 1 } }]);
+    await expect(counts("viewer", "/api/web/bootstrap")).resolves.toMatchObject([{ id: system.id, metadata: { active: 1, project_count: 1 } }]);
+    await expect(counts("whole", "/api/web/bootstrap?project_id=" + owned.id)).resolves.toMatchObject([{ id: system.id, metadata: { active: 1, project_count: 1 } }]);
+    app.store.completeUnitRun(ownFirst.id, "waiting_resources");
+    await expect(counts("viewer")).resolves.toMatchObject([{ id: system.id, metadata: { active: 1, project_count: 1 } }]);
+    app.store.completeUnitRun(ownSecond.id, "completed");
+    await expect(counts("viewer")).resolves.toMatchObject([{ id: system.id, metadata: { active: 0, project_count: 1 } }]);
+    const stream = await request("viewer", "/api/v1/events?event_type=business-unit.activity.changed");
+    const reader = stream.body!.getReader();
+    try {
+      const decoder = new TextDecoder();
+      expect(decoder.decode((await reader.read()).value)).toBe(": connected\n\n");
+      for (let index = 0; index < 4; index++) {
+        const chunk = decoder.decode((await reader.read()).value);
+        expect(chunk).toContain(JSON.stringify(owned.id));
+        expect(chunk).not.toContain(JSON.stringify(sibling.id));
+      }
+    } finally {
+      await reader.cancel();
+    }
+  } finally {
+    if (oldScopes === undefined) delete process.env.MAO_AUTH_SCOPES_JSON;
+    else process.env.MAO_AUTH_SCOPES_JSON = oldScopes;
+    await app.shutdown();
+  }
+});
+
 test("workareas can be disabled and hidden without deleting their audit scope", async () => {
   const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false });
   try {
@@ -71,6 +131,61 @@ test("script Operators are readable in the workarea and writable only through th
     expect((await app.fetch(new Request(`http://localhost/api/v1/business-systems/${system.id}/units/${unit.id}/script`, {
       method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ language: "python", source }),
     }))).status).toBe(400);
+  } finally { app.stop(); }
+});
+
+test("workarea projects published run parameters and carries them alongside selected materials", async () => {
+  const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false });
+  try {
+    const system = app.store.createBusinessSystem({ name: "Parameterized workarea" });
+    const project = app.store.createIntake({ business_system_id: system.id, name: "Parameterized project" });
+    const path = `http://localhost/api/v1/business-systems/${system.id}`;
+    const post = (suffix: string, body: object) => app.fetch(new Request(path + suffix, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    }));
+    const graph = {
+      nodes: [{ id: project.id + ":operator" }], edges: [],
+      inputs: [{ key: "caption", label: "标题", type: "string", required: true }],
+      inputSchema: { type: "object", required: ["caption", "due"], properties: {
+        caption: { type: "string", title: "标题", minLength: 1 },
+        due: { type: "string", format: "date", title: "日期" },
+        preview: { type: "boolean", title: "预览" },
+      } },
+    };
+    const draft = await post("/graph/releases", { graph });
+    expect(draft.status).toBe(201);
+    const draftId = (await draft.json() as { id: string }).id;
+    const getGraph = async () => (await app.fetch(new Request(`http://localhost/api/web/graph?scope=workarea&workarea=${system.id}`))).json();
+    expect((await getGraph() as { metadata?: { inputParameters?: unknown } }).metadata?.inputParameters).toBeUndefined();
+    expect((await post(`/graph/releases/${draftId}/publish`, {})).status).toBe(200);
+    expect(await getGraph()).toMatchObject({ metadata: { inputParameters: [
+      { key: "caption", label: "标题", type: "string", required: true, minLength: 1 },
+      { key: "due", label: "日期", type: "date", required: true },
+      { key: "preview", label: "预览", type: "boolean", required: false },
+    ] } });
+    const topologyDraft = await post("/graph/releases", { graph: { nodes: graph.nodes, edges: graph.edges } });
+    expect(topologyDraft.status).toBe(201);
+    const next = await topologyDraft.json() as { id: string; graph: object };
+    expect(next.graph).toMatchObject({ inputSchema: graph.inputSchema, inputs: graph.inputs });
+    expect((await post(`/graph/releases/${next.id}/publish`, {})).status).toBe(200);
+    const material = app.store.addArtifact({ projectId: project.id, kind: "layout", recordType: "material", ref: "material://layout", metadata: {} });
+    const invalid = await post("/runs", { parameters: { caption: "Draft", due: "2026-02-30" } });
+    expect(invalid.status).toBe(400);
+    expect(await invalid.json()).toMatchObject({ code: "BUSINESS_RUN_PARAMETERS_INVALID", field: "due" });
+    const missing = await post("/runs", { parameters: { caption: "Draft" } });
+    expect(missing.status).toBe(400);
+    expect(await missing.json()).toMatchObject({ code: "BUSINESS_RUN_PARAMETERS_INVALID", field: "due" });
+    expect((await post("/runs", { parameters: { caption: "Draft", due: "2026-12-02", unknown: 1 } })).status).toBe(400);
+    expect(app.store.listBusinessRuns(system.id)).toEqual([]);
+
+    const debug = await post("/runs", { mode: "debug", inputs: [material.ref], parameters: { due: "2024-02-29", caption: "A=B", preview: false } });
+    expect(debug.status).toBe(201);
+    expect(await debug.json()).toMatchObject({ metadata: { factoryMode: "debug", graphReleaseId: next.id }, units: [
+      { inputs: [material.ref, "caption=A=B", "due=2024-02-29", "preview=false"] },
+    ] });
+    const legacy = await post("/runs", { inputs: [material.ref] });
+    expect(legacy.status).toBe(201);
+    expect(await legacy.json()).toMatchObject({ units: [{ inputs: [material.ref] }] });
   } finally { app.stop(); }
 });
 
@@ -172,11 +287,22 @@ test("asset projection exposes a declared validation epoch without exposing priv
   try {
     const system = app.store.createBusinessSystem({ name: "Validation epoch" });
     const project = app.store.createIntake({ business_system_id: system.id, name: "Validated project" });
-    app.store.addArtifact({ projectId: project.id, kind: "report", recordType: "material", ref: "material://validated", summary: "Validated", metadata: { validation_epoch: "e-test", api_key: "hidden" } });
+    app.store.addArtifact({
+      projectId: project.id, kind: "report", recordType: "material", ref: "material://validated", summary: "Validated",
+      producer: { machine: `${project.id}:machine` }, metadata: { run_id: "completed-run", validation_epoch: "e-test", api_key: "hidden" },
+    });
+    app.store.addArtifact({
+      projectId: project.id, kind: "external.measurement", recordType: "material", ref: "material://registered",
+      summary: "Registered measurement", status: "produced", metadata: {},
+    });
     const response = await app.fetch(new Request("http://localhost/api/web/assets"));
     expect(response.status).toBe(200);
-    expect((await response.json()).find((item: { ref: string }) => item.ref === "material://validated")).toMatchObject({ validation_epoch: "e-test" });
-    expect(JSON.stringify(await (await app.fetch(new Request("http://localhost/api/web/assets"))).json())).not.toContain("hidden");
+    const assets = await response.json() as Array<{ ref: string }>;
+    expect(assets.find((item) => item.ref === "material://validated")).toMatchObject({
+      validation_epoch: "e-test", source: { node: `${project.id}:machine`, run: "completed-run" },
+    });
+    expect(assets.find((item) => item.ref === "material://registered")).toMatchObject({ status: "produced", source: {} });
+    expect(JSON.stringify(assets)).not.toContain("hidden");
   } finally { app.stop(); }
 });
 
@@ -262,15 +388,44 @@ spec:
 `);
   const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root, dispatchWork: false });
   try {
-    app.store.db.exec(`CREATE TABLE runs (id TEXT PRIMARY KEY, line TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`);
+    const source = app.store.createBusinessSystem({ name: "Independent source" });
+    const target = app.store.createBusinessSystem({ name: "Independent target" });
+    const link = { sourceSystemId: source.id, targetSystemId: target.id };
+    const changeLink = (path: string, value: object) => app.fetch(new Request("http://localhost/api/v1/factory/links" + path, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(value),
+    }));
+    expect(await (await changeLink("", link)).json()).toEqual({ ...link, changed: true });
+    expect(await (await changeLink("", link)).json()).toEqual({ ...link, changed: false });
+    expect((await changeLink("", { sourceSystemId: target.id, targetSystemId: source.id })).status).toBe(409);
+    app.store.db.exec(`
+      CREATE TABLE runs (id TEXT PRIMARY KEY, line TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE run_nodes (run_id TEXT NOT NULL, node_id TEXT NOT NULL, job_id TEXT NOT NULL, state TEXT NOT NULL);
+      CREATE TABLE jobs (id TEXT PRIMARY KEY, state TEXT NOT NULL);
+      INSERT INTO jobs VALUES ('running-job','RUNNING'),('waiting-job','AWAITING_FOREMAN');
+      INSERT INTO run_nodes VALUES ('run-1','produce','running-job','SUBMITTED'),('run-1','wait','waiting-job','SUBMITTED');
+    `);
     app.store.db.query("INSERT INTO runs (id,line,state,created_at,updated_at) VALUES (?,?,?,?,?)").run("run-1", "Line:explainer-multilang@5", "FAILING", "2026-01-01T00:00:00.000Z", "2026-01-01T00:00:01.000Z");
     const response = await app.fetch(new Request("http://localhost/api/web/graph?scope=factory"));
     expect(response.status).toBe(200);
     const graph = await response.json() as { nodes: Array<Record<string, any>>; edges: Array<Record<string, any>>; metadata: Record<string, any> };
     expect(graph.metadata).toMatchObject({ projection: "web_read_model.registry", static_source: "registry Line, Station and Machine" });
-    expect(graph.nodes.map((node) => node.id)).toEqual(["Line:consume@1", "Line:explainer-multilang@5", "Line:producer@1"]);
+    expect(new Set(graph.nodes.map((node) => node.id))).toEqual(new Set(["Line:consume@1", "Line:explainer-multilang@5", "Line:producer@1", source.id, target.id]));
     expect(graph.nodes.find((node) => node.id === "Line:explainer-multilang@5")).toMatchObject({ status: "exception", metadata: { active: 1, runs: 1, latest: "run-1", exception: 1 } });
+    expect(graph.nodes.find((node) => node.id === "Line:explainer-multilang@5")?.metadata).not.toHaveProperty("project_count");
+    app.store.db.query("UPDATE jobs SET state='SEALED' WHERE id=?").run("running-job");
+    const settled = await (await app.fetch(new Request("http://localhost/api/web/graph?scope=factory"))).json();
+    expect(settled.nodes.find((node: { id: string }) => node.id === "Line:explainer-multilang@5").metadata.active).toBe(0);
     expect(graph.edges.some((edge) => edge.source === "Line:producer@1" && edge.target === "Line:consume@1" && edge.kind === "material" && JSON.stringify(edge.metadata) === JSON.stringify({ types: ["brief.video@1"] }))).toBe(true);
+    const arrow = { source: source.id, target: target.id, kind: "default", metadata: { factory_link: true } };
+    expect(graph.edges.find((edge) => edge.metadata?.factory_link)).toMatchObject(arrow);
+    const bootstrap = await (await app.fetch(new Request("http://localhost/api/web/bootstrap"))).json();
+    expect(bootstrap.graph.factory.edges).toContainEqual(graph.edges.find((edge) => edge.metadata?.factory_link));
+    expect(await (await changeLink("/disconnect", link)).json()).toEqual({ ...link, changed: true });
+    expect(await (await changeLink("/disconnect", link)).json()).toEqual({ ...link, changed: false });
+    expect(app.store.listFactoryLinks()).toEqual([]);
+    expect(app.store.eventsAfter().filter((event) => event.type.startsWith("factory.link.")).map((event) => event.type)).toEqual([
+      "factory.link.connected", "factory.link.disconnected",
+    ]);
     const workareaResponse = await app.fetch(new Request("http://localhost/api/web/graph?scope=workarea&workarea=Line:consume@1"));
     expect(workareaResponse.status).toBe(200);
     const workarea = await workareaResponse.json() as { scope: string; id: string; nodes: Array<Record<string, any>>; edges: Array<Record<string, any>> };

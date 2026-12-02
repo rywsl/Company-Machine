@@ -171,7 +171,7 @@ function operatorOutputGate(value: unknown): { kind: string; required_files: str
 }
 
 async function checkOperatorOutput(
-  store: AsyncBusinessStore, systemId: string, artifacts: readonly AsyncUnitRunArtifact[], gate: NonNullable<ReturnType<typeof operatorOutputGate>>,
+  store: AsyncBusinessStore, systemId: string, runId: string, artifacts: readonly AsyncUnitRunArtifact[], gate: NonNullable<ReturnType<typeof operatorOutputGate>>,
 ): Promise<void> {
   const outputRefs = new Set(artifacts.map(({ ref }) => ref));
   const referenced = [];
@@ -184,7 +184,7 @@ async function checkOperatorOutput(
     }
     referenced.push(...(artifact.inputs ?? []), ...(artifact.lineage ?? []), ...(artifact.outputs ?? []).filter((ref) => !outputRefs.has(ref)));
   }
-  const resolved = await store.resolveBusinessMaterialRefs(systemId, referenced);
+  const resolved = await store.resolveBusinessRunMaterialRefs(systemId, runId, referenced);
   if (resolved.some(({ record }) => !record)) throw new Error("operator-output-gate-ref-unavailable");
 }
 
@@ -668,9 +668,13 @@ export class AsyncOperatorCoordinator {
       if (!controller.signal.aborted) await store.completeUnitRun(claimed.id, "failed", [], error instanceof Error ? error.message : "worker-failed", claimId);
     } finally {
       clearInterval(timer);
-      active.delete(claimId);
-      if (!active.size) this.claims.delete(claimed.runId);
-      finish();
+      try {
+        await store.requeueAfterSecretUpdate(claimed.id, claimId);
+      } finally {
+        active.delete(claimId);
+        if (!active.size) this.claims.delete(claimed.runId);
+        finish();
+      }
     }
   }
 
@@ -683,6 +687,7 @@ export class AsyncOperatorCoordinator {
     const stop = () => { void turn.close(); };
     signal.addEventListener("abort", stop, { once: true });
     let stage: ReturnType<typeof createMaterialFileStage> | undefined;
+    let nativeInputStage: ReturnType<typeof createMaterialFileStage> | undefined;
     let sourceMounts: PreparedProjectSources | undefined;
     try {
       const outputGate = operatorOutputGate(unit.metadata.output_gate);
@@ -695,8 +700,9 @@ export class AsyncOperatorCoordinator {
       }
       const project = await store.getProject(projectId);
       if (!project || project.businessSystemId !== unit.businessSystemId) throw new Error("operator-project-unavailable");
-      const materials = await store.resolveBusinessMaterialRefs(unit.businessSystemId, claimed.inputs);
+      const materials = await store.resolveBusinessRunMaterialRefs(unit.businessSystemId, claimed.runId, claimed.inputs);
       if (materials.some(({ ref, record }) => !record && /^(?:artifact|record|material):\/\//.test(ref))) throw new Error("business-run-input-ref-unavailable");
+      const upstreamRefs = materials.flatMap(({ ref, record, upstream }) => upstream && record ? [ref] : []);
       const requests = await store.unitSecretRequests(claimed.id, projectId);
       const configured = resolveOfficialHarness(profile.runtime);
       const credentialName = configured && harnessCredentialVariable(configured);
@@ -737,12 +743,17 @@ export class AsyncOperatorCoordinator {
       }
       const sandboxMounts = sandboxMountsForGrant(sandboxGrant, sources, sourceMounts);
       stage = profile.image ? this.options.materialStage?.() : undefined;
-      const grants = stage ? await store.artifactFileGrants(materials.flatMap(({ record }) => record ? [record.id] : []), unit.businessSystemId) : [];
-      const mounted = await stage?.prepareInputs(grants);
-      const positions = new Map(mounted?.files.map(({ artifactId, position, containerPath }) => [artifactId + ":" + position, containerPath]));
+      const artifactIds = materials.flatMap(({ record, upstream }) => record && (stage || upstream) ? [record.id] : []);
+      const grants = await store.artifactFileGrants(artifactIds);
+      if (!profile.image && grants.length) nativeInputStage = this.options.materialStage?.();
+      const mounted = await (stage ?? nativeInputStage)?.prepareInputs(grants, { native: Boolean(nativeInputStage) });
+      const positions = new Map(mounted?.files.map((file) => [file.artifactId + ":" + file.position, file]));
       const context = materials.map(({ ref, record }) => record ? {
         ref, kind: record.kind, record_type: record.recordType, summary: record.summary ?? record.title ?? record.description,
-        files: record.files?.map(({ ref: fileRef, path, mediaType }, position) => ({ ref: fileRef, path, mediaType, containerPath: positions.get(record.id + ":" + position) })),
+        files: record.files?.map(({ ref: fileRef, path, mediaType }, position) => {
+          const staged = positions.get(record.id + ":" + position);
+          return { ref: fileRef, path, mediaType, ...(staged?.localPath ? { localPath: staged.localPath } : { containerPath: staged?.containerPath }) };
+        }),
       } : { ref });
       const environment = Object.values(credentials);
       const { definition, transport } = transportFor(profile, this.options.spawn, this.options.acpSpawn, turn);
@@ -831,7 +842,8 @@ export class AsyncOperatorCoordinator {
         }
         if (event.type === "record") {
           const record = recordFromEvent(event, projectId, unit.id, definition.id);
-          if (!record || (await store.invalidBusinessInputRefs(unit.businessSystemId, [...(record.inputs ?? []), ...(record.lineage ?? [])])).length) failure = "official-harness-produced-invalid-record";
+          if (record && upstreamRefs.length) record.lineage = [...new Set([...(record.lineage ?? []), ...upstreamRefs])];
+          if (!record || (await store.invalidBusinessRunInputRefs(unit.businessSystemId, claimed.runId, [...(record.inputs ?? []), ...(record.lineage ?? [])])).length) failure = "official-harness-produced-invalid-record";
           else artifacts.push(record);
         }
         if (event.type === "secret.request") {
@@ -879,7 +891,7 @@ export class AsyncOperatorCoordinator {
         await store.completeUnitRun(claimed.id, "failed", [], failure ?? (finished ? "official-harness-produced-no-record" : "official-harness-did-not-finish"), claimId);
         return;
       }
-      if (outputGate) await checkOperatorOutput(store, unit.businessSystemId, artifacts, outputGate);
+      if (outputGate) await checkOperatorOutput(store, unit.businessSystemId, claimed.runId, artifacts, outputGate);
       for (const artifact of artifacts) {
         const inputs = [...new Set([...(artifact.inputs ?? []), ...(artifact.lineage ?? [])])];
         if (inputs.length) artifact.conversion = { kind: "record-production", summary: artifact.summary ?? artifact.title ?? artifact.kind,
@@ -901,8 +913,11 @@ export class AsyncOperatorCoordinator {
       }
     } finally {
       signal.removeEventListener("abort", stop);
-      try { await turn.close(); } finally {
-        try { stage?.close(); } finally { sourceMounts?.close(); }
+      try {
+        await turn.close();
+        if (await store.unitSecretRestartPending(claimed.id, claimId)) await turn.closeForRestart();
+      } finally {
+        try { (stage ?? nativeInputStage)?.close(); } finally { sourceMounts?.close(); }
       }
     }
   }

@@ -243,7 +243,7 @@ export class AsyncBusinessKernel {
       await this.waitForRuntime(signal);
       const linkedRun = await this.snapshots.withSnapshot(kernel.epoch, async (snapshot) => {
         const plan = compileDynamicRunPlan(snapshot, kernel.line as string);
-        const inputs = await this.resolveInputs(snapshot, plan, references, businessRun.businessSystemId, unit.projectId!, signal);
+        const inputs = await this.resolveInputs(snapshot, plan, references, businessRun.businessSystemId, unit.projectId!, signal, runId);
         return store.db.transaction(async (db) => {
           await db.query("UPDATE business_runs SET updated_at=updated_at WHERE id=?").run(runId);
           const parent = await db.query<{ status: string }>("SELECT status FROM business_runs WHERE id=?").get(runId);
@@ -632,8 +632,13 @@ export class AsyncBusinessKernel {
     return this.options.store.db.query<Link>("SELECT * FROM async_business_registry_runs WHERE unit_run_id=?").get(unitRunId);
   }
 
-  private async resolveInputs(snapshot: Snapshot, plan: RunPlan, references: PortInputs, businessSystemId: string, projectId: string, signal?: AbortSignal): Promise<Record<string, string[]>> {
+  private async resolveInputs(snapshot: Snapshot, plan: RunPlan, references: PortInputs, businessSystemId: string, projectId: string, signal?: AbortSignal, runId?: string): Promise<Record<string, string[]>> {
     const records = (await this.options.store.listBusinessSystemArtifacts(businessSystemId)).filter((record) => record.projectId === projectId);
+    const upstream = runId
+      ? (await this.options.store.resolveBusinessRunMaterialRefs(businessSystemId, runId, Object.values(references).flat()))
+        .flatMap(({ ref, record, upstream }) => upstream && record ? [[ref, record] as const] : [])
+      : [];
+    const upstreamByRef = new Map(upstream);
     const inputs: Record<string, string[]> = {};
     for (const [port, refs] of Object.entries(references)) {
       const expected = plan.inputs[port]?.replace(/^list<(.+)>$/, "$1");
@@ -641,7 +646,8 @@ export class AsyncBusinessKernel {
       inputs[port] = [];
       for (const ref of Array.isArray(refs) ? refs : [refs]) {
         signal?.throwIfAborted();
-        const material = records.find((item) => item.ref === ref || [item.id, `material://${item.id}`, `artifact://${item.id}`, `record://${item.id}`].includes(ref));
+        const material = upstreamByRef.get(ref)
+          ?? records.find((item) => item.ref === ref || [item.id, `material://${item.id}`, `artifact://${item.id}`, `record://${item.id}`].includes(ref));
         if (!material) throw new FactoryError("RUN_INPUT_INVALID", "业务物料没有当前项目授权", { port });
         const bean = await this.admitMaterial(snapshot, material, expected);
         for (const name of plan.inputRequires[port] ?? []) {
@@ -694,10 +700,17 @@ export class AsyncBusinessKernel {
 
   private async outputArtifacts(run: Run, unitRun: UnitRun, projectId: string): Promise<KernelArtifact[]> {
     const artifacts: KernelArtifact[] = [];
+    const businessRun = await this.options.store.getBusinessRun(unitRun.runId);
+    const upstreamRefs = businessRun
+      ? (await this.options.store.resolveBusinessRunMaterialRefs(businessRun.businessSystemId, businessRun.id, unitRun.inputs))
+        .flatMap(({ ref, record, upstream }) => upstream && record ? [ref] : [])
+      : [];
     for (const id of new Set(Object.values(run.outputs).flat())) {
       const bean = await this.warehouse.get(id);
       if (!bean.sealed || bean.expiredAt) throw new FactoryError("RUN_STATE_INVALID", "Registry 产物未封存或已过期", { runId: run.id });
-      const lineage = (await this.warehouse.lineage(id, "up")).beans.map((beanId) => `legacy://bean/${beanId}`);
+      const lineage = [...new Set([...upstreamRefs,
+        ...(await this.warehouse.lineage(id, "up")).beans.map((beanId) => `legacy://bean/${beanId}`),
+      ])];
       artifacts.push({ projectId, ref: `material://legacy/${bean.id}`, recordType: "material", kind: bean.type, status: "sealed",
         inputs: unitRun.inputs, lineage, files: bean.payload.map((file) => ({ ...file, ref: `cas://${file.digest}` })),
         fileGrants: bean.payload.map(({ digest, size }, position) => ({ position, digest, size })),
