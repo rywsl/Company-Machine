@@ -30,7 +30,7 @@ import { LoadingIndicator } from "./LoadingIndicator";
 const DELIVERY_EVENTS = [
   { id: "run.completed", label: "运行完成" },
   { id: "run.failed", label: "运行失败" },
-  { id: "artifact.created", label: "成品产出" },
+  { id: "artifact.created", label: "产物生成" },
   { id: "material.created", label: "物料登记" },
   { id: "conversion.completed", label: "转换完成" },
   { id: "human-action.created", label: "审批事项创建" },

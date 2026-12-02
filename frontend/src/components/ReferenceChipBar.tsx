@@ -40,7 +40,7 @@ const KIND_LABELS: Record<string, string> = {
   machine: "Machine",
   run: "运行",
   unit_run: "工位运行",
-  artifact: "成品",
+  artifact: "产物",
   material: "物料",
   release: "编排版本",
   harness: "Harness",

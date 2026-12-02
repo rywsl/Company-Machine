@@ -2492,7 +2492,13 @@ function ComposePage({
     <section className={`compose-page ${scope === "factory" ? "factory-compose-page" : "workarea-compose-page"}`}>
       <div className="compose-head">
         <div>
-          <span className="eyebrow">{scope === "factory" ? "FACTORY PRODUCTION LINE" : "WORKAREA PRODUCTION LINE"}</span>
+          {scope === "workarea" ? (
+            <button type="button" className="text-button" onClick={onBack}>
+              ← 返回工厂
+            </button>
+          ) : (
+            <span className="eyebrow">FACTORY PRODUCTION LINE</span>
+          )}
           <h1>{scope === "factory" ? "工厂" : graph.title}</h1>
           <div className="compose-head-context-row">
             <p className="compose-head-context" title="当前工作区产线与运行状态">{scope === "factory" ? t(locale, "factoryProductionLine") : graph.title}</p>
@@ -2526,11 +2532,6 @@ function ComposePage({
               <BusinessBundleExport targets={selectedTargets} />
               <button type="button" className="text-button" onClick={onClearFactorySelection}>清空选择</button>
             </>
-          )}
-          {scope === "workarea" && (
-            <button className="secondary-button" onClick={onBack}>
-              ← 返回工厂
-            </button>
           )}
           {isBusinessSystem && (
             <>
@@ -2854,6 +2855,7 @@ function AssetsPage({
             <button
               type="button"
               className={`chip-button ${filterKind === "all" ? "active" : ""}`}
+              aria-pressed={filterKind === "all"}
               onClick={() => setFilterKind("all")}
             >
               全部
@@ -2861,13 +2863,15 @@ function AssetsPage({
             <button
               type="button"
               className={`chip-button ${filterKind === "artifact" ? "active" : ""}`}
+              aria-pressed={filterKind === "artifact"}
               onClick={() => setFilterKind("artifact")}
             >
-              成品
+              产物
             </button>
             <button
               type="button"
               className={`chip-button ${filterKind === "material" ? "active" : ""}`}
+              aria-pressed={filterKind === "material"}
               onClick={() => setFilterKind("material")}
             >
               物料

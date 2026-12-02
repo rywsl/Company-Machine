@@ -146,7 +146,7 @@ function buildLocalTree(graph: Graph | null | undefined, assets: AssetRecord[], 
     capabilities: ["ask", "inspect"],
   });
   const assetGroups = [
-    artifacts.length ? { ref: { kind: "group", id: "assets:artifacts", label: "成品产物", summary: "已封存或正在生成的产物记录" }, capabilities: ["search"], children: artifacts.map(assetNode) } : null,
+    artifacts.length ? { ref: { kind: "group", id: "assets:artifacts", label: "产物", summary: "已封存或正在生成的产物记录" }, capabilities: ["search"], children: artifacts.map(assetNode) } : null,
     materials.length ? { ref: { kind: "group", id: "assets:materials", label: "输入物料", summary: "运行输入和上游物料记录" }, capabilities: ["search"], children: materials.map(assetNode) } : null,
   ].filter(Boolean) as MentionTreeNode[];
   if (assetGroups.length) roots.push({ ref: { kind: "assets", id: "assets", label: "资产与物料", summary: "当前范围内可引用的输入和输出" }, capabilities: ["search"], children: assetGroups });
