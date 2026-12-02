@@ -93,7 +93,7 @@ test("joins only the verified relay namespace and passes the credential through 
       commands.push({ argv, env: options?.env });
       switch (argv[3]) {
         case "info": return result("Kiri");
-        case "image": return result("sha256:" + id);
+        case "image": return result(JSON.stringify({ Id: "sha256:" + id, RepoDigests: [spec.image] }));
         case "run": return result(id);
         default: return result();
       }
@@ -151,13 +151,13 @@ describe("KiriProvider", () => {
     const calls: string[][] = [];
     const provider = new KiriProvider({ ...options, runner: async (argv) => {
       calls.push(argv);
-      return argv[3] === "info" ? result("Kiri\n") : result(`sha256:${"a".repeat(64)}`);
+      return argv[3] === "info" ? result("Kiri\n") : result(JSON.stringify({ Id: `sha256:${"c".repeat(64)}`, RepoDigests: [spec.image] }));
     } });
 
     expect(await provider.health()).toMatchObject({ available: true, platform: "linux", machine: "linux-host" });
     expect(calls[0]).toEqual([...prefix, "info", "--format", "{{.OperatingSystem}}"]);
-    expect(await provider.resolveImage(spec.image)).toBe(spec.image);
-    expect(calls[1]).toEqual([...prefix, "image", "inspect", "--format", "{{.Id}}", spec.image]);
+    expect(await provider.resolveImage(spec.image)).toBe(`sha256:${"c".repeat(64)}`);
+    expect(calls[1]).toEqual([...prefix, "image", "inspect", "--format", "{{json .}}", spec.image]);
 
     const run = provider.buildRunArgv(spec);
     const harness = buildKiriHarnessCommand(spec.image, ["codex"], "none", options);
@@ -187,17 +187,40 @@ describe("KiriProvider", () => {
         if (argv[3] === "info") return result("Kiri");
         if (argv[3] === "image" && calls.filter((entry) => entry[3] === "image").length <= 2) return result("", "missing", 1);
         if (argv[3] === "pull") return result("pulled");
-        return result(`sha256:${"b".repeat(64)}`);
+        return result(JSON.stringify({ Id: `sha256:${"c".repeat(64)}`, RepoDigests: [image] }));
       },
     });
 
-    await expect(provider.ensureImage(image)).resolves.toBe(image);
+    await expect(provider.ensureImage(image)).resolves.toBe(`sha256:${"c".repeat(64)}`);
     expect(calls.map((argv) => argv.slice(0, 5))).toEqual([
       ["docker-test", "--host", "unix:///run/kiri/docker.sock", "image", "inspect"],
       ["docker-test", "--host", "unix:///run/kiri/docker.sock", "image", "inspect"],
       ["docker-test", "--host", "unix:///run/kiri/docker.sock", "pull", image],
       ["docker-test", "--host", "unix:///run/kiri/docker.sock", "image", "inspect"],
     ]);
+  });
+
+  test("keeps locally built legacy pins when the Docker-compatible store has no manifest digest", async () => {
+    const tag = "localhost/mao-managed/foreman-codex:acp";
+    const id = `sha256:${"b".repeat(64)}`;
+    const alias = `localhost/mao-managed/foreman-codex:sha256-${"b".repeat(64)}`;
+    const calls: string[][] = [];
+    const provider = new KiriProvider({
+      platform: "linux", mode: "linux-socket", socket: "/run/kiri/docker.sock", dockerExecutable: "docker-test",
+      runner: async (argv) => {
+        const args = argv.slice(3);
+        calls.push(args);
+        if (args[0] === "info") return result("Kiri");
+        if (args[0] === "build") return result(id);
+        if (args[0] === "tag") return result();
+        if (args.at(-1) === id || args.at(-1) === alias) return result(JSON.stringify({ Id: id, RepoTags: [alias], RepoDigests: [] }));
+        return result("", "missing", 1);
+      },
+    });
+    await expect(provider.buildImage("/fixture", tag)).resolves.toBe(`${tag}@${id}`);
+    await expect(provider.resolveImage(`${tag}@${id}`)).resolves.toBe(id);
+    expect(calls.find((args) => args[0] === "build")).toContain("--quiet");
+    expect(calls.find((args) => args[0] === "build")).not.toContain("--pull=missing");
   });
 
   test("reuses the running service and shares one systemd start for concurrent readiness", async () => {

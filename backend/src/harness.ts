@@ -7,9 +7,8 @@
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { resolveKiriClient } from "../runtime/kiri";
-import { resolvePodmanExecutable, runCommand } from "../runtime/podman";
-import { resolveDockerHubImage } from "../runtime/dockerhub-mirror";
+import { PodmanError, resolveContainerImage, runCommand } from "../runtime/podman";
+import { selectedContainerClient } from "../runtime/selected";
 import { prepareHarnessEgress } from "./harness-sandbox";
 import { foremanMailboxTarget } from "./foreman-mailbox";
 import { projectSourceRoot, type ProjectSourceMount } from "./project-source-mounts";
@@ -719,29 +718,15 @@ function validateImage(image?: string): void {
 }
 
 export function supportsLocalProjectMounts(): boolean {
-  if (process.platform !== "linux") return false;
-  const runtime = process.env.MAO_CONTAINER_RUNTIME?.toLowerCase() ?? "podman";
-  return runtime === "kiri"
-    ? resolveKiriClient().mode === "linux-socket"
-    : runtime === "podman" && !process.env.CONTAINER_HOST && !process.env.CONTAINER_CONNECTION;
+  return process.platform === "linux" && supportsContainerMounts();
 }
 
 /** Whether the selected local desktop engine can see host paths for bind mounts. */
-export function supportsContainerMounts(): boolean {
-  if (supportsLocalProjectMounts()) return true;
-  if (process.platform !== "win32") return false;
-  if (process.env.CONTAINER_HOST || process.env.CONTAINER_CONNECTION) return false;
-  const settings = getActivePlatformSettings().runtime;
-  const runtime = process.env.MAO_CONTAINER_RUNTIME?.toLowerCase() === "kiri" || process.env.MAO_CONTAINER_RUNTIME?.toLowerCase() === "podman"
-    ? process.env.MAO_CONTAINER_RUNTIME.toLowerCase()
-    : settings.provider;
-  if (runtime === "kiri") {
-    if (process.env.MAO_KIRI_MODE === "docker-context") return false;
-    const configuredMode = process.env.MAO_KIRI_MODE === "linux-socket" ? "linux-socket" : settings.kiriMode;
-    const mode = resolveKiriClient({ mode: process.platform === "win32" && configuredMode === "linux-socket" ? "kiri" : configuredMode === "linux-socket" ? "linux-socket" : "kiri" }).mode;
-    return mode === "kiri";
-  }
-  return runtime === "podman";
+export function supportsContainerMounts(client = selectedContainerClient()): boolean {
+  if (process.platform !== "win32" && process.platform !== "linux") return false;
+  if (client.kind === "kiri" && process.platform === "linux") return client.mode === "linux-socket";
+  if (client.env.CONTAINER_HOST || client.env.CONTAINER_CONNECTION) return false;
+  return client.kind === "podman" || client.mode === "kiri";
 }
 
 /** Trusted Foreman containers must be able to reach the configured provider. */
@@ -759,6 +744,7 @@ function materialMountPath(path: string) {
 function processCommand(
   argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "containerImageLaunch" | "pullPolicy" | "network" | "stdin" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "operatorWritableWorkspace" | "foremanWorkspace" | "foremanHome" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts" | "piModelsFile" | "kimiConfigFile" | "antigravitySettingsFile" | "objectiveWorkerMailbox">,
   relay?: Pick<HarnessRelay, "network" | "image">, containerName?: string, checkpoint?: ReturnType<typeof openDeepSeekOperatorCheckpoint>,
+  client = options.containerImage ? selectedContainerClient() : undefined,
 ) {
   const hostEnv = ((globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {});
   const env: Record<string, string> = {};
@@ -785,33 +771,31 @@ function processCommand(
   const scratch = options.trustedForeman
     ? { HOME: "/root", XDG_CONFIG_HOME: "/root/.config", XDG_CACHE_HOME: "/root/.cache" }
     : { HOME: "/tmp", XDG_CONFIG_HOME: "/tmp/.config", XDG_CACHE_HOME: "/tmp/.cache", ...(checkpoint ? { DSH_HOME: deepSeekContainerHome } : {}) };
-  const envNames = Object.keys(configured).filter((name) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && !Object.hasOwn(scratch, name));
+  const envNames = Object.keys(configured).filter((name) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && !Object.hasOwn(scratch, name) && !Object.hasOwn(client?.env ?? {}, name));
   if (image) for (const name of envNames) env[name] = configured[name];
   else Object.assign(env, configured);
-  const kiri = image && hostEnv.MAO_CONTAINER_RUNTIME?.toLowerCase() === "kiri"
-    ? resolveKiriClient({ mode: process.platform === "win32" && hostEnv.MAO_KIRI_MODE === "linux-socket" ? "kiri" : undefined })
-    : undefined;
+  const canMount = client !== undefined && supportsContainerMounts(client);
   const mounts: string[] = [];
   if (checkpoint) mounts.push("--mount", `type=bind,source=${checkpoint.source},target=${deepSeekContainerHome}/sessions`);
   if (options.piModelsFile !== undefined) {
-    if (!image || !supportsContainerMounts()) throw new Error(piContainerMountRequirement);
+    if (!canMount) throw new Error(piContainerMountRequirement);
     if (!materialMountPath(options.piModelsFile)?.isFile()) throw new Error("Pi model configuration requires a canonical local file");
     mounts.push("--mount", `type=bind,source=${options.piModelsFile},target=${piContainerConfigRoot}/models.json,readonly`);
   }
   if (options.kimiConfigFile !== undefined) {
-    if (!image || !supportsContainerMounts() || !materialMountPath(options.kimiConfigFile)?.isFile()) {
+    if (!canMount || !materialMountPath(options.kimiConfigFile)?.isFile()) {
       throw new Error("Kimi provider configuration requires a canonical local Linux container file");
     }
     mounts.push("--mount", `type=bind,source=${options.kimiConfigFile},target=${kimiContainerConfigRoot}/config.toml,readonly`);
   }
   if (options.antigravitySettingsFile !== undefined) {
-    if (!image || !supportsContainerMounts() || !materialMountPath(options.antigravitySettingsFile)?.isFile()) {
+    if (!canMount || !materialMountPath(options.antigravitySettingsFile)?.isFile()) {
       throw new Error("Antigravity settings require a canonical local Linux container file");
     }
     mounts.push("--mount", `type=bind,source=${options.antigravitySettingsFile},target=/tmp/.gemini/antigravity-cli/settings.json,readonly`);
   }
   if (options.platformContractRoot !== undefined) {
-    if (!image || !supportsContainerMounts() || !materialMountPath(options.platformContractRoot)?.isDirectory()) {
+    if (!canMount || !materialMountPath(options.platformContractRoot)?.isDirectory()) {
       throw new Error("Platform contract mounts require a canonical local Linux container directory");
     }
     mounts.push("--mount", "type=bind,source=" + options.platformContractRoot + ",target=" + platformContractTarget + ",readonly");
@@ -822,7 +806,7 @@ function processCommand(
     }
   }
   if (options.objectiveWorkerMailbox !== undefined) {
-    if (!image || network !== "none" || !supportsContainerMounts() || options.trustedForeman || options.foremanMailbox || options.operatorMailbox) {
+    if (!canMount || network !== "none" || options.trustedForeman || options.foremanMailbox || options.operatorMailbox) {
       throw new Error("Objective Worker MCP requires an isolated local Linux container");
     }
     const requests = join(options.objectiveWorkerMailbox, "requests");
@@ -838,7 +822,7 @@ function processCommand(
   }
   if (options.operatorMailbox !== undefined) {
     const root = options.operatorMailbox;
-    if (!image || !supportsContainerMounts() || !isAbsolute(root) || /[,\u0000]/.test(root)
+    if (!canMount || !isAbsolute(root) || /[,\u0000]/.test(root)
       || !materialMountPath(root)?.isDirectory()) throw new Error("Operator mailbox requires a canonical local container directory");
     mounts.push(
       "--mount", "type=bind,source=" + join(root, "requests") + ",target=" + operatorMailboxTarget + "/requests",
@@ -847,7 +831,7 @@ function processCommand(
     env[operatorMailboxEnv] = operatorMailboxTarget;
   }
   if (options.materialFiles) {
-    if (!image || !supportsContainerMounts()) throw new Error("Material file mounts require a local container runtime with host path access");
+    if (!canMount) throw new Error("Material file mounts require a local container runtime with host path access");
     if (options.foremanMailbox !== undefined) throw new Error("Material file mounts cannot be combined with a Foreman mailbox");
     const { outputDirectory, inputs } = options.materialFiles;
     if (!materialMountPath(outputDirectory)?.isDirectory()) throw new Error("Invalid material output directory");
@@ -870,7 +854,7 @@ function processCommand(
       throw new Error("Foreman mailbox requires a canonical local directory");
     }
     if (image) {
-      if (!supportsContainerMounts() || hostEnv.CONTAINER_HOST || hostEnv.CONTAINER_CONNECTION) {
+      if (!canMount || client?.env.CONTAINER_HOST || client?.env.CONTAINER_CONNECTION) {
         throw new Error("Foreman mailbox requires a local container runtime with host path access");
       }
       mounts.push(
@@ -899,7 +883,7 @@ function processCommand(
   // Give Operator sessions a private writable workspace while keeping the
   // trusted Foreman workspace bind mount authoritative when one is supplied.
   const indexes = new Set<number>();
-  if (options.projectSources?.length && (!image || !supportsContainerMounts())) {
+  if (options.projectSources?.length && !canMount) {
     throw new Error("Project source mounts require a local container runtime with host path access");
   }
   for (const { index, source } of options.projectSources ?? []) {
@@ -912,14 +896,14 @@ function processCommand(
     mounts.push("--mount", "type=bind,source=" + source + ",target=" + projectSourceRoot + "/" + index + (grant.sourceWrite ? "" : ",readonly"));
   }
   if (grant.mounts.length) {
-    if (!image || !supportsContainerMounts()) throw new Error("Operator sandbox mounts require a local container runtime with host path access");
+    if (!canMount) throw new Error("Operator sandbox mounts require a local container runtime with host path access");
     for (const mount of grant.mounts) {
       mounts.push("--mount", `type=bind,source=${mount.source},target=${mount.target}${mount.readonly ? ",readonly" : ""}`);
     }
   }
   const envFlags = envNames.flatMap((name) => ["--env", name]);
   const scratchFlags = Object.entries(scratch).flatMap(([name, value]) => ["--env", `${name}=${value}`]);
-  const engine = kiri?.argv ?? [resolvePodmanExecutable(hostEnv.MAO_PODMAN_EXECUTABLE)];
+  const engine = client?.argv ?? [];
   const command = image
     ? [
       // Official CLI prompts are passed as argv. ACP keeps stdin attached
@@ -931,12 +915,12 @@ function processCommand(
         : ["--user", `${grant.uid}:${grant.gid}`, "--cap-drop", "ALL", ...grant.capabilities.flatMap((capability) => ["--cap-add", capability]),
           ...(grant.noNewPrivileges ? ["--security-opt", "no-new-privileges"] : []), ...(grant.readOnly && !options.materialFiles ? ["--read-only"] : [])]),
       ...(containerName ? ["--name", containerName] : []), ...(checkpoint ? ["--label", checkpoint.label] : []),
-      ...(relay || options.pullPolicy === "never" ? ["--pull=never"] : []),
+      ...(relay || options.containerImageLaunch || options.pullPolicy === "never" ? ["--pull=never"] : []),
       ...mounts, ...envFlags, ...scratchFlags, "--workdir", "/workspace", relay?.image ?? launchImage, ...argv,
     ]
     : argv;
-  if (kiri) Object.assign(env, kiri.env);
-  return { command, env, engine, engineEnv: kiri?.env, redactions: Object.values(configured).filter(Boolean) };
+  if (client) Object.assign(env, client.env);
+  return { command, env, engine, redactions: Object.values(configured).filter(Boolean) };
 }
 
 function defaultOfficialSpawn(argv: string[], options: SpawnOptions): Promise<OfficialProcess> {
@@ -972,8 +956,9 @@ export async function spawnOfficialProcess(
     throw new Error("Local-only Harness launches require a fixed image and an explicit relay destination");
   }
   let checkpoint: ReturnType<typeof openDeepSeekOperatorCheckpoint> | undefined;
+  const client = image ? selectedContainerClient() : undefined;
   const checkpointScope = options.deepSeekOperatorCheckpoint;
-  const localCheckpoint = checkpointScope && supportsContainerMounts() ? checkpointScope : undefined;
+  const localCheckpoint = checkpointScope && client && supportsContainerMounts(client) ? checkpointScope : undefined;
   if ((checkpointScope?.engineId || checkpointScope?.handoff) && !localCheckpoint) throw new Error("operator-session-engine-unavailable");
   if (localCheckpoint && (!image || options.trustedForeman || !["deepseek-harness", "dsh-acp", "dsh"].includes(basename(argv[0] ?? "")))) {
     throw new Error("Invalid DeepSeek Operator session storage scope");
@@ -983,11 +968,11 @@ export async function spawnOfficialProcess(
   try {
     const initial = image ? processCommand(argv, needsRelay
       ? { ...effectiveOptions, network: "none", operatorSandboxGrant: effectiveOptions.operatorSandboxGrant ? { ...effectiveOptions.operatorSandboxGrant, network: "none" } : undefined }
-      : effectiveOptions) : undefined;
-    if (localCheckpoint && initial) {
-      const engine = await identifyDeepSeekCheckpointEngine(initial.engine, initial.engineEnv ? "kiri" : "podman", initial.env);
+      : effectiveOptions, undefined, undefined, undefined, client) : undefined;
+    if (localCheckpoint && initial && client) {
+      const engine = await identifyDeepSeekCheckpointEngine(initial.engine, client.kind, initial.env);
       if (localCheckpoint.handoff) {
-        if (initial.engineEnv) throw new Error("operator-session-handoff-local-podman-required");
+        if (client.kind !== "podman") throw new Error("operator-session-handoff-local-podman-required");
         checkpoint = openDeepSeekOperatorCheckpoint({ ...localCheckpoint, required: false });
         await localCheckpoint.handoff.prepare(checkpoint.source, initial.engine, initial.env, engine, localCheckpoint.binding);
       } else {
@@ -997,14 +982,12 @@ export async function spawnOfficialProcess(
         checkpoint = openDeepSeekOperatorCheckpoint(localCheckpoint);
       }
     }
-    const resolvedImageInfo = image && initial && options.pullPolicy !== "never"
-      ? await ensureContainerImage(image, initial.engine, initial.engineEnv)
-      : image ? { pinned: image, launch: image } : undefined;
-    const resolvedImage = resolvedImageInfo?.pinned;
+    const launchImage = image && initial
+      ? await ensureContainerImage(image, initial.engine, initial.env, options.pullPolicy !== "never") : undefined;
     const egressBaseUrl = effectiveOptions.egressBaseUrl || kimiProviderBaseUrl(argv, effectiveOptions);
-    relay = needsRelay && resolvedImage ? await prepareEgress(resolvedImage, egressBaseUrl, undefined, options.egressScope) : undefined;
+    relay = needsRelay && launchImage ? await prepareEgress(launchImage, egressBaseUrl, undefined, options.egressScope, client) : undefined;
     const launchOptions = {
-      ...effectiveOptions, env: relay?.env(effectiveOptions.env) ?? effectiveOptions.env, containerImage: resolvedImage, containerImageLaunch: resolvedImageInfo?.launch,
+      ...effectiveOptions, env: relay?.env(effectiveOptions.env) ?? effectiveOptions.env, containerImageLaunch: launchImage,
     };
     temporaryConfig = options.zcodeModel !== undefined
       ? stageZCodeProfile(options.zcodeModel, options.env, join(harnessControlPlaneRoot, ".factory"))
@@ -1019,8 +1002,8 @@ export async function spawnOfficialProcess(
         delete launchOptions.env.KIMI_MODEL_API_KEY;
       }
     }
-    const containerName = checkpoint?.name ?? relay?.name ?? (resolvedImage ? `mao-harness-${randomUuid()}` : undefined);
-    const { command, env, engine, engineEnv, redactions } = processCommand(argv, launchOptions, relay, containerName, checkpoint);
+    const containerName = checkpoint?.name ?? relay?.name ?? (image ? `mao-harness-${randomUuid()}` : undefined);
+    const { command, env, engine, redactions } = processCommand(argv, launchOptions, relay, containerName, checkpoint, client);
     // The npm batch wrapper can interfere with prompts containing newlines.
     const claude = !image && process.platform === "win32" && command[0] === "claude"
       ? windowsClaudeExecutable(Bun.which("claude"))
@@ -1028,7 +1011,7 @@ export async function spawnOfficialProcess(
     const launch = !image && options.localLaunch ? [...options.localLaunch, ...argv.slice(1)]
       : claude ? [claude, ...command.slice(1)] : windowsHarnessCommand(command, env, image);
     await checkpoint?.beforeLaunch(engine, env);
-    const launchClock = process.platform === "win32" && !resolvedImage ? new SystemClock() : undefined;
+    const launchClock = process.platform === "win32" && !image ? new SystemClock() : undefined;
     const launchBeganAt = launchClock?.now().getTime();
     const child = bun.spawn(launch, { cwd: options.cwd, env, stdout: options.stdout, stdin: options.stdin ?? "ignore", stderr: "pipe" });
     const launchEndedAt = launchClock?.now().getTime();
@@ -1038,7 +1021,7 @@ export async function spawnOfficialProcess(
       try {
         if (checkpoint) await checkpoint.close(engine, env);
         else if (relay) await relay.close();
-        else if (containerName) await runCommand([...engine, "rm", "-f", containerName], { timeoutMs: 15_000, env: engineEnv });
+        else if (containerName) await runCommand([...engine, "rm", "-f", containerName], { timeoutMs: 15_000, env, inheritEnv: false });
       } finally {
         if (checkpoint) await relay?.close();
         temporaryConfig?.cleanup();
@@ -1060,7 +1043,7 @@ export async function spawnOfficialProcess(
     } : undefined;
     let stopping: Promise<void> | undefined;
     async function stop(): Promise<void> {
-      if (resolvedImage && !relay && child.exitCode === 0) return; // The engine has already processed --rm.
+      if (image && !relay && child.exitCode === 0) return; // The engine has already processed --rm.
       try {
         if (launchBeganAt !== undefined && launchEndedAt !== undefined) {
           // npm's Windows command wrapper and its native descendants can share the stdout pipe.
@@ -1223,32 +1206,17 @@ function prepareAntigravityConfig(argv: readonly string[], options: Pick<SpawnOp
   }
 }
 
-async function ensureContainerImage(image: string, engine: string[], engineEnv?: Record<string, string>): Promise<{ pinned: string; launch: string }> {
-  const inspect = async (reference: string) => runCommand(
-    [...engine, "image", "inspect", "--format", "{{.Id}}", reference],
-    { timeoutMs: 60_000, env: engineEnv },
-  );
-  const expected = image.slice(image.indexOf("@") + 1).replace(/^sha256:/i, "").toLowerCase();
-  const present = await inspect(image);
-  if (present.exitCode === 0 && present.stdout.length > 0) return { pinned: image, launch: image };
-  const tag = image.includes("@") ? image.slice(0, image.indexOf("@")) : image;
-  if (tag !== image) {
-    const localTag = await inspect(tag);
-    const localId = new TextDecoder().decode(localTag.stdout).trim().replace(/^sha256:/i, "").toLowerCase();
-    if (localTag.exitCode === 0 && localId === expected) return { pinned: image, launch: tag };
+async function ensureContainerImage(image: string, engine: string[], env: Record<string, string>, pull: boolean): Promise<string> {
+  try {
+    return await resolveContainerImage((args, options) => runCommand([...engine, ...args], { ...options, env, inheritEnv: false }), image,
+      { pull, dockerhubMirror: getActivePlatformSettings().runtime.dockerhubMirror });
+  } catch (error) {
+    if (error instanceof PodmanError) {
+      if (error.code === "IMAGE_DIGEST_MISMATCH") throw new Error(`Harness image digest verification failed: ${image}`, { cause: error });
+      if (error.code === "IMAGE_NOT_FOUND" || error.code === "IMAGE_PULL_FAILED") throw new Error(`Harness image is unavailable: ${image}`, { cause: error });
+    }
+    throw error;
   }
-
-  const candidate = await resolveDockerHubImage(image);
-  const pulled = await runCommand([...engine, "pull", candidate], { timeoutMs: 10 * 60_000, env: engineEnv });
-  if (pulled.exitCode !== 0) {
-    throw new Error(`Harness image is unavailable: ${image}`);
-  }
-  const resolved = await inspect(candidate);
-  const id = new TextDecoder().decode(resolved.stdout).trim().replace(/^sha256:/i, "").toLowerCase();
-  if (resolved.exitCode !== 0 || id !== expected) {
-    throw new Error(`Harness image digest verification failed: ${image}`);
-  }
-  return { pinned: image, launch: candidate };
 }
 
 export function resolveOfficialHarness(runtime: string): HarnessDefinition | undefined {

@@ -275,6 +275,8 @@ Bun 的底层容器入口保留 `egressNetwork` 和代理环境变量配置。Re
 
 `open` 把解析结果放进 `spec.image` 再调用 `build_run_argv`。因此本地测试镜像写成 `mao-test/tool@sha256:<image ID>` 时，实际跑的是镜像 ID。
 
+Bun 的工位与官方 Harness 从当前容器引擎读取 manifest digest 和镜像 ID，校验与请求摘要对应后以完整镜像 ID 启动，并禁用启动时拉取。历史本地镜像 ID 固定引用仍可解析。Podman 对 `localhost/mao-managed/foreman-*` 的已验证镜像保留摘要命名的本地标签，所以更新 `:acp` 不会使旧版本成为无标签镜像。Kiri 的 Docker 兼容镜像库没有本地构建的 manifest digest 时，受管构建使用完整镜像 ID 固定内容。
+
 ### 5.4 工作区卷
 
 Docker 的命名卷在**第一次**挂到镜像里已有内容的路径时，会把镜像该路径的内容复制进卷。之后同一个卷再挂，不再覆盖。这就是 resume 能接着用工作区的原因。

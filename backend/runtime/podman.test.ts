@@ -9,6 +9,8 @@ const ok = (stdout = "", stderr = ""): CommandResult => ({
   stdout: new TextEncoder().encode(stdout),
   stderr: new TextEncoder().encode(stderr),
 });
+const missing = () => ({ ...ok("", "missing"), exitCode: 1 });
+const inspect = (id: string, digest?: string, tags?: string[]) => ok(JSON.stringify({ Id: id, Digest: digest, RepoTags: tags }));
 
 const spec: SandboxSpec = {
   name: "mao-job-1-1",
@@ -141,27 +143,82 @@ describe("PodmanProvider", () => {
   test("reuses a locally available digest-pinned image without pulling", async () => {
     const calls: string[][] = [];
     const image = `registry.example/worker@sha256:${"c".repeat(64)}`;
+    const id = `sha256:${"d".repeat(64)}`;
     const provider = new PodmanProvider({ executable: "podman-test", runner: async (argv) => {
       calls.push(argv);
-      return ok(`sha256:${"d".repeat(64)}`);
+      return inspect(id, image.split("@")[1]);
     } });
 
-    await expect(provider.ensureImage(image)).resolves.toBe(image);
-    expect(calls).toEqual([["podman-test", "image", "inspect", "--format", "{{.Id}}", image]]);
+    await expect(provider.ensureImage(image)).resolves.toBe(id);
+    expect(calls).toEqual([["podman-test", "image", "inspect", "--format", "{{json .}}", image]]);
   });
 
-  test("pulls a missing digest-pinned image and verifies it is inspectable", async () => {
+  test("pulls a missing pinned image and checks the manifest independently of its image ID", async () => {
     const calls: string[][] = [];
     const image = `registry.example/worker@sha256:${"e".repeat(64)}`;
+    const id = `sha256:${"f".repeat(64)}`;
+    let pulled = false;
+    let manifest = image.split("@")[1];
     const provider = new PodmanProvider({ executable: "podman-test", runner: async (argv) => {
       calls.push(argv);
-      if (argv[1] === "image" && calls.filter((entry) => entry[1] === "image").length <= 2) return { ...ok("", "missing"), exitCode: 1 };
-      if (argv[1] === "pull") return ok("pulled");
-      return ok(`sha256:${"e".repeat(64)}`);
+      if (argv[1] === "pull") { pulled = true; return ok(); }
+      return pulled ? inspect(id, manifest) : missing();
     } });
 
-    await expect(provider.ensureImage(image)).resolves.toBe(image);
+    await expect(provider.ensureImage(image)).resolves.toBe(id);
     expect(calls.map((argv) => argv.slice(1, 3))).toEqual([["image", "inspect"], ["image", "inspect"], ["pull", image], ["image", "inspect"]]);
+    pulled = false;
+    manifest = id;
+    await expect(provider.ensureImage(image)).rejects.toMatchObject({ code: "IMAGE_DIGEST_MISMATCH" });
+  });
+
+  test("keeps a detached managed manifest and a legacy ID pinned after its old tag moves", async () => {
+    const calls: string[][] = [];
+    const tag = "localhost/mao-managed/foreman-codex:acp";
+    const digest = `sha256:${"a".repeat(64)}`;
+    const oldId = `sha256:${"b".repeat(64)}`;
+    const newId = `sha256:${"c".repeat(64)}`;
+    const tags: string[] = [];
+    const alias = `localhost/mao-managed/foreman-codex:sha256-${"a".repeat(64)}`;
+    const provider = new PodmanProvider({ runner: async (argv) => {
+      calls.push(argv.slice(1));
+      if (argv[1] === "run") return ok();
+      if (argv[1] === "tag" && argv[2] === oldId) { tags.push(argv[3]); return ok(); }
+      if (argv[2] === "ls" && argv.includes(`digest=${digest}`)) return ok(oldId);
+      if (argv.at(-1) === oldId || tags.includes(argv.at(-1)!)) return inspect(oldId, digest, tags);
+      if (argv.at(-1) === tag) return inspect(newId, newId);
+      return missing();
+    } });
+
+    const pin = `localhost/mao-managed/foreman-codex@${digest}`;
+    await expect(provider.ensureImage(pin)).resolves.toBe(oldId);
+    await expect(provider.findLocalImageWithExecutable(`${tag}@${oldId}`, "codex-acp")).resolves.toBe(pin);
+    expect(calls.at(-1)).toContain(oldId);
+    expect(calls.at(-1)).toContain("--pull=never");
+    expect(tags).toEqual([alias]);
+    await expect(provider.ensureImage(`${tag}@sha256:${"d".repeat(64)}`)).rejects.toMatchObject({ code: "IMAGE_NOT_FOUND" });
+    expect(calls.some((args) => args[0] === "pull" || args.at(-1) === tag)).toBe(false);
+  });
+
+  test("records the manifest of the built image even if the tag is reassigned", async () => {
+    const calls: string[][] = [];
+    const tag = "localhost/mao-managed/foreman-codex:acp";
+    const id = `sha256:${"b".repeat(64)}`;
+    const digest = `sha256:${"c".repeat(64)}`;
+    const alias = `localhost/mao-managed/foreman-codex:sha256-${"c".repeat(64)}`;
+    const provider = new PodmanProvider({ runner: async (argv) => {
+      calls.push(argv.slice(1));
+      if (argv[1] === "info") return ok(JSON.stringify({ host: { security: { rootless: true } } }));
+      if (argv[1] === "build") return ok(id);
+      if (argv[1] === "tag") return ok();
+      if (argv.at(-1) === id) return inspect(id, digest);
+      if (argv.at(-1) === alias) return inspect(id, digest, [alias]);
+      return missing();
+    } });
+    await expect(provider.buildImage("/fixture", tag)).resolves.toBe(`localhost/mao-managed/foreman-codex@${digest}`);
+    expect(calls.slice(-3)).toEqual([
+      ["image", "inspect", "--format", "{{json .}}", id], ["tag", id, alias], ["image", "inspect", "--format", "{{json .}}", alias],
+    ]);
   });
 
   test("exec writes stdout and stderr through the provider", async () => {
@@ -172,7 +229,7 @@ describe("PodmanProvider", () => {
       runner: async (argv) => {
         calls.push(argv);
         if (argv.includes("info")) return ok(JSON.stringify({ host: { security: { rootless: true } } }));
-        if (argv.includes("inspect")) return ok(`sha256:${"b".repeat(64)}`);
+        if (argv.includes("inspect")) return inspect(`sha256:${"b".repeat(64)}`, `sha256:${"b".repeat(64)}`);
         if (argv.includes("exec")) clock.advance(0.125);
         return ok("out", "err");
       },
@@ -199,7 +256,7 @@ describe("PodmanProvider", () => {
     const provider = new PodmanProvider({ executable: "podman-test", runner: async (argv, options) => {
       calls.push(argv.slice(1));
       if (argv[1] === "info") return ok(JSON.stringify({ host: { security: { rootless: true } } }));
-      if (argv[1] === "image") return ok(`sha256:${"a".repeat(64)}`);
+      if (argv[1] === "image") return inspect(`sha256:${"a".repeat(64)}`, spec.image.split("@")[1]);
       if (argv[1] === "exec") return runCommand([Bun.argv[0], "-e", "console.log('stdout ready'); console.error('stderr ready'); setInterval(() => {}, 1000)"], options);
       return ok();
     } });
@@ -238,7 +295,7 @@ describe("PodmanProvider", () => {
     let cleanupAttempts = 0;
     const provider = new PodmanProvider({ executable: "podman-test", runner: async (argv) => {
       if (argv[1] === "info") return ok(JSON.stringify({ host: { security: { rootless: true } } }));
-      if (argv[1] === "image") return ok(`sha256:${"a".repeat(64)}`);
+      if (argv[1] === "image") return inspect(`sha256:${"a".repeat(64)}`, spec.image.split("@")[1]);
       if (argv[1] === "exec") throw new PodmanError("PODMAN_TIMEOUT", "Command timed out");
       if (argv[1] === "rm" && ++cleanupAttempts === 2) return { ...ok("", "engine unavailable"), exitCode: 1 };
       return ok();

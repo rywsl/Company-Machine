@@ -7,6 +7,8 @@ import { harnessEgressPlan } from "../src/harness-sandbox";
 import { AcpTransport, decodeAcpLine } from "../src/acp";
 import type { HarnessEvent, HarnessSession } from "../src/harness";
 import { writePlatformContract } from "../src/platform-contract";
+import { setActivePlatformSettingsOverride } from "../src/platform-settings";
+import { selectedContainerClient, selectedContainerProvider } from "../runtime/selected";
 
 const acpRequest = { task: "构建项目", contract: "你是厂长", model: "kimi", cwd: "/workspace" };
 const acpDefinition = officialHarness("kimi-code")!;
@@ -245,6 +247,51 @@ test("keeps CLI containers non-interactive while preserving ACP stdin", () => {
   expect(cli.command).not.toContain("-i");
   const acp = harnessProcessCommand(["codex-acp"], { containerImage: image, network: "bridge", stdin: "pipe", trustedForeman: true, env: {} });
   expect(acp.command).toContain("-i");
+});
+
+test("launches a verified container image ID with pulling disabled and Operator isolation intact", () => {
+  const image = "registry.example/operator@sha256:" + "a".repeat(64);
+  const imageId = "sha256:" + "b".repeat(64);
+  const { command } = harnessProcessCommand(["codex-acp"], {
+    containerImage: image, containerImageLaunch: imageId, network: "none", env: {}, stdin: "pipe",
+  });
+  expect(command.slice(-2)).toEqual([imageId, "codex-acp"]);
+  expect(command).toContain("--pull=never");
+  expect(command[command.indexOf("--network") + 1]).toBe("none");
+  expect(command[command.indexOf("--cap-drop") + 1]).toBe("ALL");
+  expect(command).toContain("--read-only");
+});
+
+test("uses the saved runtime client and connection for Harness startup and mount checks", () => {
+  const image = "registry.example/harness@sha256:" + "a".repeat(64);
+  const config = { MAO_CONTAINER_RUNTIME: process.env.MAO_CONTAINER_RUNTIME, CONTAINER_CONNECTION: process.env.CONTAINER_CONNECTION };
+  const launch = () => harnessProcessCommand(["codex-acp"], { containerImage: image, network: "none", env: {} });
+  try {
+    process.env.MAO_CONTAINER_RUNTIME = "podman";
+    const socket = "/run/mao-engine/docker.sock";
+    setActivePlatformSettingsOverride({ runtime: { provider: "kiri", kiriMode: "linux-socket", kiriSocket: socket } });
+    const client = selectedContainerClient();
+    expect(client.kind).toBe("kiri");
+    if (process.platform === "win32") expect(client.env.KIRI_SOCKET).toBe(socket);
+    else expect(client.argv).toContain(`unix://${socket}`);
+    expect(launch().command.slice(0, client.argv.length + 1)).toEqual([...client.argv, "run"]);
+    expect(selectedContainerProvider().buildRunArgv({ name: "fixture", image, mounts: [] }).slice(0, client.argv.length + 1)).toEqual([...client.argv, "run"]);
+
+    process.env.MAO_CONTAINER_RUNTIME = "kiri";
+    process.env.CONTAINER_CONNECTION = "remote-fixture";
+    setActivePlatformSettingsOverride({ runtime: { provider: "podman", podmanExecutable: "podman-configured-fixture" } });
+    const { command, env } = launch();
+    expect(command.slice(0, 2)).toEqual(["podman-configured-fixture", "run"]);
+    expect(env.CONTAINER_CONNECTION).toBe("remote-fixture");
+    expect(command).not.toContain("CONTAINER_CONNECTION");
+    expect(supportsContainerMounts()).toBe(false);
+  } finally {
+    setActivePlatformSettingsOverride({});
+    for (const [key, value] of Object.entries(config)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
 });
 
 test("compiles an approved Operator sandbox grant into container flags and a tool manifest", async () => {
