@@ -48,6 +48,11 @@ type MountedFile = ArtifactFileGrant & { containerPath: string; localPath?: stri
 
 type ScriptOperator = { source: string; language: "javascript" };
 
+export function operatorRecordType(value: unknown): "artifact" | "material" | undefined {
+  if (value === undefined) return "material";
+  return value === "artifact" || value === "material" ? value : undefined;
+}
+
 function scriptOperator(unit: BusinessUnit): ScriptOperator | undefined {
   if (unit.metadata.operator_mode !== "script") return undefined;
   const script = unit.metadata.script && typeof unit.metadata.script === "object" && !Array.isArray(unit.metadata.script)
@@ -61,11 +66,13 @@ function scriptRecord(value: unknown, projectId: string, unit: BusinessUnit): Ar
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   const item = value as Record<string, unknown>;
   if (item.type !== undefined && item.type !== "mao.record") return undefined;
+  const recordType = operatorRecordType(item.record_type);
+  if (!recordType) return undefined;
   if (typeof item.kind !== "string" || typeof item.ref !== "string" || typeof item.summary !== "string" || !item.summary.trim()) return undefined;
   if (item.files !== undefined && (!Array.isArray(item.files) || item.files.some((file) => !file || typeof file !== "object" || Array.isArray(file) || typeof (file as Record<string, unknown>).ref !== "string"))) return undefined;
   return {
     projectId,
-    recordType: item.record_type === "artifact" ? "artifact" : "material",
+    recordType,
     kind: item.kind,
     ref: item.ref,
     title: typeof item.title === "string" ? item.title : undefined,
@@ -636,7 +643,7 @@ export class OperatorCoordinator {
       }
       const secretValues = Object.values(credentials);
       let failed = false;
-      let transportFailure: string | undefined;
+      let failureReason: string | undefined;
       let finished = false;
       let recordsProduced = false;
       for await (const emitted of turn.events(session)) {
@@ -650,6 +657,7 @@ export class OperatorCoordinator {
           const draft = this.recordFromEvent(event, unit.projectId, unit, definition.id);
           if (!draft) {
             failed = true;
+            failureReason = "official-harness-produced-invalid-record";
           } else {
             recordsProduced = true;
             if (upstreamRefs.length) draft.lineage = [...new Set([...(draft.lineage ?? []), ...upstreamRefs])];
@@ -720,7 +728,7 @@ export class OperatorCoordinator {
         this.options.events.publish(`operator.session.${event.type}`, payload);
         if (event.type === "session.failed" || harnessEventOfficialFailure(event) || harnessEventTransportFailure(event)) {
           failed = true;
-          transportFailure = harnessFailurePayload(event);
+          failureReason = harnessFailurePayload(event);
         }
         if (harnessEventTerminal(event) && !harnessEventTransportFailure(event)) finished = true;
       }
@@ -785,7 +793,7 @@ export class OperatorCoordinator {
         for (const event of saved.events) this.options.events.notifyCommitted(event);
         completed = saved.completed;
       } else {
-        const error = failed ? transportFailure ?? (recordsProduced ? "official-harness-failed" : "official-harness-produced-no-record") : undefined;
+        const error = failed ? failureReason ?? (recordsProduced ? "official-harness-failed" : "official-harness-produced-no-record") : undefined;
         completed = this.options.store.completeUnitRun(unitRun.id, failed ? "failed" : "completed", [...outputIds], error, owner.token);
       }
       if (completed) {
@@ -930,6 +938,8 @@ export class OperatorCoordinator {
   private recordFromEvent(event: HarnessEvent, projectId: string, unit: { id: string; machineRef?: string }, harness: string): ArtifactDraft | undefined {
     const metadata = event.metadata && typeof event.metadata === "object" ? event.metadata as Record<string, unknown> : {};
     const value = metadata.record && typeof metadata.record === "object" ? metadata.record as Record<string, unknown> : metadata;
+    const recordType = operatorRecordType(value.record_type);
+    if (!recordType) return undefined;
     if (typeof value.kind !== "string" || typeof value.ref !== "string"
       || (typeof value.title !== "string" && typeof value.description !== "string" && typeof value.summary !== "string")) return undefined;
     if (value.schema !== undefined && value.schema !== "mao.business-record/1") return undefined;
@@ -940,7 +950,7 @@ export class OperatorCoordinator {
     })) return undefined;
     return {
       projectId,
-      recordType: value.record_type === "artifact" ? "artifact" : "material",
+      recordType,
       kind: value.kind,
       ref: value.ref,
       title: typeof value.title === "string" ? value.title : undefined,

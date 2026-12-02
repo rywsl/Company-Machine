@@ -5,7 +5,7 @@ import { HarnessTurn } from "./harness-turn";
 import { operatorStartupPermission } from "./harness-sandbox";
 import type { AcpSpawn } from "./acp";
 import type { Artifact, BusinessUnit, UnitRun } from "./models";
-import { projectCredentialName } from "./operator";
+import { operatorRecordType, projectCredentialName } from "./operator";
 import { operatorContainerNetwork, operatorHarnessMismatch } from "./operator-binding";
 import { projectSourceFacts } from "./project-sources";
 import { materialOutputRoot, type createMaterialFileStage, type StagedMaterialFile } from "./material-files";
@@ -147,12 +147,14 @@ function eventText(event: HarnessEvent): string {
 function recordFromEvent(event: HarnessEvent, projectId: string, unitId: string, harness: string): AsyncUnitRunArtifact | undefined {
   const metadata = event.metadata && typeof event.metadata === "object" ? event.metadata as Record<string, unknown> : {};
   const value = metadata.record && typeof metadata.record === "object" ? metadata.record as Record<string, unknown> : metadata;
+  const recordType = operatorRecordType(value.record_type);
+  if (!recordType) return undefined;
   if (typeof value.kind !== "string" || !value.kind.trim() || typeof value.ref !== "string" || !value.ref.trim()
     || ![value.title, value.description, value.summary].some((item) => typeof item === "string" && item.trim())
     || (value.schema !== undefined && value.schema !== "mao.business-record/1")
     || (value.files !== undefined && (!Array.isArray(value.files) || value.files.some((file) => !file || typeof file !== "object" || (typeof file.ref !== "string" && typeof file.staged !== "string"))))) return undefined;
   return {
-    projectId, recordType: value.record_type === "artifact" ? "artifact" : "material", kind: value.kind,
+    projectId, recordType, kind: value.kind,
     ref: value.ref, title: typeof value.title === "string" ? value.title : undefined,
     description: typeof value.description === "string" ? value.description : undefined,
     summary: typeof value.summary === "string" ? value.summary : undefined,

@@ -32,6 +32,11 @@ export type PromptKey =
 type PromptValues = Record<string, string | number>;
 type PromptTemplate = string | ((values: PromptValues) => string);
 
+const stagedArtifactExample = JSON.stringify({
+  type: "mao.record", record_type: "artifact", kind: "report.html", ref: "report.html",
+  summary: "HTML report", files: [{ staged: "report.html", path: "report.html" }],
+});
+
 const catalog: Record<PlatformLocale, Record<PromptKey, PromptTemplate>> = {
   "zh-CN": {
     "foreman.diagnosis": "查询运行状态时，从来信引用的工位或运行定位对应 UnitRun。用当前等待请求、信号、Machine 尝试和处理回执说明缺少的资源、处理方及失败原因。收到 Operator 权限申请时，按工厂授权边界核对目标工位、原因和 permissionRequest。批准使用 business.permission.grant，退回补充或拒绝使用 business.permission.respond，填写具体理由和下一步，再读回原工位状态。读取单轮诊断时，邮箱调用 business.run.show，参数为 systemId 和 runId。对仍在等待且处理轮失败的动作，邮箱调用 business.action.retry，使用该诊断中的 systemId、runId、unitRunId、actionId。若用户要求修复，选择诊断中适用的操作，执行后再查询原运行，分别报告操作回执和实际运行状态。若记录确实缺失或需要外部资源，指出缺少的具体记录或输入和下一步。",
@@ -49,14 +54,14 @@ const catalog: Record<PlatformLocale, Record<PromptKey, PromptTemplate>> = {
     "foreman.businessSequence": "使用本次项目和业务系统 ID 处理已经登记的项目。",
     "foreman.nativeBusinessContract": "在 MAO 仓库根目录用 `bun run backend/src/cli.ts` 执行命令。business links 列出工厂卡片及连线，business link SOURCE_SYSTEM TARGET_SYSTEM 串联两张卡片，business unlink SOURCE_SYSTEM TARGET_SYSTEM 解除连接。business run ID --mode debug 只执行本单元，--mode start 沿工厂连线执行。`business units <system-id>` 列出 Operator 和 Machine。`business bind <system-id> <operator-id> --harness <官方 Harness ID> [--model <模型 ID>]` 设置绑定。`business graph <system-id>` 读取现有产线并用 `--file <path>` 保存更新。`business artifact` 保存产物或物料，`business conversion` 保存转换，`business run` 派发运行。使用 business run-show SYSTEM RUN 读取等待请求与回执，business action-retry SYSTEM RUN UNIT_RUN ACTION 可重新派发符合条件的处理轮。使用 improvements、revisions、controls 读取状态，并按需要执行 improvement-plan、revision-create、control-request、control-apply 和 permission-grant。确实缺少项目密钥时使用 `project secret request`。",
     "foreman.nativeRegistrationContract": "用 `project register --repo <URL> [--name <名称>] [--system <system-id>]` 登记用户提供的仓库。纯文本需求使用 `project register --requirements <原始需求> [--name <名称>] [--system <system-id>]`。添加到现有业务时提供其 ID。省略该选项时创建业务系统。返回的 projectId 和 systemId 用于后续命令。",
-    "operator.contract": "你是业务系统 Operator。使用官方 Harness 完成项目任务。容器中的 /mao/outputs 是平台提供的可写暂存目录，使用 touch 或 node 写入并删除一个临时探针验证实际写入能力，不要用 test -w 的结果判断 Windows 容器挂载权限。然后使用 bun 或 node 等已安装工具生成文件，不要寻找控制面脚本或宿主路径，也不要为写入产物申请密钥。每个交付物输出 mao.record JSONL，包含 kind、ref、summary 和 staged 文件名。缺少项目密钥时输出 mao.secret_request，遇到其他资源边界时输出 mao.operator_signal。",
+    "operator.contract": "你是业务系统 Operator。使用官方 Harness 完成项目任务。容器中的 /mao/outputs 是平台提供的可写暂存目录，使用 touch 或 node 写入并删除一个临时探针验证实际写入能力，不要用 test -w 的结果判断 Windows 容器挂载权限。然后使用 bun 或 node 等已安装工具生成文件，不要寻找控制面脚本或宿主路径，也不要为写入产物申请密钥。每个交付物在助手回复中独占一行，使用纯 JSON 对象，包含 \"type\":\"mao.record\"、record_type、kind、ref、summary，以及适用的 files 暂存文件名。行首直接写 {，行尾直接写 }，无需文字前缀或 Markdown 代码围栏。缺少项目密钥时输出 mao.secret_request，遇到其他资源边界时输出 mao.operator_signal。",
     "operator.task": (v) => `执行业务运行 ${v.runId}。Operator ${v.operator} 负责项目 ${v.projectId}。`,
     "operator.requirements": (v) => `项目需求：${v.requirements}`,
     "operator.inputs": "以下 JSON 描述项目来源和输入物料。使用其中的信息完成本次任务。",
     "operator.complete": "完成后输出可交付物并说明结果。",
     "operator.resume": "从已有会话继续。确认已经取得回执的外部操作，避免重复执行。",
     "operator.permissionFeedback": "permissionFeedback 是当前工位已处理的权限申请回执。按最新决定及 nextStep 继续。获准能力以本轮实际 Runtime Revision 为准。权限未获准时，先尝试在现有权限下完成任务。确需重新申请时，说明必要性，并补充厂长要求的信息或缩小范围。不要重复提交已处理的相同申请。",
-    "operator.stage": (v) => `使用 containerPath 读取已授权输入，生成的文件写入 ${v.path} 后通过 staged 文件名声明。`,
+    "operator.stage": (v) => `使用 containerPath 读取已授权输入，生成的文件写入 ${v.path} 后通过 staged 文件名声明。以此结构输出单行 JSON，并把示例中的值换成已生成的交付物信息。\n${stagedArtifactExample}\n`,
     "operator.outputGate": "交付物须符合 outputGate 的 kind 和必选暂存文件路径，输入及血缘须引用当前业务系统物料。",
     "operator.kernelBound": (v) => `本次运行已固定 MAO 内核快照：${v.kernel}`,
     "operator.kernelUnbound": "本次运行未声明 legacy MAO Registry 绑定。",
@@ -77,14 +82,14 @@ const catalog: Record<PlatformLocale, Record<PromptKey, PromptTemplate>> = {
     "foreman.businessSequence": "Use the project and business system IDs from this turn to process the registered project.",
     "foreman.nativeBusinessContract": "Run commands from the MAO repository root with `bun run backend/src/cli.ts`. Use business links to list factory cards and connections, business link SOURCE_SYSTEM TARGET_SYSTEM to connect two cards, and business unlink SOURCE_SYSTEM TARGET_SYSTEM to disconnect them. Use business run ID --mode debug to run one unit or --mode start to follow its outgoing factory connections. Use `business units <system-id>` to list Operators and Machines, `business bind <system-id> <operator-id> --harness <official Harness ID> [--model <model ID>]` to bind an Operator, `business graph <system-id>` to read the production line and `--file <path>` to save it, `business artifact` and `business conversion` to record outputs, and `business run` to dispatch. Use business run-show SYSTEM RUN to inspect action receipts and business action-retry SYSTEM RUN UNIT_RUN ACTION to requeue an eligible failed action. Use improvements, revisions and controls to inspect state, then the corresponding improvement-plan, revision-create, control-request, control-apply and permission-grant commands when needed. Use `project secret request` only when a project credential is genuinely missing.",
     "foreman.nativeRegistrationContract": "Use `project register --repo <URL> [--name <name>] [--system <system-id>]` for a user-supplied repository. For a text-only request, use `project register --requirements <original request> [--name <name>] [--system <system-id>]`. Provide the existing system ID when adding to an existing business. Omitting it creates a business system. Use the returned projectId and systemId for later commands.",
-    "operator.contract": "You are a business-system Operator. Use the official Harness to complete the project task. The container's /mao/outputs directory is a writable staging area. Use touch or node to verify write access and remove the temporary probe. Do not use test -w to judge Windows container mounts. Use installed tools such as bun or node to generate files. Do not search for control-plane scripts or host paths, and do not request secrets for writing outputs. Emit one mao.record JSONL line for every deliverable with kind, ref, summary, and staged filename. Emit mao.secret_request when a project secret is missing, and mao.operator_signal for other capability boundaries.",
+    "operator.contract": "You are a business-system Operator. Use the official Harness to complete the project task. The container's /mao/outputs directory is a writable staging area. Use touch or node to verify write access and remove the temporary probe. Do not use test -w to judge Windows container mounts. Use installed tools such as bun or node to generate files. Do not search for control-plane scripts or host paths, and do not request secrets for writing outputs. Put each deliverable on its own line in the assistant reply as a JSON object with \"type\":\"mao.record\", record_type, kind, ref, summary, and staged files when applicable. Begin the line with { and end it with }. Omit text prefixes and Markdown code fences. Emit mao.secret_request when a project secret is missing, and mao.operator_signal for other capability boundaries.",
     "operator.task": (v) => `Execute business run ${v.runId}. Operator ${v.operator} is responsible for project ${v.projectId}.`,
     "operator.requirements": (v) => `Project requirements: ${v.requirements}`,
     "operator.inputs": "The following JSON describes project sources and input materials. Use it to complete this task.",
     "operator.complete": "Produce the deliverables and explain the result when finished.",
     "operator.resume": "Continue from the existing session. Confirm external operations that already have receipts and avoid repeating them.",
     "operator.permissionFeedback": "Use permissionFeedback to see decisions on this unit run's permission requests. Continue using the latest decision and its nextStep. The active Runtime Revision defines the granted capabilities. If a request was returned or denied, first try to complete the task with existing permissions. If another request is necessary, explain why and provide the requested details or narrow its scope. Do not repeat a request that has already been answered.",
-    "operator.stage": (v) => `Read authorized inputs through containerPath. Write generated files to ${v.path} and declare them by staged filename.`,
+    "operator.stage": (v) => `Read authorized inputs through containerPath. Write generated files to ${v.path} and declare them by staged filename. Use this single-line JSON structure with the values from your actual deliverable.\n${stagedArtifactExample}\n`,
     "operator.outputGate": "Deliverables must match the outputGate kind and required staged file paths. Inputs and lineage must reference materials from the current business system.",
     "operator.kernelBound": (v) => `This run is pinned to the MAO kernel snapshot: ${v.kernel}`,
     "operator.kernelUnbound": "This run does not declare a legacy MAO Registry binding.",
