@@ -13,8 +13,12 @@ export function isTestFixtureForemanImage(image: string | undefined): boolean {
 }
 
 export function needsManagedImageUpgrade(runtime: string, image?: string, verification?: unknown) {
-  if (image) return isTestFixtureForemanImage(image) || image.startsWith("localhost/mao-managed/foreman-" + runtime + ":latest@");
   const reason = (verification as { reason?: unknown } | undefined)?.reason;
+  if (image) {
+    const repository = `localhost/mao-managed/foreman-${runtime}`;
+    return isTestFixtureForemanImage(image) || image.startsWith(`${repository}:latest@`)
+      || (image.startsWith(`${repository}@`) && reason === "平台自动选择本机已安装的固定摘要镜像");
+  }
   return typeof reason === "string" && /平台自动(?:回退到|使用)本机官方 Harness/.test(reason);
 }
 
@@ -80,17 +84,21 @@ export function ensureManagedForemanImage(provider: ContainerProvider, runtime: 
   const deploy = join(harnessControlPlaneRoot, "deploy");
   const sources = packageSources();
   const buildImage = provider.buildImage.bind(provider);
+  const tag = managedForemanImageCandidate(runtime)!;
+  const executable = definition.acpExecutable ?? definition.executable;
   const base = "docker.io/oven/bun@sha256:3aa040e5445efa09d75bb428a64ba50db13e2b3ac9b6b0c7f145615f62b2ee18";
   const build = (async () => {
+    const installed = await provider.findLocalImageWithExecutable?.(tag, executable);
+    if (installed) return installed;
     const preferred = await resolveDockerHubImage(base);
     const candidates = new Set([preferred, base, mirrorImageReference(base, "docker.1panel.live")!]);
     let lastError: unknown;
     for (const image of candidates) {
       try {
-        return await buildImage(deploy, managedForemanImageCandidate(runtime)!, {
+        return await buildImage(deploy, tag, {
           BASE_IMAGE: image,
           HARNESS_RUNTIME: runtime,
-          HARNESS_EXECUTABLE: definition.acpExecutable ?? definition.executable,
+          HARNESS_EXECUTABLE: executable,
           HARNESS_NPM_REGISTRY: sources[0],
         }, join(deploy, "mao-foreman.Containerfile"));
       } catch (error) { lastError = error; }

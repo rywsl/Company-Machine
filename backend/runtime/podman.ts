@@ -97,6 +97,7 @@ export type ContainerProvider = {
   ensureReady(): Promise<RuntimeHealth>;
   resolveImage(image: string): Promise<string>;
   ensureImage?(image: string): Promise<string>;
+  findLocalImageWithExecutable?(tag: string, executable: string): Promise<string | undefined>;
   buildImage?(context: string, tag: string, args?: Record<string, string>, containerfile?: string): Promise<string>;
   prepareInjectVolume(image: string, volume: string): Promise<void>;
   open(spec: SandboxSpec): Promise<Sandbox>;
@@ -432,6 +433,17 @@ export class PodmanProvider implements ContainerProvider {
     const actual = resolved?.includes("@") ? resolved.slice(resolved.indexOf("@") + 1).toLowerCase() : resolved?.toLowerCase();
     if (!resolved || (actual && actual !== expected)) throw new PodmanError("IMAGE_DIGEST_MISMATCH", `Image digest verification failed in ${this.name}`, { image, candidate, actual });
     return candidate;
+  }
+
+  async findLocalImageWithExecutable(tag: string, executable: string): Promise<string | undefined> {
+    const inspected = await this.run(this.command("image", "inspect", "--format", "{{.Id}}", tag), { timeoutMs: 10_000 });
+    const digest = parseImageId(text(inspected.stdout));
+    if (inspected.exitCode !== 0 || !digest) return undefined;
+    const checked = await this.run(this.command(
+      "run", "--rm", "--pull=never", "--network", "none", "--entrypoint", "/bin/sh", digest,
+      "-c", 'command -v "$1"', "sh", executable,
+    ), { timeoutMs: 15_000 });
+    return checked.exitCode === 0 ? `${tag}@${digest}` : undefined;
   }
 
   async buildImage(context: string, tag: string, args: Record<string, string> = {}, containerfile?: string): Promise<string> {
