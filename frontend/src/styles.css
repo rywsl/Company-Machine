@@ -1201,7 +1201,6 @@ button:disabled {
 .factory-compose-page .compose-body {
   flex: 1;
   height: auto;
-  min-height: calc(100vh - 122px);
   border-right: 0;
   border-left: 0;
   border-radius: 0;
@@ -1320,8 +1319,12 @@ button:disabled {
   flex: 1;
   min-height: 0;
 }
-.flow-shell > .empty-state {
-  height: 100%;
+.canvas-empty-state {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
 }
 .react-flow,
 .react-flow__background {
@@ -1378,6 +1381,18 @@ button:disabled {
 }
 .legend-line.condition {
   background: var(--violet);
+}
+.legend-line.factory-trigger {
+  position: relative;
+}
+.legend-line.factory-trigger::after {
+  content: "";
+  position: absolute;
+  right: 0;
+  top: 50%;
+  border-block: 3px solid transparent;
+  border-left: 5px solid var(--blue);
+  transform: translateY(-50%);
 }
 
 /* Graph Nodes */
@@ -1949,6 +1964,13 @@ button:disabled {
 .filter-pill-group {
   display: flex;
   gap: 6px;
+}
+.factory-run-filters {
+  flex-wrap: wrap;
+}
+.factory-run-filters .chip-button {
+  font-size: 12px;
+  padding: 6px 12px;
 }
 .talk-form {
   position: relative;
@@ -3059,30 +3081,102 @@ button:disabled {
   font: 9px var(--mono);
 }
 .business-runs-panel {
-  padding: 16px 20px;
+  padding: 12px 16px;
   flex: 0 0 auto;
+  container-type: inline-size;
 }
 .business-runs-panel.is-expanded {
   display: flex;
   flex-direction: column;
-  flex-basis: calc(100vh / 3);
-  flex-basis: calc(100dvh / 3);
-  height: calc(100vh / 3);
-  height: calc(100dvh / 3);
+  flex-basis: max(220px, calc(100vh / 3));
+  flex-basis: max(220px, calc(100dvh / 3));
+  height: max(220px, calc(100vh / 3));
+  height: max(220px, calc(100dvh / 3));
   min-height: 0;
 }
 .business-runs-panel > .panel-head {
   flex: 0 0 auto;
+  flex-wrap: wrap;
+  gap: 8px 12px;
 }
-.business-runs-panel > .panel-head .secondary-button {
+.business-run-launch {
+  margin-inline-start: auto;
+}
+.business-run-launch button {
   white-space: nowrap;
 }
-.business-runs-content {
-  flex: 1 1 auto;
+.business-run-launch .primary-button {
+  width: auto;
+  margin-top: 0;
+}
+.business-run-console {
+  flex: 1 1 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
   min-height: 0;
+  padding-top: 8px;
+  border-top: 1px solid var(--line-soft);
+}
+.business-run-console.has-setup {
+  grid-template-columns: minmax(12rem, 28%) minmax(0, 1fr);
+  gap: 12px;
+}
+.business-runs-content,
+.business-run-setup {
+  min-width: 0;
+  min-height: 0;
+  padding: 2px 4px;
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-gutter: stable;
+}
+.business-run-setup {
+  border-inline-end: 1px solid var(--line-soft);
+}
+@container (max-width: 43rem) {
+  .business-runs-panel > .panel-head,
+  .business-runs-panel > .panel-head .compose-actions {
+    gap: 8px;
+  }
+  .business-run-launch button {
+    padding-inline: 12px;
+  }
+  .business-run-console.has-setup {
+    display: block;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-gutter: stable;
+  }
+  .business-run-console.has-setup > * {
+    overflow: visible;
+  }
+  .business-run-setup {
+    margin-bottom: 8px;
+    padding-bottom: 8px;
+    border-inline-end: 0;
+    border-bottom: 1px solid var(--line-soft);
+  }
+}
+.business-run-parameters {
+  min-width: 0;
+  margin: 4px 0 0;
+  padding: 7px 0 4px;
+  border: 0;
+}
+.business-run-parameters legend {
+  padding: 0;
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 600;
+}
+.business-run-parameter-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr));
+  gap: 10px 12px;
+}
+.business-run-parameters small {
+  color: var(--faint);
+  font-weight: 400;
 }
 .material-input-list {
   display: grid;
@@ -3107,6 +3201,7 @@ button:disabled {
 .material-input-actions,
 .material-input-meta {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
@@ -3250,43 +3345,62 @@ button:disabled {
 .material-preview-note.bad {
   color: var(--red);
 }
-.business-run-row {
-  position: relative;
+.business-run-list,
+.runtime-groups {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
-  gap: 14px;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 14rem), 1fr));
+  gap: 8px;
+}
+.business-run-card {
+  display: grid;
+  grid-template-rows: auto auto 1fr auto;
+  align-content: start;
+  gap: 4px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line-soft);
+  border-radius: 10px;
+  background: var(--bg-surface-subtle);
+}
+.business-run-card-head {
+  display: flex;
   align-items: center;
-  padding: 26px 0 12px;
-  border-top: 1px solid var(--line-soft);
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 8px;
 }
-.business-run-actions .ask-foreman-btn {
-  position: absolute;
-  top: 5px;
-  left: 0;
+.business-run-card-head strong {
+  font-size: 12px;
 }
-.business-run-row strong,
-.business-run-row small {
-  display: block;
-}
-.business-run-row small {
-  margin-top: 3px;
+.business-run-card small {
   color: var(--faint);
   font: 10px var(--mono);
 }
+.business-run-id {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .business-run-actions {
+  grid-row: 4;
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 10px;
 }
 .runtime-observation {
-  margin-top: 14px;
-  padding-top: 14px;
+  margin-top: 10px;
+  padding-top: 8px;
   border-top: 1px solid var(--line-soft);
 }
 .runtime-group {
   display: grid;
-  gap: 6px;
-  margin-top: 12px;
+  align-content: start;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line-soft);
+  border-radius: 10px;
+  background: var(--bg-surface-subtle);
 }
 .runtime-group > strong {
   color: var(--muted);
@@ -3295,12 +3409,11 @@ button:disabled {
   text-transform: uppercase;
 }
 .runtime-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 8px 0;
+  display: grid;
+  gap: 3px;
+  padding: 6px 0;
   border-top: 1px solid var(--line-soft);
+  overflow-wrap: anywhere;
 }
 .shared-settings-card {
   margin-top: 18px;

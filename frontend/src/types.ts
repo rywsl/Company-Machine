@@ -52,7 +52,7 @@ export interface Graph {
   title: string;
   nodes: GraphNode[];
   edges: GraphEdge[];
-  metadata?: Record<string, unknown>;
+  metadata?: Record<string, unknown> & { inputParameters?: BusinessRunParameter[] };
 }
 
 export interface EventRecord {
@@ -67,6 +67,19 @@ export interface EventRecord {
 }
 
 export type BusinessRunStatus = "queued" | "running" | "completed" | "failed" | "cancelled" | string;
+export type BusinessRunMode = "debug" | "start";
+export type BusinessRunParameterValue = string | number | boolean;
+export interface BusinessRunParameter {
+  key: string;
+  label: string;
+  type: "string" | "date" | "integer" | "number" | "boolean";
+  required: boolean;
+  minLength?: number;
+  maxLength?: number;
+  minimum?: number;
+  maximum?: number;
+  choices?: BusinessRunParameterValue[];
+}
 export type UnitRunStatus = "queued" | "running" | "waiting_resources" | "completed" | "failed" | "blocked" | string;
 
 export interface UnitRun {
@@ -94,6 +107,17 @@ export interface BusinessRun {
 }
 
 export type BusinessRunSummary = Omit<BusinessRun, "units"> & { units?: UnitRun[] };
+
+export interface RunInputCandidate {
+  ref: string;
+  title: string;
+  kind: string;
+  record_type: "artifact" | "material";
+  created_at: string;
+  source_system_id: string;
+  source_system_name: string;
+  asset: AssetRecord;
+}
 
 export interface StreamEvent {
   id?: string;

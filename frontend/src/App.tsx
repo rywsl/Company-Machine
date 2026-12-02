@@ -5,6 +5,7 @@ import {
   Background,
   Controls,
   Handle,
+  MarkerType,
   Position,
   ReactFlow,
   type Edge,
@@ -33,6 +34,7 @@ import {
   getGraph,
   getLogs,
   getLogsPage,
+  getRunInputCandidates,
   getTalk,
   markProjectResourceReady,
   putProjectSecret,
@@ -60,11 +62,14 @@ import { SettingsPage } from "./components/SettingsPage";
 import { ReadonlyMonacoEditor } from "./components/ReadonlyMonacoEditor";
 import { WorkareaIntegrations } from "./components/WorkareaIntegrations";
 import { LoadingIndicator } from "./components/LoadingIndicator";
+import { BusinessRunParameters, readBusinessRunParameters } from "./components/BusinessRunParameters";
 import type {
   AssetPageData,
   AssetRecord,
   Bootstrap,
   BusinessRun,
+  BusinessRunMode,
+  BusinessRunParameter,
   BusinessRunSummary,
   ContextReference,
   EventRecord,
@@ -81,6 +86,7 @@ import type {
   OperatorBindingView,
   Page,
   ProjectSourceDetails,
+  RunInputCandidate,
   Scope,
   SecretRecord,
   TalkMessage,
@@ -91,6 +97,13 @@ import catBrand from "./assets/cat-brand.png";
 
 type FlowNodeData = { source: GraphNode };
 type FlowNode = Node<FlowNodeData>;
+
+const FACTORY_RUN_FILTERS = [
+  { value: "all", label: "factoryFilterAll" },
+  { value: "running", label: "factoryFilterRunning" },
+  { value: "idle", label: "factoryFilterIdle" },
+] as const;
+type FactoryRunFilter = typeof FACTORY_RUN_FILTERS[number]["value"];
 
 const LAYOUT_KEY = "mao-m18-web-layout";
 const NAV: Array<{ id: Page; key: "navDashboard" | "navCompose" | "navAssets" | "navLogs" | "navSettings"; hint: "dashboardHint" | "composeHint" | "assetsHint" | "logsHint" | "settingsHint"; glyph: string }> = [
@@ -154,6 +167,16 @@ function semanticEntries(value: Record<string, unknown> | undefined): Array<[str
     .slice(0, 12)
     .map(([key, item]) => [key.replaceAll("_", " "), display(item)]);
 }
+
+function workareaActivity(metadata: GraphNode["metadata"]): string {
+  const active = `${display(metadata?.active, "—")} 个运行中工位`;
+  return typeof metadata?.project_count === "number" ? `${active} · ${metadata.project_count} 个关联项目` : active;
+}
+
+function runningWorkstationCount(node: GraphNode): number {
+  return typeof node.metadata?.active === "number" ? node.metadata.active : 0;
+}
+
 function graphKey(graph: Graph | null): string {
   return graph ? `${graph.scope}:${graph.id}` : "factory:factory";
 }
@@ -163,7 +186,8 @@ function graphLayout(layout: LayoutState, graph: Graph): LayoutGraph {
 
 function defaultGraphPosition(graph: Graph, node: GraphNode, index: number): { x: number; y: number } {
   if (graph.scope !== "workarea" || node.type === "workarea") {
-    return { x: 80 + (index % 3) * 270, y: 80 + Math.floor(index / 3) * 150 };
+    const columnSpacing = graph.scope === "factory" ? 326 : 270;
+    return { x: 80 + (index % 3) * columnSpacing, y: 80 + Math.floor(index / 3) * 150 };
   }
 
   const groups = [...new Set(graph.nodes.filter((item) => item.type !== "workarea").map((item) => item.group || item.id))];
@@ -210,7 +234,8 @@ function edgeColor(kind: string): string {
 function makeFlowEdges(graph: Graph): Edge[] {
   const nodes = new Map(graph.nodes.map((node) => [node.id, node]));
   return graph.edges.map((edge) => {
-    const color = edgeColor(edge.kind);
+    const factoryLink = graph.scope === "factory" && edge.metadata?.factory_link === true;
+    const color = factoryLink ? "var(--blue)" : edgeColor(edge.kind);
     const sourceNode = nodes.get(edge.source);
     const targetNode = nodes.get(edge.target);
     const operatorMachineEdge = sourceNode?.type === "machine" && targetNode?.type === "operator";
@@ -221,12 +246,16 @@ function makeFlowEdges(graph: Graph): Edge[] {
       target: operatorMachineEdge ? edge.source : edge.target,
       type: directOperatorMachineEdge ? "straight" : "smoothstep",
       animated: edge.status === "running",
+      ...(factoryLink && {
+        markerEnd: { type: MarkerType.ArrowClosed, color, width: 16, height: 16, markerUnits: "userSpaceOnUse" },
+        ariaLabel: `${sourceNode?.label ?? edge.source} 完成后启动 ${targetNode?.label ?? edge.target}`,
+      }),
       label: edge.condition || undefined,
       labelStyle: { fill: "#6c7a84", fontSize: 10, fontWeight: 600 },
       labelBgStyle: { fill: "var(--bg-surface-strong)", fillOpacity: 0.96, color: "#dce4e8" },
       labelBgPadding: [6, 3],
       labelBgBorderRadius: 5,
-      style: { stroke: color, strokeWidth: edge.kind === "condition" ? 1.8 : 1.45 },
+      style: { stroke: color, strokeWidth: factoryLink || edge.kind === "condition" ? 1.8 : 1.45 },
     };
   });
 }
@@ -263,7 +292,7 @@ function GraphNodeCard({ data, selected }: NodeProps<FlowNode>): ReactElement {
           </span>
         )}
         {node.type === "machine" && <span>{display(metadata.repo ?? metadata.source_kind, "项目来源待识别")}</span>}
-        {node.type === "workarea" && <span>{display(metadata.active ?? metadata.project_count, "0")} 活跃单元</span>}
+        {node.type === "workarea" && <span>{workareaActivity(metadata)}</span>}
       </div>
       <Handle type="source" position={Position.Right} className="flow-handle" />
     </div>
@@ -600,12 +629,12 @@ function Dashboard({
   const [sendingGoal, setSendingGoal] = useState(false);
   const status = bootstrap.status ?? {};
   const runs = status.runs;
-  const active = bootstrap.dashboard?.running ?? (runs ? (runs.running ?? runs.RUNNING ?? 0) + (runs.queued ?? runs.PENDING ?? 0) : undefined);
   const completed = bootstrap.dashboard?.completed ?? (runs ? (runs.completed ?? runs.SUCCEEDED ?? 0) : undefined);
   const exceptions = bootstrap.dashboard?.exceptions ?? status.alerts?.length ?? (runs ? runs.failed ?? runs.FAILED ?? 0 : undefined);
   const secrets = bootstrap.secrets ?? [];
   const configuredSecrets = secrets.filter((item) => item.configured).length;
   const factory = bootstrap.graph.factory;
+  const runningWorkstations = factory.nodes.reduce((total, node) => total + runningWorkstationCount(node), 0);
 
   const submitGoal = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -681,13 +710,13 @@ function Dashboard({
       <div className="metric-grid">
         <MetricActionCard
           label="当前运行"
-          value={active ?? "待观测"}
-          note={active === undefined ? "后端未提供运行汇总" : active ? "运行中或排队" : "当前无运行"}
-          tone={active === undefined ? "blue" : "running"}
+          value={runningWorkstations}
+          note={runningWorkstations ? "运行中的工位" : "当前无运行"}
+          tone={runningWorkstations ? "running" : "blue"}
           onClick={onOpenRunning}
         />
         <MetricActionCard label="完成运行" value={completed ?? "待观测"} note="已完成的业务运行" tone="blue" onClick={onOpenCompleted} />
-        <MetricActionCard label="生产单元" value={bootstrap.dashboard?.workareas ?? factory.nodes.length} note="从现有产线聚合" tone="violet" onClick={onOpenWorkareas} />
+        <MetricActionCard label="生产单元" value={bootstrap.dashboard?.workareas ?? factory.nodes.length} note="查看工厂编排" tone="violet" onClick={onOpenWorkareas} />
         <MetricActionCard
           label="异常"
           value={exceptions ?? "待观测"}
@@ -743,6 +772,7 @@ function Dashboard({
                     <span className="row-main">
                       <strong>{node.label}</strong>
                       <small>{display(node.metadata?.brief ?? node.metadata?.description, "现有产线聚合")}</small>
+                      <small>{workareaActivity(node.metadata)}</small>
                     </span>
                     <span className={`row-state ${statusTone(node.status)}`}>{statusLabel(node.status)}</span>
                     <span className="chevron">›</span>
@@ -834,6 +864,9 @@ function CanvasView({
   onSetSelection,
   onOpenWorkarea,
   editor,
+  factoryRunFilter = "all",
+  visibleNodeIds,
+  emptyText = "没有可展示的产线结构",
 }: {
   graph: Graph;
   layout: LayoutState;
@@ -844,26 +877,44 @@ function CanvasView({
   onSetSelection: (node: GraphNode | null) => void;
   onOpenWorkarea: (id: string) => void;
   editor?: GraphCanvasEditor;
+  factoryRunFilter?: FactoryRunFilter;
+  visibleNodeIds?: ReadonlySet<string>;
+  emptyText?: string;
 }): ReactElement {
   const saved = graphLayout(layout, graph);
   const selection = useMemo(() => new Set(selectedNodeIds), [selectedNodeIds]);
   const [nodes, setNodes] = useState<FlowNode[]>(() => makeFlowNodes(graph, layout).map((node) => ({ ...node, selected: selection.has(node.id) })));
   const [flow, setFlow] = useState<ReactFlowInstance<FlowNode, Edge> | null>(null);
+  const [filteredZoom, setFilteredZoom] = useState(1);
+  const filtered = factoryRunFilter !== "all";
   useEffect(() => {
-    setNodes(makeFlowNodes(graph, layout).map((node) => ({ ...node, selected: selection.has(node.id) })));
+    setNodes((current) => {
+      // Keep React Flow's measurements so a selection update does not briefly hide the cards.
+      const measurements = new Map(current.map(({ id, measured }) => [id, measured]));
+      return makeFlowNodes(graph, layout).map((node) => ({
+        ...node,
+        measured: measurements.get(node.id),
+        selected: selection.has(node.id),
+      }));
+    });
   }, [graph, layout, selection]);
-  const edges = useMemo(() => makeFlowEdges(graph), [graph]);
+  const visibleNodes = useMemo(() => visibleNodeIds
+    ? nodes.map((node) => ({ ...node, hidden: !visibleNodeIds.has(node.id) }))
+    : nodes, [nodes, visibleNodeIds]);
+  const edges = useMemo(() => makeFlowEdges(graph).filter((edge) =>
+    !visibleNodeIds || visibleNodeIds.has(edge.source) && visibleNodeIds.has(edge.target)), [graph, visibleNodeIds]);
   const handleNodesChange: OnNodesChange<FlowNode> = useCallback((changes) => {
     setNodes((current) => changes.applyTo(current));
   }, []);
   const handleNodeDragStop = useCallback(() => {
-    if (flow) onLayout(graph, nodes, flow.getViewport());
-  }, [flow, graph, nodes, onLayout]);
+    if (flow) onLayout(graph, nodes, filtered && saved.viewport ? saved.viewport : flow.getViewport());
+  }, [flow, graph, nodes, onLayout, filtered, saved.viewport]);
   const handleMoveEnd = useCallback(
     (_: unknown, viewport: Viewport) => {
-      onLayout(graph, nodes, viewport);
+      if (filtered) setFilteredZoom(viewport.zoom);
+      else onLayout(graph, nodes, viewport);
     },
-    [graph, nodes, onLayout],
+    [graph, nodes, onLayout, filtered],
   );
   const handleNodeClick = useCallback((event: React.MouseEvent, node: FlowNode) => {
     if (graph.scope === "factory" && node.data.source.type === "workarea") {
@@ -890,7 +941,7 @@ function CanvasView({
             返回编排版本
           </button>
         )}
-        <span className="zoom-readout">{Math.round((saved.viewport?.zoom ?? 1) * 100)}%</span>
+        <span className="zoom-readout">{Math.round((filtered ? filteredZoom : saved.viewport?.zoom ?? 1) * 100)}%</span>
         <button onClick={() => flow?.zoomOut()} aria-label="缩小">
           −
         </button>
@@ -907,10 +958,10 @@ function CanvasView({
         </p>
       )}
       <div className="flow-shell">
-        {graph.nodes.length ? (
+        {graph.nodes.length > 0 && (
           <ReactFlow<FlowNode, Edge>
-            key={graph.id}
-            nodes={nodes}
+            key={`${graph.id}:${factoryRunFilter}`}
+            nodes={visibleNodes}
             edges={edges}
             nodeTypes={nodeTypes}
             onInit={setFlow}
@@ -922,7 +973,8 @@ function CanvasView({
             defaultViewport={saved.viewport}
             minZoom={0.35}
             maxZoom={1.8}
-            fitView={false}
+            fitView={filtered}
+            fitViewOptions={{ maxZoom: 1, padding: 0.2 }}
             nodesConnectable={Boolean(editor)}
             edgesReconnectable={Boolean(editor)}
             onConnect={editor?.onConnect}
@@ -939,8 +991,9 @@ function CanvasView({
             <Background color="var(--flow-dot)" gap={28} size={1} />
             <Controls showInteractive={false} position="bottom-right" />
           </ReactFlow>
-        ) : (
-          <EmptyState text="没有可展示的产线结构" />
+        )}
+        {!(visibleNodeIds?.size ?? graph.nodes.length) && (
+          <div className="canvas-empty-state"><EmptyState text={emptyText} /></div>
         )}
       </div>
       <div className="canvas-legend">
@@ -956,6 +1009,9 @@ function CanvasView({
           <i className="legend-line condition" />
           条件表达
         </span>
+        {graph.scope === "factory" && graph.edges.some((edge) => edge.metadata?.factory_link === true) && (
+          <span><i className="legend-line factory-trigger" />完成后启动</span>
+        )}
       </div>
     </div>
   );
@@ -1579,29 +1635,42 @@ function BusinessRunDetails({
 }): ReactElement {
   const [details, setDetails] = useState<BusinessRun>();
   const [error, setError] = useState("");
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [openUnits, setOpenUnits] = useState<Record<string, boolean>>({});
+  const detailsRequest = useRef<AbortController | null>(null);
   const latest = details ?? run;
+  const unitRevision = JSON.stringify(run.units);
   const refresh = useCallback(
-    async (signal?: AbortSignal) => {
-      setLoading(true);
+    async (showLoading = false) => {
+      detailsRequest.current?.abort();
+      const controller = new AbortController();
+      const { signal } = controller;
+      detailsRequest.current = controller;
+      if (showLoading) setLoading(true);
       try {
         const next = await getBusinessRun(run.id, signal);
-        if (signal?.aborted) return;
+        if (signal.aborted) return;
         setDetails(next);
         setError("");
       } catch (cause) {
-        if (!signal?.aborted) setError(cause instanceof Error ? cause.message : "无法读取运行详情");
+        if (!signal.aborted) setError(cause instanceof Error ? cause.message : "无法读取运行详情");
       } finally {
-        if (!signal?.aborted) setLoading(false);
+        if (detailsRequest.current === controller) {
+          detailsRequest.current = null;
+          setLoading(false);
+        }
       }
     },
     [run.id],
   );
   useEffect(() => {
-    const controller = new AbortController();
-    void refresh(controller.signal);
-    return () => controller.abort();
-  }, [refresh, revision, run.status, run.updatedAt]);
+    const timer = window.setTimeout(() => void refresh(), 80);
+    return () => window.clearTimeout(timer);
+  }, [refresh, revision, run.status, run.updatedAt, unitRevision]);
+  useEffect(() => () => {
+    detailsRequest.current?.abort();
+    detailsRequest.current = null;
+  }, [refresh]);
 
   const materialRefs = (label: string, refs: string[]) => (
     <div className="context-line">
@@ -1665,7 +1734,7 @@ function BusinessRunDetails({
       {error && (
         <div role="status" className="context-note">
           {error}
-          <button className="text-button" onClick={() => void refresh()}>
+          <button className="text-button" onClick={() => void refresh(true)}>
             重试
           </button>
         </div>
@@ -1674,9 +1743,13 @@ function BusinessRunDetails({
       {latest.units?.map((unit) => {
         const unitKind = unit.unitId.endsWith(":operator") ? "Operator" : unit.unitId.endsWith(":machine") ? "Machine" : "业务工位";
         const activity = unit.status === "running" ? "正在执行" : unit.status === "queued" ? "等待调度" : unit.status === "waiting_resources" ? "等待资源" : unit.status === "completed" ? "已完成" : unit.status === "failed" ? "执行失败" : unit.status === "blocked" ? "已阻塞" : unit.status;
+        const open = openUnits[unit.id] ?? (Boolean(unit.error) || unit.status === "running");
         return (
-          <details key={unit.id} className="run-unit-card" open={Boolean(unit.error) || unit.status === "running"}>
-            <summary>
+          <details key={unit.id} className="run-unit-card" open={open}>
+            <summary onClick={(event) => {
+              event.preventDefault();
+              setOpenUnits((current) => ({ ...current, [unit.id]: !open }));
+            }}>
               <span className="run-unit-heading">
                 <strong>{unitKind}</strong>
                 <small>{unit.unitId}</small>
@@ -1814,6 +1887,7 @@ function JsonInputPreview({ asset }: { asset: AssetRecord }): ReactElement {
 function MaterialInputCard({
   asset,
   inputRef,
+  disabled,
   selected,
   onToggle,
   onOpenAsset,
@@ -1821,6 +1895,7 @@ function MaterialInputCard({
 }: {
   asset: AssetRecord;
   inputRef: string;
+  disabled: boolean;
   selected: boolean;
   onToggle: (selected: boolean) => void;
   onOpenAsset: (asset: AssetRecord) => void;
@@ -1832,13 +1907,13 @@ function MaterialInputCard({
     <article className={`material-input-card ${selected ? "is-selected" : ""}`}>
       <div className="material-input-card-head">
         <label className="material-input-select">
-          <input type="checkbox" checked={selected} onChange={(event) => onToggle(event.target.checked)} />
+          <input type="checkbox" disabled={disabled} checked={selected} onChange={(event) => onToggle(event.target.checked)} />
           <span>
             <strong>{assetTitle(asset)}</strong>
             <small>{asset.type} · {inputRef}</small>
           </span>
         </label>
-        <span className="status-badge good">{selected ? "本次运行已选" : "可作为输入"}</span>
+        {selected && <span className="status-badge good">本次运行已选</span>}
       </div>
       <p className="material-input-summary">{display(asset.summary || asset.description, "暂无物料说明")}</p>
       <div className="material-input-meta">
@@ -1860,13 +1935,19 @@ function MaterialInputCard({
 
 function BusinessRunsPanel({
   businessSystemId,
+  inputParameters,
   revision,
+  upstreamRevision,
+  inputAssetRevision,
   bootstrap,
   onOpenAsset,
   onAskForeman,
 }: {
   businessSystemId: string;
+  inputParameters?: BusinessRunParameter[];
   revision: number;
+  upstreamRevision: number;
+  inputAssetRevision: number;
   bootstrap: Bootstrap;
   onOpenAsset: (asset: AssetRecord) => void;
   onAskForeman: (ref: ContextReference) => void;
@@ -1874,39 +1955,114 @@ function BusinessRunsPanel({
   const [runs, setRuns] = useState<BusinessRunSummary[]>([]);
   const [openRunId, setOpenRunId] = useState<string>();
   const [selectedInputs, setSelectedInputs] = useState<string[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [upstream, setUpstream] = useState<{
+    revision: number;
+    items: RunInputCandidate[];
+    rawInputs: AssetRecord[];
+    selected: string[];
+    selectionCleared?: boolean;
+    error?: string;
+  }>();
+  const [upstreamOpen, setUpstreamOpen] = useState(false);
+  const [upstreamReload, setUpstreamReload] = useState(0);
+  const [parameterValues, setParameterValues] = useState<Record<string, string>>({});
+  const [loading, setLoading] = useState(true);
   const [message, setMessage] = useState("");
+  const [loadError, setLoadError] = useState("");
   const [expanded, setExpanded] = useState(true);
+  const [creatingMode, setCreatingMode] = useState<BusinessRunMode | null>(null);
   const [busyRunAction, setBusyRunAction] = useState<{ id: string; action: "dispatch" | "cancel" | "retry" } | null>(null);
+  const runsRequest = useRef<AbortController | null>(null);
+  const materials = useMemo(() => (upstream?.rawInputs ?? []).map((asset) => ({
+    ...asset,
+    inputRef: `material://${asset.id}`,
+  })), [upstream?.rawInputs]);
+  const currentUpstream = upstream?.revision === upstreamRevision ? upstream : undefined;
+  const selectedUpstream = currentUpstream?.selected ?? [];
+  const checkingSelectedUpstream = !currentUpstream && Boolean(upstream?.selected.length);
+
+  useEffect(() => {
+    const valid = new Set(materials.map(({ inputRef }) => inputRef));
+    setSelectedInputs((current) => current.every((ref) => valid.has(ref)) ? current : current.filter((ref) => valid.has(ref)));
+  }, [materials]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let timer: number | undefined;
+    const refreshUpstream = async () => {
+      try {
+        const { items, raw_inputs: rawInputs } = await getRunInputCandidates(businessSystemId, controller.signal);
+        if (controller.signal.aborted) return;
+        const valid = new Set(items.map(({ ref }) => ref));
+        setUpstream((previous) => {
+          const selected = previous?.revision === upstreamRevision ? previous.selected.filter((ref) => valid.has(ref)) : [];
+          return {
+            revision: upstreamRevision,
+            items,
+            rawInputs,
+            selected,
+            selectionCleared: previous?.selectionCleared || (previous?.selected.length ?? 0) > selected.length,
+          };
+        });
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        setUpstream((previous) => previous?.revision === upstreamRevision && !previous.error ? previous : {
+          revision: upstreamRevision,
+          items: [],
+          rawInputs: previous?.rawInputs ?? [],
+          selected: [],
+          selectionCleared: previous?.selectionCleared || Boolean(previous?.selected.length),
+          error: error instanceof Error ? error.message : "无法读取上游产物",
+        });
+      } finally {
+        // Upstream asset events belong to their own workareas.
+        if (upstreamOpen && !controller.signal.aborted) timer = window.setTimeout(() => void refreshUpstream(), 10_000);
+      }
+    };
+    void refreshUpstream();
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [businessSystemId, inputAssetRevision, upstreamRevision, upstreamOpen, upstreamReload]);
 
   const refresh = useCallback(
-    async (signal?: AbortSignal) => {
-      setLoading(true);
+    async (replaceRequest = false) => {
+      if (runsRequest.current && !replaceRequest) return;
+      runsRequest.current?.abort();
+      const controller = new AbortController();
+      const { signal } = controller;
+      runsRequest.current = controller;
       try {
         const next = await getBusinessRuns(businessSystemId, signal);
-        if (!signal?.aborted) {
+        if (!signal.aborted) {
           setRuns(next);
-          setMessage("");
+          setLoadError("");
         }
       } catch (error) {
-        if (!signal?.aborted) setMessage(error instanceof Error ? error.message : "运行状态读取失败");
+        if (!signal.aborted) setLoadError(error instanceof Error ? error.message : "运行状态读取失败");
       } finally {
-        if (!signal?.aborted) setLoading(false);
+        if (runsRequest.current === controller) {
+          runsRequest.current = null;
+          setLoading(false);
+        }
       }
     },
     [businessSystemId],
   );
 
   useEffect(() => {
-    const controller = new AbortController();
-    void refresh(controller.signal);
-    const timer = window.setInterval(() => {
-      void refresh(controller.signal);
-    }, 5_000);
+    const timer = window.setInterval(() => void refresh(), 5_000);
     return () => {
-      controller.abort();
       window.clearInterval(timer);
+      runsRequest.current?.abort();
+      runsRequest.current = null;
     };
+  }, [refresh]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => void refresh(true), 80);
+    return () => window.clearTimeout(timer);
   }, [refresh, revision]);
 
   const runAction = async (action: "dispatch" | "cancel" | "retry", run: BusinessRunSummary) => {
@@ -1918,7 +2074,7 @@ function BusinessRunsPanel({
       else if (action === "cancel") await cancelBusinessRun(run.id);
       else await retryBusinessRun(run.id);
       setMessage(action === "retry" ? "重试已提交，正在重新派发运行。" : "操作已提交。");
-      void refresh().catch(() => undefined);
+      void refresh(true);
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "运行操作失败");
     } finally {
@@ -1926,15 +2082,38 @@ function BusinessRunsPanel({
     }
   };
 
-  const create = async () => {
+  const create = async (mode: BusinessRunMode) => {
+    if (creatingMode || checkingSelectedUpstream) return;
+    setCreatingMode(mode);
     setMessage("");
+    setExpanded(true);
     try {
-      await createBusinessRun(businessSystemId, selectedInputs);
+      const inputs = selectedInputs.filter((ref) => materials.some(({ inputRef }) => inputRef === ref));
+      const parameters = readBusinessRunParameters(inputParameters ?? [], parameterValues, inputs.length > 0);
+      await createBusinessRun(businessSystemId, {
+        mode,
+        parameters,
+        rawInputs: inputs.length ? inputs : undefined,
+        upstreamInputs: selectedUpstream.length ? selectedUpstream : undefined,
+      });
       setSelectedInputs([]);
-      setExpanded(true);
-      await refresh();
+      setUpstream((current) => current && { ...current, selected: [], selectionCleared: false });
+      setParameterValues({});
+      await refresh(true);
     } catch (error) {
+      if (error instanceof ApiError && error.status === 409) {
+        const code = (error.payload as { code?: string } | null)?.code;
+        if (code === "UPSTREAM_INPUT_UNAVAILABLE") {
+          setUpstream((current) => current && { ...current, revision: -1 });
+          setUpstreamReload((current) => current + 1);
+        } else if (code === "RAW_INPUT_UNAVAILABLE") {
+          setUpstream((current) => current && { ...current, rawInputs: [] });
+          setUpstreamReload((current) => current + 1);
+        }
+      }
       setMessage(error instanceof Error ? error.message : "无法创建运行");
+    } finally {
+      setCreatingMode(null);
     }
   };
 
@@ -1942,199 +2121,267 @@ function BusinessRunsPanel({
   const revisions = (bootstrap.runtime_revisions ?? []).filter((item) => item.businessSystemId === businessSystemId).slice(-4).reverse();
   const controls = (bootstrap.runtime_controls ?? []).filter((item) => item.businessSystemId === businessSystemId).slice(-4).reverse();
   const signals = (bootstrap.operator_signals ?? []).filter((item) => item.businessSystemId === businessSystemId).slice(-5).reverse();
-  const materials = bootstrap.assets
-    .filter((asset) => asset.business_system_id === businessSystemId && asset.record_type === "material")
-    .map((asset) => ({ ...asset, inputRef: asset.ref ?? `material://${asset.id}` }));
   const openRun = runs.find(({ id }) => id === openRunId);
+  const launchDisabled = creatingMode !== null || checkingSelectedUpstream;
 
   return (
     <section className={`panel business-runs-panel ${expanded ? "is-expanded" : "is-collapsed"}`}>
       <div className="panel-head">
         <div className="compose-actions">
-          <div>
-            <span className="eyebrow">BUSINESS RUNS & SIGNALS</span>
-            <h2>业务运行（{runs.length}）</h2>
-          </div>
+          <h2>业务运行{!loading && `（${runs.length}）`}</h2>
           <button type="button" className="text-button" aria-expanded={expanded} onClick={() => setExpanded((v) => !v)}>
             {expanded ? "收起控制台 ▾" : "展开控制台 ▴"}
           </button>
         </div>
-        <div className="compose-actions">
-          <button type="button" className="secondary-button" onClick={() => void create()} disabled={loading}>
-            开始运行
+        <div className="compose-actions business-run-launch">
+          <button type="button" className="secondary-button" title="仅运行当前生产单元" onClick={() => void create("debug")} disabled={launchDisabled}>
+            {creatingMode === "debug" ? "调试中…" : "调试"}
+          </button>
+          <button type="button" className="primary-button" title="当前生产单元成功完成后启动下游" onClick={() => void create("start")} disabled={launchDisabled}>
+            {creatingMode === "start" ? "启动中…" : "启动"}
           </button>
         </div>
       </div>
 
       {expanded && (
-        <div className="business-runs-content" role="region" aria-label="业务运行记录" tabIndex={0}>
-          {loading && <LoadingIndicator label="正在读取运行记录…" />}
-          {materials.length > 0 && (
-            <details className="detail-collapse business-run-inputs">
-              <summary>选择输入物料{selectedInputs.length ? ` · 已选 ${selectedInputs.length} 项` : ""}</summary>
-              <div className="material-input-list">
-                {materials.map((asset) => (
-                  <MaterialInputCard
-                    key={asset.id}
-                    asset={asset}
-                    inputRef={asset.inputRef}
-                    selected={selectedInputs.includes(asset.inputRef)}
-                    onToggle={(checked) => setSelectedInputs((current) => checked ? [...current, asset.inputRef] : current.filter((value) => value !== asset.inputRef))}
-                    onOpenAsset={onOpenAsset}
-                    onAskForeman={onAskForeman}
-                  />
-                ))}
-              </div>
+        <div className="business-run-console has-setup">
+          <div className="business-run-setup" role="region" aria-label="运行输入" tabIndex={0}>
+            {inputParameters && inputParameters.length > 0 && (
+              <BusinessRunParameters
+                fields={inputParameters}
+                values={parameterValues}
+                disabled={creatingMode !== null}
+                onChange={(key, value) => {
+                  setParameterValues((current) => ({ ...current, [key]: value }));
+                  setMessage("");
+                }}
+              />
+            )}
+            {materials.length > 0 && (
+              <details className="detail-collapse business-run-inputs">
+                <summary>选择输入物料{selectedInputs.length ? ` · 已选 ${selectedInputs.length} 项` : ""}</summary>
+                <div className="material-input-list">
+                  {materials.map((asset) => (
+                    <MaterialInputCard
+                      key={asset.id}
+                      asset={asset}
+                      inputRef={asset.inputRef}
+                      disabled={creatingMode !== null}
+                      selected={selectedInputs.includes(asset.inputRef)}
+                      onToggle={(checked) => setSelectedInputs((current) => checked ? [...current, asset.inputRef] : current.filter((value) => value !== asset.inputRef))}
+                      onOpenAsset={onOpenAsset}
+                      onAskForeman={onAskForeman}
+                    />
+                  ))}
+                </div>
+              </details>
+            )}
+            <details className="detail-collapse business-run-inputs" open={upstreamOpen} onToggle={(event) => setUpstreamOpen(event.currentTarget.open)}>
+              <summary>上游产物{selectedUpstream.length ? ` · 已选 ${selectedUpstream.length} 项` : ""}</summary>
+              {upstreamOpen && (
+                currentUpstream?.error ? (
+                  <div className="context-note" role="status">
+                    {currentUpstream.error}{" "}
+                    <button type="button" className="text-button" onClick={() => setUpstreamReload((current) => current + 1)}>重试</button>
+                  </div>
+                ) : !currentUpstream ? (
+                  <LoadingIndicator label="正在读取上游产物…" />
+                ) : currentUpstream.items.length ? (
+                  <div className="material-input-list">
+                    {currentUpstream.items.map((item) => {
+                      const checked = selectedUpstream.includes(item.ref);
+                      return (
+                        <article key={item.ref} className={`material-input-card${checked ? " is-selected" : ""}`}>
+                          <label className="material-input-select">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              disabled={creatingMode !== null}
+                              onChange={(event) => {
+                                const nextChecked = event.currentTarget.checked;
+                                setUpstream((current) => current?.revision === upstreamRevision ? {
+                                  ...current,
+                                  selected: nextChecked ? [...current.selected, item.ref] : current.selected.filter((ref) => ref !== item.ref),
+                                  selectionCleared: false,
+                                } : current);
+                              }}
+                            />
+                            <span>
+                              <strong title={item.title}>{item.title}</strong>
+                              <small>{item.source_system_name} · {item.kind}</small>
+                            </span>
+                          </label>
+                          <div className="material-input-actions">
+                            <button type="button" className="text-button" onClick={() => onOpenAsset(item.asset)}>查看产物</button>
+                            <AskForemanButton
+                              compact
+                              reference={{ kind: item.record_type, id: item.ref, label: item.title, summary: item.kind, businessSystemId: item.source_system_id, projectId: item.asset.project_id }}
+                              onAsk={onAskForeman}
+                            />
+                          </div>
+                        </article>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <p className="context-note">暂无可用的上游产物。</p>
+                )
+              )}
             </details>
-          )}
-          {message && (
-            <div className="context-note" role="status">
-              {message}
-            </div>
-          )}
-          {runs.length === 0 && !loading ? (
-            <EmptyState text="当前生产单元还没有运行记录。" />
-          ) : (
-            <div className="business-run-list">
-              {runs
-                .slice(-8)
-                .reverse()
-                .map((run) => {
-                  const active = run.status === "queued" || run.status === "running";
-                  const label = businessRunLabels[run.status] ?? "待观测";
-                  const mismatchedUnits = run.units?.filter(({ error }) => error === operatorHarnessMismatch) ?? [];
-                  return (
-                    <div className="business-run-row" key={run.id}>
-                      <div>
-                        <strong>{label}</strong>
-                        <small>{run.id}</small>
+            {currentUpstream?.selectionCleared && <p className="context-note" role="status">上游产物已变化，请重新确认选择。</p>}
+          </div>
+          <div className="business-runs-content" role="region" aria-label="业务运行记录" tabIndex={0}>
+            {loading && <LoadingIndicator label="正在读取运行记录…" />}
+            {(message || loadError) && (
+              <div className="context-note" role="status">
+                {message || loadError}
+              </div>
+            )}
+            {runs.length === 0 && !loading ? (
+              <EmptyState text="当前生产单元还没有运行记录。" />
+            ) : (
+              <div className="business-run-list">
+                {runs
+                  .slice(-8)
+                  .reverse()
+                  .map((run) => {
+                    const active = run.status === "queued" || run.status === "running";
+                    const label = businessRunLabels[run.status] ?? "待观测";
+                    const mode = run.metadata?.factoryMode;
+                    const modeLabel = mode === "debug" ? "调试" : mode === "start" ? "启动" : undefined;
+                    const mismatchedUnits = run.units?.filter(({ error }) => error === operatorHarnessMismatch) ?? [];
+                    return (
+                      <article className="business-run-card" key={run.id}>
+                        <div className="business-run-card-head">
+                          <strong>{modeLabel ? `${modeLabel} · ${label}` : label}</strong>
+                          {run.units && (
+                            <span className={`status-badge ${run.status === "completed" ? "good" : run.status === "failed" ? "bad" : "warn"}`}>
+                              {run.units.length} 个单元
+                            </span>
+                          )}
+                        </div>
+                        <small className="business-run-id" title={run.id}>{run.id}</small>
                         {mismatchedUnits.length > 0 && (
                           <small className="breakable">
                             {describeOperatorHarnessMismatch()} {mismatchedUnits.map(({ unitId }) => unitId).join("、")}
                           </small>
                         )}
-                      </div>
-                      {run.units && (
-                        <span
-                          className={`status-badge ${run.status === "completed" ? "good" : run.status === "failed" ? "bad" : "warn"}`}
-                        >
-                          {run.units.length} 个单元
-                        </span>
-                      )}
-                      <div className="business-run-actions">
-                        <button type="button" className="text-button" onClick={() => setOpenRunId(run.id)}>
-                          详情
-                        </button>
-                        {run.status === "queued" && (
-                          <button type="button" className="text-button" disabled={busyRunAction !== null} onClick={() => void runAction("dispatch", run)}>
-                            {busyRunAction?.id === run.id && busyRunAction.action === "dispatch" ? "派发中…" : "派发"}
+                        <div className="business-run-actions">
+                          <button type="button" className="text-button" onClick={() => setOpenRunId(run.id)}>
+                            详情
                           </button>
-                        )}
-                        {active && (
-                          <button type="button" className="text-button" disabled={busyRunAction !== null} onClick={() => void runAction("cancel", run)}>
-                            {busyRunAction?.id === run.id && busyRunAction.action === "cancel" ? "取消中…" : "取消"}
-                          </button>
-                        )}
-                        {run.status === "failed" && (
-                          <button type="button" className="text-button" disabled={busyRunAction !== null} onClick={() => void runAction("retry", run)}>
-                            {busyRunAction?.id === run.id && busyRunAction.action === "retry" ? "重试中…" : "重试"}
-                          </button>
-                        )}
-                        <AskForemanButton
-                          reference={{
-                            kind: "run",
-                            id: run.id,
-                            label: `运行 ${run.id}`,
-                            summary: `状态 ${label}`,
-                            businessSystemId,
-                          }}
-                          onAsk={onAskForeman}
-                        />
-                      </div>
-                    </div>
-                  );
-                })}
-            </div>
-          )}
-          {openRun && (
-            createPortal(
-              <BusinessRunDetails
-                key={openRun.id}
-                run={openRun}
-                revision={revision}
-                assets={bootstrap.assets}
-                onOpenAsset={onOpenAsset}
-                onAskForeman={onAskForeman}
-                onClose={() => setOpenRunId(undefined)}
-              />,
-              document.body,
-            )
-          )}
-          {(improvements.length > 0 || revisions.length > 0 || controls.length > 0 || signals.length > 0) && (
-            <div className="runtime-observation">
-              <div className="panel-head">
-                <div>
-                  <span className="eyebrow">FOREMAN CHANGES</span>
+                          {run.status === "queued" && (
+                            <button type="button" className="text-button" disabled={busyRunAction !== null} onClick={() => void runAction("dispatch", run)}>
+                              {busyRunAction?.id === run.id && busyRunAction.action === "dispatch" ? "派发中…" : "派发"}
+                            </button>
+                          )}
+                          {active && (
+                            <button type="button" className="text-button" disabled={busyRunAction !== null} onClick={() => void runAction("cancel", run)}>
+                              {busyRunAction?.id === run.id && busyRunAction.action === "cancel" ? "取消中…" : "取消"}
+                            </button>
+                          )}
+                          {run.status === "failed" && (
+                            <button type="button" className="text-button" disabled={busyRunAction !== null} onClick={() => void runAction("retry", run)}>
+                              {busyRunAction?.id === run.id && busyRunAction.action === "retry" ? "重试中…" : "重试"}
+                            </button>
+                          )}
+                          <AskForemanButton
+                            compact
+                            label="引用该运行向厂长提问"
+                            reference={{
+                              kind: "run",
+                              id: run.id,
+                              label: `运行 ${run.id}`,
+                              summary: `状态 ${label}`,
+                              businessSystemId,
+                            }}
+                            onAsk={onAskForeman}
+                          />
+                        </div>
+                      </article>
+                    );
+                  })}
+              </div>
+            )}
+            {openRun && (
+              createPortal(
+                <BusinessRunDetails
+                  key={openRun.id}
+                  run={openRun}
+                  revision={revision}
+                  assets={bootstrap.assets}
+                  onOpenAsset={onOpenAsset}
+                  onAskForeman={onAskForeman}
+                  onClose={() => setOpenRunId(undefined)}
+                />,
+                document.body,
+              )
+            )}
+            {(improvements.length > 0 || revisions.length > 0 || controls.length > 0 || signals.length > 0) && (
+              <div className="runtime-observation">
+                <div className="panel-head">
                   <h3>产线调整</h3>
                 </div>
+                <div className="runtime-groups">
+                  {improvements.length > 0 && (
+                    <div className="runtime-group">
+                      <strong>产物反馈</strong>
+                      {improvements.map((item) => (
+                        <div className="runtime-row" key={item.id}>
+                          <span>{item.feedback}</span>
+                          <small>
+                            {item.decision ? `Foreman 已决定：${item.decision}` : "等待 Foreman 决定"} · {item.status}
+                          </small>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {revisions.length > 0 && (
+                    <div className="runtime-group">
+                        <strong>机器与 Operator 调整</strong>
+                      {revisions.map((item) => (
+                        <div className="runtime-row" key={item.id}>
+                          <span>
+                            {item.targetKind === "machine" ? "机器" : "Operator"} · {item.patchSummary}
+                          </span>
+                          <small>{item.status}</small>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {controls.length > 0 && (
+                    <div className="runtime-group">
+                      <strong>运行控制</strong>
+                      {controls.map((item) => (
+                        <div className="runtime-row" key={item.id}>
+                          <span>
+                            {item.kind === "restart" ? "重启" : "热补丁"} · {item.targetKind === "machine" ? "Machine" : "Operator"}
+                          </span>
+                          <small>
+                            {item.scope === "future" ? "后续运行" : item.scope === "queued" ? "排队中的运行" : item.scope === "running" ? "当前运行" : item.scope} · {statusLabel(item.status)}
+                          </small>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {signals.length > 0 && (
+                    <div className="runtime-group">
+                      <strong>Operator 信号</strong>
+                      {signals.map((item) => (
+                        <div className="runtime-row" key={item.id}>
+                          <span>{item.summary}</span>
+                          <small>
+                            {item.severity === "blocking" ? "阻塞" : item.severity === "error" ? "错误" : item.severity === "warning" ? "警告" : "提示"} · {statusLabel(item.status)}
+                            {item.requiredResource ? ` · 需要 ${item.requiredResource}` : ""}
+                          </small>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
               </div>
-              {improvements.length > 0 && (
-                <div className="runtime-group">
-                  <strong>产物反馈</strong>
-                  {improvements.map((item) => (
-                    <div className="runtime-row" key={item.id}>
-                      <span>{item.feedback}</span>
-                      <small>
-                        {item.decision ? `Foreman 已决定：${item.decision}` : "等待 Foreman 决定"} · {item.status}
-                      </small>
-                    </div>
-                  ))}
-                </div>
-              )}
-              {revisions.length > 0 && (
-                <div className="runtime-group">
-                    <strong>机器与 Operator 调整</strong>
-                  {revisions.map((item) => (
-                    <div className="runtime-row" key={item.id}>
-                      <span>
-                        {item.targetKind === "machine" ? "机器" : "Operator"} · {item.patchSummary}
-                      </span>
-                      <small>{item.status}</small>
-                    </div>
-                  ))}
-                </div>
-              )}
-              {controls.length > 0 && (
-                <div className="runtime-group">
-                  <strong>运行控制</strong>
-                  {controls.map((item) => (
-                    <div className="runtime-row" key={item.id}>
-                      <span>
-                        {item.kind === "restart" ? "重启" : "热补丁"} · {item.targetKind === "machine" ? "Machine" : "Operator"}
-                      </span>
-                      <small>
-                        {item.scope === "future" ? "后续运行" : item.scope === "queued" ? "排队中的运行" : item.scope === "running" ? "当前运行" : item.scope} · {statusLabel(item.status)}
-                      </small>
-                    </div>
-                  ))}
-                </div>
-              )}
-              {signals.length > 0 && (
-                <div className="runtime-group">
-                  <strong>Operator 信号</strong>
-                  {signals.map((item) => (
-                    <div className="runtime-row" key={item.id}>
-                      <span>{item.summary}</span>
-                      <small>
-                        {item.severity === "blocking" ? "阻塞" : item.severity === "error" ? "错误" : item.severity === "warning" ? "警告" : "提示"} · {statusLabel(item.status)}
-                        {item.requiredResource ? ` · 需要 ${item.requiredResource}` : ""}
-                      </small>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
+            )}
+          </div>
         </div>
       )}
     </section>
@@ -2342,9 +2589,15 @@ function NodeDetail({
       {node.type === "workarea" && (
         <>
           <div className="context-line">
-            <span>活动节点</span>
-            <strong>{display(metadata.active, "0")}</strong>
+            <span>运行中工位</span>
+            <strong>{display(metadata.active, "—")}</strong>
           </div>
+          {typeof metadata.project_count === "number" && (
+            <div className="context-line">
+              <span>关联项目</span>
+              <strong>{metadata.project_count}</strong>
+            </div>
+          )}
           <div className="context-line">
             <span>最近输出</span>
             <strong>{display(metadata.latest, "暂无")}</strong>
@@ -2410,11 +2663,16 @@ function ComposePage({
   locale,
   graph,
   scope,
+  factoryRunFilter,
+  visibleFactoryNodeIds,
+  onChangeFactoryRunFilter,
   layout,
   selected,
   selectedNodeIds,
   onAskForeman,
   runRevision,
+  upstreamRevision,
+  inputAssetRevision,
   harnessConfigRole,
   harnessConfigRuntime,
   onBack,
@@ -2442,11 +2700,16 @@ function ComposePage({
   locale: Locale;
   graph: Graph;
   scope: Scope;
+  factoryRunFilter: FactoryRunFilter;
+  visibleFactoryNodeIds?: ReadonlySet<string>;
+  onChangeFactoryRunFilter: (filter: FactoryRunFilter) => void;
   layout: LayoutState;
   selected: GraphNode | null;
   selectedNodeIds: string[];
   onAskForeman: (ref: ContextReference) => void;
   runRevision: number;
+  upstreamRevision: number;
+  inputAssetRevision: number;
   harnessConfigRole: "operator" | "foreman" | null;
   harnessConfigRuntime: string;
   onBack: () => void;
@@ -2526,6 +2789,21 @@ function ComposePage({
           </div>
         </div>
         <div className="compose-actions">
+          {scope === "factory" && (
+            <div className="filter-pill-group factory-run-filters" role="group" aria-label={t(locale, "factoryFilterLabel")}>
+              {FACTORY_RUN_FILTERS.map(({ value, label }) => (
+                <button
+                  key={value}
+                  type="button"
+                  className={`chip-button ${factoryRunFilter === value ? "active" : ""}`}
+                  aria-pressed={factoryRunFilter === value}
+                  onClick={() => onChangeFactoryRunFilter(value)}
+                >
+                  {t(locale, label)}
+                </button>
+              ))}
+            </div>
+          )}
           {scope === "factory" && selectedTargets.length > 0 && (
             <>
               <span className="row-state good">已选 {selectedTargets.length} 个生产单元</span>
@@ -2587,6 +2865,11 @@ function ComposePage({
             onSetSelection={onSetFactorySelection}
           onOpenWorkarea={onOpenWorkarea}
           editor={editor}
+          factoryRunFilter={scope === "factory" ? factoryRunFilter : "all"}
+          visibleNodeIds={visibleFactoryNodeIds}
+          emptyText={scope === "factory" && factoryRunFilter !== "all"
+            ? t(locale, factoryRunFilter === "running" ? "factoryFilterNoRunning" : "factoryFilterNoIdle")
+            : undefined}
         />
         {!editor && (
           <>
@@ -2622,7 +2905,10 @@ function ComposePage({
         <BusinessRunsPanel
           key={graph.id}
           businessSystemId={graph.id}
+          inputParameters={graph.metadata?.inputParameters}
           revision={runRevision}
+          upstreamRevision={upstreamRevision}
+          inputAssetRevision={inputAssetRevision}
           bootstrap={bootstrap}
           onOpenAsset={onOpenAsset}
           onAskForeman={onAskForeman}
@@ -3182,16 +3468,19 @@ function SecretDrawer({
   const [value, setValue] = useState("");
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState("");
+  const [editing, setEditing] = useState(false);
   const requestId = secret.request?.id;
   const sourceTool = secret.kind === "source-tool";
+  const canEnterValue = requestId && !sourceTool && (secret.configured || (secret.request?.status ?? secret.status ?? "requested") === "requested");
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
     if (!requestId || !value || saving) return;
     setSaving(true);
     try {
-      await putProjectSecret(requestId, value);
+      const result = await putProjectSecret(requestId, value, secret.configured);
       setValue("");
-      setMessage("已写入项目保险箱。");
+      setEditing(false);
+      setMessage(result.restarted_units ? `已保存。${result.restarted_units} 个相关工位将重新启动。` : secret.configured ? "已更新项目密钥。" : "已写入项目保险箱。");
       await onSaved();
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "密钥写入失败");
@@ -3274,28 +3563,37 @@ function SecretDrawer({
           {saving ? "更新中…" : "标记已准备"}
         </button>
       )}
-      {requestId && !secret.configured && !sourceTool && (
+      {canEnterValue && secret.configured && !editing && (
+        <button className="secondary-button" type="button" onClick={() => { setMessage(""); setEditing(true); }}>
+          修改密钥
+        </button>
+      )}
+      {canEnterValue && (!secret.configured || editing) && (
         <form className="secret-form" onSubmit={submit}>
           <label className="config-field">
-            <span>填写这项项目密钥</span>
-                <input
-                  type="password"
-                  name="project-secret-value"
-                  value={value}
-                  autoComplete="new-password"
-                  data-form-type="other"
-                  data-lpignore="true"
-                  data-1p-ignore="true"
-                  data-bwignore="true"
-                  onChange={(event) => setValue(event.target.value)}
-                />
+            <span>{secret.configured ? "新密钥" : "填写这项项目密钥"}</span>
+            <input
+              type="password"
+              name="project-secret-value"
+              value={value}
+              autoComplete="new-password"
+              data-form-type="other"
+              data-lpignore="true"
+              data-1p-ignore="true"
+              data-bwignore="true"
+              disabled={saving}
+              onChange={(event) => setValue(event.target.value)}
+            />
           </label>
-          <button className="primary-button" type="submit" disabled={!value || saving}>
-            {saving ? "写入中…" : "写入保险箱"}
-          </button>
+          <div className="compose-actions">
+            {editing && <button className="secondary-button" type="button" disabled={saving} onClick={() => { setValue(""); setMessage(""); setEditing(false); }}>取消</button>}
+            <button className="primary-button" type="submit" disabled={!value || saving}>
+              {saving ? "写入中…" : editing ? "保存新密钥" : "写入保险箱"}
+            </button>
+          </div>
         </form>
       )}
-      {message && <div className="context-note">{message}</div>}
+      {message && <div className="context-note" role="status">{message}</div>}
     </DetailDrawer>
   );
 }
@@ -3953,6 +4251,7 @@ export function App(): ReactElement {
   const [connection, setConnection] = useState("connecting");
   const [error, setError] = useState("");
   const [scope, setScope] = useState<Scope>("factory");
+  const [factoryRunFilter, setFactoryRunFilter] = useState<FactoryRunFilter>("all");
   const [workarea, setWorkarea] = useState<string | null>(null);
   const [workareaGraph, setWorkareaGraph] = useState<Graph | null>(null);
   const [selected, setSelected] = useState<GraphNode | null>(null);
@@ -3992,7 +4291,9 @@ export function App(): ReactElement {
   const [eventStart, setEventStart] = useState<{ scopeKey: string; cursor: string }>();
   const liveEventCursor = useRef<{ scopeKey: string; seq: number } | null>(null);
   const [workareaRevision, setWorkareaRevision] = useState(0);
+  const [factoryGraphRevision, setFactoryGraphRevision] = useState(0);
   const [runRevision, setRunRevision] = useState(0);
+  const [upstreamRevision, setUpstreamRevision] = useState(0);
   const [conversionRevision, setConversionRevision] = useState(0);
   const [assetRevision, setAssetRevision] = useState(0);
   const [assetsRefreshing, setAssetsRefreshing] = useState(false);
@@ -4219,6 +4520,19 @@ export function App(): ReactElement {
           setWorkareaRevision((revision) => revision + 1);
         return;
       }
+      if (type === "factory.link.connected" || type === "factory.link.disconnected") {
+        setFactoryGraphRevision((revision) => revision + 1);
+        if (eventData?.targetSystemId === activeWorkarea.current) setUpstreamRevision((revision) => revision + 1);
+        return;
+      }
+      if (type === "business-unit.activity.changed" || /^(?:business[.-]run\.|run\.|operator\.run\.|machine\.run\.)/.test(type) || type === "job.state") {
+        setFactoryGraphRevision((revision) => revision + 1);
+        if (activeWorkarea.current) setWorkareaRevision((revision) => revision + 1);
+        if (type === "business-unit.activity.changed") {
+          setRunRevision((revision) => revision + 1);
+          return;
+        }
+      }
       if (
         type === "harness.profile.verification.completed" &&
         typeof eventData?.id === "string" &&
@@ -4320,10 +4634,6 @@ export function App(): ReactElement {
             const next = await getBootstrap(activeWebScope(), signal);
             if (!signal.aborted) setBootstrap((current) => (current ? { ...next, logs: current.logs } : next));
             return;
-          }
-          if (type.startsWith("business-run.")) {
-            const next = await getBootstrap(activeWebScope(), signal);
-            if (!signal.aborted) setBootstrap((current) => (current ? { ...current, status: next.status } : current));
           }
           return;
         }
@@ -4454,6 +4764,32 @@ export function App(): ReactElement {
   }, [activeWebScope, assetRevision, eventStart, scopeKey]);
 
   useEffect(() => {
+    if (!factoryGraphRevision || scope !== "factory" || eventStart?.scopeKey !== scopeKey) return;
+    const controller = new AbortController();
+    const timer = window.setTimeout(async () => {
+      try {
+        if (page === "dashboard") {
+          const { graph, status, dashboard } = await getBootstrap(undefined, controller.signal);
+          if (!controller.signal.aborted) {
+            setBootstrap((current) => current ? { ...current, graph: { ...current.graph, factory: graph.factory }, status, dashboard } : current);
+          }
+        } else {
+          const factory = await getGraph("factory", undefined, controller.signal);
+          if (!controller.signal.aborted) {
+            setBootstrap((current) => current ? { ...current, graph: { ...current.graph, factory } } : current);
+          }
+        }
+      } catch {
+        // A later event or bootstrap can refresh the projection.
+      }
+    }, 50);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [eventStart, factoryGraphRevision, page, scope, scopeKey]);
+
+  useEffect(() => {
     activeWorkarea.current = page === "compose" && scope === "workarea" ? workarea : null;
     if (!activeWorkarea.current) return;
     const controller = new AbortController();
@@ -4481,7 +4817,17 @@ export function App(): ReactElement {
   const factoryGraph = bootstrap?.graph.factory ?? null;
   const activeGraph = scope === "factory" ? factoryGraph : workareaGraph?.id === workarea ? workareaGraph : null;
   const scopeReady = eventStart?.scopeKey === scopeKey;
-  const selectedNode = selected ? activeGraph?.nodes.find((node) => node.id === selected.id) ?? null : null;
+  const visibleFactoryNodeIds = useMemo(() => {
+    if (!factoryGraph || scope !== "factory" || factoryRunFilter === "all") return undefined;
+    return new Set(factoryGraph.nodes
+      .filter((node) => (runningWorkstationCount(node) > 0) === (factoryRunFilter === "running"))
+      .map(({ id }) => id));
+  }, [factoryGraph, factoryRunFilter, scope]);
+  const selectedNode = selected && (!visibleFactoryNodeIds || visibleFactoryNodeIds.has(selected.id))
+    ? activeGraph?.nodes.find((node) => node.id === selected.id) ?? null : null;
+  const visibleSelectedFactoryNodeIds = useMemo(() => visibleFactoryNodeIds
+    ? selectedFactoryNodeIds.filter((id) => visibleFactoryNodeIds.has(id))
+    : selectedFactoryNodeIds, [selectedFactoryNodeIds, visibleFactoryNodeIds]);
 
   const clearScopedSelection = () => {
     setWorkareaGraph(null);
@@ -4503,13 +4849,21 @@ export function App(): ReactElement {
   const navigate = (next: Page) => {
     setPage(next);
     setHarnessConfigRole(null);
-    if (next === "dashboard") returnFactory();
+    if (next === "dashboard") {
+      setFactoryRunFilter("all");
+      returnFactory();
+    }
     if (next !== "compose") {
       setSelected(null);
     }
   };
 
   const openDashboardRoute = (key: "running" | "completed" | "workareas" | "exceptions") => {
+    if (key === "running") {
+      setFactoryRunFilter("running");
+      navigate("compose");
+      return;
+    }
     const route = bootstrap?.dashboard?.routes?.[key];
     if (!route) {
       if (key === "exceptions") { setLogCategory("security"); navigate("logs"); }
@@ -4754,11 +5108,21 @@ export function App(): ReactElement {
             locale={locale}
             graph={activeGraph}
             scope={scope}
+            factoryRunFilter={factoryRunFilter}
+            visibleFactoryNodeIds={visibleFactoryNodeIds}
+            onChangeFactoryRunFilter={(filter) => {
+              if (filter === factoryRunFilter) return;
+              setFactoryRunFilter(filter);
+              setSelected(null);
+              setSelectedFactoryNodeIds([]);
+            }}
             layout={layout}
             selected={selectedNode}
-            selectedNodeIds={selectedFactoryNodeIds}
+            selectedNodeIds={visibleSelectedFactoryNodeIds}
             onAskForeman={handleAskForeman}
             runRevision={runRevision}
+            upstreamRevision={upstreamRevision}
+            inputAssetRevision={assetRevision}
             harnessConfigRole={harnessConfigRole}
             harnessConfigRuntime={harnessConfigRuntime}
             onBack={returnFactory}
