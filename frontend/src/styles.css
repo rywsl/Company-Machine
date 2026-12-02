@@ -2584,21 +2584,33 @@ button:disabled {
 }
 .list-head {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(160px, 0.75fr) 90px 15px;
+  grid-template-columns: var(--asset-columns);
   gap: 14px;
-  padding: 0 10px 12px;
+  padding: 0 18px 12px 36px;
   color: var(--faint);
   font: 9px var(--mono);
 }
 .asset-row {
   flex: 1;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(160px, 0.75fr) 90px 15px;
+  grid-template-columns: var(--asset-columns);
   align-items: center;
   gap: 14px;
   padding: 15px 10px;
   background: transparent;
   text-align: left;
+}
+.list-panel {
+  --asset-columns: minmax(0, 1fr) minmax(140px, 0.33fr) 90px 15px;
+}
+.asset-created-at {
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+@media (max-width: 520px) {
+  .list-panel { --asset-columns: minmax(0, 1fr) minmax(70px, 0.7fr) auto 8px; }
+  .list-head, .asset-row { column-gap: 8px; }
 }
 .asset-row:hover {
   background: var(--bg-hover);

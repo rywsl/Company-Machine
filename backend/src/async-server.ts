@@ -63,6 +63,8 @@ import { discoverModelCatalog, harnessInterfaceForRuntime, modelHarnessCandidate
 
 const headers = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
 const response = (value: unknown, status = 200): Response => new Response(JSON.stringify(value), { status, headers });
+const compareWebAssetTime = (left: { created_at: string; id: string }, right: { created_at: string; id: string }) =>
+  right.created_at.localeCompare(left.created_at) || (left.id === right.id ? 0 : left.id < right.id ? 1 : -1);
 const stringRefs = (value: unknown): string[] => Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
 function kernelPortInputs(value: unknown): Record<string, string | string[]> | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
@@ -1106,7 +1108,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         };
         return { scope: "workarea", id: system.id, title: system.name, nodes, edges, ...(Object.keys(metadata).length ? { metadata } : {}) };
       };
-      const webBootstrap = async () => {
+      const webBootstrap = async (assetLimit = 50) => {
         const eventCursor = await business.latestEventSequence();
         const allSystems = await visibleAsyncSystems();
         const systems = allSystems.filter((system) => !webSystemFilter || system.id === webSystemFilter);
@@ -1159,8 +1161,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           routes: { running: { page: "compose", filter: "running" }, completed: { page: "assets" }, workareas: { page: "compose" }, exceptions: { page: "logs", filter: "security" } },
         };
         const assetTotal = assets.length;
-        const assetWindow = assets.slice(-50);
-        const assetFirst = assetWindow[0];
+        const assetWindow = assets.sort(compareWebAssetTime).slice(0, assetLimit);
+        const assetFirst = assetWindow.at(-1);
         const assetOlderCursor = assetFirst && assetTotal > assetWindow.length
           ? Buffer.from(JSON.stringify({ created_at: assetFirst.created_at, id: assetFirst.id })).toString("base64url")
           : null;
@@ -1186,7 +1188,11 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           foreman: { configured: Boolean(foremanProfile), setup_required: !foremanProfile, runtime: String(foremanProfile?.runtime ?? "") || null, model: String(foremanProfile?.model ?? "") || null, mode: String(foremanProfile?.mode ?? "") || null, runtime_provider: runtime.name, profile: foremanProfile ?? null }, secrets, platform_settings: platformSettings, trusted_foreman_image: trustedForemanImageProjection(), constitution, operator_signals: signals,
         };
       };
-      if (url.pathname === "/api/web/bootstrap" && method === "GET") return response(await webBootstrap());
+      if (url.pathname === "/api/web/bootstrap" && method === "GET") {
+        const limit = url.searchParams.get("assetLimit") ?? "50";
+        if (!/^(?:[1-9][0-9]?|100)$/.test(limit)) return response({ error: "invalid asset page limit" }, 400);
+        return response(await webBootstrap(Number(limit)));
+      }
       if (url.pathname === "/api/web/graph" && method === "GET") {
         const scope = url.searchParams.get("scope") ?? "factory";
         const workarea = url.searchParams.get("workarea");
@@ -1317,10 +1323,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
            const items = await business.listBusinessSystemArtifacts(system.id);
            return (await Promise.all(items.map(async (item) => matchesWebScope(system.id, item.projectId) && await visibleAsyncProject(item.projectId) ? item : undefined))).filter((item): item is NonNullable<typeof item> => Boolean(item));
          }))).flatMap((items, index) => items.map((item) => assetView(item, systems[index].id)))
-          .sort((left, right) => String(left.created_at).localeCompare(String(right.created_at)) || String(left.id).localeCompare(String(right.id)));
+          .sort(compareWebAssetTime);
         const limit = listLimit(url.searchParams.get("limit"), 100);
         let eligible = assets;
-        const older = url.searchParams.get("older");
+        const older = url.searchParams.get("cursor") ?? url.searchParams.get("older");
         if (older) {
           try {
             const cursor = JSON.parse(Buffer.from(older, "base64url").toString("utf8")) as { created_at?: string; id?: string };
@@ -1330,10 +1336,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
             eligible = assets.filter((item) => String(item.created_at) < cursorCreatedAt || (String(item.created_at) === cursorCreatedAt && String(item.id) < cursorId));
           } catch { return response({ error: "invalid asset cursor" }, 400); }
         }
-        const page = eligible.slice(-limit);
-        const first = page[0];
+        const page = eligible.slice(0, limit);
+        const first = page.at(-1);
         const olderCursor = first && eligible.length > page.length ? Buffer.from(JSON.stringify({ created_at: first.created_at, id: first.id })).toString("base64url") : null;
-        return response({ items: page.reverse(), total: assets.length, olderCursor });
+        return response({ items: page, total: assets.length, olderCursor });
       }
       if (url.pathname === "/api/web/secrets" && method === "GET") {
         const projectId = url.searchParams.get("project_id");

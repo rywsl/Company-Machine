@@ -250,6 +250,13 @@ test("async workareas validate declared typed run parameters and use the existin
     const { items: assets } = await (await app.fetch(new Request("http://localhost/api/web/assets/page"))).json() as { items: Array<{ ref: string }> };
     expect(assets.find(({ ref }) => ref === "material://registered")).toMatchObject({ status: "produced", source: null });
     expect(assets.find(({ ref }) => ref === "material://generated")).toMatchObject({ source: { node: "report-machine", run: "report-run" } });
+    const latest = await (await app.fetch(new Request("http://localhost/api/web/bootstrap?assetLimit=1"))).json() as {
+      assets: Array<{ id: string }>;
+      assetOlderCursor: string;
+    };
+    expect(latest.assets).toEqual(assets.slice(0, 1));
+    const older = await (await app.fetch(new Request("http://localhost/api/web/assets/page?limit=1&cursor=" + latest.assetOlderCursor))).json() as { items: Array<{ id: string }> };
+    expect(older.items).toEqual(assets.slice(1));
     await store.createBusinessUnit({ id: "formatter", businessSystemId: system.id, kind: "operator", name: "Formatter", status: "ready", metadata: {} });
     const appUrl = "http://localhost";
     const graph = await app.fetch(new Request(`${appUrl}/api/web/graph?scope=workarea&workarea=${system.id}`));
