@@ -5,6 +5,7 @@ import type {
   BusinessBundleInstallation,
   BusinessBundleTarget,
   BusinessRun,
+  BusinessRunDiagnosis,
   BusinessRunMode,
   BusinessRunParameterValue,
   BusinessRunSummary,
@@ -122,6 +123,11 @@ export const updateBusinessSystemControl = (systemId: string, patch: { status?: 
   });
 export const getTalk = (scope?: WebScope, signal?: AbortSignal) => api<TalkMessage[]>(`/api/web/talk?limit=80${scopeQuery(scope)}`, { signal });
 
+export function getForemanTimeline(inboxIds: string[], after: number, signal: AbortSignal) {
+  const query = new URLSearchParams({ after: String(after) });
+  for (const id of inboxIds) query.append("inboxId", id);
+  return api<{ items: EventRecord[]; cursor: number; hasMore: boolean }>(`/api/web/foreman/timeline?${query}`, { signal });
+}
 export const PAGE_SIZE = 50;
 export type CursorDirection = "older" | "newer";
 export const getAssetsPage = (options: {
@@ -350,6 +356,9 @@ export const getRunInputCandidates = (systemId: string, signal?: AbortSignal) =>
   api<{ items: RunInputCandidate[]; raw_inputs: AssetRecord[] }>(`/api/v1/business-systems/${encodeURIComponent(systemId)}/run-input-candidates`, { signal });
 export const getBusinessRun = (runId: string, signal?: AbortSignal) =>
   api<BusinessRun>(`/api/v1/runs/${encodeURIComponent(runId)}`, { signal });
+export const getBusinessRunDiagnosis = (systemId: string, runId: string, signal?: AbortSignal) =>
+  api<BusinessRunDiagnosis>(`/api/v1/business-systems/${encodeURIComponent(systemId)}/runs/${encodeURIComponent(runId)}/diagnosis`, { signal });
+
 async function downloadFile(path: string, name: string, fallback: string, showServerError = false): Promise<void> {
   const target = new URL(path, window.location.origin);
   if (target.origin !== window.location.origin) throw new Error("文件下载地址无效");

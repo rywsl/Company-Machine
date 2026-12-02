@@ -145,6 +145,10 @@ Operator 详情可以展示负责的项目或目标、Harness、输入输出契�
 
 运行输入可以选择直接提供给本生产单元的原始物料，以及其他生产单元已经生成的上游产物。后者必须来自工厂画布上有连线直接指向当前生产单元的来源，并在选择时标明来源单元。本单元的历史输出、间接上游和无连线单元的输出不进入候选；平台自动注入的项目来源由运行时处理。运行创建请求通过 `raw_inputs` 和 `upstream_inputs` 分别提交这两类选择。服务端重新核对产物来源、连线、原始物料和访问范围。断线后不能再通过旧的选择创建新运行。已创建的运行按提交时选定的产物读取输入并记录血缘。
 
+运行详情按工位显示等待原因。出现 `waiting-foreman-action` 时，详情读取该次运行关联的厂长请求和处理回执，展示所需资源或动作、厂长处理进度和已知的失败原因。进入等待的工位可以与排在它之后的待调度工位同时出现在运行详情中。
+
+纯文本项目可以通过厂长邮箱 `project.register` 的 `requirements` 或本机 `project register --requirements` 登记。纠正误登记的仓库时，项目 PATCH 接受 `sources: [{ id, remove: true }]`，解除最后一个仓库来源时须提供或保留有效文本需求。控制面在同一事务中记录 `project.source.detached`。重试该项目已有的 Machine 来源请求时，控制面核验当前来源与需求，恢复原运行中的工位。
+
 本地同步服务和异步服务均通过 `/api/v1/business-systems/:id/graph/releases` 提供编排草案、发布历史及回滚。保存草案后，生效图和运行计划继续使用当前发布版本。发布拒绝基线已变化的草案。回滚从历史发布创建一个新生效版本，之后建立的运行冻结新版本的工位和依赖。具有整个业务系统读取权限的用户可以查询发布历史，管理员、Foreman 和具有整个业务系统权限的 Operator 可以保存草案、发布并回滚。可移植业务文档包含生效图。导入后的发布历史从新环境的本地版本开始。
 
 编排版本列表返回 `canEdit`，表示当前用户可以保存和发布草案。可编辑用户选择「在画布编辑连接」后，可以从已有节点拖出依赖连接，也可以拖动已有连接的任一端点来修改起点或终点。新连接默认使用物料类型，重连保留原连接的类型和条件标注。画布拒绝导致循环或重复的连接。返回版本面板后，用户可以检查变化、保存草案并发布。只读用户可查看版本，工厂总览和 Registry 产线保留浏览模式。
@@ -342,6 +346,7 @@ Web App 不新增 Factory 或 Workarea 数据表。后端适配层从当前 Epoc
 
 Operator 详情把生效的 Harness 与模型和共享连接配置分别呈现。运行在领用单元时解析绑定，并记录官方 Harness ID 和生效的模型 ID。官方 CLI 接收模型参数。Claude Code 通过官方 `--effort` 和 `--max-budget-usd` 接收已声明的思考强度和单轮预算，Codex 通过官方 `-c model_reasoning_effort=...` 接收思考强度。ACP 使用 `session/new` 或 `session/load` 返回的配置选项，在 `session/prompt` 前按官方声明设置 `model`、思考强度、上下文窗口、最大轮数和单轮预算，未声明的能力不发送，要求强制配置时返回明确能力错误。Kimi Code 通过 `--model MODEL acp` 接收模型，Pi 通过 `--model MODEL` 接收模型，Qwen Code 通过 `--model MODEL` 接收模型。无法使用明确绑定的模型时，执行会报告原因。
 - `POST /api/v1/talk` 写入人的意图，`POST /api/v1/talk/reply` 接收外部 Foreman 的回复。没有厂长 profile 时返回 `waiting_foreman`，可信容器 profile 尚未配置 digest 镜像时返回 `waiting_foreman_runtime`，两种状态都保留可恢复的 `queued` 轮次，不能把未启动的业务报告为 `accepted`。
+- 厂长对话按轮次回放已保存的回复、工具调用和邮箱操作。`GET /api/web/foreman/timeline` 按可访问的轮次和事件游标返回时间线，生产单元对话沿用原轮次的业务范围读取历史回复。
 - scoped Foreman 的对话写入必须带 `business_system_id` 或 `project_id`，邮箱操作和 SSE 事件按该业务上下文过滤。全局对话读取保留给管理员。
 - 业务系统、产线、运行、基础单元和 Conversion 的公开响应统一经过字段级脱敏。平台 scoped viewer 不能读取平台机器、可执行文件和运行时连接细节，只有管理员可以读取或启动全局运行时。
 - 项目来源的 `fileRef`、运行输入输出、Conversion 输入输出和 Lineage 只公开可移植业务引用。绝对宿主路径、`file://`、`data:` 和其他本地定位在公开投影中替换为脱敏占位值。
@@ -351,7 +356,7 @@ Operator 详情把生效的 Harness 与模型和共享连接配置分别呈现�
 - 容器厂长轮次按隔离邮箱并发派发。使用本机可恢复会话的厂长轮次只在同一 Harness profile 内保持顺序，避免共享官方 session，同时不让一个 profile 的轮次阻塞其他 profile 或容器轮次。
 - `native_host` Operator 或显式要求平台预取的来源使用平台拥有的 SourceFetcher。SourceFetcher 使用持久化 `FACTORY_ROOT/source-cache`，优先使用无交互 Git 浅克隆，宿主缺少 Git 时对 GitHub HTTP(S) 来源使用官方仓库元数据和 codeload 归档，并校验归档路径、大小和摘要。来源 facts 记录工具、来源摘要和 revision，缓存目录不随 Harness 轮次清理。非 GitHub 来源缺少 Git 时产生 `SOURCE_TOOL_UNAVAILABLE`，Operator 将运行持久化为 `waiting_resources`，为项目创建 kind 为 `source-tool` 的资源请求并保留来源与工具名称。管理员或厂长在宿主准备工具后调用资源就绪入口，平台把请求标记为可用、重新排队原 UnitRun 并自动恢复 Operator。该请求不要求写入密钥值。
 - `trusted_container` Foreman 不依赖 SourceFetcher 预先下载仓库。仓库链接、上传文件和本地目录作为项目来源数据交给官方 Harness。Foreman 启动后可以在容器内以 root 使用 bridge 网络，自行安装 Git、Scion、ffmpeg、音频工具和项目自定义依赖，执行脚本、下载、检验和切换源码，并把需要多个工具协作的内部时序交给 Operator。平台只准备已登记的上传文件和本地目录挂载，工作区限制在该项目的容器目录内，不能访问宿主引擎套接字、宿主网络或工作区之外的宿主路径。平台不得在 Foreman 启动前替它决定项目内部工具和执行时序。Foreman 在 `/workspace/project-*` 完成的 repository checkout 会以固定 revision、摘要和工具信息采用到 `FACTORY_ROOT/source-cache`，后续 Machine 激活从该缓存只读挂载到 Operator 的 `/mao/sources/<序号>`，无需再次联网或依赖宿主 Git。缓存尚未出现时，平台保留原始来源事实，由 Operator 通过统一消息口向 Foreman 请求准备或补充来源。
-- 当 Machine 发现 Foreman 尚未采用项目来源时，UnitRun 进入 `waiting_resources`，并以 `project-source` 资源信号唤醒 Foreman。Foreman 完成来源准备并产生实际副作用后，平台重新派发原 Machine UnitRun，继续同一业务运行。
+- 当 Machine 发现项目来源尚不可用时，平台在同一事务中记录 UnitRun 的 `waiting_resources` 状态、`project-source` 资源请求和处理轮次。厂长准备来源后，平台逐项验证 Machine 可用的来源并记录回执，验证通过后重新派发原 UnitRun。失败时保留具体原因和原请求的关联。
 - Bun HTTP 服务开始监听后，按持久队列顺序派发仍为 `queued` 的 Foreman 消息，并按正常 产线 就绪规则推进已授权运行中的 `queued` 单元。历史运行中已完成的 Operator 可作为先前派发的依据。已领用的 Foreman 消息保留 `claimed` 状态，每个新领用的 Operator 单元在 SQLite 保存执行进程归属。Linux 服务启动时在同一内核启动和 PID 命名空间内检查归属，只有系统确认原 PID 已退出才将其置为 `failed` 并记录 `CONTROL_PLANE_RESTART`，保留已登记产物与会话编号。外部执行结果由用户核对后决定后续动作。活跃、无法核实以及历史没有归属记录的 `running` 单元保留原状态。等待资源的单元继续通过现有资源请求流程恢复。容器化 Operator 在领取单元前检查运行时。检查失败、超时或服务停止时，单元保留 `queued` 状态。成功执行 `POST /api/v1/runtime/ensure-ready` 后，通过正常 产线 就绪规则恢复已授权的排队工作。服务在五秒内复用确认在线的运行时状态。
 - kernel 绑定的 Machine 运行在 `unit_run.session_id=legacy:<unit-run-id>` 下，并在 BusinessRun metadata 保存 legacy Run ID。控制面重启后按该 Run ID 调用既有 `LineRunner` 恢复，避免重新提交 Job；若崩溃发生在 Run ID 持久化之前，则启动一个新的 legacy Run 并把旧的 Machine 运行标为失败或由用户重试。
 - Operator Harness 可以输出 `mao.secret_request` 事件。控制面只创建项目资源请求和脱敏状态，用户在 UI 中补充所需资源，密钥值进入保险箱

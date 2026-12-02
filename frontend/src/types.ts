@@ -119,6 +119,27 @@ export interface RunInputCandidate {
   asset: AssetRecord;
 }
 
+export interface BusinessRunWaitAction {
+  id?: string;
+  summary?: string;
+  resource?: string;
+  detail?: string;
+  requestedAction?: string;
+  foremanStatus?: string;
+  foremanReason?: string;
+  receipt?: { outcome: string; reason?: string };
+}
+
+export interface BusinessRunWait {
+  code?: string;
+  unitKind?: string;
+  actions: BusinessRunWaitAction[];
+}
+
+export interface BusinessRunDiagnosis {
+  units: Array<{ id: string; wait?: BusinessRunWait }>;
+}
+
 export interface StreamEvent {
   id?: string;
   type: string;

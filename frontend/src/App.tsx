@@ -30,6 +30,7 @@ import {
   getAssetsPage,
   getBootstrap,
   getBusinessRun,
+  getBusinessRunDiagnosis,
   getBusinessRuns,
   getGraph,
   getLogs,
@@ -68,9 +69,11 @@ import type {
   AssetRecord,
   Bootstrap,
   BusinessRun,
+  BusinessRunDiagnosis,
   BusinessRunMode,
   BusinessRunParameter,
   BusinessRunSummary,
+  BusinessRunWait,
   ContextReference,
   EventRecord,
   ForemanTurn,
@@ -1618,7 +1621,51 @@ const businessRunLabels: Record<string, string> = {
   waiting_resources: "等待资源",
 };
 
+const runWaitLabels: Record<string, string> = {
+  "project-source": "项目源码",
+  "project-source-unavailable": "Machine 目前无法读取已配置的项目源码。",
+  SESSION_TIMEOUT: "厂长处理超时",
+  queued: "排队中",
+  claimed: "处理中",
+  running: "处理中",
+  done: "已结束",
+  failed: "处理失败",
+  cancelled: "已取消",
+  applied: "已应用",
+  no_change: "未产生变更",
+};
+
+function runWaitText(value?: string) {
+  return value ? runWaitLabels[value] ?? value : undefined;
+}
+
+function RunWaitEvidence({ wait }: { wait: BusinessRunWait }): ReactElement | null {
+  if (!wait.actions.length) return null;
+  return (
+    <section className="run-wait-evidence" aria-label="等待详情">
+      {wait.actions.map((action, index) => {
+        const outcome = action.receipt?.outcome;
+        const reason = runWaitText(action.receipt?.reason ?? action.foremanReason);
+        return (
+          <div className="context-note run-wait-action" key={action.id ?? index}>
+            {action.summary && <strong className="breakable">{action.summary}</strong>}
+            <dl>
+              {action.resource && <><dt>所需资源</dt><dd>{runWaitText(action.resource)}</dd></>}
+              {action.detail && <><dt>具体原因</dt><dd>{runWaitText(action.detail)}</dd></>}
+              {action.requestedAction && <><dt>待处理动作</dt><dd>{action.requestedAction}</dd></>}
+              {action.foremanStatus && <><dt>厂长轮次</dt><dd>{runWaitText(action.foremanStatus)}</dd></>}
+              {outcome && <><dt>处理回执</dt><dd>{runWaitText(outcome)}{reason && ` · ${reason}`}</dd></>}
+              {!outcome && reason && <><dt>处理原因</dt><dd>{reason}</dd></>}
+            </dl>
+          </div>
+        );
+      })}
+    </section>
+  );
+}
+
 function BusinessRunDetails({
+  businessSystemId,
   run,
   revision,
   assets,
@@ -1626,6 +1673,7 @@ function BusinessRunDetails({
   onOpenAsset,
   onAskForeman,
 }: {
+  businessSystemId: string;
   run: BusinessRunSummary;
   revision: number;
   assets: AssetRecord[];
@@ -1636,9 +1684,12 @@ function BusinessRunDetails({
   const [details, setDetails] = useState<BusinessRun>();
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
+  const [diagnosis, setDiagnosis] = useState<BusinessRunDiagnosis>();
+  const [diagnosisError, setDiagnosisError] = useState("");
   const [openUnits, setOpenUnits] = useState<Record<string, boolean>>({});
   const detailsRequest = useRef<AbortController | null>(null);
   const latest = details ?? run;
+  const hasWaitingUnits = latest.units?.some(({ status }) => status === "waiting_resources") ?? false;
   const unitRevision = JSON.stringify(run.units);
   const refresh = useCallback(
     async (showLoading = false) => {
@@ -1671,6 +1722,25 @@ function BusinessRunDetails({
     detailsRequest.current?.abort();
     detailsRequest.current = null;
   }, [refresh]);
+
+  useEffect(() => {
+    if (!hasWaitingUnits) {
+      setDiagnosis(undefined);
+      setDiagnosisError("");
+      return;
+    }
+    const controller = new AbortController();
+    void getBusinessRunDiagnosis(businessSystemId, run.id, controller.signal).then((value) => {
+      if (controller.signal.aborted) return;
+      setDiagnosis(value);
+      setDiagnosisError("");
+    }).catch((cause) => {
+      if (controller.signal.aborted) return;
+      setDiagnosisError(cause instanceof Error ? cause.message : "无法读取等待详情");
+    });
+    return () => controller.abort();
+  }, [businessSystemId, hasWaitingUnits, revision, run.id, run.status, run.updatedAt, unitRevision]);
+  const waits = new Map(diagnosis?.units.map(({ id, wait }) => [id, wait]));
 
   const materialRefs = (label: string, refs: string[]) => (
     <div className="context-line">
@@ -1741,9 +1811,18 @@ function BusinessRunDetails({
       )}
       {loading && <LoadingIndicator label="正在读取运行详情…" />}
       {latest.units?.map((unit) => {
-        const unitKind = unit.unitId.endsWith(":operator") ? "Operator" : unit.unitId.endsWith(":machine") ? "Machine" : "业务工位";
-        const activity = unit.status === "running" ? "正在执行" : unit.status === "queued" ? "等待调度" : unit.status === "waiting_resources" ? "等待资源" : unit.status === "completed" ? "已完成" : unit.status === "failed" ? "执行失败" : unit.status === "blocked" ? "已阻塞" : unit.status;
-        const open = openUnits[unit.id] ?? (Boolean(unit.error) || unit.status === "running");
+        const waiting = unit.status === "waiting_resources";
+        const wait = waiting ? waits.get(unit.id) : undefined;
+        const waitsForForeman = waiting && (unit.error === "waiting-foreman-action" || wait?.code === "waiting-foreman-action");
+        const unitKind = wait?.unitKind === "operator" || unit.unitId.endsWith(":operator") ? "Operator"
+          : wait?.unitKind === "machine" || unit.unitId.endsWith(":machine") ? "Machine" : "业务工位";
+        const activity = waitsForForeman ? "等待厂长处理"
+          : unit.status === "running" ? "正在执行" : unit.status === "queued" ? "等待调度"
+            : businessRunLabels[unit.status] ?? unit.status;
+        const actions = wait?.actions ?? [];
+        const waitSummary = actions[0]?.summary;
+        const waitReason = actions[0]?.receipt?.reason ?? actions[0]?.foremanReason;
+        const open = openUnits[unit.id] ?? (waiting || Boolean(unit.error) || unit.status === "running");
         return (
           <details key={unit.id} className="run-unit-card" open={open}>
             <summary onClick={(event) => {
@@ -1758,7 +1837,7 @@ function BusinessRunDetails({
             </summary>
             <div className="context-line">
               <span>工位状态</span>
-              <strong>{businessRunLabels[unit.status] ?? unit.status}</strong>
+              <strong>{activity}</strong>
             </div>
             {unit.sessionId && (
               <div className="context-line">
@@ -1766,7 +1845,16 @@ function BusinessRunDetails({
                 <strong className="breakable">{unit.sessionId}</strong>
               </div>
             )}
-            {unit.error && (
+            {wait && <RunWaitEvidence wait={wait} />}
+            {waiting && diagnosisError && (
+              <div className="context-note breakable">无法读取等待详情 · {diagnosisError}</div>
+            )}
+            {waitsForForeman && !actions.length && !diagnosisError && (
+              <div className="context-note">
+                {diagnosis ? "当前工位等待厂长处理，暂无等待请求或回执记录。" : "正在读取厂长处理记录…"}
+              </div>
+            )}
+            {unit.error && !waitsForForeman && (
               <div className="context-note breakable">
                 {unit.error === operatorHarnessMismatch ? describeOperatorHarnessMismatch() : unit.error}
               </div>
@@ -1780,7 +1868,7 @@ function BusinessRunDetails({
                   kind: "unit_run",
                   id: unit.id,
                   label: `工位 ${unit.unitId}`,
-                  summary: `状态 ${unit.status}${unit.error ? ` · 错误: ${unit.error}` : ""}`,
+                  summary: [activity, waitSummary, runWaitText(waitReason) ?? (!waitsForForeman ? unit.error : undefined)].filter(Boolean).join(" · "),
                   businessSystemId: latest.businessSystemId,
                 }}
                 onAsk={onAskForeman}
@@ -2307,6 +2395,7 @@ function BusinessRunsPanel({
               createPortal(
                 <BusinessRunDetails
                   key={openRun.id}
+                  businessSystemId={businessSystemId}
                   run={openRun}
                   revision={revision}
                   assets={bootstrap.assets}
