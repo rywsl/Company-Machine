@@ -1,8 +1,7 @@
 import { randomUuid } from "./legacy/foundation";
 import { launchEgressRelay } from "../runtime/egress-relay";
-import { resolveKiriClient } from "../runtime/kiri";
-import { resolvePodmanExecutable, runCommand } from "../runtime/podman";
-import { selectedContainerProvider } from "../runtime/selected";
+import { runCommand } from "../runtime/podman";
+import { selectedContainerClient, selectedContainerProvider } from "../runtime/selected";
 import { getActivePlatformSettings } from "./platform-settings";
 import type { EgressPlan } from "./legacy/egress";
 import type { startEgressForwarder } from "./legacy/egress-forwarder";
@@ -63,22 +62,12 @@ export function harnessEgressPlan(baseUrl: string, configured: string, scope?: "
   };
 }
 
-export async function prepareHarnessEgress(image: string, baseUrl = "", startForwarder?: typeof startEgressForwarder, scope?: "base-url") {
+export async function prepareHarnessEgress(image: string, baseUrl = "", startForwarder?: typeof startEgressForwarder, scope?: "base-url", client = selectedContainerClient()) {
   const env = process.env;
   const active = getActivePlatformSettings(env);
-  const kind = (env.MAO_CONTAINER_RUNTIME?.toLowerCase() ?? active.runtime.provider ?? "podman") as "podman" | "kiri";
-  const kiriMode = active.runtime.kiriMode === "linux-socket"
-    ? "linux-socket"
-    : active.runtime.kiriMode === "wsl"
-      ? "kiri"
-      : undefined;
-  const kiri = kind === "kiri" ? resolveKiriClient({
-    ...(kiriMode ? { mode: kiriMode } : {}),
-    ...(active.runtime.kiriSocket ? { socket: active.runtime.kiriSocket } : {}),
-  }) : undefined;
   const relayImage = env.MAO_EGRESS_RELAY_IMAGE ?? active.sandbox.egressRelayImage;
   if (process.platform !== "linux" || !relayImage
-      || (kiri ? kiri.mode !== "linux-socket" : kind !== "podman" || env.CONTAINER_HOST || env.CONTAINER_CONNECTION)) {
+      || (client.kind === "kiri" ? client.mode !== "linux-socket" : client.env.CONTAINER_HOST || client.env.CONTAINER_CONNECTION)) {
     if (scope === "base-url") throw new Error("Harness egress requires a local Linux runtime and a pinned MAO_EGRESS_RELAY_IMAGE");
     throw new HarnessEgressUnavailable();
   }
@@ -87,15 +76,14 @@ export async function prepareHarnessEgress(image: string, baseUrl = "", startFor
   }
   const configuredHosts = [env.MAO_HARNESS_EGRESS_HOSTS ?? "", ...active.sandbox.egressAllowedHosts].filter(Boolean).join(",");
   const plan = harnessEgressPlan(baseUrl, configuredHosts, scope);
-  const provider = selectedContainerProvider(kind);
+  const provider = selectedContainerProvider(client.kind, client);
   const ready = await provider.ensureReady();
   if (!ready.available) throw new Error(ready.reason ?? "Harness container runtime unavailable");
   const ensureImage = (value: string) => scope !== "base-url" && provider.ensureImage ? provider.ensureImage(value) : provider.resolveImage(value);
   const [resolved, resolvedRelay] = await Promise.all([ensureImage(image), ensureImage(relayImage)]);
-  const prefix = kiri?.argv ?? [resolvePodmanExecutable()];
-  const command = (...args: string[]) => [...prefix, ...args];
+  const command = (...args: string[]) => [...client.argv, ...args];
   const run = (argv: string[], options?: Parameters<typeof runCommand>[1]) =>
-    runCommand(argv, { ...options, env: { ...options?.env, ...kiri?.env } });
+    runCommand(argv, { ...options, env: { ...options?.env, ...client.env } });
   const name = "mao-harness-" + randomUuid();
   const relay = await launchEgressRelay({ name, image: resolvedRelay, plan, command, run, startForwarder });
   let closing: Promise<void> | undefined;

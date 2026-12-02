@@ -97,7 +97,7 @@ export type ContainerProvider = {
   ensureReady(): Promise<RuntimeHealth>;
   resolveImage(image: string): Promise<string>;
   ensureImage?(image: string): Promise<string>;
-  findLocalImageWithExecutable?(tag: string, executable: string): Promise<string | undefined>;
+  findLocalImageWithExecutable?(reference: string, executable: string): Promise<string | undefined>;
   buildImage?(context: string, tag: string, args?: Record<string, string>, containerfile?: string): Promise<string>;
   prepareInjectVolume(image: string, volume: string): Promise<void>;
   open(spec: SandboxSpec): Promise<Sandbox>;
@@ -106,7 +106,8 @@ export type ContainerProvider = {
   reap(jobId: string, attempt: number): Promise<number>;
 };
 
-const IMAGE_REF = /^(?:.+@)?sha256:[0-9a-f]{64}$/;
+const IMAGE_REF = /^(?:[A-Za-z0-9][A-Za-z0-9._:/-]*@)?sha256:[0-9a-f]{64}$/;
+const MANAGED_IMAGE = /^localhost\/mao-managed\/foreman-[a-z0-9][a-z0-9-]{0,63}(?=[:@]|$)/;
 const NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/;
 const VOLUME = /^[A-Za-z0-9][A-Za-z0-9_.-]+$/;
 const NETWORK = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/;
@@ -222,6 +223,89 @@ export function parseImageId(output: string): string | undefined {
   return matched ? `sha256:${matched[1]}` : undefined;
 }
 
+type ImageCommand = (args: string[], options: CommandOptions) => Promise<CommandResult>;
+type LocalImage = { id: string; digests: string[]; repositoryDigests: string[]; tags: string[] };
+
+async function inspectImage(command: ImageCommand, reference: string): Promise<LocalImage | undefined> {
+  const result = await command(["image", "inspect", "--format", "{{json .}}", reference], { timeoutMs: 60_000 });
+  if (result.exitCode !== 0) return undefined;
+  try {
+    const value = JSON.parse(text(result.stdout));
+    const id = typeof value.Id === "string" && parseImageId(value.Id);
+    if (!id) return undefined;
+    const repositoryDigests: string[] = Array.isArray(value.RepoDigests)
+      ? value.RepoDigests.filter((item: unknown) => typeof item === "string" && IMAGE_REF.test(item) && item.includes("@")) : [];
+    const digests = [value.Digest, value.Descriptor?.digest, ...repositoryDigests.map((reference) => reference.split("@")[1])]
+      .filter((digest): digest is string => typeof digest === "string" && /^sha256:[0-9a-f]{64}$/.test(digest));
+    const tags: string[] = Array.isArray(value.RepoTags) ? value.RepoTags.filter((tag: unknown) => typeof tag === "string") : [];
+    return { id, digests, repositoryDigests, tags };
+  } catch { return undefined; }
+}
+
+function imageRepository(reference: string): string {
+  return reference.split("@")[0].replace(/:[^/:]+$/, "");
+}
+
+function manifestPin(reference: string, image: LocalImage): string | undefined {
+  const repository = imageRepository(reference);
+  return image.repositoryDigests.find((pin) => imageRepository(pin) === repository)
+    ?? (image.digests[0] ? `${repository}@${image.digests[0]}` : undefined);
+}
+
+async function retainManagedImage(command: ImageCommand, pin: string, image: LocalImage): Promise<void> {
+  if (!MANAGED_IMAGE.test(pin)) return;
+  const digest = pin.split("@")[1];
+  const alias = `${imageRepository(pin)}:${digest.replace(":", "-")}`;
+  if (image.tags.includes(alias)) return;
+  const tagged = await command(["tag", image.id, alias], { timeoutMs: 10_000 });
+  const retained = tagged.exitCode === 0 ? await inspectImage(command, alias) : undefined;
+  if (retained?.id !== image.id || (retained.id !== digest && !retained.digests.includes(digest))) {
+    throw new PodmanError("IMAGE_TAG_FAILED", "Managed image retention failed in the configured engine", { pin, alias });
+  }
+}
+
+async function resolveLocalImage(command: ImageCommand, reference: string): Promise<LocalImage | undefined> {
+  const [repository, digest] = reference.split("@");
+  const local = await inspectImage(command, reference);
+  if (!digest) return local?.id === reference ? local : undefined;
+  if (local?.digests.includes(digest)) return local;
+
+  // Local builds and older managed profiles can use a config image ID as the pin.
+  const byId = await inspectImage(command, digest);
+  if (byId?.id === digest) return byId;
+  if (!MANAGED_IMAGE.test(repository)) return undefined;
+
+  // Podman can still find an untagged image by its manifest after a tag moves.
+  const listed = await command(["image", "ls", "--all", "--no-trunc", "--filter", `digest=${digest}`, "--format", "{{.ID}}"], { timeoutMs: 10_000 });
+  if (listed.exitCode !== 0) return undefined;
+  const id = parseImageId(text(listed.stdout).split(/\r?\n/)[0]);
+  const detached = id && await inspectImage(command, id);
+  return detached && detached.id === id && detached.digests.includes(digest) ? detached : undefined;
+}
+
+export async function resolveContainerImage(
+  command: ImageCommand, image: string, options: { pull?: boolean; dockerhubMirror?: string } = {},
+): Promise<string> {
+  if (!IMAGE_REF.test(image)) throw new PodmanError("IMAGE_REF_INVALID", "Invalid image reference", { image });
+  const local = await resolveLocalImage(command, image);
+  if (local) {
+    const pin = local.id === image.split("@")[1] ? manifestPin(image, local) ?? image : image;
+    await retainManagedImage(command, pin, local);
+    return local.id;
+  }
+  if (!options.pull || !image.includes("@") || MANAGED_IMAGE.test(image)) {
+    throw new PodmanError("IMAGE_NOT_FOUND", "Image was not found in the configured engine", { image });
+  }
+  const candidate = await resolveDockerHubImage(image, options.dockerhubMirror ? { mirror: options.dockerhubMirror } : {});
+  const pulled = await command(["pull", candidate], { timeoutMs: 10 * 60_000 });
+  if (pulled.exitCode !== 0) throw new PodmanError("IMAGE_PULL_FAILED", "Image pull failed in the configured engine", { image, candidate, stderr: text(pulled.stderr) });
+  const resolved = await inspectImage(command, candidate);
+  if (!resolved?.digests.includes(image.split("@")[1])) {
+    throw new PodmanError("IMAGE_DIGEST_MISMATCH", "Image digest verification failed in the configured engine", { image, candidate });
+  }
+  return resolved.id;
+}
+
 function assertAbsolutePath(value: string, field: string): void {
   if (!value.startsWith("/") || value.includes("\u0000") || value.toLowerCase().includes("docker.sock")) {
     throw new PodmanError("SANDBOX_SPEC_INVALID", `${field} must be an absolute sandbox path`, { field });
@@ -328,7 +412,7 @@ export class PodmanProvider implements ContainerProvider {
     return this.buildContainerArgv(spec);
   }
 
-  private buildContainerArgv(spec: SandboxSpec, isolated?: ContainerEgress): string[] {
+  private buildContainerArgv(spec: SandboxSpec, isolated?: ContainerEgress, localOnly = false): string[] {
     if (spec.egressPlan && !isolated) throw this.egressUnavailable(spec);
     const managedEgress = spec.network === "egress" && (isolated !== undefined || this.egressNetwork !== null);
     assertSpec(spec, this.allowUnproxiedEgress || managedEgress);
@@ -339,7 +423,7 @@ export class PodmanProvider implements ContainerProvider {
       "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only", "--pids-limit", String(spec.pids ?? 256),
       "--network", network, "--tmpfs", `/tmp:rw,nosuid,size=${tmpMb}m`,
     ];
-    if (isolated) argv.push("--pull=never");
+    if (isolated || localOnly) argv.push("--pull=never");
     for (const path of spec.writable ?? []) {
       assertWritablePath(path);
       argv.push("--tmpfs", `${path}:rw,nosuid,size=${tmpMb}m,mode=1777`);
@@ -406,45 +490,38 @@ export class PodmanProvider implements ContainerProvider {
     return this.health();
   }
 
+  private runImageCommand: ImageCommand = (args, options) => this.run(this.command(...args), options);
+
   async resolveImage(image: string): Promise<string> {
-    if (!IMAGE_REF.test(image)) throw new PodmanError("IMAGE_REF_INVALID", "Invalid image reference", { image });
-    const direct = await this.run(this.command("image", "inspect", "--format", "{{.Id}}", image), { timeoutMs: 60_000 });
-    if (direct.exitCode === 0 && parseImageId(text(direct.stdout))) return image;
-    if (image.includes("@")) {
-      const digest = image.slice(image.indexOf("@") + 1);
-      const fallback = await this.run(this.command("image", "inspect", "--format", "{{.Id}}", digest), { timeoutMs: 60_000 });
-      const id = parseImageId(text(fallback.stdout));
-      if (fallback.exitCode === 0 && id) return id;
-    }
-    throw new PodmanError("IMAGE_NOT_FOUND", `Image was not found in ${this.name}`, { image });
+    return resolveContainerImage(this.runImageCommand, image);
   }
 
   async ensureImage(image: string): Promise<string> {
-    if (!IMAGE_REF.test(image)) throw new PodmanError("IMAGE_REF_INVALID", "Invalid image reference", { image });
-    try { return await this.resolveImage(image); }
-    catch (error) {
-      if (!(error instanceof PodmanError) || error.code !== "IMAGE_NOT_FOUND") throw error;
-    }
-    const candidate = await resolveDockerHubImage(image, this.dockerhubMirror ? { mirror: this.dockerhubMirror } : {});
-    const pulled = await this.run(this.command("pull", candidate), { timeoutMs: 10 * 60_000 });
-    if (pulled.exitCode !== 0) throw new PodmanError("IMAGE_PULL_FAILED", `Image pull failed in ${this.name}`, { image, candidate, stderr: text(pulled.stderr) });
-    const resolved = await this.resolveImage(candidate).catch(() => undefined);
-    const expected = image.slice(image.indexOf("@") + 1).toLowerCase();
-    const actual = resolved?.includes("@") ? resolved.slice(resolved.indexOf("@") + 1).toLowerCase() : resolved?.toLowerCase();
-    if (!resolved || (actual && actual !== expected)) throw new PodmanError("IMAGE_DIGEST_MISMATCH", `Image digest verification failed in ${this.name}`, { image, candidate, actual });
-    return candidate;
+    return resolveContainerImage(this.runImageCommand, image, { pull: true, dockerhubMirror: this.dockerhubMirror });
   }
 
-  async findLocalImageWithExecutable(tag: string, executable: string): Promise<string | undefined> {
-    const inspected = await this.run(this.command("image", "inspect", "--format", "{{.Id}}", tag), { timeoutMs: 10_000 });
-    const digest = parseImageId(text(inspected.stdout));
-    if (inspected.exitCode !== 0 || !digest) return undefined;
+  protected readonly supportsLocalImageIdPins: boolean = false;
+
+  private managedLocalImagePin(reference: string, image: LocalImage): string | undefined {
+    return manifestPin(reference, image) ?? (this.supportsLocalImageIdPins ? `${reference.split("@")[0]}@${image.id}` : undefined);
+  }
+
+  async findLocalImageWithExecutable(reference: string, executable: string): Promise<string | undefined> {
+    const pinned = IMAGE_REF.test(reference) && reference.includes("@");
+    const image = pinned ? await resolveLocalImage(this.runImageCommand, reference) : await inspectImage(this.runImageCommand, reference);
+    if (!image) return undefined;
+    const pin = this.managedLocalImagePin(reference, image) ?? (pinned ? reference : undefined);
+    if (!pin) return undefined;
     const checked = await this.run(this.command(
-      "run", "--rm", "--pull=never", "--network", "none", "--entrypoint", "/bin/sh", digest,
+      "run", "--rm", "--pull=never", "--network", "none", "--entrypoint", "/bin/sh", image.id,
       "-c", 'command -v "$1"', "sh", executable,
     ), { timeoutMs: 15_000 });
-    return checked.exitCode === 0 ? `${tag}@${digest}` : undefined;
+    if (checked.exitCode !== 0) return undefined;
+    await retainManagedImage(this.runImageCommand, pin, image);
+    return pin;
   }
+
+  protected imageBuildPullArgs(): string[] { return ["--pull=missing"]; }
 
   async buildImage(context: string, tag: string, args: Record<string, string> = {}, containerfile?: string): Promise<string> {
     if (!context.startsWith("/") && !/^[A-Za-z]:[\\/]/.test(context)) throw new PodmanError("IMAGE_BUILD_INVALID", "Image build context must be an absolute path", { context });
@@ -452,12 +529,14 @@ export class PodmanProvider implements ContainerProvider {
     await this.requireReady();
     const buildArgs = Object.entries(args).flatMap(([key, value]) => ["--build-arg", `${key}=${value}`]);
     const fileArgs = containerfile ? ["--file", containerfile] : [];
-    const built = await this.run(this.command("build", "--pull=missing", ...fileArgs, "--tag", tag, ...buildArgs, context), { timeoutMs: 30 * 60_000 });
+    const built = await this.run(this.command("build", "--quiet", ...this.imageBuildPullArgs(), ...fileArgs, "--tag", tag, ...buildArgs, context), { timeoutMs: 30 * 60_000 });
     if (built.exitCode !== 0) throw new PodmanError("IMAGE_BUILD_FAILED", `${this.name} image build failed`, { tag, stderr: text(built.stderr) });
-    const inspected = await this.run(this.command("image", "inspect", "--format", "{{.Id}}", tag), { timeoutMs: 60_000 });
-    const digest = parseImageId(text(inspected.stdout));
-    if (inspected.exitCode !== 0 || !digest) throw new PodmanError("IMAGE_BUILD_FAILED", `${this.name} image digest lookup failed`, { tag });
-    return `${tag}@${digest}`;
+    const builtId = parseImageId(text(built.stdout));
+    const image = builtId ? await inspectImage(this.runImageCommand, builtId) : undefined;
+    const pin = image?.id === builtId && image ? this.managedLocalImagePin(tag, image) : undefined;
+    if (!pin || !image) throw new PodmanError("IMAGE_BUILD_FAILED", `${this.name} image digest lookup failed`, { tag });
+    await retainManagedImage(this.runImageCommand, pin, image);
+    return pin;
   }
 
   async prepareInjectVolume(image: string, volume: string): Promise<void> {
@@ -467,7 +546,7 @@ export class PodmanProvider implements ContainerProvider {
     const created = await this.run(this.command("volume", "create", volume), { timeoutMs: 60_000 });
     if (created.exitCode !== 0) throw new PodmanError("PODMAN_FAILED", `${this.name} volume create failed`, { stderr: text(created.stderr) });
     const init = await this.run([
-      ...this.command("run"), "--rm", "--network", "none", "--user", "10001:10001", "--cap-drop", "ALL",
+      ...this.command("run"), "--rm", "--pull=never", "--network", "none", "--user", "10001:10001", "--cap-drop", "ALL",
       "--security-opt", "no-new-privileges", "--mount", `type=volume,source=${volume},target=/opt/operator`, resolved, "/bin/true",
     ], { timeoutMs: 120_000 });
     if (init.exitCode !== 0) {
@@ -497,7 +576,7 @@ export class PodmanProvider implements ContainerProvider {
           run: this.run, startForwarder: this.startForwarder,
         });
       }
-      const result = await this.run(this.buildContainerArgv({ ...spec, image: resolved }, egress), { timeoutMs: 120_000 });
+      const result = await this.run(this.buildContainerArgv({ ...spec, image: resolved }, egress, true), { timeoutMs: 120_000 });
       if (result.exitCode !== 0) throw new PodmanError("PODMAN_FAILED", `${this.name} run failed`, { stderr: text(result.stderr) });
       return new PodmanSandbox(this, spec.name, egress);
     } catch (error) {

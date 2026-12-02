@@ -17,6 +17,7 @@ type KiriClientOptions = {
 };
 
 export type KiriProviderOptions = KiriClientOptions & {
+  client?: ReturnType<typeof resolveKiriClient>;
   autoStart?: boolean;
   runner?: CommandRunner;
   clock?: Clock;
@@ -140,13 +141,15 @@ export function buildKiriHarnessCommand(
 
 export class KiriProvider extends PodmanProvider {
   readonly name = "kiri";
+  // The Docker-compatible store does not assign a registry manifest to a local build.
+  protected readonly supportsLocalImageIdPins = true;
   private readonly client: ReturnType<typeof resolveKiriClient>;
   private readonly commandRunner: CommandRunner;
   private readonly autoStart: boolean;
   private readiness?: Promise<RuntimeHealth>;
 
   constructor(options: KiriProviderOptions = {}) {
-    const client = resolveKiriClient(options);
+    const client = options.client ?? resolveKiriClient(options);
     const runner = options.runner ?? runCommand;
     super({
       executable: client.argv[0],
@@ -169,6 +172,8 @@ export class KiriProvider extends PodmanProvider {
   protected command(...args: string[]): string[] {
     return [...this.client.argv, ...args];
   }
+
+  protected imageBuildPullArgs(): string[] { return []; }
 
   protected supportsIsolatedEgress(): boolean {
     return this.client.platform === "linux" && this.client.mode === "linux-socket";
