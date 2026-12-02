@@ -7,8 +7,8 @@ import { projectSourceFacts } from "./project-sources";
 import { adoptForemanCheckouts, verifyForemanProjectSources, type PrepareProjectSources, type PreparedProjectSources } from "./project-source-mounts";
 import { requirementsOnlySourceReady } from "./project-sources";
 import { currentProjectSourceWait } from "./foreman-action-retry";
-import { foremanPermissionSignalQuery, openForemanMailbox, type ForemanPermissionSignal } from "./foreman-mailbox";
-import type { RegisterRepository } from "./project-registration";
+import { foremanAuthoredProjectContract, foremanPermissionSignalQuery, openForemanMailbox, type ForemanPermissionSignal } from "./foreman-mailbox";
+import type { CaptureProjectSource, CheckoutAuthoredProject, PublishAuthoredProject, RegisterAuthoredProject, RegisterRepository } from "./project-registration";
 import { AcpTransport, defaultAcpSpawn, type AcpSpawn } from "./acp";
 import { OfficialCliTransport, foremanContainerNetwork, useAcpProcess, harnessControlPlaneRoot, harnessEndpointEnv, harnessFailureReason, harnessEventOfficialFailure, harnessEventTransportFailure, resolveOfficialHarness, type HarnessSessionRequest, type OfficialSpawn } from "./harness";
 import { HarnessTurn } from "./harness-turn";
@@ -38,6 +38,10 @@ export interface ForemanCoordinatorOptions {
   readSecret?: (ref: string) => Promise<string | undefined>;
   fetchBusiness?: (request: Request) => Promise<Response>;
   registerRepository?: RegisterRepository;
+  captureProjectSource?: (workspace: string, directory: string, container: boolean, repoUrl?: string) => ReturnType<CaptureProjectSource>;
+  checkoutAuthoredProject?: (workspace: string, container: boolean, ...input: Parameters<CheckoutAuthoredProject>) => ReturnType<CheckoutAuthoredProject>;
+  registerAuthoredProject?: RegisterAuthoredProject;
+  publishAuthoredProject?: PublishAuthoredProject;
   prepareSources?: PrepareProjectSources;
   /** Persistent writable workspaces for trusted container Foreman sessions. */
   foremanWorkspaceRoot?: string;
@@ -256,7 +260,7 @@ export class ForemanCoordinator {
       // repository before the Foreman gets a chance to install its tools.
       const sources = sourceMounts?.facts ?? (project ? projectSourceFacts(project, !profile.image) : undefined);
       const workspaceKey = (value: string) => value.replace(/[^A-Za-z0-9_.-]/g, "_");
-      const workspace = profile.image && this.options.foremanWorkspaceRoot
+      const workspace = this.options.foremanWorkspaceRoot && (profile.image || this.options.captureProjectSource)
         ? join(this.options.foremanWorkspaceRoot, workspaceKey(profile.id), workspaceKey(project?.id ?? "general"))
         : undefined;
       if (workspace) mkdirSync(workspace, { recursive: true });
@@ -284,6 +288,12 @@ export class ForemanCoordinator {
           inboxId: id, systems: new Set(systems.map(({ id }) => id)), projectId, permissionSignal,
           projectSystem: (id) => this.options.store.getProject(id)?.businessSystemId,
           redactText: (text) => redactForemanText(text, credential?.value),
+          captureProjectSource: workspace && this.options.captureProjectSource
+            ? (directory, repoUrl) => this.options.captureProjectSource!(workspace, directory, Boolean(profile.image), repoUrl) : undefined,
+          checkoutAuthoredProject: workspace && this.options.checkoutAuthoredProject
+            ? this.options.checkoutAuthoredProject.bind(undefined, workspace, Boolean(profile.image)) : undefined,
+          registerAuthoredProject: this.options.registerAuthoredProject,
+          publishAuthoredProject: this.options.publishAuthoredProject,
           onOperation: (record) => {
             const event = this.options.store.appendEvent("foreman.mailbox.op", record);
             this.options.events.notifyCommitted(event);
@@ -325,7 +335,8 @@ export class ForemanCoordinator {
         + " " + promptText(locale, "foreman.diagnosis")
         + (profile.image ? ` ${promptText(locale, "foreman.trustedContainer")}` : "")
         + (platformContractRoot ? ` ${promptText(locale, "foreman.platformContract")}` : "")
-        + (mailbox ? ` ${promptText(locale, "foreman.mailboxContract")}` : ` ${promptText(locale, "foreman.nativeBusinessContract")} ${intake ? promptText(locale, "foreman.businessSequence") : promptText(locale, "foreman.nativeRegistrationContract")}`);
+        + (mailbox ? ` ${promptText(locale, "foreman.mailboxContract")}` : ` ${promptText(locale, "foreman.nativeBusinessContract")} ${intake ? promptText(locale, "foreman.businessSequence") : promptText(locale, "foreman.nativeRegistrationContract")}`)
+        + (mailbox && workspace && this.options.captureProjectSource ? ` ${foremanAuthoredProjectContract}` : "");
       const request = (attemptResumeId?: string): HarnessSessionRequest => ({
         task,
         contract,
@@ -338,6 +349,7 @@ export class ForemanCoordinator {
           ...(!profile.image ? this.options.factoryEnv : undefined), ...harnessEndpointEnv(definition, credential?.baseUrl ?? profile.baseUrl),
           ...(credential ? { [credential.variable]: credential.value } : undefined),
           MAO_FOREMAN_TURN_ID: id,
+          ...(workspace ? { MAO_FOREMAN_WORKSPACE: profile.image ? "/workspace" : workspace } : {}),
         },
         cwd: this.cwd,
         resumeId: attemptResumeId,
@@ -346,7 +358,7 @@ export class ForemanCoordinator {
         egressBaseUrl: credential?.baseUrl ?? profile.baseUrl,
         foremanMailbox: mailbox?.root,
         trustedForeman: Boolean(profile.image),
-        foremanWorkspace: workspace,
+        foremanWorkspace: profile.image ? workspace : undefined,
         foremanHome,
         projectSources: sourceMounts?.mounts,
         platformContractRoot,
@@ -448,7 +460,7 @@ export class ForemanCoordinator {
       if (stopped()) return;
       const latestProject = project && this.options.store.getProject(project.id);
       const factoryRoot = this.options.factoryEnv?.FACTORY_ROOT;
-      const adopted = latestProject && workspace && factoryRoot ? adoptForemanCheckouts(latestProject, workspace, factoryRoot) : [];
+      const adopted = latestProject && profile.image && workspace && factoryRoot ? adoptForemanCheckouts(latestProject, workspace, factoryRoot) : [];
       for (const source of adopted) this.options.events.publish("foreman.source.adopted", source);
       const projectSourceReady = Boolean(sourceWait && latestProject && this.options.prepareSources
         && await verifyForemanProjectSources(latestProject, this.options.prepareSources));

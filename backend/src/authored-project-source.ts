@@ -1,0 +1,219 @@
+import { constants } from "node:fs";
+import { lstat, mkdir, open, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { digestBytes } from "./legacy/foundation";
+import type { Project, ProjectSource } from "./models";
+import type { BlobProvider } from "./providers";
+import { repositoryReference } from "./project-sources";
+import { createZip, readZip } from "./zip";
+
+export const authoredProjectSourceFormat = "mao-project-source/v1";
+export const maxAuthoredProjectSourceSize = 48 * 1024 * 1024;
+const maxFiles = 10_000;
+const casReference = /^cas:\/\/sha256:[0-9a-f]{64}$/;
+
+export type AuthoredProjectSnapshot = {
+  kind: "uploaded_file";
+  ref: string;
+  size: number;
+  metadata: { format: typeof authoredProjectSourceFormat; name: string; digest: string; revisions: string[]; upstream?: string };
+};
+
+export class AuthoredProjectSourceError extends Error {}
+
+function invalidSource(message: string): never {
+  throw new AuthoredProjectSourceError(message);
+}
+
+function excluded(name: string): boolean {
+  const lower = name.toLowerCase();
+  return [".git", ".mao-source.json", "node_modules", ".npmrc", ".netrc"].includes(lower)
+    || (lower === ".env" || lower.startsWith(".env.")) && !/\.(example|sample|template)$/.test(lower);
+}
+
+function validSegment(name: string): boolean {
+  return Boolean(name) && name !== "." && name !== ".." && !excluded(name)
+    && !/[<>:"/\\|?*\u0000-\u001f\u007f]|[ .]$/.test(name)
+    && !/^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(name);
+}
+
+function validateFiles(entries: ReadonlyMap<string, Uint8Array>): void {
+  if (!entries.size || entries.size > maxFiles) invalidSource("项目源码文件数量无效");
+  const paths = new Map<string, { path: string; file: boolean }>();
+  for (const path of entries.keys()) {
+    const parts = path.split("/");
+    if (parts.length > 64 || !parts.every(validSegment)) invalidSource("项目源码包含不可移植路径");
+    for (const [index] of parts.entries()) {
+      const prefix = parts.slice(0, index + 1).join("/");
+      const key = prefix.normalize("NFC").toLowerCase();
+      const file = index === parts.length - 1;
+      const current = paths.get(key);
+      if (current && (current.path !== prefix || current.file !== file)) invalidSource("项目源码包含冲突路径");
+      paths.set(key, { path: prefix, file });
+    }
+  }
+}
+
+export async function readAuthoredProjectSourceArchive(bytes: Uint8Array): Promise<Map<string, Uint8Array>> {
+  const entries = await readZip(bytes, maxAuthoredProjectSourceSize, { storedOnly: true });
+  validateFiles(entries);
+  return entries;
+}
+
+export function parseWorkspaceDirectory(value: unknown): string | undefined {
+  if (typeof value !== "string" || !value.trim() || value.length > 4096 || /[\u0000-\u001f\u007f]/.test(value)) return;
+  return value;
+}
+
+function workspaceRelativePath(workspace: string, directory: string, container: boolean): string {
+  const input = container
+    ? directory === "/workspace" || directory.startsWith("/workspace/") ? directory.slice("/workspace".length + 1) : directory
+    : isAbsolute(directory) ? relative(workspace, directory) : directory;
+  if (!input || input === ".") return "";
+  const parts = input.replaceAll("\\", "/").split("/");
+  if (parts.some((part) => part !== "." && !validSegment(part))) invalidSource("目录必须位于当前厂长工作区内");
+  return parts.filter((part) => part !== ".").join("/");
+}
+
+type FileIdentity = { dev: number; ino: number; mode: number; size: number; mtimeMs: number; ctimeMs: number };
+
+function sameFile(before: FileIdentity, after: FileIdentity): boolean {
+  return before.dev === after.dev && before.ino === after.ino && before.mode === after.mode
+    && before.size === after.size && before.mtimeMs === after.mtimeMs && before.ctimeMs === after.ctimeMs;
+}
+
+async function snapshotFiles(workspace: string, directory: string, container: boolean) {
+  const canonicalWorkspace = await realpath(workspace);
+  let target = canonicalWorkspace;
+  for (const part of workspaceRelativePath(workspace, directory, container).split("/").filter(Boolean)) {
+    target = resolve(target, part);
+    if (!(await lstat(target)).isDirectory()) invalidSource("项目来源目录必须是工作区内的普通目录");
+  }
+
+  const entries = new Map<string, Uint8Array>();
+  let size = 22;
+  const visit = async (folder: string, prefix: string, depth: number) => {
+    if (depth > 64) invalidSource("项目源码目录层级过深");
+    const before = await lstat(folder);
+    const canonical = await realpath(folder);
+    const location = relative(canonicalWorkspace, canonical);
+    if (!before.isDirectory() || canonical !== folder || location === ".." || location.startsWith(".." + sep) || isAbsolute(location)) {
+      invalidSource("项目源码目录离开当前工作区");
+    }
+    for (const name of await readdir(folder)) {
+      if (excluded(name)) continue;
+      if (!validSegment(name)) invalidSource("项目源码包含不可移植路径");
+      const path = resolve(folder, name);
+      const entry = prefix + name;
+      const info = await lstat(path);
+      if (info.isDirectory()) {
+        await visit(path, entry + "/", depth + 1);
+        continue;
+      }
+      if (!info.isFile() || info.nlink !== 1) invalidSource("项目源码只支持普通文件和目录");
+      size += info.size + Buffer.byteLength(entry) * 2 + 76;
+      if (size > maxAuthoredProjectSourceSize || entries.size >= maxFiles) invalidSource("项目源码超过归档大小或文件数量限制");
+      const handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+      try {
+        const opened = await handle.stat();
+        if (!sameFile(info, opened) || opened.nlink !== 1 || await realpath(path) !== path) {
+          invalidSource("项目源码在归档时发生改变，请保存后重试");
+        }
+        const data = new Uint8Array(info.size);
+        let bytesRead = 0;
+        while (bytesRead < data.length) {
+          const next = await handle.read(data, bytesRead, data.length - bytesRead, bytesRead);
+          if (!next.bytesRead) break;
+          bytesRead += next.bytesRead;
+        }
+        if (bytesRead !== info.size || !sameFile(opened, await handle.stat())) {
+          invalidSource("项目源码在归档时发生改变，请保存后重试");
+        }
+        entries.set(entry, data);
+      } finally {
+        await handle.close();
+      }
+    }
+    if (!sameFile(before, await lstat(folder))) invalidSource("项目源码目录在归档时发生改变，请保存后重试");
+  };
+  await visit(target, "", 1);
+  validateFiles(entries);
+  return { entries, name: basename(target) + ".zip" };
+}
+
+export async function captureAuthoredProjectSource(
+  blob: Pick<BlobProvider, "put">, workspace: string, directory: string, container: boolean, repoUrl?: string,
+): Promise<AuthoredProjectSnapshot> {
+  const { entries, name } = await snapshotFiles(workspace, directory, container).catch((error) => {
+    if (error instanceof AuthoredProjectSourceError) throw error;
+    return invalidSource("无法读取当前厂长工作区内的项目目录");
+  });
+  const bytes = await createZip(entries);
+  const digest = digestBytes(bytes);
+  if (await blob.put(bytes, digest) !== digest) throw new Error("project source archive storage checksum mismatch");
+  const upstream = repositoryReference(repoUrl, "intake");
+  return {
+    kind: "uploaded_file", ref: `cas://${digest}`, size: bytes.byteLength,
+    metadata: { format: authoredProjectSourceFormat, name, digest, revisions: [], ...(upstream ? { upstream } : {}) },
+  };
+}
+
+export type AuthoredProjectPublication = { projectId: string; sourceId?: string; expectedDigest?: string };
+
+export function authoredProjectPublication(project: Project, input: AuthoredProjectPublication, snapshot: AuthoredProjectSnapshot) {
+  const eligible = project.sources.filter((source) => source.kind === "repo_url" || source.metadata.format === authoredProjectSourceFormat);
+  const source = input.sourceId ? eligible.find(({ id }) => id === input.sourceId) : eligible[0];
+  if (input.sourceId && !source || !input.sourceId && eligible.length > 1) invalidSource("请指定要发布的仓库或已归档来源 ID");
+  const previous = source?.fileRef && casReference.test(source.fileRef) ? source.fileRef : undefined;
+  if (input.expectedDigest && previous !== `cas://${input.expectedDigest}`) invalidSource("项目来源已改变，请读取当前摘要后重试");
+  const revisions = Array.isArray(source?.metadata.revisions)
+    ? source.metadata.revisions.filter((ref): ref is string => typeof ref === "string" && casReference.test(ref)) : [];
+  if (previous && previous !== snapshot.ref) revisions.push(previous);
+  const upstream = repositoryReference(source?.repoUrl ?? source?.metadata.upstream ?? snapshot.metadata.upstream, "intake");
+  return { source, changed: previous !== snapshot.ref, metadata: { ...snapshot.metadata,
+    revisions: [...new Set(revisions)].filter((ref) => ref !== snapshot.ref), ...(upstream ? { upstream } : {}),
+  } };
+}
+
+export function authoredProjectSourceReceipt(source: Pick<ProjectSource, "id" | "metadata"> | undefined) {
+  return source ? { sourceId: source.id, sourceDigest: source.metadata.digest as string } : {};
+}
+
+export async function extractAuthoredProjectSource(files: ReadonlyMap<string, Uint8Array>, directory: string) {
+  for (const [name, data] of files) {
+    const destination = join(directory, name);
+    await mkdir(dirname(destination), { recursive: true, mode: 0o755 });
+    await writeFile(destination, data, { flag: "wx", mode: 0o644 });
+  }
+}
+
+export async function checkoutAuthoredProjectSource(
+  blob: Pick<BlobProvider, "get" | "head">, project: Project, workspace: string, container: boolean,
+  input: { workspaceDir: string; sourceId?: string; sourceDigest?: string },
+) {
+  const authored = project.sources.filter((source) => source.metadata.format === authoredProjectSourceFormat);
+  const source = input.sourceId ? authored.find(({ id }) => id === input.sourceId) : authored.length === 1 ? authored[0] : undefined;
+  if (!source) invalidSource("请指定已归档的项目来源 ID");
+  const sourceDigest = input.sourceDigest ?? source.metadata.digest;
+  const ref = `cas://${sourceDigest}`;
+  if (typeof sourceDigest !== "string" || !casReference.test(ref)
+    || ref !== source.fileRef && !(Array.isArray(source.metadata.revisions) && source.metadata.revisions.includes(ref))) {
+    invalidSource("该版本不在项目的源码归档中");
+  }
+  const name = workspaceRelativePath(workspace, input.workspaceDir, container);
+  if (!validSegment(name)) invalidSource("签出目标须是厂长工作区中的新建子目录");
+  const info = await blob.head(sourceDigest);
+  if (!info || info.size > maxAuthoredProjectSourceSize) invalidSource("项目源码归档不可用");
+  const bytes = await blob.get(sourceDigest);
+  if (digestBytes(bytes) !== sourceDigest) invalidSource("项目源码归档校验失败");
+  const files = await readAuthoredProjectSourceArchive(bytes);
+  const directory = join(await realpath(workspace), name);
+  await mkdir(directory, { mode: 0o755 }).catch(() => invalidSource("无法创建签出目录，请使用新的工作区子目录"));
+  try {
+    await extractAuthoredProjectSource(files, directory);
+  } catch (error) {
+    await rm(directory, { recursive: true, force: true });
+    throw error;
+  }
+  return { sourceId: source.id, sourceDigest, workspaceDir: name };
+}

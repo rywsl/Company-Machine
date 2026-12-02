@@ -8,6 +8,7 @@ import type { BlobProvider } from "./providers";
 import { AsyncBusinessStore } from "./async-db";
 import { exportAsyncBusinessSystem, exportPortableRegistry, importAsyncBusinessSystem, installPortableRegistry, validatePortableBusinessDocument } from "./async-portability";
 import { inspectPortableFile, installPortableBlob } from "./business-package";
+import { portableAuthoredSourceDigests, verifyPortableAuthoredSourceFile } from "./portable-authored-sources";
 
 export const PLATFORM_BACKUP_FORMAT = "mao-platform-backup/1" as const;
 const digestPattern = /^sha256:[0-9a-f]{64}$/;
@@ -128,18 +129,25 @@ export async function verifyPlatformBackup(destination: string): Promise<Platfor
     if (actual.digest !== file.digest || actual.size !== file.size) problems.push({ kind: "mismatch", path: file.path });
   }
   const references = new Set<string>();
+  const authoredSources = new Set<string>();
   for (const system of manifest.systems) {
     if (!regularFiles.has(system.path)) continue;
     try {
       const document = JSON.parse(await readFile(join(root, system.path), "utf8"));
       validatePortableBusinessDocument(document);
       casReferences(document, references);
+      for (const digest of portableAuthoredSourceDigests(document)) authoredSources.add(digest);
     }
     catch { problems.push({ kind: "document", path: system.path }); }
   }
   const listedBlobs = new Map(manifest.blobs.map((blob) => [blob.digest, blob]));
   for (const blob of manifest.blobs) {
-    if (!references.has(blob.digest) || blob.path !== "blobs/" + blob.digest.slice(7)) problems.push({ kind: "blob", path: blob.path });
+    if (!references.has(blob.digest) || blob.path !== "blobs/" + blob.digest.slice(7)) {
+      problems.push({ kind: "blob", path: blob.path });
+    } else if (authoredSources.has(blob.digest) && regularFiles.has(blob.path)) {
+      try { await verifyPortableAuthoredSourceFile(join(root, blob.path)); }
+      catch { problems.push({ kind: "authored-source", path: blob.path }); }
+    }
   }
   for (const digest of references) if (!listedBlobs.has(digest)) problems.push({ kind: "blob", path: digest });
   return { ok: problems.length === 0, problems: problems.sort((a, b) => `${a.kind}:${a.path}`.localeCompare(`${b.kind}:${b.path}`)), manifest };
@@ -166,6 +174,7 @@ export async function createPlatformBackup(destination: string, context: Platfor
     });
     const systemFiles: PlatformBackupManifest["systems"] = [];
     const blobMap = new Map<string, { digest: string; path: string; size: number }>();
+    const authoredSources = new Set(exported.flatMap(({ document }) => [...portableAuthoredSourceDigests(document)]));
     await mkdir(join(stage, "systems"));
     await mkdir(join(stage, "blobs"));
     for (let index = 0; index < exported.length; index += 1) {
@@ -186,6 +195,7 @@ export async function createPlatformBackup(destination: string, context: Platfor
         await context.blob.getFile(digest, join(stage, blobPath));
         const actual = await inspectPortableFile(join(stage, blobPath), [...secrets]);
         if (actual.digest !== digest) fail("platform backup blob digest mismatch", { digest });
+        if (authoredSources.has(digest)) await verifyPortableAuthoredSourceFile(join(stage, blobPath));
         blobMap.set(digest, { digest, path: blobPath, size: actual.size });
       }
     }

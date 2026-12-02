@@ -22,6 +22,7 @@ import { businessGraphMaterialIdentity, businessGraphSampleLimit, businessGraphS
 import { claimOfflineGraphPlan, graphShadowDeclarations, prepareOfflineGraphPlan, type OfflineGraphEvidence, type OfflineGraphPlan, type ShadowOperatorCase } from "./business-graph-harness-shadow";
 import { resolveOperatorBinding } from "./operator-binding";
 import { repositoryReference, repositorySourcesToRemove } from "./project-sources";
+import { authoredProjectPublication, authoredProjectSourceReceipt, type AuthoredProjectPublication, type AuthoredProjectSnapshot } from "./authored-project-source";
 import type {
   Artifact,
   ActionReceipt,
@@ -739,6 +740,37 @@ export class SqliteStore {
   getProject(id: string): Project | undefined {
     const row = this.db.query("SELECT * FROM projects WHERE id = ?").get(id) as any;
     return row ? this.projectFromRow(row) : undefined;
+  }
+
+  publishAuthoredProjectSource(input: AuthoredProjectPublication, snapshot: AuthoredProjectSnapshot) {
+    return this.db.transaction(() => {
+      const project = this.getProject(input.projectId);
+      if (!project?.businessSystemId) return undefined;
+      const { source, changed, metadata } = authoredProjectPublication(project, input, snapshot);
+      if (!changed) return { projectId: project.id, systemId: project.businessSystemId, ...authoredProjectSourceReceipt(source), event: undefined };
+      const sourceId = source?.id ?? this.uuid();
+      const timestamp = this.timestamp();
+      this.recordIntakeUpload(snapshot.metadata.digest, snapshot.size);
+      if (source) {
+        this.db.query("UPDATE project_sources SET kind=?,repo_url=NULL,file_ref=?,local_folder=NULL,metadata=? WHERE id=? AND project_id=?")
+          .run(snapshot.kind, snapshot.ref, json(metadata), sourceId, project.id);
+      } else {
+        this.db.query("INSERT INTO project_sources (id,project_id,kind,file_ref,metadata,created_at) VALUES (?,?,?,?,?,?)")
+          .run(sourceId, project.id, snapshot.kind, snapshot.ref, json(metadata), timestamp);
+      }
+      this.db.query("UPDATE projects SET updated_at=? WHERE id=?").run(timestamp, project.id);
+      const sources = this.getProject(project.id)!.sources;
+      const primary = sources[0];
+      const machine = this.getBusinessUnit(`${project.id}:machine`);
+      if (machine?.projectId === project.id) {
+        this.db.query("UPDATE business_units SET machine_ref=?,metadata=?,updated_at=? WHERE id=? AND project_id=? AND kind='machine'")
+          .run(primary.repoUrl ?? primary.fileRef ?? primary.kind,
+            json({ ...machine.metadata, source_count: sources.length, source_kind: primary.kind }), timestamp, machine.id, project.id);
+      }
+      const result = { projectId: project.id, systemId: project.businessSystemId, sourceId, sourceDigest: snapshot.metadata.digest };
+      const event = this.appendEvent("project.source.published", result);
+      return { ...result, event };
+    }).immediate();
   }
 
   updateProject(id: string, input: ProjectUpdate): Project | undefined {

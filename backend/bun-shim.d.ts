@@ -93,6 +93,8 @@ declare module "node:path" {
 }
 
 declare module "node:fs/promises" {
+  export const lstat: (path: string) => Promise<ReturnType<typeof import("node:fs").lstatSync>>;
+  export const realpath: (path: string) => Promise<string>;
   export const open: (path: string, flags: string | number) => Promise<{
     read(buffer: Uint8Array, offset: number, length: number, position: number | null): Promise<{ bytesRead: number }>;
     write(buffer: Uint8Array, offset: number, length: number, position: number | null): Promise<{ bytesWritten: number }>;

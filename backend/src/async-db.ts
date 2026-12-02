@@ -12,6 +12,7 @@ import { factoryInputAssetsQuery, factoryInputCandidates, factoryRunInputSchema,
 import { runningUnitActivityProjects, unitActivityChangedEvent } from "./factory-workarea-counts";
 import { businessRunInputs, preserveBusinessRunParameters } from "./business-run-parameters";
 import { repositoryReference, repositorySourcesToRemove } from "./project-sources";
+import { authoredProjectPublication, authoredProjectSourceReceipt, type AuthoredProjectPublication, type AuthoredProjectSnapshot } from "./authored-project-source";
 import type { AsyncStorageProviders } from "./storage-factory";
 import { asyncTableColumns, type AsyncStateDatabase } from "./state-database";
 import { factoryRunContinuation, factoryRunDispatchEvent, factoryRunPlan, factoryRunSchema, factoryTargetUnavailable, insertFactoryRunContinuation, runAcceptanceFailure, selectFactoryRunContinuation, selectFactoryRunEdges, selectPendingFactoryRunContinuations, updateFactoryRunContinuation, type FactoryRunContinuationRow, type FactoryRunEdge, type FactoryRunRequest } from "./factory-run";
@@ -105,7 +106,7 @@ const asyncOperatorProfileWithoutImage = (unit: BusinessUnit, profiles: readonly
       ?? (configured.length === 0 ? fallback.find((profile) => profile.id === `foreman:${normalized}` || profile.runtime.toLowerCase() === normalized) : undefined)
     : configured.length === 1 ? configured[0] : configured.length === 0 && fallback.length === 1 ? fallback[0] : undefined;
 };
-type ProjectIntakeInput = { name: string; businessSystemId?: string; requirements?: string; repoUrl?: string; localFolder?: string; fileRef?: string; fileRefs?: string[] };
+type ProjectIntakeInput = { name: string; businessSystemId?: string; requirements?: string; repoUrl?: string; localFolder?: string; fileRef?: string; fileRefs?: string[]; authoredSource?: AuthoredProjectSnapshot };
 const dueDelivery = "((status='queued' AND (next_attempt_at IS NULL OR next_attempt_at<=?)) OR (status='delivering' AND (claim_until IS NULL OR claim_until<=?)))";
 
 function businessGraph(value: unknown) {
@@ -918,6 +919,36 @@ export class AsyncBusinessStore {
     return row ? this.projectFromRow(row) : undefined;
   }
 
+  async publishAuthoredProjectSource(input: AuthoredProjectPublication, snapshot: AuthoredProjectSnapshot) {
+    return this.atomic(async (transaction) => {
+      await transaction.query("UPDATE projects SET id=id WHERE id=?").run(input.projectId);
+      const row = await transaction.query("SELECT * FROM projects WHERE id=?").get(input.projectId) as any;
+      if (!row) return undefined;
+      const sources = await transaction.query("SELECT * FROM project_sources WHERE project_id=? ORDER BY created_at,id").all(input.projectId);
+      const project = {
+        ...this.projectFromRow(row),
+        sources: sources.map((item: any) => ({ id: item.id, projectId: item.project_id, kind: item.kind, repoUrl: item.repo_url ?? undefined,
+          fileRef: item.file_ref ?? undefined, localFolder: item.local_folder ?? undefined, metadata: parseJson(item.metadata), createdAt: item.created_at })),
+      };
+      if (!project.businessSystemId) return undefined;
+      const { source, changed, metadata } = authoredProjectPublication(project, input, snapshot);
+      if (!changed) return { projectId: project.id, systemId: project.businessSystemId, ...authoredProjectSourceReceipt(source) };
+      const sourceId = source?.id ?? this.uuid();
+      const timestamp = this.timestamp();
+      if (source) {
+        await transaction.query("UPDATE project_sources SET kind=?,repo_url=NULL,file_ref=?,local_folder=NULL,metadata=? WHERE id=? AND project_id=?")
+          .run(snapshot.kind, snapshot.ref, json(metadata), sourceId, project.id);
+      } else {
+        await transaction.query("INSERT INTO project_sources (id,project_id,kind,file_ref,metadata,created_at) VALUES (?,?,?,?,?,?)")
+          .run(sourceId, project.id, snapshot.kind, snapshot.ref, json(metadata), timestamp);
+      }
+      await transaction.query("UPDATE projects SET updated_at=? WHERE id=?").run(timestamp, project.id);
+      const result = { projectId: project.id, systemId: project.businessSystemId, sourceId, sourceDigest: snapshot.metadata.digest };
+      await this.appendEventWith(transaction, "project.source.published", result);
+      return result;
+    });
+  }
+
   async updateProject(id: string, input: ProjectUpdate): Promise<Project | undefined> {
     return this.atomic(async (transaction) => {
       await transaction.query("UPDATE projects SET id=id WHERE id=?").run(id);
@@ -1153,15 +1184,16 @@ export class AsyncBusinessStore {
     };
     await transaction.query("INSERT INTO projects(id,business_system_id,name,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?)")
       .run(project.id, project.businessSystemId ?? null, project.name, json(redactStoredValue(project.metadata)), timestamp, timestamp);
-    const sources: Array<Pick<ProjectSource, "kind" | "repoUrl" | "localFolder" | "fileRef">> = [];
-    if (input.repoUrl) sources.push({ kind: "repo_url", repoUrl: input.repoUrl });
+    const sources: Array<Pick<ProjectSource, "kind" | "repoUrl" | "localFolder" | "fileRef"> & { metadata?: Record<string, unknown> }> = [];
+    if (input.authoredSource) sources.push({ kind: input.authoredSource.kind, fileRef: input.authoredSource.ref, metadata: input.authoredSource.metadata });
+    else if (input.repoUrl) sources.push({ kind: "repo_url", repoUrl: input.repoUrl });
     if (input.localFolder) sources.push({ kind: "local_folder", localFolder: input.localFolder });
     const files = new Set([...(input.fileRefs ?? []), ...(input.fileRef ? [input.fileRef] : [])]);
     for (const fileRef of files) sources.push({ kind: "uploaded_file", fileRef });
     for (const source of sources) {
-      const row = { ...source, id: this.uuid(), projectId: project.id, metadata: {}, createdAt: timestamp };
+      const row = { ...source, id: this.uuid(), projectId: project.id, metadata: source.metadata ?? {}, createdAt: timestamp };
       await transaction.query("INSERT INTO project_sources(id,project_id,kind,repo_url,file_ref,local_folder,metadata,created_at) VALUES (?,?,?,?,?,?,?,?)")
-        .run(row.id, row.projectId, row.kind, row.repoUrl ?? null, row.fileRef ?? null, row.localFolder ?? null, "{}", timestamp);
+        .run(row.id, row.projectId, row.kind, row.repoUrl ?? null, row.fileRef ?? null, row.localFolder ?? null, json(row.metadata), timestamp);
       project.sources.push(row);
     }
     return project;

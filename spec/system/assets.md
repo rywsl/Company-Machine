@@ -423,6 +423,8 @@ bindings 的输入文件格式为 `{resources: {key: {kind, fingerprint, ref?, s
 
 编排页面的多选导出使用 `mao.business-bundle/1`。工厂拓扑中的工作区节点可以通过 Shift 选择后合并为一个 ZIP 包。包内的 `systems/` 文件继续使用 `mao.business-system/1`，`manifest.json` 记录每个成员的来源标识、成员类型、摘要和大小，并在 `blobs/` 中对共享 CAS 文件去重。Registry 产线投影使用 `registry_line` 成员类型，导入时重建为待验收的业务系统包装，以便在买方 MAO 中独立配置和运行。
 
+业务包、业务 Bundle 和平台备份包含厂长发布的项目源码快照及其历史版本。每个快照由独立的 CAS 引用指向 ZIP 文件，导入验证摘要、引用闭包和源码路径后才恢复项目。买方可直接从归档源码重新激活项目。网页业务包和 Bundle 的传输上限均为 64 MiB。
+
 Bundle 的 `protection` 仍使用 `mode: plaintext` 与 `envelope: portable`。读取方先完整校验 ZIP、manifest、成员文档、CAS 闭包和摘要，再执行任何安装。未知 envelope、加密条目、重复路径、路径穿越和超出归档上限的包必须拒绝。未来加解密、授权密钥和并发额度继续通过 protection 扩展实现。
 
 导出清洗器统一处理业务定义、Graph、Operator 文本、运行摘要和连接器配置中的敏感字段、内嵌凭据语法、授权 URL、主机路径和已配置密钥值。已知密钥出现在 JSON 或 CAS 文件时终止导出。导入只创建买方 Vault 引用，密钥值、卖方运行队列、会话和容器状态不进入包。

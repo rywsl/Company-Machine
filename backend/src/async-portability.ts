@@ -185,6 +185,7 @@ function rows(value: unknown, name: string): Json[] {
 
 function rewrite(value: unknown, ids: Map<string, string>): unknown {
   if (typeof value === "string") {
+    if (/^cas:\/\/sha256:[a-f0-9]{64}$/.test(value)) return value;
     const direct = ids.get(value);
     if (direct) return direct;
     const link = /^((?:intake|project|unit|source|record|artifact|material):\/\/)([^/]+)(.*)$/.exec(value);

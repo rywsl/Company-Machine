@@ -1,4 +1,5 @@
 import { repositoryReference } from "./project-sources";
+import { authoredProjectSourceFormat, authoredProjectSourceReceipt, captureAuthoredProjectSource, checkoutAuthoredProjectSource, type AuthoredProjectSnapshot } from "./authored-project-source";
 import { webStaticResponse } from "./web-static";
 import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -377,7 +378,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   }));
   const legacyPromise = kernelPromise.then((kernel) => kernel.legacy);
   const prepareSources: PrepareProjectSources = (project, settings) => {
-    if (process.platform === "win32" && settings?.cloneRepositories !== false) return Promise.resolve(undefined);
+    if (process.platform === "win32" && settings?.cloneRepositories !== false
+      && !project.sources.some((source) => source.metadata.format === authoredProjectSourceFormat)) return Promise.resolve(undefined);
     return prepareProjectSources(project, async (digest) => {
     const info = await storage.blob.head(digest);
     if (!info) return undefined;
@@ -386,10 +388,13 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   };
   const mailboxRequests = new WeakSet<Request>();
   type MailboxTransaction = { store: AsyncBusinessStore; inboxId: string; afterCommit: Array<() => Promise<void> | void> };
-  const registerRepository = async (store: AsyncBusinessStore, { name, repoUrl, requirements, systemId }: Parameters<NonNullable<AsyncCoordinatorOptions["registerRepository"]>>[0]) => {
-    const intake = await store.onboardProject({ name, repoUrl, requirements, businessSystemId: systemId }, false);
+  const registerRepository = async (store: AsyncBusinessStore, { name, repoUrl, requirements, systemId }: Parameters<NonNullable<AsyncCoordinatorOptions["registerRepository"]>>[0],
+    snapshot?: AuthoredProjectSnapshot) => {
+    const intake = await store.onboardProject({ name, repoUrl, requirements, businessSystemId: systemId, authoredSource: snapshot }, false);
     const project = intake?.project;
-    return project?.businessSystemId ? { projectId: project.id, systemId: project.businessSystemId } : undefined;
+    return project?.businessSystemId ? {
+      projectId: project.id, systemId: project.businessSystemId, ...authoredProjectSourceReceipt(snapshot ? project.sources[0] : undefined),
+    } : undefined;
   };
   const deliveryPromise = storePromise.then((store) => new AsyncDeliveryWebhookManager(store, storage.secret));
   const objectiveEnabled = async () => (await readAssetFactoryConfig(asyncRoot))?.continuity?.enabled === true;
@@ -438,11 +443,18 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       return fetch(request);
     },
     registerRepository: (input) => registerRepository(store, input),
+    captureProjectSource: (workspace, directory, container, repoUrl) => captureAuthoredProjectSource(storage.blob, workspace, directory, container, repoUrl),
+    checkoutAuthoredProject: async (workspace, container, id, input) => {
+      const project = await store.getProject(id);
+      if (project) return checkoutAuthoredProjectSource(storage.blob, { ...project, sources: await store.listProjectSources(id) }, workspace, container, input);
+    },
     foremanMutation: async (inboxId, token, request, apply) => {
       const afterCommit: MailboxTransaction["afterCommit"] = [];
       const reply = await store.applyForemanMailboxWrite(inboxId, token, request, (scoped) => apply({
         fetchBusiness: (request) => serveRequest(request, { store: scoped, inboxId, afterCommit }),
         registerRepository: (input) => registerRepository(scoped, input),
+        registerAuthoredProject: (input, snapshot) => registerRepository(scoped, input, snapshot),
+        publishAuthoredProject: (input, snapshot) => scoped.publishAuthoredProjectSource(input, snapshot),
       }));
       if (reply.ok) await Promise.allSettled(afterCommit.map(async (effect) => effect()));
       return reply;
