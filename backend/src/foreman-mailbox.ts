@@ -71,6 +71,7 @@ export const foremanMailboxContract = [
   "普通对话可用 project.register 登记仓库，传入 repoUrl 和可选 name，用户只提供需求时，传 requirements 保存原始需求并省略 repoUrl。仓库地址必须来自用户或已登记的项目来源。提供当前轮可见的 systemId 把项目添加到该业务系统，省略时新建业务系统。响应提供 projectId 和 systemId，后续操作直接使用这些 ID。",
   "business.bind 使用 systemId、unitId、harness 和可选 model。",
   "business.script.get 使用 systemId 和 unitId 读取 JavaScript Operator 脚本。business.script.update 使用 systemId、unitId 和 source 更新脚本。脚本修改只能通过厂长邮箱完成，语言固定为 JavaScript。",
+  "脚本 Operator 可从 MAO_SCRIPT_INPUT_FILE 的 machines 读取本次运行同一项目的 Machine。执行真实调用时，用 stdout 输出 mao.machine_call JSONL，两条记录使用同一个 callId 与 machineId，phase 分别为 started 和 finished。可带 name、input、output 和 exitCode，失败时填 status=failed。不要把密钥写入调用记录。",
   "business.artifact 使用 projectId、kind、ref、summary 和可选的 recordType、files。files 只含文件引用。",
   "business.conversion 使用 systemId、kind、summary 和可选 inputs、outputs。business.conversions 读取转换状态。business.runs 读取运行和 Operator 状态。business.artifacts 与 business.materials 读取业务记录。business.run 使用 systemId 和可选 inputs、mode。mode 为 debug 时只运行该生产单元，为 start 时成功后继续产线。",
   "business.run.show 使用 systemId、runId 和可选 unitRunId，读取工位等待原因、动作请求与回执。business.action.retry 使用 systemId、runId、unitRunId、actionId，把符合条件的原厂长处理轮重新排队，再读取诊断确认进度。",

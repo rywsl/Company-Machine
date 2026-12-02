@@ -2863,6 +2863,12 @@ button:disabled {
   padding-right: 8px;
   scrollbar-gutter: stable;
 }
+.run-work-log-list { display: grid; gap: 8px; padding-bottom: 12px; }
+.run-work-call { padding: 0 10px; border: 1px solid var(--line-soft); border-radius: 8px; }
+.run-work-call > summary { gap: 12px; }
+.run-work-call .run-unit-heading { min-width: 0; }
+.run-work-call .status-badge { flex-shrink: 0; }
+.run-work-call pre { max-height: 240px; overflow: auto; }
 .run-unit-card {
   margin-top: 14px;
   padding: 0 14px;

@@ -66,6 +66,7 @@ import { SettingsPage } from "./components/SettingsPage";
 import { ReadonlyMonacoEditor } from "./components/ReadonlyMonacoEditor";
 import { WorkareaIntegrations } from "./components/WorkareaIntegrations";
 import { LoadingIndicator } from "./components/LoadingIndicator";
+import { RunWorkLog } from "./components/RunWorkLog";
 import { BusinessRunParameters, readBusinessRunParameters } from "./components/BusinessRunParameters";
 import type {
   AssetPageData,
@@ -1836,6 +1837,7 @@ function BusinessRunDetails({
         </div>
       )}
       {loading && <LoadingIndicator label="正在读取运行详情…" />}
+      <RunWorkLog systemId={businessSystemId} runId={run.id} units={latest.units ?? []} active={["queued", "running"].includes(latest.status)} />
       {latest.units?.map((unit) => {
         const waiting = unit.status === "waiting_resources";
         const wait = waiting ? waits.get(unit.id) : undefined;

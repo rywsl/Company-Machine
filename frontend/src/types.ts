@@ -95,6 +95,28 @@ export interface UnitRun {
   updatedAt?: string;
 }
 
+export interface RunWorkEvent {
+  id: string;
+  seq: number;
+  unitRunId: string;
+  at: string;
+  phase: "started" | "finished";
+  type: "tool" | "script" | "machine";
+  sessionId?: string;
+  callId?: string;
+  name?: string;
+  machineId?: string;
+  status: "running" | "completed" | "failed";
+  input?: unknown;
+  output?: unknown;
+  exitCode?: number;
+}
+
+export interface RunWorkLogPage {
+  items: RunWorkEvent[];
+  olderCursor: number | null;
+}
+
 export interface BusinessRun {
   id: string;
   businessSystemId: string;

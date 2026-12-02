@@ -20,6 +20,8 @@ import { validateOperatorSandboxGrant, type OperatorSandboxGrant } from "./runti
 import { getActivePlatformSettings } from "./platform-settings";
 import { promptText } from "./prompt-catalog";
 import type { OperatorPermissionFeedback } from "./operator-permission-feedback";
+import { scriptMachineCall } from "./run-work-log";
+import { randomUuid } from "./legacy/foundation";
 
 export interface OperatorCoordinatorOptions {
   store: SqliteStore;
@@ -47,6 +49,18 @@ type MaterialRecord = ReturnType<SqliteStore["resolveBusinessRunMaterialRefs"]>[
 type MountedFile = ArtifactFileGrant & { containerPath: string; localPath?: string };
 
 type ScriptOperator = { source: string; language: "javascript" };
+
+async function* scriptLines(stdout: ReadableStream<Uint8Array>) {
+  const decoder = new TextDecoder();
+  let pending = "";
+  for await (const chunk of stdout) {
+    const lines = (pending + decoder.decode(chunk, { stream: true })).split("\n");
+    pending = lines.pop() ?? "";
+    yield* lines;
+  }
+  pending += decoder.decode();
+  if (pending) yield pending;
+}
 
 export function operatorRecordType(value: unknown): "artifact" | "material" | undefined {
   if (value === undefined) return "material";
@@ -331,6 +345,13 @@ export class OperatorCoordinator {
         } : undefined,
       }));
       const permissionFeedback = this.options.store.getOperatorPermissionFeedback(unitRun.id);
+      const machines = this.options.store.listUnitRuns(runId).flatMap((attempt) => {
+        const machine = this.options.store.getBusinessUnit(attempt.unitId);
+        return machine?.kind === "machine" && machine.projectId === projectId
+          ? [{ id: machine.id, name: machine.name, unitRunId: attempt.id }]
+          : [];
+      });
+      const machineIds = new Set(machines.map(({ id }) => id));
       const input = JSON.stringify({
         version: 1,
         runId,
@@ -338,6 +359,7 @@ export class OperatorCoordinator {
         project: { id: project.id, name: project.name, requirements: project.metadata.requirements, sources: project.sources },
         inputs: claimed.inputs,
         materials,
+        machines,
         ...(permissionFeedback.length ? { permissionFeedback } : {}),
       });
       writeFileSync(scriptPath, script.source, { encoding: "utf8", mode: 0o600 });
@@ -353,18 +375,31 @@ export class OperatorCoordinator {
         stdout: "pipe",
         stderr: "ignore",
       });
-      const [stdout, exitCode] = await Promise.all([
-        new Response(child.stdout).text(),
-        child.exited,
-      ]);
+      const scriptOutput: Array<Record<string, unknown>> = [];
+      const logSessionId = randomUuid();
+      for await (const line of scriptLines(child.stdout)) {
+        let value: unknown;
+        try { value = JSON.parse(line.replace(/^\uFEFF/, "")); } catch { continue; }
+        if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+        const record = value as Record<string, unknown>;
+        if (record.type === "mao.machine_call") {
+          const call = scriptMachineCall(record, machineIds);
+          if (call && !this.closed && !this.cancelledRuns.has(runId)) {
+            const { phase, ...detail } = call;
+            this.options.events.publish(`operator.script.call.${phase}`, {
+              ...detail, runId, unitRunId: unitRun.id, unitId: unit.id,
+              businessSystemId: unit.businessSystemId, projectId, sessionId: logSessionId,
+            });
+          }
+        } else scriptOutput.push(record);
+      }
+      const exitCode = await child.exited;
       if (exitCode !== 0) throw new Error(`脚本退出码 ${exitCode}`);
       const records: ArtifactDraft[] = [];
       let waitingForForeman = false;
-      for (const line of stdout.replace(/^\uFEFF/, "").split(/\r?\n/).map((item) => item.trim()).filter(Boolean)) {
-        let value: unknown;
-        try { value = JSON.parse(line); } catch { continue; }
-        if (value && typeof value === "object" && !Array.isArray(value) && (value as Record<string, unknown>).type === "mao.signal") {
-          const signal = value as Record<string, unknown>;
+      for (const value of scriptOutput) {
+        if (value.type === "mao.signal") {
+          const signal = value;
           const summary = typeof signal.summary === "string" ? signal.summary.trim() : "";
           if (!summary) continue;
           const kind = this.isSignalKind(signal.kind) ? signal.kind : "question";

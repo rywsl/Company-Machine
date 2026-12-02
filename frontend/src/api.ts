@@ -1,4 +1,5 @@
 import type {
+  RunWorkLogPage,
   AssetPageData,
   AssetRecord,
   Bootstrap,
@@ -358,6 +359,8 @@ export const getBusinessRun = (runId: string, signal?: AbortSignal) =>
   api<BusinessRun>(`/api/v1/runs/${encodeURIComponent(runId)}`, { signal });
 export const getBusinessRunDiagnosis = (systemId: string, runId: string, signal?: AbortSignal) =>
   api<BusinessRunDiagnosis>(`/api/v1/business-systems/${encodeURIComponent(systemId)}/runs/${encodeURIComponent(runId)}/diagnosis`, { signal });
+export const getRunWorkLog = (systemId: string, runId: string, signal: AbortSignal, cursor?: { direction: "before" | "after"; seq: number }) =>
+  api<RunWorkLogPage>(`/api/v1/business-systems/${encodeURIComponent(systemId)}/runs/${encodeURIComponent(runId)}/work-log${cursor ? `?${cursor.direction}=${cursor.seq}` : ""}`, { signal });
 
 async function downloadFile(path: string, name: string, fallback: string, showServerError = false): Promise<void> {
   const target = new URL(path, window.location.origin);

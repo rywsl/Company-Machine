@@ -212,6 +212,14 @@ test("async run diagnosis and action retry honor Foreman's project scope", async
     } }] });
     expect((await request(`/${run.id}/diagnosis?unit_run_id=${hidden.unit.id}`)).status).toBe(403);
     expect((await request(`/${run.id}/diagnosis?unit_run_id=${target.unit.id}`)).status).toBe(200);
+    await store.appendEvent("operator.session.tool.started", { runId: run.id, unitRunId: target.unit.id, metadata: { toolName: "Visible call" } });
+    await store.appendEvent("operator.session.tool.started", { runId: run.id, unitRunId: hidden.unit.id, metadata: { toolName: "Hidden call" } });
+    const workLog = await request(`/${run.id}/work-log`);
+    expect(workLog.status).toBe(200);
+    const logged = await workLog.json() as { items: unknown[] };
+    expect(logged.items).toMatchObject([{ unitRunId: target.unit.id, name: "Visible call" }]);
+    expect(logged.items).toHaveLength(1);
+    expect((await request(`/${run.id}/work-log?unit_run_id=${hidden.unit.id}`)).status).toBe(403);
     expect((await request(`/${run.id}/unit-runs/${hidden.unit.id}/actions/${hidden.actionId}/retry`, "POST")).status).toBe(403);
     const receipt = await store.getActionReceipt(target.actionId);
     const retry = `/${run.id}/unit-runs/${target.unit.id}/actions/${target.actionId}/retry`;

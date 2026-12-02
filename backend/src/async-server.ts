@@ -35,6 +35,7 @@ import { commitObjectivePlan } from "./objective-plan-store";
 import { OfflineObjectiveWorkers, offlineObjectiveWorkerProfile } from "./objective-worker";
 import { asyncTableColumns } from "./state-database";
 import { readBusinessRunEvidence } from "./run-evidence";
+import { readRunWorkLogAsync, workLogBefore } from "./run-work-log";
 import { foremanActionContext } from "./foreman-action-context";
 import { foremanMailboxPermissionGrantScope, foremanMailboxPermissionResponseInbox, foremanMailboxRunSystems, foremanPermissionGrantSignalQuery, foremanPermissionGrantUnitRunQuery, permissionGrantTargetMatches } from "./foreman-mailbox";
 import { foremanUnavailableGraceSeconds, redactHumanActionText, validateHumanActionAnswer } from "./human-action-cards";
@@ -2449,7 +2450,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
          }
         return response({ ...result.run, idempotent_replay: result.duplicate }, result.duplicate ? 200 : 202);
       }
-      const runDiagnosis = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/runs\/([^/]+)\/diagnosis$/);
+      const runDiagnosis = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/runs\/([^/]+)\/(diagnosis|work-log)$/);
       if (runDiagnosis && method === "GET") {
         const systemId = id(runDiagnosis[1]);
         const run = await business.getBusinessRun(id(runDiagnosis[2]));
@@ -2468,6 +2469,12 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           unit.projectId && scope.projectIds.has(unit.projectId) && (projectId === null || unit.projectId === projectId)).map((unit) => unit.id));
         const units = visibleUnitIds ? unitRuns.filter((unit) => visibleUnitIds.has(unit.unitId)) : unitRuns;
         if (scoped && !units.length) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该运行工位权限" }, 403);
+        if (runDiagnosis[3] === "work-log") {
+          const before = workLogBefore(url.searchParams.get("before"));
+          const after = workLogBefore(url.searchParams.get("after"));
+          if (Number.isNaN(before) || Number.isNaN(after) || (before !== undefined && after !== undefined)) return response({ error: "invalid work-log cursor" }, 400);
+          return response(await readRunWorkLogAsync(business.db, run.id, units.map(({ id }) => id), before, after));
+        }
         const waits = await foremanActionContext(business.db, { systemId, runId: run.id, projectId: projectId ?? undefined, unitRunIds: scoped || selected ? units.map(({ id }) => id) : undefined, limit: 32 });
         const byUnit = new Map(waits.map((wait) => [wait.unitRunId, wait]));
         return response({ id: run.id, status: run.status, trigger: run.trigger, units: units.map(({ id, unitId, status }) => ({ id, unitId, status, wait: byUnit.get(id) })) });
