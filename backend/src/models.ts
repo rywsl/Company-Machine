@@ -112,12 +112,13 @@ export interface ProjectSource {
   createdAt: string;
 }
 
-export interface ProjectSourcePatch {
+export type ProjectSourcePatch = { id: string; remove: true } | {
   id: string;
+  remove?: undefined;
   repoUrl?: string | null;
   fileRef?: string | null;
   metadata?: Record<string, unknown>;
-}
+};
 
 export interface ProjectUpdate {
   name?: string;

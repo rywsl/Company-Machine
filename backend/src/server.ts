@@ -1767,6 +1767,11 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         const patches = [];
         for (const item of body.sources) {
           if (!item || typeof item !== "object" || typeof item.id !== "string" || !sourceIds.has(item.id)) return response({ error: "each source patch requires a source id from this project" }, 400);
+          if (item.remove !== undefined) {
+            if (item.remove !== true || Object.keys(item).some((key) => key !== "id" && key !== "remove")) return response({ error: "a source removal requires only the source id and remove: true" }, 400);
+            patches.push({ id: item.id, remove: true } as const);
+            continue;
+          }
           const patch: { id: string; repoUrl?: string | null; fileRef?: string | null; metadata?: Record<string, unknown> } = { id: item.id };
           if (item.repo_url !== undefined) {
             if (item.repo_url !== null && (!repositoryReference(item.repo_url, "intake") || typeof item.repo_url !== "string")) return response({ error: "source repository reference is invalid" }, 400);

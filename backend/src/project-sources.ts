@@ -1,4 +1,4 @@
-import type { Project } from "./models";
+import type { Project, ProjectSource, ProjectSourcePatch } from "./models";
 
 export function repositoryReference(value: unknown, mode: "public" | "intake" = "public"): string | undefined {
   if (typeof value !== "string" || !value.trim() || /[\u0000-\u001f\u007f]/.test(value)) return undefined;
@@ -16,6 +16,20 @@ export function repositoryReference(value: unknown, mode: "public" | "intake" = 
   } catch {
     return /^[\w.-]+@[\w.-]+:[^\s\\?#]+$/.test(reference) ? reference : undefined;
   }
+}
+
+export function repositorySourcesToRemove(sources: ProjectSource[], patches: ProjectSourcePatch[], requirements: unknown): ProjectSource[] {
+  const ids = new Set(patches.map(({ id }) => id));
+  if (ids.size !== patches.length) throw new Error("duplicate source patch");
+  const removed = patches.filter(({ remove }) => remove).map(({ id }) => {
+    const source = sources.find((item) => item.id === id);
+    if (source?.kind !== "repo_url") throw new Error("only an existing repository source can be removed");
+    return source;
+  });
+  if (removed.length && removed.length === sources.length && (typeof requirements !== "string" || !requirements.trim())) {
+    throw new Error("a project requires a source or project requirements");
+  }
+  return removed;
 }
 
 export function projectSourceFacts(project: Project, localAccess: boolean): Array<{

@@ -41,7 +41,7 @@ function values(args: string[], name: string): string[] {
 
 export function usage(scope?: string): string {
   if (scope && isStationScope(scope)) return stationUsage(scope);
-  if (scope === "project") return `factory project commands\n  register --repo URL [--name NAME] [--system ID]\n  intake --name NAME [--repo URL | --folder PATH | --file PATH | --file-ref REF]\n  fetch PROJECT SHA256 --output PATH\n  secret request PROJECT --name KEY --purpose PURPOSE`;
+  if (scope === "project") return `factory project commands\n  register (--repo URL | --requirements TEXT) [--name NAME] [--system ID]\n  intake --name NAME [--repo URL | --folder PATH | --file PATH | --file-ref REF]\n  fetch PROJECT SHA256 --output PATH\n  secret request PROJECT --name KEY --purpose PURPOSE`;
   if (scope === "business") return `factory business commands\n  units ID\n  bind ID UNIT --harness ID [--model ID]\n  links\n  link SOURCE_SYSTEM TARGET_SYSTEM\n  unlink SOURCE_SYSTEM TARGET_SYSTEM\n  run ID [--input REF] [--mode debug|start]\n  runs ID\n  improvements ID\n  improvement-plan ID --decision retry|new_run|patch_machine|patch_operator|combined\n  revisions ID\n  controls ID\n  permission-grant ID --target-id OPERATOR --grant JSON|--grant-file PATH [--scope future|queued|running]\n  revision-create ID --target-kind machine|operator --target-id ID --patch-summary TEXT\n  control-request ID --target-kind machine|operator --target-id ID --kind patch|restart\n  control-apply ID --control-id ID\n  export ID [--package DEST]\n  verify PACKAGE\n  import PACKAGE --root NEW_ROOT\n  accept ID [--bindings FILE]\n  graph ID [--file PATH]\n  artifact PROJECT_ID --file PATH\n  conversion ID --kind KIND --summary TEXT [--input REF] [--output REF]`;
   if (scope === "foreman") return `factory foreman commands\n  inbox [--limit N]\n  claim ID\n  done ID\n  conversion ls [--status open|in_progress|resolved] [--root PATH]`;
   if (scope === "runtime") return `factory runtime commands\n  status\n  ensure-ready\n  doctor [--image DIGEST]`;
@@ -335,13 +335,13 @@ async function runCommand(argv: string[]): Promise<number> {
         const options = new Map<string, string>();
         for (let index = 1; index < args.length; index += 2) {
           const [flag, argument] = [args[index], args[index + 1]];
-          if (!["--repo", "--name", "--system"].includes(flag) || !argument || argument.startsWith("--") || options.has(flag)) {
-            throw new CliUsageError("project register expects --repo URL [--name NAME] [--system ID]");
+          if (!["--repo", "--requirements", "--name", "--system"].includes(flag) || !argument || argument.startsWith("--") || options.has(flag)) {
+            throw new CliUsageError("project register expects --repo URL or --requirements TEXT, with optional --name and --system");
           }
           options.set(flag, argument);
         }
-        const input = parseRepositoryRegistration({ repoUrl: options.get("--repo"), name: options.get("--name"), systemId: options.get("--system") });
-        if (!input) throw new CliUsageError("project register requires a repository URL without credentials");
+        const input = parseRepositoryRegistration({ repoUrl: options.get("--repo"), requirements: options.get("--requirements"), name: options.get("--name"), systemId: options.get("--system") });
+        if (!input) throw new CliUsageError("project register requires a valid repository URL or non-empty requirements");
         const result = app.registerRepository(input);
         if (!result) throw new Error("business system was not found");
         console.log(JSON.stringify(result, null, 2));
