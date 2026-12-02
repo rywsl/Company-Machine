@@ -8,6 +8,62 @@ import { RunPlan } from "../src/legacy/runplan";
 import { LocalKmsProvider, type SecretProvider } from "../src/providers";
 import { VaultStore } from "../src/vault";
 
+test("async Foreman timeline pages visible turns and preserves reply scope", async () => {
+  const oldScopes = process.env.MAO_AUTH_SCOPES_JSON;
+  const root = mkdtempSync(join(tmpdir(), "mao-async-foreman-timeline-"));
+  const app = createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" } });
+  try {
+    const store = await app.store;
+    const system = await store.createBusinessSystem({ name: "Foreman history" });
+    const other = await store.createBusinessSystem({ name: "Other history" });
+    const project = await store.createProject({ name: "Scoped project", businessSystemId: system.id });
+    process.env.MAO_AUTH_SCOPES_JSON = JSON.stringify({
+      project: { role: "foreman", projects: [project.id] },
+      admin: { role: "admin" },
+    });
+    const metadata = { business_system_id: system.id, project_id: project.id };
+    const { envelope: visible } = await store.enqueueForemanTalk({ body: "Visible turn", metadata });
+    const { envelope: privateTurn } = await store.enqueueForemanTalk({
+      body: "Private turn", metadata: { business_system_id: other.id },
+    });
+    const { envelope: systemTurn } = await store.enqueueForemanTalk({
+      body: "System turn", metadata: { business_system_id: system.id },
+    });
+    for (let index = 0; index < 200; index++) {
+      await store.appendEvent("foreman.reply.delta", { inbox_id: visible.id, text: String(index), raw: "private trace" });
+    }
+    await store.appendEvent("foreman.session.tool.finished", {
+      inboxId: visible.id, toolName: "Read project", toolCallId: "tool-1", toolStatus: "completed",
+    });
+    await store.appendEvent("foreman.reply.delta", { inboxId: privateTurn.id, text: "private turn output" });
+    await store.appendEvent("foreman.reply.delta", { inboxId: systemTurn.id, text: "system-only output" });
+    expect(await store.replyForemanMessage(visible.id, "Scoped reply", { business_system_id: other.id })).toMatchObject({
+      message: { metadata: { ...metadata, inbox_id: visible.id } },
+    });
+    const get = (path: string, token = "project") => app.fetch(new Request("http://remote.example" + path, {
+      headers: { authorization: "Bearer " + token },
+    }));
+    const timeline = "/api/web/foreman/timeline";
+    const query = `${timeline}?inboxId=${visible.id}&inboxId=${privateTurn.id}&inboxId=${systemTurn.id}`;
+    const first = await (await get(query)).json();
+    expect(first.items).toHaveLength(200);
+    expect(first.items[0].data).toEqual({ inboxId: visible.id, text: "0" });
+    expect(first.hasMore).toBe(true);
+    const second = await (await get(`${query}&after=${first.cursor}`)).json();
+    expect(second.items.map((entry: { data: unknown }) => entry.data)).toEqual([
+      { inboxId: visible.id, toolName: "Read project", toolCallId: "tool-1", toolStatus: "completed" },
+    ]);
+    expect(second.hasMore).toBe(false);
+    expect((await get(`${timeline}?inboxId=${visible.id}&after=-1`)).status).toBe(400);
+    const filtered = await (await get(`${timeline}?business_system_id=${other.id}&inboxId=${visible.id}`, "admin")).json();
+    expect(filtered.items).toEqual([]);
+  } finally {
+    await app.shutdown();
+    rmSync(root, { recursive: true, force: true });
+    if (oldScopes === undefined) delete process.env.MAO_AUTH_SCOPES_JSON; else process.env.MAO_AUTH_SCOPES_JSON = oldScopes;
+  }
+});
+
 test("async factory links serialize opposing writes and only project authorized endpoints", async () => {
   const previous = { scopes: process.env.MAO_AUTH_SCOPES_JSON, csrf: process.env.MAO_CSRF_TOKEN };
   const root = mkdtempSync(join(tmpdir(), "mao-async-factory-links-"));

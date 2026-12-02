@@ -2678,7 +2678,7 @@ export class SqliteStore {
   }): Event[] {
     return this.db.transaction(() => {
       const completedAt = this.timestamp();
-      const current = this.db.query<{ started_at: string | null; queued_at: string | null; created_at: string }>("SELECT started_at,queued_at,created_at FROM foreman_outbox WHERE id=? AND status='claimed' AND (? IS NULL OR claim_token=?)").get(id, result.claimToken ?? null, result.claimToken ?? null);
+      const current = this.db.query<{ message_id: string; started_at: string | null; queued_at: string | null; created_at: string }>("SELECT message_id,started_at,queued_at,created_at FROM foreman_outbox WHERE id=? AND status='claimed' AND (? IS NULL OR claim_token=?)").get(id, result.claimToken ?? null, result.claimToken ?? null);
       if (!current) return [];
       const elapsedMs = elapsedMilliseconds(current.started_at ?? current.queued_at ?? current.created_at, completedAt);
       const completed = this.db.query("UPDATE foreman_outbox SET status='done',completed_at=?,last_event_at=?,elapsed_ms=?,business_status=?,business_reason=? WHERE id=? AND status='claimed' AND (? IS NULL OR claim_token=?)")
@@ -2701,7 +2701,10 @@ export class SqliteStore {
       const events: Event[] = [];
       if (result.session) this.saveForemanSession(result.session.profileId, result.session.sessionId);
       if (result.reply) {
-        const message = this.addTalkMessage({ role: "foreman", body: result.reply.body, metadata: { ...result.reply.metadata, inbox_id: id } });
+        const { business_system_id, project_id } = this.talkMessageMetadata(current.message_id);
+        const message = this.addTalkMessage({ role: "foreman", body: result.reply.body, metadata: {
+          ...result.reply.metadata, business_system_id, project_id, inbox_id: id,
+        } });
         events.push(this.appendEvent("talk.foreman.replied", { ...message, inboxId: id }));
       }
       events.push(this.appendEvent("foreman.message.done", this.getForemanMessage(id)!));

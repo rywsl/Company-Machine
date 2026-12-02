@@ -57,6 +57,7 @@ import { evaluateMrlSandbox, inspectConstitutionSource, validateConstitutionMrl,
 import { buildConstitutionDraft } from "./constitution-draft";
 import { defaultTrustedForemanImage, HarnessImagePreparation, ensureManagedForemanImage, needsManagedImageUpgrade, trustedForemanImageProjection } from "./trusted-foreman-image";
 import { buildWebMentionTree } from "./web-mentions";
+import { foremanTimelinePageSize, foremanTimelineQuery, projectForemanTimeline, readForemanTimelineQuery, type ForemanTimelineRow } from "./foreman-timeline";
 import { discoverModelCatalog, harnessInterfaceForRuntime, modelHarnessCandidates, normalizeHarnessInterface, type HarnessInterfaceType } from "./harness-interfaces";
 
 const headers = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
@@ -1183,6 +1184,17 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           : bootstrap.graph.factory;
         if (!graph) return response({ code: "WORKAREA_NOT_FOUND", message: "生产单元不存在" }, 404);
         return response(buildWebMentionTree({ graph, assets: bootstrap.assets, logs: bootstrap.logs, query: url.searchParams.get("q") ?? "" }));
+      }
+      if (url.pathname === "/api/web/foreman/timeline" && method === "GET") {
+        const query = readForemanTimelineQuery(url);
+        if (!query) return response({ error: "invalid Foreman timeline query" }, 400);
+        const envelopes = (await Promise.all(query.ids.map(async (id) => {
+          const turn = await business.getForemanMessage(id);
+          return turn && await visibleForeman(turn) ? turn : undefined;
+        }))).filter((turn) => turn !== undefined);
+        const earliest = envelopes.map((turn) => turn.createdAt).sort()[0];
+        const rows = earliest ? await business.db.query<ForemanTimelineRow>(foremanTimelineQuery).all(query.after, earliest, foremanTimelinePageSize) : [];
+        return response(projectForemanTimeline(rows, new Set(envelopes.map((turn) => turn.id)), query.after));
       }
       if (url.pathname === "/api/web/talk" && method === "GET") {
         const messages = await business.listTalkMessages(listLimit(url.searchParams.get("limit"), 80));

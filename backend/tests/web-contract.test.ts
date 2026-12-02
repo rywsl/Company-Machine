@@ -4,6 +4,48 @@ import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { createApp } from "../src/server";
 
+test("scoped Foreman history recovers old replies and pages past the global log window", async () => {
+  const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false });
+  try {
+    const system = app.store.createBusinessSystem({ name: "Foreman history" });
+    const other = app.store.createBusinessSystem({ name: "Other history" });
+    const enqueue = (systemId: string) => app.store.enqueueForemanTalk({ body: "Start", metadata: { business_system_id: systemId } }).envelope;
+    const turn = enqueue(system.id);
+    const unrelated = enqueue(other.id);
+    const reply = app.store.addTalkMessage({ role: "foreman", body: "Saved reply", metadata: { inbox_id: turn.id } });
+    const project = app.store.createIntake({ name: "Scoped project", business_system_id: system.id });
+    const newTurn = app.store.enqueueForemanTalk({
+      body: "Project request", metadata: { business_system_id: system.id, project_id: project.id },
+    }).envelope;
+    expect(app.store.claimForemanMessage(newTurn.id)).toBeDefined();
+    app.store.finishForemanTurn(newTurn.id, {
+      reply: { body: "Scoped reply", metadata: { business_system_id: other.id } },
+    });
+    for (let index = 0; index < 205; index++) {
+      app.store.appendEvent("foreman.reply.delta", { inboxId: turn.id, text: String(index), raw: "private trace" });
+    }
+    app.store.appendEvent("foreman.session.tool.started", { inboxId: turn.id, toolName: "First tool" });
+    app.store.appendEvent("foreman.session.tool.finished", { inboxId: unrelated.id, toolName: "Unrelated tool" });
+    for (let index = 0; index < 55; index++) app.store.appendEvent("operator.progress", { index });
+
+    const talk = await app.fetch(new Request(`http://localhost/api/web/talk?business_system_id=${system.id}`));
+    const messages = await talk.json();
+    expect(messages).toContainEqual(reply);
+    expect(messages.find((item: { body: string }) => item.body === "Scoped reply")?.metadata).toEqual({
+      inbox_id: newTurn.id, business_system_id: system.id, project_id: project.id,
+    });
+    const timeline = `http://localhost/api/web/foreman/timeline?business_system_id=${system.id}&inboxId=${turn.id}&inboxId=${unrelated.id}`;
+    const first = await (await app.fetch(new Request(timeline))).json();
+    expect(first.items).toHaveLength(200);
+    expect(first.items[0].data).toEqual({ inboxId: turn.id, text: "0" });
+    expect(first.hasMore).toBe(true);
+    const second = await (await app.fetch(new Request(`${timeline}&after=${first.cursor}`))).json();
+    expect(second.items).toHaveLength(6);
+    expect(second.items.at(-1).data.toolName).toBe("First tool");
+    expect(second.hasMore).toBe(false);
+  } finally { app.stop(); }
+});
+
 test("web graph validates scope, workarea and edge kinds", async () => {
   const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false });
   try {
