@@ -72,7 +72,7 @@ const graphRelease = (row: GraphReleaseRow) => ({
   ...(row.shadow_report ? { shadow: JSON.parse(row.shadow_report) as BusinessGraphShadowReport } : {}),
   ...(row.offline_shadow ? { offlineShadow: JSON.parse(row.offline_shadow) as OfflineGraphEvidence } : {}),
 });
-export type AsyncHarnessProfile = Record<string, unknown> & { id: string; runtime: string; role: string; interface_type?: string; model?: string; base_url?: string; image?: string; network?: string };
+export type AsyncHarnessProfile = Record<string, unknown> & { id: string; runtime: string; role: string; interface_type?: string; model?: string; base_url?: string; image?: string; image_origin?: "managed" | "pinned"; network?: string };
 type ForemanExecution = {
   profile: AsyncHarnessProfile;
   credentialRef?: string;
@@ -422,7 +422,7 @@ export class AsyncBusinessStore {
       );
       CREATE TABLE IF NOT EXISTS async_harness_profiles (
         id TEXT PRIMARY KEY, runtime TEXT NOT NULL, role TEXT NOT NULL, interface_type TEXT NOT NULL DEFAULT 'openai', base_url TEXT NOT NULL DEFAULT '',
-        model TEXT NOT NULL, mode TEXT NOT NULL, execution_mode TEXT, image TEXT, network TEXT,
+        model TEXT NOT NULL, mode TEXT NOT NULL, execution_mode TEXT, image TEXT, image_origin VARCHAR(16), network TEXT,
         secret_ref TEXT, settings TEXT NOT NULL DEFAULT '{}', updated_at TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS delivery_webhooks (
@@ -499,6 +499,7 @@ export class AsyncBusinessStore {
       `ALTER TABLE action_requests ADD COLUMN correlation_id ${legacyColumnType}`,
       `ALTER TABLE action_receipts ADD COLUMN correlation_id ${legacyColumnType}`,
       `ALTER TABLE async_harness_profiles ADD COLUMN interface_type ${this.dbDialect === "mysql" ? "VARCHAR(32)" : "TEXT"} NOT NULL DEFAULT 'openai'`,
+      "ALTER TABLE async_harness_profiles ADD COLUMN image_origin VARCHAR(16)",
     ]) {
       try { await this.db.exec(statement); }
       catch (error) {
@@ -1424,10 +1425,10 @@ export class AsyncBusinessStore {
       const lockedRun = await this.lockBusinessRun(db, run.runId);
       if (!lockedRun || lockedRun.status === "cancelled") return undefined;
       const pinned = await this.getUnitExecution(run.id, db);
-      if (pinned?.profile && awaitingImage(pinned) && !pinned.resumeId) {
+      if (pinned?.profile && awaitingImage(pinned) && !pinned.resumeId && !pinned.checkpointEngine && run.error !== "worker-stale-recovered") {
         const ready = (await this.listHarnessProfiles(db)).find(item => item.id === pinned.profile!.id && item.runtime === pinned.profile!.runtime && item.execution_mode === "trusted_container" && item.image);
         if (ready?.image) {
-          pinned.profile = { ...pinned.profile, image: ready.image };
+          pinned.profile = { ...pinned.profile, image: ready.image, image_origin: ready.image_origin };
           await this.writeUnitExecution(db, run.id, pinned);
         }
       }
@@ -1904,18 +1905,30 @@ export class AsyncBusinessStore {
   }
 
   /** Atomically claims one queued unit for an async worker. */
-  async claimUnitRun(runId: string, unitId: string, sessionId: string, upstreamOutputs: readonly string[] = []): Promise<UnitRun | undefined> {
+  async claimUnitRun(runId: string, unitId: string, sessionId: string, upstreamOutputs: readonly string[] = [],
+    preparedProfile?: { expected: UnitExecution; prepared: AsyncHarnessProfile; expectedError?: string }): Promise<UnitRun | undefined> {
     const at = this.timestamp();
     return this.atomic(async (transaction) => {
       const run = await this.lockBusinessRun(transaction, runId);
       if (!run || run.status === "completed" || run.status === "cancelled" || !(await this.businessRunPlan(transaction, runId)).dispatchAllowed) return undefined;
-      const pending = await transaction.query<{ inputs: string }>("SELECT inputs FROM unit_runs WHERE run_id=? AND unit_id=?").get(runId, unitId);
+      const pending = await transaction.query<{ id: string; inputs: string; error: string | null }>("SELECT id,inputs,error FROM unit_runs WHERE run_id=? AND unit_id=?").get(runId, unitId);
       if (!pending) return undefined;
+      let preparedBinding: UnitExecution | undefined;
+      if (preparedProfile) {
+        const binding = await this.getUnitExecution(pending.id, transaction);
+        if (!binding?.profile || json(binding) !== json(preparedProfile.expected)
+          || (pending.error ?? undefined) !== preparedProfile.expectedError) return undefined;
+        if (preparedProfile.prepared.image !== binding.profile.image) {
+          if (binding.resumeId || binding.checkpointEngine || pending.error === "worker-stale-recovered") return undefined;
+          preparedBinding = { ...binding, profile: { ...binding.profile, image: preparedProfile.prepared.image, image_origin: preparedProfile.prepared.image_origin } };
+        }
+      }
       const inputs = mergeBusinessGraphInputs(JSON.parse(pending.inputs) as string[], upstreamOutputs);
       const result = await transaction.query(`UPDATE unit_runs SET status='running',session_id=?,inputs=?,error=NULL,updated_at=? WHERE run_id=? AND unit_id=?
         AND (status='queued' OR (status='waiting_resources' AND error IN (${dispatchWaitClause.sql})))`)
         .run(sessionId, json(inputs), at, runId, unitId, ...dispatchWaitClause.params);
       if (!result.changes) return undefined;
+      if (preparedBinding) await this.writeUnitExecution(transaction, pending.id, preparedBinding);
       await transaction.query("UPDATE business_units SET status='running',updated_at=? WHERE id=?").run(at, unitId);
       if (run.status === "queued") {
         await transaction.query("UPDATE business_runs SET status='running',updated_at=? WHERE id=?").run(at, runId);
@@ -2770,7 +2783,7 @@ export class AsyncBusinessStore {
   }
 
   async claimForemanExecution(id: string, claimToken: string, scope: { systemId?: string; projectId?: string },
-    profile: AsyncHarnessProfile, credentialRef?: string): Promise<{ envelope: ForemanEnvelope; execution: ForemanExecution } | undefined> {
+    profile: AsyncHarnessProfile, credentialRef?: string, expectPinned?: boolean): Promise<{ envelope: ForemanEnvelope; execution: ForemanExecution } | undefined> {
     const scopeKey = createHash("sha256").update(json([scope.systemId, scope.projectId])).digest("hex");
     const profileKey = createHash("sha256").update(json([
       profile.id, profile.runtime, profile.model, profile.base_url, profile.image, profile.network, profile.execution_mode, credentialRef,
@@ -2780,6 +2793,7 @@ export class AsyncBusinessStore {
       if (queued?.status !== "queued") return;
       const prior = await this.getForemanExecution(id, db);
       if (prior && prior.scopeKey !== scopeKey) throw new Error("foreman-execution-scope-changed");
+      if (expectPinned !== undefined && (Boolean(prior) !== expectPinned || (prior && prior.profile.image !== profile.image))) return undefined;
       const installed = await db.query(insertIgnore(this.dbDialect, "async_foreman_sessions", ["scope_key"], ["scope_key"])).run(scopeKey);
       await db.query("UPDATE async_foreman_sessions SET inbox_id=inbox_id WHERE scope_key=?").run(scopeKey);
       const scopeRow = await db.query<{ inbox_id: string | null; profile_key: string | null; official_session_id: string | null }>(
@@ -3622,7 +3636,7 @@ export class AsyncBusinessStore {
       delete settings.session_timeout_s; delete settings.sessionTimeoutSeconds;
       delete settings.max_attempts; delete settings.maxAttempts;
       delete settings.backoff_s; delete settings.backoffSeconds;
-      return { id: row.id, runtime: row.runtime, role: row.role, interface_type: row.interface_type === "anthropic" || row.interface_type === "gemini" ? row.interface_type : "openai", base_url: row.base_url, model: row.model, mode: row.mode, execution_mode: row.execution_mode ?? undefined, image: row.image ?? undefined, network: row.network ?? undefined, api_key_configured: Boolean(row.secret_ref), ...settings, updated_at: row.updated_at };
+      return { id: row.id, runtime: row.runtime, role: row.role, interface_type: row.interface_type === "anthropic" || row.interface_type === "gemini" ? row.interface_type : "openai", base_url: row.base_url, model: row.model, mode: row.mode, execution_mode: row.execution_mode ?? undefined, image: row.image ?? undefined, network: row.network ?? undefined, api_key_configured: Boolean(row.secret_ref), ...settings, image_origin: row.image_origin === "managed" || row.image_origin === "pinned" ? row.image_origin : undefined, updated_at: row.updated_at };
     });
   }
 
@@ -3636,19 +3650,37 @@ export class AsyncBusinessStore {
     const role = String(input.role);
     const id = typeof input.id === "string" ? input.id : `${role}:${runtime}`;
     const updatedAt = this.timestamp();
-    const existing = await this.db.query<{ secret_ref?: string; interface_type?: string }>("SELECT secret_ref,interface_type FROM async_harness_profiles WHERE id=?").get(id);
+    const existing = await this.db.query<{ secret_ref?: string; interface_type?: string; image_origin?: string; image?: string | null }>("SELECT secret_ref,interface_type,image_origin,image FROM async_harness_profiles WHERE id=?").get(id);
     const secretRef = typeof input.secret_ref === "string" ? input.secret_ref : existing?.secret_ref ?? null;
     const settings = { ...input };
     delete settings.runtime; delete settings.role; delete settings.interface_type; delete settings.base_url; delete settings.model; delete settings.mode; delete settings.execution_mode; delete settings.image; delete settings.network; delete settings.secret_ref; delete settings.api_key; delete settings.api_key_profile_id;
+    delete settings.image_origin;
     delete settings.session_timeout_s; delete settings.sessionTimeoutSeconds;
     delete settings.max_attempts; delete settings.maxAttempts;
     delete settings.backoff_s; delete settings.backoffSeconds;
     const interfaceType = input.interface_type === "anthropic" || input.interface_type === "gemini"
       ? input.interface_type
       : existing?.interface_type === "anthropic" || existing?.interface_type === "gemini" ? existing.interface_type : "openai";
-    await this.db.query(upsert(this.dbDialect, "async_harness_profiles", ["id", "runtime", "role", "interface_type", "base_url", "model", "mode", "execution_mode", "image", "network", "secret_ref", "settings", "updated_at"], ["id"], ["runtime", "role", "interface_type", "base_url", "model", "mode", "execution_mode", "image", "network", "secret_ref", "settings", "updated_at"]))
-      .run(id, runtime, role, interfaceType, String(input.base_url ?? ""), String(input.model ?? ""), String(input.mode ?? "session"), typeof input.execution_mode === "string" ? input.execution_mode : null, typeof input.image === "string" && input.image ? input.image : null, typeof input.network === "string" ? input.network : null, secretRef, json(settings), updatedAt);
+    const image = typeof input.image === "string" && input.image ? input.image : null;
+    const imageOrigin = input.execution_mode === "native_host" ? null
+      : input.image_origin === "managed" || input.image_origin === "pinned" ? input.image_origin
+      : image === existing?.image ? existing?.image_origin ?? null : null;
+    const columns = ["id", "runtime", "role", "interface_type", "base_url", "model", "mode", "execution_mode", "image", "image_origin", "network", "secret_ref", "settings", "updated_at"];
+    await this.db.query(upsert(this.dbDialect, "async_harness_profiles", columns, ["id"], columns.slice(1)))
+      .run(id, runtime, role, interfaceType, String(input.base_url ?? ""), String(input.model ?? ""), String(input.mode ?? "session"), typeof input.execution_mode === "string" ? input.execution_mode : null, image, imageOrigin, typeof input.network === "string" ? input.network : null, secretRef, json(settings), updatedAt);
     return (await this.listHarnessProfiles()).find((profile) => profile.id === id) ?? { id, runtime, role, updated_at: updatedAt };
+  }
+
+  async replaceManagedHarnessImage(profile: AsyncHarnessProfile, image: string): Promise<boolean> {
+    if (profile.image_origin === "pinned") return false;
+    const result = await this.db.query(`UPDATE async_harness_profiles SET image=?,image_origin='managed',updated_at=?
+      WHERE id=? AND runtime=? AND role=? AND execution_mode='trusted_container' AND updated_at=?
+        AND ${profile.image === undefined ? "image IS NULL" : "image=?"}
+        AND ${profile.image_origin === undefined ? "image_origin IS NULL" : "image_origin=?"}`)
+      .run(image, this.timestamp(), profile.id, profile.runtime, profile.role, profile.updated_at,
+        ...(profile.image === undefined ? [] : [profile.image]),
+        ...(profile.image_origin === undefined ? [] : [profile.image_origin]));
+    return Boolean(result.changes);
   }
 
   /** Persists the official Harness session cursor without exposing it in the web profile. */

@@ -2,7 +2,7 @@ import { repositoryReference } from "./project-sources";
 import { webStaticResponse } from "./web-static";
 import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { AsyncBusinessStore, openAsyncBusinessStore, packageAcceptanceTrigger, type RuntimeControlEffects } from "./async-db";
+import { AsyncBusinessStore, openAsyncBusinessStore, packageAcceptanceTrigger, type AsyncHarnessProfile, type RuntimeControlEffects } from "./async-db";
 import { factoryLinkEdges, factoryLinkListing, factoryLinkResponse, isFactoryLinkEvent, parseFactoryLink } from "./factory-links";
 import { countRunningFactoryWorkstations, factoryWorkareaCounts, factoryWorkareaCountsQuery, type FactoryWorkareaCountRow } from "./factory-workarea-counts";
 import { BusinessRunParameterError, businessRunParameters } from "./business-run-parameters";
@@ -56,7 +56,7 @@ import { validateOperatorSandboxGrant } from "./runtime-revisions";
 import { defaultPlatformSettings, getActivePlatformSettings, mergePlatformSettings, setActivePlatformSettingsOverride, stripRemovedPlatformSettings, validatePlatformSettingsPatch, type PlatformSettingsPatch } from "./platform-settings";
 import { evaluateMrlSandbox, inspectConstitutionSource, validateConstitutionMrl, writeConstitutionFile } from "./mrl-governance-api";
 import { buildConstitutionDraft } from "./constitution-draft";
-import { defaultTrustedForemanImage, HarnessImagePreparation, ensureManagedForemanImage, needsManagedImageUpgrade, trustedForemanImageProjection } from "./trusted-foreman-image";
+import { defaultTrustedForemanImage, HarnessImagePreparation, ManagedHarnessImageResolver, isManagedHarnessImageProfile, isManagedHarnessImageReference, trustedForemanImageProjection } from "./trusted-foreman-image";
 import { buildWebMentionTree } from "./web-mentions";
 import { foremanTimelinePageSize, foremanTimelineQuery, projectForemanTimeline, readForemanTimelineQuery, type ForemanTimelineRow } from "./foreman-timeline";
 import { discoverModelCatalog, harnessInterfaceForRuntime, modelHarnessCandidates, normalizeHarnessInterface, type HarnessInterfaceType } from "./harness-interfaces";
@@ -283,6 +283,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     throw new Error("DeepSeek checkpoint handoff requires Linux Podman, remote SQL, S3 and OpenBao Transit");
   }
   let runtime = options.runtime ?? selectedContainerProvider(options.env?.MAO_CONTAINER_RUNTIME?.toLowerCase());
+  let imageResolver = new ManagedHarnessImageResolver(runtime);
   let runtimeClock: Clock | undefined;
   const runtimeNow = () => runtimeClock?.monotonic() ?? 0;
   let runtimeCache: { at: number; health: RuntimeHealth } | undefined;
@@ -290,6 +291,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   const refreshRuntimeFromSettings = () => {
     if (options.runtime) return;
     runtime = selectedContainerProvider();
+    imageResolver = new ManagedHarnessImageResolver(runtime);
     runtimeCache = undefined;
     runtimeHealthPromise = undefined;
   };
@@ -323,11 +325,6 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     const saved = await store.getPlatformRecord("platform_settings");
     setActivePlatformSettingsOverride(stripRemovedPlatformSettings(saved?.value));
     if (process.env.NODE_ENV !== "test") {
-      for (const profile of await store.listHarnessProfiles()) {
-        if (needsManagedImageUpgrade(profile.runtime, profile.image, profile.verification)) {
-          await store.saveHarnessProfile({ ...profile, image: undefined, execution_mode: "trusted_container", network: profile.role === "foreman" ? "bridge" : profile.network, verification: { state: "pending" } });
-        }
-      }
       await store.reconcileForemanUnavailableCards();
     }
     runtimeClock = store.clock;
@@ -398,12 +395,40 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   let objectiveCloseout: OfflineObjectiveCloseout | undefined;
   let objectiveRules: ObjectiveRuleStore | undefined;
   let closingObjectiveCycle: Promise<void> | undefined;
+  const prepareHarnessImage = async (business: AsyncBusinessStore, profile: AsyncHarnessProfile, settings?: { frozen?: boolean }) => {
+    if (!profile.image && profile.execution_mode !== "trusted_container") return profile;
+    const definition = officialHarness(profile.runtime);
+    if (!definition || !getActivePlatformSettings().acp.enabled[definition.id]) return undefined;
+    const resolver = imageResolver;
+    const input = { runtime: definition.id, image: profile.image, imageOrigin: profile.image_origin, verification: profile.verification };
+    if (isManagedHarnessImageProfile(input) || isManagedHarnessImageReference(input.image)) {
+      try { await ensureRuntime(); } catch { return undefined; }
+    }
+    const image = await resolver.resolve(input, definition.acpExecutable ?? definition.executable, settings).catch(() => undefined);
+    if (!image || stopped || resolver !== imageResolver) return undefined;
+    if (settings?.frozen) return image === profile.image ? profile : undefined;
+    if (!isManagedHarnessImageProfile(input)) return image === profile.image ? profile : undefined;
+    if (image === profile.image && profile.image_origin === "managed") return profile;
+
+    const currentProfile = async () => (await business.listHarnessProfiles()).find(({ id, role, runtime, execution_mode }) =>
+      id === profile.id && role === profile.role && runtime === profile.runtime && execution_mode === "trusted_container");
+    const expected = await currentProfile();
+    if (!expected || stopped || resolver !== imageResolver) return undefined;
+    if (expected.image === profile.image && isManagedHarnessImageProfile({
+      runtime: expected.runtime, image: expected.image, imageOrigin: expected.image_origin, verification: expected.verification,
+    }) && await business.replaceManagedHarnessImage(expected, image)) {
+      await business.appendEvent("harness.image.ready", { runtime: definition.id, role: profile.role });
+    }
+    const latest = await currentProfile();
+    return latest?.image === image && latest.image_origin === "managed" ? latest : undefined;
+  };
   const dispatchersPromise: Promise<AsyncDispatchers> = Promise.all([storePromise, kernelPromise]).then(([store, kernel]) => options.dispatchers ?? createAsyncDispatchers({
     store, cwd: options.cwd, spawn: options.spawn, acpSpawn: options.acpSpawn, deepSeekCheckpointRoot: asyncRoot,
     foremanWorkspaceRoot: join(asyncRoot, "foreman", "workspaces"),
     factoryRoot: asyncRoot,
     deepSeekHandoff: checkpointKey ? { keyId: checkpointKey, blob: storage.blob, kms: storage.kms } : undefined,
     ensureRuntime, readSecret: options.readSecret ?? ((ref) => storage.secret.get(ref)),
+    prepareHarnessImage: options.spawn || options.acpSpawn ? undefined : (profile, settings) => prepareHarnessImage(store, profile, settings),
     prepareSources,
     foremanFetch: (request) => {
       mailboxRequests.add(request);
@@ -544,11 +569,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       const definition = officialHarness(profile.runtime);
       if (!definition || profile.execution_mode !== "trusted_container" || profile.image || !getActivePlatformSettings().acp.enabled[definition.id]) continue;
       preparations.schedule(profile.id, () => business.clock.monotonic(), async () => {
-        const image = await ensureManagedForemanImage(runtime, definition.id);
-        if (stopped) return;
-        await business.db.query("UPDATE async_harness_profiles SET image=? WHERE id=? AND execution_mode='trusted_container' AND image IS NULL AND runtime=?")
-          .run(image, profile.id, definition.id);
-        await business.appendEvent("harness.image.ready", { runtime: definition.id });
+        if (!await prepareHarnessImage(business, profile) && !stopped) throw new Error("harness-image-unavailable");
       }, () => { if (!stopped) void business.appendEvent("harness.image.waiting", { runtime: definition.id }).catch(() => {}); });
     }
   };
@@ -1354,11 +1375,16 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const requestedImage = typeof input.image === "string" ? input.image.trim() : "";
         const defaultScope = getActivePlatformSettings().acp.scope[definition.id];
         const executionMode = input.execution_mode === "native_host" || (!input.execution_mode && defaultScope === "local") ? "native_host" : "trusted_container";
-        const image = executionMode === "native_host" ? undefined : requestedImage || (input.role === "foreman" ? defaultTrustedForemanImage() : undefined);
+        const existing = (await business.listHarnessProfiles()).find((profile) => profile.id === `${input.role}:${definition.id}`);
+        const platformImage = input.role === "foreman" ? defaultTrustedForemanImage(env) : undefined;
+        const image = executionMode === "native_host" ? undefined : requestedImage || platformImage;
+        const imageOrigin = executionMode === "native_host" ? undefined
+          : requestedImage && requestedImage === existing?.image
+            ? existing.image_origin ?? (isManagedHarnessImageProfile({ runtime: definition.id, image, verification: existing.verification }) ? "managed" : "pinned")
+            : image ? "pinned" : "managed";
         const baseUrl = typeof input.base_url === "string" ? input.base_url.trim() : "";
         try { harnessEndpointEnv(definition, baseUrl); }
         catch { return response({ error: "invalid Harness base URL" }, 400); }
-        const existing = (await business.listHarnessProfiles()).find((profile) => profile.id === `${input.role}:${definition.id}`);
 
         let secretRef = typeof input.api_key_profile_id === "string" ? await business.getHarnessProfileSecretRef(input.api_key_profile_id) : undefined;
         const apiKey = typeof input.api_key === "string" ? input.api_key.trim() : "";
@@ -1374,6 +1400,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           runtime: definition.id,
           interface_type: interfaceType as HarnessInterfaceType,
           image,
+          image_origin: imageOrigin,
           execution_mode: executionMode,
           base_url: baseUrl,
           model,
@@ -1408,6 +1435,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           contextTokens: Number(existing.context_tokens ?? 256000), sessionBudgetUsd: Number(existing.session_budget_usd ?? 1), dailyBudgetUsd: Number(existing.daily_budget_usd ?? 10),
           maxTurns: Number(existing.max_turns ?? 20),
           image: typeof existing.image === "string" ? existing.image : undefined, network: typeof existing.network === "string" ? existing.network : undefined,
+          imageOrigin: existing.image_origin,
           secretRef, verification: existing.verification && typeof existing.verification === "object" ? existing.verification as HarnessProfile["verification"] : undefined,
           updatedAt: String(existing.updated_at ?? ""),
         };
@@ -1417,7 +1445,14 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         verificationJobs.set(profileId, controller);
         await business.appendEvent("harness.profile.verification.requested", { id: profileId, runtime: profile.runtime, role: profile.role });
         void verifyHarness(profile, {
-           spawn: options.spawn, acpSpawn: options.acpSpawn, ensureRuntime,
+          spawn: options.spawn, acpSpawn: options.acpSpawn, ensureRuntime,
+          prepareHarnessImage: !options.spawn && !options.acpSpawn && (existing.image || existing.execution_mode === "trusted_container")
+            ? async () => {
+              const current = (await business.listHarnessProfiles()).find(({ id }) => id === profileId);
+              if (!current || current.image !== existing.image || current.image_origin !== existing.image_origin
+                || current.runtime !== existing.runtime || current.execution_mode !== existing.execution_mode) return undefined;
+              return (await prepareHarnessImage(business, current))?.image;
+            } : undefined,
           readSecret: options.readSecret ?? ((ref) => storage.secret.get(ref)), signal: controller.signal, timeoutMs: options.harnessVerificationTimeoutMs,
         }).then(async ({ state, reason, reasonCode, responseKind, responseText }) => {
           if (verificationJobs.get(profileId) !== controller) return;
@@ -2590,8 +2625,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const saved = await business.db.transaction(async db => {
           for (const [id, scope] of Object.entries(validatedPatch.acp?.scope ?? {})) {
             const mode = scope === "local" ? "native_host" : "trusted_container";
-            await db.query("UPDATE async_harness_profiles SET execution_mode=?, image=NULL, network=CASE WHEN ?='native_host' THEN 'none' WHEN role='foreman' THEN 'bridge' ELSE 'egress' END WHERE runtime=? AND (execution_mode IS NULL OR execution_mode<>? OR (?='native_host' AND image IS NOT NULL))")
-              .run(mode, mode, id, mode, mode);
+            await db.query("UPDATE async_harness_profiles SET execution_mode=?, image=NULL, image_origin=?, updated_at=?, network=CASE WHEN ?='native_host' THEN 'none' WHEN role='foreman' THEN 'bridge' ELSE 'egress' END WHERE runtime=? AND (execution_mode IS NULL OR execution_mode<>? OR (?='native_host' AND image IS NOT NULL))")
+              .run(mode, mode === "native_host" ? null : "managed", business.timestamp(), mode, id, mode, mode);
           }
           return business.setPlatformRecord("platform_settings", mergedPatch as unknown as Record<string, unknown>, db);
         });

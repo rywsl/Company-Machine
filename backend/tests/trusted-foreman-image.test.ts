@@ -1,7 +1,7 @@
 import { fromPackageSource, packageSources, domesticRegistry, internationalRegistry } from "../src/harness-adapters";
 import { describe, expect, test } from "bun:test";
 import { PodmanProvider } from "../runtime/podman";
-import { defaultTrustedForemanImage, discoverTrustedForemanImage, ensureManagedForemanImage, isTestFixtureForemanImage, managedForemanImageCandidate, needsManagedImageUpgrade } from "../src/trusted-foreman-image";
+import { defaultTrustedForemanImage, discoverTrustedForemanImage, ensureManagedForemanImage, isTestFixtureForemanImage, managedForemanImageCandidate, ManagedHarnessImageResolver, needsManagedImageUpgrade } from "../src/trusted-foreman-image";
 
 describe("trusted Foreman image discovery", () => {
   test("only names a managed image for the selected Harness runtime", () => {
@@ -34,22 +34,49 @@ describe("trusted Foreman image discovery", () => {
     const calls: string[][] = [];
     const tag = "localhost/mao-managed/foreman-codex:acp";
     const digest = `sha256:${"b".repeat(64)}`;
+    const id = `sha256:${"a".repeat(64)}`;
+    const repository = "localhost/mao-managed/foreman-codex";
     let executablePresent = true;
     const provider = new PodmanProvider({ executable: "podman-fixture", runner: async (argv) => {
       calls.push(argv);
-      if (argv[1] === "image") return { exitCode: 0, stdout: new TextEncoder().encode(digest), stderr: new Uint8Array() };
+      if (argv[1] === "image") return { exitCode: 0, stdout: new TextEncoder().encode(JSON.stringify({
+        Id: id, Digest: digest, RepoDigests: [repository + "@" + digest], RepoTags: [tag, repository + ":" + digest.replace(":", "-")],
+      })), stderr: new Uint8Array() };
       if (argv[1] === "run") return { exitCode: executablePresent ? 0 : 127, stdout: new Uint8Array(), stderr: new Uint8Array() };
       throw new Error(`Unexpected Podman command ${argv[1]}`);
     } });
-    expect(await ensureManagedForemanImage(provider, "codex")).toBe(`${tag}@${digest}`);
+    expect(await ensureManagedForemanImage(provider, "codex")).toBe(`${repository}@${digest}`);
     expect(calls.map((argv) => argv[1])).toEqual(["image", "run"]);
     expect(calls[0].at(-1)).toBe(tag);
-    expect(calls[1]).toContain(digest);
+    expect(calls[1]).toContain(id);
     expect(calls[1]).toContain("--network");
     expect(calls[1].at(-1)).toBe("codex-acp");
 
     executablePresent = false;
     expect(await provider.findLocalImageWithExecutable(tag, "codex-acp")).toBeUndefined();
+  });
+
+  test("resolves a rotated managed pin once per concurrent dispatch and keeps explicit or frozen pins exact", async () => {
+    const tag = managedForemanImageCandidate("codex")!;
+    const oldPin = tag.split(":acp")[0] + "@sha256:" + "1".repeat(64);
+    const newPin = tag.split(":acp")[0] + "@sha256:" + "2".repeat(64);
+    const profile = { runtime: "codex", imageOrigin: "managed" as const, image: oldPin };
+    const inspected: string[] = [];
+    const resolver = new ManagedHarnessImageResolver(Object.assign(new PodmanProvider(), {
+      async findLocalImageWithExecutable(reference: string) {
+        inspected.push(reference);
+        return reference === tag ? newPin : undefined;
+      },
+    }));
+    const pending = resolver.resolve(profile, "codex-acp");
+    expect(resolver.resolve(profile, "codex-acp")).toBe(pending);
+    expect(await pending).toBe(newPin);
+    expect(inspected).toEqual([oldPin, tag]);
+    inspected.length = 0;
+    await expect(resolver.resolve({ ...profile, imageOrigin: "pinned" }, "codex-acp")).rejects.toThrow(oldPin);
+    await expect(resolver.resolve(profile, "codex-acp", { frozen: true })).rejects.toThrow(oldPin);
+    await expect(resolver.resolve({ runtime: "codex", image: oldPin }, "codex-acp")).rejects.toThrow(oldPin);
+    expect(inspected).toEqual([oldPin, oldPin, oldPin]);
   });
 
   test("rejects a test fixture even when supplied as the default image", () => {

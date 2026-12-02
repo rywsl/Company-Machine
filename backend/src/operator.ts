@@ -1,6 +1,6 @@
 import type { EventBus } from "./event-bus";
 import type { ArtifactFileGrant, SqliteStore } from "./db";
-import type { Artifact, BusinessUnit, Event, OperatorSignalKind, OperatorSignalSeverity, UnitRun } from "./models";
+import type { Artifact, BusinessUnit, Event, HarnessProfile, OperatorSignalKind, OperatorSignalSeverity, UnitRun } from "./models";
 import type { OperatorSignalInput } from "./db";
 import { materialOutputRoot, type CollectedMaterialFile, type createMaterialFileStage, type StagedMaterialFile } from "./material-files";
 import { projectSourceFacts } from "./project-sources";
@@ -28,6 +28,7 @@ export interface OperatorCoordinatorOptions {
   acpSpawn?: AcpSpawn;
   onProgress?: (runId: string, completedUnitRunId?: string) => void;
   ensureRuntime?: () => Promise<void>;
+  prepareHarnessImage?: (profile: HarnessProfile) => Promise<HarnessProfile | undefined>;
   readSecret?: (ref: string) => Promise<string | undefined>;
   prepareSources?: PrepareProjectSources;
   materialStage?: (target?: "native") => ReturnType<typeof createMaterialFileStage> | undefined;
@@ -431,7 +432,7 @@ export class OperatorCoordinator {
       this.signal(unit, unitRun, "blocked", "blocking", summary, { detail: binding.reason, requiresAction: true });
       return;
     }
-    const { definition, profile, model, explicitModel } = binding;
+    const { definition, profile: configuredProfile, model, explicitModel } = binding;
     if (!this.options.spawn && !this.options.acpSpawn && !(getActivePlatformSettings().acp.enabled[definition.id] ?? definition.id === "codex")) {
       const reason = `${definition.displayName} 尚未启用`;
       this.options.store.completeUnitRun(unitRun.id, "blocked", [], reason);
@@ -439,7 +440,8 @@ export class OperatorCoordinator {
       this.signal(unit, unitRun, "blocked", "blocking", "Operator Harness 尚未启用", { detail: reason, requiresAction: true });
       return;
     }
-    if (profile.executionMode === "trusted_container" && !profile.image && !this.options.spawn && !this.options.acpSpawn) return null;
+    if (configuredProfile.executionMode === "trusted_container" && !configuredProfile.image
+      && !this.options.prepareHarnessImage && !this.options.spawn && !this.options.acpSpawn) return null;
     const sessionId = `${definition.id}:${unitRun.id}`;
     const useAcp = useAcpProcess(this.options.spawn, this.options.acpSpawn);
     const owner = createUnitRunOwner();
@@ -466,14 +468,23 @@ export class OperatorCoordinator {
     let claimed: UnitRun | undefined;
     let startup: (Parameters<typeof operatorStartupPermission>[1] & { network: ReturnType<typeof operatorContainerNetwork> }) | undefined;
     try {
-      if (profile.image && this.options.ensureRuntime) {
+      let preparedProfile = configuredProfile;
+      const prepareImage = configuredProfile.executionMode === "trusted_container" ? this.options.prepareHarnessImage : undefined;
+      if (configuredProfile.image || prepareImage) {
         try {
-          await turn.wait(this.options.ensureRuntime());
-        } catch {
+          const prepared = prepareImage ? await turn.wait(prepareImage(configuredProfile)) : configuredProfile;
+          if (!prepared || (prepareImage && !prepared.image)) return null;
+          preparedProfile = prepared;
+          if (prepared.image && this.options.ensureRuntime) await turn.wait(this.options.ensureRuntime());
+        } catch (error) {
           if (!this.closed) this.awaitingRuntime.set(unitRunId, runId);
+          if (prepareImage && !this.closed && !this.cancelledRuns.has(runId)) this.options.events.publish("operator.runtime.blocked", {
+            runId, unitRunId, runtime: definition.id, reason: error instanceof Error ? error.message : "container-runtime-unavailable",
+          });
           return null;
         }
       }
+      const profile = preparedProfile;
       if (this.closed || this.cancelledRuns.has(runId)) return null;
       claimed = this.options.store.claimUnitRun(runId, unit.id, sessionId, owner);
       if (!claimed) return;

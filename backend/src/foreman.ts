@@ -2,7 +2,7 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { EventBus } from "./event-bus";
 import type { SqliteStore } from "./db";
-import { businessSystemHidden, type ForemanTurnState } from "./models";
+import { businessSystemHidden, type ForemanTurnState, type HarnessProfile } from "./models";
 import { projectSourceFacts } from "./project-sources";
 import { adoptForemanCheckouts, verifyForemanProjectSources, type PrepareProjectSources, type PreparedProjectSources } from "./project-source-mounts";
 import { requirementsOnlySourceReady } from "./project-sources";
@@ -33,6 +33,7 @@ export interface ForemanCoordinatorOptions {
   spawn?: OfficialSpawn;
   acpSpawn?: AcpSpawn;
   ensureRuntime?: () => Promise<void>;
+  prepareHarnessImage?: (profile: HarnessProfile) => Promise<HarnessProfile | undefined>;
   factoryEnv?: Record<string, string>;
   readSecret?: (ref: string) => Promise<string | undefined>;
   fetchBusiness?: (request: Request) => Promise<Response>;
@@ -154,28 +155,27 @@ export class ForemanCoordinator {
       }
       return;
     }
-    const profile = this.options.store.listHarnessProfiles().find((item) => item.role === "foreman");
-    const definition = profile ? resolveOfficialHarness(profile.runtime) : undefined;
-    if (!profile || !definition) {
+    const configuredProfile = this.options.store.listHarnessProfiles().find((item) => item.role === "foreman");
+    const definition = configuredProfile ? resolveOfficialHarness(configuredProfile.runtime) : undefined;
+    if (!configuredProfile || !definition) {
       this.options.events.publish("foreman.session.failed", { inboxId: id, reason: "foreman-harness-not-configured" });
       return;
     }
     if (!this.options.spawn && !this.options.acpSpawn && !(getActivePlatformSettings().acp.enabled[definition.id] ?? definition.id === "codex")) {
       const reason = `${definition.displayName} 尚未启用`;
       this.options.store.setForemanBusinessStatus(id, "blocked_environment", reason);
-      this.options.events.publish("foreman.runtime.blocked", { inboxId: id, reason, executionMode: profile.executionMode ?? "trusted_container" });
+      this.options.events.publish("foreman.runtime.blocked", { inboxId: id, reason, executionMode: configuredProfile.executionMode ?? "trusted_container" });
       return;
     }
-    const executionMode = profile.executionMode ?? (profile.image ? "trusted_container" : "native_host");
-    if (executionMode === "trusted_container" && !profile.image) {
-      const reason = "正在准备厂长运行环境";
-      this.options.store.setForemanBusinessStatus(id, "blocked_environment", reason);
-      this.options.events.publish("foreman.runtime.blocked", { inboxId: id, reason, executionMode });
-      return;
-    }
-    if (profile.image && this.options.ensureRuntime) {
+    const executionMode = configuredProfile.executionMode ?? (configuredProfile.image ? "trusted_container" : "native_host");
+    let profile = configuredProfile;
+    if (executionMode === "trusted_container") {
       try {
-        await this.options.ensureRuntime();
+        const prepared = this.options.prepareHarnessImage ? await this.options.prepareHarnessImage(profile) : profile;
+        if (!prepared) return;
+        if (!prepared.image) throw new Error("正在准备厂长运行环境");
+        profile = prepared;
+        await this.options.ensureRuntime?.();
       } catch (error) {
         if (this.closed || this.options.store.getForemanMessage(id)?.status !== "queued") return;
         const reason = error instanceof Error ? error.message : "container-runtime-unavailable";
