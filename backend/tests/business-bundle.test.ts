@@ -10,6 +10,7 @@ import { createAsyncBusinessPackage, exportAsyncBusinessSystem, readBusinessPack
 import { createZip, readZip } from "../src/zip";
 import { digestBytes } from "../src/legacy/foundation";
 import { prepareProjectSources } from "../src/project-source-mounts";
+import { authoredMachineForCaller } from "../src/authored-machine";
 
 const env = (root: string): NodeJS.ProcessEnv => ({ MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: `sqlite://${join(root, "state.db")}` });
 
@@ -71,12 +72,18 @@ test("portable archives restore a project's current and historical authored file
     await Bun.write(join(directory, "lib", "reply.ts"), "export const reply = () => 'updated';\n");
     const upstream = "https://example.org/team/board.git";
     const current = await captureAuthoredProjectSource(sourceStorage.blob, workspace, "board", false, upstream);
-    const system = await source.createBusinessSystem({ name: "Board" });
+    const system = await source.createBusinessSystem({ id: "system", name: "Board" });
     const project = await source.createIntake({ businessSystemId: system.id, name: "Board sources", authoredSource: first });
     const originalSourceId = project.sources[0].id;
     await source.publishAuthoredProjectSource({ projectId: project.id, sourceId: originalSourceId, expectedDigest: first.metadata.digest }, current);
+    const board = await source.createBusinessUnit({ id: source.uuid(), businessSystemId: system.id, projectId: project.id, kind: "machine", name: "Board", status: "ready",
+      machineRef: current.ref, metadata: { authoredMachine: { sourceRef: current.ref, entrypoint: "index.ts", access: "system" } } });
+    const development = await source.createBusinessSystem({ name: "Development" });
+    const developer = await source.createBusinessUnit({ id: source.uuid(), businessSystemId: development.id, kind: "operator", name: "Board reviewer", status: "pending",
+      harnessRuntime: "claude-code", model: "fixture-buyer", metadata: { operator_role: "developer", requirements: "Review the board" } });
+    await source.updateBusinessSystemMetadata(development.id, { graph: { nodes: [{ id: developer.id, type: "operator" }], edges: [] } });
 
-    const bundled = await exportBusinessBundle(sourceContext, [{ id: system.id }]);
+    const bundled = await exportBusinessBundle(sourceContext, [{ id: system.id }, { id: development.id }]);
     expect(new Set(bundled.manifest.blobs.map(({ digest }) => digest))).toEqual(new Set([first.metadata.digest, current.metadata.digest]));
 
     const missingRevision = await readZip(bundled.archive);
@@ -107,7 +114,7 @@ test("portable archives restore a project's current and historical authored file
     invalidArchive.set(invalidMember.path, invalidDocumentBytes);
     invalidArchive.set("manifest.json", encoder.encode(JSON.stringify({
       ...invalidManifest,
-      systems: [{ ...invalidMember, digest: invalidDocumentDigest, size: invalidDocumentBytes.length }],
+      systems: [{ ...invalidMember, digest: invalidDocumentDigest, size: invalidDocumentBytes.length }, ...invalidManifest.systems.slice(1)],
       blobs: invalidManifest.blobs.map((blob) => blob.path === revision.path ? { digest: invalidDigest, path: invalidPath, size: invalidSource.length } : blob),
       files: invalidManifest.files.map((file) => file.path === revision.path ? { digest: invalidDigest, path: invalidPath, size: invalidSource.length }
         : file.path === invalidMember.path ? { ...file, digest: invalidDocumentDigest, size: invalidDocumentBytes.length } : file),
@@ -117,6 +124,17 @@ test("portable archives restore a project's current and historical authored file
     expect(await target.listBusinessSystems()).toHaveLength(0);
 
     const installed = await importBusinessBundle(targetContext, bundled.archive);
+    const developerSystemId = installed.systems[1].id;
+    const [restoredDeveloper] = await target.listBusinessUnits(developerSystemId);
+    expect(restoredDeveloper.id).not.toBe(developer.id);
+    expect(restoredDeveloper.projectId).toBeUndefined();
+    expect(restoredDeveloper).toMatchObject({ kind: "operator", harnessRuntime: "claude-code", model: "fixture-buyer", metadata: developer.metadata });
+    expect(await target.listProjects(developerSystemId)).toEqual([]);
+    expect((await target.getBusinessSystem(developerSystemId))?.metadata.graph).toEqual({ nodes: [{ id: restoredDeveloper.id, type: "operator" }], edges: [] });
+    const [restoredBoard] = await target.listBusinessUnits(installed.systems[0].id);
+    expect(restoredBoard.id).not.toBe(board.id);
+    expect(authoredMachineForCaller(restoredBoard, installed.systems[0].id)).toMatchObject({ access: "system", sourceRef: current.ref, entrypoint: "index.ts" });
+    expect(authoredMachineForCaller(restoredBoard, developerSystemId)).toBeUndefined();
     const restored = (await target.listProjects(installed.systems[0].id))[0];
     const sourceRows = await target.listProjectSources(restored.id);
     expect(sourceRows[0]).toMatchObject({ fileRef: current.ref, metadata: { ...current.metadata, revisions: [first.ref], upstream } });

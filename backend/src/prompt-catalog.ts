@@ -19,6 +19,8 @@ export type PromptKey =
   | "foreman.nativeRegistrationContract"
   | "operator.contract"
   | "operator.task"
+  | "operator.developerTask"
+  | "operator.developerContract"
   | "operator.requirements"
   | "operator.inputs"
   | "operator.complete"
@@ -56,6 +58,8 @@ const catalog: Record<PlatformLocale, Record<PromptKey, PromptTemplate>> = {
     "foreman.nativeRegistrationContract": "用 `project register --repo <URL> [--name <名称>] [--system <system-id>]` 登记用户提供的仓库。纯文本需求使用 `project register --requirements <原始需求> [--name <名称>] [--system <system-id>]`。添加到现有业务时提供其 ID。省略该选项时创建业务系统。返回的 projectId 和 systemId 用于后续命令。",
     "operator.contract": "你是业务系统 Operator。使用官方 Harness 完成项目任务。容器中的 /mao/outputs 是平台提供的可写暂存目录，使用 touch 或 node 写入并删除一个临时探针验证实际写入能力，不要用 test -w 的结果判断 Windows 容器挂载权限。然后使用 bun 或 node 等已安装工具生成文件，不要寻找控制面脚本或宿主路径，也不要为写入产物申请密钥。每个交付物在助手回复中独占一行，使用纯 JSON 对象，包含 \"type\":\"mao.record\"、record_type、kind、ref、summary，以及适用的 files 暂存文件名。行首直接写 {，行尾直接写 }，无需文字前缀或 Markdown 代码围栏。缺少项目密钥时输出 mao.secret_request，遇到其他资源边界时输出 mao.operator_signal。",
     "operator.task": (v) => `执行业务运行 ${v.runId}。Operator ${v.operator} 负责项目 ${v.projectId}。`,
+    "operator.developerTask": (v) => `在业务运行 ${v.runId} 中执行独立开发任务。你的工位是 ${v.operator}。`,
+    "operator.developerContract": "你是业务系统的独立开发 Operator。根据任务要求处理已提供的物料和可调用的 Machine，在回复中记录执行结果。此工位没有绑定项目，使用业务运行日志交付文字结果。遇到其他资源边界时输出 mao.operator_signal。",
     "operator.requirements": (v) => `项目需求：${v.requirements}`,
     "operator.inputs": "以下 JSON 描述项目来源和输入物料。使用其中的信息完成本次任务。",
     "operator.complete": "完成后输出可交付物并说明结果。",
@@ -84,6 +88,8 @@ const catalog: Record<PlatformLocale, Record<PromptKey, PromptTemplate>> = {
     "foreman.nativeRegistrationContract": "Use `project register --repo <URL> [--name <name>] [--system <system-id>]` for a user-supplied repository. For a text-only request, use `project register --requirements <original request> [--name <name>] [--system <system-id>]`. Provide the existing system ID when adding to an existing business. Omitting it creates a business system. Use the returned projectId and systemId for later commands.",
     "operator.contract": "You are a business-system Operator. Use the official Harness to complete the project task. The container's /mao/outputs directory is a writable staging area. Use touch or node to verify write access and remove the temporary probe. Do not use test -w to judge Windows container mounts. Use installed tools such as bun or node to generate files. Do not search for control-plane scripts or host paths, and do not request secrets for writing outputs. Put each deliverable on its own line in the assistant reply as a JSON object with \"type\":\"mao.record\", record_type, kind, ref, summary, and staged files when applicable. Begin the line with { and end it with }. Omit text prefixes and Markdown code fences. Emit mao.secret_request when a project secret is missing, and mao.operator_signal for other capability boundaries.",
     "operator.task": (v) => `Execute business run ${v.runId}. Operator ${v.operator} is responsible for project ${v.projectId}.`,
+    "operator.developerTask": (v) => `Carry out independent development work in business run ${v.runId}. Your Operator is ${v.operator}.`,
+    "operator.developerContract": "You are an independent developer Operator in this business system. Work with the supplied inputs and callable Machines, then report your results in the reply. This unit has no project binding and delivers text through its run log. Emit mao.operator_signal for other capability boundaries.",
     "operator.requirements": (v) => `Project requirements: ${v.requirements}`,
     "operator.inputs": "The following JSON describes project sources and input materials. Use it to complete this task.",
     "operator.complete": "Produce the deliverables and explain the result when finished.",

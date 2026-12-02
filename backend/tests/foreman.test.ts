@@ -5,7 +5,7 @@ import { rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { createApp } from "../src/server";
-import type { OfficialProcess } from "../src/harness";
+import type { OfficialProcess, OfficialSpawn } from "../src/harness";
 import { prepareProjectSources, type ProjectSourceMount } from "../src/project-source-mounts";
 import { authoredProjectSourceFormat, readAuthoredProjectSourceArchive } from "../src/authored-project-source";
 import { foremanCredential } from "../src/foreman-credentials";
@@ -32,6 +32,75 @@ async function askMailbox(root: string, index: number, op: string, args: Record<
   const response = join(root, "responses", id + ".json");
   for (let attempt = 0; attempt < 100 && !existsSync(response); attempt++) await new Promise((done) => setTimeout(done, 10));
   return JSON.parse(await Bun.file(response).text());
+}
+
+for (const mode of ["sync", "async"] as const) {
+  test(`${mode} Foreman can create and run a developer Operator without project access`, async () => {
+    const root = mkdtempSync(join(tmpdir(), "mao-foreman-developer-"));
+    let systemId: string;
+    let created: MailboxReply | undefined;
+    let developerTurns = 0;
+    const spawn: OfficialSpawn = async (argv, options) => {
+      if (options.foremanMailbox) {
+        created = await askMailbox(options.foremanMailbox, 1, "business.operator.create", {
+          systemId, name: "Board developer", requirements: "Review shared experience", harness: "claude-code", model: "fixture",
+        });
+        return fakeProcess([JSON.stringify({ type: "result", result: "Developer created" })]);
+      }
+      developerTurns++;
+      expect(options.projectSources).toBeUndefined();
+      expect(options.env).not.toHaveProperty("PRIVATE_PROJECT_KEY");
+      expect(argv.join(" ")).toContain("Review shared experience");
+      expect(argv.join(" ")).toContain('"projectSources":[]');
+      expect(argv.join(" ")).not.toContain("unrelated.invalid");
+      return fakeProcess([JSON.stringify({ type: "result", result: "Verified the board entries" })]);
+    };
+    const sync = mode === "sync" ? createApp({ dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root, dispatchWork: false,
+      runtime: { health: async () => ({ available: true, platform: "linux", executable: "fixture", machine: null, rootless: null }) },
+      foreman: { spawn }, operator: { spawn } }) : undefined;
+    const asynchronous = mode === "async" ? createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" }, ensureRuntime: async () => {}, spawn }) : undefined;
+    try {
+      const store = sync?.store ?? await asynchronous!.store;
+      systemId = (await store.createBusinessSystem({ name: "Developer scope" })).id;
+      const project = sync
+        ? sync.store.createIntake({ name: "Other project", business_system_id: systemId, repo_url: "https://unrelated.invalid/repo" })
+        : await (await asynchronous!.store).createIntake({ name: "Other project", businessSystemId: systemId, repoUrl: "https://unrelated.invalid/repo" });
+      await store.createSecretRequest({ projectId: project.id, name: "PRIVATE_PROJECT_KEY", vaultRef: "vault://secret/private", status: "available", metadata: {} });
+      for (const role of ["foreman", "operator"]) {
+        await store.saveHarnessProfile({ runtime: "claude-code", role, baseUrl: "", model: "fixture", mode: "session", image: "registry.example/fixture@sha256:" + "a".repeat(64) });
+      }
+      const { envelope } = await store.enqueueForemanTalk({ body: "Create an independent developer", metadata: { business_system_id: systemId } });
+      if (sync) await sync.foreman.dispatch(envelope.id);
+      else {
+        await asynchronous!.recoverQueuedWork();
+        for (let attempt = 0; attempt < 100 && (await store.getForemanMessage(envelope.id))?.status !== "done"; attempt++) {
+          await new Promise((done) => setTimeout(done, 20));
+        }
+      }
+      expect(created?.ok).toBe(true);
+      const unitId = (created!.result as { unitId: string }).unitId;
+      expect(typeof unitId).toBe("string");
+      const unit = (await store.getBusinessUnit(unitId))!;
+      expect(unit.projectId).toBeUndefined();
+      expect(unit).toMatchObject({ metadata: { operator_role: "developer", requirements: "Review shared experience" } });
+      await store.updateBusinessSystemMetadata(systemId, { graph: { nodes: [{ id: unit.id, type: "operator" }], edges: [] } });
+      const run = sync ? sync.store.createBusinessRun(systemId, "test")! : await (await asynchronous!.store).createBusinessRun({ businessSystemId: systemId, dispatch: true });
+      const [attempt] = await store.listUnitRuns(run.id);
+      if (sync) await sync.operator.dispatch(run.id, attempt.id);
+      else {
+        await asynchronous!.recoverQueuedWork();
+        for (let retry = 0; retry < 100 && (await store.getBusinessRun(run.id))?.status !== "completed"; retry++) {
+          await new Promise((done) => setTimeout(done, 20));
+        }
+      }
+      expect((await store.getBusinessRun(run.id))?.status).toBe("completed");
+      expect(await store.listUnitRuns(run.id)).toMatchObject([{ unitId, status: "completed", outputs: [] }]);
+      expect(developerTurns).toBe(1);
+    } finally {
+      await (sync ?? asynchronous)!.shutdown();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 }
 
 test("returns a scoped async mailbox decision in the Operator's next execution", async () => {

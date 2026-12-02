@@ -5,7 +5,7 @@ import { isPlatformNetworkRequest, operatorPermissionFeedbackQuery, pendingPermi
 import { FactoryError } from "./legacy/errors";
 import { verifyRegistryRunRoute } from "./registry-run-route";
 import { randomUuid, SystemClock, type Clock } from "./legacy/foundation";
-import { businessSystemDisabled, type ActionReceipt, type ActionReceiptOutcome, type ActionRequest, type ActionRequestStatus, type Artifact, type BusinessConversion, type BusinessRun, type BusinessSystem, type BusinessUnit, type Event, type ForemanEnvelope, type Project, type ProjectSource, type ProjectUpdate, type SecretRequest, type SecretRequestStatus, type TalkMessage, type UnitRun } from "./models";
+import { businessSystemDisabled, callableMachineUnit, type ActionReceipt, type ActionReceiptOutcome, type ActionRequest, type ActionRequestStatus, type Artifact, type BusinessConversion, type BusinessRun, type BusinessSystem, type BusinessUnit, type Event, type ForemanEnvelope, type Project, type ProjectSource, type ProjectUpdate, type SecretRequest, type SecretRequestStatus, type TalkMessage, type UnitRun } from "./models";
 import type { IngressRequest, IngressRoute, IngressTargetBinding } from "./db";
 import { factoryLinkFromRow, factoryLinkProblem, factoryLinksQuery, factoryLinksSchema, lockedFactoryLinksQueries, type FactoryLink, type FactoryLinkMutation, type FactoryLinkRow } from "./factory-links";
 import { factoryInputAssetsQuery, factoryInputCandidates, factoryRunInputSchema, insertRunUpstreamInput, rawFactoryInputs, rawInputUnavailable, selectFactoryInputOutputs, selectLocalInputAssets, selectLocalInputOutputs, selectRunUpstreamInput, upstreamInputUnavailable, type FactoryInputAccess, type FactoryInputAssetRow, type FactoryInputOutputRow, type FactoryInputSelection, type RunMaterialReference } from "./factory-run-inputs";
@@ -15,6 +15,7 @@ import { repositoryReference, repositorySourcesToRemove } from "./project-source
 import { authoredProjectPublication, authoredProjectSourceReceipt, type AuthoredProjectPublication, type AuthoredProjectSnapshot } from "./authored-project-source";
 import type { AsyncStorageProviders } from "./storage-factory";
 import { asyncTableColumns, type AsyncStateDatabase } from "./state-database";
+import { authoredMachineStateSchema } from "./authored-machine-state";
 import { factoryRunContinuation, factoryRunDispatchEvent, factoryRunPlan, factoryRunSchema, factoryTargetUnavailable, insertFactoryRunContinuation, runAcceptanceFailure, selectFactoryRunContinuation, selectFactoryRunEdges, selectPendingFactoryRunContinuations, updateFactoryRunContinuation, type FactoryRunContinuationRow, type FactoryRunEdge, type FactoryRunRequest } from "./factory-run";
 import { buildInClause, insertIgnore, upsert } from "./sql";
 import type { OperatorHarnessMismatch } from "./operator-binding";
@@ -250,6 +251,7 @@ export class AsyncBusinessStore {
         machine_ref TEXT, status TEXT NOT NULL, metadata TEXT NOT NULL DEFAULT '{}',
         created_at TEXT NOT NULL, updated_at TEXT NOT NULL
       );
+      ${authoredMachineStateSchema}
       CREATE TABLE IF NOT EXISTS business_graph_releases (
         id TEXT PRIMARY KEY, business_system_id TEXT NOT NULL, graph TEXT NOT NULL,
         base_graph TEXT NOT NULL, base_release_id TEXT, created_at TEXT NOT NULL, published_at TEXT
@@ -1725,8 +1727,7 @@ export class AsyncBusinessStore {
     }
     const system = await db.query<{ metadata: string }>("SELECT metadata FROM business_systems WHERE id=?").get(systemId);
     const graph = businessGraph(parseJson(system?.metadata).graph);
-    const current = (await db.query<{ id: string }>("SELECT id FROM business_units WHERE business_system_id=? AND status<>'archived'").all(systemId))
-      .filter(({ id }) => !graph.nodes || graph.nodes.has(id));
+    const current = await this.businessExecutionUnits(db, systemId, graph.nodes);
     if (current.length !== rows.length || current.some(({ id }) => !rows.some(({ unit_id }) => unit_id === id))) {
       throw new Error("buyer units changed during acceptance");
     }
@@ -1743,6 +1744,13 @@ export class AsyncBusinessStore {
         throw new Error("buyer execution configuration changed during acceptance");
       }
     }
+  }
+
+  private async businessExecutionUnits(db: AsyncStateDatabase, systemId: string, nodes?: ReadonlySet<string>) {
+    const units = await db.query<{ id: string; kind: BusinessUnit["kind"]; metadata: string }>(
+      "SELECT id,kind,metadata FROM business_units WHERE business_system_id=? AND status<>'archived' ORDER BY created_at,id",
+    ).all(systemId);
+    return units.filter(({ id, kind, metadata }) => (!nodes || nodes.has(id)) && !callableMachineUnit({ kind, metadata: parseJson(metadata) }));
   }
 
   private async insertBusinessRun(transaction: AsyncStateDatabase, input: Parameters<AsyncBusinessStore["createBusinessRunResult"]>[0], packageAcceptance = false, factoryRootRunId?: string): Promise<BusinessRun> {
@@ -1766,8 +1774,7 @@ export class AsyncBusinessStore {
     }
     const runInputs = json([...new Set(businessRunInputs(metadata.graph, [...(input.inputs ?? []), ...(input.rawInputs ?? []), ...(input.upstream?.refs ?? [])], input.parameters))]);
     const graph = businessGraph(metadata.graph);
-    const units = await transaction.query<{ id: string }>("SELECT id FROM business_units WHERE business_system_id=? AND status<>'archived' ORDER BY created_at,id").all(input.businessSystemId);
-    const executionUnits = units.filter(({ id }) => !graph.nodes || graph.nodes.has(id));
+    const executionUnits = await this.businessExecutionUnits(transaction, input.businessSystemId, graph.nodes);
     const unitIds = new Set(executionUnits.map(({ id }) => id));
     const edges = graph.edges.filter(({ source, target }) => unitIds.has(source) && unitIds.has(target));
     const { graphReleaseId: _suppliedRelease, factoryMode: _suppliedMode, ...runMetadata } = input.metadata ?? {};

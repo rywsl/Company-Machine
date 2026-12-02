@@ -5,7 +5,7 @@ import { businessConversionIdentity, type AsyncBusinessStore } from "./async-db"
 import type { AsyncStateDatabase } from "./state-database";
 import type { BlobProvider } from "./providers";
 import { businessPackageBlob, createBusinessPackage, publishBusinessDirectory, readBusinessPackage } from "./business-package";
-import { withoutRunGraphRelease } from "./business-portability";
+import { portableUnitMetadata, withoutRunGraphRelease } from "./business-portability";
 import { projectCredentialName } from "./operator";
 import { AsyncRegistrySnapshots } from "./legacy/async-registry-snapshots";
 import { canonicalBytes, digestBytes } from "./legacy/foundation";
@@ -393,7 +393,9 @@ export async function importAsyncBusinessSystem(
         || (unit.projectId !== undefined && !projectId)) throw new Error("invalid business unit");
       const rewritten = rewrite(unit, ids) as Json;
       await database.query("INSERT INTO business_units(id,business_system_id,project_id,kind,name,harness_runtime,model,machine_ref,status,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
-        .run(id, systemId, projectId ?? null, unit.kind, unit.name, typeof rewritten.harnessRuntime === "string" ? rewritten.harnessRuntime : null, typeof rewritten.model === "string" ? rewritten.model : null, typeof rewritten.machineRef === "string" ? rewritten.machineRef : null, unit.status === "archived" ? "archived" : "ready", JSON.stringify(object(rewritten.metadata) ?? {}), now, now);
+        .run(id, systemId, projectId ?? null, unit.kind, unit.name, typeof unit.harnessRuntime === "string" ? unit.harnessRuntime : null, typeof unit.model === "string" ? unit.model : null,
+          typeof rewritten.machineRef === "string" ? rewritten.machineRef : null, unit.status === "archived" ? "archived" : "ready",
+          JSON.stringify(portableUnitMetadata(unit.metadata, object(rewritten.metadata) ?? {})), now, now);
     }
     for (const { record, id } of recordRows) {
       const projectId = typeof record.projectId === "string" ? projectIds.get(record.projectId) : undefined;

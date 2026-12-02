@@ -13,6 +13,7 @@ import { executeOfflineGraphPlan, readGraphShadowCases } from "./business-graph-
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { RandomIds, canonicalBytes, digestBytes, type Clock } from "./legacy/foundation";
+import { AuthoredMachineRuntime, syncAuthoredMachineState, parseAuthoredMachinePublication, prepareAuthoredMachinePublication } from "./authored-machine";
 import { fileDownloadName, mediaTypeFromBytes, mediaTypeOf, Warehouse } from "./legacy/warehouse";
 import { businessSystemDisabled, businessSystemHidden, type Artifact, type BusinessConversion, type BusinessSystem, type Event, type HarnessProfile, type OperatorSignalKind, type OperatorSignalSeverity, type ProjectUpdate, type TalkMessage } from "./models";
 import type { RuntimeHealth } from "../runtime/podman";
@@ -32,7 +33,7 @@ import { authoredProjectSourceFormat, authoredProjectSourceReceipt, captureAutho
 import { foremanCredentialAsync } from "./foreman-credentials";
 import { verifyHarness } from "./harness-verification";
 import { OperatorCoordinator, projectCredentialName, type OperatorCoordinatorOptions } from "./operator";
-import { operatorBindingView, operatorContainerNetwork, parseOperatorBinding, resolveOperatorBinding } from "./operator-binding";
+import { operatorBindingView, operatorContainerNetwork, parseDeveloperOperator, parseOperatorBinding, resolveOperatorBinding } from "./operator-binding";
 import { foremanContainerNetwork, harnessControlPlaneRoot, harnessEndpointEnv, harnessCatalog, officialHarness, resolveOfficialHarness, supportsContainerMounts, type OfficialSpawn } from "./harness";
 import type { AcpSpawn } from "./acp";
 import { ensureHarnessAdapter } from "./harness-adapters";
@@ -42,6 +43,7 @@ import { MachineExecutor } from "./machine-executor";
 import { Context } from "./legacy/context";
 import { hasTable } from "./legacy/schema";
 import type { ContainerProvider } from "../runtime/podman";
+import { FactoryError } from "./legacy/errors";
 import { EpochStore } from "./legacy/registry-epochs";
 import { readGovernedRegistry } from "./legacy/registry-config";
 import { loadSnapshot, type Snapshot } from "./legacy/snapshot";
@@ -634,6 +636,11 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     });
   };
   const operator = new OperatorCoordinator({
+    authoredMachines: new AuthoredMachineRuntime({ provider: () => {
+      const provider = runtime as Partial<ContainerProvider>;
+      if (typeof provider.open !== "function") throw new FactoryError("AUTHORED_MACHINE_RUNTIME", "当前运行时无法启动 Machine 容器");
+      return runtime as ContainerProvider;
+    }, prepareSources: prepareMachineSources, state: syncAuthoredMachineState(store.db) }),
     store, events, materialStage: (target) => target === "native" || supportsContainerMounts() ? createMaterialFileStage(uploads()) : undefined,
     ...options.operator, onProgress: dispatchOperatorRun, ensureRuntime, readSecret: (ref) => storage.secret.get(ref),
     prepareHarnessImage: imagePreparation(options.operator),
@@ -1063,8 +1070,10 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     const url = new URL(request.url);
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: { ...defaultHeaders(), "access-control-allow-methods": "GET,POST,PUT,OPTIONS", "access-control-allow-headers": "authorization,content-type,last-event-id,x-mao-csrf" } });
     const factoryLinksPath = url.pathname === "/api/v1/factory/links" || url.pathname === "/api/v1/factory/links/disconnect";
+    const authoredMachinePath = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/machines\/authored$/);
+    const developerOperatorPath = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/operators\/developer$/);
     const trustedMailbox = foremanMailboxRequests.has(request)
-      && (factoryLinksPath || foremanMailboxRunSystems(request) !== undefined || foremanMailboxPermissionGrantScope(request) !== undefined
+      && (factoryLinksPath || authoredMachinePath || developerOperatorPath || foremanMailboxRunSystems(request) !== undefined || foremanMailboxPermissionGrantScope(request) !== undefined
         || foremanMailboxPermissionResponseInbox(request) !== undefined);
     const principal: AuthPrincipal | undefined = trustedMailbox ? { role: "admin", scoped: false } : authenticateRequest(request);
     const publicIngress = request.method === "POST" && (url.pathname.startsWith("/api/v1/in/") || url.pathname.startsWith("/api/async/in/"));
@@ -1654,6 +1663,41 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const binding = operatorBindingView(updated, store.listHarnessProfiles());
       events.publish("business-unit.binding.changed", { unitId, binding });
       return response({ unit: publicUnit(updated), binding });
+    }
+    if (developerOperatorPath && request.method === "POST") {
+      if (!trustedMailbox) return response({ code: "FORBIDDEN_ROLE", message: "请通过厂长邮箱创建独立开发 Operator" }, 403);
+      const systemId = decodeURIComponent(developerOperatorPath[1]);
+      if (!store.getBusinessSystem(systemId)) return response({ error: "business system was not found" }, 404);
+      const input = parseDeveloperOperator(await readJson(request));
+      if (!input) return response({ error: "独立开发 Operator 参数无效" }, 400);
+      const { name, harnessRuntime, model, requirements } = input;
+      const unit = store.createBusinessUnit({ id: store.uuid(), businessSystemId: systemId, kind: "operator",
+        name, harnessRuntime, model, status: "pending", metadata: { operator_role: "developer", ...(requirements && { requirements }) } });
+      events.publish("business-unit.operator.created", { unitId: unit.id, businessSystemId: systemId });
+      return response(publicUnit(unit), 201);
+    }
+    if (authoredMachinePath && request.method === "POST") {
+      if (!trustedMailbox) return response({ code: "FORBIDDEN_ROLE", message: "请通过厂长邮箱发布 Machine" }, 403);
+      const systemId = decodeURIComponent(authoredMachinePath[1]);
+      const input = parseAuthoredMachinePublication(await readJson(request));
+      if (!input) return response({ error: "Machine 发布参数无效" }, 400);
+      const project = store.getProject(input.projectId);
+      if (!project || project.businessSystemId !== systemId) return response({ error: "找不到 Machine 的来源项目" }, 404);
+      const previous = input.unitId ? store.getBusinessUnit(input.unitId) : undefined;
+      const definition = await prepareAuthoredMachinePublication(project, input, previous, prepareMachineSources).catch((error: Error) => error);
+      if (definition instanceof Error) return response({ error: definition.message }, 400);
+      const unitId = previous?.id ?? store.uuid();
+      const metadata = { ...previous?.metadata, authoredMachine: definition };
+      if (previous) {
+        const updated = store.db.query("UPDATE business_units SET name=?,machine_ref=?,metadata=?,status='ready',updated_at=? WHERE id=? AND updated_at=?")
+          .run(input.name, definition.sourceRef, JSON.stringify(metadata), store.timestamp(), unitId, previous.updatedAt);
+        if (!updated.changes) return response({ error: "Machine 已变更，请重试发布" }, 409);
+      } else {
+        store.createBusinessUnit({ id: unitId, businessSystemId: systemId, projectId: project.id, kind: "machine", name: input.name,
+          machineRef: definition.sourceRef, status: "ready", metadata });
+      }
+      events.publish("business-unit.machine.published", { unitId, businessSystemId: systemId, projectId: project.id });
+      return response({ id: unitId, status: "ready", ...definition }, previous ? 200 : 201);
     }
     const scriptMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/units\/([^/]+)\/script$/);
     if (scriptMatch && request.method === "GET") {

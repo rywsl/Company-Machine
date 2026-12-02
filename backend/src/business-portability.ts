@@ -12,6 +12,23 @@ function object(value: unknown): Json | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Json : undefined;
 }
 
+/** Executable unit settings are literal values and can coincide with legacy unit IDs. */
+export function portableUnitMetadata(original: unknown, rewritten: Json): Json {
+  const source = object(original);
+  if (!source) return rewritten;
+  const authoredMachine = object(rewritten.authoredMachine);
+  const originalMachine = object(source.authoredMachine);
+  return {
+    ...rewritten,
+    ...(source.operator_role === "developer" && { operator_role: "developer" }),
+    ...(source.operator_mode === "script" && { operator_mode: "script" }),
+    ...(authoredMachine && originalMachine && (originalMachine.access === "system" || originalMachine.access === "factory") && {
+      authoredMachine: { ...authoredMachine, access: originalMachine.access,
+        entrypoint: typeof originalMachine.entrypoint === "string" ? originalMachine.entrypoint : authoredMachine.entrypoint },
+    }),
+  };
+}
+
 export function withoutRunGraphRelease(value: unknown): unknown {
   const run = object(value);
   const data = object(run?.metadata);
@@ -283,9 +300,9 @@ export function importBusinessSystem(store: SqliteStore, document: Json, validat
         || (unit.projectId !== undefined && !projectId)) throw new Error("invalid business unit");
       store.createBusinessUnit({
         id, businessSystemId: system.id, projectId, kind: unit.kind, name: clean(unit.name)!,
-        harnessRuntime: clean(unit.harnessRuntime), model: clean(unit.model), machineRef: ref(unit.machineRef, clean),
+        harnessRuntime: text(unit.harnessRuntime, []), model: text(unit.model, []), machineRef: ref(unit.machineRef, clean),
         status: unit.status === "archived" ? "archived" : unit.kind === "machine" ? "ready" : "pending",
-        metadata: metadata(unit.metadata, clean),
+        metadata: portableUnitMetadata(unit.metadata, metadata(unit.metadata, clean)),
       });
     }
     for (const { record, id } of recordRows) {

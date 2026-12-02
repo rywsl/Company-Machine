@@ -8,6 +8,7 @@ import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { ManagedDatabase } from "./sqlite";
 import type { StateDatabase } from "./state-database";
+import { authoredMachineStateSchema } from "./authored-machine-state";
 import { factoryLinkFromRow, factoryLinkProblem, factoryLinksQuery, factoryLinksSchema, lockedFactoryLinksQueries, type FactoryLink, type FactoryLinkMutation, type FactoryLinkRow } from "./factory-links";
 import { runningUnitActivityProjects, unitActivityChangedEvent } from "./factory-workarea-counts";
 import { businessRunInputs, preserveBusinessRunParameters } from "./business-run-parameters";
@@ -47,7 +48,7 @@ import type {
   OperatorSignalKind,
   OperatorSignalSeverity,
 } from "./models";
-import { businessSystemDisabled, businessSystemHidden } from "./models";
+import { businessSystemDisabled, businessSystemHidden, callableMachineUnit } from "./models";
 import { validateOperatorSandboxGrant } from "./runtime-revisions";
 import { humanActionClaimTimeoutSeconds, humanActionCardTtlSeconds, redactHumanActionText, type HumanActionCard, type HumanActionCardKind } from "./human-action-cards";
 
@@ -314,6 +315,7 @@ export class SqliteStore {
         machine_ref TEXT, status TEXT NOT NULL, metadata TEXT NOT NULL DEFAULT '{}',
         created_at TEXT NOT NULL, updated_at TEXT NOT NULL
       );
+      ${authoredMachineStateSchema}
       CREATE TABLE IF NOT EXISTS business_runs (
         id TEXT PRIMARY KEY, business_system_id TEXT NOT NULL, status TEXT NOT NULL,
         trigger TEXT NOT NULL, metadata TEXT NOT NULL DEFAULT '{}', external_id TEXT,
@@ -1212,7 +1214,7 @@ export class SqliteStore {
         if (options.rawInputs.some((ref) => !raw.has(ref))) throw new Error(rawInputUnavailable.code);
       }
       const runInputs = businessRunInputs(system.metadata.graph, [...inputs, ...(options?.rawInputs ?? []), ...(selected?.refs ?? [])], options?.parameters);
-      const units = this.listBusinessUnits(businessSystemId).filter((unit) => unit.status !== "archived");
+      const units = this.listBusinessUnits(businessSystemId).filter((unit) => unit.status !== "archived" && !callableMachineUnit(unit));
       const graph = this.businessGraph(businessSystemId);
       const executionUnits = graph.nodes ? units.filter((unit) => graph.nodes!.has(unit.id)) : units;
       const timestamp = this.timestamp();
@@ -2081,7 +2083,7 @@ export class SqliteStore {
     const row = this.db.query("SELECT metadata FROM business_systems WHERE id=?").get(businessSystemId) as { metadata?: string } | undefined;
     const metadata = parseJson(row?.metadata);
     const graph = metadata.graph && typeof metadata.graph === "object" ? metadata.graph as { nodes?: unknown; edges?: unknown } : {};
-    const units = this.listBusinessUnits(businessSystemId).filter((unit) => unit.status !== "archived");
+    const units = this.listBusinessUnits(businessSystemId).filter((unit) => unit.status !== "archived" && !callableMachineUnit(unit));
     const unitIds = new Set(units.map((unit) => unit.id));
     const aliases = new Map<string, string>();
     for (const unit of units) if ((unit.kind === "operator" || unit.kind === "machine") && !aliases.has(unit.kind)) aliases.set(unit.kind, unit.id);

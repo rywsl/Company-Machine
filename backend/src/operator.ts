@@ -8,14 +8,16 @@ import type { PrepareProjectSources, PreparedProjectSources } from "./project-so
 import { AcpTransport, defaultAcpSpawn, type AcpSpawn } from "./acp";
 import { OfficialCliTransport, useAcpProcess, harnessControlPlaneRoot, harnessCredentialVariable, harnessEndpointEnv, harnessFailurePayload, harnessFailureReason, harnessEventOfficialFailure, harnessEventTerminal, harnessEventTransportFailure, type HarnessEvent, type OfficialSpawn, type OperatorSandboxMount } from "./harness";
 import { HarnessTurn } from "./harness-turn";
-import { operatorContainerNetwork, resolveOperatorBinding } from "./operator-binding";
+import { isDeveloperOperator, operatorContainerNetwork, resolveOperatorBinding } from "./operator-binding";
 import { operatorStartupPermission } from "./harness-sandbox";
 import { createUnitRunOwner, unitRunOwnerExited, unitRunProcessScope } from "./unit-run-owner";
 import { SourceToolUnavailableError } from "./source-fetcher";
 import { join } from "node:path";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { openOperatorMailbox, writePlatformContract, type OperatorMailbox } from "./platform-contract";
+import { operatorMachines } from "./operator-machines";
+import type { AuthoredMachineRuntime } from "./authored-machine";
+import { openOperatorMailbox, operatorMachineContract, writePlatformContract, type OperatorMailbox } from "./platform-contract";
 import { validateOperatorSandboxGrant, type OperatorSandboxGrant } from "./runtime-revisions";
 import { getActivePlatformSettings } from "./platform-settings";
 import { promptText } from "./prompt-catalog";
@@ -25,6 +27,7 @@ import { randomUuid } from "./legacy/foundation";
 
 export interface OperatorCoordinatorOptions {
   store: SqliteStore;
+  authoredMachines?: AuthoredMachineRuntime;
   events: EventBus;
   cwd?: string;
   spawn?: OfficialSpawn;
@@ -314,21 +317,28 @@ export class OperatorCoordinator {
     await Promise.allSettled(this.active.values());
   }
 
+  private machineCalls(unit: BusinessUnit, attempt: UnitRun, ownerToken: string) {
+    const store = this.options.store;
+    const active = () => !this.closed && !this.cancelledRuns.has(attempt.runId) && store.getUnitRunOwnerToken(attempt.id) === ownerToken
+      && store.getUnitRun(attempt.runId, attempt.id)?.status === "running" && !store.unitSecretRestartPending(attempt.id, ownerToken);
+    return operatorMachines(this.options.authoredMachines, store, unit, attempt, ownerToken, active, (event, data) => this.options.events.publish(event, data));
+  }
+
   private async runScript(runId: string, unitRun: UnitRun, unit: BusinessUnit, script: ScriptOperator): Promise<string | null | undefined> {
-    if (!unit.projectId) throw new Error("operator-project-unavailable");
     const projectId = unit.projectId;
     const sessionId = `bun-script:${unitRun.id}`;
     const owner = createUnitRunOwner();
     const claimed = this.options.store.claimUnitRun(runId, unit.id, sessionId, owner);
     if (!claimed) return;
-    const project = this.options.store.getProject(projectId);
-    if (!project) throw new Error("operator-project-unavailable");
+    const project = projectId ? this.options.store.getProject(projectId) : undefined;
+    if (projectId && project?.businessSystemId !== unit.businessSystemId) throw new Error("operator-project-unavailable");
     const resolvedMaterials = this.options.store.resolveBusinessRunMaterialRefs(unit.businessSystemId, runId, claimed.inputs);
     const upstreamRefs = resolvedMaterials.flatMap(({ ref, record, upstream }) => upstream && record ? [ref] : []);
     const root = mkdtempSync(join(tmpdir(), "mao-business-script-"));
     const scriptPath = join(root, "operator.mjs");
     const inputPath = join(root, "input.json");
     let child: ReturnType<typeof Bun.spawn> | undefined;
+    let mailbox: OperatorMailbox | undefined;
     let inputStage: ReturnType<typeof createMaterialFileStage> | undefined;
     try {
       const upstreamIds = resolvedMaterials.flatMap(({ record, upstream }) => upstream && record ? [record.id] : []);
@@ -347,7 +357,7 @@ export class OperatorCoordinator {
       const permissionFeedback = this.options.store.getOperatorPermissionFeedback(unitRun.id);
       const machines = this.options.store.listUnitRuns(runId).flatMap((attempt) => {
         const machine = this.options.store.getBusinessUnit(attempt.unitId);
-        return machine?.kind === "machine" && machine.projectId === projectId
+        return machine?.kind === "machine" && projectId && machine.projectId === projectId
           ? [{ id: machine.id, name: machine.name, unitRunId: attempt.id }]
           : [];
       });
@@ -356,7 +366,8 @@ export class OperatorCoordinator {
         version: 1,
         runId,
         unit: { id: unit.id, name: unit.name, projectId: unit.projectId, businessSystemId: unit.businessSystemId },
-        project: { id: project.id, name: project.name, requirements: project.metadata.requirements, sources: project.sources },
+        project: project ? { id: project.id, name: project.name, requirements: project.metadata.requirements, sources: project.sources } : undefined,
+        ...(projectId ? {} : { requirements: unit.metadata.requirements }),
         inputs: claimed.inputs,
         materials,
         machines,
@@ -364,13 +375,16 @@ export class OperatorCoordinator {
       });
       writeFileSync(scriptPath, script.source, { encoding: "utf8", mode: 0o600 });
       writeFileSync(inputPath, input, { encoding: "utf8", mode: 0o600 });
+      const calls = this.machineCalls(unit, claimed, owner.token);
+      if (calls) mailbox = openOperatorMailbox(undefined, calls);
       child = Bun.spawn([process.execPath, scriptPath], {
         cwd: this.cwd,
         env: {
           MAO_OPERATOR_MODE: "script",
           MAO_BUSINESS_SYSTEM_ID: unit.businessSystemId,
-          MAO_PROJECT_ID: projectId,
+          ...(projectId ? { MAO_PROJECT_ID: projectId } : {}),
           MAO_SCRIPT_INPUT_FILE: inputPath,
+          ...(mailbox ? { MAO_OPERATOR_MAILBOX: mailbox.root, MAO_PLATFORM_CONTRACT_ROOT: writePlatformContract(join(root, "platform"), "script") } : {}),
         },
         stdout: "pipe",
         stderr: "ignore",
@@ -418,7 +432,8 @@ export class OperatorCoordinator {
           waitingForForeman ||= requiresAction;
           continue;
         }
-        const record = scriptRecord(value, projectId, unit);
+        if (!projectId && value.type === "mao.record") throw new Error("developer-operator-record-requires-project");
+        const record = projectId ? scriptRecord(value, projectId, unit) : undefined;
         if (record) records.push(record);
       }
       if (waitingForForeman) {
@@ -426,7 +441,7 @@ export class OperatorCoordinator {
         if (waiting) this.options.events.publish("operator.run.waiting_foreman", waiting);
         return null;
       }
-      if (!records.length) throw new Error("脚本没有输出 mao.record 记录");
+      if (projectId && !records.length) throw new Error("脚本没有输出 mao.record 记录");
       const saved = this.options.store.db.transaction(() => {
         const outputs: string[] = [];
         const events: Event[] = [];
@@ -458,6 +473,7 @@ export class OperatorCoordinator {
       return null;
     } finally {
       try { child?.kill(); } catch { /* process already exited */ }
+      try { await mailbox?.stop(); } finally { mailbox?.remove(); }
       try { inputStage?.close(); } finally { rmSync(root, { recursive: true, force: true }); }
     }
   }
@@ -468,11 +484,12 @@ export class OperatorCoordinator {
     const unitRun = this.options.store.getUnitRun(runId, unitRunId);
     if (!unitRun || unitRun.status !== "queued") return;
     const unit = this.options.store.getBusinessUnit(unitRun.unitId);
-    if (!unit || unit.kind !== "operator" || !unit.projectId) {
+    if (!unit || unit.kind !== "operator" || (!unit.projectId && !isDeveloperOperator(unit))) {
       this.options.store.completeUnitRun(unitRun.id, "blocked", [], "operator-project-unavailable");
       if (unit) this.signal(unit, unitRun, "blocked", "blocking", "Operator 缺少可用项目", { detail: "operator-project-unavailable", requiresAction: true });
       return;
     }
+    const developer = isDeveloperOperator(unit);
     if (unit.metadata.operator_mode === "script") {
       const script = scriptOperator(unit);
       if (!script) {
@@ -553,7 +570,7 @@ export class OperatorCoordinator {
         if (secretRestartPending()) void turn.closeForRestart();
       }, 1_000);
       this.options.events.publish("operator.run.claimed", { runId, unitRunId, unitId: unit.id, sessionId, harness: definition.id, transport: useAcp ? "acp" : "official-cli", model });
-      const project = this.options.store.getProject(unit.projectId);
+      const project = unit.projectId ? this.options.store.getProject(unit.projectId) : undefined;
       const ownProject = project?.businessSystemId === unit.businessSystemId ? project : undefined;
       // A trusted container Operator owns repository preparation. The control
       // plane only resolves local folders and uploaded bytes for mounts in this
@@ -567,7 +584,7 @@ export class OperatorCoordinator {
         }));
       }
       const sources = sourceMounts?.facts ?? (ownProject ? projectSourceFacts(ownProject, !profile.image) : []);
-      if (profile.image && !this.options.operatorMailbox) {
+      if ((profile.image || this.options.authoredMachines) && !this.options.operatorMailbox) {
         operatorMailbox = openOperatorMailbox(async (args) => {
           const visible = redactCredentialValues(args, Object.values(credentials)) as Record<string, unknown>;
           const summary = typeof visible.summary === "string" ? visible.summary.trim() : "";
@@ -594,20 +611,20 @@ export class OperatorCoordinator {
             foremanActionRequested = true;
             void turn.close();
           }
-        });
+        }, this.machineCalls(unit, claimed, owner.token));
       }
-      if (profile.image && !this.options.platformContractRoot && operatorMailbox) {
+      if (!this.options.platformContractRoot && operatorMailbox) {
         platformContractRoot = writePlatformContract(join(operatorMailbox.root, "platform"), "operator", getActivePlatformSettings().promptLocale);
       }
       const materials = this.options.store.resolveBusinessRunMaterialRefs(unit.businessSystemId, runId, claimed.inputs);
       const upstreamRefs = materials.flatMap(({ ref, record, upstream }) => upstream && record ? [ref] : []);
-      materialStage = ownProject && profile.image ? this.options.materialStage?.() : undefined;
+      materialStage = (ownProject || developer) && profile.image ? this.options.materialStage?.() : undefined;
       const artifactIds = materials.flatMap(({ record, upstream }) => record && (materialStage || upstream) ? [record.id] : []);
       const grants = this.options.store.artifactFileGrants(null, artifactIds);
       if (!profile.image && grants.length) nativeInputStage = this.options.materialStage?.("native");
       const inputStage = materialStage ?? nativeInputStage;
       const materialInputs = inputStage ? await turn.wait(inputStage.prepareInputs(grants, { native: Boolean(nativeInputStage) })) : undefined;
-      const resources = this.options.store.unitSecretRequests(unitRun.id);
+      const resources = ownProject ? this.options.store.unitSecretRequests(unitRun.id) : [];
       const credentialName = harnessCredentialVariable(definition);
       if (credentialName && !resources.some(({ name }) => name === credentialName)) {
         const deploymentResource = ownProject?.secretRequests.find(({ name, status }) => name === credentialName && status === "available")
@@ -647,10 +664,11 @@ export class OperatorCoordinator {
       if (secretRestartPending()) return;
       const permissionFeedback = this.options.store.getOperatorPermissionFeedback(unitRun.id);
       const session = await turn.start(transport, {
-        task: this.taskFor(unit, runId, sources, materials, materialInputs?.files ?? [], permissionFeedback, ownProject?.metadata.requirements),
-        contract: promptText(getActivePlatformSettings().promptLocale, "operator.contract")
+        task: this.taskFor(unit, runId, sources, materials, materialInputs?.files ?? [], permissionFeedback, developer ? unit.metadata.requirements : ownProject?.metadata.requirements),
+        contract: promptText(getActivePlatformSettings().promptLocale, developer ? "operator.developerContract" : "operator.contract")
+          + (operatorMailbox && this.options.authoredMachines ? " " + operatorMachineContract : "")
           + (permissionFeedback.length ? ` ${promptText(getActivePlatformSettings().promptLocale, "operator.permissionFeedback")}` : "")
-          + (materialStage ? `${promptText(getActivePlatformSettings().promptLocale, "operator.stage", { path: materialOutputRoot })} 每项使用单层文件名，例如 {\"staged\":\"preview.mp4\",\"path\":\"preview.mp4\"}。成功后平台保存文件并生成内容引用。` : ""),
+          + (!developer && materialStage ? `${promptText(getActivePlatformSettings().promptLocale, "operator.stage", { path: materialOutputRoot })} 每项使用单层文件名，例如 {\"staged\":\"preview.mp4\",\"path\":\"preview.mp4\"}。成功后平台保存文件并生成内容引用。` : ""),
         model,
         thinkingEffort: profile.thinkingEffort,
         contextTokens: profile.contextTokens,
@@ -689,10 +707,10 @@ export class OperatorCoordinator {
           recordedSessionId = event.sessionId;
         }
         if (event.type === "record") {
-          const draft = this.recordFromEvent(event, unit.projectId, unit, definition.id);
+          const draft = unit.projectId ? this.recordFromEvent(event, unit.projectId, unit, definition.id) : undefined;
           if (!draft) {
             failed = true;
-            failureReason = "official-harness-produced-invalid-record";
+            failureReason = developer ? "developer-operator-record-requires-project" : "official-harness-produced-invalid-record";
           } else {
             recordsProduced = true;
             if (upstreamRefs.length) draft.lineage = [...new Set([...(draft.lineage ?? []), ...upstreamRefs])];
@@ -736,7 +754,7 @@ export class OperatorCoordinator {
         if (event.type === "secret.request") {
           const metadata = event.metadata && typeof event.metadata === "object" ? event.metadata as Record<string, unknown> : {};
           const name = metadata.name;
-          if (projectCredentialName(name) && !Object.hasOwn(credentials, name)) {
+          if (unit.projectId && projectCredentialName(name) && !Object.hasOwn(credentials, name)) {
             const request = this.options.store.createSecretRequest({ projectId: unit.projectId, name, vaultRef: `vault://secret/${this.options.store.uuid()}`, metadata: { purpose: metadata.purpose, scope: metadata.scope, checks: metadata.checks } });
             this.options.store.linkUnitSecret(unitRun.id, request.id);
             if (!requested.has(request.id) && request.status !== "available") {
@@ -751,6 +769,7 @@ export class OperatorCoordinator {
             requested.add(request.id);
           } else {
             failed = true;
+            if (developer) failureReason = "developer-operator-secret-requires-project";
           }
         }
         if (event.type === "operator.signal" && this.signalFromEvent(unit, unitRun, event, { ownerToken: owner.token, outputs: [...outputIds] })) {
@@ -788,7 +807,10 @@ export class OperatorCoordinator {
         this.options.store.resumeResourceRuns(requested.values().next().value!);
         return;
       }
-      if (!failed && !recordsProduced) failed = true;
+      if (!failed && (developer ? !finished : !recordsProduced)) {
+        failed = true;
+        if (developer) failureReason = "official-harness-did-not-finish";
+      }
       let completed: UnitRun | undefined;
       if (!failed && materialStage && pendingFiles.length) {
         if (!finished) throw new Error("官方 Harness 没有完成本轮，无法收取产物");
@@ -859,7 +881,7 @@ export class OperatorCoordinator {
         }
         return;
       }
-      if (error instanceof SourceToolUnavailableError) {
+      if (error instanceof SourceToolUnavailableError && unit.projectId) {
         const request = this.options.store.createSourceToolRequest({
           unitRunId: unitRun.id,
           projectId: unit.projectId,
@@ -937,7 +959,7 @@ export class OperatorCoordinator {
       ).get(unit.businessSystemId, unit.id) ?? undefined;
     } catch { /* Older standalone Operator stores do not have runtime revision tables. */ }
     let machineRevision: { id: string; patch_summary: string; capabilities: string; configuration: string } | undefined;
-    try {
+    if (unit.projectId) try {
       machineRevision = this.options.store.db.query<{ id: string; patch_summary: string; capabilities: string; configuration: string }>(
         "SELECT revision.id,revision.patch_summary,revision.capabilities,revision.configuration FROM runtime_revisions AS revision JOIN business_units AS machine ON machine.id=revision.target_id WHERE revision.business_system_id=? AND revision.target_kind='machine' AND machine.project_id=? AND machine.kind='machine' AND revision.status='active' ORDER BY revision.created_at DESC,revision.id DESC LIMIT 1",
       ).get(unit.businessSystemId, unit.projectId) ?? undefined;
@@ -956,9 +978,8 @@ export class OperatorCoordinator {
     } : undefined;
     const locale = getActivePlatformSettings().promptLocale;
     return [
-      promptText(locale, "operator.task", { runId, operator: unit.name, projectId: unit.projectId ?? "" }),
+      promptText(locale, isDeveloperOperator(unit) ? "operator.developerTask" : "operator.task", { runId, operator: unit.name, projectId: unit.projectId ?? "" }),
       ...(typeof projectRequirements === "string" && projectRequirements.trim() ? [promptText(locale, "operator.requirements", { requirements: projectRequirements.trim() })] : []),
-      ...(typeof requirements === "string" && requirements ? [promptText(locale, "operator.requirements", { requirements })] : []),
       (() => {
         const kernel = this.options.store.getBusinessRun(runId)?.metadata.kernel;
         return kernel && typeof kernel === "object" ? promptText(locale, "operator.kernelBound", { kernel: JSON.stringify(kernel) }) : promptText(locale, "operator.kernelUnbound");
