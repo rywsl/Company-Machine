@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactElement } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from "react";
 import type {
   Bootstrap,
   ContextReference,
@@ -154,6 +154,53 @@ function timelineClock(at?: string): string | undefined {
   return Number.isNaN(date.getTime()) ? undefined : date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
 
+function groupForemanTimeline(items: ForemanTimelineItem[]): ForemanTimelineItem[][] {
+  const groups: ForemanTimelineItem[][] = [];
+  for (const item of items) {
+    const previous = groups.at(-1);
+    if (item.kind !== "output" && previous && previous[0].kind !== "output") previous.push(item);
+    else groups.push([item]);
+  }
+  return groups;
+}
+
+function TalkHistory({ children }: { children: ReactNode }) {
+  const viewport = useRef<HTMLDivElement>(null);
+  const content = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    const list = viewport.current;
+    if (!list || !content.current) return;
+    let following = true;
+    let lastTop = list.scrollTop;
+    const alignToLatest = () => {
+      if (following) list.scrollTop = list.scrollHeight;
+      lastTop = list.scrollTop;
+    };
+    const onScroll = () => {
+      const top = list.scrollTop;
+      if (list.scrollHeight - list.clientHeight - top <= 2) following = true;
+      else if (top < lastTop) following = false;
+      lastTop = top;
+    };
+    alignToLatest();
+    const observer = new ResizeObserver(alignToLatest);
+    observer.observe(list);
+    observer.observe(content.current);
+    list.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      observer.disconnect();
+      list.removeEventListener("scroll", onScroll);
+    };
+  }, []);
+
+  return (
+    <div className="talk-list" ref={viewport}>
+      <div className="talk-list-content" ref={content}>{children}</div>
+    </div>
+  );
+}
+
 export function ForemanCopilotDock({
   open,
   scopeTitle,
@@ -228,8 +275,6 @@ export function ForemanCopilotDock({
       return new Set();
     }
   });
-  const talkListRef = useRef<HTMLDivElement | null>(null);
-  const followTalk = useRef(true);
   const attachmentInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -295,15 +340,6 @@ export function ForemanCopilotDock({
   const usingLogWindow = !timeline.key;
   const timelineEvents = usingLogWindow ? bootstrap.logs : timeline.events;
   const timelineByInbox = useMemo(() => collectForemanTimeline(timelineEvents), [timelineEvents]);
-
-  useEffect(() => {
-    const list = talkListRef.current;
-    if (!list || !followTalk.current) return;
-    const frame = window.requestAnimationFrame(() => {
-      list.scrollTop = list.scrollHeight;
-    });
-    return () => window.cancelAnimationFrame(frame);
-  }, [open, orderedTalk, timelineByInbox]);
 
   if (!open) return null;
 
@@ -471,6 +507,11 @@ export function ForemanCopilotDock({
       })
       .filter((value): value is string => Boolean(value)),
   );
+  const visibleInboxes = new Set(visibleTalk.flatMap((message) => talkInboxId(message, turns) ?? []));
+  const respondingInboxId = Object.values(turns)
+    .filter((turn) => visibleInboxes.has(turn.id) && (turn.status === "claimed" || turn.status === "processing"))
+    .sort((left, right) => (left.startedAt ?? left.queuedAt ?? "").localeCompare(right.startedAt ?? right.queuedAt ?? ""))
+    .at(-1)?.id;
   const timelineAnchors = new Map<string, TalkMessage>();
   for (const message of visibleTalk) {
     const inboxId = talkInboxId(message, turns);
@@ -612,10 +653,7 @@ export function ForemanCopilotDock({
         </div>
       )}
 
-      <div className="talk-list" ref={talkListRef} onScroll={(event) => {
-        const list = event.currentTarget;
-        followTalk.current = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
-      }}>
+      <TalkHistory key={scopeTitle}>
         {displayedTalk.map((item, index) => {
             const human = item.role === "human" || item.role === "user";
             const historicalOrphan = item.metadata?.historical_orphan === true || item.metadata?.historicalOrphan === true;
@@ -678,7 +716,8 @@ export function ForemanCopilotDock({
                   }
                   return (
                     <div className="foreman-timeline">
-                      {outputTimeline.map((event) => {
+                      {groupForemanTimeline(outputTimeline).map((group) => {
+                        const [event] = group;
                         if (event.kind === "output") {
                           const eventBody = String(event.body ?? "—");
                           const collapsible = eventBody.length > 900 || eventBody.split(/\r?\n/).length > 14;
@@ -695,18 +734,29 @@ export function ForemanCopilotDock({
                             </div>
                           );
                         }
+                        const label = group.some(({ kind }) => kind === "mailbox") ? "操作记录" : "工具调用";
                         return (
-                          <div className={`foreman-timeline-event foreman-timeline-${event.kind}`} key={event.id}>
-                            <span className="trace-badge">{event.kind === "mailbox" ? "MAILBOX" : "TOOL"}</span>
-                            <span className="trace-title">{event.title}</span>
-                            <strong className="trace-status">{event.status}</strong>
-                            {(timelineClock(event.at) || timelineClock(event.completedAt)) && (
-                              <small className="foreman-timeline-time">
-                                {timelineClock(event.at) ? `开始 ${timelineClock(event.at)}` : ""}
-                                {timelineClock(event.completedAt) ? `${timelineClock(event.at) ? " · " : ""}完成 ${timelineClock(event.completedAt)}` : ""}
-                              </small>
-                            )}
-                          </div>
+                          <details className="foreman-timeline-traces" key={event.id} open={Boolean(inboxId && inboxId === respondingInboxId)}>
+                            <summary>{label} · {group.length} 项</summary>
+                            <div className="foreman-timeline-trace-items">
+                              {group.map((trace) => {
+                                const start = timelineClock(trace.at);
+                                const end = timelineClock(trace.completedAt);
+                                return (
+                                  <div className={`foreman-timeline-event foreman-timeline-${trace.kind}`} key={trace.id}>
+                                    <span className="trace-badge">{trace.kind === "mailbox" ? "MAILBOX" : "TOOL"}</span>
+                                    <span className="trace-title">{trace.title}</span>
+                                    <strong className="trace-status">{trace.status}</strong>
+                                    {(start || end) && (
+                                      <small className="foreman-timeline-time">
+                                        {[start && `开始 ${start}`, end && `完成 ${end}`].filter(Boolean).join(" · ")}
+                                      </small>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </details>
                         );
                       })}
                     </div>
@@ -765,7 +815,7 @@ export function ForemanCopilotDock({
         {firstRequest && openCards.every((c) => c.kind !== "secret_request") && (
           <PassiveSecretRequestCard secret={firstRequest} onSaved={onRefresh} />
         )}
-      </div>
+      </TalkHistory>
 
       <form
         className={`talk-form ${dragActive ? "is-drag-active" : ""}`}
