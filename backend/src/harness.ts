@@ -21,6 +21,7 @@ import { deepSeekContainerHome, identifyDeepSeekCheckpointEngine, openDeepSeekOp
 import { objectiveWorkerMcpBridge, objectiveWorkerMcpTarget, type ObjectiveWorkerMcp } from "./objective-worker-mcp";
 import { validateOperatorSandboxGrant, type OperatorSandboxGrant } from "./runtime-revisions";
 import { getActivePlatformSettings } from "./platform-settings";
+import { stopWindowsProcessTree } from "./windows-harness-process";
 
 export type { OperatorSandboxGrant };
 
@@ -1028,7 +1029,11 @@ export async function spawnOfficialProcess(
     const launch = !image && options.localLaunch ? [...options.localLaunch, ...argv.slice(1)]
       : claude ? [claude, ...command.slice(1)] : windowsHarnessCommand(command, env, image);
     await checkpoint?.beforeLaunch(engine, env);
+    const launchClock = process.platform === "win32" && !resolvedImage ? new SystemClock() : undefined;
+    const launchBeganAt = launchClock?.now().getTime();
     const child = bun.spawn(launch, { cwd: options.cwd, env, stdout: options.stdout, stdin: options.stdin ?? "ignore", stderr: "pipe" });
+    const launchEndedAt = launchClock?.now().getTime();
+    const isRunning = () => child.exitCode == null && child.signalCode == null;
     let cleanup: Promise<void> | undefined;
     const removeContainer = () => cleanup ??= (async () => {
       try {
@@ -1058,12 +1063,9 @@ export async function spawnOfficialProcess(
     async function stop(): Promise<void> {
       if (resolvedImage && !relay && child.exitCode === 0) return; // The engine has already processed --rm.
       try {
-        if (!resolvedImage && process.platform === "win32" && child.exitCode == null && child.signalCode == null
-            && Number.isSafeInteger(child.pid) && child.pid > 0) {
+        if (launchBeganAt !== undefined && launchEndedAt !== undefined) {
           // npm's Windows command wrapper and its native descendants can share the stdout pipe.
-          const taskkill = resolve(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe");
-          const result = await runCommand([taskkill, "/pid", String(child.pid), "/t", "/f"], { timeoutMs: 3_000 }).catch(() => undefined);
-          if (result?.exitCode === 0) return;
+          if (await stopWindowsProcessTree(child.pid, { beganAt: launchBeganAt, endedAt: launchEndedAt }, isRunning)) return;
         }
         child.kill();
       } finally { await removeContainer(); }
