@@ -38,6 +38,7 @@ const pageTextCatalog: Record<string, string> = {
   "编辑自然语言草案": "Edit natural-language draft", "查看边界状态": "View boundary status",
   "看板": "Dashboard", "工厂概况": "Factory overview", "编排": "Compose", "工厂与生产单元": "Factory and production units",
   "资产": "Assets", "输入与输出": "Inputs and outputs", "日志": "Logs", "运行与自治": "Runs and autonomy",
+  "← 返回工厂": "← Back to factory", "产物": "Artifacts", "物料": "Materials", "产物生成": "Artifact created",
   "项目依赖配置": "Project dependencies", "在线": "Online", "待观测": "Pending observation", "未配置": "Not configured",
   "当前运行": "Active runs", "当前无运行": "No active runs", "完成运行": "Completed runs", "已完成的业务运行": "Completed business runs",
   "生产单元": "Production units", "从现有产线聚合": "Aggregated from the current production line", "现有产线聚合": "Aggregated from the current production line", "由现有产线聚合": "Aggregated from the current production line", "异常": "Exceptions", "失败的业务运行": "Failed business runs",
