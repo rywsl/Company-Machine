@@ -1326,6 +1326,30 @@ button:disabled {
   place-items: center;
   pointer-events: none;
 }
+.canvas-loading-mask {
+  position: absolute;
+  z-index: 10;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  cursor: progress;
+  background: color-mix(in srgb, var(--bg-canvas) 78%, transparent);
+}
+.canvas-loading-mask .loading-indicator {
+  padding: 10px 16px;
+  border: 1px solid var(--line-soft);
+  border-radius: 12px;
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-sm);
+}
+.canvas-load-error {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 10px;
+}
 .react-flow,
 .react-flow__background {
   background: transparent;
