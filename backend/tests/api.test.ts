@@ -178,7 +178,7 @@ describe("Bun business backend", () => {
     }
   });
 
-  test("limits asset summaries before projection and preserves active and archived order", async () => {
+  test("paginates active and archived assets together from newest to oldest", async () => {
     const root = mkdtempSync(join(tmpdir(), "mao-recent-assets-"));
     const legacyPath = join(root, "archived assets.db");
     const archive = new SqliteStore(legacyPath, legacyPath);
@@ -190,9 +190,10 @@ describe("Bun business backend", () => {
           ('legacy-a','{"title":"Later archive"}','fixture','2026-01-02');
       `);
     } finally { archive.close(); }
+    const clock = new FakeClock(new Date("2026-01-01T00:00:00Z"));
     const app = createApp({
       dbPath: join(root, "business.db"), legacyPath, storageRoot: root, dispatchWork: false,
-      clock: new FakeClock(new Date("2026-01-01T00:00:00Z")),
+      clock,
       runtime: { health: async () => ({ available: false, platform: "linux", executable: "fixture", machine: null, rootless: null }) },
     });
     try {
@@ -214,20 +215,21 @@ describe("Bun business backend", () => {
         expect(await response.json()).toEqual(full.slice(-Math.max(1, limit)));
       }
       const window = await jsonResponse(await request("/api/web/bootstrap?assetLimit=1"));
-      expect(window.assets).toEqual(full.slice(-1));
+      expect(window.assets.map(({ id }: { id: string }) => id)).toEqual(["legacy-a"]);
       expect(window.assetTotal).toBe(4);
       expect(typeof window.assetOlderCursor).toBe("string");
       expect((await jsonResponse(await request("/api/web/assets/page?limit=1")))).toEqual({
         items: window.assets, total: window.assetTotal, olderCursor: window.assetOlderCursor,
       });
 
+      clock.advance(3 * 24 * 60 * 60);
       app.store.addArtifact(record, "active-zz");
       const middle = await jsonResponse(await request("/api/web/assets/page?limit=2&older=" + window.assetOlderCursor));
-      expect(middle.items).toEqual(full.slice(1, 3));
+      expect(middle.items.map(({ id }: { id: string }) => id)).toEqual(["legacy-z", "active-z"]);
       expect(middle.total).toBe(5);
       expect(typeof middle.olderCursor).toBe("string");
       const oldest = await jsonResponse(await request("/api/web/assets/page?limit=2&older=" + middle.olderCursor));
-      expect(oldest).toEqual({ items: full.slice(0, 1), total: 5, olderCursor: null });
+      expect(oldest).toEqual({ items: full.slice(2, 3), total: 5, olderCursor: null });
       const refreshed = await jsonResponse(await request("/api/web/assets/page?limit=1"));
       expect(refreshed.items[0].id).toBe("active-zz");
       expect(refreshed.total).toBe(5);

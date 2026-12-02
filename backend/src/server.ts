@@ -243,7 +243,7 @@ function scopedAssetPage(store: SqliteStore, limit: number, older: AssetCursor |
   const selected = eligible.slice(-limit);
   const first = selected[0];
   const next = first && eligible.length > selected.length ? { source: "business" as const, createdAt: first.createdAt, id: first.id } : null;
-  return { items: projectWebAssets(store, selected, []), total: records.length, older: next };
+  return { items: projectWebAssets(store, selected.reverse(), []), total: records.length, older: next };
 }
 
 function talkScopeMetadata(body: Record<string, unknown>, principal: AuthPrincipal | undefined, store: SqliteStore): {
@@ -3355,7 +3355,7 @@ function webAssetPage(store: SqliteStore, limit: number, older?: AssetCursor) {
   return store.db.transaction(() => {
     const page = store.assetPage(limit, older);
     return {
-      items: projectWebAssets(store, page.business, page.legacy),
+      items: projectWebAssets(store, page.business, page.legacy).sort((left, right) => left.created_at.localeCompare(right.created_at)).reverse(),
       total: page.total,
       olderCursor: page.older ? Buffer.from(JSON.stringify({ v: 1, ...page.older })).toString("base64url") : null,
     };

@@ -269,7 +269,7 @@ M18 的正式用户入口由 `factory web` 启动。默认服务绑定 `127.0.0.
 - `GET /api/web/assets?limit=<n>` 返回脱敏后的资产摘要和来源引用，默认读取最近 100 条。SQLite 先按时间和标识倒序选择所需的业务资产，再用历史资产补足额度。响应沿用历史资产在前的展示顺序，附件授权只查询入选的资产。
 - 资产附件只公开业务相对路径和已授权的下载引用。绝对宿主路径、`file://` 引用以及其他本地存储定位不会进入 Web 投影。
 - 浏览器使用 `GET /api/web/bootstrap?assetLimit=100` 获取首屏资产。响应在 `assets` 中返回该窗口，同时提供总数 `assetTotal` 和 `assetOlderCursor`。省略 `assetLimit` 时，`assets` 返回完整列表。
-- `GET /api/web/assets/page?limit=100&older=<cursor>` 返回 `items`、`total` 与 `olderCursor`。页大小接受 1 至 100，游标为空时读取最新一页。资产按历史库和业务库的展示顺序分页。在浏览较早资产期间新增的较新记录可回到最新页查看，继续翻页仍从当前游标读取更早的记录。
+- `GET /api/web/assets/page?limit=100&older=<cursor>` 返回 `items`、`total` 与 `olderCursor`。页大小接受 1 至 100，游标为空时读取最新一页。资产列表显示创建时间，历史库和业务库的记录按创建时间从新到旧合并分页。在浏览较早资产期间可回到最新页查看新增记录，继续翻页从当前游标读取更早的记录。
 - `GET /api/web/logs?limit=<n>&since=<cursor>` 返回事件、运行、验证、修复、资源请求和异常摘要
 - `GET /api/web/talk` 返回最近的 Foreman 对话，默认 80 条，`limit` 接受 1 到 1000。查询先取活动消息，条数不足时从归档对话补齐。页面引导响应使用相同查询。
 - `GET /api/web/talk` 对范围凭据返回已授权业务上下文内的对话。进入具体生产单元后，前端附带 `business_system_id`，以便保持当前 Foreman 线程上下文。

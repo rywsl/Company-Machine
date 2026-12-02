@@ -3197,12 +3197,14 @@ function assetRecordLabel(asset: AssetRecord): string {
 
 function AssetsPage({
   bootstrap,
+  locale,
   onOpen,
   onAskForeman,
   scope,
   refreshing,
 }: {
   bootstrap: Bootstrap;
+  locale: Locale;
   onOpen: (asset: AssetRecord) => void;
   onAskForeman: (ref: ContextReference) => void;
   scope?: WebScope;
@@ -3222,6 +3224,10 @@ function AssetsPage({
   const [failed, setFailed] = useState(false);
   const [filterKind, setFilterKind] = useState<"all" | "artifact" | "material">("all");
   const rawAssets = pageData.items;
+  const dateFormat = useMemo(() => new Intl.DateTimeFormat(locale, {
+    year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+  }), [locale]);
   const assets = useMemo(
     () => (filterKind === "all" ? rawAssets : rawAssets.filter((a) => (a.record_type ?? "artifact") === filterKind)),
     [rawAssets, filterKind],
@@ -3327,39 +3333,44 @@ function AssetsPage({
         {(pending || (refreshing && !browsedPage)) && <LoadingIndicator label="正在读取资产…" />}
         <div className="list-head">
           <span>资产</span>
-          <span>来源</span>
+          <span>{t(locale, "assetCreatedAt")}</span>
           <span>状态</span>
           <span />
         </div>
         {assets.length ? (
-          assets.map((asset) => (
-            <div className="asset-row-wrap" key={asset.id}>
-              <AskForemanButton
-                compact
-                reference={{
-                  kind: asset.record_type === "material" ? "material" : "artifact",
-                  id: asset.ref ?? asset.id,
-                  label: assetTitle(asset),
-                  summary: `${assetRecordLabel(asset)} (${asset.type})`,
-                  businessSystemId: asset.business_system_id,
-                  projectId: asset.project_id,
-                }}
-                onAsk={onAskForeman}
-              />
-              <button className="asset-row" onClick={() => onOpen(asset)}>
-                <span className="breakable">
-                  <strong>{assetTitle(asset)}</strong>
-                  <small>
-                    {assetRecordLabel(asset)}
-                    {assetTitle(asset) !== asset.type && ` · ${asset.type}`}
-                  </small>
-                </span>
-                <span>{display(asset.source?.node, "暂无来源")}</span>
-                <span className={`status-badge ${asset.sealed ? "good" : "warn"}`}>{asset.sealed ? "封存" : "处理中"}</span>
-                <b>›</b>
-              </button>
-            </div>
-          ))
+          assets.map((asset) => {
+            const createdAt = Date.parse(asset.created_at ?? "");
+            return (
+              <div className="asset-row-wrap" key={asset.id}>
+                <AskForemanButton
+                  compact
+                  reference={{
+                    kind: asset.record_type === "material" ? "material" : "artifact",
+                    id: asset.ref ?? asset.id,
+                    label: assetTitle(asset),
+                    summary: `${assetRecordLabel(asset)} (${asset.type})`,
+                    businessSystemId: asset.business_system_id,
+                    projectId: asset.project_id,
+                  }}
+                  onAsk={onAskForeman}
+                />
+                <button className="asset-row" onClick={() => onOpen(asset)}>
+                  <span className="breakable">
+                    <strong>{assetTitle(asset)}</strong>
+                    <small>
+                      {assetRecordLabel(asset)}
+                      {assetTitle(asset) !== asset.type && ` · ${asset.type}`}
+                    </small>
+                  </span>
+                  {Number.isNaN(createdAt)
+                    ? <span className="asset-created-at">—</span>
+                    : <time className="asset-created-at" dateTime={asset.created_at}>{dateFormat.format(createdAt)}</time>}
+                  <span className={`status-badge ${asset.sealed ? "good" : "warn"}`}>{asset.sealed ? "封存" : "处理中"}</span>
+                  <b>›</b>
+                </button>
+              </div>
+            );
+          })
         ) : (
           <EmptyState text="暂无资产。运行完成后，资产会从真实仓库进入这里。" />
         )}
@@ -5347,6 +5358,7 @@ export function App(): ReactElement {
           <AssetsPage
             key={scopeKey}
             bootstrap={bootstrap}
+            locale={locale}
             refreshing={assetsRefreshing}
             scope={activeWebScope()}
             onOpen={setActiveAsset}
