@@ -1,4 +1,5 @@
 import { constants } from "bun:sqlite";
+import { waitingActionInbox, requeueForemanSql, type WaitingActionInbox } from "./foreman-action-retry";
 import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -468,6 +469,7 @@ export class SqliteStore {
     this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS business_runs_external_id ON business_runs(business_system_id, external_id)");
     this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS business_runs_idempotency_key ON business_runs(business_system_id, idempotency_key)");
     this.addColumnIfMissing("machine_attempts", "owner_token", "TEXT");
+    this.addColumnIfMissing("unit_runs", "waiting_foreman_id", "TEXT");
     this.addColumnIfMissing("foreman_outbox", "started_at", "TEXT");
     this.addColumnIfMissing("foreman_outbox", "queued_at", "TEXT");
     this.addColumnIfMissing("foreman_outbox", "last_event_at", "TEXT");
@@ -1298,6 +1300,18 @@ export class SqliteStore {
       const activeProjects = this.db.query<{project_id: string | null}>(runningUnitActivityProjects).all(runId);
       this.db.query("UPDATE business_runs SET status='cancelled', updated_at=? WHERE id=?").run(timestamp, runId);
       this.db.query("UPDATE unit_runs SET status='cancelled', error='run-cancelled', updated_at=? WHERE run_id=? AND status IN ('queued','running','waiting_resources')").run(timestamp, runId);
+      this.db.query(`
+        UPDATE action_requests SET status='cancelled',updated_at=?
+        WHERE run_id=? AND status IN ('open','waiting_human','failed') AND source_id IN (
+          SELECT id FROM operator_foreman_signals
+          WHERE run_id=? AND kind='permission_request' AND source='platform' AND required_resource='sandbox-network'
+        )
+      `).run(timestamp, runId, runId);
+      this.db.query(`
+        UPDATE operator_foreman_signals SET status='cancelled',updated_at=?
+        WHERE run_id=? AND status IN ('queued','acknowledged') AND kind='permission_request'
+          AND source='platform' AND required_resource='sandbox-network'
+      `).run(timestamp, runId);
       this.db.query("UPDATE machine_attempts SET status='failed', error='run-cancelled', finished_at=? WHERE unit_run_id IN (SELECT id FROM unit_runs WHERE run_id=?) AND status='running'").run(timestamp, runId);
       this.db.query("DELETE FROM unit_run_owners WHERE unit_run_id IN (SELECT id FROM unit_runs WHERE run_id=?)").run(runId);
       this.db.query("DELETE FROM business_run_dispatch WHERE run_id=?").run(runId);
@@ -1314,7 +1328,16 @@ export class SqliteStore {
       const activeProjects = this.db.query<{project_id: string | null}>(runningUnitActivityProjects).all(runId);
       this.db.query("DELETE FROM unit_run_owners WHERE unit_run_id IN (SELECT id FROM unit_runs WHERE run_id=?)").run(runId);
       this.db.query("UPDATE machine_attempts SET status='failed', error=coalesce(error,'run-retried'), finished_at=? WHERE unit_run_id IN (SELECT id FROM unit_runs WHERE run_id=?) AND status='running'").run(timestamp, runId);
-      this.db.query("UPDATE unit_runs SET status='queued', session_id=NULL, outputs='[]', error=NULL, updated_at=? WHERE run_id=? AND status!='completed'").run(timestamp, runId);
+      this.db.query(`
+        UPDATE unit_runs SET status='queued', session_id=NULL, outputs='[]', error=NULL, waiting_foreman_id=NULL, updated_at=?
+        WHERE run_id=? AND status!='completed' AND NOT (
+          status='waiting_resources' AND EXISTS (
+            SELECT 1 FROM operator_foreman_signals
+            WHERE unit_run_id=unit_runs.id AND foreman_inbox_id=unit_runs.waiting_foreman_id
+              AND kind='permission_request' AND source='platform' AND required_resource='sandbox-network'
+          )
+        )
+      `).run(timestamp, runId);
       this.db.query("UPDATE business_runs SET status='queued', updated_at=? WHERE id=?").run(timestamp, runId);
       this.authorizeBusinessRunDispatch(runId);
       for (const { project_id } of activeProjects) this.appendUnitActivityChanged(run.businessSystemId, project_id);
@@ -1327,9 +1350,31 @@ export class SqliteStore {
     return this.db.transaction(() => {
       const run = this.getBusinessRun(runId);
       const unitRun = this.getUnitRun(runId, unitRunId);
-      if (!run || !unitRun || unitRun.status !== "waiting_resources" || unitRun.error !== "waiting-foreman-action") return undefined;
+      if (!run || run.status === "cancelled" || run.status === "completed" || !unitRun || unitRun.status !== "waiting_resources" || unitRun.error !== "waiting-foreman-action") return undefined;
+      const wait = this.db.query<{ waiting_foreman_id: string | null }>("SELECT waiting_foreman_id FROM unit_runs WHERE id=?").get(unitRunId);
+      if (wait?.waiting_foreman_id && wait.waiting_foreman_id !== foremanInboxId) return undefined;
+      if (wait?.waiting_foreman_id && this.db.query(`
+        SELECT 1 FROM operator_foreman_signals
+        WHERE foreman_inbox_id=? AND unit_run_id=? AND source='platform'
+          AND kind='permission_request' AND required_resource='sandbox-network'
+      `).get(wait.waiting_foreman_id, unitRunId)) return undefined;
+      if (unitRun.sessionId?.startsWith("machine:")) {
+        const receipt = this.db.query<{ result: string }>(`
+          SELECT receipt.result FROM action_receipts AS receipt
+          JOIN action_requests AS action ON action.id=receipt.action_id
+          JOIN operator_foreman_signals AS signal ON signal.id=action.source_id
+          WHERE action.run_id=? AND action.unit_run_id=? AND action.foreman_inbox_id=?
+            AND signal.required_resource='project-source' AND receipt.outcome='applied'
+            AND (? IS NOT NULL OR NOT EXISTS (
+              SELECT 1 FROM operator_foreman_signals AS newer
+              WHERE newer.unit_run_id=signal.unit_run_id AND newer.id<>signal.id
+                AND newer.requires_action=1 AND newer.created_at>=signal.created_at
+            ))
+        `).get(runId, unitRunId, foremanInboxId ?? null, wait?.waiting_foreman_id ?? null);
+        if (parseJson(receipt?.result).projectSourceReady !== true) return undefined;
+      }
       const timestamp = this.timestamp();
-      this.db.query("UPDATE unit_runs SET status='queued', session_id=NULL, outputs='[]', error=NULL, updated_at=? WHERE id=? AND run_id=? AND status='waiting_resources'").run(timestamp, unitRunId, runId);
+      this.db.query("UPDATE unit_runs SET status='queued', session_id=NULL, outputs='[]', error=NULL, waiting_foreman_id=NULL, updated_at=? WHERE id=? AND run_id=? AND status='waiting_resources'").run(timestamp, unitRunId, runId);
       this.db.query("UPDATE business_runs SET status='queued', updated_at=? WHERE id=?").run(timestamp, runId);
       if (foremanInboxId) {
         this.db.query("UPDATE operator_foreman_signals SET status='resolved',updated_at=? WHERE run_id=? AND unit_run_id=? AND foreman_inbox_id=? AND status IN ('queued','acknowledged')")
@@ -1850,6 +1895,28 @@ export class SqliteStore {
     return this.db.transaction(() => this.writeUnitRunOutcome(id, status, outputs ?? [], error, ownerToken)).immediate();
   }
 
+  waitForOperatorPermission(input: OperatorSignalInput, outputs: string[], ownerToken: string) {
+    return this.db.transaction(() => {
+      const waiting = this.writeUnitRunOutcome(input.unitRunId, "waiting_resources", outputs, "waiting-foreman-action", ownerToken);
+      if (!waiting) return undefined;
+      const queued = this.enqueueOperatorSignal(input);
+      this.db.query("UPDATE unit_runs SET waiting_foreman_id=? WHERE id=?").run(queued.envelope.id, waiting.id);
+      queued.events.push(this.appendEvent("operator.run.waiting_foreman", waiting));
+      return queued;
+    }).immediate();
+  }
+
+  waitForMachineSource(input: OperatorSignalInput, attempt: MachineAttempt) {
+    return this.db.transaction(() => {
+      const waiting = this.writeUnitRunOutcome(input.unitRunId, "waiting_resources", [], "waiting-foreman-action", attempt.ownerToken);
+      if (!waiting) return undefined;
+      const queued = this.enqueueOperatorSignal(input);
+      this.db.query("UPDATE unit_runs SET waiting_foreman_id=? WHERE id=?").run(queued.envelope.id, waiting.id);
+      this.finishMachineAttempt(waiting.id, attempt.attempt, "failed", input.detail);
+      return queued;
+    }).immediate();
+  }
+
   /** Returns a running unit to the durable queue after a Foreman restart control. */
   requeueUnitRun(id: string, secretOwnerToken?: string): UnitRun | undefined {
     return this.db.transaction(() => {
@@ -1886,7 +1953,7 @@ export class SqliteStore {
       )
     `).get(id, token ?? null, token ?? null) as any;
     if (!current || (!interrupted && current.error === "project-secret-updated")) return undefined;
-    this.db.query("UPDATE unit_runs SET status=?,outputs=coalesce(?,outputs),error=?,updated_at=? WHERE id=?")
+    this.db.query("UPDATE unit_runs SET status=?,outputs=coalesce(?,outputs),error=?,waiting_foreman_id=NULL,updated_at=? WHERE id=?")
       .run(status, outputs === undefined ? null : json(outputs), error ?? null, timestamp, id);
     const row = this.db.query("SELECT * FROM unit_runs WHERE id=?").get(id) as any;
     this.db.query("DELETE FROM unit_run_owners WHERE unit_run_id=?").run(id);
@@ -2320,6 +2387,7 @@ export class SqliteStore {
     const rows = this.db.query<{ id: string; run_id: string }>(`
       SELECT id,run_id FROM unit_runs
       WHERE status='waiting_resources'
+        AND waiting_foreman_id IS NULL
         AND ${candidates}
         AND NOT EXISTS (
           SELECT 1 FROM unit_secret_requests AS link
@@ -2330,8 +2398,12 @@ export class SqliteStore {
         )
     `).all(...(requestId === undefined ? [] : [requestId]));
     const timestamp = this.timestamp();
-    for (const row of rows) this.db.query("UPDATE unit_runs SET status='queued',session_id=NULL,error=NULL,updated_at=? WHERE id=? AND status='waiting_resources'").run(timestamp, row.id);
-    return [...new Set(rows.map(({ run_id }) => run_id))];
+    const resumed = new Set<string>();
+    for (const row of rows) {
+      const result = this.db.query("UPDATE unit_runs SET status='queued',session_id=NULL,error=NULL,updated_at=? WHERE id=? AND status='waiting_resources' AND waiting_foreman_id IS NULL").run(timestamp, row.id);
+      if (result.changes) resumed.add(row.run_id);
+    }
+    return [...resumed];
   }
 
   resumeCapabilityRun(unitRunId: string, actionId?: string): string[] {
@@ -2693,23 +2765,29 @@ export class SqliteStore {
     session?: { profileId: string; sessionId: string };
     businessStatus?: ForemanEnvelope["businessStatus"];
     businessReason?: string;
+    projectSourceReady?: boolean;
     claimToken?: string;
   }): Event[] {
     return this.db.transaction(() => {
       const completedAt = this.timestamp();
       const current = this.db.query<{ message_id: string; started_at: string | null; queued_at: string | null; created_at: string }>("SELECT message_id,started_at,queued_at,created_at FROM foreman_outbox WHERE id=? AND status='claimed' AND (? IS NULL OR claim_token=?)").get(id, result.claimToken ?? null, result.claimToken ?? null);
       if (!current) return [];
+      const linkedSignals = this.db.query<{ id: string; requires_action: number; kind: string; source: string; required_resource: string | null }>(
+        "SELECT id,requires_action,kind,source,required_resource FROM operator_foreman_signals WHERE foreman_inbox_id=? AND status IN ('queued','acknowledged')",
+      ).all(id);
+      const unresolvedPermission = result.businessStatus !== "failed" && linkedSignals.some((signal) =>
+        signal.source === "platform" && signal.kind === "permission_request" && signal.required_resource === "sandbox-network");
+      const businessStatus = unresolvedPermission ? "no_change" : result.businessStatus;
+      const businessReason = unresolvedPermission ? "sandbox-network-authorization-required" : result.businessReason;
       const elapsedMs = elapsedMilliseconds(current.started_at ?? current.queued_at ?? current.created_at, completedAt);
       const completed = this.db.query("UPDATE foreman_outbox SET status='done',completed_at=?,last_event_at=?,elapsed_ms=?,business_status=?,business_reason=? WHERE id=? AND status='claimed' AND (? IS NULL OR claim_token=?)")
-        .run(completedAt, completedAt, elapsedMs, result.businessStatus ?? "no_change", result.businessReason ?? null, id, result.claimToken ?? null, result.claimToken ?? null);
+        .run(completedAt, completedAt, elapsedMs, businessStatus ?? "no_change", businessReason ?? null, id, result.claimToken ?? null, result.claimToken ?? null);
       if (!completed.changes) return [];
-      const linkedSignals = this.db.query<{ id: string; requires_action: number }>(
-        "SELECT id,requires_action FROM operator_foreman_signals WHERE foreman_inbox_id=? AND status IN ('queued','acknowledged')",
-      ).all(id);
-      if (Object.hasOwn(result, "businessStatus")) {
-        const outcome: ActionReceiptOutcome = result.businessStatus === "applied" ? "applied" : result.businessStatus === "failed" ? "failed" : "no_change";
+      if (unresolvedPermission || Object.hasOwn(result, "businessStatus")) {
+        const outcome: ActionReceiptOutcome = businessStatus === "applied" ? "applied" : businessStatus === "failed" ? "failed" : "no_change";
         for (const signal of linkedSignals) {
-          if (signal.requires_action) this.recordActionReceiptInTransaction(`action:${signal.id}`, outcome, {}, result.businessReason, completedAt);
+          if (!signal.requires_action) continue;
+          this.recordActionReceiptInTransaction(`action:${signal.id}`, outcome, result.projectSourceReady ? { projectSourceReady: true } : {}, businessReason, completedAt);
         }
         if (outcome === "failed") {
           this.db.query("UPDATE operator_foreman_signals SET status='acknowledged',updated_at=? WHERE foreman_inbox_id=? AND status='queued'").run(completedAt, id);
@@ -2771,11 +2849,30 @@ export class SqliteStore {
     return row ? this.foremanEnvelopeFromRow(row) : undefined;
   }
 
+  retryWaitingForemanAction(runId: string, unitRunId: string, actionId: string): ForemanEnvelope | undefined {
+    return this.db.transaction(() => {
+      const db = this.db;
+      const target = db.query<WaitingActionInbox>(waitingActionInbox).get(actionId, runId, unitRunId);
+      if (!target) return undefined;
+      if (target.action_status !== "open") {
+        const at = this.timestamp();
+        const changed = db.query(requeueForemanSql).run(at, at, "retry requested by foreman", target.id, target.status);
+        if (!changed.changes) return undefined;
+        db.query("UPDATE unit_runs SET waiting_foreman_id=? WHERE id=? AND run_id=?").run(target.id, unitRunId, runId);
+        db.query("UPDATE action_requests SET status='open',updated_at=? WHERE id=?").run(at, actionId);
+        this.appendEvent("foreman.message.requeued", {
+          inboxId: target.id, runId, unitRunId, actionId, reason: "FOREMAN_ACTION_RETRY", previousReason: target.business_reason,
+        });
+      }
+      return this.getForemanMessage(target.id);
+    }).immediate();
+  }
+
   retryForemanMessage(id: string, by = "human"): ForemanEnvelope | undefined {
     return this.db.transaction(() => {
       const at = this.timestamp();
-      const changed = this.db.query("UPDATE foreman_outbox SET status='queued',queued_at=?,claimed_at=NULL,started_at=NULL,last_event_at=?,completed_at=NULL,elapsed_ms=NULL,business_status='not_started',business_reason=? WHERE id=? AND status='failed'")
-        .run(at, at, `retry requested by ${by}`, id);
+      const changed = this.db.query(requeueForemanSql)
+        .run(at, at, `retry requested by ${by}`, id, "failed");
       if (!changed.changes) return undefined;
       const envelope = this.foremanEnvelopeFromRow(this.db.query("SELECT * FROM foreman_outbox WHERE id=?").get(id));
       this.appendEvent("foreman.message.requeued", { ...envelope, inboxId: id, reason: "HUMAN_RETRY", by });

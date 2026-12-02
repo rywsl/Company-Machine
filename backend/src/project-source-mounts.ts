@@ -1,9 +1,9 @@
-import { chmodSync, lstatSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { copyFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { Project } from "./models";
-import { projectSourceFacts, repositoryReference } from "./project-sources";
+import { projectSourceFacts, repositoryReference, requirementsOnlySourceReady } from "./project-sources";
 import { runCommand } from "../runtime/podman";
 import { resolveGitExecutable } from "../runtime/git";
 import { SourceFetcher } from "./source-fetcher";
@@ -164,3 +164,31 @@ export async function prepareProjectSources(
 
 export type PreparedProjectSources = Awaited<ReturnType<typeof prepareProjectSources>>;
 export type PrepareProjectSources = (project: Project, options?: PrepareProjectSourcesOptions) => Promise<PreparedProjectSources | undefined>;
+
+export function adoptForemanCheckouts(project: Project, workspace: string, factoryRoot: string) {
+  const fetcher = new SourceFetcher({ cacheRoot: join(factoryRoot, "source-cache") });
+  return project.sources.flatMap((source, offset) => {
+    if (source.kind !== "repo_url" || !source.repoUrl || fetcher.cached(source.repoUrl)) return [];
+    const candidates = [join(workspace, `project-${offset + 1}`), ...(offset === 0 ? [join(workspace, "project")] : [])];
+    const checkout = candidates.find((candidate) => {
+      try {
+        return existsSync(candidate) && lstatSync(candidate).isDirectory()
+          && readdirSync(candidate).some((name) => name !== ".mao-source.json");
+      } catch { return false; }
+    });
+    const adopted = checkout && fetcher.adopt(source.repoUrl, checkout);
+    return adopted ? [{ projectId: project.id, sourceId: source.id, revision: adopted.revision, digest: adopted.digest, tool: adopted.tool }] : [];
+  });
+}
+
+/** A usable source can be mounted by the Machine without host-side network access. */
+export async function verifyForemanProjectSources(project: Project, prepare: PrepareProjectSources): Promise<boolean> {
+  if (!project.sources.length) return requirementsOnlySourceReady(project);
+  const prepared = await prepare(project, { cloneRepositories: false, strict: true }).catch(() => undefined);
+  if (!prepared) return false;
+  try {
+    return project.sources.every((_, offset) => prepared.mounts.some(({ index }) => index === offset + 1));
+  } finally {
+    prepared.close();
+  }
+}

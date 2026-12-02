@@ -8,7 +8,8 @@ import type { PrepareProjectSources, PreparedProjectSources } from "./project-so
 import { AcpTransport, defaultAcpSpawn, type AcpSpawn } from "./acp";
 import { OfficialCliTransport, useAcpProcess, harnessControlPlaneRoot, harnessCredentialVariable, harnessEndpointEnv, harnessFailurePayload, harnessFailureReason, harnessEventOfficialFailure, harnessEventTerminal, harnessEventTransportFailure, type HarnessEvent, type OfficialSpawn, type OperatorSandboxMount } from "./harness";
 import { HarnessTurn } from "./harness-turn";
-import { resolveOperatorBinding } from "./operator-binding";
+import { operatorContainerNetwork, resolveOperatorBinding } from "./operator-binding";
+import { operatorStartupPermission } from "./harness-sandbox";
 import { createUnitRunOwner, unitRunOwnerExited, unitRunProcessScope } from "./unit-run-owner";
 import { SourceToolUnavailableError } from "./source-fetcher";
 import { join } from "node:path";
@@ -31,6 +32,7 @@ export interface OperatorCoordinatorOptions {
   prepareSources?: PrepareProjectSources;
   materialStage?: (target?: "native") => ReturnType<typeof createMaterialFileStage> | undefined;
   onForemanSignal?: (signal: OperatorSignalInput) => void;
+  onForemanWait?: (inboxId: string) => void;
   /** Read-only platform role contract directory for container Operators. */
   platformContractRoot?: string;
   /** Optional request/response mailbox for script-compatible Foreman messages. */
@@ -462,6 +464,7 @@ export class OperatorCoordinator {
     const pendingFiles: PendingFiles[] = [];
     let finishing = false;
     let claimed: UnitRun | undefined;
+    let startup: (Parameters<typeof operatorStartupPermission>[1] & { network: ReturnType<typeof operatorContainerNetwork> }) | undefined;
     try {
       if (profile.image && this.options.ensureRuntime) {
         try {
@@ -568,6 +571,8 @@ export class OperatorCoordinator {
         return null;
       }
       const sandboxMounts = sandboxMountsForGrant(sandboxGrant, ownProject?.sources ?? [], sourceMounts);
+      startup = { image: profile.image, network: operatorContainerNetwork(profile.role, profile.network, profile.baseUrl), baseUrl: profile.baseUrl, grant: sandboxGrant };
+      if (secretRestartPending()) return;
       const session = await turn.start(transport, {
         task: this.taskFor(unit, runId, sources, materials, materialInputs?.files ?? [], ownProject?.metadata.requirements),
         contract: promptText(getActivePlatformSettings().promptLocale, "operator.contract")
@@ -580,16 +585,8 @@ export class OperatorCoordinator {
         env: { ...credentials, ...harnessEndpointEnv(definition, profile.baseUrl) },
         cwd: this.cwd,
         containerImage: profile.image,
-        // A Foreman profile is also the automatic Operator profile when no
-        // separate Operator configuration exists. Container Operators need
-        // the configured provider endpoint through the fixed egress relay.
-        network: profile.network === "egress"
-          ? "egress"
-          : profile.role === "foreman" && Boolean(profile.baseUrl)
-            ? profile.network === "bridge" ? "bridge" : "egress"
-            : "none",
+        network: startup.network,
         egressBaseUrl: profile.baseUrl,
-        allowContainerBridge: profile.role === "foreman" && profile.network === "bridge",
         operatorWritableWorkspace: Boolean(profile.image && materialStage),
         projectSources: sourceMounts?.mounts,
         operatorSandboxGrant: sandboxGrant,
@@ -598,6 +595,7 @@ export class OperatorCoordinator {
         operatorMailbox: this.options.operatorMailbox ?? operatorMailbox?.root,
         materialFiles: materialStage ? { outputDirectory: materialStage.outputDirectory, inputs: materialInputs?.mounts ?? [] } : undefined,
       });
+      startup = undefined;
       if (this.closed || this.cancelledRuns.has(runId)) return;
       if (useAcp) {
         this.options.store.noteUnitSession(unitRun.id, session.id, owner.token);
@@ -771,6 +769,20 @@ export class OperatorCoordinator {
     } catch (error) {
       if (this.closed || this.cancelledRuns.has(runId)) return;
       if (!claimed) throw error;
+      const permission = startup && operatorStartupPermission(error, startup);
+      if (permission) {
+        const queued = this.options.store.waitForOperatorPermission({
+          ...permission,
+          runId, unitRunId, unitId: unit.id, businessSystemId: unit.businessSystemId, projectId: unit.projectId,
+          source: "platform", refs: [],
+          dedupeKey: `${unitRunId}:${permission.kind}:${permission.requiredResource}:${owner.token}`,
+        }, [...outputIds], owner.token);
+        if (queued) {
+          for (const event of queued.events) this.options.events.notifyCommitted(event);
+          this.options.onForemanWait?.(queued.envelope.id);
+        }
+        return;
+      }
       if (error instanceof SourceToolUnavailableError) {
         const request = this.options.store.createSourceToolRequest({
           unitRunId: unitRun.id,

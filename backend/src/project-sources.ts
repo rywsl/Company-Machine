@@ -32,6 +32,10 @@ export function repositorySourcesToRemove(sources: ProjectSource[], patches: Pro
   return removed;
 }
 
+export function requirementsOnlySourceReady(project: Project | undefined): boolean {
+  return Boolean(project && !project.sources.length && typeof project.metadata.requirements === "string" && project.metadata.requirements.trim());
+}
+
 export function projectSourceFacts(project: Project, localAccess: boolean): Array<{
   kind: Project["sources"][number]["kind"];
   repository: string | undefined;

@@ -9,6 +9,8 @@ import type { OfficialProcess } from "../src/harness";
 import type { ProjectSourceMount } from "../src/project-source-mounts";
 import { foremanCredential } from "../src/foreman-credentials";
 import { FakeClock } from "../src/legacy/foundation";
+import { openForemanMailbox } from "../src/foreman-mailbox";
+import { createAsyncApp } from "../src/async-server";
 
 function fakeProcess(lines: string[]): OfficialProcess {
   const body = new TextEncoder().encode(`${lines.join("\n")}\n`);
@@ -30,6 +32,196 @@ async function askMailbox(root: string, index: number, op: string, args: Record<
   for (let attempt = 0; attempt < 100 && !existsSync(response); attempt++) await new Promise((done) => setTimeout(done, 10));
   return JSON.parse(await Bun.file(response).text());
 }
+
+for (const mode of ["sync", "async"] as const) {
+  test(`${mode} project Foreman permission grants use the requesting work unit`, async () => {
+    const root = mkdtempSync(join(tmpdir(), "mao-foreman-permission-scope-"));
+    let systemId: string;
+    let owner: { unitId: string; unitRunId: string; signalId: string };
+    let sibling: { unitId: string; unitRunId: string };
+    let requestReplies: MailboxReply[] | undefined;
+    let projectReplies: MailboxReply[] | undefined;
+    const spawn: import("../src/harness").OfficialSpawn = async (argv, options) => {
+      if (!options.foremanMailbox) throw new Error("Expected a Foreman mailbox");
+      const command = (index: number, args: Record<string, unknown>) => askMailbox(
+        options.foremanMailbox!, index, "business.permission.grant", { systemId, grant: { network: "bridge" }, scope: "future", ...args },
+      );
+      if (!argv.join(" ").includes("Review network permissions for this project")) {
+        requestReplies = [
+          await command(1, { targetId: sibling.unitId }),
+          await command(2, { signalId: "unrelated-signal" }),
+          await command(3, { unitRunId: sibling.unitRunId }),
+          await command(4, {}),
+        ];
+      } else {
+        projectReplies = [
+          await command(1, { targetId: sibling.unitId, unitRunId: sibling.unitRunId }),
+          await command(2, { targetId: owner.unitId, unitRunId: sibling.unitRunId }),
+          await command(3, { targetId: owner.unitId, unitRunId: owner.unitRunId, signalId: "unrelated-signal" }),
+          await command(4, { targetId: owner.unitId, unitRunId: owner.unitRunId, signalId: owner.signalId }),
+        ];
+      }
+      return fakeProcess([JSON.stringify({ type: "result", text: "Finished" })]);
+    };
+    const runtime = { health: async () => ({ available: true as const, platform: "linux", executable: "fixture", machine: null, rootless: null }) };
+    const sync = mode === "sync" ? createApp({ dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root, dispatchWork: false, runtime, foreman: { spawn } }) : undefined;
+    const async = mode === "async" ? createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" }, ensureRuntime: async () => {}, spawn }) : undefined;
+    try {
+      const store = sync?.store ?? await async!.store;
+      systemId = (await store.createBusinessSystem({ name: "Permission scope" })).id;
+      const projects = sync ? [sync.store.createIntake({ name: "Owned project", business_system_id: systemId }), sync.store.createIntake({ name: "Sibling project", business_system_id: systemId })]
+        : await Promise.all(["Owned project", "Sibling project"].map((name) => async!.store.then((store) => store.createProject({ name, businessSystemId: systemId }))));
+      const image = "registry.example/fixture@sha256:" + "a".repeat(64);
+      for (const role of ["foreman", "operator"]) {
+        await store.saveHarnessProfile({ runtime: "claude-code", role, baseUrl: "", model: "fixture", mode: "session", image });
+      }
+      for (const project of projects) {
+        const unitId = project.id + ":operator";
+        if (!await store.getBusinessUnit(unitId)) {
+          await store.createBusinessUnit({ id: unitId, name: project.name, businessSystemId: systemId, projectId: project.id, kind: "operator", status: "ready", metadata: {} });
+        }
+      }
+      const run = sync ? sync.store.createBusinessRun(systemId, "test")! : await (await async!.store).createBusinessRun({ businessSystemId: systemId, dispatch: false });
+      const units = await store.listUnitRuns(run.id);
+      const workUnit = (projectId: string) => units.find(({ unitId }) => unitId === projectId + ":operator")!;
+      const ownUnit = workUnit(projects[0].id);
+      const siblingUnit = workUnit(projects[1].id);
+      sibling = { unitId: siblingUnit.unitId, unitRunId: siblingUnit.id };
+      const input = { runId: run.id, unitRunId: ownUnit.id, unitId: ownUnit.unitId, businessSystemId: systemId, projectId: projects[0].id,
+        kind: "permission_request" as const, severity: "blocking" as const, source: "script" as const, summary: "Current Operator requests network",
+        permissionRequest: { network: "bridge" as const }, refs: [], requiresAction: true, dedupeKey: ownUnit.id };
+      const { signal, envelope } = sync ? sync.store.enqueueOperatorSignal(input) : await (await async!.store).recordOperatorSignalAndWake(input);
+      owner = { unitId: ownUnit.unitId, unitRunId: ownUnit.id, signalId: String(signal.id) };
+      const dispatch = async (inboxId: string) => {
+        if (sync) await sync.foreman.dispatch(inboxId);
+        else {
+          await async!.recoverQueuedWork();
+          for (let attempt = 0; attempt < 100 && (await store.getForemanMessage(inboxId))?.status !== "done"; attempt++) {
+            await new Promise((done) => setTimeout(done, 20));
+          }
+        }
+        expect(await store.getForemanMessage(inboxId)).toMatchObject({ status: "done" });
+      };
+      await dispatch(envelope!.id);
+      const denied = { ok: false, error: { code: "FOREMAN_OPERATION_INVALID" } };
+      expect(requestReplies).toMatchObject([denied, denied, denied, { ok: true, result: { signalId: owner.signalId, unitRunId: owner.unitRunId } }]);
+      const generic = await store.enqueueForemanTalk({ body: "Review network permissions for this project", metadata: { project_id: projects[0].id, business_system_id: systemId } });
+      await dispatch(generic.envelope.id);
+      expect(projectReplies).toMatchObject([{ ok: false }, { ok: false }, { ok: false }, { ok: true, result: { signalId: owner.signalId, unitRunId: owner.unitRunId } }]);
+      const grants = await store.db.query<{ target_id: string }>("SELECT target_id FROM runtime_permission_grants").all();
+      expect(grants).toEqual([{ target_id: owner.unitId }]);
+    } finally {
+      await (sync ?? async)!.shutdown();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
+
+for (const mode of ["sync", "async"] as const) {
+  test(`${mode} Foreman mailbox covers both factory link endpoints and all systems started by a run`, async () => {
+    const root = mkdtempSync(join(tmpdir(), "mao-foreman-factory-links-"));
+    const app = mode === "sync"
+      ? createApp({ dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root, dispatchWork: false })
+      : createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" }, dispatchers: { operator: () => {} } });
+    const mailboxes: Array<NonNullable<ReturnType<typeof openForemanMailbox>>> = [];
+    try {
+      const store = await app.store;
+      const first = await store.createBusinessSystem({ name: "First" });
+      const second = await store.createBusinessSystem({ name: "Second" });
+      const third = await store.createBusinessSystem({ name: "Third" });
+      const open = (systems: string[], projectId?: string) => {
+        const mailbox = openForemanMailbox({
+          inboxId: randomUUID(), systems: new Set(systems), projectId,
+          projectSystem: () => first.id,
+        }, async (request) => app.fetch(request));
+        if (!mailbox) throw new Error("Unable to open test mailbox");
+        mailboxes.push(mailbox);
+        return mailbox.root;
+      };
+      const limited = open([first.id, second.id]);
+      const factory = open([first.id, second.id, third.id]);
+      const project = open([first.id, second.id, third.id], "project");
+      const ab = { sourceSystemId: first.id, targetSystemId: second.id };
+      const bc = { sourceSystemId: second.id, targetSystemId: third.id };
+      expect(await askMailbox(factory, 1, "factory.link.connect", ab)).toMatchObject({ ok: true, result: { ...ab, changed: true } });
+      expect(await askMailbox(limited, 1, "factory.link.connect", bc)).toMatchObject({ ok: false, error: { code: "FOREMAN_OPERATION_INVALID" } });
+      expect(await askMailbox(project, 1, "factory.link.disconnect", ab)).toMatchObject({ ok: false, error: { code: "FOREMAN_OPERATION_INVALID" } });
+      expect(await askMailbox(factory, 2, "factory.link.connect", bc)).toMatchObject({ ok: true });
+      expect(await askMailbox(limited, 2, "factory.links", {})).toMatchObject({ ok: true, result: { systems: [{ id: first.id }, { id: second.id }], links: [ab] } });
+      expect(await askMailbox(limited, 3, "business.run", { systemId: first.id, mode: "start" })).toMatchObject({ ok: false, error: { code: "FOREMAN_OPERATION_FAILED" } });
+      expect(await askMailbox(project, 2, "business.run", { systemId: first.id, mode: "start" })).toMatchObject({ ok: false });
+      expect(await store.listBusinessRuns(first.id)).toEqual([]);
+      expect(await askMailbox(factory, 3, "factory.link.disconnect", bc)).toMatchObject({ ok: true, result: { ...bc, changed: true } });
+      expect(await store.listFactoryLinks()).toEqual([ab]);
+    } finally {
+      for (const mailbox of mailboxes) {
+        await mailbox.stop();
+        mailbox.remove();
+      }
+      await app.shutdown();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
+
+test("scoped Foreman mailbox diagnoses and requeues the exact historical Machine request", async () => {
+  const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false });
+  const store = app.store;
+  const system = store.createBusinessSystem({ name: "Recovery" });
+  const otherSystem = store.createBusinessSystem({ name: "Unrelated" });
+  const project = store.createIntake({ name: "Owned", business_system_id: system.id, skip_default_units: true });
+  const sibling = store.createIntake({ name: "Sibling", business_system_id: system.id, skip_default_units: true });
+  for (const item of [project, sibling]) {
+    store.createBusinessUnit({ id: item.id + ":machine", projectId: item.id, businessSystemId: system.id, name: item.name, kind: "machine", status: "ready", metadata: {} });
+  }
+  const run = store.createBusinessRun(system.id)!;
+  const units = store.listUnitRuns(run.id);
+  const waitForSource = (projectId: string) => {
+    const unit = units.find(({ unitId }) => unitId === projectId + ":machine")!;
+    store.completeUnitRun(unit.id, "waiting_resources", [], "waiting-foreman-action");
+    const { envelope, signal } = store.enqueueOperatorSignal({
+      runId: run.id, unitRunId: unit.id, unitId: unit.unitId, businessSystemId: system.id, projectId,
+      kind: "resource_request", severity: "blocking", source: "platform", summary: "Prepare the project source",
+      requiredResource: "project-source", requestedAction: "prepare-project-source", refs: [], requiresAction: true, dedupeKey: unit.id,
+    });
+    store.claimForemanMessage(envelope.id);
+    store.failForemanMessage(envelope.id, { sessionId: "session", harness: "codex", reason: "Source preparation interrupted" });
+    return { unit, envelope, actionId: "action:" + signal.id };
+  };
+  const owned = waitForSource(project.id);
+  const hidden = waitForSource(sibling.id);
+  const mailbox = openForemanMailbox({ inboxId: "diagnosis", systems: new Set([system.id, otherSystem.id]), projectId: project.id,
+    projectSystem: (projectId) => store.getProject(projectId)?.businessSystemId,
+  }, async (request) => app.fetch(request));
+  try {
+    const args = { systemId: system.id, runId: run.id, unitRunId: owned.unit.id, actionId: owned.actionId };
+    const listing = await askMailbox(mailbox.root, 1, "business.runs", { systemId: system.id });
+    expect(listing).toMatchObject({ ok: true, result: [{ id: run.id, units: [{ id: owned.unit.id }] }] });
+    const diagnosis = await askMailbox(mailbox.root, 2, "business.run.show", { systemId: system.id, runId: run.id });
+    expect(diagnosis).toMatchObject({ ok: true, result: { id: run.id, units: [{ id: owned.unit.id, wait: {
+      code: "waiting-foreman-action", actions: [{ id: owned.actionId, resource: "project-source", foremanStatus: "failed", receipt: { outcome: "failed" } }],
+    } }] } });
+    expect(mailbox.operationCount).toBe(0);
+    expect(await askMailbox(mailbox.root, 3, "business.run.show", { systemId: otherSystem.id, runId: run.id })).toMatchObject({ ok: false });
+    expect(await askMailbox(mailbox.root, 8, "business.run.show", { ...args, unitRunId: hidden.unit.id })).toMatchObject({ ok: false });
+    expect(await askMailbox(mailbox.root, 9, "business.run.show", { ...args })).toMatchObject({ ok: true, result: { units: [{ id: owned.unit.id }] } });
+    expect(await askMailbox(mailbox.root, 4, "business.action.retry", { ...args, unitRunId: hidden.unit.id, actionId: hidden.actionId })).toMatchObject({ ok: false });
+    expect(await askMailbox(mailbox.root, 5, "business.action.retry", { ...args, actionId: hidden.actionId })).toMatchObject({ ok: false, error: { code: "FOREMAN_ACTION_NOT_RETRYABLE" } });
+    const receipt = store.getActionReceipt(owned.actionId);
+    expect(receipt?.outcome).toBe("failed");
+    expect(store.db.query<{ waiting_foreman_id: string | null }>("SELECT waiting_foreman_id FROM unit_runs WHERE id=?").get(owned.unit.id)?.waiting_foreman_id).toBeNull();
+    expect(await askMailbox(mailbox.root, 6, "business.action.retry", args)).toMatchObject({ ok: true, result: { inboxId: owned.envelope.id, status: "queued" } });
+    expect(await askMailbox(mailbox.root, 7, "business.action.retry", args)).toMatchObject({ ok: true, result: { inboxId: owned.envelope.id, status: "queued" } });
+    expect(store.db.query<{ waiting_foreman_id: string | null }>("SELECT waiting_foreman_id FROM unit_runs WHERE id=?").get(owned.unit.id)?.waiting_foreman_id).toBe(owned.envelope.id);
+    expect(store.getActionReceipt(owned.actionId)).toEqual(receipt);
+    expect(store.getForemanMessage(hidden.envelope.id)?.status).toBe("failed");
+    expect(store.eventsAfter().filter((event) => event.type === "foreman.message.requeued")).toHaveLength(1);
+  } finally {
+    await mailbox.stop();
+    mailbox.remove();
+    app.stop();
+  }
+});
 
 test("keeps native Foreman sessions working beside the legacy foreman_sessions schema", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-foreman-schema-"));

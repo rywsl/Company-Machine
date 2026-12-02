@@ -142,7 +142,6 @@ export interface HarnessSessionRequest {
   /** A trusted Foreman container gets a writable private root and root UID. */
   trustedForeman?: boolean;
   /** Allows a trusted profile's provider network to be reused by an Operator. */
-  allowContainerBridge?: boolean;
   /** Enables the confined official CLI to write approved Operator outputs. */
   operatorWritableWorkspace?: boolean;
   /** Host directory isolated for a trusted Foreman container's workspace. */
@@ -232,7 +231,7 @@ export type OfficialProcess = {
   kill(): void | Promise<void>;
 };
 
-type SpawnOptions = Pick<HarnessSessionRequest, "cwd" | "containerImage" | "deepSeekOperatorCheckpoint" | "pullPolicy" | "network" | "egressBaseUrl" | "egressScope" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "allowContainerBridge" | "operatorWritableWorkspace" | "foremanWorkspace" | "foremanHome" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts">
+type SpawnOptions = Pick<HarnessSessionRequest, "cwd" | "containerImage" | "deepSeekOperatorCheckpoint" | "pullPolicy" | "network" | "egressBaseUrl" | "egressScope" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "operatorWritableWorkspace" | "foremanWorkspace" | "foremanHome" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts">
   & { env: Record<string, string>; stdout: "pipe"; stdin?: "pipe" | "ignore"; piModelsFile?: string; kimiConfigFile?: string; antigravitySettingsFile?: string; zcodeModel?: string; objectiveWorkerMailbox?: string; containerImageLaunch?: string; localLaunch?: string[] };
 type HarnessRelay = Awaited<ReturnType<typeof prepareHarnessEgress>>;
 export type OfficialSpawn = (argv: string[], options: SpawnOptions) => OfficialProcess | Promise<OfficialProcess>;
@@ -701,14 +700,14 @@ export class OfficialCliTransport implements HarnessTransport {
       network: request.network, egressBaseUrl: request.egressBaseUrl, egressScope: request.egressScope,
       foremanMailbox: request.foremanMailbox, projectSources: request.projectSources,
       materialFiles: request.materialFiles, platformContractRoot: request.platformContractRoot, operatorMailbox: request.operatorMailbox,
-      trustedForeman: request.trustedForeman, allowContainerBridge: request.allowContainerBridge, operatorWritableWorkspace: request.operatorWritableWorkspace, foremanWorkspace: request.foremanWorkspace, foremanHome: request.foremanHome, operatorSandboxGrant: request.operatorSandboxGrant, operatorSandboxMounts: request.operatorSandboxMounts,
+      trustedForeman: request.trustedForeman, operatorWritableWorkspace: request.operatorWritableWorkspace, foremanWorkspace: request.foremanWorkspace, foremanHome: request.foremanHome, operatorSandboxGrant: request.operatorSandboxGrant, operatorSandboxMounts: request.operatorSandboxMounts,
     });
     return new OfficialCliSession(process, request.resumeId ?? `${this.definition.id}:${this.clock.now().getTime()}`, this.definition.id, ephemeralPi, request.resumeId);
   }
 }
 
 export function harnessProcessCommand(
-  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "network" | "stdin" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "allowContainerBridge" | "operatorWritableWorkspace" | "foremanWorkspace" | "foremanHome" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts" | "piModelsFile" | "kimiConfigFile" | "antigravitySettingsFile" | "objectiveWorkerMailbox" | "containerImageLaunch">,
+  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "network" | "stdin" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "operatorWritableWorkspace" | "foremanWorkspace" | "foremanHome" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts" | "piModelsFile" | "kimiConfigFile" | "antigravitySettingsFile" | "objectiveWorkerMailbox" | "containerImageLaunch">,
   relay?: Pick<HarnessRelay, "network" | "image">,
 ): { command: string[]; env: Record<string, string> } {
   const { command, env } = processCommand(argv, options, relay);
@@ -758,7 +757,7 @@ function materialMountPath(path: string) {
 }
 
 function processCommand(
-  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "containerImageLaunch" | "pullPolicy" | "network" | "stdin" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "allowContainerBridge" | "operatorWritableWorkspace" | "foremanWorkspace" | "foremanHome" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts" | "piModelsFile" | "kimiConfigFile" | "antigravitySettingsFile" | "objectiveWorkerMailbox">,
+  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "containerImageLaunch" | "pullPolicy" | "network" | "stdin" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "operatorWritableWorkspace" | "foremanWorkspace" | "foremanHome" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts" | "piModelsFile" | "kimiConfigFile" | "antigravitySettingsFile" | "objectiveWorkerMailbox">,
   relay?: Pick<HarnessRelay, "network" | "image">, containerName?: string, checkpoint?: ReturnType<typeof openDeepSeekOperatorCheckpoint>,
 ) {
   const hostEnv = ((globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {});
@@ -781,7 +780,7 @@ function processCommand(
     ? { ...options.env, NODE_USE_ENV_PROXY: "1" }
     : options.env;
   if (network !== "none" && network !== "egress" && network !== "bridge") throw new Error("Harness network must be none, egress, or bridge");
-  if (network === "bridge" && !options.trustedForeman && !options.allowContainerBridge && !options.operatorSandboxGrant) throw new Error("Bridge network requires a trusted Foreman or explicit Operator sandbox grant");
+  if (network === "bridge" && !options.trustedForeman && !options.operatorSandboxGrant) throw new Error("Bridge network requires a trusted Foreman or explicit Operator sandbox grant");
   if (image && network === "egress" && !relay) throw new Error("Harness egress requires a verified isolated relay");
   const scratch = options.trustedForeman
     ? { HOME: "/root", XDG_CONFIG_HOME: "/root/.config", XDG_CACHE_HOME: "/root/.cache" }

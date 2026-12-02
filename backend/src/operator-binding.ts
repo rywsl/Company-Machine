@@ -98,3 +98,8 @@ export function operatorBindingView(unit: BusinessUnit, profiles: readonly Bindi
     ...("reason" in resolved ? resolved : { effectiveModel: resolved.model, profileId: resolved.profile.id }),
   };
 }
+
+export function operatorContainerNetwork(role: string, configured?: string, baseUrl?: string): "none" | "egress" {
+  // A Foreman fallback supplies the model connection. Network access still uses Operator policy.
+  return configured === "egress" || (role === "foreman" && Boolean(baseUrl)) ? "egress" : "none";
+}

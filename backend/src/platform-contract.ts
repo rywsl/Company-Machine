@@ -58,6 +58,8 @@ const CONTRACTS: Record<string, string> = {
   "business-graph.md": [
     "# Business graph",
     "",
+    "The Foreman connects production units on the factory canvas with factory.link.connect. Use factory.links to find both unit IDs and pass sourceSystemId followed by targetSystemId in execution order. Use factory.link.disconnect to remove the arrow.",
+    "For business.run, mode=debug executes the selected production unit alone. With mode=start, its successful completion starts each directly connected downstream unit.",
     "Keep the production line at the business level. Represent a coherent open-source project and its tools as one Machine.",
     "The Machine and its Operator own internal tool ordering, retries and process details. Do not expand those details into extra business nodes.",
     "Artifacts and materials are human-readable records with stable references. Files are attached by reference and digest.",

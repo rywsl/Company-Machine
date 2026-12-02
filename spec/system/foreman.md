@@ -13,6 +13,14 @@
 
 厂长可以直接执行 `business permission-grant` CLI 或等价的 `business.permission.grant` mailbox 操作确认 Operator 权限请求。授权事务同时创建并激活 Operator revision、应用 `queued`、`running` 或 `future` control、记录 grant digest，并恢复关联的 `waiting-foreman-action` UnitRun。
 
+当 Operator 的容器因受限模型出口缺少运行时或中继镜像而无法启动时，控制面代表该工位向厂长登记 `permission_request`。原工位保留运行 ID 和输入并等待处理。厂长可以通过 `business.run.show` 读出申请的权限、原因、目标工位和信号 ID，依据工厂策略审核。批准就提交与该请求匹配的授权，平台记录授权回执并恢复原工位。运行中普通工具或模型报错继续保留各自的故障原因。
+
+引用具体工位或运行询问等待原因时，Foreman 从该范围的 UnitRun、信号、ActionRequest 和处理回执读取事实。普通邮箱的 `business.run.show` 接受 systemId 和 runId。需要修复时，`business.action.retry` 以 systemId、runId、unitRunId、actionId 重新派发仍然关联该等待的原处理轮次，保留此前失败回执和重试事件。厂长读回原运行状态后报告处理结果。项目源码等待以当前可供 Machine 使用的源码为验收依据。
+
+厂长可以将工厂画布上两张获准管理的生产单元卡片串联。通过邮箱 `factory.links` 查询卡片和连线，向 `factory.link.connect` 传入上游 `sourceSystemId` 和下游 `targetSystemId`，通过 `factory.link.disconnect` 断开。重复连接同一对卡片只产生一条边。自连和形成环的连接会被拒绝。本机 CLI 提供对应的 `factory business links`、`link SOURCE_SYSTEM TARGET_SYSTEM` 和 `unlink SOURCE_SYSTEM TARGET_SYSTEM`。
+
+邮箱 `business.run` 和本机 `factory business run` 均可指定模式。`debug` 调试当前生产单元内的工位。`start` 从当前生产单元启动并冻结本轮可达的工厂连线，要求发起者具有下游的启动权限。每个成功完成的上游运行按每条出边派发一次，新运行继续执行自己的内部工位。多条上游分支汇入同一卡片时，每个成功的上游分别触发一次。服务恢复时继续处理待派发记录。历史运行和省略模式的旧调用沿用单卡行为。
+
 ---
 
 ## 1. 目的与范围
