@@ -2558,7 +2558,7 @@ function NodeDetail({
   const outputAssets = auditAssets.filter((asset) => asset.record_type !== "material");
   const auditAssetsForNode = operator ? inputAssets : machine ? auditAssets : [];
   return (
-    <aside className="detail-panel">
+    <aside className="detail-panel node-detail-panel">
       <button className="icon-button" onClick={onClose} aria-label="关闭节点详情">
         ×
       </button>

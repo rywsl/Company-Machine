@@ -1603,7 +1603,7 @@ button:disabled {
   right: 0;
   bottom: 0;
   left: auto;
-  width: var(--foreman-width, 50vw);
+  width: var(--foreman-effective-width, var(--foreman-width, 50vw));
   container-type: inline-size;
   max-width: none;
   border-radius: 24px 0 0 24px;
@@ -1614,7 +1614,7 @@ button:disabled {
   position: fixed;
   z-index: 121;
   inset-block: 22px;
-  right: var(--foreman-width);
+  right: var(--foreman-effective-width, var(--foreman-width));
   width: 12px;
   transform: translateX(50%);
   display: grid;
@@ -3887,6 +3887,55 @@ button:disabled {
   .context-drawer.run-detail-drawer {
     width: calc(100vw - 24px);
   }
+}
+/* Portalled detail cards share a row without changing the canvas or page width. */
+body:has(> .node-detail-panel):has(> .run-detail-drawer) {
+  --details-start: 0px;
+  --details-end: 0px;
+  --details-inset: clamp(8px, 1.5vw, 24px);
+  --details-gap: clamp(6px, 0.9vw, 14px);
+  --node-detail-preferred: 370px;
+  --run-detail-preferred: 620px;
+  --chat-preferred: var(--foreman-width, 0px);
+  --chat-gap: 0px;
+  --details-preferred: calc(var(--node-detail-preferred) + var(--run-detail-preferred) + var(--chat-preferred));
+  --details-available: calc(100% - var(--details-start) - var(--details-end) - 2 * var(--details-inset) - var(--details-gap) - var(--chat-gap));
+  --node-detail-width: min(var(--node-detail-preferred), calc(var(--details-available) * (var(--node-detail-preferred) / var(--details-preferred))));
+  --run-detail-width: min(var(--run-detail-preferred), calc(var(--details-available) * (var(--run-detail-preferred) / var(--details-preferred))));
+  --foreman-effective-width: min(var(--chat-preferred), calc(var(--details-available) * (var(--chat-preferred) / var(--details-preferred))));
+}
+body:has(> .node-detail-panel):has(> .run-detail-drawer):has(.global-foreman-overlay) {
+  --chat-gap: var(--details-gap);
+}
+@media (width > 720px) {
+  body:has(.app-shell.sidebar-open.dock-left) { --open-sidebar-start: 304px; }
+  body:has(.app-shell.sidebar-open.dock-right) { --open-sidebar-end: 304px; }
+  body:has(> .node-detail-panel):has(> .run-detail-drawer) {
+    --details-start: var(--open-sidebar-start, 0px);
+    --details-end: var(--open-sidebar-end, 0px);
+  }
+}
+body:has(> .node-detail-panel):has(> .run-detail-drawer) > :is(.node-detail-panel, .run-detail-drawer) {
+  left: auto;
+  inset-block: var(--details-inset);
+  max-width: none;
+  padding-inline: clamp(8px, 1.4vw, 22px);
+  overflow-wrap: anywhere;
+}
+body:has(> .node-detail-panel):has(> .run-detail-drawer) > .run-detail-drawer {
+  right: calc(var(--details-end) + var(--details-inset) + var(--foreman-effective-width) + var(--chat-gap));
+  width: var(--run-detail-width);
+}
+body:has(> .node-detail-panel):has(> .run-detail-drawer) > .node-detail-panel {
+  right: calc(var(--details-end) + var(--details-inset) + var(--foreman-effective-width) + var(--chat-gap) + var(--run-detail-width) + var(--details-gap));
+  width: var(--node-detail-width);
+}
+body:has(> .node-detail-panel):has(> .run-detail-drawer) .global-foreman-overlay .foreman-panel {
+  right: var(--details-end);
+  width: var(--foreman-effective-width);
+}
+body:has(> .node-detail-panel):has(> .run-detail-drawer) .foreman-resize-handle {
+  right: calc(var(--details-end) + var(--foreman-effective-width));
 }
 .operator-script-section {
   gap: 10px;
