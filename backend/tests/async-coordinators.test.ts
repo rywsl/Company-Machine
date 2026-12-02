@@ -6,6 +6,7 @@ import { createAsyncApp } from "../src/async-server";
 import { AsyncForemanCoordinator, AsyncOperatorCoordinator, executeAsyncMachine } from "../src/async-coordinators";
 import { AsyncBusinessStore } from "../src/async-db";
 import { FakeClock } from "../src/legacy/foundation";
+import { LocalProvider } from "../src/legacy/sandbox";
 import { AsyncProviderStateDatabase } from "../src/state-database";
 import { BunSqliteStateProvider } from "../src/storage-bun-sql";
 import { createMaterialFileStage } from "../src/material-files";
@@ -26,6 +27,151 @@ function deferred() {
   const promise = new Promise<void>((done) => { resolve = done; });
   return { promise, resolve };
 }
+
+test("async Harness preparation holds queued work and preserves already claimed execution images", async () => {
+  const store = await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" })));
+  const oldImage = `localhost/mao-managed/foreman-claude-code:acp@sha256:${"a".repeat(64)}`;
+  const newImage = `localhost/mao-managed/foreman-claude-code:acp@sha256:${"b".repeat(64)}`;
+  let canPrepare = false;
+  const checks: Array<{ role: string; frozen: boolean }> = [];
+  const launches: Array<string | undefined> = [];
+  const prepareHarnessImage: NonNullable<ConstructorParameters<typeof AsyncForemanCoordinator>[0]["prepareHarnessImage"]> = async (profile, settings) => {
+    checks.push({ role: profile.role, frozen: Boolean(settings?.frozen) });
+    if (!canPrepare || settings?.frozen) return undefined;
+    expect(profile.image).toBe(oldImage);
+    return { ...profile, image: newImage };
+  };
+  const foreman = new AsyncForemanCoordinator({ store, prepareHarnessImage, spawn: (_argv, options) => {
+    launches.push(options.containerImage);
+    return processFor([JSON.stringify({ type: "result", result: "done" })]);
+  } });
+  const operator = new AsyncOperatorCoordinator({ store, prepareHarnessImage, spawn: (_argv, options) => {
+    launches.push(options.containerImage);
+    return processFor([
+      JSON.stringify({ type: "mao.record", record_type: "material", kind: "report", ref: "material://image-repaired", summary: "Image repaired" }),
+      JSON.stringify({ type: "result", result: "done" }),
+    ]);
+  } });
+  try {
+    for (const role of ["foreman", "operator"]) {
+      await store.saveHarnessProfile({ runtime: "claude-code", role, image: oldImage, image_origin: "managed", execution_mode: "trusted_container", model: "fixture" });
+    }
+    const system = await store.createBusinessSystem({ name: "Managed image work" });
+    const project = await store.createProject({ businessSystemId: system.id, name: "Project" });
+    const unit = await store.createBusinessUnit({ id: "reporter", businessSystemId: system.id, projectId: project.id, kind: "operator", name: "Reporter", status: "ready", metadata: {} });
+    const { envelope: freshTurn } = await store.enqueueForemanTalk({ body: "Fresh turn" });
+    const run = await store.createBusinessRun({ businessSystemId: system.id, dispatch: true });
+    await foreman.dispatch(freshTurn.id);
+    await operator.dispatch(run.id);
+    expect(await store.getForemanExecution(freshTurn.id)).toBeUndefined();
+    expect(await store.listUnitRuns(run.id)).toMatchObject([{ status: "queued" }]);
+    expect(launches).toEqual([]);
+
+    canPrepare = true;
+    await foreman.dispatch(freshTurn.id);
+    await operator.dispatch(run.id);
+    const [freshUnit] = await store.listUnitRuns(run.id);
+    expect(launches).toEqual([newImage, newImage]);
+    expect(await store.getForemanExecution(freshTurn.id)).toMatchObject({ profile: { image: newImage } });
+    expect(await store.getUnitExecution(freshUnit.id)).toMatchObject({ profile: { image: newImage } });
+    expect(freshUnit.status).toBe("completed");
+
+    const { envelope: priorTurn } = await store.enqueueForemanTalk({ body: "Earlier turn", metadata: { business_system_id: system.id } });
+    const configured = (await store.listHarnessProfiles()).find(({ role }) => role === "foreman")!;
+    const priorClaim = await store.claimForemanExecution(priorTurn.id, "prior-foreman", { systemId: system.id }, configured);
+    expect(priorClaim).toBeDefined();
+    await store.saveForemanExecutionSession(priorTurn.id, "prior-foreman", "foreman-prior-session");
+    await store.recoverStaleForemanClaims("2099-01-01T00:00:00.000Z");
+    expect(await store.claimForemanExecution(priorTurn.id, "stale-foreman-probe", { systemId: system.id }, configured, undefined, false)).toBeUndefined();
+    const priorRun = await store.createBusinessRun({ businessSystemId: system.id, dispatch: true });
+    const [queuedUnit] = await store.listUnitRuns(priorRun.id);
+    const beforeClaim = (await store.getUnitExecution(queuedUnit.id))!;
+    const priorUnit = await store.claimUnitRun(priorRun.id, unit.id, "prior-operator");
+    expect(priorUnit).toBeDefined();
+    await store.saveUnitOfficialSession(priorUnit!.id, "prior-operator", "operator-prior-session");
+    await store.recoverStaleUnitRuns("2099-01-01T00:00:00.000Z");
+    expect(await store.claimUnitRun(priorRun.id, unit.id, "stale-operator-probe", [], {
+      expected: beforeClaim, prepared: beforeClaim.profile!,
+    })).toBeUndefined();
+    await foreman.dispatch(priorTurn.id);
+    await operator.dispatch(priorRun.id);
+    expect(launches).toEqual([newImage, newImage]);
+    expect(checks.slice(-2)).toEqual([{ role: "foreman", frozen: true }, { role: "operator", frozen: true }]);
+    expect(await store.getForemanExecution(priorTurn.id)).toMatchObject({ profile: { image: oldImage }, resumeId: "foreman-prior-session" });
+    expect(await store.getUnitExecution(priorUnit!.id)).toMatchObject({ profile: { image: oldImage }, resumeId: "operator-prior-session" });
+  } finally {
+    await Promise.all([foreman.close(), operator.close()]);
+    await store.close();
+  }
+});
+
+test("async managed image CAS preserves newer pinned configurations", async () => {
+  const store = await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" })));
+  try {
+    const managed = `localhost/mao-managed/foreman-codex:acp@sha256:${"a".repeat(64)}`;
+    const custom = `registry.example/custom@sha256:${"b".repeat(64)}`;
+    await store.saveHarnessProfile({ role: "operator", runtime: "codex", execution_mode: "trusted_container", image_origin: "managed", model: "first" });
+    const [waiting] = await store.listHarnessProfiles();
+    expect(await store.replaceManagedHarnessImage(waiting, managed)).toBe(true);
+    const [installed] = await store.listHarnessProfiles();
+    expect(installed).toMatchObject({ image: managed, image_origin: "managed", model: "first" });
+    await store.saveHarnessProfile({ ...installed, image: custom, image_origin: "pinned", model: "second" });
+    expect(await store.replaceManagedHarnessImage(installed, managed)).toBe(false);
+    expect((await store.listHarnessProfiles())[0]).toMatchObject({ image: custom, image_origin: "pinned", model: "second" });
+  } finally {
+    await store.close();
+  }
+});
+
+test("async dispatch repairs a managed image without replacing the pinned run configuration", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-harness-image-"));
+  const tag = "localhost/mao-managed/foreman-codex:acp";
+  const oldImage = `${tag}@sha256:${"a".repeat(64)}`;
+  const newImage = `${tag}@sha256:${"b".repeat(64)}`;
+  const checks: Array<[string, string]> = [];
+  let engineReady = false;
+  const runtime = Object.assign(new LocalProvider(), {
+    ensureReady: async () => {
+      engineReady = true;
+      return { available: true, platform: process.platform, executable: "local", machine: null, rootless: null } as const;
+    },
+    findLocalImageWithExecutable: async (image: string, executable: string) => {
+      expect(engineReady).toBe(true);
+      checks.push([image, executable]);
+      return image === tag || image === newImage ? newImage : undefined;
+    },
+    buildImage: async () => { throw new Error("the verified local image should be reused"); },
+  });
+  const app = createAsyncApp({
+    root, runtime,
+    env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" },
+  });
+  try {
+    const store = await app.store;
+    const system = await store.createBusinessSystem({ name: "Managed image" });
+    const project = await store.createProject({ businessSystemId: system.id, name: "Project" });
+    await store.createBusinessUnit({ id: "reporter", businessSystemId: system.id, projectId: project.id, kind: "operator", name: "Reporter", status: "ready", metadata: {} });
+    await store.createSecretRequest({ projectId: project.id, name: "OPENAI_API_KEY", vaultRef: "vault://test/harness-image-credential" });
+    const profile = { runtime: "codex", role: "operator", execution_mode: "trusted_container", image: oldImage, image_origin: "managed" };
+    await store.saveHarnessProfile({ ...profile, model: "original" });
+    const run = await store.createBusinessRun({ businessSystemId: system.id, dispatch: true });
+    await store.saveHarnessProfile({ ...profile, model: "updated" });
+    await app.recoverQueuedWork();
+    let [unit] = await store.listUnitRuns(run.id);
+    for (let i = 0; i < 200 && unit.status !== "waiting_resources"; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      [unit] = await store.listUnitRuns(run.id);
+    }
+    expect(unit).toMatchObject({ status: "waiting_resources", error: "waiting-project-secrets" });
+    expect(checks).toContainEqual([oldImage, "codex-acp"]);
+    expect(checks).toContainEqual([tag, "codex-acp"]);
+    expect((await store.listHarnessProfiles())[0]).toMatchObject({ image: newImage, image_origin: "managed", model: "updated" });
+    expect(await store.getUnitExecution(unit.id)).toMatchObject({ profile: { image: newImage, image_origin: "managed", model: "original" } });
+  } finally {
+    await app.shutdown();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("async Machine resumes the same waiting unit only after Foreman checkout verification", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-async-source-wait-"));

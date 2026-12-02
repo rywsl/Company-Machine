@@ -361,7 +361,7 @@ Operator 详情把生效的 Harness 与模型和共享连接配置分别呈现�
 - kernel 绑定的 Machine 运行在 `unit_run.session_id=legacy:<unit-run-id>` 下，并在 BusinessRun metadata 保存 legacy Run ID。控制面重启后按该 Run ID 调用既有 `LineRunner` 恢复，避免重新提交 Job；若崩溃发生在 Run ID 持久化之前，则启动一个新的 legacy Run 并把旧的 Machine 运行标为失败或由用户重试。
 - Operator Harness 可以输出 `mao.secret_request` 事件。控制面只创建项目资源请求和脱敏状态，用户在 UI 中补充所需资源，密钥值进入保险箱
 - ACP 传输必须通过官方 JSON-RPC 会话边界完成 `initialize`、`session/new` 或 `session/load`、`session/prompt`。业务请求进入官方 Harness 的 stdin，`session/update` 通知进入 SSE。控制面只解析协议事件，不实现模型循环。受管镜像固定安装官方 Harness 和 ACP 适配器，按发行锁文件校验软件包，首选源不可达时自动尝试另一个区域的源。ACP 与官方 CLI 按选定入口独立运行，启动失败和会话终态由官方 Harness 原样决定。
-- 受管镜像按 Harness runtime 从本机 `:acp` 标签解析固定摘要。复用前在断网容器中检查对应的 ACP 可执行文件，未通过检查时按发行锁文件构建镜像。启动迁移会重新准备历史 `:latest` 绑定以及旧版自动选中的受管镜像摘要。
+- 容器 Harness 配置记录镜像来源。Foreman 和 Operator 在领取新工作前检查本机镜像及入口，平台管理的镜像可从受管 `:acp` 标签恢复，必要时按发行锁文件重新构建。新摘要只在原配置仍生效时写回。临时故障期间保留等待的任务，恢复后自动派发。显式固定的镜像和已冻结会话只使用其对应的镜像内容。Podman 对受管内容保留按摘要命名的本地标签，以便重打 `:acp` 后继续使用原摘要。历史版本使用镜像 ID 的绑定按内容核验后兼容读取。
 - Antigravity CLI 使用 `<HOME>/.gemini/antigravity-cli/settings.json` 中的 `{ "modelProvider": "gemini" }`，并注入 `GOOGLE_GEMINI_BASE_URL` 和 `GEMINI_API_KEY`。Windows 的原生路径为 `%USERPROFILE%\\.gemini\\antigravity-cli`，Linux 和 macOS 使用 `$HOME/.gemini/antigravity-cli`。控制面使用本轮临时 HOME，不调用 Google OAuth 登录流程。容器使用本轮临时 HOME 和只读 settings.json 挂载。
 - ACP 使用官方 `sessionId`。只有 Harness 在初始化中声明 `loadSession` 时才请求恢复会话，恢复时收到的历史通知不进入当前回复。控制面透传 `session/prompt` 响应、官方通知、JSON-RPC 错误、未知停止原因和 EOF 诊断，不添加启动、帧、队列或会话时限。
 - 可信 Foreman 容器只对官方 Harness 启用其公开的无人值守选项。Claude Code 使用 `--dangerously-skip-permissions`，Codex 使用 `--dangerously-bypass-approvals-and-sandbox`，Kimi Code ACP 使用 `--auto`。这些参数只由 digest 固定且标记为 `trustedForeman` 的容器请求传入，Operator 和宿主进程不能继承。

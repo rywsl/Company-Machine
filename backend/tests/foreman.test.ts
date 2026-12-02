@@ -1405,11 +1405,12 @@ describe("Foreman official Harness dispatch", () => {
         body: JSON.stringify({ runtime: "codex", role: "foreman", model: "fixture" }),
       }));
       expect(configured.status).toBe(200);
-      const response = await app.fetch(new Request("http://localhost/api/v1/talk", {
+      const response = await app.fetch(new Request("http://localhost/api/web/talk", {
         method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: "等待可信运行环境" }),
       }));
       expect(response.status).toBe(201);
       expect(await response.json()).toMatchObject({ state: "waiting_foreman_runtime", setup_required: false, foremanTurn: { status: "queued", businessStatus: "not_started" } });
+      expect(app.store.listHumanActionCards()).toEqual([]);
     } finally {
       app.stop();
     }

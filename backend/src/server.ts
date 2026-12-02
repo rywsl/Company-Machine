@@ -31,7 +31,7 @@ import { foremanCredentialAsync } from "./foreman-credentials";
 import { verifyHarness } from "./harness-verification";
 import { OperatorCoordinator, projectCredentialName, type OperatorCoordinatorOptions } from "./operator";
 import { operatorBindingView, parseOperatorBinding, resolveOperatorBinding } from "./operator-binding";
-import { foremanContainerNetwork, harnessControlPlaneRoot, harnessEndpointEnv, harnessCatalog, officialHarness, supportsContainerMounts, type OfficialSpawn } from "./harness";
+import { foremanContainerNetwork, harnessControlPlaneRoot, harnessEndpointEnv, harnessCatalog, officialHarness, resolveOfficialHarness, supportsContainerMounts, type OfficialSpawn } from "./harness";
 import type { AcpSpawn } from "./acp";
 import { ensureHarnessAdapter } from "./harness-adapters";
 import { captureBusinessKernel, kernelRunMetadata, loadBusinessKernel, materializeBusinessKernel } from "./business-kernel-bridge";
@@ -55,7 +55,7 @@ import { evaluateMrlSandbox, inspectConstitutionSource, validateConstitutionMrl,
 import { buildConstitutionDraft } from "./constitution-draft";
 import { buildWebMentionTree } from "./web-mentions";
 import { foremanTimelinePageSize, foremanTimelineQuery, projectForemanTimeline, readForemanTimelineQuery, type ForemanTimelineRow } from "./foreman-timeline";
-import { defaultTrustedForemanImage, HarnessImagePreparation, ensureManagedForemanImage, needsManagedImageUpgrade, trustedForemanImageProjection } from "./trusted-foreman-image";
+import { defaultTrustedForemanImage, isManagedHarnessImageProfile, isManagedHarnessImageReference, ManagedHarnessImageResolver, needsManagedImageUpgrade, trustedForemanImageProjection } from "./trusted-foreman-image";
 import { discoverModelCatalog, harnessInterfaceForRuntime, modelHarnessCandidates, normalizeHarnessInterface, type HarnessInterfaceType } from "./harness-interfaces";
 
 function defaultHeaders(): Record<string, string> {
@@ -367,7 +367,7 @@ function runtimeDependency(health: RuntimeHealth, provider = "podman", checking 
 interface BackendAppOptions {
   dbPath?: string;
   legacyPath?: string;
-  runtime?: RuntimeProbe;
+  runtime?: RuntimeProbe | ContainerProvider;
   vault?: VaultAccess;
   storageRoot?: string;
   foreman?: { cwd?: string; spawn?: OfficialSpawn; acpSpawn?: AcpSpawn; prepareSources?: PrepareProjectSources };
@@ -431,8 +431,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   let provider = runtimeProvider(runtime);
   if (process.env.NODE_ENV !== "test") {
     for (const profile of store.listHarnessProfiles()) {
-      if (needsManagedImageUpgrade(profile.runtime, profile.image, profile.verification)) {
-        store.saveHarnessProfile({ ...profile, image: undefined, executionMode: "trusted_container", network: profile.role === "foreman" ? "bridge" : profile.network, verification: { state: "pending", checkedAt: store.timestamp() } });
+      if (!profile.image && !profile.imageOrigin && needsManagedImageUpgrade(profile.runtime, profile.image, profile.verification)) {
+        store.saveHarnessProfile({ ...profile, imageOrigin: "managed", executionMode: "trusted_container", network: profile.role === "foreman" ? "bridge" : profile.network, verification: { state: "pending", checkedAt: store.timestamp() } });
       }
     }
     store.reconcileForemanUnavailableCards();
@@ -491,6 +491,59 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     const health = await ensureRuntimeHealth();
     if (!health.available) throw new Error(`${provider} runtime unavailable: ${health.reason ?? "unknown"}`);
   };
+  let stopped = false;
+  let imageRetry: ReturnType<typeof setTimeout> | undefined;
+  const imageResolvers = new WeakMap<ContainerProvider, ManagedHarnessImageResolver>();
+  const scheduleImageRetry = (delay = 5_000) => {
+    if (stopped || options.dispatchWork === false || imageRetry !== undefined) return;
+    imageRetry = setTimeout(() => {
+      imageRetry = undefined;
+      if (!stopped) recoverQueuedWork();
+    }, delay);
+  };
+  const prepareHarnessImage = async (profile: HarnessProfile, signal?: AbortSignal): Promise<HarnessProfile | undefined> => {
+    const managed = isManagedHarnessImageProfile(profile);
+    if (!managed && !isManagedHarnessImageReference(profile.image)) return profile;
+    const definition = resolveOfficialHarness(profile.runtime);
+    const currentRuntime = runtime;
+    if (!definition || !("resolveImage" in currentRuntime)) return profile;
+    const containerProvider = currentRuntime as ContainerProvider;
+    try {
+      await ensureRuntime();
+      let resolver = imageResolvers.get(containerProvider);
+      if (!resolver) imageResolvers.set(containerProvider, resolver = new ManagedHarnessImageResolver(containerProvider));
+      const image = await resolver.resolve(profile, definition.acpExecutable ?? definition.executable);
+      if (stopped || signal?.aborted) return;
+      if (runtime !== currentRuntime) {
+        scheduleImageRetry(0);
+        return;
+      }
+      if (!image) throw new Error("正在准备 Harness 容器镜像");
+      const current = store.listHarnessProfiles().find(({ id }) => id === profile.id);
+      if (!managed) {
+        if (image === profile.image && current?.image === image && current.imageOrigin === profile.imageOrigin
+          && current.runtime === profile.runtime && current.role === profile.role && current.updatedAt === profile.updatedAt) return current;
+        scheduleImageRetry(0);
+        return;
+      }
+      if (current?.image === image && current.imageOrigin === "managed" && current.runtime === profile.runtime && current.role === profile.role) return current;
+      const updated = store.replaceManagedHarnessImage(profile, image);
+      if (!updated) {
+        scheduleImageRetry(0);
+        return;
+      }
+      events.publish("harness.image.ready", { id: profile.id, runtime: definition.id, role: profile.role });
+      return updated;
+    } catch (error) {
+      if (!stopped && !signal?.aborted) {
+        events.publish("harness.image.waiting", { id: profile.id, runtime: definition.id, role: profile.role });
+        scheduleImageRetry();
+      }
+      throw new Error(redactText(error instanceof Error ? error.message : "Harness 容器镜像暂不可用"));
+    }
+  };
+  const imagePreparation = (transport?: { spawn?: OfficialSpawn; acpSpawn?: AcpSpawn }) =>
+    options.runtime && "resolveImage" in options.runtime || !(transport?.spawn || transport?.acpSpawn) ? prepareHarnessImage : undefined;
   const verificationJobs = new Map<string, AbortController>();
   const databasePath = (path: string) => path === ":memory:" ? path : resolve(path);
   const registerRepository: RegisterRepository = ({ name, repoUrl, requirements, systemId }) => {
@@ -529,6 +582,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   const foremanMailboxRequests = new WeakSet<Request>();
   const foreman = new ForemanCoordinator({
     store, events, ...options.foreman, ensureRuntime,
+    prepareHarnessImage: imagePreparation(options.foreman),
     runtimeContext: (businessSystemId) => ({
       revisions: runtimeRevisions.list(businessSystemId),
       controls: runtimeRevisions.controls(businessSystemId),
@@ -553,7 +607,6 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       dispatchOperatorRun(runId);
     },
   });
-  let stopped = false;
   const runInBackground = (work: Promise<void>) => {
     void work.catch((error) => {
       if (!stopped) console.error("Background dispatch failed", redactText(error instanceof Error ? error.message : String(error)));
@@ -562,6 +615,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   const operator = new OperatorCoordinator({
     store, events, materialStage: (target) => target === "native" || supportsContainerMounts() ? createMaterialFileStage(uploads()) : undefined,
     ...options.operator, onProgress: dispatchOperatorRun, ensureRuntime, readSecret: (ref) => storage.secret.get(ref),
+    prepareHarnessImage: imagePreparation(options.operator),
     prepareSources: options.operator?.prepareSources ?? (async (project) => supportsContainerMounts() ? prepareSources(project) : undefined),
     onForemanWait: (inboxId) => dispatchForemanIfConfigured(inboxId),
     onForemanSignal: (signal) => {
@@ -963,25 +1017,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       return run ? { id: run.id } : undefined;
     },
   });
-  const preparations = new HarnessImagePreparation();
-  const prepareImages = () => {
-    if (!("buildImage" in runtime) || options.foreman?.spawn || options.foreman?.acpSpawn || options.operator?.spawn || options.operator?.acpSpawn) return;
-    for (const profile of store.listHarnessProfiles()) {
-      const definition = officialHarness(profile.runtime);
-      if (!definition || profile.executionMode !== "trusted_container" || profile.image || !getActivePlatformSettings().acp.enabled[definition.id]) continue;
-      preparations.schedule(profile.id, () => store.clock.monotonic(), async () => {
-        const image = await ensureManagedForemanImage(runtime as ContainerProvider, definition.id);
-        if (stopped) return;
-        store.db.query("UPDATE harness_profiles SET image=? WHERE id=? AND execution_mode='trusted_container' AND image IS NULL AND runtime=?")
-          .run(image, profile.id, definition.id);
-        events.publish("harness.image.ready", { runtime: definition.id });
-        recoverQueuedWork();
-      }, () => { if (!stopped) events.publish("harness.image.waiting", { runtime: definition.id }); });
-    }
-  };
   const recoverQueuedWork = () => {
     if (stopped || options.dispatchWork === false) return;
-    prepareImages();
     recoverStaleForemanClaims();
     store.expireHumanActionCards(store.timestamp());
     store.recoverAppliedForemanActions();
@@ -2146,7 +2183,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
           const profileId = typeof card.payload.profile_id === "string" ? card.payload.profile_id : "";
           const profile = store.listHarnessProfiles().find((item) => item.id === profileId && item.role === "operator");
           if (!profile) return response({ error: "operator harness profile is no longer available" }, 409);
-          store.saveHarnessProfile({ ...profile, image: String(safeAnswer.image), verification: { state: "unverified", reason: "image supplied by capability resolution", checkedAt: store.timestamp() } });
+          store.saveHarnessProfile({ ...profile, image: String(safeAnswer.image), imageOrigin: "pinned", verification: { state: "unverified", reason: "image supplied by capability resolution", checkedAt: store.timestamp() } });
         }
         if (card.kind === "capability_resolution" && ["narrow_grant", "deny_and_adapt_operator", "human_policy_change"].includes(String(safeAnswer.action))) {
           const unitRunId = typeof card.payload.unit_run_id === "string" ? card.payload.unit_run_id : "";
@@ -2193,6 +2230,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
             dailyBudgetUsd: existingProfile?.dailyBudgetUsd,
             maxTurns: existingProfile?.maxTurns,
             image: existingProfile?.image,
+            imageOrigin: existingProfile?.imageOrigin ?? (existingProfile?.image ? (isManagedHarnessImageProfile(existingProfile) ? "managed" : "pinned") : undefined),
             network: existingProfile?.network,
             secretRef: vaultRef,
             verification: { state: "pending", checkedAt: store.timestamp() },
@@ -2594,8 +2632,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       store.db.transaction(() => {
         for (const [id, scope] of Object.entries(validatedPatch.acp?.scope ?? {})) {
           const mode = scope === "local" ? "native_host" : "trusted_container";
-          store.db.query("UPDATE harness_profiles SET execution_mode=?, image=NULL, network=CASE WHEN ?='native_host' THEN 'none' WHEN role='foreman' THEN 'bridge' ELSE 'egress' END WHERE runtime=? AND (execution_mode IS NULL OR execution_mode<>? OR (?='native_host' AND image IS NOT NULL))")
-            .run(mode, mode, id, mode, mode);
+          store.db.query("UPDATE harness_profiles SET execution_mode=?, image=NULL, image_origin=CASE WHEN ?='native_host' THEN NULL ELSE 'managed' END, network=CASE WHEN ?='native_host' THEN 'none' WHEN role='foreman' THEN 'bridge' ELSE 'egress' END WHERE runtime=? AND (execution_mode IS NULL OR execution_mode<>? OR (?='native_host' AND image IS NOT NULL))")
+            .run(mode, mode, mode, id, mode, mode);
         }
         store.setPlatformRecord("platform_settings", mergedPatch as unknown as Record<string, unknown>);
       })();
@@ -2657,6 +2695,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         dailyBudgetUsd: existing?.dailyBudgetUsd,
         maxTurns: existing?.maxTurns,
         image: existing?.image,
+        imageOrigin: existing?.imageOrigin ?? (existing?.image ? (isManagedHarnessImageProfile(existing) ? "managed" : "pinned") : undefined),
         network: existing?.network,
         secretRef: vaultRef,
         verification: { state: "pending", checkedAt: store.timestamp() },
@@ -2763,10 +2802,13 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const requestedImage = typeof body.image === "string" ? body.image.trim() : "";
       const defaultScope = getActivePlatformSettings().acp.scope[definition.id];
       const executionMode = body.execution_mode === "native_host" || (!body.execution_mode && defaultScope === "local") ? "native_host" : "trusted_container";
-      const image = executionMode === "native_host" ? undefined : requestedImage || (body.role === "foreman" ? defaultTrustedForemanImage() ?? "" : "");
+      const currentProfile = store.listHarnessProfiles().find((item) => item.id === `${body.role}:${definition.id}`);
+      const deploymentImage = body.role === "foreman" ? defaultTrustedForemanImage() : undefined;
+      const image = executionMode === "native_host" ? undefined : requestedImage || deploymentImage;
+      const imageOrigin = executionMode === "native_host" ? undefined : !image ? "managed"
+        : requestedImage && currentProfile?.image === image && isManagedHarnessImageProfile(currentProfile) ? "managed" : "pinned";
 
       if (image && !/^[^\s@]+@sha256:[0-9a-f]{64}$/.test(image)) return response({ error: "Harness image must be pinned by digest" }, 400);
-      const currentProfile = store.listHarnessProfiles().find((item) => item.id === `${body.role}:${definition.id}`);
       const sourceProfileId = typeof body.api_key_profile_id === "string" && body.api_key_profile_id.length > 0 ? body.api_key_profile_id : undefined;
       const sourceProfile = sourceProfileId ? store.listHarnessProfiles().find((item) => item.id === sourceProfileId) : undefined;
       if (sourceProfileId && !sourceProfile) return response({ error: "saved API key configuration was not found" }, 400);
@@ -2802,13 +2844,12 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         mode: typeof body.mode === "string" ? body.mode : currentProfile?.mode ?? (body.role === "foreman" ? "resident" : "session"), executionMode,
         thinkingEffort, contextTokens, sessionBudgetUsd, dailyBudgetUsd, maxTurns,
         secretRef,
-        image: image || undefined,
+        image, imageOrigin,
         network: executionMode === "trusted_container"
           ? body.role === "foreman" && executionMode === "trusted_container" ? "bridge" : body.network === "egress" ? "egress" : "none"
           : undefined,
         verification: { state: "pending", checkedAt: store.timestamp() },
       });
-      if (executionMode === "trusted_container" && !image) prepareImages();
       const persistedProfile = store.listHarnessProfiles().find((item) => item.id === profile.id) ?? profile;
       if (body.role === "foreman" && [sessionBudgetUsd, dailyBudgetUsd, maxTurns].some((value) => value !== undefined)) {
         const operatorProfile = store.listHarnessProfiles().find((item) => item.role === "operator");
@@ -2838,13 +2879,16 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const existing = store.listHarnessProfiles().find((item) => item.id === body.profile_id);
       if (!existing) return response({ error: "profile was not found" }, 404);
       if (verificationJobs.has(existing.id)) return response({ profile: await publicProfileAsync(existing, (ref) => storage.secret.get(ref)) }, 202);
-      const profile = store.markHarnessVerification(existing.id, "requested", "正在验证官方 Harness 连通性");
+      const imageOrigin = !existing.imageOrigin && existing.image && isManagedHarnessImageProfile(existing) ? "managed" : undefined;
+      const profile = store.markHarnessVerification(existing.id, "requested", "正在验证官方 Harness 连通性", undefined, imageOrigin);
       if (!profile) return response({ error: "profile was not found" }, 404);
       const controller = new AbortController();
       verificationJobs.set(profile.id, controller);
       events.publish("harness.profile.verification.requested", { id: profile.id, runtime: profile.runtime, role: profile.role });
       const transportOptions = profile.role === "operator" ? options.operator : options.foreman;
-      void verifyHarness(profile, { ...transportOptions, ensureRuntime, readSecret: (ref) => storage.secret.get(ref), signal: controller.signal, timeoutMs: options.harnessVerificationTimeoutMs }).then(async ({ state, reason, reasonCode, responseKind, responseText }) => {
+      const prepare = profile.executionMode === "trusted_container" || profile.image ? imagePreparation(transportOptions) : undefined;
+      const prepareImage = prepare && (async () => (await prepare(profile, controller.signal))?.image);
+      void verifyHarness(profile, { ...transportOptions, ensureRuntime, prepareHarnessImage: prepareImage, readSecret: (ref) => storage.secret.get(ref), signal: controller.signal, timeoutMs: options.harnessVerificationTimeoutMs }).then(async ({ state, reason, reasonCode, responseKind, responseText }) => {
         if (verificationJobs.get(profile.id) !== controller) return;
         verificationJobs.delete(profile.id);
         const current = store.listHarnessProfiles().find((item) => item.id === profile.id);
@@ -2930,9 +2974,9 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (improvement) events.publish("improvement.requested", { ...improvement, talk_id: message.id, foreman_inbox_id: envelope.id });
       dispatchForemanIfConfigured(envelope.id);
       const queueState = foremanQueueState();
-      if (queueState.state !== "accepted" && (queueState.state !== "waiting_foreman" || foremanUnavailableGraceSeconds() === 0)) store.createHumanActionCard({
-        kind: "foreman_unavailable", title: "Foreman 运行环境待处理", summary: queueState.state === "waiting_foreman" ? "尚未配置 Foreman Harness" : "Foreman 可信运行环境尚未就绪",
-        detail: queueState.state === "waiting_foreman" ? "配置官方 Harness 后可继续处理本轮。" : "配置 digest 固定的可信 Harness 镜像后可继续处理本轮。",
+      if (queueState.state === "waiting_foreman" && foremanUnavailableGraceSeconds() === 0) store.createHumanActionCard({
+        kind: "foreman_unavailable", title: "Foreman 运行环境待处理", summary: "尚未配置 Foreman Harness",
+        detail: "配置官方 Harness 后可继续处理本轮。",
         businessSystemId: typeof metadata.business_system_id === "string" ? metadata.business_system_id : undefined,
         projectId: typeof metadata.project_id === "string" ? metadata.project_id : undefined, sourceRef: envelope.id,
         payload: { state: queueState.state, inbox_id: envelope.id }, answerSchema: { type: "object", required: ["action"], properties: { action: { enum: ["configure", "acknowledge"] } } }, idempotencyKey: `foreman-unavailable:${envelope.id}`,
@@ -3048,6 +3092,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     if (stopStarted) return;
     stopStarted = true;
     stopped = true;
+    clearTimeout(imageRetry);
     eventStreams.abort();
     for (const job of verificationJobs.values()) job.abort();
     verificationJobs.clear();

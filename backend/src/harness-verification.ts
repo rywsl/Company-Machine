@@ -15,6 +15,7 @@ interface VerificationOptions {
   spawn?: OfficialSpawn;
   acpSpawn?: AcpSpawn;
   ensureRuntime: () => Promise<void>;
+  prepareHarnessImage?: () => Promise<string | undefined>;
   signal: AbortSignal;
   timeoutMs?: number;
   readSecret?: (ref: string) => Promise<string | undefined>;
@@ -39,7 +40,7 @@ export async function verifyHarness(profile: HarnessProfile, options: Verificati
   } catch {
     return failed("Harness Base URL 无效", "BASE_URL_INVALID");
   }
-  if (definition.id === "pi" && env.MAO_PI_BASE_URL && profile.image && !supportsContainerMounts()) return failed(piContainerMountRequirement, "HARNESS_ERROR");
+  const piNeedsBaseUrlMount = definition.id === "pi" && Boolean(env.MAO_PI_BASE_URL);
   const useAcp = useAcpProcess(options.spawn, options.acpSpawn);
 
   let stopped = false;
@@ -76,7 +77,8 @@ export async function verifyHarness(profile: HarnessProfile, options: Verificati
 
   async function probe(): Promise<Outcome> {
     if (stopped) return failed("官方 Harness 验证已取消", "CANCELLED");
-    if (profile.image) {
+    let image = profile.image;
+    if (image || options.prepareHarnessImage) {
       try {
         await options.ensureRuntime();
       } catch {
@@ -84,6 +86,16 @@ export async function verifyHarness(profile: HarnessProfile, options: Verificati
       }
     }
     if (stopped) return failed("官方 Harness 验证已取消", "CANCELLED");
+    if (options.prepareHarnessImage) {
+      try {
+        image = await options.prepareHarnessImage();
+      } catch {
+        return failed("Harness 容器镜像暂不可用", "RUNTIME_UNAVAILABLE");
+      }
+      if (!image) return failed("Harness 容器镜像暂不可用", "RUNTIME_UNAVAILABLE");
+    }
+    if (stopped) return failed("官方 Harness 验证已取消", "CANCELLED");
+    if (piNeedsBaseUrlMount && image && !supportsContainerMounts()) return failed(piContainerMountRequirement, "HARNESS_ERROR");
 
     workspace = mkdtempSync(join(tmpdir(), "mao-harness-verify-"));
     const started = await transport.start({
@@ -96,13 +108,13 @@ export async function verifyHarness(profile: HarnessProfile, options: Verificati
       sessionBudgetUsd: profile.sessionBudgetUsd,
       cwd: workspace,
       env,
-      containerImage: profile.image,
-      network: profile.role === "foreman" && profile.image
-        ? foremanContainerNetwork(profile.image, profile.network)
+      containerImage: image,
+      network: profile.role === "foreman" && image
+        ? foremanContainerNetwork(image, profile.network)
         : profile.network === "egress" ? "egress" : "none",
       egressBaseUrl: credential?.baseUrl ?? profile.baseUrl,
-      trustedForeman: profile.role === "foreman" && Boolean(profile.image),
-      foremanWorkspace: profile.role === "foreman" && profile.image ? workspace : undefined,
+      trustedForeman: profile.role === "foreman" && Boolean(image),
+      foremanWorkspace: profile.role === "foreman" && image ? workspace : undefined,
     });
     if (stopped) {
       await started.close();

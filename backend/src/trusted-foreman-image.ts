@@ -3,8 +3,28 @@ import { packageSources } from "./harness-adapters";
 import type { ContainerProvider } from "../runtime/podman";
 import { harnessControlPlaneRoot, officialHarness } from "./harness";
 import { join } from "node:path";
+import { SystemClock } from "./legacy/foundation";
 
 const pinnedImagePattern = /^[^\s@]+@sha256:[0-9a-f]{64}$/i;
+
+type ImageProfile = {
+  runtime: string;
+  image?: string;
+  imageOrigin?: "managed" | "pinned";
+  verification?: unknown;
+};
+
+export function isManagedHarnessImageReference(image: string | undefined): boolean {
+  return Boolean(image && /^localhost\/mao-managed\/foreman-[a-z0-9-]+(?::[a-z0-9._-]+)?@sha256:[0-9a-f]{64}$/i.test(image));
+}
+
+export function isManagedHarnessImageProfile(profile: ImageProfile): boolean {
+  if (profile.imageOrigin) return profile.imageOrigin === "managed";
+  if (!profile.image) return true;
+  const tag = managedForemanImageCandidate(profile.runtime);
+  return Boolean(tag && profile.image.startsWith(tag + "@"))
+    || needsManagedImageUpgrade(profile.runtime, profile.image, profile.verification);
+}
 
 export function isTestFixtureForemanImage(image: string | undefined): boolean {
   const normalized = image?.trim().toLowerCase();
@@ -72,24 +92,29 @@ export function trustedForemanImageProjection(env: NodeJS.ProcessEnv = process.e
   };
 }
 
-const builds = new WeakMap<ContainerProvider, Map<string, Promise<string>>>();
+type BuildAttempt = { pending: Promise<string> } | { retryAt: number; error: unknown };
+const builds = new WeakMap<ContainerProvider, Map<string, BuildAttempt>>();
+const buildClock = new SystemClock();
 
-export function ensureManagedForemanImage(provider: ContainerProvider, runtime: string): Promise<string> {
+export async function ensureManagedForemanImage(provider: ContainerProvider, runtime: string, requiredExecutable?: string): Promise<string> {
   const definition = officialHarness(runtime);
-  if (!definition || !provider.buildImage) throw new Error("当前运行时无法准备所选 Harness");
+  if (!definition) throw new Error("当前运行时无法准备所选 Harness");
+  const executable = definition.acpExecutable ?? definition.executable;
+  const required = requiredExecutable ?? executable;
+  const tag = managedForemanImageCandidate(runtime)!;
+  const installed = await provider.findLocalImageWithExecutable?.(tag, required);
+  if (installed) return installed;
+  if (!provider.buildImage) throw new Error("当前运行时无法构建所选 Harness 镜像");
   let active = builds.get(provider);
   if (!active) builds.set(provider, active = new Map());
   const existing = active.get(runtime);
-  if (existing) return existing;
+  if (existing && "pending" in existing) return verifyBuiltImage(provider, await existing.pending, required);
+  if (existing && "retryAt" in existing && existing.retryAt > buildClock.monotonic()) throw existing.error;
   const deploy = join(harnessControlPlaneRoot, "deploy");
   const sources = packageSources();
   const buildImage = provider.buildImage.bind(provider);
-  const tag = managedForemanImageCandidate(runtime)!;
-  const executable = definition.acpExecutable ?? definition.executable;
   const base = "docker.io/oven/bun@sha256:3aa040e5445efa09d75bb428a64ba50db13e2b3ac9b6b0c7f145615f62b2ee18";
   const build = (async () => {
-    const installed = await provider.findLocalImageWithExecutable?.(tag, executable);
-    if (installed) return installed;
     const preferred = await resolveDockerHubImage(base);
     const candidates = new Set([preferred, base, mirrorImageReference(base, "docker.1panel.live")!]);
     let lastError: unknown;
@@ -104,9 +129,56 @@ export function ensureManagedForemanImage(provider: ContainerProvider, runtime: 
       } catch (error) { lastError = error; }
     }
     throw lastError;
-  })().finally(() => active.delete(runtime));
-  active.set(runtime, build);
-  return build;
+  })().then((image) => verifyBuiltImage(provider, image, required));
+  active.set(runtime, { pending: build });
+  try {
+    const image = await build;
+    active.delete(runtime);
+    return image;
+  } catch (error) {
+    active.set(runtime, { retryAt: buildClock.monotonic() + 60, error });
+    throw error;
+  }
+}
+
+async function verifyBuiltImage(provider: ContainerProvider, image: string, executable: string): Promise<string> {
+  if (!provider.findLocalImageWithExecutable) return image;
+  const verified = await provider.findLocalImageWithExecutable(image, executable);
+  if (!verified) throw new Error(`构建的 Harness 镜像无法运行 ${executable}`);
+  return verified;
+}
+
+/** Share an in-flight preflight, but recheck the local engine for each new dispatch. */
+export class ManagedHarnessImageResolver {
+  private readonly pending = new Map<string, Promise<string | undefined>>();
+
+  constructor(private readonly provider: ContainerProvider) {}
+
+  resolve(profile: ImageProfile, executable: string, options?: { frozen?: boolean }): Promise<string | undefined> {
+    const managed = isManagedHarnessImageProfile(profile) && !options?.frozen;
+    const key = JSON.stringify([profile.runtime, profile.image, executable, managed]);
+    const inFlight = this.pending.get(key);
+    if (inFlight) return inFlight;
+    const work = this.prepare(profile, executable, managed).finally(() => this.pending.delete(key));
+    this.pending.set(key, work);
+    return work;
+  }
+
+  private async prepare(profile: ImageProfile, executable: string, managed: boolean): Promise<string | undefined> {
+    const image = profile.image;
+    if (image && !managed && !isManagedHarnessImageReference(image)) return image;
+    if (image && !(managed && needsManagedImageUpgrade(profile.runtime, image, profile.verification))) {
+      if (this.provider.findLocalImageWithExecutable) {
+        const exact = await this.provider.findLocalImageWithExecutable(image, executable);
+        if (exact) return managed ? exact : image;
+      } else {
+        try { await this.provider.resolveImage(image); return image; }
+        catch (error) { if (!managed) throw error; }
+      }
+    }
+    if (!managed) throw new Error(`固定的 Harness 镜像尚未就绪: ${image ?? profile.runtime}`);
+    return ensureManagedForemanImage(this.provider, profile.runtime, executable);
+  }
 }
 
 // Recovery polls call this for profiles awaiting their first image. Coalesce

@@ -4,6 +4,7 @@ import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SqliteStore } from "../src/db";
+import { PodmanProvider } from "../runtime/podman";
 import type { OfficialProcess } from "../src/harness";
 import { createApp, startServer } from "../src/server";
 import { VaultStore } from "../src/vault";
@@ -21,13 +22,103 @@ function fixtureProcess(text: string, outputRef?: string): OfficialProcess {
   };
 }
 
-async function waitFor(condition: () => boolean) {
-  const deadline = Date.now() + 2_000;
+async function waitFor(condition: () => boolean, timeout = 2_000) {
+  const deadline = Date.now() + timeout;
   while (!condition() && Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
   expect(condition()).toBe(true);
 }
+
+const healthyRuntime = { available: true, platform: "linux", executable: "fixture", machine: null, rootless: true };
+
+test("retries a missing local Foreman pin and runs the original turn once after exact recovery", { timeout: 12_000 }, async () => {
+  const repository = "localhost/mao-managed/foreman-codex";
+  const image = `${repository}@sha256:${"a".repeat(64)}`;
+  const otherImage = `${repository}@sha256:${"b".repeat(64)}`;
+  const checks: string[] = [];
+  const launches: (string | undefined)[] = [];
+  let exactReady = false;
+  const runtime = new class extends PodmanProvider {
+    override async health() { return healthyRuntime; }
+    override async ensureReady() { return healthyRuntime; }
+    override async findLocalImageWithExecutable(reference: string) {
+      checks.push(reference);
+      return reference === image && exactReady ? `${repository}:acp${image.slice(repository.length)}` : reference === `${repository}:acp` ? otherImage : undefined;
+    }
+  }();
+  const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", runtime, foreman: { spawn: (_argv, options) => {
+    launches.push(options.containerImage);
+    return fixtureProcess("Recovered pinned image");
+  } } });
+  try {
+    const profile = app.store.saveHarnessProfile({ runtime: "codex", role: "foreman", baseUrl: "", model: "fixture", mode: "session", image, imageOrigin: "pinned" });
+    const response = await app.fetch(new Request("http://localhost/api/web/talk", { method: "POST", body: JSON.stringify({ text: "Wait for original image" }) }));
+    expect(response.status).toBe(201);
+    const { foremanTurn } = await response.json() as { foremanTurn: { id: string } };
+    await waitFor(() => app.store.getForemanMessage(foremanTurn.id)?.businessStatus === "blocked_environment");
+    expect(app.store.getForemanMessage(foremanTurn.id)?.status).toBe("queued");
+    expect(app.store.listHumanActionCards()).toEqual([]);
+    expect(launches).toEqual([]);
+    expect(checks).toEqual([image]);
+    exactReady = true;
+    await waitFor(() => app.store.getForemanMessage(foremanTurn.id)?.status === "done", 7_000);
+    expect(launches).toEqual([image]);
+    expect(checks).toEqual([image, image]);
+    expect(app.store.listHarnessProfiles()[0]).toMatchObject({ id: profile.id, image, imageOrigin: "pinned" });
+    expect(app.events.after().filter(({ type }) => type === "foreman.session.failed")).toEqual([]);
+  } finally { await app.shutdown(); }
+});
+
+test("resolving a managed Foreman image cannot overwrite a concurrently selected image", async () => {
+  const repository = "localhost/mao-managed/foreman-codex";
+  const oldImage = `${repository}@sha256:${"a".repeat(64)}`;
+  const localImage = `${repository}:acp@sha256:${"b".repeat(64)}`;
+  const pinnedImage = `registry.example/harness@sha256:${"c".repeat(64)}`;
+  const checks: string[] = [];
+  const launches: (string | undefined)[] = [];
+  let reportEntered!: () => void;
+  const entered = new Promise<void>((resolve) => { reportEntered = resolve; });
+  let releaseLookup!: () => void;
+  const ready = new Promise<void>((resolve) => { releaseLookup = resolve; });
+  const runtime = new class extends PodmanProvider {
+    override async health() { return healthyRuntime; }
+    override async ensureReady() { return healthyRuntime; }
+    override async findLocalImageWithExecutable(reference: string) {
+      checks.push(reference);
+      if (reference === oldImage) {
+        reportEntered();
+        await ready;
+      }
+      return reference === `${repository}:acp` ? localImage : undefined;
+    }
+  }();
+  const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", runtime, dispatchWork: false, foreman: { spawn: (_argv, options) => {
+    launches.push(options.containerImage);
+    return fixtureProcess("Used selected pin");
+  } } });
+  try {
+    app.store.saveHarnessProfile({ runtime: "codex", role: "foreman", baseUrl: "", model: "fixture", mode: "session", image: oldImage, imageOrigin: "managed" });
+    const queued = app.store.queueForemanMessage("managed-concurrent", "Continue after the profile changes");
+    const dispatch = app.foreman.dispatch(queued.id);
+    await entered;
+    const response = await app.fetch(new Request("http://localhost/api/web/harnesses/configure", { method: "POST", body: JSON.stringify({ runtime: "codex", role: "foreman", model: "updated", image: pinnedImage }) }));
+    expect(response.status).toBe(200);
+    releaseLookup();
+    await dispatch;
+    expect(app.store.getForemanMessage(queued.id)?.status).toBe("queued");
+    expect(launches).toEqual([]);
+    expect(checks).toEqual([oldImage, `${repository}:acp`]);
+    expect(app.store.listHarnessProfiles()[0]).toMatchObject({ model: "updated", image: pinnedImage, imageOrigin: "pinned" });
+    await app.foreman.dispatch(queued.id);
+    expect(app.store.getForemanMessage(queued.id)?.status).toBe("done");
+    expect(launches).toEqual([pinnedImage]);
+    expect(checks).toEqual([oldImage, `${repository}:acp`]);
+  } finally {
+    releaseLookup();
+    await app.shutdown();
+  }
+});
 
 test("dispatches a business run queued by the separate factory CLI", { timeout: 15_000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-cli-dispatch-"));

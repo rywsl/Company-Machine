@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { createApp, type BackendApp } from "../src/server";
 import type { AcpSpawn } from "../src/acp";
 import type { OfficialSpawn } from "../src/harness";
-import type { RuntimeHealth } from "../runtime/podman";
+import { PodmanProvider, type RuntimeHealth } from "../runtime/podman";
 
 function post(app: BackendApp, route: string, body: object) {
   return app.fetch(new Request(`http://localhost/api/web/harnesses/${route}`, { method: "POST", body: JSON.stringify(body) }));
@@ -33,6 +33,46 @@ function line(record: object): Uint8Array { return encoder.encode(`${JSON.string
 const online: RuntimeHealth = { available: true, platform: "linux", executable: "kiri", machine: "not-needed", rootless: true };
 
 describe("Harness verification API", () => {
+  test("keeps a missing pin out of verification and recovers a legacy managed image before launch", async () => {
+    const repository = "localhost/mao-managed/foreman-codex";
+    const oldImage = `${repository}@sha256:${"a".repeat(64)}`;
+    const recovered = `${repository}:acp@sha256:${"b".repeat(64)}`;
+    const checks: string[] = [];
+    const launches: (string | undefined)[] = [];
+    const runtime = new class extends PodmanProvider {
+      override async health() { return online; }
+      override async ensureReady() { return online; }
+      override async findLocalImageWithExecutable(image: string) {
+        checks.push(image);
+        return image === `${repository}:acp` ? recovered : undefined;
+      }
+    }();
+    const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", runtime, dispatchWork: false, foreman: { spawn: (_argv, { containerImage }) => {
+      launches.push(containerImage);
+      return { stdout: new ReadableStream({ start(controller) {
+        controller.enqueue(line({ type: "result", text: "MAO-OK" }));
+        controller.close();
+      } }), kill() {} };
+    } } });
+    try {
+      const profile = app.store.saveHarnessProfile({ runtime: "codex", role: "foreman", baseUrl: "", model: "fixture", mode: "session", image: oldImage, imageOrigin: "pinned" });
+      let done = completed(app);
+      expect((await post(app, "verify", { profile_id: profile.id })).status).toBe(202);
+      await done;
+      expect(app.store.listHarnessProfiles()[0]?.verification).toMatchObject({ state: "failed", reasonCode: "RUNTIME_UNAVAILABLE" });
+      expect(launches).toEqual([]);
+      expect(checks).toEqual([oldImage]);
+
+      app.store.saveHarnessProfile({ ...profile, imageOrigin: undefined, verification: { state: "pending", reason: "平台自动选择本机已安装的固定摘要镜像", checkedAt: app.store.timestamp() } });
+      done = completed(app);
+      expect((await post(app, "verify", { profile_id: profile.id })).status).toBe(202);
+      await done;
+      expect(app.store.listHarnessProfiles()[0]).toMatchObject({ image: recovered, imageOrigin: "managed", verification: { state: "verified" } });
+      expect(launches).toEqual([recovered]);
+      expect(checks).toEqual([oldImage, oldImage, `${repository}:acp`]);
+    } finally { await app.shutdown(); }
+  });
+
   test("verifies Foreman with the deployment credential scoped to its configured endpoint", async () => {
     const keyName = "MAO_FOREMAN_ANTHROPIC_API_KEY";
     const endpointName = "MAO_FOREMAN_ANTHROPIC_BASE_URL";

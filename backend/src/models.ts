@@ -279,6 +279,7 @@ export interface HarnessProfile {
   dailyBudgetUsd?: number;
   maxTurns?: number;
   image?: string;
+  imageOrigin?: "managed" | "pinned";
   network?: string;
   secretRef?: string;
   verification?: { state: string; reason?: string; reasonCode?: string; responseKind?: string; responseText?: string; checkedAt: string };

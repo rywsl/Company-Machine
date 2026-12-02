@@ -46,6 +46,7 @@ export interface AsyncCoordinatorOptions {
   spawn?: OfficialSpawn;
   acpSpawn?: AcpSpawn;
   ensureRuntime?: () => Promise<void>;
+  prepareHarnessImage?: (profile: AsyncHarnessProfile, options?: { frozen?: boolean }) => Promise<AsyncHarnessProfile | undefined>;
   readSecret?: (ref: string) => Promise<string | undefined>;
   machine?: (runId: string, unitRunId: string, store: AsyncBusinessStore, claimId: string, signal: AbortSignal) => Promise<void> | void;
   materialStage?: () => ReturnType<typeof createMaterialFileStage>;
@@ -364,17 +365,21 @@ export class AsyncForemanCoordinator {
       }
     }
     const pinned = await store.getForemanExecution(id);
-    const profile = pinned?.profile ?? (await store.listHarnessProfiles()).find((item) => item.role === "foreman");
+    const selectedProfile = pinned?.profile ?? (await store.listHarnessProfiles()).find((item) => item.role === "foreman");
     if (this.options.commitObjectivePlan) {
       const objective = await store.getObjectiveCycleInbox(id);
-      if (objective) return this.runObjectivePlan(id, objective, profile);
+      if (objective) return this.runObjectivePlan(id, objective, selectedProfile);
     }
-    if (!profile) {
+    if (!selectedProfile) {
       // Keep the durable inbox queued so a later profile configuration can
       // wake and resume the exact same user turn.
       await store.appendEvent("foreman.dispatch.waiting", { inboxId: id, reason: "foreman-harness-not-configured" });
       return;
     }
+    const profile = this.options.prepareHarnessImage
+      ? await this.options.prepareHarnessImage(selectedProfile, { frozen: Boolean(pinned) })
+      : selectedProfile;
+    if (!profile || this.closed || (pinned && profile.image !== pinned.profile.image)) return;
     if (profile.execution_mode === "trusted_container" && !profile.image && !this.options.spawn && !this.options.acpSpawn) return;
     const readOnlyResult = await store.isForemanRunResult(id);
     if (readOnlyResult && (!profile.image || !this.options.foremanFetch)) {
@@ -388,7 +393,8 @@ export class AsyncForemanCoordinator {
     const systemId = typeof message?.metadata.business_system_id === "string" ? message.metadata.business_system_id : projectId ? projectSystem.get(projectId) : undefined;
     const secretRef = pinned ? pinned.credentialRef : await store.getHarnessProfileSecretRef(profile.id);
     const claimToken = randomUuid();
-    const claim = await store.claimForemanExecution(id, claimToken, { projectId, systemId }, profile, secretRef);
+    const claim = await store.claimForemanExecution(id, claimToken, { projectId, systemId }, profile, secretRef,
+      this.options.prepareHarnessImage ? Boolean(pinned) : undefined);
     if (!claim) return;
     const { execution, envelope: claimed } = claim;
     let turn = foremanTurn();
@@ -572,6 +578,7 @@ export class AsyncForemanCoordinator {
       return;
     }
     if (!commitObjectivePlan || !profile || !isOfflineObjectiveProfile(profile) || !await this.options.objectivePlanningEnabled?.()) return;
+    if (this.options.prepareHarnessImage && !await this.options.prepareHarnessImage(profile, { frozen: true })) return;
     if (!await store.claimForemanMessage(id, claimToken)) return;
     const turn = turnFor(profile);
     this.turns.set(id, turn);
@@ -674,7 +681,6 @@ export class AsyncOperatorCoordinator {
         continue;
       }
       const profile = execution.profile;
-      if (profile?.execution_mode === "trusted_container" && !profile.image && !this.options.spawn && !this.options.acpSpawn) continue;
       const pendingReason = unit.kind === "machine" && !this.options.machine ? "machine-dispatcher-not-configured"
         : unit.kind === "operator" && !profile
           ? operatorHarnessMismatch(unit.harnessRuntime, profiles) ?? "operator-harness-not-configured"
@@ -683,11 +689,18 @@ export class AsyncOperatorCoordinator {
         if (queued.status === "queued") await store.completeUnitRun(queued.id, "waiting_resources", [], pendingReason);
         continue;
       }
+      const recovering = queued.error === "worker-stale-recovered";
+      const prepared = profile && this.options.prepareHarnessImage
+        ? await this.options.prepareHarnessImage(profile, { frozen: recovering || Boolean(execution.resumeId || execution.checkpointEngine) })
+        : profile;
+      if ((profile && !prepared) || this.closed) continue;
+      if (prepared?.execution_mode === "trusted_container" && !prepared.image && !this.options.spawn && !this.options.acpSpawn) continue;
       const claimId = randomUuid();
-      const claimed = await store.claimUnitRun(runId, queued.unitId, claimId, predecessors.flatMap(({ outputs }) => outputs));
+      const claimed = await store.claimUnitRun(runId, queued.unitId, claimId, predecessors.flatMap(({ outputs }) => outputs),
+        profile && prepared && this.options.prepareHarnessImage ? { expected: execution, prepared, expectedError: queued.error } : undefined);
       if (claimed) {
         progressed = true;
-        workers.push(this.execute(claimed, claimId, queued.error === "worker-stale-recovered"));
+        workers.push(this.execute(claimed, claimId, recovering));
       }
     }
     const results = await Promise.allSettled(workers);
