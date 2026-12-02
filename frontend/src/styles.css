@@ -2804,6 +2804,18 @@ button:disabled {
 }
 .run-unit-card .context-line { padding: 10px 0; }
 .run-unit-card .passive-card-actions { padding: 12px 0 14px; }
+.run-wait-action dl {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 6px 14px;
+  margin: 8px 0 0;
+}
+.run-wait-action dt { color: var(--muted); }
+.run-wait-action dd {
+  margin: 0;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
 .context-drawer > .icon-button {
   position: absolute;
   top: 16px;

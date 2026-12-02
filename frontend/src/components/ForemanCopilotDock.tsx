@@ -12,6 +12,7 @@ import { PassiveActionCard, PassiveSecretRequestCard } from "./PassiveActionCard
 import { ReferenceChipBar } from "./ReferenceChipBar";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import { MentionPicker } from "./MentionPicker";
+import { ApiError, getForemanTimeline } from "../api";
 
 const foremanTurnStatus: Record<ForemanTurn["status"], { rank: number; label: string }> = {
   queued: { rank: 0, label: "排队中" },
@@ -59,8 +60,7 @@ function orderTalkMessages(messages: TalkMessage[], turns: Record<string, Forema
   return messages
     .map((message, index) => ({ message, index, time: timestamp(message, index) }))
     .sort((left, right) => left.time - right.time || left.index - right.index)
-    .map(({ message }) => message)
-    .slice(-40);
+    .map(({ message }) => message);
 }
 
 function talkMessageKey(message: TalkMessage, index: number): string {
@@ -87,7 +87,12 @@ function collectForemanTimeline(logs: EventRecord[]): Map<string, ForemanTimelin
     if (!inboxId) continue;
     const list = byInbox.get(inboxId) ?? [];
     if (log.kind === "foreman.reply.delta" && typeof data.text === "string" && data.text) {
-      list.push({ id: log.id, kind: "output", body: data.text, title: "Foreman 输出", status: "输出中", at: log.at });
+      const last = list.at(-1);
+      if (last?.kind === "output") {
+        last.body += data.text;
+      } else {
+        list.push({ id: log.id, kind: "output", body: data.text, title: "Foreman 输出", status: "输出中", at: log.at });
+      }
       byInbox.set(inboxId, list);
       continue;
     }
@@ -125,7 +130,7 @@ function collectForemanTimeline(logs: EventRecord[]): Map<string, ForemanTimelin
     let match = pendingTools.get(toolKey);
     if (!match) {
       for (const candidate of pendingTools.values()) {
-        if (candidate.key.startsWith(`${inboxId}:`) && candidate.item.title === `工具调用: ${toolName}`) {
+        if ((!callId || !candidate.item.callId) && candidate.key.startsWith(`${inboxId}:`) && candidate.item.title === `工具调用: ${toolName}`) {
           match = candidate;
           break;
         }
@@ -147,21 +152,6 @@ function timelineClock(at?: string): string | undefined {
   if (!at) return undefined;
   const date = new Date(at);
   return Number.isNaN(date.getTime()) ? undefined : date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
-}
-
-function mergeTimelineOutput(items: ForemanTimelineItem[]): ForemanTimelineItem[] {
-  const merged: ForemanTimelineItem[] = [];
-  for (const item of items) {
-    const previous = merged.at(-1);
-    const previousTime = timelineClock(previous?.at);
-    const itemTime = timelineClock(item.at);
-    if (item.kind === "output" && previous?.kind === "output" && previousTime && itemTime && previousTime === itemTime) {
-      previous.body = `${previous.body ?? ""}${item.body ?? ""}`;
-      continue;
-    }
-    merged.push({ ...item });
-  }
-  return merged;
 }
 
 export function ForemanCopilotDock({
@@ -239,6 +229,7 @@ export function ForemanCopilotDock({
     }
   });
   const talkListRef = useRef<HTMLDivElement | null>(null);
+  const followTalk = useRef(true);
   const attachmentInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -266,16 +257,53 @@ export function ForemanCopilotDock({
       setHiddenCardIds(new Set());
     }
   }, [scopeTitle]);
-  const timelineByInbox = useMemo(() => collectForemanTimeline(bootstrap.logs), [bootstrap.logs]);
+  const visibleTalk = orderedTalk.filter((message, index) => !hiddenMessageIds.has(talkMessageKey(message, index)));
+  const inboxKey = [...new Set(visibleTalk.flatMap((message) => talkInboxId(message, turns) ?? []))].slice(-80).sort().join(",");
+  const activeTimeline = Object.values(turns).some((turn) => ["claimed", "processing"].includes(turn.status));
+  const [timeline, setTimeline] = useState<{ key: string; events: EventRecord[] }>({ key: "", events: [] });
+  useEffect(() => {
+    if (!open || !inboxKey) return;
+    const controller = new AbortController();
+    const ids = inboxKey.split(",");
+    let cursor = 0;
+    let events: EventRecord[] = [];
+    let timer: number | undefined;
+    const load = async () => {
+      let retry = activeTimeline;
+      try {
+        let more: boolean;
+        do {
+          const page = await getForemanTimeline(ids, cursor, controller.signal);
+          if (controller.signal.aborted) return;
+          events = events.concat(page.items);
+          cursor = page.cursor;
+          more = page.hasMore;
+        } while (more);
+        setTimeline((current) => current.key === inboxKey && current.events.length === events.length ? current : { key: inboxKey, events });
+      } catch (error) {
+        retry = !(error instanceof ApiError && error.status === 404);
+      } finally {
+        if (retry && !controller.signal.aborted) timer = window.setTimeout(() => void load(), 1_000);
+      }
+    };
+    void load();
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [activeTimeline, inboxKey, open]);
+  const usingLogWindow = !timeline.key;
+  const timelineEvents = usingLogWindow ? bootstrap.logs : timeline.events;
+  const timelineByInbox = useMemo(() => collectForemanTimeline(timelineEvents), [timelineEvents]);
 
   useEffect(() => {
     const list = talkListRef.current;
-    if (!list) return;
+    if (!list || !followTalk.current) return;
     const frame = window.requestAnimationFrame(() => {
       list.scrollTop = list.scrollHeight;
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [orderedTalk.length]);
+  }, [open, orderedTalk, timelineByInbox]);
 
   if (!open) return null;
 
@@ -443,7 +471,18 @@ export function ForemanCopilotDock({
       })
       .filter((value): value is string => Boolean(value)),
   );
-  const visibleTalk = orderedTalk.filter((message, index) => !hiddenMessageIds.has(talkMessageKey(message, index)));
+  const timelineAnchors = new Map<string, TalkMessage>();
+  for (const message of visibleTalk) {
+    const inboxId = talkInboxId(message, turns);
+    if (inboxId && message.role !== "user" && message.role !== "human") timelineAnchors.set(inboxId, message);
+  }
+  const displayedTalk = visibleTalk.flatMap((message): TalkMessage[] => {
+    const inboxId = talkInboxId(message, turns);
+    if (!inboxId || timelineAnchors.has(inboxId) || !timelineByInbox.has(inboxId)) return [message];
+    const reply: TalkMessage = { id: `timeline-${inboxId}`, role: "foreman", body: "", metadata: { inbox_id: inboxId } };
+    timelineAnchors.set(inboxId, reply);
+    return [message, reply];
+  });
   const clearMessages = (mode: "all" | "failed") => {
     if (mode === "all") {
       setConfirmClearAll(true);
@@ -573,8 +612,11 @@ export function ForemanCopilotDock({
         </div>
       )}
 
-      <div className="talk-list" ref={talkListRef}>
-        {visibleTalk.map((item, index) => {
+      <div className="talk-list" ref={talkListRef} onScroll={(event) => {
+        const list = event.currentTarget;
+        followTalk.current = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
+      }}>
+        {displayedTalk.map((item, index) => {
             const human = item.role === "human" || item.role === "user";
             const historicalOrphan = item.metadata?.historical_orphan === true || item.metadata?.historicalOrphan === true;
             const inboxId = talkInboxId(item, turns);
@@ -584,7 +626,7 @@ export function ForemanCopilotDock({
                 : inboxId
                   ? Object.values(turns).find((candidate) => candidate.id === inboxId)
                   : undefined;
-            const timeline = !human && inboxId ? timelineByInbox.get(inboxId) ?? [] : [];
+            const timeline = inboxId && timelineAnchors.get(inboxId) === item ? timelineByInbox.get(inboxId) ?? [] : [];
             const attachedCards = !human && inboxId ? cardsByInbox.get(inboxId) ?? [] : [];
             const msgRefs = Array.isArray(item.metadata?.references)
               ? (item.metadata.references as Array<{ kind?: string; label?: string; id?: string }>)
@@ -625,9 +667,15 @@ export function ForemanCopilotDock({
                     status: "已输出",
                     at: item.createdAt ?? item.at ?? turn?.lastEventAt ?? turn?.startedAt ?? turn?.queuedAt,
                   };
-                  const outputTimeline = timeline.some((event) => event.kind === "output")
-                    ? mergeTimelineOutput(timeline)
-                    : [...timeline, fallbackOutput];
+                  const onlyEvent = timeline.length === 1 ? timeline[0] : undefined;
+                  // Older servers expose a rolling log window. It can begin in
+                  // the middle of a sentence even when the full reply is available.
+                  let outputTimeline = timeline;
+                  if (usingLogWindow && onlyEvent?.kind === "output" && onlyEvent.body && body.length > onlyEvent.body.length && body.includes(onlyEvent.body)) {
+                    outputTimeline = [{ ...onlyEvent, body }];
+                  } else if (body && !timeline.some((event) => event.kind === "output")) {
+                    outputTimeline = [...timeline, fallbackOutput];
+                  }
                   return (
                     <div className="foreman-timeline">
                       {outputTimeline.map((event) => {
@@ -701,9 +749,8 @@ export function ForemanCopilotDock({
         {openCards
           .filter((card) => {
             const ref = card.sourceRef ?? (typeof card.payload.inbox_id === "string" ? card.payload.inbox_id : undefined);
-            return !ref || !visibleTalk.some((msg) => msg.role !== "user" && msg.role !== "human" && talkInboxId(msg, turns) === ref);
+            return !ref || !timelineAnchors.has(ref);
           })
-          .slice(0, 3)
           .map((card) => (
             <PassiveActionCard
               key={card.id}
