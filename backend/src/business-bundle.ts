@@ -2,6 +2,8 @@ import { canonicalJson, digestBytes } from "./legacy/foundation";
 import type { AsyncBusinessStore } from "./async-db";
 import type { BlobProvider, SecretProvider } from "./providers";
 import { exportAsyncBusinessSystem, exportPortableRegistry, importAsyncBusinessSystem, installPortableRegistry, validatePortableBusinessDocument } from "./async-portability";
+import { readAuthoredProjectSourceArchive } from "./authored-project-source";
+import { portableAuthoredSourceDigests } from "./portable-authored-sources";
 import { createZip, readZip } from "./zip";
 
 export const BUSINESS_BUNDLE_FORMAT = "mao.business-bundle/1" as const;
@@ -145,7 +147,9 @@ export async function exportBusinessBundle(context: BundleContext, targets: read
   const entries = new Map<string, Uint8Array>();
   const systems: BusinessBundleEntry[] = [];
   const blobMap = new Map<string, { digest: string; path: string; size: number }>();
+  const authoredSources = new Set<string>();
   documents.forEach(({ target, document }, index) => {
+    for (const digest of portableAuthoredSourceDigests(document)) authoredSources.add(digest);
     const path = `systems/${String(index + 1).padStart(6, "0")}.json`;
     const bytes = jsonBytes(document);
     if (secretValues.some((secret) => secret && Buffer.from(bytes).includes(Buffer.from(secret, "utf8")))) {
@@ -159,6 +163,7 @@ export async function exportBusinessBundle(context: BundleContext, targets: read
   for (const item of blobMap.values()) {
     const bytes = await context.blob.get(item.digest);
     if (digestBytes(bytes) !== item.digest) throw new Error("CAS blob checksum mismatch");
+    if (authoredSources.has(item.digest)) await readAuthoredProjectSourceArchive(bytes);
     for (const secret of secretValues) {
       if (secret && Buffer.from(bytes).includes(Buffer.from(secret, "utf8"))) throw new Error("business bundle contains a configured secret");
     }
@@ -197,6 +202,14 @@ export async function importBusinessBundle(
     return document;
   });
   const blobSizes = new Map(manifest.blobs.map(({ digest, size }) => [digest, size]));
+  const referenced = new Set(documents.flatMap((document) => [...refs(document)]));
+  if (referenced.size !== blobSizes.size || [...referenced].some((digest) => !blobSizes.has(digest))) {
+    throw new Error("business bundle referenced CAS closure does not match");
+  }
+  const authoredSources = new Set(documents.flatMap((document) => [...portableAuthoredSourceDigests(document)]));
+  for (const { digest, path } of manifest.blobs) {
+    if (authoredSources.has(digest)) await readAuthoredProjectSourceArchive(entries.get(path)!);
+  }
   for (const blob of manifest.blobs) {
     const bytes = entries.get(blob.path);
     if (!bytes) throw new Error("business bundle blob is missing");

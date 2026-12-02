@@ -4,7 +4,9 @@ import { join } from "node:path";
 import { CtlServer, type CtlRequest, type CtlResponse } from "./legacy/factoryctl";
 import { canonicalBytes, digestBytes } from "./legacy/foundation";
 import { parseFactoryLink } from "./factory-links";
-import { parseRepositoryRegistration, type RegisterRepository, type RegisterRepositoryAsync } from "./project-registration";
+import { AuthoredProjectSourceError, parseWorkspaceDirectory } from "./authored-project-source";
+import { parseRepositoryRegistration, type CaptureProjectSource, type CheckoutAuthoredProject, type PublishAuthoredProject, type RegisterAuthoredProject,
+  type RegisterRepository, type RegisterRepositoryAsync } from "./project-registration";
 import { readBusinessGraphInputChanges } from "./business-graph-shadow";
 
 export const foremanMailboxTarget = "/mao/foreman";
@@ -88,10 +90,18 @@ export const foremanMailboxContract = [
   "文件和物料使用引用。",
 ].join(" ");
 
+export const foremanAuthoredProjectContract = [
+  "MAO_FOREMAN_WORKSPACE 是本轮可编写和发布源码的工作区。可用 project.register 传 workspaceDir，把该工作区中的目录登记为项目来源。可附 name、requirements、systemId，扩展仓库可附来源 repoUrl。响应提供 projectId、systemId、sourceId、sourceDigest。",
+  "对已登记项目用 project.source.publish 传 projectId 和 workspaceDir。可用 sourceId 指定要替换的仓库或已归档来源，用 expectedDigest 检查正在修改的版本。发布会保留源码历史。将源码保存到工作区，再提交邮箱请求。",
+  "用 project.source.checkout 传 projectId 和尚未创建的 workspaceDir，把当前归档签出到厂长工作区。可指定 sourceId 和 sourceDigest 查出旧版本。签出后可编辑，再用 project.source.publish 发布。",
+].join(" ");
+
 type FetchBusiness = (request: Request) => Promise<Response>;
 export type ForemanMailboxServices = {
   fetchBusiness: FetchBusiness;
   registerRepository?: RegisterRepository | RegisterRepositoryAsync;
+  registerAuthoredProject?: RegisterAuthoredProject;
+  publishAuthoredProject?: PublishAuthoredProject;
 };
 export type ForemanMailboxMutation = (
   request: { id: string; digest: string },
@@ -105,6 +115,10 @@ type Scope = {
   permissionSignal?: ForemanPermissionSignal | null;
   redactText?: (value: string) => string;
   mutate?: ForemanMailboxMutation;
+  captureProjectSource?: CaptureProjectSource;
+  checkoutAuthoredProject?: CheckoutAuthoredProject;
+  registerAuthoredProject?: RegisterAuthoredProject;
+  publishAuthoredProject?: PublishAuthoredProject;
   onOperation?: (record: { inboxId: string; id: string; op: string; ok: boolean; target?: string; code?: string }) => void;
   readOnly?: boolean;
   resultRunId?: string;
@@ -518,7 +532,8 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
     const systems = new Set(scope.systems);
     const registeredProjects = new Map<string, string>();
     const operations = { ...scope, systems, projectSystem: (id: string) => registeredProjects.get(id) ?? scope.projectSystem(id) };
-    const services = { fetchBusiness, registerRepository };
+    const services = { fetchBusiness, registerRepository, registerAuthoredProject: scope.registerAuthoredProject,
+      publishAuthoredProject: scope.publishAuthoredProject };
     const mutate = (request: CtlRequest, apply: (services: ForemanMailboxServices) => Promise<CtlResponse>) =>
       scope.mutate ? scope.mutate({ id: request.id, digest: digestBytes(canonicalBytes(request)) }, apply) : apply(services);
     let operationCount = 0;
@@ -529,14 +544,23 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
         if (scope.readOnly && op !== "business.run.show") return denied(id, "FOREMAN_MAILBOX_READ_ONLY", "运行结果通知仅允许读取当前运行状态");
         if (op === "project.register") {
           const input = parseRepositoryRegistration(args);
-          if (!registerRepository || !input || (input.systemId !== undefined && !systems.has(input.systemId))) {
-            const failReply = denied(id, "FOREMAN_OPERATION_INVALID", "登记需要合法仓库 URL 或 requirements，指定业务系统时须在当前轮范围内");
+          if (!input || !registerRepository || input.workspaceDir && !scope.captureProjectSource
+            || (input.systemId !== undefined && !systems.has(input.systemId))) {
+            const failReply = denied(id, "FOREMAN_OPERATION_INVALID", "登记需要工作区源码目录、合法仓库 URL 或 requirements，指定业务系统时须在当前轮范围内");
             scope.onOperation?.({ inboxId: scope.inboxId, id, op, ok: false, code: "FOREMAN_OPERATION_INVALID" });
             return failReply;
           }
           const reply = await mutate(command, async (services) => {
-            const result = await services.registerRepository?.(input);
-            return result ? { id, ok: true, result, error: null } : denied(id, "FOREMAN_OPERATION_FAILED", "目标业务系统已不存在");
+            try {
+              const { workspaceDir, ...registration } = input;
+              const result = workspaceDir && scope.captureProjectSource
+                ? await services.registerAuthoredProject?.(registration, await scope.captureProjectSource(workspaceDir, registration.repoUrl))
+                : await services.registerRepository?.(registration);
+              return result ? { id, ok: true, result, error: null } : denied(id, "FOREMAN_OPERATION_FAILED", "无法登记目标业务系统中的项目");
+            } catch (error) {
+              if (error instanceof AuthoredProjectSourceError) return denied(id, "PROJECT_SOURCE_INVALID", error.message);
+              throw error;
+            }
           });
           if (reply.ok && object(reply.result) && typeof reply.result.systemId === "string") {
             systems.add(reply.result.systemId);
@@ -545,6 +569,44 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
           }
           scope.onOperation?.({ inboxId: scope.inboxId, id, op, ok: reply.ok, target: input.repoUrl ?? input.name, code: reply.error?.code });
           return reply;
+        }
+        if (op === "project.source.publish") {
+          const { projectId, sourceId, expectedDigest } = args;
+          const workspaceDir = parseWorkspaceDirectory(args.workspaceDir);
+          if (!scope.captureProjectSource || !projectInScope(projectId, operations) || !workspaceDir
+            || sourceId !== undefined && !identifier(sourceId)
+            || expectedDigest !== undefined && (typeof expectedDigest !== "string" || !/^sha256:[0-9a-f]{64}$/.test(expectedDigest))) {
+            return denied(id, "FOREMAN_OPERATION_INVALID", "发布需要当前轮范围内的项目、工作区源码目录与有效的来源参数");
+          }
+          const reply = await mutate(command, async ({ publishAuthoredProject }) => {
+            try {
+              const snapshot = await scope.captureProjectSource!(workspaceDir);
+              const result = await publishAuthoredProject?.({ projectId, sourceId, expectedDigest }, snapshot);
+              return result ? { id, ok: true, result, error: null } : denied(id, "FOREMAN_OPERATION_FAILED", "目标项目已不存在");
+            } catch (error) {
+              if (error instanceof AuthoredProjectSourceError) return denied(id, "PROJECT_SOURCE_INVALID", error.message);
+              throw error;
+            }
+          });
+          if (reply.ok) operationCount++;
+          scope.onOperation?.({ inboxId: scope.inboxId, id, op, ok: reply.ok, target: projectId, code: reply.error?.code });
+          return reply;
+        }
+        if (op === "project.source.checkout") {
+          const { projectId, sourceId, sourceDigest } = args;
+          const workspaceDir = parseWorkspaceDirectory(args.workspaceDir);
+          if (!scope.checkoutAuthoredProject || !projectInScope(projectId, operations) || !workspaceDir
+            || sourceId !== undefined && !identifier(sourceId)
+            || sourceDigest !== undefined && (typeof sourceDigest !== "string" || !/^sha256:[0-9a-f]{64}$/.test(sourceDigest))) {
+            return denied(id, "FOREMAN_OPERATION_INVALID", "签出需要当前轮范围内的项目、目标工作区目录与有效的来源参数");
+          }
+          try {
+            const result = await scope.checkoutAuthoredProject(projectId, { workspaceDir, sourceId, sourceDigest });
+            return result ? { id, ok: true, result, error: null } : denied(id, "FOREMAN_OPERATION_FAILED", "目标项目已不存在");
+          } catch (error) {
+            if (error instanceof AuthoredProjectSourceError) return denied(id, "PROJECT_SOURCE_INVALID", error.message);
+            throw error;
+          }
         }
         const request = operation(id, op, args, operations);
         if (!request) {

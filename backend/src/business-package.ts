@@ -5,6 +5,7 @@ import { basename, dirname, join, resolve, sep } from "node:path";
 import { FactoryError } from "./legacy/errors";
 import { canonicalJson, digestBytes } from "./legacy/foundation";
 import type { SqliteStore } from "./db";
+import { portableAuthoredSourceDigests, verifyPortableAuthoredSourceFile } from "./portable-authored-sources";
 import type { BlobProvider } from "./providers";
 
 const format = "mao.business-package/1";
@@ -137,6 +138,7 @@ export async function createBusinessPackage(destination: string, document: unkno
     await Bun.write(doc, `${canonicalJson(document)}\n`);
     const description = await inspectPortableFile(doc, secrets);
     const digests = referencedDigests(document);
+    const authoredSources = portableAuthoredSourceDigests(document);
     const blobs: FileDescription[] = [];
     const cas = join(warehouseRoot, "cas");
     const sha256 = join(cas, "sha256");
@@ -157,6 +159,7 @@ export async function createBusinessPackage(destination: string, document: unkno
       }
       const blob = await inspectPortableFile(destination, secrets);
       if (blob.digest !== digest) invalid("CAS digest mismatch");
+      if (authoredSources.has(digest)) await verifyPortableAuthoredSourceFile(destination);
       blobs.push(blob);
     }
     const manifest: BusinessPackage = {
@@ -205,14 +208,17 @@ export async function readBusinessPackage(directory: string) {
   catch { invalid("invalid business JSON"); }
   if (!document || typeof document !== "object" || !("schema" in document) || document.schema !== "mao.business-system/1") invalid("business document schema");
   const closure = referencedDigests(document);
+  const authoredSources = portableAuthoredSourceDigests(document);
   if (canonicalJson(data.blobs.map(({ digest }) => digest)) !== canonicalJson(closure)) invalid("referenced CAS closure");
   if (closure.length) {
     if (kind(join(root, "blobs")) !== "directory") invalid("blob directory");
     const files = readdirSync(join(root, "blobs")).sort();
     if (canonicalJson(files) !== canonicalJson(closure.map((digest) => digest.slice(7)))) invalid("unexpected blob files");
     for (const blob of data.blobs) {
-      const actual = await inspectPortableFile(businessPackageBlob(root, blob.digest));
+      const path = businessPackageBlob(root, blob.digest);
+      const actual = await inspectPortableFile(path);
       if (actual.digest !== blob.digest || actual.size !== blob.size) invalid("blob checksum");
+      if (authoredSources.has(blob.digest)) await verifyPortableAuthoredSourceFile(path);
     }
   }
   return { root, document, blobs: data.blobs, protection: protection as BusinessPackageProtection, isolation: isolation as BusinessPackageIsolation };

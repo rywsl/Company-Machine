@@ -28,6 +28,7 @@ import { prepareProjectSources, type PrepareProjectSources } from "./project-sou
 import { repositoryReference } from "./project-sources";
 import { createMaterialFileStage } from "./material-files";
 import type { RegisterRepository } from "./project-registration";
+import { authoredProjectSourceFormat, authoredProjectSourceReceipt, captureAuthoredProjectSource, checkoutAuthoredProjectSource, type AuthoredProjectSnapshot } from "./authored-project-source";
 import { foremanCredentialAsync } from "./foreman-credentials";
 import { verifyHarness } from "./harness-verification";
 import { OperatorCoordinator, projectCredentialName, type OperatorCoordinatorOptions } from "./operator";
@@ -547,26 +548,32 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     options.runtime && "resolveImage" in options.runtime || !(transport?.spawn || transport?.acpSpawn) ? prepareHarnessImage : undefined;
   const verificationJobs = new Map<string, AbortController>();
   const databasePath = (path: string) => path === ":memory:" ? path : resolve(path);
-  const registerRepository: RegisterRepository = ({ name, repoUrl, requirements, systemId }) => {
+  const registerProject = ({ name, repoUrl, requirements, systemId }: Parameters<RegisterRepository>[0], snapshot?: AuthoredProjectSnapshot) => {
     const recorded = store.db.transaction(() => {
       const system = systemId === undefined
         ? store.createBusinessSystem({ name, metadata: { intake: true } })
         : store.getBusinessSystem(systemId);
       if (!system) return undefined;
-      const project = store.createIntake({ name, repo_url: repoUrl, requirements, business_system_id: system.id });
+      if (snapshot) store.recordIntakeUpload(snapshot.metadata.digest, snapshot.size);
+      const project = store.createIntake({ name, repo_url: snapshot ? undefined : repoUrl, requirements, business_system_id: system.id,
+        portable_sources: snapshot ? [snapshot] : undefined });
       return { system, project };
     }).immediate();
     if (!recorded) return undefined;
     const { system, project } = recorded;
     if (systemId === undefined) events.publish("business-system.created", system);
     events.publish("project.intake.created", publicProject(project));
-    return { projectId: project.id, systemId: system.id };
+    return { projectId: project.id, systemId: system.id, ...authoredProjectSourceReceipt(snapshot ? project.sources[0] : undefined) };
   };
+  const registerRepository: RegisterRepository = (input) => registerProject(input);
   const prepareSources: PrepareProjectSources = (project, sourceOptions) => {
     // Native Windows Harnesses keep repository preparation inside the official
     // process. Container sessions explicitly pass cloneRepositories=false and
     // use the desktop engine's host-path sharing capability.
-    if (process.platform === "win32" && sourceOptions?.cloneRepositories !== false) return Promise.resolve(undefined);
+    if (process.platform === "win32" && sourceOptions?.cloneRepositories !== false) {
+      if (!project.sources.some((source) => source.metadata.format === authoredProjectSourceFormat)) return Promise.resolve(undefined);
+      sourceOptions = { ...sourceOptions, cloneRepositories: false };
+    }
     return prepareProjectSources(project, async (digest) => {
     const uploaded = store.db.query<{ size: number }>("SELECT size FROM intake_uploads WHERE digest=?").get(digest);
     if (uploaded) return { path: await uploads().ensureLocal(digest), size: uploaded.size };
@@ -598,6 +605,19 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     prepareSources: options.foreman?.prepareSources ?? prepareSources,
     foremanWorkspaceRoot: join(storageRoot, "foreman", "workspaces"),
     registerRepository,
+    captureProjectSource: (workspace, directory, container, repoUrl) => captureAuthoredProjectSource(storage.blob, workspace, directory, container, repoUrl),
+    checkoutAuthoredProject: async (workspace, container, id, input) => {
+      const project = store.getProject(id);
+      if (project) return checkoutAuthoredProjectSource(storage.blob, project, workspace, container, input);
+    },
+    registerAuthoredProject: registerProject,
+    publishAuthoredProject: (input, snapshot) => {
+      const published = store.publishAuthoredProjectSource(input, snapshot);
+      if (!published) return;
+      const { event, ...receipt } = published;
+      if (event) events.notifyCommitted(event);
+      return receipt;
+    },
     resumeOperator: (runId, unitRunId) => {
       const key = legacyResumeKey(runId, unitRunId);
       const resume = legacyResumers.get(key);
@@ -617,7 +637,9 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     store, events, materialStage: (target) => target === "native" || supportsContainerMounts() ? createMaterialFileStage(uploads()) : undefined,
     ...options.operator, onProgress: dispatchOperatorRun, ensureRuntime, readSecret: (ref) => storage.secret.get(ref),
     prepareHarnessImage: imagePreparation(options.operator),
-    prepareSources: options.operator?.prepareSources ?? (async (project) => supportsContainerMounts() ? prepareSources(project) : undefined),
+    prepareSources: options.operator?.prepareSources ?? ((project, sourceOptions) =>
+      supportsContainerMounts() || sourceOptions?.native && project.sources.some((source) => source.metadata.format === authoredProjectSourceFormat)
+        ? prepareSources(project, sourceOptions) : Promise.resolve(undefined)),
     onForemanWait: (inboxId) => dispatchForemanIfConfigured(inboxId),
     onForemanSignal: (signal) => {
       const queued = store.enqueueOperatorSignal(signal);

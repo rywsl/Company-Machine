@@ -239,6 +239,7 @@ export function importBusinessSystem(store: SqliteStore, document: Json, validat
   const recordRows = records.map((record) => ({ record, id: allocate(record.id) }));
   const clean: Rewrite = (value) => {
     if (typeof value !== "string") return undefined;
+    if (/^cas:\/\/sha256:[a-f0-9]{64}$/.test(value)) return value;
     const direct = ids.get(value);
     if (direct) return direct;
     const link = /^((?:intake|project|unit|source|record|artifact|material):\/\/)([^/]+)(.*)$/.exec(value);

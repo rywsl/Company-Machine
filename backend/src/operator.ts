@@ -560,7 +560,7 @@ export class OperatorCoordinator {
       // path. Repository cloning is explicitly deferred to the container.
       const needsHostMounts = ownProject?.sources.some((source) => source.kind !== "repo_url") === true;
       if (ownProject && this.options.prepareSources && (!profile.image || needsHostMounts)) {
-        const sourceOptions = profile.image ? { cloneRepositories: false } : undefined;
+        const sourceOptions = profile.image ? { cloneRepositories: false } : { native: true };
         await turn.wait(this.options.prepareSources(ownProject, sourceOptions).then((result) => {
           if (finishing) result?.close();
           else sourceMounts = result;
@@ -663,7 +663,7 @@ export class OperatorCoordinator {
         allowOperatorBridge: startup.network === "bridge",
         egressBaseUrl: profile.baseUrl,
         operatorWritableWorkspace: Boolean(profile.image && materialStage),
-        projectSources: sourceMounts?.mounts,
+        projectSources: profile.image ? sourceMounts?.mounts : undefined,
         operatorSandboxGrant: sandboxGrant,
         operatorSandboxMounts: sandboxMounts,
         platformContractRoot: this.options.platformContractRoot ?? platformContractRoot,

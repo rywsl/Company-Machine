@@ -1,12 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { createApp } from "../src/server";
 import type { OfficialProcess } from "../src/harness";
-import type { ProjectSourceMount } from "../src/project-source-mounts";
+import { prepareProjectSources, type ProjectSourceMount } from "../src/project-source-mounts";
+import { authoredProjectSourceFormat, readAuthoredProjectSourceArchive } from "../src/authored-project-source";
 import { foremanCredential } from "../src/foreman-credentials";
 import { FakeClock } from "../src/legacy/foundation";
 import { openForemanMailbox } from "../src/foreman-mailbox";
@@ -487,6 +488,122 @@ test("registers a repository from a general Foreman turn and uses its new scope"
     expect(app.store.listForemanInbox()).toHaveLength(0);
     expect(app.events.after().filter(({ type }) => type === "foreman.message.queued")).toHaveLength(1);
   } finally { app.stop(); }
+});
+
+test("archives a Foreman directory, publishes a new revision, and mounts the active source", { timeout: 10_000 }, async () => {
+  const storageRoot = mkdtempSync(join(tmpdir(), "mao-authored-source-"));
+  let registration: { projectId: string; systemId: string; sourceId: string; sourceDigest: string } | undefined;
+  const upstream = "https://code.example/team/sample.git";
+  const app = createApp({
+    storageRoot, dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false,
+    runtime: { health: async () => ({ available: true, platform: "linux", executable: "fixture", machine: null, rootless: null }) },
+    foreman: { spawn: async (_argv, options) => {
+      const mailbox = options.foremanMailbox!;
+      const workspace = options.foremanWorkspace!;
+      const source = join(workspace, "example");
+      mkdirSync(join(source, ".git"), { recursive: true });
+      writeFileSync(join(source, ".git", "config"), "checkout metadata");
+      writeFileSync(join(source, ".env"), "fixture private data");
+      writeFileSync(join(source, ".env.example"), "EXAMPLE=");
+      writeFileSync(join(source, "main.ts"), "export const value = 1");
+      expect(await askMailbox(mailbox, 1, "project.register", { workspaceDir: "/workspace/../.home" })).toMatchObject({
+        ok: false, error: { code: "PROJECT_SOURCE_INVALID" },
+      });
+      const params = { workspaceDir: "/workspace/example", repoUrl: upstream };
+      const created = await askMailbox(mailbox, 2, "project.register", params);
+      expect(created.ok).toBe(true);
+      expect(await askMailbox(mailbox, 2, "project.register", params)).toEqual(created);
+      registration = created.result as NonNullable<typeof registration>;
+      const { projectId, sourceId, sourceDigest } = registration;
+      writeFileSync(join(source, "main.ts"), "export const value = 2");
+      expect(await askMailbox(mailbox, 3, "project.source.publish", {
+        projectId, sourceId, workspaceDir: "example", expectedDigest: sourceDigest,
+      })).toMatchObject({ ok: true, result: { projectId, sourceId } });
+      expect(await askMailbox(mailbox, 4, "project.source.publish", {
+        projectId, sourceId, workspaceDir: "example", expectedDigest: sourceDigest,
+      })).toMatchObject({ ok: false, error: { code: "PROJECT_SOURCE_INVALID" } });
+      return fakeProcess([JSON.stringify({ type: "result", text: "源码已登记与更新" })]);
+    } },
+  });
+  try {
+    app.store.saveHarnessProfile({
+      runtime: "claude-code", role: "foreman", baseUrl: "", model: "fixture", mode: "session",
+      image: "registry.example/foreman@sha256:" + "a".repeat(64),
+    });
+    const talk = await app.fetch(new Request("http://localhost/api/v1/talk", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: "登记我的源码" }),
+    }));
+    expect(talk.status).toBe(201);
+    const [envelope] = app.store.listForemanInbox();
+    await app.foreman.dispatch(envelope.id);
+    if (!registration) throw new Error("Missing project registration");
+    const project = app.store.getProject(registration.projectId)!;
+    expect(project.sources).toHaveLength(1);
+    expect(project.sources[0]).toMatchObject({
+      id: registration.sourceId, kind: "uploaded_file", metadata: {
+        format: authoredProjectSourceFormat, upstream, revisions: [`cas://${registration.sourceDigest}`],
+      },
+    });
+    const archived = await readAuthoredProjectSourceArchive(await app.storage.blob.get(registration.sourceDigest));
+    expect([...archived.keys()].sort()).toEqual([".env.example", "main.ts"]);
+    expect(new TextDecoder().decode(archived.get("main.ts"))).toBe("export const value = 1");
+    const prepared = await prepareProjectSources(project, async (digest) => ({
+      path: app.storage.blob.blobPath(digest), size: (await app.storage.blob.head(digest))!.size,
+    }), [storageRoot], { cloneRepositories: false, strict: true });
+    try {
+      expect(await Bun.file(join(prepared.mounts[0].source, "main.ts")).text()).toBe("export const value = 2");
+      expect(prepared.facts[0].source_digest).not.toBe(registration.sourceDigest);
+    } finally { prepared.close(); }
+  } finally { app.stop(); rmSync(storageRoot, { recursive: true, force: true }); }
+});
+
+test("publishes a modified repository from an async Foreman turn and checks it out for editing", { timeout: 10_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-authored-"));
+  const upstream = "https://code.example/team/upstream.git";
+  let projectId: string;
+  let sourceId: string;
+  const app = createAsyncApp({
+    root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" },
+    ensureRuntime: async () => {},
+    spawn: async (_argv, options) => {
+      const mailbox = options.foremanMailbox!;
+      const workspace = options.foremanWorkspace!;
+      const checkout = join(workspace, "modified");
+      mkdirSync(checkout);
+      writeFileSync(join(checkout, "board.ts"), "export const board = []");
+      const args = { projectId, sourceId, workspaceDir: "/workspace/modified" };
+      const published = await askMailbox(mailbox, 1, "project.source.publish", args);
+      expect(published).toMatchObject({ ok: true, result: { projectId, sourceId } });
+      const { sourceDigest } = published.result as { sourceDigest: string };
+      expect(await askMailbox(mailbox, 2, "project.source.checkout", {
+        projectId, sourceId, workspaceDir: "next",
+      })).toMatchObject({ ok: true, result: { sourceId, sourceDigest, workspaceDir: "next" } });
+      expect(await Bun.file(join(workspace, "next", "board.ts")).text()).toBe("export const board = []");
+      return fakeProcess([JSON.stringify({ type: "result", result: "已归档并取回更新" })]);
+    },
+  });
+  try {
+    const store = await app.store;
+    const onboarded = (await store.onboardProject({ name: "Upstream", repoUrl: upstream }, false))!;
+    projectId = onboarded.project.id;
+    sourceId = onboarded.project.sources[0].id;
+    await store.saveHarnessProfile({
+      role: "foreman", runtime: "claude-code", model: "fixture", image: "registry.example/fixture@sha256:" + "a".repeat(64),
+    });
+    const { envelope } = await store.enqueueForemanTalk({
+      body: "扩展这个仓库", metadata: { project_id: projectId, business_system_id: onboarded.project.businessSystemId },
+    });
+    await app.recoverQueuedWork();
+    for (let attempt = 0; attempt < 150 && (await store.getForemanMessage(envelope.id))?.status !== "done"; attempt++) {
+      await new Promise((done) => setTimeout(done, 20));
+    }
+    expect((await store.getForemanMessage(envelope.id))?.status).toBe("done");
+    const sources = await store.listProjectSources(projectId);
+    expect(sources).toHaveLength(1);
+    expect(sources[0]).toMatchObject({
+      id: sourceId, kind: "uploaded_file", metadata: { format: authoredProjectSourceFormat, upstream },
+    });
+  } finally { await app.shutdown(); rmSync(root, { recursive: true, force: true }); }
 });
 
 test("registers a requirements-only project without inventing a repository", async () => {

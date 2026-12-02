@@ -151,6 +151,8 @@ Operator 详情可以展示负责的项目或目标、Harness、输入输出契�
 
 纯文本项目可以通过厂长邮箱 `project.register` 的 `requirements` 或本机 `project register --requirements` 登记。纠正误登记的仓库时，项目 PATCH 接受 `sources: [{ id, remove: true }]`，解除最后一个仓库来源时须提供或保留有效文本需求。控制面在同一事务中记录 `project.source.detached`。重试该项目已有的 Machine 来源请求时，控制面核验当前来源与需求，恢复原运行中的工位。
 
+厂长可通过 `project.register` 的 `workspaceDir` 将 `MAO_FOREMAN_WORKSPACE` 中的项目目录登记为版本化来源。扩展已登记的仓库或更新自编项目时，使用 `project.source.publish`，提供 `projectId` 和 `workspaceDir`，用 `sourceId` 选择来源，用 `expectedDigest` 检查当前版本。发布保留来源 ID、上游仓库地址和历史归档。使用 `project.source.checkout` 可将当前或指定历史版本签出到厂长工作区的新子目录，编辑后可再次发布。Machine 激活时验证归档及其摘要。容器 Operator 从 `/mao/sources/<序号>` 读取，原生 Operator 通过本轮的 `folder` 来源事实读取。业务包包含当前版本和历史归档。
+
 本地同步服务和异步服务均通过 `/api/v1/business-systems/:id/graph/releases` 提供编排草案、发布历史及回滚。保存草案后，生效图和运行计划继续使用当前发布版本。发布拒绝基线已变化的草案。回滚从历史发布创建一个新生效版本，之后建立的运行冻结新版本的工位和依赖。具有整个业务系统读取权限的用户可以查询发布历史，管理员、Foreman 和具有整个业务系统权限的 Operator 可以保存草案、发布并回滚。可移植业务文档包含生效图。导入后的发布历史从新环境的本地版本开始。
 
 编排版本列表返回 `canEdit`，表示当前用户可以保存和发布草案。可编辑用户选择「在画布编辑连接」后，可以从已有节点拖出依赖连接，也可以拖动已有连接的任一端点来修改起点或终点。新连接默认使用物料类型，重连保留原连接的类型和条件标注。画布拒绝导致循环或重复的连接。返回版本面板后，用户可以检查变化、保存草案并发布。只读用户可查看版本，工厂总览和 Registry 产线保留浏览模式。

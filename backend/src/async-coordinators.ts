@@ -8,13 +8,14 @@ import type { Artifact, BusinessUnit, UnitRun } from "./models";
 import { operatorRecordType, projectCredentialName } from "./operator";
 import { operatorContainerNetwork, operatorHarnessMismatch } from "./operator-binding";
 import { projectSourceFacts } from "./project-sources";
+import { authoredProjectSourceFormat } from "./authored-project-source";
 import { materialOutputRoot, type createMaterialFileStage, type StagedMaterialFile } from "./material-files";
-import { openForemanMailbox, foremanMailboxContract, foremanPermissionSignalQuery, type ForemanMailboxMutation, type ForemanPermissionSignal } from "./foreman-mailbox";
+import { openForemanMailbox, foremanAuthoredProjectContract, foremanMailboxContract, foremanPermissionSignalQuery, type ForemanMailboxMutation, type ForemanPermissionSignal } from "./foreman-mailbox";
 import { isOfflineObjectiveProfile } from "./objective-discovery";
 import { getActivePlatformSettings } from "./platform-settings";
 import { promptText } from "./prompt-catalog";
 import { foremanActionContext } from "./foreman-action-context";
-import type { RegisterRepositoryAsync } from "./project-registration";
+import type { CaptureProjectSource, CheckoutAuthoredProject, PublishAuthoredProject, RegisterAuthoredProject, RegisterRepositoryAsync } from "./project-registration";
 import { adoptForemanCheckouts, verifyForemanProjectSources, type PrepareProjectSources, type PreparedProjectSources } from "./project-source-mounts";
 import { requirementsOnlySourceReady } from "./project-sources";
 import { currentProjectSourceWait } from "./foreman-action-retry";
@@ -56,6 +57,10 @@ export interface AsyncCoordinatorOptions {
   objectiveWorkEnabled?: () => boolean;
   commitObjectivePlan?: (claim: { inboxId: string; cycleId: string; claimToken: string }, input: unknown, foremanProfileDigest: string) => Promise<{ state: string; plan_asset: string | null }>;
   registerRepository?: RegisterRepositoryAsync;
+  captureProjectSource?: (workspace: string, directory: string, container: boolean, repoUrl?: string) => ReturnType<CaptureProjectSource>;
+  checkoutAuthoredProject?: (workspace: string, container: boolean, ...input: Parameters<CheckoutAuthoredProject>) => ReturnType<CheckoutAuthoredProject>;
+  registerAuthoredProject?: RegisterAuthoredProject;
+  publishAuthoredProject?: PublishAuthoredProject;
   prepareSources?: PrepareProjectSources;
   foremanWorkspaceRoot?: string;
   factoryRoot?: string;
@@ -416,6 +421,11 @@ export class AsyncForemanCoordinator {
       const { definition, transport } = transportFor(profile, this.options.spawn, this.options.acpSpawn, turn);
       credential = await foremanCredentialAsync({ role: "foreman", runtime: profile.runtime, baseUrl: profile.base_url ?? "", secretRef: execution.credentialRef }, this.options.readSecret);
       const redactor = new ForemanReplyRedactor(credential?.value);
+      const workspaceKey = (value: string) => value.replace(/[^A-Za-z0-9_.-]/g, "_");
+      const workspace = this.options.foremanWorkspaceRoot && (profile.image || this.options.captureProjectSource)
+        ? join(this.options.foremanWorkspaceRoot, workspaceKey(profile.id), workspaceKey(projectId ?? "general"))
+        : undefined;
+      if (workspace) mkdirSync(workspace, { recursive: true });
       if (this.options.foremanFetch) {
         const systems = new Set(systemId ? [systemId] : projectId ? [] : (await this.options.store.listBusinessSystems()).map(({ id }) => id));
         const register = this.options.registerRepository;
@@ -429,6 +439,12 @@ export class AsyncForemanCoordinator {
           {
             inboxId: id, systems, projectId, permissionSignal, projectSystem: (id) => projectSystem.get(id),
             redactText: (text) => redactForemanText(text, credential?.value),
+            captureProjectSource: workspace && this.options.captureProjectSource
+              ? (directory, repoUrl) => this.options.captureProjectSource!(workspace, directory, Boolean(profile.image), repoUrl) : undefined,
+            checkoutAuthoredProject: workspace && this.options.checkoutAuthoredProject
+              ? this.options.checkoutAuthoredProject.bind(undefined, workspace, Boolean(profile.image)) : undefined,
+            registerAuthoredProject: this.options.registerAuthoredProject,
+            publishAuthoredProject: this.options.publishAuthoredProject,
             mutate: this.options.foremanMutation?.bind(undefined, id, claimToken),
             readOnly: readOnlyResult,
             resultRunId: readOnlyResult && typeof message?.metadata.run_id === "string" ? message.metadata.run_id : undefined,
@@ -445,11 +461,6 @@ export class AsyncForemanCoordinator {
       const ephemeralKimiSession = definition.id === "kimi-code" && Boolean(credential?.value && providerBase);
       persistentSession = !ephemeralKimiSession && definition.supportsResume;
       resumeId = persistentSession ? execution.resumeId : undefined;
-      const workspaceKey = (value: string) => value.replace(/[^A-Za-z0-9_.-]/g, "_");
-      const workspace = profile.image && this.options.foremanWorkspaceRoot
-        ? join(this.options.foremanWorkspaceRoot, workspaceKey(profile.id), workspaceKey(projectId ?? "general"))
-        : undefined;
-      if (workspace) mkdirSync(workspace, { recursive: true });
       const foremanHome = profile.image && this.options.foremanWorkspaceRoot
         ? join(this.options.foremanWorkspaceRoot, workspaceKey(profile.id), ".home")
         : undefined;
@@ -476,7 +487,8 @@ export class AsyncForemanCoordinator {
         task,
         contract: readOnlyResult
           ? promptText(locale, "foreman.readOnlyContract")
-          : promptText(locale, "foreman.contract") + " " + promptText(locale, "foreman.diagnosis") + (mailbox ? ` ${foremanMailboxContract}` : ""),
+          : promptText(locale, "foreman.contract") + " " + promptText(locale, "foreman.diagnosis") + (mailbox ? ` ${foremanMailboxContract}` : "")
+            + (mailbox && workspace && this.options.captureProjectSource ? ` ${foremanAuthoredProjectContract}` : ""),
         model: profileText(profile, "model", ""),
         requireModelSelection: Boolean(profile.model),
         thinkingEffort: profileText(profile, "thinking_effort", "max"),
@@ -487,9 +499,10 @@ export class AsyncForemanCoordinator {
         network: foremanContainerNetwork(profile.image, profile.network),
         egressBaseUrl: typeof profile.base_url === "string" ? profile.base_url : undefined,
         trustedForeman: Boolean(profile.image),
-        foremanWorkspace: workspace,
+        foremanWorkspace: profile.image ? workspace : undefined,
         foremanHome,
-        env: { ...(credential ? { [credential.variable]: credential.value } : {}), ...harnessEndpointEnv(definition, providerBase) },
+        env: { ...(credential ? { [credential.variable]: credential.value } : {}), ...harnessEndpointEnv(definition, providerBase),
+          ...(workspace ? { MAO_FOREMAN_WORKSPACE: profile.image ? "/workspace" : workspace } : {}) },
         foremanMailbox: mailbox?.root,
         resumeId: attemptResumeId,
         requireSessionResume: requireResume || Boolean(recovering && attemptResumeId),
@@ -537,7 +550,7 @@ export class AsyncForemanCoordinator {
         const project = await store.getProject(projectId);
         if (project && project.businessSystemId === systemId) {
           const declared = { ...project, sources: await store.listProjectSources(project.id) };
-          if (workspace && this.options.factoryRoot) {
+          if (profile.image && workspace && this.options.factoryRoot) {
             for (const source of adoptForemanCheckouts(declared, workspace, this.options.factoryRoot)) {
               await store.appendEvent("foreman.source.adopted", source);
             }
@@ -816,8 +829,8 @@ export class AsyncOperatorCoordinator {
         }
       }
       const sources = await store.listProjectSources(projectId);
-      if (profile.image && sources.length) {
-        sourceMounts = await this.options.prepareSources?.({ ...project, sources }, { strict: true, cloneRepositories: false });
+      if (profile.image ? sources.length : sources.some((source) => source.metadata.format === authoredProjectSourceFormat)) {
+        sourceMounts = await this.options.prepareSources?.({ ...project, sources }, { strict: Boolean(profile.image), cloneRepositories: false, native: !profile.image });
         if (!sourceMounts) throw new Error("project-source-unavailable");
       }
       const sandboxGrant = sandboxGrantFromRevision(revision);
@@ -888,7 +901,7 @@ export class AsyncOperatorCoordinator {
         egressBaseUrl: profile.base_url,
         operatorWritableWorkspace: Boolean(profile.image && stage),
         env: { ...credentials, ...harnessEndpointEnv(definition, profile.base_url ?? "") },
-        projectSources: sourceMounts?.mounts,
+        projectSources: profile.image ? sourceMounts?.mounts : undefined,
         operatorSandboxGrant: sandboxGrant,
         operatorSandboxMounts: sandboxMounts,
         materialFiles: stage ? { outputDirectory: stage.outputDirectory, inputs: mounted?.mounts ?? [] } : undefined,

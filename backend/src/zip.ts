@@ -76,14 +76,32 @@ export async function createZip(entries: ReadonlyMap<string, Uint8Array>): Promi
   return concat([...local, centralBytes, end]);
 }
 
-async function inflate(bytes: Uint8Array): Promise<Uint8Array> {
+async function inflate(bytes: Uint8Array, expectedSize: number): Promise<Uint8Array> {
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
   const stream = new Blob([copy.buffer]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
-  return new Uint8Array(await new Response(stream).arrayBuffer());
+  const reader = stream.getReader();
+  const content = new Uint8Array(expectedSize);
+  let offset = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (offset + value.byteLength > expectedSize) {
+        await reader.cancel().catch(() => undefined);
+        throw new Error("ZIP entry exceeds declared size");
+      }
+      content.set(value, offset);
+      offset += value.byteLength;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  if (offset !== expectedSize) throw new Error("ZIP entry checksum mismatch");
+  return content;
 }
 
-export async function readZip(bytes: Uint8Array, maxSize = 64 * 1024 * 1024): Promise<Map<string, Uint8Array>> {
+export async function readZip(bytes: Uint8Array, maxSize = 64 * 1024 * 1024, options: { storedOnly?: boolean } = {}): Promise<Map<string, Uint8Array>> {
   if (bytes.byteLength > maxSize) throw new Error("ZIP is too large");
   const start = Math.max(0, bytes.byteLength - 65_557);
   let end = -1;
@@ -113,7 +131,8 @@ export async function readZip(bytes: Uint8Array, maxSize = 64 * 1024 * 1024): Pr
     const localOffset = read32(bytes, offset + 42);
     const name = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(offset + 46, offset + 46 + nameSize));
     safeName(name);
-    if (output.has(name) || (flags & 1) !== 0 || (flags & 8) !== 0 || method !== 0 && method !== 8) throw new Error("ZIP entry is unsupported");
+    if (output.has(name) || (flags & 1) !== 0 || (flags & 8) !== 0 || method !== 0 && (method !== 8 || options.storedOnly)) throw new Error("ZIP entry is unsupported");
+    if (uncompressedSize > maxSize - totalSize) throw new Error("ZIP expanded content is too large");
     if (localOffset + 30 > bytes.byteLength || read32(bytes, localOffset) !== LOCAL_FILE) throw new Error("ZIP local entry is invalid");
     const localNameSize = read16(bytes, localOffset + 26);
     const localExtraSize = read16(bytes, localOffset + 28);
@@ -124,10 +143,9 @@ export async function readZip(bytes: Uint8Array, maxSize = 64 * 1024 * 1024): Pr
     const dataStart = localOffset + 30 + localNameSize + localExtraSize;
     if (dataStart + compressedSize > bytes.byteLength) throw new Error("ZIP entry exceeds archive");
     const compressed = bytes.subarray(dataStart, dataStart + compressedSize);
-    const content = method === 0 ? new Uint8Array(compressed) : await inflate(compressed);
+    const content = method === 0 ? new Uint8Array(compressed) : await inflate(compressed, uncompressedSize);
     if (content.byteLength !== uncompressedSize || crc32(content) !== checksum) throw new Error("ZIP entry checksum mismatch");
     totalSize += content.byteLength;
-    if (totalSize > maxSize) throw new Error("ZIP expanded content is too large");
     output.set(name, content);
     offset += 46 + nameSize + extraSize + commentSize;
   }

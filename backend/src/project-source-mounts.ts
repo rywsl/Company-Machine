@@ -1,7 +1,9 @@
 import { chmodSync, existsSync, lstatSync, mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs";
-import { copyFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { authoredProjectSourceFormat, extractAuthoredProjectSource, maxAuthoredProjectSourceSize, readAuthoredProjectSourceArchive } from "./authored-project-source";
+import { digestBytes } from "./legacy/foundation";
 import type { Project } from "./models";
 import { projectSourceFacts, repositoryReference, requirementsOnlySourceReady } from "./project-sources";
 import { runCommand } from "../runtime/podman";
@@ -44,6 +46,8 @@ function sourceFolder(folder: string, protectedPaths: readonly string[]): string
 }
 
 export interface PrepareProjectSourcesOptions {
+  /** Give a native Operator the host-local extracted directory for authored sources. */
+  native?: boolean;
   /**
    * Machine activation only validates the registered source. The Operator
    * preparation path keeps its historical checkout behavior by default.
@@ -69,7 +73,7 @@ export async function prepareProjectSources(
   const protectedRoots = [...protectedPaths.filter((path) => path !== ":memory:").map((path) => {
     try { return realpathSync(path); } catch { return resolve(path); }
   }), ...(process.platform === "linux" ? ["/dev", "/proc", "/sys"] : [])];
-  const facts = projectSourceFacts(project, false);
+  const facts = projectSourceFacts(project, options.native ?? false);
   const git = resolveGitExecutable();
   const mounts: ProjectSourceMount[] = [];
   let staging: string | undefined;
@@ -91,13 +95,25 @@ export async function prepareProjectSources(
           if (candidate) {
             const info = lstatSync(candidate);
             if (info.isFile() && info.size === blob.size) {
-              hostPath = candidate;
-              if ((info.mode & 0o004) === 0) {
+              if (source.metadata.format === authoredProjectSourceFormat) {
+                if (info.size > maxAuthoredProjectSourceSize) throw new Error("project-source-unavailable");
+                const bytes = await readFile(candidate);
+                if (digestBytes(bytes) !== digest) throw new Error("project-source-unavailable");
+                const files = await readAuthoredProjectSourceArchive(bytes).catch(() => {
+                  throw new Error("project-source-unavailable");
+                });
+                staging ??= mkdtempSync(join(tmpdir(), "mao-source-"));
+                hostPath = join(staging, String(index));
+                await mkdir(hostPath, { mode: 0o755 });
+                await extractAuthoredProjectSource(files, hostPath);
+                facts[offset] = { ...facts[offset], source_digest: digest,
+                  source_revision: digest, checkout: `intake://${project.id}/${source.id}` };
+              } else if ((info.mode & 0o004) === 0) {
                 staging ??= mkdtempSync(join(tmpdir(), "mao-source-"));
                 hostPath = join(staging, String(index));
                 await copyFile(candidate, hostPath);
                 chmodSync(hostPath, 0o644);
-              }
+              } else hostPath = candidate;
             }
           }
         }
@@ -146,15 +162,20 @@ export async function prepareProjectSources(
       } else if (strict) {
         throw new Error("project-source-unavailable");
       } else continue;
-      if (strict && source.kind !== "repo_url" && !hostPath) throw new Error("project-source-unavailable");
+      if ((strict && source.kind !== "repo_url" || options.native && source.metadata.format === authoredProjectSourceFormat) && !hostPath) {
+        throw new Error("project-source-unavailable");
+      }
       if (hostPath) mounts.push({ source: hostPath, index });
     }
-    const mounted = new Set(mounts.map(({ index }) => index));
+    const mounted = new Map(mounts.map(({ index, source }) => [index, source]));
     return {
       mounts, close,
-      facts: facts.map((fact, offset) => ({
-        ...fact, ...(mounted.has(offset + 1) ? { containerPath: projectSourceRoot + "/" + (offset + 1) } : {}),
-      })),
+      facts: facts.map((fact, offset) => {
+        const path = mounted.get(offset + 1);
+        if (!path) return fact;
+        if (!options.native) return { ...fact, containerPath: projectSourceRoot + "/" + (offset + 1) };
+        return project.sources[offset].metadata.format === authoredProjectSourceFormat ? { ...fact, folder: path } : fact;
+      }),
     };
   } catch (error) {
     close();
