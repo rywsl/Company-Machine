@@ -1,9 +1,12 @@
 import type {
   AssetPageData,
+  AssetRecord,
   Bootstrap,
   BusinessBundleInstallation,
   BusinessBundleTarget,
   BusinessRun,
+  BusinessRunMode,
+  BusinessRunParameterValue,
   BusinessRunSummary,
   BusinessSystemDetail,
   ConstitutionValidationResult,
@@ -28,6 +31,7 @@ import type {
   OperatorBindingView,
   PlatformSettings,
   ProjectSourceDetails,
+  RunInputCandidate,
   SecretRecord,
   StreamEvent,
   TalkMessage,
@@ -117,6 +121,7 @@ export const updateBusinessSystemControl = (systemId: string, patch: { status?: 
     body: JSON.stringify(patch),
   });
 export const getTalk = (scope?: WebScope, signal?: AbortSignal) => api<TalkMessage[]>(`/api/web/talk?limit=80${scopeQuery(scope)}`, { signal });
+
 export const PAGE_SIZE = 50;
 export type CursorDirection = "older" | "newer";
 export const getAssetsPage = (options: {
@@ -341,9 +346,10 @@ export async function getBusinessRuns(systemId: string, signal?: AbortSignal): P
   const result = await api<BusinessRunSummary[] | { items: BusinessRunSummary[] }>(`/api/v1/business-systems/${encodeURIComponent(systemId)}/runs`, { signal });
   return Array.isArray(result) ? result : result.items;
 }
+export const getRunInputCandidates = (systemId: string, signal?: AbortSignal) =>
+  api<{ items: RunInputCandidate[]; raw_inputs: AssetRecord[] }>(`/api/v1/business-systems/${encodeURIComponent(systemId)}/run-input-candidates`, { signal });
 export const getBusinessRun = (runId: string, signal?: AbortSignal) =>
   api<BusinessRun>(`/api/v1/runs/${encodeURIComponent(runId)}`, { signal });
-
 async function downloadFile(path: string, name: string, fallback: string, showServerError = false): Promise<void> {
   const target = new URL(path, window.location.origin);
   if (target.origin !== window.location.origin) throw new Error("文件下载地址无效");
@@ -474,11 +480,22 @@ export const acceptBusinessPackage = (systemId: string, bindings: { registry_roo
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(bindings),
   });
 
-export const createBusinessRun = (systemId: string, inputs: string[] = []) =>
+export const createBusinessRun = (systemId: string, options: {
+  mode: BusinessRunMode;
+  rawInputs?: string[];
+  upstreamInputs?: string[];
+  parameters?: Record<string, BusinessRunParameterValue>;
+}) =>
   api<BusinessRun>(`/api/v1/business-systems/${encodeURIComponent(systemId)}/runs`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ trigger: "web", inputs }),
+    body: JSON.stringify({
+      trigger: "web",
+      mode: options.mode,
+      parameters: options.parameters,
+      raw_inputs: options.rawInputs,
+      upstream_inputs: options.upstreamInputs,
+    }),
   });
 
 export const dispatchBusinessRun = (runId: string) =>
@@ -520,8 +537,8 @@ export const requestProjectSecret = (payload: { project_id: string; name: string
     body: JSON.stringify(payload),
   });
 
-export const putProjectSecret = (request_id: string, value: string) => api<{ request_id: string; state: string }>(`/api/v1/secrets/requests/${encodeURIComponent(request_id)}/value`, {
-  method: "POST",
+export const putProjectSecret = (request_id: string, value: string, replace = false) => api<{ request_id: string; state: string; restarted_units?: number }>(`/api/v1/secrets/requests/${encodeURIComponent(request_id)}/value`, {
+  method: replace ? "PUT" : "POST",
   headers: { "Content-Type": "application/json" },
   body: JSON.stringify({ value }),
 });
