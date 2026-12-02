@@ -41,7 +41,9 @@ Delivery Webhook 的订阅、投递状态和重试记录通过 Repository 参数
 
 Bun 工位及回执核验从冻结 Registry 读取策略，并从工厂的 `egress/profiles.json` 读取命名档案。沙箱会收到对应的网络模式和可选出网计划。Linux 宿主上的 rootless Podman 和 Kiri Unix 套接字模式执行 Registry 出网计划。部署方通过 `MAO_EGRESS_RELAY_IMAGE` 指定本地已安装、含 Bun 的可信固定镜像。运行时启动无网络的转发容器并确认它能访问作业专用的代理，然后让工作负载只加入该转发容器的网络命名空间。LocalProvider 通过注入式回环代理测试这一策略路径。
 
-容器化厂长及 Operator 的官方 Harness profile 同样通过隔离代理出网。允许列表包含该 profile 的显式 Base URL 主机和部署设置 `MAO_HARNESS_EGRESS_HOSTS` 中以逗号分隔的精确域名。使用官方 Harness 默认地址时，由部署方列出相关端点。缺少允许列表、可信镜像，或转发容器与套接字未就绪时，运行时拒绝启动。
+普通业务 Operator 的容器默认使用桥接网络，可直接连接模型服务。Operator 复用厂长的模型配置时仍以 Operator 身份运行。显式选择离线（`none`）或受控中继（`egress`）的配置继续生效，生效的工位网络授权优先。
+
+选择 `egress` 的官方 Harness 通过隔离代理出网。允许列表包含该 profile 的显式 Base URL 主机和部署设置 `MAO_HARNESS_EGRESS_HOSTS` 中以逗号分隔的精确域名。使用官方 Harness 默认地址时，由部署方列出相关端点。缺少允许列表、可信镜像，或转发容器与套接字未就绪时，受控中继模式拒绝启动。
 
 `backend/src/legacy/egress.ts` 的 `compileEgress(snapshot, station, profiles)` 从工位绑定的 Policy 编译不可变的 `EgressPlan`。计划携带完整工位键、策略键、网络选项、主机和 HTTP 方法允许列表，以及按需审批和监控元数据。只有显式的 `from-machine` 才从 Machine 的同级配置取值。命名档案由调用方提供。空的主机列表得到零条规则，空的方法列表拒绝全部方法。
 

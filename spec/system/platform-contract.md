@@ -24,6 +24,8 @@ Operator 的活动 Runtime Revision 可以附带 Foreman 确认的 sandbox grant
 
 权限阻塞使用 `business.permission.grant` mailbox 操作或 `factory business permission-grant` CLI。该操作把 grant、revision、control、等待恢复和审计写入同一授权闭环。
 
+退回补充或拒绝时，厂长在原申请的邮箱轮次使用 `business.permission.respond`。操作须提供 `systemId`、`runId`、`unitRunId`、`signalId`、`decision`（`revise` 或 `denied`）、具体的 `reason` 和 `nextStep`。Operator 在同一工位再次执行时，从任务上下文或脚本输入的 `permissionFeedback` 读取决定和下一步，并按实际生效的 Runtime Revision 执行。
+
 Revision 保持 Machine 或 Operator 的业务节点身份不变。运行时控制记录目标、原因、范围和状态，restart 应用时终止目标 UnitRun 或 Machine attempt，平台重新派发失败运行。风险操作进入事件审计，不创建额外的人机审批队列。
 
 ## 1. 目的与范围

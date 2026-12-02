@@ -177,7 +177,44 @@ test("an approved Operator permission request commits a revision and resumes the
     expect(granted).toMatchObject({ status: "applied", dispatchRunIds: [run.id], permissionGrant: { signalId: requested.signal.id } });
     expect(await store.getUnitRun(run.id, unitRun.id)).toMatchObject({ status: "queued", error: undefined, sessionId: undefined });
     expect((await store.listOperatorSignals(system.id)).find((item) => item.id === requested.signal.id)).toMatchObject({ status: "resolved" });
+    expect(await store.getActionReceipt(`action:${requested.signal.id}`)).toMatchObject({ outcome: "applied" });
+    expect(await store.getOperatorPermissionFeedback(unitRun.id)).toMatchObject([{ signalId: requested.signal.id, decision: "granted", grant: { sourceWrite: true } }]);
     expect((await store.eventsAfter()).some(({ type, data }) => type === "operator.permission.granted" && (data as any).signalId === requested.signal.id)).toBe(true);
     expect(await store.grantOperatorPermission({ businessSystemId: system.id, targetId: operator.id, signalId: requested.signal.id, grant: { sourceWrite: true, network: "egress" } })).toMatchObject({ permissionGrant: { id: granted.permissionGrant.id }, revision: { id: granted.revision.id } });
+  } finally { await store.close(); }
+});
+
+test("returns a scoped decision to a paused Operator and fences replay and an identical request", async () => {
+  const { store, system, project } = await factory();
+  const operator = await store.createBusinessUnit({ id: "respond-operator", businessSystemId: system.id, projectId: project.id, kind: "operator", name: "Operator", status: "ready", metadata: {} });
+  try {
+    const run = await store.createBusinessRun({ businessSystemId: system.id });
+    const unitRun = (await store.listUnitRuns(run.id)).find(({ unitId }) => unitId === operator.id)!;
+    await store.claimUnitRun(run.id, operator.id, "first-claim");
+    const request = {
+      runId: run.id, unitRunId: unitRun.id, unitId: operator.id, businessSystemId: system.id, projectId: project.id,
+      kind: "permission_request", severity: "blocking", summary: "请求写入项目来源", source: "harness", requiresAction: true,
+      permission_request: { runAs: "root", sourceWrite: true },
+    };
+    const { signal, envelope } = await store.recordOperatorSignalAndWake(request, "first-claim", "waiting-foreman-action");
+    await store.claimForemanMessage(envelope!.id, "decision-claim");
+    const response = {
+      businessSystemId: system.id, runId: run.id, unitRunId: unitRun.id, signalId: String(signal.id), inboxId: envelope!.id,
+      decision: "denied" as const, reason: "只需要写工作区，token=not-for-operator", nextStep: "在工作区生成文件。",
+    };
+    expect(await store.respondToOperatorPermission({ ...response, inboxId: "unknown-inbox" })).toBeUndefined();
+    expect(await store.respondToOperatorPermission(response)).toMatchObject({ runId: run.id, unitRunId: unitRun.id, resumed: true });
+    expect(await store.respondToOperatorPermission(response)).toBeUndefined();
+    await store.replyForemanMessage(envelope!.id, "对话结束。", {}, "decision-claim", "applied");
+    expect(await store.getOperatorPermissionFeedback(unitRun.id)).toEqual([{
+      signalId: signal.id, decision: "denied", reason: "只需要写工作区，token=[REDACTED]", nextStep: "在工作区生成文件。",
+      requestedGrant: { runAs: "root", sourceWrite: true },
+    }]);
+    await store.claimUnitRun(run.id, operator.id, "next-claim");
+    expect(await store.recordOperatorSignalAndWake(request, "next-claim", "waiting-foreman-action")).toMatchObject({ duplicate: true, signal: { status: "denied" } });
+    expect((await store.getUnitRun(run.id, unitRun.id))?.status).toBe("running");
+    const revised = await store.recordOperatorSignalAndWake({ ...request, permission_request: { sourceWrite: true } }, "next-claim", "waiting-foreman-action");
+    expect(revised.duplicate).toBe(false);
+    expect(revised.signal.id).not.toBe(signal.id);
   } finally { await store.close(); }
 });

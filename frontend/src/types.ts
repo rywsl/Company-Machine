@@ -127,7 +127,7 @@ export interface BusinessRunWaitAction {
   requestedAction?: string;
   foremanStatus?: string;
   foremanReason?: string;
-  receipt?: { outcome: string; reason?: string };
+  receipt?: { outcome: string; reason?: string; decision?: string; nextStep?: string };
 }
 
 export interface BusinessRunWait {

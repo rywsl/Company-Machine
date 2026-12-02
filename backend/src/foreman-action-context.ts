@@ -39,6 +39,7 @@ type WaitRow = {
   foreman_reason: string | null;
   receipt_outcome: string | null;
   receipt_reason: string | null;
+  receipt_result: string | null;
 };
 
 function referenceId(value: unknown): string | undefined {
@@ -95,7 +96,8 @@ function selectWaits(scope: ForemanActionScope) {
       signal.id AS signal_id,signal.kind AS signal_kind,signal.summary AS signal_summary,signal.status AS signal_status,
       signal.required_resource,signal.detail,signal.requested_action,signal.permission_request,
       COALESCE(action.foreman_inbox_id,signal.foreman_inbox_id,waiting.waiting_foreman_id) AS foreman_inbox_id, inbox.status AS foreman_status,
-      inbox.business_reason AS foreman_reason, receipt.outcome AS receipt_outcome, receipt.reason AS receipt_reason
+      inbox.business_reason AS foreman_reason, receipt.outcome AS receipt_outcome, receipt.reason AS receipt_reason,
+      receipt.result AS receipt_result
     FROM (
       SELECT unit.run_id,unit.id AS unit_run_id,unit.unit_id,binding.kind AS unit_kind,
         unit.status,unit.error AS code,unit.updated_at,unit.waiting_foreman_id
@@ -133,11 +135,24 @@ function projectWait(row: WaitRow, credential?: string) {
     try { payload = JSON.parse(row.payload) ?? {}; } catch { /* Older records may only have signal columns. */ }
   }
   let permissionRequest: OperatorSandboxGrant | undefined;
+  let decision: string | undefined;
+  let nextStep: string | undefined;
+  let decisionReason: string | undefined;
   if (row.signal_kind === "permission_request" || row.action_kind === "permission_request") {
     try {
       const grant = row.permission_request ? JSON.parse(row.permission_request) : payload.permissionRequest;
       permissionRequest = validateOperatorSandboxGrant(grant);
     } catch { /* Older signals can contain only a description of the requested permission. */ }
+    if (row.receipt_result) {
+      try {
+        const result = JSON.parse(row.receipt_result);
+        if (result?.decision === "revise" || result?.decision === "denied" || result?.decision === "platform") {
+          decision = result.decision;
+          decisionReason = text(result.reason);
+          nextStep = text(result.nextStep);
+        }
+      } catch { /* Older receipts can contain only a reason code. */ }
+    }
   }
   return {
     runId: row.run_id, unitRunId: row.unit_run_id, unitId: row.unit_id, unitKind: row.unit_kind ?? undefined,
@@ -153,7 +168,10 @@ function projectWait(row: WaitRow, credential?: string) {
       foremanInboxId: row.foreman_inbox_id ?? undefined,
       foremanStatus: row.foreman_status ?? undefined,
       foremanReason: text(row.foreman_reason),
-      receipt: row.receipt_outcome ? { outcome: row.receipt_outcome, reason: text(row.receipt_reason) } : undefined,
+      receipt: row.receipt_outcome ? {
+        outcome: row.receipt_outcome, reason: decisionReason ?? text(row.receipt_reason),
+        ...(decision ? { decision, nextStep } : {}),
+      } : undefined,
     }] : [],
   };
 }

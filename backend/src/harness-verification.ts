@@ -5,6 +5,7 @@ import { AcpTransport, defaultAcpSpawn, type AcpSpawn } from "./acp";
 import { OfficialCliTransport, foremanContainerNetwork, useAcpProcess, harnessCredentialVariable, harnessEndpointEnv, harnessEventOfficialFailure, harnessEventTerminal, harnessEventTransportFailure, harnessFailureReason, piContainerMountRequirement, resolveOfficialHarness, supportsContainerMounts, type HarnessSession, type OfficialSpawn } from "./harness";
 import type { HarnessProfile } from "./models";
 import { foremanCredentialAsync, redactForemanText } from "./foreman-credentials";
+import { operatorContainerNetwork } from "./operator-binding";
 
 const verificationReply = "MAO-OK";
 export type HarnessVerificationReasonCode = "HARNESS_NOT_FOUND" | "BASE_URL_INVALID" | "CREDENTIAL_MISSING" | "RUNTIME_UNAVAILABLE" | "TRANSPORT_UNAVAILABLE" | "TEXT_ONLY_REQUIRED" | "TEXT_MISMATCH" | "SESSION_FAILED" | "TIMEOUT" | "CANCELLED" | "HARNESS_ERROR";
@@ -98,6 +99,9 @@ export async function verifyHarness(profile: HarnessProfile, options: Verificati
     if (piNeedsBaseUrlMount && image && !supportsContainerMounts()) return failed(piContainerMountRequirement, "HARNESS_ERROR");
 
     workspace = mkdtempSync(join(tmpdir(), "mao-harness-verify-"));
+    const network = !image ? "none" : profile.role === "foreman"
+      ? foremanContainerNetwork(image, profile.network)
+      : profile.role === "operator" ? operatorContainerNetwork(profile.network) : "none";
     const started = await transport.start({
       contract: "This is a text-only connectivity check. Do not use tools, files, or project resources.",
       task: `Reply with exactly ${verificationReply}.`,
@@ -109,9 +113,8 @@ export async function verifyHarness(profile: HarnessProfile, options: Verificati
       cwd: workspace,
       env,
       containerImage: image,
-      network: profile.role === "foreman" && image
-        ? foremanContainerNetwork(image, profile.network)
-        : profile.network === "egress" ? "egress" : "none",
+      network,
+      allowOperatorBridge: profile.role === "operator" && network === "bridge",
       egressBaseUrl: credential?.baseUrl ?? profile.baseUrl,
       trustedForeman: profile.role === "foreman" && Boolean(image),
       foremanWorkspace: profile.role === "foreman" && image ? workspace : undefined,

@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createApp } from "../src/server";
 import type { OfficialProcess } from "../src/harness";
-import { HarnessEgressUnavailable } from "../src/harness-sandbox";
+import { HarnessEgressUnavailable, operatorStartupPermission } from "../src/harness-sandbox";
 import { OperatorCoordinator, projectCredentialName } from "../src/operator";
 import { resolveOperatorBinding } from "../src/operator-binding";
 import type { HarnessProfile } from "../src/models";
@@ -32,6 +32,48 @@ function processForForemanSignal(): OfficialProcess {
 }
 
 describe("Bun business execution loop", () => {
+  test("returns the Foreman decision and next step to the requesting script Operator", async () => {
+    const root = mkdtempSync(join(tmpdir(), "mao-script-permission-feedback-"));
+    const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root, dispatchWork: false,
+      foreman: { spawn: async () => ({
+        stdout: new Response('{"type":"result","result":"Use the cached repository instead of requesting host access."}\n').body!, kill() {},
+      }) },
+    });
+    try {
+      const system = app.store.createBusinessSystem({ name: "Returned permission" });
+      const project = app.store.createIntake({ name: "Script project", business_system_id: system.id, skip_default_units: true });
+      const unit = app.store.createBusinessUnit({ id: `${project.id}:operator`, businessSystemId: system.id, projectId: project.id, kind: "operator", name: "Script Operator", status: "pending", metadata: {} });
+      app.store.saveHarnessProfile({ runtime: "claude-code", role: "foreman", baseUrl: "", model: "fixture", mode: "session" });
+      app.store.updateBusinessUnitScript(system.id, unit.id, [
+        "const input = await Bun.file(process.env.MAO_SCRIPT_INPUT_FILE).json();",
+        "const feedback = input.permissionFeedback?.at(-1);",
+        "console.log(JSON.stringify(feedback ? { type: 'mao.record', kind: 'permission.received', ref: 'material://permission-feedback', summary: feedback.reason + ' / ' + feedback.nextStep, files: [] }",
+        "  : { type: 'mao.signal', kind: 'permission_request', summary: 'Extra sandbox capability', permission_request: { readOnly: false } }));",
+      ].join("\n"));
+      const run = app.store.createBusinessRun(system.id)!;
+      const unitRun = app.store.listUnitRuns(run.id)[0];
+      await app.operator.dispatch(run.id, unitRun.id);
+      const signals = app.store.listOperatorSignals(system.id).filter((item) => item.kind === "permission_request");
+      expect(signals).toHaveLength(1);
+      expect(app.store.getUnitRun(run.id, unitRun.id)?.status).toBe("waiting_resources");
+      const inboxId = app.store.getActionRequest(`action:${signals[0].id}`)?.foremanInboxId;
+      expect(inboxId).toBeTruthy();
+      await app.foreman.dispatch(inboxId!);
+      const feedback = app.store.getOperatorPermissionFeedback(unitRun.id);
+      expect(feedback).toHaveLength(1);
+      expect(feedback[0].reason).toContain("Use the cached repository");
+      expect(feedback[0].nextStep).toBeTruthy();
+      expect(app.store.getUnitRun(run.id, unitRun.id)?.status).toBe("queued");
+      await app.operator.dispatch(run.id, unitRun.id);
+      expect(app.store.getUnitRun(run.id, unitRun.id)?.status).toBe("completed");
+      expect(app.store.listArtifacts(project.id).find(({ kind }) => kind === "permission.received")?.summary)
+        .toBe(feedback[0].reason + " / " + feedback[0].nextStep);
+    } finally {
+      await app.stop();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   test("runs a pure JavaScript Operator through Bun and publishes its records", async () => {
     const root = mkdtempSync(join(tmpdir(), "mao-script-operator-"));
     const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root, dispatchWork: false });
@@ -766,7 +808,7 @@ describe("Bun business execution loop", () => {
     }
   });
 
-  test("reuses a bridged Foreman profile's credentials and uses Operator egress", async () => {
+  test("reuses model connectivity from a bridged Foreman profile inside the Operator sandbox", async () => {
     const root = mkdtempSync(join(tmpdir(), "mao-operator-profile-fallback-"));
     const vault = new VaultStore(join(root, "vault.json"), join(root, "vault.key"));
     const environments: Array<Record<string, string>> = [];
@@ -774,7 +816,7 @@ describe("Bun business execution loop", () => {
       dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root, vault,
       operator: { spawn: (_argv, options) => {
         environments.push({ ...(options.env ?? {}) });
-        expect(options).toMatchObject({ network: "egress", egressBaseUrl: "https://provider.example" });
+        expect(options).toMatchObject({ network: "bridge", allowOperatorBridge: true, egressBaseUrl: "https://provider.example" });
         expect(options.trustedForeman).toBeUndefined();
         expect(options.operatorSandboxGrant).toBeUndefined();
         return processForRecord("cas://automatic-operator");
@@ -798,6 +840,62 @@ describe("Bun business execution loop", () => {
     } finally {
       await app.shutdown();
       await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("resumes a historical bridge wait with default networking while preserving another unit's offline policy", async () => {
+    const launches: string[] = [];
+    const app = createApp({
+      dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false,
+      operator: { spawn: (_argv, options) => {
+        launches.push(options.network!);
+        return processForRecord("cas://default-network-output");
+      } },
+    });
+    try {
+      const store = app.store;
+      const system = store.createBusinessSystem({ name: "Network recovery" });
+      const first = store.createIntake({ business_system_id: system.id, name: "Default project" });
+      const second = store.createIntake({ business_system_id: system.id, name: "Offline project" });
+      const image = `registry.example/worker@sha256:${"a".repeat(64)}`;
+      const baseUrl = "https://provider.example";
+      store.saveHarnessProfile({
+        runtime: "codex", role: "foreman", baseUrl, model: "fixture", mode: "session",
+        executionMode: "trusted_container", image, network: "bridge",
+      });
+      const run = store.createBusinessRun(system.id, "test", {}, [], true)!;
+      const permission = operatorStartupPermission(new HarnessEgressUnavailable(), { image, baseUrl, network: "egress" })!;
+      const suspend = (projectId: string) => {
+        const unitId = `${projectId}:operator`;
+        const token = `owner:${unitId}`;
+        const unit = store.claimUnitRun(run.id, unitId, `session:${unitId}`, { token, scope: "test", pid: process.pid })!;
+        const { envelope, signal } = store.waitForOperatorPermission({
+          ...permission, businessSystemId: system.id, projectId, unitId, unitRunId: unit.id, runId: run.id,
+          source: "platform", refs: [], dedupeKey: unit.id,
+        }, [], token)!;
+        store.claimForemanMessage(envelope.id);
+        store.finishForemanTurn(envelope.id, { businessStatus: "no_change" });
+        return { unit, signal, actionId: `action:${signal.id}` };
+      };
+      const ready = suspend(first.id);
+      const offline = suspend(second.id);
+      app.runtimeRevisions.createRevision({
+        businessSystemId: system.id, targetKind: "operator", targetId: offline.unit.unitId,
+        configuration: { sandboxGrant: { network: "none" } }, patchSummary: "Keep this unit offline",
+      });
+      store.recoverOperatorNetworkWaits();
+      store.recoverOperatorNetworkWaits();
+      expect(store.getUnitRun(run.id, ready.unit.id)?.status).toBe("queued");
+      expect(store.getUnitRun(run.id, offline.unit.id)?.status).toBe("waiting_resources");
+      expect(store.listOperatorSignals(system.id).find(({ id }) => id === ready.signal.id)?.status).toBe("resolved");
+      expect(store.getActionReceipt(ready.actionId)?.outcome).toBe("no_change");
+      expect(store.db.query("SELECT id FROM runtime_permission_grants WHERE signal_id=?").get(ready.signal.id)).toBeNull();
+      expect(store.db.query("SELECT seq FROM business_events WHERE type='run.unit.resumed' AND data LIKE ?").all(`%${ready.signal.id}%`)).toHaveLength(1);
+      await app.operator.dispatch(run.id, ready.unit.id);
+      expect(store.getUnitRun(run.id, ready.unit.id)).toMatchObject({ status: "completed", outputs: ["cas://default-network-output"] });
+      expect(launches).toEqual(["bridge"]);
+    } finally {
+      await app.shutdown();
     }
   });
 
@@ -851,6 +949,10 @@ describe("Bun business execution loop", () => {
       app.store.finishForemanTurn(inbox.id, { businessStatus: "applied" });
       expect(app.store.getForemanMessage(inbox.id)).toMatchObject({ businessStatus: "no_change", businessReason: "sandbox-network-authorization-required" });
       expect(app.store.getActionReceipt(actionId)).toMatchObject({ outcome: "no_change", reason: "sandbox-network-authorization-required" });
+      const diagnosis = await app.fetch(new Request(`http://localhost/api/v1/business-systems/${system.id}/runs/${run.id}/diagnosis?unit_run_id=${operatorRun.id}`));
+      const diagnosticReceipt = (await diagnosis.json()).units?.[0]?.wait?.actions?.[0]?.receipt;
+      expect(diagnosticReceipt).toMatchObject({ outcome: "no_change", decision: "platform" });
+      expect(diagnosticReceipt?.nextStep).toContain("MAO");
       expect(app.store.resumeForemanAction(run.id, operatorRun.id, inbox.id)).toBeUndefined();
       expect(app.store.retryWaitingForemanAction(run.id, operatorRun.id, actionId)).toMatchObject({ id: inbox.id, status: "queued" });
       expect(app.store.resumeResourceRuns()).toEqual([]);

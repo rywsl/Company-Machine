@@ -22,7 +22,8 @@ describe("Operator signals", () => {
     expect(claimed?.status).toBe("claimed");
     expect(store.listOperatorSignals("system")[0]?.status).toBe("acknowledged");
     store.finishForemanTurn(first.envelope.id, {});
-    expect(store.listOperatorSignals("system")[0]?.status).toBe("resolved");
+    expect(store.listOperatorSignals("system")[0]?.status).toBe("denied");
+    expect(store.getActionReceipt(`action:${first.signal.id}`)).toMatchObject({ outcome: "returned", result: { decision: "revise" } });
     store.close();
   });
 
@@ -65,6 +66,37 @@ describe("Operator signals", () => {
     expect(applied.revision.configuration).toMatchObject({ sandboxGrant: { runAs: "root", readOnly: false } });
     expect(store.getUnitRun(run.id, unitRun.id)).toMatchObject({ status: "queued", error: undefined });
     expect(store.listOperatorSignals(system.id)).toMatchObject([{ status: "resolved" }]);
+    expect(store.getActionReceipt(`action:${signal.signal.id}`)).toMatchObject({ outcome: "applied" });
+    expect(store.getOperatorPermissionFeedback(unitRun.id)).toMatchObject([{ signalId: signal.signal.id, decision: "granted", grant: { runAs: "root" } }]);
+  });
+
+  test("returns the Foreman reason to the exact permission wait even when another operation applied", () => {
+    const store = new SqliteStore(":memory:");
+    const system = store.createBusinessSystem({ name: "Permission feedback" });
+    const unit = store.createBusinessUnit({ id: "permission-operator", businessSystemId: system.id, kind: "operator", name: "Operator", status: "ready", metadata: {} });
+    const run = store.createBusinessRun(system.id, "manual", {}, [], true)!;
+    const otherRun = store.createBusinessRun(system.id, "manual", {}, [], true)!;
+    const [unitRun] = store.listUnitRuns(run.id);
+    const [otherUnitRun] = store.listUnitRuns(otherRun.id);
+    const signal = store.enqueueOperatorSignal({
+      runId: run.id, unitRunId: unitRun.id, unitId: unit.id, businessSystemId: system.id, kind: "permission_request",
+      severity: "blocking", summary: "请求把项目来源改为可写", refs: [], source: "harness", requiresAction: true,
+      permissionRequest: { sourceWrite: true }, dedupeKey: "return-permission",
+    });
+    store.db.query("UPDATE unit_runs SET status='waiting_resources',error='waiting-foreman-action',waiting_foreman_id=? WHERE id=?").run(signal.envelope.id, unitRun.id);
+    store.claimForemanMessage(signal.envelope.id);
+    store.finishForemanTurn(signal.envelope.id, { businessStatus: "applied", reply: { body: "请将生成文件写到工作区。", metadata: {} } });
+    expect(store.getForemanMessage(signal.envelope.id)?.businessStatus).toBe("no_change");
+    expect(store.getActionRequest(`action:${signal.signal.id}`)?.status).toBe("resolved");
+    expect(store.getOperatorPermissionFeedback(unitRun.id)).toMatchObject([{
+      signalId: signal.signal.id, decision: "revise", reason: "请将生成文件写到工作区。", requestedGrant: { sourceWrite: true },
+    }]);
+    expect(store.getOperatorPermissionFeedback(otherUnitRun.id)).toEqual([]);
+    store.recoverAppliedForemanActions();
+    expect(store.getUnitRun(run.id, unitRun.id)?.status).toBe("queued");
+    expect(store.resumeForemanAction(run.id, unitRun.id, signal.envelope.id)).toBeUndefined();
+    expect(() => new RuntimeRevisionStore(store).grantOperatorPermission({ businessSystemId: system.id, targetId: unit.id, signalId: signal.signal.id, grant: { sourceWrite: true } })).toThrow("PERMISSION_GRANT_SIGNAL_INVALID");
+    store.close();
   });
 
   test("preflights a sandbox grant before activating a revision when the Operator has no image", () => {

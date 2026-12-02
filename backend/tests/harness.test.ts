@@ -337,7 +337,7 @@ test("rejects unresolved or unsafe Operator sandbox mounts", () => {
   }, [{ source: "/tmp/docker.sock", target: "/workspace/cache", readonly: false }])).toThrow("socket");
 });
 
-test("requires a trusted Foreman or an explicit Operator grant for bridge networking", () => {
+test("authorizes bridge through the role or network grant while retaining Operator confinement", () => {
   const image = "registry.example/foreman@sha256:" + "a".repeat(64);
   const result = harnessProcessCommand(["claude"], {
     containerImage: image, network: "bridge", env: {}, trustedForeman: true,
@@ -347,6 +347,17 @@ test("requires a trusted Foreman or an explicit Operator grant for bridge networ
   expect(() => harnessProcessCommand(["claude"], {
     containerImage: image, network: "bridge", env: {},
   })).toThrow("trusted Foreman");
+  const baseline = { containerImage: image, network: "bridge" as const, allowOperatorBridge: true, env: {} };
+  const operator = harnessProcessCommand(["claude"], baseline);
+  expect(operator.command[operator.command.indexOf("--network") + 1]).toBe("bridge");
+  expect(operator.command[operator.command.indexOf("--user") + 1]).toBe("10001:10001");
+  expect(operator.command).toContain("--cap-drop");
+  expect(operator.command).toContain("no-new-privileges");
+  expect(operator.command).toContain("--read-only");
+  expect(operator.command[operator.command.indexOf("--tmpfs") + 1]).toBe("/workspace:rw,exec,nosuid,nodev,mode=1777");
+  expect(result.command).not.toContain("--tmpfs");
+  const restricted = harnessProcessCommand(["claude"], { ...baseline, operatorSandboxGrant: { network: "none" } });
+  expect(restricted.command[restricted.command.indexOf("--network") + 1]).toBe("none");
   const granted = harnessProcessCommand(["claude"], {
     containerImage: image, network: "none", env: {}, operatorSandboxGrant: { network: "bridge" },
   });
