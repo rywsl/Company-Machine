@@ -56,6 +56,7 @@ import { WorkareaGraphReleases, type GraphCanvasEditor } from "./WorkareaGraphRe
 import { BusinessBundleExport, BusinessPackageExport, BusinessPackagePanel } from "./WorkareaBusinessPackage";
 import { describeOperatorHarnessMismatch, operatorHarnessMismatch } from "./operator-harness";
 import { ForemanCopilotDock } from "./components/ForemanCopilotDock";
+import { ForemanResizeHandle } from "./components/ForemanResizeHandle";
 import { ActionCardModal } from "./components/ActionCardModal";
 import { PassiveActionCard, PassiveSecretRequestCard } from "./components/PassiveActionCard";
 import { AskForemanButton } from "./components/ReferenceChipBar";
@@ -4993,19 +4994,19 @@ export function App(): ReactElement {
   const openForemanConfig = () => {
     setPage("compose");
     returnFactory();
-    setForemanOpen(false);
+    if (window.matchMedia("(max-width: 720px)").matches) setForemanOpen(false);
     setHarnessConfigRuntime(bootstrap?.foreman.runtime ?? "");
     setHarnessConfigRole("foreman");
   };
   const openOperatorConfig = (runtime?: string) => {
-    setForemanOpen(false);
+    if (window.matchMedia("(max-width: 720px)").matches) setForemanOpen(false);
     setHarnessConfigRuntime(runtime ?? "");
     setHarnessConfigRole("operator");
   };
   const openOperatorSettings = (runtime?: string) => {
     setPage("settings");
     setSettingsSection("harness");
-    setForemanOpen(false);
+    if (window.matchMedia("(max-width: 720px)").matches) setForemanOpen(false);
     setHarnessConfigRuntime(runtime ?? "");
     setHarnessConfigRole("operator");
   };
@@ -5304,6 +5305,7 @@ export function App(): ReactElement {
       </main>
 
       {/* Persistent Foreman Copilot Drawer shared by the dashboard and compose pages */}
+      <ForemanResizeHandle open={foremanOpen && Boolean(bootstrap)} />
       {foremanOpen && bootstrap && (
         <div className="global-foreman-overlay">
           <ForemanCopilotDock

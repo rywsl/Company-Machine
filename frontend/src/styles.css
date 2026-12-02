@@ -1577,13 +1577,36 @@ button:disabled {
   right: 0;
   bottom: 0;
   left: auto;
-  width: 50vw;
+  width: var(--foreman-width, 50vw);
+  container-type: inline-size;
   max-width: none;
   border-radius: 24px 0 0 24px;
   transform: none;
   pointer-events: auto;
 }
+.foreman-resize-handle {
+  position: fixed;
+  z-index: 121;
+  inset-block: 22px;
+  right: var(--foreman-width);
+  width: 12px;
+  transform: translateX(50%);
+  display: grid;
+  place-items: center;
+  cursor: ew-resize;
+  touch-action: none;
+  user-select: none;
+}
+.foreman-resize-handle::after {
+  content: "";
+  width: 4px;
+  height: 42px;
+  border-radius: 4px;
+  background: var(--muted);
+}
+.foreman-resize-handle:is(:hover, :focus-visible, :active)::after { background: var(--blue); }
 @media (max-width: 720px) {
+  .foreman-resize-handle { display: none; }
   .global-foreman-overlay .foreman-panel {
     width: 100vw;
     border-radius: 0;
@@ -2001,6 +2024,10 @@ button:disabled {
   padding: 14px clamp(18px, 5vw, 72px) 20px;
   border-top: 1px solid var(--line-soft);
   background: var(--bg-glass-inset);
+}
+@container (max-width: 520px) {
+  .talk-list, .talk-form { padding-inline: 16px; }
+  .panel-head { flex-wrap: wrap; }
 }
 .talk-form.is-drag-active .talk-composer-shell {
   border-color: var(--border-focus);
@@ -3740,6 +3767,18 @@ button:disabled {
   font-size: 11px;
 }
 
+@media (width > 720px) {
+  body { --workspace-inset: var(--foreman-width, 0px); }
+  .app-shell { padding-right: var(--workspace-inset); }
+  .context-drawer, .settings-harness-overlay {
+    right: calc(var(--workspace-inset) + 24px);
+    max-width: calc(100vw - var(--workspace-inset) - 48px);
+  }
+  .action-modal-backdrop, .asset-preview-modal-backdrop { right: var(--workspace-inset); }
+  .compose-body .detail-panel { max-width: calc(100% - 28px); }
+  .sidebar-right.is-open { right: calc(var(--workspace-inset) + 18px); }
+  .mao-right { right: calc(var(--workspace-inset) + 14px); }
+}
 @media (max-width: 1100px) {
   .metric-grid {
     grid-template-columns: repeat(3, 1fr);
