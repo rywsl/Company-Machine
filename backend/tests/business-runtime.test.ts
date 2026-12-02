@@ -32,6 +32,48 @@ function processForForemanSignal(): OfficialProcess {
 }
 
 describe("Bun business execution loop", () => {
+  test("shows script Machine calls and historical Harness details in the original run's work log", async () => {
+    const root = mkdtempSync(join(tmpdir(), "mao-run-work-log-"));
+    const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root, dispatchWork: false });
+    try {
+      const system = app.store.createBusinessSystem({ name: "Work log" });
+      const project = app.store.createIntake({ name: "Fixture", business_system_id: system.id });
+      const operatorId = project.id + ":operator";
+      app.store.updateBusinessSystemMetadata(system.id, { graph: {
+        nodes: [{ id: operatorId }, { id: project.id + ":machine" }], edges: [],
+      } });
+      app.store.updateBusinessUnitScript(system.id, operatorId, [
+        "const { machines: [machine] } = await Bun.file(process.env.MAO_SCRIPT_INPUT_FILE).json();",
+        "const call = { type: 'mao.machine_call', machineId: machine.id, callId: 'format', name: 'format report' };",
+        "console.log(JSON.stringify({ ...call, phase: 'started', input: { format: 'pdf', ['api_'+'key']: 'fixture-private' } }));",
+        "console.log(JSON.stringify({ ...call, phase: 'finished', output: 'fixture result', exitCode: 0 }));",
+        "console.log(JSON.stringify({ ...call, machineId: 'outside-this-run', phase: 'finished' }));",
+        "console.log(JSON.stringify({ type: 'mao.record', kind: 'report', ref: 'material://report', summary: 'Done' }));",
+      ].join("\n"));
+      const run = app.store.createBusinessRun(system.id)!;
+      const unit = app.store.listUnitRuns(run.id).find(({ unitId }) => unitId === operatorId)!;
+      await app.operator.dispatch(run.id, unit.id);
+      expect(app.store.getUnitRun(run.id, unit.id)).toMatchObject({ status: "completed", error: undefined });
+      const scope = { runId: run.id, unitRunId: unit.id, sessionId: "harness-session" };
+      app.store.appendEvent("operator.session.tool.started", { ...scope, metadata: { update: { toolCallId: "tool-1", title: "Build", rawInput: { command: "fixture" } } } });
+      app.store.appendEvent("operator.session.tool.finished", { ...scope, metadata: { update: { toolCallId: "tool-1", _meta: { terminal_output_delta: { data: "fixture output" }, terminal_exit: { exit_code: 2 } } } } });
+      app.store.appendEvent("operator.session.tool.started", { ...scope, unitRunId: "unrelated", metadata: {} });
+      const path = `http://localhost/api/v1/business-systems/${system.id}/runs/${run.id}/work-log?unit_run_id=${unit.id}`;
+      const page = await (await app.fetch(new Request(path))).json() as { items: Array<{ seq: number; type: string }> };
+      expect(page.items).toHaveLength(4);
+      expect(page.items).toMatchObject([
+        { type: "tool", callId: "tool-1", status: "failed", output: "fixture output", exitCode: 2 },
+        { type: "tool", callId: "tool-1", name: "Build", input: { command: "fixture" } },
+        { type: "script", callId: "format", phase: "finished", output: "fixture result" },
+        { type: "script", callId: "format", phase: "started", input: { format: "pdf", api_key: "[REDACTED]" } },
+      ]);
+      const follow = await (await app.fetch(new Request(path + "&after=" + page.items[2].seq))).json() as { items: Array<{ seq: number }> };
+      expect(follow.items.map(({ seq }) => seq)).toEqual([page.items[1].seq, page.items[0].seq]);
+    } finally {
+      await app.shutdown();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
   test("rejects a signal disguised as a record and accepts legacy material records", async () => {
     const root = mkdtempSync(join(tmpdir(), "mao-operator-record-type-"));
     let recordType: string | undefined = "operator_signal";

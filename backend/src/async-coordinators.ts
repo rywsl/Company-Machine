@@ -935,6 +935,13 @@ export class AsyncOperatorCoordinator {
           execution.resumeId = emitted.sessionId;
         }
         const event = redactCredentialValues(emitted, environment) as HarnessEvent;
+        if (event.type === "tool.started" || event.type === "tool.finished") {
+          await store.appendEvent(`operator.session.${event.type}`, {
+            runId: claimed.runId, businessSystemId: unit.businessSystemId, projectId,
+            unitRunId: claimed.id, unitId: unit.id, sessionId: session.id,
+            metadata: event.metadata, text: event.text,
+          });
+        }
         if (emitted.type === "text.delta" && emitted.text) {
           const safe = redactForemanText(redactors.reduce((text, redactor) => redactor.write(text), emitted.text));
           if (safe) await store.appendEvent("operator.message.delta", { runId: claimed.runId, businessSystemId: unit.businessSystemId, projectId, unitRunId: claimed.id, unitId: unit.id, sessionId: session.id, text: safe });

@@ -1,4 +1,5 @@
 import { webStaticResponse } from "./web-static";
+import { readRunWorkLog, workLogBefore } from "./run-work-log";
 import { EventBus } from "./event-bus";
 import { eventStreamResponse } from "./event-stream";
 import { BUSINESS_RECORD_SCHEMA, SqliteStore, type AssetCursor } from "./db";
@@ -1065,7 +1066,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const runPath = url.pathname.match(/^\/api\/v1\/runs\/([^/]+)/);
       const systemId = systemPath && systemPath[1] !== "import" ? decodeSegment(systemPath[1]) : undefined;
       const projectId = projectPath && projectPath[1] !== "intake" ? decodeSegment(projectPath[1]) : undefined;
-      const scopedRunPath = /^\/api\/v1\/business-systems\/[^/]+\/runs(?:\/[^/]+\/(?:diagnosis|unit-runs\/[^/]+\/actions\/[^/]+\/retry))?$/.test(url.pathname)
+      const scopedRunPath = /^\/api\/v1\/business-systems\/[^/]+\/runs(?:\/[^/]+\/(?:diagnosis|work-log|unit-runs\/[^/]+\/actions\/[^/]+\/retry))?$/.test(url.pathname)
         && (!url.pathname.endsWith("/runs") || request.method === "GET");
       const scopedProjectId = scopedRunPath ? url.searchParams.get("project_id") : null;
       if (systemId && !canAccessSystem(principal, systemId) && !(scopedProjectId && store.getProject(scopedProjectId)?.businessSystemId === systemId && canAccessProject(principal, store, scopedProjectId))) {
@@ -1739,7 +1740,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (run.status === "queued" && dispatch && !existing) dispatchOperatorRun(run.id);
       return response({ ...publicBusinessRun(run), units: store.listUnitRuns(run.id).map(publicUnitRun), duplicate: Boolean(existing) }, existing ? 200 : 201);
     }
-    const runDiagnosis = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/runs\/([^/]+)\/diagnosis$/);
+    const runDiagnosis = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/runs\/([^/]+)\/(diagnosis|work-log)$/);
     if (runDiagnosis && request.method === "GET") {
       const systemId = decodeURIComponent(runDiagnosis[1]);
       const run = store.getBusinessRun(decodeURIComponent(runDiagnosis[2]));
@@ -1753,6 +1754,12 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (unitRunId !== null && !selected) return response({ error: "unit run was not found" }, 404);
       const units = (selected ? [selected] : store.listUnitRuns(run.id)).filter((unit) => projectId === null || store.getBusinessUnit(unit.unitId)?.projectId === projectId);
       if (projectId !== null && !units.length) return response({ code: "FORBIDDEN_SCOPE", message: "当前项目没有该运行工位" }, 403);
+      if (runDiagnosis[3] === "work-log") {
+        const before = workLogBefore(url.searchParams.get("before"));
+        const after = workLogBefore(url.searchParams.get("after"));
+        if (Number.isNaN(before) || Number.isNaN(after) || (before !== undefined && after !== undefined)) return response({ error: "invalid work-log cursor" }, 400);
+        return response(readRunWorkLog(store.db, run.id, units.map(({ id }) => id), before, after));
+      }
       const waits = foremanActionContext(store.db, { systemId, runId: run.id, projectId: projectId ?? undefined, unitRunIds: selected ? [selected.id] : undefined, limit: 32 });
       const byUnit = new Map(waits.map((wait) => [wait.unitRunId, wait]));
       return response({ id: run.id, status: run.status, trigger: run.trigger, units: units.map(({ id, unitId, status }) => ({ id, unitId, status, wait: byUnit.get(id) })) });
