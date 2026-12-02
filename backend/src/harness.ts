@@ -900,11 +900,11 @@ function processCommand(
     for (const mount of grant.mounts) {
       mounts.push("--mount", `type=bind,source=${mount.source},target=${mount.target}${mount.readonly ? ",readonly" : ""}`);
     }
+  }
   // Official images need not ship /workspace. Each Operator gets a writable
   // container-local workdir unless an explicit grant already mounts it.
   if (image && !options.trustedForeman && !grant.mounts.some(({ target }) => target === "/workspace")) {
     mounts.push("--tmpfs", "/workspace:rw,exec,nosuid,nodev,mode=1777");
-  }
   }
   const envFlags = envNames.flatMap((name) => ["--env", name]);
   const scratchFlags = Object.entries(scratch).flatMap(([name, value]) => ["--env", `${name}=${value}`]);
