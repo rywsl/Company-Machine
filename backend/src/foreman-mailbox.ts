@@ -24,7 +24,7 @@ export const foremanMailboxContract = [
   "工厂级跨生产单元编排用 factory.links 读取可选生产单元与已有有向连线。factory.link.connect 与 factory.link.disconnect 使用 sourceSystemId 和 targetSystemId。连线提交成功后工厂画布自动显示箭头。单元内工位仍使用 business.graph。",
   "business.system.update 使用 systemId，并可设置 status 为 active、disabled 或 archived，或设置 hidden 为 true/false。disabled 生产单元不再启动新的业务运行，hidden 生产单元从工厂产线中隐藏。",
   "business.graph.release.publish 使用 systemId、releaseId 和可选 expectedInputChanges。business.graph.release.rollback 使用 systemId 和 releaseId。business.graph.release.shadow 使用 systemId 和 releaseId 运行声明的离线影子验证。",
-  "普通对话可用 project.register 登记仓库，传入 repoUrl 和可选 name，也可以传 requirements 创建无来源项目。提供当前轮可见的 systemId 把项目添加到该业务系统，省略时新建业务系统。响应提供 projectId 和 systemId，后续操作直接使用这些 ID。",
+  "普通对话可用 project.register 登记仓库，传入 repoUrl 和可选 name，用户只提供需求时，传 requirements 保存原始需求并省略 repoUrl。仓库地址必须来自用户或已登记的项目来源。提供当前轮可见的 systemId 把项目添加到该业务系统，省略时新建业务系统。响应提供 projectId 和 systemId，后续操作直接使用这些 ID。",
   "business.bind 使用 systemId、unitId、harness 和可选 model。",
   "business.script.get 使用 systemId 和 unitId 读取 JavaScript Operator 脚本。business.script.update 使用 systemId、unitId 和 source 更新脚本。脚本修改只能通过厂长邮箱完成，语言固定为 JavaScript。",
   "business.artifact 使用 projectId、kind、ref、summary 和可选的 recordType、files。files 只含文件引用。",

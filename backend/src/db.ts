@@ -18,6 +18,7 @@ import type { UnitRunOwner } from "./unit-run-owner";
 import { businessGraphMaterialIdentity, businessGraphSampleLimit, businessGraphSampleRefs, businessGraphSampleRows, mergeBusinessGraphInputs, runBusinessGraphShadow, type BusinessGraphInputChange, type BusinessGraphShadowReport } from "./business-graph-shadow";
 import { claimOfflineGraphPlan, graphShadowDeclarations, prepareOfflineGraphPlan, type OfflineGraphEvidence, type OfflineGraphPlan, type ShadowOperatorCase } from "./business-graph-harness-shadow";
 import { resolveOperatorBinding } from "./operator-binding";
+import { repositoryReference, repositorySourcesToRemove } from "./project-sources";
 import type {
   Artifact,
   ActionReceipt,
@@ -746,6 +747,7 @@ export class SqliteStore {
         if (input.requirements === null || input.requirements.trim() === "") delete metadata.requirements;
         else metadata.requirements = input.requirements.trim();
       }
+      const removed = repositorySourcesToRemove(current.sources, input.sources ?? [], metadata.requirements);
       const safeMetadata = redactStoredValue(metadata) as Record<string, unknown>;
       this.db.query("UPDATE projects SET name=?, metadata=?, updated_at=? WHERE id=?")
         .run(name, json(safeMetadata), timestamp, id);
@@ -758,11 +760,28 @@ export class SqliteStore {
       for (const patch of input.sources ?? []) {
         const source = current.sources.find((item) => item.id === patch.id);
         if (!source) throw new Error("project source was not found");
+        if (patch.remove) {
+          this.db.query("DELETE FROM project_sources WHERE id=? AND project_id=?").run(source.id, id);
+          this.appendEvent("project.source.detached", {
+            projectId: id, businessSystemId: current.businessSystemId, sourceId: source.id, repository: repositoryReference(source.repoUrl),
+          });
+          continue;
+        }
         const repoUrl = patch.repoUrl === undefined ? source.repoUrl : patch.repoUrl ?? undefined;
         const fileRef = patch.fileRef === undefined ? source.fileRef : patch.fileRef ?? undefined;
         const sourceMetadata = patch.metadata === undefined ? source.metadata : Object.fromEntries(Object.entries(patch.metadata).map(([key, value]) => [key, value === "[REDACTED]" && source.metadata[key] !== undefined ? source.metadata[key] : value]));
         this.db.query("UPDATE project_sources SET repo_url=?, file_ref=?, metadata=? WHERE id=? AND project_id=?")
           .run(repoUrl ?? null, fileRef ?? null, json(redactStoredValue(sourceMetadata)), source.id, id);
+      }
+      if (removed.length) {
+        const remaining = this.getProject(id)!.sources;
+        const primary = remaining[0];
+        const machine = this.getBusinessUnit(`${id}:machine`);
+        if (machine?.projectId === id && removed.some(({ repoUrl }) => repoUrl === machine.machineRef)) {
+          const { source_kind: _previous, ...machineMetadata } = machine.metadata;
+          this.db.query("UPDATE business_units SET machine_ref=?,metadata=?,updated_at=? WHERE id=? AND project_id=? AND kind='machine'")
+            .run(primary?.repoUrl ?? primary?.fileRef ?? primary?.kind ?? null, json({ ...machineMetadata, source_count: remaining.length, source_kind: primary?.kind }), timestamp, machine.id, id);
+        }
       }
       return this.getProject(id);
     }).immediate();

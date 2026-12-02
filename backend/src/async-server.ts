@@ -1757,7 +1757,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const denied = roleDenied("foreman");
         if (denied) return denied;
         const input = await body();
-        const update: { name?: string; requirements?: string | null; sources?: Array<{ id: string; repoUrl?: string | null; fileRef?: string | null; metadata?: Record<string, unknown> }> } = {};
+        const update: import("./models").ProjectUpdate = {};
         if (input.name !== undefined) {
           if (typeof input.name !== "string" || !input.name.trim() || input.name.trim().length > 200) return response({ error: "name must be a non-empty string up to 200 characters" }, 400);
           update.name = redactError(input.name.trim());
@@ -1772,6 +1772,11 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           const patches = [];
           for (const item of input.sources) {
             if (!item || typeof item !== "object" || typeof item.id !== "string" || !sourceIds.has(item.id)) return response({ error: "each source patch requires a source id from this project" }, 400);
+            if (item.remove !== undefined) {
+              if (item.remove !== true || Object.keys(item).some((key) => key !== "id" && key !== "remove")) return response({ error: "a source removal requires only the source id and remove: true" }, 400);
+              patches.push({ id: item.id, remove: true } as const);
+              continue;
+            }
             const patch: { id: string; repoUrl?: string | null; fileRef?: string | null; metadata?: Record<string, unknown> } = { id: item.id };
             if (item.repo_url !== undefined) {
               if (item.repo_url !== null && (!repositoryReference(item.repo_url, "intake") || typeof item.repo_url !== "string")) return response({ error: "source repository reference is invalid" }, 400);

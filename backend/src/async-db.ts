@@ -8,6 +8,7 @@ import { factoryLinkFromRow, factoryLinkProblem, factoryLinksQuery, factoryLinks
 import { factoryInputAssetsQuery, factoryInputCandidates, factoryRunInputSchema, insertRunUpstreamInput, rawFactoryInputs, rawInputUnavailable, selectFactoryInputOutputs, selectLocalInputAssets, selectLocalInputOutputs, selectRunUpstreamInput, upstreamInputUnavailable, type FactoryInputAccess, type FactoryInputAssetRow, type FactoryInputOutputRow, type FactoryInputSelection, type RunMaterialReference } from "./factory-run-inputs";
 import { runningUnitActivityProjects, unitActivityChangedEvent } from "./factory-workarea-counts";
 import { businessRunInputs, preserveBusinessRunParameters } from "./business-run-parameters";
+import { repositoryReference, repositorySourcesToRemove } from "./project-sources";
 import type { AsyncStorageProviders } from "./storage-factory";
 import { asyncTableColumns, type AsyncStateDatabase } from "./state-database";
 import { factoryRunContinuation, factoryRunDispatchEvent, factoryRunPlan, factoryRunSchema, factoryTargetUnavailable, insertFactoryRunContinuation, runAcceptanceFailure, selectFactoryRunContinuation, selectFactoryRunEdges, selectPendingFactoryRunContinuations, updateFactoryRunContinuation, type FactoryRunContinuationRow, type FactoryRunEdge, type FactoryRunRequest } from "./factory-run";
@@ -915,6 +916,7 @@ export class AsyncBusinessStore {
 
   async updateProject(id: string, input: ProjectUpdate): Promise<Project | undefined> {
     return this.atomic(async (transaction) => {
+      await transaction.query("UPDATE projects SET id=id WHERE id=?").run(id);
       const row = await transaction.query("SELECT * FROM projects WHERE id=?").get(id) as any;
       if (!row) return undefined;
       const sourceRows = await transaction.query("SELECT * FROM project_sources WHERE project_id=? ORDER BY created_at,id").all(id);
@@ -929,6 +931,7 @@ export class AsyncBusinessStore {
         if (input.requirements === null || input.requirements.trim() === "") delete metadata.requirements;
         else metadata.requirements = input.requirements.trim();
       }
+      repositorySourcesToRemove(current.sources, input.sources ?? [], metadata.requirements);
       const name = input.name === undefined ? current.name : input.name;
       await transaction.query("UPDATE projects SET name=?,metadata=?,updated_at=? WHERE id=?")
         .run(name, json(redactStoredValue(metadata)), timestamp, id);
@@ -941,6 +944,13 @@ export class AsyncBusinessStore {
       for (const patch of input.sources ?? []) {
         const source = current.sources.find((item) => item.id === patch.id);
         if (!source) throw new Error("project source was not found");
+        if (patch.remove) {
+          await transaction.query("DELETE FROM project_sources WHERE id=? AND project_id=?").run(source.id, id);
+          await this.appendEventWith(transaction, "project.source.detached", {
+            projectId: id, businessSystemId: current.businessSystemId, sourceId: source.id, repository: repositoryReference(source.repoUrl),
+          });
+          continue;
+        }
         const repoUrl = patch.repoUrl === undefined ? source.repoUrl : patch.repoUrl ?? undefined;
         const fileRef = patch.fileRef === undefined ? source.fileRef : patch.fileRef ?? undefined;
         const sourceMetadata = patch.metadata === undefined ? source.metadata : Object.fromEntries(Object.entries(patch.metadata).map(([key, value]) => [key, value === "[REDACTED]" && source.metadata[key] !== undefined ? source.metadata[key] : value]));
@@ -1138,7 +1148,7 @@ export class AsyncBusinessStore {
       createdAt: timestamp, updatedAt: timestamp, sources: [], secretRequests: [],
     };
     await transaction.query("INSERT INTO projects(id,business_system_id,name,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?)")
-      .run(project.id, project.businessSystemId ?? null, project.name, "{}", timestamp, timestamp);
+      .run(project.id, project.businessSystemId ?? null, project.name, json(redactStoredValue(project.metadata)), timestamp, timestamp);
     const sources: Array<Pick<ProjectSource, "kind" | "repoUrl" | "localFolder" | "fileRef">> = [];
     if (input.repoUrl) sources.push({ kind: "repo_url", repoUrl: input.repoUrl });
     if (input.localFolder) sources.push({ kind: "local_folder", localFolder: input.localFolder });

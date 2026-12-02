@@ -296,6 +296,12 @@ describe("Bun factory CLI", () => {
       expect(read.exitCode).toBe(0);
       expect(parse(read.stdout)).toEqual(graph);
       expect(store.listForemanInbox()).toHaveLength(0);
+      const brief = "Generate a printable page using the supplied name.";
+      const requirementsOnly = await run("project", "register", "--requirements", brief, "--name", "Printable page", "--system", system.id);
+      expect(requirementsOnly.exitCode).toBe(0);
+      expect(store.getProject(parse(requirementsOnly.stdout).projectId)).toMatchObject({
+        businessSystemId: system.id, sources: [], metadata: { requirements: brief },
+      });
       expect((await run("project", "intake", "--repo", "https://example.test/new.git")).exitCode).toBe(0);
       expect(store.listForemanInbox()).toHaveLength(1);
     } finally {
