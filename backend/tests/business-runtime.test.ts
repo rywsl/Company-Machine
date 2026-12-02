@@ -1,11 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createApp } from "../src/server";
 import type { OfficialProcess } from "../src/harness";
+import { HarnessEgressUnavailable } from "../src/harness-sandbox";
 import { OperatorCoordinator, projectCredentialName } from "../src/operator";
 import { resolveOperatorBinding } from "../src/operator-binding";
 import type { HarnessProfile } from "../src/models";
@@ -305,9 +306,24 @@ describe("Bun business execution loop", () => {
 
   test("waits for Foreman to adopt a repository before activating its Machine", async () => {
     const root = mkdtempSync(join(tmpdir(), "mao-source-wait-"));
+    let provideCheckout = false;
     const app = createApp({
       dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root,
       runtime: { health: async () => ({ available: true, platform: process.platform, machine: null, executable: "fixture", rootless: true }) },
+      foreman: { spawn: (_argv, options) => {
+        const checkout = join(options.foremanWorkspace!, "project-1");
+        mkdirSync(checkout, { recursive: true });
+        if (provideCheckout) {
+          writeFileSync(join(checkout, "README.md"), "Project checkout");
+        }
+        const body = new TextEncoder().encode([
+          JSON.stringify({ type: "item.completed", item: { type: "command_execution", command: "pwd", exit_code: 0 } }),
+          JSON.stringify({ type: "item.completed", item: { type: "reasoning", text: "Checking source" } }),
+          JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "Source status checked" } }),
+          JSON.stringify({ type: "turn.completed" }),
+        ].join("\n") + "\n");
+        return { stdout: new ReadableStream({ start(controller) { controller.enqueue(body); controller.close(); } }), kill() {} };
+      } },
     });
     try {
       const system = app.store.createBusinessSystem({ name: "Source wait" });
@@ -319,9 +335,88 @@ describe("Bun business execution loop", () => {
       const machineRun = () => app.store.listUnitRuns(run.id).find((item) => item.unitId.endsWith(":machine"));
       for (let attempt = 0; attempt < 40 && machineRun()?.status !== "waiting_resources"; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 5));
       expect(machineRun()).toMatchObject({ status: "waiting_resources", error: "waiting-foreman-action" });
-      expect(app.store.listOperatorSignals(system.id).some((signal) => signal.requiredResource === "project-source")).toBe(true);
+      const sourceRequest = app.store.listOperatorSignals(system.id).find((signal) => signal.requiredResource === "project-source")!;
+      const inboxId = app.store.listActionRequests().find(({ sourceId }) => sourceId === sourceRequest.id)!.foremanInboxId!;
+      expect(app.store.db.query<{ waiting_foreman_id: string }>("SELECT waiting_foreman_id FROM unit_runs WHERE id=?").get(machineRun()!.id)?.waiting_foreman_id).toBe(inboxId);
+      await app.foreman.dispatch(inboxId);
+      expect(app.store.getForemanMessage(inboxId)).toMatchObject({ status: "done", businessStatus: "blocked_input", businessReason: "project-source-unavailable" });
+      expect(machineRun()?.status).toBe("waiting_resources");
+      expect(app.store.listOperatorSignals(system.id)).toHaveLength(1);
+      expect(app.store.resumeForemanAction(run.id, machineRun()!.id, inboxId)).toBeUndefined();
+      provideCheckout = true;
+      const action = app.store.listActionRequests().find(({ sourceId }) => sourceId === sourceRequest.id)!;
+      expect(app.store.retryWaitingForemanAction(run.id, machineRun()!.id, action.id)?.status).toBe("queued");
+      await app.foreman.dispatch(inboxId);
+      for (let attempt = 0; attempt < 40 && machineRun()?.status !== "completed"; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+      expect(app.store.getForemanMessage(inboxId)).toMatchObject({ status: "done", businessStatus: "applied" });
+      expect(machineRun()).toMatchObject({ status: "completed", outputs: [`material://project-source/${project.id}`] });
     } finally {
       app.stop();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("detaches a mistaken repository and retries the same Machine with the recorded requirements", async () => {
+    const root = mkdtempSync(join(tmpdir(), "mao-source-correction-"));
+    let launchedForeman = 0;
+    const app = createApp({
+      dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root,
+      runtime: { health: async () => ({ available: true, platform: process.platform, machine: null, executable: "fixture", rootless: true }) },
+      foreman: { spawn: () => {
+        launchedForeman += 1;
+        return processForFailure();
+      } },
+      operator: { spawn: () => processForRecord() },
+    });
+    const headers = { "content-type": "application/json" };
+    try {
+      const system = app.store.createBusinessSystem({ name: "Requirements-only system" });
+      const project = app.store.createIntake({ business_system_id: system.id, name: "Card", repo_url: "https://example.invalid/card.git" });
+      const [source] = project.sources;
+      const operator = `${project.id}:operator`;
+      const machine = `${project.id}:machine`;
+      app.store.updateBusinessSystemMetadata(system.id, {
+        graph: { nodes: [{ id: machine }, { id: operator }], edges: [{ source: machine, target: operator }] },
+      });
+      app.store.saveHarnessProfile({ runtime: "codex", role: "foreman", baseUrl: "", model: "fixture", mode: "session", executionMode: "trusted_container", image: `registry.example/foreman@sha256:${"a".repeat(64)}` });
+      app.store.saveHarnessProfile({ runtime: "codex", role: "operator", baseUrl: "", model: "fixture", mode: "session" });
+      const run = app.store.createBusinessRun(system.id, "test", {}, ["name=Test", "birthDate=2000-01-15"], true)!;
+      app.recoverQueuedWork();
+      for (let attempt = 0; attempt < 100 && !app.store.listActionRequests().length; attempt++) await new Promise((resolve) => setTimeout(resolve, 5));
+      const action = app.store.listActionRequests()[0]!;
+      await app.foreman.dispatch(action.foremanInboxId!);
+      expect(app.store.getForemanMessage(action.foremanInboxId!)?.status).toBe("failed");
+      expect(launchedForeman).toBe(1);
+      const machineId = action.unitRunId!;
+      const unit = () => app.store.getUnitRun(run.id, machineId);
+      expect(unit()).toMatchObject({ status: "waiting_resources", error: "waiting-foreman-action" });
+      const update = (body: object) => app.fetch(new Request(`http://localhost/api/v1/projects/${project.id}`, {
+        method: "PATCH", headers, body: JSON.stringify(body),
+      }));
+      const removal = { sources: [{ id: source.id, remove: true }] };
+      expect((await update(removal)).status).toBe(400);
+      expect(app.store.getProject(project.id)?.sources).toHaveLength(1);
+      const requirements = "Render a birthday card from name and birthDate.";
+      const corrected = await update({ ...removal, requirements });
+      expect(corrected.status).toBe(200);
+      expect(app.store.getProject(project.id)).toMatchObject({ metadata: { requirements }, sources: [] });
+      expect(app.store.getBusinessUnit(machine)?.machineRef).toBeUndefined();
+      expect(app.store.eventsAfter().find(({ type }) => type === "project.source.detached")?.data).toMatchObject({
+        projectId: project.id, sourceId: source.id, repository: source.repoUrl,
+      });
+      app.store.db.query("UPDATE unit_runs SET waiting_foreman_id=NULL WHERE id=?").run(machineId);
+      const retry = await app.fetch(new Request(`http://localhost/api/v1/business-systems/${system.id}/runs/${run.id}/unit-runs/${machineId}/actions/${encodeURIComponent(action.id)}/retry`, {
+        method: "POST", headers, body: "{}",
+      }));
+      expect(retry.status).toBe(202);
+      await app.foreman.dispatchRetry(action.foremanInboxId!);
+      for (let attempt = 0; attempt < 100 && app.store.getBusinessRun(run.id)?.status !== "completed"; attempt++) await new Promise((resolve) => setTimeout(resolve, 5));
+      expect(launchedForeman).toBe(1);
+      expect(app.store.getForemanMessage(action.foremanInboxId!)).toMatchObject({ status: "done", businessStatus: "applied" });
+      expect(unit()).toMatchObject({ id: machineId, status: "completed", inputs: ["name=Test", "birthDate=2000-01-15"] });
+      expect(app.store.getBusinessRun(run.id)?.status).toBe("completed");
+    } finally {
+      await app.shutdown();
       await rm(root, { recursive: true, force: true });
     }
   });
@@ -671,7 +766,7 @@ describe("Bun business execution loop", () => {
     }
   });
 
-  test("reuses the configured Foreman credential for an automatically bound Operator", async () => {
+  test("reuses a bridged Foreman profile's credentials and uses Operator egress", async () => {
     const root = mkdtempSync(join(tmpdir(), "mao-operator-profile-fallback-"));
     const vault = new VaultStore(join(root, "vault.json"), join(root, "vault.key"));
     const environments: Array<Record<string, string>> = [];
@@ -679,6 +774,9 @@ describe("Bun business execution loop", () => {
       dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root, vault,
       operator: { spawn: (_argv, options) => {
         environments.push({ ...(options.env ?? {}) });
+        expect(options).toMatchObject({ network: "egress", egressBaseUrl: "https://provider.example" });
+        expect(options.trustedForeman).toBeUndefined();
+        expect(options.operatorSandboxGrant).toBeUndefined();
         return processForRecord("cas://automatic-operator");
       } },
     });
@@ -689,7 +787,7 @@ describe("Bun business execution loop", () => {
       vault.put(secretRef, "operator-provider-secret");
       app.store.saveHarnessProfile({
         runtime: "codex", role: "foreman", baseUrl: "https://provider.example", model: "fixture", mode: "session",
-        executionMode: "trusted_container", image: `registry.example/foreman@sha256:${"a".repeat(64)}`, secretRef,
+        executionMode: "trusted_container", image: `registry.example/foreman@sha256:${"a".repeat(64)}`, network: "bridge", secretRef,
       });
       const run = app.store.createBusinessRun(system.id)!;
       const unitRun = app.store.listUnitRuns(run.id).find(({ unitId }) => unitId === `${project.id}:operator`)!;
@@ -697,6 +795,100 @@ describe("Bun business execution loop", () => {
       expect(app.store.getUnitRun(run.id, unitRun.id)).toMatchObject({ status: "completed" });
       expect(environments[0]).toMatchObject({ OPENAI_API_KEY: "operator-provider-secret", OPENAI_BASE_URL: "https://provider.example/v1" });
       expect(app.store.listArtifacts(project.id)).toHaveLength(1);
+    } finally {
+      await app.shutdown();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("routes Operator boot-time egress limits to Foreman and resumes only the granted wait", async () => {
+    const root = mkdtempSync(join(tmpdir(), "mao-operator-egress-permission-"));
+    const launches: string[] = [];
+    const app = createApp({
+      dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root, dispatchWork: false,
+      operator: { spawn: (_argv, options) => {
+        launches.push(options.network!);
+        if (options.operatorSandboxGrant?.network !== "bridge") throw new HarnessEgressUnavailable();
+        expect(options.operatorSandboxGrant).toEqual({ network: "bridge", readOnly: true });
+        return processForRecord("cas://sandbox-model-output");
+      } },
+    });
+    try {
+      const system = app.store.createBusinessSystem({ name: "Scoped execution" });
+      const project = app.store.createIntake({ business_system_id: system.id, name: "Input and output" });
+      const unitId = `${project.id}:operator`;
+      app.store.saveHarnessProfile({
+        runtime: "codex", role: "operator", baseUrl: "https://provider.example", model: "fixture", mode: "session",
+        image: `registry.example/worker@sha256:${"a".repeat(64)}`, network: "egress",
+      });
+      app.runtimeRevisions.createRevision({
+        businessSystemId: system.id, targetKind: "operator", targetId: unitId,
+        configuration: { sandboxGrant: { readOnly: true }, keep: "fixture" }, patchSummary: "Set execution configuration",
+      });
+      const run = app.store.createBusinessRun(system.id, "test", {}, ["quantity=2"], true)!;
+      const operatorRun = app.store.listUnitRuns(run.id).find((item) => item.unitId === unitId)!;
+      const previous = app.store.enqueueOperatorSignal({
+        businessSystemId: system.id, projectId: project.id, runId: run.id, unitRunId: operatorRun.id, unitId,
+        kind: "failed", severity: "error", summary: "Earlier unrelated failure", source: "platform", refs: [],
+        requiresAction: true, dedupeKey: "older-action-already-applied",
+      });
+      app.store.claimForemanMessage(previous.envelope.id);
+      app.store.finishForemanTurn(previous.envelope.id, { businessStatus: "applied" });
+      const otherResource = app.store.createSecretRequest({
+        projectId: project.id, name: "MAO_TEST_RESOURCE", vaultRef: "vault://test/existing-resource", status: "available",
+      });
+      app.store.linkUnitSecret(operatorRun.id, otherResource.id);
+      await app.operator.dispatch(run.id, operatorRun.id);
+      await app.operator.dispatch(run.id, operatorRun.id);
+      expect(app.store.getUnitRun(run.id, operatorRun.id)).toMatchObject({ status: "waiting_resources", error: "waiting-foreman-action", inputs: ["quantity=2"] });
+      expect(app.store.getBusinessRun(run.id)?.status).toBe("running");
+      const signal = app.store.listOperatorSignals(system.id).find((item) => item.kind === "permission_request")!;
+      const inbox = app.store.listForemanInbox().find((item) => item.id !== previous.envelope.id)!;
+      const actionId = `action:${signal.id}`;
+      expect(signal).toMatchObject({ kind: "permission_request", source: "platform", requiredResource: "sandbox-network", permissionRequest: { network: "bridge" } });
+      expect(app.store.getActionRequest(actionId)).toMatchObject({ status: "open", foremanInboxId: inbox.id, unitRunId: operatorRun.id });
+      expect(app.store.claimForemanMessage(inbox.id)?.status).toBe("claimed");
+      app.store.finishForemanTurn(inbox.id, { businessStatus: "applied" });
+      expect(app.store.getForemanMessage(inbox.id)).toMatchObject({ businessStatus: "no_change", businessReason: "sandbox-network-authorization-required" });
+      expect(app.store.getActionReceipt(actionId)).toMatchObject({ outcome: "no_change", reason: "sandbox-network-authorization-required" });
+      expect(app.store.resumeForemanAction(run.id, operatorRun.id, inbox.id)).toBeUndefined();
+      expect(app.store.retryWaitingForemanAction(run.id, operatorRun.id, actionId)).toMatchObject({ id: inbox.id, status: "queued" });
+      expect(app.store.resumeResourceRuns()).toEqual([]);
+      expect(app.store.resumeResourceRuns(otherResource.id)).toEqual([]);
+      app.store.recoverAppliedForemanActions();
+      expect(app.store.resumeForemanAction(run.id, operatorRun.id, previous.envelope.id)).toBeUndefined();
+      expect(app.store.listReadyUnitRuns(run.id)).toEqual([]);
+      expect(app.store.getUnitRun(run.id, operatorRun.id)?.status).toBe("waiting_resources");
+      const sibling = app.store.listUnitRuns(run.id).find((item) => item.unitId !== unitId)!;
+      expect(app.store.completeUnitRun(sibling.id, "failed", [], "unrelated failure")?.status).toBe("failed");
+      expect(app.store.retryBusinessRun(run.id)?.status).toBe("queued");
+      expect(app.store.getUnitRun(run.id, operatorRun.id)?.status).toBe("waiting_resources");
+
+      const otherRun = app.store.createBusinessRun(system.id, "test", {}, [], true)!;
+      const otherOperator = app.store.listUnitRuns(otherRun.id).find((item) => item.unitId === unitId)!;
+      await app.operator.dispatch(otherRun.id, otherOperator.id);
+      const [otherSignal] = app.store.listOperatorSignals(system.id).filter((item) => item.unitRunId === otherOperator.id);
+      app.store.cancelBusinessRun(otherRun.id);
+      expect(app.store.getActionRequest(`action:${otherSignal.id}`)).toMatchObject({ status: "cancelled" });
+
+      const apply = (patch: Record<string, unknown> = {}) => app.runtimeRevisions.grantOperatorPermission({
+        businessSystemId: system.id, targetId: unitId, signalId: signal.id, unitRunId: operatorRun.id,
+        scope: "queued", grant: { network: "bridge" }, ...patch,
+      });
+      expect(() => apply({ scope: "running" })).toThrow("PERMISSION_GRANT_STARTUP_SCOPE_INVALID");
+      expect(() => apply({ grant: { network: "bridge", runAs: "root" } })).toThrow("PERMISSION_GRANT_STARTUP_SCOPE_INVALID");
+      expect(() => apply({ signalId: otherSignal.id, unitRunId: otherOperator.id })).toThrow("PERMISSION_GRANT_SIGNAL_INVALID");
+      const granted = apply();
+      expect(granted.dispatchRunIds).toEqual([run.id]);
+      expect(granted.revision.configuration).toEqual({ sandboxGrant: { network: "bridge", readOnly: true }, keep: "fixture" });
+      expect(apply().permissionGrant.id).toBe(granted.permissionGrant.id);
+      expect(app.store.getActionReceipt(actionId)).toMatchObject({ outcome: "applied", result: { permissionGrantId: granted.permissionGrant.id } });
+      await app.operator.dispatch(run.id, operatorRun.id);
+      expect(app.store.getUnitRun(run.id, operatorRun.id)).toMatchObject({
+        status: "completed", inputs: ["quantity=2"], outputs: ["cas://sandbox-model-output"],
+      });
+      expect(app.store.getUnitRun(otherRun.id, otherOperator.id)?.status).toBe("cancelled");
+      expect(launches).toHaveLength(3);
     } finally {
       await app.shutdown();
       await rm(root, { recursive: true, force: true });

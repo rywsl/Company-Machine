@@ -35,7 +35,8 @@ import { commitObjectivePlan } from "./objective-plan-store";
 import { OfflineObjectiveWorkers, offlineObjectiveWorkerProfile } from "./objective-worker";
 import { asyncTableColumns } from "./state-database";
 import { readBusinessRunEvidence } from "./run-evidence";
-import { foremanMailboxRunSystems } from "./foreman-mailbox";
+import { foremanActionContext } from "./foreman-action-context";
+import { foremanMailboxPermissionGrantScope, foremanMailboxRunSystems, foremanPermissionGrantSignalQuery, foremanPermissionGrantUnitRunQuery, permissionGrantTargetMatches } from "./foreman-mailbox";
 import { foremanUnavailableGraceSeconds, redactHumanActionText, validateHumanActionAnswer } from "./human-action-cards";
 import { runProjectSecretValidator } from "./secret-validator";
 import { parseFactoryInputRefs, parseRawInputRefs, publicFactoryInputCandidates, rawInputInvalid, rawInputUnavailable, upstreamInputInvalid, upstreamInputUnavailable } from "./factory-run-inputs";
@@ -400,6 +401,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   const dispatchersPromise: Promise<AsyncDispatchers> = Promise.all([storePromise, kernelPromise]).then(([store, kernel]) => options.dispatchers ?? createAsyncDispatchers({
     store, cwd: options.cwd, spawn: options.spawn, acpSpawn: options.acpSpawn, deepSeekCheckpointRoot: asyncRoot,
     foremanWorkspaceRoot: join(asyncRoot, "foreman", "workspaces"),
+    factoryRoot: asyncRoot,
     deepSeekHandoff: checkpointKey ? { keyId: checkpointKey, blob: storage.blob, kms: storage.kms } : undefined,
     ensureRuntime, readSecret: options.readSecret ?? ((ref) => storage.secret.get(ref)),
     prepareSources,
@@ -431,7 +433,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       const binding = run?.metadata.kernel as { execution?: string } | undefined;
       if (binding?.execution !== "legacy") {
         if (options.machine) await options.machine(runId, unitRunId, workerStore, claimId, signal);
-        else await executeAsyncMachine(runId, unitRunId, workerStore, claimId, prepareSources, signal);
+        else {
+          const inboxId = await executeAsyncMachine(runId, unitRunId, workerStore, claimId, prepareSources, signal);
+          if (inboxId) dispatch("foreman", inboxId, workerStore, await dispatchersPromise);
+        }
         return;
       }
       const result = await kernel.execute(runId, unitRunId, signal, claimId);
@@ -1977,6 +1982,14 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (input.scope !== undefined && input.scope !== "future" && input.scope !== "queued" && input.scope !== "running") return response({ error: "scope must be future, queued, or running" }, 400);
         const target = await business.getBusinessUnit(input.target_id);
         if (!target || target.businessSystemId !== systemId || target.kind !== "operator") return response({ error: "permission grant target was not found in this business system" }, 404);
+        const mailboxProject = foremanMailboxPermissionGrantScope(request)?.projectId;
+        if (mailboxProject) {
+          const requestedSignal = typeof input.signal_id === "string" ? await business.db.query<{ unit_run_id: string }>(foremanPermissionGrantSignalQuery).get(input.signal_id, target.id, mailboxProject) : undefined;
+          if (target.projectId !== mailboxProject || !permissionGrantTargetMatches(input, requestedSignal)
+            || (typeof input.unit_run_id === "string" && !await business.db.query(foremanPermissionGrantUnitRunQuery).get(input.unit_run_id, target.id))) {
+            return response({ code: "FORBIDDEN_SCOPE", message: "权限授权目标不在当前项目范围内" }, 403);
+          }
+        }
         let requestedGrant;
         try { requestedGrant = validateOperatorSandboxGrant(input.grant); }
         catch (error) { return response({ error: redactError(error instanceof Error ? error.message : "invalid permission grant") }, 400); }
@@ -2058,6 +2071,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const signal = await business.recordOperatorSignalAndWake({
           ...input, runId, unitRunId, unitId: unit.id, businessSystemId: run.businessSystemId,
           projectId: unit.projectId, project_id: unit.projectId, dedupeKey: undefined, dedupe_key: undefined,
+          source: input.source === "script" ? "script" : "harness",
         });
         if (!signal.duplicate && signal.envelope) dispatch("foreman", signal.envelope.id, business, dispatchers);
         return response(signal.signal, signal.duplicate ? 200 : 201);
@@ -2246,9 +2260,21 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         }
          const scope = await systemScope(systemId);
          if (systemArtifacts[2] === "conversions") return response({ items: (await business.listBusinessConversions(systemId)).filter((item) => visibleConversion(item, scope.projectIds, scope.whole)) });
-         const units = await business.listBusinessUnits(systemId);
-         const visibleUnitIds = new Set((scope.whole ? units : units.filter((unit) => Boolean(unit.projectId && scope.projectIds.has(unit.projectId)))).map((unit) => unit.id));
-         return response({ items: await visibleSystemRuns(systemId, visibleUnitIds, scope.whole) });
+        const projectId = url.searchParams.get("project_id");
+        if (projectId !== null && !scope.projectIds.has(projectId)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该运行项目权限" }, 403);
+        const scoped = !scope.whole || projectId !== null;
+        if (!scoped && !mailboxRequest) return response({ items: await business.listBusinessRuns(systemId) });
+        const visibleUnitIds = !scoped ? undefined : new Set((await business.listBusinessUnits(systemId)).filter((unit) =>
+          unit.projectId && scope.projectIds.has(unit.projectId) && (projectId === null || unit.projectId === projectId)).map((unit) => unit.id));
+        const runs = await business.listBusinessRuns(systemId);
+        const items = await Promise.all(runs.map(async (run) => {
+          const unitRuns = await business.listUnitRuns(run.id);
+          const units = unitRuns.filter((unit) => !visibleUnitIds || visibleUnitIds.has(unit.unitId))
+            .map(({ id, unitId, status }) => ({ id, unitId, status }));
+          const { id, status, trigger } = run;
+          return !scoped || units.length ? { id, status, trigger, units } : undefined;
+        }));
+        return response({ items: items.filter(Boolean) });
       }
       const systemConversions = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/conversions$/);
       if (systemConversions && method === "POST") {
@@ -2350,6 +2376,56 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
            else start();
          }
         return response({ ...result.run, idempotent_replay: result.duplicate }, result.duplicate ? 200 : 202);
+      }
+      const runDiagnosis = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/runs\/([^/]+)\/diagnosis$/);
+      if (runDiagnosis && method === "GET") {
+        const systemId = id(runDiagnosis[1]);
+        const run = await business.getBusinessRun(id(runDiagnosis[2]));
+        if (!run || run.businessSystemId !== systemId) return response({ error: "run was not found" }, 404);
+        const scope = await systemScope(systemId);
+        const projectId = url.searchParams.get("project_id");
+        if (projectId !== null && !scope.projectIds.has(projectId)) {
+          return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该运行项目权限" }, 403);
+        }
+        const unitRunId = url.searchParams.get("unit_run_id");
+        const selected = unitRunId === null ? undefined : await business.getUnitRun(run.id, unitRunId);
+        if (unitRunId !== null && !selected) return response({ error: "unit run was not found" }, 404);
+        const unitRuns = selected ? [selected] : await business.listUnitRuns(run.id);
+        const scoped = !scope.whole || projectId !== null;
+        const visibleUnitIds = !scoped ? undefined : new Set((await business.listBusinessUnits(systemId)).filter((unit) =>
+          unit.projectId && scope.projectIds.has(unit.projectId) && (projectId === null || unit.projectId === projectId)).map((unit) => unit.id));
+        const units = visibleUnitIds ? unitRuns.filter((unit) => visibleUnitIds.has(unit.unitId)) : unitRuns;
+        if (scoped && !units.length) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该运行工位权限" }, 403);
+        const waits = await foremanActionContext(business.db, { systemId, runId: run.id, projectId: projectId ?? undefined, unitRunIds: scoped || selected ? units.map(({ id }) => id) : undefined, limit: 32 });
+        const byUnit = new Map(waits.map((wait) => [wait.unitRunId, wait]));
+        return response({ id: run.id, status: run.status, trigger: run.trigger, units: units.map(({ id, unitId, status }) => ({ id, unitId, status, wait: byUnit.get(id) })) });
+      }
+      const actionRetry = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/runs\/([^/]+)\/unit-runs\/([^/]+)\/actions\/([^/]+)\/retry$/);
+      if (actionRetry && method === "POST") {
+        const denied = roleDenied("foreman");
+        if (denied) return denied;
+        const [systemId, runId, unitRunId, actionId] = actionRetry.slice(1).map(id);
+        const run = await business.getBusinessRun(runId);
+        const unitRun = await business.getUnitRun(runId, unitRunId);
+        if (!run || run.businessSystemId !== systemId || !unitRun) return response({ error: "business run or unit run was not found" }, 404);
+        const projectId = url.searchParams.get("project_id");
+        if (projectId !== null || !hasWholeSystemScope(systemId)) {
+          const unit = await business.getBusinessUnit(unitRun.unitId);
+          if (!unit?.projectId || (projectId !== null && unit.projectId !== projectId) || !await visibleAsyncProject(unit.projectId)) {
+            return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该运行工位权限" }, 403);
+          }
+        }
+        const envelope = await business.retryWaitingForemanAction(runId, unitRunId, actionId);
+        if (!envelope) return response({ code: "FOREMAN_ACTION_NOT_RETRYABLE", message: "该工位当前没有可重试的厂长处理轮次" }, 409);
+        if (envelope.status === "queued") {
+          const start = () => {
+            if (dispatchers.retryForeman) void Promise.resolve(dispatchers.retryForeman(envelope.id, baseStore)).catch(() => undefined);
+            else dispatch("foreman", envelope.id, baseStore, dispatchers, true);
+          };
+          if (mailboxTransaction) mailboxTransaction.afterCommit.push(start);
+          else start();
+        }
+        return response({ inboxId: envelope.id, status: envelope.status }, 202);
       }
       const runMatch = url.pathname.match(/^\/api\/async\/runs\/([^/]+)(\/evidence)?$/);
       if (runMatch && method === "GET") {

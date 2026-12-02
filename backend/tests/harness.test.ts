@@ -290,7 +290,7 @@ test("rejects unresolved or unsafe Operator sandbox mounts", () => {
   }, [{ source: "/tmp/docker.sock", target: "/workspace/cache", readonly: false }])).toThrow("socket");
 });
 
-test("allows only a trusted Foreman to use the isolated bridge network", () => {
+test("requires a trusted Foreman or an explicit Operator grant for bridge networking", () => {
   const image = "registry.example/foreman@sha256:" + "a".repeat(64);
   const result = harnessProcessCommand(["claude"], {
     containerImage: image, network: "bridge", env: {}, trustedForeman: true,
@@ -300,6 +300,10 @@ test("allows only a trusted Foreman to use the isolated bridge network", () => {
   expect(() => harnessProcessCommand(["claude"], {
     containerImage: image, network: "bridge", env: {},
   })).toThrow("trusted Foreman");
+  const granted = harnessProcessCommand(["claude"], {
+    containerImage: image, network: "none", env: {}, operatorSandboxGrant: { network: "bridge" },
+  });
+  expect(granted.command[granted.command.indexOf("--network") + 1]).toBe("bridge");
 });
 
 test("passes a native Foreman mailbox through its local environment", () => {

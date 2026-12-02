@@ -166,6 +166,69 @@ test("async factory counts are project scoped and refresh when visible workstati
   }
 });
 
+test("async run diagnosis and action retry honor Foreman's project scope", async () => {
+  const previous = { scopes: process.env.MAO_AUTH_SCOPES_JSON, csrf: process.env.MAO_CSRF_TOKEN };
+  const root = mkdtempSync(join(tmpdir(), "mao-async-source-action-"));
+  process.env.MAO_AUTH_SCOPES_JSON = JSON.stringify({ foreman: { role: "foreman", projects: ["source-action-project"] } });
+  process.env.MAO_CSRF_TOKEN = "source-action-csrf";
+  const dispatched: string[] = [];
+  const app = createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" }, dispatchers: {
+    foreman: (inboxId) => { dispatched.push(inboxId); },
+  } });
+  try {
+    const store = await app.store;
+    const system = await store.createBusinessSystem({ name: "Source recovery" });
+    const owned = "source-action-project";
+    const sibling = "source-action-sibling";
+    for (const projectId of [owned, sibling]) {
+      await store.createProject({ id: projectId, businessSystemId: system.id, name: projectId });
+      await store.createBusinessUnit({ id: projectId + ":machine", businessSystemId: system.id, projectId, kind: "machine", name: projectId, status: "ready", metadata: {} });
+    }
+    const run = await store.createBusinessRun({ businessSystemId: system.id, dispatch: false });
+    const units = await store.listUnitRuns(run.id);
+    const waitForSource = async (projectId: string) => {
+      const unit = units.find(({ unitId }) => unitId === projectId + ":machine")!;
+      await store.completeUnitRun(unit.id, "waiting_resources", [], "waiting-foreman-action");
+      const { envelope, signal } = await store.recordOperatorSignalAndWake({
+        runId: run.id, unitRunId: unit.id, unitId: unit.unitId, businessSystemId: system.id, projectId,
+        kind: "resource_request", source: "platform", summary: "Prepare the project source", requiredResource: "project-source", requiresAction: true,
+      });
+      await store.claimForemanMessage(envelope!.id);
+      await store.failForemanMessage(envelope!.id, "Source preparation interrupted");
+      return { unit, envelope: envelope!, actionId: "action:" + signal.id };
+    };
+    const target = await waitForSource(owned);
+    const hidden = await waitForSource(sibling);
+    const path = `/api/v1/business-systems/${system.id}/runs`;
+    const headers = { authorization: "Bearer foreman", "x-mao-csrf": "source-action-csrf" };
+    const request = (suffix = "", method = "GET") => app.fetch(new Request("http://remote.example" + path + suffix, { method, headers }));
+    const listing = await request();
+    expect(await listing.json()).toMatchObject({ items: [{ id: run.id, units: [{ id: target.unit.id }] }] });
+    const diagnosis = await request(`/${run.id}/diagnosis`);
+    const result = await diagnosis.json() as { units: unknown[] };
+    expect(result.units).toHaveLength(1);
+    expect(result).toMatchObject({ units: [{ id: target.unit.id, wait: {
+      actions: [{ id: target.actionId, resource: "project-source", foremanStatus: "failed", receipt: { outcome: "failed" } }],
+    } }] });
+    expect((await request(`/${run.id}/diagnosis?unit_run_id=${hidden.unit.id}`)).status).toBe(403);
+    expect((await request(`/${run.id}/diagnosis?unit_run_id=${target.unit.id}`)).status).toBe(200);
+    expect((await request(`/${run.id}/unit-runs/${hidden.unit.id}/actions/${hidden.actionId}/retry`, "POST")).status).toBe(403);
+    const receipt = await store.getActionReceipt(target.actionId);
+    const retry = `/${run.id}/unit-runs/${target.unit.id}/actions/${target.actionId}/retry`;
+    expect((await request(retry, "POST")).status).toBe(202);
+    expect((await request(retry, "POST")).status).toBe(202);
+    expect(await store.getActionReceipt(target.actionId)).toEqual(receipt);
+    expect((await store.getForemanMessage(hidden.envelope.id))?.status).toBe("failed");
+    expect((await store.eventsAfter()).filter((event) => event.type === "foreman.message.requeued")).toHaveLength(1);
+    expect(dispatched).toContain(target.envelope.id);
+  } finally {
+    await app.shutdown();
+    rmSync(root, { recursive: true, force: true });
+    if (previous.scopes === undefined) delete process.env.MAO_AUTH_SCOPES_JSON; else process.env.MAO_AUTH_SCOPES_JSON = previous.scopes;
+    if (previous.csrf === undefined) delete process.env.MAO_CSRF_TOKEN; else process.env.MAO_CSRF_TOKEN = previous.csrf;
+  }
+});
+
 for (const kind of ["local", "openbao"] as const) {
   test(`project secret mutations respect the ${kind} deployment namespace`, async () => {
     const previous = { scopes: process.env.MAO_AUTH_SCOPES_JSON, csrf: process.env.MAO_CSRF_TOKEN };

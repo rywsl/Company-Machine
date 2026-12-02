@@ -342,11 +342,11 @@ export class RuntimeRevisionStore {
         ).get(businessSystemId, targetId)?.id ?? "";
       }
       if (!signalId) throw new Error("PERMISSION_GRANT_SIGNAL_REQUIRED");
-      const signal = this.store.db.query<{ id: string; unit_run_id: string; unit_id: string; kind: string; requires_action: number; status: string }>(
-        "SELECT id,unit_run_id,unit_id,kind,requires_action,status FROM operator_foreman_signals WHERE id=? AND business_system_id=?",
+      const signal = this.store.db.query<{ id: string; unit_run_id: string; unit_id: string; kind: string; requires_action: number; status: string; source: string; required_resource: string | null; foreman_inbox_id: string | null }>(
+        "SELECT id,unit_run_id,unit_id,kind,requires_action,status,source,required_resource,foreman_inbox_id FROM operator_foreman_signals WHERE id=? AND business_system_id=?",
       ).get(signalId, businessSystemId);
       const existing = this.store.db.query<any>("SELECT * FROM runtime_permission_grants WHERE signal_id=? ORDER BY created_at DESC,id DESC LIMIT 1").get(signalId);
-      const paused = signal && this.store.db.query<{ status: string; error: string | null }>("SELECT status,error FROM unit_runs WHERE id=?").get(signal.unit_run_id);
+      const paused = signal && this.store.db.query<{ status: string; error: string | null; waiting_foreman_id: string | null }>("SELECT status,error,waiting_foreman_id FROM unit_runs WHERE id=?").get(signal.unit_run_id);
       if (!signal || signal.kind !== "permission_request" || !signal.requires_action || signal.status === "cancelled" || signal.status === "denied" || (signal.status === "resolved" && !existing && !(paused?.status === "waiting_resources" && paused.error === "waiting-foreman-action")) || signal.unit_id !== targetId) {
         throw new Error("PERMISSION_GRANT_SIGNAL_INVALID");
       }
@@ -369,23 +369,35 @@ export class RuntimeRevisionStore {
         };
       }
       const grant = validateOperatorSandboxGrant(input.grant ?? input.permissionRequest ?? input.permission_request);
+      const startupNetwork = signal.source === "platform" && signal.required_resource === "sandbox-network";
+      if (paused?.status === "waiting_resources" && paused.waiting_foreman_id && paused.waiting_foreman_id !== signal.foreman_inbox_id) {
+        throw new Error("PERMISSION_GRANT_SIGNAL_INVALID");
+      }
+      if (startupNetwork && (
+        paused?.status !== "waiting_resources" || paused.error !== "waiting-foreman-action" || paused.waiting_foreman_id !== signal.foreman_inbox_id
+        || !signal.foreman_inbox_id || grant.network !== "bridge" || Object.keys(grant).length !== 1 || (input.scope !== undefined && input.scope !== "queued")
+      )) throw new Error("PERMISSION_GRANT_STARTUP_SCOPE_INVALID");
       const reason = typeof input.reason === "string" && input.reason.trim() ? input.reason.trim() : "Foreman approved Operator permission request";
       const createdBy = typeof input.createdBy === "string" && input.createdBy.trim() ? input.createdBy.trim() : "foreman";
       const scope: RuntimeControlScope = input.scope === "future" || input.scope === "running" ? input.scope : "queued";
       const now = this.store.timestamp();
-      const parentRevisionId = (this.store.db.query<{ id: string }>(
-        "SELECT id FROM runtime_revisions WHERE business_system_id=? AND target_kind='operator' AND target_id=? AND status='active' ORDER BY created_at DESC,id DESC LIMIT 1",
-      ).get(businessSystemId, targetId))?.id;
+      const parentRevision = this.store.db.query<{ id: string; capabilities: string; configuration: string }>(
+        "SELECT id,capabilities,configuration FROM runtime_revisions WHERE business_system_id=? AND target_kind='operator' AND target_id=? AND status='active' ORDER BY created_at DESC,id DESC LIMIT 1",
+      ).get(businessSystemId, targetId);
+      const previousConfiguration = startupNetwork ? parseJson(parentRevision?.configuration) : {};
+      const previousGrant = previousConfiguration.sandboxGrant ?? previousConfiguration.sandbox_grant;
+      const sandboxGrant = previousGrant === undefined ? grant : { ...validateOperatorSandboxGrant(previousGrant), ...grant };
       const revision: RuntimeRevision = {
-        id: this.store.uuid(), businessSystemId, targetKind: "operator", targetId, parentRevisionId,
-        capabilities: grant as unknown as Record<string, unknown>, configuration: { sandboxGrant: grant },
+        id: this.store.uuid(), businessSystemId, targetKind: "operator", targetId, parentRevisionId: parentRevision?.id,
+        capabilities: { ...(startupNetwork ? parseJson(parentRevision?.capabilities) : {}), ...grant },
+        configuration: { ...previousConfiguration, sandboxGrant },
         patchSummary: typeof input.patchSummary === "string" && input.patchSummary.trim() ? input.patchSummary.trim() : reason,
         patchDigest: typeof input.patchDigest === "string" ? input.patchDigest : undefined,
         createdBy, status: "draft", createdAt: now,
       };
       this.store.db.query(`INSERT INTO runtime_revisions
         (id,business_system_id,target_kind,target_id,parent_revision_id,capabilities,configuration,patch_summary,patch_digest,created_by,status,created_at,activated_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,NULL)`).run(revision.id, businessSystemId, "operator", targetId, parentRevisionId ?? null,
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,NULL)`).run(revision.id, businessSystemId, "operator", targetId, parentRevision?.id ?? null,
         json(revision.capabilities), json(revision.configuration), revision.patchSummary, revision.patchDigest ?? null, createdBy, "draft", now);
       const control: RuntimeControlRequest = {
         id: this.store.uuid(), businessSystemId, targetKind: "operator", targetId, revisionId: revision.id,
@@ -406,8 +418,8 @@ export class RuntimeRevisionStore {
       const effects: { dispatchRunIds: string[]; interrupted: Array<{ runId: string; unitRunId: string; sessionId: string }> } = { dispatchRunIds: [], interrupted: [] };
       if (scope !== "future") {
         const rows = this.store.db.query<{ run_id: string; unit_run_id: string; status: string; session_id: string | null }>(
-          "SELECT unit.run_id,unit.id AS unit_run_id,unit.status,unit.session_id FROM unit_runs AS unit JOIN business_runs AS run ON run.id=unit.run_id WHERE run.business_system_id=? AND unit.unit_id=? AND run.status IN ('queued','running','failed')",
-        ).all(businessSystemId, targetId);
+          "SELECT unit.run_id,unit.id AS unit_run_id,unit.status,unit.session_id FROM unit_runs AS unit JOIN business_runs AS run ON run.id=unit.run_id WHERE run.business_system_id=? AND unit.unit_id=? AND run.status IN ('queued','running','failed') AND (? IS NULL OR unit.id=?)",
+        ).all(businessSystemId, targetId, startupNetwork ? unitRunId : null, startupNetwork ? unitRunId : null);
         for (const row of rows) {
           const waiting = row.unit_run_id === unitRunId && row.status === "waiting_resources";
           const running = row.status === "running" && scope === "running";
@@ -415,8 +427,9 @@ export class RuntimeRevisionStore {
           if (!waiting && !running && !queued) continue;
           if (running && row.session_id) effects.interrupted.push({ runId: row.run_id, unitRunId: row.unit_run_id, sessionId: row.session_id });
           if (waiting || running) {
-            this.store.db.query("UPDATE unit_runs SET status='queued',session_id=NULL,outputs='[]',error=NULL,updated_at=? WHERE id=?").run(now, row.unit_run_id);
+            this.store.db.query("UPDATE unit_runs SET status='queued',session_id=NULL,error=NULL,waiting_foreman_id=NULL,updated_at=? WHERE id=?").run(now, row.unit_run_id);
             this.store.db.query("DELETE FROM unit_run_owners WHERE unit_run_id=?").run(row.unit_run_id);
+            if (running) this.store.appendUnitActivityChanged(businessSystemId, this.store.getBusinessUnit(targetId)?.projectId);
           }
           this.store.db.query("UPDATE business_runs SET status='queued',updated_at=? WHERE id=? AND status<>'completed'").run(now, row.run_id);
           this.store.authorizeBusinessRunDispatch(row.run_id);
@@ -424,6 +437,7 @@ export class RuntimeRevisionStore {
         }
         this.store.db.query("UPDATE operator_foreman_signals SET status='resolved',updated_at=? WHERE id=? AND status IN ('queued','acknowledged')").run(now, signalId);
       }
+      if (startupNetwork) this.store.recordActionReceipt(`action:${signalId}`, "applied", { permissionGrantId: permissionGrant.id, unitRunId, dispatchRunIds: effects.dispatchRunIds });
       this.store.db.query("UPDATE runtime_control_requests SET status='applied',applied_at=? WHERE id=?").run(now, control.id);
       const appliedControl = { ...control, status: "applied" as const, appliedAt: now };
       this.store.appendEvent("operator.permission.granted", { id: permissionGrant.id, signalId, revisionId: revision.id, controlId: control.id, businessSystemId, targetId, unitRunId, grantDigest, reason, createdBy, createdAt: now });

@@ -3,12 +3,14 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createAsyncApp } from "../src/async-server";
-import { AsyncForemanCoordinator, AsyncOperatorCoordinator } from "../src/async-coordinators";
+import { AsyncForemanCoordinator, AsyncOperatorCoordinator, executeAsyncMachine } from "../src/async-coordinators";
 import { AsyncBusinessStore } from "../src/async-db";
 import { FakeClock } from "../src/legacy/foundation";
 import { AsyncProviderStateDatabase } from "../src/state-database";
 import { BunSqliteStateProvider } from "../src/storage-bun-sql";
 import { createMaterialFileStage } from "../src/material-files";
+import { prepareProjectSources } from "../src/project-source-mounts";
+import { HarnessEgressUnavailable, operatorStartupPermission } from "../src/harness-sandbox";
 
 function processFor(lines: string[]) {
   const body = new TextEncoder().encode(`${lines.join("\n")}\n`);
@@ -24,6 +26,111 @@ function deferred() {
   const promise = new Promise<void>((done) => { resolve = done; });
   return { promise, resolve };
 }
+
+test("async Machine resumes the same waiting unit only after Foreman checkout verification", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-source-wait-"));
+  const store = await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" })));
+  const prepare: Parameters<typeof executeAsyncMachine>[4] = (project, settings) =>
+    prepareProjectSources(project, () => undefined, [root], { sourceCacheRoot: join(root, "source-cache"), ...settings });
+  let provideCheckout = false;
+  const foreman = new AsyncForemanCoordinator({
+    store, prepareSources: prepare, factoryRoot: root, foremanWorkspaceRoot: join(root, "workspaces"),
+    spawn: (_argv, options) => {
+      if (provideCheckout) {
+        const checkout = join(options.foremanWorkspace!, "project-1");
+        mkdirSync(checkout, { recursive: true });
+        writeFileSync(join(checkout, "README.md"), "Project checkout");
+      }
+      return processFor([
+        JSON.stringify({ type: "item.completed", item: { type: "command_execution", command: "pwd", exit_code: 0 } }),
+        JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "Source checked" } }),
+        JSON.stringify({ type: "turn.completed" }),
+      ]);
+    },
+  });
+  try {
+    await store.saveHarnessProfile({ role: "foreman", runtime: "codex", model: "fixture", execution_mode: "trusted_container", image: `registry.example/foreman@sha256:${"a".repeat(64)}` });
+    const system = await store.createBusinessSystem({ name: "Async project source" });
+    const project = await store.createIntake({ businessSystemId: system.id, name: "Repository", repoUrl: "https://github.com/example/repository.git" });
+    const machine = await store.createBusinessUnit({ id: `${project.id}:machine`, businessSystemId: system.id, projectId: project.id, kind: "machine", name: "Machine", status: "ready", metadata: {} });
+    const run = await store.createBusinessRun({ businessSystemId: system.id });
+    const pending = (await store.listUnitRuns(run.id)).find(({ unitId }) => unitId === machine.id)!;
+    await store.prepareUnitExecution(pending);
+    const claimed = await store.claimUnitRun(run.id, machine.id, "source-attempt");
+    expect(claimed?.id).toBe(pending.id);
+    await executeAsyncMachine(run.id, pending.id, store, "source-attempt", prepare);
+    expect(await store.getUnitRun(run.id, pending.id)).toMatchObject({ status: "waiting_resources", error: "waiting-foreman-action" });
+    const [action] = await store.listActionRequests();
+    expect(action).toMatchObject({ runId: run.id, unitRunId: pending.id, status: "open" });
+    const inboxId = action.foremanInboxId!;
+    await foreman.dispatch(inboxId);
+    expect(await store.getForemanMessage(inboxId)).toMatchObject({ status: "done", businessStatus: "blocked_input", businessReason: "project-source-unavailable" });
+    expect(await store.resumeForemanAction(run.id, pending.id, inboxId)).toBeUndefined();
+    expect(await store.getUnitRun(run.id, pending.id)).toMatchObject({ status: "waiting_resources" });
+
+    provideCheckout = true;
+    expect((await store.retryWaitingForemanAction(run.id, pending.id, action.id))?.status).toBe("queued");
+    await foreman.dispatch(inboxId);
+    expect(await store.getForemanMessage(inboxId)).toMatchObject({ status: "done", businessStatus: "applied" });
+    expect(await store.getUnitRun(run.id, pending.id)).toMatchObject({ status: "queued" });
+    expect((await store.claimUnitRun(run.id, machine.id, "verified-source-attempt"))?.id).toBe(pending.id);
+    await executeAsyncMachine(run.id, pending.id, store, "verified-source-attempt", prepare);
+    expect(await store.getUnitRun(run.id, pending.id)).toMatchObject({ status: "completed", outputs: [`material://machine/${pending.id}`] });
+  } finally {
+    await foreman.close();
+    await store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("async project correction preserves the requirements and retries the same waiting Machine", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-source-correction-"));
+  const app = createAsyncApp({
+    root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" },
+    dispatchers: {},
+  });
+  const store = await app.store;
+  const foreman = new AsyncForemanCoordinator({ store, spawn: () => { throw new Error("text-only recovery must not launch a Harness"); } });
+  const prepare: Parameters<typeof executeAsyncMachine>[4] = (project, settings) =>
+    prepareProjectSources(project, () => undefined, [root], { sourceCacheRoot: join(root, "source-cache"), ...settings });
+  try {
+    const requirements = "Render a birthday card from name and birthDate.";
+    const original = (await store.onboardProject({ name: "Text project", requirements }, false))!.project;
+    expect((await store.getProject(original.id))?.metadata.requirements).toBe(requirements);
+    expect(await store.listProjectSources(original.id)).toEqual([]);
+    const system = await store.createBusinessSystem({ name: "Async project source correction" });
+    const project = await store.createIntake({ businessSystemId: system.id, name: "Card", repoUrl: "https://example.invalid/card.git" });
+    await store.saveHarnessProfile({ role: "foreman", runtime: "codex", model: "fixture", execution_mode: "trusted_container", image: `registry.example/foreman@sha256:${"a".repeat(64)}` });
+    const machine = await store.createBusinessUnit({ id: `${project.id}:machine`, businessSystemId: system.id, projectId: project.id, kind: "machine", name: "Machine", status: "ready", metadata: {} });
+    const run = await store.createBusinessRun({ businessSystemId: system.id, inputs: ["name=Test", "birthDate=2000-01-15"] });
+    const [unit] = await store.listUnitRuns(run.id);
+    await store.prepareUnitExecution(unit);
+    expect((await store.claimUnitRun(run.id, machine.id, "source-attempt"))?.id).toBe(unit.id);
+    const inbox = (await executeAsyncMachine(run.id, unit.id, store, "source-attempt", prepare))!;
+    expect(await store.claimForemanMessage(inbox)).toBeDefined();
+    await store.failForemanMessage(inbox, "SESSION_TIMEOUT");
+    const [action] = await store.listActionRequests();
+    expect(action.status).toBe("failed");
+    const [source] = project.sources;
+    const correction = await app.fetch(new Request(`http://localhost/api/v1/projects/${project.id}`, {
+      method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ requirements, sources: [{ id: source.id, remove: true }] }),
+    }));
+    expect(correction.status).toBe(200);
+    expect(await store.listProjectSources(project.id)).toEqual([]);
+    expect((await store.getProject(project.id))?.metadata.requirements).toBe(requirements);
+    expect((await store.eventsAfter(0)).find(({ type }) => type === "project.source.detached")?.data).toMatchObject({ projectId: project.id, sourceId: source.id, repository: source.repoUrl });
+    expect((await store.retryWaitingForemanAction(run.id, unit.id, action.id))?.status).toBe("queued");
+    await foreman.dispatch(inbox);
+    expect(await store.getForemanMessage(inbox)).toMatchObject({ status: "done", businessStatus: "applied" });
+    expect((await store.claimUnitRun(run.id, machine.id, "verified-text-attempt"))?.id).toBe(unit.id);
+    await executeAsyncMachine(run.id, unit.id, store, "verified-text-attempt", prepare);
+    expect(await store.getUnitRun(run.id, unit.id)).toMatchObject({ status: "completed", inputs: ["name=Test", "birthDate=2000-01-15"] });
+  } finally {
+    await foreman.close();
+    await app.shutdown();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("persists one Claude CLI cost receipt per owned Foreman or Operator invocation", async () => {
   const store = await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" })));
@@ -318,6 +425,129 @@ async function checkAsyncHarnessWaitRecovery(resume: "configuration" | "startup 
 for (const resume of ["configuration", "startup recovery"] as const) {
   test(`async Operator resumes missing and mismatched Harness waits through ${resume}`, () => checkAsyncHarnessWaitRecovery(resume));
 }
+
+test("async Operator uses endpoint egress when ACP borrows a bridged Foreman profile", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-operator-fallback-egress-"));
+  const app = createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" } });
+  const store = await app.store;
+  const baseUrl = "https://provider.example";
+  const coordinator = new AsyncOperatorCoordinator({
+    store, ensureRuntime: async () => {},
+    acpSpawn: (_argv, options) => {
+      expect(options).toMatchObject({ network: "egress", egressBaseUrl: baseUrl });
+      expect(options.trustedForeman).toBeUndefined();
+      expect(options.operatorSandboxGrant).toBeUndefined();
+      let output!: ReadableStreamDefaultController<Uint8Array>;
+      const emit = (value: object) => output.enqueue(new TextEncoder().encode(JSON.stringify({ jsonrpc: "2.0", ...value }) + "\n"));
+      return {
+        stdout: new ReadableStream({ start(controller) { output = controller; } }),
+        stdin: { write(data) {
+          const request = JSON.parse(new TextDecoder().decode(data));
+          if (request.method === "initialize") emit({ id: request.id, result: { protocolVersion: 1 } });
+          if (request.method === "session/new") emit({ id: request.id, result: { sessionId: "borrowed-profile" } });
+          if (request.method === "session/prompt") {
+            emit({ method: "mao.record", params: { record_type: "material", kind: "report", ref: "material://connected", summary: "Connected" } });
+            emit({ id: request.id, result: { stopReason: "end_turn" } });
+          }
+        } },
+        kill() { output.close(); },
+      };
+    },
+  });
+  try {
+    const system = await store.createBusinessSystem({ name: "Automatic Operator" });
+    const project = await store.createProject({ businessSystemId: system.id, name: "Project" });
+    await store.createBusinessUnit({ id: "formatter", businessSystemId: system.id, projectId: project.id, kind: "operator", name: "Formatter", status: "ready", metadata: {} });
+    await store.saveHarnessProfile({
+      runtime: "kimi-code", role: "foreman", model: "fixture", base_url: baseUrl, execution_mode: "trusted_container",
+      image: `registry.example/foreman@sha256:${"a".repeat(64)}`, network: "bridge",
+    });
+    const run = await store.createBusinessRun({ businessSystemId: system.id });
+    await coordinator.dispatch(run.id);
+    expect(await store.listUnitRuns(run.id)).toMatchObject([{ status: "completed", outputs: ["material://connected"] }]);
+  } finally {
+    await coordinator.close();
+    await app.shutdown();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("async Operator requests and resumes the exact startup network permission", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-operator-startup-permission-"));
+  const store = await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" })));
+  const image = `registry.example/operator@sha256:${"a".repeat(64)}`;
+  const baseUrl = "https://provider.example/v1";
+  const launchFailure = new HarnessEgressUnavailable();
+  let attempts = 0;
+  const coordinator = new AsyncOperatorCoordinator({
+    store, ensureRuntime: async () => {},
+    spawn: (_argv, options) => {
+      attempts++;
+      if (options.operatorSandboxGrant?.network !== "bridge") throw launchFailure;
+      expect(options.operatorSandboxGrant).toEqual({ network: "bridge", readOnly: true });
+      return processFor([
+        JSON.stringify({ type: "mao.record", record_type: "material", kind: "report", ref: "material://connected", summary: "Connected" }),
+        JSON.stringify({ type: "result", result: "done" }),
+      ]);
+    },
+  });
+  try {
+    const system = await store.createBusinessSystem({ name: "Permission requests" });
+    const project = await store.createProject({ businessSystemId: system.id, name: "Reports" });
+    const operator = await store.createBusinessUnit({ id: "reporter", businessSystemId: system.id, projectId: project.id, kind: "operator", name: "Reporter", status: "ready", metadata: {} });
+    await store.saveHarnessProfile({ runtime: "claude-code", role: "operator", model: "fixture", base_url: baseUrl, execution_mode: "trusted_container", image, network: "egress" });
+    await store.createRevision({ businessSystemId: system.id, targetKind: "operator", targetId: operator.id, patchSummary: "Existing read-only configuration", configuration: { sandboxGrant: { readOnly: true }, option: "preserved" } });
+    const run = await store.createBusinessRun({ businessSystemId: system.id, inputs: ["language=zh"] });
+    const unrelated = await store.createBusinessRun({ businessSystemId: system.id });
+    const [unit] = await store.listUnitRuns(run.id);
+    await coordinator.dispatch(run.id);
+    await coordinator.dispatch(run.id);
+    expect(attempts).toBe(1);
+    expect(await store.getUnitRun(run.id, unit.id)).toMatchObject({ status: "waiting_resources", error: "waiting-foreman-action" });
+    const [signal] = await store.listOperatorSignals(system.id);
+    expect(signal).toMatchObject({ kind: "permission_request", source: "platform", runId: run.id, unitRunId: unit.id, requiredResource: "sandbox-network", permissionRequest: { network: "bridge" } });
+    expect(await store.listOperatorSignals(system.id)).toHaveLength(1);
+    const [action] = await store.listActionRequests();
+    const inboxId = action.foremanInboxId!;
+    expect(await store.listQueuedForemanMessageIds()).toEqual([inboxId]);
+    const envelope = await store.getForemanMessage(inboxId);
+    expect((await store.getTalkMessage(envelope!.messageId))?.metadata).toMatchObject({
+      unit_run_id: unit.id, signal_id: signal.id, permission_request: { network: "bridge" },
+    });
+    await store.replyForemanMessage(inboxId, "Unrelated platform write", {}, undefined, "applied");
+    expect(await store.getActionReceipt(action.id)).toMatchObject({ outcome: "no_change", reason: "sandbox-network-authorization-required" });
+    expect(await store.resumeForemanAction(run.id, unit.id, inboxId)).toBeUndefined();
+    expect(await store.getUnitRun(run.id, unit.id)).toMatchObject({ status: "waiting_resources" });
+    const grantInput = { businessSystemId: system.id, targetId: operator.id, signalId: signal.id, unitRunId: unit.id };
+    await expect(store.grantOperatorPermission({ ...grantInput, grant: { network: "bridge", runAs: "root" } })).rejects.toThrow("PERMISSION_REQUEST_INVALID:network");
+    const grant = await store.grantOperatorPermission({ ...grantInput, grant: { network: "bridge" } });
+    expect(grant.dispatchRunIds).toEqual([run.id]);
+    expect(grant.revision.configuration).toMatchObject({ sandboxGrant: { network: "bridge", readOnly: true }, option: "preserved" });
+    expect(await store.getActionReceipt(action.id)).toMatchObject({ outcome: "applied", result: { permissionGrantId: grant.permissionGrant.id, unitRunId: unit.id } });
+    expect((await store.listUnitRuns(unrelated.id))[0].status).toBe("queued");
+    await coordinator.dispatch(run.id);
+    expect(await store.getUnitRun(run.id, unit.id)).toMatchObject({ status: "completed", inputs: ["language=zh"], outputs: ["material://connected"] });
+    const replay = await store.grantOperatorPermission({ ...grantInput, grant: { network: "bridge" } });
+    expect(replay.dispatchRunIds).toEqual([]);
+    expect(replay.permissionGrant.id).toBe(grant.permissionGrant.id);
+    expect(attempts).toBe(2);
+    const [unrelatedUnit] = await store.listUnitRuns(unrelated.id);
+    await coordinator.dispatch(unrelated.id);
+    const unrelatedSignal = (await store.listOperatorSignals(system.id)).find((entry) => entry.unitRunId === unrelatedUnit.id);
+    expect(unrelatedSignal).toMatchObject({ kind: "permission_request", runId: unrelated.id });
+    await store.cancelBusinessRun(unrelated.id);
+    await expect(store.grantOperatorPermission({
+      ...grantInput, signalId: unrelatedSignal?.id, unitRunId: unrelatedUnit.id, grant: { network: "bridge" },
+    })).rejects.toThrow("PERMISSION_GRANT_SIGNAL_INVALID");
+    expect(await store.getUnitRun(unrelated.id, unrelatedUnit.id)).toMatchObject({ status: "cancelled" });
+    expect(operatorStartupPermission(new Error(launchFailure.message), { image, baseUrl, network: "egress" })).toBeUndefined();
+    expect(operatorStartupPermission(launchFailure, { image, baseUrl, network: "egress", grant: { network: "bridge" } })).toBeUndefined();
+  } finally {
+    await coordinator.close();
+    await store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("async Operator waits for every linked project secret and retains only successful records", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-async-operator-secrets-"));

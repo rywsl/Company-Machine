@@ -1,21 +1,23 @@
-import { existsSync, mkdirSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { EventBus } from "./event-bus";
 import type { SqliteStore } from "./db";
 import { businessSystemHidden, type ForemanTurnState } from "./models";
 import { projectSourceFacts } from "./project-sources";
-import type { PrepareProjectSources, PreparedProjectSources } from "./project-source-mounts";
-import { openForemanMailbox } from "./foreman-mailbox";
+import { adoptForemanCheckouts, verifyForemanProjectSources, type PrepareProjectSources, type PreparedProjectSources } from "./project-source-mounts";
+import { requirementsOnlySourceReady } from "./project-sources";
+import { currentProjectSourceWait } from "./foreman-action-retry";
+import { foremanPermissionSignalQuery, openForemanMailbox, type ForemanPermissionSignal } from "./foreman-mailbox";
 import type { RegisterRepository } from "./project-registration";
 import { AcpTransport, defaultAcpSpawn, type AcpSpawn } from "./acp";
 import { OfficialCliTransport, foremanContainerNetwork, useAcpProcess, harnessControlPlaneRoot, harnessEndpointEnv, harnessFailureReason, harnessEventOfficialFailure, harnessEventTransportFailure, resolveOfficialHarness, type HarnessSessionRequest, type OfficialSpawn } from "./harness";
 import { HarnessTurn } from "./harness-turn";
 import { ForemanReplyRedactor, foremanCredentialAsync, redactForemanText } from "./foreman-credentials";
 import { writePlatformContract } from "./platform-contract";
-import { SourceFetcher } from "./source-fetcher";
 import { randomUuid } from "./legacy/foundation";
 import { getActivePlatformSettings } from "./platform-settings";
 import { promptText } from "./prompt-catalog";
+import { foremanActionContext } from "./foreman-action-context";
 
 function redactForemanValue(value: unknown, credential?: string): unknown {
   if (typeof value === "string") return redactForemanText(value, credential);
@@ -63,23 +65,6 @@ export class ForemanCoordinator {
 
   constructor(private readonly options: ForemanCoordinatorOptions) {
     this.cwd = options.cwd ?? harnessControlPlaneRoot;
-  }
-
-  private adoptPreparedSources(project: NonNullable<ReturnType<SqliteStore["getProject"]>>, workspace: string | undefined): void {
-    if (!workspace) return;
-    const factoryRoot = this.options.factoryEnv?.FACTORY_ROOT;
-    if (!factoryRoot) return;
-    const fetcher = new SourceFetcher({ cacheRoot: join(factoryRoot, "source-cache") });
-    for (const [offset, source] of project.sources.entries()) {
-      if (source.kind !== "repo_url" || !source.repoUrl) continue;
-      const candidates = [join(workspace, `project-${offset + 1}`), ...(offset === 0 ? [join(workspace, "project")] : [])];
-      const checkout = candidates.find((candidate) => existsSync(candidate));
-      if (!checkout) continue;
-      const adopted = fetcher.adopt(source.repoUrl, checkout);
-      if (adopted) this.options.events.publish("foreman.source.adopted", {
-        projectId: project.id, sourceId: source.id, revision: adopted.revision, digest: adopted.digest, tool: adopted.tool,
-      });
-    }
   }
 
   dispatch(id: string): Promise<void> {
@@ -149,6 +134,26 @@ export class ForemanCoordinator {
     if (this.closed) return;
     const envelope = this.options.store.getForemanMessage(id);
     if (!envelope || envelope.status !== "queued") return;
+    const message = this.options.store.talkMessageMetadata(envelope.messageId);
+    const projectId = typeof message.project_id === "string" ? message.project_id : undefined;
+    const project = projectId ? this.options.store.getProject(projectId) : undefined;
+    const sourceWait = message.signal_kind === "resource_request" && message.required_resource === "project-source";
+    if (sourceWait && typeof message.run_id === "string" && typeof message.unit_run_id === "string"
+      && typeof message.signal_id === "string" && project?.businessSystemId === message.business_system_id
+      && requirementsOnlySourceReady(project)
+      && this.options.store.db.query(currentProjectSourceWait).get(id, message.signal_id, message.run_id, message.unit_run_id, message.business_system_id, projectId)) {
+      const claimToken = randomUuid();
+      if (!this.options.store.claimForemanMessage(id, claimToken)) return;
+      const committed = this.options.store.finishForemanTurn(id, {
+        reply: { body: "已核对项目的文本需求，当前可以恢复 Machine。", metadata: { source: "platform" } },
+        businessStatus: "applied", projectSourceReady: true, claimToken,
+      });
+      for (const event of committed) this.options.events.notifyCommitted(event);
+      if (committed.length && this.options.store.resumeForemanAction(message.run_id, message.unit_run_id, id)) {
+        await this.options.resumeOperator?.(message.run_id, message.unit_run_id);
+      }
+      return;
+    }
     const profile = this.options.store.listHarnessProfiles().find((item) => item.role === "foreman");
     const definition = profile ? resolveOfficialHarness(profile.runtime) : undefined;
     if (!profile || !definition) {
@@ -233,14 +238,11 @@ export class ForemanCoordinator {
         persistentProfile = true;
         this.activeProfiles.add(profile.id);
       }
-      const message = this.options.store.talkMessageMetadata(claimed.messageId);
       const intake = message.source === "project-intake";
       const history = this.options.store.previousForemanTurns(id).map(({ user, foreman }) => ({
         user: redactForemanText(user, credential?.value),
         foreman: foreman === undefined ? undefined : redactForemanText(foreman, credential?.value),
       }));
-      const projectId = typeof message.project_id === "string" ? message.project_id : undefined;
-      const project = projectId ? this.options.store.getProject(projectId) : undefined;
       if (project && profile.image && this.options.prepareSources) {
         const prepared = this.options.prepareSources(project, { cloneRepositories: false }).then((result) => {
           if (finishing) result?.close();
@@ -268,11 +270,18 @@ export class ForemanCoordinator {
       const platformContractRoot = profile.image && this.options.foremanWorkspaceRoot
         ? writePlatformContract(join(this.options.foremanWorkspaceRoot, ".platform", workspaceKey(profile.id), workspaceKey(project?.id ?? "general")), "foreman", getActivePlatformSettings().promptLocale)
         : undefined;
-      const intakeSystem = intake && project?.businessSystemId ? this.options.store.getBusinessSystem(project.businessSystemId) : undefined;
-      const systems = intake ? (intakeSystem ? [intakeSystem] : []) : this.options.store.listBusinessSystems();
+      const referencedSystemId = typeof message.business_system_id === "string" ? message.business_system_id : project?.businessSystemId;
+      const scopedSystem = referencedSystemId ? this.options.store.getBusinessSystem(referencedSystemId) : undefined;
+      const systems = scopedSystem ? [scopedSystem] : intake || referencedSystemId ? [] : this.options.store.listBusinessSystems();
       if (this.options.fetchBusiness) {
+        let permissionSignal: ForemanPermissionSignal | null | undefined;
+        if (message.signal_kind === "permission_request") {
+          permissionSignal = typeof message.signal_id === "string"
+            ? this.options.store.db.query<ForemanPermissionSignal>(foremanPermissionSignalQuery).get(id, message.signal_id) ?? null
+            : null;
+        }
         mailbox = openForemanMailbox({
-          inboxId: id, systems: new Set(systems.map(({ id }) => id)), projectId: project?.id,
+          inboxId: id, systems: new Set(systems.map(({ id }) => id)), projectId, permissionSignal,
           projectSystem: (id) => this.options.store.getProject(id)?.businessSystemId,
           redactText: (text) => redactForemanText(text, credential?.value),
           onOperation: (record) => {
@@ -282,7 +291,6 @@ export class ForemanCoordinator {
         }, this.options.fetchBusiness, intake ? undefined : this.options.registerRepository);
         owner.stopMailbox = mailbox.stop;
       }
-      const referencedSystemId = typeof message.business_system_id === "string" ? message.business_system_id : project?.businessSystemId;
       const referencedArtifacts = [...(Array.isArray(message.artifact_refs) ? message.artifact_refs : []), ...(Array.isArray(message.material_refs) ? message.material_refs : [])]
         .filter((item): item is string => typeof item === "string" && item.length > 0);
       const referencedRecords = referencedSystemId && referencedArtifacts.length
@@ -299,9 +307,12 @@ export class ForemanCoordinator {
       const explicitRefs = Array.isArray(message.references)
         ? message.references.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object" && !Array.isArray(item))).slice(0, 16)
         : [];
+      const waits = referencedSystemId ? await foremanActionContext(this.options.store.db, {
+        systemId: referencedSystemId, projectId, metadata: message, credential: credential?.value,
+      }) : [];
       const locale = getActivePlatformSettings().promptLocale;
-      const referenceContext = referencedRecords.length || runContext || runtimeContext || explicitRefs.length
-        ? promptText(locale, "foreman.referenceContext", { context: JSON.stringify({ artifacts: referencedRecords, run: runContext, runtime: runtimeContext, references: explicitRefs }) }) : "";
+      const referenceContext = referencedRecords.length || runContext || runtimeContext || explicitRefs.length || waits.length
+        ? promptText(locale, "foreman.referenceContext", { context: JSON.stringify({ businessSystemId: referencedSystemId, artifacts: referencedRecords, run: runContext, runtime: runtimeContext, references: explicitRefs, waits }) }) : "";
       const projectContext = project
         ? promptText(locale, "foreman.projectContext", { projectId: project.id, systemId: project.businessSystemId ?? "" })
         : "";
@@ -311,6 +322,7 @@ export class ForemanCoordinator {
       const summary = systems.map((system) => `- ${system.id} ${system.name} (${system.status}${businessSystemHidden(system) ? ", hidden" : ""})`).join("\n") || (locale === "en-US" ? "- No business systems" : "- 尚未建立业务系统");
       const task = `${history.length ? promptText(locale, "foreman.history", { history: JSON.stringify(history) }) : ""}${promptText(locale, "foreman.currentMessage", { message: claimed.text })}${projectContext}${referenceContext}${sourceTask}${promptText(locale, "foreman.systemSummary", { summary })}`;
       const contract = promptText(locale, "foreman.contract")
+        + " " + promptText(locale, "foreman.diagnosis")
         + (profile.image ? ` ${promptText(locale, "foreman.trustedContainer")}` : "")
         + (platformContractRoot ? ` ${promptText(locale, "foreman.platformContract")}` : "")
         + (mailbox ? ` ${promptText(locale, "foreman.mailboxContract")}` : ` ${promptText(locale, "foreman.nativeBusinessContract")} ${intake ? promptText(locale, "foreman.businessSequence") : promptText(locale, "foreman.nativeRegistrationContract")}`);
@@ -372,7 +384,9 @@ export class ForemanCoordinator {
           const isReply = event.type === "text.delta" || (event.type === "session.finished" && !receivedDelta);
           const text = event.text === undefined ? undefined : isReply ? redactor.write(event.text) : redactForemanText(event.text, credential?.value);
           if (event.type === "text.delta" && event.text) receivedDelta = true;
-          if (event.type === "tool.started" || event.type === "tool.finished" || event.type === "record" || event.type === "secret.request") sideEffect = true;
+          if (event.type === "secret.request" || (event.type === "record" &&
+            (event.raw?.type === "mao.record" || event.raw?.type === "record" ||
+              event.raw?.method === "mao.record" || event.raw?.method === "record"))) sideEffect = true;
           const failedEvent = event.type === "session.failed" || harnessEventOfficialFailure(event) || harnessEventTransportFailure(event);
           if (failedEvent) failure = text || redactForemanText(harnessFailureReason(event), credential?.value);
           const source = harnessEventTransportFailure(event) ? "transport" : failedEvent ? "official" : event.metadata?.processExit === true ? "process" : undefined;
@@ -432,13 +446,21 @@ export class ForemanCoordinator {
       }
       if (mailbox) await turn.wait(mailbox.flush());
       if (stopped()) return;
-      if (project && profile.image) this.adoptPreparedSources(project, workspace);
+      const latestProject = project && this.options.store.getProject(project.id);
+      const factoryRoot = this.options.factoryEnv?.FACTORY_ROOT;
+      const adopted = latestProject && workspace && factoryRoot ? adoptForemanCheckouts(latestProject, workspace, factoryRoot) : [];
+      for (const source of adopted) this.options.events.publish("foreman.source.adopted", source);
+      const projectSourceReady = Boolean(sourceWait && latestProject && this.options.prepareSources
+        && await verifyForemanProjectSources(latestProject, this.options.prepareSources));
+      if (stopped()) return;
+      const applied = sourceWait ? projectSourceReady : Boolean(mailbox?.operationCount || result.sideEffect || adopted.length);
       const replyBody = result.reply.trim();
       const committed = this.options.store.finishForemanTurn(id, {
         reply: replyBody ? { body: replyBody, metadata: { turn_id: officialId ?? id, harness: definition.id } } : undefined,
         session: persistent && officialId ? { profileId: profile.id, sessionId: officialId } : undefined,
-        businessStatus: mailbox && mailbox.operationCount > 0 || result.sideEffect ? "applied" : "no_change",
-        businessReason: mailbox && mailbox.operationCount > 0 || result.sideEffect ? undefined : "本轮没有观察到业务写操作",
+        businessStatus: applied ? "applied" : sourceWait ? "blocked_input" : "no_change",
+        businessReason: applied ? undefined : sourceWait ? "project-source-unavailable" : "本轮没有观察到业务写操作",
+        projectSourceReady,
         claimToken,
       });
       if (!committed.length) return;
@@ -446,11 +468,7 @@ export class ForemanCoordinator {
       const signalRunId = typeof message.run_id === "string" ? message.run_id : undefined;
       const signalUnitRunId = typeof message.unit_run_id === "string" ? message.unit_run_id : undefined;
       const signalId = typeof message.signal_id === "string" ? message.signal_id : undefined;
-      // A capability signal pauses its Operator as a failed, retryable unit.
-      // Once this Foreman turn actually changes the business system or uses a
-      // tool, retry the frozen run so the Operator observes the new capability.
-      // A text-only reply leaves the run waiting for the next Foreman action.
-      if (signalId && signalRunId && ((mailbox?.operationCount ?? 0) > 0 || result.sideEffect)) {
+      if (signalId && signalRunId && applied) {
         const resumed = signalUnitRunId
           ? this.options.store.resumeForemanAction(signalRunId, signalUnitRunId, id)
           : this.options.store.retryBusinessRun(signalRunId);

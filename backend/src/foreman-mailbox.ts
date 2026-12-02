@@ -10,9 +10,47 @@ import { readBusinessGraphInputChanges } from "./business-graph-shadow";
 export const foremanMailboxTarget = "/mao/foreman";
 
 const runSystemScopes = new WeakMap<Request, ReadonlySet<string>>();
+const permissionGrantScopes = new WeakMap<Request, { projectId?: string }>();
 
 export function foremanMailboxRunSystems(request: Request): ReadonlySet<string> | undefined {
   return runSystemScopes.get(request);
+}
+
+export function foremanMailboxPermissionGrantScope(request: Request): { projectId?: string } | undefined {
+  return permissionGrantScopes.get(request);
+}
+
+export type ForemanPermissionSignal = {
+  system_id: string;
+  project_id: string | null;
+  target_id: string;
+  signal_id: string;
+  unit_run_id: string;
+};
+
+export const foremanPermissionSignalQuery = `
+  SELECT requested.business_system_id AS system_id, requested.project_id, requested.unit_id AS target_id,
+    requested.id AS signal_id, requested.unit_run_id
+  FROM operator_foreman_signals requested
+  JOIN unit_runs unit_run ON unit_run.id=requested.unit_run_id AND unit_run.run_id=requested.run_id AND unit_run.unit_id=requested.unit_id
+  JOIN business_runs business_run ON business_run.id=requested.run_id AND business_run.business_system_id=requested.business_system_id
+  JOIN business_units target ON target.id=requested.unit_id AND target.business_system_id=requested.business_system_id
+  WHERE requested.foreman_inbox_id=? AND requested.id=? AND requested.kind='permission_request'
+    AND requested.requires_action=1 AND target.kind='operator'
+    AND (target.project_id=requested.project_id OR (target.project_id IS NULL AND requested.project_id IS NULL))
+`;
+
+export const foremanPermissionGrantUnitRunQuery = "SELECT 1 FROM unit_runs WHERE id=? AND unit_id=?";
+export const foremanPermissionGrantSignalQuery = `
+  SELECT unit_run_id FROM operator_foreman_signals
+  WHERE id=? AND unit_id=? AND project_id=? AND kind='permission_request' AND requires_action=1
+`;
+
+export function permissionGrantTargetMatches(
+  grant: { signal_id?: string; unit_run_id?: string },
+  signal?: { unit_run_id: string } | null,
+): boolean {
+  return grant.signal_id === undefined || Boolean(signal && (grant.unit_run_id === undefined || signal.unit_run_id === grant.unit_run_id));
 }
 
 export const foremanMailboxContract = [
@@ -29,9 +67,10 @@ export const foremanMailboxContract = [
   "business.script.get 使用 systemId 和 unitId 读取 JavaScript Operator 脚本。business.script.update 使用 systemId、unitId 和 source 更新脚本。脚本修改只能通过厂长邮箱完成，语言固定为 JavaScript。",
   "business.artifact 使用 projectId、kind、ref、summary 和可选的 recordType、files。files 只含文件引用。",
   "business.conversion 使用 systemId、kind、summary 和可选 inputs、outputs。business.conversions 读取转换状态。business.runs 读取运行和 Operator 状态。business.artifacts 与 business.materials 读取业务记录。business.run 使用 systemId 和可选 inputs、mode。mode 为 debug 时只运行该生产单元，为 start 时成功后继续产线。",
+  "business.run.show 使用 systemId、runId 和可选 unitRunId，读取工位等待原因、动作请求与回执。business.action.retry 使用 systemId、runId、unitRunId、actionId，把符合条件的原厂长处理轮重新排队，再读取诊断确认进度。",
   "同一轮重试业务写操作时复用原请求 id 和参数。执行另一项操作时使用新 id。",
   "business.improvements 读取产物改进请求。business.improvement.plan 使用 improvementId、decision（retry、new_run、patch_machine、patch_operator 或 combined）以及可选 targetRunId、targetKind、targetId、patchSummary、capabilities、configuration、scope、reason。",
-  "business.revisions 读取 Machine 和 Operator revision。business.revision.create 创建 revision。business.controls 读取运行控制。business.control.request 创建 patch 或 restart 控制，business.control.apply 使其生效。business.permission.grant 原子确认 Operator 权限申请并按 scope 重启。",
+  "business.revisions 读取 Machine 和 Operator revision。business.revision.create 创建 revision。business.controls 读取运行控制。business.control.request 创建 patch 或 restart 控制，business.control.apply 使其生效。收到 permission_request 时，从 business.run.show 读取工位、signalId、permissionRequest 和原因，由厂长按工厂策略审查。批准时调用 business.permission.grant，传 systemId、targetId（该工位的 unitId）、unitRunId、signalId、grant 和 reason，再读原运行的状态与回执。",
   "来源工具准备完成后使用 project.resource.ready，提供 projectId 和 requestId，让等待中的 Operator 自动恢复。",
   "缺少必要密钥时使用 project.secret.request，提供 projectId、name 和可选 purpose、scope。每次申请一个所需密钥。响应只包含请求 id 和状态，请勿传入密钥值。",
   "platform.settings.get 读取平台非机密配置。platform.settings.patch 修改非机密平台配置（runtime、sandbox、acp、autonomy）。",
@@ -55,6 +94,7 @@ type Scope = {
   systems: ReadonlySet<string>;
   projectSystem: (projectId: string) => string | undefined;
   projectId?: string;
+  permissionSignal?: ForemanPermissionSignal | null;
   redactText?: (value: string) => string;
   mutate?: ForemanMailboxMutation;
   onOperation?: (record: { inboxId: string; id: string; op: string; ok: boolean; target?: string; code?: string }) => void;
@@ -183,7 +223,24 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
     } };
   }
   if (!identifier(systemId) || !scope.systems.has(systemId)) return;
+  const projectScopedRun = op === "business.runs" || op === "business.run.show" || op === "business.action.retry";
+  if (projectScopedRun && scope.projectId && scope.projectSystem(scope.projectId) !== systemId) return;
   const path = "/api/v1/business-systems/" + systemId;
+  const projectScope = scope.projectId ? "?project_id=" + encodeURIComponent(scope.projectId) : "";
+  if (op === "business.run.show" || op === "business.action.retry") {
+    const { runId, unitRunId, actionId } = args;
+    if (!identifier(runId)) return;
+    const runPath = path + "/runs/" + encodeURIComponent(runId);
+    if (op === "business.run.show") {
+      if (unitRunId !== undefined && !identifier(unitRunId)) return;
+      const query = new URLSearchParams();
+      if (scope.projectId) query.set("project_id", scope.projectId);
+      if (unitRunId) query.set("unit_run_id", unitRunId);
+      return { method: "GET", path: runPath + "/diagnosis" + (query.size ? "?" + query : "") };
+    }
+    if (!identifier(unitRunId) || !identifier(actionId)) return;
+    return { method: "POST", path: runPath + "/unit-runs/" + encodeURIComponent(unitRunId) + "/actions/" + encodeURIComponent(actionId) + "/retry" + projectScope };
+  }
   if (op === "business.system.update") {
     const status = args.status;
     const hidden = args.hidden;
@@ -234,15 +291,25 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
     return { method: "POST", path: path + "/runtime/controls/" + encodeURIComponent(args.controlId) + "/apply" };
   }
   if (op === "business.permission.grant") {
-    if (!identifier(args.targetId) || !object(args.grant)) return;
+    const signal = scope.permissionSignal;
+    if (signal === null || !object(args.grant)) return;
+    if (scope.projectId && scope.projectSystem(scope.projectId) !== systemId) return;
+    if (signal && (signal.system_id !== systemId || (signal.project_id ?? undefined) !== scope.projectId
+      || (args.targetId !== undefined && args.targetId !== signal.target_id)
+      || (args.signalId !== undefined && args.signalId !== signal.signal_id)
+      || (args.unitRunId !== undefined && args.unitRunId !== signal.unit_run_id))) return;
+    const targetId = signal?.target_id ?? args.targetId;
+    const signalId = signal?.signal_id ?? args.signalId;
+    const unitRunId = signal?.unit_run_id ?? args.unitRunId;
+    if (!identifier(targetId)) return;
     if (args.scope !== undefined && args.scope !== "future" && args.scope !== "queued" && args.scope !== "running") return;
-    if (args.signalId !== undefined && !identifier(args.signalId)) return;
-    if (args.unitRunId !== undefined && !identifier(args.unitRunId)) return;
+    if (signalId !== undefined && !identifier(signalId)) return;
+    if (unitRunId !== undefined && !identifier(unitRunId)) return;
     if (args.reason !== undefined && !text(args.reason)) return;
     if (args.patchSummary !== undefined && !text(args.patchSummary)) return;
     return { method: "POST", path: path + "/runtime/permission-grants", body: {
-      target_id: args.targetId, scope: args.scope, grant: args.grant,
-      signal_id: args.signalId, unit_run_id: args.unitRunId, reason: args.reason,
+      target_id: targetId, scope: args.scope, grant: args.grant,
+      signal_id: signalId, unit_run_id: unitRunId, reason: args.reason,
       patch_summary: args.patchSummary,
     } };
   }
@@ -261,7 +328,7 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
     case "business.units":
       return { method: "GET", path: path + "/units" };
     case "business.runs":
-      return { method: "GET", path: path + "/runs" };
+      return { method: "GET", path: path + "/runs" + projectScope };
     case "business.artifacts":
       return { method: "GET", path: path + "/artifacts" };
     case "business.materials":
@@ -357,6 +424,14 @@ function reported(op: string, value: unknown, scope: Scope): unknown {
   }
   if (op === "business.run.show") {
     return { id: value.id, status: value.status, trigger: value.trigger, units: value.units, registry_runs: value.registry_runs };
+  }
+  if (op === "business.action.retry") return { inboxId: value.inboxId, status: value.status };
+  if (op === "business.permission.grant" && object(value.permissionGrant)) {
+    const grant = value.permissionGrant;
+    return { id: grant.id, status: value.status, signalId: grant.signalId, unitRunId: grant.unitRunId, revisionId: grant.revisionId, grantDigest: grant.grantDigest };
+  }
+  if (op === "business.permission.grant" && value.state === "needs_human") {
+    return { status: value.state, actionRequestId: value.action_request_id };
   }
   if (op === "project.secret.request" || op === "project.resource.ready" || op === "platform.credential.prompt" || op === "platform.constitution.propose" || op === "platform.constitution.draft.save") {
     return { id: value.request_id ?? value.id, status: value.state ?? value.status, ...(value.diagnostics ? { diagnostics: value.diagnostics } : {}) };
@@ -459,6 +534,7 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
             ...(request.body && { headers: { "content-type": "application/json" }, body: JSON.stringify(request.body) }),
           });
           if (op === "business.run") runSystemScopes.set(businessRequest, new Set(scope.projectId ? [] : systems));
+          if (op === "business.permission.grant") permissionGrantScopes.set(businessRequest, { projectId: scope.projectId });
           const response = await fetchBusiness(businessRequest);
           if (op === "project.secret.request" && response.status === 400) {
             return denied(id, "FOREMAN_OPERATION_INVALID", "项目密钥名称无效");
@@ -470,6 +546,12 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
               if (object(payload)) {
                 const value = [payload.message, payload.error, payload.code].find((item): item is string => typeof item === "string" && item.trim().length > 0);
                 if (value) detail = (scope.redactText?.(value) ?? value).slice(0, 400);
+                if (op === "business.action.retry" && response.status === 409 && payload.code === "FOREMAN_ACTION_NOT_RETRYABLE") {
+                  return denied(id, payload.code, detail || "该工位当前没有可重试的厂长处理轮次");
+                }
+                if (op.startsWith("factory.link.") && typeof payload.code === "string" && payload.code.startsWith("FACTORY_LINK_")) {
+                  return denied(id, payload.code, detail);
+                }
               }
             } catch { /* Preserve the stable status-only error when the response is not JSON. */ }
             return denied(id, "FOREMAN_OPERATION_FAILED", `业务操作失败（HTTP ${response.status}）${detail ? `：${detail}` : ""}`);
