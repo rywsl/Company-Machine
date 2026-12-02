@@ -2971,35 +2971,34 @@ function ComposePage({
             ? t(locale, factoryRunFilter === "running" ? "factoryFilterNoRunning" : "factoryFilterNoIdle")
             : undefined}
         />
-        {!editor && (
-          <>
-            {selected && !harnessConfigRole && (
-              <NodeDetail
-                node={selected}
-                graph={graph}
-                bootstrap={bootstrap}
-                onOpenAsset={onOpenAsset}
-                onConfigureOperator={onConfigureOperator}
-                onBindingSaved={onBindingSaved}
-                onUpdateWorkarea={onUpdateWorkarea}
-                onAskForeman={onAskForeman}
-                onClose={() => onSelect(null)}
-              />
-            )}
-            {harnessConfigRole && (
-              <HarnessConfigPanel
-                key={`${harnessConfigRole}:${harnessConfigRuntime}`}
-                role={harnessConfigRole}
-                bootstrap={bootstrap}
-                initialRuntime={harnessConfigRuntime}
-                onClose={onCloseHarnessConfig}
-                onSaved={onHarnessProfileSaved}
-                onAskForeman={onAskForeman}
-              />
-            )}
-          </>
-        )}
       </div>
+
+      {!editor && selected && !harnessConfigRole && createPortal(
+        <NodeDetail
+          node={selected}
+          graph={graph}
+          bootstrap={bootstrap}
+          onOpenAsset={onOpenAsset}
+          onConfigureOperator={onConfigureOperator}
+          onBindingSaved={onBindingSaved}
+          onUpdateWorkarea={onUpdateWorkarea}
+          onAskForeman={onAskForeman}
+          onClose={() => onSelect(null)}
+        />,
+        document.body,
+      )}
+      {!editor && harnessConfigRole && createPortal(
+        <HarnessConfigPanel
+          key={`${harnessConfigRole}:${harnessConfigRuntime}`}
+          role={harnessConfigRole}
+          bootstrap={bootstrap}
+          initialRuntime={harnessConfigRuntime}
+          onClose={onCloseHarnessConfig}
+          onSaved={onHarnessProfileSaved}
+          onAskForeman={onAskForeman}
+        />,
+        document.body,
+      )}
 
       {!editor && isBusinessSystem && (
         <BusinessRunsPanel

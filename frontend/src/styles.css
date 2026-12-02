@@ -1551,6 +1551,8 @@ button:disabled {
 }
 .compose-body .foreman-panel { left: auto; right: 14px; width: min(40vw, 680px); }
 .detail-panel {
+  position: fixed;
+  z-index: 79;
   right: 14px;
   padding: 24px 22px;
   overflow: auto;
@@ -3768,16 +3770,15 @@ button:disabled {
 }
 
 @media (width > 720px) {
-  body { --workspace-inset: var(--foreman-width, 0px); }
-  .app-shell { padding-right: var(--workspace-inset); }
-  .context-drawer, .settings-harness-overlay {
-    right: calc(var(--workspace-inset) + 24px);
-    max-width: calc(100vw - var(--workspace-inset) - 48px);
+  body > .detail-panel {
+    right: calc(var(--foreman-width, 0px) + 14px);
+    max-width: calc(100vw - var(--foreman-width, 0px) - 28px);
   }
-  .action-modal-backdrop, .asset-preview-modal-backdrop { right: var(--workspace-inset); }
-  .compose-body .detail-panel { max-width: calc(100% - 28px); }
-  .sidebar-right.is-open { right: calc(var(--workspace-inset) + 18px); }
-  .mao-right { right: calc(var(--workspace-inset) + 14px); }
+  .context-drawer, .settings-harness-overlay {
+    right: calc(var(--foreman-width, 0px) + 24px);
+    max-width: calc(100vw - var(--foreman-width, 0px) - 48px);
+  }
+  .action-modal-backdrop, .asset-preview-modal-backdrop { right: var(--foreman-width, 0px); }
 }
 @media (max-width: 1100px) {
   .metric-grid {
