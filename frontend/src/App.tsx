@@ -8,6 +8,8 @@ import {
   MarkerType,
   Position,
   ReactFlow,
+  useNodesInitialized,
+  useReactFlow,
   type Edge,
   type Node,
   type NodeProps,
@@ -858,6 +860,21 @@ function Dashboard({
   );
 }
 
+function CanvasLoadingMask({ label }: { label: string }): ReactElement {
+  return <div className="canvas-loading-mask"><LoadingIndicator label={label} /></div>;
+}
+
+function InitialCanvasLoading({ label }: { label: string }): ReactElement | null {
+  const measured = useNodesInitialized();
+  const { viewportInitialized } = useReactFlow();
+  const ready = measured && viewportInitialized;
+  const [hasRendered, setHasRendered] = useState(false);
+  useEffect(() => {
+    if (ready) setHasRendered(true);
+  }, [ready]);
+  return ready || hasRendered ? null : <CanvasLoadingMask label={label} />;
+}
+
 function CanvasView({
   graph,
   layout,
@@ -871,6 +888,7 @@ function CanvasView({
   factoryRunFilter = "all",
   visibleNodeIds,
   emptyText = "没有可展示的产线结构",
+  loadingLabel,
 }: {
   graph: Graph;
   layout: LayoutState;
@@ -884,6 +902,7 @@ function CanvasView({
   factoryRunFilter?: FactoryRunFilter;
   visibleNodeIds?: ReadonlySet<string>;
   emptyText?: string;
+  loadingLabel: string;
 }): ReactElement {
   const saved = graphLayout(layout, graph);
   const selection = useMemo(() => new Set(selectedNodeIds), [selectedNodeIds]);
@@ -994,6 +1013,7 @@ function CanvasView({
           >
             <Background color="var(--flow-dot)" gap={28} size={1} />
             <Controls showInteractive={false} position="bottom-right" />
+            {(visibleNodeIds?.size ?? graph.nodes.length) > 0 && <InitialCanvasLoading label={loadingLabel} />}
           </ReactFlow>
         )}
         {!(visibleNodeIds?.size ?? graph.nodes.length) && (
@@ -2961,6 +2981,8 @@ function ComposePage({
 
       <div className="compose-body">
         <CanvasView
+          key={graphKey(graph)}
+          loadingLabel={t(locale, "canvasLoading")}
           graph={editor?.graph ?? graph}
           layout={layout}
           onLayout={onLayout}
@@ -4359,6 +4381,7 @@ export function App(): ReactElement {
   const [factoryRunFilter, setFactoryRunFilter] = useState<FactoryRunFilter>("all");
   const [workarea, setWorkarea] = useState<string | null>(null);
   const [workareaGraph, setWorkareaGraph] = useState<Graph | null>(null);
+  const [workareaLoadError, setWorkareaLoadError] = useState("");
   const [selected, setSelected] = useState<GraphNode | null>(null);
   const [selectedFactoryNodeIds, setSelectedFactoryNodeIds] = useState<string[]>([]);
   const [layout, setLayout] = useState<LayoutState>(initialLayout.current);
@@ -4898,13 +4921,14 @@ export function App(): ReactElement {
     activeWorkarea.current = page === "compose" && scope === "workarea" ? workarea : null;
     if (!activeWorkarea.current) return;
     const controller = new AbortController();
+    setWorkareaLoadError("");
     void getGraph("workarea", activeWorkarea.current, controller.signal)
       .then((graph) => {
         if (controller.signal.aborted) return;
         setWorkareaGraph(graph);
       })
       .catch((cause) => {
-        if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : "生产单元读取失败");
+        if (!controller.signal.aborted) setWorkareaLoadError(cause instanceof Error ? cause.message : "生产单元读取失败");
       });
     return () => controller.abort();
   }, [page, scope, workarea, workareaRevision]);
@@ -4919,9 +4943,11 @@ export function App(): ReactElement {
     localStorage.setItem(LAYOUT_KEY, JSON.stringify({ ...layout, sidebarDock, maoTop, theme }));
   }, [layout, sidebarDock, maoTop, theme]);
 
-  const factoryGraph = bootstrap?.graph.factory ?? null;
-  const activeGraph = scope === "factory" ? factoryGraph : workareaGraph?.id === workarea ? workareaGraph : null;
   const scopeReady = eventStart?.scopeKey === scopeKey;
+  // A workarea bootstrap contains only that unit's slice of the factory.
+  const factoryGraph = scope === "factory" && !scopeReady ? null : bootstrap?.graph.factory ?? null;
+  const activeGraph = scope === "factory" ? factoryGraph : workareaGraph?.id === workarea ? workareaGraph : null;
+  const canvasLoadError = scope === "factory" ? error : workareaLoadError;
   const visibleFactoryNodeIds = useMemo(() => {
     if (!factoryGraph || scope !== "factory" || factoryRunFilter === "all") return undefined;
     return new Set(factoryGraph.nodes
@@ -4936,6 +4962,7 @@ export function App(): ReactElement {
 
   const clearScopedSelection = () => {
     setWorkareaGraph(null);
+    setWorkareaLoadError("");
     setSelected(null);
     setSelectedFactoryNodeIds([]);
     setPackagePanel(null);
@@ -5183,6 +5210,30 @@ export function App(): ReactElement {
         onToggleForeman={() => setForemanOpen((value) => !value)}
       />
       <main className={`app-main ${page === "compose" ? "app-main-compose" : ""}`}>
+        {page === "compose" && scope === "workarea" && activeGraph && workareaLoadError && (
+          <ErrorBanner message={workareaLoadError} onDismiss={() => setWorkareaLoadError("")} />
+        )}
+        {page === "compose" && bootstrap && !activeGraph && (
+          <section className={`compose-page ${scope === "factory" ? "factory-compose-page" : "workarea-compose-page"}`}>
+            <div className="compose-head">
+              <div>
+                {scope === "workarea" && <button className="text-button" onClick={returnFactory}>← 返回工厂</button>}
+                <h1>{scope === "factory" ? "工厂" : factoryGraph?.nodes.find(({ id }) => id === workarea)?.label ?? "生产单元"}</h1>
+              </div>
+            </div>
+            <div className="compose-body">
+              {canvasLoadError ? (
+                <div className="canvas-load-error">
+                  <span role="alert">{canvasLoadError}</span>
+                  <button className="secondary-button" onClick={() => {
+                    if (scope === "workarea") setWorkareaRevision((revision) => revision + 1);
+                    else { setError(""); void retry(); }
+                  }}>重试</button>
+                </div>
+              ) : <CanvasLoadingMask label={t(locale, "canvasLoading")} />}
+            </div>
+          </section>
+        )}
         {page === "dashboard" && scopeReady && bootstrap && (
           <Dashboard
             bootstrap={bootstrap}
@@ -5305,7 +5356,7 @@ export function App(): ReactElement {
         {page === "logs" && scopeReady && bootstrap && (
           <LogsPage logs={bootstrap.logs} scope={activeWebScope()} initialCategory={logCategory} active={activeLog} onOpen={setActiveLog} onAskForeman={handleAskForeman} />
         )}
-        {!error && (!bootstrap || (page !== "compose" && !scopeReady) || (page === "compose" && !activeGraph)) && <LoadingIndicator label="正在读取当前范围…" />}
+        {!error && (!bootstrap || (page !== "compose" && !scopeReady)) && <LoadingIndicator label="正在读取当前范围…" />}
       </main>
 
       {/* Persistent Foreman Copilot Drawer shared by the dashboard and compose pages */}
