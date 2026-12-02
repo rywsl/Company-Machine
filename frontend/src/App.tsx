@@ -2023,6 +2023,7 @@ function MaterialInputCard({
 
 function BusinessRunsPanel({
   businessSystemId,
+  locale,
   inputParameters,
   revision,
   upstreamRevision,
@@ -2032,6 +2033,7 @@ function BusinessRunsPanel({
   onAskForeman,
 }: {
   businessSystemId: string;
+  locale: Locale;
   inputParameters?: BusinessRunParameter[];
   revision: number;
   upstreamRevision: number;
@@ -2337,6 +2339,7 @@ function BusinessRunsPanel({
                     const label = businessRunLabels[run.status] ?? "待观测";
                     const mode = run.metadata?.factoryMode;
                     const modeLabel = mode === "debug" ? "调试" : mode === "start" ? "启动" : undefined;
+                    const initiatedAt = run.createdAt ? new Date(run.createdAt) : undefined;
                     const mismatchedUnits = run.units?.filter(({ error }) => error === operatorHarnessMismatch) ?? [];
                     return (
                       <article className="business-run-card" key={run.id}>
@@ -2348,6 +2351,13 @@ function BusinessRunsPanel({
                             </span>
                           )}
                         </div>
+                        {initiatedAt && !Number.isNaN(initiatedAt.getTime()) && (
+                          <time className="business-run-time" dateTime={run.createdAt}>
+                            发起时间 {initiatedAt.toLocaleString(locale === "en-US" ? "en-US" : "zh-CN", {
+                              year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+                            })}
+                          </time>
+                        )}
                         <small className="business-run-id" title={run.id}>{run.id}</small>
                         {mismatchedUnits.length > 0 && (
                           <small className="breakable">
@@ -2994,6 +3004,7 @@ function ComposePage({
         <BusinessRunsPanel
           key={graph.id}
           businessSystemId={graph.id}
+          locale={locale}
           inputParameters={graph.metadata?.inputParameters}
           revision={runRevision}
           upstreamRevision={upstreamRevision}
