@@ -563,7 +563,7 @@ export function ForemanCopilotDock({
   };
 
   return (
-    <aside className="foreman-panel" aria-label="厂长对话面板">
+    <aside id="global-foreman-panel" className="foreman-panel" aria-label="厂长对话面板">
       <div className="foreman-context-bar">
         <span className="foreman-context-machine">▱ 此计算机</span>
         <span className="foreman-context-divider">/</span>
