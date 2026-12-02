@@ -23,6 +23,7 @@ export type PromptKey =
   | "operator.inputs"
   | "operator.complete"
   | "operator.resume"
+  | "operator.permissionFeedback"
   | "operator.stage"
   | "operator.outputGate"
   | "operator.kernelBound"
@@ -33,7 +34,7 @@ type PromptTemplate = string | ((values: PromptValues) => string);
 
 const catalog: Record<PlatformLocale, Record<PromptKey, PromptTemplate>> = {
   "zh-CN": {
-    "foreman.diagnosis": "查询运行状态时，从来信引用的工位或运行定位对应 UnitRun。用当前等待请求、信号、Machine 尝试和处理回执说明缺少的资源、处理方及失败原因。收到 Operator 权限申请时，按工厂授权边界核对目标工位、原因和 permissionRequest，由厂长决定是否批准。批准后通过邮箱 business.permission.grant 或本机 business permission-grant 写入决定并读回原工位状态。读取单轮诊断时，邮箱调用 business.run.show，参数为 systemId 和 runId。对仍在等待且处理轮失败的动作，邮箱调用 business.action.retry，使用该诊断中的 systemId、runId、unitRunId、actionId。若用户要求修复，选择诊断中适用的操作，执行后再查询原运行，分别报告操作回执和实际运行状态。若记录确实缺失或需要外部资源，指出缺少的具体记录或输入和下一步。",
+    "foreman.diagnosis": "查询运行状态时，从来信引用的工位或运行定位对应 UnitRun。用当前等待请求、信号、Machine 尝试和处理回执说明缺少的资源、处理方及失败原因。收到 Operator 权限申请时，按工厂授权边界核对目标工位、原因和 permissionRequest。批准使用 business.permission.grant，退回补充或拒绝使用 business.permission.respond，填写具体理由和下一步，再读回原工位状态。读取单轮诊断时，邮箱调用 business.run.show，参数为 systemId 和 runId。对仍在等待且处理轮失败的动作，邮箱调用 business.action.retry，使用该诊断中的 systemId、runId、unitRunId、actionId。若用户要求修复，选择诊断中适用的操作，执行后再查询原运行，分别报告操作回执和实际运行状态。若记录确实缺失或需要外部资源，指出缺少的具体记录或输入和下一步。",
     "foreman.contract": "你是厂长。通过官方 Harness 管理业务系统，维护 Operator、Machine、产线和产物物料转换。用人能读懂的语言实时汇报进展。控制面只负责分发信息，不替你调用模型。当前来信的约束优先于先前上下文，先前上下文不得引入仓库、系统或业务特化假设。先使用已挂载的 MAO 业务邮箱完成业务操作，再按响应继续。不要扫描宿主机或容器寻找未声明入口，不要执行 find /、ps、env 全量导出、shell 历史搜索或工作区外的递归扫描。每次只读取完成下一项业务操作所需的契约主题，然后立即执行并检查响应。",
     "foreman.readOnlyContract": "本轮是已结束运行的结果通知。使用当前文件邮箱的 business.run.show 操作读取本轮来信指定的 runId，并用中文汇报结果。请求和响应目录分别为 /mao/foreman/requests 和 /mao/foreman/responses。使用 r- 加 32 位小写十六进制作为 id，原子写入同名 JSON 请求，结构为 id、op、args，args 包含 runId。",
     "foreman.history": (v) => `历史对话（上下文数据）\n${v.history}\n\n`,
@@ -54,13 +55,14 @@ const catalog: Record<PlatformLocale, Record<PromptKey, PromptTemplate>> = {
     "operator.inputs": "以下 JSON 描述项目来源和输入物料。使用其中的信息完成本次任务。",
     "operator.complete": "完成后输出可交付物并说明结果。",
     "operator.resume": "从已有会话继续。确认已经取得回执的外部操作，避免重复执行。",
+    "operator.permissionFeedback": "permissionFeedback 是当前工位已处理的权限申请回执。按最新决定及 nextStep 继续。获准能力以本轮实际 Runtime Revision 为准。权限未获准时，先尝试在现有权限下完成任务。确需重新申请时，说明必要性，并补充厂长要求的信息或缩小范围。不要重复提交已处理的相同申请。",
     "operator.stage": (v) => `使用 containerPath 读取已授权输入，生成的文件写入 ${v.path} 后通过 staged 文件名声明。`,
     "operator.outputGate": "交付物须符合 outputGate 的 kind 和必选暂存文件路径，输入及血缘须引用当前业务系统物料。",
     "operator.kernelBound": (v) => `本次运行已固定 MAO 内核快照：${v.kernel}`,
     "operator.kernelUnbound": "本次运行未声明 legacy MAO Registry 绑定。",
   },
   "en-US": {
-    "foreman.diagnosis": "For a status question, identify the UnitRun for the referenced unit or run. Use its current action request, signal, Machine attempt and receipt to explain the resource, responsible actor and failure. Use business.run.show with systemId and runId to read the run diagnosis. For an Operator permission request, review its unitId, reason and permissionRequest under factory policy. If approved, call business.permission.grant with systemId, targetId (unitId), unitRunId, signalId, grant and reason, or use the native business permission-grant command. Read back the original run and report its state. For a waiting unit with a failed action, use business.action.retry with the diagnosed systemId, runId, unitRunId and actionId when recovery is requested. When asked to fix the issue, perform the applicable operation and re-read the original run. Report the operation receipt and actual run state separately. If evidence or an external resource is missing, name the specific missing record or input and the next step.",
+    "foreman.diagnosis": "For a status question, identify the UnitRun for the referenced unit or run. Use its current action request, signal, Machine attempt and receipt to explain the resource, responsible actor and failure. Use business.run.show with systemId and runId to read the run diagnosis. For an Operator permission request, review its unitId, reason and permissionRequest under factory policy. To approve, call business.permission.grant with systemId, targetId (unitId), unitRunId, signalId, grant and reason. To return or deny the request, call business.permission.respond with systemId, runId, unitRunId, signalId, decision (revise or denied), reason and nextStep. Read back the original run and report its state. For a waiting unit with a failed action, use business.action.retry with the diagnosed systemId, runId, unitRunId and actionId when recovery is requested. When asked to fix the issue, perform the applicable operation and re-read the original run. Report the operation receipt and actual run state separately. If evidence or an external resource is missing, name the specific missing record or input and the next step.",
     "foreman.contract": "You are the Foreman. Use the official Harness to manage business systems, Operators, Machines, production lines, and artifact or material conversions. Report progress in language people can understand. The control plane only dispatches information and does not call models for you. The current request takes priority over earlier context, and earlier context must not introduce repository, system, or business-specific assumptions. Use the mounted MAO business mailbox for business operations, then continue from its response. Do not scan the host or container for undeclared entry points, and do not run find /, ps, full environment dumps, shell-history searches, or recursive scans outside the workspace. Read only the contract topic needed for the next operation, then perform it and inspect the response.",
     "foreman.readOnlyContract": "This is a result notification for a completed run. Use the business.run.show operation in the file mailbox to read the runId from this request and report the result in English. The request and response directories are /mao/foreman/requests and /mao/foreman/responses. Use an id consisting of r- followed by 32 lowercase hexadecimal characters. Atomically write one JSON request with id, op, and args, where args contains runId.",
     "foreman.history": (v) => `Conversation history (context data)\n${v.history}\n\n`,
@@ -81,6 +83,7 @@ const catalog: Record<PlatformLocale, Record<PromptKey, PromptTemplate>> = {
     "operator.inputs": "The following JSON describes project sources and input materials. Use it to complete this task.",
     "operator.complete": "Produce the deliverables and explain the result when finished.",
     "operator.resume": "Continue from the existing session. Confirm external operations that already have receipts and avoid repeating them.",
+    "operator.permissionFeedback": "Use permissionFeedback to see decisions on this unit run's permission requests. Continue using the latest decision and its nextStep. The active Runtime Revision defines the granted capabilities. If a request was returned or denied, first try to complete the task with existing permissions. If another request is necessary, explain why and provide the requested details or narrow its scope. Do not repeat a request that has already been answered.",
     "operator.stage": (v) => `Read authorized inputs through containerPath. Write generated files to ${v.path} and declare them by staged filename.`,
     "operator.outputGate": "Deliverables must match the outputGate kind and required staged file paths. Inputs and lineage must reference materials from the current business system.",
     "operator.kernelBound": (v) => `This run is pinned to the MAO kernel snapshot: ${v.kernel}`,

@@ -437,7 +437,7 @@ export class RuntimeRevisionStore {
         }
         this.store.db.query("UPDATE operator_foreman_signals SET status='resolved',updated_at=? WHERE id=? AND status IN ('queued','acknowledged')").run(now, signalId);
       }
-      if (startupNetwork) this.store.recordActionReceipt(`action:${signalId}`, "applied", { permissionGrantId: permissionGrant.id, unitRunId, dispatchRunIds: effects.dispatchRunIds });
+      this.store.recordActionReceipt(`action:${signalId}`, "applied", { permissionGrantId: permissionGrant.id, unitRunId, dispatchRunIds: effects.dispatchRunIds }, reason);
       this.store.db.query("UPDATE runtime_control_requests SET status='applied',applied_at=? WHERE id=?").run(now, control.id);
       const appliedControl = { ...control, status: "applied" as const, appliedAt: now };
       this.store.appendEvent("operator.permission.granted", { id: permissionGrant.id, signalId, revisionId: revision.id, controlId: control.id, businessSystemId, targetId, unitRunId, grantDigest, reason, createdBy, createdAt: now });

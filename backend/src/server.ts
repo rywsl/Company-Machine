@@ -21,7 +21,7 @@ import { createStorageProviders, probeStorageStatus, storageStatus } from "./sto
 import { resolveStorageProviderConfig } from "./providers";
 import { ForemanCoordinator } from "./foreman";
 import { foremanActionContext } from "./foreman-action-context";
-import { foremanMailboxPermissionGrantScope, foremanMailboxRunSystems, foremanPermissionGrantSignalQuery, foremanPermissionGrantUnitRunQuery, permissionGrantTargetMatches } from "./foreman-mailbox";
+import { foremanMailboxPermissionGrantScope, foremanMailboxPermissionResponseInbox, foremanMailboxRunSystems, foremanPermissionGrantSignalQuery, foremanPermissionGrantUnitRunQuery, permissionGrantTargetMatches } from "./foreman-mailbox";
 import { factoryTargetUnavailable, type FactoryRunContinuation } from "./factory-run";
 import { prepareProjectSources, type PrepareProjectSources } from "./project-source-mounts";
 import { repositoryReference } from "./project-sources";
@@ -30,7 +30,7 @@ import type { RegisterRepository } from "./project-registration";
 import { foremanCredentialAsync } from "./foreman-credentials";
 import { verifyHarness } from "./harness-verification";
 import { OperatorCoordinator, projectCredentialName, type OperatorCoordinatorOptions } from "./operator";
-import { operatorBindingView, parseOperatorBinding, resolveOperatorBinding } from "./operator-binding";
+import { operatorBindingView, operatorContainerNetwork, parseOperatorBinding, resolveOperatorBinding } from "./operator-binding";
 import { foremanContainerNetwork, harnessControlPlaneRoot, harnessEndpointEnv, harnessCatalog, officialHarness, resolveOfficialHarness, supportsContainerMounts, type OfficialSpawn } from "./harness";
 import type { AcpSpawn } from "./acp";
 import { ensureHarnessAdapter } from "./harness-adapters";
@@ -1022,6 +1022,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     recoverStaleForemanClaims();
     store.expireHumanActionCards(store.timestamp());
     store.recoverAppliedForemanActions();
+    store.recoverOperatorNetworkWaits();
     store.reconcileCapabilityResolutionCards();
     if (hasForeman()) {
       for (const id of store.listQueuedForemanMessageIds()) runInBackground(foreman.dispatch(id));
@@ -1040,7 +1041,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: { ...defaultHeaders(), "access-control-allow-methods": "GET,POST,PUT,OPTIONS", "access-control-allow-headers": "authorization,content-type,last-event-id,x-mao-csrf" } });
     const factoryLinksPath = url.pathname === "/api/v1/factory/links" || url.pathname === "/api/v1/factory/links/disconnect";
     const trustedMailbox = foremanMailboxRequests.has(request)
-      && (factoryLinksPath || foremanMailboxRunSystems(request) !== undefined || foremanMailboxPermissionGrantScope(request) !== undefined);
+      && (factoryLinksPath || foremanMailboxRunSystems(request) !== undefined || foremanMailboxPermissionGrantScope(request) !== undefined
+        || foremanMailboxPermissionResponseInbox(request) !== undefined);
     const principal: AuthPrincipal | undefined = trustedMailbox ? { role: "admin", scoped: false } : authenticateRequest(request);
     const publicIngress = request.method === "POST" && (url.pathname.startsWith("/api/v1/in/") || url.pathname.startsWith("/api/async/in/"));
     if (url.pathname.startsWith("/api/") && !publicIngress && !trustedMailbox && (!principal || !authorizedRequest(request))) return response({ code: "AUTH_REQUIRED", message: "需要本地身份或 Bearer token" }, 401);
@@ -1470,6 +1472,26 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       for (const event of talk.events) events.notifyCommitted(event);
       dispatchForemanIfConfigured(talk.envelope.id);
       return response({ improvement: requestRecord, message: talk.message, foremanTurn: foreman.turnState(talk.envelope) }, 201);
+    }
+    const permissionResponseMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/runs\/([^/]+)\/unit-runs\/([^/]+)\/permission-responses$/);
+    if (permissionResponseMatch && request.method === "POST") {
+      const inboxId = foremanMailboxPermissionResponseInbox(request);
+      if (!trustedMailbox || !inboxId) return response({ code: "FORBIDDEN_ROLE" }, 403);
+      const businessSystemId = decodeURIComponent(permissionResponseMatch[1]);
+      const runId = decodeURIComponent(permissionResponseMatch[2]);
+      const unitRunId = decodeURIComponent(permissionResponseMatch[3]);
+      const { signal_id: signalId, decision, reason, next_step: nextStep } = await readJson(request);
+      if (typeof signalId !== "string" || (decision !== "revise" && decision !== "denied")
+        || typeof reason !== "string" || !reason.trim() || typeof nextStep !== "string" || !nextStep.trim()) {
+        return response({ code: "PERMISSION_RESPONSE_INVALID" }, 400);
+      }
+      const result = store.respondToOperatorPermission({
+        businessSystemId, runId, unitRunId, signalId, inboxId, decision, reason: redactText(reason), nextStep: redactText(nextStep),
+      });
+      if (!result) return response({ code: "PERMISSION_RESPONSE_NOT_PENDING" }, 409);
+      for (const event of result.events) events.notifyCommitted(event);
+      if (result.resumed) dispatchOperatorRun(runId);
+      return response({ runId, unitRunId, resumed: result.resumed }, 201);
     }
     const permissionGrantMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/runtime\/permission-grants$/);
     if (permissionGrantMatch && request.method === "POST") {
@@ -2632,7 +2654,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       store.db.transaction(() => {
         for (const [id, scope] of Object.entries(validatedPatch.acp?.scope ?? {})) {
           const mode = scope === "local" ? "native_host" : "trusted_container";
-          store.db.query("UPDATE harness_profiles SET execution_mode=?, image=NULL, image_origin=CASE WHEN ?='native_host' THEN NULL ELSE 'managed' END, network=CASE WHEN ?='native_host' THEN 'none' WHEN role='foreman' THEN 'bridge' ELSE 'egress' END WHERE runtime=? AND (execution_mode IS NULL OR execution_mode<>? OR (?='native_host' AND image IS NOT NULL))")
+          store.db.query("UPDATE harness_profiles SET network=CASE WHEN ?='native_host' THEN NULL WHEN role='foreman' OR execution_mode='native_host' THEN 'bridge' ELSE COALESCE(network,'bridge') END, execution_mode=?, image=NULL, image_origin=CASE WHEN ?='native_host' THEN NULL ELSE 'managed' END WHERE runtime=? AND (execution_mode IS NULL OR execution_mode<>? OR (?='native_host' AND image IS NOT NULL))")
             .run(mode, mode, mode, id, mode, mode);
         }
         store.setPlatformRecord("platform_settings", mergedPatch as unknown as Record<string, unknown>);
@@ -2802,6 +2824,10 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const requestedImage = typeof body.image === "string" ? body.image.trim() : "";
       const defaultScope = getActivePlatformSettings().acp.scope[definition.id];
       const executionMode = body.execution_mode === "native_host" || (!body.execution_mode && defaultScope === "local") ? "native_host" : "trusted_container";
+      if (body.role === "operator" && executionMode === "trusted_container" && body.network != null
+        && body.network !== "none" && body.network !== "egress" && body.network !== "bridge") {
+        return response({ error: "Operator network must be none, egress, or bridge" }, 400);
+      }
       const currentProfile = store.listHarnessProfiles().find((item) => item.id === `${body.role}:${definition.id}`);
       const deploymentImage = body.role === "foreman" ? defaultTrustedForemanImage() : undefined;
       const image = executionMode === "native_host" ? undefined : requestedImage || deploymentImage;
@@ -2846,7 +2872,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         secretRef,
         image, imageOrigin,
         network: executionMode === "trusted_container"
-          ? body.role === "foreman" && executionMode === "trusted_container" ? "bridge" : body.network === "egress" ? "egress" : "none"
+          ? body.role === "foreman" ? "bridge" : operatorContainerNetwork(body.network ?? (currentProfile?.executionMode === "trusted_container" ? currentProfile.network : undefined))
           : undefined,
         verification: { state: "pending", checkedAt: store.timestamp() },
       });

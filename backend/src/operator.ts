@@ -19,6 +19,7 @@ import { openOperatorMailbox, writePlatformContract, type OperatorMailbox } from
 import { validateOperatorSandboxGrant, type OperatorSandboxGrant } from "./runtime-revisions";
 import { getActivePlatformSettings } from "./platform-settings";
 import { promptText } from "./prompt-catalog";
+import type { OperatorPermissionFeedback } from "./operator-permission-feedback";
 
 export interface OperatorCoordinatorOptions {
   store: SqliteStore;
@@ -137,7 +138,7 @@ export class OperatorCoordinator {
     this.cwd = options.cwd ?? harnessControlPlaneRoot;
   }
 
-  private signal(unit: BusinessUnit, unitRun: UnitRun, kind: OperatorSignalKind, severity: OperatorSignalSeverity, summary: string, options: Partial<Pick<OperatorSignalInput, "detail" | "requiredResource" | "requestedAction" | "permissionRequest" | "refs" | "requiresAction" | "source">> = {}): void {
+  private signal(unit: BusinessUnit, unitRun: UnitRun, kind: OperatorSignalKind, severity: OperatorSignalSeverity, summary: string, options: Partial<Pick<OperatorSignalInput, "detail" | "requiredResource" | "requestedAction" | "permissionRequest" | "refs" | "requiresAction" | "source">> = {}, execution?: { ownerToken: string; outputs: string[] }): void {
     try {
       const input: OperatorSignalInput = {
         runId: unitRun.runId, unitRunId: unitRun.id, unitId: unit.id, businessSystemId: unit.businessSystemId,
@@ -146,6 +147,19 @@ export class OperatorCoordinator {
         requiresAction: options.requiresAction ?? (severity === "blocking" || severity === "error"),
         dedupeKey: `${unitRun.id}:${kind}:${options.requiredResource ?? options.refs?.join(",") ?? summary}`,
       };
+      if (kind === "permission_request" && input.requiresAction && execution) {
+        input.dedupeKey += ":" + JSON.stringify([input.permissionRequest, input.summary, input.detail, input.requestedAction]);
+        const queued = this.options.store.waitForOperatorPermission(input, execution.outputs, execution.ownerToken);
+        if (!queued) return;
+        for (const event of queued.events) this.options.events.notifyCommitted(event);
+        if (queued.duplicate && (queued.signal.status === "denied" || queued.signal.status === "resolved")) {
+          const failed = this.options.store.completeUnitRun(unitRun.id, "failed", execution.outputs, "permission-request-already-answered", execution.ownerToken);
+          if (failed) this.options.events.publish("operator.run.failed", failed);
+        } else if (!queued.duplicate) {
+          this.options.onForemanWait?.(queued.envelope.id);
+        }
+        return;
+      }
       if (this.options.onForemanSignal) this.options.onForemanSignal(input);
       else {
         const queued = this.options.store.enqueueOperatorSignal(input);
@@ -158,7 +172,7 @@ export class OperatorCoordinator {
     }
   }
 
-  private signalFromEvent(unit: BusinessUnit, unitRun: UnitRun, event: HarnessEvent): boolean {
+  private signalFromEvent(unit: BusinessUnit, unitRun: UnitRun, event: HarnessEvent, execution: { ownerToken: string; outputs: string[] }): boolean {
     const metadata = event.metadata ?? {};
     const kind = metadata.kind;
     const severity = metadata.severity;
@@ -177,8 +191,8 @@ export class OperatorCoordinator {
         ? undefined : validateOperatorSandboxGrant(metadata.permission_request ?? metadata.permissionRequest),
       refs,
       requiresAction,
-      source: metadata.source === "script" || metadata.source === "platform" ? metadata.source : "harness",
-    });
+      source: "harness",
+    }, execution);
     return requiresAction;
   }
 
@@ -309,6 +323,7 @@ export class OperatorCoordinator {
           files: record.files?.map((file, index) => ({ ...file, localPath: paths.get(`${record.id}:${index}`) })),
         } : undefined,
       }));
+      const permissionFeedback = this.options.store.getOperatorPermissionFeedback(unitRun.id);
       const input = JSON.stringify({
         version: 1,
         runId,
@@ -316,6 +331,7 @@ export class OperatorCoordinator {
         project: { id: project.id, name: project.name, requirements: project.metadata.requirements, sources: project.sources },
         inputs: claimed.inputs,
         materials,
+        ...(permissionFeedback.length ? { permissionFeedback } : {}),
       });
       writeFileSync(scriptPath, script.source, { encoding: "utf8", mode: 0o600 });
       writeFileSync(inputPath, input, { encoding: "utf8", mode: 0o600 });
@@ -351,9 +367,12 @@ export class OperatorCoordinator {
             detail: typeof signal.detail === "string" ? signal.detail : undefined,
             requiredResource: typeof signal.required_resource === "string" ? signal.required_resource : undefined,
             requestedAction: typeof signal.requested_action === "string" ? signal.requested_action : undefined,
+            permissionRequest: kind === "permission_request" && (signal.permission_request !== undefined || signal.permissionRequest !== undefined)
+              ? validateOperatorSandboxGrant(signal.permission_request ?? signal.permissionRequest) : undefined,
             requiresAction,
             source: "script",
-          });
+          }, { ownerToken: owner.token, outputs: [] });
+          if (requiresAction && kind === "permission_request") return;
           waitingForForeman ||= requiresAction;
           continue;
         }
@@ -528,7 +547,7 @@ export class OperatorCoordinator {
               ? undefined : validateOperatorSandboxGrant(visible.permission_request ?? visible.permissionRequest),
             requiresAction: visible.requires_action !== false,
             source: "script",
-          });
+          }, { ownerToken: owner.token, outputs: [...outputIds] });
           if (visible.requires_action !== false) {
             foremanActionRequested = true;
             void turn.close();
@@ -582,11 +601,13 @@ export class OperatorCoordinator {
         return null;
       }
       const sandboxMounts = sandboxMountsForGrant(sandboxGrant, ownProject?.sources ?? [], sourceMounts);
-      startup = { image: profile.image, network: operatorContainerNetwork(profile.role, profile.network, profile.baseUrl), baseUrl: profile.baseUrl, grant: sandboxGrant };
+      startup = { image: profile.image, network: profile.image ? operatorContainerNetwork(profile.network) : "none", baseUrl: profile.baseUrl, grant: sandboxGrant };
       if (secretRestartPending()) return;
+      const permissionFeedback = this.options.store.getOperatorPermissionFeedback(unitRun.id);
       const session = await turn.start(transport, {
-        task: this.taskFor(unit, runId, sources, materials, materialInputs?.files ?? [], ownProject?.metadata.requirements),
+        task: this.taskFor(unit, runId, sources, materials, materialInputs?.files ?? [], permissionFeedback, ownProject?.metadata.requirements),
         contract: promptText(getActivePlatformSettings().promptLocale, "operator.contract")
+          + (permissionFeedback.length ? ` ${promptText(getActivePlatformSettings().promptLocale, "operator.permissionFeedback")}` : "")
           + (materialStage ? `${promptText(getActivePlatformSettings().promptLocale, "operator.stage", { path: materialOutputRoot })} 每项使用单层文件名，例如 {\"staged\":\"preview.mp4\",\"path\":\"preview.mp4\"}。成功后平台保存文件并生成内容引用。` : ""),
         model,
         thinkingEffort: profile.thinkingEffort,
@@ -597,6 +618,7 @@ export class OperatorCoordinator {
         cwd: this.cwd,
         containerImage: profile.image,
         network: startup.network,
+        allowOperatorBridge: startup.network === "bridge",
         egressBaseUrl: profile.baseUrl,
         operatorWritableWorkspace: Boolean(profile.image && materialStage),
         projectSources: sourceMounts?.mounts,
@@ -688,7 +710,7 @@ export class OperatorCoordinator {
             failed = true;
           }
         }
-        if (event.type === "operator.signal" && this.signalFromEvent(unit, unitRun, event)) {
+        if (event.type === "operator.signal" && this.signalFromEvent(unit, unitRun, event, { ownerToken: owner.token, outputs: [...outputIds] })) {
           foremanActionRequested = true;
           await turn.wait(session.close());
           break;
@@ -850,7 +872,7 @@ export class OperatorCoordinator {
     }
   }
 
-  private taskFor(unit: BusinessUnit, runId: string, sources: ReturnType<typeof projectSourceFacts>, materials: MaterialRecord[], mounted: MountedFile[], requirements?: unknown): string {
+  private taskFor(unit: BusinessUnit, runId: string, sources: ReturnType<typeof projectSourceFacts>, materials: MaterialRecord[], mounted: MountedFile[], permissionFeedback: OperatorPermissionFeedback[], requirements?: unknown): string {
     const project = unit.projectId ? this.options.store.getProject(unit.projectId) : undefined;
     const projectRequirements = requirements ?? (typeof project?.metadata.requirements === "string" ? project.metadata.requirements.trim() : "");
     const positions = new Map(mounted.map((file) => [`${file.artifactId}:${file.position}`, file]));
@@ -899,7 +921,8 @@ export class OperatorCoordinator {
         return kernel && typeof kernel === "object" ? promptText(locale, "operator.kernelBound", { kernel: JSON.stringify(kernel) }) : promptText(locale, "operator.kernelUnbound");
       })(),
       promptText(locale, "operator.inputs"),
-      JSON.stringify({ projectSources: sources, materials: inputs, runtimeRevision, machineRevision: activeMachineRevision }),
+      JSON.stringify({ projectSources: sources, materials: inputs, runtimeRevision, machineRevision: activeMachineRevision,
+        ...(permissionFeedback.length ? { permissionFeedback } : {}) }),
       promptText(locale, "operator.complete"),
     ].join("\n");
   }

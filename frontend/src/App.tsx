@@ -1056,7 +1056,7 @@ function emptyHarnessForm(
     thinking_effort: profile?.thinking_effort ?? (role === "foreman" ? "max" : "medium"),
     context: String(profile?.context ?? (role === "foreman" ? 500000 : 256000)),
     image: profile?.image ?? platformImage ?? "",
-    network: profile?.network ?? (role === "foreman" ? "bridge" : "egress"),
+    network: profile?.execution_mode === "native_host" ? "bridge" : profile?.network ?? "bridge",
     session_budget_usd: String(profile?.session_budget_usd ?? shared?.session_budget_usd ?? 1),
     daily_budget_usd: String(profile?.daily_budget_usd ?? shared?.daily_budget_usd ?? 10),
     mode: role === "foreman" ? (profile?.mode ?? "resident") : "session",
@@ -1162,7 +1162,7 @@ function HarnessConfigPanel({
     }
     const profile = profiles.find((item) => item.runtime === runtime);
     const next = emptyHarnessForm(role, runtime, profile, sharedProfile, bootstrap.trusted_foreman_image?.image ?? undefined);
-    setForm({ ...next, base_url: "", image: "", network: "none", execution_mode: "native_host", model: profile?.model || "default" });
+    setForm({ ...next, base_url: "", image: "", execution_mode: "native_host", model: profile?.model || "default" });
     setLocalMode(true);
     setSelectedPresetId(profile?.id ?? "");
     setSelectedProfile(profile?.id ?? "");
@@ -1501,11 +1501,11 @@ function HarnessConfigPanel({
           </div>
           <div className="config-grid">
             <label className="config-field">
-              <span title="none 禁止出网，egress 通过受控中继，bridge 仅用于可信 Foreman。">网络权限</span>
+              <span>容器网络</span>
               <select value={form.network} onChange={(event) => update("network", event.target.value)}>
-                {role === "foreman" && <option value="bridge">bridge（可信厂长，可下载项目依赖）</option>}
-                <option value="egress">egress</option>
-                <option value="none">none</option>
+                <option value="bridge">桥接（默认联网）</option>
+                <option value="egress">受控中继</option>
+                <option value="none">离线</option>
               </select>
             </label>
             <label className="config-field">
@@ -1634,6 +1634,10 @@ const runWaitLabels: Record<string, string> = {
   cancelled: "已取消",
   applied: "已应用",
   no_change: "未产生变更",
+  returned: "已退回工位",
+  revise: "请补充申请",
+  denied: "未批准",
+  platform: "由平台处理",
 };
 
 function runWaitText(value?: string) {
@@ -1645,7 +1649,7 @@ function RunWaitEvidence({ wait }: { wait: BusinessRunWait }): ReactElement | nu
   return (
     <section className="run-wait-evidence" aria-label="等待详情">
       {wait.actions.map((action, index) => {
-        const outcome = action.receipt?.outcome;
+        const outcome = action.receipt?.decision ?? action.receipt?.outcome;
         const reason = runWaitText(action.receipt?.reason ?? action.foremanReason);
         return (
           <div className="context-note run-wait-action" key={action.id ?? index}>
@@ -1657,6 +1661,7 @@ function RunWaitEvidence({ wait }: { wait: BusinessRunWait }): ReactElement | nu
               {action.foremanStatus && <><dt>厂长轮次</dt><dd>{runWaitText(action.foremanStatus)}</dd></>}
               {outcome && <><dt>处理回执</dt><dd>{runWaitText(outcome)}{reason && ` · ${reason}`}</dd></>}
               {!outcome && reason && <><dt>处理原因</dt><dd>{reason}</dd></>}
+              {action.receipt?.nextStep && <><dt>下一步</dt><dd>{action.receipt.nextStep}</dd></>}
             </dl>
           </div>
         );

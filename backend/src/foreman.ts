@@ -468,7 +468,7 @@ export class ForemanCoordinator {
       const signalRunId = typeof message.run_id === "string" ? message.run_id : undefined;
       const signalUnitRunId = typeof message.unit_run_id === "string" ? message.unit_run_id : undefined;
       const signalId = typeof message.signal_id === "string" ? message.signal_id : undefined;
-      if (signalId && signalRunId && applied) {
+      if (signalId && signalRunId && (applied || message.signal_kind === "permission_request")) {
         const resumed = signalUnitRunId
           ? this.options.store.resumeForemanAction(signalRunId, signalUnitRunId, id)
           : this.options.store.retryBusinessRun(signalRunId);

@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
+import { canResumeNetworkWait, fillHistoricalNetworkFeedback, historicalNetworkFeedback, historicalNetworkReplies, networkResumedEvent, resolveNetworkAction, resolveNetworkSignal, resumeNetworkWait, selectNetworkWaits, type NetworkWait } from "./operator-network-recovery";
 import { waitingActionInbox, requeueForemanSql, type WaitingActionInbox } from "./foreman-action-retry";
+import { isPlatformNetworkRequest, operatorPermissionFeedbackQuery, pendingPermissionResponse, permissionFeedback, permissionTurnDisposition, permissionTurnSignals, readOperatorPermissionFeedback, returnedPermissionForResume, type OperatorPermissionFeedbackRow, type OperatorPermissionResponse, type OperatorPermissionResponseResult, type PermissionSignalRow } from "./operator-permission-feedback";
 import { FactoryError } from "./legacy/errors";
 import { verifyRegistryRunRoute } from "./registry-run-route";
 import { randomUuid, SystemClock, type Clock } from "./legacy/foundation";
@@ -1847,6 +1849,25 @@ export class AsyncBusinessStore {
     return rows.map(({ id }) => id);
   }
 
+  async recoverOperatorNetworkWaits(): Promise<void> {
+    const candidates = await this.db.query<NetworkWait>(selectNetworkWaits).all();
+    for (const candidate of candidates) await this.atomic(async (db) => {
+      await this.lockBusinessRun(db, candidate.run_id);
+      const wait = await db.query<NetworkWait>(selectNetworkWaits + " AND a.id=?").get(candidate.action_id);
+      if (!wait) return;
+      const binding = await this.getUnitExecution(wait.unit_run_id, db);
+      if (!binding?.profile || binding.unit.kind !== "operator" || !canResumeNetworkWait(binding.profile, binding.revision?.configuration)) return;
+      const at = this.timestamp();
+      const updated = await db.query(resumeNetworkWait).run(at, wait.unit_run_id, wait.run_id, wait.foreman_inbox_id);
+      if (!updated.changes) return;
+      const replies = await db.query<{ metadata: string; body: string }>(historicalNetworkReplies).all(`%${wait.foreman_inbox_id}%`);
+      await db.query(fillHistoricalNetworkFeedback).run(historicalNetworkFeedback(wait, replies), wait.action_id);
+      await db.query(resolveNetworkSignal).run(at, wait.signal_id);
+      await db.query(resolveNetworkAction).run(at, wait.action_id);
+      await this.appendEventWith(db, "run.unit.resumed", networkResumedEvent(wait));
+    });
+  }
+
   async createBusinessRun(input: Parameters<AsyncBusinessStore["createBusinessRunResult"]>[0]): Promise<BusinessRun> {
     return (await this.createBusinessRunResult(input)).run;
   }
@@ -2095,11 +2116,14 @@ export class AsyncBusinessStore {
   }): Promise<HumanActionCard | undefined> {
     const validated = validateOperatorSandboxGrant(input.grant);
     const signal = input.signalId
-      ? await this.db.query<any>("SELECT id,unit_run_id,run_id,project_id FROM operator_foreman_signals WHERE id=? AND business_system_id=? AND unit_id=? AND kind='permission_request' AND requires_action=1").get(input.signalId, input.businessSystemId, input.targetId)
-      : await this.db.query<any>("SELECT id,unit_run_id,run_id,project_id FROM operator_foreman_signals WHERE business_system_id=? AND unit_id=? AND unit_run_id=? AND kind='permission_request' AND requires_action=1 ORDER BY created_at DESC,id DESC LIMIT 1").get(input.businessSystemId, input.targetId, input.unitRunId);
+      ? await this.db.query<any>("SELECT id,unit_run_id,run_id,project_id,status FROM operator_foreman_signals WHERE id=? AND business_system_id=? AND unit_id=? AND kind='permission_request' AND requires_action=1").get(input.signalId, input.businessSystemId, input.targetId)
+      : await this.db.query<any>("SELECT id,unit_run_id,run_id,project_id,status FROM operator_foreman_signals WHERE business_system_id=? AND unit_id=? AND unit_run_id=? AND kind='permission_request' AND requires_action=1 ORDER BY created_at DESC,id DESC LIMIT 1").get(input.businessSystemId, input.targetId, input.unitRunId);
+    if (input.signalId && !signal || signal && ["denied", "cancelled", "expired"].includes(signal.status)) return undefined;
     const signalId = signal?.id as string | undefined;
     const actionId = signalId ? `action:${signalId}` : undefined;
     const changed = await this.atomic(async (transaction) => {
+      await this.lockRuntimeSystem(transaction, input.businessSystemId);
+      if (signal && !await transaction.query("SELECT 1 FROM operator_foreman_signals WHERE id=? AND status NOT IN ('denied','cancelled','expired')").get(signal.id)) return false;
       const row = await transaction.query<any>("SELECT status,run_id,unit_id FROM unit_runs WHERE id=?").get(input.unitRunId);
       if (!row || ["completed", "cancelled"].includes(row.status) || signal && row.run_id !== signal.run_id) return false;
       const at = this.timestamp();
@@ -2365,50 +2389,58 @@ export class AsyncBusinessStore {
   async recoverAppliedForemanActions(): Promise<void> {
     const applied = await this.db.query<{ run_id: string; unit_run_id: string; foreman_inbox_id: string }>(`
       SELECT action.run_id,action.unit_run_id,action.foreman_inbox_id
-      FROM action_requests action JOIN action_receipts receipt ON receipt.action_id=action.id AND receipt.outcome='applied'
+      FROM action_requests action JOIN action_receipts receipt ON receipt.action_id=action.id
       JOIN unit_runs unit ON unit.id=action.unit_run_id AND unit.run_id=action.run_id
-      WHERE action.status='applied' AND unit.status='waiting_resources' AND unit.error='waiting-foreman-action'
+      WHERE ((action.status='applied' AND receipt.outcome='applied') OR (action.status='resolved' AND receipt.outcome='returned'))
+        AND unit.status='waiting_resources' AND unit.error='waiting-foreman-action'
         AND action.foreman_inbox_id IS NOT NULL
     `).all();
     for (const row of applied) await this.resumeForemanAction(row.run_id, row.unit_run_id, row.foreman_inbox_id);
   }
 
   async resumeForemanAction(runId: string, unitRunId: string, inboxId: string): Promise<BusinessRun | undefined> {
-    return this.atomic(async (transaction) => {
-      const run = await this.lockBusinessRun(transaction, runId);
-      if (!run || run.status === "cancelled" || run.status === "completed") return undefined;
-      const signal = await transaction.query<{ id: string; kind: string; source: string; required_resource: string | null }>(`
-        SELECT operator_signal.id,operator_signal.kind,operator_signal.source,operator_signal.required_resource FROM operator_foreman_signals operator_signal JOIN foreman_outbox reply ON reply.id=operator_signal.foreman_inbox_id
-        WHERE operator_signal.run_id=? AND operator_signal.unit_run_id=? AND operator_signal.foreman_inbox_id=? AND operator_signal.status IN ('queued','acknowledged')
-          AND operator_signal.requires_action=1 AND reply.business_status='applied'
-      `).get(runId, unitRunId, inboxId);
-      if (!signal || (signal.source === "platform" && signal.kind === "permission_request" && signal.required_resource === "sandbox-network")) return undefined;
-      const at = this.timestamp();
-      const paused = await transaction.query<{ waiting_foreman_id: string | null }>(
-        "SELECT waiting_foreman_id FROM unit_runs WHERE id=? AND run_id=? AND status='waiting_resources' AND error='waiting-foreman-action'",
-      ).get(unitRunId, runId);
-      if (!paused || (paused.waiting_foreman_id && paused.waiting_foreman_id !== inboxId)) return undefined;
-      if (signal.required_resource === "project-source") {
-        const receipt = await transaction.query<{ result: string }>(`
-          SELECT receipt.result FROM action_receipts AS receipt
-          JOIN action_requests AS action ON action.id=receipt.action_id
-          JOIN operator_foreman_signals AS signal ON signal.id=action.source_id
-          WHERE action.id=? AND receipt.outcome='applied'
-            AND (? IS NOT NULL OR NOT EXISTS (
-              SELECT 1 FROM operator_foreman_signals AS newer
-              WHERE newer.unit_run_id=signal.unit_run_id AND newer.id<>signal.id
-                AND newer.requires_action=1 AND newer.created_at>=signal.created_at
-            ))
-        `).get(`action:${signal.id}`, paused.waiting_foreman_id);
-        if (parseJson(receipt?.result).projectSourceReady !== true) return undefined;
-      }
-      const updated = await transaction.query("UPDATE unit_runs SET status='queued',session_id=NULL,error=NULL,waiting_foreman_id=NULL,updated_at=? WHERE id=? AND run_id=? AND status='waiting_resources' AND error='waiting-foreman-action'")
-        .run(at, unitRunId, runId);
-      if (!updated.changes) return undefined;
-      await transaction.query("UPDATE operator_foreman_signals SET status='resolved',updated_at=? WHERE id=?").run(at, signal.id);
-      await this.appendEventWith(transaction, "run.unit.resumed", { runId, unitRunId, businessSystemId: run.businessSystemId });
-      return run;
-    });
+    return this.atomic((transaction) => this.resumeForemanActionIn(transaction, runId, unitRunId, inboxId));
+  }
+
+  private async resumeForemanActionIn(transaction: AsyncStateDatabase, runId: string, unitRunId: string, inboxId: string) {
+    const run = await this.lockBusinessRun(transaction, runId);
+    if (!run || run.status === "cancelled" || run.status === "completed") return undefined;
+    const at = this.timestamp();
+    const paused = await transaction.query<{ waiting_foreman_id: string | null }>(
+      "SELECT waiting_foreman_id FROM unit_runs WHERE id=? AND run_id=? AND status='waiting_resources' AND error='waiting-foreman-action'",
+    ).get(unitRunId, runId);
+    if (!paused || (paused.waiting_foreman_id && paused.waiting_foreman_id !== inboxId)) return undefined;
+    const returned = await transaction.query<{ id: string }>(returnedPermissionForResume)
+      .get(runId, unitRunId, inboxId, paused.waiting_foreman_id);
+    const applied = returned ? undefined : await transaction.query<Pick<PermissionSignalRow, "id" | "kind" | "source" | "required_resource">>(`
+      SELECT signal.id,signal.kind,signal.source,signal.required_resource
+      FROM operator_foreman_signals AS signal JOIN foreman_outbox AS reply ON reply.id=signal.foreman_inbox_id
+      WHERE signal.run_id=? AND signal.unit_run_id=? AND signal.foreman_inbox_id=? AND signal.status IN ('queued','acknowledged')
+        AND signal.requires_action=1 AND reply.business_status='applied'
+        AND (signal.kind<>'permission_request' OR EXISTS (SELECT 1 FROM runtime_permission_grants AS grant_row WHERE grant_row.signal_id=signal.id))
+    `).get(runId, unitRunId, inboxId);
+    const signal = returned ?? applied;
+    if (!signal || (applied && isPlatformNetworkRequest(applied))) return undefined;
+    if (applied?.required_resource === "project-source") {
+      const receipt = await transaction.query<{ result: string }>(`
+        SELECT receipt.result FROM action_receipts AS receipt
+        JOIN action_requests AS action ON action.id=receipt.action_id
+        JOIN operator_foreman_signals AS signal ON signal.id=action.source_id
+        WHERE action.id=? AND receipt.outcome='applied'
+          AND (? IS NOT NULL OR NOT EXISTS (
+            SELECT 1 FROM operator_foreman_signals AS newer
+            WHERE newer.unit_run_id=signal.unit_run_id AND newer.id<>signal.id
+              AND newer.requires_action=1 AND newer.created_at>=signal.created_at
+          ))
+      `).get(`action:${signal.id}`, paused.waiting_foreman_id);
+      if (parseJson(receipt?.result).projectSourceReady !== true) return undefined;
+    }
+    const updated = await transaction.query("UPDATE unit_runs SET status='queued',session_id=NULL,error=NULL,waiting_foreman_id=NULL,updated_at=? WHERE id=? AND run_id=? AND status='waiting_resources' AND error='waiting-foreman-action'")
+      .run(at, unitRunId, runId);
+    if (!updated.changes) return undefined;
+    if (!returned) await transaction.query("UPDATE operator_foreman_signals SET status='resolved',updated_at=? WHERE id=?").run(at, signal.id);
+    await this.appendEventWith(transaction, "run.unit.resumed", { runId, unitRunId, businessSystemId: run.businessSystemId });
+    return run;
   }
 
   async markSecretAvailable(id: string): Promise<SecretRequest | undefined> {
@@ -2886,14 +2918,12 @@ export class AsyncBusinessStore {
       if (!current || !["queued", "claimed"].includes(String(current.status)) || (claimToken && current.claim_token !== claimToken)) return undefined;
       const original = await transaction.query<{ metadata: string }>("SELECT metadata FROM business_talk_messages WHERE id=?").get(current.message_id);
       const scope = parseJson(original?.metadata);
-      const networkRequest = await transaction.query<{ id: string }>(`
-        SELECT id FROM operator_foreman_signals
-        WHERE foreman_inbox_id=? AND source='platform' AND kind='permission_request' AND required_resource='sandbox-network'
-      `).get(id);
-      if (networkRequest) {
-        const grant = await transaction.query("SELECT id FROM runtime_permission_grants WHERE signal_id=?").get(networkRequest.id);
-        businessStatus = grant ? "applied" : "no_change";
+      if (scope.signal_kind === "permission_request" && typeof scope.business_system_id === "string") {
+        await this.lockRuntimeSystem(transaction, scope.business_system_id);
       }
+      const linkedSignals = await transaction.query<PermissionSignalRow>(permissionTurnSignals).all(id);
+      const { pending, reason: permissionReason } = permissionTurnDisposition(linkedSignals, businessStatus);
+      if (permissionReason) businessStatus = "no_change";
       const message: TalkMessage = {
         id: this.uuid(), role: "foreman", body,
         metadata: { ...metadata, business_system_id: scope.business_system_id, project_id: scope.project_id, inbox_id: id },
@@ -2903,17 +2933,24 @@ export class AsyncBusinessStore {
         .run(message.id, message.role, message.body, json(message.metadata), message.createdAt);
       const at = message.createdAt;
       const predicate = claimToken ? "id=? AND status='claimed' AND claim_token=?" : "id=? AND status IN ('queued','claimed')";
-      const reason = businessStatus === "blocked_input" ? "project-source-unavailable"
-        : networkRequest && businessStatus === "no_change" ? "sandbox-network-authorization-required" : null;
+      const reason = permissionReason ?? (businessStatus === "blocked_input" ? "project-source-unavailable" : null);
       const params = claimToken ? [at, at, businessStatus, reason, id, claimToken] : [at, at, businessStatus, reason, id];
       await transaction.query(`UPDATE foreman_outbox SET status='done',completed_at=?,last_event_at=?,business_status=?,business_reason=? WHERE ${predicate}`)
         .run(...params);
-      const linkedSignals = await transaction.query<{ id: string; requires_action: number }>(
-        "SELECT id,requires_action FROM operator_foreman_signals WHERE foreman_inbox_id=? AND status IN ('queued','acknowledged')",
-      ).all(id);
       const outcome: ActionReceiptOutcome = businessStatus === "applied" ? "applied" : "no_change";
       for (const signal of linkedSignals) {
-        if (signal.requires_action) await this.recordActionReceiptIn(transaction, `action:${signal.id}`, outcome, projectSourceReady ? { projectSourceReady: true } : {}, reason ?? undefined, at);
+        if (!signal.requires_action) continue;
+        if (signal.kind === "permission_request" && (signal.receipt_outcome === "returned" || signal.receipt_outcome === "applied"
+          || signal.receipt_reason === "capability-resolution-required")) continue;
+        if (pending.includes(signal)) {
+          if (parseJson(signal.receipt_result).decision === "platform") continue;
+          const feedback = await this.recordPermissionFeedback(transaction, signal, "revise", body, undefined, at);
+          await this.appendEventWith(transaction, "operator.permission.responded", {
+            ...feedback, runId: signal.run_id, unitRunId: signal.unit_run_id, businessSystemId: signal.business_system_id, projectId: signal.project_id ?? undefined,
+          });
+          continue;
+        }
+        await this.recordActionReceiptIn(transaction, `action:${signal.id}`, outcome, projectSourceReady ? { projectSourceReady: true } : {}, reason ?? undefined, at);
       }
       if (claimToken && nativeSessionId) {
         const execution = await this.getForemanExecution(id, transaction);
@@ -3122,14 +3159,16 @@ export class AsyncBusinessStore {
 
   async recordOperatorSignalAndWake(input: Record<string, unknown>, expectedSessionId?: string, pauseReason?: string): Promise<{ signal: Record<string, unknown>; envelope?: ForemanEnvelope; duplicate: boolean }> {
     return this.atomic(async (transaction) => {
-      const identity = String(input.dedupeKey ?? input.dedupe_key ?? `${input.runId ?? input.run_id}:${input.unitRunId ?? input.unit_run_id}:${input.kind ?? "question"}:${input.summary ?? ""}`);
-      const dedupeKey = createHash("sha256").update(identity).digest("hex");
       const runId = String(input.runId ?? input.run_id ?? "");
       const unitRunId = String(input.unitRunId ?? input.unit_run_id ?? "");
       const kind = String(input.kind ?? "question");
       const permissionRequest = input.permissionRequest ?? input.permission_request;
       const normalizedPermissionRequest = permissionRequest === undefined ? undefined : validateOperatorSandboxGrant(permissionRequest);
       if (normalizedPermissionRequest && kind !== "permission_request") throw new Error("PERMISSION_REQUEST_INVALID:kind");
+      const defaultIdentity = `${runId}:${unitRunId}:${kind}:${input.summary ?? ""}`;
+      const permissionDetails = kind === "permission_request" ? json([normalizedPermissionRequest, input.detail, input.requestedAction ?? input.requested_action]) : "";
+      const identity = String(input.dedupeKey ?? input.dedupe_key ?? defaultIdentity + permissionDetails);
+      const dedupeKey = createHash("sha256").update(identity).digest("hex");
       let pause: ((inboxId: string) => Promise<void>) | undefined;
       if (expectedSessionId) {
         const run = await this.lockBusinessRun(transaction, runId);
@@ -3146,13 +3185,13 @@ export class AsyncBusinessStore {
       }
       const existing = await transaction.query("SELECT * FROM operator_foreman_signals WHERE dedupe_key IN (?,?) ORDER BY updated_at DESC,id DESC LIMIT 1").get(dedupeKey, identity) as any;
       if (existing) {
-        if (existing.status === "resolved") {
+        if (existing.status === "resolved" && kind !== "permission_request") {
           const at = this.timestamp();
           await transaction.query("UPDATE operator_foreman_signals SET dedupe_key=?,updated_at=? WHERE id=?").run(this.uuid(), at, existing.id);
         } else {
           const signal = this.operatorSignalRow(existing);
           const envelope = existing.foreman_inbox_id ? await transaction.query("SELECT * FROM foreman_outbox WHERE id=?").get(existing.foreman_inbox_id).then((row) => row ? this.envelopeFromRow(row) : undefined) : undefined;
-          if (envelope) await pause?.(envelope.id);
+          if (envelope && signal.status !== "denied" && signal.status !== "resolved") await pause?.(envelope.id);
           return { signal, envelope, duplicate: true };
         }
       }
@@ -3255,13 +3294,44 @@ export class AsyncBusinessStore {
     } else {
       await transaction.query("INSERT INTO action_receipts(id,correlation_id,action_id,outcome,result,reason,created_at) VALUES (?,?,?,?,?,?,?)").run(receiptId, action.correlation_id ?? `corr:${actionId}`, actionId, outcome, json(result), reason ?? null, at);
     }
-    const status: ActionRequestStatus = outcome === "applied" ? "applied" : outcome === "no_change" ? "waiting_human" : "failed";
+    const status: ActionRequestStatus = outcome === "applied" ? "applied" : outcome === "returned" ? "resolved" : outcome === "no_change" ? "waiting_human" : "failed";
     await transaction.query("UPDATE action_requests SET status=?,updated_at=? WHERE id=?").run(status, at, actionId);
     return this.actionReceiptFromRow(await transaction.query("SELECT * FROM action_receipts WHERE action_id=?").get(actionId));
   }
 
   async recordActionReceipt(actionId: string, outcome: ActionReceiptOutcome, result: Record<string, unknown> = {}, reason?: string): Promise<ActionReceipt | undefined> {
     return this.atomic(async (transaction) => this.recordActionReceiptIn(transaction, actionId, outcome, result, reason));
+  }
+
+  async getOperatorPermissionFeedback(unitRunId: string) {
+    const rows = await this.db.query<OperatorPermissionFeedbackRow>(operatorPermissionFeedbackQuery("grant_json")).all(unitRunId);
+    return readOperatorPermissionFeedback(rows, parseJson);
+  }
+
+  async respondToOperatorPermission(input: OperatorPermissionResponse): Promise<OperatorPermissionResponseResult | undefined> {
+    return this.atomic(async (transaction) => {
+      const { businessSystemId, runId, unitRunId, signalId, inboxId, decision, reason, nextStep } = input;
+      if ((decision !== "revise" && decision !== "denied") || !reason.trim() || !nextStep.trim()) return undefined;
+      await this.lockRuntimeSystem(transaction, businessSystemId);
+      await this.lockBusinessRun(transaction, runId);
+      const signal = await transaction.query<PermissionSignalRow>(pendingPermissionResponse())
+        .get(businessSystemId, runId, unitRunId, signalId, inboxId);
+      if (!signal) return undefined;
+      const at = this.timestamp();
+      const feedback = await this.recordPermissionFeedback(transaction, signal, decision, reason, nextStep, at);
+      const resumed = feedback.decision !== "platform" && Boolean(await this.resumeForemanActionIn(transaction, runId, unitRunId, inboxId));
+      const events = [await this.appendEventWith(transaction, "operator.permission.responded", { ...feedback, businessSystemId, projectId: signal.project_id ?? undefined, runId, unitRunId, resumed })];
+      return { runId, unitRunId, resumed, events };
+    });
+  }
+
+  private async recordPermissionFeedback(transaction: AsyncStateDatabase, signal: PermissionSignalRow, decision: "revise" | "denied", reason: string | undefined, nextStep: string | undefined, at: string) {
+    const platform = isPlatformNetworkRequest(signal);
+    const feedback = permissionFeedback(signal.id, platform ? "platform" : decision, reason, platform ? undefined : nextStep);
+    await this.recordActionReceiptIn(transaction, `action:${signal.id}`, platform ? "no_change" : "returned", feedback,
+      platform ? "sandbox-network-authorization-required" : feedback.reason, at);
+    if (!platform) await transaction.query("UPDATE operator_foreman_signals SET status='denied',updated_at=? WHERE id=? AND status IN ('queued','acknowledged')").run(at, signal.id);
+    return feedback;
   }
 
   async createImprovement(input: Record<string, unknown>): Promise<ImprovementRequest> {
@@ -3514,9 +3584,9 @@ export class AsyncBusinessStore {
       await db.query("INSERT INTO runtime_permission_grants(id,signal_id,revision_id,control_id,business_system_id,target_id,unit_run_id,grant_json,grant_digest,reason,created_by,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
         .run(permissionGrant.id, permissionGrant.signalId, permissionGrant.revisionId, permissionGrant.controlId, permissionGrant.businessSystemId, permissionGrant.targetId, permissionGrant.unitRunId, json(permissionGrant.grant), permissionGrant.grantDigest, permissionGrant.reason, permissionGrant.createdBy, permissionGrant.createdAt);
       const applied = await this.applyControlIn(db, control, networkRequest ? signal.unit_run_id : undefined);
-      if (networkRequest) await this.recordActionReceiptIn(db, `action:${signalId}`, "applied", {
+      await this.recordActionReceiptIn(db, `action:${signalId}`, "applied", {
         permissionGrantId: permissionGrant.id, revisionId: revision.id, unitRunId: signal.unit_run_id,
-      });
+      }, reason);
       await this.appendEventWith(db, "operator.permission.granted", { ...permissionGrant, grant: permissionGrant.grant });
       const activeRevision: RuntimeRevision = { ...revision, status: "active", activatedAt: applied.appliedAt ?? this.timestamp() };
       return { ...applied, revision: activeRevision, permissionGrant };

@@ -572,15 +572,15 @@ for (const resume of ["configuration", "startup recovery"] as const) {
   test(`async Operator resumes missing and mismatched Harness waits through ${resume}`, () => checkAsyncHarnessWaitRecovery(resume));
 }
 
-test("async Operator uses endpoint egress when ACP borrows a bridged Foreman profile", async () => {
-  const root = mkdtempSync(join(tmpdir(), "mao-async-operator-fallback-egress-"));
+test("async Operator keeps model connectivity when ACP borrows a bridged Foreman profile", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-operator-fallback-bridge-"));
   const app = createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" } });
   const store = await app.store;
   const baseUrl = "https://provider.example";
   const coordinator = new AsyncOperatorCoordinator({
     store, ensureRuntime: async () => {},
     acpSpawn: (_argv, options) => {
-      expect(options).toMatchObject({ network: "egress", egressBaseUrl: baseUrl });
+      expect(options).toMatchObject({ network: "bridge", allowOperatorBridge: true, egressBaseUrl: baseUrl });
       expect(options.trustedForeman).toBeUndefined();
       expect(options.operatorSandboxGrant).toBeUndefined();
       let output!: ReadableStreamDefaultController<Uint8Array>;
@@ -615,6 +615,59 @@ test("async Operator uses endpoint egress when ACP borrows a bridged Foreman pro
     await coordinator.close();
     await app.shutdown();
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("async Operator recovers only the historical waits whose pinned execution permits bridge", async () => {
+  const store = await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" })));
+  const image = `registry.example/worker@sha256:${"a".repeat(64)}`;
+  const baseUrl = "https://provider.example";
+  const launches: string[] = [];
+  const coordinator = new AsyncOperatorCoordinator({
+    store, ensureRuntime: async () => {},
+    spawn: (_argv, options) => {
+      launches.push(options.network!);
+      return processFor([
+        JSON.stringify({ type: "mao.record", record_type: "material", kind: "report", ref: "material://recovered", summary: "Recovered" }),
+        JSON.stringify({ type: "result", result: "done" }),
+      ]);
+    },
+  });
+  try {
+    const system = await store.createBusinessSystem({ name: "Network recovery" });
+    const project = await store.createProject({ businessSystemId: system.id, name: "Reports" });
+    const operator = await store.createBusinessUnit({ id: "reporter", businessSystemId: system.id, projectId: project.id, kind: "operator", name: "Reporter", status: "ready", metadata: {} });
+    const profile = { runtime: "claude-code", role: "operator", model: "fixture", base_url: baseUrl, execution_mode: "trusted_container", image };
+    const permission = operatorStartupPermission(new HarnessEgressUnavailable(), { image, baseUrl, network: "egress" })!;
+    const suspend = async () => {
+      const run = await store.createBusinessRun({ businessSystemId: system.id, inputs: ["language=zh"] });
+      const claimId = `owner:${run.id}`;
+      const unit = (await store.claimUnitRun(run.id, operator.id, claimId))!;
+      const { signal, envelope } = await store.recordOperatorSignalAndWake({
+        ...permission, businessSystemId: system.id, projectId: project.id, unitId: operator.id, unitRunId: unit.id,
+        runId: run.id, source: "platform", dedupeKey: unit.id,
+      }, claimId, "waiting-foreman-action");
+      await store.replyForemanMessage(envelope!.id, "Prior review", {}, undefined, "no_change");
+      return { run, unit, signal, actionId: `action:${signal.id}` };
+    };
+    await store.saveHarnessProfile({ ...profile, network: "egress" });
+    const restricted = await suspend();
+    await store.saveHarnessProfile({ ...profile, network: "bridge" });
+    const ready = await suspend();
+    await store.recoverOperatorNetworkWaits();
+    await store.recoverOperatorNetworkWaits();
+    expect((await store.getUnitRun(ready.run.id, ready.unit.id))?.status).toBe("queued");
+    expect((await store.getUnitRun(restricted.run.id, restricted.unit.id))?.status).toBe("waiting_resources");
+    expect((await store.listOperatorSignals(system.id)).find(({ id }) => id === ready.signal.id)?.status).toBe("resolved");
+    expect((await store.getActionReceipt(ready.actionId))?.outcome).toBe("no_change");
+    expect(await store.db.query("SELECT id FROM runtime_permission_grants WHERE signal_id=?").get(ready.signal.id)).toBeNull();
+    expect(await store.db.query("SELECT seq FROM business_events WHERE type='run.unit.resumed' AND data LIKE ?").all(`%${ready.signal.id}%`)).toHaveLength(1);
+    await coordinator.dispatch(ready.run.id);
+    expect(await store.getUnitRun(ready.run.id, ready.unit.id)).toMatchObject({ status: "completed", inputs: ["language=zh"], outputs: ["material://recovered"] });
+    expect(launches).toEqual(["bridge"]);
+  } finally {
+    await coordinator.close();
+    await store.close();
   }
 });
 

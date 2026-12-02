@@ -33,6 +33,68 @@ async function askMailbox(root: string, index: number, op: string, args: Record<
   return JSON.parse(await Bun.file(response).text());
 }
 
+test("returns a scoped async mailbox decision in the Operator's next execution", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-permission-response-"));
+  let systemId: string;
+  let runId: string;
+  let unitRunId: string;
+  let rejected: MailboxReply | undefined;
+  let accepted: MailboxReply | undefined;
+  let operatorTurns = 0;
+  let resumedPrompt = "";
+  const app = createAsyncApp({
+    root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" },
+    ensureRuntime: async () => {},
+    spawn: async (argv, options) => {
+      if (options.foremanMailbox) {
+        const readback = await askMailbox(options.foremanMailbox, 1, "business.run.show", { systemId, runId, unitRunId });
+        const run = readback.result as { units: Array<{ wait?: { actions?: Array<{ signalId?: string }> } }> };
+        const signalId = run.units[0].wait?.actions?.[0]?.signalId;
+        const args = { systemId, runId, unitRunId, signalId, decision: "revise", reason: "Writable root is too broad.", nextStep: "Request access to the cache directory only." };
+        rejected = await askMailbox(options.foremanMailbox, 2, "business.permission.respond", { ...args, signalId: "unrelated-signal" });
+        accepted = await askMailbox(options.foremanMailbox, 3, "business.permission.respond", args);
+        return fakeProcess([JSON.stringify({ type: "result", result: "Returned the permission request." })]);
+      }
+      operatorTurns++;
+      if (operatorTurns === 1) return fakeProcess([JSON.stringify({
+        type: "operator.signal", kind: "permission_request", severity: "blocking",
+        summary: "Please give the container a writable root", permission_request: { readOnly: false },
+      })]);
+      resumedPrompt = argv.join(" ");
+      return fakeProcess([
+        JSON.stringify({ type: "mao.record", kind: "permission.received", ref: "material://permission-feedback", summary: "Permission feedback received" }),
+        JSON.stringify({ type: "result", result: "Done" }),
+      ]);
+    },
+  });
+  try {
+    const store = await app.store;
+    const system = await store.createBusinessSystem({ name: "Permission response" });
+    systemId = system.id;
+    const project = await store.createProject({ name: "Project", businessSystemId: systemId });
+    await store.createBusinessUnit({ id: "reporter", businessSystemId: systemId, projectId: project.id, kind: "operator", name: "Reporter", status: "ready", metadata: {} });
+    for (const role of ["foreman", "operator"]) {
+      await store.saveHarnessProfile({ role, runtime: "claude-code", model: "fixture", image: "registry.example/fixture@sha256:" + "a".repeat(64) });
+    }
+    const run = await store.createBusinessRun({ businessSystemId: systemId, dispatch: true });
+    runId = run.id;
+    [unitRunId] = (await store.listUnitRuns(runId)).map(({ id }) => id);
+    await app.recoverQueuedWork();
+    for (let attempt = 0; attempt < 150 && (!accepted || (await store.getBusinessRun(runId))?.status !== "completed"); attempt++) {
+      await new Promise((done) => setTimeout(done, 20));
+    }
+    expect(rejected).toMatchObject({ ok: false, error: { code: "FOREMAN_OPERATION_INVALID" } });
+    expect(accepted).toMatchObject({ ok: true, result: { runId, unitRunId, resumed: true } });
+    expect(operatorTurns).toBe(2);
+    expect(resumedPrompt).toContain("Writable root is too broad.");
+    expect(resumedPrompt).toContain("Request access to the cache directory only.");
+    expect((await store.getBusinessRun(runId))?.status).toBe("completed");
+  } finally {
+    await app.shutdown();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 for (const mode of ["sync", "async"] as const) {
   test(`${mode} project Foreman permission grants use the requesting work unit`, async () => {
     const root = mkdtempSync(join(tmpdir(), "mao-foreman-permission-scope-"));

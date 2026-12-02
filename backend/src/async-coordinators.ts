@@ -548,7 +548,8 @@ export class AsyncForemanCoordinator {
         applied ? "applied" : sourceWait ? "blocked_input" : "no_change", persistentSession ? officialSessionId : undefined, projectSourceReady);
       const runId = message?.metadata.run_id;
       const unitRunId = message?.metadata.unit_run_id;
-      if (reply && applied && message?.metadata.signal_id && typeof runId === "string" && typeof unitRunId === "string") {
+      if (reply && (applied || message?.metadata.signal_kind === "permission_request")
+        && message?.metadata.signal_id && typeof runId === "string" && typeof unitRunId === "string") {
         const resumed = await this.options.store.resumeForemanAction(runId, unitRunId, id);
         if (resumed) void this.onProgress?.(runId).catch(() => undefined);
       }
@@ -854,7 +855,8 @@ export class AsyncOperatorCoordinator {
       const resuming = recovering || Boolean(checkpoint);
       if (resuming && (!definition.supportsResume || !execution.resumeId)) throw new Error("operator-session-checkpoint-unavailable");
       await verifyOwnership();
-      const network = operatorContainerNetwork(profile.role, profile.network, profile.base_url);
+      const permissionFeedback = await store.getOperatorPermissionFeedback(claimed.id);
+      const network = profile.image ? operatorContainerNetwork(profile.network) : "none";
       const session = await turn.start(transport, {
         task: promptText(getActivePlatformSettings().promptLocale, "operator.task", { runId: claimed.runId, operator: unit.name, projectId })
           + (typeof project.metadata.requirements === "string" && project.metadata.requirements.trim()
@@ -863,8 +865,10 @@ export class AsyncOperatorCoordinator {
           materials: context,
           runtimeRevision: revision,
           ...(outputGate ? { outputGate } : {}),
+          ...(permissionFeedback.length ? { permissionFeedback } : {}),
         }),
         contract: promptText(getActivePlatformSettings().promptLocale, "operator.contract")
+          + (permissionFeedback.length ? ` ${promptText(getActivePlatformSettings().promptLocale, "operator.permissionFeedback")}` : "")
           + (outputGate ? ` ${promptText(getActivePlatformSettings().promptLocale, "operator.outputGate")}` : "")
           + (resuming ? ` ${promptText(getActivePlatformSettings().promptLocale, "operator.resume")}` : "")
           + (stage ? ` ${promptText(getActivePlatformSettings().promptLocale, "operator.stage", { path: materialOutputRoot })}` : ""),
@@ -878,6 +882,7 @@ export class AsyncOperatorCoordinator {
         cwd: this.options.cwd ?? harnessControlPlaneRoot,
         containerImage: typeof profile.image === "string" ? profile.image : undefined,
         network,
+        allowOperatorBridge: network === "bridge",
         egressBaseUrl: profile.base_url,
         operatorWritableWorkspace: Boolean(profile.image && stage),
         env: { ...credentials, ...harnessEndpointEnv(definition, profile.base_url ?? "") },
@@ -953,6 +958,11 @@ export class AsyncOperatorCoordinator {
           const requiresAction = typeof metadata.requires_action === "boolean" ? metadata.requires_action
             : typeof metadata.requiresAction === "boolean" ? metadata.requiresAction : severity === "blocking" || severity === "error";
           const outcome = await store.recordOperatorSignalAndWake({ ...metadata, severity, requiresAction, runId: claimed.runId, unitRunId: claimed.id, unitId: unit.id, businessSystemId: unit.businessSystemId, projectId, source: "harness" }, claimId, requiresAction ? "waiting-foreman-action" : undefined);
+          if (requiresAction && outcome.duplicate && outcome.signal.kind === "permission_request"
+            && (outcome.signal.status === "denied" || outcome.signal.status === "resolved")) {
+            failure = "permission-request-already-answered";
+            break;
+          }
           if (requiresAction) {
             await turn.close();
             if (!outcome.duplicate && outcome.envelope && this.foreman) void this.foreman.dispatch(outcome.envelope.id).catch(() => undefined);

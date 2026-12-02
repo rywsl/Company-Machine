@@ -13,7 +13,7 @@ import { createAsyncStorageProviders, closeAsyncStorage, type AsyncStorageFactor
 import type { AsyncStorageProviders } from "./storage-factory";
 import { businessSystemDisabled, businessSystemHidden, type Artifact, type BusinessConversion, type Event, type HarnessProfile } from "./models";
 import { foremanContainerNetwork, harnessControlPlaneRoot, harnessEndpointEnv, harnessCatalog, officialHarness } from "./harness";
-import { operatorBindingView, parseOperatorBinding } from "./operator-binding";
+import { operatorBindingView, operatorContainerNetwork, parseOperatorBinding } from "./operator-binding";
 import { ensureHarnessAdapter } from "./harness-adapters";
 import { fileDownloadName, mediaTypeFromBytes, mediaTypeOf } from "./legacy/warehouse";
 
@@ -36,7 +36,7 @@ import { OfflineObjectiveWorkers, offlineObjectiveWorkerProfile } from "./object
 import { asyncTableColumns } from "./state-database";
 import { readBusinessRunEvidence } from "./run-evidence";
 import { foremanActionContext } from "./foreman-action-context";
-import { foremanMailboxPermissionGrantScope, foremanMailboxRunSystems, foremanPermissionGrantSignalQuery, foremanPermissionGrantUnitRunQuery, permissionGrantTargetMatches } from "./foreman-mailbox";
+import { foremanMailboxPermissionGrantScope, foremanMailboxPermissionResponseInbox, foremanMailboxRunSystems, foremanPermissionGrantSignalQuery, foremanPermissionGrantUnitRunQuery, permissionGrantTargetMatches } from "./foreman-mailbox";
 import { foremanUnavailableGraceSeconds, redactHumanActionText, validateHumanActionAnswer } from "./human-action-cards";
 import { runProjectSecretValidator } from "./secret-validator";
 import { parseFactoryInputRefs, parseRawInputRefs, publicFactoryInputCandidates, rawInputInvalid, rawInputUnavailable, upstreamInputInvalid, upstreamInputUnavailable } from "./factory-run-inputs";
@@ -585,6 +585,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     await business.expireHumanActionCards(business.clock.now().toISOString());
     await business.recoverStaleUnitRuns(cutoff);
     await business.recoverAppliedForemanActions();
+    await business.recoverOperatorNetworkWaits();
     await business.reconcileCapabilityResolutionCards();
     await business.resumeResourceRuns();
     if (await business.hasRuntimeWaitingRuns()) {
@@ -1375,6 +1376,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const requestedImage = typeof input.image === "string" ? input.image.trim() : "";
         const defaultScope = getActivePlatformSettings().acp.scope[definition.id];
         const executionMode = input.execution_mode === "native_host" || (!input.execution_mode && defaultScope === "local") ? "native_host" : "trusted_container";
+        if (input.role === "operator" && executionMode === "trusted_container" && input.network != null
+          && input.network !== "none" && input.network !== "egress" && input.network !== "bridge") {
+          return response({ error: "Operator network must be none, egress, or bridge" }, 400);
+        }
         const existing = (await business.listHarnessProfiles()).find((profile) => profile.id === `${input.role}:${definition.id}`);
         const platformImage = input.role === "foreman" ? defaultTrustedForemanImage(env) : undefined;
         const image = executionMode === "native_host" ? undefined : requestedImage || platformImage;
@@ -1392,9 +1397,9 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           secretRef = `vault://harness/${input.role}/${definition.id}/${business.uuid()}`;
           await storage.secret.put(secretRef, apiKey);
         } else if (!secretRef && typeof existing?.secret_ref === "string") secretRef = existing.secret_ref;
-        const network = input.role === "foreman" && executionMode === "trusted_container"
-          ? "bridge"
-          : typeof input.network === "string" ? input.network : undefined;
+        const network = executionMode === "trusted_container"
+          ? input.role === "foreman" ? "bridge" : operatorContainerNetwork(input.network ?? (existing?.execution_mode === "trusted_container" ? existing.network : undefined))
+          : undefined;
         const profile = await business.saveHarnessProfile({
           ...input,
           runtime: definition.id,
@@ -1932,8 +1937,15 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (existing && !(await visibleForeman(existing))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务范围权限" }, 403);
         const input = await body();
         if (typeof input.body !== "string" || !input.body.trim()) return response({ error: "body is required" }, 400);
-        const replied = await business.replyForemanMessage(id(foremanReply[1]), input.body.trim(), input.metadata && typeof input.metadata === "object" ? input.metadata as Record<string, unknown> : {});
-        return replied ? response(replied) : response({ error: "Foreman message was not found or is no longer actionable" }, 404);
+        const inboxId = id(foremanReply[1]);
+        const replied = await business.replyForemanMessage(inboxId, input.body.trim(), input.metadata && typeof input.metadata === "object" ? input.metadata as Record<string, unknown> : {});
+        if (!replied) return response({ error: "Foreman message was not found or is no longer actionable" }, 404);
+        const origin = (await business.getTalkMessage(replied.envelope.messageId))?.metadata;
+        if (origin?.signal_kind === "permission_request" && typeof origin.run_id === "string" && typeof origin.unit_run_id === "string"
+          && await business.resumeForemanAction(origin.run_id, origin.unit_run_id, inboxId)) {
+          await dispatchControlEffects({ interrupted: [], dispatchRunIds: [origin.run_id] });
+        }
+        return response(replied);
       }
       const foremanCancel = url.pathname.match(/^\/api\/async\/foreman\/inbox\/([^/]+)\/cancel$/);
       if (foremanCancel && method === "POST") {
@@ -2005,6 +2017,25 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           await dispatchControlEffects({ interrupted, dispatchRunIds });
           return response(view);
         } catch (error) { return runtimeProcedureError(error); }
+      }
+      const permissionResponseMatch = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/runs\/([^/]+)\/unit-runs\/([^/]+)\/permission-responses$/);
+      if (permissionResponseMatch && method === "POST") {
+        const inboxId = foremanMailboxPermissionResponseInbox(request);
+        if (!mailboxRequest || !inboxId) return response({ code: "FORBIDDEN_ROLE" }, 403);
+        const businessSystemId = id(permissionResponseMatch[1]);
+        const runId = id(permissionResponseMatch[2]);
+        const unitRunId = id(permissionResponseMatch[3]);
+        const { signal_id: signalId, decision, reason, next_step: nextStep } = await body();
+        if (typeof signalId !== "string" || (decision !== "revise" && decision !== "denied")
+          || typeof reason !== "string" || !reason.trim() || typeof nextStep !== "string" || !nextStep.trim()) {
+          return response({ code: "PERMISSION_RESPONSE_INVALID" }, 400);
+        }
+        const result = await business.respondToOperatorPermission({
+          businessSystemId, runId, unitRunId, signalId, inboxId, decision, reason: redactError(reason), nextStep: redactError(nextStep),
+        });
+        if (!result) return response({ code: "PERMISSION_RESPONSE_NOT_PENDING" }, 409);
+        if (result.resumed) await dispatchControlEffects({ interrupted: [], dispatchRunIds: [runId] });
+        return response({ runId, unitRunId, resumed: result.resumed }, 201);
       }
       const permissionGrantMatch = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/runtime\/permission-grants$/);
       if (permissionGrantMatch && method === "POST") {
@@ -2625,8 +2656,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const saved = await business.db.transaction(async db => {
           for (const [id, scope] of Object.entries(validatedPatch.acp?.scope ?? {})) {
             const mode = scope === "local" ? "native_host" : "trusted_container";
-            await db.query("UPDATE async_harness_profiles SET execution_mode=?, image=NULL, image_origin=?, updated_at=?, network=CASE WHEN ?='native_host' THEN 'none' WHEN role='foreman' THEN 'bridge' ELSE 'egress' END WHERE runtime=? AND (execution_mode IS NULL OR execution_mode<>? OR (?='native_host' AND image IS NOT NULL))")
-              .run(mode, mode === "native_host" ? null : "managed", business.timestamp(), mode, id, mode, mode);
+            await db.query("UPDATE async_harness_profiles SET network=CASE WHEN ?='native_host' THEN NULL WHEN role='foreman' OR execution_mode='native_host' THEN 'bridge' ELSE COALESCE(network,'bridge') END, execution_mode=?, image=NULL, image_origin=?, updated_at=? WHERE runtime=? AND (execution_mode IS NULL OR execution_mode<>? OR (?='native_host' AND image IS NOT NULL))")
+              .run(mode, mode, mode === "native_host" ? null : "managed", business.timestamp(), id, mode, mode);
           }
           return business.setPlatformRecord("platform_settings", mergedPatch as unknown as Record<string, unknown>, db);
         });

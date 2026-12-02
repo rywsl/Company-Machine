@@ -206,8 +206,8 @@ export interface ForemanEnvelope {
   businessReason?: string;
 }
 
-export type ActionRequestStatus = "open" | "applied" | "waiting_human" | "failed" | "cancelled";
-export type ActionReceiptOutcome = "applied" | "no_change" | "failed";
+export type ActionRequestStatus = "open" | "applied" | "resolved" | "waiting_human" | "failed" | "cancelled";
+export type ActionReceiptOutcome = "applied" | "returned" | "no_change" | "failed";
 
 /** Durable recovery handle for a capability or resource action. */
 export interface ActionRequest {

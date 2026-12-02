@@ -33,7 +33,8 @@ const CONTRACTS: Record<string, string> = {
     "Use the platform mailbox to report a capability boundary, missing resource, permission request, failure or completed result.",
     "Use `factoryctl ask --summary TEXT [--kind KIND] [--detail-file PATH]` when the factoryctl command is available.",
     "Scripts and official Harness sessions use the same message shape. A script may emit a message through the platform adapter without implementing a second protocol.",
-    "The Foreman receives the message as a durable business event and decides whether to retry, reconfigure, restart or leave the business waiting.",
+    "The Foreman receives the message as a durable business event and decides whether to retry, reconfigure or restart the unit.",
+    "Use permissionFeedback in the task or script input to inspect permission decisions for this unit run. Follow nextStep and revise the request only when existing permissions are insufficient.",
     "Keep summaries human-readable. Use references for files and records. Never include secret values.",
   ].join("\n"),
   "records.md": [
@@ -47,6 +48,7 @@ const CONTRACTS: Record<string, string> = {
     "",
     "Report missing credentials, tools and permissions through the Operator message port.",
     "A request becomes a durable Foreman task. Do not place secret values in messages, files or logs.",
+    "Foreman uses business.permission.grant when approving an Operator request and business.permission.respond with reason and nextStep when returning it for revision or denying it.",
   ].join("\n"),
   "runtime.md": [
     "# Runtime control",

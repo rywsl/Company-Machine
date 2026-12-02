@@ -11,6 +11,7 @@ export const foremanMailboxTarget = "/mao/foreman";
 
 const runSystemScopes = new WeakMap<Request, ReadonlySet<string>>();
 const permissionGrantScopes = new WeakMap<Request, { projectId?: string }>();
+const permissionResponseScopes = new WeakMap<Request, string>();
 
 export function foremanMailboxRunSystems(request: Request): ReadonlySet<string> | undefined {
   return runSystemScopes.get(request);
@@ -20,17 +21,22 @@ export function foremanMailboxPermissionGrantScope(request: Request): { projectI
   return permissionGrantScopes.get(request);
 }
 
+export function foremanMailboxPermissionResponseInbox(request: Request): string | undefined {
+  return permissionResponseScopes.get(request);
+}
+
 export type ForemanPermissionSignal = {
   system_id: string;
   project_id: string | null;
   target_id: string;
   signal_id: string;
+  run_id: string;
   unit_run_id: string;
 };
 
 export const foremanPermissionSignalQuery = `
   SELECT requested.business_system_id AS system_id, requested.project_id, requested.unit_id AS target_id,
-    requested.id AS signal_id, requested.unit_run_id
+    requested.id AS signal_id, requested.run_id, requested.unit_run_id
   FROM operator_foreman_signals requested
   JOIN unit_runs unit_run ON unit_run.id=requested.unit_run_id AND unit_run.run_id=requested.run_id AND unit_run.unit_id=requested.unit_id
   JOIN business_runs business_run ON business_run.id=requested.run_id AND business_run.business_system_id=requested.business_system_id
@@ -71,6 +77,7 @@ export const foremanMailboxContract = [
   "同一轮重试业务写操作时复用原请求 id 和参数。执行另一项操作时使用新 id。",
   "business.improvements 读取产物改进请求。business.improvement.plan 使用 improvementId、decision（retry、new_run、patch_machine、patch_operator 或 combined）以及可选 targetRunId、targetKind、targetId、patchSummary、capabilities、configuration、scope、reason。",
   "business.revisions 读取 Machine 和 Operator revision。business.revision.create 创建 revision。business.controls 读取运行控制。business.control.request 创建 patch 或 restart 控制，business.control.apply 使其生效。收到 permission_request 时，从 business.run.show 读取工位、signalId、permissionRequest 和原因，由厂长按工厂策略审查。批准时调用 business.permission.grant，传 systemId、targetId（该工位的 unitId）、unitRunId、signalId、grant 和 reason，再读原运行的状态与回执。",
+  "退回补充或拒绝时调用 business.permission.respond，传 systemId、runId、unitRunId、signalId、decision、reason 和 nextStep。用 revise 要求 Operator 补充具体条件或缩小申请范围，用 denied 告知该项权限未获得以及如何继续。写入工位回执后再回复对话。",
   "来源工具准备完成后使用 project.resource.ready，提供 projectId 和 requestId，让等待中的 Operator 自动恢复。",
   "缺少必要密钥时使用 project.secret.request，提供 projectId、name 和可选 purpose、scope。每次申请一个所需密钥。响应只包含请求 id 和状态，请勿传入密钥值。",
   "platform.settings.get 读取平台非机密配置。platform.settings.patch 修改非机密平台配置（runtime、sandbox、acp、autonomy）。",
@@ -313,6 +320,19 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
       patch_summary: args.patchSummary,
     } };
   }
+  if (op === "business.permission.respond") {
+    const signal = scope.permissionSignal;
+    const { runId, unitRunId, signalId, decision, reason, nextStep } = args;
+    if (!signal || signal.system_id !== systemId || (signal.project_id ?? undefined) !== scope.projectId
+      || signal.signal_id !== signalId || signal.unit_run_id !== unitRunId || signal.run_id !== runId
+      || (decision !== "revise" && decision !== "denied") || !text(reason) || !text(nextStep)) return;
+    const safeText = (value: string) => (scope.redactText?.(value.trim()) ?? value.trim()).slice(0, 2000);
+    return {
+      method: "POST",
+      path: path + "/runs/" + encodeURIComponent(runId) + "/unit-runs/" + encodeURIComponent(signal.unit_run_id) + "/permission-responses",
+      body: { signal_id: signal.signal_id, decision, reason: safeText(reason), next_step: safeText(nextStep) },
+    };
+  }
   if (op === "business.graph.release.publish" || op === "business.graph.release.rollback" || op === "business.graph.release.shadow") {
     if (!identifier(args.releaseId)) return;
     const releasePath = path + "/graph/releases/" + encodeURIComponent(args.releaseId);
@@ -433,6 +453,9 @@ function reported(op: string, value: unknown, scope: Scope): unknown {
   if (op === "business.permission.grant" && value.state === "needs_human") {
     return { status: value.state, actionRequestId: value.action_request_id };
   }
+  if (op === "business.permission.respond") {
+    return { runId: value.runId, unitRunId: value.unitRunId, resumed: value.resumed };
+  }
   if (op === "project.secret.request" || op === "project.resource.ready" || op === "platform.credential.prompt" || op === "platform.constitution.propose" || op === "platform.constitution.draft.save") {
     return { id: value.request_id ?? value.id, status: value.state ?? value.status, ...(value.diagnostics ? { diagnostics: value.diagnostics } : {}) };
   }
@@ -535,6 +558,7 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
           });
           if (op === "business.run") runSystemScopes.set(businessRequest, new Set(scope.projectId ? [] : systems));
           if (op === "business.permission.grant") permissionGrantScopes.set(businessRequest, { projectId: scope.projectId });
+          if (op === "business.permission.respond") permissionResponseScopes.set(businessRequest, scope.inboxId);
           const response = await fetchBusiness(businessRequest);
           if (op === "project.secret.request" && response.status === 400) {
             return denied(id, "FOREMAN_OPERATION_INVALID", "项目密钥名称无效");
