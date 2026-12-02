@@ -1,0 +1,232 @@
+import { chmodSync, lstatSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ContainerProvider, Sandbox } from "../runtime/podman";
+import { authoredProjectSourceFormat } from "./authored-project-source";
+import { type AuthoredMachineState } from "./authored-machine-state";
+import { FactoryError } from "./legacy/errors";
+import { canonicalBytes, digestBytes, randomUuid } from "./legacy/foundation";
+import type { BusinessUnit, Project, ProjectSource } from "./models";
+import type { PrepareProjectSources } from "./project-source-mounts";
+
+export { asyncAuthoredMachineState, syncAuthoredMachineState } from "./authored-machine-state";
+
+const image = "docker.io/oven/bun@sha256:3aa040e5445efa09d75bb428a64ba50db13e2b3ac9b6b0c7f145615f62b2ee18";
+const codePath = "/mao/machine";
+const runnerPath = "/mao/machine-input";
+const resultPath = "/tmp/mao-machine-result.json";
+const maxInputBytes = 256 * 1024;
+const maxResultBytes = 1024 * 1024;
+const retryLimit = 4;
+const sourceReference = /^cas:\/\/sha256:[0-9a-f]{64}$/;
+const identifier = /^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,191}$/;
+const object = (value: unknown): Record<string, unknown> | undefined =>
+  value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+
+export type AuthoredMachine = { sourceRef: string; entrypoint: string; access: "system" | "factory"; usage?: string };
+export type AuthoredMachinePublication = {
+  projectId: string; sourceId: string; entrypoint: string; name: string; access?: AuthoredMachine["access"]; unitId?: string; usage?: string;
+};
+export type AuthoredMachineCaller = {
+  unitId: string; runId: string; unitRunId: string; businessSystemId: string; projectId?: string; ownerToken?: string;
+};
+export type AuthoredMachineInvocation = {
+  machine: BusinessUnit;
+  project: Project;
+  caller: AuthoredMachineCaller;
+  requestId: string;
+  input: unknown;
+  active?: () => boolean | Promise<boolean>;
+};
+
+const entrypointPath = (path: unknown): path is string => typeof path === "string"
+  && path.length <= 512 && /\.(?:cts|mts|ts|cjs|mjs|js)$/.test(path)
+  && path.split("/").every((part) => part !== "." && part !== ".." && /^[A-Za-z0-9_.-]+$/.test(part));
+
+export function parseAuthoredMachinePublication(value: unknown): AuthoredMachinePublication | undefined {
+  const data = object(value);
+  if (!data) return;
+  const { projectId, sourceId, entrypoint, name, access, unitId, usage } = data;
+  if (typeof projectId !== "string" || !identifier.test(projectId) || typeof sourceId !== "string" || !identifier.test(sourceId)
+    || !entrypointPath(entrypoint) || typeof name !== "string" || !name.trim() || name.trim().length > 160
+    || access !== undefined && access !== "system" && access !== "factory"
+    || unitId !== undefined && (typeof unitId !== "string" || !identifier.test(unitId))
+    || usage !== undefined && (typeof usage !== "string" || usage.trim().length > 2000)) return;
+  return { projectId, sourceId, entrypoint, name: name.trim(), access, unitId, usage: usage?.trim() };
+}
+
+export function authoredMachineDefinition(machine: BusinessUnit): AuthoredMachine | undefined {
+  const definition = object(machine.metadata.authoredMachine);
+  if (machine.kind !== "machine" || !machine.projectId || !definition) return;
+  const { sourceRef, entrypoint, access, usage } = definition;
+  if (typeof sourceRef !== "string" || !sourceReference.test(sourceRef) || machine.machineRef !== sourceRef || !entrypointPath(entrypoint)
+    || access !== "system" && access !== "factory") return;
+  return { sourceRef, entrypoint, access, ...(typeof usage === "string" && usage.length <= 2000 && usage ? { usage } : {}) };
+}
+
+export function authoredMachineForCaller(machine: BusinessUnit, businessSystemId: string): AuthoredMachine | undefined {
+  const definition = authoredMachineDefinition(machine);
+  if (machine.status === "ready" && (definition?.access === "factory" || machine.businessSystemId === businessSystemId)) return definition;
+}
+
+function authoredSource(source: ProjectSource, ref: string): boolean {
+  return source.kind === "uploaded_file" && source.metadata.format === authoredProjectSourceFormat
+    && (source.fileRef === ref || Array.isArray(source.metadata.revisions) && source.metadata.revisions.includes(ref));
+}
+
+async function prepareEntrypoint(prepareSources: PrepareProjectSources, project: Project, source: ProjectSource, ref: string, entrypoint: string) {
+  const prepared = await prepareSources({
+    ...project, sources: [{ ...source, fileRef: ref, metadata: { ...source.metadata, digest: ref.slice("cas://".length) } }],
+  }, { cloneRepositories: false, strict: true }).catch(() => undefined);
+  const directory = prepared?.mounts.find(({ index }) => index === 1)?.source;
+  if (prepared && directory) {
+    try {
+      if (lstatSync(join(directory, ...entrypoint.split("/"))).isFile()) return { directory, close: prepared.close };
+    } catch { /* Missing entrypoint is reported below. */ }
+  }
+  prepared?.close();
+  throw new FactoryError("AUTHORED_MACHINE_SOURCE", "找不到 Machine 的源码快照或入口文件");
+}
+
+export async function prepareAuthoredMachinePublication(
+  project: Project, input: AuthoredMachinePublication, previous: BusinessUnit | undefined, prepareSources: PrepareProjectSources,
+): Promise<AuthoredMachine> {
+  const source = project.sources.find(({ id }) => id === input.sourceId);
+  const ref = source?.fileRef;
+  if (!source || !ref || !sourceReference.test(ref) || !authoredSource(source, ref)) {
+    throw new FactoryError("AUTHORED_MACHINE_SOURCE", "Machine 需要已归档的项目目录来源");
+  }
+  const existing = previous && authoredMachineDefinition(previous);
+  if (input.unitId && (!existing || previous?.projectId !== project.id || previous.businessSystemId !== project.businessSystemId
+    || previous.status === "archived")) {
+    throw new FactoryError("AUTHORED_MACHINE_UNIT", "找不到此项目的可调用 Machine");
+  }
+  const prepared = await prepareEntrypoint(prepareSources, project, source, ref, input.entrypoint);
+  prepared.close();
+  const usage = input.usage ?? existing?.usage;
+  return { sourceRef: ref, entrypoint: input.entrypoint, access: input.access ?? existing?.access ?? "system", ...(usage ? { usage } : {}) };
+}
+
+const handler = `
+const { entrypoint, input, state, caller } = await Bun.file("${runnerPath}/request.json").json();
+const { default: run } = await import(entrypoint);
+if (typeof run !== "function") throw new Error("Machine entrypoint must have a default function export");
+const result = await run({ input, state, caller });
+if (!result || typeof result !== "object" || !Object.hasOwn(result, "output") || result.output === undefined) {
+  throw new Error("Machine must return an object with a JSON output");
+}
+const payload = JSON.stringify({ output: result.output, state: result.state === undefined ? state : result.state });
+if (Buffer.byteLength(payload) > ${maxResultBytes}) throw new Error("Machine result exceeds the size limit");
+await Bun.write("${resultPath}", payload);
+`;
+
+export class AuthoredMachineRuntime {
+  private readonly tails = new Map<string, Promise<unknown>>();
+
+  constructor(private readonly options: {
+    provider: () => ContainerProvider;
+    prepareSources: PrepareProjectSources;
+    state: AuthoredMachineState;
+  }) {}
+
+  invoke(request: AuthoredMachineInvocation): Promise<unknown> {
+    const id = request.machine.id;
+    const pending = this.tails.get(id) ?? Promise.resolve();
+    const result = pending.catch(() => {}).then(() => this.run(request)).finally(() => {
+      if (this.tails.get(id) === result) this.tails.delete(id);
+    });
+    this.tails.set(id, result);
+    return result;
+  }
+
+  private async run({ machine, project, caller, requestId, input, active }: AuthoredMachineInvocation): Promise<unknown> {
+    const definition = authoredMachineForCaller(machine, caller.businessSystemId);
+    if (!definition || machine.projectId !== project.id || machine.businessSystemId !== project.businessSystemId) {
+      throw new FactoryError("AUTHORED_MACHINE_UNAVAILABLE", "当前 Operator 无法调用此 Machine");
+    }
+    const source = project.sources.find((value) => authoredSource(value, definition.sourceRef));
+    if (!source) throw new FactoryError("AUTHORED_MACHINE_SOURCE", "找不到 Machine 发布时的源码版本");
+    const bytes = canonicalBytes(input ?? null);
+    if (bytes.byteLength > maxInputBytes) throw new FactoryError("AUTHORED_MACHINE_INPUT", "Machine 输入过大");
+    const digest = digestBytes(bytes);
+    const callId = digestBytes(canonicalBytes([machine.id, caller.unitRunId, requestId]));
+    const checkActive = async () => {
+      if (active && !await active()) throw new FactoryError("AUTHORED_MACHINE_CALL_ENDED", "Operator 工位已结束或重新启动");
+    };
+    const state = this.options.state;
+    for (let attempt = 0; attempt < retryLimit; attempt++) {
+      await checkActive();
+      const replay = await state.replay(callId);
+      if (replay) {
+        if (replay.digest !== digest) throw new FactoryError("AUTHORED_MACHINE_CALL_CONFLICT", "请为不同的 Machine 输入使用新的请求 ID");
+        return JSON.parse(replay.output);
+      }
+      const current = await state.read(machine.id);
+      const result = await this.execute(project, source, definition, caller, input ?? null, current ? JSON.parse(current.value) : null);
+      await checkActive();
+      if (await state.commit({
+        machineId: machine.id, sourceRef: definition.sourceRef, machineUpdatedAt: machine.updatedAt,
+        runId: caller.runId, unitRunId: caller.unitRunId, unitId: caller.unitId, businessSystemId: caller.businessSystemId, ownerToken: caller.ownerToken,
+        callId, digest, revision: Number(current?.revision ?? 0), state: JSON.stringify(result.state), output: JSON.stringify(result.output),
+      })) return result.output;
+    }
+    throw new FactoryError("AUTHORED_MACHINE_CALL_CONFLICT", "Machine 的源码、工位或共享状态已变更，请重试调用");
+  }
+
+  private async execute(project: Project, source: ProjectSource, definition: AuthoredMachine, caller: AuthoredMachineCaller, input: unknown, state: unknown) {
+    const provider = this.options.provider();
+    if (!provider || provider.name === "local" || typeof provider.open !== "function") {
+      throw new FactoryError("AUTHORED_MACHINE_RUNTIME", "Machine 需要可用的容器运行时");
+    }
+    const prepared = await prepareEntrypoint(this.options.prepareSources, project, source, definition.sourceRef, definition.entrypoint);
+    let root: string | undefined;
+    let sandbox: Sandbox | undefined;
+    try {
+      root = mkdtempSync(join(tmpdir(), "mao-machine-"));
+      chmodSync(root, 0o755);
+      const request = join(root, "request.json");
+      const runner = join(root, "run.ts");
+      // Only the public caller identity is passed to the guest.
+      const { unitId, runId, unitRunId, businessSystemId, projectId } = caller;
+      await Bun.write(request, JSON.stringify({ entrypoint: codePath + "/" + definition.entrypoint, input, state, caller: {
+        unitId, runId, unitRunId, businessSystemId, projectId,
+      } }));
+      await Bun.write(runner, handler);
+      chmodSync(request, 0o644);
+      chmodSync(runner, 0o644);
+      await provider.ensureImage?.(image);
+      sandbox = await provider.open({
+        name: "mao-authored-" + randomUuid(), image, network: "none", workdir: codePath,
+        cpus: 1, memoryMb: 256, pids: 32, tmpMb: 16, command: ["sleep", "180"],
+        mounts: [
+          { source: prepared.directory, target: codePath, readonly: true },
+          { source: root, target: runnerPath, readonly: true },
+        ],
+      });
+      const stdout = join(root, "stdout");
+      const stderr = join(root, "stderr");
+      const execution = await sandbox.exec([
+        "/bin/sh", "-c", 'exec bun --no-env-file run /mao/machine-input/run.ts >/tmp/mao-machine-stdout 2>/tmp/mao-machine-stderr',
+      ], { timeoutMs: 30_000, stdout, stderr });
+      if (execution.timedOut) throw new FactoryError("AUTHORED_MACHINE_TIMEOUT", "Machine 执行超时");
+      if (execution.exitCode !== 0) throw new FactoryError("AUTHORED_MACHINE_FAILED", "Machine 执行失败，请检查入口文件和返回值");
+      const read = await sandbox.exec(["head", "-c", String(maxResultBytes + 1), resultPath], { timeoutMs: 5_000, stdout, stderr });
+      const data = Bun.file(stdout);
+      if (read.timedOut || read.exitCode !== 0 || data.size > maxResultBytes) {
+        throw new FactoryError("AUTHORED_MACHINE_RESULT", "Machine 返回的数据无效或过大");
+      }
+      const result = await data.text().then((payload) => object(JSON.parse(payload))).catch(() => undefined);
+      if (!result || !Object.hasOwn(result, "output") || !Object.hasOwn(result, "state")) {
+        throw new FactoryError("AUTHORED_MACHINE_RESULT", "Machine 必须返回包含 output 的 JSON 对象");
+      }
+      return { output: result.output, state: result.state };
+    } finally {
+      try {
+        await sandbox?.close();
+      } finally {
+        prepared.close();
+        if (root) rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+      }
+    }
+  }
+}

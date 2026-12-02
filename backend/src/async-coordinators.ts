@@ -2,11 +2,14 @@ import { operatorHarnessWaitReasons, type AsyncBusinessStore, type AsyncHarnessP
 import { OfficialCliTransport, foremanContainerNetwork, useAcpProcess, harnessControlPlaneRoot, harnessCredentialVariable, harnessEndpointEnv, harnessFailurePayload, harnessFailureReason, harnessEventOfficialFailure, harnessEventTerminal, harnessEventTransportFailure, resolveOfficialHarness, type HarnessEvent, type OfficialSpawn, type OperatorSandboxMount } from "./harness";
 import { AcpTransport, defaultAcpSpawn } from "./acp";
 import { HarnessTurn } from "./harness-turn";
+import { operatorMachines } from "./operator-machines";
+import type { AuthoredMachineRuntime } from "./authored-machine";
+import { openOperatorMailbox, operatorMachineContract, writePlatformContract, type OperatorMailbox } from "./platform-contract";
 import { operatorStartupPermission } from "./harness-sandbox";
 import type { AcpSpawn } from "./acp";
 import type { Artifact, BusinessUnit, UnitRun } from "./models";
 import { operatorRecordType, projectCredentialName } from "./operator";
-import { operatorContainerNetwork, operatorHarnessMismatch } from "./operator-binding";
+import { isDeveloperOperator, operatorContainerNetwork, operatorHarnessMismatch } from "./operator-binding";
 import { projectSourceFacts } from "./project-sources";
 import { authoredProjectSourceFormat } from "./authored-project-source";
 import { materialOutputRoot, type createMaterialFileStage, type StagedMaterialFile } from "./material-files";
@@ -40,6 +43,7 @@ import { DeepSeekCheckpointHandoffRun, type DeepSeekHandoffStorage } from "./dee
 import { validateOperatorSandboxGrant, type OperatorSandboxGrant } from "./runtime-revisions";
 
 export interface AsyncCoordinatorOptions {
+  authoredMachines?: AuthoredMachineRuntime;
   store: AsyncBusinessStore;
   cwd?: string;
   deepSeekCheckpointRoot?: string;
@@ -691,7 +695,7 @@ export class AsyncOperatorCoordinator {
       if (predecessors.some(({ status }) => status !== "completed")) continue;
       const execution = await store.prepareUnitExecution(queued);
       const unit = execution?.unit;
-      if (!unit || unit.status === "archived" || (unit.kind === "operator" && !unit.projectId)) {
+      if (!unit || unit.status === "archived" || (unit.kind === "operator" && !unit.projectId && !isDeveloperOperator(unit))) {
         const claim = waitingForHarness ? await store.claimUnitRun(runId, queued.unitId, randomUuid()) : undefined;
         progressed = Boolean(await store.completeUnitRun(queued.id, "blocked", [], "business-unit-unavailable", claim?.sessionId)) || progressed;
         continue;
@@ -780,16 +784,18 @@ export class AsyncOperatorCoordinator {
   private async executeOperator(claimed: UnitRun, execution: UnitExecution, claimId: string, profile: Profile, signal: AbortSignal, recovering: boolean, verifyOwnership: () => Promise<void>): Promise<void> {
     const store = this.options.store;
     const { unit, credentialRef: configuredRef, revision } = execution;
-    const projectId = unit.projectId!;
+    const projectId = unit.projectId;
+    const developer = isDeveloperOperator(unit);
     const credentials: Record<string, string> = Object.create(null);
     const turn = turnFor(profile);
     const stop = () => { void turn.close(); };
     signal.addEventListener("abort", stop, { once: true });
+    let mailbox: OperatorMailbox | undefined;
     let stage: ReturnType<typeof createMaterialFileStage> | undefined;
     let nativeInputStage: ReturnType<typeof createMaterialFileStage> | undefined;
     let sourceMounts: PreparedProjectSources | undefined;
     try {
-      const outputGate = operatorOutputGate(unit.metadata.output_gate);
+      const outputGate = developer ? undefined : operatorOutputGate(unit.metadata.output_gate);
       if (profile.image && this.options.ensureRuntime) {
         try { await turn.wait(this.options.ensureRuntime()); }
         catch {
@@ -797,15 +803,15 @@ export class AsyncOperatorCoordinator {
           return;
         }
       }
-      const project = await store.getProject(projectId);
-      if (!project || project.businessSystemId !== unit.businessSystemId) throw new Error("operator-project-unavailable");
+      const project = projectId ? await store.getProject(projectId) : undefined;
+      if (!developer && project?.businessSystemId !== unit.businessSystemId) throw new Error("operator-project-unavailable");
       const materials = await store.resolveBusinessRunMaterialRefs(unit.businessSystemId, claimed.runId, claimed.inputs);
       if (materials.some(({ ref, record }) => !record && /^(?:artifact|record|material):\/\//.test(ref))) throw new Error("business-run-input-ref-unavailable");
       const upstreamRefs = materials.flatMap(({ ref, record, upstream }) => upstream && record ? [ref] : []);
-      const requests = await store.unitSecretRequests(claimed.id, projectId);
+      const requests = projectId ? await store.unitSecretRequests(claimed.id, projectId) : [];
       const configured = resolveOfficialHarness(profile.runtime);
       const credentialName = configured && harnessCredentialVariable(configured);
-      if (credentialName && !requests.some(({ name }) => name === credentialName)) {
+      if (projectId && credentialName && !requests.some(({ name }) => name === credentialName)) {
         const available = await store.requestUnitSecret(claimed, projectId, credentialName, {}, false);
         if (available) requests.push(available);
       }
@@ -828,8 +834,8 @@ export class AsyncOperatorCoordinator {
           credentials[credentialName] = value;
         }
       }
-      const sources = await store.listProjectSources(projectId);
-      if (profile.image ? sources.length : sources.some((source) => source.metadata.format === authoredProjectSourceFormat)) {
+      const sources = projectId ? await store.listProjectSources(projectId) : [];
+      if (project && (profile.image ? sources.length : sources.some((source) => source.metadata.format === authoredProjectSourceFormat))) {
         sourceMounts = await this.options.prepareSources?.({ ...project, sources }, { strict: Boolean(profile.image), cloneRepositories: false, native: !profile.image });
         if (!sourceMounts) throw new Error("project-source-unavailable");
       }
@@ -872,21 +878,40 @@ export class AsyncOperatorCoordinator {
       await verifyOwnership();
       const permissionFeedback = await store.getOperatorPermissionFeedback(claimed.id);
       const network = profile.image ? operatorContainerNetwork(profile.network) : "none";
+      if (this.options.authoredMachines) {
+        const calls = operatorMachines(this.options.authoredMachines, store, unit, claimed, claimId,
+          async () => !signal.aborted && await store.ownsUnitRunClaim(claimed.id, claimId),
+          (event, data) => store.appendEvent(event, data));
+        mailbox = openOperatorMailbox(async (args) => {
+          await verifyOwnership();
+          const safe = redactCredentialValues(args, environment) as Record<string, unknown>;
+          const requiresAction = safe.requires_action !== false;
+          const outcome = await store.recordOperatorSignalAndWake({
+            kind: safe.kind, summary: safe.summary, severity: safe.severity, detail: safe.detail, requiresAction,
+            requiredResource: safe.required_resource, requestedAction: safe.requested_action, permissionRequest: safe.permission_request,
+            runId: claimed.runId, unitRunId: claimed.id, unitId: unit.id, businessSystemId: unit.businessSystemId, projectId, source: "harness",
+          }, claimId, requiresAction ? "waiting-foreman-action" : undefined);
+          if (requiresAction && !outcome.duplicate && outcome.envelope && this.foreman) void this.foreman.dispatch(outcome.envelope.id).catch(() => undefined);
+          if (requiresAction) void turn.close();
+        }, calls);
+      }
+      const requirements = developer ? unit.metadata.requirements : project?.metadata.requirements;
       const session = await turn.start(transport, {
-        task: promptText(getActivePlatformSettings().promptLocale, "operator.task", { runId: claimed.runId, operator: unit.name, projectId })
-          + (typeof project.metadata.requirements === "string" && project.metadata.requirements.trim()
-            ? "\n" + promptText(getActivePlatformSettings().promptLocale, "operator.requirements", { requirements: project.metadata.requirements.trim() }) : "") + "\n" + JSON.stringify({
-          projectSources: sourceMounts?.facts ?? projectSourceFacts({ ...project, sources }, !profile.image),
+        task: promptText(getActivePlatformSettings().promptLocale, developer ? "operator.developerTask" : "operator.task", { runId: claimed.runId, operator: unit.name, projectId: projectId ?? "" })
+          + (typeof requirements === "string" && requirements.trim()
+            ? "\n" + promptText(getActivePlatformSettings().promptLocale, "operator.requirements", { requirements: requirements.trim() }) : "") + "\n" + JSON.stringify({
+          projectSources: sourceMounts?.facts ?? (project ? projectSourceFacts({ ...project, sources }, !profile.image) : []),
           materials: context,
           runtimeRevision: revision,
           ...(outputGate ? { outputGate } : {}),
           ...(permissionFeedback.length ? { permissionFeedback } : {}),
         }),
-        contract: promptText(getActivePlatformSettings().promptLocale, "operator.contract")
+        contract: promptText(getActivePlatformSettings().promptLocale, developer ? "operator.developerContract" : "operator.contract")
+          + (mailbox ? " " + operatorMachineContract : "")
           + (permissionFeedback.length ? ` ${promptText(getActivePlatformSettings().promptLocale, "operator.permissionFeedback")}` : "")
           + (outputGate ? ` ${promptText(getActivePlatformSettings().promptLocale, "operator.outputGate")}` : "")
           + (resuming ? ` ${promptText(getActivePlatformSettings().promptLocale, "operator.resume")}` : "")
-          + (stage ? ` ${promptText(getActivePlatformSettings().promptLocale, "operator.stage", { path: materialOutputRoot })}` : ""),
+          + (!developer && stage ? ` ${promptText(getActivePlatformSettings().promptLocale, "operator.stage", { path: materialOutputRoot })}` : ""),
         model: unit.model ?? profileText(profile, "model", ""),
         resumeId: definition.supportsResume ? execution.resumeId : undefined,
         requireSessionResume: resuming,
@@ -900,6 +925,8 @@ export class AsyncOperatorCoordinator {
         allowOperatorBridge: network === "bridge",
         egressBaseUrl: profile.base_url,
         operatorWritableWorkspace: Boolean(profile.image && stage),
+        operatorMailbox: mailbox?.root,
+        platformContractRoot: mailbox && writePlatformContract(join(mailbox.root, "platform"), "operator"),
         env: { ...credentials, ...harnessEndpointEnv(definition, profile.base_url ?? "") },
         projectSources: profile.image ? sourceMounts?.mounts : undefined,
         operatorSandboxGrant: sandboxGrant,
@@ -960,12 +987,14 @@ export class AsyncOperatorCoordinator {
           if (safe) await store.appendEvent("operator.message.delta", { runId: claimed.runId, businessSystemId: unit.businessSystemId, projectId, unitRunId: claimed.id, unitId: unit.id, sessionId: session.id, text: safe });
         }
         if (event.type === "record") {
+          if (!projectId) { failure = "developer-operator-record-requires-project"; break; }
           const record = recordFromEvent(event, projectId, unit.id, definition.id);
           if (record && upstreamRefs.length) record.lineage = [...new Set([...(record.lineage ?? []), ...upstreamRefs])];
           if (!record || (await store.invalidBusinessRunInputRefs(unit.businessSystemId, claimed.runId, [...(record.inputs ?? []), ...(record.lineage ?? [])])).length) failure = "official-harness-produced-invalid-record";
           else artifacts.push(record);
         }
         if (event.type === "secret.request") {
+          if (!projectId) { failure = "developer-operator-secret-requires-project"; break; }
           const metadata = event.metadata ?? {};
           const name = metadata.name;
           if (!projectCredentialName(name) || Object.hasOwn(credentials, name)) failure = "official-harness-secret-request-invalid";
@@ -1011,7 +1040,7 @@ export class AsyncOperatorCoordinator {
         if ((await store.resumeResourceRuns()).includes(claimed.runId)) this.pending.add(claimed.runId);
         return;
       }
-      if (!finished || failure || !artifacts.length) {
+      if (!finished || failure || (!developer && !artifacts.length)) {
         await store.completeUnitRun(claimed.id, "failed", [], failure ?? (finished ? "official-harness-produced-no-record" : "official-harness-did-not-finish"), claimId);
         return;
       }
@@ -1037,6 +1066,7 @@ export class AsyncOperatorCoordinator {
       }
     } finally {
       signal.removeEventListener("abort", stop);
+      try { await mailbox?.stop(); } finally { mailbox?.remove(); }
       try {
         await turn.close();
         if (await store.unitSecretRestartPending(claimed.id, claimId)) await turn.closeForRestart();

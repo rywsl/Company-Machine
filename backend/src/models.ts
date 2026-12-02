@@ -40,6 +40,10 @@ export interface BusinessUnit {
   updatedAt: string;
 }
 
+export function callableMachineUnit(unit: Pick<BusinessUnit, "kind" | "metadata">): boolean {
+  return unit.kind === "machine" && Object.hasOwn(unit.metadata, "authoredMachine");
+}
+
 export type BusinessRunStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
 export type UnitRunStatus = "queued" | "running" | "waiting_resources" | "completed" | "failed" | "blocked" | "cancelled";
 

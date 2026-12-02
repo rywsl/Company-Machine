@@ -7,6 +7,7 @@ import { decodeOfficialLine, officialAcpExecutable, spawnOfficialProcess } from 
 import { waitForHarness } from "./harness-turn";
 import { objectiveWorkerToolFromTitle, objectiveWorkerMcpNode, objectiveWorkerMcpTarget, type ObjectiveWorkerMcp } from "./objective-worker-mcp";
 import { materialOutputRoot } from "./material-files";
+import { operatorMailboxTarget } from "./platform-contract";
 
 export type AcpProcess = {
   stdout: ReadableStream<Uint8Array>;
@@ -334,10 +335,13 @@ class AcpSession implements HarnessSession {
       clientCapabilities: {},
     });
     if (initialized.protocolVersion !== 1) throw new Error("ACP agent did not negotiate protocol version 1");
+    const additionalDirectories = [
+      ...(request.containerImage && request.operatorWritableWorkspace && request.materialFiles ? [materialOutputRoot] : []),
+      ...(request.operatorMailbox ? [request.containerImage ? operatorMailboxTarget + "/requests" : join(request.operatorMailbox, "requests")] : []),
+    ];
     const workspace = {
       cwd: request.containerImage ? "/tmp" : request.cwd,
-      ...(definition.id === "codex" && request.containerImage && request.operatorWritableWorkspace && request.materialFiles && !request.trustedForeman
-        ? { additionalDirectories: [materialOutputRoot] } : {}),
+      ...(definition.id === "codex" && !request.trustedForeman && additionalDirectories.length ? { additionalDirectories } : {}),
       mcpServers: this.workerMcp ? [{
         name: "factory", command: objectiveWorkerMcpNode, args: [objectiveWorkerMcpTarget + "/bridge.mjs"], env: [],
       }] : [],

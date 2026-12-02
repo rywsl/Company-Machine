@@ -149,6 +149,55 @@ async function providerCli(root: string, asynchronous: boolean, arguments_: stri
   return { code, stdout, stderr };
 }
 
+test("CLI business packages preserve the graph and runtime of a projectless developer system", { timeout: 15_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-projectless-package-"));
+  const sellerRoot = join(root, "seller");
+  const buyerRoot = join(root, "buyer");
+  const packageRoot = join(root, "package");
+  let systemId: string;
+  try {
+    const sellerStorage = createAsyncStorageProviders({ root: sellerRoot, env: asyncEnv(sellerRoot) });
+    const seller = await openAsyncBusinessStore(sellerStorage);
+    try {
+      const system = await seller.createBusinessSystem({ name: "Independent development" });
+      systemId = system.id;
+      await seller.createBusinessUnit({ id: "developer", businessSystemId: system.id, kind: "operator", name: "Reviewer", status: "pending",
+        harnessRuntime: "claude-code", model: "fixture-developer", metadata: { operator_role: "developer" } });
+      await seller.updateBusinessSystemMetadata(system.id, { graph: { nodes: [{ id: "developer", type: "operator" }], edges: [] } });
+    } finally {
+      await seller.close();
+      await closeAsyncStorage(sellerStorage);
+    }
+    const exported = await providerCli(sellerRoot, true, ["business", "export", systemId, "--package", packageRoot]);
+    expect(exported.code).toBe(0);
+    const imported = await providerCli(buyerRoot, true, ["business", "import", packageRoot, "--root", buyerRoot]);
+    expect(imported.code).toBe(0);
+    const restoredId = JSON.parse(imported.stdout).system.id;
+    const buyer = createAsyncApp({ root: buyerRoot, env: asyncEnv(buyerRoot), spawn: async (argv) => {
+      expect(argv).toContain("fixture-developer");
+      return { stdout: new Blob(['{"type":"result","result":"Review completed"}\n']).stream(), exited: Promise.resolve(0), kill() {} };
+    } });
+    try {
+      const store = await buyer.store;
+      const system = (await store.getBusinessSystem(restoredId))!;
+      const [unit] = await store.listBusinessUnits(restoredId);
+      expect(unit.id).not.toBe("developer");
+      expect(unit.projectId).toBeUndefined();
+      expect(await store.listProjects(restoredId)).toEqual([]);
+      expect(system.metadata.graph).toEqual({ nodes: [{ id: unit.id, type: "operator" }], edges: [] });
+      await store.saveHarnessProfile({ role: "operator", runtime: "claude-code", model: "fixture-profile" });
+      const response = await buyer.fetch(new Request(`http://localhost/api/v1/business-systems/${restoredId}/accept`, {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ run_key: "test-developer" }),
+      }));
+      expect(response.status).toBe(202);
+      const { runId } = await response.json() as { runId: string };
+      const acceptanceRun = await waitForAcceptanceRun(store, runId);
+      if (acceptanceRun.status !== "completed") throw new Error(JSON.stringify(await store.listUnitRuns(runId)));
+      expect(await store.listUnitRuns(runId)).toMatchObject([{ unitId: unit.id, status: "completed", outputs: [] }]);
+    } finally { await buyer.shutdown(); }
+  } finally { rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); }
+});
+
 async function intake(app: ReturnType<typeof factory>, system: string, name: string, contents: string) {
   const body = new FormData();
   body.set("name", name);

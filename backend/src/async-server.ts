@@ -14,7 +14,7 @@ import { createAsyncStorageProviders, closeAsyncStorage, type AsyncStorageFactor
 import type { AsyncStorageProviders } from "./storage-factory";
 import { businessSystemDisabled, businessSystemHidden, type Artifact, type BusinessConversion, type Event, type HarnessProfile } from "./models";
 import { foremanContainerNetwork, harnessControlPlaneRoot, harnessEndpointEnv, harnessCatalog, officialHarness } from "./harness";
-import { operatorBindingView, operatorContainerNetwork, parseOperatorBinding } from "./operator-binding";
+import { operatorBindingView, operatorContainerNetwork, parseDeveloperOperator, parseOperatorBinding } from "./operator-binding";
 import { ensureHarnessAdapter } from "./harness-adapters";
 import { fileDownloadName, mediaTypeFromBytes, mediaTypeOf } from "./legacy/warehouse";
 
@@ -51,6 +51,7 @@ import { HarnessTurn } from "./harness-turn";
 import { canonicalJson, type Clock } from "./legacy/foundation";
 import type { RunPlan } from "./legacy/runplan";
 import { FactoryError } from "./legacy/errors";
+import { AuthoredMachineRuntime, asyncAuthoredMachineState, parseAuthoredMachinePublication, prepareAuthoredMachinePublication } from "./authored-machine";
 import { selectedContainerProvider } from "../runtime/selected";
 import type { ContainerProvider, RuntimeHealth } from "../runtime/podman";
 import { isDeploymentVaultReference } from "./vault";
@@ -431,6 +432,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     return latest?.image === image && latest.image_origin === "managed" ? latest : undefined;
   };
   const dispatchersPromise: Promise<AsyncDispatchers> = Promise.all([storePromise, kernelPromise]).then(([store, kernel]) => options.dispatchers ?? createAsyncDispatchers({
+    authoredMachines: new AuthoredMachineRuntime({ provider: () => runtime, prepareSources, state: asyncAuthoredMachineState(store.db) }),
     store, cwd: options.cwd, spawn: options.spawn, acpSpawn: options.acpSpawn, deepSeekCheckpointRoot: asyncRoot,
     foremanWorkspaceRoot: join(asyncRoot, "foreman", "workspaces"),
     factoryRoot: asyncRoot,
@@ -1633,6 +1635,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (!await business.getBusinessSystem(systemId)) return response({ error: "business system was not found" }, 404);
         const input = await body();
         if (typeof input.id !== "string" || typeof input.kind !== "string" || !["operator", "machine"].includes(input.kind) || typeof input.name !== "string") return response({ error: "id, kind and name are required" }, 400);
+        if (input.metadata && typeof input.metadata === "object") {
+          if (Object.hasOwn(input.metadata, "authoredMachine")) return response({ error: "请通过厂长邮箱发布 Machine" }, 400);
+          if ((input.metadata as Record<string, unknown>).operator_role === "developer") return response({ error: "请通过厂长邮箱创建独立开发 Operator" }, 400);
+        }
         const projectId = typeof input.projectId === "string" ? input.projectId : typeof input.project_id === "string" ? input.project_id : undefined;
         if (projectId) {
           const project = await business.getProject(projectId);
@@ -1657,6 +1663,46 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const binding = operatorBindingView(updated, bindingProfiles(await business.listHarnessProfiles()));
         await business.appendEvent("business-unit.binding.changed", { unitId, businessSystemId: systemId, projectId: unit.projectId, binding });
         return response({ unit: updated, binding });
+      }
+      const developerOperatorPath = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/operators\/developer$/);
+      if (developerOperatorPath && method === "POST") {
+        if (!mailboxRequest) return response({ code: "FORBIDDEN_ROLE", message: "请通过厂长邮箱创建独立开发 Operator" }, 403);
+        const systemId = id(developerOperatorPath[1]);
+        if (!await business.getBusinessSystem(systemId)) return response({ error: "business system was not found" }, 404);
+        const input = parseDeveloperOperator(await body());
+        if (!input) return response({ error: "独立开发 Operator 参数无效" }, 400);
+        const { name, harnessRuntime, model, requirements } = input;
+        const unit = await business.createBusinessUnit({ id: business.uuid(), businessSystemId: systemId, kind: "operator",
+          name, harnessRuntime, model, status: "pending", metadata: { operator_role: "developer", ...(requirements && { requirements }) } });
+        await business.appendEvent("business-unit.operator.created", { unitId: unit.id, businessSystemId: systemId });
+        return response(unit, 201);
+      }
+      const authoredMachinePath = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/machines\/authored$/);
+      if (authoredMachinePath && method === "POST") {
+        if (!mailboxRequest) return response({ code: "FORBIDDEN_ROLE", message: "请通过厂长邮箱发布 Machine" }, 403);
+        const systemId = id(authoredMachinePath[1]);
+        const input = parseAuthoredMachinePublication(await body());
+        if (!input) return response({ error: "Machine 发布参数无效" }, 400);
+        const project = await business.getProject(input.projectId);
+        if (!project || project.businessSystemId !== systemId) return response({ error: "找不到 Machine 的来源项目" }, 404);
+        project.sources = await business.listProjectSources(project.id);
+        const previous = input.unitId ? await business.getBusinessUnit(input.unitId) : undefined;
+        const definition = await prepareAuthoredMachinePublication(project, input, previous, prepareSources).catch((error: Error) => error);
+        if (definition instanceof Error) return response({ error: definition.message }, 400);
+        const unitId = previous?.id ?? business.uuid();
+        const metadata = { ...previous?.metadata, authoredMachine: definition };
+        if (previous) {
+          const sql = "UPDATE business_units SET name=?,machine_ref=?,metadata=?,status='ready',updated_at=? WHERE id=? AND updated_at=?";
+          const parameters = [input.name, definition.sourceRef, JSON.stringify(metadata), business.timestamp(), unitId, previous.updatedAt];
+          const updated = business.db.dialect === "mysql" ? (await business.db.query(sql).run(...parameters)).changes
+            : await business.db.query(sql + " RETURNING id").get(...parameters);
+          if (!updated) return response({ error: "Machine 已变更，请重试发布" }, 409);
+        } else {
+          await business.createBusinessUnit({ id: unitId, businessSystemId: systemId, projectId: project.id, kind: "machine", name: input.name,
+            machineRef: definition.sourceRef, status: "ready", metadata });
+        }
+        await business.appendEvent("business-unit.machine.published", { unitId, businessSystemId: systemId, projectId: project.id });
+        return response({ id: unitId, status: "ready", ...definition }, previous ? 200 : 201);
       }
       const scriptMatch = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/units\/([^/]+)\/script$/);
       if (scriptMatch && method === "GET") {

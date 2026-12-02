@@ -5,6 +5,8 @@ import { CtlServer, type CtlRequest, type CtlResponse } from "./legacy/factoryct
 import { canonicalBytes, digestBytes } from "./legacy/foundation";
 import { parseFactoryLink } from "./factory-links";
 import { AuthoredProjectSourceError, parseWorkspaceDirectory } from "./authored-project-source";
+import { parseAuthoredMachinePublication } from "./authored-machine";
+import { parseDeveloperOperator } from "./operator-binding";
 import { parseRepositoryRegistration, type CaptureProjectSource, type CheckoutAuthoredProject, type PublishAuthoredProject, type RegisterAuthoredProject,
   type RegisterRepository, type RegisterRepositoryAsync } from "./project-registration";
 import { readBusinessGraphInputChanges } from "./business-graph-shadow";
@@ -72,7 +74,9 @@ export const foremanMailboxContract = [
   "business.graph.release.publish 使用 systemId、releaseId 和可选 expectedInputChanges。business.graph.release.rollback 使用 systemId 和 releaseId。business.graph.release.shadow 使用 systemId 和 releaseId 运行声明的离线影子验证。",
   "普通对话可用 project.register 登记仓库，传入 repoUrl 和可选 name，用户只提供需求时，传 requirements 保存原始需求并省略 repoUrl。仓库地址必须来自用户或已登记的项目来源。提供当前轮可见的 systemId 把项目添加到该业务系统，省略时新建业务系统。响应提供 projectId 和 systemId，后续操作直接使用这些 ID。",
   "business.bind 使用 systemId、unitId、harness 和可选 model。",
+  "在业务系统级对话中用 business.operator.create 创建独立开发 Operator，传 systemId、name、可选 requirements、harness 和 model。响应返回 unitId。已有显式编排时，用 business.graph 将该工位加入运行。独立开发 Operator 可调用有权限的 Machine，并在运行日志中交付结果。",
   "business.script.get 使用 systemId 和 unitId 读取 JavaScript Operator 脚本。business.script.update 使用 systemId、unitId 和 source 更新脚本。脚本修改只能通过厂长邮箱完成，语言固定为 JavaScript。",
+  "用 business.machine.publish 发布可调用的 Bun Machine，传 systemId、projectId、sourceId、name、entrypoint，可用 usage 简述输入参数和用法。先发布目录来源，再用返回的 sourceId 登记该快照中的 TS/JS 入口。入口默认导出接收 {input,state,caller} 的函数，返回 {output,state}，省略 state 时沿用现有值。只在需要跨生产单元时传 access=factory。重新发布时传 unitId 保留 Machine 的共享数据。共享状态初始为 null，每次成功调用后保存为 JSON。",
   "脚本 Operator 可从 MAO_SCRIPT_INPUT_FILE 的 machines 读取本次运行同一项目的 Machine。执行真实调用时，用 stdout 输出 mao.machine_call JSONL，两条记录使用同一个 callId 与 machineId，phase 分别为 started 和 finished。可带 name、input、output 和 exitCode，失败时填 status=failed。不要把密钥写入调用记录。",
   "business.artifact 使用 projectId、kind、ref、summary 和可选的 recordType、files。files 只含文件引用。",
   "business.conversion 使用 systemId、kind、summary 和可选 inputs、outputs。business.conversions 读取转换状态。business.runs 读取运行和 Operator 状态。business.artifacts 与 business.materials 读取业务记录。business.run 使用 systemId 和可选 inputs、mode。mode 为 debug 时只运行该生产单元，为 start 时成功后继续产线。",
@@ -249,6 +253,22 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
   if (projectScopedRun && scope.projectId && scope.projectSystem(scope.projectId) !== systemId) return;
   const path = "/api/v1/business-systems/" + systemId;
   const projectScope = scope.projectId ? "?project_id=" + encodeURIComponent(scope.projectId) : "";
+  if (op === "business.operator.create") {
+    if (scope.projectId || args.projectId !== undefined) return;
+    const input = parseDeveloperOperator(args);
+    if (!input) return;
+    return { method: "POST", path: path + "/operators/developer", body: {
+      name: scope.redactText?.(input.name) ?? input.name,
+      requirements: input.requirements && (scope.redactText?.(input.requirements) ?? input.requirements),
+      harness: input.harnessRuntime, model: input.model,
+    } };
+  }
+  if (op === "business.machine.publish") {
+    const input = parseAuthoredMachinePublication(args);
+    if (!input || !projectInScope(input.projectId, scope) || scope.projectSystem(input.projectId) !== systemId
+      || (scope.projectId && input.access === "factory")) return;
+    return { method: "POST", path: path + "/machines/authored", body: { ...input, ...(scope.projectId && { access: "system" }) } };
+  }
   if (op === "business.run.show" || op === "business.action.retry") {
     const { runId, unitRunId, actionId } = args;
     if (!identifier(runId)) return;
@@ -470,6 +490,12 @@ function reported(op: string, value: unknown, scope: Scope): unknown {
   }
   if (op === "business.permission.respond") {
     return { runId: value.runId, unitRunId: value.unitRunId, resumed: value.resumed };
+  }
+  if (op === "business.machine.publish") {
+    return { unitId: value.id, status: value.status, sourceRef: value.sourceRef, entrypoint: value.entrypoint, access: value.access, usage: value.usage };
+  }
+  if (op === "business.operator.create") {
+    return { unitId: value.id, status: value.status, harnessRuntime: value.harnessRuntime, model: value.model };
   }
   if (op === "project.secret.request" || op === "project.resource.ready" || op === "platform.credential.prompt" || op === "platform.constitution.propose" || op === "platform.constitution.draft.save") {
     return { id: value.request_id ?? value.id, status: value.state ?? value.status, ...(value.diagnostics ? { diagnostics: value.diagnostics } : {}) };

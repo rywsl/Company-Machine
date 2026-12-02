@@ -1,0 +1,296 @@
+import { expect, test } from "bun:test";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, dirname, join } from "node:path";
+import { PodmanProvider, runCommand, type ContainerProvider, type SandboxSpec } from "../runtime/podman";
+import { AsyncBusinessStore, openAsyncBusinessStore } from "../src/async-db";
+import { AuthoredMachineRuntime, asyncAuthoredMachineState, prepareAuthoredMachinePublication, syncAuthoredMachineState } from "../src/authored-machine";
+import { authoredProjectSourceFormat, captureAuthoredProjectSource } from "../src/authored-project-source";
+import { exportBusinessBundle, importBusinessBundle } from "../src/business-bundle";
+import { SqliteStore } from "../src/db";
+import { EventBus } from "../src/event-bus";
+import { OperatorCoordinator } from "../src/operator";
+import { AsyncProviderStateDatabase, type AsyncStateDatabase, type StateDatabase } from "../src/state-database";
+import { BunSqliteStateProvider } from "../src/storage-bun-sql";
+import { closeAsyncStorage, createAsyncStorageProviders, type AsyncStorageProviders } from "../src/storage-factory";
+import type { BusinessUnit, Project } from "../src/models";
+import { prepareProjectSources, type PrepareProjectSources } from "../src/project-source-mounts";
+import { operatorMachines } from "../src/operator-machines";
+import { openOperatorMailbox, writePlatformContract, type OperatorMailbox } from "../src/platform-contract";
+
+const now = "2026-01-02T00:00:00.000Z";
+const ref = "cas://sha256:" + "a".repeat(64);
+const previousRef = "cas://sha256:" + "b".repeat(64);
+const project: Project = {
+  id: "source-project", businessSystemId: "factory-a", name: "Experience board",
+  metadata: {}, secretRequests: [], createdAt: now, updatedAt: now,
+  sources: [{
+    id: "authored-source", projectId: "source-project", kind: "uploaded_file", fileRef: ref, createdAt: now,
+    metadata: { format: authoredProjectSourceFormat, digest: ref.slice(6), revisions: [previousRef] },
+  }],
+};
+const machine: BusinessUnit = {
+  id: "shared-board", kind: "machine", projectId: project.id, businessSystemId: "factory-a",
+  machineRef: previousRef, name: project.name, status: "ready", createdAt: now, updatedAt: now,
+  metadata: { authoredMachine: { sourceRef: previousRef, entrypoint: "entry.ts", access: "factory" } },
+};
+const caller = (id: string) => ({ unitId: "operator-" + id, runId: "run-" + id,
+  unitRunId: "unit-run-" + id, businessSystemId: "factory-" + id, ownerToken: "owner-" + id });
+
+async function seed(db: StateDatabase | AsyncStateDatabase, asyncClaims = false) {
+  await db.query("INSERT INTO business_systems(id,name,status,created_at,updated_at) VALUES ('factory-a','A','active',?,?),('factory-b','B','active',?,?)")
+    .run(now, now, now, now);
+  await db.query(`INSERT INTO business_units(id,business_system_id,project_id,kind,name,machine_ref,status,metadata,created_at,updated_at)
+    VALUES (?,?,?,'machine',?,?,'ready',?,?,?)`)
+    .run(machine.id, machine.businessSystemId, machine.projectId, machine.name, machine.machineRef, JSON.stringify(machine.metadata), now, now);
+  for (const item of [caller("a"), caller("b")]) {
+    await db.query("INSERT INTO business_runs(id,business_system_id,status,trigger,created_at,updated_at) VALUES (?,?,'running','manual',?,?)")
+      .run(item.runId, item.businessSystemId, now, now);
+    await db.query("INSERT INTO unit_runs(id,run_id,unit_id,status,session_id,created_at,updated_at) VALUES (?,?,?,'running',?,?,?)")
+      .run(item.unitRunId, item.runId, item.unitId, item.ownerToken, now, now);
+    if (!asyncClaims) {
+      await db.query("INSERT INTO unit_run_owners(unit_run_id,token,pid) VALUES (?,?,1)").run(item.unitRunId, item.ownerToken);
+    }
+  }
+}
+
+async function sourceDirectory() {
+  const path = mkdtempSync(join(tmpdir(), "mao-board-test-"));
+  chmodSync(path, 0o755);
+  await Bun.write(join(path, "name.ts"), 'export const board: string = "experience";');
+  await Bun.write(join(path, "entry.ts"), `
+import { board } from "./name";
+type Entry = { note: string; by: string };
+export default ({ input, state, caller }: { input: { note?: string }; state: Entry[] | null; caller: { unitId: string } }) => {
+  if (input.note === "fail") throw new Error("fixture failure");
+  const entries = [...(state ?? [])];
+  if (input.note) entries.push({ note: input.note, by: caller.unitId });
+  return { output: { board, entries }, state: entries };
+};
+`);
+  const prepare: PrepareProjectSources = async (value) => {
+    expect(value.sources).toHaveLength(1);
+    expect(value.sources[0].fileRef === ref || value.sources[0].fileRef === previousRef).toBe(true);
+    return { facts: [], mounts: [{ source: path, index: 1 }], close() {} };
+  };
+  return { path, prepare, close: () => rmSync(path, { recursive: true, force: true }) };
+}
+
+const expected = (entries: Array<{ note: string; by: string }>) => ({ board: "experience", entries });
+const note = { note: "lessons from tests", by: "operator-a" };
+const invoke = (runtime: AuthoredMachineRuntime, id: string, requestId: string, input: unknown) =>
+  runtime.invoke({ machine, project, caller: caller(id), requestId, input });
+
+function fixtureProvider(onFirstExec?: () => Promise<void>): ContainerProvider {
+  return {
+    name: "fixture",
+    async open(spec: SandboxSpec) {
+      expect(spec.network).toBe("none");
+      expect(spec.mounts.every(({ readonly }) => readonly)).toBe(true);
+      const root = spec.mounts.find(({ target }) => target.endsWith("-input"))!.source;
+      const { caller, input, state } = JSON.parse(await Bun.file(join(root, "request.json")).text());
+      expect(caller.ownerToken).toBeUndefined();
+      const entries = [...(state ?? [])];
+      return {
+        name: spec.name, async close() {},
+        async exec(argv, { stdout }) {
+          if (argv[0] === "/bin/sh") {
+            if (input.note === "fail") return { exitCode: 1, timedOut: false, durationMs: 1 };
+            await onFirstExec?.();
+          } else {
+            if (input.note) entries.push({ note: input.note, by: caller.unitId });
+            await Bun.write(stdout, JSON.stringify({ output: expected(entries), state: entries }));
+          }
+          return { exitCode: 0, timedOut: false, durationMs: 1 };
+        },
+      };
+    },
+  } as ContainerProvider;
+}
+
+test("a scheduled projectless Script Operator calls the real Machine mailbox client", async () => {
+  const files = await sourceDirectory();
+  const store = new SqliteStore(":memory:", ":memory:");
+  const coordinator = new OperatorCoordinator({ store, events: new EventBus(store), authoredMachines: new AuthoredMachineRuntime({
+    provider: fixtureProvider, prepareSources: files.prepare, state: syncAuthoredMachineState(store.db),
+  }) });
+  try {
+    const system = store.createBusinessSystem({ name: "Board operators" });
+    const source = project.sources[0];
+    const sourceProject = store.createIntake({ name: project.name, business_system_id: system.id,
+      portable_sources: [{ kind: source.kind, ref: source.fileRef, metadata: source.metadata }] });
+    const board = store.createBusinessUnit({ ...machine, businessSystemId: system.id, projectId: sourceProject.id,
+      metadata: { authoredMachine: { sourceRef: previousRef, entrypoint: "entry.ts", access: "system" } } });
+    const script = `
+      import { join } from "node:path";
+      import { pathToFileURL } from "node:url";
+      const { request } = await import(pathToFileURL(join(process.env.MAO_PLATFORM_CONTRACT_ROOT, "machine.mjs")).href);
+      const context = JSON.parse(await Bun.file(process.env.MAO_SCRIPT_INPUT_FILE).text());
+      if (context.project || process.env.MAO_PROJECT_ID) throw new Error("Unexpected project scope");
+      const { items } = await request("machine.list");
+      if (items[0]?.id !== ${JSON.stringify(board.id)} || items[0]?.access !== "system") throw new Error("Board missing");
+      const { output } = await request("machine.call", { machineId: items[0].id, requestId: context.unit.id, input: { note: context.unit.name } });
+      if (!output.entries.some((entry) => entry.note === context.unit.name && entry.by === context.unit.id)) throw new Error("Board write missing");
+    `;
+    const writer = store.createBusinessUnit({ id: "script-developer", businessSystemId: system.id, kind: "operator", name: "Write an experience", status: "ready",
+      metadata: { operator_role: "developer", operator_mode: "script", script: { source: script } } });
+    store.updateBusinessSystemMetadata(system.id, { graph: { nodes: [{ id: writer.id, type: "operator" }], edges: [] } });
+    const run = store.createBusinessRun(system.id)!;
+    const [attempt] = store.listUnitRuns(run.id);
+    await coordinator.dispatch(run.id, attempt.id);
+    expect(store.getUnitRun(run.id, attempt.id)).toMatchObject({ status: "completed", outputs: [] });
+    const calls = store.eventsAfter(0).filter(({ type }) => type.startsWith("operator.machine.call."));
+    expect(calls.map(({ type }) => type)).toEqual(["operator.machine.call.started", "operator.machine.call.finished"]);
+    expect(calls[1].data).toMatchObject({ machineId: board.id, unitId: writer.id, unitRunId: attempt.id });
+  } finally {
+    await coordinator.close();
+    store.close();
+    files.close();
+  }
+});
+
+test("authored Machine pins an archived source and commits shared state and idempotent replies", async () => {
+  const files = await sourceDirectory();
+  const store = new SqliteStore(":memory:", ":memory:");
+  try {
+    await seed(store.db);
+    const serviceOnlyRun = store.createBusinessRun(machine.businessSystemId);
+    expect(serviceOnlyRun?.status).toBe("failed");
+    expect(store.listUnitRuns(serviceOnlyRun!.id)).toEqual([]);
+    const settings = { provider: fixtureProvider, prepareSources: files.prepare, state: syncAuthoredMachineState(store.db) };
+    const runtime = new AuthoredMachineRuntime(settings);
+    await expect(invoke(runtime, "a", "put-1", { note: note.note })).resolves.toEqual(expected([note]));
+    await expect(invoke(runtime, "a", "put-1", { note: note.note })).resolves.toEqual(expected([note]));
+    await expect(invoke(runtime, "a", "put-1", { note: "wrong" })).rejects.toHaveProperty("code", "AUTHORED_MACHINE_CALL_CONFLICT");
+    await expect(invoke(runtime, "a", "fail", { note: "fail" })).rejects.toHaveProperty("code", "AUTHORED_MACHINE_FAILED");
+    const restarted = new AuthoredMachineRuntime(settings);
+    await expect(invoke(restarted, "b", "read-1", {})).resolves.toEqual(expected([note]));
+    const published = await prepareAuthoredMachinePublication(project, {
+      projectId: project.id, sourceId: "authored-source", entrypoint: "entry.ts", name: machine.name, unitId: machine.id,
+    }, machine, files.prepare);
+    expect(published).toEqual({ sourceRef: ref, entrypoint: "entry.ts", access: "factory" });
+  } finally {
+    store.close();
+    files.close();
+  }
+});
+
+test("async state commits reject an Operator superseded during Bun execution", async () => {
+  const files = await sourceDirectory();
+  const store = await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" })));
+  try {
+    await seed(store.db, true);
+    const serviceOnlyRun = await store.createBusinessRun({ businessSystemId: machine.businessSystemId });
+    expect(serviceOnlyRun.status).toBe("failed");
+    expect(await store.listUnitRuns(serviceOnlyRun.id)).toEqual([]);
+    const state = asyncAuthoredMachineState(store.db);
+    const runtime = new AuthoredMachineRuntime({
+      provider: () => fixtureProvider(async () => {
+        await store.db.query("UPDATE unit_runs SET session_id='replacement' WHERE id='unit-run-a'").run();
+      }),
+      prepareSources: files.prepare, state,
+    });
+    await expect(invoke(runtime, "a", "put", { note: note.note })).rejects.toHaveProperty("code", "AUTHORED_MACHINE_CALL_CONFLICT");
+    expect(await state.read(machine.id)).toBeNull();
+    const next = new AuthoredMachineRuntime({ provider: fixtureProvider, prepareSources: files.prepare, state });
+    expect(await invoke(next, "b", "read", {})).toEqual(expected([]));
+    await store.db.query("UPDATE unit_runs SET session_id='owner-a' WHERE id='unit-run-a'").run();
+    const second = new AuthoredMachineRuntime({ provider: fixtureProvider, prepareSources: files.prepare, state });
+    const otherNote = { note: "a second experience", by: "operator-b" };
+    await Promise.all([
+      invoke(next, "a", "concurrent-a", { note: note.note }),
+      invoke(second, "b", "concurrent-b", { note: otherNote.note }),
+    ]);
+    const saved = await state.read(machine.id);
+    const entries = JSON.parse(saved!.value) as Array<{ note: string; by: string }>;
+    expect(entries.sort((a, b) => a.by.localeCompare(b.by))).toEqual([note, otherNote]);
+  } finally {
+    await store.close();
+    files.close();
+  }
+});
+
+test("two Operators share an imported Bun TypeScript Machine through the issued mailbox client", { timeout: 120_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-machine-bundle-"));
+  const files = await sourceDirectory();
+  const storageFor = (side: string) => {
+    const factoryRoot = join(root, side);
+    mkdirSync(factoryRoot);
+    return createAsyncStorageProviders({ root: factoryRoot, env: {
+      MAO_STORAGE_MODE: "local", FACTORY_ROOT: factoryRoot, MAO_SQLITE_DSN: `sqlite://${join(factoryRoot, "state.db")}`,
+    } });
+  };
+  const sourceStorage = storageFor("source");
+  const targetStorage = storageFor("target");
+  const source = await openAsyncBusinessStore(sourceStorage);
+  const target = await openAsyncBusinessStore(targetStorage);
+  const mailboxes: OperatorMailbox[] = [];
+  const mountSource = (storage: AsyncStorageProviders): PrepareProjectSources => (project, options) =>
+    prepareProjectSources(project, async (digest) => {
+      const bytes = await storage.blob.get(digest);
+      const path = join(root, digest.slice(7));
+      await Bun.write(path, bytes);
+      return { path, size: bytes.byteLength };
+    }, [], options);
+  try {
+    const system = await source.createBusinessSystem({ name: "经验板" });
+    const snapshot = await captureAuthoredProjectSource(sourceStorage.blob, dirname(files.path), basename(files.path), false);
+    const project = await source.createIntake({ businessSystemId: system.id, name: "Bun board", authoredSource: snapshot });
+    const sourceId = project.sources[0].id;
+    const definition = await prepareAuthoredMachinePublication(project, {
+      projectId: project.id, sourceId, name: "经验板", entrypoint: "entry.ts", access: "factory",
+      usage: "Pass note to record an experience",
+    }, undefined, mountSource(sourceStorage));
+    await source.createBusinessUnit({ ...machine, businessSystemId: system.id,
+      projectId: project.id, machineRef: definition.sourceRef, metadata: { authoredMachine: definition } });
+    await Bun.write(join(files.path, "name.ts"), 'export const board: string = "new project version";');
+    const nextVersion = await captureAuthoredProjectSource(sourceStorage.blob, dirname(files.path), basename(files.path), false);
+    await source.publishAuthoredProjectSource({ projectId: project.id, sourceId, expectedDigest: snapshot.metadata.digest }, nextVersion);
+    const bundled = await exportBusinessBundle({ store: source, root: join(root, "source"), blob: sourceStorage.blob, secret: sourceStorage.secret }, [{ id: system.id }]);
+    const imported = await importBusinessBundle({ store: target, root: join(root, "target"), blob: targetStorage.blob, secret: targetStorage.secret }, bundled.archive);
+    const [restored] = (await target.listBusinessUnits(imported.systems[0].id)).filter((unit) => Object.hasOwn(unit.metadata, "authoredMachine"));
+    expect(restored.id).not.toBe(machine.id);
+    expect(restored.machineRef).toBe(snapshot.ref);
+    const restoredProject = (await target.getProject(restored.projectId!))!;
+    restoredProject.sources = await target.listProjectSources(restoredProject.id);
+    expect(restoredProject.sources[0].fileRef).toBe(nextVersion.ref);
+    const targetSystem = await target.createBusinessSystem({ name: "Developer Operators" });
+    for (const unit of [caller("a"), caller("b")]) {
+      await target.createBusinessUnit({ id: unit.unitId, kind: "operator", businessSystemId: targetSystem.id,
+        name: unit.unitId, status: "ready", metadata: { operator_mode: "script", script: { language: "javascript", source: "export default () => {}" } } });
+    }
+    const run = await target.createBusinessRun({ businessSystemId: targetSystem.id });
+    const claims = await Promise.all([caller("a"), caller("b")].map(async ({ unitId, ownerToken }) => {
+      const claim = await target.claimUnitRun(run.id, unitId, ownerToken);
+      expect(claim).toBeDefined();
+      return { unit: (await target.getBusinessUnit(unitId))!, attempt: claim!, ownerToken };
+    }));
+    const provider = process.env.MAO_TEST_AUTHORED_MACHINE_PODMAN === "1" ? new PodmanProvider() : fixtureProvider();
+    const runtime = new AuthoredMachineRuntime({ provider: () => provider, prepareSources: mountSource(targetStorage), state: asyncAuthoredMachineState(target.db) });
+    const contract = writePlatformContract(join(root, "operator-contract"), "script");
+    for (const { unit, attempt, ownerToken } of claims) {
+      mailboxes.push(openOperatorMailbox(undefined, operatorMachines(runtime, target, unit, attempt, ownerToken,
+        () => target.ownsUnitRunClaim(attempt.id, ownerToken), (event, data) => target.appendEvent(event, data))));
+    }
+    const request = async (index: number, op: string, args: Record<string, unknown> = {}) => {
+      const result = await runCommand([Bun.argv[0], join(contract, "machine.mjs"), op, JSON.stringify(args)], {
+        env: { MAO_OPERATOR_MAILBOX: mailboxes[index].root }, timeoutMs: 45_000,
+      });
+      const decoder = new TextDecoder();
+      if (result.exitCode !== 0) throw new Error(decoder.decode(result.stderr));
+      return JSON.parse(decoder.decode(result.stdout));
+    };
+    expect(await request(0, "machine.list")).toEqual({ items: [{
+      id: restored.id, name: restored.name, systemId: restored.businessSystemId, access: "factory", usage: "Pass note to record an experience",
+    }], nextCursor: null });
+    const put = { machineId: restored.id, requestId: "put", input: { note: note.note } };
+    expect(await request(0, "machine.call", put)).toEqual({ output: expected([note]) });
+    expect(await request(0, "machine.call", put)).toEqual({ output: expected([note]) });
+    expect(await request(1, "machine.call", { machineId: restored.id, requestId: "read", input: {} })).toEqual({ output: expected([note]) });
+  } finally {
+    await Promise.all(mailboxes.map(async (mailbox) => { await mailbox.stop(); mailbox.remove(); }));
+    await Promise.all([closeAsyncStorage(sourceStorage), closeAsyncStorage(targetStorage)]);
+    files.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+  }
+});

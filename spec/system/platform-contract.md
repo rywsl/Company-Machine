@@ -18,6 +18,14 @@ Operator 的活动 Runtime Revision 可以附带 Foreman 确认的 sandbox grant
 
 平台只负责在 Harness 之间分发信息，不实现自有 Harness 或模型服务。生产数据和文件通过平台引用、摘要和受控挂载传递。
 
+## 可调用的 Bun Machine
+
+Foreman 使用 `business.machine.publish` 发布已归档项目目录里的 TS/JS 入口。请求带 `systemId`、`projectId`、`sourceId`、`name` 和相对目录的 `entrypoint`。可用 `usage` 描述输入参数和用法。每次发布固定一份源码快照。指定 `unitId` 再次发布时沿用该 Machine 的共享状态。
+
+入口默认导出接收 `{ input, state, caller }` 的异步或同步函数。函数返回 `{ output, state }`。共享状态初始为 `null`，省略返回值中的 `state` 时沿用已保存的 JSON。调用在独立的 Bun 容器执行，容器按调用回收，源码为只读挂载，网络关闭。平台在运行成功且调用工位仍持有运行权时一起提交共享状态和调用结果。使用相同请求 ID 和输入重试可以取回原结果。
+
+默认由同一生产单元内的 Operator 调用，跨生产单元共享须在发布时指定 `access: "factory"`。可调用 Machine 由 Operator 主动调用。Bundle 携带发布配置和对应的源码快照，导入后建立独立的共享状态。
+
 Operator 在助手回复中逐行输出独立 JSON 对象，通过 `"type":"mao.record"` 声明交付物。标准 ACP 的文本分段可以拆开一行，控制面按行拼合后识别记录，遇到工具调用时结束当前文本行。ACP 兼容独占一行的 `mao.record {…}` 声明，使用同一套业务记录和文件校验。`record_type` 可取 `artifact` 或 `material`，省略时按 `material` 处理。工位信号通过独立的 `mao.operator_signal` 事件发出。
 
 ## 反馈与运行时控制

@@ -1,13 +1,16 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { CtlServer } from "./legacy/factoryctl";
+import { FactoryError } from "./legacy/errors";
+import machineClient from "./operator-machine-client.mjs" with { type: "text" };
 import type { PlatformLocale } from "./platform-settings";
 
 export const platformContractTarget = "/factory/ctl/platform";
 export const platformContractEnv = "MAO_PLATFORM_CONTRACT_ROOT";
 export const operatorMailboxTarget = "/factory/operator";
 export const operatorMailboxEnv = "MAO_OPERATOR_MAILBOX";
+export const operatorMachineContract = "Read contract/machines.md in MAO_PLATFORM_CONTRACT_ROOT to discover and call shared Machines through your Operator mailbox.";
 export const operatorToolManifestTarget = platformContractTarget + "/tool-manifest.json";
 export const operatorToolManifestEnv = "MAO_OPERATOR_TOOL_MANIFEST";
 
@@ -27,6 +30,13 @@ export function writeOperatorToolManifest(root: string, manifest: OperatorToolMa
 }
 
 const CONTRACTS: Record<string, string> = {
+  "machines.md": [
+    "# Calling a published Machine",
+    "Run node (or bun) \"$MAO_PLATFORM_CONTRACT_ROOT/machine.mjs\" machine.list. Use {\"after\":\"<nextCursor>\"} as the JSON argument for another page.",
+    "Use the returned id and usage. Run the same client with machine.call and a JSON argument containing machineId, input and requestId. Choose a distinct requestId per logical call and reuse it on retry within this unit run.",
+    "In a Bun or Node script, import { request } from the file URL for MAO_PLATFORM_CONTRACT_ROOT/machine.mjs. await request('machine.list') returns {items,nextCursor}. await request('machine.call',{machineId,input,requestId}) returns {output}.",
+    "A Machine receives the platform-verified caller and can maintain shared JSON state across calls.",
+  ].join("\n"),
   "message-port.md": [
     "# Operator message port",
     "",
@@ -116,6 +126,7 @@ export function writePlatformContract(root: string, role: PlatformContractRole, 
     "",
   ].join("\n");
   writeFileSync(join(directory, "AGENTS.md"), agents, { encoding: "utf8", mode: 0o644 });
+  if (role !== "foreman") writeFileSync(join(directory, "machine.mjs"), machineClient, { encoding: "utf8", mode: 0o644 });
   for (const [name, contents] of Object.entries(CONTRACTS)) writeFileSync(join(contract, name), contents + "\n", { encoding: "utf8", mode: 0o644 });
   return directory;
 }
@@ -128,21 +139,31 @@ export interface OperatorMailbox {
 }
 
 /** Creates the per-attempt mailbox shared by script and official Harness Operators. */
-export function openOperatorMailbox(onSignal: (args: Record<string, unknown>) => void | Promise<void>): OperatorMailbox {
+export function openOperatorMailbox(onSignal?: (args: Record<string, unknown>) => void | Promise<void>,
+  machines?: (op: string, args: Record<string, unknown>, id: string) => Promise<unknown>): OperatorMailbox {
   const root = mkdtempSync(join(tmpdir(), "mao-operator-"));
   mkdirSync(join(root, "requests"), { recursive: true, mode: 0o1777 });
+  chmodSync(join(root, "requests"), 0o1777);
   mkdirSync(join(root, "responses"), { recursive: true, mode: 0o755 });
   let active = true;
   const server = new CtlServer(root, {
     handle: async ({ id, op, args }) => {
-      if (!active || op !== "operator.signal") return { id, ok: false, result: null, error: { code: "OPERATOR_MAILBOX_INVALID", message: "只支持 operator.signal" } };
+      if (active && machines && (op === "machine.list" || op === "machine.call")) {
+        try {
+          return { id, ok: true, result: await machines(op, args, id), error: null };
+        } catch (error) {
+          if (!(error instanceof FactoryError)) throw error;
+          return { id, ok: false, result: null, error: { code: error.code, message: error.message } };
+        }
+      }
+      if (!active || op !== "operator.signal" || !onSignal) return { id, ok: false, result: null, error: { code: "OPERATOR_MAILBOX_INVALID", message: "工位不支持此操作" } };
       if (typeof args.summary !== "string" || !args.summary.trim() || args.summary.length > 4000) {
         return { id, ok: false, result: null, error: { code: "CTL_REQUEST_INVALID", message: "消息摘要无效" } };
       }
       await onSignal(args);
       return { id, ok: true, result: { accepted: true, signal_id: id }, error: null };
     },
-  });
+  }, { responseMode: 0o644 });
   server.start();
   return {
     root,

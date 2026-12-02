@@ -798,11 +798,11 @@ function processCommand(
     mounts.push("--mount", `type=bind,source=${options.antigravitySettingsFile},target=/tmp/.gemini/antigravity-cli/settings.json,readonly`);
   }
   if (options.platformContractRoot !== undefined) {
-    if (!canMount || !materialMountPath(options.platformContractRoot)?.isDirectory()) {
+    if ((image && !canMount) || !materialMountPath(options.platformContractRoot)?.isDirectory()) {
       throw new Error("Platform contract mounts require a canonical local Linux container directory");
     }
-    mounts.push("--mount", "type=bind,source=" + options.platformContractRoot + ",target=" + platformContractTarget + ",readonly");
-    env[platformContractEnv] = platformContractTarget;
+    if (image) mounts.push("--mount", "type=bind,source=" + options.platformContractRoot + ",target=" + platformContractTarget + ",readonly");
+    env[platformContractEnv] = image ? platformContractTarget : options.platformContractRoot;
     if (grant.tools.mcp.length || grant.tools.services.length) {
       writeOperatorToolManifest(options.platformContractRoot, grant.tools);
       env[operatorToolManifestEnv] = operatorToolManifestTarget;
@@ -825,13 +825,13 @@ function processCommand(
   }
   if (options.operatorMailbox !== undefined) {
     const root = options.operatorMailbox;
-    if (!canMount || !isAbsolute(root) || /[,\u0000]/.test(root)
+    if ((image && !canMount) || !isAbsolute(root) || /[,\u0000]/.test(root)
       || !materialMountPath(root)?.isDirectory()) throw new Error("Operator mailbox requires a canonical local container directory");
-    mounts.push(
+    if (image) mounts.push(
       "--mount", "type=bind,source=" + join(root, "requests") + ",target=" + operatorMailboxTarget + "/requests",
       "--mount", "type=bind,source=" + join(root, "responses") + ",target=" + operatorMailboxTarget + "/responses,readonly",
     );
-    env[operatorMailboxEnv] = operatorMailboxTarget;
+    env[operatorMailboxEnv] = image ? operatorMailboxTarget : root;
   }
   if (options.materialFiles) {
     if (!canMount) throw new Error("Material file mounts require a local container runtime with host path access");
@@ -906,7 +906,8 @@ function processCommand(
   if (image && !options.trustedForeman && !grant.mounts.some(({ target }) => target === "/workspace")) {
     mounts.push("--tmpfs", "/workspace:rw,exec,nosuid,nodev,mode=1777");
   }
-  const envFlags = envNames.flatMap((name) => ["--env", name]);
+  const platformNames = [platformContractEnv, operatorMailboxEnv, operatorToolManifestEnv, "MAO_FOREMAN_MAILBOX"].filter((name) => env[name] !== undefined);
+  const envFlags = [...new Set([...envNames, ...platformNames])].flatMap((name) => ["--env", name]);
   const scratchFlags = Object.entries(scratch).flatMap(([name, value]) => ["--env", `${name}=${value}`]);
   const engine = client?.argv ?? [];
   const command = image

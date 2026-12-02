@@ -19,12 +19,17 @@ type Resolution<T extends BindingProfile> =
   | OperatorHarnessMismatch
   | { reason: "operator-harness-not-configured" | "operator-harness-unsupported" | "operator-harness-ambiguous" | "operator-model-invalid" };
 
-const definitions = new Map(officialHarnesses().map((definition) => [definition.id as string, definition]));
+let definitions: Map<string, HarnessDefinition> | undefined;
 const legacyRuntime = /^(?:OperatorRuntime:)?([a-z][a-z0-9-]*)(?:@[0-9]+)?$/i;
+
+function namedHarness(id: string): HarnessDefinition | undefined {
+  definitions ??= new Map(officialHarnesses().map((definition) => [definition.id, definition]));
+  return definitions.get(id);
+}
 
 function storedHarness(runtime: string): HarnessDefinition | undefined {
   const id = legacyRuntime.exec(runtime.trim())?.[1].toLowerCase();
-  return id ? definitions.get(id) : undefined;
+  return id ? namedHarness(id) : undefined;
 }
 
 export function operatorHarnessMismatch(
@@ -53,11 +58,24 @@ export function parseOperatorBinding(value: unknown): OperatorBinding | undefine
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   const input = value as Record<string, unknown>;
   if (Object.keys(input).some((key) => key !== "harness_runtime" && key !== "model")) return undefined;
-  const definition = typeof input.harness_runtime === "string" ? definitions.get(input.harness_runtime) : undefined;
+  const definition = typeof input.harness_runtime === "string" ? namedHarness(input.harness_runtime) : undefined;
   if (!definition) return undefined;
   const model = input.model === null || input.model === undefined ? undefined : modelId(input.model);
   if (!model && input.model != null) return undefined;
   return { harnessRuntime: definition.id, model: model === "default" ? undefined : model };
+}
+
+export function parseDeveloperOperator(value: Record<string, unknown>): { name: string; requirements?: string; harnessRuntime?: OfficialHarnessName; model?: string } | undefined {
+  const { name, requirements, harness, model } = value;
+  if (typeof name !== "string" || !name.trim() || name.length > 200 || /[\u0000-\u001f\u007f]/.test(name)) return;
+  if (requirements !== undefined && (typeof requirements !== "string" || !requirements.trim() || requirements.length > 20_000 || requirements.includes("\0"))) return;
+  const binding = harness === undefined && model === undefined ? {} : parseOperatorBinding({ harness_runtime: harness, model });
+  if (!binding) return;
+  return { name: name.trim(), requirements: typeof requirements === "string" ? requirements.trim() : undefined, ...binding };
+}
+
+export function isDeveloperOperator(unit: Pick<BusinessUnit, "kind" | "projectId" | "metadata">): boolean {
+  return unit.kind === "operator" && !unit.projectId && unit.metadata.operator_role === "developer";
 }
 
 export function resolveOperatorBinding<T extends BindingProfile>(
