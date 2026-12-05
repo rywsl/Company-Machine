@@ -1,3 +1,4 @@
+import { localArchiveStates, restoreLocalArchiveStates } from "./archive-continuity";
 import type { SqliteStore } from "./db";
 import type { Artifact, BusinessConversion, BusinessSystem, ProjectSourceKind } from "./models";
 import { projectCredentialName } from "./operator";
@@ -118,7 +119,7 @@ function recordsFields(record: Json, clean: Rewrite, useRef: string) {
 }
 
 export function exportBusinessSystem(
-  store: SqliteStore, id: string, fallbackGraph: () => unknown, readSecret?: (ref: string) => string | undefined,
+  store: SqliteStore, id: string, fallbackGraph: () => unknown, readSecret?: (ref: string) => string | undefined, includeContinuity = false,
 ) {
   const system = store.getBusinessSystem(id);
   if (!system) return undefined;
@@ -156,6 +157,7 @@ export function exportBusinessSystem(
   }));
   return {
     schema: SCHEMA,
+    ...(includeContinuity ? { continuity: { machineStates: localArchiveStates(store.db, id, secrets) } } : {}),
     exportedAt: store.timestamp(),
     system: { ...system, name: clean(system.name), description: clean(system.description), metadata: metadata(systemMetadata, clean) },
     graph: portable(system.metadata.graph ?? fallbackGraph(), clean),
@@ -305,6 +307,8 @@ export function importBusinessSystem(store: SqliteStore, document: Json, validat
         metadata: portableUnitMetadata(unit.metadata, metadata(unit.metadata, clean)),
       });
     }
+    const machines = new Map(unitRows.filter(({unit}) => unit.kind === "machine").map(({unit,id}) => [String(unit.id), id]));
+    restoreLocalArchiveStates(store.db, object(document.continuity)?.machineStates, machines);
     for (const { record, id } of recordRows) {
       const projectId = projectIds.get(String(record.projectId ?? record.project_id));
       if (!projectId || typeof record.kind !== "string") throw new Error("invalid business record project or kind");

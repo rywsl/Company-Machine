@@ -1,3 +1,4 @@
+import { createArchiveInventory, verifyArchiveInventory, type ArchiveInventory } from "./archive-inventory";
 import { createHash } from "node:crypto";
 import { lstatSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync } from "node:fs";
 import { copyFile } from "node:fs/promises";
@@ -23,6 +24,7 @@ export type BusinessPackageIsolation = {
 };
 type BusinessPackage = {
   format: typeof format;
+  inventory?: ArchiveInventory;
   protection: BusinessPackageProtection;
   isolation: BusinessPackageIsolation;
   document: FileDescription;
@@ -163,9 +165,9 @@ export async function createBusinessPackage(destination: string, document: unkno
       blobs.push(blob);
     }
     const manifest: BusinessPackage = {
-      format, protection: { mode: "plaintext", envelope: "portable" }, isolation: portableIsolation, document: description, blobs,
+      format, inventory: createArchiveInventory([document as Record<string, unknown>]), protection: { mode: "plaintext", envelope: "portable" }, isolation: portableIsolation, document: description, blobs,
     };
-    await Bun.write(join(stage, manifestName), `${canonicalJson(manifest)}\n`);
+    await Bun.write(join(stage, manifestName), `${JSON.stringify(manifest, null, 2)}\n`);
     return manifest;
   });
 }
@@ -195,7 +197,7 @@ export async function readBusinessPackage(directory: string) {
     || isolation.scope !== "business" || isolation.identities !== "remapped" || isolation.secrets !== "references-only"
     || isolation.runtime !== "reset" || isolation.host !== "omitted"
     || !("document" in data) || !fileDescription(data.document) || !("blobs" in data) || !Array.isArray(data.blobs)
-    || !data.blobs.every(fileDescription) || Object.keys(data).some((key) => !["format", "protection", "isolation", "document", "blobs"].includes(key))) invalid("manifest");
+    || !data.blobs.every(fileDescription) || Object.keys(data).some((key) => !["format", "protection", "isolation", "document", "blobs", "inventory"].includes(key))) invalid("manifest");
   const expected = [documentName, manifestName, ...(data.blobs.length ? ["blobs"] : [])].sort();
   if (canonicalJson(readdirSync(root).sort()) !== canonicalJson(expected)) invalid("unexpected package files");
   const doc = join(root, documentName);
@@ -207,6 +209,10 @@ export async function readBusinessPackage(directory: string) {
   try { document = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); }
   catch { invalid("invalid business JSON"); }
   if (!document || typeof document !== "object" || !("schema" in document) || document.schema !== "mao.business-system/1") invalid("business document schema");
+  if ("inventory" in data) {
+    try { verifyArchiveInventory(data.inventory, [document as Record<string, unknown>]); }
+    catch { invalid("resource inventory"); }
+  }
   const closure = referencedDigests(document);
   const authoredSources = portableAuthoredSourceDigests(document);
   if (canonicalJson(data.blobs.map(({ digest }) => digest)) !== canonicalJson(closure)) invalid("referenced CAS closure");
@@ -221,7 +227,7 @@ export async function readBusinessPackage(directory: string) {
       if (authoredSources.has(blob.digest)) await verifyPortableAuthoredSourceFile(path);
     }
   }
-  return { root, document, blobs: data.blobs, protection: protection as BusinessPackageProtection, isolation: isolation as BusinessPackageIsolation };
+  return { root, document, inventory: createArchiveInventory([document as Record<string, unknown>]), blobs: data.blobs, protection: protection as BusinessPackageProtection, isolation: isolation as BusinessPackageIsolation };
 }
 
 export function registerVerifiedArtifactFiles(store: SqliteStore, systemId: string, blobs: readonly FileDescription[]): void {

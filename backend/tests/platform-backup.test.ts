@@ -32,6 +32,10 @@ test("platform backup exports and restores multiple business systems with CAS cl
     const first = (await source.listBusinessSystems())[0];
     const project = (await source.listProjects(first.id))[0];
     await source.createArtifact({ projectId: project.id, recordType: "artifact", kind: "output", ref: "artifact://payload", summary: "payload", status: "sealed", files: [{ ref: `cas://${digest}`, mediaType: "text/plain", digest }], metadata: {} });
+    const machine = await source.createBusinessUnit({ id: source.uuid(), businessSystemId: first.id, projectId: project.id, kind: "machine", name: "Tracker", status: "ready", metadata: {} });
+    await source.db.query("INSERT INTO authored_machine_state(unit_id,revision,value) VALUES (?,?,?)").run(machine.id, 3, JSON.stringify({ cursor: "external-post-42" }));
+    const other = (await source.listBusinessSystems()).find(item => item.id !== first.id)!;
+    await source.mutateFactoryLink({sourceSystemId: first.id, targetSystemId: other.id}, true);
     const manifest = await createPlatformBackup(backup, { store: source, blob: sourceStorage.blob, stateProvider: "sqlite" });
     expect(manifest.format).toBe("mao-platform-backup/1");
     expect(manifest.systems).toHaveLength(2);
@@ -39,6 +43,12 @@ test("platform backup exports and restores multiple business systems with CAS cl
     expect((await verifyPlatformBackup(backup)).ok).toBe(true);
     const result = await restorePlatformBackup(backup, { store: target, blob: targetStorage.blob });
     expect(result.imported).toHaveLength(2);
+    expect(manifest.inventory?.tree.children).toHaveLength(2);
+    const restored = result.imported.find(item => item.name === first.name)!;
+    const restoredMachine = (await target.listBusinessUnits(restored.id)).find(item => item.name === "Tracker")!;
+    expect(restoredMachine.id).not.toBe(machine.id);
+    expect(await target.db.query("SELECT revision,value FROM authored_machine_state WHERE unit_id=?").get(restoredMachine.id)).toMatchObject({revision: 3, value: '{"cursor":"external-post-42"}'});
+    expect(await target.listFactoryLinks()).toEqual([{sourceSystemId: restored.id, targetSystemId: result.imported.find(item => item.name === other.name)!.id}]);
     expect(await target.listBusinessSystems()).toHaveLength(2);
     expect(await targetStorage.blob.exists(digest)).toBe(true);
   } finally {
