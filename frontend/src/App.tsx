@@ -5161,6 +5161,10 @@ export function App(): ReactElement {
 
   const pendingActionCount = pendingActions(bootstrap?.human_action_cards ?? [], bootstrap?.secrets ?? []).count;
   const activeActionCard = bootstrap?.human_action_cards?.find((card) => card.id === activeActionCardId && (card.status === "open" || card.status === "claimed"));
+  const dismissActiveActionCard = () => {
+    if (activeActionCard) dismissedActionCards.current.add(activeActionCard.id);
+    setActiveActionCardId(null);
+  };
 
   const openBrowser = (id?:string) => {
     if (!showBrowserWorkbench) { navigate("settings"); return; }
@@ -5394,13 +5398,42 @@ export function App(): ReactElement {
         </div>
       )}
 
-      {activeActionCard && (
+      {activeActionCard?.kind === "browser_authorization" ? (
+        <div
+          className="action-modal-backdrop"
+          role="presentation"
+          onMouseDown={(event) => { if (event.target === event.currentTarget) dismissActiveActionCard(); }}
+        >
+          <section
+            className="action-modal browser-authorization-modal"
+            data-card-kind="browser_authorization"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="browser-authorization-modal-title"
+            onKeyDown={(event) => {
+              if (event.key === "Escape") {
+                event.stopPropagation();
+                dismissActiveActionCard();
+              }
+            }}
+          >
+            <div className="action-modal-head">
+              <h2 id="browser-authorization-modal-title">{activeActionCard.title}</h2>
+              <button type="button" className="icon-button" onClick={dismissActiveActionCard} aria-label="暂时关闭事项" autoFocus>×</button>
+            </div>
+            <PassiveActionCard
+              card={activeActionCard}
+              inline
+              inBrowserModal
+              onChanged={async () => { dismissActiveActionCard(); await retry(); }}
+              onAskForeman={handleAskForeman}
+            />
+          </section>
+        </div>
+      ) : activeActionCard && (
         <ActionCardModal
           card={activeActionCard}
-          onClose={() => {
-            dismissedActionCards.current.add(activeActionCard.id);
-            setActiveActionCardId(null);
-          }}
+          onClose={dismissActiveActionCard}
           onChanged={retry}
           onConfigureForeman={openForemanConfig}
           onOpenSettings={openSettingsSection}
