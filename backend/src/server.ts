@@ -1107,7 +1107,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     if (url.pathname.startsWith("/api/") && !publicIngress && !trustedMailbox && (!principal || !authorizedRequest(request))) return response({ code: "AUTH_REQUIRED", message: "需要本地身份或 Bearer token" }, 401);
     if (/^\/api\/v1\/factory\/resources(?:\/(?:resolve|bind|revoke))?$/.test(url.pathname)) {
       if (!trustedMailbox && principal?.role !== "admin") return response({ code: "FORBIDDEN_ROLE" }, 403);
-      return businessResourceRoutes(request, { store, browserAccounts: () => signedInBrowserAccounts(store,managedBrowser), secretProvider: storage.secret.kind, readSecret: (ref) => storage.secret.get(ref), dispatch: dispatchOperatorRun, ...foremanMailboxResourceScope(request) });
+      return businessResourceRoutes(request, { store, grantsChanged:()=>managedBrowser.grantsChanged(), browserAccounts: () => signedInBrowserAccounts(store,managedBrowser), secretProvider: storage.secret.kind, readSecret: (ref) => storage.secret.get(ref), dispatch: dispatchOperatorRun, ...foremanMailboxResourceScope(request) });
     }
     const deploymentSecretDenied = (ref: string) => (foremanMailboxRequests.has(request) || (principal?.scoped && principal.role !== "admin"))
       && isDeploymentVaultReference(ref, storage.secret.kind)
@@ -4231,6 +4231,7 @@ function scopedEventVisible(principal: AuthPrincipal, store: SqliteStore, event:
 
 export function startServer(options: BackendAppOptions & { port?: number; hostname?: string } = {}) {
   const app = createApp(options);
+  let draining = false;
   let server: ReturnType<typeof Bun.serve> | undefined;
   try {
     server = Bun.serve({
@@ -4238,6 +4239,7 @@ export function startServer(options: BackendAppOptions & { port?: number; hostna
       hostname: options.hostname ?? process.env.HOST ?? "127.0.0.1",
       websocket: viewerWebSocket,
       fetch(request, server) {
+        if (draining) return new Response(null, {status:503, headers:{connection:"close"}});
         const path = new URL(request.url).pathname;
         if (workbenchSocketPath.test(path)) return app.browserWorkbench.sockets.upgrade(request,server);
         if ((request.method === "GET" && (path === "/api/v1/events" || browserStreamPath.test(path))) || isArchiveRoute(path)) server.timeout(request, 0);
@@ -4263,7 +4265,15 @@ export function startServer(options: BackendAppOptions & { port?: number; hostna
       ...app,
       server: listening,
       stop: () => { clearInterval(externalWork); listening.stop(); app.stop(); },
-      shutdown: () => { clearInterval(externalWork); listening.stop(); return app.shutdown(); },
+      shutdown: async () => {
+        clearInterval(externalWork);
+        draining = true;
+        try { await app.shutdown(); } finally {
+          // Let Bun flush the final SSE chunk before retiring idle keep-alive connections.
+          await new Promise(resolve => setTimeout(resolve, 0));
+          await listening.stop(true);
+        }
+      },
     };
   } catch (error) {
     server?.stop();

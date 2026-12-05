@@ -52,15 +52,15 @@ function useTabInput(onError: (message: string) => void, link:WorkbenchConnectio
   const write=link.command;
   const client = useRef(Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2,"0")).join(""));
   const queue = useRef(Promise.resolve());
-  const lease = useRef<{ path: string; token: string } | null>(null);
+  const lease = useRef<{ path: string; token: string; epoch:number } | null>(null);
   const releaseTimer = useRef(0);
   const mounted = useRef(true);
   const release = useCallback(async () => {
     clearTimeout(releaseTimer.current);
     const previous = lease.current;
     lease.current = null;
-    if (previous) await write(previous.path + "/release", {token: previous.token}).catch(() => {});
-  }, [write]);
+    if (previous && previous.epoch === link.epoch) await write(previous.path + "/release", {token: previous.token}).catch(() => {});
+  }, [write, link]);
   useEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; void queue.current.then(release); };
@@ -71,10 +71,12 @@ function useTabInput(onError: (message: string) => void, link:WorkbenchConnectio
     const run = queue.current.then(async () => {
       if (!mounted.current || epoch !== link.epoch) throw Error("连接已改变，请检查页面后重试");
       clearTimeout(releaseTimer.current);
-      if (lease.current?.path !== path) {
+      if (lease.current?.path !== path || lease.current.epoch !== epoch) {
         await release();
+        if (epoch !== link.epoch) throw Error("连接已改变，请检查页面后重试");
         const result = await write<{token: string}>(path + "/claim", {clientId: client.current, takeover: true});
-        lease.current = {path, token: result.token};
+        if (epoch !== link.epoch) throw Error("连接已改变，请检查页面后重试");
+        lease.current = {path, token: result.token,epoch};
       }
       try {
         await write(path + "/" + action, {...payload, token: lease.current.token});

@@ -154,6 +154,7 @@ export type BusinessResourceBinding = Grant;
 
 type BrowserAccount = { id: string; name: string; status?: string };
 type BusinessResourceRoutesOptions = {
+  grantsChanged?:()=>void;
   store: Store;
   browserAccounts?: () => BrowserAccount[] | Promise<BrowserAccount[]>;
   readSecret: (ref: string) => Promise<string | undefined>;
@@ -220,6 +221,7 @@ export async function businessResourceRoutes(request: Request, options: Business
       await store.appendEvent("business.resource.revoked", { unitId, ...grant });
       if (grant.kind === "secret") await fenceGrantedCredential(store, unitId, grant.resourceId);
     }
+    options.grantsChanged?.();
     return reply({ status: "revoked" });
   }
   let binding: Grant;
@@ -248,6 +250,7 @@ export async function businessResourceRoutes(request: Request, options: Business
     return reject("RESOURCE_REQUEST_INVALID");
   }
   await applyGrant(store, unitId, binding, signal?.id);
+  options.grantsChanged?.();
   const runs = await recoverBusinessResourceWaits(store);
   for (const runId of runs) options.dispatch(runId);
   return reply({ status: kind === "request_human" && !runs.includes(signal!.run_id) ? "waiting_human" : "bound", ...binding, unitId, resumed: runs });

@@ -2,6 +2,7 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:f
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { CtlServer } from "./legacy/factoryctl";
+import { AttemptBrowserVision } from "./browser-vision";
 import { FactoryError } from "./legacy/errors";
 import machineClient from "./operator-machine-client.mjs" with { type: "text" };
 import type { PlatformLocale } from "./platform-settings";
@@ -39,6 +40,9 @@ const CONTRACTS: Record<string, string> = {
     "A Machine with kind=browser uses an authorized Chrome account. machine.call returns status=completed or status=needs_agent. For needs_agent, keep the original machineId, requestId and input. Use machine.browser.observe to inspect the existing tab, machine.browser.step with a step to continue, then machine.browser.repair with verify to save the observed successful steps as a revision.",
     'Steps include {"type":"click","selector":"#submit","receipt":{"origin":"https://service.example","selector":"#receipt"}}, {"type":"fill","selector":"#name","input":"name"}, {"type":"press","key":"Enter","selector":"#name"}, {"type":"navigate","url":"https://service.example/form"}, and {"type":"waitFor","selector":"#ready"}. A fill step reads the named field from the original input. A verification condition contains origin, selector, and optional pathPrefix and text. Use a business receipt for side effects.',
     'After Foreman fulfills a browser account request, run the same client with browser.session.list. Use browser.session.observe with {"sessionId":"<returned id>"} to inspect the verified tab. Use browser.session.step with sessionId and an action to navigate within the approved site, click, fill with text, press a key, wait for a selector, or read visible text. The browser session is usable as soon as login authorization is applied.',
+    "For a native-resolution image, pass screenshot:true to browser.session.observe or machine.browser.observe. Read attachment.path relative to MAO_OPERATOR_MAILBOX. Images are private to this attempt.",
+    "Import mountVisualWatcher from machine.mjs in your sandbox. Pass {sessionId} or {machineId,requestId,input}, and your own async handler. The handler receives {screenshot,notify,request,watchId,sequence}. It may load code from a mounted version of a project, retain state, inspect the image, or call a granted Machine. screenshot() returns a local PNG path. notify(message) writes a private notice for the Operator. Use watch.notices({signal}) to receive notifications and await watch.close() to detach.",
+    "Programs in any language can call browser.session.watch or machine.browser.watch. Wait for a change using browser.watch.next with watchId and after (initially 0); pass the returned seq in the next wait. browser.watch.nextNotice uses an independent notice cursor. Use browser.watch.frame, browser.watch.notify and browser.watch.unmount for the same watchId. The per-attempt files are also available to native directory watchers.",
   ].join("\n"),
   "message-port.md": [
     "# Operator message port",
@@ -143,18 +147,20 @@ export interface OperatorMailbox {
 
 /** Creates the per-attempt mailbox shared by script and official Harness Operators. */
 export function openOperatorMailbox(onSignal?: (args: Record<string, unknown>) => void | Promise<void>,
-  machines?: (op: string, args: Record<string, unknown>, id: string) => Promise<unknown>): OperatorMailbox {
+  machines?: (op: string, args: Record<string, unknown>, id: string, vision?:AttemptBrowserVision) => Promise<unknown>): OperatorMailbox {
   const root = mkdtempSync(join(tmpdir(), "mao-operator-"));
   mkdirSync(join(root, "requests"), { recursive: true, mode: 0o1777 });
   chmodSync(join(root, "requests"), 0o1777);
   mkdirSync(join(root, "responses"), { recursive: true, mode: 0o755 });
+  const vision = new AttemptBrowserVision(root);
   let active = true;
   const server = new CtlServer(root, {
     handle: async ({ id, op, args }) => {
       if (active && machines && ["machine.list", "machine.call", "machine.browser.observe", "machine.browser.step", "machine.browser.repair",
-        "browser.session.list", "browser.session.observe", "browser.session.step"].includes(op)) {
+        "machine.browser.watch", "browser.session.list", "browser.session.observe", "browser.session.step","browser.session.watch",
+        "browser.watch.next","browser.watch.nextNotice","browser.watch.frame","browser.watch.notify","browser.watch.unmount"].includes(op)) {
         try {
-          return { id, ok: true, result: await machines(op, args, id), error: null };
+          return { id, ok: true, result: await machines(op, args, id, vision), error: null };
         } catch (error) {
           if (!(error instanceof FactoryError)) throw error;
           return { id, ok: false, result: null, error: { code: error.code, message: error.message } };
@@ -167,12 +173,12 @@ export function openOperatorMailbox(onSignal?: (args: Record<string, unknown>) =
       await onSignal(args);
       return { id, ok: true, result: { accepted: true, signal_id: id }, error: null };
     },
-  }, { responseMode: 0o644 });
+  }, { responseMode: 0o644, waitOperations:["browser.watch.next","browser.watch.nextNotice"] });
   server.start();
   return {
     root,
     server,
-    stop: async () => { active = false; await server.stop(); },
-    remove: () => { rmSync(root, { recursive: true, force: true, maxRetries: 3 }); },
+    stop: async () => { active = false; vision.close(); await server.stop(); },
+    remove: () => { vision.close(); rmSync(root, { recursive: true, force: true, maxRetries: 3 }); },
   };
 }

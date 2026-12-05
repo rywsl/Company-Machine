@@ -9,6 +9,7 @@ export class SharedProjection {
   private source?: AbortController;
   private readonly consumers = new Map<FrameConsumer,boolean>();
   private latest?: Uint8Array;
+  private lastCompositorFrame?: Uint8Array;
   private stillTimer?: ReturnType<typeof setTimeout>;
   private revision=0;
   private quality=74;
@@ -45,8 +46,12 @@ export class SharedProjection {
         const {value,done}=await reader.read();
         if (controller.signal.aborted) return;
         if (done) { this.close(); return; }
+        const image=value.subarray(4);
+        if (this.lastCompositorFrame && image.byteLength === this.lastCompositorFrame.byteLength &&
+            Buffer.from(image.buffer,image.byteOffset,image.byteLength).equals(this.lastCompositorFrame)) continue;
+        this.lastCompositorFrame=image;
         const revision=++this.revision;
-        this.latest=value.subarray(4);
+        this.latest=image;
         for (const consumer of this.consumers.keys()) consumer.frame(this.latest);
         clearTimeout(this.stillTimer);
         if ([...this.consumers.keys()].some(item=>item.detail)) this.stillTimer=setTimeout(async()=>{

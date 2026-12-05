@@ -141,7 +141,7 @@ declare const Bun: {
     stdout: ReadableStream<Uint8Array>; pid: number; exitCode: number | null; exited: Promise<number>; kill(): void;
   };
   serve(options: { port: number; hostname?: string; websocket?: typeof import("./src/browser-socket").viewerWebSocket;
-    fetch: (request: Request, server: import("./src/browser-socket").UpgradeServer & { timeout(request: Request, seconds: number): void }) => Response | undefined | Promise<Response | undefined> }): { url: URL; port: number; stop(): void };
+    fetch: (request: Request, server: import("./src/browser-socket").UpgradeServer & { timeout(request: Request, seconds: number): void }) => Response | undefined | Promise<Response | undefined> }): { url: URL; port: number; stop(closeActiveConnections?:boolean): Promise<void> };
   file(path: string): Blob & { json(): Promise<unknown> };
   write(path: string, source: unknown): Promise<number>;
 };

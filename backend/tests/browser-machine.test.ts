@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { openOperatorMailbox, writePlatformContract } from "../src/platform-contract";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BrowserMachineRuntime, parseBrowserMachinePublication } from "../src/browser-machine";
@@ -208,6 +209,79 @@ test("Operator resumes the exact verified tab and loses that session after revoc
 });
 
 const chrome = process.env.MAO_TEST_CHROME_EXECUTABLE;
+
+if (chrome) test("a temporary Operator program observes a canvas-only change with no viewer and releases capture on revocation", {timeout:60_000}, async () => {
+  const temp=mkdtempSync(join(tmpdir(),"mao-private-vision-"));
+  const store=new SqliteStore(":memory:",":memory:");
+  const site=Bun.serve({port:0,hostname:"127.0.0.1",fetch:()=>new Response(
+    '<canvas id="display" width="380" height="240"></canvas><script>const c=display.getContext("2d");c.fillStyle="navy";c.fillRect(0,0,380,240);display.onclick=()=>{c.fillStyle="gold";c.fillRect(100,60,180,100)}</script>',
+    {headers:{"content-type":"text/html"}})});
+  const browser=new ManagedBrowser({root:temp,executable:chrome,allowLoopback:true});
+  const machine=machineFixture(site.url.origin);
+  let granted=true;
+  const ctx={...context(machine,"private-vision"),active:async()=>granted};
+  const business=new BrowserMachineRuntime(store.db,browser);
+  const mailbox=openOperatorMailbox(undefined, async (op,args,_id,vision)=>{
+    if (op.startsWith("browser.watch.")) return vision!.command(op,args);
+    return business.invoke(op,args,{...ctx,vision});
+  });
+  const client=writePlatformContract(join(temp,"contract"),"operator");
+  const guest=join(temp,"program");
+  mkdirSync(guest,{mode:0o777});
+  const ready=join(guest,"ready.json"), program=join(guest,"observer.mjs"), received=join(guest,"received");
+  let child:ReturnType<typeof Bun.spawn>|undefined;
+  const until=async(test:()=>boolean,ms:number)=>{const limit=Date.now()+ms;while (!test() && Date.now()<limit) await new Promise(r=>setTimeout(r,25));expect(test()).toBe(true);};
+  try {
+    browser.setEnabled(true);
+    await until(()=>browser.status().state==="ready",15000);
+    browser.createAccount({id:"profile",name:"Profile"});
+    const handoff=await business.invoke("machine.call",{},ctx);
+    expect(handoff.status).toBe("needs_agent");
+    await Bun.write(program,`
+      import {pathToFileURL} from "node:url";
+      import {join} from "node:path";
+      import {readFile,writeFile,rename} from "node:fs/promises";
+      const publish=async(path,value)=>{await writeFile(path+".tmp",value);await rename(path+".tmp",path);};
+      import {createHash} from "node:crypto";
+      const {mountVisualWatcher,request}=await import(pathToFileURL(join(process.env.MAO_PLATFORM_CONTRACT_ROOT,"machine.mjs")));
+      const target={machineId:"browser-example",requestId:"private-vision"};
+      const {attachment}=await request("machine.browser.observe",{...target,screenshot:true});
+      const hash=async path=>createHash("sha256").update(await readFile(path)).digest("hex");
+      const baseline=await hash(join(process.env.MAO_OPERATOR_MAILBOX,attachment.path));
+      let notified=false;
+      const watcher=await mountVisualWatcher(target,async({screenshot,notify})=>{
+        const current=await hash(await screenshot());
+        if(!notified && current!==baseline){notified=true;await notify("Canvas changed");}
+      });
+      await publish(process.env.READY_FILE,JSON.stringify({id:watcher.watchId,width:attachment.width,height:attachment.height}));
+      for await(const notice of watcher.notices()){await publish(process.env.RECEIVED_FILE,notice.message);break;}
+      await watcher.done;
+      try{await watcher.screenshot();process.exit(4)}catch(err){if(err.code!=="BROWSER_WATCH_ENDED")throw err;}
+    `);
+    const image=process.env.MAO_TEST_VISION_IMAGE;
+    const argv=image ? [process.env.MAO_PODMAN_EXECUTABLE || "podman","run","--rm","--pull=never","--network","none","--read-only",
+      "--mount","type=bind,source="+guest+",target=/work",
+      "--mount","type=bind,source="+client+",target=/factory/ctl/platform,readonly",
+      "--mount","type=bind,source="+join(mailbox.root,"requests")+",target=/factory/operator/requests",
+      "--mount","type=bind,source="+join(mailbox.root,"responses")+",target=/factory/operator/responses,readonly",
+      "-e","MAO_OPERATOR_MAILBOX=/factory/operator","-e","MAO_PLATFORM_CONTRACT_ROOT=/factory/ctl/platform",
+      "-e","READY_FILE=/work/ready.json","-e","RECEIVED_FILE=/work/received","--entrypoint","bun",image,"/work/observer.mjs"] : [process.execPath,program];
+    child=Bun.spawn(argv,{env:{...process.env,MAO_OPERATOR_MAILBOX:mailbox.root,MAO_PLATFORM_CONTRACT_ROOT:client,READY_FILE:ready,RECEIVED_FILE:received},stdout:"ignore",stderr:"ignore"});
+    await until(()=>existsSync(ready),15000);
+    const info=await Bun.file(ready).json() as {id:string;width:number;height:number};
+    expect(info.width).toBeGreaterThan(1000);
+    await business.invoke("machine.browser.step",{step:{type:"click",selector:"#display"}},ctx);
+    await until(()=>existsSync(received),10000);
+    expect(await Bun.file(received).text()).toBe("Canvas changed");
+    granted=false; browser.grantsChanged();
+    expect(await Promise.race([child.exited,new Promise(resolve=>setTimeout(()=>resolve(-1),5000))])).toBe(0);
+    expect(await Bun.file(join(mailbox.root,"responses","visual",info.id+".json")).json()).toMatchObject({state:"ended"});
+  } finally {
+    if (child?.exitCode===null) child.kill();
+    await mailbox.stop();mailbox.remove();await browser.close();site.stop();store.close();
+    rmSync(temp,{recursive:true,force:true,maxRetries:3});
+  }
+});
 if (chrome) test("runs the repair and replay through a real Chrome page", { timeout: 30_000 }, async () => {
   const temp = mkdtempSync(join(tmpdir(), "mao-browser-machine-"));
   const store = new SqliteStore(":memory:", ":memory:");
