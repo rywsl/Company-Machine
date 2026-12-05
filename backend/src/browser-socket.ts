@@ -370,7 +370,7 @@ export class WorkbenchViewer {
       this.viewOrigin = permitted.url === "about:blank" ? permitted.url : new URL(permitted.url).origin;
       if (!this.privateView) {
         this.auth.returnNative(this.scope.id);
-        await this.chrome.beginAuthorizationProjection(account,tab,this.projectionOwner,controller.signal);
+        await this.chrome.beginAuthorizationProjection(account,tab,this.projectionOwner,controller.signal,this.scope.id);
         if (controller.signal.aborted) {
           this.chrome.endAuthorizationProjection(account,tab,this.projectionOwner);
           return;

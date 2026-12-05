@@ -387,16 +387,44 @@ if (installedChrome && existsSync(installedChrome)) {
 
       const visual = await browser.visualSource(a.id, tab.id, origin, async () => true);
       const privateView = new AbortController();
-      await browser.beginAuthorizationProjection(a.id, tab.id, "scoped-view", privateView.signal);
+      const peerView = new AbortController();
+      await browser.beginAuthorizationProjection(a.id, tab.id, "scoped-view", privateView.signal, "authorization-a");
+      await browser.beginAuthorizationProjection(a.id, tab.id, "scoped-peer", peerView.signal, "authorization-a");
+      await expect(browser.beginAuthorizationProjection(a.id, tab.id, "other-view", peerView.signal, "authorization-b"))
+        .rejects.toMatchObject({code:"BROWSER_TAB_BUSY"});
       await expect(visual.check()).rejects.toMatchObject({code:"BROWSER_VISUAL_ACCESS_ENDED"});
       await expect(browser.capture(a.id, tab.id)).rejects.toMatchObject({code:"BROWSER_VISUAL_ACCESS_ENDED"});
       await expect(browser.claim(a.id, tab.id, owner)).rejects.toMatchObject({code:"BROWSER_VISUAL_ACCESS_ENDED"});
       await expect(browser.perform(a.id, tab.id, resumed.token, {type:"snapshot"})).rejects.toMatchObject({code:"BROWSER_TAB_BUSY"});
       expect((await browser.observe(a.id,tab.id,{origin,selector:"#signedIn"})).matches).toBe(true);
       const scopedLease = await browser.claim(a.id,tab.id,{kind:"human",id:"scoped-owner"},true,"scoped-view");
+      await expect(browser.claim(a.id,tab.id,{kind:"human",id:"scoped-owner"},true,"scoped-peer"))
+        .rejects.toMatchObject({code:"BROWSER_TAB_BUSY"});
       await expect(browser.input(a.id,tab.id,scopedLease.token,{type:"text",text:"fixture"},async()=>false,"scoped-view"))
         .rejects.toMatchObject({code:"BROWSER_TAB_BUSY"});
+      let firstFrame!: (image:Uint8Array) => void;
+      const firstPicture = new Promise<Uint8Array>(resolve => { firstFrame = resolve; });
+      let latestFirstImage: Uint8Array | undefined;
+      await browser.subscribeFrames(a.id,tab.id,{width:800,height:450,scale:1},
+        {frame(image) { latestFirstImage=image; firstFrame(image); },ended() {}},privateView.signal,"scoped-view");
+      const firstImage = await Promise.race([firstPicture,pause(8000).then(() => undefined)]);
+      expect(firstImage?.length).toBeGreaterThan(100);
+      let secondImage: Uint8Array | undefined;
+      let matchingFirstImage: Uint8Array | undefined;
+      let peerEnded = false;
+      await browser.subscribeFrames(a.id,tab.id,{width:480,height:720,scale:2},
+        {frame(image) {
+          if (!secondImage) { secondImage=image; matchingFirstImage=latestFirstImage; }
+        },ended() { peerEnded=true; }},peerView.signal,"scoped-peer");
+      expect(secondImage?.length).toBeGreaterThan(100);
+      expect(secondImage).toEqual(matchingFirstImage);
+      privateView.abort();
       browser.endAuthorizationProjection(a.id,tab.id,"scoped-view");
+      expect(peerEnded).toBe(false);
+      await expect(visual.check()).rejects.toMatchObject({code:"BROWSER_VISUAL_ACCESS_ENDED"});
+      await browser.claim(a.id,tab.id,{kind:"human",id:"scoped-peer"},true,"scoped-peer");
+      peerView.abort();
+      browser.endAuthorizationProjection(a.id,tab.id,"scoped-peer");
       await visual.check();
 
       const unrelated = await browser.openTab(b.id, origin + "/dashboard");
