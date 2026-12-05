@@ -1,3 +1,4 @@
+import { rememberThinkingOptions } from "./thinking-capabilities";
 import { delimiter, dirname, join } from "node:path";
 import { bundledNode, ensureHarnessAdapter, releaseEntry } from "./harness-adapters";
 import { officialHarness } from "./harness";
@@ -112,6 +113,7 @@ function optionValues(options: unknown): string[] {
   const values: string[] = [];
   for (const entry of options) {
     const option = object(entry);
+    if (typeof entry === "string") values.push(entry);
     if (!option) continue;
     if (typeof option.value === "string") values.push(option.value);
     values.push(...optionValues(option.options));
@@ -159,6 +161,7 @@ function resolveRequestedModel(option: Record<string, unknown>, requested: strin
     });
     if (preferred.length === 1) return preferred[0];
   }
+  if (!preferredReasoning && typeof current === "string" && matches.includes(current)) return current;
   if (matches.length > 1 && typeof current === "string") {
     const provider = modelParts(current)[0];
     const preferred = matches.filter((value) => modelParts(value)[0] === provider);
@@ -393,31 +396,35 @@ class AcpSession implements HarnessSession {
         const selectedModelOption = modelOption(updated);
         const selectedModelValue = selectedModelOption?.currentValue ?? selectedModelOption?.current_value;
         if (String(selectedModelValue) !== selectedModel) throw new Error("官方 Harness 未确认配置的模型");
-        sessionState = mergeConfigState(sessionState, updated);
+        sessionState = updated;
       } else {
         const updated = await this.request(requestId(), "session/set_model", { sessionId: this.id, modelId: selectedModel });
         const confirmed = legacyModelOption(updated)?.currentValue;
         if (confirmed !== undefined && confirmed !== selectedModel) throw new Error("官方 Harness 未确认配置的模型");
+        sessionState = updated;
       }
+    }
+    const effortOption = optionFor(sessionState, "thinkingEffort");
+    const variants = optionValues(option?.options).filter(id => modelKey(id) === modelKey(request.model));
+    const variantLevels = variants.flatMap(id => id.match(/\[([a-z]+)\]$/)?.[1] ?? []);
+    if (selectedModel || nativeModel) {
+      rememberThinkingOptions({ runtime: definition.id, model: request.model, base_url: request.egressBaseUrl,
+        execution_mode: request.containerImage ? "trusted_container" : "native_host", image: request.containerImage },
+        effortOption ? optionValues(effortOption.options) : variantLevels);
     }
     const unsupported: string[] = [];
     let state = sessionState;
     for (const [parameter, requested] of requestedExecutionParameters(request)) {
       const executionOption = optionFor(state, parameter);
       if (!executionOption) {
+        if (parameter === "thinkingEffort") {
+          if (selectedModel?.endsWith(`[${requested}]`)) continue;
+          throw new Error("官方 Harness 未提供执行参数能力: thinking_effort");
+        }
         unsupported.push(executionParameterLabel(parameter));
         continue;
       }
-      let value = definition.id === "deepseek-harness" && parameter === "thinkingEffort"
-        && (requested === "medium" || requested === "max")
-        && !optionSupportsValue(executionOption, requested)
-        && optionSupportsValue(executionOption, "high") ? "high" : requested;
-      if (definition.id === "kimi-code" && parameter === "thinkingEffort"
-        && executionOption.id === "thinking" && typeof requested === "string"
-        && ["minimal", "low", "medium", "high", "max"].includes(requested)) {
-        const choices = optionValues(executionOption.options);
-        if (choices.includes("on") && choices.every((choice) => choice === "on" || choice === "off")) value = "on";
-      }
+      const value = requested;
       if (typeof executionOption.id !== "string" || !optionSupportsValue(executionOption, value)) {
         throw new Error(`官方 Harness 不支持配置 ${executionParameterLabel(parameter)}`);
       }

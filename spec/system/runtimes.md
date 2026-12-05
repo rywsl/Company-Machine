@@ -185,7 +185,7 @@ DeepSeek 官方发布的 `@openma/deepseek-harness-acp` 使用 `dsh-acp` 作为�
 
 Qwen Code 收到部署或项目注入的 `OPENAI_API_KEY` 时，调用方传递 `--auth-type openai`。`stream-json` 的 `result` 结束该轮，调用方关闭子进程。
 
-Kimi Code 本机进程和本地 Linux 容器使用平台临时生成的 provider TOML 注入项目凭据。容器以只读挂载读取 `/tmp/config.toml`，其余会话目录在容器临时文件系统中。配置在托管出网环境确定后生成，并随本次启动结束清理。显式设置 `KIMI_CODE_HOME` 的部署沿用自己的配置。Kimi ACP 的 `thinking` 只声明 `on` 与 `off` 或仅声明 `on` 时，通用思考强度对应 `on`，显式开关按实际声明校验。
+Kimi Code 本机进程和本地 Linux 容器使用平台临时生成的 provider TOML 注入项目凭据。容器以只读挂载读取 `/tmp/config.toml`，其余会话目录在容器临时文件系统中。配置在托管出网环境确定后生成，并随本次启动结束清理。显式设置 `KIMI_CODE_HOME` 的部署沿用自己的配置。Kimi ACP 的 `thinking` 只声明 `on` 与 `off` 或仅声明 `on` 时，仅允许模型和运行时均支持的显式开关，模型默认省略参数。
 
 活动 Bun 控制面只传递官方已确认的执行参数。Claude Code 的 `thinking_effort` 和 `session_budget_usd` 分别映射为 `--effort` 与 `--max-budget-usd`，Codex 的 `thinking_effort` 映射为 `-c model_reasoning_effort=...`。ACP 在 `session/new`、`session/resume` 或 `session/load` 返回 `configOptions` 后，按 Harness 声明的 option id 设置 `model`、`thinking_effort`、`context`、`max_turns` 和 `session_budget_usd`，未声明的选项不会伪造 CLI 参数。可信 Foreman 容器才允许 Claude Code `--dangerously-skip-permissions`、Codex `--dangerously-bypass-approvals-and-sandbox` 和 Kimi Code `--auto`，普通 Operator 与宿主执行不传入这些选项。
 

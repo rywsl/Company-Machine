@@ -20,10 +20,10 @@ describe("Bun business backend", () => {
     const app = createApp({ dbPath, legacyPath: dbPath, storageRoot: root, dispatchWork: false });
     const configure = (fields: object) => app.fetch(new Request("http://localhost/api/web/harnesses/configure", {
       method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ runtime: "claude-code", role: "foreman", model: "fixture", ...fields }),
+      body: JSON.stringify({ runtime: "claude-code", role: "foreman", model: "claude-opus-4-7", ...fields }),
     }));
     try {
-      app.store.saveHarnessProfile({ runtime: "codex", role: "operator", baseUrl: "", model: "operator-fixture", mode: "session", thinkingEffort: "low", contextTokens: 64000 });
+      app.store.saveHarnessProfile({ runtime: "codex", role: "operator", baseUrl: "", model: "gpt-6.2-sol", mode: "session", thinkingEffort: "low", contextTokens: 64000 });
       const advanced = await configure({ session_timeout_s: 45, thinking_effort: "max", context: 256000, session_budget_usd: 2, daily_budget_usd: 12, max_turns: 30, max_attempts: 3, backoff_s: 15 });
       const advancedProfile = (await jsonResponse(advanced)).profile;
       expect(advancedProfile).toMatchObject({ thinking_effort: "max", context: 256000, session_budget_usd: 2, daily_budget_usd: 12, max_turns: 30 });

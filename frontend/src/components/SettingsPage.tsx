@@ -1,3 +1,4 @@
+import { thinkingLabel } from "../useThinkingOptions";
 import { useEffect, useState, type ReactElement } from "react";
 import {
   ensureRuntime,
@@ -308,15 +309,15 @@ export function SettingsPage({
   const foremanProfile = bootstrap.foreman.profile;
   const operatorProfiles = (bootstrap.harness_profiles ?? []).filter((item) => item.role === "operator");
   const sharedDefaults = [
-    ["厂长思考强度", foremanProfile?.thinking_effort ?? "max"],
+    ["厂长思考强度", thinkingLabel(foremanProfile?.thinking_effort)],
     ["厂长上下文窗口", foremanProfile?.context ?? 500000],
     ...(operatorProfiles.length
       ? operatorProfiles.flatMap((profile) => [
-          [`Operator ${profile.runtime} 思考强度`, profile.thinking_effort ?? "medium"],
+          [`Operator ${profile.runtime} 思考强度`, thinkingLabel(profile.thinking_effort)],
           [`Operator ${profile.runtime} 上下文窗口`, profile.context ?? 256000],
         ])
       : [
-          ["Operator 思考强度", "medium"],
+          ["Operator 思考强度", "模型默认"],
           ["Operator 上下文窗口", 256000],
         ]),
     ["厂长运行位置", foremanProfile?.execution_mode === "native_host" ? "本机" : "容器"],
