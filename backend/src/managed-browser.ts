@@ -359,7 +359,13 @@ export class ManagedBrowser {
     return result;
   }
 
-  async openTab(accountId: string, url?: string, tabId?: string, existingOnly = false): Promise<BrowserTab> {
+  async openAuthorizationVerification(accountId: string, url: string, tabId: string, openerId: string,
+    current: () => Promise<boolean>): Promise<BrowserTab> {
+    return this.openTab(accountId,url,tabId,false,{ openerId,current });
+  }
+
+  async openTab(accountId: string, url?: string, tabId?: string, existingOnly = false,
+    authorization?: { openerId: string; current: () => Promise<boolean> }): Promise<BrowserTab> {
     const account = this.account(accountId);
     const id = tabId ?? randomUuid();
     if (!objectId.test(id)) throw new FactoryError("BROWSER_TAB_INVALID", "浏览器标签页标识无效");
@@ -368,6 +374,8 @@ export class ManagedBrowser {
       const running = await this.profile(account);
       let slot = account.tabs.find(item => item.id === id);
       if (!slot && existingOnly) throw tabMissing();
+      if (authorization && (id === authorization.openerId || !objectId.test(authorization.openerId)
+        || (slot && slot.openerId !== authorization.openerId) || !await authorization.current())) throw tabMissing();
       const existing = running.tabs.get(id);
       const target = existing && (await running.chrome.targets(id)).find(item => item.targetId === existing.targetId);
       if (slot && target) return this.publicTab(slot, target);
@@ -377,7 +385,7 @@ export class ManagedBrowser {
       });
       running.tabs.set(id, { targetId });
       if (!slot) {
-        slot = { id, url: publicAddress(start) };
+        slot = { id, url: publicAddress(start), ...(authorization && { openerId: authorization.openerId }) };
         account.tabs.push(slot);
         this.save();
       }
@@ -403,6 +411,41 @@ export class ManagedBrowser {
       this.nativeHandoffs.delete(this.key(accountId, tabId));
       if (this.removeTab(account, tabId)) this.save();
     });
+  }
+
+  async closeAuthorizationTabs(accountId: string, rootId: string, authorizationId: string): Promise<void> {
+    const account = this.records.find(record => record.id === accountId);
+    if (!account) return;
+    this.returnAuthorization(accountId, authorizationId);
+    const running = await this.profiles.get(accountId)?.catch(() => undefined);
+    const related = new Set([rootId]);
+    while (true) {
+      if (running?.chrome.alive) await this.listTabs(account, running);
+      for (const tab of account.tabs) if (tab.openerId && related.has(tab.openerId)) related.add(tab.id);
+      const slot = account.tabs.filter(tab => related.has(tab.id)).at(-1);
+      if (!slot) return;
+      await this.serial(accountId, slot.id, async () => {
+        const key = this.key(accountId, slot.id);
+        this.leases.delete(key);
+        this.privateProjections.delete(key);
+        this.nativeHandoffs.delete(key);
+        const live = running?.tabs.get(slot.id);
+        if (live && running?.chrome.alive) {
+          // Closing through the browser target discards pending JavaScript dialogs with the page.
+          const closed = await running.chrome.send<{success: boolean}>("Target.closeTarget", {targetId:live.targetId})
+            .catch(async error => {
+              if (running.chrome.alive && (await running.chrome.targets()).some(target => target.targetId === live.targetId)) throw error;
+              return {success:true};
+            });
+          if (!closed.success && (await running.chrome.targets()).some(target => target.targetId === live.targetId)) {
+            throw new FactoryError("BROWSER_TAB_CLOSE_FAILED", "标签页未能关闭");
+          }
+        }
+        running?.tabs.delete(slot.id);
+        running?.chrome.clearDialog(slot.id);
+        if (this.removeTab(account, slot.id)) this.save();
+      });
+    }
   }
 
   private key(accountId: string, tabId: string): string {

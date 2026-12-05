@@ -2381,6 +2381,14 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
            return claimed?.status === "claimed" ? response(claimed) : response({ error: "human action card is no longer open" }, 409);
          }
          if (humanActionPath[2] === "cancel") {
+           if (card.kind === "browser_authorization") {
+             if (principal?.role !== "admin" || mailboxRequest || !card.projectId || !card.sourceRef || !await visibleAsyncProject(card.projectId)) {
+               return response({code:"FORBIDDEN_SCOPE",message:"当前凭据没有取消此浏览器授权的权限"},403);
+             }
+             const result = await (await browserWorkbench).auth.cancel(card.sourceRef,card.projectId,by,card.id);
+             return result === "cancelled" ? response((await business.listHumanActionCards(500)).find(item => item.id === card.id))
+               : response({error:"human action card could not be cancelled"},result === "denied" ? 403 : 409);
+           }
            const cancelled = await business.cancelHumanActionCard(card.id, by);
            if (cancelled) await business.appendEvent("human-action.updated", { id: cancelled.id, kind: cancelled.kind, status: cancelled.status, businessSystemId: cancelled.businessSystemId, projectId: cancelled.projectId });
            return cancelled ? response(cancelled) : response({ error: "human action card could not be cancelled" }, 409);

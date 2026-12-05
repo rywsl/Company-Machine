@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useContext, useEffect, useState } from "react";
 import { useAuthorizationSurface } from "./use-authorization-surface";
-import { BrowserCardAction } from "./BrowserWorkbench";
+import { BrowserCardAction, BrowserNavigation } from "./BrowserWorkbench";
+import { verificationLabel } from "./workbench-connection";
 import "./browser-authorization-card.css";
 import type { BrowserAuthorizationStatus } from "../../../backend/src/browser-authorization-status";
 import { api } from "../api";
@@ -79,6 +80,7 @@ export function BrowserAuthorizationCard({ authorizationId, cardStatus }: { auth
   const [actionError, setActionError] = useState("");
   const [runningAction, setRunningAction] = useState<string>();
   const surface=useAuthorizationSurface(authorizationId);
+  const openBrowser=useContext(BrowserNavigation);
   useEffect(() => { if (surface.active) return subscribe(authorizationId, setStatus, setError); }, [authorizationId,surface.active]);
   const settledCard = cardStatus === "applied" || cardStatus === "cancelled" || cardStatus === "expired";
   const stage = settledCard ? cardStatus : status?.stage;
@@ -99,12 +101,24 @@ export function BrowserAuthorizationCard({ authorizationId, cardStatus }: { auth
     }
   };
   const controls = status?.revision ? status.actions : undefined;
+  const openVerification=async()=>{
+    if (runningAction) return;
+    setRunningAction("verification");
+    setActionError("");
+    try {
+      await api("/api/v1/browser/authorizations/"+encodeURIComponent(authorizationId)+"/open-verification", {
+        method:"POST",headers:{"content-type":"application/json"},body:"{}",
+      });
+      openBrowser(authorizationId);
+    } catch (error) { setActionError(error instanceof Error ? error.message : "验证页暂不可用"); }
+    finally { setRunningAction(undefined); }
+  };
   return <section ref={surface.ref} className="browser-authorization-progress auth-card" aria-label="授权进度" data-stage={stage}>
     <header className="auth-card-site">
       <span className="auth-site-icon" aria-hidden="true"><i /></span>
       <div className="auth-site-copy">
         {status?.origin && <strong dir="ltr" className="auth-site-address">{status.origin}</strong>}
-        <span className="auth-stage" role="status"><i aria-hidden="true" />{stage ? labels[stage] : "正在读取授权进度…"}</span>
+        <span className="auth-stage" role="status"><i aria-hidden="true" />{open && status?.verification ? verificationLabel(status.verification) : stage ? labels[stage] : "正在读取授权进度…"}</span>
       </div>
       {status?.popup && <span className="auth-popup-label">授权弹窗</span>}
     </header>
@@ -122,6 +136,7 @@ export function BrowserAuthorizationCard({ authorizationId, cardStatus }: { auth
       </div>}
       <div className="auth-card-navigation">
         {(stage === "disabled" || status.canFocus !== undefined) && <BrowserCardAction id={authorizationId} disabled={stage === "disabled"} secondary={!!controls?.length} />}
+        {status.canOpenVerification && <button type="button" className="auth-text-action" title={status.verification?.verificationOriginPath} disabled={!!runningAction} onClick={()=>void openVerification()}>打开验证页</button>}
       </div>
     </>}
   </section>;

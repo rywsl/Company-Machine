@@ -25,17 +25,22 @@ function machineFixture(entryUrl: string) {
 function pageFixture() {
   const tabs = new Map<string, BrowserTab>();
   const receipts = new Set<string>();
+  const listeners = new Set<Parameters<ManagedBrowser["subscribe"]>[0]>();
   let clicks = 0;
   let waitAfterClick = false;
   const browser: ConstructorParameters<typeof BrowserMachineRuntime>[1] = {
     hasAccount: (id) => id === "profile",
-    openTab: async (_, url = "about:blank", id = "") => {
+    openTab: async (_, url = "about:blank", id = "", existingOnly = false) => {
       const previous = tabs.get(id);
       if (previous) return previous;
+      if (existingOnly) throw new FactoryError("BROWSER_TAB_MISSING", "Fixture tab was closed");
       const tab = { id, url, title: "Fixture" };
       tabs.set(id, tab);
       return tab;
     },
+    tabs: async () => [...tabs.values()],
+    subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener); }; },
+    watchLogin: async () => {},
     incarnation: async (_, id) => id,
     claim: async (_, __, owner) => ({ token: "fixture-token", owner, expiresAt: Date.now() + 60_000 }),
     release: () => true,
@@ -51,7 +56,10 @@ function pageFixture() {
       return { url: tab.url, title: tab.title };
     },
   };
-  return { browser, clicks: () => clicks, hideReceipt: () => { waitAfterClick = true; }, revealReceipt: (id: string) => receipts.add(id) };
+  return { browser, tabs, clicks: () => clicks, hideReceipt: () => { waitAfterClick = true; }, revealReceipt: (id: string) => {
+    receipts.add(id);
+    for (const listener of listeners) listener("document");
+  } };
 }
 
 const origin = "https://app.example.com";
@@ -177,7 +185,8 @@ test("Operator resumes the exact verified tab and loses that session after revoc
     signal("other-signal", "other-operator");
     const ticket = (id: string, signalId: string, status: string, tabId: string) => store.db.query(`INSERT INTO browser_authorizations
       (id,status,config,tab_id,expires,next_poll,poll_seconds,detail) VALUES (?,?,?,?,?,0,5,'')`)
-      .run(id, status, JSON.stringify({ mode: "web", projectId: project.id, signalId, accountId: "profile", name: "SHIPMENTS", match: { origin } }), tabId, unit.updatedAt);
+      .run(id,status,JSON.stringify({mode:"web",projectId:project.id,signalId,accountId:"profile",name:"SHIPMENTS",
+        match:{origin,pathPrefix:"/business",selector:"#receipt"}}),tabId,unit.updatedAt);
     ticket("approved", "shipping-signal", "applied", "verified-tab");
     ticket("unverified", "shipping-signal", "pending", "unrelated-tab");
     ticket("belongs-to-other", "other-signal", "applied", "unrelated-tab");
@@ -195,6 +204,25 @@ test("Operator resumes the exact verified tab and loses that session after revoc
       .toMatchObject({ page: { url: origin + "/business" } });
     await call("browser.session.step", { sessionId: "approved", action: { type: "click", selector: "#confirm" } }, "click");
     expect(page.clicks()).toBe(1);
+    store.db.query("UPDATE browser_authorizations SET tab_id='approved' WHERE id='approved'").run();
+    page.tabs.set("unrelated-tab",{id:"unrelated-tab",url:origin+"/business",title:"Unrelated"});
+    page.revealReceipt("unrelated-tab");
+    page.tabs.set("wrong-path",{id:"wrong-path",openerId:"approved",url:origin+"/business-copy",title:"Wrong path"});
+    page.revealReceipt("wrong-path");
+    page.tabs.set("missing-marker",{id:"missing-marker",openerId:"approved",url:origin+"/business",title:"Signed out"});
+    await expect(call("browser.session.observe", { sessionId: "approved" }, "unsafe-recovery"))
+      .rejects.toHaveProperty("code", "BROWSER_SESSION_UNAVAILABLE");
+    page.tabs.set("restored-tab",{id:"restored-tab",openerId:"approved",url:origin+"/business",title:"Verified"});
+    let waitedForMarker = false;
+    page.browser.watchLogin = async (_,id) => {
+      if (id !== "restored-tab") return;
+      waitedForMarker = true;
+      setTimeout(() => page.revealReceipt(id),25);
+    };
+    expect(await call("browser.session.observe", { sessionId: "approved" }, "recovered"))
+      .toMatchObject({page:{url:origin+"/business",title:"Verified"}});
+    expect(waitedForMarker).toBe(true);
+    expect(store.db.query("SELECT tab_id FROM browser_authorizations WHERE id='approved'").get()).toEqual({tab_id:"restored-tab"});
     await expect(call("browser.session.step", { sessionId: "approved", action: { type: "navigate", url: "https://unrelated.example/" } }, "out-of-scope"))
       .rejects.toHaveProperty("code", "BROWSER_MACHINE_INVALID");
     owned = false;

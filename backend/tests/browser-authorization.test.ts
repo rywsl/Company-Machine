@@ -1,5 +1,9 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createAsyncApp } from "../src/async-server";
 import { BrowserAuthorizations, loginSpec, type LoginSpec } from "../src/browser-authorization";
 import { BrowserCardActions } from "../src/browser-card-actions";
 import { BrowserWorkbench } from "../src/browser-workbench";
@@ -10,6 +14,7 @@ import { FakeClock } from "../src/legacy/foundation";
 import type { BrowserCondition, BrowserTab, ManagedBrowser } from "../src/managed-browser";
 import type { ChromeDialogType } from "../src/chrome-session";
 import type { SecretProvider } from "../src/providers";
+import { createApp } from "../src/server";
 import { createUnitRunOwner } from "../src/unit-run-owner";
 
 const origin = "http://127.0.0.1:36170";
@@ -60,21 +65,41 @@ function fixture(send?: typeof fetch) {
     async has(ref) { return privateValues.has(ref); },
     async delete(ref) { return privateValues.delete(ref); },
   };
-  const tabs = new Map<string, BrowserTab & { accountText?: string }>();
+  const tabs = new Map<string, BrowserTab & { accountText?: string; hiddenMarker?: boolean }>();
   const dialogs = new Map<string, ChromeDialogType>();
   const native: Array<{ accountId: string; handoffId: string; tabId?: string }> = [];
+  const closedTabs: string[] = [];
   const chrome = {
     status: () => ({ enabled: true, state: "ready" }),
     subscribe: () => () => {},
     async close() {},
-    async openTab(_: string, url: string, id: string) {
+    async openTab(_: string, url: string, id: string, existingOnly = false) {
       const existing = tabs.get(id);
       if (existing) return existing;
+      if (existingOnly) throw Error("Closed tab");
       const tab = { id, url, title: "Authorization" };
       tabs.set(id, tab);
       return tab;
     },
+    async openAuthorizationVerification(_: string, url: string, id: string, openerId: string, current: () => Promise<boolean>) {
+      if (!await current()) throw Error("Authorization ended");
+      const existing = tabs.get(id);
+      if (existing) return existing;
+      const tab = { id, url, openerId, title: "Verification" };
+      tabs.set(id,tab);
+      return tab;
+    },
     async tabs() { return [...tabs.values()]; },
+    async closeAuthorizationTabs(_: string, root: string) {
+      const related = new Set([root]);
+      for (const tab of tabs.values()) if (tab.openerId && related.has(tab.openerId)) related.add(tab.id);
+      for (const id of [...tabs.keys()].reverse()) {
+        if (!related.has(id)) continue;
+        closedTabs.push(id);
+        tabs.delete(id);
+        dialogs.delete(id);
+      }
+    },
     async canFocusAuthorization(_: string, tabId: string) { return tabs.has(tabId); },
     async canReopenAuthorization() { return true; },
     async watchAuthorizationDialog(_: string, tabId: string) { return dialogs.get(tabId); },
@@ -89,7 +114,7 @@ function fixture(send?: typeof fetch) {
       if (!tab) throw new Error("Closed tab");
       const current = new URL(tab.url);
       return { ...tab, matches: !!condition && current.origin === condition.origin && current.pathname === condition.pathPrefix
-        && condition.selector === "#account" && !!tab.accountText && (condition.text === undefined || tab.accountText === condition.text) };
+        && condition.selector === "#account" && !!tab.accountText && !tab.hiddenMarker && (condition.text === undefined || tab.accountText === condition.text) };
     },
   } as unknown as ManagedBrowser;
   const applied: Array<{ signalId: string; secretId?: string }> = [];
@@ -97,7 +122,7 @@ function fixture(send?: typeof fetch) {
     applied.push({ signalId: spec.signalId, secretId });
   }, { localTest: true, send });
   const base = { projectId: project.id, accountId: account, signalId: "operator-signal", name: "WAREHOUSE_TOKEN" };
-  return { store, vault, tabs, dialogs, create, applied, base, native, chrome };
+  return { store, vault, tabs, dialogs, create, applied, base, native, chrome, closedTabs };
 }
 
 async function until(service: BrowserAuthorizations, id: string, status: string) {
@@ -113,7 +138,174 @@ function provider(mode: "pkce" | "device", base: object): LoginSpec {
   return loginSpec({ ...base, mode, clientId: "local-public-client", authorizeUrl: origin + "/authorize", tokenUrl: origin + "/token", scope: "read" }, callback, true);
 }
 
-test("background listener matches a login popup and the intended account after restart", async () => {
+test("workbench cancellation is durable while the authorization tab is still opening", async () => {
+  const f = fixture();
+  const original = f.chrome.openTab.bind(f.chrome);
+  let notifyOpening!: () => void;
+  let finishOpening!: () => void;
+  const opening = new Promise<void>(resolve => { notifyOpening = resolve; });
+  const ready = new Promise<void>(resolve => { finishOpening = resolve; });
+  f.chrome.openTab = async (...args) => { notifyOpening(); await ready; return original(...args); };
+  f.tabs.set("other-session", {id:"other-session", url:origin+"/account", title:"Other session"});
+  const workbench = new BrowserWorkbench(f.chrome,f.store,f.vault,() => {},{localTest:true});
+  try {
+    const ticket = await workbench.auth.start(provider("pkce",f.base));
+    await opening;
+    const resource = origin + "/api/v1/browser/authorizations/" + ticket.id;
+    const access = {admin:true,mailbox:false,canProject:(id:string) => id === f.base.projectId};
+    function cancel(body = {}, actor = access) {
+      return workbench.handle(new Request(resource + "/cancel",{
+        method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body),
+      }),actor);
+    }
+    expect((await cancel({}, {...access,mailbox:true})).status).toBe(403);
+    expect((await cancel({}, {...access,admin:false})).status).toBe(403);
+    expect((await cancel({}, {...access,canProject:() => false})).status).toBe(403);
+    expect((await cancel({tabId:"other-session"})).status).toBe(400);
+    expect(await (await cancel()).json()).toEqual({status:"cancelled"});
+    expect(f.store.listHumanActionCards().find(card => card.id === ticket.cardId)?.status).toBe("cancelled");
+    expect(await (await workbench.handle(new Request(resource),access)).json()).toMatchObject({status:"cancelled",tabId:""});
+    expect(f.closedTabs).toEqual([]);
+    finishOpening();
+    await workbench.auth.tick();
+    await workbench.close();
+    expect(f.closedTabs).toEqual([ticket.id]);
+    expect([...f.tabs.keys()]).toEqual(["other-session"]);
+    expect(await f.vault.has("vault://browser/auth/" + ticket.id)).toBe(false);
+  } finally {
+    finishOpening();
+    await workbench.close();
+    f.store.close();
+  }
+});
+
+test("generic card cancellation uses the authorization lifecycle in both control planes", async () => {
+  const root = mkdtempSync(join(tmpdir(),"mao-cancel-authorization-"));
+  const sync = createApp({dbPath:":memory:",legacyPath:":memory:",storageRoot:join(root,"sync"),dispatchWork:false});
+  const async = createAsyncApp({root:join(root,"async"),env:{MAO_STORAGE_MODE:"local",MAO_SQLITE_DSN:"sqlite://:memory:"}});
+  const input = {name:"Generic cancellation fixture",skip_default_units:true};
+  try {
+    const fixtures = [
+      {app:sync,workbench:sync.browserWorkbench,project:sync.store.createIntake(input)},
+      {app:async,workbench:await async.browserWorkbench,project:await (await async.store).createIntake(input)},
+    ];
+    for (const {app,workbench,project} of fixtures) {
+      const ticket = await workbench.auth.start(provider("pkce",{projectId:project.id,accountId:account,signalId:"pending-signal",name:"CRM_OAUTH"}));
+      const result = await app.fetch(new Request(origin + "/api/v1/human-actions/" + ticket.cardId + "/cancel",{
+        method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({by:"fixture-admin"}),
+      }));
+      expect(result.status).toBe(200);
+      expect(await result.json()).toMatchObject({id:ticket.cardId,status:"cancelled",answeredBy:"fixture-admin"});
+      expect(await workbench.auth.location(ticket.id)).toMatchObject({status:"cancelled",tabId:""});
+    }
+  } finally {
+    await Promise.all([sync.shutdown(),async.shutdown()]);
+    rmSync(root,{recursive:true,force:true});
+  }
+});
+
+test("cancelled authorization retries partial cleanup after restart and preserves unrelated tabs", async () => {
+  const f = fixture();
+  const auth = f.create();
+  const restored = f.create();
+  try {
+    const ticket = await auth.start(provider("pkce",f.base));
+    await until(auth,ticket.id,"pending");
+    await auth.close();
+    f.tabs.set("unrelated",{id:"unrelated",url:origin+"/authorize",title:"Unrelated"});
+    f.tabs.set("first",{id:"first",url:origin+"/authorize",title:"First popup",openerId:ticket.id});
+    f.tabs.set("second",{id:"second",url:origin+"/authorize",title:"Second popup",openerId:"first"});
+    const close = f.chrome.closeAuthorizationTabs.bind(f.chrome);
+    let notifyInterrupted!: () => void;
+    const interrupted = new Promise<void>(resolve => { notifyInterrupted = resolve; });
+    f.chrome.closeAuthorizationTabs = async () => {
+      f.closedTabs.push("second");
+      f.tabs.delete("second");
+      notifyInterrupted();
+      throw Error("Chrome disconnected partway through cleanup");
+    };
+    expect(await restored.cancel(ticket.id,f.base.projectId,"admin","other-card")).toBe("denied");
+    expect(await restored.cancel(ticket.id,f.base.projectId,"admin",ticket.cardId)).toBe("cancelled");
+    await interrupted;
+    await restored.close();
+    expect(f.closedTabs).toContain("second");
+    expect((await restored.find(ticket.id))?.next_poll).toBeGreaterThan(0);
+    f.chrome.closeAuthorizationTabs = close;
+    const restarted = f.create();
+    try {
+      await restarted.tick();
+      expect((await restarted.find(ticket.id))?.next_poll).toBe(0);
+      expect(f.closedTabs.slice(-2)).toEqual(["first",ticket.id]);
+      expect([...f.tabs.keys()]).toEqual(["unrelated"]);
+      expect(await restarted.cancel(ticket.id,f.base.projectId,"admin",ticket.cardId)).toBe("cancelled");
+    } finally { await restarted.close(); }
+  } finally {
+    await auth.close();
+    await restored.close();
+    f.store.close();
+  }
+});
+
+test("OAuth callback cannot commit when cancellation wins the active exchange", async () => {
+  let notifyExchange!: () => void;
+  let finishExchange!: () => void;
+  const entered = new Promise<void>(resolve => { notifyExchange = resolve; });
+  const ready = new Promise<void>(resolve => { finishExchange = resolve; });
+  const f = fixture((async () => {
+    notifyExchange();
+    await ready;
+    return Response.json({access_token:token});
+  }) as typeof fetch);
+  const auth = f.create();
+  try {
+    const ticket = await auth.start(provider("pkce",f.base));
+    await until(auth,ticket.id,"pending");
+    const state = new URL(f.tabs.get(ticket.id)!.url).searchParams.get("state")!;
+    const exchange = auth.callback(new URL(callback + "?state=" + encodeURIComponent(state) + "&code=" + authCode));
+    await entered;
+    expect(await auth.cancel(ticket.id,f.base.projectId,"admin",ticket.cardId)).toBe("cancelled");
+    finishExchange();
+    expect(await exchange).toBe(false);
+    await auth.tick();
+    expect(f.applied).toEqual([]);
+    expect(await f.vault.has("vault://browser/token/" + ticket.id)).toBe(false);
+    expect(f.store.getSecretRequest("oauth-" + ticket.id)).toBeUndefined();
+  } finally {
+    finishExchange();
+    await auth.close();
+    f.store.close();
+  }
+});
+
+test("a completed authorization preserves the live tab and stored OAuth credential", async () => {
+  const f = fixture((async () => Response.json({access_token:token})) as typeof fetch);
+  let notifyCompletion!: () => void;
+  let finishCompletion!: () => void;
+  const finishing = new Promise<void>(resolve => { notifyCompletion = resolve; });
+  const ready = new Promise<void>(resolve => { finishCompletion = resolve; });
+  const auth = new BrowserAuthorizations(f.store,f.chrome,f.vault,async () => { notifyCompletion(); await ready; },
+    {localTest:true,send:(async () => Response.json({access_token:token})) as typeof fetch});
+  try {
+    const ticket = await auth.start(provider("pkce",f.base));
+    await until(auth,ticket.id,"pending");
+    const state = new URL(f.tabs.get(ticket.id)!.url).searchParams.get("state")!;
+    expect(await auth.callback(new URL(callback + "?state=" + encodeURIComponent(state) + "&code=" + authCode))).toBe(true);
+    await finishing;
+    expect(await auth.cancel(ticket.id,f.base.projectId,"admin",ticket.cardId)).toBe("conflict");
+    finishCompletion();
+    await until(auth,ticket.id,"applied");
+    expect(await auth.cancel(ticket.id,f.base.projectId,"admin",ticket.cardId)).toBe("conflict");
+    const credential = f.store.getSecretRequest("oauth-" + ticket.id)!;
+    expect(await f.vault.get(credential.vaultRef)).toBe(token);
+    expect(f.tabs.has(ticket.id)).toBe(true);
+  } finally {
+    finishCompletion();
+    await auth.close();
+    f.store.close();
+  }
+});
+
+test("background listener requires the authenticated marker on a related verification page after restart", async () => {
   const f = fixture();
   const auth = f.create();
   const restored = f.create();
@@ -123,17 +315,34 @@ test("background listener matches a login popup and the intended account after r
     } }, callback, true);
     const ticket = await auth.start(spec);
     await until(auth, ticket.id, "pending");
+    const legacyMatch = { ...spec.match, text: "Warehouse East", exactText: true };
+    f.store.db.query("UPDATE browser_authorizations SET config=?,detail=? WHERE id=?")
+      .run(JSON.stringify({...spec,match:legacyMatch}),"登录账号与申请不符",ticket.id);
+    expect(await auth.start(spec)).toMatchObject({id:ticket.id,cardId:ticket.cardId});
     expect(f.store.listHumanActionCards().find((card) => card.id === ticket.cardId)?.expiresAt).toBeUndefined();
     expect(f.store.expireHumanActionCards("2099-01-01T00:00:00.000Z").expired).toEqual([]);
     const login = await auth.location(ticket.id);
-    f.tabs.set("popup", { id: "popup", openerId: login.tabId, url: origin + "/account", title: "Account", accountText: "Warehouse West" });
+    const marker = { title: "Account", accountText: "Warehouse West" };
+    f.tabs.set("outside", { id:"outside",url:origin+"/account",...marker });
+    f.tabs.set("unapproved-origin", { id:"unapproved-origin",openerId:login.tabId,url:"https://other.example/account",...marker });
+    f.tabs.set("same-prefix", { id:"same-prefix",openerId:login.tabId,url:origin+"/accounts",...marker });
+    f.tabs.set("bare-origin", { id:"bare-origin",openerId:login.tabId,url:origin+"/",...marker });
+    f.tabs.set("blank", { id:"blank",openerId:login.tabId,url:"about:blank",...marker });
+    await auth.tick();
+    expect(await auth.progress(ticket.id)).toEqual({code:"no_verification_page"});
+    f.tabs.set("popup", { id:"popup",openerId:login.tabId,url:origin+"/account",title:"Account" });
     await auth.tick();
     expect((await auth.find(ticket.id))?.status).toBe("pending");
+    expect(await auth.progress(ticket.id)).toEqual({code:"account_marker_missing"});
     expect(await auth.cardStatus(ticket.id, (projectId) => projectId === f.base.projectId, true))
-      .toEqual({ stage: "wrong_account", origin, mode: "web", canFocus: true, nativeFocused: false, popup: true });
+      .toMatchObject({stage:"waiting",origin,mode:"web",canOpenVerification:true,
+        verification:{code:"account_marker_missing",verificationOriginPath:origin+"/account"}});
     expect(await auth.cardStatus(ticket.id, () => false, true)).toBeUndefined();
+    f.tabs.set("popup", {...f.tabs.get("popup")!,...marker,hiddenMarker:true});
+    await auth.tick();
+    expect((await auth.find(ticket.id))?.status).toBe("pending");
     await auth.close();
-    f.tabs.get("popup")!.accountText = "Warehouse East";
+    f.tabs.get("popup")!.hiddenMarker = false;
     await until(restored, ticket.id, "applied");
     await restored.tick();
     expect(await restored.location(ticket.id)).toMatchObject({ status: "applied", tabId: "popup" });
@@ -369,6 +578,7 @@ test("status ticket streams a single sanitized card and rejects workspace traffi
     for (let attempt = 0; attempt < 10 && !frames.length; attempt++) await new Promise<void>((resolve) => setTimeout(resolve, 10));
     expect(frames).toEqual([JSON.stringify({ type: "authorization_status", status: {
       stage: "waiting", mode: "web", origin, canFocus: true, nativeFocused: false, popup: false,
+      canOpenVerification:true,verification:{code:"no_verification_page",verificationOriginPath:origin+"/account"},
     } })]);
     f.store.cancelHumanActionCard(ticket.cardId, "admin");
     sockets.changed();
@@ -405,7 +615,7 @@ test("native focus route accepts only a live card, selects its popup server-side
     await until(workbench.auth,ticket.id,"pending");
     const root = (await workbench.auth.location(ticket.id)).tabId;
     f.tabs.set("auth-popup",{id:"auth-popup",openerId:root,title:"Popup",url:origin+"/account"});
-    const context = {admin:true,mailbox:false,canProject:(id:string) => id===project.id};
+    const context: Parameters<BrowserWorkbench["handle"]>[1] = {admin:true,mailbox:false,canProject:(id:string) => id===project.id};
     const request = (operation:string, payload:unknown, access = context) => workbench.handle(
       new Request(origin+"/api/v1/browser/authorizations/"+ticket.id+"/"+operation,{
         method:"POST",headers:{"content-type":"application/json",origin},body:JSON.stringify(payload),
@@ -441,6 +651,29 @@ test("native focus route accepts only a live card, selects its popup server-side
     expect(typeof workbenchTicket.ticket).toBe("string");
     expect(f.tabs.get(root)?.url).toBe(origin+"/login");
     expect(f.native).toHaveLength(nativeCount);
+    const verification = {origin,pathPrefix:"/protected",selector:"#account"};
+    expect((await request("verification",{...verification,origin:"https://other.example"})).status).toBe(409);
+    expect((await request("verification",{...verification,pathPrefix:"/account/../other"})).status).toBe(409);
+    expect((await request("verification",{...verification,selector:"body"})).status).toBe(409);
+    expect((await request("verification",verification,{...context,admin:false,mailbox:true,inboxId:"another-inbox"})).status).toBe(403);
+    const before = await workbench.auth.find(ticket.id);
+    expect(await (await request("verification",verification)).json()).toEqual({updated:true});
+    const after = await workbench.auth.find(ticket.id);
+    expect(after).toMatchObject({id:ticket.id,tab_id:root,expires:before?.expires});
+    expect(JSON.parse(after!.config)).toMatchObject({signalId:spec.signalId,accountId:spec.accountId,match:verification});
+    expect((await request("open-verification",{url:origin+"/unapproved"})).status).toBe(400);
+    expect((await request("open-verification",{}, {...context,admin:false})).status).toBe(403);
+    expect((await request("open-verification",{}, {...context,mailbox:true})).status).toBe(403);
+    f.tabs.set("unrelated-protected",{id:"unrelated-protected",url:origin+"/protected",title:"Unrelated",accountText:"Signed in"});
+    expect(await (await request("open-verification",{})).json()).toEqual({opened:true});
+    expect(await (await request("open-verification",{})).json()).toEqual({opened:true});
+    const scope = await workbench.auth.nativeTabScope(ticket.id);
+    expect(scope.tabIds).toHaveLength(2);
+    expect(f.tabs.get(scope.tabIds.at(-1)!)).toMatchObject({openerId:root,url:origin+"/protected"});
+    expect(f.tabs.get(root)?.url).toBe(origin+"/login");
+    await workbench.auth.tick();
+    expect(await workbench.auth.progress(ticket.id,true)).toEqual({code:"account_marker_missing",verificationOriginPath:origin+"/protected"});
+    expect((await workbench.auth.find(ticket.id))?.status).toBe("pending");
     f.store.cancelHumanActionCard(ticket.cardId,"admin");
     f.tabs.delete(root);
     expect((await request("focus",{})).status).toBe(403);
@@ -449,6 +682,27 @@ test("native focus route accepts only a live card, selects its popup server-side
     expect(f.tabs.has(root)).toBe(false);
   } finally {
     await workbench.close();
+    f.store.close();
+  }
+});
+
+test("a registered homepage needs a visible authenticated marker to verify", async () => {
+  const f = fixture();
+  const auth = f.create();
+  try {
+    const spec = loginSpec({...f.base,mode:"web",entry:origin+"/login",match:{origin,pathPrefix:"/",selector:"#account"}},callback,true);
+    const ticket = await auth.start(spec);
+    await until(auth,ticket.id,"pending");
+    const id = (await auth.location(ticket.id)).tabId;
+    f.tabs.set(id,{id,url:origin+"/",title:"Public homepage"});
+    await auth.tick();
+    expect(await auth.progress(ticket.id,true)).toEqual({code:"account_marker_missing",verificationOriginPath:origin+"/"});
+    expect(f.applied).toHaveLength(0);
+    f.tabs.set(id,{...f.tabs.get(id)!,accountText:"Signed in"});
+    await until(auth,ticket.id,"applied");
+    expect(f.applied).toHaveLength(1);
+  } finally {
+    await auth.close();
     f.store.close();
   }
 });

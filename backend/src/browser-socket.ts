@@ -1,6 +1,7 @@
 import { randomUuid, type Clock } from "./legacy/foundation";
 import type { ManagedBrowser } from "./managed-browser";
 import type { BrowserAuthorizations, BrowserAuthorizationStatus } from "./browser-authorization";
+import type { WebVerificationProgress } from "./browser-authorization-status";
 import type { BrowserTab } from "./managed-browser";
 
 export const workbenchSocketPath = /^\/api\/(?:v1|async)\/browser\/socket$/;
@@ -17,9 +18,10 @@ export type AuthorizationWorkbench = {
   expiresAt: number;
   current(): Promise<boolean>;
   tabs(): Promise<BrowserTab[]>;
+  progress?(): Promise<{ verification?: WebVerificationProgress; canOpenVerification?: boolean }>;
 };
 type TicketAccess = { command: Command; scope?: AuthorizationWorkbench } | { readAuthorization: ReadAuthorization };
-type BrowserViewer = Pick<WorkbenchViewer, "open" | "receive" | "refresh" | "close"> & { refreshAuthorization?(): void };
+type BrowserViewer = Pick<WorkbenchViewer, "open" | "receive" | "refresh" | "close"> & { readonly authorizationId?:string; refreshAuthorization?(): void };
 export type ViewerSocket = {
   data: {viewer: BrowserViewer};
   send(data: string | Uint8Array, compress?: boolean): number;
@@ -72,6 +74,9 @@ export class WorkbenchSockets {
     this.viewers.add(viewer);
   }
   changed() { for (const viewer of this.viewers) viewer.refresh(); }
+  finishAuthorization(id:string) {
+    for (const viewer of this.viewers) if (viewer.authorizationId===id) viewer.close(true);
+  }
   close() {
     this.stopped=true;
     this.unsubscribe();
@@ -144,6 +149,7 @@ export class WorkbenchViewer {
   private pressure?: (slow:boolean)=>void;
   private readonly leases = new Map<string,string>();
   private sequence = Promise.resolve();
+  get authorizationId() { return this.scope?.id; }
   private scopeDeadline?: ReturnType<typeof setTimeout>;
   private awaitingScope = false;
   private tabs = new Set<string>();
@@ -205,7 +211,9 @@ export class WorkbenchViewer {
           if (this.view && !this.tabs.has(this.view.tab)) this.resetPreview();
           this.awaitingScope = this.dirty;
           workspace = {tabs, defaultAccountId: scope.accountId};
-          location = {id:scope.id, accountId:scope.accountId, tabId:tabs.at(-1)?.id ?? "", status:"pending", detail:"", canEnterCode:false};
+          const progress = await scope.progress?.();
+          location = {id:scope.id, accountId:scope.accountId, tabId:tabs.at(-1)?.id ?? "", status:"pending",
+            detail:progress?.verification?.code ?? "", canEnterCode:false, ...progress};
           const active = tabs.find(tab => tab.id === this.view?.tab);
           if (active && this.viewOrigin !== undefined && this.viewOrigin !== active.url) {
             this.viewRevision++;

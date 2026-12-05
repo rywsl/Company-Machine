@@ -283,6 +283,48 @@ test("scoped authorization preview survives an unbounded web deadline and fences
 
 const installedChrome = process.env.MAO_TEST_CHROME;
 if (installedChrome && existsSync(installedChrome)) {
+  test("real Chrome closes only authorization tabs even when a site confirmation is pending", {timeout:25_000}, async () => {
+    const root = mkdtempSync(join(tmpdir(),"mao-browser-cancel-"));
+    const browser = new ManagedBrowser({root,executable:installedChrome,allowLoopback:true});
+    let confirmed = 0;
+    const site = Bun.serve({port:0,hostname:"127.0.0.1",fetch(request) {
+      switch (new URL(request.url).pathname) {
+        case "/login": return html(`<button id="popup" onclick="window.open('/popup','fixture-popup')">Open</button>`);
+        case "/popup": return html(`<button id="confirm" onclick="if (confirm('Confirm a fixture action?')) fetch('/confirm')">Confirm</button>`);
+        case "/confirm": confirmed++; return new Response("ok");
+        default: return html('<p id="unrelated">Signed in</p>');
+      }
+    }});
+    const origin = site.url.origin;
+    const actor = {kind:"agent" as const,id:"fixture-operator",origins:[origin]};
+    try {
+      await enable(browser);
+      const account = browser.createAccount({name:"Cancellation fixture"});
+      const unrelated = await browser.openTab(account.id,origin+"/account");
+      const login = await browser.openTab(account.id,origin+"/login","test-authorization");
+      const lease = await browser.claim(account.id,login.id,actor);
+      await browser.perform(account.id,login.id,lease.token,{type:"waitFor",selector:"#popup"});
+      await browser.perform(account.id,login.id,lease.token,{type:"click",selector:"#popup"});
+      const popup = (await browser.tabs(account.id)).find(tab => tab.openerId === login.id)!;
+      expect(popup).toBeDefined();
+      await browser.watchAuthorizationDialog(account.id,popup.id);
+      const popupLease = await browser.claim(account.id,popup.id,actor);
+      await browser.perform(account.id,popup.id,popupLease.token,{type:"waitFor",selector:"#confirm"});
+      const click = browser.perform(account.id,popup.id,popupLease.token,{type:"click",selector:"#confirm"}).catch(() => undefined);
+      for (let i = 0; i < 30 && !(await browser.currentDialog(account.id,popup.id)); i++) await pause(25);
+      expect((await browser.currentDialog(account.id,popup.id))?.type).toBe("confirm");
+      await browser.closeAuthorizationTabs(account.id,login.id,login.id);
+      await click;
+      expect((await browser.tabs(account.id)).map(tab => tab.id)).toEqual([unrelated.id]);
+      expect((await browser.observe(account.id,unrelated.id,{origin,selector:"#unrelated"})).matches).toBe(true);
+      expect(confirmed).toBe(0);
+    } finally {
+      await browser.close();
+      site.stop();
+      rmSync(root,{recursive:true,force:true});
+    }
+  });
+
   test("real Chrome projects a shared login tab, isolates profiles and fences prior input owners", { timeout: 35_000 }, async () => {
     const root = mkdtempSync(join(tmpdir(), "mao-browser-real-"));
     const settings = { root, executable: installedChrome, allowLoopback: true };

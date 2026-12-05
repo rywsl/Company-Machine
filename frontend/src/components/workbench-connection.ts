@@ -1,8 +1,16 @@
 import { api } from "../api";
+import type { WebVerificationProgress } from "../../../backend/src/browser-authorization-status";
 
 export type Status = {enabled:boolean; showWorkbench:boolean; state:"disabled"|"starting"|"installing"|"ready"|"failed"; progress?:number; error?:string; version?:string};
 export type Tab = {accountId:string; id:string; title:string; url:string; openerId?:string};
-export type Location = {id:string; status:string; detail:string; accountId:string; tabId:string; userCode?:string; canEnterCode:boolean};
+export function verificationLabel(progress?:WebVerificationProgress) {
+  if (progress?.code==="no_verification_page") return "等待访问业务验证页";
+  if (progress?.code==="account_marker_missing") return "等待站点显示已登录内容";
+  if (progress?.code==="verifying") return "正在完成授权";
+  return "等待站点确认登录";
+}
+export type Location = {id:string; status:string; detail:string; accountId:string; tabId:string; userCode?:string; canEnterCode:boolean;
+  verification?:WebVerificationProgress; canOpenVerification?:boolean};
 export type BrowserDialog = {id:string;type:"alert"|"confirm"|"prompt"|"beforeunload";message:string;origin:string};
 export type Snapshot = {status:Status; workspace?:{tabs:Tab[]; defaultAccountId:string}; location?:Location;dialog?:BrowserDialog;viewRevision?:number};
 type View = {account:string;tab:string;width:number;height:number;scale:number};
@@ -20,9 +28,16 @@ export class WorkbenchConnection {
   private pending = new Map<number,{resolve:(data:any)=>void;reject:(error:Error)=>void}>();
   epoch = 0;
   get displayGeneration() { return this.generation; }
-  connect(workspace:boolean, authorization:string|undefined, state:(value:Snapshot|undefined)=>void, connectionStatus:(value:string)=>void) {
+  connect(workspace:boolean, authorization:string|undefined, state:(value:Snapshot|undefined)=>void, connectionStatus:(value:string)=>void, onFinished?:()=>void) {
     this.scoped=!!authorization;
     let active = true, timer = 0, delay = 400, warning = 0;
+    const checkFinished = async () => {
+      if (!authorization || !onFinished) return;
+      try {
+        const location = await api<{status:string}>("/api/v1/browser/authorizations/"+encodeURIComponent(authorization));
+        if (active && (location.status==="cancelled" || location.status==="applied")) onFinished();
+      } catch { /* The caller may have lost project access. */ }
+    };
     const run = async () => {
       try {
         const path=authorization ? "/api/v1/browser/authorizations/"+encodeURIComponent(authorization)+"/workbench-ticket" : "/api/v1/browser/socket-ticket";
@@ -66,14 +81,14 @@ export class WorkbenchConnection {
         ws.onclose = event => {
           if (!active || this.socket !== ws) return;
           this.disconnect();
-          if (authorization && event.code===1008) { state(undefined); clearTimeout(warning); connectionStatus("授权页面已关闭，请返回看板查看当前状态"); return; }
+          if (authorization && event.code===1008) { state(undefined); clearTimeout(warning); connectionStatus("授权页面已关闭，请返回看板查看当前状态"); void checkFinished(); return; }
           retry();
         };
       } catch (error) {
         if (!active) return;
         if (error && typeof error === "object" && "status" in error && [401,403,404,409,410].includes(Number(error.status))) {
           state(undefined); clearTimeout(warning);
-          connectionStatus(authorization ? "当前授权页面不可用，请返回看板查看事项" : "当前身份无法访问工作台"); return;
+          connectionStatus(authorization ? "当前授权页面不可用，请返回看板查看事项" : "当前身份无法访问工作台"); void checkFinished(); return;
         }
         retry();
       }

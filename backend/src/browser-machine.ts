@@ -1,6 +1,7 @@
 import { canonicalBytes, digestBytes, randomUuid, SystemClock, type Clock } from "./legacy/foundation";
 import { FactoryError } from "./legacy/errors";
 import type { LoginSpec } from "./browser-authorization";
+import { relatedAuthorizationTabs, verificationPage, webBusinessOrigin, webVerificationMatch, type WebLoginMatch } from "./browser-verification";
 import type { AttemptBrowserVision } from "./browser-vision";
 import type { BrowserAction, BrowserCondition, ManagedBrowser } from "./managed-browser";
 import type { BusinessUnit } from "./models";
@@ -27,7 +28,7 @@ type Step =
 type Recipe = { steps: Step[]; verify: BrowserCondition };
 type Definition = { accountId: string; entryUrl: string; access: "system" | "factory"; usage?: string };
 type Publication = Definition & { projectId: string; name: string; recipe?: Recipe };
-type Browser = Pick<ManagedBrowser, "hasAccount" | "openTab" | "incarnation" | "claim" | "release" | "perform" | "observe"> & Partial<Pick<ManagedBrowser,"visualSource">>;
+type Browser = Pick<ManagedBrowser, "hasAccount" | "openTab" | "incarnation" | "claim" | "release" | "perform" | "observe" | "tabs" | "subscribe" | "watchLogin"> & Partial<Pick<ManagedBrowser,"visualSource">>;
 type Context = {
   machine: BusinessUnit;
   vision?: AttemptBrowserVision;
@@ -43,7 +44,7 @@ type CallState = {
 };
 type CallRow = { revision: number; digest: string; state: string };
 type RecipeRow = { id: string; parent_id: string | null; recipe: string };
-type SessionRow = { id: string; config: string; tab_id: string };
+type SessionRow = { id: string; config: string; tab_id: string; manually_confirmed: number };
 
 const identifier = /^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,191}$/;
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
@@ -151,20 +152,83 @@ export class BrowserMachineRuntime {
 
   hasAccount(id: string) { return this.browser.hasAccount(id); }
 
-  /** The durable grant authorizes the verified tab and its registered business site. */
+  /** The durable grant authorizes the confirmed tab and its registered business site. */
   private sessions(caller: Context["caller"]) {
     const field = (key: "signalId" | "projectId" | "name" | "accountId" | "mode") => this.db.dialect === "postgres"
       ? `ticket.config::jsonb ->> '${key}'` : this.db.dialect === "mysql"
         ? `JSON_UNQUOTE(JSON_EXTRACT(ticket.config,'$.${key}'))` : `json_extract(ticket.config,'$.${key}')`;
+    const cardKey = this.db.dialect === "mysql" ? "CONCAT('browser-auth:',ticket.id)" : "('browser-auth:' || ticket.id)";
     return {
-      sql: `SELECT ticket.id,ticket.config,ticket.tab_id FROM browser_authorizations AS ticket
+      sql: `SELECT ticket.id,ticket.config,ticket.tab_id,
+        CASE WHEN ticket.detail='confirmed-by-admin' OR EXISTS (
+          SELECT 1 FROM human_action_cards AS card WHERE card.source_ref=ticket.id
+            AND card.project_id=${field("projectId")} AND card.idempotency_key=${cardKey}
+            AND card.kind='browser_authorization' AND card.status='applied' AND card.answered_by='admin'
+        ) THEN 1 ELSE 0 END AS manually_confirmed
+        FROM browser_authorizations AS ticket
         JOIN operator_foreman_signals AS signal ON signal.id=${field("signalId")} AND signal.project_id=${field("projectId")}
         JOIN business_resource_grants AS grant_row ON grant_row.unit_id=signal.unit_id AND grant_row.kind='browser_account'
           AND grant_row.binding_name=${field("name")} AND grant_row.resource_id=${field("accountId")} AND grant_row.revoked_at IS NULL
-        WHERE signal.unit_id=? AND signal.business_system_id=? AND ticket.status IN ('verified','applied')
+        WHERE signal.unit_id=? AND signal.business_system_id=? AND ticket.status IN ('finishing','applied')
           AND ticket.tab_id<>'' AND ${field("mode")}='web'`,
       parameters: [caller.unitId, caller.businessSystemId],
     };
+  }
+
+  private async hasRestoredLoginMarker(accountId: string, tabId: string, match: WebLoginMatch,
+    deadline: number, check: () => Promise<void>): Promise<boolean> {
+    let wake: (() => void) | undefined;
+    let changed = false;
+    const unsubscribe = this.browser.subscribe(kind => {
+      if (kind !== "document" && kind !== "tabs" && kind !== "access") return;
+      changed = true;
+      wake?.();
+    });
+    try {
+      let watching = false;
+      while (true) {
+        changed = false;
+        await check();
+        const page = await this.browser.observe(accountId,tabId,match);
+        const onVerificationPage = verificationPage(page.url,match);
+        if (onVerificationPage && page.matches) return true;
+        const remaining = (deadline - this.clock.monotonic()) * 1000;
+        if ((!onVerificationPage && page.url !== "about:blank") || remaining <= 0) return false;
+        if (!watching) {
+          await this.browser.watchLogin(accountId,tabId,match);
+          watching = true;
+          continue;
+        }
+        if (!changed) await new Promise<void>(resolve => {
+          const timer = setTimeout(resolve,Math.min(remaining,250));
+          wake = () => { clearTimeout(timer); resolve(); };
+        });
+        wake = undefined;
+      }
+    } finally { unsubscribe(); }
+  }
+
+  private async recoverSessionTab(row: SessionRow, spec: LoginSpec, check: () => Promise<void>): Promise<string | undefined> {
+    const match = webVerificationMatch(spec);
+    if (!match) return;
+    const tabs = relatedAuthorizationTabs(await this.browser.tabs(spec.accountId),row.id);
+    const deadline = this.clock.monotonic() + 3;
+    for (const tab of tabs.reverse()) {
+      if (tab.id === row.tab_id || !verificationPage(tab.url,match)) continue;
+      await check();
+      try {
+        await this.browser.openTab(spec.accountId,undefined,tab.id,true);
+        if (!await this.hasRestoredLoginMarker(spec.accountId,tab.id,match,deadline,check)) continue;
+      } catch (error) {
+        if ((error as {code?:string}).code === "BROWSER_TAB_MISSING") continue;
+        throw error;
+      }
+      await check();
+      const updated = await this.db.query(`UPDATE browser_authorizations SET tab_id=? WHERE id=? AND tab_id=? AND config=?
+        AND status IN ('verified','finishing','applied')`).run(tab.id,row.id,row.tab_id,row.config);
+      if (updated.changes) return tab.id;
+      return;
+    }
   }
 
   async operatorSession(op: string, args: Record<string, unknown>, caller: Context["caller"], active: () => Promise<boolean>, vision?:AttemptBrowserVision) {
@@ -177,7 +241,8 @@ export class BrowserMachineRuntime {
       const rows = await this.db.query<SessionRow>(sql + " AND ticket.id>? ORDER BY ticket.id LIMIT 51").all(...parameters, after);
       const items = rows.slice(0, 50).flatMap((row) => {
         const spec = JSON.parse(row.config) as LoginSpec;
-        return spec.match && this.browser.hasAccount(spec.accountId) ? [{ id: row.id, name: spec.name, origin: spec.match.origin }] : [];
+        const origin = Number(row.manually_confirmed) === 1 ? webBusinessOrigin(spec) : spec.match?.origin;
+        return origin && this.browser.hasAccount(spec.accountId) ? [{ id: row.id, name: spec.name, origin }] : [];
       });
       if (!await active()) throw unavailable();
       return { items, nextCursor: rows.length > 50 ? rows[49].id : null };
@@ -188,17 +253,32 @@ export class BrowserMachineRuntime {
     const row = await find();
     if (!row) throw unavailable();
     const spec = JSON.parse(row.config) as LoginSpec;
-    const origin = spec.match?.origin;
+    const manuallyConfirmed = Number(row.manually_confirmed) === 1;
+    const origin = manuallyConfirmed ? webBusinessOrigin(spec) : spec.match?.origin;
     if (!origin || !this.browser.hasAccount(spec.accountId)) throw unavailable();
 
     const { accountId } = spec;
-    const tabId = row.tab_id;
+    let tabId = row.tab_id;
     const check = async () => {
       const current = await find();
-      if (!await active() || current?.tab_id !== tabId || current.config !== row.config) throw unavailable();
+      if (!await active() || current?.tab_id !== tabId || current.config !== row.config ||
+        Number(current.manually_confirmed) !== Number(row.manually_confirmed)) throw unavailable();
     };
     await check();
-    await this.browser.openTab(accountId, undefined, tabId, true);
+    let onGrantedOrigin = false;
+    try {
+      const tab = await this.browser.openTab(accountId,undefined,tabId,true);
+      onGrantedOrigin = new URL(tab.url).origin === origin;
+    } catch (error) {
+      if ((error as {code?:string}).code !== "BROWSER_TAB_MISSING") throw error;
+    }
+    if (!onGrantedOrigin) {
+      if (manuallyConfirmed) throw unavailable();
+      const verified = await this.recoverSessionTab(row,spec,check);
+      if (!verified) throw unavailable();
+      tabId = verified;
+    }
+    await check();
     if (op === "browser.session.watch" || op === "browser.session.observe" && args.screenshot === true) {
       if (!vision || !this.browser.visualSource) throw unavailable();
       const source=await this.browser.visualSource(accountId,tabId,origin,async()=>{await check();return true;});
