@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
-import { WorkbenchConnection, type Snapshot, type Tab, type Status } from "./workbench-connection";
+import { WorkbenchConnection, type BrowserDialog, type Snapshot, type Tab, type Status } from "./workbench-connection";
 import { displayChromeFrame } from "./chrome-projection";
 import "./browser-workbench.css";
 
@@ -49,11 +49,11 @@ function BrowserSettingControl({connection}:{connection:ReturnType<typeof useWor
     </div>}
   </>;
 }
-export function BrowserCardAction({id, needsSettings = false}:{id:string; needsSettings?:boolean}) {
+export function BrowserCardAction({id, disabled, secondary}:{id:string; disabled:boolean; secondary:boolean}) {
   const open = useContext(BrowserNavigation);
-  const status = useContext(BrowserPreferences)?.status;
-  if (!status || (status.enabled && !status.showWorkbench && !needsSettings)) return null;
-  return <button type="button" className="secondary-button" onClick={() => open(id)}><MonitorIcon/> {status.enabled && status.showWorkbench ? "在工作台查看原页" : "打开浏览器设置"}</button>;
+  return <button type="button" className="auth-open-site" data-secondary={secondary} onClick={() => open(disabled ? undefined : id)}>
+    {disabled ? "打开浏览器设置" : "在 MAO 浏览器中继续"}<MonitorIcon/>
+  </button>;
 }
 type Workspace = { tabs: Tab[]; defaultAccountId: string };
 const tabsPath = (account: string) => "/accounts/" + encodeURIComponent(account) + "/tabs";
@@ -79,18 +79,19 @@ function useTabInput(onError: (message: string) => void, link:WorkbenchConnectio
   const act = useCallback((path: string, action: string, payload: Record<string, unknown>, hold = false) => {
     clearTimeout(releaseTimer.current);
     const epoch=link.epoch;
+    const generation=link.displayGeneration;
     const run = queue.current.then(async () => {
       if (!mounted.current || epoch !== link.epoch) throw Error("连接已改变，请检查页面后重试");
       clearTimeout(releaseTimer.current);
       if (lease.current?.path !== path || lease.current.epoch !== epoch) {
         await release();
         if (epoch !== link.epoch) throw Error("连接已改变，请检查页面后重试");
-        const result = await write<{token: string}>(path + "/claim", {clientId: client.current, takeover: true});
+        const result = await write<{token: string}>(path + "/claim", {clientId: client.current, takeover: true},generation);
         if (epoch !== link.epoch) throw Error("连接已改变，请检查页面后重试");
         lease.current = {path, token: result.token,epoch};
       }
       try {
-        await write(path + "/" + action, {...payload, token: lease.current.token});
+        await write(path + "/" + action, {...payload, token: lease.current.token},generation);
       } catch (e) {
         await release();
         throw e;
@@ -186,16 +187,38 @@ function BrowserViewport({path,act,onError,link,tab}:{path:string;act:ReturnType
   </div>;
 }
 
+function RemoteDialog({dialog,respond}:{dialog:BrowserDialog; respond:(accept:boolean,text?:string)=>Promise<void>}) {
+  const [text,setText]=useState("");
+  const [busy,setBusy]=useState(false);
+  const [error,setError]=useState("");
+  const answer=async(accept:boolean)=>{
+    if (busy) return;
+    setBusy(true);
+    try { await respond(accept,dialog.type==="prompt" && accept ? text : undefined); }
+    catch { setError("对话框状态已改变，请检查当前页面"); }
+    finally { setText(""); setBusy(false); }
+  };
+  return <div className="browser-dialog-backdrop"><section className="browser-js-dialog" role="alertdialog" aria-modal="true" aria-label="网站对话框">
+    <strong>{dialog.origin || "网站对话框"}</strong>
+    <p>{dialog.message || (dialog.type==="beforeunload" ? "离开当前页面？" : "网站请求确认")}</p>
+    {dialog.type==="prompt" && <input autoFocus aria-label="回应网站对话框" autoComplete="off" maxLength={4096} value={text} onChange={e=>setText(e.target.value)}/>}
+    {error && <small role="alert">{error}</small>}
+    <div>{dialog.type!=="alert" && <button type="button" disabled={busy} onClick={()=>void answer(false)}>取消</button>}
+      <button type="button" className="primary-button" disabled={busy} onClick={()=>void answer(true)}>确定</button></div>
+  </section></div>;
+}
+
 export function ChromeWorkbench({authorizationId,onClose}:{authorizationId?:string;onClose:()=>void}) {
   const connection=useWorkbench(true,authorizationId);
   const {status,error,setError,network,snapshot,link}=connection;
   const write=link.command;
-  const [workspace,setWorkspace]=useState<Workspace>({tabs:[],defaultAccountId:"workspace-default"});
+  const [fullWorkspace,setWorkspace]=useState<Workspace>({tabs:[],defaultAccountId:"workspace-default"});
+  const workspace=authorizationId ? snapshot?.workspace ?? {tabs:[],defaultAccountId:""} : fullWorkspace;
   const [selected,setSelected]=useState("");
   const location=snapshot?.location;
-  const [address,setAddress]=useState(""), [otp,setOtp]=useState("");
+  const [address,setAddress]=useState("");
   const input=useRef<HTMLInputElement>(null);
-  const {act,release}=useTabInput(setError,link);
+  const {act}=useTabInput(setError,link);
   const active=workspace.tabs.find(t=>tabPath(t)===selected) || workspace.tabs[0];
   const activePath=active ? tabPath(active) : "";
   const account=active?.accountId || location?.accountId || workspace.defaultAccountId;
@@ -224,27 +247,26 @@ export function ChromeWorkbench({authorizationId,onClose}:{authorizationId?:stri
   };
   const guarded=(call:()=>Promise<unknown>)=>{setError("");void call().catch(e=>setError(message(e)));};
   return <section className="page browser-page" aria-label="浏览器工作台">
-    <header className="browser-titlebar"><button className="browser-back" aria-label="返回上一工作区" title="返回上一工作区" onClick={onClose}>‹</button><MonitorIcon/><h1>浏览器工作台</h1></header>
-    {status && status.state!=="ready" && <section className="panel"><BrowserSettingControl connection={connection}/></section>}
+    <header className="browser-titlebar"><button className="browser-back" aria-label="返回上一工作区" title="返回上一工作区" onClick={onClose}>‹</button><MonitorIcon/><h1>{authorizationId ? "MAO 浏览器 · 授权页面" : "浏览器工作台"}</h1></header>
+    {!authorizationId && status && status.state!=="ready" && <section className="panel"><BrowserSettingControl connection={connection}/></section>}
     {location && <div className="browser-auth-strip" role="status"><strong>浏览器授权</strong>
       <span>{location.detail || (location.status==="applied"?"已授权":location.status==="verified"?"已验证，正在恢复任务":"等待账号验证")}</span>
       {location.userCode && <code>{location.userCode}</code>}
-      {location.canEnterCode && <form onSubmit={e=>{e.preventDefault();guarded(async()=>{await release();await write("/authorizations/"+location.id+"/code",{value:otp});setOtp("");});}}>
-        <input type="password" autoComplete="one-time-code" aria-label="一次性验证码" placeholder="一次性验证码" value={otp} onChange={e=>setOtp(e.target.value)}/><button>提交</button></form>}
     </div>}
     {(error || network) && <p role="alert" className="browser-error">{error || network}</p>}
     {status?.state==="ready" && <section className="browser-window">
       <div className="browser-tabs" role="tablist" aria-label="浏览器标签页">
         {workspace.tabs.map(t=>{
           const path=tabPath(t), title=t.title || (t.url==="about:blank" ? "新标签页" : t.url) || "新标签页";
-          return <div className="browser-tab" data-active={activePath===path} key={path} onAuxClick={e=>{if(e.button===1){e.preventDefault();guarded(()=>close(t));}}}>
+          return <div className="browser-tab" data-active={activePath===path} key={path} onAuxClick={e=>{if(!authorizationId && e.button===1){e.preventDefault();guarded(()=>close(t));}}}>
             <button role="tab" className="browser-tab-select" aria-selected={activePath===path} title={title} onClick={()=>setSelected(path)}
-              onKeyDown={e=>{if(e.key==="Delete"){e.preventDefault();guarded(()=>close(t));}}}><span className="browser-globe" aria-hidden="true"/><span>{title}</span></button>
-            <button className="browser-tab-close" aria-label={"关闭标签页 "+title} title="关闭标签页" onClick={()=>guarded(()=>close(t))}>×</button>
+              onKeyDown={e=>{if(!authorizationId && e.key==="Delete"){e.preventDefault();guarded(()=>close(t));}}}><span className="browser-globe" aria-hidden="true"/><span>{title}</span></button>
+            {!authorizationId && <button className="browser-tab-close" aria-label={"关闭标签页 "+title} title="关闭标签页" onClick={()=>guarded(()=>close(t))}>×</button>}
           </div>;
         })}
-        <button className="browser-tab-add" aria-label="新建标签页" title="新建标签页" onClick={()=>guarded(()=>create())}>＋</button>
+        {!authorizationId && <button className="browser-tab-add" aria-label="新建标签页" title="新建标签页" onClick={()=>guarded(()=>create())}>＋</button>}
       </div>
+      {authorizationId ? <div className="browser-toolbar"><div className="browser-omnibox auth-origin"><span aria-hidden="true" className="browser-globe"/><bdi>{url}</bdi></div></div> :
       <form className="browser-toolbar" onSubmit={e=>{e.preventDefault();guarded(async()=>{
         const raw=address.trim(); if (!raw) return;
         const next=/^[a-z][a-z0-9+.-]*:\/\//i.test(raw) || raw==="about:blank" ? raw : "https://"+raw;
@@ -253,8 +275,11 @@ export function ChromeWorkbench({authorizationId,onClose}:{authorizationId?:stri
         <div className="browser-omnibox"><span aria-hidden="true" className="browser-globe"/><input ref={input} aria-label="网页地址" placeholder="输入网址" autoCapitalize="off" autoComplete="off" spellCheck={false} value={address}
           onChange={e=>setAddress(e.target.value)} onFocus={e=>e.target.select()}/>
           <button type="submit" aria-label="前往" title="前往" disabled={!address.trim()}>→</button></div>
-      </form>
-      {active && activePath ? <BrowserViewport key={activePath} path={activePath} tab={active} act={act} onError={setError} link={link}/> : <div className="browser-empty"/>}
+      </form>}
+      {active && activePath ? <BrowserViewport key={activePath + "/" + (snapshot?.viewRevision ?? 0)} path={activePath} tab={active} act={act} onError={setError} link={link}/> : <div className="browser-empty"/>}
+      {authorizationId && activePath && snapshot?.dialog && <RemoteDialog key={snapshot.dialog.id} dialog={snapshot.dialog} respond={async(accept,promptText)=>{
+        await write(activePath+"/dialog",{dialogId:snapshot.dialog!.id,accept,promptText});
+      }}/>}
     </section>}
   </section>;
 }

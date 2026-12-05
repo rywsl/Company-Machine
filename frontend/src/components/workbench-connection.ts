@@ -3,7 +3,8 @@ import { api } from "../api";
 export type Status = {enabled:boolean; showWorkbench:boolean; state:"disabled"|"starting"|"installing"|"ready"|"failed"; progress?:number; error?:string; version?:string};
 export type Tab = {accountId:string; id:string; title:string; url:string; openerId?:string};
 export type Location = {id:string; status:string; detail:string; accountId:string; tabId:string; userCode?:string; canEnterCode:boolean};
-export type Snapshot = {status:Status; workspace?:{tabs:Tab[]; defaultAccountId:string}; location?:Location};
+export type BrowserDialog = {id:string;type:"alert"|"confirm"|"prompt"|"beforeunload";message:string;origin:string};
+export type Snapshot = {status:Status; workspace?:{tabs:Tab[]; defaultAccountId:string}; location?:Location;dialog?:BrowserDialog;viewRevision?:number};
 type View = {account:string;tab:string;width:number;height:number;scale:number};
 type FrameSink = (image:ArrayBuffer,ack:()=>void) => void;
 const disconnected = () => Error("工作台连接中断，请检查操作结果");
@@ -12,14 +13,18 @@ export class WorkbenchConnection {
   private socket?: WebSocket;
   private view?: {params:View; receive:FrameSink};
   private generation = 0;
+  private scoped = false;
   private id = 0;
   private pending = new Map<number,{resolve:(data:any)=>void;reject:(error:Error)=>void}>();
   epoch = 0;
-  connect(workspace:boolean, authorization:string|undefined, state:(value:Snapshot)=>void, connectionStatus:(value:string)=>void) {
+  get displayGeneration() { return this.generation; }
+  connect(workspace:boolean, authorization:string|undefined, state:(value:Snapshot|undefined)=>void, connectionStatus:(value:string)=>void) {
+    this.scoped=!!authorization;
     let active = true, timer = 0, delay = 400, warning = 0;
     const run = async () => {
       try {
-        const {ticket} = await api<{ticket:string}>("/api/v1/browser/socket-ticket",{method:"POST",headers:{"content-type":"application/json"},body:"{}"});
+        const path=authorization ? "/api/v1/browser/authorizations/"+encodeURIComponent(authorization)+"/workbench-ticket" : "/api/v1/browser/socket-ticket";
+        const {ticket} = await api<{ticket:string}>(path,{method:"POST",headers:{"content-type":"application/json"},body:"{}"});
         if (!active) return;
         const url = new URL("/api/v1/browser/socket",window.location.href);
         url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
@@ -48,11 +53,18 @@ export class WorkbenchConnection {
             if (m.ok) pending?.resolve(m.result); else pending?.reject(Error(m.result?.error ?? "操作未完成"));
           }
         };
-        ws.onclose = () => { if (active && this.socket === ws) { this.disconnect(); retry(); } };
+        ws.onclose = event => {
+          if (!active || this.socket !== ws) return;
+          this.disconnect();
+          if (authorization) state(undefined);
+          if (authorization && event.code===1008) { clearTimeout(warning); connectionStatus("授权页面已关闭，请返回看板查看当前状态"); return; }
+          retry();
+        };
       } catch (error) {
         if (!active) return;
-        if (error && typeof error === "object" && "status" in error && [401,403].includes(Number(error.status))) {
-          connectionStatus("当前身份无法访问工作台"); return;
+        if (error && typeof error === "object" && "status" in error && [401,403,404,409,410].includes(Number(error.status))) {
+          state(undefined); clearTimeout(warning);
+          connectionStatus(authorization ? "当前授权页面不可用，请返回看板查看事项" : "当前身份无法访问工作台"); return;
         }
         retry();
       }
@@ -73,13 +85,13 @@ export class WorkbenchConnection {
     for (const pending of this.pending.values()) pending.reject(disconnected());
     this.pending.clear();
   }
-  command = <T,>(path:string,body:unknown = {}):Promise<T> => {
+  command = <T,>(path:string,body:unknown = {},generation=this.generation):Promise<T> => {
     const ws = this.socket;
     if (ws?.readyState !== WebSocket.OPEN) return Promise.reject(disconnected());
     const id=++this.id;
     return new Promise((resolve,reject) => {
       this.pending.set(id,{resolve,reject});
-      try { ws.send(JSON.stringify({type:"command",id,path,body})); }
+      try { ws.send(JSON.stringify({type:"command",id,path,body,...(this.scoped && {generation})})); }
       catch { this.pending.delete(id); reject(disconnected()); }
     });
   };

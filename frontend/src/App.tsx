@@ -4387,8 +4387,8 @@ export function App(): ReactElement {
   const browserPreferences = useBrowserPreferences();
   const showBrowserWorkbench = !!(browserPreferences.status?.enabled && browserPreferences.status.showWorkbench);
   useEffect(() => {
-    if (page === "browser" && browserPreferences.status && !showBrowserWorkbench) setPage(priorPage.current);
-  }, [page, browserPreferences.status, showBrowserWorkbench]);
+    if (page === "browser" && browserPreferences.status && !(browserAuthorization ? browserPreferences.status.enabled : showBrowserWorkbench)) setPage(priorPage.current);
+  }, [page, browserPreferences.status, showBrowserWorkbench, browserAuthorization]);
   const [talk, setTalk] = useState<TalkMessage[]>([]);
   const [references, setReferences] = useState<ContextReference[]>([]);
   const [settingsSection, setSettingsSection] = useState<string>();
@@ -5167,7 +5167,7 @@ export function App(): ReactElement {
   };
 
   const openBrowser = (id?:string) => {
-    if (!showBrowserWorkbench) { navigate("settings"); return; }
+    if (!id && !showBrowserWorkbench) { navigate("settings"); return; }
     if (page !== "browser") priorPage.current = page;
     setBrowserAuthorization(id); setPage("browser"); setForemanOpen(false);
     if (activeActionCardId) dismissedActionCards.current.add(activeActionCardId);
@@ -5213,7 +5213,7 @@ export function App(): ReactElement {
         onToggleForeman={() => setForemanOpen((value) => !value)}
       />
       <main className={`app-main ${page === "compose" ? "app-main-compose" : ""}`}>
-        {page === "browser" && showBrowserWorkbench && <ChromeWorkbench key={browserAuthorization} authorizationId={browserAuthorization} onClose={()=>navigate(priorPage.current)} />}
+        {page === "browser" && (showBrowserWorkbench || browserAuthorization) && <ChromeWorkbench key={browserAuthorization} authorizationId={browserAuthorization} onClose={()=>navigate(priorPage.current)} />}
         {page === "compose" && scope === "workarea" && activeGraph && workareaLoadError && (
           <ErrorBanner message={workareaLoadError} onDismiss={() => setWorkareaLoadError("")} />
         )}

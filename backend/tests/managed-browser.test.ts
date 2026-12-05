@@ -88,6 +88,22 @@ test("workbench socket tickets are origin-bound, short lived and consumed once",
   } finally {sockets.close();await chrome.close();rmSync(root,{recursive:true,force:true});}
 });
 
+test("TLS-terminating proxies can present tickets only from the configured public origin", () => {
+  const upstream="http://127.0.0.1:3000";
+  const origin="https://mao.example";
+  const chrome={subscribe:()=>()=>{}} as unknown as ManagedBrowser;
+  const sockets=new WorkbenchSockets(chrome,{} as BrowserAuthorizations,new FakeClock(),()=>false,origin);
+  const ticket=sockets.ticket(origin,async()=>Response.json({}))!.ticket;
+  const connect=(requestOrigin:string)=>sockets.upgrade(new Request(upstream+"/api/v1/browser/socket",{
+    headers:{origin:requestOrigin,"sec-websocket-protocol":"mao.browser.v1,"+ticket},
+  }),{upgrade:()=>true});
+  try {
+    expect(connect("https://elsewhere.example")?.status).toBe(403);
+    expect(connect(origin)).toBeUndefined();
+    expect(connect(origin)?.status).toBe(403);
+  } finally {sockets.close();}
+});
+
 test("the full workbench setting is independently persisted and suspends HTTP projection", async () => {
   const store = new SqliteStore(":memory:",":memory:");
   const origin = "http://localhost:8000";
@@ -188,6 +204,78 @@ test("a WebSocket cannot start a full projection while hidden or continue one af
     expect(frames()).toHaveLength(1);
     expect(state()).toMatchObject({status:{showWorkbench:false}});
     expect(state().workspace).toBeUndefined();
+  } finally {
+    viewer.close();
+  }
+});
+
+test("scoped authorization preview survives an unbounded web deadline and fences input and revocation", async () => {
+  let active = true;
+  const clock = new FakeClock();
+  let origin = "https://example.test";
+  const calls: string[] = [];
+  let preview: { signal: AbortSignal; frame(image: Uint8Array): void } | undefined;
+  const chrome = {
+    status: () => ({enabled:true,state:"ready"}),
+    async currentDialog() {},
+    async beginAuthorizationProjection() { calls.push("private"); },
+    endAuthorizationProjection() { calls.push("public"); },
+    async subscribeFrames(_:string, __:string, ___:unknown, consumer:{frame(image:Uint8Array):void}, signal:AbortSignal) {
+      preview = {signal,frame:consumer.frame};
+      return {pressure() {}};
+    },
+  } as unknown as ManagedBrowser;
+  const authorizations = { returnNative() { calls.push("return-native"); } } as unknown as BrowserAuthorizations;
+  const scope = {
+    id:"auth-one", accountId:"account-one", expiresAt:Date.parse("9999-12-31T23:59:59.999Z"),
+    current:async () => active,
+    tabs:async () => [{id:"tab-one",title:"sensitive query title",url:origin+"/path?private=secret"}],
+  };
+  let closed: {code?:number; reason?:string} | undefined;
+  const wire: Array<string | Uint8Array> = [];
+  const viewer = new WorkbenchViewer(chrome,authorizations,async(path,_,guard) => {
+    if (guard && !await guard()) return Response.json({}, {status:403});
+    const action=path.split("/").at(-1)!;
+    calls.push(action);
+    return Response.json(action === "claim" ? {token:"lease-one"} : {ok:true});
+  },()=>{},clock,()=>false,scope);
+  const send = (message:unknown) => viewer.receive(JSON.stringify(message));
+  const states = () => wire.filter(value=>typeof value==="string").map(value=>JSON.parse(value)).filter(value=>value.type==="state");
+  const command = (id:number,op:string,generation:number,body:unknown) => send({
+    type:"command",id,generation,path:"/accounts/account-one/tabs/tab-one/"+op,body,
+  });
+  const view = (generation:number) => send({type:"view",account:"account-one",tab:"tab-one",generation,width:640,height:480,scale:1});
+  viewer.open({data:{viewer},send(value){wire.push(value);return 1;},close(code,reason){closed={code,reason};},getBufferedAmount:()=>0});
+  try {
+    await pause(12);
+    expect(closed).toBeUndefined();
+    expect(states().at(-1)?.workspace.tabs).toEqual([{id:"tab-one",accountId:"account-one",title:"授权页面",url:origin}]);
+    view(1);
+    await pause(12);
+    expect(calls).toEqual(["return-native","private"]);
+    command(1,"claim",1,{clientId:"fixture-client"});
+    await pause(4);
+    expect(calls).not.toContain("claim");
+    preview!.frame(new Uint8Array([9]));
+    await pause(4);
+    send({type:"ack",generation:1});
+    command(2,"claim",1,{clientId:"fixture-client"});
+    command(3,"input",1,{token:"lease-one",input:{type:"text",text:"fixture"}});
+    await pause(12);
+    expect(calls).toEqual(["return-native","private","claim","input"]);
+    origin = "https://popup.example.test";
+    viewer.refreshAuthorization();
+    await pause(12);
+    expect(states().at(-1)).toMatchObject({viewRevision:1,workspace:{tabs:[{url:origin}]}});
+    expect(preview!.signal.aborted).toBe(true);
+    expect(calls).toContain("release");
+    command(4,"input",1,{token:"lease-one",input:{type:"text",text:"stale"}});
+    await pause(4);
+    expect(calls.filter(call=>call==="input")).toHaveLength(1);
+    active=false;
+    viewer.refresh();
+    await pause(4);
+    expect(closed).toEqual({code:1008,reason:"authorization ended"});
   } finally {
     viewer.close();
   }
@@ -296,6 +384,20 @@ if (installedChrome && existsSync(installedChrome)) {
       const status = await browser.observe(a.id, tab.id, { origin, pathPrefix: "/dashboard", selector: "#signedIn", text: "已登录" });
       expect(status).toMatchObject({ url: origin + "/dashboard", matches: true });
       await expect(browser.perform(a.id, tab.id, resumed.token, { type: "navigate", url: "https://example.com/" })).rejects.toMatchObject({ code: "BROWSER_ORIGIN_NOT_GRANTED" });
+
+      const visual = await browser.visualSource(a.id, tab.id, origin, async () => true);
+      const privateView = new AbortController();
+      await browser.beginAuthorizationProjection(a.id, tab.id, "scoped-view", privateView.signal);
+      await expect(visual.check()).rejects.toMatchObject({code:"BROWSER_VISUAL_ACCESS_ENDED"});
+      await expect(browser.capture(a.id, tab.id)).rejects.toMatchObject({code:"BROWSER_VISUAL_ACCESS_ENDED"});
+      await expect(browser.claim(a.id, tab.id, owner)).rejects.toMatchObject({code:"BROWSER_VISUAL_ACCESS_ENDED"});
+      await expect(browser.perform(a.id, tab.id, resumed.token, {type:"snapshot"})).rejects.toMatchObject({code:"BROWSER_TAB_BUSY"});
+      expect((await browser.observe(a.id,tab.id,{origin,selector:"#signedIn"})).matches).toBe(true);
+      const scopedLease = await browser.claim(a.id,tab.id,{kind:"human",id:"scoped-owner"},true,"scoped-view");
+      await expect(browser.input(a.id,tab.id,scopedLease.token,{type:"text",text:"fixture"},async()=>false,"scoped-view"))
+        .rejects.toMatchObject({code:"BROWSER_TAB_BUSY"});
+      browser.endAuthorizationProjection(a.id,tab.id,"scoped-view");
+      await visual.check();
 
       const unrelated = await browser.openTab(b.id, origin + "/dashboard");
       const other = await browser.claim(b.id, unrelated.id, owner);

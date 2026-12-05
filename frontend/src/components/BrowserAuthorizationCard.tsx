@@ -84,14 +84,13 @@ export function BrowserAuthorizationCard({ authorizationId, cardStatus }: { auth
   const stage = settledCard ? cardStatus : status?.stage;
   const open = !settledCard && (cardStatus === "open" || cardStatus === "claimed") && (!stage || !terminal.has(stage));
   const code = stage === "waiting" && status?.mode === "device" ? status.userCode : undefined;
-  const perform = async (actionId?: string, returning = false) => {
+  const perform = async (actionId: string) => {
     if (runningAction) return;
-    setRunningAction(actionId ?? (returning ? "return" : "focus"));
+    setRunningAction(actionId);
     setActionError("");
     try {
-      const action = actionId ? "action" : returning ? "return" : "focus";
-      const path = `/api/v1/browser/authorizations/${encodeURIComponent(authorizationId)}/${action}`;
-      const body = actionId ? { actionId, revision: status?.revision } : {};
+      const path = `/api/v1/browser/authorizations/${encodeURIComponent(authorizationId)}/action`;
+      const body = { actionId, revision: status?.revision };
       await api(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
     } catch (reason) {
       setActionError(reason instanceof Error ? reason.message : "授权操作未完成");
@@ -109,7 +108,7 @@ export function BrowserAuthorizationCard({ authorizationId, cardStatus }: { auth
       </div>
       {status?.popup && <span className="auth-popup-label">授权弹窗</span>}
     </header>
-    {open && status?.dialog && <div className="auth-card-notice" role="status">请在 Chrome 中处理{dialogLabels[status.dialog]}</div>}
+    {open && status?.dialog && <div className="auth-card-notice" role="status">请在 MAO 浏览器中处理{dialogLabels[status.dialog]}</div>}
     {code && <div className="auth-device-code"><span>服务商设备码</span><code dir="ltr">{code}</code></div>}
     {(actionError || error) && <div className="auth-card-notice is-error" role="alert">{actionError || error}</div>}
     {surface.active && open && status && <>
@@ -122,18 +121,8 @@ export function BrowserAuthorizationCard({ authorizationId, cardStatus }: { auth
         </button>)}
       </div>}
       <div className="auth-card-navigation">
-        {(status.canFocus || status.canReopen) && <button type="button" className="auth-open-site" data-secondary={!!controls?.length}
-          disabled={!!runningAction} onClick={() => { void perform(); }}>
-          {runningAction === "focus" ? "正在打开 Chrome…" : status.canReopen ? "重新打开 Chrome 授权页面" : "在本机 Chrome 继续授权"}
-          <i className="auth-action-arrow is-external" aria-hidden="true" />
-        </button>}
-        {status.nativeFocused && <button type="button" className="auth-text-action" disabled={!!runningAction} onClick={() => { void perform(undefined, true); }}>
-          {runningAction === "return" ? "正在交还…" : "交还页面控制"}
-        </button>}
-        <BrowserCardAction id={authorizationId} needsSettings={status.canFocus === false && !status.canReopen} />
+        {(stage === "disabled" || status.canFocus !== undefined) && <BrowserCardAction id={authorizationId} disabled={stage === "disabled"} secondary={!!controls?.length} />}
       </div>
-      {status.canFocus === false && !status.canReopen && !status.nativeFocused && (stage === "waiting" || stage === "wrong_account") &&
-        <small className="auth-card-hint">当前环境无法打开本机 Chrome 窗口</small>}
     </>}
   </section>;
 }

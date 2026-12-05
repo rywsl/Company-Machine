@@ -1,7 +1,7 @@
 import { mkdir, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { FactoryError } from "./legacy/errors";
-import type { Clock } from "./legacy/foundation";
+import { randomUuid, type Clock } from "./legacy/foundation";
 
 type Command = {
   resolve(value: any): void;
@@ -11,6 +11,7 @@ type Command = {
 };
 export type ChromeTarget = { targetId: string; type: string; url: string; title: string; openerId?: string };
 export type ChromeDialogType = "alert" | "confirm" | "prompt" | "beforeunload";
+export type ChromeDialog = {id:string; type:ChromeDialogType; origin:string; message:string};
 
 const disconnected = () => new FactoryError("BROWSER_DISCONNECTED", "Chrome 会话已断开");
 const startupFailed = () => new FactoryError("BROWSER_START_FAILED", "无法启动 Chrome，请检查宿主运行环境");
@@ -28,7 +29,7 @@ export class ChromeSession {
 
   private readonly events = new Set<(method: string, params: Record<string, any>, session?: string) => void>();
   private readonly labels = new Map<string, string>();
-  private readonly dialogs = new Map<string, ChromeDialogType>();
+  private readonly dialogs = new Map<string, ChromeDialog>();
 
   static desktopAvailable(): boolean {
     if (process.platform === "win32") {
@@ -52,14 +53,18 @@ export class ChromeSession {
   }
 
   labelSession(session: string, tabId: string) { this.labels.set(session, tabId); }
-  dialog(tabId: string): ChromeDialogType | undefined { return this.dialogs.get(tabId); }
+  dialog(tabId: string): ChromeDialogType | undefined { return this.dialogs.get(tabId)?.type; }
+  dialogInfo(tabId: string): ChromeDialog | undefined { return this.dialogs.get(tabId); }
   clearDialog(tabId: string): void { this.dialogs.delete(tabId); }
 
-  private handleDialog(method: string, tabId: string | undefined, type: unknown) {
+  private handleDialog(method: string, tabId: string | undefined, params?: Record<string,unknown>) {
     if (!tabId) return;
     if (method === "Page.javascriptDialogClosed") this.dialogs.delete(tabId);
-    if (method !== "Page.javascriptDialogOpening" || !dialogTypes.has(type)) return;
-    this.dialogs.set(tabId, type as ChromeDialogType);
+    if (method !== "Page.javascriptDialogOpening" || !dialogTypes.has(params?.type) || this.dialogs.has(tabId)) return;
+    const url = typeof params?.url === "string" && URL.canParse(params.url) ? new URL(params.url) : undefined;
+    this.dialogs.set(tabId, {id:randomUuid(),type:params!.type as ChromeDialogType,
+      origin:url && ["http:", "https:"].includes(url.protocol) ? url.origin : "",
+      message:typeof params?.message === "string" ? params.message.slice(0,4096) : ""});
     for (const [id, command] of this.commands) {
       if (command.blockedByDialog !== tabId) continue;
       this.commands.delete(id);
@@ -81,7 +86,7 @@ export class ChromeSession {
         this.labels.delete(data.params.sessionId);
       }
       if (data.method) {
-        this.handleDialog(data.method, this.labels.get(data.sessionId), data.params?.type);
+        this.handleDialog(data.method, this.labels.get(data.sessionId), data.params);
         for (const listener of this.events) listener(data.method, data.params, data.sessionId);
       }
       const command = this.commands.get(data.id);

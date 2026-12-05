@@ -338,16 +338,9 @@ export class BrowserAuthorizations {
   async focusNative(id: string, tabId?: string, current = async () => true): Promise<{ focused: true }> {
     const {accountId, tabIds} = await this.nativeTabScope(id);
     let preferred = tabId ? tabIds.find(related => related === tabId) : tabIds.at(-1);
-    if (!preferred && !tabId && !tabIds.length) {
-      const entry = await this.privateData(id);
-      if (!entry || !await this.chrome.canReopenAuthorization(accountId)) throw Error("当前环境无法重新打开 Chrome 授权页面");
-      const row = await this.row(id);
-      if (!row?.tab_id || row.status !== "pending" || !await current()) throw Error("此授权事项当前无法打开浏览器");
-      await this.actions.invalidate(id);
-      if (!await current()) throw Error("此授权事项当前无法打开浏览器");
-      const reopened = await this.chrome.openTab(accountId, entry.startUrl, row.tab_id);
-      await this.chrome.watchAuthorizationDialog?.(accountId,reopened.id);
-      preferred = reopened.id;
+    if (!preferred && !tabId) {
+      if (!await this.chrome.canReopenAuthorization(accountId)) throw Error("当前环境无法重新打开 Chrome 授权页面");
+      preferred = await this.openAuthorizationTab(id,current);
     }
     if (!preferred) throw Error("找不到此授权关联的浏览器标签页");
     if (!await current()) throw Error("此授权事项当前无法打开浏览器");
@@ -362,6 +355,19 @@ export class BrowserAuthorizations {
     if ((await this.row(id))?.status !== "pending") this.releaseNative(id);
     this.transitioned();
     return { focused: true };
+  }
+  async openAuthorizationTab(id: string, current: () => Promise<boolean>): Promise<string> {
+    const {accountId,tabIds} = await this.nativeTabScope(id);
+    if (!await current()) throw Error("此授权事项当前无法打开浏览器");
+    if (tabIds.length) return tabIds.at(-1)!;
+    const row = await this.row(id);
+    const entry = await this.privateData(id);
+    if (!entry || !row?.tab_id || row.status !== "pending" || !await current()) throw Error("此授权事项当前无法打开浏览器");
+    await this.actions.invalidate(id);
+    if (!await current()) throw Error("此授权事项当前无法打开浏览器");
+    const reopened = await this.chrome.openTab(accountId,entry.startUrl,row.tab_id);
+    await this.chrome.watchAuthorizationDialog?.(accountId,reopened.id);
+    return reopened.id;
   }
   returnNative(id: string): { returned: true } {
     this.releaseNative(id);
