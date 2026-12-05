@@ -16,7 +16,7 @@ export type LoginSpec = { projectId: string; signalId: string; name: string; acc
 type Ticket = { id: string; status: string; config: string; tab_id: string; expires: string; next_poll: number; poll_seconds: number; detail: string };
 type PrivateLogin = { startUrl: string; state?: string; verifier?: string; deviceCode?: string; userCode?: string };
 type TokenBundle = {access_token:string; refresh_token?:string; expiresAt?:number};
-type Completed = (spec: LoginSpec, secretRequestId?: string) => Promise<void>;
+type Completed = (spec: LoginSpec, secretRequestId?: string) => Promise<void | "waiting" | "resumed" | "ended">;
 export const browserAuthorizationSchema = `CREATE TABLE IF NOT EXISTS browser_authorizations (
   id VARCHAR(96) PRIMARY KEY, status VARCHAR(24) NOT NULL, config TEXT NOT NULL, tab_id VARCHAR(192) NOT NULL,
   expires VARCHAR(40) NOT NULL, next_poll BIGINT NOT NULL, poll_seconds INTEGER NOT NULL, detail VARCHAR(256) NOT NULL);`;
@@ -216,10 +216,12 @@ export class BrowserAuthorizations {
       await db.query(insertIgnore(db.dialect ?? "sqlite", "secret_requests", ["id","project_id","name","vault_ref","status","metadata","created_at","updated_at"],["id"],Array(8).fill("?")))
         .run(secretId,spec.projectId,spec.name,ref,"available",JSON.stringify({purpose:"OAuth",accountId:spec.accountId}),at,at);
     }
-    await this.complete(spec,secretId);
+    const disposition = await this.complete(spec,secretId);
+    if (disposition === "ended") { await this.fail(row.id,"原任务已结束或已经使用其他资源",true); return; }
+    const detail = disposition === "waiting" ? "已授权，等待其余资源" : "已授权，原任务已恢复";
     await db.query("UPDATE human_action_cards SET status='applied',answer=?,answered_by='browser',updated_at=? WHERE source_ref=? AND kind='browser_authorization' AND status IN ('open','claimed')")
       .run(JSON.stringify({state:"available"}),this.store.timestamp(),row.id);
-    const done = await db.query("UPDATE browser_authorizations SET status='applied',next_poll=? WHERE id=? AND status='verified'").run(renewAt,row.id);
+    const done = await db.query("UPDATE browser_authorizations SET status='applied',next_poll=?,detail=? WHERE id=? AND status='verified'").run(renewAt,detail,row.id);
     if (done.changes) await this.store.appendEvent("human-action.updated",{kind:"browser_authorization",status:"applied",projectId:spec.projectId});
     await this.vault.delete(key(row.id));
   }

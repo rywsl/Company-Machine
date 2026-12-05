@@ -1,0 +1,41 @@
+# 浏览器 Machine
+
+## 1. 目的与范围
+
+浏览器 Machine 是可调用的业务单元。它记录命名账号、入口页面和可选流程，复用该账号在内置 Chrome 中的登录态。Foreman 通过 `business.machine.browser.publish` 登记 Machine，使用 `business.resource.bind` 绑定 `browser_account`。跨生产单元调用时，还需要给调用方绑定该 `machine` 资源。Operator 通过 `machine.list` 发现可调用的网页 Machine。
+
+## 2. 依赖
+
+持久账号档案由内置 Chrome 托管，业务数据库保存 Machine 版本、调用检查点和工位授权。只有活动工位可以通过邮箱领取页面控制权。
+
+## 3. 接口
+
+Foreman 为 Operator 完成网页登录后，该工位可以通过邮箱操作 `browser.session.list` 查到已验证的会话，使用 `browser.session.observe` 和 `browser.session.step` 在原标签页完成业务。平台在每次操作时核对工位、账号授权、原标签页和登记的站点源。撤销授权后，该会话会从列表中移除并停止接受 Operator 的操作。
+
+## 4. 数据格式
+
+`machine.call` 接收 `machineId`、`requestId` 和业务输入 `input`。平台将调用限定在 Machine 入口站点，并用原 `UnitRun` 和 `requestId` 将调用关联到持久标签页和流程版本。相同请求标识和输入会复用进度或已完成的回执。
+
+## 5. 行为
+
+流程支持 `navigate`、`click`、`fill`、`press` 和 `waitFor`。`fill` 引用输入字段名，检查点保存步骤和输入摘要。`click` 或 `press` 会先持久化检查点。涉及订单、消息等外部状态的操作应声明独立回执条件，操作前检查该回执尚未出现，操作后确认它确实出现。中断后先检查原回执，状态不明确时把页面交回 Operator。
+
+## 6. 错误
+
+缺少流程、选择器变更或标签页重启导致无法继续时，调用返回 `needs_agent`。Operator 保留原请求标识和输入，使用 `machine.browser.observe` 检查现有页面，再用 `machine.browser.step` 完成并记录普通网页操作。站点要求账户持有人参加验证时，可在 Chrome 工作台接管该标签页。平台收回输入权限后，Operator 可重新检查页面。
+
+### 流程修复
+
+Operator 使用 `machine.browser.repair` 传入业务结果的 `verify` 条件。平台检查实际结果，将已走通的步骤保存为新版本。其他调用已发布更新时，本次完成回执仍然有效，更新过的版本继续生效。Foreman 使用 `business.machine.browser.rollback` 恢复上一可用版本。
+
+## 7. 验收测试
+
+`backend/tests/browser-machine.test.ts` 覆盖同页接管、修改选择器、回执核验、自动启用、回退和同一请求重放。设置 `MAO_TEST_CHROME_EXECUTABLE` 后可用真实 Chrome 运行该回归。`backend/tests/authored-machine.test.ts` 覆盖现有 Bun Machine 调用契约。
+
+## 8. 错误示范与正确示范
+
+订单按钮发生变化时，直接重放整个流程会重复提交已成功的订单。Operator 应读取当前页的订单回执，从第一个未完成步骤继续，并以本次实际结果验证新版本。
+
+## 9. 风险与注意事项
+
+每次会话操作都核对授权、工位有效性和站点源。人工接管时，同标签页中的脚本等待控制权释放。恢复后的流程通过业务回执判断外部操作是否完成。

@@ -41,7 +41,7 @@ export interface BusinessUnit {
 }
 
 export function callableMachineUnit(unit: Pick<BusinessUnit, "kind" | "metadata">): boolean {
-  return unit.kind === "machine" && Object.hasOwn(unit.metadata, "authoredMachine");
+  return unit.kind === "machine" && (Object.hasOwn(unit.metadata, "authoredMachine") || Object.hasOwn(unit.metadata, "browserMachine"));
 }
 
 export type BusinessRunStatus = "queued" | "running" | "completed" | "failed" | "cancelled";

@@ -8,6 +8,7 @@ import { FactoryError } from "./legacy/errors";
 import { canonicalBytes, digestBytes, randomUuid } from "./legacy/foundation";
 import type { BusinessUnit, Project, ProjectSource } from "./models";
 import type { PrepareProjectSources } from "./project-source-mounts";
+import type { BrowserMachineRuntime } from "./browser-machine";
 
 export { asyncAuthoredMachineState, syncAuthoredMachineState } from "./authored-machine-state";
 
@@ -128,8 +129,10 @@ export class AuthoredMachineRuntime {
     provider: () => ContainerProvider;
     prepareSources: PrepareProjectSources;
     state: AuthoredMachineState;
+    browser?: BrowserMachineRuntime;
   }) {}
 
+  get browser() { return this.options.browser; }
 
   invoke(request: AuthoredMachineInvocation): Promise<unknown> {
     const id = request.machine.id;

@@ -6,6 +6,7 @@ import { canonicalBytes, digestBytes } from "./legacy/foundation";
 import { parseFactoryLink } from "./factory-links";
 import { AuthoredProjectSourceError, parseWorkspaceDirectory } from "./authored-project-source";
 import { parseAuthoredMachinePublication } from "./authored-machine";
+import { parseBrowserMachinePublication } from "./browser-machine";
 import { parseDeveloperOperator } from "./operator-binding";
 import { parseRepositoryRegistration, type CaptureProjectSource, type CheckoutAuthoredProject, type PublishAuthoredProject, type RegisterAuthoredProject,
   type RegisterRepository, type RegisterRepositoryAsync } from "./project-registration";
@@ -84,6 +85,7 @@ export const foremanMailboxContract = [
   "在业务系统级对话中用 business.operator.create 创建独立开发 Operator，传 systemId、name、可选 requirements、harness 和 model。响应返回 unitId。已有显式编排时，用 business.graph 将该工位加入运行。独立开发 Operator 可调用有权限的 Machine，并在运行日志中交付结果。",
   "business.script.get 使用 systemId 和 unitId 读取 JavaScript Operator 脚本。business.script.update 使用 systemId、unitId 和 source 更新脚本。脚本修改只能通过厂长邮箱完成，语言固定为 JavaScript。",
   "用 business.machine.publish 发布可调用的 Bun Machine，传 systemId、projectId、sourceId、name、entrypoint，可用 usage 简述输入参数和用法。先发布目录来源，再用返回的 sourceId 登记该快照中的 TS/JS 入口。入口默认导出接收 {input,state,caller} 的函数，返回 {output,state}，省略 state 时沿用现有值。只在需要跨生产单元时传 access=factory。重新发布时传 unitId 保留 Machine 的共享数据。共享状态初始为 null，每次成功调用后保存为 JSON。",
+  "使用 business.machine.browser.publish 发布网页 Machine，传 systemId、projectId、accountId、entryUrl、name，可选 usage 与 recipe。recipe 包含 steps 和 verify。可省略 recipe，由 Operator 在网页操作后提交验证通过的步骤。将 browser_account 资源绑定给新 Machine。跨生产单元时将 machine 资源绑定给调用方。business.machine.browser.rollback 使用 systemId、projectId、unitId 回退至上一个流程版本。",
   "脚本 Operator 可从 MAO_SCRIPT_INPUT_FILE 的 machines 读取本次运行同一项目的 Machine。执行真实调用时，用 stdout 输出 mao.machine_call JSONL，两条记录使用同一个 callId 与 machineId，phase 分别为 started 和 finished。可带 name、input、output 和 exitCode，失败时填 status=failed。不要把密钥写入调用记录。",
   "business.artifact 使用 projectId、kind、ref、summary 和可选的 recordType、files。files 只含文件引用。",
   "business.conversion 使用 systemId、kind、summary 和可选 inputs、outputs。business.conversions 读取转换状态。business.runs 读取运行和 Operator 状态。business.artifacts 与 business.materials 读取业务记录。business.run 使用 systemId 和可选 inputs、mode。mode 为 debug 时只运行该生产单元，为 start 时成功后继续产线。",
@@ -306,6 +308,19 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
     if (!input || !projectInScope(input.projectId, scope) || scope.projectSystem(input.projectId) !== systemId
       || (scope.projectId && input.access === "factory")) return;
     return { method: "POST", path: path + "/machines/authored", body: { ...input, ...(scope.projectId && { access: "system" }) } };
+  }
+  if (op === "business.machine.browser.publish") {
+    const input = parseBrowserMachinePublication(args);
+    if (!input || !projectInScope(input.projectId, scope) || scope.projectSystem(input.projectId) !== systemId
+      || (scope.projectId && input.access === "factory")) return;
+    return { method: "POST", path: path + "/machines/browser", body: { ...input,
+      name: scope.redactText?.(input.name) ?? input.name,
+      ...(input.usage && { usage: scope.redactText?.(input.usage) ?? input.usage }),
+    } };
+  }
+  if (op === "business.machine.browser.rollback") {
+    if (!identifier(unitId) || !projectInScope(projectId, scope) || scope.projectSystem(projectId) !== systemId) return;
+    return { method: "POST", path: path + `/machines/browser/${unitId}/rollback`, body: { projectId } };
   }
   if (op === "business.run.show" || op === "business.action.retry") {
     const { runId, unitRunId, actionId } = args;
@@ -533,6 +548,9 @@ function reported(op: string, value: unknown, scope: Scope): unknown {
   }
   if (op === "business.machine.publish") {
     return { unitId: value.id, status: value.status, sourceRef: value.sourceRef, entrypoint: value.entrypoint, access: value.access, usage: value.usage };
+  }
+  if (op === "business.machine.browser.publish" || op === "business.machine.browser.rollback") {
+    return { unitId: value.id, status: value.status, recipeId: value.recipeId };
   }
   if (op === "business.operator.create") {
     return { unitId: value.id, status: value.status, harnessRuntime: value.harnessRuntime, model: value.model };

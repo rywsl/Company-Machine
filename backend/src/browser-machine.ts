@@ -1,0 +1,410 @@
+import { canonicalBytes, digestBytes, randomUuid, SystemClock, type Clock } from "./legacy/foundation";
+import { FactoryError } from "./legacy/errors";
+import type { LoginSpec } from "./browser-authorization";
+import type { BrowserAction, BrowserCondition, ManagedBrowser } from "./managed-browser";
+import type { BusinessUnit } from "./models";
+import type { AsyncStateDatabase, StateDatabase } from "./state-database";
+
+export const browserMachineSchema = `
+  CREATE TABLE IF NOT EXISTS browser_machine_recipes (
+    machine_id VARCHAR(192) NOT NULL, id VARCHAR(71) NOT NULL, parent_id VARCHAR(71), recipe TEXT NOT NULL,
+    PRIMARY KEY(machine_id,id)
+  );
+  CREATE TABLE IF NOT EXISTS browser_machine_heads (
+    machine_id VARCHAR(192) PRIMARY KEY, recipe_id VARCHAR(71) NOT NULL, generation INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS browser_machine_calls (
+    id VARCHAR(71) PRIMARY KEY, revision INTEGER NOT NULL, digest VARCHAR(71) NOT NULL, state TEXT NOT NULL
+  );`;
+
+type Step =
+  | { type: "navigate"; url: string }
+  | { type: "click"; selector: string; receipt?: BrowserCondition }
+  | { type: "fill"; selector: string; input: string }
+  | { type: "press"; key: string; selector?: string; receipt?: BrowserCondition }
+  | { type: "waitFor"; selector: string; timeoutMs?: number };
+type Recipe = { steps: Step[]; verify: BrowserCondition };
+type Definition = { accountId: string; entryUrl: string; access: "system" | "factory"; usage?: string };
+type Publication = Definition & { projectId: string; name: string; recipe?: Recipe };
+type Browser = Pick<ManagedBrowser, "hasAccount" | "openTab" | "incarnation" | "claim" | "release" | "perform" | "observe">;
+type Context = {
+  machine: BusinessUnit;
+  caller: { unitId: string; unitRunId: string; runId: string; businessSystemId: string };
+  requestId: string;
+  active: () => Promise<boolean>;
+};
+type CallState = {
+  machineRef: string; tabId: string; recipeId: string; headGeneration: number; tabIncarnation?: string;
+  phase: "running" | "needs_agent" | "completed";
+  steps: Step[]; pending?: Step; candidate?: Recipe;
+  reason?: string; output?: { verified: true; recipeId: string; tabId: string };
+};
+type CallRow = { revision: number; digest: string; state: string };
+type RecipeRow = { id: string; parent_id: string | null; recipe: string };
+type SessionRow = { id: string; config: string; tab_id: string };
+
+const identifier = /^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,191}$/;
+const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
+const bounded = (value: unknown, max: number): value is string => typeof value === "string" && !!value.trim() && value.length <= max;
+const digest = (value: unknown) => digestBytes(canonicalBytes(JSON.parse(JSON.stringify(value))));
+const failed = (code: string, message: string) => new FactoryError(code, message);
+const invalid = () => failed("BROWSER_MACHINE_INVALID", "网页 Machine 参数无效");
+
+function website(value: unknown): URL | undefined {
+  if (!bounded(value, 4096)) return;
+  try {
+    const url = new URL(value);
+    if (!/[\r\n]/.test(value) && /^(https?):$/.test(url.protocol) && !url.username && !url.password
+      && ![...url.searchParams.keys()].some((key) => /(?:secret|token|password|authorization|credential|api.?key|^code$)/i.test(key))) return url;
+  } catch { /* Invalid URL. */ }
+}
+
+function condition(value: unknown, origin: string): BrowserCondition | undefined {
+  if (!object(value) || value.origin !== origin || !bounded(value.selector, 512)
+    || value.pathPrefix !== undefined && (!bounded(value.pathPrefix, 1024) || !value.pathPrefix.startsWith("/") || value.pathPrefix.startsWith("//"))
+    || value.text !== undefined && !bounded(value.text, 512)) return;
+  return { origin, selector: value.selector, pathPrefix: value.pathPrefix as string | undefined, text: value.text as string | undefined };
+}
+
+function parseStep(value: unknown, origin: string): Step | undefined {
+  if (!object(value)) return;
+  if (value.type === "navigate") {
+    const url = website(value.url);
+    if (url?.origin === origin) return { type: value.type, url: url.href };
+    return;
+  }
+  const { type, selector } = value;
+  if (!bounded(selector, 512) && !(type === "press" && selector === undefined)) return;
+  const target = selector as string;
+  if (type === "fill" && typeof value.input === "string" && /^[A-Za-z][A-Za-z0-9_]{0,79}$/.test(value.input)) return { type, selector: target, input: value.input };
+  if (type === "waitFor" && (value.timeoutMs === undefined || Number.isInteger(value.timeoutMs) && Number(value.timeoutMs) > 0 && Number(value.timeoutMs) <= 10000)) {
+    return { type, selector: target, timeoutMs: value.timeoutMs as number | undefined };
+  }
+  const receipt = value.receipt === undefined ? undefined : condition(value.receipt, origin);
+  if (value.receipt !== undefined && !receipt) return;
+  if (type === "click") return { type, selector: target, receipt };
+  if (type === "press" && bounded(value.key, 50)) return { type, key: value.key, selector: target, receipt };
+}
+
+function parseRecipe(value: unknown, origin: string): Recipe | undefined {
+  if (!object(value) || !Array.isArray(value.steps) || value.steps.length < 1 || value.steps.length > 60) return;
+  const steps = value.steps.map((item) => parseStep(item, origin));
+  if (steps.some((step) => !step)) return;
+  const verify = condition(value.verify, origin);
+  if (verify) return { steps: steps as Step[], verify };
+}
+
+function parseDefinition(value: unknown): Definition | undefined {
+  if (!object(value)) return;
+  const { accountId, entryUrl, access = "system", usage } = value;
+  const url = website(entryUrl);
+  if (typeof accountId !== "string" || !identifier.test(accountId) || !url || (access !== "system" && access !== "factory")
+    || usage !== undefined && !bounded(usage, 2000)) return;
+  return { accountId, entryUrl: url.href, access, usage: usage as string | undefined };
+}
+
+export function parseBrowserMachinePublication(value: unknown): Publication | undefined {
+  const definition = parseDefinition(value);
+  if (!definition || !object(value) || typeof value.projectId !== "string" || !identifier.test(value.projectId) || !bounded(value.name, 160)) return;
+  const recipe = value.recipe === undefined ? undefined : parseRecipe(value.recipe, new URL(definition.entryUrl).origin);
+  if (value.recipe !== undefined && !recipe) return;
+  return { ...definition, name: value.name.trim(), projectId: value.projectId, recipe };
+}
+
+export function browserMachineDefinition(unit: BusinessUnit): Definition | undefined {
+  if (unit.kind === "machine" && unit.projectId && unit.machineRef?.startsWith("browser://machine/")) return parseDefinition(unit.metadata.browserMachine);
+}
+
+function actionFor(step: Step, input: unknown): BrowserAction {
+  if (step.type === "fill") {
+    const text = object(input) && Object.hasOwn(input, step.input) ? input[step.input] : undefined;
+    if (typeof text !== "string" || text.length > 8192) throw failed("BROWSER_MACHINE_INPUT_REQUIRED", `缺少网页流程输入项 ${step.input}`);
+    return { type: "fill", selector: step.selector, text };
+  }
+  if (step.type === "click") return { type: "click", selector: step.selector };
+  if (step.type === "press") return { type: "press", selector: step.selector, key: step.key };
+  return step;
+}
+
+function sessionAction(value: unknown, origin: string): BrowserAction | undefined {
+  if (!object(value)) return;
+  if (value.type === "fill" && bounded(value.selector, 512) && typeof value.text === "string" && value.text.length <= 8192) {
+    return { type: "fill", selector: value.selector, text: value.text };
+  }
+  if (value.type === "read" && bounded(value.selector, 512)) return { type: "read", selector: value.selector };
+  const step = parseStep(value, origin);
+  if (step && step.type !== "fill") return actionFor(step, null);
+}
+
+function insertOnce(db: StateDatabase | AsyncStateDatabase, table: string, columns: string, params: string, key: string) {
+  return db.dialect === "mysql" ? `INSERT IGNORE INTO ${table}(${columns}) VALUES (${params})`
+    : `INSERT INTO ${table}(${columns}) VALUES (${params}) ON CONFLICT(${key}) DO NOTHING`;
+}
+
+export class BrowserMachineRuntime {
+  private readonly running = new Set<string>();
+
+  constructor(private readonly db: StateDatabase | AsyncStateDatabase, private readonly browser: Browser,
+    private readonly clock: Clock = new SystemClock()) {}
+
+  hasAccount(id: string) { return this.browser.hasAccount(id); }
+
+  /** The durable grant authorizes the verified tab and its registered business site. */
+  private sessions(caller: Context["caller"]) {
+    const field = (key: "signalId" | "projectId" | "name" | "accountId" | "mode") => this.db.dialect === "postgres"
+      ? `ticket.config::jsonb ->> '${key}'` : this.db.dialect === "mysql"
+        ? `JSON_UNQUOTE(JSON_EXTRACT(ticket.config,'$.${key}'))` : `json_extract(ticket.config,'$.${key}')`;
+    return {
+      sql: `SELECT ticket.id,ticket.config,ticket.tab_id FROM browser_authorizations AS ticket
+        JOIN operator_foreman_signals AS signal ON signal.id=${field("signalId")} AND signal.project_id=${field("projectId")}
+        JOIN business_resource_grants AS grant_row ON grant_row.unit_id=signal.unit_id AND grant_row.kind='browser_account'
+          AND grant_row.binding_name=${field("name")} AND grant_row.resource_id=${field("accountId")} AND grant_row.revoked_at IS NULL
+        WHERE signal.unit_id=? AND signal.business_system_id=? AND ticket.status IN ('verified','applied')
+          AND ticket.tab_id<>'' AND ${field("mode")}='web'`,
+      parameters: [caller.unitId, caller.businessSystemId],
+    };
+  }
+
+  async operatorSession(op: string, args: Record<string, unknown>, caller: Context["caller"], active: () => Promise<boolean>) {
+    const unavailable = () => failed("BROWSER_SESSION_UNAVAILABLE", "当前 Operator 没有此登录会话的有效授权");
+    if (!await active()) throw unavailable();
+    const { sql, parameters } = this.sessions(caller);
+    if (op === "browser.session.list") {
+      const after = args.after ?? "";
+      if (typeof after !== "string" || after.length > 96) throw invalid();
+      const rows = await this.db.query<SessionRow>(sql + " AND ticket.id>? ORDER BY ticket.id LIMIT 51").all(...parameters, after);
+      const items = rows.slice(0, 50).flatMap((row) => {
+        const spec = JSON.parse(row.config) as LoginSpec;
+        return spec.match && this.browser.hasAccount(spec.accountId) ? [{ id: row.id, name: spec.name, origin: spec.match.origin }] : [];
+      });
+      if (!await active()) throw unavailable();
+      return { items, nextCursor: rows.length > 50 ? rows[49].id : null };
+    }
+    const { sessionId } = args;
+    if (typeof sessionId !== "string" || !identifier.test(sessionId) || sessionId.length > 96) throw invalid();
+    const find = async () => this.db.query<SessionRow>(sql + " AND ticket.id=?").get(...parameters, sessionId);
+    const row = await find();
+    if (!row) throw unavailable();
+    const spec = JSON.parse(row.config) as LoginSpec;
+    const origin = spec.match?.origin;
+    if (!origin || !this.browser.hasAccount(spec.accountId)) throw unavailable();
+    const action: BrowserAction | undefined = op === "browser.session.observe" ? { type: "snapshot" } : sessionAction(args.action, origin);
+    if (!action) throw invalid();
+
+    const { accountId } = spec;
+    const tabId = row.tab_id;
+    const check = async () => {
+      const current = await find();
+      if (!await active() || current?.tab_id !== tabId || current.config !== row.config) throw unavailable();
+    };
+    await check();
+    await this.browser.openTab(accountId, undefined, tabId);
+    const lease = await this.browser.claim(accountId, tabId, { id: digest([caller.unitRunId, sessionId]), kind: "agent", origins: [origin] });
+    try {
+      await check();
+      const page = await this.browser.perform(accountId, tabId, lease.token, action);
+      await check();
+      return { page };
+    } finally {
+      await this.browser.release(accountId, tabId, lease.token);
+    }
+  }
+
+  async initRecipe(machineId: string, recipe: Recipe | undefined) {
+    return recipe && this.promote(machineId, "", 0, recipe);
+  }
+
+  async rollback(machineId: string): Promise<string | null> {
+    const current = await this.head(machineId);
+    if (!current?.parent_id) return null;
+    const result = await this.db.query("UPDATE browser_machine_heads SET recipe_id=?,generation=generation+1 WHERE machine_id=? AND generation=?")
+      .run(current.parent_id, machineId, current.generation);
+    return result.changes ? current.parent_id : null;
+  }
+
+  private async head(machineId: string) {
+    return this.db.query<RecipeRow & { generation: number }>(`SELECT r.id,r.parent_id,r.recipe,h.generation FROM browser_machine_heads h
+      JOIN browser_machine_recipes r ON r.machine_id=h.machine_id AND r.id=h.recipe_id WHERE h.machine_id=?`).get(machineId);
+  }
+
+  private async promote(machineId: string, parent: string, generation: number, recipe: Recipe) {
+    const id = digest({ parent, recipe });
+    await this.db.query(insertOnce(this.db, "browser_machine_recipes", "machine_id,id,parent_id,recipe", "?,?,?,?", "machine_id,id"))
+      .run(machineId, id, parent || null, JSON.stringify(recipe));
+    if (parent) {
+      await this.db.query("UPDATE browser_machine_heads SET recipe_id=?,generation=generation+1 WHERE machine_id=? AND generation=?").run(id, machineId, generation);
+    } else {
+      await this.db.query(insertOnce(this.db, "browser_machine_heads", "machine_id,recipe_id,generation", "?,?,1", "machine_id")).run(machineId, id);
+    }
+    return (await this.head(machineId))?.id === id ? id : null;
+  }
+
+  async invoke(op: string, args: Record<string, unknown>, context: Context) {
+    const { machine, caller, requestId } = context;
+    const definition = browserMachineDefinition(machine);
+    if (!definition || !this.browser.hasAccount(definition.accountId)) throw failed("BROWSER_MACHINE_ACCOUNT_REQUIRED", "网页 Machine 需要可用的浏览器账号");
+    if (!await context.active()) throw failed("BROWSER_MACHINE_ACCESS_ENDED", "网页 Machine 授权已失效");
+    const callId = digest({ machine: machine.id, caller: caller.unitRunId, requestId });
+    if (this.running.has(callId)) throw failed("BROWSER_MACHINE_BUSY", "网页 Machine 正在处理这次调用");
+    this.running.add(callId);
+    try {
+      return await this.run(op, args, context, definition, callId);
+    } finally {
+      this.running.delete(callId);
+    }
+  }
+
+  private async run(op: string, args: Record<string, unknown>, context: Context, definition: Definition, callId: string) {
+    const { machine, caller, active } = context;
+    const { accountId, entryUrl } = definition;
+    const origin = new URL(entryUrl).origin;
+    const rawInput = args.input ?? null;
+    const bytes = canonicalBytes(rawInput);
+    if (bytes.byteLength > 256 * 1024) throw invalid();
+    const inputDigest = digestBytes(bytes);
+    const read = () => this.db.query<CallRow>("SELECT revision,digest,state FROM browser_machine_calls WHERE id=?").get(callId);
+    let row = await read();
+    if (!row && op === "machine.call") {
+      const head = await this.head(machine.id);
+      const start: CallState = { phase: "running", machineRef: machine.machineRef!, tabId: randomUuid(), recipeId: head?.id ?? "", headGeneration: Number(head?.generation ?? 0), steps: [] };
+      await this.db.query(insertOnce(this.db, "browser_machine_calls", "id,revision,digest,state", "?,1,?,?", "id"))
+        .run(callId, inputDigest, JSON.stringify(start));
+      row = await read();
+    }
+    if (!row || row.digest !== inputDigest) throw failed("BROWSER_MACHINE_CALL_CONFLICT", "使用同一个 requestId 时须提供原调用输入");
+    let revision = Number(row.revision);
+    let state = JSON.parse(row.state) as CallState;
+    if (state.machineRef !== machine.machineRef) throw failed("BROWSER_MACHINE_CALL_CONFLICT", "网页 Machine 定义已变更");
+    const save = async (next: CallState) => {
+      if (!await active()) throw failed("BROWSER_MACHINE_ACCESS_ENDED", "网页 Machine 授权已失效");
+      const updated = await this.db.query("UPDATE browser_machine_calls SET state=?,revision=revision+1 WHERE id=? AND revision=?")
+        .run(JSON.stringify(next), callId, revision);
+      if (!updated.changes) throw failed("BROWSER_MACHINE_BUSY", "网页 Machine 检查点已变更");
+      revision++;
+      state = next;
+    };
+    if (state.phase === "completed") {
+      if (state.candidate) await this.promote(machine.id, state.recipeId, state.headGeneration, state.candidate);
+      return { status: "completed" as const, output: state.output! };
+    }
+    const getRecipe = async () => {
+      if (!state.recipeId) return;
+      const revision = await this.db.query<RecipeRow>("SELECT id,parent_id,recipe FROM browser_machine_recipes WHERE machine_id=? AND id=?").get(machine.id, state.recipeId);
+      return revision && parseRecipe(JSON.parse(revision.recipe), origin);
+    };
+    const halted = (reason: string) => ({ status: "needs_agent" as const, reason, tabId: state.tabId, checkpoint: state.steps.length, uncertainStep: Boolean(state.pending) });
+    if (op === "machine.call" && state.phase === "needs_agent") return halted(state.reason ?? "page-change");
+    if (op !== "machine.call" && state.phase !== "needs_agent") throw invalid();
+    await this.browser.openTab(accountId, undefined, state.tabId);
+    const lease = await this.browser.claim(accountId, state.tabId, { kind: op === "machine.call" ? "script" : "agent", id: `${caller.unitRunId}:${callId}`, origins: [origin] });
+    const perform = async (action: BrowserAction) => {
+      if (!await active()) throw failed("BROWSER_MACHINE_ACCESS_ENDED", "网页 Machine 授权已失效");
+      const result = await this.browser.perform(accountId, state.tabId, lease.token, action);
+      if (action.type === "navigate") {
+        const deadline = this.clock.monotonic() + 4;
+        while (this.clock.monotonic() < deadline) {
+          try {
+            const ready = await this.browser.observe(accountId, state.tabId, { origin }, { origins: [origin] });
+            if (ready.matches) return result;
+          } catch (error) {
+            if (!(error instanceof FactoryError) || !["BROWSER_ACTION_FAILED", "BROWSER_ORIGIN_NOT_GRANTED"].includes(error.code)) throw error;
+            await this.browser.observe(accountId, state.tabId, undefined, { origins: [origin] });
+          }
+          await this.clock.sleep(0.1);
+        }
+        throw failed("BROWSER_MACHINE_PAGE_NOT_READY", "网页尚未加载到已授权站点");
+      }
+      return result;
+    };
+    const matches = async (verify: BrowserCondition) => {
+      if (!await active()) throw failed("BROWSER_MACHINE_ACCESS_ENDED", "网页 Machine 授权已失效");
+      return (await this.browser.observe(accountId, state.tabId, verify, { origins: [origin] })).matches === true;
+    };
+    const waitForResult = async (verify: BrowserCondition) => {
+      const deadline = this.clock.monotonic() + 4;
+      do {
+        try {
+          if (await matches(verify)) return true;
+        } catch (error) {
+          if (!await active() || !(error instanceof FactoryError) || error.code !== "BROWSER_ACTION_FAILED") throw error;
+        }
+        await this.clock.sleep(0.125);
+      } while (this.clock.monotonic() < deadline);
+      return false;
+    };
+    const finish = async (verify: BrowserCondition, candidate?: Recipe) => {
+      if (!await waitForResult(verify)) throw failed("BROWSER_MACHINE_RECEIPT_MISSING", "网页尚未显示预期结果");
+      const recipeId = candidate ? digest({ parent: state.recipeId, recipe: candidate }) : state.recipeId;
+      const output = { verified: true as const, recipeId, tabId: state.tabId };
+      await save({ ...state, phase: "completed", output, candidate });
+      const promoted = candidate ? await this.promote(machine.id, state.recipeId, state.headGeneration, candidate) === recipeId : undefined;
+      return { status: "completed" as const, output, ...(candidate && { promoted }) };
+    };
+    const step = async (value: Step) => {
+      const action = actionFor(value, rawInput);
+      if (state.steps.length >= 60) throw invalid();
+      if (value.type === "click" || value.type === "press") {
+        if (state.pending) throw failed("BROWSER_MACHINE_RECEIPT_REQUIRED", "上一操作结果尚未确认，请先核验业务回执");
+        if (value.selector) await perform({ type: "waitFor", selector: value.selector, timeoutMs: 1500 });
+        if (value.receipt && await matches(value.receipt)) throw failed("BROWSER_MACHINE_RECEIPT_EXISTS", "操作前已存在同一回执");
+        await save({ ...state, pending: value });
+        const result = await perform(action);
+        if (value.receipt && !await waitForResult(value.receipt)) throw failed("BROWSER_MACHINE_RECEIPT_MISSING", "网页尚未显示预期回执");
+        await save({ ...state, pending: undefined, steps: [...state.steps, value] });
+        return result;
+      }
+      const result = await perform(action);
+      await save({ ...state, steps: [...state.steps, value] });
+      return result;
+    };
+    try {
+      const tabIncarnation = await this.browser.incarnation(accountId, state.tabId);
+      if (tabIncarnation !== state.tabIncarnation) {
+        if (op === "machine.call" && state.tabIncarnation && (state.steps.length || state.pending)) {
+          await save({ ...state, tabIncarnation, phase: "needs_agent", reason: "tab-restarted" });
+          return halted("tab-restarted");
+        }
+        await save({ ...state, tabIncarnation });
+      }
+      if (op === "machine.browser.observe") return { ...halted(state.reason ?? "page-change"), page: await perform({ type: "snapshot" }) };
+      if (op === "machine.browser.step") {
+        const next = parseStep(args.step, origin);
+        if (!next) throw invalid();
+        return { status: "needs_agent" as const, page: await step(next), checkpoint: state.steps.length, tabId: state.tabId };
+      }
+      if (op === "machine.browser.repair") {
+        const verify = condition(args.verify, origin);
+        if (!verify) throw invalid();
+        if (state.pending) {
+          const receipt = "receipt" in state.pending && state.pending.receipt;
+          if (!receipt || !await matches(receipt)) throw failed("BROWSER_MACHINE_RECEIPT_REQUIRED", "无法从当前页面确认先前操作结果");
+          await save({ ...state, pending: undefined, steps: [...state.steps, state.pending] });
+        }
+        const candidate = parseRecipe({ steps: state.steps, verify }, origin);
+        if (!candidate) throw invalid();
+        return finish(verify, candidate);
+      }
+      if (op !== "machine.call") throw invalid();
+      if (!state.steps.length && !state.pending) await perform({ type: "navigate", url: entryUrl });
+      const recipe = await getRecipe();
+      if (!recipe) {
+        await save({ ...state, phase: "needs_agent", reason: "no-recipe" });
+        return halted("no-recipe");
+      }
+      if (state.pending) {
+        const receipt = "receipt" in state.pending && state.pending.receipt;
+        if (!receipt || !await matches(receipt)) throw failed("BROWSER_MACHINE_RECEIPT_REQUIRED", "无法从当前页面确认先前操作结果");
+        await save({ ...state, pending: undefined, steps: [...state.steps, state.pending] });
+      }
+      for (const remaining of recipe.steps.slice(state.steps.length)) await step(remaining);
+      return await finish(recipe.verify);
+    } catch (error) {
+      if (op !== "machine.call" || !await active()) throw error;
+      const reason = error instanceof FactoryError ? error.code : "page-change";
+      await save({ ...state, phase: "needs_agent", reason });
+      return halted(reason);
+    } finally {
+      this.browser.release(accountId, state.tabId, lease.token);
+    }
+  }
+}

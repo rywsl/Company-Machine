@@ -1,4 +1,5 @@
 import { authoredMachineForCaller, type AuthoredMachineRuntime } from "./authored-machine";
+import { browserMachineDefinition } from "./browser-machine";
 import { hasBusinessResourceGrant } from "./business-resource-grants";
 import type { AsyncBusinessStore } from "./async-db";
 import type { SqliteStore } from "./db";
@@ -15,6 +16,10 @@ export function operatorMachines(
   const caller = { unitId: unit.id, unitRunId: attempt.id, runId: attempt.runId, businessSystemId: unit.businessSystemId, projectId: unit.projectId };
   return async (op: string, args: Record<string, unknown>, envelopeId: string) => {
     if (!await active()) throw new FactoryError("AUTHORED_MACHINE_CALL_ENDED", "Operator 工位已结束或已重新启动");
+    if (["browser.session.list", "browser.session.observe", "browser.session.step"].includes(op)) {
+      if (!runtime.browser) throw new FactoryError("BROWSER_SESSION_UNAVAILABLE", "当前 Operator 没有可用的浏览器会话");
+      return runtime.browser.operatorSession(op, args, caller, async () => await active());
+    }
     if (op === "machine.list") {
       const after = args.after ?? "";
       if (typeof after !== "string" || after.length > 192) throw new FactoryError("CTL_REQUEST_INVALID", "Machine 列表游标无效");
@@ -23,25 +28,51 @@ export function operatorMachines(
         ? `u.metadata::jsonb -> '${type}' ->> '${key}'`
         : db.dialect === "mysql" ? `JSON_UNQUOTE(JSON_EXTRACT(u.metadata,'$.${type}.${key}'))` : `json_extract(u.metadata,'$.${type}.${key}')`;
       const grant = `EXISTS (SELECT 1 FROM business_resource_grants g WHERE g.kind='machine' AND g.unit_id=? AND g.resource_id=u.id AND g.revoked_at IS NULL)`;
+      const accountGrant = `EXISTS (SELECT 1 FROM business_resource_grants a WHERE a.kind='browser_account' AND a.unit_id=u.id AND a.resource_id=${field("browserMachine", "accountId")} AND a.revoked_at IS NULL)`;
       const ids = await db.query<{ id: string }>(`SELECT u.id FROM business_units u JOIN business_systems s ON s.id=u.business_system_id
         WHERE s.status='active' AND u.kind='machine' AND u.status='ready' AND u.id>?
-        AND u.machine_ref LIKE 'cas://sha256:%' AND (${field("authoredMachine", "access")}='factory' OR u.business_system_id=? OR ${grant})
-        ORDER BY u.id LIMIT 51`).all(after, caller.businessSystemId, caller.unitId);
+        AND ((u.machine_ref LIKE 'cas://sha256:%' AND (${field("authoredMachine", "access")}='factory' OR u.business_system_id=? OR ${grant}))
+          OR (u.machine_ref LIKE 'browser://machine/%' AND ${accountGrant} AND (u.business_system_id=? OR ${grant})))
+        ORDER BY u.id LIMIT 51`).all(after, caller.businessSystemId, caller.unitId, caller.businessSystemId, caller.unitId);
       const rows = await Promise.all(ids.slice(0, 50).map(({ id }) => store.getBusinessUnit(id)));
       const items = rows.flatMap((machine) => {
         if (!machine) return [];
-        const definition = authoredMachineForCaller(machine, caller.businessSystemId, true);
-        return definition ? [{ id: machine.id, name: machine.name, systemId: machine.businessSystemId, access: definition.access, usage: definition.usage }] : [];
+        const browser = runtime.browser && browserMachineDefinition(machine);
+        const definition = browser ?? authoredMachineForCaller(machine, caller.businessSystemId, true);
+        return definition ? [{ id: machine.id, name: machine.name, systemId: machine.businessSystemId, access: definition.access, usage: definition.usage, ...(browser && { kind: "browser" }) }] : [];
       });
       return { items, nextCursor: ids.length > 50 ? ids[49].id : null };
     }
     const { machineId, input } = args;
     const requestId = args.requestId ?? envelopeId;
-    if (op !== "machine.call" || typeof machineId !== "string" || machineId.length > 192 || typeof requestId !== "string" || !/^[\w.:-]{1,128}$/.test(requestId)) {
+    if (!["machine.call", "machine.browser.observe", "machine.browser.step", "machine.browser.repair"].includes(op)
+      || typeof machineId !== "string" || machineId.length > 192 || typeof requestId !== "string" || !/^[\w.:-]{1,128}$/.test(requestId)) {
       throw new FactoryError("CTL_REQUEST_INVALID", "Machine 调用需要 machineId 和有效的请求标识");
     }
     const machine = await store.getBusinessUnit(machineId);
     const grant = () => hasBusinessResourceGrant(store.db, caller.unitId, "machine", machineId);
+    const browser = machine?.status === "ready" && runtime.browser && browserMachineDefinition(machine);
+    if (machine && browser && runtime.browser) {
+      const allowed = async () => {
+        if (!await active()) return false;
+        const current = await store.getBusinessUnit(machineId);
+        return current?.status === "ready" && current.machineRef === machine.machineRef
+          && (await store.getBusinessSystem(machine.businessSystemId))?.status === "active"
+          && (machine.businessSystemId === caller.businessSystemId || await grant())
+          && await hasBusinessResourceGrant(store.db, machineId, "browser_account", browser.accountId);
+      };
+      const detail = { ...caller, machineId, callId: envelopeId, name: machine.name };
+      await log("operator.machine.call.started", detail);
+      try {
+        const result = await runtime.browser.invoke(op, args, { machine, caller, requestId, active: allowed });
+        await log("operator.machine.call.finished", { ...detail, status: result.status });
+        return result;
+      } catch (error) {
+        await log("operator.machine.call.finished", { ...detail, status: "failed", error: error instanceof FactoryError ? error.code : "BROWSER_MACHINE_FAILED" });
+        if (error instanceof FactoryError) throw error;
+        throw new FactoryError("BROWSER_MACHINE_FAILED", "网页 Machine 运行失败");
+      }
+    }
     const normallyAllowed = machine && authoredMachineForCaller(machine, caller.businessSystemId);
     const accessGranted = Boolean(machine && !normallyAllowed && await grant());
     const allowed = normallyAllowed || machine && op === "machine.call" && authoredMachineForCaller(machine, caller.businessSystemId, accessGranted);
