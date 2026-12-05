@@ -779,9 +779,9 @@ export class ManagedBrowser {
       let projection=this.projections.get(key);
       if (!projection) {
         const {chrome,info,sessionId}=target;
-        projection=new SharedProjection((cancel,quality)=>chrome.screencast(info.targetId,cancel,{quality,everyNthFrame:1,maxWidth:1440,maxHeight:1000},tabId,false),
+        projection=new SharedProjection((cancel,quality)=>chrome.screencast(info.targetId,cancel,{quality,everyNthFrame:1,maxWidth:2304,maxHeight:1600},tabId,false),
           async()=>{
-            const {data}=await chrome.send("Page.captureScreenshot",{format:"jpeg",quality:92,captureBeyondViewport:false},sessionId);
+            const {data}=await chrome.send("Page.captureScreenshot",{format:"png",captureBeyondViewport:false},sessionId);
             return Buffer.from(data,"base64");
           },()=>{ if (this.projections.get(key)===projection) this.projections.delete(key); },this.clock);
         this.projections.set(key,projection);

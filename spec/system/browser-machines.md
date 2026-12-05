@@ -18,7 +18,7 @@ Operator 在 `browser.session.observe` 或 `machine.browser.observe` 中传入 `
 
 工位沙箱里的自编程序或已挂载的项目版本可以从 `$MAO_PLATFORM_CONTRACT_ROOT/machine.mjs` 导入 `mountVisualWatcher(target, handler)`。传入会话 ID，或网页 Machine 的原调用参数。画面发生变化时，回调可调用 `screenshot()` 获取文件路径，或调用 `notify(message)` 通知当前 Operator。通过 `watch.notices()` 接收通知，`watch.close()` 结束挂载。其他语言可使用同一工位邮箱中的 `browser.session.watch`、`machine.browser.watch`、`browser.watch.frame`、`browser.watch.notify`、`browser.watch.unmount`。传入上次序号调用 `browser.watch.next` 或 `browser.watch.nextNotice` 可等待下一次变化，即使容器挂载目录无法转发操作系统通知也可用。监听标志只携带序号和状态，像素按需读取。
 
-管理员工作台以一次性同源票据建立 WebSocket。首次连接或重连推送状态快照，然后推送变化、输入回执与 JPEG 预览。旁观上限为 15 FPS，输入时提高至 30 FPS。隐藏工作台或离开其标签页会退订预览。观看者和图形监听程序共享该标签的画面采集，最后一个订阅者离开时停止采集。授权卡和网页登录监听独立于面板运行。
+管理员工作台以一次性同源票据建立 WebSocket。首次连接或重连推送状态快照，然后推送变化、输入回执与 JPEG 预览。画面静止约 450 毫秒后，工作台补发当前视口的无损 PNG，保留小字和二维码的细节。旁观上限为 15 FPS，输入时提高至 30 FPS。隐藏工作台或离开其标签页会退订预览。观看者和图形监听程序共享该标签的画面采集，最后一个订阅者离开时停止采集。授权卡和网页登录监听独立于面板运行。
 
 ### 授权卡的网页操作
 

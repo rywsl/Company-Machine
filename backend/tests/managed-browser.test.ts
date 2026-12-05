@@ -113,6 +113,35 @@ test("tab consumers share the producer and only the last unsubscribe stops Chrom
   b.stop(); expect(signal.aborted).toBe(true); expect(empty).toBe(1);
 });
 
+test("a viewer joining a stationary watched tab receives its detail frame without another compositor update", async () => {
+  let frames!: ReadableStreamDefaultController<Uint8Array>;
+  const projection=new SharedProjection(async signal=>new ReadableStream({start(controller){
+    frames=controller;
+    signal.addEventListener("abort",()=>controller.close());
+  }}),async()=>Uint8Array.of(9),()=>{},new FakeClock());
+  const watcherFrames:number[]=[];
+  let observed!:()=>void;
+  const firstFrame=new Promise<void>(resolve=>{observed=resolve;});
+  const watcher=projection.subscribe({frame:image=>{watcherFrames.push(image[0]);observed();},ended:()=>{}});
+  try {
+    frames.enqueue(Uint8Array.of(0,0,0,1,1));
+    await firstFrame;
+    expect(watcherFrames).toEqual([1]);
+    const displayed:number[]=[];
+    let painted!:()=>void;
+    const ready=new Promise<void>(resolve=>{painted=resolve;});
+    const viewer=projection.subscribe({detail:true,frame:image=>{
+      displayed.push(image[0]);
+      if (image[0]===9) painted();
+    },ended:()=>{}});
+    try {
+      await ready;
+      expect(displayed).toEqual([1,9]);
+      expect(watcherFrames).toEqual([1]);
+    } finally {viewer.stop();}
+  } finally {watcher.stop();}
+});
+
 test("workbench socket tickets are origin-bound, short lived and consumed once", async () => {
   const root=mkdtempSync(join(tmpdir(),"mao-socket-ticket-"));
   const chrome=new ManagedBrowser({root}), clock=new FakeClock();
