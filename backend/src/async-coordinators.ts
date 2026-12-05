@@ -41,6 +41,7 @@ import { canonicalBytes, digestBytes, RandomIds, SystemClock, randomUuid, type C
 import type { RunPlan } from "./legacy/runplan";
 import { DeepSeekCheckpointHandoffRun, type DeepSeekHandoffStorage } from "./deepseek-checkpoint-handoff";
 import { validateOperatorSandboxGrant, type OperatorSandboxGrant } from "./runtime-revisions";
+import { businessResourceSignal, listBusinessResourceGrants, readBoundBusinessSecrets } from "./business-resource-grants";
 
 export interface AsyncCoordinatorOptions {
   authoredMachines?: AuthoredMachineRuntime;
@@ -787,6 +788,12 @@ export class AsyncOperatorCoordinator {
     const projectId = unit.projectId;
     const developer = isDeveloperOperator(unit);
     const credentials: Record<string, string> = Object.create(null);
+    const requested = new Map<string, string | undefined>();
+    const waitForResources = async () => {
+      const request = businessResourceSignal(unit, claimed, requested);
+      const pending = await store.recordOperatorSignalAndWake({ ...request, dedupeKey: `${claimed.id}:resource:${claimId}` }, claimId, "waiting-foreman-action");
+      if (!pending.duplicate && pending.envelope && this.foreman) void this.foreman.dispatch(pending.envelope.id).catch(() => undefined);
+    };
     const turn = turnFor(profile);
     const stop = () => { void turn.close(); };
     signal.addEventListener("abort", stop, { once: true });
@@ -825,6 +832,17 @@ export class AsyncOperatorCoordinator {
         const value = await this.options.readSecret?.(request.vaultRef);
         if (!value) throw new Error("project-credential-vault-entry-missing");
         credentials[request.name] = value;
+      }
+      const resourceBindings = await listBusinessResourceGrants(store.db, unit.id);
+      for (const { name, secret } of await readBoundBusinessSecrets(store, claimed.id, claimId, resourceBindings)) {
+        if (!projectCredentialName(name) || Object.hasOwn(credentials, name)) continue;
+        const value = secret?.status === "available" && await this.options.readSecret?.(secret.vaultRef);
+        if (value) credentials[name] = value;
+        else requested.set(name, typeof secret?.metadata.purpose === "string" ? secret.metadata.purpose : undefined);
+      }
+      if (requested.size) {
+        await waitForResources();
+        return;
       }
 
       if (credentialName && !credentials[credentialName]) {
@@ -905,6 +923,7 @@ export class AsyncOperatorCoordinator {
           runtimeRevision: revision,
           ...(outputGate ? { outputGate } : {}),
           ...(permissionFeedback.length ? { permissionFeedback } : {}),
+          ...(resourceBindings.length ? { resourceBindings } : {}),
         }),
         contract: promptText(getActivePlatformSettings().promptLocale, developer ? "operator.developerContract" : "operator.contract")
           + (mailbox ? " " + operatorMachineContract : "")
@@ -967,7 +986,6 @@ export class AsyncOperatorCoordinator {
       const redactors = environment.map((credential) => new ForemanReplyRedactor(credential));
       let finished = false;
       let failure: string | undefined;
-      const requested = new Set<string>();
       for await (const emitted of turn.events(session)) {
         await verifyOwnership();
         if (definition.supportsResume && emitted.sessionId && emitted.sessionId !== execution.resumeId) {
@@ -998,10 +1016,7 @@ export class AsyncOperatorCoordinator {
           const metadata = event.metadata ?? {};
           const name = metadata.name;
           if (!projectCredentialName(name) || Object.hasOwn(credentials, name)) failure = "official-harness-secret-request-invalid";
-          else {
-            const request = await store.requestUnitSecret(claimed, projectId, name, { purpose: metadata.purpose, scope: metadata.scope, checks: metadata.checks });
-            if (request) requested.add(request.id);
-          }
+          else if (requested.size < 32) requested.set(name, typeof metadata.purpose === "string" ? metadata.purpose : undefined);
         }
         if (event.type === "operator.signal") {
           const metadata = event.metadata ?? {};
@@ -1036,8 +1051,7 @@ export class AsyncOperatorCoordinator {
       signal.throwIfAborted();
       if (requested.size) {
         if (handoff && drainedSessionId) await handoff.publish(drainedSessionId);
-        await store.completeUnitRun(claimed.id, "waiting_resources", [], "waiting-project-secrets", claimId);
-        if ((await store.resumeResourceRuns()).includes(claimed.runId)) this.pending.add(claimed.runId);
+        await waitForResources();
         return;
       }
       if (!finished || failure || (!developer && !artifacts.length)) {

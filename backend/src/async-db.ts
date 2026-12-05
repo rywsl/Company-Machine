@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { canResumeNetworkWait, fillHistoricalNetworkFeedback, historicalNetworkFeedback, historicalNetworkReplies, networkResumedEvent, resolveNetworkAction, resolveNetworkSignal, resumeNetworkWait, selectNetworkWaits, type NetworkWait } from "./operator-network-recovery";
 import { waitingActionInbox, requeueForemanSql, type WaitingActionInbox } from "./foreman-action-retry";
 import { isPlatformNetworkRequest, operatorPermissionFeedbackQuery, pendingPermissionResponse, permissionFeedback, permissionTurnDisposition, permissionTurnSignals, readOperatorPermissionFeedback, returnedPermissionForResume, type OperatorPermissionFeedbackRow, type OperatorPermissionResponse, type OperatorPermissionResponseResult, type PermissionSignalRow } from "./operator-permission-feedback";
+import { businessResourceGrantSchema, businessResourceSource, resourceWaitReady, type BusinessResourceBinding, type BusinessResourceWait } from "./business-resource-grants";
 import { FactoryError } from "./legacy/errors";
 import { verifyRegistryRunRoute } from "./registry-run-route";
 import { randomUuid, SystemClock, type Clock } from "./legacy/foundation";
@@ -326,6 +327,7 @@ export class AsyncBusinessStore {
         unit_run_id TEXT NOT NULL, request_id TEXT NOT NULL, PRIMARY KEY (unit_run_id, request_id)
       );
       CREATE INDEX IF NOT EXISTS unit_secret_by_request ON unit_secret_requests(request_id);
+      ${businessResourceGrantSchema}
       CREATE TABLE IF NOT EXISTS business_conversions (
         id TEXT PRIMARY KEY, business_system_id TEXT NOT NULL, kind TEXT NOT NULL, summary TEXT NOT NULL,
         status TEXT NOT NULL, inputs TEXT NOT NULL DEFAULT '[]', outputs TEXT NOT NULL DEFAULT '[]', producer TEXT,
@@ -2381,6 +2383,24 @@ export class AsyncBusinessStore {
     });
   }
 
+  async completeBusinessResourceWait(wait: BusinessResourceWait, bindings: BusinessResourceBinding[]): Promise<boolean> {
+    return this.atomic(async (transaction) => {
+      const run = await this.lockBusinessRun(transaction, wait.run_id);
+      if (!run || !["queued", "running", "failed"].includes(run.status)) return false;
+      const at = this.timestamp();
+      const ready = await transaction.query<{ count: number }>(resourceWaitReady(bindings.length)).get(wait.id, wait.unit_id, ...bindings.map(({ name }) => name));
+      if (Number(ready?.count) !== bindings.length) return false;
+      const changed = await transaction.query(`UPDATE unit_runs SET status='queued',session_id=NULL,error=NULL,waiting_foreman_id=NULL,updated_at=?
+        WHERE id=? AND status='waiting_resources' AND waiting_foreman_id=?`).run(at, wait.unit_run_id, wait.foreman_inbox_id);
+      if (!changed.changes) return false;
+      await transaction.query("UPDATE operator_foreman_signals SET status='resolved',updated_at=? WHERE id=?").run(at, wait.id);
+      await this.recordActionReceiptIn(transaction, `action:${wait.id}`, "applied", { bindings }, undefined, at);
+      await transaction.query("UPDATE business_runs SET status='queued',updated_at=? WHERE id=?").run(at, wait.run_id);
+      await this.appendEventWith(transaction, "run.unit.resumed", { runId: wait.run_id, unitRunId: wait.unit_run_id, businessSystemId: wait.business_system_id, reason: "resource-granted" });
+      return true;
+    });
+  }
+
   async resumeCapabilityRun(unitRunId: string, actionId?: string): Promise<string[]> {
     return this.atomic(async (transaction) => {
       const row = await transaction.query<{ run_id: string }>("SELECT run_id FROM unit_runs WHERE id=? AND status='waiting_resources' AND error='SANDBOX_GRANT_UNSUPPORTED'").get(unitRunId);
@@ -2468,7 +2488,7 @@ export class AsyncBusinessStore {
       SELECT signal.id,signal.kind,signal.source,signal.required_resource
       FROM operator_foreman_signals AS signal JOIN foreman_outbox AS reply ON reply.id=signal.foreman_inbox_id
       WHERE signal.run_id=? AND signal.unit_run_id=? AND signal.foreman_inbox_id=? AND signal.status IN ('queued','acknowledged')
-        AND signal.requires_action=1 AND reply.business_status='applied'
+        AND signal.requires_action=1 AND reply.business_status='applied' AND signal.source<>'resource_dispatch'
         AND (signal.kind<>'permission_request' OR EXISTS (SELECT 1 FROM runtime_permission_grants AS grant_row WHERE grant_row.signal_id=signal.id))
     `).get(runId, unitRunId, inboxId);
     const signal = returned ?? applied;
@@ -2510,11 +2530,14 @@ export class AsyncBusinessStore {
         .run(stagedRef, now, request.id, request.vaultRef);
       if (!updated.changes) return;
       const linked = await transaction.query<{ id: string; run_id: string; session_id: string }>(`
-        SELECT unit.id,unit.run_id,unit.session_id FROM unit_secret_requests AS link JOIN unit_runs AS unit ON unit.id=link.unit_run_id
+        SELECT unit.id,unit.run_id,unit.session_id FROM unit_runs AS unit
         JOIN business_units AS binding ON binding.id=unit.unit_id JOIN business_runs AS run ON run.id=unit.run_id
-        WHERE link.request_id=? AND binding.project_id=? AND binding.kind='operator' AND unit.session_id IS NOT NULL
+        WHERE binding.kind='operator' AND unit.session_id IS NOT NULL AND (
+          (binding.project_id=? AND EXISTS (SELECT 1 FROM unit_secret_requests AS link WHERE link.unit_run_id=unit.id AND link.request_id=?))
+          OR EXISTS (SELECT 1 FROM business_resource_uses AS used WHERE used.unit_run_id=unit.id AND used.resource_id=? AND used.claim_key=unit.session_id)
+        )
           AND unit.status='running' AND run.status IN ('queued','running','failed') ORDER BY unit.run_id,unit.id
-      `).all(request.id, request.projectId);
+      `).all(request.projectId, request.id, request.id);
       const interrupted: RuntimeControlEffects["interrupted"] = [];
       for (const unit of linked) {
         const run = await this.lockBusinessRun(transaction, unit.run_id);
@@ -2991,7 +3014,7 @@ export class AsyncBusinessStore {
         .run(...params);
       const outcome: ActionReceiptOutcome = businessStatus === "applied" ? "applied" : "no_change";
       for (const signal of linkedSignals) {
-        if (!signal.requires_action) continue;
+        if (!signal.requires_action || signal.source === businessResourceSource) continue;
         if (signal.kind === "permission_request" && (signal.receipt_outcome === "returned" || signal.receipt_outcome === "applied"
           || signal.receipt_reason === "capability-resolution-required")) continue;
         if (pending.includes(signal)) {

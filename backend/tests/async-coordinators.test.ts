@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createAsyncApp } from "../src/async-server";
+import { businessResourceRoutes, recoverBusinessResourceWaits } from "../src/business-resource-grants";
 import { AsyncForemanCoordinator, AsyncOperatorCoordinator, executeAsyncMachine } from "../src/async-coordinators";
 import { AsyncBusinessStore } from "../src/async-db";
 import { FakeClock } from "../src/legacy/foundation";
@@ -774,18 +775,31 @@ test("async Operator waits for every linked project secret and retains only succ
     const run = await store.createBusinessRun({ businessSystemId: system.id });
     await coordinator.dispatch(run.id);
     const [waiting] = await store.listUnitRuns(run.id);
-    expect(waiting).toMatchObject({ status: "waiting_resources", error: "waiting-project-secrets" });
+    expect(waiting).toMatchObject({ status: "waiting_resources", error: "waiting-foreman-action" });
     expect(await store.listArtifacts(project.id)).toEqual([]);
+    const [signal] = await store.listOperatorSignals(system.id);
+    expect(signal).toMatchObject({ kind: "secret_request", refs: ["PROJECT_FIRST_TOKEN", "PROJECT_SECOND_TOKEN"] });
+    expect(await store.listSecretRequests(project.id)).toEqual([]);
+    expect(await store.listHumanActionCards(100, undefined, project.id)).toEqual([]);
+    const [inboxId] = await store.listQueuedForemanMessageIds();
+    await store.claimForemanMessage(inboxId);
+    for (const name of ["PROJECT_FIRST_TOKEN", "PROJECT_SECOND_TOKEN"]) {
+      const response = await businessResourceRoutes(new Request("http://localhost/api/v1/factory/resources/resolve", {
+        method: "POST", body: JSON.stringify({ signalId: signal.id, name, kind: "request_human" }),
+      }), { store, inboxId, readSecret: (ref) => app.storage.secret.get(ref), dispatch: () => undefined });
+      expect(response.status).toBe(200);
+    }
+    await store.replyForemanMessage(inboxId, "Requested credentials from the owner.");
     const unrelated = await store.createSecretRequest({ projectId: project.id, name: "UNRELATED_TOKEN", vaultRef: "vault://unrelated" });
     await app.storage.secret.put(unrelated.vaultRef, "unrelated-test-secret");
     await store.markSecretAvailable(unrelated.id);
     expect(await store.resumeResourceRuns(unrelated.id)).toEqual([]);
-    const requests = await store.unitSecretRequests(waiting.id, project.id);
+    const requests = (await store.listSecretRequests(project.id)).filter(({ name }) => name !== "UNRELATED_TOKEN").sort((a, b) => a.name.localeCompare(b.name));
     expect(requests).toHaveLength(2);
     const setAvailable = async (request: (typeof requests)[number]) => {
       await app.storage.secret.put(request.vaultRef, `temporary-${request.name}`);
       await store.markSecretAvailable(request.id);
-      return store.resumeResourceRuns(request.id);
+      return recoverBusinessResourceWaits(store);
     };
     expect(await setAvailable(requests[0])).toEqual([]);
     await coordinator.dispatch(run.id);
@@ -796,6 +810,7 @@ test("async Operator waits for every linked project secret and retains only succ
     expect((await store.getBusinessRun(run.id))?.status).toBe("completed");
     expect(await store.listArtifacts(project.id)).toMatchObject([{ summary: "[REDACTED]" }]);
     expect(await store.listQueuedForemanMessageIds()).toEqual([]);
+    expect(await recoverBusinessResourceWaits(store)).toEqual([]);
   } finally {
     await coordinator.close();
     await app.shutdown();

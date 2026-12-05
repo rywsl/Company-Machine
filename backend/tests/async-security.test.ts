@@ -243,8 +243,9 @@ for (const kind of ["local", "openbao"] as const) {
     const root = mkdtempSync(join(tmpdir(), "mao-deployment-vault-scope-"));
     const projectId = "vault-scope-project";
     const operator = "vault-scope-operator";
+    const foreman = "vault-scope-foreman";
     const admin = "vault-scope-admin";
-    process.env.MAO_AUTH_SCOPES_JSON = JSON.stringify({ [operator]: { role: "operator", projects: [projectId] }, [admin]: { role: "admin" } });
+    process.env.MAO_AUTH_SCOPES_JSON = JSON.stringify({ [operator]: { role: "operator", projects: [projectId] }, [foreman]: { role: "foreman", projects: [projectId] }, [admin]: { role: "admin" } });
     process.env.MAO_CSRF_TOKEN = "vault-scope-csrf";
     const providerCalls: string[] = [];
     const syntheticValues = new Map<string, string>();
@@ -270,10 +271,11 @@ for (const kind of ["local", "openbao"] as const) {
         return { status: response.status, body: await response.json() as { id: string; vaultRef: string; code?: string } };
       };
       const forbidden = { status: 403, body: { code: "FORBIDDEN_SECRET_NAMESPACE" } };
+      expect(await post(requests, { projectId, name: "OPERATOR_DIRECT" })).toMatchObject({ status: 403, body: { code: "FORBIDDEN_ROLE" } });
       const reserved = ["vault://shadow/fixture", "vault://kms/key/fixture"];
       if (kind === "openbao") reserved.push("vault://secret/shadow/fixture", "vault:///./kms/key/fixture");
       for (const vaultRef of reserved) {
-        expect(await post(requests, { projectId, name: "RESERVED", vaultRef })).toMatchObject(forbidden);
+        expect(await post(requests, { projectId, name: "RESERVED", vaultRef }, foreman)).toMatchObject(forbidden);
         const historical = await store.createSecretRequest({ projectId, name: "HISTORICAL", vaultRef });
         for (const action of ["value", "ready", "deny", "revoke", "rotate"]) {
           expect(await post(requests + "/" + historical.id + "/" + action, { value: "synthetic" })).toMatchObject(forbidden);
@@ -284,10 +286,10 @@ for (const kind of ["local", "openbao"] as const) {
       expect((await store.listSecretRequests(projectId)).map(({ name }) => name)).toEqual(reserved.map(() => "HISTORICAL"));
 
       const ordinaryRef = kind === "local" ? "vault://secret/shadow/ordinary" : "vault://project/historical-fixture";
-      const ordinary = await post(requests, { projectId, name: "ORDINARY", vaultRef: ordinaryRef });
+      const ordinary = await post(requests, { projectId, name: "ORDINARY", vaultRef: ordinaryRef }, foreman);
       expect(ordinary).toMatchObject({ status: 201, body: { vaultRef: ordinaryRef } });
       expect((await post(requests + "/" + ordinary.body.id + "/value", { value: "ordinary-fixture" })).status).toBe(200);
-      const generated = await post(requests, { projectId, name: "GENERATED" });
+      const generated = await post(requests, { projectId, name: "GENERATED" }, foreman);
       expect(generated.status).toBe(201);
       expect(generated.body.vaultRef).toStartWith("vault://secret/");
 

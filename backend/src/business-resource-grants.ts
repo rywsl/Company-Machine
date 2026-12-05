@@ -1,0 +1,259 @@
+import type { AsyncBusinessStore } from "./async-db";
+import type { SqliteStore } from "./db";
+import type { SecretRequest } from "./models";
+import { upsert } from "./sql";
+import type { AsyncStateDatabase, StateDatabase } from "./state-database";
+import { isDeploymentVaultReference, openBaoVaultKey } from "./vault";
+
+export const businessResourceSource = "resource_dispatch";
+export const businessResourceGrantSchema = `
+  CREATE TABLE IF NOT EXISTS business_resource_grants (
+    unit_id VARCHAR(191) NOT NULL, binding_name VARCHAR(191) NOT NULL,
+    kind VARCHAR(32) NOT NULL, resource_id VARCHAR(191) NOT NULL,
+    revoked_at VARCHAR(40), updated_at VARCHAR(40) NOT NULL,
+    PRIMARY KEY (unit_id,binding_name)
+  );
+  CREATE TABLE IF NOT EXISTS business_resource_uses (
+    unit_run_id VARCHAR(191) NOT NULL, resource_id VARCHAR(191) NOT NULL,
+    claim_key VARCHAR(191) NOT NULL,
+    PRIMARY KEY (unit_run_id,resource_id)
+  );
+  CREATE TABLE IF NOT EXISTS business_resource_resolutions (
+    signal_id VARCHAR(191) NOT NULL, name VARCHAR(191) NOT NULL,
+    kind VARCHAR(32) NOT NULL, resource_id VARCHAR(191) NOT NULL,
+    PRIMARY KEY (signal_id,name)
+  );
+`;
+
+export type BusinessResourceKind = "secret" | "machine" | "browser_account";
+type Database = StateDatabase | AsyncStateDatabase;
+type Store = SqliteStore | AsyncBusinessStore;
+type Grant = { name: string; kind: BusinessResourceKind; resourceId: string };
+type WaitRow = { id: string; run_id: string; unit_run_id: string; unit_id: string; business_system_id: string; project_id: string; foreman_inbox_id: string; refs: string; detail: string | null; foreman_status: string };
+
+const waitSelect = `SELECT signal.id,signal.run_id,signal.unit_run_id,signal.unit_id,signal.business_system_id,
+  signal.project_id,signal.foreman_inbox_id,signal.refs,signal.detail,inbox.status AS foreman_status
+  FROM operator_foreman_signals AS signal JOIN unit_runs AS unit ON unit.id=signal.unit_run_id AND unit.run_id=signal.run_id
+  JOIN business_runs AS run ON run.id=signal.run_id
+  JOIN foreman_outbox AS inbox ON inbox.id=signal.foreman_inbox_id
+  WHERE signal.source='resource_dispatch' AND signal.status IN ('queued','acknowledged')
+    AND unit.waiting_foreman_id=signal.foreman_inbox_id AND unit.status='waiting_resources'
+    AND run.status IN ('queued','running','failed')`;
+
+export async function getPendingBusinessResourceSignal(db: Database, signalId: string) {
+  const row = await db.query<WaitRow>(waitSelect + " AND signal.id=?").get(signalId);
+  return row ? { ...row, names: JSON.parse(row.refs) as string[] } : undefined;
+}
+
+export async function hasBusinessResourceGrant(db: Database, unitId: string, kind: BusinessResourceKind, resourceId: string): Promise<boolean> {
+  return Boolean(await db.query("SELECT 1 FROM business_resource_grants WHERE unit_id=? AND kind=? AND resource_id=? AND revoked_at IS NULL")
+    .get(unitId, kind, resourceId));
+}
+
+export async function listBusinessResourceGrants(db: Database, unitId: string): Promise<Grant[]> {
+  return await db.query<Grant>("SELECT binding_name AS name,kind,resource_id AS \"resourceId\" FROM business_resource_grants WHERE unit_id=? AND revoked_at IS NULL ORDER BY binding_name").all(unitId);
+}
+
+export async function readBoundBusinessSecrets(store: Store, unitRunId: string, claimKey: string, grants: Grant[]) {
+  return Promise.all(grants.filter(({ kind }) => kind === "secret").map(async (grant) => ({
+    ...grant, secret: await readBusinessSecret(store, unitRunId, claimKey, grant.resourceId),
+  })));
+}
+
+async function readBusinessSecret(store: Store, unitRunId: string, claimKey: string, resourceId: string) {
+  const columns = ["unit_run_id", "resource_id", "claim_key"];
+  await store.db.query(upsert(store.db.dialect ?? "sqlite", "business_resource_uses", columns, columns.slice(0, 2), [columns[2]]))
+    .run(unitRunId, resourceId, claimKey);
+  return store.getSecretRequest(resourceId);
+}
+
+export function isBusinessCredentialName(name: unknown): name is string {
+  return typeof name === "string" && /^[A-Z][A-Z0-9_]{0,95}$/.test(name)
+    && !/^(?:PATH|HOME|USERPROFILE|SYSTEMROOT|COMSPEC|SHELL|TMP|TEMP|TMPDIR|LD_.*|DYLD_.*|NODE_.*|BUN_.*|MAO_.*|GIT_.*|DOCKER_.*|PODMAN_.*|KIRI_.*|CONTAINER_HOST|CONTAINER_CONNECTION|CONTAINERS_.*|REGISTRY_AUTH_FILE)$/.test(name);
+}
+
+export function businessResourceSignal(unit: { id: string; businessSystemId: string; projectId?: string }, attempt: { id: string; runId: string }, needs: ReadonlyMap<string, string | undefined>) {
+  const names = [...needs.keys()].sort();
+  return {
+    runId: attempt.runId, unitRunId: attempt.id, unitId: unit.id, businessSystemId: unit.businessSystemId, projectId: unit.projectId,
+    kind: "secret_request", severity: "blocking", source: businessResourceSource, requiredResource: names[0],
+    summary: `Operator 向 Foreman 申请 ${names.join("、")}`,
+    detail: [...needs].flatMap(([name, purpose]) => purpose ? [`${name} ${purpose}`] : []).join("\n").slice(0, 2000),
+    refs: names, requiresAction: true, requestedAction: "在工厂资源中查找并绑定，或发起授权",
+  } as const;
+}
+
+const key = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,190}$/.test(value);
+
+async function applyGrant(store: Store, unitId: string, grant: Grant, signalId?: string) {
+  const previous = await store.db.query<Grant>('SELECT binding_name AS name,kind,resource_id AS "resourceId" FROM business_resource_grants WHERE unit_id=? AND binding_name=? AND revoked_at IS NULL')
+    .get(unitId, grant.name);
+  const columns = ["unit_id", "binding_name", "kind", "resource_id", "revoked_at", "updated_at"];
+  await store.db.query(upsert(store.db.dialect ?? "sqlite", "business_resource_grants", columns, columns.slice(0, 2), columns.slice(2)))
+    .run(unitId, grant.name, grant.kind, grant.resourceId, null, store.timestamp());
+  if (signalId) {
+    const resolutionColumns = ["signal_id", "name", "kind", "resource_id"];
+    await store.db.query(upsert(store.db.dialect ?? "sqlite", "business_resource_resolutions", resolutionColumns, resolutionColumns.slice(0, 2), resolutionColumns.slice(2)))
+      .run(signalId, grant.name, grant.kind, grant.resourceId);
+  }
+  if (previous?.kind === "secret" && (grant.kind !== previous.kind || grant.resourceId !== previous.resourceId)) {
+    await fenceGrantedCredential(store, unitId, previous.resourceId);
+  }
+  await store.appendEvent("business.resource.bound", { unitId, ...grant });
+}
+
+async function fenceGrantedCredential(store: Store, unitId: string, resourceId: string) {
+  const claim = "getUnitRunOwnerToken" in store
+    ? "(SELECT owner.token FROM unit_run_owners AS owner WHERE owner.unit_run_id=unit_runs.id)"
+    : "unit_runs.session_id";
+  await store.db.query(`UPDATE unit_runs SET error='project-secret-updated',updated_at=?
+    WHERE unit_id=? AND status='running' AND EXISTS (
+      SELECT 1 FROM business_resource_uses AS used WHERE used.unit_run_id=unit_runs.id AND used.resource_id=? AND used.claim_key=${claim}
+    )`).run(store.timestamp(), unitId, resourceId);
+}
+
+/** Recovered by the control plane even when there is no open browser or Foreman session. */
+export async function recoverBusinessResourceWaits(store: Store): Promise<string[]> {
+  const runs = new Set<string>();
+  for (const row of await store.db.query<WaitRow>(waitSelect).all()) {
+    const names = JSON.parse(row.refs) as string[];
+    if (!names.length) continue;
+    const grants = await store.db.query<Grant>('SELECT name,kind,resource_id AS "resourceId" FROM business_resource_resolutions WHERE signal_id=? ORDER BY name').all(row.id);
+    const bindings = names.flatMap((name) => grants.filter((grant) => grant.name === name));
+    if (bindings.length !== names.length) continue;
+    if (!await store.completeBusinessResourceWait(row, bindings)) continue;
+    runs.add(row.run_id);
+  }
+  return [...runs];
+}
+
+export async function completeBrowserResource(store: Store, input: { signalId: string; name: string; accountId: string; secretRequestId?: string }): Promise<string[]> {
+  const signal = await getPendingBusinessResourceSignal(store.db, input.signalId);
+  if (!signal?.names.includes(input.name)) return [];
+  if (input.secretRequestId) {
+    const item = await store.getSecretRequest(input.secretRequestId);
+    if (item?.status !== "available" || item.projectId !== signal.project_id) return [];
+    await applyGrant(store, signal.unit_id, { name: input.name, kind: "secret", resourceId: item.id }, signal.id);
+  } else {
+    await applyGrant(store, signal.unit_id, { name: input.name, kind: "browser_account", resourceId: input.accountId }, signal.id);
+  }
+  return recoverBusinessResourceWaits(store);
+}
+
+export const resourceWaitReady = (count: number) => `SELECT COUNT(*) AS count FROM business_resource_grants AS grant_row
+  JOIN business_resource_resolutions AS resolution ON resolution.signal_id=? AND resolution.name=grant_row.binding_name
+    AND resolution.kind=grant_row.kind AND resolution.resource_id=grant_row.resource_id
+  LEFT JOIN secret_requests AS credential ON credential.id=grant_row.resource_id AND grant_row.kind='secret'
+  LEFT JOIN business_units AS machine ON machine.id=grant_row.resource_id AND grant_row.kind='machine'
+  WHERE grant_row.unit_id=? AND grant_row.revoked_at IS NULL
+    AND grant_row.binding_name IN (${Array.from({ length: count }, () => "?").join(",")})
+    AND (grant_row.kind='browser_account' OR credential.status='available' OR machine.status='ready')`;
+
+export type BusinessResourceWait = WaitRow;
+export type BusinessResourceBinding = Grant;
+
+type BrowserAccount = { id: string; name: string; status?: string };
+type BusinessResourceRoutesOptions = {
+  store: Store;
+  browserAccounts?: () => BrowserAccount[] | Promise<BrowserAccount[]>;
+  readSecret: (ref: string) => Promise<string | undefined>;
+  secretProvider?: "local" | "openbao";
+  inboxId?: string;
+  projectScope?: string;
+  dispatch: (runId: string) => void;
+};
+
+function projectBusinessSecret(secret: SecretRequest, provider: "local" | "openbao") {
+  return secret.metadata.kind !== "source-tool" && secret.vaultRef.startsWith("vault://")
+    && !isDeploymentVaultReference(secret.vaultRef, provider)
+    && !/^(?:harness|resource)(?:\/|$)/i.test(openBaoVaultKey(secret.vaultRef));
+}
+
+const reply = (value: unknown, status = 200) => Response.json(value, { status, headers: { "cache-control": "no-store" } });
+const reject = (code: string, status = 400) => reply({ code, error: code }, status);
+
+export async function businessResourceRoutes(request: Request, options: BusinessResourceRoutesOptions): Promise<Response> {
+  const { store, inboxId, projectScope, secretProvider = "local" } = options;
+  const url = new URL(request.url);
+  const operation = url.pathname.split("/").at(-1);
+  if (operation === "resources" && request.method === "GET") {
+    const systems = (await store.listBusinessSystems()).filter(({ status }) => status === "active");
+    const activeSystems = new Set(systems.map(({ id }) => id));
+    const projects = (await Promise.all(systems.map(({ id }) => store.listProjects(id)))).flat();
+    const projectNames = new Map(projects.map(({ id, name }) => [id, name]));
+    const secrets = (await store.listSecretRequests()).filter((secret) => secret.status === "available" && projectBusinessSecret(secret, secretProvider) && projectNames.has(secret.projectId));
+    const machines = (await Promise.all(systems.map(({ id }) => store.listBusinessUnits(id)))).flat()
+      .filter((unit) => activeSystems.has(unit.businessSystemId) && unit.kind === "machine" && unit.status === "ready" && (unit.metadata.authoredMachine || unit.metadata.browserMachine));
+    const accounts = (await options.browserAccounts?.() ?? []).filter((account) => account.status === undefined || account.status === "ready");
+    const cursor = (item: { id: string; kind: string }) => `${item.kind}:${item.id}`;
+    const after = url.searchParams.get("after") ?? "";
+    const query = url.searchParams.get("q")?.trim().toLowerCase();
+    const matches = [
+      ...secrets.map((item) => ({ id: item.id, kind: "secret", name: item.name, projectId: item.projectId, project: projectNames.get(item.projectId), purpose: item.metadata.purpose })),
+      ...machines.map((item) => ({ id: item.id, kind: "machine", name: item.name, systemId: item.businessSystemId, projectId: item.projectId, ...machineResource(item.metadata) })),
+      ...accounts.map((item) => ({ id: item.id, kind: "browser_account", name: item.name })),
+    ].filter((item) => cursor(item) > after && (!query || Object.values(item).some((value) => typeof value === "string" && value.toLowerCase().includes(query))))
+      .sort((left, right) => cursor(left) < cursor(right) ? -1 : Number(cursor(left) > cursor(right)));
+    return reply({ items: matches.slice(0, 50), nextCursor: matches.length > 50 ? cursor(matches[49]) : null });
+  }
+  if (request.method !== "POST" || !["resolve", "bind", "revoke"].includes(operation ?? "")) return reject("RESOURCE_OPERATION_UNKNOWN", 404);
+  const args = await request.json().catch(() => null) as Record<string, unknown> | null;
+  if (!args || typeof args !== "object" || Array.isArray(args)) return reject("RESOURCE_REQUEST_INVALID");
+  const signal = operation === "resolve" && key(args.signalId) ? await getPendingBusinessResourceSignal(store.db, args.signalId) : undefined;
+  if (operation === "resolve" && (!signal || signal.foreman_inbox_id !== inboxId || signal.foreman_status !== "claimed")) return reject("RESOURCE_SIGNAL_UNAVAILABLE", 409);
+  const unitId = signal?.unit_id ?? args.unitId;
+  if (!key(unitId)) return reject("RESOURCE_REQUEST_INVALID");
+  const unit = await store.getBusinessUnit(unitId);
+  if (!unit || unit.status === "archived" || (projectScope && unit.projectId !== projectScope)
+    || (!signal && args.systemId !== unit.businessSystemId)) return reject("RESOURCE_TARGET_UNAVAILABLE", 404);
+  const name = args.name;
+  const handle = args.resourceId;
+  const kind = args.kind;
+  if (signal && (!key(name) || !signal.names.includes(name))) return reject("RESOURCE_NAME_INVALID");
+  if (operation === "revoke") {
+    if (!key(handle) || !["secret", "machine", "browser_account"].includes(String(kind))) return reject("RESOURCE_REQUEST_INVALID");
+    const grants = await listBusinessResourceGrants(store.db, unitId);
+    for (const grant of grants.filter((item) => item.kind === kind && item.resourceId === handle && (!name || item.name === name))) {
+      const at = store.timestamp();
+      await store.db.query("UPDATE business_resource_grants SET revoked_at=?,updated_at=? WHERE unit_id=? AND binding_name=? AND kind=? AND resource_id=? AND revoked_at IS NULL")
+        .run(at, at, unitId, grant.name, kind, handle);
+      await store.appendEvent("business.resource.revoked", { unitId, ...grant });
+      if (grant.kind === "secret") await fenceGrantedCredential(store, unitId, grant.resourceId);
+    }
+    return reply({ status: "revoked" });
+  }
+  let binding: Grant;
+  if (kind === "request_human" && signal && unit.projectId && key(name)) {
+    const metadata = { purpose: typeof args.purpose === "string" ? args.purpose.slice(0, 1000) : signal.detail ?? undefined };
+    const existing = (await store.listSecretRequests()).find((item) => item.projectId === unit.projectId && item.name === name
+      && ["requested", "available"].includes(item.status) && projectBusinessSecret(item, secretProvider));
+    const item = existing ?? await store.createSecretRequest({ projectId: unit.projectId, name, vaultRef: `vault://secret/${store.uuid()}`, metadata });
+    binding = { name, kind: "secret", resourceId: item.id };
+  } else if (kind === "secret" && key(handle)) {
+    const item = await store.getSecretRequest(handle);
+    const variable = name ?? item?.name;
+    if (!item || item.status !== "available" || !projectBusinessSecret(item, secretProvider) || !isBusinessCredentialName(variable) || !await options.readSecret(item.vaultRef)) return reject("RESOURCE_SECRET_UNAVAILABLE", 409);
+    binding = { name: variable, kind, resourceId: handle };
+  } else if (kind === "machine" && key(handle)) {
+    const machine = await store.getBusinessUnit(handle);
+    const system = machine && await store.getBusinessSystem(machine.businessSystemId);
+    if (unit.kind !== "operator" || machine?.kind !== "machine" || machine.status !== "ready" || system?.status !== "active"
+      || (!machine.metadata.authoredMachine && !machine.metadata.browserMachine)) return reject("RESOURCE_MACHINE_UNAVAILABLE", 409);
+    binding = { name: key(name) ? name : `machine:${handle}`, kind, resourceId: handle };
+  } else if (kind === "browser_account" && key(handle)) {
+    const account = (await options.browserAccounts?.())?.find(({ id }) => id === handle);
+    if (!account || (account.status && account.status !== "ready")) return reject("RESOURCE_ACCOUNT_UNAVAILABLE", 409);
+    binding = { name: key(name) ? name : `browser:${handle}`, kind, resourceId: handle };
+  } else {
+    return reject("RESOURCE_REQUEST_INVALID");
+  }
+  await applyGrant(store, unitId, binding, signal?.id);
+  const runs = await recoverBusinessResourceWaits(store);
+  for (const runId of runs) options.dispatch(runId);
+  return reply({ status: kind === "request_human" && !runs.includes(signal!.run_id) ? "waiting_human" : "bound", ...binding, unitId, resumed: runs });
+}
+
+function machineResource(metadata: Record<string, unknown>) {
+  const item = (metadata.browserMachine ?? metadata.authoredMachine) as Record<string, unknown>;
+  return { accountId: item.accountId, usage: item.usage };
+}
