@@ -159,7 +159,7 @@ export function ChromeWorkbench({authorizationId,onClose}:{authorizationId?:stri
     <div className="page-heading"><div className="inline-reference-title"><MonitorIcon/><h1>浏览器工作台</h1></div><button className="secondary-button" onClick={onClose}>返回</button></div>
     {status?.state!=="ready" && <section className="panel"><BrowserSettings/></section>}
     {location && <div className="browser-auth-strip" role="status"><strong>浏览器授权</strong>
-      <span>{location.status==="applied"?"已授权，原任务已恢复":location.detail || (location.status==="verified"?"已验证，正在恢复任务":"等待账号验证")}</span>
+      <span>{location.detail || (location.status==="applied"?"已授权":location.status==="verified"?"已验证，正在恢复任务":"等待账号验证")}</span>
       {location.userCode && <code>{location.userCode}</code>}
       {location.canEnterCode && <form onSubmit={e=>{e.preventDefault();guarded(async()=>{if (token) await release(); await write("/authorizations/"+location.id+"/code",{value:otp});setOtp("");});}}><input type="password" autoComplete="one-time-code" aria-label="一次性验证码" placeholder="一次性验证码" value={otp} onChange={e=>setOtp(e.target.value)}/><button>提交</button></form>}
     </div>}

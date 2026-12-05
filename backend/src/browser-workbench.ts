@@ -20,6 +20,9 @@ export class BrowserWorkbench {
     this.auth = new BrowserAuthorizations(store,chrome,secret, async (spec,secretRequestId) => {
       const runs = await completeBrowserResource(store,{signalId:spec.signalId,name:spec.name,accountId:spec.accountId,secretRequestId});
       for (const id of runs) dispatch(id);
+      const decision = await store.db.query<{status:string}>(`SELECT signal.status FROM operator_foreman_signals AS signal JOIN business_resource_resolutions AS r ON r.signal_id=signal.id WHERE signal.id=? AND r.name=? AND r.resource_id=?`).get(spec.signalId,spec.name,secretRequestId ?? spec.accountId);
+      if (!decision || !["queued","acknowledged","resolved"].includes(decision.status)) return "ended";
+      return decision.status === "resolved" ? "resumed" : "waiting";
     },options);
     this.restored = Promise.resolve(store.getPlatformRecord("browser.workbench")).then(saved => {
       if (!this.stopped && saved?.value.enabled === true) { chrome.setEnabled(true); this.auth.startWatching(); }

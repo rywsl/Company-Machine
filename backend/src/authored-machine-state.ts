@@ -1,4 +1,5 @@
 import type { AsyncStateDatabase, StateDatabase } from "./state-database";
+import { browserMachineSchema } from "./browser-machine";
 
 export const authoredMachineStateSchema = `
   CREATE TABLE IF NOT EXISTS authored_machine_state (
@@ -7,6 +8,7 @@ export const authoredMachineStateSchema = `
   CREATE TABLE IF NOT EXISTS authored_machine_calls (
     id VARCHAR(71) PRIMARY KEY, digest VARCHAR(71) NOT NULL, output TEXT NOT NULL
   );
+  ${browserMachineSchema}
 `;
 
 type State = { revision: number; value: string };

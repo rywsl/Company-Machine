@@ -180,6 +180,7 @@ Kiri 厂长验收必须在 Linux 进程中执行。验收前用 `MAO_CONTAINER_R
 | `backend/tests/external-archive.test.ts` | 使用冻结 Registry 声明的外部资源、脱敏与 CAS 摘要绑定、恢复与目标资源重绑 |
 | `backend/tests/archive-review.test.ts` | 业务指定 Operator 的审查配置、与输入摘要绑定的脱敏、CAS 附件闭包、不可审查内容排除和篡改校验 |
 | `backend/tests/authored-machine.test.ts` | Bun Machine 固定源码快照、共享状态并发写入、防止过期工位提交、调用回执幂等和 Bundle 导入后两个无项目 Operator 通过邮箱客户端共享状态。设置 `MAO_TEST_AUTHORED_MACHINE_PODMAN=1` 让导入回归使用真实 Podman 容器执行 TS 入口 |
+| `backend/tests/browser-machine.test.ts` | 网页 Machine 同页交接、回执核验、自动启用、回退与幂等。设置 `MAO_TEST_CHROME_EXECUTABLE` 对站点选择器变化走真实 Chrome 回归 |
 | `backend/tests/browser-authorization.test.ts` | 浏览器登录账号核验、登录弹窗与后台恢复、OAuth PKCE 状态和授权码幂等、设备码退避及 Vault 凭据边界 |
 | `backend/tests/portable-sanitizer.test.ts` | 业务包提示词、嵌套配置、本地路径、URL 凭据和跨读取边界密钥的统一脱敏 |
 | `backend/tests/changesets.test.ts` | ChangeSet 受理、Git 候选、MRL 风险、合同验证和影子运行 |

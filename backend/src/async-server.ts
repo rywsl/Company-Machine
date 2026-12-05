@@ -60,6 +60,7 @@ import { canonicalJson, type Clock } from "./legacy/foundation";
 import type { RunPlan } from "./legacy/runplan";
 import { FactoryError } from "./legacy/errors";
 import { AuthoredMachineRuntime, asyncAuthoredMachineState, parseAuthoredMachinePublication, prepareAuthoredMachinePublication } from "./authored-machine";
+import { BrowserMachineRuntime, browserMachineDefinition, parseBrowserMachinePublication } from "./browser-machine";
 import { selectedContainerProvider } from "../runtime/selected";
 import type { ContainerProvider, RuntimeHealth } from "../runtime/podman";
 import { isDeploymentVaultReference } from "./vault";
@@ -447,7 +448,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     return latest?.image === image && latest.image_origin === "managed" ? latest : undefined;
   };
   const dispatchersPromise: Promise<AsyncDispatchers> = Promise.all([storePromise, kernelPromise]).then(([store, kernel]) => options.dispatchers ?? createAsyncDispatchers({
-    authoredMachines: new AuthoredMachineRuntime({ provider: () => runtime, prepareSources, state: asyncAuthoredMachineState(store.db) }),
+    authoredMachines: new AuthoredMachineRuntime({ provider: () => runtime, prepareSources, state: asyncAuthoredMachineState(store.db), browser: new BrowserMachineRuntime(store.db, managedBrowser) }),
     store, cwd: options.cwd, spawn: options.spawn, acpSpawn: options.acpSpawn, deepSeekCheckpointRoot: asyncRoot,
     foremanWorkspaceRoot: join(asyncRoot, "foreman", "workspaces"),
     factoryRoot: asyncRoot,
@@ -1719,7 +1720,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const input = await body();
         if (typeof input.id !== "string" || typeof input.kind !== "string" || !["operator", "machine"].includes(input.kind) || typeof input.name !== "string") return response({ error: "id, kind and name are required" }, 400);
         if (input.metadata && typeof input.metadata === "object") {
-          if (Object.hasOwn(input.metadata, "authoredMachine")) return response({ error: "请通过厂长邮箱发布 Machine" }, 400);
+          if (Object.hasOwn(input.metadata, "authoredMachine") || Object.hasOwn(input.metadata, "browserMachine")) return response({ error: "请通过厂长邮箱发布 Machine" }, 400);
           if ((input.metadata as Record<string, unknown>).operator_role === "developer") return response({ error: "请通过厂长邮箱创建独立开发 Operator" }, 400);
         }
         const projectId = typeof input.projectId === "string" ? input.projectId : typeof input.project_id === "string" ? input.project_id : undefined;
@@ -1786,6 +1787,31 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         }
         await business.appendEvent("business-unit.machine.published", { unitId, businessSystemId: systemId, projectId: project.id });
         return response({ id: unitId, status: "ready", ...definition }, previous ? 200 : 201);
+      }
+      const browserMachinePath = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/machines\/browser(?:\/([^/]+)\/rollback)?$/);
+      if (browserMachinePath && method === "POST") {
+        if (!mailboxRequest) return response({ code: "FORBIDDEN_ROLE", message: "请通过厂长邮箱管理网页 Machine" }, 403);
+        const systemId = id(browserMachinePath[1]);
+        const input = await body();
+        const browserMachines = new BrowserMachineRuntime(business.db, managedBrowser);
+        if (browserMachinePath[2]) {
+          const unit = await business.getBusinessUnit(id(browserMachinePath[2]));
+          if (!unit || unit.businessSystemId !== systemId || unit.projectId !== input.projectId || !browserMachineDefinition(unit)) return response({ error: "找不到网页 Machine" }, 404);
+          const recipeId = await browserMachines.rollback(unit.id);
+          if (!recipeId) return response({ error: "没有可回退的网页流程版本" }, 409);
+          await business.appendEvent("business-unit.machine.workflow.rolled-back", { unitId: unit.id, businessSystemId: systemId, recipeId });
+          return response({ id: unit.id, status: unit.status, recipeId });
+        }
+        const publication = parseBrowserMachinePublication(input);
+        if (!publication || !browserMachines.hasAccount(publication.accountId)) return response({ error: "网页 Machine 参数或账号无效" }, 400);
+        const { projectId, name, recipe, ...definition } = publication;
+        if ((await business.getProject(projectId))?.businessSystemId !== systemId) return response({ error: "找不到 Machine 的来源项目" }, 404);
+        const unitId = business.uuid();
+        const recipeId = await browserMachines.initRecipe(unitId, recipe);
+        await business.createBusinessUnit({ id: unitId, businessSystemId: systemId, projectId, kind: "machine", name,
+          machineRef: `browser://machine/${unitId}`, status: "ready", metadata: { browserMachine: definition } });
+        await business.appendEvent("business-unit.machine.published", { unitId, businessSystemId: systemId, projectId });
+        return response({ id: unitId, status: "ready", recipeId }, 201);
       }
       const scriptMatch = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/units\/([^/]+)\/script$/);
       if (scriptMatch && method === "GET") {

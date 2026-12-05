@@ -10,7 +10,7 @@ export const platformContractTarget = "/factory/ctl/platform";
 export const platformContractEnv = "MAO_PLATFORM_CONTRACT_ROOT";
 export const operatorMailboxTarget = "/factory/operator";
 export const operatorMailboxEnv = "MAO_OPERATOR_MAILBOX";
-export const operatorMachineContract = "Read contract/machines.md in MAO_PLATFORM_CONTRACT_ROOT to discover and call shared Machines through your Operator mailbox.";
+export const operatorMachineContract = "Read contract/machines.md in MAO_PLATFORM_CONTRACT_ROOT to discover shared Machines and continue using approved browser sessions through your Operator mailbox.";
 export const operatorToolManifestTarget = platformContractTarget + "/tool-manifest.json";
 export const operatorToolManifestEnv = "MAO_OPERATOR_TOOL_MANIFEST";
 
@@ -36,6 +36,9 @@ const CONTRACTS: Record<string, string> = {
     "Use the returned id and usage. Run the same client with machine.call and a JSON argument containing machineId, input and requestId. Choose a distinct requestId per logical call and reuse it on retry within this unit run.",
     "In a Bun or Node script, import { request } from the file URL for MAO_PLATFORM_CONTRACT_ROOT/machine.mjs. await request('machine.list') returns {items,nextCursor}. await request('machine.call',{machineId,input,requestId}) returns {output}.",
     "A Machine receives the platform-verified caller and can maintain shared JSON state across calls.",
+    "A Machine with kind=browser uses an authorized Chrome account. machine.call returns status=completed or status=needs_agent. For needs_agent, keep the original machineId, requestId and input. Use machine.browser.observe to inspect the existing tab, machine.browser.step with a step to continue, then machine.browser.repair with verify to save the observed successful steps as a revision.",
+    'Steps include {"type":"click","selector":"#submit","receipt":{"origin":"https://service.example","selector":"#receipt"}}, {"type":"fill","selector":"#name","input":"name"}, {"type":"press","key":"Enter","selector":"#name"}, {"type":"navigate","url":"https://service.example/form"}, and {"type":"waitFor","selector":"#ready"}. A fill step reads the named field from the original input. A verification condition contains origin, selector, and optional pathPrefix and text. Use a business receipt for side effects.',
+    'After Foreman fulfills a browser account request, run the same client with browser.session.list. Use browser.session.observe with {"sessionId":"<returned id>"} to inspect the verified tab. Use browser.session.step with sessionId and an action to navigate within the approved site, click, fill with text, press a key, wait for a selector, or read visible text. The browser session is usable as soon as login authorization is applied.',
   ].join("\n"),
   "message-port.md": [
     "# Operator message port",
@@ -148,7 +151,8 @@ export function openOperatorMailbox(onSignal?: (args: Record<string, unknown>) =
   let active = true;
   const server = new CtlServer(root, {
     handle: async ({ id, op, args }) => {
-      if (active && machines && (op === "machine.list" || op === "machine.call")) {
+      if (active && machines && ["machine.list", "machine.call", "machine.browser.observe", "machine.browser.step", "machine.browser.repair",
+        "browser.session.list", "browser.session.observe", "browser.session.step"].includes(op)) {
         try {
           return { id, ok: true, result: await machines(op, args, id), error: null };
         } catch (error) {

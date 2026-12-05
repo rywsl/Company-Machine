@@ -18,6 +18,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { RandomIds, canonicalBytes, digestBytes, type Clock } from "./legacy/foundation";
 import { AuthoredMachineRuntime, syncAuthoredMachineState, parseAuthoredMachinePublication, prepareAuthoredMachinePublication } from "./authored-machine";
+import { BrowserMachineRuntime, browserMachineDefinition, parseBrowserMachinePublication } from "./browser-machine";
 import { fileDownloadName, mediaTypeFromBytes, mediaTypeOf, Warehouse } from "./legacy/warehouse";
 import { businessSystemDisabled, businessSystemHidden, type Artifact, type BusinessConversion, type BusinessSystem, type Event, type HarnessProfile, type OperatorSignalKind, type OperatorSignalSeverity, type ProjectUpdate, type TalkMessage } from "./models";
 import type { RuntimeHealth } from "../runtime/podman";
@@ -660,7 +661,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const provider = runtime as Partial<ContainerProvider>;
       if (typeof provider.open !== "function") throw new FactoryError("AUTHORED_MACHINE_RUNTIME", "当前运行时无法启动 Machine 容器");
       return runtime as ContainerProvider;
-    }, prepareSources: prepareMachineSources, state: syncAuthoredMachineState(store.db) }),
+    }, prepareSources: prepareMachineSources, state: syncAuthoredMachineState(store.db), browser: new BrowserMachineRuntime(store.db, managedBrowser) }),
     store, events, materialStage: (target) => target === "native" || supportsContainerMounts() ? createMaterialFileStage(uploads()) : undefined,
     ...options.operator, onProgress: dispatchOperatorRun, ensureRuntime, readSecret: (ref) => storage.secret.get(ref),
     prepareHarnessImage: imagePreparation(options.operator),
@@ -1094,9 +1095,10 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: { ...defaultHeaders(), "access-control-allow-methods": "GET,POST,PUT,OPTIONS", "access-control-allow-headers": "authorization,content-type,last-event-id,x-mao-csrf" } });
     const factoryLinksPath = url.pathname === "/api/v1/factory/links" || url.pathname === "/api/v1/factory/links/disconnect";
     const authoredMachinePath = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/machines\/authored$/);
+    const browserMachinePath = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/machines\/browser(?:\/([^/]+)\/rollback)?$/);
     const developerOperatorPath = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/operators\/developer$/);
     const trustedMailbox = foremanMailboxRequests.has(request)
-      && (browserMailboxInbox(request) || factoryLinksPath || authoredMachinePath || developerOperatorPath || foremanMailboxRunSystems(request) !== undefined || foremanMailboxPermissionGrantScope(request) !== undefined
+      && (browserMailboxInbox(request) || factoryLinksPath || authoredMachinePath || browserMachinePath || developerOperatorPath || foremanMailboxRunSystems(request) !== undefined || foremanMailboxPermissionGrantScope(request) !== undefined
         || foremanMailboxPermissionResponseInbox(request) !== undefined || foremanMailboxResourceScope(request) !== undefined);
     const principal: AuthPrincipal | undefined = trustedMailbox ? { role: "admin", scoped: false } : authenticateRequest(request);
     const publicIngress = request.method === "POST" && (url.pathname.startsWith("/api/v1/in/") || url.pathname.startsWith("/api/async/in/"));
@@ -1749,6 +1751,30 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       }
       events.publish("business-unit.machine.published", { unitId, businessSystemId: systemId, projectId: project.id });
       return response({ id: unitId, status: "ready", ...definition }, previous ? 200 : 201);
+    }
+    if (browserMachinePath && request.method === "POST") {
+      if (!trustedMailbox) return response({ code: "FORBIDDEN_ROLE", message: "请通过厂长邮箱管理网页 Machine" }, 403);
+      const systemId = decodeURIComponent(browserMachinePath[1]);
+      const input = await readJson(request);
+      const browserMachines = new BrowserMachineRuntime(store.db, managedBrowser);
+      if (browserMachinePath[2]) {
+        const unit = store.getBusinessUnit(decodeURIComponent(browserMachinePath[2]));
+        if (!unit || unit.businessSystemId !== systemId || unit.projectId !== input.projectId || !browserMachineDefinition(unit)) return response({ error: "找不到网页 Machine" }, 404);
+        const recipeId = await browserMachines.rollback(unit.id);
+        if (!recipeId) return response({ error: "没有可回退的网页流程版本" }, 409);
+        events.publish("business-unit.machine.workflow.rolled-back", { unitId: unit.id, businessSystemId: systemId, recipeId });
+        return response({ id: unit.id, status: unit.status, recipeId });
+      }
+      const publication = parseBrowserMachinePublication(input);
+      if (!publication || !browserMachines.hasAccount(publication.accountId)) return response({ error: "网页 Machine 参数或账号无效" }, 400);
+      const { projectId, name, recipe, ...definition } = publication;
+      if (store.getProject(projectId)?.businessSystemId !== systemId) return response({ error: "找不到 Machine 的来源项目" }, 404);
+      const unitId = store.uuid();
+      const recipeId = await browserMachines.initRecipe(unitId, recipe);
+      store.createBusinessUnit({ id: unitId, businessSystemId: systemId, projectId, kind: "machine", name,
+        machineRef: `browser://machine/${unitId}`, status: "ready", metadata: { browserMachine: definition } });
+      events.publish("business-unit.machine.published", { unitId, businessSystemId: systemId, projectId });
+      return response({ id: unitId, status: "ready", recipeId }, 201);
     }
     const scriptMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/units\/([^/]+)\/script$/);
     if (scriptMatch && request.method === "GET") {
