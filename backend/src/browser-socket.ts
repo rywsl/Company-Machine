@@ -1,14 +1,17 @@
 import { randomUuid, type Clock } from "./legacy/foundation";
 import type { ManagedBrowser } from "./managed-browser";
-import type { BrowserAuthorizations } from "./browser-authorization";
+import type { BrowserAuthorizations, BrowserAuthorizationStatus } from "./browser-authorization";
 
 export const workbenchSocketPath = /^\/api\/(?:v1|async)\/browser\/socket$/;
 const protocol = "mao.browser.v1";
 const safeId = /^[\w.:%-]{1,192}$/;
 const safeCommand = /^\/(?:settings|retry|accounts\/[\w.:%-]+\/tabs(?:\/[\w.:%-]+\/(?:claim|release|input|navigate|close))?|authorizations\/[\w.:%-]+\/code)$/;
 type Command = (path: string, data: unknown) => Promise<Response>;
+type ReadAuthorization = () => Promise<BrowserAuthorizationStatus | undefined>;
+type TicketAccess = { command: Command } | { readAuthorization: ReadAuthorization };
+type BrowserViewer = Pick<WorkbenchViewer, "open" | "receive" | "refresh" | "close">;
 export type ViewerSocket = {
-  data: {viewer: WorkbenchViewer};
+  data: {viewer: BrowserViewer};
   send(data: string | Uint8Array, compress?: boolean): number;
   close(code?: number, reason?: string): void;
   getBufferedAmount(): number;
@@ -16,20 +19,26 @@ export type ViewerSocket = {
 export type UpgradeServer = { upgrade(request: Request, options: {data: ViewerSocket["data"]; headers: Record<string,string>}): boolean };
 
 export class WorkbenchSockets {
-  private readonly tickets = new Map<string, {origin:string; expires:number; command:Command}>();
+  private readonly tickets = new Map<string, {origin:string; expires:number; access:TicketAccess}>();
   private stopped=false;
-  private readonly viewers = new Set<WorkbenchViewer>();
+  private readonly viewers = new Set<BrowserViewer>();
   private readonly unsubscribe: () => void;
   constructor(private chrome: ManagedBrowser, private auth: BrowserAuthorizations, private clock: Clock, private showWorkbench: () => boolean) {
     this.unsubscribe = chrome.subscribe(kind => { if (kind !== "document") this.changed(); });
   }
 
   ticket(origin: string, command: Command) {
+    return this.issue(origin, { command });
+  }
+  authorizationTicket(origin: string, readAuthorization: ReadAuthorization) {
+    return this.issue(origin, { readAuthorization });
+  }
+  private issue(origin: string, access: TicketAccess) {
     if (this.stopped) return undefined;
     const now = this.clock.monotonic();
     for (const [key, value] of this.tickets) if (value.expires <= now) this.tickets.delete(key);
     const ticket = randomUuid();
-    this.tickets.set(ticket, {origin, command, expires:now + 20});
+    this.tickets.set(ticket, {origin, access, expires:now + 20});
     return {ticket};
   }
   upgrade(request: Request, server: UpgradeServer) {
@@ -38,7 +47,10 @@ export class WorkbenchSockets {
     if (version !== protocol || !ticket || ticket.expires <= this.clock.monotonic() ||
         request.headers.get("origin") !== ticket.origin || new URL(request.url).origin !== ticket.origin) return new Response(null,{status:403});
     this.tickets.delete(token);
-    const viewer = new WorkbenchViewer(this.chrome, this.auth, ticket.command, () => this.viewers.delete(viewer), this.clock, this.showWorkbench);
+    const remove = () => this.viewers.delete(viewer);
+    const viewer: BrowserViewer = "readAuthorization" in ticket.access
+      ? new AuthorizationStatusViewer(ticket.access.readAuthorization, remove)
+      : new WorkbenchViewer(this.chrome, this.auth, ticket.access.command, remove, this.clock, this.showWorkbench);
     if (!server.upgrade(request,{data:{viewer}, headers:{"sec-websocket-protocol":protocol}})) return new Response(null,{status:400});
     this.viewers.add(viewer);
   }
@@ -48,6 +60,46 @@ export class WorkbenchSockets {
     this.unsubscribe();
     this.tickets.clear();
     for (const viewer of this.viewers) viewer.close(true);
+  }
+}
+
+class AuthorizationStatusViewer implements BrowserViewer {
+  private socket?: ViewerSocket;
+  private running = false;
+  private pending = false;
+  private last = "";
+
+  constructor(private readStatus: ReadAuthorization, private remove: () => void) {}
+  open(socket: ViewerSocket) {
+    this.socket = socket;
+    this.refresh();
+  }
+  receive() { this.close(true); }
+  refresh() {
+    this.pending = true;
+    if (this.running || !this.socket) return;
+    this.running = true;
+    void (async () => {
+      while (this.pending && this.socket) {
+        this.pending = false;
+        const status = await this.readStatus();
+        if (!status) { this.close(true); return; }
+        const frame = JSON.stringify({ type: "authorization_status", status });
+        if (this.socket && frame !== this.last) {
+          this.last = frame;
+          if (!this.socket.send(frame)) { this.close(true); return; }
+        }
+      }
+    })().catch(() => this.close(true)).finally(() => {
+      this.running = false;
+      if (this.pending && this.socket) this.refresh();
+    });
+  }
+  close(notify = false) {
+    const socket = this.socket;
+    this.socket = undefined;
+    this.remove();
+    if (notify) socket?.close(1008, "authorization status only");
   }
 }
 

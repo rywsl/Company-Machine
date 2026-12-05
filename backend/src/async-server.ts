@@ -508,6 +508,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   const activeFactoryContinuations = new Map<string, Promise<void>>();
   const eventStreams = new AbortController();
   const unsubscribeRegistry = storePromise.then((store) => store.onEvent(async (event) => {
+    if (event.type === "human-action.updated") (await browserWorkbench).onBusinessEvent(event);
     if (event.type === "run.completed") {
       const { runId } = event.data as { runId?: string };
       if (runId) await drainFactoryContinuations(store, await dispatchersPromise, runId);

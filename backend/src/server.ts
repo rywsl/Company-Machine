@@ -432,6 +432,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   const managedBrowser = new ManagedBrowser({ root: join(storageRoot, "browser"), ...options.browser });
   const browserWorkbench = new BrowserWorkbench(managedBrowser, store, storage.secret, id => dispatchOperatorRun(id), { publicOrigin: process.env.MAO_PUBLIC_ORIGIN, localTest: options.browser?.allowLoopback });
   const events = new EventBus(store);
+  const unsubscribeAuthorization = events.subscribe(event => browserWorkbench.onBusinessEvent(event));
   const deliveries = new DeliveryWebhookManager(store, events, storage?.secret ?? new LocalSecretProvider(vault), globalThis.fetch, store.clock);
   const runtimeRevisions = new RuntimeRevisionStore(store);
   const readPlatformSettings = () => {
@@ -3270,6 +3271,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     if (stopStarted) return;
     stopStarted = true;
     stopped = true;
+    unsubscribeAuthorization();
     void browserWorkbench.close().catch(() => undefined);
     clearTimeout(imageRetry);
     eventStreams.abort();

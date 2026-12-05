@@ -3,9 +3,11 @@ import { FactoryError } from "./legacy/errors";
 import { redactHumanActionText } from "./human-action-cards";
 
 export type BrowserCondition = { origin: string; pathPrefix?: string; selector?: string; text?: string; exactText?: boolean };
+export type CardControl = { id: string; name: string; role?: "button" | "link" | "tab"; selector?: string };
 export type BrowserAction =
   | { type: "navigate"; url: string }
   | { type: "snapshot" }
+  | { type: "cardControl"; control: CardControl; activate?: boolean; documentId?: string }
   | { type: "click"; selector: string }
   | { type: "fill"; selector: string; text: string }
   | { type: "press"; key: string; selector?: string }
@@ -13,7 +15,7 @@ export type BrowserAction =
   | { type: "read"; selector: string };
 
 type ElementInfo = { tag: string; role?: string; label: string; selector?: string };
-export type BrowserActionResult = { url: string; title: string; text?: string; elements?: ElementInfo[]; matches?: boolean };
+export type BrowserActionResult = { url: string; title: string; text?: string; elements?: ElementInfo[]; matches?: boolean; documentId?: string };
 export type BrowserInput =
   | { type: "mouse"; action: "move" | "down" | "up" | "wheel"; normalized?: boolean; x: number; y: number; button?: "left" | "middle" | "right"; buttons?: number; deltaX?: number; deltaY?: number; modifiers?: number; clickCount?: number }
   | { type: "key"; action: "down" | "up"; key: string; code?: string; keyCode?: number; modifiers?: number }
@@ -140,7 +142,9 @@ function inspectPage(action: PageAction, origins: readonly string[] | undefined)
     });
     return { ...result, elements };
   }
-  const selector = action.type === "probe" ? action.condition.selector : action.selector;
+  const semantic = action.type === "cardControl" ? action.control : undefined;
+  const selector = action.type === "probe" ? action.condition.selector : action.type === "cardControl"
+    ? action.control.selector || "button,a[href],[role=button],[role=tab],[role=link]" : action.selector;
   if (action.type === "probe" && action.condition.pathPrefix) {
     const prefix = action.condition.pathPrefix;
     if (location.pathname !== prefix && !location.pathname.startsWith(prefix.endsWith("/") ? prefix : prefix + "/")) return { ...result, matches: false };
@@ -153,6 +157,16 @@ function inspectPage(action: PageAction, origins: readonly string[] | undefined)
   let matches: Element[];
   try { matches = Array.from(document.querySelectorAll(selector)).filter(visible); }
   catch { return { ...result, failure: "selector" }; }
+  if (semantic) {
+    const normalize = (value: string) => value.trim().replace(/\s+/g, " ");
+    matches = matches.filter(element => {
+      if (element.closest('input,textarea,select,[contenteditable=true]') || element.matches(':disabled,[aria-disabled=true]')) return false;
+      const role = element.getAttribute("role") || (element.tagName === "BUTTON" ? "button" : element.matches("a[href]") ? "link" : "");
+      const label = normalize(element.getAttribute("aria-label") || textOf(element));
+      return (!semantic.role || semantic.role === role) && label === normalize(semantic.name);
+    });
+    if (action.type === "cardControl" && !action.activate) return {...result,matches:matches.length===1};
+  }
   if (action.type === "probe" || action.type === "waitFor") {
     const text = action.type === "probe" ? action.condition.text : action.text;
     const exact = action.type === "probe" && action.condition.exactText;
@@ -189,7 +203,7 @@ function inspectPage(action: PageAction, origins: readonly string[] | undefined)
 }
 
 function checkPageAction(action: PageAction) {
-  if (!["probe", "snapshot", "click", "fill", "press", "waitFor", "read"].includes(action.type)) throw invalidInput();
+  if (!["probe", "snapshot", "click", "fill", "press", "waitFor", "read","cardControl"].includes(action.type)) throw invalidInput();
   const selector = action.type === "probe" ? action.condition.selector : "selector" in action ? action.selector : undefined;
   if (selector !== undefined && (typeof selector !== "string" || !selector || selector.length > 1024)) throw invalidInput();
   if (action.type === "fill" && (typeof action.text !== "string" || action.text.length > 16_384)) throw invalidInput();
@@ -198,7 +212,10 @@ function checkPageAction(action: PageAction) {
 
 export async function browserPageAction(chrome: ChromeSession, sessionId: string, action: PageAction, origins?: readonly string[], scale = 1): Promise<BrowserActionResult> {
   checkPageAction(action);
-  const { frameTree } = await chrome.send<{ frameTree: { frame: { id: string } } }>("Page.getFrameTree", {}, sessionId);
+  const { frameTree } = await chrome.send<{ frameTree: { frame: { id: string; loaderId:string } } }>("Page.getFrameTree", {}, sessionId);
+  if (action.type === "cardControl" && action.documentId && action.documentId !== frameTree.frame.loaderId) {
+    throw elementFailure("登录页面已经改变，请重新观察");
+  }
   const { executionContextId } = await chrome.send<{ executionContextId: number }>("Page.createIsolatedWorld", {
     frameId: frameTree.frame.id, worldName: "mao-browser",
   }, sessionId);
@@ -212,7 +229,7 @@ export async function browserPageAction(chrome: ChromeSession, sessionId: string
   if (failure === "origin") throw outsideScope();
   if (failure === "challenge") throw humanVerification();
   if (failure) throw elementFailure("网页元素不可操作");
-  if (action.type === "click" && point) {
+  if ((action.type === "click" || action.type === "cardControl" && action.activate) && point) {
     await browserInput(chrome, sessionId, { type: "mouse", action: "down", ...point }, scale);
     await browserInput(chrome, sessionId, { type: "mouse", action: "up", ...point }, scale);
   }
@@ -231,6 +248,7 @@ export async function browserPageAction(chrome: ChromeSession, sessionId: string
   }
   return {
     ...result,
+    ...(action.type === "cardControl" && {documentId:frameTree.frame.loaderId}),
     title: redactHumanActionText(result.title.slice(0, 250)) ?? "",
     ...(result.text === undefined ? {} : { text: redactHumanActionText(result.text) }),
     ...(result.elements === undefined ? {} : { elements: result.elements.map(element => ({ ...element, label: redactHumanActionText(element.label) ?? "" })) }),

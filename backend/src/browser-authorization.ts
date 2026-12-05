@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { BrowserCardActions, browserCardSchema } from "./browser-card-actions";
 import { randomUuid } from "./legacy/foundation";
 import { isIP } from "node:net";
 import { ownedProjectSecretRef } from "./project-secret-update";
@@ -7,19 +8,23 @@ import type { SqliteStore } from "./db";
 import type { AsyncBusinessStore } from "./async-db";
 import type { ManagedBrowser } from "./managed-browser";
 import type { SecretProvider } from "./providers";
+import type { BrowserAuthorizationStatus } from "./browser-authorization-status";
+export type { BrowserAuthorizationStatus } from "./browser-authorization-status";
 
 type Store = SqliteStore | AsyncBusinessStore;
 type Match = { exactText?: boolean; origin: string; pathPrefix: string; selector: string; text: string };
 type OAuth = { clientId: string; tokenUrl: string; authorizeUrl: string; scope: string; redirectUri: string };
-export type LoginSpec = { projectId: string; signalId: string; name: string; accountId: string; mode: "web" | "pkce" | "device";
+export type LoginSpec = { projectId: string; signalId: string; name: string; accountId: string; mode: BrowserAuthorizationStatus["mode"];
   entry: string; match?: Match; oauth?: OAuth; codeSelector?: string };
 type Ticket = { id: string; status: string; config: string; tab_id: string; expires: string; next_poll: number; poll_seconds: number; detail: string };
 type PrivateLogin = { startUrl: string; state?: string; verifier?: string; deviceCode?: string; userCode?: string };
 type TokenBundle = {access_token:string; refresh_token?:string; expiresAt?:number};
 type Completed = (spec: LoginSpec, secretRequestId?: string) => Promise<void | "waiting" | "resumed" | "ended">;
+const wrongAccount = "登录账号与申请不符";
 export const browserAuthorizationSchema = `CREATE TABLE IF NOT EXISTS browser_authorizations (
   id VARCHAR(96) PRIMARY KEY, status VARCHAR(24) NOT NULL, config TEXT NOT NULL, tab_id VARCHAR(192) NOT NULL,
-  expires VARCHAR(40) NOT NULL, next_poll BIGINT NOT NULL, poll_seconds INTEGER NOT NULL, detail VARCHAR(256) NOT NULL);`;
+  expires VARCHAR(40) NOT NULL, next_poll BIGINT NOT NULL, poll_seconds INTEGER NOT NULL, detail VARCHAR(256) NOT NULL);
+${browserCardSchema}`;
 const digest = (value: string) => createHash("sha256").update(value).digest("base64url");
 const nonce = () => digest(randomUuid() + randomUuid() + randomUuid());
 const key = (id: string) => "vault://browser/auth/" + id;
@@ -62,6 +67,7 @@ async function postForm(endpoint: string, fields: Record<string,string>, send: t
   return data;
 }
 export class BrowserAuthorizations {
+  readonly actions: BrowserCardActions;
   private timer?: ReturnType<typeof setTimeout>;
   private unsub?: () => void;
   private dirty = false;
@@ -70,7 +76,9 @@ export class BrowserAuthorizations {
   private work?: Promise<void>;
   private stopped = false;
   constructor(private store: Store, private chrome: ManagedBrowser, private vault: SecretProvider, private complete: Completed,
-    private options: { send?: typeof fetch; localTest?: boolean; changed?: () => void } = {}) {}
+    private options: { send?: typeof fetch; localTest?: boolean; changed?: () => void } = {}) {
+    this.actions = new BrowserCardActions(store,chrome,()=>this.options.changed?.());
+  }
   private async row(id: string) {
     return await this.store.db.query<Ticket>("SELECT * FROM browser_authorizations WHERE id=?").get(id);
   }
@@ -195,6 +203,35 @@ export class BrowserAuthorizations {
       ? await this.linkedTabs(spec.accountId,row.tab_id) : [];
     return { id, accountId: spec.accountId, tabId: tabs.at(-1)?.id ?? row.tab_id, status: row.status, detail: row.detail,
       userCode: secret?.userCode, canEnterCode: !!spec.codeSelector && row.status === "pending" };
+  }
+  async cardStatus(id: string, canProject: (id: string) => boolean | Promise<boolean>, showDeviceCode: boolean): Promise<BrowserAuthorizationStatus | undefined> {
+    const row = await this.find(id);
+    if (!row) return;
+    const spec = JSON.parse(row.config) as LoginSpec;
+    const card = await this.store.db.query<{ status: string; project_id: string }>(`SELECT status,project_id FROM human_action_cards
+      WHERE source_ref=? AND kind='browser_authorization'`).get(id);
+    if (!card || card.project_id !== spec.projectId || !await canProject(spec.projectId)) return;
+
+    let stage: BrowserAuthorizationStatus["stage"];
+    const chrome = this.chrome.status();
+    if (card.status === "cancelled") stage = "cancelled";
+    else if (row.status === "applied") stage = "applied";
+    else if (card.status === "expired" || row.expires <= this.store.timestamp()) stage = "expired";
+    else if (row.status === "failed" || card.status === "rejected" || chrome.state === "failed") stage = "failed";
+    else if (row.status === "verified" || row.status === "exchanging") stage = "verifying";
+    else if (!chrome.enabled) stage = "disabled";
+    else if (row.status !== "pending") stage = "preparing";
+    else stage = row.detail === wrongAccount ? "wrong_account" : "waiting";
+
+    const device = spec.mode === "device" && stage === "waiting" ? await this.privateData(id) : undefined;
+    const userCode = device?.userCode;
+    const pending = stage === "waiting" || stage === "wrong_account";
+    const tabs = pending && row.tab_id ? await this.linkedTabs(spec.accountId,row.tab_id) : [];
+    const current = tabs.at(-1);
+    const origin = new URL(current?.url?.startsWith("https://") || current?.url?.startsWith("http://") ? current.url : device?.startUrl ?? spec.entry).origin;
+    const buttons = showDeviceCode && pending && current ? await this.actions.publicState(id,current.id) : {};
+    return { stage, mode: spec.mode, origin, ...buttons,
+      ...(showDeviceCode && userCode && /^[A-Z0-9 -]{4,32}$/i.test(userCode) && { userCode }) };
   }
   async enterCode(id: string, value: string) {
     const row = await this.find(id);
@@ -349,14 +386,26 @@ export class BrowserAuthorizations {
         }
         if (spec.mode === "web" && spec.match) {
           const tabs = await this.linkedTabs(spec.accountId,row.tab_id);
+          let mismatched = false;
+          let verified = false;
           for (const tab of tabs.reverse()) {
             await this.chrome.openTab(spec.accountId,undefined,tab.id,true);
             await this.chrome.watchLogin?.(spec.accountId,tab.id,spec.match);
             if ((await this.chrome.observe(spec.accountId,tab.id,spec.match)).matches) {
               await db.query("UPDATE browser_authorizations SET status='verified',tab_id=? WHERE id=? AND status='pending'").run(tab.id,row.id);
+              verified = true;
               this.transitioned();
               break;
             }
+            if (!mismatched) {
+              const { origin, pathPrefix, selector } = spec.match;
+              mismatched = (await this.chrome.observe(spec.accountId,tab.id,{origin,pathPrefix,selector})).matches === true;
+            }
+          }
+          if (!verified && row.detail !== (mismatched ? wrongAccount : "")) {
+            const updated = await db.query("UPDATE browser_authorizations SET detail=? WHERE id=? AND status='pending' AND detail=?")
+              .run(mismatched ? wrongAccount : "", row.id, row.detail);
+            if (updated.changes) this.transitioned();
           }
         } else if (spec.mode === "device" && spec.oauth && Number(row.next_poll)<=this.store.clock.now().getTime()) {
           const locked = await db.query("UPDATE browser_authorizations SET next_poll=? WHERE id=? AND status='pending' AND next_poll=?")

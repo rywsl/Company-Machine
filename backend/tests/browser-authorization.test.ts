@@ -1,7 +1,10 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { BrowserAuthorizations, loginSpec, type LoginSpec } from "../src/browser-authorization";
+import { BrowserCardActions } from "../src/browser-card-actions";
+import { WorkbenchSockets, type ViewerSocket } from "../src/browser-socket";
 import { SqliteStore } from "../src/db";
+import { FakeClock } from "../src/legacy/foundation";
 import type { BrowserCondition, BrowserTab, ManagedBrowser } from "../src/managed-browser";
 import type { SecretProvider } from "../src/providers";
 
@@ -10,6 +13,37 @@ const callback = origin + "/api/v1/browser/oauth/callback";
 const account = "warehouse-account";
 const token = "fixture-access-token-3f1655";
 const authCode = "fixture-once-code-138f55";
+
+test("an Agent's semantic card binds observed controls to one document and a single click", async () => {
+  const store=new SqliteStore(":memory:",":memory:");
+  let documentId="first", clicks=0;
+  const chrome={
+    claim:async()=>({token:"lease"}),release:()=>true,
+    perform:async(_a:string,_t:string,_token:string,action:{activate?:boolean; documentId?:string; control:{name:string}})=>{
+      if (action.documentId && action.documentId!==documentId) throw Error("page changed");
+      if(action.activate) clicks++;
+      return {matches:action.control.name==="选择登录方式",documentId};
+    }
+  } as unknown as ManagedBrowser;
+  const actions=new BrowserCardActions(store,chrome,()=>{});
+  const target={account:"one",tab:"bound",origins:["https://service.example"]};
+  const controls=[{id:"mode",name:"选择登录方式",role:"tab",selector:"#mode"}];
+  try {
+    const first=await actions.present("ticket",target,controls);
+    expect(await actions.publicState("ticket","another")).toEqual({});
+    expect((await actions.publicState("ticket","bound")).actions).toEqual([{id:"mode",label:"选择登录方式"}]);
+    const input={actionId:"mode",revision:first.revision};
+    const clicksRequested=await Promise.allSettled([actions.act("ticket",target,input,async()=>true),actions.act("ticket",target,input,async()=>true)]);
+    expect(clicksRequested.filter(result=>result.status==="fulfilled")).toHaveLength(1); expect(clicks).toBe(1);
+    expect(await actions.receipt("ticket")).toMatchObject({status:"clicked",actionId:"mode"});
+    const second=await actions.present("ticket",target,controls);
+    documentId="new";
+    await expect(actions.act("ticket",target,{actionId:"mode",revision:second.revision},async()=>true)).rejects.toThrow();
+    expect(clicks).toBe(1);
+    expect(await actions.receipt("ticket")).toMatchObject({status:"needs_observation"});
+    await expect(actions.present("ticket",target,[{id:"unknown",name:"不存在"}])).rejects.toThrow();
+  } finally {store.close();}
+});
 
 function fixture(send?: typeof fetch) {
   const store = new SqliteStore(":memory:", ":memory:");
@@ -38,7 +72,7 @@ function fixture(send?: typeof fetch) {
       if (!tab) throw new Error("Closed tab");
       const current = new URL(tab.url);
       return { ...tab, matches: !!condition && current.origin === condition.origin && current.pathname === condition.pathPrefix
-        && condition.selector === "#account" && tab.accountText === condition.text };
+        && condition.selector === "#account" && !!tab.accountText && (condition.text === undefined || tab.accountText === condition.text) };
     },
   } as unknown as ManagedBrowser;
   const applied: Array<{ signalId: string; secretId?: string }> = [];
@@ -76,11 +110,15 @@ test("background listener matches a login popup and the intended account after r
     f.tabs.set("popup", { id: "popup", openerId: login.tabId, url: origin + "/account", title: "Account", accountText: "Warehouse West" });
     await auth.tick();
     expect((await auth.find(ticket.id))?.status).toBe("pending");
+    expect(await auth.cardStatus(ticket.id, (projectId) => projectId === f.base.projectId, true))
+      .toEqual({ stage: "wrong_account", origin, mode: "web" });
+    expect(await auth.cardStatus(ticket.id, () => false, true)).toBeUndefined();
     await auth.close();
     f.tabs.get("popup")!.accountText = "Warehouse East";
     await until(restored, ticket.id, "applied");
     await restored.tick();
     expect(await restored.location(ticket.id)).toMatchObject({ status: "applied", tabId: "popup" });
+    expect(await restored.cardStatus(ticket.id, () => true, true)).toEqual({ stage: "applied", origin, mode: "web" });
     expect(f.applied).toEqual([{ signalId: f.base.signalId, secretId: undefined }]);
     expect(f.store.listHumanActionCards().find((card) => card.id === ticket.cardId)?.status).toBe("applied");
   } finally {
@@ -155,6 +193,8 @@ test("device code polling backs off when the provider asks and grants only after
     await until(auth, ticket.id, "pending");
     const location = await auth.location(ticket.id);
     expect(location.userCode).toBe("MAO-DEMO");
+    expect(await auth.cardStatus(ticket.id, () => true, true)).toEqual({ stage: "waiting", origin, mode: "device", userCode: "MAO-DEMO" });
+    expect(await auth.cardStatus(ticket.id, () => true, false)).toEqual({ stage: "waiting", origin, mode: "device" });
     expect(JSON.stringify(location)).not.toContain("fixture-private-device-code");
     const due = () => f.store.db.query("UPDATE browser_authorizations SET next_poll=0 WHERE id=?").run(ticket.id);
     due();
@@ -173,6 +213,41 @@ test("device code polling backs off when the provider asks and grants only after
     expect(f.applied).toHaveLength(1);
     expect((await auth.location(ticket.id)).userCode).toBeUndefined();
   } finally {
+    await auth.close();
+    f.store.close();
+  }
+});
+
+test("status ticket streams a single sanitized card and rejects workspace traffic", async () => {
+  const chrome = { subscribe: () => () => {} } as unknown as ManagedBrowser;
+  const f = fixture();
+  const auth = f.create();
+  const sockets = new WorkbenchSockets(chrome, auth, new FakeClock(), () => true);
+  try {
+    const spec = loginSpec({ ...f.base, mode: "web", entry: origin + "/login?opaque=private-path-token", match: {
+      origin, pathPrefix: "/account", selector: "#account", text: "Private account name",
+    } }, callback, true);
+    const ticket = await auth.start(spec);
+    await until(auth, ticket.id, "pending");
+    const issued = sockets.authorizationTicket(origin, () => auth.cardStatus(ticket.id, () => true, true))!;
+    const request = new Request(origin + "/api/v1/browser/socket", { headers: { origin, "sec-websocket-protocol": "mao.browser.v1," + issued.ticket } });
+    let socketData: ViewerSocket["data"] | undefined;
+    expect(sockets.upgrade(request, { upgrade(_, options) { socketData = options.data; return true; } })).toBeUndefined();
+    const frames: Array<string | Uint8Array> = [];
+    let closed = 0;
+    const viewer = socketData!.viewer;
+    viewer.open({ data: socketData!, send: (frame) => frames.push(frame), close: (code) => { closed = code ?? 0; }, getBufferedAmount: () => 0 });
+    for (let attempt = 0; attempt < 10 && !frames.length; attempt++) await new Promise<void>((resolve) => setTimeout(resolve, 10));
+    expect(frames).toEqual([JSON.stringify({ type: "authorization_status", status: { stage: "waiting", mode: "web", origin } })]);
+    f.store.cancelHumanActionCard(ticket.cardId, "admin");
+    sockets.changed();
+    for (let attempt = 0; attempt < 10 && frames.length < 2; attempt++) await new Promise<void>((resolve) => setTimeout(resolve, 10));
+    expect(frames.at(-1)).toBe(JSON.stringify({ type: "authorization_status", status: { stage: "cancelled", mode: "web", origin } }));
+    viewer.receive(JSON.stringify({ type: "watch", workspace: true, authorization: "another-id" }));
+    expect(closed).toBe(1008);
+    expect(frames).toHaveLength(2);
+  } finally {
+    sockets.close();
     await auth.close();
     f.store.close();
   }

@@ -56,6 +56,13 @@ export class BrowserWorkbench {
     await this.auth.close();
     await this.chrome.close();
   }
+  onBusinessEvent(event: { type: string; data: unknown }) {
+    if (this.stopped || event.type !== "human-action.updated") return;
+    if ((event.data as {kind?:string} | null)?.kind === "browser_authorization") {
+      this.sockets.changed();
+      this.auth.startWatching();
+    }
+  }
   private status() {
     return { ...this.chrome.status(), showWorkbench: this.showWorkbench };
   }
@@ -122,10 +129,34 @@ export class BrowserWorkbench {
           return json(await this.auth.start(spec,access.transaction,access.afterCommit),201);
         }
         if (!id) return json({error:"找不到授权事项"},404);
+        if (sub === "status-ticket" && !tabId && method === "POST") {
+          if (access.mailbox || !/^[\w-]{1,96}$/.test(id)) return denied();
+          const readStatus = () => this.auth.cardStatus(id, access.canProject, access.admin);
+          if (!await readStatus()) return denied();
+          const ticket = this.sockets.authorizationTicket(url.origin, readStatus);
+          return ticket ? json(ticket) : json({error:"授权状态正在重新连接"},503);
+        }
         const row = await (access.transaction ?? this.store).db.query<{config:string; status:string; tab_id:string; expires:string}>("SELECT config,status,tab_id,expires FROM browser_authorizations WHERE id=?").get(id);
         if (!row) return json({error:"找不到授权事项"},404);
         const spec = JSON.parse(row.config);
         if (!await access.canProject(spec.projectId)) return denied();
+        if ((sub === "presentation" || sub === "action") && !tabId && method === "POST") {
+          if (sub === "action" ? (!access.admin || access.mailbox) : (!access.admin && !access.mailbox)) return denied();
+          const store=access.transaction ?? this.store;
+          const check=async()=>{
+            const signal=await getPendingBusinessResourceSignal(store.db,spec.signalId);
+            const card=await store.db.query<{status:string}>("SELECT status FROM human_action_cards WHERE source_ref=? AND kind='browser_authorization'").get(id);
+            const live=await store.db.query<{status:string;expires:string}>("SELECT status,expires FROM browser_authorizations WHERE id=?").get(id);
+            return !!signal && (!access.inboxId || signal.foreman_inbox_id === access.inboxId) &&
+              !!card && ["open","claimed"].includes(card.status) && live?.status === "pending" && live.expires > store.timestamp();
+          };
+          if (!await check()) return denied();
+          const location=await this.auth.location(id,access.transaction);
+          const target={account:spec.accountId,tab:location.tabId,origins:[new URL(spec.entry).origin,...(spec.match ? [spec.match.origin] : [])]};
+          const input=await body();
+          if (sub==="presentation") return json(await this.auth.actions.present(id,target,input.actions,store,access.afterCommit));
+          return json(await this.auth.actions.act(id,target,input,async()=>await check() && (await this.auth.location(id)).tabId===target.tab));
+        }
         if (sub === "step" && method === "POST" && (access.admin || access.mailbox)) {
           const store = access.transaction ?? this.store;
           const signal = await getPendingBusinessResourceSignal(store.db,spec.signalId);
@@ -151,7 +182,7 @@ export class BrowserWorkbench {
               command={type:"fill",selector:spec.codeSelector,text:code};
             } else return json({error:"未知的授权操作"},400);
             const result=await this.chrome.perform(spec.accountId,privateTab.id,owner.token,command);
-            return json({status:"pending", ...(operation === "snapshot" ? {elements:result.elements} : {})});
+            return json({status:"pending", ...(operation === "snapshot" ? {elements:result.elements,cardReceipt:await this.auth.actions.receipt(id,store)} : {})});
           } finally { await this.chrome.release(spec.accountId,privateTab.id,owner.token); }
         }
         if (sub === "code" && method === "POST" && (access.admin || access.mailbox)) {
