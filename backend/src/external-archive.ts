@@ -8,11 +8,12 @@ import type { AsyncBusinessStore } from "./async-db";
 import { reviewArchiveValue, selectedArchiveResource, type ArchiveReviewReason, type ArchiveReviewRunner } from "./archive-review";
 import { inspectPortableFile } from "./business-package";
 import {
-  resourceFileKey, resourceIdentifier, resourceObject, type ExternalResource, type ExternalResourceAdapter,
+  inlineResourceConnection, resourceFileKey, resourceIdentifier, resourceObject, type ExternalResource, type ExternalResourceAdapter,
   type ExternalResourceDeclaration, type ResourceFile, type ResourceObject, type ResourceSensitivity, type ReviewRecord,
 } from "./external-resource-types";
 import { canonicalJson, digestBytes } from "./legacy/foundation";
 import { postgresResource } from "./postgres-resource";
+import { drainMachinePostgres, drainPreboundMachinePostgres, machinePostgresDeclarations, managedMachinePostgresAdapter, managedMachinePostgresDigest, managedMachinePostgresSettings, withMachinePostgresCut } from "./machine-postgres";
 import { fileResource } from "./file-resource";
 import type { BlobProvider, SecretProvider } from "./providers";
 import { wikibaseResource } from "./wikibase-resource";
@@ -41,6 +42,7 @@ type ResourceRestoreContext = ResourceContext & {
 };
 export type ResourceRestoreResult = { id: string; status: "restored" | "needs_binding"; required: boolean; binding?: string; bindingDigest?: string };
 export type InstalledResourceBindings = {
+  installationId: string;
   sourceSystemId: string;
   resources: ExternalResource[];
   results: ResourceRestoreResult[];
@@ -48,7 +50,7 @@ export type InstalledResourceBindings = {
 
 function builtInAdapter(name: string): ExternalResourceAdapter | undefined {
   switch (name) {
-    case "postgresql": return postgresResource;
+    case "postgresql": case managedMachinePostgresAdapter: return postgresResource;
     case "wikibase": return wikibaseResource;
     case "files": return fileResource;
   }
@@ -198,13 +200,15 @@ export async function withExternalArchiveCut<T>(
   const config = await hostConfiguration(context);
   const barriers = resourceObject(config.barriers);
   const spec = barriers && Object.hasOwn(barriers, systemId) ? resourceObject(barriers[systemId]) : undefined;
-  if (!spec) return work();
-  const acquire = barrierArguments(spec.acquire);
-  const release = barrierArguments(spec.release);
-  try {
-    await barrierCommand(acquire, context.root);
-    return await work(systemId);
-  } finally { await barrierCommand(release, context.root); }
+  return withMachinePostgresCut(context.root, systemId, async () => {
+    if (!spec) return work();
+    const acquire = barrierArguments(spec.acquire);
+    const release = barrierArguments(spec.release);
+    try {
+      await barrierCommand(acquire, context.root);
+      return await work(systemId);
+    } finally { await barrierCommand(release, context.root); }
+  });
 }
 
 function binding(config: ResourceObject, spec: ExternalResourceDeclaration, direction: "source" | "target"): ResourceObject | undefined {
@@ -264,7 +268,9 @@ async function withResourceDirectory<T>(work: (directory: string) => Promise<T>)
 }
 
 function credentialValues(config: ResourceObject, env: NodeJS.ProcessEnv): string[] {
-  const values: string[] = [];
+  const connection = inlineResourceConnection(config);
+  const values: string[] = connection ? [connection.dsn, decodeURIComponent(new URL(connection.dsn).password)] : [];
+  if (connection?.signingKey) values.push(connection.signingKey);
   for (const [key, name] of Object.entries(config)) {
     if (!/^(?:dsn|password|token|key|secret|signingKey)Env$/i.test(key) || typeof name !== "string") continue;
     const value = env[name];
@@ -283,18 +289,32 @@ function credentialValues(config: ResourceObject, env: NodeJS.ProcessEnv): strin
 export async function captureExternalResources(document: ResourceObject, context: ResourceCaptureContext): Promise<void> {
   const system = resourceObject(document.system);
   const installation = context.installation;
-  const specs = installedDeclarations(installation?.resources ?? [], await registryDeclarations(document, context.blob));
-  if (!specs.length) return;
   const systemId = resourceIdentifier(system?.id);
+  const runtimeResources = await machinePostgresDeclarations(context.store.db, systemId);
+  const runtimeResourceIds = new Set(runtimeResources.map(({ id }) => id));
+  const specs = installedDeclarations(installation?.resources ?? [], await registryDeclarations(document, context.blob));
+  const known = new Map(specs.map(({ id, adapter }) => [id, adapter]));
+  for (const resource of runtimeResources) {
+    if (known.has(resource.id) && known.get(resource.id) !== resource.adapter) throw new Error("Machine PostgreSQL resource adapter conflicts with an existing declaration");
+    if (!known.has(resource.id)) specs.push(resource);
+  }
+  if (!specs.length) return;
   const config = await configuration(context, systemId);
   const original = installation ? await configuration(context, installation.sourceSystemId) : {};
   const installed = new Map(installation?.results.map((result) => [result.id, result]));
   const boundResources = await Promise.all(specs.map(async (spec) => {
     const adapter = await configuredAdapter(context, spec.adapter);
-    const source = sourceBinding(config, original, spec, adapter, installed.get(spec.id));
-    return { spec, adapter, source };
+    const managed = spec.adapter === managedMachinePostgresAdapter;
+    const previous = installed.get(spec.id);
+    const source = managed
+      ? previous?.status === "needs_binding" ? undefined : await managedMachinePostgresSettings(context,
+        previous && installation ? installation.sourceSystemId : systemId, spec.id, previous && installation?.installationId,
+        { readOnly: true, expectedBinding: previous?.bindingDigest }).catch(() => undefined)
+      : sourceBinding(config, original, spec, adapter, previous);
+    return { spec, adapter, source, managed };
   }));
-  const requiresCut = boundResources.filter(({ source }) => source !== undefined).length > 1;
+  const available = boundResources.filter(({ source }) => source !== undefined);
+  const requiresCut = available.length > 1 && available.some(({ managed }) => !managed);
   const resources: ExternalResource[] = [];
   const included = new Set<string>();
   const businessCredentials = new Set<string>();
@@ -305,7 +325,7 @@ export async function captureExternalResources(document: ResourceObject, context
       if (value) businessCredentials.add(value);
     }
   }
-  for (const { spec, adapter, source } of boundResources) {
+  for (const { spec, adapter, source, managed } of boundResources) {
     context.signal?.throwIfAborted();
     const id = "external/" + spec.id;
     const includeSensitive = context.includeSensitive === true
@@ -339,6 +359,12 @@ export async function captureExternalResources(document: ResourceObject, context
     else {
       portable = await withResourceDirectory(async (directory) => {
         try {
+          const connection = managed ? inlineResourceConnection(source) : undefined;
+          if (connection && includeSensitive) {
+            if (!connection.signingKey) throw new Error("Machine PostgreSQL archive signing key is unavailable");
+            await drainMachinePostgres(connection.dsn);
+          }
+          if (!managed && runtimeResourceIds.has(spec.id)) await drainPreboundMachinePostgres(context, systemId, spec.id);
           if (spec.description && await review({ description: spec.description }, () => false) === undefined) return undefined;
           const parts = await adapter.capture(source, directory, review, includeSensitive);
           if (!parts?.length || (!includeSensitive && records === 0)) { reason ??= "uninspectable"; return undefined; }
@@ -397,12 +423,20 @@ export async function restoreExternalResources(document: ResourceObject, context
       results.push(prior);
       continue;
     }
-    const target = binding(config, resource, "target");
+    const managed = resource.adapter === managedMachinePostgresAdapter;
+    if (managed && (resource.status === "omitted" || !(context.env ?? process.env).MAO_MACHINE_POSTGRES_ARCHIVE_KEY)) {
+      results.push({ id: resource.id, required: resource.required, status: "needs_binding" });
+      continue;
+    }
+    const target = managed
+      ? await managedMachinePostgresSettings(context, systemId, resource.id, context.installationId)
+      : binding(config, resource, "target");
     const adapter = await configuredAdapter(context, resource.adapter);
     if (!target || !adapter || resource.dependsOn.some((dependency) => !restored.has(dependency))) {
       results.push({ id: resource.id, required: resource.required, status: "needs_binding" });
       continue;
     }
+    const bindingDigest = managed ? managedMachinePostgresDigest(target) : hash(target);
     if (resource.status === "omitted") {
       if (!context.allowExisting || target.adoptExisting !== true || !adapter.verifyBinding) {
         results.push({ id: resource.id, required: resource.required, status: "needs_binding" });
@@ -411,7 +445,7 @@ export async function restoreExternalResources(document: ResourceObject, context
       try { await adapter.verifyBinding(target); }
       catch (error) { throw new Error("business data resource binding verification failed for " + resource.id, { cause: error }); }
       restored.add(resource.id);
-      results.push({ id: resource.id, required: resource.required, status: "restored", binding: resource.adapter + "://" + resource.id, bindingDigest: hash(target) });
+      results.push({ id: resource.id, required: resource.required, status: "restored", binding: resource.adapter + "://" + resource.id, bindingDigest });
       continue;
     }
     if (resource.version !== adapter.version) {
@@ -436,7 +470,7 @@ export async function restoreExternalResources(document: ResourceObject, context
       catch (error) { throw new Error("business data resource restore failed for " + resource.id, { cause: error }); }
     });
     restored.add(resource.id);
-    results.push({ id: resource.id, required: resource.required, status: "restored", binding: resource.adapter + "://" + resource.id, bindingDigest: hash(target) });
+    results.push({ id: resource.id, required: resource.required, status: "restored", binding: resource.adapter + "://" + resource.id, bindingDigest });
   }
   return results;
 }

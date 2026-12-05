@@ -78,3 +78,13 @@ Wikibase 使用 MediaWiki 的修订接口。登记清单需包含实体关系使
 若待验收列表包含以 `platform/` 开头的缺项，请从包含该状态的工厂导出覆盖缺项的新归档，再导入。资源重绑适用于外部资源。
 
 部署方可在宿主配置的 adapterModules 按适配器名登记受信任本地模块的绝对路径。模块以默认导出实现 ExternalResourceAdapter，包含 version、capture、restore 及可选 verifyBinding。源与目标配置格式有差异时，可实现 captureBinding 来转换已安装的目标配置。平台只从宿主登记加载模块。适配器将快照写入平台提供的临时目录，并对分享包的所有内容调用 review 后再返回文件列表。恢复方法负责在独立资源中校验并发布结果，并用 restoreKey 保证同一次安装可以重试。
+
+## Machine 使用 PostgreSQL
+
+Foreman 批准 Machine 的 PostgreSQL 资源后，平台只向该 Machine 的运行环境注入 `DATABASE_URL`。连接通过该实例的私有回环端口，平台核对 PostgreSQL 登录账号和数据库名。Machine 可用标准驱动建表及执行事务。按调用的 Bun Machine 在 `business.machine.publish` 指定 `usesPostgres: true`，运行时检查同一 Machine 的有效授权。若数据库调用在得到结果前中断，平台保留请求标识并返回 `AUTHORED_MACHINE_DATABASE_OUTCOME_UNKNOWN`，业务程序可用 SQL 中的业务键核对是否已提交。
+
+自动分配使用 `postgres: { mode: "managed", resourceId: "orders" }`。宿主使用 `MAO_MACHINE_POSTGRES_ADMIN_DSN` 指定专门用于分配 Machine 业务数据库的 PostgreSQL 服务器和管理账号。该账号需能创建登录账号、创建数据库并指定所有者。`MAO_MACHINE_POSTGRES_KEY` 使用该工厂固定的至少 32 字节 Base64 随机密钥，用于派生每个资源的库名、用户名与密码。保管该密钥和分配服务器的备份。既有资源缺失时平台报告绑定不可用，避免启动到空库。连接设置支持 `sslmode=verify-full`（默认）、`require` 和 `disable`。
+
+预绑定使用 `postgres: { mode: "binding", resourceId: "orders" }`。在上述资源配置的 `bindings` 中，为 `orders` 增加 `runtime: { "dsnEnv": "ORDERS_MACHINE_DSN" }`，同时用原有的 `source` 和 `target` 配置归档。首次迁移时，在同一项增加 `targetRuntime: { "dsnEnv": "ORDERS_TARGET_MACHINE_DSN" }`。运行账号使用低权限独立登录，宿主在数据库内分配建表及操作所需的权限。恢复后的 Machine 保留相同的资源 ID 并重新取得本地授权，平台使用对应的目标绑定。
+
+自动分配的库在完整归档中以原生整库方式迁移。导出界面选择该 PostgreSQL 资源。源、目标使用同一个可信的 `MAO_MACHINE_POSTGRES_ARCHIVE_KEY` 验签，两边各自保有自己的分配密钥。宿主须提供 `pg_dump` 和 `pg_restore`，也可用 `MAO_MACHINE_POSTGRES_DUMP_COMMAND` 和 `MAO_MACHINE_POSTGRES_RESTORE_COMMAND` 提供 JSON argv。归档期间，平台暂停该业务的受管数据库连接并等待会话结束。存在 Wikibase、其他数据库写入方或多台工厂主机时，使用宿主写入屏障在同一时段排空相关业务。目标在独立数据库恢复快照并校验后才可运行，分享包省略原生库时会标记该资源待绑定。
