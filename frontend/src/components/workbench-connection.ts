@@ -10,7 +10,7 @@ export function verificationLabel(progress?:WebVerificationProgress) {
   return "等待站点确认登录";
 }
 export type Location = {id:string; status:string; detail:string; accountId:string; tabId:string; userCode?:string; canEnterCode:boolean;
-  verification?:WebVerificationProgress; canOpenVerification?:boolean};
+  verification?:WebVerificationProgress; canOpenVerification?:boolean; canConfirmLogin?:boolean};
 export type BrowserDialog = {id:string;type:"alert"|"confirm"|"prompt"|"beforeunload";message:string;origin:string};
 export type Snapshot = {status:Status; workspace?:{tabs:Tab[]; defaultAccountId:string}; location?:Location;dialog?:BrowserDialog;viewRevision?:number};
 type View = {account:string;tab:string;width:number;height:number;scale:number};

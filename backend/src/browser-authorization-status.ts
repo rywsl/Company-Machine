@@ -14,6 +14,7 @@ export type BrowserAuthorizationStatus = {
   canFocus?: boolean;
   canReopen?: boolean;
   canOpenVerification?: boolean;
+  canConfirmLogin?: boolean;
   verification?: WebVerificationProgress;
   nativeFocused?: boolean;
   popup?: boolean;

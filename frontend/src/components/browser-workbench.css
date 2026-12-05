@@ -65,6 +65,7 @@ button.browser-switch{padding:3px;border:0;border-radius:20px;background:var(--b
 .browser-auth-strip { flex: none; flex-wrap: wrap; margin: 0 0 8px; padding: 8px 12px; background: var(--bg-active); border-radius: 8px; }
 .browser-error { margin: 0 0 6px; color: var(--status-bad); }
 .browser-auth-actions { display:flex; align-items:center; flex-wrap:wrap; gap:10px; margin-left:auto; }
+.browser-auth-actions .browser-confirm-login { min-height:36px; padding:7px 14px; font-weight:600; }
 .browser-auth-actions .browser-cancel { background:var(--bg-surface); color:var(--status-bad); border:1px solid var(--border-default); border-radius:7px; padding:6px 12px; font:inherit; }
 .browser-auth-actions .browser-cancel:hover { border-color:var(--status-bad-border); background:var(--status-bad-bg); }
 .browser-page.page { position: relative; }

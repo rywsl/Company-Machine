@@ -18,7 +18,7 @@ export type AuthorizationWorkbench = {
   expiresAt: number;
   current(): Promise<boolean>;
   tabs(): Promise<BrowserTab[]>;
-  progress?(): Promise<{ verification?: WebVerificationProgress; canOpenVerification?: boolean }>;
+  progress?(): Promise<{ verification?: WebVerificationProgress; canOpenVerification?: boolean; canConfirmLogin?: boolean }>;
 };
 type TicketAccess = { command: Command; scope?: AuthorizationWorkbench } | { readAuthorization: ReadAuthorization };
 type BrowserViewer = Pick<WorkbenchViewer, "open" | "receive" | "refresh" | "close"> & { readonly authorizationId?:string; refreshAuthorization?(): void };

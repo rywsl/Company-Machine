@@ -119,6 +119,11 @@
 }
 .auth-card-navigation { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
 .auth-card-navigation:empty { display: none; }
+.auth-card .auth-confirm-login {
+  color: var(--accent-primary); background: var(--bg-surface-strong); border: 1px solid var(--border-default);
+  border-radius: 8px; min-height: 40px; padding: 7px 14px; font-size: 14px; font-weight: 600;
+}
+.auth-card .auth-confirm-login:hover { background: var(--bg-hover); border-color: var(--border-focus); }
 .auth-card .auth-open-site {
   flex: 1 1 100%;
   color: var(--text-on-accent);

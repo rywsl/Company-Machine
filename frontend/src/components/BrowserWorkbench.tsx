@@ -219,7 +219,7 @@ export function ChromeWorkbench({authorizationId,onClose}:{authorizationId?:stri
   const [fullWorkspace,setWorkspace]=useState<Workspace>({tabs:[],defaultAccountId:"workspace-default"});
   const workspace=authorizationId ? snapshot?.workspace ?? {tabs:[],defaultAccountId:""} : fullWorkspace;
   const [selected,setSelected]=useState("");
-  const [requesting,setRequesting]=useState<"cancel"|"open-verification">();
+  const [requesting,setRequesting]=useState<"cancel"|"open-verification"|"confirm-login">();
   const location=snapshot?.location;
   const [address,setAddress]=useState("");
   const input=useRef<HTMLInputElement>(null);
@@ -251,14 +251,14 @@ export function ChromeWorkbench({authorizationId,onClose}:{authorizationId?:stri
     setWorkspace(w=>({...w,tabs:w.tabs.filter(t=>tabPath(t)!==path)}));
   };
   const guarded=(call:()=>Promise<unknown>)=>{setError("");void call().catch(e=>setError(message(e)));};
-  const authorizationAction=async(action:"cancel"|"open-verification")=>{
+  const authorizationAction=async(action:"cancel"|"open-verification"|"confirm-login")=>{
     if (!authorizationId || requesting) return;
     setRequesting(action);
     try {
       await api("/api/v1/browser/authorizations/"+encodeURIComponent(authorizationId)+"/"+action,{
         method:"POST",headers:{"content-type":"application/json"},body:"{}",
       });
-      if (action==="cancel") onClose();
+      if (action!=="open-verification") onClose();
     } catch (error) { setError(message(error)); }
     finally { setRequesting(undefined); }
   };
@@ -267,9 +267,11 @@ export function ChromeWorkbench({authorizationId,onClose}:{authorizationId?:stri
     {!authorizationId && status && status.state!=="ready" && <section className="panel"><BrowserSettingControl connection={connection}/></section>}
     {authorizationId && !status && !network && <div className="browser-empty" role="status">正在连接 MAO 浏览器…</div>}
     {authorizationId && <div className="browser-auth-strip"><strong>浏览器授权</strong>
-      <span role="status">{location?.verification ? verificationLabel(location.verification) : location?.detail || "等待站点确认登录"}</span>
+      <span role="status">{location?.verification ? verificationLabel(location.verification) : location?.canConfirmLogin ? "登录完成后，请在这里确认" : location?.detail || "正在连接授权页面…"}</span>
       {location?.userCode && <code>{location.userCode}</code>}
       <div className="browser-auth-actions">
+        {location?.canConfirmLogin && <button type="button" className="primary-button browser-confirm-login" disabled={!!requesting}
+          onClick={()=>void authorizationAction("confirm-login")}>{requesting==="confirm-login" ? "正在确认…" : "我已登录，继续任务"}</button>}
         {location?.canOpenVerification && <button type="button" className="secondary-button" disabled={!!requesting}
           title={location.verification?.verificationOriginPath} onClick={()=>void authorizationAction("open-verification")}>打开验证页</button>}
         <button type="button" className="browser-cancel" disabled={!!requesting} onClick={()=>void authorizationAction("cancel")}>

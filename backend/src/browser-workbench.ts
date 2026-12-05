@@ -6,6 +6,7 @@ import { WorkbenchSockets } from "./browser-socket";
 import type { BrowserAction, BrowserInput } from "./managed-browser";
 import { BrowserAuthorizations, loginSpec } from "./browser-authorization";
 import { completeBrowserResource, getPendingBusinessResourceSignal } from "./business-resource-grants";
+import { webBusinessOrigin } from "./browser-verification";
 
 type Store = SqliteStore | AsyncBusinessStore;
 type Access = { transaction?: AsyncBusinessStore; afterCommit?: (wake: () => void) => void; admin: boolean; mailbox: boolean; inboxId?: string; canProject: (id: string) => Promise<boolean> | boolean };
@@ -137,7 +138,7 @@ export class BrowserWorkbench {
           return json(await this.auth.start(spec,access.transaction,access.afterCommit),201);
         }
         if (!id) return json({error:"找不到授权事项"},404);
-        if (sub === "cancel" && !tabId && method === "POST" &&
+        if ((sub === "cancel" || sub === "confirm-login") && !tabId && method === "POST" &&
             (!access.admin || access.mailbox || !/^[\w-]{1,96}$/.test(id))) return denied();
         if (sub === "status-ticket" && !tabId && method === "POST") {
           if (access.mailbox || !/^[\w-]{1,96}$/.test(id)) return denied();
@@ -150,6 +151,13 @@ export class BrowserWorkbench {
         if (!row) return json({error:"找不到授权事项"},404);
         const spec = JSON.parse(row.config);
         if (!await access.canProject(spec.projectId)) return denied();
+        if (sub === "confirm-login" && !tabId && method === "POST") {
+          if (Object.keys(await body()).length) return json({error:"此操作只接受空 JSON 对象"},400);
+          const result = await this.auth.confirmLogin(id,spec.projectId);
+          if (result === "denied") return denied();
+          if (result === "conflict") return json({code:"BROWSER_LOGIN_NOT_CONFIRMABLE",error:"请在此授权关联的业务页面确认登录"},409);
+          return json({confirmed:true});
+        }
         if (sub === "cancel" && !tabId && method === "POST") {
           if (Object.keys(await body()).length) return json({error:"此操作只接受空 JSON 对象"},400);
           const result = await this.auth.cancel(id,spec.projectId,"human");
@@ -193,7 +201,8 @@ export class BrowserWorkbench {
               id, accountId: selected.accountId, expiresAt: row.expires.startsWith("9999-") ? Infinity : Date.parse(row.expires), current,
               progress: async () => {
                 const verification = await this.auth.progress(id,true);
-                return { verification, canOpenVerification: Boolean(verification) };
+                const canConfirmLogin = await this.auth.canConfirmLogin(id);
+                return { verification, canOpenVerification: Boolean(verification), canConfirmLogin };
               },
               tabs: async () => {
                 const live = await this.auth.nativeTabScope(id);
@@ -254,7 +263,8 @@ export class BrowserWorkbench {
           };
           if (!await check()) return denied();
           const location=await this.auth.location(id,access.transaction);
-          const target={account:spec.accountId,tab:location.tabId,origins:[new URL(spec.entry).origin,...(spec.match ? [spec.match.origin] : [])]};
+          const businessOrigin = webBusinessOrigin(spec);
+          const target={account:spec.accountId,tab:location.tabId,origins:[new URL(spec.entry).origin,...(businessOrigin ? [businessOrigin] : [])]};
           const input=await body();
           if (sub==="presentation") return json(await this.auth.actions.present(id,target,input.actions,store,access.afterCommit));
           return json(await this.auth.actions.act(id,target,input,async()=>await check() && (await this.auth.location(id)).tabId===target.tab));
@@ -265,7 +275,8 @@ export class BrowserWorkbench {
           if (!signal || access.inboxId && signal.foreman_inbox_id !== access.inboxId || row.status !== "pending" || row.expires <= this.store.timestamp()) return denied();
           const input = await body();
           const location = await this.auth.location(id,access.transaction);
-          const origins = [new URL(spec.entry).origin, ...(spec.match ? [spec.match.origin] : [])];
+          const businessOrigin = webBusinessOrigin(spec);
+          const origins = [new URL(spec.entry).origin, ...(businessOrigin ? [businessOrigin] : [])];
           const privateTab = await this.chrome.observe(spec.accountId,location.tabId,undefined,{origins});
           const owner = await this.chrome.claim(spec.accountId,privateTab.id,{kind:"agent",id:"auth:"+id,origins});
           try {
