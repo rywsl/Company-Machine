@@ -97,7 +97,8 @@ export const foremanMailboxContract = [
   "来源工具准备完成后使用 project.resource.ready，提供 projectId 和 requestId，让等待中的 Operator 自动恢复。",
   "用 browser.authorization.step 在自己的待处理授权中操作当前页面，传 projectId、authorizationId 和 operation（snapshot、click、press、fill、fill_code）。click/fill 传 selector，press 仅用于 Enter。普通文本由 text 传入，一次性登录码用已授权的资源 resourceId（kind=one-time-code、accountId 和 origin 匹配），凭据值不写入邮箱。",
   "用 browser.authorization.present 编排当前授权卡的操作。先观察真实页面，再提交 projectId、authorizationId 和 actions 数组。每项传 id、真实控件名称 name、可选 role（button、tab、link、checkbox、radio）和可选 CSS selector，仅显示唯一匹配的可见控件。复选框和单选框会返回 checked 状态。管理员点击后向当前网页发送一次点击；页面或选中状态变更时重新观察并发布。",
-  "需要网页登录时可用 browser.authorization.start，传 projectId、signalId、name、accountId。首次登记账号时同时提供 accountName。mode=web 时传 entry 和 match（origin、pathPrefix、selector、text 指定可见的目标账号标识），可选 codeSelector。mode=pkce 或 device 时传服务商正式的 authorizeUrl（设备码模式为设备授权端点）、tokenUrl、clientId、scope。后台处理一次性授权和恢复。",
+  "需要网页登录时可用 browser.authorization.start，传 projectId、signalId、name、accountId。首次登记账号时同时提供 accountName。mode=web 时传 entry。业务站点与登录入口不同时，登记 businessOrigin。可选 match 包含业务验证页面的 origin、pathPrefix 和仅登录后可见的 selector。未登记可靠验证条件时，管理员可在授权页确认登录。同一次性登录码配合使用时可传 codeSelector。mode=pkce 或 device 时传服务商正式的 authorizeUrl（设备码模式为设备授权端点）、tokenUrl、clientId、scope。",
+  "用 browser.authorization.verification 更新自己收件箱中待处理网页登录申请的自动验证条件，传 projectId、authorizationId、origin、pathPrefix 和 selector。验证页面须使用登记的业务站点 origin。",
   "缺少必要密钥时使用 project.secret.request，提供 projectId、name 和可选 purpose、scope。每次申请一个所需密钥。响应只包含请求 id 和状态，请勿传入密钥值。",
   "收到 Operator 的 secret_request 时，先用 factory.resources 查全厂可调度的密钥、Machine 和浏览器账号。对 refs 中的每个申请名称，用 business.resource.resolve 提供 signalId、name、kind 和 resourceId。kind 为 secret、machine 或 browser_account 时绑定对应资源，默认供该工位之后的任务复用。需要人工提供密钥时用 kind=request_human 和可选 purpose。使用 business.resource.bind 或 business.resource.revoke 管理指定工位授权，提供 systemId、unitId、kind、resourceId 和可选 name。密钥值由平台注入。",
   "platform.settings.get 读取平台非机密配置。platform.settings.patch 修改非机密平台配置（runtime、sandbox、acp、autonomy）。",
@@ -212,6 +213,11 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
   if (op === "browser.authorization.step") {
     if (!projectInScope(args.projectId,scope) || !identifier(args.authorizationId)) return;
     return {method:"POST",path:"/api/v1/browser/authorizations/"+encodeURIComponent(args.authorizationId)+"/step",body:args};
+  }
+  if (op === "browser.authorization.verification") {
+    if (!projectInScope(args.projectId,scope) || !identifier(args.authorizationId)) return;
+    const {origin,pathPrefix,selector} = args;
+    return {method:"POST",path:"/api/v1/browser/authorizations/"+encodeURIComponent(args.authorizationId)+"/verification",body:{origin,pathPrefix,selector}};
   }
   if (op === "browser.authorization.start") {
     if (!projectInScope(args.projectId, scope) || !identifier(args.signalId) || !identifier(args.accountId)) return;
@@ -565,6 +571,7 @@ function reported(op: string, value: unknown, scope: Scope): unknown {
   }
   if (op === "browser.authorization.present") return {revision:value.revision,actions:value.actions};
   if (op === "browser.authorization.step") return { status:value.status, elements:value.elements, cardReceipt:value.cardReceipt };
+  if (op === "browser.authorization.verification") return { updated:value.updated };
   if (op === "browser.authorization.start") return { id:value.id, cardId:value.cardId, status:value.status };
   if (op === "platform.settings.get" || op === "platform.settings.patch" || op === "platform.harness.configure") {
     return value;

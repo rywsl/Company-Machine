@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
-import { WorkbenchConnection, type BrowserDialog, type Snapshot, type Tab, type Status } from "./workbench-connection";
+import { WorkbenchConnection, verificationLabel, type BrowserDialog, type Snapshot, type Tab, type Status } from "./workbench-connection";
+import { api } from "../api";
 import { displayChromeFrame } from "./chrome-projection";
 import "./browser-workbench.css";
 
@@ -7,12 +8,12 @@ const message = (reason: unknown) => reason instanceof Error ? reason.message : 
 export const BrowserNavigation = createContext<(authorizationId?: string) => void>(() => {});
 export function MonitorIcon() { return <span aria-hidden="true" className="browser-monitor-icon" />; }
 
-function useWorkbench(workspace:boolean, authorization?:string) {
+function useWorkbench(workspace:boolean, authorization?:string, onFinished?:()=>void) {
   const [link] = useState(() => new WorkbenchConnection());
   const [snapshot,setSnapshot] = useState<Snapshot>();
   const [error,setError] = useState("");
   const [network,setNetwork] = useState("");
-  useEffect(() => link.connect(workspace,authorization,setSnapshot,setNetwork),[link,workspace,authorization]);
+  useEffect(() => link.connect(workspace,authorization,setSnapshot,setNetwork,onFinished),[link,workspace,authorization,onFinished]);
   return {link,snapshot,status:snapshot?.status,error,setError,network};
 }
 export function useBrowserPreferences() { return useWorkbench(false); }
@@ -209,12 +210,16 @@ function RemoteDialog({dialog,respond}:{dialog:BrowserDialog; respond:(accept:bo
 }
 
 export function ChromeWorkbench({authorizationId,onClose}:{authorizationId?:string;onClose:()=>void}) {
-  const connection=useWorkbench(true,authorizationId);
+  const closeRef=useRef(onClose);
+  closeRef.current=onClose;
+  const finish=useCallback(()=>closeRef.current(),[]);
+  const connection=useWorkbench(true,authorizationId,finish);
   const {status,error,setError,network,snapshot,link}=connection;
   const write=link.command;
   const [fullWorkspace,setWorkspace]=useState<Workspace>({tabs:[],defaultAccountId:"workspace-default"});
   const workspace=authorizationId ? snapshot?.workspace ?? {tabs:[],defaultAccountId:""} : fullWorkspace;
   const [selected,setSelected]=useState("");
+  const [requesting,setRequesting]=useState<"cancel"|"open-verification">();
   const location=snapshot?.location;
   const [address,setAddress]=useState("");
   const input=useRef<HTMLInputElement>(null);
@@ -246,13 +251,31 @@ export function ChromeWorkbench({authorizationId,onClose}:{authorizationId?:stri
     setWorkspace(w=>({...w,tabs:w.tabs.filter(t=>tabPath(t)!==path)}));
   };
   const guarded=(call:()=>Promise<unknown>)=>{setError("");void call().catch(e=>setError(message(e)));};
+  const authorizationAction=async(action:"cancel"|"open-verification")=>{
+    if (!authorizationId || requesting) return;
+    setRequesting(action);
+    try {
+      await api("/api/v1/browser/authorizations/"+encodeURIComponent(authorizationId)+"/"+action,{
+        method:"POST",headers:{"content-type":"application/json"},body:"{}",
+      });
+      if (action==="cancel") onClose();
+    } catch (error) { setError(message(error)); }
+    finally { setRequesting(undefined); }
+  };
   return <section className="page browser-page" aria-label="浏览器工作台">
     <header className="browser-titlebar"><button className="browser-back" aria-label="返回上一工作区" title="返回上一工作区" onClick={onClose}>‹</button><MonitorIcon/><h1>{authorizationId ? "MAO 浏览器 · 授权页面" : "浏览器工作台"}</h1></header>
     {!authorizationId && status && status.state!=="ready" && <section className="panel"><BrowserSettingControl connection={connection}/></section>}
     {authorizationId && !status && !network && <div className="browser-empty" role="status">正在连接 MAO 浏览器…</div>}
-    {location && <div className="browser-auth-strip" role="status"><strong>浏览器授权</strong>
-      <span>{location.detail || (location.status==="applied"?"已授权":location.status==="verified"?"已验证，正在恢复任务":"等待账号验证")}</span>
-      {location.userCode && <code>{location.userCode}</code>}
+    {authorizationId && <div className="browser-auth-strip"><strong>浏览器授权</strong>
+      <span role="status">{location?.verification ? verificationLabel(location.verification) : location?.detail || "等待站点确认登录"}</span>
+      {location?.userCode && <code>{location.userCode}</code>}
+      <div className="browser-auth-actions">
+        {location?.canOpenVerification && <button type="button" className="secondary-button" disabled={!!requesting}
+          title={location.verification?.verificationOriginPath} onClick={()=>void authorizationAction("open-verification")}>打开验证页</button>}
+        <button type="button" className="browser-cancel" disabled={!!requesting} onClick={()=>void authorizationAction("cancel")}>
+          {requesting==="cancel" ? "正在取消…" : "取消授权"}
+        </button>
+      </div>
     </div>}
     {(error || network) && <p role="status" className={status?.state==="ready" ? "browser-connection-notice" : "browser-error"}>{network || error}</p>}
     {status?.state==="ready" && <section className="browser-window">

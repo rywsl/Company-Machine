@@ -39,13 +39,14 @@ export class BrowserWorkbench {
       const decision = await store.db.query<{status:string}>(`SELECT signal.status FROM operator_foreman_signals AS signal JOIN business_resource_resolutions AS r ON r.signal_id=signal.id WHERE signal.id=? AND r.name=? AND r.resource_id=?`).get(spec.signalId,spec.name,secretRequestId ?? spec.accountId);
       if (!decision || !["queued","acknowledged","resolved"].includes(decision.status)) return "ended";
       return decision.status === "resolved" ? "resumed" : "waiting";
-    },{...options,changed:() => this.sockets.changed()});
+    },{...options,changed:() => this.sockets.changed(),beforeResume:id => this.sockets.finishAuthorization(id)});
     this.sockets = new WorkbenchSockets(chrome,this.auth,store.clock,() => this.showWorkbench,
       options.publicOrigin && new URL(options.publicOrigin).origin);
     this.restored = Promise.resolve(store.getPlatformRecord("browser.workbench")).then(saved => {
       if (this.stopped) return;
       this.showWorkbench = saved?.value.showWorkbench === true;
-      if (saved?.value.enabled === true) { chrome.setEnabled(true); this.auth.startWatching(); }
+      if (saved?.value.enabled === true) chrome.setEnabled(true);
+      this.auth.startWatching();
     });
   }
   async close() {
@@ -136,6 +137,8 @@ export class BrowserWorkbench {
           return json(await this.auth.start(spec,access.transaction,access.afterCommit),201);
         }
         if (!id) return json({error:"找不到授权事项"},404);
+        if (sub === "cancel" && !tabId && method === "POST" &&
+            (!access.admin || access.mailbox || !/^[\w-]{1,96}$/.test(id))) return denied();
         if (sub === "status-ticket" && !tabId && method === "POST") {
           if (access.mailbox || !/^[\w-]{1,96}$/.test(id)) return denied();
           const readStatus = () => this.auth.cardStatus(id, access.canProject, access.admin);
@@ -147,10 +150,21 @@ export class BrowserWorkbench {
         if (!row) return json({error:"找不到授权事项"},404);
         const spec = JSON.parse(row.config);
         if (!await access.canProject(spec.projectId)) return denied();
-        if ((sub === "focus" || sub === "return" || sub === "workbench-ticket") && !tabId && method === "POST") {
-          if (!access.admin || access.mailbox || !/^[\w-]{1,96}$/.test(id)) return denied();
+        if (sub === "cancel" && !tabId && method === "POST") {
+          if (Object.keys(await body()).length) return json({error:"此操作只接受空 JSON 对象"},400);
+          const result = await this.auth.cancel(id,spec.projectId,"human");
+          if (result === "denied") return denied();
+          if (result === "conflict") return json({code:"BROWSER_AUTHORIZATION_ENDED",error:"授权事项已结束或正在完成"},409);
+          return json({status:"cancelled"});
+        }
+        if ((sub === "focus" || sub === "return" || sub === "workbench-ticket" || sub === "open-verification" || sub === "verification") && !tabId && method === "POST") {
+          const configure = sub === "verification";
+          if (!/^[\w-]{1,96}$/.test(id) || (configure ? !access.admin && !access.mailbox : !access.admin || access.mailbox)) return denied();
           if (sub === "workbench-ticket" && !browserOrigin) return denied();
-          if (Object.keys(await body()).length) return json({error:"此操作只接受授权事项"},400);
+          const input = await body();
+          if (configure ? Object.keys(input).some(key => !["origin", "pathPrefix", "selector"].includes(key)) : Object.keys(input).length) {
+            return json({error:"此操作的授权参数无效"},400);
+          }
           const store = access.transaction ?? this.store;
           const current = async () => {
             const [signal, card, live] = await Promise.all([
@@ -164,20 +178,28 @@ export class BrowserWorkbench {
             ]);
             return Boolean(await access.canProject(spec.projectId) &&
               signal && signal.project_id === spec.projectId && signal.names.includes(spec.name) &&
+              (!access.inboxId || signal.foreman_inbox_id === access.inboxId) &&
               card && card.project_id === spec.projectId && ["open","claimed"].includes(card.status) &&
               live?.status === "pending" && live.config === row.config && live.expires > store.timestamp());
           };
           if (!await current()) return denied();
+          if (configure) return json(await this.auth.configureVerification(id,input,store,access.afterCommit));
+          if (sub === "open-verification") return json(await this.auth.openVerification(id,current));
           if (sub === "return") return json(this.auth.returnNative(id));
           const selected = await this.auth.nativeTabScope(id);
           if (sub === "workbench-ticket") {
             if (!selected.tabIds.length) await this.auth.openAuthorizationTab(id,current);
             const scope = {
               id, accountId: selected.accountId, expiresAt: row.expires.startsWith("9999-") ? Infinity : Date.parse(row.expires), current,
+              progress: async () => {
+                const verification = await this.auth.progress(id,true);
+                return { verification, canOpenVerification: Boolean(verification) };
+              },
               tabs: async () => {
                 const live = await this.auth.nativeTabScope(id);
                 if (live.accountId !== selected.accountId) return [];
-                return (await this.chrome.tabs(live.accountId)).filter(tab => live.tabIds.includes(tab.id));
+                const tabs = await this.chrome.tabs(live.accountId);
+                return live.tabIds.flatMap(tabId => tabs.find(tab => tab.id === tabId) ?? []);
               },
             };
             const ticket = this.sockets.authorizationWorkbenchTicket(ticketOrigin, scope, async (path,payload,guard,owner) => {
