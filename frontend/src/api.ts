@@ -18,6 +18,7 @@ import type {
   DeliverySummaryRecord,
   DeliveryWebhookRecord,
   EventRecord,
+  ForemanPlan,
   ForemanTurn,
   Graph,
   HarnessProfile,
@@ -191,6 +192,16 @@ export const installHarnessAdapter = (runtime: string) =>
   });
 export const resetForemanSessions = () =>
   api<{ ok: boolean; cleared: number }>("/api/v1/foreman/sessions/reset", { method: "POST" });
+export const setForemanPlanMode = (enabled: boolean) =>
+  api<{ enabled: boolean }>("/api/v1/foreman/plan-mode", {
+    method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled }),
+  });
+export const getForemanPlan = (id: string) =>
+  api<{ plan: ForemanPlan | null }>(`/api/v1/foreman/inbox/${encodeURIComponent(id)}/plan`);
+export const executeForemanPlan = (id: string, version: number) =>
+  api<{ plan: ForemanPlan; enabled: boolean; message?: TalkMessage; foremanTurn?: ForemanTurn }>(`/api/v1/foreman/inbox/${encodeURIComponent(id)}/plan/execute`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ version }),
+  });
 
 export const updateOperatorBinding = (systemId: string, unitId: string, harness: string, model?: string) =>
   api<{ binding: OperatorBindingView }>(`/api/v1/business-systems/${encodeURIComponent(systemId)}/units/${encodeURIComponent(unitId)}/binding`, {

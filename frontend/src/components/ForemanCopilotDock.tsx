@@ -4,6 +4,7 @@ import type {
   Bootstrap,
   ContextReference,
   EventRecord,
+  ForemanPlan,
   ForemanTurn,
   HumanActionCard,
   SecretRecord,
@@ -14,6 +15,8 @@ import { ReferenceChipBar } from "./ReferenceChipBar";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import { MentionPicker } from "./MentionPicker";
 import { ApiError, getForemanTimeline } from "../api";
+import { t } from "../i18n";
+import { ForemanPlanCard, ForemanPlanIcon } from "./ForemanPlanCard";
 
 const foremanTurnStatus: Record<ForemanTurn["status"], { rank: number; label: string }> = {
   queued: { rank: 0, label: "排队中" },
@@ -50,17 +53,24 @@ function talkInboxId(message: TalkMessage, turns: Record<string, ForemanTurn>): 
 }
 
 function orderTalkMessages(messages: TalkMessage[], turns: Record<string, ForemanTurn>): TalkMessage[] {
-  const timestamp = (message: TalkMessage, index: number): number => {
-    const direct = Date.parse(String(message.createdAt ?? message.at ?? ""));
-    if (Number.isFinite(direct)) return direct;
+  const turnsByInbox = new Map(Object.values(turns).map((turn) => [turn.id, turn]));
+  const savedReplyInboxes = new Set(messages.flatMap((message) =>
+    message.role !== "human" && message.role !== "user" && !message.id?.startsWith("live-") ? talkInboxId(message, turns) ?? [] : []));
+  const order = messages.filter((message) =>
+    !message.id?.startsWith("live-") || !savedReplyInboxes.has(talkInboxId(message, turns) ?? "")).map((message, index) => {
     const inboxId = talkInboxId(message, turns);
-    const turn = inboxId ? Object.values(turns).find((item) => item.id === inboxId) : undefined;
-    const turnTime = Date.parse(String(turn?.queuedAt ?? turn?.startedAt ?? ""));
-    return Number.isFinite(turnTime) ? turnTime : index;
-  };
-  return messages
-    .map((message, index) => ({ message, index, time: timestamp(message, index) }))
-    .sort((left, right) => left.time - right.time || left.index - right.index)
+    const turn = inboxId ? turnsByInbox.get(inboxId) : undefined;
+    const timestamp = Date.parse(String(message.createdAt ?? message.at ?? turn?.queuedAt ?? turn?.startedAt ?? ""));
+    return { message, inboxId, index, timestamp: Number.isFinite(timestamp) ? timestamp : undefined, human: message.role === "user" || message.role === "human" };
+  });
+  const sourceMessages = new Map(order.flatMap((item) => item.human && item.inboxId ? [[item.inboxId, item]] : []));
+  return order
+    .map((item) => {
+      const source = item.inboxId ? sourceMessages.get(item.inboxId) : undefined;
+      const time = item.timestamp ?? source?.timestamp ?? item.index;
+      return { ...item, time: Math.max(time, source?.timestamp ?? time) };
+    })
+    .sort((left, right) => left.time - right.time || Number(right.human) - Number(left.human) || left.index - right.index)
     .map(({ message }) => message);
 }
 
@@ -165,6 +175,12 @@ function groupForemanTimeline(items: ForemanTimelineItem[]): ForemanTimelineItem
   return groups;
 }
 
+function conversationOutsidePlan(text: string, plan?: ForemanPlan): string {
+  if (!plan?.body) return text;
+  const prose = text.replace(/^[ \t]*<proposed_plan>[ \t]*\r?\n[\s\S]*?(?:^[ \t]*<\/proposed_plan>[ \t]*$|(?![\s\S]))/gm, "").trim();
+  return prose === plan.body.trim() ? "" : prose;
+}
+
 function TalkHistory({ children }: { children: ReactNode }) {
   const viewport = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
@@ -218,6 +234,8 @@ export function ForemanCopilotDock({
   onRefresh,
   onClearAllCards,
   onNewSession,
+  onSetPlanMode,
+  onExecutePlan,
   onClose,
   onSend,
   onAddReference,
@@ -239,6 +257,8 @@ export function ForemanCopilotDock({
   onRefresh: () => Promise<void>;
   onClearAllCards?: () => void;
   onNewSession: () => Promise<void>;
+  onSetPlanMode: (enabled: boolean) => Promise<void>;
+  onExecutePlan: (plan: ForemanPlan) => Promise<void>;
   onClose: () => void;
   onSend: (text: string, refs?: ContextReference[]) => Promise<void>;
   onAddReference: (ref: ContextReference) => void;
@@ -255,6 +275,8 @@ export function ForemanCopilotDock({
   const [composerMenu, setComposerMenu] = useState<"permission" | "model" | "thinking" | null>(null);
   const [inlineSaving, setInlineSaving] = useState(false);
   const [inlineMessage, setInlineMessage] = useState("");
+  const [planAction, setPlanAction] = useState<{ inboxId?: string }>();
+  const [planError, setPlanError] = useState<{ inboxId?: string; message: string }>();
   const [clearMenuOpen, setClearMenuOpen] = useState(false);
   const [confirmClearAll, setConfirmClearAll] = useState(false);
   const [startingNewSession, setStartingNewSession] = useState(false);
@@ -345,6 +367,8 @@ export function ForemanCopilotDock({
   if (!open) return null;
 
   const foreman = bootstrap.foreman;
+  const locale = bootstrap.platform_settings?.uiLocale ?? "zh-CN";
+  const planMode = foreman.planMode === true;
   const profile = foreman.profile;
   const runtimeState = foreman.runtime_state ?? profile?.runtime_state;
   const runtimeReason = foreman.runtime_reason ?? profile?.runtime_reason;
@@ -404,7 +428,7 @@ export function ForemanCopilotDock({
 
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (!chatReady || (!text.trim() && attachments.length === 0) || sending) return;
+    if (!chatReady || (!text.trim() && attachments.length === 0) || sending || planAction) return;
     setSending(true);
     try {
       const attachmentNote = attachments.length
@@ -416,6 +440,33 @@ export function ForemanCopilotDock({
       onClearReferences();
     } finally {
       setSending(false);
+    }
+  };
+
+  const togglePlanMode = async () => {
+    if (planAction || sending) return;
+    setPlanAction({});
+    setPlanError(undefined);
+    try {
+      await onSetPlanMode(!planMode);
+    } catch (cause) {
+      setPlanError({ message: cause instanceof Error ? cause.message : t(locale, "foremanPlanModeError") });
+    } finally {
+      setPlanAction(undefined);
+    }
+  };
+
+  const submitPlanExecution = async (plan: ForemanPlan) => {
+    if (planAction || sending) return;
+    const { inboxId } = plan;
+    setPlanAction({ inboxId });
+    setPlanError(undefined);
+    try {
+      await onExecutePlan(plan);
+    } catch (cause) {
+      setPlanError({ inboxId, message: cause instanceof Error ? cause.message : t(locale, "foremanPlanExecuteError") });
+    } finally {
+      setPlanAction(undefined);
     }
   };
 
@@ -481,10 +532,17 @@ export function ForemanCopilotDock({
   };
 
   const turnStatusLine = (turn: ForemanTurn, message: TalkMessage) => {
-    const parts = [foremanTurnStatus[turn.status]?.label ?? turn.status];
+    const plan = plansByInbox.get(turn.id);
+    const planning = plan?.status !== "executing" && (plan || message.metadata?.foreman_mode === "plan");
+    const active = turn.status === "claimed" || turn.status === "processing";
+    const parts = [plan?.status === "ready" && active ? t(locale, "foremanPlanReview")
+      : planning && active ? t(locale, "foremanPlanDraft")
+        : foremanTurnStatus[turn.status]?.label ?? turn.status];
     const elapsedText = turnElapsed(turn, message);
     if (elapsedText) parts.push(`已用时 ${elapsedText}`);
-    if (turn.businessStatus) parts.push(businessOutcomeLabel(turn.businessStatus));
+    if (turn.businessStatus && !(planning && ["not_started", "in_progress", "no_change"].includes(turn.businessStatus))) {
+      parts.push(businessOutcomeLabel(turn.businessStatus));
+    }
     if (turn.businessReason) parts.push(turn.businessReason);
     if (turn.status === "failed" && turn.error) parts.push(turn.error);
     return parts.join(" · ");
@@ -515,13 +573,16 @@ export function ForemanCopilotDock({
     .sort((left, right) => (left.startedAt ?? left.queuedAt ?? "").localeCompare(right.startedAt ?? right.queuedAt ?? ""))
     .at(-1)?.id;
   const timelineAnchors = new Map<string, TalkMessage>();
+  const plansByInbox = new Map((bootstrap.foremanPlans ?? [])
+    .filter((plan) => plan.body || plan.entries.length)
+    .map((plan) => [plan.inboxId, plan]));
   for (const message of visibleTalk) {
     const inboxId = talkInboxId(message, turns);
     if (inboxId && message.role !== "user" && message.role !== "human") timelineAnchors.set(inboxId, message);
   }
   const displayedTalk = visibleTalk.flatMap((message): TalkMessage[] => {
     const inboxId = talkInboxId(message, turns);
-    if (!inboxId || timelineAnchors.has(inboxId) || !timelineByInbox.has(inboxId)) return [message];
+    if (!inboxId || timelineAnchors.has(inboxId) || (!timelineByInbox.has(inboxId) && !plansByInbox.has(inboxId))) return [message];
     const reply: TalkMessage = { id: `timeline-${inboxId}`, role: "foreman", body: "", metadata: { inbox_id: inboxId } };
     timelineAnchors.set(inboxId, reply);
     return [message, reply];
@@ -667,6 +728,17 @@ export function ForemanCopilotDock({
                   ? Object.values(turns).find((candidate) => candidate.id === inboxId)
                   : undefined;
             const timeline = inboxId && timelineAnchors.get(inboxId) === item ? timelineByInbox.get(inboxId) ?? [] : [];
+            const plan = !human && inboxId && timelineAnchors.get(inboxId) === item ? plansByInbox.get(inboxId) : undefined;
+            const planCard = plan && (
+              <ForemanPlanCard
+                plan={plan}
+                locale={locale}
+                pending={planAction?.inboxId === plan.inboxId}
+                disabled={Boolean(planAction || sending)}
+                error={planError?.inboxId === plan.inboxId ? planError.message : undefined}
+                onExecute={() => void submitPlanExecution(plan)}
+              />
+            );
             const attachedCards = !human && inboxId ? cardsByInbox.get(inboxId) ?? [] : [];
             const msgRefs = Array.isArray(item.metadata?.references)
               ? (item.metadata.references as Array<{ kind?: string; label?: string; id?: string }>)
@@ -687,8 +759,9 @@ export function ForemanCopilotDock({
                     ))}
                   </div>
                 )}
+                {plan?.status === "executing" && planCard}
                 {(() => {
-                  const body = String(item.body ?? "—");
+                  const body = conversationOutsidePlan(String(item.body ?? "—"), plan);
                   if (human) {
                     const collapsible = body.length > 900 || body.split(/\r?\n/).length > 14;
                     const rendered = <MarkdownRenderer source={body} />;
@@ -721,7 +794,8 @@ export function ForemanCopilotDock({
                       {groupForemanTimeline(outputTimeline).map((group) => {
                         const [event] = group;
                         if (event.kind === "output") {
-                          const eventBody = String(event.body ?? "—");
+                          const eventBody = conversationOutsidePlan(String(event.body ?? "—"), plan);
+                          if (!eventBody && plan) return null;
                           const collapsible = eventBody.length > 900 || eventBody.split(/\r?\n/).length > 14;
                           const rendered = <MarkdownRenderer source={eventBody} />;
                           return (
@@ -764,6 +838,7 @@ export function ForemanCopilotDock({
                     </div>
                   );
                 })()}
+                {plan?.status !== "executing" && planCard}
                 <small>
                   {historicalOrphan
                     ? "历史孤立记录 · 不参与当前业务"
@@ -890,6 +965,17 @@ export function ForemanCopilotDock({
                 </div>
               )}
             </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={planMode}
+              className="composer-setting-button composer-plan-button"
+              disabled={Boolean(planAction || sending)}
+              onClick={() => void togglePlanMode()}
+            >
+              <ForemanPlanIcon />
+              {t(locale, "foremanPlanMode")}
+            </button>
             <div className="composer-setting composer-model">
               <button type="button" className="composer-setting-button" onClick={() => setComposerMenu(composerMenu === "model" ? null : "model")} disabled={inlineSaving}>
                 <strong>{foreman.model ?? profile?.model ?? "默认模型"}</strong>
@@ -916,11 +1002,12 @@ export function ForemanCopilotDock({
                 </div>
               )}
             </div>}
-            <button className="composer-submit" type="submit" disabled={!chatReady || (!text.trim() && attachments.length === 0) || sending} aria-label="发送给 Foreman">
+            <button className="composer-submit" type="submit" disabled={!chatReady || (!text.trim() && attachments.length === 0) || sending || Boolean(planAction)} aria-label="发送给 Foreman">
               {sending ? "…" : "↑"}
             </button>
           </div>
           {inlineMessage && <div className="composer-inline-message" role="status">{inlineMessage}</div>}
+          {planError && !planError.inboxId && <div className="composer-inline-message" role="alert">{planError.message}</div>}
         </div>
       </form>
       {confirmClearAll && (

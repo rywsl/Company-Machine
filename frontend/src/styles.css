@@ -1956,6 +1956,135 @@ button:disabled {
   gap: 10px;
   min-width: 0;
 }
+.foreman-plan-card {
+  margin-top: 8px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+.foreman-plan-card + .foreman-timeline:not(:empty) {
+  margin-top: 12px;
+}
+.foreman-plan-header,
+.foreman-plan-actions {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 44px;
+  padding: 8px 14px;
+  background: var(--bg-hover);
+}
+.foreman-plan-header {
+  border-bottom: 1px solid var(--line-soft);
+}
+.foreman-plan-header strong {
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 650;
+}
+.foreman-plan-header .foreman-plan-status {
+  margin-left: auto;
+}
+.foreman-plan-icon {
+  position: relative;
+  display: inline-block;
+  flex: 0 0 auto;
+  width: 12px;
+  height: 14px;
+  border: 1px solid currentColor;
+  border-radius: 3px;
+}
+.foreman-plan-icon::before {
+  position: absolute;
+  top: 4px;
+  left: 2px;
+  right: 2px;
+  height: 1px;
+  background: currentColor;
+  box-shadow: 0 3px currentColor, 0 6px currentColor;
+  content: "";
+}
+.foreman-plan-content {
+  padding: 14px;
+}
+.foreman-plan-content .markdown-renderer {
+  font-size: 13px;
+}
+.foreman-plan-content .markdown-renderer > :first-child {
+  margin-top: 0;
+}
+.foreman-plan-content .markdown-renderer > :last-child {
+  margin-bottom: 0;
+}
+.foreman-plan-content .markdown-renderer ol {
+  margin: 5px 0 9px;
+  padding-left: 22px;
+}
+.foreman-plan-progress {
+  margin-top: 12px;
+}
+.foreman-plan-progress > summary {
+  width: fit-content;
+  color: var(--text-secondary);
+  font-size: 11px;
+  cursor: pointer;
+}
+.foreman-plan-steps {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 12px;
+}
+.foreman-plan-progress .foreman-plan-steps {
+  margin-top: 10px;
+}
+.foreman-plan-steps li {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+.foreman-plan-step-icon {
+  width: 8px;
+  height: 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 50%;
+}
+.foreman-plan-steps [data-status="in_progress"] .foreman-plan-step-icon {
+  border: 2px solid var(--blue);
+}
+.foreman-plan-steps [data-status="completed"] .foreman-plan-step-icon {
+  border-color: var(--blue);
+  background: var(--blue);
+}
+.foreman-plan-step-label,
+.foreman-plan-status {
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+.foreman-plan-actions {
+  flex-wrap: wrap;
+  border-top: 1px solid var(--line-soft);
+}
+.foreman-plan-execute {
+  padding: 6px 11px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  color: var(--bg-app);
+  background: var(--ink);
+  font-size: 11px;
+  font-weight: 650;
+}
+.foreman-plan-execute:hover:not(:disabled) {
+  opacity: 0.82;
+}
+.foreman-plan-error {
+  color: var(--red);
+  font-size: 11px;
+}
 .foreman-timeline-event {
   min-width: 0;
 }
@@ -2179,6 +2308,22 @@ button:disabled {
   color: var(--text-primary);
   background: var(--bg-hover);
   outline: none;
+}
+.composer-plan-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.composer-plan-button[aria-checked="true"] {
+  border-color: color-mix(in srgb, var(--blue) 32%, transparent);
+  color: var(--blue);
+  background: color-mix(in srgb, var(--blue) 10%, transparent);
+}
+@container (max-width: 420px) {
+  .talk-composer-bar { gap: 4px; }
+  .talk-composer-bar .composer-setting-button { padding-inline: 4px; }
+  .talk-composer-bar .composer-model .composer-setting-button { min-width: 0; }
 }
 .composer-model .composer-setting-button {
   max-width: 220px;

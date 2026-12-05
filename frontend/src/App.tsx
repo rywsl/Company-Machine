@@ -30,12 +30,14 @@ import {
   createConstitutionRequest,
   dispatchBusinessRun,
   downloadAssetFile,
+  executeForemanPlan,
   fetchAssetFile,
   getAssetsPage,
   getBootstrap,
   getBusinessRun,
   getBusinessRunDiagnosis,
   getBusinessRuns,
+  getForemanPlan,
   getGraph,
   getLogs,
   getLogsPage,
@@ -47,6 +49,7 @@ import {
   resetForemanSessions,
   sendArtifactFeedback,
   sendTalk,
+  setForemanPlanMode,
   submitProjectIntake,
   subscribeToEvents,
   updateBusinessSystemControl,
@@ -83,6 +86,7 @@ import type {
   BusinessRunWait,
   ContextReference,
   EventRecord,
+  ForemanPlan,
   ForemanTurn,
   Graph,
   GraphNode,
@@ -4492,6 +4496,20 @@ export function App(): ReactElement {
     });
   }, []);
 
+  const rememberPlan = useCallback((inboxId: string, plan: ForemanPlan | null) => {
+    setBootstrap((current) => {
+      if (!current) return current;
+      const plans = current.foremanPlans ?? [];
+      const previous = plans.find((item) => item.inboxId === inboxId);
+      if (previous && plan && previous.version > plan.version) return current;
+      return { ...current, foremanPlans: [...plans.filter((item) => item.inboxId !== inboxId), ...(plan ? [plan] : [])] };
+    });
+  }, []);
+
+  const rememberPlanMode = useCallback((enabled: boolean) => {
+    setBootstrap((current) => current ? { ...current, foreman: { ...current.foreman, planMode: enabled } } : current);
+  }, []);
+
   const retry = useCallback(async () => {
     bootstrapRequest.current?.abort();
     const request = new AbortController();
@@ -4504,7 +4522,10 @@ export function App(): ReactElement {
       const newScope = live?.scopeKey !== scopeKey;
       const snapshotIsCurrent = newScope || seq >= live.seq;
       setError("");
-      setBootstrap((current) => (snapshotIsCurrent || !current ? next : { ...next, talk: current.talk, logs: current.logs }));
+      setBootstrap((current) => snapshotIsCurrent || !current ? next : {
+        ...next, talk: current.talk, logs: current.logs,
+        foreman: { ...next.foreman, planMode: current.foreman.planMode }, foremanPlans: current.foremanPlans,
+      });
       if (snapshotIsCurrent) {
         setTalk(next.talk ?? []);
         setForemanTurns(Object.fromEntries((next.foremanTurns ?? []).map((turn) => [turn.messageId, turn])));
@@ -4565,6 +4586,15 @@ export function App(): ReactElement {
           : typeof eventData?.inbox_id === "string"
             ? eventData.inbox_id
             : undefined;
+      if (type === "foreman.plan-mode.updated" && typeof eventData?.enabled === "boolean") {
+        rememberPlanMode(eventData.enabled);
+        return;
+      }
+      if (type === "foreman.plan.updated" && inboxId && eventData) {
+        const plan = eventData.plan as ForemanPlan | null | undefined;
+        if (plan === null || plan?.inboxId === inboxId && typeof plan.body === "string" && Array.isArray(plan.entries)) rememberPlan(inboxId, plan);
+        return;
+      }
       if (type.startsWith("foreman.message.")) {
         const turn = readForemanTurn(eventData);
         if (turn) rememberTurn(turn);
@@ -4786,7 +4816,7 @@ export function App(): ReactElement {
         // SSE is an enhancement. The initial page remains usable while a later event is retried.
       }
     },
-    [activeWebScope, rememberTurn, updateOperatorNode],
+    [activeWebScope, rememberPlan, rememberPlanMode, rememberTurn, updateOperatorNode],
   );
 
   useEffect(() => {
@@ -5068,7 +5098,7 @@ export function App(): ReactElement {
     setBootstrap((current) => {
       if (!current) return current;
       const profiles = [...(current.harness_profiles ?? []).filter((item) => item.id !== profile.id), profile];
-      return { ...current, harness_profiles: profiles, foreman };
+      return { ...current, harness_profiles: profiles, foreman: { ...foreman, planMode: foreman.planMode ?? current.foreman.planMode } };
     });
     if (profile.role === "operator" && activeWorkarea.current) setWorkareaRevision((revision) => revision + 1);
   };
@@ -5103,6 +5133,27 @@ export function App(): ReactElement {
   const startNewForemanSession = async () => {
     await resetForemanSessions();
     await retry();
+  };
+
+  const changePlanMode = async (requested: boolean) => {
+    const { enabled } = await setForemanPlanMode(requested);
+    rememberPlanMode(enabled);
+  };
+
+  const runForemanPlan = async (plan: ForemanPlan) => {
+    try {
+      const { plan: updatedPlan, enabled, message, foremanTurn } = await executeForemanPlan(plan.inboxId, plan.version);
+      rememberPlan(plan.inboxId, updatedPlan);
+      rememberPlanMode(enabled);
+      if (foremanTurn) rememberTurn(foremanTurn);
+      if (message) setTalk((items) => items.some((item) => item.id === message.id) ? items : [...items, message]);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 409) {
+        const current = await getForemanPlan(plan.inboxId).catch(() => undefined);
+        if (current) rememberPlan(plan.inboxId, current.plan);
+      }
+      throw error;
+    }
   };
 
   const updateGraphLayout = useCallback(
@@ -5390,6 +5441,8 @@ export function App(): ReactElement {
               setActiveActionCardId(null);
             }}
             onNewSession={startNewForemanSession}
+            onSetPlanMode={changePlanMode}
+            onExecutePlan={runForemanPlan}
             onClose={() => setForemanOpen(false)}
             onSend={sendToForeman}
             onCancel={cancelTalk}
