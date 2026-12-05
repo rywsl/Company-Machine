@@ -63,7 +63,14 @@ if (installedChrome && existsSync(installedChrome)) {
       await browser.perform(a.id, tab.id, human.token, { type: "press", key: "Tab", selector: "#child" });
       await browser.perform(a.id, tab.id, human.token, { type: "fill", selector: "#account", text: "账号一" });
       await browser.input(a.id, tab.id, human.token, { type: "text", text: "同一个页面" });
-      expect((await browser.capture(a.id, tab.id)).bytes.slice(0, 2)).toEqual(Uint8Array.of(255, 216));
+      const frame = await browser.capture(a.id, tab.id, {width: 800, height: 450, scale: 2});
+      const png = Buffer.from(frame.bytes);
+      expect(png.subarray(1,4).toString("ascii")).toBe("PNG");
+      expect([png.readUInt32BE(16),png.readUInt32BE(20)]).toEqual([1600,900]);
+      const child = children.find(item => item.openerId === tab.id)!;
+      await browser.closeTab(a.id, child.id);
+      await expect(browser.openTab(a.id, undefined, child.id, true)).rejects.toMatchObject({code:"BROWSER_TAB_MISSING"});
+      expect((await browser.tabs(a.id)).map(item => item.id)).not.toContain(child.id);
       await browser.perform(a.id, tab.id, human.token, { type: "click", selector: "#login" });
       browser.release(a.id, tab.id, human.token);
 

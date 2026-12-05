@@ -23,7 +23,8 @@ export type BrowserLease = { token: string; owner: BrowserOwner; expiresAt: numb
 type Scope = { origins: readonly string[] };
 type TabSlot = Omit<BrowserTab, "title">;
 type Account = BrowserAccount & { tabs: TabSlot[] };
-type LiveTab = { targetId: string; sessionId?: string };
+type Viewport = { width: number; height: number; scale: number };
+type LiveTab = { targetId: string; sessionId?: string; viewport?: string };
 type RunningAccount = { chrome: ChromeSession; tabs: Map<string, LiveTab>; sync?: Promise<BrowserTab[]> };
 type BrowserOptions = { root: string; executable?: string; onChanged?: (status: BrowserStatus) => void; allowLoopback?: boolean; clock?: Clock };
 
@@ -229,6 +230,14 @@ export class ManagedBrowser {
     }
   }
 
+  async workspaceTabs() {
+    const groups = await Promise.all(this.records.map(async account => {
+      const tabs = this.profiles.has(account.id) ? await this.tabs(account.id) : account.tabs.map(tab => ({ ...tab, title: "" }));
+      return tabs.map(tab => ({ ...tab, accountId: account.id }));
+    }));
+    return { tabs: groups.flat(), defaultAccountId: this.records[0]?.id ?? "workspace-default" };
+  }
+
   async tabs(accountId: string): Promise<BrowserTab[]> {
     const account = this.account(accountId);
     const running = await this.profile(account);
@@ -265,7 +274,7 @@ export class ManagedBrowser {
     return result;
   }
 
-  async openTab(accountId: string, url?: string, tabId?: string): Promise<BrowserTab> {
+  async openTab(accountId: string, url?: string, tabId?: string, existingOnly = false): Promise<BrowserTab> {
     const account = this.account(accountId);
     const id = tabId ?? randomUuid();
     if (!objectId.test(id)) throw new FactoryError("BROWSER_TAB_INVALID", "浏览器标签页标识无效");
@@ -273,6 +282,7 @@ export class ManagedBrowser {
     return this.serial(accountId, id, async () => {
       const running = await this.profile(account);
       let slot = account.tabs.find(item => item.id === id);
+      if (!slot && existingOnly) throw tabMissing();
       const existing = running.tabs.get(id);
       const target = existing && (await running.chrome.targets()).find(item => item.targetId === existing.targetId);
       if (slot && target) return this.publicTab(slot, target);
@@ -288,14 +298,18 @@ export class ManagedBrowser {
     });
   }
 
-  async closeTab(accountId: string, tabId: string): Promise<void> {
+  async closeTab(accountId: string, tabId: string, token?: string): Promise<void> {
     const account = this.account(accountId);
     return this.serial(accountId, tabId, async () => {
+      if (token !== undefined) this.lease(accountId, tabId, token);
       const running = await this.profile(account);
       const slot = account.tabs.findIndex(tab => tab.id === tabId);
       if (slot < 0) throw tabMissing();
       const live = running.tabs.get(tabId);
-      if (live) await running.chrome.send("Target.closeTarget", { targetId: live.targetId }).catch(() => undefined);
+      if (live && (await running.chrome.targets()).some(target => target.targetId === live.targetId)) {
+        const result = await running.chrome.send<{ success: boolean }>("Target.closeTarget", { targetId: live.targetId });
+        if (!result.success) throw new FactoryError("BROWSER_TAB_CLOSE_FAILED", "标签页未能关闭");
+      }
       running.tabs.delete(tabId);
       this.leases.delete(this.key(accountId, tabId));
       account.tabs.splice(slot, 1);
@@ -372,11 +386,20 @@ export class ManagedBrowser {
     return (await this.target(accountId, tabId)).info.targetId;
   }
 
-  async capture(accountId: string, tabId: string): Promise<{ bytes: Uint8Array; width: number; height: number }> {
+  async capture(accountId: string, tabId: string, viewport?: Viewport): Promise<{ bytes: Uint8Array; width: number; height: number }> {
     return this.serial(accountId, tabId, async () => {
       const { chrome, sessionId } = await this.target(accountId, tabId);
+      if (viewport) {
+        const live = (await this.profiles.get(accountId))?.tabs.get(tabId);
+        const size = JSON.stringify(viewport);
+        if (live && live.viewport !== size) {
+          await chrome.send("Emulation.setDeviceMetricsOverride", { width: viewport.width, height: viewport.height,
+            deviceScaleFactor: viewport.scale, mobile: false }, sessionId);
+          live.viewport = size;
+        }
+      }
       const layout = await chrome.send<{ cssVisualViewport: { clientWidth: number; clientHeight: number } }>("Page.getLayoutMetrics", {}, sessionId);
-      const { data } = await chrome.send<{ data: string }>("Page.captureScreenshot", { format: "jpeg", quality: 72, captureBeyondViewport: false }, sessionId);
+      const { data } = await chrome.send<{ data: string }>("Page.captureScreenshot", { format: "png", optimizeForSpeed: true, captureBeyondViewport: false }, sessionId);
       return { bytes: Buffer.from(data, "base64"), width: layout.cssVisualViewport.clientWidth, height: layout.cssVisualViewport.clientHeight };
     });
   }

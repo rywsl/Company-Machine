@@ -11,6 +11,15 @@ type Access = { transaction?: AsyncBusinessStore; admin: boolean; mailbox: boole
 const json = (data: unknown, status = 200) => Response.json(data,{status, headers:{"cache-control":"no-store","x-content-type-options":"nosniff"}});
 const denied = () => json({error:"没有此浏览器资源的操作权限"},403);
 export const browserCallbackPath = "/api/v1/browser/oauth/callback";
+export async function signedInBrowserAccounts(store: Store, chrome: ManagedBrowser) {
+  const rows = await store.db.query<{config: string}>("SELECT config FROM browser_authorizations WHERE status='applied'").all();
+  const verified = new Set(rows.flatMap(({config}) => {
+    const authorization = JSON.parse(config) as {mode: string; accountId: string};
+    return authorization.mode === "web" ? [authorization.accountId] : [];
+  }));
+  return chrome.accounts().filter(account => verified.has(account.id));
+}
+
 export class BrowserWorkbench {
   readonly auth: BrowserAuthorizations;
   private restored: Promise<void>;
@@ -119,22 +128,35 @@ export class BrowserWorkbench {
         return json(result);
       }
       if (op === "retry" && method === "POST") { await body(); return json(this.chrome.retry()); }
+      if (op === "workspace" && method === "GET") return json(await this.chrome.workspaceTabs());
       if (op === "accounts" && !id) {
-        if (method === "GET") return json(await this.chrome.accounts());
+        if (method === "GET") return json(await signedInBrowserAccounts(this.store,this.chrome));
         if (method === "POST") return json(await this.chrome.createAccount({name:String((await body()).name ?? "")}),201);
       }
       if (op === "accounts" && id && sub === "tabs") {
         if (method === "GET" && !tabId) return json(await this.chrome.tabs(id));
-        if (method === "POST" && !tabId) return json(await this.chrome.openTab(id,String((await body()).url ?? "about:blank")),201);
+        if (method === "POST" && !tabId) {
+          const payload = await body();
+          if (id === "workspace-default" && !this.chrome.hasAccount(id)) this.chrome.createAccount({id, name:"默认浏览器"});
+          return json(await this.chrome.openTab(id,String(payload.url ?? "about:blank")),201);
+        }
         if (tabId && action === "frame" && method === "GET") {
-          if (!(await this.chrome.tabs(id)).some(tab=>tab.id===tabId)) return json({error:"标签页不存在"},404);
-          await this.chrome.openTab(id,undefined,tabId);
-          const frame = await this.chrome.capture(id,tabId);
-          return new Response(new Uint8Array(frame.bytes),{headers:{"content-type":"image/jpeg","cache-control":"no-store",
+          await this.chrome.openTab(id,undefined,tabId,true);
+          const width = Number(url.searchParams.get("width")), height = Number(url.searchParams.get("height"));
+          const requestedScale = Number(url.searchParams.get("scale")) || 1;
+          const viewport = width > 0 && height > 0 && width <= 8192 && height <= 8192 && Number.isInteger(width) && Number.isInteger(height)
+            ? { width, height, scale: Math.min(3, Math.max(1,requestedScale), Math.sqrt(16777216/(width*height))) } : undefined;
+          const frame = await this.chrome.capture(id,tabId,viewport);
+          return new Response(new Uint8Array(frame.bytes),{headers:{"content-type":"image/png","cache-control":"no-store",
             "x-viewport-width":String(frame.width),"x-viewport-height":String(frame.height),"cross-origin-resource-policy":"same-origin"}});
         }
         if (tabId && method === "POST") {
           const b = await body();
+          if (action === "close") {
+            if (typeof b.token !== "string") return denied();
+            await this.chrome.closeTab(id,tabId,b.token);
+            return json({closed:true});
+          }
           if (action === "claim") {
             if (typeof b.clientId !== "string" || !/^[\w-]{8,80}$/.test(b.clientId)) return denied();
             return json(await this.chrome.claim(id,tabId,{kind:"human",id:b.clientId},b.takeover === true));
