@@ -20,6 +20,12 @@ Operator 在 `browser.session.observe` 或 `machine.browser.observe` 中传入 `
 
 管理员工作台以一次性同源票据建立 WebSocket。首次连接或重连推送状态快照，然后推送变化、输入回执与 JPEG 预览。旁观上限为 15 FPS，输入时提高至 30 FPS。隐藏工作台或离开其标签页会退订预览。观看者和图形监听程序共享该标签的画面采集，最后一个订阅者离开时停止采集。授权卡和网页登录监听独立于面板运行。
 
+### 授权卡的网页操作
+
+内置 Chrome 的启用状态和「显示浏览器工作台」独立保存，完整工作台默认为关闭。需要管理员参与时，授权卡显示真实站点域名、当前阶段和 Agent 根据页面选择的操作。
+
+Foreman 使用 `browser.authorization.step` 的 `snapshot` 观察可见控件，通过 `browser.authorization.present` 提交 `projectId`、`authorizationId` 和 `actions`。每项包含操作 `id` 和站点上的控件名称 `name`，可用 `role` 或 `selector` 消除歧义。例如 `{"id":"choose-method","role":"tab","name":"其他登录方式"}`。平台校验控件唯一可见，卡片只接收操作标识和显示名。用户点击时，平台重新校验授权事项、当前标签、文档和真实控件，然后向 Chrome 发送鼠标事件。相同修订只消费一次。Foreman 可在下一次快照的 `cardReceipt` 中读取结果，继续观察并生成下一步。重新连接不会重发已经消费的操作。
+
 ## 4. 数据格式
 
 `machine.call` 接收 `machineId`、`requestId` 和业务输入 `input`。平台将调用限定在 Machine 入口站点，并用原 `UnitRun` 和 `requestId` 将调用关联到持久标签页和流程版本。相同请求标识和输入会复用进度或已完成的回执。
