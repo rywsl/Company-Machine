@@ -46,7 +46,7 @@ async function columnInfo(db: AsyncStateTransaction, schema: string, name: strin
   );
   if (!columns.length) throw new Error("registered PostgreSQL table is unavailable");
   for (const column of columns) identifier(column.name);
-  return columns;
+  return Array.from(columns, ({ name, type }) => ({ name, type }));
 }
 
 function tableOrder(table: Table, columns: Column[]): string {

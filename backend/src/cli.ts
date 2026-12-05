@@ -9,7 +9,7 @@ import { ConversionStore, conversionDocument } from "./legacy/conversion-request
 import { FactoryError } from "./legacy/errors";
 import { RandomIds } from "./legacy/foundation";
 import { Warehouse } from "./legacy/warehouse";
-import { businessPackageBlob, createBusinessPackage, installPortableBlob, publishBusinessDirectory, readBusinessPackage, registerVerifiedArtifactFiles } from "./business-package";
+import { businessPackageBlob, installPortableBlob, publishBusinessDirectory, readBusinessPackage, registerVerifiedArtifactFiles } from "./business-package";
 import { exportBusinessSystemAsync, importBusinessSystem } from "./business-portability";
 import { parseRepositoryRegistration } from "./project-registration";
 import { projectCredentialName } from "./operator";
@@ -22,10 +22,13 @@ import { inspectRemoteObjectiveMigration } from "./remote-storage-preflight";
 import { withSourceObjectiveClosureReaders } from "./objective-source-closure";
 import { BunMysqlStateProvider, BunPostgresStateProvider } from "./storage-bun-sql";
 import { createAsyncStorageProviders, closeAsyncStorage } from "./storage-factory";
-import { openAsyncBusinessStore } from "./async-db";
+import { AsyncBusinessStore, openAsyncBusinessStore } from "./async-db";
 import { acceptAsyncBusinessSystem, createAsyncBusinessPackage, exportAsyncBusinessSystem, exportPortableRegistry, importAsyncBusinessSystem, installPortableRegistry, packageAcceptanceBindings, validatePortableBusinessDocument } from "./async-portability";
 import { AsyncBusinessKernel } from "./async-kernel";
 import { createPlatformBackup, restorePlatformBackup, verifyPlatformBackup } from "./platform-backup";
+import { archiveCliUsage, parseArchiveCliFlags, runArchiveCli, withArchiveStore } from "./archive-cli";
+import { prepareArchiveDocument, prepareArchiveRestore, withArchiveCuts } from "./archive-workflow";
+import { scopeArchiveLinks } from "./archive-continuity";
 export { CliUsageError } from "./station-cli";
 
 const redactText = (text: string) => text.replace(/(api[_-]?key|secret|token|password|authorization|cookie)\s*[:=]\s*\S+/gi, (match) => `${match.split(/[:=]/, 1)[0]}=[REDACTED]`);
@@ -41,6 +44,7 @@ function values(args: string[], name: string): string[] {
 
 export function usage(scope?: string): string {
   if (scope && isStationScope(scope)) return stationUsage(scope);
+  if (scope === "archive") return archiveCliUsage;
   if (scope === "project") return `factory project commands\n  register (--repo URL | --requirements TEXT) [--name NAME] [--system ID]\n  intake --name NAME [--repo URL | --folder PATH | --file PATH | --file-ref REF]\n  fetch PROJECT SHA256 --output PATH\n  secret request PROJECT --name KEY --purpose PURPOSE`;
   if (scope === "business") return `factory business commands\n  units ID\n  bind ID UNIT --harness ID [--model ID]\n  links\n  link SOURCE_SYSTEM TARGET_SYSTEM\n  unlink SOURCE_SYSTEM TARGET_SYSTEM\n  run ID [--input REF] [--mode debug|start]\n  runs ID\n  run-show SYSTEM RUN\n  action-retry SYSTEM RUN UNIT_RUN ACTION\n  improvements ID\n  improvement-plan ID --decision retry|new_run|patch_machine|patch_operator|combined\n  revisions ID\n  controls ID\n  permission-grant ID --target-id OPERATOR --grant JSON|--grant-file PATH [--scope future|queued|running]\n  revision-create ID --target-kind machine|operator --target-id ID --patch-summary TEXT\n  control-request ID --target-kind machine|operator --target-id ID --kind patch|restart\n  control-apply ID --control-id ID\n  export ID [--package DEST]\n  verify PACKAGE\n  import PACKAGE --root NEW_ROOT\n  accept ID [--bindings FILE]\n  graph ID [--file PATH]\n  artifact PROJECT_ID --file PATH\n  conversion ID --kind KIND --summary TEXT [--input REF] [--output REF]`;
   if (scope === "foreman") return `factory foreman commands\n  inbox [--limit N]\n  claim ID\n  done ID\n  conversion ls [--status open|in_progress|resolved] [--root PATH]`;
@@ -78,28 +82,21 @@ async function requestJson(app: ReturnType<typeof createApp>, path: string, init
 async function runProductionBusinessExport(args: string[]): Promise<number> {
   const id = args[1];
   if (!id) throw new CliUsageError("business system id is required");
-  if (args.length !== 2 && (args.length !== 4 || args[2] !== "--package" || args[3].startsWith("--"))) {
-    throw new CliUsageError("business export expects ID [--package DEST]");
-  }
+  if (args.length !== 2) throw new CliUsageError("business export expects ID");
   const root = resolve(process.env.FACTORY_ROOT ?? ".factory");
   const storage = createStorageProviders({ root });
   const store = new SqliteStore(":memory:", ":memory:", { database: storage.state.database });
   try {
     const system = store.getBusinessSystem(id);
     if (!system) throw new Error("business system was not found");
-    const secretValues: string[] = [];
     const document = JSON.parse(JSON.stringify(await exportBusinessSystemAsync(
       store,
       id,
       () => system.metadata.graph ?? { nodes: [], edges: [] },
       (ref) => storage.secret.get(ref),
-      (value) => secretValues.push(value),
     )));
     if (!document) throw new Error("business system was not found");
-    if (args.length === 4) {
-      const blobProvider = storage.blob.kind === "local" ? undefined : storage.blob;
-      console.log(JSON.stringify(await createBusinessPackage(args[3], document, root, secretValues, blobProvider), null, 2));
-    } else console.log(JSON.stringify(document, null, 2));
+    console.log(JSON.stringify(document, null, 2));
     return 0;
   } finally {
     store.close();
@@ -108,26 +105,43 @@ async function runProductionBusinessExport(args: string[]): Promise<number> {
 }
 
 async function runAsyncProductionBusinessExport(args: string[]): Promise<number> {
-  const id = args[1];
-  if (!id) throw new CliUsageError("business system id is required");
-  if (args.length !== 2 && (args.length !== 4 || args[2] !== "--package" || args[3].startsWith("--"))) throw new CliUsageError("business export expects ID [--package DEST]");
+  if (args.length !== 2 || !args[1]) throw new CliUsageError("business export expects ID");
   const root = resolve(process.env.FACTORY_ROOT ?? ".factory");
-  const storage = createAsyncStorageProviders({ root });
-  const store = await openAsyncBusinessStore(storage);
-  try {
-    const secretValues: string[] = [];
-    const document = await exportAsyncBusinessSystem(store, id, (ref) => storage.secret.get(ref), undefined, (value) => secretValues.push(value));
+  return withArchiveStore(root, async ({ store, secret }) => {
+    const document = await exportAsyncBusinessSystem(store, args[1], (ref) => secret.get(ref));
     if (!document) throw new Error("business system was not found");
-    if (args.length === 4) {
-      const registry = await exportPortableRegistry(store, id, root, storage.blob);
-      if (registry) document.registry = registry;
-      console.log(JSON.stringify(await createAsyncBusinessPackage(args[3], document, root, secretValues, storage.blob), null, 2));
-    } else console.log(JSON.stringify(document, null, 2));
+    console.log(JSON.stringify(document, null, 2));
     return 0;
-  } finally {
-    await store.close();
-    await closeAsyncStorage(storage);
-  }
+  });
+}
+
+async function runReviewedBusinessExport(args: string[]): Promise<number> {
+  const { positional, flags } = parseArchiveCliFlags(args, ["--package", "--include-sensitive", "--root"]);
+  const destination = flags.get("--package")?.[0];
+  if (positional.length !== 1 || !destination) throw new CliUsageError("business export expects ID --package DEST");
+  requireAsyncRemoteProductionState();
+  const root = resolve(flags.get("--root")?.[0] ?? process.env.FACTORY_ROOT ?? dirname(process.env.FACTORY_DB_PATH ?? ".factory/factory.db"));
+  const manifest = await withArchiveStore(root, async (context) => {
+    const { store, secret, blob } = context;
+    const id = positional[0];
+    const knownSecrets: string[] = [];
+    const reviewed = await withArchiveCuts([id], context, async (cuts) => {
+      const document = await store.transaction((transaction) => {
+        const snapshot = new AsyncBusinessStore(transaction, { clock: store.clock, uuid: store.uuid });
+        return exportAsyncBusinessSystem(snapshot, id, (ref) => secret.get(ref), undefined, (value) => knownSecrets.push(value), true);
+      });
+      if (!document) throw new Error("business system was not found");
+      const registry = await exportPortableRegistry(store, id, root, blob);
+      if (registry) document.registry = registry;
+      scopeArchiveLinks([document]);
+      return prepareArchiveDocument(document, { ...context, knownSecrets }, {
+        includeSensitive: flags.get("--include-sensitive"), cutSystemId: cuts.has(id) ? id : undefined,
+      });
+    });
+    return createAsyncBusinessPackage(destination, reviewed, root, knownSecrets, blob);
+  });
+  console.log(JSON.stringify(manifest, null, 2));
+  return 0;
 }
 
 function platformRoot(args: string[], required: boolean): string {
@@ -150,14 +164,16 @@ async function runPlatformBackupCli(args: string[]): Promise<number> {
   const destination = args[2];
   if (!destination || destination.startsWith("--")) throw new CliUsageError(`platform backup ${operation} expects DEST`);
   requireAsyncRemoteProductionState();
+  const platformOptions = parseArchiveCliFlags(args.slice(3), operation === "create" ? ["--root", "--include-sensitive"] : ["--root"]);
+  if (platformOptions.positional.length) throw new CliUsageError("unexpected platform backup argument");
   const root = platformRoot(args.slice(3), operation === "restore");
   const environment = { ...process.env, FACTORY_ROOT: root };
   const storage = createAsyncStorageProviders({ root, env: environment });
   const store = await openAsyncBusinessStore(storage);
   try {
-    const context = { store, blob: storage.blob, readSecret: (ref: string) => storage.secret.get(ref), stateProvider: storage.config.state, blobProvider: storage.config.blob, root, validateGraph: validateDag };
+    const context = { store, blob: storage.blob, secret: storage.secret, readSecret: (ref: string) => storage.secret.get(ref), stateProvider: storage.config.state, blobProvider: storage.config.blob, root, validateGraph: validateDag };
     if (operation === "create") {
-      const report = await createPlatformBackup(resolve(destination), context);
+      const report = await createPlatformBackup(resolve(destination), { ...context, archiveOptions: { includeSensitive: platformOptions.flags.get("--include-sensitive") } });
       console.log(JSON.stringify(report, null, 2));
       return 0;
     }
@@ -215,6 +231,7 @@ function runRegistryCli(args: string[]): number {
 
 async function runCommand(argv: string[]): Promise<number> {
   const [command, ...args] = argv;
+  if (command === "archive") return runArchiveCli(args, validateDag, importBusinessPackage, (value) => console.log(value));
   if (command === "platform") return runPlatformBackupCli(args);
   if (command === "storage") return runStorageCommand(args);
   if (command === "registry") return runRegistryCli(args);
@@ -245,6 +262,7 @@ async function runCommand(argv: string[]): Promise<number> {
   if (isStationScope(command) || ["--root", "--registry", "--provider", "--local-commands", "--epoch", "--json"].includes(command)) {
     return runStationCli(argv);
   }
+  if (command === "business" && args[0] === "export" && args.length > 2) return runReviewedBusinessExport(args.slice(1));
   if (command === "business" && args[0] === "export" && (process.env.MAO_STORAGE_MODE === "production" || process.env.MAO_ASYNC_SQL === "1")) {
     requireAsyncRemoteProductionState();
     return process.env.MAO_ASYNC_SQL === "1" ? runAsyncProductionBusinessExport(args) : runProductionBusinessExport(args);
@@ -508,16 +526,7 @@ async function runCommand(argv: string[]): Promise<number> {
         if (!id) throw new CliUsageError("business system id is required");
         const route = subcommand === "units" ? `/api/v1/business-systems/${encodeURIComponent(id)}/units` : subcommand === "runs" ? `/api/v1/business-systems/${encodeURIComponent(id)}/runs` : `/api/v1/business-systems/${encodeURIComponent(id)}/export`;
         const document = await requestJson(app, route);
-        if (subcommand === "export" && args.length > 2) {
-          if (args.length !== 4 || args[2] !== "--package" || args[3].startsWith("--")) throw new CliUsageError("business export expects ID [--package DEST]");
-          const root = resolve(process.env.FACTORY_ROOT ?? dirname(app.store.legacyPath));
-          const secrets = app.store.listProjects(id).flatMap((project) => project.secretRequests.flatMap((request) => {
-            const value = request.status === "available" ? app.vault.get(request.vaultRef) : undefined;
-            return value ? [value] : [];
-          }));
-          const blobProvider = app.storage.blob.kind === "local" ? undefined : app.storage.blob;
-          console.log(JSON.stringify(await createBusinessPackage(args[3], document, root, secrets, blobProvider), null, 2));
-        } else console.log(JSON.stringify(document, null, 2));
+        console.log(JSON.stringify(document, null, 2));
         return 0;
       }
       if (subcommand === "run") {
@@ -700,7 +709,7 @@ async function importBusinessPackage(source: string, destination: string) {
   const document = verified.document as Record<string, unknown>;
   validatePortableBusinessDocument(document, validateDag);
   if (process.env.MAO_STORAGE_MODE === "production") requireAsyncRemoteProductionState();
-  if (process.env.MAO_ASYNC_SQL === "1") {
+  if (process.env.MAO_ASYNC_SQL === "1" || Array.isArray(document.externalResources) && document.externalResources.length) {
     const root = resolve(destination);
     const environment = { ...process.env, FACTORY_ROOT: root };
     const storage = createAsyncStorageProviders({ root, env: environment });
@@ -710,9 +719,10 @@ async function importBusinessPackage(source: string, destination: string) {
         await installPortableBlob(storage.blob, businessPackageBlob(verified.root, blob.digest), blob);
       }
       const registryRoot = await installPortableRegistry(document, root, storage.blob);
+      const [archiveInstallation] = await prepareArchiveRestore([document], { store, root, blob: storage.blob, secret: storage.secret }, store.uuid());
       const system = await importAsyncBusinessSystem(store, document, {
         blobSizes: new Map(verified.blobs.map(({ digest, size }) => [digest, size])),
-        validateGraph: validateDag, registryRoot, requireAcceptance: true,
+        validateGraph: validateDag, registryRoot, requireAcceptance: true, archiveInstallation,
       });
       return { root, system, acceptance: "needs_acceptance", storage: storage.config };
     } finally {

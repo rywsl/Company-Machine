@@ -98,6 +98,8 @@ declare module "node:fs/promises" {
   export const open: (path: string, flags: string | number) => Promise<{
     read(buffer: Uint8Array, offset: number, length: number, position: number | null): Promise<{ bytesRead: number }>;
     write(buffer: Uint8Array, offset: number, length: number, position: number | null): Promise<{ bytesWritten: number }>;
+    truncate(length: number): Promise<void>;
+    sync(): Promise<void>;
     stat(): Promise<ReturnType<typeof import("node:fs").lstatSync>>;
     close(): Promise<void>;
   }>;
@@ -139,11 +141,12 @@ declare const Bun: {
     stdout: ReadableStream<Uint8Array>; pid: number; exitCode: number | null; exited: Promise<number>; kill(): void;
   };
   serve(options: { port: number; hostname?: string; fetch: (request: Request, server: { timeout(request: Request, seconds: number): void }) => Response | Promise<Response> }): { url: URL; port: number; stop(): void };
-  file(path: string): Blob;
+  file(path: string): Blob & { json(): Promise<unknown> };
   write(path: string, source: unknown): Promise<number>;
 };
 declare const process: { env: Record<string, string | undefined>; execPath: string; platform: string; arch: string; argv: string[]; pid: number; getuid?(): number; kill(pid: number, signal: 0): boolean; cwd(): string; exit(code?: number): never; exitCode?: number; stdout: { write(value: string): boolean }; stderr: { write(value: string): boolean } };
 declare const Buffer: {
+  alloc(size: number): Buffer;
   from(value: any, encoding?: string): any;
   from(value: ArrayBufferLike, offset: number, length: number): any;
   byteLength(value: string | ArrayBuffer | ArrayBufferView, encoding?: string): number;

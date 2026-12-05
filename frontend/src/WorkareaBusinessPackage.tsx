@@ -42,6 +42,7 @@ export function BusinessPackagePanel({
   const [selectedRefs, setSelectedRefs] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
+  const [upload, setUpload] = useState<{ offset: number; size: number }>();
   const [installation, setInstallation] = useState<BusinessBundleInstallation | null>(null);
   const [bundleRegistry, setBundleRegistry] = useState<Record<string, string>>({});
   const [bundleInputs, setBundleInputs] = useState<Record<string, string>>({});
@@ -61,13 +62,14 @@ export function BusinessPackagePanel({
     try {
       if (importing && file && !installation) {
         const isZip = file.name.toLowerCase().endsWith(".zip") || file.type === "application/zip";
+        const progress = (offset: number, size: number) => setUpload({ offset, size });
         if (isZip) {
-          const result = await importBusinessBundle(file);
+          const result = await importBusinessBundle(file, progress);
           setInstallation(result);
           onImported(result);
           setMessage(`已导入 ${result.members.length} 个生产单元，请完成买方配置`);
         } else {
-          const result = await importBusinessPackage(file);
+          const result = await importBusinessPackage(file, progress);
           const single: BusinessBundleInstallation = {
             installationId: "",
             state: "needs_acceptance",
@@ -171,11 +173,14 @@ export function BusinessPackagePanel({
       <form className="intake-form" onSubmit={onSubmit}>
         {importing && !installation ? (
           <>
-            <p>导入可移植的 .mao.zip 或 .mao.tar 商业业务包。系统会在单一事务内重建项目、Operator/Machine、产线与 CAS 物料闭包。</p>
             <div className="file-picker-card package-file-picker">
-              <div><strong>业务包 ZIP / TAR</strong><small>{file ? `${file.name} · ${(file.size / 1024 / 1024).toFixed(1)} MiB` : "最多 64 MiB，点击选择文件"}</small></div>
-              <label className="secondary-button file-picker-button">选择文件<input className="visually-hidden-input" type="file" accept=".zip,.tar,application/zip,application/x-tar" onChange={(event) => setFile(event.target.files?.[0])} required /></label>
+              <div><strong>业务包 ZIP / TAR</strong>{file && <small>{file.name} · {(file.size / 1024 / 1024).toFixed(1)} MiB</small>}</div>
+              <label className="secondary-button file-picker-button">选择文件<input className="visually-hidden-input" type="file" disabled={busy} accept=".zip,.tar,application/zip,application/x-tar" onChange={(event) => { setFile(event.target.files?.[0]); setUpload(undefined); setMessage(""); }} required /></label>
             </div>
+            {upload && <div role="status">
+              <progress aria-label="归档上传进度" value={upload.offset} max={upload.size} />
+              <span>{upload.offset === upload.size ? (busy ? "正在校验并导入…" : "上传完成") : ` 已上传 ${Math.floor(upload.offset / upload.size * 100)}%`}</span>
+            </div>}
           </>
         ) : importing && installation ? (
           <>
@@ -189,6 +194,8 @@ export function BusinessPackagePanel({
                 <details className="wizard-step bundle-member-step" key={member.id} open>
                   <summary><strong>{member.name}</strong><small>{member.sourceKind ?? "business_system"} · {member.state ?? "待配置"}</small></summary>
                   {member.missing?.length ? <div className="context-note">待配置：{member.missing.join("、")}</div> : null}
+                  {member.missing?.some((resource) => resource.startsWith("platform/")) &&
+                    <div className="context-note">此归档省略了验收所需的数据。请从源工厂重新导出包含这些数据的归档，再导入。</div>}
                   <label className="config-field">
                     <span>买方 Registry 绝对路径（可选）</span>
                     <input value={bundleRegistry[member.id] ?? ""} onChange={(event) => setBundleRegistry((current) => ({ ...current, [member.id]: event.target.value }))} />
@@ -321,12 +328,14 @@ export function BusinessPackageExport({ systemId }: { systemId: string }) {
 export function BusinessBundleExport({ targets }: { targets: BusinessBundleTarget[] }) {
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
+  const [migration, setMigration] = useState(false);
+  const [resourceIds, setResourceIds] = useState("");
   const download = async () => {
     if (!targets.length) return;
     setBusy(true);
     setMessage("");
     try {
-      await downloadBusinessBundle(targets);
+      await downloadBusinessBundle(targets, migration ? resourceIds.trim().split(/\s+/).filter(Boolean) : undefined);
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "生产单元业务包导出失败");
     } finally {
@@ -338,6 +347,11 @@ export function BusinessBundleExport({ targets }: { targets: BusinessBundleTarge
       <button className="secondary-button" onClick={() => void download()} disabled={busy}>
         {busy ? "正在导出…" : `导出已选生产单元（${targets.length}）`}
       </button>
+      <details className="wizard-step">
+        <summary>导出选项</summary>
+        <label><input type="checkbox" checked={migration} onChange={(event) => setMigration(event.target.checked)} disabled={busy} /> 包含指定敏感资源</label>
+        {migration && <label>敏感资源标识<textarea value={resourceIds} onChange={(event) => setResourceIds(event.target.value)} disabled={busy} /></label>}
+      </details>
       {message && <span className="context-note" role="alert">{message}</span>}
     </>
   );

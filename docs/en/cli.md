@@ -30,6 +30,12 @@ The Web API can run in the foreground with `bun run factory serve`.
 | `business run ID [--input REF]` | Queue a business run and return its unit runs. |
 | `business runs ID` | List business runs and unit-run status. |
 | `business export ID` | Export the portable business-system document. |
+| `business export ID --package DEST [--include-sensitive PATH]` | Export one business as a directory with a resource tree and its files. Defaults to a reviewed sharing copy. |
+| `archive reviewer ID --operator UNIT` | Set the review Operator for the business. Pass `--clear` to remove the setting. |
+| `archive export DEST ID... [--include-sensitive PATH]` | Export selected businesses to a directory, ZIP, or TAR. |
+| `archive inspect SOURCE` / `archive verify SOURCE` | Inspect the resource tree and review results offline, or verify the archive. |
+| `archive import SOURCE --root ROOT` | Restore an archive and leave the imported businesses pending acceptance. |
+| `archive rebind SYSTEM --root ROOT` | Retry resources pending a target binding once you supply the binding. |
 | `business graph ID --file PATH` | Submit a Foreman-maintained DAG document. |
 | `business artifact PROJECT_ID --file PATH` | Record a human-readable artifact or material document. |
 | `business conversion ID --kind KIND --summary TEXT` | Record an artifact-to-material conversion. |

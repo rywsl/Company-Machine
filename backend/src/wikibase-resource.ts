@@ -54,7 +54,11 @@ class Wiki {
       if (separator > 0) this.cookies.set(nameValue.slice(0, separator), nameValue.slice(separator + 1));
     }
     const result = resourceObject(await response.json());
-    if (!result || result.error || result.errors) throw new Error("Wikibase API rejected archive operation");
+    if (!result || result.error || result.errors) {
+      const issue = resourceObject(result?.error) ?? (Array.isArray(result?.errors) ? resourceObject(result.errors[0]) : undefined);
+      const code = typeof issue?.code === "string" && /^[a-zA-Z0-9_-]{1,64}$/.test(issue.code) ? " (" + issue.code + ")" : "";
+      throw new Error("Wikibase API rejected archive operation " + params.action + code);
+    }
     return result;
   }
 
@@ -152,15 +156,41 @@ function escapeXml(value: string): string {
   return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 }
 
-function revisionXml(entity: Entity, revision: Revision): Blob {
+function entityXml(entity: Entity): Blob {
   const model = entity.id.startsWith("Q") ? "wikibase-item" : "wikibase-property";
-  const xml = '<?xml version="1.0" encoding="UTF-8"?>'
+  const header = '<?xml version="1.0" encoding="UTF-8"?>'
     + '<mediawiki xmlns="http://www.mediawiki.org/xml/export-0.10/" version="0.10" xml:lang="en"><page>'
-    + "<title>" + escapeXml(entity.title) + "</title><ns>" + String(entity.namespace) + "</ns>"
-    + "<revision><timestamp>" + escapeXml(revision.timestamp) + "</timestamp><contributor><username>Archive</username></contributor>"
+    + "<title>" + escapeXml(entity.title) + "</title><ns>" + String(entity.namespace) + "</ns>";
+  const revisions = entity.revisions.map((revision) => "<revision><timestamp>" + escapeXml(revision.timestamp) + "</timestamp><contributor><username>Archive</username></contributor>"
     + "<model>" + model + "</model><format>application/json</format><text xml:space=\"preserve\">"
-    + escapeXml(JSON.stringify(revision.entity)) + "</text></revision></page></mediawiki>";
-  return new Blob([xml], { type: "application/xml" });
+    + escapeXml(JSON.stringify(revision.entity)) + "</text></revision>");
+  return new Blob([header, ...revisions, "</page></mediawiki>"], { type: "application/xml" });
+}
+
+function revisionKey(revision: Revision): string {
+  const { timestamp, entity } = revision;
+  return digestBytes(new TextEncoder().encode(canonicalJson({ timestamp: new Date(timestamp).toISOString(), entity })));
+}
+
+async function verifyHistory(wiki: Wiki, entity: Entity): Promise<void> {
+  const missing = new Set(entity.revisions.map(revisionKey));
+  let continuation: string | undefined;
+  let newest: Revision | undefined;
+  do {
+    const result = await wiki.page({
+      titles: entity.title, prop: "revisions", rvslots: "main", rvprop: "ids|timestamp|content", rvlimit: "50",
+      ...(continuation ? { rvcontinue: continuation, continue: "||" } : {}),
+    });
+    if (!Array.isArray(result.page?.revisions)) throw new Error("Wikibase restored entity history is unavailable");
+    for (const raw of result.page.revisions) {
+      const revision = revisionData(raw, entity.id);
+      newest ??= revision;
+      missing.delete(revisionKey(revision));
+    }
+    continuation = result.next;
+  } while (continuation && missing.size);
+  const expected = entity.revisions[entity.revisions.length - 1].entity;
+  if (missing.size || !newest || canonicalJson(newest.entity) !== canonicalJson(expected)) throw new Error("Wikibase restored entity does not match its snapshot");
 }
 
 function readIds(value: unknown): string[] {
@@ -249,6 +279,9 @@ export const wikibaseResource: ExternalResourceAdapter = {
       const revisions = page?.revisions;
       if (!Array.isArray(revisions) || resourceObject(revisions[0])?.revid !== record.revisionId) throw new Error("Wikibase changed during snapshot");
     }
+    for (const attachment of attachments) {
+      if ((await fileInfo(wiki, attachment.name))?.sha1 !== attachment.sha1) throw new Error("Wikibase media changed during snapshot");
+    }
     const path = join(directory, "wikibase.json");
     await Bun.write(path, JSON.stringify({ format: "mao.wikibase-resource/1", entities: ids, media: attachments }, null, 2));
     return [{ key: "wikibase.json", path }, ...parts];
@@ -295,14 +328,12 @@ export const wikibaseResource: ExternalResourceAdapter = {
         if (typeof revision?.timestamp !== "string" || !Number.isFinite(Date.parse(revision.timestamp))) throw new Error("invalid Wikibase archive revision");
         revision.entity = parsedEntity(revision.entity, id);
         checkEntityReferences(revision.entity, permitted);
-        // The MediaWiki importer skips revisions it already imported on retry.
-        await wiki.api({ action: "import", token, assignknownusers: "0", summary: "Restore business archive" }, { xml: revisionXml(entity, revision) });
       }
-      const { page } = await wiki.page({ titles: title, prop: "revisions", rvslots: "main", rvprop: "ids|timestamp|content", rvlimit: "1" });
-      const expected = entity.revisions[entity.revisions.length - 1].entity;
-      const current = revisionData(Array.isArray(page?.revisions) ? page.revisions[0] : undefined, id).entity;
-      const hash = (data: ResourceObject) => digestBytes(new TextEncoder().encode(canonicalJson(data)));
-      if (hash(current) !== hash(expected)) throw new Error("Wikibase restored entity does not match its snapshot");
+      // MediaWiki writes an import log revision at current time after each
+      // upload. Send the page's full history in one upload so that revision
+      // records the newest archived content. Repeat imports skip matches.
+      await wiki.api({ action: "import", token, interwikiprefix: "mao-archive", summary: "Restore business archive" }, { xml: entityXml(entity) });
+      await verifyHistory(wiki, entity);
     }
     for (const [index, attachment] of manifest.media.entries()) {
       const name = fileTitle(attachment?.name);

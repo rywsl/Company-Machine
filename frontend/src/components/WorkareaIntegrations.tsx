@@ -1,5 +1,6 @@
 import { useEffect, useState, type ReactElement } from "react";
 import {
+  api,
   cancelDelivery,
   cancelIngressRequest,
   createDeliveryWebhook,
@@ -38,6 +39,65 @@ const DELIVERY_EVENTS = [
   { id: "foreman.failed", label: "Foreman 异常" },
   { id: "constitution.applied", label: "宪法已应用" },
 ];
+
+type ArchiveOperator = { id: string; kind: "operator" | "machine"; name: string; status?: string };
+
+function ArchiveReviewSettings({ systemId }: { systemId: string }) {
+  const base = `/api/v1/business-systems/${encodeURIComponent(systemId)}`;
+  const [operators, setOperators] = useState<ArchiveOperator[]>([]);
+  const [selected, setSelected] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [ready, setReady] = useState(false);
+  const [message, setMessage] = useState("");
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    void Promise.all([
+      api<ArchiveOperator[] | { items: ArchiveOperator[] }>(base + "/units", { signal }),
+      api<{ operatorUnitId: string | null }>(base + "/archive-review", { signal }),
+    ]).then(([units, settings]) => {
+      if (signal.aborted) return;
+      const selectable = (Array.isArray(units) ? units : units.items)
+        .filter((unit) => unit.kind === "operator" && unit.status !== "archived");
+      setOperators(selectable);
+      setSelected(selectable.some(({ id }) => id === settings.operatorUnitId) ? settings.operatorUnitId! : "");
+      setReady(true);
+    }).catch(() => { if (!signal.aborted) setMessage("无法读取归档审查设置"); });
+    return () => controller.abort();
+  }, [base]);
+  const save = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setSaving(true);
+    setMessage("");
+    try {
+      const result = await api<{ operatorUnitId: string | null }>(base + "/archive-review", {
+        method: "PATCH", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ operatorUnitId: selected || null }),
+      });
+      setSelected(result.operatorUnitId ?? "");
+      setMessage("归档审查设置已保存");
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "归档审查设置保存失败");
+    } finally {
+      setSaving(false);
+    }
+  };
+  return <details className="detail-collapse" open>
+    <summary>归档审查</summary>
+    <form onSubmit={(event) => void save(event)}>
+      <label className="config-field">审查 Operator
+        <select value={selected} disabled={!ready || saving} onChange={(event) => setSelected(event.target.value)}>
+          <option value="">未配置</option>
+          {operators.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+        </select>
+      </label>
+      <div className="config-actions">
+        <button type="submit" className="secondary-button" disabled={!ready || saving}>保存审查设置</button>
+        <small className="field-hint inline-save-status" role="status">{message}</small>
+      </div>
+    </form>
+  </details>;
+}
 
 export function WorkareaIntegrations({
   businessSystemId,
@@ -198,6 +258,7 @@ export function WorkareaIntegrations({
       {loading && <LoadingIndicator label="正在读取集成数据…" />}
       <small className="field-hint inline-save-status" role="status" title={notice}>{notice}</small>
 
+      <ArchiveReviewSettings key={businessSystemId} systemId={businessSystemId} />
       <details className="detail-collapse" open>
         <summary>入站网关（Ingress Routes · {routes.length}）</summary>
         {routes.length > 0 ? (

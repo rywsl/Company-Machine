@@ -38,6 +38,7 @@ import { operatorBindingView, operatorContainerNetwork, parseDeveloperOperator, 
 import { foremanContainerNetwork, harnessControlPlaneRoot, harnessEndpointEnv, harnessCatalog, officialHarness, resolveOfficialHarness, supportsContainerMounts, type OfficialSpawn } from "./harness";
 import type { AcpSpawn } from "./acp";
 import { ensureHarnessAdapter } from "./harness-adapters";
+import { archiveReviewOperatorId } from "./archive-review";
 import { captureBusinessKernel, kernelRunMetadata, loadBusinessKernel, materializeBusinessKernel } from "./business-kernel-bridge";
 import { createBusinessKernelExecution } from "./business-kernel-bridge";
 import { MachineExecutor } from "./machine-executor";
@@ -551,6 +552,17 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     options.runtime && "resolveImage" in options.runtime || !(transport?.spawn || transport?.acpSpawn) ? prepareHarnessImage : undefined;
   const verificationJobs = new Map<string, AbortController>();
   const databasePath = (path: string) => path === ":memory:" ? path : resolve(path);
+  const archiveRoutesAvailable = store.dbPath !== ":memory:" && storage.config.state === "sqlite";
+  let archiveApp: Promise<import("./async-server").AsyncBusinessApp> | undefined;
+  const archiveRequest = (request: Request) => {
+    archiveApp ??= import("./async-server").then(({ createAsyncApp }) => createAsyncApp({
+      root: storageRoot,
+      env: { ...process.env, FACTORY_DB_PATH: databasePath(store.dbPath), MAO_SQLITE_DSN: "sqlite://" + databasePath(store.dbPath) },
+      blob: storage.blob, secret: storage.secret, kms: storage.kms, runtime: "buildRunArgv" in runtime ? runtime as ContainerProvider : undefined,
+      cwd: options.operator?.cwd, spawn: options.operator?.spawn, acpSpawn: options.operator?.acpSpawn,
+    }));
+    return archiveApp.then((app) => app.fetch(request));
+  };
   const registerProject = ({ name, repoUrl, requirements, systemId }: Parameters<RegisterRepository>[0], snapshot?: AuthoredProjectSnapshot) => {
     const recorded = store.db.transaction(() => {
       const system = systemId === undefined
@@ -1069,6 +1081,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   };
   const handleRequest = async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
+    if (archiveRoutesAvailable && isArchiveRoute(url.pathname)) return archiveRequest(request);
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: { ...defaultHeaders(), "access-control-allow-methods": "GET,POST,PUT,OPTIONS", "access-control-allow-headers": "authorization,content-type,last-event-id,x-mao-csrf" } });
     const factoryLinksPath = url.pathname === "/api/v1/factory/links" || url.pathname === "/api/v1/factory/links/disconnect";
     const authoredMachinePath = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/machines\/authored$/);
@@ -1215,6 +1228,25 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       return response(publicBusinessSystem(system), 201);
     }
     const businessSystemMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)$/);
+    const archiveReviewSettings = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/archive-review$/);
+    if (archiveReviewSettings && (request.method === "GET" || request.method === "PATCH")) {
+      const systemId = decodeURIComponent(archiveReviewSettings[1]);
+      if (principal?.scoped && (!canMutate(principal, "foreman") || !canAccessSystem(principal, systemId))) {
+        return response({ code: "FORBIDDEN_SCOPE", message: "需要完整业务系统权限" }, 403);
+      }
+      const system = store.getBusinessSystem(systemId);
+      if (!system) return response({ error: "business system was not found" }, 404);
+      if (request.method === "GET") return response({ operatorUnitId: archiveReviewOperatorId(system.metadata.archiveReview) ?? null });
+      const input = await readJson(request);
+      const operatorUnitId = archiveReviewOperatorId(input);
+      const unit = operatorUnitId ? store.getBusinessUnit(operatorUnitId) : undefined;
+      if (input.operatorUnitId !== null && (!unit || unit.businessSystemId !== systemId || unit.kind !== "operator" || unit.status === "archived")) {
+        return response({ code: "ARCHIVE_REVIEW_OPERATOR_INVALID", message: "请选择该业务中可用的 Operator" }, 400);
+      }
+      const changed = store.updateBusinessSystemMetadata(systemId, { archiveReview: unit ? { operatorUnitId: unit.id } : null });
+      if (!changed) return response({ error: "business system was not found" }, 404);
+      return response({ operatorUnitId: unit?.id ?? null });
+    }
     if (businessSystemMatch && request.method === "PATCH") {
       if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以管理生产单元状态" }, 403);
       const body = await readJson(request);
@@ -3146,6 +3178,11 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       };
       return response({ version: "backend-v1", connection: { state: "connected" }, status: { at: store.timestamp(), runs: Object.fromEntries(runs) },
         dashboard,
+        ...(archiveRoutesAvailable ? { businessPackages: {
+          import: Boolean(principal?.role === "admin"),
+          export: visibleSystems.filter((id) => Boolean(principal && canAccessSystem(principal, id))),
+          accept: visibleSystems.filter((id) => Boolean(principal && canMutate(principal, "foreman") && canAccessSystem(principal, id))),
+        } } : {}),
         eventCursor, foremanTurns, pendingForemanReplies: Object.fromEntries(Object.entries(foreman.pendingReplies()).filter(([id]) => turnIds.has(id))),
         graph: { factory: factoryGraph },
         hidden_workareas: hiddenWorkareas,
@@ -3205,7 +3242,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   };
   const shutdown = () => stopPromise ??= (async () => {
     beginStop();
-    await Promise.allSettled([foreman.close(), operator.close(), machineExecutor.close(), ...activeKernelMachines.values(), ...activeFactoryContinuations.values()]);
+    await Promise.allSettled([foreman.close(), operator.close(), machineExecutor.close(), archiveApp?.then((app) => app.shutdown()), ...activeKernelMachines.values(), ...activeFactoryContinuations.values()]);
     for (const context of activeKernelContexts.values()) context.close();
     activeKernelContexts.clear();
     storage.state.close();
@@ -3213,12 +3250,18 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   })();
   const stop = () => {
     beginStop();
+    void archiveApp?.then((app) => app.shutdown()).catch(() => undefined);
     for (const context of activeKernelContexts.values()) context.close();
     activeKernelContexts.clear();
     storage.state.close();
     store.close();
   };
   return { store, events, vault, storage, foreman, operator, runtimeRevisions, deliveries, ingress, registerRepository, fetch, recoverQueuedWork, stop, shutdown };
+}
+
+function isArchiveRoute(path: string): boolean {
+  return path.startsWith("/api/archive-downloads/")
+    || /^\/api\/(?:v1|async)\/business-(?:bundles\/|systems\/(?:import-package$|[^/]+\/(?:package|accept|archive-bindings)$))/.test(path);
 }
 
 async function publicProfileAsync(profile?: HarnessProfile, readSecret?: (ref: string) => Promise<string | undefined>) {
@@ -4145,7 +4188,8 @@ export function startServer(options: BackendAppOptions & { port?: number; hostna
       port: options.port ?? Number(process.env.PORT ?? 3000),
       hostname: options.hostname ?? process.env.HOST ?? "127.0.0.1",
       fetch(request, server) {
-        if (request.method === "GET" && new URL(request.url).pathname === "/api/v1/events") server.timeout(request, 0);
+        const path = new URL(request.url).pathname;
+        if ((request.method === "GET" && path === "/api/v1/events") || isArchiveRoute(path)) server.timeout(request, 0);
         return app.fetch(request);
       },
     });

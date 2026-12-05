@@ -1,3 +1,4 @@
+import { archiveRecordLinks } from "./archive-record-links";
 import { mkdtempSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -12,7 +13,7 @@ import { HarnessTurn } from "./harness-turn";
 import { canonicalBytes, digestBytes } from "./legacy/foundation";
 import { operatorContainerNetwork, resolveOperatorBinding } from "./operator-binding";
 import { getActivePlatformSettings } from "./platform-settings";
-import { REDACTED, sanitizePortableValue } from "./portable-sanitizer";
+import { REDACTED } from "./portable-sanitizer";
 import type { BlobProvider, SecretProvider } from "./providers";
 
 const policyVersion = "1";
@@ -136,7 +137,7 @@ async function runArchiveReviewHarness(context: ArchiveReviewContext, request: A
       containerImage: profile.image,
       network,
       allowOperatorBridge: network === "bridge",
-      ...(network === "egress" ? { egressBaseUrl: baseUrl, egressScope: "base-url" as const } : {}),
+      ...(network === "egress" ? { egressBaseUrl: baseUrl, egressScope: "base-url" as const, pullPolicy: "never" as const } : {}),
       env: { ...harnessEndpointEnv(definition, baseUrl), ...(credentialName && credential ? { [credentialName]: credential } : {}) },
     });
     let output = "";
@@ -295,16 +296,11 @@ export function validateArchiveReviewReport(value: unknown): value is ArchiveRev
   });
 }
 
-export function archiveReviewTreeSensitivity(receipts: readonly ArchiveReviewReceipt[]): "non-sensitive" | "sensitive" | "unknown" {
-  if (receipts.some((receipt) => receipt.sensitivity === "sensitive")) return "sensitive";
-  return receipts.length && receipts.every((receipt) => receipt.sensitivity === "non-sensitive") ? "non-sensitive" : "unknown";
-}
-
-// Connector credentials and host paths are still removed by the existing
-// portability rules, even when a sensitive branch is expressly included.
-export function portableArchiveReviewView(value: unknown): unknown {
-  const safe = sanitizePortableValue(value, []);
-  return safe === undefined ? null : JSON.parse(JSON.stringify(safe));
+export function missingArchiveReviewResources(document: Json): string[] {
+  if (!validateArchiveReviewDocument(document)) return [];
+  const report = document.archiveReview as ArchiveReviewReport;
+  return report.receipts.flatMap(({ resourceId, decision }) =>
+    decision === "omit" && /^platform\/(?:system|projects|units|graph|registry|continuity)(?:\/|$)/.test(resourceId) ? [resourceId] : []);
 }
 
 const rowBranches = ["projects", "units", "records", "conversions", "runs", "ingress", "deliveryWebhooks"];
@@ -463,6 +459,20 @@ export async function reviewPortableArchiveDocument(document: Json, context: Arc
       return projectValid && (sourceId === undefined || sourceIds.has(sourceId));
     });
   }
+  const sourceRecords = (source.records ?? []) as Json[];
+  const references = archiveRecordLinks(sourceRecords);
+  const dependants = new Map<string, string[]>();
+  for (const record of sourceRecords) for (const dependency of references(record)) {
+    const list = dependants.get(dependency) ?? [];
+    list.push(String(record.id));
+    dependants.set(dependency, list);
+  }
+  const retained = ids("records");
+  const omitted = new Set(sourceRecords.map(record => String(record.id)).filter(id => !retained.has(id)));
+  // Sets visit newly added elements, so this also covers arbitrarily deep dependency chains.
+  for (const id of omitted) for (const dependant of dependants.get(id) ?? []) omitted.add(dependant);
+  omitDependent("records", row => !omitted.has(String(row.id)));
+  omitDependent("conversions", row => ![...references(row)].some(id => omitted.has(id)));
   const routes = ids("ingress");
   const retainedUnits = ids("units");
   const graphMissingUnits = (source.units as Json[] | undefined)?.some(({ id }) => !retainedUnits.has(id));

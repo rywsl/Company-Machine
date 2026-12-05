@@ -2,16 +2,18 @@ import { createHash } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import type { AsyncBusinessStore } from "./async-db";
 import { reviewArchiveValue, selectedArchiveResource, type ArchiveReviewReason, type ArchiveReviewRunner } from "./archive-review";
 import { inspectPortableFile } from "./business-package";
 import {
-  resourceIdentifier, resourceObject, type ExternalResource, type ExternalResourceAdapter,
+  resourceFileKey, resourceIdentifier, resourceObject, type ExternalResource, type ExternalResourceAdapter,
   type ExternalResourceDeclaration, type ResourceFile, type ResourceObject, type ResourceSensitivity, type ReviewRecord,
 } from "./external-resource-types";
 import { canonicalJson, digestBytes } from "./legacy/foundation";
 import { postgresResource } from "./postgres-resource";
+import { fileResource } from "./file-resource";
 import type { BlobProvider, SecretProvider } from "./providers";
 import { wikibaseResource } from "./wikibase-resource";
 
@@ -28,11 +30,29 @@ type ResourceCaptureContext = ResourceContext & {
   reviewArchive?: ArchiveReviewRunner;
   signal?: AbortSignal;
   cutSystemId?: string;
+  installation?: InstalledResourceBindings;
 };
-type ResourceRestoreContext = ResourceContext & { installationId: string; store?: AsyncBusinessStore; secret?: SecretProvider; allowExisting?: boolean };
-export type ResourceRestoreResult = { id: string; status: "restored" | "needs_binding"; required: boolean; binding?: string };
+type ResourceRestoreContext = ResourceContext & {
+  installationId: string;
+  store?: AsyncBusinessStore;
+  secret?: SecretProvider;
+  allowExisting?: boolean;
+  priorResults?: readonly ResourceRestoreResult[];
+};
+export type ResourceRestoreResult = { id: string; status: "restored" | "needs_binding"; required: boolean; binding?: string; bindingDigest?: string };
+export type InstalledResourceBindings = {
+  sourceSystemId: string;
+  resources: ExternalResource[];
+  results: ResourceRestoreResult[];
+};
 
-const builtInAdapters = new Map(Object.entries({ postgresql: postgresResource, wikibase: wikibaseResource }));
+function builtInAdapter(name: string): ExternalResourceAdapter | undefined {
+  switch (name) {
+    case "postgresql": return postgresResource;
+    case "wikibase": return wikibaseResource;
+    case "files": return fileResource;
+  }
+}
 const digestRef = /^cas:\/\/sha256:[a-f0-9]{64}$/;
 const digest = /^sha256:[a-f0-9]{64}$/;
 const sensitivities = new Set<ResourceSensitivity>(["non-sensitive", "sensitive", "unknown"]);
@@ -113,11 +133,11 @@ export function validateExternalResources(value: unknown): ExternalResource[] {
       || review.reason !== undefined || row.sensitivity === "unknown") throw new Error("invalid included business data resource");
     const keys = new Set<string>();
     for (const file of row.files) {
-      resourceIdentifier(file?.key);
-      if (keys.has(file.key) || Object.keys(file).length !== 4 || typeof file.ref !== "string" || !digestRef.test(file.ref)
+      const key = resourceFileKey(file?.key).toLowerCase();
+      if (keys.has(key) || Object.keys(file).length !== 4 || typeof file.ref !== "string" || !digestRef.test(file.ref)
         || !Number.isSafeInteger(file.size) || file.size < 0 || !sensitivities.has(file.sensitivity)) throw new Error("invalid portable business data resource file");
       if (row.sensitivity === "non-sensitive" && file.sensitivity !== "non-sensitive") throw new Error("non-sensitive resource contains a sensitive or unknown file");
-      keys.add(file.key);
+      keys.add(key);
     }
     return row as ExternalResource;
   }));
@@ -193,6 +213,47 @@ function binding(config: ResourceObject, spec: ExternalResourceDeclaration, dire
   return resourceObject(match?.[direction]);
 }
 
+function sourceBinding(
+  config: ResourceObject, original: ResourceObject, spec: ExternalResourceDeclaration,
+  adapter: ExternalResourceAdapter | undefined, installed: ResourceRestoreResult | undefined,
+): ResourceObject | undefined {
+  const explicit = binding(config, spec, "source");
+  if (explicit || installed?.status !== "restored" || !installed.bindingDigest || !adapter) return explicit;
+  const target = binding(original, spec, "target");
+  if (!target || hash(target) !== installed.bindingDigest) return;
+  return adapter.captureBinding ? adapter.captureBinding(target) : target;
+}
+
+function installedDeclarations(resources: readonly ExternalResource[], live: ExternalResourceDeclaration[]): ExternalResourceDeclaration[] {
+  const specs = new Map<string, ExternalResourceDeclaration>(resources.map(({ id, adapter, required, dependsOn, description }) =>
+    [id, { id, adapter, required, dependsOn, ...(description ? { description } : {}) }]));
+  for (const spec of live) {
+    const previous = specs.get(spec.id);
+    if (previous && previous.adapter !== spec.adapter) throw new Error("installed business data resource adapter changed");
+    specs.set(spec.id, spec);
+  }
+  return order([...specs.values()]);
+}
+
+async function configuredAdapter(context: ResourceContext, name: string): Promise<ExternalResourceAdapter | undefined> {
+  const builtin = context.adapters?.get(name) ?? builtInAdapter(name);
+  if (builtin) return builtin;
+  const trusted = resourceObject((await hostConfiguration(context)).adapterModules);
+  if (!trusted || !Object.hasOwn(trusted, name)) return;
+  const modulePath = trusted[name];
+  if (typeof modulePath !== "string" || !isAbsolute(modulePath)) throw new Error("business data resource module path must be local and absolute");
+  const module = await import(pathToFileURL(modulePath).href);
+  if (!isExternalAdapter(module.default)) throw new Error("business data resource module has an invalid adapter");
+  return module.default;
+}
+
+function isExternalAdapter(value: unknown): value is ExternalResourceAdapter {
+  const adapter = resourceObject(value);
+  return Boolean(adapter && typeof adapter.version === "string" && typeof adapter.capture === "function" && typeof adapter.restore === "function"
+    && (adapter.verifyBinding === undefined || typeof adapter.verifyBinding === "function")
+    && (adapter.captureBinding === undefined || typeof adapter.captureBinding === "function"));
+}
+
 async function withResourceDirectory<T>(work: (directory: string) => Promise<T>): Promise<T> {
   const parent = resolve(tmpdir());
   const directory = mkdtempSync(join(parent, "mao-resource-"));
@@ -205,7 +266,7 @@ async function withResourceDirectory<T>(work: (directory: string) => Promise<T>)
 function credentialValues(config: ResourceObject, env: NodeJS.ProcessEnv): string[] {
   const values: string[] = [];
   for (const [key, name] of Object.entries(config)) {
-    if (!/^(?:dsn|password|token|key|secret)Env$/i.test(key) || typeof name !== "string") continue;
+    if (!/^(?:dsn|password|token|key|secret|signingKey)Env$/i.test(key) || typeof name !== "string") continue;
     const value = env[name];
     if (!value) continue;
     values.push(value);
@@ -221,11 +282,19 @@ function credentialValues(config: ResourceObject, env: NodeJS.ProcessEnv): strin
 
 export async function captureExternalResources(document: ResourceObject, context: ResourceCaptureContext): Promise<void> {
   const system = resourceObject(document.system);
-  const specs = order(await registryDeclarations(document, context.blob));
+  const installation = context.installation;
+  const specs = installedDeclarations(installation?.resources ?? [], await registryDeclarations(document, context.blob));
   if (!specs.length) return;
   const systemId = resourceIdentifier(system?.id);
   const config = await configuration(context, systemId);
-  const requiresCut = specs.filter((spec) => binding(config, spec, "source") !== undefined).length > 1;
+  const original = installation ? await configuration(context, installation.sourceSystemId) : {};
+  const installed = new Map(installation?.results.map((result) => [result.id, result]));
+  const boundResources = await Promise.all(specs.map(async (spec) => {
+    const adapter = await configuredAdapter(context, spec.adapter);
+    const source = sourceBinding(config, original, spec, adapter, installed.get(spec.id));
+    return { spec, adapter, source };
+  }));
+  const requiresCut = boundResources.filter(({ source }) => source !== undefined).length > 1;
   const resources: ExternalResource[] = [];
   const included = new Set<string>();
   const businessCredentials = new Set<string>();
@@ -236,13 +305,11 @@ export async function captureExternalResources(document: ResourceObject, context
       if (value) businessCredentials.add(value);
     }
   }
-  for (const spec of specs) {
+  for (const { spec, adapter, source } of boundResources) {
     context.signal?.throwIfAborted();
     const id = "external/" + spec.id;
     const includeSensitive = context.includeSensitive === true
       || selectedArchiveResource(Array.isArray(context.includeSensitive) ? context.includeSensitive : undefined, id);
-    const source = binding(config, spec, "source");
-    const adapter = (context.adapters ?? builtInAdapters).get(spec.adapter);
     const secrets = [...businessCredentials, ...(source ? credentialValues(source, context.env ?? process.env) : [])];
     const reviewHash = createHash("sha256");
     let records = 0;
@@ -279,9 +346,9 @@ export async function captureExternalResources(document: ResourceObject, context
           const keys = new Set<string>();
           const checks = [];
           for (const { key, path } of parts) {
-            resourceIdentifier(key);
-            if (dirname(resolve(path)) !== resolve(directory) || keys.has(key)) throw new Error("adapter returned an invalid archive file");
-            keys.add(key);
+            const normalized = resourceFileKey(key).toLowerCase();
+            if (dirname(resolve(path)) !== resolve(directory) || keys.has(normalized)) throw new Error("adapter returned an invalid archive file");
+            keys.add(normalized);
             checks.push({ key, path, ...await inspectPortableFile(path, secrets) });
           }
           const files: ResourceFile[] = [];
@@ -319,11 +386,19 @@ export async function restoreExternalResources(document: ResourceObject, context
   if (!resources.length) return [];
   const systemId = resourceIdentifier(resourceObject(document.system)?.id);
   const config = await configuration(context, systemId);
+  const previouslyRestored = new Map(context.priorResults?.filter((result) => result.status === "restored" && result.bindingDigest)
+    .map((result) => [result.id, result]));
   const restored = new Set<string>();
   const results: ResourceRestoreResult[] = [];
   for (const resource of resources) {
+    const prior = previouslyRestored.get(resource.id);
+    if (prior) {
+      restored.add(resource.id);
+      results.push(prior);
+      continue;
+    }
     const target = binding(config, resource, "target");
-    const adapter = (context.adapters ?? builtInAdapters).get(resource.adapter);
+    const adapter = await configuredAdapter(context, resource.adapter);
     if (!target || !adapter || resource.dependsOn.some((dependency) => !restored.has(dependency))) {
       results.push({ id: resource.id, required: resource.required, status: "needs_binding" });
       continue;
@@ -336,7 +411,7 @@ export async function restoreExternalResources(document: ResourceObject, context
       try { await adapter.verifyBinding(target); }
       catch (error) { throw new Error("business data resource binding verification failed for " + resource.id, { cause: error }); }
       restored.add(resource.id);
-      results.push({ id: resource.id, required: resource.required, status: "restored", binding: resource.adapter + "://" + resource.id });
+      results.push({ id: resource.id, required: resource.required, status: "restored", binding: resource.adapter + "://" + resource.id, bindingDigest: hash(target) });
       continue;
     }
     if (resource.version !== adapter.version) {
@@ -361,7 +436,7 @@ export async function restoreExternalResources(document: ResourceObject, context
       catch (error) { throw new Error("business data resource restore failed for " + resource.id, { cause: error }); }
     });
     restored.add(resource.id);
-    results.push({ id: resource.id, required: resource.required, status: "restored", binding: resource.adapter + "://" + resource.id });
+    results.push({ id: resource.id, required: resource.required, status: "restored", binding: resource.adapter + "://" + resource.id, bindingDigest: hash(target) });
   }
   return results;
 }

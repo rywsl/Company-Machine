@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { randomUuid, SystemClock, type Clock } from "./legacy/foundation";
 import { ProviderError, providerFailure } from "./provider-errors";
 import type { BlobInput, BlobProvider } from "./providers";
+import { consumeFileChunks, consumeFileRange } from "./file-chunks";
 
 export interface S3BlobOptions {
   endpoint: string;
@@ -25,6 +26,11 @@ const DIGEST = /^sha256:[0-9a-f]{64}$/;
 const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString("hex");
 const sha256 = (value: Uint8Array | string) => createHash("sha256").update(value).digest("hex");
 const hmac = (key: Uint8Array | string, value: string) => createHmac("sha256", key).update(value).digest();
+const multipartThreshold = 64 * 1024 * 1024;
+const s3MaxParts = 10_000;
+const xmlEncode = (value: string) => value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&apos;");
+const xmlDecode = (value: string) => value.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&quot;", '"').replaceAll("&apos;", "'").replaceAll("&amp;", "&");
+const awsEncode = (value: string) => encodeURIComponent(value).replace(/[!'()*]/g, (character) => "%" + character.charCodeAt(0).toString(16).toUpperCase());
 
 /** Standard-library S3/MinIO CAS implementation with a local read cache. */
 export class S3BlobProvider implements BlobProvider {
@@ -82,9 +88,10 @@ export class S3BlobProvider implements BlobProvider {
     });
   }
 
-  async putFile(source: string): Promise<string> {
+  async putFile(source: string, expectedDigest?: string): Promise<string> {
     const file = await this.hashFile(source);
     const digest = `sha256:${file.hash}`;
+    if (expectedDigest && expectedDigest !== digest) throw new ProviderError("CAS_CONFLICT", "blob digest does not match expected digest", { digest: expectedDigest });
     const existing = await this.headWithMetadata(digest);
     if (existing) {
       if (existing.digest !== digest || existing.size !== file.size) {
@@ -94,19 +101,16 @@ export class S3BlobProvider implements BlobProvider {
       this.knownDigests.add(digest);
       return digest;
     }
-    await this.request("PUT", digest, Bun.file(source).stream(), {
-      "content-length": String(file.size),
-      "content-type": "application/octet-stream",
-      "x-amz-meta-sha256": file.hash,
-    }, file.hash);
+    const metadata = { "content-type": "application/octet-stream", "x-amz-meta-sha256": file.hash };
+    if (file.size >= multipartThreshold) await this.putMultipart(source, digest, file.size, metadata);
+    else await this.request("PUT", digest, Bun.file(source).stream(), { ...metadata, "content-length": String(file.size) }, file.hash);
     this.knownDigests.add(digest);
     return digest;
   }
 
   async put(input: BlobInput, expectedDigest?: string): Promise<string> {
-    const value = typeof input === "string"
-      ? new Uint8Array(readFileSync(input))
-      : input instanceof ArrayBuffer ? new Uint8Array(input) : input;
+    if (typeof input === "string") return this.putFile(input, expectedDigest);
+    const value = input instanceof ArrayBuffer ? new Uint8Array(input) : input;
     const digest = `sha256:${sha256(value)}`;
     if (expectedDigest && expectedDigest !== digest) throw new ProviderError("CAS_CONFLICT", "blob digest does not match expected digest", { digest: expectedDigest });
     const existing = await this.headWithMetadata(digest);
@@ -124,9 +128,48 @@ export class S3BlobProvider implements BlobProvider {
       this.knownDigests.add(digest);
       return digest;
     }
-    await this.request("PUT", digest, value, { "content-type": "application/octet-stream", "x-amz-meta-sha256": digest.slice(7) });
+    await this.request("PUT", digest, value as Uint8Array<ArrayBuffer>, { "content-type": "application/octet-stream", "x-amz-meta-sha256": digest.slice(7) });
     this.knownDigests.add(digest);
     return digest;
+  }
+
+  private async putMultipart(source: string, digest: string, size: number, metadata: Record<string, string>): Promise<void> {
+    const response = await this.request("POST", digest, undefined, metadata, undefined, { uploads: "" });
+    const uploadId = (await response.text()).match(/<UploadId>([^<]+)<\/UploadId>/)?.[1];
+    if (!uploadId) throw new ProviderError("PROVIDER_UNAVAILABLE", "S3 multipart initiation returned no upload ID");
+    const session = { uploadId: xmlDecode(uploadId) };
+    const parts: string[] = [];
+    const partSize = Math.max(16 * 1024 * 1024, Math.ceil(size / s3MaxParts));
+    const contentHash = createHash("sha256");
+    try {
+      for (let start = 0; start < size; start += partSize) {
+        const partNumber = String(parts.length + 1);
+        const length = Math.min(partSize, size - start);
+        const hash = createHash("sha256");
+        const input = await open(source, "r");
+        try {
+          const scanned = await consumeFileRange(input, start, length, (chunk) => {
+            hash.update(chunk);
+            contentHash.update(chunk);
+          });
+          if (scanned !== length) throw new ProviderError("CAS_INTEGRITY_FAILED", "S3 multipart source ended early", { digest });
+        } finally {
+          await input.close();
+        }
+        const result = await this.request("PUT", digest, fileRange(source, start, length), { "content-length": String(length) }, hash.digest("hex"), { ...session, partNumber });
+        const etag = result.headers.get("etag");
+        if (!etag) throw new ProviderError("PROVIDER_UNAVAILABLE", "S3 multipart part returned no ETag");
+        parts.push("<Part><PartNumber>" + partNumber + "</PartNumber><ETag>" + xmlEncode(etag) + "</ETag></Part>");
+      }
+      if ("sha256:" + contentHash.digest("hex") !== digest) throw new ProviderError("CAS_INTEGRITY_FAILED", "S3 multipart source changed during upload", { digest });
+      const completion = "<CompleteMultipartUpload>" + parts.join("") + "</CompleteMultipartUpload>";
+      const result = await this.request("POST", digest, completion, { "content-type": "application/xml" }, undefined, session);
+      const body = await result.text();
+      if (!/<CompleteMultipartUploadResult[\s/>]/.test(body) || /<Error[\s/>]/.test(body)) throw new ProviderError("PROVIDER_UNAVAILABLE", "S3 multipart completion failed");
+    } catch (error) {
+      await this.request("DELETE", digest, undefined, {}, undefined, session).catch(() => undefined);
+      throw error;
+    }
   }
 
   async get(digest: string): Promise<Uint8Array> {
@@ -240,7 +283,9 @@ export class S3BlobProvider implements BlobProvider {
 
   private async hashFile(source: string): Promise<{ hash: string; size: number }> {
     try {
-      return this.hashStream(Bun.file(source).stream());
+      const hash = createHash("sha256");
+      const size = await consumeFileChunks(source, (chunk) => { hash.update(chunk); });
+      return { hash: hash.digest("hex"), size };
     } catch (error) {
       throw new ProviderError("PROVIDER_UNAVAILABLE", "cannot read blob source", { reason: error instanceof Error ? error.message : String(error) });
     }
@@ -314,9 +359,11 @@ export class S3BlobProvider implements BlobProvider {
     return url;
   }
 
-  private async request(method: string, digest: string, body?: BodyInit, extra: Record<string, string> = {}, payloadHash?: string): Promise<Response> {
+  private async request(method: string, digest: string, body?: BodyInit, extra: Record<string, string> = {}, payloadHash?: string, query: Record<string, string> = {}): Promise<Response> {
     const url = this.objectUrl(digest);
-    const signedPayloadHash = payloadHash ?? (body === undefined ? sha256("") : sha256(body as Uint8Array));
+    const queryText = Object.entries(query).sort(([left], [right]) => left.localeCompare(right)).map(([key, value]) => awsEncode(key) + "=" + awsEncode(value)).join("&");
+    if (queryText) url.search = queryText;
+    const signedPayloadHash = payloadHash ?? (typeof body === "string" ? sha256(body) : body === undefined ? sha256("") : sha256(body as Uint8Array));
     const now = this.clock.now();
     const amzDate = now.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z");
     const date = amzDate.slice(0, 8);
@@ -328,7 +375,7 @@ export class S3BlobProvider implements BlobProvider {
     if (session) headers["x-amz-security-token"] = session;
     const signedNames = Object.keys(headers).map((key) => key.toLowerCase()).sort();
     const canonicalHeaders = signedNames.map((key) => `${key}:${headers[key]!.trim().replace(/\s+/g, " ")}\n`).join("");
-    const canonical = `${method}\n${url.pathname.split("/").map((part, index) => index === 0 ? "" : encodeURIComponent(decodeURIComponent(part))).join("/")}\n${url.searchParams.toString()}\n${canonicalHeaders}\n${signedNames.join(";")}\n${signedPayloadHash}`;
+    const canonical = `${method}\n${url.pathname.split("/").map((part) => awsEncode(decodeURIComponent(part))).join("/")}\n${queryText}\n${canonicalHeaders}\n${signedNames.join(";")}\n${signedPayloadHash}`;
     const scope = `${date}/${this.region}/s3/aws4_request`;
     const stringToSign = `AWS4-HMAC-SHA256\n${amzDate}\n${scope}\n${sha256(canonical)}`;
     const signingKey = hmac(hmac(hmac(hmac(`AWS4${secret}`, date), this.region), "s3"), "aws4_request");
@@ -344,5 +391,36 @@ export class S3BlobProvider implements BlobProvider {
       throw providerFailure(error, `S3 ${method}`, { operation: method });
     }
   }
+}
+
+function fileRange(path: string, offset: number, size: number): ReadableStream<Uint8Array> {
+  let bytes = 0;
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        if (bytes === size) {
+          await handle?.close();
+          handle = undefined;
+          controller.close();
+          return;
+        }
+        handle ??= await open(path, "r");
+        const buffer = new Uint8Array(Math.min(size - bytes, 64 * 1024));
+        const { bytesRead } = await handle.read(buffer, 0, buffer.length, offset + bytes);
+        if (!bytesRead) throw new Error("S3 multipart source ended early");
+        bytes += bytesRead;
+        controller.enqueue(buffer.subarray(0, bytesRead));
+      } catch (error) {
+        await handle?.close();
+        handle = undefined;
+        controller.error(error);
+      }
+    },
+    async cancel() {
+      await handle?.close();
+      handle = undefined;
+    },
+  });
 }
 

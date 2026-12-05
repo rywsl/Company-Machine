@@ -30,6 +30,51 @@ function factory(root: string) {
     vault: new VaultStore(join(root, "vault.json"), join(root, "vault.key")) });
 }
 
+test("Web shares a reviewed archive by default and reports omitted essential data", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-web-archive-share-"));
+  const seller = createAsyncApp({ root: join(root, "seller"), dispatchers: {} });
+  const buyer = createAsyncApp({ root: join(root, "buyer"), dispatchers: {} });
+  const path = "http://localhost/api/v1/business-systems";
+  try {
+    const system = await (await seller.store).createBusinessSystem({ name: "Synthetic private headline" });
+    const digest = await seller.storage.blob.put(new TextEncoder().encode("Synthetic private source"));
+    await (await seller.store).onboardProject({ businessSystemId: system.id, name: "Source", fileRef: `cas://${digest}` }, false);
+    const downloaded = await seller.fetch(new Request(`${path}/${system.id}/package`));
+    expect(downloaded.status).toBe(200);
+    const archive = await downloaded.arrayBuffer();
+    expect(new TextDecoder().decode(archive)).not.toContain("Synthetic private");
+    const imported = await buyer.fetch(new Request(path + "/import-package", {
+      method: "POST", headers: { "content-type": "application/x-tar" }, body: archive,
+    }));
+    expect(imported.status).toBe(201);
+    expect(await buyer.storage.blob.head(digest)).toBeUndefined();
+    const { system: installed } = await imported.json() as { system: { id: string; name: string } };
+    expect(installed.name).toBe("Business system");
+    const binding = await buyer.fetch(new Request(`${path}/${installed.id}/archive-bindings`));
+    expect((await binding.json() as { missing: string[] }).missing).toContain("platform/system");
+    const accept = await buyer.fetch(new Request(`${path}/${installed.id}/accept`, { method: "POST", body: JSON.stringify({ run_key: "share" }) }));
+    expect(accept.status).toBe(409);
+    expect(await accept.json()).toMatchObject({ code: "PACKAGE_ARCHIVE_INCOMPLETE" });
+
+    const bundle = "http://localhost/api/v1/business-bundles/";
+    const zip = await seller.fetch(new Request(bundle + "export", {
+      method: "POST", body: JSON.stringify({ targets: [{ id: system.id }] }),
+    }));
+    expect(zip.status).toBe(200);
+    const batch = await buyer.fetch(new Request(bundle + "import", {
+      method: "POST", headers: { "content-type": "application/zip" }, body: await zip.arrayBuffer(),
+    }));
+    expect(batch.status).toBe(201);
+    const batchInfo = await batch.json() as {members: Array<{missing: string[]}>};
+    expect(batchInfo.members).toHaveLength(1);
+    expect(batchInfo.members[0].missing).toContain("platform/system");
+  } finally {
+    await seller.shutdown();
+    await buyer.shutdown();
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
 test("Web package transfer verifies CAS files and gates buyer runs on acceptance", { timeout: 30_000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-web-package-"));
   const seller = createAsyncApp({ root: join(root, "seller"), dispatchers: {} });
@@ -49,7 +94,7 @@ test("Web package transfer verifies CAS files and gates buyer runs on acceptance
     const file = new TextEncoder().encode("portable web project bytes\n");
     const digest = await seller.storage.blob.put(file);
     await source.onboardProject({ businessSystemId: selected.id, name: "Source", fileRef: `cas://${digest}` }, false);
-    const downloaded = await seller.fetch(request(`/${selected.id}/package`));
+    const downloaded = await seller.fetch(request(`/${selected.id}/package?include_sensitive=platform`));
     expect(downloaded.status).toBe(200);
     expect(downloaded.headers.get("content-disposition")).toContain(".mao.tar");
     const archive = await downloaded.arrayBuffer();
@@ -168,7 +213,7 @@ test("CLI business packages preserve the graph and runtime of a projectless deve
       await seller.close();
       await closeAsyncStorage(sellerStorage);
     }
-    const exported = await providerCli(sellerRoot, true, ["business", "export", systemId, "--package", packageRoot]);
+    const exported = await providerCli(sellerRoot, true, ["business", "export", systemId, "--package", packageRoot, "--include-sensitive", "platform"]);
     expect(exported.code).toBe(0);
     const imported = await providerCli(buyerRoot, true, ["business", "import", packageRoot, "--root", buyerRoot]);
     expect(imported.code).toBe(0);
@@ -232,7 +277,7 @@ test("moves selected business data and file bytes into a fresh factory root", { 
     });
     seller.store.registerArtifactFiles(material.id, [{ position: 0, digest: outputDigest, size: outputSize }]);
     seller.store.createBusinessRun(selected.id);
-    const exported = await cli(sellerRoot, "export", selected.id, "--package", packageRoot);
+    const exported = await cli(sellerRoot, "export", selected.id, "--package", packageRoot, "--include-sensitive", "platform");
     expect(exported.code).toBe(0);
     expect(readdirSync(packageRoot).sort()).toEqual(["blobs", "business.json", "manifest.json"]);
     expect(JSON.parse(exported.stdout).blobs).toHaveLength(2);
@@ -311,7 +356,7 @@ test("async CLI roundtrip preserves default scheduling and accepts a Registry wi
       const project = await store.createProject({ businessSystemId: system.id, name: "Selected" });
       await store.createBusinessUnit({ id: "work-unit", businessSystemId: system.id, projectId: project.id, kind: "machine", name: "Work", status: "ready", metadata: {} });
     } finally { await store.close(); await closeAsyncStorage(storage); }
-    const exported = await providerCli(sellerRoot, true, ["business", "export", systemId, "--package", packageRoot]);
+    const exported = await providerCli(sellerRoot, true, ["business", "export", systemId, "--package", packageRoot, "--include-sensitive", "platform"]);
     expect(exported.stderr).toBe("");
     expect(exported.code).toBe(0);
     const document = JSON.parse(await Bun.file(join(packageRoot, "business.json")).text());
@@ -455,7 +500,7 @@ test("exports and imports a business package through the production-mode provide
     expect(imported.code).toBe(0);
     const document = JSON.parse(imported.stdout);
     expect(document.system.name).toBe("Production import");
-    const exported = await productionCli(targetRoot, "export", document.system.id, "--package", join(root, "exported"));
+    const exported = await productionCli(targetRoot, "export", document.system.id, "--package", join(root, "exported"), "--include-sensitive", "platform");
     expect(exported.code).toBe(0);
     expect((await readBusinessPackage(join(root, "exported"))).document).toBeDefined();
     const localRoot = join(root, "local-roundtrip");
@@ -519,7 +564,7 @@ test("production export scans secrets from the configured SecretProvider", { tim
     });
     app.store.registerArtifactFiles(artifact.id, [{ position: 0, digest, size: payload.byteLength }]);
 
-    const exported = await productionCli(root, "export", system.id, "--package", packageRoot);
+    const exported = await productionCli(root, "export", system.id, "--package", packageRoot, "--include-sensitive", "platform");
     expect(exported.code).toBe(1);
     expect(exported.stdout).toBe("");
     expect(exported.stderr).not.toContain(secret);

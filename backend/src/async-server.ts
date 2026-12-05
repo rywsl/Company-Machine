@@ -17,14 +17,17 @@ import { businessSystemDisabled, businessSystemHidden, type Artifact, type Busin
 import { foremanContainerNetwork, harnessControlPlaneRoot, harnessEndpointEnv, harnessCatalog, officialHarness } from "./harness";
 import { operatorBindingView, operatorContainerNetwork, parseDeveloperOperator, parseOperatorBinding } from "./operator-binding";
 import { ensureHarnessAdapter } from "./harness-adapters";
+import { missingArchiveBindings, rebindArchiveResources } from "./archive-workflow";
+import { archiveReviewOperatorId } from "./archive-review";
 import { fileDownloadName, mediaTypeFromBytes, mediaTypeOf } from "./legacy/warehouse";
 
 import { verifyHarness } from "./harness-verification";
 import { AsyncIngressService } from "./ingress";
 import { AsyncDeliveryWebhookManager } from "./delivery-webhooks";
 import { createPlatformBackup, restorePlatformBackup, verifyPlatformBackup } from "./platform-backup";
-import { acceptBusinessPackageRequest, exportBusinessPackageResponse, importBusinessPackageRequest } from "./business-package-http";
-import { exportBusinessBundleResponse, importBusinessBundleResponse } from "./business-bundle-http";
+import { acceptBusinessPackageRequest, exportBusinessPackageResponse, importBusinessPackageRequest, installBusinessPackageResponse } from "./business-package-http";
+import { exportBusinessBundleResponse, importBusinessBundleResponse, installBusinessBundleResponse } from "./business-bundle-http";
+import { archiveDownloadResponse, handleArchiveUpload } from "./archive-transfer";
 import { createAsyncDispatchers, executeAsyncMachine, offlineObjectiveProfileDigest, runOfflineObjectiveHarness, type AsyncCoordinatorOptions, type AsyncLegacyRuntime } from "./async-coordinators";
 import { AsyncBusinessKernel } from "./async-kernel";
 import { runAcceptanceFailure, type FactoryRunContinuation } from "./factory-run";
@@ -689,6 +692,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     // main API prefix while the legacy synchronous station routes are retired.
     if (url.pathname.startsWith("/api/v1/")) url.pathname = `/api/async/${url.pathname.slice("/api/v1/".length)}`;
     const method = request.method.toUpperCase();
+    const download = /^\/api\/archive-downloads\/([^/]+)$/.exec(url.pathname);
+    if (download && (method === "GET" || method === "HEAD")) return archiveDownloadResponse(request, asyncRoot, download[1], (await storePromise).clock);
     try {
       const baseStore = await storePromise;
       const business = mailboxTransaction?.store ?? baseStore;
@@ -794,6 +799,13 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const { body: payload, status } = factoryLinkResponse(link, result);
         return response(payload, status);
       }
+      const uploadPath = /^\/api\/async\/business-bundles\/uploads(?:\/([^/]+)(?:\/([^/]+))?)?$/.exec(url.pathname);
+      if (uploadPath) {
+        if (principal?.role !== "admin") return response({ code: "FORBIDDEN_ROLE", message: "只有管理员可以上传业务包" }, 403);
+        const options = { store: business, root: asyncRoot, blob: storage.blob, secret: storage.secret, validateGraph: validateAsyncGraph };
+        return handleArchiveUpload(request, asyncRoot, uploadPath.slice(1).filter(Boolean), (file, type, id) =>
+          type === "zip" ? installBusinessBundleResponse(file, options, id) : installBusinessPackageResponse(file, options, id), business.clock);
+      }
       if (url.pathname === "/api/async/business-bundles/import" && method === "POST") {
         if (principal?.role !== "admin") return response({ code: "FORBIDDEN_ROLE", message: "只有管理员可以导入业务 bundle" }, 403);
         return importBusinessBundleResponse(request, { store: business, root: asyncRoot, blob: storage.blob, secret: storage.secret, validateGraph: validateAsyncGraph });
@@ -819,8 +831,9 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
             : allSystems.find((system) => system.id === requestedId);
           if (!requestedId || !targetSystem || !hasWholeSystemScope(targetSystem.id)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有完整生产单元导出权限" }, 403);
         }
-        return exportBusinessBundleResponse(new Request(request.url, { method: "POST", body: JSON.stringify({ targets: rawTargets }), headers: { "content-type": "application/json" } }), {
+        return exportBusinessBundleResponse(new Request(request.url, { method: "POST", body: JSON.stringify(input), headers: { "content-type": "application/json", accept: request.headers.get("accept") ?? "" }, signal: request.signal }), {
           store: business, root: asyncRoot, blob: storage.blob, secret: storage.secret, validateGraph: validateAsyncGraph,
+          spawn: options.spawn, acpSpawn: options.acpSpawn, prepareReviewProfile: prepareHarnessImage,
         });
       }
       const deploymentSecretDenied = (ref: string) => (mailboxRequest || !roleAllowed()) && isDeploymentVaultReference(ref, storage.secret.kind)
@@ -1499,12 +1512,45 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         return response({ profile: requested, state: "requested" }, 202);
       }
       if (url.pathname === "/api/async/business-systems" && method === "GET") return response({ items: await visibleAsyncSystems() });
+      const resourceBindings = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/archive-bindings$/);
+      if (resourceBindings && (method === "GET" || method === "POST")) {
+        const denied = roleDenied("foreman");
+        if (denied) return denied;
+        const systemId = id(resourceBindings[1]);
+        if (!hasWholeSystemScope(systemId)) return response({code: "FORBIDDEN_SCOPE"}, 403);
+        if (!await business.getBusinessSystem(systemId)) return response({code: "SYSTEM_NOT_FOUND"},404);
+        if (method === "GET") return response({missing: await missingArchiveBindings(business, systemId)});
+        const results = await rebindArchiveResources(systemId, { store: business, root: asyncRoot, blob: storage.blob, secret: storage.secret });
+        return response({results});
+      }
+      const archiveReviewSettings = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/archive-review$/);
+      if (archiveReviewSettings && (method === "GET" || method === "PATCH")) {
+        const denied = roleDenied("foreman");
+        if (denied) return denied;
+        const systemId = id(archiveReviewSettings[1]);
+        if (!hasWholeSystemScope(systemId)) return response({ code: "FORBIDDEN_SCOPE", message: "需要完整业务系统权限" }, 403);
+        const system = await business.getBusinessSystem(systemId);
+        if (!system) return response({ error: "business system was not found" }, 404);
+        if (method === "GET") return response({ operatorUnitId: archiveReviewOperatorId(system.metadata.archiveReview) ?? null });
+        const input = await body();
+        const operatorUnitId = archiveReviewOperatorId(input);
+        const unit = operatorUnitId ? await business.getBusinessUnit(operatorUnitId) : undefined;
+        if (input.operatorUnitId !== null && (!unit || unit.businessSystemId !== systemId || unit.kind !== "operator" || unit.status === "archived")) {
+          return response({ code: "ARCHIVE_REVIEW_OPERATOR_INVALID", message: "请选择该业务中可用的 Operator" }, 400);
+        }
+        const changed = await business.updateBusinessSystemMetadata(systemId, { archiveReview: unit ? { operatorUnitId: unit.id } : null });
+        if (!changed) return response({ error: "business system was not found" }, 404);
+        return response({ operatorUnitId: unit?.id ?? null });
+      }
       const packageMatch = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/(package|accept)$/);
       if (packageMatch) {
         const systemId = id(packageMatch[1]);
         if (!hasWholeSystemScope(systemId)) return response({ code: "FORBIDDEN_SCOPE", message: "需要完整业务系统权限" }, 403);
         if (method === "GET" && packageMatch[2] === "package") {
-          return exportBusinessPackageResponse(systemId, { store: business, root: asyncRoot, blob: storage.blob, secret: storage.secret });
+          return exportBusinessPackageResponse(systemId, {
+            store: business, root: asyncRoot, blob: storage.blob, secret: storage.secret,
+            spawn: options.spawn, acpSpawn: options.acpSpawn, prepareReviewProfile: prepareHarnessImage,
+          }, request);
         }
         if (method === "POST" && packageMatch[2] === "accept") {
           const denied = roleDenied("foreman");
@@ -1527,6 +1573,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
             const projects = await business.listProjects(system.id);
             const requests = (await Promise.all(projects.map((project) => business.listSecretRequests(project.id)))).flat();
             const missing = requests.filter((item) => item.status !== "available").map((item) => item.name);
+            missing.push(...await missingArchiveBindings(business, system.id));
             const units = await business.listBusinessUnits(system.id);
             if (units.some((unit) => unit.kind === "operator" && !unit.harnessRuntime)) missing.push("Operator Harness");
             const kernel = system.metadata.kernel && typeof system.metadata.kernel === "object" ? system.metadata.kernel as Record<string, unknown> : undefined;
@@ -3024,7 +3071,8 @@ export async function startAsyncServer(options: AsyncBusinessAppOptions & { port
     hostname: options.hostname ?? process.env.HOST ?? "127.0.0.1",
     fetch(request, server) {
       const path = new URL(request.url).pathname;
-      if (request.method === "GET" && (path === "/api/v1/events" || path === "/api/async/events")) server.timeout(request, 0);
+      if ((request.method === "GET" && (path === "/api/v1/events" || path === "/api/async/events"))
+        || path.startsWith("/api/archive-downloads/") || /^\/api\/(?:v1|async)\/business-(?:bundles\/|systems\/(?:import-package$|[^/]+\/package$))/.test(path)) server.timeout(request, 0);
       return app.fetch(request);
     },
   });

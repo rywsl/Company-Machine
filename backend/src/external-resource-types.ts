@@ -38,6 +38,7 @@ export interface ExternalResourceAdapter {
   capture(config: ResourceObject, directory: string, review: ReviewRecord, includeSensitive: boolean): Promise<ResourcePart[] | undefined>;
   restore(config: ResourceObject, files: ReadonlyMap<string, string>, restoreKey: string): Promise<void>;
   verifyBinding?(config: ResourceObject): Promise<void>;
+  captureBinding?(config: ResourceObject): ResourceObject;
 }
 
 export function resourceObject(value: unknown): ResourceObject | undefined {
@@ -47,6 +48,12 @@ export function resourceObject(value: unknown): ResourceObject | undefined {
 export function resourceIdentifier(value: unknown): string {
   if (typeof value !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(value)) throw new Error("invalid business data resource identifier");
   return value;
+}
+
+export function resourceFileKey(value: unknown): string {
+  const key = resourceIdentifier(value);
+  if (key.endsWith(".") || /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i.test(key)) throw new Error("invalid portable business data resource file name");
+  return key;
 }
 
 export function resourceSettingName(value: unknown): string {

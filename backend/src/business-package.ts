@@ -1,13 +1,15 @@
+import { validateArchivePayload } from "./archive-workflow";
 import { createArchiveInventory, verifyArchiveInventory, type ArchiveInventory } from "./archive-inventory";
 import { createHash } from "node:crypto";
 import { lstatSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync } from "node:fs";
-import { copyFile } from "node:fs/promises";
+import { copyFile, rm } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { FactoryError } from "./legacy/errors";
-import { canonicalJson, digestBytes } from "./legacy/foundation";
+import { canonicalJson, randomUuid } from "./legacy/foundation";
 import type { SqliteStore } from "./db";
 import { portableAuthoredSourceDigests, verifyPortableAuthoredSourceFile } from "./portable-authored-sources";
 import type { BlobProvider } from "./providers";
+import { consumeFileChunks } from "./file-chunks";
 
 const format = "mao.business-package/1";
 const digestPattern = /^sha256:[a-f0-9]{64}$/;
@@ -106,16 +108,14 @@ export async function inspectPortableFile(path: string, secrets: readonly string
   const tokens = secrets.filter(Boolean).map((secret) => Buffer.from(secret, "utf8"));
   const overlap = Math.max(0, ...tokens.map(({ length }) => length - 1));
   let tail = Buffer.from([]);
-  let size = 0;
-  for await (const chunk of Bun.file(path).stream() as AsyncIterable<Uint8Array>) {
+  const size = await consumeFileChunks(path, (chunk) => {
     hash.update(chunk);
-    size += chunk.byteLength;
     if (tokens.length) {
       const current = Buffer.concat([tail, chunk]);
       if (tokens.some((token) => current.includes(token))) throw new FactoryError("ASSET_SECRET", "业务包引用的文件包含已配置的密钥");
       tail = current.subarray(Math.max(0, current.length - overlap));
     }
-  }
+  });
   return { digest: `sha256:${hash.digest("hex")}`, size };
 }
 
@@ -127,9 +127,17 @@ export async function installPortableBlob(blob: BlobProvider, source: string, ex
     installed = await blob.putFile(source);
   } catch (error) {
     // Another restore may have published these bytes into the same CAS.
-    const existing = await blob.get(expected.digest).catch(() => undefined);
-    if (!existing || existing.byteLength !== expected.size || digestBytes(existing) !== expected.digest) throw error;
-    installed = expected.digest;
+    const destination = source + "." + randomUuid() + ".part";
+    try {
+      await blob.getFile(expected.digest, destination);
+      const existing = await inspectPortableFile(destination);
+      if (existing.size !== expected.size || existing.digest !== expected.digest) throw error;
+      installed = expected.digest;
+    } catch {
+      throw error;
+    } finally {
+      await rm(destination, { force: true });
+    }
   }
   if (installed !== expected.digest) invalid("installed blob checksum");
 }
@@ -209,10 +217,10 @@ export async function readBusinessPackage(directory: string) {
   try { document = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); }
   catch { invalid("invalid business JSON"); }
   if (!document || typeof document !== "object" || !("schema" in document) || document.schema !== "mao.business-system/1") invalid("business document schema");
-  if ("inventory" in data) {
-    try { verifyArchiveInventory(data.inventory, [document as Record<string, unknown>]); }
-    catch { invalid("resource inventory"); }
-  }
+  try {
+    validateArchivePayload(document as Record<string, unknown>);
+    verifyArchiveInventory("inventory" in data ? data.inventory : undefined, [document as Record<string, unknown>]);
+  } catch { invalid("resource inventory"); }
   const closure = referencedDigests(document);
   const authoredSources = portableAuthoredSourceDigests(document);
   if (canonicalJson(data.blobs.map(({ digest }) => digest)) !== canonicalJson(closure)) invalid("referenced CAS closure");
