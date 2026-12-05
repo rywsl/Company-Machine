@@ -4,7 +4,11 @@ export type BrowserAuthorizationStatus = {
   mode: "web" | "pkce" | "device";
   origin: string;
   userCode?: string;
-  actions?: Array<{ id: string; label: string }>;
+  actions?: Array<{ id: string; label: string; checked?: boolean | "mixed" }>;
   revision?: string;
   canFocus?: boolean;
+  canReopen?: boolean;
+  nativeFocused?: boolean;
+  popup?: boolean;
+  dialog?: "alert" | "confirm" | "prompt" | "beforeunload";
 };

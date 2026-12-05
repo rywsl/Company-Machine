@@ -21,11 +21,17 @@ function parseControls(value:unknown):CardControl[] {
     const {id,name,role,selector}=input;
     if (typeof id!=="string" || !/^[a-zA-Z][\w-]{0,63}$/.test(id) || seen.has(id) ||
         typeof name!=="string" || !name.trim() || name.length>96 || /[\u0000-\u001f]/.test(name) ||
-        redactHumanActionText(name)!==name || role!==undefined && !["button","link","tab"].includes(role) ||
+        redactHumanActionText(name)!==name || role!==undefined && !["button","link","tab","checkbox","radio"].includes(role) ||
         selector!==undefined && (typeof selector!=="string" || !selector.length || selector.length>512)) throw Error("卡片控件标识或名称无效");
     seen.add(id);
     return {id,name,role,selector};
   });
+}
+
+function publicControls(controls: CardControl[]) {
+  return controls.map(({id,name,expectedChecked}) => ({
+    id,label:name,...(expectedChecked===undefined ? {} : {checked:expectedChecked}),
+  }));
 }
 
 export class BrowserCardActions {
@@ -38,7 +44,11 @@ export class BrowserCardActions {
   async publicState(id:string,tab:string) {
     const row=await this.row(id);
     if (!row || row.tab_id!==tab || row.state!=="offered") return {};
-    return {revision:row.revision,actions:(JSON.parse(row.controls) as CardControl[]).map(({id,name})=>({id,label:name}))};
+    return {revision:row.revision,actions:publicControls(JSON.parse(row.controls) as CardControl[])};
+  }
+  async invalidate(id: string) {
+    const changed = await this.store.db.query("UPDATE browser_card_actions SET state='needs_observation' WHERE authorization_id=? AND state='offered'").run(id);
+    if (changed.changes) this.changed();
   }
   async present(id:string,target:Target,raw:unknown,store:Store=this.store, afterCommit?:(notify:()=>void)=>void) {
     const controls=parseControls(raw);
@@ -49,6 +59,7 @@ export class BrowserCardActions {
         for (const control of controls) {
           const result=await this.chrome.perform(target.account,target.tab,owner.token,{type:"cardControl",control,documentId:documentId||undefined});
           if (!result.matches || !result.documentId) throw stale();
+          if (result.checked!==undefined) control.expectedChecked=result.checked;
           documentId=result.documentId;
         }
       } finally {this.chrome.release(target.account,target.tab,owner.token);}
@@ -58,7 +69,7 @@ export class BrowserCardActions {
     await store.db.query(upsert(store.db.dialect ?? "sqlite","browser_card_actions",columns,["authorization_id"],columns.slice(1)))
       .run(id,revision,target.tab,documentId,JSON.stringify(controls),"offered","");
     if(afterCommit) afterCommit(this.changed); else this.changed();
-    return {revision,actions:controls.map(({id,name})=>({id,label:name}))};
+    return {revision,actions:publicControls(controls)};
   }
   async act(id:string,target:Target,input:Record<string,unknown>, current:()=>Promise<boolean>) {
     const row=await this.row(id);

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { useAuthorizationSurface } from "./use-authorization-surface";
+import { BrowserCardAction } from "./BrowserWorkbench";
 import type { BrowserAuthorizationStatus } from "../../../backend/src/browser-authorization-status";
 import { api } from "../api";
 import type { HumanActionCard } from "../types";
@@ -16,6 +17,12 @@ const labels: Record<BrowserAuthorizationStatus["stage"], string> = {
   failed: "授权未完成",
 };
 const terminal = new Set<BrowserAuthorizationStatus["stage"]>(["applied", "cancelled", "expired", "failed"]);
+const dialogLabels = {
+  alert: "提示框",
+  confirm: "确认框",
+  prompt: "输入对话框",
+  beforeunload: "离开页面确认",
+};
 
 function subscribe(authorizationId: string, onStatus: (status: BrowserAuthorizationStatus) => void, onError: (message: string) => void) {
   const controller = new AbortController();
@@ -76,12 +83,12 @@ export function BrowserAuthorizationCard({ authorizationId, cardStatus }: { auth
   const stage = settledCard ? cardStatus : status?.stage;
   const open = !settledCard && (cardStatus === "open" || cardStatus === "claimed") && (!stage || !terminal.has(stage));
   const code = stage === "waiting" && status?.mode === "device" ? status.userCode : undefined;
-  const perform = async (actionId?: string) => {
+  const perform = async (actionId?: string, returning = false) => {
     if (runningAction) return;
-    setRunningAction(actionId ?? "focus");
+    setRunningAction(actionId ?? (returning ? "return" : "focus"));
     setActionError("");
     try {
-      const action = actionId ? "action" : "focus";
+      const action = actionId ? "action" : returning ? "return" : "focus";
       const path = `/api/v1/browser/authorizations/${encodeURIComponent(authorizationId)}/${action}`;
       const body = actionId ? { actionId, revision: status?.revision } : {};
       await api(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
@@ -94,16 +101,28 @@ export function BrowserAuthorizationCard({ authorizationId, cardStatus }: { auth
   return <section ref={surface.ref} className="browser-authorization-progress" aria-label="授权进度">
     <div className="context-line" role="status">
       {status?.origin && <span>{status.origin}</span>}
+      {status?.popup && <span>授权弹窗</span>}
       <strong>{stage ? labels[stage] : "正在读取授权进度…"}</strong>
     </div>
+    {open && status?.dialog && <small role="status">请在 Chrome 中处理{dialogLabels[status.dialog]}</small>}
     {code && <div className="context-line"><span>服务商设备码</span><code>{code}</code></div>}
     {(actionError || error) && <small role="alert">{actionError || error}</small>}
     {surface.active && open && status && <div className="passive-card-actions">
-      {status.canFocus && <button type="button" className="primary-button" disabled={!!runningAction} onClick={() => { void perform(); }}>
-        {runningAction === "focus" ? "正在打开 Chrome…" : "在本机 Chrome 继续授权"}
+      <BrowserCardAction id={authorizationId} needsSettings={status.canFocus === false && !status.canReopen} />
+      {(status.canFocus || status.canReopen) && <button type="button" className="primary-button" disabled={!!runningAction} onClick={() => { void perform(); }}>
+        {runningAction === "focus" ? "正在打开 Chrome…" : status.canReopen ? "重新打开 Chrome 授权页面" : "在本机 Chrome 继续授权"}
       </button>}
-      {status.revision && status.actions?.map(({ id, label }) => <button key={id} type="button" className="secondary-button" disabled={!!runningAction}
-        onClick={() => { void perform(id); }}>{runningAction === id ? "正在提交…" : label}</button>)}
+      {status.nativeFocused && <button type="button" className="secondary-button" disabled={!!runningAction}
+        onClick={() => { void perform(undefined, true); }}>
+        {runningAction === "return" ? "正在交还…" : "交还页面控制"}
+      </button>}
+      {status.canFocus === false && !status.canReopen && !status.nativeFocused && (stage === "waiting" || stage === "wrong_account") &&
+        <small>当前环境无法打开本机 Chrome 窗口</small>}
+      {status.revision && status.actions?.map(({ id, label, checked }) => <button key={id} type="button" className="secondary-button"
+        aria-pressed={checked} disabled={!!runningAction || status.nativeFocused} onClick={() => { void perform(id); }}>
+        {checked !== undefined && <span aria-hidden="true">{checked === "mixed" ? "◩ " : checked ? "☑ " : "☐ "}</span>}
+        {runningAction === id ? "正在提交…" : label}
+      </button>)}
     </div>}
   </section>;
 }

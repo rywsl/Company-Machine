@@ -4,7 +4,7 @@ import type { VisualSource } from "./browser-vision";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { chromeCacheDirectory, installedChrome, installChrome } from "./chrome-install";
-import { ChromeSession, type ChromeTarget } from "./chrome-session";
+import { ChromeSession, type ChromeDialogType, type ChromeTarget } from "./chrome-session";
 import { browserInput, browserPageAction, checkOrigin, browserAddress, type BrowserAction, type BrowserActionResult, type BrowserCondition, type BrowserInput } from "./managed-browser-page";
 import { FactoryError } from "./legacy/errors";
 import { randomUuid, SystemClock, type Clock } from "./legacy/foundation";
@@ -25,9 +25,16 @@ export type BrowserLease = { token: string; owner: BrowserOwner; expiresAt: numb
 type Scope = { origins: readonly string[] };
 type TabSlot = Omit<BrowserTab, "title">;
 type Account = BrowserAccount & { tabs: TabSlot[] };
-type LiveTab = { targetId: string; sessionId?: string; viewport?: Viewport; inputScale?: number; loginWatch?: string };
+type LiveTab = { targetId: string; sessionId?: string; viewport?: Viewport; inputScale?: number; loginWatch?: string; dialogWatch?: boolean };
 type RunningAccount = { chrome: ChromeSession; tabs: Map<string, LiveTab>; sync?: Promise<BrowserTab[]> };
-type BrowserOptions = { root: string; executable?: string; onChanged?: (status: BrowserStatus) => void; allowLoopback?: boolean; clock?: Clock };
+type BrowserOptions = {
+  root: string;
+  executable?: string;
+  onChanged?: (status: BrowserStatus) => void;
+  allowLoopback?: boolean;
+  clock?: Clock;
+  nativeDesktop?: boolean;
+};
 
 const objectId = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 const leaseDuration = 2 * 60_000;
@@ -75,6 +82,9 @@ export class ManagedBrowser {
   private installing?: Promise<void>;
   private readonly profiles = new Map<string, Promise<RunningAccount>>();
   private readonly leases = new Map<string, BrowserLease>();
+  private readonly nativeHandoffs = new Map<string, string>();
+  private readonly authorizationProfiles = new Set<string>();
+  private desktopAvailable?: boolean;
   private readonly projections = new Map<string, SharedProjection>();
   private readonly actions = new Map<string, Promise<unknown>>();
   private stopping?: Promise<void>;
@@ -177,6 +187,7 @@ export class ManagedBrowser {
     this.profiles.clear();
     for (const projection of this.projections.values()) projection.close();
     this.leases.clear();
+    this.nativeHandoffs.clear();
     this.stopping = Promise.allSettled([previous, this.installing, ...profiles.map(async profile => (await profile).chrome.close())]).then(() => undefined);
     return this.stopping;
   }
@@ -224,6 +235,11 @@ export class ManagedBrowser {
     return account;
   }
 
+  prepareNativeAuthorization(accountId: string): void {
+    this.account(accountId);
+    this.authorizationProfiles.add(accountId);
+  }
+
   private async profile(account: Account): Promise<RunningAccount> {
     if (!this.state.enabled) throw featureDisabled();
     const executable = this.executable;
@@ -236,18 +252,31 @@ export class ManagedBrowser {
       return this.profile(account);
     }
     const directory = createHash("sha256").update(account.id).digest("hex");
-    pending = ChromeSession.start(executable, join(this.options.root, "profiles", directory), this.clock).then(async chrome => {
+    const directoryPath = join(this.options.root, "profiles", directory);
+    const authorized = this.authorizationProfiles.has(account.id);
+    if (authorized) this.desktopAvailable ??= this.options.nativeDesktop ?? ChromeSession.desktopAvailable();
+    const native = authorized && this.desktopAvailable === true;
+    const start = () => ChromeSession.start(executable, directoryPath, this.clock, native).catch(error => {
+      // A GUI session can disappear between detection and launch. Keep the ordinary workbench available.
+      if (!native) throw error;
+      this.desktopAvailable = false;
+      return ChromeSession.start(executable, directoryPath, this.clock);
+    });
+    pending = start().then(async chrome => {
       const tabs = new Map<string, LiveTab>();
       chrome.onEvent((method, params) => {
         if (method === "Runtime.bindingCalled" && params.name === "maoLoginChanged") this.changed("document");
         if (method === "Page.frameNavigated" || method === "Page.navigatedWithinDocument") this.changed("document");
-        if (["Target.targetCreated","Target.targetInfoChanged","Target.targetDestroyed","disconnected"].includes(method)) {
+        if (["Page.javascriptDialogOpening","Page.javascriptDialogClosed","Target.targetCreated","Target.targetInfoChanged","Target.targetDestroyed","disconnected"].includes(method)) {
+          if (method === "Target.targetCreated" && this.profiles.get(account.id) === pending
+            && this.trackPopup(account, tabs, params.targetInfo as ChromeTarget)) this.save();
           if (method === "Target.targetDestroyed" && this.profiles.get(account.id) === pending) {
             for (const [id, live] of tabs) if (live.targetId === params.targetId) {
               tabs.delete(id);
+              chrome.clearDialog(id);
               this.leases.delete(this.key(account.id, id));
-              const index = account.tabs.findIndex(slot => slot.id === id);
-              if (index >= 0) { account.tabs.splice(index, 1); this.save(); }
+              this.nativeHandoffs.delete(this.key(account.id, id));
+              if (this.removeTab(account, id)) this.save();
             }
           }
           this.changed("tabs");
@@ -282,19 +311,35 @@ export class ManagedBrowser {
     return running.sync;
   }
 
+  private trackPopup(account: Account, tabs: Map<string, LiveTab>, target: ChromeTarget): boolean {
+    if (target.type !== "page" || !target.openerId) return false;
+    const entries = Array.from(tabs);
+    if (entries.some(([, tab]) => tab.targetId === target.targetId)) return false;
+    const opener = entries.find(([, tab]) => tab.targetId === target.openerId);
+    if (!opener) return false;
+    const id = randomUuid();
+    tabs.set(id, { targetId: target.targetId });
+    account.tabs.push({ id, url: publicAddress(target.url), openerId: opener[0] });
+    return true;
+  }
+
+  private removeTab(account: Account, tabId: string): boolean {
+    const index = account.tabs.findIndex(slot => slot.id === tabId);
+    if (index < 0) return false;
+    const openerId = account.tabs[index].openerId;
+    account.tabs.splice(index, 1);
+    if (openerId) {
+      for (const child of account.tabs) {
+        if (child.openerId === tabId) child.openerId = openerId;
+      }
+    }
+    return true;
+  }
+
   private async listTabs(account: Account, running: RunningAccount): Promise<BrowserTab[]> {
     const targets = await running.chrome.targets();
-    const byTarget = new Map(Array.from(running.tabs, ([id, tab]) => [tab.targetId, id]));
     let changed = false;
-    for (const target of targets) {
-      const openerId = target.openerId && byTarget.get(target.openerId);
-      if (!openerId || byTarget.has(target.targetId)) continue;
-      const id = randomUuid();
-      running.tabs.set(id, { targetId: target.targetId });
-      account.tabs.push({ id, url: publicAddress(target.url), openerId });
-      byTarget.set(target.targetId, id);
-      changed = true;
-    }
+    for (const target of targets) if (this.trackPopup(account, running.tabs, target)) changed = true;
     const byId = new Map(targets.map(target => [target.targetId, target]));
     const result = account.tabs.map(slot => {
       const live = running.tabs.get(slot.id);
@@ -324,7 +369,9 @@ export class ManagedBrowser {
       const target = existing && (await running.chrome.targets(id)).find(item => item.targetId === existing.targetId);
       if (slot && target) return this.publicTab(slot, target);
       const start = address ?? slot?.url ?? "about:blank";
-      const { targetId } = await running.chrome.send<{ targetId: string }>("Target.createTarget", { url: start });
+      const { targetId } = await running.chrome.send<{ targetId: string }>("Target.createTarget", {
+        url: start, ...(running.chrome.native ? { background: true } : {}),
+      });
       running.tabs.set(id, { targetId });
       if (!slot) {
         slot = { id, url: publicAddress(start) };
@@ -349,9 +396,8 @@ export class ManagedBrowser {
       }
       running.tabs.delete(tabId);
       this.leases.delete(this.key(accountId, tabId));
-      const remaining = account.tabs.findIndex(tab => tab.id === tabId);
-      if (remaining >= 0) account.tabs.splice(remaining, 1);
-      this.save();
+      this.nativeHandoffs.delete(this.key(accountId, tabId));
+      if (this.removeTab(account, tabId)) this.save();
     });
   }
 
@@ -377,6 +423,7 @@ export class ManagedBrowser {
       const origins = owner.origins?.map(origin => new URL(browserAddress(origin, this.options.allowLoopback)).origin);
       if (owner.kind !== "human" && !origins?.length) throw new FactoryError("BROWSER_ORIGIN_REQUIRED", "网页任务缺少已授权站点");
       const key = this.key(accountId, tabId);
+      if (this.nativeHandoffs.has(key)) throw tabBusy();
       const current = this.leases.get(key);
       const sameOwner = current?.owner.kind === owner.kind && current.owner.id === owner.id
         && JSON.stringify(current.owner.origins) === JSON.stringify(origins);
@@ -431,17 +478,22 @@ export class ManagedBrowser {
         if (location.origin !== expected.origin || !expected.selector) return;
         const state = globalThis as unknown as {maoLoginChanged(event:string):void; maoLoginObserver?:MutationObserver};
         state.maoLoginObserver?.disconnect();
-        let matched = false;
+        let observed = "absent";
         const inspect = () => {
           const normalize=(value:string)=>value.trim().replace(/\s+/g," ");
-          const next=Array.from(document.querySelectorAll(expected.selector!)).some(element=>{
+          let next = "absent";
+          for (const element of document.querySelectorAll(expected.selector!)) {
             const bounds=element.getBoundingClientRect(), style=getComputedStyle(element);
-            if (!bounds.width || !bounds.height || style.visibility==="hidden" || style.display==="none") return false;
+            if (!bounds.width || !bounds.height || style.visibility==="hidden" || style.display==="none") continue;
             const text=element instanceof HTMLElement ? element.innerText : element.textContent ?? "";
-            return expected.text===undefined || (expected.exactText ? normalize(text)===normalize(expected.text) : text.trim().includes(expected.text));
-          });
-          if (next && !matched) state.maoLoginChanged("matched");
-          matched = !!next;
+            if (expected.text===undefined || (expected.exactText ? normalize(text)===normalize(expected.text) : text.trim().includes(expected.text))) {
+              next = "matched";
+              break;
+            }
+            next = "other";
+          }
+          if (next !== observed) state.maoLoginChanged(next);
+          observed = next;
         };
         state.maoLoginObserver = new MutationObserver(inspect);
         state.maoLoginObserver.observe(document, {subtree:true, childList:true, characterData:true, attributes:true});
@@ -461,6 +513,58 @@ export class ManagedBrowser {
 
   async incarnation(accountId: string, tabId: string): Promise<string> {
     return (await this.target(accountId, tabId)).info.targetId;
+  }
+
+  async focusAuthorization(accountId: string, tabId: string, handoffId = tabId): Promise<void> {
+    return this.serial(accountId, tabId, async () => {
+      const account = this.account(accountId);
+      const running = await this.profile(account);
+      const live = running.tabs.get(tabId);
+      if (!live) throw tabMissing();
+      await running.chrome.focusNative(live.targetId);
+      const key = this.key(accountId, tabId);
+      this.leases.delete(key);
+      this.nativeHandoffs.set(key, handoffId);
+    });
+  }
+
+  async canFocusAuthorization(accountId: string, tabId: string): Promise<boolean> {
+    const running = await this.profiles.get(accountId)?.catch(() => undefined);
+    return Boolean(running?.chrome.alive && running.chrome.native && running.tabs.has(tabId));
+  }
+
+  async hasLiveAuthorizationTab(accountId: string, tabId: string): Promise<boolean> {
+    const running = await this.profiles.get(accountId)?.catch(() => undefined);
+    return Boolean(running?.chrome.alive && running.tabs.has(tabId));
+  }
+
+  async canReopenAuthorization(accountId: string): Promise<boolean> {
+    if (this.state.state !== "ready" || !this.authorizationProfiles.has(accountId)) return false;
+    const running = await this.profiles.get(accountId)?.catch(() => undefined);
+    if (running?.chrome.alive) return running.chrome.native;
+    this.desktopAvailable ??= this.options.nativeDesktop ?? ChromeSession.desktopAvailable();
+    return this.desktopAvailable;
+  }
+
+  async watchAuthorizationDialog(accountId: string, tabId: string): Promise<ChromeDialogType | undefined> {
+    return this.serial(accountId, tabId, async () => {
+      const {chrome, sessionId, live} = await this.target(accountId, tabId);
+      if (!live.dialogWatch) {
+        await chrome.send("Page.enable", {}, sessionId);
+        live.dialogWatch = true;
+      }
+      return chrome.dialog(tabId);
+    });
+  }
+
+  hasNativeHandoff(accountId: string, handoffId: string): boolean {
+    return Array.from(this.nativeHandoffs).some(([key, owner]) => owner === handoffId && key.startsWith(accountId + "/"));
+  }
+
+  returnAuthorization(accountId: string, handoffId: string): void {
+    for (const [key, owner] of this.nativeHandoffs) {
+      if (owner === handoffId && key.startsWith(accountId + "/")) this.nativeHandoffs.delete(key);
+    }
   }
 
   private async viewportTarget(accountId: string, tabId: string, viewport?: Viewport, streaming = false) {
@@ -521,7 +625,7 @@ export class ManagedBrowser {
     return this.serial(accountId,tabId,async()=>{
       signal.throwIfAborted();
       const target=await this.viewportTarget(accountId,tabId,viewport,true);
-      if (viewport) await target.chrome.send("Page.bringToFront",{},target.sessionId);
+      if (viewport && !target.chrome.native) await target.chrome.send("Page.bringToFront",{},target.sessionId);
       signal.throwIfAborted();
       const key=this.key(accountId,tabId);
       let projection=this.projections.get(key);
