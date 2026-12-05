@@ -14,6 +14,14 @@ function fail(message) {
   process.exit(1);
 }
 
+function headlessUserAgent(major) {
+  const token = process.platform === "win32"
+    ? (process.arch === "ia32" ? "Windows NT 10.0; WOW64" : "Windows NT 10.0; Win64; x64")
+    : process.platform === "darwin" ? "Macintosh; Intel Mac OS X 10_15_7"
+      : "X11; Linux " + (process.arch === "arm64" ? "aarch64" : "x86_64");
+  return `Mozilla/5.0 (${token}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
+}
+
 if (!executable || !profile || !Number.isSafeInteger(pinnedMajor) || pinnedMajor < 1) {
   fail("浏览器宿主参数不完整");
 }
@@ -28,7 +36,12 @@ try {
     userDataDir: profile,
     headless: headless ? true : false,
     defaultViewport: null,
-    args: ["--window-size=1280,800", "--no-first-run", "--no-default-browser-check"],
+    args: [
+      "--window-size=1280,800",
+      "--no-first-run",
+      "--no-default-browser-check",
+      ...(headless ? [`--user-agent=${headlessUserAgent(pinnedMajor)}`, "--screen-info={1920x1080}"] : []),
+    ],
   });
   const version = await browser.version();
   const major = Number.parseInt(version.match(/^(?:Chrome|HeadlessChrome)\/(\d+)/)?.[1] ?? "", 10);

@@ -584,6 +584,7 @@ if (installedChrome && existsSync(installedChrome)) {
     try {
       await enable(browser);
       const account = browser.createAccount({ name: "fingerprint" });
+      browser.prepareNativeAuthorization(account.id);
       const tab = await browser.openTab(account.id, origin + "/fingerprint", "fingerprint-tab");
       const lease = await browser.claim(account.id, tab.id, { kind: "agent", id: "fingerprint", origins: [origin] });
       await browser.perform(account.id, tab.id, lease.token, { type: "waitFor", selector: "#fp" });
