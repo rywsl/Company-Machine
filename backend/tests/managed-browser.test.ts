@@ -4,6 +4,10 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { installChrome } from "../src/chrome-install";
 import { pause } from "../src/chrome-session";
+import { SharedProjection } from "../src/browser-projection";
+import { WorkbenchSockets, type ViewerSocket } from "../src/browser-socket";
+import { FakeClock } from "../src/legacy/foundation";
+import type { BrowserAuthorizations } from "../src/browser-authorization";
 import { ManagedBrowser } from "../src/managed-browser";
 import { browserAddress } from "../src/managed-browser-page";
 
@@ -43,6 +47,42 @@ test("an existing Chrome installation can be reused offline without reporting do
   } finally {
     rmSync(root, {recursive:true, force:true});
   }
+});
+
+test("tab consumers share the producer and only the last unsubscribe stops Chrome capture", async () => {
+  let opens=0, empty=0;
+  let source!:ReadableStreamDefaultController<Uint8Array>, signal!:AbortSignal;
+  const projection=new SharedProjection(async cancel=>{
+    opens++; signal=cancel;
+    return new ReadableStream({start(controller){source=controller; cancel.addEventListener("abort",()=>controller.close());}});
+  },async()=>new Uint8Array([9]),()=>{empty++;},new FakeClock());
+  const first:number[]=[], second:number[]=[];
+  const a=projection.subscribe({frame:image=>first.push(image[0]),ended:()=>{}});
+  const b=projection.subscribe({frame:image=>second.push(image[0]),ended:()=>{}});
+  source.enqueue(new Uint8Array([0,0,0,1,1]));
+  await pause(2);
+  a.stop(); expect(signal.aborted).toBe(false);
+  source.enqueue(new Uint8Array([0,0,0,1,2]));
+  await pause(2);
+  expect(first).toEqual([1]); expect(second).toEqual([1,2]); expect(opens).toBe(1);
+  b.stop(); expect(signal.aborted).toBe(true); expect(empty).toBe(1);
+});
+
+test("workbench socket tickets are origin-bound, short lived and consumed once", async () => {
+  const root=mkdtempSync(join(tmpdir(),"mao-socket-ticket-"));
+  const chrome=new ManagedBrowser({root}), clock=new FakeClock();
+  const sockets=new WorkbenchSockets(chrome,{} as BrowserAuthorizations,clock);
+  const origin="http://127.0.0.1:7000";
+  const issue=()=>sockets.ticket(origin,async()=>Response.json({})).ticket;
+  const server={upgrade:(_req:Request,_options:{data:ViewerSocket["data"];headers:Record<string,string>})=>true};
+  const upgrade=(ticket:string,from=origin)=>sockets.upgrade(new Request(origin+"/api/v1/browser/socket",{headers:{origin:from,"sec-websocket-protocol":"mao.browser.v1,"+ticket}}),server);
+  try {
+    const ticket=issue();
+    expect(upgrade(ticket,"https://example.org")?.status).toBe(403);
+    expect(upgrade(ticket)).toBeUndefined();
+    expect(upgrade(ticket)?.status).toBe(403);
+    const expired=issue(); await clock.sleep(21); expect(upgrade(expired)?.status).toBe(403);
+  } finally {sockets.close();await chrome.close();rmSync(root,{recursive:true,force:true});}
 });
 
 const installedChrome = process.env.MAO_TEST_CHROME;

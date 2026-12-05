@@ -36,7 +36,7 @@ export class WorkbenchSockets {
     if (version !== protocol || !ticket || ticket.expires <= this.clock.monotonic() ||
         request.headers.get("origin") !== ticket.origin || new URL(request.url).origin !== ticket.origin) return new Response(null,{status:403});
     this.tickets.delete(token);
-    const viewer = new WorkbenchViewer(this.chrome, this.auth, ticket.command, () => this.viewers.delete(viewer));
+    const viewer = new WorkbenchViewer(this.chrome, this.auth, ticket.command, () => this.viewers.delete(viewer), this.clock);
     if (!server.upgrade(request,{data:{viewer}, headers:{"sec-websocket-protocol":protocol}})) return new Response(null,{status:400});
     this.viewers.add(viewer);
   }
@@ -63,9 +63,16 @@ export class WorkbenchViewer {
   private dirty = false;
   private last = "";
   private projection?: AbortController;
+  private generation=0;
+  private interactingUntil=0;
+  private sentAt=-Infinity;
+  private inFlight=0;
+  private frameTimer?:ReturnType<typeof setTimeout>;
+  private latest?:Uint8Array;
+  private pressure?: (slow:boolean)=>void;
   private readonly leases = new Map<string,string>();
   private sequence = Promise.resolve();
-  constructor(private chrome: ManagedBrowser, private auth: BrowserAuthorizations, private command: Command, private remove: () => void) {}
+  constructor(private chrome: ManagedBrowser, private auth: BrowserAuthorizations, private command: Command, private remove: () => void, private clock: Clock) {}
   open(socket: ViewerSocket) { this.socket = socket; }
   private send(data: unknown) { this.socket?.send(JSON.stringify(data)); }
   refresh() {
@@ -92,11 +99,11 @@ export class WorkbenchViewer {
     if (m.type === "watch" && (!m.authorization || typeof m.authorization === "string" && safeId.test(m.authorization))) {
       this.watch = {workspace:m.workspace === true, authorization:m.authorization}; this.last = ""; this.refresh(); return;
     }
-    if (m.type === "hide") { this.projection?.abort(); return; }
+    if (m.type === "hide") { this.resetPreview(); return; }
     if (m.type === "view" && typeof m.account === "string" && safeId.test(m.account) && typeof m.tab === "string" && safeId.test(m.tab)
         && Number.isSafeInteger(m.generation) && Number.isInteger(m.width) && Number.isInteger(m.height)
         && m.width > 0 && m.height > 0 && m.width <= 8192 && m.height <= 8192 && Number.isFinite(m.scale)) {
-      this.projection?.abort();
+      this.resetPreview();
       const controller = this.projection = new AbortController();
       const scale = Math.min(3, Math.max(1,m.scale), Math.sqrt(16777216 / (m.width*m.height)));
       void this.project(m.account, m.tab, {width:m.width,height:m.height,scale}, m.generation, controller).catch(() => {
@@ -104,10 +111,18 @@ export class WorkbenchViewer {
       });
       return;
     }
-    if (m.type === "ack") return;
+    if (m.type === "ack") {
+      if (m.generation === this.generation && this.inFlight) {
+        const elapsed=this.clock.monotonic()-this.inFlight;
+        this.pressure?.(elapsed>0.22 || (this.socket?.getBufferedAmount() ?? 0)>512*1024);
+        this.inFlight=0; this.flush();
+      }
+      return;
+    }
     if (m.type !== "command" || !Number.isSafeInteger(m.id) || typeof m.path !== "string" || !safeCommand.test(m.path)) return this.close(true);
     this.sequence = this.sequence.then(async () => {
       if (!this.socket) return;
+      if (m.path.endsWith("/input")) this.interactingUntil=this.clock.monotonic()+1.5;
       const response = await this.command(m.path,m.body);
       const result = await response.json() as Record<string,unknown>;
       if (m.path.endsWith("/claim") && typeof result.token === "string") {
@@ -119,24 +134,50 @@ export class WorkbenchViewer {
       this.send({type:"result",id:m.id,ok:response.ok,result});
     }).catch(() => this.send({type:"result",id:m.id,ok:false,result:{error:"浏览器操作未完成"}}));
   }
+  private resetPreview() {
+    this.projection?.abort();
+    clearTimeout(this.frameTimer);
+    this.frameTimer=undefined; this.latest=undefined; this.inFlight=0; this.pressure=undefined;
+  }
+  private flush() {
+    const ws=this.socket;
+    if (!ws || !this.latest || this.inFlight || this.frameTimer) return;
+    const now=this.clock.monotonic();
+    const rate=now<this.interactingUntil ? 30 : 15;
+    const delay=(this.sentAt + 1/rate - now)*1000;
+    if (delay>0.5) {
+      this.frameTimer=setTimeout(()=>{this.frameTimer=undefined;this.flush();},Math.ceil(delay));
+      return;
+    }
+    const image=this.latest;
+    this.latest=undefined;
+    const packet=new Uint8Array(4+image.byteLength);
+    new DataView(packet.buffer).setUint32(0,this.generation);
+    packet.set(image,4);
+    this.sentAt=now;
+    this.inFlight=now || Number.EPSILON;
+    if (!ws.send(packet,false)) ws.close(1011,"frame delivery failed");
+  }
   private async project(account: string, tab: string, viewport: {width:number;height:number;scale:number}, generation: number, controller: AbortController) {
+    this.generation=generation;
     await this.chrome.openTab(account,undefined,tab,true);
     controller.signal.throwIfAborted();
-    const reader = (await this.chrome.screencast(account,tab,viewport,controller.signal)).getReader();
-    try {
-      while (!controller.signal.aborted && this.socket) {
-        const {value,done} = await reader.read();
-        if (done || controller.signal.aborted) break;
-        new DataView(value.buffer,value.byteOffset,4).setUint32(0,generation);
-        this.socket?.send(value,false);
-      }
-      if (!controller.signal.aborted) throw Error("画面连接已断开");
-    } finally { await reader.cancel(); }
+    const handle=await this.chrome.subscribeFrames(account,tab,viewport,{
+      detail:true,
+      frame:image=>{
+        if (controller.signal.aborted) return;
+        this.latest=image;
+        if (this.inFlight && this.clock.monotonic()-this.inFlight>0.3) this.pressure?.(true);
+        this.flush();
+      },
+      ended:()=>{ if (!controller.signal.aborted) this.socket?.close(1011,"projection ended"); }
+    },controller.signal);
+    if (!controller.signal.aborted) this.pressure=handle.pressure;
   }
   close(notify = false) {
     const ws = this.socket;
     this.socket = undefined;
-    this.projection?.abort();
+    this.resetPreview();
     this.remove();
     for (const [path,token] of this.leases) void this.command(path + "/release",{token}).catch(() => undefined);
     this.leases.clear();

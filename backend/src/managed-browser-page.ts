@@ -15,7 +15,7 @@ export type BrowserAction =
 type ElementInfo = { tag: string; role?: string; label: string; selector?: string };
 export type BrowserActionResult = { url: string; title: string; text?: string; elements?: ElementInfo[]; matches?: boolean };
 export type BrowserInput =
-  | { type: "mouse"; action: "move" | "down" | "up" | "wheel"; x: number; y: number; button?: "left" | "middle" | "right"; buttons?: number; deltaX?: number; deltaY?: number; modifiers?: number; clickCount?: number }
+  | { type: "mouse"; action: "move" | "down" | "up" | "wheel"; normalized?: boolean; x: number; y: number; button?: "left" | "middle" | "right"; buttons?: number; deltaX?: number; deltaY?: number; modifiers?: number; clickCount?: number }
   | { type: "key"; action: "down" | "up"; key: string; code?: string; keyCode?: number; modifiers?: number }
   | { type: "text"; text: string };
 

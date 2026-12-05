@@ -119,9 +119,10 @@ export class ChromeSession {
     return (await this.send<{ targetInfos: ChromeTarget[] }>("Target.getTargets")).targetInfos.filter(target => target.type === "page");
   }
 
-  async screencast(targetId: string, signal: AbortSignal): Promise<ReadableStream<Uint8Array>> {
+  async screencast(targetId: string, signal: AbortSignal, encoding: {quality:number; everyNthFrame:number; maxWidth?:number; maxHeight?:number} = {quality:92,everyNthFrame:1}, tabId?:string): Promise<ReadableStream<Uint8Array>> {
     signal.throwIfAborted();
     const { sessionId } = await this.send<{sessionId: string}>("Target.attachToTarget", {targetId, flatten:true});
+    this.labelSession(sessionId,tabId ?? targetId);
     let controller: ReadableStreamDefaultController<Uint8Array>;
     let latest: string | undefined;
     let closed = false;
@@ -159,7 +160,7 @@ export class ChromeSession {
     try {
       signal.throwIfAborted();
       await this.send("Page.bringToFront", {}, sessionId);
-      await this.send("Page.startScreencast", {format:"jpeg", quality:92, everyNthFrame:1}, sessionId);
+      await this.send("Page.startScreencast", {format:"jpeg", ...encoding}, sessionId);
       return stream;
     } catch (error) {
       close();

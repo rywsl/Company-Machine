@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { SharedProjection, type FrameConsumer, type Viewport } from "./browser-projection";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { chromeCacheDirectory, installedChrome, installChrome } from "./chrome-install";
@@ -23,8 +24,7 @@ export type BrowserLease = { token: string; owner: BrowserOwner; expiresAt: numb
 type Scope = { origins: readonly string[] };
 type TabSlot = Omit<BrowserTab, "title">;
 type Account = BrowserAccount & { tabs: TabSlot[] };
-type Viewport = { width: number; height: number; scale: number };
-type LiveTab = { targetId: string; sessionId?: string; viewport?: string; inputScale?: number; loginWatch?: string };
+type LiveTab = { targetId: string; sessionId?: string; viewport?: Viewport; inputScale?: number; loginWatch?: string };
 type RunningAccount = { chrome: ChromeSession; tabs: Map<string, LiveTab>; sync?: Promise<BrowserTab[]> };
 type BrowserOptions = { root: string; executable?: string; onChanged?: (status: BrowserStatus) => void; allowLoopback?: boolean; clock?: Clock };
 
@@ -74,6 +74,7 @@ export class ManagedBrowser {
   private installing?: Promise<void>;
   private readonly profiles = new Map<string, Promise<RunningAccount>>();
   private readonly leases = new Map<string, BrowserLease>();
+  private readonly projections = new Map<string, SharedProjection>();
   private readonly actions = new Map<string, Promise<unknown>>();
   private stopping?: Promise<void>;
   private readonly registry: string;
@@ -173,6 +174,7 @@ export class ManagedBrowser {
     const previous = this.stopping;
     const profiles = Array.from(this.profiles.values());
     this.profiles.clear();
+    for (const projection of this.projections.values()) projection.close();
     this.leases.clear();
     this.stopping = Promise.allSettled([previous, this.installing, ...profiles.map(async profile => (await profile).chrome.close())]).then(() => undefined);
     return this.stopping;
@@ -458,15 +460,39 @@ export class ManagedBrowser {
   private async viewportTarget(accountId: string, tabId: string, viewport?: Viewport, streaming = false) {
     const target = await this.target(accountId, tabId);
     const inputScale = streaming && viewport ? viewport.scale : 1;
-    if (viewport && (target.live.viewport !== JSON.stringify(viewport) || target.live.inputScale !== inputScale)) {
+    const previous=target.live.viewport;
+    if (viewport && (previous?.width !== viewport.width || previous?.height !== viewport.height || previous?.scale !== viewport.scale || target.live.inputScale !== inputScale)) {
       await target.chrome.send("Emulation.setDeviceMetricsOverride", {width:viewport.width, height:viewport.height,
         deviceScaleFactor:viewport.scale, mobile:false, scale:inputScale, dontSetVisibleSize:streaming}, target.sessionId);
       if (streaming) await target.chrome.send("Emulation.setVisibleSize", {width:Math.round(viewport.width * inputScale),
         height:Math.round(viewport.height * inputScale)}, target.sessionId);
       target.live.inputScale = inputScale;
-      target.live.viewport = JSON.stringify(viewport);
+      target.live.viewport = viewport;
     }
     return target;
+  }
+
+  async subscribeFrames(accountId:string, tabId:string, viewport:Viewport|undefined, consumer:FrameConsumer, signal:AbortSignal) {
+    return this.serial(accountId,tabId,async()=>{
+      signal.throwIfAborted();
+      const target=await this.viewportTarget(accountId,tabId,viewport,true);
+      signal.throwIfAborted();
+      const key=this.key(accountId,tabId);
+      let projection=this.projections.get(key);
+      if (!projection) {
+        const {chrome,info,sessionId}=target;
+        projection=new SharedProjection((cancel,quality)=>chrome.screencast(info.targetId,cancel,{quality,everyNthFrame:1,maxWidth:1440,maxHeight:1000},tabId),
+          async()=>{
+            const {data}=await chrome.send("Page.captureScreenshot",{format:"jpeg",quality:92,captureBeyondViewport:false},sessionId);
+            return Buffer.from(data,"base64");
+          },()=>{ if (this.projections.get(key)===projection) this.projections.delete(key); },this.clock);
+        this.projections.set(key,projection);
+      }
+      const handle=projection.subscribe(consumer);
+      const stop=()=>{signal.removeEventListener("abort",stop);handle.stop();};
+      signal.addEventListener("abort",stop,{once:true});
+      return {stop,pressure:handle.pressure};
+    });
   }
 
   async screencast(accountId: string, tabId: string, viewport: Viewport, signal: AbortSignal) {
@@ -509,6 +535,9 @@ export class ManagedBrowser {
     return this.serial(accountId, tabId, async () => {
       if (this.lease(accountId, tabId, token).owner.kind !== "human") throw tabBusy();
       const { chrome, sessionId, live } = await this.target(accountId, tabId);
+      if (input.type === "mouse" && input.normalized && live.viewport) {
+        input={...input,x:input.x*live.viewport.width,y:input.y*live.viewport.height};
+      }
       await browserInput(chrome, sessionId, input, live.inputScale);
     });
   }
