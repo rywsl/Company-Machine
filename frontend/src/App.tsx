@@ -1,3 +1,4 @@
+import { pendingActions } from "../../backend/src/pending-actions";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactElement, ReactNode } from "react";
 import { createPortal } from "react-dom";
@@ -538,17 +539,10 @@ function HumanActionCardsPanel({
   onAskForeman?: (ref: ContextReference) => void;
   onOpenCard?: (id: string) => void;
 }): ReactElement | null {
-  const active = cards.filter((card) => card.status === "open" || card.status === "claimed");
+  const { active, standaloneSecrets, count } = pendingActions(cards, secrets);
   const history = cards
     .filter((card) => ["answered", "validated", "applied", "cancelled", "expired", "rejected"].includes(card.status))
     .slice(0, 8);
-  const coveredSecretRequestIds = new Set(
-    active.filter((c) => c.kind === "secret_request").map((c) => String(c.payload.request_id ?? "")),
-  );
-  const standaloneSecrets = secrets.filter(
-    (s) => !s.configured && s.request?.id && !coveredSecretRequestIds.has(s.request.id),
-  );
-
   if (!active.length && !history.length && !standaloneSecrets.length) return null;
 
   return (
@@ -558,7 +552,7 @@ function HumanActionCardsPanel({
           <span className="eyebrow">PASSIVE ACTION INBOX</span>
           <h2>待处理事项</h2>
         </div>
-        <span className="count-badge">{active.length + standaloneSecrets.length} 项</span>
+        <span className="count-badge">{count} 项</span>
       </div>
       {(active.length > 0 || standaloneSecrets.length > 0) && (
         <div className="human-actions-list human-actions-summary-list">
@@ -5179,9 +5173,7 @@ export function App(): ReactElement {
       </div>
     );
 
-  const pendingActionCount =
-    (bootstrap?.human_action_cards ?? []).filter((c) => c.status === "open" || c.status === "claimed").length +
-    (bootstrap?.secrets ?? []).filter((s) => !s.configured && s.request?.id).length;
+  const pendingActionCount = pendingActions(bootstrap?.human_action_cards ?? [], bootstrap?.secrets ?? []).count;
   const activeActionCard = bootstrap?.human_action_cards?.find((card) => card.id === activeActionCardId && (card.status === "open" || card.status === "claimed"));
 
   return (

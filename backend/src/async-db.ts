@@ -1,3 +1,4 @@
+import { activeActionSql } from "./pending-actions";
 import { createHash } from "node:crypto";
 import { canResumeNetworkWait, fillHistoricalNetworkFeedback, historicalNetworkFeedback, historicalNetworkReplies, networkResumedEvent, resolveNetworkAction, resolveNetworkSignal, resumeNetworkWait, selectNetworkWaits, type NetworkWait } from "./operator-network-recovery";
 import { waitingActionInbox, requeueForemanSql, type WaitingActionInbox } from "./foreman-action-retry";
@@ -2202,6 +2203,14 @@ export class AsyncBusinessStore {
       const grant = parsed.sandboxGrant ?? parsed.sandbox_grant ?? parsed;
       try { await this.prepareCapabilityResolution({ businessSystemId: row.business_system_id, targetId: row.unit_id, unitRunId: row.unit_run_id, projectId: row.project_id ?? undefined, grant, signalId: row.signal_id ?? undefined }); } catch { /* retain the durable wait for a later diagnostic */ }
     }
+  }
+
+  async listWorkbenchCards() {
+    const rows = await this.db.query(`SELECT * FROM human_action_cards
+      WHERE ${activeActionSql} OR id IN (SELECT id FROM
+        (SELECT id FROM human_action_cards ORDER BY created_at DESC,id DESC LIMIT 100) AS recent)
+      ORDER BY created_at DESC,id DESC`).all();
+    return rows.map((row: any) => this.humanActionCardFromRow(row));
   }
 
   async listHumanActionCards(limit = 100, businessSystemId?: string, projectId?: string): Promise<HumanActionCard[]> {

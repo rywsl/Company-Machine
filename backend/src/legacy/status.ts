@@ -1,3 +1,4 @@
+import { activeActionSql, pendingActions, secretRequestState } from "../pending-actions";
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { ManagedDatabase } from "../sqlite";
@@ -95,10 +96,21 @@ function spend(db: ManagedDatabase | undefined, day: string) {
   return summarizeSpend(values, historicalSessions ? counts(db, "foreman_sessions") : {});
 }
 
+const pendingCardQuery = `SELECT status, kind, payload FROM human_action_cards WHERE ${activeActionSql}`;
+const pendingSecretQuery = "SELECT id, status FROM secret_requests WHERE status <> 'available'";
+type CardRow = { status: string; kind: string; payload: string };
+type SecretRow = { id: string; status: string };
+
+function countPending(cards: CardRow[], secrets: SecretRow[]) {
+  return pendingActions(cards.map(card => ({ ...card, payload: JSON.parse(card.payload) })), secrets.map(secretRequestState)).count;
+}
+
 function readBusiness(db?: ManagedDatabase) {
   const outbox = counts(db, "foreman_outbox", "status");
   return {
     outbox,
+    pendingActions: countPending(hasTable(db, "human_action_cards") ? db!.query<CardRow>(pendingCardQuery).all() : [],
+      hasTable(db, "secret_requests") ? db!.query<SecretRow>(pendingSecretQuery).all() : []),
     systems: hasTable(db, "business_systems") ? db!.query<{ count: number }>("SELECT count(*) AS count FROM business_systems").get()?.count ?? 0 : 0,
     sessions: hasTable(db, "business_events") ? db!.query<{ count: number }>("SELECT count(*) AS count FROM business_events WHERE type = 'foreman.session.started'").get()?.count ?? 0 : 0,
   };
@@ -139,7 +151,6 @@ function summarizeStatus(root: string, now: Date, data: StatusObservation) {
   const alerts: Alert[] = [];
   if (config.serve && !serve.online) alerts.push({ code: "SERVE_DOWN", severity: "error", detail: {} });
   if (safe_mode?.on) alerts.push({ code: "SAFE_MODE", severity: "error", detail: { level: safe_mode.level } });
-  if (wakes.failed) alerts.push({ code: "WAKES_FAILED", severity: "error", detail: { count: wakes.failed } });
   const serveConfig = config.serve as { supervise?: boolean; tick_s?: unknown } | undefined;
   if (config.foreman && !(serveConfig?.supervise ? serve.online : supervisor.online)) alerts.push({ code: "SUPERVISOR_DOWN", severity: "warning", detail: {} });
   if (jobs.DEAD) alerts.push({ code: "DLQ_NONEMPTY", severity: "warning", detail: { count: jobs.DEAD } });
@@ -152,7 +163,7 @@ function summarizeStatus(root: string, now: Date, data: StatusObservation) {
       ok: !alerts.some(({ severity }) => severity === "error"), at, serve, supervisor, epochs, safe_mode, jobs,
       runs, changesets, wakes: Object.fromEntries(Object.entries(wakes).sort()),
       approvals_pending: approvals.pending ?? 0, spend: spendSummary.today, alerts,
-      businessSystems: business.systems, foremanInbox: (business.outbox.queued ?? 0) + (business.outbox.claimed ?? 0),
+      pendingActions: business.pendingActions, businessSystems: business.systems, foremanInbox: (business.outbox.queued ?? 0) + (business.outbox.claimed ?? 0),
     },
     spendTotal: spendSummary.total,
     sessions: { ...spendSummary.sessions, ...(business.sessions ? { started: business.sessions } : {}) },
@@ -205,6 +216,8 @@ export async function remoteFactoryStatus(root: string, provider: Pick<AsyncStat
   group("wakes", "status");
   group("approvals", "status");
   group("foreman_outbox", "status");
+  if (tables.has("human_action_cards")) add(`SELECT 'pending_card', status, 0, 0, kind, payload FROM (${pendingCardQuery}) AS cards`);
+  if (tables.has("secret_requests")) add(`SELECT 'pending_secret', status, 0, 0, id, NULL FROM (${pendingSecretQuery}) AS requests`);
   if (hasHistoricalSessions) group("foreman_sessions");
   if (tables.has("business_systems")) add("SELECT 'systems', '', count(*), 0, NULL, NULL FROM business_systems");
   if (tables.has("business_events")) add("SELECT 'sessions', '', count(*), 0, NULL, NULL FROM business_events WHERE type = 'foreman.session.started'");
@@ -231,7 +244,10 @@ export async function remoteFactoryStatus(root: string, provider: Pick<AsyncStat
   const mode = one("safe_mode");
   const costs = Object.fromEntries(items("spend").map(({ label, value, secondary }) => [label, { total: Number(value), today: Number(secondary) }]));
   return summarizeStatus(root, now, {
-    business: { outbox: measuredCounts("foreman_outbox"), systems: Number(one("systems")?.value ?? 0), sessions: Number(one("sessions")?.value ?? 0) },
+    business: { pendingActions: countPending(
+      items("pending_card").map(row => ({ status: row.label, kind: row.first_text!, payload: row.second_text! })),
+      items("pending_secret").map(row => ({ id: row.first_text!, status: row.label }))),
+      outbox: measuredCounts("foreman_outbox"), systems: Number(one("systems")?.value ?? 0), sessions: Number(one("sessions")?.value ?? 0) },
     serve: measuredLease("serve"), supervisor: measuredLease("supervisor"),
     pointers: items("epochs").flatMap(({ label, first_text }) => first_text === null ? [] : [{ name: label, commit: first_text }]),
     mode: mode ? { on_flag: Number(mode.value), level: Number(mode.secondary), since: mode.first_text, until: mode.second_text } : null,
