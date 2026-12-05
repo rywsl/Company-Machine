@@ -56,6 +56,7 @@ export interface Graph {
 }
 
 export interface EventRecord {
+  exception?: boolean;
   id: string;
   kind: string;
   seq?: number;

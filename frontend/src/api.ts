@@ -151,7 +151,7 @@ export const getLogs = (scope?: WebScope, since?: number, signal?: AbortSignal) 
 export const getLogsPage = (options: {
   cursor?: string;
   direction?: CursorDirection;
-  category?: "all" | "run" | "foreman" | "security";
+  category?: "all" | "run" | "foreman" | "security" | "exception";
   signal?: AbortSignal;
   scope?: WebScope;
 } = {}) => {

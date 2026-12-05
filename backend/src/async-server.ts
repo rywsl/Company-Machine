@@ -1,3 +1,4 @@
+import { isExceptionEvent, isWebLogCategory, webLogCategoryMatches } from "./web-log-category";
 import { thinkingCapabilities } from "./thinking-capabilities";
 import { pendingActions as selectPendingActions, secretRequestState } from "./pending-actions";
 import { repositoryReference } from "./project-sources";
@@ -1232,7 +1233,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           workareas: systems.length,
           exceptions: Number(runStatus.failed ?? 0) + signals.filter((signal) => signal.severity === "error" || signal.severity === "blocking").length,
           pendingActions,
-          routes: { running: { page: "compose", filter: "running" }, completed: { page: "assets" }, workareas: { page: "compose" }, exceptions: { page: "logs", filter: "security" } },
+          routes: { running: { page: "compose", filter: "running" }, completed: { page: "assets" }, workareas: { page: "compose" }, exceptions: { page: "logs", filter: "exception" } },
         };
         const assetTotal = assets.length;
         const assetWindow = assets.sort(compareWebAssetTime).slice(0, assetLimit);
@@ -1361,32 +1362,27 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const direction = url.searchParams.get("direction") ?? "older";
         const category = url.searchParams.get("category") ?? "all";
         const cursor = token === null ? undefined : /^\d+$/.test(token) ? Number(token) : undefined;
-        if ((token !== null && cursor === undefined) || direction !== "older" || !["all", "run", "foreman", "security"].includes(category)) {
+        if ((token !== null && cursor === undefined) || direction !== "older" || !isWebLogCategory(category)) {
           return response({ code: "INVALID_CURSOR", message: "日志分页参数无效" }, 400);
         }
-        const matchesCategory = (event: Event) => {
-          if (category === "all") return true;
-          const kind = event.type.toLowerCase();
-          if (category === "run") return kind.includes("run") || kind.includes("machine") || kind.includes("operator") || kind.includes("artifact");
-          if (category === "foreman") return kind.includes("foreman") || kind.includes("talk") || kind.includes("improvement");
-          return kind.includes("secret") || kind.includes("constitution") || kind.includes("human-action") || kind.includes("ingress");
-        };
         const items: Event[] = [];
         let before = cursor;
-        while (items.length < limit) {
+        while (items.length <= limit) {
           const batch = await business.recentEvents(Math.max(limit, 100), before);
           if (!batch.length) break;
-          for (const event of batch) if (matchesCategory(event) && await visibleEvent(event)) items.push(event);
+          const matching: Event[] = [];
+          for (const event of batch) if (webLogCategoryMatches(event, category) && await visibleEvent(event)) matching.push(event);
+          items.unshift(...matching);
           if (batch.length < Math.max(limit, 100)) break;
           before = batch[0]?.seq;
         }
         const page = items.slice(-limit);
         const first = page[0];
-        const olderCursor = first && (await business.recentEvents(1, first.seq)).length
+        const olderCursor = first && items.length > limit
           ? String(first.seq)
           : null;
         return response({
-          items: page.map((event) => ({ id: event.id, seq: event.seq, kind: event.type, at: event.createdAt, data: event.data })),
+          items: page.map((event) => ({ id: event.id, exception: isExceptionEvent(event), seq: event.seq, kind: event.type, at: event.createdAt, data: event.data })),
           olderCursor,
           newerCursor: null,
         });
