@@ -20,7 +20,7 @@ export class WorkbenchSockets {
   private stopped=false;
   private readonly viewers = new Set<WorkbenchViewer>();
   private readonly unsubscribe: () => void;
-  constructor(private chrome: ManagedBrowser, private auth: BrowserAuthorizations, private clock: Clock) {
+  constructor(private chrome: ManagedBrowser, private auth: BrowserAuthorizations, private clock: Clock, private showWorkbench: () => boolean) {
     this.unsubscribe = chrome.subscribe(kind => { if (kind !== "document") this.changed(); });
   }
 
@@ -38,7 +38,7 @@ export class WorkbenchSockets {
     if (version !== protocol || !ticket || ticket.expires <= this.clock.monotonic() ||
         request.headers.get("origin") !== ticket.origin || new URL(request.url).origin !== ticket.origin) return new Response(null,{status:403});
     this.tickets.delete(token);
-    const viewer = new WorkbenchViewer(this.chrome, this.auth, ticket.command, () => this.viewers.delete(viewer), this.clock);
+    const viewer = new WorkbenchViewer(this.chrome, this.auth, ticket.command, () => this.viewers.delete(viewer), this.clock, this.showWorkbench);
     if (!server.upgrade(request,{data:{viewer}, headers:{"sec-websocket-protocol":protocol}})) return new Response(null,{status:400});
     this.viewers.add(viewer);
   }
@@ -75,10 +75,11 @@ export class WorkbenchViewer {
   private pressure?: (slow:boolean)=>void;
   private readonly leases = new Map<string,string>();
   private sequence = Promise.resolve();
-  constructor(private chrome: ManagedBrowser, private auth: BrowserAuthorizations, private command: Command, private remove: () => void, private clock: Clock) {}
+  constructor(private chrome: ManagedBrowser, private auth: BrowserAuthorizations, private command: Command, private remove: () => void, private clock: Clock, private showWorkbench: () => boolean) {}
   open(socket: ViewerSocket) { this.socket = socket; }
   private send(data: unknown) { this.socket?.send(JSON.stringify(data)); }
   refresh() {
+    if (!this.showWorkbench()) this.resetPreview();
     this.dirty = true;
     if (!this.socket || !this.watch || this.snapshotBusy) return;
     this.snapshotBusy = true;
@@ -86,11 +87,11 @@ export class WorkbenchViewer {
       while (this.dirty && this.socket && this.watch) {
         this.dirty = false;
         const watch = this.watch;
-        const status = this.chrome.status();
-        const workspace = status.state === "ready" && watch.workspace ? await this.chrome.workspaceTabs() : undefined;
+        const status = { ...this.chrome.status(), showWorkbench: this.showWorkbench() };
+        const workspace = status.showWorkbench && status.state === "ready" && watch.workspace ? await this.chrome.workspaceTabs() : undefined;
         const location = watch.authorization ? await this.auth.location(watch.authorization) : undefined;
         const snapshot = JSON.stringify({type:"state", status, workspace, location});
-        if (this.watch === watch && snapshot !== this.last) { this.last = snapshot; this.socket?.send(snapshot); }
+        if (this.watch === watch && status.showWorkbench === this.showWorkbench() && snapshot !== this.last) { this.last = snapshot; this.socket?.send(snapshot); }
       }
     }).catch(() => this.socket?.close(1011,"snapshot unavailable")).finally(() => { this.snapshotBusy = false; if (this.dirty) this.refresh(); });
   }
@@ -106,6 +107,7 @@ export class WorkbenchViewer {
     if (m.type === "view" && typeof m.account === "string" && safeId.test(m.account) && typeof m.tab === "string" && safeId.test(m.tab)
         && Number.isSafeInteger(m.generation) && Number.isInteger(m.width) && Number.isInteger(m.height)
         && m.width > 0 && m.height > 0 && m.width <= 8192 && m.height <= 8192 && Number.isFinite(m.scale)) {
+      if (!this.showWorkbench()) return;
       this.resetPreview();
       const controller = this.projection = new AbortController();
       const scale = Math.min(3, Math.max(1,m.scale), Math.sqrt(16777216 / (m.width*m.height)));
@@ -139,6 +141,7 @@ export class WorkbenchViewer {
   }
   private resetPreview() {
     this.projection?.abort();
+    this.projection=undefined;
     clearTimeout(this.frameTimer);
     this.frameTimer=undefined; this.latest=undefined; this.inFlight=0; this.pressure=undefined;
   }

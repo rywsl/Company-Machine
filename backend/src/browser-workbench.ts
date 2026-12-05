@@ -11,6 +11,7 @@ type Store = SqliteStore | AsyncBusinessStore;
 type Access = { transaction?: AsyncBusinessStore; afterCommit?: (wake: () => void) => void; admin: boolean; mailbox: boolean; inboxId?: string; canProject: (id: string) => Promise<boolean> | boolean };
 const json = (data: unknown, status = 200) => Response.json(data,{status, headers:{"cache-control":"no-store","x-content-type-options":"nosniff"}});
 const denied = () => json({error:"没有此浏览器资源的操作权限"},403);
+const workbenchHidden = () => json({code:"BROWSER_WORKBENCH_HIDDEN",error:"浏览器工作台已关闭"},403);
 export const browserCallbackPath = "/api/v1/browser/oauth/callback";
 export const browserStreamPath = /^\/api\/(?:v1|async)\/browser\/accounts\/[^/]+\/tabs\/[^/]+\/stream$/;
 export async function signedInBrowserAccounts(store: Store, chrome: ManagedBrowser) {
@@ -27,6 +28,9 @@ export class BrowserWorkbench {
   readonly sockets: WorkbenchSockets;
   private restored: Promise<void>;
   private stopped = false;
+  private showWorkbench = false;
+  private workbenchProjection = new AbortController();
+  private settingsWrites = Promise.resolve();
   constructor(private chrome: ManagedBrowser, private store: Store, private secret: SecretProvider, dispatch: (id:string)=>void,
     private options: {localTest?:boolean; publicOrigin?:string} = {}) {
     this.auth = new BrowserAuthorizations(store,chrome,secret, async (spec,secretRequestId) => {
@@ -36,12 +40,51 @@ export class BrowserWorkbench {
       if (!decision || !["queued","acknowledged","resolved"].includes(decision.status)) return "ended";
       return decision.status === "resolved" ? "resumed" : "waiting";
     },{...options,changed:() => this.sockets.changed()});
-    this.sockets = new WorkbenchSockets(chrome,this.auth,store.clock);
+    this.sockets = new WorkbenchSockets(chrome,this.auth,store.clock,() => this.showWorkbench);
     this.restored = Promise.resolve(store.getPlatformRecord("browser.workbench")).then(saved => {
-      if (!this.stopped && saved?.value.enabled === true) { chrome.setEnabled(true); this.auth.startWatching(); }
+      if (this.stopped) return;
+      this.showWorkbench = saved?.value.showWorkbench === true;
+      if (saved?.value.enabled === true) { chrome.setEnabled(true); this.auth.startWatching(); }
     });
   }
-  async close() { this.stopped = true; this.sockets.close(); await this.restored; await this.auth.close(); await this.chrome.close(); }
+  async close() {
+    this.stopped = true;
+    this.workbenchProjection.abort();
+    this.sockets.close();
+    await this.restored;
+    await this.settingsWrites;
+    await this.auth.close();
+    await this.chrome.close();
+  }
+  private status() {
+    return { ...this.chrome.status(), showWorkbench: this.showWorkbench };
+  }
+  private saveSettings(patch: {enabled?: boolean; showWorkbench?: boolean}, origin: string) {
+    const update = this.settingsWrites.then(async () => {
+      if (this.stopped) throw Error("工作台正在关闭");
+      const saved = await this.store.getPlatformRecord("browser.workbench");
+      await this.store.setPlatformRecord("browser.workbench", {
+        enabled: saved?.value.enabled === true,
+        showWorkbench: saved?.value.showWorkbench === true,
+        origin: patch.enabled === undefined && typeof saved?.value.origin === "string" ? saved.value.origin : origin,
+        ...patch,
+      });
+      if (this.stopped) return this.status();
+      if (patch.showWorkbench !== undefined && patch.showWorkbench !== this.showWorkbench) {
+        this.showWorkbench = patch.showWorkbench;
+        if (this.showWorkbench) this.workbenchProjection = new AbortController();
+        else this.workbenchProjection.abort();
+        this.sockets.changed();
+      }
+      if (patch.enabled !== undefined) {
+        this.chrome.setEnabled(patch.enabled);
+        if (patch.enabled) this.auth.startWatching();
+      }
+      return this.status();
+    });
+    this.settingsWrites = update.then(() => undefined, () => undefined);
+    return update;
+  }
   async callback(request: Request) {
     try {
       const ok = request.method === "GET" && await this.auth.callback(new URL(request.url));
@@ -132,17 +175,25 @@ export class BrowserWorkbench {
           headers:{"cache-control":"no-store","connection":"close"}});
 
       }
-      if (op === "status" && method === "GET") return json(this.chrome.status());
+      if (op === "status" && method === "GET") return json(this.status());
       if (op === "settings" && method === "POST") {
-        const {enabled} = await body();
-        if (typeof enabled !== "boolean") return json({error:"启用设置无效"},400);
-        await this.store.setPlatformRecord("browser.workbench",{enabled,origin:url.origin});
-        const result = this.chrome.setEnabled(enabled);
-        if (enabled) this.auth.startWatching();
-        return json(result);
+        const {enabled,showWorkbench} = await body();
+        if ((enabled === undefined && showWorkbench === undefined)
+          || (enabled !== undefined && typeof enabled !== "boolean")
+          || (showWorkbench !== undefined && typeof showWorkbench !== "boolean")) return json({error:"浏览器设置无效"},400);
+        const patch = {
+          ...(typeof enabled === "boolean" ? {enabled} : {}),
+          ...(typeof showWorkbench === "boolean" ? {showWorkbench} : {}),
+        };
+        return json(await this.saveSettings(patch,url.origin));
       }
-      if (op === "retry" && method === "POST") { await body(); return json(this.chrome.retry()); }
-      if (op === "workspace" && method === "GET") return json(await this.chrome.workspaceTabs());
+      if (op === "retry" && method === "POST") { await body(); this.chrome.retry(); return json(this.status()); }
+      if (op === "workspace" && method === "GET") {
+        if (!this.showWorkbench) return workbenchHidden();
+        const projection = this.workbenchProjection.signal;
+        const tabs = await this.chrome.workspaceTabs();
+        return projection.aborted ? workbenchHidden() : json(tabs);
+      }
       if (op === "accounts" && !id) {
         if (method === "GET") return json(await signedInBrowserAccounts(this.store,this.chrome));
         if (method === "POST") return json(await this.chrome.createAccount({name:String((await body()).name ?? "")}),201);
@@ -155,18 +206,26 @@ export class BrowserWorkbench {
           return json(await this.chrome.openTab(id,String(payload.url ?? "about:blank")),201);
         }
         if (tabId && (action === "frame" || action === "stream") && method === "GET") {
+          if (!this.showWorkbench) return workbenchHidden();
+          const projection = this.workbenchProjection.signal;
           await this.chrome.openTab(id,undefined,tabId,true);
+          if (projection.aborted) return workbenchHidden();
           const width = Number(url.searchParams.get("width")), height = Number(url.searchParams.get("height"));
           const requestedScale = Number(url.searchParams.get("scale")) || 1;
           const viewport = width > 0 && height > 0 && width <= 8192 && height <= 8192 && Number.isInteger(width) && Number.isInteger(height)
             ? { width, height, scale: Math.min(3, Math.max(1,requestedScale), Math.sqrt(16777216/(width*height))) } : undefined;
           if (action === "stream") {
             if (!viewport) return json({error:"需要有效的页面尺寸"},400);
-            const stream = await this.chrome.screencast(id,tabId,viewport,request.signal);
+            const stream = await this.chrome.screencast(id,tabId,viewport,AbortSignal.any([request.signal,projection])).catch(error => {
+              if (!projection.aborted) throw error;
+              return undefined;
+            });
+            if (!stream || projection.aborted) return workbenchHidden();
             return new Response(stream, {headers:{"content-type":"application/octet-stream","cache-control":"no-store, no-transform",
               "x-accel-buffering":"no","x-content-type-options":"nosniff","cross-origin-resource-policy":"same-origin"}});
           }
           const frame = await this.chrome.capture(id,tabId,viewport);
+          if (projection.aborted) return workbenchHidden();
           return new Response(new Uint8Array(frame.bytes),{headers:{"content-type":"image/png","cache-control":"no-store",
             "x-viewport-width":String(frame.width),"x-viewport-height":String(frame.height),"cross-origin-resource-policy":"same-origin"}});
         }
