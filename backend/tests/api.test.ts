@@ -23,6 +23,12 @@ describe("Bun business backend", () => {
       body: JSON.stringify({ runtime: "claude-code", role: "foreman", model: "claude-opus-4-7", ...fields }),
     }));
     try {
+      const codex = async (model: string) => (await app.fetch(new Request(
+        "http://localhost/api/web/harnesses/thinking?runtime=codex&model=" + model))).json() as Promise<{ options: string[] }>;
+      expect((await codex("gpt-6.3-xxx")).options).toEqual(["low", "medium", "high", "xhigh", "max", "ultra"]);
+      expect((await codex("gpt-6.3-luna")).options).toEqual(["low", "medium", "high", "xhigh", "max"]);
+      expect((await codex("custom-gpt-6.3")).options).toEqual([]);
+      expect((await query("claude-sonnet-6-1")).options).toContain("xhigh");
       expect((await query("claude-opus-4-7")).options).toContain("xhigh");
       expect((await query("claude-opus-4-6")).options).not.toContain("xhigh");
       expect((await query("claude-opus-4-7", "&base_url=https://unknown.example")).options).toEqual([]);
