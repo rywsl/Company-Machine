@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { canResumeNetworkWait, fillHistoricalNetworkFeedback, historicalNetworkFeedback, historicalNetworkReplies, networkResumedEvent, resolveNetworkAction, resolveNetworkSignal, resumeNetworkWait, selectNetworkWaits, type NetworkWait } from "./operator-network-recovery";
 import { waitingActionInbox, requeueForemanSql, type WaitingActionInbox } from "./foreman-action-retry";
 import { isPlatformNetworkRequest, operatorPermissionFeedbackQuery, pendingPermissionResponse, permissionFeedback, permissionTurnDisposition, permissionTurnSignals, readOperatorPermissionFeedback, returnedPermissionForResume, type OperatorPermissionFeedbackRow, type OperatorPermissionResponse, type OperatorPermissionResponseResult, type PermissionSignalRow } from "./operator-permission-feedback";
+import { browserAuthorizationSchema } from "./browser-authorization";
 import { businessResourceGrantSchema, businessResourceSource, resourceWaitReady, type BusinessResourceBinding, type BusinessResourceWait } from "./business-resource-grants";
 import { FactoryError } from "./legacy/errors";
 import { verifyRegistryRunRoute } from "./registry-run-route";
@@ -327,6 +328,7 @@ export class AsyncBusinessStore {
         unit_run_id TEXT NOT NULL, request_id TEXT NOT NULL, PRIMARY KEY (unit_run_id, request_id)
       );
       CREATE INDEX IF NOT EXISTS unit_secret_by_request ON unit_secret_requests(request_id);
+      ${browserAuthorizationSchema}
       ${businessResourceGrantSchema}
       CREATE TABLE IF NOT EXISTS business_conversions (
         id TEXT PRIMARY KEY, business_system_id TEXT NOT NULL, kind TEXT NOT NULL, summary TEXT NOT NULL,

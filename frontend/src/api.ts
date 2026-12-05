@@ -62,7 +62,7 @@ export class ApiError extends Error {
   }
 }
 
-function authHeaders(): Record<string, string> {
+export function authHeaders(): Record<string, string> {
   const runtime = globalThis as typeof globalThis & { __MAO_AUTH_TOKEN__?: string; __MAO_CSRF_TOKEN__?: string };
   const token = runtime.__MAO_AUTH_TOKEN__ ?? import.meta.env.VITE_MAO_AUTH_TOKEN
     ?? (typeof window !== "undefined" ? window.localStorage.getItem("mao-auth-token") ?? undefined : undefined);

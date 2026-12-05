@@ -1,0 +1,445 @@
+import { createHash } from "node:crypto";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { installChrome } from "./chrome-install";
+import { ChromeSession, type ChromeTarget } from "./chrome-session";
+import { browserInput, browserPageAction, checkOrigin, browserAddress, type BrowserAction, type BrowserActionResult, type BrowserCondition, type BrowserInput } from "./managed-browser-page";
+import { FactoryError } from "./legacy/errors";
+import { randomUuid, SystemClock, type Clock } from "./legacy/foundation";
+import { redactHumanActionText } from "./human-action-cards";
+
+export type { BrowserAction, BrowserActionResult, BrowserCondition, BrowserInput } from "./managed-browser-page";
+export type BrowserStatus = {
+  enabled: boolean;
+  state: "disabled" | "installing" | "ready" | "failed";
+  progress?: number;
+  version?: string;
+  error?: string;
+};
+export type BrowserAccount = { id: string; name: string };
+export type BrowserTab = { id: string; url: string; title: string; openerId?: string };
+export type BrowserOwner = { kind: "human" | "agent" | "script"; id: string; origins?: string[] };
+export type BrowserLease = { token: string; owner: BrowserOwner; expiresAt: number };
+type Scope = { origins: readonly string[] };
+type TabSlot = Omit<BrowserTab, "title">;
+type Account = BrowserAccount & { tabs: TabSlot[] };
+type LiveTab = { targetId: string; sessionId?: string };
+type RunningAccount = { chrome: ChromeSession; tabs: Map<string, LiveTab>; sync?: Promise<BrowserTab[]> };
+type BrowserOptions = { root: string; executable?: string; onChanged?: (status: BrowserStatus) => void; allowLoopback?: boolean; clock?: Clock };
+
+const objectId = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
+const leaseDuration = 2 * 60_000;
+const featureDisabled = () => new FactoryError("BROWSER_DISABLED", "请先在用户设置启用内置浏览器");
+const tabMissing = () => new FactoryError("BROWSER_TAB_MISSING", "找不到此浏览器标签页");
+const tabBusy = () => new FactoryError("BROWSER_TAB_BUSY", "此标签页正在由另一个操作方控制");
+const pageTitle = (title: string) => redactHumanActionText(title.slice(0, 250)) ?? "";
+
+function publicAddress(raw: string): string {
+  if (raw === "about:blank") return raw;
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== "https:" && url.protocol !== "http:") return "about:blank";
+    return url.origin + url.pathname;
+  } catch {
+    return "about:blank";
+  }
+}
+
+function readAccounts(path: string): Account[] {
+  try {
+    const records = JSON.parse(readFileSync(path, "utf8"));
+    if (!Array.isArray(records)) throw new Error("invalid browser registry");
+    return records.map(record => {
+      if (typeof record.id !== "string" || !objectId.test(record.id) || typeof record.name !== "string" || !Array.isArray(record.tabs)) {
+        throw new Error("invalid browser account");
+      }
+      const tabs = record.tabs.map((tab: TabSlot) => {
+        if (typeof tab.id !== "string" || !objectId.test(tab.id) || typeof tab.url !== "string"
+          || (tab.openerId !== undefined && !objectId.test(tab.openerId))) throw new Error("invalid browser tab");
+        return { id: tab.id, url: publicAddress(tab.url), openerId: tab.openerId };
+      });
+      return { id: record.id, name: record.name, tabs };
+    });
+  } catch (error) {
+    if ((error as { code?: string }).code === "ENOENT") return [];
+    throw new FactoryError("BROWSER_STATE_INVALID", "浏览器账号记录无法读取");
+  }
+}
+
+export class ManagedBrowser {
+  private state: BrowserStatus = { enabled: false, state: "disabled" };
+  private executable?: string;
+  private installation?: AbortController;
+  private installing?: Promise<void>;
+  private readonly profiles = new Map<string, Promise<RunningAccount>>();
+  private readonly leases = new Map<string, BrowserLease>();
+  private readonly actions = new Map<string, Promise<unknown>>();
+  private stopping?: Promise<void>;
+  private readonly registry: string;
+  private readonly records: Account[];
+  private readonly clock: Clock;
+
+  constructor(private readonly options: BrowserOptions) {
+    this.clock = options.clock ?? new SystemClock();
+    this.registry = join(options.root, "accounts.json");
+    this.records = readAccounts(this.registry);
+  }
+
+  status(): BrowserStatus {
+    return { ...this.state };
+  }
+
+  setEnabled(enabled: boolean): BrowserStatus {
+    if (!enabled) {
+      this.update({ enabled, state: "disabled" });
+      this.installation?.abort();
+      this.shutdown();
+    } else if (this.state.state === "disabled") {
+      this.start();
+    }
+    return this.status();
+  }
+
+  retry(): BrowserStatus {
+    if (this.state.enabled && this.state.state === "failed") this.start();
+    return this.status();
+  }
+
+  close(): Promise<void> {
+    this.installation?.abort();
+    return this.shutdown();
+  }
+
+  private update(status: BrowserStatus) {
+    this.state = status;
+    this.options.onChanged?.(this.status());
+  }
+
+  private start() {
+    const previous = this.installing;
+    const stopped = this.stopping;
+    const controller = new AbortController();
+    this.installation = controller;
+    this.update({ enabled: true, state: "installing", progress: 0 });
+    this.installing = (async () => {
+      try {
+        await previous;
+        await stopped;
+        controller.signal.throwIfAborted();
+        let version = "custom";
+        let executable = this.options.executable;
+        if (!executable) {
+          const installed = await installChrome(join(this.options.root, "runtime"), controller.signal, progress => {
+            if (!controller.signal.aborted) this.update({ enabled: true, state: "installing", progress });
+          });
+          executable = installed.executable;
+          version = installed.version;
+        }
+        controller.signal.throwIfAborted();
+        this.executable = executable;
+        const probe = await ChromeSession.start(executable, join(this.options.root, "probe"), this.clock);
+        try {
+          const browser = await probe.send<{ product: string }>("Browser.getVersion");
+          const testedVersion = browser.product.match(/^(?:Chrome|HeadlessChrome)\/([\d.]+)$/)?.[1];
+          if (!testedVersion || (version !== "custom" && version !== testedVersion)) {
+            throw new FactoryError("BROWSER_VERSION_MISMATCH", "Chrome 可执行程序版本与安装记录不一致");
+          }
+          controller.signal.throwIfAborted();
+          this.update({ enabled: true, state: "ready", version: testedVersion });
+        } finally {
+          await probe.close();
+        }
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        this.update({ enabled: true, state: "failed", error: error instanceof FactoryError ? error.message : "Chrome 安装或启动失败" });
+      }
+    })();
+  }
+
+  private shutdown(): Promise<void> {
+    const previous = this.stopping;
+    const profiles = Array.from(this.profiles.values());
+    this.profiles.clear();
+    this.leases.clear();
+    this.stopping = Promise.allSettled([previous, this.installing, ...profiles.map(async profile => (await profile).chrome.close())]).then(() => undefined);
+    return this.stopping;
+  }
+
+  accounts(): BrowserAccount[] {
+    return this.records.map(({ id, name }) => ({ id, name }));
+  }
+
+  hasAccount(id: string): boolean {
+    return this.records.some(account => account.id === id);
+  }
+
+  createAccount(input: { name: string; id?: string }): BrowserAccount {
+    const id = input.id ?? randomUuid();
+    const name = typeof input.name === "string" ? input.name.trim() : "";
+    if (!objectId.test(id) || !name || name.length > 120 || /[\u0000-\u001f]/.test(name)) {
+      throw new FactoryError("BROWSER_ACCOUNT_INVALID", "浏览器账号名称或标识无效");
+    }
+    const existing = this.records.find(account => account.id === id);
+    if (existing) {
+      if (existing.name !== name) throw new FactoryError("BROWSER_ACCOUNT_EXISTS", "此浏览器账号标识已存在");
+      return { id, name };
+    }
+    this.records.push({ id, name, tabs: [] });
+    try {
+      this.save();
+    } catch (error) {
+      this.records.pop();
+      throw error;
+    }
+    return { id, name };
+  }
+
+  private save() {
+    mkdirSync(this.options.root, { recursive: true, mode: 0o700 });
+    const next = join(this.options.root, "accounts-" + randomUuid() + ".json");
+    writeFileSync(next, JSON.stringify(this.records), { encoding: "utf8", mode: 0o600, flag: "wx" });
+    renameSync(next, this.registry);
+  }
+
+  private account(id: string): Account {
+    const account = this.records.find(item => item.id === id);
+    if (!account) throw new FactoryError("BROWSER_ACCOUNT_MISSING", "找不到此浏览器账号");
+    return account;
+  }
+
+  private async profile(account: Account): Promise<RunningAccount> {
+    if (!this.state.enabled) throw featureDisabled();
+    const executable = this.executable;
+    if (this.state.state !== "ready" || !executable) throw new FactoryError("BROWSER_NOT_READY", "Chrome 正在安装或尚未就绪");
+    let pending = this.profiles.get(account.id);
+    if (pending) {
+      const live = await pending;
+      if (live.chrome.alive) return live;
+      if (this.profiles.get(account.id) === pending) this.profiles.delete(account.id);
+      return this.profile(account);
+    }
+    const directory = createHash("sha256").update(account.id).digest("hex");
+    pending = ChromeSession.start(executable, join(this.options.root, "profiles", directory), this.clock).then(chrome => ({ chrome, tabs: new Map() }));
+    this.profiles.set(account.id, pending);
+    try {
+      return await pending;
+    } catch (error) {
+      if (this.profiles.get(account.id) === pending) this.profiles.delete(account.id);
+      throw error;
+    }
+  }
+
+  async tabs(accountId: string): Promise<BrowserTab[]> {
+    const account = this.account(accountId);
+    const running = await this.profile(account);
+    running.sync ??= this.listTabs(account, running).finally(() => { running.sync = undefined; });
+    return running.sync;
+  }
+
+  private async listTabs(account: Account, running: RunningAccount): Promise<BrowserTab[]> {
+    const targets = await running.chrome.targets();
+    const byTarget = new Map(Array.from(running.tabs, ([id, tab]) => [tab.targetId, id]));
+    let changed = false;
+    for (const target of targets) {
+      const openerId = target.openerId && byTarget.get(target.openerId);
+      if (!openerId || byTarget.has(target.targetId)) continue;
+      const id = randomUuid();
+      running.tabs.set(id, { targetId: target.targetId });
+      account.tabs.push({ id, url: publicAddress(target.url), openerId });
+      byTarget.set(target.targetId, id);
+      changed = true;
+    }
+    const byId = new Map(targets.map(target => [target.targetId, target]));
+    const result = account.tabs.map(slot => {
+      const live = running.tabs.get(slot.id);
+      const target = live && byId.get(live.targetId);
+      if (!target) return { ...slot, title: "" };
+      const current = publicAddress(target.url);
+      if (slot.url !== current) {
+        slot.url = current;
+        changed = true;
+      }
+      return { ...slot, title: pageTitle(target.title) };
+    });
+    if (changed) this.save();
+    return result;
+  }
+
+  async openTab(accountId: string, url?: string, tabId?: string): Promise<BrowserTab> {
+    const account = this.account(accountId);
+    const id = tabId ?? randomUuid();
+    if (!objectId.test(id)) throw new FactoryError("BROWSER_TAB_INVALID", "浏览器标签页标识无效");
+    const address = url === undefined ? undefined : browserAddress(url, this.options.allowLoopback);
+    return this.serial(accountId, id, async () => {
+      const running = await this.profile(account);
+      let slot = account.tabs.find(item => item.id === id);
+      const existing = running.tabs.get(id);
+      const target = existing && (await running.chrome.targets()).find(item => item.targetId === existing.targetId);
+      if (slot && target) return this.publicTab(slot, target);
+      const start = address ?? slot?.url ?? "about:blank";
+      const { targetId } = await running.chrome.send<{ targetId: string }>("Target.createTarget", { url: start });
+      running.tabs.set(id, { targetId });
+      if (!slot) {
+        slot = { id, url: publicAddress(start) };
+        account.tabs.push(slot);
+        this.save();
+      }
+      return { ...slot, title: "" };
+    });
+  }
+
+  async closeTab(accountId: string, tabId: string): Promise<void> {
+    const account = this.account(accountId);
+    return this.serial(accountId, tabId, async () => {
+      const running = await this.profile(account);
+      const slot = account.tabs.findIndex(tab => tab.id === tabId);
+      if (slot < 0) throw tabMissing();
+      const live = running.tabs.get(tabId);
+      if (live) await running.chrome.send("Target.closeTarget", { targetId: live.targetId }).catch(() => undefined);
+      running.tabs.delete(tabId);
+      this.leases.delete(this.key(accountId, tabId));
+      account.tabs.splice(slot, 1);
+      this.save();
+    });
+  }
+
+  private key(accountId: string, tabId: string): string {
+    return accountId + "/" + tabId;
+  }
+
+  private serial<T>(accountId: string, tabId: string, work: () => Promise<T>): Promise<T> {
+    const key = this.key(accountId, tabId);
+    const prior = this.actions.get(key);
+    const next = (prior ?? Promise.resolve()).catch(() => undefined).then(work).finally(() => {
+      if (this.actions.get(key) === next) this.actions.delete(key);
+    });
+    this.actions.set(key, next);
+    return next;
+  }
+
+  async claim(accountId: string, tabId: string, owner: BrowserOwner, takeover = false): Promise<BrowserLease> {
+    return this.serial(accountId, tabId, async () => {
+      const account = this.account(accountId);
+      if (!account.tabs.some(tab => tab.id === tabId)) throw tabMissing();
+      if (!owner.id || owner.id.length > 192 || !["human", "agent", "script"].includes(owner.kind)) throw tabBusy();
+      const origins = owner.origins?.map(origin => new URL(browserAddress(origin, this.options.allowLoopback)).origin);
+      if (owner.kind !== "human" && !origins?.length) throw new FactoryError("BROWSER_ORIGIN_REQUIRED", "网页任务缺少已授权站点");
+      const key = this.key(accountId, tabId);
+      const current = this.leases.get(key);
+      const sameOwner = current?.owner.kind === owner.kind && current.owner.id === owner.id
+        && JSON.stringify(current.owner.origins) === JSON.stringify(origins);
+      const now = this.clock.now().getTime();
+      if (current && !sameOwner && current.expiresAt > now && (!takeover || owner.kind !== "human" || current.owner.kind === "human")) {
+        throw tabBusy();
+      }
+      const lease = { token: sameOwner && current ? current.token : randomUuid(), owner: { ...owner, origins }, expiresAt: now + leaseDuration };
+      this.leases.set(key, lease);
+      return structuredClone(lease);
+    });
+  }
+
+  release(accountId: string, tabId: string, token: string): boolean {
+    const key = this.key(accountId, tabId);
+    if (this.leases.get(key)?.token !== token) return false;
+    this.leases.delete(key);
+    return true;
+  }
+
+  private lease(accountId: string, tabId: string, token: string): BrowserLease {
+    const lease = this.leases.get(this.key(accountId, tabId));
+    const now = this.clock.now().getTime();
+    if (!lease || lease.token !== token || lease.expiresAt <= now) throw tabBusy();
+    lease.expiresAt = now + leaseDuration;
+    return lease;
+  }
+
+  private async target(accountId: string, tabId: string) {
+    const account = this.account(accountId);
+    const slot = account.tabs.find(tab => tab.id === tabId);
+    if (!slot) throw tabMissing();
+    const running = await this.profile(account);
+    const live = running.tabs.get(tabId);
+    if (!live) throw tabMissing();
+    const info = (await running.chrome.targets()).find(target => target.targetId === live.targetId);
+    if (!info) throw tabMissing();
+    if (!live.sessionId) {
+      live.sessionId = (await running.chrome.send<{ sessionId: string }>("Target.attachToTarget", { targetId: live.targetId, flatten: true })).sessionId;
+    }
+    return { chrome: running.chrome, sessionId: live.sessionId, info, slot };
+  }
+
+  async incarnation(accountId: string, tabId: string): Promise<string> {
+    return (await this.target(accountId, tabId)).info.targetId;
+  }
+
+  async capture(accountId: string, tabId: string): Promise<{ bytes: Uint8Array; width: number; height: number }> {
+    return this.serial(accountId, tabId, async () => {
+      const { chrome, sessionId } = await this.target(accountId, tabId);
+      const layout = await chrome.send<{ cssVisualViewport: { clientWidth: number; clientHeight: number } }>("Page.getLayoutMetrics", {}, sessionId);
+      const { data } = await chrome.send<{ data: string }>("Page.captureScreenshot", { format: "jpeg", quality: 72, captureBeyondViewport: false }, sessionId);
+      return { bytes: Buffer.from(data, "base64"), width: layout.cssVisualViewport.clientWidth, height: layout.cssVisualViewport.clientHeight };
+    });
+  }
+
+  async observe(accountId: string, tabId: string, condition?: BrowserCondition, access?: Scope): Promise<BrowserTab & { matches?: boolean }> {
+    return this.serial(accountId, tabId, async () => {
+      const { chrome, sessionId, info, slot } = await this.target(accountId, tabId);
+      if (access) checkOrigin(info.url, access.origins, true);
+      const tab = this.publicTab(slot, info);
+      if (tab.url !== "about:blank" && tab.url !== slot.url) {
+        slot.url = tab.url;
+        this.save();
+      }
+      if (!condition) return tab;
+      if (!info.url.startsWith(condition.origin + "/")) return { ...tab, matches: false };
+      const observed = await browserPageAction(chrome, sessionId, { type: "probe", condition }, [condition.origin]);
+      return { ...tab, matches: observed.matches === true };
+    });
+  }
+
+  private publicTab(slot: TabSlot, info: ChromeTarget): BrowserTab {
+    return { id: slot.id, openerId: slot.openerId, url: publicAddress(info.url), title: pageTitle(info.title) };
+  }
+
+  async input(accountId: string, tabId: string, token: string, input: BrowserInput): Promise<void> {
+    return this.serial(accountId, tabId, async () => {
+      if (this.lease(accountId, tabId, token).owner.kind !== "human") throw tabBusy();
+      const { chrome, sessionId } = await this.target(accountId, tabId);
+      await browserInput(chrome, sessionId, input);
+    });
+  }
+
+  async navigate(accountId: string, tabId: string, url: string, token: string): Promise<BrowserActionResult> {
+    return this.perform(accountId, tabId, token, { type: "navigate", url });
+  }
+
+  async perform(accountId: string, tabId: string, token: string, action: BrowserAction): Promise<BrowserActionResult> {
+    const execute = () => this.serial(accountId, tabId, async () => {
+      const lease = this.lease(accountId, tabId, token);
+      const origins = lease.owner.kind === "human" ? undefined : lease.owner.origins;
+      const address = action.type === "navigate" ? browserAddress(action.url, this.options.allowLoopback) : undefined;
+      if (address && origins) checkOrigin(address, origins);
+      const { chrome, sessionId, info, slot } = await this.target(accountId, tabId);
+      if (origins) checkOrigin(info.url, origins, action.type === "navigate" || action.type === "waitFor");
+      if (action.type === "navigate") {
+        if (!address) throw new FactoryError("BROWSER_INPUT_INVALID", "浏览器网址格式无效");
+        const response = await chrome.send<{ errorText?: string }>("Page.navigate", { url: address }, sessionId);
+        if (response.errorText && response.errorText !== "net::ERR_ABORTED") throw new FactoryError("BROWSER_NAVIGATION_FAILED", "Chrome 无法打开此页面");
+        slot.url = publicAddress(address);
+        this.save();
+        return { url: slot.url, title: "" };
+      }
+      const response = await browserPageAction(chrome, sessionId, action, origins);
+      return { ...response, url: publicAddress(response.url) };
+    });
+    if (action.type !== "waitFor") return execute();
+    const milliseconds = typeof action.timeoutMs === "number" && Number.isFinite(action.timeoutMs) ? Math.max(0, Math.min(30_000, action.timeoutMs)) : 5_000;
+    const deadline = this.clock.monotonic() + milliseconds / 1000;
+    do {
+      const result = await execute();
+      if (result.matches) return result;
+      await this.clock.sleep(0.15);
+    } while (this.clock.monotonic() < deadline);
+    throw new FactoryError("BROWSER_ELEMENT_TIMEOUT", "等待网页元素超时");
+  }
+}

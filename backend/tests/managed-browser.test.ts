@@ -1,0 +1,103 @@
+import { expect, test } from "bun:test";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pause } from "../src/chrome-session";
+import { ManagedBrowser } from "../src/managed-browser";
+import { browserAddress } from "../src/managed-browser-page";
+
+test("managed Chrome starts disabled and saves distinct named accounts", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-browser-state-"));
+  const browser = new ManagedBrowser({ root });
+  try {
+    expect(browser.status()).toEqual({ enabled: false, state: "disabled" });
+    expect(browser.createAccount({ id: "account:one", name: "账号一" })).toEqual({ id: "account:one", name: "账号一" });
+    expect(browser.createAccount({ id: "account:two", name: "账号二" })).toEqual({ id: "account:two", name: "账号二" });
+    expect(new ManagedBrowser({ root }).accounts()).toEqual(browser.accounts());
+    expect(() => browser.createAccount({ id: "../escaped", name: "无效" })).toThrow();
+    expect(() => browserAddress("file:///C:/Windows/System32")).toThrow();
+    expect(() => browserAddress("https://user:password@example.com/")).toThrow();
+    expect(() => browserAddress("http://localhost:3000/")).toThrow();
+  } finally {
+    await browser.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+const installedChrome = process.env.MAO_TEST_CHROME;
+if (installedChrome && existsSync(installedChrome)) {
+  test("real Chrome projects a shared login tab, isolates profiles and fences prior input owners", { timeout: 35_000 }, async () => {
+    const root = mkdtempSync(join(tmpdir(), "mao-browser-real-"));
+    const settings = { root, executable: installedChrome, allowLoopback: true };
+    let browser = new ManagedBrowser(settings);
+    const site = Bun.serve({
+      port: 0, hostname: "127.0.0.1",
+      fetch(request) {
+        const path = new URL(request.url).pathname;
+        if (path === "/login") return html(`<title>工厂演示登录</title>
+          <label for="account">账号</label><input id="account" name="account">
+          <button id="login" onclick="document.cookie='active=1; Max-Age=3600; Path=/';location.href='/dashboard?authorization=example'">登录</button>
+          <button id="child" onclick="window.open('/popup','demo')">弹窗</button>`);
+        if (path === "/popup") return html('<p id="popup">授权页面</p>');
+        const signedIn = request.headers.get("cookie")?.includes("active=1");
+        return html(signedIn ? '<p id="signedIn">已登录</p>' : '<p id="signedOut">未登录</p>');
+      },
+    });
+    const origin = site.url.origin;
+    const url = origin + "/login";
+    try {
+      await enable(browser);
+      const a = browser.createAccount({ name: "账号一" });
+      const b = browser.createAccount({ name: "账号二" });
+      const tab = await browser.openTab(a.id, url, "login-slot");
+      const owner = { kind: "agent" as const, id: "operator", origins: [origin] };
+      const agent = await browser.claim(a.id, tab.id, owner);
+      expect((await browser.perform(a.id, tab.id, agent.token, { type: "waitFor", selector: "#account" })).matches).toBe(true);
+      expect((await browser.perform(a.id, tab.id, agent.token, { type: "snapshot" })).elements).toContainEqual({ tag: "button", label: "登录", selector: "#login" });
+      await browser.perform(a.id, tab.id, agent.token, { type: "click", selector: "#child" });
+      const children = await browser.tabs(a.id);
+      expect(children.some(child => child.openerId === tab.id)).toBe(true);
+
+      const human = await browser.claim(a.id, tab.id, { kind: "human", id: "browser-view" }, true);
+      await expect(browser.perform(a.id, tab.id, agent.token, { type: "snapshot" })).rejects.toMatchObject({ code: "BROWSER_TAB_BUSY" });
+      await browser.perform(a.id, tab.id, human.token, { type: "press", key: "Tab", selector: "#child" });
+      await browser.perform(a.id, tab.id, human.token, { type: "fill", selector: "#account", text: "账号一" });
+      await browser.input(a.id, tab.id, human.token, { type: "text", text: "同一个页面" });
+      expect((await browser.capture(a.id, tab.id)).bytes.slice(0, 2)).toEqual(Uint8Array.of(255, 216));
+      await browser.perform(a.id, tab.id, human.token, { type: "click", selector: "#login" });
+      browser.release(a.id, tab.id, human.token);
+
+      const resumed = await browser.claim(a.id, tab.id, owner);
+      expect((await browser.perform(a.id, tab.id, resumed.token, { type: "waitFor", selector: "#signedIn" })).matches).toBe(true);
+      const status = await browser.observe(a.id, tab.id, { origin, pathPrefix: "/dashboard", selector: "#signedIn", text: "已登录" });
+      expect(status).toMatchObject({ url: origin + "/dashboard", matches: true });
+      await expect(browser.perform(a.id, tab.id, resumed.token, { type: "navigate", url: "https://example.com/" })).rejects.toMatchObject({ code: "BROWSER_ORIGIN_NOT_GRANTED" });
+
+      const unrelated = await browser.openTab(b.id, origin + "/dashboard");
+      const other = await browser.claim(b.id, unrelated.id, owner);
+      expect((await browser.perform(b.id, unrelated.id, other.token, { type: "waitFor", selector: "#signedOut" })).matches).toBe(true);
+
+      await browser.close();
+      browser = new ManagedBrowser(settings);
+      await enable(browser);
+      const restored = await browser.openTab(a.id, undefined, tab.id);
+      expect(restored.id).toBe(tab.id);
+      const renewed = await browser.claim(a.id, tab.id, owner);
+      expect((await browser.perform(a.id, tab.id, renewed.token, { type: "waitFor", selector: "#signedIn" })).matches).toBe(true);
+    } finally {
+      await browser.close();
+      site.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
+
+async function enable(browser: ManagedBrowser) {
+  browser.setEnabled(true);
+  for (let attempt = 0; attempt < 150 && browser.status().state === "installing"; attempt += 1) await pause(50);
+  expect(browser.status()).toMatchObject({ enabled: true, state: "ready" });
+}
+
+function html(body: string) {
+  return new Response(body, { headers: { "content-type": "text/html; charset=utf-8" } });
+}

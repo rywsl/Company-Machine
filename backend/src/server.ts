@@ -1,4 +1,7 @@
 import { pendingActions as selectPendingActions, secretRequestState } from "./pending-actions";
+import { ManagedBrowser } from "./managed-browser";
+import { BrowserWorkbench, browserCallbackPath } from "./browser-workbench";
+import { browserMailboxInbox } from "./foreman-mailbox";
 import { webStaticResponse } from "./web-static";
 import { readRunWorkLog, workLogBefore } from "./run-work-log";
 import { EventBus } from "./event-bus";
@@ -372,6 +375,7 @@ function runtimeDependency(health: RuntimeHealth, provider = "podman", checking 
 }
 
 interface BackendAppOptions {
+  browser?: { executable?: string; allowLoopback?: boolean };
   dbPath?: string;
   legacyPath?: string;
   runtime?: RuntimeProbe | ContainerProvider;
@@ -421,6 +425,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       secret: new LocalSecretProvider(vault),
     });
   }
+  const managedBrowser = new ManagedBrowser({ root: join(storageRoot, "browser"), ...options.browser });
+  const browserWorkbench = new BrowserWorkbench(managedBrowser, store, storage.secret, id => dispatchOperatorRun(id), { publicOrigin: process.env.MAO_PUBLIC_ORIGIN, localTest: options.browser?.allowLoopback });
   const events = new EventBus(store);
   const deliveries = new DeliveryWebhookManager(store, events, storage?.secret ?? new LocalSecretProvider(vault), globalThis.fetch, store.clock);
   const runtimeRevisions = new RuntimeRevisionStore(store);
@@ -557,7 +563,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   let archiveApp: Promise<import("./async-server").AsyncBusinessApp> | undefined;
   const archiveRequest = (request: Request) => {
     archiveApp ??= import("./async-server").then(({ createAsyncApp }) => createAsyncApp({
-      root: storageRoot,
+      root: storageRoot, browserOwner: { managedBrowser, workbench: browserWorkbench },
       env: { ...process.env, FACTORY_DB_PATH: databasePath(store.dbPath), MAO_SQLITE_DSN: "sqlite://" + databasePath(store.dbPath) },
       blob: storage.blob, secret: storage.secret, kms: storage.kms, runtime: "buildRunArgv" in runtime ? runtime as ContainerProvider : undefined,
       cwd: options.operator?.cwd, spawn: options.operator?.spawn, acpSpawn: options.operator?.acpSpawn,
@@ -1083,25 +1089,31 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   };
   const handleRequest = async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
+    if (url.pathname === browserCallbackPath) return browserWorkbench.callback(request);
     if (archiveRoutesAvailable && isArchiveRoute(url.pathname)) return archiveRequest(request);
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: { ...defaultHeaders(), "access-control-allow-methods": "GET,POST,PUT,OPTIONS", "access-control-allow-headers": "authorization,content-type,last-event-id,x-mao-csrf" } });
     const factoryLinksPath = url.pathname === "/api/v1/factory/links" || url.pathname === "/api/v1/factory/links/disconnect";
     const authoredMachinePath = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/machines\/authored$/);
     const developerOperatorPath = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/operators\/developer$/);
     const trustedMailbox = foremanMailboxRequests.has(request)
-      && (factoryLinksPath || authoredMachinePath || developerOperatorPath || foremanMailboxRunSystems(request) !== undefined || foremanMailboxPermissionGrantScope(request) !== undefined
+      && (browserMailboxInbox(request) || factoryLinksPath || authoredMachinePath || developerOperatorPath || foremanMailboxRunSystems(request) !== undefined || foremanMailboxPermissionGrantScope(request) !== undefined
         || foremanMailboxPermissionResponseInbox(request) !== undefined || foremanMailboxResourceScope(request) !== undefined);
     const principal: AuthPrincipal | undefined = trustedMailbox ? { role: "admin", scoped: false } : authenticateRequest(request);
     const publicIngress = request.method === "POST" && (url.pathname.startsWith("/api/v1/in/") || url.pathname.startsWith("/api/async/in/"));
     if (url.pathname.startsWith("/api/") && !publicIngress && !trustedMailbox && (!principal || !authorizedRequest(request))) return response({ code: "AUTH_REQUIRED", message: "需要本地身份或 Bearer token" }, 401);
     if (/^\/api\/v1\/factory\/resources(?:\/(?:resolve|bind|revoke))?$/.test(url.pathname)) {
       if (!trustedMailbox && principal?.role !== "admin") return response({ code: "FORBIDDEN_ROLE" }, 403);
-      return businessResourceRoutes(request, { store, secretProvider: storage.secret.kind, readSecret: (ref) => storage.secret.get(ref), dispatch: dispatchOperatorRun, ...foremanMailboxResourceScope(request) });
+      return businessResourceRoutes(request, { store, browserAccounts: () => managedBrowser.accounts(), secretProvider: storage.secret.kind, readSecret: (ref) => storage.secret.get(ref), dispatch: dispatchOperatorRun, ...foremanMailboxResourceScope(request) });
     }
     const deploymentSecretDenied = (ref: string) => (foremanMailboxRequests.has(request) || (principal?.scoped && principal.role !== "admin"))
       && isDeploymentVaultReference(ref, storage.secret.kind)
       ? response({ code: "FORBIDDEN_SECRET_NAMESPACE", message: "只有管理员可以管理部署保留的密钥引用" }, 403)
       : undefined;
+    if (url.pathname.startsWith("/api/v1/browser/")) {
+      const inboxId = browserMailboxInbox(request);
+      return browserWorkbench.handle(request, { admin: principal?.role === "admin", mailbox: Boolean(inboxId), inboxId,
+        canProject: id => Boolean(principal && canAccessProject(principal, store, id)) });
+    }
     if (publicIngress) {
       const prefix = url.pathname.startsWith("/api/async/in/") ? "/api/async/in/" : "/api/v1/in/";
       const routeName = decodeURIComponent(url.pathname.slice(prefix.length));
@@ -3237,6 +3249,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     if (stopStarted) return;
     stopStarted = true;
     stopped = true;
+    void browserWorkbench.close().catch(() => undefined);
     clearTimeout(imageRetry);
     eventStreams.abort();
     for (const job of verificationJobs.values()) job.abort();
@@ -3250,7 +3263,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   };
   const shutdown = () => stopPromise ??= (async () => {
     beginStop();
-    await Promise.allSettled([foreman.close(), operator.close(), machineExecutor.close(), archiveApp?.then((app) => app.shutdown()), ...activeKernelMachines.values(), ...activeFactoryContinuations.values()]);
+    await Promise.allSettled([browserWorkbench.close(), foreman.close(), operator.close(), machineExecutor.close(), archiveApp?.then((app) => app.shutdown()), ...activeKernelMachines.values(), ...activeFactoryContinuations.values()]);
     for (const context of activeKernelContexts.values()) context.close();
     activeKernelContexts.clear();
     storage.state.close();

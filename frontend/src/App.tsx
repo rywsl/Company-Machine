@@ -63,6 +63,7 @@ import { ForemanResizeHandle } from "./components/ForemanResizeHandle";
 import { ActionCardModal } from "./components/ActionCardModal";
 import { PassiveActionCard, PassiveSecretRequestCard } from "./components/PassiveActionCard";
 import { AskForemanButton } from "./components/ReferenceChipBar";
+import { BrowserNavigation, ChromeWorkbench, MonitorIcon } from "./components/BrowserWorkbench";
 import { SettingsPage } from "./components/SettingsPage";
 import { ReadonlyMonacoEditor } from "./components/ReadonlyMonacoEditor";
 import { WorkareaIntegrations } from "./components/WorkareaIntegrations";
@@ -381,8 +382,9 @@ function Sidebar({
   );
 }
 
-function TopActions({ theme, pendingCount, foremanOpen, onToggleTheme, onToggleForeman }: { theme: ThemeMode; pendingCount: number; foremanOpen: boolean; onToggleTheme: () => void; onToggleForeman: () => void }): ReactElement {
+function TopActions({ theme, openBrowser, browserActive, pendingCount, foremanOpen, onToggleTheme, onToggleForeman }: { openBrowser:()=>void; browserActive:boolean; theme: ThemeMode; pendingCount: number; foremanOpen: boolean; onToggleTheme: () => void; onToggleForeman: () => void }): ReactElement {
   return <div className="top-actions" aria-label="全局操作">
+    <button type="button" className={`top-action-icon ${browserActive?"active":""}`} aria-label="打开浏览器工作台" title="浏览器工作台" onClick={openBrowser}><MonitorIcon/></button>
     <button type="button" className={`top-action-icon ${foremanOpen ? "active" : ""}`} onClick={onToggleForeman} aria-label="打开厂长副驾" title="打开厂长副驾（Ctrl+J）">
       <span className="top-action-symbol">✦</span>{pendingCount > 0 && <em>{pendingCount}</em>}
     </button>
@@ -4401,6 +4403,8 @@ export function App(): ReactElement {
     initialLayout.current.maoTop ?? Math.max(70, window.innerHeight - 82),
   );
   const [foremanOpen, setForemanOpen] = useState(false);
+  const [browserAuthorization,setBrowserAuthorization] = useState<string>();
+  const priorPage = useRef<Page>("dashboard");
   const [talk, setTalk] = useState<TalkMessage[]>([]);
   const [references, setReferences] = useState<ContextReference[]>([]);
   const [settingsSection, setSettingsSection] = useState<string>();
@@ -5176,8 +5180,14 @@ export function App(): ReactElement {
   const pendingActionCount = pendingActions(bootstrap?.human_action_cards ?? [], bootstrap?.secrets ?? []).count;
   const activeActionCard = bootstrap?.human_action_cards?.find((card) => card.id === activeActionCardId && (card.status === "open" || card.status === "claimed"));
 
+  const openBrowser = (id?:string) => {
+    if (page !== "browser") priorPage.current = page;
+    setBrowserAuthorization(id); setPage("browser"); setForemanOpen(false);
+    if (activeActionCardId) dismissedActionCards.current.add(activeActionCardId);
+    setActiveActionCardId(null);
+  };
   return (
-    <div className={`app-shell dock-${sidebarDock} theme-${theme} ${sidebarOpen ? "sidebar-open" : ""}`}>
+    <BrowserNavigation.Provider value={openBrowser}><div className={`app-shell dock-${sidebarDock} theme-${theme} ${sidebarOpen ? "sidebar-open" : ""}`}>
       {error && <ErrorBanner message={error} onDismiss={() => setError("")} />}
       <Sidebar
         open={sidebarOpen}
@@ -5208,6 +5218,7 @@ export function App(): ReactElement {
         />
       )}
       <TopActions
+        openBrowser={() => { if (page === "browser") navigate(priorPage.current); else openBrowser(); }} browserActive={page === "browser"}
         theme={theme}
         pendingCount={pendingActionCount}
         foremanOpen={foremanOpen}
@@ -5215,6 +5226,7 @@ export function App(): ReactElement {
         onToggleForeman={() => setForemanOpen((value) => !value)}
       />
       <main className={`app-main ${page === "compose" ? "app-main-compose" : ""}`}>
+        {page === "browser" && <ChromeWorkbench key={browserAuthorization} authorizationId={browserAuthorization} onClose={()=>navigate(priorPage.current)} />}
         {page === "compose" && scope === "workarea" && activeGraph && workareaLoadError && (
           <ErrorBanner message={workareaLoadError} onDismiss={() => setWorkareaLoadError("")} />
         )}
@@ -5476,6 +5488,6 @@ export function App(): ReactElement {
           onSaved={retry}
         />
       )}
-    </div>
+    </div></BrowserNavigation.Provider>
   );
 }
