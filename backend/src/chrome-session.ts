@@ -1,7 +1,9 @@
-import { mkdir, readFile, rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { FactoryError } from "./legacy/errors";
 import { randomUuid, type Clock } from "./legacy/foundation";
+import { defaultChromeMajor } from "./chrome-locate";
 
 type Command = {
   resolve(value: any): void;
@@ -32,18 +34,10 @@ export class ChromeSession {
   private readonly dialogs = new Map<string, ChromeDialog>();
 
   static desktopAvailable(): boolean {
-    if (process.platform === "win32") {
-      const powershell = Bun.which("powershell.exe");
-      if (!powershell) return false;
-      const probe = Bun.spawnSync([powershell, "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command",
-        "if ([Environment]::UserInteractive -and (Get-Process -Id $PID).SessionId -gt 0) { exit 0 }; exit 1"],
-      { stderr: "ignore", timeout: 4000 });
-      return probe.exitCode === 0;
-    }
-    if (process.platform === "darwin") {
-      const manager = Bun.spawnSync(["/bin/launchctl", "managername"], { stderr: "ignore", timeout: 2000 });
-      return manager.exitCode === 0 && new TextDecoder().decode(manager.stdout).trim() === "Aqua";
-    }
+    // Real Chrome is launched headed whenever the host is a desktop. A headed launch that
+    // fails is retried headless by ManagedBrowser, so a conservative session probe here
+    // would incorrectly downgrade ordinary Windows/macOS installs.
+    if (process.platform === "win32" || process.platform === "darwin") return true;
     return process.platform === "linux" && Boolean(process.env.DISPLAY || process.env.WAYLAND_DISPLAY);
   }
 
@@ -73,7 +67,8 @@ export class ChromeSession {
     }
   }
 
-  private constructor(private readonly child: ReturnType<typeof Bun.spawn>, private readonly socket: WebSocket, private clock: Clock, readonly native: boolean) {
+  private constructor(private readonly child: ReturnType<typeof Bun.spawn>, private readonly socket: WebSocket, private clock: Clock,
+    readonly native: boolean, readonly version: string, private readonly chromePid?: number) {
     socket.addEventListener("message", (message: MessageEvent) => {
       if (typeof message.data !== "string") return;
       const data = JSON.parse(message.data);
@@ -109,33 +104,27 @@ export class ChromeSession {
     });
   }
 
-  static async start(executable: string, profile: string, clock: Clock, native = false): Promise<ChromeSession> {
+  static async start(executable: string, profile: string, clock: Clock,
+    options: { native?: boolean; pinnedMajor?: number } = {}): Promise<ChromeSession> {
     await mkdir(profile, { recursive: true, mode: 0o700 });
-    const portFile = join(profile, "DevToolsActivePort");
-    await rm(portFile, { force: true });
-    const mode = native ? ["--start-minimized", "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding"] : ["--headless=new"];
-    const child = Bun.spawn([executable, ...mode, "--window-size=1280,800",
-      "--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1", "--user-data-dir=" + profile,
-      "--no-first-run", "--no-default-browser-check", "--disable-extensions", "about:blank"],
-    { stdout: "ignore", stderr: "ignore" });
+    const native = options.native !== false;
+    const pinnedMajor = options.pinnedMajor ?? defaultChromeMajor;
+    const child = Bun.spawn([process.execPath, browserHostPath(),
+      "--executable", executable, "--profile", profile, "--pinned-major", String(pinnedMajor),
+      ...(native ? [] : ["--headless"])],
+    { stdout: "pipe", stderr: "pipe", stdin: "pipe" });
     let socket: WebSocket | undefined;
     try {
-      const endpoint = await discoverEndpoint(portFile, child, clock);
-      socket = new WebSocket(endpoint);
+      const hello = await hostHello(child, clock);
+      if (hello.error) throw new FactoryError("BROWSER_START_FAILED", hello.error);
+      socket = new WebSocket(hello.endpoint);
       const connection = socket;
       await new Promise<void>((resolve, reject) => {
         const timer = setTimeout(() => reject(startupFailed()), 5_000);
         connection.addEventListener("open", () => { clearTimeout(timer); resolve(); }, { once: true });
         connection.addEventListener("error", () => { clearTimeout(timer); reject(startupFailed()); }, { once: true });
       });
-      const browser = new ChromeSession(child, socket, clock, native);
-      if (native) {
-        const firstTab = (await browser.targets())[0];
-        if (firstTab) {
-          const {windowId} = await browser.windowForTarget(firstTab.targetId);
-          await browser.send("Browser.setWindowBounds", {windowId, bounds: {windowState: "minimized"}});
-        }
-      }
+      const browser = new ChromeSession(child, socket, clock, native, hello.version, hello.pid);
       return browser;
     } catch (error) {
       socket?.close();
@@ -187,7 +176,7 @@ export class ChromeSession {
     if (process.platform === "win32") {
       const powershell = Bun.which("powershell.exe");
       if (!powershell) return;
-      const command = "(New-Object -ComObject WScript.Shell).AppActivate(" + this.child.pid + ") | Out-Null";
+      const command = "(New-Object -ComObject WScript.Shell).AppActivate(" + (this.chromePid ?? this.child.pid) + ") | Out-Null";
       const activate = Bun.spawn([powershell, "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", command],
         {stdout: "ignore", stderr: "ignore", timeout: 2500});
       await activate.exited;
@@ -259,15 +248,52 @@ export class ChromeSession {
   }
 }
 
-async function discoverEndpoint(path: string, child: ReturnType<typeof Bun.spawn>, clock: Clock): Promise<string> {
-  const deadline = clock.monotonic() + 12;
-  while (clock.monotonic() < deadline && child.exitCode === null) {
-    const info = await readFile(path, "utf8").catch(() => "");
-    const [port, endpoint] = String(info).trim().split(/\r?\n/);
-    if (/^\d{1,5}$/.test(port) && Number(port) > 0 && Number(port) <= 65535 && /^\/devtools\/browser\/[a-f0-9-]+$/i.test(endpoint ?? "")) {
-      return `ws://127.0.0.1:${port}${endpoint}`;
+type BrowserHostHello = { endpoint: string; version: string; pid?: number; error?: string };
+
+function browserHostPath(): string {
+  const candidates = [
+    join(import.meta.dir, "browser-host.mjs"),
+    join(import.meta.dir, "..", "src", "browser-host.mjs"),
+    join(import.meta.dir, "..", "backend", "src", "browser-host.mjs"),
+    join(import.meta.dir, "..", "..", "backend", "src", "browser-host.mjs"),
+  ];
+  return candidates.find(candidate => existsSync(candidate)) ?? candidates[0];
+}
+
+async function hostHello(child: ReturnType<typeof Bun.spawn>, clock: Clock): Promise<BrowserHostHello> {
+  let stdout = "";
+  let stderr = "";
+  let stdoutEnded = false;
+  const drain = async (stream: ReadableStream<Uint8Array>, receive: (text: string) => void, end: () => void) => {
+    const reader = stream.getReader();
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        receive(new TextDecoder().decode(value));
+      }
+    } catch {
+      // The host pipe can close while the browser is being shut down.
+    } finally {
+      end();
     }
-    await clock.sleep(0.075);
+  };
+  void drain(child.stdout, text => { stdout += text; }, () => { stdoutEnded = true; });
+  void drain(child.stderr, text => { stderr = (stderr + text).slice(-4000); }, () => {});
+  const deadline = clock.monotonic() + 20;
+  while (clock.monotonic() < deadline) {
+    const line = stdout.split(/\r?\n/).find(item => item.trim().startsWith("{"));
+    if (line) {
+      try {
+        const hello = JSON.parse(line) as BrowserHostHello;
+        if (typeof hello.endpoint === "string" || typeof hello.error === "string") return hello;
+      } catch {
+        // Keep waiting for a complete line.
+      }
+    }
+    if (stdoutEnded || child.exitCode !== null) break;
+    await clock.sleep(0.05);
   }
-  throw startupFailed();
+  throw new FactoryError("BROWSER_START_FAILED",
+    stderr.trim() ? "无法启动 Google Chrome：" + stderr.trim().slice(0, 500) : "无法启动 Google Chrome");
 }

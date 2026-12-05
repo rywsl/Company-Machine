@@ -137,8 +137,14 @@ declare const Bun: {
   YAML: { parse(source: string): unknown; stringify(value: unknown): string };
   spawnSync(argv: string[], options?: { cwd?: string; stdout?: "pipe" | "inherit"; stderr?: "pipe" | "inherit" | "ignore";
     env?: Record<string, string | undefined>; timeout?: number }): { exitCode: number; stdout: Uint8Array; stderr: Uint8Array };
-  spawn(argv: string[], options: { cwd?: string; env?: Record<string, string | undefined>; stdout: "pipe" | "ignore"; stderr: "ignore"; timeout?: number }): {
-    stdout: ReadableStream<Uint8Array>; pid: number; exitCode: number | null; exited: Promise<number>; kill(): void;
+  spawn(argv: string[], options: {
+    cwd?: string; env?: Record<string, string | undefined>;
+    stdout?: "pipe" | "ignore" | "inherit"; stderr?: "pipe" | "ignore" | "inherit"; stdin?: "pipe" | "ignore" | "inherit";
+    timeout?: number;
+  }): {
+    stdout: ReadableStream<Uint8Array>; stderr: ReadableStream<Uint8Array>;
+    stdin?: { write(value: string | Uint8Array): number; end(): void };
+    pid: number; exitCode: number | null; exited: Promise<number>; kill(): void;
   };
   serve(options: { port: number; hostname?: string; websocket?: typeof import("./src/browser-socket").viewerWebSocket;
     fetch: (request: Request, server: import("./src/browser-socket").UpgradeServer & { timeout(request: Request, seconds: number): void }) => Response | undefined | Promise<Response | undefined> }): { url: URL; port: number; stop(closeActiveConnections?:boolean): Promise<void> };

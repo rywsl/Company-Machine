@@ -1,0 +1,53 @@
+import puppeteer from "rebrowser-puppeteer-core";
+
+const args = new Map();
+for (let index = 2; index < process.argv.length; index += 2) {
+  args.set(process.argv[index], process.argv[index + 1]);
+}
+const executable = args.get("--executable");
+const profile = args.get("--profile");
+const pinnedMajor = Number.parseInt(args.get("--pinned-major") ?? "", 10);
+const headless = process.argv.includes("--headless");
+
+function fail(message) {
+  console.log(JSON.stringify({ error: message }));
+  process.exit(1);
+}
+
+if (!executable || !profile || !Number.isSafeInteger(pinnedMajor) || pinnedMajor < 1) {
+  fail("浏览器宿主参数不完整");
+}
+if (!process.versions?.bun) {
+  fail("浏览器宿主必须由 Bun 运行");
+}
+
+let browser;
+try {
+  browser = await puppeteer.launch({
+    executablePath: executable,
+    userDataDir: profile,
+    headless: headless ? true : false,
+    defaultViewport: null,
+    args: ["--window-size=1280,800", "--no-first-run", "--no-default-browser-check"],
+  });
+  const version = await browser.version();
+  const major = Number.parseInt(version.match(/^(?:Chrome|HeadlessChrome)\/(\d+)/)?.[1] ?? "", 10);
+  if (major !== pinnedMajor) {
+    try { await browser.close(); } catch {}
+    fail("需要已安装的 Google Chrome " + pinnedMajor + "，当前为 " + version);
+  }
+  console.log(JSON.stringify({ endpoint: browser.wsEndpoint(), version, pid: browser.process()?.pid ?? null }));
+} catch (error) {
+  fail(error instanceof Error ? error.message : "无法启动 Google Chrome");
+}
+
+const shutdown = async () => {
+  try { await browser?.close(); } catch {}
+  process.exit(0);
+};
+process.on("SIGTERM", shutdown);
+process.on("SIGINT", shutdown);
+process.stdin.resume();
+process.stdin.on("end", shutdown);
+browser.on("disconnected", () => process.exit(0));
+setInterval(() => {}, 1 << 30);
