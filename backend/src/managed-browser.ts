@@ -173,15 +173,10 @@ export class ManagedBrowser {
         if (this.state.state === "installing") this.update({ enabled: true, state: "starting" });
         this.executable = executable;
         this.chromeMajor = pinnedMajor;
-        const native = this.desktopAvailable ??= ChromeSession.desktopAvailable();
-        const probeDirectory = join(this.options.root, "probe");
-        const probeFor = (headed: boolean) => ChromeSession.start(executable, probeDirectory, this.clock, {
-          native: headed, pinnedMajor,
-        });
-        const probe = await probeFor(native).catch(error => {
-          if (!native) throw error;
-          this.desktopAvailable = false;
-          return probeFor(false);
+        // The version probe must never flash a desktop window. Ordinary browsing is
+        // headless; only an explicit authorization handoff gets a headed profile.
+        const probe = await ChromeSession.start(executable, join(this.options.root, "probe"), this.clock, {
+          native: false, pinnedMajor,
         });
         try {
           const version = chromeFullVersion(probe.version, pinnedMajor);
@@ -270,7 +265,9 @@ export class ManagedBrowser {
     }
     const directory = createHash("sha256").update(account.id).digest("hex");
     const directoryPath = join(this.options.root, "profiles", directory);
-    const native = this.desktopAvailable ??= ChromeSession.desktopAvailable();
+    const authorized = this.authorizationProfiles.has(account.id);
+    if (authorized) this.desktopAvailable ??= ChromeSession.desktopAvailable();
+    const native = authorized && this.desktopAvailable === true;
     const start = () => ChromeSession.start(executable, directoryPath, this.clock, {
       native, pinnedMajor: this.chromeMajor,
     }).catch(error => {

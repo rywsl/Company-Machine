@@ -53,7 +53,7 @@ The built-in browser prefers an installed, pinned **Google Chrome** and never do
 - Set `MAO_CHROME_EXECUTABLE` to a fixed Google Chrome binary in the image or a bind-mounted host installation, and `MAO_CHROME_MAJOR` to the expected major version (default `158`). The control plane validates the actual version and reports a clear error when it differs.
 - Without a configured installation, the existing installer downloads Chrome for Testing and keeps the install progress in the browser settings. The GeoIP lookup selects `https://cdn.npmmirror.com/binaries/chrome-for-testing` for mainland China and `https://storage.googleapis.com/chrome-for-testing-public` elsewhere. Override with `MAO_CHROME_DOWNLOAD_MIRROR`; pin a version with `MAO_CHROME_CFT_VERSION`, or force the region with `MAO_GEOIP_COUNTRY`.
 - `rebrowser-puppeteer-core` is a browser-control dependency only; it does not download a browser. The browser host runs on Bun, not Node.
-- Headed Chrome needs a desktop display and is the mode used for the normal-browser fingerprint. Containers without a display fall back to headless Chrome so the workbench, login observation and web Machines keep working; use a display or Xvfb when the headed acceptance is required.
+- Ordinary browser tabs run headless with a normal desktop User-Agent and virtual screen, so the workbench does not open a visible Chrome window. Only an explicit authorization handoff opens a headed Chrome window when a display is available. A container without a display keeps the headless path for authorization too.
 
 ## Registry rollout continuation
 
