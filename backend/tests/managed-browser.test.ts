@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { installChrome } from "../src/chrome-install";
 import { pause } from "../src/chrome-session";
 import { ManagedBrowser } from "../src/managed-browser";
 import { browserAddress } from "../src/managed-browser-page";
@@ -21,6 +22,26 @@ test("managed Chrome starts disabled and saves distinct named accounts", async (
   } finally {
     await browser.close();
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("an existing Chrome installation can be reused offline without reporting download progress", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-browser-cache-"));
+  const version = "158.0.8100.1";
+  const platform = process.platform === "win32" ? (process.arch === "ia32" ? "win32" : "win64")
+    : process.platform === "darwin" ? "mac-" + process.arch : process.arch === "arm64" ? "linux-arm64" : "linux64";
+  const binary = process.platform === "darwin" ? "Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
+    : process.platform === "win32" ? "chrome.exe" : "chrome";
+  const executable = join(root, version, "chrome-" + platform, binary);
+  try {
+    mkdirSync(dirname(executable), {recursive:true});
+    writeFileSync(executable, new Uint8Array());
+    writeFileSync(join(root, "current.json"), JSON.stringify({version, platform}), "utf8");
+    const progress: number[] = [];
+    expect(await installChrome(root, AbortSignal.abort(), percent => progress.push(percent))).toEqual({version, executable});
+    expect(progress).toEqual([]);
+  } finally {
+    rmSync(root, {recursive:true, force:true});
   }
 });
 
@@ -101,7 +122,7 @@ if (installedChrome && existsSync(installedChrome)) {
 
 async function enable(browser: ManagedBrowser) {
   browser.setEnabled(true);
-  for (let attempt = 0; attempt < 150 && browser.status().state === "installing"; attempt += 1) await pause(50);
+  for (let attempt = 0; attempt < 150 && ["starting", "installing"].includes(browser.status().state); attempt += 1) await pause(50);
   expect(browser.status()).toMatchObject({ enabled: true, state: "ready" });
 }
 

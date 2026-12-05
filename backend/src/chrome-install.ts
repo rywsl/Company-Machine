@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { userInfo } from "node:os";
 import { join } from "node:path";
 import { FactoryError } from "./legacy/errors";
 import { randomUuid } from "./legacy/foundation";
@@ -9,6 +10,13 @@ const maxArchive = 640 * 1024 * 1024;
 
 type ChromePackage = { version: string; platform: string; executable: string };
 type ChromeInstall = { version: string; executable: string };
+
+export function chromeCacheDirectory(): string {
+  const home = userInfo().homedir;
+  const base = process.platform === "win32" ? process.env.LOCALAPPDATA || join(home, "AppData", "Local")
+    : process.platform === "darwin" ? join(home, "Library", "Caches") : process.env.XDG_CACHE_HOME || join(home, ".cache");
+  return join(base, "machine-agent-org", "chrome-for-testing");
+}
 
 function chromePackage(): Omit<ChromePackage, "version"> {
   if (process.platform === "win32" && ["x64", "arm64", "ia32"].includes(process.arch)) {
@@ -107,6 +115,8 @@ async function extractChrome(archive: string, target: string) {
 export async function installChrome(root: string, signal: AbortSignal, progress: (value: number) => void): Promise<ChromeInstall> {
   const existing = await installedChrome(root);
   if (existing) return existing;
+  signal.throwIfAborted();
+  progress(0);
   const target = await resolvePackage(signal);
   const staging = join(root, ".install-" + randomUuid());
   const zip = join(staging, "chrome.zip");
