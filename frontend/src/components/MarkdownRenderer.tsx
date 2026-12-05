@@ -1,5 +1,9 @@
 import type { ReactElement } from "react";
 
+const headingPattern = /^(#{1,6})\s+(.*)$/;
+const listPattern = /^(?:([-*+])|(\d{1,9})[.)])\s+(.+)$/;
+const fencePattern = /^[ \t]*(`{3,}|~{3,})(.*)$/;
+
 function inline(text: string): ReactElement[] {
   const parts = text.split(/(`[^`]+`|\*\*[^*]+\*\*|\[[^\]]+\]\(https?:\/\/[^)]+\))/g);
   return parts.filter(Boolean).map((part, index) => {
@@ -18,34 +22,43 @@ export function MarkdownRenderer({ source, className = "" }: { source: string; c
   while (index < lines.length) {
     const line = lines[index];
     if (!line.trim()) { index += 1; continue; }
-    if (line.startsWith("``")) {
-      const language = line.slice(3).trim();
+    const fence = line.match(fencePattern);
+    if (fence) {
+      const language = fence[2].trim();
       const code: string[] = [];
       index += 1;
-      while (index < lines.length && !lines[index].startsWith("``")) code.push(lines[index++]);
-      index += 1;
+      while (index < lines.length) {
+        const line = lines[index++];
+        const closing = line.match(fencePattern);
+        if (closing && closing[1].startsWith(fence[1]) && !closing[2].trim()) break;
+        code.push(line);
+      }
       blocks.push(<pre className="markdown-code" key={blocks.length}><code data-language={language || undefined}>{code.join("\n")}</code></pre>);
       continue;
     }
-    const heading = line.match(/^(#{1,3})\s+(.*)$/);
+    const heading = line.match(headingPattern);
     if (heading) {
-      const Tag = `h${heading[1].length}` as "h1" | "h2" | "h3";
+      const Tag = `h${heading[1].length}` as "h1" | "h2" | "h3" | "h4" | "h5" | "h6";
       blocks.push(<Tag key={blocks.length}>{inline(heading[2])}</Tag>);
       index += 1;
       continue;
     }
-    if (/^[-*]\s+/.test(line)) {
+    const listMarker = line.match(listPattern);
+    if (listMarker) {
+      const ordered = listMarker[2] !== undefined;
       const items: ReactElement[] = [];
-      while (index < lines.length && /^[-*]\s+/.test(lines[index])) {
-        items.push(<li key={items.length}>{inline(lines[index].replace(/^[-*]\s+/, ""))}</li>);
+      while (index < lines.length) {
+        const marker = lines[index].match(listPattern);
+        if (!marker || (marker[2] !== undefined) !== ordered) break;
+        items.push(<li key={items.length}>{inline(marker[3])}</li>);
         index += 1;
       }
-      blocks.push(<ul key={blocks.length}>{items}</ul>);
+      blocks.push(ordered ? <ol key={blocks.length} start={Number(listMarker[2])}>{items}</ol> : <ul key={blocks.length}>{items}</ul>);
       continue;
     }
     const paragraph: string[] = [line];
     index += 1;
-    while (index < lines.length && lines[index].trim() && !/^#{1,3}\s+/.test(lines[index]) && !/^[-*]\s+/.test(lines[index]) && !lines[index].startsWith("``")) paragraph.push(lines[index++]);
+    while (index < lines.length && lines[index].trim() && !headingPattern.test(lines[index]) && !listPattern.test(lines[index]) && !fencePattern.test(lines[index])) paragraph.push(lines[index++]);
     blocks.push(<p key={blocks.length}>{inline(paragraph.join(" "))}</p>);
   }
   return <div className={`markdown-renderer ${className}`}>{blocks}</div>;

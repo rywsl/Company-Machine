@@ -638,6 +638,7 @@ export interface Bootstrap {
   eventCursor?: number;
   pendingForemanReplies?: Record<string, string>;
   foremanTurns?: ForemanTurn[];
+  foremanPlans?: ForemanPlan[];
   connection: { state: string; message?: string };
   status: {
     at?: string;
@@ -684,6 +685,7 @@ export interface Bootstrap {
   };
   foreman: {
     configured?: boolean;
+    planMode?: boolean;
     setup_required?: boolean;
     runtime?: string | null;
     model?: string | null;
@@ -727,6 +729,15 @@ export interface TalkMessage {
   metadata?: Record<string, unknown>;
   card?: Record<string, unknown>;
   [key: string]: unknown;
+}
+
+export interface ForemanPlan {
+  inboxId: string;
+  version: number;
+  body: string;
+  entries: Array<{ content: string; status: "pending" | "in_progress" | "completed"; priority: "high" | "medium" | "low" }>;
+  status: "draft" | "ready" | "executing";
+  nativeReview: boolean;
 }
 
 export interface ForemanTurn {
