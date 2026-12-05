@@ -1,3 +1,6 @@
+import { prepareArchiveDocument, prepareArchiveRestore, validateArchivePayload, withArchiveCuts } from "./archive-workflow";
+import type { ArchiveDocumentOptions } from "./archive-review";
+import type { SecretProvider } from "./providers";
 import { createArchiveInventory, verifyArchiveInventory, type ArchiveInventory } from "./archive-inventory";
 import { restoreArchiveLinks, scopeArchiveLinks } from "./archive-continuity";
 import { createHash } from "node:crypto";
@@ -33,6 +36,8 @@ export type PlatformBackupManifest = {
 export type PlatformBackupContext = {
   store: AsyncBusinessStore;
   blob: BlobProvider;
+  secret?: SecretProvider;
+  archiveOptions?: ArchiveDocumentOptions;
   readSecret?: (ref: string) => Promise<string | undefined>;
   stateProvider?: string;
   blobProvider?: string;
@@ -139,6 +144,7 @@ export async function verifyPlatformBackup(destination: string): Promise<Platfor
     try {
       const document = JSON.parse(await readFile(join(root, system.path), "utf8"));
       validatePortableBusinessDocument(document);
+      validateArchivePayload(document);
       documents.push(document);
       casReferences(document, references);
       for (const digest of portableAuthoredSourceDigests(document)) authoredSources.add(digest);
@@ -162,6 +168,11 @@ export async function verifyPlatformBackup(destination: string): Promise<Platfor
 }
 
 export async function createPlatformBackup(destination: string, context: PlatformBackupContext): Promise<PlatformBackupManifest> {
+  const members = await context.store.listBusinessSystems();
+  return withArchiveCuts(members.map(system => system.id), { root: context.root ?? resolve(destination, "..") }, cuts => createBackupAtCut(destination, context, members.map(system => system.id), cuts));
+}
+
+async function createBackupAtCut(destination: string, context: PlatformBackupContext, memberIds: string[], cuts: ReadonlySet<string>): Promise<PlatformBackupManifest> {
   const target = resolve(destination);
   if (await pathKind(target) !== "missing") throw new ProviderError("PROVIDER_CONFIG_INVALID", "platform backup destination must be a new directory", { path: target });
   const parent = dirname(target);
@@ -173,6 +184,8 @@ export async function createPlatformBackup(destination: string, context: Platfor
     const exported = await context.store.transaction(async (transaction) => {
       const snapshotStore = new AsyncBusinessStore(transaction, { clock: context.store.clock, uuid: context.store.uuid });
       const systems = await snapshotStore.listBusinessSystems();
+      const expected = new Set(memberIds);
+      if (systems.length !== expected.size || systems.some(system => !expected.has(system.id))) throw new Error("platform membership changed while taking archive snapshot");
       const documents: Array<{ id: string; document: Record<string, unknown> }> = [];
       for (const system of systems) {
         const document = await exportAsyncBusinessSystem(snapshotStore, system.id, context.readSecret ?? (async () => undefined), context.fallbackGraph, (value) => secrets.add(value), true);
@@ -188,9 +201,13 @@ export async function createPlatformBackup(destination: string, context: Platfor
     await mkdir(join(stage, "blobs"));
     for (let index = 0; index < exported.length; index += 1) {
       const system = exported[index];
-      const document = system.document;
+      let document = system.document;
       const registry = context.root && await exportPortableRegistry(context.store, system.id, context.root, context.blob);
       if (registry) document.registry = registry;
+      if (context.secret && context.root) {
+        document = await prepareArchiveDocument(document, { store: context.store, blob: context.blob, root: context.root, secret: context.secret, knownSecrets: [...secrets] }, { ...context.archiveOptions, cutSystemId: cuts.has(system.id) ? system.id : undefined });
+        system.document = document;
+      }
       const path = `systems/${String(index + 1).padStart(6, "0")}.json`;
       const portableDocument = JSON.parse(JSON.stringify(document)) as Record<string, unknown>;
       const bytes = new TextEncoder().encode(`${canonicalJson(portableDocument)}\n`);
@@ -248,11 +265,12 @@ export async function restorePlatformBackup(destination: string, context: Platfo
   }
   const registries = await Promise.all(documents.map((document) => installPortableRegistry(document, context.root, context.blob)));
   const blobSizes = new Map(manifest.blobs.map((blob) => [blob.digest, blob.size]));
+  const installs = await prepareArchiveRestore(documents, { ...context, root: context.root ?? root }, context.store.uuid());
   const imported = await context.store.transaction(async (transaction) => {
     const results: Array<{ id: string; name: string }> = [];
     for (const [index, document] of documents.entries()) {
       const imported = await importAsyncBusinessSystem(context.store, document, {
-        blobSizes, transaction, appendEvent: false, registryRoot: registries[index], requireAcceptance: true,
+        blobSizes, transaction, appendEvent: false, registryRoot: registries[index], requireAcceptance: true, archiveInstallation: installs[index],
       });
       await context.store.appendEventInTransaction(transaction, "business.system.imported", { businessSystemId: imported.id, sourceSchema: PLATFORM_BACKUP_FORMAT });
       results.push(imported);

@@ -16,6 +16,8 @@ import { repositoryReference, repositorySourcesToRemove } from "./project-source
 import { authoredProjectPublication, authoredProjectSourceReceipt, type AuthoredProjectPublication, type AuthoredProjectSnapshot } from "./authored-project-source";
 import type { AsyncStorageProviders } from "./storage-factory";
 import { asyncTableColumns, type AsyncStateDatabase } from "./state-database";
+import { archivePublicationSchema } from "./archive-publications";
+import { archiveInstallationSchema } from "./archive-installation-schema";
 import { authoredMachineStateSchema } from "./authored-machine-state";
 import { factoryRunContinuation, factoryRunDispatchEvent, factoryRunPlan, factoryRunSchema, factoryTargetUnavailable, insertFactoryRunContinuation, runAcceptanceFailure, selectFactoryRunContinuation, selectFactoryRunEdges, selectPendingFactoryRunContinuations, updateFactoryRunContinuation, type FactoryRunContinuationRow, type FactoryRunEdge, type FactoryRunRequest } from "./factory-run";
 import { buildInClause, insertIgnore, upsert } from "./sql";
@@ -253,6 +255,8 @@ export class AsyncBusinessStore {
         created_at TEXT NOT NULL, updated_at TEXT NOT NULL
       );
       ${authoredMachineStateSchema}
+      ${archiveInstallationSchema}
+      ${archivePublicationSchema}
       CREATE TABLE IF NOT EXISTS business_graph_releases (
         id TEXT PRIMARY KEY, business_system_id TEXT NOT NULL, graph TEXT NOT NULL,
         base_graph TEXT NOT NULL, base_release_id TEXT, created_at TEXT NOT NULL, published_at TEXT
