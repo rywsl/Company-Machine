@@ -64,6 +64,13 @@ button.browser-switch{padding:3px;border:0;border-radius:20px;background:var(--b
 .browser-keyboard { position: absolute; top: 0; left: 0; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; }
 .browser-auth-strip { flex: none; flex-wrap: wrap; margin: 0 0 8px; padding: 8px 12px; background: var(--bg-active); border-radius: 8px; }
 .browser-error { margin: 0 0 6px; color: var(--status-bad); }
+.browser-page.page { position: relative; }
+.browser-connection-notice {
+  position: absolute; left: 50%; bottom: 16px; z-index: 3; transform: translateX(-50%);
+  margin: 0; padding: 8px 14px; max-width: 90%; border-radius: 8px;
+  background: var(--bg-elevated); color: var(--text-primary); box-shadow: var(--shadow-md);
+  text-align: center; pointer-events: none;
+}
 .browser-window { position: relative; }
 .auth-origin { min-height: 32px; overflow-wrap: anywhere; font-size: 14px; color: var(--text-primary); }
 .browser-dialog-backdrop { position:absolute; inset:0; z-index:2; display:grid; place-items:center; background:rgba(15,26,38,.34); }

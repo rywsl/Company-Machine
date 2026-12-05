@@ -14,6 +14,8 @@ export class WorkbenchConnection {
   private view?: {params:View; receive:FrameSink};
   private generation = 0;
   private scoped = false;
+  private synchronized = false;
+  private painted = -1;
   private id = 0;
   private pending = new Map<number,{resolve:(data:any)=>void;reject:(error:Error)=>void}>();
   epoch = 0;
@@ -34,19 +36,27 @@ export class WorkbenchConnection {
         ws.onopen = () => {
           if (!active) return ws.close();
           ws.send(JSON.stringify({type:"watch",workspace,authorization}));
-          this.subscribe();
         };
         ws.onmessage = e => {
           if (!active || this.socket !== ws) return;
           if (e.data instanceof ArrayBuffer) {
             if (e.data.byteLength <= 4 || new DataView(e.data).getUint32(0) !== this.generation) return;
             const generation = this.generation;
-            this.view?.receive(e.data.slice(4), () => { if (ws.readyState === WebSocket.OPEN && generation === this.generation) ws.send(JSON.stringify({type:"ack",generation})); });
+            this.view?.receive(e.data.slice(4), () => {
+              if (this.socket !== ws || ws.readyState !== WebSocket.OPEN || generation !== this.generation) return;
+              this.painted=generation;
+              clearTimeout(warning); warning=0; delay=400; connectionStatus("");
+              ws.send(JSON.stringify({type:"ack",generation}));
+            });
             return;
           }
           const m = JSON.parse(e.data);
           if (m.type === "state") {
-            clearTimeout(warning); warning=0; delay=400; connectionStatus(""); state(m);
+            const first=!this.synchronized;
+            this.synchronized=true;
+            if (!authorization || !workspace || m.dialog) { clearTimeout(warning); warning=0; delay=400; connectionStatus(""); }
+            state(m);
+            if (first && this.view && (!authorization || m.workspace?.tabs?.some((tab:Tab)=>tab.accountId===this.view?.params.account && tab.id===this.view?.params.tab))) this.subscribe();
           } else if (m.type === "result") {
             const pending = this.pending.get(m.id);
             this.pending.delete(m.id);
@@ -56,8 +66,7 @@ export class WorkbenchConnection {
         ws.onclose = event => {
           if (!active || this.socket !== ws) return;
           this.disconnect();
-          if (authorization) state(undefined);
-          if (authorization && event.code===1008) { clearTimeout(warning); connectionStatus("授权页面已关闭，请返回看板查看当前状态"); return; }
+          if (authorization && event.code===1008) { state(undefined); clearTimeout(warning); connectionStatus("授权页面已关闭，请返回看板查看当前状态"); return; }
           retry();
         };
       } catch (error) {
@@ -79,6 +88,8 @@ export class WorkbenchConnection {
   }
   private disconnect() {
     this.epoch++;
+    this.synchronized=false;
+    this.painted=-1;
     const ws=this.socket;
     this.socket=undefined;
     ws?.close();
@@ -88,6 +99,9 @@ export class WorkbenchConnection {
   command = <T,>(path:string,body:unknown = {},generation=this.generation):Promise<T> => {
     const ws = this.socket;
     if (ws?.readyState !== WebSocket.OPEN) return Promise.reject(disconnected());
+    if (this.scoped && (path.endsWith("/input") || path.endsWith("/claim")) && (!this.synchronized || this.painted!==generation || this.generation!==generation)) {
+      return Promise.reject(Error("等待当前页面连接后再操作"));
+    }
     const id=++this.id;
     return new Promise((resolve,reject) => {
       this.pending.set(id,{resolve,reject});
@@ -97,7 +111,8 @@ export class WorkbenchConnection {
   };
   private subscribe() {
     this.generation++;
-    if (this.socket?.readyState === WebSocket.OPEN) this.socket.send(JSON.stringify(this.view
+    this.painted=-1;
+    if (this.synchronized && this.socket?.readyState === WebSocket.OPEN) this.socket.send(JSON.stringify(this.view
       ? {type:"view",generation:this.generation,...this.view.params} : {type:"hide"}));
   }
   display(params:View, receive:FrameSink) { this.view={params,receive}; this.subscribe(); }

@@ -249,11 +249,12 @@ export function ChromeWorkbench({authorizationId,onClose}:{authorizationId?:stri
   return <section className="page browser-page" aria-label="浏览器工作台">
     <header className="browser-titlebar"><button className="browser-back" aria-label="返回上一工作区" title="返回上一工作区" onClick={onClose}>‹</button><MonitorIcon/><h1>{authorizationId ? "MAO 浏览器 · 授权页面" : "浏览器工作台"}</h1></header>
     {!authorizationId && status && status.state!=="ready" && <section className="panel"><BrowserSettingControl connection={connection}/></section>}
+    {authorizationId && !status && !network && <div className="browser-empty" role="status">正在连接 MAO 浏览器…</div>}
     {location && <div className="browser-auth-strip" role="status"><strong>浏览器授权</strong>
       <span>{location.detail || (location.status==="applied"?"已授权":location.status==="verified"?"已验证，正在恢复任务":"等待账号验证")}</span>
       {location.userCode && <code>{location.userCode}</code>}
     </div>}
-    {(error || network) && <p role="alert" className="browser-error">{error || network}</p>}
+    {(error || network) && <p role="status" className={status?.state==="ready" ? "browser-connection-notice" : "browser-error"}>{network || error}</p>}
     {status?.state==="ready" && <section className="browser-window">
       <div className="browser-tabs" role="tablist" aria-label="浏览器标签页">
         {workspace.tabs.map(t=>{

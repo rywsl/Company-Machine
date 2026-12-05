@@ -81,8 +81,8 @@ export class ManagedBrowser {
   private installation?: AbortController;
   private installing?: Promise<void>;
   private readonly profiles = new Map<string, Promise<RunningAccount>>();
-  private readonly leases = new Map<string, BrowserLease>();
-  private readonly privateProjections = new Map<string, string>();
+  private readonly leases = new Map<string, BrowserLease & { projectionOwner?: string }>();
+  private readonly privateProjections = new Map<string, { authorizationId: string; owners: Set<string>; viewport?: Viewport }>();
   private readonly nativeHandoffs = new Map<string, string>();
   private readonly authorizationProfiles = new Set<string>();
   private desktopAvailable?: boolean;
@@ -431,13 +431,14 @@ export class ManagedBrowser {
       if (this.nativeHandoffs.has(key)) throw tabBusy();
       const current = this.leases.get(key);
       const sameOwner = current?.owner.kind === owner.kind && current.owner.id === owner.id
+        && current.projectionOwner === projectionOwner
         && JSON.stringify(current.owner.origins) === JSON.stringify(origins);
       const now = this.clock.now().getTime();
       if (current && !sameOwner && current.expiresAt > now && (!takeover || owner.kind !== "human" || current.owner.kind === "human")) {
         throw tabBusy();
       }
       const lease = { token: sameOwner && current ? current.token : randomUuid(), owner: { ...owner, origins }, expiresAt: now + leaseDuration };
-      this.leases.set(key, lease);
+      this.leases.set(key, { ...lease, projectionOwner });
       return structuredClone(lease);
     });
   }
@@ -610,14 +611,19 @@ export class ManagedBrowser {
 
   grantsChanged() { this.changed("access"); }
 
-  async beginAuthorizationProjection(accountId: string, tabId: string, owner: string, signal: AbortSignal): Promise<void> {
+  async beginAuthorizationProjection(accountId: string, tabId: string, owner: string, signal: AbortSignal, authorizationId = owner): Promise<void> {
     return this.serial(accountId,tabId,async()=>{
       signal.throwIfAborted();
       const key = this.key(accountId,tabId);
-      if (this.privateProjections.has(key)) throw tabBusy();
+      const privateView = this.privateProjections.get(key);
+      if (privateView && privateView.authorizationId !== authorizationId) throw tabBusy();
       if (!await this.hasLiveAuthorizationTab(accountId,tabId)) throw tabMissing();
       signal.throwIfAborted();
-      this.privateProjections.set(key,owner);
+      if (privateView) {
+        privateView.owners.add(owner);
+        return;
+      }
+      this.privateProjections.set(key,{ authorizationId, owners:new Set([owner]) });
       this.leases.delete(key);
       this.projections.get(key)?.close();
       this.changed("access");
@@ -626,7 +632,10 @@ export class ManagedBrowser {
 
   endAuthorizationProjection(accountId: string, tabId: string, owner: string): void {
     const key = this.key(accountId,tabId);
-    if (this.privateProjections.get(key) !== owner) return;
+    const projection = this.privateProjections.get(key);
+    if (!projection?.owners.delete(owner)) return;
+    if (this.leases.get(key)?.projectionOwner === owner) this.leases.delete(key);
+    if (projection.owners.size) return;
     this.privateProjections.delete(key);
     this.leases.delete(key);
     this.projections.get(key)?.close();
@@ -634,7 +643,8 @@ export class ManagedBrowser {
   }
 
   private checkProjectionAccess(accountId: string, tabId: string, owner?: string): void {
-    if (this.privateProjections.get(this.key(accountId,tabId)) !== owner) {
+    const projection = this.privateProjections.get(this.key(accountId,tabId));
+    if (projection ? !owner || !projection.owners.has(owner) : owner !== undefined) {
       throw new FactoryError("BROWSER_VISUAL_ACCESS_ENDED","此标签页正在处理私人授权");
     }
   }
@@ -683,11 +693,16 @@ export class ManagedBrowser {
     return this.serial(accountId,tabId,async()=>{
       signal.throwIfAborted();
       this.checkProjectionAccess(accountId,tabId,owner);
+      const key=this.key(accountId,tabId);
+      const privateView = this.privateProjections.get(key);
+      if (privateView) {
+        privateView.viewport ??= viewport;
+        viewport = privateView.viewport;
+      }
       const target=await this.viewportTarget(accountId,tabId,viewport,true);
-      if (viewport && !target.chrome.native) await target.chrome.send("Page.bringToFront",{},target.sessionId);
+      if (viewport && !target.chrome.native && !this.projections.has(key)) await target.chrome.send("Page.bringToFront",{},target.sessionId);
       signal.throwIfAborted();
       this.checkProjectionAccess(accountId,tabId,owner);
-      const key=this.key(accountId,tabId);
       let projection=this.projections.get(key);
       if (!projection) {
         const {chrome,info,sessionId}=target;
