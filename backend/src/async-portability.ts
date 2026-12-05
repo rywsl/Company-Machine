@@ -1,3 +1,4 @@
+import { captureArchiveContinuity, restoreArchiveStates, restoreIngressReceipts } from "./archive-continuity";
 import { existsSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
@@ -124,7 +125,12 @@ async function importPortableConnectors(
 ): Promise<void> {
   const ingress = rows(document.ingress, "ingress routes");
   const deliveries = rows(document.deliveryWebhooks, "delivery webhooks");
-  if (!ingress.length && !deliveries.length) return;
+  const routes = new Map<string, { id: string; project: string; originalProject: string }>();
+  const receipts = object(document.continuity)?.ingressReceipts;
+  if (!ingress.length && !deliveries.length) {
+    if (rows(receipts, "ingress receipts").length) throw new Error("archive ingress receipts require their route");
+    return;
+  }
   let defaultProject = projectIds.values().next().value;
   if (!defaultProject) {
     defaultProject = store.uuid();
@@ -152,6 +158,7 @@ async function importPortableConnectors(
     if (!projectId || typeof route.route !== "string" || !/^[a-zA-Z0-9_.-]{1,100}$/.test(route.route)
       || typeof route.sourceKind !== "string" || !route.sourceKind) throw new Error("invalid portable ingress route");
     const routeId = store.uuid();
+    if (typeof route.id === "string") routes.set(route.id, { id: routeId, project: projectId, originalProject: String(route.projectId) });
     const ref = await bind(projectId, "ingress", routeId, route.enabled === true);
     await db.query("INSERT INTO ingress_routes(id,business_system_id,project_id,route,source_kind,target_line,input_port,auth_kind,secret_ref,auth_header,body_limit,rate_limit,replay_window_s,enabled,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
       .run(routeId, systemId, projectId, route.route, route.sourceKind,
@@ -160,6 +167,7 @@ async function importPortableConnectors(
         typeof route.authHeader === "string" && /^[a-zA-Z0-9-]+$/.test(route.authHeader) ? route.authHeader : null,
         integer(route.bodyLimit, 1, 1_073_741_824), integer(route.rateLimit, 1, 100_000), integer(route.replayWindowSeconds, 1, 86_400), 0, at, at);
   }
+  await restoreIngressReceipts(db, receipts, routes, systemId, store.uuid);
   for (const delivery of deliveries) {
     const projectId = typeof delivery.projectId === "string" ? projectIds.get(delivery.projectId) : undefined;
     if (delivery.projectId !== undefined && !projectId) throw new Error("invalid portable delivery project");
@@ -215,6 +223,7 @@ export async function exportAsyncBusinessSystem(
   readSecret: (ref: string) => Promise<string | undefined>,
   fallbackGraph?: unknown,
   onSecret?: (value: string) => void,
+  includeContinuity = false,
 ): Promise<Json | undefined> {
   const system = await store.getBusinessSystem(businessSystemId);
   if (!system) return undefined;
@@ -263,6 +272,7 @@ export async function exportAsyncBusinessSystem(
     schema,
     exportedAt: store.timestamp(),
     system: scrub({ ...system, metadata }, secrets),
+    ...(includeContinuity ? { continuity: await captureArchiveContinuity(store.db, businessSystemId, secrets) } : {}),
     graphMode: graph === undefined ? "default" : "explicit",
     graph: scrub(graph ?? fallbackGraph, secrets),
     units: units.map((unit) => scrub(unit, secrets)),
@@ -431,6 +441,8 @@ export async function importAsyncBusinessSystem(
         .run(id, systemId, rewritten.kind, rewritten.summary, ["running", "completed", "failed"].includes(String(rewritten.status)) ? String(rewritten.status) : "planned", inputs, outputs,
           businessConversionIdentity(systemId, rewritten.kind, rewritten.summary, inputs, outputs), rewritten.producer ? JSON.stringify(rewritten.producer) : null, JSON.stringify(object(rewritten.metadata) ?? {}), now, now);
     }
+    const machines = new Map(unitRows.filter(({unit}) => unit.kind === "machine").map(({unit,id}) => [String(unit.id), id]));
+    await restoreArchiveStates(database, object(document.continuity)?.machineStates, machines);
     await importPortableConnectors(database, store, document, systemId, projectIds, now);
     if (options.appendEvent !== false) await store.appendEventInTransaction(database, "business.system.imported", { businessSystemId: systemId, sourceSchema: schema });
   };

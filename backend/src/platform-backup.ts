@@ -1,3 +1,5 @@
+import { createArchiveInventory, verifyArchiveInventory, type ArchiveInventory } from "./archive-inventory";
+import { restoreArchiveLinks, scopeArchiveLinks } from "./archive-continuity";
 import { createHash } from "node:crypto";
 import { lstatSync } from "node:fs";
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
@@ -18,6 +20,7 @@ const relativePathPattern = /^(?!\/)(?![A-Za-z]:[\\/])(?:[^\\/]+\/)*[^\\/]+$/;
 export type PlatformBackupFile = { path: string; digest: string; size: number };
 export type PlatformBackupManifest = {
   format: typeof PLATFORM_BACKUP_FORMAT;
+  inventory?: ArchiveInventory;
   createdAt: string;
   protection: { mode: "plaintext"; envelope: "portable" };
   isolation: { scope: "platform"; identities: "remapped"; secrets: "references-only"; runtime: "reset"; host: "omitted" };
@@ -129,16 +132,21 @@ export async function verifyPlatformBackup(destination: string): Promise<Platfor
     if (actual.digest !== file.digest || actual.size !== file.size) problems.push({ kind: "mismatch", path: file.path });
   }
   const references = new Set<string>();
+  const documents: Record<string, unknown>[] = [];
   const authoredSources = new Set<string>();
   for (const system of manifest.systems) {
     if (!regularFiles.has(system.path)) continue;
     try {
       const document = JSON.parse(await readFile(join(root, system.path), "utf8"));
       validatePortableBusinessDocument(document);
+      documents.push(document);
       casReferences(document, references);
       for (const digest of portableAuthoredSourceDigests(document)) authoredSources.add(digest);
     }
     catch { problems.push({ kind: "document", path: system.path }); }
+  }
+  if (manifest.inventory !== undefined) {
+    try { verifyArchiveInventory(manifest.inventory, documents); } catch { problems.push({ kind: "inventory", path: "manifest.json" }); }
   }
   const listedBlobs = new Map(manifest.blobs.map((blob) => [blob.digest, blob]));
   for (const blob of manifest.blobs) {
@@ -167,11 +175,12 @@ export async function createPlatformBackup(destination: string, context: Platfor
       const systems = await snapshotStore.listBusinessSystems();
       const documents: Array<{ id: string; document: Record<string, unknown> }> = [];
       for (const system of systems) {
-        const document = await exportAsyncBusinessSystem(snapshotStore, system.id, context.readSecret ?? (async () => undefined), context.fallbackGraph, (value) => secrets.add(value));
+        const document = await exportAsyncBusinessSystem(snapshotStore, system.id, context.readSecret ?? (async () => undefined), context.fallbackGraph, (value) => secrets.add(value), true);
         if (document) documents.push({ id: system.id, document: JSON.parse(JSON.stringify(document)) as Record<string, unknown> });
       }
       return documents;
     });
+    scopeArchiveLinks(exported.map(item => item.document));
     const systemFiles: PlatformBackupManifest["systems"] = [];
     const blobMap = new Map<string, { digest: string; path: string; size: number }>();
     const authoredSources = new Set(exported.flatMap(({ document }) => [...portableAuthoredSourceDigests(document)]));
@@ -204,6 +213,7 @@ export async function createPlatformBackup(destination: string, context: Platfor
     files.sort((a, b) => a.path.localeCompare(b.path));
     const manifest: PlatformBackupManifest = {
       format: PLATFORM_BACKUP_FORMAT,
+      inventory: createArchiveInventory(exported.map(item => item.document)),
       createdAt: context.store.timestamp(),
       protection: { mode: "plaintext", envelope: "portable" },
       isolation: { scope: "platform", identities: "remapped", secrets: "references-only", runtime: "reset", host: "omitted" },
@@ -212,7 +222,7 @@ export async function createPlatformBackup(destination: string, context: Platfor
       blobs: [...blobMap.values()].sort((a, b) => a.digest.localeCompare(b.digest)),
       files,
     };
-    await writeFile(join(stage, "manifest.json"), `${canonicalJson(manifest)}\n`, { encoding: "utf8", flag: "wx" });
+    await writeFile(join(stage, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`, { encoding: "utf8", flag: "wx" });
     await publishStage(stage, target);
     return manifest;
   } catch (error) {
@@ -247,6 +257,7 @@ export async function restorePlatformBackup(destination: string, context: Platfo
       await context.store.appendEventInTransaction(transaction, "business.system.imported", { businessSystemId: imported.id, sourceSchema: PLATFORM_BACKUP_FORMAT });
       results.push(imported);
     }
+    await restoreArchiveLinks(transaction, documents, results.map(result => result.id));
     return results;
   });
   return { imported, blobs: manifest.blobs.length };
