@@ -13,10 +13,11 @@ import { operatorStartupPermission } from "./harness-sandbox";
 import { createUnitRunOwner, unitRunOwnerExited, unitRunProcessScope } from "./unit-run-owner";
 import { SourceToolUnavailableError } from "./source-fetcher";
 import { join } from "node:path";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { operatorMachines } from "./operator-machines";
 import type { AuthoredMachineRuntime } from "./authored-machine";
+import { machineWorkspaceEnv, machineWorkspaceTarget, type MachineDevelopment, type MachineWorkspace } from "./machine-development";
 import { openOperatorMailbox, operatorMachineContract, writePlatformContract, type OperatorMailbox } from "./platform-contract";
 import { validateOperatorSandboxGrant, type OperatorSandboxGrant } from "./runtime-revisions";
 import { getActivePlatformSettings } from "./platform-settings";
@@ -29,6 +30,7 @@ import { businessResourceSignal, isBusinessCredentialName, listBusinessResourceG
 export interface OperatorCoordinatorOptions {
   store: SqliteStore;
   authoredMachines?: AuthoredMachineRuntime;
+  machineDevelopment?: MachineDevelopment;
   events: EventBus;
   cwd?: string;
   spawn?: OfficialSpawn;
@@ -317,11 +319,12 @@ export class OperatorCoordinator {
     await Promise.allSettled(this.active.values());
   }
 
-  private machineCalls(unit: BusinessUnit, attempt: UnitRun, ownerToken: string) {
+  private machineCalls(unit: BusinessUnit, attempt: UnitRun, ownerToken: string, workspace?: MachineWorkspace) {
     const store = this.options.store;
     const active = () => !this.closed && !this.cancelledRuns.has(attempt.runId) && store.getUnitRunOwnerToken(attempt.id) === ownerToken
       && store.getUnitRun(attempt.runId, attempt.id)?.status === "running" && !store.unitSecretRestartPending(attempt.id, ownerToken);
-    return operatorMachines(this.options.authoredMachines, store, unit, attempt, ownerToken, active, (event, data) => this.options.events.publish(event, data));
+    const development = this.options.machineDevelopment && workspace ? { service: this.options.machineDevelopment, workspace } : undefined;
+    return operatorMachines(this.options.authoredMachines, store, unit, attempt, ownerToken, active, (event, data) => this.options.events.publish(event, data), development);
   }
 
   private async runScript(runId: string, unitRun: UnitRun, unit: BusinessUnit, script: ScriptOperator): Promise<string | null | undefined> {
@@ -375,7 +378,9 @@ export class OperatorCoordinator {
       });
       writeFileSync(scriptPath, script.source, { encoding: "utf8", mode: 0o600 });
       writeFileSync(inputPath, input, { encoding: "utf8", mode: 0o600 });
-      const calls = this.machineCalls(unit, claimed, owner.token);
+      const workspace = isDeveloperOperator(unit) && this.options.machineDevelopment ? join(root, "machine-workspace") : undefined;
+      if (workspace) mkdirSync(workspace);
+      const calls = this.machineCalls(unit, claimed, owner.token, workspace ? { root: workspace, container: false } : undefined);
       if (calls) mailbox = openOperatorMailbox(undefined, calls);
       child = Bun.spawn([process.execPath, scriptPath], {
         cwd: this.cwd,
@@ -384,6 +389,7 @@ export class OperatorCoordinator {
           MAO_BUSINESS_SYSTEM_ID: unit.businessSystemId,
           ...(projectId ? { MAO_PROJECT_ID: projectId } : {}),
           MAO_SCRIPT_INPUT_FILE: inputPath,
+          ...(workspace ? { [machineWorkspaceEnv]: workspace } : {}),
           ...(mailbox ? { MAO_OPERATOR_MAILBOX: mailbox.root, MAO_PLATFORM_CONTRACT_ROOT: writePlatformContract(join(root, "platform"), "script") } : {}),
         },
         stdout: "pipe",
@@ -546,6 +552,7 @@ export class OperatorCoordinator {
     let materialStage: ReturnType<typeof createMaterialFileStage> | undefined;
     let nativeInputStage: ReturnType<typeof createMaterialFileStage> | undefined;
     let operatorMailbox: OperatorMailbox | undefined;
+    let machineWorkspace: string | undefined;
     let platformContractRoot: string | undefined;
     let foremanActionRequested = false;
     const pendingFiles: PendingFiles[] = [];
@@ -591,7 +598,11 @@ export class OperatorCoordinator {
         }));
       }
       const sources = sourceMounts?.facts ?? (ownProject ? projectSourceFacts(ownProject, !profile.image) : []);
-      if ((profile.image || this.options.authoredMachines) && !this.options.operatorMailbox) {
+      if (developer && this.options.machineDevelopment && !this.options.operatorMailbox) {
+        machineWorkspace = mkdtempSync(join(tmpdir(), "mao-machine-workspace-"));
+        if (profile.image) chmodSync(machineWorkspace, 0o777);
+      }
+      if ((profile.image || this.options.authoredMachines || machineWorkspace) && !this.options.operatorMailbox) {
         operatorMailbox = openOperatorMailbox(async (args) => {
           const visible = redactCredentialValues(args, Object.values(credentials)) as Record<string, unknown>;
           const summary = typeof visible.summary === "string" ? visible.summary.trim() : "";
@@ -618,7 +629,9 @@ export class OperatorCoordinator {
             foremanActionRequested = true;
             void turn.close();
           }
-        }, this.machineCalls(unit, claimed, owner.token));
+        }, this.machineCalls(unit, claimed, owner.token, machineWorkspace ? {
+          root: machineWorkspace, container: Boolean(profile.image), target: profile.image ? machineWorkspaceTarget : undefined,
+        } : undefined));
       }
       if (!this.options.platformContractRoot && operatorMailbox) {
         platformContractRoot = writePlatformContract(join(operatorMailbox.root, "platform"), "operator", getActivePlatformSettings().promptLocale);
@@ -703,6 +716,7 @@ export class OperatorCoordinator {
         operatorSandboxMounts: sandboxMounts,
         platformContractRoot: this.options.platformContractRoot ?? platformContractRoot,
         operatorMailbox: this.options.operatorMailbox ?? operatorMailbox?.root,
+        machineWorkspace,
         materialFiles: materialStage ? { outputDirectory: materialStage.outputDirectory, inputs: materialInputs?.mounts ?? [] } : undefined,
       });
       startup = undefined;
@@ -921,6 +935,7 @@ export class OperatorCoordinator {
         try { await operatorMailbox?.stop(); }
         finally {
           operatorMailbox?.remove();
+          if (machineWorkspace) rmSync(machineWorkspace, { recursive: true, force: true, maxRetries: 3 });
           try { sourceMounts?.close(); }
           finally {
             try { materialStage?.close(); } finally { nativeInputStage?.close(); }

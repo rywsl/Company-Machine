@@ -6,6 +6,7 @@ import type { SqliteStore } from "./db";
 import { FactoryError } from "./legacy/errors";
 import type { BusinessUnit, UnitRun } from "./models";
 import type { AttemptBrowserVision } from "./browser-vision";
+import { machineDevelopmentOperations, type MachineDevelopment, type MachineWorkspace } from "./machine-development";
 
 const objectAction = (value: unknown) => value && typeof value === "object" && !Array.isArray(value)
   && typeof (value as { type?: unknown }).type === "string" ? String((value as { type: string }).type).slice(0, 32) : "";
@@ -15,11 +16,18 @@ export function operatorMachines(
   runtime: AuthoredMachineRuntime | undefined, store: SqliteStore | AsyncBusinessStore, unit: BusinessUnit,
   attempt: UnitRun, ownerToken: string, active: () => boolean | Promise<boolean>,
   log: (event: string, data: Record<string, unknown>) => unknown,
+  development?: { service: MachineDevelopment; workspace: MachineWorkspace },
 ) {
-  if (!runtime) return;
+  if (!runtime && !development) return;
   const caller = { unitId: unit.id, unitRunId: attempt.id, runId: attempt.runId, businessSystemId: unit.businessSystemId, projectId: unit.projectId };
   return async (op: string, args: Record<string, unknown>, envelopeId: string, vision?:AttemptBrowserVision) => {
     if (!await active()) throw new FactoryError("AUTHORED_MACHINE_CALL_ENDED", "Operator 工位已结束或已重新启动");
+    if (machineDevelopmentOperations.has(op)) {
+      if (!development) throw new FactoryError("MACHINE_DEVELOPMENT_FORBIDDEN", "此工位没有 Machine 开发工作区");
+      return development.service.execute(op, args, { role: "operator", id: unit.id,
+        businessSystemId: unit.businessSystemId, projectId: unit.projectId, active }, development.workspace);
+    }
+    if (!runtime) throw new FactoryError("AUTHORED_MACHINE_UNAVAILABLE", "当前 Operator 没有可用的 Machine 调用服务");
     if (["browser.watch.next","browser.watch.nextNotice","browser.watch.frame","browser.watch.notify","browser.watch.unmount"].includes(op) && vision) return vision.command(op,args);
     if (["browser.session.list", "browser.session.observe", "browser.session.step", "browser.session.watch", "browser.session.captcha"].includes(op)) {
       if (!runtime.browser) throw new FactoryError("BROWSER_SESSION_UNAVAILABLE", "当前 Operator 没有可用的浏览器会话");

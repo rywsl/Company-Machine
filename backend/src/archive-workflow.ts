@@ -2,8 +2,10 @@ import type { AsyncBusinessStore } from "./async-db";
 import type { AsyncStateDatabase } from "./state-database";
 import type { BlobProvider, SecretProvider } from "./providers";
 import { captureExternalResources, withExternalArchiveCut, restoreExternalResources, resumeExternalBindings, validateExternalResources, type InstalledResourceBindings, type ResourceRestoreResult } from "./external-archive";
-import { missingArchiveReviewResources, reviewPortableArchiveDocument, validateArchiveReviewDocument, type ArchiveReviewContext, type ArchiveDocumentOptions } from "./archive-review";
+import { missingArchiveReviewResources, reviewPortableArchiveDocument, selectedArchiveResource, validateArchiveReviewDocument, type ArchiveReviewContext, type ArchiveDocumentOptions } from "./archive-review";
 import { canonicalJson } from "./legacy/foundation";
+import { MachineDevelopment, machineIdentifier, machineObject } from "./machine-development";
+import { validateMachineDevelopmentArchive } from "./machine-development-archive";
 
 type Json = Record<string, unknown>;
 type Capture = ArchiveReviewContext & { blob: BlobProvider };
@@ -39,6 +41,16 @@ export async function prepareArchiveDocument(document: Json, context: Capture, o
     return item.startsWith("system/") ? [] : [item];
   });
   const selection = { ...options, includeSensitive };
+  if (selectedArchiveResource(selection.includeSensitive, "platform/continuity", systemId)) {
+    const development = new MachineDevelopment(context);
+    const records = await development.list(systemId);
+    const machineDevelopment = [];
+    for (const { machineId } of records) {
+      const archive = await development.archive(machineId, context.knownSecrets);
+      if (archive) machineDevelopment.push({ machineId, ...archive });
+    }
+    if (machineDevelopment.length) source.continuity = { ...machineObject(source.continuity), machineDevelopment };
+  }
   const row = await archiveInstallationRow(context.store, systemId);
   const installation = row ? installedResourceBindings(row) : undefined;
   await captureExternalResources(source, { ...context, ...selection, installation });
@@ -51,6 +63,12 @@ export async function prepareArchiveDocument(document: Json, context: Capture, o
 export function validateArchivePayload(document: Json) {
   if (document.archiveReview !== undefined && !validateArchiveReviewDocument(document)) throw new Error("archive review does not match contents");
   validateExternalResources(document.externalResources);
+  const units = Array.isArray(document.units) ? document.units.flatMap(value => {
+    const unit = machineObject(value);
+    return unit?.kind === "machine" && machineIdentifier(unit.id) && !Object.hasOwn(machineObject(unit.metadata) ?? {}, "browserMachine")
+      ? [{ id: unit.id, projectId: typeof unit.projectId === "string" ? unit.projectId : undefined }] : [];
+  }) : [];
+  validateMachineDevelopmentArchive(machineObject(document.continuity)?.machineDevelopment, units);
 }
 
 export async function prepareArchiveRestore(documents: readonly Json[], context: Restore, installationId: string): Promise<ArchiveInstallation[]> {

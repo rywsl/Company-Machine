@@ -15,6 +15,7 @@ import { projectSourceRoot, type ProjectSourceMount } from "./project-source-mou
 import { materialInputRoot, materialOutputRoot, type MaterialInputMount } from "./material-files";
 import { randomUuid, SystemClock, type Clock } from "./legacy/foundation";
 import { operatorMailboxEnv, operatorMailboxTarget, operatorToolManifestEnv, operatorToolManifestTarget, platformContractEnv, platformContractTarget, writeOperatorToolManifest, type OperatorToolManifest as PlatformOperatorToolManifest } from "./platform-contract";
+import { machineWorkspaceEnv, machineWorkspaceTarget } from "./machine-development-types";
 import { stageZCodeProfile, zcodeCliPrefix, zcodeNativeRequirement } from "./zcode-harness";
 import { deepSeekContainerHome, identifyDeepSeekCheckpointEngine, openDeepSeekOperatorCheckpoint, requireDeepSeekCheckpointFiles, type DeepSeekOperatorCheckpoint } from "./deepseek-checkpoint";
 import { objectiveWorkerMcpBridge, objectiveWorkerMcpTarget, type ObjectiveWorkerMcp } from "./objective-worker-mcp";
@@ -143,6 +144,7 @@ export interface HarnessSessionRequest {
   operatorSandboxGrant?: OperatorSandboxGrant;
   /** Canonical host paths resolved from grant writableMounts by the execution context. */
   operatorSandboxMounts?: readonly OperatorSandboxMount[];
+  machineWorkspace?: string;
   /** A trusted Foreman container gets a writable private root and root UID. */
   trustedForeman?: boolean;
   /** Enables the confined official CLI to write approved Operator outputs. */
@@ -241,7 +243,7 @@ export type OfficialProcess = {
   kill(): void | Promise<void>;
 };
 
-type SpawnOptions = Pick<HarnessSessionRequest, "cwd" | "containerImage" | "deepSeekOperatorCheckpoint" | "pullPolicy" | "network" | "allowOperatorBridge" | "egressBaseUrl" | "egressScope" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "operatorWritableWorkspace" | "foremanWorkspace" | "foremanHome" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts">
+type SpawnOptions = Pick<HarnessSessionRequest, "cwd" | "containerImage" | "deepSeekOperatorCheckpoint" | "pullPolicy" | "network" | "allowOperatorBridge" | "egressBaseUrl" | "egressScope" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "operatorWritableWorkspace" | "foremanWorkspace" | "foremanHome" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts" | "machineWorkspace">
   & { env: Record<string, string>; stdout: "pipe"; stdin?: "pipe" | "ignore"; piModelsFile?: string; kimiConfigFile?: string; antigravitySettingsFile?: string; zcodeModel?: string; objectiveWorkerMailbox?: string; containerImageLaunch?: string; localLaunch?: string[] };
 type HarnessRelay = Awaited<ReturnType<typeof prepareHarnessEgress>>;
 export type OfficialSpawn = (argv: string[], options: SpawnOptions) => OfficialProcess | Promise<OfficialProcess>;
@@ -713,14 +715,14 @@ export class OfficialCliTransport implements HarnessTransport {
       network: request.network, allowOperatorBridge: request.allowOperatorBridge, egressBaseUrl: request.egressBaseUrl, egressScope: request.egressScope,
       foremanMailbox: request.foremanMailbox, projectSources: request.projectSources,
       materialFiles: request.materialFiles, platformContractRoot: request.platformContractRoot, operatorMailbox: request.operatorMailbox,
-      trustedForeman: request.trustedForeman, operatorWritableWorkspace: request.operatorWritableWorkspace, foremanWorkspace: request.foremanWorkspace, foremanHome: request.foremanHome, operatorSandboxGrant: request.operatorSandboxGrant, operatorSandboxMounts: request.operatorSandboxMounts,
+      trustedForeman: request.trustedForeman, operatorWritableWorkspace: request.operatorWritableWorkspace, foremanWorkspace: request.foremanWorkspace, foremanHome: request.foremanHome, operatorSandboxGrant: request.operatorSandboxGrant, operatorSandboxMounts: request.operatorSandboxMounts, machineWorkspace: request.machineWorkspace,
     });
     return new OfficialCliSession(process, request.resumeId ?? `${this.definition.id}:${this.clock.now().getTime()}`, this.definition.id, ephemeralPi, request.resumeId);
   }
 }
 
 export function harnessProcessCommand(
-  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "network" | "allowOperatorBridge" | "stdin" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "operatorWritableWorkspace" | "foremanWorkspace" | "foremanHome" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts" | "piModelsFile" | "kimiConfigFile" | "antigravitySettingsFile" | "objectiveWorkerMailbox" | "containerImageLaunch">,
+  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "network" | "allowOperatorBridge" | "stdin" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "operatorWritableWorkspace" | "foremanWorkspace" | "foremanHome" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts" | "machineWorkspace" | "piModelsFile" | "kimiConfigFile" | "antigravitySettingsFile" | "objectiveWorkerMailbox" | "containerImageLaunch">,
   relay?: Pick<HarnessRelay, "network" | "image">,
 ): { command: string[]; env: Record<string, string> } {
   const { command, env } = processCommand(argv, options, relay);
@@ -756,7 +758,7 @@ function materialMountPath(path: string) {
 }
 
 function processCommand(
-  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "containerImageLaunch" | "pullPolicy" | "network" | "allowOperatorBridge" | "stdin" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "operatorWritableWorkspace" | "foremanWorkspace" | "foremanHome" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts" | "piModelsFile" | "kimiConfigFile" | "antigravitySettingsFile" | "objectiveWorkerMailbox">,
+  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "containerImageLaunch" | "pullPolicy" | "network" | "allowOperatorBridge" | "stdin" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "operatorWritableWorkspace" | "foremanWorkspace" | "foremanHome" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts" | "machineWorkspace" | "piModelsFile" | "kimiConfigFile" | "antigravitySettingsFile" | "objectiveWorkerMailbox">,
   relay?: Pick<HarnessRelay, "network" | "image">, containerName?: string, checkpoint?: ReturnType<typeof openDeepSeekOperatorCheckpoint>,
   client = options.containerImage ? selectedContainerClient() : undefined,
 ) {
@@ -846,6 +848,13 @@ function processCommand(
     );
     env[operatorMailboxEnv] = image ? operatorMailboxTarget : root;
   }
+  if (options.machineWorkspace) {
+    if (!materialMountPath(options.machineWorkspace)?.isDirectory() || /[,\u0000]/.test(options.machineWorkspace) || image && !canMount) {
+      throw new Error("Machine development requires a canonical local workspace");
+    }
+    if (image) mounts.push("--mount", `type=bind,source=${options.machineWorkspace},target=${machineWorkspaceTarget},rw`);
+    env[machineWorkspaceEnv] = image ? machineWorkspaceTarget : options.machineWorkspace;
+  }
   if (options.materialFiles) {
     if (!canMount) throw new Error("Material file mounts require a local container runtime with host path access");
     if (options.foremanMailbox !== undefined) throw new Error("Material file mounts cannot be combined with a Foreman mailbox");
@@ -919,7 +928,7 @@ function processCommand(
   if (image && !options.trustedForeman && !grant.mounts.some(({ target }) => target === "/workspace")) {
     mounts.push("--tmpfs", "/workspace:rw,exec,nosuid,nodev,mode=1777");
   }
-  const platformNames = [platformContractEnv, operatorMailboxEnv, operatorToolManifestEnv, "MAO_FOREMAN_MAILBOX"].filter((name) => env[name] !== undefined);
+  const platformNames = [platformContractEnv, operatorMailboxEnv, operatorToolManifestEnv, machineWorkspaceEnv, "MAO_FOREMAN_MAILBOX"].filter((name) => env[name] !== undefined);
   const envFlags = [...new Set([...envNames, ...platformNames])].flatMap((name) => ["--env", name]);
   const scratchFlags = Object.entries(scratch).flatMap(([name, value]) => ["--env", `${name}=${value}`]);
   const engine = client?.argv ?? [];

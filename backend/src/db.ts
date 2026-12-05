@@ -14,6 +14,7 @@ import { ManagedDatabase } from "./sqlite";
 import type { StateDatabase } from "./state-database";
 import { foremanPlanModeKey, foremanPlanScope, foremanPlansSchema, nextForemanPlan, planExecutionInput, planOwnerQuery, projectForemanPlan, type ForemanPlanRow, type ForemanPlanPatch, type ForemanPlanEntry } from "./foreman-plans";
 import { authoredMachineStateSchema } from "./authored-machine-state";
+import { machineDevelopmentSchema } from "./machine-development-types";
 import { factoryLinkFromRow, factoryLinkProblem, factoryLinksQuery, factoryLinksSchema, lockedFactoryLinksQueries, type FactoryLink, type FactoryLinkMutation, type FactoryLinkRow } from "./factory-links";
 import { runningUnitActivityProjects, unitActivityChangedEvent } from "./factory-workarea-counts";
 import { businessRunInputs, preserveBusinessRunParameters } from "./business-run-parameters";
@@ -324,6 +325,7 @@ export class SqliteStore {
         created_at TEXT NOT NULL, updated_at TEXT NOT NULL
       );
       ${authoredMachineStateSchema}
+      ${machineDevelopmentSchema}
       CREATE TABLE IF NOT EXISTS business_runs (
         id TEXT PRIMARY KEY, business_system_id TEXT NOT NULL, status TEXT NOT NULL,
         trigger TEXT NOT NULL, metadata TEXT NOT NULL DEFAULT '{}', external_id TEXT,

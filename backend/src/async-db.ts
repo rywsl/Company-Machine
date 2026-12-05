@@ -23,6 +23,7 @@ import { foremanPlanModeKey, foremanPlanScope, foremanPlansSchema, nextForemanPl
 import { archivePublicationSchema } from "./archive-publications";
 import { archiveInstallationSchema } from "./archive-installation-schema";
 import { authoredMachineStateSchema } from "./authored-machine-state";
+import { machineDevelopmentSchema } from "./machine-development-types";
 import { factoryRunContinuation, factoryRunDispatchEvent, factoryRunPlan, factoryRunSchema, factoryTargetUnavailable, insertFactoryRunContinuation, runAcceptanceFailure, selectFactoryRunContinuation, selectFactoryRunEdges, selectPendingFactoryRunContinuations, updateFactoryRunContinuation, type FactoryRunContinuationRow, type FactoryRunEdge, type FactoryRunRequest } from "./factory-run";
 import { buildInClause, insertIgnore, upsert } from "./sql";
 import type { OperatorHarnessMismatch } from "./operator-binding";
@@ -260,6 +261,7 @@ export class AsyncBusinessStore {
         created_at TEXT NOT NULL, updated_at TEXT NOT NULL
       );
       ${authoredMachineStateSchema}
+      ${machineDevelopmentSchema}
       ${archiveInstallationSchema}
       ${archivePublicationSchema}
       CREATE TABLE IF NOT EXISTS business_graph_releases (
