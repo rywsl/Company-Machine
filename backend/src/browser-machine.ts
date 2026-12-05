@@ -1,7 +1,7 @@
 import { canonicalBytes, digestBytes, randomUuid, SystemClock, type Clock } from "./legacy/foundation";
 import { FactoryError } from "./legacy/errors";
 import type { LoginSpec } from "./browser-authorization";
-import { relatedAuthorizationTabs, verificationPage, webBusinessOrigin, webVerificationMatch, type WebLoginMatch } from "./browser-verification";
+import { adminLoginConfirmation, relatedAuthorizationTabs, verificationPage, webBusinessOrigin, webVerificationMatch, type WebLoginMatch } from "./browser-verification";
 import type { AttemptBrowserVision } from "./browser-vision";
 import type { BrowserAction, BrowserCondition, ManagedBrowser } from "./managed-browser";
 import type { BusinessUnit } from "./models";
@@ -160,7 +160,7 @@ export class BrowserMachineRuntime {
     const cardKey = this.db.dialect === "mysql" ? "CONCAT('browser-auth:',ticket.id)" : "('browser-auth:' || ticket.id)";
     return {
       sql: `SELECT ticket.id,ticket.config,ticket.tab_id,
-        CASE WHEN ticket.detail='confirmed-by-admin' OR EXISTS (
+        CASE WHEN ticket.detail=? OR EXISTS (
           SELECT 1 FROM human_action_cards AS card WHERE card.source_ref=ticket.id
             AND card.project_id=${field("projectId")} AND card.idempotency_key=${cardKey}
             AND card.kind='browser_authorization' AND card.status='applied' AND card.answered_by='admin'
@@ -171,7 +171,7 @@ export class BrowserMachineRuntime {
           AND grant_row.binding_name=${field("name")} AND grant_row.resource_id=${field("accountId")} AND grant_row.revoked_at IS NULL
         WHERE signal.unit_id=? AND signal.business_system_id=? AND ticket.status IN ('finishing','applied')
           AND ticket.tab_id<>'' AND ${field("mode")}='web'`,
-      parameters: [caller.unitId, caller.businessSystemId],
+      parameters: [adminLoginConfirmation,caller.unitId,caller.businessSystemId],
     };
   }
 

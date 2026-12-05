@@ -381,10 +381,13 @@ export class BrowserAuthorizations {
       ? verificationProgress(row,spec,showDeviceCode) : undefined;
     const canOpenVerification = showDeviceCode && pending && spec.mode === "web" && Boolean(spec.match)
       && ["open", "claimed"].includes(card.status) && chrome.state === "ready";
+    const canConfirmLogin = showDeviceCode && pending && ["open", "claimed"].includes(card.status) && chrome.state === "ready"
+      && tabs.some(tab => new URL(tab.url).origin === webBusinessOrigin(spec));
     return { stage, mode: spec.mode, origin, ...buttons,
       ...(showDeviceCode && pending && { canFocus, nativeFocused, popup: Boolean(current?.openerId) }),
       ...(canReopen && { canReopen }),
       ...(canOpenVerification && { canOpenVerification }),
+      ...(canConfirmLogin && { canConfirmLogin }),
       ...(verification && { verification }),
       ...(showDeviceCode && dialog && { dialog }),
       ...(showDeviceCode && userCode && /^[A-Z0-9 -]{4,32}$/i.test(userCode) && { userCode }) };
@@ -394,6 +397,51 @@ export class BrowserAuthorizations {
     if (!this.chrome.hasLiveAuthorizationTab) return tabs;
     const live = await Promise.all(tabs.map(tab => this.chrome.hasLiveAuthorizationTab(accountId,tab.id)));
     return tabs.filter((_, index) => live[index]);
+  }
+  async canConfirmLogin(id: string): Promise<boolean> {
+    const row = await this.row(id);
+    if (row?.status !== "pending" || !row.tab_id || this.chrome.status().state !== "ready") return false;
+    const spec = storedSpec(row.config);
+    const origin = webBusinessOrigin(spec);
+    return Boolean(origin && (await this.liveLinkedTabs(spec.accountId,row.tab_id)).some(tab => new URL(tab.url).origin === origin));
+  }
+  async confirmLogin(id: string, projectId: string): Promise<"confirmed" | "denied" | "conflict"> {
+    return this.withAuthorizationTab(id,async () => {
+      const db = this.store.db;
+      const row = await this.row(id);
+      if (!row) return "denied";
+      const spec = storedSpec(row.config);
+      const origin = webBusinessOrigin(spec);
+      if (spec.projectId !== projectId || !origin) return "denied";
+      const card = await db.query<{status: string; answered_by: string | null}>(`SELECT status,answered_by FROM human_action_cards
+        WHERE source_ref=? AND kind='browser_authorization' AND idempotency_key=? AND project_id=?`).get(id,cardKey(id),projectId);
+      if (!card) return "denied";
+      if (row.status === "applied" && card.status === "applied" && card.answered_by === "admin") return "confirmed";
+      if (["verified","finishing"].includes(row.status) && row.detail === adminLoginConfirmation
+        && ["open","claimed"].includes(card.status)) return "confirmed";
+      if (row.status !== "pending" || row.expires <= this.store.timestamp() || !["open","claimed"].includes(card.status)
+        || this.chrome.status().state !== "ready" || !row.tab_id) return "conflict";
+      const pendingSignal = async () => {
+        const signal = await getPendingBusinessResourceSignal(db,spec.signalId);
+        return signal?.project_id === projectId && signal.names.includes(spec.name);
+      };
+      if (!await pendingSignal()) return "denied";
+      const tabs = this.preferredTabs(id,await this.liveLinkedTabs(spec.accountId,row.tab_id));
+      for (const tab of tabs.reverse()) {
+        if (new URL(tab.url).origin !== origin) continue;
+        const live = await this.chrome.observe(spec.accountId,tab.id).catch(() => undefined);
+        if (!live || new URL(live.url).origin !== origin) continue;
+        if (!await pendingSignal()) return "denied";
+        const confirmed = await db.query(`UPDATE browser_authorizations SET status='verified',tab_id=?,detail=?
+          WHERE id=? AND status='pending' AND config=? AND tab_id=? AND expires>? AND ${activeCard}`)
+          .run(tab.id,adminLoginConfirmation,id,row.config,row.tab_id,this.store.timestamp(),cardKey(id));
+        if (!confirmed.changes) return "conflict";
+        this.verificationTabs.delete(id);
+        this.transitioned();
+        return "confirmed";
+      }
+      return "conflict";
+    });
   }
   async nativeTabScope(id: string): Promise<{ accountId: string; tabIds: string[] }> {
     const row = await this.row(id);
@@ -599,8 +647,11 @@ export class BrowserAuthorizations {
     const disposition = await this.complete(spec,secretId);
     if (disposition === "ended") { await this.fail(row.id,"原任务已结束或已经使用其他资源",true); return; }
     const detail = disposition === "waiting" ? "已授权，等待其余资源" : "已授权，原任务已恢复";
-    await db.query("UPDATE human_action_cards SET status='applied',answer=?,answered_by='browser',updated_at=? WHERE source_ref=? AND kind='browser_authorization' AND status IN ('open','claimed')")
-      .run(JSON.stringify({state:"available"}),this.store.timestamp(),row.id);
+    const administratorConfirmed = spec.mode === "web" && row.detail === adminLoginConfirmation;
+    await db.query(`UPDATE human_action_cards SET status='applied',answer=?,answered_by=?,updated_at=?
+      WHERE source_ref=? AND kind='browser_authorization' AND idempotency_key=? AND status IN ('open','claimed')`)
+      .run(JSON.stringify({state:"available",...(administratorConfirmed && {confirmedBy:"admin"})}),
+        administratorConfirmed ? "admin" : "browser",this.store.timestamp(),row.id,cardKey(row.id));
     const done = await db.query("UPDATE browser_authorizations SET status='applied',next_poll=?,detail=? WHERE id=? AND status='finishing'").run(renewAt,detail,row.id);
     if (done.changes) {
       this.releaseNative(row.id);

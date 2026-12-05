@@ -236,6 +236,69 @@ test("Operator resumes the exact verified tab and loses that session after revoc
   }
 });
 
+test("Operator uses a manually confirmed business tab without a verification selector", async () => {
+  const store = new SqliteStore(":memory:", ":memory:");
+  try {
+    const system = store.createBusinessSystem({name:"Manual browser fixture"});
+    const project = store.createIntake({name:"Shipping console",business_system_id:system.id,skip_default_units:true});
+    const unit = store.createBusinessUnit({id:"manual-operator",businessSystemId:system.id,projectId:project.id,kind:"operator",
+      name:"Shipping",status:"ready",metadata:{}});
+    const page = pageFixture();
+    const entry = "https://login.example.com/sign-in";
+    const config = {mode:"web",projectId:project.id,signalId:"manual-signal",accountId:"profile",name:"SHIPMENTS",entry,businessOrigin:origin};
+    const runtime = new BrowserMachineRuntime(store.db,page.browser);
+    const caller = {unitId:unit.id,unitRunId:"resumed-attempt",runId:"resumed-run",businessSystemId:system.id};
+    const call = (op:string,args:Record<string,unknown> = {}) => runtime.operatorSession(op,args,caller,async () => true);
+    const sessionId = "manual-login";
+    const tabId = "confirmed-tab";
+    page.tabs.set(tabId,{id:tabId,openerId:sessionId,url:origin+"/shipping",title:"Confirmed"});
+    page.tabs.set("same-site",{id:"same-site",openerId:sessionId,url:origin+"/shipping",title:"Unconfirmed sibling"});
+    page.revealReceipt("same-site");
+    store.db.query(`INSERT INTO operator_foreman_signals
+      (id,run_id,unit_run_id,unit_id,business_system_id,project_id,kind,severity,summary,source,dedupe_key,status,created_at,updated_at)
+      VALUES (?,'earlier-run','earlier-attempt',?,?,?,'secret_request','blocking','Sign in','resource_dispatch',?,'resolved',?,?)`)
+      .run(config.signalId,unit.id,system.id,project.id,config.signalId,unit.updatedAt,unit.updatedAt);
+    store.db.query(`INSERT INTO browser_authorizations (id,status,config,tab_id,expires,next_poll,poll_seconds,detail)
+      VALUES (?,'pending',?,?,?,0,5,'')`).run(sessionId,JSON.stringify(config),tabId,unit.updatedAt);
+    expect(await call("browser.session.list")).toMatchObject({items:[]});
+    store.db.query(`INSERT INTO business_resource_grants (unit_id,binding_name,kind,resource_id,updated_at)
+      VALUES (?,'SHIPMENTS','browser_account','profile',?)`).run(unit.id,unit.updatedAt);
+    expect(await call("browser.session.list")).toMatchObject({items:[]});
+    store.db.query("UPDATE browser_authorizations SET status='finishing',detail='confirmed-by-admin' WHERE id=?").run(sessionId);
+    const expected = {items:[{id:sessionId,name:config.name,origin}]};
+    expect(await call("browser.session.list")).toMatchObject(expected);
+
+    const card = store.createHumanActionCard({kind:"browser_authorization",title:"Authorize",summary:config.name,sourceRef:sessionId,
+      projectId:project.id,businessSystemId:system.id,idempotencyKey:"browser-auth:"+sessionId,payload:{},answerSchema:{}});
+    store.db.query("UPDATE human_action_cards SET status='applied',answered_by='admin',answer=? WHERE id=?")
+      .run(JSON.stringify({state:"available",confirmedBy:"admin"}),card.id);
+    store.db.query("UPDATE browser_authorizations SET status='applied',detail='Ready' WHERE id=?").run(sessionId);
+    expect(await call("browser.session.list")).toMatchObject(expected);
+    expect(await call("browser.session.observe",{sessionId,accountId:"other-account",tabId:"same-site"})).toMatchObject({page:{title:"Confirmed"}});
+    await call("browser.session.step",{sessionId,action:{type:"click",selector:"#open"}});
+    expect(page.clicks()).toBe(1);
+    await expect(call("browser.session.step",{sessionId,action:{type:"navigate",url:entry}})).rejects.toHaveProperty("code","BROWSER_MACHINE_INVALID");
+
+    page.tabs.get(tabId)!.url = entry;
+    await expect(call("browser.session.observe",{sessionId})).rejects.toHaveProperty("code","BROWSER_SESSION_UNAVAILABLE");
+    store.db.query("UPDATE browser_authorizations SET config=? WHERE id=?")
+      .run(JSON.stringify({...config,match:{origin,pathPrefix:"/shipping",selector:"#receipt"}}),sessionId);
+    await expect(call("browser.session.observe",{sessionId})).rejects.toHaveProperty("code","BROWSER_SESSION_UNAVAILABLE");
+    expect(store.db.query("SELECT tab_id FROM browser_authorizations WHERE id=?").get(sessionId)).toEqual({tab_id:tabId});
+    page.tabs.get(tabId)!.url = origin+"/shipping";
+    store.db.query("UPDATE business_resource_grants SET resource_id='different-account' WHERE unit_id=?").run(unit.id);
+    expect(await call("browser.session.list")).toMatchObject({items:[]});
+    await expect(call("browser.session.observe",{sessionId})).rejects.toHaveProperty("code","BROWSER_SESSION_UNAVAILABLE");
+    store.db.query("UPDATE business_resource_grants SET resource_id='profile',revoked_at=? WHERE unit_id=?").run(unit.updatedAt,unit.id);
+    expect(await call("browser.session.list")).toMatchObject({items:[]});
+    await expect(call("browser.session.observe",{sessionId})).rejects.toHaveProperty("code","BROWSER_SESSION_UNAVAILABLE");
+    store.db.query("UPDATE business_resource_grants SET revoked_at=NULL WHERE unit_id=?").run(unit.id);
+    store.db.query("UPDATE browser_authorizations SET status='cancelled' WHERE id=?").run(sessionId);
+    expect(await call("browser.session.list")).toMatchObject({items:[]});
+    await expect(call("browser.session.observe",{sessionId})).rejects.toHaveProperty("code","BROWSER_SESSION_UNAVAILABLE");
+  } finally { store.close(); }
+});
+
 const chrome = process.env.MAO_TEST_CHROME_EXECUTABLE;
 
 if (chrome) test("a temporary Operator program observes a canvas-only change with no viewer and releases capture on revocation", {timeout:60_000}, async () => {

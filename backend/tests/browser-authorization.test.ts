@@ -578,7 +578,7 @@ test("status ticket streams a single sanitized card and rejects workspace traffi
     for (let attempt = 0; attempt < 10 && !frames.length; attempt++) await new Promise<void>((resolve) => setTimeout(resolve, 10));
     expect(frames).toEqual([JSON.stringify({ type: "authorization_status", status: {
       stage: "waiting", mode: "web", origin, canFocus: true, nativeFocused: false, popup: false,
-      canOpenVerification:true,verification:{code:"no_verification_page",verificationOriginPath:origin+"/account"},
+      canOpenVerification:true,canConfirmLogin:true,verification:{code:"no_verification_page",verificationOriginPath:origin+"/account"},
     } })]);
     f.store.cancelHumanActionCard(ticket.cardId, "admin");
     sockets.changed();
@@ -703,6 +703,59 @@ test("a registered homepage needs a visible authenticated marker to verify", asy
     expect(f.applied).toHaveLength(1);
   } finally {
     await auth.close();
+    f.store.close();
+  }
+});
+
+for (const matched of [false,true]) test(`admin confirms a live business tab ${matched ? "with" : "without"} an automatic verification rule`, async () => {
+  const f = fixture();
+  const system = f.store.createBusinessSystem({name:"Manual sign-in fixture"});
+  const project = f.store.createIntake({name:"Sign in",business_system_id:system.id,skip_default_units:true});
+  const unit = f.store.createBusinessUnit({id:"manual-sign-in-operator",businessSystemId:system.id,projectId:project.id,
+    kind:"operator",name:"Operator",status:"ready",metadata:{}});
+  const run = f.store.createBusinessRun(system.id,"manual",{},[],true)!;
+  const attempt = f.store.listUnitRuns(run.id)[0];
+  const pending = f.store.enqueueOperatorSignal({...businessResourceSignal(unit,attempt,new Map([[f.base.name,"Login"]])),
+    dedupeKey:"manual-login-confirmation"});
+  f.store.db.query("UPDATE unit_runs SET status='waiting_resources',waiting_foreman_id=? WHERE id=?")
+    .run(pending.envelope.id,attempt.id);
+  const dispatched: string[] = [];
+  const workbench = new BrowserWorkbench(f.chrome,f.store,f.vault,id=>{dispatched.push(id);},{localTest:true});
+  const admin = {admin:true,mailbox:false,canProject:(id: string)=>id === project.id};
+  try {
+    const businessOrigin = "https://service.example";
+    const spec = loginSpec({...f.base,projectId:project.id,signalId:pending.signal.id,mode:"web",entry:origin+"/login",
+      businessOrigin,...(matched && {match:{origin:businessOrigin,pathPrefix:"/account",selector:"#account"}})},callback,true);
+    expect(Boolean(spec.match)).toBe(matched);
+    const ticket = await workbench.auth.start(spec);
+    await until(workbench.auth,ticket.id,"pending");
+    const post = (access = admin, payload: object = {}, id = ticket.id) => workbench.handle(
+      new Request(`${origin}/api/v1/browser/authorizations/${id}/confirm-login`,{
+        method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(payload),
+      }),access);
+    expect((await post({...admin,admin:false})).status).toBe(403);
+    expect((await post({...admin,mailbox:true})).status).toBe(403);
+    expect((await post({...admin,canProject:()=>false})).status).toBe(403);
+    expect((await post(admin,{tabId:"supplied"})).status).toBe(400);
+    const oauth = await workbench.auth.start(provider("pkce",{...spec,name:"OAUTH"}));
+    expect((await post(admin,{},oauth.id)).status).toBe(403);
+    f.tabs.set("unrelated",{id:"unrelated",url:businessOrigin+"/account",title:"Unrelated"});
+    f.tabs.set("identity-provider",{id:"identity-provider",openerId:ticket.id,url:"https://identity.example/login",title:"Provider"});
+    expect((await post()).status).toBe(409);
+    expect(await workbench.auth.canConfirmLogin(ticket.id)).toBe(false);
+    f.tabs.set("business-popup",{id:"business-popup",openerId:"identity-provider",url:businessOrigin+"/account",title:"Business"});
+    expect(await workbench.auth.canConfirmLogin(ticket.id)).toBe(true);
+    const confirmed = await Promise.all([post(),post()]);
+    for (const response of confirmed) expect(await response.json()).toEqual({confirmed:true});
+    await until(workbench.auth,ticket.id,"applied");
+    expect(await workbench.auth.find(ticket.id)).toMatchObject({tab_id:"business-popup"});
+    expect(f.store.db.query("SELECT answered_by,answer FROM human_action_cards WHERE id=?").get(ticket.cardId)).toEqual({
+      answered_by:"admin",answer:JSON.stringify({state:"available",confirmedBy:"admin"}),
+    });
+    expect(await (await post()).json()).toEqual({confirmed:true});
+    expect(dispatched).toEqual([run.id]);
+  } finally {
+    await workbench.close();
     f.store.close();
   }
 });
