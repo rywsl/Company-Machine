@@ -1,0 +1,274 @@
+import { createHash } from "node:crypto";
+import { chmodSync, mkdtempSync } from "node:fs";
+import { mkdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { resolveGitExecutable } from "../runtime/git";
+import {
+  captureAuthoredProjectSource, extractAuthoredProjectSource, maxAuthoredProjectSourceSize, readAuthoredProjectSourceArchive,
+} from "./authored-project-source";
+import { digestBytes } from "./legacy/foundation";
+import { machineFailure, type MachineWorkspace } from "./machine-development-types";
+import type { BlobProvider } from "./providers";
+import { createZip } from "./zip";
+
+const text = new TextDecoder();
+const oid = /^[0-9a-f]{40}$/;
+const empty = "0".repeat(40);
+const bundleLimit = 128 * 1024 * 1024;
+const refName = /^[A-Za-z0-9][A-Za-z0-9_-]{0,62}(?:\/[A-Za-z0-9][A-Za-z0-9_-]{0,62})*$/;
+const bundleRef = /^refs\/(?:heads\/[A-Za-z0-9][A-Za-z0-9_/-]{0,149}|mao\/drafts\/[0-9a-f]{40})$/;
+
+async function git(args: string[], options: { cwd?: string; input?: string; env?: Record<string, string>; max?: number; allow?: boolean } = {}) {
+  const env = Object.fromEntries(["PATH", "Path", "SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR"].flatMap(key =>
+    process.env[key] ? [[key, process.env[key]!]] : []));
+  const processGit = Bun.spawn([resolveGitExecutable(), "-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false", ...args], {
+    env: { ...env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0", ...options.env },
+    cwd: options.cwd, stdin: options.input === undefined ? "ignore" : Buffer.from(options.input), stdout: "pipe", stderr: "ignore",
+  });
+  const timer = setTimeout(() => processGit.kill(), 25_000);
+  const reader = processGit.stdout.getReader();
+  const chunks: Uint8Array[] = [];
+  let length = 0;
+  try {
+    for (;;) {
+      const result = await reader.read();
+      if (result.done) break;
+      length += result.value.byteLength;
+      if (length > (options.max ?? 1024 * 1024)) machineFailure("MACHINE_GIT_LIMIT", "Git 操作超出输出大小限制");
+      chunks.push(result.value);
+    }
+    if (await processGit.exited !== 0) {
+      if (options.allow) return undefined;
+      machineFailure("MACHINE_GIT_FAILED", "Machine Git 操作失败");
+    }
+    return Buffer.concat(chunks);
+  } finally {
+    clearTimeout(timer);
+    reader.releaseLock();
+    if (processGit.exitCode === null) processGit.kill();
+    await processGit.exited;
+  }
+}
+
+const branchRef = (value: unknown) => {
+  if (typeof value !== "string" || value.length > 140 || !refName.test(value)) machineFailure("MACHINE_GIT_REF", "Git 分支名称无效");
+  return `refs/heads/${value}`;
+};
+
+async function temp<T>(work: (directory: string) => Promise<T>): Promise<T> {
+  const directory = mkdtempSync(join(tmpdir(), "mao-machine-git-"));
+  try { return await work(directory); }
+  finally { await rm(directory, { recursive: true, force: true, maxRetries: 3 }); }
+}
+
+export class MachineGit {
+  readonly path: string;
+
+  constructor(root: string, machineId: string, private readonly blob: Pick<BlobProvider, "put" | "get" | "head">) {
+    this.path = resolve(root, "machine-git", createHash("sha256").update(machineId).digest("hex"));
+  }
+
+  private call(args: string[], options?: Parameters<typeof git>[1]) { return git([`--git-dir=${this.path}`, ...args], options); }
+
+  async ensure(bundle?: string) {
+    if (await stat(join(this.path, "HEAD")).catch(() => undefined)) return;
+    const parent = join(this.path, "..");
+    await mkdir(parent, { recursive: true });
+    const repo = mkdtempSync(join(parent, "init-"));
+    try {
+      await git(["init", "--bare", "--initial-branch=main", "--object-format=sha1", repo]);
+      if (bundle) await this.restoreBundle(repo, bundle);
+      await rename(repo, this.path).catch(async error => {
+        if (!(await stat(join(this.path, "HEAD")).catch(() => undefined))) throw error;
+      });
+    } finally { await rm(repo, { recursive: true, force: true }); }
+  }
+
+  async head(branch: unknown = "main") {
+    const output = await this.call(["rev-parse", "--verify", branchRef(branch)], { allow: true });
+    return output?.toString().trim() ?? null;
+  }
+
+  async listBranches() {
+    const output = await this.call(["for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads"], { max: 256 * 1024 });
+    return text.decode(output).trim().split("\n").filter(Boolean).map(line => {
+      const [branch, commit] = line.split(" ");
+      return { branch, commit };
+    });
+  }
+
+  async resolve(value: unknown = "main") {
+    const full = typeof value === "string" && oid.test(value) ? value : branchRef(value);
+    const output = await this.call(["rev-parse", "--verify", `${full}^{commit}`], { allow: true });
+    const commit = output?.toString().trim();
+    if (!commit || !oid.test(commit)) machineFailure("MACHINE_GIT_REF", "找不到 Machine 的 Git 提交");
+    return commit;
+  }
+
+  async branch(name: unknown, from: unknown) {
+    const ref = branchRef(name);
+    const commit = await this.resolve(from);
+    if (!(await this.call(["update-ref", ref, commit, empty], { allow: true }))) {
+      machineFailure("MACHINE_GIT_CONFLICT", "Git 分支已存在");
+    }
+    return { branch: name, commit };
+  }
+
+  private async files(commit: string) {
+    const listing = await this.call(["ls-tree", "-rlz", commit], { max: 4 * 1024 * 1024 });
+    const entries = text.decode(listing).split("\0").filter(Boolean).map(entry => {
+      const separator = entry.indexOf("\t");
+      const [mode, type, id, size] = entry.slice(0, separator).trim().split(/ +/);
+      if (separator < 0 || type !== "blob" || !["100644", "100755"].includes(mode) || !oid.test(id) || !/^\d+$/.test(size)) {
+        machineFailure("MACHINE_GIT_TREE", "Git 提交仅支持普通文件");
+      }
+      return { id, name: entry.slice(separator + 1), size: Number(size) };
+    });
+    if (entries.length > 10_000 || entries.reduce((sum, entry) => sum + entry.size + Buffer.byteLength(entry.name) * 2 + 76, 22) > maxAuthoredProjectSourceSize) {
+      machineFailure("MACHINE_GIT_LIMIT", "Git 提交内容超过源码归档限制");
+    }
+    const data = await this.call(["cat-file", "--batch"], { input: entries.map(entry => entry.id + "\n").join(""), max: maxAuthoredProjectSourceSize });
+    const files = new Map<string, Uint8Array>();
+    let at = 0;
+    for (const { id, name, size } of entries) {
+      const end = data!.indexOf(10, at);
+      if (end < 0 || data!.toString("ascii", at, end) !== `${id} blob ${size}` || data![end + 1 + size] !== 10) {
+        machineFailure("MACHINE_GIT_TREE", "Git 文件内容校验失败");
+      }
+      files.set(name, data!.subarray(end + 1, end + 1 + size));
+      at = end + size + 2;
+    }
+    return files;
+  }
+
+  async checkout(ref: unknown, workspace: MachineWorkspace, folder: unknown) {
+    if (typeof folder !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/.test(folder)) {
+      machineFailure("MACHINE_GIT_WORKSPACE", "请指定工作区中尚未创建的子目录");
+    }
+    const commit = await this.resolve(ref);
+    const directory = join(await realpath(workspace.root), folder);
+    const files = await this.files(commit);
+    const verified = files.size ? await readAuthoredProjectSourceArchive(await createZip(files)) : files;
+    await mkdir(directory, { mode: 0o700 }).catch(() => machineFailure("MACHINE_GIT_WORKSPACE", "无法创建 Git 工作区，请使用新的子目录"));
+    await extractAuthoredProjectSource(verified, directory);
+    if (workspace.container) {
+      const directories = new Set<string>();
+      for (const name of verified.keys()) {
+        const file = join(directory, name);
+        chmodSync(file, 0o666);
+        for (let parent = dirname(file); parent !== directory; parent = dirname(parent)) directories.add(parent);
+      }
+      for (const child of directories) chmodSync(child, 0o777);
+      chmodSync(directory, 0o777);
+    }
+    return { commit, workspaceDir: folder };
+  }
+
+  async commit(workspace: MachineWorkspace, directory: string, branch: unknown, expected: unknown, message: string, actor: string, active?: () => Promise<void>) {
+    const source = workspace.target && (directory === workspace.target || directory.startsWith(`${workspace.target}/`))
+      ? directory.slice(workspace.target.length + 1) || "." : directory;
+    const archive = await captureAuthoredProjectSource(this.blob, workspace.root, source, workspace.container);
+    return this.commitArchive(archive.ref, branch, expected, message, actor, active);
+  }
+
+  async commitArchive(ref: string, branch: unknown, expected: unknown, message: string, actor: string, active?: () => Promise<void>) {
+    const name = branchRef(branch);
+    if (expected !== null && (typeof expected !== "string" || !oid.test(expected))) {
+      machineFailure("MACHINE_GIT_REF", "提交需要签出时的 Git HEAD，空分支指定 null");
+    }
+    const digest = /^cas:\/\/(sha256:[a-f0-9]{64})$/.exec(ref)?.[1];
+    if (!digest) machineFailure("MACHINE_GIT_TREE", "源码归档引用无效");
+    const info = await this.blob.head(digest);
+    if (!info || info.size > maxAuthoredProjectSourceSize) machineFailure("MACHINE_GIT_TREE", "源码归档不可用");
+    const archive = await this.blob.get(digest);
+    if (digestBytes(archive) !== digest) machineFailure("MACHINE_GIT_TREE", "源码归档校验失败");
+    const files = await readAuthoredProjectSourceArchive(archive);
+    return temp(async work => {
+      const treeDir = join(work, "tree");
+      await mkdir(treeDir);
+      await extractAuthoredProjectSource(files, treeDir);
+      const env = { GIT_INDEX_FILE: join(work, "index"), GIT_AUTHOR_NAME: actor, GIT_COMMITTER_NAME: actor,
+        GIT_AUTHOR_EMAIL: "machine@factory.invalid", GIT_COMMITTER_EMAIL: "machine@factory.invalid" };
+      await this.call([`--work-tree=${treeDir}`, "add", "--force", "--", "."], { env, cwd: treeDir });
+      const tree = (await this.call(["write-tree"], { env }))!.toString().trim();
+      const commit = (await this.call(["commit-tree", tree, ...(expected ? ["-p", await this.resolve(expected)] : []), "-F", "-"], {
+        env, input: message,
+      }))!.toString().trim();
+      await active?.();
+      const advanced = await this.call(["update-ref", name, commit, expected ?? empty], { allow: true });
+      if (!advanced) {
+        await this.call(["update-ref", `refs/mao/drafts/${commit}`, commit]);
+        return { status: "conflict" as const, commit, branch, head: await this.head(branch) };
+      }
+      return { status: "committed" as const, commit, branch, head: commit };
+    });
+  }
+
+  async history(ref: unknown, limit: number) {
+    const commit = await this.resolve(ref);
+    const output = await this.call(["log", `--max-count=${limit}`, "--format=%H%x00%P%x00%aI%x00%an%x00%s", "-z", commit, "--"]);
+    const fields = output!.toString().split("\0");
+    return Array.from({ length: Math.floor(fields.length / 5) }, (_, index) => {
+      const [commit, parents, date, author, message] = fields.slice(index * 5, index * 5 + 5);
+      return { commit, parents: parents ? parents.split(" ") : [], date, author, message };
+    });
+  }
+
+  async diff(from: unknown, to: unknown) {
+    const [before, after] = await Promise.all([this.resolve(from), this.resolve(to)]);
+    const output = await this.call(["diff", "--no-ext-diff", "--no-textconv", before, after, "--"], { max: 256 * 1024 });
+    return { from: before, to: after, diff: output!.toString() };
+  }
+
+  async snapshot(commit: string) {
+    const files = await this.files(await this.resolve(commit));
+    const bytes = await createZip(files);
+    await readAuthoredProjectSourceArchive(bytes);
+    const digest = digestBytes(bytes);
+    if (await this.blob.put(bytes, digest) !== digest) machineFailure("MACHINE_GIT_TREE", "源码归档存储校验失败");
+    return { sourceRef: `cas://${digest}`, files };
+  }
+
+  async bundle(knownSecrets: readonly string[] = []): Promise<string | undefined> {
+    const refs = await this.call(["for-each-ref", "--format=%(refname)"]);
+    if (!refs!.byteLength) return;
+    if (knownSecrets.some(Boolean)) {
+      const input = await this.call(["rev-list", "--objects", "--all", "--no-object-names"], { max: 16 * 1024 * 1024 });
+      const objects = await this.call(["cat-file", "--batch"], { input: input!.toString(), max: bundleLimit * 2 });
+      if (knownSecrets.some(value => value && objects!.includes(value))) {
+        machineFailure("MACHINE_GIT_SECRET", "Machine Git 历史包含已登记的密钥，无法导出");
+      }
+    }
+    return temp(async dir => {
+      const file = join(dir, "machine.bundle");
+      await this.call(["bundle", "create", file, "--branches", "--glob=refs/mao/drafts/*"]);
+      if ((await stat(file)).size > bundleLimit) machineFailure("MACHINE_GIT_LIMIT", "Machine Git 归档超过大小限制");
+      const bytes = await readFile(file);
+      const digest = digestBytes(bytes);
+      if (await this.blob.put(bytes, digest) !== digest) machineFailure("MACHINE_GIT_TREE", "Git 归档存储校验失败");
+      return `cas://${digest}`;
+    });
+  }
+
+  private async restoreBundle(repo: string, ref: string) {
+    const digest = /^cas:\/\/(sha256:[0-9a-f]{64})$/.exec(ref)?.[1];
+    if (!digest || ((await this.blob.head(digest))?.size ?? Infinity) > bundleLimit) machineFailure("MACHINE_GIT_TREE", "Git 归档引用不可用");
+    const bytes = await this.blob.get(digest);
+    if (digestBytes(bytes) !== digest) machineFailure("MACHINE_GIT_TREE", "Git 归档校验失败");
+    const file = join(repo, "restore.bundle");
+    await writeFile(file, bytes, { flag: "wx" });
+    try {
+      const command = (args: string[]) => git([`--git-dir=${repo}`, ...args]);
+      await command(["bundle", "verify", file]);
+      const listed = await command(["bundle", "list-heads", file]);
+      const refs = text.decode(listed).trim().split("\n").map(line => {
+        const [id, ref, ...extra] = line.split(" ");
+        if (extra.length || !oid.test(id) || !bundleRef.test(ref)) machineFailure("MACHINE_GIT_TREE", "Git 归档包含未识别引用");
+        return ref;
+      });
+      await command(["fetch", "--no-tags", file, ...refs.map(ref => `${ref}:${ref}`)]);
+      await command(["fsck", "--no-reflogs", "--strict"]);
+    } finally { await rm(file, { force: true }); }
+  }
+}

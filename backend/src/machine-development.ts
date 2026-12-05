@@ -1,0 +1,341 @@
+import type { AsyncBusinessStore } from "./async-db";
+import { authoredMachineDefinition } from "./authored-machine";
+import { AuthoredProjectSourceError } from "./authored-project-source";
+import { isDeveloperOperator } from "./operator-binding";
+import type { SqliteStore } from "./db";
+import { FactoryError } from "./legacy/errors";
+import { randomUuid } from "./legacy/foundation";
+import {
+  machineFailure, machineIdentifier, parseMachineManifest, parseMachineScope,
+  type MachineActor, type MachineDecision, type MachineDevelopmentState, type MachinePublishCandidate,
+  type MachinePublishPrepared, type MachineRelease, type MachineRequest, type MachineWorkspace,
+} from "./machine-development-types";
+import { MachineGit } from "./machine-git";
+import type { BusinessUnit } from "./models";
+import type { BlobProvider } from "./providers";
+
+export * from "./machine-development-types";
+
+type Store = SqliteStore | AsyncBusinessStore;
+type Row = { machine_id: string; business_system_id: string; revision: number; state: string };
+export type MachineDevelopmentRecord = { machineId: string; businessSystemId: string; projectId?: string; name: string; state: MachineDevelopmentState };
+
+const readOperations = new Set(["machine.dev.list", "machine.dev.status", "machine.dev.history", "machine.dev.diff"]);
+const optionsRead = ["machine.dev.list", "machine.dev.status", "machine.dev.history", "machine.dev.diff", "machine.dev.checkout"];
+const optionsWrite = ["machine.dev.create", "machine.dev.invite", "machine.dev.commit", "machine.dev.branch", "machine.dev.request", "machine.dev.decide", "machine.dev.publish", "machine.dev.rollback"];
+export const machineDevelopmentOperations = new Set([...optionsRead, ...optionsWrite]);
+export const isMachineDevelopmentRead = (op: string) => readOperations.has(op);
+
+export class MachineDevelopment {
+  constructor(private readonly options: {
+    root: string;
+    blob: Pick<BlobProvider, "get" | "head" | "put">;
+    store: Store;
+    publish?: (candidate: MachinePublishCandidate) => Promise<MachinePublishPrepared>;
+    prepareApproval?: (record: MachineDevelopmentRecord, audit: MachineDecision) => Promise<{ activate(): void; discard(): Promise<void> }>;
+    onChange?: (machineId: string) => void | Promise<void>;
+    notifyForeman?: (record: MachineDevelopmentRecord, request: MachineRequest, actor: MachineActor) => void | Promise<void>;
+  }) {}
+
+  private get store() { return this.options.store; }
+
+  private row(id: string) { return this.store.db.query<Row>("SELECT * FROM machine_development WHERE machine_id=?").get(id); }
+
+  private decode(row: Row, unit: BusinessUnit): MachineDevelopmentRecord {
+    return { machineId: unit.id, businessSystemId: unit.businessSystemId, projectId: unit.projectId,
+      name: unit.name, state: JSON.parse(row.state) as MachineDevelopmentState };
+  }
+
+  async get(machineId: string): Promise<MachineDevelopmentRecord | undefined> {
+    const row = await this.row(machineId);
+    const unit = row && await this.store.getBusinessUnit(machineId);
+    if (row && unit?.kind === "machine" && unit.status !== "archived") return this.decode(row, unit);
+  }
+
+  async list(systemId?: string) {
+    const sql = `SELECT m.* FROM machine_development m JOIN business_units u ON u.id=m.machine_id
+      JOIN business_systems s ON s.id=m.business_system_id
+      WHERE s.status='active' AND u.status<>'archived'${systemId ? " AND m.business_system_id=?" : ""} ORDER BY m.machine_id`;
+    const rows = await this.store.db.query<Row>(sql).all(...(systemId ? [systemId] : []));
+    const records = await Promise.all(rows.map(async row => ({ row, unit: await this.store.getBusinessUnit(row.machine_id) })));
+    return records.flatMap(({ row, unit }) => unit?.kind === "machine" ? [this.decode(row, unit)] : []);
+  }
+
+  private async checkActor(actor: MachineActor, systemId: string, projectId?: string) {
+    if (!machineIdentifier(actor.id) || actor.businessSystemId && actor.businessSystemId !== systemId
+      || actor.projectId && actor.projectId !== projectId || actor.active && !await actor.active()) {
+      machineFailure("MACHINE_DEVELOPMENT_FORBIDDEN", "当前身份无法访问该 Machine 的开发操作");
+    }
+    if ((await this.store.getBusinessSystem(systemId))?.status !== "active") {
+      machineFailure("MACHINE_DEVELOPMENT_UNAVAILABLE", "当前业务系统不可用");
+    }
+  }
+
+  private async checkOperator(id: string, systemId: string, projectId?: string) {
+    const unit = await this.store.getBusinessUnit(id);
+    if (!unit || !isDeveloperOperator(unit) || unit.status === "archived" || unit.businessSystemId !== systemId
+      || unit.projectId && unit.projectId !== projectId) machineFailure("MACHINE_DEVELOPMENT_FORBIDDEN", "Operator 不在当前 Machine 的业务范围内");
+  }
+
+  private async update(machineId: string, row: Row, state: MachineDevelopmentState, actor: MachineActor, projectId?: string) {
+    await this.checkActor(actor, row.business_system_id, projectId);
+    const statement = this.store.db.query(`UPDATE machine_development SET state=?,revision=revision+1 WHERE machine_id=? AND revision=?
+      AND EXISTS (SELECT 1 FROM business_units u JOIN business_systems s ON s.id=u.business_system_id
+        WHERE u.id=? AND u.kind='machine' AND u.status<>'archived' AND s.status='active')`);
+    const result = await statement.run(JSON.stringify(state), machineId, row.revision, machineId);
+    if (!result.changes) machineFailure("MACHINE_DEVELOPMENT_CONFLICT", "Machine 配置已发生变化，请读取最新状态后重试");
+  }
+
+  private async create(args: Record<string, unknown>, actor: MachineActor, systemId: string) {
+    const existingId = args.machineId;
+    const existing = machineIdentifier(existingId) ? await this.store.getBusinessUnit(existingId) : undefined;
+    if (existingId !== undefined && (!existing || existing.kind !== "machine" || existing.status === "archived" || Object.hasOwn(existing.metadata, "browserMachine")
+      || existing.businessSystemId !== systemId || !authoredMachineDefinition(existing))) {
+      machineFailure("MACHINE_DEVELOPMENT_UNAVAILABLE", "现有 Machine 需要有已发布的自编源码");
+    }
+    const projectId = existing ? existing.projectId : args.projectId ?? actor.projectId;
+    if (projectId !== undefined && (!machineIdentifier(projectId) || (await this.store.getProject(projectId))?.businessSystemId !== systemId)) {
+      machineFailure("MACHINE_DEVELOPMENT_UNAVAILABLE", "Machine 项目不在当前业务范围内");
+    }
+    await this.checkActor(actor, systemId, projectId);
+    if (actor.role === "operator") {
+      await this.checkOperator(actor.id, systemId, projectId);
+      if (existing) machineFailure("MACHINE_DEVELOPMENT_FORBIDDEN", "已有自编 Machine 由厂长初始化 Git 仓库后方可分配开发权限");
+    }
+    const name = existing?.name ?? detail(args.name, 160, "需要填写 Machine 名称");
+    if (existing && await this.row(existing.id)) return this.get(existing.id);
+    const machineId = existing?.id ?? `machine-${randomUuid()}`;
+    const git = new MachineGit(this.options.root, machineId, this.options.blob);
+    await git.ensure();
+    const definition = existing && authoredMachineDefinition(existing);
+    if (definition && !await git.head()) await git.commitArchive(definition.sourceRef, "main", null, "Import authored Machine source", actor.id);
+    await this.checkActor(actor, systemId, projectId);
+    if (!existing) await this.store.createBusinessUnit({ id: machineId, businessSystemId: systemId, projectId, kind: "machine",
+      name, status: "ready", metadata: { webMachine: true } });
+    const state: MachineDevelopmentState = { editors: actor.role === "operator" ? [actor.id] : [], releases: [], decisions: [] };
+    const command = this.store.db.dialect === "mysql" ? "INSERT IGNORE INTO" : "INSERT INTO";
+    const conflict = this.store.db.dialect === "mysql" ? "" : " ON CONFLICT(machine_id) DO NOTHING";
+    await this.store.db.query(`${command} machine_development(machine_id,business_system_id,revision,state) VALUES (?,?,1,?)${conflict}`)
+      .run(machineId, systemId, JSON.stringify(state));
+    return this.get(machineId);
+  }
+
+  async execute(op: string, args: Record<string, unknown>, actor: MachineActor, workspace?: MachineWorkspace): Promise<unknown> {
+    if (!machineDevelopmentOperations.has(op)) machineFailure("MACHINE_DEVELOPMENT_INVALID", "Machine 开发操作无效");
+    const systemId = args.systemId ?? actor.businessSystemId;
+    if (!machineIdentifier(systemId)) machineFailure("MACHINE_DEVELOPMENT_INVALID", "需要指定业务系统");
+    if (actor.role === "viewer" && !["machine.dev.list", "machine.dev.status"].includes(op)) {
+      machineFailure("MACHINE_DEVELOPMENT_FORBIDDEN", "当前身份不能操作 Git 或上线审批");
+    }
+    if (op === "machine.dev.create") return this.create(args, actor, systemId);
+    if (op === "machine.dev.list") {
+      await this.checkActor(actor, systemId, actor.projectId);
+      return { items: (await this.list(systemId)).filter(record => (!actor.projectId || record.projectId === actor.projectId)
+        && (actor.role !== "operator" || canDevelop(actor, record.state))) };
+    }
+    const machineId = args.machineId;
+    if (!machineIdentifier(machineId)) machineFailure("MACHINE_DEVELOPMENT_INVALID", "需要指定 Machine ID");
+    const unit = await this.store.getBusinessUnit(machineId);
+    const row = await this.row(machineId);
+    if (!row || unit?.kind !== "machine" || unit.status === "archived" || unit.businessSystemId !== systemId) {
+      machineFailure("MACHINE_DEVELOPMENT_UNAVAILABLE", "目标 Machine 不在当前业务范围内");
+    }
+    await this.checkActor(actor, systemId, unit.projectId);
+    const record = this.decode(row, unit);
+    const state = record.state;
+    if (actor.role === "operator") {
+      await this.checkOperator(actor.id, systemId, unit.projectId);
+      if (!canDevelop(actor, state)) machineFailure("MACHINE_DEVELOPMENT_FORBIDDEN", "该 Machine 尚未授予当前 Operator 开发权限");
+    }
+    if (op === "machine.dev.status") return record;
+    if (op === "machine.dev.invite") {
+      this.requireForeman(actor);
+      const id = args.operatorId;
+      if (!machineIdentifier(id)) machineFailure("MACHINE_DEVELOPMENT_INVALID", "需要指定 Operator ID");
+      await this.checkOperator(id, systemId, unit.projectId);
+      state.editors = [...new Set([...state.editors, id])];
+      await this.update(machineId, row, state, actor, unit.projectId);
+      return record;
+    }
+    if (op === "machine.dev.request") {
+      if (state.pending && actor.role === "operator" && state.pending.requestedBy !== actor.id) {
+        machineFailure("MACHINE_DEVELOPMENT_CONFLICT", "已有其他开发者提交的上线申请");
+      }
+      const scope = parseMachineScope(args.scope);
+      for (const id of scope.publishers) await this.checkOperator(id, systemId, unit.projectId);
+      const request = { id: `mr-${randomUuid()}`, scope, requestedBy: actor.id, requestedAt: this.store.timestamp(),
+        reason: detail(args.reason, 1500, "需要填写上线申请原因") };
+      state.pending = request;
+      await this.update(machineId, row, state, actor, unit.projectId);
+      if (actor.role === "operator") await this.options.notifyForeman?.(record, request, actor);
+      return record;
+    }
+    if (op === "machine.dev.decide") return this.decide(record, row, args, actor);
+    const git = new MachineGit(this.options.root, machineId, this.options.blob);
+    await git.ensure(state.gitBundleRef);
+    if (op === "machine.dev.publish" || op === "machine.dev.rollback") return this.release(git, record, row, op, args, actor);
+    const branch = args.branch ?? "main";
+    if (op === "machine.dev.branch") return git.branch(branch, args.from ?? "main");
+    if (op === "machine.dev.history") {
+      const ref = args.ref;
+      return { branches: await git.listBranches(), commits: ref ? await git.history(ref, 50) : await git.head() ? await git.history("main", 50) : [] };
+    }
+    if (op === "machine.dev.diff") return git.diff(args.from, args.to);
+    if (!workspace) machineFailure("MACHINE_GIT_WORKSPACE", "该操作需要当前 Agent 的工作区");
+    if (op === "machine.dev.checkout") return git.checkout(args.ref ?? branch, workspace, args.workspaceDir);
+    try {
+      return await git.commit(workspace, detail(args.workspaceDir, 4096, "需要工作区目录"), branch, args.expectedHead,
+        detail(args.message, 1000, "需要提交说明", true), actor.id, async () => {
+          const current = await this.get(machineId);
+          if (!current || !canDevelop(actor, current.state)) machineFailure("MACHINE_DEVELOPMENT_FORBIDDEN", "开发授权已失效");
+          await this.checkActor(actor, systemId, unit.projectId);
+        });
+    } catch (error) {
+      if (error instanceof AuthoredProjectSourceError) machineFailure("MACHINE_GIT_WORKSPACE", error.message);
+      throw error;
+    }
+  }
+
+  private requireForeman(actor: MachineActor) {
+    if (actor.role !== "foreman") machineFailure("MACHINE_DEVELOPMENT_FORBIDDEN", "上线授权由该业务的厂长审批");
+  }
+
+  private async decide(record: MachineDevelopmentRecord, row: Row, args: Record<string, unknown>, actor: MachineActor) {
+    this.requireForeman(actor);
+    const state = record.state;
+    const decision = args.decision;
+    if (decision !== "approve" && decision !== "reject" && decision !== "revoke") {
+      machineFailure("MACHINE_DEVELOPMENT_INVALID", "上线审批决定无效");
+    }
+    const pending = state.pending;
+    const approved = state.approval;
+    const targeted = args.requestId === (decision === "revoke" ? approved?.id : pending?.id);
+    const request = decision === "revoke" ? approved : pending;
+    if (!request || !targeted) machineFailure("MACHINE_DEVELOPMENT_CONFLICT", "上线审批对象已变化，请读取最新申请");
+    const audit: MachineDecision = { id: request.id, scope: request.scope, requestedBy: request.requestedBy, requestedAt: request.requestedAt,
+      requestReason: decision === "revoke" ? approved!.requestReason : pending!.reason, decidedBy: actor.id, decidedAt: this.store.timestamp(),
+      decision, reason: detail(args.reason, 1500, "需要填写审批理由") };
+    let prepared: Awaited<ReturnType<NonNullable<typeof this.options.prepareApproval>>> | undefined;
+    if (decision === "approve" && this.options.prepareApproval) {
+      try { prepared = await this.options.prepareApproval(record, audit); }
+      catch (error) {
+        state.error = { code: error instanceof FactoryError ? error.code : "MACHINE_RUNTIME_UNAVAILABLE",
+          message: error instanceof FactoryError ? error.message : "Machine 入口或运行配置无法应用" };
+        await this.update(record.machineId, row, state, actor, record.projectId).catch(() => undefined);
+        throw error;
+      }
+      if (state.active) {
+        const current = { ...state.active, scope: audit.scope, approvalId: audit.id };
+        state.active = current;
+        state.releases = state.releases.map(release => release.id === current.id ? current : release);
+      }
+    }
+    state.decisions.push(audit);
+    state.decision = audit;
+    if (decision !== "revoke") state.pending = undefined;
+    if (decision === "approve") state.approval = audit;
+    state.error = undefined;
+    if (decision === "revoke") {
+      state.approval = undefined;
+      state.active = undefined;
+    }
+    try { await this.update(record.machineId, row, state, actor, record.projectId); }
+    catch (error) { await prepared?.discard(); throw error; }
+    prepared?.activate();
+    if (decision === "revoke") await this.options.onChange?.(record.machineId);
+    return record;
+  }
+
+  private async release(git: MachineGit, record: MachineDevelopmentRecord, row: Row, op: string, args: Record<string, unknown>, actor: MachineActor) {
+    const { machineId, businessSystemId, projectId, state } = record;
+    const approval = state.approval;
+    if (!approval || actor.role === "operator" && !approval.scope.publishers.includes(actor.id)) {
+      machineFailure("MACHINE_PUBLISH_APPROVAL", "需要厂长批准对外入口、资源访问和发布者");
+    }
+    if (!this.options.publish) machineFailure("MACHINE_RUNTIME_UNAVAILABLE", "Machine Web 运行时不可用");
+    const previous = op === "machine.dev.rollback" ? state.releases.find(item => item.id === args.releaseId) : undefined;
+    if (op === "machine.dev.rollback" && !previous) machineFailure("MACHINE_DEVELOPMENT_INVALID", "找不到可回滚的 Machine 版本");
+    if (args.scope !== undefined && JSON.stringify(parseMachineScope(args.scope)) !== JSON.stringify(approval.scope)) {
+      machineFailure("MACHINE_PUBLISH_APPROVAL", "该入口或资源权限需要重新提交厂长审批");
+    }
+    const commit = await git.resolve(previous?.commit ?? args.commit ?? "main");
+    const { sourceRef, files } = await git.snapshot(commit);
+    const runtime = manifestFor(files);
+    const postgres = approval.scope.postgres;
+    const priorSchema = postgres && ([...state.releases].reverse().find(release => release.scope.postgres?.resourceId === postgres.resourceId)?.runtime.databaseSchema
+      ?? (state.restored?.scope.postgres?.resourceId === postgres.resourceId ? state.restored.runtime.databaseSchema : undefined));
+    assertDatabaseCompatibility(priorSchema, runtime.databaseSchema);
+    const restored = state.restored;
+    const candidate = { machineId, businessSystemId, projectId, commit, sourceRef, scope: approval.scope, runtime,
+      expectedImageDigest: previous?.imageDigest ?? (restored && restored.commit === commit ? restored.imageDigest : undefined) };
+    let prepared: MachinePublishPrepared;
+    try { prepared = await this.options.publish(candidate); }
+    catch (error) {
+      state.error = { code: error instanceof FactoryError ? error.code : "MACHINE_RUNTIME_UNAVAILABLE",
+        message: error instanceof FactoryError ? error.message : "Machine 构建或启动失败" };
+      await this.update(machineId, row, state, actor, projectId).catch(() => undefined);
+      throw error;
+    }
+    const imageDigest = prepared.imageDigest;
+    const release = { machineId, businessSystemId, projectId, commit, sourceRef, scope: approval.scope, runtime, imageDigest,
+      id: `release-${randomUuid()}`, approvalId: approval.id, publishedBy: actor.id, publishedAt: this.store.timestamp() };
+    try {
+      if (!/^sha256:[0-9a-f]{64}$/.test(imageDigest) || candidate.expectedImageDigest && candidate.expectedImageDigest !== imageDigest) {
+        machineFailure("MACHINE_IMAGE_MISMATCH", "候选镜像与期望摘要不符");
+      }
+      state.active = release;
+      state.releases.push(release);
+      state.error = undefined;
+      await this.update(machineId, row, state, actor, projectId);
+    } catch (error) {
+      await prepared.discard();
+      throw error;
+    }
+    prepared.activate();
+    return record;
+  }
+
+  async archive(machineId: string, knownSecrets: readonly string[] = []) {
+    const record = await this.get(machineId);
+    if (!record) return;
+    const git = new MachineGit(this.options.root, machineId, this.options.blob);
+    await git.ensure(record.state.gitBundleRef);
+    const gitBundleRef = await git.bundle(knownSecrets);
+    const active = record.state.active ?? record.state.restored;
+    const restored = active && { id: active.id, machineId, businessSystemId: active.businessSystemId,
+      projectId: active.projectId, scope: { ...active.scope, publishers: [] }, runtime: active.runtime,
+      commit: active.commit, sourceRef: active.sourceRef, imageDigest: active.imageDigest };
+    return gitBundleRef ? { gitBundleRef, restored } : undefined;
+  }
+}
+
+function canDevelop(actor: MachineActor, state: MachineDevelopmentState) {
+  return actor.role !== "operator" || state.editors.includes(actor.id) || state.approval?.scope.publishers.includes(actor.id) === true;
+}
+
+function detail(value: unknown, max: number, error: string, multiline = false) {
+  if (typeof value !== "string" || !value.trim() || value.length > max || (multiline ? /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/ : /[\x00-\x1f\x7f]/).test(value)) {
+    machineFailure("MACHINE_DEVELOPMENT_INVALID", error);
+  }
+  return value.trim();
+}
+
+function manifestFor(files: ReadonlyMap<string, Uint8Array>) {
+  const raw = files.get("machine.web.json");
+  let value: unknown = { internalPort: 3000, entrypoint: "main.ts", ...(files.has("Containerfile") && { containerfile: "Containerfile", entrypoint: undefined }) };
+  if (raw) {
+    try { value = JSON.parse(new TextDecoder().decode(raw)); }
+    catch { machineFailure("MACHINE_MANIFEST_INVALID", "machine.web.json 需要有效的 JSON"); }
+  }
+  const runtime = parseMachineManifest(value);
+  if (runtime.containerfile && !files.has(runtime.containerfile) || runtime.entrypoint && !files.has(runtime.entrypoint)) {
+    machineFailure("MACHINE_MANIFEST_INVALID", "Git 提交缺少配置使用的 Containerfile 或 Bun 入口");
+  }
+  return runtime;
+}
+
+export function assertDatabaseCompatibility(previous: ReturnType<typeof parseMachineManifest>["databaseSchema"], next: typeof previous) {
+  if (previous && (!next || previous.version !== next.version && (!previous.reads.includes(next.version) || !next.reads.includes(previous.version)))) {
+    machineFailure("MACHINE_DATABASE_SCHEMA_INCOMPATIBLE", "新旧 Machine 版本需要声明可读对方的数据库版本后才能切换");
+  }
+}

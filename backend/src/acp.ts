@@ -9,6 +9,7 @@ import { waitForHarness } from "./harness-turn";
 import { objectiveWorkerToolFromTitle, objectiveWorkerMcpNode, objectiveWorkerMcpTarget, type ObjectiveWorkerMcp } from "./objective-worker-mcp";
 import { materialOutputRoot } from "./material-files";
 import { operatorMailboxTarget } from "./platform-contract";
+import { machineWorkspaceTarget } from "./machine-development-types";
 
 export type AcpProcess = {
   stdout: ReadableStream<Uint8Array>;
@@ -21,7 +22,7 @@ export type AcpInput = {
   end?(): Promise<void> | void;
 };
 
-export type AcpSpawn = (argv: string[], options: Pick<HarnessSessionRequest, "cwd" | "containerImage" | "deepSeekOperatorCheckpoint" | "pullPolicy" | "network" | "allowOperatorBridge" | "egressBaseUrl" | "egressScope" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "foremanHome" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts">
+export type AcpSpawn = (argv: string[], options: Pick<HarnessSessionRequest, "cwd" | "containerImage" | "deepSeekOperatorCheckpoint" | "pullPolicy" | "network" | "allowOperatorBridge" | "egressBaseUrl" | "egressScope" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "foremanHome" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts" | "machineWorkspace">
   & { env: Record<string, string>; stdout: "pipe"; stdin: "pipe"; objectiveWorkerMailbox?: string; runtimeId?: string; zcodeModel?: string }) => AcpProcess | Promise<AcpProcess>;
 
 const PROMPT_ID = 3;
@@ -385,6 +386,7 @@ class AcpSession implements HarnessSession {
     const additionalDirectories = [
       ...(request.containerImage && request.operatorWritableWorkspace && request.materialFiles ? [materialOutputRoot] : []),
       ...(request.operatorMailbox ? [request.containerImage ? operatorMailboxTarget + "/requests" : join(request.operatorMailbox, "requests")] : []),
+      ...(request.machineWorkspace ? [request.containerImage ? machineWorkspaceTarget : request.machineWorkspace] : []),
     ];
     const workspace = {
       cwd: request.containerImage ? "/tmp" : request.cwd,
@@ -816,7 +818,7 @@ export class AcpTransport implements HarnessTransport {
       egressBaseUrl: request.egressBaseUrl, egressScope: request.egressScope,
       foremanMailbox: request.foremanMailbox, projectSources: request.projectSources,
       materialFiles: request.materialFiles, platformContractRoot: request.platformContractRoot, operatorMailbox: request.operatorMailbox,
-      trustedForeman: request.trustedForeman, foremanWorkspace: request.foremanWorkspace, foremanHome: request.foremanHome, operatorSandboxGrant: request.operatorSandboxGrant, operatorSandboxMounts: request.operatorSandboxMounts,
+      trustedForeman: request.trustedForeman, foremanWorkspace: request.foremanWorkspace, foremanHome: request.foremanHome, operatorSandboxGrant: request.operatorSandboxGrant, operatorSandboxMounts: request.operatorSandboxMounts, machineWorkspace: request.machineWorkspace,
       ...(request.objectiveWorkerMcp && { objectiveWorkerMailbox: request.objectiveWorkerMcp.root }),
     });
     const session = new AcpSession(process, this.definition, request.objectiveWorkerMcp);

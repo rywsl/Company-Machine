@@ -11,8 +11,12 @@ import { parseDeveloperOperator } from "./operator-binding";
 import { parseRepositoryRegistration, type CaptureProjectSource, type CheckoutAuthoredProject, type PublishAuthoredProject, type RegisterAuthoredProject,
   type RegisterRepository, type RegisterRepositoryAsync } from "./project-registration";
 import { readBusinessGraphInputChanges } from "./business-graph-shadow";
+import { isMachineDevelopmentRead, machineDevelopmentOperations, type MachineDevelopment, type MachineWorkspace } from "./machine-development";
+import { FactoryError } from "./legacy/errors";
 
 export const foremanMailboxTarget = "/mao/foreman";
+
+export const foremanMachineDevelopmentContract = "使用 machine.dev.list 和 machine.dev.status 读取当前业务的 Web Machine 与待审范围。使用 machine.dev.create 把新 Machine 创建在指定 systemId 和可选 projectId 下。所有其他操作使用 systemId 和 machineId。用 machine.dev.checkout 指定 ref 和工作区子目录 workspaceDir，写入后以 machine.dev.commit 提交 workspaceDir、branch、expectedHead 与 message。空分支的 expectedHead 为 null。用 machine.dev.branch、machine.dev.history、machine.dev.diff 维护分支与历史。用 machine.dev.request 提交 scope 和 reason，用 machine.dev.decide 传 requestId、decision（approve、reject、revoke）和 reason。批准后用 machine.dev.publish 发布 commit，或用 machine.dev.rollback 传 releaseId。";
 
 const runSystemScopes = new WeakMap<Request, ReadonlySet<string>>();
 const permissionGrantScopes = new WeakMap<Request, { projectId?: string }>();
@@ -141,6 +145,7 @@ type Scope = {
   readOnly?: boolean;
   canWrite?: () => boolean;
   resultRunId?: string;
+  machineDevelopment?: { service: MachineDevelopment; subjectId: string; active: () => boolean | Promise<boolean>; workspace?: MachineWorkspace };
 };
 type Operation = { method: "GET" | "POST" | "PATCH" | "PUT"; path: string; body?: Record<string, unknown> };
 
@@ -649,6 +654,24 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
         };
         if (scope.canWrite?.() === false && ["project.register", "project.source.publish", "project.source.checkout"].includes(op)) {
           return refusePlanWrite();
+        }
+        if (machineDevelopmentOperations.has(op)) {
+          const { systemId } = args;
+          const development = scope.machineDevelopment;
+          if (!development || !identifier(systemId) || !systems.has(systemId)) {
+            return denied(id, "MACHINE_DEVELOPMENT_FORBIDDEN", "Machine 开发需要当前业务范围内的厂长身份");
+          }
+          if (!isMachineDevelopmentRead(op) && scope.canWrite?.() === false) return refusePlanWrite();
+          try {
+            const result = await development.service.execute(op, args, { role: "foreman", id: development.subjectId,
+              businessSystemId: systemId, projectId: scope.projectId, active: development.active }, development.workspace);
+            if (!isMachineDevelopmentRead(op)) operationCount++;
+            scope.onOperation?.({ inboxId: scope.inboxId, id, op, ok: true, target: systemId });
+            return { id, ok: true, result, error: null };
+          } catch (error) {
+            if (!(error instanceof FactoryError)) throw error;
+            return denied(id, error.code, scope.redactText?.(error.message) ?? error.message);
+          }
         }
         if (op === "project.register") {
           const input = parseRepositoryRegistration(args);

@@ -486,6 +486,7 @@ export async function reviewPortableArchiveDocument(document: Json, context: Arc
     const graphHasMissingUnits = field === "graph" && graphMissingUnits;
     if (graphHasMissingUnits || (continuity &&
       ((Array.isArray(continuity.machineStates) && continuity.machineStates.some((state) => !retainedUnits.has(object(state)?.unitId)))
+        || (Array.isArray(continuity.machineDevelopment) && continuity.machineDevelopment.some((record) => !retainedUnits.has(object(record)?.machineId)))
         || (Array.isArray(continuity.ingressReceipts) && continuity.ingressReceipts.some((record) => !routes.has(object(record)?.route_id)))))) {
       receipts.set(resourceId, archivedReviewOmission(resourceId, "dependency_omitted", receipts.get(resourceId)?.inputDigest));
       continue;

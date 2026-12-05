@@ -7,7 +7,8 @@ import { projectSourceFacts } from "./project-sources";
 import { adoptForemanCheckouts, verifyForemanProjectSources, type PrepareProjectSources, type PreparedProjectSources } from "./project-source-mounts";
 import { requirementsOnlySourceReady } from "./project-sources";
 import { currentProjectSourceWait } from "./foreman-action-retry";
-import { foremanAuthoredProjectContract, foremanPermissionSignalQuery, openForemanMailbox, type ForemanPermissionSignal } from "./foreman-mailbox";
+import { foremanAuthoredProjectContract, foremanMachineDevelopmentContract, foremanPermissionSignalQuery, openForemanMailbox, type ForemanPermissionSignal } from "./foreman-mailbox";
+import type { MachineDevelopment } from "./machine-development";
 import type { CaptureProjectSource, CheckoutAuthoredProject, PublishAuthoredProject, RegisterAuthoredProject, RegisterRepository } from "./project-registration";
 import { AcpTransport, defaultAcpSpawn, type AcpSpawn } from "./acp";
 import { OfficialCliTransport, foremanContainerNetwork, useAcpProcess, harnessControlPlaneRoot, harnessEndpointEnv, harnessFailureReason, harnessEventOfficialFailure, harnessEventTransportFailure, resolveOfficialHarness, type HarnessSessionRequest, type OfficialSpawn } from "./harness";
@@ -29,6 +30,7 @@ function redactForemanValue(value: unknown, credential?: string): unknown {
 
 export interface ForemanCoordinatorOptions {
   store: SqliteStore;
+  machineDevelopment?: MachineDevelopment;
   events: EventBus;
   cwd?: string;
   spawn?: OfficialSpawn;
@@ -308,6 +310,8 @@ export class ForemanCoordinator {
             ? this.options.checkoutAuthoredProject.bind(undefined, workspace, Boolean(profile.image)) : undefined,
           registerAuthoredProject: this.options.registerAuthoredProject,
           publishAuthoredProject: this.options.publishAuthoredProject,
+          machineDevelopment: this.options.machineDevelopment && { service: this.options.machineDevelopment, subjectId: profile.id,
+            active: () => !stopped(), workspace: workspace ? { root: workspace, container: Boolean(profile.image) } : undefined },
           onOperation: (record) => {
             const event = this.options.store.appendEvent("foreman.mailbox.op", record);
             this.options.events.notifyCommitted(event);
@@ -352,7 +356,8 @@ export class ForemanCoordinator {
         + (profile.image ? ` ${promptText(locale, "foreman.trustedContainer")}` : "")
         + (platformContractRoot ? ` ${promptText(locale, "foreman.platformContract")}` : "")
         + (mailbox ? ` ${promptText(locale, "foreman.mailboxContract")}` : ` ${promptText(locale, "foreman.nativeBusinessContract")} ${intake ? promptText(locale, "foreman.businessSequence") : promptText(locale, "foreman.nativeRegistrationContract")}`)
-        + (mailbox && workspace && this.options.captureProjectSource ? ` ${foremanAuthoredProjectContract}` : "");
+        + (mailbox && workspace && this.options.captureProjectSource ? ` ${foremanAuthoredProjectContract}` : "")
+        + (mailbox && this.options.machineDevelopment ? ` ${foremanMachineDevelopmentContract}` : "");
       const priorMode = resumeId ? this.options.store.getPlatformRecord(foremanNativeModeKey(profile.id, profile.runtime, resumeId))?.value.mode : undefined;
       const request = (attemptResumeId?: string): HarnessSessionRequest => ({
         task,

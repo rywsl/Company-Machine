@@ -47,6 +47,7 @@ import { operatorBindingView, operatorContainerNetwork, parseDeveloperOperator, 
 import { foremanContainerNetwork, harnessControlPlaneRoot, harnessEndpointEnv, harnessCatalog, officialHarness, resolveOfficialHarness, supportsContainerMounts, type OfficialSpawn } from "./harness";
 import type { AcpSpawn } from "./acp";
 import { ensureHarnessAdapter } from "./harness-adapters";
+import { MachineDevelopment } from "./machine-development";
 import { archiveReviewOperatorId } from "./archive-review";
 import { captureBusinessKernel, kernelRunMetadata, loadBusinessKernel, materializeBusinessKernel } from "./business-kernel-bridge";
 import { createBusinessKernelExecution } from "./business-kernel-bridge";
@@ -614,8 +615,18 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     if (uploaded) return { path: await uploads().ensureLocal(digest), size: uploaded.size };
     }, [storageRoot, databasePath(store.dbPath), databasePath(store.legacyPath)], { sourceCacheRoot: join(storageRoot, "source-cache"), cloneRepositories: false, strict, ...sourceOptions });
   };
+  const machineDevelopment = new MachineDevelopment({ root: storageRoot, blob: storage.blob, store,
+    notifyForeman: (record, request) => {
+      const queued = store.enqueueForemanTalk({ role: "system",
+        body: `请审查 Machine ${record.machineId} 的上线申请 ${request.id}。使用 machine.dev.status 查看申请和范围。`,
+        metadata: { business_system_id: record.businessSystemId, project_id: record.projectId, machine_id: record.machineId, machine_request_id: request.id } });
+      for (const event of queued.events) events.notifyCommitted(event);
+      dispatchForemanIfConfigured(queued.envelope.id);
+    },
+  });
   const foremanMailboxRequests = new WeakSet<Request>();
   const foreman = new ForemanCoordinator({
+    machineDevelopment,
     store, events, ...options.foreman, ensureRuntime,
     prepareHarnessImage: imagePreparation(options.foreman),
     runtimeContext: (businessSystemId) => ({
@@ -661,6 +672,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     });
   };
   const operator = new OperatorCoordinator({
+    machineDevelopment,
     authoredMachines: new AuthoredMachineRuntime({ provider: () => {
       const provider = runtime as Partial<ContainerProvider>;
       if (typeof provider.open !== "function") throw new FactoryError("AUTHORED_MACHINE_RUNTIME", "当前运行时无法启动 Machine 容器");

@@ -1,0 +1,205 @@
+import { expect, test } from "bun:test";
+import { mkdtempSync } from "node:fs";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { SqliteStore } from "../src/db";
+import { assertDatabaseCompatibility, MachineDevelopment, parseMachineManifest, type MachineActor, type MachineDevelopmentRecord, type MachineScope } from "../src/machine-development";
+import { MachineGit } from "../src/machine-git";
+import { LocalBlobProvider, type SecretProvider } from "../src/providers";
+import { AsyncBusinessStore } from "../src/async-db";
+import { BunSqliteStateProvider } from "../src/storage-bun-sql";
+import { AsyncProviderStateDatabase } from "../src/state-database";
+import { exportAsyncBusinessSystem, importAsyncBusinessSystem } from "../src/async-portability";
+import { prepareArchiveDocument } from "../src/archive-workflow";
+import { openForemanMailbox } from "../src/foreman-mailbox";
+import { request as mailboxRequest } from "../src/legacy/factoryctl";
+import { operatorMachines } from "../src/operator-machines";
+import { openOperatorMailbox } from "../src/platform-contract";
+import type { UnitRun } from "../src/models";
+
+test("Machine Git preserves competing commits, portable branches, history and immutable releases", { timeout: 45_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-machine-dev-test-"));
+  const store = new SqliteStore(":memory:", ":memory:");
+  const blob = new LocalBlobProvider(join(root, "cas"));
+  const activated: string[] = [];
+  const revoked: string[] = [];
+  try {
+    const system = store.createBusinessSystem({ name: "Orders" });
+    const systemId = system.id;
+    const subject = store.createBusinessUnit({ id: "operator-orders", businessSystemId: systemId, kind: "operator", name: "Developer", status: "ready", metadata: { operator_role: "developer" } });
+    const another = store.createBusinessSystem({ name: "Outside" });
+    const foreman: MachineActor = { role: "foreman", id: "foreman-orders", businessSystemId: systemId };
+    const operator: MachineActor = { role: "operator", id: subject.id, businessSystemId: systemId };
+    const developments = new MachineDevelopment({ root, blob, store, publish: async candidate => ({
+      imageDigest: `sha256:${candidate.commit.padEnd(64, "0")}`,
+      activate: () => { activated.push(candidate.commit); }, discard: async () => {},
+    }), onChange: machineId => { revoked.push(machineId); } });
+    const workspace = { root: join(root, "workspace"), container: false };
+    const draft = join(workspace.root, "initial");
+    await mkdir(draft, { recursive: true });
+    await writeFile(join(draft, "main.ts"), 'export const label = "first";\n');
+    const record = await developments.execute("machine.dev.create", { systemId, name: "Order application" }, foreman) as MachineDevelopmentRecord;
+    const args = { systemId, machineId: record.machineId };
+    await expect(developments.execute("machine.dev.status", args, operator)).rejects.toHaveProperty("code", "MACHINE_DEVELOPMENT_FORBIDDEN");
+    await expect(developments.execute("machine.dev.status", { ...args, systemId: another.id }, foreman)).rejects.toHaveProperty("code", "MACHINE_DEVELOPMENT_UNAVAILABLE");
+    await developments.execute("machine.dev.invite", { ...args, operatorId: subject.id }, foreman);
+    const first = await developments.execute("machine.dev.commit", {
+      ...args, workspaceDir: "initial", expectedHead: null, message: "Initial source",
+    }, foreman, workspace) as { commit: string };
+    await developments.execute("machine.dev.checkout", { ...args, workspaceDir: "operator", ref: first.commit }, operator, workspace);
+    await writeFile(join(workspace.root, "operator", "main.ts"), 'export const label = "second";\n');
+    const second = await developments.execute("machine.dev.commit", {
+      ...args, workspaceDir: "operator", expectedHead: first.commit, message: "Second version",
+    }, operator, workspace) as { commit: string; status: string };
+    expect(second.status).toBe("committed");
+    await writeFile(join(draft, "main.ts"), 'export const label = "third";\n');
+    const competing = await developments.execute("machine.dev.commit", {
+      ...args, workspaceDir: "initial", expectedHead: first.commit, message: "Competing version",
+    }, foreman, workspace) as { commit: string; status: string; head: string };
+    expect(competing).toMatchObject({ status: "conflict", head: second.commit });
+    await developments.execute("machine.dev.branch", { ...args, branch: "competing", from: competing.commit }, foreman);
+    expect(await developments.execute("machine.dev.history", args, foreman)).toMatchObject({
+      branches: [{ branch: "competing", commit: competing.commit }, { branch: "main", commit: second.commit }],
+      commits: [{ commit: second.commit, parents: [first.commit], message: "Second version" }, { commit: first.commit }],
+    });
+    const difference = await developments.execute("machine.dev.diff", { ...args, from: first.commit, to: second.commit }, operator) as { diff: string };
+    expect(difference.diff).toContain('label = "second"');
+    const scope: MachineScope = { path: "/orders", onManagementPort: true, access: "token", publishers: [subject.id],
+      postgres: { mode: "managed", resourceId: "orders-db" } };
+    const requested = await developments.execute("machine.dev.request", { ...args, scope, reason: "Orders application" }, operator) as MachineDevelopmentRecord;
+    const decision = { ...args, requestId: requested.state.pending!.id, decision: "approve", reason: "Allowed business scope" };
+    await expect(developments.execute("machine.dev.decide", decision, operator)).rejects.toHaveProperty("code", "MACHINE_DEVELOPMENT_FORBIDDEN");
+    await expect(developments.execute("machine.dev.publish", { ...args, commit: first.commit }, operator)).rejects.toHaveProperty("code", "MACHINE_PUBLISH_APPROVAL");
+    await developments.execute("machine.dev.decide", decision, foreman);
+    await expect(developments.execute("machine.dev.publish", { ...args, scope: { ...scope, access: "machine" } }, operator))
+      .rejects.toHaveProperty("code", "MACHINE_PUBLISH_APPROVAL");
+    const released = await developments.execute("machine.dev.publish", { ...args, commit: first.commit }, operator) as MachineDevelopmentRecord;
+    await developments.execute("machine.dev.publish", { ...args, commit: second.commit }, operator);
+    expect(activated).toEqual([first.commit, second.commit]);
+    const releaseId = released.state.active!.id;
+    const rolledBack = await developments.execute("machine.dev.rollback", { ...args, releaseId }, operator) as MachineDevelopmentRecord;
+    expect(rolledBack.state.active?.commit).toBe(first.commit);
+    const archive = await developments.archive(record.machineId);
+    expect(archive?.restored).toMatchObject({ imageDigest: `sha256:${first.commit.padEnd(64, "0")}`, scope: { publishers: [] } });
+    const restored = new MachineGit(join(root, "imported"), record.machineId, blob);
+    await restored.ensure(archive?.gitBundleRef);
+    await restored.checkout("competing", workspace, "restored");
+    expect(await readFile(join(workspace.root, "restored", "main.ts"), "utf8")).toContain('"third"');
+    const revokedRecord = await developments.execute("machine.dev.decide", { ...decision, decision: "revoke" }, foreman) as MachineDevelopmentRecord;
+    expect(revokedRecord.state.active).toBeUndefined();
+    expect(revokedRecord.state.decisions.map(entry => entry.decision)).toEqual(["approve", "revoke"]);
+    expect(revoked).toEqual([record.machineId]);
+  } finally {
+    store.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("published PostgreSQL schema changes require bidirectional compatibility", () => {
+  const prior = parseMachineManifest({ internalPort: 3000,
+    databaseSchema: { version: "v1", reads: ["v2"] } }).databaseSchema;
+  const next = parseMachineManifest({ internalPort: 3000, databaseSchema: { version: "v2", reads: ["v1"] } }).databaseSchema;
+  expect(() => assertDatabaseCompatibility(prior, next)).not.toThrow();
+  expect(() => assertDatabaseCompatibility(next, prior)).not.toThrow();
+  expect(() => assertDatabaseCompatibility(next, { version: "v3", reads: ["v2"] })).toThrow();
+  expect(() => assertDatabaseCompatibility(next, undefined)).toThrow();
+});
+
+test("business archive remaps Machine Git and release pins and reinstates no approval", { timeout: 45_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-machine-dev-portable-"));
+  const source = await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" })));
+  const target = await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" })));
+  const blob = new LocalBlobProvider(join(root, "cas"));
+  const secret: SecretProvider = { kind: "local", get: async () => undefined, put: async () => {}, has: async () => false,
+    delete: async () => false, status: () => ({ kind: "local", mode: "local", available: true }) };
+  const publish = async () => ({ imageDigest: `sha256:${"a".repeat(64)}`, activate: () => {}, discard: async () => {} });
+  try {
+    const first = await source.createBusinessSystem({ name: "Sources" });
+    const foreman: MachineActor = { role: "foreman", id: "foreman", businessSystemId: first.id };
+    const developments = new MachineDevelopment({ root, blob, store: source, publish });
+    const created = await developments.execute("machine.dev.create", { name: "Blog" }, foreman) as MachineDevelopmentRecord;
+    const args = { machineId: created.machineId };
+    const workspace = { root: join(root, "workspace"), container: false };
+    await mkdir(workspace.root);
+    await writeFile(join(workspace.root, "main.ts"), "export const website = 'blog';\n");
+    await developments.execute("machine.dev.commit", { ...args, workspaceDir: ".", expectedHead: null, message: "Initial version" }, foreman, workspace);
+    const request = await developments.execute("machine.dev.request", { ...args, reason: "Publish blog",
+      scope: { path: "/blog", onManagementPort: true, access: "machine", publishers: [] } }, foreman) as MachineDevelopmentRecord;
+    await developments.execute("machine.dev.decide", { ...args, reason: "Approve blog", decision: "approve", requestId: request.state.pending!.id }, foreman);
+    const published = await developments.execute("machine.dev.publish", args, foreman) as MachineDevelopmentRecord;
+    const document = await exportAsyncBusinessSystem(source, first.id, async () => undefined, undefined, undefined, true);
+    const portable = await prepareArchiveDocument(document!, { root, blob, store: source, secret }, { includeSensitive: ["*"] });
+    const imported = await importAsyncBusinessSystem(target, portable);
+    const destination = new MachineDevelopment({ root, blob, store: target, publish });
+    const [record] = await destination.list(imported.id);
+    expect(record.machineId).not.toBe(created.machineId);
+    expect(record.state.active).toBeUndefined();
+    expect(record.state.approval).toBeUndefined();
+    expect(record.state.restored).toMatchObject({ machineId: record.machineId, businessSystemId: imported.id,
+      imageDigest: published.state.active!.imageDigest, commit: published.state.active!.commit });
+    const targetForeman = { ...foreman, businessSystemId: imported.id };
+    await destination.execute("machine.dev.checkout", { machineId: record.machineId, workspaceDir: "imported" }, targetForeman, workspace);
+    expect(await readFile(join(workspace.root, "imported", "main.ts"), "utf8")).toContain("'blog'");
+  } finally {
+    await source.close();
+    await target.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Foreman and Developer mailboxes share the approval while fencing the workspace and attempt", { timeout: 45_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-machine-dev-mailbox-"));
+  const store = new SqliteStore(":memory:", ":memory:");
+  const system = store.createBusinessSystem({ name: "Orders" });
+  const other = store.createBusinessSystem({ name: "Outside" });
+  const unit = store.createBusinessUnit({ id: "orders-dev", businessSystemId: system.id, kind: "operator", name: "Orders developer",
+    status: "ready", metadata: { operator_role: "developer" } });
+  const devRoot = join(root, "developer");
+  const foremanRoot = join(root, "foreman");
+  let running = true;
+  const requests: string[] = [];
+  const service = new MachineDevelopment({ store, root, blob: new LocalBlobProvider(join(root, "cas")),
+    notifyForeman: (_record, request, actor) => { requests.push(`${request.id}:${actor.id}`); },
+    publish: async () => ({ imageDigest: `sha256:${"c".repeat(64)}`, activate: () => {}, discard: async () => {} }),
+  });
+  const foreman = openForemanMailbox({ inboxId: "machine-turn", systems: new Set([system.id]), projectSystem: () => undefined,
+    machineDevelopment: { service, subjectId: "orders-foreman", active: () => true, workspace: { root: foremanRoot, container: false } },
+  }, async () => { throw new Error("Machine mailbox operations do not use the management API"); });
+  const attempt = { id: "attempt", runId: "run" } as UnitRun;
+  const operator = openOperatorMailbox(undefined, operatorMachines(undefined, store, unit, attempt, "claim", () => running, () => {},
+    { service, workspace: { root: devRoot, container: false } }));
+  const ask = (ctl: string, op: string, args: Record<string, unknown>) => mailboxRequest(op, { systemId: system.id, ...args }, { ctl, timeoutMs: 10_000 });
+  try {
+    await mkdir(devRoot);
+    await mkdir(foremanRoot);
+    await writeFile(join(foremanRoot, "main.ts"), "export const website = 'Foreman';\n");
+    const creation = await ask(foreman.root, "machine.dev.create", { name: "Orders page" });
+    expect(creation.ok).toBe(true);
+    const machineId = (creation.result as MachineDevelopmentRecord).machineId;
+    expect(await ask(foreman.root, "machine.dev.commit", { machineId, workspaceDir: ".", expectedHead: null, message: "Initial" })).toMatchObject({ ok: true });
+    expect(await ask(foreman.root, "machine.dev.invite", { machineId, operatorId: unit.id })).toMatchObject({ ok: true });
+    expect(await ask(operator.root, "machine.dev.checkout", { machineId, workspaceDir: "../invalid" })).toMatchObject({ error: { code: "MACHINE_GIT_WORKSPACE" } });
+    expect(await ask(operator.root, "machine.dev.checkout", { machineId, workspaceDir: "orders" })).toMatchObject({ ok: true });
+    expect(await readFile(join(devRoot, "orders", "main.ts"), "utf8")).toContain("'Foreman'");
+    const askApproval = await ask(operator.root, "machine.dev.request", { machineId, reason: "Open orders",
+      scope: { path: "/orders", onManagementPort: true, access: "machine", publishers: [unit.id] } });
+    expect(askApproval.ok).toBe(true);
+    const requestId = (askApproval.result as MachineDevelopmentRecord).state.pending!.id;
+    const decision = { machineId, requestId, decision: "approve", reason: "Accept orders" };
+    expect(requests).toEqual([`${requestId}:${unit.id}`]);
+    expect(await ask(operator.root, "machine.dev.decide", decision)).toMatchObject({ error: { code: "MACHINE_DEVELOPMENT_FORBIDDEN" } });
+    expect(await ask(foreman.root, "machine.dev.decide", { ...decision, systemId: other.id })).toMatchObject({ error: { code: "MACHINE_DEVELOPMENT_FORBIDDEN" } });
+    expect(await ask(foreman.root, "machine.dev.decide", decision)).toMatchObject({ ok: true });
+    expect(await ask(operator.root, "machine.dev.publish", { machineId })).toMatchObject({ ok: true });
+    running = false;
+    expect(await ask(operator.root, "machine.dev.publish", { machineId })).toMatchObject({ error: { code: "AUTHORED_MACHINE_CALL_ENDED" } });
+  } finally {
+    await foreman.stop();
+    await operator.stop();
+    foreman.remove();
+    operator.remove();
+    store.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});

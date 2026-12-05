@@ -25,6 +25,7 @@ import { foremanContainerNetwork, harnessControlPlaneRoot, harnessEndpointEnv, h
 import { operatorBindingView, operatorContainerNetwork, parseDeveloperOperator, parseOperatorBinding } from "./operator-binding";
 import { ensureHarnessAdapter } from "./harness-adapters";
 import { missingArchiveBindings, rebindArchiveResources } from "./archive-workflow";
+import { MachineDevelopment } from "./machine-development";
 import { archiveReviewOperatorId } from "./archive-review";
 import { fileDownloadName, mediaTypeFromBytes, mediaTypeOf } from "./legacy/warehouse";
 
@@ -451,6 +452,14 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     return latest?.image === image && latest.image_origin === "managed" ? latest : undefined;
   };
   const dispatchersPromise: Promise<AsyncDispatchers> = Promise.all([storePromise, kernelPromise]).then(([store, kernel]) => options.dispatchers ?? createAsyncDispatchers({
+    machineDevelopment: new MachineDevelopment({ root: asyncRoot, blob: storage.blob, store,
+      notifyForeman: async (record, request) => {
+        const queued = await store.enqueueForemanTalk({ role: "system",
+          body: `请审查 Machine ${record.machineId} 的上线申请 ${request.id}。使用 machine.dev.status 查看申请和范围。`,
+          metadata: { business_system_id: record.businessSystemId, project_id: record.projectId, machine_id: record.machineId, machine_request_id: request.id } });
+        dispatch("foreman", queued.envelope.id, store, await dispatchersPromise);
+      },
+    }),
     authoredMachines: new AuthoredMachineRuntime({ provider: () => runtime, prepareSources, state: asyncAuthoredMachineState(store.db), browser: new BrowserMachineRuntime(store.db, managedBrowser) }),
     store, cwd: options.cwd, spawn: options.spawn, acpSpawn: options.acpSpawn, deepSeekCheckpointRoot: asyncRoot,
     foremanWorkspaceRoot: join(asyncRoot, "foreman", "workspaces"),

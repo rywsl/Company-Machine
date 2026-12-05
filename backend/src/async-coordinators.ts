@@ -4,6 +4,7 @@ import { AcpTransport, defaultAcpSpawn } from "./acp";
 import { HarnessTurn } from "./harness-turn";
 import { operatorMachines } from "./operator-machines";
 import type { AuthoredMachineRuntime } from "./authored-machine";
+import { machineWorkspaceTarget, type MachineDevelopment } from "./machine-development";
 import { openOperatorMailbox, operatorMachineContract, writePlatformContract, type OperatorMailbox } from "./platform-contract";
 import { operatorStartupPermission } from "./harness-sandbox";
 import type { AcpSpawn } from "./acp";
@@ -13,7 +14,7 @@ import { isDeveloperOperator, operatorContainerNetwork, operatorHarnessMismatch 
 import { projectSourceFacts } from "./project-sources";
 import { authoredProjectSourceFormat } from "./authored-project-source";
 import { materialOutputRoot, type createMaterialFileStage, type StagedMaterialFile } from "./material-files";
-import { openForemanMailbox, foremanAuthoredProjectContract, foremanMailboxContract, foremanPermissionSignalQuery, type ForemanMailboxMutation, type ForemanPermissionSignal } from "./foreman-mailbox";
+import { openForemanMailbox, foremanAuthoredProjectContract, foremanMachineDevelopmentContract, foremanMailboxContract, foremanPermissionSignalQuery, type ForemanMailboxMutation, type ForemanPermissionSignal } from "./foreman-mailbox";
 import { isOfflineObjectiveProfile } from "./objective-discovery";
 import { getActivePlatformSettings } from "./platform-settings";
 import { promptText } from "./prompt-catalog";
@@ -26,7 +27,8 @@ import { currentProjectSourceWait } from "./foreman-action-retry";
 import type { ObjectiveWorkerMcp } from "./objective-worker-mcp";
 import { foremanCredentialAsync, ForemanReplyRedactor, redactForemanText } from "./foreman-credentials";
 import { join } from "node:path";
-import { mkdirSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { AsyncProviderStateDatabase } from "./state-database";
 import type { AsyncStateProvider } from "./storage-bun-sql";
 import type { BlobProvider } from "./providers";
@@ -46,6 +48,7 @@ import { businessResourceSignal, listBusinessResourceGrants, readBoundBusinessSe
 
 export interface AsyncCoordinatorOptions {
   authoredMachines?: AuthoredMachineRuntime;
+  machineDevelopment?: MachineDevelopment;
   store: AsyncBusinessStore;
   cwd?: string;
   deepSeekCheckpointRoot?: string;
@@ -463,6 +466,9 @@ export class AsyncForemanCoordinator {
               ? this.options.checkoutAuthoredProject.bind(undefined, workspace, Boolean(profile.image)) : undefined,
             registerAuthoredProject: this.options.registerAuthoredProject,
             publishAuthoredProject: this.options.publishAuthoredProject,
+            machineDevelopment: this.options.machineDevelopment && { service: this.options.machineDevelopment, subjectId: profile.id,
+              active: async () => !this.closed && await store.ownsForemanClaim(id, claimToken),
+              workspace: workspace ? { root: workspace, container: Boolean(profile.image) } : undefined },
             mutate: this.options.foremanMutation?.bind(undefined, id, claimToken),
             canWrite: () => plan.canWrite,
             readOnly: readOnlyResult,
@@ -510,7 +516,8 @@ export class AsyncForemanCoordinator {
           : planning
             ? promptText(locale, "foreman.planContract") + (mailbox ? ` ${foremanMailboxContract}` : "")
             : promptText(locale, "foreman.contract") + " " + promptText(locale, "foreman.diagnosis") + (mailbox ? ` ${foremanMailboxContract}` : "")
-            + (mailbox && workspace && this.options.captureProjectSource ? ` ${foremanAuthoredProjectContract}` : ""),
+            + (mailbox && workspace && this.options.captureProjectSource ? ` ${foremanAuthoredProjectContract}` : "")
+            + (mailbox && this.options.machineDevelopment ? ` ${foremanMachineDevelopmentContract}` : ""),
         model: profileText(profile, "model", ""),
         requireModelSelection: Boolean(profile.model),
         thinkingEffort: typeof profile.thinking_effort === "string" ? profile.thinking_effort : undefined,
@@ -830,6 +837,7 @@ export class AsyncOperatorCoordinator {
     const stop = () => { void turn.close(); };
     signal.addEventListener("abort", stop, { once: true });
     let mailbox: OperatorMailbox | undefined;
+    let machineWorkspace: string | undefined;
     let stage: ReturnType<typeof createMaterialFileStage> | undefined;
     let nativeInputStage: ReturnType<typeof createMaterialFileStage> | undefined;
     let sourceMounts: PreparedProjectSources | undefined;
@@ -928,10 +936,16 @@ export class AsyncOperatorCoordinator {
       await verifyOwnership();
       const permissionFeedback = await store.getOperatorPermissionFeedback(claimed.id);
       const network = profile.image ? operatorContainerNetwork(profile.network) : "none";
-      if (this.options.authoredMachines) {
+      if (developer && this.options.machineDevelopment) {
+        machineWorkspace = mkdtempSync(join(tmpdir(), "mao-machine-workspace-"));
+        if (profile.image) chmodSync(machineWorkspace, 0o777);
+      }
+      if (this.options.authoredMachines || machineWorkspace) {
         const calls = operatorMachines(this.options.authoredMachines, store, unit, claimed, claimId,
           async () => !signal.aborted && await store.ownsUnitRunClaim(claimed.id, claimId),
-          (event, data) => store.appendEvent(event, data));
+          (event, data) => store.appendEvent(event, data), this.options.machineDevelopment && machineWorkspace ? {
+            service: this.options.machineDevelopment, workspace: { root: machineWorkspace, container: Boolean(profile.image), target: profile.image ? machineWorkspaceTarget : undefined },
+          } : undefined);
         mailbox = openOperatorMailbox(async (args) => {
           await verifyOwnership();
           const safe = redactCredentialValues(args, environment) as Record<string, unknown>;
@@ -976,6 +990,7 @@ export class AsyncOperatorCoordinator {
         egressBaseUrl: profile.base_url,
         operatorWritableWorkspace: Boolean(profile.image && stage),
         operatorMailbox: mailbox?.root,
+        machineWorkspace,
         platformContractRoot: mailbox && writePlatformContract(join(mailbox.root, "platform"), "operator"),
         env: { ...credentials, ...harnessEndpointEnv(definition, profile.base_url ?? "") },
         projectSources: profile.image ? sourceMounts?.mounts : undefined,
@@ -1111,7 +1126,10 @@ export class AsyncOperatorCoordinator {
       }
     } finally {
       signal.removeEventListener("abort", stop);
-      try { await mailbox?.stop(); } finally { mailbox?.remove(); }
+      try { await mailbox?.stop(); } finally {
+        mailbox?.remove();
+        if (machineWorkspace) rmSync(machineWorkspace, { recursive: true, force: true, maxRetries: 3 });
+      }
       try {
         await turn.close();
         if (await store.unitSecretRestartPending(claimed.id, claimId)) await turn.closeForRestart();

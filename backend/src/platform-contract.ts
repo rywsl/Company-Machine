@@ -6,6 +6,7 @@ import { AttemptBrowserVision } from "./browser-vision";
 import { FactoryError } from "./legacy/errors";
 import machineClient from "./operator-machine-client.mjs" with { type: "text" };
 import type { PlatformLocale } from "./platform-settings";
+import { machineDevelopmentOperations } from "./machine-development";
 
 export const platformContractTarget = "/factory/ctl/platform";
 export const platformContractEnv = "MAO_PLATFORM_CONTRACT_ROOT";
@@ -37,6 +38,7 @@ const CONTRACTS: Record<string, string> = {
     "Use the returned id and usage. Run the same client with machine.call and a JSON argument containing machineId, input and requestId. Choose a distinct requestId per logical call and reuse it on retry within this unit run.",
     "In a Bun or Node script, import { request } from the file URL for MAO_PLATFORM_CONTRACT_ROOT/machine.mjs. await request('machine.list') returns {items,nextCursor}. await request('machine.call',{machineId,input,requestId}) returns {output}.",
     "A Machine receives the platform-verified caller and can maintain shared JSON state across calls.",
+    "A Developer with MAO_MACHINE_WORKSPACE may use machine.dev.create, list, status, checkout, commit, branch, history, diff and request. Use a relative workspaceDir for checkout and commit. Commit requires expectedHead from checkout or history, or null for a new branch. Request passes the proposed scope and reason to the Foreman. Use machine.dev.publish with a commit or machine.dev.rollback with a releaseId once your publisher authorization is active.",
     "A Machine with kind=browser uses an authorized Chrome account. machine.call returns status=completed or status=needs_agent. For needs_agent, keep the original machineId, requestId, input and UnitRun. Use machine.browser.observe to inspect the existing tab, machine.browser.step with a step to continue, then machine.browser.repair with verify to save the observed successful steps as a revision.",
     "When a browser Machine pauses with reason=captcha, solve it from this same Operator attempt. Use machine.browser.captcha with action {type:'scan'} to read the visible challenge, then {type:'look'} for a cropped CAPTCHA image and coordinateSpace. Convert image pixels with cssPerImagePixel (and add origin for a captcha-region image). Use {type:'open'} for a 验证已过期/重新验证 gate, {type:'clickAt'} for point selection, {type:'drag'} for a slider, {type:'fill'} for an image code, and {type:'commit'} for 确认. Repeat scan/look/actions after a failed attempt. Captcha actions are bounded to the visible CAPTCHA area and are not recorded in the recipe.",
     "After the CAPTCHA is gone, resume by calling machine.call again with the same UnitRun, machineId, requestId and input. Do not start a new UnitRun and do not omit input: the platform treats a different UnitRun as a new call and returns BROWSER_MACHINE_CALL_CONFLICT when the original input is missing. When uncertainStep is true, keep the pending business receipt and confirm it before continuing. The platform never escalates to a person automatically.",
@@ -159,9 +161,9 @@ export function openOperatorMailbox(onSignal?: (args: Record<string, unknown>) =
   let active = true;
   const server = new CtlServer(root, {
     handle: async ({ id, op, args }) => {
-      if (active && machines && ["machine.list", "machine.call", "machine.browser.observe", "machine.browser.step", "machine.browser.repair",
+      if (active && machines && (machineDevelopmentOperations.has(op) || ["machine.list", "machine.call", "machine.browser.observe", "machine.browser.step", "machine.browser.repair",
         "machine.browser.watch", "machine.browser.captcha", "browser.session.list", "browser.session.observe", "browser.session.step","browser.session.watch", "browser.session.captcha",
-        "browser.watch.next","browser.watch.nextNotice","browser.watch.frame","browser.watch.notify","browser.watch.unmount"].includes(op)) {
+        "browser.watch.next","browser.watch.nextNotice","browser.watch.frame","browser.watch.notify","browser.watch.unmount"].includes(op))) {
         try {
           return { id, ok: true, result: await machines(op, args, id, vision), error: null };
         } catch (error) {

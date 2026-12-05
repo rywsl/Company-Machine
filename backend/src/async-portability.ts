@@ -2,6 +2,7 @@ import { restorePublications } from "./archive-publications";
 import { missingArchiveBindings, recordArchiveInstallation, type ArchiveInstallation } from "./archive-workflow";
 import { missingArchiveReviewResources } from "./archive-review";
 import { captureArchiveContinuity, restoreArchiveStates, restoreIngressReceipts } from "./archive-continuity";
+import { restoreMachineDevelopmentArchive, validateMachineDevelopmentArchive } from "./machine-development-archive";
 import { existsSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
@@ -450,6 +451,9 @@ export async function importAsyncBusinessSystem(
     }
     const machines = new Map(unitRows.filter(({unit}) => unit.kind === "machine").map(({unit,id}) => [String(unit.id), id]));
     await restoreArchiveStates(database, object(document.continuity)?.machineStates, machines);
+    const authored = unitRows.filter(({ unit }) => unit.kind === "machine" && !Object.hasOwn(object(unit.metadata) ?? {}, "browserMachine"));
+    await restoreMachineDevelopmentArchive(database, systemId, validateMachineDevelopmentArchive(object(document.continuity)?.machineDevelopment,
+      authored.map(({ unit }) => ({ id: String(unit.id), projectId: typeof unit.projectId === "string" ? unit.projectId : undefined }))), machines, projectIds);
     await importPortableConnectors(database, store, document, systemId, projectIds, now);
     await restorePublications(database, systemId, object(document.continuity)?.publications);
     await recordArchiveInstallation(database, systemId, options.archiveInstallation);
