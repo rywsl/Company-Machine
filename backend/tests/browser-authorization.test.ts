@@ -408,7 +408,7 @@ test("native focus route accepts only a live card, selects its popup server-side
     const context = {admin:true,mailbox:false,canProject:(id:string) => id===project.id};
     const request = (operation:string, payload:unknown, access = context) => workbench.handle(
       new Request(origin+"/api/v1/browser/authorizations/"+ticket.id+"/"+operation,{
-        method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(payload),
+        method:"POST",headers:{"content-type":"application/json",origin},body:JSON.stringify(payload),
       }),access,
     );
     expect((await request("focus",{tabId:"auth-popup"})).status).toBe(400);
@@ -433,9 +433,18 @@ test("native focus route accepts only a live card, selects its popup server-side
     expect((await workbench.auth.actions.receipt(ticket.id))?.status).toBe("needs_observation");
     expect((await workbench.auth.find(ticket.id))?.status).toBe("pending");
     expect(f.store.listUnitRuns(run.id)[0].id).toBe(pending.id);
+    const nativeCount = f.native.length;
+    f.tabs.delete(root);
+    expect((await request("workbench-ticket",{}, {...context,admin:false})).status).toBe(403);
+    expect(f.tabs.has(root)).toBe(false);
+    const workbenchTicket = await (await request("workbench-ticket",{})).json();
+    expect(typeof workbenchTicket.ticket).toBe("string");
+    expect(f.tabs.get(root)?.url).toBe(origin+"/login");
+    expect(f.native).toHaveLength(nativeCount);
     f.store.cancelHumanActionCard(ticket.cardId,"admin");
     f.tabs.delete(root);
     expect((await request("focus",{})).status).toBe(403);
+    expect((await request("workbench-ticket",{})).status).toBe(403);
     await workbench.auth.tick();
     expect(f.tabs.has(root)).toBe(false);
   } finally {

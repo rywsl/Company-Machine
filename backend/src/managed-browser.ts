@@ -82,6 +82,7 @@ export class ManagedBrowser {
   private installing?: Promise<void>;
   private readonly profiles = new Map<string, Promise<RunningAccount>>();
   private readonly leases = new Map<string, BrowserLease>();
+  private readonly privateProjections = new Map<string, string>();
   private readonly nativeHandoffs = new Map<string, string>();
   private readonly authorizationProfiles = new Set<string>();
   private desktopAvailable?: boolean;
@@ -187,6 +188,7 @@ export class ManagedBrowser {
     this.profiles.clear();
     for (const projection of this.projections.values()) projection.close();
     this.leases.clear();
+    this.privateProjections.clear();
     this.nativeHandoffs.clear();
     this.stopping = Promise.allSettled([previous, this.installing, ...profiles.map(async profile => (await profile).chrome.close())]).then(() => undefined);
     return this.stopping;
@@ -254,7 +256,7 @@ export class ManagedBrowser {
     const directory = createHash("sha256").update(account.id).digest("hex");
     const directoryPath = join(this.options.root, "profiles", directory);
     const authorized = this.authorizationProfiles.has(account.id);
-    if (authorized) this.desktopAvailable ??= this.options.nativeDesktop ?? ChromeSession.desktopAvailable();
+    if (authorized) this.desktopAvailable ??= this.options.nativeDesktop === true && ChromeSession.desktopAvailable();
     const native = authorized && this.desktopAvailable === true;
     const start = () => ChromeSession.start(executable, directoryPath, this.clock, native).catch(error => {
       // A GUI session can disappear between detection and launch. Keep the ordinary workbench available.
@@ -275,6 +277,7 @@ export class ManagedBrowser {
               tabs.delete(id);
               chrome.clearDialog(id);
               this.leases.delete(this.key(account.id, id));
+              this.privateProjections.delete(this.key(account.id, id));
               this.nativeHandoffs.delete(this.key(account.id, id));
               if (this.removeTab(account, id)) this.save();
             }
@@ -396,6 +399,7 @@ export class ManagedBrowser {
       }
       running.tabs.delete(tabId);
       this.leases.delete(this.key(accountId, tabId));
+      this.privateProjections.delete(this.key(accountId, tabId));
       this.nativeHandoffs.delete(this.key(accountId, tabId));
       if (this.removeTab(account, tabId)) this.save();
     });
@@ -415,7 +419,7 @@ export class ManagedBrowser {
     return next;
   }
 
-  async claim(accountId: string, tabId: string, owner: BrowserOwner, takeover = false): Promise<BrowserLease> {
+  async claim(accountId: string, tabId: string, owner: BrowserOwner, takeover = false, projectionOwner?: string): Promise<BrowserLease> {
     return this.serial(accountId, tabId, async () => {
       const account = this.account(accountId);
       if (!account.tabs.some(tab => tab.id === tabId)) throw tabMissing();
@@ -423,6 +427,7 @@ export class ManagedBrowser {
       const origins = owner.origins?.map(origin => new URL(browserAddress(origin, this.options.allowLoopback)).origin);
       if (owner.kind !== "human" && !origins?.length) throw new FactoryError("BROWSER_ORIGIN_REQUIRED", "网页任务缺少已授权站点");
       const key = this.key(accountId, tabId);
+      this.checkProjectionAccess(accountId, tabId, projectionOwner);
       if (this.nativeHandoffs.has(key)) throw tabBusy();
       const current = this.leases.get(key);
       const sameOwner = current?.owner.kind === owner.kind && current.owner.id === owner.id
@@ -542,7 +547,7 @@ export class ManagedBrowser {
     if (this.state.state !== "ready" || !this.authorizationProfiles.has(accountId)) return false;
     const running = await this.profiles.get(accountId)?.catch(() => undefined);
     if (running?.chrome.alive) return running.chrome.native;
-    this.desktopAvailable ??= this.options.nativeDesktop ?? ChromeSession.desktopAvailable();
+    this.desktopAvailable ??= this.options.nativeDesktop === true && ChromeSession.desktopAvailable();
     return this.desktopAvailable;
   }
 
@@ -554,6 +559,27 @@ export class ManagedBrowser {
         live.dialogWatch = true;
       }
       return chrome.dialog(tabId);
+    });
+  }
+
+  async currentDialog(accountId: string, tabId: string) {
+    await this.watchAuthorizationDialog(accountId, tabId);
+    return (await this.profiles.get(accountId))?.chrome.dialogInfo(tabId);
+  }
+
+  async respondToDialog(accountId:string, tabId:string, dialogId:string, accept:boolean, promptText?:string, current?:()=>Promise<boolean>) {
+    return this.serial(accountId,tabId,async()=>{
+      const {chrome, sessionId}=await this.target(accountId,tabId);
+      if (current && !await current()) throw tabBusy();
+      const dialog=chrome.dialogInfo(tabId);
+      if (!dialog || dialog.id!==dialogId || typeof accept!=="boolean" ||
+          (promptText!==undefined && (dialog.type!=="prompt" || typeof promptText!=="string" || promptText.length>4096))) {
+        throw new FactoryError("BROWSER_DIALOG_CHANGED","对话框已改变，请检查当前页面");
+      }
+      await chrome.send("Page.handleJavaScriptDialog",{accept,...(accept && promptText!==undefined ? {promptText} : {})},sessionId);
+      // Chrome may replace a dialog immediately, before the command returns.
+      if (chrome.dialogInfo(tabId)?.id===dialogId) chrome.clearDialog(tabId);
+      this.changed("tabs");
     });
   }
 
@@ -584,11 +610,42 @@ export class ManagedBrowser {
 
   grantsChanged() { this.changed("access"); }
 
+  async beginAuthorizationProjection(accountId: string, tabId: string, owner: string, signal: AbortSignal): Promise<void> {
+    return this.serial(accountId,tabId,async()=>{
+      signal.throwIfAborted();
+      const key = this.key(accountId,tabId);
+      if (this.privateProjections.has(key)) throw tabBusy();
+      if (!await this.hasLiveAuthorizationTab(accountId,tabId)) throw tabMissing();
+      signal.throwIfAborted();
+      this.privateProjections.set(key,owner);
+      this.leases.delete(key);
+      this.projections.get(key)?.close();
+      this.changed("access");
+    });
+  }
+
+  endAuthorizationProjection(accountId: string, tabId: string, owner: string): void {
+    const key = this.key(accountId,tabId);
+    if (this.privateProjections.get(key) !== owner) return;
+    this.privateProjections.delete(key);
+    this.leases.delete(key);
+    this.projections.get(key)?.close();
+    this.changed("access");
+  }
+
+  private checkProjectionAccess(accountId: string, tabId: string, owner?: string): void {
+    if (this.privateProjections.get(this.key(accountId,tabId)) !== owner) {
+      throw new FactoryError("BROWSER_VISUAL_ACCESS_ENDED","此标签页正在处理私人授权");
+    }
+  }
+
   async visualSource(accountId:string, tabId:string, origin:string, allowed:()=>Promise<boolean>):Promise<VisualSource> {
     const denied=()=>new FactoryError("BROWSER_VISUAL_ACCESS_ENDED","此标签页的图形观察授权已结束");
+    this.checkProjectionAccess(accountId,tabId);
     if (!await allowed()) throw denied();
     const incarnation=await this.incarnation(accountId,tabId);
     const within=async()=>{
+      this.checkProjectionAccess(accountId,tabId);
       if (!await allowed()) throw denied();
       const target=await this.target(accountId,tabId);
       if (target.info.targetId!==incarnation || new URL(target.info.url).origin!==origin) throw denied();
@@ -613,6 +670,7 @@ export class ManagedBrowser {
         try {
           const {data}=await chrome.send("Page.captureScreenshot",{format:"png",captureBeyondViewport:false},sessionId);
           if (before!==await document() || navigated || !await allowed()) throw denied();
+          this.checkProjectionAccess(accountId,tabId);
           return Buffer.from(data,"base64");
         } finally {unlisten();}
       }),
@@ -621,12 +679,14 @@ export class ManagedBrowser {
     };
   }
 
-  async subscribeFrames(accountId:string, tabId:string, viewport:Viewport|undefined, consumer:FrameConsumer, signal:AbortSignal) {
+  async subscribeFrames(accountId:string, tabId:string, viewport:Viewport|undefined, consumer:FrameConsumer, signal:AbortSignal, owner?:string) {
     return this.serial(accountId,tabId,async()=>{
       signal.throwIfAborted();
+      this.checkProjectionAccess(accountId,tabId,owner);
       const target=await this.viewportTarget(accountId,tabId,viewport,true);
       if (viewport && !target.chrome.native) await target.chrome.send("Page.bringToFront",{},target.sessionId);
       signal.throwIfAborted();
+      this.checkProjectionAccess(accountId,tabId,owner);
       const key=this.key(accountId,tabId);
       let projection=this.projections.get(key);
       if (!projection) {
@@ -647,13 +707,44 @@ export class ManagedBrowser {
 
   async screencast(accountId: string, tabId: string, viewport: Viewport, signal: AbortSignal) {
     return this.serial(accountId, tabId, async () => {
+      this.checkProjectionAccess(accountId,tabId);
       const { chrome, info } = await this.viewportTarget(accountId, tabId, viewport, true);
-      return chrome.screencast(info.targetId, signal);
+      const stop = new AbortController();
+      const key = this.key(accountId,tabId);
+      const unsubscribe = this.subscribe(() => {
+        if (this.privateProjections.has(key)) stop.abort();
+      });
+      try {
+        const stream = await chrome.screencast(info.targetId,AbortSignal.any([signal,stop.signal]));
+        const reader = stream.getReader();
+        return new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            try {
+              const chunk = await reader.read();
+              if (chunk.done || stop.signal.aborted) {
+                unsubscribe();
+                controller.close();
+              } else controller.enqueue(chunk.value);
+            } catch (error) {
+              unsubscribe();
+              controller.error(error);
+            }
+          },
+          cancel() {
+            unsubscribe();
+            return reader.cancel();
+          },
+        });
+      } catch (error) {
+        unsubscribe();
+        throw error;
+      }
     });
   }
 
   async capture(accountId: string, tabId: string, viewport?: Viewport): Promise<{ bytes: Uint8Array; width: number; height: number }> {
     return this.serial(accountId, tabId, async () => {
+      this.checkProjectionAccess(accountId,tabId);
       const { chrome, sessionId } = await this.viewportTarget(accountId, tabId, viewport);
       const layout = await chrome.send<{ cssVisualViewport: { clientWidth: number; clientHeight: number } }>("Page.getLayoutMetrics", {}, sessionId);
       const { data } = await chrome.send<{ data: string }>("Page.captureScreenshot", { format: "png", optimizeForSpeed: true, captureBeyondViewport: false }, sessionId);
@@ -681,13 +772,18 @@ export class ManagedBrowser {
     return { id: slot.id, openerId: slot.openerId, url: publicAddress(info.url), title: pageTitle(info.title) };
   }
 
-  async input(accountId: string, tabId: string, token: string, input: BrowserInput): Promise<void> {
+  async input(accountId: string, tabId: string, token: string, input: BrowserInput, guard?: () => Promise<boolean>, owner?: string): Promise<void> {
     return this.serial(accountId, tabId, async () => {
+      this.checkProjectionAccess(accountId,tabId,owner);
+      if (guard && !await guard()) throw tabBusy();
       if (this.lease(accountId, tabId, token).owner.kind !== "human") throw tabBusy();
       const { chrome, sessionId, live } = await this.target(accountId, tabId);
       if (input.type === "mouse" && input.normalized && live.viewport) {
         input={...input,x:input.x*live.viewport.width,y:input.y*live.viewport.height};
       }
+      if (guard && !await guard()) throw tabBusy();
+      this.checkProjectionAccess(accountId,tabId,owner);
+      if (this.lease(accountId, tabId, token).owner.kind !== "human") throw tabBusy();
       await browserInput(chrome, sessionId, input, live.inputScale);
     });
   }

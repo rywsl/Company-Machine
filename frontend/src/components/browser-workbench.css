@@ -64,6 +64,12 @@ button.browser-switch{padding:3px;border:0;border-radius:20px;background:var(--b
 .browser-keyboard { position: absolute; top: 0; left: 0; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; }
 .browser-auth-strip { flex: none; flex-wrap: wrap; margin: 0 0 8px; padding: 8px 12px; background: var(--bg-active); border-radius: 8px; }
 .browser-error { margin: 0 0 6px; color: var(--status-bad); }
+.browser-window { position: relative; }
+.auth-origin { min-height: 32px; overflow-wrap: anywhere; font-size: 14px; color: var(--text-primary); }
+.browser-dialog-backdrop { position:absolute; inset:0; z-index:2; display:grid; place-items:center; background:rgba(15,26,38,.34); }
+.browser-js-dialog { display:grid; gap:12px; width:min(390px,90%); padding:20px; background:var(--bg-elevated); color:var(--text-primary); border:1px solid var(--border-default); border-radius:12px; box-shadow:var(--shadow-md); }
+.browser-js-dialog p { margin:0; white-space:pre-wrap; overflow-wrap:anywhere; max-height:40vh; overflow:auto; }
+.browser-js-dialog>div { display:flex; gap:10px; justify-content:flex-end; }
 @media (max-width:660px) {
   .app-main:has(.browser-page) { padding: 0 4px 4px; }
   .browser-titlebar { height: 60px; padding-left: 5px; }

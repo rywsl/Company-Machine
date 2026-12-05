@@ -40,7 +40,8 @@ export class BrowserWorkbench {
       if (!decision || !["queued","acknowledged","resolved"].includes(decision.status)) return "ended";
       return decision.status === "resolved" ? "resumed" : "waiting";
     },{...options,changed:() => this.sockets.changed()});
-    this.sockets = new WorkbenchSockets(chrome,this.auth,store.clock,() => this.showWorkbench);
+    this.sockets = new WorkbenchSockets(chrome,this.auth,store.clock,() => this.showWorkbench,
+      options.publicOrigin && new URL(options.publicOrigin).origin);
     this.restored = Promise.resolve(store.getPlatformRecord("browser.workbench")).then(saved => {
       if (this.stopped) return;
       this.showWorkbench = saved?.value.showWorkbench === true;
@@ -57,8 +58,9 @@ export class BrowserWorkbench {
     await this.chrome.close();
   }
   onBusinessEvent(event: { type: string; data: unknown }) {
-    if (this.stopped || event.type !== "human-action.updated") return;
-    if ((event.data as {kind?:string} | null)?.kind === "browser_authorization") {
+    if (this.stopped) return;
+    if (["business-run.cancelled","business.run.cancelled","business.resource.revoked"].includes(event.type) ||
+      (event.type === "human-action.updated" && (event.data as {kind?:string} | null)?.kind === "browser_authorization")) {
       this.sockets.changed();
       this.auth.startWatching();
     }
@@ -104,7 +106,12 @@ export class BrowserWorkbench {
     const path = url.pathname.replace(/^\/api\/(?:v1|async)\/browser\/?/, "").split("/").filter(Boolean);
     const [op,id,sub,tabId,action] = path;
     const method = request.method;
-    if (request.headers.has("origin") && request.headers.get("origin") !== url.origin) return denied();
+    const browserOrigin=request.headers.get("origin");
+    const proxied=browserOrigin !== null && browserOrigin !== url.origin;
+    if (proxied && !(this.options.publicOrigin && browserOrigin === new URL(this.options.publicOrigin).origin &&
+        (process.env.MAO_AUTH_TOKEN?.trim() || process.env.MAO_AUTH_SCOPES_JSON?.trim()) &&
+        request.headers.get("authorization")?.startsWith("Bearer "))) return denied();
+    const ticketOrigin=browserOrigin ?? url.origin;
     const body = async (): Promise<Record<string,unknown>> => {
       if (!(request.headers.get("content-type") ?? "").toLowerCase().startsWith("application/json")) throw Error("需要 JSON 请求");
       const data = await request.json();
@@ -133,15 +140,16 @@ export class BrowserWorkbench {
           if (access.mailbox || !/^[\w-]{1,96}$/.test(id)) return denied();
           const readStatus = () => this.auth.cardStatus(id, access.canProject, access.admin);
           if (!await readStatus()) return denied();
-          const ticket = this.sockets.authorizationTicket(url.origin, readStatus);
+          const ticket = this.sockets.authorizationTicket(ticketOrigin, readStatus);
           return ticket ? json(ticket) : json({error:"授权状态正在重新连接"},503);
         }
         const row = await (access.transaction ?? this.store).db.query<{config:string; status:string; tab_id:string; expires:string}>("SELECT config,status,tab_id,expires FROM browser_authorizations WHERE id=?").get(id);
         if (!row) return json({error:"找不到授权事项"},404);
         const spec = JSON.parse(row.config);
         if (!await access.canProject(spec.projectId)) return denied();
-        if ((sub === "focus" || sub === "return") && !tabId && method === "POST") {
+        if ((sub === "focus" || sub === "return" || sub === "workbench-ticket") && !tabId && method === "POST") {
           if (!access.admin || access.mailbox || !/^[\w-]{1,96}$/.test(id)) return denied();
+          if (sub === "workbench-ticket" && !browserOrigin) return denied();
           if (Object.keys(await body()).length) return json({error:"此操作只接受授权事项"},400);
           const store = access.transaction ?? this.store;
           const current = async () => {
@@ -154,13 +162,56 @@ export class BrowserWorkbench {
                 "SELECT status,expires,config FROM browser_authorizations WHERE id=?",
               ).get(id),
             ]);
-            return Boolean(signal && signal.project_id === spec.projectId && signal.names.includes(spec.name) &&
+            return Boolean(await access.canProject(spec.projectId) &&
+              signal && signal.project_id === spec.projectId && signal.names.includes(spec.name) &&
               card && card.project_id === spec.projectId && ["open","claimed"].includes(card.status) &&
               live?.status === "pending" && live.config === row.config && live.expires > store.timestamp());
           };
           if (!await current()) return denied();
           if (sub === "return") return json(this.auth.returnNative(id));
           const selected = await this.auth.nativeTabScope(id);
+          if (sub === "workbench-ticket") {
+            if (!selected.tabIds.length) await this.auth.openAuthorizationTab(id,current);
+            const scope = {
+              id, accountId: selected.accountId, expiresAt: row.expires.startsWith("9999-") ? Infinity : Date.parse(row.expires), current,
+              tabs: async () => {
+                const live = await this.auth.nativeTabScope(id);
+                if (live.accountId !== selected.accountId) return [];
+                return (await this.chrome.tabs(live.accountId)).filter(tab => live.tabIds.includes(tab.id));
+              },
+            };
+            const ticket = this.sockets.authorizationWorkbenchTicket(ticketOrigin, scope, async (path,payload,guard,owner) => {
+              const target = /^\/accounts\/([^/]+)\/tabs\/([^/]+)\/(claim|release|input|dialog)$/.exec(path);
+              if (!target || !payload || typeof payload !== "object" || Array.isArray(payload)) return denied();
+              const account = decodeURIComponent(target[1]);
+              const tab = decodeURIComponent(target[2]);
+              if (account !== scope.accountId) return denied();
+              const {clientId,token,input,dialogId,accept,promptText} = payload as Record<string,unknown>;
+              if (target[3] === "release") {
+                if (typeof token !== "string") return denied();
+                this.chrome.release(account,tab,token);
+                return json({ok:true});
+              }
+              if (!guard || !await guard()) return denied();
+              if (target[3] === "claim") {
+                if (typeof clientId !== "string" || !/^[\w-]{8,80}$/.test(clientId)) return denied();
+                const lease = await this.chrome.claim(account,tab,{kind:"human",id:clientId},true,owner);
+                if (await guard()) return json(lease);
+                this.chrome.release(account,tab,lease.token);
+                return denied();
+              }
+              if (target[3] === "dialog") {
+                if (typeof dialogId !== "string" || dialogId.length > 128 || typeof accept !== "boolean" ||
+                  (promptText !== undefined && (typeof promptText !== "string" || promptText.length > 10000))) return denied();
+                await this.chrome.respondToDialog(account,tab,dialogId,accept,promptText,guard);
+                return json({ok:true});
+              }
+              if (typeof token !== "string") return denied();
+              await this.chrome.input(account,tab,token,input as BrowserInput,guard,owner);
+              return json({ok:true});
+            });
+            return ticket ? json(ticket) : json({error:"工作台正在重新连接"},503);
+          }
           const target = selected.tabIds.at(-1);
           const available = target ? await this.chrome.canFocusAuthorization(selected.accountId, target)
             : await this.chrome.canReopenAuthorization(selected.accountId);
@@ -227,7 +278,7 @@ export class BrowserWorkbench {
       if (!access.admin || access.mailbox) return denied();
       if (op === "socket-ticket" && method === "POST") {
         await body();
-        const issued=this.sockets.ticket(url.origin,(path,payload) => this.handle(new Request(url.origin + "/api/v1/browser" + path, {
+        const issued=this.sockets.ticket(ticketOrigin,(path,payload) => this.handle(new Request(url.origin + "/api/v1/browser" + path, {
           method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(payload ?? {})
         }),access));
         // A draining keep-alive connection can outlive the listener which issued its tickets.
