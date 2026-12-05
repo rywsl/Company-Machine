@@ -340,7 +340,7 @@ test("async app wakes the built-in Foreman coordinator after profile configurati
   try {
     const configure = await app.fetch(new Request("http://localhost/api/web/harnesses/configure", {
       method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ runtime: "claude-code", role: "foreman", model: "test-model", thinking_effort: "max", context_tokens: 500000 }),
+      body: JSON.stringify({ runtime: "claude-code", role: "foreman", model: "claude-opus-4-7", thinking_effort: "max", context_tokens: 500000 }),
     }));
     expect(configure.status).toBe(200);
     const queued = await app.fetch(new Request("http://localhost/api/web/talk", {

@@ -1,3 +1,4 @@
+import { thinkingLabel, useThinkingOptions } from "./useThinkingOptions";
 import { pendingActions } from "../../backend/src/pending-actions";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactElement, ReactNode } from "react";
@@ -1070,7 +1071,7 @@ function emptyHarnessForm(
     base_url: profile?.base_url ?? "",
     model: profile?.model ?? "",
     api_key: "",
-    thinking_effort: profile?.thinking_effort ?? (role === "foreman" ? "max" : "medium"),
+    thinking_effort: profile?.thinking_effort ?? "",
     context: String(profile?.context ?? (role === "foreman" ? 500000 : 256000)),
     image: profile?.image ?? platformImage ?? "",
     network: profile?.execution_mode === "native_host" ? "bridge" : profile?.network ?? "bridge",
@@ -1114,6 +1115,13 @@ function HarnessConfigPanel({
     const next = emptyHarnessForm(role, initialRuntimeId, initialProfile, sharedProfile, bootstrap.trusted_foreman_image?.image ?? undefined);
     return localMode ? { ...next, execution_mode: "native_host", image: "", model: next.model || "default" } : next;
   });
+  const thinkingOptions = useThinkingOptions(form);
+  const effort = thinkingOptions?.includes(form.thinking_effort) ? form.thinking_effort : "";
+  useEffect(() => {
+    if (thinkingOptions && form.thinking_effort && !thinkingOptions.includes(form.thinking_effort)) {
+      setForm(current => ({ ...current, thinking_effort: "" }));
+    }
+  }, [thinkingOptions, form.thinking_effort]);
   const [saving, setSaving] = useState(false);
   const [checking, setChecking] = useState(false);
   const [message, setMessage] = useState("");
@@ -1197,6 +1205,7 @@ function HarnessConfigPanel({
     try {
       const result = await configureHarness({
         ...form,
+        thinking_effort: effort || null,
         role,
         base_url: localMode ? "" : form.base_url,
         execution_mode: localMode ? "native_host" : form.execution_mode,
@@ -1503,16 +1512,17 @@ function HarnessConfigPanel({
             </label>
           )}
           <div className="config-grid">
-            <label className="config-field">
+            {Boolean(thinkingOptions?.length) && <label className="config-field">
               <span title="控制底层 Harness 的思考强度。可用值取决于 Harness。">思考强度</span>
-              <select title="控制底层 Harness 的思考强度" value={form.thinking_effort} onChange={(event) => update("thinking_effort", event.target.value)}>
-                {["minimal", "low", "medium", "high", "max"].map((item) => (
-                  <option key={item}>{item}</option>
+              <select title="控制底层 Harness 的思考强度" value={effort} onChange={(event) => update("thinking_effort", event.target.value)}>
+                <option value="">模型默认</option>
+                {thinkingOptions?.map((item) => (
+                  <option key={item} value={item}>{thinkingLabel(item)}</option>
                 ))}
               </select>
-            </label>
+            </label>}
             <label className="config-field">
-              <span title="Harness 支持的上下文窗口大小。压缩由 Harness 自己处理。">上下文窗口</span>
+              <span title="Harness 支持的上下文窗口大小。压缩由 Harness 自己处理。">上下文窗口（tokens）</span>
               <input title="Harness 支持的上下文窗口大小" type="number" min="1" value={form.context} onChange={(event) => update("context", event.target.value)} />
             </label>
           </div>
@@ -1557,7 +1567,7 @@ function HarnessConfigPanel({
           </div>
         </details>
         <div className="config-actions">
-          <button className="primary-button" type="submit" disabled={saving}>
+          <button className="primary-button" type="submit" disabled={saving || !thinkingOptions}>
             {saving ? "保存中…" : "保存配置"}
           </button>
           <button className="secondary-button" type="button" onClick={() => void verify()} disabled={checking || !savedProfile}>
@@ -5106,7 +5116,7 @@ export function App(): ReactElement {
       interface_type: current.interface_type ?? "openai",
       base_url: current.base_url,
       model: patch.model ?? current.model,
-      thinking_effort: patch.thinking_effort ?? current.thinking_effort ?? "max",
+      thinking_effort: patch.thinking_effort === "" ? null : patch.thinking_effort,
       context: current.context,
       session_budget_usd: current.session_budget_usd,
       daily_budget_usd: current.daily_budget_usd,

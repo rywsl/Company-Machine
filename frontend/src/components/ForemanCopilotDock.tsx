@@ -1,3 +1,4 @@
+import { thinkingLabel, useThinkingOptions } from "../useThinkingOptions";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from "react";
 import type {
   Bootstrap,
@@ -370,7 +371,8 @@ export function ForemanCopilotDock({
   const firstRequest = pendingSecrets[0];
   const executionMode = profile?.execution_mode === "trusted_container" ? "trusted_container" : "native_host";
   const permissionLabel = executionMode === "trusted_container" ? "可信容器" : "本机 Harness";
-  const thinkingEffort = profile?.thinking_effort ?? "medium";
+  const thinkingOptions = useThinkingOptions(profile);
+  const thinkingEffort = profile?.thinking_effort ?? "";
   const storedModels = (() => {
     try {
       const value = window.localStorage.getItem("mao.harness.model-catalog");
@@ -904,16 +906,16 @@ export function ForemanCopilotDock({
                 </div>
               )}
             </div>
-            <div className="composer-setting composer-thinking">
-              <button type="button" className="composer-setting-button composer-thinking-button" onClick={() => setComposerMenu(composerMenu === "thinking" ? null : "thinking")} disabled={inlineSaving}>{thinkingEffort}</button>
+            {Boolean(thinkingOptions?.length) && <div className="composer-setting composer-thinking">
+              <button type="button" className="composer-setting-button composer-thinking-button" onClick={() => setComposerMenu(composerMenu === "thinking" ? null : "thinking")} disabled={inlineSaving}>{thinkingLabel(thinkingEffort)}</button>
               {composerMenu === "thinking" && (
                 <div className="composer-settings-menu thinking-menu">
-                  {(["minimal", "low", "medium", "high", "max"] as const).map((item) => (
-                    <button type="button" className={thinkingEffort === item ? "is-selected" : ""} key={item} onClick={() => void updateInline({ thinking_effort: item })}>{item}</button>
+                  {["", ...(thinkingOptions ?? [])].map((item) => (
+                    <button type="button" className={thinkingEffort === item ? "is-selected" : ""} key={item} onClick={() => void updateInline({ thinking_effort: item })}>{thinkingLabel(item)}</button>
                   ))}
                 </div>
               )}
-            </div>
+            </div>}
             <button className="composer-submit" type="submit" disabled={!chatReady || (!text.trim() && attachments.length === 0) || sending} aria-label="发送给 Foreman">
               {sending ? "…" : "↑"}
             </button>

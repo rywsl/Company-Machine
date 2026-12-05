@@ -1,3 +1,4 @@
+import { savedThinkingEffort } from "./thinking-capabilities";
 import { activeActionSql } from "./pending-actions";
 import { createHash } from "node:crypto";
 import { canResumeNetworkWait, fillHistoricalNetworkFeedback, historicalNetworkFeedback, historicalNetworkReplies, networkResumedEvent, resolveNetworkAction, resolveNetworkSignal, resumeNetworkWait, selectNetworkWaits, type NetworkWait } from "./operator-network-recovery";
@@ -3780,6 +3781,7 @@ export class AsyncBusinessStore {
     const rows = await db.query("SELECT * FROM async_harness_profiles ORDER BY role,runtime,id").all();
     return rows.map((row: any) => {
       const settings = parseJson(row.settings);
+      settings.thinking_effort = savedThinkingEffort(row, settings.thinking_effort) ?? null;
       delete settings.session_timeout_s; delete settings.sessionTimeoutSeconds;
       delete settings.max_attempts; delete settings.maxAttempts;
       delete settings.backoff_s; delete settings.backoffSeconds;
@@ -3797,9 +3799,10 @@ export class AsyncBusinessStore {
     const role = String(input.role);
     const id = typeof input.id === "string" ? input.id : `${role}:${runtime}`;
     const updatedAt = this.timestamp();
-    const existing = await this.db.query<{ secret_ref?: string; interface_type?: string; image_origin?: string; image?: string | null }>("SELECT secret_ref,interface_type,image_origin,image FROM async_harness_profiles WHERE id=?").get(id);
+    const existing = await this.db.query<{ settings?: string; secret_ref?: string; interface_type?: string; image_origin?: string; image?: string | null }>("SELECT settings,secret_ref,interface_type,image_origin,image FROM async_harness_profiles WHERE id=?").get(id);
     const secretRef = typeof input.secret_ref === "string" ? input.secret_ref : existing?.secret_ref ?? null;
-    const settings = { ...input };
+    const prior = existing?.settings ? parseJson(existing.settings) : {};
+    const settings = { ...input, thinking_effort: savedThinkingEffort(input, input.thinking_effort === undefined ? prior.thinking_effort : input.thinking_effort) ?? null } as Record<string, unknown>;
     delete settings.runtime; delete settings.role; delete settings.interface_type; delete settings.base_url; delete settings.model; delete settings.mode; delete settings.execution_mode; delete settings.image; delete settings.network; delete settings.secret_ref; delete settings.api_key; delete settings.api_key_profile_id;
     delete settings.image_origin;
     delete settings.session_timeout_s; delete settings.sessionTimeoutSeconds;

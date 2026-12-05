@@ -400,6 +400,10 @@ export function officialCliInvocation(definition: HarnessDefinition, request: Ha
 }
 
 function assertOfficialCliExecutionParameters(definition: HarnessDefinition, request: HarnessSessionRequest): void {
+  if (request.thinkingEffort && definition.id !== "codex"
+    && !(definition.id === "claude-code" && ["low", "medium", "high", "xhigh", "max"].includes(request.thinkingEffort))) {
+    throw new Error("官方 Harness CLI 未提供执行参数能力: thinking_effort");
+  }
   if (!request.requireExecutionParameters) return;
   const unsupported: string[] = [];
   if (request.contextTokens !== undefined) unsupported.push("context");

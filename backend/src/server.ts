@@ -1,3 +1,4 @@
+import { thinkingCapabilities } from "./thinking-capabilities";
 import { pendingActions as selectPendingActions, secretRequestState } from "./pending-actions";
 import { ManagedBrowser } from "./managed-browser";
 import { BrowserWorkbench, browserCallbackPath, browserStreamPath, signedInBrowserAccounts } from "./browser-workbench";
@@ -2960,6 +2961,9 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         return response({ error: redactText(error instanceof Error ? error.message : "模型目录请求失败") }, 502);
       }
     }
+    if (url.pathname === "/api/web/harnesses/thinking" && request.method === "GET") {
+      return response(thinkingCapabilities(Object.fromEntries(url.searchParams)));
+    }
     if (url.pathname === "/api/web/harnesses/configure" && request.method === "POST") {
       if (principal?.scoped && principal.role !== "admin") return response({ code: "FORBIDDEN_ROLE", message: "只有管理员凭据可以配置 Harness" }, 403);
       const body = await readJson(request);
@@ -2989,6 +2993,11 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         : requestedImage && currentProfile?.image === image && isManagedHarnessImageProfile(currentProfile) ? "managed" : "pinned";
 
       if (image && !/^[^\s@]+@sha256:[0-9a-f]{64}$/.test(image)) return response({ error: "Harness image must be pinned by digest" }, 400);
+      const target = { runtime: definition.id, model, base_url: baseUrl, execution_mode: executionMode, image };
+      if (body.thinking_effort != null && !thinkingCapabilities(target).options.includes(body.thinking_effort)) {
+        return response({ error: "当前模型与 Harness 不支持所选思考强度" }, 400);
+      }
+      const thinkingEffort = body.thinking_effort;
       const sourceProfileId = typeof body.api_key_profile_id === "string" && body.api_key_profile_id.length > 0 ? body.api_key_profile_id : undefined;
       const sourceProfile = sourceProfileId ? store.listHarnessProfiles().find((item) => item.id === sourceProfileId) : undefined;
       if (sourceProfileId && !sourceProfile) return response({ error: "saved API key configuration was not found" }, 400);
@@ -3000,10 +3009,6 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
           : `vault://harness/${body.role}/${definition.id}/${store.uuid()}`;
         try { await storage.secret.put(secretRef, apiKey); }
         catch (error) { return response({ error: error instanceof Error ? error.message : "secret storage failed" }, 503); }
-      }
-      const thinkingEffort = body.thinking_effort === undefined ? undefined : body.thinking_effort;
-      if (thinkingEffort !== undefined && (typeof thinkingEffort !== "string" || !["minimal", "low", "medium", "high", "max"].includes(thinkingEffort))) {
-        return response({ error: "thinking_effort must be minimal, low, medium, high, or max" }, 400);
       }
       const contextTokens = body.context;
       if (contextTokens !== undefined && (!Number.isInteger(contextTokens) || contextTokens < 1 || contextTokens > 2_147_483_647)) {
@@ -3333,7 +3338,7 @@ async function publicProfileAsync(profile?: HarnessProfile, readSecret?: (ref: s
     interface_type: interfaceType ?? "openai",
     execution_mode: profile.executionMode,
     base_url: profile.baseUrl,
-    thinking_effort: profile.thinkingEffort ?? (profile.role === "foreman" ? "max" : "medium"),
+    thinking_effort: profile.thinkingEffort ?? null,
     context: profile.contextTokens ?? (profile.role === "foreman" ? 500000 : 256000),
     session_budget_usd: profile.sessionBudgetUsd ?? 1,
     daily_budget_usd: profile.dailyBudgetUsd ?? 10,

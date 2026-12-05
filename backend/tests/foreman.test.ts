@@ -1587,7 +1587,7 @@ describe("Foreman official Harness dispatch", () => {
     const configure = async (role: "foreman" | "operator", thinking_effort: string | undefined, context: number) => {
       const response = await app.fetch(new Request("http://localhost/api/web/harnesses/configure", {
         method: "POST", headers: { "content-type": "application/json" },
-        body: JSON.stringify({ runtime: role === "foreman" ? "claude-code" : "codex", role, model: role + "-fixture", thinking_effort, context, execution_mode: role === "foreman" ? "native_host" : undefined }),
+        body: JSON.stringify({ runtime: role === "foreman" ? "claude-code" : "codex", role, model: role === "foreman" ? "claude-opus-4-7" : "gpt-6.2-sol", thinking_effort, context, execution_mode: role === "foreman" ? "native_host" : undefined }),
       }));
       expect(response.status).toBe(200);
     };
@@ -1607,7 +1607,7 @@ describe("Foreman official Harness dispatch", () => {
     }
   });
 
-  test("defaults a newly configured Foreman thinking effort to max", async () => {
+  test("leaves new Harness profiles at model default", async () => {
     const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false });
     try {
       const response = await app.fetch(new Request("http://localhost/api/web/harnesses/configure", {
@@ -1615,13 +1615,13 @@ describe("Foreman official Harness dispatch", () => {
         body: JSON.stringify({ runtime: "claude-code", role: "foreman", model: "fixture", execution_mode: "native_host" }),
       }));
       expect(response.status).toBe(200);
-      expect(app.store.listHarnessProfiles().find(({ role }) => role === "foreman")).toMatchObject({ thinkingEffort: "max", contextTokens: 500_000 });
+      expect(app.store.listHarnessProfiles().find(({ role }) => role === "foreman")).toMatchObject({ thinkingEffort: undefined, contextTokens: 500_000 });
       const operator = await app.fetch(new Request("http://localhost/api/web/harnesses/configure", {
         method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify({ runtime: "codex", role: "operator", model: "fixture" }),
       }));
       expect(operator.status).toBe(200);
-      expect(app.store.listHarnessProfiles().find(({ role }) => role === "operator")).toMatchObject({ thinkingEffort: "medium", contextTokens: 256_000 });
+      expect(app.store.listHarnessProfiles().find(({ role }) => role === "operator")).toMatchObject({ thinkingEffort: undefined, contextTokens: 256_000 });
     } finally {
       app.stop();
     }

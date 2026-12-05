@@ -473,7 +473,7 @@ Foreman 未配置时使用 `waiting_foreman`，页面显示配置入口和已等
 - Intake 创建的项目会进入 BusinessSystem 图并通过事件流刷新
 - Foreman 回复可以通过外部 Harness 回写同一 talk 线程
 - Harness 基础配置只要求 Base URL、API key 和 Model，并为每个字段提供已保存配置的可选项，页面不显示 API key 明文
-- Foreman 与 Operator 共享容器、会话和预算等运行参数，`thinking_effort` 与 `context` 按各自 profile 独立配置，Foreman 默认 `thinking_effort=max`
+- Foreman 与 Operator 共享容器、会话和预算等运行参数，`thinking_effort` 与 `context` 按各自 profile 独立配置，未指定思考强度时采用所选模型默认值。详见[模型映射](../thinking-capabilities.md)
 - Foreman 对话在页面显示入队、处理、等待、完成或失败状态及持续时间，刷新或 SSE 重连后计时连续
 - 官方 Harness 退出会进入带原因的失败终态，页面不会无限显示处理中
 - 带镜像的 Operator 启动前会等待运行时 readiness，运行时不可用时不启动 Harness。镜像内声明的官方 ACP 能力不依赖宿主 PATH

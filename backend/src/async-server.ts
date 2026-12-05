@@ -1,3 +1,4 @@
+import { thinkingCapabilities } from "./thinking-capabilities";
 import { pendingActions as selectPendingActions, secretRequestState } from "./pending-actions";
 import { repositoryReference } from "./project-sources";
 import { authoredProjectSourceFormat, authoredProjectSourceReceipt, captureAuthoredProjectSource, checkoutAuthoredProjectSource, type AuthoredProjectSnapshot } from "./authored-project-source";
@@ -1436,6 +1437,9 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           return response({ error: error instanceof Error ? error.message : "模型目录请求失败" }, 502);
         }
       }
+      if (url.pathname === "/api/web/harnesses/thinking" && request.method === "GET") {
+        return response(thinkingCapabilities(Object.fromEntries(url.searchParams)));
+      }
       if (url.pathname === "/api/web/harnesses/configure" && method === "POST") {
         const denied = roleDenied();
         if (denied) return denied;
@@ -1465,6 +1469,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         try { harnessEndpointEnv(definition, baseUrl); }
         catch { return response({ error: "invalid Harness base URL" }, 400); }
 
+        const target = { runtime: definition.id, model, base_url: baseUrl, execution_mode: executionMode, image };
+        if (input.thinking_effort != null && !thinkingCapabilities(target).options.includes(String(input.thinking_effort))) {
+          return response({ error: "当前模型与 Harness 不支持所选思考强度" }, 400);
+        }
         let secretRef = typeof input.api_key_profile_id === "string" ? await business.getHarnessProfileSecretRef(input.api_key_profile_id) : undefined;
         const apiKey = typeof input.api_key === "string" ? input.api_key.trim() : "";
         if (apiKey) {

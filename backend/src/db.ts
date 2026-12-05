@@ -1,3 +1,4 @@
+import { savedThinkingEffort } from "./thinking-capabilities";
 import { activeActionSql } from "./pending-actions";
 import { constants } from "bun:sqlite";
 import { canResumeNetworkWait, fillHistoricalNetworkFeedback, historicalNetworkFeedback, historicalNetworkReplies, networkResumedEvent, resolveNetworkAction, resolveNetworkSignal, resumeNetworkWait, selectNetworkWaits, type NetworkWait } from "./operator-network-recovery";
@@ -257,7 +258,7 @@ export class SqliteStore {
         id TEXT PRIMARY KEY, runtime TEXT NOT NULL, role TEXT NOT NULL, interface_type TEXT NOT NULL DEFAULT 'openai', base_url TEXT NOT NULL,
         model TEXT NOT NULL, mode TEXT NOT NULL, execution_mode TEXT, image TEXT, image_origin TEXT, network TEXT, secret_ref TEXT,
         verification TEXT NOT NULL DEFAULT '{}', updated_at TEXT NOT NULL,
-        thinking_effort TEXT NOT NULL DEFAULT 'medium', context_tokens INTEGER NOT NULL DEFAULT 256000,
+        thinking_effort TEXT NOT NULL DEFAULT '', context_tokens INTEGER NOT NULL DEFAULT 256000,
         session_budget_usd REAL NOT NULL DEFAULT 1, daily_budget_usd REAL NOT NULL DEFAULT 10,
         max_turns INTEGER NOT NULL DEFAULT 20
       );
@@ -440,7 +441,7 @@ export class SqliteStore {
       }
       this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS business_conversions_identity ON business_conversions(identity_digest)");
     }).immediate();
-    this.addColumnIfMissing("harness_profiles", "thinking_effort", "TEXT NOT NULL DEFAULT 'medium'");
+    this.addColumnIfMissing("harness_profiles", "thinking_effort", "TEXT NOT NULL DEFAULT ''");
     const hadContextTokens = tableColumns(this.db, "harness_profiles").has("context_tokens");
     this.addColumnIfMissing("harness_profiles", "context_tokens", "INTEGER NOT NULL DEFAULT 256000");
     if (!hadContextTokens) this.db.query("UPDATE harness_profiles SET context_tokens=500000 WHERE role='foreman'").run();
@@ -458,7 +459,7 @@ export class SqliteStore {
           id TEXT PRIMARY KEY, runtime TEXT NOT NULL, role TEXT NOT NULL, interface_type TEXT NOT NULL DEFAULT 'openai', base_url TEXT NOT NULL,
           model TEXT NOT NULL, mode TEXT NOT NULL, execution_mode TEXT, image TEXT, image_origin TEXT, network TEXT, secret_ref TEXT,
           verification TEXT NOT NULL DEFAULT '{}', updated_at TEXT NOT NULL,
-          thinking_effort TEXT NOT NULL DEFAULT 'medium', context_tokens INTEGER NOT NULL DEFAULT 256000,
+          thinking_effort TEXT NOT NULL DEFAULT '', context_tokens INTEGER NOT NULL DEFAULT 256000,
           session_budget_usd REAL NOT NULL DEFAULT 1, daily_budget_usd REAL NOT NULL DEFAULT 10,
           max_turns INTEGER NOT NULL DEFAULT 20
         )`);
@@ -1040,7 +1041,7 @@ export class SqliteStore {
       model: row.model,
       mode: row.mode,
       executionMode: row.execution_mode === "trusted_container" || row.image ? "trusted_container" : "native_host",
-      thinkingEffort: row.thinking_effort ?? (row.role === "foreman" ? "max" : "medium"),
+      thinkingEffort: savedThinkingEffort(row, row.thinking_effort),
       contextTokens: row.context_tokens ?? defaultContextTokens(row.role),
       sessionBudgetUsd: row.session_budget_usd ?? 1,
       dailyBudgetUsd: row.daily_budget_usd ?? 10,
@@ -1059,7 +1060,7 @@ export class SqliteStore {
     const value = { ...input, id: input.id ?? `${input.role}:${input.runtime}`, updatedAt };
     const existing = this.db.query<any>("SELECT * FROM harness_profiles WHERE id=?").get(value.id);
     const effective = {
-      thinkingEffort: value.thinkingEffort ?? existing?.thinking_effort ?? (value.role === "foreman" ? "max" : "medium"),
+      thinkingEffort: savedThinkingEffort({ runtime: value.runtime, model: value.model, base_url: value.baseUrl, execution_mode: value.executionMode, image: value.image }, value.thinkingEffort === undefined ? existing?.thinking_effort : value.thinkingEffort),
       contextTokens: value.contextTokens ?? existing?.context_tokens ?? defaultContextTokens(value.role),
       sessionBudgetUsd: value.sessionBudgetUsd ?? existing?.session_budget_usd ?? 1,
       dailyBudgetUsd: value.dailyBudgetUsd ?? existing?.daily_budget_usd ?? 10,
@@ -1070,7 +1071,7 @@ export class SqliteStore {
       : existing?.interface_type === "anthropic" || existing?.interface_type === "gemini" ? existing.interface_type : "openai";
     const params = [value.runtime, value.role, interfaceType, value.baseUrl, value.model, value.mode, value.executionMode ?? "native_host", value.image ?? null, value.imageOrigin ?? null,
       value.network ?? null, value.secretRef ?? null, json(value.verification ?? {}), updatedAt,
-      effective.thinkingEffort, effective.contextTokens, effective.sessionBudgetUsd, effective.dailyBudgetUsd, effective.maxTurns, value.id];
+      effective.thinkingEffort ?? "", effective.contextTokens, effective.sessionBudgetUsd, effective.dailyBudgetUsd, effective.maxTurns, value.id];
     if (existing) {
       this.db.query(`UPDATE harness_profiles SET runtime=?,role=?,interface_type=?,base_url=?,model=?,mode=?,execution_mode=?,image=?,image_origin=?,network=?,secret_ref=?,verification=?,updated_at=?,thinking_effort=?,context_tokens=?,session_budget_usd=?,daily_budget_usd=?,max_turns=? WHERE id=?`).run(...params);
     } else {

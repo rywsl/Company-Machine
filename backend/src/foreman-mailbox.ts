@@ -226,7 +226,7 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
         runtime: args.runtime,
         model: args.model,
         ...(typeof args.baseUrl === "string" ? { base_url: args.baseUrl } : typeof args.base_url === "string" ? { base_url: args.base_url } : {}),
-        ...(typeof args.thinkingEffort === "string" ? { thinking_effort: args.thinkingEffort } : typeof args.thinking_effort === "string" ? { thinking_effort: args.thinking_effort } : {}),
+        ...(typeof args.thinkingEffort === "string" ? { thinking_effort: args.thinkingEffort } : args.thinkingEffort === null || args.thinking_effort === null ? { thinking_effort: null } : typeof args.thinking_effort === "string" ? { thinking_effort: args.thinking_effort } : {}),
         ...(typeof args.context === "number" ? { context: args.context } : {}),
         ...(typeof args.executionMode === "string" ? { execution_mode: args.executionMode } : typeof args.execution_mode === "string" ? { execution_mode: args.execution_mode } : {}),
         ...(typeof args.image === "string" ? { image: args.image } : {}),
