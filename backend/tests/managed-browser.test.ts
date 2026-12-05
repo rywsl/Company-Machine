@@ -536,13 +536,17 @@ if (installedChrome && existsSync(installedChrome)) {
       fetch(request) {
         if (new URL(request.url).pathname !== "/fingerprint") return new Response("missing", { status: 404 });
         return html(`<title>fingerprint</title><pre id="fp"></pre><script>
-          const fp={
-            ua:navigator.userAgent, webdriver:navigator.webdriver, plugins:navigator.plugins.length,
-            screen:{width:screen.width,height:screen.height,availWidth:screen.availWidth,availHeight:screen.availHeight},
-            outer:{width:outerWidth,height:outerHeight}, inner:{width:innerWidth,height:innerHeight},
-            chromeType:typeof window.chrome
+          const read=()=>{
+            const fp={
+              ua:navigator.userAgent, webdriver:navigator.webdriver, plugins:navigator.plugins.length,
+              screen:{width:screen.width,height:screen.height,availWidth:screen.availWidth,availHeight:screen.availHeight},
+              outer:{width:outerWidth,height:outerHeight}, inner:{width:innerWidth,height:innerHeight},
+              chromeType:typeof window.chrome
+            };
+            document.getElementById("fp").textContent=JSON.stringify(fp);
           };
-          document.getElementById("fp").textContent=JSON.stringify(fp);
+          read();
+          setInterval(read,100);
         </script>`);
       },
     });
@@ -574,6 +578,20 @@ if (installedChrome && existsSync(installedChrome)) {
       expect(fp.inner.height).toBeGreaterThan(0);
       expect(fp.plugins).toBeGreaterThan(0);
       expect(fp.chromeType).toBe("object");
+
+      // The hosted workbench panel can be wider than the Chrome window. Its viewport
+      // must stay inside the real window so a page never sees inner > outer.
+      const shot = await browser.capture(account.id, tab.id, { width: 4000, height: 3000, scale: 1.25 });
+      await pause(250);
+      const after = JSON.parse((await browser.perform(account.id, tab.id, lease.token, { type: "read", selector: "#fp" })).text ?? "") as {
+        outer: { width: number; height: number }; inner: { width: number; height: number };
+      };
+      expect(after.outer.width).toBeGreaterThan(0);
+      expect(after.outer.height).toBeGreaterThan(0);
+      expect(after.inner.width).toBeLessThanOrEqual(after.outer.width);
+      expect(after.inner.height).toBeLessThanOrEqual(after.outer.height);
+      expect(shot.width).toBeLessThanOrEqual(after.outer.width);
+      expect(shot.height).toBeLessThanOrEqual(after.outer.height);
     } finally {
       await browser.close();
       site.stop();
@@ -593,7 +611,8 @@ if (process.env.MAO_TEST_ZHIHU === "1") {
       await enable(browser);
       const account = browser.createAccount({ name: "zhihu-compat" });
       const tab = await browser.openTab(account.id, "about:blank", "zhihu-compat");
-      await browser.capture(account.id, tab.id, { width: 800, height: 450, scale: 2 });
+      // Match the full-width hosted workbench rather than a small viewport.
+      await browser.capture(account.id, tab.id, { width: 2684, height: 819, scale: 1.25 });
       const lease = await browser.claim(account.id, tab.id, { kind: "human", id: "zhihu-compat" }, true);
       await browser.perform(account.id, tab.id, lease.token, {
         type: "navigate", url: "https://www.zhihu.com/question/2111377470825787462",
