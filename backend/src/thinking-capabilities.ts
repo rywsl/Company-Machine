@@ -32,6 +32,22 @@ const providers = [
   ] },
 ];
 
+// Specific variants precede the general family. Each rule inherits an exact
+// model row so future catalog edits also update its compatibility defaults.
+const families: Array<[RegExp, string]> = [
+  [/^gpt-\d+(?:\.\d+)*-luna(?:-|$)/i, "gpt-6-luna"],
+  [/^gpt-\d+(?:\.\d+)*(?:-|$)/i, "gpt-6.2-sol"],
+  [/^claude-(?:opus|sonnet|haiku|fable)-\d/i, "claude-opus-5-5"],
+  [/^deepseek-(?:v\d|flash(?:-|$))/i, "deepseek-flash"],
+  [/^kimi-k\d/i, "kimi-k3.1-pro"],
+  [/^gemini-\d+(?:\.\d+)*-(?:neon|hydrogen)(?:-|$)/i, "gemini-4-neon"],
+  [/^gemini-\d+(?:\.\d+)*(?:-|$)/i, "gemini-4-carbon"],
+  [/^glm-\d/i, "glm-5.4"],
+  [/^qwen\d+(?:\.\d+)*-omni(?:-|$)/i, "qwen3.8-omni-flash"],
+  [/^qwen\d+(?:\.\d+)*(?:-|$)/i, "qwen4-max"],
+  [/^MiniMax\/MiniMax-M\d/i, "MiniMax/MiniMax-M4"],
+];
+
 function connection(target: Target) {
   return String(target.base_url ?? "").trim().replace(/\/+$/, "");
 }
@@ -97,12 +113,17 @@ export function thinkingCapabilities(target: Target) {
   const native = group?.[1].split(" ");
   const live = advertisedOptions(target);
   if (live) return { options: native ? live.filter(value => native.includes(value)) : live };
-  if (provider?.runtime === target.runtime) {
+  if (provider && provider.runtime === target.runtime) {
     if (target.runtime === "codex") {
       const local = !endpoint && target.execution_mode === "native_host" ? localCodexOptions(target.model) : undefined;
-      return { options: local ?? native ?? [] };
+      if (local) return { options: local };
     }
-    if (target.runtime === "claude-code") return { options: native ?? [] };
+    if (native && (target.runtime === "codex" || target.runtime === "claude-code")) return { options: native };
+    if (!group) {
+      const reference = families.find(([pattern]) => pattern.test(String(target.model)))?.[1];
+      const baseline = provider.groups.find(([models]) => reference && models.split(" ").includes(reference));
+      if (baseline) return { options: baseline[1].split(" ") };
+    }
   }
   // Other ACP bridges advertise their own options once a model is selected.
   return { options: [] };

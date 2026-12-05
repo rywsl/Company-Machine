@@ -1,4 +1,4 @@
-# Harness 思考强度
+# Harness 效果
 
 核对日期为 2026-12-05。逐型号的机器可读映射在 `backend/src/thinking-capabilities.ts`。空选项表示使用模型默认。运行时公布的档位还需按端点实际能力过滤，同一语义的兼容别名不重复显示。
 
@@ -13,3 +13,5 @@
 | 阿里云百炼 | Qwen 3.8 Omni Flash 提供关闭、low、medium、xhigh。Qwen4 Max、3.8 Max、3.8 Flash 已确认支持开关。百炼 MiniMax M4、M3.1 Flash 提供 low、medium、high、xhigh、max。 | [百炼](https://help.aliyun.com/zh/model-studio/deep-thinking) · [Omni](https://help.aliyun.com/zh/model-studio/qwen-omni) |
 
 Codex CLI 写入 model_reasoning_effort，Claude CLI 使用 --effort。ACP 使用已选型号的配置项或型号目录中的强度后缀。自定义端点及跨厂商 Harness 组合优先读取实际会话元数据。
+
+新增版本型号在对应厂商端点与 Harness 下沿用家族代表型号的档位。例如 Codex 的 gpt-6.3-xxx 以 gpt-6.2-sol 为基准，Luna 变体沿用 Luna 档位。具体型号目录和 ACP 实际声明优先，包括空选项。自定义端点按运行时声明配置。
