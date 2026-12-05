@@ -2141,12 +2141,12 @@ export class AsyncBusinessStore {
       status: row.status, metadata: redactStoredValue(parseJson(row.metadata)) as Record<string, unknown>, createdAt: row.created_at, updatedAt: row.updated_at }));
   }
 
-  private async insertHumanActionCard(db: AsyncStateDatabase, input: { kind: HumanActionCardKind; title: string; summary: string; detail?: string; businessSystemId?: string; projectId?: string; sourceRef?: string; payload?: Record<string, unknown>; answerSchema?: Record<string, unknown>; idempotencyKey: string; expiresAt?: string }): Promise<HumanActionCard> {
+  private async insertHumanActionCard(db: AsyncStateDatabase, input: { kind: HumanActionCardKind; title: string; summary: string; detail?: string; businessSystemId?: string; projectId?: string; sourceRef?: string; payload?: Record<string, unknown>; answerSchema?: Record<string, unknown>; idempotencyKey: string; expiresAt?: string | null }): Promise<HumanActionCard> {
     const existing = await db.query("SELECT * FROM human_action_cards WHERE idempotency_key=?").get(input.idempotencyKey) as any;
     if (existing) return this.humanActionCardFromRow(existing);
     const at = this.timestamp();
     const ttl = humanActionCardTtlSeconds();
-    const expiresAt = input.expiresAt ?? (ttl > 0 ? new Date(Date.parse(at) + ttl * 1_000).toISOString() : undefined);
+    const expiresAt = input.expiresAt === null ? undefined : input.expiresAt ?? (ttl > 0 ? new Date(Date.parse(at) + ttl * 1_000).toISOString() : undefined);
     const value: HumanActionCard = { id: this.uuid(), correlationId: input.sourceRef ? `corr:${input.sourceRef}` : `corr:${input.idempotencyKey}`, kind: input.kind, status: "open", businessSystemId: input.businessSystemId,
       projectId: input.projectId, sourceRef: input.sourceRef, title: input.title, summary: input.summary, detail: input.detail,
       payload: input.payload ?? {}, answerSchema: input.answerSchema ?? {}, idempotencyKey: input.idempotencyKey, expiresAt, createdAt: at, updatedAt: at };
@@ -2155,7 +2155,7 @@ export class AsyncBusinessStore {
     return value;
   }
 
-  async createHumanActionCard(input: { kind: HumanActionCardKind; title: string; summary: string; detail?: string; businessSystemId?: string; projectId?: string; sourceRef?: string; payload?: Record<string, unknown>; answerSchema?: Record<string, unknown>; idempotencyKey: string; expiresAt?: string }): Promise<HumanActionCard> {
+  async createHumanActionCard(input: { kind: HumanActionCardKind; title: string; summary: string; detail?: string; businessSystemId?: string; projectId?: string; sourceRef?: string; payload?: Record<string, unknown>; answerSchema?: Record<string, unknown>; idempotencyKey: string; expiresAt?: string | null }): Promise<HumanActionCard> {
     return this.atomic((db) => this.insertHumanActionCard(db, input));
   }
 

@@ -3,13 +3,14 @@ import { createHash } from "node:crypto";
 import { BrowserAuthorizations, loginSpec, type LoginSpec } from "../src/browser-authorization";
 import { BrowserCardActions } from "../src/browser-card-actions";
 import { BrowserWorkbench } from "../src/browser-workbench";
-import { businessResourceSignal } from "../src/business-resource-grants";
+import { businessResourceSignal, completeBrowserResource } from "../src/business-resource-grants";
 import { WorkbenchSockets, type ViewerSocket } from "../src/browser-socket";
 import { SqliteStore } from "../src/db";
 import { FakeClock } from "../src/legacy/foundation";
 import type { BrowserCondition, BrowserTab, ManagedBrowser } from "../src/managed-browser";
 import type { ChromeDialogType } from "../src/chrome-session";
 import type { SecretProvider } from "../src/providers";
+import { createUnitRunOwner } from "../src/unit-run-owner";
 
 const origin = "http://127.0.0.1:36170";
 const callback = origin + "/api/v1/browser/oauth/callback";
@@ -122,6 +123,8 @@ test("background listener matches a login popup and the intended account after r
     } }, callback, true);
     const ticket = await auth.start(spec);
     await until(auth, ticket.id, "pending");
+    expect(f.store.listHumanActionCards().find((card) => card.id === ticket.cardId)?.expiresAt).toBeUndefined();
+    expect(f.store.expireHumanActionCards("2099-01-01T00:00:00.000Z").expired).toEqual([]);
     const login = await auth.location(ticket.id);
     f.tabs.set("popup", { id: "popup", openerId: login.tabId, url: origin + "/account", title: "Account", accountText: "Warehouse West" });
     await auth.tick();
@@ -140,6 +143,77 @@ test("background listener matches a login popup and the intended account after r
   } finally {
     await auth.close();
     await restored.close();
+    f.store.close();
+  }
+});
+
+test("restart recovers expiry-only web cards for live resource waits and dispatches the original run once", async () => {
+  const f = fixture();
+  const dispatched: string[] = [];
+  const create = () => new BrowserAuthorizations(f.store,f.chrome,f.vault,async spec => {
+    dispatched.push(...await completeBrowserResource(f.store,{signalId:spec.signalId,name:spec.name,accountId:spec.accountId}));
+    return "resumed";
+  });
+  const auth = create();
+  const restarted = create();
+  const expiredAt = "2000-01-01T00:00:00.000Z";
+  const system = f.store.createBusinessSystem({name:"Legacy browser waits"});
+  const project = f.store.createIntake({name:"Legacy browser",business_system_id:system.id,skip_default_units:true});
+  const unit = f.store.createBusinessUnit({id:"legacy-web-operator",businessSystemId:system.id,projectId:project.id,
+    kind:"operator",name:"Legacy Operator",status:"ready",metadata:{}});
+  async function seed(name: string, decision: "pending" | "cancelled" | "missing" | "granted" | "revoked") {
+    const run = f.store.createBusinessRun(system.id,"manual",{},[],false)!;
+    const owner = createUnitRunOwner();
+    const attempt = f.store.claimUnitRun(run.id,unit.id,name,owner)!;
+    const wait = f.store.waitForOperatorPermission({
+      ...businessResourceSignal(unit,attempt,new Map([[name,"Legacy login"]])),dedupeKey:attempt.id+":legacy-login",
+    },[],owner.token)!;
+    const spec = loginSpec({...f.base,projectId:project.id,signalId:decision === "missing" ? "missing-signal" : wait.signal.id,name,
+      mode:"web",entry:origin+"/login",match:{origin,pathPrefix:"/account",selector:"#account",text:"Warehouse East"}},callback,true);
+    const ticket = await auth.start(spec, f.store, () => {});
+    const tabId = ticket.id;
+    f.tabs.set(tabId,{id:tabId,url:origin+"/account",title:"Account",accountText:"Warehouse East"});
+    f.store.db.query("UPDATE browser_authorizations SET status='failed',tab_id=?,expires=?,detail='授权已过期' WHERE id=?")
+      .run(tabId,expiredAt,ticket.id);
+    const cardStatus = decision === "cancelled" ? "cancelled" : "rejected";
+    f.store.db.query("UPDATE human_action_cards SET status=?,expires_at=? WHERE id=?").run(cardStatus,expiredAt,ticket.cardId);
+    if (decision === "granted" || decision === "revoked") {
+      f.store.db.query("INSERT INTO business_resource_grants(unit_id,binding_name,kind,resource_id,revoked_at,updated_at) VALUES (?,?,?,?,?,?)")
+        .run(unit.id,name,"browser_account",account,decision === "revoked" ? f.store.timestamp() : null,f.store.timestamp());
+    }
+    return {run,attempt,ticket,tabId};
+  }
+  try {
+    const live = await seed("LIVE_BROWSER","pending");
+    const expired = await seed("EXPIRED_BROWSER","pending");
+    const cancelled = await seed("CANCELLED_BROWSER","cancelled");
+    const missing = await seed("MISSING_BROWSER","missing");
+    const granted = await seed("GRANTED_BROWSER","granted");
+    const revoked = await seed("REVOKED_BROWSER","revoked");
+    f.store.db.query("UPDATE browser_authorizations SET status='pending',detail='' WHERE id=?").run(expired.ticket.id);
+    f.store.db.query("UPDATE human_action_cards SET status='open' WHERE id=?").run(expired.ticket.cardId);
+    f.store.expireHumanActionCards();
+    await auth.close();
+    await restarted.tick();
+    await until(restarted,live.ticket.id,"applied");
+    await until(restarted,expired.ticket.id,"applied");
+    await restarted.tick();
+    expect(dispatched.sort()).toEqual([live.run.id,expired.run.id].sort());
+    for (const recovered of [live,expired]) {
+      expect(await restarted.location(recovered.ticket.id)).toMatchObject({status:"applied",tabId:recovered.tabId,accountId:account});
+      expect(f.store.getUnitRun(recovered.run.id,recovered.attempt.id)?.status).toBe("queued");
+      expect(f.store.listHumanActionCards().find(card=>card.id===recovered.ticket.cardId)).toMatchObject({status:"applied",expiresAt:undefined});
+      expect(f.store.eventsAfter().some(({type,data})=>type==="human-action.updated" && (data as any).id===recovered.ticket.cardId
+        && (data as any).status==="open")).toBe(true);
+    }
+    expect(f.store.listHumanActionCards().filter(card=>card.sourceRef===expired.ticket.id && card.status==="open")).toEqual([]);
+    for (const settled of [cancelled,missing,granted,revoked]) {
+      expect((await restarted.find(settled.ticket.id))?.status).toBe("failed");
+      expect(f.store.getUnitRun(settled.run.id,settled.attempt.id)?.status).toBe("waiting_resources");
+    }
+  } finally {
+    await auth.close();
+    await restarted.close();
     f.store.close();
   }
 });

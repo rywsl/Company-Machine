@@ -3027,14 +3027,14 @@ export class SqliteStore {
   createHumanActionCard(input: {
     kind: HumanActionCardKind; title: string; summary: string; detail?: string;
     businessSystemId?: string; projectId?: string; sourceRef?: string;
-    payload?: Record<string, unknown>; answerSchema?: Record<string, unknown>; idempotencyKey: string; expiresAt?: string;
+    payload?: Record<string, unknown>; answerSchema?: Record<string, unknown>; idempotencyKey: string; expiresAt?: string | null;
   }): HumanActionCard {
     return this.db.transaction(() => {
       const existing = this.db.query("SELECT * FROM human_action_cards WHERE idempotency_key=?").get(input.idempotencyKey) as any;
       if (existing) return this.humanActionCardFromRow(existing);
       const at = this.timestamp();
       const ttl = humanActionCardTtlSeconds();
-      const expiresAt = input.expiresAt ?? (ttl > 0 ? new Date(Date.parse(at) + ttl * 1_000).toISOString() : undefined);
+      const expiresAt = input.expiresAt === null ? undefined : input.expiresAt ?? (ttl > 0 ? new Date(Date.parse(at) + ttl * 1_000).toISOString() : undefined);
       const value = { id: this.uuid(), kind: input.kind, status: "open" as const, businessSystemId: input.businessSystemId,
         correlationId: input.sourceRef ? `corr:${input.sourceRef}` : `corr:${input.idempotencyKey}`,
         projectId: input.projectId, sourceRef: input.sourceRef, title: input.title, summary: input.summary,
