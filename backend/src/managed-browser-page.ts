@@ -1,6 +1,10 @@
 import type { ChromeSession } from "./chrome-session";
 import { FactoryError } from "./legacy/errors";
 import { redactHumanActionText } from "./human-action-cards";
+import {
+  CAPTCHA_GATE_TEXTS, CAPTCHA_OPEN_TEXTS, CAPTCHA_PATTERNS, recommendCaptchaStrategy,
+  sanitizeCaptchaScan, type CaptchaScan,
+} from "./browser-captcha";
 
 export type BrowserCondition = { origin: string; pathPrefix?: string; selector?: string; text?: string; exactText?: boolean };
 export type BrowserCheckedState = boolean | "mixed";
@@ -13,22 +17,40 @@ export type BrowserAction =
   | { type: "fill"; selector: string; text: string }
   | { type: "press"; key: string; selector?: string }
   | { type: "waitFor"; selector: string; text?: string; timeoutMs?: number }
-  | { type: "read"; selector: string };
+  | { type: "read"; selector: string }
+  | { type: "captcha"; settleMs?: number; deep?: boolean }
+  | { type: "captchaOpen" }
+  | { type: "captchaCommit" }
+  | { type: "captchaFill"; text: string; submit?: boolean }
+  | { type: "clickAt"; x: number; y: number }
+  | { type: "drag"; fromX: number; fromY: number; toX: number; toY: number };
 
 type ElementInfo = { tag: string; role?: string; label: string; selector?: string; checked?: BrowserCheckedState };
-export type BrowserActionResult = { url: string; title: string; text?: string; elements?: ElementInfo[]; matches?: boolean; documentId?: string; checked?: BrowserCheckedState };
+export type BrowserActionResult = {
+  url: string; title: string; text?: string; elements?: ElementInfo[]; matches?: boolean; documentId?: string;
+  checked?: BrowserCheckedState; captcha?: CaptchaScan; viewport?: { width: number; height: number };
+  clicked?: { x: number; y: number };
+};
 export type BrowserInput =
   | { type: "mouse"; action: "move" | "down" | "up" | "wheel"; normalized?: boolean; x: number; y: number; button?: "left" | "middle" | "right"; buttons?: number; deltaX?: number; deltaY?: number; modifiers?: number; clickCount?: number }
   | { type: "key"; action: "down" | "up"; key: string; code?: string; keyCode?: number; modifiers?: number }
   | { type: "text"; text: string };
 
 type PageAction = Exclude<BrowserAction, { type: "navigate" }> | { type: "probe"; condition: BrowserCondition };
-type PageResult = BrowserActionResult & { point?: { x: number; y: number }; failure?: string };
+type PageResult = Omit<BrowserActionResult, "captcha"> & {
+  captcha?: unknown; point?: { x: number; y: number }; editable?: boolean; target?: string; failure?: string;
+};
+type ScanResult = { found: boolean; kind: string; label: string; instruction: string; hint: string; box: unknown; selector: string; itemBox: unknown; commitBox: unknown; viewport: unknown; canvas: boolean };
 
 const invalidInput = () => new FactoryError("BROWSER_INPUT_INVALID", "浏览器输入格式无效");
 const elementFailure = (message: string) => new FactoryError("BROWSER_ELEMENT_UNAVAILABLE", message);
 const outsideScope = () => new FactoryError("BROWSER_ORIGIN_NOT_GRANTED", "当前页面不在此任务的站点授权范围内");
-const humanVerification = () => new FactoryError("BROWSER_HUMAN_VERIFICATION_REQUIRED", "站点需要账号持有人在浏览器完成验证");
+const humanVerification = (captcha?: CaptchaScan) => new FactoryError(
+  "BROWSER_HUMAN_VERIFICATION_REQUIRED",
+  "站点需要账号持有人在浏览器完成验证",
+  { preDispatch: true, ...(captcha ? { captcha } : {}) },
+);
+const sleep = (milliseconds: number) => new Promise<void>((resolve) => setTimeout(resolve, milliseconds));
 
 export function browserAddress(raw: unknown, allowLoopback = false): string {
   if (typeof raw !== "string" || raw.length > 8192 || /[\u0000-\u001f]/.test(raw)) throw invalidInput();
@@ -106,32 +128,192 @@ export async function browserInput(chrome: ChromeSession, sessionId: string, inp
 }
 
 // This function is sent into a Chrome isolated world. Only typed operations and data enter it.
-function inspectPage(action: PageAction, origins: readonly string[] | undefined): PageResult {
-  const result = { url: location.href, title: document.title };
-  if (location.href === "about:blank" && (action.type === "probe" || action.type === "waitFor")) return { ...result, matches: false };
+async function scanCaptchaInPage(options: { patterns: { kind: string; label: string; selectors: string[] }[]; settleMs: number; gateTexts: string[]; deep?: boolean }) {
+  const viewport = { width: innerWidth, height: innerHeight, scrollX: Math.round(scrollX), scrollY: Math.round(scrollY) };
+  const settleMs = Number.isFinite(options.settleMs) ? Math.max(0, Math.min(2000, Number(options.settleMs))) : 0;
+  const visible = (element: Element | null) => {
+    if (element === null || element === undefined || !element.isConnected) return false;
+    const rect = element.getBoundingClientRect();
+    if (rect.width < 8 || rect.height < 8) return false;
+    if (rect.bottom <= 0 || rect.top >= innerHeight || rect.right <= 0 || rect.left >= innerWidth) return false;
+    let node: Element | null = element;
+    while (node !== null && node.nodeType === 1) {
+      const style = getComputedStyle(node);
+      if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity || 1) < 0.05) return false;
+      if (node.getAttribute("aria-hidden") === "true") return false;
+      node = node.parentElement;
+    }
+    return true;
+  };
+  const boxOf = (element: Element) => {
+    const rect = element.getBoundingClientRect();
+    return {
+      x: Math.round(rect.left * 10) / 10,
+      y: Math.round(rect.top * 10) / 10,
+      width: Math.round(rect.width * 10) / 10,
+      height: Math.round(rect.height * 10) / 10,
+    };
+  };
+  const areaOf = (element: Element) => {
+    const rect = element.getBoundingClientRect();
+    return rect.width * rect.height;
+  };
+  const readText = (deep = false) => {
+    const scopes = [...document.querySelectorAll(
+      ".geetest_panel, .geetest_holder, .geetest_widget, [role=\"dialog\"], [class*=\"captcha\"], [class*=\"verify\"]",
+    )].filter((element) => visible(element));
+    let value = scopes.map((element) => String(element.textContent ?? "")).join(" ");
+    if (deep && value.trim() === "") value = String(document.body ? document.body.innerText : "");
+    if (deep) for (const frame of [...document.querySelectorAll("iframe")].filter((element) => visible(element))) {
+      try {
+        const inner = frame.contentDocument?.body?.innerText;
+        if (typeof inner === "string" && inner !== "") value = `${value} ${inner}`;
+      } catch {
+        // A cross-origin frame's text is unreadable.
+      }
+    }
+    return value.replace(/\s+/g, " ").slice(0, 5000);
+  };
+  const instructionPattern = /请(?:点击|依次点击|选择|拖动)(?!此处重试)[^。！?\n]{0,90}[。！?]?/;
+  let allText = readText(options.deep === true);
+  for (let attempt = 0; attempt < Math.ceil(settleMs / 150) && !instructionPattern.test(allText); attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    allText = readText(options.deep === true);
+  }
+  const instruction = (instructionPattern.exec(allText) ?? [""])[0];
+  const pick = (selectors: string[], minimumWidth = 80, minimumHeight = 80) => {
+    for (const selector of selectors) {
+      let nodes: Element[];
+      try { nodes = [...document.querySelectorAll(selector)]; }
+      catch { continue; }
+      for (const node of nodes) {
+        if (!visible(node)) continue;
+        const rect = node.getBoundingClientRect();
+        if (rect.width > minimumWidth && rect.height > minimumHeight) return { node, selector };
+      }
+    }
+    return undefined;
+  };
+  const imageHit = pick([
+    ".geetest_item_wrap", ".geetest_item_img", ".geetest_canvas_img", ".geetest_bg",
+    ".geetest_window canvas", "canvas",
+  ]);
+  const commitHit = pick([".geetest_commit", ".geetest_commit_tip", ".geetest_panel_commit", ".geetest_commit_btn"], 8, 8);
+  const describeNode = (element: Element | undefined) => (element === undefined
+    ? ""
+    : `${element.tagName.toLowerCase()}.${String(element.className).split(" ")[0]}`);
+  const gateText = options.gateTexts.find((value) => value !== "" && allText.includes(value));
+  if (gateText) {
+    const dialog = [...document.querySelectorAll("[role=\"dialog\"], .modal, .popup, [class*=\"verify\"], [class*=\"captcha\"]")]
+      .filter((element) => visible(element))
+      .filter((element) => String((element as HTMLElement).innerText ?? "").includes(gateText))
+      .sort((left, right) => areaOf(left) - areaOf(right))[0];
+    if (dialog) {
+      return {
+        found: true,
+        kind: "verification-gate",
+        label: "验证提示",
+        instruction: allText.slice(0, 300),
+        hint: allText.slice(0, 200),
+        box: boxOf(dialog),
+        selector: dialog.getAttribute("role") === "dialog" ? "[role=\"dialog\"]" : describeNode(dialog),
+        itemBox: imageHit === undefined ? null : boxOf(imageHit.node),
+        commitBox: commitHit === undefined ? null : boxOf(commitHit.node),
+        viewport,
+        canvas: dialog.tagName === "CANVAS",
+      };
+    }
+  }
+  for (const pattern of options.patterns) {
+    for (const selector of pattern.selectors) {
+      let nodes: Element[];
+      try { nodes = [...document.querySelectorAll(selector)]; }
+      catch { continue; }
+      const element = nodes.find((node) => visible(node));
+      if (element === undefined) continue;
+      return {
+        found: true,
+        kind: pattern.kind,
+        label: pattern.label,
+        instruction,
+        hint: allText.slice(0, 200),
+        box: boxOf(element),
+        selector,
+        itemBox: imageHit === undefined ? null : boxOf(imageHit.node),
+        commitBox: commitHit === undefined ? null : boxOf(commitHit.node),
+        viewport,
+        canvas: element.tagName === "CANVAS",
+      };
+    }
+  }
+  if (instruction !== "") {
+    const dialog = [...document.querySelectorAll(
+      "[role=\"dialog\"], .modal, .popup, [class*=\"verify\"], [class*=\"captcha\"]",
+    )].find((element) => visible(element));
+    if (dialog) {
+      return {
+        found: true,
+        kind: "captcha",
+        label: "验证码",
+        instruction,
+        hint: allText.slice(0, 200),
+        box: boxOf(dialog),
+        selector: "[role=\"dialog\"]",
+        itemBox: imageHit === undefined ? null : boxOf(imageHit.node),
+        commitBox: commitHit === undefined ? null : boxOf(commitHit.node),
+        viewport,
+        canvas: dialog.tagName === "CANVAS",
+      };
+    }
+  }
+  return {
+    found: false,
+    kind: "",
+    label: "",
+    instruction,
+    hint: allText.slice(0, 200),
+    box: null,
+    selector: "",
+    itemBox: imageHit === undefined ? null : boxOf(imageHit.node),
+    commitBox: commitHit === undefined ? null : boxOf(commitHit.node),
+    viewport,
+    canvas: false,
+  };
+}
+
+// This function is sent into a Chrome isolated world. Only typed operations and data enter it.
+async function inspectPage(
+  action: PageAction,
+  origins: readonly string[] | undefined,
+  scanCaptcha: (options: { patterns: { kind: string; label: string; selectors: string[] }[]; settleMs: number; gateTexts: string[]; deep?: boolean }) => Promise<ScanResult>,
+  patterns: { kind: string; label: string; selectors: string[] }[],
+  settleMs: number,
+  allowChallenge: boolean,
+  gateTexts: string[],
+): Promise<PageResult> {
+  const viewport = { width: innerWidth, height: innerHeight };
+  const result: PageResult = { url: location.href, title: document.title, viewport };
+  if (location.href === "about:blank" && (action.type === "probe" || action.type === "waitFor" || action.type === "captcha")) {
+    return action.type === "captcha" ? { ...result, captcha: { found: false, kind: "", label: "", instruction: "", hint: "", box: null, selector: "", itemBox: null, commitBox: null, viewport: { width: innerWidth, height: innerHeight, scrollX: 0, scrollY: 0 }, canvas: false, recommended: "" } } : { ...result, matches: false };
+  }
   if (origins && !origins.includes(location.origin)) return { ...result, failure: "origin" };
+  const captcha = await scanCaptcha({ patterns, settleMs, gateTexts, deep: action.type === "captcha" && action.deep === true });
+  if (action.type === "captcha") return { ...result, captcha: captcha as never };
+  if (captcha.found && action.type !== "probe" && !allowChallenge) {
+    return { ...result, captcha: captcha as never, failure: "captcha" };
+  }
   const visible = (element: Element) => {
     const rect = element.getBoundingClientRect();
     const style = getComputedStyle(element);
     return rect.width > 0 && rect.height > 0 && style.visibility !== "hidden" && style.display !== "none";
   };
-  const challenges = [
-    'iframe[src*="/recaptcha/"][src*="/bframe"]',
-    'iframe[title*="challenge" i][src*="hcaptcha.com"]',
-    'iframe[src*="challenges.cloudflare.com"]',
-    'iframe[title*="CAPTCHA" i]',
-    '#challenge-stage',
-  ];
-  if (origins && action.type !== "probe" && Array.from(document.querySelectorAll(challenges.join(","))).some(visible)) {
-    return { ...result, failure: "challenge" };
-  }
   const textOf = (element: Element) => (element instanceof HTMLElement ? element.innerText : element.textContent) ?? "";
   const privateField = "input,textarea,select,[contenteditable]:not([contenteditable=false])";
   const publicText = (element: Element) => {
     const excluded = privateField + ",script,style,template";
     if (element.closest(excluded)) return "";
     if (!element.querySelector(excluded)) return textOf(element);
-    const walker = document.createTreeWalker(element,NodeFilter.SHOW_TEXT);
+    const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
     const parts: string[] = [];
     for (let child = walker.nextNode(); child; child = walker.nextNode()) {
       if (!child.parentElement?.closest(excluded)) parts.push(child.textContent ?? "");
@@ -178,20 +360,20 @@ function inspectPage(action: PageAction, origins: readonly string[] | undefined)
         : testId ? '[data-testid="' + CSS.escape(testId) + '"]'
           : name ? tag + '[name="' + CSS.escape(name) + '"]' : tag;
       const role = roleOf(element);
-      const checked = checkedState(element,role);
-      const nativeControl = element instanceof HTMLInputElement && ["checkbox","radio","submit"].includes(element.type);
+      const checked = checkedState(element, role);
+      const nativeControl = element instanceof HTMLInputElement && ["checkbox", "radio", "submit"].includes(element.type);
       return {
         tag, role: nativeControl ? role : element.getAttribute("role")?.slice(0, 64),
         label: (accessibleName(element) || element.getAttribute("placeholder") || "").trim().slice(0, 240),
-        ...(checked === undefined ? {} : {checked}),
+        ...(checked === undefined ? {} : { checked }),
         ...(candidate.length <= 256 && document.querySelectorAll(candidate).length === 1 ? { selector: candidate } : {}),
       };
     });
-    return { ...result, elements };
+    return { ...result, elements, ...(captcha.found ? { captcha: captcha as never } : {}) };
   }
   const semantic = action.type === "cardControl" ? action.control : undefined;
   const selector = action.type === "probe" ? action.condition.selector : action.type === "cardControl"
-    ? action.control.selector || "button,a[href],input[type=checkbox],input[type=radio],input[type=submit],[role=button],[role=tab],[role=link],[role=checkbox],[role=radio]" : action.selector;
+    ? action.control.selector || "button,a[href],input[type=checkbox],input[type=radio],input[type=submit],[role=button],[role=tab],[role=link],[role=checkbox],[role=radio]" : (action as { selector?: string }).selector;
   if (action.type === "probe" && action.condition.pathPrefix) {
     const prefix = action.condition.pathPrefix;
     if (location.pathname !== prefix && !location.pathname.startsWith(prefix.endsWith("/") ? prefix : prefix + "/")) return { ...result, matches: false };
@@ -211,13 +393,13 @@ function inspectPage(action: PageAction, origins: readonly string[] | undefined)
       if (element.closest("[contenteditable]:not([contenteditable=false]),[aria-disabled=true]") || element.matches(":disabled")) return false;
       if (!(element instanceof HTMLInputElement) && element.closest(privateField)) return false;
       const role = roleOf(element);
-      if (!["button","link","tab","checkbox","radio"].includes(role) || semantic.role && semantic.role !== role) return false;
-      if ((role === "checkbox" || role === "radio") && checkedState(element,role) === undefined) return false;
+      if (!["button", "link", "tab", "checkbox", "radio"].includes(role) || semantic.role && semantic.role !== role) return false;
+      if ((role === "checkbox" || role === "radio") && checkedState(element, role) === undefined) return false;
       return normalize(accessibleName(element)) === normalize(semantic.name);
     });
-    if (matches.length === 1) checked = checkedState(matches[0],roleOf(matches[0]));
+    if (matches.length === 1) checked = checkedState(matches[0], roleOf(matches[0]));
     if (action.type === "cardControl" && !action.activate) {
-      return {...result,matches:matches.length===1,...(checked === undefined ? {} : {checked})};
+      return { ...result, matches: matches.length === 1, ...(checked === undefined ? {} : { checked }) };
     }
   }
   if (action.type === "probe" || action.type === "waitFor") {
@@ -254,45 +436,209 @@ function inspectPage(action: PageAction, origins: readonly string[] | undefined)
   const topmost = document.elementFromPoint(x, y);
   if (!topmost || !element.contains(topmost)) return { ...result, failure: "covered" };
   if (action.type === "cardControl" && action.activate && (checked !== undefined || semantic?.expectedChecked !== undefined)) {
-    if (semantic?.expectedChecked !== checkedState(element,roleOf(element))) return {...result,failure:"stale-control"};
-    // Check state and activate the same element in one browser task, before page code can toggle it.
+    if (semantic?.expectedChecked !== checkedState(element, roleOf(element))) return { ...result, failure: "stale-control" };
     HTMLElement.prototype.click.call(element);
     return result;
   }
   return { ...result, point: { x, y } };
 }
 
+// This function is sent into a Chrome isolated world. Only typed operations and data enter it.
+async function captchaTargetInPage(
+  action: Extract<PageAction, { type: "captchaOpen" | "captchaCommit" | "captchaFill" }>,
+  scanCaptcha: (options: { patterns: { kind: string; label: string; selectors: string[] }[]; settleMs: number; gateTexts: string[]; deep?: boolean }) => Promise<ScanResult>,
+  patterns: { kind: string; label: string; selectors: string[] }[],
+  settleMs: number,
+  gateTexts: string[],
+  openTexts: string[],
+): Promise<PageResult> {
+  const viewport = { width: innerWidth, height: innerHeight };
+  const result: PageResult = { url: location.href, title: document.title, viewport };
+  const captcha = await scanCaptcha({ patterns, settleMs, gateTexts, deep: true });
+  const visible = (element: Element) => {
+    if (!element.isConnected) return false;
+    const rect = element.getBoundingClientRect();
+    if (rect.width < 2 || rect.height < 2) return false;
+    const style = getComputedStyle(element);
+    return style.display !== "none" && style.visibility !== "hidden" && Number(style.opacity || 1) >= 0.05;
+  };
+  const center = (element: Element) => {
+    const rect = element.getBoundingClientRect();
+    return { x: (rect.left + rect.right) / 2, y: (rect.top + rect.bottom) / 2 };
+  };
+  const textOf = (element: Element) => (element instanceof HTMLElement ? element.innerText : element.textContent) ?? "";
+  const normalize = (value: string) => value.replace(/\s+/g, " ").trim();
+  const captionBox = (captcha.itemBox ?? captcha.box) as { x: number; y: number; width: number; height: number } | null;
+  const insideCaptcha = (element: Element) => {
+    if (element.closest("[class*=\"captcha\"],[class*=\"verify\"],[role=\"dialog\"],.modal,.popup")) return true;
+    if (!captionBox) return false;
+    const rect = element.getBoundingClientRect();
+    return rect.left < captionBox.x + captionBox.width && rect.right > captionBox.x
+      && rect.top < captionBox.y + captionBox.height && rect.bottom > captionBox.y;
+  };
+  if (action.type === "captchaOpen") {
+    const candidates = [...document.querySelectorAll("button,a[href],[role=\"button\"],[role=\"link\"],input[type=submit],input[type=button]")]
+      .filter(visible)
+      .filter((element) => openTexts.some((text) => normalize(textOf(element)).includes(text)));
+    const target = candidates[0];
+    if (!target) return { ...result, captcha: captcha as never, failure: "missing" };
+    return { ...result, captcha: captcha as never, point: center(target), target: normalize(textOf(target)).slice(0, 80) };
+  }
+  if (action.type === "captchaCommit") {
+    let target = [...document.querySelectorAll(".geetest_commit,.geetest_commit_tip,.geetest_panel_commit,.geetest_commit_btn")].find(visible);
+    if (!target) {
+      target = [...document.querySelectorAll("button,[role=\"button\"],input[type=submit],input[type=button]")]
+        .filter(visible)
+        .find((element) => insideCaptcha(element) && /确认|确定|通过验证|提交验证|verify/i.test(normalize(textOf(element))));
+    }
+    if (!target) return { ...result, captcha: captcha as never, failure: "missing" };
+    return { ...result, captcha: captcha as never, point: center(target), target: normalize(textOf(target)).slice(0, 80) };
+  }
+  const candidates = [...document.querySelectorAll("input:not([type=hidden]):not([type=button]):not([type=submit]):not([type=checkbox]):not([type=radio]),textarea,[contenteditable=\"true\"]")]
+    .filter(visible)
+    .filter((element) => !element.matches(":disabled,[readonly]"))
+    .filter(insideCaptcha);
+  const input = candidates[0];
+  if (!input) return { ...result, captcha: captcha as never, failure: "missing" };
+  (input as HTMLElement).focus();
+  if (input instanceof HTMLInputElement || input instanceof HTMLTextAreaElement) input.select();
+  return { ...result, captcha: captcha as never, editable: true };
+}
+
 function checkPageAction(action: PageAction) {
-  if (!["probe", "snapshot", "click", "fill", "press", "waitFor", "read","cardControl"].includes(action.type)) throw invalidInput();
+  if (!["probe", "snapshot", "click", "fill", "press", "waitFor", "read", "cardControl", "captcha",
+    "captchaOpen", "captchaCommit", "captchaFill", "clickAt", "drag"].includes(action.type)) throw invalidInput();
   const selector = action.type === "probe" ? action.condition.selector : "selector" in action ? action.selector : undefined;
   if (selector !== undefined && (typeof selector !== "string" || !selector || selector.length > 1024)) throw invalidInput();
   if (action.type === "fill" && (typeof action.text !== "string" || action.text.length > 16_384)) throw invalidInput();
+  if (action.type === "captchaFill" && (typeof action.text !== "string" || action.text.length > 1024
+    || (action.submit !== undefined && typeof action.submit !== "boolean"))) throw invalidInput();
+  if (action.type === "captcha" && action.settleMs !== undefined
+    && (!Number.isFinite(action.settleMs) || action.settleMs < 0 || action.settleMs > 2000)) throw invalidInput();
+  if (action.type === "captcha" && action.deep !== undefined && typeof action.deep !== "boolean") throw invalidInput();
+  if (action.type === "clickAt" && (!boundedNumber(action.x, 0, 8192) || !boundedNumber(action.y, 0, 8192))) throw invalidInput();
+  if (action.type === "drag" && ![action.fromX, action.fromY, action.toX, action.toY].every((value) => boundedNumber(value, 0, 8192))) throw invalidInput();
   if (action.type === "press" && (typeof action.key !== "string" || !action.key || action.key.length > 64)) throw invalidInput();
 }
 
-export async function browserPageAction(chrome: ChromeSession, sessionId: string, action: PageAction, origins?: readonly string[], scale = 1): Promise<BrowserActionResult> {
+function caption(value: unknown): CaptchaScan | undefined {
+  return sanitizeCaptchaScan(value && typeof value === "object"
+    ? { ...(value as Record<string, unknown>), recommended: (value as Record<string, unknown>).recommended }
+    : value);
+}
+
+async function clickPoint(chrome: ChromeSession, sessionId: string, point: { x: number; y: number }, scale: number) {
+  await browserInput(chrome, sessionId, { type: "mouse", action: "move", ...point }, scale);
+  await sleep(40);
+  await browserInput(chrome, sessionId, { type: "mouse", action: "down", ...point }, scale);
+  await sleep(40);
+  await browserInput(chrome, sessionId, { type: "mouse", action: "up", ...point }, scale);
+}
+
+async function dragPath(chrome: ChromeSession, sessionId: string, action: Extract<PageAction, { type: "drag" }>, scale: number) {
+  const duration = Math.max(300, Math.min(1800, Math.hypot(action.toX - action.fromX, action.toY - action.fromY) * 6));
+  const steps = Math.max(8, Math.min(32, Math.round(Math.hypot(action.toX - action.fromX, action.toY - action.fromY) / 8)));
+  await browserInput(chrome, sessionId, { type: "mouse", action: "move", x: action.fromX, y: action.fromY }, scale);
+  await sleep(60);
+  await browserInput(chrome, sessionId, { type: "mouse", action: "down", x: action.fromX, y: action.fromY }, scale);
+  for (let index = 1; index <= steps; index += 1) {
+    const raw = index / steps;
+    const eased = raw < 0.85 ? 1 - (1 - raw) ** 1.6 : raw;
+    await browserInput(chrome, sessionId, {
+      type: "mouse", action: "move",
+      x: action.fromX + (action.toX - action.fromX) * eased,
+      y: action.fromY + (action.toY - action.fromY) * eased,
+      button: "left", buttons: 1,
+    }, scale);
+    await sleep(Math.max(4, Math.round(duration / steps)));
+  }
+  await browserInput(chrome, sessionId, { type: "mouse", action: "up", x: action.toX, y: action.toY }, scale);
+}
+
+export async function browserPageAction(
+  chrome: ChromeSession, sessionId: string, action: PageAction, origins?: readonly string[],
+  scale = 1, allowChallenge = false,
+): Promise<BrowserActionResult> {
   checkPageAction(action);
-  const { frameTree } = await chrome.send<{ frameTree: { frame: { id: string; loaderId:string } } }>("Page.getFrameTree", {}, sessionId);
+  if (["clickAt", "drag", "captchaOpen", "captchaCommit", "captchaFill"].includes(action.type) && !allowChallenge) {
+    throw new FactoryError("BROWSER_TAB_BUSY", "验证码操作需要验证码租约");
+  }
+  const { frameTree } = await chrome.send<{ frameTree: { frame: { id: string; loaderId: string } } }>("Page.getFrameTree", {}, sessionId);
   if (action.type === "cardControl" && action.documentId && action.documentId !== frameTree.frame.loaderId) {
     throw elementFailure("登录页面已经改变，请重新观察");
   }
   const { executionContextId } = await chrome.send<{ executionContextId: number }>("Page.createIsolatedWorld", {
     frameId: frameTree.frame.id, worldName: "mao-browser",
   }, sessionId);
-  const expression = `(${inspectPage.toString()})(${JSON.stringify(action)}, ${JSON.stringify(origins)})`;
-  const evaluation = await chrome.send<{ result: { value?: PageResult }; exceptionDetails?: unknown }>(
-    "Runtime.evaluate", { expression, contextId: executionContextId, returnByValue: true }, sessionId,
-  );
-  const response = evaluation.result.value;
-  if (!response || evaluation.exceptionDetails) throw new FactoryError("BROWSER_ACTION_FAILED", "Chrome 无法读取当前网页");
-  const { point, failure, ...result } = response;
-  if (failure === "origin") throw outsideScope();
-  if (failure === "challenge") throw humanVerification();
-  if (failure === "stale-control") throw elementFailure("控件的选中状态已经改变，请重新观察");
-  if (failure) throw elementFailure("网页元素不可操作");
-  if ((action.type === "click" || action.type === "cardControl" && action.activate) && point) {
-    await browserInput(chrome, sessionId, { type: "mouse", action: "down", ...point }, scale);
-    await browserInput(chrome, sessionId, { type: "mouse", action: "up", ...point }, scale);
+  const evaluate = async (expression: string): Promise<PageResult> => {
+    const evaluation = await chrome.send<{ result: { value?: PageResult }; exceptionDetails?: unknown }>(
+      "Runtime.evaluate", { expression, contextId: executionContextId, returnByValue: true, awaitPromise: true }, sessionId,
+    );
+    if (!evaluation.result.value || evaluation.exceptionDetails) {
+      throw new FactoryError("BROWSER_ACTION_FAILED", "Chrome 无法读取当前网页");
+    }
+    return evaluation.result.value;
+  };
+  const scanExpression = (settleMs: number) => `(${inspectPage.toString()})(`
+    + `${JSON.stringify({ type: "captcha" })}, ${JSON.stringify(origins)}, (${scanCaptchaInPage.toString()}), ${JSON.stringify(CAPTCHA_PATTERNS)}, `
+    + `${JSON.stringify(settleMs)}, true, ${JSON.stringify(CAPTCHA_GATE_TEXTS)})`;
+  const scanNow = async (settleMs = 0) => caption((await evaluate(scanExpression(settleMs))).captcha);
+  const finish = (response: PageResult, captcha: CaptchaScan | undefined) => {
+    const { point, editable, target, failure, captcha: rawCaptcha, ...result } = response;
+    void point; void editable; void target; void rawCaptcha;
+    if (failure === "origin") throw outsideScope();
+    if (failure === "captcha") throw humanVerification(captcha);
+    if (failure === "stale-control") throw elementFailure("控件的选中状态已经改变，请重新观察");
+    if (failure) throw elementFailure("网页元素不可操作");
+    return {
+      ...result,
+      ...(captcha ? { captcha } : {}),
+      title: redactHumanActionText(result.title.slice(0, 250)) ?? "",
+      ...(result.text === undefined ? {} : { text: redactHumanActionText(result.text) }),
+      ...(result.elements === undefined ? {} : { elements: result.elements.map(element => ({ ...element, label: redactHumanActionText(element.label) ?? "" })) }),
+    };
+  };
+
+  if (action.type === "captcha") {
+    const response = await evaluate(scanExpression(action.settleMs ?? 700));
+    return finish(response, caption(response.captcha));
+  }
+
+  if (action.type === "clickAt" || action.type === "drag") {
+    if (action.type === "clickAt") await clickPoint(chrome, sessionId, { x: action.x, y: action.y }, scale);
+    else await dragPath(chrome, sessionId, action, scale);
+    await sleep(80);
+    const response = await evaluate(scanExpression(0));
+    const result = finish(response, caption(response.captcha));
+    return { ...result, ...(action.type === "clickAt" ? { clicked: { x: action.x, y: action.y } } : {}) };
+  }
+
+  if (action.type === "captchaOpen" || action.type === "captchaCommit" || action.type === "captchaFill") {
+    const expression = `(${captchaTargetInPage.toString()})(${JSON.stringify(action)}, `
+      + `(${scanCaptchaInPage.toString()}), ${JSON.stringify(CAPTCHA_PATTERNS)}, 0, ${JSON.stringify(CAPTCHA_GATE_TEXTS)}, ${JSON.stringify(CAPTCHA_OPEN_TEXTS)})`;
+    const target = await evaluate(expression);
+    const captcha = caption(target.captcha);
+    if (target.failure) throw elementFailure("当前验证码没有可操作的目标");
+    if (target.point) await clickPoint(chrome, sessionId, target.point, scale);
+    if (target.editable) {
+      await browserInput(chrome, sessionId, { type: "text", text: action.type === "captchaFill" ? action.text : "" });
+      if (action.type === "captchaFill" && action.submit) {
+        await keyInput(chrome, sessionId, { type: "key", action: "down", key: "Enter" });
+        await keyInput(chrome, sessionId, { type: "key", action: "up", key: "Enter" });
+      }
+    }
+    await sleep(80);
+    const response = await evaluate(scanExpression(0));
+    return finish({ ...response, ...(captcha ? { captcha } : {}) }, caption(response.captcha));
+  }
+
+  const expression = `(${inspectPage.toString()})(${JSON.stringify(action)}, `
+    + `${JSON.stringify(origins)}, (${scanCaptchaInPage.toString()}), ${JSON.stringify(CAPTCHA_PATTERNS)}, 0, ${JSON.stringify(allowChallenge)}, ${JSON.stringify(CAPTCHA_GATE_TEXTS)})`;
+  const response = await evaluate(expression);
+  const captcha = response.captcha ? caption(response.captcha) : undefined;
+  if (response.failure === "captcha") throw humanVerification(captcha);
+  if ((action.type === "click" || action.type === "cardControl" && action.activate) && response.point) {
+    await clickPoint(chrome, sessionId, response.point, scale);
   }
   if (action.type === "fill") {
     await keyInput(chrome, sessionId, { type: "key", action: "down", key: "Backspace" });
@@ -308,10 +654,7 @@ export async function browserPageAction(chrome: ChromeSession, sessionId: string
     await keyInput(chrome, sessionId, { type: "key", action: "up", key, modifiers });
   }
   return {
-    ...result,
-    ...(action.type === "cardControl" && {documentId:frameTree.frame.loaderId}),
-    title: redactHumanActionText(result.title.slice(0, 250)) ?? "",
-    ...(result.text === undefined ? {} : { text: redactHumanActionText(result.text) }),
-    ...(result.elements === undefined ? {} : { elements: result.elements.map(element => ({ ...element, label: redactHumanActionText(element.label) ?? "" })) }),
+    ...finish(response, captcha),
+    ...(action.type === "cardControl" && { documentId: frameTree.frame.loaderId }),
   };
 }

@@ -3,13 +3,30 @@ import { join } from "node:path";
 import { randomUuid } from "./legacy/foundation";
 import { FactoryError } from "./legacy/errors";
 import type { FrameConsumer } from "./browser-projection";
+import { captchaCoordinateSpace, type CaptchaCoordinateSpace, type CaptchaScan } from "./browser-captcha";
 
+export type VisualCapture = {
+  bytes: Uint8Array;
+  cssWidth: number;
+  cssHeight: number;
+  originX: number;
+  originY: number;
+  scrollY: number;
+  region?: "captcha";
+  captcha?: CaptchaScan;
+};
 export type VisualSource = {
   check():Promise<void>;
   capture():Promise<Uint8Array>;
+  captureWithCaptcha?(options?: { region?: "captcha" }):Promise<VisualCapture>;
   subscribe(consumer:FrameConsumer,signal:AbortSignal):Promise<unknown>;
   onAccessChange(recheck:()=>void):()=>void;
 };
+export type BrowserScreenshot = {
+  path:string; mediaType:"image/png"; width:number; height:number;
+  captcha?: CaptchaScan; coordinateSpace?: CaptchaCoordinateSpace;
+};
+
 type Notice = {id:string;watchId:string;message:string};
 type Watch = {source:VisualSource; controller:AbortController; seq:number; notices:Notice[];
   waiters:Set<()=>void>; checking?:Promise<void>; unsubscribe:()=>void; timer?:ReturnType<typeof setTimeout>};
@@ -33,15 +50,29 @@ export class AttemptBrowserVision {
     renameSync(temp,path);
     return "responses/visual/"+file;
   }
-  async screenshot(source:VisualSource, file=randomUuid()+".png", valid=()=>true) {
+  async screenshot(source:VisualSource, file=randomUuid()+".png", valid=()=>true, options:{captcha?:boolean;region?:"captcha"}={}):Promise<BrowserScreenshot> {
     if (this.closed || !valid()) throw ended();
     await source.check();
-    const image=await source.capture();
+    const captured = (options.captcha === true && source.captureWithCaptcha)
+      ? await source.captureWithCaptcha({ ...(options.region === "captcha" ? { region: "captcha" as const } : {}) })
+      : undefined;
+    const image=captured?.bytes ?? await source.capture();
     await source.check();
     if (this.closed || !valid()) throw ended();
     const bytes=Buffer.from(image);
-    return {path:this.publish(file,image),mediaType:"image/png",width:bytes.readUInt32BE(16),height:bytes.readUInt32BE(20)};
+    const width=bytes.readUInt32BE(16), height=bytes.readUInt32BE(20);
+    const attachment: BrowserScreenshot = {path:this.publish(file,image),mediaType:"image/png",width,height};
+    if (captured) {
+      attachment.coordinateSpace=captchaCoordinateSpace({
+        type:captured.region === "captcha" ? "captcha-region" : "viewport-css",
+        originX:captured.originX,originY:captured.originY,scrollY:captured.scrollY,
+        cssWidth:captured.cssWidth,cssHeight:captured.cssHeight,imageWidth:width,imageHeight:height,
+      });
+      if (captured.captcha) attachment.captcha=captured.captcha;
+    }
+    return attachment;
   }
+
   async mount(source:VisualSource) {
     const id=randomUuid(), controller=new AbortController();
     await source.check();

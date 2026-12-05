@@ -6,7 +6,7 @@ import type { AsyncStateDatabase, StateDatabase } from "./state-database";
 const workEvents = [
   "operator.session.tool.started", "operator.session.tool.finished",
   "operator.script.call.started", "operator.script.call.finished",
-  "operator.machine.call.started", "operator.machine.call.finished",
+  "operator.machine.call.started", "operator.machine.call.finished", "operator.browser.captcha",
   "machine.run.claimed", "machine.run.completed", "machine.run.failed",
 ];
 const object = (value: unknown): Record<string, unknown> =>
