@@ -5,6 +5,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } 
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createApp } from "../src/server";
+import { businessResourceRoutes, getPendingBusinessResourceSignal } from "../src/business-resource-grants";
 import type { OfficialProcess } from "../src/harness";
 import { HarnessEgressUnavailable, operatorStartupPermission } from "../src/harness-sandbox";
 import { OperatorCoordinator, projectCredentialName } from "../src/operator";
@@ -720,23 +721,39 @@ describe("Bun business execution loop", () => {
     try {
       const system = await (await post("/api/v1/business-systems", { name: "项目资源" })).json() as { id: string };
       const project = await (await post("/api/v1/projects/intake", { business_system_id: system.id, name: "视频项目", repo_url: "https://example.test/video.git" })).json() as { id: string };
+      const otherSystem = app.store.createBusinessSystem({ name: "Shared credentials" });
+      const owner = app.store.createIntake({ business_system_id: otherSystem.id, name: "Credential owner" });
+      const shared = app.store.createSecretRequest({ projectId: owner.id, name: "SHARED_VIDEO_KEY", vaultRef: `vault://secret/${randomUUID()}` });
+      expect((await post(`/api/v1/secrets/requests/${shared.id}/value`, { value: credential })).status).toBe(200);
       app.store.saveHarnessProfile({ runtime: "codex", role: "operator", baseUrl: "https://example.invalid", model: "fixture", mode: "session" });
       const run = await (await post(`/api/v1/business-systems/${system.id}/runs`, {})).json() as { id: string };
       await waitFor(() => app.store.listUnitRuns(run.id)[0]?.status === "waiting_resources");
-      const requests = app.store.listSecretRequests();
-      expect(requests.map(({ name }) => name).sort()).toEqual(["PUBLISH_TOKEN", "VIDEO_API_KEY"]);
-      expect(requests.every(({ projectId }) => projectId === project.id)).toBe(true);
-      const [first, second] = requests;
-      expect((await post(`/api/v1/secrets/requests/${first.id}/value`, { value: credential })).status).toBe(200);
+      const [signal] = app.store.listOperatorSignals(system.id);
+      expect(signal).toMatchObject({ kind: "secret_request", refs: ["PUBLISH_TOKEN", "VIDEO_API_KEY"] });
+      expect(app.store.listSecretRequests().filter(({ projectId }) => projectId === project.id)).toEqual([]);
+      expect(app.store.listHumanActionCards(100, undefined, project.id).filter(({ kind }) => kind === "secret_request")).toEqual([]);
+      const pending = await getPendingBusinessResourceSignal(app.store.db, signal.id);
+      expect(pending).toBeDefined();
+      const inboxId = pending!.foreman_inbox_id;
+      app.store.claimForemanMessage(inboxId);
+      const resolve = async (name: string, kind: string, resourceId?: string) => businessResourceRoutes(new Request("http://localhost/api/v1/factory/resources/resolve", {
+        method: "POST", body: JSON.stringify({ signalId: signal.id, name, kind, resourceId }),
+      }), { store: app.store, inboxId, readSecret: async () => credential, dispatch: () => undefined });
+      expect(await (await resolve("VIDEO_API_KEY", "secret", shared.id)).json()).toMatchObject({ status: "bound" });
+      expect((await resolve("PUBLISH_TOKEN", "request_human")).status).toBe(200);
       expect(app.store.listUnitRuns(run.id)[0]?.status).toBe("waiting_resources");
       expect(invocations).toHaveLength(1);
-      expect((await post(`/api/v1/secrets/requests/${second.id}/value`, { value: credential })).status).toBe(200);
+      const local = app.store.listSecretRequests().find(({ name }) => name === "PUBLISH_TOKEN")!;
+      expect((await post(`/api/v1/secrets/requests/${local.id}/value`, { value: credential })).status).toBe(200);
       await waitFor(() => app.store.getBusinessRun(run.id)?.status === "completed");
       expect(invocations).toHaveLength(2);
       expect(invocations[1]).toMatchObject({ VIDEO_API_KEY: credential, PUBLISH_TOKEN: credential });
       expect(JSON.stringify(app.events.after())).not.toContain(credential);
       expect(app.store.listArtifacts(project.id).filter((artifact) => artifact.kind === "build.report")).toHaveLength(1);
       expect(app.store.listArtifacts(project.id).find((artifact) => artifact.kind === "build.report")?.summary).toBe("Produced with [REDACTED]");
+      const next = app.store.createBusinessRun(system.id)!;
+      await app.operator.dispatch(next.id);
+      expect(invocations[2]).toMatchObject({ VIDEO_API_KEY: credential, PUBLISH_TOKEN: credential });
     } finally {
       await app.operator.close();
       await app.foreman.close();

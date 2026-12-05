@@ -64,7 +64,7 @@ test("scoped credentials cannot cross business systems or mutate global control"
     }))).status).toBe(201);
     expect((await app.fetch(new Request("http://localhost/api/v1/secrets/requests", {
       method: "POST", headers, body: JSON.stringify({ project_id: allowedProject.id, name: "ALLOWED_KEY" }),
-    }))).status).toBe(201);
+    }))).status).toBe(403);
     expect((await app.fetch(new Request("http://localhost/api/web/harnesses/configure", {
       method: "POST", headers, body: JSON.stringify({ runtime: "codex", role: "operator", model: "fixture" }),
     }))).status).toBe(403);

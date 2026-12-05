@@ -24,6 +24,7 @@ import { promptText } from "./prompt-catalog";
 import type { OperatorPermissionFeedback } from "./operator-permission-feedback";
 import { scriptMachineCall } from "./run-work-log";
 import { randomUuid } from "./legacy/foundation";
+import { businessResourceSignal, isBusinessCredentialName, listBusinessResourceGrants, readBoundBusinessSecrets, type BusinessResourceBinding } from "./business-resource-grants";
 
 export interface OperatorCoordinatorOptions {
   store: SqliteStore;
@@ -107,8 +108,7 @@ function scriptRecord(value: unknown, projectId: string, unit: BusinessUnit): Ar
 }
 
 export function projectCredentialName(name: unknown): name is string {
-  return typeof name === "string" && /^[A-Z][A-Z0-9_]{0,95}$/.test(name)
-    && !/^(?:PATH|HOME|USERPROFILE|SYSTEMROOT|COMSPEC|SHELL|TMP|TEMP|TMPDIR|LD_.*|DYLD_.*|NODE_.*|BUN_.*|MAO_.*|GIT_.*|DOCKER_.*|PODMAN_.*|KIRI_.*|CONTAINER_HOST|CONTAINER_CONNECTION|CONTAINERS_.*|REGISTRY_AUTH_FILE)$/.test(name);
+  return isBusinessCredentialName(name);
 }
 
 function redactCredentialValues(value: unknown, secrets: string[]): unknown {
@@ -533,7 +533,14 @@ export class OperatorCoordinator {
     const transport = acp ?? cli;
     const outputIds = new Set(unitRun.outputs);
     const credentials: Record<string, string> = Object.create(null);
-    const requested = new Set<string>();
+    const requested = new Map<string, string | undefined>();
+    const waitForResources = () => {
+      const input = businessResourceSignal(unit, unitRun, requested);
+      const pending = this.options.store.waitForOperatorPermission({ ...input, dedupeKey: `${unitRun.id}:resource:${randomUuid()}` }, [], owner.token);
+      if (!pending) return;
+      for (const event of pending.events) this.options.events.notifyCommitted(event);
+      if (!pending.duplicate) this.options.onForemanWait?.(pending.envelope.id);
+    };
     let recordedSessionId = sessionId;
     let sourceMounts: PreparedProjectSources | undefined;
     let materialStage: ReturnType<typeof createMaterialFileStage> | undefined;
@@ -644,6 +651,17 @@ export class OperatorCoordinator {
         if (!value) throw new Error("project-credential-vault-entry-missing");
         credentials[resource.name] = value;
       }
+      const resourceBindings = await listBusinessResourceGrants(this.options.store.db, unit.id);
+      for (const { name, secret } of await readBoundBusinessSecrets(this.options.store, unitRun.id, owner.token, resourceBindings)) {
+        if (!projectCredentialName(name) || Object.hasOwn(credentials, name)) continue;
+        const value = secret?.status === "available" && await this.options.readSecret?.(secret.vaultRef);
+        if (value) credentials[name] = value;
+        else requested.set(name, typeof secret?.metadata.purpose === "string" ? secret.metadata.purpose : undefined);
+      }
+      if (requested.size) {
+        waitForResources();
+        return;
+      }
       // A project can use the automatically provisioned Foreman profile when
       // no separate Operator profile exists. Reuse that profile's stored
       // Harness credential so the Operator receives the same configured
@@ -664,7 +682,7 @@ export class OperatorCoordinator {
       if (secretRestartPending()) return;
       const permissionFeedback = this.options.store.getOperatorPermissionFeedback(unitRun.id);
       const session = await turn.start(transport, {
-        task: this.taskFor(unit, runId, sources, materials, materialInputs?.files ?? [], permissionFeedback, developer ? unit.metadata.requirements : ownProject?.metadata.requirements),
+        task: this.taskFor(unit, runId, sources, materials, materialInputs?.files ?? [], permissionFeedback, developer ? unit.metadata.requirements : ownProject?.metadata.requirements, resourceBindings),
         contract: promptText(getActivePlatformSettings().promptLocale, developer ? "operator.developerContract" : "operator.contract")
           + (operatorMailbox && this.options.authoredMachines ? " " + operatorMachineContract : "")
           + (permissionFeedback.length ? ` ${promptText(getActivePlatformSettings().promptLocale, "operator.permissionFeedback")}` : "")
@@ -755,18 +773,7 @@ export class OperatorCoordinator {
           const metadata = event.metadata && typeof event.metadata === "object" ? event.metadata as Record<string, unknown> : {};
           const name = metadata.name;
           if (unit.projectId && projectCredentialName(name) && !Object.hasOwn(credentials, name)) {
-            const request = this.options.store.createSecretRequest({ projectId: unit.projectId, name, vaultRef: `vault://secret/${this.options.store.uuid()}`, metadata: { purpose: metadata.purpose, scope: metadata.scope, checks: metadata.checks } });
-            this.options.store.linkUnitSecret(unitRun.id, request.id);
-            if (!requested.has(request.id) && request.status !== "available") {
-              this.options.events.publish("secret.requested", { id: request.id, projectId: request.projectId, name: request.name, purpose: request.metadata.purpose, scope: request.metadata.scope });
-              this.signal(unit, unitRun, "secret_request", "blocking", `Operator 需要项目密钥 ${name}`, {
-                detail: typeof metadata.purpose === "string" ? metadata.purpose : undefined,
-                requiredResource: name,
-                requestedAction: "配置项目密钥",
-                requiresAction: true,
-              });
-            }
-            requested.add(request.id);
+            if (requested.size < 32) requested.set(name, typeof metadata.purpose === "string" ? metadata.purpose : undefined);
           } else {
             failed = true;
             if (developer) failureReason = "developer-operator-secret-requires-project";
@@ -795,16 +802,7 @@ export class OperatorCoordinator {
         return;
       }
       if (requested.size) {
-        const waiting = this.options.store.completeUnitRun(unitRun.id, "waiting_resources", [...outputIds], undefined, owner.token);
-        if (waiting) {
-          this.options.events.publish("operator.run.waiting_resources", waiting);
-          this.signal(unit, unitRun, "resource_request", "blocking", "Operator 等待项目资源", {
-            detail: "一个或多个项目密钥尚未配置",
-            requestedAction: "配置项目密钥后恢复运行",
-            requiresAction: true,
-          });
-        }
-        this.options.store.resumeResourceRuns(requested.values().next().value!);
+        waitForResources();
         return;
       }
       if (!failed && (developer ? !finished : !recordsProduced)) {
@@ -937,7 +935,7 @@ export class OperatorCoordinator {
     }
   }
 
-  private taskFor(unit: BusinessUnit, runId: string, sources: ReturnType<typeof projectSourceFacts>, materials: MaterialRecord[], mounted: MountedFile[], permissionFeedback: OperatorPermissionFeedback[], requirements?: unknown): string {
+  private taskFor(unit: BusinessUnit, runId: string, sources: ReturnType<typeof projectSourceFacts>, materials: MaterialRecord[], mounted: MountedFile[], permissionFeedback: OperatorPermissionFeedback[], requirements?: unknown, resourceBindings: BusinessResourceBinding[] = []): string {
     const project = unit.projectId ? this.options.store.getProject(unit.projectId) : undefined;
     const projectRequirements = requirements ?? (typeof project?.metadata.requirements === "string" ? project.metadata.requirements.trim() : "");
     const positions = new Map(mounted.map((file) => [`${file.artifactId}:${file.position}`, file]));
@@ -986,6 +984,7 @@ export class OperatorCoordinator {
       })(),
       promptText(locale, "operator.inputs"),
       JSON.stringify({ projectSources: sources, materials: inputs, runtimeRevision, machineRevision: activeMachineRevision,
+        ...(resourceBindings.length ? { resourceBindings } : {}),
         ...(permissionFeedback.length ? { permissionFeedback } : {}) }),
       promptText(locale, "operator.complete"),
     ].join("\n");

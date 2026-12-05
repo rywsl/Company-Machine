@@ -37,6 +37,7 @@ export type AuthoredMachineInvocation = {
   requestId: string;
   input: unknown;
   active?: () => boolean | Promise<boolean>;
+  accessGranted?: boolean;
 };
 
 const entrypointPath = (path: unknown): path is string => typeof path === "string"
@@ -64,9 +65,9 @@ export function authoredMachineDefinition(machine: BusinessUnit): AuthoredMachin
   return { sourceRef, entrypoint, access, ...(typeof usage === "string" && usage.length <= 2000 && usage ? { usage } : {}) };
 }
 
-export function authoredMachineForCaller(machine: BusinessUnit, businessSystemId: string): AuthoredMachine | undefined {
+export function authoredMachineForCaller(machine: BusinessUnit, businessSystemId: string, accessGranted = false): AuthoredMachine | undefined {
   const definition = authoredMachineDefinition(machine);
-  if (machine.status === "ready" && (definition?.access === "factory" || machine.businessSystemId === businessSystemId)) return definition;
+  if (machine.status === "ready" && (definition?.access === "factory" || machine.businessSystemId === businessSystemId || accessGranted)) return definition;
 }
 
 function authoredSource(source: ProjectSource, ref: string): boolean {
@@ -129,6 +130,7 @@ export class AuthoredMachineRuntime {
     state: AuthoredMachineState;
   }) {}
 
+
   invoke(request: AuthoredMachineInvocation): Promise<unknown> {
     const id = request.machine.id;
     const pending = this.tails.get(id) ?? Promise.resolve();
@@ -139,8 +141,8 @@ export class AuthoredMachineRuntime {
     return result;
   }
 
-  private async run({ machine, project, caller, requestId, input, active }: AuthoredMachineInvocation): Promise<unknown> {
-    const definition = authoredMachineForCaller(machine, caller.businessSystemId);
+  private async run({ machine, project, caller, requestId, input, active, accessGranted }: AuthoredMachineInvocation): Promise<unknown> {
+    const definition = authoredMachineForCaller(machine, caller.businessSystemId, accessGranted);
     if (!definition || machine.projectId !== project.id || machine.businessSystemId !== project.businessSystemId) {
       throw new FactoryError("AUTHORED_MACHINE_UNAVAILABLE", "当前 Operator 无法调用此 Machine");
     }

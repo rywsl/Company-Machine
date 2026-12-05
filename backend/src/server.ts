@@ -24,7 +24,8 @@ import { createStorageProviders, probeStorageStatus, storageStatus } from "./sto
 import { resolveStorageProviderConfig } from "./providers";
 import { ForemanCoordinator } from "./foreman";
 import { foremanActionContext } from "./foreman-action-context";
-import { foremanMailboxPermissionGrantScope, foremanMailboxPermissionResponseInbox, foremanMailboxRunSystems, foremanPermissionGrantSignalQuery, foremanPermissionGrantUnitRunQuery, permissionGrantTargetMatches } from "./foreman-mailbox";
+import { foremanMailboxPermissionGrantScope, foremanMailboxPermissionResponseInbox, foremanMailboxResourceScope, foremanMailboxRunSystems, foremanPermissionGrantSignalQuery, foremanPermissionGrantUnitRunQuery, permissionGrantTargetMatches } from "./foreman-mailbox";
+import { businessResourceRoutes, recoverBusinessResourceWaits } from "./business-resource-grants";
 import { factoryTargetUnavailable, type FactoryRunContinuation } from "./factory-run";
 import { prepareProjectSources, type PrepareProjectSources } from "./project-source-mounts";
 import { repositoryReference } from "./project-sources";
@@ -1074,6 +1075,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       for (const id of store.listQueuedForemanMessageIds()) store.ensureForemanUnavailableCard(id, grace);
     }
     store.resumeResourceRuns();
+    runInBackground(recoverBusinessResourceWaits(store).then((runIds) => { for (const runId of runIds) dispatchOperatorRun(runId); }));
     dispatchFactoryContinuations();
     for (const id of store.listRecoverableBusinessRunIds()) dispatchOperatorRun(id);
     for (const { runId, unitRunId } of store.listRunningSourceMachineRuns()) runInBackground(dispatchSourceMachine(runId, unitRunId, true));
@@ -1088,10 +1090,14 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     const developerOperatorPath = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/operators\/developer$/);
     const trustedMailbox = foremanMailboxRequests.has(request)
       && (factoryLinksPath || authoredMachinePath || developerOperatorPath || foremanMailboxRunSystems(request) !== undefined || foremanMailboxPermissionGrantScope(request) !== undefined
-        || foremanMailboxPermissionResponseInbox(request) !== undefined);
+        || foremanMailboxPermissionResponseInbox(request) !== undefined || foremanMailboxResourceScope(request) !== undefined);
     const principal: AuthPrincipal | undefined = trustedMailbox ? { role: "admin", scoped: false } : authenticateRequest(request);
     const publicIngress = request.method === "POST" && (url.pathname.startsWith("/api/v1/in/") || url.pathname.startsWith("/api/async/in/"));
     if (url.pathname.startsWith("/api/") && !publicIngress && !trustedMailbox && (!principal || !authorizedRequest(request))) return response({ code: "AUTH_REQUIRED", message: "需要本地身份或 Bearer token" }, 401);
+    if (/^\/api\/v1\/factory\/resources(?:\/(?:resolve|bind|revoke))?$/.test(url.pathname)) {
+      if (!trustedMailbox && principal?.role !== "admin") return response({ code: "FORBIDDEN_ROLE" }, 403);
+      return businessResourceRoutes(request, { store, secretProvider: storage.secret.kind, readSecret: (ref) => storage.secret.get(ref), dispatch: dispatchOperatorRun, ...foremanMailboxResourceScope(request) });
+    }
     const deploymentSecretDenied = (ref: string) => (foremanMailboxRequests.has(request) || (principal?.scoped && principal.role !== "admin"))
       && isDeploymentVaultReference(ref, storage.secret.kind)
       ? response({ code: "FORBIDDEN_SECRET_NAMESPACE", message: "只有管理员可以管理部署保留的密钥引用" }, 403)
@@ -2305,6 +2311,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
               return response({ code: "SECRET_VALIDATION_FAILED", validator: validation.validatorId, reason: validation.code }, 422);
             }
             store.markSecretAvailable(requestRecord.id);
+            for (const runId of await recoverBusinessResourceWaits(store)) dispatchOperatorRun(runId);
           }
         }
         if (card.kind === "capability_resolution" && safeAnswer.action === "provision_trusted_image") {
@@ -2452,7 +2459,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       return response({ state: "dispatching", inbox_id: foremanDispatch[1] }, 202);
     }
     if (url.pathname === "/api/v1/secrets/requests" && request.method === "POST") {
-      if (principal?.scoped && !canMutate(principal, "operator")) return response({ code: "FORBIDDEN_ROLE", message: "当前凭据没有申请项目密钥权限" }, 403);
+      if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "项目密钥人工卡由厂长发起" }, 403);
       const body = await readJson(request);
       if (typeof body.project_id !== "string" || !projectCredentialName(body.name)) return response({ error: "project_id and a valid credential name are required" }, 400);
       if (!store.getProject(body.project_id)) return response({ error: "project was not found" }, 404);
@@ -2577,6 +2584,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         return { runIds, event };
       }).immediate();
       events.notifyCommitted(event);
+      for (const runId of await recoverBusinessResourceWaits(store)) dispatchOperatorRun(runId);
       for (const runId of runIds) dispatchOperatorRun(runId);
       return response({ request_id: requestRecord.id, state: "available" }, 200);
     }

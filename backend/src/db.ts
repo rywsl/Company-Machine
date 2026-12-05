@@ -3,6 +3,7 @@ import { constants } from "bun:sqlite";
 import { canResumeNetworkWait, fillHistoricalNetworkFeedback, historicalNetworkFeedback, historicalNetworkReplies, networkResumedEvent, resolveNetworkAction, resolveNetworkSignal, resumeNetworkWait, selectNetworkWaits, type NetworkWait } from "./operator-network-recovery";
 import { waitingActionInbox, requeueForemanSql, type WaitingActionInbox } from "./foreman-action-retry";
 import { isPlatformNetworkRequest, operatorPermissionFeedbackQuery, pendingPermissionResponse, permissionFeedback, permissionTurnDisposition, permissionTurnSignals, readOperatorPermissionFeedback, returnedPermissionForResume, type OperatorPermissionFeedbackRow, type OperatorPermissionResponse, type OperatorPermissionResponseResult, type PermissionSignalRow } from "./operator-permission-feedback";
+import { businessResourceGrantSchema, businessResourceSource, resourceWaitReady, type BusinessResourceBinding, type BusinessResourceWait } from "./business-resource-grants";
 import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -196,6 +197,7 @@ export class SqliteStore {
         metadata TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
       );
       ${factoryLinksSchema}
+      ${businessResourceGrantSchema}
       CREATE TABLE IF NOT EXISTS business_graph_releases (
         id TEXT PRIMARY KEY, business_system_id TEXT NOT NULL, graph TEXT NOT NULL,
         base_graph TEXT NOT NULL, base_release_id TEXT, created_at TEXT NOT NULL, published_at TEXT
@@ -1408,6 +1410,8 @@ export class SqliteStore {
           AND kind='permission_request' AND required_resource='sandbox-network'
       `).get(foremanInboxId, unitRunId)) return undefined;
       if (foremanInboxId) {
+        if (this.db.query("SELECT 1 FROM operator_foreman_signals WHERE foreman_inbox_id=? AND unit_run_id=? AND source=?")
+          .get(foremanInboxId, unitRunId, businessResourceSource)) return undefined;
         const pendingPermission = this.db.query(`SELECT 1 FROM operator_foreman_signals
           WHERE foreman_inbox_id=? AND unit_run_id=? AND kind='permission_request' AND requires_action=1`).get(foremanInboxId, unitRunId);
         const returned = this.db.query(returnedPermissionForResume).get(runId, unitRunId, foremanInboxId, wait?.waiting_foreman_id ?? null);
@@ -1990,6 +1994,25 @@ export class SqliteStore {
       this.db.query("UPDATE unit_runs SET waiting_foreman_id=? WHERE id=?").run(queued.envelope.id, waiting.id);
       queued.events.push(this.appendEvent("operator.run.waiting_foreman", waiting));
       return queued;
+    }).immediate();
+  }
+
+  completeBusinessResourceWait(wait: BusinessResourceWait, bindings: BusinessResourceBinding[]): boolean {
+    return this.db.transaction(() => {
+      const run = this.getBusinessRun(wait.run_id);
+      if (!run || !["queued", "running", "failed"].includes(run.status)) return false;
+      const at = this.timestamp();
+      const ready = this.db.query<{ count: number }>(resourceWaitReady(bindings.length)).get(wait.id, wait.unit_id, ...bindings.map(({ name }) => name));
+      if (Number(ready?.count) !== bindings.length) return false;
+      const changed = this.db.query(`UPDATE unit_runs SET status='queued',session_id=NULL,error=NULL,waiting_foreman_id=NULL,updated_at=?
+        WHERE id=? AND status='waiting_resources' AND waiting_foreman_id=?`).run(at, wait.unit_run_id, wait.foreman_inbox_id);
+      if (!changed.changes) return false;
+      this.db.query("UPDATE operator_foreman_signals SET status='resolved',updated_at=? WHERE id=?").run(at, wait.id);
+      this.recordActionReceiptInTransaction(`action:${wait.id}`, "applied", { bindings }, undefined, at);
+      this.db.query("UPDATE business_runs SET status='queued',updated_at=? WHERE id=?").run(at, wait.run_id);
+      this.authorizeBusinessRunDispatch(wait.run_id);
+      this.appendEvent("run.unit.resumed", { runId: wait.run_id, unitRunId: wait.unit_run_id, businessSystemId: wait.business_system_id, reason: "resource-granted" });
+      return true;
     }).immediate();
   }
 
@@ -2899,7 +2922,7 @@ export class SqliteStore {
       if (pending.length || Object.hasOwn(result, "businessStatus")) {
         const outcome: ActionReceiptOutcome = businessStatus === "applied" ? "applied" : businessStatus === "failed" ? "failed" : "no_change";
         for (const signal of linkedSignals) {
-          if (!signal.requires_action) continue;
+          if (!signal.requires_action || signal.source === businessResourceSource) continue;
           if (signal.kind === "permission_request" && (signal.receipt_outcome === "returned" || signal.receipt_outcome === "applied"
             || signal.receipt_reason === "capability-resolution-required")) continue;
           if (pending.includes(signal)) {
@@ -2916,7 +2939,7 @@ export class SqliteStore {
           this.db.query("UPDATE operator_foreman_signals SET status='acknowledged',updated_at=? WHERE foreman_inbox_id=? AND status='queued'").run(completedAt, id);
         }
       } else {
-        this.db.query("UPDATE operator_foreman_signals SET status='resolved',updated_at=? WHERE foreman_inbox_id=? AND status IN ('queued','acknowledged')").run(completedAt, id);
+        this.db.query("UPDATE operator_foreman_signals SET status='resolved',updated_at=? WHERE foreman_inbox_id=? AND source<>? AND status IN ('queued','acknowledged')").run(completedAt, id, businessResourceSource);
       }
       if (result.session) this.saveForemanSession(result.session.profileId, result.session.sessionId);
       if (result.reply) {
@@ -3271,12 +3294,15 @@ export class SqliteStore {
         .run(stagedRef, this.timestamp(), request.id, request.vaultRef);
       if (!updated.changes) return;
       const restarted = this.db.query<{ id: string; ownerToken: string }>(`
-        SELECT unit.id,owner.token AS ownerToken FROM unit_secret_requests AS link JOIN unit_runs AS unit ON unit.id=link.unit_run_id
+        SELECT unit.id,owner.token AS ownerToken FROM unit_runs AS unit
         JOIN business_units AS binding ON binding.id=unit.unit_id JOIN business_runs AS run ON run.id=unit.run_id
         JOIN unit_run_owners AS owner ON owner.unit_run_id=unit.id
-        WHERE link.request_id=? AND binding.project_id=? AND binding.kind='operator'
+        WHERE binding.kind='operator' AND (
+          (binding.project_id=? AND EXISTS (SELECT 1 FROM unit_secret_requests AS link WHERE link.unit_run_id=unit.id AND link.request_id=?))
+          OR EXISTS (SELECT 1 FROM business_resource_uses AS used WHERE used.unit_run_id=unit.id AND used.resource_id=? AND used.claim_key=owner.token)
+        )
           AND unit.status='running' AND run.status IN ('queued','running','failed')
-      `).all(request.id, request.projectId);
+      `).all(request.projectId, request.id, request.id);
       for (const { id } of restarted) this.db.query("UPDATE unit_runs SET error='project-secret-updated',updated_at=? WHERE id=?").run(this.timestamp(), id);
       this.recordSecretAudit(request.id, "updated", "user");
       const event = this.appendEvent("secret.updated", {

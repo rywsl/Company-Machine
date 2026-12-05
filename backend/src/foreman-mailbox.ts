@@ -16,6 +16,11 @@ export const foremanMailboxTarget = "/mao/foreman";
 const runSystemScopes = new WeakMap<Request, ReadonlySet<string>>();
 const permissionGrantScopes = new WeakMap<Request, { projectId?: string }>();
 const permissionResponseScopes = new WeakMap<Request, string>();
+const resourceScopes = new WeakMap<Request, { inboxId: string; projectScope?: string }>();
+
+export function foremanMailboxResourceScope(request: Request) {
+  return resourceScopes.get(request);
+}
 
 export function foremanMailboxRunSystems(request: Request): ReadonlySet<string> | undefined {
   return runSystemScopes.get(request);
@@ -87,6 +92,7 @@ export const foremanMailboxContract = [
   "退回补充或拒绝时调用 business.permission.respond，传 systemId、runId、unitRunId、signalId、decision、reason 和 nextStep。用 revise 要求 Operator 补充具体条件或缩小申请范围，用 denied 告知该项权限未获得以及如何继续。写入工位回执后再回复对话。",
   "来源工具准备完成后使用 project.resource.ready，提供 projectId 和 requestId，让等待中的 Operator 自动恢复。",
   "缺少必要密钥时使用 project.secret.request，提供 projectId、name 和可选 purpose、scope。每次申请一个所需密钥。响应只包含请求 id 和状态，请勿传入密钥值。",
+  "收到 Operator 的 secret_request 时，先用 factory.resources 查全厂可调度的密钥、Machine 和浏览器账号。对 refs 中的每个申请名称，用 business.resource.resolve 提供 signalId、name、kind 和 resourceId。kind 为 secret、machine 或 browser_account 时绑定对应资源，默认供该工位之后的任务复用。需要人工提供密钥时用 kind=request_human 和可选 purpose。使用 business.resource.bind 或 business.resource.revoke 管理指定工位授权，提供 systemId、unitId、kind、resourceId 和可选 name。密钥值由平台注入。",
   "platform.settings.get 读取平台非机密配置。platform.settings.patch 修改非机密平台配置（runtime、sandbox、acp、autonomy）。",
   "platform.harness.configure 配置非机密的官方 Harness profile（role、runtime、model、base_url、thinking_effort、context 等）。需要用户填写 Harness API Key 时使用 platform.credential.prompt 弹出被动密钥输入与验证卡片。",
   "用户要求修改宪法规则时使用 platform.constitution.propose 提交 mrlSource 与 summary，平台执行 MRL 静态检查通过后向用户弹出被动签批卡片。",
@@ -165,6 +171,26 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
     return { method: "GET", path: scope.projectId ? path + "?project_id=" + encodeURIComponent(scope.projectId) : path };
   }
   const { systemId, projectId, unitId, harness, model, graph, kind, ref, summary, recordType, files, inputs, outputs } = args;
+  if (op === "factory.resources") {
+    const { after, q } = args;
+    if ((after !== undefined && (typeof after !== "string" || after.length > 256))
+      || (q !== undefined && (typeof q !== "string" || q.length > 160))) return;
+    const parameters = new URLSearchParams();
+    if (typeof after === "string") parameters.set("after", after);
+    if (typeof q === "string") parameters.set("q", q);
+    return { method: "GET", path: "/api/v1/factory/resources?" + parameters };
+  }
+  if (op === "business.resource.resolve") {
+    if (!identifier(args.signalId) || !identifier(args.name) || typeof kind !== "string"
+      || (kind !== "request_human" && !identifier(args.resourceId))) return;
+    const purpose = typeof args.purpose === "string" ? (scope.redactText?.(args.purpose) ?? args.purpose) : undefined;
+    return { method: "POST", path: "/api/v1/factory/resources/resolve", body: { signalId: args.signalId, name: args.name, kind, resourceId: args.resourceId, purpose } };
+  }
+  if (op === "business.resource.bind" || op === "business.resource.revoke") {
+    if (!identifier(systemId) || !scope.systems.has(systemId) || !identifier(unitId) || typeof kind !== "string"
+      || !identifier(args.resourceId) || (args.name !== undefined && !identifier(args.name))) return;
+    return { method: "POST", path: "/api/v1/factory/resources/" + op.split(".").at(-1), body: { systemId, unitId, kind, resourceId: args.resourceId, name: args.name } };
+  }
   if (op === "factory.links") return { method: "GET", path: "/api/v1/factory/links" };
   if (op === "factory.link.connect" || op === "factory.link.disconnect") {
     const link = parseFactoryLink(args);
@@ -415,6 +441,7 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
 }
 
 function reported(op: string, value: unknown, scope: Scope): unknown {
+  if (op === "factory.resources") return value;
   if (op === "factory.links") {
     const result = object(value) ? value : {};
     const systems = Array.isArray(result.systems) ? result.systems.filter((item) => object(item) && typeof item.id === "string" && scope.systems.has(item.id)) : [];
@@ -474,6 +501,7 @@ function reported(op: string, value: unknown, scope: Scope): unknown {
     }).filter(Boolean);
   }
   if (!object(value)) return null;
+  if (op.startsWith("business.resource.")) return value;
   if (op === "factory.link.connect" || op === "factory.link.disconnect") {
     return { ...parseFactoryLink(value), changed: value.changed === true };
   }
@@ -648,6 +676,7 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
           if (op === "business.run") runSystemScopes.set(businessRequest, new Set(scope.projectId ? [] : systems));
           if (op === "business.permission.grant") permissionGrantScopes.set(businessRequest, { projectId: scope.projectId });
           if (op === "business.permission.respond") permissionResponseScopes.set(businessRequest, scope.inboxId);
+          if (op === "factory.resources" || op === "project.secret.request" || op.startsWith("business.resource.")) resourceScopes.set(businessRequest, { inboxId: scope.inboxId, projectScope: scope.projectId });
           const response = await fetchBusiness(businessRequest);
           if (op === "project.secret.request" && response.status === 400) {
             return denied(id, "FOREMAN_OPERATION_INVALID", "项目密钥名称无效");

@@ -8,6 +8,10 @@ Operator 运行期间遇到能力边界、缺少资源、权限请求、失败�
 
 Harness 可以通过 `mao.operator_signal` 事件发送消息。脚本 Operator 使用同一平台消息端口，平台写入 `MAO_PLATFORM_CONTRACT_ROOT/AGENTS.md` 和按需读取的 `contract/` 文件，项目自身的 `AGENTS.md` 与文档仍属于项目输入。
 
+官方 Harness 的 `mao.secret_request` 会按工位运行收集去重后的密钥名称，生成一条阻塞的 `secret_request` 消息。Foreman 通过 `factory.resources` 检索工厂中可调度的业务资源，并通过 `business.resource.resolve` 逐项处理。只有 Foreman 选择 `request_human` 时才会为密钥补充创建人工待办。
+
+资源绑定默认长期有效，按工位和用途名称保存。Foreman 通过 `business.resource.bind` 预先配置绑定，也可以通过 `business.resource.revoke` 撤销。绑定使用资源 ID，密钥仍由 Vault 在执行阶段读取。所有本轮申请项就绪后，平台写入处理回执并重新排队。Foreman 的文本回复和无关业务操作不会解除资源等待。已存在的项目密钥和人工卡按原流程处理。
+
 可信容器中的 Foreman 负责仓库和工具准备。控制面可以挂载 local folder 或 uploaded file，repository URL 由 Foreman 在 `/workspace` 内安装工具后自行获取。Foreman 完成本轮并实际执行工具或业务写操作后，平台自动重试因能力边界暂停的原 Run。Foreman 只有文字回复时，原 Run 保持等待，等待下一次资源或运行时动作。
 
 Legacy/script Operator 使用同一条恢复语义。`factoryctl ask` 返回前，Legacy Job 暂停为 `AWAITING_FOREMAN`。Foreman 的实际动作释放该轮等待回调，Job 回到 `RUNNING` 后继续当前尝试并进入后续验收。控制面关闭时释放未完成等待，避免服务关闭卡住。

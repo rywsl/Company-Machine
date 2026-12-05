@@ -42,7 +42,8 @@ import { asyncTableColumns } from "./state-database";
 import { readBusinessRunEvidence } from "./run-evidence";
 import { readRunWorkLogAsync, workLogBefore } from "./run-work-log";
 import { foremanActionContext } from "./foreman-action-context";
-import { foremanMailboxPermissionGrantScope, foremanMailboxPermissionResponseInbox, foremanMailboxRunSystems, foremanPermissionGrantSignalQuery, foremanPermissionGrantUnitRunQuery, permissionGrantTargetMatches } from "./foreman-mailbox";
+import { foremanMailboxPermissionGrantScope, foremanMailboxPermissionResponseInbox, foremanMailboxResourceScope, foremanMailboxRunSystems, foremanPermissionGrantSignalQuery, foremanPermissionGrantUnitRunQuery, permissionGrantTargetMatches } from "./foreman-mailbox";
+import { businessResourceRoutes, isBusinessCredentialName, recoverBusinessResourceWaits } from "./business-resource-grants";
 import { foremanUnavailableGraceSeconds, redactHumanActionText, validateHumanActionAnswer } from "./human-action-cards";
 import { runProjectSecretValidator } from "./secret-validator";
 import { parseFactoryInputRefs, parseRawInputRefs, publicFactoryInputCandidates, rawInputInvalid, rawInputUnavailable, upstreamInputInvalid, upstreamInputUnavailable } from "./factory-run-inputs";
@@ -609,6 +610,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     await business.recoverOperatorNetworkWaits();
     await business.reconcileCapabilityResolutionCards();
     await business.resumeResourceRuns();
+    await recoverBusinessResourceWaits(business);
     if (await business.hasRuntimeWaitingRuns()) {
       const available = await ensureRuntime().then(() => true, () => false);
       if (available) await business.resumeRuntimeRuns();
@@ -708,6 +710,17 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (method === "GET" && url.pathname === "/healthz") return response({ ok: true });
         if (url.pathname.startsWith("/api/") && !publicIngress && !mailboxRequest && (!principal || !authorizedRequest(request))) {
           return response({ code: "AUTH_REQUIRED", message: "需要本地身份或 Bearer token" }, 401);
+        }
+        if (/^\/api\/async\/factory\/resources(?:\/(?:resolve|bind|revoke))?$/.test(url.pathname)) {
+          if (!mailboxRequest && principal?.role !== "admin") return response({ code: "FORBIDDEN_ROLE" }, 403);
+          return businessResourceRoutes(request, {
+            store: business, secretProvider: storage.secret.kind, readSecret: (ref) => storage.secret.get(ref), ...foremanMailboxResourceScope(request),
+            dispatch: (runId) => {
+              const onDispatch = () => dispatch("operator", runId, baseStore, dispatchers);
+              if (mailboxTransaction) mailboxTransaction.afterCommit.push(onDispatch);
+              else onDispatch();
+            },
+          });
         }
         if (method === "GET" && url.pathname === "/readyz") {
           const health = await runtimeHealth();
@@ -2358,6 +2371,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
                return response({ code: "SECRET_VALIDATION_FAILED", validator: validation.validatorId, reason: validation.code }, 422);
              }
              await business.markSecretAvailable(requestRecord.id);
+             for (const runId of await recoverBusinessResourceWaits(business)) dispatch("operator", runId, business, dispatchers);
            }
          }
          if (card.kind === "capability_resolution" && safeAnswer.action === "provision_trusted_image") {
@@ -2726,10 +2740,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         return response({ items: visible });
       }
       if (url.pathname === "/api/async/secrets/requests" && method === "POST") {
-        const denied = roleDenied("operator");
+        const denied = roleDenied("foreman");
         if (denied) return denied;
         const input = await body();
-        if (typeof input.projectId !== "string" && typeof input.project_id !== "string" || typeof input.name !== "string") return response({ error: "project_id and name are required" }, 400);
+        if ((typeof input.projectId !== "string" && typeof input.project_id !== "string") || !isBusinessCredentialName(input.name)) return response({ error: "project_id and a valid credential name are required" }, 400);
         const projectId = typeof input.projectId === "string" ? input.projectId : input.project_id as string;
         if (!await business.getProject(projectId)) return response({ error: "project was not found" }, 404);
         if (!(await visibleAsyncProject(projectId))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该项目权限" }, 403);
@@ -2992,6 +3006,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           return response({ code: "SECRET_VALIDATION_FAILED", validator: validation.validatorId, reason: validation.code }, 422);
         }
         const available = await business.markSecretAvailable(record.id);
+        for (const runId of await recoverBusinessResourceWaits(business)) dispatch("operator", runId, business, dispatchers);
         if (!available) return response({ error: "secret request changed while writing" }, 409);
         for (const runId of await business.resumeResourceRuns(record.id)) dispatch("operator", runId, business, dispatchers);
         return response(available);
