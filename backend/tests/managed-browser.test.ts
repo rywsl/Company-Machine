@@ -5,7 +5,10 @@ import { dirname, join } from "node:path";
 import { installChrome } from "../src/chrome-install";
 import { pause } from "../src/chrome-session";
 import { SharedProjection } from "../src/browser-projection";
-import { WorkbenchSockets, type ViewerSocket } from "../src/browser-socket";
+import { WorkbenchSockets, WorkbenchViewer, type ViewerSocket } from "../src/browser-socket";
+import { BrowserWorkbench } from "../src/browser-workbench";
+import { SqliteStore } from "../src/db";
+import type { SecretProvider } from "../src/providers";
 import { FakeClock } from "../src/legacy/foundation";
 import type { BrowserAuthorizations } from "../src/browser-authorization";
 import { ManagedBrowser } from "../src/managed-browser";
@@ -71,7 +74,7 @@ test("tab consumers share the producer and only the last unsubscribe stops Chrom
 test("workbench socket tickets are origin-bound, short lived and consumed once", async () => {
   const root=mkdtempSync(join(tmpdir(),"mao-socket-ticket-"));
   const chrome=new ManagedBrowser({root}), clock=new FakeClock();
-  const sockets=new WorkbenchSockets(chrome,{} as BrowserAuthorizations,clock);
+  const sockets=new WorkbenchSockets(chrome,{} as BrowserAuthorizations,clock,()=>false);
   const origin="http://127.0.0.1:7000";
   const issue=()=>sockets.ticket(origin,async()=>Response.json({}))!.ticket;
   const server={upgrade:(_req:Request,_options:{data:ViewerSocket["data"];headers:Record<string,string>})=>true};
@@ -83,6 +86,111 @@ test("workbench socket tickets are origin-bound, short lived and consumed once",
     expect(upgrade(ticket)?.status).toBe(403);
     const expired=issue(); await clock.sleep(21); expect(upgrade(expired)?.status).toBe(403);
   } finally {sockets.close();await chrome.close();rmSync(root,{recursive:true,force:true});}
+});
+
+test("the full workbench setting is independently persisted and suspends HTTP projection", async () => {
+  const store = new SqliteStore(":memory:",":memory:");
+  const origin = "http://localhost:8000";
+  store.setPlatformRecord("browser.workbench",{ enabled:true, origin:"https://factory.example" });
+  let chromeEnabled = false;
+  let captureCount = 0;
+  let streamSignal: AbortSignal | undefined;
+  const chrome = {
+    status: () => ({ enabled:chromeEnabled,state:chromeEnabled ? "ready" : "disabled" }),
+    setEnabled: (enabled:boolean) => { chromeEnabled = enabled; },
+    subscribe: () => () => {},
+    close: () => Promise.resolve(),
+    openTab: () => Promise.resolve(),
+    capture: async () => { captureCount++; return {bytes:new Uint8Array([1,2]),width:1,height:2}; },
+    screencast: async (_account:string,_tab:string,_viewport:unknown,signal:AbortSignal) => {
+      streamSignal = signal;
+      return new ReadableStream({start(controller){signal.addEventListener("abort",()=>controller.close());}});
+    },
+  } as unknown as ManagedBrowser;
+  const makeWorkbench = () => new BrowserWorkbench(chrome,store,{} as SecretProvider,()=>{});
+  let workbench = makeWorkbench();
+  const access = {admin:true,mailbox:false,canProject:()=>true};
+  const get = (path:string) => workbench.handle(new Request(origin+"/api/v1/browser"+path),access);
+  const set = (patch:unknown) => workbench.handle(new Request(origin+"/api/v1/browser/settings",{
+    method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(patch),
+  }),access);
+  const frame = "/accounts/account-one/tabs/tab-one/frame";
+  const stream = "/accounts/account-one/tabs/tab-one/stream?width=640&height=480";
+  try {
+    expect(await (await get("/status")).json()).toMatchObject({enabled:true,showWorkbench:false});
+    expect(await (await get(frame)).json()).toMatchObject({code:"BROWSER_WORKBENCH_HIDDEN"});
+    expect((await get(stream)).status).toBe(403);
+    expect(captureCount).toBe(0);
+    expect((await set({showWorkbench:"true"})).status).toBe(400);
+    expect(await (await set({showWorkbench:true})).json()).toMatchObject({enabled:true,showWorkbench:true});
+    expect(store.getPlatformRecord("browser.workbench")?.value.origin).toBe("https://factory.example");
+    expect((await get(frame)).status).toBe(200);
+    const reader = (await get(stream)).body!.getReader();
+    const received = reader.read();
+    expect(streamSignal?.aborted).toBe(false);
+    expect(await (await set({showWorkbench:false})).json()).toMatchObject({enabled:true,showWorkbench:false});
+    expect(streamSignal?.aborted).toBe(true);
+    expect(await received).toMatchObject({done:true});
+    expect((await get(frame)).status).toBe(403);
+    await Promise.all([set({enabled:false}),set({showWorkbench:true})]);
+    await workbench.close();
+    workbench = makeWorkbench();
+    expect(await (await get("/status")).json()).toMatchObject({enabled:false,showWorkbench:true});
+  } finally {
+    await workbench.close();
+    store.close();
+  }
+});
+
+test("a WebSocket cannot start a full projection while hidden or continue one after hiding", async () => {
+  let visible = false;
+  let subscription: {signal:AbortSignal; frame:(image:Uint8Array)=>void} | undefined;
+  let previews = 0;
+  const chrome = {
+    status: () => ({enabled:true,state:"ready"}),
+    openTab: () => Promise.resolve(),
+    workspaceTabs: async () => ({tabs:[{id:"tab-one",accountId:"account-one"}],defaultAccountId:"account-one"}),
+    subscribeFrames: async (_account:string,_tab:string,_viewport:unknown,consumer:{frame:(image:Uint8Array)=>void},signal:AbortSignal) => {
+      previews++;
+      subscription = {signal,frame:consumer.frame};
+      return {pressure:()=>{}};
+    },
+  } as unknown as ManagedBrowser;
+  const viewer = new WorkbenchViewer(chrome,{} as BrowserAuthorizations,async()=>Response.json({}),()=>{},new FakeClock(),()=>visible);
+  const messages: Array<string | Uint8Array> = [];
+  viewer.open({
+    data:{viewer},send(message){messages.push(message);return 1;},close(){},getBufferedAmount:()=>0,
+  });
+  const watch = () => viewer.receive(JSON.stringify({type:"watch",workspace:true}));
+  const view = () => viewer.receive(JSON.stringify({type:"view",account:"account-one",tab:"tab-one",width:640,height:480,scale:1,generation:1}));
+  const state = () => JSON.parse(messages.filter((message):message is string => typeof message === "string").at(-1)!);
+  const frames = () => messages.filter(message => typeof message !== "string");
+  try {
+    watch(); view();
+    await pause(1);
+    expect(state()).toMatchObject({status:{showWorkbench:false}});
+    expect(state().workspace).toBeUndefined();
+    expect(previews).toBe(0);
+    visible = true;
+    viewer.refresh();
+    view();
+    await pause(1);
+    expect(state()).toMatchObject({status:{showWorkbench:true},workspace:{defaultAccountId:"account-one"}});
+    subscription!.frame(new Uint8Array([1]));
+    expect(frames()).toHaveLength(1);
+    visible = false;
+    viewer.refresh();
+    expect(subscription!.signal.aborted).toBe(true);
+    subscription!.frame(new Uint8Array([2]));
+    view();
+    await pause(1);
+    expect(previews).toBe(1);
+    expect(frames()).toHaveLength(1);
+    expect(state()).toMatchObject({status:{showWorkbench:false}});
+    expect(state().workspace).toBeUndefined();
+  } finally {
+    viewer.close();
+  }
 });
 
 const installedChrome = process.env.MAO_TEST_CHROME;

@@ -15,30 +15,39 @@ function useWorkbench(workspace:boolean, authorization?:string) {
   useEffect(() => link.connect(workspace,authorization,setSnapshot,setNetwork),[link,workspace,authorization]);
   return {link,snapshot,status:snapshot?.status,error,setError,network};
 }
+export function useBrowserPreferences() { return useWorkbench(false); }
+export const BrowserPreferences = createContext<ReturnType<typeof useBrowserPreferences> | null>(null);
 export function BrowserSettings() {
-  const connection=useWorkbench(false);
-  return <BrowserSettingControl connection={connection}/>;
+  const connection=useContext(BrowserPreferences);
+  return connection && <BrowserSettingControl connection={connection}/>;
 }
 function BrowserSettingControl({connection}:{connection:ReturnType<typeof useWorkbench>}) {
   const {status,error,setError,link,network}=connection;
   const write=link.command;
   const [saving,setSaving] = useState(false);
-  const update = async (retry = false) => {
+  const update = async (change: {enabled:boolean} | {showWorkbench:boolean} | "retry") => {
     setSaving(true);
-    try { await write<Status>(retry ? "/retry" : "/settings",retry ? {} : {enabled: !status?.enabled}); setError(""); }
+    try { await write<Status>(change === "retry" ? "/retry" : "/settings",change === "retry" ? {} : change); setError(""); }
     catch(e) { setError(message(e)); } finally { setSaving(false); }
   };
-  return <div className="browser-setting">
+  return <><div className="browser-setting">
     <span className="browser-setting-icon"><MonitorIcon/></span>
     <div><strong>内置浏览器</strong><small>{status?.state === "ready" ? "Chrome 已就绪" + (status.version ? " · " + status.version : "") :
       status?.state === "starting" ? "正在启动 Chrome…" :
       status?.state === "installing" ? "正在安装 Chrome" + (status.progress != null ? " · " + Math.round(status.progress) + "%" : "") :
       status?.state === "failed" ? (status.error || "安装失败") : "启用后自动安装 Chrome，供账号登录和网页 Machine 使用。"}</small>
       {(error || network) && <small role="alert">{error || network}</small>}</div>
-    {status?.state === "failed" && <button onClick={() => void update(true)}>重试</button>}
+    {status?.state === "failed" && <button onClick={() => void update("retry")}>重试</button>}
     <button className="browser-switch" type="button" role="switch" aria-label="启用内置浏览器" aria-checked={!!status?.enabled} disabled={!status || saving}
-      onClick={() => void update()}><span/></button>
-  </div>;
+      onClick={() => void update({enabled:!status?.enabled})}><span/></button>
+  </div>
+    {status?.enabled && <div className="browser-setting-child">
+      <span>显示浏览器工作台</span>
+      <button className="browser-switch" type="button" role="switch" aria-label="显示浏览器工作台"
+        aria-checked={status.showWorkbench === true} disabled={saving}
+        onClick={() => void update({showWorkbench:!status.showWorkbench})}><span/></button>
+    </div>}
+  </>;
 }
 export function BrowserCardAction({id}:{id:string}) {
   const open = useContext(BrowserNavigation);

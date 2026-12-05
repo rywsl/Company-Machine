@@ -3,6 +3,7 @@
 .browser-monitor-icon::before{content:"";position:absolute;left:46%;bottom:-.25em;height:.2em;border-left:1.6px solid currentColor}
 .browser-setting,.browser-accounts,.browser-toolbar,.browser-auth-strip,.browser-page form{display:flex;align-items:center;gap:12px}
 .browser-setting{min-height:58px;padding:4px 0}
+.browser-setting-child { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-left:52px; padding:12px 0 4px; border-top:1px solid var(--border-subtle); font-size:14px; }
 .browser-setting>div{flex:1}.browser-setting strong,.browser-setting small{display:block}.browser-setting small{color:var(--text-secondary);margin-top:5px}
 .browser-setting-icon{display:grid;place-items:center;width:40px;height:40px;color:var(--accent-primary);background:var(--bg-active);border-radius:10px;font-size:22px}
 button.browser-switch{padding:3px;border:0;border-radius:20px;background:var(--border-strong);width:42px;height:24px}button.browser-switch[aria-checked=true]{background:var(--accent-primary)}
