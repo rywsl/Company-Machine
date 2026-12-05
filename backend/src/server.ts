@@ -7,6 +7,8 @@ import { viewerWebSocket, workbenchSocketPath } from "./browser-socket";
 import { browserMailboxInbox } from "./foreman-mailbox";
 import { webStaticResponse } from "./web-static";
 import { allowsManagementWrite } from "./management-origin";
+import { MachineWebPlatform } from "./machine-web-platform";
+import { handleMachineWebApi, machineWebApiPath, managementActor } from "./machine-web-http";
 import { readRunWorkLog, workLogBefore } from "./run-work-log";
 import { EventBus } from "./event-bus";
 import { eventStreamResponse } from "./event-stream";
@@ -47,7 +49,6 @@ import { operatorBindingView, operatorContainerNetwork, parseDeveloperOperator, 
 import { foremanContainerNetwork, harnessControlPlaneRoot, harnessEndpointEnv, harnessCatalog, officialHarness, resolveOfficialHarness, supportsContainerMounts, type OfficialSpawn } from "./harness";
 import type { AcpSpawn } from "./acp";
 import { ensureHarnessAdapter } from "./harness-adapters";
-import { MachineDevelopment } from "./machine-development";
 import { archiveReviewOperatorId } from "./archive-review";
 import { captureBusinessKernel, kernelRunMetadata, loadBusinessKernel, materializeBusinessKernel } from "./business-kernel-bridge";
 import { createBusinessKernelExecution } from "./business-kernel-bridge";
@@ -340,6 +341,7 @@ function authorizedRequest(request: Request): boolean {
 }
 
 export interface BackendApp {
+  readonly machineWeb: MachineWebPlatform;
   readonly browserWorkbench: BrowserWorkbench;
   store: SqliteStore;
   events: EventBus;
@@ -447,6 +449,10 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   let uploadWarehouse: Warehouse | undefined;
   const uploads = () => uploadWarehouse ??= new Warehouse(storageRoot, store.db, store.clock, new RandomIds(), storage.blob);
   let runtime = options.runtime ?? selectedContainerProvider();
+  const machineWeb = new MachineWebPlatform({root:storageRoot, store, blob:storage.blob, provider:() => {
+    if (!("open" in runtime)) throw new FactoryError("MACHINE_RUNTIME_UNAVAILABLE","当前环境缺少 Machine 容器运行时");
+    return runtime as ContainerProvider;
+  }});
   let provider = runtimeProvider(runtime);
   if (process.env.NODE_ENV !== "test") {
     for (const profile of store.listHarnessProfiles()) {
@@ -615,18 +621,9 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     if (uploaded) return { path: await uploads().ensureLocal(digest), size: uploaded.size };
     }, [storageRoot, databasePath(store.dbPath), databasePath(store.legacyPath)], { sourceCacheRoot: join(storageRoot, "source-cache"), cloneRepositories: false, strict, ...sourceOptions });
   };
-  const machineDevelopment = new MachineDevelopment({ root: storageRoot, blob: storage.blob, store,
-    notifyForeman: (record, request) => {
-      const queued = store.enqueueForemanTalk({ role: "system",
-        body: `请审查 Machine ${record.machineId} 的上线申请 ${request.id}。使用 machine.dev.status 查看申请和范围。`,
-        metadata: { business_system_id: record.businessSystemId, project_id: record.projectId, machine_id: record.machineId, machine_request_id: request.id } });
-      for (const event of queued.events) events.notifyCommitted(event);
-      dispatchForemanIfConfigured(queued.envelope.id);
-    },
-  });
   const foremanMailboxRequests = new WeakSet<Request>();
   const foreman = new ForemanCoordinator({
-    machineDevelopment,
+    machineDevelopment:machineWeb.development,
     store, events, ...options.foreman, ensureRuntime,
     prepareHarnessImage: imagePreparation(options.foreman),
     runtimeContext: (businessSystemId) => ({
@@ -672,12 +669,12 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     });
   };
   const operator = new OperatorCoordinator({
-    machineDevelopment,
+    machineDevelopment:machineWeb.development,
     authoredMachines: new AuthoredMachineRuntime({ provider: () => {
       const provider = runtime as Partial<ContainerProvider>;
       if (typeof provider.open !== "function") throw new FactoryError("AUTHORED_MACHINE_RUNTIME", "当前运行时无法启动 Machine 容器");
       return runtime as ContainerProvider;
-    }, prepareSources: prepareMachineSources, state: syncAuthoredMachineState(store.db), browser: new BrowserMachineRuntime(store.db, managedBrowser) }),
+    }, prepareSources: prepareMachineSources, state: syncAuthoredMachineState(store.db), browser: new BrowserMachineRuntime(store.db, managedBrowser), postgres:machineWeb.callablePostgres }),
     store, events, materialStage: (target) => target === "native" || supportsContainerMounts() ? createMaterialFileStage(uploads()) : undefined,
     ...options.operator, onProgress: dispatchOperatorRun, ensureRuntime, readSecret: (ref) => storage.secret.get(ref),
     prepareHarnessImage: imagePreparation(options.operator),
@@ -1120,6 +1117,10 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     const principal: AuthPrincipal | undefined = trustedMailbox ? { role: "admin", scoped: false } : authenticateRequest(request);
     const publicIngress = request.method === "POST" && (url.pathname.startsWith("/api/v1/in/") || url.pathname.startsWith("/api/async/in/"));
     if (url.pathname.startsWith("/api/") && !publicIngress && !trustedMailbox && (!principal || !authorizedRequest(request))) return response({ code: "AUTH_REQUIRED", message: "需要本地身份或 Bearer token" }, 401);
+    if (principal && !foremanMailboxRequests.has(request) && machineWebApiPath.test(url.pathname)) {
+      return handleMachineWebApi(request,machineWeb,{role:principal.role,subject:managementActor(request,principal.role),
+        system:id => canAccessSystem(principal,id)});
+    }
     if (/^\/api\/v1\/factory\/resources(?:\/(?:resolve|bind|revoke))?$/.test(url.pathname)) {
       if (!trustedMailbox && principal?.role !== "admin") return response({ code: "FORBIDDEN_ROLE" }, 403);
       return businessResourceRoutes(request, { store, grantsChanged:()=>managedBrowser.grantsChanged(), browserAccounts: () => signedInBrowserAccounts(store,managedBrowser), secretProvider: storage.secret.kind, readSecret: (ref) => storage.secret.get(ref), dispatch: dispatchOperatorRun, ...foremanMailboxResourceScope(request) });
@@ -3322,13 +3323,14 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     foreman.stop();
     operator.stop();
     machineExecutor.stop();
+    void machineWeb.close().catch(() => {});
     deliveries.close();
     for (const resume of legacyResumers.values()) resume();
     legacyResumers.clear();
   };
   const shutdown = () => stopPromise ??= (async () => {
     beginStop();
-    await Promise.allSettled([browserWorkbench.close(), foreman.close(), operator.close(), machineExecutor.close(), archiveApp?.then((app) => app.shutdown()), ...activeKernelMachines.values(), ...activeFactoryContinuations.values()]);
+    await Promise.allSettled([machineWeb.close(), browserWorkbench.close(), foreman.close(), operator.close(), machineExecutor.close(), archiveApp?.then((app) => app.shutdown()), ...activeKernelMachines.values(), ...activeFactoryContinuations.values()]);
     for (const context of activeKernelContexts.values()) context.close();
     activeKernelContexts.clear();
     storage.state.close();
@@ -3342,7 +3344,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     storage.state.close();
     store.close();
   };
-  return { browserWorkbench, store, events, vault, storage, foreman, operator, runtimeRevisions, deliveries, ingress, registerRepository, fetch, recoverQueuedWork, stop, shutdown };
+  return { machineWeb, browserWorkbench, store, events, vault, storage, foreman, operator, runtimeRevisions, deliveries, ingress, registerRepository, fetch, recoverQueuedWork, stop, shutdown };
 }
 
 function isArchiveRoute(path: string): boolean {
@@ -4254,14 +4256,18 @@ function scopedEventVisible(principal: AuthPrincipal, store: SqliteStore, event:
 export function startServer(options: BackendAppOptions & { port?: number; hostname?: string } = {}) {
   const app = createApp(options);
   let draining = false;
+  let gatewayReady: Promise<void> = Promise.resolve();
   let server: ReturnType<typeof Bun.serve> | undefined;
   try {
     server = Bun.serve({
       port: options.port ?? Number(process.env.PORT ?? 3000),
       hostname: options.hostname ?? process.env.HOST ?? "127.0.0.1",
       websocket: viewerWebSocket,
-      fetch(request, server) {
+      async fetch(request, server) {
         if (draining) return new Response(null, {status:503, headers:{connection:"close"}});
+        await gatewayReady;
+        const proxied = await app.machineWeb.gateway.handleManagement(request,server);
+        if (proxied.matched) return proxied.response;
         const path = new URL(request.url).pathname;
         if (workbenchSocketPath.test(path)) return app.browserWorkbench.sockets.upgrade(request,server);
         if ((request.method === "GET" && (path === "/api/v1/events" || browserStreamPath.test(path))) || isArchiveRoute(path)) server.timeout(request, 0);
@@ -4269,10 +4275,13 @@ export function startServer(options: BackendAppOptions & { port?: number; hostna
       },
     });
     const listening = server;
+    gatewayReady = app.machineWeb.attach(listening.port);
+    void gatewayReady.catch(() => {});
     const dataVersion = app.store.db.query<{ data_version: number }>("PRAGMA data_version");
     let version = dataVersion.get()?.data_version;
     if (options.dispatchWork !== false) app.operator.reconcileInterruptedRuns();
     app.recoverQueuedWork();
+    const webRecovery = setInterval(() => { void app.machineWeb.reconcile().catch(() => {}); }, 5000);
     const externalWork = setInterval(() => {
       try {
         const current = dataVersion.get()?.data_version;
@@ -4286,8 +4295,9 @@ export function startServer(options: BackendAppOptions & { port?: number; hostna
     return {
       ...app,
       server: listening,
-      stop: () => { clearInterval(externalWork); listening.stop(); app.stop(); },
+      stop: () => { clearInterval(webRecovery); clearInterval(externalWork); listening.stop(); app.stop(); },
       shutdown: async () => {
+        clearInterval(webRecovery);
         clearInterval(externalWork);
         draining = true;
         try { await app.shutdown(); } finally {

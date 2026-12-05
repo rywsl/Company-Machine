@@ -2,6 +2,14 @@ import type { ArchiveReviewReason } from "./archive-review";
 
 export type ResourceObject = Record<string, unknown>;
 
+/** Private connection settings supplied by a local resource provider. */
+export const resourceConnection = Symbol("resourceConnection");
+export type ResourceConnection = { dsn: string; signingKey?: string };
+
+export function inlineResourceConnection(config: ResourceObject): ResourceConnection | undefined {
+  return (config as ResourceObject & { [resourceConnection]?: ResourceConnection })[resourceConnection];
+}
+
 export type ExternalResourceDeclaration = {
   id: string;
   adapter: string;

@@ -9,6 +9,7 @@ import { canonicalBytes, digestBytes, randomUuid } from "./legacy/foundation";
 import type { BusinessUnit, Project, ProjectSource } from "./models";
 import type { PrepareProjectSources } from "./project-source-mounts";
 import type { BrowserMachineRuntime } from "./browser-machine";
+import type { MachinePostgres, MachinePostgresGrant } from "./machine-postgres";
 
 export { asyncAuthoredMachineState, syncAuthoredMachineState } from "./authored-machine-state";
 
@@ -24,10 +25,11 @@ const identifier = /^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,191}$/;
 const object = (value: unknown): Record<string, unknown> | undefined =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 
-export type AuthoredMachine = { sourceRef: string; entrypoint: string; access: "system" | "factory"; usage?: string };
+export type AuthoredMachine = { sourceRef: string; entrypoint: string; access: "system" | "factory"; usage?: string; usesPostgres?: boolean };
 export type AuthoredMachinePublication = {
-  projectId: string; sourceId: string; entrypoint: string; name: string; access?: AuthoredMachine["access"]; unitId?: string; usage?: string;
+  projectId: string; sourceId: string; entrypoint: string; name: string; access?: AuthoredMachine["access"]; unitId?: string; usage?: string; usesPostgres?: boolean;
 };
+type PostgresCapability = { service: MachinePostgres; grant: (machine: BusinessUnit) => MachinePostgresGrant | undefined | Promise<MachinePostgresGrant | undefined> };
 export type AuthoredMachineCaller = {
   unitId: string; runId: string; unitRunId: string; businessSystemId: string; projectId?: string; ownerToken?: string;
 };
@@ -48,22 +50,24 @@ const entrypointPath = (path: unknown): path is string => typeof path === "strin
 export function parseAuthoredMachinePublication(value: unknown): AuthoredMachinePublication | undefined {
   const data = object(value);
   if (!data) return;
-  const { projectId, sourceId, entrypoint, name, access, unitId, usage } = data;
+  const { projectId, sourceId, entrypoint, name, access, unitId, usage, usesPostgres } = data;
   if (typeof projectId !== "string" || !identifier.test(projectId) || typeof sourceId !== "string" || !identifier.test(sourceId)
     || !entrypointPath(entrypoint) || typeof name !== "string" || !name.trim() || name.trim().length > 160
     || access !== undefined && access !== "system" && access !== "factory"
     || unitId !== undefined && (typeof unitId !== "string" || !identifier.test(unitId))
-    || usage !== undefined && (typeof usage !== "string" || usage.trim().length > 2000)) return;
-  return { projectId, sourceId, entrypoint, name: name.trim(), access, unitId, usage: usage?.trim() };
+    || usage !== undefined && (typeof usage !== "string" || usage.trim().length > 2000)
+    || usesPostgres !== undefined && typeof usesPostgres !== "boolean") return;
+  return { projectId, sourceId, entrypoint, name: name.trim(), access, unitId, usage: usage?.trim(), usesPostgres };
 }
 
 export function authoredMachineDefinition(machine: BusinessUnit): AuthoredMachine | undefined {
   const definition = object(machine.metadata.authoredMachine);
   if (machine.kind !== "machine" || !machine.projectId || !definition) return;
-  const { sourceRef, entrypoint, access, usage } = definition;
+  const { sourceRef, entrypoint, access, usage, usesPostgres } = definition;
   if (typeof sourceRef !== "string" || !sourceReference.test(sourceRef) || machine.machineRef !== sourceRef || !entrypointPath(entrypoint)
-    || access !== "system" && access !== "factory") return;
-  return { sourceRef, entrypoint, access, ...(typeof usage === "string" && usage.length <= 2000 && usage ? { usage } : {}) };
+    || access !== "system" && access !== "factory"
+    || usesPostgres !== undefined && typeof usesPostgres !== "boolean") return;
+  return { sourceRef, entrypoint, access, ...(typeof usage === "string" && usage.length <= 2000 && usage ? { usage } : {}), ...(usesPostgres ? { usesPostgres: true } : {}) };
 }
 
 export function authoredMachineForCaller(machine: BusinessUnit, businessSystemId: string, accessGranted = false): AuthoredMachine | undefined {
@@ -106,7 +110,9 @@ export async function prepareAuthoredMachinePublication(
   const prepared = await prepareEntrypoint(prepareSources, project, source, ref, input.entrypoint);
   prepared.close();
   const usage = input.usage ?? existing?.usage;
-  return { sourceRef: ref, entrypoint: input.entrypoint, access: input.access ?? existing?.access ?? "system", ...(usage ? { usage } : {}) };
+  const usesPostgres = input.usesPostgres ?? existing?.usesPostgres;
+  return { sourceRef: ref, entrypoint: input.entrypoint, access: input.access ?? existing?.access ?? "system", ...(usage ? { usage } : {}),
+    ...(usesPostgres ? { usesPostgres: true } : {}) };
 }
 
 const handler = `
@@ -130,6 +136,7 @@ export class AuthoredMachineRuntime {
     prepareSources: PrepareProjectSources;
     state: AuthoredMachineState;
     browser?: BrowserMachineRuntime;
+    postgres?: PostgresCapability;
   }) {}
 
   get browser() { return this.options.browser; }
@@ -159,26 +166,57 @@ export class AuthoredMachineRuntime {
       if (active && !await active()) throw new FactoryError("AUTHORED_MACHINE_CALL_ENDED", "Operator 工位已结束或重新启动");
     };
     const state = this.options.state;
+    const conflict = () => new FactoryError("AUTHORED_MACHINE_CALL_CONFLICT", "请为不同的 Machine 输入使用新的请求 ID");
+    const uncertain = () => new FactoryError("AUTHORED_MACHINE_DATABASE_OUTCOME_UNKNOWN", "Machine 的数据库操作可能已完成，请核对业务记录");
+    const capability = this.options.postgres;
+    const pg = definition.usesPostgres ? await capability?.grant(machine) : undefined;
+    const checkGrant = async () => {
+      if (!definition.usesPostgres) return;
+      const currentGrant = await capability?.grant(machine);
+      if (!pg || currentGrant?.mode !== pg.mode || currentGrant?.resourceId !== pg.resourceId) {
+        throw new FactoryError("MACHINE_POSTGRES_UNAVAILABLE", "Machine 需要 Foreman 批准的 PostgreSQL 资源");
+      }
+    };
+    await checkGrant();
     for (let attempt = 0; attempt < retryLimit; attempt++) {
       await checkActive();
       const replay = await state.replay(callId);
       if (replay) {
-        if (replay.digest !== digest) throw new FactoryError("AUTHORED_MACHINE_CALL_CONFLICT", "请为不同的 Machine 输入使用新的请求 ID");
+        if (replay.digest !== digest) throw conflict();
         return JSON.parse(replay.output);
       }
+      const previousClaim = await state.databaseClaim(callId);
+      if (previousClaim) throw previousClaim.digest === digest ? uncertain() : conflict();
       const current = await state.read(machine.id);
-      const result = await this.execute(project, source, definition, caller, input ?? null, current ? JSON.parse(current.value) : null);
-      await checkActive();
-      if (await state.commit({
-        machineId: machine.id, sourceRef: definition.sourceRef, machineUpdatedAt: machine.updatedAt,
-        runId: caller.runId, unitRunId: caller.unitRunId, unitId: caller.unitId, businessSystemId: caller.businessSystemId, ownerToken: caller.ownerToken,
-        callId, digest, revision: Number(current?.revision ?? 0), state: JSON.stringify(result.state), output: JSON.stringify(result.output),
-      })) return result.output;
+      const connection = pg ? await capability!.service.connect({ businessSystemId: machine.businessSystemId, machineId: machine.id }, pg) : undefined;
+      let started = false;
+      try {
+        const result = await this.execute(project, source, definition, caller, input ?? null, current ? JSON.parse(current.value) : null, connection,
+          pg ? async () => {
+            await checkActive();
+            await checkGrant();
+            const previous = await state.claimDatabaseCall(callId, digest);
+            if (previous !== null) throw previous === digest ? uncertain() : conflict();
+            started = true;
+          } : undefined);
+        await checkActive();
+        await checkGrant();
+        if (await state.commit({
+          machineId: machine.id, sourceRef: definition.sourceRef, machineUpdatedAt: machine.updatedAt,
+          runId: caller.runId, unitRunId: caller.unitRunId, unitId: caller.unitId, businessSystemId: caller.businessSystemId, ownerToken: caller.ownerToken,
+          callId, digest, revision: Number(current?.revision ?? 0), state: JSON.stringify(result.state), output: JSON.stringify(result.output),
+        })) return result.output;
+        if (started) throw uncertain();
+      } catch (error) {
+        if (started) throw uncertain();
+        throw error;
+      } finally { await connection?.close(); }
     }
     throw new FactoryError("AUTHORED_MACHINE_CALL_CONFLICT", "Machine 的源码、工位或共享状态已变更，请重试调用");
   }
 
-  private async execute(project: Project, source: ProjectSource, definition: AuthoredMachine, caller: AuthoredMachineCaller, input: unknown, state: unknown) {
+  private async execute(project: Project, source: ProjectSource, definition: AuthoredMachine, caller: AuthoredMachineCaller, input: unknown,
+    state: unknown, connection?: Awaited<ReturnType<MachinePostgres["connect"]>>, beforeExecute?: () => Promise<void>) {
     const provider = this.options.provider();
     if (!provider || provider.name === "local" || typeof provider.open !== "function") {
       throw new FactoryError("AUTHORED_MACHINE_RUNTIME", "Machine 需要可用的容器运行时");
@@ -199,9 +237,11 @@ export class AuthoredMachineRuntime {
       await Bun.write(runner, handler);
       chmodSync(request, 0o644);
       chmodSync(runner, 0o644);
+      if (connection && !provider.supportsTcpForward?.()) throw new FactoryError("AUTHORED_MACHINE_RUNTIME", "容器运行时无法连接受控 PostgreSQL 资源");
       await provider.ensureImage?.(image);
       sandbox = await provider.open({
         name: "mao-authored-" + randomUuid(), image, network: "none", workdir: codePath,
+        ...(connection ? { env: connection.env, tcpForward: connection.tcpForward } : {}),
         cpus: 1, memoryMb: 256, pids: 32, tmpMb: 16, command: ["sleep", "180"],
         mounts: [
           { source: prepared.directory, target: codePath, readonly: true },
@@ -210,6 +250,7 @@ export class AuthoredMachineRuntime {
       });
       const stdout = join(root, "stdout");
       const stderr = join(root, "stderr");
+      await beforeExecute?.();
       const execution = await sandbox.exec([
         "/bin/sh", "-c", 'exec bun --no-env-file run /mao/machine-input/run.ts >/tmp/mao-machine-stdout 2>/tmp/mao-machine-stderr',
       ], { timeoutMs: 30_000, stdout, stderr });

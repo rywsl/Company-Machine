@@ -20,6 +20,7 @@ import type {
 } from "../types";
 import { AskForemanButton } from "./ReferenceChipBar";
 import { BrowserSettings } from "./BrowserWorkbench";
+import { MachineGatewaySettings } from "./MachineGatewaySettings";
 import { t, type Locale } from "../i18n";
 
 const STATUS_LABELS: Record<string, string> = {
@@ -350,6 +351,7 @@ export function SettingsPage({
         <div className="compose-actions" />
       </div>
       <section className="panel shared-settings-card"><BrowserSettings /></section>
+      <MachineGatewaySettings expanded={initialSection === "machine-gateway"} />
       <section className="panel shared-settings-card">
         <div className="panel-head"><div><span className="eyebrow">Language</span><h2>{t(locale, "settings")}</h2></div></div>
         <div className="config-grid">

@@ -1,0 +1,75 @@
+# Web Machine 网关部署
+
+在设置页的 **Machine 应用网关** 设置共享应用端口。每台 Machine 有子路径、可选的独立对外端口和管理端挂载开关。入口和资源权限由 Foreman 审批。发布就绪后，设置页列出当前地址。
+
+例如，管理端为 3000、共享端口为 8080，Machine 子路径为 /orders，独立端口为 9101 时，三个入口分别为 http://127.0.0.1:3000/orders/、http://127.0.0.1:8080/orders/ 和 http://127.0.0.1:9101/。本机 Bun 网关直接监听这些端口。
+
+## 应用页面和 API
+
+将容器内 HTTP 服务绑定到 0.0.0.0 并在 machine.web.json 中填写 internalPort。浏览器在每台 Machine 的独立来源加载应用，因此可从 / 引用脚本、样式和 API。打开管理站或共享网关上的深层链接时，浏览器地址保留原子路径，应用收到移除入口前缀后的路径和查询串。独立端口上的浏览器页面直接跳转到该 Machine 的浏览器来源。独立来源在本机形如 http://m-〈Machine 标识的摘要〉.localhost:3000。
+
+直接通过共享路径调用 API 时，服务可从 X-Forwarded-Prefix、X-Forwarded-Host 和 X-Forwarded-Proto 读取入口信息。管理站和共享路径只放行安全内容类型的直接响应，其他内容作为附件提供。可在应用的独立来源获取可执行页面和应用自管的 Cookie。网关支持 HTTP 流式请求和响应、SSE 及 WebSocket。
+
+Machine 自管凭据时，在管理站和共享路径的程序请求中使用 X-Machine-Authorization，例如值为 Bearer 加 Machine 自己签发的凭据。网关将此字段作为应用的 Authorization。专属浏览器来源支持应用的普通 Authorization 和 Cookie。
+
+选择平台专用凭据时，在设置页生成凭据交给访客。浏览器首次进入会显示凭据表单。程序客户端发送 Authorization: Bearer 或 X-Machine-Token。更换凭据立即结束旧会话并使旧凭据失效。
+
+## 生产环境使用 Nginx
+
+将控制面与应用监听绑定到回环地址。配置管理域名、共享入口和每台 Machine 的浏览器来源。通配应用域名应位于独立站点，并为相应域名配置 DNS 和 TLS 证书。应用站点包含互不信任的 Machine 时，请选用具有公共后缀隔离的应用域，便于浏览器分别限制各站点的 Domain Cookie 和存储。
+
+~~~text
+HOST=127.0.0.1
+MAO_MACHINE_MANAGEMENT_ORIGIN=https://work.example.com
+MAO_MACHINE_APPS_ORIGIN=https://apps.example.net
+MAO_MACHINE_ORIGIN_TEMPLATE=https://{machine}.apps.example.net
+~~~
+
+在 Nginx 的 http 块中配置如下。把 8080 调整为设置中的共享应用端口。通过 Nginx 暴露独立端口时，沿用应用 server 的域名、TLS、Host 和代理设置，在对外 IP 上监听已批准的端口并访问同端口的 Bun 回环监听。管理站的认证配置由控制面维护。
+
+~~~nginx
+map $http_upgrade $machine_connection {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    listen 443 ssl;
+    server_name work.example.com;
+    ssl_certificate     /etc/nginx/tls/work.pem;
+    ssl_certificate_key /etc/nginx/tls/work.key;
+
+    location / {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $machine_connection;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 3600s;
+    }
+}
+
+server {
+    listen 443 ssl;
+    server_name apps.example.net *.apps.example.net;
+    ssl_certificate     /etc/nginx/tls/apps.pem;
+    ssl_certificate_key /etc/nginx/tls/apps.key;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $machine_connection;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 3600s;
+    }
+}
+~~~
+
+网关会拒绝冲突的设置并保留原监听。设置新的共享端口时，同时调整 Nginx 的对应 upstream。可用 nginx -t 检查部署配置，再重载 Nginx。
+
+启动时发现原共享端口已被占用，管理站继续提供设置页，显示当前待绑定端口和失败原因。网关最多间隔 60 秒重试。应用恢复前，已批准的路径返回 HTTP 503。

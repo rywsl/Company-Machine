@@ -1,0 +1,593 @@
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { viewerWebSocket, type UpgradeServer, type ViewerSocket } from "./browser-socket";
+import { SystemClock, type Clock } from "./legacy/foundation";
+import { vaultRandomBytes } from "./vault";
+
+export type MachineGatewayRoute = {
+  machineId: string;
+  name: string;
+  path: string;
+  onManagementPort: boolean;
+  port?: number;
+  access: "machine" | "token";
+  upstreamPort?: number;
+  tokenDigest?: string;
+};
+
+export type MachineGatewayConfig = { sharedPort?: number; routes: readonly MachineGatewayRoute[] };
+type MachineGatewayOptions = {
+  hostname?: string;
+  managementPort?: number;
+  managementOrigin?: string;
+  applicationOrigin?: string;
+  isolatedOriginTemplate?: string;
+  clock?: Clock;
+};
+type GatewayServer = UpgradeServer & { timeout(request: Request, seconds: number): void };
+type ActiveRoute = MachineGatewayRoute & { browserLabel: string; retired: AbortController };
+type Listener = { stop(closeActiveConnections?: boolean): Promise<void> };
+type Match = { matched: false } | { matched: true; response?: Response };
+type Exposure = "management" | "shared" | "independent";
+
+const accessPath = "/.mao-machine/access";
+const sessionCookie = "__Host-mao-machine";
+const secureTransport = (origin: URL) => origin.protocol === "https:" || origin.hostname.endsWith(".localhost");
+const loopbackHosts = new Set(["localhost", "127.0.0.1", "[::1]"]);
+const managementPaths = /^\/(?:api|assets|static|_mao|health|healthz|favicon(?:\.ico)?|robots\.txt|manifest(?:\.json|\.webmanifest)?|\.well-known)(?:\/|$)/i;
+const hopHeaders = ["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade"];
+const safeApiTypes = /^(?:application\/(?:[a-z0-9._+-]+\+)?json|text\/(?:plain|csv|event-stream)|image\/(?:avif|gif|jpeg|png|webp)|audio\/[\w.+-]+|video\/[\w.+-]+)$/i;
+const appHostLabel = /^m-[a-f0-9]{32}$/;
+const wsProtocol = /^[!#$%&'*+\-.^_`|~0-9a-zA-Z]+$/;
+const renderable = "sandbox; default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+const bodyless = new Set([204, 205, 304]);
+
+const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
+
+export function machineBrowserLabel(machineId: string): string {
+  return "m-" + sha256(machineId).slice(0, 32);
+}
+
+export function normalizeMachineGatewayPath(path: string): string {
+  if (typeof path !== "string" || path.length > 160 || !/^\/[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_.-]+)*\/?$/.test(path)
+    || path.split("/").some(part => part === "." || part === "..") || managementPaths.test(path)) {
+    throw new Error("Machine 子路径无效或使用了管理站保留路径");
+  }
+  return path.endsWith("/") ? path : path + "/";
+}
+
+function requirePort(value: number): void {
+  if (!Number.isInteger(value) || value < 1 || value > 65535) throw new Error("Machine 网关端口无效");
+}
+
+function configuredOrigin(value?: string): URL | undefined {
+  if (!value) return undefined;
+  const url = new URL(value);
+  if (!["https:", "http:"].includes(url.protocol) || url.username || url.password || url.pathname !== "/" || url.search || url.hash) {
+    throw new Error("Machine 网关来源必须为 HTTP 来源地址");
+  }
+  return url;
+}
+
+function stripHopHeaders(headers: Headers): void {
+  for (const name of (headers.get("connection") ?? "").split(",")) {
+    const field = name.trim();
+    if (/^[\w-]+$/.test(field)) headers.delete(field);
+  }
+  for (const name of hopHeaders) headers.delete(name);
+}
+
+function requestHeaders(request: Request, origin: URL, prefix: string, isolated: boolean, access: ActiveRoute["access"]): Headers {
+  const headers = new Headers(request.headers);
+  stripHopHeaders(headers);
+  for (const key of Array.from(headers.keys())) {
+    if (/^(?:x-forwarded-|sec-websocket-|sec-fetch-|x-mao-|x-machine-(?:token|authorization)$)/i.test(key)) headers.delete(key);
+  }
+  headers.delete("forwarded");
+  headers.delete("host");
+  if (!isolated || access === "token") headers.delete("authorization");
+  const machineAuthorization = request.headers.get("x-machine-authorization");
+  if (!isolated && access === "machine" && machineAuthorization) headers.set("authorization", machineAuthorization);
+  if (!isolated) headers.delete("referer");
+  const cookies = isolated ? (headers.get("cookie") ?? "").split(";").map(cookie => cookie.trim())
+    .filter(cookie => cookie && !cookie.startsWith(sessionCookie + "=")) : [];
+  if (cookies.length) headers.set("cookie", cookies.join("; "));
+  else headers.delete("cookie");
+  headers.set("x-forwarded-host", origin.host);
+  headers.set("x-forwarded-proto", origin.protocol.slice(0, -1));
+  if (prefix) headers.set("x-forwarded-prefix", prefix);
+  return headers;
+}
+
+function redirect(location: string, target: URL, prefix: string, origin: URL): string | undefined {
+  try {
+    const url = new URL(location, target);
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) return;
+    if (url.origin === target.origin) return origin.origin + prefix + url.pathname + url.search + url.hash;
+    if (url.origin === origin.origin && prefix && url.pathname !== prefix && !url.pathname.startsWith(prefix + "/")) {
+      return origin.origin + prefix + url.pathname + url.search + url.hash;
+    }
+    return url.href;
+  } catch { return; }
+}
+
+function responseHeaders(response: Response, target: URL, origin: URL, prefix: string, isolated: boolean): Headers {
+  const upstream = new Headers(response.headers);
+  stripHopHeaders(upstream);
+  const location = upstream.get("location");
+  let headers = upstream;
+  if (isolated) {
+    const cookies = upstream.getSetCookie();
+    headers.delete("set-cookie");
+    for (const cookie of cookies) {
+      const [pair, ...attributes] = cookie.split(";");
+      if (!pair.trim().startsWith(sessionCookie + "=")) {
+        headers.append("set-cookie", [pair, ...attributes.filter(attribute => !/^\s*domain\s*=/i.test(attribute))].join(";"));
+      }
+    }
+  } else {
+    headers = new Headers();
+    for (const key of ["content-type", "content-disposition", "content-encoding", "content-range", "accept-ranges", "retry-after", "content-language"]) {
+      const value = upstream.get(key);
+      if (value !== null) headers.set(key, value);
+    }
+    const type = headers.get("content-type")?.split(";", 1)[0].trim() ?? "";
+    if (!safeApiTypes.test(type) || /\battachment\b/i.test(headers.get("content-disposition") ?? "")) {
+      if (!safeApiTypes.test(type)) headers.set("content-type", "application/octet-stream");
+      const disposition = headers.get("content-disposition");
+      headers.set("content-disposition", disposition?.replace(/^[^;]*/, "attachment") ?? "attachment");
+    }
+    headers.set("content-security-policy", renderable);
+    headers.set("cache-control", "no-store");
+    headers.set("referrer-policy", "no-referrer");
+  }
+  headers.delete("clear-site-data");
+  headers.delete("alt-svc");
+  headers.delete("refresh");
+  headers.delete("content-length");
+  headers.set("x-content-type-options", "nosniff");
+  if (location !== null) {
+    headers.delete("location");
+    const safe = redirect(location, target, prefix, origin);
+    if (safe) headers.set("location", safe);
+  }
+  return headers;
+}
+
+function isDocument(request: Request): boolean {
+  return (request.method === "GET" || request.method === "HEAD") &&
+    (request.headers.get("sec-fetch-mode") === "navigate" ||
+      (!request.headers.has("sec-fetch-dest") && /\b(?:text\/html|application\/xhtml\+xml)\b/i.test(request.headers.get("accept") ?? "")));
+}
+
+const escapeHtml = (value: string) => value.replace(/[<>&"']/g, character => ({
+  "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;", "'": "&#39;",
+})[character]!);
+
+function html(request: Request, title: string, body: string, policy: string, status = 200): Response {
+  return new Response(request.method === "HEAD" ? null : '<!doctype html><html lang="zh-CN"><meta charset="utf-8">' +
+    '<meta name="viewport" content="width=device-width,initial-scale=1"><title>' + escapeHtml(title) + "</title>" + body + "</html>", {
+    status,
+    headers: {
+      "content-type": "text/html; charset=utf-8", "content-security-policy": policy, "cache-control": "no-store",
+      "x-content-type-options": "nosniff", "referrer-policy": "no-referrer",
+    },
+  });
+}
+
+function wrappedApplication(request: Request, name: string, source: URL): Response {
+  return html(request, name, '<style>html,body,iframe{box-sizing:border-box;width:100%;height:100%;margin:0;border:0;display:block}</style>' +
+    '<iframe title="' + escapeHtml(name) + '" src="' + escapeHtml(source.href) + '" referrerpolicy="no-referrer" ' +
+    'sandbox="allow-same-origin allow-scripts allow-forms allow-downloads allow-modals allow-popups" allow="fullscreen"></iframe>',
+  "default-src 'none'; base-uri 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; frame-src " + source.origin);
+}
+
+function localPath(value: unknown, origin: URL): string {
+  if (typeof value === "string" && value.startsWith("/") && !/^\/[\\/]/.test(value)) {
+    const path = new URL(value, origin);
+    if (path.origin === origin.origin && path.pathname !== accessPath) return path.pathname + path.search;
+  }
+  return "/";
+}
+
+function tokenPage(request: Request, route: ActiveRoute, origin: URL, returnPath: string, failed = false): Response {
+  const text = failed ? "访问凭据无效" : "输入此 Machine 的访问凭据";
+  return html(request, route.name, '<style>body{font:16px system-ui;max-width:28rem;margin:18vh auto;padding:0 1rem}' +
+    'form{display:grid;gap:.8rem}input,button{font:inherit;padding:.6rem}</style><h1>' + escapeHtml(route.name) + "</h1>" +
+    '<form method="post" action="' + accessPath + '"><label for="token">' + text + "</label>" +
+    '<input id="token" name="token" type="password" autocomplete="current-password" required maxlength="128">' +
+    '<input name="return" type="hidden" value="' + escapeHtml(returnPath) + '"><button>访问</button></form>',
+  "default-src 'none'; base-uri 'none'; style-src 'unsafe-inline'; form-action " + origin.origin, 401);
+}
+
+function tokenMatches(expected: string | undefined, value: string | null): boolean {
+  return Boolean(expected && value && value.length <= 128 && timingSafeEqual(Buffer.from(expected, "hex"), Buffer.from(sha256(value), "hex")));
+}
+
+class MachineSocketProxy {
+  private downstream?: ViewerSocket;
+  private queue: Array<string | Uint8Array> = [];
+  private queued = 0;
+  private closed = false;
+
+  private constructor(private upstream: WebSocket, private retired: AbortSignal) {
+    upstream.binaryType = "arraybuffer";
+    upstream.addEventListener("message", event => {
+      const data: string | Uint8Array = typeof event.data === "string" ? event.data : new Uint8Array(event.data);
+      if (this.downstream) this.forward(data);
+      else {
+        this.queued += typeof data === "string" ? Buffer.byteLength(data) : data.byteLength;
+        if (this.queued <= 1024 * 1024 && this.queue.length < 256) this.queue.push(data);
+        else this.close();
+      }
+    });
+    upstream.addEventListener("close", event => this.closeDownstream(event.code === 1000 ? 1000 : 1011));
+    upstream.addEventListener("error", () => this.closeDownstream(1011));
+    retired.addEventListener("abort", this.revoke, { once: true });
+  }
+
+  static async connect(target: URL, headers: Headers, protocols: string[], retired: AbortSignal) {
+    target.protocol = "ws:";
+    const Socket = WebSocket as unknown as new (url: string, options: { headers: Record<string, string>; protocols: string[] }) => WebSocket;
+    const upstream = new Socket(target.href, { headers: Object.fromEntries(headers), protocols });
+    const proxy = new MachineSocketProxy(upstream, retired);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const abort = () => reject(new Error("Machine WebSocket 未建立"));
+        const deadline = AbortSignal.any([retired, AbortSignal.timeout(5000)]);
+        upstream.addEventListener("open", () => { deadline.removeEventListener("abort", abort); resolve(); }, { once: true });
+        upstream.addEventListener("close", abort, { once: true });
+        upstream.addEventListener("error", abort, { once: true });
+        deadline.addEventListener("abort", abort, { once: true });
+        if (deadline.aborted) abort();
+      });
+      if (proxy.closed || retired.aborted) throw new Error("Machine WebSocket 已关闭");
+      return proxy;
+    } catch (error) {
+      proxy.close();
+      throw error;
+    }
+  }
+
+  get protocol() { return this.upstream.protocol; }
+  private readonly revoke = () => { this.closeDownstream(1008); this.close(); };
+
+  open(socket: ViewerSocket) {
+    if (this.closed) return socket.close(1011);
+    this.downstream = socket;
+    for (const message of this.queue) this.forward(message);
+    this.queue = [];
+  }
+
+  private forward(message: string | Uint8Array) {
+    const socket = this.downstream;
+    if (socket && (socket.getBufferedAmount() > 4 * 1024 * 1024 || socket.send(message) === 0)) this.revoke();
+  }
+
+  receive(message: string | Uint8Array) {
+    if (this.upstream.readyState !== WebSocket.OPEN || this.upstream.bufferedAmount > 4 * 1024 * 1024) return this.revoke();
+    this.upstream.send(message);
+  }
+
+  refresh() {}
+
+  private closeDownstream(code: number) {
+    this.closed = true;
+    this.downstream?.close(code);
+  }
+
+  close() {
+    this.closed = true;
+    this.retired.removeEventListener("abort", this.revoke);
+    this.downstream = undefined;
+    this.queue = [];
+    this.upstream.close();
+  }
+}
+
+export class MachineWebGateway {
+  private managementPort?: number;
+  private sharedPort?: number;
+  private routes = new Map<string, ActiveRoute>();
+  private labels = new Map<string, ActiveRoute>();
+  private listeners = new Map<number, Listener>();
+  private ports = new Map<number, ActiveRoute>();
+  private pending?: () => void;
+  private readonly sessionKey = vaultRandomBytes(32);
+  private readonly clock: Clock;
+  private readonly managementOrigin?: URL;
+  private readonly applicationOrigin?: URL;
+  private readonly isolatedOrigin?: URL;
+
+  constructor(private readonly options: MachineGatewayOptions = {}) {
+    this.clock = options.clock ?? new SystemClock();
+    this.managementPort = options.managementPort || undefined;
+    this.managementOrigin = configuredOrigin(options.managementOrigin ?? process.env.MAO_MACHINE_MANAGEMENT_ORIGIN);
+    this.applicationOrigin = configuredOrigin(options.applicationOrigin ?? process.env.MAO_MACHINE_APPS_ORIGIN);
+    const template = options.isolatedOriginTemplate ?? process.env.MAO_MACHINE_ORIGIN_TEMPLATE;
+    if (template) {
+      const marker = machineBrowserLabel("origin-template");
+      const origin = configuredOrigin(template.replace("{machine}", marker));
+      if (!origin || !origin.hostname.startsWith(marker + ".") || origin.protocol !== "https:"
+        || this.managementOrigin?.hostname.endsWith(origin.hostname.slice(marker.length))
+        || this.applicationOrigin?.hostname.endsWith(origin.hostname.slice(marker.length))) {
+        throw new Error("Machine 隔离来源须使用独立域名和 HTTPS，主机名第一段为 {machine}");
+      }
+      this.isolatedOrigin = origin;
+    }
+  }
+
+  setManagementPort(port: number): void {
+    requirePort(port);
+    if (this.listeners.has(port)) throw new Error("Machine 网关端口与管理端口冲突");
+    this.managementPort = port;
+  }
+
+  prepare(config: MachineGatewayConfig): { activate(): void; discard(): void } {
+    if (this.pending) throw new Error("Machine 网关配置正在更新");
+    const nextPorts = new Map<number, ActiveRoute>();
+    const nextRoutes = new Map<string, ActiveRoute>();
+    const nextLabels = new Map<string, ActiveRoute>();
+    const nextPaths = new Set<string>();
+    const desired = new Set<number>();
+    const reserve = (value: number) => {
+      requirePort(value);
+      if (value === this.managementPort || desired.has(value)) throw new Error("Machine 网关端口冲突");
+      desired.add(value);
+    };
+    if (config.sharedPort !== undefined) reserve(config.sharedPort);
+    for (const route of config.routes) {
+      const path = normalizeMachineGatewayPath(route.path);
+      if (nextRoutes.has(route.machineId) || [...nextPaths].some(existing => path.startsWith(existing) || existing.startsWith(path))) {
+        throw new Error("Machine 网关子路径冲突");
+      }
+      if (route.port !== undefined) reserve(route.port);
+      if (route.upstreamPort !== undefined) {
+        requirePort(route.upstreamPort);
+        if (route.upstreamPort === this.managementPort || route.upstreamPort === route.port) throw new Error("Machine 上游端口冲突");
+      }
+      if (route.access !== "machine" && route.access !== "token") throw new Error("Machine 网关鉴权模式无效");
+      if (route.tokenDigest !== undefined && !/^[0-9a-f]{64}$/.test(route.tokenDigest)) throw new Error("Machine 访问凭据无效");
+      const old = this.routes.get(route.machineId);
+      const same = old && this.sharedPort === config.sharedPort && old.path === path && old.onManagementPort === route.onManagementPort
+        && old.port === route.port && old.upstreamPort === route.upstreamPort && old.access === route.access && old.tokenDigest === route.tokenDigest;
+      const active = { ...route, path, browserLabel: machineBrowserLabel(route.machineId), retired: same ? old.retired : new AbortController() };
+      nextRoutes.set(route.machineId, active);
+      nextLabels.set(active.browserLabel, active);
+      nextPaths.add(path);
+      if (route.port !== undefined) nextPorts.set(route.port, active);
+    }
+    for (const route of nextRoutes.values()) {
+      if (route.upstreamPort !== undefined && desired.has(route.upstreamPort)) throw new Error("Machine 上游端口冲突");
+    }
+    const nextListeners = new Map<number, Listener>();
+    const created: Listener[] = [];
+    let finished = false;
+    const discard = () => {
+      if (finished) return;
+      finished = true;
+      this.pending = undefined;
+      for (const listener of created) void listener.stop(true);
+    };
+    this.pending = discard;
+    try {
+      for (const port of desired) {
+        const existing = this.listeners.get(port);
+        const listener = existing ?? Bun.serve({
+          port, hostname: this.options.hostname ?? "127.0.0.1", websocket: viewerWebSocket,
+          fetch: (request, server) => this.handleApplication(request, server, port),
+        });
+        if (!existing) created.push(listener);
+        nextListeners.set(port, listener);
+      }
+    } catch {
+      discard();
+      throw new Error("Machine 网关端口绑定失败");
+    }
+    return {
+      discard,
+      activate: () => {
+        if (finished) return;
+        finished = true;
+        this.pending = undefined;
+        for (const [id, previous] of this.routes) {
+          if (nextRoutes.get(id)?.retired !== previous.retired) previous.retired.abort();
+        }
+        for (const [port, listener] of this.listeners) {
+          if (!nextListeners.has(port)) void listener.stop(true);
+        }
+        this.routes = nextRoutes;
+        this.labels = nextLabels;
+        this.ports = nextPorts;
+        this.sharedPort = config.sharedPort;
+        this.listeners = nextListeners;
+      },
+    };
+  }
+
+  replace(config: MachineGatewayConfig): void {
+    this.prepare(config).activate();
+  }
+
+  close(): void {
+    this.pending?.();
+    for (const route of this.routes.values()) route.retired.abort();
+    for (const listener of this.listeners.values()) void listener.stop(true);
+    this.routes.clear();
+    this.ports.clear();
+    this.labels.clear();
+    this.listeners.clear();
+    this.sharedPort = undefined;
+  }
+
+  async handleManagement(request: Request, server: GatewayServer): Promise<Match> {
+    const url = new URL(request.url);
+    const label = this.isolationLabel(url.hostname);
+    if (label) {
+      const route = this.labels.get(label);
+      return { matched: true, response: await this.isolatedRoute(request, server, url, route?.onManagementPort ? route : undefined) };
+    }
+    if (this.crossesManagementBoundary(request, url)) {
+      return { matched: true, response: new Response(null, { status: 403 }) };
+    }
+    const route = [...this.routes.values()].find(candidate => candidate.onManagementPort &&
+      (url.pathname === candidate.path.slice(0, -1) || url.pathname.startsWith(candidate.path)));
+    if (!route) return { matched: false };
+    return { matched: true, response: await this.expose(request, server, url, route, "management", this.managementPort) };
+  }
+
+  private async handleApplication(request: Request, server: GatewayServer, port: number): Promise<Response | undefined> {
+    const url = new URL(request.url);
+    const independent = this.ports.get(port);
+    const label = this.isolationLabel(url.hostname);
+    if (label) {
+      const route = this.labels.get(label);
+      if (independent) return await this.isolatedRoute(request, server, url, independent === route ? route : undefined, port);
+      return await this.isolatedRoute(request, server, url, port === this.sharedPort ? route : undefined);
+    }
+    if (independent) return await this.expose(request, server, url, independent, "independent", port);
+    if (port !== this.sharedPort) return new Response(null, { status: 503 });
+    const route = [...this.routes.values()].find(candidate => url.pathname === candidate.path.slice(0, -1) || url.pathname.startsWith(candidate.path));
+    return route ? await this.expose(request, server, url, route, "shared", port) : new Response(null, { status: 404 });
+  }
+
+  private isolationLabel(host: string): string | undefined {
+    const dot = host.indexOf(".");
+    if (dot < 0) return undefined;
+    const label = host.slice(0, dot);
+    const domain = host.slice(dot);
+    if (appHostLabel.test(label) && (domain === ".localhost" || domain === this.isolatedOrigin?.hostname.slice(dot))) return label;
+  }
+
+  private crossesManagementBoundary(request: Request, url: URL): boolean {
+    for (const key of ["origin", "referer"]) {
+      const value = request.headers.get(key);
+      if (!value) continue;
+      try {
+        const source = new URL(value);
+        if (this.isolationLabel(source.hostname)) return true;
+        if (this.ports.has(Number(source.port)) && source.origin !== url.origin && loopbackHosts.has(source.hostname)) return true;
+      } catch { /* Ignore syntactically invalid metadata. */ }
+    }
+    const site = request.headers.get("sec-fetch-site");
+    if ((site === "cross-site" || site === "same-site") && this.routes.size > 0 && url.pathname.startsWith("/api/")) {
+      return !process.env.MAO_CORS_ORIGIN || request.headers.get("origin") !== process.env.MAO_CORS_ORIGIN;
+    }
+    return false;
+  }
+
+  private async isolatedRoute(request: Request, server: GatewayServer, url: URL, route?: ActiveRoute, independentPort?: number): Promise<Response | undefined> {
+    if (!route) return new Response(null, { status: 404 });
+    const expected = this.isolatedOrigin
+      ? this.isolatedOrigin.hostname.replace(/^[^.]+/, route.browserLabel)
+      : route.browserLabel + ".localhost";
+    if (url.hostname !== expected) return new Response(null, { status: 421 });
+    const origin = this.isolatedOrigin ? new URL(this.isolatedOrigin.origin) : new URL(url.origin);
+    origin.hostname = expected;
+    if (independentPort !== undefined) origin.port = String(independentPort);
+    if (url.host !== origin.host) return new Response(null, { status: 421 });
+    return await this.proxy(request, server, route, url.pathname, origin, "", true);
+  }
+
+  private async expose(request: Request, server: GatewayServer, url: URL, route: ActiveRoute, exposure: Exposure, port?: number) {
+    const configured = exposure === "management" ? this.managementOrigin : this.applicationOrigin;
+    const origin = new URL(configured?.origin ?? url.origin);
+    if (configured && exposure === "independent" && port !== undefined) origin.port = String(port);
+    if (!(configured ? url.host === origin.host : loopbackHosts.has(url.hostname))) return new Response(null, { status: 421 });
+    const prefix = exposure === "independent" ? "" : route.path.slice(0, -1);
+    const path = url.pathname.slice(prefix.length) || "/";
+    if (isDocument(request)) {
+      if (!route.upstreamPort) return new Response("Machine 服务尚未就绪", { status: 503 });
+      if (!this.isolatedOrigin && !loopbackHosts.has(url.hostname)) return new Response("Machine 隔离来源尚未配置", { status: 503 });
+      const source = this.isolatedOrigin ? new URL(this.isolatedOrigin.origin) : new URL("http://localhost");
+      source.hostname = this.isolatedOrigin ? this.isolatedOrigin.hostname.replace(/^[^.]+/, route.browserLabel) : route.browserLabel + ".localhost";
+      if (port && (!this.isolatedOrigin || exposure === "independent")) source.port = String(port);
+      source.pathname = path;
+      source.search = url.search;
+      if (exposure === "independent") return new Response(null, { status: 307, headers: { location: source.href, "cache-control": "no-store" } });
+      return wrappedApplication(request, route.name, source);
+    }
+    const destination = request.headers.get("sec-fetch-dest");
+    if (destination && !["empty", "image", "audio", "video"].includes(destination)) return new Response(null, { status: 403 });
+    return await this.proxy(request, server, route, path, origin, prefix, false);
+  }
+
+  private cookieSignature(route: ActiveRoute, until: string): string {
+    return createHmac("sha256", this.sessionKey).update(JSON.stringify([route.machineId, route.tokenDigest, until])).digest("hex");
+  }
+
+  private session(request: Request, route: ActiveRoute): boolean {
+    if (!route.tokenDigest) return false;
+    const cookie = (request.headers.get("cookie") ?? "").split(";").map(value => value.trim())
+      .find(value => value.startsWith(sessionCookie + "="));
+    const [until, signature] = (cookie?.slice(sessionCookie.length + 1) ?? "").split(".");
+    if (!/^\d{13}$/.test(until) || Number(until) <= this.clock.now().getTime() || !/^[0-9a-f]{64}$/.test(signature ?? "")) return false;
+    return timingSafeEqual(Buffer.from(this.cookieSignature(route, until), "hex"), Buffer.from(signature, "hex"));
+  }
+
+  private async issueSession(request: Request, route: ActiveRoute, origin: URL): Promise<Response> {
+    if (request.method !== "POST") return new Response(null, { status: 405, headers: { allow: "POST" } });
+    if (request.headers.get("origin") !== origin.origin || !secureTransport(origin)) return new Response(null, { status: 403 });
+    if (!/^application\/x-www-form-urlencoded(?:;|$)/i.test(request.headers.get("content-type") ?? "")) return new Response(null, { status: 415 });
+    const reader = request.body?.getReader();
+    if (!reader) return new Response(null, { status: 400 });
+    let size = 0;
+    let body = "";
+    const decoder = new TextDecoder();
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > 4096) { await reader.cancel(); return new Response(null, { status: 413 }); }
+      body += decoder.decode(value, { stream: true });
+    }
+    const fields = new URLSearchParams(body + decoder.decode());
+    const returnPath = localPath(fields.get("return"), origin);
+    if (!tokenMatches(route.tokenDigest, fields.get("token"))) return tokenPage(request, route, origin, returnPath, true);
+    const seconds = 8 * 60 * 60;
+    const until = String(this.clock.now().getTime() + seconds * 1000);
+    const cookie = sessionCookie + "=" + until + "." + this.cookieSignature(route, until) +
+      "; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=" + seconds;
+    return new Response(null, { status: 303, headers: { location: returnPath, "set-cookie": cookie, "cache-control": "no-store" } });
+  }
+
+  private async proxy(request: Request, server: GatewayServer, route: ActiveRoute, path: string, origin: URL, prefix: string, isolated: boolean) {
+    if (!route.upstreamPort || route.retired.signal.aborted) return new Response("Machine 服务尚未就绪", { status: 503 });
+    if (route.access === "token") {
+      if (isolated && path === accessPath) return await this.issueSession(request, route, origin);
+      const token = request.headers.get("x-machine-token") ?? request.headers.get("authorization")?.match(/^Bearer ([^\s]+)$/i)?.[1] ?? null;
+      if (!tokenMatches(route.tokenDigest, token) && !(isolated && this.session(request, route))) {
+        if (isolated && isDocument(request)) return tokenPage(request, route, origin, path + new URL(request.url).search);
+        return new Response("需要此 Machine 的访问凭据", {
+          status: 401, headers: { "www-authenticate": "Bearer", "cache-control": "no-store" },
+        });
+      }
+    }
+    const target = new URL("http://127.0.0.1:" + route.upstreamPort);
+    target.pathname = path;
+    target.search = new URL(request.url).search;
+    const headers = requestHeaders(request, origin, prefix, isolated, route.access);
+    if (request.headers.get("upgrade")?.toLowerCase() === "websocket") {
+      const browserOrigin = request.headers.get("origin");
+      if (!isolated && browserOrigin && browserOrigin !== origin.origin) return new Response(null, { status: 403 });
+      const protocols = (request.headers.get("sec-websocket-protocol") ?? "").split(",").map(value => value.trim()).filter(Boolean);
+      if (protocols.length > 32 || protocols.some(value => !wsProtocol.test(value))) return new Response(null, { status: 400 });
+      try {
+        const socket = await MachineSocketProxy.connect(target, headers, protocols, route.retired.signal);
+        if (server.upgrade(request, { data: { viewer: socket }, headers: socket.protocol ? { "sec-websocket-protocol": socket.protocol } : {} })) return;
+        socket.close();
+        return new Response(null, { status: 400 });
+      } catch { return new Response("Machine WebSocket 连接失败", { status: 502 }); }
+    }
+    server.timeout(request, 0);
+    const options = {
+      headers, method: request.method, body: request.body, redirect: "manual" as const, decompress: false,
+      signal: AbortSignal.any([request.signal, route.retired.signal]), proxy: "",
+    };
+    try {
+      const upstream = await fetch(target.href, options);
+      return new Response(request.method === "HEAD" || bodyless.has(upstream.status) ? null : upstream.body, {
+        status: upstream.status, headers: responseHeaders(upstream, target, origin, prefix, isolated),
+      });
+    } catch { return new Response("Machine 上游服务不可用", { status: 502 }); }
+  }
+}

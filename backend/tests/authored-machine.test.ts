@@ -17,6 +17,9 @@ import type { BusinessUnit, Project } from "../src/models";
 import { prepareProjectSources, type PrepareProjectSources } from "../src/project-source-mounts";
 import { operatorMachines } from "../src/operator-machines";
 import { openOperatorMailbox, writePlatformContract, type OperatorMailbox } from "../src/platform-contract";
+import { inlineResourceConnection } from "../src/external-resource-types";
+import { MachinePostgres, managedMachinePostgresSettings } from "../src/machine-postgres";
+import { randomBytes } from "node:crypto";
 
 const now = "2026-01-02T00:00:00.000Z";
 const ref = "cas://sha256:" + "a".repeat(64);
@@ -174,6 +177,79 @@ test("authored Machine pins an archived source and commits shared state and idem
     files.close();
   }
 });
+
+test("a database call with uncertain output does not execute the same input again", async () => {
+  const files = await sourceDirectory();
+  const store = new SqliteStore(":memory:", ":memory:");
+  const pgMachine = { ...machine, metadata: { authoredMachine: { ...machine.metadata.authoredMachine as object, usesPostgres: true } } };
+  const database = { mode: "managed", resourceId: "orders" } as const;
+  let runs = 0;
+  let granted = true;
+  const service = { connect: async () => ({ env: { DATABASE_URL: "postgres://fixture" }, close: async () => {} }) } as unknown as MachinePostgres;
+  const runtime = new AuthoredMachineRuntime({
+    provider: () => ({ ...fixtureProvider(async () => { runs++; throw new Error("connection lost after write"); }), supportsTcpForward: () => true }),
+    state: syncAuthoredMachineState(store.db), prepareSources: files.prepare,
+    postgres: { service, grant: () => granted ? database : undefined },
+  });
+  try {
+    await seed(store.db);
+    const invokePg = (input: unknown, requestId = "write") => runtime.invoke({ machine: pgMachine, project, caller: caller("a"), input, requestId });
+    await expect(invokePg({})).rejects.toHaveProperty("code", "AUTHORED_MACHINE_DATABASE_OUTCOME_UNKNOWN");
+    await expect(invokePg({})).rejects.toHaveProperty("code", "AUTHORED_MACHINE_DATABASE_OUTCOME_UNKNOWN");
+    await expect(invokePg({ different: true })).rejects.toHaveProperty("code", "AUTHORED_MACHINE_CALL_CONFLICT");
+    granted = false;
+    await expect(invokePg({}, "after-revoke")).rejects.toHaveProperty("code", "MACHINE_POSTGRES_UNAVAILABLE");
+    expect(runs).toBe(1);
+  } finally { store.close(); files.close(); }
+});
+
+if (process.env.MAO_TEST_MACHINE_POSTGRES_DSN && process.env.MAO_TEST_MACHINE_POSTGRES_PODMAN === "1") {
+  test("a real authored Podman Machine writes PostgreSQL through its approved loopback port", { timeout: 120_000 }, async () => {
+    const files = await sourceDirectory();
+    const store = new SqliteStore(":memory:", ":memory:");
+    const pgMachine = { ...machine, metadata: { authoredMachine: { ...machine.metadata.authoredMachine as object, usesPostgres: true } } };
+    const grant = { mode: "managed", resourceId: "experience" } as const;
+    const scope = { businessSystemId: machine.businessSystemId, machineId: machine.id };
+    const dsn = process.env.MAO_TEST_MACHINE_POSTGRES_DSN!;
+    const env = { ...process.env, MAO_MACHINE_POSTGRES_ADMIN_DSN: dsn, MAO_MACHINE_POSTGRES_KEY: randomBytes(32).toString("base64") };
+    const service = new MachinePostgres({ root: files.path, env, store });
+    const provider = new PodmanProvider({ dockerhubMirror: process.env.MAO_TEST_DOCKERHUB_MIRROR });
+    const runtime = new AuthoredMachineRuntime({ provider: () => provider, state: syncAuthoredMachineState(store.db), prepareSources: files.prepare,
+      postgres: { service, grant: () => grant } });
+    const target = await managedMachinePostgresSettings({ root: files.path, env }, scope.businessSystemId, grant.resourceId);
+    const targetUrl = new URL(inlineResourceConnection(target!)!.dsn);
+    const admin = new Bun.SQL(dsn, { max: 1 });
+    try {
+      await Bun.write(join(files.path, "entry.ts"), `export default async ({ input }) => {
+        const database = new Bun.SQL(process.env.DATABASE_URL, { max: 1 });
+        try {
+          await database.unsafe("CREATE TABLE IF NOT EXISTS calls (id int GENERATED ALWAYS AS IDENTITY)");
+          await database.unsafe("INSERT INTO calls DEFAULT VALUES");
+          if (input.fail) throw Error("after external commit");
+          const [{total}] = await database.unsafe("SELECT count(*)::int AS total FROM calls");
+          return { output: { total } };
+        } finally { await database.close(); }
+      };`);
+      await seed(store.db);
+      const invokePg = (requestId: string, input: object) => runtime.invoke({ machine: pgMachine, project, caller: caller("a"), requestId, input });
+      expect(await invokePg("first", {})).toEqual({ total: 1 });
+      expect(await invokePg("first", {})).toEqual({ total: 1 });
+      await expect(invokePg("undetermined", { fail: true })).rejects.toHaveProperty("code", "AUTHORED_MACHINE_DATABASE_OUTCOME_UNKNOWN");
+      await expect(invokePg("undetermined", { fail: true })).rejects.toHaveProperty("code", "AUTHORED_MACHINE_DATABASE_OUTCOME_UNKNOWN");
+      expect(await invokePg("third", {})).toEqual({ total: 3 });
+    } finally {
+      await service.revoke(machine.id);
+      const db = targetUrl.pathname.slice(1);
+      if (/^mao_mdb_[0-9a-f]{36}$/.test(db) && /^mao_musr_[0-9a-f]{36}$/.test(targetUrl.username)) {
+        await admin.unsafe(`DROP DATABASE IF EXISTS ${db} WITH (FORCE)`);
+        await admin.unsafe(`DROP ROLE IF EXISTS ${targetUrl.username}`);
+      }
+      await admin.close();
+      store.close();
+      files.close();
+    }
+  });
+}
 
 test("async state commits reject an Operator superseded during Bun execution", async () => {
   const files = await sourceDirectory();

@@ -3,5 +3,8 @@ export function allowsManagementWrite(request: Request, configuredOrigin = proce
   const origin = request.headers.get("origin");
   if (origin === null) return request.headers.get("sec-fetch-site") !== "cross-site";
   if (origin === "null") return false;
-  return origin === new URL(request.url).origin || origin === configuredOrigin;
+  const target = new URL(request.url);
+  if (origin === target.origin || origin === configuredOrigin) return true;
+  const publicOrigin = process.env.MAO_MACHINE_MANAGEMENT_ORIGIN?.trim();
+  return Boolean(publicOrigin && publicOrigin === origin && new URL(origin).host === target.host);
 }

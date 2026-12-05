@@ -9,6 +9,8 @@ import { viewerWebSocket, workbenchSocketPath } from "./browser-socket";
 import { browserMailboxInbox } from "./foreman-mailbox";
 import { webStaticResponse } from "./web-static";
 import { allowsManagementWrite } from "./management-origin";
+import { MachineWebPlatform } from "./machine-web-platform";
+import { handleMachineWebApi, machineWebApiPath, managementActor } from "./machine-web-http";
 import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { AsyncBusinessStore, openAsyncBusinessStore, packageAcceptanceTrigger, type AsyncHarnessProfile, type RuntimeControlEffects } from "./async-db";
@@ -25,7 +27,6 @@ import { foremanContainerNetwork, harnessControlPlaneRoot, harnessEndpointEnv, h
 import { operatorBindingView, operatorContainerNetwork, parseDeveloperOperator, parseOperatorBinding } from "./operator-binding";
 import { ensureHarnessAdapter } from "./harness-adapters";
 import { missingArchiveBindings, rebindArchiveResources } from "./archive-workflow";
-import { MachineDevelopment } from "./machine-development";
 import { archiveReviewOperatorId } from "./archive-review";
 import { fileDownloadName, mediaTypeFromBytes, mediaTypeOf } from "./legacy/warehouse";
 
@@ -230,6 +231,7 @@ function publicAsyncProjectSource(source: any) {
 
 /** Promise-only production business control-plane boundary. */
 export interface AsyncBusinessApp {
+  readonly machineWeb: Promise<MachineWebPlatform>;
   readonly browserWorkbench: Promise<BrowserWorkbench>;
   readonly storage: AsyncStorageProviders;
   readonly store: Promise<AsyncBusinessStore>;
@@ -351,6 +353,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     runtimeClock = store.clock;
     return store;
   });
+  const machineWeb = storePromise.then(store => new MachineWebPlatform({root:asyncRoot,store,blob:storage.blob,
+    env:options.env,provider:() => runtime}));
   // The legacy repositories share the same provider pool as the business
   // store.  Initialize them after the business schema has completed so that
   // startup never races two independent schema writers on one connection
@@ -451,16 +455,9 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     const latest = await currentProfile();
     return latest?.image === image && latest.image_origin === "managed" ? latest : undefined;
   };
-  const dispatchersPromise: Promise<AsyncDispatchers> = Promise.all([storePromise, kernelPromise]).then(([store, kernel]) => options.dispatchers ?? createAsyncDispatchers({
-    machineDevelopment: new MachineDevelopment({ root: asyncRoot, blob: storage.blob, store,
-      notifyForeman: async (record, request) => {
-        const queued = await store.enqueueForemanTalk({ role: "system",
-          body: `请审查 Machine ${record.machineId} 的上线申请 ${request.id}。使用 machine.dev.status 查看申请和范围。`,
-          metadata: { business_system_id: record.businessSystemId, project_id: record.projectId, machine_id: record.machineId, machine_request_id: request.id } });
-        dispatch("foreman", queued.envelope.id, store, await dispatchersPromise);
-      },
-    }),
-    authoredMachines: new AuthoredMachineRuntime({ provider: () => runtime, prepareSources, state: asyncAuthoredMachineState(store.db), browser: new BrowserMachineRuntime(store.db, managedBrowser) }),
+  const dispatchersPromise: Promise<AsyncDispatchers> = Promise.all([storePromise, kernelPromise, machineWeb]).then(([store, kernel, web]) => options.dispatchers ?? createAsyncDispatchers({
+    machineDevelopment:web.development,
+    authoredMachines: new AuthoredMachineRuntime({ provider: () => runtime, prepareSources, state: asyncAuthoredMachineState(store.db), browser: new BrowserMachineRuntime(store.db, managedBrowser), postgres:web.callablePostgres }),
     store, cwd: options.cwd, spawn: options.spawn, acpSpawn: options.acpSpawn, deepSeekCheckpointRoot: asyncRoot,
     foremanWorkspaceRoot: join(asyncRoot, "foreman", "workspaces"),
     factoryRoot: asyncRoot,
@@ -738,6 +735,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (method === "GET" && url.pathname === "/healthz") return response({ ok: true });
         if (url.pathname.startsWith("/api/") && !publicIngress && !mailboxRequest && (!principal || !authorizedRequest(request))) {
           return response({ code: "AUTH_REQUIRED", message: "需要本地身份或 Bearer token" }, 401);
+        }
+        if (principal && !mailboxRequest && machineWebApiPath.test(url.pathname)) {
+          return handleMachineWebApi(request,await machineWeb,{role:principal.role,subject:managementActor(request,principal.role),
+            system:id => explicitSystemScope(principal,id)});
         }
         if (/^\/api\/async\/factory\/resources(?:\/(?:resolve|bind|revoke))?$/.test(url.pathname)) {
           if (!mailboxRequest && principal?.role !== "admin") return response({ code: "FORBIDDEN_ROLE" }, 403);
@@ -3156,7 +3157,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   };
 
   let closing: Promise<void> | undefined;
-  return { browserWorkbench, storage, store: storePromise, legacy: legacyPromise, fetch, recoverQueuedWork, shutdown: () => closing ??= (async () => {
+  return { machineWeb, browserWorkbench, storage, store: storePromise, legacy: legacyPromise, fetch, recoverQueuedWork, shutdown: () => closing ??= (async () => {
     stopped = true;
     eventStreams.abort();
     for (const controller of verificationJobs.values()) controller.abort();
@@ -3169,6 +3170,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     await Promise.allSettled([...activeDispatches.values(), ...activeFactoryContinuations.values()]);
     if (!options.browserOwner) await browserWorkbench.then(value => value.close());
     await deliveryPromise.then((value) => value.close());
+    await machineWeb.then(value => value.close());
     await storePromise.then((value) => value.close());
     await closeAsyncStorage(storage);
   })() };
@@ -3180,12 +3182,17 @@ export async function startAsyncServer(options: AsyncBusinessAppOptions & { port
   let draining = false;
   await Promise.all([app.store, app.legacy]);
   await app.recoverQueuedWork();
+  const web = await app.machineWeb;
+  let gatewayReady: Promise<void> = Promise.resolve();
   const server = Bun.serve({
     port: options.port ?? Number(process.env.PORT ?? 8787),
     hostname: options.hostname ?? process.env.HOST ?? "127.0.0.1",
     websocket: viewerWebSocket,
     async fetch(request, server) {
       if (draining) return new Response(null, {status:503, headers:{connection:"close"}});
+      await gatewayReady;
+      const proxied = await web.gateway.handleManagement(request,server);
+      if (proxied.matched) return proxied.response;
       const path = new URL(request.url).pathname;
       if (workbenchSocketPath.test(path)) return (await app.browserWorkbench).sockets.upgrade(request,server);
       if ((request.method === "GET" && (path === "/api/v1/events" || path === "/api/async/events" || browserStreamPath.test(path)))
@@ -3193,7 +3200,10 @@ export async function startAsyncServer(options: AsyncBusinessAppOptions & { port
       return app.fetch(request);
     },
   });
+  gatewayReady = web.attach(server.port);
+  try { await gatewayReady; } catch (error) { await server.stop(true); await app.shutdown(); throw error; }
   const polling = setInterval(() => {
+    void web.reconcile().catch(() => {});
     void app.recoverQueuedWork().catch((error) => {
       console.error("Async work recovery failed", redactError(error instanceof Error ? error.message : String(error)));
     });

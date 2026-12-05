@@ -182,6 +182,8 @@ Kiri 厂长验收必须在 Linux 进程中执行。验收前用 `MAO_CONTAINER_R
 | `backend/tests/machine-development.test.ts` | Machine Git 分支、签出、并发提交保留、发布与回滚审批、PostgreSQL 版本兼容声明、跨工厂业务包恢复及授权重置 |
 | `backend/tests/authored-machine.test.ts` | Bun Machine 固定源码快照、共享状态并发写入、防止过期工位提交、调用回执幂等和 Bundle 导入后两个无项目 Operator 通过邮箱客户端共享状态。设置 `MAO_TEST_AUTHORED_MACHINE_PODMAN=1` 让导入回归使用真实 Podman 容器执行 TS 入口 |
 | `backend/tests/browser-machine.test.ts` | 网页 Machine 同页交接、验证码暂停与原页恢复、pre/post dispatch pending 与回执、原 UnitRun/input、Agent 验证码动作边界、Session 验证码、回退与幂等。设置 `MAO_TEST_CHROME_EXECUTABLE` 时用真实 Chrome 走验证提示/点选解题/原调用恰好一次、入口第一步暂停、轮播不暂停和选择器变化回归 |
+| `backend/tests/machine-web-gateway.test.ts` | 真实 Bun HTTP 监听验证管理子路径、共享与独立端口、浏览器来源隔离、两类鉴权、TLS 前置 Host、端口重绑、流与 WebSocket。 |
+| `backend/tests/machine-web-runtime.test.ts` | 同步和异步管理入口、申请所属业务隔离。设置 `MAO_TEST_WEB_RUNTIME=1` 后以真实 OCI Containerfile 验证健康切换、失败保留旧服务、进程重启与 Git 版本回滚。 |
 | `backend/tests/browser-captcha.test.ts` | 验证码模式与轮播排除、推荐策略、扫描脱敏、截图坐标空间与局部 CAPTCHA 附件绑定 |
 | `backend/tests/browser-authorization.test.ts` | 浏览器验证页与可见登录标识、登录弹窗和后台恢复、OAuth PKCE 状态和授权码幂等、设备码退避及 Vault 凭据边界；配置 `MAO_TEST_CHROME` 后用真实 Chrome 验证整页登录跳转后延迟账号标记仍自动确认授权 |
 | `backend/tests/portable-sanitizer.test.ts` | 业务包提示词、嵌套配置、本地路径、URL 凭据和跨读取边界密钥的统一脱敏 |

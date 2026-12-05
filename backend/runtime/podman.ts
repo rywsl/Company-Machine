@@ -13,6 +13,7 @@ import type { startEgressForwarder } from "../src/legacy/egress-forwarder";
 import { egressRelayName, launchEgressRelay, type ContainerEgress } from "./egress-relay";
 import { spawnLoggedProcess, type LogPaths } from "./process-logs";
 import { resolveDockerHubImage } from "./dockerhub-mirror";
+import { machineBaseImage, openMachineServicePorts, removeMachineServicePorts, type MachineDatabasePort, type MachineServicePorts } from "./machine-service-ports";
 
 export type NetworkMode = "none" | "egress";
 
@@ -38,6 +39,9 @@ export type SandboxSpec = {
   pids?: number;
   writable?: string[];
   command?: string[];
+  servicePort?: number;
+  tcpForward?: MachineDatabasePort;
+  useImageCommand?: boolean;
 };
 
 export type ExecResult = {
@@ -67,6 +71,7 @@ export type CommandRunner = (
 
 export type Sandbox = {
   readonly name: string;
+  readonly upstreamPort?: number;
   alive?(): Promise<boolean> | boolean;
   exec(
     argv: string[],
@@ -92,6 +97,8 @@ export type RuntimeHealth = {
 
 export type ContainerProvider = {
   readonly name: string;
+  supportsTcpForward?(): boolean;
+  removeWebInstance?(name: string): Promise<void>;
   buildRunArgv(spec: SandboxSpec): string[];
   health(): Promise<RuntimeHealth>;
   ensureReady(): Promise<RuntimeHealth>;
@@ -107,7 +114,7 @@ export type ContainerProvider = {
 };
 
 const IMAGE_REF = /^(?:[A-Za-z0-9][A-Za-z0-9._:/-]*@)?sha256:[0-9a-f]{64}$/;
-const MANAGED_IMAGE = /^localhost\/mao-managed\/foreman-[a-z0-9][a-z0-9-]{0,63}(?=[:@]|$)/;
+const MANAGED_IMAGE = /^localhost\/mao-managed\/(?:foreman|web)-[a-z0-9][a-z0-9-]{0,63}(?=[:@]|$)/;
 const NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/;
 const VOLUME = /^[A-Za-z0-9][A-Za-z0-9_.-]+$/;
 const NETWORK = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/;
@@ -448,9 +455,11 @@ export class PodmanProvider implements ContainerProvider {
         argv.push("--env", `${key}=${this.egressEnv[key]}`);
       }
     }
-    argv.push("--workdir", spec.workdir ?? "/workspace", spec.image);
-    if (spec.command?.length) argv.push("/bin/sh", "-c", 'mkdir -p /tmp/home && exec "$@"', "sh", ...spec.command);
-    else argv.push("/bin/sh", "-c", "mkdir -p /tmp/home && exec sleep 2147483647");
+    if (spec.workdir || !spec.useImageCommand) argv.push("--workdir", spec.workdir ?? "/workspace");
+    argv.push(spec.image);
+    if (spec.servicePort && spec.command?.length) argv.push(...spec.command);
+    else if (spec.command?.length) argv.push("/bin/sh", "-c", 'mkdir -p /tmp/home && exec "$@"', "sh", ...spec.command);
+    else if (!spec.useImageCommand) argv.push("/bin/sh", "-c", "mkdir -p /tmp/home && exec sleep 2147483647");
     return argv;
   }
 
@@ -523,13 +532,22 @@ export class PodmanProvider implements ContainerProvider {
 
   protected imageBuildPullArgs(): string[] { return ["--pull=missing"]; }
 
+  supportsTcpForward(): boolean { return true; }
+
+  async removeWebInstance(name: string): Promise<void> {
+    if (!/^mao-web-[0-9a-f]{44}$/.test(name)) throw new PodmanError("SANDBOX_SPEC_INVALID","Invalid Web Machine instance");
+    await this.close(name);
+    await removeMachineServicePorts(name,(...args) => this.command(...args),this.run);
+  }
+
   async buildImage(context: string, tag: string, args: Record<string, string> = {}, containerfile?: string): Promise<string> {
     if (!context.startsWith("/") && !/^[A-Za-z]:[\\/]/.test(context)) throw new PodmanError("IMAGE_BUILD_INVALID", "Image build context must be an absolute path", { context });
     if (!/^[A-Za-z0-9][A-Za-z0-9_.\/-]{0,127}(:[A-Za-z0-9_.-]{1,64})?$/.test(tag)) throw new PodmanError("IMAGE_BUILD_INVALID", "Invalid image build tag", { tag });
     await this.requireReady();
     const buildArgs = Object.entries(args).flatMap(([key, value]) => ["--build-arg", `${key}=${value}`]);
     const fileArgs = containerfile ? ["--file", containerfile] : [];
-    const built = await this.run(this.command("build", "--quiet", ...this.imageBuildPullArgs(), ...fileArgs, "--tag", tag, ...buildArgs, context), { timeoutMs: 30 * 60_000 });
+    const isolated = tag.startsWith("localhost/mao-managed/web-") ? ["--network=none"] : [];
+    const built = await this.run(this.command("build", "--quiet", ...this.imageBuildPullArgs(), ...isolated, ...fileArgs, "--tag", tag, ...buildArgs, context), { timeoutMs: 30 * 60_000 });
     if (built.exitCode !== 0) throw new PodmanError("IMAGE_BUILD_FAILED", `${this.name} image build failed`, { tag, stderr: text(built.stderr) });
     const builtId = parseImageId(text(built.stdout));
     const image = builtId ? await inspectImage(this.runImageCommand, builtId) : undefined;
@@ -568,7 +586,14 @@ export class PodmanProvider implements ContainerProvider {
     }
     await this.run(this.command("rm", "-f", spec.name), { timeoutMs: 60_000 });
     let egress: ContainerEgress | undefined;
+    let ports: MachineServicePorts | undefined;
     try {
+      if (spec.servicePort !== undefined || spec.tcpForward) {
+        if (spec.egressPlan || spec.network && spec.network !== "none") throw new PodmanError("SANDBOX_SPEC_INVALID", "Machine service network must be isolated");
+        ports = await openMachineServicePorts({ name: spec.name, image: await this.ensureImage(machineBaseImage), web: spec.servicePort,
+          database: spec.tcpForward, command: (...args) => this.command(...args), run: this.run });
+        egress = ports;
+      }
       if (spec.egressPlan && relayImage) {
         await this.run(this.command("rm", "-f", egressRelayName(spec.name)), { timeoutMs: 60_000 });
         egress = await launchEgressRelay({
@@ -578,7 +603,7 @@ export class PodmanProvider implements ContainerProvider {
       }
       const result = await this.run(this.buildContainerArgv({ ...spec, image: resolved }, egress, true), { timeoutMs: 120_000 });
       if (result.exitCode !== 0) throw new PodmanError("PODMAN_FAILED", `${this.name} run failed`, { stderr: text(result.stderr) });
-      return new PodmanSandbox(this, spec.name, egress);
+      return new PodmanSandbox(this, spec.name, egress, ports?.upstreamPort);
     } catch (error) {
       if (egress) {
         await this.close(spec.name).catch(() => {});
@@ -686,7 +711,7 @@ export class PodmanProvider implements ContainerProvider {
 class PodmanSandbox implements Sandbox {
   private closed = false;
   private closing?: Promise<void>;
-  constructor(private readonly provider: PodmanProvider, public readonly name: string, private readonly egress?: ContainerEgress) {}
+  constructor(private readonly provider: PodmanProvider, public readonly name: string, private readonly egress?: ContainerEgress, readonly upstreamPort?: number) {}
   alive(): Promise<boolean> { return this.provider.alive(this.name); }
   async exec(argv: string[], options: Parameters<Sandbox["exec"]>[1]): Promise<ExecResult> {
     if (this.closed) throw new PodmanError("SANDBOX_CLOSED", "Container sandbox is closed", { name: this.name });
