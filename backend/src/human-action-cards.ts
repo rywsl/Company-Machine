@@ -1,7 +1,7 @@
 import { validateOperatorSandboxGrant } from "./runtime-revisions";
 import { getActivePlatformSettings } from "./platform-settings";
 
-export type HumanActionCardKind = "secret_request" | "foreman_unavailable" | "foreman_failed" | "capability_resolution" | "constitution_request" | "harness_credential" | "constitution_proposal";
+export type HumanActionCardKind = "secret_request" | "browser_authorization" | "foreman_unavailable" | "foreman_failed" | "capability_resolution" | "constitution_request" | "harness_credential" | "constitution_proposal";
 export type HumanActionCardStatus = "open" | "claimed" | "answered" | "validated" | "applied" | "cancelled" | "expired" | "rejected";
 
 export interface HumanActionCard {

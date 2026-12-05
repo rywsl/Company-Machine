@@ -1,6 +1,9 @@
 import { pendingActions as selectPendingActions, secretRequestState } from "./pending-actions";
 import { repositoryReference } from "./project-sources";
 import { authoredProjectSourceFormat, authoredProjectSourceReceipt, captureAuthoredProjectSource, checkoutAuthoredProjectSource, type AuthoredProjectSnapshot } from "./authored-project-source";
+import { ManagedBrowser } from "./managed-browser";
+import { BrowserWorkbench, browserCallbackPath } from "./browser-workbench";
+import { browserMailboxInbox } from "./foreman-mailbox";
 import { webStaticResponse } from "./web-static";
 import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -244,6 +247,8 @@ export interface AsyncDispatchers {
 }
 
 export type AsyncBusinessAppOptions = AsyncStorageFactoryOptions & {
+  browser?: { executable?: string; allowLoopback?: boolean };
+  browserOwner?: { managedBrowser: ManagedBrowser; workbench: BrowserWorkbench };
   dispatchers?: AsyncDispatchers;
   cwd?: string;
   spawn?: OfficialSpawn;
@@ -330,6 +335,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   if (process.env.NODE_ENV !== "test") void runtimeHealth().catch(() => undefined);
   const asyncRoot = resolve(options.root ?? options.env?.FACTORY_ROOT ?? process.env.FACTORY_ROOT ?? ".factory");
   const platformBackupRoot = resolve(options.env?.MAO_PLATFORM_BACKUP_ROOT ?? process.env.MAO_PLATFORM_BACKUP_ROOT ?? join(options.root ?? options.env?.FACTORY_ROOT ?? process.env.FACTORY_ROOT ?? ".factory", "platform-backups"));
+  const managedBrowser = options.browserOwner?.managedBrowser ?? new ManagedBrowser({ root: join(asyncRoot, "browser"), ...options.browser });
   const graphShadowProvider = readGraphShadowProviderApproval((options.env ?? process.env).MAO_GRAPH_SHADOW_PROVIDER);
   const storePromise = openAsyncBusinessStore(storage, { graphShadowProvider }).then(async store => {
     const saved = await store.getPlatformRecord("platform_settings");
@@ -345,6 +351,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   // startup never races two independent schema writers on one connection
   // pool.  This also makes a failed business migration fail the whole async
   // application before any legacy repository can be exposed.
+  const browserWorkbench = options.browserOwner ? Promise.resolve(options.browserOwner.workbench) : storePromise.then(store => new BrowserWorkbench(managedBrowser, store, storage.secret,
+    id => { void dispatchersPromise.then(d => d.operator?.(id, store)).catch(() => undefined); },
+    { publicOrigin: (options.env ?? process.env).MAO_PUBLIC_ORIGIN, localTest: options.browser?.allowLoopback }));
+  void browserWorkbench.catch(() => undefined);
   const registryWaiters = new Map<string, Set<() => void>>();
   const resumeAppliedRegistryWaiter = async (store: AsyncBusinessStore, id: string) => {
     if (!registryWaiters.has(id) || (await store.getForemanMessage(id))?.businessStatus !== "applied") return;
@@ -694,6 +704,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     // main API prefix while the legacy synchronous station routes are retired.
     if (url.pathname.startsWith("/api/v1/")) url.pathname = `/api/async/${url.pathname.slice("/api/v1/".length)}`;
     const method = request.method.toUpperCase();
+    if (url.pathname === browserCallbackPath.replace("/v1/", "/async/")) return (await browserWorkbench).callback(request);
     const download = /^\/api\/archive-downloads\/([^/]+)$/.exec(url.pathname);
     if (download && (method === "GET" || method === "HEAD")) return archiveDownloadResponse(request, asyncRoot, download[1], (await storePromise).clock);
     try {
@@ -714,6 +725,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (/^\/api\/async\/factory\/resources(?:\/(?:resolve|bind|revoke))?$/.test(url.pathname)) {
           if (!mailboxRequest && principal?.role !== "admin") return response({ code: "FORBIDDEN_ROLE" }, 403);
           return businessResourceRoutes(request, {
+            browserAccounts: () => managedBrowser.accounts(),
             store: business, secretProvider: storage.secret.kind, readSecret: (ref) => storage.secret.get(ref), ...foremanMailboxResourceScope(request),
             dispatch: (runId) => {
               const onDispatch = () => dispatch("operator", runId, baseStore, dispatchers);
@@ -721,6 +733,12 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
               else onDispatch();
             },
           });
+        }
+        if (url.pathname.startsWith("/api/async/browser/")) {
+          const inboxId = browserMailboxInbox(request);
+          return (await browserWorkbench).handle(request, { admin: principal?.role === "admin", mailbox: mailboxRequest, inboxId,
+            canProject: async projectId => !principal?.scoped || principal.role === "admin" || Boolean(principal.projects?.has(projectId) || explicitSystemScope(principal,(await business.getProject(projectId))?.businessSystemId ?? "")),
+            transaction: mailboxTransaction?.store });
         }
         if (method === "GET" && url.pathname === "/readyz") {
           const health = await runtimeHealth();
@@ -3070,6 +3088,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     await Promise.allSettled([objectiveWorkers?.close(), objectiveCloseout?.close(), closingObjectiveCycle]);
     await Promise.all([dispatchersPromise.then((value) => value.close?.()), kernelPromise.then((value) => value.close())]);
     await Promise.allSettled([...activeDispatches.values(), ...activeFactoryContinuations.values()]);
+    if (!options.browserOwner) await browserWorkbench.then(value => value.close());
     await deliveryPromise.then((value) => value.close());
     await storePromise.then((value) => value.close());
     await closeAsyncStorage(storage);

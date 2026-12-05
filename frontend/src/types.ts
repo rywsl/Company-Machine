@@ -1,4 +1,4 @@
-export type Page = "dashboard" | "compose" | "assets" | "logs" | "settings";
+export type Page = "dashboard" | "compose" | "assets" | "logs" | "settings" | "browser";
 export type Scope = "factory" | "workarea";
 export type ThemeMode = "light" | "dark";
 export type InspectorTab = "node" | "releases" | "conversions" | "integrations" | "package";

@@ -1,0 +1,154 @@
+import type { SqliteStore } from "./db";
+import type { AsyncBusinessStore } from "./async-db";
+import type { SecretProvider } from "./providers";
+import { ManagedBrowser } from "./managed-browser";
+import type { BrowserAction, BrowserInput } from "./managed-browser";
+import { BrowserAuthorizations, loginSpec } from "./browser-authorization";
+import { completeBrowserResource, getPendingBusinessResourceSignal } from "./business-resource-grants";
+
+type Store = SqliteStore | AsyncBusinessStore;
+type Access = { transaction?: AsyncBusinessStore; admin: boolean; mailbox: boolean; inboxId?: string; canProject: (id: string) => Promise<boolean> | boolean };
+const json = (data: unknown, status = 200) => Response.json(data,{status, headers:{"cache-control":"no-store","x-content-type-options":"nosniff"}});
+const denied = () => json({error:"没有此浏览器资源的操作权限"},403);
+export const browserCallbackPath = "/api/v1/browser/oauth/callback";
+export class BrowserWorkbench {
+  readonly auth: BrowserAuthorizations;
+  private restored: Promise<void>;
+  private stopped = false;
+  constructor(private chrome: ManagedBrowser, private store: Store, private secret: SecretProvider, dispatch: (id:string)=>void,
+    private options: {localTest?:boolean; publicOrigin?:string} = {}) {
+    this.auth = new BrowserAuthorizations(store,chrome,secret, async (spec,secretRequestId) => {
+      const runs = await completeBrowserResource(store,{signalId:spec.signalId,name:spec.name,accountId:spec.accountId,secretRequestId});
+      for (const id of runs) dispatch(id);
+    },options);
+    this.restored = Promise.resolve(store.getPlatformRecord("browser.workbench")).then(saved => {
+      if (!this.stopped && saved?.value.enabled === true) { chrome.setEnabled(true); this.auth.startWatching(); }
+    });
+  }
+  async close() { this.stopped = true; await this.restored; await this.auth.close(); await this.chrome.close(); }
+  async callback(request: Request) {
+    try {
+      const ok = request.method === "GET" && await this.auth.callback(new URL(request.url));
+      return new Response(ok ? "授权已完成，可以返回工作台。" : "授权未完成或已过期。", {status:ok ? 200 : 400,
+        headers:{"content-type":"text/plain; charset=utf-8","cache-control":"no-store","referrer-policy":"no-referrer","content-security-policy":"default-src 'none'" }});
+    } catch { return json({error:"授权服务暂不可用"},503); }
+  }
+  async handle(request: Request, access: Access) {
+    const url = new URL(request.url);
+    const path = url.pathname.replace(/^\/api\/(?:v1|async)\/browser\/?/, "").split("/").filter(Boolean);
+    const [op,id,sub,tabId,action] = path;
+    const method = request.method;
+    if (request.headers.has("origin") && request.headers.get("origin") !== url.origin) return denied();
+    const body = async (): Promise<Record<string,unknown>> => {
+      if (!(request.headers.get("content-type") ?? "").toLowerCase().startsWith("application/json")) throw Error("需要 JSON 请求");
+      const data = await request.json();
+      if (!data || Array.isArray(data) || typeof data !== "object") throw Error("需要 JSON 对象");
+      return data as Record<string,unknown>;
+    };
+    try {
+      await this.restored;
+      if (op === "authorizations") {
+        if (!id && method === "POST") {
+          if (!access.admin && !access.mailbox) return denied();
+          const stored = await (access.transaction ?? this.store).getPlatformRecord("browser.workbench");
+          const origin = this.options.publicOrigin ?? (access.mailbox && typeof stored?.value.origin === "string" ? stored.value.origin : url.origin);
+          const payload = await body();
+          const spec = loginSpec(payload,new URL(browserCallbackPath,origin).href,this.options.localTest);
+          const signal = await getPendingBusinessResourceSignal((access.transaction ?? this.store).db,spec.signalId);
+          if (!signal || (access.inboxId && signal.foreman_inbox_id !== access.inboxId) || signal.project_id !== spec.projectId || !signal.names.includes(spec.name) || !await access.canProject(spec.projectId)) return denied();
+          if (!this.chrome.hasAccount(spec.accountId)) {
+            if (typeof payload.accountName !== "string" || !payload.accountName.trim()) return json({error:"新账号需要提供名称"},400);
+            this.chrome.createAccount({id:spec.accountId,name:payload.accountName});
+          }
+          return json(await this.auth.start(spec,access.transaction),201);
+        }
+        if (!id) return json({error:"找不到授权事项"},404);
+        const row = await (access.transaction ?? this.store).db.query<{config:string; status:string; tab_id:string; expires:string}>("SELECT config,status,tab_id,expires FROM browser_authorizations WHERE id=?").get(id);
+        if (!row) return json({error:"找不到授权事项"},404);
+        const spec = JSON.parse(row.config);
+        if (!await access.canProject(spec.projectId)) return denied();
+        if (sub === "step" && method === "POST" && (access.admin || access.mailbox)) {
+          const store = access.transaction ?? this.store;
+          const signal = await getPendingBusinessResourceSignal(store.db,spec.signalId);
+          if (!signal || access.inboxId && signal.foreman_inbox_id !== access.inboxId || row.status !== "pending" || row.expires <= this.store.timestamp()) return denied();
+          const input = await body();
+          const location = await this.auth.location(id,access.transaction);
+          const origins = [new URL(spec.entry).origin, ...(spec.match ? [spec.match.origin] : [])];
+          const privateTab = await this.chrome.observe(spec.accountId,location.tabId,undefined,{origins});
+          const owner = await this.chrome.claim(spec.accountId,privateTab.id,{kind:"agent",id:"auth:"+id,origins});
+          try {
+            const operation = input.operation;
+            let command: BrowserAction;
+            if (operation === "snapshot") command = {type:"snapshot"};
+            else if (operation === "click" && typeof input.selector === "string") command = {type:"click",selector:input.selector};
+            else if (operation === "press" && input.key === "Enter") command={type:"press",key:"Enter"};
+            else if (operation === "fill" && typeof input.selector === "string" && typeof input.text === "string") command={type:"fill",selector:input.selector,text:input.text};
+            else if (operation === "fill_code" && spec.codeSelector && typeof input.resourceId === "string") {
+              const source = await store.getSecretRequest(input.resourceId);
+              if (!source || source.status !== "available" || source.projectId !== spec.projectId ||
+                source.metadata.kind !== "one-time-code" || source.metadata.accountId !== spec.accountId || source.metadata.origin !== new URL(privateTab.url).origin) return denied();
+              const code = await this.secret.get(source.vaultRef);
+              if (!code) throw Error("本次登录码已失效");
+              command={type:"fill",selector:spec.codeSelector,text:code};
+            } else return json({error:"未知的授权操作"},400);
+            const result=await this.chrome.perform(spec.accountId,privateTab.id,owner.token,command);
+            return json({status:"pending", ...(operation === "snapshot" ? {elements:result.elements} : {})});
+          } finally { await this.chrome.release(spec.accountId,privateTab.id,owner.token); }
+        }
+        if (sub === "code" && method === "POST" && (access.admin || access.mailbox)) {
+          const input = await body();
+          if (typeof input.value !== "string") return json({error:"请输入本次验证码"},400);
+          if (access.inboxId && (await getPendingBusinessResourceSignal(this.store.db,spec.signalId))?.foreman_inbox_id !== access.inboxId) return denied();
+          await this.auth.enterCode(id,input.value);
+          return json({accepted:true});
+        }
+        if (method === "GET" && !sub && access.admin) return json(await this.auth.location(id));
+        return denied();
+      }
+      if (!access.admin || access.mailbox) return denied();
+      if (op === "status" && method === "GET") return json(this.chrome.status());
+      if (op === "settings" && method === "POST") {
+        const {enabled} = await body();
+        if (typeof enabled !== "boolean") return json({error:"启用设置无效"},400);
+        await this.store.setPlatformRecord("browser.workbench",{enabled,origin:url.origin});
+        const result = this.chrome.setEnabled(enabled);
+        if (enabled) this.auth.startWatching();
+        return json(result);
+      }
+      if (op === "retry" && method === "POST") { await body(); return json(this.chrome.retry()); }
+      if (op === "accounts" && !id) {
+        if (method === "GET") return json(await this.chrome.accounts());
+        if (method === "POST") return json(await this.chrome.createAccount({name:String((await body()).name ?? "")}),201);
+      }
+      if (op === "accounts" && id && sub === "tabs") {
+        if (method === "GET" && !tabId) return json(await this.chrome.tabs(id));
+        if (method === "POST" && !tabId) return json(await this.chrome.openTab(id,String((await body()).url ?? "about:blank")),201);
+        if (tabId && action === "frame" && method === "GET") {
+          if (!(await this.chrome.tabs(id)).some(tab=>tab.id===tabId)) return json({error:"标签页不存在"},404);
+          await this.chrome.openTab(id,undefined,tabId);
+          const frame = await this.chrome.capture(id,tabId);
+          return new Response(new Uint8Array(frame.bytes),{headers:{"content-type":"image/jpeg","cache-control":"no-store",
+            "x-viewport-width":String(frame.width),"x-viewport-height":String(frame.height),"cross-origin-resource-policy":"same-origin"}});
+        }
+        if (tabId && method === "POST") {
+          const b = await body();
+          if (action === "claim") {
+            if (typeof b.clientId !== "string" || !/^[\w-]{8,80}$/.test(b.clientId)) return denied();
+            return json(await this.chrome.claim(id,tabId,{kind:"human",id:b.clientId},b.takeover === true));
+          }
+          if (typeof b.token !== "string") return denied();
+          if (action === "release") await this.chrome.release(id,tabId,b.token);
+          else if (action === "input") await this.chrome.input(id,tabId,b.token,b.input as BrowserInput);
+          else if (action === "navigate") await this.chrome.navigate(id,tabId,String(b.url ?? ""),b.token);
+          else return json({error:"未知的浏览器操作"},404);
+          return json({ok:true});
+        }
+      }
+      return json({error:"浏览器操作不存在"},404);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "";
+      // Transport diagnostics can contain navigated URLs and short-lived OAuth parameters.
+      return json({error: /^[\u3400-\u9fff\w ：，。·-]{1,128}$/u.test(message) ? message : "浏览器操作未完成，请检查账号、标签页和控制权"},409);
+    }
+  }
+}

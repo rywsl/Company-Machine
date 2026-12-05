@@ -12,7 +12,10 @@ import {
 import type { ContextReference, HumanActionCard, HumanActionEvidence, SecretRecord } from "../types";
 import { AskForemanButton } from "./ReferenceChipBar";
 
+import { BrowserCardAction } from "./BrowserWorkbench";
+
 const KIND_BADGE: Record<string, { label: string; tone: "warn" | "bad" | "good" | "quiet" }> = {
+  browser_authorization: { label: "浏览器授权", tone: "warn" },
   secret_request: { label: "项目密钥", tone: "warn" },
   harness_credential: { label: "Harness 凭据", tone: "warn" },
   capability_resolution: { label: "沙箱能力决策", tone: "warn" },
@@ -195,6 +198,7 @@ export function PassiveActionCard({
       </div>
 
       <p className="passive-card-summary">{card.summary}</p>
+      {!resolved && card.kind === "browser_authorization" && typeof card.payload.authorizationId === "string" && <BrowserCardAction id={card.payload.authorizationId} />}
       {card.detail && <small className="passive-card-detail">{card.detail}</small>}
       {actionLabel && (
         <div className="context-line human-action-resolution">

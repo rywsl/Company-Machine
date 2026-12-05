@@ -16,6 +16,8 @@ export const foremanMailboxTarget = "/mao/foreman";
 const runSystemScopes = new WeakMap<Request, ReadonlySet<string>>();
 const permissionGrantScopes = new WeakMap<Request, { projectId?: string }>();
 const permissionResponseScopes = new WeakMap<Request, string>();
+const browserInboxes = new WeakMap<Request,string>();
+export const browserMailboxInbox = (request: Request) => browserInboxes.get(request);
 const resourceScopes = new WeakMap<Request, { inboxId: string; projectScope?: string }>();
 
 export function foremanMailboxResourceScope(request: Request) {
@@ -91,6 +93,8 @@ export const foremanMailboxContract = [
   "business.revisions 读取 Machine 和 Operator revision。business.revision.create 创建 revision。business.controls 读取运行控制。business.control.request 创建 patch 或 restart 控制，business.control.apply 使其生效。收到 permission_request 时，从 business.run.show 读取工位、signalId、permissionRequest 和原因，由厂长按工厂策略审查。批准时调用 business.permission.grant，传 systemId、targetId（该工位的 unitId）、unitRunId、signalId、grant 和 reason，再读原运行的状态与回执。",
   "退回补充或拒绝时调用 business.permission.respond，传 systemId、runId、unitRunId、signalId、decision、reason 和 nextStep。用 revise 要求 Operator 补充具体条件或缩小申请范围，用 denied 告知该项权限未获得以及如何继续。写入工位回执后再回复对话。",
   "来源工具准备完成后使用 project.resource.ready，提供 projectId 和 requestId，让等待中的 Operator 自动恢复。",
+  "用 browser.authorization.step 在自己的待处理授权中操作当前页面，传 projectId、authorizationId 和 operation（snapshot、click、press、fill、fill_code）。click/fill 传 selector，press 仅用于 Enter。普通文本由 text 传入，一次性登录码用已授权的资源 resourceId（kind=one-time-code、accountId 和 origin 匹配），凭据值不写入邮箱。",
+  "需要网页登录时可用 browser.authorization.start，传 projectId、signalId、name、accountId。首次登记账号时同时提供 accountName。mode=web 时传 entry 和 match（origin、pathPrefix、selector、text 指定可见的目标账号标识），可选 codeSelector。mode=pkce 或 device 时传服务商正式的 authorizeUrl（设备码模式为设备授权端点）、tokenUrl、clientId、scope。后台处理一次性授权和恢复。",
   "缺少必要密钥时使用 project.secret.request，提供 projectId、name 和可选 purpose、scope。每次申请一个所需密钥。响应只包含请求 id 和状态，请勿传入密钥值。",
   "收到 Operator 的 secret_request 时，先用 factory.resources 查全厂可调度的密钥、Machine 和浏览器账号。对 refs 中的每个申请名称，用 business.resource.resolve 提供 signalId、name、kind 和 resourceId。kind 为 secret、machine 或 browser_account 时绑定对应资源，默认供该工位之后的任务复用。需要人工提供密钥时用 kind=request_human 和可选 purpose。使用 business.resource.bind 或 business.resource.revoke 管理指定工位授权，提供 systemId、unitId、kind、resourceId 和可选 name。密钥值由平台注入。",
   "platform.settings.get 读取平台非机密配置。platform.settings.patch 修改非机密平台配置（runtime、sandbox、acp、autonomy）。",
@@ -197,6 +201,14 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
     if (!link || scope.projectId || !scope.systems.has(link.sourceSystemId) || !scope.systems.has(link.targetSystemId)) return;
     const path = op === "factory.link.connect" ? "/api/v1/factory/links" : "/api/v1/factory/links/disconnect";
     return { method: "POST", path, body: link };
+  }
+  if (op === "browser.authorization.step") {
+    if (!projectInScope(args.projectId,scope) || !identifier(args.authorizationId)) return;
+    return {method:"POST",path:"/api/v1/browser/authorizations/"+encodeURIComponent(args.authorizationId)+"/step",body:args};
+  }
+  if (op === "browser.authorization.start") {
+    if (!projectInScope(args.projectId, scope) || !identifier(args.signalId) || !identifier(args.accountId)) return;
+    return { method: "POST", path: "/api/v1/browser/authorizations", body: args };
   }
   if (op === "platform.settings.get") return { method: "GET", path: "/api/v1/platform/settings" };
   if (op === "platform.settings.patch") {
@@ -528,6 +540,8 @@ function reported(op: string, value: unknown, scope: Scope): unknown {
   if (op === "project.secret.request" || op === "project.resource.ready" || op === "platform.credential.prompt" || op === "platform.constitution.propose" || op === "platform.constitution.draft.save") {
     return { id: value.request_id ?? value.id, status: value.state ?? value.status, ...(value.diagnostics ? { diagnostics: value.diagnostics } : {}) };
   }
+  if (op === "browser.authorization.step") return { status:value.status, elements:value.elements };
+  if (op === "browser.authorization.start") return { id:value.id, cardId:value.cardId, status:value.status };
   if (op === "platform.settings.get" || op === "platform.settings.patch" || op === "platform.harness.configure") {
     return value;
   }
@@ -673,6 +687,7 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
             method: request.method,
             ...(request.body && { headers: { "content-type": "application/json" }, body: JSON.stringify(request.body) }),
           });
+          if (op.startsWith("browser.authorization.")) browserInboxes.set(businessRequest,scope.inboxId);
           if (op === "business.run") runSystemScopes.set(businessRequest, new Set(scope.projectId ? [] : systems));
           if (op === "business.permission.grant") permissionGrantScopes.set(businessRequest, { projectId: scope.projectId });
           if (op === "business.permission.respond") permissionResponseScopes.set(businessRequest, scope.inboxId);
