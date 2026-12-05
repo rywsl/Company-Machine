@@ -487,6 +487,8 @@ export interface CtlHandler {
   handle(request: CtlRequest): CtlResponse | undefined | Promise<CtlResponse | undefined>;
 }
 interface CtlServerOptions {
+  /** Operations waiting for a future event must not block other requests in the same mailbox. */
+  waitOperations?: readonly string[];
   afterResponse?: (request: CtlRequest, response: CtlResponse) => void | Promise<void>;
   responseMode?: number;
 }
@@ -574,12 +576,35 @@ async function writeMailboxJson(path: string, body: object, mode?: number): Prom
 export class CtlServer {
   private loop?: Promise<void>;
   private polling?: Promise<number>;
+  private readonly waiting = new Map<string, Promise<void>>();
   private cancel?: AbortController;
   constructor(readonly directory: string, readonly handler: CtlHandler, readonly options: CtlServerOptions = {}) {}
 
   pollOnce(): Promise<number> {
     if (!this.polling) this.polling = this.poll().finally(() => { this.polling = undefined; });
     return this.polling;
+  }
+
+  private async answer(request: CtlRequest) {
+    try {
+      const response = await this.handler.handle(request);
+      if (response === undefined || validResponse(response, request.id)) return response;
+    } catch { /* Return the usual public handler error below. */ }
+    return mailboxError(request.id, "CTL_HANDLER_ERROR", "宿主处理请求失败");
+  }
+
+  private async deliverWhenReady(request: CtlRequest) {
+    const response = await this.answer(request);
+    if (!response) return;
+    // Reopen the checked directories after the wait; the poll cycle has released its handles.
+    const ctl = mailboxDirectory(this.directory, true);
+    try {
+      const replies = mailboxDirectory(join(ctl.path, "responses"), true, true);
+      try {
+        await writeMailboxJson(join(replies.path, request.id + ".json"), response, this.options.responseMode);
+        await this.options.afterResponse?.(request, response);
+      } finally { replies.close(); }
+    } finally { ctl.close(); }
   }
 
   private async poll(): Promise<number> {
@@ -594,7 +619,7 @@ export class CtlServer {
       let written = 0;
       for (const name of (await readdir(requests.path)).sort()) {
         const id = REQUEST_NAME.exec(name)?.[1];
-        if (!id) continue;
+        if (!id || this.waiting.has(id)) continue;
         const responsePath = join(responses.path, name);
         const previous = entry(responsePath);
         if (previous) {
@@ -613,14 +638,14 @@ export class CtlServer {
           continue;
         }
         const request = { id, op: body.op, args: body.args };
-        let response: CtlResponse | undefined;
-        try {
-          response = await this.handler.handle(request);
-          if (response === undefined) continue;
-          if (!validResponse(response, id)) throw new Error("响应格式不合法");
-        } catch {
-          response = mailboxError(id, "CTL_HANDLER_ERROR", "宿主处理请求失败");
+        if (this.options.waitOperations?.includes(request.op)) {
+          const waiting = this.deliverWhenReady(request).finally(() => { this.waiting.delete(id); });
+          this.waiting.set(id, waiting);
+          void waiting.catch(() => { /* A live mailbox retries an unpublished reply on its next scan. */ });
+          continue;
         }
+        const response = await this.answer(request);
+        if (!response) continue;
         await writeMailboxJson(responsePath, response, this.options.responseMode);
         written += 1;
         await this.options.afterResponse?.(request, response);
@@ -647,6 +672,7 @@ export class CtlServer {
     this.cancel?.abort();
     try {
       await (this.loop ?? this.polling);
+      await Promise.allSettled(this.waiting.values());
     } finally {
       this.loop = undefined;
       this.cancel = undefined;

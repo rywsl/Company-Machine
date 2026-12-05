@@ -17,6 +17,7 @@ export type UpgradeServer = { upgrade(request: Request, options: {data: ViewerSo
 
 export class WorkbenchSockets {
   private readonly tickets = new Map<string, {origin:string; expires:number; command:Command}>();
+  private stopped=false;
   private readonly viewers = new Set<WorkbenchViewer>();
   private readonly unsubscribe: () => void;
   constructor(private chrome: ManagedBrowser, private auth: BrowserAuthorizations, private clock: Clock) {
@@ -24,6 +25,7 @@ export class WorkbenchSockets {
   }
 
   ticket(origin: string, command: Command) {
+    if (this.stopped) return undefined;
     const now = this.clock.monotonic();
     for (const [key, value] of this.tickets) if (value.expires <= now) this.tickets.delete(key);
     const ticket = randomUuid();
@@ -42,6 +44,7 @@ export class WorkbenchSockets {
   }
   changed() { for (const viewer of this.viewers) viewer.refresh(); }
   close() {
+    this.stopped=true;
     this.unsubscribe();
     this.tickets.clear();
     for (const viewer of this.viewers) viewer.close(true);

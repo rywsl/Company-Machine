@@ -73,7 +73,7 @@ test("workbench socket tickets are origin-bound, short lived and consumed once",
   const chrome=new ManagedBrowser({root}), clock=new FakeClock();
   const sockets=new WorkbenchSockets(chrome,{} as BrowserAuthorizations,clock);
   const origin="http://127.0.0.1:7000";
-  const issue=()=>sockets.ticket(origin,async()=>Response.json({})).ticket;
+  const issue=()=>sockets.ticket(origin,async()=>Response.json({}))!.ticket;
   const server={upgrade:(_req:Request,_options:{data:ViewerSocket["data"];headers:Record<string,string>})=>true};
   const upgrade=(ticket:string,from=origin)=>sockets.upgrade(new Request(origin+"/api/v1/browser/socket",{headers:{origin:from,"sec-websocket-protocol":"mao.browser.v1,"+ticket}}),server);
   try {
@@ -97,6 +97,7 @@ if (installedChrome && existsSync(installedChrome)) {
         const path = new URL(request.url).pathname;
         if (path === "/login") return html(`<title>工厂演示登录</title>
           <label for="account">账号</label><input id="account" name="account">
+          <button id="identity" onclick="document.querySelector('#who').textContent='账号一'">显示账号</button><span id="who"></span>
           <button id="login" onclick="document.cookie='active=1; Max-Age=3600; Path=/';location.href='/dashboard?authorization=example'">登录</button>
           <button id="child" onclick="window.open('/popup','demo')">弹窗</button>`);
         if (path === "/popup") return html('<p id="popup">授权页面</p>');
@@ -115,6 +116,16 @@ if (installedChrome && existsSync(installedChrome)) {
       const agent = await browser.claim(a.id, tab.id, owner);
       expect((await browser.perform(a.id, tab.id, agent.token, { type: "waitFor", selector: "#account" })).matches).toBe(true);
       expect((await browser.perform(a.id, tab.id, agent.token, { type: "snapshot" })).elements).toContainEqual({ tag: "button", label: "登录", selector: "#login" });
+      const identity={origin,pathPrefix:"/login",selector:"#who",exactText:true,text:"账号一"};
+      await browser.watchLogin(a.id,tab.id,identity);
+      let notified!:()=>void;
+      const notification=new Promise<void>(resolve=>{notified=resolve;});
+      const stopWatching=browser.subscribe(kind=>{if(kind==="document")notified();});
+      try {
+        await browser.perform(a.id,tab.id,agent.token,{type:"click",selector:"#identity"});
+        expect(await Promise.race([notification.then(()=>true),pause(4000).then(()=>false)])).toBe(true);
+        expect((await browser.observe(a.id,tab.id,identity)).matches).toBe(true);
+      } finally { stopWatching(); }
       await browser.perform(a.id, tab.id, agent.token, { type: "click", selector: "#child" });
       const children = await browser.tabs(a.id);
       expect(children.some(child => child.openerId === tab.id)).toBe(true);

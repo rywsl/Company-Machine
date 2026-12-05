@@ -5,6 +5,7 @@ import type { AsyncBusinessStore } from "./async-db";
 import type { SqliteStore } from "./db";
 import { FactoryError } from "./legacy/errors";
 import type { BusinessUnit, UnitRun } from "./models";
+import type { AttemptBrowserVision } from "./browser-vision";
 
 /** Capabilities of a single claimed Operator attempt. The guest supplies only the target and input. */
 export function operatorMachines(
@@ -14,11 +15,12 @@ export function operatorMachines(
 ) {
   if (!runtime) return;
   const caller = { unitId: unit.id, unitRunId: attempt.id, runId: attempt.runId, businessSystemId: unit.businessSystemId, projectId: unit.projectId };
-  return async (op: string, args: Record<string, unknown>, envelopeId: string) => {
+  return async (op: string, args: Record<string, unknown>, envelopeId: string, vision?:AttemptBrowserVision) => {
     if (!await active()) throw new FactoryError("AUTHORED_MACHINE_CALL_ENDED", "Operator 工位已结束或已重新启动");
-    if (["browser.session.list", "browser.session.observe", "browser.session.step"].includes(op)) {
+    if (["browser.watch.next","browser.watch.nextNotice","browser.watch.frame","browser.watch.notify","browser.watch.unmount"].includes(op) && vision) return vision.command(op,args);
+    if (["browser.session.list", "browser.session.observe", "browser.session.step", "browser.session.watch"].includes(op)) {
       if (!runtime.browser) throw new FactoryError("BROWSER_SESSION_UNAVAILABLE", "当前 Operator 没有可用的浏览器会话");
-      return runtime.browser.operatorSession(op, args, caller, async () => await active());
+      return runtime.browser.operatorSession(op, args, caller, async () => await active(),vision);
     }
     if (op === "machine.list") {
       const after = args.after ?? "";
@@ -45,7 +47,7 @@ export function operatorMachines(
     }
     const { machineId, input } = args;
     const requestId = args.requestId ?? envelopeId;
-    if (!["machine.call", "machine.browser.observe", "machine.browser.step", "machine.browser.repair"].includes(op)
+    if (!["machine.call", "machine.browser.observe","machine.browser.watch", "machine.browser.step", "machine.browser.repair"].includes(op)
       || typeof machineId !== "string" || machineId.length > 192 || typeof requestId !== "string" || !/^[\w.:-]{1,128}$/.test(requestId)) {
       throw new FactoryError("CTL_REQUEST_INVALID", "Machine 调用需要 machineId 和有效的请求标识");
     }
@@ -64,7 +66,7 @@ export function operatorMachines(
       const detail = { ...caller, machineId, callId: envelopeId, name: machine.name };
       await log("operator.machine.call.started", detail);
       try {
-        const result = await runtime.browser.invoke(op, args, { machine, caller, requestId, active: allowed });
+        const result = await runtime.browser.invoke(op, args, { machine, caller, requestId, active: allowed, vision });
         await log("operator.machine.call.finished", { ...detail, status: result.status });
         return result;
       } catch (error) {

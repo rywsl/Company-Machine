@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { SharedProjection, type FrameConsumer, type Viewport } from "./browser-projection";
+import type { VisualSource } from "./browser-vision";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { chromeCacheDirectory, installedChrome, installChrome } from "./chrome-install";
@@ -87,12 +88,12 @@ export class ManagedBrowser {
     this.records = readAccounts(this.registry);
   }
 
-  private readonly listeners = new Set<(kind: "status" | "tabs" | "document") => void>();
-  subscribe(listener: (kind: "status" | "tabs" | "document") => void) {
+  private readonly listeners = new Set<(kind: "status" | "tabs" | "document" | "access") => void>();
+  subscribe(listener: (kind: "status" | "tabs" | "document" | "access") => void) {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
   }
-  private changed(kind: "status" | "tabs" | "document") {
+  private changed(kind: "status" | "tabs" | "document" | "access") {
     for (const listener of this.listeners) listener(kind);
   }
 
@@ -320,7 +321,7 @@ export class ManagedBrowser {
       let slot = account.tabs.find(item => item.id === id);
       if (!slot && existingOnly) throw tabMissing();
       const existing = running.tabs.get(id);
-      const target = existing && (await running.chrome.targets()).find(item => item.targetId === existing.targetId);
+      const target = existing && (await running.chrome.targets(id)).find(item => item.targetId === existing.targetId);
       if (slot && target) return this.publicTab(slot, target);
       const start = address ?? slot?.url ?? "about:blank";
       const { targetId } = await running.chrome.send<{ targetId: string }>("Target.createTarget", { url: start });
@@ -342,7 +343,7 @@ export class ManagedBrowser {
       const slot = account.tabs.findIndex(tab => tab.id === tabId);
       if (slot < 0) throw tabMissing();
       const live = running.tabs.get(tabId);
-      if (live && (await running.chrome.targets()).some(target => target.targetId === live.targetId)) {
+      if (live && (await running.chrome.targets(tabId)).some(target => target.targetId === live.targetId)) {
         const result = await running.chrome.send<{ success: boolean }>("Target.closeTarget", { targetId: live.targetId });
         if (!result.success) throw new FactoryError("BROWSER_TAB_CLOSE_FAILED", "标签页未能关闭");
       }
@@ -411,7 +412,7 @@ export class ManagedBrowser {
     const running = await this.profile(account);
     const live = running.tabs.get(tabId);
     if (!live) throw tabMissing();
-    const info = (await running.chrome.targets()).find(target => target.targetId === live.targetId);
+    const info = (await running.chrome.targets(tabId)).find(target => target.targetId === live.targetId);
     if (!info) throw tabMissing();
     if (!live.sessionId) {
       live.sessionId = (await running.chrome.send<{ sessionId: string }>("Target.attachToTarget", { targetId: live.targetId, flatten: true })).sessionId;
@@ -428,14 +429,18 @@ export class ManagedBrowser {
       const world = "mao-login-observer";
       const source = "(" + function (expected: BrowserCondition) {
         if (location.origin !== expected.origin || !expected.selector) return;
-        const state = globalThis as unknown as {maoLoginChanged():void; maoLoginObserver?:MutationObserver};
+        const state = globalThis as unknown as {maoLoginChanged(event:string):void; maoLoginObserver?:MutationObserver};
         state.maoLoginObserver?.disconnect();
         let matched = false;
         const inspect = () => {
-          const element = document.querySelector(expected.selector!);
-          const value = element?.textContent?.trim();
-          const next = !!element && (expected.text === undefined || (expected.exactText ? value === expected.text : value?.includes(expected.text)));
-          if (next && !matched) state.maoLoginChanged();
+          const normalize=(value:string)=>value.trim().replace(/\s+/g," ");
+          const next=Array.from(document.querySelectorAll(expected.selector!)).some(element=>{
+            const bounds=element.getBoundingClientRect(), style=getComputedStyle(element);
+            if (!bounds.width || !bounds.height || style.visibility==="hidden" || style.display==="none") return false;
+            const text=element instanceof HTMLElement ? element.innerText : element.textContent ?? "";
+            return expected.text===undefined || (expected.exactText ? normalize(text)===normalize(expected.text) : text.trim().includes(expected.text));
+          });
+          if (next && !matched) state.maoLoginChanged("matched");
           matched = !!next;
         };
         state.maoLoginObserver = new MutationObserver(inspect);
@@ -448,7 +453,8 @@ export class ManagedBrowser {
       await chrome.send("Page.addScriptToEvaluateOnNewDocument", {worldName:world, source}, sessionId);
       const {frameTree} = await chrome.send("Page.getFrameTree", {}, sessionId);
       const {executionContextId} = await chrome.send("Page.createIsolatedWorld", {frameId:frameTree.frame.id, worldName:world}, sessionId);
-      await chrome.send("Runtime.evaluate", {expression:source, contextId:executionContextId}, sessionId);
+      const installation=await chrome.send("Runtime.evaluate", {expression:source, contextId:executionContextId}, sessionId);
+      if (installation.exceptionDetails) throw new FactoryError("BROWSER_OBSERVATION_FAILED","无法监听登录状态变化");
       live.loginWatch = signature;
     });
   }
@@ -472,16 +478,56 @@ export class ManagedBrowser {
     return target;
   }
 
+  grantsChanged() { this.changed("access"); }
+
+  async visualSource(accountId:string, tabId:string, origin:string, allowed:()=>Promise<boolean>):Promise<VisualSource> {
+    const denied=()=>new FactoryError("BROWSER_VISUAL_ACCESS_ENDED","此标签页的图形观察授权已结束");
+    if (!await allowed()) throw denied();
+    const incarnation=await this.incarnation(accountId,tabId);
+    const within=async()=>{
+      if (!await allowed()) throw denied();
+      const target=await this.target(accountId,tabId);
+      if (target.info.targetId!==incarnation || new URL(target.info.url).origin!==origin) throw denied();
+      return target;
+    };
+    return {
+      check:async()=>{await within();},
+      capture:()=>this.serial(accountId,tabId,async()=>{
+        const {chrome,sessionId}=await within();
+        const document=async()=>{
+          const {frameTree}=await chrome.send("Page.getFrameTree",{},sessionId);
+          const frame=frameTree.frame;
+          if (new URL(frame.url).origin!==origin || !frame.loaderId) throw denied();
+          return frame.loaderId as string;
+        };
+        const before=await document();
+        let navigated=false;
+        const unlisten=chrome.onEvent((method,params)=>{
+          if (method==="Target.targetInfoChanged" && params.targetInfo.targetId===incarnation &&
+              new URL(params.targetInfo.url || "about:blank").origin!==origin) navigated=true;
+        });
+        try {
+          const {data}=await chrome.send("Page.captureScreenshot",{format:"png",captureBeyondViewport:false},sessionId);
+          if (before!==await document() || navigated || !await allowed()) throw denied();
+          return Buffer.from(data,"base64");
+        } finally {unlisten();}
+      }),
+      subscribe:async(consumer,signal)=>{await within();return this.subscribeFrames(accountId,tabId,undefined,consumer,signal);},
+      onAccessChange:listener=>this.subscribe(kind=>{if (kind!=="document") listener();}),
+    };
+  }
+
   async subscribeFrames(accountId:string, tabId:string, viewport:Viewport|undefined, consumer:FrameConsumer, signal:AbortSignal) {
     return this.serial(accountId,tabId,async()=>{
       signal.throwIfAborted();
       const target=await this.viewportTarget(accountId,tabId,viewport,true);
+      if (viewport) await target.chrome.send("Page.bringToFront",{},target.sessionId);
       signal.throwIfAborted();
       const key=this.key(accountId,tabId);
       let projection=this.projections.get(key);
       if (!projection) {
         const {chrome,info,sessionId}=target;
-        projection=new SharedProjection((cancel,quality)=>chrome.screencast(info.targetId,cancel,{quality,everyNthFrame:1,maxWidth:1440,maxHeight:1000},tabId),
+        projection=new SharedProjection((cancel,quality)=>chrome.screencast(info.targetId,cancel,{quality,everyNthFrame:1,maxWidth:1440,maxHeight:1000},tabId,false),
           async()=>{
             const {data}=await chrome.send("Page.captureScreenshot",{format:"jpeg",quality:92,captureBeyondViewport:false},sessionId);
             return Buffer.from(data,"base64");

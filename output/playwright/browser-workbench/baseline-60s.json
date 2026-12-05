@@ -1,0 +1,21 @@
+{
+  "bytes": 508548631,
+  "frames": 4144,
+  "clicks": [
+    78,
+    71,
+    71,
+    69
+  ],
+  "requests": {
+    "status": 33,
+    "workspace": 59,
+    "claim": 4,
+    "input": 8,
+    "release": 4
+  },
+  "wasRed": false,
+  "press": 0,
+  "durationMs": 60013,
+  "hiddenBytes": 0
+}

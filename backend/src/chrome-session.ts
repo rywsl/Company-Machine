@@ -92,7 +92,7 @@ export class ChromeSession {
     return this.child.exitCode === null && this.socket.readyState === WebSocket.OPEN;
   }
 
-  send<T = any>(method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<T> {
+  send<T = any>(method: string, params: Record<string, unknown> = {}, sessionId?: string, tabId?:string): Promise<T> {
     if (!this.alive) return Promise.reject(disconnected());
     const id = ++this.counter;
     const started = this.clock.monotonic();
@@ -100,7 +100,7 @@ export class ChromeSession {
       const timer = setTimeout(() => {
         this.commands.delete(id);
         const detail = {method, elapsedMs: Math.round((this.clock.monotonic() - started) * 1000),
-          tabId: sessionId ? this.labels.get(sessionId) : undefined};
+          tabId: tabId ?? (sessionId ? this.labels.get(sessionId) : undefined)};
         console.error("Chrome command timed out", detail);
         reject(new FactoryError("BROWSER_ACTION_TIMEOUT", "Chrome 操作超时", detail));
       }, 12_000);
@@ -115,11 +115,11 @@ export class ChromeSession {
     });
   }
 
-  async targets(): Promise<ChromeTarget[]> {
-    return (await this.send<{ targetInfos: ChromeTarget[] }>("Target.getTargets")).targetInfos.filter(target => target.type === "page");
+  async targets(tabId?:string): Promise<ChromeTarget[]> {
+    return (await this.send<{ targetInfos: ChromeTarget[] }>("Target.getTargets",{},undefined,tabId)).targetInfos.filter(target => target.type === "page");
   }
 
-  async screencast(targetId: string, signal: AbortSignal, encoding: {quality:number; everyNthFrame:number; maxWidth?:number; maxHeight?:number} = {quality:92,everyNthFrame:1}, tabId?:string): Promise<ReadableStream<Uint8Array>> {
+  async screencast(targetId: string, signal: AbortSignal, encoding: {quality:number; everyNthFrame:number; maxWidth?:number; maxHeight?:number} = {quality:92,everyNthFrame:1}, tabId?:string, activate = true): Promise<ReadableStream<Uint8Array>> {
     signal.throwIfAborted();
     const { sessionId } = await this.send<{sessionId: string}>("Target.attachToTarget", {targetId, flatten:true});
     this.labelSession(sessionId,tabId ?? targetId);
@@ -159,7 +159,7 @@ export class ChromeSession {
     signal.addEventListener("abort", close, {once:true});
     try {
       signal.throwIfAborted();
-      await this.send("Page.bringToFront", {}, sessionId);
+      if (activate) await this.send("Page.bringToFront", {}, sessionId);
       await this.send("Page.startScreencast", {format:"jpeg", ...encoding}, sessionId);
       return stream;
     } catch (error) {

@@ -124,9 +124,13 @@ export class BrowserWorkbench {
       if (!access.admin || access.mailbox) return denied();
       if (op === "socket-ticket" && method === "POST") {
         await body();
-        return json(this.sockets.ticket(url.origin,(path,payload) => this.handle(new Request(url.origin + "/api/v1/browser" + path, {
+        const issued=this.sockets.ticket(url.origin,(path,payload) => this.handle(new Request(url.origin + "/api/v1/browser" + path, {
           method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(payload ?? {})
-        }),access)));
+        }),access));
+        // A draining keep-alive connection can outlive the listener which issued its tickets.
+        return Response.json(issued ?? {error:"工作台正在重新连接"},{status:issued ? 200 : 503,
+          headers:{"cache-control":"no-store","connection":"close"}});
+
       }
       if (op === "status" && method === "GET") return json(this.chrome.status());
       if (op === "settings" && method === "POST") {

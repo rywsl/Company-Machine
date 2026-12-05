@@ -1,6 +1,7 @@
 import { canonicalBytes, digestBytes, randomUuid, SystemClock, type Clock } from "./legacy/foundation";
 import { FactoryError } from "./legacy/errors";
 import type { LoginSpec } from "./browser-authorization";
+import type { AttemptBrowserVision } from "./browser-vision";
 import type { BrowserAction, BrowserCondition, ManagedBrowser } from "./managed-browser";
 import type { BusinessUnit } from "./models";
 import type { AsyncStateDatabase, StateDatabase } from "./state-database";
@@ -26,9 +27,10 @@ type Step =
 type Recipe = { steps: Step[]; verify: BrowserCondition };
 type Definition = { accountId: string; entryUrl: string; access: "system" | "factory"; usage?: string };
 type Publication = Definition & { projectId: string; name: string; recipe?: Recipe };
-type Browser = Pick<ManagedBrowser, "hasAccount" | "openTab" | "incarnation" | "claim" | "release" | "perform" | "observe">;
+type Browser = Pick<ManagedBrowser, "hasAccount" | "openTab" | "incarnation" | "claim" | "release" | "perform" | "observe"> & Partial<Pick<ManagedBrowser,"visualSource">>;
 type Context = {
   machine: BusinessUnit;
+  vision?: AttemptBrowserVision;
   caller: { unitId: string; unitRunId: string; runId: string; businessSystemId: string };
   requestId: string;
   active: () => Promise<boolean>;
@@ -165,7 +167,7 @@ export class BrowserMachineRuntime {
     };
   }
 
-  async operatorSession(op: string, args: Record<string, unknown>, caller: Context["caller"], active: () => Promise<boolean>) {
+  async operatorSession(op: string, args: Record<string, unknown>, caller: Context["caller"], active: () => Promise<boolean>, vision?:AttemptBrowserVision) {
     const unavailable = () => failed("BROWSER_SESSION_UNAVAILABLE", "当前 Operator 没有此登录会话的有效授权");
     if (!await active()) throw unavailable();
     const { sql, parameters } = this.sessions(caller);
@@ -188,8 +190,6 @@ export class BrowserMachineRuntime {
     const spec = JSON.parse(row.config) as LoginSpec;
     const origin = spec.match?.origin;
     if (!origin || !this.browser.hasAccount(spec.accountId)) throw unavailable();
-    const action: BrowserAction | undefined = op === "browser.session.observe" ? { type: "snapshot" } : sessionAction(args.action, origin);
-    if (!action) throw invalid();
 
     const { accountId } = spec;
     const tabId = row.tab_id;
@@ -198,7 +198,14 @@ export class BrowserMachineRuntime {
       if (!await active() || current?.tab_id !== tabId || current.config !== row.config) throw unavailable();
     };
     await check();
-    await this.browser.openTab(accountId, undefined, tabId);
+    await this.browser.openTab(accountId, undefined, tabId, true);
+    if (op === "browser.session.watch" || op === "browser.session.observe" && args.screenshot === true) {
+      if (!vision || !this.browser.visualSource) throw unavailable();
+      const source=await this.browser.visualSource(accountId,tabId,origin,async()=>{await check();return true;});
+      return op === "browser.session.watch" ? vision.mount(source) : {attachment:await vision.screenshot(source)};
+    }
+    const action: BrowserAction | undefined = op === "browser.session.observe" ? { type: "snapshot" } : sessionAction(args.action, origin);
+    if (!action) throw invalid();
     const lease = await this.browser.claim(accountId, tabId, { id: digest([caller.unitRunId, sessionId]), kind: "agent", origins: [origin] });
     try {
       await check();
@@ -296,6 +303,18 @@ export class BrowserMachineRuntime {
     if (op === "machine.call" && state.phase === "needs_agent") return halted(state.reason ?? "page-change");
     if (op !== "machine.call" && state.phase !== "needs_agent") throw invalid();
     await this.browser.openTab(accountId, undefined, state.tabId);
+    if (op === "machine.browser.watch" || op === "machine.browser.observe" && args.screenshot === true) {
+      if (!context.vision || !this.browser.visualSource) throw invalid();
+      const allowed=async()=>{
+        if (!await active()) return false;
+        const current=await read();
+        const call=current && JSON.parse(current.state) as CallState;
+        return call?.phase === "needs_agent" && call.tabId === state.tabId && call.machineRef === machine.machineRef;
+      };
+      const source=await this.browser.visualSource(accountId,state.tabId,origin,allowed);
+      const detail=op === "machine.browser.watch" ? await context.vision.mount(source) : {attachment:await context.vision.screenshot(source)};
+      return {...halted(state.reason ?? "page-change"), ...detail};
+    }
     const lease = await this.browser.claim(accountId, state.tabId, { kind: op === "machine.call" ? "script" : "agent", id: `${caller.unitRunId}:${callId}`, origins: [origin] });
     const perform = async (action: BrowserAction) => {
       if (!await active()) throw failed("BROWSER_MACHINE_ACCESS_ENDED", "网页 Machine 授权已失效");

@@ -728,6 +728,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (/^\/api\/async\/factory\/resources(?:\/(?:resolve|bind|revoke))?$/.test(url.pathname)) {
           if (!mailboxRequest && principal?.role !== "admin") return response({ code: "FORBIDDEN_ROLE" }, 403);
           return businessResourceRoutes(request, {
+            grantsChanged:()=>{ if (mailboxTransaction) mailboxTransaction.afterCommit.push(()=>managedBrowser.grantsChanged()); else managedBrowser.grantsChanged(); },
             browserAccounts: () => signedInBrowserAccounts(business,managedBrowser),
             store: business, secretProvider: storage.secret.kind, readSecret: (ref) => storage.secret.get(ref), ...foremanMailboxResourceScope(request),
             dispatch: (runId) => {
@@ -3126,6 +3127,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
 /** Starts the Promise-only control plane without constructing the sync server. */
 export async function startAsyncServer(options: AsyncBusinessAppOptions & { port?: number; hostname?: string } = {}): Promise<AsyncServer> {
   const app = createAsyncApp(options);
+  let draining = false;
   await Promise.all([app.store, app.legacy]);
   await app.recoverQueuedWork();
   const server = Bun.serve({
@@ -3133,6 +3135,7 @@ export async function startAsyncServer(options: AsyncBusinessAppOptions & { port
     hostname: options.hostname ?? process.env.HOST ?? "127.0.0.1",
     websocket: viewerWebSocket,
     async fetch(request, server) {
+      if (draining) return new Response(null, {status:503, headers:{connection:"close"}});
       const path = new URL(request.url).pathname;
       if (workbenchSocketPath.test(path)) return (await app.browserWorkbench).sockets.upgrade(request,server);
       if ((request.method === "GET" && (path === "/api/v1/events" || path === "/api/async/events" || browserStreamPath.test(path)))
@@ -3145,5 +3148,12 @@ export async function startAsyncServer(options: AsyncBusinessAppOptions & { port
       console.error("Async work recovery failed", redactError(error instanceof Error ? error.message : String(error)));
     });
   }, 5_000);
-  return { app, server, shutdown: async () => { clearInterval(polling); server.stop(); await app.shutdown(); } };
+  return { app, server, shutdown: async () => {
+    clearInterval(polling);
+    draining = true;
+    try { await app.shutdown(); } finally {
+      await new Promise(resolve => setTimeout(resolve, 0));
+      await server.stop(true);
+    }
+  } };
 }
