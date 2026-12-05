@@ -205,7 +205,14 @@ if (installedChrome && existsSync(installedChrome)) {
         const path = new URL(request.url).pathname;
         if (path === "/login") return html(`<title>工厂演示登录</title>
           <label for="account">账号</label><input id="account" name="account">
+          <label for="consent">同意授权</label><input id="consent" type="checkbox">
+          <span id="tenant-name">默认机构</span><input id="tenant" type="radio" aria-labelledby="tenant-name" checked>
+          <input id="private-field" type="password" value="private-fixture-value">
+          <form onsubmit="document.getElementById('form-result').textContent='已提交'; return false">
+            <input id="confirm" type="submit" value="确认授权">
+          </form><span id="form-result"></span>
           <button id="identity" onclick="document.querySelector('#who').textContent='账号一'">显示账号</button><span id="who"></span>
+          <button id="other" onclick="document.querySelector('#who').textContent='账号二'">切换账号</button>
           <button id="login" onclick="document.cookie='active=1; Max-Age=3600; Path=/';location.href='/dashboard?authorization=example'">登录</button>
           <button id="child" onclick="window.open('/popup','demo')">弹窗</button>`);
         if (path === "/popup") return html('<p id="popup">授权页面</p>');
@@ -223,13 +230,34 @@ if (installedChrome && existsSync(installedChrome)) {
       const owner = { kind: "agent" as const, id: "operator", origins: [origin] };
       const agent = await browser.claim(a.id, tab.id, owner);
       expect((await browser.perform(a.id, tab.id, agent.token, { type: "waitFor", selector: "#account" })).matches).toBe(true);
-      expect((await browser.perform(a.id, tab.id, agent.token, { type: "snapshot" })).elements).toContainEqual({ tag: "button", label: "登录", selector: "#login" });
+      const snapshot = await browser.perform(a.id, tab.id, agent.token, { type: "snapshot" });
+      expect(snapshot.elements).toContainEqual({ tag: "button", label: "登录", selector: "#login" });
+      expect(snapshot.elements).toContainEqual({ tag: "input", role: "checkbox", label: "同意授权", selector: "#consent", checked: false });
+      expect(snapshot.elements).toContainEqual({ tag: "input", role: "radio", label: "默认机构", selector: "#tenant", checked: true });
+      expect(snapshot.elements).toContainEqual({ tag: "input", role: "button", label: "确认授权", selector: "#confirm" });
+      expect(JSON.stringify(snapshot)).not.toContain("private-fixture-value");
+      const consent = {id:"consent",name:"同意授权",role:"checkbox"} as const;
+      const offered = await browser.perform(a.id, tab.id, agent.token, {type:"cardControl",control:consent});
+      expect(offered).toMatchObject({matches:true,checked:false});
+      const activation = {type:"cardControl",control:{...consent,expectedChecked:offered.checked},documentId:offered.documentId,activate:true} as const;
+      await browser.perform(a.id,tab.id,agent.token,activation);
+      const stale = await browser.perform(a.id,tab.id,agent.token,activation).catch(error => error);
+      expect(stale).toMatchObject({code:"BROWSER_ELEMENT_UNAVAILABLE"});
+      expect(await browser.perform(a.id,tab.id,agent.token,{type:"cardControl",control:consent})).toMatchObject({checked:true});
+      await browser.perform(a.id,tab.id,agent.token,{...activation,control:{...consent,expectedChecked:true}});
+      expect(await browser.perform(a.id,tab.id,agent.token,{type:"cardControl",control:consent})).toMatchObject({checked:false});
+      await browser.perform(a.id,tab.id,agent.token,{type:"cardControl",control:{id:"confirm",name:"确认授权",role:"button"},activate:true});
+      expect((await browser.perform(a.id,tab.id,agent.token,{type:"read",selector:"#form-result"})).text).toBe("已提交");
       const identity={origin,pathPrefix:"/login",selector:"#who",exactText:true,text:"账号一"};
       await browser.watchLogin(a.id,tab.id,identity);
       let notified!:()=>void;
-      const notification=new Promise<void>(resolve=>{notified=resolve;});
+      let notification=new Promise<void>(resolve=>{notified=resolve;});
       const stopWatching=browser.subscribe(kind=>{if(kind==="document")notified();});
       try {
+        await browser.perform(a.id,tab.id,agent.token,{type:"click",selector:"#other"});
+        expect(await Promise.race([notification.then(()=>true),pause(4000).then(()=>false)])).toBe(true);
+        expect((await browser.observe(a.id,tab.id,identity)).matches).toBe(false);
+        notification=new Promise<void>(resolve=>{notified=resolve;});
         await browser.perform(a.id,tab.id,agent.token,{type:"click",selector:"#identity"});
         expect(await Promise.race([notification.then(()=>true),pause(4000).then(()=>false)])).toBe(true);
         expect((await browser.observe(a.id,tab.id,identity)).matches).toBe(true);

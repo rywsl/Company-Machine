@@ -26,6 +26,8 @@ Operator 在 `browser.session.observe` 或 `machine.browser.observe` 中传入 `
 
 Foreman 使用 `browser.authorization.step` 的 `snapshot` 观察可见控件，通过 `browser.authorization.present` 提交 `projectId`、`authorizationId` 和 `actions`。每项包含操作 `id` 和站点上的控件名称 `name`，可用 `role` 或 `selector` 消除歧义。例如 `{"id":"choose-method","role":"tab","name":"其他登录方式"}`。平台校验控件唯一可见，卡片只接收操作标识和显示名。用户点击时，平台重新校验授权事项、当前标签、文档和真实控件，然后向 Chrome 发送鼠标事件。相同修订只消费一次。Foreman 可在下一次快照的 `cardReceipt` 中读取结果，继续观察并生成下一步。重新连接不会重发已经消费的操作。
 
+授权卡的「在本机 Chrome 继续授权」会打开同一账号档案的授权标签。站点的二维码、密码框和设备验证由该网页显示。网站打开关联子窗口时，卡片显示子窗口当前域名；关闭子窗口后回到上一级。Chrome 弹出提示、确认、输入或离页确认框时，卡片显示对话框类型。管理员在该窗口处理后，卡片由浏览器事件更新。已开启完整预览的管理员也可以从卡片定位工作台中的同一页。
+
 ## 4. 数据格式
 
 `machine.call` 接收 `machineId`、`requestId` 和业务输入 `input`。平台将调用限定在 Machine 入口站点，并用原 `UnitRun` 和 `requestId` 将调用关联到持久标签页和流程版本。相同请求标识和输入会复用进度或已完成的回执。

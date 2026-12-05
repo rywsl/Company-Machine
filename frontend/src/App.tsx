@@ -5163,7 +5163,7 @@ export function App(): ReactElement {
   const activeActionCard = bootstrap?.human_action_cards?.find((card) => card.id === activeActionCardId && (card.status === "open" || card.status === "claimed"));
 
   const openBrowser = (id?:string) => {
-    if (!showBrowserWorkbench) return;
+    if (!showBrowserWorkbench) { navigate("settings"); return; }
     if (page !== "browser") priorPage.current = page;
     setBrowserAuthorization(id); setPage("browser"); setForemanOpen(false);
     if (activeActionCardId) dismissedActionCards.current.add(activeActionCardId);

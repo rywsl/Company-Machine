@@ -75,6 +75,7 @@ export class BrowserAuthorizations {
   private failedWork = false;
   private work?: Promise<void>;
   private stopped = false;
+  private readonly nativeAccounts = new Map<string, string>();
   constructor(private store: Store, private chrome: ManagedBrowser, private vault: SecretProvider, private complete: Completed,
     private options: { send?: typeof fetch; localTest?: boolean; changed?: () => void } = {}) {
     this.actions = new BrowserCardActions(store,chrome,()=>this.options.changed?.());
@@ -126,7 +127,13 @@ export class BrowserAuthorizations {
     if (Number.isFinite(delay)) this.alarm(Math.max(this.retryMillis, delay));
   }
   private transitioned() { this.options.changed?.(); this.wake(); }
-  async close() { this.stopped = true; this.unsub?.(); clearTimeout(this.timer); await this.work; }
+  async close() {
+    this.stopped = true;
+    this.unsub?.();
+    clearTimeout(this.timer);
+    await this.work;
+    for (const id of this.nativeAccounts.keys()) this.releaseNative(id);
+  }
   async start(spec: LoginSpec, store: Store = this.store, afterCommit?: (wake: () => void) => void) {
     const id = "login-" + digest(JSON.stringify([spec.signalId, spec.name, spec.accountId]));
     const db = store.db;
@@ -153,6 +160,7 @@ export class BrowserAuthorizations {
     return { id, cardId: card.id, status: existing.status };
   }
   private async linkedTabs(accountId: string, tabId: string) {
+    this.chrome.prepareNativeAuthorization?.(accountId);
     const tabs = await this.chrome.tabs(accountId);
     const related = new Set([tabId]);
     for (let pass=0; pass<tabs.length; pass++) {
@@ -189,7 +197,9 @@ export class BrowserAuthorizations {
       }
       await this.vault.put(key(row.id), JSON.stringify(data));
     }
+    this.chrome.prepareNativeAuthorization?.(spec.accountId);
     const tab = await this.chrome.openTab(spec.accountId, data.startUrl, row.id);
+    await this.chrome.watchAuthorizationDialog?.(spec.accountId, tab.id);
     await this.store.db.query("UPDATE browser_authorizations SET status='pending',tab_id=?,next_poll=?,poll_seconds=?,expires=? WHERE id=? AND status='opening'")
       .run(tab.id, this.store.clock.now().getTime()+interval*1000,interval,expires,row.id);
     this.transitioned();
@@ -226,12 +236,77 @@ export class BrowserAuthorizations {
     const device = spec.mode === "device" && stage === "waiting" ? await this.privateData(id) : undefined;
     const userCode = device?.userCode;
     const pending = stage === "waiting" || stage === "wrong_account";
-    const tabs = pending && row.tab_id ? await this.linkedTabs(spec.accountId,row.tab_id) : [];
+    const tabs = pending && row.tab_id ? await this.liveLinkedTabs(spec.accountId,row.tab_id) : [];
     const current = tabs.at(-1);
     const origin = new URL(current?.url?.startsWith("https://") || current?.url?.startsWith("http://") ? current.url : device?.startUrl ?? spec.entry).origin;
-    const buttons = showDeviceCode && pending && current ? await this.actions.publicState(id,current.id) : {};
+    const dialog = current ? await this.chrome.watchAuthorizationDialog?.(spec.accountId, current.id).catch(() => undefined) : undefined;
+    const buttons = showDeviceCode && pending && current && !dialog ? await this.actions.publicState(id,current.id) : {};
+    const canFocus = Boolean(showDeviceCode && pending && current &&
+      await this.chrome.canFocusAuthorization?.(spec.accountId, current.id));
+    const canReopen = Boolean(showDeviceCode && pending && !current && row.tab_id
+      && await this.chrome.canReopenAuthorization?.(spec.accountId) && await this.privateData(id));
+    const nativeFocused = Boolean(showDeviceCode && pending && this.chrome.hasNativeHandoff?.(spec.accountId, id));
     return { stage, mode: spec.mode, origin, ...buttons,
+      ...(showDeviceCode && pending && { canFocus, nativeFocused, popup: Boolean(current?.openerId) }),
+      ...(canReopen && { canReopen }),
+      ...(showDeviceCode && dialog && { dialog }),
       ...(showDeviceCode && userCode && /^[A-Z0-9 -]{4,32}$/i.test(userCode) && { userCode }) };
+  }
+  private async liveLinkedTabs(accountId: string, tabId: string) {
+    const tabs = await this.linkedTabs(accountId, tabId);
+    if (!this.chrome.hasLiveAuthorizationTab) return tabs;
+    const live = await Promise.all(tabs.map(tab => this.chrome.hasLiveAuthorizationTab(accountId,tab.id)));
+    return tabs.filter((_, index) => live[index]);
+  }
+  async nativeTabScope(id: string): Promise<{ accountId: string; tabIds: string[] }> {
+    const row = await this.row(id);
+    const card = await this.store.db.query<{status: string}>(
+      "SELECT status FROM human_action_cards WHERE source_ref=? AND kind='browser_authorization'",
+    ).get(id);
+    if (!row?.tab_id || row.status !== "pending" || row.expires <= this.store.timestamp()
+      || !card || !["open", "claimed"].includes(card.status)) throw Error("此授权事项当前无法打开浏览器");
+    const spec = JSON.parse(row.config) as LoginSpec;
+    const related = await this.liveLinkedTabs(spec.accountId, row.tab_id);
+    return { accountId: spec.accountId, tabIds: related.map(tab => tab.id) };
+  }
+  async focusNative(id: string, tabId?: string, current = async () => true): Promise<{ focused: true }> {
+    const {accountId, tabIds} = await this.nativeTabScope(id);
+    let preferred = tabId ? tabIds.find(related => related === tabId) : tabIds.at(-1);
+    if (!preferred && !tabId && !tabIds.length) {
+      const entry = await this.privateData(id);
+      if (!entry || !await this.chrome.canReopenAuthorization(accountId)) throw Error("当前环境无法重新打开 Chrome 授权页面");
+      const row = await this.row(id);
+      if (!row?.tab_id || row.status !== "pending" || !await current()) throw Error("此授权事项当前无法打开浏览器");
+      await this.actions.invalidate(id);
+      if (!await current()) throw Error("此授权事项当前无法打开浏览器");
+      const reopened = await this.chrome.openTab(accountId, entry.startUrl, row.tab_id);
+      await this.chrome.watchAuthorizationDialog?.(accountId,reopened.id);
+      preferred = reopened.id;
+    }
+    if (!preferred) throw Error("找不到此授权关联的浏览器标签页");
+    if (!await current()) throw Error("此授权事项当前无法打开浏览器");
+    try {
+      await this.chrome.focusAuthorization(accountId, preferred, id);
+    } catch (error) {
+      const fallback = (await this.nativeTabScope(id)).tabIds.at(-1);
+      if (!fallback || fallback === preferred || (error as {code?: string}).code !== "BROWSER_TAB_MISSING") throw error;
+      await this.chrome.focusAuthorization(accountId, fallback, id);
+    }
+    this.nativeAccounts.set(id, accountId);
+    if ((await this.row(id))?.status !== "pending") this.releaseNative(id);
+    this.transitioned();
+    return { focused: true };
+  }
+  returnNative(id: string): { returned: true } {
+    this.releaseNative(id);
+    this.transitioned();
+    return { returned: true };
+  }
+  private releaseNative(id: string) {
+    const accountId = this.nativeAccounts.get(id);
+    if (!accountId) return;
+    this.chrome.returnAuthorization(accountId, id);
+    this.nativeAccounts.delete(id);
   }
   async enterCode(id: string, value: string) {
     const row = await this.find(id);
@@ -248,6 +323,7 @@ export class BrowserAuthorizations {
   private async fail(id: string, message: string, cancelled = false) {
     const changed = await this.store.db.query("UPDATE browser_authorizations SET status='failed',detail=? WHERE id=? AND status<>\x27applied\x27 AND (status<>\x27verified\x27 OR ?=1)").run(message,id,cancelled ? 1 : 0);
     if (!changed.changes) return;
+    this.releaseNative(id);
     this.transitioned();
     await this.store.db.query("UPDATE human_action_cards SET status='rejected',updated_at=? WHERE source_ref=? AND kind='browser_authorization' AND status IN ('open','claimed')").run(this.store.timestamp(),id);
     await this.vault.delete(key(id));
@@ -306,6 +382,7 @@ export class BrowserAuthorizations {
       .run(JSON.stringify({state:"available"}),this.store.timestamp(),row.id);
     const done = await db.query("UPDATE browser_authorizations SET status='applied',next_poll=?,detail=? WHERE id=? AND status='verified'").run(renewAt,detail,row.id);
     if (done.changes) {
+      this.releaseNative(row.id);
       await this.store.appendEvent("human-action.updated",{kind:"browser_authorization",status:"applied",projectId:spec.projectId});
       this.transitioned();
     }
@@ -390,6 +467,7 @@ export class BrowserAuthorizations {
           let verified = false;
           for (const tab of tabs.reverse()) {
             await this.chrome.openTab(spec.accountId,undefined,tab.id,true);
+            if (await this.chrome.watchAuthorizationDialog?.(spec.accountId,tab.id)) continue;
             await this.chrome.watchLogin?.(spec.accountId,tab.id,spec.match);
             if ((await this.chrome.observe(spec.accountId,tab.id,spec.match)).matches) {
               await db.query("UPDATE browser_authorizations SET status='verified',tab_id=? WHERE id=? AND status='pending'").run(tab.id,row.id);

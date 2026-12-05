@@ -2,10 +2,13 @@ import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { BrowserAuthorizations, loginSpec, type LoginSpec } from "../src/browser-authorization";
 import { BrowserCardActions } from "../src/browser-card-actions";
+import { BrowserWorkbench } from "../src/browser-workbench";
+import { businessResourceSignal } from "../src/business-resource-grants";
 import { WorkbenchSockets, type ViewerSocket } from "../src/browser-socket";
 import { SqliteStore } from "../src/db";
 import { FakeClock } from "../src/legacy/foundation";
 import type { BrowserCondition, BrowserTab, ManagedBrowser } from "../src/managed-browser";
+import type { ChromeDialogType } from "../src/chrome-session";
 import type { SecretProvider } from "../src/providers";
 
 const origin = "http://127.0.0.1:36170";
@@ -57,8 +60,12 @@ function fixture(send?: typeof fetch) {
     async delete(ref) { return privateValues.delete(ref); },
   };
   const tabs = new Map<string, BrowserTab & { accountText?: string }>();
+  const dialogs = new Map<string, ChromeDialogType>();
+  const native: Array<{ accountId: string; handoffId: string; tabId?: string }> = [];
   const chrome = {
     status: () => ({ enabled: true, state: "ready" }),
+    subscribe: () => () => {},
+    async close() {},
     async openTab(_: string, url: string, id: string) {
       const existing = tabs.get(id);
       if (existing) return existing;
@@ -67,6 +74,15 @@ function fixture(send?: typeof fetch) {
       return tab;
     },
     async tabs() { return [...tabs.values()]; },
+    async canFocusAuthorization(_: string, tabId: string) { return tabs.has(tabId); },
+    async canReopenAuthorization() { return true; },
+    async watchAuthorizationDialog(_: string, tabId: string) { return dialogs.get(tabId); },
+    async focusAuthorization(accountId: string, tabId: string, handoffId: string) {
+      native.push({ accountId, tabId, handoffId });
+    },
+    returnAuthorization(accountId: string, handoffId: string) {
+      native.push({ accountId, handoffId });
+    },
     async observe(_: string, id: string, condition?: BrowserCondition) {
       const tab = tabs.get(id);
       if (!tab) throw new Error("Closed tab");
@@ -80,7 +96,7 @@ function fixture(send?: typeof fetch) {
     applied.push({ signalId: spec.signalId, secretId });
   }, { localTest: true, send });
   const base = { projectId: project.id, accountId: account, signalId: "operator-signal", name: "WAREHOUSE_TOKEN" };
-  return { store, vault, tabs, create, applied, base };
+  return { store, vault, tabs, dialogs, create, applied, base, native, chrome };
 }
 
 async function until(service: BrowserAuthorizations, id: string, status: string) {
@@ -111,7 +127,7 @@ test("background listener matches a login popup and the intended account after r
     await auth.tick();
     expect((await auth.find(ticket.id))?.status).toBe("pending");
     expect(await auth.cardStatus(ticket.id, (projectId) => projectId === f.base.projectId, true))
-      .toEqual({ stage: "wrong_account", origin, mode: "web" });
+      .toEqual({ stage: "wrong_account", origin, mode: "web", canFocus: true, nativeFocused: false, popup: true });
     expect(await auth.cardStatus(ticket.id, () => false, true)).toBeUndefined();
     await auth.close();
     f.tabs.get("popup")!.accountText = "Warehouse East";
@@ -124,6 +140,44 @@ test("background listener matches a login popup and the intended account after r
   } finally {
     await auth.close();
     await restored.close();
+    f.store.close();
+  }
+});
+
+test("native handoff targets only a live authorization tab or its popup, then hands back on completion", async () => {
+  const f = fixture();
+  const auth = f.create();
+  try {
+    const spec = loginSpec({ ...f.base, mode: "web", entry: origin + "/login", match: {
+      origin, pathPrefix: "/account", selector: "#account", text: "Warehouse East",
+    } }, callback, true);
+    const ticket = await auth.start(spec);
+    await until(auth, ticket.id, "pending");
+    const root = (await auth.location(ticket.id)).tabId;
+    f.tabs.set("unrelated", { id: "unrelated", url: origin + "/another", title: "Machine" });
+    f.tabs.set("popup", { id: "popup", openerId: root, url: origin + "/account", title: "Account" });
+    f.dialogs.set("popup", "prompt");
+    expect(await auth.cardStatus(ticket.id, () => true, true)).toMatchObject({ popup: true, dialog: "prompt" });
+    expect((await auth.cardStatus(ticket.id, () => true, false))?.dialog).toBeUndefined();
+    f.dialogs.delete("popup");
+    expect((await auth.cardStatus(ticket.id, () => true, true))?.dialog).toBeUndefined();
+    expect(await auth.nativeTabScope(ticket.id)).toEqual({ accountId: account, tabIds: [root, "popup"] });
+    await expect(auth.focusNative(ticket.id, "unrelated")).rejects.toThrow();
+    expect(await auth.focusNative(ticket.id)).toEqual({ focused: true });
+    expect(f.native).toEqual([{ accountId: account, handoffId: ticket.id, tabId: "popup" }]);
+    f.tabs.delete("popup");
+    await auth.focusNative(ticket.id);
+    expect(f.native.at(-1)).toEqual({ accountId: account, handoffId: ticket.id, tabId: root });
+    expect(auth.returnNative(ticket.id)).toEqual({ returned: true });
+    expect(f.native.at(-1)).toEqual({ accountId: account, handoffId: ticket.id });
+    await auth.focusNative(ticket.id);
+    f.tabs.set("second-popup", { id: "second-popup", openerId: root, url: origin + "/account", title: "Account", accountText: "Warehouse East" });
+    await until(auth, ticket.id, "applied");
+    expect(f.native.at(-1)).toEqual({ accountId: account, handoffId: ticket.id });
+    await expect(auth.focusNative(ticket.id)).rejects.toThrow();
+    expect(f.tabs.has("unrelated")).toBe(true);
+  } finally {
+    await auth.close();
     f.store.close();
   }
 });
@@ -193,7 +247,8 @@ test("device code polling backs off when the provider asks and grants only after
     await until(auth, ticket.id, "pending");
     const location = await auth.location(ticket.id);
     expect(location.userCode).toBe("MAO-DEMO");
-    expect(await auth.cardStatus(ticket.id, () => true, true)).toEqual({ stage: "waiting", origin, mode: "device", userCode: "MAO-DEMO" });
+    expect(await auth.cardStatus(ticket.id, () => true, true)).toEqual({ stage: "waiting", origin, mode: "device",
+      canFocus: true, nativeFocused: false, popup: false, userCode: "MAO-DEMO" });
     expect(await auth.cardStatus(ticket.id, () => true, false)).toEqual({ stage: "waiting", origin, mode: "device" });
     expect(JSON.stringify(location)).not.toContain("fixture-private-device-code");
     const due = () => f.store.db.query("UPDATE browser_authorizations SET next_poll=0 WHERE id=?").run(ticket.id);
@@ -238,7 +293,9 @@ test("status ticket streams a single sanitized card and rejects workspace traffi
     const viewer = socketData!.viewer;
     viewer.open({ data: socketData!, send: (frame) => frames.push(frame), close: (code) => { closed = code ?? 0; }, getBufferedAmount: () => 0 });
     for (let attempt = 0; attempt < 10 && !frames.length; attempt++) await new Promise<void>((resolve) => setTimeout(resolve, 10));
-    expect(frames).toEqual([JSON.stringify({ type: "authorization_status", status: { stage: "waiting", mode: "web", origin } })]);
+    expect(frames).toEqual([JSON.stringify({ type: "authorization_status", status: {
+      stage: "waiting", mode: "web", origin, canFocus: true, nativeFocused: false, popup: false,
+    } })]);
     f.store.cancelHumanActionCard(ticket.cardId, "admin");
     sockets.changed();
     for (let attempt = 0; attempt < 10 && frames.length < 2; attempt++) await new Promise<void>((resolve) => setTimeout(resolve, 10));
@@ -249,6 +306,66 @@ test("status ticket streams a single sanitized card and rejects workspace traffi
   } finally {
     sockets.close();
     await auth.close();
+    f.store.close();
+  }
+});
+
+test("native focus route accepts only a live card, selects its popup server-side and rejects supplied targets", async () => {
+  const f = fixture();
+  const system = f.store.createBusinessSystem({name:"Desktop handoff fixture"});
+  const project = f.store.createIntake({name:"Authorization",business_system_id:system.id,skip_default_units:true});
+  const unit = f.store.createBusinessUnit({id:"desktop-operator",businessSystemId:system.id,projectId:project.id,
+    kind:"operator",name:"Desktop Operator",status:"ready",metadata:{}});
+  const run = f.store.createBusinessRun(system.id,"manual",{},[],true)!;
+  const pending = f.store.listUnitRuns(run.id)[0];
+  const resource = businessResourceSignal(unit,pending,new Map([["WAREHOUSE_TOKEN","验收桌面授权"]]));
+  const queued = f.store.enqueueOperatorSignal({...resource,dedupeKey:"native-focus-api"});
+  f.store.db.query("UPDATE unit_runs SET status='waiting_resources',error='waiting-foreman-action',waiting_foreman_id=? WHERE id=?")
+    .run(queued.envelope.id,pending.id);
+  const workbench = new BrowserWorkbench(f.chrome,f.store,f.vault,() => {},{localTest:true});
+  try {
+    const spec = loginSpec({...f.base,projectId:project.id,signalId:queued.signal.id,mode:"web",entry:origin+"/login",match:{
+      origin,pathPrefix:"/account",selector:"#account",text:"Warehouse East",
+    }},callback,true);
+    const ticket = await workbench.auth.start(spec);
+    await until(workbench.auth,ticket.id,"pending");
+    const root = (await workbench.auth.location(ticket.id)).tabId;
+    f.tabs.set("auth-popup",{id:"auth-popup",openerId:root,title:"Popup",url:origin+"/account"});
+    const context = {admin:true,mailbox:false,canProject:(id:string) => id===project.id};
+    const request = (operation:string, payload:unknown, access = context) => workbench.handle(
+      new Request(origin+"/api/v1/browser/authorizations/"+ticket.id+"/"+operation,{
+        method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(payload),
+      }),access,
+    );
+    expect((await request("focus",{tabId:"auth-popup"})).status).toBe(400);
+    expect((await request("focus",{}, {...context,admin:false})).status).toBe(403);
+    expect((await request("focus",{}, {...context,mailbox:true})).status).toBe(403);
+    expect((await request("focus",{}, {...context,canProject:() => false})).status).toBe(403);
+    expect(f.native).toHaveLength(0);
+    expect(await (await request("focus",{})).json()).toEqual({focused:true});
+    expect(f.native.at(-1)).toEqual({accountId:account,tabId:"auth-popup",handoffId:ticket.id});
+    expect(await (await request("return",{})).json()).toEqual({returned:true});
+    expect(f.native.at(-1)).toEqual({accountId:account,handoffId:ticket.id});
+    f.tabs.delete("auth-popup");
+    f.tabs.delete(root);
+    await workbench.auth.tick();
+    expect(f.tabs.has(root)).toBe(false);
+    expect(await workbench.auth.cardStatus(ticket.id,() => true,true)).toMatchObject({canFocus:false,canReopen:true});
+    f.store.db.query("INSERT INTO browser_card_actions VALUES (?,?,?,?,?,?,?)")
+      .run(ticket.id,"prior-revision",root,"prior-document","[]","offered","");
+    expect(await (await request("focus",{})).json()).toEqual({focused:true});
+    expect(f.tabs.get(root)?.url).toBe(origin+"/login");
+    expect(f.native.at(-1)).toEqual({accountId:account,tabId:root,handoffId:ticket.id});
+    expect((await workbench.auth.actions.receipt(ticket.id))?.status).toBe("needs_observation");
+    expect((await workbench.auth.find(ticket.id))?.status).toBe("pending");
+    expect(f.store.listUnitRuns(run.id)[0].id).toBe(pending.id);
+    f.store.cancelHumanActionCard(ticket.cardId,"admin");
+    f.tabs.delete(root);
+    expect((await request("focus",{})).status).toBe(403);
+    await workbench.auth.tick();
+    expect(f.tabs.has(root)).toBe(false);
+  } finally {
+    await workbench.close();
     f.store.close();
   }
 });

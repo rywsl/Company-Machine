@@ -49,9 +49,11 @@ function BrowserSettingControl({connection}:{connection:ReturnType<typeof useWor
     </div>}
   </>;
 }
-export function BrowserCardAction({id}:{id:string}) {
+export function BrowserCardAction({id, needsSettings = false}:{id:string; needsSettings?:boolean}) {
   const open = useContext(BrowserNavigation);
-  return <button type="button" className="primary-button" onClick={() => open(id)}><MonitorIcon/> 打开授权页面</button>;
+  const status = useContext(BrowserPreferences)?.status;
+  if (!status || (status.enabled && !status.showWorkbench && !needsSettings)) return null;
+  return <button type="button" className="secondary-button" onClick={() => open(id)}><MonitorIcon/> {status.enabled && status.showWorkbench ? "在工作台查看原页" : "打开浏览器设置"}</button>;
 }
 type Workspace = { tabs: Tab[]; defaultAccountId: string };
 const tabsPath = (account: string) => "/accounts/" + encodeURIComponent(account) + "/tabs";

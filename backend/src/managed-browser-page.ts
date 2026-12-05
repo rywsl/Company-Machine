@@ -3,7 +3,8 @@ import { FactoryError } from "./legacy/errors";
 import { redactHumanActionText } from "./human-action-cards";
 
 export type BrowserCondition = { origin: string; pathPrefix?: string; selector?: string; text?: string; exactText?: boolean };
-export type CardControl = { id: string; name: string; role?: "button" | "link" | "tab"; selector?: string };
+export type BrowserCheckedState = boolean | "mixed";
+export type CardControl = { id: string; name: string; role?: "button" | "link" | "tab" | "checkbox" | "radio"; selector?: string; expectedChecked?: BrowserCheckedState };
 export type BrowserAction =
   | { type: "navigate"; url: string }
   | { type: "snapshot" }
@@ -14,8 +15,8 @@ export type BrowserAction =
   | { type: "waitFor"; selector: string; text?: string; timeoutMs?: number }
   | { type: "read"; selector: string };
 
-type ElementInfo = { tag: string; role?: string; label: string; selector?: string };
-export type BrowserActionResult = { url: string; title: string; text?: string; elements?: ElementInfo[]; matches?: boolean; documentId?: string };
+type ElementInfo = { tag: string; role?: string; label: string; selector?: string; checked?: BrowserCheckedState };
+export type BrowserActionResult = { url: string; title: string; text?: string; elements?: ElementInfo[]; matches?: boolean; documentId?: string; checked?: BrowserCheckedState };
 export type BrowserInput =
   | { type: "mouse"; action: "move" | "down" | "up" | "wheel"; normalized?: boolean; x: number; y: number; button?: "left" | "middle" | "right"; buttons?: number; deltaX?: number; deltaY?: number; modifiers?: number; clickCount?: number }
   | { type: "key"; action: "down" | "up"; key: string; code?: string; keyCode?: number; modifiers?: number }
@@ -125,8 +126,50 @@ function inspectPage(action: PageAction, origins: readonly string[] | undefined)
     return { ...result, failure: "challenge" };
   }
   const textOf = (element: Element) => (element instanceof HTMLElement ? element.innerText : element.textContent) ?? "";
+  const privateField = "input,textarea,select,[contenteditable]:not([contenteditable=false])";
+  const publicText = (element: Element) => {
+    const excluded = privateField + ",script,style,template";
+    if (element.closest(excluded)) return "";
+    if (!element.querySelector(excluded)) return textOf(element);
+    const walker = document.createTreeWalker(element,NodeFilter.SHOW_TEXT);
+    const parts: string[] = [];
+    for (let child = walker.nextNode(); child; child = walker.nextNode()) {
+      if (!child.parentElement?.closest(excluded)) parts.push(child.textContent ?? "");
+    }
+    return parts.join(" ");
+  };
+  const accessibleName = (element: Element) => {
+    const references = element.getAttribute("aria-labelledby")?.trim().split(/\s+/) ?? [];
+    const referredName = references.map(id => {
+      const label = document.getElementById(id);
+      return label && label !== element ? publicText(label) : "";
+    }).join(" ").trim();
+    const directName = element.getAttribute("aria-label")?.trim();
+    if (referredName || directName) return referredName || directName || "";
+    if (element instanceof HTMLInputElement) {
+      const labels = Array.from(element.labels ?? [], label => publicText(label)).join(" ").trim();
+      return labels || (element.type === "submit" ? element.value : "");
+    }
+    return publicText(element);
+  };
+  const roleOf = (element: Element) => {
+    const explicit = element.getAttribute("role");
+    if (element instanceof HTMLInputElement) {
+      if (element.type === "checkbox" || element.type === "radio") return element.type;
+      if (element.type === "submit") return "button";
+      return "";
+    }
+    return explicit || (element.tagName === "BUTTON" ? "button" : element.matches("a[href]") ? "link" : "");
+  };
+  const checkedState = (element: Element, role: string): BrowserCheckedState | undefined => {
+    if (role !== "checkbox" && role !== "radio") return;
+    if (element instanceof HTMLInputElement) return role === "checkbox" && element.indeterminate ? "mixed" : element.checked;
+    const aria = element.getAttribute("aria-checked");
+    if (aria === "true" || aria === "false") return aria === "true";
+    if (aria === "mixed" && role === "checkbox") return aria;
+  };
   if (action.type === "snapshot") {
-    const controls = document.querySelectorAll("a[href],button,input,select,textarea,[role=button],[role=link],h1,h2,h3,label");
+    const controls = document.querySelectorAll("a[href],button,input,select,textarea,[role=button],[role=link],[role=checkbox],[role=radio],h1,h2,h3,label");
     const elements = Array.from(controls).filter(visible).slice(0, 120).map(element => {
       const tag = element.tagName.toLowerCase();
       const name = element.getAttribute("name");
@@ -134,9 +177,13 @@ function inspectPage(action: PageAction, origins: readonly string[] | undefined)
       const candidate = element.id ? "#" + CSS.escape(element.id)
         : testId ? '[data-testid="' + CSS.escape(testId) + '"]'
           : name ? tag + '[name="' + CSS.escape(name) + '"]' : tag;
+      const role = roleOf(element);
+      const checked = checkedState(element,role);
+      const nativeControl = element instanceof HTMLInputElement && ["checkbox","radio","submit"].includes(element.type);
       return {
-        tag, role: element.getAttribute("role")?.slice(0, 64),
-        label: (element.getAttribute("aria-label") || element.getAttribute("placeholder") || textOf(element)).trim().slice(0, 240),
+        tag, role: nativeControl ? role : element.getAttribute("role")?.slice(0, 64),
+        label: (accessibleName(element) || element.getAttribute("placeholder") || "").trim().slice(0, 240),
+        ...(checked === undefined ? {} : {checked}),
         ...(candidate.length <= 256 && document.querySelectorAll(candidate).length === 1 ? { selector: candidate } : {}),
       };
     });
@@ -144,7 +191,7 @@ function inspectPage(action: PageAction, origins: readonly string[] | undefined)
   }
   const semantic = action.type === "cardControl" ? action.control : undefined;
   const selector = action.type === "probe" ? action.condition.selector : action.type === "cardControl"
-    ? action.control.selector || "button,a[href],[role=button],[role=tab],[role=link]" : action.selector;
+    ? action.control.selector || "button,a[href],input[type=checkbox],input[type=radio],input[type=submit],[role=button],[role=tab],[role=link],[role=checkbox],[role=radio]" : action.selector;
   if (action.type === "probe" && action.condition.pathPrefix) {
     const prefix = action.condition.pathPrefix;
     if (location.pathname !== prefix && !location.pathname.startsWith(prefix.endsWith("/") ? prefix : prefix + "/")) return { ...result, matches: false };
@@ -157,15 +204,21 @@ function inspectPage(action: PageAction, origins: readonly string[] | undefined)
   let matches: Element[];
   try { matches = Array.from(document.querySelectorAll(selector)).filter(visible); }
   catch { return { ...result, failure: "selector" }; }
+  let checked: BrowserCheckedState | undefined;
   if (semantic) {
     const normalize = (value: string) => value.trim().replace(/\s+/g, " ");
     matches = matches.filter(element => {
-      if (element.closest('input,textarea,select,[contenteditable=true]') || element.matches(':disabled,[aria-disabled=true]')) return false;
-      const role = element.getAttribute("role") || (element.tagName === "BUTTON" ? "button" : element.matches("a[href]") ? "link" : "");
-      const label = normalize(element.getAttribute("aria-label") || textOf(element));
-      return (!semantic.role || semantic.role === role) && label === normalize(semantic.name);
+      if (element.closest("[contenteditable]:not([contenteditable=false]),[aria-disabled=true]") || element.matches(":disabled")) return false;
+      if (!(element instanceof HTMLInputElement) && element.closest(privateField)) return false;
+      const role = roleOf(element);
+      if (!["button","link","tab","checkbox","radio"].includes(role) || semantic.role && semantic.role !== role) return false;
+      if ((role === "checkbox" || role === "radio") && checkedState(element,role) === undefined) return false;
+      return normalize(accessibleName(element)) === normalize(semantic.name);
     });
-    if (action.type === "cardControl" && !action.activate) return {...result,matches:matches.length===1};
+    if (matches.length === 1) checked = checkedState(matches[0],roleOf(matches[0]));
+    if (action.type === "cardControl" && !action.activate) {
+      return {...result,matches:matches.length===1,...(checked === undefined ? {} : {checked})};
+    }
   }
   if (action.type === "probe" || action.type === "waitFor") {
     const text = action.type === "probe" ? action.condition.text : action.text;
@@ -199,7 +252,14 @@ function inspectPage(action: PageAction, origins: readonly string[] | undefined)
   const x = (Math.min(innerWidth, rect.right) + left) / 2;
   const y = (Math.min(innerHeight, rect.bottom) + top) / 2;
   const topmost = document.elementFromPoint(x, y);
-  return topmost && element.contains(topmost) ? { ...result, point: { x, y } } : { ...result, failure: "covered" };
+  if (!topmost || !element.contains(topmost)) return { ...result, failure: "covered" };
+  if (action.type === "cardControl" && action.activate && (checked !== undefined || semantic?.expectedChecked !== undefined)) {
+    if (semantic?.expectedChecked !== checkedState(element,roleOf(element))) return {...result,failure:"stale-control"};
+    // Check state and activate the same element in one browser task, before page code can toggle it.
+    HTMLElement.prototype.click.call(element);
+    return result;
+  }
+  return { ...result, point: { x, y } };
 }
 
 function checkPageAction(action: PageAction) {
@@ -228,6 +288,7 @@ export async function browserPageAction(chrome: ChromeSession, sessionId: string
   const { point, failure, ...result } = response;
   if (failure === "origin") throw outsideScope();
   if (failure === "challenge") throw humanVerification();
+  if (failure === "stale-control") throw elementFailure("控件的选中状态已经改变，请重新观察");
   if (failure) throw elementFailure("网页元素不可操作");
   if ((action.type === "click" || action.type === "cardControl" && action.activate) && point) {
     await browserInput(chrome, sessionId, { type: "mouse", action: "down", ...point }, scale);

@@ -140,6 +140,35 @@ export class BrowserWorkbench {
         if (!row) return json({error:"找不到授权事项"},404);
         const spec = JSON.parse(row.config);
         if (!await access.canProject(spec.projectId)) return denied();
+        if ((sub === "focus" || sub === "return") && !tabId && method === "POST") {
+          if (!access.admin || access.mailbox || !/^[\w-]{1,96}$/.test(id)) return denied();
+          if (Object.keys(await body()).length) return json({error:"此操作只接受授权事项"},400);
+          const store = access.transaction ?? this.store;
+          const current = async () => {
+            const [signal, card, live] = await Promise.all([
+              getPendingBusinessResourceSignal(store.db, spec.signalId),
+              store.db.query<{status:string; project_id:string}>(
+                "SELECT status,project_id FROM human_action_cards WHERE source_ref=? AND kind='browser_authorization'",
+              ).get(id),
+              store.db.query<{status:string; expires:string; config:string}>(
+                "SELECT status,expires,config FROM browser_authorizations WHERE id=?",
+              ).get(id),
+            ]);
+            return Boolean(signal && signal.project_id === spec.projectId && signal.names.includes(spec.name) &&
+              card && card.project_id === spec.projectId && ["open","claimed"].includes(card.status) &&
+              live?.status === "pending" && live.config === row.config && live.expires > store.timestamp());
+          };
+          if (!await current()) return denied();
+          if (sub === "return") return json(this.auth.returnNative(id));
+          const selected = await this.auth.nativeTabScope(id);
+          const target = selected.tabIds.at(-1);
+          const available = target ? await this.chrome.canFocusAuthorization(selected.accountId, target)
+            : await this.chrome.canReopenAuthorization(selected.accountId);
+          if (!available) {
+            return json({code:"BROWSER_NATIVE_DESKTOP_UNAVAILABLE",error:"当前运行环境无法打开此 Chrome 桌面标签页"},409);
+          }
+          return json(await this.auth.focusNative(id, undefined, current));
+        }
         if ((sub === "presentation" || sub === "action") && !tabId && method === "POST") {
           if (sub === "action" ? (!access.admin || access.mailbox) : (!access.admin && !access.mailbox)) return denied();
           const store=access.transaction ?? this.store;
