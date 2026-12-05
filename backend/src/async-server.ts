@@ -2,7 +2,7 @@ import { pendingActions as selectPendingActions, secretRequestState } from "./pe
 import { repositoryReference } from "./project-sources";
 import { authoredProjectSourceFormat, authoredProjectSourceReceipt, captureAuthoredProjectSource, checkoutAuthoredProjectSource, type AuthoredProjectSnapshot } from "./authored-project-source";
 import { ManagedBrowser } from "./managed-browser";
-import { BrowserWorkbench, browserCallbackPath, signedInBrowserAccounts } from "./browser-workbench";
+import { BrowserWorkbench, browserCallbackPath, browserStreamPath, signedInBrowserAccounts } from "./browser-workbench";
 import { browserMailboxInbox } from "./foreman-mailbox";
 import { webStaticResponse } from "./web-static";
 import { existsSync, lstatSync, readFileSync } from "node:fs";
@@ -3131,7 +3131,7 @@ export async function startAsyncServer(options: AsyncBusinessAppOptions & { port
     hostname: options.hostname ?? process.env.HOST ?? "127.0.0.1",
     fetch(request, server) {
       const path = new URL(request.url).pathname;
-      if ((request.method === "GET" && (path === "/api/v1/events" || path === "/api/async/events"))
+      if ((request.method === "GET" && (path === "/api/v1/events" || path === "/api/async/events" || browserStreamPath.test(path)))
         || path.startsWith("/api/archive-downloads/") || /^\/api\/(?:v1|async)\/business-(?:bundles\/|systems\/(?:import-package$|[^/]+\/package$))/.test(path)) server.timeout(request, 0);
       return app.fetch(request);
     },

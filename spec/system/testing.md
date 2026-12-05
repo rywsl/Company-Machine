@@ -133,7 +133,7 @@ Kiri 厂长验收必须在 Linux 进程中执行。验收前用 `MAO_CONTAINER_R
 | `tools/sql-compatibility-harness.ts` | 真实 SQLite、PostgreSQL、MySQL provider 的异步服务启动、HTTP 健康检查、连接校验、重复 schema 初始化、迁移摘要和版本、表与索引统计、参数安全、幂等 BusinessRun、Artifact/Material、事件追加、并发序号分配、HMAC Ingress、Bearer 二进制 CAS 摄入、Ingress 重放保护、Delivery Webhook 失败重试、交付回执、Promise-only AsyncRunRepository、AsyncWarehouse、AsyncReceiptRepository、AsyncApprovalRepository、AsyncSchedulerRepository、AsyncLineRunner、AsyncJobCache 的 Job/Run、CAS/封存/血缘/物化、审批、调度、缓存和校验路径。动态异步路径还验证 Map 展开与 max_parallel 恢复、Subline 父子 Run、Until 迭代恢复和 Planner 冻结计划挂接、Registry 脚本工位从入队到封存输出的执行，以及通过同步 StateDatabase 注入的 Legacy JobStore、RunStore、LineRunner、Warehouse、ReceiptStore、TriggerEngine 和 Scheduler/Sink smoke。每个真实 provider 应达到 54 项测试和 52 条业务路径。真实 provider 不可用时失败且不产生隐藏 skip |
 | `backend/tests/async-db.test.ts` | Promise-only AsyncBusinessStore 的业务系统、项目、业务单元、物料、Run、密钥申请、对话、Foreman 队列和事件事务。覆盖厂长开单的可信来源、终态事件绑定和两个连接恢复同一封结果 |
 | `backend/tests/secret-validator.test.ts` | 固定非 LLM 项目密钥 validator 的 Vault 回读、验证摘要、失败后卡片重开与成功后请求可用，覆盖同步和异步控制面 |
-| `backend/tests/managed-browser.test.ts` | 托管 Chrome 默认关闭、账号状态持久化与目标地址边界。配置 `MAO_TEST_CHROME` 后运行真实 Chrome 验收，覆盖登录页面、弹出标签页、浏览器投影、操作权交接、不同账号隔离与重启恢复 |
+| `backend/tests/managed-browser.test.ts` | 托管 Chrome 默认关闭，复用已安装版本，持久化账号并校验目标地址。配置 `MAO_TEST_CHROME` 后用真实 Chrome 验证登录、弹出标签页、高分屏截图、连续投影及断开后的页面操作、账号隔离与重启恢复 |
 | `backend/tests/capability-resolution.test.ts` | 同步和异步 SANDBOX_GRANT_UNSUPPORTED capability resolution 的结构化动作、运行恢复和无镜像权限边界 |
 | `backend/tests/constitution-action.test.ts` | 同步和异步 Constitution 修改申请卡片、结构化选项和治理边界，不直接写入 Registry |
 | `backend/tests/legacy-async.test.ts` | Promise-only AsyncJobRepository 的 Job 创建、状态迁移、领域错误恢复和并发事件序号 |

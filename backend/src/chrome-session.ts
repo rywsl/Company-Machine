@@ -18,11 +18,17 @@ export const pause = (milliseconds: number) => new Promise<void>(resolve => setT
 export class ChromeSession {
   private counter = 0;
   private readonly commands = new Map<number, Command>();
+  private readonly views = new Map<string, { frame(data: string, sequence: number): void; close(): void }>();
 
   private constructor(private readonly child: ReturnType<typeof Bun.spawn>, private readonly socket: WebSocket) {
     socket.addEventListener("message", (message: MessageEvent) => {
       if (typeof message.data !== "string") return;
       const data = JSON.parse(message.data);
+      if (data.method === "Page.screencastFrame") {
+        this.views.get(data.sessionId)?.frame(data.params.data, data.params.sessionId);
+        return;
+      }
+      if (data.method === "Target.detachedFromTarget") this.views.get(data.params.sessionId)?.close();
       const command = this.commands.get(data.id);
       if (!command) return;
       this.commands.delete(data.id);
@@ -36,6 +42,7 @@ export class ChromeSession {
         command.reject(disconnected());
       }
       this.commands.clear();
+      for (const view of this.views.values()) view.close();
     });
   }
 
@@ -90,6 +97,54 @@ export class ChromeSession {
 
   async targets(): Promise<ChromeTarget[]> {
     return (await this.send<{ targetInfos: ChromeTarget[] }>("Target.getTargets")).targetInfos.filter(target => target.type === "page");
+  }
+
+  async screencast(targetId: string, signal: AbortSignal): Promise<ReadableStream<Uint8Array>> {
+    signal.throwIfAborted();
+    const { sessionId } = await this.send<{sessionId: string}>("Target.attachToTarget", {targetId, flatten:true});
+    let controller: ReadableStreamDefaultController<Uint8Array>;
+    let latest: string | undefined;
+    let closed = false;
+    const finish = (notifyReader: boolean) => {
+      if (closed) return;
+      closed = true;
+      latest = undefined;
+      signal.removeEventListener("abort", close);
+      this.views.delete(sessionId);
+      if (notifyReader) controller.close();
+      void this.send("Target.detachFromTarget", {sessionId}).catch(() => undefined);
+    };
+    const close = () => finish(true);
+    const flush = () => {
+      if (!latest || (controller.desiredSize ?? 0) <= 0 || closed) return;
+      // Each JPEG is preceded by its four-byte big-endian length. Never queue a history of missed frames.
+      const size = Buffer.byteLength(latest, "base64");
+      const packet = Buffer.alloc(4 + size);
+      packet.writeUInt32BE(size);
+      packet.write(latest, 4, size, "base64");
+      latest = undefined;
+      controller.enqueue(packet);
+    };
+    const stream = new ReadableStream<Uint8Array>({
+      start(value) { controller = value; },
+      pull: flush,
+      cancel: () => finish(false),
+    });
+    this.views.set(sessionId, {close, frame: (data, sequence) => {
+      latest = data;
+      flush();
+      void this.send("Page.screencastFrameAck", {sessionId:sequence}, sessionId).catch(close);
+    }});
+    signal.addEventListener("abort", close, {once:true});
+    try {
+      signal.throwIfAborted();
+      await this.send("Page.bringToFront", {}, sessionId);
+      await this.send("Page.startScreencast", {format:"jpeg", quality:92, everyNthFrame:1}, sessionId);
+      return stream;
+    } catch (error) {
+      close();
+      throw error;
+    }
   }
 
   async close(): Promise<void> {

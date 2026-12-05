@@ -79,7 +79,7 @@ async function keyInput(chrome: ChromeSession, sessionId: string, input: Extract
   }, sessionId);
 }
 
-export async function browserInput(chrome: ChromeSession, sessionId: string, input: BrowserInput) {
+export async function browserInput(chrome: ChromeSession, sessionId: string, input: BrowserInput, scale = 1) {
   if (input.type === "key") return keyInput(chrome, sessionId, input);
   if (input.type === "text") {
     if (typeof input.text !== "string" || input.text.length > 16_384) throw invalidInput();
@@ -96,9 +96,9 @@ export async function browserInput(chrome: ChromeSession, sessionId: string, inp
     || (input.deltaY !== undefined && !boundedNumber(input.deltaY, -4096, 4096))) throw invalidInput();
   const button = input.button ?? (input.action === "down" || input.action === "up" ? "left" : "none");
   await chrome.send("Input.dispatchMouseEvent", {
-    type: mouseEvents[input.action], x: input.x, y: input.y, button, buttons: input.buttons,
+    type: mouseEvents[input.action], x: input.x * scale, y: input.y * scale, button, buttons: input.buttons,
     modifiers: input.modifiers, clickCount: input.clickCount ?? (button === "none" ? 0 : 1),
-    ...(input.action === "wheel" ? { deltaX: input.deltaX ?? 0, deltaY: input.deltaY ?? 0 } : {}),
+    ...(input.action === "wheel" ? { deltaX: (input.deltaX ?? 0) * scale, deltaY: (input.deltaY ?? 0) * scale } : {}),
   }, sessionId);
 }
 
@@ -196,7 +196,7 @@ function checkPageAction(action: PageAction) {
   if (action.type === "press" && (typeof action.key !== "string" || !action.key || action.key.length > 64)) throw invalidInput();
 }
 
-export async function browserPageAction(chrome: ChromeSession, sessionId: string, action: PageAction, origins?: readonly string[]): Promise<BrowserActionResult> {
+export async function browserPageAction(chrome: ChromeSession, sessionId: string, action: PageAction, origins?: readonly string[], scale = 1): Promise<BrowserActionResult> {
   checkPageAction(action);
   const { frameTree } = await chrome.send<{ frameTree: { frame: { id: string } } }>("Page.getFrameTree", {}, sessionId);
   const { executionContextId } = await chrome.send<{ executionContextId: number }>("Page.createIsolatedWorld", {
@@ -213,8 +213,8 @@ export async function browserPageAction(chrome: ChromeSession, sessionId: string
   if (failure === "challenge") throw humanVerification();
   if (failure) throw elementFailure("网页元素不可操作");
   if (action.type === "click" && point) {
-    await browserInput(chrome, sessionId, { type: "mouse", action: "down", ...point });
-    await browserInput(chrome, sessionId, { type: "mouse", action: "up", ...point });
+    await browserInput(chrome, sessionId, { type: "mouse", action: "down", ...point }, scale);
+    await browserInput(chrome, sessionId, { type: "mouse", action: "up", ...point }, scale);
   }
   if (action.type === "fill") {
     await keyInput(chrome, sessionId, { type: "key", action: "down", key: "Backspace" });

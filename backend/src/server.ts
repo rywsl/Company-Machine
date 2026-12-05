@@ -1,6 +1,6 @@
 import { pendingActions as selectPendingActions, secretRequestState } from "./pending-actions";
 import { ManagedBrowser } from "./managed-browser";
-import { BrowserWorkbench, browserCallbackPath, signedInBrowserAccounts } from "./browser-workbench";
+import { BrowserWorkbench, browserCallbackPath, browserStreamPath, signedInBrowserAccounts } from "./browser-workbench";
 import { browserMailboxInbox } from "./foreman-mailbox";
 import { webStaticResponse } from "./web-static";
 import { readRunWorkLog, workLogBefore } from "./run-work-log";
@@ -4236,7 +4236,7 @@ export function startServer(options: BackendAppOptions & { port?: number; hostna
       hostname: options.hostname ?? process.env.HOST ?? "127.0.0.1",
       fetch(request, server) {
         const path = new URL(request.url).pathname;
-        if ((request.method === "GET" && path === "/api/v1/events") || isArchiveRoute(path)) server.timeout(request, 0);
+        if ((request.method === "GET" && (path === "/api/v1/events" || browserStreamPath.test(path))) || isArchiveRoute(path)) server.timeout(request, 0);
         return app.fetch(request);
       },
     });

@@ -24,7 +24,7 @@ type Scope = { origins: readonly string[] };
 type TabSlot = Omit<BrowserTab, "title">;
 type Account = BrowserAccount & { tabs: TabSlot[] };
 type Viewport = { width: number; height: number; scale: number };
-type LiveTab = { targetId: string; sessionId?: string; viewport?: string };
+type LiveTab = { targetId: string; sessionId?: string; viewport?: string; inputScale?: number };
 type RunningAccount = { chrome: ChromeSession; tabs: Map<string, LiveTab>; sync?: Promise<BrowserTab[]> };
 type BrowserOptions = { root: string; executable?: string; onChanged?: (status: BrowserStatus) => void; allowLoopback?: boolean; clock?: Clock };
 
@@ -381,25 +381,37 @@ export class ManagedBrowser {
     if (!live.sessionId) {
       live.sessionId = (await running.chrome.send<{ sessionId: string }>("Target.attachToTarget", { targetId: live.targetId, flatten: true })).sessionId;
     }
-    return { chrome: running.chrome, sessionId: live.sessionId, info, slot };
+    return { chrome: running.chrome, sessionId: live.sessionId, info, slot, live };
   }
 
   async incarnation(accountId: string, tabId: string): Promise<string> {
     return (await this.target(accountId, tabId)).info.targetId;
   }
 
+  private async viewportTarget(accountId: string, tabId: string, viewport?: Viewport, streaming = false) {
+    const target = await this.target(accountId, tabId);
+    const inputScale = streaming && viewport ? viewport.scale : 1;
+    if (viewport && (target.live.viewport !== JSON.stringify(viewport) || target.live.inputScale !== inputScale)) {
+      await target.chrome.send("Emulation.setDeviceMetricsOverride", {width:viewport.width, height:viewport.height,
+        deviceScaleFactor:viewport.scale, mobile:false, scale:inputScale, dontSetVisibleSize:streaming}, target.sessionId);
+      if (streaming) await target.chrome.send("Emulation.setVisibleSize", {width:Math.round(viewport.width * inputScale),
+        height:Math.round(viewport.height * inputScale)}, target.sessionId);
+      target.live.inputScale = inputScale;
+      target.live.viewport = JSON.stringify(viewport);
+    }
+    return target;
+  }
+
+  async screencast(accountId: string, tabId: string, viewport: Viewport, signal: AbortSignal) {
+    return this.serial(accountId, tabId, async () => {
+      const { chrome, info } = await this.viewportTarget(accountId, tabId, viewport, true);
+      return chrome.screencast(info.targetId, signal);
+    });
+  }
+
   async capture(accountId: string, tabId: string, viewport?: Viewport): Promise<{ bytes: Uint8Array; width: number; height: number }> {
     return this.serial(accountId, tabId, async () => {
-      const { chrome, sessionId } = await this.target(accountId, tabId);
-      if (viewport) {
-        const live = (await this.profiles.get(accountId))?.tabs.get(tabId);
-        const size = JSON.stringify(viewport);
-        if (live && live.viewport !== size) {
-          await chrome.send("Emulation.setDeviceMetricsOverride", { width: viewport.width, height: viewport.height,
-            deviceScaleFactor: viewport.scale, mobile: false }, sessionId);
-          live.viewport = size;
-        }
-      }
+      const { chrome, sessionId } = await this.viewportTarget(accountId, tabId, viewport);
       const layout = await chrome.send<{ cssVisualViewport: { clientWidth: number; clientHeight: number } }>("Page.getLayoutMetrics", {}, sessionId);
       const { data } = await chrome.send<{ data: string }>("Page.captureScreenshot", { format: "png", optimizeForSpeed: true, captureBeyondViewport: false }, sessionId);
       return { bytes: Buffer.from(data, "base64"), width: layout.cssVisualViewport.clientWidth, height: layout.cssVisualViewport.clientHeight };
@@ -429,8 +441,8 @@ export class ManagedBrowser {
   async input(accountId: string, tabId: string, token: string, input: BrowserInput): Promise<void> {
     return this.serial(accountId, tabId, async () => {
       if (this.lease(accountId, tabId, token).owner.kind !== "human") throw tabBusy();
-      const { chrome, sessionId } = await this.target(accountId, tabId);
-      await browserInput(chrome, sessionId, input);
+      const { chrome, sessionId, live } = await this.target(accountId, tabId);
+      await browserInput(chrome, sessionId, input, live.inputScale);
     });
   }
 
@@ -444,7 +456,7 @@ export class ManagedBrowser {
       const origins = lease.owner.kind === "human" ? undefined : lease.owner.origins;
       const address = action.type === "navigate" ? browserAddress(action.url, this.options.allowLoopback) : undefined;
       if (address && origins) checkOrigin(address, origins);
-      const { chrome, sessionId, info, slot } = await this.target(accountId, tabId);
+      const { chrome, sessionId, info, slot, live } = await this.target(accountId, tabId);
       if (origins) checkOrigin(info.url, origins, action.type === "navigate" || action.type === "waitFor");
       if (action.type === "navigate") {
         if (!address) throw new FactoryError("BROWSER_INPUT_INVALID", "浏览器网址格式无效");
@@ -454,7 +466,7 @@ export class ManagedBrowser {
         this.save();
         return { url: slot.url, title: "" };
       }
-      const response = await browserPageAction(chrome, sessionId, action, origins);
+      const response = await browserPageAction(chrome, sessionId, action, origins, live.inputScale);
       return { ...response, url: publicAddress(response.url) };
     });
     if (action.type !== "waitFor") return execute();
