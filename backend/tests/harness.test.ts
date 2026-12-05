@@ -502,12 +502,11 @@ describe("official Harness boundary", () => {
     expect(codex).toContain("-c");
     expect(codex).toContain('model_reasoning_effort="high"');
     const claude = officialCliInvocation(officialHarness("claude-code")!, {
-      task: "build", contract: "write tests", model: "claude", cwd: "/workspace", thinkingEffort: "max", sessionBudgetUsd: 2.5,
+      task: "build", contract: "write tests", model: "claude", cwd: "/workspace", thinkingEffort: "max",
     });
     expect(claude).toContain("--effort");
     expect(claude).toContain("max");
-    expect(claude).toContain("--max-budget-usd");
-    expect(claude).toContain("2.5");
+    expect(claude).not.toContain("--max-budget-usd");
     const pi = officialCliInvocation(officialHarness("pi")!, {
       task: "build", contract: "write tests", model: "pi", cwd: "/workspace", thinkingEffort: "high",
     });
@@ -764,14 +763,14 @@ describe("official Harness boundary", () => {
     const fixture = terminalFixture([
       frame({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }),
       frame({ jsonrpc: "2.0", id: 2, result: { sessionId: "session", configOptions: options } }),
-      selected(4, "high"), selected(5, 128000), selected(6, 8), selected(7, 2),
+      selected(4, "high"), selected(5, 128000), selected(6, 8),
       frame({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } }),
     ], false, definition);
-    const session = await fixture.transport.start({ ...acpRequest, thinkingEffort: "high", contextTokens: 128000, maxTurns: 8, sessionBudgetUsd: 2, requireExecutionParameters: true });
+    const session = await fixture.transport.start({ ...acpRequest, thinkingEffort: "high", contextTokens: 128000, maxTurns: 8, requireExecutionParameters: true });
     expect(fixture.writes.map(({ method }) => method)).toEqual([
-      "initialize", "session/new", "session/set_config_option", "session/set_config_option", "session/set_config_option", "session/set_config_option", "session/prompt",
+      "initialize", "session/new", "session/set_config_option", "session/set_config_option", "session/set_config_option", "session/prompt",
     ]);
-    expect(fixture.writes.slice(2, 6).map(({ params }) => params?.value)).toEqual(["high", 128000, 8, 2]);
+    expect(fixture.writes.slice(2, 5).map(({ params }) => params?.value)).toEqual(["high", 128000, 8]);
     await collectPrompt(session);
 
     const missing = terminalFixture([

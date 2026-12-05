@@ -14,6 +14,25 @@ async function jsonResponse(response: Response) {
 }
 
 describe("Bun business backend", () => {
+  test("scopes effort to the selected model, endpoint and Harness and clears an explicit override", async () => {
+    const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false });
+    const query = async (model: string, extra = "") => (await app.fetch(new Request(
+      "http://localhost/api/web/harnesses/thinking?runtime=claude-code&model=" + model + extra))).json() as Promise<{ options: string[] }>;
+    const configure = async (fields: object) => app.fetch(new Request("http://localhost/api/web/harnesses/configure", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ runtime: "claude-code", role: "foreman", model: "claude-opus-4-7", ...fields }),
+    }));
+    try {
+      expect((await query("claude-opus-4-7")).options).toContain("xhigh");
+      expect((await query("claude-opus-4-6")).options).not.toContain("xhigh");
+      expect((await query("claude-opus-4-7", "&base_url=https://unknown.example")).options).toEqual([]);
+      expect((await configure({ thinking_effort: "xhigh" })).status).toBe(200);
+      expect((await jsonResponse(await configure({}))).profile.thinking_effort).toBe("xhigh");
+      expect((await configure({ model: "claude-opus-4-6", thinking_effort: "xhigh" })).status).toBe(400);
+      expect((await jsonResponse(await configure({ thinking_effort: null }))).profile.thinking_effort).toBeNull();
+    } finally { app.stop(); }
+  });
+
   test("does not persist host timeout or retry controls in Harness profiles", async () => {
     const root = mkdtempSync(join(tmpdir(), "mao-harness-timeout-"));
     const dbPath = join(root, "factory.db");
@@ -26,13 +45,15 @@ describe("Bun business backend", () => {
       app.store.saveHarnessProfile({ runtime: "codex", role: "operator", baseUrl: "", model: "gpt-6.2-sol", mode: "session", thinkingEffort: "low", contextTokens: 64000 });
       const advanced = await configure({ session_timeout_s: 45, thinking_effort: "max", context: 256000, session_budget_usd: 2, daily_budget_usd: 12, max_turns: 30, max_attempts: 3, backoff_s: 15 });
       const advancedProfile = (await jsonResponse(advanced)).profile;
-      expect(advancedProfile).toMatchObject({ thinking_effort: "max", context: 256000, session_budget_usd: 2, daily_budget_usd: 12, max_turns: 30 });
+      expect(advancedProfile).toMatchObject({ thinking_effort: "max", context: 256000, max_turns: 30 });
+      expect(advancedProfile).not.toHaveProperty("session_budget_usd");
+      expect(advancedProfile).not.toHaveProperty("daily_budget_usd");
       expect(advancedProfile).not.toHaveProperty("session_timeout_s");
       expect(advancedProfile).not.toHaveProperty("max_attempts");
       expect(advancedProfile).not.toHaveProperty("backoff_s");
       const reopened = new SqliteStore(dbPath, dbPath);
       try {
-        expect(reopened.listHarnessProfiles().find((item) => item.role === "foreman")).toMatchObject({ thinkingEffort: "max", contextTokens: 256000, sessionBudgetUsd: 2, dailyBudgetUsd: 12, maxTurns: 30 });
+        expect(reopened.listHarnessProfiles().find((item) => item.role === "foreman")).toMatchObject({ thinkingEffort: "max", contextTokens: 256000, maxTurns: 30 });
         expect(reopened.listHarnessProfiles().find((item) => item.role === "operator")).toMatchObject({ thinkingEffort: "low", contextTokens: 64000 });
       }
       finally { reopened.close(); }

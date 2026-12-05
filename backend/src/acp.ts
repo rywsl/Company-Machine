@@ -26,7 +26,7 @@ export type AcpSpawn = (argv: string[], options: Pick<HarnessSessionRequest, "cw
 
 const PROMPT_ID = 3;
 
-type ExecutionParameter = "thinkingEffort" | "contextTokens" | "maxTurns" | "sessionBudgetUsd";
+type ExecutionParameter = "thinkingEffort" | "contextTokens" | "maxTurns";
 
 function object(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
@@ -49,7 +49,6 @@ function optionFor(state: Record<string, unknown>, parameter: ExecutionParameter
     thinkingEffort: ["thinking", "thinking_effort", "reasoning_effort", "effort"],
     contextTokens: ["context", "context_tokens", "context_window", "max_context", "max_context_tokens"],
     maxTurns: ["max_turns", "max_turns_per_session", "turns"],
-    sessionBudgetUsd: ["session_budget_usd", "max_budget_usd", "budget_usd", "budget"],
   };
   return configOptions(state).find((option) => {
     const category = typeof option.category === "string" ? option.category.toLowerCase() : "";
@@ -88,12 +87,11 @@ function requestedExecutionParameters(request: HarnessSessionRequest): Array<[Ex
     ["thinkingEffort", request.thinkingEffort],
     ["contextTokens", request.contextTokens],
     ["maxTurns", request.maxTurns],
-    ["sessionBudgetUsd", request.sessionBudgetUsd],
   ] as Array<[ExecutionParameter, string | number | undefined]>).filter((entry): entry is [ExecutionParameter, string | number] => entry[1] !== undefined);
 }
 
 function executionParameterLabel(parameter: ExecutionParameter): string {
-  return parameter === "thinkingEffort" ? "thinking_effort" : parameter === "contextTokens" ? "context" : parameter === "maxTurns" ? "max_turns" : "session_budget_usd";
+  return parameter === "thinkingEffort" ? "thinking_effort" : parameter === "contextTokens" ? "context" : "max_turns";
 }
 
 function mergeConfigState(previous: Record<string, unknown>, updated: Record<string, unknown>): Record<string, unknown> {

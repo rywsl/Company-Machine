@@ -323,8 +323,6 @@ export function SettingsPage({
     ["厂长运行位置", foremanProfile?.execution_mode === "native_host" ? "本机" : "容器"],
     ["网络权限", foremanProfile?.network || "bridge"],
     ["会话方式", foremanProfile?.mode === "resident" ? "常驻值守" : "单轮会话"],
-    ["单次预算", `$${foremanProfile?.session_budget_usd ?? 1}`],
-    ["每日预算", `$${foremanProfile?.daily_budget_usd ?? 10}`],
   ];
   const storage = dependencies.storage;
 
@@ -542,7 +540,7 @@ export function SettingsPage({
           </div>
         </div>
         <p className="settings-help">
-          厂长与 Operator 分别保存官方 Harness 的思考强度、上下文窗口和预算。会话终态、失败语义和重试语义由官方 Harness 直接决定。你也可以在下方直接向本地 Vault 写入官方 Harness 的 API Key。
+          厂长与 Operator 分别保存官方 Harness 的思考强度、上下文窗口。会话终态、失败语义和重试语义由官方 Harness 直接决定。你也可以在下方直接向本地 Vault 写入官方 Harness 的 API Key。
         </p>
         <div className="shared-settings-grid">
           {sharedDefaults.map(([label, value]) => (

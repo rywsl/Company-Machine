@@ -3782,6 +3782,8 @@ export class AsyncBusinessStore {
     return rows.map((row: any) => {
       const settings = parseJson(row.settings);
       settings.thinking_effort = savedThinkingEffort(row, settings.thinking_effort) ?? null;
+      delete settings.session_budget_usd; delete settings.daily_budget_usd;
+      delete settings.sessionBudgetUsd; delete settings.dailyBudgetUsd;
       delete settings.session_timeout_s; delete settings.sessionTimeoutSeconds;
       delete settings.max_attempts; delete settings.maxAttempts;
       delete settings.backoff_s; delete settings.backoffSeconds;
@@ -3805,6 +3807,8 @@ export class AsyncBusinessStore {
     const settings = { ...input, thinking_effort: savedThinkingEffort(input, input.thinking_effort === undefined ? prior.thinking_effort : input.thinking_effort) ?? null } as Record<string, unknown>;
     delete settings.runtime; delete settings.role; delete settings.interface_type; delete settings.base_url; delete settings.model; delete settings.mode; delete settings.execution_mode; delete settings.image; delete settings.network; delete settings.secret_ref; delete settings.api_key; delete settings.api_key_profile_id;
     delete settings.image_origin;
+    delete settings.session_budget_usd; delete settings.daily_budget_usd;
+    delete settings.sessionBudgetUsd; delete settings.dailyBudgetUsd;
     delete settings.session_timeout_s; delete settings.sessionTimeoutSeconds;
     delete settings.max_attempts; delete settings.maxAttempts;
     delete settings.backoff_s; delete settings.backoffSeconds;

@@ -293,8 +293,6 @@ export interface HarnessProfile {
   api_key_preview?: string;
   image?: string;
   network?: string;
-  session_budget_usd?: number;
-  daily_budget_usd?: number;
   max_turns?: number;
   mode?: string;
   execution_mode?: "trusted_container" | "native_host" | string;

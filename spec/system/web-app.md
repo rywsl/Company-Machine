@@ -447,7 +447,7 @@ Operator 完成时，SQLite 在同一个事务里保存运行输出、用状态�
 
 配置厂长或 Operator 时，首屏只要求接口类型、`Base URL`、项目资源中的 `API key` 和 `Model`。接口类型支持 OpenAI Compatible、Anthropic Compatible 和 Gemini Compatible。模型目录由对应接口的 `/v1/models` 或 `/v1beta/models` 自动同步，Harness 由接口类型和模型 ID 自动匹配。每个字段都提供已保存配置的可选项。选择已保存项只引用其保险箱引用或脱敏值，页面和 API 永远不返回 API key 明文。Harness 适配器、运行时、镜像和连接方式由平台自动准备，页面不能要求用户填写 CLI 参数或内部协议细节。
 
-运行参数归入“设置”的高级配置。`image`、`network`、`mode`、`session_budget_usd` 和 `daily_budget_usd` 由厂长与 Operator 共用。对话轮数和上下文压缩交给底层 Harness，旧 `max_turns` 字段只用于兼容读取。`thinking_effort` 与 `context` 必须按 Harness profile 分别保存和读取，允许每个 Agent 根据任务选择适配值。页面应使用可读标签、中文说明和悬浮提示显示这些值，不把高级参数堆叠在基础连接表单中。Foreman 的 `thinking_effort` 默认值为 `max`、`context` 默认值为 `500000`，Operator 默认值为 `medium`、`context` 默认值为 `256000`，历史配置缺少字段时按各自角色默认值读取并在下一次保存时补齐。
+运行参数归入“设置”的高级配置。`image`、`network` 和 `mode` 由厂长与 Operator 共用。对话轮数和上下文压缩交给底层 Harness，旧 `max_turns` 字段只用于兼容读取。`thinking_effort` 与 `context` 必须按 Harness profile 分别保存和读取，允许每个 Agent 根据任务选择适配值。页面应使用可读标签、中文说明和悬浮提示显示这些值，不把高级参数堆叠在基础连接表单中。思考强度默认由模型决定。上下文窗口以 tokens 计，Foreman 默认 500000，Operator 默认 256000。
 
 Foreman profile 的 `execution_mode` 默认为 `trusted_container`。平台自动探测并启动 Windows 或 Linux 容器运行时，首次使用时本地构建 digest 固定的官方 Harness 镜像并创建容器。镜像或运行时准备失败时，bootstrap 和对话轮次分别报告 `waiting_configuration` 或 `blocked_environment`，消息保持可恢复的 `queued` 状态，业务结果不能标记为已应用。显式选择 `native_host` 才允许使用本机官方 Harness。可信容器以 root、bridge 和项目独立工作区运行，前端显示自动准备阶段和阻塞原因，容器内工具安装细节不作为用户配置项。
 
@@ -473,7 +473,7 @@ Foreman 未配置时使用 `waiting_foreman`，页面显示配置入口和已等
 - Intake 创建的项目会进入 BusinessSystem 图并通过事件流刷新
 - Foreman 回复可以通过外部 Harness 回写同一 talk 线程
 - Harness 基础配置只要求 Base URL、API key 和 Model，并为每个字段提供已保存配置的可选项，页面不显示 API key 明文
-- Foreman 与 Operator 共享容器、会话和预算等运行参数，`thinking_effort` 与 `context` 按各自 profile 独立配置，未指定思考强度时采用所选模型默认值。详见[模型映射](../thinking-capabilities.md)
+- Foreman 与 Operator 共享容器和会话等运行参数，`thinking_effort` 与 `context` 按各自 profile 独立配置，未指定思考强度时采用所选模型默认值。详见[模型映射](../thinking-capabilities.md)
 - Foreman 对话在页面显示入队、处理、等待、完成或失败状态及持续时间，刷新或 SSE 重连后计时连续
 - 官方 Harness 退出会进入带原因的失败终态，页面不会无限显示处理中
 - 带镜像的 Operator 启动前会等待运行时 readiness，运行时不可用时不启动 Harness。镜像内声明的官方 ACP 能力不依赖宿主 PATH

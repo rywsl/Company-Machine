@@ -109,7 +109,6 @@ export async function verifyHarness(profile: HarnessProfile, options: Verificati
       requireModelSelection: useAcp,
       thinkingEffort: profile.thinkingEffort,
       contextTokens: profile.contextTokens,
-      sessionBudgetUsd: profile.sessionBudgetUsd,
       cwd: workspace,
       env,
       containerImage: image,

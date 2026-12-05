@@ -2402,8 +2402,6 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
             executionMode: existingProfile?.executionMode ?? (getActivePlatformSettings().acp.scope[definition.id] === "local" ? "native_host" : "trusted_container"),
             thinkingEffort: existingProfile?.thinkingEffort,
             contextTokens: existingProfile?.contextTokens,
-            sessionBudgetUsd: existingProfile?.sessionBudgetUsd,
-            dailyBudgetUsd: existingProfile?.dailyBudgetUsd,
             maxTurns: existingProfile?.maxTurns,
             image: existingProfile?.image,
             imageOrigin: existingProfile?.imageOrigin ?? (existingProfile?.image ? (isManagedHarnessImageProfile(existingProfile) ? "managed" : "pinned") : undefined),
@@ -2868,8 +2866,6 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         executionMode: existing?.executionMode ?? (getActivePlatformSettings().acp.scope[definition.id] === "local" ? "native_host" : "trusted_container"),
         thinkingEffort: existing?.thinkingEffort,
         contextTokens: existing?.contextTokens,
-        sessionBudgetUsd: existing?.sessionBudgetUsd,
-        dailyBudgetUsd: existing?.dailyBudgetUsd,
         maxTurns: existing?.maxTurns,
         image: existing?.image,
         imageOrigin: existing?.imageOrigin ?? (existing?.image ? (isManagedHarnessImageProfile(existing) ? "managed" : "pinned") : undefined),
@@ -3014,12 +3010,6 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (contextTokens !== undefined && (!Number.isInteger(contextTokens) || contextTokens < 1 || contextTokens > 2_147_483_647)) {
         return response({ error: "context must be a positive whole number" }, 400);
       }
-      const sessionBudgetUsd = body.session_budget_usd;
-      const dailyBudgetUsd = body.daily_budget_usd;
-      if ((sessionBudgetUsd !== undefined && (typeof sessionBudgetUsd !== "number" || !Number.isFinite(sessionBudgetUsd) || sessionBudgetUsd < 0))
-        || (dailyBudgetUsd !== undefined && (typeof dailyBudgetUsd !== "number" || !Number.isFinite(dailyBudgetUsd) || dailyBudgetUsd < 0))) {
-        return response({ error: "session and daily budgets must be non-negative numbers" }, 400);
-      }
       const maxTurns = body.max_turns;
       if (maxTurns !== undefined && (!Number.isInteger(maxTurns) || maxTurns < 1)) {
         return response({ error: "max_turns must be a positive whole number" }, 400);
@@ -3027,7 +3017,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const profile = store.saveHarnessProfile({
         runtime: definition.id, role: body.role, interfaceType: interfaceType as HarnessInterfaceType, baseUrl, model,
         mode: typeof body.mode === "string" ? body.mode : currentProfile?.mode ?? (body.role === "foreman" ? "resident" : "session"), executionMode,
-        thinkingEffort, contextTokens, sessionBudgetUsd, dailyBudgetUsd, maxTurns,
+        thinkingEffort, contextTokens, maxTurns,
         secretRef,
         image, imageOrigin,
         network: executionMode === "trusted_container"
@@ -3036,12 +3026,10 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         verification: { state: "pending", checkedAt: store.timestamp() },
       });
       const persistedProfile = store.listHarnessProfiles().find((item) => item.id === profile.id) ?? profile;
-      if (body.role === "foreman" && [sessionBudgetUsd, dailyBudgetUsd, maxTurns].some((value) => value !== undefined)) {
+      if (body.role === "foreman" && maxTurns !== undefined) {
         const operatorProfile = store.listHarnessProfiles().find((item) => item.role === "operator");
         if (operatorProfile) store.saveHarnessProfile({
           ...operatorProfile,
-          sessionBudgetUsd: persistedProfile.sessionBudgetUsd,
-          dailyBudgetUsd: persistedProfile.dailyBudgetUsd,
           maxTurns: persistedProfile.maxTurns,
         });
       }
@@ -3340,8 +3328,6 @@ async function publicProfileAsync(profile?: HarnessProfile, readSecret?: (ref: s
     base_url: profile.baseUrl,
     thinking_effort: profile.thinkingEffort ?? null,
     context: profile.contextTokens ?? (profile.role === "foreman" ? 500000 : 256000),
-    session_budget_usd: profile.sessionBudgetUsd ?? 1,
-    daily_budget_usd: profile.dailyBudgetUsd ?? 10,
     max_turns: profile.maxTurns ?? 20,
     api_key_configured: profile.role === "foreman" ? Boolean(credential) : operatorSecretConfigured,
     local_configured: localHarnessConfigured,
