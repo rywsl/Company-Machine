@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { useAuthorizationSurface } from "./use-authorization-surface";
 import { BrowserCardAction } from "./BrowserWorkbench";
+import "./browser-authorization-card.css";
 import type { BrowserAuthorizationStatus } from "../../../backend/src/browser-authorization-status";
 import { api } from "../api";
 import type { HumanActionCard } from "../types";
@@ -98,31 +99,41 @@ export function BrowserAuthorizationCard({ authorizationId, cardStatus }: { auth
       setRunningAction(undefined);
     }
   };
-  return <section ref={surface.ref} className="browser-authorization-progress" aria-label="授权进度">
-    <div className="context-line" role="status">
-      {status?.origin && <span>{status.origin}</span>}
-      {status?.popup && <span>授权弹窗</span>}
-      <strong>{stage ? labels[stage] : "正在读取授权进度…"}</strong>
-    </div>
-    {open && status?.dialog && <small role="status">请在 Chrome 中处理{dialogLabels[status.dialog]}</small>}
-    {code && <div className="context-line"><span>服务商设备码</span><code>{code}</code></div>}
-    {(actionError || error) && <small role="alert">{actionError || error}</small>}
-    {surface.active && open && status && <div className="passive-card-actions">
-      <BrowserCardAction id={authorizationId} needsSettings={status.canFocus === false && !status.canReopen} />
-      {(status.canFocus || status.canReopen) && <button type="button" className="primary-button" disabled={!!runningAction} onClick={() => { void perform(); }}>
-        {runningAction === "focus" ? "正在打开 Chrome…" : status.canReopen ? "重新打开 Chrome 授权页面" : "在本机 Chrome 继续授权"}
-      </button>}
-      {status.nativeFocused && <button type="button" className="secondary-button" disabled={!!runningAction}
-        onClick={() => { void perform(undefined, true); }}>
-        {runningAction === "return" ? "正在交还…" : "交还页面控制"}
-      </button>}
+  const controls = status?.revision ? status.actions : undefined;
+  return <section ref={surface.ref} className="browser-authorization-progress auth-card" aria-label="授权进度" data-stage={stage}>
+    <header className="auth-card-site">
+      <span className="auth-site-icon" aria-hidden="true"><i /></span>
+      <div className="auth-site-copy">
+        {status?.origin && <strong dir="ltr" className="auth-site-address">{status.origin}</strong>}
+        <span className="auth-stage" role="status"><i aria-hidden="true" />{stage ? labels[stage] : "正在读取授权进度…"}</span>
+      </div>
+      {status?.popup && <span className="auth-popup-label">授权弹窗</span>}
+    </header>
+    {open && status?.dialog && <div className="auth-card-notice" role="status">请在 Chrome 中处理{dialogLabels[status.dialog]}</div>}
+    {code && <div className="auth-device-code"><span>服务商设备码</span><code dir="ltr">{code}</code></div>}
+    {(actionError || error) && <div className="auth-card-notice is-error" role="alert">{actionError || error}</div>}
+    {surface.active && open && status && <>
+      {!!controls?.length && <div className="auth-card-options" role="group" aria-label="网页操作">
+        {controls.map(({ id, label, checked }) => <button key={id} type="button" className="auth-option"
+          aria-pressed={checked} disabled={!!runningAction || status.nativeFocused} onClick={() => { void perform(id); }}>
+          {checked !== undefined && <i className="auth-option-check" aria-hidden="true" />}
+          <span>{runningAction === id ? "正在提交…" : label}</span>
+          {checked === undefined && <i className="auth-action-arrow" aria-hidden="true" />}
+        </button>)}
+      </div>}
+      <div className="auth-card-navigation">
+        {(status.canFocus || status.canReopen) && <button type="button" className="auth-open-site" data-secondary={!!controls?.length}
+          disabled={!!runningAction} onClick={() => { void perform(); }}>
+          {runningAction === "focus" ? "正在打开 Chrome…" : status.canReopen ? "重新打开 Chrome 授权页面" : "在本机 Chrome 继续授权"}
+          <i className="auth-action-arrow is-external" aria-hidden="true" />
+        </button>}
+        {status.nativeFocused && <button type="button" className="auth-text-action" disabled={!!runningAction} onClick={() => { void perform(undefined, true); }}>
+          {runningAction === "return" ? "正在交还…" : "交还页面控制"}
+        </button>}
+        <BrowserCardAction id={authorizationId} needsSettings={status.canFocus === false && !status.canReopen} />
+      </div>
       {status.canFocus === false && !status.canReopen && !status.nativeFocused && (stage === "waiting" || stage === "wrong_account") &&
-        <small>当前环境无法打开本机 Chrome 窗口</small>}
-      {status.revision && status.actions?.map(({ id, label, checked }) => <button key={id} type="button" className="secondary-button"
-        aria-pressed={checked} disabled={!!runningAction || status.nativeFocused} onClick={() => { void perform(id); }}>
-        {checked !== undefined && <span aria-hidden="true">{checked === "mixed" ? "◩ " : checked ? "☑ " : "☐ "}</span>}
-        {runningAction === id ? "正在提交…" : label}
-      </button>)}
-    </div>}
+        <small className="auth-card-hint">当前环境无法打开本机 Chrome 窗口</small>}
+    </>}
   </section>;
 }

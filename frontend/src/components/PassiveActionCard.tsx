@@ -15,7 +15,6 @@ import { AskForemanButton } from "./ReferenceChipBar";
 import { BrowserAuthorizationCard } from "./BrowserAuthorizationCard";
 
 const KIND_BADGE: Record<string, { label: string; tone: "warn" | "bad" | "good" | "quiet" }> = {
-  browser_authorization: { label: "浏览器授权", tone: "warn" },
   secret_request: { label: "项目密钥", tone: "warn" },
   harness_credential: { label: "Harness 凭据", tone: "warn" },
   capability_resolution: { label: "沙箱能力决策", tone: "warn" },
@@ -59,6 +58,7 @@ type BusyAction = "answer" | "retry" | "cancel" | "evidence" | "runtime" | "adap
 export function PassiveActionCard({
   card,
   inline = false,
+  inBrowserModal = false,
   onChanged,
   onConfigureForeman,
   onOpenSettings,
@@ -66,6 +66,7 @@ export function PassiveActionCard({
 }: {
   card: HumanActionCard;
   inline?: boolean;
+  inBrowserModal?: boolean;
   onChanged: () => Promise<void>;
   onConfigureForeman?: () => void;
   onOpenSettings?: (section?: string) => void;
@@ -88,10 +89,26 @@ export function PassiveActionCard({
   const capability = card.kind === "capability_resolution";
   const constitutionReq = card.kind === "constitution_request";
   const constitutionProp = card.kind === "constitution_proposal";
+  const browserAuthorization = card.kind === "browser_authorization";
+  const showHeader = !(browserAuthorization && inBrowserModal);
   const badge = KIND_BADGE[card.kind] ?? { label: card.kind, tone: "warn" as const };
   const resolved = cancelledLocally || !["open", "claimed"].includes(card.status);
   const actionLabel = cancelledLocally ? ACTION_LABELS.cancel : humanActionLabel(card);
   const actionActor = cancelledLocally ? "用户" : card.answeredBy === "human" ? "用户" : card.answeredBy;
+  const referenceButton = onAskForeman && (
+    <AskForemanButton
+      compact
+      reference={{
+        kind: "human_action",
+        id: card.id,
+        label: card.title,
+        summary: `${card.kind}: ${card.summary}`,
+        businessSystemId: card.businessSystemId,
+        projectId: card.projectId,
+      }}
+      onAsk={onAskForeman}
+    />
+  );
 
   const claim = async () => (card.claimToken ? card : claimHumanActionCard(card.id));
 
@@ -175,33 +192,22 @@ export function PassiveActionCard({
 
   return (
     <article className={`passive-card ${inline ? "is-inline" : ""} ${resolved ? "is-resolved" : ""}`} data-card-kind={card.kind}>
-      <div className="passive-card-head">
+      {showHeader && <div className="passive-card-head">
         <div className="passive-card-title-group">
-          <span className={`status-badge ${resolved ? "good" : badge.tone}`}>{resolved ? `已处理 (${cancelledLocally ? "cancelled" : card.status})` : badge.label}</span>
-          {onAskForeman && (
-            <AskForemanButton
-              compact
-              reference={{
-                kind: "human_action",
-                id: card.id,
-                label: card.title,
-                summary: `${card.kind}: ${card.summary}`,
-                businessSystemId: card.businessSystemId,
-                projectId: card.projectId,
-              }}
-              onAsk={onAskForeman}
-            />
-          )}
+          {!browserAuthorization && <span className={`status-badge ${resolved ? "good" : badge.tone}`}>{resolved ? `已处理 (${cancelledLocally ? "cancelled" : card.status})` : badge.label}</span>}
+          {referenceButton}
           <strong>{card.title}</strong>
         </div>
-        <div className="passive-card-tools" />
-      </div>
+        {!browserAuthorization && <div className="passive-card-tools" />}
+      </div>}
 
-      <p className="passive-card-summary">{card.summary}</p>
-      {card.kind === "browser_authorization" && typeof card.payload.authorizationId === "string" && <BrowserAuthorizationCard
+      {(!browserAuthorization || (card.summary.trim() && card.summary.trim() !== card.title.trim())) && (
+        <p className="passive-card-summary">{card.summary}</p>
+      )}
+      {browserAuthorization && typeof card.payload.authorizationId === "string" && <BrowserAuthorizationCard
         key={card.payload.authorizationId} authorizationId={card.payload.authorizationId} cardStatus={cancelledLocally ? "cancelled" : card.status} />}
       {card.detail && <small className="passive-card-detail">{card.detail}</small>}
-      {actionLabel && (
+      {actionLabel && !browserAuthorization && (
         <div className="context-line human-action-resolution">
           <span>{resolved ? "处理方式" : "最近处理"}</span>
           <strong>{actionLabel}</strong>
@@ -292,6 +298,7 @@ export function PassiveActionCard({
 
       {!resolved && (
         <div className="passive-card-actions">
+          {!showHeader && referenceButton}
           {secret && (
             <button
               type="button"
@@ -441,6 +448,7 @@ export function PassiveActionCard({
 
       {resolved && (
         <div className="passive-card-actions">
+          {!showHeader && referenceButton}
           <button type="button" className="text-button" disabled={busyAction !== null} onClick={() => void handleEvidence()}>
             {busyAction === "evidence" ? "读取证据中…" : evidence ? "收起证据 ▴" : "查看证据 ▾"}
           </button>
