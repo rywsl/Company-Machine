@@ -9,9 +9,21 @@ import { AuthoredMachineRuntime, asyncAuthoredMachineState, syncAuthoredMachineS
 import { SqliteStore } from "../src/db";
 import { FactoryError } from "../src/legacy/errors";
 import { ManagedBrowser, type BrowserTab } from "../src/managed-browser";
+import { AttemptBrowserVision } from "../src/browser-vision";
+import type { CaptchaScan } from "../src/browser-captcha";
 import type { BusinessUnit } from "../src/models";
 import { operatorMachines } from "../src/operator-machines";
 import { createAsyncStorageProviders, closeAsyncStorage } from "../src/storage-factory";
+
+const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
+const captcha = (overrides: Partial<CaptchaScan> = {}): CaptchaScan => ({
+  found: true, kind: "point-select", label: "点选验证码", instruction: "请点击图中的目标",
+  hint: "", box: { x: 10, y: 20, width: 300, height: 200 }, selector: ".captcha-img",
+  itemBox: { x: 12, y: 22, width: 280, height: 180 }, commitBox: { x: 240, y: 210, width: 80, height: 36 },
+  viewport: { width: 1280, height: 720, scrollX: 0, scrollY: 0 }, canvas: false, recommended: "point-select",
+  ...overrides,
+});
+
 
 function machineFixture(entryUrl: string) {
   const time = new Date().toISOString();
@@ -27,7 +39,24 @@ function pageFixture() {
   const receipts = new Set<string>();
   const listeners = new Set<Parameters<ManagedBrowser["subscribe"]>[0]>();
   let clicks = 0;
+  let navigations = 0;
   let waitAfterClick = false;
+  let captchaScan: CaptchaScan | undefined;
+  let captchaAfterClick = false;
+  let captchaOnSelectorFailure = false;
+  let preDispatch: CaptchaScan | undefined;
+  const captchaActions: string[] = [];
+  const empty = () => captcha({ found: false, kind: "", label: "", instruction: "", box: null, itemBox: null, commitBox: null, recommended: "" });
+  const source = {
+    check: async () => undefined,
+    capture: async () => png,
+    captureWithCaptcha: async () => ({
+      bytes: png, cssWidth: 280, cssHeight: 180, originX: 12, originY: 22, scrollY: 0,
+      region: "captcha" as const, captcha: captchaScan ?? empty(),
+    }),
+    subscribe: async () => undefined,
+    onAccessChange: () => () => undefined,
+  };
   const browser: ConstructorParameters<typeof BrowserMachineRuntime>[1] = {
     hasAccount: (id) => id === "profile",
     openTab: async (_, url = "about:blank", id = "", existingOnly = false) => {
@@ -44,22 +73,52 @@ function pageFixture() {
     incarnation: async (_, id) => id,
     claim: async (_, __, owner) => ({ token: "fixture-token", owner, expiresAt: Date.now() + 60_000 }),
     release: () => true,
+    visualSource: async () => source,
     observe: async (_, id, condition) => ({ ...tabs.get(id)!, matches: condition?.selector === "#receipt" ? receipts.has(id) : true }),
     perform: async (_, id, __, action) => {
       const tab = tabs.get(id)!;
-      if (action.type === "navigate") tab.url = action.url;
-      if (action.type === "waitFor" && action.selector === "#old-submit") throw new FactoryError("BROWSER_ELEMENT_NOT_FOUND", "Fixture selector changed");
+      if (action.type === "navigate") {
+        navigations++;
+        tab.url = action.url;
+      }
+      if (action.type === "waitFor" && action.selector === "#old-submit") {
+        if (captchaOnSelectorFailure) captchaScan = captcha({ kind: "geetest", label: "极验验证", instruction: "" });
+        throw new FactoryError("BROWSER_ELEMENT_NOT_FOUND", "Fixture selector changed");
+      }
+      if (action.type === "captcha") return { url: tab.url, title: tab.title, captcha: captchaScan ?? empty() };
+      if (["clickAt", "drag", "captchaCommit", "captchaFill", "captchaOpen"].includes(action.type)) {
+        captchaActions.push(action.type);
+        return { url: tab.url, title: tab.title, captcha: captchaScan ?? empty() };
+      }
       if (action.type === "click") {
+        if (preDispatch) {
+          const failure = preDispatch;
+          preDispatch = undefined;
+          throw new FactoryError("BROWSER_HUMAN_VERIFICATION_REQUIRED", "Fixture challenge", { captcha: failure, preDispatch: true });
+        }
         clicks++;
-        if (!waitAfterClick) receipts.add(id);
+        if (captchaAfterClick) {
+          captchaAfterClick = false;
+          captchaScan = captcha({ kind: "geetest", label: "极验验证", instruction: "" });
+        } else if (!waitAfterClick) receipts.add(id);
       }
       return { url: tab.url, title: tab.title };
     },
   };
-  return { browser, tabs, clicks: () => clicks, hideReceipt: () => { waitAfterClick = true; }, revealReceipt: (id: string) => {
-    receipts.add(id);
-    for (const listener of listeners) listener("document");
-  } };
+  return {
+    browser, tabs, clicks: () => clicks, navigations: () => navigations,
+    captchaActions: () => [...captchaActions],
+    setCaptcha: (value: CaptchaScan | undefined) => { captchaScan = value; },
+    captcha: () => captchaScan,
+    hideReceipt: () => { waitAfterClick = true; },
+    captchaAfterNextClick: () => { captchaAfterClick = true; },
+    captchaOnSelectorFailure: () => { captchaOnSelectorFailure = true; },
+    preDispatchCaptcha: (value: CaptchaScan) => { preDispatch = value; },
+    revealReceipt: (id: string) => {
+      receipts.add(id);
+      for (const listener of listeners) listener("document");
+    },
+  };
 }
 
 const origin = "https://app.example.com";
@@ -119,6 +178,154 @@ test("does not repeat an external action when it needs a business receipt", asyn
     page.revealReceipt(result.tabId!);
     expect(await runtime.invoke("machine.browser.repair", { verify: receipt }, request)).toMatchObject({ status: "completed" });
     expect(page.clicks()).toBe(1);
+  } finally {
+    store.close();
+  }
+});
+
+test("pauses before the first step, lets the agent solve the captcha, and resumes on the original page", async () => {
+  const store = new SqliteStore(":memory:", ":memory:");
+  try {
+    const page = pageFixture();
+    page.setCaptcha(captcha());
+    const machine = machineFixture(origin);
+    const runtime = new BrowserMachineRuntime(store.db, page.browser);
+    await runtime.initRecipe(machine.id, parseBrowserMachinePublication({
+      ...base, recipe: { steps: [{ type: "click", selector: "#submit", receipt }], verify: receipt },
+    })!.recipe);
+    const request = context(machine, "captcha-first");
+    const paused = await runtime.invoke("machine.call", {}, request);
+    expect(paused).toMatchObject({
+      status: "needs_agent", reason: "captcha", checkpoint: 0, uncertainStep: false,
+      captcha: { found: true, kind: "point-select" },
+    });
+    expect(page.clicks()).toBe(0);
+    expect(page.navigations()).toBe(1);
+    const rowBefore = store.db.query<{ revision: number; state: string }>("SELECT revision,state FROM browser_machine_calls").get()!;
+    const scan = await runtime.invoke("machine.browser.captcha", { action: { type: "scan" } }, request);
+    expect(scan).toMatchObject({ status: "needs_agent", reason: "captcha", captcha: { found: true, kind: "point-select" } });
+    const rowAfterScan = store.db.query<{ revision: number; state: string }>("SELECT revision,state FROM browser_machine_calls").get()!;
+    expect(rowAfterScan).toEqual(rowBefore);
+    const click = await runtime.invoke("machine.browser.captcha", { action: { type: "clickAt", x: 20, y: 30 } }, request);
+    expect(click).toMatchObject({ status: "needs_agent", reason: "captcha" });
+    expect(page.captchaActions()).toEqual(["clickAt"]);
+    const rowAfterClick = store.db.query<{ revision: number; state: string }>("SELECT revision,state FROM browser_machine_calls").get()!;
+    expect(rowAfterClick).toEqual(rowBefore);
+    page.setCaptcha(undefined);
+    expect(await runtime.invoke("machine.call", {}, request)).toMatchObject({ status: "completed" });
+    expect(page.clicks()).toBe(1);
+    expect(page.navigations()).toBe(1);
+    const final = JSON.parse(store.db.query<{ state: string }>("SELECT state FROM browser_machine_calls").get()!.state);
+    expect(final.steps).toEqual([{ type: "click", selector: "#submit", receipt }]);
+  } finally {
+    store.close();
+  }
+});
+
+test("only a pre-dispatch CAPTCHA refusal clears the pending action", async () => {
+  const store = new SqliteStore(":memory:", ":memory:");
+  try {
+    const page = pageFixture();
+    page.preDispatchCaptcha(captcha());
+    const machine = machineFixture(origin);
+    const runtime = new BrowserMachineRuntime(store.db, page.browser);
+    await runtime.initRecipe(machine.id, parseBrowserMachinePublication({
+      ...base, recipe: { steps: [{ type: "click", selector: "#submit", receipt }], verify: receipt },
+    })!.recipe);
+    const request = context(machine, "captcha-pre-dispatch");
+    const paused = await runtime.invoke("machine.call", {}, request);
+    expect(paused).toMatchObject({ status: "needs_agent", reason: "captcha", uncertainStep: false });
+    expect(page.clicks()).toBe(0);
+    const state = JSON.parse(store.db.query<{ state: string }>("SELECT state FROM browser_machine_calls").get()!.state);
+    expect(state.pending).toBeUndefined();
+    page.setCaptcha(undefined);
+    expect(await runtime.invoke("machine.call", {}, request)).toMatchObject({ status: "completed" });
+    expect(page.clicks()).toBe(1);
+  } finally {
+    store.close();
+  }
+});
+
+test("keeps an already dispatched action uncertain across a captcha pause and resumes after the receipt", async () => {
+  const store = new SqliteStore(":memory:", ":memory:");
+  try {
+    const page = pageFixture();
+    page.captchaAfterNextClick();
+    const machine = machineFixture(origin);
+    const runtime = new BrowserMachineRuntime(store.db, page.browser);
+    await runtime.initRecipe(machine.id, parseBrowserMachinePublication({
+      ...base, recipe: { steps: [{ type: "click", selector: "#submit", receipt }], verify: receipt },
+    })!.recipe);
+    const request = context(machine, "captcha-post-dispatch");
+    const paused = await runtime.invoke("machine.call", {}, request);
+    expect(paused).toMatchObject({ status: "needs_agent", reason: "captcha", uncertainStep: true });
+    expect(page.clicks()).toBe(1);
+    const state = JSON.parse(store.db.query<{ state: string }>("SELECT state FROM browser_machine_calls").get()!.state);
+    expect(state.pending).toMatchObject({ type: "click", selector: "#submit" });
+    const tabId = (paused as { tabId: string }).tabId;
+    await runtime.invoke("machine.browser.captcha", { action: { type: "scan" } }, request);
+    await runtime.invoke("machine.browser.captcha", { action: { type: "commit" } }, request);
+    page.setCaptcha(undefined);
+    page.revealReceipt(tabId);
+    expect(await runtime.invoke("machine.call", {}, request)).toMatchObject({ status: "completed" });
+    expect(page.clicks()).toBe(1);
+  } finally {
+    store.close();
+  }
+});
+
+test("the screenshot path preserves the original pause reason and never mutates the call", async () => {
+  const store = new SqliteStore(":memory:", ":memory:");
+  const root = mkdtempSync(join(tmpdir(), "mao-captcha-observe-"));
+  const vision = new AttemptBrowserVision(root);
+  try {
+    const page = pageFixture();
+    page.captchaOnSelectorFailure();
+    const machine = machineFixture(origin);
+    const runtime = new BrowserMachineRuntime(store.db, page.browser);
+    await runtime.initRecipe(machine.id, parseBrowserMachinePublication({
+      ...base, recipe: { steps: [{ type: "click", selector: "#old-submit", receipt }], verify: receipt },
+    })!.recipe);
+    const request = context(machine, "captcha-reason");
+    const paused = await runtime.invoke("machine.call", {}, request);
+    expect(paused).toMatchObject({ status: "needs_agent", reason: "BROWSER_ELEMENT_NOT_FOUND" });
+    const before = store.db.query<{ revision: number; state: string }>("SELECT revision,state FROM browser_machine_calls").get()!;
+    const observed = await runtime.invoke("machine.browser.observe", { screenshot: true }, { ...request, vision });
+    expect(observed).toMatchObject({
+      status: "needs_agent", reason: "BROWSER_ELEMENT_NOT_FOUND",
+      captcha: { found: true, kind: "geetest" },
+      attachment: { mediaType: "image/png" },
+    });
+    expect((observed as { coordinateSpace?: { type?: string } }).coordinateSpace?.type).toBe("captcha-region");
+    const after = store.db.query<{ revision: number; state: string }>("SELECT revision,state FROM browser_machine_calls").get()!;
+    expect(after).toEqual(before);
+  } finally {
+    vision.close();
+    rmSync(root, { recursive: true, force: true });
+    store.close();
+  }
+});
+
+test("the captcha operation is bounded to the visible challenge and requires the original input", async () => {
+  const store = new SqliteStore(":memory:", ":memory:");
+  try {
+    const page = pageFixture();
+    page.setCaptcha(captcha());
+    const machine = machineFixture(origin);
+    const runtime = new BrowserMachineRuntime(store.db, page.browser);
+    await runtime.initRecipe(machine.id, parseBrowserMachinePublication({
+      ...base, recipe: { steps: [{ type: "fill", selector: "#name", input: "name" }], verify: receipt },
+    })!.recipe);
+    const request = context(machine, "captcha-input");
+    const paused = await runtime.invoke("machine.call", { input: { name: "Alice" } }, request);
+    expect(paused).toMatchObject({ status: "needs_agent", reason: "captcha" });
+    await expect(runtime.invoke("machine.browser.captcha", { action: { type: "scan" } }, request))
+      .rejects.toHaveProperty("code", "BROWSER_MACHINE_CALL_CONFLICT");
+    await expect(runtime.invoke("machine.browser.captcha", { action: { type: "clickAt", x: 1000, y: 1000 }, input: { name: "Alice" } }, request))
+      .rejects.toHaveProperty("code", "BROWSER_INPUT_INVALID");
+    expect(await runtime.invoke("machine.browser.captcha", { action: { type: "scan" }, input: { name: "Alice" } }, request))
+      .toMatchObject({ captcha: { found: true } });
+    expect(page.captchaActions()).toEqual([]);
   } finally {
     store.close();
   }
@@ -204,6 +411,12 @@ test("Operator resumes the exact verified tab and loses that session after revoc
       .toMatchObject({ page: { url: origin + "/business" } });
     await call("browser.session.step", { sessionId: "approved", action: { type: "click", selector: "#confirm" } }, "click");
     expect(page.clicks()).toBe(1);
+    page.setCaptcha(captcha());
+    expect(await call("browser.session.captcha", { sessionId: "approved", action: { type: "scan" } }, "captcha-scan"))
+      .toMatchObject({ captcha: { found: true, kind: "point-select" } });
+    expect(await call("browser.session.captcha", { sessionId: "approved", action: { type: "clickAt", x: 20, y: 30 } }, "captcha-click"))
+      .toMatchObject({ captcha: { found: true } });
+    page.setCaptcha(undefined);
     store.db.query("UPDATE browser_authorizations SET tab_id='approved' WHERE id='approved'").run();
     page.tabs.set("unrelated-tab",{id:"unrelated-tab",url:origin+"/business",title:"Unrelated"});
     page.revealReceipt("unrelated-tab");
@@ -373,6 +586,295 @@ if (chrome) test("a temporary Operator program observes a canvas-only change wit
     rmSync(temp,{recursive:true,force:true,maxRetries:3});
   }
 });
+if (chrome) test("the agent solves a verification gate and point-select challenge, then the original run completes exactly once", { timeout: 90_000 }, async () => {
+  const temp = mkdtempSync(join(tmpdir(), "mao-browser-captcha-agent-"));
+  const store = new SqliteStore(":memory:", ":memory:");
+  let orders = 0;
+  const site = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+    const path = new URL(request.url).pathname;
+    if (path === "/order" && request.method === "POST") {
+      orders += 1;
+      return new Response(`<title>Verification</title>
+        <div id="gate" class="verify-gate"><p>验证已过期，是否重新进行验证或停留在当前页面？</p>
+          <button id="revalidate">重新验证</button></div>
+        <div id="challenge" style="display:none"><div class="geetest_holder" style="padding:12px">
+          <p>请点击图中的目标</p><div class="geetest_item_wrap" id="puzzle" style="width:300px;height:200px;background:#d8d8d8">puzzle</div>
+          <button class="geetest_commit" id="commit" style="width:100px;height:40px">确认</button></div></div>
+        <div id="receipt" style="display:none">Confirmed</div>
+        <script>
+          const gate=document.getElementById('gate'), challenge=document.getElementById('challenge'), receipt=document.getElementById('receipt');
+          document.getElementById('revalidate').onclick=()=>{gate.style.display='none';challenge.style.display='block'};
+          const puzzle=document.getElementById('puzzle'); let hit=false;
+          puzzle.onclick=()=>{hit=true;puzzle.textContent='selected'};
+          document.getElementById('commit').onclick=()=>{if(!hit)return;challenge.style.display='none';setTimeout(()=>{receipt.style.display='block'},300)};
+        </script>`, { headers: { "content-type": "text/html; charset=utf-8" } });
+    }
+    return new Response('<title>Order</title><form action="/order" method="post"><button id="submit">Submit order</button></form>',
+      { headers: { "content-type": "text/html; charset=utf-8" } });
+  } });
+  const origin = `http://127.0.0.1:${site.port}`;
+  const browser = new ManagedBrowser({ root: temp, executable: chrome, allowLoopback: true });
+  const visionRoot = join(temp, "mailbox");
+  const vision = new AttemptBrowserVision(visionRoot);
+  const logs: Array<{ event: string; data: Record<string, unknown> }> = [];
+  try {
+    browser.setEnabled(true);
+    const deadline = Date.now() + 20_000;
+    while (["starting", "installing"].includes(browser.status().state) && Date.now() < deadline) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 50));
+    }
+    expect(browser.status()).toMatchObject({ state: "ready" });
+    browser.createAccount({ id: "profile", name: "Captcha profile" });
+    const system = store.createBusinessSystem({ name: "Captcha shipping" });
+    const project = store.createIntake({ name: "Captcha shipping", business_system_id: system.id, skip_default_units: true });
+    const now = new Date().toISOString();
+    const machine = store.createBusinessUnit({
+      id: "browser-example", name: "Browser example", kind: "machine", status: "ready",
+      businessSystemId: system.id, projectId: project.id, machineRef: "browser://machine/browser-example",
+      metadata: { browserMachine: { accountId: "profile", entryUrl: origin, access: "system" } },
+    });
+    const unit = store.createBusinessUnit({
+      id: "shipping", businessSystemId: system.id, projectId: project.id, kind: "operator",
+      name: "Shipping", status: "ready", metadata: {},
+    });
+    store.db.query("INSERT INTO business_resource_grants (unit_id,binding_name,kind,resource_id,updated_at) VALUES (?,?,?,?,?)")
+      .run(machine.id, "profile", "browser_account", "profile", now);
+    const browserRuntime = new BrowserMachineRuntime(store.db, browser);
+    const publication = parseBrowserMachinePublication({
+      projectId: project.id, accountId: "profile", entryUrl: origin, name: "Captcha example",
+      recipe: { steps: [{ type: "click", selector: "#submit", receipt: { origin, selector: "#receipt" } }], verify: { origin, selector: "#receipt" } },
+    });
+    expect(publication).toBeDefined();
+    await browserRuntime.initRecipe(machine.id, publication!.recipe);
+    const authored = new AuthoredMachineRuntime({
+      provider: () => { throw Error("The browser path does not launch a container"); },
+      prepareSources: async () => undefined, state: syncAuthoredMachineState(store.db), browser: browserRuntime,
+    });
+    const attempt = { id: "captcha-attempt", runId: "captcha-run", unitId: unit.id, status: "running" as const, inputs: [], outputs: [], createdAt: unit.createdAt, updatedAt: unit.updatedAt };
+    const call = operatorMachines(authored, store, unit, attempt, "owner", () => true, (event, data) => { logs.push({ event, data }); })!;
+    const input = { orderId: "A-1" };
+    const paused = await call("machine.call", { machineId: machine.id, requestId: "captcha-order", input }, "first");
+    expect(paused).toMatchObject({ status: "needs_agent", reason: "captcha", uncertainStep: true });
+    expect(orders).toBe(1);
+    const pausedLog = logs.find((entry) => entry.event === "operator.machine.call.finished" && entry.data.status === "needs_agent");
+    expect(pausedLog?.data).toMatchObject({ reason: "captcha", uncertainStep: true, captcha: { found: true } });
+
+    const gate = await call("machine.browser.captcha", { machineId: machine.id, requestId: "captcha-order", input, action: { type: "scan" } }, "scan-gate");
+    expect(gate).toMatchObject({ status: "needs_agent", reason: "captcha", captcha: { found: true, kind: "verification-gate" } });
+    await call("machine.browser.captcha", { machineId: machine.id, requestId: "captcha-order", input, action: { type: "open" } }, "open-gate");
+    const scanned = await call("machine.browser.captcha", { machineId: machine.id, requestId: "captcha-order", input, action: { type: "scan", settleMs: 300 } }, "scan-captcha");
+    const scannedCaptcha = (scanned as { captcha: { itemBox?: { x: number; y: number; width: number; height: number } } }).captcha;
+    expect(scannedCaptcha).toMatchObject({ found: true, kind: "geetest" });
+    expect(scannedCaptcha.itemBox).toBeDefined();
+    const looked = await call("machine.browser.captcha", { machineId: machine.id, requestId: "captcha-order", input, action: { type: "look" } }, "look-captcha", vision);
+    const look = looked as { attachment: { path: string; width: number }; coordinateSpace?: { type?: string; origin?: { x: number; y: number } } };
+    expect(look.attachment.width).toBeGreaterThan(0);
+    expect(existsSync(join(visionRoot, look.attachment.path))).toBe(true);
+    expect(look.coordinateSpace?.type).toBe("captcha-region");
+    expect(typeof look.coordinateSpace?.origin?.x).toBe("number");
+    expect(typeof look.coordinateSpace?.origin?.y).toBe("number");
+    const item = scannedCaptcha.itemBox!;
+    await call("machine.browser.captcha", {
+      machineId: machine.id, requestId: "captcha-order", input,
+      action: { type: "clickAt", x: item.x + item.width / 2, y: item.y + item.height / 2 },
+    }, "click-captcha");
+    const committed = await call("machine.browser.captcha", { machineId: machine.id, requestId: "captcha-order", input, action: { type: "commit" } }, "commit-captcha");
+    expect(committed).toMatchObject({ captcha: { found: false } });
+    const completed = await call("machine.call", { machineId: machine.id, requestId: "captcha-order", input }, "resume");
+    expect(completed).toMatchObject({ status: "completed" });
+    expect(orders).toBe(1);
+    const state = JSON.parse(store.db.query<{ state: string }>("SELECT state FROM browser_machine_calls").get()!.state);
+    expect(state.steps).toEqual([{ type: "click", selector: "#submit", receipt: { origin, selector: "#receipt" } }]);
+    expect(await call("machine.call", { machineId: machine.id, requestId: "captcha-order", input }, "replay")).toMatchObject({ status: "completed" });
+    expect(orders).toBe(1);
+    expect(logs.some((entry) => entry.event === "operator.browser.captcha")).toBe(true);
+  } finally {
+    vision.close();
+    await browser.close();
+    site.stop();
+    store.close();
+    rmSync(temp, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
+if (chrome) test("resumes a first-step CAPTCHA pause on the original entry page without navigating again", { timeout: 60_000 }, async () => {
+  const temp = mkdtempSync(join(tmpdir(), "mao-browser-captcha-entry-"));
+  const store = new SqliteStore(":memory:", ":memory:");
+  let entryGets = 0;
+  const site = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+    if (new URL(request.url).pathname !== "/") return new Response(null, { status: 404 });
+    entryGets += 1;
+    return new Response(`<title>Entry gate</title>
+      <div id="gate" class="verify-gate"><p>验证已过期，是否重新进行验证或停留在当前页面？</p>
+        <button id="revalidate">重新验证</button></div>
+      <div id="challenge" style="display:none"><div class="geetest_holder" style="padding:12px">
+        <p>请点击图中的目标</p><div class="geetest_item_wrap" id="puzzle" style="width:300px;height:200px;background:#ddd">puzzle</div>
+        <button class="geetest_commit" id="commit" style="width:100px;height:40px">确认</button></div></div>
+      <button id="go">Go</button><div id="ready" style="display:none">Ready</div>
+      <script>
+        const gate=document.getElementById('gate'), challenge=document.getElementById('challenge'), ready=document.getElementById('ready');
+        document.getElementById('revalidate').onclick=()=>{gate.style.display='none';challenge.style.display='block'};
+        const puzzle=document.getElementById('puzzle'); let hit=false;
+        puzzle.onclick=()=>{hit=true;puzzle.textContent='selected'};
+        document.getElementById('commit').onclick=()=>{if(!hit)return;challenge.style.display='none'};
+        document.getElementById('go').onclick=()=>{ready.style.display='block'};
+      </script>`, { headers: { "content-type": "text/html; charset=utf-8" } });
+  } });
+  const origin = `http://127.0.0.1:${site.port}`;
+  const browser = new ManagedBrowser({ root: temp, executable: chrome, allowLoopback: true });
+  try {
+    browser.setEnabled(true);
+    const deadline = Date.now() + 20_000;
+    while (["starting", "installing"].includes(browser.status().state) && Date.now() < deadline) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 50));
+    }
+    browser.createAccount({ id: "profile", name: "Entry profile" });
+    const machine = machineFixture(origin);
+    const runtime = new BrowserMachineRuntime(store.db, browser);
+    const receipt = { origin, selector: "#ready" };
+    await runtime.initRecipe(machine.id, parseBrowserMachinePublication({
+      ...base, entryUrl: origin, recipe: { steps: [{ type: "click", selector: "#go", receipt }], verify: receipt },
+    })!.recipe);
+    const request = context(machine, "captcha-entry");
+    const paused = await runtime.invoke("machine.call", {}, request);
+    expect(paused).toMatchObject({ status: "needs_agent", reason: "captcha", checkpoint: 0, uncertainStep: false });
+    expect(entryGets).toBe(1);
+    await runtime.invoke("machine.browser.captcha", { action: { type: "open" } }, request);
+    const scanned = await runtime.invoke("machine.browser.captcha", { action: { type: "scan", settleMs: 300 } }, request);
+    const item = (scanned as { captcha: { itemBox: { x: number; y: number; width: number; height: number } } }).captcha.itemBox;
+    await runtime.invoke("machine.browser.captcha", { action: { type: "clickAt", x: item.x + item.width / 2, y: item.y + item.height / 2 } }, request);
+    await runtime.invoke("machine.browser.captcha", { action: { type: "commit" } }, request);
+    expect(await runtime.invoke("machine.call", {}, request)).toMatchObject({ status: "completed" });
+    expect(entryGets).toBe(1);
+    expect(store.db.query<{ state: string }>("SELECT state FROM browser_machine_calls").get()!.state).toContain('"entered":true');
+  } finally {
+    await browser.close();
+    site.stop();
+    store.close();
+    rmSync(temp, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
+
+if (chrome) test("does not pause on an ordinary carousel slider", { timeout: 45_000 }, async () => {
+  const temp = mkdtempSync(join(tmpdir(), "mao-browser-carousel-"));
+  const store = new SqliteStore(":memory:", ":memory:");
+  const site = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch() {
+    return new Response(`<title>Carousel</title>
+      <div class="slider"><div class="slide">One</div><div class="slide">Two</div></div>
+      <button id="go">Go</button><div id="done" style="display:none">Done</div>
+      <script>document.getElementById('go').onclick=()=>{document.getElementById('done').style.display='block'}</script>`,
+      { headers: { "content-type": "text/html; charset=utf-8" } });
+  } });
+  const origin = `http://127.0.0.1:${site.port}`;
+  const browser = new ManagedBrowser({ root: temp, executable: chrome, allowLoopback: true });
+  try {
+    browser.setEnabled(true);
+    const deadline = Date.now() + 20_000;
+    while (["starting", "installing"].includes(browser.status().state) && Date.now() < deadline) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 50));
+    }
+    browser.createAccount({ id: "profile", name: "Carousel profile" });
+    const machine = machineFixture(origin);
+    const runtime = new BrowserMachineRuntime(store.db, browser);
+    const receipt = { origin, selector: "#done" };
+    await runtime.initRecipe(machine.id, parseBrowserMachinePublication({
+      ...base, entryUrl: origin, recipe: { steps: [{ type: "click", selector: "#go", receipt }], verify: receipt },
+    })!.recipe);
+    expect(await runtime.invoke("machine.call", {}, context(machine, "carousel"))).toMatchObject({ status: "completed" });
+  } finally {
+    await browser.close();
+    site.stop();
+    store.close();
+    rmSync(temp, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
+
+if (chrome) test("drags a slider CAPTCHA inside the scanned box and commits it", { timeout: 60_000 }, async () => {
+  const temp = mkdtempSync(join(tmpdir(), "mao-browser-captcha-drag-"));
+  const store = new SqliteStore(":memory:", ":memory:");
+  const site = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(`<title>Slider</title>
+    <div class="geetest_holder" style="padding:12px"><p>拖动滑块完成拼图</p>
+      <div class="geetest_item_wrap" id="track" style="width:300px;height:60px;background:#ddd">slider</div>
+      <button class="geetest_commit" id="commit" style="width:100px;height:40px">确认</button></div>
+    <button id="go">Go</button><div id="done" style="display:none">Done</div>
+    <script>
+      let dragged=false;
+      document.addEventListener('mousemove',event=>{if(event.buttons===1)dragged=true});
+      document.getElementById('commit').onclick=()=>{if(dragged)document.querySelector('.geetest_holder').style.display='none'};
+      document.getElementById('go').onclick=()=>{document.getElementById('done').style.display='block'};
+    </script>`, { headers: { "content-type": "text/html; charset=utf-8" } }) });
+  const origin = `http://127.0.0.1:${site.port}`;
+  const browser = new ManagedBrowser({ root: temp, executable: chrome, allowLoopback: true });
+  try {
+    browser.setEnabled(true);
+    const deadline = Date.now() + 20_000;
+    while (["starting", "installing"].includes(browser.status().state) && Date.now() < deadline) await new Promise<void>((resolve) => setTimeout(resolve, 50));
+    browser.createAccount({ id: "profile", name: "Drag profile" });
+    const machine = machineFixture(origin);
+    const runtime = new BrowserMachineRuntime(store.db, browser);
+    const receipt = { origin, selector: "#done" };
+    await runtime.initRecipe(machine.id, parseBrowserMachinePublication({
+      ...base, entryUrl: origin, recipe: { steps: [{ type: "click", selector: "#go", receipt }], verify: receipt },
+    })!.recipe);
+    const request = context(machine, "captcha-drag");
+    expect(await runtime.invoke("machine.call", {}, request)).toMatchObject({ status: "needs_agent", reason: "captcha" });
+    const scanned = await runtime.invoke("machine.browser.captcha", { action: { type: "scan", settleMs: 300 } }, request);
+    const captchaScan = (scanned as { captcha: { itemBox: { x: number; y: number; width: number; height: number } | null; box: { x: number; y: number; width: number; height: number } } }).captcha;
+    const box = captchaScan.itemBox ?? captchaScan.box;
+    const y = box.y + box.height / 2;
+    await runtime.invoke("machine.browser.captcha", { action: { type: "drag", fromX: box.x + 20, fromY: y, toX: box.x + box.width - 20, toY: y } }, request);
+    await runtime.invoke("machine.browser.captcha", { action: { type: "commit" } }, request);
+    expect(await runtime.invoke("machine.browser.captcha", { action: { type: "scan" } }, request)).toMatchObject({ captcha: { found: false } });
+    expect(await runtime.invoke("machine.call", {}, request)).toMatchObject({ status: "completed" });
+  } finally {
+    await browser.close();
+    site.stop();
+    store.close();
+    rmSync(temp, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
+
+if (chrome) test("fills an image-code CAPTCHA input and commits it", { timeout: 60_000 }, async () => {
+  const temp = mkdtempSync(join(tmpdir(), "mao-browser-captcha-fill-"));
+  const store = new SqliteStore(":memory:", ":memory:");
+  const site = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (request) => {
+    if (new URL(request.url).pathname === "/captcha.png") {
+      return new Response(png, { headers: { "content-type": "image/png" } });
+    }
+    return new Response(`<title>Image code</title>
+      <div class="verify-box"><img src="/captcha.png" style="width:120px;height:40px"><input id="code"><button id="confirm">确认</button></div>
+      <button id="go">Go</button><div id="done" style="display:none">Done</div>
+      <script>
+        document.getElementById('confirm').onclick=()=>{if(document.getElementById('code').value==='a1b2')document.querySelector('.verify-box').style.display='none'};
+        document.getElementById('go').onclick=()=>{document.getElementById('done').style.display='block'};
+      </script>`, { headers: { "content-type": "text/html; charset=utf-8" } });
+  } });
+  const origin = `http://127.0.0.1:${site.port}`;
+  const browser = new ManagedBrowser({ root: temp, executable: chrome, allowLoopback: true });
+  try {
+    browser.setEnabled(true);
+    const deadline = Date.now() + 20_000;
+    while (["starting", "installing"].includes(browser.status().state) && Date.now() < deadline) await new Promise<void>((resolve) => setTimeout(resolve, 50));
+    browser.createAccount({ id: "profile", name: "Fill profile" });
+    const machine = machineFixture(origin);
+    const runtime = new BrowserMachineRuntime(store.db, browser);
+    const receipt = { origin, selector: "#done" };
+    await runtime.initRecipe(machine.id, parseBrowserMachinePublication({
+      ...base, entryUrl: origin, recipe: { steps: [{ type: "click", selector: "#go", receipt }], verify: receipt },
+    })!.recipe);
+    const request = context(machine, "captcha-fill");
+    expect(await runtime.invoke("machine.call", {}, request)).toMatchObject({ status: "needs_agent", reason: "captcha" });
+    await runtime.invoke("machine.browser.captcha", { action: { type: "fill", text: "a1b2" } }, request);
+    await runtime.invoke("machine.browser.captcha", { action: { type: "commit" } }, request);
+    expect(await runtime.invoke("machine.browser.captcha", { action: { type: "scan" } }, request)).toMatchObject({ captcha: { found: false } });
+    expect(await runtime.invoke("machine.call", {}, request)).toMatchObject({ status: "completed" });
+  } finally {
+    await browser.close();
+    site.stop();
+    store.close();
+    rmSync(temp, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
+
 if (chrome) test("runs the repair and replay through a real Chrome page", { timeout: 30_000 }, async () => {
   const temp = mkdtempSync(join(tmpdir(), "mao-browser-machine-"));
   const store = new SqliteStore(":memory:", ":memory:");

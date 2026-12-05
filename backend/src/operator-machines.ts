@@ -7,6 +7,9 @@ import { FactoryError } from "./legacy/errors";
 import type { BusinessUnit, UnitRun } from "./models";
 import type { AttemptBrowserVision } from "./browser-vision";
 
+const objectAction = (value: unknown) => value && typeof value === "object" && !Array.isArray(value)
+  && typeof (value as { type?: unknown }).type === "string" ? String((value as { type: string }).type).slice(0, 32) : "";
+
 /** Capabilities of a single claimed Operator attempt. The guest supplies only the target and input. */
 export function operatorMachines(
   runtime: AuthoredMachineRuntime | undefined, store: SqliteStore | AsyncBusinessStore, unit: BusinessUnit,
@@ -18,9 +21,15 @@ export function operatorMachines(
   return async (op: string, args: Record<string, unknown>, envelopeId: string, vision?:AttemptBrowserVision) => {
     if (!await active()) throw new FactoryError("AUTHORED_MACHINE_CALL_ENDED", "Operator 工位已结束或已重新启动");
     if (["browser.watch.next","browser.watch.nextNotice","browser.watch.frame","browser.watch.notify","browser.watch.unmount"].includes(op) && vision) return vision.command(op,args);
-    if (["browser.session.list", "browser.session.observe", "browser.session.step", "browser.session.watch"].includes(op)) {
+    if (["browser.session.list", "browser.session.observe", "browser.session.step", "browser.session.watch", "browser.session.captcha"].includes(op)) {
       if (!runtime.browser) throw new FactoryError("BROWSER_SESSION_UNAVAILABLE", "当前 Operator 没有可用的浏览器会话");
-      return runtime.browser.operatorSession(op, args, caller, async () => await active(),vision);
+      const result = await runtime.browser.operatorSession(op, args, caller, async () => await active(),vision);
+      if (op === "browser.session.captcha") {
+        const captcha = (result as { captcha?: { found?: boolean; kind?: string; label?: string } } | null)?.captcha;
+        await log("operator.browser.captcha", { ...caller, sessionId: args.sessionId,
+          action: objectAction(args.action), found: captcha?.found === true, kind: captcha?.kind ?? "" });
+      }
+      return result;
     }
     if (op === "machine.list") {
       const after = args.after ?? "";
@@ -47,7 +56,7 @@ export function operatorMachines(
     }
     const { machineId, input } = args;
     const requestId = args.requestId ?? envelopeId;
-    if (!["machine.call", "machine.browser.observe","machine.browser.watch", "machine.browser.step", "machine.browser.repair"].includes(op)
+    if (!["machine.call", "machine.browser.observe","machine.browser.watch", "machine.browser.step", "machine.browser.repair", "machine.browser.captcha"].includes(op)
       || typeof machineId !== "string" || machineId.length > 192 || typeof requestId !== "string" || !/^[\w.:-]{1,128}$/.test(requestId)) {
       throw new FactoryError("CTL_REQUEST_INVALID", "Machine 调用需要 machineId 和有效的请求标识");
     }
@@ -67,7 +76,21 @@ export function operatorMachines(
       await log("operator.machine.call.started", detail);
       try {
         const result = await runtime.browser.invoke(op, args, { machine, caller, requestId, active: allowed, vision });
-        await log("operator.machine.call.finished", { ...detail, status: result.status });
+        if (op === "machine.browser.captcha") {
+          const captcha = (result as { captcha?: { found?: boolean; kind?: string; label?: string } } | null)?.captcha;
+          await log("operator.browser.captcha", { ...detail, action: objectAction(args.action),
+            found: captcha?.found === true, kind: captcha?.kind ?? "" });
+        }
+        const outcome = result as {
+          status?: string; reason?: string; tabId?: string; checkpoint?: number; uncertainStep?: boolean;
+          captcha?: { found?: boolean; kind?: string; label?: string };
+        };
+        const needs = outcome.status === "needs_agent" ? {
+          reason: outcome.reason, tabId: outcome.tabId, checkpoint: outcome.checkpoint,
+          uncertainStep: outcome.uncertainStep,
+          ...(outcome.captcha ? { captcha: { found: outcome.captcha.found, kind: outcome.captcha.kind, label: outcome.captcha.label } } : {}),
+        } : {};
+        await log("operator.machine.call.finished", { ...detail, status: outcome.status, ...needs });
         return result;
       } catch (error) {
         await log("operator.machine.call.finished", { ...detail, status: "failed", error: error instanceof FactoryError ? error.code : "BROWSER_MACHINE_FAILED" });

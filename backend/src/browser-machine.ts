@@ -2,8 +2,9 @@ import { canonicalBytes, digestBytes, randomUuid, SystemClock, type Clock } from
 import { FactoryError } from "./legacy/errors";
 import type { LoginSpec } from "./browser-authorization";
 import { adminLoginConfirmation, relatedAuthorizationTabs, verificationPage, webBusinessOrigin, webVerificationMatch, type WebLoginMatch } from "./browser-verification";
-import type { AttemptBrowserVision } from "./browser-vision";
-import type { BrowserAction, BrowserCondition, ManagedBrowser } from "./managed-browser";
+import type { AttemptBrowserVision, BrowserScreenshot } from "./browser-vision";
+import type { BrowserAction, BrowserActionResult, BrowserCondition, ManagedBrowser } from "./managed-browser";
+import type { CaptchaScan } from "./browser-captcha";
 import type { BusinessUnit } from "./models";
 import type { AsyncStateDatabase, StateDatabase } from "./state-database";
 
@@ -39,12 +40,48 @@ type Context = {
 type CallState = {
   machineRef: string; tabId: string; recipeId: string; headGeneration: number; tabIncarnation?: string;
   phase: "running" | "needs_agent" | "completed";
-  steps: Step[]; pending?: Step; candidate?: Recipe;
+  steps: Step[]; pending?: Step; candidate?: Recipe; entered?: boolean; captcha?: CaptchaScan;
   reason?: string; output?: { verified: true; recipeId: string; tabId: string };
 };
 type CallRow = { revision: number; digest: string; state: string };
 type RecipeRow = { id: string; parent_id: string | null; recipe: string };
 type SessionRow = { id: string; config: string; tab_id: string; manually_confirmed: number };
+
+type CaptchaAction =
+  | { type: "scan"; settleMs?: number }
+  | { type: "look" }
+  | { type: "open" }
+  | { type: "clickAt"; x: number; y: number }
+  | { type: "drag"; fromX: number; fromY: number; toX: number; toY: number }
+  | { type: "commit" }
+  | { type: "fill"; text: string; submit?: boolean };
+
+class CaptchaHalt extends Error {
+  constructor(readonly captcha: CaptchaScan) { super("captcha"); }
+}
+
+function parseCaptchaAction(value: unknown): CaptchaAction | undefined {
+  if (!object(value)) return;
+  const finite = (item: unknown) => typeof item === "number" && Number.isFinite(item) && item >= 0 && item <= 8192;
+  if (value.type === "scan") {
+    if (value.settleMs === undefined) return { type: "scan" };
+    if (!Number.isFinite(value.settleMs) || Number(value.settleMs) < 0 || Number(value.settleMs) > 2000) return;
+    return { type: "scan", settleMs: Number(value.settleMs) };
+  }
+  if (value.type === "look" || value.type === "open" || value.type === "commit") return { type: value.type };
+  if (value.type === "clickAt") {
+    if (!finite(value.x) || !finite(value.y)) return;
+    return { type: "clickAt", x: Number(value.x), y: Number(value.y) };
+  }
+  if (value.type === "drag") {
+    if (![value.fromX, value.fromY, value.toX, value.toY].every(finite)) return;
+    return { type: "drag", fromX: Number(value.fromX), fromY: Number(value.fromY), toX: Number(value.toX), toY: Number(value.toY) };
+  }
+  if (value.type === "fill" && typeof value.text === "string" && value.text.length <= 1024
+    && (value.submit === undefined || typeof value.submit === "boolean")) {
+    return { type: "fill", text: value.text, ...(value.submit === undefined ? {} : { submit: value.submit }) };
+  }
+}
 
 const identifier = /^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,191}$/;
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
@@ -231,6 +268,64 @@ export class BrowserMachineRuntime {
     }
   }
 
+  private async captchaAction(input: {
+    accountId: string; tabId: string; origin: string; leaseId: string;
+    check: () => Promise<void>; vision?: AttemptBrowserVision; action: CaptchaAction;
+  }): Promise<{ captcha: CaptchaScan; attachment?: BrowserScreenshot; coordinateSpace?: BrowserScreenshot["coordinateSpace"] }> {
+    const { accountId, tabId, origin, check, vision, action } = input;
+    if (action.type === "look") {
+      if (!vision || !this.browser.visualSource) throw failed("BROWSER_SESSION_UNAVAILABLE", "当前 Operator 没有可用的浏览器截图能力");
+      await check();
+      const source = await this.browser.visualSource(accountId, tabId, origin, async () => { await check(); return true; });
+      const shot = await vision.screenshot(source, undefined, undefined, { captcha: true, region: "captcha" });
+      await check();
+      if (!shot.captcha?.found) throw failed("BROWSER_ELEMENT_UNAVAILABLE", "当前没有可见验证码");
+      return { captcha: shot.captcha, attachment: shot, ...(shot.coordinateSpace ? { coordinateSpace: shot.coordinateSpace } : {}) };
+    }
+    const lease = await this.browser.claim(accountId, tabId, { kind: "captcha", id: input.leaseId, origins: [origin] });
+    try {
+      await check();
+      const first = await this.browser.perform(accountId, tabId, lease.token, {
+        type: "captcha", deep: true, ...(action.type === "scan" ? { settleMs: action.settleMs ?? 700 } : {}),
+      });
+      let captcha = first.captcha;
+      if (!captcha) throw failed("BROWSER_ELEMENT_UNAVAILABLE", "无法读取当前验证码");
+      if (action.type === "scan") return { captcha };
+      if (!captcha.found) throw failed("BROWSER_ELEMENT_UNAVAILABLE", "当前没有可见验证码");
+      const area = captcha.itemBox ?? captcha.box;
+      const inside = (x: number, y: number) => Boolean(area && x >= area.x && x <= area.x + area.width
+        && y >= area.y && y <= area.y + area.height);
+      if (action.type === "clickAt" && !inside(action.x, action.y)) {
+        throw failed("BROWSER_INPUT_INVALID", "验证码点击坐标超出验证区域");
+      }
+      if (action.type === "drag" && (!inside(action.fromX, action.fromY) || !inside(action.toX, action.toY))) {
+        throw failed("BROWSER_INPUT_INVALID", "验证码拖拽坐标超出验证区域");
+      }
+      if (action.type === "clickAt") {
+        await this.browser.perform(accountId, tabId, lease.token, { type: "clickAt", x: action.x, y: action.y });
+      } else if (action.type === "drag") {
+        await this.browser.perform(accountId, tabId, lease.token, {
+          type: "drag", fromX: action.fromX, fromY: action.fromY, toX: action.toX, toY: action.toY,
+        });
+      } else if (action.type === "commit") {
+        await this.browser.perform(accountId, tabId, lease.token, { type: "captchaCommit" });
+      } else if (action.type === "fill") {
+        await this.browser.perform(accountId, tabId, lease.token, {
+          type: "captchaFill", text: action.text, ...(action.submit === undefined ? {} : { submit: action.submit }),
+        });
+      } else {
+        await this.browser.perform(accountId, tabId, lease.token, { type: "captchaOpen" });
+      }
+      await check();
+      const after = await this.browser.perform(accountId, tabId, lease.token, { type: "captcha", settleMs: 300, deep: true });
+      if (after.captcha) captcha = after.captcha;
+      await check();
+      return { captcha };
+    } finally {
+      await this.browser.release(accountId, tabId, lease.token);
+    }
+  }
+
   async operatorSession(op: string, args: Record<string, unknown>, caller: Context["caller"], active: () => Promise<boolean>, vision?:AttemptBrowserVision) {
     const unavailable = () => failed("BROWSER_SESSION_UNAVAILABLE", "当前 Operator 没有此登录会话的有效授权");
     if (!await active()) throw unavailable();
@@ -279,10 +374,17 @@ export class BrowserMachineRuntime {
       tabId = verified;
     }
     await check();
+    if (op === "browser.session.captcha") {
+      const action = parseCaptchaAction(args.action);
+      if (!action) throw invalid();
+      return this.captchaAction({ accountId, tabId, origin, leaseId: digest([caller.unitRunId, sessionId, "captcha"]), check, vision, action });
+    }
     if (op === "browser.session.watch" || op === "browser.session.observe" && args.screenshot === true) {
       if (!vision || !this.browser.visualSource) throw unavailable();
       const source=await this.browser.visualSource(accountId,tabId,origin,async()=>{await check();return true;});
-      return op === "browser.session.watch" ? vision.mount(source) : {attachment:await vision.screenshot(source)};
+      if (op === "browser.session.watch") return vision.mount(source);
+      const shot=await vision.screenshot(source,undefined,undefined,{captcha:true});
+      return {attachment:shot, ...(shot.captcha ? {captcha:shot.captcha} : {}), ...(shot.coordinateSpace ? {coordinateSpace:shot.coordinateSpace} : {})};
     }
     const action: BrowserAction | undefined = op === "browser.session.observe" ? { type: "snapshot" } : sessionAction(args.action, origin);
     if (!action) throw invalid();
@@ -353,7 +455,7 @@ export class BrowserMachineRuntime {
     let row = await read();
     if (!row && op === "machine.call") {
       const head = await this.head(machine.id);
-      const start: CallState = { phase: "running", machineRef: machine.machineRef!, tabId: randomUuid(), recipeId: head?.id ?? "", headGeneration: Number(head?.generation ?? 0), steps: [] };
+      const start: CallState = { phase: "running", machineRef: machine.machineRef!, tabId: randomUuid(), recipeId: head?.id ?? "", headGeneration: Number(head?.generation ?? 0), steps: [], entered: false };
       await this.db.query(insertOnce(this.db, "browser_machine_calls", "id,revision,digest,state", "?,1,?,?", "id"))
         .run(callId, inputDigest, JSON.stringify(start));
       row = await read();
@@ -380,20 +482,35 @@ export class BrowserMachineRuntime {
       return revision && parseRecipe(JSON.parse(revision.recipe), origin);
     };
     const halted = (reason: string) => ({ status: "needs_agent" as const, reason, tabId: state.tabId, checkpoint: state.steps.length, uncertainStep: Boolean(state.pending) });
-    if (op === "machine.call" && state.phase === "needs_agent") return halted(state.reason ?? "page-change");
+    if (op === "machine.call" && state.phase === "needs_agent" && state.reason !== "captcha") return halted(state.reason ?? "page-change");
     if (op !== "machine.call" && state.phase !== "needs_agent") throw invalid();
     await this.browser.openTab(accountId, undefined, state.tabId);
+    const callAllowed = async () => {
+      if (!await active()) return false;
+      const current = await read();
+      const call = current && JSON.parse(current.state) as CallState;
+      const incarnation = await this.browser.incarnation(accountId, state.tabId).catch(() => undefined);
+      return call?.phase === "needs_agent" && call.tabId === state.tabId && call.machineRef === machine.machineRef
+        && (state.tabIncarnation === undefined || incarnation === state.tabIncarnation);
+    };
+    if (op === "machine.browser.captcha") {
+      const action = parseCaptchaAction(args.action);
+      if (!action) throw invalid();
+      const result = await this.captchaAction({
+        accountId, tabId: state.tabId, origin, leaseId: digest([caller.unitRunId, callId, "captcha"]),
+        check: async () => { if (!await callAllowed()) throw failed("BROWSER_MACHINE_BUSY", "网页 Machine 检查点已变更"); },
+        vision: context.vision, action,
+      });
+      return { ...halted(state.reason ?? "page-change"), ...result };
+    }
     if (op === "machine.browser.watch" || op === "machine.browser.observe" && args.screenshot === true) {
       if (!context.vision || !this.browser.visualSource) throw invalid();
-      const allowed=async()=>{
-        if (!await active()) return false;
-        const current=await read();
-        const call=current && JSON.parse(current.state) as CallState;
-        return call?.phase === "needs_agent" && call.tabId === state.tabId && call.machineRef === machine.machineRef;
-      };
+      const allowed=callAllowed;
       const source=await this.browser.visualSource(accountId,state.tabId,origin,allowed);
-      const detail=op === "machine.browser.watch" ? await context.vision.mount(source) : {attachment:await context.vision.screenshot(source)};
-      return {...halted(state.reason ?? "page-change"), ...detail};
+      if (op === "machine.browser.watch") return {...halted(state.reason ?? "page-change"), ...await context.vision.mount(source)};
+      const shot=await context.vision.screenshot(source,undefined,undefined,{captcha:true});
+      return {...halted(state.reason ?? "page-change"), attachment:shot,
+        ...(shot.captcha ? {captcha:shot.captcha} : {}), ...(shot.coordinateSpace ? {coordinateSpace:shot.coordinateSpace} : {})};
     }
     const lease = await this.browser.claim(accountId, state.tabId, { kind: op === "machine.call" ? "script" : "agent", id: `${caller.unitRunId}:${callId}`, origins: [origin] });
     const perform = async (action: BrowserAction) => {
@@ -415,23 +532,42 @@ export class BrowserMachineRuntime {
       }
       return result;
     };
+    const findCaptcha = async (): Promise<CaptchaScan | undefined> => {
+      const result = await perform({ type: "captcha", settleMs: 0, deep: false });
+      return result.captcha?.found === true ? result.captcha : undefined;
+    };
+    const captchaError = (captcha: CaptchaScan) => new FactoryError("BROWSER_HUMAN_VERIFICATION_REQUIRED", "站点需要账号持有人在浏览器完成验证", { captcha });
+    const pauseForCaptcha = async (captcha: CaptchaScan) => {
+      await save({ ...state, phase: "needs_agent", reason: "captcha", captcha });
+      return { ...halted("captcha"), captcha };
+    };
     const matches = async (verify: BrowserCondition) => {
       if (!await active()) throw failed("BROWSER_MACHINE_ACCESS_ENDED", "网页 Machine 授权已失效");
       return (await this.browser.observe(accountId, state.tabId, verify, { origins: [origin] })).matches === true;
     };
     const waitForResult = async (verify: BrowserCondition) => {
       const deadline = this.clock.monotonic() + 4;
+      let lastScan = this.clock.monotonic();
       do {
         try {
           if (await matches(verify)) return true;
         } catch (error) {
           if (!await active() || !(error instanceof FactoryError) || error.code !== "BROWSER_ACTION_FAILED") throw error;
         }
+        if (this.clock.monotonic() - lastScan >= 1) {
+          lastScan = this.clock.monotonic();
+          const captcha = await findCaptcha();
+          if (captcha) throw new CaptchaHalt(captcha);
+        }
         await this.clock.sleep(0.125);
       } while (this.clock.monotonic() < deadline);
+      const captcha = await findCaptcha();
+      if (captcha) throw new CaptchaHalt(captcha);
       return false;
     };
     const finish = async (verify: BrowserCondition, candidate?: Recipe) => {
+      const captcha = await findCaptcha();
+      if (captcha) throw new CaptchaHalt(captcha);
       if (!await waitForResult(verify)) throw failed("BROWSER_MACHINE_RECEIPT_MISSING", "网页尚未显示预期结果");
       const recipeId = candidate ? digest({ parent: state.recipeId, recipe: candidate }) : state.recipeId;
       const output = { verified: true as const, recipeId, tabId: state.tabId };
@@ -447,7 +583,19 @@ export class BrowserMachineRuntime {
         if (value.selector) await perform({ type: "waitFor", selector: value.selector, timeoutMs: 1500 });
         if (value.receipt && await matches(value.receipt)) throw failed("BROWSER_MACHINE_RECEIPT_EXISTS", "操作前已存在同一回执");
         await save({ ...state, pending: value });
-        const result = await perform(action);
+        let result: BrowserActionResult;
+        try {
+          result = await perform(action);
+        } catch (error) {
+          if (error instanceof FactoryError && error.code === "BROWSER_HUMAN_VERIFICATION_REQUIRED"
+            && error.detail.preDispatch === true) {
+            await save({ ...state, pending: undefined });
+            const captcha = error.detail.captcha as CaptchaScan | undefined;
+            const found = captcha?.found ? captcha : await findCaptcha();
+            if (found) throw new CaptchaHalt(found);
+          }
+          throw error;
+        }
         if (value.receipt && !await waitForResult(value.receipt)) throw failed("BROWSER_MACHINE_RECEIPT_MISSING", "网页尚未显示预期回执");
         await save({ ...state, pending: undefined, steps: [...state.steps, value] });
         return result;
@@ -460,12 +608,15 @@ export class BrowserMachineRuntime {
       const tabIncarnation = await this.browser.incarnation(accountId, state.tabId);
       if (tabIncarnation !== state.tabIncarnation) {
         if (op === "machine.call" && state.tabIncarnation && (state.steps.length || state.pending)) {
-          await save({ ...state, tabIncarnation, phase: "needs_agent", reason: "tab-restarted" });
+          await save({ ...state, tabIncarnation, entered: false, phase: "needs_agent", reason: "tab-restarted" });
           return halted("tab-restarted");
         }
-        await save({ ...state, tabIncarnation });
+        await save({ ...state, tabIncarnation, entered: false });
       }
-      if (op === "machine.browser.observe") return { ...halted(state.reason ?? "page-change"), page: await perform({ type: "snapshot" }) };
+      if (op === "machine.browser.observe") {
+        const page = await perform({ type: "snapshot" });
+        return { ...halted(state.reason ?? "page-change"), page, ...(page.captcha ? { captcha: page.captcha } : {}) };
+      }
       if (op === "machine.browser.step") {
         const next = parseStep(args.step, origin);
         if (!next) throw invalid();
@@ -476,15 +627,23 @@ export class BrowserMachineRuntime {
         if (!verify) throw invalid();
         if (state.pending) {
           const receipt = "receipt" in state.pending && state.pending.receipt;
-          if (!receipt || !await matches(receipt)) throw failed("BROWSER_MACHINE_RECEIPT_REQUIRED", "无法从当前页面确认先前操作结果");
+          if (!receipt || !await waitForResult(receipt)) throw failed("BROWSER_MACHINE_RECEIPT_REQUIRED", "无法从当前页面确认先前操作结果");
           await save({ ...state, pending: undefined, steps: [...state.steps, state.pending] });
         }
         const candidate = parseRecipe({ steps: state.steps, verify }, origin);
         if (!candidate) throw invalid();
-        return finish(verify, candidate);
+        return await finish(verify, candidate);
       }
       if (op !== "machine.call") throw invalid();
-      if (!state.steps.length && !state.pending) await perform({ type: "navigate", url: entryUrl });
+      if (state.phase === "needs_agent") {
+        const captcha = await findCaptcha();
+        if (captcha) return await pauseForCaptcha(captcha);
+        await save({ ...state, phase: "running", reason: undefined, captcha: undefined });
+      }
+      if (!state.entered && !state.steps.length && !state.pending) {
+        await perform({ type: "navigate", url: entryUrl });
+        await save({ ...state, entered: true });
+      }
       const recipe = await getRecipe();
       if (!recipe) {
         await save({ ...state, phase: "needs_agent", reason: "no-recipe" });
@@ -492,12 +651,26 @@ export class BrowserMachineRuntime {
       }
       if (state.pending) {
         const receipt = "receipt" in state.pending && state.pending.receipt;
-        if (!receipt || !await matches(receipt)) throw failed("BROWSER_MACHINE_RECEIPT_REQUIRED", "无法从当前页面确认先前操作结果");
+        if (!receipt || !await waitForResult(receipt)) throw failed("BROWSER_MACHINE_RECEIPT_REQUIRED", "无法从当前页面确认先前操作结果");
         await save({ ...state, pending: undefined, steps: [...state.steps, state.pending] });
       }
-      for (const remaining of recipe.steps.slice(state.steps.length)) await step(remaining);
+      for (const remaining of recipe.steps.slice(state.steps.length)) {
+        const captcha = await findCaptcha();
+        if (captcha) return await pauseForCaptcha(captcha);
+        await step(remaining);
+      }
       return await finish(recipe.verify);
     } catch (error) {
+      if (error instanceof CaptchaHalt) {
+        if (op !== "machine.call") throw captchaError(error.captcha);
+        if (!await active()) throw error;
+        return await pauseForCaptcha(error.captcha);
+      }
+      if (error instanceof FactoryError && error.code === "BROWSER_HUMAN_VERIFICATION_REQUIRED" && op === "machine.call") {
+        const captcha = error.detail.captcha as CaptchaScan | undefined;
+        const found = captcha?.found ? captcha : await findCaptcha().catch(() => undefined);
+        if (found) return await pauseForCaptcha(found);
+      }
       if (op !== "machine.call" || !await active()) throw error;
       const reason = error instanceof FactoryError ? error.code : "page-change";
       await save({ ...state, phase: "needs_agent", reason });

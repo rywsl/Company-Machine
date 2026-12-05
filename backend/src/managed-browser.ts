@@ -7,6 +7,7 @@ import { chromeFullVersion, defaultChromeMajor, locateChrome, pinnedChromeMajor 
 import { chromeCacheDirectory, installedChrome, installChrome } from "./chrome-install";
 import { ChromeSession, type ChromeDialogType, type ChromeTarget } from "./chrome-session";
 import { browserInput, browserPageAction, checkOrigin, browserAddress, type BrowserAction, type BrowserActionResult, type BrowserCondition, type BrowserInput } from "./managed-browser-page";
+import { type CaptchaScan } from "./browser-captcha";
 import { FactoryError } from "./legacy/errors";
 import { randomUuid, SystemClock, type Clock } from "./legacy/foundation";
 import { redactHumanActionText } from "./human-action-cards";
@@ -21,7 +22,7 @@ export type BrowserStatus = {
 };
 export type BrowserAccount = { id: string; name: string };
 export type BrowserTab = { id: string; url: string; title: string; openerId?: string };
-export type BrowserOwner = { kind: "human" | "agent" | "script"; id: string; origins?: string[] };
+export type BrowserOwner = { kind: "human" | "agent" | "script" | "captcha"; id: string; origins?: string[] };
 export type BrowserLease = { token: string; owner: BrowserOwner; expiresAt: number };
 type Scope = { origins: readonly string[] };
 type TabSlot = Omit<BrowserTab, "title">;
@@ -478,7 +479,7 @@ export class ManagedBrowser {
     return this.serial(accountId, tabId, async () => {
       const account = this.account(accountId);
       if (!account.tabs.some(tab => tab.id === tabId)) throw tabMissing();
-      if (!owner.id || owner.id.length > 192 || !["human", "agent", "script"].includes(owner.kind)) throw tabBusy();
+      if (!owner.id || owner.id.length > 192 || !["human", "agent", "script", "captcha"].includes(owner.kind)) throw tabBusy();
       const origins = owner.origins?.map(origin => new URL(browserAddress(origin, this.options.allowLoopback)).origin);
       if (owner.kind !== "human" && !origins?.length) throw new FactoryError("BROWSER_ORIGIN_REQUIRED", "网页任务缺少已授权站点");
       const key = this.key(accountId, tabId);
@@ -754,6 +755,50 @@ export class ManagedBrowser {
           return Buffer.from(data,"base64");
         } finally {unlisten();}
       }),
+      captureWithCaptcha:(options={})=>this.serial(accountId,tabId,async()=>{
+        const {chrome,sessionId}=await within();
+        const document=async()=>{
+          const {frameTree}=await chrome.send("Page.getFrameTree",{},sessionId);
+          const frame=frameTree.frame;
+          if (new URL(frame.url).origin!==origin || !frame.loaderId) throw denied();
+          return frame.loaderId as string;
+        };
+        const before=await document();
+        let navigated=false;
+        const unlisten=chrome.onEvent((method,params)=>{
+          if (method==="Target.targetInfoChanged" && params.targetInfo.targetId===incarnation &&
+              new URL(params.targetInfo.url || "about:blank").origin!==origin) navigated=true;
+        });
+        try {
+          const scan=await browserPageAction(chrome,sessionId,{type:"captcha",settleMs:300,deep:true},[origin],1,true).catch(()=>undefined);
+          const captcha:CaptchaScan|undefined=scan?.captcha;
+          let clip:{x:number;y:number;width:number;height:number;scale:number}|undefined;
+          let cssWidth=0, cssHeight=0, originX=0, originY=0, scrollY=0;
+          let region:"captcha"|undefined;
+          if (options.region==="captcha" && captcha?.found) {
+            const area=captcha.itemBox ?? captcha.box;
+            if (area && area.width>=2 && area.height>=2) {
+              clip={x:Math.max(0,area.x+captcha.viewport.scrollX),y:Math.max(0,area.y+captcha.viewport.scrollY),
+                width:area.width,height:area.height,scale:1};
+              cssWidth=area.width; cssHeight=area.height; originX=area.x; originY=area.y;
+              scrollY=captcha.viewport.scrollY; region="captcha";
+            }
+          }
+          if (!clip) {
+            const layout=await chrome.send<{cssVisualViewport:{clientWidth:number;clientHeight:number;pageY?:number}}>("Page.getLayoutMetrics",{},sessionId);
+            const viewport=layout.cssVisualViewport;
+            cssWidth=Math.max(1,Math.round(viewport.clientWidth||1280));
+            cssHeight=Math.max(1,Math.round(viewport.clientHeight||800));
+            scrollY=Math.round(viewport.pageY ?? captcha?.viewport.scrollY ?? 0);
+            clip={x:0,y:scrollY,width:cssWidth,height:cssHeight,scale:1};
+          }
+          const {data}=await chrome.send<{data:string}>("Page.captureScreenshot",{format:"png",fromSurface:true,clip,captureBeyondViewport:region==="captcha"},sessionId);
+          if (before!==await document() || navigated || !await allowed()) throw denied();
+          this.checkProjectionAccess(accountId,tabId);
+          return {bytes:Buffer.from(data,"base64"),cssWidth,cssHeight,originX,originY,scrollY,
+            ...(region ? {region} : {}), ...(captcha ? {captcha} : {})};
+        } finally {unlisten();}
+      }),
       subscribe:async(consumer,signal)=>{await within();return this.subscribeFrames(accountId,tabId,undefined,consumer,signal);},
       onAccessChange:listener=>this.subscribe(kind=>{if (kind!=="document") listener();}),
     };
@@ -893,7 +938,7 @@ export class ManagedBrowser {
         this.save();
         return { url: slot.url, title: "" };
       }
-      const response = await browserPageAction(chrome, sessionId, action, origins, live.inputScale);
+      const response = await browserPageAction(chrome, sessionId, action, origins, live.inputScale, lease.owner.kind === "captcha");
       return { ...response, url: publicAddress(response.url) };
     });
     if (action.type !== "waitFor") return execute();
