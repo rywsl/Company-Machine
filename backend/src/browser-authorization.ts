@@ -3,6 +3,7 @@ import { BrowserCardActions, browserCardSchema } from "./browser-card-actions";
 import { randomUuid } from "./legacy/foundation";
 import { isIP } from "node:net";
 import { ownedProjectSecretRef } from "./project-secret-update";
+import { getPendingBusinessResourceSignal } from "./business-resource-grants";
 import { insertIgnore } from "./sql";
 import type { SqliteStore } from "./db";
 import type { AsyncBusinessStore } from "./async-db";
@@ -21,6 +22,11 @@ type PrivateLogin = { startUrl: string; state?: string; verifier?: string; devic
 type TokenBundle = {access_token:string; refresh_token?:string; expiresAt?:number};
 type Completed = (spec: LoginSpec, secretRequestId?: string) => Promise<void | "waiting" | "resumed" | "ended">;
 const wrongAccount = "登录账号与申请不符";
+const authorizationExpired = "授权已过期";
+const cardEnded = "事项已结束";
+// Browser tickets use a non-null ISO deadline so existing clients can compare it by timestamp.
+const webDeadline = "9999-12-31T23:59:59.999Z";
+const providerDeadline = 15 * 60_000;
 export const browserAuthorizationSchema = `CREATE TABLE IF NOT EXISTS browser_authorizations (
   id VARCHAR(96) PRIMARY KEY, status VARCHAR(24) NOT NULL, config TEXT NOT NULL, tab_id VARCHAR(192) NOT NULL,
   expires VARCHAR(40) NOT NULL, next_poll BIGINT NOT NULL, poll_seconds INTEGER NOT NULL, detail VARCHAR(256) NOT NULL);
@@ -75,6 +81,7 @@ export class BrowserAuthorizations {
   private failedWork = false;
   private work?: Promise<void>;
   private stopped = false;
+  private reconciledWebCards = false;
   private readonly nativeAccounts = new Map<string, string>();
   constructor(private store: Store, private chrome: ManagedBrowser, private vault: SecretProvider, private complete: Completed,
     private options: { send?: typeof fetch; localTest?: boolean; changed?: () => void } = {}) {
@@ -117,8 +124,8 @@ export class BrowserAuthorizations {
     this.retryMillis = this.failedWork ? Math.min(60000, Math.max(1000, this.retryMillis * 2)) : 0;
     let delay = this.retryMillis || Infinity;
     for (const row of rows) {
-      if (row.status !== "applied") delay = Math.min(delay, Date.parse(row.expires) - now);
       const mode = (JSON.parse(row.config) as LoginSpec).mode;
+      if (row.status !== "applied" && row.expires !== webDeadline) delay = Math.min(delay, Date.parse(row.expires) - now);
       if (row.status === "applied" || row.status === "exchanging" || (this.chrome.status().state === "ready" &&
           (row.status === "opening" || row.status === "pending" && mode === "device"))) {
         delay = Math.min(delay, Number(row.next_poll) - now);
@@ -137,15 +144,16 @@ export class BrowserAuthorizations {
   async start(spec: LoginSpec, store: Store = this.store, afterCommit?: (wake: () => void) => void) {
     const id = "login-" + digest(JSON.stringify([spec.signalId, spec.name, spec.accountId]));
     const db = store.db;
+    const expires = spec.mode === "web" ? webDeadline : new Date(this.store.clock.now().getTime() + providerDeadline).toISOString();
     await db.query(insertIgnore(db.dialect ?? "sqlite", "browser_authorizations",
       ["id","status","config","tab_id","expires","next_poll","poll_seconds","detail"], ["id"], Array(8).fill("?")))
-      .run(id, "created", JSON.stringify(spec), "", new Date(this.store.clock.now().getTime()+15*60_000).toISOString(), 0, 5, "");
+      .run(id, "created", JSON.stringify(spec), "", expires, 0, 5, "");
     const existing = await db.query<Ticket>("SELECT * FROM browser_authorizations WHERE id=?").get(id);
-    if (existing?.status === "failed") {
+    if (existing?.status === "failed" && spec.mode !== "web") {
       await db.query("UPDATE browser_authorizations SET status='created',config=?,tab_id='',next_poll=0,expires=?,detail='' WHERE id=? AND status='failed'")
-        .run(JSON.stringify(spec),new Date(this.store.clock.now().getTime()+900000).toISOString(),id);
+        .run(JSON.stringify(spec),expires,id);
       await db.query("UPDATE human_action_cards SET status='open',expires_at=?,updated_at=?,claim_token=NULL,claimed_by=NULL WHERE source_ref=? AND kind='browser_authorization' AND status IN ('cancelled','rejected','expired')")
-        .run(new Date(this.store.clock.now().getTime()+900000).toISOString(),this.store.timestamp(),id);
+        .run(expires,this.store.timestamp(),id);
       // A retry must navigate a new tab so an old challenge cannot satisfy the new request.
       if (existing.tab_id && this.chrome.status().enabled) await this.chrome.closeTab(spec.accountId,existing.tab_id).catch(()=>{});
       existing.status="created"; existing.config=JSON.stringify(spec);
@@ -154,10 +162,68 @@ export class BrowserAuthorizations {
     const project = await store.getProject(spec.projectId);
     const card = await store.createHumanActionCard({ kind: "browser_authorization", title: "浏览器授权", summary: spec.name,
       sourceRef: id, projectId: spec.projectId, businessSystemId: project?.businessSystemId, idempotencyKey: "browser-auth:" + id,
-      expiresAt: existing.expires, payload: { authorizationId: id, accountId: spec.accountId, name: spec.name }, answerSchema: {} });
+      expiresAt: spec.mode === "web" ? null : existing.expires, payload: { authorizationId: id, accountId: spec.accountId, name: spec.name }, answerSchema: {} });
     if (afterCommit) afterCommit(() => this.startWatching());
     else this.startWatching();
     return { id, cardId: card.id, status: existing.status };
+  }
+
+  private async reconcileLegacyWebCards() {
+    const db = this.store.db;
+    const rows = await db.query<Ticket & {card_id: string; card_status: string; card_expires: string | null}>(`
+      SELECT ticket.*,card.id AS card_id,card.status AS card_status,card.expires_at AS card_expires
+      FROM browser_authorizations AS ticket JOIN human_action_cards AS card ON card.source_ref=ticket.id
+      WHERE card.kind='browser_authorization' AND card.idempotency_key LIKE 'browser-auth:%'
+        AND card.idempotency_key NOT LIKE '%:expiry:%'
+        AND card.status IN ('open','claimed','expired','rejected')
+        AND ticket.status IN ('created','opening','pending','verified','failed')
+        AND (ticket.expires<>? OR card.expires_at IS NOT NULL)
+    `).all(webDeadline);
+    for (const row of rows) {
+      const spec = JSON.parse(row.config) as LoginSpec;
+      if (spec.mode !== "web") continue;
+      const at = this.store.timestamp();
+      const expired = row.expires <= at;
+      const recoverableFailure = row.detail === authorizationExpired || row.detail === cardEnded;
+      if (row.status === "failed" && (!expired || !recoverableFailure)) continue;
+      if (row.card_status === "rejected" && (!expired || !recoverableFailure)) continue;
+      if (row.card_status === "expired" && !expired && (!row.card_expires || row.card_expires > at)) continue;
+      const signal = await getPendingBusinessResourceSignal(db, spec.signalId);
+      if (!signal || signal.project_id !== spec.projectId || !signal.names.includes(spec.name)) continue;
+      const decided = await db.query(`
+        SELECT 1 FROM business_resource_resolutions WHERE signal_id=? AND name=?
+        UNION ALL
+        SELECT 1 FROM business_resource_grants AS binding
+        JOIN operator_foreman_signals AS signal ON signal.id=? AND signal.unit_id=binding.unit_id
+        WHERE binding.binding_name=? AND binding.updated_at>=signal.created_at
+      `).get(spec.signalId,spec.name,spec.signalId,spec.name);
+      if (decided || await db.query(`SELECT 1 FROM human_action_cards
+        WHERE source_ref=? AND kind='browser_authorization' AND status IN ('cancelled','applied','answered','validated')`).get(row.id)) continue;
+
+      const status = row.status === "failed" ? (row.tab_id ? "pending" : "created") : row.status;
+      if (row.tab_id && !await this.privateData(row.id)) {
+        await this.vault.put(key(row.id), JSON.stringify({startUrl:spec.entry}));
+      }
+      const card = await db.query(`UPDATE human_action_cards SET
+        status=CASE WHEN status IN ('expired','rejected') THEN 'open' ELSE status END,
+        answer=CASE WHEN status IN ('expired','rejected') THEN NULL ELSE answer END,
+        answered_by=CASE WHEN status IN ('expired','rejected') THEN NULL ELSE answered_by END,
+        expires_at=NULL,updated_at=?
+        WHERE id=? AND project_id=? AND status=?`).run(at,row.card_id,spec.projectId,row.card_status);
+      if (!card.changes) continue;
+      // Earlier expiry sweeps could issue an additional copy. Keep the original card and its history.
+      await db.query(`UPDATE human_action_cards SET status='expired', expires_at=NULL, claim_token=NULL,
+        claimed_by=NULL,claim_expires_at=NULL,updated_at=? WHERE source_ref=? AND kind='browser_authorization'
+        AND idempotency_key LIKE ? AND status IN ('open','claimed')`).run(at,row.id,`browser-auth:${row.id}:expiry:%`);
+      const repaired = await db.query(`
+        UPDATE browser_authorizations SET status=?,expires=?,detail=? WHERE id=? AND status=? AND expires=?`)
+        .run(status,webDeadline, recoverableFailure ? "" : row.detail,row.id,row.status,row.expires);
+      if (repaired.changes) {
+        await this.store.appendEvent("human-action.updated",{id:row.card_id,kind:"browser_authorization",
+          status:row.card_status === "expired" || row.card_status === "rejected" ? "open" : row.card_status,projectId:spec.projectId});
+        this.options.changed?.();
+      }
+    }
   }
   private async linkedTabs(accountId: string, tabId: string) {
     this.chrome.prepareNativeAuthorization?.(accountId);
@@ -432,6 +498,10 @@ export class BrowserAuthorizations {
     if (ownedProjectSecretRef(secret.vaultRef) && !await this.store.hasProjectSecretReference(secret.vaultRef)) await this.vault.delete(secret.vaultRef);
   }
   async tick() {
+    if (!this.reconciledWebCards) {
+      await this.reconcileLegacyWebCards();
+      this.reconciledWebCards = true;
+    }
     const db = this.store.db;
     const rows = await db.query<Ticket>("SELECT * FROM browser_authorizations WHERE status IN ('created','opening','pending','exchanging','verified') OR (status='applied' AND next_poll>0 AND next_poll<=?) ORDER BY expires").all(this.store.clock.now().getTime());
     for (const row of rows) {
@@ -439,11 +509,11 @@ export class BrowserAuthorizations {
       try {
         const spec = JSON.parse(row.config) as LoginSpec;
         if (row.status === "applied") { await this.renew(row,spec); continue; }
-        const card = await db.query<{status:string}>("SELECT status FROM human_action_cards WHERE source_ref=? AND kind='browser_authorization'").get(row.id);
+        const card = await db.query<{status:string}>("SELECT status FROM human_action_cards WHERE source_ref=? AND kind='browser_authorization' AND idempotency_key=?").get(row.id,`browser-auth:${row.id}`);
         if (!card) continue;
-        if (["cancelled","expired","rejected"].includes(card.status)) { await this.fail(row.id,"事项已结束",true); continue; }
+        if (["cancelled","expired","rejected"].includes(card.status)) { await this.fail(row.id,cardEnded,true); continue; }
         if (row.status === "verified") { await this.finish(row,spec); continue; }
-        if (Date.parse(row.expires) <= this.store.clock.now().getTime()) { await this.fail(row.id,"授权已过期"); continue; }
+        if (Date.parse(row.expires) <= this.store.clock.now().getTime()) { await this.fail(row.id,authorizationExpired); continue; }
         if (row.status === "exchanging") {
           if (Number(row.next_poll) <= this.store.clock.now().getTime()) {
             if (await this.vault.has("vault://browser/token/" + row.id)) await db.query("UPDATE browser_authorizations SET status='verified' WHERE id=? AND status='exchanging'").run(row.id);
