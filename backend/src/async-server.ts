@@ -1,3 +1,4 @@
+import { pendingActions as selectPendingActions, secretRequestState } from "./pending-actions";
 import { repositoryReference } from "./project-sources";
 import { authoredProjectSourceFormat, authoredProjectSourceReceipt, captureAuthoredProjectSource, checkoutAuthoredProjectSource, type AuthoredProjectSnapshot } from "./authored-project-source";
 import { webStaticResponse } from "./web-static";
@@ -1137,7 +1138,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
             && (hasWholeSystemScope(String(item.businessSystemId)) || typeof item.projectId === "string" && visibleProjectIds.has(item.projectId)))),
           business.listHarnessProfiles(), business.listSecretRequests().then((items) => items.filter((item) => visibleProjectIds.has(item.projectId))),
           business.listForemanInbox(80).then(async (items) => (await Promise.all(items.map(async (item) => await visibleForeman(item) ? item : undefined))).filter((item): item is NonNullable<typeof item> => Boolean(item))),
-          business.listHumanActionCards(100).then((items) => items.filter((item) => !item.businessSystemId || systems.some((system) => system.id === item.businessSystemId) && (!item.projectId || visibleProjectIds.has(item.projectId)))),
+          business.listWorkbenchCards().then((items) => items.filter((item) => !item.businessSystemId || systems.some((system) => system.id === item.businessSystemId) && (!item.projectId || visibleProjectIds.has(item.projectId)))),
           Promise.all(systems.map(async (system) => {
             const scope = await systemScope(system.id);
             const units = await business.listBusinessUnits(system.id);
@@ -1163,7 +1164,11 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const platformSettings = mergePlatformSettings(defaultPlatformSettings(), stripRemovedPlatformSettings(storedPlatform?.value), storedPlatform?.updatedAt);
         const runs = runGroups.flat();
         const runStatus = Object.fromEntries(runs.reduce((counts, run) => counts.set(run.status, (counts.get(run.status) ?? 0) + 1), new Map<string, number>()));
-        const pendingActions = humanActionCards.filter((card) => card.status === "open" || card.status === "claimed").length;
+        const webSecrets = secrets.map(secret => ({
+          ...secret, key: secret.name, configured: secretRequestState(secret).configured,
+          request: { id: secret.id, project_id: secret.projectId, status: secret.status, purpose: secret.metadata.purpose, scope: secret.metadata.scope },
+        }));
+        const pendingActions = selectPendingActions(humanActionCards, webSecrets).count;
         const hiddenWorkareas = systems.filter((system) => businessSystemHidden(system))
           .map((system) => ({ id: system.id, name: system.name, description: system.description, status: system.status, hidden: true }));
         const dashboard = {
@@ -1200,7 +1205,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
             [runtime.name]: { name: runtime.name, state: providerHealth ? "online" : "offline" },
             storage: { mode: storage.config.mode, state: await storage.state.status(), blob: storage.blob.status(), secret: storage.secret.status(), kms: storage.kms.status() },
           },
-          foreman: { configured: Boolean(foremanProfile), setup_required: !foremanProfile, runtime: String(foremanProfile?.runtime ?? "") || null, model: String(foremanProfile?.model ?? "") || null, mode: String(foremanProfile?.mode ?? "") || null, runtime_provider: runtime.name, profile: foremanProfile ?? null }, secrets, platform_settings: platformSettings, trusted_foreman_image: trustedForemanImageProjection(), constitution, operator_signals: signals,
+          foreman: { configured: Boolean(foremanProfile), setup_required: !foremanProfile, runtime: String(foremanProfile?.runtime ?? "") || null, model: String(foremanProfile?.model ?? "") || null, mode: String(foremanProfile?.mode ?? "") || null, runtime_provider: runtime.name, profile: foremanProfile ?? null }, secrets: webSecrets, platform_settings: platformSettings, trusted_foreman_image: trustedForemanImageProjection(), constitution, operator_signals: signals,
         };
       };
       if (url.pathname === "/api/web/bootstrap" && method === "GET") {

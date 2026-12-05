@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { main } from "../src/cli";
@@ -76,12 +76,38 @@ test("orders safe mode, failed Foreman work and dead letter alerts", async () =>
     expect(result.code).toBe(1);
     expect(JSON.parse(result.output).alerts).toEqual([
       { code: "SAFE_MODE", severity: "error", detail: { level: 2 } },
-      { code: "WAKES_FAILED", severity: "error", detail: { count: 1 } },
       { code: "DLQ_NONEMPTY", severity: "warning", detail: { count: 1 } },
     ]);
     expect(w.db.query<{ on_flag: number }>("SELECT on_flag FROM governance_mode").get()?.on_flag).toBe(1);
   } finally { w.close(); }
 });
+
+test("terminal Foreman history and active work are independent of human actions and health", async () => {
+  const w = fixture();
+  try {
+    const add = w.db.query("INSERT INTO foreman_outbox VALUES (?)");
+    for (const [status, count] of Object.entries({ done: 29, failed: 40, cancelled: 14 })) {
+      for (let i = 0; i < count; i++) add.run(status);
+    }
+    const result = await cli("status", "--root", w.root);
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.output)).toMatchObject({ pendingActions: 0, foremanInbox: 0, wakes: { done: 29, failed: 40 }, ok: true, alerts: [] });
+    add.run("claimed");
+    expect(factoryStatus(w.paths, clock).status).toMatchObject({ pendingActions: 0, foremanInbox: 1, ok: true });
+    writeFileSync(join(w.root, "factory.json"), JSON.stringify({ serve: {} }));
+    const down = await cli("status", "--root", w.root);
+    expect(down.code).toBe(1);
+    expect(JSON.parse(down.output).alerts).toEqual([{ code: "SERVE_DOWN", severity: "error", detail: {} }]);
+  } finally { w.close(); }
+});
+
+function seedActions(db: ManagedDatabase) {
+  db.exec(`CREATE TABLE human_action_cards (kind TEXT, status TEXT, payload TEXT);
+    INSERT INTO human_action_cards VALUES ('question','open','{}'),('question','claimed','{}'),
+      ('question','answered','{}'),('question','cancelled','{}'),('secret_request','open','{"request_id":"covered"}');
+    CREATE TABLE secret_requests (id TEXT, status TEXT);
+    INSERT INTO secret_requests VALUES ('covered','requested'),('standalone','requested'),('configured','available');`);
+}
 
 test("reads status without governance and leaves an uninitialized root untouched", async () => {
   const w = fixture();
@@ -107,7 +133,11 @@ test("reads the configured factory and business databases without creating fallb
       INSERT INTO business_systems VALUES ('one');
       CREATE TABLE foreman_outbox (status TEXT NOT NULL);
       INSERT INTO foreman_outbox VALUES ('queued'), ('claimed'), ('done');`);
+    seedActions(db);
     const health = factoryStatus({ ...w.paths, business }, clock).status;
+    expect(health.pendingActions).toBe(4);
+    db.exec("UPDATE human_action_cards SET status='cancelled'; UPDATE secret_requests SET status='available'");
+    expect(factoryStatus({ ...w.paths, business }, clock).status.pendingActions).toBe(0);
     expect(health).toMatchObject({ jobs: { SEALED: 1 }, businessSystems: 1, foremanInbox: 2, wakes: { open: 1, taken: 1, done: 1 } });
     const missing = join(w.root, "missing", "business.db");
     expect(factoryStatus({ ...w.paths, business: missing }, clock).status.businessSystems).toBe(0);
@@ -174,24 +204,27 @@ test("remote status reads shared aggregates in one SELECT and preserves spending
     w.db.query("INSERT INTO model_usage VALUES ('job-1', ?, 0.4), ('session', ?, 0.5)").run(today, today);
     w.db.query("INSERT INTO foreman_sessions VALUES ('session', 'ok', ?, 0.5)").run(today);
 
-    const calls: string[] = [];
-    const remote = await remoteFactoryStatus(w.root, {
-      kind: "postgres",
-      async query<T>(sql: string, params: readonly unknown[] = []): Promise<T[]> {
-        calls.push(sql);
-        if (sql.includes("information_schema.columns")) {
-          return w.db.query<T>(`SELECT entry.name AS table_name, item.name AS column_name
-            FROM sqlite_schema AS entry JOIN pragma_table_info(entry.name) AS item WHERE entry.type='table'`).all();
-        }
-        return w.db.query<T>(sql).all(...params);
-      },
-    }, clock);
-    const local = factoryStatus(w.paths, clock);
-    expect(remote).toEqual(local);
-    expect(remote.status).toMatchObject({ foremanInbox: 2, businessSystems: 1, spend: { today_usd: 0.9, foreman_today_usd: 0.5 } });
-    expect(renderMetrics(remote)).toContain('mao_foreman_sessions_total{state="started"} 1');
-    expect(calls).toHaveLength(2);
-    expect(calls.every((sql) => /^SELECT\b/.test(sql))).toBe(true);
+    seedActions(w.db);
+    for (const kind of ["postgres", "mysql"] as const) {
+      const calls: string[] = [];
+      const remote = await remoteFactoryStatus(w.root, {
+        kind,
+        async query<T>(sql: string, params: readonly unknown[] = []): Promise<T[]> {
+          calls.push(sql);
+          if (sql.includes("information_schema.columns")) {
+            return w.db.query<T>(`SELECT entry.name AS table_name, item.name AS column_name
+              FROM sqlite_schema AS entry JOIN pragma_table_info(entry.name) AS item WHERE entry.type='table'`).all();
+          }
+          return w.db.query<T>(sql).all(...params);
+        },
+      }, clock);
+      const local = factoryStatus(w.paths, clock);
+      expect(remote).toEqual(local);
+      expect(remote.status).toMatchObject({ pendingActions: 4, foremanInbox: 2, businessSystems: 1, spend: { today_usd: 0.9, foreman_today_usd: 0.5 } });
+      expect(renderMetrics(remote)).toContain('mao_foreman_sessions_total{state="started"} 1');
+      expect(calls).toHaveLength(2);
+      expect(calls.every((sql) => /^SELECT\b/.test(sql))).toBe(true);
+    }
   } finally { w.close(); }
 });
 

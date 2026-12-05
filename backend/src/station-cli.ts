@@ -72,7 +72,12 @@ export function isStationScope(scope: string): scope is keyof typeof commands {
 }
 
 export function stationUsage(scope: keyof typeof commands): string {
-  if (scope === "events" || scope === "status") return `factory ${scope} ${commands[scope][0]}`;
+  if (scope === "status") return `factory status ${commands.status[0]}
+默认输出 JSON。pendingActions 为 Web 人工待办数，foremanInbox 为排队或执行中的厂长消息数。wakes.done 和 wakes.failed 是历史计数。当前错误级告警使退出码为 1。
+健康状态示例（节选）
+{"pendingActions":1,"foremanInbox":0,"alerts":[],"ok":true}
+{"pendingActions":0,"foremanInbox":0,"wakes":{"done":29,"failed":40},"alerts":[],"ok":true}`;
+  if (scope === "events") return `factory ${scope} ${commands[scope][0]}`;
   if (scope === "metrics") return commands.metrics.map((command) => `factory metrics ${command}`).join("\n");
   return `factory ${scope} commands\n  ${commands[scope].join("\n  ")}`;
 }

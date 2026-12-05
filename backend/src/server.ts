@@ -1,3 +1,4 @@
+import { pendingActions as selectPendingActions, secretRequestState } from "./pending-actions";
 import { webStaticResponse } from "./web-static";
 import { readRunWorkLog, workLogBefore } from "./run-work-log";
 import { EventBus } from "./event-bus";
@@ -3122,7 +3123,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const runtimeRevisionsView = visibleSystems.flatMap((systemId) => runtimeRevisions.list(systemId));
       const runtimeControls = visibleSystems.flatMap((systemId) => runtimeRevisions.controls(systemId));
       const operatorSignals = visibleSystems.flatMap((systemId) => store.listOperatorSignals(systemId, 100));
-      const humanActionCards = store.listHumanActionCards(100).filter((card) => !systems || !card.businessSystemId || systems.has(card.businessSystemId));
+      const humanActionCards = store.listWorkbenchCards().filter((card) => !systems || !card.businessSystemId || systems.has(card.businessSystemId));
       const hiddenWorkareas = store.listBusinessSystems()
         .filter((system) => businessSystemHidden(system) && (!systems || systems.has(system.id)))
         .map((system) => ({ id: system.id, name: system.name, description: system.description, status: system.status, hidden: true }));
@@ -3137,7 +3138,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         + operatorSignals.filter((signal) => signal.severity === "error" || signal.severity === "blocking").length;
       const dashboard = {
         observedAt: store.timestamp(), running, completed, workareas: visibleSystems.length, exceptions,
-        pendingActions: humanActionCards.filter((card) => card.status === "open" || card.status === "claimed").length,
+        pendingActions: selectPendingActions(humanActionCards, secrets.map(secretRequestState)).count,
         routes: {
           running: { page: "compose", filter: "running" }, completed: { page: "assets" },
           workareas: { page: "compose" }, exceptions: { page: "logs", filter: "security" },
