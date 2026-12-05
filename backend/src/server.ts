@@ -6,6 +6,7 @@ import { BrowserWorkbench, browserCallbackPath, browserStreamPath, signedInBrows
 import { viewerWebSocket, workbenchSocketPath } from "./browser-socket";
 import { browserMailboxInbox } from "./foreman-mailbox";
 import { webStaticResponse } from "./web-static";
+import { allowsManagementWrite } from "./management-origin";
 import { readRunWorkLog, workLogBefore } from "./run-work-log";
 import { EventBus } from "./event-bus";
 import { eventStreamResponse } from "./event-stream";
@@ -334,9 +335,7 @@ function authorizedRequest(request: Request): boolean {
   if (["GET", "HEAD", "OPTIONS"].includes(request.method)) return true;
   const csrf = process.env.MAO_CSRF_TOKEN?.trim();
   if ((process.env.MAO_AUTH_TOKEN?.trim() || configuredAuthScopes() !== undefined) && (!csrf || request.headers.get("x-mao-csrf") !== csrf)) return false;
-  const origin = request.headers.get("origin");
-  const configuredOrigin = process.env.MAO_CORS_ORIGIN?.trim();
-  return !origin || !configuredOrigin || origin === configuredOrigin;
+  return allowsManagementWrite(request);
 }
 
 export interface BackendApp {
