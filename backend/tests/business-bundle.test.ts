@@ -7,12 +7,80 @@ import { openAsyncBusinessStore } from "../src/async-db";
 import { exportBusinessBundle, importBusinessBundle, type BusinessBundleManifest } from "../src/business-bundle";
 import { captureAuthoredProjectSource, readAuthoredProjectSourceArchive } from "../src/authored-project-source";
 import { createAsyncBusinessPackage, exportAsyncBusinessSystem, readBusinessPackage } from "../src/async-portability";
-import { createZip, readZip } from "../src/zip";
+import { createZip } from "../src/zip";
 import { digestBytes } from "../src/legacy/foundation";
 import { prepareProjectSources } from "../src/project-source-mounts";
 import { authoredMachineForCaller } from "../src/authored-machine";
+import { extractBusinessZip } from "../src/business-archive-files";
+import { createAsyncApp } from "../src/async-server";
+import { createHash } from "node:crypto";
+import { open } from "node:fs/promises";
 
 const env = (root: string): NodeJS.ProcessEnv => ({ MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: `sqlite://${join(root, "state.db")}` });
+
+test("Web archive downloads and resumes uploads above the former total-size limit", { timeout: 120_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-big-archive-"));
+  const seller = createAsyncApp({ root: join(root, "seller"), dispatchers: {} });
+  const buyer = createAsyncApp({ root: join(root, "buyer"), dispatchers: {} });
+  try {
+    const source = await seller.store;
+    const system = await source.createBusinessSystem({ name: "Media archive" });
+    const project = await source.createProject({ businessSystemId: system.id, name: "Video" });
+    const size = 67 * 1024 * 1024;
+    const sourceFile = join(root, "sparse.mp4");
+    const handle = await open(sourceFile, "w");
+    await handle.truncate(size);
+    await handle.close();
+    const digest = await seller.storage.blob.putFile(sourceFile);
+    await source.createArtifact({ projectId: project.id, recordType: "artifact", kind: "video", ref: "artifact://video", summary: "Archived video", status: "sealed", files: [{ ref: "cas://" + digest, digest, mediaType: "video/mp4" }], metadata: {} });
+    const url = (path: string) => "http://localhost" + path;
+    const exported = await seller.fetch(new Request(url("/api/v1/business-bundles/export"), {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json" },
+      body: JSON.stringify({ targets: [{ id: system.id }], includeSensitive: ["platform"] }),
+    }));
+    expect(exported.status).toBe(201);
+    const link = await exported.json() as { download: string; size: number };
+    const cookie = exported.headers.get("set-cookie")?.split(";", 1)[0];
+    expect(cookie).toContain("mao-archive-");
+    expect((await seller.fetch(new Request(url(link.download)))).status).toBe(404);
+    expect(link.size).toBeGreaterThan(size);
+    const uploads = "/api/v1/business-bundles/uploads";
+    const session = await buyer.fetch(new Request(url(uploads), {
+      method: "POST", body: JSON.stringify({ type: "zip", size: link.size }),
+    }));
+    expect(session.status).toBe(201);
+    const upload = await session.json() as { id: string; token: string; chunkSize: number };
+    const endpoint = url(uploads + "/" + upload.id);
+    const token = { "x-mao-upload-token": upload.token };
+    for (let offset = 0; offset < link.size;) {
+      const end = Math.min(offset + upload.chunkSize, link.size);
+      const chunk = await seller.fetch(new Request(url(link.download), { headers: { cookie: cookie!, range: "bytes=" + offset + "-" + (end - 1) } }));
+      expect(chunk.status).toBe(206);
+      expect(chunk.headers.get("content-range")).toBe("bytes " + offset + "-" + (end - 1) + "/" + link.size);
+      const data = await chunk.arrayBuffer();
+      const hash = createHash("sha256").update(new Uint8Array(data)).digest("hex");
+      const sent = await buyer.fetch(new Request(endpoint, {
+        method: "PUT",
+        headers: { ...token, "x-mao-upload-offset": String(offset), "x-mao-chunk-size": String(end - offset), "x-mao-chunk-sha256": hash },
+        body: data,
+      }));
+      expect(sent.status).toBe(200);
+      offset = end;
+      const resumed = await buyer.fetch(new Request(endpoint, { headers: token }));
+      expect(await resumed.json()).toMatchObject({ offset });
+    }
+    const complete = () => buyer.fetch(new Request(endpoint + "/complete", { method: "POST", headers: token }));
+    const installed = await complete();
+    expect(installed.status).toBe(201);
+    expect(await (await complete()).json()).toEqual(await installed.json());
+    expect((await buyer.store).listBusinessSystems().then((items) => items.length)).resolves.toBe(1);
+    expect(await buyer.storage.blob.head(digest)).toMatchObject({ size });
+  } finally {
+    await Promise.all([seller.shutdown(), buyer.shutdown()]);
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
 
 test("exports and imports multiple selected business systems as one ZIP bundle", async () => {
   const sourceRoot = mkdtempSync(join(tmpdir(), "mao-bundle-source-"));
@@ -86,7 +154,16 @@ test("portable archives restore a project's current and historical authored file
     const bundled = await exportBusinessBundle(sourceContext, [{ id: system.id }, { id: development.id }]);
     expect(new Set(bundled.manifest.blobs.map(({ digest }) => digest))).toEqual(new Set([first.metadata.digest, current.metadata.digest]));
 
-    const missingRevision = await readZip(bundled.archive);
+    const file = join(root, "exported.zip");
+    const extracted = join(root, "exported");
+    mkdirSync(extracted);
+    await Bun.write(file, bundled.archive);
+    await extractBusinessZip(file, extracted);
+    const entries = new Map<string, Uint8Array>();
+    for (const name of ["manifest.json", ...bundled.manifest.files.map(({ path }) => path)]) {
+      entries.set(name, new Uint8Array(await Bun.file(join(extracted, name)).arrayBuffer()));
+    }
+    const missingRevision = new Map(entries);
     const missingManifest = JSON.parse(decoder.decode(missingRevision.get("manifest.json"))) as BusinessBundleManifest;
     const revision = missingManifest.blobs.find(({ digest }) => digest === first.metadata.digest)!;
     missingRevision.delete(revision.path);
@@ -95,14 +172,14 @@ test("portable archives restore a project's current and historical authored file
     missingRevision.set("manifest.json", encoder.encode(JSON.stringify(missingManifest)));
     await expect(importBusinessBundle(targetContext, await createZip(missingRevision))).rejects.toThrow("referenced CAS closure");
 
-    const tampered = await readZip(bundled.archive);
+    const tampered = new Map(entries);
     tampered.set(revision.path, encoder.encode("wrong version"));
     await expect(importBusinessBundle(targetContext, await createZip(tampered))).rejects.toThrow("file checksum mismatch");
 
     // Recalculating outer checksums cannot make an invalid source tree portable.
     const invalidSource = await createZip(new Map([["lib", new Uint8Array()], ["lib/reply.ts", encoder.encode("export default 1")]]));
     const invalidDigest = digestBytes(invalidSource);
-    const invalidArchive = await readZip(bundled.archive);
+    const invalidArchive = new Map(entries);
     const invalidManifest = bundled.manifest;
     const invalidMember = invalidManifest.systems[0];
     const invalidDocument = decoder.decode(invalidArchive.get(invalidMember.path)).replaceAll(first.metadata.digest, invalidDigest);

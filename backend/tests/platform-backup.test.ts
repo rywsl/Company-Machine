@@ -9,9 +9,38 @@ import { createPlatformBackup, restorePlatformBackup, verifyPlatformBackup } fro
 import { acceptAsyncBusinessSystem } from "../src/async-portability";
 import { AsyncBusinessKernel } from "../src/async-kernel";
 import { AsyncOperatorCoordinator } from "../src/async-coordinators";
+import { createArchiveInventory, verifyArchiveInventory } from "../src/archive-inventory";
+import { AsyncReceiptRepository } from "../src/legacy/async-receipts";
+import { AsyncIngressService } from "../src/ingress";
+import type { AsyncBusinessStore } from "../src/async-db";
 import { LocalProvider } from "../src/legacy/sandbox";
 
+// Link through the same business -> Registry run relation consumed by the executor.
+async function registerFixtureRun(store: AsyncBusinessStore, business: string, legacy: string) {
+  const id = store.uuid();
+  const at = store.timestamp();
+  await store.db.exec("CREATE TABLE IF NOT EXISTS async_business_registry_runs (unit_run_id VARCHAR(255) PRIMARY KEY, business_run_id VARCHAR(255) NOT NULL, legacy_run_id VARCHAR(255) NOT NULL UNIQUE, claim_session VARCHAR(255))");
+  await store.db.query("INSERT INTO business_runs(id,business_system_id,status,trigger,metadata,created_at,updated_at) VALUES (?,?,'completed','fixture','{}',?,?)").run(id,business,at,at);
+  await store.db.query("INSERT INTO async_business_registry_runs(unit_run_id,business_run_id,legacy_run_id) VALUES (?,?,?)").run(store.uuid(),id,legacy);
+}
+
 const env = (root: string): NodeJS.ProcessEnv => ({ MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: `sqlite://${join(root, "state.db")}` });
+
+test("archive inventory propagates private dependencies and shared attachments across business trees", () => {
+  const sha = "sha256:" + "a".repeat(64);
+  const source = { system: {id:"one", name:"One"}, externalResources: [
+    { id:"media", adapter:"files", sensitivity:"sensitive", files:[{key:"asset", ref:"cas://"+sha, sensitivity:"sensitive"}] },
+    { id:"topics", adapter:"postgresql", sensitivity:"non-sensitive", dependsOn:["media"], files:[] },
+  ] };
+  const other = { system:{id:"two",name:"Two"}, projects:[{id:"p",name:"Content"}], records:[{id:"r",projectId:"p",kind:"draft",files:[{ref:"cas://"+sha}]}] };
+  const inventory = createArchiveInventory([source,other]);
+  expect(inventory.tree.sensitivity).toBe("sensitive");
+  expect(inventory.tree.children?.map(child=>child.sensitivity)).toEqual(["sensitive","sensitive"]);
+  expect(inventory.tree.children?.[0].children?.find(item=>item.id.endsWith("/topics"))?.sensitivity).toBe("sensitive");
+  inventory.tree.sensitivity = "non-sensitive";
+  expect(() => verifyArchiveInventory(inventory,[source,other])).toThrow();
+  expect(() => verifyArchiveInventory(undefined,[source])).toThrow();
+});
 
 test("platform backup exports and restores multiple business systems with CAS closure", async () => {
   const sourceRoot = mkdtempSync(join(tmpdir(), "mao-platform-source-"));
@@ -34,6 +63,12 @@ test("platform backup exports and restores multiple business systems with CAS cl
     await source.createArtifact({ projectId: project.id, recordType: "artifact", kind: "output", ref: "artifact://payload", summary: "payload", status: "sealed", files: [{ ref: `cas://${digest}`, mediaType: "text/plain", digest }], metadata: {} });
     const machine = await source.createBusinessUnit({ id: source.uuid(), businessSystemId: first.id, projectId: project.id, kind: "machine", name: "Tracker", status: "ready", metadata: {} });
     await source.db.query("INSERT INTO authored_machine_state(unit_id,revision,value) VALUES (?,?,?)").run(machine.id, 3, JSON.stringify({ cursor: "external-post-42" }));
+    await registerFixtureRun(source, first.id, "source-registry-run");
+    const receipts = await AsyncReceiptRepository.open(source.db, source.clock);
+    const publication = { station: "Station:publish@1", key: "original-channel:topic-42", jobId: "video-job", inputs: {}, verifyMethod: "platform" };
+    const claimed = await receipts.claim({ ...publication, runId: "source-registry-run" });
+    await receipts.publish(claimed.receipt.id,{target:"channel",locator:{video_id:"external-video-42"}});
+    await receipts.settle(claimed.receipt.id,{ok:true, detail:"visible"});
     const other = (await source.listBusinessSystems()).find(item => item.id !== first.id)!;
     await source.mutateFactoryLink({sourceSystemId: first.id, targetSystemId: other.id}, true);
     const manifest = await createPlatformBackup(backup, { store: source, blob: sourceStorage.blob, stateProvider: "sqlite" });
@@ -43,10 +78,15 @@ test("platform backup exports and restores multiple business systems with CAS cl
     expect((await verifyPlatformBackup(backup)).ok).toBe(true);
     const result = await restorePlatformBackup(backup, { store: target, blob: targetStorage.blob });
     expect(result.imported).toHaveLength(2);
+    expect(await restorePlatformBackup(backup, {store: target, blob: targetStorage.blob})).toEqual(result);
+    expect((await target.listBusinessSystems()).length).toBe(2);
     expect(manifest.inventory?.tree.children).toHaveLength(2);
     const restored = result.imported.find(item => item.name === first.name)!;
     const restoredMachine = (await target.listBusinessUnits(restored.id)).find(item => item.name === "Tracker")!;
     expect(restoredMachine.id).not.toBe(machine.id);
+    await registerFixtureRun(target, restored.id, "restored-registry-run");
+    const restoredReceipts = await AsyncReceiptRepository.open(target.db, target.clock);
+    expect(await restoredReceipts.claim({...publication,runId:"restored-registry-run"})).toMatchObject({kind:"duplicate",receipt:{locator:{video_id:"external-video-42"}}});
     expect(await target.db.query("SELECT revision,value FROM authored_machine_state WHERE unit_id=?").get(restoredMachine.id)).toMatchObject({revision: 3, value: '{"cursor":"external-post-42"}'});
     expect(await target.listFactoryLinks()).toEqual([{sourceSystemId: restored.id, targetSystemId: result.imported.find(item => item.name === other.name)!.id}]);
     expect(await target.listBusinessSystems()).toHaveLength(2);
@@ -156,8 +196,9 @@ test("restored connectors use buyer secrets and activate after the Registry Gate
     const oldDeliveryRef = "vault://secret/seller-delivery";
     await sourceStorage.secret.put(oldIngressRef, "seller-ingress-credential");
     await sourceStorage.secret.put(oldDeliveryRef, "seller-delivery-credential");
-    await source.createIngressRoute({ businessSystemId: system.id, projectId: project.id, route: "portable-note", sourceKind: "external",
+    const sourceRoute = await source.createIngressRoute({ businessSystemId: system.id, projectId: project.id, route: "portable-note", sourceKind: "external",
       authKind: "bearer", secretRef: oldIngressRef, targetLine: "note-trigger@1", inputPort: "note", bodyLimit: 1024, rateLimit: 10, replayWindowSeconds: 60, enabled: true });
+    await source.createIngressRequest({ routeId: sourceRoute.id, businessSystemId: system.id, projectId: project.id, externalId: "comment-42", idempotencyKey: "comment-42", status: "completed", bodySize: 2 });
     const time = source.timestamp();
     await source.createDeliveryWebhook({ id: "portable-delivery", businessSystemId: system.id, projectId: project.id, targetUrl: "https://example.com/portable-delivery",
       eventTypes: JSON.stringify(["run.completed", "conversion.completed"]), secretRef: oldDeliveryRef, authKind: "bearer", enabled: true,
@@ -204,6 +245,12 @@ test("restored connectors use buyer secrets and activate after the Registry Gate
     });
     expect((await target.listIngressRoutes(id))[0].enabled).toBe(true);
     expect((await target.listDeliveryWebhooks(id))[0].enabled).toBe(1);
+    const replay = new AsyncIngressService(target, targetStorage.secret, targetStorage.blob);
+    const credential = await targetStorage.secret.get(route.secretRef);
+    const previousRuns = (await target.listBusinessRuns(id)).length;
+    const retried = await replay.handle(new Request("http://localhost/ingress/portable-note", {method:"POST", headers:{"authorization": "Bearer " + credential, "content-length":"2", "x-event-id":"comment-42", "content-type":"application/json"},body:"{}"}),"portable-note");
+    expect(await retried.json()).toMatchObject({status:"duplicate"});
+    expect((await target.listBusinessRuns(id)).length).toBe(previousRuns);
     const acceptanceEvents = (await target.eventsAfter()).filter(({ type, data }) =>
       ["run.completed", "conversion.completed"].includes(type) && (data as { runId?: string }).runId === pending.runId);
     expect(acceptanceEvents.map(({ type }) => type).sort()).toEqual(["conversion.completed", "run.completed"]);

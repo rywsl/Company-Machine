@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "../src/server";
@@ -190,6 +191,64 @@ test("S3 provider streams putFile and getFile without changing the CAS contract"
     await fresh.getFile(digest, destination);
     expect(readFileSync(destination)).toEqual(readFileSync(source));
     expect(methods).toEqual(["HEAD", "PUT", "GET"]);
+  } finally {
+    server.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("S3 CAS uses signed multipart uploads for large files and aborts rejected uploads", { timeout: 30_000 }, async () => {
+  const calls: string[] = [];
+  const full = createHash("sha256");
+  let rejected = false;
+  const server = Bun.serve({ port: 0, async fetch(request) {
+    const query = new URL(request.url).searchParams;
+    if (request.method === "HEAD") return new Response(null, { status: 404 });
+    if (request.method === "POST" && query.has("uploads")) {
+      calls.push("start");
+      return new Response("<InitiateMultipartUploadResult><UploadId>session+a&amp;b</UploadId></InitiateMultipartUploadResult>");
+    }
+    if (query.get("uploadId") !== "session+a&b") return new Response(null, { status: 400 });
+    if (request.method === "PUT" && request.body) {
+      const part = String(query.get("partNumber"));
+      calls.push(part);
+      const hash = createHash("sha256");
+      let size = 0;
+      for await (const chunk of request.body as AsyncIterable<Uint8Array>) {
+        if (!rejected) full.update(chunk);
+        hash.update(chunk);
+        size += chunk.length;
+      }
+      if (rejected) return new Response(null, { status: 503 });
+      if (size !== Number(request.headers.get("content-length")) || hash.digest("hex") !== request.headers.get("x-amz-content-sha256")) return new Response(null, { status: 400 });
+      return new Response(null, { headers: { etag: '"part-' + part + '"' } });
+    }
+    if (request.method === "POST") {
+      calls.push("complete");
+      if (!(await request.text()).includes("<ETag>&quot;part-4&quot;</ETag>")) return new Response(null, { status: 400 });
+      return new Response("<CompleteMultipartUploadResult/>");
+    }
+    if (request.method === "DELETE") {
+      calls.push("abort");
+      return new Response(null, { status: 204 });
+    }
+    return new Response(null, { status: 405 });
+  } });
+  const root = mkdtempSync(join(tmpdir(), "mao-s3-multipart-"));
+  const source = join(root, "source.bin");
+  try {
+    const file = await open(source, "w");
+    await file.truncate(64 * 1024 * 1024);
+    await file.close();
+    const provider = new S3BlobProvider({
+      endpoint: `http://127.0.0.1:${server.port}`, bucket: "mao", cacheRoot: join(root, "cache"),
+      environment: { MAO_S3_ACCESS_KEY: "access-fixture", MAO_S3_SECRET_KEY: "secret-fixture" },
+    });
+    expect(await provider.putFile(source)).toBe("sha256:" + full.digest("hex"));
+    expect(calls).toEqual(["start", "1", "2", "3", "4", "complete"]);
+    rejected = true;
+    await expect(provider.putFile(source)).rejects.toThrow("S3 request failed");
+    expect(calls.slice(-3)).toEqual(["start", "1", "abort"]);
   } finally {
     server.stop();
     rmSync(root, { recursive: true, force: true });

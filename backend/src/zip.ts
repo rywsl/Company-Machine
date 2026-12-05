@@ -12,11 +12,12 @@ const crcTable = (() => {
   return table;
 })();
 
-function crc32(bytes: Uint8Array): number {
-  let value = 0xffffffff;
+export function updateZipCrc(bytes: Uint8Array, value = 0xffffffff): number {
   for (const byte of bytes) value = crcTable[(value ^ byte) & 0xff] ^ (value >>> 8);
-  return (value ^ 0xffffffff) >>> 0;
+  return value >>> 0;
 }
+
+function crc32(bytes: Uint8Array): number { return (updateZipCrc(bytes) ^ 0xffffffff) >>> 0; }
 
 function u16(value: number): Uint8Array {
   return Uint8Array.of(value & 0xff, (value >>> 8) & 0xff);

@@ -387,29 +387,91 @@ async function downloadFile(path: string, name: string, fallback: string, showSe
   window.setTimeout(() => URL.revokeObjectURL(href), 30_000);
 }
 
-async function downloadRequest(path: string, init: RequestInit, name: string, fallback: string, showServerError = false): Promise<void> {
-  const target = new URL(path, window.location.origin);
-  if (target.origin !== window.location.origin) throw new Error("文件下载地址无效");
-  const response = await fetch(target, { ...init, headers: { ...authHeaders(), ...(init.headers ?? {}) }, redirect: "error" });
-  if (!response.ok) {
-    const payload = showServerError ? await response.json().catch(() => null) : null;
-    throw new ApiError(typeof payload?.message === "string" ? payload.message : fallback, response.status, payload);
-  }
-  const disposition = response.headers.get("content-disposition") ?? "";
-  const encodedName = disposition.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
-  const plainName = disposition.match(/filename="?([^";]+)"?/i)?.[1];
-  const serverName = encodedName ? decodeURIComponent(encodedName) : plainName;
-  const blob = await response.blob();
-  const contentType = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
-  const downloadName = await completeDownloadName(name, serverName, contentType, blob);
-  const href = URL.createObjectURL(blob);
+async function downloadArchive(path: string, init: RequestInit = {}): Promise<void> {
+  const { download } = await api<{ download: string }>(path, { ...init, redirect: "error" });
+  const target = new URL(download, window.location.origin);
+  if (target.origin !== window.location.origin || !target.pathname.startsWith("/api/archive-downloads/")) throw new Error("归档下载地址无效");
   const link = document.createElement("a");
-  link.href = href;
-  link.download = downloadName;
+  link.href = target.href;
+  link.download = "";
+  link.rel = "noreferrer";
   document.body.append(link);
   link.click();
   link.remove();
-  window.setTimeout(() => URL.revokeObjectURL(href), 30_000);
+}
+
+type ArchiveUpload = { id: string; token: string; offset: number; chunkSize: number };
+const archiveUploads = "/api/v1/business-bundles/uploads";
+
+async function archiveFingerprint(file: File): Promise<string> {
+  const sampleSize = 64 * 1024;
+  const samples = await Promise.all([
+    file.slice(0, sampleSize).arrayBuffer(),
+    file.slice(Math.max(0, file.size - sampleSize)).arrayBuffer(),
+  ]);
+  let hash = 2166136261;
+  for (const sample of samples) for (const byte of new Uint8Array(sample)) hash = Math.imul(hash ^ byte, 16777619);
+  return [file.size, file.lastModified, hash >>> 0].join("-");
+}
+
+async function uploadArchive<T>(file: File, type: "zip" | "tar", progress?: (offset: number, size: number) => void): Promise<T> {
+  const key = "mao-archive-" + type + "-" + await archiveFingerprint(file);
+  const saved = window.localStorage.getItem(key);
+  let upload: ArchiveUpload | undefined;
+  if (saved) {
+    try {
+      const { id, token } = JSON.parse(saved) as ArchiveUpload;
+      upload = { ...await api<ArchiveUpload>(archiveUploads + "/" + encodeURIComponent(id), { headers: { "x-mao-upload-token": token } }), token };
+    } catch (error) {
+      if (!(error instanceof ApiError) || error.status !== 404) throw error;
+      window.localStorage.removeItem(key);
+    }
+  }
+  if (!upload) {
+    upload = await api<ArchiveUpload>(archiveUploads, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ type, size: file.size }),
+    });
+    window.localStorage.setItem(key, JSON.stringify({ id: upload.id, token: upload.token }));
+  }
+  const endpoint = archiveUploads + "/" + encodeURIComponent(upload.id);
+  const tokenHeader = { "x-mao-upload-token": upload.token };
+  let offset = upload.offset;
+  progress?.(offset, file.size);
+  while (offset < file.size) {
+    const chunk = file.slice(offset, offset + upload.chunkSize);
+    const checksum = globalThis.crypto?.subtle
+      ? Array.from(new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", await chunk.arrayBuffer())), (byte) => byte.toString(16).padStart(2, "0")).join("")
+      : undefined;
+    try {
+      const result = await api<{ offset: number }>(endpoint, {
+        method: "PUT",
+        headers: {
+          ...tokenHeader,
+          "Content-Type": "application/octet-stream",
+          "x-mao-upload-offset": String(offset),
+          "x-mao-chunk-size": String(chunk.size),
+          ...(checksum ? { "x-mao-chunk-sha256": checksum } : {}),
+        },
+        body: chunk,
+      });
+      offset = result.offset;
+      progress?.(offset, file.size);
+    } catch (error) {
+      if (error instanceof ApiError && error.status < 500) throw error;
+      const current = await api<{ offset: number }>(endpoint, { headers: tokenHeader }).catch(() => undefined);
+      if (!current || current.offset <= offset) throw error;
+      offset = current.offset;
+      progress?.(offset, file.size);
+    }
+  }
+  try {
+    const result = await api<T>(endpoint + "/complete", { method: "POST", headers: tokenHeader });
+    window.localStorage.removeItem(key);
+    return result;
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 400) window.localStorage.removeItem(key);
+    throw error;
+  }
 }
 
 const DOWNLOAD_EXTENSION_BY_MEDIA_TYPE: Record<string, string> = {
@@ -456,17 +518,15 @@ export const fetchAssetFile = async (path: string): Promise<Blob> => {
   return response.blob();
 };
 export const downloadBusinessPackage = (systemId: string) =>
-  downloadFile(`/api/v1/business-systems/${encodeURIComponent(systemId)}/package`, "business.mao.tar", "无法导出业务包", true);
-export const downloadBusinessBundle = (targets: BusinessBundleTarget[]) =>
-  downloadRequest("/api/v1/business-bundles/export", {
+  downloadArchive(`/api/v1/business-systems/${encodeURIComponent(systemId)}/package`);
+export const downloadBusinessBundle = (targets: BusinessBundleTarget[], includeSensitive?: string[]) =>
+  downloadArchive("/api/v1/business-bundles/export", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ targets }),
-  }, "mao-business-bundle.mao.zip", "无法导出生产单元业务包", true);
-export const importBusinessBundle = (file: File) =>
-  api<{ installationId: string; acceptance?: string; state?: BusinessBundleInstallation["state"]; rollbackAvailable?: boolean; members?: BusinessBundleInstallation["members"]; systems?: Array<{ id: string; name: string; sourceId?: string; kind?: string }> }>("/api/v1/business-bundles/import", {
-    method: "POST", headers: { "Content-Type": "application/zip" }, body: file,
-  }).then((result) => ({
+    body: JSON.stringify({ targets, includeSensitive }),
+  });
+export const importBusinessBundle = (file: File, progress?: (offset: number, size: number) => void) =>
+  uploadArchive<{ installationId: string; acceptance?: string; state?: BusinessBundleInstallation["state"]; rollbackAvailable?: boolean; members?: BusinessBundleInstallation["members"]; systems?: Array<{ id: string; name: string; sourceId?: string; kind?: string }> }>(file, "zip", progress).then((result) => ({
     installationId: result.installationId,
     state: result.state ?? "needs_acceptance",
     members: result.members ?? (result.systems ?? []).map((system) => ({ id: system.id, name: system.name, sourceId: system.sourceId, sourceKind: system.kind, state: "needs_acceptance" })),
@@ -482,10 +542,8 @@ export const acceptBusinessBundle = (installationId: string, bindings: {
 });
 export const rollbackBusinessBundle = (installationId: string) =>
   api<BusinessBundleInstallation>(`/api/v1/business-bundles/${encodeURIComponent(installationId)}/rollback`, { method: "POST" });
-export const importBusinessPackage = (file: File) =>
-  api<{ system: { id: string; name: string }; acceptance: "needs_acceptance" }>("/api/v1/business-systems/import-package", {
-    method: "POST", headers: { "Content-Type": "application/x-tar" }, body: file,
-  });
+export const importBusinessPackage = (file: File, progress?: (offset: number, size: number) => void) =>
+  uploadArchive<{ system: { id: string; name: string }; acceptance: "needs_acceptance" }>(file, "tar", progress);
 export const acceptBusinessPackage = (systemId: string, bindings: { registry_root?: string; kernel_inputs?: unknown; inputs?: string[]; run_key?: string }) =>
   api<{ state: "accepted"; admitted: number; acceptanceRunId?: string }
     | { state: "needs_acceptance"; runStatus: "not_started" | "queued" | "running" | "completed" | "failed" | "cancelled"; runId?: string }>(`/api/v1/business-systems/${encodeURIComponent(systemId)}/accept`, {

@@ -30,6 +30,12 @@ bun run mrl --help
 | `business run ID [--input REF]` | 创建业务运行并返回单元运行状态。 |
 | `business runs ID` | 列出业务运行及单元状态。 |
 | `business export ID` | 导出可移植的业务系统文档。 |
+| `business export ID --package DEST [--include-sensitive PATH]` | 导出带资源树和 CAS 文件的单业务目录包，默认生成可分享的脱敏副本。 |
+| `archive reviewer ID --operator UNIT` | 指定当前业务的审查 Operator。传 `--clear` 清除设置。 |
+| `archive export DEST ID... [--include-sensitive PATH]` | 导出一个或多个业务。目标可为目录、ZIP 或 TAR。 |
+| `archive inspect SOURCE` / `archive verify SOURCE` | 离线查看资源树和审查结果，或仅验证归档。 |
+| `archive import SOURCE --root ROOT` | 恢复归档到目标工厂，等待验收。 |
+| `archive rebind SYSTEM --root ROOT` | 提供目标资源绑定后，重新恢复尚未绑定的资源。 |
 | `business graph ID --file PATH` | 写入厂长维护的产线文档。 |
 | `business artifact PROJECT_ID --file PATH` | 写入面向人和其他 Harness 的产物或物料。 |
 | `business conversion ID --kind KIND --summary TEXT` | 记录产物到物料的转换。 |

@@ -1,5 +1,6 @@
 import { restorePublications } from "./archive-publications";
 import { missingArchiveBindings, recordArchiveInstallation, type ArchiveInstallation } from "./archive-workflow";
+import { missingArchiveReviewResources } from "./archive-review";
 import { captureArchiveContinuity, restoreArchiveStates, restoreIngressReceipts } from "./archive-continuity";
 import { existsSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
@@ -364,22 +365,25 @@ export async function importAsyncBusinessSystem(
   }
   const now = store.timestamp();
   const sourceMetadata = object(source.metadata) ?? {};
+  const reviewOmissions = options.archiveInstallation?.reviewOmissions ?? missingArchiveReviewResources(document);
   const graph = sourceGraph === undefined ? undefined : rewrite(sourceGraph, ids);
   if (graph !== undefined && options.validateGraph) {
     const error = options.validateGraph(graph);
     if (error) throw new Error("business system graph is invalid after import: " + error);
   }
   const importRows = async (database: AsyncStateDatabase) => {
-    const { graph: _oldGraph, graph_updated_by: _oldBy, imported_runs: _oldRuns, portability: _oldPortability, kernel, ...restMetadata } = sourceMetadata;
+    const { graph: _oldGraph, graph_updated_by: _oldBy, imported_runs: _oldRuns, portability: _oldPortability,
+      archiveReviewMissing: _oldReviewMissing, kernel, ...restMetadata } = sourceMetadata;
     const portableKernel = object(scrub(kernel, []));
     const registryRequired = Boolean(portableKernel && !options.registryRoot);
-    const needsAcceptance = options.requireAcceptance || registryRequired;
+    const needsAcceptance = options.requireAcceptance || registryRequired || reviewOmissions.length > 0;
     await database.query("INSERT INTO business_systems(id,name,description,status,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?)")
       .run(systemId, source.name, typeof source.description === "string" ? source.description : null, source.status === "archived" ? "archived" : source.status === "disabled" ? "disabled" : "active", JSON.stringify({
         ...(rewrite(scrub(restMetadata, []), ids) as Json),
         ...(graph === undefined ? {} : { graph, graph_updated_by: "import" }),
         ...(portableKernel && options.registryRoot ? { kernel: { ...(rewrite(portableKernel, ids) as Json), registry_root: options.registryRoot } } : {}),
         ...(registryRequired ? { portable_registry_binding: rewrite(portableKernel, ids) } : {}),
+        ...(reviewOmissions.length ? { archiveReviewMissing: reviewOmissions } : {}),
         ...(needsAcceptance ? { portability: { state: "needs_acceptance" } } : {}),
         ...(runs.length ? { imported_runs: rewrite(runs.map(withoutRunGraphRelease), ids) } : {}),
       }), now, now);

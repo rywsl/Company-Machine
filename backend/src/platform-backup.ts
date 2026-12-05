@@ -1,3 +1,4 @@
+import { archiveIdentity, importedArchive, installArchiveOnce } from "./archive-import-receipt";
 import { prepareArchiveDocument, prepareArchiveRestore, validateArchivePayload, withArchiveCuts } from "./archive-workflow";
 import type { ArchiveDocumentOptions } from "./archive-review";
 import type { SecretProvider } from "./providers";
@@ -38,6 +39,7 @@ export type PlatformBackupContext = {
   blob: BlobProvider;
   secret?: SecretProvider;
   archiveOptions?: ArchiveDocumentOptions;
+  installationId?: string;
   readSecret?: (ref: string) => Promise<string | undefined>;
   stateProvider?: string;
   blobProvider?: string;
@@ -151,9 +153,7 @@ export async function verifyPlatformBackup(destination: string): Promise<Platfor
     }
     catch { problems.push({ kind: "document", path: system.path }); }
   }
-  if (manifest.inventory !== undefined) {
-    try { verifyArchiveInventory(manifest.inventory, documents); } catch { problems.push({ kind: "inventory", path: "manifest.json" }); }
-  }
+  try { verifyArchiveInventory(manifest.inventory, documents); } catch { problems.push({ kind: "inventory", path: "manifest.json" }); }
   const listedBlobs = new Map(manifest.blobs.map((blob) => [blob.digest, blob]));
   for (const blob of manifest.blobs) {
     if (!references.has(blob.digest) || blob.path !== "blobs/" + blob.digest.slice(7)) {
@@ -253,6 +253,10 @@ export async function restorePlatformBackup(destination: string, context: Platfo
   if (!verification.ok || !verification.manifest) throw new ProviderError("PROVIDER_CONFIG_INVALID", "platform backup verification failed", { problems: verification.problems });
   const manifest = verification.manifest;
   const root = resolve(destination);
+  const manifestDigest = archiveIdentity(manifest);
+  const installationId = context.installationId ?? manifestDigest;
+  const previous = await importedArchive<Array<{id: string; name: string}>>(context.store.db, installationId, manifestDigest);
+  if (previous) return { imported: previous, blobs: manifest.blobs.length };
   const documents = await Promise.all(manifest.systems.map(async ({ path }) => {
     const document = JSON.parse(await readFile(join(root, path), "utf8")) as Record<string, unknown>;
     validatePortableBusinessDocument(document, context.validateGraph);
@@ -265,8 +269,8 @@ export async function restorePlatformBackup(destination: string, context: Platfo
   }
   const registries = await Promise.all(documents.map((document) => installPortableRegistry(document, context.root, context.blob)));
   const blobSizes = new Map(manifest.blobs.map((blob) => [blob.digest, blob.size]));
-  const installs = await prepareArchiveRestore(documents, { ...context, root: context.root ?? root }, context.store.uuid());
-  const imported = await context.store.transaction(async (transaction) => {
+  const installs = await prepareArchiveRestore(documents, { ...context, root: context.root ?? root }, installationId);
+  const imported = await context.store.transaction(transaction => installArchiveOnce(transaction, installationId, manifestDigest, async () => {
     const results: Array<{ id: string; name: string }> = [];
     for (const [index, document] of documents.entries()) {
       const imported = await importAsyncBusinessSystem(context.store, document, {
@@ -277,6 +281,6 @@ export async function restorePlatformBackup(destination: string, context: Platfo
     }
     await restoreArchiveLinks(transaction, documents, results.map(result => result.id));
     return results;
-  });
+  }));
   return { imported, blobs: manifest.blobs.length };
 }

@@ -23,6 +23,10 @@
 
 平台备份随业务保存已登记机器的状态和修订号、已完成入站事件的幂等身份及所选工厂之间的连线。恢复事务把这些记录重绑到新单元、接入路由和业务系统。连接器仍须使用目标环境凭据完成验收。
 
+网页、CLI 和平台逻辑导出默认使用业务指定的 Operator/Harness 审查资源。分享包收录可披露内容及校验后的脱敏副本。导出方可以显式选择敏感分支，Vault 授权在目标环境重绑。离线 `factory archive inspect` 列出树形清单、摘要和审查结果，`verify` 重算闭包。清单和内容哈希可检出改动；作者身份依赖归档的交付渠道。
+
+目标工厂验收前保持外部连接关闭。安装回执按业务归属封存已核验的外部发布标识和幂等键；重复的发布与已完成的入站事件复用原回执。外部资源先恢复到受目标配置约束的独立空间，必需资源经重绑、验证后才能启用业务。配置与示例见 `docs/zh-CN/business-data-resources.md`。
+
 ### Bun 本地检查点
 
 `backend/src/backup.ts` 的 `mao-backup/bun/1` 是本地 SQLite BackupRepository 适配器。它将运行中的 SQLite 数据库与工厂 CAS 一起保存。共享库打包为 `factory.db`。配置了独立业务库时，检查点同时保存 `business.db`，恢复报告给出两个路径。每个 SQLite 文件以 `VACUUM INTO` 取得独立快照，含 WAL 中已提交的事务。独立数据库各有自己的快照时间，需要跨库同一时间点时应先暂停写入。动态清理表只能来自固定 host-state allowlist，并通过 `assertAllowedTable` 校验。

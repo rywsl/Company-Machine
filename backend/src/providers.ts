@@ -1,12 +1,13 @@
 import { createHash, createHmac, createCipheriv, createDecipheriv } from "node:crypto";
 import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { ManagedDatabase } from "./sqlite";
 import type { StateDatabase } from "./state-database";
 import { vaultRandomBytes, VaultStore, type VaultAccess } from "./vault";
 import { randomUuid } from "./legacy/foundation";
 import { ProviderError, type ProviderErrorCode } from "./provider-errors";
+import { consumeFileChunks } from "./file-chunks";
 
 export type StorageMode = "local" | "production";
 export type StateProviderKind = "sqlite" | "postgres" | "mysql";
@@ -121,6 +122,12 @@ function bytes(input: BlobInput): Uint8Array {
   return input instanceof ArrayBuffer ? new Uint8Array(input) : input;
 }
 
+async function digestFile(path: string): Promise<string> {
+  const hash = createHash("sha256");
+  await consumeFileChunks(path, (chunk) => { hash.update(chunk); });
+  return `sha256:${hash.digest("hex")}`;
+}
+
 /** Local content-addressed storage. It performs no network access. */
 export class LocalBlobProvider implements BlobProvider {
   readonly kind = "local" as const;
@@ -134,34 +141,54 @@ export class LocalBlobProvider implements BlobProvider {
     return join(this.root, "sha256", hex.slice(0, 2), hex.slice(2));
   }
   async put(input: BlobInput, expectedDigest?: string): Promise<string> {
+    if (typeof input === "string") return this.putFile(input, expectedDigest);
     const data = bytes(input);
     const digest = digestBytes(data);
     if (expectedDigest && expectedDigest !== digest) throw new ProviderError("CAS_CONFLICT", "blob digest does not match expected digest", { digest: expectedDigest });
     const destination = this.blobPath(digest);
     if (statSync(destination, { throwIfNoEntry: false })?.isFile()) {
-      const existing = new Uint8Array(await readFile(destination));
-      if (digestBytes(existing) !== digest) throw new ProviderError("CAS_CONFLICT", "existing blob does not match its digest", { digest });
+      await this.verifyExisting(destination, digest);
       return digest;
     }
     await mkdir(dirname(destination), { recursive: true });
     const temporary = `${destination}.${randomUuid()}.part`;
     await writeFile(temporary, data, { flag: "wx" });
-    try {
-      await rename(temporary, destination);
-    } catch (error) {
-      await rm(temporary, { force: true });
+    await this.publish(temporary, destination, digest);
+    return digest;
+  }
+  private async verifyExisting(path: string, digest: string): Promise<void> {
+    if (await digestFile(path) !== digest) throw new ProviderError("CAS_CONFLICT", "existing blob does not match its digest", { digest });
+  }
+  private async publish(temporary: string, destination: string, digest: string): Promise<void> {
+    try { await rename(temporary, destination); }
+    catch (error) {
       const code = (error as { code?: string }).code;
       if (code !== "EEXIST" && code !== "EPERM" && code !== "EACCES") throw error;
       // A concurrent publisher may have installed the same immutable blob
       // before rename. Windows can report this as EPERM instead of EEXIST.
       if (!statSync(destination, { throwIfNoEntry: false })?.isFile()) throw error;
-      if (digestBytes(new Uint8Array(await readFile(destination))) !== digest) {
-        throw new ProviderError("CAS_CONFLICT", "existing blob does not match its digest", { digest });
-      }
+      await this.verifyExisting(destination, digest);
+    } finally {
+      await rm(temporary, { force: true });
     }
-    return digest;
   }
-  async putFile(path: string): Promise<string> { return this.put(path); }
+  async putFile(path: string, expectedDigest?: string): Promise<string> {
+    const temporary = join(this.root, randomUuid() + ".part");
+    try {
+      await copyFile(path, temporary);
+      const digest = await digestFile(temporary);
+      if (expectedDigest && expectedDigest !== digest) throw new ProviderError("CAS_CONFLICT", "blob digest does not match expected digest", { digest: expectedDigest });
+      const destination = this.blobPath(digest);
+      if (statSync(destination, { throwIfNoEntry: false })?.isFile()) await this.verifyExisting(destination, digest);
+      else {
+        await mkdir(dirname(destination), { recursive: true });
+        await this.publish(temporary, destination, digest);
+      }
+      return digest;
+    } finally {
+      await rm(temporary, { force: true });
+    }
+  }
   async get(digest: string): Promise<Uint8Array> {
     const path = this.blobPath(digest);
     try {
@@ -175,9 +202,21 @@ export class LocalBlobProvider implements BlobProvider {
     }
   }
   async getFile(digest: string, destination: string): Promise<void> {
-    const data = await this.get(digest);
-    await mkdir(dirname(resolve(destination)), { recursive: true });
-    await writeFile(destination, data);
+    const source = this.blobPath(digest);
+    const temporary = resolve(destination) + "." + randomUuid() + ".part";
+    try {
+      await mkdir(dirname(temporary), { recursive: true });
+      await copyFile(source, temporary);
+      if (await digestFile(temporary) !== digest) throw new ProviderError("CAS_INTEGRITY_FAILED", "blob digest verification failed", { digest });
+      await rename(temporary, destination);
+    } catch (error) {
+      if ((error as { code?: string }).code === "ENOENT" && !statSync(source, { throwIfNoEntry: false })?.isFile()) {
+        throw new ProviderError("CAS_MISSING", "blob is missing", { digest });
+      }
+      throw error;
+    } finally {
+      await rm(temporary, { force: true });
+    }
   }
   async head(digest: string): Promise<BlobHead | undefined> {
     const path = this.blobPath(digest);
@@ -206,7 +245,7 @@ export class LocalBlobProvider implements BlobProvider {
           const relative = path.slice(base.length + 1).replaceAll("\\", "/");
           const parts = relative.split("/");
           const expected = parts.length === 2 ? `sha256:${parts[0]}${parts[1]}` : "sha256:invalid";
-          const actual = digestBytes(new Uint8Array(await readFile(path)));
+          const actual = await digestFile(path);
           if (actual !== expected) problems.push({ kind: "digest_mismatch", path, digest: expected });
         }
       }

@@ -1,38 +1,19 @@
 import { FactoryError } from "./legacy/errors";
-import { exportBusinessBundle, importBusinessBundle, maxBundleSize, type BusinessBundleTarget } from "./business-bundle";
-import type { AsyncBusinessStore } from "./async-db";
-import type { BlobProvider, SecretProvider } from "./providers";
-
-type Options = { store: AsyncBusinessStore; root: string; blob: BlobProvider; secret: SecretProvider; validateGraph?: (graph: unknown) => string | undefined };
+import { importBusinessBundleFile, writeBusinessBundleDirectory, writeBusinessBundleFile, type BusinessBundleTarget, type BundleContext } from "./business-bundle";
+import { publishArchiveDownload } from "./archive-transfer";
+import { missingArchiveBindings } from "./archive-workflow";
+import { writeArchiveStream } from "./business-archive-files";
+import { mkdtempSync } from "node:fs";
+import { rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+type Options = BundleContext & { validateGraph?: (graph: unknown) => string | undefined };
 const mediaType = "application/zip";
 const json = (body: unknown, status = 200) => Response.json(body, { status, headers: { "cache-control": "no-store" } });
 const failure = (status: number, code: string, message: string) => json({ code, message }, status);
 
-async function readBounded(request: Request): Promise<Uint8Array> {
-  const contentLength = Number(request.headers.get("content-length"));
-  if (Number.isFinite(contentLength) && contentLength > maxBundleSize) throw new FactoryError("PACKAGE_TOO_LARGE", "请求大小超出限制");
-  if (!request.body) return new Uint8Array();
-  const reader = request.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  try {
-    while (true) {
-      const part = await reader.read();
-      if (part.done) return Buffer.concat(chunks);
-      size += part.value.byteLength;
-      if (size > maxBundleSize) {
-        await reader.cancel().catch(() => undefined);
-        throw new FactoryError("PACKAGE_TOO_LARGE", "请求大小超出限制");
-      }
-      chunks.push(part.value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-}
-
 function targets(value: unknown): BusinessBundleTarget[] | undefined {
-  if (!Array.isArray(value) || !value.length || value.length > 128) return undefined;
+  if (!Array.isArray(value) || !value.length) return undefined;
   const result: BusinessBundleTarget[] = [];
   for (const item of value) {
     if (!item || typeof item !== "object" || Array.isArray(item)) return undefined;
@@ -45,37 +26,63 @@ function targets(value: unknown): BusinessBundleTarget[] | undefined {
 }
 
 export async function exportBusinessBundleResponse(request: Request, options: Options): Promise<Response> {
+  let temp: string | undefined;
   try {
     const body = request.body ? await request.json() as Record<string, unknown> : {};
     const selected = targets(body.targets);
     if (!selected) return failure(400, "BUNDLE_TARGETS_INVALID", "导出目标必须是非空生产单元列表");
-    const result = await exportBusinessBundle(options, selected);
-    return new Response(result.archive as unknown as BodyInit, { headers: {
-      "content-type": mediaType,
-      "content-disposition": 'attachment; filename="mao-business-bundle.mao.zip"',
-      "cache-control": "no-store",
-    } });
+    const includeSensitive = body.includeSensitive;
+    if (includeSensitive !== undefined && (!Array.isArray(includeSensitive)
+      || !includeSensitive.every((item) => typeof item === "string" && item.length > 0))) return failure(400, "BUNDLE_RESOURCES_INVALID", "敏感资源标识格式无效");
+    temp = mkdtempSync(join(tmpdir(), "mao-bundle-http-export-"));
+    const directory = join(temp, "bundle");
+    const file = join(temp, "business.zip");
+    const manifest = await writeBusinessBundleDirectory(options, selected, directory, { includeSensitive, signal: request.signal });
+    await writeBusinessBundleFile(file, directory, manifest);
+    return await publishArchiveDownload(request, options.root, "zip", file, options.store.clock);
   } catch (error) {
-    if (error instanceof FactoryError && error.code === "PACKAGE_TOO_LARGE") return failure(413, error.code, "业务 bundle 超出 64 MiB 上限");
-    if (error instanceof Error && /secret|凭据/i.test(error.message)) return failure(409, "ASSET_SECRET", "业务包包含需要移除的凭据");
+    if (error instanceof FactoryError && error.code === "ASSET_SECRET") return failure(409, "ASSET_SECRET", "业务包包含需要移除的凭据");
+    if (error instanceof Error && /archive review|archive reviewer/i.test(error.message)) return failure(409, "ARCHIVE_REVIEW_REQUIRED", "请检查归档审查配置和审查结果");
     return failure(400, "BUNDLE_EXPORT_FAILED", "业务 bundle 导出失败");
+  } finally {
+    if (temp) await rm(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 }
 
 export async function importBusinessBundleResponse(request: Request, options: Options): Promise<Response> {
   const contentType = request.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
   if (contentType !== mediaType) return failure(415, "BUNDLE_CONTENT_TYPE", "上传文件必须采用 ZIP 业务 bundle 格式");
+  if (!request.body) return failure(400, "BUNDLE_IMPORT_FAILED", "业务 bundle 校验或安装失败");
+  const temp = mkdtempSync(join(tmpdir(), "mao-bundle-http-import-"));
   try {
-    const imported = await importBusinessBundle(options, await readBounded(request), options.validateGraph);
+    const file = join(temp, "business.zip");
+    await writeArchiveStream(file, request.body);
+    return await installBusinessBundleResponse(file, options);
+  } catch {
+    return failure(400, "BUNDLE_IMPORT_FAILED", "业务 bundle 校验或安装失败");
+  } finally {
+    await rm(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+}
+
+export async function installBusinessBundleResponse(file: string, options: Options, installationId?: string): Promise<Response> {
+  try {
+    const previous = installationId ? (await options.store.listBusinessSystems()).filter((system) => system.metadata.bundleInstallationId === installationId) : [];
+    const imported = previous.length ? {
+      installationId,
+      systems: previous.map(({ id, name, metadata }) => ({ id, name, kind: metadata.bundleMemberKind, sourceId: metadata.bundleSourceId })),
+    } : await importBusinessBundleFile(options, file, options.validateGraph, installationId);
+    const members = await Promise.all(imported.systems.map(async ({ id, name, sourceId, kind }) => ({
+      id, name, sourceId, sourceKind: kind, state: "needs_acceptance", missing: await missingArchiveBindings(options.store, id),
+    })));
     return json({
       installationId: imported.installationId,
       state: "needs_acceptance",
       acceptance: "needs_acceptance",
       rollbackAvailable: true,
-      members: imported.systems.map(({ id, name, sourceId, kind }) => ({ id, name, sourceId, sourceKind: kind, state: "needs_acceptance", missing: [] })),
+      members,
     }, 201);
-  } catch (error) {
-    if (error instanceof FactoryError && error.code === "PACKAGE_TOO_LARGE") return failure(413, error.code, "业务 bundle 超出 64 MiB 上限");
+  } catch {
     return failure(400, "BUNDLE_IMPORT_FAILED", "业务 bundle 校验或安装失败");
   }
 }

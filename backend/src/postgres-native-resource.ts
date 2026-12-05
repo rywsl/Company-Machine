@@ -1,11 +1,14 @@
+import { createHmac, timingSafeEqual } from "node:crypto";
 import { open } from "node:fs/promises";
 import { join } from "node:path";
 import { inspectPortableFile } from "./business-package";
 import { resourceObject, resourceSetting, type ResourceObject, type ResourcePart, type ReviewRecord } from "./external-resource-types";
 import { BunPostgresStateProvider } from "./storage-bun-sql";
+import { canonicalJson } from "./legacy/foundation";
 
 type Scope = "native-database" | "native-schema";
 type ToolProcess = { stdout: ReadableStream<Uint8Array>; exited: Promise<number>; kill(): void };
+type NativeManifest = { format: "mao.postgresql-native/1"; scope: Scope; schema: string | null; entries: string[] };
 
 export function nativePostgresScope(config: ResourceObject): Scope | undefined {
   if (config.mode === undefined || config.mode === "rows") return;
@@ -81,6 +84,12 @@ async function copyOutput(child: ToolProcess, path: string): Promise<void> {
 
 const statisticsSql = "SELECT n.nspname||'.'||c.relname||':'||c.relkind::text AS entry FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind IN ('r','p','S','v','m','f') AND n.nspname NOT IN ('pg_catalog','information_schema','mao_archive_control') AND n.nspname NOT LIKE 'pg_%' AND (?::text IS NULL OR n.nspname=?) ORDER BY 1";
 
+function sign(manifest: NativeManifest, dumpDigest: string, keyEnv: unknown): string {
+  const key = Buffer.from(resourceSetting(keyEnv), "base64");
+  if (key.length < 32) throw new Error("PostgreSQL native archive signing key must be at least 32 bytes");
+  return createHmac("sha256", key).update(canonicalJson({ manifest, dumpDigest })).digest("hex");
+}
+
 export async function captureNativePostgres(
   config: ResourceObject, scope: Scope, stage: string, review: ReviewRecord, includeSensitive: boolean,
 ): Promise<ResourcePart[] | undefined> {
@@ -91,14 +100,15 @@ export async function captureNativePostgres(
   try {
     const catalog = await db.query<{ entry: string }>(statisticsSql, [schema ?? null, schema ?? null]);
     const entries = catalog.map(({ entry }) => entry);
-    const manifest = { format: "mao.postgresql-native/1", scope, schema: schema ?? null, entries };
+    const manifest: NativeManifest = { format: "mao.postgresql-native/1", scope, schema: schema ?? null, entries };
     if (await review(manifest, () => false) === undefined) return;
     const args = command(config.dumpCommand, "pg_dump");
     const path = join(stage, "postgresql.dump");
     await copyOutput(run([...args, "--format=custom", "--no-owner", "--no-acl", "--no-tablespaces", "--no-security-labels", "--exclude-schema=mao_archive_control",
       ...(schema ? ["--schema=" + schema] : [])], { env }), path);
     const description = join(stage, "postgresql-native.json");
-    await Bun.write(description, JSON.stringify(manifest, null, 2));
+    const signature = config.signingKeyEnv === undefined ? undefined : sign(manifest, (await inspectPortableFile(path)).digest, config.signingKeyEnv);
+    await Bun.write(description, JSON.stringify({ ...manifest, ...(signature ? { signature } : {}) }, null, 2));
     return [{ key: "postgresql-native.json", path: description }, { key: "postgresql.dump", path }];
   } finally { await db.close(); }
 }
@@ -110,30 +120,51 @@ export async function restoreNativePostgres(
   const description = files.get("postgresql-native.json");
   if (!path || !description || files.size !== 2) throw new Error("PostgreSQL native archive files are incomplete");
   const actual = await inspectPortableFile(path);
-  // A native custom dump contains executable DDL. Authenticate the original
-  // dump separately from the untrusted archive before handing it to pg_restore.
-  if (config.trustedDumpDigest !== actual.digest) throw new Error("PostgreSQL native archive trust binding is missing");
   const { db, env, schema } = nativeSettings(config, scope);
   try {
-    const manifest = resourceObject(JSON.parse(await Bun.file(description).text()));
-    if (manifest?.format !== "mao.postgresql-native/1" || manifest.scope !== scope || manifest.schema !== (schema ?? null)
-      || !Array.isArray(manifest.entries) || !manifest.entries.every((entry) => typeof entry === "string")) throw new Error("PostgreSQL native archive scope differs from target");
+    const raw = resourceObject(JSON.parse(await Bun.file(description).text()));
+    if (raw?.format !== "mao.postgresql-native/1" || raw.scope !== scope || raw.schema !== (schema ?? null)
+      || !Array.isArray(raw.entries) || !raw.entries.every((entry) => typeof entry === "string")) throw new Error("PostgreSQL native archive scope differs from target");
+    const manifest: NativeManifest = { format: raw.format, scope, schema: schema ?? null, entries: raw.entries };
+    // Native archives contain executable DDL. A local trust pin or the
+    // source's authenticated receipt is required before using pg_restore.
+    const authorized = config.trustedDumpDigest === actual.digest || (
+      config.signingKeyEnv !== undefined && typeof raw.signature === "string" && /^[a-f0-9]{64}$/.test(raw.signature)
+      && timingSafeEqual(Buffer.from(raw.signature, "hex"), Buffer.from(sign(manifest, actual.digest, config.signingKeyEnv), "hex"))
+    );
+    if (!authorized) throw new Error("PostgreSQL native archive trust binding is missing");
+    const lock = schema ?? "database";
+    const scopeArgs = [schema ?? null, schema ?? null];
+    const keyArgs = [lock, restoreKey];
     await db.transaction(async (tx) => {
-      const lock = schema ?? "database";
       await tx.query("SELECT pg_advisory_xact_lock(hashtext(?),hashtext(?))", ["mao_postgres_native", lock]);
       await tx.execute("CREATE SCHEMA IF NOT EXISTS mao_archive_control");
-      await tx.execute("CREATE TABLE IF NOT EXISTS mao_archive_control.native_restores(scope text primary key, restore_key text not null)");
+      await tx.execute("CREATE TABLE IF NOT EXISTS mao_archive_control.native_restores(scope text primary key, restore_key text not null, state text not null)");
+      await tx.execute("ALTER TABLE mao_archive_control.native_restores ADD COLUMN IF NOT EXISTS state text NOT NULL DEFAULT 'complete'");
       const [receipt] = await tx.query("SELECT restore_key FROM mao_archive_control.native_restores WHERE scope=?", [lock]);
       if (receipt?.restore_key === restoreKey) return;
       if (receipt) throw new Error("PostgreSQL native target belongs to another installation");
-      if ((await tx.query(statisticsSql, [schema ?? null, schema ?? null])).length) throw new Error("PostgreSQL native target must be empty");
-      const args = command(config.restoreCommand, "pg_restore");
-      const task = run([...args, "--dbname=" + env.PGDATABASE, "--single-transaction", "--exit-on-error", "--no-owner", "--no-acl", "--no-tablespaces",
-      ], { env, stdin: Bun.file(path) });
-      if (await task.exited !== 0) throw new Error("pg_restore did not finish successfully");
-      const catalog = await tx.query<{ entry: string }>(statisticsSql, [schema ?? null, schema ?? null]);
+      if ((await tx.query(statisticsSql, scopeArgs)).length) throw new Error("PostgreSQL native target must be empty");
+      await tx.execute("INSERT INTO mao_archive_control.native_restores(scope,restore_key,state) VALUES (?,?,'prepared')", keyArgs);
+    });
+    await db.transaction(async (tx) => {
+      await tx.query("SELECT pg_advisory_xact_lock(hashtext(?),hashtext(?))", ["mao_postgres_native", lock]);
+      const [receipt] = await tx.query("SELECT restore_key,state FROM mao_archive_control.native_restores WHERE scope=?", [lock]);
+      if (receipt?.restore_key !== restoreKey) throw new Error("PostgreSQL native restore reservation lost");
+      if (receipt.state === "complete") return;
+      const existing = await tx.query<{ entry: string }>(statisticsSql, scopeArgs);
+      // pg_restore commits the dump in one transaction. A populated catalog
+      // in this exclusively reserved target can also be the result of an
+      // interrupted caller after pg_restore committed, before the receipt.
+      if (!existing.length) {
+        const args = command(config.restoreCommand, "pg_restore");
+        const task = run([...args, "--dbname=" + env.PGDATABASE, "--single-transaction", "--exit-on-error", "--no-owner", "--no-acl", "--no-tablespaces"],
+          { env, stdin: Bun.file(path) });
+        if (await task.exited !== 0) throw new Error("pg_restore did not finish successfully");
+      }
+      const catalog = await tx.query<{ entry: string }>(statisticsSql, scopeArgs);
       if (JSON.stringify(catalog.map(({ entry }) => entry)) !== JSON.stringify(manifest.entries)) throw new Error("restored PostgreSQL catalog does not match the native snapshot");
-      await tx.execute("INSERT INTO mao_archive_control.native_restores(scope,restore_key) VALUES (?,?)", [lock, restoreKey]);
+      await tx.execute("UPDATE mao_archive_control.native_restores SET state='complete' WHERE scope=? AND restore_key=?", keyArgs);
     });
   } finally { await db.close(); }
 }

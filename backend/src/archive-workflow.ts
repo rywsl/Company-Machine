@@ -1,16 +1,18 @@
 import type { AsyncBusinessStore } from "./async-db";
 import type { AsyncStateDatabase } from "./state-database";
 import type { BlobProvider, SecretProvider } from "./providers";
-import { captureExternalResources, withExternalArchiveCut, restoreExternalResources, resumeExternalBindings, validateExternalResources, type ResourceRestoreResult } from "./external-archive";
-import { reviewPortableArchiveDocument, validateArchiveReviewDocument, type ArchiveReviewContext, type ArchiveDocumentOptions } from "./archive-review";
+import { captureExternalResources, withExternalArchiveCut, restoreExternalResources, resumeExternalBindings, validateExternalResources, type InstalledResourceBindings, type ResourceRestoreResult } from "./external-archive";
+import { missingArchiveReviewResources, reviewPortableArchiveDocument, validateArchiveReviewDocument, type ArchiveReviewContext, type ArchiveDocumentOptions } from "./archive-review";
 import { canonicalJson } from "./legacy/foundation";
 
 type Json = Record<string, unknown>;
 type Capture = ArchiveReviewContext & { blob: BlobProvider };
 type Restore = { store: AsyncBusinessStore; root: string; blob: BlobProvider; secret?: SecretProvider };
+type InstallationRow = { installation_id: string; source_system_id: string; resources: string; results: string };
 
 export type ArchiveInstallation = {
   installationId: string; sourceSystemId: string; resources: ReturnType<typeof validateExternalResources>; results: ResourceRestoreResult[];
+  reviewOmissions: string[];
 };
 
 export async function withArchiveCuts<T>(ids: readonly string[], context: { root: string }, work: (cuts: ReadonlySet<string>) => Promise<T>): Promise<T> {
@@ -29,10 +31,17 @@ export async function prepareArchiveDocument(document: Json, context: Capture, o
   delete source.archiveReview;
   delete source.externalResources;
   const systemId = String((source.system as Json)?.id);
-  const prefix = "system/" + encodeURIComponent(systemId) + "/";
-  const includeSensitive = options.includeSensitive?.flatMap(item => item.startsWith(prefix) ? [item.slice(prefix.length)] : item.startsWith("system/") ? [] : [item]);
+  const scope = "system/" + encodeURIComponent(systemId);
+  const prefix = scope + "/";
+  const includeSensitive = options.includeSensitive?.flatMap(item => {
+    if (item === scope) return ["*"];
+    if (item.startsWith(prefix)) return [item.slice(prefix.length)];
+    return item.startsWith("system/") ? [] : [item];
+  });
   const selection = { ...options, includeSensitive };
-  await captureExternalResources(source, { ...context, ...selection });
+  const row = await archiveInstallationRow(context.store, systemId);
+  const installation = row ? installedResourceBindings(row) : undefined;
+  await captureExternalResources(source, { ...context, ...selection, installation });
   const reviewed = await reviewPortableArchiveDocument(source, context, selection);
   if (source.externalResources !== undefined) reviewed.externalResources = validateExternalResources(source.externalResources);
   validateArchivePayload(reviewed);
@@ -50,7 +59,7 @@ export async function prepareArchiveRestore(documents: readonly Json[], context:
   for (const doc of documents) {
     const resources = validateExternalResources(doc.externalResources);
     const results = resources.length ? await restoreExternalResources(doc, { ...context, installationId }) : [];
-    installations.push({ installationId, sourceSystemId: String((doc.system as Json).id), resources, results });
+    installations.push({ installationId, sourceSystemId: String((doc.system as Json).id), resources, results, reviewOmissions: missingArchiveReviewResources(doc) });
   }
   return installations;
 }
@@ -62,17 +71,36 @@ export async function recordArchiveInstallation(db: AsyncStateDatabase, id: stri
 }
 
 export async function missingArchiveBindings(store: AsyncBusinessStore, id: string): Promise<string[]> {
-  const row = await store.db.query<{ results: string }>("SELECT results FROM archive_resource_installations WHERE business_system_id=?").get(id);
-  return row ? (JSON.parse(row.results) as ResourceRestoreResult[]).filter(item => item.required && item.status === "needs_binding").map(item => item.id) : [];
+  const [system, row] = await Promise.all([
+    store.getBusinessSystem(id),
+    store.db.query<{ results: string }>("SELECT results FROM archive_resource_installations WHERE business_system_id=?").get(id),
+  ]);
+  const omitted = system?.metadata.archiveReviewMissing;
+  const missing = Array.isArray(omitted) ? omitted.filter((resource): resource is string => typeof resource === "string") : [];
+  const external = row ? (JSON.parse(row.results) as ResourceRestoreResult[]).filter(item => item.required && item.status === "needs_binding").map(item => item.id) : [];
+  return [...missing, ...external];
 }
 
 export async function rebindArchiveResources(id: string, context: Restore) {
-  const row = await context.store.db.query<{ installation_id: string; source_system_id: string; resources: string }>(
-    "SELECT installation_id,source_system_id,resources FROM archive_resource_installations WHERE business_system_id=?").get(id);
+  const row = await archiveInstallationRow(context.store, id);
   if (!row) throw new Error("installed archive has no external resources");
-  const doc = { system: { id: row.source_system_id }, externalResources: JSON.parse(row.resources) };
-  const results = await resumeExternalBindings(doc, { ...context, installationId: row.installation_id });
+  const prior = installedResourceBindings(row);
+  const doc = { system: { id: prior.sourceSystemId }, externalResources: prior.resources };
+  const results = await resumeExternalBindings(doc, { ...context, installationId: row.installation_id, priorResults: prior.results });
   await context.store.db.query("UPDATE archive_resource_installations SET results=? WHERE business_system_id=? AND installation_id=?")
     .run(canonicalJson(results), id, row.installation_id);
   return results;
+}
+
+function archiveInstallationRow(store: AsyncBusinessStore, id: string) {
+  return store.db.query<InstallationRow>(
+    "SELECT installation_id,source_system_id,resources,results FROM archive_resource_installations WHERE business_system_id=?").get(id);
+}
+
+function installedResourceBindings(row: InstallationRow): InstalledResourceBindings {
+  return {
+    sourceSystemId: row.source_system_id,
+    resources: validateExternalResources(JSON.parse(row.resources)),
+    results: JSON.parse(row.results) as ResourceRestoreResult[],
+  };
 }
