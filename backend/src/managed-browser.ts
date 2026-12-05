@@ -654,6 +654,21 @@ export class ManagedBrowser {
 
   private async viewportTarget(accountId: string, tabId: string, viewport?: Viewport, streaming = false) {
     const target = await this.target(accountId, tabId);
+    if (viewport) {
+      // The workbench panel can be wider than the real Chrome window. Emulating that
+      // panel size would make innerWidth exceed outerWidth, which is an impossible
+      // browser state and a common bot signal. Clamp the CSS viewport to the window.
+      const windowInfo = await target.chrome.send<{ windowId: number; bounds: { width: number; height: number; windowState?: string } }>(
+        "Browser.getWindowForTarget", { targetId: target.info.targetId });
+      const bounds = windowInfo.bounds;
+      if (bounds.windowState !== "minimized" && bounds.width > 0 && bounds.height > 0) {
+        viewport = {
+          width: Math.max(1, Math.min(viewport.width, bounds.width - 20)),
+          height: Math.max(1, Math.min(viewport.height, bounds.height - 100)),
+          scale: viewport.scale,
+        };
+      }
+    }
     const inputScale = streaming && viewport ? viewport.scale : 1;
     const previous=target.live.viewport;
     if (viewport && (previous?.width !== viewport.width || previous?.height !== viewport.height || previous?.scale !== viewport.scale || target.live.inputScale !== inputScale)) {
