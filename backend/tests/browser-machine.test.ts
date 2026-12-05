@@ -223,7 +223,7 @@ if (chrome) test("runs the repair and replay through a real Chrome page", { time
   try {
     browser.setEnabled(true);
     const deadline = Date.now() + 15_000;
-    while (browser.status().state === "installing" && Date.now() < deadline) await new Promise<void>((resolve) => setTimeout(resolve, 50));
+    while (["starting", "installing"].includes(browser.status().state) && Date.now() < deadline) await new Promise<void>((resolve) => setTimeout(resolve, 50));
     expect(browser.status()).toMatchObject({ state: "ready" });
     const account = browser.createAccount({ name: "Example account" });
     const origin = `http://127.0.0.1:${server.port}`;

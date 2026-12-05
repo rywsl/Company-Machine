@@ -2,7 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState, ty
 import { api, authHeaders } from "../api";
 import "./browser-workbench.css";
 
-type Status = { enabled: boolean; state: "disabled" | "installing" | "ready" | "failed"; progress?: number; error?: string; version?: string };
+type Status = { enabled: boolean; state: "disabled" | "starting" | "installing" | "ready" | "failed"; progress?: number; error?: string; version?: string };
 type Tab = { accountId: string; id: string; title: string; url: string; openerId?: string };
 type Location = { id:string; status:string; detail:string; accountId:string; tabId:string; userCode?:string; canEnterCode:boolean };
 const base = "/api/v1/browser";
@@ -35,10 +35,11 @@ export function BrowserSettings() {
   return <div className="browser-setting">
     <span className="browser-setting-icon"><MonitorIcon/></span>
     <div><strong>内置浏览器</strong><small>{status?.state === "ready" ? "Chrome 已就绪" + (status.version ? " · " + status.version : "") :
+      status?.state === "starting" ? "正在启动 Chrome…" :
       status?.state === "installing" ? "正在安装 Chrome" + (status.progress != null ? " · " + Math.round(status.progress) + "%" : "") :
       status?.state === "failed" ? (status.error || "安装失败") : "启用后自动安装 Chrome，供账号登录和网页 Machine 使用。"}</small>
       {error && <small role="alert">{error}</small>}</div>
-    {status?.state === "failed" && <button onClick={() => void update(true)}>重试安装</button>}
+    {status?.state === "failed" && <button onClick={() => void update(true)}>重试</button>}
     <button className="browser-switch" type="button" role="switch" aria-label="启用内置浏览器" aria-checked={!!status?.enabled} disabled={!status || saving}
       onClick={() => void update()}><span/></button>
   </div>;

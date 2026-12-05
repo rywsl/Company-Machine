@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { installChrome } from "./chrome-install";
+import { chromeCacheDirectory, installedChrome, installChrome } from "./chrome-install";
 import { ChromeSession, type ChromeTarget } from "./chrome-session";
 import { browserInput, browserPageAction, checkOrigin, browserAddress, type BrowserAction, type BrowserActionResult, type BrowserCondition, type BrowserInput } from "./managed-browser-page";
 import { FactoryError } from "./legacy/errors";
@@ -11,7 +11,7 @@ import { redactHumanActionText } from "./human-action-cards";
 export type { BrowserAction, BrowserActionResult, BrowserCondition, BrowserInput } from "./managed-browser-page";
 export type BrowserStatus = {
   enabled: boolean;
-  state: "disabled" | "installing" | "ready" | "failed";
+  state: "disabled" | "starting" | "installing" | "ready" | "failed";
   progress?: number;
   version?: string;
   error?: string;
@@ -121,7 +121,7 @@ export class ManagedBrowser {
     const stopped = this.stopping;
     const controller = new AbortController();
     this.installation = controller;
-    this.update({ enabled: true, state: "installing", progress: 0 });
+    this.update({ enabled: true, state: "starting" });
     this.installing = (async () => {
       try {
         await previous;
@@ -130,13 +130,15 @@ export class ManagedBrowser {
         let version = "custom";
         let executable = this.options.executable;
         if (!executable) {
-          const installed = await installChrome(join(this.options.root, "runtime"), controller.signal, progress => {
+          // Older releases installed next to the account profiles. Keep using that copy in place.
+          const installed = await installedChrome(join(this.options.root, "runtime")) ?? await installChrome(chromeCacheDirectory(), controller.signal, progress => {
             if (!controller.signal.aborted) this.update({ enabled: true, state: "installing", progress });
           });
           executable = installed.executable;
           version = installed.version;
         }
         controller.signal.throwIfAborted();
+        if (this.state.state === "installing") this.update({ enabled: true, state: "starting" });
         this.executable = executable;
         const probe = await ChromeSession.start(executable, join(this.options.root, "probe"), this.clock);
         try {
