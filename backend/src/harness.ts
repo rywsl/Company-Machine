@@ -123,6 +123,10 @@ export interface HarnessSessionRequest {
   resumeId?: string;
   requireSessionResume?: boolean;
   onOfficialSession?: (sessionId: string) => Promise<void>;
+  foremanMode?: "plan" | "default";
+  foremanPreviousMode?: string;
+  onForemanPreviousMode?: (mode: string, sessionId: string) => void | Promise<void>;
+  onForemanPlanReview?: (body: string) => Promise<"execute" | "revise">;
   containerImage?: string;
   deepSeekOperatorCheckpoint?: DeepSeekOperatorCheckpoint;
   pullPolicy?: "never";
@@ -151,10 +155,17 @@ export interface HarnessSessionRequest {
   materialFiles?: { outputDirectory: string; inputs: MaterialInputMount[] };
 }
 
+export interface HarnessPlanEntry {
+  content: string;
+  priority: "high" | "medium" | "low";
+  status: "pending" | "in_progress" | "completed";
+}
+
 export interface HarnessEvent {
-  type: "session.started" | "text.delta" | "record" | "secret.request" | "operator.signal" | "tool.started" | "tool.finished" | "session.finished" | "session.failed" | "raw";
+  type: "session.started" | "text.delta" | "plan.update" | "record" | "secret.request" | "operator.signal" | "tool.started" | "tool.finished" | "session.finished" | "session.failed" | "raw";
   sessionId?: string;
   text?: string;
+  plan?: { entries: HarnessPlanEntry[]; body?: string };
   metadata?: Record<string, unknown>;
   /** Original decoded event for transports that expose events beyond MAO's projection. */
   raw?: Record<string, unknown>;
@@ -685,6 +696,7 @@ export class OfficialCliTransport implements HarnessTransport {
   constructor(private readonly definition: HarnessDefinition, private readonly spawn: OfficialSpawn = defaultOfficialSpawn, private readonly clock: Clock = new SystemClock()) {}
 
   async start(request: HarnessSessionRequest): Promise<HarnessSession> {
+    if (request.foremanMode === "plan") throw new Error(this.definition.displayName + " 未提供 ACP 原生计划模式");
     assertOfficialCliExecutionParameters(this.definition, request);
     if (this.definition.id === "zcode" && request.containerImage) throw new Error(zcodeNativeRequirement);
     const ephemeralPi = this.definition.id === "pi" && Boolean(request.env?.MAO_PI_BASE_URL && request.containerImage);

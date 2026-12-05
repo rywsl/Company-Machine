@@ -621,6 +621,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     await (await kernelPromise).recover();
     const cutoff = new Date(business.clock.now().getTime() - 15 * 60_000).toISOString();
     await business.recoverStaleForemanClaims(cutoff);
+    await business.recoverForemanPlanApprovals();
     await business.expireHumanActionCards(business.clock.now().toISOString());
     await business.recoverStaleUnitRuns(cutoff);
     await business.recoverAppliedForemanActions();
@@ -921,6 +922,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         return Boolean(message && await visibleTalk(message));
       };
       const visibleEvent = async (event: { type: string; data: unknown }) => {
+        if (event.type === "foreman.plan-mode.updated") return !roleDenied("foreman");
         if (isFactoryLinkEvent(event.type)) {
           const link = parseFactoryLink(event.data);
           if (!link || webProjectFilter || webSystemFilter && webSystemFilter !== link.sourceSystemId && webSystemFilter !== link.targetSystemId) return false;
@@ -1239,7 +1241,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           ? Buffer.from(JSON.stringify({ created_at: assetFirst.created_at, id: assetFirst.id })).toString("base64url")
           : null;
         return {
-          version: "async-bun/1", eventCursor, pendingForemanReplies: {}, foremanTurns: projectedInbox,
+          version: "async-bun/1", eventCursor, pendingForemanReplies: {}, foremanTurns: projectedInbox, foremanPlans: await business.listForemanPlans(projectedInbox.map(({ id }) => id)),
           businessPackages: {
             import: roleAllowed(),
             export: systems.filter(({ id }) => hasWholeSystemScope(id)).map(({ id }) => id),
@@ -1257,7 +1259,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
             [runtime.name]: { name: runtime.name, state: providerHealth ? "online" : "offline" },
             storage: { mode: storage.config.mode, state: await storage.state.status(), blob: storage.blob.status(), secret: storage.secret.status(), kms: storage.kms.status() },
           },
-          foreman: { configured: Boolean(foremanProfile), setup_required: !foremanProfile, runtime: String(foremanProfile?.runtime ?? "") || null, model: String(foremanProfile?.model ?? "") || null, mode: String(foremanProfile?.mode ?? "") || null, runtime_provider: runtime.name, profile: foremanProfile ?? null }, secrets: webSecrets, platform_settings: platformSettings, trusted_foreman_image: trustedForemanImageProjection(), constitution, operator_signals: signals,
+          foreman: { planMode: await business.getForemanPlanMode(), configured: Boolean(foremanProfile), setup_required: !foremanProfile, runtime: String(foremanProfile?.runtime ?? "") || null, model: String(foremanProfile?.model ?? "") || null, mode: String(foremanProfile?.mode ?? "") || null, runtime_provider: runtime.name, profile: foremanProfile ?? null }, secrets: webSecrets, platform_settings: platformSettings, trusted_foreman_image: trustedForemanImageProjection(), constitution, operator_signals: signals,
         };
       };
       if (url.pathname === "/api/web/bootstrap" && method === "GET") {
@@ -1339,7 +1341,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           artifactRefs: Array.isArray(input.artifact_refs) ? input.artifact_refs.filter((value): value is string => typeof value === "string") : [],
           materialRefs: Array.isArray(input.material_refs) ? input.material_refs.filter((value): value is string => typeof value === "string") : [],
           feedback,
-        } : undefined);
+        } : undefined, true);
         const foremanProfile = (await business.listHarnessProfiles()).find((profile) => profile.role === "foreman");
         if (!foremanProfile && foremanUnavailableGraceSeconds() === 0) await business.ensureForemanUnavailableCard(queued.envelope.id, 0);
         dispatch("foreman", queued.envelope.id, business, dispatchers);
@@ -1507,7 +1509,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           await business.resumeHarnessRuns(String(profile.runtime), String(profile.id));
           for (const runId of await business.listRecoverableBusinessRunIds()) dispatch("operator", runId, business, dispatchers);
         }
-        return response({ profile, foreman: { configured: profile.role === "foreman", setup_required: profile.role !== "foreman" } });
+        return response({ profile, foreman: { planMode: await business.getForemanPlanMode(), configured: profile.role === "foreman", setup_required: profile.role !== "foreman" } });
       }
       if (url.pathname === "/api/web/harnesses/verify" && method === "POST") {
         const input = await body();
@@ -2091,7 +2093,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (principal?.scoped && principal.role !== "admin" && (!metadataSystemId || (!explicitSystemScope(principal, metadataSystemId) && !metadataProjectId))) {
           return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据必须绑定业务系统或项目范围" }, 403);
         }
-        const queued = await business.enqueueForemanTalk({ body: input.body.trim(), role: typeof input.role === "string" ? input.role : "user", metadata });
+        const role = typeof input.role === "string" ? input.role : "user";
+        const queued = await business.enqueueForemanTalk({ body: input.body.trim(), role, metadata }, undefined, role === "user");
         if (!(await business.listHarnessProfiles()).some((profile) => profile.role === "foreman") && foremanUnavailableGraceSeconds() === 0) await business.ensureForemanUnavailableCard(queued.envelope.id, 0);
         dispatch("foreman", queued.envelope.id, business, dispatchers);
         return response(queued, 202);
@@ -2134,6 +2137,30 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           await dispatchControlEffects({ interrupted: [], dispatchRunIds: [origin.run_id] });
         }
         return response(replied);
+      }
+      if (url.pathname === "/api/async/foreman/plan-mode" && method === "PATCH") {
+        const denied = roleDenied("foreman");
+        if (denied) return denied;
+        const input = await body();
+        if (typeof input.enabled !== "boolean") return response({ error: "enabled must be a boolean" }, 400);
+        await business.setForemanPlanMode(input.enabled);
+        return response({ enabled: input.enabled });
+      }
+      const planRoute = url.pathname.match(/^\/api\/async\/foreman\/inbox\/([^/]+)\/plan(\/execute)?$/);
+      if (planRoute && ((!planRoute[2] && method === "GET") || (planRoute[2] && method === "POST"))) {
+        const denied = roleDenied("foreman");
+        if (denied) return denied;
+        const inboxId = id(planRoute[1]);
+        const envelope = await business.getForemanMessage(inboxId);
+        if (!envelope) return response({ error: "厂长轮次不存在" }, 404);
+        if (!await visibleForeman(envelope)) return response({ error: "当前凭据没有该轮次权限" }, 403);
+        if (!planRoute[2]) return response({ plan: await business.getForemanPlan(inboxId) ?? null });
+        const input = await body();
+        if (typeof input.version !== "number" || !Number.isSafeInteger(input.version) || input.version < 1) return response({ error: "计划版本无效" }, 400);
+        const result = await business.executeForemanPlan(inboxId, input.version);
+        if (result.code !== 200) return response({ error: result.code === 404 ? "计划不存在" : "计划尚未定稿或版本已更新" }, result.code);
+        if (result.queued) dispatch("foreman", result.queued.envelope.id, business, dispatchers);
+        return response({ plan: result.plan, enabled: result.enabled, message: result.queued?.message });
       }
       const foremanCancel = url.pathname.match(/^\/api\/async\/foreman\/inbox\/([^/]+)\/cancel$/);
       if (foremanCancel && method === "POST") {

@@ -12,6 +12,7 @@ import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { ManagedDatabase } from "./sqlite";
 import type { StateDatabase } from "./state-database";
+import { foremanPlanModeKey, foremanPlanScope, foremanPlansSchema, nextForemanPlan, planExecutionInput, planOwnerQuery, projectForemanPlan, type ForemanPlanRow, type ForemanPlanPatch, type ForemanPlanEntry } from "./foreman-plans";
 import { authoredMachineStateSchema } from "./authored-machine-state";
 import { factoryLinkFromRow, factoryLinkProblem, factoryLinksQuery, factoryLinksSchema, lockedFactoryLinksQueries, type FactoryLink, type FactoryLinkMutation, type FactoryLinkRow } from "./factory-links";
 import { runningUnitActivityProjects, unitActivityChangedEvent } from "./factory-workarea-counts";
@@ -199,6 +200,7 @@ export class SqliteStore {
         metadata TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
       );
       ${factoryLinksSchema}
+      ${foremanPlansSchema}
       ${browserAuthorizationSchema}
       ${businessResourceGrantSchema}
       CREATE TABLE IF NOT EXISTS business_graph_releases (
@@ -2757,14 +2759,26 @@ export class SqliteStore {
     }).immediate();
   }
 
-  enqueueForemanTalk(input: Parameters<SqliteStore["addTalkMessage"]>[0]): { message: TalkMessage; envelope: ForemanEnvelope; events: Event[] } {
+  enqueueForemanTalk(input: Parameters<SqliteStore["addTalkMessage"]>[0], humanChat = false): { message: TalkMessage; envelope: ForemanEnvelope; events: Event[] } {
     return this.db.transaction(() => {
+      const reviewEvents: Event[] = [];
+      if (humanChat) {
+        const metadata = { ...input.metadata, foreman_mode: this.getForemanPlanMode() ? "plan" : "default" };
+        input = { ...input, metadata };
+        const reviews = this.db.query<ForemanPlanRow>("SELECT * FROM foreman_plans WHERE scope_key=? AND status='ready' AND review_token IS NOT NULL").all(foremanPlanScope(metadata));
+        for (const review of reviews) {
+          this.db.query("UPDATE foreman_plans SET review_token=NULL WHERE id=?").run(review.id);
+          reviewEvents.push(this.appendEvent("foreman.plan.updated", { inboxId: review.id, plan: { ...projectForemanPlan(review), nativeReview: false },
+            businessSystemId: input.metadata?.business_system_id, projectId: input.metadata?.project_id }));
+        }
+      }
       const message = this.addTalkMessage(input);
       this.bridgeHumanTalk(message.id, message.body, "human");
       const envelope = this.queueForemanMessage(message.id, message.body);
       message.metadata = { ...message.metadata, inbox_id: envelope.id };
       this.db.query("UPDATE business_talk_messages SET metadata=? WHERE id=?").run(json(message.metadata), message.id);
       const events = [
+        ...reviewEvents,
         this.appendEvent("talk.message.created", message),
         this.appendEvent("foreman.message.queued", envelope),
       ];
@@ -3504,6 +3518,115 @@ export class SqliteStore {
     this.db.query(upsert(this.db.dialect ?? "sqlite", "platform_kv", ["key", "value", "updated_at"], ["key"], ["value", "updated_at"]))
       .run(key, json(data), updatedAt);
     return { value: data, updatedAt };
+  }
+
+  getForemanPlanMode() {
+    return this.getPlatformRecord(foremanPlanModeKey)?.value.enabled === true;
+  }
+
+  setForemanPlanMode(enabled: boolean, notify?: (event: Event) => void) {
+    const event = this.db.transaction(() => {
+      this.setPlatformRecord(foremanPlanModeKey, { enabled: enabled });
+      return this.appendEvent("foreman.plan-mode.updated", { enabled });
+    }).immediate();
+    notify?.(event);
+  }
+
+  getForemanPlan(inboxId: string) {
+    const row = this.db.query<ForemanPlanRow>("SELECT * FROM foreman_plans WHERE id=?").get(inboxId);
+    return row ? projectForemanPlan(row) : undefined;
+  }
+
+  listForemanPlans(inboxIds: string[]) {
+    if (!inboxIds.length) return [];
+    const params = inboxIds.map(() => "?").join(",");
+    const rows = this.db.query<ForemanPlanRow>(`SELECT * FROM foreman_plans WHERE id IN (${params})`).all(...inboxIds);
+    return rows.map(projectForemanPlan);
+  }
+
+  saveForemanPlan(inboxId: string, claimToken: string, patch: ForemanPlanPatch, notify?: (event: Event) => void) {
+    const result = this.db.transaction(() => {
+      const owner = this.db.query(planOwnerQuery).get(inboxId);
+      if (owner?.status !== "claimed" || owner.claim_token !== claimToken) return;
+      const row = this.db.query<ForemanPlanRow>("SELECT * FROM foreman_plans WHERE id=?").get(inboxId);
+      const previous = row ? projectForemanPlan(row) : undefined;
+      const plan = nextForemanPlan(inboxId, previous, patch);
+      if (plan.status === "executing") return { plan };
+      const metadata = parseJson(owner.metadata);
+      const scope = foremanPlanScope(metadata);
+      if (plan.nativeReview) {
+        // A revision may have been queued while this proposal was still streaming.
+        const newer = this.db.query("SELECT m.metadata FROM foreman_outbox t JOIN business_talk_messages m ON t.message_id=m.id WHERE t.queue_seq>? AND m.role='user'").all(owner.queue_seq);
+        if (newer.some((item) => { const next = parseJson(item.metadata); return next.foreman_mode && foremanPlanScope(next) === scope; })) plan.nativeReview = false;
+      }
+      if (previous && JSON.stringify(previous) === JSON.stringify(plan) && row?.review_token === (plan.nativeReview ? claimToken : null)) return { plan };
+      const columns = ["id", "scope_key", "version", "body", "entries", "status", "review_token"];
+      this.db.query(upsert(this.db.dialect ?? "sqlite", "foreman_plans", columns, ["id"], columns.slice(1)))
+        .run(inboxId, scope, plan.version, plan.body, json(plan.entries), plan.status, plan.nativeReview ? claimToken : null);
+      const event = this.appendEvent("foreman.plan.updated", { inboxId, plan, businessSystemId: metadata.business_system_id, projectId: metadata.project_id });
+      return { plan, event };
+    }).immediate();
+    if (result?.event) notify?.(result.event);
+    return result?.plan;
+  }
+
+  setForemanPlanExecutionEntries(executionInboxId: string, claimToken: string, entries: ForemanPlanEntry[], notify?: (event: Event) => void) {
+    const updated = this.db.transaction(() => {
+      const owner = this.db.query(planOwnerQuery).get(executionInboxId);
+      if (owner?.status !== "claimed" || owner.claim_token !== claimToken) return;
+      const row = this.db.query<ForemanPlanRow>("SELECT * FROM foreman_plans WHERE execution_id=? AND status='executing'").get(executionInboxId);
+      if (!row || row.entries === json(entries)) return;
+      this.db.query("UPDATE foreman_plans SET entries=? WHERE id=?").run(json(entries), row.id);
+      const plan = { ...projectForemanPlan(row), entries };
+      const metadata = parseJson(owner.metadata);
+      return this.appendEvent("foreman.plan.updated", { inboxId: row.id, plan, businessSystemId: metadata.business_system_id, projectId: metadata.project_id });
+    }).immediate();
+    if (updated) notify?.(updated);
+  }
+
+  acceptForemanPlanReview(inboxId: string, claimToken: string, version: number) {
+    const result = this.db.query(`UPDATE foreman_plans SET review_token=NULL
+      WHERE id=? AND version=? AND status='executing' AND execution_id=? AND review_token=?
+      AND EXISTS (SELECT 1 FROM foreman_outbox WHERE id=? AND status='claimed' AND claim_token=?)`)
+      .run(inboxId, version, inboxId, claimToken, inboxId, claimToken);
+    return Boolean(result.changes);
+  }
+
+  recoverForemanPlanApprovals(notify: (event: Event) => void) {
+    // An approval persisted before the ACP process acknowledged it can still be delivered.
+    const orphaned = this.db.query<{id: string; version: number}>(`SELECT p.id,p.version FROM foreman_plans p
+      JOIN foreman_outbox t ON t.id=p.id WHERE p.status='executing' AND p.review_token IS NOT NULL
+      AND t.status<>'cancelled' AND (t.status<>'claimed' OR t.claim_token IS NULL OR t.claim_token<>p.review_token)`).all();
+    for (const row of orphaned) {
+      const result = this.executeForemanPlan(row.id, Number(row.version));
+      if (result.code === 200) for (const event of result.events) notify(event);
+    }
+  }
+
+  executeForemanPlan(inboxId: string, version: number) {
+    return this.db.transaction(() => {
+      const owner = this.db.query(planOwnerQuery).get(inboxId);
+      const row = this.db.query<ForemanPlanRow>("SELECT * FROM foreman_plans WHERE id=?").get(inboxId);
+      if (!owner || !row) return { code: 404 as const };
+      const plan = projectForemanPlan(row);
+      if (version !== plan.version || plan.status === "draft") return { code: 409 as const };
+      const replay = plan.status === "executing";
+      const live = Boolean(row.review_token && row.review_token === owner.claim_token && owner.status === "claimed");
+      if (replay && (!row.review_token || live || owner.status === "cancelled")) {
+        return { code: 200 as const, plan, events: [] as Event[], enabled: this.getForemanPlanMode() };
+      }
+      const metadata = parseJson(owner.metadata);
+      const queued = live ? undefined : this.enqueueForemanTalk(planExecutionInput(plan, metadata));
+      plan.status = "executing";
+      plan.nativeReview = false;
+      this.db.query("UPDATE foreman_plans SET status='executing',review_token=?,execution_id=? WHERE id=?")
+        .run(live ? row.review_token : null, queued?.envelope.id ?? inboxId, inboxId);
+      const enabled = replay && this.getForemanPlanMode();
+      if (!replay) this.setPlatformRecord(foremanPlanModeKey, { enabled: false });
+      const events = [...(queued?.events ?? []), this.appendEvent("foreman.plan-mode.updated", { enabled }),
+        this.appendEvent("foreman.plan.updated", { inboxId, plan, businessSystemId: metadata.business_system_id, projectId: metadata.project_id })];
+      return { code: 200 as const, plan, enabled, queued, events };
+    }).immediate();
   }
 
   clearForemanSessions(): number {

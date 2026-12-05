@@ -18,6 +18,7 @@ import { isOfflineObjectiveProfile } from "./objective-discovery";
 import { getActivePlatformSettings } from "./platform-settings";
 import { promptText } from "./prompt-catalog";
 import { foremanActionContext } from "./foreman-action-context";
+import { ForemanPlanTurn, foremanNativeModeKey } from "./foreman-plan-turn";
 import type { CaptureProjectSource, CheckoutAuthoredProject, PublishAuthoredProject, RegisterAuthoredProject, RegisterRepositoryAsync } from "./project-registration";
 import { adoptForemanCheckouts, verifyForemanProjectSources, type PrepareProjectSources, type PreparedProjectSources } from "./project-source-mounts";
 import { requirementsOnlySourceReady } from "./project-sources";
@@ -358,6 +359,8 @@ export class AsyncForemanCoordinator {
     if (!envelope || envelope.status !== "queued") return;
     const message = await store.getTalkMessage(envelope.messageId);
     const metadata = message?.metadata ?? {};
+    const planning = message?.role === "user" && metadata.foreman_mode === "plan";
+    const executingPlan = message?.role === "user" && typeof metadata.foreman_plan_source === "string";
     const projectId = typeof metadata.project_id === "string" ? metadata.project_id : undefined;
     const sourceWait = metadata.signal_kind === "resource_request" && metadata.required_resource === "project-source";
     if (sourceWait && projectId && typeof metadata.run_id === "string" && typeof metadata.unit_run_id === "string"
@@ -424,8 +427,18 @@ export class AsyncForemanCoordinator {
       if (this.closed) return;
       const profile = execution.profile;
       const { definition, transport } = transportFor(profile, this.options.spawn, this.options.acpSpawn, turn);
+      const useAcp = transport instanceof AcpTransport;
+      if (planning && !useAcp) throw new Error("当前 Foreman Harness 需要通过 ACP 使用计划模式");
       credential = await foremanCredentialAsync({ role: "foreman", runtime: profile.runtime, baseUrl: profile.base_url ?? "", secretRef: execution.credentialRef }, this.options.readSecret);
       const redactor = new ForemanReplyRedactor(credential?.value);
+      const plan = new ForemanPlanTurn(turn, store.clock, {
+        get: () => store.getForemanPlan(id),
+        save: (patch) => store.saveForemanPlan(id, claimToken, patch),
+        saveExecutionEntries: (entries) => store.setForemanPlanExecutionEntries(id, claimToken, entries),
+        acceptReview: (version) => store.acceptForemanPlanReview(id, claimToken, version),
+        ownsClaim: () => store.ownsForemanClaim(id, claimToken),
+      }, (value) => redactForemanText(value, credential?.value), planning, executingPlan);
+      await plan.recover();
       const workspaceKey = (value: string) => value.replace(/[^A-Za-z0-9_.-]/g, "_");
       const workspace = this.options.foremanWorkspaceRoot && (profile.image || this.options.captureProjectSource)
         ? join(this.options.foremanWorkspaceRoot, workspaceKey(profile.id), workspaceKey(projectId ?? "general"))
@@ -451,6 +464,7 @@ export class AsyncForemanCoordinator {
             registerAuthoredProject: this.options.registerAuthoredProject,
             publishAuthoredProject: this.options.publishAuthoredProject,
             mutate: this.options.foremanMutation?.bind(undefined, id, claimToken),
+            canWrite: () => plan.canWrite,
             readOnly: readOnlyResult,
             resultRunId: readOnlyResult && typeof message?.metadata.run_id === "string" ? message.metadata.run_id : undefined,
           },
@@ -488,11 +502,14 @@ export class AsyncForemanCoordinator {
         if (persistentSession && !await store.saveForemanExecutionSession(id, claimToken, sessionId)) throw new Error("foreman-execution-claim-lost");
         officialSessionId = sessionId;
       };
+      const priorMode = resumeId ? (await store.getPlatformRecord(foremanNativeModeKey(profile.id, profile.runtime, resumeId)))?.value.mode : undefined;
       const requestSession = (attemptResumeId?: string, requireResume = false) => turn.start(transport, {
         task,
         contract: readOnlyResult
           ? promptText(locale, "foreman.readOnlyContract")
-          : promptText(locale, "foreman.contract") + " " + promptText(locale, "foreman.diagnosis") + (mailbox ? ` ${foremanMailboxContract}` : "")
+          : planning
+            ? promptText(locale, "foreman.planContract") + (mailbox ? ` ${foremanMailboxContract}` : "")
+            : promptText(locale, "foreman.contract") + " " + promptText(locale, "foreman.diagnosis") + (mailbox ? ` ${foremanMailboxContract}` : "")
             + (mailbox && workspace && this.options.captureProjectSource ? ` ${foremanAuthoredProjectContract}` : ""),
         model: profileText(profile, "model", ""),
         requireModelSelection: Boolean(profile.model),
@@ -511,6 +528,14 @@ export class AsyncForemanCoordinator {
         resumeId: attemptResumeId,
         requireSessionResume: requireResume || Boolean(recovering && attemptResumeId),
         ...(persistentSession ? { onOfficialSession: recordOfficialSession } : {}),
+        ...(useAcp && (planning || metadata.foreman_mode === "default" || executingPlan || typeof priorMode === "string") ? {
+          foremanMode: planning ? "plan" : "default",
+          foremanPreviousMode: typeof priorMode === "string" ? priorMode : undefined,
+          onForemanPreviousMode: async (mode: string, sessionId: string) => {
+            await store.setPlatformRecord(foremanNativeModeKey(profile.id, profile.runtime, sessionId), { mode });
+          },
+          onForemanPlanReview: (body: string) => plan.review(body),
+        } as const : {}),
       });
       let text = "";
       let failure: string | undefined;
@@ -520,10 +545,15 @@ export class AsyncForemanCoordinator {
         for await (const event of turn.events(session)) {
           if (!await store.ownsForemanClaim(id, claimToken)) return "foreman-claim-lost";
           if (event.sessionId && event.sessionId !== officialSessionId) await recordOfficialSession(event.sessionId);
+          if (event.type === "plan.update" && event.plan) {
+            if (event.plan.body !== undefined) await plan.observeBody(event.plan.body);
+            else await plan.observeEntries(event.plan.entries);
+          }
           if (event.type === "text.delta") {
             const delta = redactor.write(eventText(event));
             if (delta) {
               text += delta;
+              await plan.observeText(text);
               await this.options.store.appendEvent("foreman.reply.delta", { inboxId: id, sessionId: session.id, businessSystemId: systemId, projectId, text: delta });
             }
           }
@@ -549,8 +579,9 @@ export class AsyncForemanCoordinator {
       }
       text += redactor.finish();
       await mailbox?.flush();
+      await plan.complete(text);
       let projectSourceReady = false;
-      if (sourceWait && projectId && this.options.prepareSources) {
+      if (plan.canWrite && sourceWait && projectId && this.options.prepareSources) {
         const project = await store.getProject(projectId);
         if (project && project.businessSystemId === systemId) {
           const declared = { ...project, sources: await store.listProjectSources(project.id) };
@@ -562,12 +593,14 @@ export class AsyncForemanCoordinator {
           projectSourceReady = await verifyForemanProjectSources(declared, this.options.prepareSources);
         }
       }
-      const applied = sourceWait ? projectSourceReady : Boolean(mailbox?.operationCount);
-      const reply = await store.replyForemanMessage(id, text.trim() || "已完成本轮处理。", { harness: definition.id, session_id: officialSessionId }, claimToken,
+      const applied = plan.canWrite && (sourceWait ? projectSourceReady : Boolean(mailbox?.operationCount));
+      const reply = await store.replyForemanMessage(id, plan.reply(text).trim() || "已完成本轮处理。", {
+        harness: definition.id, session_id: officialSessionId, ...(planning && { foreman_mode: "plan" }),
+      }, claimToken,
         applied ? "applied" : sourceWait ? "blocked_input" : "no_change", persistentSession ? officialSessionId : undefined, projectSourceReady);
       const runId = message?.metadata.run_id;
       const unitRunId = message?.metadata.unit_run_id;
-      if (reply && (applied || message?.metadata.signal_kind === "permission_request")
+      if (plan.canWrite && reply && (applied || message?.metadata.signal_kind === "permission_request")
         && message?.metadata.signal_id && typeof runId === "string" && typeof unitRunId === "string") {
         const resumed = await this.options.store.resumeForemanAction(runId, unitRunId, id);
         if (resumed) void this.onProgress?.(runId).catch(() => undefined);

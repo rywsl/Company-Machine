@@ -1,0 +1,152 @@
+import { expect, test } from "bun:test";
+import { existsSync, renameSync } from "node:fs";
+import { join } from "node:path";
+import { ForemanPlanTurn } from "../src/foreman-plan-turn";
+import { nextForemanPlan, type ForemanPlan, type ForemanPlanEntry } from "../src/foreman-plans";
+import { openForemanMailbox } from "../src/foreman-mailbox";
+import { HarnessTurn } from "../src/harness-turn";
+import { FakeClock, SystemClock } from "../src/legacy/foundation";
+
+function fixture(seed?: ForemanPlan, acceptReview = () => true, clock = new SystemClock()) {
+  const turn = new HarnessTurn();
+  let current = seed;
+  let progress: ForemanPlanEntry[] = [];
+  let ready!: () => void;
+  const reviewPublished = new Promise<void>((resolve) => { ready = resolve; });
+  const plan = new ForemanPlanTurn(turn, clock, {
+    get: () => current,
+    ownsClaim: () => true,
+    save: (patch) => {
+      current = nextForemanPlan("inbox", current, patch);
+      if (patch.nativeReview) ready();
+      return current;
+    },
+    saveExecutionEntries: (entries) => { progress = entries; },
+    acceptReview,
+  }, (text) => text.replaceAll("sensitive", "[redacted]"), true, false);
+  return { turn, plan, reviewPublished, current: () => current, progress: () => progress, update: (next: Partial<ForemanPlan>) => {
+    if (!current) throw new Error("No plan published");
+    current = { ...current, ...next };
+  } };
+}
+
+async function askMailbox(root: string, index: number, op: string, args: Record<string, unknown> = {}) {
+  const id = "r-" + index.toString(16).padStart(32, "0");
+  const path = join(root, "requests", id + ".json");
+  await Bun.write(path + ".part", JSON.stringify({ id, op, args }));
+  renameSync(path + ".part", path);
+  const result = join(root, "responses", id + ".json");
+  for (let i = 0; i < 100 && !existsSync(result); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+  return JSON.parse(await Bun.file(result).text());
+}
+
+test("publishes complete plans, leaving clarification and fenced examples as chat", async () => {
+  const { plan, current } = fixture();
+  const clarification = "Which project?\n\n```md\n<proposed_plan>\nExample\n</proposed_plan>\n```";
+  await plan.observeText(clarification);
+  await plan.complete(clarification);
+  expect(current()).toBeUndefined();
+  await plan.observeText("Here is the proposal.\n\n<proposed_plan>\n# Work");
+  expect(current()).toMatchObject({ body: "# Work", status: "draft" });
+  const reply = "Here is the proposal.\n\n<proposed_plan>\n# Work\n\n1. Verify tools\n</proposed_plan>";
+  await plan.observeText(reply);
+  expect(current()?.status).toBe("draft");
+  await plan.complete(reply);
+  expect(current()).toMatchObject({ body: "# Work\n\n1. Verify tools", status: "ready", nativeReview: false });
+  expect(plan.reply(reply)).toBe(reply);
+});
+
+test("publishes ACP steps as a plan when the successful reply is otherwise empty", async () => {
+  const { plan, current } = fixture();
+  const steps: ForemanPlanEntry[] = [{ content: "Check source", priority: "medium", status: "pending" }];
+  await plan.observeEntries(steps);
+  expect(current()?.status).toBe("draft");
+  await plan.complete("");
+  expect(current()).toMatchObject({ body: "1. Check source", entries: steps, status: "ready", nativeReview: false });
+  expect(plan.reply("")).toBe("<proposed_plan>\n1. Check source\n</proposed_plan>");
+
+  const clarification = fixture();
+  await clarification.plan.observeEntries(steps);
+  await clarification.plan.complete("Which source should I check?");
+  expect(clarification.current()?.status).toBe("draft");
+  expect(clarification.plan.reply("Which source should I check?")).toBe("Which source should I check?");
+});
+
+test("coalesces draft snapshots and flushes the final body immediately", async () => {
+  const clock = new FakeClock();
+  const { plan, current } = fixture(undefined, undefined, clock);
+  await plan.observeBody("First");
+  await plan.observeBody("First draft");
+  expect(current()?.body).toBe("First");
+  clock.advance(0.3);
+  await plan.observeBody("Second draft");
+  expect(current()?.body).toBe("Second draft");
+  await plan.observeBody("Final body");
+  await plan.complete("");
+  expect(current()).toMatchObject({ body: "Final body", status: "ready" });
+});
+
+test("native approval unlocks mailbox writes while preserving reads during planning", async () => {
+  const { plan, current, progress, update, reviewPublished, turn } = fixture();
+  const calls: string[] = [];
+  const mailbox = openForemanMailbox({
+    inboxId: "inbox", systems: new Set(["system"]), projectSystem: () => undefined, canWrite: () => plan.canWrite,
+  }, async (request) => {
+    calls.push(request.method);
+    return Response.json({ id: "unit", status: "ok" });
+  });
+  try {
+    await plan.observeBody("# Native draft");
+    const entry: ForemanPlanEntry = { content: "Check sensitive data", priority: "medium", status: "pending" };
+    await plan.observeEntries([entry]);
+    const decision = plan.review("# Native plan\n\n1. Check sensitive data");
+    await reviewPublished;
+    expect(current()).toMatchObject({ body: "# Native plan\n\n1. Check [redacted] data", status: "ready", nativeReview: true });
+    expect(await askMailbox(mailbox.root, 1, "factory.links")).toMatchObject({ ok: true });
+    expect(await askMailbox(mailbox.root, 2, "business.run", { systemId: "system" })).toMatchObject({
+      ok: false, error: { code: "FOREMAN_PLAN_READ_ONLY" },
+    });
+    expect(await askMailbox(mailbox.root, 3, "project.register", { name: "Project" })).toMatchObject({
+      ok: false, error: { code: "FOREMAN_PLAN_READ_ONLY" },
+    });
+    expect(calls).toEqual(["GET"]);
+    update({ status: "executing", nativeReview: false });
+    expect(await decision).toBe("execute");
+    expect(await askMailbox(mailbox.root, 4, "business.run", { systemId: "system" })).toMatchObject({ ok: true });
+    expect(calls).toEqual(["GET", "POST"]);
+    await plan.observeEntries([{ ...entry, status: "completed" }]);
+    expect(progress()).toEqual([{ ...entry, content: "Check [redacted] data", status: "completed" }]);
+    expect(plan.reply("Finished.")).toContain("<proposed_plan>\n# Native plan");
+  } finally {
+    await turn.close();
+    await mailbox.stop();
+    mailbox.remove();
+  }
+});
+
+test("interrupted native review can be presented again and settles without writability when revised", async () => {
+  const first = fixture();
+  const pending = first.plan.review("Original plan").catch((error: Error) => error.message);
+  await first.reviewPublished;
+  await first.turn.close();
+  expect(await pending).toBe("SESSION_CANCELLED");
+  expect(first.current()).toMatchObject({ body: "Original plan", status: "ready", nativeReview: false });
+  const recovered = fixture({ ...first.current()!, nativeReview: true });
+  await recovered.plan.recover();
+  expect(recovered.current()?.nativeReview).toBe(false);
+  const retry = recovered.plan.review("Revised plan");
+  await recovered.reviewPublished;
+  expect(recovered.current()).toMatchObject({ body: "Revised plan", version: 2, nativeReview: true });
+  recovered.update({ nativeReview: false });
+  expect(await retry).toBe("revise");
+  expect(recovered.plan.canWrite).toBe(false);
+});
+
+test("stale native reviewers cannot execute an approval already assigned elsewhere", async () => {
+  const { plan, reviewPublished, update } = fixture(undefined, () => false);
+  const review = plan.review("Candidate plan");
+  await reviewPublished;
+  update({ status: "executing", nativeReview: false });
+  expect(await review).toBe("revise");
+  expect(plan.canWrite).toBe(false);
+});

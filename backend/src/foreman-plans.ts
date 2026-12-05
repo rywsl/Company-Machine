@@ -1,0 +1,60 @@
+import { createHash } from "node:crypto";
+
+export interface ForemanPlanEntry {
+  content: string;
+  priority: string;
+  status: string;
+}
+
+export interface ForemanPlan {
+  inboxId: string;
+  version: number;
+  body: string;
+  entries: ForemanPlanEntry[];
+  status: "draft" | "ready" | "executing";
+  nativeReview: boolean;
+}
+
+export type ForemanPlanPatch = Pick<ForemanPlan, "body" | "entries" | "nativeReview"> & { status: "draft" | "ready" };
+
+export const foremanPlanModeKey = "foreman.chat.plan-mode";
+export const foremanPlansSchema = `
+  CREATE TABLE IF NOT EXISTS foreman_plans (
+    id VARCHAR(128) PRIMARY KEY, scope_key VARCHAR(64) NOT NULL, version INTEGER NOT NULL,
+    body TEXT NOT NULL, entries TEXT NOT NULL, status VARCHAR(16) NOT NULL,
+    review_token VARCHAR(128), execution_id VARCHAR(128)
+  );
+  CREATE INDEX IF NOT EXISTS foreman_plan_reviews ON foreman_plans(scope_key, review_token);
+  CREATE INDEX IF NOT EXISTS foreman_plan_executions ON foreman_plans(execution_id);`;
+
+export interface ForemanPlanRow {
+  id: string; version: number; body: string; entries: string; status: ForemanPlan["status"];
+  review_token: string | null; execution_id: string | null;
+}
+
+export const planOwnerQuery = `SELECT t.claim_token,t.status,t.queue_seq,m.metadata
+  FROM foreman_outbox t JOIN business_talk_messages m ON t.message_id=m.id WHERE t.id=?`;
+
+export function foremanPlanScope(metadata: Record<string, unknown>): string {
+  return createHash("sha256").update(JSON.stringify([metadata.business_system_id ?? null, metadata.project_id ?? null])).digest("hex");
+}
+
+export function projectForemanPlan(row: ForemanPlanRow): ForemanPlan {
+  return { inboxId: row.id, version: Number(row.version), body: row.body, entries: JSON.parse(row.entries),
+    status: row.status, nativeReview: row.status === "ready" && Boolean(row.review_token) };
+}
+
+export function nextForemanPlan(inboxId: string, old: ForemanPlan | undefined, patch: ForemanPlanPatch): ForemanPlan {
+  if (old?.status === "executing") return old;
+  const version = old ? old.version + Number(old.status === "ready" && old.body !== patch.body) : 1;
+  return { inboxId, version, ...patch };
+}
+
+export function planExecutionInput(plan: ForemanPlan, original: Record<string, unknown>) {
+  const metadata: Record<string, unknown> = { foreman_mode: "default", foreman_plan_source: plan.inboxId, foreman_plan_version: plan.version };
+  for (const key of ["business_system_id", "project_id", "references", "run_id", "unit_run_id"]) {
+    if (original[key] !== undefined) metadata[key] = original[key];
+  }
+  const body = plan.body || plan.entries.map((step, i) => `${i + 1}. ${step.content}`).join("\n");
+  return { role: "user", body: "执行以下已确认的计划。\n\n" + body, metadata };
+}

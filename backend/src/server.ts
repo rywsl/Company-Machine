@@ -1075,6 +1075,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   const recoverQueuedWork = () => {
     if (stopped || options.dispatchWork === false) return;
     recoverStaleForemanClaims();
+    store.recoverForemanPlanApprovals((event) => events.notifyCommitted(event));
     store.expireHumanActionCards(store.timestamp());
     store.recoverAppliedForemanActions();
     store.recoverOperatorNetworkWaits();
@@ -2227,7 +2228,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const metadata = { ...(scope.metadata ?? {}) };
       const improvement = improvementFromTalk(metadata);
       if (improvement) metadata.improvement_id = improvement.id;
-      const { message, envelope, events: committed } = store.enqueueForemanTalk({ body: redactText(text), metadata });
+      const { message, envelope, events: committed } = store.enqueueForemanTalk({ body: redactText(text), metadata }, true);
       for (const event of committed) events.notifyCommitted(event);
       if (improvement) events.publish("improvement.requested", { ...improvement, talk_id: message.id, foreman_inbox_id: envelope.id });
       dispatchForemanIfConfigured(envelope.id);
@@ -2486,6 +2487,27 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       }
       events.publish(`foreman.message.${foremanAck[2]}`, { ...envelope, cancellable: foreman.turnState(envelope).cancellable });
       return response(envelope, 200);
+    }
+    if (url.pathname === "/api/v1/foreman/plan-mode" && request.method === "PATCH") {
+      const input = await readJson(request);
+      if (typeof input.enabled !== "boolean") return response({ error: "enabled must be a boolean" }, 400);
+      store.setForemanPlanMode(input.enabled, (event) => events.notifyCommitted(event));
+      return response({ enabled: input.enabled });
+    }
+    const planRoute = url.pathname.match(/^\/api\/v1\/foreman\/inbox\/([^/]+)\/plan(\/execute)?$/);
+    if (planRoute && ((!planRoute[2] && request.method === "GET") || (planRoute[2] && request.method === "POST"))) {
+      const inboxId = planRoute[1];
+      const envelope = store.getForemanMessage(inboxId);
+      if (!envelope) return response({ error: "厂长轮次不存在" }, 404);
+      if (principal?.scoped && !talkEnvelopeVisible(principal, store, envelope)) return response({ error: "当前凭据没有该轮次权限" }, 403);
+      if (!planRoute[2]) return response({ plan: store.getForemanPlan(inboxId) ?? null });
+      const input = await readJson(request);
+      if (typeof input.version !== "number" || !Number.isSafeInteger(input.version) || input.version < 1) return response({ error: "计划版本无效" }, 400);
+      const result = store.executeForemanPlan(inboxId, input.version);
+      if (result.code !== 200) return response({ error: result.code === 404 ? "计划不存在" : "计划尚未定稿或版本已更新" }, result.code);
+      for (const event of result.events) events.notifyCommitted(event);
+      if (result.queued) dispatchForemanIfConfigured(result.queued.envelope.id);
+      return response({ plan: result.plan, enabled: result.enabled, message: result.queued?.message });
     }
     const foremanCancel = url.pathname.match(/^\/api\/v1\/foreman\/inbox\/([^/]+)\/cancel$/);
     if (foremanCancel && request.method === "POST") {
@@ -3052,7 +3074,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const foremanProfile = persistedProfile.role === "foreman" ? persistedProfile : store.listHarnessProfiles().find((item) => item.role === "foreman");
       const foremanPublic = await publicProfileAsync(foremanProfile, (ref) => storage.secret.get(ref));
       const profilePublic = await publicProfileAsync(persistedProfile, (ref) => storage.secret.get(ref));
-      return response({ profile: profilePublic, foreman: { configured: Boolean(foremanProfile), setup_required: !foremanProfile, runtime: foremanProfile?.runtime, model: foremanProfile?.model, mode: foremanProfile?.mode, runtime_state: foremanPublic?.foreman_runtime?.state, runtime_reason: foremanPublic?.foreman_runtime?.reason, profile: foremanPublic } }, 200);
+      return response({ profile: profilePublic, foreman: { planMode: store.getForemanPlanMode(), configured: Boolean(foremanProfile), setup_required: !foremanProfile, runtime: foremanProfile?.runtime, model: foremanProfile?.model, mode: foremanProfile?.mode, runtime_state: foremanPublic?.foreman_runtime?.state, runtime_reason: foremanPublic?.foreman_runtime?.reason, profile: foremanPublic } }, 200);
     }
     if (url.pathname === "/api/web/harnesses/verify" && request.method === "POST") {
       if (principal?.scoped && principal.role !== "admin") return response({ code: "FORBIDDEN_ROLE", message: "只有管理员凭据可以验证 Harness" }, 403);
@@ -3151,7 +3173,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const metadata = { ...(scope.metadata ?? {}) };
       const improvement = improvementFromTalk(metadata);
       if (improvement) metadata.improvement_id = improvement.id;
-      const { message, envelope, events: committed } = store.enqueueForemanTalk({ body: redactText(text), metadata });
+      const { message, envelope, events: committed } = store.enqueueForemanTalk({ body: redactText(text), metadata }, true);
       for (const event of committed) events.notifyCommitted(event);
       if (improvement) events.publish("improvement.requested", { ...improvement, talk_id: message.id, foreman_inbox_id: envelope.id });
       dispatchForemanIfConfigured(envelope.id);
@@ -3233,14 +3255,14 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
           export: visibleSystems.filter((id) => Boolean(principal && canAccessSystem(principal, id))),
           accept: visibleSystems.filter((id) => Boolean(principal && canMutate(principal, "foreman") && canAccessSystem(principal, id))),
         } } : {}),
-        eventCursor, foremanTurns, pendingForemanReplies: Object.fromEntries(Object.entries(foreman.pendingReplies()).filter(([id]) => turnIds.has(id))),
+        eventCursor, foremanTurns, foremanPlans: store.listForemanPlans([...turnIds]), pendingForemanReplies: Object.fromEntries(Object.entries(foreman.pendingReplies()).filter(([id]) => turnIds.has(id))),
         graph: { factory: factoryGraph },
         hidden_workareas: hiddenWorkareas,
          assets, logs, talk, improvements, runtime_revisions: runtimeRevisionsView, runtime_controls: runtimeControls, operator_signals: operatorSignals, human_action_cards: humanActionCards,
         ...(assetPage && { assetTotal: assetPage.total, assetOlderCursor: "olderCursor" in assetPage ? assetPage.olderCursor : assetPage.older ? Buffer.from(JSON.stringify({ v: 1, ...assetPage.older })).toString("base64url") : null }),
         harnesses: projectedHarnesses, harness_profiles: projectedProfiles, secrets: secrets.map(publicSecretRequest),
         dependencies: { [provider]: runtimeDependency(health, provider, runtimeChecking), podman: provider === "podman" ? runtimeDependency(health, provider, runtimeChecking) : { state: "inactive", provider: "podman", message: "当前使用 Kiri" }, kiri: provider === "kiri" ? runtimeDependency(health, provider, runtimeChecking) : { state: "inactive", provider: "kiri", message: "当前使用 Podman" }, harnesses: harnessCatalog(allProfiles), storage: await probeStorageStatus(storage) },
-        foreman: { configured: Boolean(foremanProfile), setup_required: !foremanProfile, runtime: systems ? null : foremanProfile?.runtime ?? null, model: systems ? null : foremanProfile?.model ?? null, mode: systems ? null : foremanProfile?.mode ?? null, runtime_state: projectedForeman?.foreman_runtime?.state, runtime_reason: projectedForeman?.foreman_runtime?.reason, runtime_provider: provider, profile: projectedForeman },
+        foreman: { planMode: store.getForemanPlanMode(), configured: Boolean(foremanProfile), setup_required: !foremanProfile, runtime: systems ? null : foremanProfile?.runtime ?? null, model: systems ? null : foremanProfile?.model ?? null, mode: systems ? null : foremanProfile?.mode ?? null, runtime_state: projectedForeman?.foreman_runtime?.state, runtime_reason: projectedForeman?.foreman_runtime?.reason, runtime_provider: provider, profile: projectedForeman },
         platform_settings: systems ? undefined : readPlatformSettings(),
         trusted_foreman_image: systems ? undefined : trustedForemanImageProjection(),
         constitution: await constitutionProjection(storageRoot, store) });
@@ -4127,6 +4149,7 @@ function webLogVisibility(store: SqliteStore, principal: AuthPrincipal | undefin
 }
 
 function eventInWebScope(store: SqliteStore, event: Event, scope: WebReadScope): boolean {
+  if (event.type === "foreman.plan-mode.updated") return true;
   if (!scope.systemId && !scope.projectId) return true;
   if (isFactoryLinkEvent(event.type)) {
     const link = parseFactoryLink(event.data);
@@ -4198,6 +4221,7 @@ async function constitutionProjection(root: string, store?: SqliteStore) {
 }
 
 function scopedEventVisible(principal: AuthPrincipal, store: SqliteStore, event: Event): boolean {
+  if (event.type === "foreman.plan-mode.updated") return canMutate(principal, "foreman");
   if (!principal.scoped || principal.role === "admin") return true;
   if (isFactoryLinkEvent(event.type)) {
     const link = parseFactoryLink(event.data);
