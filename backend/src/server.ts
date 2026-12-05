@@ -1,3 +1,4 @@
+import { isExceptionEvent, isWebLogCategory, webLogCategoryMatches, type WebLogCategory } from "./web-log-category";
 import { thinkingCapabilities } from "./thinking-capabilities";
 import { pendingActions as selectPendingActions, secretRequestState } from "./pending-actions";
 import { ManagedBrowser } from "./managed-browser";
@@ -3135,7 +3136,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const direction = url.searchParams.get("direction") ?? "older";
       const category = url.searchParams.get("category") ?? "all";
       const cursor = token === null ? undefined : /^\d+$/.test(token) ? Number(token) : undefined;
-      if (limit === undefined || (token !== null && cursor === undefined) || direction !== "older" || !["all", "run", "foreman", "security"].includes(category)) {
+      if (limit === undefined || (token !== null && cursor === undefined) || direction !== "older" || !isWebLogCategory(category)) {
         return response({ code: "INVALID_CURSOR", message: "日志分页参数无效" }, 400);
       }
       const filter = webReadScope(url, principal, store);
@@ -3245,7 +3246,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         pendingActions: selectPendingActions(humanActionCards, secrets.map(secretRequestState)).count,
         routes: {
           running: { page: "compose", filter: "running" }, completed: { page: "assets" },
-          workareas: { page: "compose" }, exceptions: { page: "logs", filter: "security" },
+          workareas: { page: "compose" }, exceptions: { page: "logs", filter: "exception" },
         },
       };
       return response({ version: "backend-v1", connection: { state: "connected" }, status: { at: store.timestamp(), runs: Object.fromEntries(runs) },
@@ -4101,16 +4102,6 @@ function webLogs(store: SqliteStore, limit: number, since?: number, visible?: (e
     .map((event) => ({ id: event.id, seq: event.seq, cursor: String(event.seq), kind: event.type, at: event.createdAt, data: portableValue(event.data) }));
 }
 
-type WebLogCategory = "all" | "run" | "foreman" | "security";
-
-function webLogCategoryMatches(event: Event, category: WebLogCategory): boolean {
-  if (category === "all") return true;
-  const kind = event.type.toLowerCase();
-  if (category === "run") return kind.includes("run") || kind.includes("machine") || kind.includes("operator") || kind.includes("artifact");
-  if (category === "foreman") return kind.includes("foreman") || kind.includes("talk") || kind.includes("improvement");
-  return kind.includes("secret") || kind.includes("constitution") || kind.includes("human-action") || kind.includes("ingress");
-}
-
 function webLogPage(
   store: SqliteStore,
   limit: number,
@@ -4121,8 +4112,7 @@ function webLogPage(
   store.syncLegacyEvents();
   const items: Event[] = [];
   let cursor = before;
-  let hasOlder = false;
-  while (items.length < limit) {
+  while (items.length <= limit) {
     const batch = store.recentEvents(Math.max(limit, 100), cursor);
     if (!batch.length) break;
     const filtered = batch.filter((event) => webLogCategoryMatches(event, category) && (!visible || visible(event)));
@@ -4132,13 +4122,9 @@ function webLogPage(
   }
   const page = items.slice(-limit);
   const first = page[0];
-  if (first) {
-    const probe = store.recentEvents(1, first.seq);
-    hasOlder = probe.length > 0;
-  }
   return {
-    items: page.map((event) => ({ id: event.id, seq: event.seq, cursor: String(event.seq), kind: event.type, at: event.createdAt, data: portableValue(event.data) })),
-    olderCursor: hasOlder && first ? String(first.seq) : null,
+    items: page.map((event) => ({ id: event.id, exception: isExceptionEvent(event), seq: event.seq, cursor: String(event.seq), kind: event.type, at: event.createdAt, data: portableValue(event.data) })),
+    olderCursor: items.length > limit && first ? String(first.seq) : null,
     newerCursor: null,
   };
 }

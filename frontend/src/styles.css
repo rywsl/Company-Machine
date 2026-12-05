@@ -2816,6 +2816,13 @@ button:disabled {
   color: var(--faint);
   font: 9px var(--mono);
 }
+.log-row .log-reason, .log-context .log-reason {
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
 .log-context,
 .log-placeholder {
   min-height: 260px;

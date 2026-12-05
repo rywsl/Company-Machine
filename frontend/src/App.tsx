@@ -3360,6 +3360,21 @@ function AssetsPage({
   );
 }
 
+function exceptionDescription(log: EventRecord) {
+  const data = log.data ?? {};
+  const meta = data.metadata as Record<string, unknown> | undefined;
+  const source = log.kind.split(".")[0];
+  const titles: Record<string, string> = {
+    operator: "Operator 执行异常", machine: "Machine 执行异常", foreman: "厂长会话异常",
+    "business-run": "业务运行失败", run: "运行失败",
+  };
+  const title = log.kind === "operator.signal.created" ? "Operator 告警" : titles[source] ?? log.kind;
+  const details = [data.summary, data.error, data.reason, data.detail, meta?.message, meta?.error, data.message, data.businessReason]
+    .map((value) => display(value, "")).filter(Boolean);
+  if (typeof data.exitCode === "number" && data.exitCode !== 0) details.push(`退出码 ${data.exitCode}`);
+  return { title, reason: [...new Set(details)].join(" · ") || "事件未记录具体原因" };
+}
+
 function LogsPage({
   logs,
   active,
@@ -3373,9 +3388,9 @@ function LogsPage({
   onOpen: (item: EventRecord) => void;
   onAskForeman: (ref: ContextReference) => void;
   scope?: WebScope;
-  initialCategory?: "all" | "run" | "foreman" | "security";
+  initialCategory?: "all" | "run" | "foreman" | "security" | "exception";
 }): ReactElement {
-  const [category, setCategory] = useState<"all" | "run" | "foreman" | "security">(initialCategory);
+  const [category, setCategory] = useState<"all" | "run" | "foreman" | "security" | "exception">(initialCategory);
   const [pageData, setPageData] = useState<LogPageData>({ items: logs, olderCursor: null, newerCursor: null });
   const [history, setHistory] = useState<LogPageData[]>([]);
   const [pending, setPending] = useState(false);
@@ -3410,9 +3425,6 @@ function LogsPage({
 
   useEffect(() => {
     setPageData({ items: [], olderCursor: null, newerCursor: null });
-  }, [scope?.business_system_id, scope?.project_id]);
-
-  useEffect(() => {
     setHistory([]);
     loadPage();
     return () => pageRequest.current?.abort();
@@ -3443,7 +3455,7 @@ function LogsPage({
       </div>
       <div className="panel log-filter-bar">
         <div className="log-filters" role="tablist" aria-label="日志分类">
-          {([["all", "全部"], ["run", "运行与产物"], ["foreman", "厂长自治"], ["security", "安全与边界"]] as const).map(([value, label]) => <button key={value} type="button" className={`chip-button ${category === value ? "active" : ""}`} onClick={() => changeCategory(value)}>{label}</button>)}
+          {([["all", "全部"], ["run", "运行与产物"], ["foreman", "厂长自治"], ["security", "安全与边界"], ["exception", "异常"]] as const).map(([value, label]) => <button key={value} type="button" role="tab" aria-selected={category === value} className={`chip-button ${category === value ? "active" : ""}`} onClick={() => changeCategory(value)}>{label}</button>)}
         </div>
       </div>
       <div className="log-layout">
@@ -3452,17 +3464,18 @@ function LogsPage({
           {failed && <div className="context-note" role="status">读取失败，请重试。 <button type="button" className="text-button" onClick={() => { const request = lastRequest.current; loadPage(request.cursor, request.direction, request.record); }}>重试</button></div>}
           {pageLogs.length ? (
             pageLogs
-              .map((item, index) => (
-                <button className="log-row" key={item.id ?? index} onClick={() => onOpen(item)}>
+              .map((item, index) => {
+                const issue = item.exception ? exceptionDescription(item) : undefined;
+                return <button className="log-row" key={item.id ?? index} onClick={() => onOpen(item)}>
                   <time>{display(item.at, "").slice(11, 19)}</time>
-                  <span className={`signal ${statusTone(item.kind)}`} />
+                  <span className={`signal ${issue ? "bad" : statusTone(item.kind)}`} />
                   <span>
-                    <strong>{item.kind}</strong>
-                    <small>{item.id}</small>
+                    <strong>{issue?.title ?? item.kind}</strong>
+                    <small className={issue ? "log-reason" : undefined}>{issue?.reason ?? item.id}</small>
                   </span>
                   <b>›</b>
-                </button>
-              ))
+                </button>;
+              })
           ) : !pending && !failed ? (
             <EmptyState text="还没有事件记录。" />
           ) : null}
@@ -3472,7 +3485,7 @@ function LogsPage({
             {history.length > 0 && <button type="button" className="text-button" disabled={pending} onClick={returnLatest}>返回最新</button>}
           </nav>}
         </div>
-        {active ? (
+        {active && pageLogs.some((item) => item.id === active.id) ? (
           <LogContext log={active} onAskForeman={onAskForeman} />
         ) : (
           <div className="panel log-placeholder">
@@ -3515,6 +3528,7 @@ function LogContext({
           </div>
         </div>
       </div>
+      {log.exception === true && <p className="log-reason">{exceptionDescription(log).reason}</p>}
       <p>{log.id}</p>
       <div className="context-line">
         <span>时间</span>
@@ -4396,7 +4410,7 @@ export function App(): ReactElement {
   const [talk, setTalk] = useState<TalkMessage[]>([]);
   const [references, setReferences] = useState<ContextReference[]>([]);
   const [settingsSection, setSettingsSection] = useState<string>();
-  const [logCategory, setLogCategory] = useState<"all" | "run" | "foreman" | "security">("all");
+  const [logCategory, setLogCategory] = useState<"all" | "run" | "foreman" | "security" | "exception">("all");
   const [harnessConfigRole, setHarnessConfigRole] = useState<"operator" | "foreman" | null>(null);
   const [harnessConfigRuntime, setHarnessConfigRuntime] = useState("");
   const [activeAsset, setActiveAsset] = useState<AssetRecord | null>(null);
@@ -5021,10 +5035,14 @@ export function App(): ReactElement {
       navigate("compose");
       return;
     }
+    if (key === "exceptions") {
+      setLogCategory("exception");
+      navigate("logs");
+      return;
+    }
     const route = bootstrap?.dashboard?.routes?.[key];
     if (!route) {
-      if (key === "exceptions") { setLogCategory("security"); navigate("logs"); }
-      else navigate("compose");
+      navigate("compose");
       return;
     }
     if (route.filter === "run" || route.filter === "security" || route.filter === "foreman") setLogCategory(route.filter);
@@ -5306,7 +5324,7 @@ export function App(): ReactElement {
             }}
             onAskForeman={handleAskForeman}
             onRefresh={retry}
-            onOpenLogs={() => { setLogCategory("security"); navigate("logs"); }}
+            onOpenLogs={() => openDashboardRoute("exceptions")}
             onOpenRunning={() => openDashboardRoute("running")}
             onOpenCompleted={() => openDashboardRoute("completed")}
             onOpenWorkareas={() => openDashboardRoute("workareas")}
