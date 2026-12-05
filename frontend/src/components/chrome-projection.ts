@@ -8,7 +8,7 @@ export function displayChromeFrame(canvas: HTMLCanvasElement, ready: () => void,
       while (!closed && latest) {
         const frame=latest;
         latest=undefined;
-        const bitmap=await createImageBitmap(new Blob([frame.bytes],{type:"image/jpeg"}));
+        const bitmap=await createImageBitmap(new Blob([frame.bytes]));
         try {
           if (closed) return;
           if (canvas.width !== bitmap.width) canvas.width=bitmap.width;
