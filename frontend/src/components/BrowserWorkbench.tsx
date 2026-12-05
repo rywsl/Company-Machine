@@ -96,7 +96,6 @@ function BrowserViewport({path,act,onError,link,tab}:{path:string;act:ReturnType
   const viewport = useRef<HTMLDivElement>(null);
   const keyboard = useRef<HTMLTextAreaElement>(null);
   const image = useRef<HTMLCanvasElement>(null);
-  const extent = useRef({width:1,height:1});
   const [connected, setConnected] = useState(false);
   useEffect(() => {
     const box = viewport.current!;
@@ -109,16 +108,20 @@ function BrowserViewport({path,act,onError,link,tab}:{path:string;act:ReturnType
       key=next;
       painter?.close();
       if (!next) { link.hide(); return; }
-      painter=displayChromeFrame(image.current!,()=>{extent.current={width,height};setConnected(true);},onError);
+      painter=displayChromeFrame(image.current!,()=>setConnected(true),onError);
       link.display({account:tab.accountId,tab:tab.id,width,height,scale},painter.receive);
     };
     const resize=new ResizeObserver(connect);
     resize.observe(box);
+    const suspend=()=>{ key=""; painter?.close(); link.hide(); };
     document.addEventListener("visibilitychange",connect);
+    window.addEventListener("pagehide",suspend);
+    window.addEventListener("pageshow",connect);
     window.addEventListener("resize",connect);
     connect();
     return () => { resize.disconnect(); document.removeEventListener("visibilitychange",connect);
-      window.removeEventListener("resize",connect); painter?.close(); link.hide(); };
+      window.removeEventListener("resize",connect); window.removeEventListener("pagehide",suspend); window.removeEventListener("pageshow",connect);
+      painter?.close(); link.hide(); };
   },[link,tab.id,tab.accountId,onError]);
 
 
@@ -127,8 +130,8 @@ function BrowserViewport({path,act,onError,link,tab}:{path:string;act:ReturnType
   },[path,act]);
   const coords = (x:number,y:number) => {
     const box=image.current!.getBoundingClientRect();
-    return {x:Math.max(0, Math.min(box.width-1,x-box.left))*extent.current.width/box.width,
-      y:Math.max(0, Math.min(box.height-1,y-box.top))*extent.current.height/box.height};
+    return {normalized:true,x:Math.max(0,Math.min(box.width-1,x-box.left))/box.width,
+      y:Math.max(0,Math.min(box.height-1,y-box.top))/box.height};
   };
   const lastMove = useRef(0);
   const pointer = (event:PointerEvent<HTMLCanvasElement>,action:"down"|"move"|"up") => {
