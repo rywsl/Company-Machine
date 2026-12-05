@@ -32,9 +32,11 @@ export async function reapWebInstances(root: string, provider: () => ContainerPr
     if (dirname(directory) !== parent) continue;
     const record = join(directory,"owner.json");
     if (!existsSync(record)) continue;
-    const owner = JSON.parse(readFileSync(record,"utf8"));
+    let owner: {host?:unknown;provider?:unknown} | null;
+    try { owner = JSON.parse(readFileSync(record,"utf8")); }
+    catch { continue; }
     const engine = provider();
-    if (owner.host !== hostname() || owner.provider !== engine.name || !engine.removeWebInstance) continue;
+    if (!owner || owner.host !== hostname() || owner.provider !== engine.name || !engine.removeWebInstance) continue;
     await engine.removeWebInstance(nameFor(directory));
     await rm(directory,{recursive:true,force:true,maxRetries:4});
   }

@@ -178,6 +178,7 @@ Kiri 厂长验收必须在 Linux 进程中执行。验收前用 `MAO_CONTAINER_R
 | `backend/tests/business-package.test.ts` | 业务包 CLI 跨目录移交、平台隔离清单、字节闭包校验、生产导入失败后的 blob 回滚、未来保护 envelope 拒绝和已知密钥拒绝 |
 | `backend/tests/business-bundle.test.ts` | 多生产单元选择性 ZIP bundle、共享 CAS 去重、成员文档闭包校验和跨主机 ID 重映射 |
 | `backend/tests/external-archive.test.ts` | 使用冻结 Registry 声明的外部资源、脱敏与 CAS 摘要绑定、恢复与目标资源重绑 |
+| `backend/tests/machine-postgres.test.ts` | 拒绝越界 PostgreSQL 连接，覆盖封存与撤销。设置 `MAO_TEST_MACHINE_POSTGRES_DSN` 后另验真实 PostgreSQL 事务、Git 与数据库跨工厂归档、迁移后写入及再次迁移。 |
 | `backend/tests/archive-review.test.ts` | 业务指定 Operator 的审查配置、与输入摘要绑定的脱敏、CAS 附件闭包、不可审查内容排除和篡改校验 |
 | `backend/tests/machine-development.test.ts` | Machine Git 分支、签出、并发提交保留、发布与回滚审批、PostgreSQL 版本兼容声明、跨工厂业务包恢复及授权重置 |
 | `backend/tests/authored-machine.test.ts` | Bun Machine 固定源码快照、共享状态并发写入、防止过期工位提交、调用回执幂等和 Bundle 导入后两个无项目 Operator 通过邮箱客户端共享状态。设置 `MAO_TEST_AUTHORED_MACHINE_PODMAN=1` 让导入回归使用真实 Podman 容器执行 TS 入口 |

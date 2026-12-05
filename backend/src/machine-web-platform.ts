@@ -41,6 +41,7 @@ export class MachineWebPlatform {
   private recovery?: Promise<void>;
   private tail: Promise<void> = Promise.resolve();
   private closing = false;
+  private staleCleanup?: Promise<void>;
   private closed?: Promise<void>;
 
   constructor(private readonly options: Options) {
@@ -187,7 +188,11 @@ export class MachineWebPlatform {
   }
 
   async attach(port: number) {
-    await reapWebInstances(this.options.root,this.options.provider);
+    // A stopped engine can leave old candidates behind. The management
+    // listener and its settings must remain available while cleanup is retried.
+    this.staleCleanup ??= reapWebInstances(this.options.root,this.options.provider).catch(() => {
+      this.staleCleanup = undefined;
+    });
     const unlock = await this.lock();
     try {
       this.managementPort = port;
@@ -323,7 +328,7 @@ export class MachineWebPlatform {
   private async shutdown() {
     this.closing = true;
     this.gateway.close();
-    await Promise.allSettled([this.recovery, this.tail,...this.preparations.values()]);
+    await Promise.allSettled([this.recovery, this.staleCleanup, this.tail,...this.preparations.values()]);
     this.gateway.close();
     await Promise.allSettled([...this.cleanups.keys(),...[...this.running.values()].map(item => item.instance.close())]);
     this.running.clear();

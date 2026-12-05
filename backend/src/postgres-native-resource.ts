@@ -2,7 +2,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { open } from "node:fs/promises";
 import { join } from "node:path";
 import { inspectPortableFile } from "./business-package";
-import { resourceObject, resourceSetting, type ResourceObject, type ResourcePart, type ReviewRecord } from "./external-resource-types";
+import { inlineResourceConnection, resourceObject, resourceSetting, type ResourceObject, type ResourcePart, type ReviewRecord } from "./external-resource-types";
 import { BunPostgresStateProvider } from "./storage-bun-sql";
 import { canonicalJson } from "./legacy/foundation";
 
@@ -17,7 +17,7 @@ export function nativePostgresScope(config: ResourceObject): Scope | undefined {
 }
 
 function nativeSettings(config: ResourceObject, scope: Scope) {
-  const dsn = resourceSetting(config.dsnEnv);
+  const dsn = inlineResourceConnection(config)?.dsn ?? resourceSetting(config.dsnEnv);
   const url = new URL(dsn);
   if (!["postgres:", "postgresql:"].includes(url.protocol) || !url.hostname || !url.pathname.slice(1) || url.hash) {
     throw new Error("invalid PostgreSQL native resource connection");
@@ -84,10 +84,14 @@ async function copyOutput(child: ToolProcess, path: string): Promise<void> {
 
 const statisticsSql = "SELECT n.nspname||'.'||c.relname||':'||c.relkind::text AS entry FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind IN ('r','p','S','v','m','f') AND n.nspname NOT IN ('pg_catalog','information_schema','mao_archive_control') AND n.nspname NOT LIKE 'pg_%' AND (?::text IS NULL OR n.nspname=?) ORDER BY 1";
 
-function sign(manifest: NativeManifest, dumpDigest: string, keyEnv: unknown): string {
-  const key = Buffer.from(resourceSetting(keyEnv), "base64");
+function sign(manifest: NativeManifest, dumpDigest: string, signingKey: string): string {
+  const key = Buffer.from(signingKey, "base64");
   if (key.length < 32) throw new Error("PostgreSQL native archive signing key must be at least 32 bytes");
   return createHmac("sha256", key).update(canonicalJson({ manifest, dumpDigest })).digest("hex");
+}
+
+function nativeSigningKey(config: ResourceObject): string | undefined {
+  return inlineResourceConnection(config)?.signingKey ?? (config.signingKeyEnv === undefined ? undefined : resourceSetting(config.signingKeyEnv));
 }
 
 export async function captureNativePostgres(
@@ -107,7 +111,8 @@ export async function captureNativePostgres(
     await copyOutput(run([...args, "--format=custom", "--no-owner", "--no-acl", "--no-tablespaces", "--no-security-labels", "--exclude-schema=mao_archive_control",
       ...(schema ? ["--schema=" + schema] : [])], { env }), path);
     const description = join(stage, "postgresql-native.json");
-    const signature = config.signingKeyEnv === undefined ? undefined : sign(manifest, (await inspectPortableFile(path)).digest, config.signingKeyEnv);
+    const signingKey = nativeSigningKey(config);
+    const signature = signingKey && sign(manifest, (await inspectPortableFile(path)).digest, signingKey);
     await Bun.write(description, JSON.stringify({ ...manifest, ...(signature ? { signature } : {}) }, null, 2));
     return [{ key: "postgresql-native.json", path: description }, { key: "postgresql.dump", path }];
   } finally { await db.close(); }
@@ -128,9 +133,10 @@ export async function restoreNativePostgres(
     const manifest: NativeManifest = { format: raw.format, scope, schema: schema ?? null, entries: raw.entries };
     // Native archives contain executable DDL. A local trust pin or the
     // source's authenticated receipt is required before using pg_restore.
+    const signingKey = nativeSigningKey(config);
     const authorized = config.trustedDumpDigest === actual.digest || (
-      config.signingKeyEnv !== undefined && typeof raw.signature === "string" && /^[a-f0-9]{64}$/.test(raw.signature)
-      && timingSafeEqual(Buffer.from(raw.signature, "hex"), Buffer.from(sign(manifest, actual.digest, config.signingKeyEnv), "hex"))
+      signingKey !== undefined && typeof raw.signature === "string" && /^[a-f0-9]{64}$/.test(raw.signature)
+      && timingSafeEqual(Buffer.from(raw.signature, "hex"), Buffer.from(sign(manifest, actual.digest, signingKey), "hex"))
     );
     if (!authorized) throw new Error("PostgreSQL native archive trust binding is missing");
     const lock = schema ?? "database";

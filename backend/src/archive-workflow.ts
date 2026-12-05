@@ -117,6 +117,7 @@ function archiveInstallationRow(store: AsyncBusinessStore, id: string) {
 
 function installedResourceBindings(row: InstallationRow): InstalledResourceBindings {
   return {
+    installationId: row.installation_id,
     sourceSystemId: row.source_system_id,
     resources: validateExternalResources(JSON.parse(row.resources)),
     results: JSON.parse(row.results) as ResourceRestoreResult[],
