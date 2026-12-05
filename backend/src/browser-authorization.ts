@@ -296,12 +296,12 @@ export class BrowserAuthorizations {
         }
         if (spec.mode !== "web" && row.tab_id) {
           const initiation = await this.privateData(row.id);
-          if (initiation) await this.chrome.openTab(spec.accountId,initiation.startUrl,row.tab_id);
+          if (initiation) await this.chrome.openTab(spec.accountId,initiation.startUrl,row.tab_id,true);
         }
         if (spec.mode === "web" && spec.match) {
           const tabs = await this.linkedTabs(spec.accountId,row.tab_id);
           for (const tab of tabs.reverse()) {
-            await this.chrome.openTab(spec.accountId,undefined,tab.id);
+            await this.chrome.openTab(spec.accountId,undefined,tab.id,true);
             if ((await this.chrome.observe(spec.accountId,tab.id,spec.match)).matches) {
               await db.query("UPDATE browser_authorizations SET status='verified',tab_id=? WHERE id=? AND status='pending'").run(tab.id,row.id);
               break;

@@ -1,6 +1,6 @@
 import { pendingActions as selectPendingActions, secretRequestState } from "./pending-actions";
 import { ManagedBrowser } from "./managed-browser";
-import { BrowserWorkbench, browserCallbackPath } from "./browser-workbench";
+import { BrowserWorkbench, browserCallbackPath, signedInBrowserAccounts } from "./browser-workbench";
 import { browserMailboxInbox } from "./foreman-mailbox";
 import { webStaticResponse } from "./web-static";
 import { readRunWorkLog, workLogBefore } from "./run-work-log";
@@ -1105,7 +1105,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     if (url.pathname.startsWith("/api/") && !publicIngress && !trustedMailbox && (!principal || !authorizedRequest(request))) return response({ code: "AUTH_REQUIRED", message: "需要本地身份或 Bearer token" }, 401);
     if (/^\/api\/v1\/factory\/resources(?:\/(?:resolve|bind|revoke))?$/.test(url.pathname)) {
       if (!trustedMailbox && principal?.role !== "admin") return response({ code: "FORBIDDEN_ROLE" }, 403);
-      return businessResourceRoutes(request, { store, browserAccounts: () => managedBrowser.accounts(), secretProvider: storage.secret.kind, readSecret: (ref) => storage.secret.get(ref), dispatch: dispatchOperatorRun, ...foremanMailboxResourceScope(request) });
+      return businessResourceRoutes(request, { store, browserAccounts: () => signedInBrowserAccounts(store,managedBrowser), secretProvider: storage.secret.kind, readSecret: (ref) => storage.secret.get(ref), dispatch: dispatchOperatorRun, ...foremanMailboxResourceScope(request) });
     }
     const deploymentSecretDenied = (ref: string) => (foremanMailboxRequests.has(request) || (principal?.scoped && principal.role !== "admin"))
       && isDeploymentVaultReference(ref, storage.secret.kind)

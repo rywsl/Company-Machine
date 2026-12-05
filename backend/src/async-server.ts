@@ -2,7 +2,7 @@ import { pendingActions as selectPendingActions, secretRequestState } from "./pe
 import { repositoryReference } from "./project-sources";
 import { authoredProjectSourceFormat, authoredProjectSourceReceipt, captureAuthoredProjectSource, checkoutAuthoredProjectSource, type AuthoredProjectSnapshot } from "./authored-project-source";
 import { ManagedBrowser } from "./managed-browser";
-import { BrowserWorkbench, browserCallbackPath } from "./browser-workbench";
+import { BrowserWorkbench, browserCallbackPath, signedInBrowserAccounts } from "./browser-workbench";
 import { browserMailboxInbox } from "./foreman-mailbox";
 import { webStaticResponse } from "./web-static";
 import { existsSync, lstatSync, readFileSync } from "node:fs";
@@ -726,7 +726,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (/^\/api\/async\/factory\/resources(?:\/(?:resolve|bind|revoke))?$/.test(url.pathname)) {
           if (!mailboxRequest && principal?.role !== "admin") return response({ code: "FORBIDDEN_ROLE" }, 403);
           return businessResourceRoutes(request, {
-            browserAccounts: () => managedBrowser.accounts(),
+            browserAccounts: () => signedInBrowserAccounts(business,managedBrowser),
             store: business, secretProvider: storage.secret.kind, readSecret: (ref) => storage.secret.get(ref), ...foremanMailboxResourceScope(request),
             dispatch: (runId) => {
               const onDispatch = () => dispatch("operator", runId, baseStore, dispatchers);
