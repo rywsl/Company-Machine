@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { installChrome } from "../src/chrome-install";
+import { installChrome, chromeArchiveUrl, chromeDownloadBase, domesticChromeDownloadBase, officialChromeDownloadBase } from "../src/chrome-install";
 import { pause } from "../src/chrome-session";
 import { SharedProjection } from "../src/browser-projection";
 import { WorkbenchSockets, WorkbenchViewer, type ViewerSocket } from "../src/browser-socket";
@@ -13,6 +13,7 @@ import { FakeClock } from "../src/legacy/foundation";
 import type { BrowserAuthorizations } from "../src/browser-authorization";
 import { ManagedBrowser } from "../src/managed-browser";
 import { browserAddress } from "../src/managed-browser-page";
+import { chromeFullVersion, defaultChromeMajor, locateChrome, pinnedChromeMajor } from "../src/chrome-locate";
 
 test("managed Chrome starts disabled and saves distinct named accounts", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-browser-state-"));
@@ -49,6 +50,47 @@ test("an existing Chrome installation can be reused offline without reporting do
     expect(progress).toEqual([]);
   } finally {
     rmSync(root, {recursive:true, force:true});
+  }
+});
+
+test("Chrome downloads use a domestic or international mirror based on region", async () => {
+  const previousCountry = process.env.MAO_GEOIP_COUNTRY;
+  const previousMirror = process.env.MAO_CHROME_DOWNLOAD_MIRROR;
+  try {
+    process.env.MAO_GEOIP_COUNTRY = "CN";
+    delete process.env.MAO_CHROME_DOWNLOAD_MIRROR;
+    expect(await chromeDownloadBase()).toBe(domesticChromeDownloadBase);
+    expect(chromeArchiveUrl(domesticChromeDownloadBase, "158.0.8127.107", "win64"))
+      .toBe("https://cdn.npmmirror.com/binaries/chrome-for-testing/158.0.8127.107/win64/chrome-win64.zip");
+    process.env.MAO_GEOIP_COUNTRY = "US";
+    expect(await chromeDownloadBase()).toBe(officialChromeDownloadBase);
+    process.env.MAO_CHROME_DOWNLOAD_MIRROR = "https://mirror.example/chrome/";
+    expect(await chromeDownloadBase()).toBe("https://mirror.example/chrome");
+    process.env.MAO_CHROME_DOWNLOAD_MIRROR = "file:///tmp/chrome";
+    await expect(chromeDownloadBase()).rejects.toMatchObject({ code: "BROWSER_DOWNLOAD_MIRROR_INVALID" });
+  } finally {
+    if (previousCountry === undefined) delete process.env.MAO_GEOIP_COUNTRY;
+    else process.env.MAO_GEOIP_COUNTRY = previousCountry;
+    if (previousMirror === undefined) delete process.env.MAO_CHROME_DOWNLOAD_MIRROR;
+    else process.env.MAO_CHROME_DOWNLOAD_MIRROR = previousMirror;
+  }
+});
+
+test("normal Chrome is located from configuration and pinned to one major version", () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-chrome-locate-"));
+  const executable = join(root, "chrome.exe");
+  try {
+    writeFileSync(executable, "");
+    expect(locateChrome(executable)).toBe(executable);
+    expect(() => locateChrome(join(root, "missing.exe"))).toThrow();
+    expect(pinnedChromeMajor("158")).toBe(158);
+    expect(pinnedChromeMajor("")).toBe(defaultChromeMajor);
+    expect(() => pinnedChromeMajor("158.0")).toThrow();
+    expect(chromeFullVersion("Chrome/158.0.8127.107", 158)).toBe("158.0.8127.107");
+    expect(chromeFullVersion("HeadlessChrome/158.0.8127.107", 158)).toBe("158.0.8127.107");
+    expect(() => chromeFullVersion("Chrome/159.0.0.0", 158)).toThrow();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });
 
@@ -483,6 +525,98 @@ if (installedChrome && existsSync(installedChrome)) {
     } finally {
       await browser.close();
       site.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("real Chrome reports a normal headed fingerprint from the configured version", { timeout: 45_000 }, async () => {
+    const root = mkdtempSync(join(tmpdir(), "mao-browser-fingerprint-"));
+    const site = Bun.serve({
+      port: 0, hostname: "127.0.0.1",
+      fetch(request) {
+        if (new URL(request.url).pathname !== "/fingerprint") return new Response("missing", { status: 404 });
+        return html(`<title>fingerprint</title><pre id="fp"></pre><script>
+          const fp={
+            ua:navigator.userAgent, webdriver:navigator.webdriver, plugins:navigator.plugins.length,
+            screen:{width:screen.width,height:screen.height,availWidth:screen.availWidth,availHeight:screen.availHeight},
+            outer:{width:outerWidth,height:outerHeight}, inner:{width:innerWidth,height:innerHeight},
+            chromeType:typeof window.chrome
+          };
+          document.getElementById("fp").textContent=JSON.stringify(fp);
+        </script>`);
+      },
+    });
+    const origin = site.url.origin;
+    const browser = new ManagedBrowser({ root, executable: installedChrome, allowLoopback: true });
+    try {
+      await enable(browser);
+      const account = browser.createAccount({ name: "fingerprint" });
+      const tab = await browser.openTab(account.id, origin + "/fingerprint", "fingerprint-tab");
+      const lease = await browser.claim(account.id, tab.id, { kind: "agent", id: "fingerprint", origins: [origin] });
+      await browser.perform(account.id, tab.id, lease.token, { type: "waitFor", selector: "#fp" });
+      const text = (await browser.perform(account.id, tab.id, lease.token, { type: "read", selector: "#fp" })).text ?? "";
+      const fp = JSON.parse(text) as {
+        ua: string; webdriver: boolean; plugins: number;
+        screen: { width: number; height: number }; outer: { width: number; height: number }; inner: { width: number; height: number };
+        chromeType: string;
+      };
+      const version = browser.status().version!;
+      const major = Number.parseInt(version.split(".")[0], 10);
+      const expectedRelease = major >= 110 ? major + ".0.0.0" : version;
+      expect(fp.webdriver).toBe(false);
+      expect(fp.ua).not.toContain("Headless");
+      expect(fp.ua).toContain("Chrome/" + expectedRelease);
+      expect(fp.screen.width).toBeGreaterThanOrEqual(fp.outer.width);
+      expect(fp.screen.height).toBeGreaterThanOrEqual(fp.outer.height);
+      expect(fp.outer.width).toBeGreaterThanOrEqual(fp.inner.width);
+      expect(fp.outer.height).toBeGreaterThanOrEqual(fp.inner.height);
+      expect(fp.inner.width).toBeGreaterThan(0);
+      expect(fp.inner.height).toBeGreaterThan(0);
+      expect(fp.plugins).toBeGreaterThan(0);
+      expect(fp.chromeType).toBe("object");
+    } finally {
+      await browser.close();
+      site.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
+
+if (process.env.MAO_TEST_ZHIHU === "1") {
+  test("real Chrome opens the Zhihu question page as normal content", { timeout: 120_000 }, async () => {
+    const root = mkdtempSync(join(tmpdir(), "mao-browser-zhihu-"));
+    const browser = new ManagedBrowser({
+      root, allowLoopback: true,
+      ...(installedChrome ? { executable: installedChrome } : {}),
+    });
+    try {
+      await enable(browser);
+      const account = browser.createAccount({ name: "zhihu-compat" });
+      const tab = await browser.openTab(account.id, "about:blank", "zhihu-compat");
+      await browser.capture(account.id, tab.id, { width: 800, height: 450, scale: 2 });
+      const lease = await browser.claim(account.id, tab.id, { kind: "human", id: "zhihu-compat" }, true);
+      await browser.perform(account.id, tab.id, lease.token, {
+        type: "navigate", url: "https://www.zhihu.com/question/2111377470825787462",
+      });
+      let title = "";
+      const deadline = Date.now() + 30_000;
+      while (Date.now() < deadline) {
+        const observed = await browser.observe(account.id, tab.id);
+        title = observed.title;
+        if (title.includes("知乎")) break;
+        await pause(250);
+      }
+      await pause(1_000);
+      const body = (await browser.perform(account.id, tab.id, lease.token, { type: "read", selector: "body" })).text ?? "";
+      const shot = await browser.capture(account.id, tab.id, { width: 1280, height: 800, scale: 1 });
+      await Bun.write(join(import.meta.dir, "..", "..", "output", "zhihu-compat.png"), shot.bytes);
+      expect(title.length).toBeGreaterThan(20);
+      expect(title).toContain("知乎");
+      expect(body).not.toContain("请求存在异常");
+      expect(body).not.toContain("\"code\":40362");
+      expect(["关注者", "写回答", "关注问题"].some(marker => body.includes(marker))).toBe(true);
+    } finally {
+      await browser.close();
       rmSync(root, { recursive: true, force: true });
     }
   });

@@ -11,7 +11,8 @@ import { businessResourceSignal, completeBrowserResource } from "../src/business
 import { WorkbenchSockets, type ViewerSocket } from "../src/browser-socket";
 import { SqliteStore } from "../src/db";
 import { FakeClock } from "../src/legacy/foundation";
-import type { BrowserCondition, BrowserTab, ManagedBrowser } from "../src/managed-browser";
+import type { BrowserCondition, BrowserTab } from "../src/managed-browser";
+import { ManagedBrowser } from "../src/managed-browser";
 import type { ChromeDialogType } from "../src/chrome-session";
 import type { SecretProvider } from "../src/providers";
 import { createApp } from "../src/server";
@@ -759,3 +760,68 @@ for (const matched of [false,true]) test(`admin confirms a live business tab ${m
     f.store.close();
   }
 });
+
+if (process.env.MAO_TEST_CHROME) {
+  test("real Chrome confirms a web authorization after a full-page login redirect and a delayed marker", { timeout: 60_000 }, async () => {
+    const root = mkdtempSync(join(tmpdir(), "mao-browser-cross-page-"));
+    const store = new SqliteStore(":memory:", ":memory:");
+    const values = new Map<string, string>();
+    const vault: SecretProvider = {
+      kind: "local", status: () => ({ kind: "local", available: true, mode: "local" }),
+      async put(ref, value) { values.set(ref, value); },
+      async get(ref) { return values.get(ref); },
+      async has(ref) { return values.has(ref); },
+      async delete(ref) { return values.delete(ref); },
+    };
+    const site = Bun.serve({
+      port: 0, hostname: "127.0.0.1",
+      fetch(request) {
+        const path = new URL(request.url).pathname;
+        if (path === "/login") return new Response(
+          '<title>登录</title><p id="login">login</p><script>setTimeout(() => location.href = "/account", 700)</script>',
+          { headers: { "content-type": "text/html; charset=utf-8" } },
+        );
+        if (path === "/account") return new Response(
+          '<title>账号</title><p id="account">加载中</p><script>setTimeout(() => { document.getElementById("account").textContent = "Warehouse East" }, 900)</script>',
+          { headers: { "content-type": "text/html; charset=utf-8" } },
+        );
+        return new Response("missing", { status: 404 });
+      },
+    });
+    const origin = site.url.origin;
+    const project = store.createIntake({ name: "Cross page authorization", skip_default_units: true });
+    const browser = new ManagedBrowser({ root, executable: process.env.MAO_TEST_CHROME, allowLoopback: true });
+    let auth: BrowserAuthorizations | undefined;
+    try {
+      browser.setEnabled(true);
+      const ready = Date.now() + 20_000;
+      while (["starting", "installing"].includes(browser.status().state) && Date.now() < ready) {
+        await new Promise<void>(resolve => setTimeout(resolve, 50));
+      }
+      expect(browser.status()).toMatchObject({ enabled: true, state: "ready" });
+      const account = browser.createAccount({ name: "web-auth" });
+      auth = new BrowserAuthorizations(store, browser, vault, async () => undefined, { localTest: true });
+      const spec = loginSpec({
+        projectId: project.id, accountId: account.id, signalId: "real-signal", name: "REAL_TOKEN", mode: "web",
+        entry: origin + "/login",
+        match: { origin, pathPrefix: "/account", selector: "#account", text: "Warehouse East" },
+      }, origin + "/callback", true);
+      const ticket = await auth.start(spec);
+      const deadline = Date.now() + 25_000;
+      let status = "";
+      while (Date.now() < deadline) {
+        status = (await auth.find(ticket.id))?.status ?? "";
+        if (status === "applied") break;
+        await new Promise<void>(resolve => setTimeout(resolve, 100));
+      }
+      expect(status).toBe("applied");
+      expect(store.listHumanActionCards().find(card => card.id === ticket.cardId)?.status).toBe("applied");
+    } finally {
+      await auth?.close();
+      await browser.close();
+      store.close();
+      site.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+}

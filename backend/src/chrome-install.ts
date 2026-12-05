@@ -2,10 +2,13 @@ import { createHash } from "node:crypto";
 import { mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { userInfo } from "node:os";
 import { join } from "node:path";
+import { detectGeoIpCountry } from "../runtime/dockerhub-mirror";
 import { FactoryError } from "./legacy/errors";
 import { randomUuid } from "./legacy/foundation";
 
 const catalog = "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json";
+export const officialChromeDownloadBase = "https://storage.googleapis.com/chrome-for-testing-public";
+export const domesticChromeDownloadBase = "https://cdn.npmmirror.com/binaries/chrome-for-testing";
 const maxArchive = 640 * 1024 * 1024;
 
 type ChromePackage = { version: string; platform: string; executable: string };
@@ -16,6 +19,26 @@ export function chromeCacheDirectory(): string {
   const base = process.platform === "win32" ? process.env.LOCALAPPDATA || join(home, "AppData", "Local")
     : process.platform === "darwin" ? join(home, "Library", "Caches") : process.env.XDG_CACHE_HOME || join(home, ".cache");
   return join(base, "machine-agent-org", "chrome-for-testing");
+}
+
+function validDownloadBase(value: string): string {
+  let url: URL;
+  try { url = new URL(value); } catch { throw new FactoryError("BROWSER_DOWNLOAD_MIRROR_INVALID", "Chrome 下载镜像地址无效"); }
+  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+    throw new FactoryError("BROWSER_DOWNLOAD_MIRROR_INVALID", "Chrome 下载镜像地址无效");
+  }
+  return url.href.replace(/\/+$/, "");
+}
+
+export async function chromeDownloadBase(): Promise<string> {
+  const configured = process.env.MAO_CHROME_DOWNLOAD_MIRROR?.trim();
+  if (configured) return validDownloadBase(configured);
+  const country = await detectGeoIpCountry({ timeoutMs: 2_500 });
+  return country === "CN" ? domesticChromeDownloadBase : officialChromeDownloadBase;
+}
+
+export function chromeArchiveUrl(base: string, version: string, platform: string): string {
+  return `${validDownloadBase(base)}/${version}/${platform}/chrome-${platform}.zip`;
 }
 
 function chromePackage(): Omit<ChromePackage, "version"> {
@@ -47,24 +70,37 @@ export async function installedChrome(root: string): Promise<ChromeInstall | und
 
 async function resolvePackage(signal: AbortSignal): Promise<ChromePackage & { url: string }> {
   const target = chromePackage();
-  const response = await fetch(catalog, { redirect: "error", signal });
-  if (!response.ok) throw new FactoryError("BROWSER_CATALOG_UNAVAILABLE", "无法获取 Chrome 下载目录");
-  const stable = (await response.json() as any)?.channels?.Stable;
-  if (!chromeVersion(stable?.version) || !Array.isArray(stable?.downloads?.chrome)) {
-    throw new FactoryError("BROWSER_CATALOG_INVALID", "Chrome 下载目录格式无效");
+  const pinned = process.env.MAO_CHROME_CFT_VERSION?.trim();
+  let version: string;
+  let catalogDownloads: any[] | undefined;
+  if (pinned) {
+    if (!chromeVersion(pinned)) throw new FactoryError("BROWSER_CATALOG_INVALID", "MAO_CHROME_CFT_VERSION 不是有效的 Chrome 版本");
+    version = pinned;
+  } else {
+    const response = await fetch(catalog, { redirect: "error", signal });
+    if (!response.ok) throw new FactoryError("BROWSER_CATALOG_UNAVAILABLE", "无法获取 Chrome 下载目录");
+    const stable = (await response.json() as any)?.channels?.Stable;
+    if (!chromeVersion(stable?.version) || !Array.isArray(stable?.downloads?.chrome)) {
+      throw new FactoryError("BROWSER_CATALOG_INVALID", "Chrome 下载目录格式无效");
+    }
+    version = stable.version;
+    catalogDownloads = stable.downloads.chrome;
   }
-  const url = `https://storage.googleapis.com/chrome-for-testing-public/${stable.version}/${target.platform}/chrome-${target.platform}.zip`;
-  if (!stable.downloads.chrome.some((entry: any) => entry?.platform === target.platform && entry?.url === url)) {
+  if (catalogDownloads && !catalogDownloads.some((entry: any) => entry?.platform === target.platform)) {
     throw new FactoryError("BROWSER_PLATFORM_UNSUPPORTED", "当前宿主平台没有可用的 Chrome for Testing");
   }
-  return { ...target, version: stable.version, url };
+  const base = await chromeDownloadBase();
+  return { ...target, version, url: chromeArchiveUrl(base, version, target.platform) };
 }
 
 async function downloadChrome(url: string, path: string, signal: AbortSignal, progress: (value: number) => void) {
   const response = await fetch(url, { redirect: "error", signal });
   if (!response.ok || !response.body) throw new FactoryError("BROWSER_DOWNLOAD_FAILED", "Chrome 下载失败");
   const length = Number(response.headers.get("content-length"));
-  const expected = response.headers.get("x-goog-hash")?.split(",").map(part => part.trim()).find(part => part.startsWith("md5="))?.slice(4);
+  const goog = response.headers.get("x-goog-hash")?.split(",").map(part => part.trim()).find(part => part.startsWith("md5="))?.slice(4);
+  const contentMd5 = response.headers.get("content-md5")?.trim();
+  const etag = response.headers.get("etag")?.trim().replace(/^"|"$/g, "");
+  const expected = goog ?? contentMd5 ?? (etag && /^[a-f0-9]{32}$/i.test(etag) ? Buffer.from(etag, "hex").toString("base64") : undefined);
   if (!Number.isSafeInteger(length) || length < 1 || length > maxArchive || !expected || !/^[A-Za-z0-9+/]{22}==$/.test(expected)) {
     throw new FactoryError("BROWSER_DOWNLOAD_INTEGRITY", "Chrome 下载未提供可核验的完整性信息");
   }

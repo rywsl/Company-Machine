@@ -46,6 +46,15 @@ curl --fail http://127.0.0.1:3000/readyz
 
 `mao-control-plane.Containerfile` remains available for building a portable Web image. Running the full control plane inside a container requires an explicit host-path mapping design for Podman and local project mounts. The service unit above is the production path for the complete business workflow.
 
+## Browser runtime
+
+The built-in browser prefers an installed, pinned **Google Chrome** and never downloads a browser at process startup. Downloads happen only after an administrator enables the built-in browser feature and no usable installation exists.
+
+- Set `MAO_CHROME_EXECUTABLE` to a fixed Google Chrome binary in the image or a bind-mounted host installation, and `MAO_CHROME_MAJOR` to the expected major version (default `158`). The control plane validates the actual version and reports a clear error when it differs.
+- Without a configured installation, the existing installer downloads Chrome for Testing and keeps the install progress in the browser settings. The GeoIP lookup selects `https://cdn.npmmirror.com/binaries/chrome-for-testing` for mainland China and `https://storage.googleapis.com/chrome-for-testing-public` elsewhere. Override with `MAO_CHROME_DOWNLOAD_MIRROR`; pin a version with `MAO_CHROME_CFT_VERSION`, or force the region with `MAO_GEOIP_COUNTRY`.
+- `rebrowser-puppeteer-core` is a browser-control dependency only; it does not download a browser. The browser host runs on Bun, not Node.
+- Headed Chrome needs a desktop display and is the mode used for the normal-browser fingerprint. Containers without a display fall back to headless Chrome so the workbench, login observation and web Machines keep working; use a display or Xvfb when the headed acceptance is required.
+
 ## Registry rollout continuation
 
 Enable the timer on one host per factory, where `factory governance tick` can already use the configured Registry, state database and blob storage. Run it as the same user as the control plane. The timer uses the deployed `FACTORY_ROOT` and reads its Registry location from `factory.json`. SQLite uses `FACTORY_ROOT/factory.db`. PostgreSQL and MySQL use the existing governance CLI database clients and the connection configuration in `control-plane.env`.

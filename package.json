@@ -22,5 +22,8 @@
   },
   "workspaces": [
     "frontend"
-  ]
+  ],
+  "dependencies": {
+    "rebrowser-puppeteer-core": "25.16.0"
+  }
 }

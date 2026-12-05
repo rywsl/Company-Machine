@@ -3,6 +3,7 @@ import { SharedProjection, type FrameConsumer, type Viewport } from "./browser-p
 import type { VisualSource } from "./browser-vision";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { chromeFullVersion, defaultChromeMajor, locateChrome, pinnedChromeMajor } from "./chrome-locate";
 import { chromeCacheDirectory, installedChrome, installChrome } from "./chrome-install";
 import { ChromeSession, type ChromeDialogType, type ChromeTarget } from "./chrome-session";
 import { browserInput, browserPageAction, checkOrigin, browserAddress, type BrowserAction, type BrowserActionResult, type BrowserCondition, type BrowserInput } from "./managed-browser-page";
@@ -33,7 +34,6 @@ type BrowserOptions = {
   onChanged?: (status: BrowserStatus) => void;
   allowLoopback?: boolean;
   clock?: Clock;
-  nativeDesktop?: boolean;
 };
 
 const objectId = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
@@ -85,10 +85,11 @@ export class ManagedBrowser {
   private readonly privateProjections = new Map<string, { authorizationId: string; owners: Set<string>; viewport?: Viewport }>();
   private readonly nativeHandoffs = new Map<string, string>();
   private readonly authorizationProfiles = new Set<string>();
-  private desktopAvailable?: boolean;
   private readonly projections = new Map<string, SharedProjection>();
   private readonly actions = new Map<string, Promise<unknown>>();
   private stopping?: Promise<void>;
+  private chromeMajor = defaultChromeMajor;
+  private desktopAvailable?: boolean;
   private readonly registry: string;
   private readonly records: Account[];
   private readonly clock: Clock;
@@ -150,28 +151,42 @@ export class ManagedBrowser {
         await previous;
         await stopped;
         controller.signal.throwIfAborted();
-        let version = "custom";
-        let executable = this.options.executable;
-        if (!executable) {
-          // Older releases installed next to the account profiles. Keep using that copy in place.
-          const installed = await installedChrome(join(this.options.root, "runtime")) ?? await installChrome(chromeCacheDirectory(), controller.signal, progress => {
-            if (!controller.signal.aborted) this.update({ enabled: true, state: "installing", progress });
-          });
-          executable = installed.executable;
-          version = installed.version;
+        let executable = this.options.executable ?? process.env.MAO_CHROME_EXECUTABLE;
+        let pinnedMajor: number;
+        if (executable) {
+          pinnedMajor = pinnedChromeMajor();
+        } else {
+          try {
+            executable = locateChrome();
+            pinnedMajor = pinnedChromeMajor();
+          } catch (error) {
+            if (!(error instanceof FactoryError) || error.code !== "BROWSER_CHROME_MISSING") throw error;
+            const installed = await installedChrome(join(this.options.root, "runtime"))
+              ?? await installChrome(chromeCacheDirectory(), controller.signal, progress => {
+                if (!controller.signal.aborted) this.update({ enabled: true, state: "installing", progress });
+              });
+            executable = installed.executable;
+            pinnedMajor = Number.parseInt(installed.version.split(".")[0], 10);
+          }
         }
         controller.signal.throwIfAborted();
         if (this.state.state === "installing") this.update({ enabled: true, state: "starting" });
         this.executable = executable;
-        const probe = await ChromeSession.start(executable, join(this.options.root, "probe"), this.clock);
+        this.chromeMajor = pinnedMajor;
+        const native = this.desktopAvailable ??= ChromeSession.desktopAvailable();
+        const probeDirectory = join(this.options.root, "probe");
+        const probeFor = (headed: boolean) => ChromeSession.start(executable, probeDirectory, this.clock, {
+          native: headed, pinnedMajor,
+        });
+        const probe = await probeFor(native).catch(error => {
+          if (!native) throw error;
+          this.desktopAvailable = false;
+          return probeFor(false);
+        });
         try {
-          const browser = await probe.send<{ product: string }>("Browser.getVersion");
-          const testedVersion = browser.product.match(/^(?:Chrome|HeadlessChrome)\/([\d.]+)$/)?.[1];
-          if (!testedVersion || (version !== "custom" && version !== testedVersion)) {
-            throw new FactoryError("BROWSER_VERSION_MISMATCH", "Chrome 可执行程序版本与安装记录不一致");
-          }
+          const version = chromeFullVersion(probe.version, pinnedMajor);
           controller.signal.throwIfAborted();
-          this.update({ enabled: true, state: "ready", version: testedVersion });
+          this.update({ enabled: true, state: "ready", version });
         } finally {
           await probe.close();
         }
@@ -245,7 +260,7 @@ export class ManagedBrowser {
   private async profile(account: Account): Promise<RunningAccount> {
     if (!this.state.enabled) throw featureDisabled();
     const executable = this.executable;
-    if (this.state.state !== "ready" || !executable) throw new FactoryError("BROWSER_NOT_READY", "Chrome 正在安装或尚未就绪");
+    if (this.state.state !== "ready" || !executable) throw new FactoryError("BROWSER_NOT_READY", "Chrome 尚未就绪");
     let pending = this.profiles.get(account.id);
     if (pending) {
       const live = await pending;
@@ -255,14 +270,16 @@ export class ManagedBrowser {
     }
     const directory = createHash("sha256").update(account.id).digest("hex");
     const directoryPath = join(this.options.root, "profiles", directory);
-    const authorized = this.authorizationProfiles.has(account.id);
-    if (authorized) this.desktopAvailable ??= this.options.nativeDesktop === true && ChromeSession.desktopAvailable();
-    const native = authorized && this.desktopAvailable === true;
-    const start = () => ChromeSession.start(executable, directoryPath, this.clock, native).catch(error => {
+    const native = this.desktopAvailable ??= ChromeSession.desktopAvailable();
+    const start = () => ChromeSession.start(executable, directoryPath, this.clock, {
+      native, pinnedMajor: this.chromeMajor,
+    }).catch(error => {
       // A GUI session can disappear between detection and launch. Keep the ordinary workbench available.
       if (!native) throw error;
       this.desktopAvailable = false;
-      return ChromeSession.start(executable, directoryPath, this.clock);
+      return ChromeSession.start(executable, directoryPath, this.clock, {
+        native: false, pinnedMajor: this.chromeMajor,
+      });
     });
     pending = start().then(async chrome => {
       const tabs = new Map<string, LiveTab>();
@@ -380,9 +397,7 @@ export class ManagedBrowser {
       const target = existing && (await running.chrome.targets(id)).find(item => item.targetId === existing.targetId);
       if (slot && target) return this.publicTab(slot, target);
       const start = address ?? slot?.url ?? "about:blank";
-      const { targetId } = await running.chrome.send<{ targetId: string }>("Target.createTarget", {
-        url: start, ...(running.chrome.native ? { background: true } : {}),
-      });
+      const { targetId } = await running.chrome.send<{ targetId: string }>("Target.createTarget", { url: start });
       running.tabs.set(id, { targetId });
       if (!slot) {
         slot = { id, url: publicAddress(start), ...(authorization && { openerId: authorization.openerId }) };
@@ -591,7 +606,7 @@ export class ManagedBrowser {
     if (this.state.state !== "ready" || !this.authorizationProfiles.has(accountId)) return false;
     const running = await this.profiles.get(accountId)?.catch(() => undefined);
     if (running?.chrome.alive) return running.chrome.native;
-    this.desktopAvailable ??= this.options.nativeDesktop === true && ChromeSession.desktopAvailable();
+    this.desktopAvailable ??= ChromeSession.desktopAvailable();
     return this.desktopAvailable;
   }
 
@@ -743,7 +758,7 @@ export class ManagedBrowser {
         viewport = privateView.viewport;
       }
       const target=await this.viewportTarget(accountId,tabId,viewport,true);
-      if (viewport && !target.chrome.native && !this.projections.has(key)) await target.chrome.send("Page.bringToFront",{},target.sessionId);
+      if (viewport && !this.projections.has(key)) await target.chrome.send("Page.bringToFront",{},target.sessionId);
       signal.throwIfAborted();
       this.checkProjectionAccess(accountId,tabId,owner);
       let projection=this.projections.get(key);
