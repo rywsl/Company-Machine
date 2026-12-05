@@ -1331,7 +1331,7 @@ function HarnessConfigPanel({
               </option>
             ))}
           </select>
-          <small className="field-hint">选择后沿用已保存的服务地址和凭据，可直接调整模型与思考强度。</small>
+          <small className="field-hint">选择后沿用已保存的服务地址和凭据，可直接调整模型与效果。</small>
         </label>
       )}
       {profiles.length > 0 && (
@@ -1504,8 +1504,8 @@ function HarnessConfigPanel({
           )}
           <div className="config-grid">
             {Boolean(thinkingOptions?.length) && <label className="config-field">
-              <span title="控制底层 Harness 的思考强度。可用值取决于 Harness。">思考强度</span>
-              <select title="控制底层 Harness 的思考强度" value={effort} onChange={(event) => update("thinking_effort", event.target.value)}>
+              <span title="控制底层 Harness 的效果。可用值取决于 Harness。">效果</span>
+              <select title="控制底层 Harness 的效果" value={effort} onChange={(event) => update("thinking_effort", event.target.value)}>
                 <option value="">模型默认</option>
                 {thinkingOptions?.map((item) => (
                   <option key={item} value={item}>{thinkingLabel(item)}</option>

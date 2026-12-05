@@ -354,7 +354,7 @@ Web App 不新增 Factory 或 Workarea 数据表。后端适配层从当前 Epoc
 - `GET /api/v1/projects/<project-id>/artifacts/<artifact-id>/files/<sha256>` 通过项目与记录的文件授权返回下载。资产界面展示文件名和已授权下载入口。
 - `GET/POST /api/v1/business-systems/<id>/graph` 读取或接收外部 Foreman 维护的 产线 快照。写入时节点标识唯一。带有节点类型的活动图必须引用当前业务系统的 Operator 或 Machine，声明的节点类型必须与基础单元一致，边必须引用图中存在的节点且不能形成自环，图必须无环。未带节点类型的历史快照可以继续使用 `operator` 和 `machine` 两个兼容别名，服务端会映射到当前基础单元，其他未知节点和边端点拒绝写入。
 
-Operator 详情把生效的 Harness 与模型和共享连接配置分别呈现。运行在领用单元时解析绑定，并记录官方 Harness ID 和生效的模型 ID。官方 CLI 接收模型参数。Claude Code 通过官方 `--effort` 和 `--max-budget-usd` 接收已声明的思考强度和单轮预算，Codex 通过官方 `-c model_reasoning_effort=...` 接收思考强度。ACP 使用 `session/new` 或 `session/load` 返回的配置选项，在 `session/prompt` 前按官方声明设置 `model`、思考强度、上下文窗口、最大轮数和单轮预算，未声明的能力不发送，要求强制配置时返回明确能力错误。Kimi Code 通过 `--model MODEL acp` 接收模型，Pi 通过 `--model MODEL` 接收模型，Qwen Code 通过 `--model MODEL` 接收模型。无法使用明确绑定的模型时，执行会报告原因。
+Operator 详情把生效的 Harness 与模型和共享连接配置分别呈现。运行在领用单元时解析绑定，并记录官方 Harness ID 和生效的模型 ID。官方 CLI 接收模型参数。Claude Code 通过官方 `--effort` 和 `--max-budget-usd` 接收已声明的效果和单轮预算，Codex 通过官方 `-c model_reasoning_effort=...` 接收效果。ACP 使用 `session/new` 或 `session/load` 返回的配置选项，在 `session/prompt` 前按官方声明设置 `model`、效果、上下文窗口、最大轮数和单轮预算，未声明的能力不发送，要求强制配置时返回明确能力错误。Kimi Code 通过 `--model MODEL acp` 接收模型，Pi 通过 `--model MODEL` 接收模型，Qwen Code 通过 `--model MODEL` 接收模型。无法使用明确绑定的模型时，执行会报告原因。
 - `POST /api/v1/talk` 写入人的意图，`POST /api/v1/talk/reply` 接收外部 Foreman 的回复。没有厂长 profile 时返回 `waiting_foreman`，可信容器 profile 尚未配置 digest 镜像时返回 `waiting_foreman_runtime`，两种状态都保留可恢复的 `queued` 轮次，不能把未启动的业务报告为 `accepted`。
 - 厂长对话打开时定位到最新消息，历史时间线异步加载或流式回复增长时继续贴底。用户上滚查看历史期间保留阅读位置，回到底部后恢复跟随。回复中的连续工具调用和邮箱操作分组展示，历史轮次默认收起，当前响应轮次默认展开，均可手动切换。`GET /api/web/foreman/timeline` 按可访问的轮次和事件游标返回时间线，生产单元对话沿用原轮次的业务范围读取历史回复。
 - scoped Foreman 的对话写入必须带 `business_system_id` 或 `project_id`，邮箱操作和 SSE 事件按该业务上下文过滤。全局对话读取保留给管理员。
@@ -447,7 +447,7 @@ Operator 完成时，SQLite 在同一个事务里保存运行输出、用状态�
 
 配置厂长或 Operator 时，首屏只要求接口类型、`Base URL`、项目资源中的 `API key` 和 `Model`。接口类型支持 OpenAI Compatible、Anthropic Compatible 和 Gemini Compatible。模型目录由对应接口的 `/v1/models` 或 `/v1beta/models` 自动同步，Harness 由接口类型和模型 ID 自动匹配。每个字段都提供已保存配置的可选项。选择已保存项只引用其保险箱引用或脱敏值，页面和 API 永远不返回 API key 明文。Harness 适配器、运行时、镜像和连接方式由平台自动准备，页面不能要求用户填写 CLI 参数或内部协议细节。
 
-运行参数归入“设置”的高级配置。`image`、`network` 和 `mode` 由厂长与 Operator 共用。对话轮数和上下文压缩交给底层 Harness，旧 `max_turns` 字段只用于兼容读取。`thinking_effort` 与 `context` 必须按 Harness profile 分别保存和读取，允许每个 Agent 根据任务选择适配值。页面应使用可读标签、中文说明和悬浮提示显示这些值，不把高级参数堆叠在基础连接表单中。思考强度默认由模型决定。上下文窗口以 tokens 计，Foreman 默认 500000，Operator 默认 256000。
+运行参数归入“设置”的高级配置。`image`、`network` 和 `mode` 由厂长与 Operator 共用。对话轮数和上下文压缩交给底层 Harness，旧 `max_turns` 字段只用于兼容读取。`thinking_effort` 与 `context` 必须按 Harness profile 分别保存和读取，允许每个 Agent 根据任务选择适配值。页面应使用可读标签、中文说明和悬浮提示显示这些值，不把高级参数堆叠在基础连接表单中。效果默认由模型决定。上下文窗口以 tokens 计，Foreman 默认 500000，Operator 默认 256000。
 
 Foreman profile 的 `execution_mode` 默认为 `trusted_container`。平台自动探测并启动 Windows 或 Linux 容器运行时，首次使用时本地构建 digest 固定的官方 Harness 镜像并创建容器。镜像或运行时准备失败时，bootstrap 和对话轮次分别报告 `waiting_configuration` 或 `blocked_environment`，消息保持可恢复的 `queued` 状态，业务结果不能标记为已应用。显式选择 `native_host` 才允许使用本机官方 Harness。可信容器以 root、bridge 和项目独立工作区运行，前端显示自动准备阶段和阻塞原因，容器内工具安装细节不作为用户配置项。
 
@@ -473,7 +473,7 @@ Foreman 未配置时使用 `waiting_foreman`，页面显示配置入口和已等
 - Intake 创建的项目会进入 BusinessSystem 图并通过事件流刷新
 - Foreman 回复可以通过外部 Harness 回写同一 talk 线程
 - Harness 基础配置只要求 Base URL、API key 和 Model，并为每个字段提供已保存配置的可选项，页面不显示 API key 明文
-- Foreman 与 Operator 共享容器和会话等运行参数，`thinking_effort` 与 `context` 按各自 profile 独立配置，未指定思考强度时采用所选模型默认值。详见[模型映射](../thinking-capabilities.md)
+- Foreman 与 Operator 共享容器和会话等运行参数，`thinking_effort` 与 `context` 按各自 profile 独立配置，未指定效果时采用所选模型默认值。详见[模型映射](../thinking-capabilities.md)
 - Foreman 对话在页面显示入队、处理、等待、完成或失败状态及持续时间，刷新或 SSE 重连后计时连续
 - 官方 Harness 退出会进入带原因的失败终态，页面不会无限显示处理中
 - 带镜像的 Operator 启动前会等待运行时 readiness，运行时不可用时不启动 Harness。镜像内声明的官方 ACP 能力不依赖宿主 PATH
