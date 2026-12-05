@@ -1,10 +1,10 @@
-import { canonicalJson } from "./legacy/foundation";
+import { canonicalBytes, canonicalJson, digestBytes } from "./legacy/foundation";
 
 type Json = Record<string, unknown>;
 type Sensitivity = "non-sensitive" | "unknown" | "sensitive";
 export type ArchiveNode = {
   id: string; kind: string; label: string; sensitivity: Sensitivity;
-  digest?: string; version?: string; capturedAt?: string; required?: boolean;
+  selector?: string; digest?: string; version?: string; capturedAt?: string; required?: boolean;
   dependsOn?: string[]; status?: string; children?: ArchiveNode[];
 };
 export type ArchiveInventory = { format: "mao.archive-inventory/1"; tree: ArchiveNode };
@@ -58,18 +58,20 @@ export function createArchiveInventory(documents: readonly Json[]): ArchiveInven
     const system = object(doc.system);
     const base = "system/" + encodeURIComponent(String(system.id ?? index));
     const review = rows(object(doc.archiveReview).receipts);
-    const platform = review.find(r => r.resourceId === "platform");
-    const own = grade(platform?.sensitivity);
+    const ratings = new Map(review.map(item => [item.resourceId, item]));
+    const branch = (field: string, id?: unknown) => "platform/" + field + (id === undefined ? "" : "/" + digestBytes(canonicalBytes(id)).slice(7));
+    const rating = (field: string, id?: unknown) => grade(ratings.get(branch(field, id))?.sensitivity);
+    const own = rating("system");
     const fileNodes = (parent: string, value: unknown): ArchiveNode[] => references(value).map(digest => ({
-      id: parent + "/" + digest, kind: "file", label: digest, digest, sensitivity: grades.get(digest) ?? "unknown",
+      id: parent + "/" + digest, kind: "file", label: digest, digest, selector: base + "/platform/files/" + digest.slice(7), sensitivity: grades.get(digest) ?? "unknown",
     }));
     const projects = rows(doc.projects).map(project => {
       const id = base + "/project/" + encodeURIComponent(String(project.id));
       const records = rows(doc.records).filter(r => r.projectId === project.id).map(record => {
         const path = id + "/record/" + encodeURIComponent(String(record.id));
-        return group(path, "record", String(record.title ?? record.summary ?? record.kind ?? record.id), own, fileNodes(path,record));
+        return { ...group(path, "record", String(record.title ?? record.summary ?? record.kind ?? record.id), rating("records", record.id), fileNodes(path, record)), selector: base + "/" + branch("records", record.id) };
       });
-      return group(id, "project", String(project.name ?? project.id), own, [...records,...fileNodes(id,project)]);
+      return { ...group(id, "project", String(project.name ?? project.id), rating("projects", project.id), [...records, ...fileNodes(id, project)]), selector: base + "/" + branch("projects", project.id) };
     });
     const resources = rows(doc.externalResources).map(res => {
       const id = base + "/resource/" + encodeURIComponent(String(res.id));
@@ -79,15 +81,30 @@ export function createArchiveInventory(documents: readonly Json[]): ArchiveInven
       }));
       if (typeof res.version === "string") node.version = res.version;
       if (typeof res.snapshotAt === "string") node.capturedAt = res.snapshotAt;
+      node.selector = base + "/external/" + String(res.id);
       node.required = res.required !== false;
       if (typeof res.status === "string") node.status = res.status;
       if (Array.isArray(res.dependsOn)) node.dependsOn = res.dependsOn.map(String);
       return node;
     });
-    const { projects: _projects, records: _records, externalResources: _resources, ...other } = doc;
-    const children = [...projects, ...resources, ...fileNodes(base,other)];
-    if (doc.continuity) children.push(group(base + "/continuity","continuity","运营进度",own,[]));
+    const children = [...projects, ...resources];
+    const labels: Record<string, string> = { continuity: "运营进度", registry: "工厂 Registry", units: "生产单元", graph: "工艺图", conversions: "物料转换", runs: "运行历史", ingress: "接入路由", deliveryWebhooks: "交付订阅" };
+    for (const [field, label] of Object.entries(labels)) {
+      const content = doc[field];
+      if (content === undefined) continue;
+      const path = base + "/" + field;
+      if (Array.isArray(content)) {
+        const entries = rows(content).map((item, position) => {
+          const id = path + "/" + encodeURIComponent(String(item.id ?? position));
+          return group(id, field, String(item.name ?? item.kind ?? item.id ?? position), rating(field, item.id), fileNodes(id, item));
+        });
+        children.push(group(path, field, label, "non-sensitive", entries));
+      } else children.push(group(path, field, label, rating(field), fileNodes(path, content)));
+    }
+    // Metadata on the business system itself may reference files.
+    children.push(...fileNodes(base, system));
     const node = group(base,"business_system",String(system.name ?? system.id ?? index),own,children);
+    node.selector = base + "/platform";
     if (typeof doc.exportedAt === "string") node.capturedAt = doc.exportedAt;
     return node;
   });

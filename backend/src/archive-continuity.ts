@@ -1,3 +1,4 @@
+import { capturePublications } from "./archive-publications";
 import { factoryLinkProblem, type FactoryLink } from "./factory-links";
 import { sanitizePortableValue } from "./portable-sanitizer";
 import type { AsyncStateDatabase, StateDatabase } from "./state-database";
@@ -27,7 +28,7 @@ export async function captureArchiveContinuity(db: AsyncStateDatabase, systemId:
   const states = await db.query<StateRow>(machineStates).all(systemId);
   const ingressReceipts = await db.query(ingressHistory).all(systemId);
   const links = await db.query<{target_system_id: string}>("SELECT target_system_id FROM factory_links WHERE source_system_id=? ORDER BY target_system_id").all(systemId);
-  return { machineStates: portableStates(states, secrets), ingressReceipts: sanitizePortableValue(ingressReceipts, secrets), linkedSystems: links.map(row => row.target_system_id) };
+  return { publications: await capturePublications(db, systemId, secrets), machineStates: portableStates(states, secrets), ingressReceipts: sanitizePortableValue(ingressReceipts, secrets), linkedSystems: links.map(row => row.target_system_id) };
 }
 
 function rows(value: unknown): Json[] {

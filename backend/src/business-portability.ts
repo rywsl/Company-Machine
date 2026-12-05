@@ -210,6 +210,7 @@ export function importBusinessSystem(store: SqliteStore, document: Json, validat
   if (document.schema !== SCHEMA || typeof sourceSystem?.name !== "string" || !sourceSystem.name.trim()) {
     throw new Error("business system document schema or name is invalid");
   }
+  if (Array.isArray(document.externalResources) && document.externalResources.length) throw new Error("use the archive importer to restore external business resources");
   const sourceName = sourceSystem.name;
   const sourceGraph = document.graph === undefined ? object(sourceSystem.metadata)?.graph : document.graph;
   if (sourceGraph !== undefined) {

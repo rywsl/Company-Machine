@@ -1,3 +1,4 @@
+import { recoveredPublication } from "../archive-publications";
 import { asyncTableColumns, type AsyncStateDatabase } from "../state-database";
 import { insertIgnore } from "../sql";
 import { receiptIdentityDigest } from "./connectors";
@@ -137,6 +138,8 @@ export class AsyncReceiptRepository {
     const stationName = station.replace(/^Station:/, "").replace(/@[^@]+$/, "");
     const digest = receiptIdentityDigest(stationName, key);
     return this.db.transaction(async (db) => {
+      const recovered = runId && await recoveredPublication(db, runId, digest);
+      if (recovered) return { kind: "duplicate", receipt: recovered };
       const at = utcIso(this.clock.now());
       const id = this.ids?.new("rc") ?? randomUuid();
       const claimed = await db.query(insertIgnore(db.dialect ?? "sqlite", "async_receipt_claims", ["digest", "receipt_id"], ["digest"])).run(digest, id);

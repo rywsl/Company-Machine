@@ -1,3 +1,5 @@
+import { restorePublications } from "./archive-publications";
+import { missingArchiveBindings, recordArchiveInstallation, type ArchiveInstallation } from "./archive-workflow";
 import { captureArchiveContinuity, restoreArchiveStates, restoreIngressReceipts } from "./archive-continuity";
 import { existsSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
@@ -296,7 +298,7 @@ export async function exportAsyncBusinessSystem(
 export async function importAsyncBusinessSystem(
   store: AsyncBusinessStore,
   document: Json,
-  options: { blobSizes?: ReadonlyMap<string, number>; validateGraph?: (graph: unknown) => string | undefined; transaction?: AsyncStateDatabase; appendEvent?: boolean; registryRoot?: string; requireAcceptance?: boolean } = {},
+  options: { blobSizes?: ReadonlyMap<string, number>; validateGraph?: (graph: unknown) => string | undefined; transaction?: AsyncStateDatabase; appendEvent?: boolean; registryRoot?: string; requireAcceptance?: boolean; archiveInstallation?: ArchiveInstallation } = {},
 ): Promise<{ id: string; name: string }> {
   validatePortableBusinessDocument(document, options.validateGraph);
   const source = object(document.system);
@@ -323,6 +325,7 @@ export async function importAsyncBusinessSystem(
   const projectIds = new Map<string, string>();
   const sourceIds = new Map<string, { projectId: string; sourceId: string }>();
   const legacySourceIds = new Map<string, string>();
+  if (Array.isArray(document.externalResources) && document.externalResources.length && !options.archiveInstallation) throw new Error("restore external archive resources before installing the business system");
   const unitIds = new Map<string, string>();
   const recordIds = new Map<string, string>();
   const conversionIds = new Map<string, string>();
@@ -444,6 +447,8 @@ export async function importAsyncBusinessSystem(
     const machines = new Map(unitRows.filter(({unit}) => unit.kind === "machine").map(({unit,id}) => [String(unit.id), id]));
     await restoreArchiveStates(database, object(document.continuity)?.machineStates, machines);
     await importPortableConnectors(database, store, document, systemId, projectIds, now);
+    await restorePublications(database, systemId, object(document.continuity)?.publications);
+    await recordArchiveInstallation(database, systemId, options.archiveInstallation);
     if (options.appendEvent !== false) await store.appendEventInTransaction(database, "business.system.imported", { businessSystemId: systemId, sourceSchema: schema });
   };
   if (options.transaction) await importRows(options.transaction);
@@ -487,6 +492,8 @@ export async function acceptAsyncBusinessSystem(
   const state = object(system.metadata.portability);
   if (state?.state === "accepted") return state;
   if (state?.state !== "needs_acceptance") throw new Error("business system does not have a pending package acceptance");
+  const required = await missingArchiveBindings(store, id);
+  if (required.length) throw new Error("buyer archive resources must be bound: " + required.join(", "));
   const previous = await store.findPackageAcceptanceRun(id, bindings.run_key);
   if (previous && previous.status !== "completed") return pendingPackageAcceptance(previous);
   if (!previous && !bindings.run_key) return pendingPackageAcceptance();
