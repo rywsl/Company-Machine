@@ -1,0 +1,136 @@
+import { expect, test } from "bun:test";
+import { mkdtempSync } from "node:fs";
+import { mkdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { machineBaseImage } from "../runtime/machine-service-ports";
+import { createApp, startServer } from "../src/server";
+import { createAsyncApp } from "../src/async-server";
+import { FakeClock } from "../src/legacy/foundation";
+import type { MachineDevelopmentRecord, MachineScope } from "../src/machine-development";
+
+test("management settings and development requests use the same scoped control plane for both stores", {timeout:30_000}, async () => {
+  const root = mkdtempSync(join(tmpdir(),"mao-web-management-"));
+  const sync = createApp({storageRoot:root, dbPath:":memory:",legacyPath:":memory:",dispatchWork:false});
+  const async = createAsyncApp({root,env:{MAO_STORAGE_MODE:"local", MAO_SQLITE_DSN:"sqlite://:memory:"}, dispatchers:{}});
+  try {
+    for (const [app, system] of [
+      [sync, sync.store.createBusinessSystem({name:"Web apps"})],
+      [async, await (await async.store).createBusinessSystem({name:"Async web apps"})],
+    ] as const) {
+      const url = "http://localhost/api/v1/business-systems/" + system.id + "/machine-development";
+      const create = await app.fetch(new Request(url,{method:"POST",body:JSON.stringify({
+        op:"machine.dev.create",args:{name:"Order review",systemId:"different-system"},
+      })}));
+      expect(create.status).toBe(200);
+      const record = await create.json() as MachineDevelopmentRecord;
+      expect(record.businessSystemId).toBe(system.id);
+      const settings = await app.fetch(new Request("http://localhost/api/v1/machine-web/settings"));
+      expect(await settings.json()).toMatchObject({sharedPort:null,items:[{machineId:record.machineId,addresses:[]}]});
+    }
+  } finally {
+    await Promise.all([sync.shutdown(),async.shutdown()]);
+    await rm(root,{recursive:true,force:true,maxRetries:5});
+  }
+});
+
+test("startup keeps approved paths reserved and management accessible when the shared port is occupied", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-gateway-recovery-"));
+  const occupied = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("occupied") });
+  const port = occupied.port;
+  const clock = new FakeClock();
+  const options = { storageRoot: root, dbPath: join(root, "state.db"), legacyPath: join(root, "legacy.db"), dispatchWork: false, clock };
+  const seed = createApp(options);
+  let restarted: ReturnType<typeof startServer> | undefined;
+  try {
+    const system = seed.store.createBusinessSystem({ name: "Web recovery" });
+    const actor = { role: "foreman" as const, id: "foreman-recovery", businessSystemId: system.id };
+    const development = seed.machineWeb.development;
+    const machine = await development.execute("machine.dev.create", { systemId: system.id, name: "Orders" }, actor) as MachineDevelopmentRecord;
+    const args = { systemId: system.id, machineId: machine.machineId };
+    const request = await development.execute("machine.dev.request", {
+      ...args, scope: { path: "/orders", onManagementPort: true, access: "machine", publishers: [] }, reason: "Orders app",
+    }, actor) as MachineDevelopmentRecord;
+    await development.execute("machine.dev.decide", {
+      ...args, requestId: request.state.pending!.id, decision: "approve", reason: "Open orders",
+    }, actor);
+    seed.store.setPlatformRecord("machine_web_gateway", { sharedPort: port });
+    await seed.shutdown();
+
+    restarted = startServer({ ...options, hostname: "127.0.0.1", port: 0 });
+    const settingsUrl = new URL("/api/v1/machine-web/settings", restarted.server.url);
+    const before = await fetch(settingsUrl).then(response => response.json());
+    expect(before.sharedPort).toBe(port);
+    expect(before.sharedPortError).toContain(String(port));
+    expect((await fetch(new URL("/orders/data", restarted.server.url))).status).toBe(503);
+    expect(await fetch("http://127.0.0.1:" + port + "/orders").then(response => response.text())).toBe("occupied");
+
+    await occupied.stop(true);
+    await restarted.machineWeb.reconcile();
+    expect(await fetch(settingsUrl).then(response => response.json())).toHaveProperty("sharedPortError");
+    clock.advance(5);
+    await restarted.machineWeb.reconcile();
+    expect(await fetch(settingsUrl).then(response => response.json())).not.toHaveProperty("sharedPortError");
+    expect((await fetch("http://127.0.0.1:" + port + "/orders")).status).toBe(503);
+
+    const disabled = await fetch(settingsUrl, { method: "PATCH", body: JSON.stringify({ sharedPort: null }) });
+    expect(await disabled.json()).toMatchObject({ sharedPort: null, items: [{ serving: false }] });
+    expect((await fetch(new URL("/orders/data", restarted.server.url))).status).toBe(503);
+  } finally {
+    void occupied.stop(true);
+    await Promise.all([seed.shutdown(), restarted?.shutdown()]);
+    await rm(root, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+if (process.env.MAO_TEST_WEB_RUNTIME === "1") test("published OCI revisions survive process restarts and failed candidates preserve the old application", {timeout:240_000}, async () => {
+  const root = mkdtempSync(join(tmpdir(),"mao-web-release-"));
+  const workspace = {root:join(root,"workspace"),container:false};
+  const source = join(workspace.root,"orders");
+  const options = {storageRoot:root,dbPath:join(root,"business.db"),legacyPath:join(root,"legacy.db"),port:0,dispatchWork:false};
+  let app = startServer(options);
+  try {
+    const systemId = app.store.createBusinessSystem({name:"Local OCI verification"}).id;
+    const actor = {role:"foreman" as const,id:"web-foreman",businessSystemId:systemId};
+    const created = await app.machineWeb.development.execute("machine.dev.create",{systemId,name:"Orders"},actor) as MachineDevelopmentRecord;
+    const dispatch = (op:string, args: Record<string, unknown>) =>
+      app.machineWeb.development.execute("machine.dev." + op,{systemId,machineId:created.machineId,...args},actor,workspace);
+    const scope: MachineScope = {path:"/orders",onManagementPort:true,access:"machine",publishers:[]};
+    const ask = await dispatch("request",{scope,reason:"Open the local orders app"}) as MachineDevelopmentRecord;
+    await dispatch("decide",{requestId:ask.state.pending!.id,decision:"approve",reason:"Approved for the orders app"});
+    await mkdir(source,{recursive:true});
+    await writeFile(join(source,"Containerfile"),"FROM " + machineBaseImage + "\nWORKDIR /service\nCOPY app.ts /service/app.ts\nCMD [\"bun\",\"run\",\"app.ts\"]\n");
+    await writeFile(join(source,"machine.web.json"),JSON.stringify({internalPort:3444,healthPath:"/ready",containerfile:"Containerfile"}));
+    const commit = async (label:string, expectedHead:string|null, healthy = true) => {
+      await writeFile(join(source,"app.ts"), 'Bun.serve({port:Number(process.env.PORT),fetch:r=>new URL(r.url).pathname==="/ready"?new Response(null,{status:'
+        + (healthy ? 200 : 503) + '}):Response.json({version:' + JSON.stringify(label) + '})});');
+      const result = await dispatch("commit",{workspaceDir:"orders",expectedHead,branch:"main",message:label}) as {commit:string};
+      return result.commit;
+    };
+    const read = () => fetch(new URL("/orders/data",app.server.url),{headers:{accept:"application/json"}}).then(r => r.json());
+    const first = await commit("v1",null);
+    const released = await dispatch("publish",{commit:first}) as MachineDevelopmentRecord;
+    expect(await read()).toEqual({version:"v1"});
+    const second = await commit("v2",first);
+    await dispatch("publish",{commit:second});
+    expect(await read()).toEqual({version:"v2"});
+    const failed = await commit("bad",second,false);
+    await expect(dispatch("publish",{commit:failed})).rejects.toHaveProperty("code","MACHINE_HEALTH_FAILED");
+    expect(await read()).toEqual({version:"v2"});
+    await app.shutdown();
+    app = startServer(options);
+    for (let attempt = 0; attempt < 240; attempt++) {
+      const response = await fetch(new URL("/orders/data", app.server.url));
+      if (response.ok) { await response.body?.cancel(); break; }
+      expect(response.status).toBe(503);
+      await response.body?.cancel();
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+    expect(await read()).toEqual({version:"v2"});
+    await dispatch("rollback",{releaseId:released.state.active!.id});
+    expect(await read()).toEqual({version:"v1"});
+  } finally {
+    await app.shutdown();
+    await rm(root,{recursive:true,force:true,maxRetries:5});
+  }
+});

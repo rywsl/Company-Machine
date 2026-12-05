@@ -3679,6 +3679,30 @@ button:disabled {
   margin-top: 18px;
   padding: 22px 24px;
 }
+.machine-gateway-listener,
+.machine-gateway-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px;
+}
+.machine-gateway-listener .config-field { width: min(15rem, 100%); }
+.machine-gateway-listener .primary-button,
+.machine-gateway-actions .primary-button { width: auto; margin-top: 0; }
+.machine-gateway-list { margin-top: 18px; }
+.machine-gateway-machine > summary > .status-badge { margin-left: 8px; }
+.machine-gateway-live { display: grid; gap: 7px; margin: 12px 0; font-size: 12px; }
+.machine-gateway-live > div { display: grid; grid-template-columns: minmax(8rem, max-content) 1fr; gap: 8px; }
+.machine-gateway-live dt { color: var(--muted); }
+.machine-gateway-live dd { display: grid; gap: 3px; margin: 0; overflow-wrap: anywhere; }
+.machine-gateway-live a { color: var(--blue, var(--ink)); }
+.machine-gateway-approval { padding: 10px 12px; margin: 8px 0; border: 1px solid var(--line-soft); border-radius: 8px; }
+.machine-gateway-approval p { margin: 4px 0 0; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.machine-gateway-check { display: flex; align-items: center; gap: 8px; margin-top: 12px; font-size: 12px; }
+.machine-gateway-check input { width: auto; margin: 0; accent-color: var(--blue); }
+.machine-gateway-actions { margin-top: 10px; }
+.machine-gateway-decision { margin-top: 14px; border-top: 1px solid var(--line-soft); }
+.machine-gateway-token { width: min(24rem, 100%); }
 .appearance-settings-card {
   margin-bottom: 18px;
 }

@@ -5,25 +5,40 @@ declare module "node:dns/promises" {
 declare module "node:net" {
   export interface Socket {
     destroyed: boolean;
-    destroy(): this;
+    destroy(error?: Error): this;
     end(data?: string | Uint8Array): this;
     write(data: string | Uint8Array): boolean;
     pipe<T extends Socket>(destination: T): T;
+    setTimeout(timeout: number, listener?: () => void): this;
+    pause(): this;
+    resume(): this;
+    removeListener(event: "data", listener: (data: Uint8Array) => void): this;
     once(event: "connect" | "close", listener: () => void): this;
     once(event: "error", listener: (error: Error) => void): this;
+    once(event: "data", listener: (data: Uint8Array) => void): this;
     on(event: "data", listener: (data: Uint8Array) => void): this;
   }
   export function createConnection(options: { host: string; port: number } | { path: string }): Socket;
   export function createServer(listener: (client: Socket) => void): {
+    maxConnections: number;
     listen(options: { host: string; port: number }, callback: () => void): void;
     address(): { port: number } | string | null;
-    close(): void;
+    close(callback?: () => void): void;
+    once(event: "error", listener: (error: Error) => void): void;
+    on(event: "error", listener: (error: Error) => void): void;
+    removeListener(event: "error", listener: (error: Error) => void): void;
   };
   export function isIP(value: string): 0 | 4 | 6;
   export class BlockList {
     addSubnet(address: string, prefix: number, type: "ipv4" | "ipv6"): void;
     check(address: string, type: "ipv4" | "ipv6"): boolean;
   }
+}
+
+declare module "node:tls" {
+  import type { Socket } from "node:net";
+  type SecureSocket = Socket & { once(event: "secureConnect", listener: () => void): SecureSocket };
+  export function connect(options: { socket: Socket; host: string; servername?: string; rejectUnauthorized: boolean }): SecureSocket;
 }
 
 declare module "node:http" {

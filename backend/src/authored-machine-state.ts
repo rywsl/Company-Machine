@@ -1,5 +1,7 @@
 import type { AsyncStateDatabase, StateDatabase } from "./state-database";
 import { browserMachineSchema } from "./browser-machine";
+import { machinePostgresSchema } from "./machine-postgres";
+import { archiveInstallationSchema } from "./archive-installation-schema";
 
 export const authoredMachineStateSchema = `
   CREATE TABLE IF NOT EXISTS authored_machine_state (
@@ -8,7 +10,12 @@ export const authoredMachineStateSchema = `
   CREATE TABLE IF NOT EXISTS authored_machine_calls (
     id VARCHAR(71) PRIMARY KEY, digest VARCHAR(71) NOT NULL, output TEXT NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS authored_machine_database_claims (
+    id VARCHAR(71) PRIMARY KEY, digest VARCHAR(71) NOT NULL
+  );
   ${browserMachineSchema}
+  ${archiveInstallationSchema}
+  ${machinePostgresSchema}
 `;
 
 type State = { revision: number; value: string };
@@ -22,11 +29,19 @@ export type AuthoredMachineState = {
   read(machineId: string): State | null | Promise<State | null>;
   replay(callId: string): Receipt | null | Promise<Receipt | null>;
   commit(input: Commit): boolean | Promise<boolean>;
+  databaseClaim(callId: string): ReceiptDigest | null | Promise<ReceiptDigest | null>;
+  claimDatabaseCall(callId: string, digest: string): string | null | Promise<string | null>;
 };
+
+type ReceiptDigest = { digest: string };
 
 const readState = "SELECT revision,value FROM authored_machine_state WHERE unit_id=?";
 const readReceipt = "SELECT digest,output FROM authored_machine_calls WHERE id=?";
 const insertReceipt = "INSERT INTO authored_machine_calls(id,digest,output) VALUES (?,?,?)";
+const readDatabaseClaim = "SELECT digest FROM authored_machine_database_claims WHERE id=?";
+const databaseClaim = (dialect: StateDatabase["dialect"]) => dialect === "mysql"
+  ? "INSERT IGNORE INTO authored_machine_database_claims(id,digest) VALUES (?,?)"
+  : "INSERT INTO authored_machine_database_claims(id,digest) VALUES (?,?) ON CONFLICT(id) DO NOTHING";
 function writeState(dialect: StateDatabase["dialect"], input: Commit, asyncClaims: boolean): [string, ...Array<string | number>] {
   const owner = !input.ownerToken ? "" : asyncClaims
     ? " AND caller.session_id=?"
@@ -55,6 +70,11 @@ export function syncAuthoredMachineState(db: StateDatabase): AuthoredMachineStat
   return {
     read: (id) => db.query<State>(readState).get(id),
     replay: (id) => db.query<Receipt>(readReceipt).get(id),
+    databaseClaim: (id) => db.query<ReceiptDigest>(readDatabaseClaim).get(id),
+    claimDatabaseCall: (id, digest) => db.transaction(() => {
+      if (db.query(databaseClaim(db.dialect)).run(id, digest).changes) return null;
+      return db.query<{ digest: string }>(readDatabaseClaim).get(id)?.digest ?? digest;
+    }).immediate(),
     commit: (input) => db.transaction(() => {
       const [sql, ...parameters] = writeState(db.dialect, input, false);
       if (db.query<Receipt>(readReceipt).get(input.callId) || !db.query(sql).run(...parameters).changes) return false;
@@ -68,6 +88,11 @@ export function asyncAuthoredMachineState(db: AsyncStateDatabase): AuthoredMachi
   return {
     read: (id) => db.query<State>(readState).get(id),
     replay: (id) => db.query<Receipt>(readReceipt).get(id),
+    databaseClaim: (id) => db.query<ReceiptDigest>(readDatabaseClaim).get(id),
+    claimDatabaseCall: (id, digest) => db.transaction(async (transaction) => {
+      if ((await transaction.query(databaseClaim(db.dialect)).run(id, digest)).changes) return null;
+      return (await transaction.query<{ digest: string }>(readDatabaseClaim).get(id))?.digest ?? digest;
+    }),
     commit: (input) => db.transaction(async (transaction) => {
       // Update first so a concurrent writer cannot change this state between
       // the compare-and-swap and the receipt insert.

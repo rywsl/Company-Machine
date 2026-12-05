@@ -1,0 +1,331 @@
+import { createHash } from "node:crypto";
+import type { ContainerProvider } from "../runtime/podman";
+import type { AsyncBusinessStore } from "./async-db";
+import type { SqliteStore } from "./db";
+import { FactoryError } from "./legacy/errors";
+import { MachineDevelopment, machinePort, type MachineDevelopmentRecord, type MachinePublishCandidate, type MachineScope } from "./machine-development";
+import { MachinePostgres } from "./machine-postgres";
+import { MachineWebGateway, type MachineGatewayRoute } from "./machine-web-gateway";
+import { startMachineWebInstance, type StartWebInstance, type WebInstance } from "./machine-web-instance";
+import type { BlobProvider } from "./providers";
+import { vaultRandomBytes } from "./vault";
+import { reapWebInstances } from "./machine-web-ownership";
+
+type Store = AsyncBusinessStore | SqliteStore;
+type Deployment = { key: string; instance: WebInstance };
+type Retry = { at: number; delay: number };
+type Options = {
+  store: Store; root: string; blob: BlobProvider; provider: () => ContainerProvider;
+  env?: NodeJS.ProcessEnv; start?: StartWebInstance;
+};
+const settingsKey = "machine_web_gateway";
+const tokenKey = (id: string) => "machine_web_token_" + createHash("sha256").update(id).digest("hex");
+const keyFor = (c: MachinePublishCandidate) => JSON.stringify([c.commit, c.sourceRef, c.runtime, c.scope.path, c.scope.postgres ?? null]);
+
+export class MachineWebPlatform {
+  readonly gateway: MachineWebGateway;
+  readonly development: MachineDevelopment;
+  readonly postgres: MachinePostgres;
+  private readonly start: StartWebInstance;
+  private readonly running = new Map<string, Deployment>();
+  private readonly routes = new Map<string, MachineGatewayRoute>();
+  private readonly problems = new Map<string, string>();
+  private readonly preparations = new Map<string, Promise<void>>();
+  private readonly cleanups = new Map<Promise<void>, string>();
+  private readonly restoreRetries = new Map<string, Retry>();
+  private sharedPort?: number;
+  private configuredSharedPort?: number;
+  private sharedPortError?: string;
+  private sharedRetry?: Retry;
+  private managementPort?: number;
+  private recovery?: Promise<void>;
+  private tail: Promise<void> = Promise.resolve();
+  private closing = false;
+  private closed?: Promise<void>;
+
+  constructor(private readonly options: Options) {
+    const env = options.env ?? process.env;
+    this.gateway = new MachineWebGateway({ hostname: env.MAO_MACHINE_BIND ?? env.HOST ?? "127.0.0.1", managementOrigin:env.MAO_MACHINE_MANAGEMENT_ORIGIN,
+      applicationOrigin:env.MAO_MACHINE_APPS_ORIGIN, isolatedOriginTemplate:env.MAO_MACHINE_ORIGIN_TEMPLATE });
+    this.postgres = new MachinePostgres(options);
+    this.start = options.start ?? startMachineWebInstance({...options, postgres:this.postgres});
+    this.development = new MachineDevelopment({...options, publish: candidate => this.prepare(candidate.machineId, candidate.scope, candidate),
+      prepareApproval: (record, audit) => this.prepare(record.machineId, audit.scope, record.state.active && {
+        ...record.state.active, scope:audit.scope, expectedImageDigest:record.state.active.imageDigest }),
+      onChange: id => this.remove(id),
+      notifyForeman: async (record, request) => {
+        await options.store.enqueueForemanTalk({ role:"operator", body:"请审批 Machine 对外入口与权限：" + record.name + "。申请原因：" + request.reason,
+          metadata:{ business_system_id:record.businessSystemId, project_id:record.projectId, machineId:record.machineId, requestId:request.id } });
+      }});
+  }
+
+  get callablePostgres() {
+    return { service:this.postgres, grant:async (machine: {id:string;businessSystemId:string}) => {
+      if ((await this.options.store.getBusinessSystem(machine.businessSystemId))?.status !== "active") return;
+      return (await this.development.get(machine.id))?.state.approval?.scope.postgres;
+    }};
+  }
+
+  private async lock() {
+    const previous = this.tail;
+    let release!: () => void;
+    this.tail = new Promise<void>(resolve => { release = resolve; });
+    await previous;
+    if (this.closing) { release(); throw new FactoryError("MACHINE_STOPPED","Machine 网关已停止"); }
+    return release;
+  }
+
+  private routeConfig(id: string, route?: MachineGatewayRoute) {
+    const routes = new Map(this.routes);
+    if (route) routes.set(id, route); else routes.delete(id);
+    return { sharedPort:this.sharedPort, routes:[...routes.values()] };
+  }
+
+  private async prepare(id: string, scope: MachineScope, candidate?: MachinePublishCandidate) {
+    if (this.closing || this.preparations.has(id)) throw new FactoryError("MACHINE_DEVELOPMENT_CONFLICT","Machine 正在切换版本");
+    let finished!: () => void;
+    this.preparations.set(id,new Promise<void>(resolve => { finished = resolve; }));
+    let unlock: (() => void) | undefined;
+    const release = () => { unlock?.(); this.preparations.delete(id); finished(); };
+    const old = this.running.get(id);
+    let created: WebInstance | undefined;
+    try {
+      await Promise.all([...this.cleanups].filter(([, machineId]) => machineId === id).map(([done]) => done));
+      const record = await this.development.get(id);
+      if (!record) throw new FactoryError("MACHINE_UNAVAILABLE", "Machine 已停用");
+      const key = candidate && keyFor(candidate);
+      const reuse = old && key === old.key && await old.instance.alive();
+      if (old && key === old.key && !reuse) await old.instance.close();
+      if (candidate && !reuse) created = await this.start(candidate);
+      const instance = created ?? (reuse ? old.instance : undefined);
+      unlock = await this.lock();
+      if (this.running.get(id) !== old) throw new FactoryError("MACHINE_DEVELOPMENT_CONFLICT","Machine 运行状态已变更");
+      const tokenDigest = (await this.options.store.getPlatformRecord(tokenKey(id)))?.value.digest;
+      const route: MachineGatewayRoute = {machineId:id, name:record.name, ...scope, upstreamPort:instance?.upstreamPort,
+        tokenDigest:typeof tokenDigest === "string" ? tokenDigest : undefined };
+      const prepared = this.prepareListeners(this.routeConfig(id, route));
+      let complete = false;
+      const discard = async () => {
+        if (complete) return;
+        complete = true;
+        prepared.discard();
+        try { await created?.close(); } finally { release(); }
+      };
+      return {imageDigest:instance?.imageDigest ?? "", discard, activate:() => {
+        if (complete) return;
+        complete = true;
+        prepared.activate();
+        this.routes.set(id, route);
+        if (instance && key) this.running.set(id, {key,instance});
+        else this.running.delete(id);
+        this.problems.delete(id);
+        void this.postgres.retain(id,scope.postgres).catch(() => this.problems.set(id,"旧数据库绑定清理失败"));
+        if (old && old.instance !== instance) this.retire(id,old.instance);
+        release();
+      }};
+    } catch (error) {
+      try { await created?.close(); } finally { release(); }
+      this.problems.set(id, error instanceof FactoryError ? error.message : "Machine 端口、路径或运行时不可用");
+      throw error;
+    }
+  }
+
+  private retire(id: string, instance: WebInstance) {
+    const cleanup = instance.close().catch(() => { this.problems.set(id,"旧实例清理失败"); })
+      .finally(() => this.cleanups.delete(cleanup));
+    this.cleanups.set(cleanup,id);
+  }
+
+  private prepareListeners(config: Parameters<MachineWebGateway["prepare"]>[0]) {
+    try { return this.gateway.prepare(config); }
+    catch (error) {
+      throw new FactoryError("MACHINE_GATEWAY_CONFLICT",error instanceof Error ? error.message : "应用网关绑定失败");
+    }
+  }
+
+  private async remove(id: string) {
+    const disconnected = this.postgres.revoke(id);
+    const release = await this.lock();
+    try {
+      this.gateway.replace(this.routeConfig(id));
+      this.routes.delete(id);
+      this.problems.delete(id);
+      const old = this.running.get(id);
+      this.running.delete(id);
+      if (old) this.retire(id,old.instance);
+    } finally { release(); }
+    await disconnected;
+  }
+
+  private nextRetry(previous?: Retry): Retry {
+    const delay = previous ? Math.min(previous.delay * 2, 60) : 5;
+    return { at: this.options.store.clock.monotonic() + delay, delay };
+  }
+
+  private recoverSharedPort() {
+    const port = this.configuredSharedPort;
+    if (port === this.sharedPort || (this.sharedRetry?.at ?? 0) > this.options.store.clock.monotonic()) return;
+    try {
+      this.prepareListeners({ sharedPort: port, routes: [...this.routes.values()] }).activate();
+      this.sharedPort = port;
+      this.sharedPortError = undefined;
+      this.sharedRetry = undefined;
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : "应用网关绑定失败";
+      this.sharedPortError = `无法监听共享应用端口 ${port}。${detail}`;
+      this.sharedRetry = this.nextRetry(this.sharedRetry);
+    }
+  }
+
+  private reserveRecoveryRoute(record: MachineDevelopmentRecord, scope: MachineScope, port?: number) {
+    const route: MachineGatewayRoute = {
+      ...scope, machineId: record.machineId, name: record.name, port,
+      tokenDigest: this.routes.get(record.machineId)?.tokenDigest,
+    };
+    this.prepareListeners(this.routeConfig(record.machineId, route)).activate();
+    this.routes.set(record.machineId, route);
+  }
+
+  async attach(port: number) {
+    await reapWebInstances(this.options.root,this.options.provider);
+    const unlock = await this.lock();
+    try {
+      this.managementPort = port;
+      this.gateway.setManagementPort(port);
+      const configured = (await this.options.store.getPlatformRecord(settingsKey))?.value.sharedPort;
+      if (machinePort(configured)) this.configuredSharedPort = configured;
+      for (const record of await this.development.list()) {
+        if (!record.state.approval || this.routes.has(record.machineId)) continue;
+        try { this.reserveRecoveryRoute(record, record.state.active?.scope ?? record.state.approval.scope); }
+        catch (error) { this.problems.set(record.machineId, error instanceof FactoryError ? error.message : "Machine 路由恢复失败"); }
+      }
+      this.recoverSharedPort();
+    } finally { unlock(); }
+    void this.reconcile().catch(() => {});
+  }
+
+  reconcile(): Promise<void> {
+    if (!this.managementPort || this.closing) return Promise.resolve();
+    return this.recovery ??= this.recover().finally(() => { this.recovery = undefined; });
+  }
+
+  private async recover() {
+    const unlock = await this.lock();
+    try { this.recoverSharedPort(); } finally { unlock(); }
+    const records = await this.development.list();
+    const approved = new Set(records.filter(record => record.state.approval).map(record => record.machineId));
+    for (const id of [...this.routes.keys()]) {
+      if (approved.has(id)) continue;
+      this.restoreRetries.delete(id);
+      await this.remove(id);
+    }
+    for (const record of records) {
+      if (this.closing || !record.state.approval) continue;
+      const id = record.machineId;
+      if (this.preparations.has(id)) continue;
+      const active = record.state.active;
+      const scope = active?.scope ?? record.state.approval.scope;
+      const existing = this.running.get(id);
+      const alive = existing && await existing.instance.alive();
+      const route = this.routes.get(id);
+      const liveRelease = active && alive && existing.key === keyFor(active) && route?.upstreamPort;
+      const approvedDraft = !active && route && route.port === scope.port;
+      if (liveRelease || approvedDraft) {
+        this.restoreRetries.delete(id);
+        continue;
+      }
+      const retry = this.restoreRetries.get(id);
+      try {
+        if (!alive) {
+          const hasDeadUpstream = Boolean(route?.upstreamPort);
+          const needsPort = !route || route.port !== scope.port;
+          if (hasDeadUpstream || needsPort && (!retry || retry.at <= this.options.store.clock.monotonic())) {
+            const unlock = await this.lock();
+            try {
+              const latest = await this.development.get(id);
+              if (this.routes.get(id) !== route || this.preparations.has(id) || latest?.state.approval?.id !== record.state.approval.id ||
+                  latest?.state.active?.id !== active?.id) continue;
+              if (hasDeadUpstream || !route) this.reserveRecoveryRoute(record, scope, route?.port);
+              if (needsPort) this.reserveRecoveryRoute(record, scope, scope.port);
+            } finally { unlock(); }
+          }
+        }
+        if (retry && retry.at > this.options.store.clock.monotonic()) continue;
+        const candidate = active && { ...active, expectedImageDigest:active.imageDigest };
+        const prepared = await this.prepare(id, scope, candidate);
+        const latest = await this.development.get(id);
+        if (latest?.state.approval?.id === record.state.approval.id && latest?.state.active?.id === active?.id) prepared.activate();
+        else await prepared.discard();
+        this.restoreRetries.delete(id);
+      } catch (error) {
+        if (this.closing) return;
+        this.problems.set(id, error instanceof FactoryError ? error.message : "Machine 路由恢复失败");
+        this.restoreRetries.set(id, this.nextRetry(retry));
+      }
+    }
+  }
+
+  async configure(port: unknown) {
+    if (port !== null && !machinePort(port)) throw new FactoryError("MACHINE_PORT_INVALID", "共享端口应在 1 至 65535 之间");
+    const release = await this.lock();
+    try {
+      const sharedPort = port ?? undefined;
+      const prepared = this.prepareListeners({sharedPort,routes:[...this.routes.values()]});
+      try { await this.options.store.setPlatformRecord(settingsKey,{sharedPort:port}); } catch (e) { prepared.discard(); throw e; }
+      prepared.activate();
+      this.sharedPort = sharedPort;
+      this.configuredSharedPort = sharedPort;
+      this.sharedPortError = undefined;
+      this.sharedRetry = undefined;
+    } finally { release(); }
+  }
+
+  async rotateToken(id: string) {
+    if (!await this.development.get(id)) throw new FactoryError("MACHINE_UNAVAILABLE","找不到 Machine");
+    const token = vaultRandomBytes(32).toString("base64url");
+    const digest = createHash("sha256").update(token).digest("hex");
+    const release = await this.lock();
+    try {
+      const old = this.routes.get(id);
+      const route = old && {...old, tokenDigest:digest};
+      const prepared = route && this.gateway.prepare(this.routeConfig(id,route));
+      try { await this.options.store.setPlatformRecord(tokenKey(id),{digest}); } catch (e) { prepared?.discard(); throw e; }
+      prepared?.activate();
+      if (route) this.routes.set(id,route);
+      return {token};
+    } finally { release(); }
+  }
+
+  async settings(origin: string, visible: (id:string) => boolean) {
+    const env = this.options.env ?? process.env;
+    const result = (record: MachineDevelopmentRecord) => {
+      const route = this.routes.get(record.machineId);
+      const addresses: string[] = [];
+      if (route) {
+        const management = new URL(env.MAO_MACHINE_MANAGEMENT_ORIGIN ?? origin);
+        const shared = new URL(env.MAO_MACHINE_APPS_ORIGIN ?? origin);
+        if (!env.MAO_MACHINE_APPS_ORIGIN && this.sharedPort) shared.port = String(this.sharedPort);
+        const prefix = route.path.replace(/\/$/,"") + "/";
+        if (route.onManagementPort) addresses.push(new URL(prefix,management).href);
+        if (this.sharedPort) addresses.push(new URL(prefix,shared).href);
+        if (route.port) { shared.port = String(route.port); addresses.push(new URL("/",shared).href); }
+      }
+      return {...record,addresses,serving:Boolean(route?.upstreamPort) && this.running.has(record.machineId),runtimeError:this.problems.get(record.machineId)};
+    };
+    return {sharedPort:this.configuredSharedPort ?? null, sharedPortError:this.sharedPortError,
+      items:(await this.development.list()).filter(r => visible(r.businessSystemId)).map(result)};
+  }
+
+  close(): Promise<void> {
+    return this.closed ??= this.shutdown();
+  }
+
+  private async shutdown() {
+    this.closing = true;
+    this.gateway.close();
+    await Promise.allSettled([this.recovery, this.tail,...this.preparations.values()]);
+    this.gateway.close();
+    await Promise.allSettled([...this.cleanups.keys(),...[...this.running.values()].map(item => item.instance.close())]);
+    this.running.clear();
+  }
+}

@@ -75,6 +75,7 @@ declare module "node:fs" {
 
 declare module "node:os" {
   export const tmpdir: () => string;
+  export const hostname: () => string;
   export const userInfo: () => { homedir: string; uid: number };
 }
 
@@ -101,11 +102,13 @@ declare module "node:fs/promises" {
     truncate(length: number): Promise<void>;
     sync(): Promise<void>;
     stat(): Promise<ReturnType<typeof import("node:fs").lstatSync>>;
+    utimes(atime: Date, mtime: Date): Promise<void>;
     close(): Promise<void>;
   }>;
   export const copyFile: (source: string, target: string, mode?: number) => Promise<void>;
   export const mkdir: (...args: any[]) => Promise<void>;
   export const rm: (...args: any[]) => Promise<void>;
+  export const unlink: (path: string) => Promise<void>;
   export const readdir: (...args: any[]) => Promise<any[]>;
   export const readFile: (...args: any[]) => Promise<any>;
   export const rename: (...args: any[]) => Promise<void>;
