@@ -20,7 +20,17 @@ export class ChromeSession {
   private readonly commands = new Map<number, Command>();
   private readonly views = new Map<string, { frame(data: string, sequence: number): void; close(): void }>();
 
-  private constructor(private readonly child: ReturnType<typeof Bun.spawn>, private readonly socket: WebSocket) {
+  private readonly events = new Set<(method: string, params: Record<string, any>, session?: string) => void>();
+  private readonly labels = new Map<string, string>();
+
+  onEvent(listener: (method: string, params: Record<string, any>, session?: string) => void) {
+    this.events.add(listener);
+    return () => { this.events.delete(listener); };
+  }
+
+  labelSession(session: string, tabId: string) { this.labels.set(session, tabId); }
+
+  private constructor(private readonly child: ReturnType<typeof Bun.spawn>, private readonly socket: WebSocket, private clock: Clock) {
     socket.addEventListener("message", (message: MessageEvent) => {
       if (typeof message.data !== "string") return;
       const data = JSON.parse(message.data);
@@ -28,7 +38,11 @@ export class ChromeSession {
         this.views.get(data.sessionId)?.frame(data.params.data, data.params.sessionId);
         return;
       }
-      if (data.method === "Target.detachedFromTarget") this.views.get(data.params.sessionId)?.close();
+      if (data.method === "Target.detachedFromTarget") {
+        this.views.get(data.params.sessionId)?.close();
+        this.labels.delete(data.params.sessionId);
+      }
+      if (data.method) for (const listener of this.events) listener(data.method, data.params, data.sessionId);
       const command = this.commands.get(data.id);
       if (!command) return;
       this.commands.delete(data.id);
@@ -43,6 +57,8 @@ export class ChromeSession {
       }
       this.commands.clear();
       for (const view of this.views.values()) view.close();
+      for (const listener of this.events) listener("disconnected", {});
+      this.events.clear();
     });
   }
 
@@ -64,7 +80,7 @@ export class ChromeSession {
         connection.addEventListener("open", () => { clearTimeout(timer); resolve(); }, { once: true });
         connection.addEventListener("error", () => { clearTimeout(timer); reject(startupFailed()); }, { once: true });
       });
-      return new ChromeSession(child, socket);
+      return new ChromeSession(child, socket, clock);
     } catch (error) {
       socket?.close();
       child.kill();
@@ -79,10 +95,14 @@ export class ChromeSession {
   send<T = any>(method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<T> {
     if (!this.alive) return Promise.reject(disconnected());
     const id = ++this.counter;
+    const started = this.clock.monotonic();
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.commands.delete(id);
-        reject(new FactoryError("BROWSER_ACTION_TIMEOUT", "Chrome 操作超时", { method }));
+        const detail = {method, elapsedMs: Math.round((this.clock.monotonic() - started) * 1000),
+          tabId: sessionId ? this.labels.get(sessionId) : undefined};
+        console.error("Chrome command timed out", detail);
+        reject(new FactoryError("BROWSER_ACTION_TIMEOUT", "Chrome 操作超时", detail));
       }, 12_000);
       this.commands.set(id, { resolve, reject, timer });
       try {

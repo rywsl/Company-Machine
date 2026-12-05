@@ -1,36 +1,31 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
-import { api } from "../api";
-import { drawChromeStream } from "./chrome-projection";
+import { WorkbenchConnection, type Snapshot, type Tab, type Status } from "./workbench-connection";
+import { displayChromeFrame } from "./chrome-projection";
 import "./browser-workbench.css";
 
-type Status = { enabled: boolean; state: "disabled" | "starting" | "installing" | "ready" | "failed"; progress?: number; error?: string; version?: string };
-type Tab = { accountId: string; id: string; title: string; url: string; openerId?: string };
-type Location = { id:string; status:string; detail:string; accountId:string; tabId:string; userCode?:string; canEnterCode:boolean };
-const base = "/api/v1/browser";
-const read = <T,>(path: string) => api<T>(base + path);
-const write = <T,>(path: string, data: unknown = {}) => api<T>(base + path, { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify(data) });
 const message = (reason: unknown) => reason instanceof Error ? reason.message : "操作未完成";
 export const BrowserNavigation = createContext<(authorizationId?: string) => void>(() => {});
 export function MonitorIcon() { return <span aria-hidden="true" className="browser-monitor-icon" />; }
 
-function useStatus() {
-  const [status,setStatus] = useState<Status>();
+function useWorkbench(workspace:boolean, authorization?:string) {
+  const [link] = useState(() => new WorkbenchConnection());
+  const [snapshot,setSnapshot] = useState<Snapshot>();
   const [error,setError] = useState("");
-  useEffect(() => {
-    let active = true;
-    const refresh = () => read<Status>("/status").then(value => { if (active) { setStatus(value); setError(""); } }).catch(e => { if (active) setError(message(e)); });
-    void refresh();
-    const timer = window.setInterval(refresh, 1800);
-    return () => { active=false; clearInterval(timer); };
-  },[]);
-  return {status,setStatus,error,setError};
+  const [network,setNetwork] = useState("");
+  useEffect(() => link.connect(workspace,authorization,setSnapshot,setNetwork),[link,workspace,authorization]);
+  return {link,snapshot,status:snapshot?.status,error,setError,network};
 }
 export function BrowserSettings() {
-  const {status,setStatus,error,setError} = useStatus();
+  const connection=useWorkbench(false);
+  return <BrowserSettingControl connection={connection}/>;
+}
+function BrowserSettingControl({connection}:{connection:ReturnType<typeof useWorkbench>}) {
+  const {status,error,setError,link,network}=connection;
+  const write=link.command;
   const [saving,setSaving] = useState(false);
   const update = async (retry = false) => {
     setSaving(true);
-    try { setStatus(await write<Status>(retry ? "/retry" : "/settings",retry ? {} : {enabled: !status?.enabled})); setError(""); }
+    try { await write<Status>(retry ? "/retry" : "/settings",retry ? {} : {enabled: !status?.enabled}); setError(""); }
     catch(e) { setError(message(e)); } finally { setSaving(false); }
   };
   return <div className="browser-setting">
@@ -39,7 +34,7 @@ export function BrowserSettings() {
       status?.state === "starting" ? "正在启动 Chrome…" :
       status?.state === "installing" ? "正在安装 Chrome" + (status.progress != null ? " · " + Math.round(status.progress) + "%" : "") :
       status?.state === "failed" ? (status.error || "安装失败") : "启用后自动安装 Chrome，供账号登录和网页 Machine 使用。"}</small>
-      {error && <small role="alert">{error}</small>}</div>
+      {(error || network) && <small role="alert">{error || network}</small>}</div>
     {status?.state === "failed" && <button onClick={() => void update(true)}>重试</button>}
     <button className="browser-switch" type="button" role="switch" aria-label="启用内置浏览器" aria-checked={!!status?.enabled} disabled={!status || saving}
       onClick={() => void update()}><span/></button>
@@ -53,7 +48,8 @@ type Workspace = { tabs: Tab[]; defaultAccountId: string };
 const tabsPath = (account: string) => "/accounts/" + encodeURIComponent(account) + "/tabs";
 const tabPath = (tab: Pick<Tab, "id" | "accountId">) => tabsPath(tab.accountId) + "/" + encodeURIComponent(tab.id);
 
-function useTabInput(onError: (message: string) => void) {
+function useTabInput(onError: (message: string) => void, link:WorkbenchConnection) {
+  const write=link.command;
   const client = useRef(Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2,"0")).join(""));
   const queue = useRef(Promise.resolve());
   const lease = useRef<{ path: string; token: string } | null>(null);
@@ -64,15 +60,16 @@ function useTabInput(onError: (message: string) => void) {
     const previous = lease.current;
     lease.current = null;
     if (previous) await write(previous.path + "/release", {token: previous.token}).catch(() => {});
-  }, []);
+  }, [write]);
   useEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; void queue.current.then(release); };
   }, [release]);
   const act = useCallback((path: string, action: string, payload: Record<string, unknown>, hold = false) => {
     clearTimeout(releaseTimer.current);
+    const epoch=link.epoch;
     const run = queue.current.then(async () => {
-      if (!mounted.current) return;
+      if (!mounted.current || epoch !== link.epoch) throw Error("连接已改变，请检查页面后重试");
       clearTimeout(releaseTimer.current);
       if (lease.current?.path !== path) {
         await release();
@@ -91,11 +88,11 @@ function useTabInput(onError: (message: string) => void) {
     });
     queue.current = run.catch(e => { if (mounted.current) onError(message(e)); });
     return run;
-  }, [onError, release]);
+  }, [onError, release, link, write]);
   return {act, release};
 }
 
-function BrowserViewport({path,act,onError}:{path:string;act:ReturnType<typeof useTabInput>["act"];onError:(err:string)=>void}) {
+function BrowserViewport({path,act,onError,link,tab}:{path:string;act:ReturnType<typeof useTabInput>["act"];onError:(err:string)=>void;link:WorkbenchConnection;tab:Tab}) {
   const viewport = useRef<HTMLDivElement>(null);
   const keyboard = useRef<HTMLTextAreaElement>(null);
   const image = useRef<HTMLCanvasElement>(null);
@@ -103,41 +100,27 @@ function BrowserViewport({path,act,onError}:{path:string;act:ReturnType<typeof u
   const [connected, setConnected] = useState(false);
   useEffect(() => {
     const box = viewport.current!;
-    let connection: AbortController | undefined, address = "", timer = 0;
-    const connect = () => {
-      const width = box.clientWidth, height = box.clientHeight;
-      const query = new URLSearchParams({width:String(width), height:String(height), scale:String(window.devicePixelRatio || 1)});
-      const next = width && height && !document.hidden ? base + path + "/stream?" + query : "";
-      if (address === next) return;
-      clearTimeout(timer);
-      connection?.abort();
-      address = next;
-      if (!next) return;
-      const controller = new AbortController();
-      connection = controller;
-      void drawChromeStream(next, image.current!, controller.signal, () => {
-        extent.current = {width, height};
-        setConnected(true);
-      }).catch(e => { if (!controller.signal.aborted) onError(message(e)); }).finally(() => {
-        if (controller.signal.aborted) return;
-        controller.abort();
-        address = "";
-        timer = window.setTimeout(connect, 500);
-      });
+    let key="";
+    let painter:ReturnType<typeof displayChromeFrame>|undefined;
+    const connect=() => {
+      const width=box.clientWidth,height=box.clientHeight,scale=window.devicePixelRatio || 1;
+      const next=width && height && !document.hidden ? [width,height,scale].join("/") : "";
+      if (key===next) return;
+      key=next;
+      painter?.close();
+      if (!next) { link.hide(); return; }
+      painter=displayChromeFrame(image.current!,()=>{extent.current={width,height};setConnected(true);},onError);
+      link.display({account:tab.accountId,tab:tab.id,width,height,scale},painter.receive);
     };
-    const resize = new ResizeObserver(connect);
+    const resize=new ResizeObserver(connect);
     resize.observe(box);
-    document.addEventListener("visibilitychange", connect);
-    window.addEventListener("resize", connect);
+    document.addEventListener("visibilitychange",connect);
+    window.addEventListener("resize",connect);
     connect();
-    return () => {
-      resize.disconnect();
-      document.removeEventListener("visibilitychange", connect);
-      window.removeEventListener("resize", connect);
-      clearTimeout(timer);
-      connection?.abort();
-    };
-  },[path,onError]);
+    return () => { resize.disconnect(); document.removeEventListener("visibilitychange",connect);
+      window.removeEventListener("resize",connect); painter?.close(); link.hide(); };
+  },[link,tab.id,tab.accountId,onError]);
+
 
   const send = useCallback((input:unknown, hold = false) => {
     void act(path,"input",{input},hold).catch(()=>{});
@@ -188,53 +171,25 @@ function BrowserViewport({path,act,onError}:{path:string;act:ReturnType<typeof u
 }
 
 export function ChromeWorkbench({authorizationId,onClose}:{authorizationId?:string;onClose:()=>void}) {
-  const {status,error,setError}=useStatus();
+  const connection=useWorkbench(true,authorizationId);
+  const {status,error,setError,network,snapshot,link}=connection;
+  const write=link.command;
   const [workspace,setWorkspace]=useState<Workspace>({tabs:[],defaultAccountId:"workspace-default"});
   const [selected,setSelected]=useState("");
-  const [location,setLocation]=useState<Location>();
+  const location=snapshot?.location;
   const [address,setAddress]=useState(""), [otp,setOtp]=useState("");
   const input=useRef<HTMLInputElement>(null);
-  const revision=useRef(0);
-  const {act,release}=useTabInput(setError);
+  const {act,release}=useTabInput(setError,link);
   const active=workspace.tabs.find(t=>tabPath(t)===selected) || workspace.tabs[0];
   const activePath=active ? tabPath(active) : "";
   const account=active?.accountId || location?.accountId || workspace.defaultAccountId;
   const url=active?.url==="about:blank" ? "" : active?.url || "";
   useEffect(()=>setAddress(url),[url,activePath]);
 
-  useEffect(() => {
-    if (status?.state!=="ready") return;
-    let live=true, timer=0;
-    const refresh=async()=>{
-      const start=revision.current;
-      try {
-        const next=await read<Workspace>("/workspace");
-        if (live && start===revision.current) setWorkspace(next);
-      } catch(e) { if(live) setError(message(e)); }
-      if (live) timer=window.setTimeout(refresh,1000);
-    };
-    void refresh();
-    return()=>{live=false;clearTimeout(timer);};
-  },[status?.state,setError]);
-  useEffect(()=>{
-    if (!authorizationId) return;
-    let live=true, timer=0, followed="";
-    const sync=async()=>{
-      try {
-        const next=await read<Location>("/authorizations/"+encodeURIComponent(authorizationId));
-        if (!live) return;
-        setLocation(next);
-        if (next.tabId && next.tabId!==followed) {
-          followed=next.tabId; setSelected(tabPath({id:next.tabId,accountId:next.accountId}));
-        }
-      } catch(e) { if(live) setError(message(e)); }
-      if (live) timer=window.setTimeout(sync,1000);
-    };
-    void sync();return()=>{live=false;clearTimeout(timer);};
-  },[authorizationId,setError]);
+  useEffect(()=>{ if (snapshot?.workspace) setWorkspace(snapshot.workspace); },[snapshot]);
+  useEffect(()=>{ if (location?.tabId) setSelected(tabPath({id:location.tabId,accountId:location.accountId})); },[location?.tabId,location?.accountId]);
   const create=async (url="about:blank")=>{
     const tab={...await write<Tab>(tabsPath(account),{url}),accountId:account};
-    revision.current++;
     setWorkspace(w=>({...w,tabs:[...w.tabs.filter(t=>tabPath(t)!==tabPath(tab)),tab]}));
     setSelected(tabPath(tab));
     if (url==="about:blank") input.current?.focus();
@@ -242,7 +197,6 @@ export function ChromeWorkbench({authorizationId,onClose}:{authorizationId?:stri
   const close=async(tab:Tab)=>{
     const path=tabPath(tab);
     await act(path,"close",{});
-    revision.current++;
     const index=workspace.tabs.findIndex(t=>tabPath(t)===path);
     const rest=workspace.tabs.filter(t=>tabPath(t)!==path);
     if (activePath===path) {
@@ -255,14 +209,14 @@ export function ChromeWorkbench({authorizationId,onClose}:{authorizationId?:stri
   const guarded=(call:()=>Promise<unknown>)=>{setError("");void call().catch(e=>setError(message(e)));};
   return <section className="page browser-page" aria-label="浏览器工作台">
     <header className="browser-titlebar"><button className="browser-back" aria-label="返回上一工作区" title="返回上一工作区" onClick={onClose}>‹</button><MonitorIcon/><h1>浏览器工作台</h1></header>
-    {status && status.state!=="ready" && <section className="panel"><BrowserSettings/></section>}
+    {status && status.state!=="ready" && <section className="panel"><BrowserSettingControl connection={connection}/></section>}
     {location && <div className="browser-auth-strip" role="status"><strong>浏览器授权</strong>
       <span>{location.detail || (location.status==="applied"?"已授权":location.status==="verified"?"已验证，正在恢复任务":"等待账号验证")}</span>
       {location.userCode && <code>{location.userCode}</code>}
       {location.canEnterCode && <form onSubmit={e=>{e.preventDefault();guarded(async()=>{await release();await write("/authorizations/"+location.id+"/code",{value:otp});setOtp("");});}}>
         <input type="password" autoComplete="one-time-code" aria-label="一次性验证码" placeholder="一次性验证码" value={otp} onChange={e=>setOtp(e.target.value)}/><button>提交</button></form>}
     </div>}
-    {error && <p role="alert" className="browser-error">{error}</p>}
+    {(error || network) && <p role="alert" className="browser-error">{error || network}</p>}
     {status?.state==="ready" && <section className="browser-window">
       <div className="browser-tabs" role="tablist" aria-label="浏览器标签页">
         {workspace.tabs.map(t=>{
@@ -284,7 +238,7 @@ export function ChromeWorkbench({authorizationId,onClose}:{authorizationId?:stri
           onChange={e=>setAddress(e.target.value)} onFocus={e=>e.target.select()}/>
           <button type="submit" aria-label="前往" title="前往" disabled={!address.trim()}>→</button></div>
       </form>
-      {activePath ? <BrowserViewport key={activePath} path={activePath} act={act} onError={setError}/> : <div className="browser-empty"/>}
+      {active && activePath ? <BrowserViewport key={activePath} path={activePath} tab={active} act={act} onError={setError} link={link}/> : <div className="browser-empty"/>}
     </section>}
   </section>;
 }

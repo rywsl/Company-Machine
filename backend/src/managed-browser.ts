@@ -24,7 +24,7 @@ type Scope = { origins: readonly string[] };
 type TabSlot = Omit<BrowserTab, "title">;
 type Account = BrowserAccount & { tabs: TabSlot[] };
 type Viewport = { width: number; height: number; scale: number };
-type LiveTab = { targetId: string; sessionId?: string; viewport?: string; inputScale?: number };
+type LiveTab = { targetId: string; sessionId?: string; viewport?: string; inputScale?: number; loginWatch?: string };
 type RunningAccount = { chrome: ChromeSession; tabs: Map<string, LiveTab>; sync?: Promise<BrowserTab[]> };
 type BrowserOptions = { root: string; executable?: string; onChanged?: (status: BrowserStatus) => void; allowLoopback?: boolean; clock?: Clock };
 
@@ -86,6 +86,15 @@ export class ManagedBrowser {
     this.records = readAccounts(this.registry);
   }
 
+  private readonly listeners = new Set<(kind: "status" | "tabs" | "document") => void>();
+  subscribe(listener: (kind: "status" | "tabs" | "document") => void) {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  }
+  private changed(kind: "status" | "tabs" | "document") {
+    for (const listener of this.listeners) listener(kind);
+  }
+
   status(): BrowserStatus {
     return { ...this.state };
   }
@@ -113,6 +122,7 @@ export class ManagedBrowser {
 
   private update(status: BrowserStatus) {
     this.state = status;
+    this.changed("status");
     this.options.onChanged?.(this.status());
   }
 
@@ -202,6 +212,7 @@ export class ManagedBrowser {
     const next = join(this.options.root, "accounts-" + randomUuid() + ".json");
     writeFileSync(next, JSON.stringify(this.records), { encoding: "utf8", mode: 0o600, flag: "wx" });
     renameSync(next, this.registry);
+    this.changed("tabs");
   }
 
   private account(id: string): Account {
@@ -222,7 +233,28 @@ export class ManagedBrowser {
       return this.profile(account);
     }
     const directory = createHash("sha256").update(account.id).digest("hex");
-    pending = ChromeSession.start(executable, join(this.options.root, "profiles", directory), this.clock).then(chrome => ({ chrome, tabs: new Map() }));
+    pending = ChromeSession.start(executable, join(this.options.root, "profiles", directory), this.clock).then(async chrome => {
+      const tabs = new Map<string, LiveTab>();
+      chrome.onEvent((method, params) => {
+        if (method === "Runtime.bindingCalled" && params.name === "maoLoginChanged") this.changed("document");
+        if (method === "Page.frameNavigated" || method === "Page.navigatedWithinDocument") this.changed("document");
+        if (["Target.targetCreated","Target.targetInfoChanged","Target.targetDestroyed","disconnected"].includes(method)) {
+          if (method === "Target.targetDestroyed" && this.profiles.get(account.id) === pending) {
+            for (const [id, live] of tabs) if (live.targetId === params.targetId) {
+              tabs.delete(id);
+              this.leases.delete(this.key(account.id, id));
+              const index = account.tabs.findIndex(slot => slot.id === id);
+              if (index >= 0) { account.tabs.splice(index, 1); this.save(); }
+            }
+          }
+          this.changed("tabs");
+        }
+      });
+      try {
+        await chrome.send("Target.setDiscoverTargets", {discover:true});
+        return {chrome, tabs};
+      } catch (error) { await chrome.close(); throw error; }
+    });
     this.profiles.set(account.id, pending);
     try {
       return await pending;
@@ -314,7 +346,8 @@ export class ManagedBrowser {
       }
       running.tabs.delete(tabId);
       this.leases.delete(this.key(accountId, tabId));
-      account.tabs.splice(slot, 1);
+      const remaining = account.tabs.findIndex(tab => tab.id === tabId);
+      if (remaining >= 0) account.tabs.splice(remaining, 1);
       this.save();
     });
   }
@@ -380,8 +413,42 @@ export class ManagedBrowser {
     if (!info) throw tabMissing();
     if (!live.sessionId) {
       live.sessionId = (await running.chrome.send<{ sessionId: string }>("Target.attachToTarget", { targetId: live.targetId, flatten: true })).sessionId;
+      running.chrome.labelSession(live.sessionId, tabId);
     }
     return { chrome: running.chrome, sessionId: live.sessionId, info, slot, live };
+  }
+
+  async watchLogin(accountId: string, tabId: string, condition: BrowserCondition) {
+    return this.serial(accountId, tabId, async () => {
+      const {chrome, sessionId, live} = await this.target(accountId, tabId);
+      const signature = JSON.stringify(condition);
+      if (live.loginWatch === signature) return;
+      const world = "mao-login-observer";
+      const source = "(" + function (expected: BrowserCondition) {
+        if (location.origin !== expected.origin || !expected.selector) return;
+        const state = globalThis as unknown as {maoLoginChanged():void; maoLoginObserver?:MutationObserver};
+        state.maoLoginObserver?.disconnect();
+        let matched = false;
+        const inspect = () => {
+          const element = document.querySelector(expected.selector!);
+          const value = element?.textContent?.trim();
+          const next = !!element && (expected.text === undefined || (expected.exactText ? value === expected.text : value?.includes(expected.text)));
+          if (next && !matched) state.maoLoginChanged();
+          matched = !!next;
+        };
+        state.maoLoginObserver = new MutationObserver(inspect);
+        state.maoLoginObserver.observe(document, {subtree:true, childList:true, characterData:true, attributes:true});
+        inspect();
+      }.toString() + ")(" + signature + ")";
+      await chrome.send("Page.enable", {}, sessionId);
+      await chrome.send("Runtime.enable", {}, sessionId);
+      await chrome.send("Runtime.addBinding", {name:"maoLoginChanged", executionContextName:world}, sessionId);
+      await chrome.send("Page.addScriptToEvaluateOnNewDocument", {worldName:world, source}, sessionId);
+      const {frameTree} = await chrome.send("Page.getFrameTree", {}, sessionId);
+      const {executionContextId} = await chrome.send("Page.createIsolatedWorld", {frameId:frameTree.frame.id, worldName:world}, sessionId);
+      await chrome.send("Runtime.evaluate", {expression:source, contextId:executionContextId}, sessionId);
+      live.loginWatch = signature;
+    });
   }
 
   async incarnation(accountId: string, tabId: string): Promise<string> {

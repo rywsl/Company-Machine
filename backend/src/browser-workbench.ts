@@ -2,12 +2,13 @@ import type { SqliteStore } from "./db";
 import type { AsyncBusinessStore } from "./async-db";
 import type { SecretProvider } from "./providers";
 import { ManagedBrowser } from "./managed-browser";
+import { WorkbenchSockets } from "./browser-socket";
 import type { BrowserAction, BrowserInput } from "./managed-browser";
 import { BrowserAuthorizations, loginSpec } from "./browser-authorization";
 import { completeBrowserResource, getPendingBusinessResourceSignal } from "./business-resource-grants";
 
 type Store = SqliteStore | AsyncBusinessStore;
-type Access = { transaction?: AsyncBusinessStore; admin: boolean; mailbox: boolean; inboxId?: string; canProject: (id: string) => Promise<boolean> | boolean };
+type Access = { transaction?: AsyncBusinessStore; afterCommit?: (wake: () => void) => void; admin: boolean; mailbox: boolean; inboxId?: string; canProject: (id: string) => Promise<boolean> | boolean };
 const json = (data: unknown, status = 200) => Response.json(data,{status, headers:{"cache-control":"no-store","x-content-type-options":"nosniff"}});
 const denied = () => json({error:"没有此浏览器资源的操作权限"},403);
 export const browserCallbackPath = "/api/v1/browser/oauth/callback";
@@ -23,6 +24,7 @@ export async function signedInBrowserAccounts(store: Store, chrome: ManagedBrows
 
 export class BrowserWorkbench {
   readonly auth: BrowserAuthorizations;
+  readonly sockets: WorkbenchSockets;
   private restored: Promise<void>;
   private stopped = false;
   constructor(private chrome: ManagedBrowser, private store: Store, private secret: SecretProvider, dispatch: (id:string)=>void,
@@ -33,12 +35,13 @@ export class BrowserWorkbench {
       const decision = await store.db.query<{status:string}>(`SELECT signal.status FROM operator_foreman_signals AS signal JOIN business_resource_resolutions AS r ON r.signal_id=signal.id WHERE signal.id=? AND r.name=? AND r.resource_id=?`).get(spec.signalId,spec.name,secretRequestId ?? spec.accountId);
       if (!decision || !["queued","acknowledged","resolved"].includes(decision.status)) return "ended";
       return decision.status === "resolved" ? "resumed" : "waiting";
-    },options);
+    },{...options,changed:() => this.sockets.changed()});
+    this.sockets = new WorkbenchSockets(chrome,this.auth,store.clock);
     this.restored = Promise.resolve(store.getPlatformRecord("browser.workbench")).then(saved => {
       if (!this.stopped && saved?.value.enabled === true) { chrome.setEnabled(true); this.auth.startWatching(); }
     });
   }
-  async close() { this.stopped = true; await this.restored; await this.auth.close(); await this.chrome.close(); }
+  async close() { this.stopped = true; this.sockets.close(); await this.restored; await this.auth.close(); await this.chrome.close(); }
   async callback(request: Request) {
     try {
       const ok = request.method === "GET" && await this.auth.callback(new URL(request.url));
@@ -46,7 +49,7 @@ export class BrowserWorkbench {
         headers:{"content-type":"text/plain; charset=utf-8","cache-control":"no-store","referrer-policy":"no-referrer","content-security-policy":"default-src 'none'" }});
     } catch { return json({error:"授权服务暂不可用"},503); }
   }
-  async handle(request: Request, access: Access) {
+  async handle(request: Request, access: Access): Promise<Response> {
     const url = new URL(request.url);
     const path = url.pathname.replace(/^\/api\/(?:v1|async)\/browser\/?/, "").split("/").filter(Boolean);
     const [op,id,sub,tabId,action] = path;
@@ -73,7 +76,7 @@ export class BrowserWorkbench {
             if (typeof payload.accountName !== "string" || !payload.accountName.trim()) return json({error:"新账号需要提供名称"},400);
             this.chrome.createAccount({id:spec.accountId,name:payload.accountName});
           }
-          return json(await this.auth.start(spec,access.transaction),201);
+          return json(await this.auth.start(spec,access.transaction,access.afterCommit),201);
         }
         if (!id) return json({error:"找不到授权事项"},404);
         const row = await (access.transaction ?? this.store).db.query<{config:string; status:string; tab_id:string; expires:string}>("SELECT config,status,tab_id,expires FROM browser_authorizations WHERE id=?").get(id);
@@ -119,6 +122,12 @@ export class BrowserWorkbench {
         return denied();
       }
       if (!access.admin || access.mailbox) return denied();
+      if (op === "socket-ticket" && method === "POST") {
+        await body();
+        return json(this.sockets.ticket(url.origin,(path,payload) => this.handle(new Request(url.origin + "/api/v1/browser" + path, {
+          method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(payload ?? {})
+        }),access)));
+      }
       if (op === "status" && method === "GET") return json(this.chrome.status());
       if (op === "settings" && method === "POST") {
         const {enabled} = await body();
