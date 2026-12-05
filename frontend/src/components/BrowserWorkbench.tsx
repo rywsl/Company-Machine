@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
-import { api, authHeaders } from "../api";
+import { api } from "../api";
+import { drawChromeStream } from "./chrome-projection";
 import "./browser-workbench.css";
 
 type Status = { enabled: boolean; state: "disabled" | "starting" | "installing" | "ready" | "failed"; progress?: number; error?: string; version?: string };
@@ -97,33 +98,45 @@ function useTabInput(onError: (message: string) => void) {
 function BrowserViewport({path,act,onError}:{path:string;act:ReturnType<typeof useTabInput>["act"];onError:(err:string)=>void}) {
   const viewport = useRef<HTMLDivElement>(null);
   const keyboard = useRef<HTMLTextAreaElement>(null);
-  const image = useRef<HTMLImageElement>(null);
+  const image = useRef<HTMLCanvasElement>(null);
   const extent = useRef({width:1,height:1});
-  const [frame, setFrame] = useState("");
+  const [connected, setConnected] = useState(false);
   useEffect(() => {
     const box = viewport.current!;
-    let live = true, timer = 0, previous = "";
-    const controller = new AbortController();
-    const poll = async () => {
-      let delay = 55;
-      try {
-        const width = box.clientWidth, height = box.clientHeight;
-        if (!width || !height || document.hidden) { delay = 350; return; }
-        const params = new URLSearchParams({width:String(width),height:String(height),scale:String(window.devicePixelRatio || 1)});
-        const response = await fetch(base + path + "/frame?" + params, {headers:authHeaders(),signal:controller.signal});
-        if (!response.ok) throw Error("页面投影暂不可用");
-        const blob = await response.blob();
-        if (!live) return;
-        extent.current = {width:Number(response.headers.get("x-viewport-width")) || width,height:Number(response.headers.get("x-viewport-height")) || height};
-        const next = URL.createObjectURL(blob);
-        setFrame(next);
-        if (previous) URL.revokeObjectURL(previous);
-        previous = next;
-      } catch (e) { if (live) onError(message(e)); delay=500; }
-      finally { if (live) timer=window.setTimeout(poll,delay); }
+    let connection: AbortController | undefined, address = "", timer = 0;
+    const connect = () => {
+      const width = box.clientWidth, height = box.clientHeight;
+      const query = new URLSearchParams({width:String(width), height:String(height), scale:String(window.devicePixelRatio || 1)});
+      const next = width && height && !document.hidden ? base + path + "/stream?" + query : "";
+      if (address === next) return;
+      clearTimeout(timer);
+      connection?.abort();
+      address = next;
+      if (!next) return;
+      const controller = new AbortController();
+      connection = controller;
+      void drawChromeStream(next, image.current!, controller.signal, () => {
+        extent.current = {width, height};
+        setConnected(true);
+      }).catch(e => { if (!controller.signal.aborted) onError(message(e)); }).finally(() => {
+        if (controller.signal.aborted) return;
+        controller.abort();
+        address = "";
+        timer = window.setTimeout(connect, 500);
+      });
     };
-    void poll();
-    return () => { live=false; clearTimeout(timer); controller.abort(); if(previous) URL.revokeObjectURL(previous); };
+    const resize = new ResizeObserver(connect);
+    resize.observe(box);
+    document.addEventListener("visibilitychange", connect);
+    window.addEventListener("resize", connect);
+    connect();
+    return () => {
+      resize.disconnect();
+      document.removeEventListener("visibilitychange", connect);
+      window.removeEventListener("resize", connect);
+      clearTimeout(timer);
+      connection?.abort();
+    };
   },[path,onError]);
 
   const send = useCallback((input:unknown, hold = false) => {
@@ -135,7 +148,7 @@ function BrowserViewport({path,act,onError}:{path:string;act:ReturnType<typeof u
       y:Math.max(0, Math.min(box.height-1,y-box.top))*extent.current.height/box.height};
   };
   const lastMove = useRef(0);
-  const pointer = (event:PointerEvent<HTMLImageElement>,action:"down"|"move"|"up") => {
+  const pointer = (event:PointerEvent<HTMLCanvasElement>,action:"down"|"move"|"up") => {
     if (action==="move" && (!event.buttons || performance.now()-lastMove.current<45)) return;
     event.preventDefault();
     if (action==="down") { event.currentTarget.setPointerCapture(event.pointerId); keyboard.current?.focus({preventScroll:true}); }
@@ -162,8 +175,9 @@ function BrowserViewport({path,act,onError}:{path:string;act:ReturnType<typeof u
     send({type:"key",action,key:e.key,code:e.code,keyCode:e.keyCode,modifiers:(e.altKey?1:0)|(e.ctrlKey?2:0)|(e.metaKey?4:0)|(e.shiftKey?8:0)});
   };
   return <div ref={viewport} className="browser-viewport">
-    {frame ? <img ref={image} src={frame} alt="Chrome 页面投影" draggable={false} onContextMenu={e=>e.preventDefault()}
-      onPointerDown={e=>pointer(e,"down")} onPointerMove={e=>pointer(e,"move")} onPointerUp={e=>pointer(e,"up")} onPointerCancel={e=>pointer(e,"up")}/> : <span>正在连接页面…</span>}
+    <canvas ref={image} role="img" aria-label="Chrome 页面投影" hidden={!connected} onContextMenu={e=>e.preventDefault()}
+      onPointerDown={e=>pointer(e,"down")} onPointerMove={e=>pointer(e,"move")} onPointerUp={e=>pointer(e,"up")} onPointerCancel={e=>pointer(e,"up")}/>
+    {!connected && <span>正在连接页面…</span>}
     <textarea ref={keyboard} className="browser-keyboard" aria-label="向浏览器页面输入" autoComplete="off" spellCheck={false}
       onKeyDown={e=>key(e,"down")} onKeyUp={e=>key(e,"up")} onInput={e=>{
         if ((e.nativeEvent as InputEvent).isComposing) return;

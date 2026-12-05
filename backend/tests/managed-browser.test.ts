@@ -89,6 +89,15 @@ if (installedChrome && existsSync(installedChrome)) {
       expect(png.subarray(1,4).toString("ascii")).toBe("PNG");
       expect([png.readUInt32BE(16),png.readUInt32BE(20)]).toEqual([1600,900]);
       const child = children.find(item => item.openerId === tab.id)!;
+      const controller = new AbortController();
+      const stream = await browser.screencast(a.id, tab.id, {width:800, height:450, scale:2}, controller.signal);
+      const reader = stream.getReader();
+      const packet = Buffer.from((await reader.read()).value!);
+      expect(packet.readUInt32BE(0)).toBe(packet.length - 4);
+      expect(packet.readUInt16BE(4)).toBe(0xffd8);
+      // A separate viewer can disconnect without releasing the input owner's tab.
+      await reader.cancel();
+      controller.abort();
       await browser.closeTab(a.id, child.id);
       await expect(browser.openTab(a.id, undefined, child.id, true)).rejects.toMatchObject({code:"BROWSER_TAB_MISSING"});
       expect((await browser.tabs(a.id)).map(item => item.id)).not.toContain(child.id);

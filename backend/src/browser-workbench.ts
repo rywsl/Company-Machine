@@ -11,6 +11,7 @@ type Access = { transaction?: AsyncBusinessStore; admin: boolean; mailbox: boole
 const json = (data: unknown, status = 200) => Response.json(data,{status, headers:{"cache-control":"no-store","x-content-type-options":"nosniff"}});
 const denied = () => json({error:"没有此浏览器资源的操作权限"},403);
 export const browserCallbackPath = "/api/v1/browser/oauth/callback";
+export const browserStreamPath = /^\/api\/(?:v1|async)\/browser\/accounts\/[^/]+\/tabs\/[^/]+\/stream$/;
 export async function signedInBrowserAccounts(store: Store, chrome: ManagedBrowser) {
   const rows = await store.db.query<{config: string}>("SELECT config FROM browser_authorizations WHERE status='applied'").all();
   const verified = new Set(rows.flatMap(({config}) => {
@@ -140,12 +141,18 @@ export class BrowserWorkbench {
           if (id === "workspace-default" && !this.chrome.hasAccount(id)) this.chrome.createAccount({id, name:"默认浏览器"});
           return json(await this.chrome.openTab(id,String(payload.url ?? "about:blank")),201);
         }
-        if (tabId && action === "frame" && method === "GET") {
+        if (tabId && (action === "frame" || action === "stream") && method === "GET") {
           await this.chrome.openTab(id,undefined,tabId,true);
           const width = Number(url.searchParams.get("width")), height = Number(url.searchParams.get("height"));
           const requestedScale = Number(url.searchParams.get("scale")) || 1;
           const viewport = width > 0 && height > 0 && width <= 8192 && height <= 8192 && Number.isInteger(width) && Number.isInteger(height)
             ? { width, height, scale: Math.min(3, Math.max(1,requestedScale), Math.sqrt(16777216/(width*height))) } : undefined;
+          if (action === "stream") {
+            if (!viewport) return json({error:"需要有效的页面尺寸"},400);
+            const stream = await this.chrome.screencast(id,tabId,viewport,request.signal);
+            return new Response(stream, {headers:{"content-type":"application/octet-stream","cache-control":"no-store, no-transform",
+              "x-accel-buffering":"no","x-content-type-options":"nosniff","cross-origin-resource-policy":"same-origin"}});
+          }
           const frame = await this.chrome.capture(id,tabId,viewport);
           return new Response(new Uint8Array(frame.bytes),{headers:{"content-type":"image/png","cache-control":"no-store",
             "x-viewport-width":String(frame.width),"x-viewport-height":String(frame.height),"cross-origin-resource-policy":"same-origin"}});
