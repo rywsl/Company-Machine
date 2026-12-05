@@ -309,15 +309,15 @@ export function SettingsPage({
   const foremanProfile = bootstrap.foreman.profile;
   const operatorProfiles = (bootstrap.harness_profiles ?? []).filter((item) => item.role === "operator");
   const sharedDefaults = [
-    ["厂长思考强度", thinkingLabel(foremanProfile?.thinking_effort)],
+    ["厂长效果", thinkingLabel(foremanProfile?.thinking_effort)],
     ["厂长上下文窗口", foremanProfile?.context ?? 500000],
     ...(operatorProfiles.length
       ? operatorProfiles.flatMap((profile) => [
-          [`Operator ${profile.runtime} 思考强度`, thinkingLabel(profile.thinking_effort)],
+          [`Operator ${profile.runtime} 效果`, thinkingLabel(profile.thinking_effort)],
           [`Operator ${profile.runtime} 上下文窗口`, profile.context ?? 256000],
         ])
       : [
-          ["Operator 思考强度", "模型默认"],
+          ["Operator 效果", "模型默认"],
           ["Operator 上下文窗口", 256000],
         ]),
     ["厂长运行位置", foremanProfile?.execution_mode === "native_host" ? "本机" : "容器"],
@@ -540,7 +540,7 @@ export function SettingsPage({
           </div>
         </div>
         <p className="settings-help">
-          厂长与 Operator 分别保存官方 Harness 的思考强度、上下文窗口。会话终态、失败语义和重试语义由官方 Harness 直接决定。你也可以在下方直接向本地 Vault 写入官方 Harness 的 API Key。
+          厂长与 Operator 分别保存官方 Harness 的效果、上下文窗口。会话终态、失败语义和重试语义由官方 Harness 直接决定。你也可以在下方直接向本地 Vault 写入官方 Harness 的 API Key。
         </p>
         <div className="shared-settings-grid">
           {sharedDefaults.map(([label, value]) => (

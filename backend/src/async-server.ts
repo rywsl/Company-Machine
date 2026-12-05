@@ -1471,7 +1471,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
 
         const target = { runtime: definition.id, model, base_url: baseUrl, execution_mode: executionMode, image };
         if (input.thinking_effort != null && !thinkingCapabilities(target).options.includes(String(input.thinking_effort))) {
-          return response({ error: "当前模型与 Harness 不支持所选思考强度" }, 400);
+          return response({ error: "当前模型与 Harness 不支持所选效果" }, 400);
         }
         let secretRef = typeof input.api_key_profile_id === "string" ? await business.getHarnessProfileSecretRef(input.api_key_profile_id) : undefined;
         const apiKey = typeof input.api_key === "string" ? input.api_key.trim() : "";

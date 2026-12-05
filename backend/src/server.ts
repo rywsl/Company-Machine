@@ -2991,7 +2991,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (image && !/^[^\s@]+@sha256:[0-9a-f]{64}$/.test(image)) return response({ error: "Harness image must be pinned by digest" }, 400);
       const target = { runtime: definition.id, model, base_url: baseUrl, execution_mode: executionMode, image };
       if (body.thinking_effort != null && !thinkingCapabilities(target).options.includes(body.thinking_effort)) {
-        return response({ error: "当前模型与 Harness 不支持所选思考强度" }, 400);
+        return response({ error: "当前模型与 Harness 不支持所选效果" }, 400);
       }
       const thinkingEffort = body.thinking_effort;
       const sourceProfileId = typeof body.api_key_profile_id === "string" && body.api_key_profile_id.length > 0 ? body.api_key_profile_id : undefined;
