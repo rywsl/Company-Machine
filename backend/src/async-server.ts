@@ -3,6 +3,7 @@ import { repositoryReference } from "./project-sources";
 import { authoredProjectSourceFormat, authoredProjectSourceReceipt, captureAuthoredProjectSource, checkoutAuthoredProjectSource, type AuthoredProjectSnapshot } from "./authored-project-source";
 import { ManagedBrowser } from "./managed-browser";
 import { BrowserWorkbench, browserCallbackPath, browserStreamPath, signedInBrowserAccounts } from "./browser-workbench";
+import { viewerWebSocket, workbenchSocketPath } from "./browser-socket";
 import { browserMailboxInbox } from "./foreman-mailbox";
 import { webStaticResponse } from "./web-static";
 import { existsSync, lstatSync, readFileSync } from "node:fs";
@@ -227,6 +228,7 @@ function publicAsyncProjectSource(source: any) {
 
 /** Promise-only production business control-plane boundary. */
 export interface AsyncBusinessApp {
+  readonly browserWorkbench: Promise<BrowserWorkbench>;
   readonly storage: AsyncStorageProviders;
   readonly store: Promise<AsyncBusinessStore>;
   readonly legacy: Promise<AsyncLegacyRuntime>;
@@ -739,7 +741,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           const inboxId = browserMailboxInbox(request);
           return (await browserWorkbench).handle(request, { admin: principal?.role === "admin", mailbox: mailboxRequest, inboxId,
             canProject: async projectId => !principal?.scoped || principal.role === "admin" || Boolean(principal.projects?.has(projectId) || explicitSystemScope(principal,(await business.getProject(projectId))?.businessSystemId ?? "")),
-            transaction: mailboxTransaction?.store });
+            transaction: mailboxTransaction?.store, afterCommit: mailboxTransaction ? wake => { mailboxTransaction.afterCommit.push(wake); } : undefined });
         }
         if (method === "GET" && url.pathname === "/readyz") {
           const health = await runtimeHealth();
@@ -3103,7 +3105,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   };
 
   let closing: Promise<void> | undefined;
-  return { storage, store: storePromise, legacy: legacyPromise, fetch, recoverQueuedWork, shutdown: () => closing ??= (async () => {
+  return { browserWorkbench, storage, store: storePromise, legacy: legacyPromise, fetch, recoverQueuedWork, shutdown: () => closing ??= (async () => {
     stopped = true;
     eventStreams.abort();
     for (const controller of verificationJobs.values()) controller.abort();
@@ -3129,8 +3131,10 @@ export async function startAsyncServer(options: AsyncBusinessAppOptions & { port
   const server = Bun.serve({
     port: options.port ?? Number(process.env.PORT ?? 8787),
     hostname: options.hostname ?? process.env.HOST ?? "127.0.0.1",
-    fetch(request, server) {
+    websocket: viewerWebSocket,
+    async fetch(request, server) {
       const path = new URL(request.url).pathname;
+      if (workbenchSocketPath.test(path)) return (await app.browserWorkbench).sockets.upgrade(request,server);
       if ((request.method === "GET" && (path === "/api/v1/events" || path === "/api/async/events" || browserStreamPath.test(path)))
         || path.startsWith("/api/archive-downloads/") || /^\/api\/(?:v1|async)\/business-(?:bundles\/|systems\/(?:import-package$|[^/]+\/package$))/.test(path)) server.timeout(request, 0);
       return app.fetch(request);

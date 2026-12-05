@@ -62,22 +62,64 @@ async function postForm(endpoint: string, fields: Record<string,string>, send: t
   return data;
 }
 export class BrowserAuthorizations {
-  private timer?: ReturnType<typeof setInterval>;
+  private timer?: ReturnType<typeof setTimeout>;
+  private unsub?: () => void;
+  private dirty = false;
+  private retryMillis = 0;
+  private failedWork = false;
   private work?: Promise<void>;
   private stopped = false;
   constructor(private store: Store, private chrome: ManagedBrowser, private vault: SecretProvider, private complete: Completed,
-    private options: { send?: typeof fetch; localTest?: boolean } = {}) {}
+    private options: { send?: typeof fetch; localTest?: boolean; changed?: () => void } = {}) {}
   private async row(id: string) {
     return await this.store.db.query<Ticket>("SELECT * FROM browser_authorizations WHERE id=?").get(id);
   }
   async find(id: string) { return this.row(id); }
   startWatching() {
-    if (this.timer || this.stopped) return;
-    const run = () => { this.work ??= this.tick().catch(() => {}).finally(() => { this.work = undefined; }); };
-    this.timer = setInterval(run, 1500); (this.timer as unknown as {unref?:()=>void}).unref?.(); run();
+    if (this.stopped) return;
+    this.unsub ??= this.chrome.subscribe?.(() => this.wake());
+    this.wake();
   }
-  async close() { this.stopped = true; clearInterval(this.timer); await this.work; }
-  async start(spec: LoginSpec, store: Store = this.store) {
+  private wake() {
+    if (this.stopped) return;
+    clearTimeout(this.timer);
+    this.dirty = true;
+    if (this.work) return;
+    this.work = Promise.resolve().then(async () => {
+      while (this.dirty && !this.stopped) {
+        this.dirty = false;
+        this.failedWork = false;
+        await this.tick();
+      }
+      await this.schedule();
+    }).catch(() => this.alarm(2000)).finally(() => {
+      this.work = undefined;
+      if (this.dirty && !this.stopped) this.wake();
+    });
+  }
+  private alarm(delay: number) {
+    clearTimeout(this.timer);
+    if (!this.stopped) this.timer = setTimeout(() => this.wake(), Math.max(10, Math.min(delay, 2147483647)));
+    (this.timer as unknown as {unref?:()=>void})?.unref?.();
+  }
+  private async schedule() {
+    const rows = await this.store.db.query<Ticket>("SELECT status,expires,next_poll,config FROM browser_authorizations WHERE status IN ('created','opening','pending','exchanging','verified') OR (status='applied' AND next_poll>0)").all();
+    const now = this.store.clock.now().getTime();
+    this.retryMillis = this.failedWork ? Math.min(60000, Math.max(1000, this.retryMillis * 2)) : 0;
+    let delay = this.retryMillis || Infinity;
+    for (const row of rows) {
+      if (row.status !== "applied") delay = Math.min(delay, Date.parse(row.expires) - now);
+      const mode = (JSON.parse(row.config) as LoginSpec).mode;
+      if (row.status === "applied" || row.status === "exchanging" || (this.chrome.status().state === "ready" &&
+          (row.status === "opening" || row.status === "pending" && mode === "device"))) {
+        delay = Math.min(delay, Number(row.next_poll) - now);
+      }
+    }
+    if (Number.isFinite(delay)) this.alarm(Math.max(this.retryMillis, delay));
+  }
+  private transitioned() { this.options.changed?.(); this.wake(); }
+  async close() { this.stopped = true; this.unsub?.(); clearTimeout(this.timer); await this.work; }
+  async start(spec: LoginSpec, store: Store = this.store, afterCommit?: (wake: () => void) => void) {
     const id = "login-" + digest(JSON.stringify([spec.signalId, spec.name, spec.accountId]));
     const db = store.db;
     await db.query(insertIgnore(db.dialect ?? "sqlite", "browser_authorizations",
@@ -98,7 +140,8 @@ export class BrowserAuthorizations {
     const card = await store.createHumanActionCard({ kind: "browser_authorization", title: "浏览器授权", summary: spec.name,
       sourceRef: id, projectId: spec.projectId, businessSystemId: project?.businessSystemId, idempotencyKey: "browser-auth:" + id,
       expiresAt: existing.expires, payload: { authorizationId: id, accountId: spec.accountId, name: spec.name }, answerSchema: {} });
-    this.startWatching();
+    if (afterCommit) afterCommit(() => this.startWatching());
+    else this.startWatching();
     return { id, cardId: card.id, status: existing.status };
   }
   private async linkedTabs(accountId: string, tabId: string) {
@@ -141,6 +184,7 @@ export class BrowserAuthorizations {
     const tab = await this.chrome.openTab(spec.accountId, data.startUrl, row.id);
     await this.store.db.query("UPDATE browser_authorizations SET status='pending',tab_id=?,next_poll=?,poll_seconds=?,expires=? WHERE id=? AND status='opening'")
       .run(tab.id, this.store.clock.now().getTime()+interval*1000,interval,expires,row.id);
+    this.transitioned();
   }
   async location(id: string, store: Store = this.store) {
     const row = await store.db.query<Ticket>("SELECT * FROM browser_authorizations WHERE id=?").get(id);
@@ -167,6 +211,7 @@ export class BrowserAuthorizations {
   private async fail(id: string, message: string, cancelled = false) {
     const changed = await this.store.db.query("UPDATE browser_authorizations SET status='failed',detail=? WHERE id=? AND status<>\x27applied\x27 AND (status<>\x27verified\x27 OR ?=1)").run(message,id,cancelled ? 1 : 0);
     if (!changed.changes) return;
+    this.transitioned();
     await this.store.db.query("UPDATE human_action_cards SET status='rejected',updated_at=? WHERE source_ref=? AND kind='browser_authorization' AND status IN ('open','claimed')").run(this.store.timestamp(),id);
     await this.vault.delete(key(id));
   }
@@ -198,6 +243,7 @@ export class BrowserAuthorizations {
       ...(typeof result.refresh_token === "string" && {refresh_token:result.refresh_token}),
       ...(Number(result.expires_in)>0 && {expiresAt:this.store.clock.now().getTime()+Number(result.expires_in)*1000}) }));
     await this.store.db.query("UPDATE browser_authorizations SET status='verified' WHERE id=? AND status IN ('exchanging','pending')").run(id);
+    this.transitioned();
   }
   private async finish(row: Ticket, spec: LoginSpec) {
     let secretId: string | undefined;
@@ -222,7 +268,10 @@ export class BrowserAuthorizations {
     await db.query("UPDATE human_action_cards SET status='applied',answer=?,answered_by='browser',updated_at=? WHERE source_ref=? AND kind='browser_authorization' AND status IN ('open','claimed')")
       .run(JSON.stringify({state:"available"}),this.store.timestamp(),row.id);
     const done = await db.query("UPDATE browser_authorizations SET status='applied',next_poll=?,detail=? WHERE id=? AND status='verified'").run(renewAt,detail,row.id);
-    if (done.changes) await this.store.appendEvent("human-action.updated",{kind:"browser_authorization",status:"applied",projectId:spec.projectId});
+    if (done.changes) {
+      await this.store.appendEvent("human-action.updated",{kind:"browser_authorization",status:"applied",projectId:spec.projectId});
+      this.transitioned();
+    }
     await this.vault.delete(key(row.id));
   }
   private async renew(row: Ticket, spec: LoginSpec) {
@@ -302,8 +351,10 @@ export class BrowserAuthorizations {
           const tabs = await this.linkedTabs(spec.accountId,row.tab_id);
           for (const tab of tabs.reverse()) {
             await this.chrome.openTab(spec.accountId,undefined,tab.id,true);
+            await this.chrome.watchLogin?.(spec.accountId,tab.id,spec.match);
             if ((await this.chrome.observe(spec.accountId,tab.id,spec.match)).matches) {
               await db.query("UPDATE browser_authorizations SET status='verified',tab_id=? WHERE id=? AND status='pending'").run(tab.id,row.id);
+              this.transitioned();
               break;
             }
           }
@@ -320,7 +371,7 @@ export class BrowserAuthorizations {
             await db.query("UPDATE browser_authorizations SET poll_seconds=?,next_poll=? WHERE id=? AND status='pending'").run(seconds,this.store.clock.now().getTime()+seconds*1000,row.id);
           } else await this.fail(row.id,"设备授权已拒绝或过期");
         }
-      } catch { /* A closed tab, unavailable provider, or pending browser restart can recover at the next observation. */ }
+      } catch { this.failedWork = true; }
     }
   }
 }

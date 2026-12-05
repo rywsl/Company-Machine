@@ -1,6 +1,7 @@
 import { pendingActions as selectPendingActions, secretRequestState } from "./pending-actions";
 import { ManagedBrowser } from "./managed-browser";
 import { BrowserWorkbench, browserCallbackPath, browserStreamPath, signedInBrowserAccounts } from "./browser-workbench";
+import { viewerWebSocket, workbenchSocketPath } from "./browser-socket";
 import { browserMailboxInbox } from "./foreman-mailbox";
 import { webStaticResponse } from "./web-static";
 import { readRunWorkLog, workLogBefore } from "./run-work-log";
@@ -337,6 +338,7 @@ function authorizedRequest(request: Request): boolean {
 }
 
 export interface BackendApp {
+  readonly browserWorkbench: BrowserWorkbench;
   store: SqliteStore;
   events: EventBus;
   vault: VaultAccess;
@@ -3303,7 +3305,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     storage.state.close();
     store.close();
   };
-  return { store, events, vault, storage, foreman, operator, runtimeRevisions, deliveries, ingress, registerRepository, fetch, recoverQueuedWork, stop, shutdown };
+  return { browserWorkbench, store, events, vault, storage, foreman, operator, runtimeRevisions, deliveries, ingress, registerRepository, fetch, recoverQueuedWork, stop, shutdown };
 }
 
 function isArchiveRoute(path: string): boolean {
@@ -4234,8 +4236,10 @@ export function startServer(options: BackendAppOptions & { port?: number; hostna
     server = Bun.serve({
       port: options.port ?? Number(process.env.PORT ?? 3000),
       hostname: options.hostname ?? process.env.HOST ?? "127.0.0.1",
+      websocket: viewerWebSocket,
       fetch(request, server) {
         const path = new URL(request.url).pathname;
+        if (workbenchSocketPath.test(path)) return app.browserWorkbench.sockets.upgrade(request,server);
         if ((request.method === "GET" && (path === "/api/v1/events" || browserStreamPath.test(path))) || isArchiveRoute(path)) server.timeout(request, 0);
         return app.fetch(request);
       },
