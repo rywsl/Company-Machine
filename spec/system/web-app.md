@@ -412,6 +412,8 @@ Operator 详情把生效的 Harness 与模型和共享连接配置分别呈现�
 
 本机回环地址默认采用单用户模式。设置 `MAO_AUTH_TOKEN` 后，API 和 SSE 必须使用对应的 Bearer token，写请求还需提供 `X-MAO-CSRF`，值由 `MAO_CSRF_TOKEN` 指定。绑定到非回环地址时也必须配置身份验证。CORS 不再默认开放到任意来源，跨源访问需要显式设置 `MAO_CORS_ORIGIN`。
 
+管理 API 校验浏览器写请求的 Origin。允许管理站自身及部署方配置的 CORS 来源；拒绝不透明来源和其他来源。无 Origin 的 CLI 请求沿用现有身份与 CSRF 校验。
+
 平台部署可以设置 `MAO_AUTH_SCOPES_JSON` 开启多主体范围控制。对象键是 Bearer token，值支持 `role`（`admin`、`foreman`、`operator`、`viewer`）、`business_systems` 和 `projects` 数组，数组中的 `*` 表示该维度的显式全范围授权。启用后即使请求来自回环地址也必须提供匹配的 Bearer token。业务系统、项目、运行和密钥请求按范围检查，产线、Conversion、Harness 配置和厂长邮箱控制需要 `foreman` 或 `admin`，Harness 配置与业务系统导入需要 `admin`。范围凭据查询全局聚合投影会被拒绝，避免通过列表接口侧漏其他业务系统。
 
 密钥值只在保险箱写入请求中出现。数据库、事件、Harness、Foreman 和普通 UI 只接触保险箱引用与状态。UI 展示语义化字段、图表、时间线和文件引用，底层 JSON 不作为用户详情内容渲染。

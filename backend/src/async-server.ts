@@ -8,6 +8,7 @@ import { BrowserWorkbench, browserCallbackPath, browserStreamPath, signedInBrows
 import { viewerWebSocket, workbenchSocketPath } from "./browser-socket";
 import { browserMailboxInbox } from "./foreman-mailbox";
 import { webStaticResponse } from "./web-static";
+import { allowsManagementWrite } from "./management-origin";
 import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { AsyncBusinessStore, openAsyncBusinessStore, packageAcceptanceTrigger, type AsyncHarnessProfile, type RuntimeControlEffects } from "./async-db";
@@ -190,9 +191,7 @@ function authorizedRequest(request: Request): boolean {
   if (["GET", "HEAD", "OPTIONS"].includes(request.method.toUpperCase())) return true;
   const csrf = process.env.MAO_CSRF_TOKEN?.trim();
   if ((process.env.MAO_AUTH_TOKEN?.trim() || configuredAuthScopes() !== undefined) && (!csrf || request.headers.get("x-mao-csrf") !== csrf)) return false;
-  const origin = request.headers.get("origin");
-  const configuredOrigin = process.env.MAO_CORS_ORIGIN?.trim();
-  return !origin || !configuredOrigin || origin === configuredOrigin;
+  return allowsManagementWrite(request);
 }
 
 function explicitSystemScope(principal: AuthPrincipal, systemId: string): boolean {

@@ -332,6 +332,12 @@ test("async control plane requires bearer auth and CSRF on protected writes", as
       body: JSON.stringify({ name: "blocked" }),
     }));
     expect(missingCsrf.status).toBe(401);
+    const foreignPage = await app.fetch(new Request("http://remote.example/api/async/business-systems", {
+      method: "POST",
+      headers: { origin: "https://machine.example", authorization: "Bearer async-auth", "x-mao-csrf": "async-csrf", "content-type": "application/json" },
+      body: JSON.stringify({ name: "foreign-page" }),
+    }));
+    expect(foreignPage.status).toBe(401);
     const created = await app.fetch(new Request("http://remote.example/api/async/business-systems", {
       method: "POST",
       headers: { authorization: "Bearer async-auth", "x-mao-csrf": "async-csrf", "content-type": "application/json" },
