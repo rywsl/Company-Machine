@@ -3,7 +3,7 @@ import { delimiter, dirname, join } from "node:path";
 import { bundledNode, ensureHarnessAdapter, releaseEntry } from "./harness-adapters";
 import { officialHarness } from "./harness";
 import { getActivePlatformSettings } from "./platform-settings";
-import type { HarnessDefinition, HarnessEvent, HarnessSession, HarnessSessionRequest, HarnessTransport } from "./harness";
+import type { HarnessDefinition, HarnessEvent, HarnessPlanEntry, HarnessSession, HarnessSessionRequest, HarnessTransport } from "./harness";
 import { decodeOfficialLine, officialAcpExecutable, spawnOfficialProcess } from "./harness";
 import { waitForHarness } from "./harness-turn";
 import { objectiveWorkerToolFromTitle, objectiveWorkerMcpNode, objectiveWorkerMcpTarget, type ObjectiveWorkerMcp } from "./objective-worker-mcp";
@@ -97,11 +97,9 @@ function executionParameterLabel(parameter: ExecutionParameter): string {
 function mergeConfigState(previous: Record<string, unknown>, updated: Record<string, unknown>): Record<string, unknown> {
   const next = configOptions(updated);
   if (!next.length) return { ...previous, ...updated };
-  const prior = configOptions(previous);
-  const byId = new Map(next.map((option) => [typeof option.id === "string" ? option.id : "", option]));
-  for (const option of prior) {
-    const id = typeof option.id === "string" ? option.id : "";
-    if (id && !byId.has(id)) byId.set(id, option);
+  const byId = new Map(configOptions(previous).map((option) => [option.id, option]));
+  for (const option of next) {
+    byId.set(option.id, { ...byId.get(option.id), ...option });
   }
   return { ...previous, ...updated, configOptions: [...byId.values()] };
 }
@@ -117,6 +115,44 @@ function optionValues(options: unknown): string[] {
     values.push(...optionValues(option.options));
   }
   return values;
+}
+
+function isPlanMode(value: string): boolean {
+  return ["plan", "planning", "planmode"].includes(value.toLowerCase().replace(/[-_]/g, ""));
+}
+
+export function discoverForemanAcpMode(state: Record<string, unknown>) {
+  const config = configOptions(state).flatMap((option) => {
+    const id = option.id;
+    const current = option.currentValue ?? option.current_value;
+    if (typeof id !== "string" || typeof current !== "string") return [];
+    const category = typeof option.category === "string" ? option.category : "";
+    const names = [category, id].map((value) => value.toLowerCase().replace(/-/g, "_"));
+    const collaboration = names.includes("collaboration_mode");
+    if (!collaboration && !names.some((value) => value === "mode" || value === "session_mode" || value === "approval_mode" || value === "permission_mode")) return [];
+    const values = optionValues(option.options);
+    const plan = values.find(isPlanMode);
+    return plan ? [{ id, current, values, plan, collaboration }] : [];
+  });
+  const selected = config.find(({ collaboration }) => collaboration) ?? config[0];
+  if (selected) return selected;
+  const modes = object(state.modes);
+  if (typeof modes?.currentModeId !== "string" || !Array.isArray(modes.availableModes)) return;
+  const values = modes.availableModes.map((mode) => object(mode)?.id).filter((id): id is string => typeof id === "string");
+  const plan = values.find(isPlanMode);
+  if (plan) return { id: undefined, current: modes.currentModeId, values, plan, collaboration: false };
+}
+
+function acpPlanEntries(entries: unknown): HarnessPlanEntry[] | undefined {
+  if (!Array.isArray(entries)) return;
+  return entries.flatMap((value) => {
+    const entry = object(value);
+    const content = entry?.content;
+    const status = entry?.status;
+    const priority = entry?.priority;
+    if (typeof content !== "string" || (status !== "pending" && status !== "in_progress" && status !== "completed")) return [];
+    return [{ content, status, priority: priority === "high" || priority === "low" ? priority : "medium" }];
+  });
 }
 
 function modelKey(value: string): string {
@@ -201,7 +237,13 @@ function decodeAcpEvent(message: Record<string, unknown>): HarnessEvent | null {
   const text = [params.text, params.delta, update?.text, content?.text].find((value): value is string => typeof value === "string");
   let eventType: HarnessEvent["type"];
   if (method === "session/update") {
-    if (discriminator === "tool_call" || discriminator === "tool_call_update") {
+    if (discriminator === "plan" || discriminator === "plan_update" || discriminator === "plan_removed") {
+      const plan = object(update?.plan);
+      const body = plan?.type === "markdown" && typeof plan.content === "string" ? plan.content : undefined;
+      const entries = discriminator === "plan_removed" || body !== undefined ? [] : acpPlanEntries(plan?.entries ?? update?.entries);
+      if (!entries) return null;
+      return { type: "plan.update", sessionId: typeof params.sessionId === "string" ? params.sessionId : undefined, plan: { entries, body } };
+    } else if (discriminator === "tool_call" || discriminator === "tool_call_update") {
       if (update?.status === "completed" || update?.status === "failed") eventType = "tool.finished";
       else if (discriminator === "tool_call" || update?.status === "in_progress") eventType = "tool.started";
       else return null;
@@ -318,11 +360,15 @@ class AcpSession implements HarnessSession {
   private chunk: Uint8Array | undefined;
   private offset = 0;
   private readonly queued: HarnessEvent[] = [];
+  private readonly receivedConfiguration = new Map<string, Record<string, unknown>>();
+  private readonly lifetime = new AbortController();
+  private reviewPlan?: HarnessSessionRequest["onForemanPlanReview"];
+  private previousMode?: string;
   private promptStarted = false;
 
   get promptSubmitted(): boolean { return this.promptStarted; }
 
-  constructor(private readonly process: AcpProcess, private readonly workerMcp?: ObjectiveWorkerMcp) {
+  constructor(private readonly process: AcpProcess, private readonly definition: HarnessDefinition, private readonly workerMcp?: ObjectiveWorkerMcp) {
     this.reader = process.stdout.getReader();
   }
 
@@ -333,7 +379,7 @@ class AcpSession implements HarnessSession {
     const initialized = await this.request(1, "initialize", {
       protocolVersion: 1,
       clientInfo: { name: "machine-agent-org", version: "1" },
-      clientCapabilities: {},
+      clientCapabilities: request.foremanMode === "plan" ? { plan: {} } : {},
     });
     if (initialized.protocolVersion !== 1) throw new Error("ACP agent did not negotiate protocol version 1");
     const additionalDirectories = [
@@ -362,7 +408,7 @@ class AcpSession implements HarnessSession {
           const restoredId: string = typeof restored.sessionId === "string" && restored.sessionId.trim() ? restored.sessionId : checkpoint;
           if (request.requireSessionResume && restoredId !== checkpoint) continue;
           this.sessionId = restoredId;
-          sessionState = restored;
+          sessionState = mergeConfigState(restored, this.takeConfiguration());
           break;
         } catch (error) {
           if (!(error instanceof AcpRpcError)) throw error;
@@ -374,7 +420,7 @@ class AcpSession implements HarnessSession {
       const created = await this.request(requestId(), "session/new", workspace);
       if (typeof created.sessionId !== "string" || !created.sessionId.trim()) throw new Error("ACP did not return a session id");
       this.sessionId = created.sessionId;
-      sessionState = created;
+      sessionState = mergeConfigState(created, this.takeConfiguration());
     }
     const configuredModel = modelOption(sessionState);
     const option = configuredModel ?? legacyModelOption(sessionState);
@@ -394,12 +440,12 @@ class AcpSession implements HarnessSession {
         const selectedModelOption = modelOption(updated);
         const selectedModelValue = selectedModelOption?.currentValue ?? selectedModelOption?.current_value;
         if (String(selectedModelValue) !== selectedModel) throw new Error("官方 Harness 未确认配置的模型");
-        sessionState = updated;
+        sessionState = mergeConfigState(sessionState, updated);
       } else {
         const updated = await this.request(requestId(), "session/set_model", { sessionId: this.id, modelId: selectedModel });
         const confirmed = legacyModelOption(updated)?.currentValue;
         if (confirmed !== undefined && confirmed !== selectedModel) throw new Error("官方 Harness 未确认配置的模型");
-        sessionState = updated;
+        sessionState = mergeConfigState(sessionState, updated);
       }
     }
     const effortOption = optionFor(sessionState, "thinkingEffort");
@@ -439,6 +485,9 @@ class AcpSession implements HarnessSession {
     if (unsupported.length && request.requireExecutionParameters) {
       throw new Error(`官方 Harness 未提供执行参数能力: ${unsupported.join(", ")}`);
     }
+    if (request.foremanMode) await this.configureForemanMode(request, state, requestId);
+    if (request.foremanMode === "plan") this.reviewPlan = request.onForemanPlanReview;
+    this.receivedConfiguration.clear();
     this.workerMcp?.bind(this.id);
     this.promptStarted = true;
     await this.write({ jsonrpc: "2.0", id: PROMPT_ID, method: "session/prompt", params: {
@@ -446,6 +495,74 @@ class AcpSession implements HarnessSession {
       prompt: [{ type: "text", text: request.contract + "\n\n" + request.task }],
     } });
     await request.onOfficialSession?.(this.id);
+  }
+
+  private takeConfiguration(): Record<string, unknown> {
+    const state = this.receivedConfiguration.get(this.id) ?? {};
+    this.receivedConfiguration.clear();
+    return state;
+  }
+
+  private captureConfiguration(message: Record<string, unknown>): boolean {
+    if (message.method !== "session/update") return false;
+    const params = object(message.params);
+    const update = object(params?.update);
+    const kind = update?.sessionUpdate;
+    if (kind !== "config_option_update" && kind !== "current_mode_update") return false;
+    const sessionId = params?.sessionId;
+    if (typeof sessionId !== "string" || (this.id && this.id !== sessionId)) return true;
+    const state = this.receivedConfiguration.get(sessionId) ?? {};
+    if (kind === "config_option_update") {
+      this.receivedConfiguration.set(sessionId, mergeConfigState(state, { configOptions: configOptions(update ?? {}) }));
+    } else if (typeof update?.currentModeId === "string") {
+      this.receivedConfiguration.set(sessionId, { ...state, currentModeId: update.currentModeId });
+    }
+    return true;
+  }
+
+  private async configureForemanMode(request: HarnessSessionRequest, initial: Record<string, unknown>, requestId: () => number): Promise<void> {
+    const state = mergeConfigState(initial, this.takeConfiguration());
+    const control = discoverForemanAcpMode(state);
+    const restoredPrevious = this.id === request.resumeId ? request.foremanPreviousMode : undefined;
+    const planning = request.foremanMode === "plan";
+    if (!control) {
+      if (planning) throw new Error(this.definition.displayName + " 未提供 ACP 原生计划模式");
+      if (restoredPrevious) throw new Error(this.definition.displayName + " 未公布可恢复的普通模式");
+      return;
+    }
+    const current = !control.collaboration && typeof state.currentModeId === "string" && control.values.includes(state.currentModeId)
+      ? state.currentModeId : control.current;
+    this.previousMode = current === control.plan ? restoredPrevious : current;
+    if ((current === control.plan) === planning) return;
+    let nextMode = control.plan;
+    if (planning) {
+      await request.onForemanPreviousMode?.(current, this.id);
+    } else {
+      const ordinary = control.values.filter((value) => value !== control.plan);
+      const next = ordinary.find((value) => value === restoredPrevious)
+        ?? ["default", "normal", "build", "execute"].map((id) => ordinary.find((value) => value.toLowerCase() === id)).find(Boolean)
+        ?? (ordinary.length === 1 ? ordinary[0] : undefined);
+      if (!next) throw new Error(this.definition.displayName + " 未公布可恢复的普通模式");
+      nextMode = next;
+    }
+    try {
+      const response = control.id
+        ? await this.request(requestId(), "session/set_config_option", { sessionId: this.id, configId: control.id, value: nextMode })
+        : await this.request(requestId(), "session/set_mode", { sessionId: this.id, modeId: nextMode });
+      const notified = this.takeConfiguration();
+      if (control.id) {
+        const confirmed = [...configOptions(response), ...configOptions(notified)].find((option) => option.id === control.id);
+        if ((confirmed?.currentValue ?? confirmed?.current_value) === nextMode) return;
+      } else {
+        // The legacy ACP method returns an empty result when the mode was accepted.
+        const currentMode = object(response.modes)?.currentModeId ?? response.currentModeId ?? notified.currentModeId;
+        if (currentMode === undefined || currentMode === nextMode) return;
+      }
+    } catch (error) {
+      if (!(error instanceof AcpRpcError)) throw error;
+      throw new Error(this.definition.displayName + (planning ? " 拒绝进入 ACP 原生计划模式" : " 拒绝恢复普通模式"), { cause: error });
+    }
+    throw new Error(this.definition.displayName + (planning ? " 未确认进入 ACP 原生计划模式" : " 未确认恢复普通模式"));
   }
 
   private async write(message: Record<string, unknown>): Promise<void> {
@@ -488,6 +605,17 @@ class AcpSession implements HarnessSession {
       const message = decodeLine(line);
       if (!message) throw new AcpParseError("Invalid ACP JSON-RPC message", line);
       if (typeof message.method === "string" && (typeof message.id === "number" || typeof message.id === "string")) {
+        const review = this.promptStarted ? this.foremanPlanPermission(message) : undefined;
+        if (review && this.reviewPlan) {
+          const callback = this.reviewPlan;
+          this.reviewPlan = undefined;
+          const decision = await waitForHarness(callback(review.body), this.lifetime.signal);
+          if (this.closed) return;
+          const optionId = decision === "execute" ? review.approve : review.revise;
+          const outcome = optionId ? { outcome: "selected", optionId } : { outcome: "cancelled" };
+          await this.write({ jsonrpc: "2.0", id: message.id, result: { outcome } });
+          continue;
+        }
         const permitted = this.allowWorkerPermission(message);
         await this.write({ jsonrpc: "2.0", id: message.id, ...(permitted
           ? { result: { outcome: { outcome: "selected", optionId: "approve_once" } } }
@@ -497,6 +625,61 @@ class AcpSession implements HarnessSession {
       return message;
     }
     return undefined;
+  }
+
+  private foremanPlanPermission(message: Record<string, unknown>): { body: string; approve: string; revise?: string } | undefined {
+    if (!this.reviewPlan || message.method !== "session/request_permission") return;
+    const params = object(message.params);
+    const toolCall = object(params?.toolCall);
+    if (params?.sessionId !== this.id || !toolCall || !Array.isArray(params.options)) return;
+    const choices = params.options.map(object);
+    const plan = object(toolCall.rawInput)?.plan;
+    const content = (Array.isArray(toolCall.content) ? toolCall.content : [])
+      .flatMap((value) => {
+        const content = object(object(value)?.content);
+        return content?.type === "text" && typeof content.text === "string" ? [content.text] : [];
+      });
+    const body = typeof plan === "string" ? plan : this.definition.id === "kimi-code" ? content[0] ?? "" : content.join("\n");
+    if (!body.trim()) return;
+    const hasChoice = (id: string, kind: string) => choices.some((option) => option?.optionId === id && option.kind === kind);
+    switch (this.definition.id) {
+      case "codex":
+        if (toolCall.kind === "switch_mode" && typeof toolCall.toolCallId === "string" && toolCall.toolCallId.startsWith("plan-review:")
+          && hasChoice("implement_plan", "allow_once") && hasChoice("revise_plan", "reject_once")) {
+          return { body, approve: "implement_plan", revise: "revise_plan" };
+        }
+        break;
+      case "claude-code": {
+        if (toolCall.kind !== "switch_mode" || toolCall.title !== "Approve Plan") break;
+        const modeOption: Record<string, string> = {
+          bypassPermissions: "exit-plan-bypass", auto: "exit-plan-auto", acceptEdits: "exit-plan-accept-edits", default: "exit-plan-default",
+        };
+        const prior = this.previousMode && Object.hasOwn(modeOption, this.previousMode) ? modeOption[this.previousMode] : undefined;
+        const approve = prior && choices.some((option) => option?.optionId === prior && (option.kind === "allow_once" || option.kind === "allow_always"))
+          ? prior : "exit-plan-default";
+        if ((approve !== "exit-plan-default" || hasChoice(approve, "allow_once")) && hasChoice("reject", "reject_once")) {
+          return { body, approve, revise: "reject" };
+        }
+        break;
+      }
+      case "zcode":
+        if (typeof plan === "string" && (toolCall.title === "Exit plan mode" || toolCall.title === "退出计划模式")
+          && hasChoice("approve", "allow_once") && hasChoice("reject", "reject_once")) {
+          return { body, approve: "approve", revise: "reject" };
+        }
+        break;
+      case "kimi-code":
+        if (toolCall.title === "ExitPlanMode" && hasChoice("plan_approve", "allow_once") && hasChoice("plan_revise", "reject_once")) {
+          return { body, approve: "plan_approve", revise: "plan_revise" };
+        }
+        break;
+      case "qwen-code":
+        if (object(toolCall._meta)?.toolName === "exit_plan_mode"
+          && hasChoice("restore_previous", "allow_once") && hasChoice("cancel", "reject_once")) {
+          return { body, approve: "restore_previous", revise: "cancel" };
+        }
+        break;
+    }
   }
 
   private allowWorkerPermission(message: Record<string, unknown>): boolean {
@@ -517,6 +700,7 @@ class AcpSession implements HarnessSession {
       const message = await this.readMessage();
       if (!message) throw new Error("ACP closed before " + method + " response");
       if (message.id === id && !message.method) return responseResult(message, method);
+      if (this.captureConfiguration(message)) continue;
       // Updates replayed during session restoration belong to the previous conversation.
       if (method === "session/load" || method === "session/resume" || "id" in message) continue;
       const event = decodeAcpEvent(message);
@@ -594,6 +778,7 @@ class AcpSession implements HarnessSession {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.lifetime.abort();
     try {
       await this.process.kill();
     } finally {
@@ -634,7 +819,7 @@ export class AcpTransport implements HarnessTransport {
       trustedForeman: request.trustedForeman, foremanWorkspace: request.foremanWorkspace, foremanHome: request.foremanHome, operatorSandboxGrant: request.operatorSandboxGrant, operatorSandboxMounts: request.operatorSandboxMounts,
       ...(request.objectiveWorkerMcp && { objectiveWorkerMailbox: request.objectiveWorkerMcp.root }),
     });
-    const session = new AcpSession(process, request.objectiveWorkerMcp);
+    const session = new AcpSession(process, this.definition, request.objectiveWorkerMcp);
     try {
       const startup = session.initialize(request, nativeModel, this.definition);
       await (signal ? waitForHarness(startup, signal) : startup);

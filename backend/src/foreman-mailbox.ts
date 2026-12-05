@@ -139,6 +139,7 @@ type Scope = {
   publishAuthoredProject?: PublishAuthoredProject;
   onOperation?: (record: { inboxId: string; id: string; op: string; ok: boolean; target?: string; code?: string }) => void;
   readOnly?: boolean;
+  canWrite?: () => boolean;
   resultRunId?: string;
 };
 type Operation = { method: "GET" | "POST" | "PATCH" | "PUT"; path: string; body?: Record<string, unknown> };
@@ -641,6 +642,14 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
         const { id, op, args } = command;
         if (!active) return denied(id, "FOREMAN_MAILBOX_CLOSED", "厂长邮箱已关闭");
         if (scope.readOnly && op !== "business.run.show") return denied(id, "FOREMAN_MAILBOX_READ_ONLY", "运行结果通知仅允许读取当前运行状态");
+        const refusePlanWrite = () => {
+          const code = "FOREMAN_PLAN_READ_ONLY";
+          scope.onOperation?.({ inboxId: scope.inboxId, id, op, ok: false, code });
+          return denied(id, code, "计划模式只允许查询，批准计划后可执行操作");
+        };
+        if (scope.canWrite?.() === false && ["project.register", "project.source.publish", "project.source.checkout"].includes(op)) {
+          return refusePlanWrite();
+        }
         if (op === "project.register") {
           const input = parseRepositoryRegistration(args);
           if (!input || !registerRepository || input.workspaceDir && !scope.captureProjectSource
@@ -712,6 +721,7 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
           scope.onOperation?.({ inboxId: scope.inboxId, id, op, ok: false, code: "FOREMAN_OPERATION_INVALID" });
           return denied(id, "FOREMAN_OPERATION_INVALID", "操作参数无效，或目标不在当前轮的范围内");
         }
+        if (request.method !== "GET" && scope.canWrite?.() === false) return refusePlanWrite();
         const targetSummary = [args.systemId, args.sourceSystemId, args.targetSystemId, args.runId, args.unitRunId, args.actionId, args.projectId, args.unitId, args.runtime, args.role].filter((v): v is string => typeof v === "string" && v.length > 0).join(":");
         const apply = async ({ fetchBusiness }: ForemanMailboxServices): Promise<CtlResponse> => {
           const businessRequest = new Request("http://localhost" + request.path, {

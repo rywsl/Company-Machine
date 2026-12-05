@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chooseTransport, compileOperatorSandboxGrant, decodeOfficialLine, foremanContainerNetwork, harnessCredentialVariable, harnessEndpointEnv, harnessFailureReason, harnessProcessCommand, officialAcpExecutable, officialCliInvocation, officialHarness, officialHarnesses, OfficialCliTransport, spawnOfficialProcess, supportsContainerMounts, windowsClaudeExecutable } from "../src/harness";
@@ -9,10 +9,29 @@ import type { HarnessEvent, HarnessSession } from "../src/harness";
 import { writePlatformContract } from "../src/platform-contract";
 import { setActivePlatformSettingsOverride } from "../src/platform-settings";
 import { selectedContainerClient, selectedContainerProvider } from "../runtime/selected";
+import { installArchiveFiles } from "../../deploy/harness/native-release";
 
 const acpRequest = { task: "构建项目", contract: "你是厂长", model: "kimi", cwd: "/workspace" };
 const acpDefinition = officialHarness("kimi-code")!;
 const encoder = new TextEncoder();
+
+test("extracts the selected Harness file from an XZ release or Windows ZIP regardless of the URL suffix", { timeout: 30_000 }, async () => {
+  const xz = "/Td6WFoAAATm1rRGAgAhARYAAAB0L+Wj4Cf/AJJdADecCtoz3oJoblcRyq9vx22Yrm7IEWCtwD8kZesg/7t7yhyzEsFGcVfB030YyccZJP7Mrvzwe705bWlzfkfqi3GSfc4Ygthqz1UhQMlWK0CISZZmRjGsY/3XaQe2O3xnrimYCdKNolP7XyDGjX/G9M88bf+1A/0FJgdqi74CYCus2gISU6X/F7hqS0CrGegArWEAAAAABy9QxKudXUYAAa4BgFAAAHgVxlyxxGf7AgAAAAAEWVo=";
+  const zip = "UEsDBBQAAAAIAEYAhl1wnSErBwAAAAUAAAAUAAAAZGlzdC9hbnRpZ3Jhdml0eS5leGVLzSspqgQAUEsDBBQAAAAIAEYAhl0o6kUnBwAAAAUAAAANAAAAdW50b3VjaGVkLnR4dEtJTc6vBABQSwECFAAUAAAACABGAIZdcJ0hKwcAAAAFAAAAFAAAAAAAAAAAAAAAgAEAAAAAZGlzdC9hbnRpZ3Jhdml0eS5leGVQSwECFAAUAAAACABGAIZdKOpFJwcAAAAFAAAADQAAAAAAAAAAAAAAgAE5AAAAdW50b3VjaGVkLnR4dFBLBQYAAAAAAgACAH0AAABrAAAAAAA=";
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "mao-native-archive-"));
+  try {
+    const variants: [string, string, string][] = [[xz, "opt/ZCode/resources/glm/zcode.cjs", "glm/zcode.cjs"]];
+    if (process.platform === "win32") variants.push([zip, "dist/antigravity.exe", "agy.exe"]);
+    for (const [archive, member, target] of variants) {
+      const installed = await installArchiveFiles(Buffer.from(archive, "base64"), root, (name) => name === member ? target : undefined);
+      expect([...installed]).toEqual([target]);
+      expect(await Bun.file(join(root, target)).text()).toBe("entry");
+      expect(existsSync(join(root, "untouched.txt"))).toBe(false);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("Foreman platform contract prioritizes declared business operations over environment discovery", async () => {
   const root = mkdtempSync(join(realpathSync(tmpdir()), "mao-platform-contract-"));
@@ -617,6 +636,135 @@ describe("official Harness boundary", () => {
     const missing = terminalFixture([initialized, created([option])], false, definition);
     await expect(missing.transport.start({ ...request, model: "target" })).rejects.toThrow("未提供配置的模型");
     expect(missing.writes.map(({ method }) => method)).toEqual(["initialize", "session/new"]);
+  });
+
+  test("enables native Foreman planning after a partial model switch and streams the plan", async () => {
+    const model = { id: "model", category: "model", currentValue: "base", options: [{ value: "base" }, { value: "target" }] };
+    const permissions = { id: "mode", category: "mode", currentValue: "danger-full-access",
+      options: [{ value: "danger-full-access" }, { value: "read-only" }] };
+    const collaboration = { id: "collaboration_mode", currentValue: "default", options: [{ value: "default" }, { value: "plan" }] };
+    const fixture = terminalFixture([
+      frame({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }),
+      frame({ jsonrpc: "2.0", id: 2, result: { sessionId: "s", configOptions: [model, permissions, collaboration] } }),
+      frame({ jsonrpc: "2.0", id: 4, result: { configOptions: [{ ...model, currentValue: "target" }] } }),
+      frame({ jsonrpc: "2.0", method: "session/update", params: {
+        sessionId: "s", update: { sessionUpdate: "config_option_update", configOptions: [{ ...collaboration, currentValue: "plan" }] },
+      } }),
+      frame({ jsonrpc: "2.0", id: 5, result: {} }),
+      frame({ jsonrpc: "2.0", method: "session/update", params: {
+        sessionId: "s", update: { sessionUpdate: "plan_update", plan: { type: "markdown", planId: "p", content: "# Plan\n1. Read" } },
+      } }),
+      frame({ jsonrpc: "2.0", method: "session/update", params: {
+        sessionId: "s", update: { sessionUpdate: "plan", entries: [{ priority: "high", status: "in_progress", content: "Read" }] },
+      } }),
+      frame({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } }),
+    ], false, officialHarness("codex")!);
+    const previousModes: string[][] = [];
+    const session = await fixture.transport.start({
+      ...acpRequest, model: "target", foremanMode: "plan",
+      onForemanPreviousMode(mode, sessionId) { previousModes.push([mode, sessionId]); },
+    });
+    const events = await collectPrompt(session);
+    expect(previousModes).toEqual([["default", "s"]]);
+    expect(fixture.writes.map(({ method }) => method)).toEqual(["initialize", "session/new", "session/set_config_option", "session/set_config_option", "session/prompt"]);
+    expect(fixture.writes[0].params?.clientCapabilities).toEqual({ plan: {} });
+    expect(fixture.writes[3].params).toEqual({ sessionId: "s", configId: "collaboration_mode", value: "plan" });
+    expect(events.map(({ type }) => type)).toEqual(["plan.update", "plan.update", "raw"]);
+    expect(events[0].plan?.body).toBe("# Plan\n1. Read");
+    expect(events[1].plan?.entries).toEqual([{ priority: "high", status: "in_progress", content: "Read" }]);
+  });
+
+  test("restores the exact mode of the resumed Foreman session before its next normal prompt", async () => {
+    const fixture = terminalFixture([
+      frame({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } }),
+      frame({ jsonrpc: "2.0", method: "session/update", params: {
+        sessionId: "s", update: { sessionUpdate: "current_mode_update", currentModeId: "plan" },
+      } }),
+      frame({ jsonrpc: "2.0", id: 2, result: { modes: {
+        currentModeId: "default", availableModes: [{ id: "default" }, { id: "plan" }, { id: "acceptEdits" }],
+      } } }),
+      frame({ jsonrpc: "2.0", id: 4, result: {} }),
+      frame({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } }),
+    ]);
+    const session = await fixture.transport.start({
+      ...acpRequest, resumeId: "s", foremanMode: "default", foremanPreviousMode: "acceptEdits",
+    });
+    await collectPrompt(session);
+    expect(fixture.writes.map(({ method }) => method)).toEqual(["initialize", "session/load", "session/set_mode", "session/prompt"]);
+    expect(fixture.writes[2].params).toEqual({ sessionId: "s", modeId: "acceptEdits" });
+  });
+
+  test("stops before sending the Foreman prompt if plan mode is missing or unconfirmed", async () => {
+    const collaboration = { id: "collaboration_mode", currentValue: "default", options: [{ value: "default" }, { value: "plan" }] };
+    const initialization = frame({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } });
+    const session = (configOptions: unknown[]) => frame({ jsonrpc: "2.0", id: 2, result: { sessionId: "s", configOptions } });
+    const missing = terminalFixture([initialization, session([{ id: "model", currentValue: "plan", options: [{ value: "plan" }] }])]);
+    await expect(missing.transport.start({ ...acpRequest, foremanMode: "plan" })).rejects.toThrow("未提供 ACP 原生计划模式");
+    expect(missing.writes.map(({ method }) => method)).toEqual(["initialize", "session/new"]);
+    const unconfirmed = terminalFixture([
+      initialization, session([collaboration]),
+      frame({ jsonrpc: "2.0", id: 4, result: { configOptions: [collaboration] } }),
+    ]);
+    await expect(unconfirmed.transport.start({ ...acpRequest, foremanMode: "plan" })).rejects.toThrow("未确认进入 ACP 原生计划模式");
+    expect(unconfirmed.writes.map(({ method }) => method)).toEqual(["initialize", "session/new", "session/set_config_option"]);
+  });
+
+  for (const decision of ["execute", "revise"] as const) test(`answers Codex plan review with the user's ${decision} decision`, async () => {
+    const fixture = terminalFixture([
+      frame({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }),
+      frame({ jsonrpc: "2.0", id: 2, result: { sessionId: "s", configOptions: [
+        { id: "collaboration_mode", currentValue: "plan", options: [{ value: "default" }, { value: "plan" }] },
+      ] } }),
+      frame({ jsonrpc: "2.0", id: 80, method: "session/request_permission", params: {
+        sessionId: "a-different-session", toolCall: { kind: "switch_mode", toolCallId: "plan-review:foreign", rawInput: { plan: "ignore" } },
+        options: [{ kind: "allow_once", optionId: "implement_plan" }, { kind: "reject_once", optionId: "revise_plan" }],
+      } }),
+      frame({ jsonrpc: "2.0", id: 81, method: "session/request_permission", params: {
+        sessionId: "s", toolCall: { kind: "switch_mode", toolCallId: "plan-review:own", rawInput: { plan: "# Approved plan" } },
+        options: [{ kind: "allow_once", optionId: "implement_plan" }, { kind: "reject_once", optionId: "revise_plan" }],
+      } }),
+      frame({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } }),
+    ], false, officialHarness("codex")!);
+    const plans: string[] = [];
+    await collectPrompt(await fixture.transport.start({
+      ...acpRequest, foremanMode: "plan", async onForemanPlanReview(body) { plans.push(body); return decision; },
+    }));
+    expect(plans).toEqual(["# Approved plan"]);
+    expect(fixture.writes[3]).toMatchObject({ id: 80, error: { code: -32601 } });
+    expect(fixture.writes[4]).toMatchObject({ id: 81, result: {
+      outcome: { outcome: "selected", optionId: decision === "execute" ? "implement_plan" : "revise_plan" },
+    } });
+  });
+
+  test("uses each adapter's plan approval and preserves the pre-plan permission mode", async () => {
+    const content = [{ type: "content", content: { type: "text", text: "# Plan" } }];
+    const reviews = [
+      { runtime: "claude-code", tool: { title: "Approve Plan", kind: "switch_mode", content }, approve: "exit-plan-accept-edits", deny: "reject", kind: "allow_always" },
+      { runtime: "zcode", tool: { title: "退出计划模式", rawInput: { plan: "# Plan" } }, approve: "approve", deny: "reject", kind: "allow_once" },
+      { runtime: "kimi-code", tool: { title: "ExitPlanMode", content: [...content, { type: "content", content: { type: "text", text: "Review instructions" } }] },
+        approve: "plan_approve", deny: "plan_revise", kind: "allow_once" },
+      { runtime: "qwen-code", tool: { title: "Approve plan", _meta: { toolName: "exit_plan_mode" }, content }, approve: "restore_previous", deny: "cancel", kind: "allow_once" },
+    ];
+    for (const { runtime, tool, approve, deny, kind } of reviews) {
+      const fixture = terminalFixture([
+        frame({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }),
+        frame({ jsonrpc: "2.0", id: 2, result: { sessionId: "s", modes: {
+          currentModeId: "acceptEdits", availableModes: [{ id: "acceptEdits" }, { id: "plan" }],
+        } } }),
+        frame({ jsonrpc: "2.0", id: 4, result: {} }),
+        frame({ jsonrpc: "2.0", id: 80, method: "session/request_permission", params: {
+          sessionId: "s", toolCall: { toolCallId: "tool", ...tool },
+          options: [{ kind, optionId: approve }, { kind: "reject_once", optionId: deny }],
+        } }),
+        frame({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } }),
+      ], false, officialHarness(runtime)!);
+      const plans: string[] = [];
+      await collectPrompt(await fixture.transport.start({
+        ...acpRequest, foremanMode: "plan", async onForemanPlanReview(body) { plans.push(body); return "execute"; },
+      }));
+      expect(plans).toEqual(["# Plan"]);
+      expect(fixture.writes.at(-1)).toMatchObject({ id: 80, result: { outcome: { outcome: "selected", optionId: approve } } });
+    }
   });
 
   test("resolves an unqualified model against namespaced official ACP values", async () => {

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { chmodSync, copyFileSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import antigravity from "./antigravity-cli/binaries.json";
 
 type Archive = { url: string; digest: string; algorithm: "sha256" | "sha512" };
@@ -21,19 +22,72 @@ async function download(release: Archive) {
   throw new Error("无法下载或校验 Harness 发行包");
 }
 
+async function tar(args: string[]) {
+  const child = Bun.spawn(["tar", ...args], { stdout: "pipe", stderr: "ignore" });
+  const [status, stdout] = await Promise.all([child.exited, new Response(child.stdout).text()]);
+  if (status !== 0) throw new Error("Harness 发行包解压失败");
+  return stdout;
+}
+
+export async function installArchiveFiles(bytes: Uint8Array, root: string, select: (name: string) => string | undefined) {
+  const installed = new Set<string>();
+  const write = (target: string, save: (path: string) => unknown | Promise<unknown>) => {
+    const path = join(root, target);
+    mkdirSync(dirname(path), { recursive: true });
+    return Promise.resolve(save(path)).then(() => { installed.add(target); });
+  };
+  const signature = Buffer.from(bytes.subarray(0, 6)).toString("hex");
+  // Windows Antigravity ships ZIP. ZCode's x64 release is XZ despite its URL suffix.
+  if (signature.startsWith("504b0304") || signature === "fd377a585a00") {
+    const staging = mkdtempSync(join(tmpdir(), "mao-harness-archive-"));
+    try {
+      const archive = join(staging, "release.archive");
+      const manifest = join(staging, "files.txt");
+      const unpacked = join(staging, "unpacked");
+      mkdirSync(unpacked);
+      await Bun.write(archive, bytes);
+      const names = (await tar(["-tf", archive])).split(/\r?\n/).flatMap((name) => {
+        if (!name || name.trim() !== name || /^[-/]/.test(name) || name.endsWith("/") || /[:\\\r\t]/.test(name) || name.split("/").includes("..")) return [];
+        const target = select(name);
+        return target ? [{ name, target }] : [];
+      });
+      if (names.length) {
+        await Bun.write(manifest, names.map(({ name }) => name).join("\n") + "\n");
+        await tar(["-xf", archive, "-C", unpacked, "-T", manifest]);
+        const unpackedRoot = realpathSync(unpacked);
+        for (const { name, target } of names) {
+          const source = join(unpackedRoot, name);
+          if (!lstatSync(source, { throwIfNoEntry: false })?.isFile()) continue;
+          const resolved = realpathSync(source);
+          const within = relative(unpackedRoot, resolved);
+          if (isAbsolute(within) || within.startsWith("..")) continue;
+          await write(target, (path) => copyFileSync(resolved, path));
+        }
+      }
+    } finally {
+      rmSync(staging, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+    }
+  } else {
+    const archive = new Bun.Archive(signature.startsWith("28b52ffd") ? Bun.zstdDecompressSync(bytes) : bytes);
+    for (const [name, file] of await archive.files()) {
+      const target = select(name);
+      if (target) await write(target, (path) => Bun.write(path, file));
+    }
+  }
+  return installed;
+}
+
 export async function installNativeRelease(runtime: string, root: string) {
   if (runtime === "antigravity-cli") {
     const target = (antigravity as Record<string, { url: string; sha256: string }>)[process.platform + "-" + process.arch];
     if (!target) throw new Error("当前系统架构没有对应的 Antigravity 发行包");
-    const archive = new Bun.Archive(await download({ url: target.url, digest: target.sha256, algorithm: "sha256" }));
+    const archive = await download({ url: target.url, digest: target.sha256, algorithm: "sha256" });
     const bin = process.platform === "win32" ? "agy.exe" : "agy";
-    for (const [name, file] of await archive.files()) {
-      if (![bin, process.platform === "win32" ? "antigravity.exe" : "antigravity"].includes(basename(name))) continue;
-      await Bun.write(join(root, bin), file);
-      chmodSync(join(root, bin), 0o755);
-      return;
-    }
-    throw new Error("Antigravity 发行包缺少启动文件");
+    const alternatives = [bin, process.platform === "win32" ? "antigravity.exe" : "antigravity"];
+    const installed = await installArchiveFiles(archive, root, (name) => alternatives.includes(basename(name)) ? bin : undefined);
+    if (!installed.has(bin)) throw new Error("Antigravity 发行包缺少启动文件");
+    chmodSync(join(root, bin), 0o755);
+    return;
   }
   if (runtime === "zcode") {
     // The desktop archive contains the portable JS app-server and its provider catalog.
@@ -44,17 +98,11 @@ export async function installNativeRelease(runtime: string, root: string) {
       algorithm: "sha512",
       digest: arm ? "ErmV/pyqGySJxBKOjA5gGTe8KikNdxKS5WzlfvF0kjpQjnw1BQ879DU8dxGdwZxLksLVAKSmRllIhhJ0mnjpeQ==" : "2H0nBbCTHQU3w0UBRNslUmG7IAW3KXUN+ByV8FVqbyhx02W8XoA/QBGOQwUuc5bH1LJxRLJayLdxVs2YujDBWA==",
     });
-    const files = await new Bun.Archive(Bun.zstdDecompressSync(bytes)).files();
-    let entry = false;
-    for (const [name, file] of files) {
+    const installed = await installArchiveFiles(bytes, root, (name) => {
       const suffix = name.match(/(?:^|\/)resources\/(glm\/.+|config\/provider\/.+)$/)?.[1] ?? name.match(/(?:^|\/)usr\/lib\/zcode\/(glm\/.+|config\/provider\/.+)$/)?.[1];
-      if (!suffix || suffix.includes("..") || suffix.includes("\\")) continue;
-      const path = join(root, suffix);
-      mkdirSync(dirname(path), { recursive: true });
-      await Bun.write(path, file);
-      if (suffix === "glm/zcode.cjs") entry = true;
-    }
-    if (!entry) throw new Error("ZCode 发行包缺少启动文件");
+      return suffix && !suffix.includes("..") && !suffix.includes("\\") ? suffix : undefined;
+    });
+    if (!installed.has("glm/zcode.cjs")) throw new Error("ZCode 发行包缺少启动文件");
   }
 }
 

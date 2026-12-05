@@ -19,6 +19,7 @@ import { repositoryReference, repositorySourcesToRemove } from "./project-source
 import { authoredProjectPublication, authoredProjectSourceReceipt, type AuthoredProjectPublication, type AuthoredProjectSnapshot } from "./authored-project-source";
 import type { AsyncStorageProviders } from "./storage-factory";
 import { asyncTableColumns, type AsyncStateDatabase } from "./state-database";
+import { foremanPlanModeKey, foremanPlanScope, foremanPlansSchema, nextForemanPlan, planExecutionInput, planOwnerQuery, projectForemanPlan, type ForemanPlanRow, type ForemanPlanPatch, type ForemanPlanEntry } from "./foreman-plans";
 import { archivePublicationSchema } from "./archive-publications";
 import { archiveInstallationSchema } from "./archive-installation-schema";
 import { authoredMachineStateSchema } from "./authored-machine-state";
@@ -243,6 +244,7 @@ export class AsyncBusinessStore {
         metadata TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
       );
       ${factoryLinksSchema}
+      ${foremanPlansSchema}
       CREATE TABLE IF NOT EXISTS projects (
         id TEXT PRIMARY KEY, business_system_id TEXT, name TEXT NOT NULL,
         metadata TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
@@ -2621,8 +2623,18 @@ export class AsyncBusinessStore {
     }
   }
 
-  async enqueueForemanTalk(input: { role?: string; body: string; metadata?: Record<string, unknown> }, improvement?: ImprovementDraft): Promise<{ message: TalkMessage; envelope: ForemanEnvelope; events: Event[]; improvement?: ImprovementRequest }> {
+  async enqueueForemanTalk(input: { role?: string; body: string; metadata?: Record<string, unknown> }, improvement?: ImprovementDraft, humanChat = false): Promise<{ message: TalkMessage; envelope: ForemanEnvelope; events: Event[]; improvement?: ImprovementRequest }> {
     return this.atomic(async (transaction) => {
+      if (humanChat) {
+        const metadata = { ...input.metadata, foreman_mode: await this.getForemanPlanMode(transaction) ? "plan" : "default" };
+        input = { ...input, metadata };
+        const reviews = await transaction.query<ForemanPlanRow>("SELECT * FROM foreman_plans WHERE scope_key=? AND status='ready' AND review_token IS NOT NULL" + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE")).all(foremanPlanScope(metadata));
+        for (const review of reviews) {
+          await transaction.query("UPDATE foreman_plans SET review_token=NULL WHERE id=?").run(review.id);
+          await this.appendEventWith(transaction, "foreman.plan.updated", { inboxId: review.id, plan: { ...projectForemanPlan(review), nativeReview: false },
+            businessSystemId: input.metadata?.business_system_id, projectId: input.metadata?.project_id });
+        }
+      }
       if (!improvement) return this.insertForemanTalk(transaction, input);
       const value = await this.insertImprovement(transaction, improvement);
       const metadata = { ...input.metadata, improvement_id: value.id, business_system_id: value.businessSystemId,
@@ -4025,6 +4037,115 @@ export class AsyncBusinessStore {
     await db.query(upsert(this.dbDialect, "platform_kv", ["key", "value", "updated_at"], ["key"], ["value", "updated_at"]))
       .run(key, json(data), updatedAt);
     return { value: data, updatedAt };
+  }
+
+  async getForemanPlanMode(db = this.db) {
+    const column = this.dbDialect === "mysql" ? "`key`" : "key";
+    const row = await db.query<{value: string}>(`SELECT value FROM platform_kv WHERE ${column}=?`).get(foremanPlanModeKey);
+    return parseJson(row?.value).enabled === true;
+  }
+
+  async setForemanPlanMode(enabled: boolean) {
+    const event = await this.atomic(async (db) => {
+      await this.setPlatformRecord(foremanPlanModeKey, { enabled: enabled }, db);
+      return await this.appendEventWith(db, "foreman.plan-mode.updated", { enabled });
+    });
+    return event;
+  }
+
+  async getForemanPlan(inboxId: string) {
+    const row = await this.db.query<ForemanPlanRow>("SELECT * FROM foreman_plans WHERE id=?").get(inboxId);
+    return row ? projectForemanPlan(row) : undefined;
+  }
+
+  async listForemanPlans(inboxIds: string[]) {
+    if (!inboxIds.length) return [];
+    const params = inboxIds.map(() => "?").join(",");
+    const rows = await this.db.query<ForemanPlanRow>(`SELECT * FROM foreman_plans WHERE id IN (${params})`).all(...inboxIds);
+    return rows.map(projectForemanPlan);
+  }
+
+  async saveForemanPlan(inboxId: string, claimToken: string, patch: ForemanPlanPatch) {
+    const result = await this.atomic(async (db) => {
+      const owner = await db.query(planOwnerQuery + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE")).get(inboxId);
+      if (owner?.status !== "claimed" || owner.claim_token !== claimToken) return;
+      const row = await db.query<ForemanPlanRow>("SELECT * FROM foreman_plans WHERE id=?" + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE")).get(inboxId);
+      const previous = row ? projectForemanPlan(row) : undefined;
+      const plan = nextForemanPlan(inboxId, previous, patch);
+      if (plan.status === "executing") return { plan };
+      const metadata = parseJson(owner.metadata);
+      const scope = foremanPlanScope(metadata);
+      if (plan.nativeReview) {
+        // A revision may have been queued while this proposal was still streaming.
+        const newer = await db.query("SELECT m.metadata FROM foreman_outbox t JOIN business_talk_messages m ON t.message_id=m.id WHERE t.queue_seq>? AND m.role='user'").all(owner.queue_seq);
+        if (newer.some((item) => { const next = parseJson(item.metadata); return next.foreman_mode && foremanPlanScope(next) === scope; })) plan.nativeReview = false;
+      }
+      if (previous && JSON.stringify(previous) === JSON.stringify(plan) && row?.review_token === (plan.nativeReview ? claimToken : null)) return { plan };
+      const columns = ["id", "scope_key", "version", "body", "entries", "status", "review_token"];
+      await db.query(upsert(this.dbDialect, "foreman_plans", columns, ["id"], columns.slice(1)))
+        .run(inboxId, scope, plan.version, plan.body, json(plan.entries), plan.status, plan.nativeReview ? claimToken : null);
+      const event = await this.appendEventWith(db, "foreman.plan.updated", { inboxId, plan, businessSystemId: metadata.business_system_id, projectId: metadata.project_id });
+      return { plan, event };
+    });
+    return result?.plan;
+  }
+
+  async setForemanPlanExecutionEntries(executionInboxId: string, claimToken: string, entries: ForemanPlanEntry[]) {
+    const updated = await this.atomic(async (db) => {
+      const owner = await db.query(planOwnerQuery + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE")).get(executionInboxId);
+      if (owner?.status !== "claimed" || owner.claim_token !== claimToken) return;
+      const row = await db.query<ForemanPlanRow>("SELECT * FROM foreman_plans WHERE execution_id=? AND status='executing'" + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE")).get(executionInboxId);
+      if (!row || row.entries === json(entries)) return;
+      await db.query("UPDATE foreman_plans SET entries=? WHERE id=?").run(json(entries), row.id);
+      const plan = { ...projectForemanPlan(row), entries };
+      const metadata = parseJson(owner.metadata);
+      return await this.appendEventWith(db, "foreman.plan.updated", { inboxId: row.id, plan, businessSystemId: metadata.business_system_id, projectId: metadata.project_id });
+    });
+    return updated;
+  }
+
+  async acceptForemanPlanReview(inboxId: string, claimToken: string, version: number) {
+    const result = await this.db.query(`UPDATE foreman_plans SET review_token=NULL
+      WHERE id=? AND version=? AND status='executing' AND execution_id=? AND review_token=?
+      AND EXISTS (SELECT 1 FROM foreman_outbox WHERE id=? AND status='claimed' AND claim_token=?)`)
+      .run(inboxId, version, inboxId, claimToken, inboxId, claimToken);
+    return Boolean(result.changes);
+  }
+
+  async recoverForemanPlanApprovals() {
+    // An approval persisted before the ACP process acknowledged it can still be delivered.
+    const orphaned = await this.db.query<{id: string; version: number}>(`SELECT p.id,p.version FROM foreman_plans p
+      JOIN foreman_outbox t ON t.id=p.id WHERE p.status='executing' AND p.review_token IS NOT NULL
+      AND t.status<>'cancelled' AND (t.status<>'claimed' OR t.claim_token IS NULL OR t.claim_token<>p.review_token)`).all();
+    for (const row of orphaned) {
+      await this.executeForemanPlan(row.id, Number(row.version));
+    }
+  }
+
+  async executeForemanPlan(inboxId: string, version: number) {
+    return this.atomic(async (db) => {
+      const owner = await db.query(planOwnerQuery + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE")).get(inboxId);
+      const row = await db.query<ForemanPlanRow>("SELECT * FROM foreman_plans WHERE id=?" + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE")).get(inboxId);
+      if (!owner || !row) return { code: 404 as const };
+      const plan = projectForemanPlan(row);
+      if (version !== plan.version || plan.status === "draft") return { code: 409 as const };
+      const replay = plan.status === "executing";
+      const live = Boolean(row.review_token && row.review_token === owner.claim_token && owner.status === "claimed");
+      if (replay && (!row.review_token || live || owner.status === "cancelled")) {
+        return { code: 200 as const, plan, events: [] as Event[], enabled: await this.getForemanPlanMode(db) };
+      }
+      const metadata = parseJson(owner.metadata);
+      const queued = live ? undefined : await this.insertForemanTalk(db, planExecutionInput(plan, metadata));
+      plan.status = "executing";
+      plan.nativeReview = false;
+      await db.query("UPDATE foreman_plans SET status='executing',review_token=?,execution_id=? WHERE id=?")
+        .run(live ? row.review_token : null, queued?.envelope.id ?? inboxId, inboxId);
+      const enabled = replay && await this.getForemanPlanMode(db);
+      if (!replay) await this.setPlatformRecord(foremanPlanModeKey, { enabled: false }, db);
+      const events = [...(queued?.events ?? []), await this.appendEventWith(db, "foreman.plan-mode.updated", { enabled }),
+        await this.appendEventWith(db, "foreman.plan.updated", { inboxId, plan, businessSystemId: metadata.business_system_id, projectId: metadata.project_id })];
+      return { code: 200 as const, plan, enabled, queued, events };
+    });
   }
 
   async clearForemanSessions(): Promise<number> {
