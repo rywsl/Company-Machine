@@ -187,7 +187,7 @@ Qwen Code 收到部署或项目注入的 `OPENAI_API_KEY` 时，调用方传递 
 
 Kimi Code 本机进程和本地 Linux 容器使用平台临时生成的 provider TOML 注入项目凭据。容器以只读挂载读取 `/tmp/config.toml`，其余会话目录在容器临时文件系统中。配置在托管出网环境确定后生成，并随本次启动结束清理。显式设置 `KIMI_CODE_HOME` 的部署沿用自己的配置。Kimi ACP 的 `thinking` 只声明 `on` 与 `off` 或仅声明 `on` 时，仅允许模型和运行时均支持的显式开关，模型默认省略参数。
 
-活动 Bun 控制面只传递官方已确认的执行参数。Claude Code 的 `thinking_effort` 和 `session_budget_usd` 分别映射为 `--effort` 与 `--max-budget-usd`，Codex 的 `thinking_effort` 映射为 `-c model_reasoning_effort=...`。ACP 在 `session/new`、`session/resume` 或 `session/load` 返回 `configOptions` 后，按 Harness 声明的 option id 设置 `model`、`thinking_effort`、`context`、`max_turns` 和 `session_budget_usd`，未声明的选项不会伪造 CLI 参数。可信 Foreman 容器才允许 Claude Code `--dangerously-skip-permissions`、Codex `--dangerously-bypass-approvals-and-sandbox` 和 Kimi Code `--auto`，普通 Operator 与宿主执行不传入这些选项。
+活动 Bun 控制面只传递官方已确认的执行参数。Claude Code 的 `thinking_effort` 映射为 `--effort`，Codex 的 `thinking_effort` 映射为 `-c model_reasoning_effort=...`。ACP 在 `session/new`、`session/resume` 或 `session/load` 返回 `configOptions` 后，按 Harness 声明的 option id 设置 `model`、`thinking_effort`、`context` 和 `max_turns`，未声明的选项不会伪造 CLI 参数。可信 Foreman 容器才允许 Claude Code `--dangerously-skip-permissions`、Codex `--dangerously-bypass-approvals-and-sandbox` 和 Kimi Code `--auto`，普通 Operator 与宿主执行不传入这些选项。
 
 异步控制面的本地 Linux DeepSeek Operator 容器把 `$DSH_HOME/sessions` 挂载到控制面根目录下的私有目录。目录按 UnitRun、固定 Harness profile、镜像、模型和修订确定。引擎使用与 UnitRun 对应的固定容器名。重新领取时，控制面核对数据库中的当前领取凭据，按不可变容器 ID 清理前一领取留下的同名容器，再沿用原会话 ID 和目录。缺少目录、引擎不能清理原容器或 ACP 无法恢复时，工位保留可诊断失败。该部署方式依赖同一个本地引擎与控制面状态目录。会话目录与容器的临时配置和凭据目录分开。
 

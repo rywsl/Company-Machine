@@ -1049,8 +1049,6 @@ type HarnessForm = {
   context: string;
   image: string;
   network: string;
-  session_budget_usd: string;
-  daily_budget_usd: string;
   mode: string;
   execution_mode: string;
 };
@@ -1059,10 +1057,8 @@ function emptyHarnessForm(
   role: string,
   runtime: string,
   profile?: HarnessProfile | null,
-  sharedProfile?: HarnessProfile | null,
   platformImage?: string,
 ): HarnessForm {
-  const shared = role === "operator" ? sharedProfile : undefined;
   return {
     runtime: profile?.runtime ?? runtime,
     interface_type: profile?.interface_type === "anthropic" || profile?.interface_type === "gemini"
@@ -1075,8 +1071,6 @@ function emptyHarnessForm(
     context: String(profile?.context ?? (role === "foreman" ? 500000 : 256000)),
     image: profile?.image ?? platformImage ?? "",
     network: profile?.execution_mode === "native_host" ? "bridge" : profile?.network ?? "bridge",
-    session_budget_usd: String(profile?.session_budget_usd ?? shared?.session_budget_usd ?? 1),
-    daily_budget_usd: String(profile?.daily_budget_usd ?? shared?.daily_budget_usd ?? 10),
     mode: role === "foreman" ? (profile?.mode ?? "resident") : "session",
     execution_mode: profile?.execution_mode ?? "trusted_container",
   };
@@ -1110,9 +1104,8 @@ function HarnessConfigPanel({
   const [localMode, setLocalMode] = useState(() => initialProfile
     ? initialProfile.execution_mode === "native_host"
     : runtimes.find((item) => item.id === initialRuntimeId)?.execution_scope === "local");
-  const sharedProfile = role === "operator" ? bootstrap.foreman.profile : undefined;
   const [form, setForm] = useState<HarnessForm>(() => {
-    const next = emptyHarnessForm(role, initialRuntimeId, initialProfile, sharedProfile, bootstrap.trusted_foreman_image?.image ?? undefined);
+    const next = emptyHarnessForm(role, initialRuntimeId, initialProfile, bootstrap.trusted_foreman_image?.image ?? undefined);
     return localMode ? { ...next, execution_mode: "native_host", image: "", model: next.model || "default" } : next;
   });
   const thinkingOptions = useThinkingOptions(form);
@@ -1159,7 +1152,7 @@ function HarnessConfigPanel({
     setCatalog(null);
     setModelPickerOpen(false);
     setModelQuery("");
-    if (profile) setForm(emptyHarnessForm(role, profile.runtime, profile, sharedProfile, bootstrap.trusted_foreman_image?.image ?? undefined));
+    if (profile) setForm(emptyHarnessForm(role, profile.runtime, profile, bootstrap.trusted_foreman_image?.image ?? undefined));
   };
   const loadPreset = (id: string) => {
     const profile = presetProfiles.find((item) => item.id === id);
@@ -1171,10 +1164,10 @@ function HarnessConfigPanel({
       const current = profiles.find((item) => item.id === selectedProfile);
       setApiKeySource(current?.api_key_configured ? current.id : "");
       setLocalMode(false);
-      setForm(emptyHarnessForm(role, initialRuntime ?? runtimes[0]?.id ?? "", current, sharedProfile, bootstrap.trusted_foreman_image?.image ?? undefined));
+      setForm(emptyHarnessForm(role, initialRuntime ?? runtimes[0]?.id ?? "", current, bootstrap.trusted_foreman_image?.image ?? undefined));
       return;
     }
-    const next = emptyHarnessForm(role, profile.runtime, profile, sharedProfile, bootstrap.trusted_foreman_image?.image ?? undefined);
+    const next = emptyHarnessForm(role, profile.runtime, profile, bootstrap.trusted_foreman_image?.image ?? undefined);
     setForm(next);
     setLocalMode(Boolean(profile.local_configured || profile.execution_mode === "native_host" && !profile.base_url && !profile.api_key_configured));
     setApiKeySource(profile.api_key_configured ? profile.id : "");
@@ -1186,7 +1179,7 @@ function HarnessConfigPanel({
       return;
     }
     const profile = profiles.find((item) => item.runtime === runtime);
-    const next = emptyHarnessForm(role, runtime, profile, sharedProfile, bootstrap.trusted_foreman_image?.image ?? undefined);
+    const next = emptyHarnessForm(role, runtime, profile, bootstrap.trusted_foreman_image?.image ?? undefined);
     setForm({ ...next, base_url: "", image: "", execution_mode: "native_host", model: profile?.model || "default" });
     setLocalMode(true);
     setSelectedPresetId(profile?.id ?? "");
@@ -1212,8 +1205,6 @@ function HarnessConfigPanel({
         api_key: localMode ? undefined : newVaultKey.trim() || undefined,
         api_key_profile_id: localMode ? undefined : apiKeySource || undefined,
         context: Number(form.context),
-        session_budget_usd: Number(form.session_budget_usd),
-        daily_budget_usd: Number(form.daily_budget_usd),
       });
       setSavedProfile(result.profile);
       setSelectedProfile(result.profile.id);
@@ -1541,28 +1532,6 @@ function HarnessConfigPanel({
                 <option value="session">单轮会话（session）</option>
                 {role === "foreman" && <option value="resident">常驻值守（resident）</option>}
               </select>
-            </label>
-          </div>
-          <div className="config-grid">
-            <label className="config-field">
-              <span title="单次会话允许使用的费用上限">单次会话预算</span>
-              <input
-                type="number"
-                min="0"
-                step="0.01"
-                value={form.session_budget_usd}
-                onChange={(event) => update("session_budget_usd", event.target.value)}
-              />
-            </label>
-            <label className="config-field">
-              <span title="每天允许使用的费用上限">每日预算</span>
-              <input
-                type="number"
-                min="0"
-                step="0.01"
-                value={form.daily_budget_usd}
-                onChange={(event) => update("daily_budget_usd", event.target.value)}
-              />
             </label>
           </div>
         </details>
@@ -5118,8 +5087,6 @@ export function App(): ReactElement {
       model: patch.model ?? current.model,
       thinking_effort: patch.thinking_effort === "" ? null : patch.thinking_effort,
       context: current.context,
-      session_budget_usd: current.session_budget_usd,
-      daily_budget_usd: current.daily_budget_usd,
       mode: current.mode,
       execution_mode: executionMode,
       image: executionMode === "trusted_container" ? current.image : undefined,

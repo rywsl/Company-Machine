@@ -344,7 +344,6 @@ export class ForemanCoordinator {
         requireModelSelection: Boolean(profile.model),
         thinkingEffort: profile.thinkingEffort,
         contextTokens: profile.contextTokens,
-        sessionBudgetUsd: profile.sessionBudgetUsd,
         env: {
           ...(!profile.image ? this.options.factoryEnv : undefined), ...harnessEndpointEnv(definition, credential?.baseUrl ?? profile.baseUrl),
           ...(credential ? { [credential.variable]: credential.value } : undefined),

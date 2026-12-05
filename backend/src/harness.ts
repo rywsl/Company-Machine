@@ -116,7 +116,6 @@ export interface HarnessSessionRequest {
   /** Requested per-session turn limit when the official Harness exposes it. */
   maxTurns?: number;
   /** Requested per-session spend cap when the official Harness exposes it. */
-  sessionBudgetUsd?: number;
   /** Reject startup when one of the requested execution options is unavailable. */
   requireExecutionParameters?: boolean;
   cwd: string;
@@ -377,12 +376,10 @@ export function officialCliInvocation(definition: HarnessDefinition, request: Ha
   if (definition.id === "claude-code") {
     const effort = request.thinkingEffort && ["low", "medium", "high", "xhigh", "max"].includes(request.thinkingEffort)
       ? ["--effort", request.thinkingEffort] : [];
-    const budget = typeof request.sessionBudgetUsd === "number" && Number.isFinite(request.sessionBudgetUsd) && request.sessionBudgetUsd > 0
-      ? ["--max-budget-usd", String(request.sessionBudgetUsd)] : [];
     const context = typeof request.contextTokens === "number" && Number.isInteger(request.contextTokens) && request.contextTokens >= 100_000 && request.contextTokens <= 1_000_000
       ? ["--autocompact", String(request.contextTokens)] : [];
     const trust = request.trustedForeman || request.operatorWritableWorkspace ? ["--dangerously-skip-permissions"] : [];
-    return [executable, "--print", "--model", request.model, ...effort, ...budget, ...context, ...trust, "--output-format", "stream-json", "--verbose", "--include-partial-messages", ...(request.resumeId ? ["--resume", request.resumeId] : []), "--", prompt];
+    return [executable, "--print", "--model", request.model, ...effort, ...context, ...trust, "--output-format", "stream-json", "--verbose", "--include-partial-messages", ...(request.resumeId ? ["--resume", request.resumeId] : []), "--", prompt];
   }
   if (definition.id === "kimi-code") return [executable, "--model", request.model, "--output-format", "stream-json", ...(request.resumeId ? ["--session", request.resumeId] : []), "--prompt", prompt];
   if (definition.id === "antigravity-cli") return [executable, "--prompt", prompt, "--model", request.model, "--output-format", "stream-json", ...(request.resumeId ? ["--conversation", request.resumeId] : [])];

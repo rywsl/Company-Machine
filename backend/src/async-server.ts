@@ -1519,7 +1519,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           id: String(existing.id), runtime: String(existing.runtime), role: String(existing.role), baseUrl: String(existing.base_url ?? ""),
           model: String(existing.model ?? ""), mode: String(existing.mode ?? "session"), executionMode: existing.execution_mode === "trusted_container" ? "trusted_container" : "native_host",
           thinkingEffort: typeof existing.thinking_effort === "string" ? existing.thinking_effort : undefined,
-          contextTokens: Number(existing.context_tokens ?? 256000), sessionBudgetUsd: Number(existing.session_budget_usd ?? 1), dailyBudgetUsd: Number(existing.daily_budget_usd ?? 10),
+          contextTokens: Number(existing.context_tokens ?? 256000),
           maxTurns: Number(existing.max_turns ?? 20),
           image: typeof existing.image === "string" ? existing.image : undefined, network: typeof existing.network === "string" ? existing.network : undefined,
           imageOrigin: existing.image_origin,

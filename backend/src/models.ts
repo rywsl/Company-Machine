@@ -279,8 +279,6 @@ export interface HarnessProfile {
   executionMode?: "trusted_container" | "native_host";
   thinkingEffort?: string;
   contextTokens?: number;
-  sessionBudgetUsd?: number;
-  dailyBudgetUsd?: number;
   maxTurns?: number;
   image?: string;
   imageOrigin?: "managed" | "pinned";
