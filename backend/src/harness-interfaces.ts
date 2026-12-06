@@ -11,6 +11,7 @@ export type ModelHarnessCandidate = {
 export type ModelCatalogEntry = {
   id: string;
   displayName: string;
+  releasedAt?: string;
   interfaceType: HarnessInterfaceType;
   candidates: ModelHarnessCandidate[];
 };
@@ -106,7 +107,28 @@ async function responseBytes(response: Response): Promise<Uint8Array> {
   return bytes;
 }
 
-function parseModels(value: unknown, interfaceType: HarnessInterfaceType): Array<{ id: string; displayName: string }> {
+function releasedAt(item: Record<string, unknown>, interfaceType: HarnessInterfaceType): string | undefined {
+  let timestamp: number;
+  if (interfaceType === "openai") {
+    const created = item.created;
+    if (typeof created !== "number" || !Number.isSafeInteger(created) || created <= 0) return;
+    timestamp = created * 1000;
+  } else if (interfaceType === "anthropic") {
+    const created = item.created_at;
+    if (typeof created !== "string") return;
+    const match = /^(\d{4}-\d{2}-\d{2})T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i.exec(created);
+    if (!match) return;
+    const day = new Date(match[1] + "T00:00:00.000Z");
+    if (!Number.isFinite(day.getTime()) || day.toISOString().slice(0, 10) !== match[1]) return;
+    timestamp = Date.parse(created);
+  } else {
+    return;
+  }
+  const date = new Date(timestamp);
+  return Number.isFinite(date.getTime()) ? date.toISOString() : undefined;
+}
+
+function parseModels(value: unknown, interfaceType: HarnessInterfaceType): Array<Pick<ModelCatalogEntry, "id" | "displayName" | "releasedAt">> {
   if (!value || typeof value !== "object" || Array.isArray(value)) return [];
   const root = value as Record<string, unknown>;
   const rows = interfaceType === "gemini" ? root.models : root.data;
@@ -118,7 +140,8 @@ function parseModels(value: unknown, interfaceType: HarnessInterfaceType): Array
     if (!rawId?.trim()) return [];
     const id = rawId.trim().replace(/^models\//, "");
     const displayName = typeof item.display_name === "string" ? item.display_name : typeof item.displayName === "string" ? item.displayName : id;
-    return [{ id, displayName: displayName.trim() || id }];
+    const date = releasedAt(item, interfaceType);
+    return [{ id, displayName: displayName.trim() || id, ...(date && { releasedAt: date }) }];
   });
 }
 

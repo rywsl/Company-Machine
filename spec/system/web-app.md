@@ -451,6 +451,8 @@ Operator 完成时，SQLite 在同一个事务里保存运行输出、用状态�
 
 ### 11.6 Harness 配置与对话反馈
 
+厂长输入框与 Harness 配置中的模型目录按可用的发布日期和同系列数字版本从新到旧显示，同代优先显示高规格型号。审核、音频等专用型号列在通用模型之后。旧缓存可直接参与排序，供应商未提供可比较信息时沿用目录顺序。
+
 配置厂长或 Operator 时，首屏只要求接口类型、`Base URL`、项目资源中的 `API key` 和 `Model`。接口类型支持 OpenAI Compatible、Anthropic Compatible 和 Gemini Compatible。模型目录由对应接口的 `/v1/models` 或 `/v1beta/models` 自动同步，Harness 由接口类型和模型 ID 自动匹配。每个字段都提供已保存配置的可选项。选择已保存项只引用其保险箱引用或脱敏值，页面和 API 永远不返回 API key 明文。Harness 适配器、运行时、镜像和连接方式由平台自动准备，页面不能要求用户填写 CLI 参数或内部协议细节。
 
 运行参数归入“设置”的高级配置。`image`、`network` 和 `mode` 由厂长与 Operator 共用。对话轮数和上下文压缩交给底层 Harness，旧 `max_turns` 字段只用于兼容读取。`thinking_effort` 与 `context` 必须按 Harness profile 分别保存和读取，允许每个 Agent 根据任务选择适配值。页面应使用可读标签、中文说明和悬浮提示显示这些值，不把高级参数堆叠在基础连接表单中。效果默认由模型决定。上下文窗口以 tokens 计，Foreman 默认 500000，Operator 默认 256000。

@@ -312,6 +312,7 @@ export interface ModelHarnessCandidate {
 export interface ModelCatalogEntry {
   id: string;
   displayName: string;
+  releasedAt?: string;
   interfaceType: "openai" | "anthropic" | "gemini";
   candidates: ModelHarnessCandidate[];
 }

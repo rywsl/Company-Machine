@@ -1,4 +1,5 @@
 import { groupForemanTalk, talkInboxId } from "../foreman-talk-history";
+import { orderCatalogModels } from "../model-catalog-order";
 import { foremanTurnPresentation, isForemanReply } from "../foreman-turn-presentation";
 import { thinkingLabel, useThinkingOptions } from "../useThinkingOptions";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactElement, type ReactNode, type RefObject } from "react";
@@ -394,22 +395,18 @@ export function ForemanCopilotDock({
   const permissionLabel = executionMode === "trusted_container" ? "可信容器" : "本机 Harness";
   const thinkingOptions = useThinkingOptions(profile);
   const thinkingEffort = profile?.thinking_effort ?? "";
-  const storedModels = (() => {
+  const modelOptions = useMemo(() => {
+    if (composerMenu !== "model") return [];
+    let storedModels: { id: string; displayName?: string; releasedAt?: string }[] = [];
     try {
       const value = window.localStorage.getItem("mao.harness.model-catalog");
-      const parsed = value ? JSON.parse(value) : [];
-      return Array.isArray(parsed)
-        ? parsed.filter((item): item is { id: string; displayName?: string } => Boolean(item && typeof item.id === "string"))
-        : [];
-    } catch {
-      return [];
-    }
-  })();
-  const modelOptions = Array.from(new Map([
-    ...storedModels.map((item) => [item.id, item] as const),
-    ...((bootstrap.harness_profiles ?? []).map((item) => [item.model, { id: item.model, displayName: item.model }] as const)),
-    ...(foreman.model ? [[foreman.model, { id: foreman.model, displayName: foreman.model }] as const] : []),
-  ].filter(([id]) => Boolean(id))).values());
+      const parsed = value && JSON.parse(value);
+      if (Array.isArray(parsed)) storedModels = parsed.filter(item => typeof item?.id === "string");
+    } catch { /* Configured models remain selectable without a cached catalog. */ }
+    const configured: typeof storedModels = (bootstrap.harness_profiles ?? []).map(item => ({ id: item.model }));
+    if (foreman.model) configured.push({ id: foreman.model });
+    return orderCatalogModels(storedModels, configured);
+  }, [composerMenu, bootstrap.harness_profiles, foreman.model]);
   const openCards = (bootstrap.human_action_cards ?? []).filter((c) =>
     (c.status === "open" || c.status === "claimed") && !hiddenCardIds.has(c.id),
   );
