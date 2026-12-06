@@ -11,6 +11,22 @@ type TalkSourceRow = Pick<TalkMessage, "id" | "role" | "body"> & {
   inbox_id: string;
   metadata: string;
 };
+type SourceFault = {
+  signal_id: string;
+  business_system_id: string;
+  run_id: string;
+  unit_run_id: string;
+  attempt: number | string | bigint;
+  reason: string;
+  current_attempt: number | string | bigint;
+  current_error: string | null;
+};
+
+const stableUnitErrors = new Set([
+  "SESSION_TIMEOUT", "CONTROL_PLANE_RESTART", "SANDBOX_GRANT_UNSUPPORTED",
+  "official-harness-failed", "official-harness-did-not-finish", "official-harness-produced-no-record",
+  "operator-output-gate-ref-unavailable", "operator-profile-credential-unavailable", "operator-credential-delegation-unavailable",
+]);
 
 const isBackgroundSource = ({ role, metadata }: TalkMessage) => role === "system" || role === "operator"
   || metadata.source === "project-intake";
@@ -24,7 +40,7 @@ export async function restoreForemanTalkSources(db: Database, messages: TalkMess
   const inboxes = buildInClause([...new Set(replies)]);
   const rows = await db.query<TalkSourceRow>(`SELECT message.id,message.role,message.body,message.metadata,message.created_at,inbox.id AS inbox_id
     FROM foreman_outbox inbox JOIN business_talk_messages message ON message.id=inbox.message_id
-    WHERE inbox.status IN ('claimed','processing')${inboxes.params.length ? ` OR inbox.id IN (${inboxes.sql})` : ""}`).all(...inboxes.params);
+    WHERE inbox.status IN ('queued','claimed','processing')${inboxes.params.length ? ` OR inbox.id IN (${inboxes.sql})` : ""}`).all(...inboxes.params);
   const restored: TalkMessage[] = [];
   for (const row of rows) {
     if (visibleIds.has(row.id)) continue;
@@ -46,15 +62,22 @@ export async function projectForemanTalkSources<T extends TalkMessage>(db: Datab
 
   const projectIds = buildInClause([...new Set(sources.flatMap(({ metadata }) => id(metadata.project_id) ?? []))]);
   const messageIds = buildInClause(sources.filter(({ role }) => role === "operator").map(({ id }) => id));
-  const [projects, units] = await Promise.all([
+  const signalIds = buildInClause([...new Set(sources.flatMap(({ metadata }) => id(metadata.signal_id) ?? []))]);
+  const [projects, units, faults] = await Promise.all([
     projectIds.params.length ? db.query<ProjectName>(`SELECT id,name,business_system_id FROM projects WHERE id IN (${projectIds.sql})`).all(...projectIds.params) : [],
     messageIds.params.length ? db.query<SignalUnitName>(`SELECT inbox.message_id AS id,unit.name,signal.business_system_id,signal.project_id FROM foreman_outbox inbox
       JOIN operator_foreman_signals signal ON signal.foreman_inbox_id=inbox.id
       JOIN business_units unit ON unit.id=signal.unit_id AND unit.business_system_id=signal.business_system_id
       WHERE inbox.message_id IN (${messageIds.sql})`).all(...messageIds.params) : [],
+    signalIds.params.length ? db.query<SourceFault>(`SELECT fault.signal_id,signal.business_system_id,unit.run_id,fault.unit_run_id,
+      fault.attempt,fault.reason,unit.attempt AS current_attempt,unit.error AS current_error
+      FROM operator_faults fault JOIN operator_foreman_signals signal ON signal.id=fault.signal_id
+      JOIN unit_runs unit ON unit.id=fault.unit_run_id AND unit.id=signal.unit_run_id AND unit.run_id=signal.run_id
+      WHERE fault.signal_id IN (${signalIds.sql})`).all(...signalIds.params) : [],
   ]);
   const projectById = new Map(projects.map(project => [project.id, project]));
   const unitByMessage = new Map(units.map(unit => [unit.id, unit]));
+  const faultBySignal = new Map(faults.map(fault => [fault.signal_id, fault]));
   const sourceSystem = (metadata: TalkMessage["metadata"]) => {
     const projectId = id(metadata.project_id);
     return projectId ? projectById.get(projectId)?.business_system_id : id(metadata.business_system_id);
@@ -70,6 +93,8 @@ export async function projectForemanTalkSources<T extends TalkMessage>(db: Datab
     delete metadata.unit_name;
     delete metadata.project_name;
     delete metadata.business_system_name;
+    delete metadata.fault_attempt;
+    delete metadata.fault_code;
     const projectId = id(metadata.project_id);
     const project = projectById.get(projectId ?? "");
     const systemId = sourceSystem(metadata);
@@ -78,6 +103,16 @@ export async function projectForemanTalkSources<T extends TalkMessage>(db: Datab
     if (unit && unit.business_system_id === systemId && (unit.project_id ?? undefined) === projectId) metadata.unit_name = unit.name;
     if (project) metadata.project_name = project.name;
     if (systemName) metadata.business_system_name = systemName;
+    const fault = faultBySignal.get(id(metadata.signal_id) ?? "");
+    if (fault && fault.business_system_id === systemId && fault.run_id === metadata.run_id && fault.unit_run_id === metadata.unit_run_id) {
+      const attempt = Number(fault.attempt);
+      if (Number.isSafeInteger(attempt) && attempt > 0) {
+        metadata.fault_attempt = attempt;
+        const code = Number(fault.current_attempt) === attempt && fault.current_error && stableUnitErrors.has(fault.current_error)
+          ? fault.current_error : fault.reason;
+        if (/^[a-z][a-z0-9_-]{0,63}$/i.test(code)) metadata.fault_code = code;
+      }
+    }
     return { ...message, metadata };
   });
 }

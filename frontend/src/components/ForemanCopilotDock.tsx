@@ -166,6 +166,21 @@ function timelineClock(at?: string): string | undefined {
   return Number.isNaN(date.getTime()) ? undefined : date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
 
+function linkedRun(source?: TalkMessage) {
+  const { business_system_id, run_id, unit_run_id } = source?.metadata ?? {};
+  if (typeof business_system_id === "string" && typeof run_id === "string") {
+    return { systemId: business_system_id, runId: run_id, unitRunId: typeof unit_run_id === "string" ? unit_run_id : undefined };
+  }
+}
+
+const queueFaultLabels: Record<string, string> = {
+  SESSION_TIMEOUT: "会话超时",
+  CONTROL_PLANE_RESTART: "控制面重启",
+  "official-harness-produced-no-record": "工位未产出记录",
+  "operator-harness-not-configured": "缺少 Harness 配置",
+  "operator-harness-mismatch": "Harness 不匹配",
+};
+
 function groupForemanTimeline(items: ForemanTimelineItem[]): ForemanTimelineItem[][] {
   const groups: ForemanTimelineItem[][] = [];
   for (const item of items) {
@@ -326,11 +341,17 @@ export function ForemanCopilotDock({
       setHiddenCardIds(new Set());
     }
   }, [scopeTitle]);
-  const runningIds = new Set(Object.values(turns).filter(({ status }) => status === "claimed" || status === "processing").map(({ id }) => id));
+  const turnList = Object.values(turns);
+  const runningIds = new Set(turnList.filter(({ status }) => status === "claimed" || status === "processing").map(({ id }) => id));
+  const queuedIds = new Set(turnList.filter(({ status }) => status === "queued").map(({ id }) => id));
   const visibleTalk = orderedTalk.filter((message, index) =>
-    runningIds.has(talkInboxId(message, turns) ?? "") || !hiddenMessageIds.has(talkMessageKey(message, index)),
+    !hiddenMessageIds.has(talkMessageKey(message, index)) || runningIds.has(talkInboxId(message, turns) ?? "") || queuedIds.has(talkInboxId(message, turns) ?? ""),
   );
-  const inboxKey = [...new Set(visibleTalk.flatMap((message) => talkInboxId(message, turns) ?? []))].slice(-80).sort().join(",");
+  const historyInboxes = new Set(visibleTalk.flatMap((message) => {
+    const id = talkInboxId(message, turns);
+    return id && !queuedIds.has(id) ? [id] : [];
+  }));
+  const inboxKey = [...historyInboxes].slice(-80).sort().join(",");
   const activeTimeline = runningIds.size > 0;
   const [timeline, setTimeline] = useState<{ key: string; events: EventRecord[] }>({ key: "", events: [] });
   useEffect(() => {
@@ -567,9 +588,8 @@ export function ForemanCopilotDock({
       })
       .filter((value): value is string => Boolean(value)),
   );
-  const visibleInboxes = new Set(visibleTalk.flatMap((message) => talkInboxId(message, turns) ?? []));
   const respondingInboxId = Object.values(turns)
-    .filter((turn) => visibleInboxes.has(turn.id) && (turn.status === "claimed" || turn.status === "processing"))
+    .filter((turn) => historyInboxes.has(turn.id) && runningIds.has(turn.id))
     .sort((left, right) => (left.startedAt ?? left.queuedAt ?? "").localeCompare(right.startedAt ?? right.queuedAt ?? ""))
     .at(-1)?.id;
   const plansByInbox = new Map((bootstrap.foremanPlans ?? []).map(plan => [plan.inboxId, plan]));
@@ -580,9 +600,16 @@ export function ForemanCopilotDock({
     const businessName = typeof systemId === "string" && workareaNames.get(systemId);
     const trigger = source && businessName && !source.metadata?.business_system_name
       ? { ...source, metadata: { ...source.metadata, business_system_name: businessName } } : source;
-    return { ...group, view: foremanTurnPresentation(trigger, group.replies.at(-1), group.turn) };
+    return { ...group, view: foremanTurnPresentation(trigger, group.replies.at(-1), group.turn), runTarget: linkedRun(source) };
   });
   const runningGroups = groups.filter(({ inboxId }) => inboxId && runningIds.has(inboxId));
+  const queuedGroups = groups.filter(({ turn }) => turn?.status === "queued");
+  const historyGroups = groups.filter(({ turn }) => turn?.status !== "queued");
+  const cancelButton = (turn: ForemanTurn) => turn.cancellable && (
+    <button type="button" className="text-button" disabled={Boolean(cancelling)} onClick={() => void cancel(turn.id)}>
+      {cancelling === turn.id ? "取消中…" : "取消本轮"}
+    </button>
+  );
   const focusRunningGroup = (inboxId: string) => {
     const history = historyViewport.current;
     const group = history?.querySelector<HTMLElement>(`[data-inbox-id="${CSS.escape(inboxId)}"]`);
@@ -724,12 +751,37 @@ export function ForemanCopilotDock({
         </details>
       )}
 
+      {queuedGroups.length > 0 && (
+        <details className="foreman-running-sessions foreman-queued-sessions">
+          <summary>排队中的会话 <span>{queuedGroups.length}</span></summary>
+          <ul>
+            {queuedGroups.map(({ key, source, turn, view, runTarget }) => {
+              const metadata = source?.metadata;
+              const code = typeof metadata?.fault_code === "string" ? metadata.fault_code : undefined;
+              const at = timelineClock(turn?.queuedAt ?? source?.createdAt);
+              const context = [view.systemBody ? "系统" : "你", code && (queueFaultLabels[code] ?? code),
+                typeof metadata?.fault_attempt === "number" && `第 ${metadata.fault_attempt} 次尝试`, at && `${at} 入队`].filter(Boolean).join(" · ");
+              return <li key={key} data-inbox-id={turn?.id}>
+                <div className="queued-session-info">
+                  <strong>{view.title}</strong>
+                  <small>{context}</small>
+                  {runTarget && <button type="button" className="text-button" title={runTarget.runId} onClick={() => onOpenRun(runTarget)}>
+                    运行 {runTarget.runId.slice(0, 8)}
+                  </button>}
+                </div>
+                {turn && cancelButton(turn)}
+              </li>;
+            })}
+          </ul>
+        </details>
+      )}
+
       <TalkHistory key={scopeTitle} viewport={historyViewport}>
         {/* Render any open cards that aren't bound to a specific message turn so the user never misses a passive prompt */}
         {openCards
           .filter((card) => {
             const ref = card.sourceRef ?? (typeof card.payload.inbox_id === "string" ? card.payload.inbox_id : undefined);
-            return !ref || !visibleInboxes.has(ref);
+            return !ref || !historyInboxes.has(ref);
           })
           .map((card) => (
             <PassiveActionCard
@@ -746,11 +798,8 @@ export function ForemanCopilotDock({
           <PassiveSecretRequestCard secret={firstRequest} onSaved={onRefresh} />
         )}
 
-        {groups.map(group => {
-          const { key, inboxId, source, turn, view } = group;
-          const { business_system_id, run_id, unit_run_id } = source?.metadata ?? {};
-          const runTarget = typeof business_system_id === "string" && typeof run_id === "string"
-            ? { systemId: business_system_id, runId: run_id, unitRunId: typeof unit_run_id === "string" ? unit_run_id : undefined } : undefined;
+        {historyGroups.map(group => {
+          const { key, inboxId, source, turn, view, runTarget } = group;
           const turnPlan = inboxId ? plansByInbox.get(inboxId) : undefined;
           const events = inboxId ? timelineByInbox.get(inboxId) ?? [] : [];
           const attachedCards = inboxId ? cardsByInbox.get(inboxId) ?? [] : [];
@@ -897,11 +946,7 @@ export function ForemanCopilotDock({
                 <footer className="talk-turn-footer">
                   {historicalOrphan ? "历史孤立记录 · 不参与当前业务" : turn ? turnStatusLine(turn, lastMessage) : lastMessage.state}
                   {runTarget && <button type="button" className="text-button" onClick={() => onOpenRun(runTarget)}>查看关联运行</button>}
-                  {active && source && !view.systemBody && turn.cancellable && (
-                    <button type="button" className="text-button" disabled={Boolean(cancelling)} onClick={() => void cancel(turn.id)}>
-                      {cancelling === turn.id ? "取消中…" : "取消本轮"}
-                    </button>
-                  )}
+                  {active && cancelButton(turn)}
                 </footer>
               )}
             </section>
