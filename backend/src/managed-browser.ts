@@ -27,7 +27,7 @@ export type BrowserLease = { token: string; owner: BrowserOwner; expiresAt: numb
 type Scope = { origins: readonly string[] };
 type TabSlot = Omit<BrowserTab, "title">;
 type Account = BrowserAccount & { tabs: TabSlot[] };
-type LiveTab = { targetId: string; sessionId?: string; viewport?: Viewport; inputScale?: number; loginWatch?: string; dialogWatch?: boolean };
+type LiveTab = { targetId: string; sessionId?: string; viewport?: Viewport; inputScale?: number; loginWatch?: string; dialogWatch?: boolean; unopenedAuthorization?: string };
 type RunningAccount = { chrome: ChromeSession; tabs: Map<string, LiveTab>; sync?: Promise<BrowserTab[]> };
 type BrowserOptions = {
   root: string;
@@ -85,12 +85,10 @@ export class ManagedBrowser {
   private readonly leases = new Map<string, BrowserLease & { projectionOwner?: string }>();
   private readonly privateProjections = new Map<string, { authorizationId: string; owners: Set<string>; viewport?: Viewport }>();
   private readonly nativeHandoffs = new Map<string, string>();
-  private readonly authorizationProfiles = new Set<string>();
   private readonly projections = new Map<string, SharedProjection>();
   private readonly actions = new Map<string, Promise<unknown>>();
   private stopping?: Promise<void>;
   private chromeMajor = defaultChromeMajor;
-  private desktopAvailable?: boolean;
   private readonly registry: string;
   private readonly records: Account[];
   private readonly clock: Clock;
@@ -248,38 +246,35 @@ export class ManagedBrowser {
     return account;
   }
 
-  prepareNativeAuthorization(accountId: string): void {
-    this.account(accountId);
-    this.authorizationProfiles.add(accountId);
+  hasNativeDesktop(): boolean {
+    return this.state.state === "ready" && ChromeSession.desktopAvailable();
   }
 
   private async profile(account: Account): Promise<RunningAccount> {
     if (!this.state.enabled) throw featureDisabled();
     const executable = this.executable;
     if (this.state.state !== "ready" || !executable) throw new FactoryError("BROWSER_NOT_READY", "Chrome 尚未就绪");
-    let pending = this.profiles.get(account.id);
+    const pending = this.profiles.get(account.id);
     if (pending) {
       const live = await pending;
       if (live.chrome.alive) return live;
       if (this.profiles.get(account.id) === pending) this.profiles.delete(account.id);
       return this.profile(account);
     }
+    return this.startProfile(account, false);
+  }
+
+  private async startProfile(account: Account, native: boolean, previous?: RunningAccount): Promise<RunningAccount> {
+    const executable = this.executable;
+    if (this.state.state !== "ready" || !executable) throw new FactoryError("BROWSER_NOT_READY", "Chrome 尚未就绪");
     const directory = createHash("sha256").update(account.id).digest("hex");
     const directoryPath = join(this.options.root, "profiles", directory);
-    const authorized = this.authorizationProfiles.has(account.id);
-    if (authorized) this.desktopAvailable ??= ChromeSession.desktopAvailable();
-    const native = authorized && this.desktopAvailable === true;
-    const start = () => ChromeSession.start(executable, directoryPath, this.clock, {
-      native, pinnedMajor: this.chromeMajor,
-    }).catch(error => {
-      // A GUI session can disappear between detection and launch. Keep the ordinary workbench available.
-      if (!native) throw error;
-      this.desktopAvailable = false;
-      return ChromeSession.start(executable, directoryPath, this.clock, {
-        native: false, pinnedMajor: this.chromeMajor,
-      });
+    const starting = Promise.resolve().then(async () => {
+      if (previous) await previous.chrome.close();
+      if (!this.state.enabled) throw featureDisabled();
+      return ChromeSession.start(executable, directoryPath, this.clock, { native, pinnedMajor: this.chromeMajor });
     });
-    pending = start().then(async chrome => {
+    const pending = starting.then(async chrome => {
       const tabs = new Map<string, LiveTab>();
       chrome.onEvent((method, params) => {
         if (method === "Runtime.bindingCalled" && params.name === "maoLoginChanged") this.changed("document");
@@ -379,14 +374,18 @@ export class ManagedBrowser {
     return this.openTab(accountId,url,tabId,false,{ openerId,current });
   }
 
+  async openAuthorizationEntry(accountId: string, url: string, tabId: string): Promise<BrowserTab> {
+    return this.openTab(accountId, url, tabId, false, undefined, true);
+  }
+
   async openTab(accountId: string, url?: string, tabId?: string, existingOnly = false,
-    authorization?: { openerId: string; current: () => Promise<boolean> }): Promise<BrowserTab> {
+    authorization?: { openerId: string; current: () => Promise<boolean> }, authorizationEntry = false): Promise<BrowserTab> {
     const account = this.account(accountId);
     const id = tabId ?? randomUuid();
     if (!objectId.test(id)) throw new FactoryError("BROWSER_TAB_INVALID", "浏览器标签页标识无效");
     const address = url === undefined ? undefined : browserAddress(url, this.options.allowLoopback);
-    return this.serial(accountId, id, async () => {
-      const running = await this.profile(account);
+    return this.serial(accountId, "", () => this.serial(accountId, id, async () => {
+      let running = await this.profile(account);
       let slot = account.tabs.find(item => item.id === id);
       if (!slot && existingOnly) throw tabMissing();
       if (authorization && (id === authorization.openerId || !objectId.test(authorization.openerId)
@@ -395,20 +394,28 @@ export class ManagedBrowser {
       const target = existing && (await running.chrome.targets(id)).find(item => item.targetId === existing.targetId);
       if (slot && target) return this.publicTab(slot, target);
       const start = address ?? slot?.url ?? "about:blank";
-      const { targetId } = await running.chrome.send<{ targetId: string }>("Target.createTarget", { url: start });
-      running.tabs.set(id, { targetId });
+      if (running.chrome.native && !running.tabs.size) running = await this.startProfile(account, false, running);
+      if (running.chrome.native && !authorization) {
+        throw new FactoryError("BROWSER_NATIVE_AUTHORIZATION_ACTIVE", "请先关闭此账号的桌面授权标签，再打开新标签页");
+      }
+      await this.createTarget(running, id, start, authorizationEntry);
       if (!slot) {
         slot = { id, url: publicAddress(start), ...(authorization && { openerId: authorization.openerId }) };
         account.tabs.push(slot);
         this.save();
       }
       return { ...slot, title: "" };
-    });
+    }));
+  }
+
+  private async createTarget(running: RunningAccount, id: string, url: string, authorizationEntry = false): Promise<void> {
+    const { targetId } = await running.chrome.send<{ targetId: string }>("Target.createTarget", { url });
+    running.tabs.set(id, { targetId, ...(authorizationEntry && { unopenedAuthorization: url }) });
   }
 
   async closeTab(accountId: string, tabId: string, token?: string): Promise<void> {
     const account = this.account(accountId);
-    return this.serial(accountId, tabId, async () => {
+    return this.serial(accountId, "", () => this.serial(accountId, tabId, async () => {
       if (token !== undefined) this.lease(accountId, tabId, token);
       const running = await this.profile(account);
       const slot = account.tabs.findIndex(tab => tab.id === tabId);
@@ -423,7 +430,7 @@ export class ManagedBrowser {
       this.privateProjections.delete(this.key(accountId, tabId));
       this.nativeHandoffs.delete(this.key(accountId, tabId));
       if (this.removeTab(account, tabId)) this.save();
-    });
+    }));
   }
 
   async closeAuthorizationTabs(accountId: string, rootId: string, authorizationId: string): Promise<void> {
@@ -577,17 +584,57 @@ export class ManagedBrowser {
     return (await this.target(accountId, tabId)).info.targetId;
   }
 
-  async focusAuthorization(accountId: string, tabId: string, handoffId = tabId): Promise<void> {
-    return this.serial(accountId, tabId, async () => {
-      const account = this.account(accountId);
-      const running = await this.profile(account);
-      const live = running.tabs.get(tabId);
-      if (!live) throw tabMissing();
+  async focusAuthorization(accountId: string, tabId: string, handoffId = tabId,
+    entry?: { url: string; current: () => Promise<boolean> }): Promise<boolean> {
+    const account = this.account(accountId);
+    return this.serial(accountId, "", () => this.serial(accountId, tabId, async () => {
+      let running = await this.profile(account);
+      let live = running.tabs.get(tabId);
+      const reopened = !running.chrome.native;
+      if (!running.chrome.native) {
+        if (!this.hasNativeDesktop() || !entry) {
+          throw new FactoryError("BROWSER_NATIVE_DESKTOP_UNAVAILABLE", "当前运行环境无法打开 Chrome 桌面");
+        }
+        if (running.tabs.size > (live ? 1 : 0)) {
+          throw new FactoryError("BROWSER_NATIVE_AUTHORIZATION_DEFERRED",
+            "此账号还有打开的标签页。可以在 MAO 浏览器中继续，或关闭其他标签页后重试");
+        }
+        const key = this.key(accountId, tabId);
+        const preservePage = live && (
+          live.unopenedAuthorization !== entry.url || this.privateProjections.has(key) || this.projections.has(key) ||
+          (this.leases.get(key)?.expiresAt ?? 0) > this.clock.now().getTime() || running.chrome.dialogInfo(tabId) ||
+          !(await running.chrome.targets(tabId)).some(target => target.targetId === live?.targetId &&
+            (target.url === entry.url || target.url === "about:blank"))
+        );
+        if (preservePage) {
+          throw new FactoryError("BROWSER_NATIVE_AUTHORIZATION_DEFERRED", "当前授权页面已在使用，请在 MAO 浏览器中继续");
+        }
+        if (!await entry.current()) throw tabMissing();
+        const address = browserAddress(entry.url, this.options.allowLoopback);
+        try {
+          running = await this.startProfile(account, true, running);
+        } catch {
+          if (live && await entry.current()) {
+            const fallback = await this.profile(account);
+            await this.createTarget(fallback, tabId, address, true);
+          }
+          throw new FactoryError("BROWSER_NATIVE_DESKTOP_UNAVAILABLE", "当前运行环境无法打开 Chrome 桌面，请在 MAO 浏览器中继续");
+        }
+        if (!await entry.current()) throw tabMissing();
+        await this.createTarget(running, tabId, address, true);
+        if (!account.tabs.some(tab => tab.id === tabId)) {
+          account.tabs.push({ id: tabId, url: publicAddress(address) });
+          this.save();
+        }
+        live = running.tabs.get(tabId);
+      }
+      if (!live || entry && !await entry.current()) throw tabMissing();
       await running.chrome.focusNative(live.targetId);
       const key = this.key(accountId, tabId);
       this.leases.delete(key);
       this.nativeHandoffs.set(key, handoffId);
-    });
+      return reopened;
+    }));
   }
 
   async canFocusAuthorization(accountId: string, tabId: string): Promise<boolean> {
@@ -600,12 +647,14 @@ export class ManagedBrowser {
     return Boolean(running?.chrome.alive && running.tabs.has(tabId));
   }
 
-  async canReopenAuthorization(accountId: string): Promise<boolean> {
-    if (this.state.state !== "ready" || !this.authorizationProfiles.has(accountId)) return false;
-    const running = await this.profiles.get(accountId)?.catch(() => undefined);
-    if (running?.chrome.alive) return running.chrome.native;
-    this.desktopAvailable ??= ChromeSession.desktopAvailable();
-    return this.desktopAvailable;
+  async authorizationNeedsHumanVerification(accountId: string, tabId: string): Promise<boolean> {
+    return this.serial(accountId, tabId, async () => {
+      const { chrome, sessionId, info } = await this.target(accountId, tabId);
+      if (!URL.canParse(info.url)) return false;
+      const origin = new URL(info.url).origin;
+      const result = await browserPageAction(chrome, sessionId, { type: "captcha", settleMs: 0 }, [origin], 1, false, true);
+      return result.captcha?.found === true;
+    });
   }
 
   async watchAuthorizationDialog(accountId: string, tabId: string): Promise<ChromeDialogType | undefined> {
@@ -914,6 +963,7 @@ export class ManagedBrowser {
       if (guard && !await guard()) throw tabBusy();
       this.checkProjectionAccess(accountId,tabId,owner);
       if (this.lease(accountId, tabId, token).owner.kind !== "human") throw tabBusy();
+      if (input.type !== "mouse" || input.action !== "move") live.unopenedAuthorization = undefined;
       await browserInput(chrome, sessionId, input, live.inputScale);
     });
   }
@@ -929,6 +979,8 @@ export class ManagedBrowser {
       const address = action.type === "navigate" ? browserAddress(action.url, this.options.allowLoopback) : undefined;
       if (address && origins) checkOrigin(address, origins);
       const { chrome, sessionId, info, slot, live } = await this.target(accountId, tabId);
+      if (["navigate", "click", "fill", "press", "captchaOpen", "captchaCommit", "captchaFill", "clickAt", "drag"].includes(action.type)
+        || action.type === "cardControl" && action.activate) live.unopenedAuthorization = undefined;
       if (origins) checkOrigin(info.url, origins, action.type === "navigate" || action.type === "waitFor");
       if (action.type === "navigate") {
         if (!address) throw new FactoryError("BROWSER_INPUT_INVALID", "浏览器网址格式无效");

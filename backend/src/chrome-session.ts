@@ -237,12 +237,21 @@ export class ChromeSession {
   }
 
   async close(): Promise<void> {
+    if (this.child.exitCode === null) {
+      try { this.child.stdin?.end(); } catch {
+        // The host may have closed stdin while Chrome was already exiting.
+      }
+      await Promise.race([this.child.exited, pause(1_800)]);
+    }
     if (this.alive) {
       await Promise.race([this.send("Browser.close").catch(() => undefined), pause(1_800)]);
     }
     if (this.child.exitCode === null) {
       await Promise.race([this.child.exited, pause(1_800)]);
-      if (this.child.exitCode === null) this.child.kill();
+      if (this.child.exitCode === null) {
+        this.child.kill();
+        await this.child.exited;
+      }
     }
     this.socket.close();
   }

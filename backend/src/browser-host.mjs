@@ -54,7 +54,10 @@ try {
   fail(error instanceof Error ? error.message : "无法启动 Google Chrome");
 }
 
+let stopping = false;
 const shutdown = async () => {
+  if (stopping) return;
+  stopping = true;
   try { await browser?.close(); } catch {}
   process.exit(0);
 };
@@ -62,5 +65,5 @@ process.on("SIGTERM", shutdown);
 process.on("SIGINT", shutdown);
 process.stdin.resume();
 process.stdin.on("end", shutdown);
-browser.on("disconnected", () => process.exit(0));
+browser.on("disconnected", () => { if (!stopping) process.exit(0); });
 setInterval(() => {}, 1 << 30);

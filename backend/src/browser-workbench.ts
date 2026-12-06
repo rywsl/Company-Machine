@@ -194,8 +194,8 @@ export class BrowserWorkbench {
           if (configure) return json(await this.auth.configureVerification(id,input,store,access.afterCommit));
           if (sub === "open-verification") return json(await this.auth.openVerification(id,current));
           if (sub === "return") return json(this.auth.returnNative(id));
-          const selected = await this.auth.nativeTabScope(id);
           if (sub === "workbench-ticket") {
+            const selected = await this.auth.nativeTabScope(id);
             if (!selected.tabIds.length) await this.auth.openAuthorizationTab(id,current);
             const scope = {
               id, accountId: selected.accountId, expiresAt: row.expires.startsWith("9999-") ? Infinity : Date.parse(row.expires), current,
@@ -242,12 +242,6 @@ export class BrowserWorkbench {
               return json({ok:true});
             });
             return ticket ? json(ticket) : json({error:"工作台正在重新连接"},503);
-          }
-          const target = selected.tabIds.at(-1);
-          const available = target ? await this.chrome.canFocusAuthorization(selected.accountId, target)
-            : await this.chrome.canReopenAuthorization(selected.accountId);
-          if (!available) {
-            return json({code:"BROWSER_NATIVE_DESKTOP_UNAVAILABLE",error:"当前运行环境无法打开此 Chrome 桌面标签页"},409);
           }
           return json(await this.auth.focusNative(id, undefined, current));
         }
@@ -395,6 +389,9 @@ export class BrowserWorkbench {
       return json({error:"浏览器操作不存在"},404);
     } catch (error) {
       const message = error instanceof Error ? error.message : "";
+      const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
+      if (code === "BROWSER_NATIVE_DESKTOP_UNAVAILABLE" || code === "BROWSER_NATIVE_AUTHORIZATION_DEFERRED" ||
+          code === "BROWSER_NATIVE_AUTHORIZATION_ACTIVE") return json({error:message,code},409);
       // Transport diagnostics can contain navigated URLs and short-lived OAuth parameters.
       return json({error: /^[\u3400-\u9fff\w ：，。·-]{1,128}$/u.test(message) ? message : "浏览器操作未完成，请检查账号、标签页和控制权"},409);
     }

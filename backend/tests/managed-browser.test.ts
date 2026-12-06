@@ -354,6 +354,57 @@ test("scoped authorization preview survives an unbounded web deadline and fences
 
 const installedChrome = process.env.MAO_TEST_CHROME;
 if (installedChrome && existsSync(installedChrome)) {
+  test("real desktop authorization preserves active tabs, then returns the account to headless", { timeout: 60_000 }, async () => {
+    const root = mkdtempSync(join(tmpdir(), "mao-desktop-auth-"));
+    const site = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+      const path = new URL(request.url).pathname;
+      if (path === "/workspace") return html('<title>Workspace</title><input id="draft">');
+      return html('<title>Local login</title><input id="name" aria-label="Account name">');
+    } });
+    const origin = site.url.origin;
+    const browser = new ManagedBrowser({ root, executable: installedChrome, allowLoopback: true });
+    try {
+      await enable(browser);
+      if (!browser.hasNativeDesktop()) return;
+      const account = browser.createAccount({ name: "Local account" });
+      const url = origin + "/login";
+      const entry = { url, current: async () => true };
+      const regular = await browser.openTab(account.id, origin + "/workspace", "work");
+      const target = await browser.incarnation(account.id, regular.id);
+      const tab = await browser.openAuthorizationEntry(account.id, url, "authorization");
+      const original = await browser.incarnation(account.id, tab.id);
+      await expect(browser.focusAuthorization(account.id, tab.id, "handoff", entry)).rejects.toMatchObject({
+        code: "BROWSER_NATIVE_AUTHORIZATION_DEFERRED",
+      });
+      expect(await browser.incarnation(account.id, regular.id)).toBe(target);
+      expect(await browser.incarnation(account.id, tab.id)).toBe(original);
+      await browser.closeTab(account.id, regular.id);
+      expect(await browser.focusAuthorization(account.id, tab.id, "handoff", entry)).toBe(true);
+      expect(await browser.hasNativeHandoff(account.id, "handoff")).toBe(true);
+      expect(await browser.canFocusAuthorization(account.id, tab.id)).toBe(true);
+
+      browser.returnAuthorization(account.id, "handoff");
+      await browser.closeTab(account.id, tab.id);
+      const ordinary = await browser.openTab(account.id, origin + "/workspace", "after");
+      expect(await browser.canFocusAuthorization(account.id, ordinary.id)).toBe(false);
+
+      await browser.closeTab(account.id, ordinary.id);
+      const edited = await browser.openAuthorizationEntry(account.id, url, "edited");
+      const editedTarget = await browser.incarnation(account.id, edited.id);
+      const lease = await browser.claim(account.id, edited.id, { kind: "agent", id: "fixture", origins: [origin] });
+      await browser.perform(account.id, edited.id, lease.token, { type: "waitFor", selector: "#name" });
+      await browser.perform(account.id, edited.id, lease.token, { type: "fill", selector: "#name", text: "draft name" });
+      browser.release(account.id, edited.id, lease.token);
+      await expect(browser.focusAuthorization(account.id, edited.id, "handoff", entry)).rejects.toMatchObject({
+        code: "BROWSER_NATIVE_AUTHORIZATION_DEFERRED",
+      });
+      expect(await browser.incarnation(account.id, edited.id)).toBe(editedTarget);
+    } finally {
+      await browser.close();
+      site.stop();
+    }
+  });
+
   test("real Chrome closes only authorization tabs even when a site confirmation is pending", {timeout:25_000}, async () => {
     const root = mkdtempSync(join(tmpdir(),"mao-browser-cancel-"));
     const browser = new ManagedBrowser({root,executable:installedChrome,allowLoopback:true});
@@ -584,8 +635,9 @@ if (installedChrome && existsSync(installedChrome)) {
     try {
       await enable(browser);
       const account = browser.createAccount({ name: "fingerprint" });
-      browser.prepareNativeAuthorization(account.id);
-      const tab = await browser.openTab(account.id, origin + "/fingerprint", "fingerprint-tab");
+      const tab = await browser.openAuthorizationEntry(account.id, origin + "/fingerprint", "fingerprint-tab");
+      await browser.focusAuthorization(account.id, tab.id, tab.id, { url: origin + "/fingerprint", current: async () => true });
+      browser.returnAuthorization(account.id, tab.id);
       const lease = await browser.claim(account.id, tab.id, { kind: "agent", id: "fingerprint", origins: [origin] });
       await browser.perform(account.id, tab.id, lease.token, { type: "waitFor", selector: "#fp" });
       const text = (await browser.perform(account.id, tab.id, lease.token, { type: "read", selector: "#fp" })).text ?? "";

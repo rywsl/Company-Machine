@@ -557,7 +557,7 @@ async function dragPath(chrome: ChromeSession, sessionId: string, action: Extrac
 
 export async function browserPageAction(
   chrome: ChromeSession, sessionId: string, action: PageAction, origins?: readonly string[],
-  scale = 1, allowChallenge = false,
+  scale = 1, allowChallenge = false, humanInspection = false,
 ): Promise<BrowserActionResult> {
   checkPageAction(action);
   if (["clickAt", "drag", "captchaOpen", "captchaCommit", "captchaFill"].includes(action.type) && !allowChallenge) {
@@ -579,10 +579,9 @@ export async function browserPageAction(
     }
     return evaluation.result.value;
   };
-  const scanExpression = (settleMs: number) => `(${inspectPage.toString()})(`
-    + `${JSON.stringify({ type: "captcha" })}, ${JSON.stringify(origins)}, (${scanCaptchaInPage.toString()}), ${JSON.stringify(CAPTCHA_PATTERNS)}, `
+  const scanExpression = (settleMs: number, deep = false) => `(${inspectPage.toString()})(`
+    + `${JSON.stringify({ type: "captcha", deep })}, ${JSON.stringify(origins)}, (${scanCaptchaInPage.toString()}), ${JSON.stringify(CAPTCHA_PATTERNS)}, `
     + `${JSON.stringify(settleMs)}, true, ${JSON.stringify(CAPTCHA_GATE_TEXTS)})`;
-  const scanNow = async (settleMs = 0) => caption((await evaluate(scanExpression(settleMs))).captcha);
   const finish = (response: PageResult, captcha: CaptchaScan | undefined) => {
     const { point, editable, target, failure, captcha: rawCaptcha, ...result } = response;
     void point; void editable; void target; void rawCaptcha;
@@ -600,7 +599,7 @@ export async function browserPageAction(
   };
 
   if (action.type === "captcha") {
-    const response = await evaluate(scanExpression(action.settleMs ?? 700));
+    const response = await evaluate(scanExpression(action.settleMs ?? 700, humanInspection));
     return finish(response, caption(response.captcha));
   }
 

@@ -281,7 +281,6 @@ export class BrowserAuthorizations {
     }
   }
   private async linkedTabs(accountId: string, tabId: string) {
-    this.chrome.prepareNativeAuthorization?.(accountId);
     return relatedAuthorizationTabs(await this.chrome.tabs(accountId),tabId);
   }
   private preferredTabs<T extends {id: string}>(id: string, tabs: T[]): T[] {
@@ -326,8 +325,7 @@ export class BrowserAuthorizations {
     await this.withAuthorizationTab(row.id, async () => {
       if ((await this.row(row.id))?.status !== "opening") return;
       await this.vault.put(key(row.id), JSON.stringify(login));
-      this.chrome.prepareNativeAuthorization?.(spec.accountId);
-      const tab = await this.chrome.openTab(spec.accountId, login.startUrl, row.id);
+      const tab = await this.chrome.openAuthorizationEntry(spec.accountId, login.startUrl, row.id);
       const opened = await this.store.db.query("UPDATE browser_authorizations SET status='pending',tab_id=?,next_poll=?,poll_seconds=?,expires=? WHERE id=? AND status='opening'")
         .run(tab.id, this.store.clock.now().getTime()+interval*1000,interval,expires,row.id);
       if (!opened.changes) return;
@@ -371,11 +369,12 @@ export class BrowserAuthorizations {
     const current = this.preferredTabs(id,tabs).at(-1);
     const origin = new URL(current?.url?.startsWith("https://") || current?.url?.startsWith("http://") ? current.url : device?.startUrl ?? spec.entry).origin;
     const dialog = current ? await this.chrome.watchAuthorizationDialog?.(spec.accountId, current.id).catch(() => undefined) : undefined;
+    const humanVerification = showDeviceCode && current && !dialog
+      && await this.chrome.authorizationNeedsHumanVerification?.(spec.accountId, current.id).catch(() => false);
     const buttons = showDeviceCode && pending && current && !dialog ? await this.actions.publicState(id,current.id) : {};
     const canFocus = Boolean(showDeviceCode && pending && current &&
       await this.chrome.canFocusAuthorization?.(spec.accountId, current.id));
-    const canReopen = Boolean(showDeviceCode && pending && !current && row.tab_id
-      && await this.chrome.canReopenAuthorization?.(spec.accountId) && await this.privateData(id));
+    const nativeDesktop = Boolean(showDeviceCode && pending && this.chrome.hasNativeDesktop());
     const nativeFocused = Boolean(showDeviceCode && pending && this.chrome.hasNativeHandoff?.(spec.accountId, id));
     const verification = ["waiting", "verifying", "preparing", "disabled"].includes(stage)
       ? verificationProgress(row,spec,showDeviceCode) : undefined;
@@ -385,7 +384,8 @@ export class BrowserAuthorizations {
       && tabs.some(tab => new URL(tab.url).origin === webBusinessOrigin(spec));
     return { stage, mode: spec.mode, origin, ...buttons,
       ...(showDeviceCode && pending && { canFocus, nativeFocused, popup: Boolean(current?.openerId) }),
-      ...(canReopen && { canReopen }),
+      ...(nativeDesktop && { nativeDesktop }),
+      ...(humanVerification && { humanVerification }),
       ...(canOpenVerification && { canOpenVerification }),
       ...(canConfirmLogin && { canConfirmLogin }),
       ...(verification && { verification }),
@@ -456,20 +456,24 @@ export class BrowserAuthorizations {
   }
   async focusNative(id: string, tabId?: string, current = async () => true): Promise<{ focused: true }> {
     const {accountId, tabIds} = await this.nativeTabScope(id);
-    let preferred = tabId ? tabIds.find(related => related === tabId) : tabIds.at(-1);
-    if (!preferred && !tabId) {
-      if (!await this.chrome.canReopenAuthorization(accountId)) throw Error("当前环境无法重新打开 Chrome 授权页面");
-      preferred = await this.openAuthorizationTab(id,current);
-    }
+    const row = await this.row(id);
+    const login = await this.privateData(id);
+    let preferred = tabId ? tabIds.find(related => related === tabId) : tabIds.at(-1) ?? row?.tab_id;
     if (!preferred) throw Error("找不到此授权关联的浏览器标签页");
     if (!await current()) throw Error("此授权事项当前无法打开浏览器");
+    const entry = login && { url: login.startUrl, current };
+    let reopened: boolean;
     try {
-      await this.chrome.focusAuthorization(accountId, preferred, id);
+      reopened = await this.chrome.focusAuthorization(accountId, preferred, id, entry);
     } catch (error) {
+      if ((error as {code?: string}).code !== "BROWSER_TAB_MISSING") throw error;
       const fallback = (await this.nativeTabScope(id)).tabIds.at(-1);
-      if (!fallback || fallback === preferred || (error as {code?: string}).code !== "BROWSER_TAB_MISSING") throw error;
-      await this.chrome.focusAuthorization(accountId, fallback, id);
+      if (!fallback || fallback === preferred) throw error;
+      preferred = fallback;
+      reopened = await this.chrome.focusAuthorization(accountId, preferred, id, entry);
     }
+    if (reopened) await this.actions.invalidate(id);
+    await this.chrome.watchAuthorizationDialog?.(accountId, preferred).catch(() => undefined);
     this.nativeAccounts.set(id, accountId);
     if ((await this.row(id))?.status !== "pending") this.releaseNative(id);
     this.transitioned();
@@ -485,7 +489,7 @@ export class BrowserAuthorizations {
     await this.actions.invalidate(id);
     return this.withAuthorizationTab(id, async () => {
       if (!await current()) throw Error("此授权事项当前无法打开浏览器");
-      const reopened = await this.chrome.openTab(accountId,entry.startUrl,row.tab_id);
+      const reopened = await this.chrome.openAuthorizationEntry(accountId,entry.startUrl,row.tab_id);
       await this.chrome.watchAuthorizationDialog?.(accountId,reopened.id);
       return reopened.id;
     });
