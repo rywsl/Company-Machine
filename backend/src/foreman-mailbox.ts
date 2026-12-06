@@ -24,6 +24,8 @@ const permissionGrantScopes = new WeakMap<Request, { projectId?: string }>();
 const bindingScopes = new WeakMap<Request, { projectId?: string }>();
 const permissionResponseScopes = new WeakMap<Request, string>();
 const browserInboxes = new WeakMap<Request,string>();
+const constitutionInboxes = new WeakMap<Request, string>();
+export const foremanMailboxConstitutionInbox = (request: Request) => constitutionInboxes.get(request);
 export const browserMailboxInbox = (request: Request) => browserInboxes.get(request);
 const resourceScopes = new WeakMap<Request, { inboxId: string; projectScope?: string }>();
 
@@ -764,6 +766,7 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
             ...(request.body && { headers: { "content-type": "application/json" }, body: JSON.stringify(request.body) }),
           });
           if (op.startsWith("browser.authorization.")) browserInboxes.set(businessRequest,scope.inboxId);
+          if (op === "platform.constitution.propose" || op === "platform.constitution.draft.save") constitutionInboxes.set(businessRequest, scope.inboxId);
           if (op === "business.run") runSystemScopes.set(businessRequest, new Set(scope.projectId ? [] : systems));
           if (op === "business.permission.grant") permissionGrantScopes.set(businessRequest, { projectId: scope.projectId });
           if (op === "business.bind") bindingScopes.set(businessRequest, { projectId: scope.projectId });

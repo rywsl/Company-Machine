@@ -61,7 +61,10 @@ test("startup settles only Operator claims whose local owner has exited", async 
       port: 0, dbPath, legacyPath: dbPath,
       operator: { spawn: (argv) => {
         launches.push(argv.at(-1) ?? "");
-        const body = new TextEncoder().encode(JSON.stringify({ type: "result", text: "Queued branch completed" }) + "\n");
+        const body = new TextEncoder().encode([
+          { type: "mao.record", record_type: "material", kind: "build.report", ref: "material://recovered-output", title: "Recovery report", summary: "Queued branch completed" },
+          { type: "result", text: "Queued branch completed" },
+        ].map(record => JSON.stringify(record)).join("\n") + "\n");
         return { stdout: new ReadableStream({ start(controller) { controller.enqueue(body); controller.close(); } }), kill() {} };
       } },
     });

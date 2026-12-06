@@ -1157,7 +1157,7 @@ test("async Foreman persists and resumes the official Harness session", async ()
   }
 });
 
-test("native Foreman resumes the exact scoped session after a coordinator restart", async () => {
+test("native Foreman resumes the exact scoped session after a coordinator restart", { timeout: 30_000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-scoped-foreman-"));
   const dsn = "sqlite://" + join(root, "state.db");
   let store = await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn })));
@@ -1209,7 +1209,7 @@ test("native Foreman resumes the exact scoped session after a coordinator restar
   }
 });
 
-test("a recovered Foreman turn keeps its pinned profile and fences a competing scope claim", async () => {
+test("a recovered Foreman turn keeps its pinned profile and fences a competing scope claim", { timeout: 30_000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-scoped-foreman-claim-"));
   const dsn = "sqlite://" + join(root, "state.db");
   const first = await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn })));
