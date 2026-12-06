@@ -2407,16 +2407,11 @@ button:disabled {
   background: var(--bg-hover);
   outline: none;
 }
-.composer-plan-button {
+.composer-mode-button {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
-}
-.composer-plan-button[aria-checked="true"] {
-  border-color: color-mix(in srgb, var(--blue) 32%, transparent);
-  color: var(--blue);
-  background: color-mix(in srgb, var(--blue) 10%, transparent);
 }
 @container (max-width: 420px) {
   .talk-composer-bar { gap: 4px; }
