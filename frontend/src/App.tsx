@@ -2248,6 +2248,16 @@ function BusinessRunsPanel({
   const signals = (bootstrap.operator_signals ?? []).filter((item) => item.businessSystemId === businessSystemId).slice(-5).reverse();
   const openRun = runs.find(({ id }) => id === openRunId);
   const launchDisabled = creatingMode !== null || checkingSelectedUpstream;
+  const launchActions = (
+    <div className="compose-actions business-run-launch">
+      <button type="button" className="secondary-button" title="仅运行当前生产单元" onClick={() => void create("debug")} disabled={launchDisabled}>
+        {creatingMode === "debug" ? "调试中…" : "调试"}
+      </button>
+      <button type="button" className="primary-button" title="当前生产单元成功完成后启动下游" onClick={() => void create("start")} disabled={launchDisabled}>
+        {creatingMode === "start" ? "启动中…" : "启动"}
+      </button>
+    </div>
+  );
 
   return (
     <section className={`panel business-runs-panel ${expanded ? "is-expanded" : "is-collapsed"}`}>
@@ -2257,14 +2267,7 @@ function BusinessRunsPanel({
           <button type="button" className="text-button" aria-expanded={expanded} onClick={() => setExpanded((v) => !v)}>
             {expanded ? "收起控制台 ▾" : "展开控制台 ▴"}
           </button>
-        </div>
-        <div className="compose-actions business-run-launch">
-          <button type="button" className="secondary-button" title="仅运行当前生产单元" onClick={() => void create("debug")} disabled={launchDisabled}>
-            {creatingMode === "debug" ? "调试中…" : "调试"}
-          </button>
-          <button type="button" className="primary-button" title="当前生产单元成功完成后启动下游" onClick={() => void create("start")} disabled={launchDisabled}>
-            {creatingMode === "start" ? "启动中…" : "启动"}
-          </button>
+          {!expanded && launchActions}
         </div>
       </div>
 
@@ -2282,6 +2285,7 @@ function BusinessRunsPanel({
                 }}
               />
             )}
+            {launchActions}
             {materials.length > 0 && (
               <details className="detail-collapse business-run-inputs">
                 <summary>选择输入物料{selectedInputs.length ? ` · 已选 ${selectedInputs.length} 项` : ""}</summary>
