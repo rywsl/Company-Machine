@@ -1,5 +1,13 @@
 @import "./styles/tokens.css";
 
+@font-face {
+  font-family: "Explora";
+  src: url("./assets/explora-latin.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
 * {
   box-sizing: border-box;
 }
@@ -987,9 +995,46 @@ button:disabled {
   background: var(--bg-surface-strong);
   box-shadow: var(--shadow-sm);
 }
+.top-bar-wordmark {
+  position: fixed;
+  z-index: 60;
+  inset: 0 auto auto 24px;
+  display: flex;
+  align-items: center;
+  height: 72px;
+  color: var(--ink);
+  font-family: "Explora", cursive;
+  font-weight: 400;
+  line-height: 1;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.top-bar-initials {
+  font-size: 64px;
+  letter-spacing: -0.065em;
+  -webkit-text-stroke: 0.65px currentColor;
+  transform: skewX(-9deg);
+}
+.top-bar-signature {
+  align-self: center;
+  margin-left: 1px;
+  color: var(--accent-cyan);
+  font-size: 23px;
+  -webkit-text-stroke: 0.25px currentColor;
+  transform: translateY(14px) skewX(-9deg);
+}
 @media (min-width: 721px) {
   .app-shell.sidebar-open.dock-left .top-bar::before { left: 304px; }
   .app-shell.sidebar-open.dock-right .top-bar::before { right: 304px; }
+  .app-shell.sidebar-open.dock-left .top-bar-wordmark { left: 328px; }
+}
+@media (max-width: 960px) {
+  .top-bar-wordmark { display: grid; align-content: center; justify-items: start; left: 16px; }
+  .top-bar-initials { font-size: 50px; line-height: 0.82; }
+  .top-bar-signature { margin: -2px 0 0 20px; font-size: 17px; transform: skewX(-9deg); }
+}
+@media (max-width: 680px) {
+  .app-shell.sidebar-open.dock-right .top-bar-wordmark { visibility: hidden; }
 }
 .top-actions {
   --top-action-size: 38px;
@@ -1020,6 +1065,11 @@ button:disabled {
 }
 .top-action-browser {
   margin-inline-end: calc(2 * (var(--top-action-size) + var(--top-action-gap)));
+}
+@media (max-width: 365px) {
+  .top-actions { --top-action-size: 33px; --top-action-gap: 6px; }
+  .top-bar-initials { font-size: 40px; }
+  .top-bar-signature { margin-left: 12px; font-size: 15px; }
 }
 @media (max-width: 560px) {
   .app-shell.sidebar-open.dock-right .top-actions {
