@@ -14,10 +14,10 @@ import type { BusinessSystem } from "./models";
 import { extractBusinessTar, writeArchiveStream, writeBusinessTar } from "./business-archive-files";
 import { publishArchiveDownload } from "./archive-transfer";
 import { scopeArchiveLinks } from "./archive-continuity";
-import { prepareArchiveDocument, prepareArchiveRestore, withArchiveCuts } from "./archive-workflow";
+import { prepareArchiveDocument, installWithArchiveResources, withArchiveCuts } from "./archive-workflow";
 import type { ArchiveReviewContext } from "./archive-review";
 
-type PackageOptions = Pick<ArchiveReviewContext, "reviewArchive" | "spawn" | "acpSpawn" | "prepareReviewProfile"> & {
+type PackageOptions = Pick<ArchiveReviewContext, "env" | "reviewArchive" | "spawn" | "acpSpawn" | "prepareReviewProfile"> & {
   store: AsyncBusinessStore;
   root: string;
   blob: BlobProvider;
@@ -61,7 +61,7 @@ export async function exportBusinessPackageResponse(systemId: string, options: P
   try {
     const secrets: string[] = [];
     const includeSensitive = new URL(request.url).searchParams.getAll("include_sensitive");
-    const document = await withArchiveCuts([systemId], options, async cuts => {
+    const document = await withArchiveCuts([systemId], options, { includeSensitive }, async cuts => {
       const source = await options.store.transaction(tx => {
         const snapshot = new AsyncBusinessStore(tx, {clock: options.store.clock, uuid: options.store.uuid});
         return exportAsyncBusinessSystem(snapshot, systemId, ref => options.secret.get(ref), undefined, value => secrets.push(value), true);
@@ -70,7 +70,7 @@ export async function exportBusinessPackageResponse(systemId: string, options: P
       const registry = await exportPortableRegistry(options.store, systemId, options.root, options.blob);
       if (registry) source.registry = registry;
       scopeArchiveLinks([source]);
-      return prepareArchiveDocument(source, { ...options, knownSecrets: secrets }, { includeSensitive, cutSystemId: cuts.has(systemId) ? systemId : undefined, signal: request.signal });
+      return prepareArchiveDocument(source, { ...options, knownSecrets: secrets }, { includeSensitive, ...cuts.get(systemId), signal: request.signal });
     });
     if (!document) return missingSystem();
     temp = mkdtempSync(join(tmpdir(), "mao-package-export-"));
@@ -122,12 +122,15 @@ export async function installBusinessPackageResponse(file: string, options: Impo
       await installPortableBlob(options.blob, businessPackageBlob(verified.root, blob.digest), blob);
     }
     const registryRoot = await installPortableRegistry(document, options.root, options.blob);
-    const [archiveInstallation] = await prepareArchiveRestore([document], options, installationId);
-    const source = document.system as Record<string, unknown>;
-    source.metadata = { ...source.metadata as Record<string, unknown>, packageInstallationId: installationId };
-    const system = await importAsyncBusinessSystem(options.store, document, {
-      blobSizes: new Map(verified.blobs.map(({ digest, size }) => [digest, size])),
-      validateGraph: options.validateGraph, registryRoot, requireAcceptance: true, archiveInstallation,
+    const system = await installWithArchiveResources([document], options, installationId, async ([archiveInstallation]) => {
+      const alreadyInstalled = (await options.store.listBusinessSystems()).find(item => item.metadata.packageInstallationId === installationId);
+      if (alreadyInstalled) return { id: alreadyInstalled.id, name: alreadyInstalled.name };
+      const source = document.system as Record<string, unknown>;
+      source.metadata = { ...source.metadata as Record<string, unknown>, packageInstallationId: installationId };
+      return importAsyncBusinessSystem(options.store, document, {
+        blobSizes: new Map(verified.blobs.map(({ digest, size }) => [digest, size])),
+        validateGraph: options.validateGraph, registryRoot, requireAcceptance: true, archiveInstallation,
+      });
     });
     return json({ system, acceptance: "needs_acceptance" }, 201);
   } catch {

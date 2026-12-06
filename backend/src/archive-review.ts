@@ -48,6 +48,7 @@ export type ArchiveReviewRequest = {
 };
 export type ArchiveReviewRunner = (request: ArchiveReviewRequest) => Promise<unknown>;
 export type ArchiveReviewContext = {
+  env?: NodeJS.ProcessEnv;
   store: AsyncBusinessStore;
   secret: SecretProvider;
   root: string;

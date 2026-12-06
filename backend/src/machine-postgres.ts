@@ -16,7 +16,7 @@ export type MachinePostgresScope = { businessSystemId: string; machineId: string
 type Database = AsyncStateDatabase | StateDatabase;
 type Context = { root: string; env?: NodeJS.ProcessEnv; store?: { db: Database } };
 type Relay = Awaited<ReturnType<typeof openMachinePostgresRelay>>;
-type Receipt = { id: string; status: string; bindingDigest?: string };
+type Receipt = { id: string; status: string; bindingDigest?: string; adopted?: boolean };
 type PortabilityRow = { installation_id: string; source_system_id: string; results: string; resources: string };
 type ResourceOwner = { machine_id: string; mode: MachinePostgresGrant["mode"] };
 type RelayEntry = { systemId: string; machineId: string; grant: MachinePostgresGrant; relay: Relay };
@@ -34,7 +34,6 @@ const resourcesSql = "SELECT machine_id,mode FROM machine_postgres_resources WHE
 const port = 15432;
 const relays = new Map<string, Set<RelayEntry>>();
 const permissions = new Map<string, { grant?: MachinePostgresGrant }>();
-const cuts = new Map<string, Set<string>>();
 const heartbeatMs = 30_000;
 const clock = new SystemClock();
 
@@ -44,8 +43,8 @@ function invalid(message = "Machine 的 PostgreSQL 资源不可用") {
 
 function postgresEnv(context: Context) { return context.env ?? process.env; }
 
-function gatePath(root: string, id: string) {
-  return resolve(root, "machine-postgres-cuts", createHash("sha256").update(id).digest("hex"));
+function gatePath(root: string, systemId: string, resourceId: string) {
+  return resolve(root, "machine-postgres-cuts", createHash("sha256").update(JSON.stringify([systemId, resourceId])).digest("hex"));
 }
 
 function gated(path: string): boolean {
@@ -57,7 +56,7 @@ function sameGrant(current: MachinePostgresGrant, allowed?: MachinePostgresGrant
   return current.mode === allowed?.mode && current.resourceId === allowed.resourceId;
 }
 
-export async function machinePostgresHostBinding(context: Context, systemId: string, resourceId: string) {
+export async function machinePostgresHostBinding(context: Context, systemId: string, resourceId: string, adapter = "postgresql") {
   const path = postgresEnv(context).MAO_BUSINESS_RESOURCE_CONFIG;
   if (!path) return;
   const config = resourceObject(JSON.parse(await readFile(path, "utf8")));
@@ -65,7 +64,7 @@ export async function machinePostgresHostBinding(context: Context, systemId: str
   const bindings = resourceObject(config.bindings);
   const system = bindings && Object.hasOwn(bindings, systemId) ? resourceObject(bindings[systemId]) : undefined;
   const binding = system && Object.hasOwn(system, resourceId) ? resourceObject(system[resourceId]) : undefined;
-  if (binding?.adapter === "postgresql") return binding;
+  if (binding?.adapter === adapter) return binding;
 }
 
 async function installed(db: Database | undefined, systemId: string, id: string) {
@@ -75,10 +74,13 @@ async function installed(db: Database | undefined, systemId: string, id: string)
   const resource = (JSON.parse(row.resources) as Array<{ id: string; adapter: string }>).find((value) => value.id === id);
   if (!resource) return;
   const result = (JSON.parse(row.results) as Receipt[]).find((value) => value.id === id);
-  return { ...row, adapter: resource.adapter, ready: result?.status === "restored", bindingDigest: result?.bindingDigest };
+  return { ...row, adapter: resource.adapter, ready: result?.status === "restored", bindingDigest: result?.bindingDigest, adopted: result?.adopted };
 }
 
-async function provision(endpoint: ReturnType<typeof postgresEndpoint>, user: string, password: string, database: string, create: boolean) {
+export type MachinePostgresCreateIntent = { database: string; user: string; createDatabase: boolean; createRole: boolean };
+export type BeforeMachinePostgresCreate = (intent: MachinePostgresCreateIntent) => Promise<void>;
+
+async function provision(endpoint: ReturnType<typeof postgresEndpoint>, user: string, password: string, database: string, create: boolean, beforeCreate?: BeforeMachinePostgresCreate) {
   const client = new Bun.SQL(endpoint.url.href, { max: 1, connectionTimeout: 15 });
   try {
     // The only connection in this pool retains the database-local advisory lock.
@@ -92,6 +94,7 @@ async function provision(endpoint: ReturnType<typeof postgresEndpoint>, user: st
         if (!owner || !role?.rolcanlogin) throw invalid("已分配的 Machine PostgreSQL 数据库不可用");
         return;
       }
+      if (!role || !owner) await beforeCreate?.({ database, user, createDatabase: !owner, createRole: !role });
       if (!role) {
         const [{ definition }] = await client.unsafe<{ definition: string }>("SELECT quote_literal($1::text) AS definition", [password]);
         await client.unsafe(`CREATE ROLE ${assertIdentifier(user)} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD ${definition}`);
@@ -113,7 +116,7 @@ export function managedMachinePostgresDigest(settings: ResourceObject): string {
 }
 
 export async function managedMachinePostgresSettings(context: Context, systemId: string, resourceId: string, installationId?: string,
-  options: { readOnly?: boolean; expectedBinding?: string } = {}): Promise<ResourceObject | undefined> {
+  options: { readOnly?: boolean; expectedBinding?: string; beforeCreate?: BeforeMachinePostgresCreate } = {}): Promise<ResourceObject | undefined> {
   const env = postgresEnv(context);
   const adminDsn = env.MAO_MACHINE_POSTGRES_ADMIN_DSN;
   const key = Buffer.from(env.MAO_MACHINE_POSTGRES_KEY ?? "", "base64");
@@ -125,7 +128,7 @@ export async function managedMachinePostgresSettings(context: Context, systemId:
   const user = "mao_musr_" + shortHash;
   const password = createHmac("sha256", key).update("password" + identity).digest("base64url");
   if (options.expectedBinding && managedMachinePostgresDigest({ mode: "native-database", database }) !== options.expectedBinding) throw invalid();
-  await provision(endpoint, user, password, database, !options.readOnly);
+  await provision(endpoint, user, password, database, !options.readOnly, options.beforeCreate);
   endpoint.url.username = user;
   endpoint.url.password = password;
   endpoint.url.pathname = "/" + database;
@@ -136,7 +139,7 @@ export async function managedMachinePostgresSettings(context: Context, systemId:
   };
 }
 
-async function assertRestrictedRole(dsn: string) {
+export async function verifyMachinePostgresRuntime(dsn: string) {
   const endpoint = postgresEndpoint(dsn);
   const client = new BunPostgresStateProvider({ dsn: endpoint.url.href, max: 1, connectionTimeout: 15 });
   try {
@@ -146,12 +149,43 @@ async function assertRestrictedRole(dsn: string) {
   } finally { await client.close(); }
 }
 
+export async function adoptedMachinePostgresSettings(context: Context, systemId: string, id: string, expectedDigest?: string) {
+  const binding = await machinePostgresHostBinding(context, systemId, id, managedMachinePostgresAdapter);
+  const target = resourceObject(binding?.target);
+  if (target?.adoptExisting !== true || target.mode !== "native-database") return;
+  const runtime = resourceObject(binding?.targetRuntime);
+  const env = postgresEnv(context);
+  const targetDsn = env[resourceSettingName(target.dsnEnv)];
+  const runtimeDsn = runtime && env[resourceSettingName(runtime.dsnEnv)];
+  if (!targetDsn || !runtimeDsn) throw invalid("请配置受管 PostgreSQL 的目标环境和运行绑定");
+  const archiveEndpoint = postgresEndpoint(targetDsn);
+  const runtimeEndpoint = postgresEndpoint(runtimeDsn);
+  const identity = (endpoint: ReturnType<typeof postgresEndpoint>) => [endpoint.host.toLowerCase(), endpoint.port, endpoint.database];
+  if (JSON.stringify(identity(archiveEndpoint)) !== JSON.stringify(identity(runtimeEndpoint))) {
+    throw invalid("Machine PostgreSQL 运行绑定和归档目标必须使用同一数据库");
+  }
+  const bindingDigest = digestBytes(canonicalBytes([identity(archiveEndpoint), archiveEndpoint.user, runtimeEndpoint.user,
+    archiveEndpoint.sslmode, runtimeEndpoint.sslmode]));
+  if (expectedDigest && expectedDigest !== bindingDigest) throw invalid("Machine PostgreSQL 的目标绑定已变更");
+  return {
+    bindingDigest,
+    runtimeDsn: runtimeEndpoint.url.href,
+    settings: { ...target, [resourceConnection]: { dsn: archiveEndpoint.url.href, signingKey: env.MAO_MACHINE_POSTGRES_ARCHIVE_KEY },
+      ...(env.MAO_MACHINE_POSTGRES_DUMP_COMMAND ? { dumpCommand: JSON.parse(env.MAO_MACHINE_POSTGRES_DUMP_COMMAND) } : {}) },
+  };
+}
+
 async function resolveRuntimeDsn(context: Context, scope: MachinePostgresScope, grant: MachinePostgresGrant, known: boolean) {
   const id = resourceIdentifier(grant.resourceId);
   const installation = await installed(context.store?.db, scope.businessSystemId, id);
   if (installation && !installation.ready) throw invalid("Machine 的 PostgreSQL 资源仍在待绑定状态");
   if (grant.mode === "managed") {
     if (installation && installation.adapter !== managedMachinePostgresAdapter) throw invalid();
+    if (installation?.adopted) {
+      const adopted = await adoptedMachinePostgresSettings(context, installation.source_system_id, id, installation.bindingDigest);
+      if (!adopted) throw invalid("受管 Machine PostgreSQL 的目标绑定不可用");
+      return adopted.runtimeDsn;
+    }
     const settings = await managedMachinePostgresSettings(context, installation?.source_system_id ?? scope.businessSystemId, id, installation?.installation_id,
       { readOnly: !!installation || known, expectedBinding: installation?.bindingDigest });
     const dsn = settings && inlineResourceConnection(settings)?.dsn;
@@ -210,8 +244,8 @@ export class MachinePostgres {
   private permissionKey(machineId: string) { return JSON.stringify([this.rootKey, machineId]); }
 
   async connect(scope: MachinePostgresScope, grant: MachinePostgresGrant, guestPort = port) {
-    const path = gatePath(this.rootKey, scope.businessSystemId);
-    const cutActive = () => cuts.get(this.rootKey)?.has(scope.businessSystemId) === true || gated(path);
+    const path = gatePath(this.rootKey, scope.businessSystemId, grant.resourceId);
+    const cutActive = () => gated(path);
     const permissionKey = this.permissionKey(scope.machineId);
     const permissionAtStart = permissions.get(permissionKey);
     if (cutActive()) throw invalid("正在封存 Machine 的 PostgreSQL 数据");
@@ -220,7 +254,7 @@ export class MachinePostgres {
       const owner = await this.context.store?.db.query<ResourceOwner>(resourcesSql).get(scope.businessSystemId, grant.resourceId);
       if (owner && (owner.machine_id !== scope.machineId || owner.mode !== grant.mode)) throw invalid("此数据库资源已绑定到其他 Machine 或绑定模式");
       const dsn = await resolveRuntimeDsn(this.context, scope, grant, !!owner);
-      await assertRestrictedRole(dsn);
+      await verifyMachinePostgresRuntime(dsn);
       await register(this.context.store?.db, scope, grant);
       const relay = await openMachinePostgresRelay(dsn, guestPort, cutActive);
       if (cutActive()) {
@@ -266,11 +300,16 @@ export async function machinePostgresDeclarations(db: Database, systemId: string
   return rows.map(({ resource_id, mode }) => ({ id: resource_id, adapter: mode === "managed" ? managedMachinePostgresAdapter : "postgresql", required: true, dependsOn: [] }));
 }
 
-export async function withMachinePostgresCut<T>(root: string, systemId: string, work: (runningBindings: boolean) => Promise<T>): Promise<T> {
+export async function withMachinePostgresCut<T>(root: string, systemId: string, ids: readonly string[], work: () => Promise<T>): Promise<T> {
+  const resources = [...new Set(ids)].sort();
+  const next = (index: number): Promise<T> => index === resources.length ? work()
+    : withPostgresResourceCut(root, systemId, resources[index], () => next(index + 1));
+  return next(0);
+}
+
+async function withPostgresResourceCut<T>(root: string, systemId: string, resourceId: string, work: () => Promise<T>): Promise<T> {
   const rootKey = resolve(root);
-  const held = cuts.get(rootKey) ?? new Set();
-  if (held.has(systemId)) throw invalid("此业务正在进行另一次 PostgreSQL 数据封存");
-  const marker = gatePath(rootKey, systemId);
+  const marker = gatePath(rootKey, systemId, resourceId);
   await mkdir(dirname(marker), { recursive: true });
   let lock;
   try { lock = await open(marker, "wx"); }
@@ -282,21 +321,18 @@ export async function withMachinePostgresCut<T>(root: string, systemId: string, 
   const touch = async () => { const now = clock.now(); await lock.utimes(now, now); };
   const heartbeat = setInterval(() => { void touch().catch(() => undefined); }, heartbeatMs / 3);
   (heartbeat as unknown as { unref(): void }).unref();
-  cuts.set(rootKey, held);
-  held.add(systemId);
-  const resources = [...(relays.get(rootKey) ?? [])].filter((entry) => entry.systemId === systemId);
+  const resources = [...(relays.get(rootKey) ?? [])].filter((entry) => entry.systemId === systemId && entry.grant.resourceId === resourceId);
   try {
     for (const entry of resources) entry.relay.setPaused(true);
     // Other processes on the same factory see the marker before opening or
     // forwarding a login. Allow one poll interval for existing sockets.
     await clock.sleep(0.15);
-    return await work(resources.length > 0);
+    return await work();
   } finally {
     clearInterval(heartbeat);
-    await lock.close();
-    await unlink(marker);
-    for (const entry of resources) entry.relay.setPaused(false);
-    held.delete(systemId);
-    if (!held.size) cuts.delete(rootKey);
+    try { await lock.close(); await unlink(marker); }
+    finally {
+      for (const entry of resources) entry.relay.setPaused(false);
+    }
   }
 }

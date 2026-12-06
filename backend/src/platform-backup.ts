@@ -1,5 +1,5 @@
 import { archiveIdentity, importedArchive, installArchiveOnce } from "./archive-import-receipt";
-import { prepareArchiveDocument, prepareArchiveRestore, validateArchivePayload, withArchiveCuts } from "./archive-workflow";
+import { prepareArchiveDocument, installWithArchiveResources, validateArchivePayload, withArchiveCuts, type ArchiveCaptureCut } from "./archive-workflow";
 import type { ArchiveDocumentOptions } from "./archive-review";
 import type { SecretProvider } from "./providers";
 import { createArchiveInventory, verifyArchiveInventory, type ArchiveInventory } from "./archive-inventory";
@@ -35,6 +35,7 @@ export type PlatformBackupManifest = {
 };
 
 export type PlatformBackupContext = {
+  env?: NodeJS.ProcessEnv;
   store: AsyncBusinessStore;
   blob: BlobProvider;
   secret?: SecretProvider;
@@ -169,10 +170,13 @@ export async function verifyPlatformBackup(destination: string): Promise<Platfor
 
 export async function createPlatformBackup(destination: string, context: PlatformBackupContext): Promise<PlatformBackupManifest> {
   const members = await context.store.listBusinessSystems();
-  return withArchiveCuts(members.map(system => system.id), { root: context.root ?? resolve(destination, "..") }, cuts => createBackupAtCut(destination, context, members.map(system => system.id), cuts));
+  const ids = members.map(system => system.id);
+  if (!context.root || !context.secret) return createBackupAtCut(destination, context, ids, new Map());
+  return withArchiveCuts(ids, { ...context, root: context.root }, context.archiveOptions ?? {}, cuts => createBackupAtCut(destination, context, ids, cuts));
 }
 
-async function createBackupAtCut(destination: string, context: PlatformBackupContext, memberIds: string[], cuts: ReadonlySet<string>): Promise<PlatformBackupManifest> {
+async function createBackupAtCut(destination: string, context: PlatformBackupContext, memberIds: string[],
+  cuts: ReadonlyMap<string, ArchiveCaptureCut>): Promise<PlatformBackupManifest> {
   const target = resolve(destination);
   if (await pathKind(target) !== "missing") throw new ProviderError("PROVIDER_CONFIG_INVALID", "platform backup destination must be a new directory", { path: target });
   const parent = dirname(target);
@@ -205,7 +209,7 @@ async function createBackupAtCut(destination: string, context: PlatformBackupCon
       const registry = context.root && await exportPortableRegistry(context.store, system.id, context.root, context.blob);
       if (registry) document.registry = registry;
       if (context.secret && context.root) {
-        document = await prepareArchiveDocument(document, { store: context.store, blob: context.blob, root: context.root, secret: context.secret, knownSecrets: [...secrets] }, { ...context.archiveOptions, cutSystemId: cuts.has(system.id) ? system.id : undefined });
+        document = await prepareArchiveDocument(document, { env: context.env, store: context.store, blob: context.blob, root: context.root, secret: context.secret, knownSecrets: [...secrets] }, { ...context.archiveOptions, ...cuts.get(system.id) });
         system.document = document;
       }
       const path = `systems/${String(index + 1).padStart(6, "0")}.json`;
@@ -269,18 +273,18 @@ export async function restorePlatformBackup(destination: string, context: Platfo
   }
   const registries = await Promise.all(documents.map((document) => installPortableRegistry(document, context.root, context.blob)));
   const blobSizes = new Map(manifest.blobs.map((blob) => [blob.digest, blob.size]));
-  const installs = await prepareArchiveRestore(documents, { ...context, root: context.root ?? root }, installationId);
-  const imported = await context.store.transaction(transaction => installArchiveOnce(transaction, installationId, manifestDigest, async () => {
-    const results: Array<{ id: string; name: string }> = [];
-    for (const [index, document] of documents.entries()) {
-      const imported = await importAsyncBusinessSystem(context.store, document, {
-        blobSizes, transaction, appendEvent: false, registryRoot: registries[index], requireAcceptance: true, archiveInstallation: installs[index],
-      });
-      await context.store.appendEventInTransaction(transaction, "business.system.imported", { businessSystemId: imported.id, sourceSchema: PLATFORM_BACKUP_FORMAT });
-      results.push(imported);
-    }
-    await restoreArchiveLinks(transaction, documents, results.map(result => result.id));
-    return results;
-  }));
+  const imported = await installWithArchiveResources(documents, { ...context, root: context.root ?? root }, installationId, installs =>
+    context.store.transaction(transaction => installArchiveOnce(transaction, installationId, manifestDigest, async () => {
+      const results: Array<{ id: string; name: string }> = [];
+      for (const [index, document] of documents.entries()) {
+        const imported = await importAsyncBusinessSystem(context.store, document, {
+          blobSizes, transaction, appendEvent: false, registryRoot: registries[index], requireAcceptance: true, archiveInstallation: installs[index],
+        });
+        await context.store.appendEventInTransaction(transaction, "business.system.imported", { businessSystemId: imported.id, sourceSchema: PLATFORM_BACKUP_FORMAT });
+        results.push(imported);
+      }
+      await restoreArchiveLinks(transaction, documents, results.map(result => result.id));
+      return results;
+    })));
   return { imported, blobs: manifest.blobs.length };
 }

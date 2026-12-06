@@ -9,6 +9,7 @@ declare module "node:net" {
     end(data?: string | Uint8Array): this;
     write(data: string | Uint8Array): boolean;
     pipe<T extends Socket>(destination: T): T;
+    unpipe(destination?: Socket): this;
     setTimeout(timeout: number, listener?: () => void): this;
     pause(): this;
     resume(): this;

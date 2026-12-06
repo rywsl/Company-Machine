@@ -118,27 +118,35 @@ export async function captureNativePostgres(
   } finally { await db.close(); }
 }
 
-export async function restoreNativePostgres(
-  config: ResourceObject, scope: Scope, files: ReadonlyMap<string, string>, restoreKey: string,
-): Promise<void> {
+export async function verifyNativePostgresArchive(
+  config: ResourceObject, scope: Scope, files: ReadonlyMap<string, string>, checkedDigest?: string,
+): Promise<NativeManifest> {
   const path = files.get("postgresql.dump");
   const description = files.get("postgresql-native.json");
   if (!path || !description || files.size !== 2) throw new Error("PostgreSQL native archive files are incomplete");
-  const actual = await inspectPortableFile(path);
+  const actual = checkedDigest ?? (await inspectPortableFile(path)).digest;
+  const schema = scope === "native-schema" && typeof config.schema === "string" ? config.schema : null;
+  const raw = resourceObject(JSON.parse(await Bun.file(description).text()));
+  if (raw?.format !== "mao.postgresql-native/1" || raw.scope !== scope || raw.schema !== schema
+    || !Array.isArray(raw.entries) || !raw.entries.every((entry) => typeof entry === "string")) throw new Error("PostgreSQL native archive scope differs from target");
+  const manifest: NativeManifest = { format: raw.format, scope, schema, entries: raw.entries };
+  // Native archives contain executable DDL and require a local trust pin or authenticated receipt.
+  const signingKey = nativeSigningKey(config);
+  const authorized = config.trustedDumpDigest === actual || (
+    signingKey !== undefined && typeof raw.signature === "string" && /^[a-f0-9]{64}$/.test(raw.signature)
+    && timingSafeEqual(Buffer.from(raw.signature, "hex"), Buffer.from(sign(manifest, actual, signingKey), "hex"))
+  );
+  if (!authorized) throw new Error("PostgreSQL native archive trust binding is missing");
+  return manifest;
+}
+
+export async function restoreNativePostgres(
+  config: ResourceObject, scope: Scope, files: ReadonlyMap<string, string>, restoreKey: string,
+): Promise<void> {
+  const manifest = await verifyNativePostgresArchive(config, scope, files);
+  const path = files.get("postgresql.dump")!;
   const { db, env, schema } = nativeSettings(config, scope);
   try {
-    const raw = resourceObject(JSON.parse(await Bun.file(description).text()));
-    if (raw?.format !== "mao.postgresql-native/1" || raw.scope !== scope || raw.schema !== (schema ?? null)
-      || !Array.isArray(raw.entries) || !raw.entries.every((entry) => typeof entry === "string")) throw new Error("PostgreSQL native archive scope differs from target");
-    const manifest: NativeManifest = { format: raw.format, scope, schema: schema ?? null, entries: raw.entries };
-    // Native archives contain executable DDL. A local trust pin or the
-    // source's authenticated receipt is required before using pg_restore.
-    const signingKey = nativeSigningKey(config);
-    const authorized = config.trustedDumpDigest === actual.digest || (
-      signingKey !== undefined && typeof raw.signature === "string" && /^[a-f0-9]{64}$/.test(raw.signature)
-      && timingSafeEqual(Buffer.from(raw.signature, "hex"), Buffer.from(sign(manifest, actual.digest, signingKey), "hex"))
-    );
-    if (!authorized) throw new Error("PostgreSQL native archive trust binding is missing");
     const lock = schema ?? "database";
     const scopeArgs = [schema ?? null, schema ?? null];
     const keyArgs = [lock, restoreKey];

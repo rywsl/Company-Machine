@@ -1,3 +1,4 @@
+import { recoverManagedArchiveInstallations } from "./archive-postgres-install";
 import { isExceptionEvent, isWebLogCategory, webLogCategoryMatches } from "./web-log-category";
 import { thinkingCapabilities } from "./thinking-capabilities";
 import { pendingActions as selectPendingActions, secretRequestState } from "./pending-actions";
@@ -621,6 +622,9 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   const recoverQueuedWork = () => recovery ??= (async () => {
     if (stopped) return;
     const [business, dispatchers] = await Promise.all([storePromise, dispatchersPromise]);
+    await recoverManagedArchiveInstallations({ store: business, env }).catch(() => {
+      console.error("Pending Machine PostgreSQL installation cleanup will be retried");
+    });
     await prepareImages(business);
     // In-process listeners do not fire when another control-plane replica commits the reply.
     for (const id of registryWaiters.keys()) await resumeAppliedRegistryWaiter(business, id);
@@ -765,7 +769,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         }
         if (method === "POST" && url.pathname === "/api/async/business-systems/import-package") {
           if (principal?.role !== "admin") return response({ code: "FORBIDDEN_ROLE", message: "只有管理员可以导入业务包" }, 403);
-          return importBusinessPackageRequest(request, { store: business, root: asyncRoot, blob: storage.blob, secret: storage.secret, validateGraph: validateAsyncGraph });
+          return importBusinessPackageRequest(request, { store: business, root: asyncRoot, env, blob: storage.blob, secret: storage.secret, validateGraph: validateAsyncGraph });
         }
         if (principal?.scoped && principal.role !== "admin") {
           const systemPath = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)/);
@@ -852,13 +856,13 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       const uploadPath = /^\/api\/async\/business-bundles\/uploads(?:\/([^/]+)(?:\/([^/]+))?)?$/.exec(url.pathname);
       if (uploadPath) {
         if (principal?.role !== "admin") return response({ code: "FORBIDDEN_ROLE", message: "只有管理员可以上传业务包" }, 403);
-        const options = { store: business, root: asyncRoot, blob: storage.blob, secret: storage.secret, validateGraph: validateAsyncGraph };
+        const options = { store: business, root: asyncRoot, env, blob: storage.blob, secret: storage.secret, validateGraph: validateAsyncGraph };
         return handleArchiveUpload(request, asyncRoot, uploadPath.slice(1).filter(Boolean), (file, type, id) =>
           type === "zip" ? installBusinessBundleResponse(file, options, id) : installBusinessPackageResponse(file, options, id), business.clock);
       }
       if (url.pathname === "/api/async/business-bundles/import" && method === "POST") {
         if (principal?.role !== "admin") return response({ code: "FORBIDDEN_ROLE", message: "只有管理员可以导入业务 bundle" }, 403);
-        return importBusinessBundleResponse(request, { store: business, root: asyncRoot, blob: storage.blob, secret: storage.secret, validateGraph: validateAsyncGraph });
+        return importBusinessBundleResponse(request, { store: business, root: asyncRoot, env, blob: storage.blob, secret: storage.secret, validateGraph: validateAsyncGraph });
       }
       if (url.pathname === "/api/async/business-bundles/export" && method === "POST") {
         if (principal?.scoped && principal.role !== "admin" && principal.role !== "foreman") return response({ code: "FORBIDDEN_ROLE", message: "当前凭据没有导出业务 bundle 权限" }, 403);
@@ -882,7 +886,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           if (!requestedId || !targetSystem || !hasWholeSystemScope(targetSystem.id)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有完整生产单元导出权限" }, 403);
         }
         return exportBusinessBundleResponse(new Request(request.url, { method: "POST", body: JSON.stringify(input), headers: { "content-type": "application/json", accept: request.headers.get("accept") ?? "" }, signal: request.signal }), {
-          store: business, root: asyncRoot, blob: storage.blob, secret: storage.secret, validateGraph: validateAsyncGraph,
+          store: business, root: asyncRoot, env, blob: storage.blob, secret: storage.secret, validateGraph: validateAsyncGraph,
           spawn: options.spawn, acpSpawn: options.acpSpawn, prepareReviewProfile: prepareHarnessImage,
         });
       }
@@ -993,7 +997,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           return response({ code: error.code, message: redactError(error.message) }, error.code === "APPROVAL_NOT_FOUND" ? 404 : 409);
         }
       }
-      const platformContext = { store: business, blob: storage.blob, readSecret: (ref: string) => storage.secret.get(ref), stateProvider: storage.config.state, blobProvider: storage.config.blob, root: asyncRoot, validateGraph: validateAsyncGraph };
+      const platformContext = { env, store: business, blob: storage.blob, readSecret: (ref: string) => storage.secret.get(ref), stateProvider: storage.config.state, blobProvider: storage.config.blob, root: asyncRoot, validateGraph: validateAsyncGraph };
       if (url.pathname === "/api/async/platform-backups" && method === "POST") {
         const denied = roleDenied();
         if (denied) return denied;
@@ -1573,7 +1577,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (!hasWholeSystemScope(systemId)) return response({code: "FORBIDDEN_SCOPE"}, 403);
         if (!await business.getBusinessSystem(systemId)) return response({code: "SYSTEM_NOT_FOUND"},404);
         if (method === "GET") return response({missing: await missingArchiveBindings(business, systemId)});
-        const results = await rebindArchiveResources(systemId, { store: business, root: asyncRoot, blob: storage.blob, secret: storage.secret });
+        const results = await rebindArchiveResources(systemId, { store: business, root: asyncRoot, env, blob: storage.blob, secret: storage.secret });
         return response({results});
       }
       const archiveReviewSettings = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/archive-review$/);
@@ -1601,7 +1605,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (!hasWholeSystemScope(systemId)) return response({ code: "FORBIDDEN_SCOPE", message: "需要完整业务系统权限" }, 403);
         if (method === "GET" && packageMatch[2] === "package") {
           return exportBusinessPackageResponse(systemId, {
-            store: business, root: asyncRoot, blob: storage.blob, secret: storage.secret,
+            store: business, root: asyncRoot, env, blob: storage.blob, secret: storage.secret,
             spawn: options.spawn, acpSpawn: options.acpSpawn, prepareReviewProfile: prepareHarnessImage,
           }, request);
         }

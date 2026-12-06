@@ -27,7 +27,7 @@ import { acceptAsyncBusinessSystem, createAsyncBusinessPackage, exportAsyncBusin
 import { AsyncBusinessKernel } from "./async-kernel";
 import { createPlatformBackup, restorePlatformBackup, verifyPlatformBackup } from "./platform-backup";
 import { archiveCliUsage, parseArchiveCliFlags, runArchiveCli, withArchiveStore } from "./archive-cli";
-import { prepareArchiveDocument, prepareArchiveRestore, withArchiveCuts } from "./archive-workflow";
+import { prepareArchiveDocument, installWithArchiveResources, withArchiveCuts } from "./archive-workflow";
 import { scopeArchiveLinks } from "./archive-continuity";
 export { CliUsageError } from "./station-cli";
 
@@ -125,7 +125,8 @@ async function runReviewedBusinessExport(args: string[]): Promise<number> {
     const { store, secret, blob } = context;
     const id = positional[0];
     const knownSecrets: string[] = [];
-    const reviewed = await withArchiveCuts([id], context, async (cuts) => {
+    const includeSensitive = flags.get("--include-sensitive");
+    const reviewed = await withArchiveCuts([id], context, { includeSensitive }, async cuts => {
       const document = await store.transaction((transaction) => {
         const snapshot = new AsyncBusinessStore(transaction, { clock: store.clock, uuid: store.uuid });
         return exportAsyncBusinessSystem(snapshot, id, (ref) => secret.get(ref), undefined, (value) => knownSecrets.push(value), true);
@@ -135,7 +136,7 @@ async function runReviewedBusinessExport(args: string[]): Promise<number> {
       if (registry) document.registry = registry;
       scopeArchiveLinks([document]);
       return prepareArchiveDocument(document, { ...context, knownSecrets }, {
-        includeSensitive: flags.get("--include-sensitive"), cutSystemId: cuts.has(id) ? id : undefined,
+        includeSensitive, ...cuts.get(id),
       });
     });
     return createAsyncBusinessPackage(destination, reviewed, root, knownSecrets, blob);
@@ -719,11 +720,11 @@ async function importBusinessPackage(source: string, destination: string) {
         await installPortableBlob(storage.blob, businessPackageBlob(verified.root, blob.digest), blob);
       }
       const registryRoot = await installPortableRegistry(document, root, storage.blob);
-      const [archiveInstallation] = await prepareArchiveRestore([document], { store, root, blob: storage.blob, secret: storage.secret }, store.uuid());
-      const system = await importAsyncBusinessSystem(store, document, {
-        blobSizes: new Map(verified.blobs.map(({ digest, size }) => [digest, size])),
-        validateGraph: validateDag, registryRoot, requireAcceptance: true, archiveInstallation,
-      });
+      const system = await installWithArchiveResources([document], { store, root, blob: storage.blob, secret: storage.secret }, store.uuid(),
+        ([archiveInstallation]) => importAsyncBusinessSystem(store, document, {
+          blobSizes: new Map(verified.blobs.map(({ digest, size }) => [digest, size])),
+          validateGraph: validateDag, registryRoot, requireAcceptance: true, archiveInstallation,
+        }));
       return { root, system, acceptance: "needs_acceptance", storage: storage.config };
     } finally {
       await store.close();

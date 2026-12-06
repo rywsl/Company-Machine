@@ -127,6 +127,10 @@ declare const Bun: {
   zstdDecompressSync(bytes: Uint8Array): Uint8Array;
   SQL: new (url: string, options?: Record<string, unknown>) => {
     unsafe<T = Record<string, unknown>>(sql: string, params?: readonly unknown[]): Promise<T[]>;
+    reserve(): Promise<{
+      unsafe<R = Record<string, unknown>>(sql: string, params?: readonly unknown[]): Promise<R[]>;
+      release(): void;
+    }>;
     begin<T>(work: (transaction: {
       unsafe<R = Record<string, unknown>>(sql: string, params?: readonly unknown[]): Promise<R[]>;
     }) => Promise<T> | T): Promise<T>;
