@@ -23,6 +23,7 @@ import { operatorScriptInputPath, runOperatorScript } from "./script-operator-co
 import type { ContainerProvider, Mount } from "../runtime/podman";
 import { configurationFaultTargets, openForemanMailbox, foremanAuthoredProjectContract, foremanMachineDevelopmentContract, foremanPermissionSignalQuery, type ForemanMailboxMutation, type ForemanPermissionSignal } from "./foreman-mailbox";
 import { foremanDiagnosticQueries, foremanPermissionMode, foremanTurnDiagnostics, harnessForemanToolReceipt } from "./foreman-tool-diagnostics";
+import { foremanTraceCapture } from "./foreman-trace-detail";
 import { isOfflineObjectiveProfile } from "./objective-discovery";
 import { getActivePlatformSettings } from "./platform-settings";
 import { promptText } from "./prompt-catalog";
@@ -504,6 +505,8 @@ export class AsyncForemanCoordinator {
               "SELECT 1 FROM operator_faults WHERE signal_id=?").get(metadata.signal_id)),
             onConfigurationChecked: async (unitId, readiness) => { await store.appendEvent("operator.configuration.checked", { inboxId: id, unitId, readiness }); },
             redactText: (text) => redactForemanText(text, credential?.value),
+            traceRedact: (text) => credential?.value ? text.replaceAll(credential.value, "[REDACTED]") : text,
+            traceNow: () => store.timestamp(),
             captureProjectSource: workspace && this.options.captureProjectSource
               ? (directory, repoUrl) => this.options.captureProjectSource!(workspace, directory, Boolean(profile.image), repoUrl) : undefined,
             checkoutAuthoredProject: workspace && this.options.checkoutAuthoredProject
@@ -610,6 +613,7 @@ export class AsyncForemanCoordinator {
       const consumeSession = async (session: Awaited<ReturnType<typeof turn.start>>) => {
         if (session.officialSessionId && session.officialSessionId !== officialSessionId) await recordOfficialSession(session.officialSessionId);
         let currentFailure: string | undefined;
+        const captureTrace = foremanTraceCapture(value => credential?.value ? value.replaceAll(credential.value, "[REDACTED]") : value);
         for await (const event of turn.events(session)) {
           if (!await store.ownsForemanClaim(id, claimToken)) return "foreman-claim-lost";
           if (event.sessionId && event.sessionId !== officialSessionId) await recordOfficialSession(event.sessionId);
@@ -619,7 +623,9 @@ export class AsyncForemanCoordinator {
             continue;
           }
           if (event.type === "tool.started" || event.type === "tool.finished") {
-            await store.appendEvent(`foreman.session.${event.type}`, { inboxId: id, ...harnessForemanToolReceipt(event) });
+            const receipt = harnessForemanToolReceipt(event);
+            const detail = receipt.diagnosticSource === "harness_tool" ? captureTrace(event) : undefined;
+            await store.appendEvent(`foreman.session.${event.type}`, { inboxId: id, ...receipt, ...(detail && { detail }) });
             continue;
           }
           if (event.type === "plan.update" && event.plan) {

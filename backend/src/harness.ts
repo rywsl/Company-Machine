@@ -481,7 +481,7 @@ export function decodeOfficialLine(line: string): HarnessEvent | null {
   const assistantEventType = typeof assistantMessageEvent?.type === "string" ? assistantMessageEvent.type : "";
   if ((type === "item.started" || type === "item.completed") && item?.type !== "agent_message") {
     const itemType = typeof item?.type === "string" ? item.type : "";
-    const toolItem = itemType.includes("tool") || itemType.includes("command");
+    const toolItem = itemType.includes("tool") || itemType.includes("command") || itemType === "file_change" || itemType === "web_search";
     return {
       type: toolItem ? type === "item.started" ? "tool.started" : "tool.finished" : "record",
       sessionId,
@@ -501,6 +501,19 @@ export function decodeOfficialLine(line: string): HarnessEvent | null {
         : type.includes("complete") || type.includes("finish") || type.endsWith("_end") || type === "agent_settled" || type === "result" ? "session.finished"
           : "text.delta";
   return { type: eventType, sessionId, text, metadata: record, raw: record };
+}
+
+function* decodeContentTools(record: Record<string, unknown>): Iterable<HarnessEvent> {
+  const parts = (record.message as Record<string, unknown> | undefined)?.content;
+  if (!Array.isArray(parts)) return;
+  for (const part of parts) {
+    if (part?.type === "tool_use" && record.type === "assistant") {
+      yield { type: "tool.started", metadata: { toolCallId: part.id, toolName: part.name, input: part.input } };
+    } else if (part?.type === "tool_result" && record.type === "user") {
+      yield { type: "tool.finished", metadata: { toolCallId: part.tool_use_id,
+        status: part.is_error === true ? "failed" : "completed", content: part.content } };
+    }
+  }
 }
 
 async function readDiagnostic(stream: ReadableStream<Uint8Array> | undefined, redactions: readonly string[] = []): Promise<string | undefined> {
@@ -593,6 +606,16 @@ class OfficialCliSession implements HarnessSession {
     const expectedThread = this.resumeId;
     const decode = function* (line: string): Iterable<HarnessEvent> {
       const event = pi ? decodePiLine(line) : decodeOfficialLine(line);
+      if (claude || qwen) {
+        let record = event?.metadata;
+        if (!event) {
+          try { record = JSON.parse(line); } catch { /* handled by the existing record decoder below */ }
+        }
+        if (record?.type === "assistant" || record?.type === "user") {
+          yield* decodeContentTools(record);
+          if (record.type === "user") return;
+        }
+      }
       if (!event) {
         yield { type: "raw", metadata: { parseError: "Invalid official Harness record", rawLine: line }, raw: { line } };
         return;

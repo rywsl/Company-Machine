@@ -9,6 +9,7 @@ import { requirementsOnlySourceReady } from "./project-sources";
 import { currentProjectSourceWait } from "./foreman-action-retry";
 import { configurationFaultTargets, foremanAuthoredProjectContract, foremanMachineDevelopmentContract, foremanPermissionSignalQuery, openForemanMailbox, type ForemanPermissionSignal } from "./foreman-mailbox";
 import { foremanDiagnosticQueries, foremanPermissionMode, foremanTurnDiagnostics, harnessForemanToolReceipt } from "./foreman-tool-diagnostics";
+import { foremanTraceCapture } from "./foreman-trace-detail";
 import type { MachineDevelopment } from "./machine-development";
 import type { CaptureProjectSource, CheckoutAuthoredProject, PublishAuthoredProject, RegisterAuthoredProject, RegisterRepository } from "./project-registration";
 import { AcpTransport, defaultAcpSpawn, type AcpSpawn } from "./acp";
@@ -332,6 +333,8 @@ export class ForemanCoordinator {
           },
           projectSystem: (id) => this.options.store.getProject(id)?.businessSystemId,
           redactText: (text) => redactForemanText(text, credential?.value),
+          traceRedact: (text) => credential?.value ? text.replaceAll(credential.value, "[REDACTED]") : text,
+          traceNow: () => this.options.store.timestamp(),
           canWrite: () => !resultNotification && plan.canWrite,
           ownsClaim: () => !stopped() && Boolean(this.options.store.db.query("SELECT id FROM foreman_outbox WHERE id=? AND status='claimed' AND claim_token=?").get(id, claimToken)),
           diagnostics: () => {
@@ -466,6 +469,7 @@ export class ForemanCoordinator {
         let receivedDelta = false;
         let sideEffect = false;
         const redactor = new ForemanReplyRedactor(credential?.value);
+        const captureTrace = foremanTraceCapture(value => credential?.value ? value.replaceAll(credential.value, "[REDACTED]") : value);
         this.replies.set(id, "");
         const appendReply = (text: string) => {
           reply += text;
@@ -488,8 +492,10 @@ export class ForemanCoordinator {
             continue;
           }
           if (event.type === "tool.started" || event.type === "tool.finished") {
+            const receipt = harnessForemanToolReceipt(event);
+            const detail = receipt.diagnosticSource === "harness_tool" ? captureTrace(event) : undefined;
             const recorded = this.options.store.appendEvent(`foreman.session.${event.type}`, {
-              inboxId: id, ...harnessForemanToolReceipt(event),
+              inboxId: id, ...receipt, ...(detail && { detail }),
             });
             this.options.events.notifyCommitted(recorded);
             continue;

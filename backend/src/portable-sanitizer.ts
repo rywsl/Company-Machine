@@ -12,7 +12,7 @@ export const LOCAL_PATH = "[LOCAL_PATH]";
 const SENSITIVE_FIELD = /^(?:api[_-]?key|(?:access|refresh|auth)[_-]?token|token|password|passwd|secret(?:s|[_-]?(?:value|ref|key))?|authorization|credentials?|cookie|vault[_-]?ref|local[_-]?folder|host[_-]?path|cwd|workspace(?:[_-]?(?:path|root))?|registry(?:[_-]?(?:path|root))?|factory(?:[_-]?(?:path|root))?|session[_-]?id)$/i;
 const SECRET_FIELD_SUFFIX = /(?:[_-](?:api[_-]?key|password|secret|access[_-]?key|token)|[_-]secret[_-]?access[_-]?key)$/i;
 const PRIVATE_TEXT = /\b(api[_-]?key|secret|token|password|authorization|cookie)(\s*[:=]\s*)(?:(?:bearer|basic)\s+)?(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi;
-const ADDRESS = /[a-z][a-z\d+.-]*:\/\/[^\s<>"']+|(?<![\w:/])(?:[a-z]:[\\/]|\\\\|\/(?!\/))[^\s<>"']*/gi;
+const ADDRESS = /\b[a-z][a-z\d+.-]*:\/\/[^\s<>"']+|(?<![\w:/])(?:[a-z]:[\\/]|\\\\|\/(?!\/))[^\s<>"']*/gi;
 
 export function sensitiveKey(key: string): boolean {
   return SENSITIVE_FIELD.test(key) || SECRET_FIELD_SUFFIX.test(key);
