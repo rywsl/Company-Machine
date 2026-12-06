@@ -45,6 +45,7 @@ import { foremanMailboxBindingScope, foremanMailboxPermissionGrantScope, foreman
 import { foremanMailboxHarnessConfigurer, foremanMailboxRunVerification } from "./foreman-mailbox";
 import { faultWaitNotCancellable, operatorFaultVerificationUnavailable, parseFaultWaitCancellation } from "./operator-faults";
 import { publicFaultExternalWait } from "./operator-faults";
+import { experienceReviewNotSkippable, experienceReviewOccurrenceId, invalidExperienceReview, readScheduledTasks, scheduledTaskAccessDenied, scheduledTasksPath, skipExperienceReviewPath } from "./scheduled-tasks";
 import { businessResourceRoutes, recoverBusinessResourceWaits } from "./business-resource-grants";
 import { factoryTargetUnavailable, type FactoryRunContinuation } from "./factory-run";
 import { prepareProjectSources, type PrepareProjectSources } from "./project-source-mounts";
@@ -2994,6 +2995,20 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         budget: typeof body.budget === "number" ? body.budget : undefined,
       });
       return response(result, result.ok ? 200 : 422);
+    }
+    if (url.pathname === scheduledTasksPath && request.method === "GET") {
+      if (!principal || foremanMailboxRequests.has(request)) return response(scheduledTaskAccessDenied, 403);
+      const review = principal.role === "admin" ? store.scheduledExperienceReview() : undefined;
+      return response(readScheduledTasks(store.db, principal, review));
+    }
+    if (url.pathname === skipExperienceReviewPath && request.method === "POST") {
+      if (principal?.role !== "admin" || foremanMailboxRequests.has(request)) return response(scheduledTaskAccessDenied, 403);
+      const occurrenceId = experienceReviewOccurrenceId(await readJson(request));
+      if (!occurrenceId) return response(invalidExperienceReview, 400);
+      const result = store.skipScheduledExperienceReview(occurrenceId);
+      if (!result) return response(experienceReviewNotSkippable, 409);
+      for (const event of result.events) events.notifyCommitted(event);
+      return response({ status: "skipped", review: result.review });
     }
     if (url.pathname === "/api/v1/platform/settings" && request.method === "GET") {
       if (principal?.scoped && principal.role !== "admin" && principal.role !== "foreman") {

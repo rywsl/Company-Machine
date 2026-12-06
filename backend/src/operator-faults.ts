@@ -174,18 +174,35 @@ export function parseFaultWaitCancellation(input: Record<string, unknown>, runId
 export const faultWaitNotCancellable = { code: "OPERATOR_FAULT_WAIT_NOT_CANCELLABLE", message: "这条定时复查已变化，请刷新运行详情" };
 
 export type CancellableFaultExternalWait = { id: string; payload: string; inbox_id: string };
-export const cancellableFaultExternalWait = `
-  SELECT action.id,action.payload,inbox.id AS inbox_id FROM operator_faults fault
+const faultExternalWaitsFrom = `
+  FROM operator_faults fault
   JOIN unit_runs unit ON unit.id=fault.unit_run_id AND unit.attempt=fault.attempt
   JOIN business_runs run ON run.id=unit.run_id
   JOIN business_units definition ON definition.id=unit.unit_id AND definition.status<>'archived'
   JOIN operator_foreman_signals signal ON signal.id=fault.signal_id
   JOIN foreman_outbox inbox ON inbox.id=signal.foreman_inbox_id
   JOIN action_requests action ON action.source_id=fault.signal_id AND action.source='operator_signal'
-  WHERE run.business_system_id=? AND run.id=? AND unit.id=? AND fault.attempt=?
-    AND run.status IN ('queued','running','failed') AND unit.status IN ('queued','failed','blocked','waiting_resources')
+`;
+const activeFaultExternalWaits = `
+  WHERE run.status IN ('queued','running','failed') AND unit.status IN ('queued','failed','blocked','waiting_resources')
     AND fault.status IN ('open','waiting_human') AND action.status IN ('open','waiting_human')
     AND inbox.status<>'cancelled' AND signal.status IN ('queued','acknowledged')
+`;
+export const cancellableFaultExternalWait = `
+  SELECT action.id,action.payload,inbox.id AS inbox_id
+  ${faultExternalWaitsFrom}
+  ${activeFaultExternalWaits}
+    AND run.business_system_id=? AND run.id=? AND unit.id=? AND fault.attempt=?
+`;
+
+export const scheduledFaultExternalWaits = `
+  SELECT action.payload,inbox.id AS inbox_id,run.id AS run_id,run.business_system_id AS system_id,
+    system.name AS system_name,unit.id AS unit_run_id,definition.name AS unit_name,
+    definition.project_id,unit.attempt
+  ${faultExternalWaitsFrom}
+  JOIN business_systems system ON system.id=run.business_system_id AND system.status='active'
+  ${activeFaultExternalWaits}
+    AND action.payload LIKE ?
 `;
 
 export type OperatorFaultDetails = { reason: string; requiredRuntime?: string; configuredRuntimes?: readonly string[]; outputContract?: string };

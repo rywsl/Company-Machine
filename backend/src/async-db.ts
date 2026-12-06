@@ -33,7 +33,8 @@ import { dispatchBindingEvidence } from "./operator-dispatch-evidence";
 import { activeForemanProfileKey } from "./harness-verification";
 import { operatorBindingFaultReasons, operatorFaultEnvelopes, operatorFaultSchema, operatorFaultSignal, operatorFaultSignals, operatorFaultSource, recoverableOperatorFaults, verifiedOperatorFaults, type OperatorFaultDetails } from "./operator-faults";
 import { operatorSkillSchema } from "./operator-skills";
-import { consumeExperienceChanges, experienceReviewDue, experienceReviewMessage, experienceReviewStateKey, pendingExperienceReview } from "./operator-experience-review";
+import { activeExperienceReview, consumeExperienceChanges, experienceReviewMessage, experienceReviewOccurrence, experienceReviewSkippedEvent,
+  experienceReviewStateKey, lastSkippedExperienceReview, pendingExperienceReview } from "./operator-experience-review";
 import { hasMatchingOperatorFaultContract, insertOperatorFaultVerification, linkedVerifiedOperatorFaults, markOperatorFaultVerification, operatorFaultContract, operatorFaultVerificationSource, operatorFaultVerificationUnavailable, type OperatorFaultVerification } from "./operator-faults";
 import { recoverableOperatorFaultParams, retryFaultedUnit, unitFaultDetails } from "./operator-faults";
 import { faultTurnOutcome, followupEvidence, unattendedFaults, verifiedFaultEnvelope, type UnattendedFault } from "./operator-faults";
@@ -2688,23 +2689,51 @@ export class AsyncBusinessStore {
     });
   }
 
-  async queueExperienceReview() {
-    const now = this.timestamp();
-    const first = (db: AsyncStateDatabase) => db.query<{ first_change: string | null }>(pendingExperienceReview).get();
-    const pending = (await first(this.db))?.first_change;
-    if (!pending) return;
-    const settings = (await this.getPlatformRecord("platform_settings"))?.value;
-    if (!experienceReviewDue(pending, (await this.getPlatformRecord(experienceReviewStateKey))?.value.lastReview, now, settings)) return;
+  async scheduledExperienceReview() {
+    return this.readExperienceReview(this.db);
+  }
+
+  private async readExperienceReview(db: AsyncStateDatabase, previous?: Record<string, unknown>) {
+    const first = (await db.query<{ first_change: string | null }>(pendingExperienceReview).get())?.first_change;
+    if (!first) return;
+    const state = previous ?? (await this.getPlatformRecord(experienceReviewStateKey, db))?.value ?? {};
+    if (typeof state.inboxId === "string" && await db.query(activeExperienceReview).get(state.inboxId)) return;
+    return experienceReviewOccurrence(first, state, (await this.getPlatformRecord("platform_settings", db))?.value);
+  }
+
+  private async lockExperienceReview(db: AsyncStateDatabase) {
+    const key = this.dbDialect === "mysql" ? "`key`" : "key";
+    await db.query(insertIgnore(this.dbDialect, "platform_kv", ["key", "value", "updated_at"], ["key"]))
+      .run(experienceReviewStateKey, "{}", this.timestamp());
+    const row = await db.query<{ value: string }>(`SELECT value FROM platform_kv WHERE ${key}=?${this.dbDialect === "sqlite" ? "" : " FOR UPDATE"}`).get(experienceReviewStateKey);
+    return parseJson(row?.value);
+  }
+
+  async skipScheduledExperienceReview(id: string) {
     return this.atomic(async db => {
-      const key = this.dbDialect === "mysql" ? "`key`" : "key";
-      await db.query(insertIgnore(this.dbDialect, "platform_kv", ["key","value","updated_at"], ["key"])).run(experienceReviewStateKey, "{}", now);
-      const row = await db.query<{ value: string }>(`SELECT value FROM platform_kv WHERE ${key}=?${this.dbDialect === "sqlite" ? "" : " FOR UPDATE"}`).get(experienceReviewStateKey);
-      const previous = parseJson(row?.value);
-      if (!experienceReviewDue((await first(db))?.first_change ?? null, previous.lastReview, now, (await this.getPlatformRecord("platform_settings", db))?.value)) return;
-      if (typeof previous.inboxId === "string" && await db.query("SELECT id FROM foreman_outbox WHERE id=? AND status IN ('queued','claimed')").get(previous.inboxId)) return;
+      const previous = await this.lockExperienceReview(db);
+      const replay = lastSkippedExperienceReview(previous.lastSkip);
+      if (replay?.id === id) return replay;
+      const occurrence = await this.readExperienceReview(db, previous);
+      if (!occurrence || occurrence.id !== id) return;
+      const review = { ...occurrence, skippedAt: this.timestamp() };
+      await this.setPlatformRecord(experienceReviewStateKey, { ...previous, lastSkip: review }, db);
+      await this.appendEventWith(db, experienceReviewSkippedEvent, review);
+      return review;
+    });
+  }
+
+  async queueExperienceReview() {
+    const scheduled = await this.scheduledExperienceReview();
+    if (!scheduled || Date.parse(scheduled.scheduledAt) > this.clock.now().getTime()) return;
+    return this.atomic(async db => {
+      const previous = await this.lockExperienceReview(db);
+      const now = this.timestamp();
+      const occurrence = await this.readExperienceReview(db, previous);
+      if (!occurrence || Date.parse(occurrence.scheduledAt) > Date.parse(now)) return;
       if (!(await db.query(consumeExperienceChanges).run(now)).changes) return;
       const task = await this.insertForemanTalk(db, experienceReviewMessage);
-      await this.setPlatformRecord(experienceReviewStateKey, { lastReview: now, inboxId: task.envelope.id }, db);
+      await this.setPlatformRecord(experienceReviewStateKey, { ...previous, lastReview: now, inboxId: task.envelope.id }, db);
       return task;
     });
   }

@@ -9,7 +9,8 @@ import { isPlatformNetworkRequest, operatorPermissionFeedbackQuery, pendingPermi
 import { operatorBindingFaultReasons, operatorFaultEnvelopes, operatorFaultSchema, operatorFaultSignal, operatorFaultSignals, operatorFaultSource, recoverableOperatorFaults, verifiedOperatorFaults, type OperatorFaultDetails } from "./operator-faults";
 import { hasMatchingOperatorFaultContract, insertOperatorFaultVerification, linkedVerifiedOperatorFaults, markOperatorFaultVerification, operatorFaultContract, operatorFaultVerificationSource, operatorFaultVerificationUnavailable, type OperatorFaultVerification } from "./operator-faults";
 import { operatorSkillSchema } from "./operator-skills";
-import { consumeExperienceChanges, experienceReviewDue, experienceReviewMessage, experienceReviewStateKey, pendingExperienceReview } from "./operator-experience-review";
+import { activeExperienceReview, consumeExperienceChanges, experienceReviewMessage, experienceReviewOccurrence, experienceReviewSkippedEvent,
+  experienceReviewStateKey, lastSkippedExperienceReview, pendingExperienceReview } from "./operator-experience-review";
 import { recoverableOperatorFaultParams, retryFaultedUnit, unitFaultDetails } from "./operator-faults";
 import { faultTurnOutcome, followupEvidence, unattendedFaults, verifiedFaultEnvelope, type UnattendedFault } from "./operator-faults";
 import { cancelFaultExternalWaitRecord, cancellableFaultExternalWait, faultExternalAction, faultExternalWake, faultFollowUpOwner,
@@ -3065,19 +3066,42 @@ export class SqliteStore {
     })).immediate();
   }
 
-  queueExperienceReview() {
-    const pending = this.db.query<{ first_change: string | null }>(pendingExperienceReview);
-    const now = this.timestamp();
-    const due = () => experienceReviewDue(pending.get()?.first_change ?? null,
-      this.getPlatformRecord(experienceReviewStateKey)?.value.lastReview, now, this.getPlatformRecord("platform_settings")?.value);
-    if (!pending.get()?.first_change || !due()) return;
+  scheduledExperienceReview() {
+    return this.readExperienceReview();
+  }
+
+  private readExperienceReview(previous?: Record<string, unknown>) {
+    const first = this.db.query<{ first_change: string | null }>(pendingExperienceReview).get()?.first_change;
+    if (!first) return;
+    const state = previous ?? this.getPlatformRecord(experienceReviewStateKey)?.value ?? {};
+    if (typeof state.inboxId === "string" && this.db.query(activeExperienceReview).get(state.inboxId)) return;
+    return experienceReviewOccurrence(first, state, this.getPlatformRecord("platform_settings")?.value);
+  }
+
+  skipScheduledExperienceReview(id: string) {
     return this.db.transaction(() => {
-      if (!due()) return;
-      const previous = this.getPlatformRecord(experienceReviewStateKey)?.value.inboxId;
-      if (typeof previous === "string" && this.db.query("SELECT id FROM foreman_outbox WHERE id=? AND status IN ('queued','claimed')").get(previous)) return;
+      const previous = this.getPlatformRecord(experienceReviewStateKey)?.value ?? {};
+      const replay = lastSkippedExperienceReview(previous.lastSkip);
+      if (replay?.id === id) return { review: replay, events: [] };
+      const occurrence = this.readExperienceReview(previous);
+      if (!occurrence || occurrence.id !== id) return;
+      const review = { ...occurrence, skippedAt: this.timestamp() };
+      this.setPlatformRecord(experienceReviewStateKey, { ...previous, lastSkip: review });
+      return { review, events: [this.appendEvent(experienceReviewSkippedEvent, review)] };
+    }).immediate();
+  }
+
+  queueExperienceReview() {
+    const scheduled = this.scheduledExperienceReview();
+    if (!scheduled || Date.parse(scheduled.scheduledAt) > this.clock.now().getTime()) return;
+    return this.db.transaction(() => {
+      const now = this.timestamp();
+      const previous = this.getPlatformRecord(experienceReviewStateKey)?.value ?? {};
+      const occurrence = this.readExperienceReview(previous);
+      if (!occurrence || Date.parse(occurrence.scheduledAt) > Date.parse(now)) return;
       if (!this.db.query(consumeExperienceChanges).run(now).changes) return;
       const task = this.enqueueForemanTalk(experienceReviewMessage);
-      this.setPlatformRecord(experienceReviewStateKey, { lastReview: now, inboxId: task.envelope.id });
+      this.setPlatformRecord(experienceReviewStateKey, { ...previous, lastReview: now, inboxId: task.envelope.id });
       return task;
     }).immediate();
   }
