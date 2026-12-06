@@ -4752,11 +4752,11 @@ export function App(): ReactElement {
       if (signal.aborted) return;
       const type = typeof eventData?.type === "string" ? eventData.type : eventType;
       const scheduleChanged = type.startsWith("operator.fault.external_")
-        || type.startsWith("operator.experience_review.")
+        || type.startsWith("foreman.patrol.")
         || ["operator.run.completed", "run.unit.completed", "run.completed", "business-system.updated", "platform.settings.updated"].includes(type)
         || /^business[.-]run\.(cancelled|retried)$/.test(type);
       const scheduledReviewQueued = type === "talk.message.created"
-        && (eventData?.metadata as Record<string, unknown> | undefined)?.kind === "operator_experience_review";
+        && (eventData?.metadata as Record<string, unknown> | undefined)?.kind === "foreman_patrol";
       if (scheduleChanged || scheduledReviewQueued) setScheduledTaskRevision((revision) => revision + 1);
       const inboxId =
         typeof eventData?.inboxId === "string"

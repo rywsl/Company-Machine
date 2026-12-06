@@ -174,7 +174,7 @@ export type ScheduledTask = {
     dependency: string;
     wakeOnEvidenceChange: boolean;
   }
-  | { kind: "experience_review" }
+  | { kind: "foreman_patrol" }
 );
 
 export interface BusinessRunWaitAction {

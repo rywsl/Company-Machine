@@ -1145,13 +1145,13 @@ button:disabled {
   align-items: center;
   gap: 10px;
 }
-.settings-page .experience-review-settings {
+.settings-page .foreman-patrol-settings {
   display: flex;
   align-items: flex-end;
   flex-wrap: wrap;
   gap: 12px;
 }
-.experience-review-settings button {
+.foreman-patrol-settings button {
   flex: 0 0 auto;
   width: auto;
 }
@@ -3865,6 +3865,13 @@ button:disabled {
 }
 .scheduled-tasks { container-type: inline-size; }
 .scheduled-tasks .panel-head h2 { margin: 0; }
+.patrol-schedule-settings {
+  margin-top: 14px;
+  border-top: 1px solid var(--border-default);
+  padding-top: 14px;
+}
+.patrol-schedule-settings h3 { margin: 0 0 10px; font-size: 1rem; }
+.scheduled-task-more { margin-top: 12px; }
 .scheduled-task-list { margin: 16px 0 0; padding: 0; list-style: none; }
 .scheduled-task {
   display: grid;

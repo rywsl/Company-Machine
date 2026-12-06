@@ -298,11 +298,11 @@ export const evaluateMrl = (payload: { mode: "eval" | "template" | "rules"; sour
 export const getPlatformSettings = (signal?: AbortSignal) =>
   api<PlatformSettings>("/api/v1/platform/settings", { signal });
 
-export const getScheduledTasks = (signal?: AbortSignal) =>
-  api<{ items: ScheduledTask[] }>("/api/web/settings/scheduled-tasks", { signal });
+export const getScheduledTasks = (signal?: AbortSignal, patrolLimit = 3) =>
+  api<{ items: ScheduledTask[] }>(`/api/web/settings/scheduled-tasks?patrolLimit=${patrolLimit}`, { signal });
 
-export const skipScheduledExperienceReview = (id: string) =>
-  api<{ status: "skipped" }>("/api/web/settings/scheduled-tasks/experience-review/skip", {
+export const cancelScheduledPatrol = (id: string) =>
+  api<{ status: "cancelled" }>("/api/web/settings/scheduled-tasks/foreman-patrol/cancel", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ id }),
