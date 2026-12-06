@@ -4762,9 +4762,16 @@ export function App(): ReactElement {
     async (signal: AbortSignal, eventType: string, eventData?: Record<string, unknown>) => {
       if (signal.aborted) return;
       const type = typeof eventData?.type === "string" ? eventData.type : eventType;
-      const scheduleChanged = type.startsWith("operator.fault.external_")
-        || type.startsWith("foreman.patrol.")
-        || ["operator.run.completed", "run.unit.completed", "run.completed", "business-system.updated", "platform.settings.updated"].includes(type)
+      if (type.startsWith("foreman.patrol.")) {
+        setScheduledTaskRevision((revision) => revision + 1);
+        return;
+      }
+      if (type.startsWith("operator.fault.external_")) {
+        setScheduledTaskRevision((revision) => revision + 1);
+        setRunRevision((revision) => revision + 1);
+        return;
+      }
+      const scheduleChanged = ["operator.run.completed", "run.unit.completed", "run.completed", "business-system.updated", "platform.settings.updated"].includes(type)
         || /^business[.-]run\.(cancelled|retried)$/.test(type);
       const scheduledReviewQueued = type === "talk.message.created"
         && (eventData?.metadata as Record<string, unknown> | undefined)?.kind === "foreman_patrol";
@@ -4936,10 +4943,6 @@ export function App(): ReactElement {
       }
       const normalized = `${type} ${String(eventData?.kind ?? "")}`.toLowerCase();
       try {
-        if (type.startsWith("operator.fault.external_")) {
-          setRunRevision((revision) => revision + 1);
-          return;
-        }
         if (type === "harness.profile.saved" && eventData?.role === "operator") {
           if (activeWorkarea.current) setWorkareaRevision((revision) => revision + 1);
           const next = await getBootstrap(activeWebScope(), signal);

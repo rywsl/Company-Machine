@@ -3889,8 +3889,18 @@ button:disabled {
   padding-top: 14px;
 }
 .patrol-schedule-settings h3 { margin: 0 0 10px; font-size: 1rem; }
-.scheduled-task-more { margin-top: 12px; }
-.scheduled-task-list { margin: 16px 0 0; padding: 0; list-style: none; }
+.scheduled-task-results {
+  display: flex;
+  flex-direction: column;
+  max-block-size: min(23rem, 45dvh);
+  margin-top: 16px;
+}
+.scheduled-task-viewport { flex: 1 1 auto; min-block-size: 0; overflow-y: auto; scrollbar-gutter: stable; }
+.scheduled-task-viewport > .context-note:first-child { margin-top: 0; }
+.scheduled-task-list { margin: 0; padding: 0; list-style: none; }
+.scheduled-task-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 12px; }
+.scheduled-task-feedback { margin: 0 0 0 auto; color: var(--muted); font-size: 12px; }
+.scheduled-task-feedback[role="alert"] { color: var(--red); }
 .scheduled-task {
   display: grid;
   grid-template-columns: minmax(8.5rem, 0.4fr) minmax(0, 1fr) max-content;
