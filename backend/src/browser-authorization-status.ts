@@ -12,7 +12,8 @@ export type BrowserAuthorizationStatus = {
   actions?: Array<{ id: string; label: string; checked?: boolean | "mixed" }>;
   revision?: string;
   canFocus?: boolean;
-  canReopen?: boolean;
+  nativeDesktop?: boolean;
+  humanVerification?: boolean;
   canOpenVerification?: boolean;
   canConfirmLogin?: boolean;
   verification?: WebVerificationProgress;

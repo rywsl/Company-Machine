@@ -78,6 +78,7 @@ export function BrowserAuthorizationCard({ authorizationId, cardStatus }: { auth
   const [status, setStatus] = useState<BrowserAuthorizationStatus>();
   const [error, setError] = useState("");
   const [actionError, setActionError] = useState("");
+  const [desktopDeferred, setDesktopDeferred] = useState(false);
   const [runningAction, setRunningAction] = useState<string>();
   const surface=useAuthorizationSurface(authorizationId);
   const openBrowser=useContext(BrowserNavigation);
@@ -101,16 +102,22 @@ export function BrowserAuthorizationCard({ authorizationId, cardStatus }: { auth
     }
   };
   const controls = status?.revision ? status.actions : undefined;
-  const completeOrOpen=async(action:"confirm-login"|"open-verification")=>{
+  const completeOrOpen=async(action:"confirm-login"|"open-verification"|"focus")=>{
     if (runningAction) return;
     setRunningAction(action);
     setActionError("");
+    if (action === "focus") setDesktopDeferred(false);
     try {
       await api("/api/v1/browser/authorizations/"+encodeURIComponent(authorizationId)+"/"+action, {
         method:"POST",headers:{"content-type":"application/json"},body:"{}",
       });
       if (action==="open-verification") openBrowser(authorizationId);
-    } catch (error) { setActionError(error instanceof Error ? error.message : "授权操作未完成"); }
+    } catch (error) {
+      const payload = error && typeof error === "object" && "payload" in error ? error.payload : undefined;
+      if (action === "focus" && payload && typeof payload === "object" && "code" in payload
+        && payload.code === "BROWSER_NATIVE_AUTHORIZATION_DEFERRED") setDesktopDeferred(true);
+      setActionError(error instanceof Error ? error.message : "授权操作未完成");
+    }
     finally { setRunningAction(undefined); }
   };
   return <section ref={surface.ref} className="browser-authorization-progress auth-card" aria-label="授权进度" data-stage={stage}>
@@ -123,6 +130,7 @@ export function BrowserAuthorizationCard({ authorizationId, cardStatus }: { auth
       {status?.popup && <span className="auth-popup-label">授权弹窗</span>}
     </header>
     {open && status?.dialog && <div className="auth-card-notice" role="status">请在 MAO 浏览器中处理{dialogLabels[status.dialog]}</div>}
+    {open && status?.humanVerification && <div className="auth-card-notice" role="status">请在授权页面完成站点验证</div>}
     {code && <div className="auth-device-code"><span>服务商设备码</span><code dir="ltr">{code}</code></div>}
     {(actionError || error) && <div className="auth-card-notice is-error" role="alert">{actionError || error}</div>}
     {surface.active && open && status && <>
@@ -136,6 +144,8 @@ export function BrowserAuthorizationCard({ authorizationId, cardStatus }: { auth
       </div>}
       <div className="auth-card-navigation">
         {(stage === "disabled" || status.canFocus !== undefined) && <BrowserCardAction id={authorizationId} disabled={stage === "disabled"} secondary={!!controls?.length} />}
+        {status.nativeDesktop && <button type="button" className="auth-text-action" disabled={!!runningAction}
+          onClick={()=>void completeOrOpen("focus")}>{runningAction==="focus" ? "正在打开…" : desktopDeferred ? "重试打开桌面 Chrome" : "在桌面 Chrome 中打开"}</button>}
         {status.canConfirmLogin && <button type="button" className="auth-confirm-login" disabled={!!runningAction}
           onClick={()=>void completeOrOpen("confirm-login")}>{runningAction==="confirm-login" ? "正在确认…" : "我已登录，继续任务"}</button>}
         {status.canOpenVerification && <button type="button" className="auth-text-action" title={status.verification?.verificationOriginPath} disabled={!!runningAction} onClick={()=>void completeOrOpen("open-verification")}>打开验证页</button>}

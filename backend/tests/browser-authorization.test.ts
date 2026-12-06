@@ -70,17 +70,21 @@ function fixture(send?: typeof fetch) {
   const dialogs = new Map<string, ChromeDialogType>();
   const native: Array<{ accountId: string; handoffId: string; tabId?: string }> = [];
   const closedTabs: string[] = [];
+  const openTab = async (_: string, url: string, id: string, existingOnly = false) => {
+    const existing = tabs.get(id);
+    if (existing) return existing;
+    if (existingOnly) throw Error("Closed tab");
+    const tab = { id, url, title: "Authorization" };
+    tabs.set(id, tab);
+    return tab;
+  };
   const chrome = {
     status: () => ({ enabled: true, state: "ready" }),
     subscribe: () => () => {},
     async close() {},
-    async openTab(_: string, url: string, id: string, existingOnly = false) {
-      const existing = tabs.get(id);
-      if (existing) return existing;
-      if (existingOnly) throw Error("Closed tab");
-      const tab = { id, url, title: "Authorization" };
-      tabs.set(id, tab);
-      return tab;
+    openTab,
+    async openAuthorizationEntry(accountId: string, url: string, id: string) {
+      return openTab(accountId, url, id);
     },
     async openAuthorizationVerification(_: string, url: string, id: string, openerId: string, current: () => Promise<boolean>) {
       if (!await current()) throw Error("Authorization ended");
@@ -102,10 +106,13 @@ function fixture(send?: typeof fetch) {
       }
     },
     async canFocusAuthorization(_: string, tabId: string) { return tabs.has(tabId); },
-    async canReopenAuthorization() { return true; },
+    hasNativeDesktop() { return true; },
     async watchAuthorizationDialog(_: string, tabId: string) { return dialogs.get(tabId); },
-    async focusAuthorization(accountId: string, tabId: string, handoffId: string) {
+    async focusAuthorization(accountId: string, tabId: string, handoffId: string, entry?: { url: string }) {
+      const reopened = !tabs.has(tabId) && entry !== undefined;
+      if (reopened) await openTab(accountId, entry.url, tabId);
       native.push({ accountId, tabId, handoffId });
+      return reopened;
     },
     returnAuthorization(accountId: string, handoffId: string) {
       native.push({ accountId, handoffId });
@@ -532,7 +539,7 @@ test("device code polling backs off when the provider asks and grants only after
     const location = await auth.location(ticket.id);
     expect(location.userCode).toBe("MAO-DEMO");
     expect(await auth.cardStatus(ticket.id, () => true, true)).toEqual({ stage: "waiting", origin, mode: "device",
-      canFocus: true, nativeFocused: false, popup: false, userCode: "MAO-DEMO" });
+      canFocus: true, nativeFocused: false, popup: false, nativeDesktop: true, userCode: "MAO-DEMO" });
     expect(await auth.cardStatus(ticket.id, () => true, false)).toEqual({ stage: "waiting", origin, mode: "device" });
     expect(JSON.stringify(location)).not.toContain("fixture-private-device-code");
     const due = () => f.store.db.query("UPDATE browser_authorizations SET next_poll=0 WHERE id=?").run(ticket.id);
@@ -578,7 +585,7 @@ test("status ticket streams a single sanitized card and rejects workspace traffi
     viewer.open({ data: socketData!, send: (frame) => frames.push(frame), close: (code) => { closed = code ?? 0; }, getBufferedAmount: () => 0 });
     for (let attempt = 0; attempt < 10 && !frames.length; attempt++) await new Promise<void>((resolve) => setTimeout(resolve, 10));
     expect(frames).toEqual([JSON.stringify({ type: "authorization_status", status: {
-      stage: "waiting", mode: "web", origin, canFocus: true, nativeFocused: false, popup: false,
+      stage: "waiting", mode: "web", origin, canFocus: true, nativeFocused: false, popup: false, nativeDesktop: true,
       canOpenVerification:true,canConfirmLogin:true,verification:{code:"no_verification_page",verificationOriginPath:origin+"/account"},
     } })]);
     f.store.cancelHumanActionCard(ticket.cardId, "admin");
@@ -635,7 +642,7 @@ test("native focus route accepts only a live card, selects its popup server-side
     f.tabs.delete(root);
     await workbench.auth.tick();
     expect(f.tabs.has(root)).toBe(false);
-    expect(await workbench.auth.cardStatus(ticket.id,() => true,true)).toMatchObject({canFocus:false,canReopen:true});
+    expect(await workbench.auth.cardStatus(ticket.id,() => true,true)).toMatchObject({canFocus:false,nativeDesktop:true});
     f.store.db.query("INSERT INTO browser_card_actions VALUES (?,?,?,?,?,?,?)")
       .run(ticket.id,"prior-revision",root,"prior-document","[]","offered","");
     expect(await (await request("focus",{})).json()).toEqual({focused:true});
