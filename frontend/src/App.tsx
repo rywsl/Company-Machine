@@ -400,6 +400,12 @@ function TopActions({ theme, openBrowser, browserActive, pendingCount, foremanOp
     return () => window.removeEventListener("scroll", syncScroll);
   }, []);
   return <header className={scrolled ? "top-bar scrolled" : "top-bar"}>
+    {scrolled && (
+      <div className="top-bar-wordmark">
+        <span className="top-bar-initials">MAO</span>
+        <span className="top-bar-signature">machine agents org</span>
+      </div>
+    )}
     <div className="top-actions" role="group" aria-label="全局操作">
       {openBrowser && (
         <button type="button" className={`top-action-icon top-action-browser ${browserActive ? "active" : ""}`}
