@@ -1,5 +1,5 @@
 import type { TalkMessage } from "./models";
-import { buildInClause } from "./sql";
+import { buildInClause, type SqlDialect } from "./sql";
 import type { AsyncStateDatabase, StateDatabase } from "./state-database";
 
 type Database = StateDatabase | AsyncStateDatabase;
@@ -32,6 +32,19 @@ const isBackgroundSource = ({ role, metadata }: TalkMessage) => role === "system
   || metadata.source === "project-intake";
 const id = (value: unknown) => typeof value === "string" ? value : undefined;
 
+export const excludeCancelledForemanSource = `NOT EXISTS (SELECT 1 FROM foreman_outbox cancelled
+  WHERE cancelled.status='cancelled' AND cancelled.message_id=message.id)`;
+
+export function excludeCancelledForemanTalk(dialect: SqlDialect) {
+  const metadataField = (key: "inbox_id" | "turn_id") => {
+    if (dialect === "postgres") return `(CAST(message.metadata AS jsonb)->>'${key}')`;
+    if (dialect === "mysql") return `CASE WHEN JSON_VALID(message.metadata) THEN NULLIF(JSON_UNQUOTE(JSON_EXTRACT(message.metadata,'$.${key}')),'null') END`;
+    return `CASE WHEN json_valid(message.metadata) THEN json_extract(message.metadata,'$.${key}') END`;
+  };
+  return `${excludeCancelledForemanSource} AND NOT EXISTS (SELECT 1 FROM foreman_outbox cancelled
+    WHERE cancelled.status='cancelled' AND cancelled.id IN (${metadataField("inbox_id")},${metadataField("turn_id")}))`;
+}
+
 export async function restoreForemanTalkSources(db: Database, messages: TalkMessage[],
   visible: (message: TalkMessage) => boolean | Promise<boolean>, includeHistoricalReplies = true): Promise<TalkMessage[]> {
   const visibleIds = new Set(messages.map(message => message.id));
@@ -40,7 +53,7 @@ export async function restoreForemanTalkSources(db: Database, messages: TalkMess
   const inboxes = buildInClause([...new Set(replies)]);
   const rows = await db.query<TalkSourceRow>(`SELECT message.id,message.role,message.body,message.metadata,message.created_at,inbox.id AS inbox_id
     FROM foreman_outbox inbox JOIN business_talk_messages message ON message.id=inbox.message_id
-    WHERE inbox.status IN ('queued','claimed','processing')${inboxes.params.length ? ` OR inbox.id IN (${inboxes.sql})` : ""}`).all(...inboxes.params);
+    WHERE inbox.status<>'cancelled' AND (inbox.status IN ('queued','claimed','processing')${inboxes.params.length ? ` OR inbox.id IN (${inboxes.sql})` : ""})`).all(...inboxes.params);
   const restored: TalkMessage[] = [];
   for (const row of rows) {
     if (visibleIds.has(row.id)) continue;

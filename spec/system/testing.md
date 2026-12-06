@@ -199,6 +199,7 @@ Kiri 厂长验收必须在 Linux 进程中执行。验收前用 `MAO_CONTAINER_R
 | `backend/tests/foreman-action-context.test.ts` | 同步和异步存储按项目、运行、工位引用解析等待请求、信号和回执，包括旧版等待记录 |
 | `backend/tests/foreman-plan-turn.test.ts` | 厂长计划正文、澄清回复、原生审核和只读业务邮箱 |
 | `backend/tests/foreman-talk-source.test.ts` | 同步及异步对话历史和 SSE 按项目范围投影触发消息，恢复在最近窗口之外有回复或正在运行的轮次来源 |
+| `backend/tests/foreman-cancelled.test.ts` | 同步及异步服务按取消时间和可见范围分页读取最近 24 小时的取消轮次，验证队尾重试、重复请求和原业务状态 |
 | `backend/tests/foreman-plan-acp.test.ts` | 从人工对话、ACP 审阅到执行回执和业务写入的完整链路 |
 | `backend/tests/foreman-plans-api.test.ts` | 同步和异步服务的全局计划模式、持久化版本、轮次归属和幂等执行 |
 | `backend/tests/conversion-requests.test.ts` | 转换需求跨重启合并，按冻结契约结案和回滚恢复，厂长 CLI 状态筛选 |

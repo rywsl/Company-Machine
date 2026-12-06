@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { AsyncBusinessStore } from "../src/async-db";
 import { SqliteStore } from "../src/db";
 import { AsyncProviderStateDatabase } from "../src/state-database";
@@ -10,6 +13,65 @@ import { foremanActionContext } from "../src/foreman-action-context";
 const mismatch: OperatorBindingFailure = {
   reason: "operator-harness-mismatch", requiredRuntime: "codex", configuredRuntimes: ["kimi-code"],
 };
+
+for (const mode of ["sync", "async"] as const) {
+  test(`${mode} cancellation persists across connections and recovery cannot requeue the same fault`, async () => {
+    const root = mkdtempSync(join(tmpdir(), "mao-cancel-fault-"));
+    const path = join(root, "state.db");
+    const open = async () => mode === "sync" ? new SqliteStore(path, join(root, "legacy.db"))
+      : AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://" + path })));
+    const store = await open();
+    let peer: typeof store | undefined;
+    try {
+      const system = await store.createBusinessSystem({ name: "Fault cancellation fixture" });
+      const unit = await store.createBusinessUnit({ id: "operator", businessSystemId: system.id, kind: "operator", name: "Operator", status: "ready", metadata: {} });
+      const run = store instanceof SqliteStore ? store.createBusinessRun(system.id)! : await store.createBusinessRun({ businessSystemId: system.id });
+      const [unitRun] = await store.listUnitRuns(run.id);
+      if (store instanceof SqliteStore) store.blockOperatorBinding(unitRun, unit, mismatch);
+      else await store.completeUnitRun(unitRun.id, "waiting_resources", [], mismatch, undefined, [], unitRun.attempt);
+      const [signal] = await store.listOperatorSignals(system.id);
+      const inboxId = store instanceof SqliteStore ? store.pendingUnitFaultInbox(unitRun.id, unitRun.attempt)!
+        : (await store.operatorFaultInbox(unitRun.id, unitRun.attempt))!;
+      const cancel = (target: typeof store, id: string) => target instanceof SqliteStore
+        ? target.cancelForemanTurn(id, "queued")?.foremanTurn : target.cancelForemanMessage(id);
+      peer = await open();
+      expect(await cancel(store, inboxId)).toMatchObject({ status: "cancelled" });
+      expect(await peer.claimForemanMessage(inboxId, "peer-owner")).toBeUndefined();
+      expect(await peer.getActionRequest(`action:${signal.id}`)).toMatchObject({ status: "cancelled" });
+      expect(await peer.getForemanMessage(inboxId)).toMatchObject({ status: "cancelled" });
+      expect((await peer.listOperatorSignals(system.id))[0]).toMatchObject({ id: signal.id, status: "cancelled" });
+      expect(await peer.db.query("SELECT status FROM operator_faults WHERE signal_id=?").get(signal.id)).toEqual({ status: "cancelled" });
+
+      const { envelope } = await store.enqueueForemanTalk({ role: "user", body: "competing claim" });
+      expect(await peer.claimForemanMessage(envelope.id, "peer-owner")).toBeDefined();
+      if (store instanceof SqliteStore) {
+        expect(store.cancelForemanTurn(envelope.id, "queued")).toBeUndefined();
+        expect(store.cancelForemanTurn(envelope.id, "claimed", "previous-owner")).toBeUndefined();
+        expect(store.cancelForemanTurn(envelope.id, "claimed", "peer-owner")?.foremanTurn).toMatchObject({ status: "cancelled" });
+        expect(store.finishForemanTurn(envelope.id, { claimToken: "peer-owner" })).toEqual([]);
+      } else {
+        expect(await store.cancelForemanMessage(envelope.id)).toMatchObject({ status: "cancelled" });
+        expect(await store.replyForemanMessage(envelope.id, "late reply", {}, "peer-owner")).toBeUndefined();
+      }
+
+      await peer.close();
+      peer = undefined;
+      // Simulate an older deployment that persisted only the cancellation of the inbox.
+      await store.db.query("UPDATE operator_faults SET status='open' WHERE signal_id=?").run(signal.id);
+      await store.db.query("UPDATE operator_foreman_signals SET status='queued' WHERE id=?").run(signal.id);
+      await store.db.query("DELETE FROM action_requests WHERE source_id=?").run(signal.id);
+      peer = await open();
+      await peer.recoverOperatorFaults();
+      expect(await peer.listQueuedForemanMessageIds()).toEqual([]);
+      expect(await peer.getForemanMessage(inboxId)).toMatchObject({ status: "cancelled" });
+      expect(await peer.getActionRequest(`action:${signal.id}`)).toBeUndefined();
+    } finally {
+      await peer?.close();
+      await store.close();
+      rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+    }
+  });
+}
 
 for (const mode of ["sync", "async"] as const) {
   test(`${mode} external fault waits follow their deadline or changed evidence and cancel without waking`, { timeout: 15_000 }, async () => {

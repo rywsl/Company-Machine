@@ -1,8 +1,10 @@
 import { savedThinkingEffort } from "./thinking-capabilities";
+import { excludeCancelledForemanTalk } from "./foreman-talk-source";
 import { activeActionSql } from "./pending-actions";
+import { cancelledForemanMessage, cancelledRetryContext, cancelledRetryFailure, cancelledRetryKey, cancelledRetrySignal, cancelledSource, foremanResultRun, retryCancelledAction, retryCancelledFault, retryCancelledInput, retryCancelledSignal, retryCancelledWait, retryResultContext, type CancelledRetrySource, type CancelledSourceRow, type RetryResultContext } from "./foreman-cancelled";
 import { createHash } from "node:crypto";
 import { canResumeNetworkWait, fillHistoricalNetworkFeedback, historicalNetworkFeedback, historicalNetworkReplies, networkResumedEvent, resolveNetworkAction, resolveNetworkSignal, resumeNetworkWait, selectNetworkWaits, type NetworkWait } from "./operator-network-recovery";
-import { waitingActionInbox, requeueForemanSql, type WaitingActionInbox } from "./foreman-action-retry";
+import { cancelForemanActions, cancelForemanFaults, cancelForemanSignals, waitingActionInbox, requeueForemanSql, type WaitingActionInbox } from "./foreman-action-retry";
 import { isPlatformNetworkRequest, operatorPermissionFeedbackQuery, pendingPermissionResponse, permissionFeedback, permissionTurnDisposition, permissionTurnSignals, readOperatorPermissionFeedback, returnedPermissionForResume, type OperatorPermissionFeedbackRow, type OperatorPermissionResponse, type OperatorPermissionResponseResult, type PermissionSignalRow } from "./operator-permission-feedback";
 import { browserAuthorizationSchema } from "./browser-authorization";
 import { businessResourceGrantSchema, businessResourceSource, resourceWaitReady, type BusinessResourceBinding, type BusinessResourceWait } from "./business-resource-grants";
@@ -2626,10 +2628,11 @@ export class AsyncBusinessStore {
     return row ? { id: row.id, role: row.role, body: row.body, metadata: parseJson(row.metadata), createdAt: row.created_at } : undefined;
   }
 
-  async listTalkMessages(limit?: number): Promise<TalkMessage[]> {
+  async listTalkMessages(limit?: number, { excludeCancelled = false } = {}): Promise<TalkMessage[]> {
+    const from = `FROM business_talk_messages message${excludeCancelled ? ` WHERE ${excludeCancelledForemanTalk(this.dbDialect)}` : ""}`;
     const rows = limit === undefined
-      ? await this.db.query("SELECT * FROM business_talk_messages ORDER BY created_at,id").all()
-      : (await this.db.query("SELECT * FROM business_talk_messages ORDER BY created_at DESC,id DESC LIMIT ?").all(limit)).reverse();
+      ? await this.db.query(`SELECT message.* ${from} ORDER BY message.created_at,message.id`).all()
+      : (await this.db.query(`SELECT message.* ${from} ORDER BY message.created_at DESC,message.id DESC LIMIT ?`).all(limit)).reverse();
     return rows.map((row: any) => ({ id: row.id, role: row.role, body: row.body, metadata: parseJson(row.metadata), createdAt: row.created_at }));
   }
 
@@ -2736,7 +2739,12 @@ export class AsyncBusinessStore {
   }
 
   async isForemanRunResult(inboxId: string): Promise<boolean> {
-    return Boolean(await this.db.query("SELECT run_id FROM async_foreman_run_results WHERE result_inbox_id=?").get(inboxId));
+    if (await this.db.query("SELECT run_id FROM async_foreman_run_results WHERE result_inbox_id=?").get(inboxId)) return true;
+    const result = await this.db.query<CancelledSourceRow>(`SELECT message.id,message.role,message.body,message.metadata,message.created_at
+      FROM business_talk_messages message JOIN foreman_outbox inbox ON inbox.message_id=message.id
+      WHERE inbox.id=? AND message.role='system'`).get(inboxId);
+    const message = cancelledSource(result);
+    return Boolean(message && foremanResultRun(message.metadata));
   }
 
   async deliverObjectiveCycleInboxes(): Promise<void> {
@@ -2963,12 +2971,14 @@ export class AsyncBusinessStore {
   }
 
   async claimForemanMessage(id: string, claimToken = this.uuid()): Promise<ForemanEnvelope | undefined> {
-    const at = this.timestamp();
-    const result = await this.db.query("UPDATE foreman_outbox SET status='claimed',claim_token=?,claimed_at=?,started_at=COALESCE(started_at,?),last_event_at=?,business_status='in_progress' WHERE id=? AND status='queued'").run(claimToken, at, at, at, id);
-    if (!result.changes) return undefined;
-    const value = await this.getForemanMessage(id);
-    if (value) await this.appendEvent("foreman.message.claimed", { id: value.id, messageId: value.messageId, status: value.status, claimedAt: value.claimedAt });
-    return value;
+    return this.atomic(async (db) => {
+      const at = this.timestamp();
+      const result = await db.query("UPDATE foreman_outbox SET status='claimed',claim_token=?,claimed_at=?,started_at=COALESCE(started_at,?),last_event_at=?,business_status='in_progress' WHERE id=? AND status='queued'").run(claimToken, at, at, at, id);
+      if (!result.changes) return undefined;
+      const value = this.envelopeFromRow(await db.query("SELECT * FROM foreman_outbox WHERE id=?").get(id));
+      await this.appendEventWith(db, "foreman.message.claimed", { id: value.id, messageId: value.messageId, status: value.status, claimedAt: value.claimedAt });
+      return value;
+    });
   }
 
   async getForemanExecution(id: string, db = this.db): Promise<ForemanExecution | undefined> {
@@ -2987,6 +2997,7 @@ export class AsyncBusinessStore {
       profile.id, profile.runtime, profile.model, profile.base_url, profile.image, profile.network, profile.execution_mode, credentialRef,
     ])).digest("hex");
     return this.atomic(async (db) => {
+      if (this.dbDialect === "sqlite") await db.query("UPDATE foreman_outbox SET status=status WHERE id=? AND status='queued'").run(id);
       const queued = await db.query<{ status: string }>("SELECT status FROM foreman_outbox WHERE id=?" + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE")).get(id);
       if (queued?.status !== "queued") return;
       const prior = await this.getForemanExecution(id, db);
@@ -3119,13 +3130,7 @@ export class AsyncBusinessStore {
         }
         await this.recordActionReceiptIn(transaction, `action:${signal.id}`, outcome, projectSourceReady ? { projectSourceReady: true } : {}, reason ?? undefined, at);
       }
-      if (claimToken && nativeSessionId) {
-        const execution = await this.getForemanExecution(id, transaction);
-        if (execution?.resumeId === nativeSessionId) {
-          await transaction.query("UPDATE async_foreman_sessions SET inbox_id=NULL,profile_key=?,official_session_id=? WHERE scope_key=? AND inbox_id=?")
-            .run(execution.profileKey, nativeSessionId, execution.scopeKey, id);
-        }
-      }
+      await this.releaseForemanExecution(transaction, id, claimToken ? nativeSessionId : undefined);
       const envelopeRow = await transaction.query("SELECT * FROM foreman_outbox WHERE id=?").get(id) as any;
       await this.appendEventWith(transaction, "talk.message.created", message);
       const envelope = this.envelopeFromRow(envelopeRow);
@@ -3141,12 +3146,75 @@ export class AsyncBusinessStore {
   }
 
   async cancelForemanMessage(id: string): Promise<ForemanEnvelope | undefined> {
-    const at = this.timestamp();
-    const changed = await this.db.query("UPDATE foreman_outbox SET status='cancelled',completed_at=?,last_event_at=?,business_status='failed',business_reason=? WHERE id=? AND status IN ('queued','claimed')")
-      .run(at, at, "cancelled by control plane", id);
-    const value = await this.getForemanMessage(id);
-    if (changed.changes && value) await this.appendEvent("foreman.message.cancelled", { id: value.id, messageId: value.messageId, status: value.status });
-    return value;
+    return this.atomic(async (db) => {
+      const at = this.timestamp();
+      const changed = await db.query("UPDATE foreman_outbox SET status='cancelled',claim_token=NULL,completed_at=?,last_event_at=?,business_status='failed',business_reason='cancelled' WHERE id=? AND status IN ('queued','claimed')")
+        .run(at, at, id);
+      const row = await db.query("SELECT * FROM foreman_outbox WHERE id=?").get(id);
+      if (!row) return undefined;
+      if (changed.changes) {
+        const elapsedMs = Math.max(0, Date.parse(at) - Date.parse(row.started_at ?? row.queued_at ?? row.created_at));
+        await db.query("UPDATE foreman_outbox SET elapsed_ms=? WHERE id=?").run(elapsedMs, id);
+        row.elapsed_ms = elapsedMs;
+        await db.query(cancelForemanFaults).run(at, id);
+        await db.query(cancelForemanActions).run(at, id);
+        await db.query(cancelForemanSignals).run(at, id);
+        await this.releaseForemanExecution(db, id);
+        const { text: _text, ...state } = this.envelopeFromRow(row);
+        await this.appendEventWith(db, "foreman.message.cancelled", { ...state, inboxId: id, cancellable: false });
+      }
+      return this.envelopeFromRow(row);
+    });
+  }
+
+  private async releaseForemanExecution(db: AsyncStateDatabase, id: string, sessionId?: string): Promise<void> {
+    const execution = await this.getForemanExecution(id, db);
+    if (!execution) return;
+    const reusable = sessionId && execution.resumeId === sessionId;
+    await db.query("UPDATE async_foreman_sessions SET inbox_id=NULL,profile_key=?,official_session_id=? WHERE scope_key=? AND inbox_id=?")
+      .run(reusable ? execution.profileKey : null, reusable ? sessionId : null, execution.scopeKey, id);
+  }
+
+  async retryCancelledForemanTurn(id: string) {
+    const original = await this.getForemanMessage(id);
+    const message = original && await this.getTalkMessage(original.messageId);
+    if (!original || !message || original.status !== "cancelled") {
+      return { code: "FOREMAN_TURN_NOT_CANCELLED", error: "该厂长轮次未取消" };
+    }
+    const signal = cancelledRetrySignal(message);
+    const run = foremanResultRun(message.metadata);
+    return this.atomic(async (db) => {
+      if (signal || run) await this.lockBusinessRun(db, signal?.runId ?? run!.id);
+      const locked = await db.query("SELECT id FROM foreman_outbox WHERE id=? AND status='cancelled'"
+        + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE")).get(id);
+      if (!locked) return { code: "FOREMAN_TURN_NOT_CANCELLED", error: "该厂长轮次未取消" };
+      const retryId = (await this.getPlatformRecord(cancelledRetryKey(id), db))?.value.inboxId;
+      if (typeof retryId === "string") {
+        const row = await db.query("SELECT * FROM foreman_outbox WHERE id=?").get(retryId);
+        const envelope = row && this.envelopeFromRow(row);
+        const retry = envelope && cancelledSource(await db.query<CancelledSourceRow>(cancelledForemanMessage).get(envelope.messageId));
+        return envelope && retry ? { envelope, message: retry, duplicate: true, events: [] }
+          : { code: "FOREMAN_RETRY_SOURCE_REPLACED", error: "该厂长轮次已重新提交" };
+      }
+      const context = signal && await db.query<CancelledRetrySource>(cancelledRetryContext)
+        .get(signal.signalId, signal.runId, signal.unitRunId, signal.systemId);
+      const failure = cancelledRetryFailure(id, message, context, run && await db.query<RetryResultContext>(retryResultContext).get(run.id));
+      if (failure) return failure;
+      const queued = await this.insertForemanTalk(db, retryCancelledInput(message, id));
+      const next = queued.envelope.id;
+      if (run) await db.query("UPDATE async_foreman_run_results SET result_inbox_id=? WHERE run_id=? AND result_inbox_id=?").run(next, run.id, id);
+      if (signal) {
+        const at = this.timestamp();
+        await db.query(retryCancelledSignal).run(next, at, signal.signalId, id);
+        await db.query(retryCancelledAction).run(next, at, signal.signalId, id);
+        await db.query(retryCancelledFault).run(at, signal.signalId);
+        await db.query(retryCancelledWait).run(next, signal.unitRunId, id);
+      }
+      await db.query(`INSERT INTO foreman_mailbox_receipts(message_id,request_id,digest,reply)
+        SELECT ?,request_id,digest,reply FROM foreman_mailbox_receipts WHERE message_id=?`).run(next, id);
+      await this.setPlatformRecord(cancelledRetryKey(id), { inboxId: next }, db);
+      return { ...queued, duplicate: false };
+    });
   }
 
   async retryWaitingForemanAction(runId: string, unitRunId: string, actionId: string): Promise<ForemanEnvelope | undefined> {
@@ -3473,6 +3541,7 @@ export class AsyncBusinessStore {
       const changed = await transaction.query(`UPDATE foreman_outbox SET status='failed',completed_at=?,last_event_at=?,business_status='failed',business_reason=? WHERE ${predicate}`)
         .run(...params);
       if (!changed.changes) return undefined;
+      await this.releaseForemanExecution(transaction, id);
       const failed = this.envelopeFromRow(await transaction.query("SELECT * FROM foreman_outbox WHERE id=?").get(id));
       const original = await transaction.query<{ metadata: string }>("SELECT metadata FROM business_talk_messages WHERE id=?").get(current.message_id);
       const metadata = parseJson(original?.metadata);
@@ -3548,7 +3617,7 @@ export class AsyncBusinessStore {
         } else {
           const signal = this.operatorSignalRow(existing);
           const envelope = existing.foreman_inbox_id ? await transaction.query("SELECT * FROM foreman_outbox WHERE id=?").get(existing.foreman_inbox_id).then((row) => row ? this.envelopeFromRow(row) : undefined) : undefined;
-          if (envelope && signal.status !== "denied" && signal.status !== "resolved") await pause?.(envelope.id);
+          if (envelope && envelope.status !== "cancelled" && !["denied", "resolved", "cancelled"].includes(String(signal.status))) await pause?.(envelope.id);
           return { signal, envelope, duplicate: true };
         }
       }

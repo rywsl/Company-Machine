@@ -18,6 +18,8 @@ import { ReferenceChipBar } from "./ReferenceChipBar";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import { MentionPicker } from "./MentionPicker";
 import { ApiError, getForemanTimeline } from "../api";
+import type { WebScope } from "../api";
+import { CancelledForemanSessions } from "./CancelledForemanSessions";
 import { t } from "../i18n";
 import { ForemanPlanCard, ForemanPlanIcon } from "./ForemanPlanCard";
 import { foremanPlanMarkdown } from "../../../backend/src/foreman-plan-markdown";
@@ -236,6 +238,7 @@ function TalkHistory({ children, viewport }: { children: ReactNode; viewport: Re
 export function ForemanCopilotDock({
   open,
   scopeTitle,
+  scope,
   bootstrap,
   talk,
   turns,
@@ -255,10 +258,12 @@ export function ForemanCopilotDock({
   onSend,
   onAddReference,
   onCancel,
+  onRetried,
   onUpdateForeman,
 }: {
   open: boolean;
   scopeTitle?: string;
+  scope?: WebScope;
   bootstrap: Bootstrap;
   talk: TalkMessage[];
   turns: Record<string, ForemanTurn>;
@@ -278,6 +283,7 @@ export function ForemanCopilotDock({
   onSend: (text: string, refs?: ContextReference[]) => Promise<void>;
   onAddReference: (ref: ContextReference) => void;
   onCancel: (id: string) => Promise<void>;
+  onRetried: (turn: ForemanTurn, message: TalkMessage) => void;
   onUpdateForeman: (patch: { model?: string; thinking_effort?: string; execution_mode?: "trusted_container" | "native_host" }) => Promise<void>;
 }): ReactElement | null {
   const [text, setText] = useState("");
@@ -294,6 +300,7 @@ export function ForemanCopilotDock({
   const [planError, setPlanError] = useState<{ inboxId?: string; version?: number; message: string }>();
   const [clearMenuOpen, setClearMenuOpen] = useState(false);
   const [confirmClearAll, setConfirmClearAll] = useState(false);
+  const [showCancelled, setShowCancelled] = useState(false);
   const [startingNewSession, setStartingNewSession] = useState(false);
   const [hiddenMessageIds, setHiddenMessageIds] = useState<Set<string>>(() => {
     try {
@@ -344,9 +351,11 @@ export function ForemanCopilotDock({
   const turnList = Object.values(turns);
   const runningIds = new Set(turnList.filter(({ status }) => status === "claimed" || status === "processing").map(({ id }) => id));
   const queuedIds = new Set(turnList.filter(({ status }) => status === "queued").map(({ id }) => id));
-  const visibleTalk = orderedTalk.filter((message, index) =>
-    !hiddenMessageIds.has(talkMessageKey(message, index)) || runningIds.has(talkInboxId(message, turns) ?? "") || queuedIds.has(talkInboxId(message, turns) ?? ""),
-  );
+  const cancelledIds = new Set(turnList.filter(({ status }) => status === "cancelled").map(({ id }) => id));
+  const visibleTalk = orderedTalk.filter((message, index) => {
+    const id = talkInboxId(message, turns) ?? "";
+    return !cancelledIds.has(id) && (!hiddenMessageIds.has(talkMessageKey(message, index)) || runningIds.has(id) || queuedIds.has(id));
+  });
   const historyInboxes = new Set(visibleTalk.flatMap((message) => {
     const id = talkInboxId(message, turns);
     return id && !queuedIds.has(id) ? [id] : [];
@@ -679,6 +688,7 @@ export function ForemanCopilotDock({
               </div>
             )}
           </div>
+          <button type="button" className="text-button" aria-haspopup="dialog" onClick={() => setShowCancelled(true)}>查看已取消的会话</button>
           <button
             type="button"
             className="text-button"
@@ -1070,6 +1080,8 @@ export function ForemanCopilotDock({
           {planError && !planError.inboxId && <div className="composer-inline-message" role="alert">{planError.message}</div>}
         </div>
       </form>
+      {showCancelled && <CancelledForemanSessions key={JSON.stringify(scope ?? {})} scope={scope} now={clock}
+        onRetried={onRetried} onClose={() => setShowCancelled(false)} />}
       {confirmClearAll && (
         <div className="foreman-clear-confirm-backdrop" role="presentation">
           <section className="foreman-clear-confirm" role="dialog" aria-modal="true" aria-labelledby="foreman-clear-confirm-title">

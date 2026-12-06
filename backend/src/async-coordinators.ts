@@ -9,7 +9,7 @@ import { machineWorkspaceTarget, type MachineDevelopment } from "./machine-devel
 import { openOperatorMailbox, operatorMachineContract, writePlatformContract, type OperatorMailbox } from "./platform-contract";
 import { operatorStartupPermission } from "./harness-sandbox";
 import type { AcpSpawn } from "./acp";
-import type { Artifact, BusinessUnit, UnitRun } from "./models";
+import type { Artifact, BusinessUnit, TalkMessage, UnitRun } from "./models";
 import { operatorRecordType, projectCredentialName } from "./operator";
 import { isDeveloperOperator, operatorContainerNetwork, operatorModelSelection } from "./operator-binding";
 import { operatorCredentialKey, operatorCredentialSourceMatches, prepareOperatorCredentialDelegation } from "./operator-credential-delegation";
@@ -317,6 +317,8 @@ export async function runOfflineObjectiveHarness(
 export class AsyncForemanCoordinator {
   private readonly active = new Map<string, Promise<void>>();
   private readonly turns = new Map<string, HarnessTurn>();
+  private readonly scopeTails = new Map<string, Promise<void>>();
+  private scheduling: Promise<void> = Promise.resolve();
   private closed = false;
 
   constructor(private readonly options: AsyncCoordinatorOptions, private readonly onProgress?: (runId: string) => Promise<void>) {}
@@ -324,7 +326,27 @@ export class AsyncForemanCoordinator {
   dispatch(id: string): Promise<void> {
     const existing = this.active.get(id);
     if (existing) return existing;
-    const work = this.run(id).finally(() => this.active.delete(id));
+    // Resolve each durable scope in dispatch order without waiting for a different scope to finish.
+    const scheduled = this.scheduling.then(async () => {
+      if (this.closed) return;
+      const { store } = this.options;
+      const envelope = await store.getForemanMessage(id);
+      if (envelope?.status !== "queued") return;
+      const message = await store.getTalkMessage(envelope.messageId);
+      const metadata = message?.metadata;
+      const projectId = typeof metadata?.project_id === "string" ? metadata.project_id : undefined;
+      const systemId = typeof metadata?.business_system_id === "string" ? metadata.business_system_id
+        : projectId ? (await store.getProject(projectId))?.businessSystemId : undefined;
+      const scope = JSON.stringify([systemId, projectId]);
+      const run = (this.scopeTails.get(scope) ?? Promise.resolve()).then(() => this.run(id, message, systemId, projectId));
+      const tail = run.catch(() => undefined).finally(() => {
+        if (this.scopeTails.get(scope) === tail) this.scopeTails.delete(scope);
+      });
+      this.scopeTails.set(scope, tail);
+      return { run };
+    });
+    this.scheduling = scheduled.then(() => undefined, () => undefined);
+    const work = scheduled.then((assignment) => assignment?.run).finally(() => this.active.delete(id));
     this.active.set(id, work);
     return work;
   }
@@ -343,17 +365,15 @@ export class AsyncForemanCoordinator {
 
   async cancel(id: string): Promise<void> { await this.turns.get(id)?.close(); }
 
-  private async run(id: string): Promise<void> {
+  private async run(id: string, message: TalkMessage | undefined, systemId: string | undefined, projectId: string | undefined): Promise<void> {
     if (this.closed) return;
     const { store } = this.options;
     await store.recoverStaleForemanClaims(new Date(store.clock.now().getTime() - 15 * 60_000).toISOString());
     const envelope = await store.getForemanMessage(id);
     if (!envelope || envelope.status !== "queued") return;
-    const message = await store.getTalkMessage(envelope.messageId);
     const metadata = message?.metadata ?? {};
     const planning = message?.role === "user" && metadata.foreman_mode === "plan";
     const executingPlan = message?.role === "user" && typeof metadata.foreman_plan_source === "string";
-    const projectId = typeof metadata.project_id === "string" ? metadata.project_id : undefined;
     const sourceWait = metadata.signal_kind === "resource_request" && metadata.required_resource === "project-source";
     if (sourceWait && projectId && typeof metadata.run_id === "string" && typeof metadata.unit_run_id === "string"
       && typeof metadata.signal_id === "string") {
@@ -395,9 +415,6 @@ export class AsyncForemanCoordinator {
       return;
     }
     if (profile.image && this.options.ensureRuntime) await this.options.ensureRuntime();
-    const projects = await store.listProjects();
-    const projectSystem = new Map(projects.map((project) => [project.id, project.businessSystemId]));
-    const systemId = typeof message?.metadata.business_system_id === "string" ? message.metadata.business_system_id : projectId ? projectSystem.get(projectId) : undefined;
     const secretRef = pinned ? pinned.credentialRef : await store.getHarnessProfileSecretRef(profile.id);
     const claimToken = randomUuid();
     const claim = await store.claimForemanExecution(id, claimToken, { projectId, systemId }, profile, secretRef,
@@ -417,6 +434,8 @@ export class AsyncForemanCoordinator {
     let officialSessionId: string | undefined;
     try {
       if (this.closed) return;
+      const projects = await store.listProjects();
+      const projectSystem = new Map(projects.map((project) => [project.id, project.businessSystemId]));
       const profile = execution.profile;
       const { definition, transport } = transportFor(profile, this.options.spawn, this.options.acpSpawn, turn);
       const useAcp = transport instanceof AcpTransport;
@@ -511,6 +530,7 @@ export class AsyncForemanCoordinator {
         officialSessionId = sessionId;
       };
       const priorMode = resumeId ? (await store.getPlatformRecord(foremanNativeModeKey(profile.id, profile.runtime, resumeId)))?.value.mode : undefined;
+      if (!await store.ownsForemanClaim(id, claimToken)) return;
       const requestSession = (attemptResumeId?: string, requireResume = false) => turn.start(transport, {
         task,
         contract: (readOnlyResult
@@ -532,7 +552,7 @@ export class AsyncForemanCoordinator {
         trustedForeman: Boolean(profile.image),
         foremanManagement: Boolean(mailbox && !planning && !readOnlyResult),
         ...(planning ? { foremanMode: "plan" } : {}),
-        foremanWorkspace: profile.image ? workspace : undefined,
+        foremanWorkspace: !readOnlyResult && profile.image ? workspace : undefined,
         foremanHome,
         env: { ...(credential ? { [credential.variable]: credential.value } : {}), ...harnessEndpointEnv(definition, providerBase),
           ...(workspace ? { MAO_FOREMAN_WORKSPACE: profile.image ? "/workspace" : workspace } : {}) },
@@ -997,6 +1017,9 @@ export class AsyncOperatorCoordinator {
             requiredResource: safe.required_resource, requestedAction: safe.requested_action, permissionRequest: safe.permission_request,
             runId: claimed.runId, unitRunId: claimed.id, unitId: unit.id, businessSystemId: unit.businessSystemId, projectId, source: "harness",
           }, claimId, requiresAction ? "waiting-foreman-action" : undefined);
+          if (requiresAction && outcome.duplicate && (outcome.envelope?.status === "cancelled" || outcome.signal.status === "cancelled")) {
+            await store.completeUnitRun(claimed.id, "failed", [], "foreman-action-cancelled", claimId);
+          }
           if (requiresAction && !outcome.duplicate && outcome.envelope && this.foreman) void this.foreman.dispatch(outcome.envelope.id).catch(() => undefined);
           if (requiresAction) void turn.close();
         }, calls);
@@ -1115,6 +1138,10 @@ export class AsyncOperatorCoordinator {
           const requiresAction = typeof metadata.requires_action === "boolean" ? metadata.requires_action
             : typeof metadata.requiresAction === "boolean" ? metadata.requiresAction : severity === "blocking" || severity === "error";
           const outcome = await store.recordOperatorSignalAndWake({ ...metadata, severity, requiresAction, runId: claimed.runId, unitRunId: claimed.id, unitId: unit.id, businessSystemId: unit.businessSystemId, projectId, source: "harness" }, claimId, requiresAction ? "waiting-foreman-action" : undefined);
+          if (requiresAction && outcome.duplicate && (outcome.envelope?.status === "cancelled" || outcome.signal.status === "cancelled")) {
+            failure = "foreman-action-cancelled";
+            break;
+          }
           if (requiresAction && outcome.duplicate && outcome.signal.kind === "permission_request"
             && (outcome.signal.status === "denied" || outcome.signal.status === "resolved")) {
             failure = "permission-request-already-answered";

@@ -232,6 +232,14 @@ export const sendArtifactFeedback = (text: string, artifactRef: string, scope?: 
 export const cancelForemanTurn = (id: string) =>
   api<{ foremanTurn: ForemanTurn }>(`/api/v1/foreman/inbox/${encodeURIComponent(id)}/cancel`, { method: "POST" });
 
+export type CancelledForemanSession = { foremanTurn: ForemanTurn; message: TalkMessage; retryAvailable: boolean; retryReason?: string };
+export const getCancelledForemanSessions = (scope: WebScope | undefined, cursor?: string, signal?: AbortSignal) =>
+  api<{ items: CancelledForemanSession[]; nextCursor: string | null }>(
+    `/api/web/foreman/cancelled?limit=30${scopeQuery(scope)}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`, { signal });
+export const retryCancelledForemanSession = (id: string, scope?: WebScope) =>
+  api<{ foremanTurn: ForemanTurn; message: TalkMessage; duplicate: boolean }>(
+    `/api/web/foreman/cancelled/${encodeURIComponent(id)}/retry${scopeQuery(scope).replace(/^&/, "?")}`, { method: "POST" });
+
 export const listHumanActionCards = (scope?: WebScope, signal?: AbortSignal) =>
   api<HumanActionCard[] | { items: HumanActionCard[] }>(`/api/v1/human-actions?limit=100${scopeQuery(scope)}`, { signal })
     .then((result) => Array.isArray(result) ? result : result.items);

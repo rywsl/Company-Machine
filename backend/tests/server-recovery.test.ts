@@ -166,6 +166,16 @@ test("serving resumes queued work from SQLite without replaying unresolved work"
     const system = seed.store.createBusinessSystem({ name: "Single-operator system" });
     const project = seed.store.createIntake({ business_system_id: system.id, name: "Single operator" });
     const authorized = seed.store.createBusinessRun(system.id, "test", {}, ["cas://authorized"], true)!;
+    const authorizedUnit = seed.store.listUnitRuns(authorized.id)[0];
+    const notification = seed.store.enqueueOperatorSignal({
+      runId: authorized.id, unitRunId: authorizedUnit.id, unitId: authorizedUnit.unitId, businessSystemId: system.id,
+      projectId: project.id, kind: "artifact_produced", severity: "info", summary: "Retain the old notification",
+      refs: ["cas://earlier-output"], source: "harness", requiresAction: false, dedupeKey: "earlier-output",
+    });
+    expect(notification.envelope.status).toBe("done");
+    // Earlier versions recorded informational messages as runnable inbox rows.
+    seed.store.db.query("UPDATE foreman_outbox SET status='queued',completed_at=NULL,last_event_at=NULL,elapsed_ms=NULL,business_status='not_started' WHERE id=?")
+      .run(notification.envelope.id);
     const waiting = seed.store.createBusinessRun(system.id, "test", {}, ["cas://waiting"], true)!;
     const waitingUnit = seed.store.claimUnitRun(waiting.id, `${project.id}:operator`, "waiting-session")!;
     seed.store.completeUnitRun(waitingUnit.id, "waiting_resources");
@@ -206,7 +216,20 @@ test("serving resumes queued work from SQLite without replaying unresolved work"
 
     expect(foremanCalls).toHaveLength(1);
     expect(foremanCalls[0]).toContain("Continue queued turn");
+    expect(resumed.events.after().filter(({ type }) => type === "foreman.session.started")
+      .map(({ data }) => (data as { inboxId: string }).inboxId)).toEqual([queued.id]);
     expect(store.getForemanMessage(claimed.id)?.status).toBe("claimed");
+    expect(store.listForemanInbox().map(({ id }) => id)).toEqual([claimed.id]);
+    const informational = store.db.query<{ kind: string; status: string; started_at: string | null }>(`SELECT signal.kind,inbox.status,inbox.started_at
+      FROM operator_foreman_signals signal JOIN foreman_outbox inbox ON inbox.id=signal.foreman_inbox_id
+      WHERE signal.requires_action=0 AND signal.run_id IN (?,?) ORDER BY signal.kind`).all(authorized.id, progressed.id);
+    expect(informational.map(({ kind }) => kind)).toEqual(["artifact_produced", "artifact_produced", "artifact_produced", "completed", "completed"]);
+    expect(informational.every(({ status, started_at }) => status === "done" && started_at === null)).toBe(true);
+    const bootstrap = await fetch(new URL("/api/web/bootstrap", resumed.server.url));
+    expect(bootstrap.status).toBe(200);
+    const projection = await bootstrap.json() as { talk: Array<{ id: string }>; foremanTurns: Array<{ id: string; status: string }> };
+    expect(projection.talk.map(({ id }) => id)).toContain(notification.message.id);
+    expect(projection.foremanTurns.find(({ id }) => id === notification.envelope.id)).toMatchObject({ status: "done" });
     expect(operatorCalls).toHaveLength(2);
     expect(operatorCalls.some((task) => task.includes("cas://authorized"))).toBe(true);
     expect(operatorCalls.some((task) => task.includes("cas://completed-upstream"))).toBe(true);

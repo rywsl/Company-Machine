@@ -1696,9 +1696,37 @@ button:disabled {
 }
 .foreman-panel-head-actions {
   display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   align-items: center;
   gap: 10px;
 }
+.foreman-cancelled-dialog {
+  width: min(480px, calc(100vw - 32px));
+  max-height: min(70vh, 600px);
+  padding: 20px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--bg-elevated);
+  color: var(--ink);
+  box-shadow: var(--shadow-lg);
+}
+.foreman-cancelled-dialog::backdrop {
+  background: color-mix(in srgb, var(--bg-canvas) 55%, transparent);
+  backdrop-filter: blur(3px);
+}
+.foreman-cancelled-dialog header, .foreman-cancelled-dialog li {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 14px;
+}
+.foreman-cancelled-dialog h3 { margin: 0; font-size: 17px; }
+.foreman-cancelled-dialog ul { list-style: none; padding: 0; margin: 12px 0; }
+.foreman-cancelled-dialog li { padding: 12px 0; border-top: 1px solid var(--line-soft); }
+.foreman-cancelled-dialog li button { flex-shrink: 0; }
+.foreman-cancelled-dialog p { color: var(--text-secondary); font-size: 13px; }
+.foreman-cancelled-dialog [role="alert"] { color: var(--danger); }
 .foreman-clear-menu-wrap {
   position: relative;
 }

@@ -23,6 +23,7 @@ import { countRunningFactoryWorkstations, factoryWorkareaCounts, factoryWorkarea
 import { BusinessRunParameterError, businessRunParameters } from "./business-run-parameters";
 import { eventStreamResponse } from "./event-stream";
 import { projectForemanTalkEvent, projectForemanTalkSources, restoreForemanTalkSources } from "./foreman-talk-source";
+import { cancelledForemanPage, cancelledRetryKey, readCancelledCursor } from "./foreman-cancelled";
 import { readBusinessGraphInputChanges } from "./business-graph-shadow";
 import { executeOfflineGraphPlan, readGraphShadowCases, readGraphShadowProviderApproval } from "./business-graph-harness-shadow";
 import { createAsyncStorageProviders, closeAsyncStorage, type AsyncStorageFactoryOptions } from "./storage-factory";
@@ -542,9 +543,14 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       if (runId) await drainFactoryContinuations(store, await dispatchersPromise, runId);
       return;
     }
-    if (event.type !== "foreman.message.completed") return;
-    const data = event.data as { id?: string };
-    if (data.id) await resumeAppliedRegistryWaiter(store, data.id);
+    if (event.type === "foreman.message.completed") {
+      const data = event.data as { id?: string };
+      if (data.id) await resumeAppliedRegistryWaiter(store, data.id);
+    }
+    if (["foreman.message.completed", "foreman.message.failed", "foreman.message.cancelled"].includes(event.type)) {
+      const dispatchers = await dispatchersPromise;
+      for (const inboxId of await store.listQueuedForemanMessageIds()) dispatch("foreman", inboxId, store, dispatchers);
+    }
   }));
   let stopped = false;
   let recovery: Promise<void> | undefined;
@@ -1229,7 +1235,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const visibleProjectIds = new Set((await Promise.all(selectedProjects.map(async (project) => await visibleAsyncProject(project.id) ? project.id : undefined))).filter((value): value is string => Boolean(value)));
         const [assets, recentTalk, events, signals, profiles, secrets, inbox, humanActionCards, runGroups] = await Promise.all([
           Promise.all(systems.map((system) => business.listBusinessSystemArtifacts(system.id))).then((groups) => groups.flatMap((items, index) => items.filter((item) => visibleProjectIds.has(item.projectId)).map((item) => assetView(item, systems[index].id)))),
-          business.listTalkMessages(80).then(async (items) => (await Promise.all(items.map(async (item) => await visibleTalk(item) ? item : undefined)))
+          business.listTalkMessages(80, { excludeCancelled: true }).then(async (items) => (await Promise.all(items.map(async (item) => await visibleTalk(item) ? item : undefined)))
             .filter((item): item is NonNullable<typeof item> => Boolean(item))),
           eventPage(100),
           business.listOperatorSignals().then((items) => items.filter((item) => matchesWebScope(item.businessSystemId, item.projectId)
@@ -1360,7 +1366,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         return response(projectForemanTimeline(rows, new Set(envelopes.map((turn) => turn.id)), query.after));
       }
       if (url.pathname === "/api/web/talk" && method === "GET") {
-        const messages = await business.listTalkMessages(listLimit(url.searchParams.get("limit"), 80));
+        const messages = await business.listTalkMessages(listLimit(url.searchParams.get("limit"), 80), { excludeCancelled: true });
         const visibleMessages = (await Promise.all(messages.map(async (item) => await visibleTalk(item) ? item : undefined)))
           .filter((item): item is NonNullable<typeof item> => Boolean(item));
         const completeTalk = await restoreForemanTalkSources(business.db, visibleMessages, visibleTalk, false);
@@ -2329,6 +2335,34 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         await business.setForemanPlanMode(input.enabled);
         return response({ enabled: input.enabled });
       }
+      const cancelledRetry = url.pathname.match(/^\/api\/web\/foreman\/cancelled\/([^/]+)\/retry$/);
+      if ((url.pathname === "/api/web/foreman/cancelled" && method === "GET") || (cancelledRetry && method === "POST")) {
+        const denied = roleDenied("foreman");
+        if (cancelledRetry && denied) return denied;
+        if (webSystemFilter === "" || webProjectFilter === "") return response({ code: "INVALID_SCOPE", error: "业务范围标识不能为空" }, 400);
+        if (webSystemFilter && !await visibleAsyncSystem(webSystemFilter)) return response({ code: "FORBIDDEN_SCOPE", error: "无法读取该业务系统" }, 403);
+        if (webProjectFilter && !await visibleAsyncProject(webProjectFilter)) return response({ code: "FORBIDDEN_SCOPE", error: "无法读取该项目" }, 403);
+        if (webSystemFilter && webProjectFilter && (await business.getProject(webProjectFilter))?.businessSystemId !== webSystemFilter) {
+          return response({ code: "PROJECT_SYSTEM_MISMATCH", error: "项目不属于该业务系统" }, 400);
+        }
+        if (cancelledRetry) {
+          let inboxId: string;
+          try { inboxId = id(cancelledRetry[1]); } catch { return response({ code: "FOREMAN_TURN_NOT_FOUND", error: "厂长轮次不存在" }, 404); }
+          const original = await business.getForemanMessage(inboxId);
+          if (!original) return response({ code: "FOREMAN_TURN_NOT_FOUND", error: "厂长轮次不存在" }, 404);
+          if (!await visibleForeman(original)) return response({ code: "FORBIDDEN_SCOPE", error: "当前凭据没有该轮次权限" }, 403);
+          const result = await business.retryCancelledForemanTurn(inboxId);
+          if (!("envelope" in result)) return response({ code: result.code, error: result.error }, 409);
+          if (result.envelope.status === "queued") dispatch("foreman", result.envelope.id, business, dispatchers);
+          const [message] = await projectForemanTalkSources(business.db, [result.message]);
+          const { text: _text, ...state } = result.envelope;
+          return response({ foremanTurn: { ...state, cancellable: state.status === "queued" }, message, duplicate: result.duplicate }, result.duplicate ? 200 : 202);
+        }
+        const cursor = readCancelledCursor(url.searchParams.get("cursor"));
+        if (cursor === null) return response({ code: "INVALID_CURSOR", error: "分页游标无效" }, 400);
+        return response(await cancelledForemanPage(business.db, business.clock.now(), Number(url.searchParams.get("limit") ?? 30), cursor,
+          visibleTalk, (inboxId) => business.getForemanMessage(inboxId), async (inboxId) => Boolean((await business.getPlatformRecord(cancelledRetryKey(inboxId)))?.value.inboxId), !denied));
+      }
       const planRoute = url.pathname.match(/^\/api\/async\/foreman\/inbox\/([^/]+)\/plan(\/execute)?$/);
       if (planRoute && ((!planRoute[2] && method === "GET") || (planRoute[2] && method === "POST"))) {
         const denied = roleDenied("foreman");
@@ -2353,9 +2387,11 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const existing = await business.getForemanMessage(inboxId);
         if (!existing) return response({ error: "Foreman message was not found" }, 404);
         if (!(await visibleForeman(existing))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务范围权限" }, 403);
-        const cancelled = await business.cancelForemanMessage(inboxId);
-        if (cancelled?.status === "cancelled") await dispatchers.cancelForeman?.(inboxId);
-        return response({ foremanTurn: cancelled });
+        const current = await business.cancelForemanMessage(inboxId);
+        if (current?.status !== "cancelled") return response({ code: "FOREMAN_TURN_NOT_CANCELLABLE", error: "该厂长轮次已结束，无法取消" }, 409);
+        await dispatchers.cancelForeman?.(inboxId);
+        const { text: _text, ...state } = current;
+        return response({ foremanTurn: { ...state, cancellable: false } });
       }
       const improvementMatch = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/improvements(?:\/([^/]+))?$/);
       if (improvementMatch && method === "GET") {
