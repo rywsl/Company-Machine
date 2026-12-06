@@ -585,7 +585,7 @@ test("zero-restart platform settings, passive credential and constitution cards,
     expect(savedProfile?.secretRef).toBeTruthy();
     expect(savedProfile?.model).toBe("deepseek-chat");
 
-    // 3. Constitution GET, MRL validation failure on invalid syntax, passive L0 proposal card, and MRL sandbox evaluation
+    // 3. Constitution read access and the local trust boundary
     const constGet = await app.fetch(new Request("http://localhost/api/v1/constitution"));
     expect(constGet.status).toBe(200);
     const constDoc = await constGet.json() as { available: boolean; status: string; source: string; rules: number };
@@ -593,39 +593,13 @@ test("zero-restart platform settings, passive credential and constitution cards,
     expect(constDoc.status).toBe("active");
     expect(constDoc.rules).toBeGreaterThan(0);
 
-    const badProposal = await app.fetch(new Request("http://localhost/api/v1/constitution/proposals", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ source: "invalid_pred(X) :- unknown_relation(X)." }),
-    }));
-    expect(badProposal.status).toBe(422);
-
     const nextConstitution = `${constDoc.source}\nlimit("custom_budget_usd", 50).\n`;
     const proposalRes = await app.fetch(new Request("http://localhost/api/v1/constitution/proposals", {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", authorization: "Bearer unconfigured-credential" },
       body: JSON.stringify({ summary: "Lower custom budget limit", source: nextConstitution }),
     }));
-    expect(proposalRes.status).toBe(201);
-    const proposalBody = await proposalRes.json() as { id: string; card: { kind: string } };
-    expect(proposalBody.card.kind).toBe("constitution_proposal");
-
-    const claimProposalRes = await app.fetch(new Request(`http://localhost/api/v1/human-actions/${proposalBody.id}/claim`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({}),
-    }));
-    expect(claimProposalRes.status).toBe(200);
-    const claimedProposal = await claimProposalRes.json() as { claimToken: string };
-
-    const approveConstRes = await app.fetch(new Request(`http://localhost/api/v1/human-actions/${proposalBody.id}/answer`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ claim_token: claimedProposal.claimToken, answer: { action: "approve" } }),
-    }));
-    expect(approveConstRes.status).toBe(200);
-    const updatedConst = await (await app.fetch(new Request("http://localhost/api/v1/constitution"))).json() as { limits: Array<{ name: string; value: number | string }> };
-    expect(updatedConst.limits.some((item) => item.name === "custom_budget_usd" && item.value === 50)).toBe(true);
+    expect(proposalRes.status).toBe(403);
 
     const mrlEvalRes = await app.fetch(new Request("http://localhost/api/v1/mrl/evaluate", {
       method: "POST",

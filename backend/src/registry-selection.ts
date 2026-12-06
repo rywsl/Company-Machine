@@ -16,7 +16,7 @@ export class RegistrySelection {
   async current() {
     if (this.requestedEpoch || readGovernedRegistry(this.context.root)) {
       const epochs = await this.openGit(this.requestedEpoch ? this.explicitRegistry : undefined);
-      return epochs.materialize(this.requestedEpoch ?? epochs.current());
+      return epochs.materializeCurrent(this.requestedEpoch ?? epochs.current());
     }
     return new RegistrySnapshotStore(this.context.db).capture(this.registry);
   }
@@ -25,11 +25,11 @@ export class RegistrySelection {
     if (this.requestedEpoch || !readGovernedRegistry(this.context.root)) return this.current();
     const epochs = await this.openGit();
     const pointers = epochs.pointers();
-    const active = await epochs.materialize(pointers.active ?? epochs.current());
+    const active = await epochs.materializeCurrent(pointers.active ?? epochs.current());
     const { db } = this.context;
     if (!pointers.candidate || !db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='changesets'").get()) return active;
     const row = db.query<{ document: string }>(`SELECT document FROM changesets
-      WHERE "commit"=? AND base_epoch=? AND state='canary'`).get(pointers.candidate, active.epoch);
+      WHERE "commit"=? AND base_epoch=? AND state='canary'`).get(pointers.candidate, pointers.active);
     let percent: unknown;
     try {
       const document = row ? JSON.parse(row.document) as { spec?: { rollout?: { canary?: { percent?: unknown } } } } : undefined;
@@ -40,7 +40,7 @@ export class RegistrySelection {
     if (!Number.isInteger(percent) || Number(percent) < 1 || Number(percent) > 100) return active;
     const lineKey = active.key("Line", line);
     if (Object.hasOwn(active.docs, lineKey) && canaryBucket(`${lineKey}:${canonicalJson(inputs(active))}`) >= Number(percent)) return active;
-    const candidate = await epochs.materialize(pointers.candidate);
+    const candidate = await epochs.materializeCurrent(pointers.candidate);
     return Object.hasOwn(candidate.docs, lineKey) ? candidate : active;
   }
 

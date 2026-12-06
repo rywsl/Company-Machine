@@ -26,7 +26,14 @@ import { authoredMachineStateSchema } from "./authored-machine-state";
 import { machineDevelopmentSchema } from "./machine-development-types";
 import { factoryRunContinuation, factoryRunDispatchEvent, factoryRunPlan, factoryRunSchema, factoryTargetUnavailable, insertFactoryRunContinuation, runAcceptanceFailure, selectFactoryRunContinuation, selectFactoryRunEdges, selectPendingFactoryRunContinuations, updateFactoryRunContinuation, type FactoryRunContinuationRow, type FactoryRunEdge, type FactoryRunRequest } from "./factory-run";
 import { buildInClause, insertIgnore, upsert } from "./sql";
-import { resolveOperatorBinding, type OperatorBindingFailure } from "./operator-binding";
+import { resolveOperatorBinding, type OperatorBinding, type OperatorBindingFailure, type OperatorConfigurationTask } from "./operator-binding";
+import { dispatchBindingEvidence } from "./operator-dispatch-evidence";
+import { activeForemanProfileKey } from "./harness-verification";
+import { operatorBindingFaultReasons, operatorFaultEnvelopes, operatorFaultSchema, operatorFaultSignal, operatorFaultSignals, operatorFaultSource, recoverableOperatorFaults, verifiedOperatorFaults, type OperatorFaultDetails } from "./operator-faults";
+import { hasMatchingOperatorFaultContract, insertOperatorFaultVerification, linkedVerifiedOperatorFaults, markOperatorFaultVerification, operatorFaultContract, operatorFaultVerificationSource, operatorFaultVerificationUnavailable, type OperatorFaultVerification } from "./operator-faults";
+import { recoverableOperatorFaultParams, retryFaultedUnit, unitFaultDetails } from "./operator-faults";
+import { faultTurnOutcome, followupEvidence, unattendedFaults, verifiedFaultEnvelope, type UnattendedFault } from "./operator-faults";
+import { operatorCredentialKey } from "./operator-credential-delegation";
 import { validateOperatorSandboxGrant, type ImprovementRequest, type OperatorSandboxGrant, type RuntimeControlRequest, type RuntimePermissionGrant, type RuntimeRevision } from "./runtime-revisions";
 import { businessGraphMaterialIdentity, businessGraphSampleLimit, businessGraphSampleRefs, businessGraphSampleRows, mergeBusinessGraphInputs, runBusinessGraphShadow, type BusinessGraphInputChange, type BusinessGraphShadowReport } from "./business-graph-shadow";
 import { claimOfflineGraphPlan, graphShadowDeclarations, graphShadowFixtureDigest, prepareOfflineGraphPlan, type GraphShadowProviderApproval, type OfflineGraphEvidence, type OfflineGraphPlan, type ShadowOperatorCase } from "./business-graph-harness-shadow";
@@ -35,9 +42,7 @@ import type { HarnessCostReceipt } from "./harness";
 import type { DeepSeekCheckpointReceipt, DeepSeekCheckpointSource, DeepSeekCheckpointWriter } from "./deepseek-checkpoint-handoff";
 import { humanActionCardTtlSeconds, humanActionClaimTimeoutSeconds, redactHumanActionText, type HumanActionCard, type HumanActionCardKind } from "./human-action-cards";
 
-export const operatorHarnessWaitReasons: readonly string[] = [
-  "operator-harness-not-configured", "operator-harness-mismatch", "operator-harness-unsupported", "operator-harness-ambiguous", "operator-model-invalid",
-];
+export const operatorHarnessWaitReasons: readonly string[] = operatorBindingFaultReasons;
 const operatorHarnessWaitClause = buildInClause(operatorHarnessWaitReasons);
 const dispatchWaitClause = buildInClause([...operatorHarnessWaitReasons, "machine-dispatcher-not-configured"]);
 export const packageAcceptanceTrigger = "package-acceptance";
@@ -97,6 +102,7 @@ type ForemanExecution = {
 type UnitExecution = {
   unit: BusinessUnit; profile?: AsyncHarnessProfile; credentialRef?: string;
   bindingFailure?: OperatorBindingFailure;
+  bindingEvidence?: ReturnType<typeof dispatchBindingEvidence>;
   revision?: { id: string; summary: string; configuration: Record<string, unknown>; capabilities: Record<string, unknown> };
   resumeId?: string;
   checkpointEngine?: string;
@@ -242,7 +248,7 @@ export class AsyncBusinessStore {
       );
       CREATE TABLE IF NOT EXISTS business_units (
         id TEXT PRIMARY KEY, business_system_id TEXT NOT NULL, project_id TEXT,
-        kind TEXT NOT NULL, name TEXT NOT NULL, harness_runtime TEXT, model TEXT,
+        kind TEXT NOT NULL, name TEXT NOT NULL, harness_runtime TEXT, profile_id TEXT, model TEXT,
         machine_ref TEXT, status TEXT NOT NULL, metadata TEXT NOT NULL DEFAULT '{}',
         created_at TEXT NOT NULL, updated_at TEXT NOT NULL
       );
@@ -294,7 +300,7 @@ export class AsyncBusinessStore {
       );
       CREATE TABLE IF NOT EXISTS unit_runs (
         id TEXT PRIMARY KEY, run_id TEXT NOT NULL, unit_id TEXT NOT NULL, status TEXT NOT NULL,
-        session_id TEXT, inputs TEXT NOT NULL DEFAULT '[]', outputs TEXT NOT NULL DEFAULT '[]', error TEXT,
+        attempt INTEGER NOT NULL DEFAULT 1, session_id TEXT, inputs TEXT NOT NULL DEFAULT '[]', outputs TEXT NOT NULL DEFAULT '[]', error TEXT,
         coordination_id TEXT, context_ref TEXT,
         created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(run_id, unit_id)
       );
@@ -310,6 +316,7 @@ export class AsyncBusinessStore {
       CREATE TABLE IF NOT EXISTS async_unit_checkpoint_handoff (
         unit_run_id TEXT PRIMARY KEY, state TEXT NOT NULL
       );
+      ${operatorFaultSchema}
       CREATE TABLE IF NOT EXISTS async_harness_cost_receipts (
         invocation_id VARCHAR(64) PRIMARY KEY, role VARCHAR(16) NOT NULL, owner_id VARCHAR(255) NOT NULL,
         source VARCHAR(32) NOT NULL, official_session_id VARCHAR(128) NOT NULL,
@@ -485,6 +492,8 @@ export class AsyncBusinessStore {
       "ALTER TABLE business_graph_releases ADD COLUMN shadow_report TEXT",
       `ALTER TABLE business_graph_releases ADD COLUMN offline_shadow ${this.dbDialect === "mysql" ? "LONGTEXT" : "TEXT"}`,
       `ALTER TABLE unit_runs ADD COLUMN waiting_foreman_id ${legacyColumnType}`,
+      "ALTER TABLE unit_runs ADD COLUMN attempt INTEGER NOT NULL DEFAULT 1",
+      `ALTER TABLE unit_runs ADD COLUMN accepted_output_contract ${this.dbDialect === "mysql" ? "LONGTEXT" : "TEXT"}`,
       `ALTER TABLE unit_runs ADD COLUMN coordination_id ${legacyColumnType}`,
       `ALTER TABLE unit_runs ADD COLUMN context_ref ${this.dbDialect === "mysql" ? "LONGTEXT" : "TEXT"}`,
       "ALTER TABLE async_unit_execution ADD COLUMN checkpoint_engine VARCHAR(64)",
@@ -505,6 +514,7 @@ export class AsyncBusinessStore {
       `ALTER TABLE action_receipts ADD COLUMN correlation_id ${legacyColumnType}`,
       `ALTER TABLE async_harness_profiles ADD COLUMN interface_type ${this.dbDialect === "mysql" ? "VARCHAR(32)" : "TEXT"} NOT NULL DEFAULT 'openai'`,
       "ALTER TABLE async_harness_profiles ADD COLUMN image_origin VARCHAR(16)",
+      `ALTER TABLE business_units ADD COLUMN profile_id ${legacyColumnType}`,
     ]) {
       try { await this.db.exec(statement); }
       catch (error) {
@@ -1258,25 +1268,25 @@ export class AsyncBusinessStore {
   async createBusinessUnit(input: Omit<BusinessUnit, "createdAt" | "updatedAt">, db = this.db): Promise<BusinessUnit> {
     const timestamp = this.timestamp();
     const value: BusinessUnit = { ...input, createdAt: timestamp, updatedAt: timestamp };
-    await db.query("INSERT INTO business_units(id,business_system_id,project_id,kind,name,harness_runtime,model,machine_ref,status,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
+    await db.query("INSERT INTO business_units(id,business_system_id,project_id,kind,name,harness_runtime,profile_id,model,machine_ref,status,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)")
       .run(value.id, value.businessSystemId, value.projectId ?? null, value.kind, value.name, value.harnessRuntime ?? null,
-        value.model ?? null, value.machineRef ?? null, value.status, json(value.metadata), timestamp, timestamp);
+        value.profileId ?? null, value.model ?? null, value.machineRef ?? null, value.status, json(value.metadata), timestamp, timestamp);
     return value;
   }
 
   async listBusinessUnits(businessSystemId: string): Promise<BusinessUnit[]> {
     const rows = await this.db.query("SELECT * FROM business_units WHERE business_system_id=? ORDER BY kind,created_at,id").all(businessSystemId);
     return rows.map((row: any) => ({ id: row.id, businessSystemId: row.business_system_id, projectId: row.project_id ?? undefined,
-      kind: row.kind, name: row.name, harnessRuntime: row.harness_runtime ?? undefined, model: row.model ?? undefined,
+      kind: row.kind, name: row.name, harnessRuntime: row.harness_runtime ?? undefined, profileId: row.profile_id ?? undefined, model: row.model ?? undefined,
       machineRef: row.machine_ref ?? undefined, status: row.status, metadata: parseJson(row.metadata), createdAt: row.created_at, updatedAt: row.updated_at }));
   }
 
-  async updateOperatorBinding(businessSystemId: string, id: string, binding: { harnessRuntime: string; model?: string }): Promise<BusinessUnit | undefined> {
-    const current = await this.db.query("SELECT metadata FROM business_units WHERE id=? AND business_system_id=? AND kind='operator'").get(id, businessSystemId) as { metadata?: string } | undefined;
+  async updateOperatorBinding(businessSystemId: string, id: string, binding: OperatorBinding): Promise<BusinessUnit | undefined> {
+    const current = await this.db.query("SELECT metadata,profile_id FROM business_units WHERE id=? AND business_system_id=? AND kind='operator'").get(id, businessSystemId) as { metadata?: string; profile_id: string | null } | undefined;
     if (!current) return undefined;
     const metadata = { ...parseJson(current.metadata), operator_mode: "harness" };
-    const result = await this.db.query("UPDATE business_units SET harness_runtime=?, model=?, metadata=?, updated_at=? WHERE id=? AND business_system_id=? AND kind='operator'")
-      .run(binding.harnessRuntime, binding.model ?? null, json(metadata), this.timestamp(), id, businessSystemId);
+    const result = await this.db.query("UPDATE business_units SET harness_runtime=?, profile_id=?, model=?, metadata=?, updated_at=? WHERE id=? AND business_system_id=? AND kind='operator'")
+      .run(binding.harnessRuntime, binding.profileId === undefined ? current.profile_id : binding.profileId, binding.model ?? null, json(metadata), this.timestamp(), id, businessSystemId);
     return result.changes ? this.getBusinessUnit(id) : undefined;
   }
 
@@ -1300,7 +1310,7 @@ export class AsyncBusinessStore {
     const row = await db.query("SELECT * FROM business_units WHERE id=?").get(id) as any;
     return row ? {
       id: row.id, businessSystemId: row.business_system_id, projectId: row.project_id ?? undefined,
-      kind: row.kind, name: row.name, harnessRuntime: row.harness_runtime ?? undefined,
+      kind: row.kind, name: row.name, harnessRuntime: row.harness_runtime ?? undefined, profileId: row.profile_id ?? undefined,
       model: row.model ?? undefined, machineRef: row.machine_ref ?? undefined, status: row.status,
       metadata: parseJson(row.metadata), createdAt: row.created_at, updatedAt: row.updated_at,
     } : undefined;
@@ -1323,11 +1333,13 @@ export class AsyncBusinessStore {
   }
 
   private async captureUnitExecution(db: AsyncStateDatabase, unit: BusinessUnit): Promise<UnitExecution> {
-    const binding = unit.kind === "operator" ? resolveOperatorBinding(unit, await this.listHarnessProfiles(db)) : undefined;
+    const profiles = unit.kind === "operator" ? await this.listHarnessProfiles(db) : [];
+    const binding = unit.kind === "operator" ? resolveOperatorBinding(unit, profiles) : undefined;
     const bindingFailure = binding && "reason" in binding ? binding : undefined;
     const profile = binding && !("reason" in binding) ? binding.profile : undefined;
     const credentialRef = profile ? await this.getHarnessProfileSecretRef(profile.id, db) : undefined;
-    return { unit, profile, bindingFailure, credentialRef, revision: await this.getExecutionRevision(db, unit) };
+    const bindingEvidence = binding ? { ...dispatchBindingEvidence(unit, profiles), credentialConfigured: profile ? Boolean(credentialRef) : null } : undefined;
+    return { unit, profile, bindingFailure, bindingEvidence, credentialRef, revision: await this.getExecutionRevision(db, unit) };
   }
 
   async getUnitExecution(unitRunId: string, db = this.db): Promise<UnitExecution | undefined> {
@@ -1458,10 +1470,12 @@ export class AsyncBusinessStore {
   async prepareUnitExecution(run: UnitRun): Promise<UnitExecution | undefined> {
     const current = await this.getUnitExecution(run.id);
     const awaitingImage = (binding?: UnitExecution) => binding?.profile?.execution_mode === "trusted_container" && !binding.profile.image;
-    if ((current?.profile && !awaitingImage(current)) || current?.unit.kind === "machine") return current;
+    if ((current?.profile && !awaitingImage(current)) || current?.bindingFailure || current?.unit.kind === "machine") return current;
     return this.atomic(async (db) => {
       const lockedRun = await this.lockBusinessRun(db, run.runId);
       if (!lockedRun || lockedRun.status === "cancelled") return undefined;
+      const attempt = await db.query<{ attempt: number }>("SELECT attempt FROM unit_runs WHERE id=?").get(run.id);
+      if (Number(attempt?.attempt) !== run.attempt) return undefined;
       const pinned = await this.getUnitExecution(run.id, db);
       if (pinned?.profile && awaitingImage(pinned) && !pinned.resumeId && !pinned.checkpointEngine && run.error !== "worker-stale-recovered") {
         const ready = (await this.listHarnessProfiles(db)).find(item => item.id === pinned.profile!.id && item.runtime === pinned.profile!.runtime && item.execution_mode === "trusted_container" && item.image);
@@ -1470,15 +1484,21 @@ export class AsyncBusinessStore {
           await this.writeUnitExecution(db, run.id, pinned);
         }
       }
-      if (pinned?.profile || pinned?.unit.kind === "machine") return pinned;
+      if (pinned?.profile || pinned?.bindingFailure || pinned?.unit.kind === "machine") return pinned;
       const latest = await this.getExecutionUnit(db, run.unitId);
       if (!latest || latest.status === "archived") return undefined;
-      const unit = pinned ? { ...pinned.unit, harnessRuntime: latest.harnessRuntime, model: latest.model } : latest;
+      const unit = pinned ? { ...pinned.unit, harnessRuntime: latest.harnessRuntime, profileId: latest.profileId, model: latest.model } : latest;
       const binding = await this.captureUnitExecution(db, unit);
       if (pinned) binding.revision = pinned.revision;
-      if (binding.profile || !pinned) await this.writeUnitExecution(db, run.id, binding);
+      await this.writeUnitExecution(db, run.id, binding);
       return binding;
     });
+  }
+
+  private async resetOperatorExecution(db: AsyncStateDatabase, unitRunId: string, unit: BusinessUnit): Promise<void> {
+    await db.query("DELETE FROM async_unit_checkpoint_handoff WHERE unit_run_id=?").run(unitRunId);
+    await db.query("DELETE FROM async_unit_execution WHERE unit_run_id=?").run(unitRunId);
+    if (unit.status !== "archived") await this.writeUnitExecution(db, unitRunId, await this.captureUnitExecution(db, unit));
   }
 
   private async refreshUnitRuntimeBinding(db: AsyncStateDatabase, unitRunId: string, revisionId?: string): Promise<void> {
@@ -1648,7 +1668,7 @@ export class AsyncBusinessStore {
     return run?.trigger === "foreman" && run.idempotencyKey === idempotencyKey ? run : undefined;
   }
 
-  async createBusinessRunResult(input: { businessSystemId: string; trigger?: string; metadata?: Record<string, unknown>; externalId?: string; idempotencyKey?: string; inputs?: string[]; parameters?: unknown; dispatch?: boolean; factory?: FactoryRunRequest; upstream?: FactoryInputSelection; rawInputs?: string[] }, foremanInboxId?: string): Promise<{ run: BusinessRun; duplicate: boolean }> {
+  async createBusinessRunResult(input: { businessSystemId: string; trigger?: string; metadata?: Record<string, unknown>; externalId?: string; idempotencyKey?: string; inputs?: string[]; parameters?: unknown; dispatch?: boolean; factory?: FactoryRunRequest; upstream?: FactoryInputSelection; rawInputs?: string[]; verificationFor?: OperatorFaultVerification }, foremanInboxId?: string): Promise<{ run: BusinessRun; duplicate: boolean }> {
     if (input.trigger === packageAcceptanceTrigger) throw new Error("BUSINESS_IDEMPOTENCY_RESERVED");
     if (foremanInboxId) {
       return this.atomic(async (transaction) => {
@@ -1778,6 +1798,19 @@ export class AsyncBusinessStore {
     const graph = businessGraph(metadata.graph);
     const executionUnits = await this.businessExecutionUnits(transaction, input.businessSystemId, graph.nodes);
     const unitIds = new Set(executionUnits.map(({ id }) => id));
+    const verification = input.verificationFor;
+    let verifiedUnit: { id: string; contract: string } | undefined;
+    if (verification) {
+      await this.lockBusinessRun(transaction, verification.runId);
+      const fault = await transaction.query<{ details: string; unit_id: string }>(operatorFaultVerificationSource)
+        .get(input.businessSystemId, verification.runId, verification.unitRunId, verification.attempt, verification.inboxId);
+      const unit = fault && await this.getExecutionUnit(transaction, fault.unit_id);
+      const contract = fault && (JSON.parse(fault.details) as OperatorFaultDetails).outputContract;
+      if (input.factory?.mode !== "debug" || !unit || !unitIds.has(unit.id) || contract === undefined || operatorFaultContract(unit) !== contract) {
+        throw new Error(operatorFaultVerificationUnavailable);
+      }
+      verifiedUnit = { id: unit.id, contract };
+    }
     const edges = graph.edges.filter(({ source, target }) => unitIds.has(source) && unitIds.has(target));
     const { graphReleaseId: _suppliedRelease, factoryMode: _suppliedMode, ...runMetadata } = input.metadata ?? {};
     const kernel = runMetadata.kernel;
@@ -1799,6 +1832,8 @@ export class AsyncBusinessStore {
     const coordinationId = requestedCoordinationId ?? (contextRef === undefined ? undefined : value.id);
     await transaction.query(`INSERT INTO business_runs(id,business_system_id,status,${this.triggerColumn},metadata,external_id,idempotency_key,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)`)
       .run(value.id, value.businessSystemId, value.status, value.trigger, json(value.metadata), value.externalId ?? null, value.idempotencyKey ?? null, timestamp, timestamp);
+    if (verification && verifiedUnit) await transaction.query(insertOperatorFaultVerification)
+      .run(value.id, verification.unitRunId, verification.attempt, verifiedUnit.id, verifiedUnit.contract);
     for (const { id, ref } of upstream) await transaction.query(insertRunUpstreamInput).run(value.id, id, ref);
     await transaction.query("INSERT INTO async_business_run_plans(run_id,edges,dispatch_allowed) VALUES (?,?,?)")
       .run(value.id, json(edges), input.dispatch === false ? 0 : 1);
@@ -1936,7 +1971,7 @@ export class AsyncBusinessStore {
       : typeof coordination?.context_ref === "string" ? coordination.context_ref
       : typeof coordination?.contextRef === "string" ? coordination.contextRef : undefined;
     const coordinationId = requestedCoordinationId ?? (contextRef === undefined ? undefined : input.runId);
-    const value: UnitRun = { id: this.uuid(), runId: input.runId, unitId: input.unitId, status: "queued", inputs: input.inputs ?? [], outputs: [],
+    const value: UnitRun = { id: this.uuid(), runId: input.runId, unitId: input.unitId, attempt: 1, status: "queued", inputs: input.inputs ?? [], outputs: [],
       ...(coordinationId === undefined ? {} : { coordinationId }), ...(contextRef === undefined ? {} : { contextRef }), createdAt: timestamp, updatedAt: timestamp };
     await this.db.query(insertIgnore(this.dbDialect, "unit_runs", ["id", "run_id", "unit_id", "status", "session_id", "inputs", "outputs", "error", "coordination_id", "context_ref", "created_at", "updated_at"], ["run_id", "unit_id"], ["?", "?", "?", "'queued'", "NULL", "?", "'[]'", "NULL", "?", "?", "?", "?"])).run(value.id, value.runId, value.unitId, json(value.inputs), coordinationId ?? null, contextRef ?? null, timestamp, timestamp);
     return (await this.listUnitRuns(value.runId)).find((item) => item.unitId === value.unitId) ?? value;
@@ -1953,7 +1988,7 @@ export class AsyncBusinessStore {
   }
 
   private unitRunFromRow(row: any): UnitRun {
-    return { id: row.id, runId: row.run_id, unitId: row.unit_id, status: row.status, sessionId: row.session_id ?? undefined,
+    return { id: row.id, runId: row.run_id, unitId: row.unit_id, attempt: Number(row.attempt), status: row.status, sessionId: row.session_id ?? undefined,
       inputs: JSON.parse(row.inputs), outputs: JSON.parse(row.outputs), error: row.error ?? undefined,
       ...(row.coordination_id === null || row.coordination_id === undefined ? {} : { coordinationId: row.coordination_id }),
       ...(row.context_ref === null || row.context_ref === undefined ? {} : { contextRef: row.context_ref }),
@@ -1968,13 +2003,13 @@ export class AsyncBusinessStore {
 
   /** Atomically claims one queued unit for an async worker. */
   async claimUnitRun(runId: string, unitId: string, sessionId: string, upstreamOutputs: readonly string[] = [],
-    preparedProfile?: { expected: UnitExecution; prepared: AsyncHarnessProfile; expectedError?: string }): Promise<UnitRun | undefined> {
+    preparedProfile?: { expected: UnitExecution; prepared: AsyncHarnessProfile; expectedError?: string }, expectedAttempt?: number): Promise<UnitRun | undefined> {
     const at = this.timestamp();
     return this.atomic(async (transaction) => {
       const run = await this.lockBusinessRun(transaction, runId);
       if (!run || run.status === "completed" || run.status === "cancelled" || !(await this.businessRunPlan(transaction, runId)).dispatchAllowed) return undefined;
-      const pending = await transaction.query<{ id: string; inputs: string; error: string | null }>("SELECT id,inputs,error FROM unit_runs WHERE run_id=? AND unit_id=?").get(runId, unitId);
-      if (!pending) return undefined;
+      const pending = await transaction.query<{ id: string; attempt: number; inputs: string; error: string | null }>("SELECT id,attempt,inputs,error FROM unit_runs WHERE run_id=? AND unit_id=?").get(runId, unitId);
+      if (!pending || (expectedAttempt !== undefined && Number(pending.attempt) !== expectedAttempt)) return undefined;
       let preparedBinding: UnitExecution | undefined;
       if (preparedProfile) {
         const binding = await this.getUnitExecution(pending.id, transaction);
@@ -2036,17 +2071,25 @@ export class AsyncBusinessStore {
 
   async recoverStaleUnitRuns(cutoff: string): Promise<string[]> {
     return this.atomic(async (transaction) => {
-      const rows = await transaction.query<{ id: string; run_id: string; unit_id: string }>(
-        "SELECT id,run_id,unit_id FROM unit_runs WHERE status='running' AND updated_at < ?",
+      const rows = await transaction.query<any>(
+        "SELECT * FROM unit_runs WHERE status='running' AND updated_at < ? ORDER BY run_id,id",
       ).all(cutoff);
       const recovered = [];
       for (const row of rows) {
+        const businessRun = await this.lockBusinessRun(transaction, row.run_id);
+        if (!businessRun || businessRun.status === "cancelled" || businessRun.status === "completed") continue;
         const result = await transaction.query("UPDATE unit_runs SET status='queued',session_id=NULL,error='worker-stale-recovered',updated_at=? WHERE id=? AND status='running' AND updated_at < ?")
           .run(this.timestamp(), row.id, cutoff);
         if (result.changes) {
           recovered.push(row.id);
           await this.appendUnitActivityByDefinition(transaction, row.unit_id);
           await this.appendEventWith(transaction, "run.unit.recovered", { runId: row.run_id, unitRunId: row.id, reason: "WORKER_STALE_RECOVERED" });
+          const unit = (await this.getUnitExecution(row.id, transaction))?.unit ?? await this.getExecutionUnit(transaction, row.unit_id);
+          if (unit) {
+            const pending = this.unitRunFromRow({ ...row, status: "queued", error: "worker-stale-recovered" });
+            const details = unitFaultDetails(unit, pending);
+            if (details) await this.queueOperatorFault(transaction, pending, unit, details);
+          }
         }
       }
       return recovered;
@@ -2633,6 +2676,27 @@ export class AsyncBusinessStore {
     });
   }
 
+  async enqueueOperatorConfigurationTasks(tasks: readonly OperatorConfigurationTask[], transaction?: AsyncStateDatabase): Promise<ForemanEnvelope[]> {
+    if (!tasks.length) return [];
+    const enqueue = async (db: AsyncStateDatabase) => {
+      const queued: ForemanEnvelope[] = [];
+      const keyColumn = this.dbDialect === "mysql" ? "`key`" : "key";
+      for (const { key, body, metadata } of [...tasks].sort((a, b) => a.key.localeCompare(b.key))) {
+        const recordKey = `operator-configuration:${createHash("sha256").update(key).digest("hex")}`;
+        await db.query(insertIgnore(this.dbDialect, "platform_kv", ["key", "value", "updated_at"], ["key"]))
+          .run(recordKey, "{}", this.timestamp());
+        const row = await db.query<{ value: string }>(`SELECT value FROM platform_kv WHERE ${keyColumn}=?${this.dbDialect === "sqlite" ? "" : " FOR UPDATE"}`).get(recordKey);
+        const prior = parseJson(row?.value).inboxId;
+        if (typeof prior === "string" && await db.query("SELECT id FROM foreman_outbox WHERE id=? AND status IN ('queued','claimed')").get(prior)) continue;
+        const { envelope } = await this.insertForemanTalk(db, { role: "system", body, metadata });
+        await this.setPlatformRecord(recordKey, { inboxId: envelope.id }, db);
+        queued.push(envelope);
+      }
+      return queued;
+    };
+    return transaction ? enqueue(transaction) : this.atomic(enqueue);
+  }
+
   async enqueueObjectiveRuleRequest(requestId: string, body: string, metadata: Record<string, unknown> = {}): Promise<ForemanEnvelope | undefined> {
     return this.atomic(async (transaction) => {
       const existing = await transaction.query<{ foreman_inbox_id: string | null }>("SELECT foreman_inbox_id FROM objective_rule_requests WHERE id=?").get(requestId);
@@ -2799,22 +2863,31 @@ export class AsyncBusinessStore {
     return rows.map(({ id }) => id);
   }
 
-  async resumeHarnessRuns(selection: { profileId?: string; unitId?: string }): Promise<string[]> {
+  async resumeHarnessRuns(selection: { profileId?: string; unitId?: string; runId?: string }): Promise<string[]> {
     return this.atomic(async (transaction) => {
-      const rows = await transaction.query<{ id: string; run_id: string; harness_runtime: string | null; model: string | null }>(
-        `SELECT unit.id,unit.run_id,binding.harness_runtime,binding.model FROM unit_runs AS unit JOIN business_units AS binding ON unit.unit_id=binding.id
+      const rows = await transaction.query<{ id: string; run_id: string; unit_id: string }>(
+        `SELECT unit.id,unit.run_id,unit.unit_id FROM unit_runs AS unit JOIN business_units AS binding ON unit.unit_id=binding.id
         WHERE unit.status='waiting_resources' AND unit.error IN (${operatorHarnessWaitClause.sql}) AND binding.kind='operator' AND binding.status<>'archived'
-        ${selection.unitId ? "AND binding.id=?" : ""}`).all(...operatorHarnessWaitClause.params, ...(selection.unitId ? [selection.unitId] : []));
+        ${selection.unitId ? "AND binding.id=?" : ""} ${selection.runId ? "AND unit.run_id=?" : ""}
+        ORDER BY unit.run_id,unit.id`).all(...operatorHarnessWaitClause.params, ...(selection.unitId ? [selection.unitId] : []), ...(selection.runId ? [selection.runId] : []));
       if (!rows.length) return [];
       const profiles = await this.listHarnessProfiles(transaction);
       const runIds = new Set<string>();
       for (const row of rows) {
-        const resolved = resolveOperatorBinding({ harnessRuntime: row.harness_runtime ?? undefined, model: row.model ?? undefined }, profiles);
+        const run = await this.lockBusinessRun(transaction, row.run_id);
+        if (!run || run.status === "cancelled" || run.status === "completed") continue;
+        const unit = await this.getExecutionUnit(transaction, row.unit_id);
+        if (!unit || unit.status === "archived") continue;
+        const resolved = resolveOperatorBinding(unit, profiles);
         if ("reason" in resolved || selection.profileId && resolved.profile.id !== selection.profileId) continue;
-        const result = await transaction.query(`UPDATE unit_runs SET status='queued',session_id=NULL,error=NULL,updated_at=?
+        const result = await transaction.query(`UPDATE unit_runs SET status='queued',attempt=attempt+1,session_id=NULL,error=NULL,waiting_foreman_id=NULL,updated_at=?
           WHERE id=? AND status='waiting_resources' AND error IN (${operatorHarnessWaitClause.sql})`)
           .run(this.timestamp(), row.id, ...operatorHarnessWaitClause.params);
-        if (result.changes) runIds.add(row.run_id);
+        if (result.changes) {
+          await this.resetOperatorExecution(transaction, row.id, unit);
+          await this.retireOperatorFaultEnvelopes(transaction, row.run_id, this.timestamp());
+          runIds.add(row.run_id);
+        }
       }
       return [...runIds];
     });
@@ -3026,7 +3099,8 @@ export class AsyncBusinessStore {
       const at = message.createdAt;
       const predicate = claimToken ? "id=? AND status='claimed' AND claim_token=?" : "id=? AND status IN ('queued','claimed')";
       const reason = permissionReason ?? (businessStatus === "blocked_input" ? "project-source-unavailable" : null);
-      const params = claimToken ? [at, at, businessStatus, reason, id, claimToken] : [at, at, businessStatus, reason, id];
+      const displayed = faultTurnOutcome(linkedSignals.find(signal => signal.fault_status)?.fault_status, businessStatus) ?? businessStatus;
+      const params = claimToken ? [at, at, displayed, reason, id, claimToken] : [at, at, displayed, reason, id];
       await transaction.query(`UPDATE foreman_outbox SET status='done',completed_at=?,last_event_at=?,business_status=?,business_reason=? WHERE ${predicate}`)
         .run(...params);
       const outcome: ActionReceiptOutcome = businessStatus === "applied" ? "applied" : "no_change";
@@ -3122,8 +3196,14 @@ export class AsyncBusinessStore {
       if (!run || run.status === "completed" || run.status === "cancelled") return;
       const activeProjects = await transaction.query<{ project_id: string | null }>(runningUnitActivityProjects).all(id);
       const updated = await transaction.query("UPDATE unit_runs SET status='cancelled',session_id=NULL,error='run-cancelled',updated_at=? WHERE run_id=? AND status IN ('queued','running','waiting_resources')").run(at, id);
-      if (run.status === "failed" && !updated.changes) return;
+      if (run.status === "failed" && !updated.changes && !await transaction.query(operatorFaultSignals).get(id)
+        && !await transaction.query(`${recoverableOperatorFaults} AND unit.run_id=?`).get(...recoverableOperatorFaultParams, id)) return;
       await transaction.query("UPDATE business_runs SET status='cancelled',updated_at=? WHERE id=?").run(at, id);
+      await transaction.query(`UPDATE foreman_outbox SET status='cancelled',business_status='no_change',business_reason='run-cancelled',completed_at=?
+        WHERE status IN ('queued','claimed') AND id IN (${operatorFaultEnvelopes})`).run(at, id);
+      await transaction.query(`UPDATE operator_foreman_signals SET status='cancelled',updated_at=? WHERE id IN (${operatorFaultSignals})`).run(at, id);
+      await transaction.query(`UPDATE action_requests SET status='cancelled',updated_at=? WHERE source='operator_signal' AND source_id IN (${operatorFaultSignals})`).run(at, id);
+      await transaction.query("UPDATE operator_faults SET status='cancelled',updated_at=? WHERE status IN ('open','waiting_human') AND unit_run_id IN (SELECT id FROM unit_runs WHERE run_id=?)").run(at, id);
       await this.updateLinkedImprovements(transaction, run, "failed", at);
       for (const { project_id } of activeProjects) await this.appendUnitActivityChanged(transaction, run.businessSystemId, project_id);
       const event = await this.appendEventWith(transaction, "business.run.cancelled", { runId: id, businessSystemId: run.businessSystemId });
@@ -3140,13 +3220,49 @@ export class AsyncBusinessStore {
     return this.getBusinessRun(id);
   }
 
+  async retryUnitFault(systemId: string, source: OperatorFaultVerification): Promise<BusinessRun | undefined> {
+    return this.atomic(async (db) => {
+      const run = await this.lockBusinessRun(db, source.runId);
+      const row = await db.query("SELECT * FROM business_systems WHERE id=?").get(systemId);
+      const system = row ? this.businessSystemFromRow(row) : undefined;
+      if (!run || !system || businessSystemDisabled(system) || run.trigger === packageAcceptanceTrigger) return;
+      const fault = await db.query<{ unit_id: string }>(operatorFaultVerificationSource)
+        .get(systemId, source.runId, source.unitRunId, source.attempt, source.inboxId);
+      if (!fault) return;
+      const at = this.timestamp();
+      await db.query(retryFaultedUnit).run(at, run.id, source.unitRunId);
+      const unit = await this.getExecutionUnit(db, fault.unit_id);
+      if (unit?.kind === "operator") await this.resetOperatorExecution(db, source.unitRunId, unit);
+      await db.query("UPDATE business_runs SET status='queued',updated_at=? WHERE id=? AND status='failed'").run(at, run.id);
+      await this.businessRunPlan(db, run.id);
+      await db.query("UPDATE async_business_run_plans SET dispatch_allowed=1 WHERE run_id=?").run(run.id);
+      await this.appendEventWith(db, "business.run.retried", { runId: run.id, businessSystemId: run.businessSystemId, unitRunId: source.unitRunId, previousAttempt: source.attempt });
+      return run.status === "failed" ? { ...run, status: "queued", updatedAt: at } : run;
+    });
+  }
+
   private async retryBusinessRunIn(transaction: AsyncStateDatabase, run: BusinessRun): Promise<boolean> {
-    if (run.status !== "failed" && run.status !== "cancelled") return false;
+    if (run.status !== "failed" && run.status !== "cancelled" && run.status !== "running") return false;
     const at = this.timestamp();
     const activeProjects = await transaction.query<{ project_id: string | null }>(runningUnitActivityProjects).all(run.id);
-    const updated = await transaction.query("UPDATE unit_runs SET status='queued',session_id=NULL,outputs='[]',error=NULL,updated_at=? WHERE run_id=? AND status<>'completed'").run(at, run.id);
-    if (!updated.changes) return false;
-    await transaction.query("UPDATE business_runs SET status='queued',updated_at=? WHERE id=?").run(at, run.id);
+    const predicate = run.status === "running" ? `status='waiting_resources' AND error IN (${operatorHarnessWaitClause.sql})`
+      : `status<>'completed' AND NOT (status='waiting_resources' AND EXISTS (
+        SELECT 1 FROM operator_foreman_signals AS wait_signal
+        WHERE wait_signal.unit_run_id=unit_runs.id AND wait_signal.foreman_inbox_id=unit_runs.waiting_foreman_id
+          AND wait_signal.kind='permission_request' AND wait_signal.source='platform' AND wait_signal.required_resource='sandbox-network'
+      ))`;
+    const params = [run.id, ...(run.status === "running" ? operatorHarnessWaitClause.params : [])];
+    const units = await transaction.query<{ id: string; unit_id: string }>(`SELECT id,unit_id FROM unit_runs WHERE run_id=? AND ${predicate}`).all(...params);
+    if (!units.length) return false;
+    await transaction.query(`UPDATE unit_runs SET status='queued',session_id=NULL,outputs='[]',error=NULL,waiting_foreman_id=NULL,accepted_output_contract=NULL,updated_at=?,
+      attempt=attempt+1
+      WHERE run_id=? AND ${predicate}`).run(at, ...params);
+    for (const row of units) {
+      const unit = await this.getExecutionUnit(transaction, row.unit_id);
+      if (unit?.kind === "operator") await this.resetOperatorExecution(transaction, row.id, unit);
+    }
+    await this.retireOperatorFaultEnvelopes(transaction, run.id, at);
+    if (run.status !== "running") await transaction.query("UPDATE business_runs SET status='queued',updated_at=? WHERE id=?").run(at, run.id);
     await this.updateLinkedImprovements(transaction, run, "planned", at);
     await this.businessRunPlan(transaction, run.id);
     await transaction.query("UPDATE async_business_run_plans SET dispatch_allowed=1 WHERE run_id=?").run(run.id);
@@ -3155,7 +3271,12 @@ export class AsyncBusinessStore {
     return true;
   }
 
-  async completeUnitRun(id: string, status: string, outputs: string[] = [], error?: string | OperatorBindingFailure, expectedSessionId?: string, artifacts: readonly AsyncUnitRunArtifact[] = []): Promise<UnitRun | undefined> {
+  private async retireOperatorFaultEnvelopes(db: AsyncStateDatabase, runId: string, at: string): Promise<void> {
+    await db.query(`UPDATE foreman_outbox SET status='cancelled',business_status='no_change',business_reason='operator-attempt-retried',completed_at=?
+      WHERE status='queued' AND id IN (${operatorFaultEnvelopes} AND fault.attempt<unit.attempt)`).run(at, runId);
+  }
+
+  async completeUnitRun(id: string, status: string, outputs: string[] = [], error?: string | OperatorBindingFailure, expectedSessionId?: string, artifacts: readonly AsyncUnitRunArtifact[] = [], expectedAttempt?: number): Promise<UnitRun | undefined> {
     const at = this.timestamp();
     if (!["completed", "failed", "blocked", "waiting_resources", "cancelled"].includes(status)) return undefined;
     const errorCode = typeof error === "object" ? error.reason : error;
@@ -3168,7 +3289,7 @@ export class AsyncBusinessStore {
       const params = [id, ...(expectedSessionId === undefined ? [] : [expectedSessionId])];
       const row = await transaction.query(`SELECT * FROM unit_runs WHERE id=? AND ${claim}`
         + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE")).get(...params) as any;
-      if (!row) return undefined;
+      if (!row || (expectedAttempt !== undefined && Number(row.attempt) !== expectedAttempt)) return undefined;
       const committedOutputs = new Set(outputs);
       if (status === "completed") {
         for (const { fileGrants, conversion, ...draft } of artifacts) {
@@ -3206,8 +3327,100 @@ export class AsyncBusinessStore {
         const terminalEvent = await this.appendEventWith(transaction, `run.${runStatus}`, { ...event, outputs, status: runStatus });
         await this.recordForemanRunResult(transaction, run.id, runStatus, terminalEvent.seq);
       } else await this.appendEventWith(transaction, `run.unit.${status}`, event);
+      if (errorCode && (status === "waiting_resources" || status === "failed" || status === "blocked")) {
+        const execution = await this.getUnitExecution(id, transaction);
+        const unit = execution?.unit ?? await this.getExecutionUnit(transaction, value.unitId);
+        const details = unit && unitFaultDetails(unit, value);
+        if (unit && details) await this.queueOperatorFault(transaction, value, unit, typeof error === "object" ? { ...details, ...error } : details);
+      }
+      if (status === "completed" && artifacts.length && committedOutputs.size) {
+        const execution = await this.getUnitExecution(id, transaction);
+        if (execution?.unit.kind === "machine" || execution?.profile) {
+          const contract = execution.unit.kind === "machine" ? "machine" : operatorFaultContract(execution.unit);
+          if (contract !== undefined) {
+            await transaction.query("UPDATE unit_runs SET accepted_output_contract=? WHERE id=?").run(contract, id);
+            await transaction.query(markOperatorFaultVerification).run(run.id, row.unit_id, contract);
+          }
+        }
+      }
+      if (runStatus === "completed") await this.verifyOperatorFaults(transaction, run.id, at);
       return value;
     });
+  }
+
+  private async queueOperatorFault(db: AsyncStateDatabase, run: UnitRun, unit: BusinessUnit, details: OperatorFaultDetails) {
+    const fault = await db.query<{ details: string; signal_id: string }>(
+      "SELECT details,signal_id FROM operator_faults WHERE unit_run_id=? AND attempt=?",
+    ).get(run.id, run.attempt);
+    const input = operatorFaultSignal(unit, run, fault ? JSON.parse(fault.details) as OperatorFaultDetails : details);
+    const queued = await this.recordOperatorSignalAndWakeIn(db, input, undefined, undefined, fault?.signal_id);
+    const at = this.timestamp();
+    if (!fault) await db.query(
+      "INSERT INTO operator_faults(unit_run_id,attempt,reason,details,status,signal_id,created_at,updated_at) VALUES (?,?,?,?,'open',?,?,?)",
+    ).run(run.id, run.attempt, details.reason, json(details), String(queued.signal.id), at, at);
+  }
+
+  async operatorFaultInbox(unitRunId: string, attempt: number): Promise<string | undefined> {
+    const row = await this.db.query<{ foreman_inbox_id: string }>(`
+      SELECT fault_signal.foreman_inbox_id FROM operator_faults AS fault
+      JOIN unit_runs AS unit ON unit.id=fault.unit_run_id AND unit.attempt=fault.attempt
+      JOIN business_runs AS run ON run.id=unit.run_id
+      JOIN operator_foreman_signals AS fault_signal ON fault_signal.id=fault.signal_id
+      WHERE fault.unit_run_id=? AND fault.attempt=? AND fault.status='open'
+        AND unit.status IN ('waiting_resources','failed','blocked','queued') AND run.status<>'cancelled'
+    `).get(unitRunId, attempt);
+    return row?.foreman_inbox_id;
+  }
+
+  async recoverOperatorFaults(): Promise<void> {
+    const candidates = await this.db.query<{ id: string; run_id: string }>(recoverableOperatorFaults).all(...recoverableOperatorFaultParams);
+    for (const candidate of candidates) await this.atomic(async (db) => {
+      await this.lockBusinessRun(db, candidate.run_id);
+      const row = await db.query(`${recoverableOperatorFaults} AND unit.id=?`).get(...recoverableOperatorFaultParams, candidate.id);
+      if (!row) return;
+      const run = this.unitRunFromRow(row);
+      const binding = await this.getUnitExecution(run.id, db);
+      const unit = binding?.unit ?? await this.getExecutionUnit(db, run.unitId);
+      const details = unit && unitFaultDetails(unit, run);
+      if (!unit || !details) return;
+      if (!binding) delete details.outputContract;
+      await this.queueOperatorFault(db, run, unit, binding?.bindingFailure && binding.bindingFailure.reason === run.error ? { ...details, ...binding.bindingFailure } : details);
+    });
+    const cutoff = new Date(this.clock.now().getTime() - 60_000).toISOString();
+    const unattended = await this.db.query<UnattendedFault>(unattendedFaults).all(cutoff);
+    for (const candidate of unattended) await this.atomic(async (db) => {
+      await this.lockBusinessRun(db, candidate.run_id);
+      const fault = await db.query<UnattendedFault>(`${unattendedFaults} AND fault.signal_id=?`).get(cutoff, candidate.signal_id);
+      if (!fault) return;
+      const unit = await this.getExecutionUnit(db, fault.unit_id);
+      if (!unit) return;
+      const grant = unit.profileId ? (await this.getPlatformRecord(operatorCredentialKey(unit.profileId), db))?.value : undefined;
+      const digest = followupEvidence(unit, await this.listHarnessProfiles(db), grant, fault.last_card_change);
+      if (await db.query("SELECT 1 FROM operator_fault_followups WHERE signal_id=? AND evidence_digest=?").get(fault.signal_id, digest)) return;
+      const at = this.timestamp();
+      await db.query("INSERT INTO operator_fault_followups(signal_id,evidence_digest,created_at) VALUES (?,?,?)").run(fault.signal_id, digest, at);
+      const row = await db.query("SELECT * FROM unit_runs WHERE id=?").get(fault.unit_run_id);
+      const input = operatorFaultSignal(unit, this.unitRunFromRow(row), JSON.parse(fault.details));
+      await this.recordOperatorSignalAndWakeIn(db, input, undefined, undefined, fault.signal_id, fault.inbox_id);
+      await db.query("UPDATE operator_faults SET status='open',updated_at=? WHERE signal_id=?").run(at, fault.signal_id);
+      await db.query("UPDATE action_requests SET status='open',updated_at=? WHERE id=?").run(at, `action:${fault.signal_id}`);
+    });
+  }
+
+  private async verifyOperatorFaults(db: AsyncStateDatabase, runId: string, at: string): Promise<void> {
+    type Fault = { unit_run_id: string; attempt: number; signal_id: string };
+    const faults = [
+      ...(await db.query<Fault & { details: string; accepted_output_contract: string }>(verifiedOperatorFaults).all(runId)).filter(hasMatchingOperatorFaultContract),
+      ...await db.query<Fault>(linkedVerifiedOperatorFaults).all(runId),
+    ];
+    for (const fault of faults) {
+      const closed = await db.query("UPDATE operator_faults SET status='resolved',updated_at=? WHERE unit_run_id=? AND attempt=? AND status IN ('open','waiting_human')")
+        .run(at, fault.unit_run_id, fault.attempt);
+      if (!closed.changes) continue;
+      await db.query(verifiedFaultEnvelope).run(fault.signal_id);
+      await db.query("UPDATE operator_foreman_signals SET status='resolved',updated_at=? WHERE id=?").run(at, fault.signal_id);
+      await this.recordActionReceiptIn(db, `action:${fault.signal_id}`, "returned", { runId, unitRunId: fault.unit_run_id }, "operator-fault-verified", at);
+    }
   }
 
   async failForemanMessage(id: string, reason: string, claimToken?: string, recoverable = false): Promise<ForemanEnvelope | undefined> {
@@ -3250,7 +3463,10 @@ export class AsyncBusinessStore {
   }
 
   async recordOperatorSignalAndWake(input: Record<string, unknown>, expectedSessionId?: string, pauseReason?: string): Promise<{ signal: Record<string, unknown>; envelope?: ForemanEnvelope; duplicate: boolean }> {
-    return this.atomic(async (transaction) => {
+    return this.atomic(async (transaction) => this.recordOperatorSignalAndWakeIn(transaction, input, expectedSessionId, pauseReason));
+  }
+
+  private async recordOperatorSignalAndWakeIn(transaction: AsyncStateDatabase, input: Record<string, unknown>, expectedSessionId?: string, pauseReason?: string, faultSignalId?: string, previousInboxId?: string): Promise<{ signal: Record<string, unknown>; envelope?: ForemanEnvelope; duplicate: boolean }> {
       const runId = String(input.runId ?? input.run_id ?? "");
       const unitRunId = String(input.unitRunId ?? input.unit_run_id ?? "");
       const kind = String(input.kind ?? "question");
@@ -3276,8 +3492,20 @@ export class AsyncBusinessStore {
         };
       }
       const existing = await transaction.query("SELECT * FROM operator_foreman_signals WHERE dedupe_key IN (?,?) ORDER BY updated_at DESC,id DESC LIMIT 1").get(dedupeKey, identity) as any;
+      let repairSignal = false;
       if (existing) {
-        if (existing.status === "resolved" && kind !== "permission_request") {
+        if (faultSignalId === existing.id) {
+          const row = await transaction.query("SELECT envelope.* FROM foreman_outbox AS envelope JOIN business_talk_messages AS message ON message.id=envelope.message_id WHERE envelope.id=?")
+            .get(existing.foreman_inbox_id);
+          const signal = this.operatorSignalRow(existing);
+          if (row && existing.foreman_inbox_id !== previousInboxId) {
+            const envelope = this.envelopeFromRow(row);
+            await this.ensureActionForSignal(transaction, signal, envelope.id, this.timestamp());
+            return { signal, envelope, duplicate: true };
+          }
+          if (existing.foreman_inbox_id) await transaction.query("UPDATE foreman_outbox SET status='failed' WHERE id=? AND status='queued'").run(existing.foreman_inbox_id);
+          repairSignal = true;
+        } else if (existing.status === "resolved" && kind !== "permission_request") {
           const at = this.timestamp();
           await transaction.query("UPDATE operator_foreman_signals SET dedupe_key=?,updated_at=? WHERE id=?").run(this.uuid(), at, existing.id);
         } else {
@@ -3288,7 +3516,7 @@ export class AsyncBusinessStore {
         }
       }
       const value = {
-        id: typeof input.id === "string" ? input.id : this.uuid(), runId, unitRunId,
+        id: faultSignalId ?? (typeof input.id === "string" ? input.id : this.uuid()), runId, unitRunId,
         unitId: String(input.unitId ?? input.unit_id ?? ""), businessSystemId: String(input.businessSystemId ?? input.business_system_id ?? ""),
         projectId: typeof (input.projectId ?? input.project_id) === "string" ? String(input.projectId ?? input.project_id) : undefined,
         kind, severity: String(input.severity ?? "blocking"), summary: String(input.summary ?? ""),
@@ -3298,7 +3526,7 @@ export class AsyncBusinessStore {
         refs: Array.isArray(input.refs) ? input.refs.filter((item): item is string => typeof item === "string") : [], source: String(input.source ?? "harness"), requiresAction: input.requiresAction !== false && input.requires_action !== false,
         dedupeKey, status: "queued", createdAt: this.timestamp(), updatedAt: this.timestamp(),
       };
-      await transaction.query("INSERT INTO operator_foreman_signals(id,run_id,unit_run_id,unit_id,business_system_id,project_id,kind,severity,summary,detail,required_resource,requested_action,permission_request,refs,source,requires_action,dedupe_key,status,foreman_inbox_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+      if (!repairSignal) await transaction.query("INSERT INTO operator_foreman_signals(id,run_id,unit_run_id,unit_id,business_system_id,project_id,kind,severity,summary,detail,required_resource,requested_action,permission_request,refs,source,requires_action,dedupe_key,status,foreman_inbox_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
         .run(value.id, value.runId, value.unitRunId, value.unitId, value.businessSystemId, value.projectId ?? null, value.kind, value.severity, value.summary, value.detail ?? null, value.requiredResource ?? null, value.requestedAction ?? null, normalizedPermissionRequest ? json(normalizedPermissionRequest) : null, json(value.refs), value.source, value.requiresAction ? 1 : 0, value.dedupeKey, value.status, null, value.createdAt, value.updatedAt);
       if (!value.requiresAction) {
         await this.appendEventWith(transaction, "operator.signal.created", value);
@@ -3312,13 +3540,13 @@ export class AsyncBusinessStore {
       message.metadata = { ...message.metadata, inbox_id: envelope.id };
       await transaction.query("UPDATE business_talk_messages SET metadata=? WHERE id=?").run(json(message.metadata), message.id);
       await transaction.query("UPDATE operator_foreman_signals SET foreman_inbox_id=?,updated_at=? WHERE id=?").run(envelope.id, value.updatedAt, value.id);
-       await this.ensureActionForSignal(transaction, value, envelope.id, value.updatedAt);
+      await this.ensureActionForSignal(transaction, value, envelope.id, value.updatedAt);
+      if (faultSignalId) await transaction.query("UPDATE action_requests SET foreman_inbox_id=? WHERE id=?").run(envelope.id, `action:${faultSignalId}`);
       await pause?.(envelope.id);
-      await this.appendEventWith(transaction, "operator.signal.created", { ...value, foremanInboxId: envelope.id });
+      await this.appendEventWith(transaction, faultSignalId ? "operator.signal.recovered" : "operator.signal.created", { ...value, foremanInboxId: envelope.id });
       await this.appendEventWith(transaction, "talk.message.created", message);
       await this.appendEventWith(transaction, "foreman.message.queued", envelope);
       return { signal: { ...value, foremanInboxId: envelope.id }, envelope, duplicate: false };
-    });
   }
 
   private operatorSignalRow(row: any): Record<string, unknown> {
@@ -3377,8 +3605,20 @@ export class AsyncBusinessStore {
   }
 
   private async recordActionReceiptIn(transaction: AsyncStateDatabase, actionId: string, outcome: ActionReceiptOutcome, result: Record<string, unknown> = {}, reason?: string, at = this.timestamp()): Promise<ActionReceipt | undefined> {
-    const action = await transaction.query("SELECT id,correlation_id FROM action_requests WHERE id=?").get(actionId) as { id: string; correlation_id?: string } | undefined;
+    const action = await transaction.query<{ id: string; correlation_id?: string; source_id: string; fault_status: string | null }>(
+      "SELECT action.id,action.correlation_id,action.source_id,fault.status AS fault_status FROM action_requests AS action LEFT JOIN operator_faults AS fault ON fault.signal_id=action.source_id WHERE action.id=?",
+    ).get(actionId);
     if (!action) return undefined;
+    if (action.fault_status && reason !== "operator-fault-verified") {
+      if (action.fault_status === "resolved" || action.fault_status === "cancelled") {
+        const existing = await transaction.query("SELECT * FROM action_receipts WHERE action_id=?").get(actionId);
+        return existing ? this.actionReceiptFromRow(existing) : undefined;
+      }
+      // A finished mailbox call is evidence of an action. Only a live human request transfers ownership.
+      const pendingHuman = await transaction.query("SELECT card.id FROM human_action_cards card JOIN operator_foreman_signals fault_signal ON fault_signal.id=? WHERE card.status IN ('open','claimed') AND card.source_ref IN (fault_signal.id,fault_signal.foreman_inbox_id) LIMIT 1").get(action.source_id);
+      action.fault_status = pendingHuman ? "waiting_human" : "open";
+      await transaction.query("UPDATE operator_faults SET status=?,updated_at=? WHERE signal_id=?").run(action.fault_status, at, action.source_id);
+    }
     const receiptId = `receipt:${actionId}`;
     const existing = await transaction.query("SELECT id FROM action_receipts WHERE action_id=?").get(actionId);
     if (existing) {
@@ -3386,7 +3626,9 @@ export class AsyncBusinessStore {
     } else {
       await transaction.query("INSERT INTO action_receipts(id,correlation_id,action_id,outcome,result,reason,created_at) VALUES (?,?,?,?,?,?,?)").run(receiptId, action.correlation_id ?? `corr:${actionId}`, actionId, outcome, json(result), reason ?? null, at);
     }
-    const status: ActionRequestStatus = outcome === "applied" ? "applied" : outcome === "returned" ? "resolved" : outcome === "no_change" ? "waiting_human" : "failed";
+    const status: ActionRequestStatus = action.fault_status && reason !== "operator-fault-verified"
+      ? action.fault_status === "waiting_human" ? "waiting_human" : "open"
+      : outcome === "applied" ? "applied" : outcome === "returned" ? "resolved" : outcome === "no_change" ? "waiting_human" : "failed";
     await transaction.query("UPDATE action_requests SET status=?,updated_at=? WHERE id=?").run(status, at, actionId);
     return this.actionReceiptFromRow(await transaction.query("SELECT * FROM action_receipts WHERE action_id=?").get(actionId));
   }
@@ -3793,7 +4035,8 @@ export class AsyncBusinessStore {
   }
 
   async listHarnessProfiles(db = this.db): Promise<AsyncHarnessProfile[]> {
-    const rows = await db.query("SELECT * FROM async_harness_profiles ORDER BY role,runtime,id").all();
+    const active = (await this.getPlatformRecord(activeForemanProfileKey, db))?.value.id;
+    const rows = await db.query("SELECT * FROM async_harness_profiles ORDER BY role,CASE WHEN id=? THEN 0 ELSE 1 END,runtime,id").all(active ?? null);
     return rows.map((row: any) => {
       const settings = parseJson(row.settings);
       settings.thinking_effort = savedThinkingEffort(row, settings.thinking_effort) ?? null;
@@ -3811,13 +4054,19 @@ export class AsyncBusinessStore {
     return row?.secret_ref || undefined;
   }
 
-  async saveHarnessProfile(input: Record<string, unknown>): Promise<Record<string, unknown>> {
+  async getHarnessProfileCredentialBinding(id: string) {
+    return this.db.query<{ id: string; role: string; runtime: string; model: string; interface_type: string; base_url: string; secret_ref: string | null }>(
+      "SELECT id,role,runtime,model,interface_type,base_url,secret_ref FROM async_harness_profiles WHERE id=? AND role='foreman'",
+    ).get(id);
+  }
+
+  async saveHarnessProfile(input: Record<string, unknown>, db = this.db): Promise<Record<string, unknown>> {
     const runtime = String(input.runtime);
     const role = String(input.role);
     const id = typeof input.id === "string" ? input.id : `${role}:${runtime}`;
     const updatedAt = this.timestamp();
-    const existing = await this.db.query<{ settings?: string; secret_ref?: string; interface_type?: string; image_origin?: string; image?: string | null }>("SELECT settings,secret_ref,interface_type,image_origin,image FROM async_harness_profiles WHERE id=?").get(id);
-    const secretRef = typeof input.secret_ref === "string" ? input.secret_ref : existing?.secret_ref ?? null;
+    const existing = await db.query<{ settings?: string; secret_ref?: string; interface_type?: string; image_origin?: string; image?: string | null }>("SELECT settings,secret_ref,interface_type,image_origin,image FROM async_harness_profiles WHERE id=?").get(id);
+    const secretRef = input.secret_ref === null ? null : typeof input.secret_ref === "string" ? input.secret_ref : existing?.secret_ref ?? null;
     const prior = existing?.settings ? parseJson(existing.settings) : {};
     const settings = { ...input, thinking_effort: savedThinkingEffort(input, input.thinking_effort === undefined ? prior.thinking_effort : input.thinking_effort) ?? null } as Record<string, unknown>;
     delete settings.runtime; delete settings.role; delete settings.interface_type; delete settings.base_url; delete settings.model; delete settings.mode; delete settings.execution_mode; delete settings.image; delete settings.network; delete settings.secret_ref; delete settings.api_key; delete settings.api_key_profile_id;
@@ -3835,9 +4084,9 @@ export class AsyncBusinessStore {
       : input.image_origin === "managed" || input.image_origin === "pinned" ? input.image_origin
       : image === existing?.image ? existing?.image_origin ?? null : null;
     const columns = ["id", "runtime", "role", "interface_type", "base_url", "model", "mode", "execution_mode", "image", "image_origin", "network", "secret_ref", "settings", "updated_at"];
-    await this.db.query(upsert(this.dbDialect, "async_harness_profiles", columns, ["id"], columns.slice(1)))
+    await db.query(upsert(this.dbDialect, "async_harness_profiles", columns, ["id"], columns.slice(1)))
       .run(id, runtime, role, interfaceType, String(input.base_url ?? ""), String(input.model ?? ""), String(input.mode ?? "session"), typeof input.execution_mode === "string" ? input.execution_mode : null, image, imageOrigin, typeof input.network === "string" ? input.network : null, secretRef, json(settings), updatedAt);
-    return (await this.listHarnessProfiles()).find((profile) => profile.id === id) ?? { id, runtime, role, updated_at: updatedAt };
+    return (await this.listHarnessProfiles(db)).find((profile) => profile.id === id) ?? { id, runtime, role, updated_at: updatedAt };
   }
 
   async replaceManagedHarnessImage(profile: AsyncHarnessProfile, image: string): Promise<boolean> {
@@ -4028,9 +4277,9 @@ export class AsyncBusinessStore {
     return rows.map((row: any) => ({ id: row.id, seq: Number(row.seq), type: row.type, data: JSON.parse(row.data), createdAt: row.created_at }));
   }
 
-  async getPlatformRecord(key: string): Promise<{ value: Record<string, unknown>; updatedAt: string } | undefined> {
+  async getPlatformRecord(key: string, db = this.db): Promise<{ value: Record<string, unknown>; updatedAt: string } | undefined> {
     const kCol = this.dbDialect === "mysql" ? "`key`" : "key";
-    const row = await this.db.query<{ value: string; updated_at: string }>(`SELECT value, updated_at FROM platform_kv WHERE ${kCol}=?`).get(key);
+    const row = await db.query<{ value: string; updated_at: string }>(`SELECT value, updated_at FROM platform_kv WHERE ${kCol}=?`).get(key);
     if (!row) return undefined;
     return { value: parseJson(row.value), updatedAt: row.updated_at };
   }

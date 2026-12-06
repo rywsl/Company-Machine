@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { generateKeyPairSync } from "node:crypto";
 import { cpSync, mkdtempSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -13,6 +14,40 @@ import { LocalBlobProvider } from "../src/providers";
 import { AsyncProviderStateDatabase } from "../src/state-database";
 import { BunSqliteStateProvider } from "../src/storage-bun-sql";
 import type { ContainerProvider, SandboxSpec } from "../runtime/podman";
+import { adoptConstitution, initializeConstitutionAuthority, readConstitutionAuthority } from "../src/constitution-authority";
+import { validateConstitutionMrl } from "../src/mrl-governance-api";
+
+test("async Registry run admission uses signed constitution while frozen runs keep their rules", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-signed-policy-"));
+  const database = AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" }));
+  const store = await AsyncBusinessStore.open(database);
+  const blob = new LocalBlobProvider(join(root, "cas"));
+  const kernel = await AsyncBusinessKernel.open({ store, blob, root, provider: new LocalProvider({}) });
+  const previousAuthority = process.env.MAO_CONSTITUTION_AUTHORITY_DIR;
+  try {
+    const registry = join(root, "registry");
+    cpSync(resolve("tests/fixtures/registry-m2"), registry, { recursive: true });
+    const authority = join(root, "authority");
+    const { publicKey, privateKey } = generateKeyPairSync("ed25519", {
+      publicKeyEncoding: { type: "spki", format: "pem" }, privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    });
+    const initial = initializeConstitutionAuthority(authority, publicKey);
+    process.env.MAO_CONSTITUTION_AUTHORITY_DIR = authority;
+    const source = readConstitutionAuthority(authority).source;
+    const system = await store.createBusinessSystem({ name: "Signed policy admission" });
+    const configured = { ...system, metadata: { kernel: { registry_root: registry, line: "note-two@1" } } };
+    const pinned = await kernel.pin(configured);
+    const next = `${source}\ndiag("E-INVARIANT", "test", "Signed policy rejection").\n`;
+    adoptConstitution(authority, privateKey, "proposal-block", initial.version, initial.digest, next, validateConstitutionMrl(next).digest);
+    await expect(kernel.pin(configured)).rejects.toMatchObject({ code: "REGISTRY_INVALID" });
+    expect(await kernel.snapshots.withSnapshot(String(pinned?.epoch), async snapshot => snapshot.result.registry.constitution[0].source)).toBe(source);
+  } finally {
+    if (previousAuthority === undefined) delete process.env.MAO_CONSTITUTION_AUTHORITY_DIR; else process.env.MAO_CONSTITUTION_AUTHORITY_DIR = previousAuthority;
+    await kernel.close();
+    await database.close();
+    await rm(root, { recursive: true, force: true, maxRetries: 4, retryDelay: 80 });
+  }
+});
 
 test("two Registry recovery workers can advance the same scheduled Run", { timeout: 15_000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-async-kernel-replica-"));

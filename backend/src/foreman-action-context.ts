@@ -47,7 +47,7 @@ function referenceId(value: unknown): string | undefined {
 }
 
 function selectWaits(scope: ForemanActionScope) {
-  const predicates = ["run.business_system_id=?", "unit.status='waiting_resources'"];
+  const predicates = ["run.business_system_id=?", "unit.status IN ('waiting_resources','blocked','failed')"];
   const params: unknown[] = [scope.systemId ?? null];
   if (scope.projectId) {
     predicates.push("binding.project_id=?");

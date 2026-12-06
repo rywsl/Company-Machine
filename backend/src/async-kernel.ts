@@ -17,6 +17,7 @@ import { AsyncJobCache } from "./legacy/async-cache";
 import { AsyncLineRunner } from "./legacy/async-line-runner";
 import { AsyncReceiptRepository } from "./legacy/async-receipts";
 import { AsyncRegistrySnapshots } from "./legacy/async-registry-snapshots";
+import { readConfiguredConstitutionAuthority } from "./constitution-authority";
 import { AsyncRegistryTriggers } from "./legacy/async-registry-triggers";
 import { AsyncJobRepository } from "./legacy/async-repositories";
 import { AsyncRunRepository } from "./legacy/async-runs";
@@ -207,18 +208,19 @@ export class AsyncBusinessKernel {
       return { plan, inputs };
     };
     const governed = readGovernedRegistry(this.options.root);
-    if (governed?.registry !== registry) return { ...pick(await snapshots.capture(registry)), route: undefined };
+    const authority = readConfiguredConstitutionAuthority();
+    if (governed?.registry !== registry) return { ...pick(await snapshots.capture(registry, undefined, authority)), route: undefined };
     const route = await readRegistryRunRoute(db);
     const { active, candidate, canaryPercent } = route;
     if (!active) throw new FactoryError("EPOCH_UNSET", "没有已激活的 Registry epoch");
-    const activeSnapshot = await snapshots.readFrozen(active) ?? await snapshots.capture(registry, active);
+    const activeSnapshot = (authority ? undefined : await snapshots.readFrozen(active)) ?? await snapshots.capture(registry, active, authority);
     if (!candidate || canaryPercent === null) return { ...pick(activeSnapshot), route };
     const lineKey = activeSnapshot.key("Line", line);
     if (Object.hasOwn(activeSnapshot.docs, lineKey)) {
       const selected = pick(activeSnapshot);
       if (canaryBucket(`${lineKey}:${canonicalJson(selected.inputs)}`) >= canaryPercent) return { ...selected, route };
     }
-    const candidateSnapshot = await snapshots.readFrozen(candidate) ?? await snapshots.capture(registry, candidate);
+    const candidateSnapshot = (authority ? undefined : await snapshots.readFrozen(candidate)) ?? await snapshots.capture(registry, candidate, authority);
     return { ...pick(Object.hasOwn(candidateSnapshot.docs, lineKey) ? candidateSnapshot : activeSnapshot), route };
   }
 
@@ -374,7 +376,7 @@ export class AsyncBusinessKernel {
     if (governed && (await asyncTableColumns(db, "epoch_pointers")).size) {
       const pointer = await db.query<{ commit: string }>('SELECT "commit" FROM epoch_pointers WHERE name=?').get("active");
       if (pointer?.commit) {
-        const snapshot = await this.snapshots.capture(governed.registry, pointer.commit);
+        const snapshot = await this.snapshots.capture(governed.registry, pointer.commit, readConfiguredConstitutionAuthority());
         await this.triggers.tick(snapshot, await schedulerConfig(this.options.root));
         if (await this.runtimeReady()) await this.snapshots.withSnapshot(snapshot.epoch, (frozen) => this.stationRunner().reconcileInstances(frozen));
       }

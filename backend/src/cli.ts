@@ -1,4 +1,6 @@
 import { readFileSync, statSync } from "node:fs";
+import { enrollRegisteredRelease, launchRegisteredRelease, runMaintenance } from "./factory-maintenance";
+import { request as maintenanceRequest } from "./legacy/factoryctl";
 import { basename, dirname, join, resolve } from "node:path";
 import { createApp, startServer, validateDag } from "./server";
 import { startAsyncServer } from "./async-server";
@@ -29,6 +31,7 @@ import { createPlatformBackup, restorePlatformBackup, verifyPlatformBackup } fro
 import { archiveCliUsage, parseArchiveCliFlags, runArchiveCli, withArchiveStore } from "./archive-cli";
 import { prepareArchiveDocument, installWithArchiveResources, withArchiveCuts } from "./archive-workflow";
 import { scopeArchiveLinks } from "./archive-continuity";
+import { managementCapabilities, managementCapabilityDocument } from "./management-capabilities";
 export { CliUsageError } from "./station-cli";
 
 const redactText = (text: string) => text.replace(/(api[_-]?key|secret|token|password|authorization|cookie)\s*[:=]\s*\S+/gi, (match) => `${match.split(/[:=]/, 1)[0]}=[REDACTED]`);
@@ -43,6 +46,7 @@ function values(args: string[], name: string): string[] {
 }
 
 export function usage(scope?: string): string {
+  if (scope === "management") return "factory management discover [--prefix PREFIX]\nfactory management help OP";
   if (scope && isStationScope(scope)) return stationUsage(scope);
   if (scope === "archive") return archiveCliUsage;
   if (scope === "project") return `factory project commands\n  register (--repo URL | --requirements TEXT) [--name NAME] [--system ID]\n  intake --name NAME [--repo URL | --folder PATH | --file PATH | --file-ref REF]\n  fetch PROJECT SHA256 --output PATH\n  secret request PROJECT --name KEY --purpose PURPOSE`;
@@ -232,6 +236,39 @@ function runRegistryCli(args: string[]): number {
 
 async function runCommand(argv: string[]): Promise<number> {
   const [command, ...args] = argv;
+  if (command === "management") {
+    const [action, value, prefix] = args;
+    if (!action || action === "--help" || (action === "help" && args.length === 1)) {
+      console.log(usage("management"));
+      return 0;
+    }
+    if (action === "discover" && (args.length === 1 || (args.length === 3 && value === "--prefix" && prefix))) {
+      console.log(JSON.stringify(managementCapabilityDocument({ prefix }), null, 2));
+      return 0;
+    }
+    if (action === "help" && args.length === 2 && managementCapabilities.has(value)) {
+      console.log(JSON.stringify(managementCapabilityDocument({ op: value }), null, 2));
+      return 0;
+    }
+    throw new CliUsageError(usage("management"));
+  }
+  if (command === "maintenance") {
+    const directory = process.env.MAO_MAINTENANCE_DIR;
+    if (!directory) throw new CliUsageError("MAO_MAINTENANCE_DIR is required");
+    if (args.length === 1 && args[0] === "serve") { await runMaintenance(directory); return 0; }
+    if (args.length === 1 && args[0] === "enroll") { console.log(JSON.stringify(await enrollRegisteredRelease(directory))); return 0; }
+    if (args.length === 1 && args[0] === "launch") return launchRegisteredRelease(directory);
+    const launch = args[0] === "release" || args[0] === "rollback";
+    if (!["resources", "jobs", "repair", "releases", "release", "rollback"].includes(args[0])
+        || args.length !== (launch ? 4 : args[0] === "repair" ? 3 : 1)) {
+      throw new CliUsageError("factory maintenance enroll|serve|launch|resources|jobs|repair RESOURCE REQUEST_ID|releases|release REVISION EXPECTED REQUEST_ID|rollback REVISION EXPECTED REQUEST_ID");
+    }
+    const argumentsByOperation = launch ? { revision: args[1], expected: args[2], requestId: args[3] }
+      : args[0] === "repair" ? { resource: args[1], requestId: args[2] } : {};
+    const result = await maintenanceRequest("maintenance." + args[0], argumentsByOperation, { ctl: directory, timeoutMs: 15000 });
+    console.log(JSON.stringify(result));
+    return result.ok ? 0 : 1;
+  }
   if (command === "archive") return runArchiveCli(args, validateDag, importBusinessPackage, (value) => console.log(value));
   if (command === "platform") return runPlatformBackupCli(args);
   if (command === "storage") return runStorageCommand(args);

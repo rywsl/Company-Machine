@@ -35,6 +35,57 @@ async function askMailbox(root: string, index: number, op: string, args: Record<
 }
 
 for (const mode of ["sync", "async"] as const) {
+  test(`${mode} Foreman switches to a verified candidate and retains its active profile on failure`, async () => {
+    const root = mkdtempSync(join(tmpdir(), "mao-foreman-self-switch-"));
+    const replies: MailboxReply[] = [];
+    const candidateModels: string[] = [];
+    const spawn: OfficialSpawn = async (argv, options) => {
+      if (!options.foremanMailbox) {
+        const model = argv[argv.indexOf("--model") + 1];
+        candidateModels.push(model);
+        const text = model === "verified-candidate" ? "MAO-OK" : "invalid verification response";
+        expect(options.projectSources).toBeUndefined();
+        return fakeProcess([
+          JSON.stringify({ type: "item.completed", item: { type: "agent_message", text } }),
+          JSON.stringify({ type: "turn.completed" }),
+        ]);
+      }
+      const configure = (index: number, model: string) => askMailbox(options.foremanMailbox!, index, "platform.harness.configure",
+        { role: "foreman", runtime: "codex", model, executionMode: "native_host" });
+      replies.push(await configure(1, "rejected-candidate"), await configure(2, "verified-candidate"));
+      return fakeProcess([JSON.stringify({ type: "result", result: "Candidate evaluated" })]);
+    };
+    const sync = mode === "sync" ? createApp({ dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root, dispatchWork: false,
+      runtime: { health: async () => ({ available: true, platform: "linux", executable: "fixture", machine: null, rootless: null }) },
+      foreman: { spawn } }) : undefined;
+    const asynchronous = mode === "async" ? createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" },
+      ensureRuntime: async () => {}, spawn }) : undefined;
+    try {
+      const store = sync?.store ?? await asynchronous!.store;
+      await store.saveHarnessProfile({ role: "foreman", runtime: "claude-code", model: "existing",
+        mode: "resident", baseUrl: "", image: "registry.example/foreman@sha256:" + "a".repeat(64) });
+      const { envelope } = await store.enqueueForemanTalk({ body: "Verify your replacement before switching" });
+      if (sync) await sync.foreman.dispatch(envelope.id);
+      else {
+        await asynchronous!.recoverQueuedWork();
+        for (let attempt = 0; attempt < 100 && (await store.getForemanMessage(envelope.id))?.status !== "done"; attempt++) {
+          await new Promise((done) => setTimeout(done, 20));
+        }
+      }
+      expect(candidateModels).toEqual(["rejected-candidate", "verified-candidate"]);
+      expect(replies.map(({ ok }) => ok)).toEqual([false, true]);
+      expect((await store.listHarnessProfiles()).find(({ role }) => role === "foreman")).toMatchObject({
+        runtime: "codex", model: "verified-candidate", verification: { state: "verified" },
+      });
+    } finally {
+      await sync?.shutdown();
+      await asynchronous?.shutdown();
+      await rm(root, { recursive: true, force: true, maxRetries: 3 });
+    }
+  });
+}
+
+for (const mode of ["sync", "async"] as const) {
   test(`${mode} Foreman can create and run a developer Operator without project access`, async () => {
     const root = mkdtempSync(join(tmpdir(), "mao-foreman-developer-"));
     let systemId: string;

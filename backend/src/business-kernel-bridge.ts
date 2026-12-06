@@ -7,6 +7,7 @@ import type { Run } from "./legacy/runs";
 import { Runner } from "./legacy/runner";
 import { ServiceGateway } from "./legacy/service-gateway";
 import { loadSnapshot, RegistrySnapshotStore, type Snapshot } from "./legacy/snapshot";
+import { readConfiguredConstitutionAuthority } from "./constitution-authority";
 
 export type BusinessKernelBinding = {
   registryRoot: string;
@@ -85,7 +86,7 @@ function kernelFromSnapshot(configured: BusinessKernelBinding, snapshot: Snapsho
 export async function loadBusinessKernel(system: BusinessSystem): Promise<BusinessKernelSnapshot | undefined> {
   const configured = businessKernelBinding(system);
   if (!configured) return undefined;
-  return kernelFromSnapshot(configured, await loadSnapshot(configured.registryRoot));
+  return kernelFromSnapshot(configured, await loadSnapshot(configured.registryRoot, undefined, readConfiguredConstitutionAuthority()));
 }
 
 /** Persist and recover the exact Registry snapshot selected for a BusinessRun. */

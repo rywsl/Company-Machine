@@ -318,3 +318,23 @@ bun run build:web
 同步 Legacy provider 的 SQL 模板在参数绑定前完成方言转换，避免 MySQL 规则修改 JSON 和长文本参数。MySQL 索引文本列由固定 allowlist 转为 `VARCHAR(128)`，业务 JSON、计划和回执字段保留为 `LONGTEXT`。长 Sink 幂等键通过 `idempotency_digest` 建立唯一索引，并保留完整键值进行精确校验。
 
 同步与异步业务转换都保存 `identity_digest`。摘要包含业务系统、转换类型、摘要文本和输入输出引用，迁移会先按完整字段去重，再建立唯一边界。Legacy 资产读取在远程 SQL provider 上使用元数据查询和 `(created_at,id)` 游标，SQLite 的 `rowid` 只存在于本地兼容路径。
+
+## 11. 工位故障与业务验证
+
+同步和异步控制面为每个工位运行保存从 1 开始的执行尝试编号。显式业务重试采用新的编号并按当前配置绑定 Harness。失联接管沿用原尝试及其执行快照。已完成工位的产物继续供后续工位使用。
+
+Harness 绑定、执行环境、运行租约、工位失败和产物验收故障进入可恢复的厂长邮箱。工位状态、故障记录及通知在同一事务中提交。同一执行尝试内的重复报告共用故障及动作，所依赖的工位失败由源工位发出通知。恢复按当前未解决的工位状态补建缺少的通知，取消运行时关闭未处理的通知和动作。已有权限、密钥和业务资源申请沿用各自的回执流程。
+
+厂长用 `business.run.show` 读取尝试、派发证据及动作回执，随后可以在当前故障轮次用 `business.run.retry` 重试原工位。也可以在同一生产单元用 `business.run` 创建显式关联原运行、工位和尝试的 debug 验证运行。验证运行须涵盖同一工位和产物契约。原运行重试通过产物验收并完成后，或关联的 debug 运行取得同等业务证据并完成后，动作回执才记录故障已验证。配置保存与无业务变化的厂长回执使故障继续等待验证。
+
+故障轮结束一分钟后，恢复扫描复查当前执行尝试。若工位仍阻塞，且没有进行中的关联验证或待办人工卡，扫描为同一故障建立跟进轮并保留原对话。相同工位绑定、候选配置、凭据委派、产物契约和人工处理记录只触发一次跟进。用户取消、业务停用和已通过业务验收的运行均退出扫描。
+
+厂长通过邮箱变更自身 Harness 时，先在独立工作区使用官方 Harness 连通性验证运行候选配置。验证只接受指定的纯文本回执。验证通过并确认活跃配置仍为发起该轮的配置后，保存候选并将其设为后续轮次的活跃 profile。候选验证失败时继续使用原配置及已领取轮次的会话。
+
+## 12. 宿主候选发布和回滚
+
+宿主管理员在独立、受访问控制的目录部署维护程序、`resources.json`、SQLite 日志和宪法账本，将目录位置配置为 `MAO_MAINTENANCE_DIR`。登记的服务由宿主管理器调用 `factory maintenance launch`，维护循环运行 `factory maintenance serve`。服务进程对维护日志、产物清单和发布槽只有读取权限。维护进程的服务管理权限限定到登记服务。
+
+`resources.json` 的 `resources` 按名称登记 `manager`、`service` 和 HTTP `probes`。可选的 `release` 关联其中的 `resource`，配置独立绝对路径 `repository`、`slots`、`inventory`、`checkpoints`、`factoryRoot`、`authority`，以及宿主可信的 `git` 和 `podman`。由独立 CI 更新登记来源库中的 `sourceRef`。可选的 `approvals` 指向独立 CI 保存授权或拒绝结果的目录。配置已安装的 rootless Podman 验证镜像 `image`，使用 SHA-256 摘要。验证镜像需含 Bun、Git、tar 及 `/opt/mao-release-cache` 中的锁定依赖。由宿主或独立 CI 将初始构建放入发布槽，按 `REVISION.json` 写入经过验证的构建清单，含完整 Git `revision`、`directory`、`checkpoint`、摘要 `files`、`verified` 与 `rollbackCompatible`。将对应 Git 提交配置为 `initial`。
+
+厂长使用 `factory maintenance release REVISION EXPECTED REQUEST_ID` 申请发布。宿主核对完整 SHA 与登记来源的提交，或核对独立 CI 写入的 `approvals/REVISION.json`。独立 CI 的拒绝记录会阻止发布。验证容器禁网，仅接收提交归档及一次性产物目录，运行 `bun run verify:bun`、控制面和前端构建。宿主为当前 SQLite 工厂生成恢复点，在独立目录验证实际恢复，再封存产物摘要和发布验证记录。配置 `revisionProbe`、`readinessProbe` 与 `businessProbe` 为登记的回环地址，并配置业务 JSON 字段 `businessField` 与预期字符串 `businessValue`。切换后核对 `buildRevision`、已签宪法版本下限、就绪状态和业务响应，失败则启动上一版本并重新探测。显式回滚使用 `factory maintenance rollback REVISION EXPECTED REQUEST_ID`，仅接受上一发布槽。

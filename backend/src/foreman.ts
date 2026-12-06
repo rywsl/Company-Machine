@@ -7,7 +7,7 @@ import { projectSourceFacts } from "./project-sources";
 import { adoptForemanCheckouts, verifyForemanProjectSources, type PrepareProjectSources, type PreparedProjectSources } from "./project-source-mounts";
 import { requirementsOnlySourceReady } from "./project-sources";
 import { currentProjectSourceWait } from "./foreman-action-retry";
-import { foremanAuthoredProjectContract, foremanMachineDevelopmentContract, foremanPermissionSignalQuery, openForemanMailbox, type ForemanPermissionSignal } from "./foreman-mailbox";
+import { configurationFaultTargets, foremanAuthoredProjectContract, foremanMachineDevelopmentContract, foremanPermissionSignalQuery, openForemanMailbox, type ForemanPermissionSignal } from "./foreman-mailbox";
 import { foremanDiagnosticQueries, foremanPermissionMode, foremanTurnDiagnostics, harnessForemanToolReceipt } from "./foreman-tool-diagnostics";
 import type { MachineDevelopment } from "./machine-development";
 import type { CaptureProjectSource, CheckoutAuthoredProject, PublishAuthoredProject, RegisterAuthoredProject, RegisterRepository } from "./project-registration";
@@ -248,7 +248,6 @@ export class ForemanCoordinator {
     try {
       this.options.events.publish("foreman.message.claim", { ...claimed, cancellable: true });
       if (stopped()) return;
-      if (planning && !useAcp) throw new Error("当前 Foreman Harness 需要通过 ACP 使用计划模式");
       await plan.recover();
       this.options.events.publish("foreman.session.started", { inboxId: id, sessionId, harness: definition.id, transport: useAcp ? "acp" : "official-cli" });
       if (stopped()) return;
@@ -301,10 +300,17 @@ export class ForemanCoordinator {
             : null;
         }
         mailbox = openForemanMailbox({
-          inboxId: id, systems: new Set(systems.map(({ id }) => id)), projectId, permissionSignal,
+          inboxId: id, foremanProfileId: profile.id, systems: new Set(systems.map(({ id }) => id)), projectId, permissionSignal,
+          configurationTargetIds: configurationFaultTargets(message),
+          handlingRunFault: typeof message.signal_id === "string" && Boolean(this.options.store.db.query(
+            "SELECT 1 FROM operator_faults WHERE signal_id=?").get(message.signal_id)),
+          onConfigurationChecked: (unitId, readiness) => {
+            this.options.events.publish("operator.configuration.checked", { inboxId: id, unitId, readiness });
+          },
           projectSystem: (id) => this.options.store.getProject(id)?.businessSystemId,
           redactText: (text) => redactForemanText(text, credential?.value),
           canWrite: () => plan.canWrite,
+          ownsClaim: () => !stopped() && Boolean(this.options.store.db.query("SELECT id FROM foreman_outbox WHERE id=? AND status='claimed' AND claim_token=?").get(id, claimToken)),
           diagnostics: () => {
             if (stopped()) return;
             const args = [envelope.createdAt, id, id];
@@ -387,6 +393,8 @@ export class ForemanCoordinator {
         egressBaseUrl: credential?.baseUrl ?? profile.baseUrl,
         foremanMailbox: mailbox?.root,
         trustedForeman: Boolean(profile.image),
+        foremanManagement: Boolean(mailbox && !planning),
+        ...(planning ? { foremanMode: "plan" } : {}),
         foremanWorkspace: profile.image ? workspace : undefined,
         foremanHome,
         projectSources: sourceMounts?.mounts,

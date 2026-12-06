@@ -17,14 +17,19 @@ const status: Record<string, string> = {
   "operator-harness-not-configured": "此 Harness 尚未配置",
   "operator-harness-unsupported": "请选择受支持的官方 Harness",
   "operator-model-invalid": "此 Harness 的模型配置无效",
+  "operator-profile-not-configured": "所绑定的配置已不存在",
+  "operator-profile-role-mismatch": "所绑定的配置不属于 Operator",
+  "operator-profile-runtime-mismatch": "配置与所选 Harness 不匹配",
 };
 
 export function OperatorBindingForm({ unitId, binding, harnesses, profiles, onConfigure, onSaved }: Props) {
   const [runtime, setRuntime] = useState(binding.harnessRuntime ?? "");
+  const [profileId, setProfileId] = useState(binding.requestedProfileId ?? "");
   const [model, setModel] = useState(binding.model ?? "");
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState("");
-  const profile = profiles.find((item) => item.role === "operator" && item.runtime === runtime);
+  const runtimeProfiles = profiles.filter((item) => item.role === "operator" && item.runtime === runtime);
+  const profile = runtimeProfiles.find((item) => item.id === (profileId || `operator:${runtime}`));
   const runtimeAvailable = harnesses.some((item) => item.id === runtime && item.enabled);
   const bindingMessage = binding.reason === operatorHarnessMismatch
     ? describeOperatorHarnessMismatch(binding.requiredRuntime, binding.configuredRuntimes)
@@ -32,8 +37,9 @@ export function OperatorBindingForm({ unitId, binding, harnesses, profiles, onCo
 
   useEffect(() => {
     setRuntime(binding.harnessRuntime ?? "");
+    setProfileId(binding.requestedProfileId ?? "");
     setModel(binding.model ?? "");
-  }, [binding.harnessRuntime, binding.model]);
+  }, [binding.harnessRuntime, binding.requestedProfileId, binding.model]);
 
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -41,7 +47,7 @@ export function OperatorBindingForm({ unitId, binding, harnesses, profiles, onCo
     setSaving(true);
     setMessage("");
     try {
-      const { binding: updated } = await updateOperatorBinding(binding.businessSystemId, unitId, runtime, model.trim() || undefined);
+      const { binding: updated } = await updateOperatorBinding(binding.businessSystemId, unitId, runtime, model.trim() || undefined, profileId || null);
       onSaved(unitId, updated);
       setMessage("Operator 绑定已保存");
     } catch (error) {
@@ -55,9 +61,17 @@ export function OperatorBindingForm({ unitId, binding, harnesses, profiles, onCo
     <form onSubmit={submit}>
       <label className="config-field">
         <span>官方 Harness</span>
-        <select value={runtimeAvailable ? runtime : ""} onChange={(event) => setRuntime(event.target.value)} required>
+        <select value={runtimeAvailable ? runtime : ""} onChange={(event) => { setRuntime(event.target.value); setProfileId(""); }} required>
           <option value="">选择 Harness</option>
           {harnesses.filter(h => h.enabled || h.id === runtime).map((harness) => <option key={harness.id} disabled={!harness.enabled} value={harness.id}>{harness.name}{!harness.enabled && " · 未启用"}</option>)}
+        </select>
+      </label>
+      <label className="config-field">
+        <span>Harness 配置</span>
+        <select value={profileId} onChange={(event) => setProfileId(event.target.value)}>
+          <option value="">使用共享配置</option>
+          {profileId && !profile && <option value={profileId}>{profileId} · 不可用</option>}
+          {runtimeProfiles.map((item) => <option key={item.id} value={item.id}>{item.id.split(":").slice(2).join(":") || item.id} · {item.model}</option>)}
         </select>
       </label>
       <label className="config-field">
@@ -69,6 +83,7 @@ export function OperatorBindingForm({ unitId, binding, harnesses, profiles, onCo
         <button className="secondary-button" type="button" onClick={() => onConfigure(runtimeAvailable ? runtime : undefined)}>配置 Harness</button>
       </div>
     </form>
+    {binding.profileId && <div className="context-line"><span>当前生效配置</span><strong>{binding.profileId}</strong></div>}
     {binding.effectiveModel && <div className="context-line"><span>当前生效模型</span><strong>{binding.effectiveModel}</strong></div>}
     {bindingMessage && <div className="context-note">{bindingMessage}</div>}
     {message && <div className="context-note" role="status">{message}</div>}

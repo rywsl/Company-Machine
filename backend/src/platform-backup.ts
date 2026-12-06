@@ -1,4 +1,5 @@
 import { archiveIdentity, importedArchive, installArchiveOnce } from "./archive-import-receipt";
+import { assertIndependentConstitutionAuthority } from "./constitution-authority";
 import { prepareArchiveDocument, installWithArchiveResources, validateArchivePayload, withArchiveCuts, type ArchiveCaptureCut } from "./archive-workflow";
 import type { ArchiveDocumentOptions } from "./archive-review";
 import type { SecretProvider } from "./providers";
@@ -169,6 +170,7 @@ export async function verifyPlatformBackup(destination: string): Promise<Platfor
 }
 
 export async function createPlatformBackup(destination: string, context: PlatformBackupContext): Promise<PlatformBackupManifest> {
+  assertIndependentConstitutionAuthority(destination, ...(context.root ? [context.root] : []));
   const members = await context.store.listBusinessSystems();
   const ids = members.map(system => system.id);
   if (!context.root || !context.secret) return createBackupAtCut(destination, context, ids, new Map());
@@ -253,6 +255,7 @@ async function createBackupAtCut(destination: string, context: PlatformBackupCon
 }
 
 export async function restorePlatformBackup(destination: string, context: PlatformBackupContext): Promise<{ imported: Array<{ id: string; name: string }>; blobs: number }> {
+  assertIndependentConstitutionAuthority(destination, ...(context.root ? [context.root] : []));
   const verification = await verifyPlatformBackup(destination);
   if (!verification.ok || !verification.manifest) throw new ProviderError("PROVIDER_CONFIG_INVALID", "platform backup verification failed", { problems: verification.problems });
   const manifest = verification.manifest;

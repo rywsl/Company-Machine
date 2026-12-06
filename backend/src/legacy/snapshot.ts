@@ -1,4 +1,5 @@
 import type { StateDatabase } from "../state-database";
+import { readConfiguredConstitutionAuthority } from "../constitution-authority";
 import { existsSync, readFileSync } from "node:fs";
 import { relative, resolve } from "node:path";
 import { checkRegistry, type RegistryCheckResult } from "../../mrl/factory/check";
@@ -25,7 +26,8 @@ export function nominalTypeId(type: string): string {
 export class Snapshot {
   private readonly types = new Map<string, IndexedType>();
 
-  constructor(readonly root: string, readonly epoch: string, readonly docs: Record<string, any>, readonly result: RegistryCheckResult) {
+  constructor(readonly root: string, readonly epoch: string, readonly docs: Record<string, any>, readonly result: RegistryCheckResult,
+    readonly registryCommit?: string) {
     const rows = result.typeRelations;
     for (const [type, key] of rows.type_key) {
       this.types.set(type, { key, supertypes: new Set(), facts: new Map(), properties: new Map(), always: new Set() });
@@ -103,6 +105,22 @@ export async function readRegistryTree(root: string): Promise<RegistryTree> {
 
 const epochOf = (digest: string) => `e-${digest.slice(7, 23)}`;
 
+export function applyConstitutionAuthority(tree: RegistryTree, authority: ReturnType<typeof readConfiguredConstitutionAuthority>): RegistryTree {
+  if (!authority) return tree;
+  const entries = Object.fromEntries(Object.entries(tree.entries).filter(([path]) => !isConstitution(path)));
+  const sources = Object.fromEntries(Object.entries(tree.sources).filter(([path]) => !isConstitution(path)));
+  const protectedSources = {
+    "constitution/invariants.mrl": authority.source,
+    "constitution/.mao-authority.json": canonicalJson({ id: authority.trust.id, version: authority.entries.length, head: authority.previous }),
+  };
+  for (const [path, source] of Object.entries(protectedSources)) {
+    sources[path] = source;
+    entries[path] = digestBytes(new TextEncoder().encode(source));
+  }
+  const digest = digestBytes(canonicalBytes(entries));
+  return { ...tree, sources, entries, epoch: epochOf(digest), digest };
+}
+
 export function loadRegistryTree(tree: RegistryTree): Snapshot {
   const result = checkRegistry(registryFromTexts(tree.root, tree.sources));
   const errors = result.diagnostics.filter((diagnostic) => diagnostic.severity === "error");
@@ -116,8 +134,8 @@ function snapshotFromResult(epoch: string, result: RegistryCheckResult): Snapsho
   return new Snapshot(result.root, epoch, docs, result);
 }
 
-export async function loadSnapshot(root: string, _clock?: Clock): Promise<Snapshot> {
-  return loadRegistryTree(await readRegistryTree(root));
+export async function loadSnapshot(root: string, _clock?: Clock, authority?: ReturnType<typeof readConfiguredConstitutionAuthority>): Promise<Snapshot> {
+  return loadRegistryTree(applyConstitutionAuthority(await readRegistryTree(root), authority));
 }
 
 type FrozenResult = Omit<RegistryCheckResult, "root" | "registry" | "typeRelations" | "expressionSites" | "compiledSites"> & {
@@ -146,8 +164,8 @@ export class RegistrySnapshotStore {
     )`);
   }
 
-  async capture(registry: string): Promise<Snapshot> {
-    const tree = await readRegistryTree(registry);
+  async capture(registry: string, authority = readConfiguredConstitutionAuthority()): Promise<Snapshot> {
+    const tree = applyConstitutionAuthority(await readRegistryTree(registry), authority);
     return this.freeze(tree, tree.root);
   }
 

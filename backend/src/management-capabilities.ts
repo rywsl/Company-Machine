@@ -1,0 +1,145 @@
+type Scope = "platform" | "factory" | "system" | "project" | "unit" | "run" | "signal" | "authorization" | "turn" | "workspace" | "maintenance";
+type Effect = "read" | "write";
+type Channel = "mailbox" | "machine-development" | "maintenance";
+
+const authorization: Record<Scope, string[]> = {
+  platform: ["activeForemanTurn", "platformPolicy"],
+  factory: ["activeForemanTurn", "turnVisibleSystems"],
+  system: ["activeForemanTurn", "businessSystemScope"],
+  project: ["activeForemanTurn", "projectScope"],
+  unit: ["activeForemanTurn", "businessSystemScope", "targetUnit"],
+  run: ["activeForemanTurn", "businessSystemScope", "runScope"],
+  signal: ["activeForemanTurn", "currentSignalScope"],
+  authorization: ["activeForemanTurn", "projectScope", "currentBrowserAuthorization"],
+  turn: ["activeForemanTurn"],
+  workspace: ["activeForemanTurn", "projectScope", "turnWorkspace"],
+  maintenance: ["registeredMaintenanceService", "registeredResourceOrRelease"],
+};
+
+type Capability = {
+  op: string;
+  effect: Effect;
+  scope: Scope;
+  authorization: string[];
+  parameters: { required: string[]; optional: string[] };
+  readBack: string[];
+  execution: { channel: Channel; identities: ("foreman" | "local-maintainer")[] };
+};
+
+function capability(op: string, effect: Effect, scope: Scope, required = "", optional = "", readBack = "",
+  channel: Channel = "mailbox", identities: Capability["execution"]["identities"] = ["foreman"]): Capability {
+  const fields = (value: string) => value ? value.split(" ") : [];
+  return { op, effect, scope, authorization: authorization[scope], parameters: { required: fields(required), optional: fields(optional) },
+    readBack: ["result", ...fields(readBack)], execution: { channel, identities } };
+}
+
+const machine = (op: string, effect: Effect, required = "systemId machineId", optional = "", readBack = "") =>
+  capability(op, effect, "system", required, optional, readBack, "machine-development");
+
+const maintenance = (op: string, effect: Effect, required = "", readBack = "", mailbox = true) =>
+  capability(op, effect, "maintenance", required, mailbox && op === "maintenance.repair" ? "requestId" : "", readBack, "maintenance",
+    mailbox ? ["foreman", "local-maintainer"] : ["local-maintainer"]);
+
+const entries = [
+  capability("management.capabilities", "read", "turn", "", "prefix"),
+  capability("management.help", "read", "turn", "op"),
+  capability("foreman.diagnostics.get", "read", "turn"),
+  capability("factory.resources", "read", "factory", "", "after q"),
+  capability("factory.links", "read", "factory"),
+  capability("factory.link.connect", "write", "factory", "sourceSystemId targetSystemId", "", "factory.links"),
+  capability("factory.link.disconnect", "write", "factory", "sourceSystemId targetSystemId", "", "factory.links"),
+  capability("business.system.update", "write", "system", "systemId", "status hidden", "factory.links"),
+  capability("business.units", "read", "system", "systemId", "unitId"),
+  capability("business.bind", "write", "unit", "systemId unitId harness", "profileId model", "business.units"),
+  capability("business.credential.delegate", "write", "unit", "systemId unitId profileId", "", "business.units business.run.show"),
+  capability("business.credential.revoke", "write", "unit", "systemId unitId profileId"),
+  capability("business.operator.create", "write", "system", "systemId name", "requirements harness model", "business.units"),
+  capability("business.script.get", "read", "unit", "systemId unitId"),
+  capability("business.script.update", "write", "unit", "systemId unitId source", "", "business.script.get"),
+  capability("business.machine.publish", "write", "project", "systemId projectId sourceId name entrypoint", "usage access unitId", "business.units"),
+  capability("business.machine.browser.publish", "write", "project", "systemId projectId accountId entryUrl name", "usage access recipe unitId", "business.units"),
+  capability("business.machine.browser.rollback", "write", "project", "systemId projectId unitId", "", "business.units"),
+  capability("business.artifact", "write", "project", "projectId kind ref summary", "recordType files", "business.artifacts business.materials"),
+  capability("business.artifacts", "read", "system", "systemId"),
+  capability("business.materials", "read", "system", "systemId"),
+  capability("business.conversion", "write", "system", "systemId kind summary", "inputs outputs", "business.conversions"),
+  capability("business.conversions", "read", "system", "systemId"),
+  capability("business.graph", "write", "system", "systemId graph", "", "business.units"),
+  capability("business.graph.release.publish", "write", "system", "systemId releaseId", "expectedInputChanges"),
+  capability("business.graph.release.rollback", "write", "system", "systemId releaseId"),
+  capability("business.graph.release.shadow", "write", "system", "systemId releaseId"),
+  capability("business.runs", "read", "system", "systemId"),
+  capability("business.run", "write", "system", "systemId", "inputs mode verificationFor", "business.run.show business.artifacts"),
+  capability("business.run.show", "read", "run", "systemId runId", "unitRunId"),
+  capability("business.run.retry", "write", "run", "systemId runId unitRunId attempt", "", "business.run.show"),
+  capability("business.action.retry", "write", "run", "systemId runId unitRunId actionId", "", "business.run.show"),
+  capability("business.improvements", "read", "system", "systemId"),
+  capability("business.improvement.plan", "write", "system", "systemId improvementId decision",
+    "targetRunId targetKind targetId patchSummary patchDigest capabilities configuration scope reason", "business.improvements business.runs"),
+  capability("business.revisions", "read", "system", "systemId"),
+  capability("business.revision.create", "write", "unit", "systemId targetKind targetId patchSummary", "patchDigest capabilities configuration activate", "business.revisions"),
+  capability("business.controls", "read", "system", "systemId"),
+  capability("business.control.request", "write", "unit", "systemId targetKind targetId kind", "revisionId scope reason", "business.controls"),
+  capability("business.control.apply", "write", "system", "systemId controlId", "", "business.controls business.runs"),
+  capability("business.permission.grant", "write", "signal", "systemId grant", "targetId signalId unitRunId reason scope patchSummary", "business.run.show"),
+  capability("business.permission.respond", "write", "signal", "systemId runId unitRunId signalId decision reason nextStep", "", "business.run.show"),
+  capability("business.resource.resolve", "write", "signal", "signalId name kind", "resourceId purpose", "business.run.show factory.resources"),
+  capability("business.resource.bind", "write", "unit", "systemId unitId kind resourceId", "name", "factory.resources"),
+  capability("business.resource.revoke", "write", "unit", "systemId unitId kind resourceId", "name", "factory.resources"),
+  capability("project.register", "write", "project", "", "repoUrl requirements workspaceDir name systemId"),
+  capability("project.source.publish", "write", "workspace", "projectId workspaceDir", "sourceId expectedDigest"),
+  capability("project.source.checkout", "write", "workspace", "projectId workspaceDir", "sourceId sourceDigest"),
+  capability("project.resource.ready", "write", "project", "projectId requestId", "", "business.run.show"),
+  capability("project.secret.request", "write", "project", "projectId name", "purpose scope", "factory.resources"),
+  capability("browser.authorization.start", "write", "authorization", "projectId signalId accountId",
+    "name accountName mode entry businessOrigin match codeSelector authorizeUrl tokenUrl clientId scope"),
+  capability("browser.authorization.present", "write", "authorization", "projectId authorizationId actions", "", "browser.authorization.step"),
+  capability("browser.authorization.step", "write", "authorization", "projectId authorizationId operation", "selector text resourceId", "browser.authorization.step"),
+  capability("browser.authorization.verification", "write", "authorization", "projectId authorizationId origin pathPrefix selector", "", "browser.authorization.step"),
+  capability("platform.settings.get", "read", "platform"),
+  capability("platform.settings.preview", "read", "platform", "", "runtime sandbox acp autonomy prompt_locale"),
+  capability("platform.settings.patch", "write", "platform", "", "runtime sandbox acp autonomy prompt_locale", "platform.settings.get"),
+  capability("platform.harness.profiles", "read", "platform"),
+  capability("platform.harness.preview", "read", "platform", "role runtime model",
+    "profileId interfaceType baseUrl thinkingEffort context executionMode image network"),
+  capability("platform.harness.configure", "write", "platform", "role runtime model",
+    "profileId interfaceType baseUrl thinkingEffort context executionMode image network", "platform.harness.profiles business.units"),
+  capability("platform.credential.prompt", "write", "platform", "role runtime", "model baseUrl purpose", "platform.harness.profiles"),
+  capability("platform.constitution.propose", "write", "platform", "mrlSource", "summary"),
+  capability("platform.constitution.draft.save", "write", "platform", "naturalText", "compiledMrl variables references"),
+  machine("machine.dev.list", "read", "systemId"),
+  machine("machine.dev.status", "read"),
+  machine("machine.dev.create", "write", "systemId name", "projectId", "machine.dev.status"),
+  machine("machine.dev.invite", "write", "systemId machineId operatorId", "", "machine.dev.status"),
+  machine("machine.dev.history", "read", "systemId machineId", "ref"),
+  machine("machine.dev.diff", "read", "systemId machineId from to"),
+  machine("machine.dev.checkout", "write", "systemId machineId workspaceDir", "ref branch"),
+  machine("machine.dev.commit", "write", "systemId machineId workspaceDir expectedHead message", "branch", "machine.dev.history"),
+  machine("machine.dev.branch", "write", "systemId machineId", "branch from", "machine.dev.history"),
+  machine("machine.dev.request", "write", "systemId machineId scope reason", "", "machine.dev.status"),
+  machine("machine.dev.decide", "write", "systemId machineId requestId decision reason", "", "machine.dev.status"),
+  machine("machine.dev.publish", "write", "systemId machineId commit", "", "machine.dev.status"),
+  machine("machine.dev.rollback", "write", "systemId machineId releaseId", "", "machine.dev.status"),
+  maintenance("maintenance.resources", "read"),
+  maintenance("maintenance.jobs", "read"),
+  maintenance("maintenance.repair", "write", "resource", "maintenance.jobs"),
+  maintenance("maintenance.releases", "read"),
+  maintenance("maintenance.release", "write", "revision expected", "maintenance.releases maintenance.jobs"),
+  maintenance("maintenance.rollback", "write", "revision expected", "maintenance.releases maintenance.jobs"),
+  maintenance("maintenance.source.begin", "write", "expected", "maintenance.source.read"),
+  maintenance("maintenance.source.read", "read", "workspace path"),
+  maintenance("maintenance.source.commit", "write", "workspace expected message files", "maintenance.releases maintenance.jobs"),
+];
+
+export const managementCapabilities = new Map(entries.map((entry) => [entry.op, entry]));
+
+export function managementCapabilityDocument(query: { op?: string; prefix?: string }, available?: (entry: Capability) => boolean) {
+  const items = entries.filter(({ op }) => (!query.op || query.op === op) && (!query.prefix || op.startsWith(query.prefix)))
+    .map(entry => ({ ...entry, ...(available && { available: available(entry) }) }));
+  return {
+    schema: "mao.management-capabilities/1",
+    reads: { web: "/api/web/management/capabilities", cli: "factory management discover|help", mailbox: ["management.capabilities", "management.help"] },
+    result: { mailbox: "responses/<id>.json", fields: ["ok", "result", "error"] },
+    items,
+  };
+}

@@ -4,13 +4,15 @@ import type { CommandRunner } from "./podman";
 import type { ContainerEgress } from "./egress-relay";
 
 export const machineBaseImage = "docker.io/oven/bun@sha256:3aa040e5445efa09d75bb428a64ba50db13e2b3ac9b6b0c7f145615f62b2ee18";
-export type MachineDatabasePort = { guestPort: number; host: string; hostPort: number };
-const allocated = new WeakSet<MachineDatabasePort>();
-export function allocatedDatabasePort(guestPort: number, hostPort: number): MachineDatabasePort {
+type LocalServicePort = { guestPort: number; host: string; hostPort: number };
+export type MachineDatabasePort = LocalServicePort;
+const allocated = new WeakSet<LocalServicePort>();
+function allocatedLocalServicePort(guestPort: number, hostPort: number): LocalServicePort {
   const target = Object.freeze({ guestPort, host: "127.0.0.1", hostPort });
   allocated.add(target);
   return target;
 }
+export const allocatedDatabasePort = allocatedLocalServicePort;
 export type MachineServicePorts = ContainerEgress & { upstreamPort?: number };
 
 function serviceNames(name: string) {
@@ -113,4 +115,11 @@ export async function openMachineServicePorts(options: {
     await close();
     throw error;
   }
+}
+
+export function openContainerLoopbackPort(options: {
+  name: string; image: string; port: number;
+  command: (...args: string[]) => string[]; run: CommandRunner;
+}): Promise<MachineServicePorts> {
+  return openMachineServicePorts({ ...options, database: allocatedLocalServicePort(options.port, options.port) });
 }

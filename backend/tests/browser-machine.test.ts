@@ -351,7 +351,7 @@ test("async Operator mailbox lists and calls a cross-system browser Machine only
     const browser = new BrowserMachineRuntime(store.db, page.browser);
     const runtime = new AuthoredMachineRuntime({ provider: () => { throw Error("The browser path does not launch Bun inside a container"); },
       prepareSources: async () => undefined, state: asyncAuthoredMachineState(store.db), browser });
-    const call = operatorMachines(runtime, store, unit, { id: "shipping-attempt", runId: "shipping-run", unitId: unit.id, status: "running",
+    const call = operatorMachines(runtime, store, unit, { id: "shipping-attempt", runId: "shipping-run", unitId: unit.id, attempt: 1, status: "running",
       inputs: [], outputs: [], createdAt: unit.createdAt, updatedAt: unit.updatedAt }, "owner", () => true, () => {})!;
     const bind = (id: string, kind: string, resource: string) => store.db.query(`INSERT INTO business_resource_grants (unit_id,binding_name,kind,resource_id,updated_at) VALUES (?,?,?,?,?)`)
       .run(id, kind, kind, resource, unit.updatedAt);
@@ -398,7 +398,7 @@ test("Operator resumes the exact verified tab and loses that session after revoc
     ticket("unverified", "shipping-signal", "pending", "unrelated-tab");
     ticket("belongs-to-other", "other-signal", "applied", "unrelated-tab");
     let owned = true;
-    const call = operatorMachines(authored, store, unit, { id: "resumed-attempt", runId: "resumed-run", unitId: unit.id, status: "running",
+    const call = operatorMachines(authored, store, unit, { id: "resumed-attempt", runId: "resumed-run", unitId: unit.id, attempt: 1, status: "running",
       inputs: [], outputs: [], createdAt: unit.createdAt, updatedAt: unit.updatedAt }, "owner", () => owned, () => {})!;
     expect(await call("browser.session.list", {}, "before-grant")).toMatchObject({ items: [] });
     store.db.query(`INSERT INTO business_resource_grants (unit_id,binding_name,kind,resource_id,updated_at) VALUES (?,'SHIPMENTS','browser_account','profile',?)`)
@@ -650,7 +650,7 @@ if (chrome) test("the agent solves a verification gate and point-select challeng
       provider: () => { throw Error("The browser path does not launch a container"); },
       prepareSources: async () => undefined, state: syncAuthoredMachineState(store.db), browser: browserRuntime,
     });
-    const attempt = { id: "captcha-attempt", runId: "captcha-run", unitId: unit.id, status: "running" as const, inputs: [], outputs: [], createdAt: unit.createdAt, updatedAt: unit.updatedAt };
+    const attempt = { id: "captcha-attempt", runId: "captcha-run", unitId: unit.id, attempt: 1, status: "running" as const, inputs: [], outputs: [], createdAt: unit.createdAt, updatedAt: unit.updatedAt };
     const call = operatorMachines(authored, store, unit, attempt, "owner", () => true, (event, data) => { logs.push({ event, data }); })!;
     const input = { orderId: "A-1" };
     const paused = await call("machine.call", { machineId: machine.id, requestId: "captcha-order", input }, "first");

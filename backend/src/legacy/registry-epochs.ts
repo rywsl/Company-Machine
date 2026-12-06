@@ -5,7 +5,8 @@ import { FactoryError } from "./errors";
 import { seedLegacyEventSequence, writeGovernanceEvent } from "./event-sequence";
 import { canonicalJson, utcIso } from "./foundation";
 import { readGovernedRegistry } from "./registry-config";
-import { loadSnapshot, Snapshot } from "./snapshot";
+import { readConfiguredConstitutionAuthority } from "../constitution-authority";
+import { loadSnapshot, RegistrySnapshotStore, Snapshot } from "./snapshot";
 import { hasTable } from "./schema";
 
 const pointerNames = ["active", "candidate", "previous"] as const;
@@ -207,6 +208,14 @@ export class EpochStore {
     return snapshot;
   }
 
+  async materializeCurrent(reference: string): Promise<Snapshot> {
+    const original = await this.materialize(reference);
+    const authority = readConfiguredConstitutionAuthority();
+    if (!authority) return original;
+    const current = await new RegistrySnapshotStore(this.context.db).capture(original.root, authority);
+    return new Snapshot(current.root, current.epoch, current.docs, current.result, original.epoch);
+  }
+
   current(): string {
     const active = this.pointers().active;
     if (!active) throw new FactoryError("EPOCH_UNSET", "没有 active epoch");
@@ -223,6 +232,7 @@ export class EpochStore {
   async init(reference: string, by: string): Promise<string> {
     if (this.pointers().active) throw new FactoryError("EPOCH_STATE_INVALID", "active 指针已经存在", { op: "init" });
     const { commit } = await this.build(reference);
+    if (readConfiguredConstitutionAuthority()) await this.materializeCurrent(commit);
     this.context.db.transaction(() => {
       if (this.pointers().active) throw new FactoryError("EPOCH_STATE_INVALID", "active 指针已经存在", { op: "init" });
       this.writePointer("active", commit, { by, reason: "init" });
@@ -233,6 +243,7 @@ export class EpochStore {
 
   async setPointer(name: Pointer, reference: string | null, change: { by: string; reason: string }): Promise<void> {
     const commit = reference === null ? null : await this.verify(reference);
+    if (commit && name !== "previous" && readConfiguredConstitutionAuthority()) await this.materializeCurrent(commit);
     this.context.db.transaction(() => this.writePointer(name, commit, change)).immediate();
     await this.syncRefs();
   }
@@ -300,10 +311,13 @@ export class EpochStore {
 
   async rollback(reference: string | undefined, by: string): Promise<string> {
     const verified = reference === undefined ? undefined : await this.verify(reference);
+    const authorityTarget = readConfiguredConstitutionAuthority() ? verified ?? this.pointers().previous : undefined;
+    if (authorityTarget) await this.materializeCurrent(authorityTarget);
     const target = this.context.db.transaction(() => {
       const pointers = this.pointers();
       const commit = verified ?? pointers.previous;
       if (!commit) throw new FactoryError("EPOCH_UNSET", "没有可回滚的 previous");
+      if (authorityTarget && commit !== authorityTarget) throw new FactoryError("REGISTRY_ROUTE_CHANGED", "Registry 回滚版本已变化");
       if (!this.find(commit)) throw new FactoryError("EPOCH_NOT_FOUND", "回滚目标还没有构建", { commit });
       if (pointers.active === commit) throw new FactoryError("EPOCH_STATE_INVALID", "不能回滚到当前 active", { commit });
       const change = { by, reason: "rollback" };
@@ -317,6 +331,7 @@ export class EpochStore {
   }
 
   async adopt(reference: string, by: string): Promise<string> {
+    if (readConfiguredConstitutionAuthority()) throw new FactoryError("CONSTITUTION_HOST_SIGNATURE_REQUIRED", "由宿主宪法账本签批生效");
     const commit = await this.verify(reference);
     const active = this.current();
     const reject = (reason: string, detail: object = {}) => new FactoryError("EPOCH_ADOPT_INVALID", "不满足宪法采纳条件", { reason, ...detail });

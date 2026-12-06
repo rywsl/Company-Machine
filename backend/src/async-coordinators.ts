@@ -1,3 +1,4 @@
+import { operatorOutputGate, verifyOutputRecord } from "./operator-output-gate";
 import { operatorHarnessWaitReasons, type AsyncBusinessStore, type AsyncHarnessProfile, type AsyncUnitRunArtifact } from "./async-db";
 import { OfficialCliTransport, foremanContainerNetwork, useAcpProcess, harnessControlPlaneRoot, harnessCredentialVariable, harnessEndpointEnv, harnessFailurePayload, harnessFailureReason, harnessEventOfficialFailure, harnessEventTerminal, harnessEventTransportFailure, resolveOfficialHarness, type HarnessEvent, type OfficialSpawn, type OperatorSandboxMount } from "./harness";
 import { AcpTransport, defaultAcpSpawn } from "./acp";
@@ -11,10 +12,11 @@ import type { AcpSpawn } from "./acp";
 import type { Artifact, BusinessUnit, UnitRun } from "./models";
 import { operatorRecordType, projectCredentialName } from "./operator";
 import { isDeveloperOperator, operatorContainerNetwork, operatorModelSelection } from "./operator-binding";
+import { operatorCredentialKey, operatorCredentialSourceMatches, prepareOperatorCredentialDelegation } from "./operator-credential-delegation";
 import { projectSourceFacts } from "./project-sources";
 import { authoredProjectSourceFormat } from "./authored-project-source";
 import { materialOutputRoot, type createMaterialFileStage, type StagedMaterialFile } from "./material-files";
-import { openForemanMailbox, foremanAuthoredProjectContract, foremanMachineDevelopmentContract, foremanMailboxContract, foremanPermissionSignalQuery, type ForemanMailboxMutation, type ForemanPermissionSignal } from "./foreman-mailbox";
+import { configurationFaultTargets, openForemanMailbox, foremanAuthoredProjectContract, foremanMachineDevelopmentContract, foremanMailboxContract, foremanPermissionSignalQuery, type ForemanMailboxMutation, type ForemanPermissionSignal } from "./foreman-mailbox";
 import { foremanDiagnosticQueries, foremanPermissionMode, foremanTurnDiagnostics, harnessForemanToolReceipt } from "./foreman-tool-diagnostics";
 import { isOfflineObjectiveProfile } from "./objective-discovery";
 import { getActivePlatformSettings } from "./platform-settings";
@@ -184,27 +186,13 @@ function recordFromEvent(event: HarnessEvent, projectId: string, unitId: string,
   };
 }
 
-function operatorOutputGate(value: unknown): { kind: string; required_files: string[] } | undefined {
-  if (value === undefined) return undefined;
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("operator-output-gate-invalid");
-  const { kind, required_files = [] } = value as Record<string, unknown>;
-  if (typeof kind !== "string" || !kind.trim() || !Array.isArray(required_files)
-    || required_files.some((path) => typeof path !== "string" || !path.trim())) throw new Error("operator-output-gate-invalid");
-  return { kind, required_files: [...new Set(required_files)] };
-}
-
 async function checkOperatorOutput(
   store: AsyncBusinessStore, systemId: string, runId: string, artifacts: readonly AsyncUnitRunArtifact[], gate: NonNullable<ReturnType<typeof operatorOutputGate>>,
 ): Promise<void> {
   const outputRefs = new Set(artifacts.map(({ ref }) => ref));
   const referenced = [];
   for (const artifact of artifacts) {
-    if (artifact.kind !== gate.kind) throw new Error("operator-output-gate-kind-mismatch");
-    const files = artifact.files as Array<Partial<StagedMaterialFile>> | undefined;
-    for (const path of gate.required_files) {
-      const matching = files?.filter((file) => (file.path ?? file.staged) === path) ?? [];
-      if (matching.length !== 1 || typeof matching[0].staged !== "string") throw new Error("operator-output-gate-file-required");
-    }
+    verifyOutputRecord(artifact, gate);
     referenced.push(...(artifact.inputs ?? []), ...(artifact.lineage ?? []), ...(artifact.outputs ?? []).filter((ref) => !outputRefs.has(ref)));
   }
   const resolved = await store.resolveBusinessRunMaterialRefs(systemId, runId, referenced);
@@ -432,7 +420,6 @@ export class AsyncForemanCoordinator {
       const profile = execution.profile;
       const { definition, transport } = transportFor(profile, this.options.spawn, this.options.acpSpawn, turn);
       const useAcp = transport instanceof AcpTransport;
-      if (planning && !useAcp) throw new Error("当前 Foreman Harness 需要通过 ACP 使用计划模式");
       credential = await foremanCredentialAsync({ role: "foreman", runtime: profile.runtime, baseUrl: profile.base_url ?? "", secretRef: execution.credentialRef }, this.options.readSecret);
       const redactor = new ForemanReplyRedactor(credential?.value);
       const plan = new ForemanPlanTurn(turn, store.clock, {
@@ -459,7 +446,11 @@ export class AsyncForemanCoordinator {
         }
         mailbox = openForemanMailbox(
           {
-            inboxId: id, systems, projectId, permissionSignal, projectSystem: (id) => projectSystem.get(id),
+            inboxId: id, foremanProfileId: profile.id, systems, projectId, permissionSignal, projectSystem: (id) => projectSystem.get(id),
+            configurationTargetIds: configurationFaultTargets(metadata),
+            handlingRunFault: typeof metadata.signal_id === "string" && Boolean(await store.db.query(
+              "SELECT 1 FROM operator_faults WHERE signal_id=?").get(metadata.signal_id)),
+            onConfigurationChecked: async (unitId, readiness) => { await store.appendEvent("operator.configuration.checked", { inboxId: id, unitId, readiness }); },
             redactText: (text) => redactForemanText(text, credential?.value),
             captureProjectSource: workspace && this.options.captureProjectSource
               ? (directory, repoUrl) => this.options.captureProjectSource!(workspace, directory, Boolean(profile.image), repoUrl) : undefined,
@@ -472,6 +463,7 @@ export class AsyncForemanCoordinator {
               workspace: workspace ? { root: workspace, container: Boolean(profile.image) } : undefined },
             mutate: this.options.foremanMutation?.bind(undefined, id, claimToken),
             canWrite: () => plan.canWrite,
+            ownsClaim: () => store.ownsForemanClaim(id, claimToken),
             onOperation: async record => { await store.appendEvent("foreman.mailbox.op", record); },
             diagnostics: async () => {
               if (!await store.ownsForemanClaim(id, claimToken)) return;
@@ -538,6 +530,8 @@ export class AsyncForemanCoordinator {
         network: foremanContainerNetwork(profile.image, profile.network),
         egressBaseUrl: typeof profile.base_url === "string" ? profile.base_url : undefined,
         trustedForeman: Boolean(profile.image),
+        foremanManagement: Boolean(mailbox && !planning && !readOnlyResult),
+        ...(planning ? { foremanMode: "plan" } : {}),
         foremanWorkspace: profile.image ? workspace : undefined,
         foremanHome,
         env: { ...(credential ? { [credential.variable]: credential.value } : {}), ...harnessEndpointEnv(definition, providerBase),
@@ -587,6 +581,7 @@ export class AsyncForemanCoordinator {
             currentFailure = redactForemanText(harnessFailureReason(event), credential?.value);
             break;
           }
+          if (!useAcp && definition.id === "codex" && event.metadata?.type === "turn.completed") break;
         }
         return currentFailure;
       };
@@ -735,6 +730,7 @@ export class AsyncOperatorCoordinator {
     if (!run || run.status === "cancelled" || run.status === "completed" || this.closed) return false;
     const { edges, dispatchAllowed } = await store.getBusinessRunPlan(runId);
     if (!dispatchAllowed) return false;
+    await store.resumeHarnessRuns({ runId });
     const runs = await store.listUnitRuns(runId);
     const units = new Map(runs.map((unitRun) => [unitRun.unitId, unitRun]));
     let progressed = false;
@@ -764,7 +760,15 @@ export class AsyncOperatorCoordinator {
           ? execution.bindingFailure ?? "operator-harness-not-configured"
           : undefined;
       if (pendingReason) {
-        if (queued.status === "queued") await store.completeUnitRun(queued.id, "waiting_resources", [], pendingReason);
+        if (queued.status === "queued") {
+          if (execution.bindingEvidence) await store.appendEvent("operator.binding.evaluated", { runId,
+            unitRunId: queued.id, attempt: queued.attempt, ...execution.bindingEvidence });
+          const waiting = await store.completeUnitRun(queued.id, "waiting_resources", [], pendingReason, undefined, [], queued.attempt);
+          if (waiting && typeof pendingReason === "object" && this.foreman) {
+            const inboxId = await store.operatorFaultInbox(waiting.id, waiting.attempt);
+            if (inboxId) void this.foreman.dispatch(inboxId).catch(() => undefined);
+          }
+        }
         continue;
       }
       const recovering = queued.error === "worker-stale-recovered";
@@ -775,8 +779,10 @@ export class AsyncOperatorCoordinator {
       if (prepared?.execution_mode === "trusted_container" && !prepared.image && !this.options.spawn && !this.options.acpSpawn) continue;
       const claimId = randomUuid();
       const claimed = await store.claimUnitRun(runId, queued.unitId, claimId, predecessors.flatMap(({ outputs }) => outputs),
-        profile && prepared && this.options.prepareHarnessImage ? { expected: execution, prepared, expectedError: queued.error } : undefined);
+        profile && prepared && this.options.prepareHarnessImage ? { expected: execution, prepared, expectedError: queued.error } : undefined, queued.attempt);
       if (claimed) {
+        if (execution.bindingEvidence) await store.appendEvent("operator.binding.evaluated", { runId,
+          unitRunId: claimed.id, attempt: claimed.attempt, ...execution.bindingEvidence });
         progressed = true;
         workers.push(this.execute(claimed, claimId, recovering));
       }
@@ -859,6 +865,7 @@ export class AsyncOperatorCoordinator {
     let stage: ReturnType<typeof createMaterialFileStage> | undefined;
     let nativeInputStage: ReturnType<typeof createMaterialFileStage> | undefined;
     let sourceMounts: PreparedProjectSources | undefined;
+    let delegation: Awaited<ReturnType<typeof prepareOperatorCredentialDelegation>>;
     try {
       const outputGate = developer ? undefined : operatorOutputGate(unit.metadata.output_gate);
       if (profile.image && this.options.ensureRuntime) {
@@ -873,10 +880,23 @@ export class AsyncOperatorCoordinator {
       const materials = await store.resolveBusinessRunMaterialRefs(unit.businessSystemId, claimed.runId, claimed.inputs);
       if (materials.some(({ ref, record }) => !record && /^(?:artifact|record|material):\/\//.test(ref))) throw new Error("business-run-input-ref-unavailable");
       const upstreamRefs = materials.flatMap(({ ref, record, upstream }) => upstream && record ? [ref] : []);
-      const requests = projectId ? await store.unitSecretRequests(claimed.id, projectId) : [];
       const configured = resolveOfficialHarness(profile.runtime);
       const credentialName = configured && harnessCredentialVariable(configured);
-      if (projectId && credentialName && !requests.some(({ name }) => name === credentialName)) {
+      const { model, explicitModel } = operatorModelSelection(unit, profile);
+      if (!model) throw new Error("operator-model-invalid");
+      delegation = await prepareOperatorCredentialDelegation(profile.id, model, profile.base_url ?? "", Boolean(profile.image), {
+        record: async (id) => (await store.getPlatformRecord(operatorCredentialKey(id)))?.value,
+        unit: () => store.getBusinessUnit(unit.id), profiles: () => store.listHarnessProfiles(),
+        secret: async (grant) => {
+          const source = await store.getHarnessProfileCredentialBinding(grant.sourceProfileId);
+          return source?.secret_ref && operatorCredentialSourceMatches(grant, source) ? this.options.readSecret?.(source.secret_ref) : undefined;
+        },
+        ownsClaim: async () => !signal.aborted && await store.ownsUnitRunClaim(claimed.id, claimId),
+      });
+      if (delegation && !credentialName) throw new Error("operator-credential-delegation-runtime-unsupported");
+      const resources = projectId ? await store.unitSecretRequests(claimed.id, projectId) : [];
+      const requests = delegation ? resources.filter(({ name }) => name !== credentialName) : resources;
+      if (!delegation && projectId && credentialName && !requests.some(({ name }) => name === credentialName)) {
         const available = await store.requestUnitSecret(claimed, projectId, credentialName, {}, false);
         if (available) requests.push(available);
       }
@@ -893,7 +913,7 @@ export class AsyncOperatorCoordinator {
       }
       const resourceBindings = await listBusinessResourceGrants(store.db, unit.id);
       for (const { name, secret } of await readBoundBusinessSecrets(store, claimed.id, claimId, resourceBindings)) {
-        if (!projectCredentialName(name) || Object.hasOwn(credentials, name)) continue;
+        if (!projectCredentialName(name) || (delegation && name === credentialName) || Object.hasOwn(credentials, name)) continue;
         const value = secret?.status === "available" && await this.options.readSecret?.(secret.vaultRef);
         if (value) credentials[name] = value;
         else requested.set(name, typeof secret?.metadata.purpose === "string" ? secret.metadata.purpose : undefined);
@@ -903,7 +923,8 @@ export class AsyncOperatorCoordinator {
         return;
       }
 
-      if (credentialName && !credentials[credentialName]) {
+      if (credentialName && delegation) credentials[credentialName] = delegation.token;
+      else if (credentialName && !credentials[credentialName]) {
         if (configuredRef) {
           const value = await this.options.readSecret?.(configuredRef);
           if (!value) throw new Error("operator-profile-credential-unavailable");
@@ -938,8 +959,7 @@ export class AsyncOperatorCoordinator {
       } : { ref });
       const environment = Object.values(credentials);
       const { definition, transport } = transportFor(profile, this.options.spawn, this.options.acpSpawn, turn);
-      const { model, explicitModel } = operatorModelSelection(unit, profile);
-      if (!model) throw new Error("operator-model-invalid");
+      const providerBase = delegation?.baseUrl ?? profile.base_url ?? "";
       const receipt = await store.getUnitCheckpointReceipt(claimed.id);
       const checkpointRoot = this.options.deepSeekCheckpointRoot;
       const shared = definition.id === "deepseek-harness" && profile.image && checkpointRoot ? this.options.deepSeekHandoff : undefined;
@@ -1007,12 +1027,13 @@ export class AsyncOperatorCoordinator {
         containerImage: typeof profile.image === "string" ? profile.image : undefined,
         network,
         allowOperatorBridge: network === "bridge",
-        egressBaseUrl: profile.base_url,
+        egressBaseUrl: providerBase,
+        delegatedModelPort: delegation?.containerPort,
         operatorWritableWorkspace: Boolean(profile.image && stage),
         operatorMailbox: mailbox?.root,
         machineWorkspace,
         platformContractRoot: mailbox && writePlatformContract(join(mailbox.root, "platform"), "operator"),
-        env: { ...credentials, ...harnessEndpointEnv(definition, profile.base_url ?? "") },
+        env: { ...credentials, ...harnessEndpointEnv(definition, providerBase) },
         projectSources: profile.image ? sourceMounts?.mounts : undefined,
         operatorSandboxGrant: sandboxGrant,
         operatorSandboxMounts: sandboxMounts,
@@ -1044,6 +1065,8 @@ export class AsyncOperatorCoordinator {
         if (!outcome.duplicate && outcome.envelope && this.foreman) void this.foreman.dispatch(outcome.envelope.id).catch(() => undefined);
       });
       if (!session) return;
+      if (session.officialSessionId) await store.appendEvent("operator.harness.opened", { runId: claimed.runId,
+        unitRunId: claimed.id, attempt: claimed.attempt, transport: transport instanceof AcpTransport ? "acp" : "official-cli", officialSessionId: session.officialSessionId });
       if (definition.supportsResume && session.officialSessionId) {
         await store.saveUnitOfficialSession(claimed.id, claimId, session.officialSessionId);
         execution.resumeId = session.officialSessionId;
@@ -1146,6 +1169,7 @@ export class AsyncOperatorCoordinator {
       }
     } finally {
       signal.removeEventListener("abort", stop);
+      delegation?.close();
       try { await mailbox?.stop(); } finally {
         mailbox?.remove();
         if (machineWorkspace) rmSync(machineWorkspace, { recursive: true, force: true, maxRetries: 3 });

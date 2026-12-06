@@ -17,6 +17,7 @@ export interface ContextReference {
 export interface OperatorBindingView {
   businessSystemId: string;
   harnessRuntime?: string;
+  requestedProfileId?: string;
   model?: string;
   effectiveModel?: string;
   profileId?: string;
@@ -160,7 +161,8 @@ export interface BusinessRunWait {
 }
 
 export interface BusinessRunDiagnosis {
-  units: Array<{ id: string; wait?: BusinessRunWait }>;
+  units: Array<{ id: string; wait?: BusinessRunWait; dispatchHistory?: Array<{ seq?: number; type: string; status?: string; phase?: string;
+    attempt?: number | null; requestedRuntime?: string; selectedProfileId?: string | null; effectiveModel?: string; reason?: string; officialSessionId?: string }> }>;
 }
 
 export interface StreamEvent {

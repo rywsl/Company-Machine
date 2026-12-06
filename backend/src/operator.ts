@@ -1,3 +1,4 @@
+import { operatorOutputGate, verifyOutputRecord } from "./operator-output-gate";
 import type { EventBus } from "./event-bus";
 import type { ArtifactFileGrant, SqliteStore } from "./db";
 import type { Artifact, BusinessUnit, Event, HarnessProfile, OperatorSignalKind, OperatorSignalSeverity, UnitRun } from "./models";
@@ -8,7 +9,8 @@ import type { PrepareProjectSources, PreparedProjectSources } from "./project-so
 import { AcpTransport, defaultAcpSpawn, type AcpSpawn } from "./acp";
 import { OfficialCliTransport, useAcpProcess, harnessControlPlaneRoot, harnessCredentialVariable, harnessEndpointEnv, harnessFailurePayload, harnessFailureReason, harnessEventOfficialFailure, harnessEventTerminal, harnessEventTransportFailure, type HarnessEvent, type OfficialSpawn, type OperatorSandboxMount } from "./harness";
 import { HarnessTurn } from "./harness-turn";
-import { isDeveloperOperator, operatorContainerNetwork, resolveOperatorBinding } from "./operator-binding";
+import { isDeveloperOperator, operatorContainerNetwork } from "./operator-binding";
+import { operatorCredentialKey, operatorCredentialSourceMatches, prepareOperatorCredentialDelegation } from "./operator-credential-delegation";
 import { operatorStartupPermission } from "./harness-sandbox";
 import { createUnitRunOwner, unitRunOwnerExited, unitRunProcessScope } from "./unit-run-owner";
 import { SourceToolUnavailableError } from "./source-fetcher";
@@ -166,6 +168,13 @@ export class OperatorCoordinator {
 
   private signal(unit: BusinessUnit, unitRun: UnitRun, kind: OperatorSignalKind, severity: OperatorSignalSeverity, summary: string, options: Partial<Pick<OperatorSignalInput, "detail" | "requiredResource" | "requestedAction" | "permissionRequest" | "refs" | "requiresAction" | "source">> = {}, execution?: { ownerToken: string; outputs: string[] }): void {
     try {
+      if (!execution && (kind === "blocked" || kind === "failed")) {
+        const faultInbox = this.options.store.pendingUnitFaultInbox(unitRun.id, unitRun.attempt);
+        if (faultInbox) {
+          this.options.onForemanWait?.(faultInbox);
+          return;
+        }
+      }
       const input: OperatorSignalInput = {
         runId: unitRun.runId, unitRunId: unitRun.id, unitId: unit.id, businessSystemId: unit.businessSystemId,
         projectId: unit.projectId, kind, severity, summary, detail: options.detail, requiredResource: options.requiredResource,
@@ -506,14 +515,16 @@ export class OperatorCoordinator {
       }
       return this.runScript(runId, unitRun, unit, script);
     }
-    const binding = resolveOperatorBinding(unit, this.options.store.listHarnessProfiles());
+    const preparedBinding = this.options.store.prepareOperatorBinding(unitRun, unit);
+    if (!preparedBinding) return;
+    const { binding, event } = preparedBinding;
+    if (event) this.options.events.notifyCommitted(event);
     if ("reason" in binding) {
-      this.options.store.completeUnitRun(unitRun.id, "blocked", [], binding.reason);
-      this.options.events.publish("operator.run.blocked", { runId, unitRunId, ...binding });
-      const summary = binding.reason === "operator-harness-mismatch"
-        ? `此 Operator 需要 ${binding.requiredRuntime}，已配置 ${binding.configuredRuntimes.join("、")}`
-        : "Operator Harness 无法绑定";
-      this.signal(unit, unitRun, "blocked", "blocking", summary, { detail: binding.reason, requiresAction: true });
+      const fault = this.options.store.blockOperatorBinding(unitRun, unit, binding);
+      if (fault) {
+        for (const event of fault.events) this.options.events.notifyCommitted(event);
+        if (!fault.duplicate) this.options.onForemanWait?.(fault.envelope.id);
+      }
       return;
     }
     const { definition, profile: configuredProfile, model, explicitModel } = binding;
@@ -558,6 +569,7 @@ export class OperatorCoordinator {
     const pendingFiles: PendingFiles[] = [];
     let finishing = false;
     let claimed: UnitRun | undefined;
+    let delegation: Awaited<ReturnType<typeof prepareOperatorCredentialDelegation>>;
     let startup: (Parameters<typeof operatorStartupPermission>[1] & { network: ReturnType<typeof operatorContainerNetwork> }) | undefined;
     try {
       let preparedProfile = configuredProfile;
@@ -573,12 +585,16 @@ export class OperatorCoordinator {
           if (prepareImage && !this.closed && !this.cancelledRuns.has(runId)) this.options.events.publish("operator.runtime.blocked", {
             runId, unitRunId, runtime: definition.id, reason: error instanceof Error ? error.message : "container-runtime-unavailable",
           });
+          if (!this.closed && !this.cancelledRuns.has(runId)) {
+            const inboxId = this.options.store.recordOperatorImageWait(unitRun, unit);
+            if (inboxId) this.options.onForemanWait?.(inboxId);
+          }
           return null;
         }
       }
       const profile = preparedProfile;
       if (this.closed || this.cancelledRuns.has(runId)) return null;
-      claimed = this.options.store.claimUnitRun(runId, unit.id, sessionId, owner);
+      claimed = this.options.store.claimUnitRun(runId, unit.id, sessionId, owner, unitRun.attempt);
       if (!claimed) return;
       secretRestartTimer = setInterval(() => {
         if (secretRestartPending()) void turn.closeForRestart();
@@ -646,19 +662,30 @@ export class OperatorCoordinator {
       const materialInputs = inputStage ? await turn.wait(inputStage.prepareInputs(grants, { native: Boolean(nativeInputStage) })) : undefined;
       const resources = ownProject ? this.options.store.unitSecretRequests(unitRun.id) : [];
       const credentialName = harnessCredentialVariable(definition);
-      if (credentialName && !resources.some(({ name }) => name === credentialName)) {
+      delegation = await prepareOperatorCredentialDelegation(profile.id, model, profile.baseUrl, Boolean(profile.image), {
+        record: async (id) => this.options.store.getPlatformRecord(operatorCredentialKey(id))?.value,
+        unit: async () => this.options.store.getBusinessUnit(unit.id), profiles: async () => this.options.store.listHarnessProfiles(),
+        secret: async (grant) => {
+          const ref = this.options.store.listHarnessProfiles().find((source) => operatorCredentialSourceMatches(grant, source))?.secretRef;
+          return ref ? this.options.readSecret?.(ref) : undefined;
+        },
+        ownsClaim: async () => this.options.store.ownsRunningUnitRun(unitRun.id, owner.token),
+      });
+      if (delegation && !credentialName) throw new Error("operator-credential-delegation-runtime-unsupported");
+      const requiredResources = delegation ? resources.filter(({ name }) => name !== credentialName) : resources;
+      if (!delegation && credentialName && !requiredResources.some(({ name }) => name === credentialName)) {
         const deploymentResource = ownProject?.secretRequests.find(({ name, status }) => name === credentialName && status === "available")
           ?? ownProject?.secretRequests.find(({ name, status }) => name === credentialName && status === "requested");
         if (deploymentResource) {
           this.options.store.linkUnitSecret(unitRun.id, deploymentResource.id);
-          resources.push(deploymentResource);
+          requiredResources.push(deploymentResource);
         }
       }
-      if (resources.some(({ status }) => status === "requested")) {
+      if (requiredResources.some(({ status }) => status === "requested")) {
         this.options.store.completeUnitRun(unitRun.id, "waiting_resources", [], "waiting-project-secrets", owner.token);
         return null;
       }
-      for (const resource of resources) {
+      for (const resource of requiredResources) {
         if (resource.projectId !== unit.projectId || resource.status !== "available" || !projectCredentialName(resource.name)) continue;
         const value = await this.options.readSecret?.(resource.vaultRef);
         if (!value) throw new Error("project-credential-vault-entry-missing");
@@ -666,7 +693,7 @@ export class OperatorCoordinator {
       }
       const resourceBindings = await listBusinessResourceGrants(this.options.store.db, unit.id);
       for (const { name, secret } of await readBoundBusinessSecrets(this.options.store, unitRun.id, owner.token, resourceBindings)) {
-        if (!projectCredentialName(name) || Object.hasOwn(credentials, name)) continue;
+        if (!projectCredentialName(name) || (delegation && name === credentialName) || Object.hasOwn(credentials, name)) continue;
         const value = secret?.status === "available" && await this.options.readSecret?.(secret.vaultRef);
         if (value) credentials[name] = value;
         else requested.set(name, typeof secret?.metadata.purpose === "string" ? secret.metadata.purpose : undefined);
@@ -679,7 +706,8 @@ export class OperatorCoordinator {
       // no separate Operator profile exists. Reuse that profile's stored
       // Harness credential so the Operator receives the same configured
       // provider without requiring a second manual secret setup.
-      if (credentialName && !credentials[credentialName] && profile.secretRef && this.options.readSecret) {
+      if (credentialName && delegation) credentials[credentialName] = delegation.token;
+      else if (credentialName && !credentials[credentialName] && profile.secretRef && this.options.readSecret) {
         const value = await this.options.readSecret(profile.secretRef);
         if (value) credentials[credentialName] = value;
       }
@@ -691,12 +719,15 @@ export class OperatorCoordinator {
         return null;
       }
       const sandboxMounts = sandboxMountsForGrant(sandboxGrant, ownProject?.sources ?? [], sourceMounts);
-      startup = { image: profile.image, network: profile.image ? operatorContainerNetwork(profile.network) : "none", baseUrl: profile.baseUrl, grant: sandboxGrant };
+      const providerBase = delegation?.baseUrl ?? profile.baseUrl;
+      startup = { image: profile.image, network: profile.image ? operatorContainerNetwork(profile.network) : "none", baseUrl: providerBase, grant: sandboxGrant };
       if (secretRestartPending()) return;
+      const outputGate = developer ? undefined : operatorOutputGate(unit.metadata.output_gate);
       const permissionFeedback = this.options.store.getOperatorPermissionFeedback(unitRun.id);
       const session = await turn.start(transport, {
         task: this.taskFor(unit, runId, sources, materials, materialInputs?.files ?? [], permissionFeedback, developer ? unit.metadata.requirements : ownProject?.metadata.requirements, resourceBindings),
         contract: promptText(getActivePlatformSettings().promptLocale, developer ? "operator.developerContract" : "operator.contract")
+          + (outputGate ? " " + promptText(getActivePlatformSettings().promptLocale, "operator.outputGate") + "\n" + JSON.stringify(outputGate) : "")
           + (operatorMailbox && this.options.authoredMachines ? " " + operatorMachineContract : "")
           + (permissionFeedback.length ? ` ${promptText(getActivePlatformSettings().promptLocale, "operator.permissionFeedback")}` : "")
           + (!developer && materialStage ? `${promptText(getActivePlatformSettings().promptLocale, "operator.stage", { path: materialOutputRoot })} 每项使用单层文件名，例如 {\"staged\":\"preview.mp4\",\"path\":\"preview.mp4\"}。成功后平台保存文件并生成内容引用。` : ""),
@@ -704,12 +735,13 @@ export class OperatorCoordinator {
         thinkingEffort: profile.thinkingEffort,
         contextTokens: profile.contextTokens,
         requireModelSelection: explicitModel,
-        env: { ...credentials, ...harnessEndpointEnv(definition, profile.baseUrl) },
+        env: { ...credentials, ...harnessEndpointEnv(definition, providerBase) },
         cwd: this.cwd,
         containerImage: profile.image,
         network: startup.network,
         allowOperatorBridge: startup.network === "bridge",
-        egressBaseUrl: profile.baseUrl,
+        egressBaseUrl: providerBase,
+        delegatedModelPort: delegation?.containerPort,
         operatorWritableWorkspace: Boolean(profile.image && materialStage),
         projectSources: profile.image ? sourceMounts?.mounts : undefined,
         operatorSandboxGrant: sandboxGrant,
@@ -722,6 +754,8 @@ export class OperatorCoordinator {
       startup = undefined;
       if (this.closed || this.cancelledRuns.has(runId)) return;
       if (useAcp) {
+        this.options.events.publish("operator.harness.opened", { runId, unitRunId, attempt: unitRun.attempt ?? 1,
+          transport: "acp", officialSessionId: session.officialSessionId ?? session.id });
         this.options.store.noteUnitSession(unitRun.id, session.id, owner.token);
         recordedSessionId = session.id;
       }
@@ -734,6 +768,8 @@ export class OperatorCoordinator {
         if (this.closed || secretRestartPending()) return;
         const event = redactCredentialValues(emitted, secretValues) as HarnessEvent;
         if (event.sessionId && event.sessionId !== recordedSessionId) {
+          if (!useAcp && recordedSessionId === sessionId) this.options.events.publish("operator.harness.opened", {
+            runId, unitRunId, attempt: unitRun.attempt ?? 1, transport: "official-cli", officialSessionId: event.sessionId });
           this.options.store.noteUnitSession(unitRun.id, event.sessionId, owner.token);
           recordedSessionId = event.sessionId;
         }
@@ -743,6 +779,7 @@ export class OperatorCoordinator {
             failed = true;
             failureReason = developer ? "developer-operator-record-requires-project" : "official-harness-produced-invalid-record";
           } else {
+            if (outputGate) verifyOutputRecord(draft, outputGate);
             recordsProduced = true;
             if (upstreamRefs.length) draft.lineage = [...new Set([...(draft.lineage ?? []), ...upstreamRefs])];
             const invalidRefs = this.options.store.invalidBusinessRunInputRefs(unit.businessSystemId, runId, [
@@ -928,6 +965,7 @@ export class OperatorCoordinator {
       }
     } finally {
       finishing = true;
+      delegation?.close();
       try { await turn.close(); }
       finally {
         if (secretRestartTimer !== undefined) clearInterval(secretRestartTimer);

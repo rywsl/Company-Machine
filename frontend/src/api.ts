@@ -203,11 +203,11 @@ export const executeForemanPlan = (id: string, version: number) =>
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ version }),
   });
 
-export const updateOperatorBinding = (systemId: string, unitId: string, harness: string, model?: string) =>
+export const updateOperatorBinding = (systemId: string, unitId: string, harness: string, model?: string, profileId?: string | null) =>
   api<{ binding: OperatorBindingView }>(`/api/v1/business-systems/${encodeURIComponent(systemId)}/units/${encodeURIComponent(unitId)}/binding`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ harness_runtime: harness, model: model ?? null }),
+    body: JSON.stringify({ harness_runtime: harness, model: model ?? null, profile_id: profileId }),
   });
 export const verifyHarness = (profile_id: string) => api<{ profile: HarnessProfile }>("/api/web/harnesses/verify", {
   method: "POST",

@@ -5,9 +5,10 @@ import { dirname, join } from "node:path";
 import type { BlobProvider } from "../providers";
 import { insertIgnore } from "../sql";
 import type { AsyncStateDatabase } from "../state-database";
+import type { readConfiguredConstitutionAuthority } from "../constitution-authority";
 import { FactoryError } from "./errors";
 import { canonicalBytes, canonicalJson, digestBytes } from "./foundation";
-import { freezeRegistrySnapshot, loadRegistryTree, readRegistryTree, restoreRegistrySnapshot, Snapshot, type FrozenRegistryRow } from "./snapshot";
+import { applyConstitutionAuthority, freezeRegistrySnapshot, loadRegistryTree, readRegistryTree, restoreRegistrySnapshot, Snapshot, type FrozenRegistryRow } from "./snapshot";
 type ArchiveProcess = { stdout: ReadableStream<Uint8Array>; exited: Promise<number>; kill(): void };
 
 export class AsyncRegistrySnapshots {
@@ -33,8 +34,8 @@ export class AsyncRegistrySnapshots {
     return restoreRegistrySnapshot(epoch, row);
   }
 
-  async capture(registry: string, commit?: string): Promise<Snapshot> {
-    if (!commit) return this.captureTree(registry);
+  async capture(registry: string, commit?: string, authority?: ReturnType<typeof readConfiguredConstitutionAuthority>): Promise<Snapshot> {
+    if (!commit) return this.captureTree(registry, undefined, authority);
     if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit)) throw new FactoryError("EPOCH_CORRUPT", "Registry commit 无效", { commit });
     const stage = mkdtempSync(join(tmpdir(), "mao-registry-"));
     try {
@@ -58,19 +59,21 @@ export class AsyncRegistrySnapshots {
           await Bun.write(destination, file);
         }
       } finally { clearTimeout(timer); }
-      return await this.captureTree(stage, commit);
+      return await this.captureTree(stage, commit, authority);
     } finally { await rm(stage, { recursive: true, force: true, maxRetries: 4, retryDelay: 80 }); }
   }
 
-  private async captureTree(registry: string, commit?: string): Promise<Snapshot> {
-    const tree = await readRegistryTree(registry);
+  private async captureTree(registry: string, commit?: string, authority?: ReturnType<typeof readConfiguredConstitutionAuthority>): Promise<Snapshot> {
+    const original = await readRegistryTree(registry);
+    const tree = applyConstitutionAuthority(original, authority);
     const parsed = loadRegistryTree(tree);
-    const snapshot = commit ? new Snapshot(parsed.root, commit, parsed.docs, parsed.result) : parsed;
+    const snapshot = commit && !authority ? new Snapshot(parsed.root, commit, parsed.docs, parsed.result) : parsed;
     const frozen = freezeRegistrySnapshot(snapshot, tree.digest);
     const files = Object.entries(tree.entries);
     if (!(await this.find(snapshot.epoch)) || !await this.db.query("SELECT epoch FROM async_registry_files WHERE epoch=?").get(snapshot.epoch)) {
       for (const [path, expected] of files) {
-        const actual = await this.blob.putFile(join(registry, ...path.split("/")));
+        const actual = original.entries[path] === expected ? await this.blob.putFile(join(registry, ...path.split("/")))
+          : await this.blob.put(new TextEncoder().encode(tree.sources[path]), expected);
         if (actual !== expected) throw new FactoryError("EPOCH_MISMATCH", "Registry 文件在冻结期间发生变化", { path });
       }
     }

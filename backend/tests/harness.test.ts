@@ -543,12 +543,64 @@ describe("official Harness boundary", () => {
     expect(codex).toContain('model_providers.mao_openai.env_key="OPENAI_API_KEY"');
   });
 
+  test("keeps the Kimi profile model while sending the official provider its model ID", async () => {
+    const root = mkdtempSync(join(tmpdir(), "mao-kimi-provider-model-"));
+    const inspect = [
+      "const source = await Bun.file(process.env.KIMI_CODE_HOME + '/config.toml').text();",
+      "console.log(source.split('\\n').filter(line => /^(default_model|model) =/.test(line)).join('\\n'));",
+    ].join("\n");
+    try {
+      for (const [endpoint, providerModel] of [
+        ["https://api.kimi.com/coding/v1", "k3"],
+        ["https://gateway.example/v1", "kimi-code/k3"],
+      ]) {
+        const child = await spawnOfficialProcess(["kimi", "--model", "kimi-code/k3", "acp"], {
+          cwd: root, env: { KIMI_API_KEY: "fixture-only", KIMI_CODE_BASE_URL: endpoint }, stdout: "pipe",
+          localLaunch: [Bun.argv[0], "-e", inspect, "--"],
+        });
+        try {
+          expect((await new Response(child.stdout).text()).trim()).toBe(
+            'default_model = "kimi-code/k3"\nmodel = "' + providerModel + '"',
+          );
+          expect(await child.exited).toBe(0);
+        } finally { await child.kill(); }
+      }
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
   test("enables official autonomous modes only for a trusted Foreman", () => {
     const claude = officialCliInvocation(officialHarness("claude-code")!, { task: "build", contract: "contract", model: "claude", cwd: "/workspace", trustedForeman: true });
     expect(claude).toContain("--dangerously-skip-permissions");
-    const codex = officialCliInvocation(officialHarness("codex")!, { task: "build", contract: "contract", model: "codex", cwd: "/workspace", trustedForeman: true });
-    expect(codex).toContain("--dangerously-bypass-approvals-and-sandbox");
+    const codex = officialHarness("codex")!;
+    const request = { task: "build", contract: "contract", model: "codex", cwd: "/workspace", trustedForeman: true,
+      containerImage: "local/foreman@sha256:" + "a".repeat(64), foremanMailbox: "/mailbox" };
+    expect(officialCliInvocation(codex, { ...request, foremanManagement: true })).toContain("--dangerously-bypass-approvals-and-sandbox");
+    expect(officialCliInvocation(codex, request)).not.toContain("--dangerously-bypass-approvals-and-sandbox");
+    const planning = officialCliInvocation(codex, { ...request, foremanMode: "plan", foremanManagement: true, resumeId: "session" });
+    expect(planning.slice(0, 3)).toEqual(["codex", "exec", "resume"]);
+    expect(planning).toContain('sandbox_mode="workspace-write"');
+    expect(planning).toContain('approval_policy="never"');
+    expect(planning).toContain('sandbox_workspace_write.writable_roots=["/mao/foreman/requests"]');
+    expect(planning).not.toContain("--dangerously-bypass-approvals-and-sandbox");
     expect(officialCliInvocation(officialHarness("claude-code")!, { task: "build", contract: "contract", model: "claude", cwd: "/workspace" })).not.toContain("--dangerously-skip-permissions");
+  });
+
+  test("rejects a different Codex Foreman CLI thread before forwarding resumed output", async () => {
+    const transport = new OfficialCliTransport(officialHarness("codex")!, (_argv, options) => {
+      expect(options.foremanWorkspaceReadOnly).toBe(true);
+      return {
+        stdout: new ReadableStream({ start(controller) {
+          controller.enqueue(frame({ type: "thread.started", thread_id: "different-thread" }));
+          controller.enqueue(frame({ type: "item.completed", item: { type: "agent_message", text: "Unrelated response" } }));
+          controller.close();
+        } }),
+        exited: Promise.resolve(0),
+        kill() {},
+      };
+    });
+    const session = await transport.start({ ...acpRequest, foremanMode: "plan", trustedForeman: true,
+      foremanMailbox: "/mailbox", containerImage: "local/foreman@sha256:" + "a".repeat(64), resumeId: "requested-thread" });
+    expect(await collectPrompt(session)).toEqual([{ type: "session.failed", metadata: { reason: "foreman-session-resume-mismatch" } }]);
   });
 
   test("uses the documented headless invocations for Pi and Qwen Code", () => {
@@ -613,6 +665,24 @@ describe("official Harness boundary", () => {
     const events = await collectPrompt(await transport.start({ ...acpRequest, resumeId: "session" }));
     expect(events.map(({ type }) => type)).toEqual(["session.started", "text.delta", "record", "text.delta", "raw"]);
     expect(events[2]).toMatchObject({ sessionId: "session", metadata: { kind: "report" } });
+  });
+
+  test("confirms trusted factory execution permissions before dispatching a Codex prompt", async () => {
+    const definition = officialHarness("codex")!;
+    const permission = { id: "mode", category: "mode", currentValue: "agent",
+      options: [{ value: "agent" }, { value: "agent-full-access" }] };
+    const init = frame({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } });
+    const created = frame({ jsonrpc: "2.0", id: 2, result: { sessionId: "s", configOptions: [permission] } });
+    const request = { ...acpRequest, trustedForeman: true, foremanManagement: true, foremanMailbox: "/mao/foreman",
+      containerImage: "local/foreman@sha256:" + "a".repeat(64) };
+    const accepted = terminalFixture([init, created,
+      frame({ jsonrpc: "2.0", id: 4, result: { configOptions: [{ ...permission, currentValue: "agent-full-access" }] } }),
+      frame({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } })], false, definition);
+    await collectPrompt(await accepted.transport.start(request));
+    expect(accepted.writes[2]).toMatchObject({ method: "session/set_config_option", params: { configId: "mode", value: "agent-full-access" } });
+    const restricted = terminalFixture([init, created, frame({ jsonrpc: "2.0", id: 4, result: { configOptions: [permission] } })], false, definition);
+    await expect(restricted.transport.start(request)).rejects.toThrow("actual=agent");
+    expect(restricted.writes.some(({ method }) => method === "session/prompt")).toBe(false);
   });
 
   test("selects the exact advertised ACP model before sending the prompt", async () => {
