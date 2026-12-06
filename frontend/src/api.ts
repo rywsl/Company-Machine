@@ -4,6 +4,7 @@ import type {
   AssetPageData,
   AssetRecord,
   Bootstrap,
+  BusinessBundleExportSummary,
   BusinessBundleInstallation,
   BusinessBundleTarget,
   BusinessRun,
@@ -423,8 +424,8 @@ async function downloadFile(path: string, name: string, fallback: string, showSe
   window.setTimeout(() => URL.revokeObjectURL(href), 30_000);
 }
 
-async function downloadArchive(path: string, init: RequestInit = {}): Promise<void> {
-  const { download } = await api<{ download: string }>(path, { ...init, redirect: "error" });
+async function downloadArchive(path: string, init: RequestInit = {}): Promise<BusinessBundleExportSummary | undefined> {
+  const { download, summary } = await api<{ download: string; summary?: BusinessBundleExportSummary }>(path, { ...init, redirect: "error" });
   const target = new URL(download, window.location.origin);
   if (target.origin !== window.location.origin || !target.pathname.startsWith("/api/archive-downloads/")) throw new Error("归档下载地址无效");
   const link = document.createElement("a");
@@ -434,6 +435,7 @@ async function downloadArchive(path: string, init: RequestInit = {}): Promise<vo
   document.body.append(link);
   link.click();
   link.remove();
+  return summary;
 }
 
 type ArchiveUpload = { id: string; token: string; offset: number; chunkSize: number };
@@ -555,11 +557,11 @@ export const fetchAssetFile = async (path: string): Promise<Blob> => {
 };
 export const downloadBusinessPackage = (systemId: string) =>
   downloadArchive(`/api/v1/business-systems/${encodeURIComponent(systemId)}/package`);
-export const downloadBusinessBundle = (targets: BusinessBundleTarget[], includeSensitive?: string[]) =>
+export const downloadBusinessBundle = (targets: BusinessBundleTarget[]) =>
   downloadArchive("/api/v1/business-bundles/export", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ targets, includeSensitive }),
+    body: JSON.stringify({ targets }),
   });
 export const importBusinessBundle = (file: File, progress?: (offset: number, size: number) => void) =>
   uploadArchive<{ installationId: string; acceptance?: string; state?: BusinessBundleInstallation["state"]; rollbackAvailable?: boolean; members?: BusinessBundleInstallation["members"]; systems?: Array<{ id: string; name: string; sourceId?: string; kind?: string }> }>(file, "zip", progress).then((result) => ({
@@ -572,7 +574,12 @@ export const getBusinessBundleInstallation = (installationId: string, signal?: A
   api<BusinessBundleInstallation>(`/api/v1/business-bundles/${encodeURIComponent(installationId)}`, { signal });
 export const acceptBusinessBundle = (installationId: string, bindings: {
   run_key: string;
-  members: Record<string, { registry_root?: string; kernel_inputs?: unknown; inputs?: string[] }>;
+  members: Record<string, {
+    registry_root?: string;
+    kernel_inputs?: unknown;
+    inputs?: string[];
+    parameters?: Record<string, BusinessRunParameterValue>;
+  }>;
 }) => api<BusinessBundleInstallation>(`/api/v1/business-bundles/${encodeURIComponent(installationId)}/accept`, {
   method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(bindings),
 });
@@ -580,7 +587,13 @@ export const rollbackBusinessBundle = (installationId: string) =>
   api<BusinessBundleInstallation>(`/api/v1/business-bundles/${encodeURIComponent(installationId)}/rollback`, { method: "POST" });
 export const importBusinessPackage = (file: File, progress?: (offset: number, size: number) => void) =>
   uploadArchive<{ system: { id: string; name: string }; acceptance: "needs_acceptance" }>(file, "tar", progress);
-export const acceptBusinessPackage = (systemId: string, bindings: { registry_root?: string; kernel_inputs?: unknown; inputs?: string[]; run_key?: string }) =>
+export const acceptBusinessPackage = (systemId: string, bindings: {
+  registry_root?: string;
+  kernel_inputs?: unknown;
+  inputs?: string[];
+  parameters?: Record<string, BusinessRunParameterValue>;
+  run_key?: string;
+}) =>
   api<{ state: "accepted"; admitted: number; acceptanceRunId?: string }
     | { state: "needs_acceptance"; runStatus: "not_started" | "queued" | "running" | "completed" | "failed" | "cancelled"; runId?: string }>(`/api/v1/business-systems/${encodeURIComponent(systemId)}/accept`, {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(bindings),

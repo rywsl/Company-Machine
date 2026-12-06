@@ -1,14 +1,17 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
 import {
   acceptBusinessBundle,
   acceptBusinessPackage,
   downloadBusinessBundle,
   downloadBusinessPackage,
+  getGraph,
   importBusinessBundle,
   importBusinessPackage,
   rollbackBusinessBundle,
 } from "./api";
-import type { AssetRecord, BusinessBundleInstallation, BusinessBundleTarget } from "./types";
+import { BusinessRunParameters, readBusinessRunParameters } from "./components/BusinessRunParameters";
+import type { AssetRecord, BusinessBundleExportSummary, BusinessBundleInstallation, BusinessBundleTarget, BusinessRunParameter } from "./types";
+import { t, type Locale } from "./i18n";
 
 type PackagePanelProps = {
   action: "import" | "accept";
@@ -47,7 +50,46 @@ export function BusinessPackagePanel({
   const [bundleRegistry, setBundleRegistry] = useState<Record<string, string>>({});
   const [bundleInputs, setBundleInputs] = useState<Record<string, string>>({});
   const [bundleRefs, setBundleRefs] = useState<Record<string, string>>({});
+  const [parameterFields, setParameterFields] = useState<Record<string, BusinessRunParameter[]>>({});
+  const [parameterValues, setParameterValues] = useState<Record<string, Record<string, string>>>({});
+  const [parameterError, setParameterError] = useState("");
+  const [parameterReload, setParameterReload] = useState(0);
   const importing = action === "import";
+  const members = installation?.members;
+  const parameterSystemIds = useMemo(() => {
+    if (importing) return members?.map(({ id }) => id) ?? [];
+    return systemId ? [systemId] : [];
+  }, [importing, members, systemId]);
+  const parametersPending = parameterSystemIds.some((id) => !Object.hasOwn(parameterFields, id));
+
+  useEffect(() => {
+    if (!parameterSystemIds.length) return;
+    const controller = new AbortController();
+    setParameterError("");
+    void Promise.all(parameterSystemIds.map(async (id) => {
+      const graph = await getGraph("workarea", id, controller.signal);
+      return [id, graph.metadata?.inputParameters ?? []] as const;
+    })).then((results) => {
+      if (!controller.signal.aborted) setParameterFields(Object.fromEntries(results));
+    }).catch((error) => {
+      if (!controller.signal.aborted) setParameterError(error instanceof Error ? error.message : "无法读取验收参数");
+    });
+    return () => controller.abort();
+  }, [parameterReload, parameterSystemIds]);
+
+  function acceptanceParameters(id: string, inputs: string[]) {
+    return readBusinessRunParameters(parameterFields[id] ?? [], parameterValues[id] ?? {}, inputs.length > 0);
+  }
+
+  function renderParameters(id: string) {
+    const fields = parameterFields[id];
+    if (!fields?.length) return null;
+    return (
+      <BusinessRunParameters fields={fields} values={parameterValues[id] ?? {}} disabled={busy}
+        onChange={(key, value) => setParameterValues((current) => ({ ...current, [id]: { ...current[id], [key]: value } }))} />
+    );
+  }
+
   const pendingText = {
     not_started: "尚未启动验收",
     queued: "验收已排队",
@@ -94,10 +136,12 @@ export function BusinessPackagePanel({
           .map((ref) => ref.trim())
           .filter(Boolean);
         const refs = [...new Set([...selectedRefs, ...manualRefs])];
+        const parameters = start ? acceptanceParameters(systemId, refs) : undefined;
         const result = await acceptBusinessPackage(systemId, {
           ...(registry.trim() ? { registry_root: registry.trim() } : {}),
           ...(kernelInputs === undefined ? {} : { kernel_inputs: kernelInputs }),
           ...(refs.length ? { inputs: refs } : {}),
+          ...(parameters && { parameters }),
           ...(start ? { run_key: crypto.randomUUID() } : {}),
         });
         if (result.state === "accepted") {
@@ -123,10 +167,12 @@ export function BusinessPackagePanel({
         const rawInputs = bundleInputs[member.id]?.trim();
         if (rawInputs) kernelInputs = JSON.parse(rawInputs);
         const refs = (bundleRefs[member.id] ?? "").split("\n").map((ref) => ref.trim()).filter(Boolean);
+        const parameters = acceptanceParameters(member.id, refs);
         return [member.id, {
           ...(bundleRegistry[member.id]?.trim() ? { registry_root: bundleRegistry[member.id].trim() } : {}),
           ...(kernelInputs === undefined ? {} : { kernel_inputs: kernelInputs }),
           ...(refs.length ? { inputs: refs } : {}),
+          ...(parameters && { parameters }),
         }];
       }));
       if (!start) {
@@ -171,6 +217,11 @@ export function BusinessPackagePanel({
       <span className="eyebrow">{importing ? "TURNKEY PACKAGE IMPORT" : "BUYER ACCEPTANCE WIZARD"}</span>
       <h2>{title}</h2>
       <form className="intake-form" onSubmit={onSubmit}>
+        {parametersPending && (parameterError ? (
+          <div className="context-note" role="alert">
+            {parameterError} <button type="button" className="text-button" onClick={() => setParameterReload((version) => version + 1)}>重试</button>
+          </div>
+        ) : <div className="context-note" role="status">正在读取验收参数…</div>)}
         {importing && !installation ? (
           <>
             <div className="file-picker-card package-file-picker">
@@ -196,6 +247,7 @@ export function BusinessPackagePanel({
                   {member.missing?.length ? <div className="context-note">待配置：{member.missing.join("、")}</div> : null}
                   {member.missing?.some((resource) => resource.startsWith("platform/")) &&
                     <div className="context-note">此归档省略了验收所需的数据。请从源工厂重新导出包含这些数据的归档，再导入。</div>}
+                  {renderParameters(member.id)}
                   <label className="config-field">
                     <span>买方 Registry 绝对路径（可选）</span>
                     <input value={bundleRegistry[member.id] ?? ""} onChange={(event) => setBundleRegistry((current) => ({ ...current, [member.id]: event.target.value }))} />
@@ -219,6 +271,7 @@ export function BusinessPackagePanel({
         ) : (
           <>
             <p>请先在项目资源中配置此生产单元需要的凭据，随后启动买方验收运行以核验产线交付质量。</p>
+            {systemId && renderParameters(systemId)}
             <div className="wizard-steps">
               <div className="wizard-step">
                 <strong>步骤 1 · 核对项目凭据</strong>
@@ -276,11 +329,11 @@ export function BusinessPackagePanel({
             </details>
           </>
         )}
-        <button className="primary-button" type="submit" disabled={busy || (importing && !installation && !file)}>
+        <button className="primary-button" type="submit" disabled={busy || parametersPending || (importing && !installation && !file)}>
           {busy ? "处理中…" : importing && installation ? "启动整包验收运行" : importing ? title : "启动验收运行"}
         </button>
         {importing && installation && (
-          <button type="button" className="secondary-button" disabled={busy} onClick={() => void submitBundle(false)}>保存配置检查</button>
+          <button type="button" className="secondary-button" disabled={busy || parametersPending} onClick={() => void submitBundle(false)}>保存配置检查</button>
         )}
         {!importing && (
           <button type="button" className="secondary-button" disabled={busy} onClick={() => void submit(false)}>
@@ -325,34 +378,32 @@ export function BusinessPackageExport({ systemId }: { systemId: string }) {
   );
 }
 
-export function BusinessBundleExport({ targets }: { targets: BusinessBundleTarget[] }) {
+export function BusinessBundleExport({ targets, locale }: { targets: BusinessBundleTarget[]; locale: Locale }) {
   const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState("");
-  const [migration, setMigration] = useState(false);
-  const [resourceIds, setResourceIds] = useState("");
+  const [receipt, setReceipt] = useState<{ summary?: BusinessBundleExportSummary; error?: string }>();
   const download = async () => {
-    if (!targets.length) return;
+    if (busy || !targets.length) return;
     setBusy(true);
-    setMessage("");
+    setReceipt(undefined);
     try {
-      await downloadBusinessBundle(targets, migration ? resourceIds.trim().split(/\s+/).filter(Boolean) : undefined);
+      setReceipt({ summary: await downloadBusinessBundle(targets) });
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "生产单元业务包导出失败");
+      setReceipt({ error: error instanceof Error ? error.message : t(locale, "factoryExportError") });
     } finally {
       setBusy(false);
     }
   };
+  const summary = receipt?.summary;
+  const numbers = new Intl.NumberFormat(locale);
+  const message = receipt?.error ?? (summary
+    ? Object.entries(summary).reduce((message, [key, count]) => message.replace(`{${key}}`, numbers.format(count)), t(locale, "factoryExportSummary"))
+    : t(locale, "factoryExportDownloaded"));
   return (
     <>
-      <button className="secondary-button" onClick={() => void download()} disabled={busy}>
-        {busy ? "正在导出…" : `导出已选生产单元（${targets.length}）`}
+      <button type="button" className="secondary-button" onClick={() => void download()} disabled={busy}>
+        {busy ? t(locale, "factoryExporting") : t(locale, "factoryExportSelected").replace("{count}", String(targets.length))}
       </button>
-      <details className="wizard-step">
-        <summary>导出选项</summary>
-        <label><input type="checkbox" checked={migration} onChange={(event) => setMigration(event.target.checked)} disabled={busy} /> 包含指定敏感资源</label>
-        {migration && <label>敏感资源标识<textarea value={resourceIds} onChange={(event) => setResourceIds(event.target.value)} disabled={busy} /></label>}
-      </details>
-      {message && <span className="context-note" role="alert">{message}</span>}
+      {receipt && <span className="context-note breakable factory-export-note" role={receipt.error ? "alert" : "status"}>{message}</span>}
     </>
   );
 }

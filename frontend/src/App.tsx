@@ -2963,9 +2963,23 @@ function ComposePage({
     const kind = projection === "web_read_model.registry_line" || Boolean(node.metadata?.line) ? "registry_line" : "business_system";
     return [{ id: node.id, kind, label: node.label }];
   });
+  const factory = scope === "factory";
+  const detail = selected && !harnessConfigRole && (
+    <NodeDetail
+      node={selected}
+      graph={graph}
+      bootstrap={bootstrap}
+      onOpenAsset={onOpenAsset}
+      onConfigureOperator={onConfigureOperator}
+      onBindingSaved={onBindingSaved}
+      onUpdateWorkarea={onUpdateWorkarea}
+      onAskForeman={onAskForeman}
+      onClose={() => onSelect(null)}
+    />
+  );
 
   const renderPage = (releaseControls?: ReactNode, editor?: GraphCanvasEditor) => (
-    <section className={`compose-page ${scope === "factory" ? "factory-compose-page" : "workarea-compose-page"}`}>
+    <section className={`compose-page ${factory ? "factory-compose-page" : "workarea-compose-page"}`}>
       <div className="compose-head">
         <div>
           {scope === "workarea" ? (
@@ -3019,9 +3033,9 @@ function ComposePage({
           )}
           {scope === "factory" && selectedTargets.length > 0 && (
             <>
-              <span className="row-state good">已选 {selectedTargets.length} 个生产单元</span>
-              <BusinessBundleExport targets={selectedTargets} />
-              <button type="button" className="text-button" onClick={onClearFactorySelection}>清空选择</button>
+              <span className="row-state good">{t(locale, "factorySelectedCount").replace("{count}", String(selectedTargets.length))}</span>
+              <BusinessBundleExport targets={selectedTargets} locale={locale} />
+              <button type="button" className="text-button" onClick={onClearFactorySelection}>{t(locale, "factoryClearSelection")}</button>
             </>
           )}
           {isBusinessSystem && (
@@ -3086,22 +3100,10 @@ function ComposePage({
             ? t(locale, factoryRunFilter === "running" ? "factoryFilterNoRunning" : "factoryFilterNoIdle")
             : undefined}
         />
+        {!editor && factory && detail}
       </div>
 
-      {!editor && selected && !harnessConfigRole && createPortal(
-        <NodeDetail
-          node={selected}
-          graph={graph}
-          bootstrap={bootstrap}
-          onOpenAsset={onOpenAsset}
-          onConfigureOperator={onConfigureOperator}
-          onBindingSaved={onBindingSaved}
-          onUpdateWorkarea={onUpdateWorkarea}
-          onAskForeman={onAskForeman}
-          onClose={() => onSelect(null)}
-        />,
-        document.body,
-      )}
+      {!editor && !factory && detail && createPortal(detail, document.body)}
       {!editor && harnessConfigRole && createPortal(
         <HarnessConfigPanel
           key={`${harnessConfigRole}:${harnessConfigRuntime}`}

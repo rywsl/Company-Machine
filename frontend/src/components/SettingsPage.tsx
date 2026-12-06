@@ -358,7 +358,7 @@ export function SettingsPage({
       </div>
       <ScheduledTasks locale={locale} revision={scheduledTaskRevision} onOpenRun={onOpenRun} />
       <section className="panel shared-settings-card"><BrowserSettings /></section>
-      <MachineGatewaySettings expanded={initialSection === "machine-gateway"} />
+      <MachineGatewaySettings locale={locale} expanded={initialSection === "machine-gateway"} />
       <section className="panel shared-settings-card">
         <div className="panel-head"><div><span className="eyebrow">Language</span><h2>{t(locale, "settings")}</h2></div></div>
         <div className="config-grid">
