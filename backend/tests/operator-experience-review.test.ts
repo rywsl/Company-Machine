@@ -156,10 +156,67 @@ for (const backend of ["sync", "async"]) {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  test(`${backend} pauses automatic patrols and resumes at the next valid slot`, async () => {
+    const clock = new FakeClock();
+    const store = backend === "sync" ? new SqliteStore(":memory:", ":memory:", { clock })
+      : await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" })), { clock });
+    const settings = (foremanPatrolEnabled: boolean) => ({ autonomy: { foremanPatrolEnabled, experienceReviewIntervalHours: 2 } });
+    const toggle = (wasEnabled: boolean, enabled: boolean) => store instanceof SqliteStore
+      ? store.db.transaction(() => {
+        store.setPlatformRecord("platform_settings", settings(enabled));
+        store.applyForemanPatrolSetting(wasEnabled, enabled);
+      }).immediate()
+      : store.updateSettingsWithPatrol(db => store.setPlatformRecord("platform_settings", settings(enabled), db));
+    try {
+      await store.setPlatformRecord("platform_settings", { autonomy: { experienceReviewIntervalHours: 2 } });
+      const [, , , fourth, fifth] = await store.scheduledForemanPatrols(5);
+      await store.cancelScheduledForemanPatrol(fourth.id);
+      await store.appendEvent("artifact.created", { artifactId: "before-pause" });
+      clock.advance(2 * 3600);
+      await store.recoverScheduledTasks();
+      const [waiting] = await store.listQueuedForemanMessageIds();
+      expect(waiting).toBeDefined();
+      const running = await store.enqueueForemanTalk({ role: "system", body: "巡检运行中", metadata: { kind: "foreman_patrol" } });
+      await store.claimForemanMessage(running.envelope.id, "patrol-owner");
+      const ordinary = await store.enqueueForemanTalk({ role: "user", body: "保留此任务" });
+
+      await toggle(true, false);
+      await toggle(false, false);
+      expect(await store.scheduledForemanPatrols(5)).toEqual([]);
+      expect(await store.cancelScheduledForemanPatrol(fifth.id)).toBeUndefined();
+      expect(await store.getForemanMessage(waiting)).toMatchObject({ status: "cancelled" });
+      expect(await store.retryCancelledForemanTurn(waiting)).toMatchObject({ code: "FOREMAN_PATROL_PAUSED" });
+      expect(await store.ownsForemanClaim(running.envelope.id, "patrol-owner")).toBe(true);
+      expect(await store.listQueuedForemanMessageIds()).toEqual([ordinary.envelope.id]);
+      await store.completeForemanMessage(running.envelope.id, "patrol-owner");
+      await store.appendEvent("artifact.created", { artifactId: "during-pause" });
+      clock.advance(4 * 3600);
+      await store.recoverScheduledTasks();
+      expect(await store.listQueuedForemanMessageIds()).toEqual([ordinary.envelope.id]);
+
+      await toggle(false, true);
+      await toggle(true, true);
+      expect(await store.scheduledForemanPatrols(1)).toEqual([fifth]);
+      await store.recoverScheduledTasks();
+      expect(await store.listQueuedForemanMessageIds()).toEqual([ordinary.envelope.id]);
+      clock.advance(4 * 3600);
+      await store.recoverScheduledTasks();
+      expect(await store.listQueuedForemanMessageIds()).toHaveLength(2);
+      expect((await store.eventsAfter()).filter(event => event.type === foremanPatrolScheduledEvent).at(-1)?.data)
+        .toMatchObject({ scheduledAt: fifth.scheduledAt });
+    } finally { await store.close(); }
+  });
 }
 
 test("experience review accepts a positive whole number of hours and defaults to one day", () => {
   expect(defaultPlatformSettings().autonomy.experienceReviewIntervalHours).toBe(24);
+  expect(defaultPlatformSettings().autonomy.foremanPatrolEnabled).toBe(true);
+  expect(validatePlatformSettingsPatch({ autonomy: { foremanPatrolEnabled: false } }))
+    .toEqual({ autonomy: { foremanPatrolEnabled: false } });
+  for (const value of [0, "false", null]) {
+    expect(() => validatePlatformSettingsPatch({ autonomy: { foremanPatrolEnabled: value } })).toThrow();
+  }
   for (const value of [0, -2, 0.5, "6", null]) {
     expect(() => validatePlatformSettingsPatch({ autonomy: { experienceReviewIntervalHours: value } })).toThrow();
   }

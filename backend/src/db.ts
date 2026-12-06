@@ -13,7 +13,7 @@ import { activeForemanPatrol, cancellablePatrolId, consumeExperienceChanges, due
   foremanPatrolCancelledEvent, foremanPatrolMessage, foremanPatrolScheduledEvent, foremanPatrolSchema, foremanPatrolSkippedEvent, foremanPatrolWork,
   futurePatrolStart, initialPatrolSchedule, insertPatrolCancellation, lastSkippedExperienceReview, legacyExperienceReviewOccurrence,
   parsePatrolOccurrenceId, patrolCancellation, patrolCancellationReceipt, patrolInterval, patrolOccurrence, pendingExperienceReview,
-  readPatrolSchedule, scheduledPatrols, upcomingPatrolCancellations, type PatrolCancellationRow } from "./operator-experience-review";
+  foremanPatrolEnabled, isForemanPatrolKind, patrolTurnPaused, queuedSystemTurns, readPatrolSchedule, scheduledPatrols, upcomingPatrolCancellations, type PatrolCancellationRow } from "./operator-experience-review";
 import { recoverableOperatorFaultParams, retryFaultedUnit, unitFaultDetails } from "./operator-faults";
 import { faultTurnOutcome, followupEvidence, unattendedFaults, verifiedFaultEnvelope, type UnattendedFault } from "./operator-faults";
 import { cancelFaultExternalWaitRecord, cancellableFaultExternalWait, faultExternalAction, faultExternalWake, faultFollowUpOwner,
@@ -3084,9 +3084,11 @@ export class SqliteStore {
   }
 
   scheduledForemanPatrols(limit: number) {
+    const settings = this.getPlatformRecord("platform_settings")?.value;
+    if (!foremanPatrolEnabled(settings)) return [];
     const existing = this.getPlatformRecord(experienceReviewStateKey)?.value;
     const schedule = (existing && readPatrolSchedule(existing)) ?? this.db.transaction(() => this.patrolState()).immediate().schedule;
-    const interval = patrolInterval(this.getPlatformRecord("platform_settings")?.value);
+    const interval = patrolInterval(settings);
     const start = futurePatrolStart(schedule, interval, this.clock.now().getTime());
     if (!Number.isFinite(new Date(start).getTime())) return [];
     return scheduledPatrols(start, interval, limit, this.db.query<PatrolCancellationRow>(upcomingPatrolCancellations).all(start));
@@ -3094,8 +3096,9 @@ export class SqliteStore {
 
   cancelScheduledForemanPatrol(id: string) {
     return this.db.transaction(() => {
-      const { state, schedule } = this.patrolState();
       const settings = this.getPlatformRecord("platform_settings")?.value;
+      if (!foremanPatrolEnabled(settings)) return;
+      const { state, schedule } = this.patrolState();
       const parsedId = parsePatrolOccurrenceId(id);
       const old = parsedId === undefined ? lastSkippedExperienceReview(state.lastSkip) : undefined;
       if (old?.id === id) return { patrol: { id, scheduledAt: old.scheduledAt, cancelledAt: old.skippedAt }, events: [] };
@@ -3115,13 +3118,17 @@ export class SqliteStore {
 
   recoverScheduledTasks() {
     const events = this.recoverOperatorFaults();
+    const settings = this.getPlatformRecord("platform_settings")?.value;
+    if (!foremanPatrolEnabled(settings)) return events;
     const state = this.getPlatformRecord(experienceReviewStateKey)?.value;
     const schedule = state && readPatrolSchedule(state);
-    if (schedule && duePatrol(schedule, patrolInterval(this.getPlatformRecord("platform_settings")?.value), this.clock.now().getTime()) === undefined) return events;
+    if (schedule && duePatrol(schedule, patrolInterval(settings), this.clock.now().getTime()) === undefined) return events;
     const patrol = this.db.transaction(() => {
+      const settings = this.getPlatformRecord("platform_settings")?.value;
+      if (!foremanPatrolEnabled(settings)) return [];
       const { state, schedule } = this.patrolState();
       const now = this.timestamp();
-      const due = duePatrol(schedule, patrolInterval(this.getPlatformRecord("platform_settings")?.value), Date.parse(now));
+      const due = duePatrol(schedule, patrolInterval(settings), Date.parse(now));
       if (due === undefined) return [];
       const checked = { ...state, ...schedule, checkedThrough: due };
       if (this.db.query(patrolCancellation).get(due)) {
@@ -3143,6 +3150,27 @@ export class SqliteStore {
       return [...task.events, this.appendEvent(foremanPatrolScheduledEvent, { ...patrolOccurrence(due), inboxId: task.envelope.id })];
     }).immediate();
     return [...events, ...patrol];
+  }
+
+  private cancelQueuedForemanPatrols() {
+    const events: Event[] = [];
+    for (const { id, metadata } of this.db.query<{ id: string; metadata: string }>(queuedSystemTurns).all()) {
+      if (!isForemanPatrolKind(parseJson(metadata).kind)) continue;
+      const cancelled = this.cancelForemanTurn(id, "queued");
+      if (cancelled) events.push(cancelled.event);
+    }
+    return events;
+  }
+
+  applyForemanPatrolSetting(wasEnabled: boolean, enabled: boolean) {
+    if (enabled === wasEnabled) return [];
+    const events = this.cancelQueuedForemanPatrols();
+    if (!enabled) return events;
+    const { state, schedule } = this.patrolState();
+    this.setPlatformRecord(experienceReviewStateKey, {
+      ...state, ...schedule, checkedThrough: Math.max(schedule.checkedThrough, this.clock.now().getTime()),
+    });
+    return events;
   }
 
   listTalkMessages(limit?: number, { excludeCancelled = false } = {}): TalkMessage[] {
@@ -3237,6 +3265,10 @@ export class SqliteStore {
       if (!original || original.status !== "cancelled") {
         return { code: "FOREMAN_TURN_NOT_CANCELLED", error: "该厂长轮次未取消" };
       }
+      const message = cancelledSource(this.db.query<CancelledSourceRow>(cancelledForemanMessage).get(original.messageId));
+      if (!message) return { code: "FOREMAN_RETRY_SOURCE_INACTIVE", error: "找不到原厂长消息" };
+      if (message.role === "system" && isForemanPatrolKind(message.metadata.kind)
+        && !foremanPatrolEnabled(this.getPlatformRecord("platform_settings")?.value)) return patrolTurnPaused;
       const retryId = this.getPlatformRecord(cancelledRetryKey(id))?.value.inboxId;
       if (typeof retryId === "string") {
         const envelope = this.getForemanMessage(retryId);
@@ -3244,8 +3276,6 @@ export class SqliteStore {
         return envelope && message ? { envelope, message, duplicate: true, events: [] }
           : { code: "FOREMAN_RETRY_SOURCE_REPLACED", error: "该厂长轮次已重新提交" };
       }
-      const message = cancelledSource(this.db.query<CancelledSourceRow>(cancelledForemanMessage).get(original.messageId));
-      if (!message) return { code: "FOREMAN_RETRY_SOURCE_INACTIVE", error: "找不到原厂长消息" };
       const signal = cancelledRetrySignal(message);
       const run = foremanResultRun(message.metadata);
       const context = signal && this.db.query<CancelledRetrySource>(cancelledRetryContext)
@@ -3289,6 +3319,10 @@ export class SqliteStore {
 
   claimForemanMessage(id: string, claimToken = randomUuid()): ForemanEnvelope | undefined {
     return this.db.transaction(() => {
+      if (!foremanPatrolEnabled(this.getPlatformRecord("platform_settings")?.value)) {
+        const source = this.db.query<{ metadata: string }>(queuedSystemTurns + " AND inbox.id=?").get(id);
+        if (source && isForemanPatrolKind(parseJson(source.metadata).kind)) return;
+      }
       const claimedAt = this.timestamp();
       const changed = this.db.query("UPDATE foreman_outbox SET status='claimed',claim_token=?,claimed_at=?,started_at=COALESCE(started_at,?),last_event_at=?,business_status='in_progress',business_reason=NULL WHERE id=? AND status='queued'")
         .run(claimToken, claimedAt, claimedAt, claimedAt, id);

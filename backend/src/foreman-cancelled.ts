@@ -1,6 +1,7 @@
 import type { ForemanEnvelope, TalkMessage } from "./models";
 import type { AsyncStateDatabase, StateDatabase } from "./state-database";
 import { projectForemanTalkSources } from "./foreman-talk-source";
+import { isForemanPatrolKind, patrolTurnPaused } from "./operator-experience-review";
 
 type Database = StateDatabase | AsyncStateDatabase;
 type CancelledCursor = { at: string; id: string };
@@ -115,7 +116,7 @@ export function readCancelledCursor(value: string | null): CancelledCursor | nul
 export async function cancelledForemanPage(db: Database, now: Date, limit: number, cursor: CancelledCursor | undefined,
   visible: (message: TalkMessage) => boolean | Promise<boolean>,
   readTurn: (id: string) => ForemanEnvelope | undefined | Promise<ForemanEnvelope | undefined>,
-  wasRetried: (id: string) => boolean | Promise<boolean>, mayRetry: boolean) {
+  wasRetried: (id: string) => boolean | Promise<boolean>, mayRetry: boolean, patrolEnabled = true) {
   const after = new Date(now.getTime() - 86_400_000).toISOString();
   const count = Number.isSafeInteger(limit) ? Math.max(1, Math.min(100, limit)) : 30;
   const rows: Array<{ row: CancelledRow; message: TalkMessage; turn: ForemanEnvelope }> = [];
@@ -147,6 +148,7 @@ export async function cancelledForemanPage(db: Database, now: Date, limit: numbe
     const context = signal && await db.query<CancelledRetrySource>(cancelledRetryContext)
       .get(signal.signalId, signal.runId, signal.unitRunId, signal.systemId);
     const failure = !mayRetry ? { error: "当前凭据没有厂长重试权限" }
+      : !patrolEnabled && message.role === "system" && isForemanPatrolKind(message.metadata.kind) ? patrolTurnPaused
       : await wasRetried(row.id) ? { error: "已重新提交" }
       : cancelledRetryFailure(row.id, message, context, run && await db.query<RetryResultContext>(retryResultContext).get(run.id));
     const { text: _text, ...state } = turn;

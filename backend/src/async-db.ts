@@ -38,7 +38,7 @@ import { activeForemanPatrol, cancellablePatrolId, consumeExperienceChanges, due
   foremanPatrolCancelledEvent, foremanPatrolMessage, foremanPatrolScheduledEvent, foremanPatrolSchema, foremanPatrolSkippedEvent, foremanPatrolWork,
   futurePatrolStart, initialPatrolSchedule, insertPatrolCancellation, lastSkippedExperienceReview, legacyExperienceReviewOccurrence,
   parsePatrolOccurrenceId, patrolCancellation, patrolCancellationReceipt, patrolInterval, patrolOccurrence, pendingExperienceReview,
-  readPatrolSchedule, scheduledPatrols, upcomingPatrolCancellations, type PatrolCancellationRow } from "./operator-experience-review";
+  foremanPatrolEnabled, isForemanPatrolKind, patrolTurnPaused, queuedSystemTurns, readPatrolSchedule, scheduledPatrols, upcomingPatrolCancellations, type PatrolCancellationRow } from "./operator-experience-review";
 import { hasMatchingOperatorFaultContract, insertOperatorFaultVerification, linkedVerifiedOperatorFaults, markOperatorFaultVerification, operatorFaultContract, operatorFaultVerificationSource, operatorFaultVerificationUnavailable, type OperatorFaultVerification } from "./operator-faults";
 import { recoverableOperatorFaultParams, retryFaultedUnit, unitFaultDetails } from "./operator-faults";
 import { faultTurnOutcome, followupEvidence, unattendedFaults, verifiedFaultEnvelope, type UnattendedFault } from "./operator-faults";
@@ -2710,12 +2710,20 @@ export class AsyncBusinessStore {
     });
   }
 
-  private async lockPatrolState(db: AsyncStateDatabase) {
+  private async lockPatrolRecord(db: AsyncStateDatabase) {
     const key = this.dbDialect === "mysql" ? "`key`" : "key";
     await db.query(insertIgnore(this.dbDialect, "platform_kv", ["key", "value", "updated_at"], ["key"]))
       .run(experienceReviewStateKey, "{}", this.timestamp());
     const row = await db.query<{ value: string }>(`SELECT value FROM platform_kv WHERE ${key}=?${this.dbDialect === "sqlite" ? "" : " FOR UPDATE"}`).get(experienceReviewStateKey);
-    const state = parseJson(row?.value);
+    return parseJson(row?.value);
+  }
+
+  private async lockPatrolState(db: AsyncStateDatabase) {
+    const state = await this.lockPatrolRecord(db);
+    return this.initializePatrolState(db, state);
+  }
+
+  private async initializePatrolState(db: AsyncStateDatabase, state: Record<string, unknown>) {
     const schedule = readPatrolSchedule(state);
     if (schedule) return { state, schedule };
     const first = (await db.query<{ first_change: string | null }>(pendingExperienceReview).get())?.first_change;
@@ -2725,9 +2733,11 @@ export class AsyncBusinessStore {
   }
 
   async scheduledForemanPatrols(limit: number) {
+    const settings = (await this.getPlatformRecord("platform_settings"))?.value;
+    if (!foremanPatrolEnabled(settings)) return [];
     const existing = (await this.getPlatformRecord(experienceReviewStateKey))?.value;
     const schedule = (existing && readPatrolSchedule(existing)) ?? (await this.atomic(db => this.lockPatrolState(db))).schedule;
-    const interval = patrolInterval((await this.getPlatformRecord("platform_settings"))?.value);
+    const interval = patrolInterval(settings);
     const start = futurePatrolStart(schedule, interval, this.clock.now().getTime());
     if (!Number.isFinite(new Date(start).getTime())) return [];
     const cancellations = await this.db.query<PatrolCancellationRow>(upcomingPatrolCancellations).all(start);
@@ -2738,6 +2748,7 @@ export class AsyncBusinessStore {
     return this.atomic(async db => {
       const { state, schedule } = await this.lockPatrolState(db);
       const settings = (await this.getPlatformRecord("platform_settings", db))?.value;
+      if (!foremanPatrolEnabled(settings)) return;
       const parsedId = parsePatrolOccurrenceId(id);
       const old = parsedId === undefined ? lastSkippedExperienceReview(state.lastSkip) : undefined;
       if (old?.id === id) return { id, scheduledAt: old.scheduledAt, cancelledAt: old.skippedAt };
@@ -2758,13 +2769,17 @@ export class AsyncBusinessStore {
 
   async recoverScheduledTasks() {
     await this.recoverOperatorFaults();
+    const settings = (await this.getPlatformRecord("platform_settings"))?.value;
+    if (!foremanPatrolEnabled(settings)) return;
     const state = (await this.getPlatformRecord(experienceReviewStateKey))?.value;
     const schedule = state && readPatrolSchedule(state);
-    if (schedule && duePatrol(schedule, patrolInterval((await this.getPlatformRecord("platform_settings"))?.value), this.clock.now().getTime()) === undefined) return;
+    if (schedule && duePatrol(schedule, patrolInterval(settings), this.clock.now().getTime()) === undefined) return;
     await this.atomic(async db => {
       const { state, schedule } = await this.lockPatrolState(db);
+      const settings = (await this.getPlatformRecord("platform_settings", db))?.value;
+      if (!foremanPatrolEnabled(settings)) return;
       const now = this.timestamp();
-      const due = duePatrol(schedule, patrolInterval((await this.getPlatformRecord("platform_settings", db))?.value), Date.parse(now));
+      const due = duePatrol(schedule, patrolInterval(settings), Date.parse(now));
       if (due === undefined) return;
       const checked = { ...state, ...schedule, checkedThrough: due };
       if (await db.query(patrolCancellation).get(due)) {
@@ -2786,6 +2801,30 @@ export class AsyncBusinessStore {
       const task = await this.insertForemanTalk(db, foremanPatrolMessage(due, state));
       await this.setPlatformRecord(experienceReviewStateKey, { ...checked, lastReview: now, lastEventSeq: seq || schedule.lastEventSeq, inboxId: task.envelope.id }, db);
       await this.appendEventWith(db, foremanPatrolScheduledEvent, { ...patrolOccurrence(due), inboxId: task.envelope.id });
+    });
+  }
+
+  private async cancelQueuedForemanPatrols(db: AsyncStateDatabase) {
+    for (const { id, metadata } of await db.query<{ id: string; metadata: string }>(queuedSystemTurns).all()) {
+      if (isForemanPatrolKind(parseJson(metadata).kind)) await this.cancelForemanMessageWith(db, id, true);
+    }
+  }
+
+  async updateSettingsWithPatrol<T>(work: (db: AsyncStateDatabase, existing: Record<string, unknown> | undefined) => Promise<T>): Promise<T> {
+    return this.atomic(async db => {
+      const state = await this.lockPatrolRecord(db);
+      const existing = await this.getPlatformRecord("platform_settings", db, true);
+      const before = foremanPatrolEnabled(existing?.value);
+      const result = await work(db, existing?.value);
+      const enabled = foremanPatrolEnabled((await this.getPlatformRecord("platform_settings", db))?.value);
+      if (before !== enabled) await this.cancelQueuedForemanPatrols(db);
+      if (!before && enabled) {
+        const { schedule } = await this.initializePatrolState(db, state);
+        await this.setPlatformRecord(experienceReviewStateKey, {
+          ...state, ...schedule, checkedThrough: Math.max(schedule.checkedThrough, this.clock.now().getTime()),
+        }, db);
+      }
+      return result;
     });
   }
 
@@ -3081,6 +3120,7 @@ export class AsyncBusinessStore {
 
   async claimForemanMessage(id: string, claimToken = this.uuid()): Promise<ForemanEnvelope | undefined> {
     return this.atomic(async (db) => {
+      if (await this.cancelPausedForemanPatrol(db, id)) return;
       const at = this.timestamp();
       const result = await db.query("UPDATE foreman_outbox SET status='claimed',claim_token=?,claimed_at=?,started_at=COALESCE(started_at,?),last_event_at=?,business_status='in_progress' WHERE id=? AND status='queued'").run(claimToken, at, at, at, id);
       if (!result.changes) return undefined;
@@ -3088,6 +3128,14 @@ export class AsyncBusinessStore {
       await this.appendEventWith(db, "foreman.message.claimed", { id: value.id, messageId: value.messageId, status: value.status, claimedAt: value.claimedAt });
       return value;
     });
+  }
+
+  private async cancelPausedForemanPatrol(db: AsyncStateDatabase, id: string) {
+    if (foremanPatrolEnabled((await this.getPlatformRecord("platform_settings", db))?.value)) return false;
+    const source = await db.query<{ metadata: string }>(queuedSystemTurns + " AND inbox.id=?").get(id);
+    if (!source || !isForemanPatrolKind(parseJson(source.metadata).kind)) return false;
+    await this.cancelForemanMessageWith(db, id, true);
+    return true;
   }
 
   async getForemanExecution(id: string, db = this.db): Promise<ForemanExecution | undefined> {
@@ -3106,6 +3154,7 @@ export class AsyncBusinessStore {
       profile.id, profile.runtime, profile.model, profile.base_url, profile.image, profile.network, profile.execution_mode, credentialRef,
     ])).digest("hex");
     return this.atomic(async (db) => {
+      if (await this.cancelPausedForemanPatrol(db, id)) return;
       if (this.dbDialect === "sqlite") await db.query("UPDATE foreman_outbox SET status=status WHERE id=? AND status='queued'").run(id);
       const queued = await db.query<{ status: string }>("SELECT status FROM foreman_outbox WHERE id=?" + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE")).get(id);
       if (queued?.status !== "queued") return;
@@ -3255,25 +3304,27 @@ export class AsyncBusinessStore {
   }
 
   async cancelForemanMessage(id: string): Promise<ForemanEnvelope | undefined> {
-    return this.atomic(async (db) => {
-      const at = this.timestamp();
-      const changed = await db.query("UPDATE foreman_outbox SET status='cancelled',claim_token=NULL,completed_at=?,last_event_at=?,business_status='failed',business_reason='cancelled' WHERE id=? AND status IN ('queued','claimed')")
-        .run(at, at, id);
-      const row = await db.query("SELECT * FROM foreman_outbox WHERE id=?").get(id);
-      if (!row) return undefined;
-      if (changed.changes) {
-        const elapsedMs = Math.max(0, Date.parse(at) - Date.parse(row.started_at ?? row.queued_at ?? row.created_at));
-        await db.query("UPDATE foreman_outbox SET elapsed_ms=? WHERE id=?").run(elapsedMs, id);
-        row.elapsed_ms = elapsedMs;
-        await db.query(cancelForemanFaults).run(at, id);
-        await db.query(cancelForemanActions).run(at, id);
-        await db.query(cancelForemanSignals).run(at, id);
-        await this.releaseForemanExecution(db, id);
-        const { text: _text, ...state } = this.envelopeFromRow(row);
-        await this.appendEventWith(db, "foreman.message.cancelled", { ...state, inboxId: id, cancellable: false });
-      }
-      return this.envelopeFromRow(row);
-    });
+    return this.atomic(db => this.cancelForemanMessageWith(db, id));
+  }
+
+  private async cancelForemanMessageWith(db: AsyncStateDatabase, id: string, queuedOnly = false): Promise<ForemanEnvelope | undefined> {
+    const at = this.timestamp();
+    const changed = await db.query("UPDATE foreman_outbox SET status='cancelled',claim_token=NULL,completed_at=?,last_event_at=?,business_status='failed',business_reason='cancelled' WHERE id=? AND status IN ('queued',?)")
+      .run(at, at, id, queuedOnly ? "queued" : "claimed");
+    const row = await db.query("SELECT * FROM foreman_outbox WHERE id=?").get(id);
+    if (!row) return undefined;
+    if (changed.changes) {
+      const elapsedMs = Math.max(0, Date.parse(at) - Date.parse(row.started_at ?? row.queued_at ?? row.created_at));
+      await db.query("UPDATE foreman_outbox SET elapsed_ms=? WHERE id=?").run(elapsedMs, id);
+      row.elapsed_ms = elapsedMs;
+      await db.query(cancelForemanFaults).run(at, id);
+      await db.query(cancelForemanActions).run(at, id);
+      await db.query(cancelForemanSignals).run(at, id);
+      await this.releaseForemanExecution(db, id);
+      const { text: _text, ...state } = this.envelopeFromRow(row);
+      await this.appendEventWith(db, "foreman.message.cancelled", { ...state, inboxId: id, cancellable: false });
+    }
+    return this.envelopeFromRow(row);
   }
 
   private async releaseForemanExecution(db: AsyncStateDatabase, id: string, sessionId?: string): Promise<void> {
@@ -3293,6 +3344,10 @@ export class AsyncBusinessStore {
     const signal = cancelledRetrySignal(message);
     const run = foremanResultRun(message.metadata);
     return this.atomic(async (db) => {
+      if (message.role === "system" && isForemanPatrolKind(message.metadata.kind)) {
+        await this.lockPatrolRecord(db);
+        if (!foremanPatrolEnabled((await this.getPlatformRecord("platform_settings", db, true))?.value)) return patrolTurnPaused;
+      }
       if (signal || run) await this.lockBusinessRun(db, signal?.runId ?? run!.id);
       const locked = await db.query("SELECT id FROM foreman_outbox WHERE id=? AND status='cancelled'"
         + (this.dbDialect === "sqlite" ? "" : " FOR UPDATE")).get(id);
@@ -4520,9 +4575,10 @@ export class AsyncBusinessStore {
     return rows.map((row: any) => ({ id: row.id, seq: Number(row.seq), type: row.type, data: JSON.parse(row.data), createdAt: row.created_at }));
   }
 
-  async getPlatformRecord(key: string, db = this.db): Promise<{ value: Record<string, unknown>; updatedAt: string } | undefined> {
+  async getPlatformRecord(key: string, db = this.db, lock = false): Promise<{ value: Record<string, unknown>; updatedAt: string } | undefined> {
     const kCol = this.dbDialect === "mysql" ? "`key`" : "key";
-    const row = await db.query<{ value: string; updated_at: string }>(`SELECT value, updated_at FROM platform_kv WHERE ${kCol}=?`).get(key);
+    const lockClause = lock && this.dbDialect !== "sqlite" ? " FOR UPDATE" : "";
+    const row = await db.query<{ value: string; updated_at: string }>(`SELECT value, updated_at FROM platform_kv WHERE ${kCol}=?${lockClause}`).get(key);
     if (!row) return undefined;
     return { value: parseJson(row.value), updatedAt: row.updated_at };
   }
