@@ -4,9 +4,10 @@ import { t, type Locale, type TranslationKey } from "../i18n";
 import type { ScheduledTask } from "../types";
 import { LoadingIndicator } from "./LoadingIndicator";
 
-export function ScheduledTasks({ locale, revision, onOpenRun, children }: {
+export function ScheduledTasks({ locale, revision, patrolEnabled, onOpenRun, children }: {
   locale: Locale;
   revision: number;
+  patrolEnabled: boolean;
   children: ReactNode;
   onOpenRun: (target: { systemId: string; runId: string; unitRunId: string }) => void;
 }): ReactElement {
@@ -21,6 +22,11 @@ export function ScheduledTasks({ locale, revision, onOpenRun, children }: {
   const pending = useRef(false);
   const results = useRef<HTMLDivElement>(null);
   const confirmedCancellation = useRef<string>(undefined);
+
+  useEffect(() => {
+    setResultsHeight(undefined);
+    if (!patrolEnabled) setItems((current) => current?.filter(task => task.kind !== "foreman_patrol"));
+  }, [patrolEnabled]);
 
   useEffect(() => {
     if (busyTask) return;
@@ -51,7 +57,7 @@ export function ScheduledTasks({ locale, revision, onOpenRun, children }: {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [busyTask, reload, revision, patrolLimit]);
+  }, [busyTask, reload, revision, patrolLimit, patrolEnabled]);
 
   const cancel = async (task: ScheduledTask) => {
     if (pending.current || loading || !task.cancellable) return;
@@ -86,8 +92,8 @@ export function ScheduledTasks({ locale, revision, onOpenRun, children }: {
     }
   };
 
-  const tasks = items ?? [];
-  const canExpand = patrolLimit < 100 && tasks.filter(task => task.kind === "foreman_patrol").length >= patrolLimit;
+  const tasks = patrolEnabled ? items ?? [] : items?.filter(task => task.kind !== "foreman_patrol") ?? [];
+  const canExpand = patrolEnabled && patrolLimit < 100 && tasks.filter(task => task.kind === "foreman_patrol").length >= patrolLimit;
 
   return (
     <section className="panel shared-settings-card scheduled-tasks" aria-labelledby="scheduled-tasks-heading">
@@ -105,7 +111,7 @@ export function ScheduledTasks({ locale, revision, onOpenRun, children }: {
         <div className="scheduled-task-viewport" role="region" aria-labelledby="scheduled-tasks-heading" aria-busy={loading} tabIndex={0}>
           {loadError && <p className="context-note" role="alert">{t(locale, loadError)}</p>}
           {!items && loading && <LoadingIndicator label={t(locale, "scheduledTasksLoading")} />}
-          {items?.length === 0 && !loadError && <p className="context-note">{t(locale, "scheduledTasksEmpty")}</p>}
+          {items && tasks.length === 0 && !loadError && <p className="context-note">{t(locale, "scheduledTasksEmpty")}</p>}
           {tasks.length > 0 && (
             <ul className="scheduled-task-list">
               {tasks.map((task) => {

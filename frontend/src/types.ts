@@ -466,6 +466,7 @@ export interface PlatformSettings {
     overrides: Record<string, HarnessRuntimeOverride>;
   };
   autonomy: {
+    foremanPatrolEnabled: boolean;
     experienceReviewIntervalHours: number;
     mode: "standard" | "bypass";
     changesets: {

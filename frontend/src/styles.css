@@ -1160,6 +1160,7 @@ button:disabled {
   align-items: flex-end;
   flex-wrap: wrap;
   gap: 12px;
+  margin-top: 10px;
 }
 .foreman-patrol-settings button {
   flex: 0 0 auto;
@@ -3888,7 +3889,13 @@ button:disabled {
   border-top: 1px solid var(--border-default);
   padding-top: 14px;
 }
-.patrol-schedule-settings h3 { margin: 0 0 10px; font-size: 1rem; }
+.patrol-schedule-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.patrol-schedule-heading h3 { margin: 0; font-size: 1rem; }
 .scheduled-task-results {
   display: flex;
   flex-direction: column;
