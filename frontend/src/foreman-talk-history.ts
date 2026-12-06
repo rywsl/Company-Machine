@@ -15,7 +15,8 @@ export type TalkTurnGroup = {
 };
 
 function time(value?: string) {
-  return value ? Date.parse(value) || 0 : 0;
+  const parsed = value ? Date.parse(value) : Number.NaN;
+  return Number.isFinite(parsed) ? parsed : undefined;
 }
 
 export function groupForemanTalk(messages: TalkMessage[], turns: Record<string, ForemanTurn>): TalkTurnGroup[] {
@@ -32,16 +33,12 @@ export function groupForemanTalk(messages: TalkMessage[], turns: Record<string, 
     if (isForemanReply(message)) group.replies.push(message);
     else group.source = message;
   }
-  const ranked = [...groups.values()].map(group => {
+  const chronological = [...groups.values()].map(group => {
     const { turn, source } = group;
-    const status = turn?.status;
-    const done = status === "done" || status === "completed";
-    const active = status ? ["queued", "claimed", "processing", "waiting_foreman", "waiting_foreman_runtime"].includes(status)
-      : group.replies.some(reply => reply.id?.startsWith("live-"));
-    const last = group.replies.at(-1);
-    const queued = time(turn?.queuedAt ?? source?.createdAt ?? source?.at);
-    const ended = time(turn?.completedAt ?? last?.createdAt ?? last?.at);
-    return { group, rank: active ? 0 : done ? 2 : 1, when: active ? queued : ended || queued };
+    const standalone = !group.inboxId ? group.replies[0] : undefined;
+    const started = time(turn?.createdAt) ?? time(source?.createdAt) ?? time(source?.at) ?? time(turn?.queuedAt)
+      ?? time(standalone?.createdAt) ?? time(standalone?.at);
+    return { group, when: started ?? Number.MIN_SAFE_INTEGER };
   });
-  return ranked.sort((a, b) => a.rank - b.rank || a.when - b.when).map(item => item.group);
+  return chronological.sort((a, b) => a.when - b.when || a.group.key.localeCompare(b.group.key)).map(item => item.group);
 }
