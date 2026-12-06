@@ -1,0 +1,12 @@
+{
+  "manager": "windows-task",
+  "service": "MAO-AutoRecovery-162c0e9925",
+  "rows": [
+    {
+      "resource": "control",
+      "phase": "verified",
+      "detail": "[{\"path\":\"/healthz\",\"ok\":true},{\"path\":\"/readyz\",\"ok\":true}]",
+      "changed_at": "2026-12-06T09:03:58.192Z"
+    }
+  ]
+}

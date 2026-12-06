@@ -43,13 +43,13 @@ export async function readDispatchEvidence(db: StateDatabase | AsyncStateDatabas
     : db.dialect === "mysql" ? `JSON_UNQUOTE(JSON_EXTRACT(data,'$.${name}'))` : `json_extract(data,'$.${name}')`;
   const visible = buildInClause(unitIds);
   const rows = await db.query<Row>(`SELECT seq,type,created_at,data FROM business_events
-    WHERE type IN ('operator.binding.evaluated','operator.harness.opened','operator.run.blocked')
+    WHERE type IN ('operator.binding.evaluated','operator.harness.opened','operator.run.blocked','operator.credential.checked')
     AND ${field("runId")}=? AND ${field("unitRunId")} IN (${visible.sql}) ORDER BY seq`).all(runId, ...visible.params);
   for (const row of rows) {
     const data = JSON.parse(row.data);
     const facts: Record<string, unknown> = { seq: Number(row.seq), at: row.created_at, type: row.type, attempt: data.attempt ?? null };
     for (const key of ["requestedRuntime", "requiredRuntime", "configuredRuntimes", "selectedProfileId", "profileRole",
-      "effectiveModel", "credentialConfigured", "candidates", "buildRevision", "reason", "transport", "officialSessionId"]) {
+      "effectiveModel", "credentialConfigured", "credentialGrant", "candidates", "buildRevision", "reason", "transport", "officialSessionId"]) {
       if (Object.hasOwn(data, key)) facts[key] = data[key];
     }
     if (data.reason === "operator-harness-mismatch" || (row.type === "operator.binding.evaluated" && data.selectedProfileId === null)) {

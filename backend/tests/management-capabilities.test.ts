@@ -14,7 +14,7 @@ test("the management catalog covers Foreman, Machine development and maintenance
   const source = await Bun.file(join(import.meta.dir, "../src/foreman-mailbox.ts")).text();
   const router = source.slice(source.indexOf("function operation("), source.indexOf("function reported("));
   const direct = source.slice(source.indexOf("const execute = async (command: CtlRequest"));
-  const registered = new Set([...`${router}\n${direct}`.matchAll(/(?:\bop === |\bcase )"([a-z]+(?:\.[a-z]+)+)"/g)].map((match) => match[1]));
+  const registered = new Set([...`${router}\n${direct}`.matchAll(/(?:\bop === |\bcase )"([a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+)"/g)].map((match) => match[1]));
   const maintenance = await Bun.file(join(import.meta.dir, "../src/factory-maintenance.ts")).text();
   const maintained = [...maintenance.matchAll(/\bop (?:===|!==) "(maintenance(?:\.[a-z]+)+)"/g)].map((match) => match[1]);
   const actual = [...new Set([...registered, ...machineDevelopmentOperations, ...maintained])].sort();

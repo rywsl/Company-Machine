@@ -115,6 +115,7 @@ export const foremanMailboxContract = [
   "business.artifact 使用 projectId、kind、ref、summary 和可选的 recordType、files。files 只含文件引用。",
   "business.conversion 使用 systemId、kind、summary 和可选 inputs、outputs。business.conversions 读取转换状态。business.runs 读取运行和 Operator 状态。business.artifacts 与 business.materials 读取业务记录。business.run 使用 systemId 和可选 inputs、mode。mode 为 debug 时只运行该生产单元，为 start 时成功后继续产线。处理当前 Operator 故障时，可对 debug 运行传入 verificationFor（runId、unitRunId、attempt），由业务产出验证修复结果。",
   "business.run.show 使用 systemId、runId 和可选 unitRunId，读取工位等待原因、动作请求与回执。business.run.retry 使用 systemId、runId、unitRunId、attempt，在当前故障作用域重试原运行。business.action.retry 使用 systemId、runId、unitRunId、actionId，把符合条件的原厂长处理轮重新排队。",
+  "当前故障需等待外部依赖时，用 business.run.wait_external 提交 systemId、runId、unitRunId、attempt、responsible、dependency、wakeAt 和 wakeOnEvidenceChange。wakeAt 使用 UTC 时间。",
   "同一轮重试业务写操作时复用原请求 id 和参数。执行另一项操作时使用新 id。",
   "business.improvements 读取产物改进请求。business.improvement.plan 使用 improvementId、decision（retry、new_run、patch_machine、patch_operator 或 combined）以及可选 targetRunId、targetKind、targetId、patchSummary、capabilities、configuration、scope、reason。",
   "business.revisions 读取 Machine 和 Operator revision。business.revision.create 创建 revision。business.controls 读取运行控制。business.control.request 创建 patch 或 restart 控制，business.control.apply 使其生效。收到 permission_request 时，从 business.run.show 读取工位、signalId、permissionRequest 和原因，由厂长按工厂策略审查。批准时调用 business.permission.grant，传 systemId、targetId（该工位的 unitId）、unitRunId、signalId、grant 和 reason，再读原运行的状态与回执。",
@@ -347,10 +348,17 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
   if (projectScopedRun && scope.projectId && scope.projectSystem(scope.projectId) !== systemId) return;
   const path = "/api/v1/business-systems/" + systemId;
   const projectScope = scope.projectId ? "?project_id=" + encodeURIComponent(scope.projectId) : "";
-  if (op === "business.run.retry") {
+  if (op === "business.run.retry" || op === "business.run.wait_external") {
     const { runId, unitRunId, attempt } = args;
     if (!identifier(runId) || !identifier(unitRunId) || typeof attempt !== "number" || !Number.isSafeInteger(attempt) || attempt < 1) return;
     if (scope.projectId && scope.projectSystem(scope.projectId) !== systemId) return;
+    if (op === "business.run.wait_external") {
+      const { responsible, dependency, wakeAt, wakeOnEvidenceChange } = args;
+      if (typeof responsible !== "string" || typeof dependency !== "string" || typeof wakeAt !== "string"
+        || typeof wakeOnEvidenceChange !== "boolean") return;
+      return { method: "POST", path: path + "/runs/" + encodeURIComponent(runId) + "/fault-wait",
+        body: { responsible: scope.redactText?.(responsible) ?? responsible, dependency: scope.redactText?.(dependency) ?? dependency, wakeAt, wakeOnEvidenceChange } };
+    }
     return { method: "POST", path: path + "/runs/" + encodeURIComponent(runId) + "/fault-retry" };
   }
   if (op === "business.operator.create") {
@@ -612,6 +620,7 @@ function reported(op: string, value: unknown, scope: Scope): unknown {
     return { id: value.id, status: value.status, trigger: value.trigger, units: value.units, registry_runs: value.registry_runs };
   }
   if (op === "business.action.retry") return { inboxId: value.inboxId, status: value.status };
+  if (op === "business.run.wait_external") return { status: value.status, wait: value.wait };
   if (op === "business.permission.grant" && object(value.permissionGrant)) {
     const grant = value.permissionGrant;
     return { id: grant.id, status: value.status, signalId: grant.signalId, unitRunId: grant.unitRunId, revisionId: grant.revisionId, grantDigest: grant.grantDigest };
@@ -744,7 +753,7 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
           return result ? { id, ok: true, result, error: null } : denied(id, "FOREMAN_MAILBOX_CLOSED", "厂长邮箱已关闭");
         }
         if (scope.readOnly && op !== "business.run.show") return denied(id, "FOREMAN_MAILBOX_READ_ONLY", "运行结果通知仅允许读取当前运行状态");
-        if (scope.configurationTargetIds && managementCapabilities.get(op)?.effect !== "read") {
+        if (scope.configurationTargetIds && managementCapabilities.get(op)?.effect !== "read" && op !== "business.run.wait_external") {
           if (!configurationFaultWrites.has(op) || (op !== "platform.harness.configure" &&
             (typeof args.unitId !== "string" || !scope.configurationTargetIds.has(args.unitId)))) {
             return denied(id, "FOREMAN_CONFIGURATION_TASK_SCOPE", "配置故障轮只能修复指定工位的 Harness 配置");
@@ -886,7 +895,7 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
             const verification = args.verificationFor as Omit<OperatorFaultVerification, "inboxId"> | undefined;
             if (verification) runVerifications.set(businessRequest, { ...verification, inboxId: scope.inboxId });
           }
-          if (op === "business.run.retry") {
+          if (op === "business.run.retry" || op === "business.run.wait_external") {
             const { runId, unitRunId, attempt } = args as unknown as Omit<OperatorFaultVerification, "inboxId">;
             runSystemScopes.set(businessRequest, new Set(scope.projectId ? [] : systems));
             runVerifications.set(businessRequest, { runId, unitRunId, attempt, inboxId: scope.inboxId });

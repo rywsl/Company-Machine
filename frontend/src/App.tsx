@@ -1663,6 +1663,14 @@ function RunWaitEvidence({ wait }: { wait: BusinessRunWait }): ReactElement | nu
               {action.resource && <><dt>所需资源</dt><dd>{runWaitText(action.resource)}</dd></>}
               {action.detail && <><dt>具体原因</dt><dd>{runWaitText(action.detail)}</dd></>}
               {action.requestedAction && <><dt>待处理动作</dt><dd>{action.requestedAction}</dd></>}
+              {action.externalWait && <>
+                <dt>外部依赖</dt><dd>{action.externalWait.dependency}</dd>
+                <dt>责任方</dt><dd>{action.externalWait.responsible}</dd>
+                <dt>{action.externalWait.wokenAt ? "已唤醒" : "最晚唤醒"}</dt>
+                <dd>{new Date(action.externalWait.wokenAt ?? action.externalWait.wakeAt).toLocaleString()}
+                  {action.externalWait.wakeReason === "evidence_changed" ? " · 故障证据变化"
+                    : !action.externalWait.wokenAt && action.externalWait.wakeOnEvidenceChange ? " · 证据变化时提前检查" : ""}</dd>
+              </>}
               {action.foremanStatus && <><dt>厂长轮次</dt><dd>{runWaitText(action.foremanStatus)}</dd></>}
               {outcome && <><dt>处理回执</dt><dd>{runWaitText(outcome)}{reason && ` · ${reason}`}</dd></>}
               {!outcome && reason && <><dt>处理原因</dt><dd>{reason}</dd></>}
@@ -1867,6 +1875,7 @@ function BusinessRunDetails({
                 {fact.type === "factory.fault" ? ({ resolved: "已验证恢复", queued: "待厂长处理", diagnosing: "正在诊断", repair_recorded: "已执行修复，等待验证",
                   verifying: "正在验证业务结果", awaiting_evidence: "等待新证据", open: "待验证恢复", waiting_human: "等待人工输入", cancelled: "已取消" }[fact.phase ?? fact.status ?? ""] ?? fact.status)
                   : fact.type === "operator.harness.opened" ? `会话已启动 · ${fact.officialSessionId ?? ""}`
+                  : fact.type === "operator.credential.checked" ? `模型凭据委派 · ${({ authorized: "已授权", revoked: "已撤销", unavailable: "不可用" })[fact.credentialGrant ?? ""] ?? "未知"}`
                   : [fact.requestedRuntime, fact.selectedProfileId === null ? "无匹配 profile" : fact.selectedProfileId,
                     fact.effectiveModel, fact.reason].filter(Boolean).join(" · ")}
               </li>)}</ul>

@@ -72,6 +72,7 @@ const entries = [
   capability("business.run", "write", "system", "systemId", "inputs mode verificationFor", "business.run.show business.artifacts"),
   capability("business.run.show", "read", "run", "systemId runId", "unitRunId"),
   capability("business.run.retry", "write", "run", "systemId runId unitRunId attempt", "", "business.run.show"),
+  capability("business.run.wait_external", "write", "run", "systemId runId unitRunId attempt responsible dependency wakeAt wakeOnEvidenceChange", "", "business.run.show"),
   capability("business.action.retry", "write", "run", "systemId runId unitRunId actionId", "", "business.run.show"),
   capability("business.improvements", "read", "system", "systemId"),
   capability("business.improvement.plan", "write", "system", "systemId improvementId decision",

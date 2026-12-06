@@ -79,6 +79,7 @@ type DelegationServices = {
   profiles: () => Promise<readonly Profile[]>;
   secret: (grant: OperatorCredentialGrant) => Promise<string | undefined>;
   ownsClaim: () => Promise<boolean>;
+  observe?: (state: "authorized" | "revoked" | "unavailable") => void | Promise<void>;
 };
 
 export async function prepareOperatorCredentialDelegation(
@@ -95,7 +96,9 @@ export async function prepareOperatorCredentialDelegation(
     if (!expected || !current || !sameCredentialGrant(grant, expected) || !sameCredentialGrant(current, expected)) return;
     return services.secret(grant);
   };
-  if (!await authorize()) throw new Error("operator-credential-delegation-unavailable");
+  const valid = Boolean(await authorize());
+  await services.observe?.(valid ? "authorized" : grant.status === "revoked" ? "revoked" : "unavailable");
+  if (!valid) throw new Error("operator-credential-delegation-unavailable");
   return startOperatorModelRelay(grant, container, authorize);
 }
 

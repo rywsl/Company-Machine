@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { dispatchBindingEvidence } from "./operator-dispatch-evidence";
 import type { BusinessUnit, UnitRun } from "./models";
 import { operatorOutputGate } from "./operator-output-gate";
+import { sanitizePortableText } from "./portable-sanitizer";
 
 export const operatorBindingFaultReasons: readonly OperatorBindingFailure["reason"][] = [
   "operator-harness-not-configured", "operator-harness-mismatch", "operator-harness-unsupported",
@@ -65,11 +66,11 @@ export const verifiedFaultEnvelope = `
 // conversation and signal, and deliver a follow-up once per distinct set of repair evidence.
 export type UnattendedFault = {
   unit_run_id: string; run_id: string; unit_id: string; attempt: number;
-  signal_id: string; inbox_id: string; details: string; last_card_change: string | null;
+  signal_id: string; inbox_id: string; details: string; last_card_change: string | null; action_payload: string;
 };
 export const unattendedFaults = `
   SELECT fault.unit_run_id,unit.run_id,unit.unit_id,fault.attempt,fault.signal_id,
-    inbox.id AS inbox_id,fault.details,
+    inbox.id AS inbox_id,fault.details,action.payload AS action_payload,
     (SELECT MAX(card.updated_at) FROM human_action_cards card
       WHERE card.correlation_id=action.correlation_id) AS last_card_change
   FROM operator_faults fault
@@ -96,6 +97,49 @@ export function followupEvidence(unit: BusinessUnit, profiles: Parameters<typeof
   return createHash("sha256").update(JSON.stringify([binding, effective?.image, unit.metadata.output_gate, grant, cardChange])).digest("hex");
 }
 
+export type FaultExternalWaitInput = { responsible: string; dependency: string; wakeAt: string; wakeOnEvidenceChange: boolean };
+export type FaultExternalWait = FaultExternalWaitInput & {
+  inboxId: string;
+  evidence: string;
+  registeredAt: string;
+  wokenAt?: string;
+  wakeReason?: "deadline" | "evidence_changed";
+};
+
+export function parseFaultExternalWait(input: Record<string, unknown>, now: string): FaultExternalWaitInput | undefined {
+  const text = (value: unknown) => typeof value === "string" && value.trim()
+    ? sanitizePortableText(value.trim()).slice(0, 200) : undefined;
+  const responsible = text(input.responsible);
+  const dependency = text(input.dependency);
+  if (!responsible || !dependency || typeof input.wakeAt !== "string" || typeof input.wakeOnEvidenceChange !== "boolean"
+    || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(input.wakeAt)) return;
+  const time = Date.parse(input.wakeAt);
+  if (!Number.isFinite(time) || time <= Date.parse(now)) return;
+  return { responsible, dependency, wakeAt: new Date(time).toISOString(), wakeOnEvidenceChange: input.wakeOnEvidenceChange };
+}
+
+export function faultExternalWake(wait: FaultExternalWait, at: string, evidence: string): FaultExternalWait["wakeReason"] {
+  if (wait.wakeAt <= at) return "deadline";
+  if (wait.wakeOnEvidenceChange && wait.evidence !== evidence) return "evidence_changed";
+}
+
+export function publicFaultExternalWait(wait?: FaultExternalWait) {
+  if (!wait) return;
+  const { responsible, dependency, wakeAt, wakeOnEvidenceChange, registeredAt, wokenAt, wakeReason } = wait;
+  return { responsible, dependency, wakeAt, wakeOnEvidenceChange, registeredAt, wokenAt, wakeReason };
+}
+
+export function wakeDigest(evidence: string, wait: FaultExternalWait) {
+  return createHash("sha256").update(JSON.stringify([evidence, wait.inboxId, wait.registeredAt, wait.wakeReason])).digest("hex");
+}
+
+export const faultExternalAction = `
+  SELECT id,payload,(SELECT MAX(card.updated_at) FROM human_action_cards card
+    WHERE card.correlation_id=action.correlation_id) AS last_card_change
+  FROM action_requests action WHERE action.source='operator_signal' AND action.source_id=?
+`;
+export type FaultExternalAction = { id: string; payload: string; last_card_change: string | null };
+
 export type OperatorFaultDetails = { reason: string; requiredRuntime?: string; configuredRuntimes?: readonly string[]; outputContract?: string };
 
 export type OperatorFaultVerification = { runId: string; unitRunId: string; attempt: number; inboxId: string };
@@ -112,7 +156,7 @@ export function operatorFaultContract(unit: BusinessUnit): string | undefined {
 }
 
 export const operatorFaultVerificationSource = `
-  SELECT fault.details,unit.unit_id FROM operator_faults AS fault
+  SELECT fault.details,fault.signal_id,unit.unit_id FROM operator_faults AS fault
   JOIN unit_runs AS unit ON unit.id=fault.unit_run_id AND unit.attempt=fault.attempt
   JOIN business_runs AS run ON run.id=unit.run_id
   JOIN operator_foreman_signals AS fault_signal ON fault_signal.id=fault.signal_id

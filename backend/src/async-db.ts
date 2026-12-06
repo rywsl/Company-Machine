@@ -33,6 +33,7 @@ import { operatorBindingFaultReasons, operatorFaultEnvelopes, operatorFaultSchem
 import { hasMatchingOperatorFaultContract, insertOperatorFaultVerification, linkedVerifiedOperatorFaults, markOperatorFaultVerification, operatorFaultContract, operatorFaultVerificationSource, operatorFaultVerificationUnavailable, type OperatorFaultVerification } from "./operator-faults";
 import { recoverableOperatorFaultParams, retryFaultedUnit, unitFaultDetails } from "./operator-faults";
 import { faultTurnOutcome, followupEvidence, unattendedFaults, verifiedFaultEnvelope, type UnattendedFault } from "./operator-faults";
+import { faultExternalAction, faultExternalWake, parseFaultExternalWait, wakeDigest, type FaultExternalAction, type FaultExternalWait } from "./operator-faults";
 import { operatorCredentialKey } from "./operator-credential-delegation";
 import { validateOperatorSandboxGrant, type ImprovementRequest, type OperatorSandboxGrant, type RuntimeControlRequest, type RuntimePermissionGrant, type RuntimeRevision } from "./runtime-revisions";
 import { businessGraphMaterialIdentity, businessGraphSampleLimit, businessGraphSampleRefs, businessGraphSampleRows, mergeBusinessGraphInputs, runBusinessGraphShadow, type BusinessGraphInputChange, type BusinessGraphShadowReport } from "./business-graph-shadow";
@@ -3395,15 +3396,51 @@ export class AsyncBusinessStore {
       const unit = await this.getExecutionUnit(db, fault.unit_id);
       if (!unit) return;
       const grant = unit.profileId ? (await this.getPlatformRecord(operatorCredentialKey(unit.profileId), db))?.value : undefined;
-      const digest = followupEvidence(unit, await this.listHarnessProfiles(db), grant, fault.last_card_change);
-      if (await db.query("SELECT 1 FROM operator_fault_followups WHERE signal_id=? AND evidence_digest=?").get(fault.signal_id, digest)) return;
+      const evidence = followupEvidence(unit, await this.listHarnessProfiles(db), grant, fault.last_card_change);
+      const payload = parseJson(fault.action_payload);
+      const wait = payload.externalWait as FaultExternalWait | undefined;
       const at = this.timestamp();
+      const pendingWait = wait && !wait.wokenAt && wait.inboxId === fault.inbox_id;
+      const wakeReason = pendingWait ? faultExternalWake(wait, at, evidence) : undefined;
+      if (pendingWait && !wakeReason) return;
+      const digest = wait && wakeReason ? wakeDigest(evidence, { ...wait, wakeReason }) : evidence;
+      if (await db.query("SELECT 1 FROM operator_fault_followups WHERE signal_id=? AND evidence_digest=?").get(fault.signal_id, digest)) return;
       await db.query("INSERT INTO operator_fault_followups(signal_id,evidence_digest,created_at) VALUES (?,?,?)").run(fault.signal_id, digest, at);
       const row = await db.query("SELECT * FROM unit_runs WHERE id=?").get(fault.unit_run_id);
       const input = operatorFaultSignal(unit, this.unitRunFromRow(row), JSON.parse(fault.details));
       await this.recordOperatorSignalAndWakeIn(db, input, undefined, undefined, fault.signal_id, fault.inbox_id);
+      if (wait && wakeReason) {
+        await db.query("UPDATE action_requests SET payload=? WHERE id=?")
+          .run(json({ ...payload, externalWait: { ...wait, wakeReason, wokenAt: at } }), `action:${fault.signal_id}`);
+        if (!await db.query("SELECT 1 FROM operator_fault_followups WHERE signal_id=? AND evidence_digest=?").get(fault.signal_id, evidence)) {
+          await db.query("INSERT INTO operator_fault_followups(signal_id,evidence_digest,created_at) VALUES (?,?,?)").run(fault.signal_id, evidence, at);
+        }
+        await this.appendEventWith(db, "operator.fault.external_woke", { runId: fault.run_id, unitRunId: fault.unit_run_id, wakeReason, attempt: fault.attempt });
+      }
       await db.query("UPDATE operator_faults SET status='open',updated_at=? WHERE signal_id=?").run(at, fault.signal_id);
       await db.query("UPDATE action_requests SET status='open',updated_at=? WHERE id=?").run(at, `action:${fault.signal_id}`);
+    });
+  }
+
+  async waitForExternalFault(systemId: string, source: OperatorFaultVerification, input: Record<string, unknown>) {
+    return this.atomic(async db => {
+      await this.lockBusinessRun(db, source.runId);
+      const now = this.timestamp();
+      const wait = parseFaultExternalWait(input, now);
+      if (!wait) return;
+      const fault = await db.query<{ signal_id: string; unit_id: string }>(operatorFaultVerificationSource)
+        .get(systemId, source.runId, source.unitRunId, source.attempt, source.inboxId);
+      const unit = fault && await this.getExecutionUnit(db, fault.unit_id);
+      const action = fault && await db.query<FaultExternalAction>(faultExternalAction).get(fault.signal_id);
+      if (!unit || !action) return;
+      const payload = parseJson(action.payload);
+      const prior = payload.externalWait as FaultExternalWait | undefined;
+      if (prior?.inboxId === source.inboxId) return prior;
+      const grant = unit.profileId ? (await this.getPlatformRecord(operatorCredentialKey(unit.profileId), db))?.value : undefined;
+      const externalWait = { ...wait, inboxId: source.inboxId, evidence: followupEvidence(unit, await this.listHarnessProfiles(db), grant, action.last_card_change), registeredAt: now };
+      await db.query("UPDATE action_requests SET payload=?,updated_at=? WHERE id=?").run(json({ ...payload, externalWait }), now, action.id);
+      await this.appendEventWith(db, "operator.fault.external_wait", { runId: source.runId, unitRunId: source.unitRunId, attempt: source.attempt, ...wait });
+      return externalWait;
     });
   }
 
