@@ -68,7 +68,15 @@ for (const backend of ["sync", "async"] as const) {
     try {
       const store = await app.store;
       const original = await view();
-      const compiled = `${original.source}\nlimit("test_candidate_usd", 25).\n`;
+      expect(original).toMatchObject({ version: 0, limits: [] });
+      delete process.env.MAO_CONSTITUTION_AUTHORITY_DIR;
+      expect(await view()).toMatchObject({ sourceKind: "builtin_reference", digest: original.digest, limits: [] });
+      process.env.MAO_CONSTITUTION_AUTHORITY_DIR = authority;
+      const compiled = `${original.source}
+limit("station_budget_usd", 25.0).
+diag("E-INVARIANT", S + "/limits", "Station budget exceeds the factory limit") :-
+    station_budget(S, B), limit("station_budget_usd", M), B > M.
+`;
       source = compiled;
       await store.saveHarnessProfile({ role: "foreman", runtime: "claude-code", model: "fixture", baseUrl: "", mode: "session", image: "local/reviewer@sha256:" + "a".repeat(64) });
       expect((await call(base + "/drafts", "PUT", { natural_text: naturalText })).status).toBe(200);
@@ -107,7 +115,9 @@ for (const backend of ["sync", "async"] as const) {
       expect((await approve(proposal.id, claimed.claimToken)).status).toBe(200);
       expect((await approve(proposal.id, claimed.claimToken)).status).toBe(200);
       expect((await approve(alternative.id, other.claimToken)).status).toBe(409);
-      expect(await view()).toMatchObject({ source: compiled, digest: proposal.validation.digest });
+      expect(await view()).toMatchObject({
+        source: compiled, digest: proposal.validation.digest, limits: [{ name: "station_budget_usd", value: 25 }],
+      });
       expect((await store.getPlatformRecord(constitutionLegacyKey))?.value.value).toEqual(prior);
       await store.setPlatformRecord(constitutionActiveKey, { ...prior, source: original.source });
       expect(await view()).toMatchObject({ digest: proposal.validation.digest, version: 1 });
