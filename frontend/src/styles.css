@@ -1,9 +1,9 @@
 @import "./styles/tokens.css";
 
 @font-face {
-  font-family: "Explora";
-  src: url("./assets/explora-latin.woff2") format("woff2");
-  font-weight: 400;
+  font-family: "Nunito";
+  src: url("./assets/nunito-latin.woff2") format("woff2");
+  font-weight: 800 900;
   font-style: normal;
   font-display: block;
 }
@@ -996,32 +996,65 @@ button:disabled {
   box-shadow: var(--shadow-sm);
 }
 .top-bar-wordmark {
+  --wordmark-outline: #674634;
+  --wordmark-fill: #ffdda3;
+  --wordmark-caption: #276e73;
   position: fixed;
   z-index: 60;
   inset: 0 auto auto 24px;
   display: flex;
   align-items: center;
   height: 72px;
-  color: var(--ink);
-  font-family: "Explora", cursive;
-  font-weight: 400;
+  font-family: "Nunito", var(--font-sans);
   line-height: 1;
   white-space: nowrap;
   pointer-events: none;
 }
+[data-theme="dark"] .top-bar-wordmark {
+  --wordmark-fill: #ffe3ac;
+  --wordmark-caption: #92d8ca;
+}
 .top-bar-initials {
-  font-size: 64px;
-  letter-spacing: -0.065em;
-  -webkit-text-stroke: 0.65px currentColor;
-  transform: skewX(-9deg);
+  display: inline-flex;
+  font-size: 48px;
+  font-weight: 900;
+  color: var(--wordmark-fill);
+  -webkit-text-stroke: 0.085em var(--wordmark-outline);
+  paint-order: stroke fill;
+  text-shadow: 0 0.065em 0 var(--wordmark-outline);
+}
+.top-bar-initials > :first-child { transform: rotate(-7deg); }
+.top-bar-initials > :nth-child(2) { transform: translateY(-0.04em) rotate(4deg); }
+.top-bar-cat-letter {
+  position: relative;
+  transform: rotate(7deg);
+}
+.top-bar-cat-letter::before,
+.top-bar-cat-letter::after {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  top: 0.025em;
+  left: 0.03em;
+  width: 0.22em;
+  height: 0.31em;
+  border: 0.04em solid var(--wordmark-outline);
+  border-radius: 25% 85% 20% 40%;
+  background: radial-gradient(ellipse at 44% 67%, #f1a28e 30%, transparent 34%), var(--wordmark-fill);
+  transform: rotate(-9deg);
+}
+.top-bar-cat-letter::after {
+  left: auto;
+  right: 0.02em;
+  transform: scaleX(-1) rotate(-9deg);
 }
 .top-bar-signature {
-  align-self: center;
-  margin-left: 1px;
-  color: var(--accent-cyan);
-  font-size: 23px;
-  -webkit-text-stroke: 0.25px currentColor;
-  transform: translateY(14px) skewX(-9deg);
+  margin-left: 6px;
+  color: var(--wordmark-caption);
+  font-size: 13px;
+  font-weight: 800;
+  letter-spacing: -0.025em;
+  transform: translateY(14px);
 }
 @media (min-width: 721px) {
   .app-shell.sidebar-open.dock-left .top-bar::before { left: 304px; }
@@ -1030,8 +1063,8 @@ button:disabled {
 }
 @media (max-width: 960px) {
   .top-bar-wordmark { display: grid; align-content: center; justify-items: start; left: 16px; }
-  .top-bar-initials { font-size: 50px; line-height: 0.82; }
-  .top-bar-signature { margin: -2px 0 0 20px; font-size: 17px; transform: skewX(-9deg); }
+  .top-bar-initials { font-size: 38px; }
+  .top-bar-signature { margin: 1px 0 0 12px; font-size: 11px; transform: none; }
 }
 @media (max-width: 680px) {
   .app-shell.sidebar-open.dock-right .top-bar-wordmark { visibility: hidden; }
@@ -1068,8 +1101,8 @@ button:disabled {
 }
 @media (max-width: 365px) {
   .top-actions { --top-action-size: 33px; --top-action-gap: 6px; }
-  .top-bar-initials { font-size: 40px; }
-  .top-bar-signature { margin-left: 12px; font-size: 15px; }
+  .top-bar-initials { font-size: 33px; }
+  .top-bar-signature { margin-left: 2px; font-size: 9px; }
 }
 @media (max-width: 560px) {
   .app-shell.sidebar-open.dock-right .top-actions {

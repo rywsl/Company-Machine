@@ -402,7 +402,9 @@ function TopActions({ theme, openBrowser, browserActive, pendingCount, foremanOp
   return <header className={scrolled ? "top-bar scrolled" : "top-bar"}>
     {scrolled && (
       <div className="top-bar-wordmark">
-        <span className="top-bar-initials">MAO</span>
+        <span className="top-bar-initials" role="img" aria-label="MAO">
+          <span>M</span><span>A</span><span className="top-bar-cat-letter">O</span>
+        </span>
         <span className="top-bar-signature">machine agents org</span>
       </div>
     )}

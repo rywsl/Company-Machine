@@ -26,7 +26,7 @@
     "name": "rolldown-runtime"
   },
   "index.html": {
-    "file": "assets/index-CtLB0a3W.js",
+    "file": "assets/index-BS5rESEH.js",
     "name": "index",
     "src": "index.html",
     "isEntry": true,
@@ -36,11 +36,11 @@
       "_react-vendor-C7j8d8uh.js"
     ],
     "css": [
-      "assets/index-62qTOooj.css"
+      "assets/index-DhsKLV5l.css"
     ],
     "assets": [
       "assets/cat-brand-ukpxQd_V.png",
-      "assets/explora-latin-FLpWl7dG.woff2",
+      "assets/nunito-latin-BzFMHfZw.woff2",
       "assets/cat-background-light-BtwDrlJ_.png",
       "assets/cat-background-dark-_sC8HYiz.png"
     ]
@@ -57,8 +57,8 @@
     "file": "assets/cat-brand-ukpxQd_V.png",
     "src": "src/assets/cat-brand.png"
   },
-  "src/assets/explora-latin.woff2": {
-    "file": "assets/explora-latin-FLpWl7dG.woff2",
-    "src": "src/assets/explora-latin.woff2"
+  "src/assets/nunito-latin.woff2": {
+    "file": "assets/nunito-latin-BzFMHfZw.woff2",
+    "src": "src/assets/nunito-latin.woff2"
   }
 }
