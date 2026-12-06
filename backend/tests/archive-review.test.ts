@@ -10,6 +10,8 @@ import { createAsyncApp } from "../src/async-server";
 import { LocalBlobProvider } from "../src/providers";
 import { openAsyncBusinessStore } from "../src/async-db";
 import { closeAsyncStorage, createAsyncStorageProviders } from "../src/storage-factory";
+import { authoredProjectSourceFormat } from "../src/authored-project-source";
+import { createZip } from "../src/zip";
 
 const fixtureContext = (reviewArchive: ArchiveReviewRunner) => ({ reviewArchive } as ArchiveReviewContext);
 const request = { systemId: "factory", resourceId: "resource" };
@@ -58,10 +60,12 @@ test("archive review publishes only approved byte closures and catches changed d
     const result = await reviewPortableArchiveDocument(document, { ...review, root, blob });
     expect(validateArchiveReviewDocument(result)).toBe(true);
     const records = result.records as Array<{ id: string; files: Array<{ ref: string; digest: string }> }>;
-    expect(records).toHaveLength(1);
+    expect(records).toHaveLength(2);
     expect(records[0].id).toBe("asset-0");
     expect(new TextDecoder().decode(await blob.get(records[0].files[0].digest))).toBe("public\n[REDACTED]\n");
     expect(JSON.stringify(records)).not.toContain(text);
+    expect(records[1]).toMatchObject({ id: "asset-1", status: "partial", files: [],
+      metadata: { archiveOmittedFiles: [{ position: 1, reason: "uninspectable" }] } });
     const changed = structuredClone(result);
     (changed.system as Record<string, unknown>).name = "Changed";
     (changed.archiveReview as Record<string, unknown>).documentDigest = reviewDocumentDigest(changed);
@@ -116,6 +120,88 @@ test("archive review settings dispatch to the selected official Operator transpo
     expect((await reviewArchiveValue(context, { ...request, systemId: first.id, value: "archive sample" })).receipt.reason).toBe("unconfigured");
   } finally {
     await app.shutdown();
+    rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+test("archive review checks every file of a registered authored source and preserves its exact revision", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-archive-review-source-"));
+  const blob = new LocalBlobProvider(join(root, "cas"));
+  try {
+    const bytes = (text: string) => new TextEncoder().encode(text);
+    const allowed = await blob.put(await createZip(new Map([
+      ["index.ts", bytes("export default function main() {}")],
+      ["README.md", bytes("Reusable stationery tool")],
+    ])));
+    const refused = await blob.put(await createZip(new Map([["README.md", bytes("Private person's identifying details")]])));
+    const fakePdf = await blob.put(bytes("%PDF-1.4\nPretended PDF"));
+    const seen: string[] = [];
+    const reviewer = fixtureContext(async ({ view, inputDigest }) => {
+      const file = view as { path?: string; content?: string };
+      if (file?.path && file.content) seen.push(file.path);
+      return { inputDigest, decision: file?.content?.includes("identifying details") ? "omit" : "include" };
+    });
+    const source = (id: string, digest: string) => ({ id, kind: "uploaded_file", ref: "cas://" + digest,
+      metadata: { format: authoredProjectSourceFormat, digest } });
+    const document = {
+      schema: "mao.business-system/1", system: { id: "factory", name: "Stationery", metadata: {} },
+      projects: [{ id: "retained", sources: [source("good", allowed)] }, { id: "omitted", sources: [source("private", refused)] }],
+      records: [{ id: "opaque", projectId: "retained", kind: "pdf", files: [{ ref: "cas://" + fakePdf, mediaType: "application/pdf" }] }],
+    };
+    const reviewed = await reviewPortableArchiveDocument(document, { ...reviewer, root, blob });
+    expect(validateArchiveReviewDocument(reviewed)).toBe(true);
+    expect(reviewed.projects).toEqual([document.projects[0]]);
+    expect(reviewed.records).toMatchObject([{ id: "opaque", status: "partial", files: [],
+      metadata: { archiveOmittedFiles: [{ position: 1, reason: "uninspectable" }] } }]);
+    expect(seen.sort()).toEqual(["index.ts", "README.md", "README.md"].sort());
+    const report = reviewed.archiveReview as { receipts: Array<{ resourceId: string; reason?: string; decision: string }> };
+    expect(report.receipts.find(receipt => receipt.resourceId.endsWith(allowed.slice(7)))?.decision).toBe("include");
+    expect(report.receipts.find(receipt => receipt.resourceId.endsWith(refused.slice(7)))?.reason).toBe("sensitive");
+    expect(report.receipts.find(receipt => receipt.resourceId.endsWith(fakePdf.slice(7)))?.reason).toBe("uninspectable");
+  } finally {
+    rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+test("archive review retains an independently reviewed sibling of an old PDF and omits derived records", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-archive-review-partial-"));
+  const blob = new LocalBlobProvider(join(root, "cas"));
+  try {
+    const encoder = new TextEncoder();
+    const html = await blob.put(encoder.encode("<h1>Portable sample</h1>"));
+    const oldPdf = await blob.put(encoder.encode("%PDF-1.4\nLegacy document without a printing receipt"));
+    const file = (digest: string, path: string) => ({ ref: "cas://" + digest, digest, path });
+    const source = { id: "source-record", projectId: "project", ref: "artifact://record", kind: "document", status: "sealed",
+      outputs: ["cas://" + oldPdf], metadata: { summary: "Greeting", ignoredPDF: oldPdf },
+      files: [file(html, "main.html"), file(oldPdf, "old.pdf")] };
+    const document = {
+      schema: "mao.business-system/1", system: { id: "factory", name: "Stationery", metadata: {} },
+      projects: [{ id: "project", name: "Example" }],
+      records: [
+        source,
+        { id: "separate-pdf", projectId: "project", ref: "artifact://separate", kind: "document", status: "sealed",
+          metadata: { summary: "Historical print" }, files: [file(oldPdf, "separate.pdf")] },
+        { id: "derived", projectId: "project", ref: "artifact://derived", kind: "document", inputs: [source.ref], files: [file(html, "derived.html")] },
+      ],
+      conversions: [{ id: "transform", kind: "format", inputs: [source.ref], outputs: ["artifact://derived"] }],
+    };
+    const review = fixtureContext(async ({ inputDigest }) => ({ inputDigest, decision: "include" }));
+    const reviewed = await reviewPortableArchiveDocument(document, { ...review, blob, root });
+    expect(validateArchiveReviewDocument(reviewed)).toBe(true);
+    expect(reviewed.records).toEqual([
+      { ...source, status: "partial", files: [file(html, "main.html")], outputs: [],
+        metadata: { summary: "Greeting", archiveOmittedFiles: [{ position: 2, reason: "uninspectable", path: "old.pdf" }] } },
+      { ...document.records[1], status: "partial", files: [],
+        metadata: { summary: "Historical print", archiveOmittedFiles: [{ position: 1, reason: "uninspectable", path: "separate.pdf" }] } },
+    ]);
+    expect(reviewed.conversions).toEqual([]);
+    expect(JSON.stringify(reviewed.records)).not.toContain(oldPdf);
+    const report = reviewed.archiveReview as { receipts: Array<{ resourceId: string; inputDigest: string; reason?: string }> };
+    expect(report.receipts.filter(receipt => /\/files\/[12]$/.test(receipt.resourceId))
+      .map(({ inputDigest, reason }) => ({ inputDigest, reason }))).toEqual([
+      { inputDigest: oldPdf, reason: "uninspectable" }, { inputDigest: oldPdf, reason: "uninspectable" },
+    ]);
+  } finally {
     rmSync(root, { recursive: true, force: true, maxRetries: 5 });
   }
 });

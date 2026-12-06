@@ -86,7 +86,7 @@ function platformSource(record: Artifact): boolean {
 }
 
 function selectable(record: Artifact): boolean {
-  return !["archived", "cancelled", "failed", "draft", "pending", "rejected"].includes(record.status ?? "");
+  return !["archived", "cancelled", "failed", "draft", "pending", "rejected", "partial"].includes(record.status ?? "");
 }
 
 function displayTitle(record: Artifact) {

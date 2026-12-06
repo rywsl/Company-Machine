@@ -37,7 +37,7 @@ import { managementCapabilities, managementCapabilityDocument } from "./manageme
 import { handleOperatorSkillManagement, OperatorSkills, readOperatorSkillHistory } from "./operator-skills";
 import { ensureHarnessAdapter } from "./harness-adapters";
 import { missingArchiveBindings, rebindArchiveResources } from "./archive-workflow";
-import { archiveReviewOperatorId } from "./archive-review";
+import { archiveReviewOperatorId, type ArchiveReviewContext } from "./archive-review";
 import { fileDownloadName, mediaTypeFromBytes, mediaTypeOf } from "./legacy/warehouse";
 
 import { activeForemanProfileKey, verifyHarness } from "./harness-verification";
@@ -271,7 +271,7 @@ export interface AsyncDispatchers {
   close?: () => Promise<void> | void;
 }
 
-export type AsyncBusinessAppOptions = AsyncStorageFactoryOptions & {
+export type AsyncBusinessAppOptions = AsyncStorageFactoryOptions & Pick<ArchiveReviewContext, "archiveHarnessProfiles" | "archiveHarnessSecretRef"> & {
   browser?: { executable?: string; allowLoopback?: boolean };
   browserOwner?: { managedBrowser: ManagedBrowser; workbench: BrowserWorkbench };
   dispatchers?: AsyncDispatchers;
@@ -362,7 +362,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   const platformBackupRoot = resolve(options.env?.MAO_PLATFORM_BACKUP_ROOT ?? process.env.MAO_PLATFORM_BACKUP_ROOT ?? join(options.root ?? options.env?.FACTORY_ROOT ?? process.env.FACTORY_ROOT ?? ".factory", "platform-backups"));
   const managedBrowser = options.browserOwner?.managedBrowser ?? new ManagedBrowser({ root: join(asyncRoot, "browser"), ...options.browser });
   const graphShadowProvider = readGraphShadowProviderApproval((options.env ?? process.env).MAO_GRAPH_SHADOW_PROVIDER);
-  const storePromise = openAsyncBusinessStore(storage, { graphShadowProvider }).then(async store => {
+  const harnessDirectory = options.archiveHarnessProfiles && options.archiveHarnessSecretRef
+    ? { profiles: options.archiveHarnessProfiles, secretRef: options.archiveHarnessSecretRef }
+    : undefined;
+  const storePromise = openAsyncBusinessStore(storage, { graphShadowProvider, harnessDirectory }).then(async store => {
     const saved = await store.getPlatformRecord("platform_settings");
     setActivePlatformSettingsOverride(stripRemovedPlatformSettings(saved?.value));
     if (process.env.NODE_ENV !== "test") {
@@ -459,6 +462,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     if (!image || stopped || resolver !== imageResolver) return undefined;
     if (settings?.candidate) return { ...profile, image };
     if (settings?.frozen) return image === profile.image ? profile : undefined;
+    if (harnessDirectory) return { ...profile, image };
     if (!isManagedHarnessImageProfile(input)) return image === profile.image ? profile : undefined;
     if (image === profile.image && profile.image_origin === "managed") return profile;
 
@@ -929,6 +933,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         return exportBusinessBundleResponse(new Request(request.url, { method: "POST", body: JSON.stringify(input), headers: { "content-type": "application/json", accept: request.headers.get("accept") ?? "" }, signal: request.signal }), {
           store: business, root: asyncRoot, env, blob: storage.blob, secret: storage.secret, validateGraph: validateAsyncGraph,
           spawn: options.spawn, acpSpawn: options.acpSpawn, prepareReviewProfile: prepareHarnessImage,
+          archiveHarnessProfiles: options.archiveHarnessProfiles, archiveHarnessSecretRef: options.archiveHarnessSecretRef,
         });
       }
       const deploymentSecretDenied = (ref: string) => (mailboxRequest || !roleAllowed()) && isDeploymentVaultReference(ref, storage.secret.kind)
@@ -1777,6 +1782,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           return exportBusinessPackageResponse(systemId, {
             store: business, root: asyncRoot, env, blob: storage.blob, secret: storage.secret,
             spawn: options.spawn, acpSpawn: options.acpSpawn, prepareReviewProfile: prepareHarnessImage,
+            archiveHarnessProfiles: options.archiveHarnessProfiles, archiveHarnessSecretRef: options.archiveHarnessSecretRef,
           }, request);
         }
         if (method === "POST" && packageMatch[2] === "accept") {
@@ -2904,8 +2910,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
                return response({ code: "BUSINESS_KERNEL_INVALID", message: "kernel_inputs 需要 Registry 绑定和有效的端口物料引用" }, 400);
              }
              const explicitPortRefs = Object.values(portInputs ?? {}).flat();
-             const invalid = await business.invalidBusinessInputRefs(system.id, [...materialInputs, ...explicitPortRefs.filter((ref) => !upstreamRefs.includes(ref))]);
-             if (invalid.length) return response({ code: "BUSINESS_REFERENCE_INVALID", message: "运行输入不属于当前业务系统", refs: invalid }, 400);
+             const invalid = await business.invalidBusinessInputRefs(system.id, [...materialInputs, ...explicitPortRefs.filter((ref) => !upstreamRefs.includes(ref))], true);
+             if (invalid.length) return response({ code: "BUSINESS_REFERENCE_INVALID", message: "运行需要当前业务系统中可用的完整物料", refs: invalid }, 400);
              try {
                const binding = await kernel.pin(system, {
                  inputs: portInputs, runInputs: portInputs ? undefined : materialInputs, database: mailboxTransaction?.store.db,

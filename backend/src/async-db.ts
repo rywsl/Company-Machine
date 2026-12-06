@@ -190,7 +190,15 @@ function splitSqlScript(script: string): string[] {
  * transaction surface. A database supplied here must implement
  * `AsyncStateDatabase`, so PostgreSQL, MySQL and SQLite use identical code.
  */
-type BusinessStoreOptions = { clock?: Clock; uuid?: () => string; graphShadowProvider?: GraphShadowProviderApproval };
+type BusinessStoreOptions = {
+  clock?: Clock;
+  uuid?: () => string;
+  graphShadowProvider?: GraphShadowProviderApproval;
+  harnessDirectory?: {
+    profiles: () => Promise<AsyncHarnessProfile[]>;
+    secretRef: (id: string) => Promise<string | undefined>;
+  };
+};
 
 export class AsyncBusinessStore {
   readonly clock: Clock;
@@ -199,9 +207,12 @@ export class AsyncBusinessStore {
   private readonly transactionEvents = new WeakMap<AsyncStateDatabase, Event[]>();
 
   private readonly graphShadowProvider?: GraphShadowProviderApproval;
+  private readonly harnessDirectory?: BusinessStoreOptions["harnessDirectory"];
+  private permissionGrantColumn: "grant" | "grant_json" = "grant_json";
 
   constructor(readonly db: AsyncStateDatabase, options: BusinessStoreOptions = {}) {
     this.graphShadowProvider = options.graphShadowProvider;
+    this.harnessDirectory = options.harnessDirectory;
     this.clock = options.clock ?? new SystemClock();
     this.uuid = options.uuid ?? randomUuid;
   }
@@ -589,6 +600,9 @@ export class AsyncBusinessStore {
     }
     for (const name of ["business_events", "foreman_outbox", "factory_links"] as const) {
       await this.db.query(insertIgnore(this.dbDialect, "business_sequences", ["name", "value"], ["name"], ["?", "?"])).run(name, 0);
+    }
+    if (this.dbDialect === "sqlite" && !(await asyncTableColumns(this.db, "runtime_permission_grants")).has("grant_json")) {
+      this.permissionGrantColumn = "grant";
     }
     await this.ensureDeliverySchema();
   }
@@ -1573,9 +1587,10 @@ export class AsyncBusinessStore {
     }));
   }
 
-  async invalidBusinessInputRefs(businessSystemId: string, refs: readonly string[]): Promise<string[]> {
+  async invalidBusinessInputRefs(businessSystemId: string, refs: readonly string[], requireComplete = false): Promise<string[]> {
     const explicit = refs.filter((ref) => /^(?:artifact|record|material):\/\//.test(ref));
-    return (await this.resolveBusinessMaterialRefs(businessSystemId, explicit)).flatMap(({ ref, record }) => record ? [] : [ref]);
+    return (await this.resolveBusinessMaterialRefs(businessSystemId, explicit))
+      .flatMap(({ ref, record }) => !record || (requireComplete && record.status === "partial") ? [ref] : []);
   }
 
   async factoryRunInputCandidates(targetSystemId: string, canRead: FactoryInputAccess, refs?: string[], db = this.db) {
@@ -3825,7 +3840,7 @@ export class AsyncBusinessStore {
   }
 
   async getOperatorPermissionFeedback(unitRunId: string) {
-    const rows = await this.db.query<OperatorPermissionFeedbackRow>(operatorPermissionFeedbackQuery("grant_json")).all(unitRunId);
+    const rows = await this.db.query<OperatorPermissionFeedbackRow>(operatorPermissionFeedbackQuery(this.permissionGrantColumn)).all(unitRunId);
     return readOperatorPermissionFeedback(rows, parseJson);
   }
 
@@ -4064,7 +4079,7 @@ export class AsyncBusinessStore {
         const controlRow = await db.query<any>("SELECT * FROM runtime_control_requests WHERE id=?").get(existing.control_id);
         if (!revisionRow || !controlRow) throw new Error("PERMISSION_GRANT_STATE_INVALID");
         const revision: RuntimeRevision = { id: revisionRow.id, businessSystemId: revisionRow.business_system_id, targetKind: revisionRow.target_kind, targetId: revisionRow.target_id, parentRevisionId: revisionRow.parent_revision_id ?? undefined, capabilities: parseJson(revisionRow.capabilities), configuration: parseJson(revisionRow.configuration), patchSummary: revisionRow.patch_summary, patchDigest: revisionRow.patch_digest ?? undefined, createdBy: revisionRow.created_by, status: revisionRow.status, createdAt: revisionRow.created_at, activatedAt: revisionRow.activated_at ?? undefined };
-        const permissionGrant: RuntimePermissionGrant = { id: existing.id, signalId: existing.signal_id, revisionId: existing.revision_id, controlId: existing.control_id, businessSystemId: existing.business_system_id, targetId: existing.target_id, unitRunId: existing.unit_run_id, grant: validateOperatorSandboxGrant(parseJson(existing.grant_json)), grantDigest: existing.grant_digest, reason: existing.reason, createdBy: existing.created_by, createdAt: existing.created_at };
+        const permissionGrant: RuntimePermissionGrant = { id: existing.id, signalId: existing.signal_id, revisionId: existing.revision_id, controlId: existing.control_id, businessSystemId: existing.business_system_id, targetId: existing.target_id, unitRunId: existing.unit_run_id, grant: validateOperatorSandboxGrant(parseJson(existing[this.permissionGrantColumn])), grantDigest: existing.grant_digest, reason: existing.reason, createdBy: existing.created_by, createdAt: existing.created_at };
         return { ...this.controlRow(controlRow), dispatchRunIds: [], interrupted: [], revision, permissionGrant };
       }
       const grant = validateOperatorSandboxGrant(input.grant ?? input.permissionRequest ?? input.permission_request);
@@ -4103,7 +4118,10 @@ export class AsyncBusinessStore {
         id: this.uuid(), signalId, revisionId: revision.id, controlId: control.id, businessSystemId, targetId,
         unitRunId: signal.unit_run_id, grant, grantDigest: "sha256:" + createHash("sha256").update(JSON.stringify(grant)).digest("hex"), reason, createdBy, createdAt: this.timestamp(),
       };
-      await db.query("INSERT INTO runtime_permission_grants(id,signal_id,revision_id,control_id,business_system_id,target_id,unit_run_id,grant_json,grant_digest,reason,created_by,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
+      const insertGrant = this.permissionGrantColumn === "grant"
+        ? "INSERT INTO runtime_permission_grants(id,signal_id,revision_id,control_id,business_system_id,target_id,unit_run_id,grant,grant_digest,reason,created_by,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)"
+        : "INSERT INTO runtime_permission_grants(id,signal_id,revision_id,control_id,business_system_id,target_id,unit_run_id,grant_json,grant_digest,reason,created_by,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)";
+      await db.query(insertGrant)
         .run(permissionGrant.id, permissionGrant.signalId, permissionGrant.revisionId, permissionGrant.controlId, permissionGrant.businessSystemId, permissionGrant.targetId, permissionGrant.unitRunId, json(permissionGrant.grant), permissionGrant.grantDigest, permissionGrant.reason, permissionGrant.createdBy, permissionGrant.createdAt);
       const applied = await this.applyControlIn(db, control, networkRequest ? signal.unit_run_id : undefined);
       await this.recordActionReceiptIn(db, `action:${signalId}`, "applied", {
@@ -4222,6 +4240,7 @@ export class AsyncBusinessStore {
   }
 
   async listHarnessProfiles(db = this.db): Promise<AsyncHarnessProfile[]> {
+    if (this.harnessDirectory) return this.harnessDirectory.profiles();
     const active = (await this.getPlatformRecord(activeForemanProfileKey, db))?.value.id;
     const rows = await db.query("SELECT * FROM async_harness_profiles ORDER BY role,CASE WHEN id=? THEN 0 ELSE 1 END,runtime,id").all(active ?? null);
     return rows.map((row: any) => {
@@ -4237,6 +4256,7 @@ export class AsyncBusinessStore {
   }
 
   async getHarnessProfileSecretRef(id: string, db = this.db): Promise<string | undefined> {
+    if (this.harnessDirectory) return this.harnessDirectory.secretRef(id);
     const row = await db.query("SELECT secret_ref FROM async_harness_profiles WHERE id=?").get(id) as { secret_ref?: string } | undefined;
     return row?.secret_ref || undefined;
   }

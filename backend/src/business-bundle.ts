@@ -6,10 +6,11 @@ import { join } from "node:path";
 import { inspectPortableFile, installPortableBlob } from "./business-package";
 import { extractBusinessZip, writeBusinessZip } from "./business-archive-files";
 import { createArchiveInventory, verifyArchiveInventory, type ArchiveInventory } from "./archive-inventory";
-import { restoreArchiveLinks, scopeArchiveLinks } from "./archive-continuity";
+import { archiveMemberLinks, restoreArchiveLinks, scopeArchiveLinks } from "./archive-continuity";
+import type { FactoryLink } from "./factory-links";
 import { archiveIdentity, importedArchive, installArchiveOnce } from "./archive-import-receipt";
 import { prepareArchiveDocument, installWithArchiveResources, validateArchivePayload, withArchiveCuts, type ArchiveCaptureCut } from "./archive-workflow";
-import type { ArchiveReviewContext, ArchiveDocumentOptions } from "./archive-review";
+import { assertArchiveDefinitions, closeReviewedBundleLineage, type ArchiveReviewContext, type ArchiveDocumentOptions } from "./archive-review";
 import type { AsyncBusinessStore } from "./async-db";
 import type { BlobProvider, SecretProvider } from "./providers";
 import { exportAsyncBusinessSystem, exportPortableRegistry, importAsyncBusinessSystem, installPortableRegistry, validatePortableBusinessDocument } from "./async-portability";
@@ -35,6 +36,7 @@ export type BusinessBundleManifest = {
   systems: BusinessBundleEntry[];
   blobs: Array<{ digest: string; path: string; size: number }>;
   files: BusinessBundleFile[];
+  links?: FactoryLink[];
   inventory?: ArchiveInventory;
 };
 
@@ -69,7 +71,7 @@ function jsonValue(value: unknown): unknown {
   return value;
 }
 
-function parseManifest(value: unknown): BusinessBundleManifest {
+function parseManifest(value: unknown): Omit<BusinessBundleManifest, "links"> & { links?: unknown } {
   const manifest = object(value);
   if (!manifest || manifest.format !== BUSINESS_BUNDLE_FORMAT || !Array.isArray(manifest.systems)
     || !Array.isArray(manifest.blobs) || !Array.isArray(manifest.files)) throw new Error("invalid business bundle manifest");
@@ -110,6 +112,7 @@ function parseManifest(value: unknown): BusinessBundleManifest {
     systems: systems.map((system) => ({ ...system, kind: system.kind as BusinessBundleEntry["kind"] })),
     blobs,
     files,
+    ...(manifest.links === undefined ? {} : { links: manifest.links }),
     ...(manifest.inventory === undefined ? {} : { inventory: manifest.inventory as ArchiveInventory }),
   };
 }
@@ -148,6 +151,7 @@ async function buildBusinessBundleDirectory(context: BundleContext, targets: rea
   const unique = [...new Map(targets.map((target) => [target.id, { id: target.id, kind: target.kind ?? "business_system" }])).values()];
   if (!unique.length || unique.some(({ id }) => !id || id.length > 255)) throw new Error("business bundle targets are invalid");
   const documents: Array<{ target: BusinessBundleTarget; document: Json }> = [];
+  let links: FactoryLink[] = [];
   const secretValues: string[] = [];
   const sourceSystems = await context.store.listBusinessSystems();
   const members = unique.map((target) => {
@@ -162,11 +166,14 @@ async function buildBusinessBundleDirectory(context: BundleContext, targets: rea
     return { target, sourceId: source.id };
   });
   if (new Set(members.map(({ sourceId }) => sourceId)).size !== members.length) throw new Error("business bundle contains duplicate systems");
+  const memberIds = new Set(members.map(({ sourceId }) => sourceId));
   const capture = async (cuts: ReadonlyMap<string, ArchiveCaptureCut>) => {
     await context.store.transaction(async (transaction) => {
       const snapshot = new (context.store.constructor as typeof AsyncBusinessStore)(transaction, { clock: context.store.clock, uuid: context.store.uuid });
+      links = (await snapshot.listFactoryLinks()).filter(({ sourceSystemId, targetSystemId }) =>
+        memberIds.has(sourceSystemId) && memberIds.has(targetSystemId));
       for (const { target, sourceId } of members) {
-        const document = await exportAsyncBusinessSystem(snapshot, sourceId, (ref) => context.secret.get(ref), undefined, (value) => secretValues.push(value), Boolean(options));
+        const document = await exportAsyncBusinessSystem(snapshot, sourceId, (ref) => context.secret.get(ref), undefined, (value) => secretValues.push(value), Boolean(options), context);
         if (!document) throw new Error("business system was not found");
         documents.push({ target, document });
       }
@@ -178,11 +185,13 @@ async function buildBusinessBundleDirectory(context: BundleContext, targets: rea
     }
     scopeArchiveLinks(documents.map(({ document }) => document));
     if (options) {
+      const original = documents.map(({ document }) => document);
       for (const [index, member] of documents.entries()) {
         const sourceId = members[index].sourceId;
         member.document = await prepareArchiveDocument(member.document, { ...context, knownSecrets: secretValues },
           { ...options, ...cuts.get(sourceId) });
       }
+      closeReviewedBundleLineage(original, documents.map(({ document }) => document), links);
     }
   };
   if (options) await withArchiveCuts(members.map(({ sourceId }) => sourceId), context, options, capture);
@@ -213,7 +222,7 @@ async function buildBusinessBundleDirectory(context: BundleContext, targets: rea
   const manifest: BusinessBundleManifest = {
     format: BUSINESS_BUNDLE_FORMAT, createdAt: context.store.timestamp(),
     protection: { mode: "plaintext", envelope: "portable" }, isolation,
-    systems, blobs: [...blobMap.values()].sort((left, right) => left.digest.localeCompare(right.digest)), files,
+    systems, blobs: [...blobMap.values()].sort((left, right) => left.digest.localeCompare(right.digest)), files, links,
     inventory: createArchiveInventory(documents.map(({ document }) => document)),
   };
   await writeFile(join(directory, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n", { flag: "wx", encoding: "utf8", mode: 0o600 });
@@ -230,14 +239,16 @@ export async function readBusinessBundleDirectory(
 ): Promise<{ manifest: BusinessBundleManifest; documents: Json[] }> {
   const manifestEntry = (await readdir(directory, { withFileTypes: true })).find((entry) => entry.name === "manifest.json");
   if (!manifestEntry?.isFile()) throw new Error("business bundle manifest is missing");
-  const manifest = parseManifest(await Bun.file(join(directory, "manifest.json")).json());
-  await verifyEntries(directory, manifest);
-  const documents = await Promise.all(manifest.systems.map(async (member) => {
+  const { links, ...header } = parseManifest(await Bun.file(join(directory, "manifest.json")).json());
+  await verifyEntries(directory, header);
+  const documents = await Promise.all(header.systems.map(async (member) => {
     const document = await Bun.file(join(directory, member.path)).json() as Json;
     validatePortableBusinessDocument(document, validateGraph);
     validateArchivePayload(document);
     return document;
   }));
+  const topology = archiveMemberLinks(documents, links);
+  const manifest: BusinessBundleManifest = { ...header, ...(links === undefined ? {} : { links: topology }) };
   const blobDigests = new Set(manifest.blobs.map(({ digest }) => digest));
   const referenced = new Set(documents.flatMap((document) => [...refs(document)]));
   if (referenced.size !== blobDigests.size || [...referenced].some((digest) => !blobDigests.has(digest))) {
@@ -273,6 +284,7 @@ export async function importBusinessBundleDirectory(context: BundleContext, dire
   type Member = { id: string; name: string; sourceId: string; kind: string };
   const prior = await importedArchive<Member[]>(context.store.db, installationId, digest);
   if (prior) return { installationId, systems: prior, manifest };
+  for (const document of documents) assertArchiveDefinitions(document);
   const blobSizes = new Map(manifest.blobs.map(({ digest, size }) => [digest, size]));
   for (const blob of manifest.blobs) await installPortableBlob(context.blob, join(directory, blob.path), blob);
   const registries = await Promise.all(documents.map((document) => installPortableRegistry(document, context.root, context.blob)));
@@ -280,19 +292,39 @@ export async function importBusinessBundleDirectory(context: BundleContext, dire
     context.store.transaction(transaction => installArchiveOnce(transaction, installationId, digest, async () => {
       const snapshot = new (context.store.constructor as typeof AsyncBusinessStore)(transaction, { clock: context.store.clock, uuid: context.store.uuid });
       const results: Array<{ id: string; name: string; sourceId: string; kind: string }> = [];
+      const links = archiveMemberLinks(documents, manifest.links);
+      const recordsByMember = new Map<string, Map<string, string>>();
+      if (links.length) for (const document of documents) {
+        const records = new Map<string, string>();
+        for (const row of Array.isArray(document.records) ? document.records : []) {
+          const id = object(row)?.id;
+          if (typeof id === "string") records.set(id, snapshot.uuid());
+        }
+        recordsByMember.set(String(object(document.system)?.id), records);
+      }
       for (const [index, original] of documents.entries()) {
         const document = JSON.parse(JSON.stringify(original)) as Json;
         const source = object(document.system);
+        const sourceId = String(source?.id);
+        const upstreamRecordIds = new Map<string, string>();
+        for (const link of links) {
+          if (link.targetSystemId !== sourceId) continue;
+          for (const [oldId, newId] of recordsByMember.get(link.sourceSystemId) ?? []) {
+            if (upstreamRecordIds.has(oldId)) throw new Error("duplicate upstream archive record ID");
+            upstreamRecordIds.set(oldId, newId);
+          }
+        }
         if (source) source.metadata = { ...object(source.metadata), bundleInstallationId: installationId, bundleMemberKind: manifest.systems[index].kind, bundleSourceId: manifest.systems[index].sourceId };
         const system = await importAsyncBusinessSystem(snapshot, document, {
           blobSizes, validateGraph, registryRoot: registries[index], requireAcceptance: true,
           transaction, appendEvent: false, archiveInstallation: installations[index],
+          reservedRecordIds: recordsByMember.get(sourceId), upstreamRecordIds,
         });
         const member = manifest.systems[index];
         await snapshot.appendEventInTransaction(transaction, "business.bundle.member.imported", { installationId, businessSystemId: system.id, sourceId: member.sourceId, kind: member.kind });
         results.push({ ...system, sourceId: member.sourceId, kind: member.kind });
       }
-      await restoreArchiveLinks(transaction, documents, results.map(({ id }) => id));
+      await restoreArchiveLinks(transaction, documents, results.map(({ id }) => id), links);
       return results;
     })));
   return { installationId, systems: imported, manifest };

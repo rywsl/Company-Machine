@@ -60,14 +60,10 @@ test("Web shares a reviewed archive by default and reports omitted essential dat
     const zip = await seller.fetch(new Request(bundle + "export", {
       method: "POST", body: JSON.stringify({ targets: [{ id: system.id }] }),
     }));
-    expect(zip.status).toBe(200);
-    const batch = await buyer.fetch(new Request(bundle + "import", {
-      method: "POST", headers: { "content-type": "application/zip" }, body: await zip.arrayBuffer(),
-    }));
-    expect(batch.status).toBe(201);
-    const batchInfo = await batch.json() as {members: Array<{missing: string[]}>};
-    expect(batchInfo.members).toHaveLength(1);
-    expect(batchInfo.members[0].missing).toContain("platform/system");
+    expect(zip.status).toBe(409);
+    expect(zip.headers.get("content-disposition")).toBeNull();
+    expect(await zip.json()).toMatchObject({ code: "ARCHIVE_DEFINITION_INCOMPLETE" });
+    expect(await buyer.storage.blob.head(digest)).toBeUndefined();
   } finally {
     await seller.shutdown();
     await buyer.shutdown();
@@ -147,6 +143,110 @@ test("Web package transfer verifies CAS files and gates buyer runs on acceptance
     const queued = await createRun();
     expect(queued.status).toBe(202);
     expect(await queued.json()).toMatchObject({ businessSystemId: result.system.id });
+  } finally {
+    await Promise.all([seller.shutdown(), buyer.shutdown()]);
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("sync Web archives carry executable contracts and verify with the buyer's local Harness", { timeout: 30_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-portable-local-harness-"));
+  const app = (name: string, operator?: NonNullable<Parameters<typeof createApp>[0]>["operator"]) => {
+    const storageRoot = join(root, name);
+    mkdirSync(storageRoot);
+    return createApp({ storageRoot, dbPath: join(storageRoot, "factory.db"), legacyPath: ":memory:", dispatchWork: false, operator });
+  };
+  const seller = app("seller", { spawn: async (argv) => {
+    const prompt = argv.find(argument => argument.includes('\n\n{"phase":'));
+    const request = JSON.parse(prompt?.split("\n\n").at(-1) ?? "{}");
+    return {
+      stdout: new Blob([JSON.stringify({
+        type: "result", result: JSON.stringify({ inputDigest: request.inputDigest, decision: "include" }),
+      }) + "\n"]).stream(),
+      exited: Promise.resolve(0), kill() {},
+    };
+  } });
+  const buyer = app("buyer", { spawn: async () => ({
+    stdout: new Blob([
+      JSON.stringify({ type: "mao.record", record_type: "artifact", kind: "report", ref: "material://formatted-report", summary: "Report" }) + "\n",
+      JSON.stringify({ type: "result", result: "done" }) + "\n",
+    ]).stream(), exited: Promise.resolve(0), kill() {},
+  }) });
+  const path = "http://localhost/api/v1/business-systems";
+  try {
+    const system = seller.store.createBusinessSystem({ name: "Report production" });
+    const project = seller.store.createIntake({ name: "Report project", requirements: "Format a report", business_system_id: system.id });
+    const units = seller.store.listBusinessUnits(system.id);
+    const machine = units.find(({ kind }) => kind === "machine")!;
+    const operator = units.find(({ kind }) => kind === "operator")!;
+    const profileId = "operator:claude-code:seller";
+    seller.store.saveHarnessProfile({ role: "foreman", runtime: "claude-code", model: "review-model", mode: "session", baseUrl: "" });
+    seller.store.saveHarnessProfile({ id: profileId, role: "operator", runtime: "claude-code", model: "report-model",
+      mode: "session", baseUrl: "https://private-provider.example.invalid", secretRef: "vault://secret/seller-profile" });
+    seller.store.updateOperatorBinding(system.id, operator.id, { harnessRuntime: "claude-code", profileId });
+    const oldFile = new TextEncoder().encode("previous report");
+    const previousDigest = await seller.storage.blob.put(oldFile);
+    const previousReport = seller.store.addArtifact({
+      projectId: project.id, kind: "report", recordType: "artifact", ref: "material://formatted-report",
+      summary: "Archived report", producer: { operator: operator.id }, metadata: {},
+      files: [{ ref: `cas://${previousDigest}`, path: "report.txt", mediaType: "text/plain", digest: previousDigest }],
+    });
+    seller.store.addArtifact({
+      projectId: project.id, kind: "report", recordType: "artifact", ref: "report-with-omitted-file.html",
+      summary: "Archived report summary", producer: { operator: operator.id }, metadata: {}, files: [],
+    });
+    seller.store.createBusinessConversion({ businessSystemId: system.id, kind: "record-production", summary: "Archived production",
+      status: "completed", inputs: [], outputs: [previousReport.ref], metadata: {} });
+    seller.store.db.query("UPDATE business_units SET metadata=? WHERE id=?").run(JSON.stringify({ output_gate: { kind: "report" } }), operator.id);
+    const inputSchema = { type: "object", required: ["caption"], properties: { caption: { type: "string", minLength: 2 } } };
+    seller.store.updateBusinessSystemMetadata(system.id, { graph: {
+      nodes: [{ id: machine.id, type: "machine" }, { id: operator.id, type: "operator" }],
+      edges: [{ source: machine.id, target: operator.id }], inputSchema,
+    } });
+    const bundlePath = "http://localhost/api/v1/business-bundles";
+    const downloaded = await seller.fetch(new Request(bundlePath + "/export", {
+      method: "POST", body: JSON.stringify({ targets: [{ id: system.id }] }),
+    }));
+    expect(downloaded.status).toBe(200);
+    const imported = await buyer.fetch(new Request(bundlePath + "/import", { method: "POST",
+      headers: { "content-type": "application/zip" }, body: await downloaded.arrayBuffer() }));
+    expect(imported.status).toBe(201);
+    const { members: [installed] } = await imported.json() as { members: { id: string }[] };
+    const [restoredProject] = buyer.store.listProjects(installed.id);
+    expect(restoredProject.id).not.toBe(project.id);
+    expect(restoredProject.metadata.requirements).toBe("Format a report");
+    const restored = buyer.store.listBusinessUnits(installed.id);
+    const restoredOperator = restored.find(({ kind }) => kind === "operator")!;
+    const restoredMachine = restored.find(({ kind }) => kind === "machine")!;
+    expect(restoredOperator).toMatchObject({ projectId: restoredProject.id, harnessRuntime: "claude-code", model: "report-model",
+      metadata: { output_gate: { kind: "report" } } });
+    expect(restoredOperator.profileId).toBeUndefined();
+    expect(JSON.stringify(restored)).not.toContain("private-provider.example.invalid");
+    expect(buyer.store.getBusinessSystem(installed.id)?.metadata.graph).toMatchObject({
+      edges: [{ source: restoredMachine.id, target: restoredOperator.id }], inputSchema,
+    });
+    const previous = buyer.store.listBusinessSystemArtifacts(installed.id).find(record => record.summary === "Archived report")!;
+    expect(previous.ref).toBe(`artifact://${previous.id}`);
+    const fileOmitted = buyer.store.listBusinessSystemArtifacts(installed.id).find(record => record.summary === "Archived report summary")!;
+    expect(fileOmitted.ref).toBe(`artifact://${fileOmitted.id}`);
+    expect(await buyer.storage.blob.get(previousDigest)).toEqual(oldFile);
+    expect(buyer.store.listBusinessConversions(installed.id).find(item => item.summary === "Archived production")?.outputs).toEqual([previous.ref]);
+    buyer.store.saveHarnessProfile({ role: "operator", runtime: "claude-code", model: "report-model", mode: "session", baseUrl: "" });
+    const bindings = { run_key: "report-acceptance", parameters: { caption: "Quarterly report" } };
+    const accept = (value: typeof bindings) => buyer.fetch(new Request(`${path}/${installed.id}/accept`, { method: "POST", body: JSON.stringify(value) }));
+    const invalid = await accept({ ...bindings, parameters: { caption: "Q" } });
+    expect(invalid.status).toBe(400);
+    expect(await invalid.json()).toMatchObject({ code: "BUSINESS_RUN_PARAMETERS_INVALID", field: "caption" });
+    const started = await accept(bindings);
+    expect(started.status).toBe(202);
+    const { runId } = await started.json() as { runId: string };
+    for (let attempt = 0; attempt < 200 && !["completed", "failed"].includes(buyer.store.getBusinessRun(runId)?.status ?? ""); attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    const executed = buyer.store.listUnitRuns(runId).find(({ unitId }) => unitId === restoredOperator.id);
+    expect(executed?.inputs).toContain("caption=Quarterly report");
+    expect(executed).toMatchObject({ status: "completed", outputs: ["material://formatted-report"] });
+    expect(await (await accept(bindings)).json()).toMatchObject({ state: "accepted", acceptanceRunId: runId });
   } finally {
     await Promise.all([seller.shutdown(), buyer.shutdown()]);
     rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
