@@ -55,9 +55,15 @@ function statusTone(status: unknown): "good" | "warn" | "bad" | "quiet" {
 }
 
 function defaultConstitutionNaturalText(limits: ConstitutionView["limits"]): string {
-  const stationBudget = limits?.find((item) => item.name === "station_budget_usd")?.value ?? 20;
-  const lineBudget = limits?.find((item) => item.name === "line_budget_usd")?.value ?? 100;
-  return `工厂默认遵守以下边界：单个工位预算不得超过 ${stationBudget} USD，单条产线预算不得超过 ${lineBudget} USD。只有 source 工位可以使用 ingress，只有 sink 工位可以使用 publish 出网，converter 的出网只能是 none 或 providers。每个 sink 必须定义幂等键和回执核验。违反这些边界时只追加诊断，不能削弱内核规则。`;
+  const stationBudget = limits?.find((item) => item.name === "station_budget_usd")?.value;
+  const lineBudget = limits?.find((item) => item.name === "line_budget_usd")?.value;
+  return [
+    "工厂遵守以下边界：",
+    stationBudget === undefined ? "" : `单个工位预算不得超过 ${stationBudget} USD。`,
+    lineBudget === undefined ? "" : `单条产线预算不得超过 ${lineBudget} USD。`,
+    "只有 source 工位可以使用 ingress，只有 sink 工位可以使用 publish 出网，converter 的出网只能是 none 或 providers。",
+    "每个 sink 必须定义幂等键和回执核验。违反这些边界时只追加诊断，不能削弱内核规则。",
+  ].join("");
 }
 
 function constitutionEditedAt(view: ConstitutionView): string | undefined {
@@ -177,6 +183,10 @@ export function SettingsPage({
   });
   const [constitutionLimits, setConstitutionLimits] = useState(bootstrap.constitution.limits ?? []);
   const [constitutionLastEdited, setConstitutionLastEdited] = useState(constitutionEditedAt(bootstrap.constitution));
+  const [constitutionSigned, setConstitutionSigned] = useState(bootstrap.constitution.recent_change?.kind === "constitution.updated");
+  const constitutionStatus = constitutionDraft.status === "default" && constitutionSigned ? "applied" : constitutionDraft.status;
+  const constitutionStatusLabel = constitutionStatus === "default" ? "默认边界" : constitutionStatus === "applied" ? "已生效"
+    : constitutionStatus === "pending_review" ? "等待校验" : constitutionStatus === "valid" ? "已校验" : "草案";
   const [savingConstitution, setSavingConstitution] = useState(false);
   const [constitutionMessage, setConstitutionMessage] = useState("");
 
@@ -207,6 +217,7 @@ export function SettingsPage({
         }
         if (res.limits) setConstitutionLimits(res.limits);
         setConstitutionLastEdited(constitutionEditedAt(res));
+        setConstitutionSigned(Boolean(res.updatedAt));
       })
       .catch(() => {});
     return () => controller.abort();
@@ -796,8 +807,8 @@ export function SettingsPage({
               </div>
           </div>
           <div className="compose-actions">
-            <span className={`status-badge ${statusTone(constitutionDraft.status)}`} title="当前边界状态">
-              {constitutionDraft.status === "default" ? "默认边界" : constitutionDraft.status === "applied" ? "已生效" : constitutionDraft.status === "pending_review" ? "等待校验" : constitutionDraft.status === "valid" ? "已校验" : "草案"}
+            <span className={`status-badge ${statusTone(constitutionStatus)}`} title="当前边界状态">
+              {constitutionStatusLabel}
             </span>
           </div>
         </div>
@@ -856,7 +867,7 @@ export function SettingsPage({
 
         <details className="detail-collapse">
           <summary>查看边界状态</summary>
-          <div className="context-line"><span>当前状态</span><strong>{constitutionDraft.status === "default" ? "默认边界" : constitutionDraft.status === "applied" ? "已生效" : constitutionDraft.status === "pending_review" ? "等待校验" : constitutionDraft.status === "valid" ? "已校验" : "草案"}</strong></div>
+          <div className="context-line"><span>当前状态</span><strong>{constitutionStatusLabel}</strong></div>
           <div className="context-line"><span>最后编辑</span><strong>{humanDateTime(constitutionLastEdited)}</strong></div>
           <div className="context-note">系统会自动完成底层规则校验。这里展示面向业务的状态与时间。</div>
         </details>
