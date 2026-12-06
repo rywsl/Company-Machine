@@ -763,8 +763,9 @@ export class OperatorCoordinator {
           + (outputGate ? " " + promptText(getActivePlatformSettings().promptLocale, "operator.outputGate") + "\n" + JSON.stringify(outputGate) : "")
           + (operatorMailbox && this.options.authoredMachines ? " " + operatorMachineContract : "")
           + (operatorMailbox ? " " + operatorToolsContract : "")
-          + (skills ? " Read contract/skills.md in MAO_PLATFORM_CONTRACT_ROOT for saving and reusing Operator skills." : "")
+          + (skills ? " " + promptText(getActivePlatformSettings().promptLocale, "operator.experience") : "")
           + (selectedSkills.length ? ` Read the pinned versions in ${operatorSkillManifest}.` : "")
+          + (selectedSkills.some(skill => skill.trial) ? " " + promptText(getActivePlatformSettings().promptLocale, "operator.skillTrial") : "")
           + (permissionFeedback.length ? ` ${promptText(getActivePlatformSettings().promptLocale, "operator.permissionFeedback")}` : "")
           + (!developer && outputDirectory ? `${promptText(getActivePlatformSettings().promptLocale, "operator.stage", { path: outputDirectory })} 每项使用单层文件名，例如 {\"staged\":\"preview.mp4\",\"path\":\"preview.mp4\"}。成功后平台保存文件并生成内容引用。` : ""),
         model,

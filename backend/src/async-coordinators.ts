@@ -1241,8 +1241,9 @@ export class AsyncOperatorCoordinator {
         }),
         contract: promptText(getActivePlatformSettings().promptLocale, developer ? "operator.developerContract" : "operator.contract")
           + (mailbox ? " " + operatorMachineContract + " " + operatorToolsContract : "")
-          + (skills ? " Read contract/skills.md in MAO_PLATFORM_CONTRACT_ROOT for saving and reusing Operator skills." : "")
+          + (skills ? " " + promptText(getActivePlatformSettings().promptLocale, "operator.experience") : "")
           + (selectedSkills.length ? ` Read the pinned versions in ${operatorSkillManifest}.` : "")
+          + (selectedSkills.some(skill => skill.trial) ? " " + promptText(getActivePlatformSettings().promptLocale, "operator.skillTrial") : "")
           + (permissionFeedback.length ? ` ${promptText(getActivePlatformSettings().promptLocale, "operator.permissionFeedback")}` : "")
           + (outputGate ? ` ${promptText(getActivePlatformSettings().promptLocale, "operator.outputGate")}` : "")
           + (resuming ? ` ${promptText(getActivePlatformSettings().promptLocale, "operator.resume")}` : "")

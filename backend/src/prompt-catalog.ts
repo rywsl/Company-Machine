@@ -26,6 +26,8 @@ export type PromptKey =
   | "operator.requirements"
   | "operator.inputs"
   | "operator.complete"
+  | "operator.experience"
+  | "operator.skillTrial"
   | "operator.resume"
   | "operator.permissionFeedback"
   | "operator.stage"
@@ -67,6 +69,8 @@ const catalog: Record<PlatformLocale, Record<PromptKey, PromptTemplate>> = {
     "operator.requirements": (v) => `项目需求：${v.requirements}`,
     "operator.inputs": "以下 JSON 描述项目来源和输入物料。使用其中的信息完成本次任务。",
     "operator.complete": "完成后输出可交付物并说明结果。",
+    "operator.experience": "开工时查看本工位已有的经验，优先复用适用的工具。解决了可能再遇到的问题，或写出了可重复使用的程序时，主动在本轮保存方法或 Bun 工具，供下一次使用。同一做法只保存一次。操作见 MAO_PLATFORM_CONTRACT_ROOT 下的 contract/skills.md。",
+    "operator.skillTrial": "本轮有待验证的工位经验。适用时，给候选程序单独发起一次工具调用，使平台能取得它的退出码。需要标准输入时先准备输入文件，使用文件重定向执行，再另行核对产物。",
     "operator.resume": "从已有会话继续。确认已经取得回执的外部操作，避免重复执行。",
     "operator.permissionFeedback": "permissionFeedback 是当前工位已处理的权限申请回执。按最新决定及 nextStep 继续。获准能力以本轮实际 Runtime Revision 为准。权限未获准时，先尝试在现有权限下完成任务。确需重新申请时，说明必要性，并补充厂长要求的信息或缩小范围。不要重复提交已处理的相同申请。",
     "operator.stage": (v) => `使用 containerPath 读取已授权输入，生成的文件写入 ${v.path} 后通过 staged 文件名声明。以此结构输出单行 JSON，并把示例中的值换成已生成的交付物信息。\n${stagedArtifactExample}\n`,
@@ -99,6 +103,8 @@ const catalog: Record<PlatformLocale, Record<PromptKey, PromptTemplate>> = {
     "operator.requirements": (v) => `Project requirements: ${v.requirements}`,
     "operator.inputs": "The following JSON describes project sources and input materials. Use it to complete this task.",
     "operator.complete": "Produce the deliverables and explain the result when finished.",
+    "operator.experience": "Check this station's existing skills when starting. Reuse an applicable tool. When you solve a recurring problem or write a reusable program, save the method or Bun tool during this attempt for the next job. Save each distinct improvement once. See contract/skills.md under MAO_PLATFORM_CONTRACT_ROOT.",
+    "operator.skillTrial": "This attempt includes a candidate skill. If applicable, run its program in a separate tool call so its exit code is available. Prepare any stdin file first, use file redirection to run the program, then check the deliverable in a subsequent call.",
     "operator.resume": "Continue from the existing session. Confirm external operations that already have receipts and avoid repeating them.",
     "operator.permissionFeedback": "Use permissionFeedback to see decisions on this unit run's permission requests. Continue using the latest decision and its nextStep. The active Runtime Revision defines the granted capabilities. If a request was returned or denied, first try to complete the task with existing permissions. If another request is necessary, explain why and provide the requested details or narrow its scope. Do not repeat a request that has already been answered.",
     "operator.stage": (v) => `Read authorized inputs through containerPath. Write generated files to ${v.path} and declare them by staged filename. Use this single-line JSON structure with the values from your actual deliverable.\n${stagedArtifactExample}\n`,

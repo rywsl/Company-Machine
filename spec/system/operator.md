@@ -13,6 +13,8 @@
 
 ### 工位经验和技能
 
+对于可能重复出现的任务，Operator 自行判断何时保存新的方法、工具或修正。业务输入只需描述目标、材料与交付要求。平台负责工具和经验的生命周期，具体业务代码由业务项目或运行中的 Operator 编写。
+
 - 执行中的 Operator 通过工位邮箱调用 `operator.skill.save`。同一工位按 `key` 保存独立的技能历史。候选记录作用条件、说明、来源尝试及 CAS 文件摘要。候选中的指导和工具使用泛化示例。每个新尝试固定其技能版本，在 `MAO_PLATFORM_CONTRACT_ROOT/operator-skills.json` 提供索引。进程恢复读取同一索引版本。可执行 Bun 文件只交给容器内 Operator。
 - 每个工位同时试用一个候选。适用时 Operator 直接读取指导文件或执行已挂载的 Bun 文件。控制面使用官方 CLI 命令结果或 ACP 同会话的工具开始及结束事件记录实际使用，并依照该运行的业务产物验收判定。业务已成功、产物已登记且真实使用成功时自动更新该技能的生效版本。旧生效版本仍可用于下一次运行。未使用的候选在后续运行可再次参与选择。版本与结果写入持久化记录。
 - 工位用 `operator.skill.list` 查看本地版本和试用证据，用 `operator.skill.rollback` 按版本与代次回退。厂长可查看工位或业务的技能，读取文件，并将指定生效版本发布到选择的目标业务。目标 Operator 通过 `operator.skill.catalog` 发现、通过 `operator.skill.adopt` 登记本地候选，并沿用自己的业务验证。验收见 `backend/tests/operator-skills.test.ts`。
