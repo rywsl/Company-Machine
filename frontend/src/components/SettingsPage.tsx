@@ -140,6 +140,7 @@ export function SettingsPage({
     : bootstrapPlatform;
   const [savingSection, setSavingSection] = useState<SettingsSection>();
   const [reviewHoursEdit, setReviewHoursEdit] = useState<string>();
+  const patrolEnabled = platform?.autonomy.foremanPatrolEnabled !== false;
   const [saveMessages, setSaveMessages] = useState<Partial<Record<SettingsSection, string>>>({});
   const [runtimeEdits, setRuntimeEdits] = useState<Partial<PlatformSettings["runtime"]>>({});
   const [sandboxEdits, setSandboxEdits] = useState<Partial<PlatformSettings["sandbox"]>>({});
@@ -356,10 +357,19 @@ export function SettingsPage({
         </div>
         <div className="compose-actions" />
       </div>
-      <ScheduledTasks locale={locale} revision={scheduledTaskRevision} onOpenRun={onOpenRun}>
+      <ScheduledTasks locale={locale} revision={scheduledTaskRevision} patrolEnabled={patrolEnabled} onOpenRun={onOpenRun}>
         <div className="patrol-schedule-settings">
-          <h3>{t(locale, "scheduledPatrol")}</h3>
-          <form className="foreman-patrol-settings" onSubmit={async (event) => {
+          <div className="patrol-schedule-heading">
+            <h3 id="foreman-patrol-heading">{t(locale, "scheduledPatrol")}</h3>
+            <button type="button" role="switch" className="harness-switch" aria-labelledby="foreman-patrol-heading"
+              aria-checked={patrolEnabled} disabled={!platform || Boolean(savingSection)} onClick={() => {
+                void handleSavePlatform("patrol", { autonomy: { foremanPatrolEnabled: !patrolEnabled } },
+                  t(locale, patrolEnabled ? "patrolDisabled" : "patrolEnabled"));
+              }}>
+              <i aria-hidden="true" />{t(locale, patrolEnabled ? "enabled" : "disabled")}
+            </button>
+          </div>
+          {patrolEnabled && <form className="foreman-patrol-settings" onSubmit={async (event) => {
             event.preventDefault();
             if (reviewHoursEdit === undefined) return;
             const saved = await handleSavePlatform("patrol", { autonomy: { experienceReviewIntervalHours: Number(reviewHoursEdit) } },
@@ -375,7 +385,7 @@ export function SettingsPage({
             <button type="submit" className="primary-button" disabled={Boolean(savingSection) || reviewHoursEdit === undefined}>
               {locale === "en-US" ? "Save" : "保存"}
             </button>
-          </form>
+          </form>}
           <SaveStatus message={saveMessages.patrol} />
         </div>
       </ScheduledTasks>
