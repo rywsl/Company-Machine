@@ -22,6 +22,10 @@ const catalog = {
     faultRecheckWoken: "已唤醒", faultRecheckEvidenceChanged: "故障证据变化", faultRecheckEarly: "证据变化时提前检查",
     faultRecheckCancel: "取消复查", faultRecheckCancelling: "取消中…", faultRecheckCancelled: "已取消复查",
     faultRecheckChanged: "复查状态已变化，已请求刷新。", faultRecheckCancelError: "无法取消复查",
+    logsCategory: "日志分类", logsAll: "全部", logsRun: "运行与产物", logsForeman: "厂长自治",
+    logsReview: "复查", logsSecurity: "安全与边界", logsException: "异常",
+    reviewLogScheduled: "已登记复查", reviewLogWoken: "已唤醒厂长复查", reviewLogDeadline: "已达到复查时间",
+    reviewLogRequeued: "已重新派发故障信号", reviewLogEmpty: "暂无复查记录。",
   },
   "en-US": {
     navDashboard: "Dashboard", navCompose: "Compose", navAssets: "Assets", navLogs: "Logs", navSettings: "Settings",
@@ -44,6 +48,10 @@ const catalog = {
     faultRecheckWoken: "Woken", faultRecheckEvidenceChanged: "Fault evidence changed", faultRecheckEarly: "Check early if evidence changes",
     faultRecheckCancel: "Cancel recheck", faultRecheckCancelling: "Cancelling…", faultRecheckCancelled: "Recheck cancelled",
     faultRecheckChanged: "Recheck status changed. Refresh requested.", faultRecheckCancelError: "Could not cancel the recheck",
+    logsCategory: "Log categories", logsAll: "All", logsRun: "Runs and artifacts", logsForeman: "Foreman activity",
+    logsReview: "Follow-ups", logsSecurity: "Security", logsException: "Exceptions",
+    reviewLogScheduled: "Follow-up scheduled", reviewLogWoken: "Foreman woken for follow-up", reviewLogDeadline: "Follow-up became due",
+    reviewLogRequeued: "Fault signal requeued", reviewLogEmpty: "No follow-up records yet.",
   },
 } as const;
 

@@ -142,7 +142,7 @@ Kiri 厂长验收必须在 Linux 进程中执行。验收前用 `MAO_CONTAINER_R
 | `backend/tests/operator-configuration-preflight.test.ts` | 同步与异步服务在无运行时检测共享配置影响，派发受影响工位，核对修复结果 |
 | `backend/tests/operator-credential-delegation.test.ts` | 具名工位分配、端点及模型授权与撤销 |
 | `backend/tests/operator-faults.test.ts` | 故障去重、丢失通知补建、显式重试和产物验证 |
-| `backend/tests/fault-wait-api.test.ts` | 取消定时复查的同步与异步路由、访问权限、CSRF、过期请求和幂等性 |
+| `backend/tests/fault-wait-api.test.ts` | 定时复查的取消回执、访问权限、CSRF、过期请求和幂等性，以及历史复查日志的项目隔离、游标分页与 SSE |
 | `backend/tests/operator-experience-review.test.ts` | 经验巡检间隔、工厂级合并与打印产物回执 |
 | `backend/tests/operator-skills.test.ts` | 工位自存技能、独立运行验证、并发试用与授权分享 |
 | `backend/tests/operator-tools.test.ts` | Bun 工具发现、离线打印与尝试所有权 |

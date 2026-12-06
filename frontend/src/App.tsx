@@ -1,5 +1,6 @@
 import { thinkingLabel, useThinkingOptions } from "./useThinkingOptions";
 import { pendingActions } from "../../backend/src/pending-actions";
+import { faultReviewEvent, faultReviewLocation, webLogCategories, type WebLogCategory } from "../../backend/src/web-log-category";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactElement, ReactNode } from "react";
 import { createPortal } from "react-dom";
@@ -109,7 +110,7 @@ import type {
   TalkMessage,
   ThemeMode,
 } from "./types";
-import { t, translateDom, type Locale } from "./i18n";
+import { t, translateDom, type Locale, type TranslationKey } from "./i18n";
 import catBrand from "./assets/cat-brand.png";
 
 type FlowNodeData = { source: GraphNode };
@@ -3481,8 +3482,31 @@ function exceptionDescription(log: EventRecord) {
   return { title, reason: [...new Set(details)].join(" · ") || "事件未记录具体原因" };
 }
 
+const logCategoryLabels = {
+  all: "logsAll", run: "logsRun", foreman: "logsForeman", review: "logsReview", security: "logsSecurity", exception: "logsException",
+} satisfies Record<WebLogCategory, TranslationKey>;
+
+function reviewLogDescription(log: EventRecord, locale: Locale): { title: string; reason?: string } | undefined {
+  const review = faultReviewEvent({ type: log.kind, data: log.data });
+  switch (review?.kind) {
+    case "scheduled": return { title: t(locale, "reviewLogScheduled"), reason: display(log.data?.dependency, "") };
+    case "evidence_changed": return { title: t(locale, "reviewLogWoken"), reason: t(locale, "faultRecheckEvidenceChanged") };
+    case "deadline": return { title: t(locale, "reviewLogWoken"), reason: t(locale, "reviewLogDeadline") };
+    case "woken": return { title: t(locale, "reviewLogWoken") };
+    case "cancelled": return { title: t(locale, "faultRecheckCancelled") };
+    case "requeued": return { title: t(locale, "reviewLogRequeued") };
+  }
+}
+
+function formatLogTime(at: string | undefined, locale: Locale, options?: Intl.DateTimeFormatOptions): string {
+  if (!at) return "—";
+  const date = new Date(at);
+  return Number.isNaN(date.getTime()) ? at : date.toLocaleString(locale, options);
+}
+
 function LogsPage({
   logs,
+  locale,
   active,
   onOpen,
   onAskForeman,
@@ -3490,13 +3514,14 @@ function LogsPage({
   initialCategory = "all",
 }: {
   logs: EventRecord[];
+  locale: Locale;
   active: EventRecord | null;
   onOpen: (item: EventRecord) => void;
   onAskForeman: (ref: ContextReference) => void;
   scope?: WebScope;
-  initialCategory?: "all" | "run" | "foreman" | "security" | "exception";
+  initialCategory?: WebLogCategory;
 }): ReactElement {
-  const [category, setCategory] = useState<"all" | "run" | "foreman" | "security" | "exception">(initialCategory);
+  const [category, setCategory] = useState<WebLogCategory>(initialCategory);
   const [pageData, setPageData] = useState<LogPageData>({ items: logs, olderCursor: null, newerCursor: null });
   const [history, setHistory] = useState<LogPageData[]>([]);
   const [pending, setPending] = useState(false);
@@ -3560,8 +3585,13 @@ function LogsPage({
         <span className="count-badge">当前页 {pageLogs.length} 条</span>
       </div>
       <div className="panel log-filter-bar">
-        <div className="log-filters" role="tablist" aria-label="日志分类">
-          {([["all", "全部"], ["run", "运行与产物"], ["foreman", "厂长自治"], ["security", "安全与边界"], ["exception", "异常"]] as const).map(([value, label]) => <button key={value} type="button" role="tab" aria-selected={category === value} className={`chip-button ${category === value ? "active" : ""}`} onClick={() => changeCategory(value)}>{label}</button>)}
+        <div className="log-filters" role="tablist" aria-label={t(locale, "logsCategory")}>
+          {webLogCategories.map((value) => (
+            <button key={value} type="button" role="tab" aria-selected={category === value}
+              className={`chip-button ${category === value ? "active" : ""}`} onClick={() => changeCategory(value)}>
+              {t(locale, logCategoryLabels[value])}
+            </button>
+          ))}
         </div>
       </div>
       <div className="log-layout">
@@ -3572,18 +3602,21 @@ function LogsPage({
             pageLogs
               .map((item, index) => {
                 const issue = item.exception ? exceptionDescription(item) : undefined;
+                const review = reviewLogDescription(item, locale);
+                const summary = review?.reason || issue?.reason;
+                const reference = review ? faultReviewLocation(item).runId : undefined;
                 return <button className="log-row" key={item.id ?? index} onClick={() => onOpen(item)}>
-                  <time>{display(item.at, "").slice(11, 19)}</time>
+                  <time>{formatLogTime(item.at, locale, { timeStyle: "medium" })}</time>
                   <span className={`signal ${issue ? "bad" : statusTone(item.kind)}`} />
                   <span>
-                    <strong>{issue?.title ?? item.kind}</strong>
-                    <small className={issue ? "log-reason" : undefined}>{issue?.reason ?? item.id}</small>
+                    <strong>{review?.title ?? issue?.title ?? item.kind}</strong>
+                    <small className={summary ? "log-reason" : undefined}>{summary || reference || item.id}</small>
                   </span>
                   <b>›</b>
                 </button>;
               })
           ) : !pending && !failed ? (
-            <EmptyState text="还没有事件记录。" />
+            <EmptyState text={category === "review" ? t(locale, "reviewLogEmpty") : "还没有事件记录。"} />
           ) : null}
           {(pageData.olderCursor || history.length > 0) && <nav className="log-pagination" aria-label="日志分页">
             {history.length > 0 && <button type="button" className="secondary-button" disabled={pending} onClick={() => { const previous = history.at(-1); setHistory((current) => current.slice(0, -1)); if (previous) setPageData(previous); }}>上一页</button>}
@@ -3592,7 +3625,7 @@ function LogsPage({
           </nav>}
         </div>
         {active && pageLogs.some((item) => item.id === active.id) ? (
-          <LogContext log={active} onAskForeman={onAskForeman} />
+          <LogContext log={active} locale={locale} onAskForeman={onAskForeman} />
         ) : (
           <div className="panel log-placeholder">
             <span className="eyebrow">CONTEXT</span>
@@ -3607,13 +3640,25 @@ function LogsPage({
 
 function LogContext({
   log,
+  locale,
   onAskForeman,
 }: {
   log: EventRecord;
+  locale: Locale;
   onAskForeman: (ref: ContextReference) => void;
 }): ReactElement {
   const mismatch = log.data?.reason === operatorHarnessMismatch || log.data?.error === operatorHarnessMismatch;
   const runId = log.run_id ?? log.data?.runId ?? log.data?.run_id ?? log.job_id;
+  const review = reviewLogDescription(log, locale);
+  const reason = review?.reason || (log.exception ? exceptionDescription(log).reason : undefined);
+  const time = formatLogTime(log.at, locale);
+  const data = { ...log.data };
+  if (review) {
+    for (const key of ["wakeAt", "cancelledAt"]) {
+      const timestamp = data[key];
+      if (typeof timestamp === "string") data[key] = formatLogTime(timestamp, locale);
+    }
+  }
   return (
     <div className="panel log-context">
       <div className="panel-head">
@@ -3626,19 +3671,19 @@ function LogContext({
                 kind: "event",
                 id: log.id,
                 label: `事件 ${log.kind}`,
-                summary: `${display(log.at)} · ${display(log.data)}`,
+                summary: `${time} · ${display(data)}`,
               }}
               onAsk={onAskForeman}
             />
-            <h2>{log.kind}</h2>
+            <h2>{review?.title ?? log.kind}</h2>
           </div>
         </div>
       </div>
-      {log.exception === true && <p className="log-reason">{exceptionDescription(log).reason}</p>}
+      {reason && <p className="log-reason">{reason}</p>}
       <p>{log.id}</p>
       <div className="context-line">
         <span>时间</span>
-        <strong>{display(log.at)}</strong>
+        <strong>{time}</strong>
       </div>
       <div className="context-line">
         <span>运行</span>
@@ -3652,7 +3697,7 @@ function LogContext({
       <details open>
         <summary>事件摘要</summary>
         <div className="semantic-list">
-          {semanticEntries(log.data).map(([key, value]) => (
+          {semanticEntries(data).map(([key, value]) => (
             <div className="context-line" key={key}>
               <span>{key}</span>
               <strong>{value}</strong>
@@ -4516,7 +4561,7 @@ export function App(): ReactElement {
   const [talk, setTalk] = useState<TalkMessage[]>([]);
   const [references, setReferences] = useState<ContextReference[]>([]);
   const [settingsSection, setSettingsSection] = useState<string>();
-  const [logCategory, setLogCategory] = useState<"all" | "run" | "foreman" | "security" | "exception">("all");
+  const [logCategory, setLogCategory] = useState<WebLogCategory>("all");
   const [harnessConfigRole, setHarnessConfigRole] = useState<"operator" | "foreman" | null>(null);
   const [harnessConfigRuntime, setHarnessConfigRuntime] = useState("");
   const [activeAsset, setActiveAsset] = useState<AssetRecord | null>(null);
@@ -5533,7 +5578,7 @@ export function App(): ReactElement {
           />
         )}
         {page === "logs" && scopeReady && bootstrap && (
-          <LogsPage logs={bootstrap.logs} scope={activeWebScope()} initialCategory={logCategory} active={activeLog} onOpen={setActiveLog} onAskForeman={handleAskForeman} />
+          <LogsPage logs={bootstrap.logs} locale={locale} scope={activeWebScope()} initialCategory={logCategory} active={activeLog} onOpen={setActiveLog} onAskForeman={handleAskForeman} />
         )}
         {!error && (!bootstrap || (page !== "compose" && !scopeReady)) && <LoadingIndicator label="正在读取当前范围…" />}
       </main>
