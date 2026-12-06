@@ -65,6 +65,7 @@ import { foremanMailboxBindingScope, foremanMailboxPermissionGrantScope, foreman
 import { foremanMailboxHarnessConfigurer, foremanMailboxRunVerification } from "./foreman-mailbox";
 import { faultWaitNotCancellable, operatorFaultSource, operatorFaultVerificationUnavailable, parseFaultWaitCancellation } from "./operator-faults";
 import { publicFaultExternalWait } from "./operator-faults";
+import { experienceReviewNotSkippable, experienceReviewOccurrenceId, invalidExperienceReview, readScheduledTasks, scheduledTaskAccessDenied, scheduledTasksPath, skipExperienceReviewPath } from "./scheduled-tasks";
 import { businessResourceRoutes, isBusinessCredentialName, recoverBusinessResourceWaits } from "./business-resource-grants";
 import { foremanUnavailableGraceSeconds, redactHumanActionText, validateHumanActionAnswer } from "./human-action-cards";
 import { runProjectSecretValidator } from "./secret-validator";
@@ -3174,6 +3175,18 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const namespaceDenied = deploymentSecretDenied(vaultRef);
         if (namespaceDenied) return namespaceDenied;
         return response(await business.createSecretRequest({ projectId, name: input.name, vaultRef, metadata: input.metadata && typeof input.metadata === "object" ? input.metadata as Record<string, unknown> : { purpose: input.purpose, scope: input.scope } }), 201);
+      }
+      if (url.pathname === scheduledTasksPath && method === "GET") {
+        if (!principal || mailboxRequest) return response(scheduledTaskAccessDenied, 403);
+        const review = principal.role === "admin" ? await business.scheduledExperienceReview() : undefined;
+        return response(await readScheduledTasks(business.db, principal, review));
+      }
+      if (url.pathname === skipExperienceReviewPath && method === "POST") {
+        if (principal?.role !== "admin" || mailboxRequest) return response(scheduledTaskAccessDenied, 403);
+        const occurrenceId = experienceReviewOccurrenceId(await body());
+        if (!occurrenceId) return response(invalidExperienceReview, 400);
+        const review = await business.skipScheduledExperienceReview(occurrenceId);
+        return review ? response({ status: "skipped", review }) : response(experienceReviewNotSkippable, 409);
       }
       if ((url.pathname === "/api/async/platform/settings" || url.pathname === "/api/v1/platform/settings") && method === "GET") {
         const denied = roleDenied("foreman");

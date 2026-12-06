@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAsyncApp } from "../src/async-server";
 import { publicFaultExternalWait } from "../src/operator-faults";
+import { experienceReviewSkippedEvent } from "../src/operator-experience-review";
 import { createApp } from "../src/server";
 
 for (const mode of ["sync", "async"] as const) {
@@ -111,8 +112,18 @@ for (const mode of ["sync", "async"] as const) {
         return publicFaultExternalWait(wait)!;
       };
       const previousWait = await register(60_000);
-      const wait = await register(120_000);
+      const savedWait = await register(120_000);
+      const faultAction = (await store.db.query<{ id: string; payload: string }>(`
+        SELECT action.id,action.payload FROM action_requests action
+        JOIN operator_faults fault ON fault.signal_id=action.source_id
+        WHERE fault.unit_run_id=? AND fault.attempt=?
+      `).get(unit.id, unit.attempt))!;
+      const legacyPayload = JSON.parse(faultAction.payload);
+      delete legacyPayload.externalWait.waitId;
+      await store.db.query("UPDATE action_requests SET payload=? WHERE id=?").run(JSON.stringify(legacyPayload), faultAction.id);
+      const wait = publicFaultExternalWait(legacyPayload.externalWait)!;
       expect(previousWait.waitId).not.toBe(wait.waitId);
+      expect(savedWait.waitId).not.toBe(wait.waitId);
       const path = `/api/v1/business-systems/${system.id}/runs/${run.id}`;
       const target = { unitRunId: unit.id, attempt: unit.attempt, waitId: wait.waitId };
       const cancel = (host: string, headers: HeadersInit = {}, body: object = target) => app.fetch(new Request(`http://${host}${path}/fault-wait/cancel`, {
@@ -122,6 +133,7 @@ for (const mode of ["sync", "async"] as const) {
       expect((await cancel("external.invalid")).status).toBe(401);
 
       process.env.MAO_AUTH_SCOPES_JSON = JSON.stringify({
+        admin: { role: "admin" },
         project: { role: "foreman", projects: [own.id] },
         sibling: { role: "foreman", projects: [other.id] },
         viewer: { role: "viewer", projects: [own.id] },
@@ -130,6 +142,48 @@ for (const mode of ["sync", "async"] as const) {
       });
       process.env.MAO_CSRF_TOKEN = "fault-wait-csrf";
       const headers = (token: string) => ({ authorization: `Bearer ${token}`, "x-mao-csrf": "fault-wait-csrf" });
+      const scheduled = async (token: string) => {
+        const reply = await app.fetch(new Request("http://localhost/api/web/settings/scheduled-tasks", { headers: headers(token) }));
+        expect(reply.status).toBe(200);
+        return (await reply.json() as { items: { kind: string; id: string; scheduledAt: string; cancellable: boolean }[] }).items;
+      };
+      const skipReview = (id: string, requestHeaders: HeadersInit) => app.fetch(new Request("http://localhost/api/web/settings/scheduled-tasks/experience-review/skip", {
+        method: "POST", headers: { "content-type": "application/json", ...requestHeaders }, body: JSON.stringify({ id }),
+      }));
+      const followup = { kind: "fault_followup", id: wait.waitId, scheduledAt: wait.wakeAt, systemId: system.id,
+        systemName: system.name, unitRunId: unit.id, unitName: operator.name, runId: run.id, attempt: unit.attempt,
+        dependency: wait.dependency, wakeOnEvidenceChange: true, cancellable: true };
+      expect((await app.fetch(new Request("http://external.invalid/api/web/settings/scheduled-tasks"))).status).toBe(401);
+      expect(await scheduled("admin")).toEqual([followup]);
+      expect(await scheduled("project")).toEqual([followup]);
+      expect(await scheduled("system")).toEqual([followup]);
+      expect(await scheduled("viewer")).toEqual([{ ...followup, cancellable: false }]);
+      expect(await scheduled("operator")).toEqual([{ ...followup, cancellable: false }]);
+      expect(await scheduled("sibling")).toEqual([]);
+
+      await store.db.query("INSERT INTO operator_skill_heads(unit_id,skill_key,review_pending_at) VALUES (?,?,?)")
+        .run(operator.id, "revision-check", store.timestamp());
+      const [listedFollowup, review] = await scheduled("admin");
+      expect(listedFollowup).toEqual(followup);
+      expect(review.kind).toBe("experience_review");
+      expect(review.cancellable).toBe(true);
+      expect(review.scheduledAt > listedFollowup.scheduledAt).toBe(true);
+      expect(await scheduled("viewer")).toEqual([{ ...followup, cancellable: false }]);
+      expect(await scheduled("project")).toEqual([followup]);
+      expect((await skipReview(review.id, { authorization: "Bearer admin" })).status).toBe(401);
+      expect((await skipReview(review.id, headers("system"))).status).toBe(403);
+      expect((await skipReview(review.id, headers("viewer"))).status).toBe(403);
+      expect((await skipReview("", headers("admin"))).status).toBe(400);
+      expect((await skipReview("outdated", headers("admin"))).status).toBe(409);
+      const skipped = await skipReview(review.id, headers("admin"));
+      expect(skipped.status).toBe(200);
+      const skippedReceipt = await skipped.json();
+      expect(skippedReceipt).toMatchObject({ status: "skipped", review: { id: review.id, scheduledAt: review.scheduledAt } });
+      expect(await (await skipReview(review.id, headers("admin"))).json()).toEqual(skippedReceipt);
+      expect((await store.eventsAfter()).filter(event => event.type === experienceReviewSkippedEvent)).toHaveLength(1);
+      const [, next] = await scheduled("admin");
+      expect(next.id).not.toBe(review.id);
+      expect(next.scheduledAt > review.scheduledAt).toBe(true);
       expect((await cancel("localhost", { authorization: "Bearer system" })).status).toBe(401);
       expect((await cancel("localhost", { ...headers("system"), origin: "https://unrelated.invalid" })).status).toBe(401);
       expect((await cancel("localhost", headers("viewer"))).status).toBe(403);
@@ -163,6 +217,8 @@ for (const mode of ["sync", "async"] as const) {
       const projected = await diagnosisWait("project");
       expect(projected).toMatchObject({ waitId: wait.waitId, status: "cancelled" });
       expect(projected).not.toHaveProperty("cancellable");
+      expect(await scheduled("admin")).toEqual([next]);
+      expect(await scheduled("project")).toEqual([]);
       expect(await store.getBusinessRun(run.id)).toMatchObject({ status: "failed" });
       expect(await store.getForemanMessage(inboxId)).toMatchObject({ status: "claimed" });
 
