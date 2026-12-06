@@ -21,6 +21,7 @@ import type {
 import { AskForemanButton } from "./ReferenceChipBar";
 import { BrowserSettings } from "./BrowserWorkbench";
 import { MachineGatewaySettings } from "./MachineGatewaySettings";
+import { ScheduledTasks } from "./ScheduledTasks";
 import { t, type Locale } from "../i18n";
 
 const STATUS_LABELS: Record<string, string> = {
@@ -106,6 +107,8 @@ function StorageState({ label, item }: { label: string; item?: StorageProviderSt
 export function SettingsPage({
   bootstrap,
   initialSection,
+  scheduledTaskRevision,
+  onOpenRun,
   onRuntimeReady,
   onConfigureForeman,
   onConfigureOperator,
@@ -117,6 +120,8 @@ export function SettingsPage({
 }: {
   bootstrap: Bootstrap;
   initialSection?: string;
+  scheduledTaskRevision: number;
+  onOpenRun: (target: { systemId: string; runId: string; unitRunId: string }) => void;
   onRuntimeReady: () => Promise<void>;
   onConfigureForeman: () => void;
   onConfigureOperator: (runtime?: string) => void;
@@ -351,6 +356,7 @@ export function SettingsPage({
         </div>
         <div className="compose-actions" />
       </div>
+      <ScheduledTasks locale={locale} revision={scheduledTaskRevision} onOpenRun={onOpenRun} />
       <section className="panel shared-settings-card"><BrowserSettings /></section>
       <MachineGatewaySettings expanded={initialSection === "machine-gateway"} />
       <section className="panel shared-settings-card">

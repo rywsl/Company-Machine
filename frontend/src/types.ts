@@ -158,6 +158,25 @@ export interface BusinessRunFaultRecheck {
   wakeReason?: "deadline" | "evidence_changed";
 }
 
+export type ScheduledTask = {
+  id: string;
+  scheduledAt: string;
+  cancellable: boolean;
+} & (
+  | {
+    kind: "fault_followup";
+    systemId: string;
+    systemName: string;
+    runId: string;
+    unitRunId: string;
+    unitName: string;
+    attempt: number;
+    dependency: string;
+    wakeOnEvidenceChange: boolean;
+  }
+  | { kind: "experience_review" }
+);
+
 export interface BusinessRunWaitAction {
   id?: string;
   summary?: string;
