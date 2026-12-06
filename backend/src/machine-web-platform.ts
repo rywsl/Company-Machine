@@ -258,9 +258,12 @@ export class MachineWebPlatform {
         if (retry && retry.at > this.options.store.clock.monotonic()) continue;
         const candidate = active && { ...active, expectedImageDigest:active.imageDigest };
         const prepared = await this.prepare(id, scope, candidate);
-        const latest = await this.development.get(id);
-        if (latest?.state.approval?.id === record.state.approval.id && latest?.state.active?.id === active?.id) prepared.activate();
-        else await prepared.discard();
+        try {
+          const latest = await this.development.get(id);
+          if (latest?.state.approval?.id === record.state.approval.id && latest?.state.active?.id === active?.id) prepared.activate();
+        } finally {
+          await prepared.discard();
+        }
         this.restoreRetries.delete(id);
       } catch (error) {
         if (this.closing) return;

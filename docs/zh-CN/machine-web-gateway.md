@@ -16,7 +16,7 @@ Machine 自管凭据时，在管理站和共享路径的程序请求中使用 X-
 
 ## 生产环境使用 Nginx
 
-将控制面与应用监听绑定到回环地址。配置管理域名、共享入口和每台 Machine 的浏览器来源。通配应用域名应位于独立站点，并为相应域名配置 DNS 和 TLS 证书。应用站点包含互不信任的 Machine 时，请选用具有公共后缀隔离的应用域，便于浏览器分别限制各站点的 Domain Cookie 和存储。
+将控制面与应用监听绑定到回环地址。为管理入口、共享入口和每台 Machine 的浏览器来源配置不同的域名。通配应用域名应位于独立站点，并为相应域名配置 DNS 和 TLS 证书。应用站点包含互不信任的 Machine 时，请选用具有公共后缀隔离的应用域，便于浏览器分别限制各站点的 Domain Cookie 和存储。
 
 ~~~text
 HOST=127.0.0.1
@@ -25,7 +25,7 @@ MAO_MACHINE_APPS_ORIGIN=https://apps.example.net
 MAO_MACHINE_ORIGIN_TEMPLATE=https://{machine}.apps.example.net
 ~~~
 
-在 Nginx 的 http 块中配置如下。把 8080 调整为设置中的共享应用端口。通过 Nginx 暴露独立端口时，沿用应用 server 的域名、TLS、Host 和代理设置，在对外 IP 上监听已批准的端口并访问同端口的 Bun 回环监听。管理站的认证配置由控制面维护。
+在 Nginx 的 http 块中配置如下，将两个 server 的上游端口设为 Bun 管理端口。Bun 根据保留的 Host 和已批准的范围分流。关闭共享端口后，共享域的路径及依赖共享入口的 Machine 浏览器来源停止服务，已挂载到管理端口的 Machine 浏览器来源仍可访问。通过 Nginx 暴露独立端口时，沿用应用 server 的域名、TLS、Host 和代理设置，在对外 IP 上监听已批准的端口并访问同端口的 Bun 回环监听。管理站的认证配置由控制面维护。
 
 ~~~nginx
 map $http_upgrade $machine_connection {
@@ -58,7 +58,7 @@ server {
     ssl_certificate_key /etc/nginx/tls/apps.key;
 
     location / {
-        proxy_pass http://127.0.0.1:8080;
+        proxy_pass http://127.0.0.1:3000;
         proxy_http_version 1.1;
         proxy_set_header Host $http_host;
         proxy_set_header Upgrade $http_upgrade;
@@ -70,6 +70,6 @@ server {
 }
 ~~~
 
-网关会拒绝冲突的设置并保留原监听。设置新的共享端口时，同时调整 Nginx 的对应 upstream。可用 nginx -t 检查部署配置，再重载 Nginx。
+网关会拒绝冲突的设置并保留原监听。启用、关闭或更改共享端口可直接在设置页完成。部署 Nginx 时可先用 nginx -t 检查配置，再重载 Nginx。
 
 启动时发现原共享端口已被占用，管理站继续提供设置页，显示当前待绑定端口和失败原因。网关最多间隔 60 秒重试。应用恢复前，已批准的路径返回 HTTP 503。
