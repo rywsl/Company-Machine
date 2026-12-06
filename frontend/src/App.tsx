@@ -62,6 +62,7 @@ import { WorkareaConversions } from "./WorkareaConversions";
 import { WorkareaGraphReleases, type GraphCanvasEditor } from "./WorkareaGraphReleases";
 import { BusinessBundleExport, BusinessPackageExport, BusinessPackagePanel } from "./WorkareaBusinessPackage";
 import { describeOperatorHarnessMismatch, operatorHarnessMismatch } from "./operator-harness";
+import { orderCatalogModels } from "./model-catalog-order";
 import { ForemanCopilotDock } from "./components/ForemanCopilotDock";
 import { ForemanResizeHandle } from "./components/ForemanResizeHandle";
 import { ActionCardModal } from "./components/ActionCardModal";
@@ -1241,8 +1242,8 @@ function HarnessConfigPanel({
       });
       setCatalog(result);
       try { window.localStorage.setItem("mao.harness.model-catalog", JSON.stringify(result.models)); } catch { /* model choices remain available in this panel */ }
-      const first = result.models[0];
-      if (first) {
+      const first = orderCatalogModels(result.models)[0];
+      if (first && !result.models.some(item => item.id === form.model)) {
         update("model", first.id);
         update("runtime", first.candidates.find(candidate => runtimes.some(h => h.id === candidate.runtime))?.runtime ?? form.runtime);
       }
@@ -1295,15 +1296,8 @@ function HarnessConfigPanel({
       return [];
     }
   })();
-  const modelOptions: ModelCatalogEntry[] = catalog?.models ?? Array.from(new Map([
-    ...storedModelOptions.map((item) => [item.id, item] as const),
-    ...models.map((id) => [id, {
-      id,
-      displayName: id,
-      interfaceType: form.interface_type,
-      candidates: [] as ModelCatalogEntry["candidates"],
-    }] as const),
-  ]).values());
+  const modelOptions = orderCatalogModels<ModelCatalogEntry>(catalog?.models ?? storedModelOptions,
+    catalog ? [] : models.map(id => ({ id, displayName: id, interfaceType: form.interface_type, candidates: [] })));
   const normalizedModelQuery = modelQuery.trim().toLowerCase();
   const filteredModelOptions = normalizedModelQuery
     ? modelOptions.filter((item) => `${item.displayName} ${item.id}`.toLowerCase().includes(normalizedModelQuery))
