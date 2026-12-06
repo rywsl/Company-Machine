@@ -287,6 +287,7 @@ class MachineSocketProxy {
 export class MachineWebGateway {
   private managementPort?: number;
   private sharedPort?: number;
+  private sharedRetired = new AbortController();
   private routes = new Map<string, ActiveRoute>();
   private labels = new Map<string, ActiveRoute>();
   private listeners = new Map<number, Listener>();
@@ -297,6 +298,7 @@ export class MachineWebGateway {
   private readonly managementOrigin?: URL;
   private readonly applicationOrigin?: URL;
   private readonly isolatedOrigin?: URL;
+  private readonly isolatedDomain?: string;
 
   constructor(private readonly options: MachineGatewayOptions = {}) {
     this.clock = options.clock ?? new SystemClock();
@@ -307,12 +309,14 @@ export class MachineWebGateway {
     if (template) {
       const marker = machineBrowserLabel("origin-template");
       const origin = configuredOrigin(template.replace("{machine}", marker));
+      const domain = origin?.hostname.slice(marker.length) ?? "";
       if (!origin || !origin.hostname.startsWith(marker + ".") || origin.protocol !== "https:"
-        || this.managementOrigin?.hostname.endsWith(origin.hostname.slice(marker.length))
-        || this.applicationOrigin?.hostname.endsWith(origin.hostname.slice(marker.length))) {
+        || this.managementOrigin?.hostname.endsWith(domain)
+        || this.applicationOrigin?.hostname.endsWith(domain)) {
         throw new Error("Machine 隔离来源须使用独立域名和 HTTPS，主机名第一段为 {machine}");
       }
       this.isolatedOrigin = origin;
+      this.isolatedDomain = domain;
     }
   }
 
@@ -348,7 +352,7 @@ export class MachineWebGateway {
       if (route.access !== "machine" && route.access !== "token") throw new Error("Machine 网关鉴权模式无效");
       if (route.tokenDigest !== undefined && !/^[0-9a-f]{64}$/.test(route.tokenDigest)) throw new Error("Machine 访问凭据无效");
       const old = this.routes.get(route.machineId);
-      const same = old && this.sharedPort === config.sharedPort && old.path === path && old.onManagementPort === route.onManagementPort
+      const same = old && old.path === path && old.onManagementPort === route.onManagementPort
         && old.port === route.port && old.upstreamPort === route.upstreamPort && old.access === route.access && old.tokenDigest === route.tokenDigest;
       const active = { ...route, path, browserLabel: machineBrowserLabel(route.machineId), retired: same ? old.retired : new AbortController() };
       nextRoutes.set(route.machineId, active);
@@ -392,6 +396,10 @@ export class MachineWebGateway {
         for (const [id, previous] of this.routes) {
           if (nextRoutes.get(id)?.retired !== previous.retired) previous.retired.abort();
         }
+        if (this.sharedPort !== config.sharedPort) {
+          this.sharedRetired.abort();
+          this.sharedRetired = new AbortController();
+        }
         for (const [port, listener] of this.listeners) {
           if (!nextListeners.has(port)) void listener.stop(true);
         }
@@ -410,6 +418,7 @@ export class MachineWebGateway {
 
   close(): void {
     this.pending?.();
+    this.sharedRetired.abort();
     for (const route of this.routes.values()) route.retired.abort();
     for (const listener of this.listeners.values()) void listener.stop(true);
     this.routes.clear();
@@ -422,9 +431,23 @@ export class MachineWebGateway {
   async handleManagement(request: Request, server: GatewayServer): Promise<Match> {
     const url = new URL(request.url);
     const label = this.isolationLabel(url.hostname);
+    const isolated = label ? this.labels.get(label) : undefined;
+    const hostname = url.hostname.replace(/\.$/, "");
+    if (this.isolatedDomain && hostname.endsWith(this.isolatedDomain)) {
+      if (isolated?.onManagementPort) return { matched: true, response: await this.isolatedRoute(request, server, url, isolated) };
+      if (isolated && this.sharedPort !== undefined) {
+        return { matched: true, response: await this.isolatedRoute(request, server, url, isolated, { shared: true }) };
+      }
+      return { matched: true, response: new Response(null, { status: 404 }) };
+    }
     if (label) {
-      const route = this.labels.get(label);
-      return { matched: true, response: await this.isolatedRoute(request, server, url, route?.onManagementPort ? route : undefined) };
+      return { matched: true, response: await this.isolatedRoute(request, server, url, isolated?.onManagementPort ? isolated : undefined) };
+    }
+    if (hostname === this.applicationOrigin?.hostname && url.host !== this.managementOrigin?.host) {
+      const response = url.host === this.applicationOrigin.host
+        ? await this.handleShared(request, server, url)
+        : new Response(null, { status: 421 });
+      return { matched: true, response };
     }
     if (this.crossesManagementBoundary(request, url)) {
       return { matched: true, response: new Response(null, { status: 403 }) };
@@ -441,13 +464,18 @@ export class MachineWebGateway {
     const label = this.isolationLabel(url.hostname);
     if (label) {
       const route = this.labels.get(label);
-      if (independent) return await this.isolatedRoute(request, server, url, independent === route ? route : undefined, port);
-      return await this.isolatedRoute(request, server, url, port === this.sharedPort ? route : undefined);
+      if (independent) return await this.isolatedRoute(request, server, url, independent === route ? route : undefined, { port });
+      return await this.isolatedRoute(request, server, url, port === this.sharedPort ? route : undefined, { shared: true });
     }
     if (independent) return await this.expose(request, server, url, independent, "independent", port);
     if (port !== this.sharedPort) return new Response(null, { status: 503 });
+    return await this.handleShared(request, server, url);
+  }
+
+  private async handleShared(request: Request, server: GatewayServer, url: URL): Promise<Response | undefined> {
+    if (this.sharedPort === undefined) return new Response(null, { status: 404 });
     const route = [...this.routes.values()].find(candidate => url.pathname === candidate.path.slice(0, -1) || url.pathname.startsWith(candidate.path));
-    return route ? await this.expose(request, server, url, route, "shared", port) : new Response(null, { status: 404 });
+    return route ? await this.expose(request, server, url, route, "shared", this.sharedPort) : new Response(null, { status: 404 });
   }
 
   private isolationLabel(host: string): string | undefined {
@@ -455,7 +483,7 @@ export class MachineWebGateway {
     if (dot < 0) return undefined;
     const label = host.slice(0, dot);
     const domain = host.slice(dot);
-    if (appHostLabel.test(label) && (domain === ".localhost" || domain === this.isolatedOrigin?.hostname.slice(dot))) return label;
+    if (appHostLabel.test(label) && (domain === ".localhost" || domain === this.isolatedDomain)) return label;
   }
 
   private crossesManagementBoundary(request: Request, url: URL): boolean {
@@ -475,7 +503,8 @@ export class MachineWebGateway {
     return false;
   }
 
-  private async isolatedRoute(request: Request, server: GatewayServer, url: URL, route?: ActiveRoute, independentPort?: number): Promise<Response | undefined> {
+  private async isolatedRoute(request: Request, server: GatewayServer, url: URL, route?: ActiveRoute,
+    exposure: { port?: number; shared?: boolean } = {}): Promise<Response | undefined> {
     if (!route) return new Response(null, { status: 404 });
     const expected = this.isolatedOrigin
       ? this.isolatedOrigin.hostname.replace(/^[^.]+/, route.browserLabel)
@@ -483,9 +512,9 @@ export class MachineWebGateway {
     if (url.hostname !== expected) return new Response(null, { status: 421 });
     const origin = this.isolatedOrigin ? new URL(this.isolatedOrigin.origin) : new URL(url.origin);
     origin.hostname = expected;
-    if (independentPort !== undefined) origin.port = String(independentPort);
+    if (exposure.port !== undefined) origin.port = String(exposure.port);
     if (url.host !== origin.host) return new Response(null, { status: 421 });
-    return await this.proxy(request, server, route, url.pathname, origin, "", true);
+    return await this.proxy(request, server, route, url.pathname, origin, "", true, exposure.shared);
   }
 
   private async expose(request: Request, server: GatewayServer, url: URL, route: ActiveRoute, exposure: Exposure, port?: number) {
@@ -508,7 +537,7 @@ export class MachineWebGateway {
     }
     const destination = request.headers.get("sec-fetch-dest");
     if (destination && !["empty", "image", "audio", "video"].includes(destination)) return new Response(null, { status: 403 });
-    return await this.proxy(request, server, route, path, origin, prefix, false);
+    return await this.proxy(request, server, route, path, origin, prefix, false, exposure === "shared");
   }
 
   private cookieSignature(route: ActiveRoute, until: string): string {
@@ -550,8 +579,9 @@ export class MachineWebGateway {
     return new Response(null, { status: 303, headers: { location: returnPath, "set-cookie": cookie, "cache-control": "no-store" } });
   }
 
-  private async proxy(request: Request, server: GatewayServer, route: ActiveRoute, path: string, origin: URL, prefix: string, isolated: boolean) {
-    if (!route.upstreamPort || route.retired.signal.aborted) return new Response("Machine 服务尚未就绪", { status: 503 });
+  private async proxy(request: Request, server: GatewayServer, route: ActiveRoute, path: string, origin: URL, prefix: string, isolated: boolean, shared = false) {
+    const retired = shared ? AbortSignal.any([route.retired.signal, this.sharedRetired.signal]) : route.retired.signal;
+    if (!route.upstreamPort || retired.aborted) return new Response("Machine 服务尚未就绪", { status: 503 });
     if (route.access === "token") {
       if (isolated && path === accessPath) return await this.issueSession(request, route, origin);
       const token = request.headers.get("x-machine-token") ?? request.headers.get("authorization")?.match(/^Bearer ([^\s]+)$/i)?.[1] ?? null;
@@ -572,7 +602,7 @@ export class MachineWebGateway {
       const protocols = (request.headers.get("sec-websocket-protocol") ?? "").split(",").map(value => value.trim()).filter(Boolean);
       if (protocols.length > 32 || protocols.some(value => !wsProtocol.test(value))) return new Response(null, { status: 400 });
       try {
-        const socket = await MachineSocketProxy.connect(target, headers, protocols, route.retired.signal);
+        const socket = await MachineSocketProxy.connect(target, headers, protocols, retired);
         if (server.upgrade(request, { data: { viewer: socket }, headers: socket.protocol ? { "sec-websocket-protocol": socket.protocol } : {} })) return;
         socket.close();
         return new Response(null, { status: 400 });
@@ -581,7 +611,7 @@ export class MachineWebGateway {
     server.timeout(request, 0);
     const options = {
       headers, method: request.method, body: request.body, redirect: "manual" as const, decompress: false,
-      signal: AbortSignal.any([request.signal, route.retired.signal]), proxy: "",
+      signal: AbortSignal.any([request.signal, retired]), proxy: "",
     };
     try {
       const upstream = await fetch(target.href, options);

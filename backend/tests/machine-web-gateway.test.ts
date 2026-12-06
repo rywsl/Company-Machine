@@ -126,6 +126,105 @@ test("an externally configured hostname preserves the approved independent HTTPS
   } finally { close(); }
 });
 
+test("a fixed production proxy serves each approved exposure across shared port changes", { timeout: 15_000 }, async () => {
+  const managementHost = "control.example.com";
+  const appsHost = "apps.example.net";
+  const { gateway, route, sharedPort, independentPort, admin, close } = await setup({
+    managementOrigin: "https://" + managementHost,
+    applicationOrigin: "https://" + appsHost,
+    isolatedOriginTemplate: "https://{machine}." + appsHost,
+  });
+  const routes = [
+    { ...route, port: undefined },
+    { ...route, machineId: "reports", path: "/reports", onManagementPort: false, port: undefined },
+    { ...route, machineId: "stock", path: "/stock", onManagementPort: false },
+  ];
+  const browserHost = (id: string) => machineBrowserLabel(id) + "." + appsHost;
+  const request = (hostname: string, path: string, accept = "application/json", port = admin.port) =>
+    fetch(url(port, path), { headers: { host: hostname, accept }, redirect: "manual" });
+  try {
+    gateway.replace({ routes });
+    expect(await (await request(managementHost, "/orders/deep?keep=yes", "text/html")).text())
+      .toContain("https://" + browserHost("orders") + "/deep?keep=yes");
+    expect(await (await request(browserHost("orders"), "/deep?keep=yes")).json()).toMatchObject({
+      pathname: "/deep", search: "?keep=yes", host: browserHost("orders"),
+    });
+    expect((await request(browserHost("reports"), "/deep")).status).toBe(404);
+    expect((await request(browserHost("stock"), "/deep")).status).toBe(404);
+    expect((await request(appsHost, "/orders/deep")).status).toBe(404);
+    expect((await request(browserHost("stock") + ":" + independentPort, "/deep", undefined, independentPort)).status).toBe(200);
+    expect((await request(browserHost("orders") + ":" + independentPort, "/deep", undefined, independentPort)).status).toBe(404);
+    expect((await request("unknown." + appsHost, "/api/v1/important")).status).toBe(404);
+    expect((await request("unknown." + appsHost + ".", "/api/v1/important")).status).toBe(404);
+    expect((await request(appsHost + ".", "/api/v1/important")).status).toBe(421);
+
+    gateway.replace({ routes, sharedPort });
+    const reports = await request(appsHost, "/reports/deep?keep=yes", "text/html");
+    expect(await reports.text()).toContain("https://" + browserHost("reports") + "/deep?keep=yes");
+    expect((await request(browserHost("reports"), "/deep?keep=yes")).status).toBe(200);
+    expect(await (await request(managementHost, "/reports/deep")).text()).toBe("admin");
+    expect((await request(appsHost, "/api/v1/important")).status).toBe(404);
+    expect(await (await request(appsHost, "/reports/deep")).json()).toMatchObject({ pathname: "/deep", prefix: "/reports" });
+
+    const [replacement] = await freePorts(1);
+    gateway.replace({ routes, sharedPort: replacement });
+    expect((await request(appsHost, "/reports/deep")).status).toBe(200);
+    expect((await request(browserHost("reports"), "/deep")).status).toBe(200);
+    gateway.replace({ routes });
+    expect((await request(browserHost("orders"), "/deep")).status).toBe(200);
+    expect((await request(browserHost("reports"), "/deep")).status).toBe(404);
+    expect((await request(browserHost("stock") + ":" + independentPort, "/deep", undefined, independentPort)).status).toBe(200);
+  } finally { close(); }
+});
+
+test("reconfiguring only the shared port keeps management and independent WebSockets connected", { timeout: 15_000 }, async () => {
+  const appsHost = "apps.example.net";
+  const { gateway, route, sharedPort, independentPort, admin, close } = await setup({
+    managementOrigin: "https://control.example.com",
+    applicationOrigin: "https://" + appsHost,
+    isolatedOriginTemplate: "https://{machine}." + appsHost,
+  });
+  const routes = [route, { ...route, machineId: "reports", path: "/reports", onManagementPort: false, port: undefined }];
+  const Socket = WebSocket as unknown as new (url: string, options: { headers: { host: string }; protocols: string[] }) => WebSocket;
+  const sockets: WebSocket[] = [];
+  const nextMessage = (socket: WebSocket) => new Promise<string>((resolve, reject) => {
+    socket.addEventListener("message", (event) => resolve(String(event.data)), { once: true });
+    socket.addEventListener("close", () => reject(new Error("WebSocket closed")), { once: true });
+    socket.addEventListener("error", reject, { once: true });
+  });
+  const connect = async (port: number, hostname: string, path: string) => {
+    const socket = new Socket("ws://" + host + ":" + port + path, { headers: { host: hostname }, protocols: ["echo"] });
+    sockets.push(socket);
+    expect(await nextMessage(socket)).toBe("opened");
+    return socket;
+  };
+  const expectEcho = async (socket: WebSocket) => {
+    const response = nextMessage(socket);
+    socket.send("still connected");
+    expect(await response).toBe("still connected");
+  };
+  try {
+    gateway.replace({ routes, sharedPort });
+    const [management, independent, shared, sharedBrowser] = await Promise.all([
+      connect(admin.port, "control.example.com", "/orders/socket"),
+      connect(independentPort, appsHost + ":" + independentPort, "/socket"),
+      connect(admin.port, appsHost, "/reports/socket"),
+      connect(admin.port, machineBrowserLabel("reports") + "." + appsHost, "/socket"),
+    ]);
+    const closed = [shared, sharedBrowser].map(socket =>
+      new Promise<number>(resolve => socket.addEventListener("close", event => resolve(event.code), { once: true })));
+    const [replacement] = await freePorts(1);
+    gateway.replace({ routes, sharedPort: replacement });
+    expect(await Promise.all(closed)).toEqual([1008, 1008]);
+    await Promise.all([expectEcho(management), expectEcho(independent)]);
+    gateway.replace({ routes });
+    await Promise.all([expectEcho(management), expectEcho(independent)]);
+  } finally {
+    for (const socket of sockets) socket.close();
+    close();
+  }
+});
+
 test("redirects, streaming request bodies, SSE and WebSocket stay on approved routes", { timeout: 15_000 }, async () => {
   const { gateway, route, sharedPort, admin, close } = await setup();
   try {

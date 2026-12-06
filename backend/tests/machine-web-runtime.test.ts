@@ -4,10 +4,13 @@ import { mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { machineBaseImage } from "../runtime/machine-service-ports";
-import { createApp, startServer } from "../src/server";
 import { createAsyncApp } from "../src/async-server";
+import { SqliteStore } from "../src/db";
 import { FakeClock } from "../src/legacy/foundation";
 import type { MachineDevelopmentRecord, MachineScope } from "../src/machine-development";
+import { MachineWebPlatform } from "../src/machine-web-platform";
+import { LocalBlobProvider } from "../src/providers";
+import { createApp, startServer } from "../src/server";
 
 test("management settings and development requests use the same scoped control plane for both stores", {timeout:30_000}, async () => {
   const root = mkdtempSync(join(tmpdir(),"mao-web-management-"));
@@ -79,6 +82,59 @@ test("startup keeps approved paths reserved and management accessible when the s
   } finally {
     void occupied.stop(true);
     await Promise.all([seed.shutdown(), restarted?.shutdown()]);
+    await rm(root, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+test("recovery discards a candidate when its final state read fails and retries without blocking the gateway", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-gateway-recovery-read-"));
+  const clock = new FakeClock();
+  const store = new SqliteStore(":memory:", ":memory:", { clock });
+  const id = "machine-orders";
+  const scope = { path: "/orders", onManagementPort: true, access: "machine", publishers: [] };
+  const approval = { id: "approval-orders", scope };
+  const active = { id: "release-orders", scope, imageDigest: "sha256:" + "a".repeat(64) };
+  const upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("orders") });
+  const reservation = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(null) });
+  let reads = 0, starts = 0, closes = 0;
+  const platform = new MachineWebPlatform({
+    root, store, blob: new LocalBlobProvider(join(root, "cas")), env: {},
+    provider: () => { throw new Error("recovery fixture has no container runtime"); },
+    start: async () => {
+      starts++;
+      return { upstreamPort: upstream.port, imageDigest: active.imageDigest, alive: async () => true,
+        close: async () => { closes++; } };
+    },
+  });
+  const get = platform.development.get.bind(platform.development);
+  platform.development.get = async id => {
+    if (++reads === 2) throw new Error("temporary database read failure");
+    return get(id);
+  };
+  const settles = async (work: Promise<unknown>) => {
+    const deadline = AbortSignal.timeout(1000);
+    expect(await Promise.race([
+      work.then(() => "done"),
+      new Promise(resolve => deadline.addEventListener("abort", () => resolve("timed out"), { once: true })),
+    ])).toBe("done");
+  };
+  try {
+    const system = store.createBusinessSystem({ name: "Orders" });
+    store.createBusinessUnit({ id, businessSystemId: system.id, name: "Orders", kind: "machine", status: "ready", metadata: {} });
+    store.db.query("INSERT INTO machine_development(machine_id,business_system_id,revision,state) VALUES(?,?,?,?)")
+      .run(id, system.id, 1, JSON.stringify({ approval, active, editors: [], releases: [], decisions: [] }));
+    await platform.attach(reservation.port);
+    await settles(platform.reconcile());
+    expect([reads, starts, closes]).toEqual([2, 1, 1]);
+    expect((await platform.settings("http://localhost", () => true)).items[0]).toMatchObject({ serving: false });
+    await settles(platform.configure(null));
+    clock.advance(5);
+    await settles(platform.reconcile());
+    expect([starts, closes]).toEqual([2, 1]);
+    expect((await platform.settings("http://localhost", () => true)).items[0]).toMatchObject({ serving: true });
+  } finally {
+    await Promise.all([settles(platform.close()), reservation.stop(true), upstream.stop(true)]);
+    store.close();
     await rm(root, { recursive: true, force: true, maxRetries: 5 });
   }
 });
