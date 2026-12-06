@@ -57,6 +57,7 @@ import { OperatorCoordinator, projectCredentialName, type OperatorCoordinatorOpt
 import { harnessConfigurationProfileId, harnessProfileDirectory, operatorBindingRequestFailure, operatorBindingView, operatorConfigurationImpact, operatorConfigurationState, operatorConfigurationTasks, operatorContainerNetwork, operatorProfileImpact, parseDeveloperOperator, parseOperatorBinding, resolveOperatorBinding } from "./operator-binding";
 import { modelCredentialEndpoint, operatorCredentialChange, operatorCredentialKey } from "./operator-credential-delegation";
 import { managementCapabilities, managementCapabilityDocument } from "./management-capabilities";
+import { handleOperatorSkillManagement, OperatorSkills, readOperatorSkillHistory } from "./operator-skills";
 import { foremanContainerNetwork, harnessControlPlaneRoot, harnessEndpointEnv, harnessCatalog, officialHarness, resolveOfficialHarness, supportsContainerMounts, type OfficialSpawn } from "./harness";
 import type { AcpSpawn } from "./acp";
 import { ensureHarnessAdapter } from "./harness-adapters";
@@ -458,6 +459,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   const unsubscribeAuthorization = events.subscribe(event => browserWorkbench.onBusinessEvent(event));
   const deliveries = new DeliveryWebhookManager(store, events, storage?.secret ?? new LocalSecretProvider(vault), globalThis.fetch, store.clock);
   const runtimeRevisions = new RuntimeRevisionStore(store);
+  const operatorSkills = new OperatorSkills(store.db, storage.blob, () => store.clock.now().toISOString());
   const readPlatformSettings = () => {
     const saved = store.getPlatformRecord("platform_settings");
     const patch = stripRemovedPlatformSettings(saved?.value);
@@ -690,6 +692,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     });
   };
   const operator = new OperatorCoordinator({
+    skills: operatorSkills,
     machineDevelopment:machineWeb.development,
     authoredMachines: new AuthoredMachineRuntime({ provider: () => {
       const provider = runtime as Partial<ContainerProvider>;
@@ -697,6 +700,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       return runtime as ContainerProvider;
     }, prepareSources: prepareMachineSources, state: syncAuthoredMachineState(store.db), browser: new BrowserMachineRuntime(store.db, managedBrowser), postgres:machineWeb.callablePostgres }),
     store, events, materialStage: (target) => target === "native" || supportsContainerMounts() ? createMaterialFileStage(uploads()) : undefined,
+    chrome: { chromeRoot: join(storageRoot, "browser", "runtime"), chromeExecutable: options.browser?.executable },
     ...options.operator, onProgress: dispatchOperatorRun, ensureRuntime, readSecret: (ref) => storage.secret.get(ref),
     prepareHarnessImage: imagePreparation(options.operator),
     prepareSources: options.operator?.prepareSources ?? ((project, sourceOptions) =>
@@ -1112,8 +1116,15 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       return run ? { id: run.id } : undefined;
     },
   });
+  let nextExperienceCheck = 0;
   const recoverQueuedWork = () => {
     if (stopped || options.dispatchWork === false) return;
+    const now = store.clock.now().getTime();
+    if (now >= nextExperienceCheck) {
+      const review = store.queueExperienceReview();
+      nextExperienceCheck = now + 60_000;
+      for (const event of review?.events ?? []) events.notifyCommitted(event);
+    }
     recoverStaleForemanClaims();
     store.settleInformationalForemanTurns();
     store.recoverForemanPlanApprovals((event) => events.notifyCommitted(event));
@@ -1864,6 +1875,16 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       events.publish("business-unit.machine.published", { unitId, businessSystemId: systemId, projectId });
       return response({ id: unitId, status: "ready", recipeId }, 201);
     }
+    const skillsMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/operator-skills$/);
+    if (skillsMatch && (request.method === "GET" || request.method === "POST")) {
+      if (!principal || !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE" }, 403);
+      const systemId = decodeURIComponent(skillsMatch[1]);
+      if (!store.getBusinessSystem(systemId)) return response({ code: "BUSINESS_SYSTEM_NOT_FOUND" }, 404);
+      return handleOperatorSkillManagement(request, operatorSkills, systemId, unitId => {
+        const unit = store.getBusinessUnit(unitId);
+        return unit?.kind === "operator" && unit.businessSystemId === systemId;
+      }, (targetId) => Boolean(canAccessSystem(principal, targetId) && store.getBusinessSystem(targetId)));
+    }
     const scriptMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/units\/([^/]+)\/script$/);
     if (scriptMatch && request.method === "GET") {
       const unit = store.getBusinessUnit(decodeURIComponent(scriptMatch[2]));
@@ -1997,9 +2018,14 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       }
       const waits = foremanActionContext(store.db, { systemId, runId: run.id, projectId: projectId ?? undefined, unitRunIds: selected ? [selected.id] : undefined, limit: 32 });
       const byUnit = new Map(waits.map((wait) => [wait.unitRunId, wait]));
-      const evidence = await readDispatchEvidence(store.db, run.id, units.map(unit => unit.id));
+      const unitIds = units.map(unit => unit.id);
+      const [evidence, skillHistory] = await Promise.all([
+        readDispatchEvidence(store.db, run.id, unitIds),
+        readOperatorSkillHistory(store.db, unitIds),
+      ]);
       return response({ id: run.id, status: run.status, trigger: run.trigger, units: units.map(({ id, unitId, status, error, attempt }) => ({
           id, unitId, status, error, attempt, wait: byUnit.get(id), dispatchHistory: evidence.get(id) ?? [],
+           ...(skillHistory.has(id) && { skillHistory: skillHistory.get(id) }),
         })) });
     }
     const faultExternalWait = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/runs\/([^/]+)\/fault-wait$/);

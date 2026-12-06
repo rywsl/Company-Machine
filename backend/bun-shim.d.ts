@@ -32,6 +32,10 @@ declare module "node:util" {
   export function isDeepStrictEqual(a: unknown, b: unknown): boolean;
 }
 
+declare module "node:zlib" {
+  export function inflateSync(bytes: Uint8Array, options?: { maxOutputLength?: number }): Buffer;
+}
+
 declare module "node:crypto" {
   export interface KeyObject {
     readonly asymmetricKeyType?: string;
@@ -135,6 +139,7 @@ declare module "bun:test" {
 }
 
 declare const Bun: {
+  readonly version: string;
   Archive: new (bytes: Uint8Array) => { files(): Promise<Map<string, File>> };
   zstdDecompressSync(bytes: Uint8Array): Uint8Array;
   SQL: new (url: string, options?: Record<string, unknown>) => {

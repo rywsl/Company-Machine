@@ -1,0 +1,437 @@
+import { createHash } from "node:crypto";
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { HarnessEvent } from "./harness";
+import type { BlobProvider } from "./providers";
+import { buildInClause, insertIgnore } from "./sql";
+import type { AsyncStateDatabase, StateDatabase } from "./state-database";
+
+export const operatorSkillSchema = `
+  CREATE TABLE IF NOT EXISTS operator_skill_versions (
+    id VARCHAR(71) PRIMARY KEY, business_system_id VARCHAR(255) NOT NULL,
+    unit_id VARCHAR(255) NOT NULL, skill_key VARCHAR(64) NOT NULL, base_id VARCHAR(71), document TEXT NOT NULL,
+    base_generation INTEGER NOT NULL, executable INTEGER NOT NULL,
+    source_run_id VARCHAR(255) NOT NULL, source_unit_run_id VARCHAR(255) NOT NULL,
+    source_attempt INTEGER NOT NULL, created_at VARCHAR(32) NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS operator_skill_heads (
+    unit_id VARCHAR(255) NOT NULL, skill_key VARCHAR(64) NOT NULL, version_id VARCHAR(71), generation INTEGER NOT NULL DEFAULT 0,
+    review_pending_at VARCHAR(32), PRIMARY KEY(unit_id,skill_key)
+  );
+  CREATE INDEX IF NOT EXISTS operator_skill_review_pending ON operator_skill_heads(review_pending_at);
+  CREATE TABLE IF NOT EXISTS operator_skill_attempts (
+    unit_run_id VARCHAR(255) NOT NULL, attempt INTEGER NOT NULL, unit_id VARCHAR(255) NOT NULL,
+    versions TEXT NOT NULL, trial_version_id VARCHAR(71), active_trial_unit_id VARCHAR(255) UNIQUE, evidence TEXT,
+    outcome VARCHAR(24), PRIMARY KEY(unit_run_id, attempt)
+  );
+  CREATE TABLE IF NOT EXISTS operator_skill_attempt_uses (
+    unit_run_id VARCHAR(255) NOT NULL, attempt INTEGER NOT NULL, version_id VARCHAR(71) NOT NULL,
+    evidence TEXT NOT NULL, PRIMARY KEY(unit_run_id,attempt,version_id)
+  );
+  CREATE TABLE IF NOT EXISTS operator_skill_tool_calls (
+    unit_run_id VARCHAR(255) NOT NULL, attempt INTEGER NOT NULL, call_id VARCHAR(71) NOT NULL,
+    version_id VARCHAR(71) NOT NULL, evidence TEXT NOT NULL, PRIMARY KEY(unit_run_id,attempt,call_id)
+  );
+  CREATE TABLE IF NOT EXISTS operator_skill_publications (
+    version_id VARCHAR(71) NOT NULL, business_system_id VARCHAR(255) NOT NULL,
+    published_at VARCHAR(32) NOT NULL, PRIMARY KEY(business_system_id,version_id)
+  );
+`;
+
+export const operatorSkillOperations = new Set(["operator.skill.list", "operator.skill.save", "operator.skill.rollback", "operator.skill.catalog", "operator.skill.adopt"]);
+export const operatorSkillManifest = "operator-skills.json";
+export type OperatorSkillMailbox = (op: string, args: Record<string, unknown>) => Promise<unknown>;
+const skillFolder = "operator-skills";
+const skillFilePath = /^(?:[a-z0-9][a-z0-9_-]{0,63}\/){0,3}[a-z0-9][a-z0-9_.-]{0,79}\.(?:md|ts|mjs|js|json|html|css)$/;
+const windowsDevice = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/;
+const digest = (data: string | Uint8Array) => "sha256:" + createHash("sha256").update(data).digest("hex");
+
+type Database = StateDatabase | AsyncStateDatabase;
+type Scope = { runId: string; unitRunId: string; attempt: number; unitId: string; businessSystemId: string };
+type SkillFile = { path: string; digest: string; size: number };
+type SkillDocument = { summary: string; applicability: string; files: SkillFile[] };
+type SkillVersion = Scope & { id: string; key: string; baseId: string | null; document: SkillDocument; createdAt: string };
+type VersionRow = { id: string; business_system_id: string; unit_id: string; skill_key: string; base_id: string | null; document: string;
+  base_generation: number; source_run_id: string; source_unit_run_id: string; source_attempt: number; created_at: string };
+type AttemptRow = { versions: string; trial_version_id: string | null; evidence: string | null; outcome: string | null };
+type TerminalTrialRow = AttemptRow & { unit_run_id: string; attempt: number; status: string; accepted_output_contract: string | null; outputs: string };
+type SkillAccess = { path: string; digest: string; kind: "bun-execution" | "read" };
+export type OperatorSkillSelection = { version: SkillVersion; trial: boolean };
+
+function version(row: VersionRow): SkillVersion {
+  return { id: row.id, key: row.skill_key, businessSystemId: row.business_system_id, unitId: row.unit_id, baseId: row.base_id, document: JSON.parse(row.document),
+    createdAt: row.created_at, runId: row.source_run_id, unitRunId: row.source_unit_run_id, attempt: Number(row.source_attempt) };
+}
+
+function field(value: unknown, max: number): string {
+  if (typeof value !== "string" || !value.trim() || value.length > max) throw new Error("OPERATOR_SKILL_INPUT_INVALID");
+  return value.trim();
+}
+
+function skillKey(value: unknown): string {
+  const key = field(value, 64);
+  if (!/^[a-z0-9][a-z0-9_-]*$/.test(key) || windowsDevice.test(key)) throw new Error("OPERATOR_SKILL_INPUT_INVALID");
+  return key;
+}
+
+const executableFile = (path: string) => /\.(?:m?js|ts)$/.test(path);
+
+function object(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+function candidate(input: Record<string, unknown>) {
+  const summary = field(input.summary, 2000);
+  const applicability = field(input.applicability, 500);
+  if (!Array.isArray(input.files) || !input.files.length || input.files.length > 12) throw new Error("OPERATOR_SKILL_FILES_INVALID");
+  const files = input.files.map((file: unknown) => {
+    const { path, content } = object(file);
+    if (typeof path !== "string" || !skillFilePath.test(path) || path.split("/").some(part => part.includes("..") || windowsDevice.test(part))
+      || typeof content !== "string" || !content.trim() || content.includes("\0")) throw new Error("OPERATOR_SKILL_FILES_INVALID");
+    return { path, content, bytes: new TextEncoder().encode(content) };
+  }).sort((left, right) => left.path.localeCompare(right.path, "en"));
+  if (new Set(files.map(file => file.path)).size !== files.length || files.reduce((sum, file) => sum + file.bytes.length, 0) > 200_000) {
+    throw new Error("OPERATOR_SKILL_FILES_INVALID");
+  }
+  return { key: skillKey(input.key), summary, applicability, files };
+}
+
+export class OperatorSkills {
+  constructor(private readonly db: Database, private readonly blob: BlobProvider, private readonly now: () => string) {}
+
+  private async head(unitId: string, key: string) {
+    const row = await this.db.query<{ version_id: string | null; generation: number }>("SELECT version_id,generation FROM operator_skill_heads WHERE unit_id=? AND skill_key=?").get(unitId, key);
+    return { id: row?.version_id ?? null, generation: Number(row?.generation ?? 0) };
+  }
+
+  async list(scope: Pick<Scope, "unitId" | "businessSystemId">) {
+    const rows = await this.db.query<VersionRow>(`
+      SELECT * FROM operator_skill_versions WHERE business_system_id=? AND unit_id=? ORDER BY created_at DESC,id DESC LIMIT 50
+    `).all(scope.businessSystemId, scope.unitId);
+    const heads = await this.db.query<{ skill_key: string; version_id: string | null; generation: number }>(
+      "SELECT skill_key,version_id,generation FROM operator_skill_heads WHERE unit_id=? ORDER BY skill_key",
+    ).all(scope.unitId);
+    const trials = await this.db.query<AttemptRow & { unit_run_id: string; attempt: number }>(
+      "SELECT * FROM operator_skill_attempts WHERE unit_id=? AND trial_version_id IS NOT NULL ORDER BY CASE WHEN outcome='skipped' THEN 0 ELSE 1 END,unit_run_id,attempt",
+    ).all(scope.unitId);
+    const trialByVersion = new Map(trials.map(row => [row.trial_version_id, row]));
+    return { heads: heads.map(row => ({ key: row.skill_key, versionId: row.version_id, generation: Number(row.generation) })), versions: rows.map(row => {
+      const trial = trialByVersion.get(row.id);
+      return { ...version(row), trial: trial ? { unitRunId: trial.unit_run_id, attempt: Number(trial.attempt),
+        outcome: trial.outcome, evidence: trial.evidence ? JSON.parse(trial.evidence) : undefined } : undefined };
+    }) };
+  }
+
+  async listSystem(businessSystemId: string) {
+    const rows = await this.db.query<VersionRow & { active_version_id: string | null }>(`
+      SELECT v.*,h.version_id AS active_version_id FROM operator_skill_versions AS v
+      LEFT JOIN operator_skill_heads AS h ON h.unit_id=v.unit_id AND h.skill_key=v.skill_key WHERE v.business_system_id=?
+      ORDER BY v.created_at DESC,v.id DESC LIMIT 100`).all(businessSystemId);
+    return { versions: rows.map(row => ({ ...version(row), active: row.id === row.active_version_id })) };
+  }
+
+  async read(scope: Pick<Scope, "unitId" | "businessSystemId">, id: string, path: string) {
+    const row = await this.db.query<VersionRow>("SELECT * FROM operator_skill_versions WHERE business_system_id=? AND unit_id=? AND id=?")
+      .get(scope.businessSystemId, scope.unitId, id);
+    const file = row && version(row).document.files.find(file => file.path === path);
+    if (!file) throw new Error("OPERATOR_SKILL_FILE_UNAVAILABLE");
+    return { versionId: id, ...file, content: new TextDecoder("utf-8", { fatal: true }).decode(await this.readFile(file)) };
+  }
+
+  async publish(scope: Pick<Scope, "unitId" | "businessSystemId">, id: string, targetSystemId: string) {
+    const active = await this.db.query<{ id: string }>(`
+      SELECT v.id FROM operator_skill_versions AS v JOIN operator_skill_heads AS h ON h.unit_id=v.unit_id AND h.skill_key=v.skill_key AND h.version_id=v.id
+      JOIN operator_skill_attempts AS a ON a.trial_version_id=v.id AND a.outcome='promoted'
+      WHERE v.business_system_id=? AND v.unit_id=? AND v.id=?`).get(scope.businessSystemId, scope.unitId, id);
+    if (!active) throw new Error("OPERATOR_SKILL_NOT_ACTIVE");
+    const result = await this.db.query(insertIgnore(this.db.dialect ?? "sqlite", "operator_skill_publications",
+      ["version_id", "business_system_id", "published_at"], ["business_system_id", "version_id"]))
+      .run(id, targetSystemId, this.now());
+    return { versionId: id, targetSystemId, published: true, duplicate: !result.changes };
+  }
+
+  private async catalog(systemId: string) {
+    const rows = await this.db.query<VersionRow & { published_at: string }>(`
+      SELECT v.*,p.published_at FROM operator_skill_publications AS p
+      JOIN operator_skill_versions AS v ON v.id=p.version_id
+      WHERE p.business_system_id=? ORDER BY p.published_at DESC,p.version_id DESC LIMIT 50`).all(systemId);
+    return rows.map(row => ({ id: row.id, key: row.skill_key, unitId: row.unit_id, sourceSystemId: row.business_system_id, ...version(row).document, publishedAt: row.published_at }));
+  }
+
+  private async save(scope: Scope, args: Record<string, unknown>, verifyOwnership: () => Promise<void>, redact: (value: string) => string) {
+    const parsed = candidate(args);
+    const texts = [parsed.summary, parsed.applicability, ...parsed.files.map(file => file.content)];
+    if (texts.some(value => redact(value) !== value || /\[REDACTED\]/i.test(value))) throw new Error("OPERATOR_SKILL_SECRET");
+    const files = parsed.files.map(file => ({ path: file.path, digest: digest(file.bytes), size: file.bytes.length }));
+    const document: SkillDocument = { summary: parsed.summary, applicability: parsed.applicability, files };
+    for (const [index, file] of files.entries()) {
+      if (await this.blob.put(parsed.files[index].bytes, file.digest) !== file.digest) throw new Error("OPERATOR_SKILL_BLOB_MISMATCH");
+    }
+    return this.saveDocument(scope, parsed.key, document, verifyOwnership);
+  }
+
+  private async saveDocument(scope: Scope, key: string, document: SkillDocument, verifyOwnership: () => Promise<void>) {
+    await verifyOwnership();
+    const base = await this.head(scope.unitId, key);
+    const id = digest(JSON.stringify({ businessSystemId: scope.businessSystemId, unitId: scope.unitId, key, document }));
+    const dialect = this.db.dialect ?? "sqlite";
+    await this.db.query(insertIgnore(dialect, "operator_skill_heads", ["unit_id", "skill_key"], ["unit_id", "skill_key"])).run(scope.unitId, key);
+    const result = await this.db.query(insertIgnore(dialect, "operator_skill_versions", [
+      "id", "business_system_id", "unit_id", "skill_key", "base_id", "base_generation", "executable", "document", "source_run_id", "source_unit_run_id", "source_attempt", "created_at",
+    ], ["id"])).run(id, scope.businessSystemId, scope.unitId, key, base.id, base.generation, document.files.some(file => executableFile(file.path)) ? 1 : 0,
+      JSON.stringify(document), scope.runId, scope.unitRunId, scope.attempt, this.now());
+    return { key, versionId: id, saved: Boolean(result.changes), activeVersionId: base.id, generation: base.generation };
+  }
+
+  async mailbox(scope: Scope, op: string, args: Record<string, unknown>, verifyOwnership: () => Promise<void>, redact: (value: string) => string) {
+    await verifyOwnership();
+    if (op === "operator.skill.list") return this.list(scope);
+    if (op === "operator.skill.save") return this.save(scope, args, verifyOwnership, redact);
+    if (op === "operator.skill.catalog") return this.catalog(scope.businessSystemId);
+    if (op === "operator.skill.adopt") {
+      const id = field(args.versionId, 71);
+      const found = await this.db.query<VersionRow>(`
+        SELECT v.* FROM operator_skill_publications AS p JOIN operator_skill_versions AS v ON v.id=p.version_id
+        WHERE p.business_system_id=? AND p.version_id=?`).get(scope.businessSystemId, id);
+      if (!found) throw new Error("OPERATOR_SKILL_PUBLICATION_UNAVAILABLE");
+      return this.saveDocument(scope, args.key === undefined ? found.skill_key : skillKey(args.key), version(found).document, verifyOwnership);
+    }
+    if (op !== "operator.skill.rollback") throw new Error("OPERATOR_SKILL_OPERATION_INVALID");
+    const expected = field(args.expectedVersionId, 71);
+    const generation = args.expectedGeneration;
+    if (typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 0) throw new Error("OPERATOR_SKILL_INPUT_INVALID");
+    const current = await this.db.query<{ base_id: string | null; skill_key: string }>(
+      "SELECT base_id,skill_key FROM operator_skill_versions WHERE id=? AND business_system_id=? AND unit_id=?",
+    ).get(expected, scope.businessSystemId, scope.unitId);
+    if (!current) throw new Error("OPERATOR_SKILL_VERSION_UNAVAILABLE");
+    await verifyOwnership();
+    const result = await this.db.query("UPDATE operator_skill_heads SET version_id=?,generation=generation+1,review_pending_at=COALESCE(review_pending_at,?) WHERE unit_id=? AND skill_key=? AND version_id=? AND generation=?")
+      .run(current.base_id, this.now(), scope.unitId, current.skill_key, expected, generation);
+    if (!result.changes) throw new Error("OPERATOR_SKILL_HEAD_CHANGED");
+    return { key: current.skill_key, activeVersionId: current.base_id, generation: generation + 1, rolledBack: expected };
+  }
+
+  private async finishTrials(unitId: string): Promise<void> {
+    const rows = await this.db.query<TerminalTrialRow>(`
+      SELECT a.*, CASE WHEN r.attempt=a.attempt THEN r.status ELSE 'superseded' END AS status, r.accepted_output_contract, r.outputs
+      FROM operator_skill_attempts AS a JOIN unit_runs AS r ON r.id=a.unit_run_id
+      WHERE a.unit_id=? AND a.trial_version_id IS NOT NULL AND a.outcome IS NULL
+        AND (r.attempt<>a.attempt OR r.status IN ('completed','failed','cancelled','blocked'))`).all(unitId);
+    for (const row of rows) {
+      const successfulUse = row.evidence && JSON.parse(row.evidence).success === true;
+      if (!successfulUse || row.status !== "completed" || !row.accepted_output_contract || JSON.parse(row.outputs).length === 0) {
+        const outcome = row.evidence ? "unverified" : "skipped";
+        await this.db.query("UPDATE operator_skill_attempts SET outcome=?,active_trial_unit_id=NULL WHERE unit_run_id=? AND attempt=? AND outcome IS NULL")
+          .run(outcome, row.unit_run_id, row.attempt);
+        continue;
+      }
+      const trial = await this.db.query<{ skill_key: string; base_generation: number }>("SELECT skill_key,base_generation FROM operator_skill_versions WHERE id=?").get(row.trial_version_id);
+      if (!trial) continue;
+      await this.db.query("UPDATE operator_skill_heads SET version_id=?,generation=generation+1,review_pending_at=COALESCE(review_pending_at,?) WHERE unit_id=? AND skill_key=? AND generation=?")
+        .run(row.trial_version_id, this.now(), unitId, trial.skill_key, trial.base_generation);
+      const outcome = (await this.head(unitId, trial.skill_key)).id === row.trial_version_id ? "promoted" : "superseded";
+      await this.db.query("UPDATE operator_skill_attempts SET outcome=?,active_trial_unit_id=NULL WHERE unit_run_id=? AND attempt=? AND outcome IS NULL")
+        .run(outcome, row.unit_run_id, row.attempt);
+    }
+  }
+
+  async select(scope: Scope, container: boolean): Promise<OperatorSkillSelection[]> {
+    await this.finishTrials(scope.unitId);
+    const columns = ["unit_run_id", "attempt", "unit_id", "versions", "trial_version_id", "active_trial_unit_id"];
+    const statement = this.db.query<AttemptRow>("SELECT * FROM operator_skill_attempts WHERE unit_run_id=? AND attempt=?");
+    const result = await statement.get(scope.unitRunId, scope.attempt);
+    if (result) return this.selection(scope, result);
+    const active = await this.db.query<{ id: string; skill_key: string }>(`
+      SELECT v.id,v.skill_key FROM operator_skill_heads AS h JOIN operator_skill_versions AS v ON h.version_id=v.id
+      WHERE v.business_system_id=? AND v.unit_id=? AND (v.executable=0 OR ?=1) ORDER BY v.skill_key
+    `).all(scope.businessSystemId, scope.unitId, container ? 1 : 0);
+    const pending = await this.db.query<{ id: string; skill_key: string }>(`
+      SELECT v.id,v.skill_key FROM operator_skill_versions AS v
+      JOIN operator_skill_heads AS h ON h.unit_id=v.unit_id AND h.skill_key=v.skill_key
+      WHERE v.business_system_id=? AND v.unit_id=? AND (v.source_unit_run_id<>? OR v.source_attempt<>?) AND (v.executable=0 OR ?=1)
+        AND v.base_generation=h.generation
+        AND NOT EXISTS (SELECT 1 FROM operator_skill_attempts AS a WHERE a.trial_version_id=v.id AND (a.outcome IS NULL OR a.outcome<>'skipped'))
+        AND NOT EXISTS (SELECT 1 FROM operator_skill_attempts AS a WHERE a.unit_id=v.unit_id AND a.trial_version_id IS NOT NULL AND a.outcome IS NULL)
+      ORDER BY (SELECT COUNT(*) FROM operator_skill_attempts AS a WHERE a.trial_version_id=v.id),v.created_at DESC,v.id DESC LIMIT 1`)
+      .get(scope.businessSystemId, scope.unitId, scope.unitRunId, scope.attempt, container ? 1 : 0);
+    const insert = this.db.query(insertIgnore(this.db.dialect ?? "sqlite", "operator_skill_attempts", columns));
+    if (pending) {
+      const versions = [...active.filter(row => row.skill_key !== pending.skill_key).map(row => row.id), pending.id];
+      await insert.run(scope.unitRunId, scope.attempt, scope.unitId, JSON.stringify(versions), pending.id, scope.unitId);
+    }
+    await insert.run(scope.unitRunId, scope.attempt, scope.unitId, JSON.stringify(active.map(row => row.id)), null, null);
+    const pinned = await statement.get(scope.unitRunId, scope.attempt);
+    if (!pinned) throw new Error("OPERATOR_SKILL_SELECTION_UNAVAILABLE");
+    return this.selection(scope, pinned);
+  }
+
+  private async selection(scope: Scope, row: AttemptRow): Promise<OperatorSkillSelection[]> {
+    const versions = JSON.parse(row.versions) as string[];
+    const statement = this.db.query<VersionRow>(
+      "SELECT * FROM operator_skill_versions WHERE id=? AND business_system_id=? AND unit_id=?",
+    );
+    return Promise.all(versions.map(async id => {
+      const stored = await statement.get(id, scope.businessSystemId, scope.unitId);
+      if (!stored) throw new Error("OPERATOR_SKILL_VERSION_UNAVAILABLE");
+      return { version: version(stored), trial: row.trial_version_id === id };
+    }));
+  }
+
+  async observe(scope: Scope, selections: OperatorSkillSelection[], event: HarnessEvent, root: string): Promise<void> {
+    if (event.type !== "tool.started" && event.type !== "tool.finished") return;
+    const raw = object(event.raw);
+    const dialect = this.db.dialect ?? "sqlite";
+    if (raw.method === "session/update") {
+      const params = object(raw.params);
+      const update = object(params.update);
+      if (typeof params.sessionId !== "string" || typeof update.toolCallId !== "string") return;
+      const callId = digest(JSON.stringify([params.sessionId, update.toolCallId]));
+      if (update.sessionUpdate === "tool_call" && update.status === "in_progress") {
+        for (const selection of selections) {
+          const input = object(update.rawInput);
+          const candidates = Array.isArray(update.locations) && update.kind === "read" && typeof update.title === "string" && update.title.startsWith("Read file ")
+            ? update.locations.map((location: unknown) => object(location).path) : [];
+          const observed = matchSkillAccess(update.kind === "execute" ? input.command ?? input.cmd : undefined, candidates, selection, root);
+          if (!observed) continue;
+          await this.db.query(insertIgnore(dialect, "operator_skill_tool_calls", ["unit_run_id", "attempt", "call_id", "version_id", "evidence"]))
+            .run(scope.unitRunId, scope.attempt, callId, selection.version.id, JSON.stringify(observed));
+          break;
+        }
+      } else if (update.sessionUpdate === "tool_call_update" && (update.status === "completed" || update.status === "failed")) {
+        const started = await this.db.query<{ version_id: string; evidence: string }>(
+          "SELECT version_id,evidence FROM operator_skill_tool_calls WHERE unit_run_id=? AND attempt=? AND call_id=?",
+        ).get(scope.unitRunId, scope.attempt, callId);
+        const selection = started && selections.find(selection => selection.version.id === started.version_id);
+        if (!started || !selection) return;
+        const observed = JSON.parse(started.evidence) as SkillAccess;
+        const output = object(update.rawOutput);
+        const terminal = object(object(update._meta).terminal_exit);
+        const code = terminal.exit_code ?? output.exitCode ?? output.exit_code;
+        if (observed.kind === "bun-execution" && update.status === "completed" && typeof code !== "number") return;
+        const success = update.status === "completed" && (observed.kind === "read" || code === 0);
+        await this.recordUse(scope, selection, { ...observed, success });
+      }
+      return;
+    }
+    const item = object(raw.item);
+    if (event.type !== "tool.finished" || raw.type !== "item.completed" || item.type !== "command_execution" || typeof item.exit_code !== "number") return;
+    for (const selection of selections) {
+      const observed = matchSkillAccess(item.command, [], selection, root);
+      if (observed) await this.recordUse(scope, selection, { ...observed, success: item.exit_code === 0 && item.status !== "failed" });
+    }
+  }
+
+  private async recordUse(scope: Scope, selection: OperatorSkillSelection, proof: SkillAccess & { success: boolean }) {
+    const evidence = JSON.stringify(proof);
+    await this.db.query(insertIgnore(this.db.dialect ?? "sqlite", "operator_skill_attempt_uses", ["unit_run_id", "attempt", "version_id", "evidence"]))
+      .run(scope.unitRunId, scope.attempt, selection.version.id, evidence);
+    if (proof.success) await this.db.query("UPDATE operator_skill_attempt_uses SET evidence=? WHERE unit_run_id=? AND attempt=? AND version_id=?")
+      .run(evidence, scope.unitRunId, scope.attempt, selection.version.id);
+    if (selection.trial) await this.db.query(`UPDATE operator_skill_attempts SET evidence=?
+      WHERE unit_run_id=? AND attempt=? AND trial_version_id=? AND outcome IS NULL AND (evidence IS NULL OR ?=1)`)
+      .run(evidence, scope.unitRunId, scope.attempt, selection.version.id, proof.success ? 1 : 0);
+  }
+
+  async finish(scope: Scope): Promise<void> { await this.finishTrials(scope.unitId); }
+
+  private async readFile(file: SkillFile) {
+    const bytes = await this.blob.get(file.digest);
+    if (bytes.byteLength !== file.size || digest(bytes) !== file.digest) throw new Error("OPERATOR_SKILL_BLOB_MISMATCH");
+    return bytes;
+  }
+
+  async stage(root: string, selections: OperatorSkillSelection[], container: boolean): Promise<void> {
+    const deployed = [];
+    for (const selection of selections) {
+      const { key, id, document } = selection.version;
+      const directory = join(root, skillFolder, key);
+      const files = container ? document.files : document.files.filter(file => !executableFile(file.path));
+      for (const file of files) {
+        const destination = join(directory, ...file.path.split("/"));
+        mkdirSync(join(destination, ".."), { recursive: true, mode: 0o755 });
+        writeFileSync(destination, await this.readFile(file), { mode: 0o444 });
+        chmodSync(destination, 0o444);
+      }
+      deployed.push({ key, versionId: id, trial: selection.trial, summary: document.summary, applicability: document.applicability,
+        files: files.map(file => ({ ...file, path: [skillFolder, key, file.path].join("/") })) });
+    }
+    writeFileSync(join(root, operatorSkillManifest), JSON.stringify({ schema: "mao.operator-skills/1", skills: deployed }) + "\n", { encoding: "utf8", mode: 0o444 });
+  }
+}
+
+export async function handleOperatorSkillManagement(
+  request: Request, skills: OperatorSkills, businessSystemId: string,
+  hasOperator: (unitId: string) => boolean | Promise<boolean>, targetAllowed: (systemId: string) => boolean | Promise<boolean>,
+) {
+  try {
+    if (request.method === "GET") {
+      const params = new URL(request.url).searchParams;
+      const unitId = params.get("unit_id");
+      const versionId = params.get("version_id");
+      const path = params.get("path");
+      if (!unitId && !versionId && !path) return Response.json(await skills.listSystem(businessSystemId));
+      if (!unitId || Boolean(versionId) !== Boolean(path)) return Response.json({ code: "OPERATOR_SKILL_INPUT_INVALID" }, { status: 400 });
+      if (!await hasOperator(unitId)) return Response.json({ code: "OPERATOR_SKILL_UNIT_UNAVAILABLE" }, { status: 404 });
+      const scope = { businessSystemId, unitId };
+      return Response.json(versionId && path ? await skills.read(scope, versionId, path) : await skills.list(scope));
+    }
+    const input = object(await request.json().catch(() => null));
+    const unitId = field(input.unitId, 255);
+    const versionId = field(input.versionId, 71);
+    const targetSystemId = field(input.targetSystemId, 255);
+    if (!await targetAllowed(targetSystemId)) return Response.json({ code: "FORBIDDEN_SCOPE" }, { status: 403 });
+    if (!await hasOperator(unitId)) return Response.json({ code: "OPERATOR_SKILL_UNIT_UNAVAILABLE" }, { status: 404 });
+    return Response.json(await skills.publish({ businessSystemId, unitId }, versionId, targetSystemId));
+  } catch (error) {
+    const code = error instanceof Error && /^OPERATOR_SKILL_[A-Z_]+$/.test(error.message) ? error.message : "OPERATOR_SKILL_UNAVAILABLE";
+    const status = code === "OPERATOR_SKILL_INPUT_INVALID" ? 400 : code === "OPERATOR_SKILL_FILE_UNAVAILABLE" ? 404
+      : code === "OPERATOR_SKILL_NOT_ACTIVE" ? 409 : 503;
+    return Response.json({ code }, { status });
+  }
+}
+
+export async function readOperatorSkillHistory(db: Database, unitRunIds: string[]) {
+  type Used = { unit_run_id: string; attempt: number; version_id: string; evidence: string };
+  type History = { attempt: number; versionIds: string[]; trialVersionId: string | null; outcome: string | null;
+    used: Array<{ versionId: string; evidence: SkillAccess & { success: boolean } }> };
+  const history = new Map<string, History[]>();
+  if (!unitRunIds.length) return history;
+  const { sql, params } = buildInClause(unitRunIds);
+  const [attempts, uses] = await Promise.all([
+    db.query<AttemptRow & { unit_run_id: string; attempt: number }>(
+      `SELECT * FROM operator_skill_attempts WHERE unit_run_id IN (${sql}) AND versions<>'[]' ORDER BY attempt`,
+    ).all(...params),
+    db.query<Used>(`SELECT * FROM operator_skill_attempt_uses WHERE unit_run_id IN (${sql}) ORDER BY version_id`).all(...params),
+  ]);
+  const usedByAttempt = new Map<string, History["used"]>();
+  for (const use of uses) {
+    const key = JSON.stringify([use.unit_run_id, Number(use.attempt)]);
+    const entries = usedByAttempt.get(key) ?? [];
+    entries.push({ versionId: use.version_id, evidence: JSON.parse(use.evidence) });
+    usedByAttempt.set(key, entries);
+  }
+  for (const row of attempts) {
+    const attempt = Number(row.attempt);
+    const entries = history.get(row.unit_run_id) ?? [];
+    entries.push({ attempt, versionIds: JSON.parse(row.versions), trialVersionId: row.trial_version_id, outcome: row.outcome,
+      used: usedByAttempt.get(JSON.stringify([row.unit_run_id, attempt])) ?? [] });
+    history.set(row.unit_run_id, entries);
+  }
+  return history;
+}
+
+function matchSkillAccess(emitted: unknown, reads: unknown[], selection: OperatorSkillSelection, root: string): SkillAccess | undefined {
+  const command = typeof emitted === "string" && emitted.length <= 4000
+    ? (emitted.match(/^\/(?:usr\/)?bin\/(?:bash|sh) -l?c (["'])(.*)\1$/)?.[2] ?? emitted).trim().replaceAll("\\", "/") : "";
+  const executable = selection.version.document.files.filter(file => executableFile(file.path));
+  const files = executable.length ? executable : selection.version.document.files;
+  const tool = executable.length ? "bun(?: +run)?" : "(?:cat|Get-Content)";
+  const escape = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  for (const file of files) {
+    const path = [root.replaceAll("\\", "/"), skillFolder, selection.version.key, file.path].join("/");
+    const invocation = new RegExp(`^(?:/(?:usr/(?:local/)?)?bin/)?${tool} +(['"]?)${escape(path)}\\1(?: +[a-zA-Z0-9_./:=,-]+)*$`, "i");
+    if (invocation.test(command) || !executable.length && reads.some(read => typeof read === "string" && read.replaceAll("\\", "/") === path)) {
+      return { path: file.path, digest: file.digest, kind: executable.length ? "bun-execution" : "read" };
+    }
+  }
+}

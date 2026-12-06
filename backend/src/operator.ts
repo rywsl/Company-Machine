@@ -1,4 +1,4 @@
-import { operatorOutputGate, verifyOutputRecord } from "./operator-output-gate";
+import { operatorOutputGate, verifyOutputRecord, verifyPrintedDocument } from "./operator-output-gate";
 import type { EventBus } from "./event-bus";
 import type { ArtifactFileGrant, SqliteStore } from "./db";
 import type { Artifact, BusinessUnit, Event, HarnessProfile, OperatorSignalKind, OperatorSignalSeverity, UnitRun } from "./models";
@@ -20,7 +20,10 @@ import { tmpdir } from "node:os";
 import { operatorMachines } from "./operator-machines";
 import type { AuthoredMachineRuntime } from "./authored-machine";
 import { machineWorkspaceEnv, machineWorkspaceTarget, type MachineDevelopment, type MachineWorkspace } from "./machine-development";
-import { openOperatorMailbox, operatorMachineContract, writePlatformContract, type OperatorMailbox } from "./platform-contract";
+import { openOperatorMailbox, operatorMachineContract, platformContractTarget, writePlatformContract, type OperatorMailbox } from "./platform-contract";
+import { createOperatorTools, operatorOutputDirectoryEnv, operatorToolsContract } from "./operator-tools";
+import { operatorSkillManifest, type OperatorSkills } from "./operator-skills";
+import { FactoryError } from "./legacy/errors";
 import { validateOperatorSandboxGrant, type OperatorSandboxGrant } from "./runtime-revisions";
 import { getActivePlatformSettings } from "./platform-settings";
 import { promptText } from "./prompt-catalog";
@@ -43,6 +46,8 @@ export interface OperatorCoordinatorOptions {
   readSecret?: (ref: string) => Promise<string | undefined>;
   prepareSources?: PrepareProjectSources;
   materialStage?: (target?: "native") => ReturnType<typeof createMaterialFileStage> | undefined;
+  chrome?: { chromeRoot: string; chromeExecutable?: string };
+  skills?: OperatorSkills;
   onForemanSignal?: (signal: OperatorSignalInput) => void;
   onForemanWait?: (inboxId: string) => void;
   /** Read-only platform role contract directory for container Operators. */
@@ -567,6 +572,8 @@ export class OperatorCoordinator {
     let operatorMailbox: OperatorMailbox | undefined;
     let machineWorkspace: string | undefined;
     let platformContractRoot: string | undefined;
+    const skillScope = { runId, unitRunId, attempt: unitRun.attempt, unitId: unit.id, businessSystemId: unit.businessSystemId };
+    const skills = this.options.platformContractRoot || this.options.operatorMailbox ? undefined : this.options.skills;
     let foremanActionRequested = false;
     const pendingFiles: PendingFiles[] = [];
     let finishing = false;
@@ -595,6 +602,20 @@ export class OperatorCoordinator {
         }
       }
       const profile = preparedProfile;
+      const tools = createOperatorTools({
+        clock: this.options.store.clock,
+        ...this.options.chrome,
+        container: Boolean(profile.image),
+        managedImage: profile.imageOrigin === "managed",
+        outputDirectory: () => materialStage?.outputDirectory,
+        projectSources: () => sourceMounts,
+        verify: () => {
+          if (!this.options.store.ownsRunningUnitRun(unitRun.id, owner.token)) {
+            throw new FactoryError("OPERATOR_TOOL_CLAIM_LOST", "本次执行已结束，无法调用工具");
+          }
+        },
+        printed: (receipt) => this.options.events.publish("operator.tool.html.printed", { runId, unitRunId, ...receipt }),
+      });
       if (this.closed || this.cancelledRuns.has(runId)) return null;
       claimed = this.options.store.claimUnitRun(runId, unit.id, sessionId, owner, unitRun.attempt);
       if (!claimed) return;
@@ -620,7 +641,7 @@ export class OperatorCoordinator {
         machineWorkspace = mkdtempSync(join(tmpdir(), "mao-machine-workspace-"));
         if (profile.image) chmodSync(machineWorkspace, 0o777);
       }
-      if ((profile.image || this.options.authoredMachines || machineWorkspace) && !this.options.operatorMailbox) {
+      if (!this.options.operatorMailbox) {
         operatorMailbox = openOperatorMailbox(async (args) => {
           const visible = redactCredentialValues(args, Object.values(credentials)) as Record<string, unknown>;
           const summary = typeof visible.summary === "string" ? visible.summary.trim() : "";
@@ -649,19 +670,23 @@ export class OperatorCoordinator {
           }
         }, this.machineCalls(unit, claimed, owner.token, machineWorkspace ? {
           root: machineWorkspace, container: Boolean(profile.image), target: profile.image ? machineWorkspaceTarget : undefined,
-        } : undefined));
+         } : undefined), tools, skills && ((op, args) => skills.mailbox(skillScope, op, args, async () => {
+           if (!this.options.store.ownsRunningUnitRun(unitRun.id, owner.token)) throw new Error("OPERATOR_SKILL_CLAIM_LOST");
+         }, (value) => redactCredentialValues(value, Object.values(credentials)) as string)));
       }
       if (!this.options.platformContractRoot && operatorMailbox) {
         platformContractRoot = writePlatformContract(join(operatorMailbox.root, "platform"), "operator", getActivePlatformSettings().promptLocale);
       }
       const materials = this.options.store.resolveBusinessRunMaterialRefs(unit.businessSystemId, runId, claimed.inputs);
       const upstreamRefs = materials.flatMap(({ ref, record, upstream }) => upstream && record ? [ref] : []);
-      materialStage = (ownProject || developer) && profile.image ? this.options.materialStage?.() : undefined;
+      materialStage = profile.image && (ownProject || developer) ? this.options.materialStage?.()
+        : ownProject && !developer ? this.options.materialStage?.("native") : undefined;
       const artifactIds = materials.flatMap(({ record, upstream }) => record && (materialStage || upstream) ? [record.id] : []);
       const grants = this.options.store.artifactFileGrants(null, artifactIds);
-      if (!profile.image && grants.length) nativeInputStage = this.options.materialStage?.("native");
+      if (!profile.image && grants.length && !materialStage) nativeInputStage = this.options.materialStage?.("native");
       const inputStage = materialStage ?? nativeInputStage;
-      const materialInputs = inputStage ? await turn.wait(inputStage.prepareInputs(grants, { native: Boolean(nativeInputStage) })) : undefined;
+      const materialInputs = inputStage ? await turn.wait(inputStage.prepareInputs(grants, { native: !profile.image })) : undefined;
+      const outputDirectory = materialStage ? profile.image ? materialOutputRoot : materialStage.outputDirectory : undefined;
       const resources = ownProject ? this.options.store.unitSecretRequests(unitRun.id) : [];
       const credentialName = harnessCredentialVariable(definition);
       delegation = await prepareOperatorCredentialDelegation(profile.id, model, profile.baseUrl, Boolean(profile.image), {
@@ -727,19 +752,27 @@ export class OperatorCoordinator {
       startup = { image: profile.image, network: profile.image ? operatorContainerNetwork(profile.network) : "none", baseUrl: providerBase, grant: sandboxGrant };
       if (secretRestartPending()) return;
       const outputGate = developer ? undefined : operatorOutputGate(unit.metadata.output_gate);
+      const selectedSkills = await skills?.select(skillScope, Boolean(profile.image)) ?? [];
+      if (skills && selectedSkills.length && platformContractRoot) {
+        await skills.stage(platformContractRoot, selectedSkills, Boolean(profile.image));
+      }
       const permissionFeedback = this.options.store.getOperatorPermissionFeedback(unitRun.id);
       const session = await turn.start(transport, {
         task: this.taskFor(unit, runId, sources, materials, materialInputs?.files ?? [], permissionFeedback, developer ? unit.metadata.requirements : ownProject?.metadata.requirements, resourceBindings),
         contract: promptText(getActivePlatformSettings().promptLocale, developer ? "operator.developerContract" : "operator.contract")
           + (outputGate ? " " + promptText(getActivePlatformSettings().promptLocale, "operator.outputGate") + "\n" + JSON.stringify(outputGate) : "")
           + (operatorMailbox && this.options.authoredMachines ? " " + operatorMachineContract : "")
+          + (operatorMailbox ? " " + operatorToolsContract : "")
+          + (skills ? " Read contract/skills.md in MAO_PLATFORM_CONTRACT_ROOT for saving and reusing Operator skills." : "")
+          + (selectedSkills.length ? ` Read the pinned versions in ${operatorSkillManifest}.` : "")
           + (permissionFeedback.length ? ` ${promptText(getActivePlatformSettings().promptLocale, "operator.permissionFeedback")}` : "")
-          + (!developer && materialStage ? `${promptText(getActivePlatformSettings().promptLocale, "operator.stage", { path: materialOutputRoot })} 每项使用单层文件名，例如 {\"staged\":\"preview.mp4\",\"path\":\"preview.mp4\"}。成功后平台保存文件并生成内容引用。` : ""),
+          + (!developer && outputDirectory ? `${promptText(getActivePlatformSettings().promptLocale, "operator.stage", { path: outputDirectory })} 每项使用单层文件名，例如 {\"staged\":\"preview.mp4\",\"path\":\"preview.mp4\"}。成功后平台保存文件并生成内容引用。` : ""),
         model,
         thinkingEffort: profile.thinkingEffort,
         contextTokens: profile.contextTokens,
         requireModelSelection: explicitModel,
-        env: { ...credentials, ...harnessEndpointEnv(definition, providerBase) },
+        env: { ...credentials, ...harnessEndpointEnv(definition, providerBase),
+          ...(outputDirectory ? { [operatorOutputDirectoryEnv]: outputDirectory } : {}) },
         cwd: this.cwd,
         containerImage: profile.image,
         network: startup.network,
@@ -753,7 +786,7 @@ export class OperatorCoordinator {
         platformContractRoot: this.options.platformContractRoot ?? platformContractRoot,
         operatorMailbox: this.options.operatorMailbox ?? operatorMailbox?.root,
         machineWorkspace,
-        materialFiles: materialStage ? { outputDirectory: materialStage.outputDirectory, inputs: materialInputs?.mounts ?? [] } : undefined,
+        materialFiles: profile.image && materialStage ? { outputDirectory: materialStage.outputDirectory, inputs: materialInputs?.mounts ?? [] } : undefined,
       });
       startup = undefined;
       if (this.closed || this.cancelledRuns.has(runId)) return;
@@ -771,6 +804,9 @@ export class OperatorCoordinator {
       for await (const emitted of turn.events(session)) {
         if (this.closed || secretRestartPending()) return;
         const event = redactCredentialValues(emitted, secretValues) as HarnessEvent;
+        if (skills && selectedSkills.length && platformContractRoot) {
+          await skills.observe(skillScope, selectedSkills, event, profile.image ? platformContractTarget : platformContractRoot);
+        }
         if (event.sessionId && event.sessionId !== recordedSessionId) {
           if (!useAcp && recordedSessionId === sessionId) this.options.events.publish("operator.harness.opened", {
             runId, unitRunId, attempt: unitRun.attempt ?? 1, transport: "official-cli", officialSessionId: event.sessionId });
@@ -870,6 +906,7 @@ export class OperatorCoordinator {
         const settled: Array<{ draft: ArtifactDraft; byPosition: Map<number, CollectedMaterialFile> }> = [];
         for (const { draft, staged } of pendingFiles) {
           const files = await turn.wait(materialStage.collect(staged.map(({ file }) => file), secretValues));
+          verifyPrintedDocument(outputGate, claimed.inputs, tools.printReceipts, files);
           const byPosition = new Map(staged.map(({ position }, index) => [position, files[index]]));
           settled.push({ draft: { ...draft, files: draft.files?.map((file, index) => byPosition.get(index) ?? file) }, byPosition });
         }
@@ -969,6 +1006,7 @@ export class OperatorCoordinator {
       }
     } finally {
       finishing = true;
+      await skills?.finish(skillScope).catch(() => undefined);
       delegation?.close();
       try { await turn.close(); }
       finally {

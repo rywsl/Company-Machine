@@ -9,7 +9,19 @@
 
 普通异步 Operator 可以在业务工位的 `metadata.output_gate` 中声明输出 Gate。`kind` 是每个交付记录必须匹配的类型，`required_files` 可列出每个记录所需的暂存文件路径。运行使用冻结的工位配置。控制面在写入任何交付记录前验证整批产物的类型、当前业务系统可解析的输入和血缘，以及当前业务系统或本批交付物可解析的输出引用。所需文件通过现有暂存收取流程计算 CAS 摘要并登记授权。验证失败将工位标记为失败，后继自然按依赖状态阻塞。没有声明 Gate 的工位使用基本记录及暂存文件校验。验收用例见 `backend/tests/async-coordinators.test.ts`。
 
+异步脚本 Operator 使用项目运行时的固定 Bun 容器。代码、运行参数及已授权的输入文件在容器内只读，容器禁网并使用现有产物暂存区和工位邮箱。脚本通过 `MAO_SCRIPT_INPUT_FILE` 读取输入并从标准输出提交 `mao.record` 或 `mao.signal`。普通脚本 Operator 的交付物遵循同一输出 Gate。领取中断后沿用已冻结脚本，显式重试按当前工位配置生成新尝试。
+
+### 工位经验和技能
+
+- 执行中的 Operator 通过工位邮箱调用 `operator.skill.save`。同一工位按 `key` 保存独立的技能历史。候选记录作用条件、说明、来源尝试及 CAS 文件摘要。候选中的指导和工具使用泛化示例。每个新尝试固定其技能版本，在 `MAO_PLATFORM_CONTRACT_ROOT/operator-skills.json` 提供索引。进程恢复读取同一索引版本。可执行 Bun 文件只交给容器内 Operator。
+- 每个工位同时试用一个候选。适用时 Operator 直接读取指导文件或执行已挂载的 Bun 文件。控制面使用官方 CLI 命令结果或 ACP 同会话的工具开始及结束事件记录实际使用，并依照该运行的业务产物验收判定。业务已成功、产物已登记且真实使用成功时自动更新该技能的生效版本。旧生效版本仍可用于下一次运行。未使用的候选在后续运行可再次参与选择。版本与结果写入持久化记录。
+- 工位用 `operator.skill.list` 查看本地版本和试用证据，用 `operator.skill.rollback` 按版本与代次回退。厂长可查看工位或业务的技能，读取文件，并将指定生效版本发布到选择的目标业务。目标 Operator 通过 `operator.skill.catalog` 发现、通过 `operator.skill.adopt` 登记本地候选，并沿用自己的业务验证。验收见 `backend/tests/operator-skills.test.ts`。
+
 ## Bun 接口
+
+Operator 自行积累工位经验。已验证的经验启用或回退后，系统为工厂保留待巡检标记。厂长经验巡检间隔在设置中以正整数小时配置，默认 24 小时。首次变更从发生时间起算，后续按上次发起巡检的时间计算。到期有更新时发起一个系统会话，由厂长自行选择要检查的经验、轨迹和工位。空闲期间与已有巡检排队或执行期间均不另起会话。厂长可验证并使用 Bun 脚本承担全部可程序化的工位职责。
+
+项目可在输出契约中声明 `printed_document`，给出暂存的 `html`、`pdf` 文件名以及 `fields` 中的输入参数名和可见元素选择器。产物登记使用本次打印工具生成的文件摘要和逐项文本回执，和实际收取的 HTML、PDF 及当次输入核对后再提交。
 
 - `renderBrief(snapshot, stationRef, { inputs, params, attempt, feedback, budgetUsd })` 输出 `{ task, factoryContract, markdown }`。配方通过 MRL 引用物料的 `facts`、`meta` 和参数。工厂契约列出物料只读目录、交付类型、保证、验收、预算和 `factoryctl` 提交指令。失败重试的反馈可加入 Markdown。调用参数要求正整数次数和有限预算。
 - `buildInvocation(snapshot, stationRef, brief, { inputs, params })` 输出 `{ argv, env, timeoutS, transcript }`。script 渲染配方的 `run`。agent-cli 渲染 runtime 的 argv 和 env，检查所选模型、轮数和整秒超时。声明为 float 的预算插值保留整数金额的小数点，例如 `1.0`。转录格式接受 `stream-json` 和 `codex-jsonl`，也可省略。

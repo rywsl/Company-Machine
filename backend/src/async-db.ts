@@ -32,6 +32,8 @@ import { resolveOperatorBinding, type OperatorBinding, type OperatorBindingFailu
 import { dispatchBindingEvidence } from "./operator-dispatch-evidence";
 import { activeForemanProfileKey } from "./harness-verification";
 import { operatorBindingFaultReasons, operatorFaultEnvelopes, operatorFaultSchema, operatorFaultSignal, operatorFaultSignals, operatorFaultSource, recoverableOperatorFaults, verifiedOperatorFaults, type OperatorFaultDetails } from "./operator-faults";
+import { operatorSkillSchema } from "./operator-skills";
+import { consumeExperienceChanges, experienceReviewDue, experienceReviewMessage, experienceReviewStateKey, pendingExperienceReview } from "./operator-experience-review";
 import { hasMatchingOperatorFaultContract, insertOperatorFaultVerification, linkedVerifiedOperatorFaults, markOperatorFaultVerification, operatorFaultContract, operatorFaultVerificationSource, operatorFaultVerificationUnavailable, type OperatorFaultVerification } from "./operator-faults";
 import { recoverableOperatorFaultParams, retryFaultedUnit, unitFaultDetails } from "./operator-faults";
 import { faultTurnOutcome, followupEvidence, unattendedFaults, verifiedFaultEnvelope, type UnattendedFault } from "./operator-faults";
@@ -320,6 +322,7 @@ export class AsyncBusinessStore {
         unit_run_id TEXT PRIMARY KEY, state TEXT NOT NULL
       );
       ${operatorFaultSchema}
+      ${operatorSkillSchema}
       CREATE TABLE IF NOT EXISTS async_harness_cost_receipts (
         invocation_id VARCHAR(64) PRIMARY KEY, role VARCHAR(16) NOT NULL, owner_id VARCHAR(255) NOT NULL,
         source VARCHAR(32) NOT NULL, official_session_id VARCHAR(128) NOT NULL,
@@ -1336,8 +1339,9 @@ export class AsyncBusinessStore {
   }
 
   private async captureUnitExecution(db: AsyncStateDatabase, unit: BusinessUnit): Promise<UnitExecution> {
-    const profiles = unit.kind === "operator" ? await this.listHarnessProfiles(db) : [];
-    const binding = unit.kind === "operator" ? resolveOperatorBinding(unit, profiles) : undefined;
+    const harness = unit.kind === "operator" && unit.metadata.operator_mode !== "script";
+    const profiles = harness ? await this.listHarnessProfiles(db) : [];
+    const binding = harness ? resolveOperatorBinding(unit, profiles) : undefined;
     const bindingFailure = binding && "reason" in binding ? binding : undefined;
     const profile = binding && !("reason" in binding) ? binding.profile : undefined;
     const credentialRef = profile ? await this.getHarnessProfileSecretRef(profile.id, db) : undefined;
@@ -1473,6 +1477,7 @@ export class AsyncBusinessStore {
   async prepareUnitExecution(run: UnitRun): Promise<UnitExecution | undefined> {
     const current = await this.getUnitExecution(run.id);
     const awaitingImage = (binding?: UnitExecution) => binding?.profile?.execution_mode === "trusted_container" && !binding.profile.image;
+    if (current?.unit.metadata.operator_mode === "script") return { ...current, profile: undefined, bindingFailure: undefined, bindingEvidence: undefined };
     if ((current?.profile && !awaitingImage(current)) || current?.bindingFailure || current?.unit.kind === "machine") return current;
     return this.atomic(async (db) => {
       const lockedRun = await this.lockBusinessRun(db, run.runId);
@@ -1487,6 +1492,7 @@ export class AsyncBusinessStore {
           await this.writeUnitExecution(db, run.id, pinned);
         }
       }
+      if (pinned?.unit.metadata.operator_mode === "script") return { ...pinned, profile: undefined, bindingFailure: undefined, bindingEvidence: undefined };
       if (pinned?.profile || pinned?.bindingFailure || pinned?.unit.kind === "machine") return pinned;
       const latest = await this.getExecutionUnit(db, run.unitId);
       if (!latest || latest.status === "archived") return undefined;
@@ -2677,6 +2683,27 @@ export class AsyncBusinessStore {
       const metadata = { ...input.metadata, improvement_id: value.id, business_system_id: value.businessSystemId,
         project_id: value.projectId, run_id: value.sourceRunId, artifact_refs: value.artifactRefs, material_refs: value.materialRefs, feedback: value.feedback };
       return { ...await this.insertForemanTalk(transaction, { ...input, metadata }), improvement: value };
+    });
+  }
+
+  async queueExperienceReview() {
+    const now = this.timestamp();
+    const first = (db: AsyncStateDatabase) => db.query<{ first_change: string | null }>(pendingExperienceReview).get();
+    const pending = (await first(this.db))?.first_change;
+    if (!pending) return;
+    const settings = (await this.getPlatformRecord("platform_settings"))?.value;
+    if (!experienceReviewDue(pending, (await this.getPlatformRecord(experienceReviewStateKey))?.value.lastReview, now, settings)) return;
+    return this.atomic(async db => {
+      const key = this.dbDialect === "mysql" ? "`key`" : "key";
+      await db.query(insertIgnore(this.dbDialect, "platform_kv", ["key","value","updated_at"], ["key"])).run(experienceReviewStateKey, "{}", now);
+      const row = await db.query<{ value: string }>(`SELECT value FROM platform_kv WHERE ${key}=?${this.dbDialect === "sqlite" ? "" : " FOR UPDATE"}`).get(experienceReviewStateKey);
+      const previous = parseJson(row?.value);
+      if (!experienceReviewDue((await first(db))?.first_change ?? null, previous.lastReview, now, (await this.getPlatformRecord("platform_settings", db))?.value)) return;
+      if (typeof previous.inboxId === "string" && await db.query("SELECT id FROM foreman_outbox WHERE id=? AND status IN ('queued','claimed')").get(previous.inboxId)) return;
+      if (!(await db.query(consumeExperienceChanges).run(now)).changes) return;
+      const task = await this.insertForemanTalk(db, experienceReviewMessage);
+      await this.setPlatformRecord(experienceReviewStateKey, { lastReview: now, inboxId: task.envelope.id }, db);
+      return task;
     });
   }
 

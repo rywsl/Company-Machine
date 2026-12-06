@@ -297,7 +297,12 @@ test("recovers only authorized resource waiters with fully available project req
     });
     const app = resumed;
     await waitFor(() => app.store.getBusinessRun(ready.runId)?.status === "completed");
-    expect(launches).toEqual([{ PROJECT_API_KEY: "only-this-project" }]);
+    const outputDirectory = launches[0]?.MAO_OPERATOR_OUTPUT_DIR;
+    expect(outputDirectory).toMatch(/[/\\]mao-material-[^/\\]+[/\\]outputs$/);
+    expect(launches).toEqual([{
+      PROJECT_API_KEY: "only-this-project",
+      MAO_OPERATOR_OUTPUT_DIR: outputDirectory,
+    }]);
     expect(app.store.getUnitRun(ready.runId, ready.unitId)).toMatchObject({ status: "completed", outputs: ["material://previous-output"] });
     expect(app.store.getUnitRun(ready.runId, ready.unitId)?.error).toBeUndefined();
     expect(app.store.getSecretRequest(requested.id)?.status).toBe("requested");

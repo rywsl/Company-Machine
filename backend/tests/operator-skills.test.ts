@@ -1,0 +1,166 @@
+import { expect, test } from "bun:test";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createAsyncApp } from "../src/async-server";
+import { AsyncOperatorCoordinator } from "../src/async-coordinators";
+import { decodeAcpLine } from "../src/acp";
+import { SqliteStore } from "../src/db";
+import { request } from "../src/legacy/factoryctl";
+import { createMaterialFileStage } from "../src/material-files";
+import { operatorSkillManifest, OperatorSkills } from "../src/operator-skills";
+import { LocalBlobProvider } from "../src/providers";
+
+test("an Operator writes independent skills, verifies Bun use on real business outputs, and offers a scoped copy", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-operator-skills-"));
+  const app = createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" } });
+  const store = await app.store;
+  const skills = new OperatorSkills(store.db, app.storage.blob, () => store.clock.now().toISOString());
+  let count = 0;
+  const seen: string[][] = [];
+  const command = (code: number, line: string) => JSON.stringify({ type: "item.completed", item: {
+    type: "command_execution", command: line, status: code ? "failed" : "completed", exit_code: code,
+  } });
+  const src = "const content = JSON.parse(Bun.argv[2]); console.log(content.name);";
+  const coordinator = new AsyncOperatorCoordinator({ store, skills, materialStage: () => createMaterialFileStage(app.storage.blob), spawn: async (_argv, options) => {
+    count++;
+    const ctl = options.operatorMailbox!;
+    const skillRequest = (op: string, args: Record<string, unknown>) => request(op, args, { ctl, timeoutMs: 5000 });
+    const manifestPath = join(options.platformContractRoot!, operatorSkillManifest);
+    const manifest = existsSync(manifestPath) ? JSON.parse(readFileSync(manifestPath, "utf8")) : { skills: [] };
+    const offered = manifest.skills as Array<{ key: string; trial: boolean; versionId: string; files: Array<{ path: string }> }>;
+    seen.push(offered.map(skill => skill.key));
+    if (count === 1) {
+      const save = (key: string) => skillRequest("operator.skill.save", {
+        key, summary: "固定输入保留原文字", applicability: "Unicode 文本", files: [{ path: "render.ts", content: src }],
+      });
+      const first = await save("name");
+      expect(first).toMatchObject({ ok: true, result: { key: "name", saved: true } });
+      expect(await save("name")).toMatchObject({ ok: true, result: { saved: false } });
+      expect(await save("title")).toMatchObject({ ok: true, result: { key: "title", saved: true } });
+    }
+    const evidence: string[] = [];
+    for (const entry of offered) {
+      const file = entry.files[0].path;
+      const artifactPath = join(options.platformContractRoot!, ...file.split("/"));
+      expect(await Bun.file(artifactPath).text()).toBe(src);
+      // This is test-owned source. Production never spawns saved files on the host.
+      const bun = Bun.spawn([process.execPath, artifactPath, JSON.stringify({ name: "睿" })], { stdout: "pipe" });
+      expect((await new Response(bun.stdout).text()).trim()).toBe("睿");
+      expect(await bun.exited).toBe(0);
+      evidence.push(command(0, "bun /factory/ctl/platform/" + file));
+    }
+    await Bun.write(join(options.materialFiles!.outputDirectory, "card.html"), "<p>睿</p>");
+    evidence.push(JSON.stringify({ type: "mao.record", record_type: "artifact", kind: "card",
+      ref: `artifact://skill-card/${count}`, summary: "贺卡", files: [{ staged: "card.html" }] }));
+    evidence.push(JSON.stringify({ type: "turn.completed" }));
+    return { stdout: new Response(evidence.join("\n") + "\n").body!, exited: Promise.resolve(0), kill() {} };
+  } });
+  try {
+    const source = await store.createBusinessSystem({ name: "Cards" });
+    const target = await store.createBusinessSystem({ name: "Target" });
+    const unrelated = await store.createBusinessSystem({ name: "Private" });
+    const project = await store.createProject({ businessSystemId: source.id, name: "Cards" });
+    const unit = await store.createBusinessUnit({ id: "card-operator", businessSystemId: source.id, projectId: project.id, kind: "operator", status: "ready", name: "Card Operator", metadata: {} });
+    await store.saveHarnessProfile({ role: "operator", runtime: "codex", model: "test", image: "registry.invalid/operator:fixture" });
+    for (let i = 0; i < 4; i++) {
+      const run = await store.createBusinessRun({ businessSystemId: source.id });
+      await coordinator.dispatch(run.id);
+      expect((await store.getBusinessRun(run.id))?.status).toBe("completed");
+    }
+    expect(seen.map(item => item.length)).toEqual([0, 1, 2, 2]);
+    const listing = await skills.list({ businessSystemId: source.id, unitId: unit.id });
+    expect(listing.heads.map(head => head.key)).toEqual(["name", "title"]);
+    expect(listing.versions.every(item => item.trial?.outcome === "promoted")).toBe(true);
+    const [selected] = listing.versions;
+    expect(await skills.publish({ businessSystemId: source.id, unitId: unit.id }, selected.id, target.id)).toMatchObject({ published: true });
+    const verify = async () => {};
+    const redact = (value: string) => value;
+    const scope = { businessSystemId: target.id, unitId: "target", runId: "future", unitRunId: "future", attempt: 1 };
+    expect(await skills.mailbox(scope, "operator.skill.catalog", {}, verify, redact)).toMatchObject([{ id: selected.id }]);
+    expect(await skills.mailbox({ ...scope, businessSystemId: unrelated.id }, "operator.skill.catalog", {}, verify, redact)).toEqual([]);
+    expect(await skills.mailbox(scope, "operator.skill.adopt", { versionId: selected.id }, verify, redact)).toMatchObject({ saved: true, activeVersionId: null });
+    expect((await skills.list(scope)).heads).toMatchObject([{ versionId: null }]);
+  } finally {
+    await coordinator.close();
+    await app.shutdown();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("ACP trial completion needs the matching tool call and a successful business result", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-skill-acp-"));
+  const store = new SqliteStore(":memory:", ":memory:");
+  const blob = new LocalBlobProvider(root);
+  let millis = 0;
+  const clock = () => new Date(millis++).toISOString();
+  const skills = new OperatorSkills(store.db, blob, clock);
+  const base = { unitId: "unit", businessSystemId: "business", attempt: 1 };
+  const source = { ...base, runId: "src", unitRunId: "source" };
+  const verify = async () => {};
+  const redact = (value: string) => value;
+  const save = (scope: typeof source, content: string) => skills.mailbox(scope, "operator.skill.save", {
+    key: "render", summary: "Rendered text", applicability: "Use for text", files: [{ path: "render.ts", content }],
+  }, verify, redact);
+  const acp = (sessionId: string, update: Record<string, unknown>) => decodeAcpLine(JSON.stringify({
+    jsonrpc: "2.0", method: "session/update", params: { sessionId, update },
+  }))!;
+  const rendered = "/factory/ctl/platform/operator-skills/render/render.ts";
+  const start = (command: string) => acp("session", { sessionUpdate: "tool_call", toolCallId: "command", status: "in_progress",
+    kind: "execute", rawInput: { command } });
+  const done = (sessionId: string, exit: number) => acp(sessionId, { sessionUpdate: "tool_call_update", toolCallId: "command", status: exit ? "failed" : "completed",
+    _meta: { terminal_exit: { exit_code: exit, terminal_id: "command" } } });
+  const run = (name: string) => {
+    const at = clock();
+    store.db.query("INSERT INTO unit_runs(id,run_id,unit_id,status,attempt,created_at,updated_at) VALUES(?,?,?,'running',1,?,?)")
+      .run(name, name, base.unitId, at, at);
+    return { ...base, runId: name, unitRunId: name };
+  };
+  const end = (scope: typeof source, status: "completed" | "failed") => store.db.query(
+    "UPDATE unit_runs SET status=?,outputs=?,accepted_output_contract=? WHERE id=?",
+  ).run(status, status === "completed" ? '["artifact://card"]' : "[]", status === "completed" ? "null" : null, scope.unitRunId);
+  try {
+    await save(source, "console.log(1)");
+    const trial = run("trial");
+    const selection = await skills.select(trial, true);
+    const concurrent = run("concurrent");
+    expect(await skills.select(concurrent, true)).toEqual([]);
+    expect(selection).toMatchObject([{ trial: true }]);
+    await skills.observe(trial, selection, start(`echo "bun ${rendered}"`), "/factory/ctl/platform");
+    await skills.observe(trial, selection, done("session", 0), "/factory/ctl/platform");
+    expect((await skills.list(trial)).versions[0].trial?.evidence).toBeUndefined();
+    await skills.observe(trial, selection, start(`bun ${rendered}`), "/factory/ctl/platform");
+    const recovered = new OperatorSkills(store.db, blob, clock);
+    expect(await recovered.select(trial, true)).toEqual(selection);
+    await recovered.observe(trial, selection, done("other-session", 0), "/factory/ctl/platform");
+    expect((await skills.list(trial)).versions[0].trial?.evidence).toBeUndefined();
+    await recovered.observe(trial, selection, done("session", 0), "/factory/ctl/platform");
+    end(trial, "completed");
+    await recovered.finish(trial);
+    const active = (await skills.list(trial)).heads[0].versionId;
+    expect(active).toBe(selection[0].version.id);
+    expect(await recovered.select(concurrent, true)).toEqual([]);
+
+    await save(trial, "console.log(2)");
+    const regressed = run("regressed");
+    const candidate = await skills.select(regressed, true);
+    expect(candidate[0]).toMatchObject({ trial: true, version: { baseId: active } });
+    await skills.observe(regressed, candidate, start(`bun ${rendered}`), "/factory/ctl/platform");
+    await skills.observe(regressed, candidate, done("session", 1), "/factory/ctl/platform");
+    end(regressed, "failed");
+    await skills.finish(regressed);
+    const retry = run("retry");
+    expect(await skills.select(retry, true)).toMatchObject([{ trial: false, version: { id: active } }]);
+    expect((await skills.list(retry)).versions[0].trial).toMatchObject({ outcome: "unverified", evidence: { success: false } });
+    const existing = (await skills.list(retry)).heads[0];
+    await expect(skills.mailbox(retry, "operator.skill.rollback", { expectedVersionId: active, expectedGeneration: 0 }, verify, redact))
+      .rejects.toThrow("OPERATOR_SKILL_HEAD_CHANGED");
+    expect(await skills.mailbox(retry, "operator.skill.rollback", { expectedVersionId: active, expectedGeneration: existing.generation }, verify, redact))
+      .toMatchObject({ activeVersionId: null, generation: 2 });
+    expect(await skills.select(retry, true)).toMatchObject([{ trial: false, version: { id: active } }]);
+    expect((await skills.list(retry)).heads).toMatchObject([{ versionId: null }]);
+  } finally {
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -1,4 +1,4 @@
-import { operatorOutputGate, verifyOutputRecord } from "./operator-output-gate";
+import { operatorOutputGate, verifyOutputRecord, verifyPrintedDocument } from "./operator-output-gate";
 import { operatorHarnessWaitReasons, type AsyncBusinessStore, type AsyncHarnessProfile, type AsyncUnitRunArtifact } from "./async-db";
 import { OfficialCliTransport, foremanContainerNetwork, useAcpProcess, harnessControlPlaneRoot, harnessCredentialVariable, harnessEndpointEnv, harnessFailurePayload, harnessFailureReason, harnessEventOfficialFailure, harnessEventTerminal, harnessEventTransportFailure, resolveOfficialHarness, type HarnessEvent, type OfficialSpawn, type OperatorSandboxMount } from "./harness";
 import { AcpTransport, defaultAcpSpawn } from "./acp";
@@ -6,7 +6,10 @@ import { HarnessTurn } from "./harness-turn";
 import { operatorMachines } from "./operator-machines";
 import type { AuthoredMachineRuntime } from "./authored-machine";
 import { machineWorkspaceTarget, type MachineDevelopment } from "./machine-development";
-import { openOperatorMailbox, operatorMachineContract, writePlatformContract, type OperatorMailbox } from "./platform-contract";
+import { openOperatorMailbox, operatorMachineContract, operatorMailboxEnv, operatorMailboxTarget, platformContractEnv, platformContractTarget, writePlatformContract, type OperatorMailbox } from "./platform-contract";
+import { createOperatorTools, operatorOutputDirectoryEnv, operatorToolsContract } from "./operator-tools";
+import { operatorSkillManifest, type OperatorSkills } from "./operator-skills";
+import { FactoryError } from "./legacy/errors";
 import { operatorStartupPermission } from "./harness-sandbox";
 import type { AcpSpawn } from "./acp";
 import type { Artifact, BusinessUnit, TalkMessage, UnitRun } from "./models";
@@ -15,7 +18,9 @@ import { isDeveloperOperator, operatorContainerNetwork, operatorModelSelection }
 import { operatorCredentialKey, operatorCredentialSourceMatches, prepareOperatorCredentialDelegation } from "./operator-credential-delegation";
 import { projectSourceFacts } from "./project-sources";
 import { authoredProjectSourceFormat } from "./authored-project-source";
-import { materialOutputRoot, type createMaterialFileStage, type StagedMaterialFile } from "./material-files";
+import { materialInputRoot, materialOutputRoot, type createMaterialFileStage, type StagedMaterialFile } from "./material-files";
+import { operatorScriptInputPath, runOperatorScript } from "./script-operator-container";
+import type { ContainerProvider, Mount } from "../runtime/podman";
 import { configurationFaultTargets, openForemanMailbox, foremanAuthoredProjectContract, foremanMachineDevelopmentContract, foremanMailboxContract, foremanPermissionSignalQuery, type ForemanMailboxMutation, type ForemanPermissionSignal } from "./foreman-mailbox";
 import { foremanDiagnosticQueries, foremanPermissionMode, foremanTurnDiagnostics, harnessForemanToolReceipt } from "./foreman-tool-diagnostics";
 import { isOfflineObjectiveProfile } from "./objective-discovery";
@@ -24,7 +29,7 @@ import { promptText } from "./prompt-catalog";
 import { foremanActionContext } from "./foreman-action-context";
 import { ForemanPlanTurn, foremanNativeModeKey } from "./foreman-plan-turn";
 import type { CaptureProjectSource, CheckoutAuthoredProject, PublishAuthoredProject, RegisterAuthoredProject, RegisterRepositoryAsync } from "./project-registration";
-import { adoptForemanCheckouts, verifyForemanProjectSources, type PrepareProjectSources, type PreparedProjectSources } from "./project-source-mounts";
+import { adoptForemanCheckouts, projectSourceRoot, verifyForemanProjectSources, type PrepareProjectSources, type PreparedProjectSources } from "./project-source-mounts";
 import { requirementsOnlySourceReady } from "./project-sources";
 import { currentProjectSourceWait } from "./foreman-action-retry";
 import type { ObjectiveWorkerMcp } from "./objective-worker-mcp";
@@ -48,6 +53,7 @@ import type { RunPlan } from "./legacy/runplan";
 import { DeepSeekCheckpointHandoffRun, type DeepSeekHandoffStorage } from "./deepseek-checkpoint-handoff";
 import { validateOperatorSandboxGrant, type OperatorSandboxGrant } from "./runtime-revisions";
 import { businessResourceSignal, listBusinessResourceGrants, readBoundBusinessSecrets } from "./business-resource-grants";
+import { scriptMachineCall } from "./run-work-log";
 
 export interface AsyncCoordinatorOptions {
   authoredMachines?: AuthoredMachineRuntime;
@@ -62,7 +68,10 @@ export interface AsyncCoordinatorOptions {
   prepareHarnessImage?: (profile: AsyncHarnessProfile, options?: { frozen?: boolean }) => Promise<AsyncHarnessProfile | undefined>;
   readSecret?: (ref: string) => Promise<string | undefined>;
   machine?: (runId: string, unitRunId: string, store: AsyncBusinessStore, claimId: string, signal: AbortSignal) => Promise<void> | void;
+  scriptProvider?: () => ContainerProvider;
   materialStage?: () => ReturnType<typeof createMaterialFileStage>;
+  chrome?: { chromeRoot: string; chromeExecutable?: string };
+  skills?: OperatorSkills;
   foremanFetch?: (request: Request) => Promise<Response>;
   foremanMutation?: (inboxId: string, claimToken: string, ...args: Parameters<ForemanMailboxMutation>) => ReturnType<ForemanMailboxMutation>;
   objectivePlanningEnabled?: () => Promise<boolean>;
@@ -197,6 +206,24 @@ async function checkOperatorOutput(
   }
   const resolved = await store.resolveBusinessRunMaterialRefs(systemId, runId, referenced);
   if (resolved.some(({ record }) => !record)) throw new Error("operator-output-gate-ref-unavailable");
+}
+
+async function collectOperatorOutputs(stage: ReturnType<typeof createMaterialFileStage> | undefined,
+  artifacts: AsyncUnitRunArtifact[], gate: ReturnType<typeof operatorOutputGate>, inputs: readonly string[],
+  receipts: ReturnType<typeof createOperatorTools>["printReceipts"], credentials: readonly string[]): Promise<void> {
+  for (const artifact of artifacts) {
+    const lineage = [...new Set([...(artifact.inputs ?? []), ...(artifact.lineage ?? [])])];
+    if (lineage.length) artifact.conversion = { kind: "record-production", summary: artifact.summary ?? artifact.title ?? artifact.kind,
+      inputs: lineage, producer: artifact.producer, metadata: { schema: "mao.business-record/1" } };
+    const staged = artifact.files?.flatMap((file, position) => Object.hasOwn(file, "staged") ? [{ position, file: file as unknown as StagedMaterialFile }] : []) ?? [];
+    if (!staged.length) continue;
+    if (!stage) throw new Error("operator-material-stage-unavailable");
+    const files = await stage.collect(staged.map(({ file }) => file), credentials);
+    verifyPrintedDocument(gate, inputs, receipts, files);
+    const positions = new Map(staged.map(({ position }, index) => [position, files[index]]));
+    artifact.files = artifact.files?.map((file, position) => positions.get(position) ?? file);
+    artifact.fileGrants = [...positions].map(([position, { digest, size }]) => ({ position, digest, size }));
+  }
 }
 
 /** Executes the ordinary async Machine boundary by sealing the project's
@@ -776,7 +803,7 @@ export class AsyncOperatorCoordinator {
       }
       const profile = execution.profile;
       const pendingReason = unit.kind === "machine" && !this.options.machine ? "machine-dispatcher-not-configured"
-        : unit.kind === "operator" && !profile
+        : unit.kind === "operator" && unit.metadata.operator_mode !== "script" && !profile
           ? execution.bindingFailure ?? "operator-harness-not-configured"
           : undefined;
       if (pendingReason) {
@@ -850,6 +877,8 @@ export class AsyncOperatorCoordinator {
       if (unit.kind === "machine" && this.options.machine) {
         await this.options.machine(claimed.runId, claimed.id, store, claimId, controller.signal);
         await store.completeUnitRun(claimed.id, "failed", [], "machine-dispatcher-produced-no-outcome", claimId);
+      } else if (unit.kind === "operator" && unit.metadata.operator_mode === "script") {
+        await this.executeScript(claimed, unit, claimId, controller.signal, verifyOwnership);
       } else if (profile) await this.executeOperator(claimed, execution, claimId, profile, controller.signal, recovering, verifyOwnership);
     } catch (error) {
       if (!controller.signal.aborted) await store.completeUnitRun(claimed.id, "failed", [], error instanceof Error ? error.message : "worker-failed", claimId);
@@ -861,6 +890,157 @@ export class AsyncOperatorCoordinator {
         active.delete(claimId);
         if (!active.size) this.claims.delete(claimed.runId);
         finish();
+      }
+    }
+  }
+
+  private async executeScript(claimed: UnitRun, unit: BusinessUnit, claimId: string, signal: AbortSignal, verifyOwnership: () => Promise<void>) {
+    const { store } = this.options;
+    const script = unit.metadata.script as { source?: unknown } | undefined;
+    if (typeof script?.source !== "string" || !script.source.trim()) throw new Error("operator-script-not-configured");
+    const provider = this.options.scriptProvider?.();
+    if (!provider || provider.name === "local") throw new Error("operator-script-runtime-unavailable");
+    try { await this.options.ensureRuntime?.(); }
+    catch { throw new Error("operator-script-runtime-unavailable"); }
+    const { runId, id: unitRunId } = claimed;
+    const { projectId, businessSystemId, id: unitId } = unit;
+    const project = projectId ? await store.getProject(projectId) : undefined;
+    if (projectId && project?.businessSystemId !== businessSystemId) throw new Error("operator-project-unavailable");
+    const sources = projectId ? await store.listProjectSources(projectId) : [];
+    const materials = await store.resolveBusinessRunMaterialRefs(businessSystemId, runId, claimed.inputs);
+    const grants = await store.artifactFileGrants(materials.flatMap(({ record }) => record ? [record.id] : []));
+    const upstreamRefs = materials.flatMap(({ ref, record, upstream }) => upstream && record ? [ref] : []);
+    const developer = isDeveloperOperator(unit);
+    const outputGate = developer ? undefined : operatorOutputGate(unit.metadata.output_gate);
+    const stage = this.options.materialStage?.();
+    let prepared: PreparedProjectSources | undefined;
+    let mailbox: OperatorMailbox | undefined;
+    let machineWorkspace: string | undefined;
+    const tools = createOperatorTools({
+      clock: store.clock, ...this.options.chrome, container: true, managedImage: true,
+      outputDirectory: () => stage?.outputDirectory, verify: verifyOwnership,
+      printed: (receipt) => store.appendEvent("operator.tool.html.printed", { runId, unitRunId, ...receipt }),
+    });
+    const stop = () => tools.close();
+    signal.addEventListener("abort", stop, { once: true });
+    const report = async (value: Record<string, unknown>, requiresAction: boolean) => {
+      await verifyOwnership();
+      const outcome = await store.recordOperatorSignalAndWake({
+        kind: value.kind, summary: value.summary, severity: value.severity, detail: value.detail, requiresAction,
+        requiredResource: value.required_resource, requestedAction: value.requested_action, permissionRequest: value.permission_request, refs: value.refs,
+        dedupeKey: digestBytes(canonicalBytes([unitRunId, claimed.attempt, value.kind ?? "question", value.summary ?? "", value.permission_request ?? null])),
+        runId, unitRunId, unitId, businessSystemId, projectId, source: "script",
+      }, claimId, requiresAction ? "waiting-foreman-action" : undefined);
+      if (requiresAction && outcome.duplicate && await store.ownsUnitRunClaim(unitRunId, claimId)) {
+        throw new Error(outcome.envelope?.status === "cancelled" || outcome.signal.status === "cancelled"
+          ? "foreman-action-cancelled" : "operator-script-signal-already-answered");
+      }
+      if (requiresAction && !outcome.duplicate && outcome.envelope && this.foreman) void this.foreman.dispatch(outcome.envelope.id).catch(() => undefined);
+    };
+    try {
+      if (project && sources.length) {
+        prepared = await this.options.prepareSources?.({ ...project, sources }, { strict: true, cloneRepositories: false });
+        if (!prepared) throw new Error("project-source-unavailable");
+      }
+      if (grants.length && !stage) throw new Error("operator-material-stage-unavailable");
+      const mounted = await stage?.prepareInputs(grants);
+      const positions = new Map(mounted?.files.map(({ artifactId, position, containerPath }) => [artifactId + ":" + position, containerPath]));
+      const machines = (await Promise.all((await store.listUnitRuns(runId)).map(async ({ unitId, id }) => {
+        const machine = await store.getBusinessUnit(unitId);
+        return projectId && machine?.kind === "machine" && machine.projectId === projectId
+          ? { id: machine.id, name: machine.name, unitRunId: id } : undefined;
+      }))).filter(machine => machine !== undefined);
+      const machineIds = new Set(machines.map(({ id }) => id));
+      if (developer && this.options.machineDevelopment) {
+        machineWorkspace = mkdtempSync(join(tmpdir(), "mao-machine-workspace-"));
+        chmodSync(machineWorkspace, 0o777);
+      }
+      const calls = operatorMachines(this.options.authoredMachines, store, unit, claimed, claimId,
+        async () => !signal.aborted && await store.ownsUnitRunClaim(unitRunId, claimId),
+        (event, data) => store.appendEvent(event, data), this.options.machineDevelopment && machineWorkspace ? {
+          service: this.options.machineDevelopment, workspace: { root: machineWorkspace, container: true, target: machineWorkspaceTarget },
+        } : undefined);
+      mailbox = openOperatorMailbox((args) => report(args, args.requires_action !== false), calls, tools);
+      const contractRoot = writePlatformContract(join(mailbox.root, "platform"), "script");
+      const mounts: Mount[] = [
+        { source: join(mailbox.root, "requests"), target: operatorMailboxTarget + "/requests", readonly: false },
+        { source: join(mailbox.root, "responses"), target: operatorMailboxTarget + "/responses", readonly: true },
+        { source: contractRoot, target: platformContractTarget, readonly: true },
+      ];
+      for (const { source, index } of prepared?.mounts ?? []) mounts.push({ source, target: projectSourceRoot + "/" + index, readonly: true });
+      for (const { source, index } of mounted?.mounts ?? []) mounts.push({ source, target: materialInputRoot + "/" + index, readonly: true });
+      if (stage) mounts.push({ source: stage.outputDirectory, target: materialOutputRoot, readonly: false });
+      if (machineWorkspace) mounts.push({ source: machineWorkspace, target: machineWorkspaceTarget, readonly: false });
+      const permissionFeedback = await store.getOperatorPermissionFeedback(unitRunId);
+      const input = {
+        version: 1, runId, unit: { id: unitId, name: unit.name, projectId, businessSystemId },
+        ...(project ? { project: { id: project.id, name: project.name, requirements: project.metadata.requirements,
+          sources: prepared?.facts ?? projectSourceFacts({ ...project, sources }, false) } } : { requirements: unit.metadata.requirements }),
+        inputs: claimed.inputs, machines, ...(permissionFeedback.length ? { permissionFeedback } : {}),
+        materials: materials.map(({ ref, record }) => ({ ref, record: record && {
+          id: record.id, kind: record.kind, record_type: record.recordType, title: record.title,
+          description: record.description, summary: record.summary, purpose: record.purpose,
+          files: record.files?.map(({ ref, path, mediaType, digest }, index) => ({
+            ref, path, mediaType, digest, containerPath: positions.get(record.id + ":" + index),
+          })),
+        } })),
+      };
+      await verifyOwnership();
+      const output = await runOperatorScript(provider, script.source, input, {
+        MAO_OPERATOR_MODE: "script", MAO_BUSINESS_SYSTEM_ID: businessSystemId,
+        MAO_SCRIPT_INPUT_FILE: operatorScriptInputPath,
+        [operatorMailboxEnv]: operatorMailboxTarget, [platformContractEnv]: platformContractTarget,
+        ...(projectId ? { MAO_PROJECT_ID: projectId } : {}),
+        ...(stage ? { [operatorOutputDirectoryEnv]: materialOutputRoot } : {}),
+        ...(machineWorkspace ? { MAO_MACHINE_WORKSPACE: machineWorkspaceTarget } : {}),
+      }, mounts, signal);
+      await verifyOwnership();
+      await mailbox.stop();
+      const artifacts: AsyncUnitRunArtifact[] = [];
+      for (const line of output.split(/\r?\n/u)) {
+        let value: Record<string, unknown>;
+        try { value = JSON.parse(line); } catch { continue; }
+        if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+        if (value.type === "mao.machine_call") {
+          const call = scriptMachineCall(value, machineIds);
+          if (call) {
+            const { phase, ...detail } = call;
+            await verifyOwnership();
+            await store.appendEvent(`operator.script.call.${phase}`, {
+              ...detail, runId, unitRunId, unitId, businessSystemId, projectId, sessionId: claimId,
+            });
+          }
+          continue;
+        }
+        if (value.type === "mao.signal") {
+          if (typeof value.summary !== "string" || !value.summary.trim()) continue;
+          const requiresAction = value.requires_action !== false;
+          await report(value, requiresAction);
+          if (requiresAction) return;
+          continue;
+        }
+        if (value.type !== "mao.record" && value.type !== undefined) continue;
+        if (!projectId && value.type === "mao.record") throw new Error("developer-operator-record-requires-project");
+        const artifact = projectId ? recordFromEvent({ type: "record", metadata: value }, projectId, unitId, "bun-script") : undefined;
+        if (!artifact) continue;
+        if (upstreamRefs.length) artifact.lineage = [...new Set([...(artifact.lineage ?? []), ...upstreamRefs])];
+        if ((await store.invalidBusinessRunInputRefs(businessSystemId, runId, [...(artifact.inputs ?? []), ...(artifact.lineage ?? [])])).length) {
+          throw new Error("operator-script-input-ref-unavailable");
+        }
+        artifacts.push(artifact);
+      }
+      if (projectId && !artifacts.length) throw new Error("operator-script-produced-no-record");
+      if (outputGate) await checkOperatorOutput(store, businessSystemId, runId, artifacts, outputGate);
+      await collectOperatorOutputs(stage, artifacts, outputGate, claimed.inputs, tools.printReceipts, []);
+      await verifyOwnership();
+      await store.completeUnitRun(unitRunId, "completed", [], undefined, claimId, artifacts);
+    } finally {
+      signal.removeEventListener("abort", stop);
+      tools.close();
+      try { await mailbox?.stop(); } finally {
+        mailbox?.remove();
+        if (machineWorkspace) rmSync(machineWorkspace, { recursive: true, force: true, maxRetries: 3 });
+        try { stage?.close(); } finally { prepared?.close(); }
       }
     }
   }
@@ -878,14 +1058,30 @@ export class AsyncOperatorCoordinator {
       if (!pending.duplicate && pending.envelope && this.foreman) void this.foreman.dispatch(pending.envelope.id).catch(() => undefined);
     };
     const turn = turnFor(profile);
-    const stop = () => { void turn.close(); };
-    signal.addEventListener("abort", stop, { once: true });
+    const stop = () => { tools.close(); void turn.close(); };
     let mailbox: OperatorMailbox | undefined;
     let machineWorkspace: string | undefined;
     let stage: ReturnType<typeof createMaterialFileStage> | undefined;
+    const tools = createOperatorTools({
+      clock: store.clock,
+      ...this.options.chrome,
+      container: Boolean(profile.image),
+      managedImage: profile.image_origin === "managed",
+      outputDirectory: () => stage?.outputDirectory,
+      projectSources: () => sourceMounts,
+      verify: async () => {
+        if (signal.aborted || !await store.ownsUnitRunClaim(claimed.id, claimId)) {
+          throw new FactoryError("OPERATOR_TOOL_CLAIM_LOST", "本次执行已结束，无法调用工具");
+        }
+      },
+      printed: (receipt) => store.appendEvent("operator.tool.html.printed", { runId: claimed.runId, unitRunId: claimed.id, ...receipt }),
+    });
+    signal.addEventListener("abort", stop, { once: true });
     let nativeInputStage: ReturnType<typeof createMaterialFileStage> | undefined;
     let sourceMounts: PreparedProjectSources | undefined;
     let delegation: Awaited<ReturnType<typeof prepareOperatorCredentialDelegation>>;
+    const skills = this.options.skills;
+    const skillScope = { runId: claimed.runId, unitRunId: claimed.id, attempt: claimed.attempt, unitId: unit.id, businessSystemId: unit.businessSystemId };
     try {
       const outputGate = developer ? undefined : operatorOutputGate(unit.metadata.output_gate);
       if (profile.image && this.options.ensureRuntime) {
@@ -966,11 +1162,12 @@ export class AsyncOperatorCoordinator {
         return;
       }
       const sandboxMounts = sandboxMountsForGrant(sandboxGrant, sources, sourceMounts);
-      stage = profile.image ? this.options.materialStage?.() : undefined;
+      stage = profile.image || !developer ? this.options.materialStage?.() : undefined;
       const artifactIds = materials.flatMap(({ record, upstream }) => record && (stage || upstream) ? [record.id] : []);
       const grants = await store.artifactFileGrants(artifactIds);
-      if (!profile.image && grants.length) nativeInputStage = this.options.materialStage?.();
-      const mounted = await (stage ?? nativeInputStage)?.prepareInputs(grants, { native: Boolean(nativeInputStage) });
+      if (!profile.image && grants.length && !stage) nativeInputStage = this.options.materialStage?.();
+      const mounted = await (stage ?? nativeInputStage)?.prepareInputs(grants, { native: !profile.image });
+      const outputDirectory = stage ? profile.image ? materialOutputRoot : stage.outputDirectory : undefined;
       const positions = new Map(mounted?.files.map((file) => [file.artifactId + ":" + file.position, file]));
       const context = materials.map(({ ref, record }) => record ? {
         ref, kind: record.kind, record_type: record.recordType, summary: record.summary ?? record.title ?? record.description,
@@ -1002,7 +1199,7 @@ export class AsyncOperatorCoordinator {
         machineWorkspace = mkdtempSync(join(tmpdir(), "mao-machine-workspace-"));
         if (profile.image) chmodSync(machineWorkspace, 0o777);
       }
-      if (this.options.authoredMachines || machineWorkspace) {
+      {
         const calls = operatorMachines(this.options.authoredMachines, store, unit, claimed, claimId,
           async () => !signal.aborted && await store.ownsUnitRunClaim(claimed.id, claimId),
           (event, data) => store.appendEvent(event, data), this.options.machineDevelopment && machineWorkspace ? {
@@ -1022,9 +1219,15 @@ export class AsyncOperatorCoordinator {
           }
           if (requiresAction && !outcome.duplicate && outcome.envelope && this.foreman) void this.foreman.dispatch(outcome.envelope.id).catch(() => undefined);
           if (requiresAction) void turn.close();
-        }, calls);
+        }, calls, tools, skills && ((op, args) => skills.mailbox(skillScope, op, args, verifyOwnership,
+          (value) => redactCredentialValues(value, environment) as string)));
       }
       const requirements = developer ? unit.metadata.requirements : project?.metadata.requirements;
+      const platformContractRoot = mailbox && writePlatformContract(join(mailbox.root, "platform"), "operator");
+      const selectedSkills = await skills?.select(skillScope, Boolean(profile.image)) ?? [];
+      if (skills && selectedSkills.length && platformContractRoot) {
+        await skills.stage(platformContractRoot, selectedSkills, Boolean(profile.image));
+      }
       const session = await turn.start(transport, {
         task: promptText(getActivePlatformSettings().promptLocale, developer ? "operator.developerTask" : "operator.task", { runId: claimed.runId, operator: unit.name, projectId: projectId ?? "" })
           + (typeof requirements === "string" && requirements.trim()
@@ -1037,11 +1240,13 @@ export class AsyncOperatorCoordinator {
           ...(resourceBindings.length ? { resourceBindings } : {}),
         }),
         contract: promptText(getActivePlatformSettings().promptLocale, developer ? "operator.developerContract" : "operator.contract")
-          + (mailbox ? " " + operatorMachineContract : "")
+          + (mailbox ? " " + operatorMachineContract + " " + operatorToolsContract : "")
+          + (skills ? " Read contract/skills.md in MAO_PLATFORM_CONTRACT_ROOT for saving and reusing Operator skills." : "")
+          + (selectedSkills.length ? ` Read the pinned versions in ${operatorSkillManifest}.` : "")
           + (permissionFeedback.length ? ` ${promptText(getActivePlatformSettings().promptLocale, "operator.permissionFeedback")}` : "")
           + (outputGate ? ` ${promptText(getActivePlatformSettings().promptLocale, "operator.outputGate")}` : "")
           + (resuming ? ` ${promptText(getActivePlatformSettings().promptLocale, "operator.resume")}` : "")
-          + (!developer && stage ? ` ${promptText(getActivePlatformSettings().promptLocale, "operator.stage", { path: materialOutputRoot })}` : ""),
+          + (!developer && outputDirectory ? ` ${promptText(getActivePlatformSettings().promptLocale, "operator.stage", { path: outputDirectory })}` : ""),
         model,
         resumeId: definition.supportsResume ? execution.resumeId : undefined,
         requireSessionResume: resuming,
@@ -1057,12 +1262,13 @@ export class AsyncOperatorCoordinator {
         operatorWritableWorkspace: Boolean(profile.image && stage),
         operatorMailbox: mailbox?.root,
         machineWorkspace,
-        platformContractRoot: mailbox && writePlatformContract(join(mailbox.root, "platform"), "operator"),
-        env: { ...credentials, ...harnessEndpointEnv(definition, providerBase) },
+        platformContractRoot,
+        env: { ...credentials, ...harnessEndpointEnv(definition, providerBase),
+          ...(outputDirectory ? { [operatorOutputDirectoryEnv]: outputDirectory } : {}) },
         projectSources: profile.image ? sourceMounts?.mounts : undefined,
         operatorSandboxGrant: sandboxGrant,
         operatorSandboxMounts: sandboxMounts,
-        materialFiles: stage ? { outputDirectory: stage.outputDirectory, inputs: mounted?.mounts ?? [] } : undefined,
+        materialFiles: profile.image && stage ? { outputDirectory: stage.outputDirectory, inputs: mounted?.mounts ?? [] } : undefined,
         ...(definition.id === "deepseek-harness" && profile.image && this.options.deepSeekCheckpointRoot ? {
           deepSeekOperatorCheckpoint: {
             root: this.options.deepSeekCheckpointRoot,
@@ -1107,6 +1313,9 @@ export class AsyncOperatorCoordinator {
           execution.resumeId = emitted.sessionId;
         }
         const event = redactCredentialValues(emitted, environment) as HarnessEvent;
+        if (skills && selectedSkills.length && platformContractRoot) {
+          await skills.observe(skillScope, selectedSkills, event, profile.image ? platformContractTarget : platformContractRoot);
+        }
         if (event.type === "tool.started" || event.type === "tool.finished") {
           await store.appendEvent(`operator.session.${event.type}`, {
             runId: claimed.runId, businessSystemId: unit.businessSystemId, projectId,
@@ -1177,18 +1386,7 @@ export class AsyncOperatorCoordinator {
         return;
       }
       if (outputGate) await checkOperatorOutput(store, unit.businessSystemId, claimed.runId, artifacts, outputGate);
-      for (const artifact of artifacts) {
-        const inputs = [...new Set([...(artifact.inputs ?? []), ...(artifact.lineage ?? [])])];
-        if (inputs.length) artifact.conversion = { kind: "record-production", summary: artifact.summary ?? artifact.title ?? artifact.kind,
-          inputs, producer: artifact.producer, metadata: { schema: "mao.business-record/1" } };
-        const staged = artifact.files?.flatMap((file, position) => Object.hasOwn(file, "staged") ? [{ position, file: file as unknown as StagedMaterialFile }] : []) ?? [];
-        if (!staged.length) continue;
-        if (!stage) throw new Error("operator-material-stage-unavailable");
-        const files = await stage.collect(staged.map(({ file }) => file), environment);
-        const positions = new Map(staged.map(({ position }, index) => [position, files[index]]));
-        artifact.files = artifact.files?.map((file, position) => positions.get(position) ?? file);
-        artifact.fileGrants = [...positions].map(([position, { digest, size }]) => ({ position, digest, size }));
-      }
+      await collectOperatorOutputs(stage, artifacts, outputGate, claimed.inputs, tools.printReceipts, environment);
       signal.throwIfAborted();
       await store.completeUnitRun(claimed.id, "completed", [], undefined, claimId, artifacts);
     } catch (error) {
@@ -1198,6 +1396,7 @@ export class AsyncOperatorCoordinator {
       }
     } finally {
       signal.removeEventListener("abort", stop);
+      await skills?.finish(skillScope).catch(() => undefined);
       delegation?.close();
       try { await mailbox?.stop(); } finally {
         mailbox?.remove();
