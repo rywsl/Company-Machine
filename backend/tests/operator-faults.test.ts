@@ -113,11 +113,17 @@ for (const mode of ["sync", "async"] as const) {
       const system = await store.createBusinessSystem({ name: "External wait fixture" });
       const unit = await store.createBusinessUnit({ id: "external-operator", businessSystemId: system.id, kind: "operator", name: "Operator",
         harnessRuntime: "codex", status: "ready", metadata: {} });
-      const prepare = async () => {
-        const run = sync ? sync.createBusinessRun(system.id)! : await asyncStore!.createBusinessRun({ businessSystemId: system.id });
+      const prepare = async ({ failed = false, runId }: { failed?: boolean; runId?: string } = {}) => {
+        const run = runId ? (await store.getBusinessRun(runId))!
+          : sync ? sync.createBusinessRun(system.id)! : await asyncStore!.createBusinessRun({ businessSystemId: system.id });
         const [unitRun] = await store.listUnitRuns(run.id);
         let inboxId: string;
-        if (sync) inboxId = sync.blockOperatorBinding(unitRun, unit, mismatch)!.envelope.id;
+        if (failed) {
+          await store.completeUnitRun(unitRun.id, "failed", [], "official-harness-produced-no-record");
+          await store.recoverOperatorFaults();
+          inboxId = (sync ? sync.pendingUnitFaultInbox(unitRun.id, unitRun.attempt)
+            : await asyncStore!.operatorFaultInbox(unitRun.id, unitRun.attempt))!;
+        } else if (sync) inboxId = sync.blockOperatorBinding(unitRun, unit, mismatch)!.envelope.id;
         else {
           await asyncStore!.completeUnitRun(unitRun.id, "waiting_resources", [], mismatch, undefined, [], unitRun.attempt);
           inboxId = String((await asyncStore!.listOperatorSignals(system.id)).find(signal => signal.unitRunId === unitRun.id)?.foremanInboxId);
@@ -139,8 +145,9 @@ for (const mode of ["sync", "async"] as const) {
       expect(first).toBeDefined();
       expect(await store.waitForExternalFault(system.id, initial, { ...wait, responsible: "Provider team" }))
         .toEqual(sync ? { wait: (first as { wait: unknown }).wait, events: [] } : first);
-      const actions = async () => sync ? foremanActionContext(sync.db, { systemId: system.id, runId: initial.runId })
-        : await foremanActionContext(database!, { systemId: system.id, runId: initial.runId });
+      const actions = async (runId = initial.runId) => sync ? foremanActionContext(sync.db, { systemId: system.id, runId })
+        : await foremanActionContext(database!, { systemId: system.id, runId });
+      const waitForRun = async (runId: string) => (await actions(runId))[0].actions[0].externalWait!;
       const followUp = { ...wait, responsible: "厂长", dispatch: "none" };
       expect(await actions()).toMatchObject([{ actions: [{ status: "open", externalWait: followUp }] }]);
       expect(await store.listHumanActionCards()).toEqual([]);
@@ -165,8 +172,50 @@ for (const mode of ["sync", "async"] as const) {
       expect(queued).toHaveLength(1);
       expect(queued[0]).not.toBe(initial.inboxId);
       expect(await actions()).toMatchObject([{ actions: [{ externalWait: {
-        ...followUp, dependency: amendedDependency, wakeReason: mode === "sync" ? "deadline" : "evidence_changed",
+        ...followUp, status: "woken", dependency: amendedDependency, wakeReason: mode === "sync" ? "deadline" : "evidence_changed",
       } }] }]);
+      const woken = await waitForRun(initial.runId);
+      expect(await store.cancelFaultExternalWait(system.id, { ...initial, waitId: woken.waitId })).toBeUndefined();
+
+      const pending = await prepare({ failed: true });
+      expect(await store.claimForemanMessage(pending.inboxId, "active")).toBeDefined();
+      const pendingWait = { ...wait, wakeAt: "2026-01-01T00:00:30.000Z", wakeOnEvidenceChange: true };
+      expect(await store.waitForExternalFault(system.id, pending, pendingWait)).toBeDefined();
+      const stale = await waitForRun(pending.runId);
+      expect(await store.waitForExternalFault(system.id, pending, { ...pendingWait, dependency: "Replacement dependency" })).toBeDefined();
+      expect((await waitForRun(pending.runId)).waitId).not.toBe(stale.waitId);
+      expect(await store.cancelFaultExternalWait(system.id, { ...pending, waitId: stale.waitId })).toBeUndefined();
+      const pendingSignal = (await store.listOperatorSignals(system.id)).find(({ unitRunId }) => unitRunId === pending.unitRunId)!;
+      const pendingAction = (await store.getActionRequest(`action:${pendingSignal.id}`))!;
+      await store.db.query("UPDATE action_requests SET payload=? WHERE id=?").run(JSON.stringify({
+        ...pendingAction.payload, externalWait: { ...(pendingAction.payload.externalWait as object), waitId: undefined },
+      }), pendingAction.id);
+      const legacyWait = await waitForRun(pending.runId);
+      expect(legacyWait).toMatchObject({ status: "pending", dependency: "Replacement dependency" });
+      expect(legacyWait.waitId).toMatch(/^[a-f0-9]{64}$/);
+      const cancellation = { ...pending, waitId: legacyWait.waitId };
+      expect(await store.cancelFaultExternalWait("other-system", cancellation)).toBeUndefined();
+      expect(await store.cancelFaultExternalWait(system.id, { ...cancellation, projectId: "unrelated-project" })).toBeUndefined();
+      expect(await store.cancelFaultExternalWait(system.id, { ...cancellation, attempt: pending.attempt + 1 })).toBeUndefined();
+      await finish(pending.inboxId);
+      const before = await store.getBusinessRun(pending.runId);
+      const cancellations = await Promise.all([
+        store.cancelFaultExternalWait(system.id, cancellation),
+        store.cancelFaultExternalWait(system.id, cancellation),
+        store.recoverOperatorFaults(),
+      ]);
+      expect(cancellations[0]).toBeDefined();
+      expect(cancellations[1]).toBeDefined();
+      expect(await store.getBusinessRun(pending.runId)).toEqual(before);
+      expect(await store.getForemanMessage(pending.inboxId)).toMatchObject({ status: "done" });
+      expect(await store.getActionRequest(pendingAction.id)).toMatchObject({ status: "open" });
+      expect(await store.db.query("SELECT status FROM operator_faults WHERE signal_id=?").get(pendingSignal.id)).toEqual({ status: "open" });
+      expect(await waitForRun(pending.runId)).toMatchObject({ waitId: legacyWait.waitId, status: "cancelled", cancelledAt: clock.now().toISOString() });
+      expect((await store.eventsAfter()).filter(({ type }) => type === "operator.fault.external_wait_cancelled")).toHaveLength(1);
+
+      await store.saveHarnessProfile({ role: "operator", runtime: "codex", model: "changed-after-cancellation", baseUrl: "", mode: "subscription" });
+      await store.recoverOperatorFaults();
+      expect(await store.listQueuedForemanMessageIds()).toEqual(queued);
       const cancelled = await prepare();
       expect(await store.claimForemanMessage(cancelled.inboxId, "active")).toBeDefined();
       expect(await store.waitForExternalFault(system.id, cancelled, { ...wait, wakeAt: "2026-01-01T00:00:30.000Z" })).toBeDefined();
@@ -175,6 +224,19 @@ for (const mode of ["sync", "async"] as const) {
       clock.advance(45);
       await store.recoverOperatorFaults();
       expect(await store.listQueuedForemanMessageIds()).toEqual(queued);
+      expect(await waitForRun(pending.runId)).toMatchObject({ waitId: legacyWait.waitId, status: "cancelled" });
+
+      await store.retryBusinessRun(pending.runId);
+      const next = await prepare({ failed: true, runId: pending.runId });
+      expect(next.attempt).toBe(pending.attempt + 1);
+      expect(next.inboxId).not.toBe(pending.inboxId);
+      expect(await store.claimForemanMessage(next.inboxId, "active")).toBeDefined();
+      expect(await store.waitForExternalFault(system.id, next, { ...pendingWait, wakeAt: "2026-01-01T00:01:10.000Z" })).toBeDefined();
+      expect(await store.cancelFaultExternalWait(system.id, cancellation)).toBeUndefined();
+      await finish(next.inboxId);
+      clock.advance(30);
+      await store.recoverOperatorFaults();
+      expect(await store.listQueuedForemanMessageIds()).toHaveLength(queued.length + 1);
     } finally {
       if (sync) sync.close();
       else await database!.close();

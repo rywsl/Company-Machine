@@ -62,7 +62,7 @@ import { readRunWorkLogAsync, workLogBefore } from "./run-work-log";
 import { foremanActionContext } from "./foreman-action-context";
 import { foremanMailboxBindingScope, foremanMailboxPermissionGrantScope, foremanMailboxPermissionResponseInbox, foremanMailboxResourceScope, foremanMailboxRunSystems, foremanPermissionGrantSignalQuery, foremanPermissionGrantUnitRunQuery, permissionGrantTargetMatches } from "./foreman-mailbox";
 import { foremanMailboxHarnessConfigurer, foremanMailboxRunVerification } from "./foreman-mailbox";
-import { operatorFaultSource, operatorFaultVerificationUnavailable } from "./operator-faults";
+import { faultWaitNotCancellable, operatorFaultSource, operatorFaultVerificationUnavailable, parseFaultWaitCancellation } from "./operator-faults";
 import { publicFaultExternalWait } from "./operator-faults";
 import { businessResourceRoutes, isBusinessCredentialName, recoverBusinessResourceWaits } from "./business-resource-grants";
 import { foremanUnavailableGraceSeconds, redactHumanActionText, validateHumanActionAnswer } from "./human-action-cards";
@@ -2955,7 +2955,9 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           if (Number.isNaN(before) || Number.isNaN(after) || (before !== undefined && after !== undefined)) return response({ error: "invalid work-log cursor" }, 400);
           return response(await readRunWorkLogAsync(business.db, run.id, units.map(({ id }) => id), before, after));
         }
-        const waits = await foremanActionContext(business.db, { systemId, runId: run.id, projectId: projectId ?? undefined, unitRunIds: scoped || selected ? units.map(({ id }) => id) : undefined, limit: 32 });
+        const waits = await foremanActionContext(business.db, { systemId, runId: run.id, projectId: projectId ?? undefined,
+          unitRunIds: scoped || selected ? units.map(({ id }) => id) : undefined, limit: 32,
+          canCancelExternalWait: !mailboxRequest && roleAllowed("foreman") });
         const byUnit = new Map(waits.map((wait) => [wait.unitRunId, wait]));
         const unitIds = units.map(unit => unit.id);
         const [evidence, skillHistory] = await Promise.all([
@@ -2966,6 +2968,24 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           id, unitId, status, error, attempt, wait: byUnit.get(id), dispatchHistory: evidence.get(id) ?? [],
            ...(skillHistory.has(id) && { skillHistory: skillHistory.get(id) }),
         })) });
+      }
+      const cancelFaultWaitPath = /^\/api\/async\/business-systems\/([^/]+)\/runs\/([^/]+)\/fault-wait\/cancel$/.exec(url.pathname);
+      if (cancelFaultWaitPath && method === "POST") {
+        if (mailboxRequest || !roleAllowed("foreman")) return response({ code: "FORBIDDEN_ROLE", message: "当前凭据没有取消定时复查权限" }, 403);
+        const [systemId, runId] = cancelFaultWaitPath.slice(1).map(id);
+        const target = parseFaultWaitCancellation(await body(), runId);
+        if (!target) return response({ code: "OPERATOR_FAULT_WAIT_TARGET_INVALID", message: "请提供有效的 unitRunId、attempt 和 waitId" }, 400);
+        const run = await business.getBusinessRun(runId);
+        const unitRun = run?.businessSystemId === systemId ? await business.getUnitRun(runId, target.unitRunId) : undefined;
+        if (!unitRun) return response({ error: "business run or unit run was not found" }, 404);
+        const projectScoped = target.projectId !== undefined || !hasWholeSystemScope(systemId);
+        const projectId = projectScoped ? (await business.getBusinessUnit(unitRun.unitId))?.projectId : undefined;
+        if (projectScoped && (!projectId || (target.projectId !== undefined && target.projectId !== projectId)
+          || !(await systemScope(systemId)).projectIds.has(projectId))) {
+          return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该运行工位权限" }, 403);
+        }
+        const wait = await business.cancelFaultExternalWait(systemId, { ...target, projectId });
+        return wait ? response({ status: "cancelled", wait: publicFaultExternalWait(wait) }) : response(faultWaitNotCancellable, 409);
       }
       const faultExternalWait = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/runs\/([^/]+)\/fault-wait$/);
       if (faultExternalWait && method === "POST") {

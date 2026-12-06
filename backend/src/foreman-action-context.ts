@@ -12,6 +12,7 @@ type ForemanActionScope = {
   metadata?: Record<string, unknown>;
   credential?: string;
   limit?: number;
+  canCancelExternalWait?: boolean;
 };
 
 type WaitRow = {
@@ -41,6 +42,7 @@ type WaitRow = {
   receipt_outcome: string | null;
   receipt_reason: string | null;
   receipt_result: string | null;
+  cancellable_fault_inbox_id: string | null;
 };
 
 function referenceId(value: unknown): string | undefined {
@@ -98,10 +100,15 @@ function selectWaits(scope: ForemanActionScope) {
       signal.required_resource,signal.detail,signal.requested_action,signal.permission_request,
       COALESCE(action.foreman_inbox_id,signal.foreman_inbox_id,waiting.waiting_foreman_id) AS foreman_inbox_id, inbox.status AS foreman_status,
       inbox.business_reason AS foreman_reason, receipt.outcome AS receipt_outcome, receipt.reason AS receipt_reason,
-      receipt.result AS receipt_result
+      receipt.result AS receipt_result,
+      CASE WHEN fault.status IN ('open','waiting_human') AND action.status IN ('open','waiting_human')
+        AND waiting.run_status IN ('queued','running','failed') AND waiting.definition_status<>'archived'
+        AND signal.status IN ('queued','acknowledged') AND fault_inbox.status<>'cancelled'
+        THEN fault_inbox.id END AS cancellable_fault_inbox_id
     FROM (
       SELECT unit.run_id,unit.id AS unit_run_id,unit.unit_id,binding.kind AS unit_kind,
-        unit.status,unit.error AS code,unit.updated_at,unit.waiting_foreman_id
+        unit.status,unit.error AS code,unit.updated_at,unit.waiting_foreman_id,
+        run.status AS run_status,binding.status AS definition_status,unit.attempt
       FROM business_runs run
       JOIN unit_runs unit ON unit.run_id=run.id
       LEFT JOIN business_units binding ON binding.id=unit.unit_id AND binding.business_system_id=run.business_system_id
@@ -124,17 +131,23 @@ function selectWaits(scope: ForemanActionScope) {
       ) END
     LEFT JOIN foreman_outbox inbox ON inbox.id=COALESCE(action.foreman_inbox_id,signal.foreman_inbox_id,waiting.waiting_foreman_id)
     LEFT JOIN action_receipts receipt ON receipt.action_id=action.id
+    LEFT JOIN operator_faults fault ON fault.signal_id=signal.id AND fault.unit_run_id=waiting.unit_run_id AND fault.attempt=waiting.attempt
+    LEFT JOIN foreman_outbox fault_inbox ON fault_inbox.id=signal.foreman_inbox_id
     ORDER BY waiting.updated_at DESC,waiting.unit_run_id DESC`;
   return { sql, params };
 }
 
-function projectWait(row: WaitRow, credential?: string) {
+function projectWait(row: WaitRow, scope: ForemanActionScope) {
+  const { credential, canCancelExternalWait } = scope;
   const text = (value: unknown) => typeof value === "string" && value.length
     ? sanitizePortableText(value, credential ? [credential] : []).slice(0, 200) : undefined;
   let payload: Record<string, unknown> = {};
   if (row.payload) {
     try { payload = JSON.parse(row.payload) ?? {}; } catch { /* Older records may only have signal columns. */ }
   }
+  const wait = payload.externalWait as FaultExternalWait | undefined;
+  const externalWait = publicFaultExternalWait(wait);
+  const cancellable = canCancelExternalWait && externalWait?.status === "pending" && wait?.inboxId === row.cancellable_fault_inbox_id;
   let permissionRequest: OperatorSandboxGrant | undefined;
   let decision: string | undefined;
   let nextStep: string | undefined;
@@ -163,7 +176,7 @@ function projectWait(row: WaitRow, credential?: string) {
       status: row.action_status ?? row.signal_status, summary: text(row.summary ?? row.signal_summary),
       resource: text(row.required_resource ?? payload.requiredResource),
       detail: text(row.detail ?? payload.detail),
-      externalWait: publicFaultExternalWait(payload.externalWait as FaultExternalWait | undefined),
+      externalWait: cancellable ? { ...externalWait, cancellable: true } : externalWait,
       requestedAction: text(row.requested_action ?? payload.requestedAction),
       ...(permissionRequest ? { permissionRequest } : {}),
       signalStatus: row.signal_status ?? undefined,
@@ -183,6 +196,6 @@ export function foremanActionContext(database: AsyncStateDatabase, scope: Forema
 export function foremanActionContext(database: StateDatabase | AsyncStateDatabase, scope: ForemanActionScope) {
   const { sql, params } = selectWaits(scope);
   const rows = database.query<WaitRow>(sql).all(...params);
-  const project = (items: WaitRow[]) => items.map((item) => projectWait(item, scope.credential));
+  const project = (items: WaitRow[]) => items.map((item) => projectWait(item, scope));
   return Array.isArray(rows) ? project(rows) : rows.then(project);
 }

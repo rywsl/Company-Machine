@@ -12,7 +12,9 @@ import { operatorSkillSchema } from "./operator-skills";
 import { consumeExperienceChanges, experienceReviewDue, experienceReviewMessage, experienceReviewStateKey, pendingExperienceReview } from "./operator-experience-review";
 import { recoverableOperatorFaultParams, retryFaultedUnit, unitFaultDetails } from "./operator-faults";
 import { faultTurnOutcome, followupEvidence, unattendedFaults, verifiedFaultEnvelope, type UnattendedFault } from "./operator-faults";
-import { faultExternalAction, faultExternalWake, faultFollowUpOwner, isSameFaultExternalWait, parseFaultExternalWait, wakeDigest, type FaultExternalAction, type FaultExternalWait } from "./operator-faults";
+import { cancelFaultExternalWaitRecord, cancellableFaultExternalWait, faultExternalAction, faultExternalWake, faultFollowUpOwner,
+  isSameFaultExternalWait, parseFaultExternalWait, wakeDigest, type CancellableFaultExternalWait,
+  type FaultExternalAction, type FaultExternalWait, type FaultExternalWaitCancellation } from "./operator-faults";
 import { operatorCredentialKey } from "./operator-credential-delegation";
 import { browserAuthorizationSchema } from "./browser-authorization";
 import { businessResourceGrantSchema, businessResourceSource, resourceWaitReady, type BusinessResourceBinding, type BusinessResourceWait } from "./business-resource-grants";
@@ -2125,11 +2127,12 @@ export class SqliteStore {
       const cutoff = new Date(this.clock.now().getTime() - 60_000).toISOString();
       const unattended = this.db.query<UnattendedFault>(unattendedFaults).all(cutoff);
       for (const fault of unattended) {
+        const payload = parseJson(fault.action_payload);
+        const wait = payload.externalWait as FaultExternalWait | undefined;
+        if (wait?.cancelledAt) continue;
         const unit = this.getBusinessUnit(fault.unit_id)!;
         const grant = unit.profileId ? this.getPlatformRecord(operatorCredentialKey(unit.profileId))?.value : undefined;
         const evidence = followupEvidence(unit, this.listHarnessProfiles(), grant, fault.last_card_change);
-        const payload = parseJson(fault.action_payload);
-        const wait = payload.externalWait as FaultExternalWait | undefined;
         const at = this.timestamp();
         const pendingWait = wait && !wait.wokenAt && wait.inboxId === fault.inbox_id;
         const wakeReason = pendingWait ? faultExternalWake(wait, at, evidence) : undefined;
@@ -2170,9 +2173,30 @@ export class SqliteStore {
       const prior = payload.externalWait as FaultExternalWait | undefined;
       if (isSameFaultExternalWait(prior, source.inboxId, wait)) return { wait: prior, events: [] };
       const grant = unit.profileId ? this.getPlatformRecord(operatorCredentialKey(unit.profileId))?.value : undefined;
-      const externalWait = { ...wait, responsible: faultFollowUpOwner, inboxId: source.inboxId, evidence: followupEvidence(unit, this.listHarnessProfiles(), grant, action.last_card_change), registeredAt: now };
+      const externalWait = { ...wait, waitId: this.uuid(), responsible: faultFollowUpOwner, inboxId: source.inboxId,
+        evidence: followupEvidence(unit, this.listHarnessProfiles(), grant, action.last_card_change), registeredAt: now };
       this.db.query("UPDATE action_requests SET payload=?,updated_at=? WHERE id=?").run(json({ ...payload, externalWait }), now, action.id);
       return { wait: externalWait, events: [this.appendEvent("operator.fault.external_wait", { runId: source.runId, unitRunId: source.unitRunId, attempt: source.attempt, ...wait, responsible: faultFollowUpOwner })] };
+    }).immediate();
+  }
+
+  cancelFaultExternalWait(systemId: string, target: FaultExternalWaitCancellation) {
+    return this.db.transaction(() => {
+      const { runId, unitRunId, attempt, waitId, projectId } = target;
+      const projectFilter = projectId === undefined ? "" : " AND definition.project_id=?";
+      const action = this.db.query<CancellableFaultExternalWait>(cancellableFaultExternalWait + projectFilter)
+        .get(systemId, runId, unitRunId, attempt, ...(projectId === undefined ? [] : [projectId]));
+      if (!action) return;
+      const payload = parseJson(action.payload);
+      const prior = payload.externalWait as FaultExternalWait | undefined;
+      const now = this.timestamp();
+      const wait = cancelFaultExternalWaitRecord(prior, action.inbox_id, waitId, now);
+      if (!wait) return;
+      if (wait === prior) return { wait, events: [] };
+      const changed = this.db.query("UPDATE action_requests SET payload=?,updated_at=? WHERE id=? AND payload=?")
+        .run(json({ ...payload, externalWait: wait }), now, action.id, action.payload);
+      if (!changed.changes) return;
+      return { wait, events: [this.appendEvent("operator.fault.external_wait_cancelled", { systemId, runId, unitRunId, attempt, waitId, cancelledAt: now })] };
     }).immediate();
   }
 

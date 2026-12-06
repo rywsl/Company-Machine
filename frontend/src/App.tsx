@@ -23,6 +23,7 @@ import {
   ApiError,
   LOG_PAGE_SIZE,
   cancelBusinessRun,
+  cancelBusinessRunFaultRecheck,
   cancelForemanTurn,
   configureHarness,
   discoverHarnessModels,
@@ -81,6 +82,7 @@ import type {
   Bootstrap,
   BusinessRun,
   BusinessRunDiagnosis,
+  BusinessRunFaultRecheck,
   BusinessRunMode,
   BusinessRunParameter,
   BusinessRunSummary,
@@ -1649,7 +1651,77 @@ function runWaitText(value?: string) {
   return value ? runWaitLabels[value] ?? value : undefined;
 }
 
-function RunWaitEvidence({ wait }: { wait: BusinessRunWait }): ReactElement | null {
+function RunFaultRecheck({ wait, systemId, runId, unitRunId, attempt, locale, onRefresh }: {
+  wait: BusinessRunFaultRecheck;
+  systemId: string;
+  runId: string;
+  unitRunId: string;
+  attempt?: number;
+  locale: Locale;
+  onRefresh: () => void;
+}): ReactElement {
+  const [busy, setBusy] = useState(false);
+  const [receipt, setReceipt] = useState<BusinessRunFaultRecheck>();
+  const [invalidated, setInvalidated] = useState<BusinessRunFaultRecheck>();
+  const [error, setError] = useState("");
+  const pending = useRef(false);
+  const current = receipt ?? wait;
+  const { waitId } = current;
+  const status = current.status ?? (current.cancelledAt ? "cancelled" : current.wokenAt ? "woken" : "pending");
+  const time = status === "cancelled" ? current.cancelledAt : status === "woken" ? current.wokenAt : current.wakeAt;
+
+  const cancel = async () => {
+    if (pending.current || !waitId || attempt === undefined) return;
+    pending.current = true;
+    setBusy(true);
+    setError("");
+    try {
+      const result = await cancelBusinessRunFaultRecheck(systemId, runId, { unitRunId, attempt, waitId });
+      setReceipt(result.wait);
+      onRefresh();
+    } catch (cause) {
+      const conflict = cause instanceof ApiError && (cause.status === 409 || cause.status === 404);
+      if (conflict || (cause instanceof ApiError && cause.status === 403)) {
+        setInvalidated(wait);
+        onRefresh();
+      }
+      setError(conflict ? t(locale, "faultRecheckChanged") : cause instanceof Error ? cause.message : t(locale, "faultRecheckCancelError"));
+    } finally {
+      pending.current = false;
+      setBusy(false);
+    }
+  };
+
+  return <>
+    <dt>{t(locale, "faultRecheckDependency")}</dt><dd>{current.dependency}</dd>
+    <dt>{t(locale, "faultRecheckOwner")}</dt><dd>{current.responsible}</dd>
+    <dt>{t(locale, status === "cancelled" ? "faultRecheckCancelled" : status === "woken" ? "faultRecheckWoken" : "faultRecheckWakeAt")}</dt>
+    <dd>
+      <div className="run-wait-time" aria-live="polite">
+        <span>{time ? new Date(time).toLocaleString(locale) : "—"}
+          {status === "woken" && current.wakeReason === "evidence_changed" ? ` · ${t(locale, "faultRecheckEvidenceChanged")}`
+            : status === "pending" && current.wakeOnEvidenceChange ? ` · ${t(locale, "faultRecheckEarly")}` : ""}
+        </span>
+        {status === "pending" && current.cancellable && waitId && attempt !== undefined && wait !== invalidated && (
+          <button type="button" className="text-button" disabled={busy} onClick={() => void cancel()}>
+            {t(locale, busy ? "faultRecheckCancelling" : "faultRecheckCancel")}
+          </button>
+        )}
+      </div>
+      {error && status === "pending" && <div className="field-hint" role="alert">{error}</div>}
+    </dd>
+  </>;
+}
+
+function RunWaitEvidence({ wait, systemId, runId, unitRunId, attempt, locale, onRefresh }: {
+  wait: BusinessRunWait;
+  systemId: string;
+  runId: string;
+  unitRunId: string;
+  attempt?: number;
+  locale: Locale;
+  onRefresh: () => void;
+}): ReactElement | null {
   if (!wait.actions.length) return null;
   return (
     <section className="run-wait-evidence" aria-label="等待详情">
@@ -1663,14 +1735,8 @@ function RunWaitEvidence({ wait }: { wait: BusinessRunWait }): ReactElement | nu
               {action.resource && <><dt>所需资源</dt><dd>{runWaitText(action.resource)}</dd></>}
               {action.detail && <><dt>具体原因</dt><dd>{runWaitText(action.detail)}</dd></>}
               {action.requestedAction && <><dt>待处理动作</dt><dd>{action.requestedAction}</dd></>}
-              {action.externalWait && <>
-                <dt>外部依赖</dt><dd>{action.externalWait.dependency}</dd>
-                <dt>责任方</dt><dd>{action.externalWait.responsible}</dd>
-                <dt>{action.externalWait.wokenAt ? "已唤醒" : "最晚唤醒"}</dt>
-                <dd>{new Date(action.externalWait.wokenAt ?? action.externalWait.wakeAt).toLocaleString()}
-                  {action.externalWait.wakeReason === "evidence_changed" ? " · 故障证据变化"
-                    : !action.externalWait.wokenAt && action.externalWait.wakeOnEvidenceChange ? " · 证据变化时提前检查" : ""}</dd>
-              </>}
+              {action.externalWait && <RunFaultRecheck key={action.externalWait.waitId ?? action.externalWait.registeredAt}
+                wait={action.externalWait} systemId={systemId} runId={runId} unitRunId={unitRunId} attempt={attempt} locale={locale} onRefresh={onRefresh} />}
               {action.foremanStatus && <><dt>厂长轮次</dt><dd>{runWaitText(action.foremanStatus)}</dd></>}
               {outcome && <><dt>处理回执</dt><dd>{runWaitText(outcome)}{reason && ` · ${reason}`}</dd></>}
               {!outcome && reason && <><dt>处理原因</dt><dd>{reason}</dd></>}
@@ -1688,6 +1754,7 @@ function BusinessRunDetails({
   businessSystemId,
   run,
   revision,
+  locale,
   assets,
   onClose,
   onOpenAsset,
@@ -1696,6 +1763,7 @@ function BusinessRunDetails({
   businessSystemId: string;
   run: BusinessRunSummary;
   revision: number;
+  locale: Locale;
   assets: AssetRecord[];
   onClose: () => void;
   onOpenAsset: (asset: AssetRecord) => void;
@@ -1707,6 +1775,7 @@ function BusinessRunDetails({
   const [loading, setLoading] = useState(true);
   const [diagnosis, setDiagnosis] = useState<BusinessRunDiagnosis>();
   const [diagnosisError, setDiagnosisError] = useState("");
+  const [diagnosisRevision, setDiagnosisRevision] = useState(0);
   const [openUnits, setOpenUnits] = useState<Record<string, boolean>>(initialUnitRunId ? { [initialUnitRunId]: true } : {});
   const detailsRequest = useRef<AbortController | null>(null);
   const latest = details ?? run;
@@ -1760,8 +1829,8 @@ function BusinessRunDetails({
       setDiagnosisError(cause instanceof Error ? cause.message : "无法读取等待详情");
     });
     return () => controller.abort();
-  }, [businessSystemId, hasDiagnosticUnits, revision, run.id, run.status, run.updatedAt, unitRevision]);
-  const waits = new Map(diagnosis?.units.map(({ id, wait }) => [id, wait]));
+  }, [businessSystemId, hasDiagnosticUnits, diagnosisRevision, revision, run.id, run.status, run.updatedAt, unitRevision]);
+  const unitDiagnoses = new Map(diagnosis?.units.map((row) => [row.id, row]));
 
   const materialRefs = (label: string, refs: string[]) => (
     <div className="context-line">
@@ -1834,14 +1903,17 @@ function BusinessRunDetails({
       <RunWorkLog systemId={businessSystemId} runId={run.id} units={latest.units ?? []} active={["queued", "running"].includes(latest.status)} />
       {latest.units?.map((unit) => {
         const waiting = unit.status === "waiting_resources";
-        const wait = waiting ? waits.get(unit.id) : undefined;
+        const canShowWait = waiting || unit.status === "failed" || unit.status === "blocked";
+        const unitDiagnosis = unitDiagnoses.get(unit.id);
+        const matchesAttempt = unitDiagnosis?.attempt === undefined || unit.attempt === undefined || unitDiagnosis.attempt === unit.attempt;
+        const wait = canShowWait && matchesAttempt ? unitDiagnosis?.wait : undefined;
         const waitsForForeman = waiting && (unit.error === "waiting-foreman-action" || wait?.code === "waiting-foreman-action");
         const unitKind = wait?.unitKind === "operator" || unit.unitId.endsWith(":operator") ? "Operator"
           : wait?.unitKind === "machine" || unit.unitId.endsWith(":machine") ? "Machine" : "业务工位";
         const activity = waitsForForeman ? "等待厂长处理"
           : unit.status === "running" ? "正在执行" : unit.status === "queued" ? "等待调度"
             : businessRunLabels[unit.status] ?? unit.status;
-        const history = diagnosis?.units.find(row => row.id === unit.id)?.dispatchHistory ?? [];
+        const history = unitDiagnosis?.dispatchHistory ?? [];
         const actions = wait?.actions ?? [];
         const waitSummary = actions[0]?.summary;
         const waitReason = actions[0]?.receipt?.reason ?? actions[0]?.foremanReason;
@@ -1880,8 +1952,9 @@ function BusinessRunDetails({
                     fact.effectiveModel, fact.reason].filter(Boolean).join(" · ")}
               </li>)}</ul>
             </details>}
-            {wait && <RunWaitEvidence wait={wait} />}
-            {waiting && diagnosisError && (
+            {wait && <RunWaitEvidence wait={wait} systemId={businessSystemId} runId={run.id} unitRunId={unit.id}
+              attempt={unitDiagnosis?.attempt} locale={locale} onRefresh={() => setDiagnosisRevision((value) => value + 1)} />}
+            {canShowWait && diagnosisError && (
               <div className="context-note breakable">无法读取等待详情 · {diagnosisError}</div>
             )}
             {waitsForForeman && !actions.length && !diagnosisError && (
@@ -2447,6 +2520,7 @@ function BusinessRunsPanel({
                   businessSystemId={businessSystemId}
                   run={openRun}
                   revision={revision}
+                  locale={locale}
                   assets={bootstrap.assets}
                   onOpenAsset={onOpenAsset}
                   onAskForeman={onAskForeman}
@@ -4796,6 +4870,10 @@ export function App(): ReactElement {
       }
       const normalized = `${type} ${String(eventData?.kind ?? "")}`.toLowerCase();
       try {
+        if (type.startsWith("operator.fault.external_")) {
+          setRunRevision((revision) => revision + 1);
+          return;
+        }
         if (type === "harness.profile.saved" && eventData?.role === "operator") {
           if (activeWorkarea.current) setWorkareaRevision((revision) => revision + 1);
           const next = await getBootstrap(activeWebScope(), signal);
@@ -5464,7 +5542,7 @@ export function App(): ReactElement {
       {foremanRun && bootstrap && scopeReady && createPortal(
         <BusinessRunDetails key={foremanRun.runId} businessSystemId={foremanRun.systemId}
           run={{ id: foremanRun.runId, businessSystemId: foremanRun.systemId, status: "", trigger: "" }}
-          initialUnitRunId={foremanRun.unitRunId} revision={runRevision} assets={bootstrap.assets}
+          initialUnitRunId={foremanRun.unitRunId} revision={runRevision} locale={locale} assets={bootstrap.assets}
           onOpenAsset={setActiveAsset} onAskForeman={handleAskForeman} onClose={() => setForemanRun(undefined)} />, document.body)}
       <ForemanResizeHandle open={foremanOpen && Boolean(bootstrap)} />
       {foremanOpen && bootstrap && (

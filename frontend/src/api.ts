@@ -7,6 +7,7 @@ import type {
   BusinessBundleTarget,
   BusinessRun,
   BusinessRunDiagnosis,
+  BusinessRunFaultRecheck,
   BusinessRunMode,
   BusinessRunParameterValue,
   BusinessRunSummary,
@@ -378,6 +379,10 @@ export const getBusinessRun = (runId: string, signal?: AbortSignal) =>
   api<BusinessRun>(`/api/v1/runs/${encodeURIComponent(runId)}`, { signal });
 export const getBusinessRunDiagnosis = (systemId: string, runId: string, signal?: AbortSignal) =>
   api<BusinessRunDiagnosis>(`/api/v1/business-systems/${encodeURIComponent(systemId)}/runs/${encodeURIComponent(runId)}/diagnosis`, { signal });
+export const cancelBusinessRunFaultRecheck = (systemId: string, runId: string, target: { unitRunId: string; attempt: number; waitId: string }) =>
+  api<{ status: "cancelled"; wait: BusinessRunFaultRecheck }>(`/api/v1/business-systems/${encodeURIComponent(systemId)}/runs/${encodeURIComponent(runId)}/fault-wait/cancel`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(target),
+  });
 export const getRunWorkLog = (systemId: string, runId: string, signal: AbortSignal, cursor?: { direction: "before" | "after"; seq: number }) =>
   api<RunWorkLogPage>(`/api/v1/business-systems/${encodeURIComponent(systemId)}/runs/${encodeURIComponent(runId)}/work-log${cursor ? `?${cursor.direction}=${cursor.seq}` : ""}`, { signal });
 

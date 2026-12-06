@@ -37,7 +37,9 @@ import { consumeExperienceChanges, experienceReviewDue, experienceReviewMessage,
 import { hasMatchingOperatorFaultContract, insertOperatorFaultVerification, linkedVerifiedOperatorFaults, markOperatorFaultVerification, operatorFaultContract, operatorFaultVerificationSource, operatorFaultVerificationUnavailable, type OperatorFaultVerification } from "./operator-faults";
 import { recoverableOperatorFaultParams, retryFaultedUnit, unitFaultDetails } from "./operator-faults";
 import { faultTurnOutcome, followupEvidence, unattendedFaults, verifiedFaultEnvelope, type UnattendedFault } from "./operator-faults";
-import { faultExternalAction, faultExternalWake, faultFollowUpOwner, isSameFaultExternalWait, parseFaultExternalWait, wakeDigest, type FaultExternalAction, type FaultExternalWait } from "./operator-faults";
+import { cancelFaultExternalWaitRecord, cancellableFaultExternalWait, faultExternalAction, faultExternalWake, faultFollowUpOwner,
+  isSameFaultExternalWait, parseFaultExternalWait, wakeDigest, type CancellableFaultExternalWait,
+  type FaultExternalAction, type FaultExternalWait, type FaultExternalWaitCancellation } from "./operator-faults";
 import { operatorCredentialKey } from "./operator-credential-delegation";
 import { validateOperatorSandboxGrant, type ImprovementRequest, type OperatorSandboxGrant, type RuntimeControlRequest, type RuntimePermissionGrant, type RuntimeRevision } from "./runtime-revisions";
 import { businessGraphMaterialIdentity, businessGraphSampleLimit, businessGraphSampleRefs, businessGraphSampleRows, mergeBusinessGraphInputs, runBusinessGraphShadow, type BusinessGraphInputChange, type BusinessGraphShadowReport } from "./business-graph-shadow";
@@ -3488,12 +3490,13 @@ export class AsyncBusinessStore {
       await this.lockBusinessRun(db, candidate.run_id);
       const fault = await db.query<UnattendedFault>(`${unattendedFaults} AND fault.signal_id=?`).get(cutoff, candidate.signal_id);
       if (!fault) return;
+      const payload = parseJson(fault.action_payload);
+      const wait = payload.externalWait as FaultExternalWait | undefined;
+      if (wait?.cancelledAt) return;
       const unit = await this.getExecutionUnit(db, fault.unit_id);
       if (!unit) return;
       const grant = unit.profileId ? (await this.getPlatformRecord(operatorCredentialKey(unit.profileId), db))?.value : undefined;
       const evidence = followupEvidence(unit, await this.listHarnessProfiles(db), grant, fault.last_card_change);
-      const payload = parseJson(fault.action_payload);
-      const wait = payload.externalWait as FaultExternalWait | undefined;
       const at = this.timestamp();
       const pendingWait = wait && !wait.wokenAt && wait.inboxId === fault.inbox_id;
       const wakeReason = pendingWait ? faultExternalWake(wait, at, evidence) : undefined;
@@ -3532,10 +3535,32 @@ export class AsyncBusinessStore {
       const prior = payload.externalWait as FaultExternalWait | undefined;
       if (isSameFaultExternalWait(prior, source.inboxId, wait)) return prior;
       const grant = unit.profileId ? (await this.getPlatformRecord(operatorCredentialKey(unit.profileId), db))?.value : undefined;
-      const externalWait = { ...wait, responsible: faultFollowUpOwner, inboxId: source.inboxId, evidence: followupEvidence(unit, await this.listHarnessProfiles(db), grant, action.last_card_change), registeredAt: now };
+      const externalWait = { ...wait, waitId: this.uuid(), responsible: faultFollowUpOwner, inboxId: source.inboxId,
+        evidence: followupEvidence(unit, await this.listHarnessProfiles(db), grant, action.last_card_change), registeredAt: now };
       await db.query("UPDATE action_requests SET payload=?,updated_at=? WHERE id=?").run(json({ ...payload, externalWait }), now, action.id);
       await this.appendEventWith(db, "operator.fault.external_wait", { runId: source.runId, unitRunId: source.unitRunId, attempt: source.attempt, ...wait, responsible: faultFollowUpOwner });
       return externalWait;
+    });
+  }
+
+  async cancelFaultExternalWait(systemId: string, target: FaultExternalWaitCancellation) {
+    return this.atomic(async db => {
+      const { runId, unitRunId, attempt, waitId, projectId } = target;
+      if (!await this.lockBusinessRun(db, runId)) return;
+      const projectFilter = projectId === undefined ? "" : " AND definition.project_id=?";
+      const action = await db.query<CancellableFaultExternalWait>(cancellableFaultExternalWait + projectFilter)
+        .get(systemId, runId, unitRunId, attempt, ...(projectId === undefined ? [] : [projectId]));
+      if (!action) return;
+      const payload = parseJson(action.payload);
+      const prior = payload.externalWait as FaultExternalWait | undefined;
+      const now = this.timestamp();
+      const wait = cancelFaultExternalWaitRecord(prior, action.inbox_id, waitId, now);
+      if (!wait || wait === prior) return wait;
+      const changed = await db.query("UPDATE action_requests SET payload=?,updated_at=? WHERE id=? AND payload=?")
+        .run(json({ ...payload, externalWait: wait }), now, action.id, action.payload);
+      if (!changed.changes) return;
+      await this.appendEventWith(db, "operator.fault.external_wait_cancelled", { systemId, runId, unitRunId, attempt, waitId, cancelledAt: now });
+      return wait;
     });
   }
 

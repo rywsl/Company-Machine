@@ -18,6 +18,10 @@ const catalog = {
     foremanExecutePlan: "执行计划", foremanStartingPlan: "正在启动…", foremanPlanExecuting: "已发起执行",
     foremanPlanModeError: "无法切换计划模式", foremanPlanExecuteError: "无法执行此计划",
     foremanPlanPending: "待处理", foremanPlanInProgress: "进行中", foremanPlanCompleted: "已完成",
+    faultRecheckDependency: "外部依赖", faultRecheckOwner: "责任方", faultRecheckWakeAt: "最晚唤醒",
+    faultRecheckWoken: "已唤醒", faultRecheckEvidenceChanged: "故障证据变化", faultRecheckEarly: "证据变化时提前检查",
+    faultRecheckCancel: "取消复查", faultRecheckCancelling: "取消中…", faultRecheckCancelled: "已取消复查",
+    faultRecheckChanged: "复查状态已变化，已请求刷新。", faultRecheckCancelError: "无法取消复查",
   },
   "en-US": {
     navDashboard: "Dashboard", navCompose: "Compose", navAssets: "Assets", navLogs: "Logs", navSettings: "Settings",
@@ -36,6 +40,10 @@ const catalog = {
     foremanExecutePlan: "Execute plan", foremanStartingPlan: "Starting…", foremanPlanExecuting: "Execution requested",
     foremanPlanModeError: "Could not change plan mode", foremanPlanExecuteError: "Could not execute this plan",
     foremanPlanPending: "Pending", foremanPlanInProgress: "In progress", foremanPlanCompleted: "Completed",
+    faultRecheckDependency: "External dependency", faultRecheckOwner: "Owner", faultRecheckWakeAt: "Wake-up deadline",
+    faultRecheckWoken: "Woken", faultRecheckEvidenceChanged: "Fault evidence changed", faultRecheckEarly: "Check early if evidence changes",
+    faultRecheckCancel: "Cancel recheck", faultRecheckCancelling: "Cancelling…", faultRecheckCancelled: "Recheck cancelled",
+    faultRecheckChanged: "Recheck status changed. Refresh requested.", faultRecheckCancelError: "Could not cancel the recheck",
   },
 } as const;
 
