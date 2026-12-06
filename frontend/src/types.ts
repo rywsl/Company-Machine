@@ -638,6 +638,15 @@ export interface BusinessBundleTarget {
   label?: string;
 }
 
+export interface BusinessBundleExportSummary {
+  systems: number;
+  units: number;
+  records: number;
+  files: number;
+  redacted: number;
+  omitted: number;
+}
+
 export interface BusinessBundleMember {
   id: string;
   name: string;

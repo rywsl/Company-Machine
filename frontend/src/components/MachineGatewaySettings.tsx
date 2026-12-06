@@ -1,6 +1,7 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useId, useState, type FormEvent } from "react";
 import type { MachineDevelopmentState, MachineScope } from "../../../backend/src/machine-development-types";
 import { api } from "../api";
+import { t, type Locale } from "../i18n";
 
 const settingsPath = "/api/v1/machine-web/settings";
 type MachineGatewayItem = {
@@ -23,11 +24,14 @@ const json = (method: string, payload: unknown) => ({
 
 const errorMessage = (error: unknown) => error instanceof Error ? error.message : "操作未完成";
 
-export function MachineGatewaySettings({ expanded = false }: { expanded?: boolean }) {
+export function MachineGatewaySettings({ locale, expanded = false }: { locale: Locale; expanded?: boolean }) {
+  const sharedPortId = useId();
   const [view, setView] = useState<MachineGatewaySettingsView>();
   const [port, setPort] = useState<string>();
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState("");
+  const sharedPort = port ?? view?.sharedPort ?? "";
+  const disabled = !view || saving;
   const load = async (signal?: AbortSignal) => {
     const result = await api<MachineGatewaySettingsView>(settingsPath, { signal });
     if (!signal?.aborted) setView(result);
@@ -47,7 +51,7 @@ export function MachineGatewaySettings({ expanded = false }: { expanded?: boolea
       await api(settingsPath, json("PATCH", { sharedPort: port === "" ? null : Number(port) }));
       await load();
       setPort(undefined);
-      setMessage("共享端口已保存");
+      setMessage(t(locale, "gatewayPortSaved"));
     } catch (error) {
       setMessage(errorMessage(error));
     } finally {
@@ -55,26 +59,40 @@ export function MachineGatewaySettings({ expanded = false }: { expanded?: boolea
     }
   }
 
+  function stepPort(direction: -1 | 1) {
+    setPort(previous => {
+      const value = Number(previous ?? view?.sharedPort ?? "");
+      return String(Math.max(1, Math.min(65535, Math.trunc(value) + direction)));
+    });
+  }
+
   return (
     <section className="panel shared-settings-card machine-gateway-settings" aria-labelledby="machine-gateway-heading">
       <div className="panel-head">
-        <h2 id="machine-gateway-heading">Machine 应用网关</h2>
+        <h2 id="machine-gateway-heading">{t(locale, "gatewaySettingsTitle")}</h2>
         <button type="button" className="secondary-button" onClick={() => {
           setMessage("");
           void load().catch(error => setMessage(errorMessage(error)));
-        }}>刷新</button>
+        }}>{t(locale, "gatewayRefresh")}</button>
       </div>
       <form className="machine-gateway-listener" onSubmit={save}>
-        <label className="config-field">
-          <span>共享应用端口</span>
-          <input type="number" min={1} max={65535} value={port ?? view?.sharedPort ?? ""} placeholder="未启用"
-            onChange={event => setPort(event.target.value)} disabled={!view || saving} />
-        </label>
-        <button type="submit" className="primary-button" disabled={saving || !view || port === undefined}>保存端口</button>
+        <div className="config-field">
+          <label htmlFor={sharedPortId}>{t(locale, "gatewaySharedPort")}</label>
+          <div className="machine-gateway-port">
+            <input id={sharedPortId} type="number" inputMode="numeric" min={1} max={65535} step={1}
+              value={sharedPort} placeholder={t(locale, "gatewayPortUnset")}
+              onChange={event => setPort(event.target.value)} disabled={disabled} />
+            <button type="button" aria-label={t(locale, "gatewayDecreasePort")} disabled={disabled || Number(sharedPort) <= 1}
+              onClick={() => stepPort(-1)} />
+            <button type="button" aria-label={t(locale, "gatewayIncreasePort")} disabled={disabled || Number(sharedPort) >= 65535}
+              onClick={() => stepPort(1)} />
+          </div>
+        </div>
+        <button type="submit" className="primary-button" disabled={disabled || port === undefined}>{t(locale, "gatewaySavePort")}</button>
       </form>
       {view?.sharedPortError && <div className="field-hint" role="alert">{view.sharedPortError}</div>}
       {message && <div className="field-hint" role="status">{message}</div>}
-      {view && view.items.length === 0 && <p className="settings-help">暂无可配置的 Web Machine</p>}
+      {view && view.items.length === 0 && <p className="settings-help">{t(locale, "gatewayNoMachines")}</p>}
       {view && view.items.length > 0 && <div className="machine-gateway-list">
         {view.items.map((item, index) => <MachineGatewayRow key={item.machineId} item={item}
           refresh={load} expanded={index === 0 && (expanded || view.items.length === 1)} />)}

@@ -1204,10 +1204,15 @@ button:disabled {
   flex-direction: column;
 }
 .factory-compose-page .compose-head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
   flex: 0 0 auto;
+  gap: 12px;
   margin: 0;
   padding: 30px clamp(24px, 4.5vw, 68px) 22px;
 }
+.factory-compose-page .compose-actions { margin-top: 0; }
+.factory-export-note { flex-basis: 100%; }
 .factory-compose-page .compose-body {
   flex: 1;
   height: auto;
@@ -1215,6 +1220,11 @@ button:disabled {
   border-left: 0;
   border-radius: 0;
   box-shadow: none;
+}
+.factory-compose-page .compose-body > .node-detail-panel {
+  position: absolute;
+  inset: 14px 14px 14px auto;
+  max-width: calc(100% - 28px);
 }
 .workarea-compose-page .compose-head {
   padding: 30px clamp(24px, 4.5vw, 68px) 22px;
@@ -3881,6 +3891,55 @@ button:disabled {
   gap: 8px;
 }
 .machine-gateway-listener .config-field { width: min(15rem, 100%); }
+.machine-gateway-port {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) repeat(2, 36px);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg-input);
+}
+.machine-gateway-port:focus-within { border-color: var(--border-focus); }
+.config-field .machine-gateway-port input {
+  min-width: 0;
+  min-height: 34px;
+  appearance: textfield;
+  border: 0;
+  background: transparent;
+  font-variant-numeric: tabular-nums;
+}
+.machine-gateway-port input::-webkit-inner-spin-button,
+.machine-gateway-port input::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+.machine-gateway-port button {
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border-inline-start: 1px solid var(--line);
+  background: var(--bg-surface-strong);
+  color: var(--muted);
+}
+.machine-gateway-port button:last-child { border-radius: 0 7px 7px 0; }
+.machine-gateway-port button:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--blue);
+}
+.machine-gateway-port button:focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: -2px;
+}
+.machine-gateway-port button::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: translateY(-2px) rotate(45deg);
+}
+.machine-gateway-port button:last-child::before {
+  transform: translateY(2px) rotate(225deg);
+}
 .machine-gateway-listener .primary-button,
 .machine-gateway-actions .primary-button { width: auto; margin-top: 0; }
 .machine-gateway-list { margin-top: 18px; }
@@ -4247,6 +4306,10 @@ button:disabled {
     bottom: 10px;
     left: 10px;
     width: auto;
+  }
+  .factory-compose-page .compose-body > .node-detail-panel {
+    inset: 10px;
+    max-width: none;
   }
   .context-drawer {
     top: 12px;
