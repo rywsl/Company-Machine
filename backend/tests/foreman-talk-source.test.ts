@@ -1,0 +1,118 @@
+import { expect, test } from "bun:test";
+import { mkdtempSync } from "node:fs";
+import { rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createAsyncApp } from "../src/async-server";
+import { createApp } from "../src/server";
+import type { TalkMessage } from "../src/models";
+
+for (const mode of ["sync", "async"] as const) {
+  test(`${mode} Foreman talk projects the names of the authorized trigger source in history and SSE`, { timeout: 30_000 }, async () => {
+    const root = mkdtempSync(join(tmpdir(), "mao-talk-trigger-"));
+    const oldScopes = process.env.MAO_AUTH_SCOPES_JSON;
+    const sync = mode === "sync" ? createApp({ storageRoot: root, dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false }) : undefined;
+    const async = mode === "async" ? createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" }, dispatchers: {} }) : undefined;
+    const app = sync ?? async!;
+    try {
+      const store = await app.store;
+      const system = await store.createBusinessSystem({ name: "Production line" });
+      const projects: Array<{ id: string; name: string }> = [];
+      for (const name of ["Shipping", "Billing"]) {
+        projects.push(sync ? sync.store.createIntake({ name, business_system_id: system.id })
+          : await (await async!.store).createProject({ name, businessSystemId: system.id }));
+      }
+      process.env.MAO_AUTH_SCOPES_JSON = JSON.stringify({ reader: { role: "foreman", projects: [projects[1].id] } });
+      for (const [index, project] of projects.entries()) {
+        await store.createBusinessUnit({ id: "named-operator-" + index, name: "Operator for " + project.name,
+          businessSystemId: system.id, projectId: project.id, kind: "operator", status: "ready", metadata: {} });
+      }
+      const run = sync ? sync.store.createBusinessRun(system.id, "test")! : await (await async!.store).createBusinessRun({ businessSystemId: system.id, dispatch: false });
+      const units = await store.listUnitRuns(run.id);
+      const cursor = await store.latestEventSequence();
+      for (const [index, project] of projects.entries()) {
+        const unit = units.find(({ unitId }) => unitId === "named-operator-" + index)!;
+        const input = { runId: run.id, unitRunId: unit.id, unitId: unit.unitId, businessSystemId: system.id, projectId: project.id,
+          kind: mode === "sync" ? "completed" as const : "question" as const, severity: "info" as const,
+          source: "script" as const, summary: "Operator sent an update", refs: [], requiresAction: mode === "async", dedupeKey: unit.id };
+        if (sync) sync.store.enqueueOperatorSignal(input);
+        else await (await async!.store).recordOperatorSignalAndWake(input);
+      }
+      const result = await store.enqueueForemanTalk({ role: "system", body: "Run finished", metadata: {
+        kind: "run_result", run_id: run.id, status: "completed", project_id: projects[1].id, business_system_id: system.id,
+      } });
+      expect(result.message.metadata).not.toHaveProperty("project_name");
+      const get = (path: string) => app.fetch(new Request("http://remote.example" + path, {
+        headers: { authorization: "Bearer reader", accept: "text/event-stream" }, signal: AbortSignal.timeout(8000),
+      }));
+      const expected = [
+        { role: "operator", metadata: { project_name: "Billing", business_system_name: "Production line", unit_name: "Operator for Billing" } },
+        { role: "system", metadata: { project_name: "Billing", business_system_name: "Production line", kind: "run_result" } },
+      ];
+      const sources = (talk: TalkMessage[]) => talk.filter(item => item.role === "operator" || item.role === "system")
+        .sort((a,b) => a.role.localeCompare(b.role));
+      const bootstrap = await get("/api/web/bootstrap");
+      expect(bootstrap.status).toBe(200);
+      expect(sources((await bootstrap.json()).talk)).toMatchObject(expected);
+      const history = await get("/api/web/talk");
+      expect(history.status).toBe(200);
+      const historySources = sources(await history.json());
+      expect(historySources).toMatchObject(expected);
+
+      const stream = await get(`/api/${mode === "sync" ? "v1" : "async"}/events?cursor=${cursor}&event_type=talk.message.created`);
+      expect(stream.status).toBe(200);
+      const reader = stream.body!.getReader();
+      try {
+        const decoder = new TextDecoder();
+        let received = "";
+        const events: TalkMessage[] = [];
+        while (events.length < expected.length) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          received += decoder.decode(value, { stream: true });
+          for (let end = received.indexOf("\n\n"); end >= 0; end = received.indexOf("\n\n")) {
+            const line = received.slice(0, end).split("\n").find(row => row.startsWith("data: "));
+            received = received.slice(end + 2);
+            if (line) events.push(JSON.parse(line.slice(6)));
+          }
+        }
+        expect(events).toMatchObject(expected);
+      } finally { await reader.cancel(); }
+
+      const oldSource = historySources[0];
+      const inboxId = String(oldSource.metadata.inbox_id);
+      const makeOld = store.db.query("UPDATE business_talk_messages SET created_at=? WHERE id=?");
+      await makeOld.run("2000-01-01T00:00:00.000Z", oldSource.id);
+      await makeOld.run("2000-01-01T00:00:00.000Z", result.message.id);
+      const recentRows = Array.from({ length: 80 }, (_, index) => [
+        "recent-chat-" + index, "user", "Recent discussion " + index,
+        JSON.stringify({ business_system_id: system.id, project_id: projects[1].id }), "2020-01-01T00:00:00.000Z",
+      ]);
+      await store.db.query(`INSERT INTO business_talk_messages(id,role,body,metadata,created_at)
+        VALUES ${recentRows.map(() => "(?,?,?,?,?)").join(",")}`).run(...recentRows.flat());
+      if (sync) {
+        sync.store.claimForemanMessage(inboxId, "fixture-claim");
+        sync.store.finishForemanTurn(inboxId, { claimToken: "fixture-claim", businessStatus: "applied",
+          reply: { body: "Reply to the old signal", metadata: {} } });
+      } else await (await async!.store).replyForemanMessage(inboxId, "Reply to the old signal");
+
+      const window: TalkMessage[] = await (await get("/api/web/talk")).json();
+      expect(window.some(message => message.id === oldSource.id)).toBe(false);
+      expect(window.some(message => message.body === "Reply to the old signal")).toBe(true);
+      const restored = await (await get("/api/web/bootstrap")).json() as {
+        talk: TalkMessage[]; foremanTurns: Array<{ id: string; messageId: string; status: string }>;
+      };
+      expect(restored.talk.filter(message => message.id === oldSource.id)).toEqual([
+        { ...oldSource, createdAt: "2000-01-01T00:00:00.000Z" },
+      ]);
+      expect(restored.talk.some(message => message.id === result.message.id)).toBe(false);
+      expect(restored.foremanTurns.find(turn => turn.id === inboxId))
+        .toMatchObject({ messageId: oldSource.id, status: "done", businessStatus: "applied", cancellable: false });
+    } finally {
+      await app.shutdown();
+      if (oldScopes === undefined) delete process.env.MAO_AUTH_SCOPES_JSON;
+      else process.env.MAO_AUTH_SCOPES_JSON = oldScopes;
+      await rm(root, { recursive: true, force: true, maxRetries: 5 });
+    }
+  });
+}

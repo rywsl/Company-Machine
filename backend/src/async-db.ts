@@ -2799,6 +2799,13 @@ export class AsyncBusinessStore {
     return rows.map((row) => this.envelopeFromRow(row));
   }
 
+  async listForemanTurns(messageIds: readonly string[]): Promise<ForemanEnvelope[]> {
+    if (!messageIds.length) return [];
+    const ids = buildInClause(messageIds);
+    const rows = await this.db.query(`SELECT * FROM foreman_outbox WHERE message_id IN (${ids.sql}) ORDER BY queue_seq,id`).all(...ids.params);
+    return rows.map(row => this.envelopeFromRow(row));
+  }
+
   async listQueuedForemanMessageIds(): Promise<string[]> {
     const rows = await this.db.query<{ id: string }>("SELECT id FROM foreman_outbox WHERE status='queued' ORDER BY queue_seq,id").all();
     return rows.map(({ id }) => id);
