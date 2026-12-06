@@ -12,7 +12,7 @@ type EventStreamOptions = {
   after: (cursor: number, limit: number) => Event[] | Promise<Event[]>;
   subscribe: (wake: () => void) => () => void;
   visible: (event: Event) => boolean | Promise<boolean>;
-  project?: (data: Record<string, unknown>) => unknown;
+  project?: (data: Record<string, unknown>) => unknown | Promise<unknown>;
 };
 
 export function eventStreamResponse({ cursor, clock, signal, after, subscribe, visible, project }: EventStreamOptions): Response {
@@ -84,7 +84,9 @@ export function eventStreamResponse({ cursor, clock, signal, after, subscribe, v
           if (!allowed) continue;
           const payload = event.data && typeof event.data === "object" ? event.data : { value: event.data };
           const data = { ...payload, type: event.type };
-          controller.enqueue(encoder.encode(`id: ${sequence}\nevent: mao.event\ndata: ${JSON.stringify(project ? project(data) : data)}\n\n`));
+          const projected = project ? await project(data) : data;
+          if (closed) return;
+          controller.enqueue(encoder.encode(`id: ${sequence}\nevent: mao.event\ndata: ${JSON.stringify(projected)}\n\n`));
           lastWrite = clock.monotonic();
           return;
         }

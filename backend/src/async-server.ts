@@ -19,6 +19,7 @@ import { factoryLinkEdges, factoryLinkListing, factoryLinkResponse, isFactoryLin
 import { countRunningFactoryWorkstations, factoryWorkareaCounts, factoryWorkareaCountsQuery, type FactoryWorkareaCountRow } from "./factory-workarea-counts";
 import { BusinessRunParameterError, businessRunParameters } from "./business-run-parameters";
 import { eventStreamResponse } from "./event-stream";
+import { projectForemanTalkEvent, projectForemanTalkSources, restoreForemanTalkSources } from "./foreman-talk-source";
 import { readBusinessGraphInputChanges } from "./business-graph-shadow";
 import { executeOfflineGraphPlan, readGraphShadowCases, readGraphShadowProviderApproval } from "./business-graph-harness-shadow";
 import { createAsyncStorageProviders, closeAsyncStorage, type AsyncStorageFactoryOptions } from "./storage-factory";
@@ -925,7 +926,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       }
       const visibleTalk = async (message: { metadata: Record<string, unknown> }) => {
         const projectId = typeof message.metadata.project_id === "string" ? message.metadata.project_id : undefined;
-        const systemId = typeof message.metadata.business_system_id === "string" ? message.metadata.business_system_id : undefined;
+        const systemId = typeof message.metadata.business_system_id === "string" ? message.metadata.business_system_id
+          : webSystemFilter && projectId ? (await business.getProject(projectId))?.businessSystemId : undefined;
         if (!matchesWebScope(systemId, projectId)) return false;
         if (!principal?.scoped || principal.role === "admin") return true;
         return projectId ? visibleAsyncProject(projectId) : Boolean(systemId && hasWholeSystemScope(systemId));
@@ -1198,9 +1200,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const systems = allSystems.filter((system) => !webSystemFilter || system.id === webSystemFilter);
         const selectedProjects = (await business.listProjects()).filter((project) => matchesWebScope(project.businessSystemId, project.id));
         const visibleProjectIds = new Set((await Promise.all(selectedProjects.map(async (project) => await visibleAsyncProject(project.id) ? project.id : undefined))).filter((value): value is string => Boolean(value)));
-        const [assets, talk, events, signals, profiles, secrets, inbox, humanActionCards, runGroups] = await Promise.all([
+        const [assets, recentTalk, events, signals, profiles, secrets, inbox, humanActionCards, runGroups] = await Promise.all([
           Promise.all(systems.map((system) => business.listBusinessSystemArtifacts(system.id))).then((groups) => groups.flatMap((items, index) => items.filter((item) => visibleProjectIds.has(item.projectId)).map((item) => assetView(item, systems[index].id)))),
-          business.listTalkMessages(80).then(async (items) => (await Promise.all(items.map(async (item) => await visibleTalk(item) ? item : undefined))).filter((item): item is NonNullable<typeof item> => Boolean(item))),
+          business.listTalkMessages(80).then(async (items) => (await Promise.all(items.map(async (item) => await visibleTalk(item) ? item : undefined)))
+            .filter((item): item is NonNullable<typeof item> => Boolean(item))),
           eventPage(100),
           business.listOperatorSignals().then((items) => items.filter((item) => matchesWebScope(item.businessSystemId, item.projectId)
             && (hasWholeSystemScope(String(item.businessSystemId)) || typeof item.projectId === "string" && visibleProjectIds.has(item.projectId)))),
@@ -1217,7 +1220,13 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         ]);
         const projectedProfiles = await Promise.all(profiles.map((profile) => projectAsyncHarnessProfile(profile, business, (ref) => storage.secret.get(ref))));
         const foremanProfile = projectedProfiles.find((profile) => profile.role === "foreman");
-        const projectedInbox = inbox.map((item) => ({ ...item, cancellable: item.status === "queued" || item.status === "claimed" }));
+        const completeTalk = await restoreForemanTalkSources(business.db, recentTalk, visibleTalk);
+        const [talk, turns] = await Promise.all([
+          projectForemanTalkSources(business.db, completeTalk),
+          business.listForemanTurns(completeTalk.map(({ id }) => id)),
+        ]);
+        const projectedInbox = [...new Map([...inbox, ...turns].map(item => [item.id, item])).values()]
+          .map(item => ({ ...item, cancellable: item.status === "queued" || item.status === "claimed" }));
         const allowedSystems = new Set(allSystems.map((system) => system.id));
         const factory = (await graphFor(undefined, allowedSystems)) ?? { scope: "factory", id: "factory", title: "Factory", nodes: [], edges: [] };
         const [improvements, revisions, controls, providerHealth] = await Promise.all([
@@ -1319,7 +1328,9 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       }
       if (url.pathname === "/api/web/talk" && method === "GET") {
         const messages = await business.listTalkMessages(listLimit(url.searchParams.get("limit"), 80));
-        return response((await Promise.all(messages.map(async (item) => await visibleTalk(item) ? item : undefined))).filter(Boolean));
+        const visibleMessages = (await Promise.all(messages.map(async (item) => await visibleTalk(item) ? item : undefined)))
+          .filter((item): item is NonNullable<typeof item> => Boolean(item));
+        return response(await projectForemanTalkSources(business.db, visibleMessages));
       }
       if (url.pathname === "/api/web/talk" && method === "POST") {
         const denied = roleDenied("foreman", "operator");
@@ -2814,6 +2825,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           after: (sequence, limit) => business.eventsAfter(sequence, limit),
           subscribe: (wake) => business.onEvent(wake),
           visible: (event) => (!typeFilter.size || typeFilter.has(event.type)) && visibleEvent(event),
+          project: (data) => projectForemanTalkEvent(business.db, data),
         });
       }
       if (url.pathname === "/api/async/events" && method === "GET") {

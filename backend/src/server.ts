@@ -12,6 +12,7 @@ import { handleMachineWebApi, machineWebApiPath, managementActor } from "./machi
 import { readRunWorkLog, workLogBefore } from "./run-work-log";
 import { EventBus } from "./event-bus";
 import { eventStreamResponse } from "./event-stream";
+import { projectForemanTalkEvent, projectForemanTalkSources, restoreForemanTalkSources } from "./foreman-talk-source";
 import { BUSINESS_RECORD_SCHEMA, SqliteStore, type AssetCursor } from "./db";
 import { factoryLinkEdges, factoryLinkListing, factoryLinkResponse, isFactoryLinkEvent, parseFactoryLink } from "./factory-links";
 import { countRunningFactoryWorkstations, factoryWorkareaCounts, factoryWorkareaCountsQuery, unitActivityChangedEvent, type FactoryWorkareaCountRow } from "./factory-workarea-counts";
@@ -213,6 +214,16 @@ function webReadScope(url: URL, principal: AuthPrincipal | undefined, store: Sql
   return { systemId: systemId ?? project?.businessSystemId, projectId };
 }
 
+function talkMetadataVisible(store: SqliteStore, metadata: Record<string, unknown>, principal: AuthPrincipal | undefined,
+  systems: Set<string> | undefined, filter: WebReadScope) {
+  const projectId = typeof metadata.project_id === "string" ? metadata.project_id : undefined;
+  const systemId = typeof metadata.business_system_id === "string" ? metadata.business_system_id : projectId ? store.getProject(projectId)?.businessSystemId : undefined;
+  if ((filter.projectId && projectId !== filter.projectId) || (filter.systemId && systemId !== filter.systemId)) return false;
+  if (!systems) return true;
+  if (projectId && principal) return canAccessProject(principal, store, projectId);
+  return Boolean(systemId && systems.has(systemId) && principal && canAccessSystem(principal, systemId));
+}
+
 function scopedTalkMessages(store: SqliteStore, limit: number, principal: AuthPrincipal | undefined, systems: Set<string> | undefined, filter: WebReadScope = {}) {
   // A scoped bootstrap only needs the latest conversation window. Reading the
   // complete talk table here made opening a busy workarea scale with the full
@@ -226,12 +237,7 @@ function scopedTalkMessages(store: SqliteStore, limit: number, principal: AuthPr
     const inboxId = message.role === "foreman" ? own.inbox_id ?? own.turn_id : undefined;
     const envelope = typeof inboxId === "string" ? store.getForemanMessage(inboxId) : undefined;
     const metadata = envelope ? { ...store.talkMessageMetadata(envelope.messageId), ...own } : own;
-    const projectId = typeof metadata.project_id === "string" ? metadata.project_id : undefined;
-    const systemId = typeof metadata.business_system_id === "string" ? metadata.business_system_id : projectId ? store.getProject(projectId)?.businessSystemId : undefined;
-    if ((filter.projectId && projectId !== filter.projectId) || (filter.systemId && systemId !== filter.systemId)) return false;
-    if (!systems) return true;
-    if (projectId && principal) return canAccessProject(principal, store, projectId);
-    return Boolean(systemId && systems.has(systemId) && principal && canAccessSystem(principal, systemId));
+    return talkMetadataVisible(store, metadata, principal, systems, filter);
   }).slice(-limit);
 }
 
@@ -2677,7 +2683,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const limit = Number.isFinite(requested) ? Math.max(1, Math.min(1000, Math.trunc(requested))) : 80;
       const filter = webReadScope(url, principal, store);
       if (filter instanceof Response) return filter;
-      return response(scopedTalkMessages(store, limit, principal, visibleBusinessSystemIds(principal, store), filter));
+      const talk = scopedTalkMessages(store, limit, principal, visibleBusinessSystemIds(principal, store), filter);
+      return response(await projectForemanTalkSources(store.db, talk));
     }
     if (url.pathname === "/api/web/logs" && request.method === "GET") {
       const requested = Number(url.searchParams.get("limit") ?? 100);
@@ -3218,7 +3225,10 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         ? scopedFactoryGraph(businessFactoryGraphProjection(store, principal, filter.projectId), scopedFactory)
         : systems ? scopedFactoryGraph(businessFactoryGraphProjection(store, principal), systems) : await factoryGraphProjection(store, storageRoot);
       const foremanProfile = store.listHarnessProfiles().find((profile) => profile.role === "foreman");
-      const talk = scopedTalkMessages(store, 80, principal, systems, filter);
+      const recentTalk = scopedTalkMessages(store, 80, principal, systems, filter);
+      const completeTalk = await restoreForemanTalkSources(store.db, recentTalk,
+        ({ metadata }) => talkMetadataVisible(store, metadata, principal, systems, filter));
+      const talk = await projectForemanTalkSources(store.db, completeTalk);
       const foremanTurns = store.listForemanTurns(talk.map(({ id }) => id)).map((turn) => foreman.turnState(turn));
       const turnIds = new Set(foremanTurns.map(({ id }) => id));
       const scopedPage = projects && limit !== undefined ? scopedAssetPage(store, limit, undefined, projects) : undefined;
@@ -3294,7 +3304,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         visible: (event) => (!typeFilter.size || typeFilter.has(event.type))
           && (event.type.startsWith("harness.profile.") || eventInWebScope(store, event, filter))
           && (!principal || scopedEventVisible(principal, store, event)),
-        project: portableValue,
+        project: async (data) => portableValue(await projectForemanTalkEvent(store.db, data)),
       });
     }
     if (request.method === "GET" && !url.pathname.startsWith("/api/")) return webStaticResponse(url.pathname);
@@ -4237,6 +4247,9 @@ function scopedEventVisible(principal: AuthPrincipal, store: SqliteStore, event:
     return Boolean(envelope && talkEnvelopeVisible(principal, store, envelope));
   }
   const messageMetadata = data.metadata && typeof data.metadata === "object" && !Array.isArray(data.metadata) ? data.metadata as Record<string, unknown> : {};
+  if (event.type === "talk.message.created" && typeof messageMetadata.project_id === "string") {
+    return canAccessProject(principal, store, messageMetadata.project_id);
+  }
   const systemId = ["businessSystemId", "business_system_id", "systemId", "system_id"].find((key) => typeof data[key] === "string") as string | undefined;
   const projectId = ["projectId", "project_id"].find((key) => typeof data[key] === "string") as string | undefined;
   const scopedSystemId = systemId ?? (typeof messageMetadata.business_system_id === "string" ? messageMetadata.business_system_id : undefined);
