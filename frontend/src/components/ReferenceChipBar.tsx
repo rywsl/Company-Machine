@@ -1,4 +1,5 @@
-import type { ReactElement } from "react";
+import { useId, useLayoutEffect, useRef, useState, type ReactElement } from "react";
+import { createPortal } from "react-dom";
 import type { ContextReference } from "../types";
 
 export function AskForemanButton({
@@ -16,20 +17,60 @@ export function AskForemanButton({
 }): ReactElement {
   const visibleLabel = label.replace(/^@\s*/, "");
   const accessibleLabel = title ?? `引用「${reference.label}」向厂长提要求`;
-  return (
-    <button
-      type="button"
-      className={`ask-foreman-btn ${compact ? "is-compact" : ""}`}
-      title={accessibleLabel}
-      aria-label={accessibleLabel}
-      onClick={(event) => {
+  const hintId = useId();
+  const [anchor, setAnchor] = useState<HTMLButtonElement | null>(null);
+  const hint = useRef<HTMLSpanElement>(null);
+  useLayoutEffect(() => {
+    const bubble = hint.current;
+    if (!anchor || !bubble) return;
+    const position = () => {
+      const bounds = anchor.getBoundingClientRect();
+      const center = bounds.left + bounds.width / 2;
+      const left = Math.max(8, Math.min(center - bubble.offsetWidth / 2, document.documentElement.clientWidth - bubble.offsetWidth - 8));
+      const above = bounds.top >= bubble.offsetHeight + 16;
+      bubble.style.left = left + "px";
+      bubble.style.top = (above ? bounds.top - bubble.offsetHeight - 7 : bounds.bottom + 7) + "px";
+      bubble.dataset.side = above ? "above" : "below";
+      bubble.style.setProperty("--hint-arrow", Math.max(9, Math.min(center - left, bubble.offsetWidth - 9)) + "px");
+    };
+    const dismiss = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
         event.stopPropagation();
-        onAsk(reference);
-      }}
-    >
-      <span className="ask-foreman-at">@</span>
-      {!compact && <span>{visibleLabel}</span>}
-    </button>
+        setAnchor(null);
+      }
+    };
+    position();
+    window.addEventListener("scroll", position, true);
+    window.addEventListener("resize", position);
+    document.addEventListener("keydown", dismiss, true);
+    return () => {
+      window.removeEventListener("scroll", position, true);
+      window.removeEventListener("resize", position);
+      document.removeEventListener("keydown", dismiss, true);
+    };
+  }, [anchor, accessibleLabel]);
+  return (
+    <>
+      <button
+        type="button"
+        className={`ask-foreman-btn ${compact ? "is-compact" : ""}`}
+        aria-label={accessibleLabel}
+        aria-labelledby={anchor ? hintId : undefined}
+        onPointerEnter={event => { if (event.pointerType !== "touch") setAnchor(event.currentTarget); }}
+        onPointerLeave={event => { if (!event.currentTarget.matches(":focus-visible")) setAnchor(null); }}
+        onFocus={event => { if (event.currentTarget.matches(":focus-visible")) setAnchor(event.currentTarget); }}
+        onBlur={() => setAnchor(null)}
+        onClick={event => {
+          event.stopPropagation();
+          setAnchor(null);
+          onAsk(reference);
+        }}
+      >
+        <span className="ask-foreman-at">@</span>
+        {!compact && <span>{visibleLabel}</span>}
+      </button>
+      {anchor && createPortal(<span ref={hint} id={hintId} role="tooltip" className="reference-hint">{accessibleLabel}</span>, document.body)}
+    </>
   );
 }
 

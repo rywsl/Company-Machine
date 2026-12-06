@@ -22,6 +22,7 @@ import type { WebScope } from "../api";
 import { CancelledForemanSessions } from "./CancelledForemanSessions";
 import { t } from "../i18n";
 import { ForemanPlanCard, ForemanPlanIcon } from "./ForemanPlanCard";
+import { ForemanTrace, timelineClock, type ForemanTraceDetail, type ForemanTraceItem } from "./ForemanTrace";
 import { foremanPlanMarkdown } from "../../../backend/src/foreman-plan-markdown";
 
 const foremanTurnStatus: Record<ForemanTurn["status"], { rank: number; label: string }> = {
@@ -80,20 +81,17 @@ function talkMessageKey(message: TalkMessage, index: number): string {
   return message.id ?? `${message.role}:${message.createdAt ?? message.at ?? index}:${index}`;
 }
 
-export interface ForemanTimelineItem {
+type ForemanTimelineItem = ForemanTraceItem | {
   id: string;
-  kind: "output" | "tool" | "mailbox";
+  kind: "output";
   body?: string;
   title: string;
   status: string;
   at?: string;
-  completedAt?: string;
-  callId?: string;
-}
+};
 
 function collectForemanTimeline(logs: EventRecord[]): Map<string, ForemanTimelineItem[]> {
   const byInbox = new Map<string, ForemanTimelineItem[]>();
-  const pendingTools = new Map<string, { key: string; item: ForemanTimelineItem }>();
   for (const log of logs) {
     const data = log.data ?? {};
     const inboxId = typeof data.inboxId === "string" ? data.inboxId : typeof data.inbox_id === "string" ? data.inbox_id : undefined;
@@ -109,6 +107,7 @@ function collectForemanTimeline(logs: EventRecord[]): Map<string, ForemanTimelin
       byInbox.set(inboxId, list);
       continue;
     }
+    const detail = data.detail && typeof data.detail === "object" && !Array.isArray(data.detail) ? data.detail as ForemanTraceDetail : undefined;
     if (log.kind === "foreman.mailbox.op") {
       const op = typeof data.op === "string" ? data.op : "mailbox.op";
       const target = typeof data.target === "string" && data.target ? ` (${data.target})` : "";
@@ -118,7 +117,10 @@ function collectForemanTimeline(logs: EventRecord[]): Map<string, ForemanTimelin
         title: `邮箱操作: ${op}${target}`,
         status: data.ok === false ? String(data.code ?? "失败")
           : ({ read: "已查询", written: "已写入", blocked: "仍阻塞", pending: "已受理" }[String(data.effect)] ?? "已返回"),
-        at: log.at,
+        at: typeof data.startedAt === "string" ? data.startedAt : undefined,
+        completedAt: typeof data.completedAt === "string" ? data.completedAt : log.at,
+        detail,
+        failed: data.ok === false,
       });
       byInbox.set(inboxId, list);
       continue;
@@ -126,46 +128,28 @@ function collectForemanTimeline(logs: EventRecord[]): Map<string, ForemanTimelin
     if (log.kind !== "foreman.session.tool.started" && log.kind !== "foreman.session.tool.finished") continue;
     const toolName = typeof data.toolName === "string" && data.toolName ? data.toolName : "Harness Tool";
     const callId = typeof data.toolCallId === "string" ? data.toolCallId : typeof data.callId === "string" ? data.callId : undefined;
-    const toolKey = `${inboxId}:${callId ?? `工具调用: ${toolName}`}`;
-    if (log.kind === "foreman.session.tool.started") {
-      const item: ForemanTimelineItem = {
-        id: log.id,
-        kind: "tool",
-        title: `工具调用: ${toolName}`,
-        status: "执行中",
-        at: log.at,
-        callId,
+    const title = `工具调用: ${toolName}`;
+    const finished = log.kind === "foreman.session.tool.finished";
+    const status = finished ? String(data.toolStatus ?? "已完成") : "执行中";
+    const failed = status === "failed" || status === "denied";
+    const pending = list.find((item): item is ForemanTraceItem =>
+      item.kind === "tool" && item.status === "执行中" &&
+      (callId && item.callId ? callId === item.callId : finished && title === item.title));
+    if (pending) {
+      if (detail) pending.detail = {
+        ...pending.detail,
+        ...detail,
+        truncated: pending.detail?.truncated || detail.truncated,
       };
-      pendingTools.set(toolKey, { key: toolKey, item });
-      list.push(item);
-      byInbox.set(inboxId, list);
-      continue;
-    }
-    let match = pendingTools.get(toolKey);
-    if (!match) {
-      for (const candidate of pendingTools.values()) {
-        if ((!callId || !candidate.item.callId) && candidate.key.startsWith(`${inboxId}:`) && candidate.item.title === `工具调用: ${toolName}`) {
-          match = candidate;
-          break;
-        }
-      }
-    }
-    if (match) {
-      match.item.status = String(data.toolStatus ?? "已完成");
-      match.item.completedAt = log.at;
-      pendingTools.delete(match.key);
-    } else {
-      list.push({ id: log.id, kind: "tool", title: `工具调用: ${toolName}`, status: String(data.toolStatus ?? "已完成"), at: log.at, callId });
-    }
+      if (finished) Object.assign(pending, { status, completedAt: log.at, failed });
+    } else list.push({
+      id: log.id, kind: "tool", title, status, callId, detail, failed,
+      at: finished ? undefined : log.at,
+      completedAt: finished ? log.at : undefined,
+    });
     byInbox.set(inboxId, list);
   }
   return byInbox;
-}
-
-function timelineClock(at?: string): string | undefined {
-  if (!at) return undefined;
-  const date = new Date(at);
-  return Number.isNaN(date.getTime()) ? undefined : date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
 
 function linkedRun(source?: TalkMessage) {
@@ -921,22 +905,7 @@ export function ForemanCopilotDock({
                               <details className="foreman-timeline-traces" key={event.id} open={Boolean(inboxId && inboxId === respondingInboxId)}>
                                 <summary>{label} · {group.length} 项</summary>
                                 <div className="foreman-timeline-trace-items">
-                                  {group.map((trace) => {
-                                    const start = timelineClock(trace.at);
-                                    const end = timelineClock(trace.completedAt);
-                                    return (
-                                      <div className={`foreman-timeline-event foreman-timeline-${trace.kind}`} key={trace.id}>
-                                        <span className="trace-badge">{trace.kind === "mailbox" ? "MAILBOX" : "TOOL"}</span>
-                                        <span className="trace-title">{trace.title}</span>
-                                        <strong className="trace-status">{trace.status}</strong>
-                                        {(start || end) && (
-                                          <small className="foreman-timeline-time">
-                                            {[start && `开始 ${start}`, end && `完成 ${end}`].filter(Boolean).join(" · ")}
-                                          </small>
-                                        )}
-                                      </div>
-                                    );
-                                  })}
+                                  {group.map((trace) => trace.kind !== "output" && <ForemanTrace trace={trace} key={trace.id} />)}
                                 </div>
                               </details>
                             );

@@ -10,6 +10,8 @@
 
 取消任务时，队列在原处显示结果。等待读回期间保留已有列表，其他设置卡片保持位置并保留正在编辑的值。
 
+「设置 → 运行参数 → 厂长会话维护」默认收起。「下次使用新会话」清除本机已保存的 Harness 续接标识，保留 MAO 聊天记录。展开维护项只显示说明与操作按钮。
+
 「设置 → Machine 应用网关」先选择端口映射或路径映射，再显示各 Web Machine 对应的有效入口。端口视图配置每个应用的独立端口，路径视图配置共享监听及各应用的子路径和挂载位置。切换视图保留未提交的编辑，提交只更改所选映射及明确编辑的公共属性。
 
 M18 提供一个面向本地部署的独立 Web App。默认模式下用户打开本地地址后直接进入看板，不经过登录、账号、租户或多用户流程。平台部署可以通过 API Bearer scope 开启受保护的业务系统和项目范围控制。Web App 是现有控制面的用户交互入口，浏览器中的工厂和生产单元是执行图的聚合视图。
@@ -54,7 +56,7 @@ M18 的正式实现依赖 M17 阶段门通过。纯 UI demo 用于交互确认�
 
 侧边栏默认完全离屏。收起后保留一个可发现、可拖动的 `MAO` 悬浮按钮。按钮释放在窗口左半区时侧边栏从左侧滑入，释放在窗口右半区时从右侧滑入。按钮的垂直位置和停靠侧属于本地交互偏好。
 
-Foreman 对话不属于侧边栏栏目。右上角的机器人头按钮唤起 Foreman，浏览器工作台按钮与它之间留出两个图标的位置。对话在编排页面以右侧约 48% 宽度的面板出现，其他页面使用同一套模态面板。Foreman 对话开关与侧边栏开关相互独立。
+Foreman 对话不属于侧边栏栏目。右上角的机器人头按钮唤起 Foreman，浏览器工作台按钮与它之间留出两个图标的位置。页面滚动离开顶部后，全局按钮所在行显示不透明底色，遮挡滚过的页面内容，返回顶部后恢复透明。对话在编排页面以右侧约 48% 宽度的面板出现，其他页面使用同一套模态面板。Foreman 对话开关与侧边栏开关相互独立。
 
 ### 3.3 编排上下文接口
 
@@ -138,6 +140,8 @@ Machine 是否承担 sink 或交付语义由 Foreman 和项目配置根据现有
 工厂画布上的业务生产单元卡片显示关联项目数和运行中工位数。关联项目数统计已登记到该生产单元的可见项目。运行中工位数统计执行状态为 `running` 的 Operator 或 Machine，同一工位同时处理多次运行时计为一个。工位开始执行、进入等待或结束后，已打开的页面更新计数。闲置生产单元显示零个运行中工位。
 
 看板的「当前运行」汇总工厂画布上可见生产单元的运行中工位数。点击该卡片进入工厂编排并选中「运行中」。工厂编排提供「全部」「运行中」「未运行」三个筛选状态，按每个生产单元是否有运行中工位筛选，并显示筛选结果中可见生产单元之间的连线。
+
+需要规划产线时，从厂长对话切换到计划模式。
 
 厂长连接的生产单元之间显示从上游指向下游的箭头，表示上游成功完成后可启动下游。画布从服务端读取持久化的连线，两端都在当前可见范围内才展示。连接或断开后，已打开的画布通过事件刷新，重新打开时仍展示当前拓扑。
 
@@ -452,13 +456,14 @@ Intake 会为每个项目建立一个 Operator 单元和一个 Machine 单元。
 容器运行时默认采用 Podman。设置 `MAO_CONTAINER_RUNTIME=kiri` 或通过平台热配置切换为 `kiri` 后，Linux 通过 `/run/kiri/docker.sock` 或自动发现的 headless Kiri 私有套接字与官方服务通信。Windows 上 Kiri 使用自己的 WSL 后端。沙箱保持非 root、只读根文件系统、能力降级、资源限制和无宿主套接字约束。
 
 - `GET /api/v1/platform/settings` 与 `PATCH /api/v1/platform/settings` 提供零重启的平台底座热配置，持久化于 `platform_kv` 并立即刷新内存活动覆盖，覆盖容器运行时选择（`podman`/`kiri`）、Podman/Docker 可执行路径、Kiri 套接字与传输模式、出网代理镜像、全局出网域名白名单、按需安装 ACP 适配器的 NPM Registry 以及各官方 Harness 的启用状态。新环境默认仅 Codex 启用。设置页按 Harness 保存本机或容器的位置以及启用开关。选择位置会更新现有角色配置。容器镜像在后台准备，下载暂时失败后由恢复流程重试。厂长可通过邮箱操作 `platform.settings.get`、`platform.settings.patch` 与 `platform.harness.configure` 协助用户热调整配置。
-- `POST /api/v1/harnesses/credentials` 支持直接将官方 Harness API Key 加密写入本地保险箱并保存或更新对应 Harness profile，无需依赖重启或外部环境变量。`POST /api/v1/harnesses/credential-prompts` 与厂长邮箱操作 `platform.credential.prompt` 可生成类型为 `harness_credential` 的被动结构化 `HumanActionCard`，用户在对话内直接填入密钥并确认后，控制面自动写入保险箱并恢复排队的厂长或工位任务。`POST /api/v1/harnesses/<runtime>/install-adapter` 支持按需安装官方 ACP 适配器，`POST /api/v1/foreman/sessions/reset` 支持清空失效的厂长恢复会话。支持恢复的 Foreman 默认跨轮次复用同一官方会话，可信容器会持久化 Harness 的 HOME 与工作区；用户点击“新建会话”后才清除恢复游标并开始新的官方会话。
+- `POST /api/v1/harnesses/credentials` 支持直接将官方 Harness API Key 加密写入本地保险箱并保存或更新对应 Harness profile，无需依赖重启或外部环境变量。`POST /api/v1/harnesses/credential-prompts` 与厂长邮箱操作 `platform.credential.prompt` 可生成类型为 `harness_credential` 的被动结构化 `HumanActionCard`，用户在对话内直接填入密钥并确认后，控制面自动写入保险箱并恢复排队的厂长或工位任务。`POST /api/v1/harnesses/<runtime>/install-adapter` 支持按需安装官方 ACP 适配器，`POST /api/v1/foreman/sessions/reset` 支持清空失效的厂长恢复会话。支持恢复的 Foreman 默认跨轮次复用同一官方会话，可信容器会持久化 Harness 的 HOME 与工作区；对话里的「新建会话」与设置中的「下次使用新会话」都清除本机续接标识，下次对话时启动新的官方会话。
 - `GET /api/v1/constitution` 分别返回已生效的宪法和草案。真人管理员通过 `PUT /api/v1/constitution/drafts` 发起自然语言草案。Foreman 只在该草案的关联轮次保存编译结果，并在静态校验通过后提交签批卡。真人管理员可用 `PUT /api/v1/constitution` 或 `POST /api/v1/constitution/proposals` 将 MRL 提交为待签批提案。
 - 真人管理员使用已配置的管理凭据发起和领取。宿主管理员核对提案卡的候选源码和摘要后，用独立持有的 Ed25519 私钥签批。宿主账本依次记录签名、生效源码和版本，静态校验与当前基线校验通过后追加生效记录。控制面验证签名链并在事务内保存签批回执和事件。重复提交同一签批返回原回执。旧版数据库中的宪法记录保留供人工复核。普通用户界面展示草案和编译结果。`POST /api/v1/mrl/evaluate` 保留为受权限控制的技术诊断接口。
 - 部署时将 `tools/constitution-authority.ts` 及其依赖安装在独立的宿主管理位置，在该位置运行 `bun tools/constitution-authority.ts init ABSOLUTE_AUTHORITY_DIR PUBLIC_KEY_PEM` 初始化账本，并给服务配置 `MAO_CONSTITUTION_AUTHORITY_DIR`。管理端从待签批回复导出其中的 `card` JSON，宿主管理员用 `bun tools/constitution-authority.ts approve ABSOLUTE_AUTHORITY_DIR PRIVATE_KEY_PEM CARD_JSON` 签批。签批成功后管理端可完成卡片。账本目录对服务进程只读。密钥和账本位于厂长工作区、可发布目录和工厂备份路径之外。
 - 备份或恢复拒绝覆盖账本目录。宿主维护前用 `bun tools/constitution-authority.ts status ABSOLUTE_AUTHORITY_DIR` 记录当前版本，恢复后以 `status ABSOLUTE_AUTHORITY_DIR MIN_VERSION` 验证版本下限。服务环境可通过 `MAO_CONSTITUTION_AUTHORITY_MIN_VERSION` 固定恢复点。
 - 已配置的工厂以宿主宪法校验新 Registry 运行和治理变更。新运行的冻结快照记录实际使用的宪法及签署版本。旧运行继续通过其已绑定的快照读取原始规则。Git Registry 回滚只调整 Registry 指针，后续运行采用当前宿主账本版本。
-- `POST /api/web/talk` 支持附带结构化实体引用数组 `references`（如生产单元、Operator、Machine、运行、日志或底层设置项），控制面将其存入消息元数据并注入厂长提示词上下文。厂长执行过程中的 ACP/CLI 工具调用（`foreman.session.tool.started`、`foreman.session.tool.finished`）与控制面邮箱操作（`foreman.mailbox.op`）均持久化工具名、操作名与状态，前端在厂长回复下方默认折叠摘要、按需展开真实调用轨迹。
+- `POST /api/web/talk` 支持附带结构化实体引用数组 `references`（如生产单元、Operator、Machine、运行、日志或底层设置项），控制面将其存入消息元数据并注入厂长提示词上下文。引用按钮在悬停或键盘聚焦时显示随主题配色的提示，按 Esc 可收起。
+- 厂长回复下的操作记录可逐项展开。工具及邮箱调用展示已记录的参数、命令、结果和状态。文件修改有差异证据时显示增删行，Markdown 内容按 Markdown 排版。开始与完成时间均已记录时，在两者之间显示耗时。对旧记录只展示当时采集的证据。
 
 前端 API 请求可从 `VITE_MAO_AUTH_TOKEN`、`VITE_MAO_CSRF_TOKEN` 或本地 `mao-auth-token`、`mao-csrf-token` 存储读取平台凭据。事件流使用带 Bearer header 的 fetch SSE，并从最后游标自动重连，不能依赖无法附加凭据的原生 EventSource。
 

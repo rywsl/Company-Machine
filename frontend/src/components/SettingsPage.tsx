@@ -285,10 +285,10 @@ export function SettingsPage({
     setResettingSessions(true);
     setResetMessage("");
     try {
-      const res = await resetForemanSessions();
-      setResetMessage(`已重置 ${res.cleared} 个本机厂长持久化会话游标`);
+      await resetForemanSessions();
+      setResetMessage(t(locale, "foremanFreshSessionSaved"));
     } catch (error) {
-      setResetMessage(error instanceof Error ? error.message : "重置会话游标失败");
+      setResetMessage(error instanceof Error ? error.message : t(locale, "foremanFreshSessionFailed"));
     } finally {
       setResettingSessions(false);
     }
@@ -656,6 +656,16 @@ export function SettingsPage({
           </form>
           <SaveStatus message={credMessage} />
         </details>
+        <details className="detail-collapse">
+          <summary>{t(locale, "foremanSessionMaintenance")}</summary>
+          <p className="settings-help">{t(locale, "foremanFreshSessionHint")}</p>
+          <div className="passive-card-actions">
+            <button type="button" className="secondary-button" disabled={resettingSessions} onClick={() => void handleResetForemanSessions()}>
+              {t(locale, "foremanFreshSession")}
+            </button>
+          </div>
+          <SaveStatus message={resetMessage} />
+        </details>
       </section>
 
       {/* Layer 2 & Layer 3: Container Sandbox / Egress Floor */}
@@ -762,12 +772,6 @@ export function SettingsPage({
             <SaveStatus message={saveMessages.runtime} />
           </details>
 
-          <div className="passive-card-actions">
-            <button type="button" className="secondary-button" disabled={resettingSessions} onClick={() => void handleResetForemanSessions()}>
-              重置本机厂长会话恢复游标
-            </button>
-          </div>
-          <SaveStatus message={resetMessage} />
         </section>
       )}
 
