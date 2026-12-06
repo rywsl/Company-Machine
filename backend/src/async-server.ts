@@ -2042,22 +2042,19 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         }, async targetId => Boolean(hasWholeSystemScope(targetId) && await business.getBusinessSystem(targetId)));
       }
       const scriptMatch = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/units\/([^/]+)\/script$/);
-      if (scriptMatch && method === "GET") {
+      if (scriptMatch && (method === "GET" || method === "PATCH")) {
         const systemId = id(scriptMatch[1]);
         const unitId = id(scriptMatch[2]);
         const unit = await business.getBusinessUnit(unitId);
+        const mailboxProject = foremanMailboxBindingScope(request)?.projectId;
+        if (mailboxProject && unit?.projectId !== mailboxProject) {
+          return response({ code: "FORBIDDEN_SCOPE", message: "当前厂长轮次没有该工位的项目权限" }, 403);
+        }
         if (!unit || unit.businessSystemId !== systemId || unit.kind !== "operator") return response({ error: "operator was not found" }, 404);
         if (!hasWholeSystemScope(systemId) && (!unit.projectId || !await visibleAsyncProject(unit.projectId))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该项目权限" }, 403);
-        return response({ unit, script: unit.metadata.script });
-      }
-      if (scriptMatch && method === "PATCH") {
+        if (method === "GET") return response({ unit, script: unit.metadata.script });
         const denied = roleDenied("foreman");
         if (denied) return denied;
-        const systemId = id(scriptMatch[1]);
-        const unitId = id(scriptMatch[2]);
-        const unit = await business.getBusinessUnit(unitId);
-        if (!unit || unit.businessSystemId !== systemId || unit.kind !== "operator") return response({ error: "operator was not found" }, 404);
-        if (!hasWholeSystemScope(systemId) && (!unit.projectId || !await visibleAsyncProject(unit.projectId))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该项目权限" }, 403);
         const input = await body();
         if (input.language !== undefined && input.language !== "javascript") return response({ error: "script language must be javascript" }, 400);
         if (typeof input.source !== "string" || !input.source.trim() || input.source.length > 200_000) return response({ error: "script source must be a non-empty JavaScript string up to 200000 characters" }, 400);

@@ -924,7 +924,9 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
             runVerifications.set(businessRequest, { runId, unitRunId, attempt, inboxId: scope.inboxId });
           }
           if (op === "business.permission.grant") permissionGrantScopes.set(businessRequest, { projectId: scope.projectId });
-          if (op === "business.bind" || op.startsWith("business.credential.")) bindingScopes.set(businessRequest, { projectId: scope.projectId, foremanProfileId: scope.foremanProfileId });
+          if (op === "business.bind" || op.startsWith("business.credential.") || op === "business.script.get" || op === "business.script.update") {
+            bindingScopes.set(businessRequest, { projectId: scope.projectId, foremanProfileId: scope.foremanProfileId });
+          }
           if (scope.configurationTargetIds && (op === "platform.harness.configure" || op === "platform.harness.preview")) {
             configurationTargets.set(businessRequest, scope.configurationTargetIds);
           }

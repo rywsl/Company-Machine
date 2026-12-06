@@ -10,6 +10,8 @@ Operator 和脚本使用同一个消息端口。遇到能力边界、缺少资�
 
 业务脚本 Operator 可从 `MAO_SCRIPT_INPUT_FILE` 的 `machines` 读取本次运行中同一项目的 Machine 标识。脚本调用 Machine 时可向标准输出写入独立的 `mao.machine_call` JSON 行。开始和结束行分别使用 `phase: "started"` 与 `phase: "finished"`，并共用 `callId` 与 `machineId`。记录可携带 `name`、`input`、`output`、`exitCode`，失败可用 `status: "failed"` 标记。平台只接收属于该次运行和项目的 Machine 标识，已记录的事件可在业务运行详情展开查看。
 
+厂长邮箱通过 `business.script.get` 和 `business.script.update` 读取与更新脚本 Operator。项目级轮次可操作当前项目内的工位，工厂级轮次可操作已授权业务系统内的工位。
+
 Foreman 是业务系统的最高权力。风险操作记录原因、目标和影响范围，记录本身不形成额外的人机审批门槛。Foreman 只维护最简业务 产线。一个开源项目及其工具组合保持为一个 Machine，工具安装、切换、重试和时序由 Machine 内部 Operator 负责。
 
 Operator 的活动 Runtime Revision 可以附带 Foreman 确认的 sandbox grant。平台把有效的 MCP 和 Service 工具清单写入本轮只读契约目录的 `tool-manifest.json`，并把授权挂载和容器参数交给受管 Harness。没有活动 grant 时使用固定 Operator 沙箱基线。
