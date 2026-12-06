@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { CtlServer, request as maintenanceRequest, type CtlRequest, type CtlResponse } from "./legacy/factoryctl";
 import { canonicalBytes, digestBytes } from "./legacy/foundation";
 import { foremanMailboxReceipt } from "./foreman-tool-diagnostics";
+import { foremanMailboxTraceDetail } from "./foreman-trace-detail";
 import { parseFactoryLink } from "./factory-links";
 import { AuthoredProjectSourceError, parseWorkspaceDirectory } from "./authored-project-source";
 import { parseAuthoredMachinePublication } from "./authored-machine";
@@ -170,7 +171,11 @@ type Scope = {
   checkoutAuthoredProject?: CheckoutAuthoredProject;
   registerAuthoredProject?: RegisterAuthoredProject;
   publishAuthoredProject?: PublishAuthoredProject;
-  onOperation?: (record: { inboxId: string; op?: string; ok: boolean; code?: string }) => void | Promise<void>;
+  onOperation?: (record: ReturnType<typeof foremanMailboxReceipt> & {
+    inboxId: string; startedAt?: string; completedAt?: string; detail?: ReturnType<typeof foremanMailboxTraceDetail>;
+  }) => void | Promise<void>;
+  traceRedact?: (value: string) => string;
+  traceNow?: () => string;
   diagnostics?: () => unknown | Promise<unknown>;
   experience?: ForemanExperience;
   readOnly?: boolean;
@@ -1045,6 +1050,7 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
     };
     const server = new CtlServer(root, {
       async handle(command) {
+        const startedAt = scope.traceNow?.();
         let effect: string | undefined;
         const reply = await execute(command, value => { effect = value; });
         if (reply.ok && effect === "written" && object(reply.result)) {
@@ -1053,7 +1059,11 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
           else if (["queued", "needs_human", "pending_review", "waiting_resources"].includes(String(reply.result.status ?? reply.result.state))) effect = "pending";
         }
         if (command.op !== "foreman.diagnostics.get") {
-          await scope.onOperation?.({ inboxId: scope.inboxId, ...foremanMailboxReceipt({ op: command.op, ok: reply.ok, code: reply.error?.code, effect }) });
+          await scope.onOperation?.({
+            inboxId: scope.inboxId, ...foremanMailboxReceipt({ op: command.op, ok: reply.ok, code: reply.error?.code, effect }),
+            startedAt, completedAt: scope.traceNow?.(),
+            detail: foremanMailboxTraceDetail(command.op, command.args, reply.ok ? reply.result : reply.error, scope.traceRedact),
+          });
         }
         return reply;
       },

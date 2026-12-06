@@ -1470,7 +1470,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           items: page.map((event) => {
             const review = faultReviewEvent(event);
             return { id: event.id, exception: !review && isExceptionEvent(event), seq: event.seq, kind: event.type,
-              at: event.createdAt, data: event.data, ...(review && { review }) };
+              at: event.createdAt, data: publicForemanEventData(event.type, event.data), ...(review && { review }) };
           }),
           olderCursor,
           newerCursor: null,

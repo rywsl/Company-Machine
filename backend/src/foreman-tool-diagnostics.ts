@@ -5,6 +5,9 @@ const statuses = new Set(["pending", "in_progress", "completed", "failed", "deni
 const toolLabels = new Map([
   ["Guardian Review", "Guardian Review"], ["exec_command", "exec_command"], ["command_execution", "exec_command"],
   ["read", "read"], ["edit", "edit"], ["execute", "exec_command"], ["search", "search"], ["fetch", "fetch"],
+  ["bash", "exec_command"], ["Bash", "exec_command"], ["Read", "read"], ["Edit", "edit"], ["Write", "write"],
+  ["write", "write"], ["delete", "delete"], ["move", "move"], ["file_change", "file_change"], ["apply_patch", "file_change"],
+  ["web_search", "search"], ["mcp_tool_call", "mcp_tool_call"],
 ]);
 
 const object = (value: unknown) => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -31,14 +34,15 @@ export function foremanToolReceipt(data: Record<string, unknown>, phase: "starte
 }
 
 export function harnessForemanToolReceipt(event: HarnessEvent) {
-  const meta = object(event.metadata);
+  const meta = object(event.metadata ?? event.raw);
   const update = object(meta.update);
   const item = object(meta.item);
   return foremanToolReceipt({
     toolName: [update.kind, update.toolName, update.name, update.title, meta.toolName, meta.tool, meta.name, item.name, item.type]
       .find(value => typeof value === "string" && toolLabels.has(value)),
     toolCallId: update.toolCallId ?? update.id ?? meta.toolCallId ?? meta.callId ?? item.id,
-    toolStatus: update.status ?? meta.status ?? item.status,
+    toolStatus: update.status ?? meta.status ?? item.status
+      ?? (meta.isError === true || typeof item.exit_code === "number" && item.exit_code !== 0 ? "failed" : undefined),
   }, event.type === "tool.started" ? "started" : "finished");
 }
 

@@ -1,4 +1,5 @@
 import { foremanMailboxReceipt, foremanToolReceipt } from "./foreman-tool-diagnostics";
+import { projectedForemanTraceDetail } from "./foreman-trace-detail";
 
 export const foremanTimelinePageSize = 200;
 
@@ -27,7 +28,16 @@ export function projectForemanTimeline(rows: ForemanTimelineRow[], inboxIds: Set
     const details = row.type === "foreman.reply.delta" ? typeof data.text === "string" ? { text: data.text } : {}
       : row.type === "foreman.mailbox.op" ? { ...foremanMailboxReceipt(data), diagnosticSource: "mao_mailbox" }
         : foremanToolReceipt(data, row.type === "foreman.session.tool.started" ? "started" : "finished");
-    return [{ id: row.id, seq: Number(row.seq), kind: row.type, at: row.created_at, data: { inboxId, ...details } }];
+    const trace = row.type !== "foreman.reply.delta";
+    const detail = trace && !String(data.toolCallId ?? data.callId ?? "").startsWith("guardian_assessment:")
+      ? projectedForemanTraceDetail(data.detail) : undefined;
+    const startedAt = trace ? timelineTime(data.startedAt) : undefined;
+    const completedAt = trace ? timelineTime(data.completedAt) : undefined;
+    return [{ id: row.id, seq: Number(row.seq), kind: row.type, at: row.created_at, data: {
+      inboxId, ...details, ...(detail && { detail }), ...(startedAt && { startedAt }), ...(completedAt && { completedAt }),
+    } }];
   });
   return { items, cursor: Number(rows.at(-1)?.seq ?? after), hasMore: rows.length === foremanTimelinePageSize };
 }
+
+const timelineTime = (value: unknown) => typeof value === "string" && value.length <= 35 && Number.isFinite(Date.parse(value)) ? value : undefined;

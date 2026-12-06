@@ -73,6 +73,11 @@ for (const mode of ["sync", "async"] as const) {
       const body = replies.length === 1 ? "<proposed_plan>Review Machine gateway settings.</proposed_plan>" : "Gateway checked";
       return fakeProcess([
         JSON.stringify({ type: "thread.started", thread_id: threadId }),
+        JSON.stringify({ type: "item.started", item: { id: "tool-exec", type: "command_execution", command: "bun --version" } }),
+        JSON.stringify({ type: "item.completed", item: { id: "tool-exec", type: "command_execution", aggregated_output: "fixture result", exit_code: 0 } }),
+        JSON.stringify({ type: "item.completed", item: { id: "tool-file", type: "file_change", changes: [
+          { path: "notes.md", kind: "update", oldText: "old notes\n", newText: "new notes\n" },
+        ] } }),
         JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: body } }),
         JSON.stringify({ type: "turn.completed" }),
       ]);
@@ -104,6 +109,22 @@ for (const mode of ["sync", "async"] as const) {
           }
         }
         expect(await store.getForemanMessage(envelope.id)).toMatchObject({ status: "done" });
+        const request = new Request("http://localhost/api/web/foreman/timeline?inboxId=" + envelope.id);
+        const response = await (sync ?? asynchronous)!.fetch(request);
+        expect(response.status).toBe(200);
+        const timeline = await response.json() as { items: { data: Record<string, unknown> }[] };
+        const receipt = timeline.items.find(item => item.data.op === "machine.gateway.settings.configure")?.data;
+        expect(receipt).toMatchObject({
+          detail: { input: { sharedPort: metadata.business_system_id ? null : sharedPort } },
+        });
+        expect(Date.parse(String(receipt!.completedAt))).toBeGreaterThanOrEqual(Date.parse(String(receipt!.startedAt)));
+        const command = timeline.items.filter(item => item.data.toolCallId === "tool-exec");
+        expect(command.map(item => item.data.detail)).toEqual([
+          { command: "bun --version" }, { output: "fixture result", exitCode: 0 },
+        ]);
+        expect(timeline.items.find(item => item.data.toolCallId === "tool-file")?.data.detail).toEqual({
+          files: [{ path: "notes.md", change: "update", diff: "@@ -1,1 +1,1 @@\n-old notes\n+new notes" }],
+        });
       }
       const [planning, execution, scoped] = replies;
       expect(planning[0]).toMatchObject({ ok: true, result: { sharedPort: null } });

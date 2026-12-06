@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { foremanMailboxTraceDetail, foremanTraceCapture, projectedForemanTraceDetail } from "../src/foreman-trace-detail";
 import { existsSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { foremanTurnPresentation, isForemanReply } from "../../frontend/src/foreman-turn-presentation";
@@ -28,7 +29,6 @@ test("orders Foreman turns by when they began while their replies and status cha
   turns.a = { ...turns.a, status: "queued", queuedAt: "2026-01-01T09:09Z" };
   expect(groupForemanTalk(refreshed, turns).map(group => group.key)).toEqual(chronology);
 });
-
 test("uses stable ties and preserves legacy chat records", () => {
   const at = "2026-01-01T09:00:00Z";
   const messages = [
@@ -283,4 +283,42 @@ test("stale native reviewers cannot execute an approval already assigned elsewhe
   update({ status: "executing", nativeReview: false });
   expect(await review).toBe("revise");
   expect(plan.canWrite).toBe(false);
+});
+test("audit details keep reported diffs and Markdown while excluding private tool and authorization data", () => {
+  const capture = foremanTraceCapture(value => value.replaceAll("configured-key-value", "[REDACTED]"));
+  const acp = (update: Record<string, unknown>) => decodeAcpLine(JSON.stringify({ jsonrpc: "2.0", method: "session/update",
+    params: { sessionId: "fixture", update } }))!;
+  const start = (toolCallId: string, input: unknown, kind = "execute") => acp({ sessionUpdate: "tool_call", toolCallId, kind, rawInput: input });
+  const complete = (toolCallId: string, rawOutput: unknown, content: unknown[] = []) =>
+    acp({ sessionUpdate: "tool_call_update", toolCallId, status: "completed", rawOutput, content });
+  expect(capture(start("command", { command: "bun run check", args: ["--all"] }))).toMatchObject({
+    command: "bun run check", input: { args: ["--all"] },
+  });
+  expect(capture(complete("command", "Authorization: Bearer hidden-auth configured-key-value"))).toMatchObject({
+    output: "Authorization: [REDACTED] [REDACTED]",
+  });
+  const oldText = "before\nkeep\n";
+  const newText = "after\nkeep\n";
+  const edit = capture(start("edit", { file_path: "app.ts", old_string: oldText, new_string: newText }, "edit"));
+  expect(edit?.files).toEqual([{ path: "app.ts", diff: "@@ -1,2 +1,2 @@\n-before\n+after\n keep" }]);
+  expect(capture(start("write", { file_path: "notes.md", content: "# Notes" }, "write"))?.markdown).toBe("# Notes");
+  capture(start("read", { path: "notes.md" }, "read"));
+  expect(capture(complete("read", undefined, [{ type: "content", content: { type: "text", text: "# Recorded Markdown", mimeType: "text/markdown" } }]))?.markdown)
+    .toBe("# Recorded Markdown");
+  capture(start("private-file", { path: "./.env" }, "read"));
+  expect(capture(complete("private-file", "not-a-pattern-secret"))?.output).toBe("[REDACTED]");
+  const patch = "*** Begin Patch\n*** Add File: public.txt\n+" + "public\n".repeat(70)
+    + "*** Add File: .env\n+secret-line-without-label\n*** End Patch";
+  const update = capture(start("sensitive-patch", { patch, notes: "copied-secret" }, "edit"));
+  expect(update?.files?.[0]?.diff).toBe("[REDACTED]");
+  expect(JSON.stringify([update, capture(complete("sensitive-patch", { patch, text: "secret-line-without-label" }))]))
+    .not.toContain("secret-line-without-label");
+  const browser = foremanMailboxTraceDetail("browser.authorization.step", {
+    projectId: "sample", authorizationId: "authorization-1", operation: "fill", text: "private-login-code",
+  }, { status: "awaiting", elements: [{ name: "private-login-code" }] });
+  expect(JSON.stringify(browser)).not.toContain("private-login-code");
+  expect(browser).toMatchObject({ input: { projectId: "sample", operation: "fill" }, output: { status: "awaiting" } });
+  const bounded = capture(complete("command-large", "x".repeat(16_000)));
+  expect(bounded).toMatchObject({ truncated: true, output: "x".repeat(5_000) });
+  expect(projectedForemanTraceDetail({ ...bounded, arbitrary: "provider-private" })).toEqual(bounded);
 });
