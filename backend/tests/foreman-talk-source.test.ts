@@ -81,6 +81,8 @@ for (const mode of ["sync", "async"] as const) {
 
       const oldSource = historySources[0];
       const inboxId = String(oldSource.metadata.inbox_id);
+      await store.claimForemanMessage(result.envelope.id);
+      await store.completeForemanMessage(result.envelope.id);
       const makeOld = store.db.query("UPDATE business_talk_messages SET created_at=? WHERE id=?");
       await makeOld.run("2000-01-01T00:00:00.000Z", oldSource.id);
       await makeOld.run("2000-01-01T00:00:00.000Z", result.message.id);
@@ -94,6 +96,16 @@ for (const mode of ["sync", "async"] as const) {
       ]);
       await store.db.query(`INSERT INTO business_talk_messages(id,role,body,metadata,created_at)
         VALUES ${recentRows.map(() => "(?,?,?,?,?)").join(",")}`).run(...recentRows.flat());
+
+      const historyWithQueue = await (await get("/api/web/talk?limit=1")).json() as TalkMessage[];
+      expect(historyWithQueue.map(({ id }) => id)).toContain(oldSource.id);
+      expect(historyWithQueue.map(({ id }) => id)).not.toContain(result.message.id);
+      expect(historyWithQueue.map(({ id }) => id)).not.toContain(outside.message.id);
+      const bootstrapWithQueue = await (await get("/api/web/bootstrap")).json() as {
+        foremanTurns: Array<{ id: string; status: string }>;
+      };
+      expect(bootstrapWithQueue.foremanTurns.find(({ id }) => id === inboxId)).toMatchObject({ status: "queued" });
+      expect(bootstrapWithQueue.foremanTurns.some(({ id }) => id === outside.envelope.id)).toBe(false);
 
       const claimsCursor = await store.latestEventSequence();
       expect(await store.claimForemanMessage(outside.envelope.id, "private-claim")).toBeDefined();
@@ -146,6 +158,40 @@ for (const mode of ["sync", "async"] as const) {
       await app.shutdown();
       if (oldScopes === undefined) delete process.env.MAO_AUTH_SCOPES_JSON;
       else process.env.MAO_AUTH_SCOPES_JSON = oldScopes;
+      await rm(root, { recursive: true, force: true, maxRetries: 5 });
+    }
+  });
+
+  test(`${mode} projects only safe fault codes belonging to the originating Operator attempt`, async () => {
+    const root = mkdtempSync(join(tmpdir(), "mao-talk-fault-code-"));
+    const sync = mode === "sync" ? createApp({ storageRoot: root, dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false }) : undefined;
+    const async = mode === "async" ? createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" }, dispatchers: {} }) : undefined;
+    const app = sync ?? async!;
+    try {
+      const store = await app.store;
+      const system = await store.createBusinessSystem({ name: "Fault fixture" });
+      await store.createBusinessUnit({ id: "fixture-operator", name: "Fixture", businessSystemId: system.id,
+        kind: "operator", status: "ready", metadata: {} });
+      const run = sync ? sync.store.createBusinessRun(system.id, "test")!
+        : await (await async!.store).createBusinessRun({ businessSystemId: system.id, dispatch: false });
+      const [original] = await store.listUnitRuns(run.id);
+      if (sync) sync.store.completeUnitRun(original.id, "failed", [], "SESSION_TIMEOUT");
+      else await (await async!.store).completeUnitRun(original.id, "failed", [], "SESSION_TIMEOUT");
+      const [signal] = await store.listOperatorSignals(system.id);
+      expect(signal?.id).toBeDefined();
+      const read = async () => {
+        const response = await app.fetch(new Request("http://localhost/api/web/talk"));
+        expect(response.status).toBe(200);
+        return (await response.json() as TalkMessage[]).find(({ metadata }) => metadata.signal_id === signal.id)?.metadata;
+      };
+      expect(await read()).toMatchObject({ fault_attempt: 1, fault_code: "SESSION_TIMEOUT" });
+      const updateUnit = store.db.query("UPDATE unit_runs SET attempt=?,error=? WHERE id=?");
+      await updateUnit.run(1, "FIXTURE_PRIVATE_ERROR", original.id);
+      expect(await read()).toMatchObject({ fault_attempt: 1, fault_code: "operator-execution-failed" });
+      await updateUnit.run(2, "CONTROL_PLANE_RESTART", original.id);
+      expect(await read()).toMatchObject({ fault_attempt: 1, fault_code: "operator-execution-failed" });
+    } finally {
+      await app.shutdown();
       await rm(root, { recursive: true, force: true, maxRetries: 5 });
     }
   });
