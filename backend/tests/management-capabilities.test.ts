@@ -41,7 +41,12 @@ test("the planned Foreman can discover operation contracts without acquiring wri
     expect(discovered.ok).toBe(true);
     const entries = (discovered.result as { items: Array<{ op: string; effect: string; available: boolean }> }).items;
     expect(entries.find(({ op }) => op === "business.run.show")).toMatchObject({ effect: "read", available: true });
+    expect(entries.find(({ op }) => op === "business.run.parameters")).toMatchObject({ effect: "read", available: true });
     expect(entries.find(({ op }) => op === "business.run.retry")).toMatchObject({ effect: "write", available: false });
+    expect(await query("management.help", { op: "business.run" })).toMatchObject({ result: { items: [{
+      parameters: { required: ["systemId"], optional: ["inputs", "parameters", "mode", "verificationFor"] }, available: false,
+    }] } });
+    expect(await query("business.run.parameters", { systemId: "out-of-scope" })).toMatchObject({ ok: false, error: { code: "FORBIDDEN_SCOPE" } });
     expect(await query("management.help", { op: "business.bind" })).toMatchObject({ result: { items: [{ readBack: ["result", "business.units"], available: false }] } });
     expect(await query("business.bind", { systemId: "fixture", unitId: "one", harness: "codex" })).toMatchObject({ ok: false, error: { code: "FOREMAN_PLAN_READ_ONLY" } });
     expect(mailbox.operationCount).toBe(0);

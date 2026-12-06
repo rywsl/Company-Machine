@@ -22,6 +22,7 @@ type Capability = {
   scope: Scope;
   authorization: string[];
   parameters: { required: string[]; optional: string[] };
+  description?: string;
   readBack: string[];
   execution: { channel: Channel; identities: ("foreman" | "local-maintainer")[] };
 };
@@ -72,10 +73,17 @@ const entries = [
   capability("business.graph.release.rollback", "write", "system", "systemId releaseId"),
   capability("business.graph.release.shadow", "write", "system", "systemId releaseId"),
   capability("business.runs", "read", "system", "systemId"),
-  capability("business.run", "write", "system", "systemId", "inputs mode verificationFor", "business.run.show business.artifacts"),
+  {
+    ...capability("business.run.parameters", "read", "system", "systemId"),
+    description: "Read the current run form fields, types, constraints and choices for the production unit.",
+  },
+  {
+    ...capability("business.run", "write", "system", "systemId", "inputs parameters mode verificationFor", "business.run.show business.artifacts"),
+    description: "Use business.run.parameters to discover form fields. Pass form values in the parameters object and material references in the inputs string array. A fault verification needs debug mode and verificationFor with runId, unitRunId and attempt.",
+  },
   capability("business.run.show", "read", "run", "systemId runId", "unitRunId"),
   capability("business.run.retry", "write", "run", "systemId runId unitRunId attempt", "", "business.run.show"),
-  capability("business.run.wait_external", "write", "run", "systemId runId unitRunId attempt responsible dependency wakeAt wakeOnEvidenceChange", "", "business.run.show"),
+  capability("business.run.wait_external", "write", "run", "systemId runId unitRunId attempt dependency wakeAt wakeOnEvidenceChange", "", "business.run.show"),
   capability("business.action.retry", "write", "run", "systemId runId unitRunId actionId", "", "business.run.show"),
   capability("business.improvements", "read", "system", "systemId"),
   capability("business.improvement.plan", "write", "system", "systemId improvementId decision",

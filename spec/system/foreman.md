@@ -21,6 +21,8 @@
 
 邮箱 `business.run` 和本机 `factory business run` 均可指定模式。`debug` 调试当前生产单元内的工位。`start` 从当前生产单元启动并冻结本轮可达的工厂连线，要求发起者具有下游的启动权限。每个成功完成的上游运行按每条出边派发一次，新运行继续执行自己的内部工位。多条上游分支汇入同一卡片时，每个成功的上游分别触发一次。服务恢复时继续处理待派发记录。历史运行和省略模式的旧调用沿用单卡行为。
 
+厂长可用只读邮箱操作 `business.run.parameters` 按 `systemId` 查询当前生产单元声明的运行表单，结果的 `parameters` 列出字段名、类型、必填项、约束和选项。`business.run` 使用 `parameters` 对象提交表单值，使用 `inputs` 字符串数组传入物料引用。表单与 Web 启动使用相同校验，邮箱回传 `BUSINESS_RUN_PARAMETERS_INVALID` 和已知的 `error.detail.field`。把表单对象误放在 `inputs` 时返回 `BUSINESS_RUN_INPUTS_INVALID`。权限失败与无效的验证关联有各自的错误码。
+
 ---
 
 ### Foreman 对话的原生计划模式

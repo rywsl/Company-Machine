@@ -12,10 +12,11 @@ import { parseDeveloperOperator, validOperatorProfileId } from "./operator-bindi
 import { parseRepositoryRegistration, type CaptureProjectSource, type CheckoutAuthoredProject, type PublishAuthoredProject, type RegisterAuthoredProject,
   type RegisterRepository, type RegisterRepositoryAsync } from "./project-registration";
 import { readBusinessGraphInputChanges } from "./business-graph-shadow";
+import { businessRunParameters } from "./business-run-parameters";
 import { isMachineDevelopmentRead, machineDevelopmentOperations, type MachineDevelopment, type MachineWorkspace } from "./machine-development";
 import { FactoryError } from "./legacy/errors";
 import { managementCapabilities, managementCapabilityDocument } from "./management-capabilities";
-import type { OperatorFaultVerification } from "./operator-faults";
+import { operatorFaultVerificationUnavailable, type OperatorFaultVerification } from "./operator-faults";
 
 export const foremanMailboxTarget = "/mao/foreman";
 
@@ -114,9 +115,10 @@ export const foremanMailboxContract = [
   "使用 business.machine.browser.publish 发布网页 Machine，传 systemId、projectId、accountId、entryUrl、name，可选 usage 与 recipe。recipe 包含 steps 和 verify。可省略 recipe，由 Operator 在网页操作后提交验证通过的步骤。将 browser_account 资源绑定给新 Machine。跨生产单元时将 machine 资源绑定给调用方。business.machine.browser.rollback 使用 systemId、projectId、unitId 回退至上一个流程版本。recipe 只放可复用的业务选择器步骤；不要写验证码点击。平台遇到可见验证码或验证提示会暂停，Operator 用 machine.browser.captcha 解题后从原检查点恢复。",
   "脚本 Operator 可从 MAO_SCRIPT_INPUT_FILE 的 machines 读取本次运行同一项目的 Machine。执行真实调用时，用 stdout 输出 mao.machine_call JSONL，两条记录使用同一个 callId 与 machineId，phase 分别为 started 和 finished。可带 name、input、output 和 exitCode，失败时填 status=failed。不要把密钥写入调用记录。",
   "business.artifact 使用 projectId、kind、ref、summary 和可选的 recordType、files。files 只含文件引用。",
-  "business.conversion 使用 systemId、kind、summary 和可选 inputs、outputs。business.conversions 读取转换状态。business.runs 读取运行和 Operator 状态。business.artifacts 与 business.materials 读取业务记录。business.run 使用 systemId 和可选 inputs、mode。mode 为 debug 时只运行该生产单元，为 start 时成功后继续产线。处理当前 Operator 故障时，可对 debug 运行传入 verificationFor（runId、unitRunId、attempt），由业务产出验证修复结果。",
+  "business.conversion 使用 systemId、kind、summary 和可选 inputs、outputs。business.conversions 读取转换状态。business.runs 读取运行和 Operator 状态。business.artifacts 与 business.materials 读取业务记录。",
+  "business.run.parameters 使用 systemId 读取业务运行表单的字段名、类型、必填项和选项。business.run 使用 systemId 和可选 parameters（表单键值对象）、inputs（物料引用字符串数组）、mode。mode 为 debug 时只运行该生产单元，为 start 时成功后继续产线。处理当前 Operator 故障时，对 debug 运行传入 verificationFor（runId、unitRunId、attempt），由业务产出验证修复结果。",
   "business.run.show 使用 systemId、runId 和可选 unitRunId，读取工位等待原因、动作请求与回执。business.run.retry 使用 systemId、runId、unitRunId、attempt，在当前故障作用域重试原运行。business.action.retry 使用 systemId、runId、unitRunId、actionId，把符合条件的原厂长处理轮重新排队。",
-  "当前故障需等待外部依赖时，用 business.run.wait_external 提交 systemId、runId、unitRunId、attempt、responsible、dependency、wakeAt 和 wakeOnEvidenceChange。wakeAt 使用 UTC 时间。",
+  "当前故障确需等待外部依赖时，用 business.run.wait_external 提交 systemId、runId、unitRunId、attempt、dependency、wakeAt 和 wakeOnEvidenceChange。说明所缺的具体外部条件，wakeAt 使用 UTC 时间。回执的 responsible 固定为厂长，dispatch=none 表示只安排厂长复查。需要真人提供资源、登录或签批时，用对应工具登记具体申请并以该工具回执为依据。",
   "同一轮重试业务写操作时复用原请求 id 和参数。执行另一项操作时使用新 id。",
   "business.improvements 读取产物改进请求。business.improvement.plan 使用 improvementId、decision（retry、new_run、patch_machine、patch_operator 或 combined）以及可选 targetRunId、targetKind、targetId、patchSummary、capabilities、configuration、scope、reason。",
   "business.revisions 读取 Machine 和 Operator revision。business.revision.create 创建 revision。business.controls 读取运行控制。business.control.request 创建 patch 或 restart 控制，business.control.apply 使其生效。收到 permission_request 时，从 business.run.show 读取工位、signalId、permissionRequest 和原因，由厂长按工厂策略审查。批准时调用 business.permission.grant，传 systemId、targetId（该工位的 unitId）、unitRunId、signalId、grant 和 reason，再读原运行的状态与回执。",
@@ -358,11 +360,10 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
     if (!identifier(runId) || !identifier(unitRunId) || typeof attempt !== "number" || !Number.isSafeInteger(attempt) || attempt < 1) return;
     if (scope.projectId && scope.projectSystem(scope.projectId) !== systemId) return;
     if (op === "business.run.wait_external") {
-      const { responsible, dependency, wakeAt, wakeOnEvidenceChange } = args;
-      if (typeof responsible !== "string" || typeof dependency !== "string" || typeof wakeAt !== "string"
-        || typeof wakeOnEvidenceChange !== "boolean") return;
+      const { dependency, wakeAt, wakeOnEvidenceChange } = args;
+      if (!text(dependency) || typeof wakeAt !== "string" || typeof wakeOnEvidenceChange !== "boolean") return;
       return { method: "POST", path: path + "/runs/" + encodeURIComponent(runId) + "/fault-wait",
-        body: { responsible: scope.redactText?.(responsible) ?? responsible, dependency: scope.redactText?.(dependency) ?? dependency, wakeAt, wakeOnEvidenceChange } };
+        body: { dependency: scope.redactText?.(dependency) ?? dependency, wakeAt, wakeOnEvidenceChange } };
     }
     return { method: "POST", path: path + "/runs/" + encodeURIComponent(runId) + "/fault-retry" };
   }
@@ -528,6 +529,8 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
       return { method: "GET", path: path + "/units" + (args.unitId ? "?unit_id=" + encodeURIComponent(args.unitId) : "") };
     case "business.runs":
       return { method: "GET", path: path + "/runs" + projectScope };
+    case "business.run.parameters":
+      return { method: "GET", path: path + "/graph" };
     case "business.artifacts":
       return { method: "GET", path: path + "/artifacts" };
     case "business.materials":
@@ -555,21 +558,16 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
       }
       return;
     case "business.run":
-      if (references(inputs) && (args.mode === undefined || args.mode === "debug" || args.mode === "start")) {
-        const verification = args.verificationFor;
-        if (verification !== undefined && (args.mode !== "debug" || !object(verification)
-          || !identifier(verification.runId) || !identifier(verification.unitRunId)
-          || typeof verification.attempt !== "number" || !Number.isSafeInteger(verification.attempt) || verification.attempt < 1)) return;
-        return {
-          method: "POST",
-          path: path + "/runs",
-          body: { trigger: "foreman", inputs, mode: args.mode, idempotency_key: `foreman:${scope.inboxId}:${id}` },
-        };
-      }
+      return {
+        method: "POST",
+        path: path + "/runs",
+        body: { trigger: "foreman", inputs, parameters: args.parameters, mode: args.mode, idempotency_key: `foreman:${scope.inboxId}:${id}` },
+      };
   }
 }
 
 function reported(op: string, value: unknown, scope: Scope): unknown {
+  if (op === "business.run.parameters") return { parameters: businessRunParameters(value) };
   if (op === "factory.resources") return value;
   if (op === "factory.links") {
     const result = object(value) ? value : {};
@@ -717,8 +715,8 @@ function reportedOperatorBinding(value: unknown) {
   return { requestedRuntime, requestedProfileId, harnessRuntime, model, effectiveModel, profileId, profileRole, reason, requiredRuntime, configuredRuntimes };
 }
 
-function denied(id: string, code: string, message: string): CtlResponse {
-  return { id, ok: false, result: null, error: { code, message } };
+function denied(id: string, code: string, message: string, detail?: Record<string, unknown>): CtlResponse {
+  return { id, ok: false, result: null, error: { code, message, ...(detail && { detail }) } };
 }
 
 export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, registerRepository?: RegisterRepository | RegisterRepositoryAsync) {
@@ -760,6 +758,7 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
             if (entry.execution.channel === "maintenance" && (!process.env.MAO_MAINTENANCE_DIR || (entry.effect === "write" && !scope.canWrite?.()))) return false;
             if (scope.projectId && (entry.op.startsWith("maintenance.source.") || ["maintenance.releases", "maintenance.release", "maintenance.rollback"].includes(entry.op))) return false;
             if (entry.op === "foreman.diagnostics.get") return Boolean(scope.diagnostics);
+            if (entry.op === "business.run.wait_external") return Boolean(scope.handlingRunFault);
             if (scope.projectId && ["factory.link.connect", "factory.link.disconnect", "business.operator.create"].includes(entry.op)) return false;
             if (entry.op === "business.permission.respond") return Boolean(scope.permissionSignal);
             if (entry.op === "project.register") return Boolean(registerRepository);
@@ -893,8 +892,32 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
             throw error;
           }
         }
-        if (op === "business.run" && scope.handlingRunFault && (args.mode !== "debug" || !object(args.verificationFor))) {
-          return denied(id, "FAULT_VERIFICATION_REQUIRED", "请使用 business.run.retry 重试原故障，或在 debug 运行的 verificationFor 中关联原运行、工位和尝试编号");
+        if (op === "business.run" || op === "business.run.parameters") {
+          const { systemId, mode, verificationFor, inputs, parameters } = args;
+          if (!identifier(systemId)) return denied(id, "BUSINESS_RUN_SYSTEM_INVALID", "请在 systemId 中填写有效的生产单元 ID", { field: "systemId" });
+          if (!systems.has(systemId) || (scope.projectId && operations.projectSystem(scope.projectId) !== systemId)) {
+            return denied(id, "FORBIDDEN_SCOPE", "目标生产单元超出当前轮次范围", { field: "systemId" });
+          }
+          if (op === "business.run") {
+            if (scope.canWrite?.() === false) return refusePlanWrite();
+            if (mode !== undefined && mode !== "debug" && mode !== "start") {
+              return denied(id, "FACTORY_RUN_MODE_INVALID", "mode 须为 debug 或 start", { field: "mode" });
+            }
+            if (scope.handlingRunFault && (mode !== "debug" || verificationFor === undefined)) {
+              return denied(id, "FAULT_VERIFICATION_REQUIRED", "请使用 business.run.retry 重试原故障，或在 debug 运行的 verificationFor 中关联原运行、工位和尝试编号");
+            }
+            if (verificationFor !== undefined && (mode !== "debug" || !object(verificationFor)
+              || !identifier(verificationFor.runId) || !identifier(verificationFor.unitRunId)
+              || typeof verificationFor.attempt !== "number" || !Number.isSafeInteger(verificationFor.attempt) || verificationFor.attempt < 1)) {
+              return denied(id, "FAULT_VERIFICATION_INVALID", "verificationFor 仅用于 debug 模式，须提供 runId、unitRunId 和正整数 attempt", { field: "verificationFor" });
+            }
+            if (!references(inputs)) {
+              return denied(id, "BUSINESS_RUN_INPUTS_INVALID", "inputs 须为物料引用字符串数组。请将表单键值对象放入 parameters，并用 business.run.parameters 查询字段。", { field: "inputs" });
+            }
+            if (parameters !== undefined && !object(parameters)) {
+              return denied(id, "BUSINESS_RUN_PARAMETERS_INVALID", "parameters 须为表单键值对象。请用 business.run.parameters 查询字段。", { field: "parameters" });
+            }
+          }
         }
         const request = operation(id, op, args, operations);
         if (!request) {
@@ -943,6 +966,11 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
               if (object(payload)) {
                 const value = [payload.message, payload.error, payload.code].find((item): item is string => typeof item === "string" && item.trim().length > 0);
                 if (value) detail = (scope.redactText?.(value) ?? value).slice(0, 400);
+                if (op === "business.run" && (payload.code === "BUSINESS_RUN_PARAMETERS_INVALID" || payload.code === "FORBIDDEN_SCOPE"
+                  || payload.code === operatorFaultVerificationUnavailable)) {
+                  const field = typeof payload.field === "string" ? (scope.redactText?.(payload.field) ?? payload.field).slice(0, 192) : undefined;
+                  return denied(id, payload.code, detail, field ? { field } : undefined);
+                }
                 if (op === "business.action.retry" && response.status === 409 && payload.code === "FOREMAN_ACTION_NOT_RETRYABLE") {
                   return denied(id, payload.code, detail || "该工位当前没有可重试的厂长处理轮次");
                 }

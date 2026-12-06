@@ -99,8 +99,10 @@ export function followupEvidence(unit: BusinessUnit, profiles: Parameters<typeof
   return createHash("sha256").update(JSON.stringify([binding, effective?.image, unit.metadata.output_gate, grant, cardChange])).digest("hex");
 }
 
-export type FaultExternalWaitInput = { responsible: string; dependency: string; wakeAt: string; wakeOnEvidenceChange: boolean };
+export const faultFollowUpOwner = "厂长";
+export type FaultExternalWaitInput = { dependency: string; wakeAt: string; wakeOnEvidenceChange: boolean };
 export type FaultExternalWait = FaultExternalWaitInput & {
+  responsible: string;
   inboxId: string;
   evidence: string;
   registeredAt: string;
@@ -109,15 +111,17 @@ export type FaultExternalWait = FaultExternalWaitInput & {
 };
 
 export function parseFaultExternalWait(input: Record<string, unknown>, now: string): FaultExternalWaitInput | undefined {
-  const text = (value: unknown) => typeof value === "string" && value.trim()
-    ? sanitizePortableText(value.trim()).slice(0, 200) : undefined;
-  const responsible = text(input.responsible);
-  const dependency = text(input.dependency);
-  if (!responsible || !dependency || typeof input.wakeAt !== "string" || typeof input.wakeOnEvidenceChange !== "boolean"
+  const dependency = typeof input.dependency === "string" ? sanitizePortableText(input.dependency.trim()) : undefined;
+  if (!dependency || typeof input.wakeAt !== "string" || typeof input.wakeOnEvidenceChange !== "boolean"
     || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(input.wakeAt)) return;
   const time = Date.parse(input.wakeAt);
   if (!Number.isFinite(time) || time <= Date.parse(now)) return;
-  return { responsible, dependency, wakeAt: new Date(time).toISOString(), wakeOnEvidenceChange: input.wakeOnEvidenceChange };
+  return { dependency, wakeAt: new Date(time).toISOString(), wakeOnEvidenceChange: input.wakeOnEvidenceChange };
+}
+
+export function isSameFaultExternalWait(prior: FaultExternalWait | undefined, inboxId: string, wait: FaultExternalWaitInput): prior is FaultExternalWait {
+  return prior?.inboxId === inboxId && prior.responsible === faultFollowUpOwner
+    && prior.dependency === wait.dependency && prior.wakeAt === wait.wakeAt && prior.wakeOnEvidenceChange === wait.wakeOnEvidenceChange;
 }
 
 export function faultExternalWake(wait: FaultExternalWait, at: string, evidence: string): FaultExternalWait["wakeReason"] {
@@ -127,8 +131,8 @@ export function faultExternalWake(wait: FaultExternalWait, at: string, evidence:
 
 export function publicFaultExternalWait(wait?: FaultExternalWait) {
   if (!wait) return;
-  const { responsible, dependency, wakeAt, wakeOnEvidenceChange, registeredAt, wokenAt, wakeReason } = wait;
-  return { responsible, dependency, wakeAt, wakeOnEvidenceChange, registeredAt, wokenAt, wakeReason };
+  const { dependency, wakeAt, wakeOnEvidenceChange, registeredAt, wokenAt, wakeReason } = wait;
+  return { responsible: faultFollowUpOwner, dispatch: "none" as const, dependency, wakeAt, wakeOnEvidenceChange, registeredAt, wokenAt, wakeReason };
 }
 
 export function wakeDigest(evidence: string, wait: FaultExternalWait) {

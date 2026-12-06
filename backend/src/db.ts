@@ -12,7 +12,7 @@ import { operatorSkillSchema } from "./operator-skills";
 import { consumeExperienceChanges, experienceReviewDue, experienceReviewMessage, experienceReviewStateKey, pendingExperienceReview } from "./operator-experience-review";
 import { recoverableOperatorFaultParams, retryFaultedUnit, unitFaultDetails } from "./operator-faults";
 import { faultTurnOutcome, followupEvidence, unattendedFaults, verifiedFaultEnvelope, type UnattendedFault } from "./operator-faults";
-import { faultExternalAction, faultExternalWake, parseFaultExternalWait, wakeDigest, type FaultExternalAction, type FaultExternalWait } from "./operator-faults";
+import { faultExternalAction, faultExternalWake, faultFollowUpOwner, isSameFaultExternalWait, parseFaultExternalWait, wakeDigest, type FaultExternalAction, type FaultExternalWait } from "./operator-faults";
 import { operatorCredentialKey } from "./operator-credential-delegation";
 import { browserAuthorizationSchema } from "./browser-authorization";
 import { businessResourceGrantSchema, businessResourceSource, resourceWaitReady, type BusinessResourceBinding, type BusinessResourceWait } from "./business-resource-grants";
@@ -2168,11 +2168,11 @@ export class SqliteStore {
       if (!unit || !action) return;
       const payload = parseJson(action.payload);
       const prior = payload.externalWait as FaultExternalWait | undefined;
-      if (prior?.inboxId === source.inboxId) return { wait: prior, events: [] };
+      if (isSameFaultExternalWait(prior, source.inboxId, wait)) return { wait: prior, events: [] };
       const grant = unit.profileId ? this.getPlatformRecord(operatorCredentialKey(unit.profileId))?.value : undefined;
-      const externalWait = { ...wait, inboxId: source.inboxId, evidence: followupEvidence(unit, this.listHarnessProfiles(), grant, action.last_card_change), registeredAt: now };
+      const externalWait = { ...wait, responsible: faultFollowUpOwner, inboxId: source.inboxId, evidence: followupEvidence(unit, this.listHarnessProfiles(), grant, action.last_card_change), registeredAt: now };
       this.db.query("UPDATE action_requests SET payload=?,updated_at=? WHERE id=?").run(json({ ...payload, externalWait }), now, action.id);
-      return { wait: externalWait, events: [this.appendEvent("operator.fault.external_wait", { runId: source.runId, unitRunId: source.unitRunId, attempt: source.attempt, ...wait })] };
+      return { wait: externalWait, events: [this.appendEvent("operator.fault.external_wait", { runId: source.runId, unitRunId: source.unitRunId, attempt: source.attempt, ...wait, responsible: faultFollowUpOwner })] };
     }).immediate();
   }
 

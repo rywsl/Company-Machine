@@ -9,10 +9,39 @@ import { BunSqliteStateProvider } from "../src/storage-bun-sql";
 import type { OperatorBindingFailure } from "../src/operator-binding";
 import { FakeClock } from "../src/legacy/foundation";
 import { foremanActionContext } from "../src/foreman-action-context";
+import { openForemanMailbox } from "../src/foreman-mailbox";
+import { request } from "../src/legacy/factoryctl";
 
 const mismatch: OperatorBindingFailure = {
   reason: "operator-harness-mismatch", requiredRuntime: "codex", configuredRuntimes: ["kimi-code"],
 };
+
+test("the mailbox accepts a concrete external dependency without delegating fault ownership", async () => {
+  const args = { systemId: "fixture", runId: "run", unitRunId: "unit-run", attempt: 1, dependency: "Provider completes credential rotation",
+    wakeAt: "2026-01-01T00:00:10.000Z", wakeOnEvidenceChange: true };
+  const { dependency, wakeAt, wakeOnEvidenceChange } = args;
+  const wait = { dependency, wakeAt, wakeOnEvidenceChange, responsible: "厂长", dispatch: "none" };
+  let calls = 0;
+  const mailbox = openForemanMailbox({ inboxId: "fault", systems: new Set(["fixture"]), projectSystem: () => undefined,
+    handlingRunFault: true }, async (forwarded) => {
+    calls++;
+    expect(new URL(forwarded.url).pathname).toBe("/api/v1/business-systems/fixture/runs/run/fault-wait");
+    expect(await forwarded.json()).toEqual({ dependency, wakeAt, wakeOnEvidenceChange });
+    return Response.json({ status: "waiting_external", wait }, { status: 202 });
+  });
+  try {
+    const query = (op: string, input: Record<string, unknown>) => request(op, input, { ctl: mailbox.root, timeoutMs: 5000 });
+    expect(await query("management.help", { op: "business.run.wait_external" })).toMatchObject({
+      result: { items: [{ available: true, parameters: {
+        required: ["systemId", "runId", "unitRunId", "attempt", "dependency", "wakeAt", "wakeOnEvidenceChange"], optional: [],
+      } }] },
+    });
+    expect(await query("business.run.wait_external", { ...args, responsible: "Imaginary maintenance team" })).toMatchObject({
+      ok: true, result: { status: "waiting_external", wait },
+    });
+    expect(calls).toBe(1);
+  } finally { await mailbox.stop(); mailbox.remove(); }
+});
 
 for (const mode of ["sync", "async"] as const) {
   test(`${mode} cancellation persists across connections and recovery cannot requeue the same fault`, async () => {
@@ -102,15 +131,29 @@ for (const mode of ["sync", "async"] as const) {
       };
       const initial = await prepare();
       const wakeOnEvidenceChange = mode === "async";
-      const wait = { responsible: "Provider team", dependency: "Credential rotation", wakeAt: "2026-01-01T00:00:10.000Z", wakeOnEvidenceChange };
+      const wait = { dependency: "Credential rotation", wakeAt: "2026-01-01T00:00:10.000Z", wakeOnEvidenceChange };
       expect(await store.waitForExternalFault(system.id, initial, wait)).toBeUndefined();
       expect(await store.claimForemanMessage(initial.inboxId, "active")).toBeDefined();
       expect(await store.waitForExternalFault(system.id, { ...initial, attempt: initial.attempt + 1 }, wait)).toBeUndefined();
-      expect(await store.waitForExternalFault(system.id, initial, wait)).toBeDefined();
-      expect(await store.waitForExternalFault(system.id, initial, wait)).toBeDefined();
+      const first = await store.waitForExternalFault(system.id, initial, wait);
+      expect(first).toBeDefined();
+      expect(await store.waitForExternalFault(system.id, initial, { ...wait, responsible: "Provider team" }))
+        .toEqual(sync ? { wait: (first as { wait: unknown }).wait, events: [] } : first);
       const actions = async () => sync ? foremanActionContext(sync.db, { systemId: system.id, runId: initial.runId })
         : await foremanActionContext(database!, { systemId: system.id, runId: initial.runId });
-      expect(await actions()).toMatchObject([{ actions: [{ externalWait: wait }] }]);
+      const followUp = { ...wait, responsible: "厂长", dispatch: "none" };
+      expect(await actions()).toMatchObject([{ actions: [{ status: "open", externalWait: followUp }] }]);
+      expect(await store.listHumanActionCards()).toEqual([]);
+
+      const amendedDependency = "The provider confirms the credential is being rotated. ".repeat(6).trim();
+      expect(await store.waitForExternalFault(system.id, initial, { ...wait, dependency: amendedDependency })).toBeDefined();
+      expect(await actions()).toMatchObject([{ actions: [{ externalWait: { ...followUp, dependency: amendedDependency } }] }]);
+      const signal = (await store.listOperatorSignals(system.id)).find(({ unitRunId }) => unitRunId === initial.unitRunId)!;
+      const action = (await store.getActionRequest(`action:${signal.id}`))!;
+      await store.db.query("UPDATE action_requests SET payload=? WHERE id=?").run(JSON.stringify({
+        ...action.payload, externalWait: { ...(action.payload.externalWait as object), responsible: "Legacy provider team" },
+      }), action.id);
+      expect(await actions()).toMatchObject([{ actions: [{ externalWait: { ...followUp, dependency: amendedDependency } }] }]);
       await finish(initial.inboxId);
       await store.recoverOperatorFaults();
       expect(await store.listQueuedForemanMessageIds()).toEqual([]);
@@ -121,7 +164,9 @@ for (const mode of ["sync", "async"] as const) {
       const queued = await store.listQueuedForemanMessageIds();
       expect(queued).toHaveLength(1);
       expect(queued[0]).not.toBe(initial.inboxId);
-      expect(await actions()).toMatchObject([{ actions: [{ externalWait: { ...wait, wakeReason: mode === "sync" ? "deadline" : "evidence_changed" } }] }]);
+      expect(await actions()).toMatchObject([{ actions: [{ externalWait: {
+        ...followUp, dependency: amendedDependency, wakeReason: mode === "sync" ? "deadline" : "evidence_changed",
+      } }] }]);
       const cancelled = await prepare();
       expect(await store.claimForemanMessage(cancelled.inboxId, "active")).toBeDefined();
       expect(await store.waitForExternalFault(system.id, cancelled, { ...wait, wakeAt: "2026-01-01T00:00:30.000Z" })).toBeDefined();
