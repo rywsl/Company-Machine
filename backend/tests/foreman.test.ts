@@ -35,6 +35,82 @@ async function askMailbox(root: string, index: number, op: string, args: Record<
 }
 
 for (const mode of ["sync", "async"] as const) {
+  test(`${mode} Foreman corrects form inputs and launches a linked fault verification`, async () => {
+    const root = mkdtempSync(join(tmpdir(), "mao-foreman-verification-form-"));
+    let systemId: string;
+    let verificationFor: { runId: string; unitRunId: string; attempt: number };
+    const replies: MailboxReply[] = [];
+    const spawn: OfficialSpawn = async (argv, options) => {
+      if (!options.foremanMailbox) return fakeProcess([
+        JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "Operator fixture" } }),
+        JSON.stringify({ type: "turn.completed" }),
+      ]);
+      const ask = (index: number, op: string, args: Record<string, unknown>) => askMailbox(options.foremanMailbox!, index, op, { systemId, ...args });
+      const args = { mode: "debug", verificationFor };
+      replies.push(await ask(1, "business.run.parameters", {}));
+      replies.push(await ask(2, "business.run", { ...args, inputs: { due: "2026-12-07" } }));
+      replies.push(await ask(3, "business.run", { ...args, parameters: { due: "2026-02-30" } }));
+      replies.push(await ask(4, "business.run", { ...args, verificationFor: { ...verificationFor, attempt: 2 }, parameters: { due: "2026-12-07" } }));
+      replies.push(await ask(5, "business.run", { ...args, parameters: { due: "2026-12-07", preview: false } }));
+      return fakeProcess([JSON.stringify({ type: "result", result: "Verification queued" })]);
+    };
+    const sync = mode === "sync" ? createApp({ dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root, dispatchWork: false,
+      runtime: { health: async () => ({ available: true, platform: "linux", executable: "fixture", machine: null, rootless: null }) },
+      foreman: { spawn } }) : undefined;
+    const asynchronous = mode === "async" ? createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" },
+      ensureRuntime: async () => {}, spawn }) : undefined;
+    try {
+      const store = sync?.store ?? await asynchronous!.store;
+      systemId = (await store.createBusinessSystem({ name: "Report production" })).id;
+      const operator = await store.createBusinessUnit({ id: "report-operator", businessSystemId: systemId, kind: "operator", name: "Reporter",
+        harnessRuntime: "codex", status: "ready", metadata: {} });
+      await store.updateBusinessSystemMetadata(systemId, { graph: {
+        nodes: [{ id: operator.id, type: "operator" }], edges: [],
+        inputSchema: { required: ["due"], properties: { due: { type: "string", format: "date" }, preview: { type: "boolean" } } },
+      } });
+      await store.saveHarnessProfile({ role: "foreman", runtime: "claude-code", model: "fixture", mode: "resident", baseUrl: "",
+        image: "registry.example/foreman@sha256:" + "a".repeat(64) });
+      await store.saveHarnessProfile({ role: "operator", runtime: "codex", model: "fixture", mode: "session", baseUrl: "",
+        image: "registry.example/operator@sha256:" + "a".repeat(64) });
+      const original = sync ? sync.store.createBusinessRun(systemId)! : await (await asynchronous!.store).createBusinessRun({ businessSystemId: systemId });
+      const [attempt] = await store.listUnitRuns(original.id);
+      verificationFor = { runId: original.id, unitRunId: attempt.id, attempt: attempt.attempt };
+      const failure = "official-harness-produced-no-record";
+      let inboxId: string;
+      if (sync) {
+        sync.store.blockOperatorBinding(attempt, operator, { reason: failure });
+        inboxId = sync.store.pendingUnitFaultInbox(attempt.id, attempt.attempt)!;
+        await sync.foreman.dispatch(inboxId);
+      } else {
+        const asyncStore = await asynchronous!.store;
+        await asyncStore.completeUnitRun(attempt.id, "failed", [], failure, undefined, [], attempt.attempt);
+        inboxId = (await asyncStore.operatorFaultInbox(attempt.id, attempt.attempt))!;
+        await asynchronous!.recoverQueuedWork();
+        for (let retry = 0; retry < 100 && (await store.getForemanMessage(inboxId))?.status !== "done"; retry++) {
+          await new Promise((done) => setTimeout(done, 20));
+        }
+      }
+      expect(replies).toMatchObject([
+        { ok: true, result: { parameters: [{ key: "due", type: "date", required: true }, { key: "preview", type: "boolean", required: false }] } },
+        { ok: false, error: { code: "BUSINESS_RUN_INPUTS_INVALID", detail: { field: "inputs" } } },
+        { ok: false, error: { code: "BUSINESS_RUN_PARAMETERS_INVALID", detail: { field: "due" } } },
+        { ok: false, error: { code: "OPERATOR_FAULT_VERIFICATION_UNAVAILABLE" } },
+        { ok: true },
+      ]);
+      const verified = (replies[4].result as { id: string }).id;
+      expect(typeof verified).toBe("string");
+      expect((await store.listBusinessRuns(systemId)).map(({ id }) => id).sort()).toEqual([original.id, verified].sort());
+      expect(await store.listUnitRuns(verified)).toMatchObject([{ inputs: ["due=2026-12-07", "preview=false"] }]);
+      expect(await store.db.query("SELECT fault_unit_run_id,fault_attempt FROM operator_fault_verifications WHERE run_id=?").get(verified))
+        .toMatchObject({ fault_unit_run_id: attempt.id, fault_attempt: attempt.attempt });
+    } finally {
+      await (sync ?? asynchronous)!.shutdown();
+      await rm(root, { recursive: true, force: true, maxRetries: 3 });
+    }
+  });
+}
+
+for (const mode of ["sync", "async"] as const) {
   test(`${mode} Foreman switches to a verified candidate and retains its active profile on failure`, async () => {
     const root = mkdtempSync(join(tmpdir(), "mao-foreman-self-switch-"));
     const replies: MailboxReply[] = [];
@@ -379,6 +455,8 @@ for (const mode of ["sync", "async"] as const) {
       expect(await askMailbox(limited, 2, "factory.links", {})).toMatchObject({ ok: true, result: { systems: [{ id: first.id }, { id: second.id }], links: [ab] } });
       expect(await askMailbox(limited, 3, "business.run", { systemId: first.id, mode: "start" })).toMatchObject({ ok: false, error: { code: "FOREMAN_OPERATION_FAILED" } });
       expect(await askMailbox(project, 2, "business.run", { systemId: first.id, mode: "start" })).toMatchObject({ ok: false });
+      expect(await askMailbox(project, 3, "business.run", { systemId: second.id, mode: "debug" })).toMatchObject({ ok: false, error: { code: "FORBIDDEN_SCOPE" } });
+      expect(await askMailbox(project, 4, "business.run.parameters", { systemId: second.id })).toMatchObject({ ok: false, error: { code: "FORBIDDEN_SCOPE" } });
       expect(await store.listBusinessRuns(first.id)).toEqual([]);
       expect(await askMailbox(factory, 3, "factory.link.disconnect", bc)).toMatchObject({ ok: true, result: { ...bc, changed: true } });
       expect(await store.listFactoryLinks()).toEqual([ab]);

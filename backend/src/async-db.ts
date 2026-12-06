@@ -37,7 +37,7 @@ import { consumeExperienceChanges, experienceReviewDue, experienceReviewMessage,
 import { hasMatchingOperatorFaultContract, insertOperatorFaultVerification, linkedVerifiedOperatorFaults, markOperatorFaultVerification, operatorFaultContract, operatorFaultVerificationSource, operatorFaultVerificationUnavailable, type OperatorFaultVerification } from "./operator-faults";
 import { recoverableOperatorFaultParams, retryFaultedUnit, unitFaultDetails } from "./operator-faults";
 import { faultTurnOutcome, followupEvidence, unattendedFaults, verifiedFaultEnvelope, type UnattendedFault } from "./operator-faults";
-import { faultExternalAction, faultExternalWake, parseFaultExternalWait, wakeDigest, type FaultExternalAction, type FaultExternalWait } from "./operator-faults";
+import { faultExternalAction, faultExternalWake, faultFollowUpOwner, isSameFaultExternalWait, parseFaultExternalWait, wakeDigest, type FaultExternalAction, type FaultExternalWait } from "./operator-faults";
 import { operatorCredentialKey } from "./operator-credential-delegation";
 import { validateOperatorSandboxGrant, type ImprovementRequest, type OperatorSandboxGrant, type RuntimeControlRequest, type RuntimePermissionGrant, type RuntimeRevision } from "./runtime-revisions";
 import { businessGraphMaterialIdentity, businessGraphSampleLimit, businessGraphSampleRefs, businessGraphSampleRows, mergeBusinessGraphInputs, runBusinessGraphShadow, type BusinessGraphInputChange, type BusinessGraphShadowReport } from "./business-graph-shadow";
@@ -3530,11 +3530,11 @@ export class AsyncBusinessStore {
       if (!unit || !action) return;
       const payload = parseJson(action.payload);
       const prior = payload.externalWait as FaultExternalWait | undefined;
-      if (prior?.inboxId === source.inboxId) return prior;
+      if (isSameFaultExternalWait(prior, source.inboxId, wait)) return prior;
       const grant = unit.profileId ? (await this.getPlatformRecord(operatorCredentialKey(unit.profileId), db))?.value : undefined;
-      const externalWait = { ...wait, inboxId: source.inboxId, evidence: followupEvidence(unit, await this.listHarnessProfiles(db), grant, action.last_card_change), registeredAt: now };
+      const externalWait = { ...wait, responsible: faultFollowUpOwner, inboxId: source.inboxId, evidence: followupEvidence(unit, await this.listHarnessProfiles(db), grant, action.last_card_change), registeredAt: now };
       await db.query("UPDATE action_requests SET payload=?,updated_at=? WHERE id=?").run(json({ ...payload, externalWait }), now, action.id);
-      await this.appendEventWith(db, "operator.fault.external_wait", { runId: source.runId, unitRunId: source.unitRunId, attempt: source.attempt, ...wait });
+      await this.appendEventWith(db, "operator.fault.external_wait", { runId: source.runId, unitRunId: source.unitRunId, attempt: source.attempt, ...wait, responsible: faultFollowUpOwner });
       return externalWait;
     });
   }
