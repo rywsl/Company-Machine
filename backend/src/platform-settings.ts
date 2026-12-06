@@ -39,6 +39,7 @@ export interface PlatformSettings {
   };
   autonomy: {
     mode: PlatformAutonomyMode;
+    experienceReviewIntervalHours: number;
     changesets: {
       T0: PlatformSignoffMode;
       T1: PlatformSignoffMode;
@@ -173,6 +174,7 @@ export function defaultPlatformSettings(env: NodeJS.ProcessEnv = process.env): P
     },
     autonomy: {
       mode: "standard",
+      experienceReviewIntervalHours: 24,
       changesets: { T0: "auto", T1: "auto", T2: "review", T3: "human" },
     },
   };
@@ -342,6 +344,13 @@ export function validatePlatformSettingsPatch(input: unknown): PlatformSettingsP
     }
     const au = source.autonomy as Record<string, unknown>;
     const autonomyPatch: NonNullable<PlatformSettingsPatch["autonomy"]> = {};
+    if ("experienceReviewIntervalHours" in au) {
+      const hours = au.experienceReviewIntervalHours;
+      if (typeof hours !== "number" || !Number.isSafeInteger(hours) || hours < 1) {
+        throw new Error("autonomy.experienceReviewIntervalHours must be a positive whole number of hours");
+      }
+      autonomyPatch.experienceReviewIntervalHours = hours;
+    }
     if (au.mode !== undefined) {
       if (au.mode !== "standard" && au.mode !== "bypass") throw new Error("autonomy.mode must be standard or bypass");
       autonomyPatch.mode = au.mode;
@@ -413,6 +422,7 @@ export function mergePlatformSettings(base: PlatformSettings, patch?: PlatformSe
     },
     autonomy: {
       mode: patch.autonomy?.mode ?? base.autonomy.mode,
+      experienceReviewIntervalHours: patch.autonomy?.experienceReviewIntervalHours ?? base.autonomy.experienceReviewIntervalHours,
       changesets: {
         ...base.autonomy.changesets,
         ...(patch.autonomy?.changesets ?? {}),
