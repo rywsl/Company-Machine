@@ -10,11 +10,14 @@ type MachineGatewayItem = {
   name: string;
   state: MachineDevelopmentState;
   addresses: string[];
+  mappingAddresses?: Record<MappingMode, string[]>;
   serving?: boolean;
   runtimeError?: string;
 };
 type MachineGatewaySettingsView = { sharedPort: number | null; sharedPortError?: string; items: MachineGatewayItem[] };
+type MappingMode = "port" | "path";
 type Decision = "approve" | "reject" | "revoke";
+const mappingLabels = { port: "gatewayPortMapping", path: "gatewayPathMapping" } as const;
 
 const json = (method: string, payload: unknown) => ({
   method,
@@ -25,7 +28,8 @@ const json = (method: string, payload: unknown) => ({
 const errorMessage = (error: unknown) => error instanceof Error ? error.message : "操作未完成";
 
 export function MachineGatewaySettings({ locale, expanded = false }: { locale: Locale; expanded?: boolean }) {
-  const sharedPortId = useId();
+  const modeGroup = useId();
+  const [mode, setMode] = useState<MappingMode>("port");
   const [view, setView] = useState<MachineGatewaySettingsView>();
   const [port, setPort] = useState<string>();
   const [saving, setSaving] = useState(false);
@@ -59,13 +63,6 @@ export function MachineGatewaySettings({ locale, expanded = false }: { locale: L
     }
   }
 
-  function stepPort(direction: -1 | 1) {
-    setPort(previous => {
-      const value = Number(previous ?? view?.sharedPort ?? "");
-      return String(Math.max(1, Math.min(65535, Math.trunc(value) + direction)));
-    });
-  }
-
   return (
     <section className="panel shared-settings-card machine-gateway-settings" aria-labelledby="machine-gateway-heading">
       <div className="panel-head">
@@ -75,43 +72,70 @@ export function MachineGatewaySettings({ locale, expanded = false }: { locale: L
           void load().catch(error => setMessage(errorMessage(error)));
         }}>{t(locale, "gatewayRefresh")}</button>
       </div>
-      <form className="machine-gateway-listener" onSubmit={save}>
-        <div className="config-field">
-          <label htmlFor={sharedPortId}>{t(locale, "gatewaySharedPort")}</label>
-          <div className="machine-gateway-port">
-            <input id={sharedPortId} type="number" inputMode="numeric" min={1} max={65535} step={1}
-              value={sharedPort} placeholder={t(locale, "gatewayPortUnset")}
-              onChange={event => setPort(event.target.value)} disabled={disabled} />
-            <button type="button" aria-label={t(locale, "gatewayDecreasePort")} disabled={disabled || Number(sharedPort) <= 1}
-              onClick={() => stepPort(-1)} />
-            <button type="button" aria-label={t(locale, "gatewayIncreasePort")} disabled={disabled || Number(sharedPort) >= 65535}
-              onClick={() => stepPort(1)} />
-          </div>
-        </div>
-        <button type="submit" className="primary-button" disabled={disabled || port === undefined}>{t(locale, "gatewaySavePort")}</button>
-      </form>
-      {view?.sharedPortError && <div className="field-hint" role="alert">{view.sharedPortError}</div>}
+      <div className="machine-gateway-modes" role="radiogroup" aria-label={t(locale, "gatewayMappingMode")}>
+        {(["port", "path"] as const).map(value => (
+          <label key={value}>
+            <input type="radio" name={modeGroup} value={value} checked={mode === value} onChange={() => setMode(value)} />
+            <span>{t(locale, mappingLabels[value])}</span>
+          </label>
+        ))}
+      </div>
+      {mode === "path" && <>
+        <form className="machine-gateway-listener" onSubmit={save}>
+          <PortField locale={locale} label={t(locale, "gatewaySharedPort")} value={sharedPort}
+            disabled={disabled} onChange={setPort} />
+          <button type="submit" className="primary-button" disabled={disabled || port === undefined}>{t(locale, "gatewaySavePort")}</button>
+        </form>
+        {view?.sharedPortError && <div className="field-hint" role="alert">{view.sharedPortError}</div>}
+      </>}
       {message && <div className="field-hint" role="status">{message}</div>}
       {view && view.items.length === 0 && <p className="settings-help">{t(locale, "gatewayNoMachines")}</p>}
       {view && view.items.length > 0 && <div className="machine-gateway-list">
-        {view.items.map((item, index) => <MachineGatewayRow key={item.machineId} item={item}
+        {view.items.map((item, index) => <MachineGatewayRow key={item.machineId} item={item} mode={mode} locale={locale}
           refresh={load} expanded={index === 0 && (expanded || view.items.length === 1)} />)}
       </div>}
     </section>
   );
 }
 
-function MachineGatewayRow({ item, refresh, expanded }: { item: MachineGatewayItem; refresh: () => Promise<void>; expanded: boolean }) {
+function PortField({ locale, label, value, disabled, onChange }: {
+  locale: Locale; label: string; value: string | number; disabled: boolean; onChange: (value: string) => void;
+}) {
+  const id = useId();
+  const step = (direction: -1 | 1) => onChange(String(Math.max(1, Math.min(65535, Math.trunc(Number(value)) + direction))));
+  return (
+    <div className="config-field">
+      <label htmlFor={id}>{label}</label>
+      <div className="machine-gateway-port">
+        <input id={id} type="number" inputMode="numeric" min={1} max={65535} step={1}
+          value={value} placeholder={t(locale, "gatewayPortUnset")} disabled={disabled}
+          onChange={event => onChange(event.target.value)} />
+        <button type="button" aria-label={t(locale, "gatewayDecreasePort")} disabled={disabled || Number(value) <= 1} onClick={() => step(-1)} />
+        <button type="button" aria-label={t(locale, "gatewayIncreasePort")} disabled={disabled || Number(value) >= 65535} onClick={() => step(1)} />
+      </div>
+    </div>
+  );
+}
+
+function MachineGatewayRow({ item, mode, locale, refresh, expanded }: {
+  item: MachineGatewayItem; mode: MappingMode; locale: Locale; refresh: () => Promise<void>; expanded: boolean;
+}) {
   const { state } = item;
   const initial = state.pending?.scope ?? state.approval?.scope ?? state.active?.scope ?? state.restored?.scope;
   const internalPort = state.active?.runtime.internalPort ?? state.restored?.runtime.internalPort;
-  const [editing, setEditing] = useState<Partial<MachineScope & { independentPort: string }>>({});
-  const [requestReason, setRequestReason] = useState("");
+  const [port, setPort] = useState<string>();
+  const [path, setPath] = useState<Pick<Partial<MachineScope>, "path" | "onManagementPort" | "onSharedPort">>({});
+  const [access, setAccess] = useState<MachineScope["access"]>();
+  const [requestReasons, setRequestReasons] = useState<Record<MappingMode, string>>({ port: "", path: "" });
   const [decisionReason, setDecisionReason] = useState("");
   const [working, setWorking] = useState(false);
   const [status, setStatus] = useState("");
   const [token, setToken] = useState("");
   const approvedTarget = state.approval?.scope.access === "token";
+  const requestReason = requestReasons[mode];
+  const pathValue = path.path ?? initial?.path ?? "";
+  const onManagementPort = path.onManagementPort ?? (initial?.path ? initial.onManagementPort : true);
+  const onSharedPort = path.onSharedPort ?? initial?.onSharedPort ?? true;
 
   async function act(op: () => Promise<unknown>, success: string, clean?: () => void) {
     if (working) return;
@@ -136,18 +160,23 @@ function MachineGatewayRow({ item, refresh, expanded }: { item: MachineGatewayIt
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const rawPort = editing.independentPort ?? (initial?.port === undefined ? "" : String(initial.port));
+    if (!requestReason.trim()) return;
+    const nextPath = mode === "path" ? pathValue.trim() || undefined : initial?.path;
+    const nextPort = mode === "port" && port !== undefined ? (port === "" ? undefined : Number(port)) : initial?.port;
     const scope: MachineScope = {
-      path: (editing.path ?? initial?.path ?? "").trim(),
-      onManagementPort: editing.onManagementPort ?? initial?.onManagementPort ?? true,
-      access: editing.access ?? initial?.access ?? "machine",
+      ...(nextPath && { path: nextPath }),
+      onManagementPort: Boolean(nextPath) && (mode === "path" ? onManagementPort : initial?.onManagementPort ?? false),
+      onSharedPort: Boolean(nextPath) && (mode === "path" ? onSharedPort : initial?.onSharedPort ?? true),
+      access: access ?? initial?.access ?? "machine",
       publishers: initial?.publishers ?? [],
       ...(initial?.postgres && { postgres: initial.postgres }),
-      ...(rawPort && { port: Number(rawPort) }),
+      ...(nextPort !== undefined && { port: nextPort }),
     };
     void act(() => mutate("machine.dev.request", { scope, reason: requestReason.trim() }), "已提交 Foreman 审批", () => {
-      setEditing({});
-      setRequestReason("");
+      if (mode === "port") setPort(undefined);
+      else setPath({});
+      setAccess(undefined);
+      setRequestReasons(current => ({ ...current, [mode]: "" }));
     });
   }
 
@@ -162,100 +191,119 @@ function MachineGatewayRow({ item, refresh, expanded }: { item: MachineGatewayIt
   }
 
   const failure = item.runtimeError ?? state.error?.message;
+  const addresses = item.mappingAddresses?.[mode] ?? item.addresses.filter(address =>
+    (new URL(address).pathname === "/") === (mode === "port"));
   const running = item.serving ?? Boolean(state.active && item.addresses.length);
+  const configured = state.approval?.scope ?? state.active?.scope ?? state.pending?.scope ?? state.restored?.scope;
+  const mapping = mode === "port" ? configured?.port
+    : configured?.path && (configured.onManagementPort || configured.onSharedPort !== false) && configured.path;
   const serviceLabel = running ? "运行中" : failure ? "运行异常" : state.approval ? "已批准，待发布" : "待上线";
   return (
-    <details className="detail-collapse machine-gateway-machine" open={expanded || undefined}>
-      <summary>
-        <span>{item.name}</span>
-        <span className={"status-badge " + (running ? "good" : failure ? "bad" : "quiet")}>{serviceLabel}</span>
-        {state.pending && <span className="status-badge warn">待审批</span>}
-      </summary>
-      <dl className="machine-gateway-live">
-        <div><dt>当前访问地址</dt><dd>{item.addresses.length > 0 ? item.addresses.map(address =>
-          <a key={address} target="_blank" rel="noreferrer" href={address}>{address}</a>) : "暂无"}</dd></div>
-        {internalPort && <div><dt>容器监听端口</dt><dd>{internalPort}</dd></div>}
-        {failure && <div><dt>失败原因</dt><dd>{failure}</dd></div>}
-      </dl>
-      {state.pending && (
-        <div className="machine-gateway-approval">
-          <strong>待审批配置</strong>
-          <p>{scopeSummary(state.pending.scope)}</p>
-          <p>{state.pending.requestedBy} · {state.pending.reason}</p>
+    <article className="machine-gateway-machine">
+      <div className="machine-gateway-machine-heading">
+        <div>
+          <strong>{item.name}</strong>
+          <span className={"status-badge " + (running ? "good" : failure ? "bad" : "quiet")}>{serviceLabel}</span>
+          {state.pending && <span className="status-badge warn">待审批</span>}
         </div>
-      )}
-      {state.approval && (
-        <div className="machine-gateway-approval">
-          <strong>已批准配置</strong>
-          <p>{scopeSummary(state.approval.scope)}</p>
+        <div className="machine-gateway-addresses">
+          {addresses.length > 0 ? addresses.map(address => <a key={address} target="_blank" rel="noreferrer" href={address}>{address}</a>)
+            : mapping ? <span>{mapping}</span> : <span className="field-hint">{t(locale, "gatewayMappingUnset")}</span>}
         </div>
-      )}
-      <form className="machine-gateway-form" onSubmit={submit}>
-        <div className="config-grid">
+      </div>
+      <details className="detail-collapse" open={expanded || undefined}>
+        <summary>{t(locale, mode === "port" ? "gatewayConfigurePort" : "gatewayConfigurePath")}</summary>
+        {(internalPort || failure) && <dl className="machine-gateway-live">
+          {internalPort && <div><dt>容器监听端口</dt><dd>{internalPort}</dd></div>}
+          {failure && <div><dt>失败原因</dt><dd>{failure}</dd></div>}
+        </dl>}
+        {state.pending && (
+          <div className="machine-gateway-approval">
+            <strong>待审批配置</strong>
+            <p>{scopeSummary(state.pending.scope)}</p>
+            <p>{state.pending.requestedBy} · {state.pending.reason}</p>
+          </div>
+        )}
+        {state.approval && (
+          <div className="machine-gateway-approval">
+            <strong>已批准配置</strong>
+            <p>{scopeSummary(state.approval.scope)}</p>
+          </div>
+        )}
+        <form className="machine-gateway-form" onSubmit={submit}>
+          <div className="config-grid">
+            {mode === "port"
+              ? <PortField locale={locale} label={t(locale, "gatewayIndependentPort")} value={port ?? initial?.port ?? ""}
+                  disabled={working} onChange={setPort} />
+              : <label className="config-field">
+                  <span>{t(locale, "gatewayAppPath")}</span>
+                  <input value={pathValue} placeholder="/orders" maxLength={180} disabled={working}
+                    onChange={event => setPath({ ...path, path: event.target.value })} />
+                </label>}
+            <label className="config-field">
+              <span>访问鉴权</span>
+              <select value={access ?? initial?.access ?? "machine"} disabled={working}
+                onChange={event => setAccess(event.target.value as MachineScope["access"])}>
+                <option value="machine">Machine 自管</option>
+                <option value="token">平台验证专用凭据</option>
+              </select>
+            </label>
+          </div>
+          {mode === "path" && <div className="machine-gateway-mounts">
+            <label className="machine-gateway-check">
+              <input type="checkbox" checked={Boolean(pathValue.trim()) && onManagementPort} disabled={working || !pathValue.trim()}
+                onChange={event => setPath({ ...path, onManagementPort: event.target.checked })} />
+              <span>{t(locale, "gatewayMountManagement")}</span>
+            </label>
+            <label className="machine-gateway-check">
+              <input type="checkbox" checked={Boolean(pathValue.trim()) && onSharedPort} disabled={working || !pathValue.trim()}
+                onChange={event => setPath({ ...path, onSharedPort: event.target.checked })} />
+              <span>{t(locale, "gatewayMountShared")}</span>
+            </label>
+          </div>}
           <label className="config-field">
-            <span>子路径</span>
-            <input required value={editing.path ?? initial?.path ?? ""} placeholder="/orders" maxLength={180}
-              onChange={event => setEditing({ ...editing, path: event.target.value })} />
-          </label>
-          <label className="config-field">
-            <span>独立对外端口</span>
-            <input type="number" min={1} max={65535} value={editing.independentPort ?? initial?.port ?? ""} placeholder="未启用"
-              onChange={event => setEditing({ ...editing, independentPort: event.target.value })} />
-          </label>
-          <label className="config-field">
-            <span>访问鉴权</span>
-            <select value={editing.access ?? initial?.access ?? "machine"}
-              onChange={event => setEditing({ ...editing, access: event.target.value as MachineScope["access"] })}>
-              <option value="machine">Machine 自管</option>
-              <option value="token">平台验证专用凭据</option>
-            </select>
-          </label>
-        </div>
-        <label className="machine-gateway-check">
-          <input type="checkbox" checked={editing.onManagementPort ?? initial?.onManagementPort ?? true}
-            onChange={event => setEditing({ ...editing, onManagementPort: event.target.checked })} />
-          <span>挂载到管理端口</span>
-        </label>
-        <label className="config-field">
-          <span>申请原因</span>
-          <input required maxLength={1500} value={requestReason} onChange={event => setRequestReason(event.target.value)} />
-        </label>
-        <div className="machine-gateway-actions">
-          <button type="submit" className="primary-button" disabled={working || !requestReason.trim()}>提交审批</button>
-        </div>
-      </form>
-      {(state.pending || state.approval) && (
-        <div className="machine-gateway-decision">
-          <label className="config-field">
-            <span>决定理由</span>
-            <input maxLength={1500} value={decisionReason} onChange={event => setDecisionReason(event.target.value)} />
+            <span>申请原因</span>
+            <input required maxLength={1500} value={requestReason} disabled={working}
+              onChange={event => setRequestReasons({ ...requestReasons, [mode]: event.target.value })} />
           </label>
           <div className="machine-gateway-actions">
-            {state.pending && <>
-              <button type="button" className="secondary-button" disabled={working || !decisionReason.trim()} onClick={() => decide("approve")}>批准</button>
-              <button type="button" className="secondary-button" disabled={working || !decisionReason.trim()} onClick={() => decide("reject")}>拒绝</button>
-            </>}
-            {state.approval && <button type="button" className="secondary-button" disabled={working || !decisionReason.trim()} onClick={() => decide("revoke")}>撤销批准</button>}
+            <button type="submit" className="primary-button" disabled={working || !requestReason.trim()}>提交审批</button>
           </div>
-        </div>
-      )}
-      {approvedTarget && <div className="machine-gateway-actions">
-        <button type="button" className="secondary-button" disabled={working} onClick={() => void act(async () => {
-          const result = await api<{ token: string }>(settingsPath, json("POST", { action: "rotate-token", machineId: item.machineId }));
-          setToken(result.token);
-        }, "专用凭据已更新")}>更新专用凭据</button>
-        {token && <input className="machine-gateway-token" readOnly aria-label="新访问凭据" value={token}
-          onFocus={event => event.target.select()} />}
-      </div>}
-      {status && <div className="field-hint" role="status">{status}</div>}
-    </details>
+        </form>
+        {(state.pending || state.approval) && (
+          <div className="machine-gateway-decision">
+            <label className="config-field">
+              <span>决定理由</span>
+              <input maxLength={1500} value={decisionReason} disabled={working} onChange={event => setDecisionReason(event.target.value)} />
+            </label>
+            <div className="machine-gateway-actions">
+              {state.pending && <>
+                <button type="button" className="secondary-button" disabled={working || !decisionReason.trim()} onClick={() => decide("approve")}>批准</button>
+                <button type="button" className="secondary-button" disabled={working || !decisionReason.trim()} onClick={() => decide("reject")}>拒绝</button>
+              </>}
+              {state.approval && <button type="button" className="secondary-button" disabled={working || !decisionReason.trim()} onClick={() => decide("revoke")}>撤销批准</button>}
+            </div>
+          </div>
+        )}
+        {approvedTarget && <div className="machine-gateway-actions">
+          <button type="button" className="secondary-button" disabled={working} onClick={() => void act(async () => {
+            const result = await api<{ token: string }>(settingsPath, json("POST", { action: "rotate-token", machineId: item.machineId }));
+            setToken(result.token);
+          }, "专用凭据已更新")}>更新专用凭据</button>
+          {token && <input className="machine-gateway-token" readOnly aria-label="新访问凭据" value={token}
+            onFocus={event => event.target.select()} />}
+        </div>}
+        {status && <div className="field-hint" role="status">{status}</div>}
+      </details>
+    </article>
   );
 }
 
 function scopeSummary(scope: MachineScope) {
   return [
-    scope.path,
+    scope.path && (scope.onManagementPort || scope.onSharedPort !== false) && scope.path,
     scope.onManagementPort && "管理端口",
+    scope.path && scope.onSharedPort !== false && "共享应用端口",
     scope.port && "独立端口 " + scope.port,
     scope.access === "token" ? "平台验证专用凭据" : "Machine 自管",
     scope.publishers.length > 0 && "发布者 " + scope.publishers.join("、"),
