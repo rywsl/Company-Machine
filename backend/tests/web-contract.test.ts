@@ -395,6 +395,18 @@ test("public business projections redact local source and execution references",
   } finally { app.stop(); }
 });
 
+test("the platform saves the Foreman experience review interval independently of other preferences", async () => {
+  const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false });
+  const endpoint = "http://localhost/api/v1/platform/settings";
+  try {
+    const update = (body: object) => app.fetch(new Request(endpoint, { method: "PATCH", body: JSON.stringify(body) }));
+    expect((await update({ autonomy: { experienceReviewIntervalHours: 0 } })).status).toBe(400);
+    expect((await update({ autonomy: { experienceReviewIntervalHours: 36 } })).status).toBe(200);
+    expect((await update({ ui_locale: "en-US" })).status).toBe(200);
+    expect(await (await app.fetch(new Request(endpoint))).json()).toMatchObject({ uiLocale: "en-US", autonomy: { experienceReviewIntervalHours: 36 } });
+  } finally { app.stop(); }
+});
+
 test("Harness projection distinguishes host availability from configured container transport", async () => {
   const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false });
   try {

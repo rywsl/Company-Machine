@@ -433,6 +433,7 @@ export interface PlatformSettings {
     overrides: Record<string, HarnessRuntimeOverride>;
   };
   autonomy: {
+    experienceReviewIntervalHours: number;
     mode: "standard" | "bypass";
     changesets: {
       T0: "auto" | "review" | "human";

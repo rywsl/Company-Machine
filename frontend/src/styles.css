@@ -1145,6 +1145,16 @@ button:disabled {
   align-items: center;
   gap: 10px;
 }
+.settings-page .experience-review-settings {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.experience-review-settings button {
+  flex: 0 0 auto;
+  width: auto;
+}
 .secondary-button,
 .foreman-toggle,
 .primary-button {
