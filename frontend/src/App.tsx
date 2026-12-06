@@ -393,9 +393,20 @@ function Sidebar({
 
 function TopActions({ theme, openBrowser, browserActive, pendingCount, foremanOpen, onToggleTheme, onToggleForeman }: { openBrowser?:()=>void; browserActive:boolean; theme: ThemeMode; pendingCount: number; foremanOpen: boolean; onToggleTheme: () => void; onToggleForeman: () => void }): ReactElement {
   return <div className="top-actions" aria-label="全局操作">
-    {openBrowser && <button type="button" className={`top-action-icon ${browserActive?"active":""}`} aria-label="打开浏览器工作台" title="浏览器工作台" onClick={openBrowser}><MonitorIcon/></button>}
+    {openBrowser && (
+      <button type="button" className={`top-action-icon top-action-browser ${browserActive ? "active" : ""}`}
+        aria-label="打开浏览器工作台" title="浏览器工作台" onClick={openBrowser}>
+        <MonitorIcon />
+      </button>
+    )}
     <button type="button" className={`top-action-icon ${foremanOpen ? "active" : ""}`} onClick={onToggleForeman} aria-label="打开厂长副驾" title="打开厂长副驾（Ctrl+J）">
-      <span className="top-action-symbol">✦</span>{pendingCount > 0 && <em>{pendingCount}</em>}
+      <svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+        strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M12 3v4M10 3h4M4 12H2v4h2m16-4h2v4h-2" />
+        <rect x="4" y="7" width="16" height="13" rx="3" />
+        <path d="M9 12v1m6-1v1m-5 3h4" />
+      </svg>
+      {pendingCount > 0 && <em>{pendingCount}</em>}
     </button>
     <button type="button" className="top-action-icon" onClick={onToggleTheme} aria-label="切换主题" title={theme === "dark" ? "切换浅色主题" : "切换深色主题"}>
       <span className="top-action-symbol">{theme === "dark" ? "☼" : "☾"}</span>

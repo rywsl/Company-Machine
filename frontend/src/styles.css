@@ -979,12 +979,14 @@ button:disabled {
   border-top: 1px solid var(--line-soft);
 }
 .top-actions {
+  --top-action-size: 38px;
+  --top-action-gap: 8px;
   position: fixed;
   z-index: 72;
   top: 18px;
   right: 22px;
   display: flex;
-  gap: 8px;
+  gap: var(--top-action-gap);
   transition: right 0.28s cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 .app-shell.sidebar-open.dock-right .top-actions {
@@ -992,8 +994,8 @@ button:disabled {
 }
 .top-action-icon {
   position: relative;
-  width: 38px;
-  height: 38px;
+  width: var(--top-action-size);
+  height: var(--top-action-size);
   display: grid;
   place-items: center;
   border: 1px solid var(--line);
@@ -1002,6 +1004,14 @@ button:disabled {
   background: color-mix(in srgb, var(--bg-elevated) 92%, transparent);
   box-shadow: var(--shadow-sm);
   font-size: 18px;
+}
+.top-action-browser {
+  margin-inline-end: calc(2 * (var(--top-action-size) + var(--top-action-gap)));
+}
+@media (max-width: 560px) {
+  .app-shell.sidebar-open.dock-right .top-actions {
+    right: max(22px, calc(100vw - 5 * var(--top-action-size) - 4 * var(--top-action-gap) - 16px));
+  }
 }
 .top-action-icon:hover,
 .top-action-icon.active { color: var(--blue); border-color: var(--blue); background: var(--bg-active); }
@@ -2932,6 +2942,14 @@ button:disabled {
 }
 .asset-row:hover {
   background: var(--bg-hover);
+}
+.asset-row .status-badge {
+  justify-self: start;
+  justify-content: center;
+  min-inline-size: 44px;
+  padding: 3px 7px;
+  line-height: 1.2;
+  text-align: center;
 }
 .asset-row strong,
 .asset-row small {
