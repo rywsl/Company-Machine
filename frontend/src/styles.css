@@ -3226,6 +3226,12 @@ button:disabled {
   color: var(--ink);
   overflow-wrap: anywhere;
 }
+.run-wait-time {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+}
 .context-drawer > .icon-button {
   position: absolute;
   top: 16px;

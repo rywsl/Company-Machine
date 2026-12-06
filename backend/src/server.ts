@@ -42,7 +42,7 @@ import { ForemanCoordinator } from "./foreman";
 import { foremanActionContext } from "./foreman-action-context";
 import { foremanMailboxBindingScope, foremanMailboxPermissionGrantScope, foremanMailboxPermissionResponseInbox, foremanMailboxResourceScope, foremanMailboxRunSystems, foremanPermissionGrantSignalQuery, foremanPermissionGrantUnitRunQuery, permissionGrantTargetMatches } from "./foreman-mailbox";
 import { foremanMailboxHarnessConfigurer, foremanMailboxRunVerification } from "./foreman-mailbox";
-import { operatorFaultVerificationUnavailable } from "./operator-faults";
+import { faultWaitNotCancellable, operatorFaultVerificationUnavailable, parseFaultWaitCancellation } from "./operator-faults";
 import { publicFaultExternalWait } from "./operator-faults";
 import { businessResourceRoutes, recoverBusinessResourceWaits } from "./business-resource-grants";
 import { factoryTargetUnavailable, type FactoryRunContinuation } from "./factory-run";
@@ -1155,6 +1155,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     const authoredMachinePath = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/machines\/authored$/);
     const browserMachinePath = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/machines\/browser(?:\/([^/]+)\/rollback)?$/);
     const developerOperatorPath = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/operators\/developer$/);
+    const runDiagnosis = /^\/api\/v1\/business-systems\/([^/]+)\/runs\/([^/]+)\/(diagnosis|work-log)$/.exec(url.pathname);
+    const cancelFaultWaitPath = /^\/api\/v1\/business-systems\/([^/]+)\/runs\/([^/]+)\/fault-wait\/cancel$/.exec(url.pathname);
     const trustedMailbox = foremanMailboxRequests.has(request)
       && (foremanMailboxOperation(request) || browserMailboxInbox(request) || factoryLinksPath || authoredMachinePath || browserMachinePath || developerOperatorPath || foremanMailboxRunSystems(request) !== undefined || foremanMailboxPermissionGrantScope(request) !== undefined
         || foremanMailboxPermissionResponseInbox(request) !== undefined || foremanMailboxResourceScope(request) !== undefined
@@ -1197,8 +1199,10 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const scopedRunPath = /^\/api\/v1\/business-systems\/[^/]+\/runs(?:\/[^/]+\/(?:diagnosis|work-log|unit-runs\/[^/]+\/actions\/[^/]+\/retry))?$/.test(url.pathname)
         && (!url.pathname.endsWith("/runs") || request.method === "GET");
       const scopedProjectId = scopedRunPath ? url.searchParams.get("project_id") : null;
-      if (systemId && !canAccessSystem(principal, systemId) && !(scopedProjectId && store.getProject(scopedProjectId)?.businessSystemId === systemId && canAccessProject(principal, store, scopedProjectId))) {
-        return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
+      if (systemId && !cancelFaultWaitPath && !canAccessSystem(principal, systemId)) {
+        const scopedProject = scopedProjectId && store.getProject(scopedProjectId)?.businessSystemId === systemId && canAccessProject(principal, store, scopedProjectId);
+        const scopedDiagnosis = runDiagnosis?.[3] === "diagnosis" && request.method === "GET" && canViewBusinessSystemProjection(principal, store, systemId);
+        if (!scopedProject && !scopedDiagnosis) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
       }
       if (projectId && !canAccessProject(principal, store, projectId)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该项目权限" }, 403);
       if (runPath) {
@@ -1998,7 +2002,6 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (run.status === "queued" && dispatch && !existing) dispatchOperatorRun(run.id);
       return response({ ...publicBusinessRun(run), units: store.listUnitRuns(run.id).map(publicUnitRun), duplicate: Boolean(existing) }, existing ? 200 : 201);
     }
-    const runDiagnosis = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/runs\/([^/]+)\/(diagnosis|work-log)$/);
     if (runDiagnosis && request.method === "GET") {
       const systemId = decodeURIComponent(runDiagnosis[1]);
       const run = store.getBusinessRun(decodeURIComponent(runDiagnosis[2]));
@@ -2010,15 +2013,21 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const unitRunId = url.searchParams.get("unit_run_id");
       const selected = unitRunId === null ? undefined : store.getUnitRun(run.id, unitRunId);
       if (unitRunId !== null && !selected) return response({ error: "unit run was not found" }, 404);
-      const units = (selected ? [selected] : store.listUnitRuns(run.id)).filter((unit) => projectId === null || store.getBusinessUnit(unit.unitId)?.projectId === projectId);
-      if (projectId !== null && !units.length) return response({ code: "FORBIDDEN_SCOPE", message: "当前项目没有该运行工位" }, 403);
+      const scoped = projectId !== null || Boolean(principal && !canAccessSystem(principal, systemId));
+      const unitRuns = selected ? [selected] : store.listUnitRuns(run.id);
+      const units = scoped ? unitRuns.filter(({ unitId }) => {
+        const owner = store.getBusinessUnit(unitId)?.projectId;
+        return Boolean(owner && (projectId === null || projectId === owner) && (!principal || canAccessProject(principal, store, owner)));
+      }) : unitRuns;
+      if (scoped && !units.length) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该运行工位权限" }, 403);
       if (runDiagnosis[3] === "work-log") {
         const before = workLogBefore(url.searchParams.get("before"));
         const after = workLogBefore(url.searchParams.get("after"));
         if (Number.isNaN(before) || Number.isNaN(after) || (before !== undefined && after !== undefined)) return response({ error: "invalid work-log cursor" }, 400);
         return response(readRunWorkLog(store.db, run.id, units.map(({ id }) => id), before, after));
       }
-      const waits = foremanActionContext(store.db, { systemId, runId: run.id, projectId: projectId ?? undefined, unitRunIds: selected ? [selected.id] : undefined, limit: 32 });
+      const waits = foremanActionContext(store.db, { systemId, runId: run.id, projectId: projectId ?? undefined, unitRunIds: selected || scoped ? units.map(({ id }) => id) : undefined,
+        limit: 32, canCancelExternalWait: Boolean(!foremanMailboxRequests.has(request) && principal && canMutate(principal, "foreman")) });
       const byUnit = new Map(waits.map((wait) => [wait.unitRunId, wait]));
       const unitIds = units.map(unit => unit.id);
       const [evidence, skillHistory] = await Promise.all([
@@ -2029,6 +2038,30 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
           id, unitId, status, error, attempt, wait: byUnit.get(id), dispatchHistory: evidence.get(id) ?? [],
            ...(skillHistory.has(id) && { skillHistory: skillHistory.get(id) }),
         })) });
+    }
+    if (cancelFaultWaitPath && request.method === "POST") {
+      if (!principal || foremanMailboxRequests.has(request) || !canMutate(principal, "foreman")) {
+        return response({ code: "FORBIDDEN_ROLE", message: "当前凭据没有取消定时复查权限" }, 403);
+      }
+      const [systemId, runId] = cancelFaultWaitPath.slice(1).map(decodeURIComponent);
+      if (!canViewBusinessSystemProjection(principal, store, systemId)) {
+        return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
+      }
+      const target = parseFaultWaitCancellation(await readJson(request), runId);
+      if (!target) return response({ code: "OPERATOR_FAULT_WAIT_TARGET_INVALID", message: "请提供有效的 unitRunId、attempt 和 waitId" }, 400);
+      const run = store.getBusinessRun(runId);
+      const unitRun = run?.businessSystemId === systemId ? store.getUnitRun(runId, target.unitRunId) : undefined;
+      if (!unitRun) return response({ error: "business run or unit run was not found" }, 404);
+      const projectId = store.getBusinessUnit(unitRun.unitId)?.projectId;
+      const projectScoped = target.projectId !== undefined || !canAccessSystem(principal, systemId);
+      if (projectScoped && (!projectId || (target.projectId !== undefined && target.projectId !== projectId)
+        || store.getProject(projectId)?.businessSystemId !== systemId || !canAccessProject(principal, store, projectId))) {
+        return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该运行工位权限" }, 403);
+      }
+      const result = store.cancelFaultExternalWait(systemId, { ...target, projectId: projectScoped ? projectId : undefined });
+      if (!result) return response(faultWaitNotCancellable, 409);
+      for (const event of result.events) events.notifyCommitted(event);
+      return response({ status: "cancelled", wait: publicFaultExternalWait(result.wait) });
     }
     const faultExternalWait = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/runs\/([^/]+)\/fault-wait$/);
     if (faultExternalWait && request.method === "POST") {

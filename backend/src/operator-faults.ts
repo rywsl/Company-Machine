@@ -103,9 +103,11 @@ export const faultFollowUpOwner = "厂长";
 export type FaultExternalWaitInput = { dependency: string; wakeAt: string; wakeOnEvidenceChange: boolean };
 export type FaultExternalWait = FaultExternalWaitInput & {
   responsible: string;
+  waitId?: string;
   inboxId: string;
   evidence: string;
   registeredAt: string;
+  cancelledAt?: string;
   wokenAt?: string;
   wakeReason?: "deadline" | "evidence_changed";
 };
@@ -125,18 +127,31 @@ export function isSameFaultExternalWait(prior: FaultExternalWait | undefined, in
 }
 
 export function faultExternalWake(wait: FaultExternalWait, at: string, evidence: string): FaultExternalWait["wakeReason"] {
+  if (wait.cancelledAt || wait.wokenAt) return;
   if (wait.wakeAt <= at) return "deadline";
   if (wait.wakeOnEvidenceChange && wait.evidence !== evidence) return "evidence_changed";
 }
 
+function faultExternalWaitId(wait: FaultExternalWait) {
+  return wait.waitId ?? createHash("sha256").update(JSON.stringify([wait.inboxId, wait.registeredAt, wait.dependency, wait.wakeAt,
+    wait.wakeOnEvidenceChange, wait.evidence])).digest("hex");
+}
+
+export function cancelFaultExternalWaitRecord(wait: FaultExternalWait | undefined, inboxId: string, waitId: string, at: string) {
+  if (!wait || wait.inboxId !== inboxId || wait.wokenAt || faultExternalWaitId(wait) !== waitId) return;
+  return wait.cancelledAt ? wait : { ...wait, waitId, cancelledAt: at };
+}
+
 export function publicFaultExternalWait(wait?: FaultExternalWait) {
   if (!wait) return;
-  const { dependency, wakeAt, wakeOnEvidenceChange, registeredAt, wokenAt, wakeReason } = wait;
-  return { responsible: faultFollowUpOwner, dispatch: "none" as const, dependency, wakeAt, wakeOnEvidenceChange, registeredAt, wokenAt, wakeReason };
+  const { dependency, wakeAt, wakeOnEvidenceChange, registeredAt, cancelledAt, wokenAt, wakeReason } = wait;
+  const status = cancelledAt ? "cancelled" : wokenAt ? "woken" : "pending";
+  return { waitId: faultExternalWaitId(wait), status, responsible: faultFollowUpOwner, dispatch: "none" as const,
+    dependency, wakeAt, wakeOnEvidenceChange, registeredAt, cancelledAt, wokenAt, wakeReason };
 }
 
 export function wakeDigest(evidence: string, wait: FaultExternalWait) {
-  return createHash("sha256").update(JSON.stringify([evidence, wait.inboxId, wait.registeredAt, wait.wakeReason])).digest("hex");
+  return createHash("sha256").update(JSON.stringify([evidence, faultExternalWaitId(wait), wait.wakeReason])).digest("hex");
 }
 
 export const faultExternalAction = `
@@ -145,6 +160,33 @@ export const faultExternalAction = `
   FROM action_requests action WHERE action.source='operator_signal' AND action.source_id=?
 `;
 export type FaultExternalAction = { id: string; payload: string; last_card_change: string | null };
+export type FaultExternalWaitCancellation = { runId: string; unitRunId: string; attempt: number; waitId: string; projectId?: string };
+
+export function parseFaultWaitCancellation(input: Record<string, unknown>, runId: string): FaultExternalWaitCancellation | undefined {
+  const { unitRunId, attempt, waitId, projectId } = input;
+  const validId = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,191}$/.test(value);
+  if (!validId(unitRunId) || typeof attempt !== "number" || !Number.isSafeInteger(attempt) || attempt < 1
+    || typeof waitId !== "string" || !/^(?:[a-f0-9]{64}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/.test(waitId)
+    || (projectId !== undefined && !validId(projectId))) return;
+  return { runId, unitRunId, attempt, waitId, projectId };
+}
+
+export const faultWaitNotCancellable = { code: "OPERATOR_FAULT_WAIT_NOT_CANCELLABLE", message: "这条定时复查已变化，请刷新运行详情" };
+
+export type CancellableFaultExternalWait = { id: string; payload: string; inbox_id: string };
+export const cancellableFaultExternalWait = `
+  SELECT action.id,action.payload,inbox.id AS inbox_id FROM operator_faults fault
+  JOIN unit_runs unit ON unit.id=fault.unit_run_id AND unit.attempt=fault.attempt
+  JOIN business_runs run ON run.id=unit.run_id
+  JOIN business_units definition ON definition.id=unit.unit_id AND definition.status<>'archived'
+  JOIN operator_foreman_signals signal ON signal.id=fault.signal_id
+  JOIN foreman_outbox inbox ON inbox.id=signal.foreman_inbox_id
+  JOIN action_requests action ON action.source_id=fault.signal_id AND action.source='operator_signal'
+  WHERE run.business_system_id=? AND run.id=? AND unit.id=? AND fault.attempt=?
+    AND run.status IN ('queued','running','failed') AND unit.status IN ('queued','failed','blocked','waiting_resources')
+    AND fault.status IN ('open','waiting_human') AND action.status IN ('open','waiting_human')
+    AND inbox.status<>'cancelled' AND signal.status IN ('queued','acknowledged')
+`;
 
 export type OperatorFaultDetails = { reason: string; requiredRuntime?: string; configuredRuntimes?: readonly string[]; outputContract?: string };
 

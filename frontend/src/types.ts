@@ -88,6 +88,7 @@ export interface UnitRun {
   id: string;
   runId: string;
   unitId: string;
+  attempt?: number;
   status: UnitRunStatus;
   sessionId?: string;
   inputs: string[];
@@ -143,6 +144,20 @@ export interface RunInputCandidate {
   asset: AssetRecord;
 }
 
+export interface BusinessRunFaultRecheck {
+  waitId?: string;
+  status?: "pending" | "woken" | "cancelled";
+  cancellable?: boolean;
+  responsible: string;
+  dependency: string;
+  wakeAt: string;
+  wakeOnEvidenceChange: boolean;
+  registeredAt: string;
+  wokenAt?: string;
+  cancelledAt?: string;
+  wakeReason?: "deadline" | "evidence_changed";
+}
+
 export interface BusinessRunWaitAction {
   id?: string;
   summary?: string;
@@ -151,8 +166,7 @@ export interface BusinessRunWaitAction {
   requestedAction?: string;
   foremanStatus?: string;
   foremanReason?: string;
-  externalWait?: { responsible: string; dependency: string; wakeAt: string; wakeOnEvidenceChange: boolean;
-    registeredAt: string; wokenAt?: string; wakeReason?: "deadline" | "evidence_changed" };
+  externalWait?: BusinessRunFaultRecheck;
   receipt?: { outcome: string; reason?: string; decision?: string; nextStep?: string };
 }
 
@@ -163,7 +177,7 @@ export interface BusinessRunWait {
 }
 
 export interface BusinessRunDiagnosis {
-  units: Array<{ id: string; wait?: BusinessRunWait; dispatchHistory?: Array<{ seq?: number; type: string; status?: string; phase?: string;
+  units: Array<{ id: string; attempt?: number; wait?: BusinessRunWait; dispatchHistory?: Array<{ seq?: number; type: string; status?: string; phase?: string;
     attempt?: number | null; requestedRuntime?: string; selectedProfileId?: string | null; effectiveModel?: string; reason?: string; officialSessionId?: string; credentialGrant?: string }> }>;
 }
 
