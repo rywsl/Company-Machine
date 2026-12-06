@@ -1,5 +1,5 @@
-import { chmodSync, existsSync, lstatSync, mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs";
-import { copyFile, mkdir, readFile } from "node:fs/promises";
+import { chmodSync, constants, existsSync, lstatSync, mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { copyFile, mkdir, open, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { authoredProjectSourceFormat, extractAuthoredProjectSource, maxAuthoredProjectSourceSize, readAuthoredProjectSourceArchive } from "./authored-project-source";
@@ -185,6 +185,66 @@ export async function prepareProjectSources(
 
 export type PreparedProjectSources = Awaited<ReturnType<typeof prepareProjectSources>>;
 export type PrepareProjectSources = (project: Project, options?: PrepareProjectSourcesOptions) => Promise<PreparedProjectSources | undefined>;
+
+/** Lists entry points declared by the project sources available to this attempt. */
+export async function mountedProjectTools(prepared: PreparedProjectSources | undefined, container: boolean) {
+  if (!prepared) return [];
+  return (await Promise.all(prepared.mounts.map(async ({ source, index }) => {
+    try {
+      const root = realpathSync(source);
+      const manifest = join(root, "package.json");
+      const info = lstatSync(manifest);
+      if (!info.isFile() || !info.size || info.size > 64 * 1024 || !inside(root, realpathSync(manifest))) return;
+      const mode = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+      const handle = await open(manifest, mode);
+      let data: Record<string, unknown>;
+      try {
+        const opened = await handle.stat();
+        if (!opened.isFile() || opened.dev !== info.dev || opened.ino !== info.ino || opened.size !== info.size) return;
+        const bytes = new Uint8Array(info.size);
+        const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0);
+        const current = await handle.stat();
+        if (bytesRead !== bytes.length || current.size !== info.size || current.mtimeMs !== info.mtimeMs) return;
+        data = JSON.parse(new TextDecoder().decode(bytes));
+      } finally {
+        await handle.close();
+      }
+      const entries: { name: string; argv: string[] }[] = [];
+      const validName = (name: string) => /^[a-z0-9][a-z0-9:_-]{0,79}$/i.test(name);
+      if (data.scripts && typeof data.scripts === "object" && !Array.isArray(data.scripts)) {
+        for (const [name, script] of Object.entries(data.scripts).slice(0, 32)) {
+          if (validName(name) && typeof script === "string" && script.trim()) entries.push({ name, argv: ["bun", "run", name] });
+        }
+      }
+      const bins = typeof data.bin === "string" && typeof data.name === "string"
+        ? { [data.name.split("/").at(-1)!]: data.bin } : data.bin;
+      if (bins && typeof bins === "object" && !Array.isArray(bins)) {
+        for (const [name, path] of Object.entries(bins).slice(0, 16)) {
+          if (!validName(name) || typeof path !== "string" || !/^(?:\.\/)?[a-z0-9_][a-z0-9_./-]*\.[cm]?[jt]sx?$/i.test(path)) continue;
+          try {
+            const entry = resolve(root, path);
+            if (inside(root, realpathSync(entry)) && lstatSync(entry).isFile()) {
+              entries.push({ name, argv: ["bun", "./" + path.replace(/^\.\//, "")] });
+            }
+          } catch { /* The entry is unavailable in this published source. */ }
+        }
+      }
+      if (!entries.length) return;
+      const fact = prepared.facts[index - 1];
+      const identifier = (value: unknown) => typeof value === "string" && /^[a-z0-9@._/:+-]{1,160}$/i.test(value) ? value : undefined;
+      return {
+        sourceIndex: index,
+        cwd: container ? projectSourceRoot + "/" + index : root,
+        package: identifier(data.name),
+        version: identifier(data.version),
+        revision: identifier(fact?.commit ?? fact?.source_revision ?? fact?.source_digest),
+        entries,
+      };
+    } catch {
+      return;
+    }
+  }))).filter(entry => entry !== undefined);
+}
 
 export function adoptForemanCheckouts(project: Project, workspace: string, factoryRoot: string) {
   const fetcher = new SourceFetcher({ cacheRoot: join(factoryRoot, "source-cache") });

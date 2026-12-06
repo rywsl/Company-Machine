@@ -18,6 +18,14 @@ Operator 的活动 Runtime Revision 可以附带 Foreman 确认的 sandbox grant
 
 平台只负责在 Harness 之间分发信息，不实现自有 Harness 或模型服务。生产数据和文件通过平台引用、摘要和受控挂载传递。
 
+## Operator 基础工具
+
+官方 Harness 启动时提供 `contract/tools.md`。运行 `bun "$MAO_PLATFORM_CONTRACT_ROOT/machine.mjs" tool.list` 可查询本次尝试的 Bun 运行环境和可用工具。响应中的 `projects` 列出已挂载来源的 `package.json` 脚本、CLI 入口、工作目录、版本和已知源码修订。平台受管镜像带有 Bun。自带镜像可通过其内部的 `bun --version` 核对环境，实际缺失时向 Foreman 报告。编写业务脚本优先复用已挂载的项目工具和 Bun。需要已有专用工具时，运行记录应写明所需能力与使用理由。需要独立业务能力时可调用 Machine。
+
+支持文件交付的 Operator 可以在 `MAO_OPERATOR_OUTPUT_DIR` 写入 UTF-8 HTML，用 `tool.html.print` 生成 PDF。参数 `html` 和 `pdf` 是同一暂存目录内的单层文件名。可选的 `requiredText` 接收若干 `{selector,text}`，要求打印布局中每个选择器恰有一个可见元素，元素文本与本次原始输入逐字相等，对应文字可从 PDF 字体映射提取。工具使用本工厂已安装的 Chrome 和独立的离线配置，支持内嵌 CSS、图像和字体，禁用外部请求和本地页面资源。
+
+成功响应携带暂存文件描述、大小、校验数量与两份文件的 SHA-256 摘要。工具调用和回执绑定当前 UnitRun 的执行租约，租约失效后无法执行操作。HTML 和 PDF 沿用同一套产物文件收取与鉴权。
+
 ## 可调用的 Bun Machine
 
 Foreman 使用 `business.machine.publish` 发布已归档项目目录里的 TS/JS 入口。请求带 `systemId`、`projectId`、`sourceId`、`name` 和相对目录的 `entrypoint`。可用 `usage` 描述输入参数和用法。每次发布固定一份源码快照。指定 `unitId` 再次发布时沿用该 Machine 的共享状态。

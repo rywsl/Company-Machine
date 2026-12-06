@@ -61,6 +61,7 @@ export function projectSourceFacts(project: Project, localAccess: boolean): Arra
       reference: source.kind === "local_folder" ? `intake://${project.id}/${source.id}` : undefined,
       name: typeof source.metadata.name === "string" ? source.metadata.name : undefined,
       download: digest ? `/api/v1/projects/${project.id}/files/${digest}` : undefined,
+      ...(digest ? { source_digest: digest } : {}),
     };
   });
 }

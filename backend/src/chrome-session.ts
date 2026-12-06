@@ -105,13 +105,13 @@ export class ChromeSession {
   }
 
   static async start(executable: string, profile: string, clock: Clock,
-    options: { native?: boolean; pinnedMajor?: number } = {}): Promise<ChromeSession> {
+    options: { native?: boolean; pinnedMajor?: number; offline?: boolean } = {}): Promise<ChromeSession> {
     await mkdir(profile, { recursive: true, mode: 0o700 });
     const native = options.native !== false;
     const pinnedMajor = options.pinnedMajor ?? defaultChromeMajor;
     const child = Bun.spawn([process.execPath, browserHostPath(),
       "--executable", executable, "--profile", profile, "--pinned-major", String(pinnedMajor),
-      ...(native ? [] : ["--headless"])],
+      ...(native ? [] : ["--headless"]), ...(options.offline ? ["--offline"] : [])],
     { stdout: "pipe", stderr: "pipe", stdin: "pipe" });
     let socket: WebSocket | undefined;
     try {

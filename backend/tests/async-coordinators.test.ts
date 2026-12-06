@@ -14,6 +14,7 @@ import { BunSqliteStateProvider } from "../src/storage-bun-sql";
 import { createMaterialFileStage } from "../src/material-files";
 import { prepareProjectSources } from "../src/project-source-mounts";
 import { HarnessEgressUnavailable, operatorStartupPermission } from "../src/harness-sandbox";
+import type { ContainerProvider, SandboxSpec } from "../runtime/podman";
 
 function processFor(lines: string[]) {
   const body = new TextEncoder().encode(`${lines.join("\n")}\n`);
@@ -29,6 +30,66 @@ function deferred() {
   const promise = new Promise<void>((done) => { resolve = done; });
   return { promise, resolve };
 }
+
+test("an async script Operator runs the pinned source after recovery and the current source after explicit retry", async () => {
+  const clock = new FakeClock();
+  const store = await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" })), { clock });
+  const sources: string[] = [];
+  const exits: number[] = [];
+  const open = async (spec: SandboxSpec) => {
+    expect(spec.network).toBe("none");
+    expect(spec.env).not.toHaveProperty("OPENAI_API_KEY");
+    expect(spec.env).toHaveProperty("MAO_SCRIPT_INPUT_FILE", "/mao/operator-script/input.json");
+    const runner = spec.mounts.find(({ target }) => target === "/mao/operator-script")!;
+    expect(runner.readonly).toBe(true);
+    const source = readFileSync(join(runner.source, "operator.mjs"), "utf8");
+    sources.push(source);
+    return {
+      name: spec.name,
+      async exec(argv: string[], options: { stdout: string }) {
+        if (argv[0] === "head") {
+          writeFileSync(options.stdout, JSON.stringify({
+            type: "mao.record", record_type: "artifact", kind: "report", ref: "report:first", summary: "Printed",
+          }), "utf8");
+        }
+        return { exitCode: argv[0] === "head" ? 0 : exits.shift() ?? 0, timedOut: false, durationMs: 0 };
+      },
+      async close() {},
+    };
+  };
+  const options = { store, scriptProvider: () => ({ name: "test-container", open }) as ContainerProvider,
+    spawn: () => { throw new Error("unexpected Harness launch"); } };
+  const first = new AsyncOperatorCoordinator(options);
+  const second = new AsyncOperatorCoordinator(options);
+  try {
+    const system = await store.createBusinessSystem({ name: "Script production" });
+    const project = await store.createProject({ businessSystemId: system.id, name: "Sample" });
+    const unit = await store.createBusinessUnit({ id: "script", kind: "operator", projectId: project.id,
+      businessSystemId: system.id, name: "Script", status: "ready", metadata: {
+        operator_mode: "script", script: { source: "oldSource" }, output_gate: { kind: "report" },
+      } });
+    const run = await store.createBusinessRun({ businessSystemId: system.id, dispatch: true });
+    const [initial] = await store.listUnitRuns(run.id);
+    expect(await store.getUnitExecution(initial.id)).toMatchObject({ unit: { metadata: { script: { source: "oldSource" } } } });
+    expect((await store.getUnitExecution(initial.id))?.profile).toBeUndefined();
+    await store.claimUnitRun(run.id, unit.id, "lost-worker");
+    await store.updateBusinessUnitScript(system.id, unit.id, "newSource");
+    clock.advance(60);
+    expect(await store.recoverStaleUnitRuns(clock.now().toISOString())).toEqual([initial.id]);
+    exits.push(17);
+    await Promise.all([first.dispatch(run.id), second.dispatch(run.id)]);
+    expect(sources).toEqual(["oldSource"]);
+    expect(await store.listUnitRuns(run.id)).toMatchObject([{ attempt: 1, status: "failed", error: "operator-script-execution-failed", outputs: [] }]);
+    expect(await store.retryBusinessRun(run.id)).toBeDefined();
+    await first.dispatch(run.id);
+    expect(sources).toEqual(["oldSource", "newSource"]);
+    expect(await store.listUnitRuns(run.id)).toMatchObject([{ attempt: 2, status: "completed", outputs: ["report:first"] }]);
+    expect((await store.getBusinessRun(run.id))?.status).toBe("completed");
+  } finally {
+    await Promise.all([first.close(), second.close()]);
+    await store.close();
+  }
+});
 
 test("async Harness preparation holds queued work and preserves already claimed execution images", async () => {
   const store = await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" })));

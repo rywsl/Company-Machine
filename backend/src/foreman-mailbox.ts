@@ -108,7 +108,8 @@ export const foremanMailboxContract = [
   "business.bind 使用 systemId、unitId、harness 和可选 profileId、model，只修改指定工位并返回前后绑定。profileId 为 null 时清除精确绑定。platform.harness.profiles 读取非机密的已配置 profile。对单一工位的调整，优先通过 platform.harness.configure 创建具名 Operator profile，再绑定该工位并用 business.units 复查。",
   "business.credential.delegate 使用 systemId、unitId、profileId 将当前厂长在同端点的同模型调用权委派给已绑定该 profile 的工位。配置目标 profile 时，使用 platform.harness.profiles 返回的完整 endpoint、interfaceType 和 model。business.credential.revoke 使用相同参数撤销调用。两者均只作用于目标工位。",
   "在业务系统级对话中用 business.operator.create 创建独立开发 Operator，传 systemId、name、可选 requirements、harness 和 model。响应返回 unitId。已有显式编排时，用 business.graph 将该工位加入运行。独立开发 Operator 可调用有权限的 Machine，并在运行日志中交付结果。",
-  "business.script.get 使用 systemId 和 unitId 读取 JavaScript Operator 脚本。business.script.update 使用 systemId、unitId 和 source 更新脚本。脚本修改只能通过厂长邮箱完成，语言固定为 JavaScript。",
+  "business.script.get 使用 systemId 和 unitId 读取 Bun JavaScript Operator 脚本。business.script.update 使用 systemId、unitId 和 source 更新脚本。经验巡检由你自主选择范围。若工位的完整职责可由程序承担，用有代表性的输入核对业务结果后，可将它切换为脚本 Operator。需要创作、编写新代码或临场判断的步骤可继续使用 Harness，复用已验证的工具。",
+  "business.operator.skill.list 使用 systemId 查看该业务的技能版本，可传 unitId 查看工位的验收记录。business.operator.skill.read 使用 systemId、unitId、versionId、path 查看文件。business.operator.skill.publish 使用 systemId、unitId、versionId、targetSystemId 将已验证版本放入目标业务的可选目录。",
   "用 business.machine.publish 发布可调用的 Bun Machine，传 systemId、projectId、sourceId、name、entrypoint，可用 usage 简述输入参数和用法。先发布目录来源，再用返回的 sourceId 登记该快照中的 TS/JS 入口。入口默认导出接收 {input,state,caller} 的函数，返回 {output,state}，省略 state 时沿用现有值。只在需要跨生产单元时传 access=factory。重新发布时传 unitId 保留 Machine 的共享数据。共享状态初始为 null，每次成功调用后保存为 JSON。",
   "使用 business.machine.browser.publish 发布网页 Machine，传 systemId、projectId、accountId、entryUrl、name，可选 usage 与 recipe。recipe 包含 steps 和 verify。可省略 recipe，由 Operator 在网页操作后提交验证通过的步骤。将 browser_account 资源绑定给新 Machine。跨生产单元时将 machine 资源绑定给调用方。business.machine.browser.rollback 使用 systemId、projectId、unitId 回退至上一个流程版本。recipe 只放可复用的业务选择器步骤；不要写验证码点击。平台遇到可见验证码或验证提示会暂停，Operator 用 machine.browser.captcha 解题后从原检查点恢复。",
   "脚本 Operator 可从 MAO_SCRIPT_INPUT_FILE 的 machines 读取本次运行同一项目的 Machine。执行真实调用时，用 stdout 输出 mao.machine_call JSONL，两条记录使用同一个 callId 与 machineId，phase 分别为 started 和 finished。可带 name、input、output 和 exitCode，失败时填 status=failed。不要把密钥写入调用记录。",
@@ -421,6 +422,23 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
     if (typeof args.source !== "string" || !args.source.trim() || args.source.length > 200_000) return;
     return { method: "PATCH", path: unitPath, body: { language: "javascript", source: args.source } };
   }
+  if (op === "business.operator.skill.list" || op === "business.operator.skill.read" || op === "business.operator.skill.publish") {
+    if (scope.projectId) return;
+    const skillsPath = path + "/operator-skills";
+    const versionId = args.versionId;
+    if (op === "business.operator.skill.list") {
+      if (unitId !== undefined && !identifier(unitId)) return;
+      return { method: "GET", path: skillsPath + (unitId ? "?unit_id=" + encodeURIComponent(unitId) : "") };
+    }
+    if (!identifier(unitId) || typeof versionId !== "string" || !/^sha256:[a-f0-9]{64}$/.test(versionId)) return;
+    if (op === "business.operator.skill.read") {
+      if (typeof args.path !== "string" || args.path.length > 280) return;
+      return { method: "GET", path: skillsPath + "?" + new URLSearchParams({ unit_id: unitId, version_id: versionId, path: args.path }) };
+    }
+    const targetSystemId = args.targetSystemId;
+    if (!identifier(targetSystemId) || !scope.systems.has(targetSystemId)) return;
+    return { method: "POST", path: skillsPath, body: { unitId, versionId, targetSystemId } };
+  }
   if (op === "business.improvements") return { method: "GET", path: path + "/improvements" };
   if (op === "business.revisions") return { method: "GET", path: path + "/runtime/revisions" };
   if (op === "business.controls") return { method: "GET", path: path + "/runtime/controls" };
@@ -675,6 +693,7 @@ function reported(op: string, value: unknown, scope: Scope): unknown {
     const script = object(value.script) ? value.script : object(unit.metadata) && object(unit.metadata.script) ? unit.metadata.script : undefined;
     return { id: unit.id, status: unit.status, language: script?.language, updated_at: script?.updated_at };
   }
+  if (op === "business.operator.skill.list" || op === "business.operator.skill.read" || op === "business.operator.skill.publish") return value;
   if (op === "business.bind" && object(value.unit) && object(value.binding)) {
     return { id: value.unit.id, harness: value.binding.harnessRuntime, model: value.binding.model, before: reportedOperatorBinding(value.before), operatorBinding: reportedOperatorBinding(value.binding) };
   }

@@ -7,6 +7,8 @@ import { FactoryError } from "./legacy/errors";
 import machineClient from "./operator-machine-client.mjs" with { type: "text" };
 import type { PlatformLocale } from "./platform-settings";
 import { machineDevelopmentOperations } from "./machine-development";
+import type { OperatorTools } from "./operator-tools";
+import { operatorSkillOperations, type OperatorSkillMailbox } from "./operator-skills";
 
 export const platformContractTarget = "/factory/ctl/platform";
 export const platformContractEnv = "MAO_PLATFORM_CONTRACT_ROOT";
@@ -34,9 +36,9 @@ export function writeOperatorToolManifest(root: string, manifest: OperatorToolMa
 const CONTRACTS: Record<string, string> = {
   "machines.md": [
     "# Calling a published Machine",
-    "Run node (or bun) \"$MAO_PLATFORM_CONTRACT_ROOT/machine.mjs\" machine.list. Use {\"after\":\"<nextCursor>\"} as the JSON argument for another page.",
+    "Run bun \"$MAO_PLATFORM_CONTRACT_ROOT/machine.mjs\" machine.list. Use {\"after\":\"<nextCursor>\"} as the JSON argument for another page.",
     "Use the returned id and usage. Run the same client with machine.call and a JSON argument containing machineId, input and requestId. Choose a distinct requestId per logical call and reuse it on retry within this unit run.",
-    "In a Bun or Node script, import { request } from the file URL for MAO_PLATFORM_CONTRACT_ROOT/machine.mjs. await request('machine.list') returns {items,nextCursor}. await request('machine.call',{machineId,input,requestId}) returns {output}.",
+    "In a Bun script, import { request } from the file URL for MAO_PLATFORM_CONTRACT_ROOT/machine.mjs. await request('machine.list') returns {items,nextCursor}. await request('machine.call',{machineId,input,requestId}) returns {output}.",
     "A Machine receives the platform-verified caller and can maintain shared JSON state across calls.",
     "A Developer with MAO_MACHINE_WORKSPACE may use machine.dev.create, list, status, checkout, commit, branch, history, diff and request. Use a relative workspaceDir for checkout and commit. Commit requires expectedHead from checkout or history, or null for a new branch. Request passes the proposed scope and reason to the Foreman. Use machine.dev.publish with a commit or machine.dev.rollback with a releaseId once your publisher authorization is active.",
     "A Machine with kind=browser uses an authorized Chrome account. machine.call returns status=completed or status=needs_agent. For needs_agent, keep the original machineId, requestId, input and UnitRun. Use machine.browser.observe to inspect the existing tab, machine.browser.step with a step to continue, then machine.browser.repair with verify to save the observed successful steps as a revision.",
@@ -48,6 +50,24 @@ const CONTRACTS: Record<string, string> = {
     "For a native-resolution image, pass screenshot:true to browser.session.observe or machine.browser.observe. Read attachment.path relative to MAO_OPERATOR_MAILBOX. Images are private to this attempt. The response also includes coordinateSpace for full-viewport screenshots.",
     "Import mountVisualWatcher from machine.mjs in your sandbox. Pass {sessionId} or {machineId,requestId,input}, and your own async handler. The handler receives {screenshot,notify,request,watchId,sequence}. It may load code from a mounted version of a project, retain state, inspect the image, or call a granted Machine. screenshot() returns a local PNG path. notify(message) writes a private notice for the Operator. Use watch.notices({signal}) to receive notifications and await watch.close() to detach.",
     "Programs in any language can call browser.session.watch or machine.browser.watch. Wait for a change using browser.watch.next with watchId and after (initially 0); pass the returned seq in the next wait. browser.watch.nextNotice uses an independent notice cursor. Use browser.watch.frame, browser.watch.notify and browser.watch.unmount for the same watchId. The per-attempt files are also available to native directory watchers.",
+  ].join("\n"),
+  "tools.md": [
+    "# Basic Operator tools",
+    "",
+    "Use the mounted project and Bun first. Run bun \"$MAO_PLATFORM_CONTRACT_ROOT/machine.mjs\" tool.list to discover this attempt's tools and runtime. When Bun is unavailable, report that capability and its execution environment to the Foreman.",
+    "The projects field lists package scripts and CLI entry points in mounted sources, with the working directory, package version and source revision when known. Use the listed argv from its cwd when it matches the task. If a specialized existing tool is needed, explain the missing capability in the run.",
+    "Use tool.html.print when listed to render self-contained static UTF-8 HTML as PDF. Write HTML to MAO_OPERATOR_OUTPUT_DIR and pass its basename as html and a new PDF basename as pdf.",
+    "Set requiredText to a list of {selector,text} checks when exact text matters. The selector must identify one visible element in the print layout. Pass text from this run's input unchanged. Rendered PDF text must be embedded and extractable.",
+    "The renderer uses fresh offline Chrome. Inline CSS and data: images and fonts are supported. Submit the HTML and returned PDF staged files as one record.",
+    "Use a published Machine for a separate business capability. Keep file processing and basic script execution within the Operator.",
+  ].join("\n"),
+  "skills.md": [
+    "# Operator skills",
+    "Begin by reading operator-skills.json in MAO_PLATFORM_CONTRACT_ROOT when it exists. It lists the current pinned skill version, when it applies, and its files.",
+    "Use a matching skill for the task. To record a real trial through the Harness, run its pinned Bun file directly with bun and the absolute mounted path. Read a guidance-only version directly with cat. Complete the normal output checks.",
+    "After discovering a reusable correction, use the platform mailbox client machine.mjs to call operator.skill.save with key, summary, applicability and files [{path,content}]. Save concise guidance and reusable Bun source. Use placeholders for people, secrets and run-specific inputs.",
+    "operator.skill.list shows local history and verification. operator.skill.rollback takes expectedVersionId and expectedGeneration from the listed head.",
+    "operator.skill.catalog shows versions published to this business system. operator.skill.adopt takes versionId and an optional local key and proposes a local trial.",
   ].join("\n"),
   "message-port.md": [
     "# Operator message port",
@@ -152,7 +172,8 @@ export interface OperatorMailbox {
 
 /** Creates the per-attempt mailbox shared by script and official Harness Operators. */
 export function openOperatorMailbox(onSignal?: (args: Record<string, unknown>) => void | Promise<void>,
-  machines?: (op: string, args: Record<string, unknown>, id: string, vision?:AttemptBrowserVision) => Promise<unknown>): OperatorMailbox {
+  machines?: (op: string, args: Record<string, unknown>, id: string, vision?:AttemptBrowserVision) => Promise<unknown>,
+  tools?: OperatorTools, skills?: OperatorSkillMailbox): OperatorMailbox {
   const root = mkdtempSync(join(tmpdir(), "mao-operator-"));
   mkdirSync(join(root, "requests"), { recursive: true, mode: 0o1777 });
   chmodSync(join(root, "requests"), 0o1777);
@@ -161,6 +182,22 @@ export function openOperatorMailbox(onSignal?: (args: Record<string, unknown>) =
   let active = true;
   const server = new CtlServer(root, {
     handle: async ({ id, op, args }) => {
+      if (active && skills && operatorSkillOperations.has(op)) {
+        try {
+          return { id, ok: true, result: await skills(op, args), error: null };
+        } catch (error) {
+          const code = error instanceof Error && /^OPERATOR_SKILL_[A-Z_]+$/.test(error.message) ? error.message : "OPERATOR_SKILL_UNAVAILABLE";
+          return { id, ok: false, result: null, error: { code, message: "无法完成本次工位技能操作" } };
+        }
+      }
+      if (active && tools && (op === "tool.list" || op === "tool.html.print")) {
+        try {
+          return { id, ok: true, result: await tools.handle(op, args), error: null };
+        } catch (error) {
+          if (!(error instanceof FactoryError)) throw error;
+          return { id, ok: false, result: null, error: { code: error.code, message: error.message } };
+        }
+      }
       if (active && machines && (machineDevelopmentOperations.has(op) || ["machine.list", "machine.call", "machine.browser.observe", "machine.browser.step", "machine.browser.repair",
         "machine.browser.watch", "machine.browser.captcha", "browser.session.list", "browser.session.observe", "browser.session.step","browser.session.watch", "browser.session.captcha",
         "browser.watch.next","browser.watch.nextNotice","browser.watch.frame","browser.watch.notify","browser.watch.unmount"].includes(op))) {
@@ -183,7 +220,7 @@ export function openOperatorMailbox(onSignal?: (args: Record<string, unknown>) =
   return {
     root,
     server,
-    stop: async () => { active = false; vision.close(); await server.stop(); },
-    remove: () => { vision.close(); rmSync(root, { recursive: true, force: true, maxRetries: 3 }); },
+    stop: async () => { active = false; tools?.close(); vision.close(); await server.stop(); },
+    remove: () => { tools?.close(); vision.close(); rmSync(root, { recursive: true, force: true, maxRetries: 3 }); },
   };
 }

@@ -33,6 +33,7 @@ import { foremanContainerNetwork, harnessControlPlaneRoot, harnessEndpointEnv, h
 import { harnessConfigurationProfileId, harnessProfileDirectory, operatorBindingRequestFailure, operatorBindingView, operatorConfigurationImpact, operatorConfigurationState, operatorConfigurationTasks, operatorContainerNetwork, operatorProfileImpact, parseDeveloperOperator, parseOperatorBinding } from "./operator-binding";
 import { modelCredentialEndpoint, operatorCredentialChange, operatorCredentialKey } from "./operator-credential-delegation";
 import { managementCapabilities, managementCapabilityDocument } from "./management-capabilities";
+import { handleOperatorSkillManagement, OperatorSkills, readOperatorSkillHistory } from "./operator-skills";
 import { ensureHarnessAdapter } from "./harness-adapters";
 import { missingArchiveBindings, rebindArchiveResources } from "./archive-workflow";
 import { archiveReviewOperatorId } from "./archive-review";
@@ -472,6 +473,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     return latest?.image === image && latest.image_origin === "managed" ? latest : undefined;
   };
   const dispatchersPromise: Promise<AsyncDispatchers> = Promise.all([storePromise, kernelPromise, machineWeb]).then(([store, kernel, web]) => options.dispatchers ?? createAsyncDispatchers({
+    skills: new OperatorSkills(store.db, storage.blob, () => store.clock.now().toISOString()),
     machineDevelopment:web.development,
     authoredMachines: new AuthoredMachineRuntime({ provider: () => runtime, prepareSources, state: asyncAuthoredMachineState(store.db), browser: new BrowserMachineRuntime(store.db, managedBrowser), postgres:web.callablePostgres }),
     store, cwd: options.cwd, spawn: options.spawn, acpSpawn: options.acpSpawn, deepSeekCheckpointRoot: asyncRoot,
@@ -511,6 +513,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         objectiveCloseout ? 0 : null, objectiveCloseout ? offlineObjectiveWorkerProfile : undefined, foremanProfileDigest));
     },
     materialStage: () => createMaterialFileStage(storage.blob),
+    scriptProvider: () => runtime,
+    chrome: { chromeRoot: join(asyncRoot, "browser", "runtime"), chromeExecutable: options.browser?.executable },
     machine: async (runId, unitRunId, workerStore, claimId, signal) => {
       const run = await workerStore.getBusinessRun(runId);
       const binding = run?.metadata.kernel as { execution?: string } | undefined;
@@ -644,9 +648,15 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       }, () => { if (!stopped) void business.appendEvent("harness.image.waiting", { runtime: definition.id }).catch(() => {}); });
     }
   };
+  let nextExperienceCheck = 0;
   const recoverQueuedWork = () => recovery ??= (async () => {
     if (stopped) return;
     const [business, dispatchers] = await Promise.all([storePromise, dispatchersPromise]);
+    const now = business.clock.now().getTime();
+    if (now >= nextExperienceCheck) {
+      await business.queueExperienceReview();
+      nextExperienceCheck = now + 60_000;
+    }
     await recoverManagedArchiveInstallations({ store: business, env }).catch(() => {
       console.error("Pending Machine PostgreSQL installation cleanup will be retried");
     });
@@ -2018,6 +2028,19 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         await business.appendEvent("business-unit.machine.published", { unitId, businessSystemId: systemId, projectId });
         return response({ id: unitId, status: "ready", recipeId }, 201);
       }
+      const skillsMatch = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/operator-skills$/);
+      if (skillsMatch && (method === "GET" || method === "POST")) {
+        const denied = roleDenied("foreman");
+        if (denied) return denied;
+        const systemId = id(skillsMatch[1]);
+        if (!hasWholeSystemScope(systemId)) return response({ code: "FORBIDDEN_SCOPE" }, 403);
+        if (!await business.getBusinessSystem(systemId)) return response({ code: "BUSINESS_SYSTEM_NOT_FOUND" }, 404);
+        const skills = new OperatorSkills(business.db, storage.blob, () => business.clock.now().toISOString());
+        return handleOperatorSkillManagement(request, skills, systemId, async unitId => {
+          const unit = await business.getBusinessUnit(unitId);
+          return unit?.kind === "operator" && unit.businessSystemId === systemId;
+        }, async targetId => Boolean(hasWholeSystemScope(targetId) && await business.getBusinessSystem(targetId)));
+      }
       const scriptMatch = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/units\/([^/]+)\/script$/);
       if (scriptMatch && method === "GET") {
         const systemId = id(scriptMatch[1]);
@@ -2937,9 +2960,14 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         }
         const waits = await foremanActionContext(business.db, { systemId, runId: run.id, projectId: projectId ?? undefined, unitRunIds: scoped || selected ? units.map(({ id }) => id) : undefined, limit: 32 });
         const byUnit = new Map(waits.map((wait) => [wait.unitRunId, wait]));
-        const evidence = await readDispatchEvidence(business.db, run.id, units.map(unit => unit.id));
+        const unitIds = units.map(unit => unit.id);
+        const [evidence, skillHistory] = await Promise.all([
+          readDispatchEvidence(business.db, run.id, unitIds),
+          readOperatorSkillHistory(business.db, unitIds),
+        ]);
         return response({ id: run.id, status: run.status, trigger: run.trigger, units: units.map(({ id, unitId, status, error, attempt }) => ({
           id, unitId, status, error, attempt, wait: byUnit.get(id), dispatchHistory: evidence.get(id) ?? [],
+           ...(skillHistory.has(id) && { skillHistory: skillHistory.get(id) }),
         })) });
       }
       const faultExternalWait = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/runs\/([^/]+)\/fault-wait$/);

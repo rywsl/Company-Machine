@@ -8,6 +8,7 @@ const executable = args.get("--executable");
 const profile = args.get("--profile");
 const pinnedMajor = Number.parseInt(args.get("--pinned-major") ?? "", 10);
 const headless = process.argv.includes("--headless");
+const offline = process.argv.includes("--offline");
 
 function fail(message) {
   console.log(JSON.stringify({ error: message }));
@@ -40,6 +41,8 @@ try {
       "--window-size=1280,800",
       "--no-first-run",
       "--no-default-browser-check",
+      ...(offline ? ["--disable-background-networking", "--no-pings", "--proxy-server=http://127.0.0.1:9",
+        "--proxy-bypass-list=<-loopback>", "--host-resolver-rules=MAP * ~NOTFOUND"] : []),
       ...(headless ? [`--user-agent=${headlessUserAgent(pinnedMajor)}`, "--screen-info={1920x1080}"] : []),
     ],
   });
