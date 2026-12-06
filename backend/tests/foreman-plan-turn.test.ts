@@ -26,6 +26,8 @@ test("keeps each trigger with its own reply and moves newly completed turns to t
 import { ForemanPlanTurn } from "../src/foreman-plan-turn";
 import { nextForemanPlan, type ForemanPlan, type ForemanPlanEntry } from "../src/foreman-plans";
 import { openForemanMailbox } from "../src/foreman-mailbox";
+import { decodeAcpLine } from "../src/acp";
+import { foremanTurnDiagnostics, harnessForemanToolReceipt } from "../src/foreman-tool-diagnostics";
 import { HarnessTurn } from "../src/harness-turn";
 import { FakeClock, SystemClock } from "../src/legacy/foundation";
 
@@ -77,6 +79,35 @@ async function askMailbox(root: string, index: number, op: string, args: Record<
   for (let i = 0; i < 100 && !existsSync(result); i++) await new Promise((resolve) => setTimeout(resolve, 10));
   return JSON.parse(await Bun.file(result).text());
 }
+
+test("diagnoses Guardian and mailbox denials separately from ordinary tool failure", async () => {
+  const acp = (update: Record<string, unknown>) => decodeAcpLine(JSON.stringify({ jsonrpc: "2.0", method: "session/update",
+    params: { sessionId: "fixture", update } }))!;
+  const started = harnessForemanToolReceipt(acp({ sessionUpdate: "tool_call", toolCallId: "exec-fixture", kind: "execute", title: "private command and arguments", rawInput: { privateValue: "context fixture" } }));
+  expect(started).toEqual({ toolName: "exec_command", toolCallId: "exec-fixture", toolStatus: "in_progress", diagnosticSource: "harness_tool" });
+  const failed = (toolCallId: string) => harnessForemanToolReceipt(acp({ sessionUpdate: "tool_call_update", toolCallId, status: "failed", rawOutput: { reasoning: "private provider reason" } }));
+  const row = (seq: number, type: string, data: Record<string, unknown>, inboxId = "current") =>
+    ({ seq, type, data: JSON.stringify({ ...data, inboxId }), created_at: "2026-01-01T00:00:00Z" });
+  const diagnostic = foremanTurnDiagnostics([
+    row(5, "foreman.session.tool.finished", failed("guardian_assessment:other"), "another"),
+    row(4, "foreman.session.tool.finished", failed("guardian_assessment:fixture")),
+    row(3, "foreman.session.tool.finished", failed("exec-fixture")),
+    row(2, "foreman.mailbox.op", { op: "business.bind", ok: false, code: "FOREMAN_PLAN_READ_ONLY", target: "private scope" }),
+    row(1, "foreman.session.permission.mode", { permissionMode: "read-only" }),
+  ], "current");
+  expect(diagnostic).toEqual({ permissionMode: "read-only", failures: [
+    { seq: 4, at: "2026-01-01T00:00:00Z", source: "codex_guardian", status: "failed" },
+    { seq: 3, at: "2026-01-01T00:00:00Z", source: "harness_tool", status: "failed" },
+    { seq: 2, at: "2026-01-01T00:00:00Z", source: "mao_mailbox", status: "failed", op: "business.bind", code: "FOREMAN_PLAN_READ_ONLY" },
+  ] });
+  const mailbox = openForemanMailbox({ inboxId: "current", systems: new Set(), projectSystem: () => undefined,
+    readOnly: true, diagnostics: () => diagnostic }, async () => { throw new Error("diagnostics must stay local"); });
+  try {
+    expect(await askMailbox(mailbox.root, 1, "foreman.diagnostics.get")).toMatchObject({ ok: true, result: diagnostic });
+    expect(await askMailbox(mailbox.root, 2, "foreman.diagnostics.get", { inboxId: "another" })).toMatchObject({ ok: false });
+    expect(mailbox.operationCount).toBe(0);
+  } finally { await mailbox.stop(); mailbox.remove(); }
+});
 
 test("publishes complete plans, leaving clarification and fenced examples as chat", async () => {
   const { plan, current } = fixture();

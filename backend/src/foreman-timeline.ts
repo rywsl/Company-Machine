@@ -1,3 +1,5 @@
+import { foremanMailboxReceipt, foremanToolReceipt } from "./foreman-tool-diagnostics";
+
 export const foremanTimelinePageSize = 200;
 
 export const foremanTimelineQuery = `
@@ -22,9 +24,9 @@ export function projectForemanTimeline(rows: ForemanTimelineRow[], inboxIds: Set
     if (!data) return [];
     const inboxId = data.inboxId ?? data.inbox_id;
     if (typeof inboxId !== "string" || !inboxIds.has(inboxId)) return [];
-    const keys = row.type === "foreman.reply.delta" ? ["text"] : row.type === "foreman.mailbox.op"
-      ? ["op", "target", "ok", "code"] : ["toolName", "toolCallId", "callId", "toolStatus"];
-    const details = Object.fromEntries(keys.flatMap((key) => typeof data[key] === "string" || typeof data[key] === "boolean" ? [[key, data[key]]] : []));
+    const details = row.type === "foreman.reply.delta" ? typeof data.text === "string" ? { text: data.text } : {}
+      : row.type === "foreman.mailbox.op" ? { ...foremanMailboxReceipt(data), diagnosticSource: "mao_mailbox" }
+        : foremanToolReceipt(data, row.type === "foreman.session.tool.started" ? "started" : "finished");
     return [{ id: row.id, seq: Number(row.seq), kind: row.type, at: row.created_at, data: { inboxId, ...details } }];
   });
   return { items, cursor: Number(rows.at(-1)?.seq ?? after), hasMore: rows.length === foremanTimelinePageSize };

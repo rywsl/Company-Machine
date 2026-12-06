@@ -10,11 +10,12 @@ import { operatorStartupPermission } from "./harness-sandbox";
 import type { AcpSpawn } from "./acp";
 import type { Artifact, BusinessUnit, UnitRun } from "./models";
 import { operatorRecordType, projectCredentialName } from "./operator";
-import { isDeveloperOperator, operatorContainerNetwork, operatorHarnessMismatch } from "./operator-binding";
+import { isDeveloperOperator, operatorContainerNetwork, operatorModelSelection } from "./operator-binding";
 import { projectSourceFacts } from "./project-sources";
 import { authoredProjectSourceFormat } from "./authored-project-source";
 import { materialOutputRoot, type createMaterialFileStage, type StagedMaterialFile } from "./material-files";
 import { openForemanMailbox, foremanAuthoredProjectContract, foremanMachineDevelopmentContract, foremanMailboxContract, foremanPermissionSignalQuery, type ForemanMailboxMutation, type ForemanPermissionSignal } from "./foreman-mailbox";
+import { foremanDiagnosticQueries, foremanPermissionMode, foremanTurnDiagnostics, harnessForemanToolReceipt } from "./foreman-tool-diagnostics";
 import { isOfflineObjectiveProfile } from "./objective-discovery";
 import { getActivePlatformSettings } from "./platform-settings";
 import { promptText } from "./prompt-catalog";
@@ -471,6 +472,15 @@ export class AsyncForemanCoordinator {
               workspace: workspace ? { root: workspace, container: Boolean(profile.image) } : undefined },
             mutate: this.options.foremanMutation?.bind(undefined, id, claimToken),
             canWrite: () => plan.canWrite,
+            onOperation: async record => { await store.appendEvent("foreman.mailbox.op", record); },
+            diagnostics: async () => {
+              if (!await store.ownsForemanClaim(id, claimToken)) return;
+              const queries = foremanDiagnosticQueries(store.db.dialect);
+              const args = [envelope.createdAt, id, id];
+              const mode = await store.db.query(queries.mode).all(...args);
+              const failures = await store.db.query(queries.failures).all(...args);
+              if (await store.ownsForemanClaim(id, claimToken)) return foremanTurnDiagnostics([...mode, ...failures], id);
+            },
             readOnly: readOnlyResult,
             resultRunId: readOnlyResult && typeof message?.metadata.run_id === "string" ? message.metadata.run_id : undefined,
           },
@@ -511,13 +521,14 @@ export class AsyncForemanCoordinator {
       const priorMode = resumeId ? (await store.getPlatformRecord(foremanNativeModeKey(profile.id, profile.runtime, resumeId)))?.value.mode : undefined;
       const requestSession = (attemptResumeId?: string, requireResume = false) => turn.start(transport, {
         task,
-        contract: readOnlyResult
+        contract: (readOnlyResult
           ? promptText(locale, "foreman.readOnlyContract")
           : planning
             ? promptText(locale, "foreman.planContract") + (mailbox ? ` ${foremanMailboxContract}` : "")
             : promptText(locale, "foreman.contract") + " " + promptText(locale, "foreman.diagnosis") + (mailbox ? ` ${foremanMailboxContract}` : "")
             + (mailbox && workspace && this.options.captureProjectSource ? ` ${foremanAuthoredProjectContract}` : "")
-            + (mailbox && this.options.machineDevelopment ? ` ${foremanMachineDevelopmentContract}` : ""),
+            + (mailbox && this.options.machineDevelopment ? ` ${foremanMachineDevelopmentContract}` : ""))
+          + (mailbox ? ` ${promptText(locale, "foreman.diagnosticsContract")}` : ""),
         model: profileText(profile, "model", ""),
         requireModelSelection: Boolean(profile.model),
         thinkingEffort: typeof profile.thinking_effort === "string" ? profile.thinking_effort : undefined,
@@ -552,6 +563,15 @@ export class AsyncForemanCoordinator {
         for await (const event of turn.events(session)) {
           if (!await store.ownsForemanClaim(id, claimToken)) return "foreman-claim-lost";
           if (event.sessionId && event.sessionId !== officialSessionId) await recordOfficialSession(event.sessionId);
+          const permissionMode = event.type === "record" && !event.raw ? foremanPermissionMode(event.metadata?.foremanPermissionMode) : undefined;
+          if (permissionMode) {
+            await store.appendEvent("foreman.session.permission.mode", { inboxId: id, permissionMode });
+            continue;
+          }
+          if (event.type === "tool.started" || event.type === "tool.finished") {
+            await store.appendEvent(`foreman.session.${event.type}`, { inboxId: id, ...harnessForemanToolReceipt(event) });
+            continue;
+          }
           if (event.type === "plan.update" && event.plan) {
             await plan.observeUpdate(event.plan);
           }
@@ -717,7 +737,6 @@ export class AsyncOperatorCoordinator {
     if (!dispatchAllowed) return false;
     const runs = await store.listUnitRuns(runId);
     const units = new Map(runs.map((unitRun) => [unitRun.unitId, unitRun]));
-    const profiles = await store.listHarnessProfiles();
     let progressed = false;
     const workers: Promise<void>[] = [];
     for (const queued of runs) {
@@ -742,7 +761,7 @@ export class AsyncOperatorCoordinator {
       const profile = execution.profile;
       const pendingReason = unit.kind === "machine" && !this.options.machine ? "machine-dispatcher-not-configured"
         : unit.kind === "operator" && !profile
-          ? operatorHarnessMismatch(unit.harnessRuntime, profiles) ?? "operator-harness-not-configured"
+          ? execution.bindingFailure ?? "operator-harness-not-configured"
           : undefined;
       if (pendingReason) {
         if (queued.status === "queued") await store.completeUnitRun(queued.id, "waiting_resources", [], pendingReason);
@@ -919,6 +938,8 @@ export class AsyncOperatorCoordinator {
       } : { ref });
       const environment = Object.values(credentials);
       const { definition, transport } = transportFor(profile, this.options.spawn, this.options.acpSpawn, turn);
+      const { model, explicitModel } = operatorModelSelection(unit, profile);
+      if (!model) throw new Error("operator-model-invalid");
       const receipt = await store.getUnitCheckpointReceipt(claimed.id);
       const checkpointRoot = this.options.deepSeekCheckpointRoot;
       const shared = definition.id === "deepseek-harness" && profile.image && checkpointRoot ? this.options.deepSeekHandoff : undefined;
@@ -976,10 +997,10 @@ export class AsyncOperatorCoordinator {
           + (outputGate ? ` ${promptText(getActivePlatformSettings().promptLocale, "operator.outputGate")}` : "")
           + (resuming ? ` ${promptText(getActivePlatformSettings().promptLocale, "operator.resume")}` : "")
           + (!developer && stage ? ` ${promptText(getActivePlatformSettings().promptLocale, "operator.stage", { path: materialOutputRoot })}` : ""),
-        model: unit.model ?? profileText(profile, "model", ""),
+        model,
         resumeId: definition.supportsResume ? execution.resumeId : undefined,
         requireSessionResume: resuming,
-        requireModelSelection: Boolean(unit.model),
+        requireModelSelection: explicitModel,
         thinkingEffort: typeof profile.thinking_effort === "string" ? profile.thinking_effort : undefined,
         contextTokens: profileNumber(profile, "context_tokens", 256000),
         cwd: this.options.cwd ?? harnessControlPlaneRoot,
@@ -1001,7 +1022,7 @@ export class AsyncOperatorCoordinator {
             root: this.options.deepSeekCheckpointRoot,
             unitRunId: claimed.id,
             claimId,
-            binding: [profile.id, profile.image, unit.model ?? profileText(profile, "model", ""), revision?.id ?? ""],
+            binding: [profile.id, profile.image, model, revision?.id ?? ""],
             required: recovering,
             engineId: execution.checkpointEngine,
             bindEngine: (engineId) => store.bindUnitCheckpointEngine(claimed.id, claimId, engineId),

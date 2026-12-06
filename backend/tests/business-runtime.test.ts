@@ -599,7 +599,8 @@ describe("Bun business execution loop", () => {
     try {
       const profile = await request("/api/web/harnesses/configure", "POST", { runtime: "claude-code", role: "operator", model: "fixture" });
       expect(profile.status).toBe(200);
-      const intake = await request("/api/v1/projects/intake", "POST", { name: "Harness mismatch", repo_url: "https://example.test/project.git" });
+      const intake = await request("/api/v1/projects/intake", "POST", { name: "Harness mismatch", repo_url: "https://example.test/project.git",
+        metadata: { operator_runtime: "OperatorRuntime:Codex@1" } });
       expect(intake.status).toBe(201);
       const project = await intake.json() as { id: string; businessSystemId: string };
       const unitId = `${project.id}:operator`;
@@ -609,7 +610,11 @@ describe("Bun business execution loop", () => {
       const mismatch = {
         reason: "operator-harness-mismatch", requiredRuntime: "codex", configuredRuntimes: ["claude-code"],
       };
-      expect(nodes.find(({ id }) => id === unitId)).toMatchObject({ operatorBinding: { harnessRuntime: "codex", ...mismatch } });
+      expect(nodes.find(({ id }) => id === unitId)).toMatchObject({ operatorBinding: { requestedRuntime: "codex", harnessRuntime: "codex", ...mismatch } });
+      const unbound = app.store.createIntake({ name: "No runtime selected", business_system_id: app.store.createBusinessSystem({ name: "Separate workarea" }).id });
+      const otherUnit = app.store.getBusinessUnit(unbound.id + ":operator");
+      expect(otherUnit?.harnessRuntime).toBeUndefined();
+      expect(resolveOperatorBinding(otherUnit!, app.store.listHarnessProfiles())).toMatchObject({ model: "fixture", explicitModel: false });
 
       const started = await request(`${systemRoute}/runs`, "POST", {});
       expect(started.status).toBe(201);

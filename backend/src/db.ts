@@ -1133,8 +1133,8 @@ export class SqliteStore {
       if (!project.secretRequests.some(({ id }) => id === secret.id)) project.secretRequests.push(secret);
     }
     if (project.businessSystemId && !input.skip_default_units) {
-      const operatorRuntime = typeof project.metadata.operator_runtime === "string" ? project.metadata.operator_runtime : "codex";
-      const operatorModel = typeof project.metadata.operator_model === "string" ? project.metadata.operator_model : "default";
+      const operatorRuntime = typeof project.metadata.operator_runtime === "string" ? project.metadata.operator_runtime : null;
+      const operatorModel = typeof project.metadata.operator_model === "string" ? project.metadata.operator_model : null;
       this.db.query(this.ignoreInsert("INSERT OR IGNORE INTO business_units (id,business_system_id,project_id,kind,name,harness_runtime,model,machine_ref,status,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)"))
         .run(`${project.id}:operator`, project.businessSystemId, project.id, "operator", `${project.name} Operator`, operatorRuntime, operatorModel, null, "pending", json({ source: "intake" }), timestamp, timestamp);
       const source = project.sources[0];

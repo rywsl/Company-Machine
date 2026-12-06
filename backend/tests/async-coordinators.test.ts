@@ -486,7 +486,7 @@ test("async Operator coordinator does not fall back to an unrelated Harness prof
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
     const completed = await json(`/api/async/runs/${run.body.id}`);
-    expect(completed.body.units[0]).toMatchObject({ status: "waiting_resources", error: "operator-harness-not-configured" });
+    expect(completed.body.units[0]).toMatchObject({ status: "waiting_resources", error: "operator-harness-unsupported" });
   } finally {
     await app.shutdown();
     rmSync(root, { recursive: true, force: true });
@@ -495,12 +495,12 @@ test("async Operator coordinator does not fall back to an unrelated Harness prof
 
 async function checkAsyncHarnessWaitRecovery(resume: "configuration" | "startup recovery") {
   const root = mkdtempSync(join(tmpdir(), "mao-async-binding-resume-"));
-  const invocations: string[] = [];
+  const invocations: string[][] = [];
   const app = createAsyncApp({
     root,
     env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" },
     spawn: (argv) => {
-      invocations.push(argv[0]);
+      invocations.push(argv);
       return processFor([
         JSON.stringify({ type: "mao.record", kind: "report", ref: "material://binding", summary: "Binding verified" }),
         JSON.stringify({ type: "turn.completed" }),
@@ -511,7 +511,8 @@ async function checkAsyncHarnessWaitRecovery(resume: "configuration" | "startup 
     const store = await app.store;
     const system = await store.createBusinessSystem({ name: "Binding recovery" });
     const project = await store.createProject({ businessSystemId: system.id, name: "Binding project" });
-    await store.createBusinessUnit({ id: "operator-1", businessSystemId: system.id, projectId: project.id, kind: "operator", name: "Operator", harnessRuntime: "codex", status: "ready", metadata: {} });
+    await store.createBusinessUnit({ id: "operator-1", businessSystemId: system.id, projectId: project.id, kind: "operator", name: "Operator",
+      harnessRuntime: "OperatorRuntime:Codex@1", model: "default", status: "ready", metadata: {} });
 
     const path = `http://localhost/api/async/business-systems/${system.id}/runs`;
     const startRun = async () => {
@@ -562,7 +563,9 @@ async function checkAsyncHarnessWaitRecovery(resume: "configuration" | "startup 
       expect(unit.error).toBeUndefined();
       expect(unit.outputs).toEqual(["material://binding"]);
     }
-    expect(invocations).toEqual(["codex", "codex"]);
+    expect(invocations.map(argv => [argv[0], argv[argv.indexOf("--model") + 1]])).toEqual([
+      ["codex", "test-model"], ["codex", "test-model"],
+    ]);
   } finally {
     await app.shutdown();
     rmSync(root, { recursive: true, force: true });
@@ -572,6 +575,59 @@ async function checkAsyncHarnessWaitRecovery(resume: "configuration" | "startup 
 for (const resume of ["configuration", "startup recovery"] as const) {
   test(`async Operator resumes missing and mismatched Harness waits through ${resume}`, () => checkAsyncHarnessWaitRecovery(resume));
 }
+
+test("async Operator binding and actual dispatch select independent profiles for two workstations", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-async-binding-workstations-"));
+  const invocations: string[][] = [];
+  const app = createAsyncApp({
+    root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" },
+    spawn: (argv) => {
+      invocations.push(argv);
+      return processFor([
+        JSON.stringify({ type: "mao.record", kind: "report", ref: "material://binding-" + argv[0], summary: "Binding verified" }),
+        JSON.stringify({ type: "turn.completed" }),
+      ]);
+    },
+  });
+  try {
+    const store = await app.store;
+    const system = await store.createBusinessSystem({ name: "Two workstations" });
+    const project = await store.createProject({ businessSystemId: system.id, name: "Fixture" });
+    await store.createBusinessUnit({ id: "delivery", businessSystemId: system.id, projectId: project.id,
+      kind: "operator", name: "Delivery", status: "ready", metadata: {}, harnessRuntime: "OperatorRuntime:Codex@3", model: "default" });
+    await store.createBusinessUnit({ id: "review", businessSystemId: system.id, projectId: project.id,
+      kind: "operator", name: "Review", status: "ready", metadata: {}, harnessRuntime: "codex" });
+    await store.saveHarnessProfile({ role: "operator", runtime: "codex", model: "codex-inherited", mode: "session" });
+    await store.saveHarnessProfile({ role: "operator", runtime: "OperatorRuntime:Claude-Code@4", id: "legacy-claude", model: "claude-inherited", mode: "session" });
+    const path = "http://localhost/api/async/business-systems/" + system.id;
+    const changed = await app.fetch(new Request(path + "/units/review/binding", {
+      method: "PATCH", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ harness_runtime: "claude-code", model: "review-model" }),
+    }));
+    expect(changed.status).toBe(200);
+    const projected = await (await app.fetch(new Request(path + "/units"))).json();
+    expect(projected.items.find(({ id }: { id: string }) => id === "delivery")).toMatchObject({ operatorBinding: {
+      harnessRuntime: "codex", effectiveModel: "codex-inherited", profileId: "operator:codex",
+    } });
+    expect(projected.items.find(({ id }: { id: string }) => id === "review")).toMatchObject({ operatorBinding: {
+      harnessRuntime: "claude-code", effectiveModel: "review-model", profileId: "legacy-claude",
+    } });
+    const launched = await app.fetch(new Request(path + "/runs", { method: "POST" }));
+    expect(launched.status).toBe(202);
+    const { id: runId } = await launched.json() as { id: string };
+    for (let attempt = 0; attempt < 100; attempt++) {
+      if ((await store.getBusinessRun(runId))?.status === "completed") break;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    expect((await store.listUnitRuns(runId)).map(({ status }) => status)).toEqual(["completed", "completed"]);
+    expect(invocations.map(argv => argv[0] + ":" + argv[argv.indexOf("--model") + 1]).sort()).toEqual([
+      "claude:review-model", "codex:codex-inherited",
+    ]);
+  } finally {
+    await app.shutdown();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("async Operator keeps model connectivity when ACP borrows a bridged Foreman profile", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-async-operator-fallback-bridge-"));

@@ -53,7 +53,7 @@ import { asyncTableColumns } from "./state-database";
 import { readBusinessRunEvidence } from "./run-evidence";
 import { readRunWorkLogAsync, workLogBefore } from "./run-work-log";
 import { foremanActionContext } from "./foreman-action-context";
-import { foremanMailboxPermissionGrantScope, foremanMailboxPermissionResponseInbox, foremanMailboxResourceScope, foremanMailboxRunSystems, foremanPermissionGrantSignalQuery, foremanPermissionGrantUnitRunQuery, permissionGrantTargetMatches } from "./foreman-mailbox";
+import { foremanMailboxBindingScope, foremanMailboxPermissionGrantScope, foremanMailboxPermissionResponseInbox, foremanMailboxResourceScope, foremanMailboxRunSystems, foremanPermissionGrantSignalQuery, foremanPermissionGrantUnitRunQuery, permissionGrantTargetMatches } from "./foreman-mailbox";
 import { businessResourceRoutes, isBusinessCredentialName, recoverBusinessResourceWaits } from "./business-resource-grants";
 import { foremanUnavailableGraceSeconds, redactHumanActionText, validateHumanActionAnswer } from "./human-action-cards";
 import { runProjectSecretValidator } from "./secret-validator";
@@ -79,6 +79,7 @@ import { buildConstitutionDraft } from "./constitution-draft";
 import { defaultTrustedForemanImage, HarnessImagePreparation, ManagedHarnessImageResolver, isManagedHarnessImageProfile, isManagedHarnessImageReference, trustedForemanImageProjection } from "./trusted-foreman-image";
 import { buildWebMentionTree } from "./web-mentions";
 import { foremanTimelinePageSize, foremanTimelineQuery, projectForemanTimeline, readForemanTimelineQuery, type ForemanTimelineRow } from "./foreman-timeline";
+import { publicForemanEventData } from "./foreman-tool-diagnostics";
 import { discoverModelCatalog, harnessInterfaceForRuntime, modelHarnessCandidates, normalizeHarnessInterface, type HarnessInterfaceType } from "./harness-interfaces";
 
 const headers = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
@@ -946,7 +947,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           return await visibleAsyncSystem(link.sourceSystemId) && await visibleAsyncSystem(link.targetSystemId);
         }
         const data = event.data && typeof event.data === "object" && !Array.isArray(event.data) ? event.data as Record<string, unknown> : {};
-        if (event.type.startsWith("foreman.message.")) {
+        if (event.type.startsWith("foreman.message.") || event.type.startsWith("foreman.session.") || event.type === "foreman.mailbox.op" || event.type === "foreman.reply.delta") {
           const inboxId = data.inboxId ?? data.inbox_id ?? data.id;
           const envelope = typeof inboxId === "string" ? await business.getForemanMessage(inboxId) : undefined;
           return Boolean(envelope && await visibleForeman(envelope));
@@ -968,7 +969,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           const batch = forwards ? await business.eventsAfter(cursor, limit) : (await business.recentEvents(limit, cursor)).reverse();
           for (const event of batch) {
             if (types?.size && !types.has(event.type) || !await visibleEvent(event)) continue;
-            page.push(event);
+            page.push({ ...event, data: publicForemanEventData(event.type, event.data) });
             if (page.length === limit) return forwards ? page : page.reverse();
           }
           if (batch.length < limit) return forwards ? page : page.reverse();
@@ -1531,8 +1532,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (profile.role === "foreman" && dispatchers.foreman) {
           for (const inboxId of await business.listQueuedForemanMessageIds()) dispatch("foreman", inboxId, business, dispatchers);
         }
-        if (profile.role === "operator" && dispatchers.operator) {
-          await business.resumeHarnessRuns(String(profile.runtime), String(profile.id));
+        if (dispatchers.operator) {
+          await business.resumeHarnessRuns({ profileId: String(profile.id) });
           for (const runId of await business.listRecoverableBusinessRunIds()) dispatch("operator", runId, business, dispatchers);
         }
         return response({ profile, foreman: { planMode: await business.getForemanPlanMode(), configured: profile.role === "foreman", setup_required: profile.role !== "foreman" } });
@@ -1752,7 +1753,11 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (!(await visibleAsyncSystem(systemId))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该业务系统权限" }, 403);
         const units = await business.listBusinessUnits(systemId);
         const scope = await systemScope(systemId);
-        return response({ items: scope.whole ? units : units.filter((unit) => Boolean(unit.projectId && scope.projectIds.has(unit.projectId))) });
+        const profiles = bindingProfiles(await business.listHarnessProfiles());
+        const visible = scope.whole ? units : units.filter((unit) => Boolean(unit.projectId && scope.projectIds.has(unit.projectId)));
+        return response({ items: visible.map(unit => ({ ...unit,
+          ...(unit.kind === "operator" && { operatorBinding: operatorBindingView(unit, profiles) }),
+        })) });
       }
       if (unitsMatch && method === "POST") {
         const denied = roleDenied("operator");
@@ -1781,6 +1786,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const unitId = id(bindingMatch[2]);
         const unit = await business.getBusinessUnit(unitId);
         if (!unit || unit.businessSystemId !== systemId || unit.kind !== "operator") return response({ error: "operator was not found" }, 404);
+        const mailboxProject = foremanMailboxBindingScope(request)?.projectId;
+        if (mailboxProject && unit.projectId !== mailboxProject) return response({ code: "FORBIDDEN_SCOPE", message: "当前厂长轮次没有该工位的项目权限" }, 403);
         if (!hasWholeSystemScope(systemId) && (!unit.projectId || !await visibleAsyncProject(unit.projectId))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该项目权限" }, 403);
         const input = parseOperatorBinding(await body());
         if (!input) return response({ error: "invalid operator binding" }, 400);
@@ -1788,6 +1795,9 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (!updated) return response({ error: "operator was not found" }, 404);
         const binding = operatorBindingView(updated, bindingProfiles(await business.listHarnessProfiles()));
         await business.appendEvent("business-unit.binding.changed", { unitId, businessSystemId: systemId, projectId: unit.projectId, binding });
+        for (const runId of dispatchers.operator ? await business.resumeHarnessRuns({ unitId }) : []) {
+          dispatch("operator", runId, business, dispatchers);
+        }
         return response({ unit: updated, binding });
       }
       const developerOperatorPath = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/operators\/developer$/);
@@ -2831,7 +2841,9 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           after: (sequence, limit) => business.eventsAfter(sequence, limit),
           subscribe: (wake) => business.onEvent(wake),
           visible: (event) => (!typeFilter.size || typeFilter.has(event.type)) && visibleEvent(event),
-          project: (data) => projectForemanTalkEvent(business.db, data),
+          project: (data) => projectForemanTalkEvent(business.db, {
+            ...publicForemanEventData(String(data.type), data) as Record<string, unknown>, type: data.type,
+          }),
         });
       }
       if (url.pathname === "/api/async/events" && method === "GET") {

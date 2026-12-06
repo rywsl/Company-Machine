@@ -8,6 +8,7 @@ import { adoptForemanCheckouts, verifyForemanProjectSources, type PrepareProject
 import { requirementsOnlySourceReady } from "./project-sources";
 import { currentProjectSourceWait } from "./foreman-action-retry";
 import { foremanAuthoredProjectContract, foremanMachineDevelopmentContract, foremanPermissionSignalQuery, openForemanMailbox, type ForemanPermissionSignal } from "./foreman-mailbox";
+import { foremanDiagnosticQueries, foremanPermissionMode, foremanTurnDiagnostics, harnessForemanToolReceipt } from "./foreman-tool-diagnostics";
 import type { MachineDevelopment } from "./machine-development";
 import type { CaptureProjectSource, CheckoutAuthoredProject, PublishAuthoredProject, RegisterAuthoredProject, RegisterRepository } from "./project-registration";
 import { AcpTransport, defaultAcpSpawn, type AcpSpawn } from "./acp";
@@ -304,6 +305,13 @@ export class ForemanCoordinator {
           projectSystem: (id) => this.options.store.getProject(id)?.businessSystemId,
           redactText: (text) => redactForemanText(text, credential?.value),
           canWrite: () => plan.canWrite,
+          diagnostics: () => {
+            if (stopped()) return;
+            const args = [envelope.createdAt, id, id];
+            const db = this.options.store.db;
+            const queries = foremanDiagnosticQueries(db.dialect);
+            return foremanTurnDiagnostics([...db.query(queries.mode).all(...args), ...db.query(queries.failures).all(...args)], id);
+          },
           captureProjectSource: workspace && this.options.captureProjectSource
             ? (directory, repoUrl) => this.options.captureProjectSource!(workspace, directory, Boolean(profile.image), repoUrl) : undefined,
           checkoutAuthoredProject: workspace && this.options.checkoutAuthoredProject
@@ -361,7 +369,7 @@ export class ForemanCoordinator {
       const priorMode = resumeId ? this.options.store.getPlatformRecord(foremanNativeModeKey(profile.id, profile.runtime, resumeId))?.value.mode : undefined;
       const request = (attemptResumeId?: string): HarnessSessionRequest => ({
         task,
-        contract,
+        contract: contract + (mailbox ? ` ${promptText(locale, "foreman.diagnosticsContract")}` : ""),
         model: profile.model,
         requireModelSelection: Boolean(profile.model),
         thinkingEffort: profile.thinkingEffort,
@@ -439,6 +447,19 @@ export class ForemanCoordinator {
             continue;
           }
           const idForEvent = eventSession ?? (attemptUsesAcp ? safeSessionId(session.id) : undefined) ?? sessionId;
+          const permissionMode = event.type === "record" && !event.raw ? foremanPermissionMode(event.metadata?.foremanPermissionMode) : undefined;
+          if (permissionMode) {
+            const recorded = this.options.store.appendEvent("foreman.session.permission.mode", { inboxId: id, permissionMode });
+            this.options.events.notifyCommitted(recorded);
+            continue;
+          }
+          if (event.type === "tool.started" || event.type === "tool.finished") {
+            const recorded = this.options.store.appendEvent(`foreman.session.${event.type}`, {
+              inboxId: id, ...harnessForemanToolReceipt(event),
+            });
+            this.options.events.notifyCommitted(recorded);
+            continue;
+          }
           const isReply = event.type === "text.delta" || (event.type === "session.finished" && !receivedDelta);
           const text = event.text === undefined ? undefined : isReply ? redactor.write(event.text) : redactForemanText(event.text, credential?.value);
           if (event.type === "text.delta" && event.text) receivedDelta = true;
@@ -448,22 +469,8 @@ export class ForemanCoordinator {
           const failedEvent = event.type === "session.failed" || harnessEventOfficialFailure(event) || harnessEventTransportFailure(event);
           if (failedEvent) failure = text || redactForemanText(harnessFailureReason(event), credential?.value);
           const source = harnessEventTransportFailure(event) ? "transport" : failedEvent ? "official" : event.metadata?.processExit === true ? "process" : undefined;
-          const meta = event.metadata && typeof event.metadata === "object" && !Array.isArray(event.metadata) ? event.metadata as Record<string, unknown> : undefined;
-          const updateMeta = meta?.update && typeof meta.update === "object" && !Array.isArray(meta.update) ? meta.update as Record<string, unknown> : undefined;
-          const itemMeta = meta?.item && typeof meta.item === "object" && !Array.isArray(meta.item) ? meta.item as Record<string, unknown> : undefined;
-          const command = [itemMeta?.command, itemMeta?.cmd]
-            .find((candidate): candidate is string => typeof candidate === "string" && candidate.trim().length > 0);
-          const toolName = [updateMeta?.title, updateMeta?.toolName, updateMeta?.name, updateMeta?.kind, meta?.toolName, meta?.tool, meta?.name,
-            itemMeta?.name, command ? `命令: ${command}` : undefined, itemMeta?.type ? `Harness: ${String(itemMeta.type)}` : undefined]
-            .find((candidate): candidate is string => typeof candidate === "string" && candidate.trim().length > 0);
-          const toolCallId = [updateMeta?.toolCallId, updateMeta?.id, meta?.toolCallId, meta?.callId]
-            .find((candidate): candidate is string => typeof candidate === "string" && candidate.trim().length > 0);
-          const toolStatus = typeof updateMeta?.status === "string" ? updateMeta.status : typeof meta?.status === "string" ? meta.status : undefined;
           const payload = {
             inboxId: id, sessionId: idForEvent, harness: definition.id, transport: attemptUsesAcp ? "acp" : "official-cli", text,
-            ...(toolName ? { toolName: redactForemanText(toolName, credential?.value).slice(0, 160) } : {}),
-            ...(toolCallId ? { toolCallId: redactForemanText(toolCallId, credential?.value).slice(0, 120) } : {}),
-            ...(toolStatus ? { toolStatus: redactForemanText(toolStatus, credential?.value).slice(0, 64) } : {}),
             ...(failedEvent ? { reason: redactForemanText(harnessFailureReason(event), credential?.value).slice(0, 400) } : {}),
             ...(source ? { source } : {}),
             ...(event.raw && !isReply ? { raw: redactForemanValue(event.raw, credential?.value) } : {}),
@@ -477,9 +484,6 @@ export class ForemanCoordinator {
             appendReply(text);
             await plan.observeText(reply);
             for (const update of committed) this.options.events.notifyCommitted(update);
-          } else if (event.type === "tool.started" || event.type === "tool.finished") {
-            const recorded = this.options.store.appendEvent(sessionType, payload);
-            this.options.events.notifyCommitted(recorded);
           } else {
             this.options.events.publish(sessionType, payload);
           }

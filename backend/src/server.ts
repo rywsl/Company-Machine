@@ -35,7 +35,7 @@ import { createStorageProviders, probeStorageStatus, storageStatus } from "./sto
 import { resolveStorageProviderConfig } from "./providers";
 import { ForemanCoordinator } from "./foreman";
 import { foremanActionContext } from "./foreman-action-context";
-import { foremanMailboxPermissionGrantScope, foremanMailboxPermissionResponseInbox, foremanMailboxResourceScope, foremanMailboxRunSystems, foremanPermissionGrantSignalQuery, foremanPermissionGrantUnitRunQuery, permissionGrantTargetMatches } from "./foreman-mailbox";
+import { foremanMailboxBindingScope, foremanMailboxPermissionGrantScope, foremanMailboxPermissionResponseInbox, foremanMailboxResourceScope, foremanMailboxRunSystems, foremanPermissionGrantSignalQuery, foremanPermissionGrantUnitRunQuery, permissionGrantTargetMatches } from "./foreman-mailbox";
 import { businessResourceRoutes, recoverBusinessResourceWaits } from "./business-resource-grants";
 import { factoryTargetUnavailable, type FactoryRunContinuation } from "./factory-run";
 import { prepareProjectSources, type PrepareProjectSources } from "./project-source-mounts";
@@ -73,6 +73,7 @@ import { evaluateMrlSandbox, inspectConstitutionSource, validateConstitutionMrl,
 import { buildConstitutionDraft } from "./constitution-draft";
 import { buildWebMentionTree } from "./web-mentions";
 import { foremanTimelinePageSize, foremanTimelineQuery, projectForemanTimeline, readForemanTimelineQuery, type ForemanTimelineRow } from "./foreman-timeline";
+import { publicForemanEventData } from "./foreman-tool-diagnostics";
 import { defaultTrustedForemanImage, isManagedHarnessImageProfile, isManagedHarnessImageReference, ManagedHarnessImageResolver, needsManagedImageUpgrade, trustedForemanImageProjection } from "./trusted-foreman-image";
 import { discoverModelCatalog, harnessInterfaceForRuntime, modelHarnessCandidates, normalizeHarnessInterface, type HarnessInterfaceType } from "./harness-interfaces";
 
@@ -1722,7 +1723,10 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     const unitsMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/units$/);
     if (unitsMatch && request.method === "GET") {
       if (!store.getBusinessSystem(unitsMatch[1])) return response({ error: "business system was not found" }, 404);
-      return response(store.listBusinessUnits(unitsMatch[1]).map(publicUnit));
+      const profiles = store.listHarnessProfiles();
+      return response(store.listBusinessUnits(unitsMatch[1]).map(unit => ({
+        ...publicUnit(unit), ...(unit.kind === "operator" && { operatorBinding: operatorBindingView(unit, profiles) }),
+      })));
     }
     const bindingMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/units\/([^/]+)\/binding$/);
     if (bindingMatch && request.method === "PATCH") {
@@ -1735,6 +1739,10 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         systemId = decodeURIComponent(bindingMatch[1]);
         unitId = decodeURIComponent(bindingMatch[2]);
       } catch { return response({ error: "业务系统或 Operator 标识无效" }, 400); }
+      const mailboxProject = foremanMailboxBindingScope(request)?.projectId;
+      if (mailboxProject && store.getBusinessUnit(unitId)?.projectId !== mailboxProject) {
+        return response({ code: "FORBIDDEN_SCOPE", message: "当前厂长轮次没有该工位的项目权限" }, 403);
+      }
       const updated = store.updateOperatorBinding(systemId, unitId, input);
       if (!updated) return response({ error: "找不到此业务系统的 Operator" }, 404);
       const binding = operatorBindingView(updated, store.listHarnessProfiles());
@@ -3307,7 +3315,9 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         visible: (event) => (!typeFilter.size || typeFilter.has(event.type))
           && (event.type.startsWith("harness.profile.") || eventInWebScope(store, event, filter))
           && (!principal || scopedEventVisible(principal, store, event)),
-        project: async (data) => portableValue(await projectForemanTalkEvent(store.db, data)),
+        project: async (data) => portableValue(await projectForemanTalkEvent(store.db, {
+          ...rowObject(publicForemanEventData(String(data.type), data)), type: data.type,
+        })),
       });
     }
     if (request.method === "GET" && !url.pathname.startsWith("/api/")) return webStaticResponse(url.pathname);
@@ -4103,7 +4113,7 @@ function webLogs(store: SqliteStore, limit: number, since?: number, visible?: (e
         if (page.length < pageSize) break;
         before = page[0]!.seq;
       }
-      return events.slice(-limit).map((event) => ({ id: event.id, seq: event.seq, cursor: String(event.seq), kind: event.type, at: event.createdAt, data: portableValue(event.data) }));
+      return events.slice(-limit).map((event) => ({ id: event.id, seq: event.seq, cursor: String(event.seq), kind: event.type, at: event.createdAt, data: portableValue(publicForemanEventData(event.type, event.data)) }));
     }
     let cursor = since ?? 0;
     while (true) {
@@ -4114,7 +4124,7 @@ function webLogs(store: SqliteStore, limit: number, since?: number, visible?: (e
       cursor = page.at(-1)!.seq;
     }
     if (since !== undefined) events.length = Math.min(events.length, limit);
-    return events.map((event) => ({ id: event.id, seq: event.seq, cursor: String(event.seq), kind: event.type, at: event.createdAt, data: portableValue(event.data) }));
+    return events.map((event) => ({ id: event.id, seq: event.seq, cursor: String(event.seq), kind: event.type, at: event.createdAt, data: portableValue(publicForemanEventData(event.type, event.data)) }));
   }
   const recent = store.recentEvents(limit);
   const bridged = recent.filter((event) => event.type.startsWith("legacy.")
@@ -4125,7 +4135,7 @@ function webLogs(store: SqliteStore, limit: number, since?: number, visible?: (e
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
     .filter((event) => since === undefined || event.seq > since)
     .slice(-limit)
-    .map((event) => ({ id: event.id, seq: event.seq, cursor: String(event.seq), kind: event.type, at: event.createdAt, data: portableValue(event.data) }));
+    .map((event) => ({ id: event.id, seq: event.seq, cursor: String(event.seq), kind: event.type, at: event.createdAt, data: portableValue(publicForemanEventData(event.type, event.data)) }));
 }
 
 function webLogPage(
@@ -4149,7 +4159,7 @@ function webLogPage(
   const page = items.slice(-limit);
   const first = page[0];
   return {
-    items: page.map((event) => ({ id: event.id, exception: isExceptionEvent(event), seq: event.seq, cursor: String(event.seq), kind: event.type, at: event.createdAt, data: portableValue(event.data) })),
+    items: page.map((event) => ({ id: event.id, exception: isExceptionEvent(event), seq: event.seq, cursor: String(event.seq), kind: event.type, at: event.createdAt, data: portableValue(publicForemanEventData(event.type, event.data)) })),
     olderCursor: items.length > limit && first ? String(first.seq) : null,
     newerCursor: null,
   };
