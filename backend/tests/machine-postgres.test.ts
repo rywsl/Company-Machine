@@ -6,6 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createConnection } from "node:net";
 import { AsyncBusinessStore } from "../src/async-db";
+import { recoverManagedArchiveInstallations, withManagedArchiveInstallation } from "../src/archive-postgres-install";
+import { rebindArchiveResources } from "../src/archive-workflow";
 import { acceptAsyncBusinessSystem } from "../src/async-portability";
 import { importBusinessBundleFile, writeBusinessBundleDirectory, writeBusinessBundleFile } from "../src/business-bundle";
 import { captureExternalResources, restoreExternalResources, withExternalArchiveCut } from "../src/external-archive";
@@ -18,6 +20,46 @@ import { BunSqliteStateProvider } from "../src/storage-bun-sql";
 import { AsyncProviderStateDatabase } from "../src/state-database";
 
 const integrationDsn = process.env.MAO_TEST_MACHINE_POSTGRES_DSN;
+
+if (integrationDsn) test("failed PostgreSQL installs compensate new allocations and recover interrupted cleanup", { timeout: 40_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-pg-install-"));
+  const env = { MAO_MACHINE_POSTGRES_ADMIN_DSN: integrationDsn, MAO_MACHINE_POSTGRES_KEY: randomBytes(32).toString("base64") };
+  const context = await factoryFixture(root, env);
+  const admin = new Bun.SQL(integrationDsn, { max: 1 });
+  const id = randomUUID();
+  const created: string[] = [];
+  let held: InstanceType<typeof Bun.SQL> | undefined;
+  try {
+    const attempt = () => withManagedArchiveInstallation(context, id, async beforeCreate => {
+      for (const resource of ["first", "second"]) {
+        const config = await managedMachinePostgresSettings(context, "orders", resource, id, { beforeCreate });
+        created.push(String(config!.database));
+        if (resource === "first" && !held) {
+          held = new Bun.SQL(inlineResourceConnection(config!)!.dsn, { max: 1, idleTimeout: 0 });
+          await held.unsafe("SELECT 1");
+        }
+      }
+      throw new Error("business installation failed");
+    });
+    await expect(attempt()).rejects.toThrow();
+    await held?.close();
+    await recoverManagedArchiveInstallations(context);
+    await recoverManagedArchiveInstallations(context);
+    expect(await context.store.db.query("SELECT * FROM archive_postgres_allocations WHERE installation_id=?").all(id)).toHaveLength(0);
+    for (const name of created) {
+      expect(await admin.unsafe("SELECT datname FROM pg_database WHERE datname=$1", [name])).toHaveLength(0);
+      expect(await admin.unsafe("SELECT rolname FROM pg_roles WHERE rolname=$1", [name.replace("mao_mdb_", "mao_musr_")])).toHaveLength(0);
+    }
+    await expect(attempt()).rejects.toThrow("business installation failed");
+    expect(created.slice(2)).toEqual(created.slice(0,2));
+  } finally {
+    await held?.close();
+    await recoverManagedArchiveInstallations(context);
+    await admin.close();
+    await context.close();
+    await rm(root, {recursive:true,force:true});
+  }
+});
 
 function relayUrl(connection: Awaited<ReturnType<MachinePostgres["connect"]>>) {
   const result = new URL(connection.env.DATABASE_URL);
@@ -83,11 +125,14 @@ if (integrationDsn) test("Business Bundle restores a Web Machine Git release and
   const scope = { path: "/orders", onManagementPort: true, access: "machine", publishers: [], postgres: grant };
   const admin = new Bun.SQL(integrationDsn, { max: 1 });
   const databases: URL[] = [];
-  const install = async (from: typeof source, to: typeof target, id: string, installationId: string) => {
-    const folder = join(root, installationId);
-    const zip = join(root, installationId + ".zip");
+  const exportBundle = async (from: typeof source, id: string, archiveName: string) => {
+    const folder = join(root, archiveName);
+    const zip = join(root, archiveName + ".zip");
     const manifest = await writeBusinessBundleDirectory(from, [{ id }], folder, { includeSensitive: ["*"] });
     await writeBusinessBundleFile(zip, folder, manifest);
+    return zip;
+  };
+  const install = async (to: typeof target, id: string, installationId: string, zip: string) => {
     const { systems: [system] } = await importBusinessBundleFile(to, zip, undefined, installationId);
     const settings = await managedMachinePostgresSettings(to, id, grant.resourceId, installationId, { readOnly: true });
     databases.push(new URL(inlineResourceConnection(settings!)!.dsn));
@@ -117,8 +162,49 @@ if (integrationDsn) test("Business Bundle restores a Web Machine Git release and
     try {
       await sourceSql.unsafe("CREATE TABLE orders (id integer PRIMARY KEY, label text NOT NULL)");
       await sourceSql.unsafe("INSERT INTO orders VALUES (1, 'before export')");
+      const [before] = await sourceSql.unsafe("SELECT pg_backend_pid() AS pid");
+      const shareDirectory = join(root, "orders-share");
+      const share = join(root, "orders-share.zip");
+      const includeSensitive = ["platform", "platform/continuity"];
+      const manifest = await writeBusinessBundleDirectory(source, [{ id: system.id }], shareDirectory, { includeSensitive });
+      expect(await sourceSql.unsafe("SELECT pg_backend_pid() AS pid")).toEqual([before]);
+      await writeBusinessBundleFile(share, shareDirectory, manifest);
+      const { systems: [shareSystem] } = await importBusinessBundleFile(target, share, undefined, "orders-share");
+      const config = join(target.root, "orders-adoption.json");
+      await writeFile(config, JSON.stringify({ format: "mao.business-resource-config/1", bindings: { [system.id]: {
+        [grant.resourceId]: { adapter: "machine-postgresql", target: { mode: "native-database", adoptExisting: true, dsnEnv: "ORDERS_TARGET" },
+          targetRuntime: { dsnEnv: "ORDERS_RUNTIME" } },
+      } } }));
+      const adoptedEnv = { ...target.env, MAO_BUSINESS_RESOURCE_CONFIG: config,
+        ORDERS_TARGET: databases[0].href, ORDERS_RUNTIME: databases[0].href };
+      await expect(rebindArchiveResources(shareSystem.id, { ...target, env: { ...adoptedEnv, ORDERS_RUNTIME: integrationDsn } }))
+        .rejects.toThrow("必须使用同一数据库");
+      expect(await rebindArchiveResources(shareSystem.id, { ...target, env: adoptedEnv })).toMatchObject([{ status: "restored", adopted: true }]);
+      const adoptedMachine = (await target.development.list(shareSystem.id))[0];
+      const adoptedRuntime = new MachinePostgres({ ...target, env: adoptedEnv });
+      const connection = await adoptedRuntime.connect({ machineId: adoptedMachine.machineId, businessSystemId: shareSystem.id }, grant);
+      const adoptedSql = new Bun.SQL(relayUrl(connection).href, { max: 1 });
+      try { expect(await adoptedSql.unsafe("SELECT * FROM orders")).toEqual([{ id: 1, label: "before export" }]); }
+      finally { await adoptedSql.close(); await connection.close(); }
     } finally { await sourceSql.close(); }
-    const importedId = await install(source, target, system.id, "orders-import");
+    const bundle = await exportBundle(source, system.id, "orders-import");
+    const allocatedNames = () => admin.unsafe(`SELECT datname AS name FROM pg_database WHERE datname ~ '^mao_mdb_[0-9a-f]{36}$'
+      UNION ALL SELECT rolname FROM pg_roles WHERE rolname ~ '^mao_musr_[0-9a-f]{36}$' ORDER BY name`);
+    const initialAllocations = await allocatedNames();
+    const initialSystems = await target.store.listBusinessSystems();
+    await target.store.db.query(`CREATE TRIGGER reject_wrong_signature_allocation BEFORE INSERT ON archive_postgres_allocations
+      WHEN NEW.installation_id='orders-wrong-signature' BEGIN SELECT RAISE(ABORT, 'Allocation attempted before signature verification'); END`).run();
+    try {
+      const wrongKey = { ...target, env: { ...target.env, MAO_MACHINE_POSTGRES_ARCHIVE_KEY: randomBytes(32).toString("base64") } };
+      await expect(importBusinessBundleFile(wrongKey, bundle, undefined, "orders-wrong-signature"))
+        .rejects.toThrow("PostgreSQL native archive trust binding is missing");
+    } finally { await target.store.db.query("DROP TRIGGER reject_wrong_signature_allocation").run(); }
+    expect(await target.store.listBusinessSystems()).toEqual(initialSystems);
+    for (const table of ["archive_import_receipts", "archive_resource_installations"]) {
+      expect(await target.store.db.query(`SELECT installation_id FROM ${table} WHERE installation_id=?`).all("orders-wrong-signature")).toHaveLength(0);
+    }
+    expect(await allocatedNames()).toEqual(initialAllocations);
+    const importedId = await install(target, system.id, "orders-import", bundle);
     await sourceBinding.close();
     expect(importedId).not.toBe(system.id);
     const [restored] = await target.development.list(importedId);
@@ -138,7 +224,8 @@ if (integrationDsn) test("Business Bundle restores a Web Machine Git release and
       expect(await targetSql.unsafe("SELECT * FROM orders ORDER BY id")).toEqual([{ id: 1, label: "before export" }]);
       await targetSql.unsafe("INSERT INTO orders VALUES (2, 'after import')");
     } finally { await targetSql.close(); await binding.close(); }
-    const thirdId = await install(target, third, importedId, "orders-second-import");
+    const migratedBundle = await exportBundle(target, importedId, "orders-second-import");
+    const thirdId = await install(third, importedId, "orders-second-import", migratedBundle);
     const last = new Bun.SQL(databases.at(-1)!.href, { max: 1 });
     try { expect(await last.unsafe("SELECT * FROM orders ORDER BY id")).toEqual([{ id: 1, label: "before export" }, { id: 2, label: "after import" }]); }
     finally { await last.close(); }
@@ -189,13 +276,30 @@ if (integrationDsn) test("Machine PostgreSQL confines native connections and mig
     expect(await probe(connection.tcpForward.hostPort, startup(sourceUrl.username, "postgres"))).toContain("28000");
     await expect(service.connect({ ...scope, machineId: "unrelated" }, grant)).rejects.toHaveProperty("code", "MACHINE_POSTGRES_UNAVAILABLE");
     expect(await machinePostgresDeclarations(store.db, systemId)).toEqual([{ id: "orders", adapter: "machine-postgresql", required: true, dependsOn: [] }]);
-    await sql.close();
+    const otherGrant = { mode: "managed", resourceId: "other-orders" } as const;
+    const otherSettings = await managedMachinePostgresSettings({ root, env }, systemId, otherGrant.resourceId);
+    provisioned.push(new URL(inlineResourceConnection(otherSettings!)!.dsn));
+    const otherConnection = await service.connect(scope, otherGrant);
+    const otherSql = new Bun.SQL(relayUrl(otherConnection).href, { max: 1 });
+    const idle = new Bun.SQL(relayUrl(connection).href, { max: 1 });
+    const rollback = new Bun.SQL(relayUrl(connection).href, { max: 1 });
     const document: Record<string, unknown> = { system: { id: systemId } };
-    await withExternalArchiveCut(systemId, { root, env }, async () => {
-      await expect(service.connect(scope, grant)).rejects.toHaveProperty("code", "MACHINE_POSTGRES_UNAVAILABLE");
-      await captureExternalResources(document, { root, env, ...storage, store, includeSensitive: true });
-    });
-    expect((document.externalResources as Array<{ status: string }>)[0].status).toBe("included");
+    try {
+      await idle.unsafe("SELECT 1");
+      const [before] = await otherSql.unsafe("SELECT pg_backend_pid() AS pid");
+      await sql.unsafe("BEGIN");
+      await sql.unsafe("INSERT INTO orders VALUES (4, 'committed during export')");
+      await rollback.unsafe("BEGIN");
+      await rollback.unsafe("INSERT INTO orders VALUES (5, 'rolled back during export')");
+      await withExternalArchiveCut(systemId, { root, env }, async () => {
+        await expect(service.connect(scope, grant)).rejects.toHaveProperty("code", "MACHINE_POSTGRES_UNAVAILABLE");
+        expect(await otherSql.unsafe("SELECT pg_backend_pid() AS pid")).toEqual([before]);
+        const capture = captureExternalResources(document, { root, env, ...storage, store, includeSensitive: ["external/orders"] });
+        await Promise.all([capture, sql.unsafe("COMMIT"), rollback.unsafe("ROLLBACK")]);
+      }, [grant.resourceId]);
+      expect(await otherSql.unsafe("SELECT pg_backend_pid() AS pid")).toEqual([before]);
+    } finally { await Promise.all([sql.close(), rollback.close(), idle.close(), otherSql.close(), otherConnection.close()]); }
+    expect(document.externalResources).toMatchObject([{ id: "orders", status: "included" }, { id: "other-orders", status: "omitted" }]);
     const targetSettings = await managedMachinePostgresSettings({ root: targetRoot, env: targetEnv }, systemId, grant.resourceId, "first-import");
     const targetUrl = new URL(inlineResourceConnection(targetSettings!)!.dsn);
     provisioned.push(targetUrl);
@@ -206,7 +310,7 @@ if (integrationDsn) test("Machine PostgreSQL confines native connections and mig
     expect(await restoreExternalResources(document, targetContext)).toEqual(restored);
     const restoredSql = new Bun.SQL(targetUrl.href, { max: 1 });
     try {
-      expect(await restoredSql.unsafe("SELECT * FROM orders ORDER BY id")).toEqual([{ id: 1, label: "first" }]);
+      expect(await restoredSql.unsafe("SELECT * FROM orders ORDER BY id")).toEqual([{ id: 1, label: "first" }, { id: 4, label: "committed during export" }]);
       await restoredSql.unsafe("INSERT INTO orders VALUES (3, 'after import')");
     } finally { await restoredSql.close(); }
     // Provisioning can also use a runtime account from a host-provided binding.
@@ -221,7 +325,7 @@ if (integrationDsn) test("Machine PostgreSQL confines native connections and mig
     expect(await probe(connection.tcpForward.hostPort)).toBe("closed");
     await connection.close();
     const retainedSql = new Bun.SQL(relayUrl(retained).href, { max: 1 });
-    try { expect(await retainedSql.unsafe("SELECT count(*)::int AS n FROM orders")).toEqual([{ n: 2 }]); }
+    try { expect(await retainedSql.unsafe("SELECT count(*)::int AS n FROM orders")).toEqual([{ n: 3 }]); }
     finally { await retainedSql.close(); }
     await prebound.revoke(scope.machineId);
     expect(await probe(retained.tcpForward.hostPort)).toBe("closed");

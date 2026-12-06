@@ -78,10 +78,47 @@ function connectUpstream(endpoint: ReturnType<typeof postgresEndpoint>, onSocket
   });
 }
 
+// PostgreSQL messages have a type and four-byte length. Keep only the header
+// and first payload byte so COPY traffic uses the existing streaming path.
+function watchMessages(onMessage: (type: string, first: number | undefined) => void) {
+  const header = Buffer.alloc(5);
+  let headerBytes = 0;
+  let remaining = 0;
+  let first: number | undefined;
+  let valid = true;
+  return {
+    get boundary() { return valid && headerBytes === 0; },
+    observe(chunk: Buffer) {
+      let offset = 0;
+      while (valid && offset < chunk.length) {
+        if (headerBytes < header.length) {
+          const count = Math.min(header.length - headerBytes, chunk.length - offset);
+          chunk.copy(header, headerBytes, offset, offset + count);
+          offset += count;
+          headerBytes += count;
+          if (headerBytes < header.length) break;
+          const length = header.readUInt32BE(1);
+          if (length < 4) { valid = false; break; }
+          remaining = length - 4;
+          first = undefined;
+        }
+        const count = Math.min(remaining, chunk.length - offset);
+        if (count && first === undefined) first = chunk[offset];
+        offset += count;
+        remaining -= count;
+        if (remaining === 0) {
+          onMessage(String.fromCharCode(header[0]), first);
+          headerBytes = 0;
+        }
+      }
+    },
+  };
+}
+
 export async function openMachinePostgresRelay(dsn: string, guestPort: number, gate = () => false) {
   const endpoint = postgresEndpoint(dsn);
   const sockets = new Set<Socket>();
-  const authenticated = new Set<Socket>();
+  const sessions = new Map<Socket, () => void>();
   let paused = false;
   let closed = false;
   const server = createServer((client) => {
@@ -91,7 +128,7 @@ export async function openMachinePostgresRelay(dsn: string, guestPort: number, g
     let startup = Buffer.alloc(0);
     let negotiations = 0;
     client.once("error", () => client.destroy());
-    client.once("close", () => { sockets.delete(client); authenticated.delete(client); upstream?.destroy(); });
+    client.once("close", () => { sockets.delete(client); sessions.delete(client); upstream?.destroy(); });
     client.setTimeout(10_000, () => client.destroy());
     const authenticate = (chunk: Buffer) => {
       startup = Buffer.concat([startup, chunk]);
@@ -110,7 +147,6 @@ export async function openMachinePostgresRelay(dsn: string, guestPort: number, g
         if (paused || gate()) { refuse(client, "57P03"); return; }
         try { validateStartup(startup.subarray(0, length), endpoint); }
         catch { refuse(client, "28000"); return; }
-        authenticated.add(client);
         client.pause();
         client.removeListener("data", authenticate);
         void connectUpstream(endpoint, (socket) => {
@@ -120,9 +156,39 @@ export async function openMachinePostgresRelay(dsn: string, guestPort: number, g
           socket.once("close", () => sockets.delete(socket));
         }).then((socket) => {
           if (client.destroyed || paused || gate()) { socket.destroy(); client.destroy(); return; }
+          let ready = false;
+          let idle = false;
+          let pending = 0;
+          let unsynced = false;
+          const requests = watchMessages(type => {
+            if (!ready) return;
+            if (type === "Q" || type === "F" || type === "S") {
+              pending += 1;
+              unsynced = false;
+            } else {
+              unsynced = true;
+            }
+          });
+          const responses = watchMessages((type, transactionStatus) => {
+            if (type !== "Z") return;
+            if (ready) pending = Math.max(0, pending - 1);
+            ready = true;
+            idle = transactionStatus === 73; // ReadyForQuery with status 'I'.
+          });
+          const drain = () => {
+            if (!(paused || gate()) || !idle || pending || unsynced || !requests.boundary) return;
+            sessions.delete(client);
+            client.unpipe(socket);
+            // Preserve the server's final response before closing the client side.
+            client.end();
+            socket.destroy();
+          };
+          sessions.set(client, drain);
           client.setTimeout(0);
           socket.write(startup);
           socket.pipe(client);
+          socket.on("data", chunk => { responses.observe(chunk); drain(); });
+          client.on("data", requests.observe);
           client.pipe(socket);
           client.resume();
         }).catch(() => client.destroy());
@@ -137,7 +203,7 @@ export async function openMachinePostgresRelay(dsn: string, guestPort: number, g
     server.listen({ host: localhost, port: 0 }, () => { server.removeListener("error", reject); resolve(); });
   });
   server.on("error", () => { for (const socket of sockets) socket.destroy(); });
-  const pollGate = setInterval(() => { if (gate()) for (const socket of authenticated) socket.destroy(); }, 100);
+  const pollGate = setInterval(() => { if (gate()) for (const drain of sessions.values()) drain(); }, 100);
   (pollGate as unknown as { unref(): void }).unref();
   const hostPort = (server.address() as { port: number }).port;
   const localUrl = new URL(endpoint.url);
@@ -149,7 +215,7 @@ export async function openMachinePostgresRelay(dsn: string, guestPort: number, g
     tcpForward: allocatedDatabasePort(guestPort, hostPort),
     setPaused(value: boolean) {
       paused = value;
-      if (paused) for (const socket of authenticated) socket.destroy();
+      if (paused) for (const drain of sessions.values()) drain();
     },
     async close() {
       if (closed) return;

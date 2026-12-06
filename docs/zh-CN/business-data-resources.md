@@ -87,4 +87,8 @@ Foreman 批准 Machine 的 PostgreSQL 资源后，平台只向该 Machine 的运
 
 预绑定使用 `postgres: { mode: "binding", resourceId: "orders" }`。在上述资源配置的 `bindings` 中，为 `orders` 增加 `runtime: { "dsnEnv": "ORDERS_MACHINE_DSN" }`，同时用原有的 `source` 和 `target` 配置归档。首次迁移时，在同一项增加 `targetRuntime: { "dsnEnv": "ORDERS_TARGET_MACHINE_DSN" }`。运行账号使用低权限独立登录，宿主在数据库内分配建表及操作所需的权限。恢复后的 Machine 保留相同的资源 ID 并重新取得本地授权，平台使用对应的目标绑定。
 
-自动分配的库在完整归档中以原生整库方式迁移。导出界面选择该 PostgreSQL 资源。源、目标使用同一个可信的 `MAO_MACHINE_POSTGRES_ARCHIVE_KEY` 验签，两边各自保有自己的分配密钥。宿主须提供 `pg_dump` 和 `pg_restore`，也可用 `MAO_MACHINE_POSTGRES_DUMP_COMMAND` 和 `MAO_MACHINE_POSTGRES_RESTORE_COMMAND` 提供 JSON argv。归档期间，平台暂停该业务的受管数据库连接并等待会话结束。存在 Wikibase、其他数据库写入方或多台工厂主机时，使用宿主写入屏障在同一时段排空相关业务。目标在独立数据库恢复快照并校验后才可运行，分享包省略原生库时会标记该资源待绑定。
+自动分配的库在完整归档中以原生整库方式迁移。导出界面选择要迁移的 PostgreSQL 资源。平台只暂停参与本次采集的 Machine 数据库，拒绝新连接，并等待已开始的事务提交或回滚。空闲会话会关闭。存在 Wikibase、其他数据库写入方或多台工厂主机时，使用宿主写入屏障在同一时段排空相关业务。
+
+源、目标使用同一个可信的 `MAO_MACHINE_POSTGRES_ARCHIVE_KEY` 验签，两边各自保有自己的分配密钥。宿主须提供 `pg_dump` 和 `pg_restore`，也可用 `MAO_MACHINE_POSTGRES_DUMP_COMMAND` 和 `MAO_MACHINE_POSTGRES_RESTORE_COMMAND` 提供 JSON argv。目标先验证归档再分配独立数据库，快照恢复并校验后才能运行。业务安装失败时，平台回收该次安装新建且尚未归属业务的库和角色。
+
+分享包省略原生库时，该资源会进入待绑定。目标可为归档的源业务 ID 和资源 ID 登记 `adapter: "machine-postgresql"`，在 `target` 设置 `mode: "native-database"`、`adoptExisting: true` 和归档账号的 `dsnEnv`，并在 `targetRuntime` 设置 Machine 运行账号的 `dsnEnv`。两个账号须连接同一主机、端口和数据库，运行账号须使用独立低权限登录。目标库已有业务表后执行重绑，平台校验绑定后允许 Machine 采用该库。

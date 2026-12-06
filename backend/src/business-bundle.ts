@@ -8,7 +8,7 @@ import { extractBusinessZip, writeBusinessZip } from "./business-archive-files";
 import { createArchiveInventory, verifyArchiveInventory, type ArchiveInventory } from "./archive-inventory";
 import { restoreArchiveLinks, scopeArchiveLinks } from "./archive-continuity";
 import { archiveIdentity, importedArchive, installArchiveOnce } from "./archive-import-receipt";
-import { prepareArchiveDocument, prepareArchiveRestore, validateArchivePayload, withArchiveCuts } from "./archive-workflow";
+import { prepareArchiveDocument, installWithArchiveResources, validateArchivePayload, withArchiveCuts, type ArchiveCaptureCut } from "./archive-workflow";
 import type { ArchiveReviewContext, ArchiveDocumentOptions } from "./archive-review";
 import type { AsyncBusinessStore } from "./async-db";
 import type { BlobProvider, SecretProvider } from "./providers";
@@ -162,7 +162,7 @@ async function buildBusinessBundleDirectory(context: BundleContext, targets: rea
     return { target, sourceId: source.id };
   });
   if (new Set(members.map(({ sourceId }) => sourceId)).size !== members.length) throw new Error("business bundle contains duplicate systems");
-  const capture = async (cuts: ReadonlySet<string>) => {
+  const capture = async (cuts: ReadonlyMap<string, ArchiveCaptureCut>) => {
     await context.store.transaction(async (transaction) => {
       const snapshot = new (context.store.constructor as typeof AsyncBusinessStore)(transaction, { clock: context.store.clock, uuid: context.store.uuid });
       for (const { target, sourceId } of members) {
@@ -181,12 +181,12 @@ async function buildBusinessBundleDirectory(context: BundleContext, targets: rea
       for (const [index, member] of documents.entries()) {
         const sourceId = members[index].sourceId;
         member.document = await prepareArchiveDocument(member.document, { ...context, knownSecrets: secretValues },
-          { ...options, cutSystemId: cuts.has(sourceId) ? sourceId : undefined });
+          { ...options, ...cuts.get(sourceId) });
       }
     }
   };
-  if (options) await withArchiveCuts(members.map(({ sourceId }) => sourceId), context, capture);
-  else await capture(new Set());
+  if (options) await withArchiveCuts(members.map(({ sourceId }) => sourceId), context, options, capture);
+  else await capture(new Map());
   await mkdir(join(directory, "systems"), { recursive: true });
   const systems: BusinessBundleEntry[] = [];
   const blobMap = new Map<string, { digest: string; path: string; size: number }>();
@@ -276,25 +276,25 @@ export async function importBusinessBundleDirectory(context: BundleContext, dire
   const blobSizes = new Map(manifest.blobs.map(({ digest, size }) => [digest, size]));
   for (const blob of manifest.blobs) await installPortableBlob(context.blob, join(directory, blob.path), blob);
   const registries = await Promise.all(documents.map((document) => installPortableRegistry(document, context.root, context.blob)));
-  const installations = await prepareArchiveRestore(documents, context, installationId);
-  const imported = await context.store.transaction(transaction => installArchiveOnce(transaction, installationId, digest, async () => {
-    const snapshot = new (context.store.constructor as typeof AsyncBusinessStore)(transaction, { clock: context.store.clock, uuid: context.store.uuid });
-    const results: Array<{ id: string; name: string; sourceId: string; kind: string }> = [];
-    for (const [index, original] of documents.entries()) {
-      const document = JSON.parse(JSON.stringify(original)) as Json;
-      const source = object(document.system);
-      if (source) source.metadata = { ...object(source.metadata), bundleInstallationId: installationId, bundleMemberKind: manifest.systems[index].kind, bundleSourceId: manifest.systems[index].sourceId };
-      const system = await importAsyncBusinessSystem(snapshot, document, {
-        blobSizes, validateGraph, registryRoot: registries[index], requireAcceptance: true,
-        transaction, appendEvent: false, archiveInstallation: installations[index],
-      });
-      const member = manifest.systems[index];
-      await snapshot.appendEventInTransaction(transaction, "business.bundle.member.imported", { installationId, businessSystemId: system.id, sourceId: member.sourceId, kind: member.kind });
-      results.push({ ...system, sourceId: member.sourceId, kind: member.kind });
-    }
-    await restoreArchiveLinks(transaction, documents, results.map(({ id }) => id));
-    return results;
-  }));
+  const imported = await installWithArchiveResources(documents, context, installationId, installations =>
+    context.store.transaction(transaction => installArchiveOnce(transaction, installationId, digest, async () => {
+      const snapshot = new (context.store.constructor as typeof AsyncBusinessStore)(transaction, { clock: context.store.clock, uuid: context.store.uuid });
+      const results: Array<{ id: string; name: string; sourceId: string; kind: string }> = [];
+      for (const [index, original] of documents.entries()) {
+        const document = JSON.parse(JSON.stringify(original)) as Json;
+        const source = object(document.system);
+        if (source) source.metadata = { ...object(source.metadata), bundleInstallationId: installationId, bundleMemberKind: manifest.systems[index].kind, bundleSourceId: manifest.systems[index].sourceId };
+        const system = await importAsyncBusinessSystem(snapshot, document, {
+          blobSizes, validateGraph, registryRoot: registries[index], requireAcceptance: true,
+          transaction, appendEvent: false, archiveInstallation: installations[index],
+        });
+        const member = manifest.systems[index];
+        await snapshot.appendEventInTransaction(transaction, "business.bundle.member.imported", { installationId, businessSystemId: system.id, sourceId: member.sourceId, kind: member.kind });
+        results.push({ ...system, sourceId: member.sourceId, kind: member.kind });
+      }
+      await restoreArchiveLinks(transaction, documents, results.map(({ id }) => id));
+      return results;
+    })));
   return { installationId, systems: imported, manifest };
 }
 
