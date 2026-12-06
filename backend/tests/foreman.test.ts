@@ -45,6 +45,9 @@ for (const mode of ["sync", "async"] as const) {
         JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "Operator fixture" } }),
         JSON.stringify({ type: "turn.completed" }),
       ]);
+      expect(argv.at(-1)).toContain("本工厂的最高运营管理员");
+      expect(argv.at(-1)).toContain("收到系统故障通知、恢复复查或修复请求时");
+      expect(argv.at(-1)).toContain("登记后仍由厂长复查");
       const ask = (index: number, op: string, args: Record<string, unknown>) => askMailbox(options.foremanMailbox!, index, op, { systemId, ...args });
       const args = { mode: "debug", verificationFor };
       replies.push(await ask(1, "business.run.parameters", {}));
@@ -1554,6 +1557,10 @@ describe("Foreman official Harness dispatch", () => {
       expect(calls[0]).not.toContain("resume");
       expect(calls[1].slice(0, 3)).toEqual(["codex", "exec", "resume"]);
       expect(calls[1]).toContain(sessionId);
+      for (const argv of calls) {
+        expect(argv.at(-1)).toContain("本工厂的最高运营管理员");
+        expect(argv.at(-1)).toContain("参数错误先查字段契约，自行修正后重试");
+      }
       expect(calls[1].at(-1)).not.toContain("历史对话");
       expect(app.store.listTalkMessages().map(({ body }) => body)).toEqual(["进度已更新。", "进度已更新。"]);
     } finally {

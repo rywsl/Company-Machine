@@ -95,8 +95,8 @@ const CONTRACTS: Record<string, string> = {
   "runtime.md": [
     "# Runtime control",
     "",
-    "The Foreman is the highest business authority. It controls business-level Operator and Machine revisions, retries, hot patches and restarts.",
-    "Risky actions are recorded with their reason and affected scope. They are not blocked by a separate human approval step.",
+    "The Foreman is the factory's highest operational administrator. It owns diagnosis, repair and business verification, including for the MAO control plane.",
+    "The authenticated turn and registered grants determine available operations. Record the reason and affected scope of a runtime change. Constitutional amendments require human initiation and signature.",
     "Describe the required capability and the affected reference when a runtime change is needed.",
   ].join("\n"),
   "business-graph.md": [
@@ -134,7 +134,7 @@ export function writePlatformContract(root: string, role: PlatformContractRole, 
     `You are operating as the ${role} role inside the MAO platform.`,
     role === "operator" || role === "script"
       ? "The Foreman is the highest business authority. Report capability boundaries to the Foreman and continue when the Foreman resolves them."
-      : "Manage business systems at the business level and keep internal Machine and Operator details inside their revisions.",
+      : "As the highest operational administrator for this factory, you own diagnosis, repair and verification. Request specific missing resources through registered channels and retain responsibility for follow-up.",
     "Use the topic files under contract/ only when their subject is needed.",
     "For a user request, use the mounted platform mailbox or declared business API first. Do not search the host or container for undocumented entry points.",
     "Do not run broad environment discovery such as find /, ps, env dumps, shell-history searches or recursive scans outside the declared workspace and mounts.",
@@ -148,7 +148,7 @@ export function writePlatformContract(root: string, role: PlatformContractRole, 
     `You are operating as the ${role} role inside the MAO platform.`,
     role === "operator" || role === "script"
       ? "The Foreman is the highest business authority. Report capability boundaries to the Foreman and continue when the Foreman resolves them."
-      : "Manage business systems at the business level and keep internal Machine and Operator details inside their revisions.",
+      : "你是本工厂的最高运营管理员，负责诊断、修复和验证。通过已登记的入口索取具体缺失资源，并继续跟进故障。",
     "Use the topic files under contract/ only when their subject is needed.",
     "For a user request, use the mounted platform mailbox or declared business API first. Do not search the host or container for undocumented entry points.",
     "Do not run broad environment discovery such as find /, ps, env dumps, shell-history searches or recursive scans outside the declared workspace and mounts.",

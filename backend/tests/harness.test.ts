@@ -38,6 +38,8 @@ test("Foreman platform contract prioritizes declared business operations over en
   try {
     writePlatformContract(root, "foreman");
     const instructions = await Bun.file(join(root, "AGENTS.md")).text();
+    expect(instructions).toContain("本工厂的最高运营管理员");
+    expect(instructions).toContain("继续跟进故障");
     expect(instructions).toContain("use the mounted platform mailbox or declared business API first");
     expect(instructions).toContain("Do not run broad environment discovery");
     expect(instructions).toContain("Read only the contract topic needed");
