@@ -65,7 +65,8 @@ import { foremanMailboxBindingScope, foremanMailboxPermissionGrantScope, foreman
 import { foremanMailboxHarnessConfigurer, foremanMailboxRunVerification } from "./foreman-mailbox";
 import { faultWaitNotCancellable, operatorFaultSource, operatorFaultVerificationUnavailable, parseFaultWaitCancellation } from "./operator-faults";
 import { publicFaultExternalWait } from "./operator-faults";
-import { experienceReviewNotSkippable, experienceReviewOccurrenceId, invalidExperienceReview, readScheduledTasks, scheduledTaskAccessDenied, scheduledTasksPath, skipExperienceReviewPath } from "./scheduled-tasks";
+import { cancelForemanPatrolPath, experienceReviewNotSkippable, invalidExperienceReview, readScheduledTasks,
+  scheduledPatrolId, scheduledPatrolLimit, scheduledTaskAccessDenied, scheduledTasksPath, skipExperienceReviewPath } from "./scheduled-tasks";
 import { businessResourceRoutes, isBusinessCredentialName, recoverBusinessResourceWaits } from "./business-resource-grants";
 import { foremanUnavailableGraceSeconds, redactHumanActionText, validateHumanActionAnswer } from "./human-action-cards";
 import { runProjectSecretValidator } from "./secret-validator";
@@ -654,15 +655,9 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       }, () => { if (!stopped) void business.appendEvent("harness.image.waiting", { runtime: definition.id }).catch(() => {}); });
     }
   };
-  let nextExperienceCheck = 0;
   const recoverQueuedWork = () => recovery ??= (async () => {
     if (stopped) return;
     const [business, dispatchers] = await Promise.all([storePromise, dispatchersPromise]);
-    const now = business.clock.now().getTime();
-    if (now >= nextExperienceCheck) {
-      await business.queueExperienceReview();
-      nextExperienceCheck = now + 60_000;
-    }
     await recoverManagedArchiveInstallations({ store: business, env }).catch(() => {
       console.error("Pending Machine PostgreSQL installation cleanup will be retried");
     });
@@ -677,7 +672,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     await business.recoverStaleUnitRuns(cutoff);
     await business.recoverAppliedForemanActions();
     await business.recoverOperatorNetworkWaits();
-    await business.recoverOperatorFaults();
+    await business.recoverScheduledTasks();
     await business.reconcileCapabilityResolutionCards();
     await business.resumeResourceRuns();
     await recoverBusinessResourceWaits(business);
@@ -3184,15 +3179,20 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       }
       if (url.pathname === scheduledTasksPath && method === "GET") {
         if (!principal || mailboxRequest) return response(scheduledTaskAccessDenied, 403);
-        const review = principal.role === "admin" ? await business.scheduledExperienceReview() : undefined;
-        return response(await readScheduledTasks(business.db, principal, review));
+        const patrols = principal.role === "admin" ? await business.scheduledForemanPatrols(scheduledPatrolLimit(url.searchParams.get("patrolLimit"))) : undefined;
+        return response(await readScheduledTasks(business.db, principal, patrols));
       }
-      if (url.pathname === skipExperienceReviewPath && method === "POST") {
+      if ((url.pathname === cancelForemanPatrolPath || url.pathname === skipExperienceReviewPath) && method === "POST") {
         if (principal?.role !== "admin" || mailboxRequest) return response(scheduledTaskAccessDenied, 403);
-        const occurrenceId = experienceReviewOccurrenceId(await body());
+        const occurrenceId = scheduledPatrolId(await body());
         if (!occurrenceId) return response(invalidExperienceReview, 400);
-        const review = await business.skipScheduledExperienceReview(occurrenceId);
-        return review ? response({ status: "skipped", review }) : response(experienceReviewNotSkippable, 409);
+        const patrol = await business.cancelScheduledForemanPatrol(occurrenceId);
+        if (!patrol) return response(experienceReviewNotSkippable, 409);
+        if (url.pathname === skipExperienceReviewPath) {
+          const { id, scheduledAt, cancelledAt } = patrol;
+          return response({ status: "skipped", review: { id, scheduledAt, skippedAt: cancelledAt } });
+        }
+        return response({ status: "cancelled", patrol });
       }
       if ((url.pathname === "/api/async/platform/settings" || url.pathname === "/api/v1/platform/settings") && method === "GET") {
         const denied = roleDenied("foreman");

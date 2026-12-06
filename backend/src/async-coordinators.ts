@@ -34,6 +34,7 @@ import { requirementsOnlySourceReady } from "./project-sources";
 import { currentProjectSourceWait } from "./foreman-action-retry";
 import type { ObjectiveWorkerMcp } from "./objective-worker-mcp";
 import { foremanCredentialAsync, ForemanReplyRedactor, redactForemanText } from "./foreman-credentials";
+import { ForemanExperience } from "./foreman-experience";
 import { join } from "node:path";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -493,6 +494,9 @@ export class AsyncForemanCoordinator {
         mailbox = openForemanMailbox(
           {
             inboxId: id, foremanProfileId: profile.id, systems, projectId, permissionSignal, projectSystem: (id) => projectSystem.get(id),
+            experience: (!systemId || await store.getBusinessSystem(systemId)) && (!projectId || (systemId && projectSystem.get(projectId) === systemId))
+              ? new ForemanExperience(store.db, { systemId, projectId }, { inboxId: id, claimToken },
+                () => store.clock.now().toISOString(), value => redactForemanText(value, credential?.value)) : undefined,
             configurationTargetIds: configurationFaultTargets(metadata),
             handlingRunFault: typeof metadata.signal_id === "string" && Boolean(await store.db.query(
               "SELECT 1 FROM operator_faults WHERE signal_id=?").get(metadata.signal_id)),
@@ -567,7 +571,8 @@ export class AsyncForemanCoordinator {
             : promptText(locale, "foreman.contract") + " " + promptText(locale, "foreman.diagnosis") + (mailbox ? ` ${promptText(locale, "foreman.mailboxContract")}` : "")
             + (mailbox && workspace && this.options.captureProjectSource ? ` ${foremanAuthoredProjectContract}` : "")
             + (mailbox && this.options.machineDevelopment ? ` ${foremanMachineDevelopmentContract}` : ""))
-          + (mailbox ? ` ${promptText(locale, "foreman.diagnosticsContract")}` : ""),
+          + (mailbox ? ` ${promptText(locale, "foreman.diagnosticsContract")}` : "")
+          + (mailbox && !readOnlyResult ? ` ${promptText(locale, "foreman.experience")}` : ""),
         model: profileText(profile, "model", ""),
         requireModelSelection: Boolean(profile.model),
         thinkingEffort: typeof profile.thinking_effort === "string" ? profile.thinking_effort : undefined,

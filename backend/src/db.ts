@@ -9,8 +9,11 @@ import { isPlatformNetworkRequest, operatorPermissionFeedbackQuery, pendingPermi
 import { operatorBindingFaultReasons, operatorFaultEnvelopes, operatorFaultSchema, operatorFaultSignal, operatorFaultSignals, operatorFaultSource, recoverableOperatorFaults, verifiedOperatorFaults, type OperatorFaultDetails } from "./operator-faults";
 import { hasMatchingOperatorFaultContract, insertOperatorFaultVerification, linkedVerifiedOperatorFaults, markOperatorFaultVerification, operatorFaultContract, operatorFaultVerificationSource, operatorFaultVerificationUnavailable, type OperatorFaultVerification } from "./operator-faults";
 import { operatorSkillSchema } from "./operator-skills";
-import { activeExperienceReview, consumeExperienceChanges, experienceReviewMessage, experienceReviewOccurrence, experienceReviewSkippedEvent,
-  experienceReviewStateKey, lastSkippedExperienceReview, pendingExperienceReview } from "./operator-experience-review";
+import { activeForemanPatrol, cancellablePatrolId, consumeExperienceChanges, duePatrol, experienceReviewStateKey,
+  foremanPatrolCancelledEvent, foremanPatrolMessage, foremanPatrolScheduledEvent, foremanPatrolSchema, foremanPatrolSkippedEvent, foremanPatrolWork,
+  futurePatrolStart, initialPatrolSchedule, insertPatrolCancellation, lastSkippedExperienceReview, legacyExperienceReviewOccurrence,
+  parsePatrolOccurrenceId, patrolCancellation, patrolCancellationReceipt, patrolInterval, patrolOccurrence, pendingExperienceReview,
+  readPatrolSchedule, scheduledPatrols, upcomingPatrolCancellations, type PatrolCancellationRow } from "./operator-experience-review";
 import { recoverableOperatorFaultParams, retryFaultedUnit, unitFaultDetails } from "./operator-faults";
 import { faultTurnOutcome, followupEvidence, unattendedFaults, verifiedFaultEnvelope, type UnattendedFault } from "./operator-faults";
 import { cancelFaultExternalWaitRecord, cancellableFaultExternalWait, faultExternalAction, faultExternalWake, faultFollowUpOwner,
@@ -32,6 +35,7 @@ import { factoryLinkFromRow, factoryLinkProblem, factoryLinksQuery, factoryLinks
 import { runningUnitActivityProjects, unitActivityChangedEvent } from "./factory-workarea-counts";
 import { businessRunInputs, preserveBusinessRunParameters } from "./business-run-parameters";
 import { factoryInputAssetsQuery, factoryInputCandidates, factoryRunInputSchema, insertRunUpstreamInput, rawFactoryInputs, rawInputUnavailable, selectFactoryInputOutputs, selectLocalInputAssets, selectLocalInputOutputs, selectRunUpstreamInput, upstreamInputUnavailable, type FactoryInputAccess, type FactoryInputAssetRow, type FactoryInputOutputRow, type FactoryInputSelection, type RunMaterialReference } from "./factory-run-inputs";
+import { foremanExperienceSchema } from "./foreman-experience";
 import { factoryRunContinuation, factoryRunDispatchEvent, factoryRunPlan, factoryRunSchema, factoryTargetUnavailable, insertFactoryRunContinuation, runAcceptanceFailure, selectFactoryRunContinuation, selectFactoryRunEdges, selectPendingFactoryRunContinuations, updateFactoryRunContinuation, type FactoryRunContinuationRow, type FactoryRunEdge, type FactoryRunRequest } from "./factory-run";
 import { assertIdentifier, insertIgnore, upsert } from "./sql";
 import { randomUuid, SystemClock, type Clock } from "./legacy/foundation";
@@ -369,6 +373,7 @@ export class SqliteStore {
       );
       ${operatorFaultSchema}
       ${operatorSkillSchema}
+      ${foremanPatrolSchema}
       CREATE TABLE IF NOT EXISTS operator_binding_snapshots (
         unit_run_id VARCHAR(191) NOT NULL, attempt INTEGER NOT NULL, binding TEXT NOT NULL,
         PRIMARY KEY (unit_run_id,attempt)
@@ -434,6 +439,7 @@ export class SqliteStore {
       CREATE INDEX IF NOT EXISTS ingress_routes_system ON ingress_routes(business_system_id, route, id);
     `);
     this.db.exec(factoryRunInputSchema);
+    this.db.exec(foremanExperienceSchema);
     this.db.query(this.ignoreInsert("INSERT OR IGNORE INTO business_sequences(name,value) VALUES (?,?)"))
       .run("foreman_outbox", 0);
     this.db.query(this.ignoreInsert("INSERT OR IGNORE INTO business_sequences(name,value) VALUES (?,?)"))
@@ -3067,44 +3073,76 @@ export class SqliteStore {
     })).immediate();
   }
 
-  scheduledExperienceReview() {
-    return this.readExperienceReview();
-  }
-
-  private readExperienceReview(previous?: Record<string, unknown>) {
+  private patrolState() {
+    const state = this.getPlatformRecord(experienceReviewStateKey)?.value ?? {};
+    const schedule = readPatrolSchedule(state);
+    if (schedule) return { state, schedule };
     const first = this.db.query<{ first_change: string | null }>(pendingExperienceReview).get()?.first_change;
-    if (!first) return;
-    const state = previous ?? this.getPlatformRecord(experienceReviewStateKey)?.value ?? {};
-    if (typeof state.inboxId === "string" && this.db.query(activeExperienceReview).get(state.inboxId)) return;
-    return experienceReviewOccurrence(first, state, this.getPlatformRecord("platform_settings")?.value);
+    const initialized = initialPatrolSchedule(state, this.clock.now().getTime(), first);
+    this.setPlatformRecord(experienceReviewStateKey, { ...state, ...initialized });
+    return { state, schedule: initialized };
   }
 
-  skipScheduledExperienceReview(id: string) {
+  scheduledForemanPatrols(limit: number) {
+    const existing = this.getPlatformRecord(experienceReviewStateKey)?.value;
+    const schedule = (existing && readPatrolSchedule(existing)) ?? this.db.transaction(() => this.patrolState()).immediate().schedule;
+    const interval = patrolInterval(this.getPlatformRecord("platform_settings")?.value);
+    const start = futurePatrolStart(schedule, interval, this.clock.now().getTime());
+    if (!Number.isFinite(new Date(start).getTime())) return [];
+    return scheduledPatrols(start, interval, limit, this.db.query<PatrolCancellationRow>(upcomingPatrolCancellations).all(start));
+  }
+
+  cancelScheduledForemanPatrol(id: string) {
     return this.db.transaction(() => {
-      const previous = this.getPlatformRecord(experienceReviewStateKey)?.value ?? {};
-      const replay = lastSkippedExperienceReview(previous.lastSkip);
-      if (replay?.id === id) return { review: replay, events: [] };
-      const occurrence = this.readExperienceReview(previous);
-      if (!occurrence || occurrence.id !== id) return;
-      const review = { ...occurrence, skippedAt: this.timestamp() };
-      this.setPlatformRecord(experienceReviewStateKey, { ...previous, lastSkip: review });
-      return { review, events: [this.appendEvent(experienceReviewSkippedEvent, review)] };
+      const { state, schedule } = this.patrolState();
+      const settings = this.getPlatformRecord("platform_settings")?.value;
+      const parsedId = parsePatrolOccurrenceId(id);
+      const old = parsedId === undefined ? lastSkippedExperienceReview(state.lastSkip) : undefined;
+      if (old?.id === id) return { patrol: { id, scheduledAt: old.scheduledAt, cancelledAt: old.skippedAt }, events: [] };
+      const first = parsedId === undefined ? this.db.query<{ first_change: string | null }>(pendingExperienceReview).get()?.first_change : undefined;
+      const legacy = first ? legacyExperienceReviewOccurrence(first, state, settings) : undefined;
+      const ms = parsedId ?? (legacy?.id === id ? Date.parse(legacy.scheduledAt) : undefined);
+      if (ms === undefined) return;
+      const existing = this.db.query<PatrolCancellationRow>(patrolCancellation).get(ms);
+      if (existing) return { patrol: { ...patrolCancellationReceipt(existing), id }, events: [] };
+      if (cancellablePatrolId(id, schedule, patrolInterval(settings), this.clock.now().getTime(), legacy) === undefined) return;
+      const at = this.timestamp();
+      this.db.query(insertPatrolCancellation).run(ms, at);
+      const patrol = { ...patrolOccurrence(ms), cancelledAt: at };
+      return { patrol: { ...patrol, id }, events: [this.appendEvent(foremanPatrolCancelledEvent, patrol)] };
     }).immediate();
   }
 
-  queueExperienceReview() {
-    const scheduled = this.scheduledExperienceReview();
-    if (!scheduled || Date.parse(scheduled.scheduledAt) > this.clock.now().getTime()) return;
-    return this.db.transaction(() => {
+  recoverScheduledTasks() {
+    const events = this.recoverOperatorFaults();
+    const state = this.getPlatformRecord(experienceReviewStateKey)?.value;
+    const schedule = state && readPatrolSchedule(state);
+    if (schedule && duePatrol(schedule, patrolInterval(this.getPlatformRecord("platform_settings")?.value), this.clock.now().getTime()) === undefined) return events;
+    const patrol = this.db.transaction(() => {
+      const { state, schedule } = this.patrolState();
       const now = this.timestamp();
-      const previous = this.getPlatformRecord(experienceReviewStateKey)?.value ?? {};
-      const occurrence = this.readExperienceReview(previous);
-      if (!occurrence || Date.parse(occurrence.scheduledAt) > Date.parse(now)) return;
-      if (!this.db.query(consumeExperienceChanges).run(now).changes) return;
-      const task = this.enqueueForemanTalk(experienceReviewMessage);
-      this.setPlatformRecord(experienceReviewStateKey, { ...previous, lastReview: now, inboxId: task.envelope.id });
-      return task;
+      const due = duePatrol(schedule, patrolInterval(this.getPlatformRecord("platform_settings")?.value), Date.parse(now));
+      if (due === undefined) return [];
+      const checked = { ...state, ...schedule, checkedThrough: due };
+      if (this.db.query(patrolCancellation).get(due)) {
+        this.setPlatformRecord(experienceReviewStateKey, checked);
+        return [];
+      }
+      if (typeof state.inboxId === "string" && this.db.query(activeForemanPatrol).get(state.inboxId)) {
+        this.setPlatformRecord(experienceReviewStateKey, checked);
+        return [this.appendEvent(foremanPatrolSkippedEvent, { ...patrolOccurrence(due), reason: "patrol_active" })];
+      }
+      const seq = Number(this.db.query<{ event_seq: number | null }>(foremanPatrolWork).get(schedule.lastEventSeq)?.event_seq ?? 0);
+      const experienceChanges = this.db.query(consumeExperienceChanges).run(now).changes;
+      if (!seq && !experienceChanges) {
+        this.setPlatformRecord(experienceReviewStateKey, checked);
+        return [this.appendEvent(foremanPatrolSkippedEvent, { ...patrolOccurrence(due), reason: "no_changes" })];
+      }
+      const task = this.enqueueForemanTalk(foremanPatrolMessage(due, state));
+      this.setPlatformRecord(experienceReviewStateKey, { ...checked, lastReview: now, lastEventSeq: seq || schedule.lastEventSeq, inboxId: task.envelope.id });
+      return [...task.events, this.appendEvent(foremanPatrolScheduledEvent, { ...patrolOccurrence(due), inboxId: task.envelope.id })];
     }).immediate();
+    return [...events, ...patrol];
   }
 
   listTalkMessages(limit?: number, { excludeCancelled = false } = {}): TalkMessage[] {

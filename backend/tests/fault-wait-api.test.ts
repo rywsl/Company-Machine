@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAsyncApp } from "../src/async-server";
 import { publicFaultExternalWait } from "../src/operator-faults";
-import { experienceReviewSkippedEvent } from "../src/operator-experience-review";
+import { foremanPatrolCancelledEvent } from "../src/operator-experience-review";
 import { createApp } from "../src/server";
 
 for (const mode of ["sync", "async"] as const) {
@@ -142,48 +142,48 @@ for (const mode of ["sync", "async"] as const) {
       });
       process.env.MAO_CSRF_TOKEN = "fault-wait-csrf";
       const headers = (token: string) => ({ authorization: `Bearer ${token}`, "x-mao-csrf": "fault-wait-csrf" });
-      const scheduled = async (token: string) => {
-        const reply = await app.fetch(new Request("http://localhost/api/web/settings/scheduled-tasks", { headers: headers(token) }));
+      const tasksPath = "http://localhost/api/web/settings/scheduled-tasks";
+      const scheduled = async (token: string, query = "") => {
+        const reply = await app.fetch(new Request(`${tasksPath}${query}`, { headers: headers(token) }));
         expect(reply.status).toBe(200);
         return (await reply.json() as { items: { kind: string; id: string; scheduledAt: string; cancellable: boolean }[] }).items;
       };
-      const skipReview = (id: string, requestHeaders: HeadersInit) => app.fetch(new Request("http://localhost/api/web/settings/scheduled-tasks/experience-review/skip", {
+      const cancelPatrol = (id: string, requestHeaders: HeadersInit, path = "foreman-patrol/cancel") => app.fetch(new Request(`${tasksPath}/${path}`, {
         method: "POST", headers: { "content-type": "application/json", ...requestHeaders }, body: JSON.stringify({ id }),
       }));
       const followup = { kind: "fault_followup", id: wait.waitId, scheduledAt: wait.wakeAt, systemId: system.id,
         systemName: system.name, unitRunId: unit.id, unitName: operator.name, runId: run.id, attempt: unit.attempt,
         dependency: wait.dependency, wakeOnEvidenceChange: true, cancellable: true };
       expect((await app.fetch(new Request("http://external.invalid/api/web/settings/scheduled-tasks"))).status).toBe(401);
-      expect(await scheduled("admin")).toEqual([followup]);
+      const initialTasks = await scheduled("admin");
+      expect(initialTasks.filter(task => task.kind === "fault_followup")).toEqual([followup]);
+      expect(initialTasks.filter(task => task.kind === "foreman_patrol")).toHaveLength(3);
       expect(await scheduled("project")).toEqual([followup]);
       expect(await scheduled("system")).toEqual([followup]);
       expect(await scheduled("viewer")).toEqual([{ ...followup, cancellable: false }]);
       expect(await scheduled("operator")).toEqual([{ ...followup, cancellable: false }]);
       expect(await scheduled("sibling")).toEqual([]);
 
-      await store.db.query("INSERT INTO operator_skill_heads(unit_id,skill_key,review_pending_at) VALUES (?,?,?)")
-        .run(operator.id, "revision-check", store.timestamp());
-      const [listedFollowup, review] = await scheduled("admin");
-      expect(listedFollowup).toEqual(followup);
-      expect(review.kind).toBe("experience_review");
-      expect(review.cancellable).toBe(true);
-      expect(review.scheduledAt > listedFollowup.scheduledAt).toBe(true);
-      expect(await scheduled("viewer")).toEqual([{ ...followup, cancellable: false }]);
-      expect(await scheduled("project")).toEqual([followup]);
-      expect((await skipReview(review.id, { authorization: "Bearer admin" })).status).toBe(401);
-      expect((await skipReview(review.id, headers("system"))).status).toBe(403);
-      expect((await skipReview(review.id, headers("viewer"))).status).toBe(403);
-      expect((await skipReview("", headers("admin"))).status).toBe(400);
-      expect((await skipReview("outdated", headers("admin"))).status).toBe(409);
-      const skipped = await skipReview(review.id, headers("admin"));
-      expect(skipped.status).toBe(200);
-      const skippedReceipt = await skipped.json();
-      expect(skippedReceipt).toMatchObject({ status: "skipped", review: { id: review.id, scheduledAt: review.scheduledAt } });
-      expect(await (await skipReview(review.id, headers("admin"))).json()).toEqual(skippedReceipt);
-      expect((await store.eventsAfter()).filter(event => event.type === experienceReviewSkippedEvent)).toHaveLength(1);
-      const [, next] = await scheduled("admin");
-      expect(next.id).not.toBe(review.id);
-      expect(next.scheduledAt > review.scheduledAt).toBe(true);
+      const patrols = (await scheduled("admin", "?patrolLimit=5")).filter(task => task.kind === "foreman_patrol");
+      expect(patrols).toHaveLength(5);
+      expect(patrols.every(patrol => patrol.cancellable)).toBe(true);
+      expect(await scheduled("project", "?patrolLimit=5")).toEqual([followup]);
+      const [first, second, third, fourth] = patrols;
+      expect((await cancelPatrol(second.id, { authorization: "Bearer admin" })).status).toBe(401);
+      expect((await cancelPatrol(second.id, headers("system"))).status).toBe(403);
+      expect((await cancelPatrol(second.id, headers("viewer"))).status).toBe(403);
+      expect((await cancelPatrol("", headers("admin"))).status).toBe(400);
+      expect((await cancelPatrol("outdated", headers("admin"))).status).toBe(409);
+      const cancelledPatrol = await cancelPatrol(second.id, headers("admin"));
+      expect(cancelledPatrol.status).toBe(200);
+      const patrolReceipt = await cancelledPatrol.json();
+      expect(patrolReceipt).toMatchObject({ status: "cancelled", patrol: { id: second.id, scheduledAt: second.scheduledAt } });
+      expect(await (await cancelPatrol(second.id, headers("admin"))).json()).toEqual(patrolReceipt);
+      expect((await store.eventsAfter()).filter(event => event.type === foremanPatrolCancelledEvent)).toHaveLength(1);
+      expect((await scheduled("admin")).filter(task => task.kind === "foreman_patrol")).toEqual([first, third, fourth]);
+      const legacy = await cancelPatrol(second.id, headers("admin"), "experience-review/skip");
+      expect(legacy.status).toBe(200);
+      expect(await legacy.json()).toMatchObject({ status: "skipped", review: { id: second.id, scheduledAt: second.scheduledAt } });
       expect((await cancel("localhost", { authorization: "Bearer system" })).status).toBe(401);
       expect((await cancel("localhost", { ...headers("system"), origin: "https://unrelated.invalid" })).status).toBe(401);
       expect((await cancel("localhost", headers("viewer"))).status).toBe(403);
@@ -217,7 +217,7 @@ for (const mode of ["sync", "async"] as const) {
       const projected = await diagnosisWait("project");
       expect(projected).toMatchObject({ waitId: wait.waitId, status: "cancelled" });
       expect(projected).not.toHaveProperty("cancellable");
-      expect(await scheduled("admin")).toEqual([next]);
+      expect(await scheduled("admin")).toEqual([first, third, fourth]);
       expect(await scheduled("project")).toEqual([]);
       expect(await store.getBusinessRun(run.id)).toMatchObject({ status: "failed" });
       expect(await store.getForemanMessage(inboxId)).toMatchObject({ status: "claimed" });

@@ -331,7 +331,7 @@ Harness 绑定、执行环境、运行租约、工位失败和产物验收故障
 
 具有管理权限的用户可通过 `POST /api/v1/business-systems/{systemId}/runs/{runId}/fault-wait/cancel` 取消当前定时复查，提交 `unitRunId`、`attempt` 和 `waitId`。项目级权限按所选工位校验。诊断响应中授权且可取消的等待包含 `cancellable: true`。首次取消和同一取消请求的重试返回 `cancelled` 及取消时间。过期、已替换或已唤醒的等待返回 `OPERATOR_FAULT_WAIT_NOT_CANCELLABLE`。原故障保留，可继续通过原有入口处理。
 
-`GET /api/web/settings/scheduled-tasks` 返回按时间排序的待执行任务。业务复查沿用运行及工位的访问范围和取消接口。管理员还可查看工厂级经验巡检，通过 `POST /api/web/settings/scheduled-tasks/experience-review/skip` 提交本次巡检的 `id`。跳过和派发在事务中核对同一个待执行时点，过期请求返回冲突。跳过时保留待审变更，并写入 `operator.experience_review.skipped` 事件。
+`GET /api/web/settings/scheduled-tasks` 返回按时间排序的待执行任务。业务复查沿用运行及工位的访问范围和取消接口。管理员可用 `patrolLimit` 查询后续厂长巡检场次，通过 `POST /api/web/settings/scheduled-tasks/foreman-patrol/cancel` 提交所选场次的 `id`。取消与派发在事务中核对执行时点。重复取消返回同一回执，已失效场次返回冲突，尚待处理的工作保留到后续有效场次。
 
 `GET /api/web/logs/page?category=review` 将复查登记、到期唤醒、证据变化唤醒、故障信号重新派发和复查取消归在「复查」。这些事件也出现在「全部」。分页和 `GET /api/v1/events?category=review` 的事件流以运行及工位校验业务系统和项目范围。历史事件沿用原有游标和原始证据，标题按已记录的事件类型和唤醒原因生成。
 
