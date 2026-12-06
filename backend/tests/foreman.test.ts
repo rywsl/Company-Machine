@@ -13,6 +13,7 @@ import { FakeClock } from "../src/legacy/foundation";
 import { openForemanMailbox } from "../src/foreman-mailbox";
 import { createAsyncApp } from "../src/async-server";
 import { ForemanExperience } from "../src/foreman-experience";
+import type { MachineDevelopmentRecord } from "../src/machine-development";
 
 function fakeProcess(lines: string[]): OfficialProcess {
   const body = new TextEncoder().encode(`${lines.join("\n")}\n`);
@@ -36,6 +37,96 @@ async function askMailbox(root: string, index: number, op: string, args: Record<
 }
 
 for (const mode of ["sync", "async"] as const) {
+  test(`${mode} Foreman discovers, changes and reads back Machine application gateway mappings`, { timeout: 15_000 }, async () => {
+    const root = mkdtempSync(join(tmpdir(), "mao-foreman-machine-gateway-"));
+    const temporaryListener = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("fixture") });
+    const temporaryAppListener = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("fixture") });
+    const sharedPort = temporaryListener.port;
+    const appPort = temporaryAppListener.port;
+    await Promise.all([temporaryListener.stop(true), temporaryAppListener.stop(true)]);
+    const threadId = randomUUID();
+    const replies: MailboxReply[][] = [];
+    let machine: MachineDevelopmentRecord;
+    let other: MachineDevelopmentRecord;
+    const spawn: OfficialSpawn = async (_argv, options) => {
+      const ask = (index: number, op: string, args: Record<string, unknown> = {}) => askMailbox(options.foremanMailbox!, index, op, args);
+      const actual = await ask(1, "machine.gateway.settings.get");
+      const help = await ask(2, "management.help", { op: "machine.gateway.settings.configure" });
+      if (replies.length === 0) {
+        replies.push([actual, help, await ask(3, "machine.gateway.settings.configure", { sharedPort })]);
+      } else if (replies.length === 1) {
+        const configured = await ask(3, "machine.gateway.settings.configure", { sharedPort });
+        const target = { systemId: machine.businessSystemId, machineId: machine.machineId };
+        const requested = await ask(4, "machine.dev.request", { ...target, reason: "Expose the fixture through the shared listener",
+          scope: { path: "/foreman-gateway-fixture", port: appPort, onManagementPort: false, onSharedPort: true, access: "machine", publishers: [] } });
+        const requestId = (requested.result as MachineDevelopmentRecord).state.pending!.id;
+        const decision = await ask(5, "machine.dev.decide", { ...target, requestId, decision: "approve", reason: "Activate the fixture path" });
+        const confirmed = await ask(6, "machine.gateway.settings.get");
+        const path = `http://127.0.0.1:${sharedPort}/foreman-gateway-fixture/`;
+        expect(await fetch(path).then(response => response.status)).toBe(503);
+        expect(await fetch(`http://127.0.0.1:${appPort}/`).then(response => response.status)).toBe(503);
+        replies.push([actual, help, configured, requested, decision, confirmed]);
+      } else {
+        replies.push([actual, help, await ask(3, "machine.gateway.settings.configure", { sharedPort: null }),
+          await ask(4, "machine.dev.status", { systemId: other.businessSystemId, machineId: other.machineId })]);
+      }
+      const body = replies.length === 1 ? "<proposed_plan>Review Machine gateway settings.</proposed_plan>" : "Gateway checked";
+      return fakeProcess([
+        JSON.stringify({ type: "thread.started", thread_id: threadId }),
+        JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: body } }),
+        JSON.stringify({ type: "turn.completed" }),
+      ]);
+    };
+    const sync = mode === "sync" ? createApp({ dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root, dispatchWork: false,
+      runtime: { health: async () => ({ available: true, platform: "linux", executable: "fixture", machine: null, rootless: null }) },
+      foreman: { spawn } }) : undefined;
+    const asynchronous = mode === "async" ? createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" },
+      ensureRuntime: async () => {}, spawn }) : undefined;
+    try {
+      const store = sync?.store ?? await asynchronous!.store;
+      const web = sync?.machineWeb ?? await asynchronous!.machineWeb;
+      await store.saveHarnessProfile({ role: "foreman", runtime: "codex", model: "fixture",
+        mode: "resident", baseUrl: "", image: "registry.example/foreman@sha256:" + "a".repeat(64) });
+      const createMachine = async (name: string) => {
+        const system = await store.createBusinessSystem({ name });
+        return await web.development.execute("machine.dev.create", { name, systemId: system.id },
+          { role: "foreman", id: "fixture-foreman", businessSystemId: system.id }) as MachineDevelopmentRecord;
+      };
+      machine = await createMachine("Gateway fixture");
+      other = await createMachine("Unrelated fixture");
+      for (const metadata of [{ foreman_mode: "plan" }, {}, { business_system_id: machine.businessSystemId }]) {
+        const { envelope } = await store.enqueueForemanTalk({ role: "user", body: "Inspect Web Machine gateway mappings", metadata });
+        if (sync) await sync.foreman.dispatch(envelope.id);
+        else {
+          await asynchronous!.recoverQueuedWork();
+          for (let attempt = 0; attempt < 150 && (await store.getForemanMessage(envelope.id))?.status !== "done"; attempt++) {
+            await new Promise((done) => setTimeout(done, 20));
+          }
+        }
+        expect(await store.getForemanMessage(envelope.id)).toMatchObject({ status: "done" });
+      }
+      const [planning, execution, scoped] = replies;
+      expect(planning[0]).toMatchObject({ ok: true, result: { sharedPort: null } });
+      expect(planning[1]).toMatchObject({ result: { items: [{ available: false }] } });
+      expect(planning[2]).toMatchObject({ ok: false, error: { code: "FOREMAN_PLAN_READ_ONLY" } });
+      expect(execution[1]).toMatchObject({ result: { items: [{
+        available: true, parameters: { required: ["sharedPort"] }, readBack: ["result", "machine.gateway.settings.get"],
+      }] } });
+      expect(execution[2]).toMatchObject({ ok: true, result: { sharedPort } });
+      expect(execution[4]).toMatchObject({ ok: true, result: { state: { approval: { scope: { path: "/foreman-gateway-fixture", port: appPort } } } } });
+      expect(scoped[0]).toMatchObject({ ok: true, result: { sharedPort, items: [{ machineId: machine.machineId,
+        mappingAddresses: { path: [`http://127.0.0.1:${sharedPort}/foreman-gateway-fixture/`], port: [`http://127.0.0.1:${appPort}/`] } }] } });
+      expect(scoped[1]).toMatchObject({ result: { items: [{ available: false }] } });
+      expect(scoped[2]).toMatchObject({ ok: false, error: { code: "FORBIDDEN_SCOPE" } });
+      expect(scoped[3]).toMatchObject({ ok: false, error: { code: "MACHINE_DEVELOPMENT_FORBIDDEN" } });
+      expect((await store.getPlatformRecord("machine_web_gateway"))?.value).toEqual({ sharedPort });
+    } finally {
+      await sync?.shutdown();
+      await asynchronous?.shutdown();
+      await rm(root, { recursive: true, force: true, maxRetries: 3 });
+    }
+  });
+
   test(`${mode} Foreman learns from ordinary work without marking a business change`, async () => {
     const root = mkdtempSync(join(tmpdir(), "mao-foreman-experience-"));
     const entry = { key: "verify-startup", appliesWhen: "A service configuration changed", guidance: "Check startup and read back the effective configuration." };

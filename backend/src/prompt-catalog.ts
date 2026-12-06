@@ -135,7 +135,7 @@ const catalog: Record<PlatformLocale, Record<PromptKey, PromptTemplate>> = {
 export function promptText(locale: PlatformLocale | undefined, key: PromptKey, values: PromptValues = {}): string {
   const template = catalog[locale ?? "zh-CN"][key];
   if (key === "foreman.mailboxContract" && locale === "en-US") {
-    return `${template} Use management.capabilities with an optional prefix to discover management operations. Use management.help with op to read the operation's identity, scope, parameters and verification steps. Both operations are read-only in plan mode.`;
+    return `${template} Use management.capabilities with an optional prefix to discover management operations. Use management.help with op to read the operation's identity, scope, parameters and verification steps. Both operations are read-only in plan mode. Use machine.gateway.settings.get to inspect the shared listener and effective Web Machine mappings. In a factory-wide execution turn, set sharedPort with machine.gateway.settings.configure or pass null to disable the shared listener. Use machine.dev.request and machine.dev.decide to change an app's port or path mapping, then read back the effective addresses.`;
   }
   return typeof template === "function" ? template(values) : template;
 }

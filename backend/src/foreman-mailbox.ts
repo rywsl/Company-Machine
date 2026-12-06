@@ -14,6 +14,7 @@ import { parseRepositoryRegistration, type CaptureProjectSource, type CheckoutAu
 import { readBusinessGraphInputChanges } from "./business-graph-shadow";
 import { businessRunParameters } from "./business-run-parameters";
 import { isMachineDevelopmentRead, machineDevelopmentOperations, type MachineDevelopment, type MachineWorkspace } from "./machine-development";
+import type { MachineWebPlatform } from "./machine-web-platform";
 import { FactoryError } from "./legacy/errors";
 import { managementCapabilities, managementCapabilityDocument } from "./management-capabilities";
 import { ForemanExperienceError, type ForemanExperience } from "./foreman-experience";
@@ -102,6 +103,7 @@ export const foremanMailboxContract = [
   "选择本轮唯一的 r- 加 32 个小写十六进制字符作为 id。先写临时文件，再原子重命名为 <id>.json。Unix 环境可将文件设为 0644；Windows 原生 Harness 不要执行 chmod，平台会校验普通文件。",
   "请求 JSON 包含 id、op 和 args。等待并读取 responses/<id>.json 的 ok、result 和 error 后再继续。",
   "用 management.capabilities 查看当前轮的管理能力，可以按 prefix 过滤。用 management.help 查询指定 op 的身份、作用域、参数与回读方式。计划模式可以查阅目录与各项说明。",
+  "用 machine.gateway.settings.get 查看共享端口及当前可见 Web Machine 的访问映射。工厂级执行轮可用 machine.gateway.settings.configure 设置 sharedPort，传 null 关闭共享监听。用 machine.dev.request 和 machine.dev.decide 配置单个应用的外部端口或路径，再回读实际访问地址。",
   "business.units 使用 systemId。Operator 的 operatorBinding 提供 requestedRuntime（明确绑定）、harnessRuntime（实际选用的 Harness 或待配置的目标）、profileId、profileRole、effectiveModel、configuredRuntimes 和未匹配原因。business.graph 使用 systemId 和 graph。",
   "工厂级跨生产单元编排用 factory.links 读取可选生产单元与已有有向连线。factory.link.connect 与 factory.link.disconnect 使用 sourceSystemId 和 targetSystemId。连线提交成功后工厂画布自动显示箭头。单元内工位仍使用 business.graph。",
   "business.system.update 使用 systemId，并可设置 status 为 active、disabled 或 archived，或设置 hidden 为 true/false。disabled 生产单元不再启动新的业务运行，hidden 生产单元从工厂产线中隐藏。",
@@ -180,6 +182,7 @@ type Scope = {
   configurationTargetIds?: ReadonlySet<string>;
   onConfigurationChecked?: (unitId: string, readiness: Record<string, unknown>) => void | Promise<void>;
   machineDevelopment?: { service: MachineDevelopment; subjectId: string; active: () => boolean | Promise<boolean>; workspace?: MachineWorkspace };
+  machineGateway?: { service: Pick<MachineWebPlatform, "settings" | "configure">; canConfigureSharedPort: boolean };
 };
 type Operation = { method: "GET" | "POST" | "PATCH" | "PUT"; path: string; body?: Record<string, unknown>; preview?: boolean };
 
@@ -759,6 +762,8 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
             if (entry.effect === "write" && scope.canWrite?.() === false) return false;
             if (entry.effect === "write" && scope.configurationTargetIds && !configurationFaultWrites.has(entry.op)) return false;
             if (entry.execution.channel === "machine-development" && !scope.machineDevelopment) return false;
+            if (entry.op === "machine.gateway.settings.get" && !scope.machineGateway) return false;
+            if (entry.op === "machine.gateway.settings.configure" && (!scope.machineGateway?.canConfigureSharedPort || !scope.ownsClaim || !scope.canWrite?.())) return false;
             if (entry.execution.channel === "maintenance" && (!process.env.MAO_MAINTENANCE_DIR || (entry.effect === "write" && !scope.canWrite?.()))) return false;
             if (scope.projectId && (entry.op.startsWith("maintenance.source.") || ["maintenance.releases", "maintenance.release", "maintenance.rollback"].includes(entry.op))) return false;
             if (entry.op === "foreman.diagnostics.get") return Boolean(scope.diagnostics);
@@ -829,20 +834,46 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
           const code = "FOREMAN_PLAN_READ_ONLY";
           return denied(id, code, "计划模式只允许查询，批准计划后可执行操作");
         };
+        if (op === "machine.gateway.settings.get" || op === "machine.gateway.settings.configure") {
+          const gateway = scope.machineGateway;
+          if (!gateway) return denied(id, "MACHINE_GATEWAY_UNAVAILABLE", "当前工厂的 Machine 应用网关不可用");
+          const write = op === "machine.gateway.settings.configure";
+          if (write && !scope.canWrite?.()) return refusePlanWrite();
+          if (write && (!gateway.canConfigureSharedPort || !scope.ownsClaim)) {
+            return denied(id, "FORBIDDEN_SCOPE", "共享应用端口由工厂级执行轮管理");
+          }
+          if (Object.keys(args).length !== (write ? 1 : 0) || (write && !Object.hasOwn(args, "sharedPort"))) {
+            return denied(id, "MACHINE_REQUEST_INVALID", write ? "请提供 sharedPort，传 null 可关闭共享监听" : "查询网关设置时 args 必须为空");
+          }
+          try {
+            if (write) {
+              await gateway.service.configure(args.sharedPort, () => active && scope.ownsClaim!());
+              operationCount++;
+            }
+            const result = await gateway.service.settings(undefined, systemId => systems.has(systemId), scope.projectId);
+            recordEffect(write ? "written" : "read");
+            return { id, ok: true, result, error: null };
+          } catch (error) {
+            if (!(error instanceof FactoryError)) throw error;
+            return denied(id, error.code, scope.redactText?.(error.message) ?? error.message);
+          }
+        }
         if (scope.canWrite?.() === false && ["project.register", "project.source.publish", "project.source.checkout"].includes(op)) {
           return refusePlanWrite();
         }
         if (machineDevelopmentOperations.has(op)) {
           const { systemId } = args;
           const development = scope.machineDevelopment;
+          const read = isMachineDevelopmentRead(op);
           if (!development || !identifier(systemId) || !systems.has(systemId)) {
             return denied(id, "MACHINE_DEVELOPMENT_FORBIDDEN", "Machine 开发需要当前业务范围内的厂长身份");
           }
-          if (!isMachineDevelopmentRead(op) && scope.canWrite?.() === false) return refusePlanWrite();
+          if (!read && scope.canWrite?.() === false) return refusePlanWrite();
           try {
             const result = await development.service.execute(op, args, { role: "foreman", id: development.subjectId,
               businessSystemId: systemId, projectId: scope.projectId, active: development.active }, development.workspace);
-            if (!isMachineDevelopmentRead(op)) operationCount++;
+            recordEffect(op === "machine.dev.request" ? "pending" : read ? "read" : "written");
+            if (!read) operationCount++;
             return { id, ok: true, result, error: null };
           } catch (error) {
             if (!(error instanceof FactoryError)) throw error;

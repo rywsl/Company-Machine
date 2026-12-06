@@ -30,7 +30,9 @@ Foreman uses its own mailbox. Developer Operators use `machine.mjs` in the Opera
 
 ## 4. 数据格式
 
-The requested scope contains `path`, `onManagementPort`, optional independent `port`, `access` as `machine` or `token`, the authorized Operator IDs in `publishers`, and optional `postgres` with `mode` as `managed` or `binding` and a logical `resourceId`.
+The requested scope contains the optional application `path`, the `onManagementPort` flag, optional `onSharedPort` and independent `port`, `access` as `machine` or `token`, the authorized Operator IDs in `publishers`, and optional `postgres` with `mode` as `managed` or `binding` and a logical `resourceId`. A dedicated port can serve the application at its root with the path omitted and both path mounts off. An existing scope with a path and no explicit `onSharedPort` mounts that path on the configured shared listener.
+
+Foreman reads the shared listener, visible applications and their effective `mappingAddresses.path` and `mappingAddresses.port` through `machine.gateway.settings.get`. A factory-wide execution turn uses `machine.gateway.settings.configure` with `sharedPort` from 1 to 65535, or null to close the shared listener. Application changes use the request and decision operations above. Plan turns may inspect the mappings.
 
 `machine.web.json` declares `internalPort`, optional `healthPath`, optional command argv, and an optional `entrypoint`, `containerfile`, or digest-pinned OCI `image`. A repository without a manifest uses `Containerfile` when present, or `main.ts` with the default Bun image. When PostgreSQL-backed application versions declare `databaseSchema`, changing `version` requires both versions to list each other in `reads` for cutover and rollback. Rollback switches code and retains business data.
 

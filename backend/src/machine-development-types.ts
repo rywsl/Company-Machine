@@ -1,13 +1,18 @@
 import { FactoryError } from "./legacy/errors";
 
 export type MachineScope = {
-  path: string;
+  path?: string;
   onManagementPort: boolean;
+  onSharedPort?: boolean;
   port?: number;
   access: "machine" | "token";
   publishers: string[];
   postgres?: { mode: "managed" | "binding"; resourceId: string };
 };
+
+export function machineBasePath(scope: MachineScope): string {
+  return scope.path && (scope.onManagementPort || scope.onSharedPort !== false) ? scope.path + "/" : "/";
+}
 
 export type MachineRuntimeManifest = {
   internalPort: number;
@@ -100,17 +105,19 @@ export function machineFailure(code: string, message: string): never {
   throw new FactoryError(code, message);
 }
 
-const reserved = new Set(["api", "assets", "_mao", "static", "robots.txt", "favicon.ico", "manifest.json", "health", "healthz"]);
+const reserved = new Set(["api", "assets", "_mao", "static", "robots.txt", "favicon.ico", "manifest.json", "health", "healthz", "readyz"]);
 
 export function parseMachineScope(value: unknown): MachineScope {
   const raw = machineObject(value);
   const path = raw?.path;
-  if (!raw || typeof path !== "string" || path.length > 180
+  if (!raw || path !== undefined && (typeof path !== "string" || path.length > 180
     || !/^\/(?:[a-z0-9][a-z0-9_-]{0,62}\/)*[a-z0-9][a-z0-9_-]{0,62}\/?$/.test(path)
-    || reserved.has(path.split("/")[1]) || typeof raw.onManagementPort !== "boolean"
+    || reserved.has(path.split("/")[1])) || typeof raw.onManagementPort !== "boolean"
+    || raw.onSharedPort !== undefined && typeof raw.onSharedPort !== "boolean"
+    || path === undefined && (raw.onManagementPort || raw.onSharedPort)
     || raw.port !== undefined && !machinePort(raw.port) || raw.access !== "machine" && raw.access !== "token"
     || !Array.isArray(raw.publishers) || raw.publishers.length > 64 || !raw.publishers.every(machineIdentifier)
-    || Object.keys(raw).some(key => !["path", "onManagementPort", "port", "access", "publishers", "postgres"].includes(key))) {
+    || Object.keys(raw).some(key => !["path", "onManagementPort", "onSharedPort", "port", "access", "publishers", "postgres"].includes(key))) {
     machineFailure("MACHINE_SCOPE_INVALID", "Machine 路径、端口或公开范围无效");
   }
   const db = machineObject(raw.postgres);
@@ -119,7 +126,8 @@ export function parseMachineScope(value: unknown): MachineScope {
     || Object.keys(db).some(key => key !== "mode" && key !== "resourceId"))) {
     machineFailure("MACHINE_SCOPE_INVALID", "Machine PostgreSQL 资源声明无效");
   }
-  return { path: path.replace(/\/$/, ""), onManagementPort: raw.onManagementPort,
+  return { ...(path !== undefined && { path: path.replace(/\/$/, "") }), onManagementPort: raw.onManagementPort,
+    ...(raw.onSharedPort !== undefined && { onSharedPort: raw.onSharedPort }),
     ...(raw.port !== undefined && { port: raw.port }), access: raw.access, publishers: [...new Set(raw.publishers)].sort(),
     ...(db && { postgres: { mode: db.mode as "managed" | "binding", resourceId: db.resourceId as string } }) };
 }

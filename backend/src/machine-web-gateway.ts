@@ -6,8 +6,9 @@ import { vaultRandomBytes } from "./vault";
 export type MachineGatewayRoute = {
   machineId: string;
   name: string;
-  path: string;
+  path?: string;
   onManagementPort: boolean;
+  onSharedPort?: boolean;
   port?: number;
   access: "machine" | "token";
   upstreamPort?: number;
@@ -24,7 +25,7 @@ type MachineGatewayOptions = {
   clock?: Clock;
 };
 type GatewayServer = UpgradeServer & { timeout(request: Request, seconds: number): void };
-type ActiveRoute = MachineGatewayRoute & { browserLabel: string; retired: AbortController };
+type ActiveRoute = MachineGatewayRoute & { onSharedPort: boolean; browserLabel: string; retired: AbortController };
 type Listener = { stop(closeActiveConnections?: boolean): Promise<void> };
 type Match = { matched: false } | { matched: true; response?: Response };
 type Exposure = "management" | "shared" | "independent";
@@ -33,7 +34,7 @@ const accessPath = "/.mao-machine/access";
 const sessionCookie = "__Host-mao-machine";
 const secureTransport = (origin: URL) => origin.protocol === "https:" || origin.hostname.endsWith(".localhost");
 const loopbackHosts = new Set(["localhost", "127.0.0.1", "[::1]"]);
-const managementPaths = /^\/(?:api|assets|static|_mao|health|healthz|favicon(?:\.ico)?|robots\.txt|manifest(?:\.json|\.webmanifest)?|\.well-known)(?:\/|$)/i;
+const managementPaths = /^\/(?:api|assets|static|_mao|health|healthz|readyz|favicon(?:\.ico)?|robots\.txt|manifest(?:\.json|\.webmanifest)?|\.well-known)(?:\/|$)/i;
 const hopHeaders = ["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade"];
 const safeApiTypes = /^(?:application\/(?:[a-z0-9._+-]+\+)?json|text\/(?:plain|csv|event-stream)|image\/(?:avif|gif|jpeg|png|webp)|audio\/[\w.+-]+|video\/[\w.+-]+)$/i;
 const appHostLabel = /^m-[a-f0-9]{32}$/;
@@ -54,6 +55,9 @@ export function normalizeMachineGatewayPath(path: string): string {
   }
   return path.endsWith("/") ? path : path + "/";
 }
+
+const matchesPath = (route: ActiveRoute, pathname: string) =>
+  route.path !== undefined && (pathname === route.path.slice(0, -1) || pathname.startsWith(route.path));
 
 function requirePort(value: number): void {
   if (!Number.isInteger(value) || value < 1 || value > 65535) throw new Error("Machine 网关端口无效");
@@ -340,8 +344,11 @@ export class MachineWebGateway {
     };
     if (config.sharedPort !== undefined) reserve(config.sharedPort);
     for (const route of config.routes) {
-      const path = normalizeMachineGatewayPath(route.path);
-      if (nextRoutes.has(route.machineId) || [...nextPaths].some(existing => path.startsWith(existing) || existing.startsWith(path))) {
+      const path = route.path === undefined ? undefined : normalizeMachineGatewayPath(route.path);
+      const onSharedPort = route.onSharedPort ?? (path !== undefined);
+      if (!path && (route.onManagementPort || onSharedPort)) throw new Error("Machine 子路径不能为空");
+      const mappedPath = route.onManagementPort || onSharedPort ? path : undefined;
+      if (nextRoutes.has(route.machineId) || mappedPath && [...nextPaths].some(existing => mappedPath.startsWith(existing) || existing.startsWith(mappedPath))) {
         throw new Error("Machine 网关子路径冲突");
       }
       if (route.port !== undefined) reserve(route.port);
@@ -353,11 +360,12 @@ export class MachineWebGateway {
       if (route.tokenDigest !== undefined && !/^[0-9a-f]{64}$/.test(route.tokenDigest)) throw new Error("Machine 访问凭据无效");
       const old = this.routes.get(route.machineId);
       const same = old && old.path === path && old.onManagementPort === route.onManagementPort
+        && old.onSharedPort === onSharedPort
         && old.port === route.port && old.upstreamPort === route.upstreamPort && old.access === route.access && old.tokenDigest === route.tokenDigest;
-      const active = { ...route, path, browserLabel: machineBrowserLabel(route.machineId), retired: same ? old.retired : new AbortController() };
+      const active = { ...route, path, onSharedPort, browserLabel: machineBrowserLabel(route.machineId), retired: same ? old.retired : new AbortController() };
       nextRoutes.set(route.machineId, active);
       nextLabels.set(active.browserLabel, active);
-      nextPaths.add(path);
+      if (mappedPath) nextPaths.add(mappedPath);
       if (route.port !== undefined) nextPorts.set(route.port, active);
     }
     for (const route of nextRoutes.values()) {
@@ -435,7 +443,7 @@ export class MachineWebGateway {
     const hostname = url.hostname.replace(/\.$/, "");
     if (this.isolatedDomain && hostname.endsWith(this.isolatedDomain)) {
       if (isolated?.onManagementPort) return { matched: true, response: await this.isolatedRoute(request, server, url, isolated) };
-      if (isolated && this.sharedPort !== undefined) {
+      if (isolated?.onSharedPort && this.sharedPort !== undefined) {
         return { matched: true, response: await this.isolatedRoute(request, server, url, isolated, { shared: true }) };
       }
       return { matched: true, response: new Response(null, { status: 404 }) };
@@ -452,8 +460,7 @@ export class MachineWebGateway {
     if (this.crossesManagementBoundary(request, url)) {
       return { matched: true, response: new Response(null, { status: 403 }) };
     }
-    const route = [...this.routes.values()].find(candidate => candidate.onManagementPort &&
-      (url.pathname === candidate.path.slice(0, -1) || url.pathname.startsWith(candidate.path)));
+    const route = [...this.routes.values()].find(candidate => candidate.onManagementPort && matchesPath(candidate, url.pathname));
     if (!route) return { matched: false };
     return { matched: true, response: await this.expose(request, server, url, route, "management", this.managementPort) };
   }
@@ -465,7 +472,7 @@ export class MachineWebGateway {
     if (label) {
       const route = this.labels.get(label);
       if (independent) return await this.isolatedRoute(request, server, url, independent === route ? route : undefined, { port });
-      return await this.isolatedRoute(request, server, url, port === this.sharedPort ? route : undefined, { shared: true });
+      return await this.isolatedRoute(request, server, url, port === this.sharedPort && route?.onSharedPort ? route : undefined, { shared: true });
     }
     if (independent) return await this.expose(request, server, url, independent, "independent", port);
     if (port !== this.sharedPort) return new Response(null, { status: 503 });
@@ -474,7 +481,7 @@ export class MachineWebGateway {
 
   private async handleShared(request: Request, server: GatewayServer, url: URL): Promise<Response | undefined> {
     if (this.sharedPort === undefined) return new Response(null, { status: 404 });
-    const route = [...this.routes.values()].find(candidate => url.pathname === candidate.path.slice(0, -1) || url.pathname.startsWith(candidate.path));
+    const route = [...this.routes.values()].find(candidate => candidate.onSharedPort && matchesPath(candidate, url.pathname));
     return route ? await this.expose(request, server, url, route, "shared", this.sharedPort) : new Response(null, { status: 404 });
   }
 
@@ -522,7 +529,7 @@ export class MachineWebGateway {
     const origin = new URL(configured?.origin ?? url.origin);
     if (configured && exposure === "independent" && port !== undefined) origin.port = String(port);
     if (!(configured ? url.host === origin.host : loopbackHosts.has(url.hostname))) return new Response(null, { status: 421 });
-    const prefix = exposure === "independent" ? "" : route.path.slice(0, -1);
+    const prefix = exposure === "independent" ? "" : route.path?.slice(0, -1) ?? "";
     const path = url.pathname.slice(prefix.length) || "/";
     if (isDocument(request)) {
       if (!route.upstreamPort) return new Response("Machine 服务尚未就绪", { status: 503 });

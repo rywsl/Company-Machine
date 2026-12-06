@@ -3,7 +3,7 @@ import type { ContainerProvider } from "../runtime/podman";
 import type { AsyncBusinessStore } from "./async-db";
 import type { SqliteStore } from "./db";
 import { FactoryError } from "./legacy/errors";
-import { MachineDevelopment, machinePort, type MachineDevelopmentRecord, type MachinePublishCandidate, type MachineScope } from "./machine-development";
+import { MachineDevelopment, machineBasePath, machinePort, type MachineDevelopmentRecord, type MachinePublishCandidate, type MachineScope } from "./machine-development";
 import { MachinePostgres } from "./machine-postgres";
 import { MachineWebGateway, type MachineGatewayRoute } from "./machine-web-gateway";
 import { startMachineWebInstance, type StartWebInstance, type WebInstance } from "./machine-web-instance";
@@ -20,7 +20,7 @@ type Options = {
 };
 const settingsKey = "machine_web_gateway";
 const tokenKey = (id: string) => "machine_web_token_" + createHash("sha256").update(id).digest("hex");
-const keyFor = (c: MachinePublishCandidate) => JSON.stringify([c.commit, c.sourceRef, c.runtime, c.scope.path, c.scope.postgres ?? null]);
+const keyFor = (c: MachinePublishCandidate) => JSON.stringify([c.commit, c.sourceRef, c.runtime, machineBasePath(c.scope), c.scope.postgres ?? null]);
 
 export class MachineWebPlatform {
   readonly gateway: MachineWebGateway;
@@ -273,10 +273,11 @@ export class MachineWebPlatform {
     }
   }
 
-  async configure(port: unknown) {
+  async configure(port: unknown, ownsClaim?: () => boolean | Promise<boolean>) {
     if (port !== null && !machinePort(port)) throw new FactoryError("MACHINE_PORT_INVALID", "共享端口应在 1 至 65535 之间");
     const release = await this.lock();
     try {
+      if (ownsClaim && !await ownsClaim()) throw new FactoryError("FOREMAN_CLAIM_LOST", "厂长轮次已结束");
       const sharedPort = port ?? undefined;
       const prepared = this.prepareListeners({sharedPort,routes:[...this.routes.values()]});
       try { await this.options.store.setPlatformRecord(settingsKey,{sharedPort:port}); } catch (e) { prepared.discard(); throw e; }
@@ -304,24 +305,28 @@ export class MachineWebPlatform {
     } finally { release(); }
   }
 
-  async settings(origin: string, visible: (id:string) => boolean) {
+  async settings(origin: string | undefined, visible: (id:string) => boolean, projectId?: string) {
     const env = this.options.env ?? process.env;
+    const localOrigin = origin ?? ("http://127.0.0.1" + (this.managementPort ? ":" + this.managementPort : ""));
     const result = (record: MachineDevelopmentRecord) => {
       const route = this.routes.get(record.machineId);
-      const addresses: string[] = [];
+      const mappingAddresses = { path: [] as string[], port: [] as string[] };
       if (route) {
-        const management = new URL(env.MAO_MACHINE_MANAGEMENT_ORIGIN ?? origin);
-        const shared = new URL(env.MAO_MACHINE_APPS_ORIGIN ?? origin);
+        const management = new URL(env.MAO_MACHINE_MANAGEMENT_ORIGIN ?? localOrigin);
+        const shared = new URL(env.MAO_MACHINE_APPS_ORIGIN ?? localOrigin);
         if (!env.MAO_MACHINE_APPS_ORIGIN && this.sharedPort) shared.port = String(this.sharedPort);
-        const prefix = route.path.replace(/\/$/,"") + "/";
-        if (route.onManagementPort) addresses.push(new URL(prefix,management).href);
-        if (this.sharedPort) addresses.push(new URL(prefix,shared).href);
-        if (route.port) { shared.port = String(route.port); addresses.push(new URL("/",shared).href); }
+        if (route.path) {
+          const prefix = route.path.replace(/\/$/,"") + "/";
+          if (route.onManagementPort) mappingAddresses.path.push(new URL(prefix,management).href);
+          if (this.sharedPort && route.onSharedPort !== false) mappingAddresses.path.push(new URL(prefix,shared).href);
+        }
+        if (route.port) { shared.port = String(route.port); mappingAddresses.port.push(new URL("/",shared).href); }
       }
-      return {...record,addresses,serving:Boolean(route?.upstreamPort) && this.running.has(record.machineId),runtimeError:this.problems.get(record.machineId)};
+      return {...record,addresses:[...mappingAddresses.path, ...mappingAddresses.port], mappingAddresses,
+        serving:Boolean(route?.upstreamPort) && this.running.has(record.machineId),runtimeError:this.problems.get(record.machineId)};
     };
     return {sharedPort:this.configuredSharedPort ?? null, sharedPortError:this.sharedPortError,
-      items:(await this.development.list()).filter(r => visible(r.businessSystemId)).map(result)};
+      items:(await this.development.list()).filter(r => visible(r.businessSystemId) && (!projectId || r.projectId === projectId)).map(result)};
   }
 
   close(): Promise<void> {
