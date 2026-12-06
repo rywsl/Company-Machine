@@ -1,0 +1,91 @@
+import type { HarnessEvent } from "./harness";
+import type { SqlDialect } from "./sql";
+
+const statuses = new Set(["pending", "in_progress", "completed", "failed", "denied", "cancelled"]);
+const toolLabels = new Map([
+  ["Guardian Review", "Guardian Review"], ["exec_command", "exec_command"], ["command_execution", "exec_command"],
+  ["read", "read"], ["edit", "edit"], ["execute", "exec_command"], ["search", "search"], ["fetch", "fetch"],
+]);
+
+const object = (value: unknown) => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+const token = (value: unknown, pattern: RegExp) => typeof value === "string" && pattern.test(value) ? value : undefined;
+
+export function foremanMailboxReceipt(data: Record<string, unknown>) {
+  const op = token(data.op, /^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*){1,6}$/);
+  const code = token(data.code, /^[A-Z][A-Z0-9_]{0,70}$/);
+  return { ...(op && { op }), ok: data.ok === true, ...(code && { code }) };
+}
+
+export function foremanToolReceipt(data: Record<string, unknown>, phase: "started" | "finished") {
+  const toolCallId = token(data.toolCallId ?? data.callId, /^[a-zA-Z0-9][a-zA-Z0-9_:.\-]{0,119}$/);
+  const guardian = toolCallId?.startsWith("guardian_assessment:") === true;
+  const label = typeof data.toolName === "string" ? toolLabels.get(data.toolName) : undefined;
+  const toolStatus = typeof data.toolStatus === "string" && statuses.has(data.toolStatus) ? data.toolStatus
+    : phase === "started" ? "in_progress" : undefined;
+  return {
+    toolName: guardian ? "Guardian Review" : label === "Guardian Review" ? "Harness Tool" : label ?? "Harness Tool",
+    ...(toolCallId && { toolCallId }), ...(toolStatus && { toolStatus }),
+    diagnosticSource: guardian ? "codex_guardian" : "harness_tool",
+  } as const;
+}
+
+export function harnessForemanToolReceipt(event: HarnessEvent) {
+  const meta = object(event.metadata);
+  const update = object(meta.update);
+  const item = object(meta.item);
+  return foremanToolReceipt({
+    toolName: [update.kind, update.toolName, update.name, update.title, meta.toolName, meta.tool, meta.name, item.name, item.type]
+      .find(value => typeof value === "string" && toolLabels.has(value)),
+    toolCallId: update.toolCallId ?? update.id ?? meta.toolCallId ?? meta.callId ?? item.id,
+    toolStatus: update.status ?? meta.status ?? item.status,
+  }, event.type === "tool.started" ? "started" : "finished");
+}
+
+const permissionModes = new Set(["read-only", "workspace-write", "agent", "agent-full-access", "custom"]);
+export const foremanPermissionMode = (value: unknown) => typeof value === "string" && permissionModes.has(value) ? value : undefined;
+
+export function publicForemanEventData(type: string, value: unknown) {
+  const data = object(value);
+  const inboxId = data.inboxId ?? data.inbox_id;
+  if (type === "foreman.session.tool.started" || type === "foreman.session.tool.finished") {
+    return { inboxId, ...foremanToolReceipt(data, type.endsWith(".started") ? "started" : "finished") };
+  }
+  if (type === "foreman.mailbox.op") return { inboxId, ...foremanMailboxReceipt(data), diagnosticSource: "mao_mailbox" };
+  if (type === "foreman.session.permission.mode") return { inboxId, permissionMode: foremanPermissionMode(data.permissionMode) };
+  return value;
+}
+
+export function foremanDiagnosticQueries(dialect: SqlDialect = "sqlite") {
+  const field = (key: string) => dialect === "postgres" ? `(CAST(data AS jsonb)->>'${key}')`
+    : dialect === "mysql" ? `JSON_UNQUOTE(JSON_EXTRACT(data,'$.${key}'))` : `CAST(json_extract(data,'$.${key}') AS TEXT)`;
+  const scope = `SELECT seq,type,data,created_at FROM business_events
+    WHERE created_at >= ? AND (${field("inboxId")} = ? OR ${field("inbox_id")} = ?)`;
+  return {
+    mode: `${scope} AND type='foreman.session.permission.mode'
+      AND ${field("permissionMode")} IN (${[...permissionModes].map(mode => `'${mode}'`).join(",")}) ORDER BY seq DESC LIMIT 1`,
+    failures: `${scope} AND ((type='foreman.session.tool.finished' AND ${field("toolStatus")} IN ('failed','denied'))
+      OR (type='foreman.mailbox.op' AND ${field("ok")} IN ('0','false'))) ORDER BY seq DESC LIMIT 20`,
+  };
+}
+
+type DiagnosticRow = { seq: number; type: string; data: string; created_at: string };
+
+export function foremanTurnDiagnostics(rows: readonly DiagnosticRow[], inboxId: string) {
+  let permissionMode: string | undefined;
+  const failures = [];
+  for (const row of rows) {
+    const data = object(JSON.parse(row.data));
+    if ((data.inboxId ?? data.inbox_id) !== inboxId) continue;
+    const location = { seq: Number(row.seq), at: row.created_at };
+    if (row.type === "foreman.session.permission.mode") {
+      permissionMode ??= foremanPermissionMode(data.permissionMode);
+    } else if (row.type === "foreman.mailbox.op" && data.ok === false) {
+      const { op, code } = foremanMailboxReceipt(data);
+      failures.push({ ...location, source: "mao_mailbox", status: "failed", ...(op && { op }), ...(code && { code }) });
+    } else if (row.type === "foreman.session.tool.finished") {
+      const { diagnosticSource, toolStatus } = foremanToolReceipt(data, "finished");
+      if (toolStatus === "failed" || toolStatus === "denied") failures.push({ ...location, source: diagnosticSource, status: toolStatus });
+    }
+  }
+  return { permissionMode: permissionMode ?? "unknown", failures: failures.slice(0, 20) };
+}

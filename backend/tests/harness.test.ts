@@ -640,8 +640,8 @@ describe("official Harness boundary", () => {
 
   test("enables native Foreman planning after a partial model switch and streams the plan", async () => {
     const model = { id: "model", category: "model", currentValue: "base", options: [{ value: "base" }, { value: "target" }] };
-    const permissions = { id: "mode", category: "mode", currentValue: "danger-full-access",
-      options: [{ value: "danger-full-access" }, { value: "read-only" }] };
+    const permissions = { id: "mode", category: "mode", currentValue: "agent",
+      options: [{ value: "agent" }, { value: "read-only" }] };
     const collaboration = { id: "collaboration_mode", currentValue: "default", options: [{ value: "default" }, { value: "plan" }] };
     const fixture = terminalFixture([
       frame({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }),
@@ -669,9 +669,10 @@ describe("official Harness boundary", () => {
     expect(fixture.writes.map(({ method }) => method)).toEqual(["initialize", "session/new", "session/set_config_option", "session/set_config_option", "session/prompt"]);
     expect(fixture.writes[0].params?.clientCapabilities).toEqual({ plan: {} });
     expect(fixture.writes[3].params).toEqual({ sessionId: "s", configId: "collaboration_mode", value: "plan" });
-    expect(events.map(({ type }) => type)).toEqual(["plan.update", "plan.update", "raw"]);
-    expect(events[0].plan?.body).toBe("# Plan\n1. Read");
-    expect(events[1].plan?.entries).toEqual([{ priority: "high", status: "in_progress", content: "Read" }]);
+    expect(events.map(({ type }) => type)).toEqual(["record", "plan.update", "plan.update", "raw"]);
+    expect(events[0].metadata).toEqual({ foremanPermissionMode: "agent" });
+    expect(events[1].plan?.body).toBe("# Plan\n1. Read");
+    expect(events[2].plan?.entries).toEqual([{ priority: "high", status: "in_progress", content: "Read" }]);
   });
 
   test("restores the exact mode of the resumed Foreman session before its next normal prompt", async () => {

@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CtlServer, type CtlRequest, type CtlResponse } from "./legacy/factoryctl";
 import { canonicalBytes, digestBytes } from "./legacy/foundation";
+import { foremanMailboxReceipt } from "./foreman-tool-diagnostics";
 import { parseFactoryLink } from "./factory-links";
 import { AuthoredProjectSourceError, parseWorkspaceDirectory } from "./authored-project-source";
 import { parseAuthoredMachinePublication } from "./authored-machine";
@@ -20,6 +21,7 @@ export const foremanMachineDevelopmentContract = "使用 machine.dev.list 和 ma
 
 const runSystemScopes = new WeakMap<Request, ReadonlySet<string>>();
 const permissionGrantScopes = new WeakMap<Request, { projectId?: string }>();
+const bindingScopes = new WeakMap<Request, { projectId?: string }>();
 const permissionResponseScopes = new WeakMap<Request, string>();
 const browserInboxes = new WeakMap<Request,string>();
 export const browserMailboxInbox = (request: Request) => browserInboxes.get(request);
@@ -35,6 +37,10 @@ export function foremanMailboxRunSystems(request: Request): ReadonlySet<string> 
 
 export function foremanMailboxPermissionGrantScope(request: Request): { projectId?: string } | undefined {
   return permissionGrantScopes.get(request);
+}
+
+export function foremanMailboxBindingScope(request: Request): { projectId?: string } | undefined {
+  return bindingScopes.get(request);
 }
 
 export function foremanMailboxPermissionResponseInbox(request: Request): string | undefined {
@@ -80,12 +86,12 @@ export const foremanMailboxContract = [
   "请求目录是邮箱根目录下的 requests，响应目录是邮箱根目录下的 responses。",
   "选择本轮唯一的 r- 加 32 个小写十六进制字符作为 id。先写临时文件，再原子重命名为 <id>.json。Unix 环境可将文件设为 0644；Windows 原生 Harness 不要执行 chmod，平台会校验普通文件。",
   "请求 JSON 包含 id、op 和 args。等待并读取 responses/<id>.json 的 ok、result 和 error 后再继续。",
-  "business.units 使用 systemId。business.units 返回的 projectId、unitId、kind、harnessRuntime 和 model 是后续编排的权威字段。business.graph 使用 systemId 和 graph。",
+  "business.units 使用 systemId。Operator 的 operatorBinding 提供 requestedRuntime（明确绑定）、harnessRuntime（实际选用的 Harness 或待配置的目标）、profileId、profileRole、effectiveModel、configuredRuntimes 和未匹配原因。business.graph 使用 systemId 和 graph。",
   "工厂级跨生产单元编排用 factory.links 读取可选生产单元与已有有向连线。factory.link.connect 与 factory.link.disconnect 使用 sourceSystemId 和 targetSystemId。连线提交成功后工厂画布自动显示箭头。单元内工位仍使用 business.graph。",
   "business.system.update 使用 systemId，并可设置 status 为 active、disabled 或 archived，或设置 hidden 为 true/false。disabled 生产单元不再启动新的业务运行，hidden 生产单元从工厂产线中隐藏。",
   "business.graph.release.publish 使用 systemId、releaseId 和可选 expectedInputChanges。business.graph.release.rollback 使用 systemId 和 releaseId。business.graph.release.shadow 使用 systemId 和 releaseId 运行声明的离线影子验证。",
   "普通对话可用 project.register 登记仓库，传入 repoUrl 和可选 name，用户只提供需求时，传 requirements 保存原始需求并省略 repoUrl。仓库地址必须来自用户或已登记的项目来源。提供当前轮可见的 systemId 把项目添加到该业务系统，省略时新建业务系统。响应提供 projectId 和 systemId，后续操作直接使用这些 ID。",
-  "business.bind 使用 systemId、unitId、harness 和可选 model。",
+  "business.bind 使用 systemId、unitId、harness 和可选 model，只修改指定工位。Harness profile 由设置按角色和运行时共享。修复缺少 profile 时，先确认用户期望的运行时和模型，再调用 platform.harness.configure。可用 platform.credential.prompt 让用户通过卡片填写凭据。",
   "在业务系统级对话中用 business.operator.create 创建独立开发 Operator，传 systemId、name、可选 requirements、harness 和 model。响应返回 unitId。已有显式编排时，用 business.graph 将该工位加入运行。独立开发 Operator 可调用有权限的 Machine，并在运行日志中交付结果。",
   "business.script.get 使用 systemId 和 unitId 读取 JavaScript Operator 脚本。business.script.update 使用 systemId、unitId 和 source 更新脚本。脚本修改只能通过厂长邮箱完成，语言固定为 JavaScript。",
   "用 business.machine.publish 发布可调用的 Bun Machine，传 systemId、projectId、sourceId、name、entrypoint，可用 usage 简述输入参数和用法。先发布目录来源，再用返回的 sourceId 登记该快照中的 TS/JS 入口。入口默认导出接收 {input,state,caller} 的函数，返回 {output,state}，省略 state 时沿用现有值。只在需要跨生产单元时传 access=factory。重新发布时传 unitId 保留 Machine 的共享数据。共享状态初始为 null，每次成功调用后保存为 JSON。",
@@ -141,7 +147,8 @@ type Scope = {
   checkoutAuthoredProject?: CheckoutAuthoredProject;
   registerAuthoredProject?: RegisterAuthoredProject;
   publishAuthoredProject?: PublishAuthoredProject;
-  onOperation?: (record: { inboxId: string; id: string; op: string; ok: boolean; target?: string; code?: string }) => void;
+  onOperation?: (record: { inboxId: string; op?: string; ok: boolean; code?: string }) => void | Promise<void>;
+  diagnostics?: () => unknown | Promise<unknown>;
   readOnly?: boolean;
   canWrite?: () => boolean;
   resultRunId?: string;
@@ -498,7 +505,10 @@ function reported(op: string, value: unknown, scope: Scope): unknown {
   const items = object(value) && Array.isArray(value.items) ? value.items : value;
   if (op === "business.units") {
     if (!Array.isArray(items)) return [];
-    return items.filter(object).map(({ id, kind, projectId, name, status }) => ({ id, kind, projectId, name, status }));
+    return items.filter(object).filter(item => !scope.projectId || item.projectId === scope.projectId)
+      .map(({ id, kind, projectId, name, status, harnessRuntime, model, operatorBinding }) => ({
+        id, kind, projectId, name, status, harnessRuntime, model, operatorBinding: reportedOperatorBinding(operatorBinding),
+      }));
   }
   if (["business.runs", "business.artifacts", "business.materials", "business.conversions", "business.improvements", "business.revisions", "business.controls"].includes(op)) {
     if (!Array.isArray(items)) return [];
@@ -603,7 +613,7 @@ function reported(op: string, value: unknown, scope: Scope): unknown {
     return { id: unit.id, status: unit.status, language: script?.language, updated_at: script?.updated_at };
   }
   if (op === "business.bind" && object(value.unit) && object(value.binding)) {
-    return { id: value.unit.id, harness: value.binding.harnessRuntime, model: value.binding.model };
+    return { id: value.unit.id, harness: value.binding.harnessRuntime, model: value.binding.model, operatorBinding: reportedOperatorBinding(value.binding) };
   }
   if (["business.graph.release.publish", "business.graph.release.rollback", "business.graph.release.shadow"].includes(op)) {
     return {
@@ -617,6 +627,12 @@ function reported(op: string, value: unknown, scope: Scope): unknown {
     };
   }
   return { id: value.id, status: value.status, ref: value.ref };
+}
+
+function reportedOperatorBinding(value: unknown) {
+  if (!object(value)) return undefined;
+  const { requestedRuntime, harnessRuntime, model, effectiveModel, profileId, profileRole, reason, requiredRuntime, configuredRuntimes } = value;
+  return { requestedRuntime, harnessRuntime, model, effectiveModel, profileId, profileRole, reason, requiredRuntime, configuredRuntimes };
 }
 
 function denied(id: string, code: string, message: string): CtlResponse {
@@ -642,14 +658,17 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
     const mutate = (request: CtlRequest, apply: (services: ForemanMailboxServices) => Promise<CtlResponse>) =>
       scope.mutate ? scope.mutate({ id: request.id, digest: digestBytes(canonicalBytes(request)) }, apply) : apply(services);
     let operationCount = 0;
-    const server = new CtlServer(root, {
-      async handle(command) {
+    const execute = async (command: CtlRequest): Promise<CtlResponse> => {
         const { id, op, args } = command;
         if (!active) return denied(id, "FOREMAN_MAILBOX_CLOSED", "厂长邮箱已关闭");
+        if (op === "foreman.diagnostics.get") {
+          if (!scope.diagnostics || Object.keys(args).length) return denied(id, "FOREMAN_OPERATION_INVALID", "仅允许查询当前轮次的诊断结果，args 必须为空");
+          const result = await scope.diagnostics();
+          return result ? { id, ok: true, result, error: null } : denied(id, "FOREMAN_MAILBOX_CLOSED", "厂长邮箱已关闭");
+        }
         if (scope.readOnly && op !== "business.run.show") return denied(id, "FOREMAN_MAILBOX_READ_ONLY", "运行结果通知仅允许读取当前运行状态");
         const refusePlanWrite = () => {
           const code = "FOREMAN_PLAN_READ_ONLY";
-          scope.onOperation?.({ inboxId: scope.inboxId, id, op, ok: false, code });
           return denied(id, code, "计划模式只允许查询，批准计划后可执行操作");
         };
         if (scope.canWrite?.() === false && ["project.register", "project.source.publish", "project.source.checkout"].includes(op)) {
@@ -666,7 +685,6 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
             const result = await development.service.execute(op, args, { role: "foreman", id: development.subjectId,
               businessSystemId: systemId, projectId: scope.projectId, active: development.active }, development.workspace);
             if (!isMachineDevelopmentRead(op)) operationCount++;
-            scope.onOperation?.({ inboxId: scope.inboxId, id, op, ok: true, target: systemId });
             return { id, ok: true, result, error: null };
           } catch (error) {
             if (!(error instanceof FactoryError)) throw error;
@@ -677,9 +695,7 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
           const input = parseRepositoryRegistration(args);
           if (!input || !registerRepository || input.workspaceDir && !scope.captureProjectSource
             || (input.systemId !== undefined && !systems.has(input.systemId))) {
-            const failReply = denied(id, "FOREMAN_OPERATION_INVALID", "登记需要工作区源码目录、合法仓库 URL 或 requirements，指定业务系统时须在当前轮范围内");
-            scope.onOperation?.({ inboxId: scope.inboxId, id, op, ok: false, code: "FOREMAN_OPERATION_INVALID" });
-            return failReply;
+            return denied(id, "FOREMAN_OPERATION_INVALID", "登记需要工作区源码目录、合法仓库 URL 或 requirements，指定业务系统时须在当前轮范围内");
           }
           const reply = await mutate(command, async (services) => {
             try {
@@ -698,7 +714,6 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
             if (typeof reply.result.projectId === "string") registeredProjects.set(reply.result.projectId, reply.result.systemId);
             operationCount++;
           }
-          scope.onOperation?.({ inboxId: scope.inboxId, id, op, ok: reply.ok, target: input.repoUrl ?? input.name, code: reply.error?.code });
           return reply;
         }
         if (op === "project.source.publish") {
@@ -720,7 +735,6 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
             }
           });
           if (reply.ok) operationCount++;
-          scope.onOperation?.({ inboxId: scope.inboxId, id, op, ok: reply.ok, target: projectId, code: reply.error?.code });
           return reply;
         }
         if (op === "project.source.checkout") {
@@ -741,11 +755,9 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
         }
         const request = operation(id, op, args, operations);
         if (!request) {
-          scope.onOperation?.({ inboxId: scope.inboxId, id, op, ok: false, code: "FOREMAN_OPERATION_INVALID" });
           return denied(id, "FOREMAN_OPERATION_INVALID", "操作参数无效，或目标不在当前轮的范围内");
         }
         if (request.method !== "GET" && scope.canWrite?.() === false) return refusePlanWrite();
-        const targetSummary = [args.systemId, args.sourceSystemId, args.targetSystemId, args.runId, args.unitRunId, args.actionId, args.projectId, args.unitId, args.runtime, args.role].filter((v): v is string => typeof v === "string" && v.length > 0).join(":");
         const apply = async ({ fetchBusiness }: ForemanMailboxServices): Promise<CtlResponse> => {
           const businessRequest = new Request("http://localhost" + request.path, {
             method: request.method,
@@ -754,6 +766,7 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
           if (op.startsWith("browser.authorization.")) browserInboxes.set(businessRequest,scope.inboxId);
           if (op === "business.run") runSystemScopes.set(businessRequest, new Set(scope.projectId ? [] : systems));
           if (op === "business.permission.grant") permissionGrantScopes.set(businessRequest, { projectId: scope.projectId });
+          if (op === "business.bind") bindingScopes.set(businessRequest, { projectId: scope.projectId });
           if (op === "business.permission.respond") permissionResponseScopes.set(businessRequest, scope.inboxId);
           if (op === "factory.resources" || op === "project.secret.request" || op.startsWith("business.resource.")) resourceScopes.set(businessRequest, { inboxId: scope.inboxId, projectScope: scope.projectId });
           const response = await fetchBusiness(businessRequest);
@@ -779,14 +792,17 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
           }
           return { id, ok: true, result: reported(op, await response.json(), operations), error: null };
         };
-        if (request.method === "GET") {
-          const readReply = await apply(services);
-          scope.onOperation?.({ inboxId: scope.inboxId, id, op, ok: readReply.ok, target: targetSummary || undefined, code: readReply.error?.code });
-          return readReply;
-        }
+        if (request.method === "GET") return apply(services);
         const reply = await mutate(command, apply);
         if (reply.ok) operationCount++;
-        scope.onOperation?.({ inboxId: scope.inboxId, id, op, ok: reply.ok, target: targetSummary || undefined, code: reply.error?.code });
+        return reply;
+    };
+    const server = new CtlServer(root, {
+      async handle(command) {
+        const reply = await execute(command);
+        if (command.op !== "foreman.diagnostics.get") {
+          await scope.onOperation?.({ inboxId: scope.inboxId, ...foremanMailboxReceipt({ op: command.op, ok: reply.ok, code: reply.error?.code }) });
+        }
         return reply;
       },
     }, { responseMode: 0o644 });

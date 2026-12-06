@@ -26,7 +26,7 @@ import { authoredMachineStateSchema } from "./authored-machine-state";
 import { machineDevelopmentSchema } from "./machine-development-types";
 import { factoryRunContinuation, factoryRunDispatchEvent, factoryRunPlan, factoryRunSchema, factoryTargetUnavailable, insertFactoryRunContinuation, runAcceptanceFailure, selectFactoryRunContinuation, selectFactoryRunEdges, selectPendingFactoryRunContinuations, updateFactoryRunContinuation, type FactoryRunContinuationRow, type FactoryRunEdge, type FactoryRunRequest } from "./factory-run";
 import { buildInClause, insertIgnore, upsert } from "./sql";
-import type { OperatorHarnessMismatch } from "./operator-binding";
+import { resolveOperatorBinding, type OperatorBindingFailure } from "./operator-binding";
 import { validateOperatorSandboxGrant, type ImprovementRequest, type OperatorSandboxGrant, type RuntimeControlRequest, type RuntimePermissionGrant, type RuntimeRevision } from "./runtime-revisions";
 import { businessGraphMaterialIdentity, businessGraphSampleLimit, businessGraphSampleRefs, businessGraphSampleRows, mergeBusinessGraphInputs, runBusinessGraphShadow, type BusinessGraphInputChange, type BusinessGraphShadowReport } from "./business-graph-shadow";
 import { claimOfflineGraphPlan, graphShadowDeclarations, graphShadowFixtureDigest, prepareOfflineGraphPlan, type GraphShadowProviderApproval, type OfflineGraphEvidence, type OfflineGraphPlan, type ShadowOperatorCase } from "./business-graph-harness-shadow";
@@ -35,7 +35,9 @@ import type { HarnessCostReceipt } from "./harness";
 import type { DeepSeekCheckpointReceipt, DeepSeekCheckpointSource, DeepSeekCheckpointWriter } from "./deepseek-checkpoint-handoff";
 import { humanActionCardTtlSeconds, humanActionClaimTimeoutSeconds, redactHumanActionText, type HumanActionCard, type HumanActionCardKind } from "./human-action-cards";
 
-export const operatorHarnessWaitReasons: readonly string[] = ["operator-harness-not-configured", "operator-harness-mismatch"];
+export const operatorHarnessWaitReasons: readonly string[] = [
+  "operator-harness-not-configured", "operator-harness-mismatch", "operator-harness-unsupported", "operator-harness-ambiguous", "operator-model-invalid",
+];
 const operatorHarnessWaitClause = buildInClause(operatorHarnessWaitReasons);
 const dispatchWaitClause = buildInClause([...operatorHarnessWaitReasons, "machine-dispatcher-not-configured"]);
 export const packageAcceptanceTrigger = "package-acceptance";
@@ -94,26 +96,10 @@ type ForemanExecution = {
 };
 type UnitExecution = {
   unit: BusinessUnit; profile?: AsyncHarnessProfile; credentialRef?: string;
+  bindingFailure?: OperatorBindingFailure;
   revision?: { id: string; summary: string; configuration: Record<string, unknown>; capabilities: Record<string, unknown> };
   resumeId?: string;
   checkpointEngine?: string;
-};
-const selectAsyncOperatorProfile = (unit: BusinessUnit, profiles: readonly AsyncHarnessProfile[]) => {
-  const configured = profiles.filter((profile) => profile.role === "operator");
-  const fallback = profiles.filter((profile) => profile.role === "foreman");
-  const runtime = unit.harnessRuntime;
-  return runtime
-    ? configured.find((profile) => profile.id === runtime || profile.runtime === runtime) ?? (configured.length === 0 ? fallback.find((profile) => profile.id === runtime || profile.runtime === runtime) : undefined)
-    : configured.length === 1 ? configured[0] : configured.length === 0 && fallback.length === 1 ? fallback[0] : undefined;
-};
-const asyncOperatorProfileWithoutImage = (unit: BusinessUnit, profiles: readonly AsyncHarnessProfile[]) => {
-  const configured = profiles.filter((profile) => profile.role === "operator");
-  const fallback = profiles.filter((profile) => profile.role === "foreman");
-  const normalized = unit.harnessRuntime?.trim().replace(/^OperatorRuntime:/i, "").replace(/@[0-9]+$/, "").toLowerCase();
-  return normalized
-    ? configured.find((profile) => profile.id === `operator:${normalized}` || profile.runtime.toLowerCase() === normalized)
-      ?? (configured.length === 0 ? fallback.find((profile) => profile.id === `foreman:${normalized}` || profile.runtime.toLowerCase() === normalized) : undefined)
-    : configured.length === 1 ? configured[0] : configured.length === 0 && fallback.length === 1 ? fallback[0] : undefined;
 };
 type ProjectIntakeInput = { name: string; businessSystemId?: string; requirements?: string; repoUrl?: string; localFolder?: string; fileRef?: string; fileRefs?: string[]; authoredSource?: AuthoredProjectSnapshot };
 const dueDelivery = "((status='queued' AND (next_attempt_at IS NULL OR next_attempt_at<=?)) OR (status='delivering' AND (claim_until IS NULL OR claim_until<=?)))";
@@ -805,10 +791,10 @@ export class AsyncBusinessStore {
     const cases: OfflineGraphPlan["cases"] = [];
     for (const { unit_id, sample: raw } of declarations) {
       const unit = await this.getExecutionUnit(db, unit_id);
-      const profile = unit?.kind === "operator" && unit.status !== "archived" ? selectAsyncOperatorProfile(unit, profiles) : undefined;
-      const model = unit?.model ?? profile?.model;
-      const binding = unit && profile && model ? {
-        unitId: unit.id, profileId: profile.id, runtime: profile.runtime, model,
+      const resolved = unit?.kind === "operator" && unit.status !== "archived" ? resolveOperatorBinding(unit, profiles) : undefined;
+      const profile = resolved && !("reason" in resolved) ? resolved.profile : undefined;
+      const binding = unit && profile && resolved && !("reason" in resolved) ? {
+        unitId: unit.id, profileId: profile.id, runtime: resolved.definition.id, model: resolved.model,
         image: profile.image, network: profile.network ?? "none", baseUrl: profile.base_url,
         profileVersion: typeof profile.updated_at === "string" ? profile.updated_at : undefined,
         revisionId: (await this.getExecutionRevision(db, unit))?.id,
@@ -1337,9 +1323,11 @@ export class AsyncBusinessStore {
   }
 
   private async captureUnitExecution(db: AsyncStateDatabase, unit: BusinessUnit): Promise<UnitExecution> {
-    const profile = unit.kind === "operator" ? selectAsyncOperatorProfile(unit, await this.listHarnessProfiles(db)) : undefined;
+    const binding = unit.kind === "operator" ? resolveOperatorBinding(unit, await this.listHarnessProfiles(db)) : undefined;
+    const bindingFailure = binding && "reason" in binding ? binding : undefined;
+    const profile = binding && !("reason" in binding) ? binding.profile : undefined;
     const credentialRef = profile ? await this.getHarnessProfileSecretRef(profile.id, db) : undefined;
-    return { unit, profile, credentialRef, revision: await this.getExecutionRevision(db, unit) };
+    return { unit, profile, bindingFailure, credentialRef, revision: await this.getExecutionRevision(db, unit) };
   }
 
   async getUnitExecution(unitRunId: string, db = this.db): Promise<UnitExecution | undefined> {
@@ -2811,13 +2799,18 @@ export class AsyncBusinessStore {
     return rows.map(({ id }) => id);
   }
 
-  async resumeHarnessRuns(runtime: string, id: string): Promise<string[]> {
+  async resumeHarnessRuns(selection: { profileId?: string; unitId?: string }): Promise<string[]> {
     return this.atomic(async (transaction) => {
-      const rows = await transaction.query<{ id: string; run_id: string }>(`SELECT unit.id,unit.run_id FROM unit_runs AS unit JOIN business_units AS binding ON unit.unit_id=binding.id
-        WHERE unit.status='waiting_resources' AND unit.error IN (${operatorHarnessWaitClause.sql}) AND binding.kind='operator'
-        AND (binding.harness_runtime IS NULL OR binding.harness_runtime IN (?,?))`).all(...operatorHarnessWaitClause.params, runtime, id);
+      const rows = await transaction.query<{ id: string; run_id: string; harness_runtime: string | null; model: string | null }>(
+        `SELECT unit.id,unit.run_id,binding.harness_runtime,binding.model FROM unit_runs AS unit JOIN business_units AS binding ON unit.unit_id=binding.id
+        WHERE unit.status='waiting_resources' AND unit.error IN (${operatorHarnessWaitClause.sql}) AND binding.kind='operator' AND binding.status<>'archived'
+        ${selection.unitId ? "AND binding.id=?" : ""}`).all(...operatorHarnessWaitClause.params, ...(selection.unitId ? [selection.unitId] : []));
+      if (!rows.length) return [];
+      const profiles = await this.listHarnessProfiles(transaction);
       const runIds = new Set<string>();
       for (const row of rows) {
+        const resolved = resolveOperatorBinding({ harnessRuntime: row.harness_runtime ?? undefined, model: row.model ?? undefined }, profiles);
+        if ("reason" in resolved || selection.profileId && resolved.profile.id !== selection.profileId) continue;
         const result = await transaction.query(`UPDATE unit_runs SET status='queued',session_id=NULL,error=NULL,updated_at=?
           WHERE id=? AND status='waiting_resources' AND error IN (${operatorHarnessWaitClause.sql})`)
           .run(this.timestamp(), row.id, ...operatorHarnessWaitClause.params);
@@ -3162,7 +3155,7 @@ export class AsyncBusinessStore {
     return true;
   }
 
-  async completeUnitRun(id: string, status: string, outputs: string[] = [], error?: string | OperatorHarnessMismatch, expectedSessionId?: string, artifacts: readonly AsyncUnitRunArtifact[] = []): Promise<UnitRun | undefined> {
+  async completeUnitRun(id: string, status: string, outputs: string[] = [], error?: string | OperatorBindingFailure, expectedSessionId?: string, artifacts: readonly AsyncUnitRunArtifact[] = []): Promise<UnitRun | undefined> {
     const at = this.timestamp();
     if (!["completed", "failed", "blocked", "waiting_resources", "cancelled"].includes(status)) return undefined;
     const errorCode = typeof error === "object" ? error.reason : error;
@@ -3204,7 +3197,7 @@ export class AsyncBusinessStore {
       const event = {
         runId: row.run_id, businessSystemId: run.businessSystemId, unitRunId: value.id, unitId: value.unitId,
         status: value.status, outputs: value.outputs, error: value.error,
-        ...(typeof error === "object" ? { requiredRuntime: error.requiredRuntime, configuredRuntimes: error.configuredRuntimes } : {}),
+        ...(typeof error === "object" && error.reason === "operator-harness-mismatch" ? { requiredRuntime: error.requiredRuntime, configuredRuntimes: error.configuredRuntimes } : {}),
       };
       if (run.status !== runStatus && runStatus !== "running") {
         await this.updateLinkedImprovements(transaction, run, runStatus === "completed" ? "completed" : "failed", at);
@@ -3601,7 +3594,8 @@ export class AsyncBusinessStore {
     const target = await this.getBusinessUnit(targetId);
     const grant = validateOperatorSandboxGrant(input.grant ?? input.permissionRequest ?? input.permission_request);
     if (target && target.businessSystemId === businessSystemId && target.kind === "operator" && Object.keys(grant).length > 0) {
-      const profile = asyncOperatorProfileWithoutImage(target, await this.listHarnessProfiles());
+      const binding = resolveOperatorBinding(target, await this.listHarnessProfiles());
+      const profile = "reason" in binding ? undefined : binding.profile;
       if (profile && !profile.image) {
         const signalId = runtimeField(input, "signalId", "signal_id");
         const signals = await this.listOperatorSignals(businessSystemId);

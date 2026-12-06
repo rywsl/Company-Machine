@@ -3,6 +3,7 @@ import { cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { createApp } from "../src/server";
+import { foremanDiagnosticQueries, foremanTurnDiagnostics } from "../src/foreman-tool-diagnostics";
 
 test("scoped Foreman history recovers old replies and pages past the global log window", async () => {
   const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false });
@@ -41,8 +42,31 @@ test("scoped Foreman history recovers old replies and pages past the global log 
     expect(first.hasMore).toBe(true);
     const second = await (await app.fetch(new Request(`${timeline}&after=${first.cursor}`))).json();
     expect(second.items).toHaveLength(6);
-    expect(second.items.at(-1).data.toolName).toBe("First tool");
+    expect(second.items.at(-1).data).toMatchObject({ toolName: "Harness Tool", diagnosticSource: "harness_tool" });
     expect(second.hasMore).toBe(false);
+    app.store.appendEvent("foreman.session.permission.mode", { inboxId: turn.id, permissionMode: "read-only" });
+    const rejected = app.store.appendEvent("foreman.session.tool.finished", {
+      inboxId: turn.id, toolCallId: "guardian_assessment:fixture", toolStatus: "failed",
+      toolName: "private title", text: "private response", raw: { command: "private args" },
+    });
+    for (let index = 0; index < 105; index++) {
+      app.store.appendEvent("foreman.session.tool.finished", { inboxId: turn.id, toolStatus: "completed" });
+    }
+    app.store.appendEvent("foreman.session.tool.finished", { inboxId: unrelated.id, toolStatus: "failed", text: "unrelated" });
+    const queries = foremanDiagnosticQueries();
+    const args = [turn.createdAt, turn.id, turn.id];
+    const diagnostic = foremanTurnDiagnostics([...app.store.db.query(queries.mode).all(...args), ...app.store.db.query(queries.failures).all(...args)], turn.id);
+    expect(diagnostic).toEqual({ permissionMode: "read-only", failures: [
+      { seq: rejected.seq, at: rejected.createdAt, source: "codex_guardian", status: "failed" },
+    ] });
+    const stream = await app.fetch(new Request(`http://localhost/api/v1/events?cursor=${rejected.seq - 1}&business_system_id=${system.id}`));
+    const reader = stream.body!.getReader();
+    try {
+      await reader.read();
+      const payload = new TextDecoder().decode((await reader.read()).value);
+      expect(payload).toContain('"diagnosticSource":"codex_guardian"');
+      expect(payload).not.toContain("private");
+    } finally { await reader.cancel(); }
   } finally { app.stop(); }
 });
 

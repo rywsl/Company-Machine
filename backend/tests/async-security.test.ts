@@ -33,7 +33,7 @@ test("async Foreman timeline pages visible turns and preserves reply scope", asy
       await store.appendEvent("foreman.reply.delta", { inbox_id: visible.id, text: String(index), raw: "private trace" });
     }
     await store.appendEvent("foreman.session.tool.finished", {
-      inboxId: visible.id, toolName: "Read project", toolCallId: "tool-1", toolStatus: "completed",
+      inboxId: visible.id, toolName: "Read project /private/project", toolCallId: "tool-1", toolStatus: "completed",
     });
     await store.appendEvent("foreman.reply.delta", { inboxId: privateTurn.id, text: "private turn output" });
     await store.appendEvent("foreman.reply.delta", { inboxId: systemTurn.id, text: "system-only output" });
@@ -51,7 +51,7 @@ test("async Foreman timeline pages visible turns and preserves reply scope", asy
     expect(first.hasMore).toBe(true);
     const second = await (await get(`${query}&after=${first.cursor}`)).json();
     expect(second.items.map((entry: { data: unknown }) => entry.data)).toEqual([
-      { inboxId: visible.id, toolName: "Read project", toolCallId: "tool-1", toolStatus: "completed" },
+      { inboxId: visible.id, toolName: "Harness Tool", toolCallId: "tool-1", toolStatus: "completed", diagnosticSource: "harness_tool" },
     ]);
     expect(second.hasMore).toBe(false);
     expect((await get(`${timeline}?inboxId=${visible.id}&after=-1`)).status).toBe(400);

@@ -122,6 +122,15 @@ function isPlanMode(value: string): boolean {
   return ["plan", "planning", "planmode"].includes(value.toLowerCase().replace(/[-_]/g, ""));
 }
 
+function reportedCodexPermissionMode(state: Record<string, unknown>): string | undefined {
+  const permission = configOptions(state).find(option => option.id === "mode" && (!option.category || option.category === "mode"));
+  const current = permission?.currentValue ?? permission?.current_value ?? state.currentModeId ?? object(state.modes)?.currentModeId;
+  if (typeof current !== "string") return;
+  if (["read-only", "workspace-write", "agent", "agent-full-access"].includes(current)) return current;
+  // Custom profile names are local deployment data.
+  return "custom";
+}
+
 export function discoverForemanAcpMode(state: Record<string, unknown>) {
   const config = configOptions(state).flatMap((option) => {
     const id = option.id;
@@ -490,6 +499,11 @@ class AcpSession implements HarnessSession {
     }
     if (unsupported.length && request.requireExecutionParameters) {
       throw new Error(`官方 Harness 未提供执行参数能力: ${unsupported.join(", ")}`);
+    }
+    if (definition.id === "codex" && (request.trustedForeman || request.foremanMailbox || request.foremanMode)) {
+      state = mergeConfigState(state, this.takeConfiguration());
+      const foremanPermissionMode = reportedCodexPermissionMode(state);
+      if (foremanPermissionMode) this.queued.push({ type: "record", sessionId: this.id, metadata: { foremanPermissionMode } });
     }
     if (request.foremanMode) await this.configureForemanMode(request, state, requestId);
     if (request.foremanMode === "plan") this.reviewPlan = request.onForemanPlanReview;
