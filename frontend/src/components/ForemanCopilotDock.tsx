@@ -1,3 +1,5 @@
+import { groupForemanTalk, talkInboxId } from "../foreman-talk-history";
+import { foremanTurnPresentation, isForemanReply } from "../foreman-turn-presentation";
 import { thinkingLabel, useThinkingOptions } from "../useThinkingOptions";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from "react";
 import type {
@@ -46,17 +48,10 @@ function businessOutcomeLabel(status?: string): string {
   return status ? businessOutcomeLabels[status] ?? status : "";
 }
 
-function talkInboxId(message: TalkMessage, turns: Record<string, ForemanTurn>): string | undefined {
-  const metadata = message.metadata;
-  if (metadata && typeof metadata.inbox_id === "string") return metadata.inbox_id;
-  if ((message.role === "user" || message.role === "human") && message.id) return turns[message.id]?.id;
-  return undefined;
-}
-
 function orderTalkMessages(messages: TalkMessage[], turns: Record<string, ForemanTurn>): TalkMessage[] {
   const turnsByInbox = new Map(Object.values(turns).map((turn) => [turn.id, turn]));
   const savedReplyInboxes = new Set(messages.flatMap((message) =>
-    message.role !== "human" && message.role !== "user" && !message.id?.startsWith("live-") ? talkInboxId(message, turns) ?? [] : []));
+    isForemanReply(message) && !message.id?.startsWith("live-") ? talkInboxId(message, turns) ?? [] : []));
   const order = messages.filter((message) =>
     !message.id?.startsWith("live-") || !savedReplyInboxes.has(talkInboxId(message, turns) ?? "")).map((message, index) => {
     const inboxId = talkInboxId(message, turns);
@@ -248,7 +243,7 @@ export function ForemanCopilotDock({
   bootstrap: Bootstrap;
   talk: TalkMessage[];
   turns: Record<string, ForemanTurn>;
-  activity: string;
+  activity: Record<string, string>;
   references: ContextReference[];
   onRemoveReference: (id: string, kind: string) => void;
   onClearReferences: () => void;
@@ -573,21 +568,9 @@ export function ForemanCopilotDock({
     .filter((turn) => visibleInboxes.has(turn.id) && (turn.status === "claimed" || turn.status === "processing"))
     .sort((left, right) => (left.startedAt ?? left.queuedAt ?? "").localeCompare(right.startedAt ?? right.queuedAt ?? ""))
     .at(-1)?.id;
-  const timelineAnchors = new Map<string, TalkMessage>();
-  const plansByInbox = new Map((bootstrap.foremanPlans ?? []).map((plan) => [plan.inboxId, plan]));
-  for (const message of visibleTalk) {
-    const inboxId = talkInboxId(message, turns);
-    if (inboxId && message.role !== "user" && message.role !== "human") timelineAnchors.set(inboxId, message);
-  }
-  const displayedTalk = visibleTalk.flatMap((message): TalkMessage[] => {
-    const inboxId = talkInboxId(message, turns);
-    if (!inboxId || timelineAnchors.has(inboxId)) return [message];
-    const plan = plansByInbox.get(inboxId);
-    if (!timelineByInbox.has(inboxId) && !plan?.body && !plan?.entries.length) return [message];
-    const reply: TalkMessage = { id: `timeline-${inboxId}`, role: "foreman", body: "", metadata: { inbox_id: inboxId } };
-    timelineAnchors.set(inboxId, reply);
-    return [message, reply];
-  });
+  const plansByInbox = new Map((bootstrap.foremanPlans ?? []).map(plan => [plan.inboxId, plan]));
+  const groups = groupForemanTalk(visibleTalk, turns);
+  const workareaNames = new Map(bootstrap.graph.factory.nodes.filter(node => node.type === "workarea").map(node => [node.id, node.label]));
   const clearMessages = (mode: "all" | "failed") => {
     if (mode === "all") {
       setConfirmClearAll(true);
@@ -711,174 +694,12 @@ export function ForemanCopilotDock({
         </div>
       )}
 
-      {activity && (
-        <div className="context-note" role="status">
-          {activity}
-        </div>
-      )}
-
       <TalkHistory key={scopeTitle}>
-        {displayedTalk.map((item, index) => {
-            const human = item.role === "human" || item.role === "user";
-            const historicalOrphan = item.metadata?.historical_orphan === true || item.metadata?.historicalOrphan === true;
-            const inboxId = talkInboxId(item, turns);
-            const turn =
-              human && item.id
-                ? turns[item.id]
-                : inboxId
-                  ? Object.values(turns).find((candidate) => candidate.id === inboxId)
-                  : undefined;
-            const timeline = inboxId && timelineAnchors.get(inboxId) === item ? timelineByInbox.get(inboxId) ?? [] : [];
-            const turnPlan = !human && inboxId ? plansByInbox.get(inboxId) : undefined;
-            const plan = inboxId && timelineAnchors.get(inboxId) === item && (turnPlan?.body || turnPlan?.entries.length) ? turnPlan : undefined;
-            const planCard = plan && (
-              <ForemanPlanCard
-                plan={plan}
-                locale={locale}
-                pending={planAction?.inboxId === plan.inboxId}
-                disabled={Boolean(planAction || sending)}
-                error={planError?.inboxId === plan.inboxId && planError.version === plan.version ? planError.message : undefined}
-                onExecute={() => void submitPlanExecution(plan)}
-              />
-            );
-            const attachedCards = !human && inboxId ? cardsByInbox.get(inboxId) ?? [] : [];
-            const msgRefs = Array.isArray(item.metadata?.references)
-              ? (item.metadata.references as Array<{ kind?: string; label?: string; id?: string }>)
-              : [];
-
-            return (
-              <div
-                className={`talk-message ${human ? "human" : "agent"}${historicalOrphan ? " historical" : ""}`}
-                key={item.id ?? `${item.at}-${index}`}
-              >
-                <span className="talk-role">{human ? "你" : "Foreman"}</span>
-                {msgRefs.length > 0 && (
-                  <div className="talk-attached-refs">
-                    {msgRefs.map((ref, idx) => (
-                      <span className="reference-chip is-readonly" key={`${ref.id ?? idx}`}>
-                        @{ref.label ?? ref.id}
-                      </span>
-                    ))}
-                  </div>
-                )}
-                {plan?.status === "executing" && planCard}
-                {(() => {
-                  const body = conversationOutsidePlan(String(item.body ?? "—"), turnPlan);
-                  if (human) {
-                    const collapsible = body.length > 900 || body.split(/\r?\n/).length > 14;
-                    const rendered = <MarkdownRenderer source={body} />;
-                    return collapsible ? (
-                      <details className="talk-message-collapse" open>
-                        <summary>{`收起长消息`}</summary>
-                        {rendered}
-                      </details>
-                    ) : rendered;
-                  }
-                  const fallbackOutput = {
-                    id: `${item.id ?? index}:fallback`,
-                    kind: "output" as const,
-                    body,
-                    title: "Foreman 输出",
-                    status: "已输出",
-                    at: item.createdAt ?? item.at ?? turn?.lastEventAt ?? turn?.startedAt ?? turn?.queuedAt,
-                  };
-                  const onlyEvent = timeline.length === 1 ? timeline[0] : undefined;
-                  // Older servers expose a rolling log window. It can begin in
-                  // the middle of a sentence even when the full reply is available.
-                  let outputTimeline = timeline;
-                  if (usingLogWindow && onlyEvent?.kind === "output" && onlyEvent.body && body.length > onlyEvent.body.length && body.includes(onlyEvent.body)) {
-                    outputTimeline = [{ ...onlyEvent, body }];
-                  } else if (body && !timeline.some((event) => event.kind === "output")) {
-                    outputTimeline = [...timeline, fallbackOutput];
-                  }
-                  return (
-                    <div className="foreman-timeline">
-                      {groupForemanTimeline(outputTimeline).map((group) => {
-                        const [event] = group;
-                        if (event.kind === "output") {
-                          const eventBody = conversationOutsidePlan(String(event.body ?? "—"), turnPlan);
-                          if (!eventBody) return null;
-                          const collapsible = eventBody.length > 900 || eventBody.split(/\r?\n/).length > 14;
-                          const rendered = <MarkdownRenderer source={eventBody} />;
-                          return (
-                            <div className="foreman-timeline-event foreman-timeline-output" key={event.id}>
-                              {collapsible ? (
-                                <details className="talk-message-collapse" open={human}>
-                                  <summary>{human ? "收起长消息" : `展开完整回复 · ${eventBody.length} 字`}</summary>
-                                  {rendered}
-                                </details>
-                              ) : rendered}
-                              {timelineClock(event.at) && <small className="foreman-timeline-time">{timelineClock(event.at)}</small>}
-                            </div>
-                          );
-                        }
-                        const label = group.some(({ kind }) => kind === "mailbox") ? "操作记录" : "工具调用";
-                        return (
-                          <details className="foreman-timeline-traces" key={event.id} open={Boolean(inboxId && inboxId === respondingInboxId)}>
-                            <summary>{label} · {group.length} 项</summary>
-                            <div className="foreman-timeline-trace-items">
-                              {group.map((trace) => {
-                                const start = timelineClock(trace.at);
-                                const end = timelineClock(trace.completedAt);
-                                return (
-                                  <div className={`foreman-timeline-event foreman-timeline-${trace.kind}`} key={trace.id}>
-                                    <span className="trace-badge">{trace.kind === "mailbox" ? "MAILBOX" : "TOOL"}</span>
-                                    <span className="trace-title">{trace.title}</span>
-                                    <strong className="trace-status">{trace.status}</strong>
-                                    {(start || end) && (
-                                      <small className="foreman-timeline-time">
-                                        {[start && `开始 ${start}`, end && `完成 ${end}`].filter(Boolean).join(" · ")}
-                                      </small>
-                                    )}
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          </details>
-                        );
-                      })}
-                    </div>
-                  );
-                })()}
-                {plan?.status !== "executing" && planCard}
-                <small>
-                  {historicalOrphan
-                    ? "历史孤立记录 · 不参与当前业务"
-                    : turn
-                      ? turnStatusLine(turn, item)
-                      : String(item.state || "已接收")}
-                </small>
-
-                {attachedCards.map((card) => (
-                  <PassiveActionCard
-                    key={card.id}
-                    card={card}
-                    inline
-                    onChanged={onRefresh}
-                    onConfigureForeman={onConfigureForeman}
-                    onOpenSettings={onOpenSettings}
-                  />
-                ))}
-
-                {human && turn && (foremanTurnStatus[turn.status]?.rank ?? 2) < 2 && (
-                  <button
-                    type="button"
-                    className="text-button"
-                    disabled={Boolean(cancelling)}
-                    onClick={() => void cancel(turn.id)}
-                  >
-                    {cancelling === turn.id ? "取消中…" : "取消本轮"}
-                  </button>
-                )}
-              </div>
-            );
-        })}
-
         {/* Render any open cards that aren't bound to a specific message turn so the user never misses a passive prompt */}
         {openCards
           .filter((card) => {
             const ref = card.sourceRef ?? (typeof card.payload.inbox_id === "string" ? card.payload.inbox_id : undefined);
-            return !ref || !timelineAnchors.has(ref);
+            return !ref || !visibleInboxes.has(ref);
           })
           .map((card) => (
             <PassiveActionCard
@@ -894,6 +715,171 @@ export function ForemanCopilotDock({
         {firstRequest && openCards.every((c) => c.kind !== "secret_request") && (
           <PassiveSecretRequestCard secret={firstRequest} onSaved={onRefresh} />
         )}
+
+        {groups.map(group => {
+          const { key, inboxId, source, turn } = group;
+          const turnPlan = inboxId ? plansByInbox.get(inboxId) : undefined;
+          const events = inboxId ? timelineByInbox.get(inboxId) ?? [] : [];
+          const attachedCards = inboxId ? cardsByInbox.get(inboxId) ?? [] : [];
+          const replies = group.replies.length || (!events.length && !turnPlan?.body && !turnPlan?.entries.length)
+            ? group.replies : [{ id: `timeline-${key}`, role: "foreman", body: "" }];
+          const systemId = source?.metadata?.business_system_id;
+          const businessName = typeof systemId === "string" && workareaNames.get(systemId);
+          const trigger = source && businessName && !source.metadata?.business_system_name
+            ? { ...source, metadata: { ...source.metadata, business_system_name: businessName } } : source;
+          const view = foremanTurnPresentation(trigger, group.replies.at(-1), turn);
+          const active = turn && foremanTurnStatus[turn.status].rank < 2;
+          const status = turn && foremanTurnStatus[turn.status].label;
+          const lastMessage = group.replies.at(-1) ?? source;
+          const historicalOrphan = lastMessage?.metadata?.historical_orphan === true || lastMessage?.metadata?.historicalOrphan === true;
+          return (
+            <section className="talk-turn" key={key} data-inbox-id={inboxId} data-turn-status={turn?.status} aria-label={view.title}>
+              <header className="talk-turn-heading">
+                <h3>{view.title}</h3>
+                {status && <span className="talk-turn-status" data-active={Boolean(active)}>{status}</span>}
+              </header>
+              {view.systemBody && (
+                <div className="talk-message system">
+                  <span className="talk-role">系统</span>
+                  <p>{view.systemBody}</p>
+                </div>
+              )}
+              {active && inboxId && activity[inboxId] && <p className="talk-turn-activity" role="status">{activity[inboxId]}</p>}
+              {[...(source && !view.systemBody ? [source] : []), ...replies].map((item: TalkMessage, index) => {
+                const human = item === source;
+                const anchor = !human && item === replies.at(-1);
+                const timeline = anchor ? events : [];
+                const plan = anchor && (turnPlan?.body || turnPlan?.entries.length) ? turnPlan : undefined;
+                const planCard = plan && (
+                  <ForemanPlanCard
+                    plan={plan}
+                    locale={locale}
+                    pending={planAction?.inboxId === plan.inboxId}
+                    disabled={Boolean(planAction || sending)}
+                    error={planError?.inboxId === plan.inboxId && planError.version === plan.version ? planError.message : undefined}
+                    onExecute={() => void submitPlanExecution(plan)}
+                  />
+                );
+                const msgRefs = Array.isArray(item.metadata?.references)
+                  ? (item.metadata.references as Array<{ kind?: string; label?: string; id?: string }>)
+                  : [];
+
+                return (
+                  <div
+                    className={`talk-message ${human ? "human" : "agent"}${historicalOrphan ? " historical" : ""}`}
+                    key={item.id ?? `${item.at}-${index}`}
+                  >
+                    <span className="talk-role">{human ? "你" : "Foreman"}</span>
+                    {msgRefs.length > 0 && (
+                      <div className="talk-attached-refs">
+                        {msgRefs.map((ref, idx) => (
+                          <span className="reference-chip is-readonly" key={`${ref.id ?? idx}`}>
+                            @{ref.label ?? ref.id}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {plan?.status === "executing" && planCard}
+                    {(() => {
+                      const body = conversationOutsidePlan(String(item.body ?? "—"), turnPlan);
+                      if (human) {
+                        const collapsible = body.length > 900 || body.split(/\r?\n/).length > 14;
+                        const rendered = <MarkdownRenderer source={body} />;
+                        return collapsible ? (
+                          <details className="talk-message-collapse" open>
+                            <summary>{`收起长消息`}</summary>
+                            {rendered}
+                          </details>
+                        ) : rendered;
+                      }
+                      const fallbackOutput = {
+                        id: `${item.id ?? index}:fallback`,
+                        kind: "output" as const,
+                        body,
+                        title: "Foreman 输出",
+                        status: "已输出",
+                        at: item.createdAt ?? item.at ?? turn?.lastEventAt ?? turn?.startedAt ?? turn?.queuedAt,
+                      };
+                      const onlyEvent = timeline.length === 1 ? timeline[0] : undefined;
+                      // Older servers expose a rolling log window. It can begin in
+                      // the middle of a sentence even when the full reply is available.
+                      let outputTimeline = timeline;
+                      if (usingLogWindow && onlyEvent?.kind === "output" && onlyEvent.body && body.length > onlyEvent.body.length && body.includes(onlyEvent.body)) {
+                        outputTimeline = [{ ...onlyEvent, body }];
+                      } else if (body && !timeline.some((event) => event.kind === "output")) {
+                        outputTimeline = [...timeline, fallbackOutput];
+                      }
+                      return (
+                        <div className="foreman-timeline">
+                          {groupForemanTimeline(outputTimeline).map((group) => {
+                            const [event] = group;
+                            if (event.kind === "output") {
+                              const eventBody = conversationOutsidePlan(String(event.body ?? "—"), turnPlan);
+                              if (!eventBody) return null;
+                              const collapsible = eventBody.length > 900 || eventBody.split(/\r?\n/).length > 14;
+                              const rendered = <MarkdownRenderer source={eventBody} />;
+                              return (
+                                <div className="foreman-timeline-event foreman-timeline-output" key={event.id}>
+                                  {collapsible ? (
+                                    <details className="talk-message-collapse" open={human}>
+                                      <summary>{human ? "收起长消息" : `展开完整回复 · ${eventBody.length} 字`}</summary>
+                                      {rendered}
+                                    </details>
+                                  ) : rendered}
+                                  {timelineClock(event.at) && <small className="foreman-timeline-time">{timelineClock(event.at)}</small>}
+                                </div>
+                              );
+                            }
+                            const label = group.some(({ kind }) => kind === "mailbox") ? "操作记录" : "工具调用";
+                            return (
+                              <details className="foreman-timeline-traces" key={event.id} open={Boolean(inboxId && inboxId === respondingInboxId)}>
+                                <summary>{label} · {group.length} 项</summary>
+                                <div className="foreman-timeline-trace-items">
+                                  {group.map((trace) => {
+                                    const start = timelineClock(trace.at);
+                                    const end = timelineClock(trace.completedAt);
+                                    return (
+                                      <div className={`foreman-timeline-event foreman-timeline-${trace.kind}`} key={trace.id}>
+                                        <span className="trace-badge">{trace.kind === "mailbox" ? "MAILBOX" : "TOOL"}</span>
+                                        <span className="trace-title">{trace.title}</span>
+                                        <strong className="trace-status">{trace.status}</strong>
+                                        {(start || end) && (
+                                          <small className="foreman-timeline-time">
+                                            {[start && `开始 ${start}`, end && `完成 ${end}`].filter(Boolean).join(" · ")}
+                                          </small>
+                                        )}
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              </details>
+                            );
+                          })}
+                        </div>
+                      );
+                    })()}
+                    {plan?.status !== "executing" && planCard}
+                  </div>
+                );
+              })}
+              {attachedCards.map(card => (
+                <PassiveActionCard key={card.id} card={card} inline onChanged={onRefresh}
+                  onConfigureForeman={onConfigureForeman} onOpenSettings={onOpenSettings} />
+              ))}
+              {lastMessage && (
+                <footer className="talk-turn-footer">
+                  {historicalOrphan ? "历史孤立记录 · 不参与当前业务" : turn ? turnStatusLine(turn, lastMessage) : lastMessage.state}
+                  {active && source && !view.systemBody && turn.cancellable && (
+                    <button type="button" className="text-button" disabled={Boolean(cancelling)} onClick={() => void cancel(turn.id)}>
+                      {cancelling === turn.id ? "取消中…" : "取消本轮"}
+                    </button>
+                  )}
+                </footer>
+              )}
+            </section>
+          );
+        })}
+
       </TalkHistory>
 
       <form
