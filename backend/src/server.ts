@@ -83,7 +83,7 @@ import { runProjectSecretValidator } from "./secret-validator";
 import { releaseHealth } from "./factory-releases";
 import { parseFactoryInputRefs, parseRawInputRefs, publicFactoryInputCandidates, rawInputInvalid, rawInputUnavailable, upstreamInputInvalid, upstreamInputUnavailable } from "./factory-run-inputs";
 import { ownedProjectSecretRef, replaceProjectSecret } from "./project-secret-update";
-import { defaultPlatformSettings, getActivePlatformSettings, mergePlatformSettings, setActivePlatformSettingsOverride, stripRemovedPlatformSettings, validatePlatformSettingsPatch, type PlatformSettingsPatch } from "./platform-settings";
+import { defaultPlatformSettings, getActivePlatformSettings, mergePlatformSettings, mergePlatformSettingsPatches, setActivePlatformSettingsOverride, stripRemovedPlatformSettings, validatePlatformSettingsPatch, type PlatformSettingsPatch } from "./platform-settings";
 import { evaluateMrlSandbox } from "./mrl-governance-api";
 import { buildConstitutionDraft } from "./constitution-draft";
 import { authenticatedConstitutionAdministrator, constitutionActiveKey, constitutionDraftKey, constitutionLegacyKey, constitutionDraftUpdate, constitutionProposal, constitutionProposalOrigin, constitutionSignoff, constitutionView } from "./constitution-governance";
@@ -2709,7 +2709,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const cursor = readCancelledCursor(url.searchParams.get("cursor"));
       if (cursor === null) return response({ code: "INVALID_CURSOR", error: "分页游标无效" }, 400);
       return response(await cancelledForemanPage(store.db, store.clock.now(), Number(url.searchParams.get("limit") ?? 30), cursor,
-        visible, (inboxId) => store.getForemanMessage(inboxId), (inboxId) => Boolean(store.getPlatformRecord(cancelledRetryKey(inboxId))?.value.inboxId), mayRetry));
+        visible, (inboxId) => store.getForemanMessage(inboxId), (inboxId) => Boolean(store.getPlatformRecord(cancelledRetryKey(inboxId))?.value.inboxId),
+        mayRetry, readPlatformSettings().autonomy.foremanPatrolEnabled));
     }
     const planRoute = url.pathname.match(/^\/api\/v1\/foreman\/inbox\/([^/]+)\/plan(\/execute)?$/);
     if (planRoute && ((!planRoute[2] && request.method === "GET") || (planRoute[2] && request.method === "POST"))) {
@@ -3035,43 +3036,31 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         return response({ code: "PLATFORM_SETTINGS_INVALID", message: error instanceof Error ? error.message : "平台配置格式无效" }, 400);
       }
       const existing = stripRemovedPlatformSettings(store.getPlatformRecord("platform_settings")?.value);
-      const mergedPatch: PlatformSettingsPatch = {
-        uiLocale: validatedPatch.uiLocale ?? existing.uiLocale,
-        promptLocale: validatedPatch.promptLocale ?? existing.promptLocale,
-        runtime: { ...(existing.runtime ?? {}), ...(validatedPatch.runtime ?? {}) },
-        sandbox: { ...(existing.sandbox ?? {}), ...(validatedPatch.sandbox ?? {}) },
-        acp: {
-          ...(existing.acp ?? {}),
-          ...(validatedPatch.acp ?? {}),
-          enabled: { ...existing.acp?.enabled, ...validatedPatch.acp?.enabled },
-          scope: { ...existing.acp?.scope, ...validatedPatch.acp?.scope },
-          overrides: { ...(existing.acp?.overrides ?? {}), ...(validatedPatch.acp?.overrides ?? {}) },
-        },
-        autonomy: {
-          ...(existing.autonomy ?? {}),
-          ...(validatedPatch.autonomy ?? {}),
-          changesets: { ...(existing.autonomy?.changesets ?? {}), ...(validatedPatch.autonomy?.changesets ?? {}) },
-        },
-      };
-      const adaptersBefore = mergePlatformSettings(defaultPlatformSettings(), existing).acp.enabled;
-      const adaptersAfter = mergePlatformSettings(defaultPlatformSettings(), mergedPatch).acp.enabled;
-      const profiles = store.listHarnessProfiles();
-      const units = store.listBusinessSystems().flatMap(({ id, status }) => status === "active" ? store.listBusinessUnits(id) : []);
-      const affectedUnits = operatorConfigurationImpact(units, profiles, profiles, adaptersBefore, adaptersAfter);
-      if (url.searchParams.get("preview") === "1") return response({ preview: true, affectedUnits });
-      const tasks = store.db.transaction(() => {
+      const preview = url.searchParams.get("preview") === "1";
+      const { tasks, patrolEvents, affectedUnits } = store.db.transaction(() => {
+        const existing = stripRemovedPlatformSettings(store.getPlatformRecord("platform_settings")?.value);
+        const mergedPatch = mergePlatformSettingsPatches(existing, validatedPatch);
+        const before = mergePlatformSettings(defaultPlatformSettings(), existing);
+        const after = mergePlatformSettings(defaultPlatformSettings(), mergedPatch);
+        const profiles = store.listHarnessProfiles();
+        const units = store.listBusinessSystems().flatMap(({ id, status }) => status === "active" ? store.listBusinessUnits(id) : []);
+        const affectedUnits = operatorConfigurationImpact(units, profiles, profiles, before.acp.enabled, after.acp.enabled);
+        if (preview) return { affectedUnits, tasks: [], patrolEvents: [] };
         for (const [id, scope] of Object.entries(validatedPatch.acp?.scope ?? {})) {
           const mode = scope === "local" ? "native_host" : "trusted_container";
           store.db.query("UPDATE harness_profiles SET network=CASE WHEN ?='native_host' THEN NULL WHEN role='foreman' OR execution_mode='native_host' THEN 'bridge' ELSE COALESCE(network,'bridge') END, execution_mode=?, image=NULL, image_origin=CASE WHEN ?='native_host' THEN NULL ELSE 'managed' END WHERE runtime=? AND (execution_mode IS NULL OR execution_mode<>? OR (?='native_host' AND image IS NOT NULL))")
             .run(mode, mode, mode, id, mode, mode);
         }
         store.setPlatformRecord("platform_settings", mergedPatch as unknown as Record<string, unknown>);
-        return store.enqueueOperatorConfigurationTasks(operatorConfigurationTasks(affectedUnits));
+        const patrolEvents = store.applyForemanPatrolSetting(before.autonomy.foremanPatrolEnabled, after.autonomy.foremanPatrolEnabled);
+        return { affectedUnits, patrolEvents, tasks: store.enqueueOperatorConfigurationTasks(operatorConfigurationTasks(affectedUnits)) };
       }).immediate();
+      if (preview) return response({ preview: true, affectedUnits });
       const next = readPlatformSettings();
       refreshRuntimeFromSettings();
       runtimeCache = undefined;
       events.publish("platform.settings.updated", { updatedAt: next.updatedAt });
+      for (const event of patrolEvents) events.notifyCommitted(event);
       for (const task of tasks) {
         for (const event of task.events) events.notifyCommitted(event);
         dispatchForemanIfConfigured(task.envelope.id);

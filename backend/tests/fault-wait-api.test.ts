@@ -164,6 +164,30 @@ for (const mode of ["sync", "async"] as const) {
       expect(await scheduled("operator")).toEqual([{ ...followup, cancellable: false }]);
       expect(await scheduled("sibling")).toEqual([]);
 
+      const platformUrl = "http://localhost/api/v1/platform/settings";
+      const setPatrol = (enabled: boolean, token = "admin") => app.fetch(new Request(platformUrl, {
+        method: "PATCH", headers: { ...headers(token), "content-type": "application/json" },
+        body: JSON.stringify({ autonomy: { foremanPatrolEnabled: enabled } }),
+      }));
+      expect((await setPatrol(false, "viewer")).status).toBe(403);
+      const interval = await app.fetch(new Request(platformUrl, {
+        method: "PATCH", headers: { ...headers("admin"), "content-type": "application/json" },
+        body: JSON.stringify({ autonomy: { experienceReviewIntervalHours: 7 } }),
+      }));
+      expect(interval.status).toBe(200);
+      const firstPatrol = (await scheduled("admin")).find(task => task.kind === "foreman_patrol")!;
+      const paused = await setPatrol(false);
+      expect(paused.status).toBe(200);
+      expect(await paused.json()).toMatchObject({ autonomy: { foremanPatrolEnabled: false, experienceReviewIntervalHours: 7 } });
+      expect(await scheduled("admin", "?patrolLimit=10")).toEqual([followup]);
+      expect((await cancelPatrol(firstPatrol.id, headers("admin"))).status).toBe(409);
+      const saved = await app.fetch(new Request(platformUrl, { headers: headers("admin") }));
+      expect(await saved.json()).toMatchObject({ autonomy: { foremanPatrolEnabled: false } });
+      const resumed = await setPatrol(true);
+      expect(resumed.status).toBe(200);
+      expect(await resumed.json()).toMatchObject({ autonomy: { foremanPatrolEnabled: true, experienceReviewIntervalHours: 7 } });
+      expect((await scheduled("admin")).filter(task => task.kind === "fault_followup")).toEqual([followup]);
+
       const patrols = (await scheduled("admin", "?patrolLimit=5")).filter(task => task.kind === "foreman_patrol");
       expect(patrols).toHaveLength(5);
       expect(patrols.every(patrol => patrol.cancellable)).toBe(true);

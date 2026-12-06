@@ -25,6 +25,7 @@ import { BusinessRunParameterError, businessRunParameters } from "./business-run
 import { eventStreamResponse } from "./event-stream";
 import { projectForemanTalkEvent, projectForemanTalkSources, restoreForemanTalkSources } from "./foreman-talk-source";
 import { cancelledForemanPage, cancelledRetryKey, readCancelledCursor } from "./foreman-cancelled";
+import { foremanPatrolEnabled } from "./operator-experience-review";
 import { readBusinessGraphInputChanges } from "./business-graph-shadow";
 import { executeOfflineGraphPlan, readGraphShadowCases, readGraphShadowProviderApproval } from "./business-graph-harness-shadow";
 import { createAsyncStorageProviders, closeAsyncStorage, type AsyncStorageFactoryOptions } from "./storage-factory";
@@ -87,7 +88,7 @@ import { selectedContainerProvider } from "../runtime/selected";
 import type { ContainerProvider, RuntimeHealth } from "../runtime/podman";
 import { isDeploymentVaultReference } from "./vault";
 import { validateOperatorSandboxGrant } from "./runtime-revisions";
-import { defaultPlatformSettings, getActivePlatformSettings, mergePlatformSettings, setActivePlatformSettingsOverride, stripRemovedPlatformSettings, validatePlatformSettingsPatch, type PlatformSettingsPatch } from "./platform-settings";
+import { defaultPlatformSettings, getActivePlatformSettings, mergePlatformSettings, mergePlatformSettingsPatches, setActivePlatformSettingsOverride, stripRemovedPlatformSettings, validatePlatformSettingsPatch, type PlatformSettingsPatch } from "./platform-settings";
 import { evaluateMrlSandbox } from "./mrl-governance-api";
 import { buildConstitutionDraft } from "./constitution-draft";
 import { authenticatedConstitutionAdministrator, constitutionActiveKey, constitutionDraftKey, constitutionLegacyKey, constitutionLockKey, constitutionDraftUpdate, constitutionProposal, constitutionProposalOrigin, constitutionSignoff, constitutionView } from "./constitution-governance";
@@ -2396,7 +2397,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const cursor = readCancelledCursor(url.searchParams.get("cursor"));
         if (cursor === null) return response({ code: "INVALID_CURSOR", error: "分页游标无效" }, 400);
         return response(await cancelledForemanPage(business.db, business.clock.now(), Number(url.searchParams.get("limit") ?? 30), cursor,
-          visibleTalk, (inboxId) => business.getForemanMessage(inboxId), async (inboxId) => Boolean((await business.getPlatformRecord(cancelledRetryKey(inboxId)))?.value.inboxId), !denied));
+          visibleTalk, (inboxId) => business.getForemanMessage(inboxId), async (inboxId) => Boolean((await business.getPlatformRecord(cancelledRetryKey(inboxId)))?.value.inboxId),
+          !denied, foremanPatrolEnabled((await business.getPlatformRecord("platform_settings"))?.value)));
       }
       const planRoute = url.pathname.match(/^\/api\/async\/foreman\/inbox\/([^/]+)\/plan(\/execute)?$/);
       if (planRoute && ((!planRoute[2] && method === "GET") || (planRoute[2] && method === "POST"))) {
@@ -3214,32 +3216,20 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         } catch (error) {
           return response({ code: "PLATFORM_SETTINGS_INVALID", message: error instanceof Error ? error.message : "平台配置格式无效" }, 400);
         }
-        const existing = stripRemovedPlatformSettings((await business.getPlatformRecord("platform_settings"))?.value);
-        const mergedPatch: PlatformSettingsPatch = {
-          uiLocale: validatedPatch.uiLocale ?? existing.uiLocale,
-          promptLocale: validatedPatch.promptLocale ?? existing.promptLocale,
-          runtime: { ...(existing.runtime ?? {}), ...(validatedPatch.runtime ?? {}) },
-          sandbox: { ...(existing.sandbox ?? {}), ...(validatedPatch.sandbox ?? {}) },
-          acp: {
-            ...(existing.acp ?? {}),
-            ...(validatedPatch.acp ?? {}),
-          enabled: { ...existing.acp?.enabled, ...validatedPatch.acp?.enabled },
-          scope: { ...existing.acp?.scope, ...validatedPatch.acp?.scope },
-            overrides: { ...(existing.acp?.overrides ?? {}), ...(validatedPatch.acp?.overrides ?? {}) },
-          },
-          autonomy: {
-            ...(existing.autonomy ?? {}),
-            ...(validatedPatch.autonomy ?? {}),
-            changesets: { ...(existing.autonomy?.changesets ?? {}), ...(validatedPatch.autonomy?.changesets ?? {}) },
-          },
-        };
-        const adaptersBefore = mergePlatformSettings(defaultPlatformSettings(env), existing).acp.enabled;
-        const adaptersAfter = mergePlatformSettings(defaultPlatformSettings(env), mergedPatch).acp.enabled;
         const profiles = await business.listHarnessProfiles();
         const units = (await Promise.all((await business.listBusinessSystems()).filter(({ status }) => status === "active").map(({ id }) => business.listBusinessUnits(id)))).flat();
-        const affectedUnits = operatorConfigurationImpact(units, profiles, profiles, adaptersBefore, adaptersAfter);
-        if (url.searchParams.get("preview") === "1") return response({ preview: true, affectedUnits });
-        const { saved, tasks } = await business.db.transaction(async db => {
+        const impact = (existing: PlatformSettingsPatch) => {
+          const mergedPatch = mergePlatformSettingsPatches(existing, validatedPatch);
+          const adaptersBefore = mergePlatformSettings(defaultPlatformSettings(env), existing).acp.enabled;
+          const adaptersAfter = mergePlatformSettings(defaultPlatformSettings(env), mergedPatch).acp.enabled;
+          return { mergedPatch, affectedUnits: operatorConfigurationImpact(units, profiles, profiles, adaptersBefore, adaptersAfter) };
+        };
+        if (url.searchParams.get("preview") === "1") {
+          const { affectedUnits } = impact(stripRemovedPlatformSettings((await business.getPlatformRecord("platform_settings"))?.value));
+          return response({ preview: true, affectedUnits });
+        }
+        const { saved, tasks, affectedUnits, mergedPatch } = await business.updateSettingsWithPatrol(async (db, existing) => {
+          const { affectedUnits, mergedPatch } = impact(stripRemovedPlatformSettings(existing));
           for (const [id, scope] of Object.entries(validatedPatch.acp?.scope ?? {})) {
             const mode = scope === "local" ? "native_host" : "trusted_container";
             await db.query("UPDATE async_harness_profiles SET network=CASE WHEN ?='native_host' THEN NULL WHEN role='foreman' OR execution_mode='native_host' THEN 'bridge' ELSE COALESCE(network,'bridge') END, execution_mode=?, image=NULL, image_origin=?, updated_at=? WHERE runtime=? AND (execution_mode IS NULL OR execution_mode<>? OR (?='native_host' AND image IS NOT NULL))")
@@ -3247,7 +3237,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           }
           const saved = await business.setPlatformRecord("platform_settings", mergedPatch as unknown as Record<string, unknown>, db);
           const tasks = await business.enqueueOperatorConfigurationTasks(operatorConfigurationTasks(affectedUnits), db);
-          return { saved, tasks };
+          return { saved, tasks, affectedUnits, mergedPatch };
         });
         await business.appendEvent("platform.settings.updated", { updatedAt: saved.updatedAt });
         const applySettings = async () => {

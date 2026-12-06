@@ -39,6 +39,7 @@ export interface PlatformSettings {
   };
   autonomy: {
     mode: PlatformAutonomyMode;
+    foremanPatrolEnabled: boolean;
     experienceReviewIntervalHours: number;
     changesets: {
       T0: PlatformSignoffMode;
@@ -174,6 +175,7 @@ export function defaultPlatformSettings(env: NodeJS.ProcessEnv = process.env): P
     },
     autonomy: {
       mode: "standard",
+      foremanPatrolEnabled: true,
       experienceReviewIntervalHours: 24,
       changesets: { T0: "auto", T1: "auto", T2: "review", T3: "human" },
     },
@@ -344,6 +346,11 @@ export function validatePlatformSettingsPatch(input: unknown): PlatformSettingsP
     }
     const au = source.autonomy as Record<string, unknown>;
     const autonomyPatch: NonNullable<PlatformSettingsPatch["autonomy"]> = {};
+    if ("foremanPatrolEnabled" in au) {
+      const enabled = au.foremanPatrolEnabled;
+      if (typeof enabled !== "boolean") throw new Error("autonomy.foremanPatrolEnabled must be a boolean");
+      autonomyPatch.foremanPatrolEnabled = enabled;
+    }
     if ("experienceReviewIntervalHours" in au) {
       const hours = au.experienceReviewIntervalHours;
       if (typeof hours !== "number" || !Number.isSafeInteger(hours) || hours < 1) {
@@ -422,6 +429,7 @@ export function mergePlatformSettings(base: PlatformSettings, patch?: PlatformSe
     },
     autonomy: {
       mode: patch.autonomy?.mode ?? base.autonomy.mode,
+      foremanPatrolEnabled: patch.autonomy?.foremanPatrolEnabled ?? base.autonomy.foremanPatrolEnabled,
       experienceReviewIntervalHours: patch.autonomy?.experienceReviewIntervalHours ?? base.autonomy.experienceReviewIntervalHours,
       changesets: {
         ...base.autonomy.changesets,
@@ -429,6 +437,27 @@ export function mergePlatformSettings(base: PlatformSettings, patch?: PlatformSe
       },
     },
     updatedAt: updatedAt ?? base.updatedAt,
+  };
+}
+
+export function mergePlatformSettingsPatches(existing: PlatformSettingsPatch, patch: PlatformSettingsPatch): PlatformSettingsPatch {
+  return {
+    uiLocale: patch.uiLocale ?? existing.uiLocale,
+    promptLocale: patch.promptLocale ?? existing.promptLocale,
+    runtime: { ...existing.runtime, ...patch.runtime },
+    sandbox: { ...existing.sandbox, ...patch.sandbox },
+    acp: {
+      ...existing.acp,
+      ...patch.acp,
+      enabled: { ...existing.acp?.enabled, ...patch.acp?.enabled },
+      scope: { ...existing.acp?.scope, ...patch.acp?.scope },
+      overrides: { ...existing.acp?.overrides, ...patch.acp?.overrides },
+    },
+    autonomy: {
+      ...existing.autonomy,
+      ...patch.autonomy,
+      changesets: { ...existing.autonomy?.changesets, ...patch.autonomy?.changesets },
+    },
   };
 }
 

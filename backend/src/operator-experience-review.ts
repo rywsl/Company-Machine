@@ -6,6 +6,10 @@ export const experienceReviewStateKey = "operator_experience_review";
 export const pendingExperienceReview = "SELECT MIN(review_pending_at) AS first_change FROM operator_skill_heads WHERE review_pending_at IS NOT NULL";
 export const consumeExperienceChanges = "UPDATE operator_skill_heads SET review_pending_at=NULL WHERE review_pending_at IS NOT NULL AND review_pending_at<=?";
 export const activeForemanPatrol = "SELECT id FROM foreman_outbox WHERE id=? AND status IN ('queued','claimed')";
+export const queuedSystemTurns = `SELECT inbox.id,message.metadata FROM foreman_outbox inbox
+  JOIN business_talk_messages message ON message.id=inbox.message_id
+  WHERE inbox.status='queued' AND message.role='system'`;
+export const patrolTurnPaused = { code: "FOREMAN_PATROL_PAUSED", error: "请先在计划任务中开启厂长巡检" };
 export const foremanPatrolCancelledEvent = "foreman.patrol.cancelled";
 export const foremanPatrolScheduledEvent = "foreman.patrol.scheduled";
 export const foremanPatrolSkippedEvent = "foreman.patrol.skipped";
@@ -39,6 +43,14 @@ function validTime(value: unknown): value is number {
 
 export function patrolInterval(settings?: PlatformSettingsPatch): number {
   return (settings?.autonomy?.experienceReviewIntervalHours ?? defaultPlatformSettings().autonomy.experienceReviewIntervalHours) * 3_600_000;
+}
+
+export function foremanPatrolEnabled(settings?: PlatformSettingsPatch): boolean {
+  return settings?.autonomy?.foremanPatrolEnabled !== false;
+}
+
+export function isForemanPatrolKind(kind: unknown): boolean {
+  return kind === "foreman_patrol" || kind === "operator_experience_review";
 }
 
 export function readPatrolSchedule(state: Record<string, unknown>): PatrolSchedule | undefined {
