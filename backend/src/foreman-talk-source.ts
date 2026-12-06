@@ -17,15 +17,14 @@ const isBackgroundSource = ({ role, metadata }: TalkMessage) => role === "system
 const id = (value: unknown) => typeof value === "string" ? value : undefined;
 
 export async function restoreForemanTalkSources(db: Database, messages: TalkMessage[],
-  visible: (message: TalkMessage) => boolean | Promise<boolean>): Promise<TalkMessage[]> {
+  visible: (message: TalkMessage) => boolean | Promise<boolean>, includeHistoricalReplies = true): Promise<TalkMessage[]> {
   const visibleIds = new Set(messages.map(message => message.id));
-  const replies = messages.filter(message => message.role === "foreman")
-    .flatMap(({ metadata }) => id(metadata.inbox_id) ?? id(metadata.turn_id) ?? []);
+  const replies = includeHistoricalReplies ? messages.filter(message => message.role === "foreman")
+    .flatMap(({ metadata }) => id(metadata.inbox_id) ?? id(metadata.turn_id) ?? []) : [];
   const inboxes = buildInClause([...new Set(replies)]);
-  if (!inboxes.params.length) return messages;
   const rows = await db.query<TalkSourceRow>(`SELECT message.id,message.role,message.body,message.metadata,message.created_at,inbox.id AS inbox_id
     FROM foreman_outbox inbox JOIN business_talk_messages message ON message.id=inbox.message_id
-    WHERE inbox.id IN (${inboxes.sql})`).all(...inboxes.params);
+    WHERE inbox.status IN ('claimed','processing')${inboxes.params.length ? ` OR inbox.id IN (${inboxes.sql})` : ""}`).all(...inboxes.params);
   const restored: TalkMessage[] = [];
   for (const row of rows) {
     if (visibleIds.has(row.id)) continue;

@@ -946,6 +946,11 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           return await visibleAsyncSystem(link.sourceSystemId) && await visibleAsyncSystem(link.targetSystemId);
         }
         const data = event.data && typeof event.data === "object" && !Array.isArray(event.data) ? event.data as Record<string, unknown> : {};
+        if (event.type.startsWith("foreman.message.")) {
+          const inboxId = data.inboxId ?? data.inbox_id ?? data.id;
+          const envelope = typeof inboxId === "string" ? await business.getForemanMessage(inboxId) : undefined;
+          return Boolean(envelope && await visibleForeman(envelope));
+        }
         const metadata = data.metadata && typeof data.metadata === "object" ? data.metadata as Record<string, unknown> : {};
         const eventProject = data.project_id ?? data.projectId ?? metadata.project_id;
         const projectId = typeof eventProject === "string" ? eventProject : undefined;
@@ -1330,7 +1335,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const messages = await business.listTalkMessages(listLimit(url.searchParams.get("limit"), 80));
         const visibleMessages = (await Promise.all(messages.map(async (item) => await visibleTalk(item) ? item : undefined)))
           .filter((item): item is NonNullable<typeof item> => Boolean(item));
-        return response(await projectForemanTalkSources(business.db, visibleMessages));
+        const completeTalk = await restoreForemanTalkSources(business.db, visibleMessages, visibleTalk, false);
+        return response(await projectForemanTalkSources(business.db, completeTalk));
       }
       if (url.pathname === "/api/web/talk" && method === "POST") {
         const denied = roleDenied("foreman", "operator");

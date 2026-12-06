@@ -2683,8 +2683,11 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const limit = Number.isFinite(requested) ? Math.max(1, Math.min(1000, Math.trunc(requested))) : 80;
       const filter = webReadScope(url, principal, store);
       if (filter instanceof Response) return filter;
-      const talk = scopedTalkMessages(store, limit, principal, visibleBusinessSystemIds(principal, store), filter);
-      return response(await projectForemanTalkSources(store.db, talk));
+      const systems = visibleBusinessSystemIds(principal, store);
+      const talk = scopedTalkMessages(store, limit, principal, systems, filter);
+      const completeTalk = await restoreForemanTalkSources(store.db, talk,
+        ({ metadata }) => talkMetadataVisible(store, metadata, principal, systems, filter), false);
+      return response(await projectForemanTalkSources(store.db, completeTalk));
     }
     if (url.pathname === "/api/web/logs" && request.method === "GET") {
       const requested = Number(url.searchParams.get("limit") ?? 100);
@@ -4241,9 +4244,10 @@ function scopedEventVisible(principal: AuthPrincipal, store: SqliteStore, event:
     if (typeof data.projectId === "string") return canAccessProject(principal, store, data.projectId);
     return typeof data.businessSystemId === "string" && canAccessSystem(principal, data.businessSystemId);
   }
-  if (principal.role === "foreman" && (event.type.startsWith("foreman.") || event.type.startsWith("talk.foreman."))) {
-    const envelopeId = typeof data.inboxId === "string" ? data.inboxId : typeof data.inbox_id === "string" ? data.inbox_id : event.type === "foreman.message.queued" || event.type === "foreman.message.claimed" || event.type === "foreman.message.done" ? typeof data.id === "string" ? data.id : undefined : undefined;
-    const envelope = envelopeId ? store.getForemanMessage(envelopeId) : undefined;
+  const turnEvent = event.type.startsWith("foreman.message.") || event.type === "foreman.session.failed";
+  if (turnEvent || principal.role === "foreman" && (event.type.startsWith("foreman.") || event.type.startsWith("talk.foreman."))) {
+    const envelopeId = data.inboxId ?? data.inbox_id ?? (turnEvent ? data.id : undefined);
+    const envelope = typeof envelopeId === "string" ? store.getForemanMessage(envelopeId) : undefined;
     return Boolean(envelope && talkEnvelopeVisible(principal, store, envelope));
   }
   const messageMetadata = data.metadata && typeof data.metadata === "object" && !Array.isArray(data.metadata) ? data.metadata as Record<string, unknown> : {};

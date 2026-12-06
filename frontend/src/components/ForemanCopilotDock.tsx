@@ -1,7 +1,7 @@
 import { groupForemanTalk, talkInboxId } from "../foreman-talk-history";
 import { foremanTurnPresentation, isForemanReply } from "../foreman-turn-presentation";
 import { thinkingLabel, useThinkingOptions } from "../useThinkingOptions";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactElement, type ReactNode, type RefObject } from "react";
 import type {
   Bootstrap,
   ContextReference,
@@ -177,8 +177,7 @@ function conversationOutsidePlan(text: string, plan?: ForemanPlan): string {
   return prose === plan.body.trim() ? "" : prose;
 }
 
-function TalkHistory({ children }: { children: ReactNode }) {
-  const viewport = useRef<HTMLDivElement>(null);
+function TalkHistory({ children, viewport }: { children: ReactNode; viewport: RefObject<HTMLDivElement | null> }) {
   const content = useRef<HTMLDivElement>(null);
 
   useLayoutEffect(() => {
@@ -205,7 +204,7 @@ function TalkHistory({ children }: { children: ReactNode }) {
       observer.disconnect();
       list.removeEventListener("scroll", onScroll);
     };
-  }, []);
+  }, [viewport]);
 
   return (
     <div className="talk-list" ref={viewport}>
@@ -220,7 +219,6 @@ export function ForemanCopilotDock({
   bootstrap,
   talk,
   turns,
-  activity,
   references,
   onRemoveReference,
   onClearReferences,
@@ -243,7 +241,6 @@ export function ForemanCopilotDock({
   bootstrap: Bootstrap;
   talk: TalkMessage[];
   turns: Record<string, ForemanTurn>;
-  activity: Record<string, string>;
   references: ContextReference[];
   onRemoveReference: (id: string, kind: string) => void;
   onClearReferences: () => void;
@@ -295,6 +292,7 @@ export function ForemanCopilotDock({
     }
   });
   const attachmentInputRef = useRef<HTMLInputElement | null>(null);
+  const historyViewport = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -321,9 +319,12 @@ export function ForemanCopilotDock({
       setHiddenCardIds(new Set());
     }
   }, [scopeTitle]);
-  const visibleTalk = orderedTalk.filter((message, index) => !hiddenMessageIds.has(talkMessageKey(message, index)));
+  const runningIds = new Set(Object.values(turns).filter(({ status }) => status === "claimed" || status === "processing").map(({ id }) => id));
+  const visibleTalk = orderedTalk.filter((message, index) =>
+    runningIds.has(talkInboxId(message, turns) ?? "") || !hiddenMessageIds.has(talkMessageKey(message, index)),
+  );
   const inboxKey = [...new Set(visibleTalk.flatMap((message) => talkInboxId(message, turns) ?? []))].slice(-80).sort().join(",");
-  const activeTimeline = Object.values(turns).some((turn) => ["claimed", "processing"].includes(turn.status));
+  const activeTimeline = runningIds.size > 0;
   const [timeline, setTimeline] = useState<{ key: string; events: EventRecord[] }>({ key: "", events: [] });
   useEffect(() => {
     if (!open || !inboxKey) return;
@@ -569,8 +570,23 @@ export function ForemanCopilotDock({
     .sort((left, right) => (left.startedAt ?? left.queuedAt ?? "").localeCompare(right.startedAt ?? right.queuedAt ?? ""))
     .at(-1)?.id;
   const plansByInbox = new Map((bootstrap.foremanPlans ?? []).map(plan => [plan.inboxId, plan]));
-  const groups = groupForemanTalk(visibleTalk, turns);
   const workareaNames = new Map(bootstrap.graph.factory.nodes.filter(node => node.type === "workarea").map(node => [node.id, node.label]));
+  const groups = groupForemanTalk(visibleTalk, turns).map(group => {
+    const { source } = group;
+    const systemId = source?.metadata?.business_system_id;
+    const businessName = typeof systemId === "string" && workareaNames.get(systemId);
+    const trigger = source && businessName && !source.metadata?.business_system_name
+      ? { ...source, metadata: { ...source.metadata, business_system_name: businessName } } : source;
+    return { ...group, view: foremanTurnPresentation(trigger, group.replies.at(-1), group.turn) };
+  });
+  const runningGroups = groups.filter(({ inboxId }) => inboxId && runningIds.has(inboxId));
+  const focusRunningGroup = (inboxId: string) => {
+    const history = historyViewport.current;
+    const group = history?.querySelector<HTMLElement>(`[data-inbox-id="${CSS.escape(inboxId)}"]`);
+    if (!history || !group) return;
+    history.scrollTop += group.getBoundingClientRect().top - history.getBoundingClientRect().top - 12;
+    group.focus({ preventScroll: true });
+  };
   const clearMessages = (mode: "all" | "failed") => {
     if (mode === "all") {
       setConfirmClearAll(true);
@@ -694,7 +710,18 @@ export function ForemanCopilotDock({
         </div>
       )}
 
-      <TalkHistory key={scopeTitle}>
+      {runningGroups.length > 0 && (
+        <details className="foreman-running-sessions">
+          <summary>正在运行的会话 <span>{runningGroups.length}</span></summary>
+          <ul>
+            {runningGroups.map(({ key, inboxId, view }) => (
+              <li key={key}><button type="button" onClick={() => inboxId && focusRunningGroup(inboxId)}>{view.title}</button></li>
+            ))}
+          </ul>
+        </details>
+      )}
+
+      <TalkHistory key={scopeTitle} viewport={historyViewport}>
         {/* Render any open cards that aren't bound to a specific message turn so the user never misses a passive prompt */}
         {openCards
           .filter((card) => {
@@ -717,23 +744,18 @@ export function ForemanCopilotDock({
         )}
 
         {groups.map(group => {
-          const { key, inboxId, source, turn } = group;
+          const { key, inboxId, source, turn, view } = group;
           const turnPlan = inboxId ? plansByInbox.get(inboxId) : undefined;
           const events = inboxId ? timelineByInbox.get(inboxId) ?? [] : [];
           const attachedCards = inboxId ? cardsByInbox.get(inboxId) ?? [] : [];
           const replies = group.replies.length || (!events.length && !turnPlan?.body && !turnPlan?.entries.length)
             ? group.replies : [{ id: `timeline-${key}`, role: "foreman", body: "" }];
-          const systemId = source?.metadata?.business_system_id;
-          const businessName = typeof systemId === "string" && workareaNames.get(systemId);
-          const trigger = source && businessName && !source.metadata?.business_system_name
-            ? { ...source, metadata: { ...source.metadata, business_system_name: businessName } } : source;
-          const view = foremanTurnPresentation(trigger, group.replies.at(-1), turn);
           const active = turn && foremanTurnStatus[turn.status].rank < 2;
           const status = turn && foremanTurnStatus[turn.status].label;
           const lastMessage = group.replies.at(-1) ?? source;
           const historicalOrphan = lastMessage?.metadata?.historical_orphan === true || lastMessage?.metadata?.historicalOrphan === true;
           return (
-            <section className="talk-turn" key={key} data-inbox-id={inboxId} data-turn-status={turn?.status} aria-label={view.title}>
+            <section className="talk-turn" key={key} data-inbox-id={inboxId} data-turn-status={turn?.status} aria-label={view.title} tabIndex={-1}>
               <header className="talk-turn-heading">
                 <h3>{view.title}</h3>
                 {status && <span className="talk-turn-status" data-active={Boolean(active)}>{status}</span>}
@@ -744,7 +766,6 @@ export function ForemanCopilotDock({
                   <p>{view.systemBody}</p>
                 </div>
               )}
-              {active && inboxId && activity[inboxId] && <p className="talk-turn-activity" role="status">{activity[inboxId]}</p>}
               {[...(source && !view.systemBody ? [source] : []), ...replies].map((item: TalkMessage, index) => {
                 const human = item === source;
                 const anchor = !human && item === replies.at(-1);

@@ -4426,7 +4426,6 @@ export function App(): ReactElement {
     localStorage.setItem(LAYOUT_KEY, JSON.stringify(next));
   }, []);
   const [liveReplies, setLiveReplies] = useState<Record<string, TalkMessage>>({});
-  const [foremanActivity, setForemanActivity] = useState<Record<string, string>>({});
   const [foremanTurns, setForemanTurns] = useState<Record<string, ForemanTurn>>({});
   const cancelledTurns = useRef(new Set<string>());
   const [eventStart, setEventStart] = useState<{ scopeKey: string; cursor: string }>();
@@ -4498,14 +4497,14 @@ export function App(): ReactElement {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  const rememberTurn = useCallback((turn: ForemanTurn) => {
+  const rememberTurn = useCallback((turn: ForemanTurn, requeued = false) => {
     if (turn.status === "cancelled") {
       cancelledTurns.current.add(turn.id);
       setLiveReplies((current) => Object.fromEntries(Object.entries(current).filter(([id]) => id !== turn.id)));
     }
     setForemanTurns((current) => {
       const previous = current[turn.messageId];
-      if (previous && foremanTurnStatus[previous.status].rank > foremanTurnStatus[turn.status].rank) return current;
+      if (!requeued && previous && foremanTurnStatus[previous.status].rank > foremanTurnStatus[turn.status].rank) return current;
       return { ...current, [turn.messageId]: turn };
     });
   }, []);
@@ -4611,17 +4610,32 @@ export function App(): ReactElement {
         return;
       }
       if (type.startsWith("foreman.message.")) {
-        const turn = readForemanTurn(eventData);
-        if (turn) rememberTurn(turn);
+        const requeued = type === "foreman.message.requeued";
+        const turn = readForemanTurn(requeued ? { ...eventData, status: "queued" } : eventData);
+        if (turn) {
+          rememberTurn(turn, requeued);
+          if (requeued) {
+            setLiveReplies((current) => Object.fromEntries(Object.entries(current).filter(([id]) => id !== turn.id)));
+          } else if (turn.status === "claimed" || turn.status === "processing") {
+            try {
+              const messages = await getTalk(activeWebScope(), signal);
+              if (signal.aborted) return;
+              setTalk((current) => {
+                if (current.some(({ id }) => id === turn.messageId)) return current;
+                const source = messages.find(({ id }) => id === turn.messageId);
+                return source ? [...current, source] : current;
+              });
+            } catch { /* Bootstrap can restore the source on reconnect. */ }
+          }
+        }
         return;
       }
       if (type === "foreman.runtime.blocked" && typeof inboxId === "string") {
         const reason = typeof eventData?.reason === "string" ? eventData.reason : "可信 Foreman 运行环境不可用";
-        setForemanActivity((current) => ({ ...current, [inboxId]: reason }));
         setForemanTurns((current) => {
-          const previous = current[inboxId];
+          const previous = Object.values(current).find((turn) => turn.id === inboxId);
           return previous
-            ? { ...current, [inboxId]: { ...previous, businessStatus: "blocked_environment", businessReason: reason } }
+            ? { ...current, [previous.messageId]: { ...previous, businessStatus: "blocked_environment", businessReason: reason } }
             : current;
         });
         return;
@@ -4642,28 +4656,6 @@ export function App(): ReactElement {
             },
           }));
         }
-        setForemanActivity((current) => ({ ...current, [inboxId]: "厂长本轮处理失败" }));
-        return;
-      }
-      if (type.startsWith("foreman.session.") && typeof inboxId === "string") {
-        const toolName = typeof eventData?.toolName === "string" && eventData.toolName ? ` (${eventData.toolName})` : "";
-        const activity = type.endsWith("tool.started")
-          ? `厂长正在执行工具操作${toolName}…`
-          : type.endsWith("tool.finished")
-            ? `厂长已完成工具操作${toolName}，正在整理结果…`
-            : type.endsWith("started")
-              ? "厂长已开始处理本轮…"
-              : type.endsWith("finished")
-                ? "厂长已完成本轮处理"
-                : type.endsWith("failed")
-                  ? "厂长本轮处理失败"
-                  : "厂长正在处理…";
-        setForemanActivity((current) => ({ ...current, [inboxId]: activity }));
-        return;
-      }
-      if (type === "foreman.mailbox.op" && typeof inboxId === "string") {
-        const op = typeof eventData?.op === "string" ? eventData.op : "业务操作";
-        setForemanActivity((current) => ({ ...current, [inboxId]: `厂长已执行 ${op}` }));
         return;
       }
       if (
@@ -5009,7 +5001,6 @@ export function App(): ReactElement {
     setActiveAsset(null);
     setActiveSecret(null);
     setActiveLog(null);
-    setForemanActivity({});
   };
 
   const returnFactory = () => {
@@ -5442,9 +5433,8 @@ export function App(): ReactElement {
             open={foremanOpen}
             scopeTitle="全局工厂"
             bootstrap={bootstrap}
-            talk={[...talk, ...Object.values(liveReplies)]}
-            turns={foremanTurns}
-            activity={foremanActivity}
+            talk={scopeReady ? [...talk, ...Object.values(liveReplies)] : []}
+            turns={scopeReady ? foremanTurns : {}}
             references={references}
             onRemoveReference={handleRemoveReference}
             onClearReferences={handleClearReferences}
