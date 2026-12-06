@@ -1,29 +1,40 @@
 import { chmodSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CtlServer, type CtlRequest, type CtlResponse } from "./legacy/factoryctl";
+import { CtlServer, request as maintenanceRequest, type CtlRequest, type CtlResponse } from "./legacy/factoryctl";
 import { canonicalBytes, digestBytes } from "./legacy/foundation";
 import { foremanMailboxReceipt } from "./foreman-tool-diagnostics";
 import { parseFactoryLink } from "./factory-links";
 import { AuthoredProjectSourceError, parseWorkspaceDirectory } from "./authored-project-source";
 import { parseAuthoredMachinePublication } from "./authored-machine";
 import { parseBrowserMachinePublication } from "./browser-machine";
-import { parseDeveloperOperator } from "./operator-binding";
+import { parseDeveloperOperator, validOperatorProfileId } from "./operator-binding";
 import { parseRepositoryRegistration, type CaptureProjectSource, type CheckoutAuthoredProject, type PublishAuthoredProject, type RegisterAuthoredProject,
   type RegisterRepository, type RegisterRepositoryAsync } from "./project-registration";
 import { readBusinessGraphInputChanges } from "./business-graph-shadow";
 import { isMachineDevelopmentRead, machineDevelopmentOperations, type MachineDevelopment, type MachineWorkspace } from "./machine-development";
 import { FactoryError } from "./legacy/errors";
+import { managementCapabilities, managementCapabilityDocument } from "./management-capabilities";
+import type { OperatorFaultVerification } from "./operator-faults";
 
 export const foremanMailboxTarget = "/mao/foreman";
 
 export const foremanMachineDevelopmentContract = "使用 machine.dev.list 和 machine.dev.status 读取当前业务的 Web Machine 与待审范围。使用 machine.dev.create 把新 Machine 创建在指定 systemId 和可选 projectId 下。所有其他操作使用 systemId 和 machineId。用 machine.dev.checkout 指定 ref 和工作区子目录 workspaceDir，写入后以 machine.dev.commit 提交 workspaceDir、branch、expectedHead 与 message。空分支的 expectedHead 为 null。用 machine.dev.branch、machine.dev.history、machine.dev.diff 维护分支与历史。用 machine.dev.request 提交 scope 和 reason，用 machine.dev.decide 传 requestId、decision（approve、reject、revoke）和 reason。批准后用 machine.dev.publish 发布 commit，或用 machine.dev.rollback 传 releaseId。";
 
 const runSystemScopes = new WeakMap<Request, ReadonlySet<string>>();
+const runVerifications = new WeakMap<Request, OperatorFaultVerification>();
+export const foremanMailboxRunVerification = (request: Request) => runVerifications.get(request);
+const harnessConfigurer = new WeakMap<Request, string>();
+export const foremanMailboxHarnessConfigurer = (request: Request) => harnessConfigurer.get(request);
 const permissionGrantScopes = new WeakMap<Request, { projectId?: string }>();
-const bindingScopes = new WeakMap<Request, { projectId?: string }>();
+const bindingScopes = new WeakMap<Request, { projectId?: string; foremanProfileId?: string }>();
+const configurationTargets = new WeakMap<Request, ReadonlySet<string>>();
+export const foremanMailboxConfigurationTargets = (request: Request) => configurationTargets.get(request);
+const configurationFaultWrites = new Set(["business.bind", "business.credential.delegate", "business.credential.revoke", "platform.harness.configure"]);
 const permissionResponseScopes = new WeakMap<Request, string>();
 const browserInboxes = new WeakMap<Request,string>();
+const authenticatedOperations = new WeakMap<Request, string>();
+export const foremanMailboxOperation = (request: Request) => authenticatedOperations.get(request);
 const constitutionInboxes = new WeakMap<Request, string>();
 export const foremanMailboxConstitutionInbox = (request: Request) => constitutionInboxes.get(request);
 export const browserMailboxInbox = (request: Request) => browserInboxes.get(request);
@@ -41,7 +52,7 @@ export function foremanMailboxPermissionGrantScope(request: Request): { projectI
   return permissionGrantScopes.get(request);
 }
 
-export function foremanMailboxBindingScope(request: Request): { projectId?: string } | undefined {
+export function foremanMailboxBindingScope(request: Request): { projectId?: string; foremanProfileId?: string } | undefined {
   return bindingScopes.get(request);
 }
 
@@ -88,20 +99,22 @@ export const foremanMailboxContract = [
   "请求目录是邮箱根目录下的 requests，响应目录是邮箱根目录下的 responses。",
   "选择本轮唯一的 r- 加 32 个小写十六进制字符作为 id。先写临时文件，再原子重命名为 <id>.json。Unix 环境可将文件设为 0644；Windows 原生 Harness 不要执行 chmod，平台会校验普通文件。",
   "请求 JSON 包含 id、op 和 args。等待并读取 responses/<id>.json 的 ok、result 和 error 后再继续。",
+  "用 management.capabilities 查看当前轮的管理能力，可以按 prefix 过滤。用 management.help 查询指定 op 的身份、作用域、参数与回读方式。计划模式可以查阅目录与各项说明。",
   "business.units 使用 systemId。Operator 的 operatorBinding 提供 requestedRuntime（明确绑定）、harnessRuntime（实际选用的 Harness 或待配置的目标）、profileId、profileRole、effectiveModel、configuredRuntimes 和未匹配原因。business.graph 使用 systemId 和 graph。",
   "工厂级跨生产单元编排用 factory.links 读取可选生产单元与已有有向连线。factory.link.connect 与 factory.link.disconnect 使用 sourceSystemId 和 targetSystemId。连线提交成功后工厂画布自动显示箭头。单元内工位仍使用 business.graph。",
   "business.system.update 使用 systemId，并可设置 status 为 active、disabled 或 archived，或设置 hidden 为 true/false。disabled 生产单元不再启动新的业务运行，hidden 生产单元从工厂产线中隐藏。",
   "business.graph.release.publish 使用 systemId、releaseId 和可选 expectedInputChanges。business.graph.release.rollback 使用 systemId 和 releaseId。business.graph.release.shadow 使用 systemId 和 releaseId 运行声明的离线影子验证。",
   "普通对话可用 project.register 登记仓库，传入 repoUrl 和可选 name，用户只提供需求时，传 requirements 保存原始需求并省略 repoUrl。仓库地址必须来自用户或已登记的项目来源。提供当前轮可见的 systemId 把项目添加到该业务系统，省略时新建业务系统。响应提供 projectId 和 systemId，后续操作直接使用这些 ID。",
-  "business.bind 使用 systemId、unitId、harness 和可选 model，只修改指定工位。Harness profile 由设置按角色和运行时共享。修复缺少 profile 时，先确认用户期望的运行时和模型，再调用 platform.harness.configure。可用 platform.credential.prompt 让用户通过卡片填写凭据。",
+  "business.bind 使用 systemId、unitId、harness 和可选 profileId、model，只修改指定工位并返回前后绑定。profileId 为 null 时清除精确绑定。platform.harness.profiles 读取非机密的已配置 profile。对单一工位的调整，优先通过 platform.harness.configure 创建具名 Operator profile，再绑定该工位并用 business.units 复查。",
+  "business.credential.delegate 使用 systemId、unitId、profileId 将当前厂长在同端点的同模型调用权委派给已绑定该 profile 的工位。配置目标 profile 时，使用 platform.harness.profiles 返回的完整 endpoint、interfaceType 和 model。business.credential.revoke 使用相同参数撤销调用。两者均只作用于目标工位。",
   "在业务系统级对话中用 business.operator.create 创建独立开发 Operator，传 systemId、name、可选 requirements、harness 和 model。响应返回 unitId。已有显式编排时，用 business.graph 将该工位加入运行。独立开发 Operator 可调用有权限的 Machine，并在运行日志中交付结果。",
   "business.script.get 使用 systemId 和 unitId 读取 JavaScript Operator 脚本。business.script.update 使用 systemId、unitId 和 source 更新脚本。脚本修改只能通过厂长邮箱完成，语言固定为 JavaScript。",
   "用 business.machine.publish 发布可调用的 Bun Machine，传 systemId、projectId、sourceId、name、entrypoint，可用 usage 简述输入参数和用法。先发布目录来源，再用返回的 sourceId 登记该快照中的 TS/JS 入口。入口默认导出接收 {input,state,caller} 的函数，返回 {output,state}，省略 state 时沿用现有值。只在需要跨生产单元时传 access=factory。重新发布时传 unitId 保留 Machine 的共享数据。共享状态初始为 null，每次成功调用后保存为 JSON。",
   "使用 business.machine.browser.publish 发布网页 Machine，传 systemId、projectId、accountId、entryUrl、name，可选 usage 与 recipe。recipe 包含 steps 和 verify。可省略 recipe，由 Operator 在网页操作后提交验证通过的步骤。将 browser_account 资源绑定给新 Machine。跨生产单元时将 machine 资源绑定给调用方。business.machine.browser.rollback 使用 systemId、projectId、unitId 回退至上一个流程版本。recipe 只放可复用的业务选择器步骤；不要写验证码点击。平台遇到可见验证码或验证提示会暂停，Operator 用 machine.browser.captcha 解题后从原检查点恢复。",
   "脚本 Operator 可从 MAO_SCRIPT_INPUT_FILE 的 machines 读取本次运行同一项目的 Machine。执行真实调用时，用 stdout 输出 mao.machine_call JSONL，两条记录使用同一个 callId 与 machineId，phase 分别为 started 和 finished。可带 name、input、output 和 exitCode，失败时填 status=failed。不要把密钥写入调用记录。",
   "business.artifact 使用 projectId、kind、ref、summary 和可选的 recordType、files。files 只含文件引用。",
-  "business.conversion 使用 systemId、kind、summary 和可选 inputs、outputs。business.conversions 读取转换状态。business.runs 读取运行和 Operator 状态。business.artifacts 与 business.materials 读取业务记录。business.run 使用 systemId 和可选 inputs、mode。mode 为 debug 时只运行该生产单元，为 start 时成功后继续产线。",
-  "business.run.show 使用 systemId、runId 和可选 unitRunId，读取工位等待原因、动作请求与回执。business.action.retry 使用 systemId、runId、unitRunId、actionId，把符合条件的原厂长处理轮重新排队，再读取诊断确认进度。",
+  "business.conversion 使用 systemId、kind、summary 和可选 inputs、outputs。business.conversions 读取转换状态。business.runs 读取运行和 Operator 状态。business.artifacts 与 business.materials 读取业务记录。business.run 使用 systemId 和可选 inputs、mode。mode 为 debug 时只运行该生产单元，为 start 时成功后继续产线。处理当前 Operator 故障时，可对 debug 运行传入 verificationFor（runId、unitRunId、attempt），由业务产出验证修复结果。",
+  "business.run.show 使用 systemId、runId 和可选 unitRunId，读取工位等待原因、动作请求与回执。business.run.retry 使用 systemId、runId、unitRunId、attempt，在当前故障作用域重试原运行。business.action.retry 使用 systemId、runId、unitRunId、actionId，把符合条件的原厂长处理轮重新排队。",
   "同一轮重试业务写操作时复用原请求 id 和参数。执行另一项操作时使用新 id。",
   "business.improvements 读取产物改进请求。business.improvement.plan 使用 improvementId、decision（retry、new_run、patch_machine、patch_operator 或 combined）以及可选 targetRunId、targetKind、targetId、patchSummary、capabilities、configuration、scope、reason。",
   "business.revisions 读取 Machine 和 Operator revision。business.revision.create 创建 revision。business.controls 读取运行控制。business.control.request 创建 patch 或 restart 控制，business.control.apply 使其生效。收到 permission_request 时，从 business.run.show 读取工位、signalId、permissionRequest 和原因，由厂长按工厂策略审查。批准时调用 business.permission.grant，传 systemId、targetId（该工位的 unitId）、unitRunId、signalId、grant 和 reason，再读原运行的状态与回执。",
@@ -139,6 +152,7 @@ export type ForemanMailboxMutation = (
 ) => Promise<CtlResponse>;
 type Scope = {
   inboxId: string;
+  foremanProfileId?: string;
   systems: ReadonlySet<string>;
   projectSystem: (projectId: string) => string | undefined;
   projectId?: string;
@@ -153,13 +167,22 @@ type Scope = {
   diagnostics?: () => unknown | Promise<unknown>;
   readOnly?: boolean;
   canWrite?: () => boolean;
+  ownsClaim?: () => boolean | Promise<boolean>;
   resultRunId?: string;
+  handlingRunFault?: boolean;
+  configurationTargetIds?: ReadonlySet<string>;
+  onConfigurationChecked?: (unitId: string, readiness: Record<string, unknown>) => void | Promise<void>;
   machineDevelopment?: { service: MachineDevelopment; subjectId: string; active: () => boolean | Promise<boolean>; workspace?: MachineWorkspace };
 };
-type Operation = { method: "GET" | "POST" | "PATCH" | "PUT"; path: string; body?: Record<string, unknown> };
+type Operation = { method: "GET" | "POST" | "PATCH" | "PUT"; path: string; body?: Record<string, unknown>; preview?: boolean };
 
 const object = (value: unknown): value is Record<string, unknown> =>
   Boolean(value && typeof value === "object" && !Array.isArray(value));
+
+export function configurationFaultTargets(metadata: Record<string, unknown>): ReadonlySet<string> | undefined {
+  if (metadata.signal_kind !== "operator_configuration_fault" || !Array.isArray(metadata.configuration_targets)) return;
+  return new Set(metadata.configuration_targets.filter(object).flatMap(({ unitId }) => typeof unitId === "string" ? [unitId] : []));
+}
 const identifier = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,191}$/.test(value);
 const text = (value: unknown): value is string => typeof value === "string" && Boolean(value.trim());
 const reference = (value: unknown): value is string =>
@@ -239,18 +262,23 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
     return { method: "POST", path: "/api/v1/browser/authorizations", body: args };
   }
   if (op === "platform.settings.get") return { method: "GET", path: "/api/v1/platform/settings" };
-  if (op === "platform.settings.patch") {
-    return { method: "PATCH", path: "/api/v1/platform/settings", body: args };
+  if (op === "platform.harness.profiles") return { method: "GET", path: "/api/web/harnesses/profiles" };
+  if (op === "platform.settings.patch" || op === "platform.settings.preview") {
+    const preview = op === "platform.settings.preview";
+    return { method: "PATCH", path: "/api/v1/platform/settings" + (preview ? "?preview=1" : ""), body: args, preview };
   }
-  if (op === "platform.harness.configure") {
+  if (op === "platform.harness.configure" || op === "platform.harness.preview") {
     if ((args.role !== "foreman" && args.role !== "operator") || !text(args.runtime) || !text(args.model)) return;
+    const preview = op === "platform.harness.preview";
     return {
       method: "POST",
-      path: "/api/web/harnesses/configure",
+      path: "/api/web/harnesses/configure" + (preview ? "?preview=1" : ""), preview,
       body: {
         role: args.role,
         runtime: args.runtime,
         model: args.model,
+        ...(args.profileId !== undefined && { profile_id: args.profileId }),
+        ...(typeof args.interfaceType === "string" && { interface_type: args.interfaceType }),
         ...(typeof args.baseUrl === "string" ? { base_url: args.baseUrl } : typeof args.base_url === "string" ? { base_url: args.base_url } : {}),
         ...(typeof args.thinkingEffort === "string" ? { thinking_effort: args.thinkingEffort } : args.thinkingEffort === null || args.thinking_effort === null ? { thinking_effort: null } : typeof args.thinking_effort === "string" ? { thinking_effort: args.thinking_effort } : {}),
         ...(typeof args.context === "number" ? { context: args.context } : {}),
@@ -319,6 +347,12 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
   if (projectScopedRun && scope.projectId && scope.projectSystem(scope.projectId) !== systemId) return;
   const path = "/api/v1/business-systems/" + systemId;
   const projectScope = scope.projectId ? "?project_id=" + encodeURIComponent(scope.projectId) : "";
+  if (op === "business.run.retry") {
+    const { runId, unitRunId, attempt } = args;
+    if (!identifier(runId) || !identifier(unitRunId) || typeof attempt !== "number" || !Number.isSafeInteger(attempt) || attempt < 1) return;
+    if (scope.projectId && scope.projectSystem(scope.projectId) !== systemId) return;
+    return { method: "POST", path: path + "/runs/" + encodeURIComponent(runId) + "/fault-retry" };
+  }
   if (op === "business.operator.create") {
     if (scope.projectId || args.projectId !== undefined) return;
     const input = parseDeveloperOperator(args);
@@ -460,7 +494,8 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
   }
   switch (op) {
     case "business.units":
-      return { method: "GET", path: path + "/units" };
+      if (args.unitId !== undefined && (!identifier(args.unitId) || (scope.configurationTargetIds && !scope.configurationTargetIds.has(args.unitId)))) return;
+      return { method: "GET", path: path + "/units" + (args.unitId ? "?unit_id=" + encodeURIComponent(args.unitId) : "") };
     case "business.runs":
       return { method: "GET", path: path + "/runs" + projectScope };
     case "business.artifacts":
@@ -473,8 +508,15 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
       if (object(graph)) return { method: "POST", path: path + "/graph", body: { graph, by: "foreman" } };
       return;
     case "business.bind":
-      if (identifier(unitId) && text(harness) && (model === undefined || text(model))) {
-        return { method: "PATCH", path: path + "/units/" + encodeURIComponent(unitId) + "/binding", body: { harness_runtime: harness, model } };
+      if (identifier(unitId) && text(harness) && (model == null || text(model)) && (args.profileId == null || validOperatorProfileId(args.profileId))) {
+        return { method: "PATCH", path: path + "/units/" + encodeURIComponent(unitId) + "/binding", body: { harness_runtime: harness, model, profile_id: args.profileId } };
+      }
+      return;
+    case "business.credential.delegate":
+    case "business.credential.revoke":
+      if (identifier(unitId) && validOperatorProfileId(args.profileId)) {
+        return { method: "POST", path: `${path}/units/${encodeURIComponent(unitId)}/credential-delegations/${encodeURIComponent(args.profileId)}/${op.split(".").at(-1)}`,
+          body: {} };
       }
       return;
     case "business.conversion":
@@ -484,6 +526,10 @@ function operation(id: string, op: string, args: Record<string, unknown>, scope:
       return;
     case "business.run":
       if (references(inputs) && (args.mode === undefined || args.mode === "debug" || args.mode === "start")) {
+        const verification = args.verificationFor;
+        if (verification !== undefined && (args.mode !== "debug" || !object(verification)
+          || !identifier(verification.runId) || !identifier(verification.unitRunId)
+          || typeof verification.attempt !== "number" || !Number.isSafeInteger(verification.attempt) || verification.attempt < 1)) return;
         return {
           method: "POST",
           path: path + "/runs",
@@ -507,9 +553,10 @@ function reported(op: string, value: unknown, scope: Scope): unknown {
   const items = object(value) && Array.isArray(value.items) ? value.items : value;
   if (op === "business.units") {
     if (!Array.isArray(items)) return [];
-    return items.filter(object).filter(item => !scope.projectId || item.projectId === scope.projectId)
-      .map(({ id, kind, projectId, name, status, harnessRuntime, model, operatorBinding }) => ({
-        id, kind, projectId, name, status, harnessRuntime, model, operatorBinding: reportedOperatorBinding(operatorBinding),
+    return items.filter(object).filter(item => (!scope.projectId || item.projectId === scope.projectId)
+      && (!scope.configurationTargetIds || (typeof item.id === "string" && scope.configurationTargetIds.has(item.id))))
+      .map(({ id, kind, projectId, name, status, harnessRuntime, model, operatorBinding, operatorReadiness }) => ({
+        id, kind, projectId, name, status, harnessRuntime, model, operatorBinding: reportedOperatorBinding(operatorBinding), operatorReadiness,
       }));
   }
   if (["business.runs", "business.artifacts", "business.materials", "business.conversions", "business.improvements", "business.revisions", "business.controls"].includes(op)) {
@@ -591,7 +638,8 @@ function reported(op: string, value: unknown, scope: Scope): unknown {
   if (op === "browser.authorization.step") return { status:value.status, elements:value.elements, cardReceipt:value.cardReceipt };
   if (op === "browser.authorization.verification") return { updated:value.updated };
   if (op === "browser.authorization.start") return { id:value.id, cardId:value.cardId, status:value.status };
-  if (op === "platform.settings.get" || op === "platform.settings.patch" || op === "platform.harness.configure") {
+  if (op === "platform.settings.get" || op === "platform.settings.patch" || op === "platform.settings.preview" || op === "platform.harness.configure" || op === "platform.harness.preview" || op === "platform.harness.profiles"
+    || op === "business.credential.delegate" || op === "business.credential.revoke") {
     return value;
   }
   if (op === "business.system.update") {
@@ -615,7 +663,7 @@ function reported(op: string, value: unknown, scope: Scope): unknown {
     return { id: unit.id, status: unit.status, language: script?.language, updated_at: script?.updated_at };
   }
   if (op === "business.bind" && object(value.unit) && object(value.binding)) {
-    return { id: value.unit.id, harness: value.binding.harnessRuntime, model: value.binding.model, operatorBinding: reportedOperatorBinding(value.binding) };
+    return { id: value.unit.id, harness: value.binding.harnessRuntime, model: value.binding.model, before: reportedOperatorBinding(value.before), operatorBinding: reportedOperatorBinding(value.binding) };
   }
   if (["business.graph.release.publish", "business.graph.release.rollback", "business.graph.release.shadow"].includes(op)) {
     return {
@@ -633,8 +681,8 @@ function reported(op: string, value: unknown, scope: Scope): unknown {
 
 function reportedOperatorBinding(value: unknown) {
   if (!object(value)) return undefined;
-  const { requestedRuntime, harnessRuntime, model, effectiveModel, profileId, profileRole, reason, requiredRuntime, configuredRuntimes } = value;
-  return { requestedRuntime, harnessRuntime, model, effectiveModel, profileId, profileRole, reason, requiredRuntime, configuredRuntimes };
+  const { requestedRuntime, requestedProfileId, harnessRuntime, model, effectiveModel, profileId, profileRole, reason, requiredRuntime, configuredRuntimes } = value;
+  return { requestedRuntime, requestedProfileId, harnessRuntime, model, effectiveModel, profileId, profileRole, reason, requiredRuntime, configuredRuntimes };
 }
 
 function denied(id: string, code: string, message: string): CtlResponse {
@@ -660,15 +708,73 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
     const mutate = (request: CtlRequest, apply: (services: ForemanMailboxServices) => Promise<CtlResponse>) =>
       scope.mutate ? scope.mutate({ id: request.id, digest: digestBytes(canonicalBytes(request)) }, apply) : apply(services);
     let operationCount = 0;
-    const execute = async (command: CtlRequest): Promise<CtlResponse> => {
+    const execute = async (command: CtlRequest, recordEffect: (effect: string) => void): Promise<CtlResponse> => {
         const { id, op, args } = command;
         if (!active) return denied(id, "FOREMAN_MAILBOX_CLOSED", "厂长邮箱已关闭");
+        if (scope.ownsClaim && !await scope.ownsClaim()) return denied(id, "FOREMAN_CLAIM_LOST", "厂长轮次已结束");
+        if (op === "management.capabilities" || op === "management.help") {
+          const key = op === "management.help" ? "op" : "prefix";
+          const filter = args[key];
+          if (Object.keys(args).some((name) => name !== key) || (filter !== undefined && !identifier(filter))
+            || (key === "op" && (typeof filter !== "string" || !managementCapabilities.has(filter)))) {
+            return denied(id, "FOREMAN_OPERATION_INVALID", "请提供已登记的操作名或有效前缀");
+          }
+          const result = managementCapabilityDocument(typeof filter === "string" ? { [key]: filter } : {}, (entry) => {
+            if (!entry.execution.identities.includes("foreman")) return false;
+            if (scope.readOnly) return entry.op === "business.run.show" || entry.scope === "turn";
+            if (entry.effect === "write" && scope.canWrite?.() === false) return false;
+            if (entry.effect === "write" && scope.configurationTargetIds && !configurationFaultWrites.has(entry.op)) return false;
+            if (entry.execution.channel === "machine-development" && !scope.machineDevelopment) return false;
+            if (entry.execution.channel === "maintenance" && (!process.env.MAO_MAINTENANCE_DIR || (entry.effect === "write" && !scope.canWrite?.()))) return false;
+            if (scope.projectId && (entry.op.startsWith("maintenance.source.") || ["maintenance.releases", "maintenance.release", "maintenance.rollback"].includes(entry.op))) return false;
+            if (entry.op === "foreman.diagnostics.get") return Boolean(scope.diagnostics);
+            if (scope.projectId && ["factory.link.connect", "factory.link.disconnect", "business.operator.create"].includes(entry.op)) return false;
+            if (entry.op === "business.permission.respond") return Boolean(scope.permissionSignal);
+            if (entry.op === "project.register") return Boolean(registerRepository);
+            if (entry.op === "project.source.publish") return Boolean(scope.captureProjectSource && scope.publishAuthoredProject);
+            if (entry.op === "project.source.checkout") return Boolean(scope.checkoutAuthoredProject);
+            return true;
+          });
+          recordEffect("read");
+          return { id, ok: true, result, error: null };
+        }
         if (op === "foreman.diagnostics.get") {
           if (!scope.diagnostics || Object.keys(args).length) return denied(id, "FOREMAN_OPERATION_INVALID", "仅允许查询当前轮次的诊断结果，args 必须为空");
           const result = await scope.diagnostics();
           return result ? { id, ok: true, result, error: null } : denied(id, "FOREMAN_MAILBOX_CLOSED", "厂长邮箱已关闭");
         }
         if (scope.readOnly && op !== "business.run.show") return denied(id, "FOREMAN_MAILBOX_READ_ONLY", "运行结果通知仅允许读取当前运行状态");
+        if (scope.configurationTargetIds && managementCapabilities.get(op)?.effect !== "read") {
+          if (!configurationFaultWrites.has(op) || (op !== "platform.harness.configure" &&
+            (typeof args.unitId !== "string" || !scope.configurationTargetIds.has(args.unitId)))) {
+            return denied(id, "FOREMAN_CONFIGURATION_TASK_SCOPE", "配置故障轮只能修复指定工位的 Harness 配置");
+          }
+        }
+        if (managementCapabilities.get(op)?.execution.channel === "maintenance") {
+          const directory = process.env.MAO_MAINTENANCE_DIR;
+          if (!directory) return denied(id, "MAINTENANCE_UNCONFIGURED", "本工厂尚未登记宿主维护服务");
+          const releaseMutation = op === "maintenance.release" || op === "maintenance.rollback";
+          const sourceWorkspace = op.startsWith("maintenance.source.");
+          if (scope.projectId && (sourceWorkspace || releaseMutation || op === "maintenance.releases")) return denied(id, "FOREMAN_OPERATION_INVALID", "发布权限属于工厂维护范围");
+          const write = managementCapabilities.get(op)?.effect === "write";
+          if (write && !scope.canWrite?.()) return denied(id, "FOREMAN_PLAN_READ_ONLY", "当前轮次无维护写权限");
+          if (releaseMutation && (Object.keys(args).length !== 2 || typeof args.revision !== "string" || typeof args.expected !== "string")) {
+            return denied(id, "FOREMAN_OPERATION_INVALID", "请提供候选和当前生效的完整 Git 提交");
+          }
+          const forwarded = sourceWorkspace
+            ? op === "maintenance.source.begin"
+              ? { expected: args.expected, owner: scope.inboxId, workspace: id }
+              : op === "maintenance.source.read"
+                ? { workspace: args.workspace, path: args.path, owner: scope.inboxId }
+                : { workspace: args.workspace, expected: args.expected, message: args.message, files: args.files, owner: scope.inboxId }
+            : releaseMutation ? { revision: args.revision, expected: args.expected, requestId: id, origin: "foreman" }
+            : op === "maintenance.repair" ? { resource: args.resource, requestId: id } : {};
+          recordEffect(write ? "pending" : "read");
+          try {
+            const sent = await maintenanceRequest(op, forwarded, { ctl: directory, timeoutMs: 15000 });
+            return { ...sent, id };
+          } catch { return denied(id, "MAINTENANCE_UNAVAILABLE", "宿主维护服务未返回回执"); }
+        }
         const refusePlanWrite = () => {
           const code = "FOREMAN_PLAN_READ_ONLY";
           return denied(id, code, "计划模式只允许查询，批准计划后可执行操作");
@@ -755,21 +861,41 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
             throw error;
           }
         }
+        if (op === "business.run" && scope.handlingRunFault && (args.mode !== "debug" || !object(args.verificationFor))) {
+          return denied(id, "FAULT_VERIFICATION_REQUIRED", "请使用 business.run.retry 重试原故障，或在 debug 运行的 verificationFor 中关联原运行、工位和尝试编号");
+        }
         const request = operation(id, op, args, operations);
         if (!request) {
           return denied(id, "FOREMAN_OPERATION_INVALID", "操作参数无效，或目标不在当前轮的范围内");
         }
-        if (request.method !== "GET" && scope.canWrite?.() === false) return refusePlanWrite();
+        const read = request.method === "GET" || request.preview;
+        if (!read && scope.canWrite?.() === false) return refusePlanWrite();
+        recordEffect(read ? "read" : "written");
         const apply = async ({ fetchBusiness }: ForemanMailboxServices): Promise<CtlResponse> => {
           const businessRequest = new Request("http://localhost" + request.path, {
             method: request.method,
             ...(request.body && { headers: { "content-type": "application/json" }, body: JSON.stringify(request.body) }),
           });
           if (op.startsWith("browser.authorization.")) browserInboxes.set(businessRequest,scope.inboxId);
+          if (scope.ownsClaim && await scope.ownsClaim()) authenticatedOperations.set(businessRequest, op);
+          else if (scope.ownsClaim) return denied(id, "FOREMAN_CLAIM_LOST", "厂长轮次已结束");
           if (op === "platform.constitution.propose" || op === "platform.constitution.draft.save") constitutionInboxes.set(businessRequest, scope.inboxId);
-          if (op === "business.run") runSystemScopes.set(businessRequest, new Set(scope.projectId ? [] : systems));
+          if (op === "platform.harness.configure" && scope.foremanProfileId) harnessConfigurer.set(businessRequest, scope.foremanProfileId);
+          if (op === "business.run") {
+            runSystemScopes.set(businessRequest, new Set(scope.projectId ? [] : systems));
+            const verification = args.verificationFor as Omit<OperatorFaultVerification, "inboxId"> | undefined;
+            if (verification) runVerifications.set(businessRequest, { ...verification, inboxId: scope.inboxId });
+          }
+          if (op === "business.run.retry") {
+            const { runId, unitRunId, attempt } = args as unknown as Omit<OperatorFaultVerification, "inboxId">;
+            runSystemScopes.set(businessRequest, new Set(scope.projectId ? [] : systems));
+            runVerifications.set(businessRequest, { runId, unitRunId, attempt, inboxId: scope.inboxId });
+          }
           if (op === "business.permission.grant") permissionGrantScopes.set(businessRequest, { projectId: scope.projectId });
-          if (op === "business.bind") bindingScopes.set(businessRequest, { projectId: scope.projectId });
+          if (op === "business.bind" || op.startsWith("business.credential.")) bindingScopes.set(businessRequest, { projectId: scope.projectId, foremanProfileId: scope.foremanProfileId });
+          if (scope.configurationTargetIds && (op === "platform.harness.configure" || op === "platform.harness.preview")) {
+            configurationTargets.set(businessRequest, scope.configurationTargetIds);
+          }
           if (op === "business.permission.respond") permissionResponseScopes.set(businessRequest, scope.inboxId);
           if (op === "factory.resources" || op === "project.secret.request" || op.startsWith("business.resource.")) resourceScopes.set(businessRequest, { inboxId: scope.inboxId, projectScope: scope.projectId });
           const response = await fetchBusiness(businessRequest);
@@ -793,18 +919,29 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
             } catch { /* Preserve the stable status-only error when the response is not JSON. */ }
             return denied(id, "FOREMAN_OPERATION_FAILED", `业务操作失败（HTTP ${response.status}）${detail ? `：${detail}` : ""}`);
           }
-          return { id, ok: true, result: reported(op, await response.json(), operations), error: null };
+          const result = reported(op, await response.json(), operations);
+          if (op === "business.units" && typeof args.unitId === "string" && scope.configurationTargetIds?.has(args.unitId) && Array.isArray(result)) {
+            const readiness = result.find((unit) => unit?.id === args.unitId)?.operatorReadiness;
+            if (object(readiness)) await scope.onConfigurationChecked?.(args.unitId, readiness);
+          }
+          return { id, ok: true, result, error: null };
         };
-        if (request.method === "GET") return apply(services);
+        if (read) return apply(services);
         const reply = await mutate(command, apply);
         if (reply.ok) operationCount++;
         return reply;
     };
     const server = new CtlServer(root, {
       async handle(command) {
-        const reply = await execute(command);
+        let effect: string | undefined;
+        const reply = await execute(command, value => { effect = value; });
+        if (reply.ok && effect === "written" && object(reply.result)) {
+          const binding = reply.result.operatorBinding;
+          if (object(binding) && binding.reason) effect = "blocked";
+          else if (["queued", "needs_human", "pending_review", "waiting_resources"].includes(String(reply.result.status ?? reply.result.state))) effect = "pending";
+        }
         if (command.op !== "foreman.diagnostics.get") {
-          await scope.onOperation?.({ inboxId: scope.inboxId, ...foremanMailboxReceipt({ op: command.op, ok: reply.ok, code: reply.error?.code }) });
+          await scope.onOperation?.({ inboxId: scope.inboxId, ...foremanMailboxReceipt({ op: command.op, ok: reply.ok, code: reply.error?.code, effect }) });
         }
         return reply;
       },

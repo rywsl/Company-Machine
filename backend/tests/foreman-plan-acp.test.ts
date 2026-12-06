@@ -6,6 +6,7 @@ import type { AcpSpawn } from "../src/acp";
 import { createAsyncApp } from "../src/async-server";
 import { foremanPlanMarkdown } from "../src/foreman-plan-markdown";
 import type { ForemanPlan } from "../src/foreman-plans";
+import type { OfficialSpawn } from "../src/harness";
 
 async function until<T>(check: () => Promise<T | undefined>): Promise<T> {
   const deadline = performance.now() + 10_000;
@@ -182,6 +183,66 @@ for (const withdrawFirst of [false, true]) test(withdrawFirst
       expect(reply.proposals.map(({ body, complete }) => ({ body, complete }))).toEqual([{ body: planBody, complete: true }]);
       expect(replies[0]).not.toContain(withdrawnBody);
     }
+  } finally {
+    await app.shutdown();
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("trusted container Codex CLI drafts a read-only plan and resumes its thread after approval", { timeout: 30_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-foreman-plan-cli-"));
+  const sessionId = "1d5a8ffa-5d32-42fd-8123-c07d5e965b8c";
+  const planBody = "# Verify the existing system\n\n1. Record the conversion.";
+  const calls: string[][] = [];
+  let systemId = "";
+  let denied: unknown;
+  const spawn: OfficialSpawn = async (argv, { foremanMailbox, foremanWorkspaceReadOnly }) => {
+    calls.push(argv);
+    if (!foremanMailbox) throw new Error("Missing fixture mailbox");
+    const planning = calls.length === 1;
+    expect(Boolean(foremanWorkspaceReadOnly)).toBe(planning);
+    const receipt = await conversion(foremanMailbox, calls.length, systemId);
+    if (planning) denied = receipt;
+    else expect(receipt).toMatchObject({ ok: true });
+    const body = planning ? "<proposed_plan>\n" + planBody + "\n</proposed_plan>" : "Conversion recorded.";
+    const output = [
+      { type: "thread.started", thread_id: sessionId },
+      { type: "item.completed", item: { type: "agent_message", text: body } },
+      { type: "turn.completed" },
+    ].map(item => JSON.stringify(item) + "\n").join("");
+    const stdout = new ReadableStream<Uint8Array>({ start(controller) {
+      controller.enqueue(new TextEncoder().encode(output));
+      if (!planning) controller.close();
+    } });
+    return { stdout, exited: planning ? new Promise<number>(() => {}) : Promise.resolve(0), kill() {} };
+  };
+  const app = createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" },
+    ensureRuntime: async () => {}, spawn });
+  const request = (path: string, method = "GET", body?: object) => app.fetch(new Request("http://localhost" + path, {
+    method, ...(body && { body: JSON.stringify(body), headers: { "content-type": "application/json" } }),
+  }));
+  try {
+    const store = await app.store;
+    systemId = (await store.createBusinessSystem({ name: "CLI approval test" })).id;
+    await store.saveHarnessProfile({ runtime: "codex", role: "foreman", model: "fixture", execution_mode: "trusted_container",
+      image: "fixture/foreman@sha256:" + "e".repeat(64) });
+    expect((await request("/api/async/foreman/plan-mode", "PATCH", { enabled: true })).status).toBe(200);
+    const started = await request("/api/web/talk", "POST", { text: "Plan one conversion", business_system_id: systemId });
+    expect(started.status).toBe(202);
+    const { foremanTurn: { id } } = await started.json() as { foremanTurn: { id: string } };
+    const plan = await until(async () => (await store.getForemanMessage(id))?.status === "done" ? store.getForemanPlan(id) : undefined);
+    expect(plan).toMatchObject({ status: "ready", body: planBody, nativeReview: false });
+    expect(denied).toMatchObject({ ok: false, error: { code: "FOREMAN_PLAN_READ_ONLY" } });
+    expect(await store.listBusinessConversions(systemId)).toHaveLength(0);
+    expect(calls[0]).toContain('sandbox_mode="workspace-write"');
+    const accepted = await request("/api/async/foreman/inbox/" + id + "/plan/execute", "POST", { version: plan.version });
+    expect(accepted.status).toBe(200);
+    await until(async () => (await store.listBusinessConversions(systemId)).length === 1 ? true : undefined);
+    expect(calls).toHaveLength(2);
+    expect(calls[1].slice(0, 3)).toEqual(["codex", "exec", "resume"]);
+    expect(calls[1]).toContain("--dangerously-bypass-approvals-and-sandbox");
+    expect(calls[1]).toContain(sessionId);
+    expect(calls[1].at(-1)).toContain(planBody);
   } finally {
     await app.shutdown();
     rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });

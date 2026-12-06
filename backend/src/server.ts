@@ -1,3 +1,7 @@
+import { readDispatchEvidence } from "./operator-dispatch-evidence";
+import { foremanMailboxOperation } from "./foreman-mailbox";
+import { foremanMailboxConfigurationTargets } from "./foreman-mailbox";
+import { configurationTaskAllowsProfile } from "./operator-binding";
 import { isExceptionEvent, isWebLogCategory, webLogCategoryMatches, type WebLogCategory } from "./web-log-category";
 import { thinkingCapabilities } from "./thinking-capabilities";
 import { pendingActions as selectPendingActions, secretRequestState } from "./pending-actions";
@@ -36,6 +40,8 @@ import { resolveStorageProviderConfig } from "./providers";
 import { ForemanCoordinator } from "./foreman";
 import { foremanActionContext } from "./foreman-action-context";
 import { foremanMailboxBindingScope, foremanMailboxPermissionGrantScope, foremanMailboxPermissionResponseInbox, foremanMailboxResourceScope, foremanMailboxRunSystems, foremanPermissionGrantSignalQuery, foremanPermissionGrantUnitRunQuery, permissionGrantTargetMatches } from "./foreman-mailbox";
+import { foremanMailboxHarnessConfigurer, foremanMailboxRunVerification } from "./foreman-mailbox";
+import { operatorFaultVerificationUnavailable } from "./operator-faults";
 import { businessResourceRoutes, recoverBusinessResourceWaits } from "./business-resource-grants";
 import { factoryTargetUnavailable, type FactoryRunContinuation } from "./factory-run";
 import { prepareProjectSources, type PrepareProjectSources } from "./project-source-mounts";
@@ -44,9 +50,11 @@ import { createMaterialFileStage } from "./material-files";
 import type { RegisterRepository } from "./project-registration";
 import { authoredProjectSourceFormat, authoredProjectSourceReceipt, captureAuthoredProjectSource, checkoutAuthoredProjectSource, type AuthoredProjectSnapshot } from "./authored-project-source";
 import { foremanCredentialAsync } from "./foreman-credentials";
-import { verifyHarness } from "./harness-verification";
+import { activeForemanProfileKey, verifyHarness } from "./harness-verification";
 import { OperatorCoordinator, projectCredentialName, type OperatorCoordinatorOptions } from "./operator";
-import { operatorBindingView, operatorContainerNetwork, parseDeveloperOperator, parseOperatorBinding, resolveOperatorBinding } from "./operator-binding";
+import { harnessConfigurationProfileId, harnessProfileDirectory, operatorBindingRequestFailure, operatorBindingView, operatorConfigurationImpact, operatorConfigurationState, operatorConfigurationTasks, operatorContainerNetwork, operatorProfileImpact, parseDeveloperOperator, parseOperatorBinding, resolveOperatorBinding } from "./operator-binding";
+import { modelCredentialEndpoint, operatorCredentialChange, operatorCredentialKey } from "./operator-credential-delegation";
+import { managementCapabilities, managementCapabilityDocument } from "./management-capabilities";
 import { foremanContainerNetwork, harnessControlPlaneRoot, harnessEndpointEnv, harnessCatalog, officialHarness, resolveOfficialHarness, supportsContainerMounts, type OfficialSpawn } from "./harness";
 import type { AcpSpawn } from "./acp";
 import { ensureHarnessAdapter } from "./harness-adapters";
@@ -66,12 +74,13 @@ import { IngressService } from "./ingress";
 import { DeliveryWebhookManager, DELIVERY_EVENT_TYPES, type DeliveryAuthKind, type DeliveryEventType } from "./delivery-webhooks";
 import { foremanUnavailableGraceSeconds, validateHumanActionAnswer } from "./human-action-cards";
 import { runProjectSecretValidator } from "./secret-validator";
+import { releaseHealth } from "./factory-releases";
 import { parseFactoryInputRefs, parseRawInputRefs, publicFactoryInputCandidates, rawInputInvalid, rawInputUnavailable, upstreamInputInvalid, upstreamInputUnavailable } from "./factory-run-inputs";
 import { ownedProjectSecretRef, replaceProjectSecret } from "./project-secret-update";
 import { defaultPlatformSettings, getActivePlatformSettings, mergePlatformSettings, setActivePlatformSettingsOverride, stripRemovedPlatformSettings, validatePlatformSettingsPatch, type PlatformSettingsPatch } from "./platform-settings";
-import { evaluateMrlSandbox, writeConstitutionFile } from "./mrl-governance-api";
+import { evaluateMrlSandbox } from "./mrl-governance-api";
 import { buildConstitutionDraft } from "./constitution-draft";
-import { constitutionActiveKey, constitutionDraftKey, constitutionLegacyKey, constitutionDraftUpdate, constitutionProposal, constitutionProposalOrigin, constitutionSignoff, constitutionView } from "./constitution-governance";
+import { authenticatedConstitutionAdministrator, constitutionActiveKey, constitutionDraftKey, constitutionLegacyKey, constitutionDraftUpdate, constitutionProposal, constitutionProposalOrigin, constitutionSignoff, constitutionView } from "./constitution-governance";
 import { foremanMailboxConstitutionInbox } from "./foreman-mailbox";
 import { buildWebMentionTree } from "./web-mentions";
 import { foremanTimelinePageSize, foremanTimelineQuery, projectForemanTimeline, readForemanTimelineQuery, type ForemanTimelineRow } from "./foreman-timeline";
@@ -535,7 +544,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (!stopped) recoverQueuedWork();
     }, delay);
   };
-  const prepareHarnessImage = async (profile: HarnessProfile, signal?: AbortSignal): Promise<HarnessProfile | undefined> => {
+  const prepareHarnessImage = async (profile: HarnessProfile, signal?: AbortSignal, candidate = false): Promise<HarnessProfile | undefined> => {
     const managed = isManagedHarnessImageProfile(profile);
     if (!managed && !isManagedHarnessImageReference(profile.image)) return profile;
     const definition = resolveOfficialHarness(profile.runtime);
@@ -553,6 +562,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         return;
       }
       if (!image) throw new Error("正在准备 Harness 容器镜像");
+      if (candidate) return { ...profile, image };
       const current = store.listHarnessProfiles().find(({ id }) => id === profile.id);
       if (!managed) {
         if (image === profile.image && current?.image === image && current.imageOrigin === profile.imageOrigin
@@ -1034,7 +1044,12 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       events.publish("artifact.created", artifact);
       return [artifact.ref];
     },
-    onProgress: dispatchOperatorRun,
+    onProgress: (runId, unitRunId) => {
+      const unit = store.getUnitRun(runId, unitRunId);
+      const inboxId = unit && store.pendingUnitFaultInbox(unitRunId, unit.attempt);
+      if (inboxId && hasForeman()) runInBackground(foreman.dispatch(inboxId));
+      dispatchOperatorRun(runId);
+    },
   });
   const dispatchSourceMachine = (runId: string, unitRunId: string, recovering = false): Promise<void> => machineExecutor.dispatch(runId, unitRunId, recovering);
   const activeFactoryContinuations = new Map<string, Promise<void>>();
@@ -1097,6 +1112,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     store.expireHumanActionCards(store.timestamp());
     store.recoverAppliedForemanActions();
     store.recoverOperatorNetworkWaits();
+    for (const event of store.recoverOperatorFaults()) events.notifyCommitted(event);
     store.reconcileCapabilityResolutionCards();
     if (hasForeman()) {
       for (const id of store.listQueuedForemanMessageIds()) runInBackground(foreman.dispatch(id));
@@ -1121,7 +1137,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     const browserMachinePath = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/machines\/browser(?:\/([^/]+)\/rollback)?$/);
     const developerOperatorPath = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/operators\/developer$/);
     const trustedMailbox = foremanMailboxRequests.has(request)
-      && (browserMailboxInbox(request) || factoryLinksPath || authoredMachinePath || browserMachinePath || developerOperatorPath || foremanMailboxRunSystems(request) !== undefined || foremanMailboxPermissionGrantScope(request) !== undefined
+      && (foremanMailboxOperation(request) || browserMailboxInbox(request) || factoryLinksPath || authoredMachinePath || browserMachinePath || developerOperatorPath || foremanMailboxRunSystems(request) !== undefined || foremanMailboxPermissionGrantScope(request) !== undefined
         || foremanMailboxPermissionResponseInbox(request) !== undefined || foremanMailboxResourceScope(request) !== undefined
         || foremanMailboxConstitutionInbox(request) !== undefined);
     const principal: AuthPrincipal | undefined = trustedMailbox ? { role: "admin", scoped: false } : authenticateRequest(request);
@@ -1206,7 +1222,10 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         return response(body, status);
       }
     }
-    if (url.pathname === "/healthz" && request.method === "GET") return response({ ok: true, service: "mao-control-plane" });
+    if (url.pathname === "/healthz" && request.method === "GET") {
+      const health = releaseHealth();
+      return response(health, health.ok ? 200 : 503);
+    }
     if (url.pathname === "/readyz" && request.method === "GET") {
       try {
         store.db.query("SELECT 1").get();
@@ -1727,11 +1746,31 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     if (unitsMatch && request.method === "GET") {
       if (!store.getBusinessSystem(unitsMatch[1])) return response({ error: "business system was not found" }, 404);
       const profiles = store.listHarnessProfiles();
-      return response(store.listBusinessUnits(unitsMatch[1]).map(unit => ({
-        ...publicUnit(unit), ...(unit.kind === "operator" && { operatorBinding: operatorBindingView(unit, profiles) }),
+      const selectedId = url.searchParams.get("unit_id");
+      return response(store.listBusinessUnits(decodeURIComponent(unitsMatch[1])).filter(({ id }) => !selectedId || selectedId === id).map(unit => ({
+        ...publicUnit(unit), ...(unit.kind === "operator" && { operatorBinding: operatorBindingView(unit, profiles),
+          operatorReadiness: operatorConfigurationState(unit, profiles, getActivePlatformSettings().acp.enabled) }),
       })));
     }
     const bindingMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/units\/([^/]+)\/binding$/);
+    const delegationMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/units\/([^/]+)\/credential-delegations\/([^/]+)\/(delegate|revoke)$/);
+    if (delegationMatch && request.method === "POST") {
+      const scope = foremanMailboxBindingScope(request);
+      if (trustedMailbox ? !scope?.foremanProfileId : principal?.role !== "admin") return response({ code: "FORBIDDEN_ROLE" }, 403);
+      const [systemId, unitId, profileId] = delegationMatch.slice(1, 4).map(decodeURIComponent);
+      const unit = store.getBusinessUnit(unitId);
+      if (!unit || unit.kind !== "operator" || unit.businessSystemId !== systemId) return response({ code: "OPERATOR_NOT_FOUND" }, 404);
+      if (scope?.projectId && scope.projectId !== unit.projectId) return response({ code: "FORBIDDEN_SCOPE" }, 403);
+      const body = await readJson(request);
+      const sourceProfileId = scope?.foremanProfileId ?? (typeof body.source_profile_id === "string" ? body.source_profile_id : undefined);
+      const key = operatorCredentialKey(profileId);
+      const result = await operatorCredentialChange({ unit, profileId, sourceProfileId, action: delegationMatch[4],
+        read: async () => store.getPlatformRecord(key)?.value, write: async (grant) => store.setPlatformRecord(key, grant),
+        profiles: async () => store.listHarnessProfiles(), sourceConfigured: async (id) => Boolean(store.listHarnessProfiles().find((profile) => profile.id === id)?.secretRef) });
+      if ("error" in result) return response({ code: result.error, error: "凭据委派未更改" }, 409);
+      events.publish(`business-unit.credential.${result.grant.status}`, result.grant);
+      return response(result.grant);
+    }
     if (bindingMatch && request.method === "PATCH") {
       if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以绑定 Operator" }, 403);
       const input = parseOperatorBinding(await readJson(request));
@@ -1746,11 +1785,17 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (mailboxProject && store.getBusinessUnit(unitId)?.projectId !== mailboxProject) {
         return response({ code: "FORBIDDEN_SCOPE", message: "当前厂长轮次没有该工位的项目权限" }, 403);
       }
+      const unit = store.getBusinessUnit(unitId);
+      if (!unit || unit.businessSystemId !== systemId || unit.kind !== "operator") return response({ error: "找不到此业务系统的 Operator" }, 404);
+      const profiles = store.listHarnessProfiles();
+      const failure = operatorBindingRequestFailure(unit, input, profiles);
+      if (failure) return response({ code: failure, error: "具名 Operator profile 与工位绑定不匹配" }, 409);
       const updated = store.updateOperatorBinding(systemId, unitId, input);
       if (!updated) return response({ error: "找不到此业务系统的 Operator" }, 404);
-      const binding = operatorBindingView(updated, store.listHarnessProfiles());
-      events.publish("business-unit.binding.changed", { unitId, binding });
-      return response({ unit: publicUnit(updated), binding });
+      const binding = operatorBindingView(updated, profiles);
+      const before = operatorBindingView(unit, profiles);
+      events.publish("business-unit.binding.changed", { unitId, before, binding });
+      return response({ unit: publicUnit(updated), before, binding });
     }
     if (developerOperatorPath && request.method === "POST") {
       if (!trustedMailbox) return response({ code: "FORBIDDEN_ROLE", message: "请通过厂长邮箱创建独立开发 Operator" }, 403);
@@ -1897,11 +1942,15 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       let run;
       try {
         run = store.createBusinessRun(systemId, typeof body.trigger === "string" ? body.trigger : "manual", metadata, materialInputs, dispatch, { externalId, idempotencyKey },
-          mode ? { mode, canStartTarget } : undefined, { parameters: body.parameters, rawInputs: rawRefs, upstream: { refs: upstreamRefs,
+          mode ? { mode, canStartTarget } : undefined, { parameters: body.parameters, rawInputs: rawRefs,
+            verificationFor: foremanMailboxRunVerification(request), upstream: { refs: upstreamRefs,
             canRead: (sourceId, projectId) => canReadUpstream(sourceId, projectId) && (!mailboxSystems || mailboxSystems.has(sourceId)),
           } });
       } catch (error) {
         if (error instanceof BusinessRunParameterError) return response(error.toJSON(), 400);
+        if (error instanceof Error && error.message === operatorFaultVerificationUnavailable) {
+          return response({ code: operatorFaultVerificationUnavailable, message: "当前厂长轮次无法验证这个 Operator 故障" }, 409);
+        }
         if (error instanceof Error && error.message === upstreamInputUnavailable.code) return response(upstreamInputUnavailable, 409);
         if (error instanceof Error && error.message === rawInputUnavailable.code) return response(rawInputUnavailable, 409);
         if (error instanceof Error && error.message === "FACTORY_LINE_SCOPE_REQUIRED") {
@@ -1940,7 +1989,19 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       }
       const waits = foremanActionContext(store.db, { systemId, runId: run.id, projectId: projectId ?? undefined, unitRunIds: selected ? [selected.id] : undefined, limit: 32 });
       const byUnit = new Map(waits.map((wait) => [wait.unitRunId, wait]));
-      return response({ id: run.id, status: run.status, trigger: run.trigger, units: units.map(({ id, unitId, status }) => ({ id, unitId, status, wait: byUnit.get(id) })) });
+      const evidence = await readDispatchEvidence(store.db, run.id, units.map(unit => unit.id));
+      return response({ id: run.id, status: run.status, trigger: run.trigger, units: units.map(({ id, unitId, status, error, attempt }) => ({
+          id, unitId, status, error, attempt, wait: byUnit.get(id), dispatchHistory: evidence.get(id) ?? [],
+        })) });
+    }
+    const faultRetry = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/runs\/([^/]+)\/fault-retry$/);
+    if (faultRetry && request.method === "POST") {
+      const source = foremanMailboxRunVerification(request);
+      const [systemId, runId] = faultRetry.slice(1).map(decodeURIComponent);
+      const run = source?.runId === runId ? store.retryUnitFault(systemId, source) : undefined;
+      if (!run) return response({ code: operatorFaultVerificationUnavailable, message: "当前厂长轮次无法重试这个执行故障" }, 409);
+      dispatchOperatorRun(runId);
+      return response({ id: run.id, status: run.status }, 202);
     }
     const actionRetry = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/runs\/([^/]+)\/unit-runs\/([^/]+)\/actions\/([^/]+)\/retry$/);
     if (actionRetry && request.method === "POST") {
@@ -2327,7 +2388,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const action = humanActionPath[2];
       const input = await readJson(request);
       const constitutionCard = card.kind === "constitution_proposal";
-      if (constitutionCard && (principal?.role !== "admin" || foremanMailboxRequests.has(request))) {
+      if (constitutionCard && (principal?.role !== "admin" || !authenticatedConstitutionAdministrator(request) || foremanMailboxRequests.has(request))) {
         return response({ code: "CONSTITUTION_HUMAN_REQUIRED" }, 403);
       }
       const by = constitutionCard ? managementActor(request, "admin") : typeof input.by === "string" && input.by.trim() ? input.by.trim() : "human";
@@ -2356,22 +2417,19 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
             const result = store.db.transaction(() => {
               const currentCard = store.listHumanActionCards(500).find(item => item.id === card.id);
               if (!currentCard) throw new FactoryError("CONSTITUTION_SIGNOFF_INVALID", "签批卡已失效");
-              const stored = store.getPlatformRecord(constitutionActiveKey);
-              const current = constitutionView(storageRoot, stored);
-              const decision = constitutionSignoff(currentCard, token, input.answer, by, store.timestamp(), current.digest);
+              const decision = constitutionSignoff(currentCard, token, input.answer, by, store.timestamp());
               if (decision.replay) return { card: currentCard, events: [] };
               const answered = decision.answer.action === "defer" ? store.deferHumanActionCard(card.id, token, by)
                 : store.answerHumanActionCard(card.id, token, decision.answer, by);
               if (!answered) throw new FactoryError("CONSTITUTION_SIGNOFF_INVALID", "签批卡已失效");
               const changes = [store.appendEvent("human-action.updated", { id: card.id, kind: card.kind, status: answered.status })];
-              if (decision.active) {
-                if (stored?.value.draft !== undefined) store.setPlatformRecord(constitutionLegacyKey, stored);
-                store.setPlatformRecord(constitutionActiveKey, decision.active);
-                changes.push(store.appendEvent("constitution.updated", { id: card.id, by, digest: decision.active.digest, rules: decision.check!.rules, limits: decision.check!.limits }));
+              if (decision.revision) {
+                const legacy = store.getPlatformRecord(constitutionActiveKey);
+                if (legacy && !store.getPlatformRecord(constitutionLegacyKey)) store.setPlatformRecord(constitutionLegacyKey, legacy);
+                changes.push(store.appendEvent("constitution.updated", { id: card.id, by, digest: decision.revision.digest, version: decision.revision.version, rules: decision.check!.rules, limits: decision.check!.limits }));
               } else if (decision.answer.action === "reject") changes.push(store.appendEvent("constitution.proposal.rejected", { id: card.id, by }));
-              return { card: answered, events: changes, active: decision.active };
+              return { card: answered, events: changes };
             }).immediate();
-            if (result.active) try { writeConstitutionFile(storageRoot, result.active.source); } catch { /* Database is authoritative. */ }
             for (const event of result.events) events.notifyCommitted(event);
             return response(result.card);
           } catch (error) {
@@ -2761,7 +2819,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       return response(await constitutionProjection(storageRoot, store));
     }
     const constitutionInbox = foremanMailboxConstitutionInbox(request);
-    const constitutionHuman = principal?.role === "admin" && !foremanMailboxRequests.has(request) ? managementActor(request, "admin") : undefined;
+    const constitutionHuman = principal?.role === "admin" && authenticatedConstitutionAdministrator(request) && !foremanMailboxRequests.has(request) ? managementActor(request, "admin") : undefined;
     if (url.pathname === "/api/v1/constitution" && request.method === "GET") {
       return response(constitutionView(storageRoot, store.getPlatformRecord(constitutionActiveKey), store.getPlatformRecord(constitutionDraftKey)));
     }
@@ -2773,18 +2831,15 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
           const legacy = store.getPlatformRecord(constitutionActiveKey);
           const previous = store.getPlatformRecord(constitutionDraftKey);
           const current = constitutionView(storageRoot, legacy, previous);
-          const draftInput = constitutionInbox ? constitutionDraftUpdate(previous?.value, constitutionInbox, input, current.digest) : input;
+          const draftInput = constitutionInbox ? constitutionDraftUpdate(previous?.value, constitutionInbox, input, current) : input;
           const built = buildConstitutionDraft(draftInput, current.source, store.timestamp());
           if (!built.draft) return { check: built.check, error: built.error };
-          if (legacy?.value.draft !== undefined) {
-            store.setPlatformRecord(constitutionLegacyKey, legacy);
-            store.setPlatformRecord(constitutionActiveKey, { source: current.source, digest: current.digest, migrated: true });
-          }
+          if (legacy && !store.getPlatformRecord(constitutionLegacyKey)) store.setPlatformRecord(constitutionLegacyKey, legacy);
           const queued = constitutionHuman && built.draft.status === "pending_review" ? store.enqueueForemanTalk({
             body: '请处理新的宪法自然语言草案。用 platform.constitution.draft.save 编译校验，再提交签批卡。\n' + built.draft.naturalText,
             metadata: { constitution_draft: true },
           }) : undefined;
-          const saved = store.setPlatformRecord(constitutionDraftKey, { draft: built.draft, baseDigest: current.digest,
+          const saved = store.setPlatformRecord(constitutionDraftKey, { draft: built.draft, baseDigest: current.digest, baseVersion: current.version,
             initiator: constitutionHuman ?? previous?.value.initiator, inboxId: constitutionInbox ?? queued?.envelope.id });
           const event = store.appendEvent("constitution.draft.updated", { digest: built.draft.compiledDigest, status: built.draft.status,
             by: constitutionHuman ?? "foreman", ...(constitutionInbox && { inboxId: constitutionInbox }) });
@@ -2810,7 +2865,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const summary = typeof input.summary === "string" && input.summary.trim() ? redactText(input.summary.trim()).slice(0, 300) : "宪法 MRL 修订草案";
       try {
         const current = constitutionView(storageRoot, store.getPlatformRecord(constitutionActiveKey));
-        const initiator = constitutionInbox ? constitutionProposalOrigin(store.getPlatformRecord(constitutionDraftKey)?.value, constitutionInbox, source, current.digest) : constitutionHuman!;
+        const initiator = constitutionInbox ? constitutionProposalOrigin(store.getPlatformRecord(constitutionDraftKey)?.value, constitutionInbox, source, current) : constitutionHuman!;
         const proposed = constitutionProposal(source, summary, current, initiator, constitutionInbox, store.uuid());
         if (!proposed.card) return response({ code: "CONSTITUTION_MRL_INVALID", diagnostics: proposed.check.diagnostics }, 422);
         const card = store.createHumanActionCard(proposed.card);
@@ -2869,19 +2924,30 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
           changesets: { ...(existing.autonomy?.changesets ?? {}), ...(validatedPatch.autonomy?.changesets ?? {}) },
         },
       };
-      store.db.transaction(() => {
+      const adaptersBefore = mergePlatformSettings(defaultPlatformSettings(), existing).acp.enabled;
+      const adaptersAfter = mergePlatformSettings(defaultPlatformSettings(), mergedPatch).acp.enabled;
+      const profiles = store.listHarnessProfiles();
+      const units = store.listBusinessSystems().flatMap(({ id, status }) => status === "active" ? store.listBusinessUnits(id) : []);
+      const affectedUnits = operatorConfigurationImpact(units, profiles, profiles, adaptersBefore, adaptersAfter);
+      if (url.searchParams.get("preview") === "1") return response({ preview: true, affectedUnits });
+      const tasks = store.db.transaction(() => {
         for (const [id, scope] of Object.entries(validatedPatch.acp?.scope ?? {})) {
           const mode = scope === "local" ? "native_host" : "trusted_container";
           store.db.query("UPDATE harness_profiles SET network=CASE WHEN ?='native_host' THEN NULL WHEN role='foreman' OR execution_mode='native_host' THEN 'bridge' ELSE COALESCE(network,'bridge') END, execution_mode=?, image=NULL, image_origin=CASE WHEN ?='native_host' THEN NULL ELSE 'managed' END WHERE runtime=? AND (execution_mode IS NULL OR execution_mode<>? OR (?='native_host' AND image IS NOT NULL))")
             .run(mode, mode, mode, id, mode, mode);
         }
         store.setPlatformRecord("platform_settings", mergedPatch as unknown as Record<string, unknown>);
-      })();
+        return store.enqueueOperatorConfigurationTasks(operatorConfigurationTasks(affectedUnits));
+      }).immediate();
       const next = readPlatformSettings();
       refreshRuntimeFromSettings();
       runtimeCache = undefined;
       events.publish("platform.settings.updated", { updatedAt: next.updatedAt });
-      return response(next);
+      for (const task of tasks) {
+        for (const event of task.events) events.notifyCommitted(event);
+        dispatchForemanIfConfigured(task.envelope.id);
+      }
+      return response({ ...next, affectedUnits, faultInboxIds: tasks.map(({ envelope }) => envelope.id) });
     }
     if (url.pathname === "/api/v1/foreman/sessions/reset" && request.method === "POST") {
       if (principal?.scoped && principal.role !== "admin") return response({ code: "FORBIDDEN_ROLE", message: "只有管理员可以重置厂长会话游标" }, 403);
@@ -2995,6 +3061,16 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       events.publish("constitution.requested", { id: card.id, correlationId: card.correlationId, option, status: card.status });
       return response(card, 201);
     }
+    if (url.pathname === "/api/web/management/capabilities" && request.method === "GET") {
+      if (!trustedMailbox && principal?.role !== "admin" && principal?.role !== "foreman") return response({ code: "FORBIDDEN_ROLE" }, 403);
+      const op = url.searchParams.get("op") ?? undefined;
+      if (op !== undefined && !managementCapabilities.has(op)) return response({ code: "MANAGEMENT_OPERATION_NOT_FOUND" }, 404);
+      return response(managementCapabilityDocument({ op, prefix: url.searchParams.get("prefix") ?? undefined }));
+    }
+    if (url.pathname === "/api/web/harnesses/profiles" && request.method === "GET") {
+      if (!trustedMailbox && principal?.role !== "admin") return response({ code: "FORBIDDEN_ROLE" }, 403);
+      return response({ items: harnessProfileDirectory(store.listHarnessProfiles()) });
+    }
     if (url.pathname === "/api/web/harnesses" && request.method === "GET") {
       if (principal?.scoped && principal.role !== "admin") return response({ code: "FORBIDDEN_ROLE", message: "只有管理员凭据可以读取全局 Harness 配置" }, 403);
       const profiles = store.listHarnessProfiles();
@@ -3011,9 +3087,11 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const baseUrl = typeof input.base_url === "string" ? input.base_url.trim() : "";
       const profileId = typeof input.api_key_profile_id === "string" ? input.api_key_profile_id.trim() : "";
       const profile = profileId ? store.listHarnessProfiles().find((item) => item.id === profileId) : undefined;
-      const apiKey = typeof input.api_key === "string" && input.api_key.trim()
-        ? input.api_key.trim()
-        : profile?.secretRef ? await storage.secret.get(profile.secretRef) ?? "" : "";
+      const enteredKey = typeof input.api_key === "string" ? input.api_key.trim() : "";
+      if (!enteredKey && profileId && (!profile || !modelCredentialEndpoint(baseUrl) || modelCredentialEndpoint(baseUrl) !== modelCredentialEndpoint(profile.baseUrl))) {
+        return response({ error: "saved API key requires its configured endpoint" }, 400);
+      }
+      const apiKey = enteredKey || (profile?.secretRef ? await storage.secret.get(profile.secretRef) ?? "" : "");
       if (!interfaceType || !baseUrl || !apiKey) return response({ error: "interface_type, base_url, and api_key are required" }, 400);
       try {
         const catalog = await discoverModelCatalog({ interfaceType, baseUrl, apiKey, now: () => store.timestamp() });
@@ -3037,6 +3115,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (!definition || (body.role !== "foreman" && body.role !== "operator") || !model || !interfaceType) {
         return response({ error: "interface_type, role, and model are required" }, 400);
       }
+      const profileId = harnessConfigurationProfileId(body.role, definition.id, body.profile_id);
+      if (!profileId) return response({ error: "invalid profile_id for role and runtime" }, 400);
       const baseUrl = typeof body.base_url === "string" ? body.base_url.trim() : "";
       try { harnessEndpointEnv(definition, baseUrl); }
       catch { return response({ error: "invalid Harness base URL" }, 400); }
@@ -3047,7 +3127,9 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         && body.network !== "none" && body.network !== "egress" && body.network !== "bridge") {
         return response({ error: "Operator network must be none, egress, or bridge" }, 400);
       }
-      const currentProfile = store.listHarnessProfiles().find((item) => item.id === `${body.role}:${definition.id}`);
+      const previousProfiles = store.listHarnessProfiles();
+      const currentProfile = previousProfiles.find((item) => item.id === profileId);
+      if (currentProfile && (currentProfile.role !== body.role || currentProfile.runtime !== definition.id)) return response({ error: "profile_id belongs to a different role or runtime" }, 409);
       const deploymentImage = body.role === "foreman" ? defaultTrustedForemanImage() : undefined;
       const image = executionMode === "native_host" ? undefined : requestedImage || deploymentImage;
       const imageOrigin = executionMode === "native_host" ? undefined : !image ? "managed"
@@ -3059,18 +3141,19 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         return response({ error: "当前模型与 Harness 不支持所选效果" }, 400);
       }
       const thinkingEffort = body.thinking_effort;
-      const sourceProfileId = typeof body.api_key_profile_id === "string" && body.api_key_profile_id.length > 0 ? body.api_key_profile_id : undefined;
+      const apiKey = typeof body.api_key === "string" ? body.api_key.trim() : "";
+      const sourceProfileId = !apiKey && typeof body.api_key_profile_id === "string" && body.api_key_profile_id.length > 0 ? body.api_key_profile_id : undefined;
       const sourceProfile = sourceProfileId ? store.listHarnessProfiles().find((item) => item.id === sourceProfileId) : undefined;
       if (sourceProfileId && !sourceProfile) return response({ error: "saved API key configuration was not found" }, 400);
-      let secretRef = sourceProfile?.secretRef ?? currentProfile?.secretRef;
-      const apiKey = typeof body.api_key === "string" ? body.api_key.trim() : "";
-      if (apiKey) {
-        secretRef = secretRef && !isDeploymentVaultReference(secretRef, storage.secret.kind)
-          ? secretRef
-          : `vault://harness/${body.role}/${definition.id}/${store.uuid()}`;
-        try { await storage.secret.put(secretRef, apiKey); }
-        catch (error) { return response({ error: error instanceof Error ? error.message : "secret storage failed" }, 503); }
+      const endpoint = modelCredentialEndpoint(baseUrl);
+      const hostSettings = executionMode === "native_host" && !baseUrl && !apiKey && !sourceProfileId;
+      if (sourceProfile && (!endpoint || endpoint !== modelCredentialEndpoint(sourceProfile.baseUrl) || sourceProfile.role !== body.role)) {
+        return response({ error: "saved API key requires the same role and endpoint" }, 400);
       }
+      if (!hostSettings && !apiKey && currentProfile?.secretRef && currentProfile.baseUrl !== baseUrl && (!endpoint || endpoint !== modelCredentialEndpoint(currentProfile.baseUrl))) {
+        return response({ error: "changing the Harness endpoint requires a new API key" }, 400);
+      }
+      let secretRef = hostSettings ? undefined : sourceProfile?.secretRef ?? currentProfile?.secretRef;
       const contextTokens = body.context;
       if (contextTokens !== undefined && (!Number.isInteger(contextTokens) || contextTokens < 1 || contextTokens > 2_147_483_647)) {
         return response({ error: "context must be a positive whole number" }, 400);
@@ -3079,8 +3162,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (maxTurns !== undefined && (!Number.isInteger(maxTurns) || maxTurns < 1)) {
         return response({ error: "max_turns must be a positive whole number" }, 400);
       }
-      const profile = store.saveHarnessProfile({
-        runtime: definition.id, role: body.role, interfaceType: interfaceType as HarnessInterfaceType, baseUrl, model,
+      const configuration: Omit<HarnessProfile, "updatedAt"> = {
+        id: profileId, runtime: definition.id, role: body.role, interfaceType: interfaceType as HarnessInterfaceType, baseUrl, model,
         mode: typeof body.mode === "string" ? body.mode : currentProfile?.mode ?? (body.role === "foreman" ? "resident" : "session"), executionMode,
         thinkingEffort, contextTokens, maxTurns,
         secretRef,
@@ -3089,26 +3172,75 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
           ? body.role === "foreman" ? "bridge" : operatorContainerNetwork(body.network ?? (currentProfile?.executionMode === "trusted_container" ? currentProfile.network : undefined))
           : undefined,
         verification: { state: "pending", checkedAt: store.timestamp() },
-      });
-      const persistedProfile = store.listHarnessProfiles().find((item) => item.id === profile.id) ?? profile;
-      if (body.role === "foreman" && maxTurns !== undefined) {
-        const operatorProfile = store.listHarnessProfiles().find((item) => item.role === "operator");
-        if (operatorProfile) store.saveHarnessProfile({
-          ...operatorProfile,
-          maxTurns: persistedProfile.maxTurns,
-        });
+      };
+      const enabled = readPlatformSettings().acp.enabled;
+      const systems = store.listBusinessSystems();
+      const units = systems.flatMap(({ id, status }) => status === "active" ? store.listBusinessUnits(id) : []);
+      const taskTargets = foremanMailboxConfigurationTargets(request);
+      if (taskTargets && !configurationTaskAllowsProfile(profileId, taskTargets, systems.flatMap(({ id }) => store.listBusinessUnits(id)))) {
+        return response({ code: "FOREMAN_CONFIGURATION_TASK_SCOPE", message: "配置故障轮只能保存不影响其他工位的具名 Operator 配置" }, 403);
       }
+      const proposedProfiles = [...previousProfiles.filter(({ id }) => id !== profileId), configuration];
+      if (url.searchParams.get("preview") === "1") {
+        return response({ preview: true, profileId,
+          affectedUnits: operatorProfileImpact(units, previousProfiles, proposedProfiles, profileId),
+          compatibilityChanges: operatorConfigurationImpact(units, previousProfiles, proposedProfiles, enabled) });
+      }
+      if (apiKey) {
+        secretRef = `vault://harness/${body.role}/${definition.id}/${store.uuid()}`;
+        try { await storage.secret.put(secretRef, apiKey); }
+        catch (error) { return response({ error: error instanceof Error ? error.message : "secret storage failed" }, 503); }
+        configuration.secretRef = secretRef;
+      }
+      const configuredBy = foremanMailboxHarnessConfigurer(request);
+      if (body.role === "foreman" && configuredBy) {
+        const active = previousProfiles.find(({ role }) => role === "foreman");
+        if (active?.id !== configuredBy) return response({ code: "FOREMAN_PROFILE_CHANGED", message: "当前厂长配置已变化" }, 409);
+        const candidate = { ...configuration, updatedAt: store.timestamp() };
+        const prepare = executionMode === "trusted_container" && imagePreparation(options.foreman);
+        let preparedImage = image;
+        const verified = await verifyHarness(candidate, { ...options.foreman, ensureRuntime, signal: request.signal,
+          timeoutMs: options.harnessVerificationTimeoutMs, readSecret: (ref) => storage.secret.get(ref),
+          prepareHarnessImage: prepare ? async () => {
+            preparedImage = (await prepare(candidate, request.signal, true))?.image;
+            return preparedImage;
+          } : undefined,
+        });
+        if (verified.state !== "verified") return response({ code: "FOREMAN_CANDIDATE_FAILED", reasonCode: verified.reasonCode,
+          message: "候选厂长配置未通过隔离验证" }, 409);
+        const latest = store.listHarnessProfiles().find(({ role }) => role === "foreman");
+        if (latest?.id !== active.id || latest.updatedAt !== active.updatedAt) {
+          return response({ code: "FOREMAN_PROFILE_CHANGED", message: "当前厂长配置已变化" }, 409);
+        }
+        configuration.image = preparedImage;
+        configuration.verification = { ...verified, checkedAt: store.timestamp() };
+      }
+      const { profile, before, profiles, compatibilityChanges, tasks } = store.db.transaction(() => {
+        const before = store.listHarnessProfiles();
+        const saved = store.saveHarnessProfile(configuration);
+        if (saved.role === "foreman") store.setPlatformRecord(activeForemanProfileKey, { id: saved.id });
+        const profiles = store.listHarnessProfiles();
+        const compatibilityChanges = operatorConfigurationImpact(units, before, profiles, readPlatformSettings().acp.enabled);
+        const tasks = store.enqueueOperatorConfigurationTasks(operatorConfigurationTasks(compatibilityChanges));
+        return { profile: saved, before, profiles, compatibilityChanges, tasks };
+      }).immediate();
+      const persistedProfile = profiles.find((item) => item.id === profile.id) ?? profile;
       verificationJobs.get(profile.id)?.abort();
       verificationJobs.delete(profile.id);
       events.publish("harness.profile.saved", { id: profile.id, runtime: profile.runtime, role: profile.role });
       // A project may have been accepted before the Foreman was configured.
       // Reconcile the durable queue immediately so first-run setup does not
       // require a restart or a manual dispatch request.
-      if (profile.role === "foreman") recoverQueuedWork();
+      if (profile.role === "foreman") for (const id of store.listQueuedForemanMessageIds()) dispatchForemanIfConfigured(id);
+      for (const task of tasks) {
+        for (const event of task.events) events.notifyCommitted(event);
+        if (profile.role !== "foreman") dispatchForemanIfConfigured(task.envelope.id);
+      }
       const foremanProfile = persistedProfile.role === "foreman" ? persistedProfile : store.listHarnessProfiles().find((item) => item.role === "foreman");
       const foremanPublic = await publicProfileAsync(foremanProfile, (ref) => storage.secret.get(ref));
       const profilePublic = await publicProfileAsync(persistedProfile, (ref) => storage.secret.get(ref));
-      return response({ profile: profilePublic, foreman: { planMode: store.getForemanPlanMode(), configured: Boolean(foremanProfile), setup_required: !foremanProfile, runtime: foremanProfile?.runtime, model: foremanProfile?.model, mode: foremanProfile?.mode, runtime_state: foremanPublic?.foreman_runtime?.state, runtime_reason: foremanPublic?.foreman_runtime?.reason, profile: foremanPublic } }, 200);
+      const affectedUnits = operatorProfileImpact(units, before, profiles, profileId);
+      return response({ profile: profilePublic, affectedUnits, compatibilityChanges, faultInboxIds: tasks.map(({ envelope }) => envelope.id), foreman: { planMode: store.getForemanPlanMode(), configured: Boolean(foremanProfile), setup_required: !foremanProfile, runtime: foremanProfile?.runtime, model: foremanProfile?.model, mode: foremanProfile?.mode, runtime_state: foremanPublic?.foreman_runtime?.state, runtime_reason: foremanPublic?.foreman_runtime?.reason, profile: foremanPublic } }, 200);
     }
     if (url.pathname === "/api/web/harnesses/verify" && request.method === "POST") {
       if (principal?.scoped && principal.role !== "admin") return response({ code: "FORBIDDEN_ROLE", message: "只有管理员凭据可以验证 Harness" }, 403);
@@ -4203,16 +4335,15 @@ function rowObject(value: unknown): Record<string, unknown> {
 
 async function constitutionProjection(root: string, store?: SqliteStore) {
   const stored = store?.getPlatformRecord(constitutionActiveKey);
-  const savedRecord = stored?.value.draft === undefined ? stored : undefined;
   const sourceView = constitutionView(root, stored);
   const configured = readGovernedRegistry(root);
-  if (!configured) {
+  if (!configured || process.env.MAO_CONSTITUTION_AUTHORITY_DIR?.trim()) {
     return {
       available: sourceView.available,
-      status: savedRecord || sourceView.sourceKind !== "builtin_reference" ? sourceView.status : "unconfigured",
-      epoch: savedRecord ? sourceView.digest.slice(0, 19) : null,
-      version: savedRecord ? sourceView.digest.slice(0, 19) : sourceView.sourceKind !== "builtin_reference" ? sourceView.digest.slice(0, 19) : null,
-      recent_change: savedRecord ? { kind: "constitution.updated", at: savedRecord.updatedAt, digest: sourceView.digest } : null,
+      status: sourceView.sourceKind !== "builtin_reference" ? sourceView.status : "unconfigured",
+      epoch: sourceView.updatedAt ? sourceView.digest.slice(0, 19) : null,
+      version: sourceView.sourceKind !== "builtin_reference" ? sourceView.digest.slice(0, 19) : null,
+      recent_change: sourceView.updatedAt ? { kind: "constitution.updated", at: sourceView.updatedAt, digest: sourceView.digest } : null,
       source: sourceView.source,
       source_kind: sourceView.sourceKind,
       digest: sourceView.digest,
@@ -4320,13 +4451,20 @@ export function startServer(options: BackendAppOptions & { port?: number; hostna
         console.error("External work recovery failed", redactText(error instanceof Error ? error.message : String(error)));
       }
     }, 250);
+    const faultRecovery = setInterval(() => {
+      if (options.dispatchWork !== false) {
+        try { app.recoverQueuedWork(); }
+        catch (error) { console.error("Scheduled work recovery failed", redactText(error instanceof Error ? error.message : String(error))); }
+      }
+    }, 60_000);
     return {
       ...app,
       server: listening,
-      stop: () => { clearInterval(webRecovery); clearInterval(externalWork); listening.stop(); app.stop(); },
+      stop: () => { clearInterval(webRecovery); clearInterval(externalWork); clearInterval(faultRecovery); listening.stop(); app.stop(); },
       shutdown: async () => {
         clearInterval(webRecovery);
         clearInterval(externalWork);
+        clearInterval(faultRecovery);
         draining = true;
         try { await app.shutdown(); } finally {
           // Let Bun flush the final SSE chunk before retiring idle keep-alive connections.

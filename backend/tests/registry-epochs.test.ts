@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { generateKeyPairSync } from "node:crypto";
 import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,6 +11,35 @@ import { ChangeSetStore } from "../src/legacy/changesets";
 import { Context } from "../src/legacy/context";
 import { FakeClock } from "../src/legacy/foundation";
 import { EpochStore } from "../src/legacy/registry-epochs";
+import { adoptConstitution, initializeConstitutionAuthority, readConstitutionAuthority } from "../src/constitution-authority";
+import { validateConstitutionMrl } from "../src/mrl-governance-api";
+import { RegistrySelection } from "../src/registry-selection";
+
+test("new runs validate the host constitution and saved Git epochs retain their original policy", { timeout: 30_000 }, async () => {
+  const w = await world();
+  const previousAuthority = process.env.MAO_CONSTITUTION_AUTHORITY_DIR;
+  const authority = join(w.root, "authority");
+  try {
+    await w.epochs.init(w.base, "human:acceptance");
+    const selection = new RegistrySelection(w.context, w.registry);
+    const historic = await selection.current();
+    const { publicKey, privateKey } = generateKeyPairSync("ed25519", {
+      publicKeyEncoding: { type: "spki", format: "pem" }, privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    });
+    const initial = initializeConstitutionAuthority(authority, publicKey);
+    process.env.MAO_CONSTITUTION_AUTHORITY_DIR = authority;
+    const trusted = await selection.current();
+    expect(trusted.epoch).not.toBe(historic.epoch);
+    const source = `${readConstitutionAuthority(authority).source}\ndiag("E-INVARIANT", "test", "Signed policy rejection").\n`;
+    adoptConstitution(authority, privateKey, "proposal-block", initial.version, initial.digest, source, validateConstitutionMrl(source).digest);
+    await expect(selection.current()).rejects.toMatchObject({ code: "REGISTRY_INVALID" });
+    expect((await selection.saved(historic.epoch)).result.registry.constitution).toEqual(historic.result.registry.constitution);
+    expect((await selection.saved(trusted.epoch)).result.registry.constitution).toEqual(trusted.result.registry.constitution);
+  } finally {
+    if (previousAuthority === undefined) delete process.env.MAO_CONSTITUTION_AUTHORITY_DIR; else process.env.MAO_CONSTITUTION_AUTHORITY_DIR = previousAuthority;
+    w.close();
+  }
+});
 
 const gitTest = { timeout: 30_000 };
 

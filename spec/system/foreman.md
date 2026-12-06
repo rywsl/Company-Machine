@@ -27,6 +27,8 @@
 
 Foreman 输入框的模式按钮显示服务端保存的当前模式，初始为「执行模式」。点击切换到「计划模式」，再次点击切回「执行模式」。人工对话入队时记录该轮模式，后续切换仅影响新消息。后台信号按原先的处理方式派发。新建或恢复 ACP 会话后，客户端依据会话公布的选项进入计划模式或恢复先前的普通模式，再提交本轮消息。请求计划模式且适配器无法确认时，该轮报告原因并停止。
 
+选用官方 Codex CLI 的受信容器可通过业务邮箱读取上下文并提交 Markdown 方案。计划轮挂载只读业务工作区，邮箱按该轮权限拒绝写请求。批准当前方案版本后，新执行轮恢复原 Codex 会话，并由本轮业务权限控制邮箱写操作。恢复时需要 CLI 报告与请求一致的会话 ID。
+
 计划轮次可以读取工厂状态。业务写操作由手动执行开启。客户端从适配器的提案正文、原生审核请求或计划标记生成卡片，保存 Markdown 正文、步骤、版本和来源轮次。用户可继续发送修改意见。点击「执行计划」会关闭全局开关，并按选定版本答复仍在等待的原生审核，或在相同业务范围排入包含完整计划的一轮普通对话。重复请求同一版本只启动一次，过期版本返回冲突。
 
 - `PATCH /api/v1/foreman/plan-mode` 接受布尔字段 `enabled`。
@@ -420,3 +422,9 @@ bun run verify:bun
 | M3-05 | 唤醒、只读查询、提议、转换需求与自举检查 | M3-01 | 3–7 | `src/mao/foreman.py`、`src/mao/migrations/023_foreman.sql`、`src/mao/cli.py`、`src/mao/errors.py`、`tests/system/test_foreman_*.py` | `test_m3_05_foreman.py`（第 7 章全部测试通过） | L |
 
 `tests/acceptance/m3/` 属于预先写好的验收材料。任务执行者不得修改它们。
+
+## 管理操作目录
+
+厂长通过邮箱 `management.capabilities` 获取当前轮次的操作目录，可提供 `prefix`。`management.help` 接收 `op` 并返回单项契约。目录列出操作身份、授权范围、必填及可选参数、写入性质和读回操作。`available` 反映当前轮的入口、计划模式和维护服务配置，执行时仍按实际对象检查授权。计划模式下的写操作仅供阅读契约，不能调用。
+
+Web 使用 `GET /api/web/management/capabilities` 并可传 `prefix` 或 `op`。本机 CLI 使用 `factory management discover [--prefix PREFIX]` 和 `factory management help OP`。三个入口返回同一版本化 JSON 结构。`machine.dev.*` 使用当前业务或项目授权。维护操作依赖已登记的维护服务，发行版本更新和回退通过本机维护身份执行。

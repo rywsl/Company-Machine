@@ -33,6 +33,18 @@ declare module "node:util" {
 }
 
 declare module "node:crypto" {
+  export interface KeyObject {
+    readonly asymmetricKeyType?: string;
+    export(options: { format: "pem"; type: "spki" }): string;
+  }
+  export function createPrivateKey(input: string): KeyObject;
+  export function createPublicKey(input: string | KeyObject): KeyObject;
+  export function sign(algorithm: null, data: Uint8Array, key: KeyObject): Buffer;
+  export function verify(algorithm: null, data: Uint8Array, key: KeyObject, signature: Uint8Array): boolean;
+  export function generateKeyPairSync(algorithm: "ed25519", options: {
+    publicKeyEncoding: { type: "spki"; format: "pem" };
+    privateKeyEncoding: { type: "pkcs8"; format: "pem" };
+  }): { publicKey: string; privateKey: string };
   export const randomUUID: () => string;
   export const randomBytes: (size: number) => any;
   export const createHmac: (algorithm: string, key: unknown) => { update(value: unknown): any; digest(format?: string): any };

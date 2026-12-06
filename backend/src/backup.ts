@@ -11,6 +11,7 @@ import { readGovernedRegistry } from "./legacy/registry-config";
 import { ManagedDatabase } from "./sqlite";
 import { assertAllowedTable } from "./sql";
 import { resolveStorageProviderConfig } from "./providers";
+import { assertIndependentConstitutionAuthority } from "./constitution-authority";
 
 const format = "mao-backup/bun/1";
 const manifestName = "manifest.json";
@@ -508,6 +509,8 @@ export async function createBackup(options: BackupOptions, destination: string):
   const target = resolve(destination);
   const factory = join(root, factoryName);
   const configuredBusiness = options.businessDatabase && resolve(options.businessDatabase);
+  assertIndependentConstitutionAuthority(root, target, ...(options.registry ? [options.registry] : []),
+    ...(configuredBusiness && options.businessDatabase !== ":memory:" ? [configuredBusiness] : []));
   if (options.businessDatabase === ":memory:") throw new FactoryError("BACKUP_UNSUPPORTED", "内存数据库没有可备份的文件");
   if (underPath(join(root, "cas"), target) || underPath(join(root, "jobs"), target) || underPath(join(root, "foreman"), target)) {
     throw new FactoryError("BACKUP_TARGET_INVALID", "备份目录必须独立于仓库和执行目录", { path: target });
@@ -808,6 +811,7 @@ export async function restoreBackup(destination: string, root: string) {
   assertSqliteBackupProvider();
   const source = resolve(destination);
   const target = resolve(root);
+  assertIndependentConstitutionAuthority(source, target);
   availableTarget(target);
   if (underPath(source, target)) throw new FactoryError("BACKUP_TARGET_INVALID", "恢复目录必须独立于备份目录", { path: target });
   const manifest = await readManifest(source);

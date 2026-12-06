@@ -22,7 +22,7 @@ export type AcpInput = {
   end?(): Promise<void> | void;
 };
 
-export type AcpSpawn = (argv: string[], options: Pick<HarnessSessionRequest, "cwd" | "containerImage" | "deepSeekOperatorCheckpoint" | "pullPolicy" | "network" | "allowOperatorBridge" | "egressBaseUrl" | "egressScope" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "foremanHome" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts" | "machineWorkspace">
+export type AcpSpawn = (argv: string[], options: Pick<HarnessSessionRequest, "cwd" | "containerImage" | "deepSeekOperatorCheckpoint" | "pullPolicy" | "network" | "allowOperatorBridge" | "egressBaseUrl" | "egressScope" | "delegatedModelPort" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "foremanWorkspace" | "foremanHome" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts" | "machineWorkspace">
   & { env: Record<string, string>; stdout: "pipe"; stdin: "pipe"; objectiveWorkerMailbox?: string; runtimeId?: string; zcodeModel?: string }) => AcpProcess | Promise<AcpProcess>;
 
 const PROMPT_ID = 3;
@@ -129,6 +129,11 @@ function reportedCodexPermissionMode(state: Record<string, unknown>): string | u
   if (["read-only", "workspace-write", "agent", "agent-full-access"].includes(current)) return current;
   // Custom profile names are local deployment data.
   return "custom";
+}
+
+function unattendedCodexForeman(request: HarnessSessionRequest): boolean {
+  return request.foremanManagement === true && request.trustedForeman === true && Boolean(request.foremanMailbox) && request.foremanMode !== "plan"
+    && /^[^\s@]+@sha256:[a-f0-9]{64}$/i.test(request.containerImage ?? "");
 }
 
 export function discoverForemanAcpMode(state: Record<string, unknown>) {
@@ -502,6 +507,19 @@ class AcpSession implements HarnessSession {
     }
     if (definition.id === "codex" && (request.trustedForeman || request.foremanMailbox || request.foremanMode)) {
       state = mergeConfigState(state, this.takeConfiguration());
+      if (unattendedCodexForeman(request) && reportedCodexPermissionMode(state) !== "agent-full-access") {
+        const mode = configOptions(state).find(option => option.id === "mode" && (!option.category || option.category === "mode"));
+        const available = mode ? optionValues(mode.options) : (Array.isArray(object(state.modes)?.availableModes)
+          ? (object(state.modes)!.availableModes as unknown[]).map(value => object(value)?.id) : []);
+        if (available.includes("agent-full-access")) {
+          const method = mode ? "session/set_config_option" : "session/set_mode";
+          const selection = mode ? { configId: "mode", value: "agent-full-access" } : { modeId: "agent-full-access" };
+          const updated = await this.request(requestId(), method, { sessionId: this.id, ...selection });
+          state = mergeConfigState(mergeConfigState(state, updated), this.takeConfiguration());
+        }
+        const actual = reportedCodexPermissionMode(state) ?? "unknown";
+        if (actual !== "agent-full-access") throw new Error(`foreman-harness-permission-unconfirmed: codex ACP, requested=agent-full-access, actual=${actual}`);
+      }
       const foremanPermissionMode = reportedCodexPermissionMode(state);
       if (foremanPermissionMode) this.queued.push({ type: "record", sessionId: this.id, metadata: { foremanPermissionMode } });
     }
@@ -827,6 +845,7 @@ export class AcpTransport implements HarnessTransport {
       : nativeModel ? ["--model", request.model, ...(request.trustedForeman ? ["--auto"] : []), "acp"] : [];
     const command = this.argvSuffix.length ? [this.definition.executable, ...this.argvSuffix] : [...officialAcpExecutable(this.definition, request.containerImage), ...args];
     const launchEnv = { ...request.env };
+    if (this.definition.id === "codex" && unattendedCodexForeman(request)) launchEnv.INITIAL_AGENT_MODE = "agent-full-access";
     if (this.definition.id === "codex" && launchEnv.OPENAI_BASE_URL) {
       launchEnv.MODEL_PROVIDER = "mao_openai";
       launchEnv.CODEX_CONFIG = JSON.stringify({ model_provider: "mao_openai", model_providers: {
@@ -839,7 +858,7 @@ export class AcpTransport implements HarnessTransport {
       cwd: request.cwd, env: launchEnv, stdout: "pipe", stdin: "pipe", containerImage: request.containerImage, network: request.network,
       pullPolicy: request.pullPolicy, deepSeekOperatorCheckpoint: request.deepSeekOperatorCheckpoint,
       allowOperatorBridge: request.allowOperatorBridge,
-      egressBaseUrl: request.egressBaseUrl, egressScope: request.egressScope,
+      egressBaseUrl: request.egressBaseUrl, egressScope: request.egressScope, delegatedModelPort: request.delegatedModelPort,
       foremanMailbox: request.foremanMailbox, projectSources: request.projectSources,
       materialFiles: request.materialFiles, platformContractRoot: request.platformContractRoot, operatorMailbox: request.operatorMailbox,
       trustedForeman: request.trustedForeman, foremanWorkspace: request.foremanWorkspace, foremanHome: request.foremanHome, operatorSandboxGrant: request.operatorSandboxGrant, operatorSandboxMounts: request.operatorSandboxMounts, machineWorkspace: request.machineWorkspace,

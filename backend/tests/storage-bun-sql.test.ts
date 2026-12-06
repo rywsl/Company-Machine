@@ -127,6 +127,8 @@ test("Bun MySQL provider quotes reserved trigger identifiers without changing li
     expect(fake.queries.at(-1)?.params).toEqual(["run-1"]);
     await provider.execute("CREATE TRIGGER audit_trigger AFTER INSERT ON business_runs FOR EACH ROW SET @seen=1");
     expect(fake.queries.at(-1)?.sql).toContain("CREATE TRIGGER audit_trigger");
+    await provider.query("SELECT signal.id AS grant, system.id FROM operator_foreman_signals signal JOIN business_systems AS system ON system.id=signal.business_system_id");
+    expect(fake.queries.at(-1)?.sql).toBe("SELECT `signal`.id AS `grant`, `system`.id FROM operator_foreman_signals `signal` JOIN business_systems AS `system` ON `system`.id=`signal`.business_system_id");
   } finally { await provider.close(); }
 });
 

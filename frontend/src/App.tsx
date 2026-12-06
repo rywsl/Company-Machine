@@ -1105,6 +1105,7 @@ function HarnessConfigPanel({
   const initialProfile = profiles.find((item) => item.runtime === initialRuntime) ?? profiles[0];
   const initialRuntimeId = initialRuntime ?? runtimes[0]?.id ?? "";
   const [selectedProfile, setSelectedProfile] = useState(initialProfile?.id ?? "");
+  const [profileName, setProfileName] = useState(initialProfile?.id.split(":")[2] ?? "");
   const [selectedPresetId, setSelectedPresetId] = useState(initialProfile?.id ?? "");
   const [localMode, setLocalMode] = useState(() => initialProfile
     ? initialProfile.execution_mode === "native_host"
@@ -1150,6 +1151,7 @@ function HarnessConfigPanel({
   const loadProfile = (id: string) => {
     const profile = profiles.find((item) => item.id === id);
     setSelectedProfile(id);
+    setProfileName(profile?.id.split(":")[2] ?? "");
     setSelectedPresetId(id);
     setSavedProfile(profile ?? null);
     setLocalMode(Boolean(profile?.local_configured || profile?.execution_mode === "native_host" && !profile.base_url && !profile.api_key_configured));
@@ -1175,7 +1177,7 @@ function HarnessConfigPanel({
     const next = emptyHarnessForm(role, profile.runtime, profile, bootstrap.trusted_foreman_image?.image ?? undefined);
     setForm(next);
     setLocalMode(Boolean(profile.local_configured || profile.execution_mode === "native_host" && !profile.base_url && !profile.api_key_configured));
-    setApiKeySource(profile.api_key_configured ? profile.id : "");
+    setApiKeySource(profile.role === role && profile.api_key_configured ? profile.id : "");
   };
   const loadLocalHarness = (runtime: string) => {
     if (!runtime) {
@@ -1189,6 +1191,7 @@ function HarnessConfigPanel({
     setLocalMode(true);
     setSelectedPresetId(profile?.id ?? "");
     setSelectedProfile(profile?.id ?? "");
+    setProfileName(profile?.id.split(":")[2] ?? "");
     setSavedProfile(profile ?? null);
     setApiKeySource("");
     setNewVaultKey("");
@@ -1205,10 +1208,11 @@ function HarnessConfigPanel({
         ...form,
         thinking_effort: effort || null,
         role,
+        profile_id: role === "operator" && profileName ? `operator:${form.runtime}:${profileName}` : undefined,
         base_url: localMode ? "" : form.base_url,
         execution_mode: localMode ? "native_host" : form.execution_mode,
         api_key: localMode ? undefined : newVaultKey.trim() || undefined,
-        api_key_profile_id: localMode ? undefined : apiKeySource || undefined,
+        api_key_profile_id: localMode ? undefined : selectedCredential?.id,
         context: Number(form.context),
       });
       setSavedProfile(result.profile);
@@ -1227,7 +1231,7 @@ function HarnessConfigPanel({
       setMessage("本地 Harness 会继承本机配置，无需填写 Base URL 或 API Key。");
       return;
     }
-    if (!form.base_url.trim() || (!newVaultKey.trim() && !apiKeySource)) {
+    if (!form.base_url.trim() || (!newVaultKey.trim() && !selectedCredential)) {
       setMessage("发现模型前需要填写接口类型、Base URL 和 API Key");
       return;
     }
@@ -1238,7 +1242,7 @@ function HarnessConfigPanel({
         interface_type: form.interface_type,
         base_url: form.base_url.trim(),
         api_key: newVaultKey.trim() || undefined,
-        api_key_profile_id: newVaultKey.trim() ? undefined : apiKeySource,
+        api_key_profile_id: newVaultKey.trim() ? undefined : selectedCredential?.id,
       });
       setCatalog(result);
       try { window.localStorage.setItem("mao.harness.model-catalog", JSON.stringify(result.models)); } catch { /* model choices remain available in this panel */ }
@@ -1284,7 +1288,8 @@ function HarnessConfigPanel({
   };
   const baseUrls = Array.from(new Set(presetProfiles.map((item) => item.base_url).filter(Boolean)));
   const models = Array.from(new Set(profiles.map((item) => item.model).filter(Boolean)));
-  const credentialProfiles = presetProfiles.filter((item) => item.api_key_configured);
+  const endpoint = (url: string) => url.trim().replace(/\/+$/, "");
+  const credentialProfiles = presetProfiles.filter((item) => item.role === role && item.api_key_configured && endpoint(item.base_url) === endpoint(form.base_url));
   const selectedCredential = credentialProfiles.find((item) => item.id === apiKeySource);
   const storedModelOptions: ModelCatalogEntry[] = (() => {
     try {
@@ -1339,13 +1344,18 @@ function HarnessConfigPanel({
             <option value="">新建配置</option>
             {profiles.map((item) => (
               <option key={item.id} value={item.id}>
-                {item.runtime} · {item.model}
+                {item.id.split(":")[2] || item.runtime} · {item.model}
               </option>
             ))}
           </select>
         </label>
       )}
       <form onSubmit={save} autoComplete="off">
+        {role === "operator" && <label className="config-field">
+          <span>配置名称</span>
+          <input value={profileName} onChange={(event) => setProfileName(event.target.value)} placeholder="留空使用共享配置"
+            maxLength={64} pattern="[a-z0-9][a-z0-9._\-]*" title="使用小写英文字母、数字、点、下划线或连字符" />
+        </label>}
         {localRuntimes.length > 0 && (
           <label className="config-field">
             <span>本机 Harness</span>
@@ -1396,7 +1406,7 @@ function HarnessConfigPanel({
             <span>API Key 来源</span>
             <strong className={selectedCredential ? "field-configured" : "field-unconfigured"}>{selectedCredential ? "已填写" : "未填写"}</strong>
           </span>
-          <select value={apiKeySource} onChange={(event) => setApiKeySource(event.target.value)}>
+          <select value={selectedCredential?.id ?? ""} onChange={(event) => setApiKeySource(event.target.value)}>
             <option value="">等待项目资源请求</option>
             {credentialProfiles
               .map((item) => (
@@ -1666,6 +1676,7 @@ function RunWaitEvidence({ wait }: { wait: BusinessRunWait }): ReactElement | nu
 }
 
 function BusinessRunDetails({
+  initialUnitRunId,
   businessSystemId,
   run,
   revision,
@@ -1681,16 +1692,17 @@ function BusinessRunDetails({
   onClose: () => void;
   onOpenAsset: (asset: AssetRecord) => void;
   onAskForeman: (ref: ContextReference) => void;
+  initialUnitRunId?: string;
 }): ReactElement {
   const [details, setDetails] = useState<BusinessRun>();
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const [diagnosis, setDiagnosis] = useState<BusinessRunDiagnosis>();
   const [diagnosisError, setDiagnosisError] = useState("");
-  const [openUnits, setOpenUnits] = useState<Record<string, boolean>>({});
+  const [openUnits, setOpenUnits] = useState<Record<string, boolean>>(initialUnitRunId ? { [initialUnitRunId]: true } : {});
   const detailsRequest = useRef<AbortController | null>(null);
   const latest = details ?? run;
-  const hasWaitingUnits = latest.units?.some(({ status }) => status === "waiting_resources") ?? false;
+  const hasDiagnosticUnits = Boolean(latest.units?.length);
   const unitRevision = JSON.stringify(run.units);
   const refresh = useCallback(
     async (showLoading = false) => {
@@ -1725,7 +1737,7 @@ function BusinessRunDetails({
   }, [refresh]);
 
   useEffect(() => {
-    if (!hasWaitingUnits) {
+    if (!hasDiagnosticUnits) {
       setDiagnosis(undefined);
       setDiagnosisError("");
       return;
@@ -1740,7 +1752,7 @@ function BusinessRunDetails({
       setDiagnosisError(cause instanceof Error ? cause.message : "无法读取等待详情");
     });
     return () => controller.abort();
-  }, [businessSystemId, hasWaitingUnits, revision, run.id, run.status, run.updatedAt, unitRevision]);
+  }, [businessSystemId, hasDiagnosticUnits, revision, run.id, run.status, run.updatedAt, unitRevision]);
   const waits = new Map(diagnosis?.units.map(({ id, wait }) => [id, wait]));
 
   const materialRefs = (label: string, refs: string[]) => (
@@ -1821,6 +1833,7 @@ function BusinessRunDetails({
         const activity = waitsForForeman ? "等待厂长处理"
           : unit.status === "running" ? "正在执行" : unit.status === "queued" ? "等待调度"
             : businessRunLabels[unit.status] ?? unit.status;
+        const history = diagnosis?.units.find(row => row.id === unit.id)?.dispatchHistory ?? [];
         const actions = wait?.actions ?? [];
         const waitSummary = actions[0]?.summary;
         const waitReason = actions[0]?.receipt?.reason ?? actions[0]?.foremanReason;
@@ -1847,6 +1860,17 @@ function BusinessRunDetails({
                 <strong className="breakable">{unit.sessionId}</strong>
               </div>
             )}
+            {history.length > 0 && <details className="run-dispatch-history">
+              <summary>调度记录 · {history.length} 项</summary>
+              <ul className="check-list">{history.map(fact => <li key={fact.seq ?? `fault-${fact.attempt}`}>
+                {fact.attempt ? `第 ${fact.attempt} 次 · ` : ""}
+                {fact.type === "factory.fault" ? ({ resolved: "已验证恢复", queued: "待厂长处理", diagnosing: "正在诊断", repair_recorded: "已执行修复，等待验证",
+                  verifying: "正在验证业务结果", awaiting_evidence: "等待新证据", open: "待验证恢复", waiting_human: "等待人工输入", cancelled: "已取消" }[fact.phase ?? fact.status ?? ""] ?? fact.status)
+                  : fact.type === "operator.harness.opened" ? `会话已启动 · ${fact.officialSessionId ?? ""}`
+                  : [fact.requestedRuntime, fact.selectedProfileId === null ? "无匹配 profile" : fact.selectedProfileId,
+                    fact.effectiveModel, fact.reason].filter(Boolean).join(" · ")}
+              </li>)}</ul>
+            </details>}
             {wait && <RunWaitEvidence wait={wait} />}
             {waiting && diagnosisError && (
               <div className="context-note breakable">无法读取等待详情 · {diagnosisError}</div>
@@ -4409,6 +4433,7 @@ export function App(): ReactElement {
   const [harnessConfigRole, setHarnessConfigRole] = useState<"operator" | "foreman" | null>(null);
   const [harnessConfigRuntime, setHarnessConfigRuntime] = useState("");
   const [activeAsset, setActiveAsset] = useState<AssetRecord | null>(null);
+  const [foremanRun, setForemanRun] = useState<{ systemId: string; runId: string; unitRunId?: string }>();
   const [activeSecret, setActiveSecret] = useState<SecretRecord | null>(null);
   const [activeLog, setActiveLog] = useState<EventRecord | null>(null);
   const [activeActionCardId, setActiveActionCardId] = useState<string | null>(null);
@@ -4454,7 +4479,8 @@ export function App(): ReactElement {
 
   useEffect(() => {
     setActiveAsset(null);
-  }, [page]);
+    setForemanRun(undefined);
+  }, [page, scopeKey]);
 
   useEffect(() => {
     const configured = bootstrap?.platform_settings?.uiLocale;
@@ -5421,6 +5447,11 @@ export function App(): ReactElement {
       </main>
 
       {/* Persistent Foreman Copilot Drawer shared by the dashboard and compose pages */}
+      {foremanRun && bootstrap && scopeReady && createPortal(
+        <BusinessRunDetails key={foremanRun.runId} businessSystemId={foremanRun.systemId}
+          run={{ id: foremanRun.runId, businessSystemId: foremanRun.systemId, status: "", trigger: "" }}
+          initialUnitRunId={foremanRun.unitRunId} revision={runRevision} assets={bootstrap.assets}
+          onOpenAsset={setActiveAsset} onAskForeman={handleAskForeman} onClose={() => setForemanRun(undefined)} />, document.body)}
       <ForemanResizeHandle open={foremanOpen && Boolean(bootstrap)} />
       {foremanOpen && bootstrap && (
         <div className="global-foreman-overlay">
@@ -5431,6 +5462,7 @@ export function App(): ReactElement {
             talk={scopeReady ? [...talk, ...Object.values(liveReplies)] : []}
             turns={scopeReady ? foremanTurns : {}}
             references={references}
+            onOpenRun={setForemanRun}
             onRemoveReference={handleRemoveReference}
             onClearReferences={handleClearReferences}
             onAddReference={handleAskForeman}

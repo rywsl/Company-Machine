@@ -4,6 +4,11 @@ import { constants } from "bun:sqlite";
 import { canResumeNetworkWait, fillHistoricalNetworkFeedback, historicalNetworkFeedback, historicalNetworkReplies, networkResumedEvent, resolveNetworkAction, resolveNetworkSignal, resumeNetworkWait, selectNetworkWaits, type NetworkWait } from "./operator-network-recovery";
 import { waitingActionInbox, requeueForemanSql, type WaitingActionInbox } from "./foreman-action-retry";
 import { isPlatformNetworkRequest, operatorPermissionFeedbackQuery, pendingPermissionResponse, permissionFeedback, permissionTurnDisposition, permissionTurnSignals, readOperatorPermissionFeedback, returnedPermissionForResume, type OperatorPermissionFeedbackRow, type OperatorPermissionResponse, type OperatorPermissionResponseResult, type PermissionSignalRow } from "./operator-permission-feedback";
+import { operatorBindingFaultReasons, operatorFaultEnvelopes, operatorFaultSchema, operatorFaultSignal, operatorFaultSignals, operatorFaultSource, recoverableOperatorFaults, verifiedOperatorFaults, type OperatorFaultDetails } from "./operator-faults";
+import { hasMatchingOperatorFaultContract, insertOperatorFaultVerification, linkedVerifiedOperatorFaults, markOperatorFaultVerification, operatorFaultContract, operatorFaultVerificationSource, operatorFaultVerificationUnavailable, type OperatorFaultVerification } from "./operator-faults";
+import { recoverableOperatorFaultParams, retryFaultedUnit, unitFaultDetails } from "./operator-faults";
+import { faultTurnOutcome, followupEvidence, unattendedFaults, verifiedFaultEnvelope, type UnattendedFault } from "./operator-faults";
+import { operatorCredentialKey } from "./operator-credential-delegation";
 import { browserAuthorizationSchema } from "./browser-authorization";
 import { businessResourceGrantSchema, businessResourceSource, resourceWaitReady, type BusinessResourceBinding, type BusinessResourceWait } from "./business-resource-grants";
 import { createHash } from "node:crypto";
@@ -23,7 +28,9 @@ import { factoryRunContinuation, factoryRunDispatchEvent, factoryRunPlan, factor
 import { assertIdentifier, insertIgnore, upsert } from "./sql";
 import { randomUuid, SystemClock, type Clock } from "./legacy/foundation";
 import { hasTable, tableColumns } from "./legacy/schema";
-import type { OperatorBinding } from "./operator-binding";
+import type { OperatorBinding, OperatorBindingFailure, OperatorConfigurationTask } from "./operator-binding";
+import { dispatchBindingEvidence } from "./operator-dispatch-evidence";
+import { activeForemanProfileKey } from "./harness-verification";
 import type { UnitRunOwner } from "./unit-run-owner";
 import { businessGraphMaterialIdentity, businessGraphSampleLimit, businessGraphSampleRefs, businessGraphSampleRows, mergeBusinessGraphInputs, runBusinessGraphShadow, type BusinessGraphInputChange, type BusinessGraphShadowReport } from "./business-graph-shadow";
 import { claimOfflineGraphPlan, graphShadowDeclarations, prepareOfflineGraphPlan, type OfflineGraphEvidence, type OfflineGraphPlan, type ShadowOperatorCase } from "./business-graph-harness-shadow";
@@ -320,7 +327,7 @@ export class SqliteStore {
       CREATE INDEX IF NOT EXISTS unit_secret_by_request ON unit_secret_requests(request_id);
       CREATE TABLE IF NOT EXISTS business_units (
         id TEXT PRIMARY KEY, business_system_id TEXT NOT NULL, project_id TEXT,
-        kind TEXT NOT NULL, name TEXT NOT NULL, harness_runtime TEXT, model TEXT,
+        kind TEXT NOT NULL, name TEXT NOT NULL, harness_runtime TEXT, profile_id TEXT, model TEXT,
         machine_ref TEXT, status TEXT NOT NULL, metadata TEXT NOT NULL DEFAULT '{}',
         created_at TEXT NOT NULL, updated_at TEXT NOT NULL
       );
@@ -343,7 +350,7 @@ export class SqliteStore {
       CREATE INDEX IF NOT EXISTS business_run_edge_predecessors ON business_run_edges(run_id, target_id, position);
       CREATE TABLE IF NOT EXISTS unit_runs (
         id TEXT PRIMARY KEY, run_id TEXT NOT NULL, unit_id TEXT NOT NULL,
-        status TEXT NOT NULL, session_id TEXT, inputs TEXT NOT NULL DEFAULT '[]',
+        status TEXT NOT NULL, attempt INTEGER NOT NULL DEFAULT 1, session_id TEXT, inputs TEXT NOT NULL DEFAULT '[]',
         outputs TEXT NOT NULL DEFAULT '[]', error TEXT, created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL, UNIQUE(run_id, unit_id)
       );
@@ -351,6 +358,11 @@ export class SqliteStore {
         unit_run_id TEXT PRIMARY KEY REFERENCES unit_runs(id), attempt INTEGER NOT NULL,
         session_id TEXT NOT NULL, owner_token TEXT, status TEXT NOT NULL, error TEXT,
         started_at TEXT NOT NULL, finished_at TEXT
+      );
+      ${operatorFaultSchema}
+      CREATE TABLE IF NOT EXISTS operator_binding_snapshots (
+        unit_run_id VARCHAR(191) NOT NULL, attempt INTEGER NOT NULL, binding TEXT NOT NULL,
+        PRIMARY KEY (unit_run_id,attempt)
       );
       CREATE TABLE IF NOT EXISTS unit_run_owners (
         unit_run_id TEXT PRIMARY KEY REFERENCES unit_runs(id), token TEXT NOT NULL, scope TEXT, pid INTEGER NOT NULL
@@ -446,6 +458,7 @@ export class SqliteStore {
       this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS business_conversions_identity ON business_conversions(identity_digest)");
     }).immediate();
     this.addColumnIfMissing("harness_profiles", "thinking_effort", "TEXT NOT NULL DEFAULT ''");
+    this.addColumnIfMissing("business_units", "profile_id", "TEXT");
     const hadContextTokens = tableColumns(this.db, "harness_profiles").has("context_tokens");
     this.addColumnIfMissing("harness_profiles", "context_tokens", "INTEGER NOT NULL DEFAULT 256000");
     if (!hadContextTokens) this.db.query("UPDATE harness_profiles SET context_tokens=500000 WHERE role='foreman'").run();
@@ -486,6 +499,8 @@ export class SqliteStore {
     this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS business_runs_idempotency_key ON business_runs(business_system_id, idempotency_key)");
     this.addColumnIfMissing("machine_attempts", "owner_token", "TEXT");
     this.addColumnIfMissing("unit_runs", "waiting_foreman_id", "TEXT");
+    this.addColumnIfMissing("unit_runs", "attempt", "INTEGER NOT NULL DEFAULT 1");
+    this.addColumnIfMissing("unit_runs", "accepted_output_contract", "TEXT");
     this.addColumnIfMissing("foreman_outbox", "started_at", "TEXT");
     this.addColumnIfMissing("foreman_outbox", "queued_at", "TEXT");
     this.addColumnIfMissing("foreman_outbox", "last_event_at", "TEXT");
@@ -1036,7 +1051,8 @@ export class SqliteStore {
   }
 
   listHarnessProfiles(): HarnessProfile[] {
-    return this.db.query("SELECT * FROM harness_profiles ORDER BY role, runtime").all().map((row: any) => ({
+    const active = this.getPlatformRecord(activeForemanProfileKey)?.value.id;
+    return this.db.query("SELECT * FROM harness_profiles ORDER BY role, CASE WHEN id=? THEN 0 ELSE 1 END, runtime").all(active ?? null).map((row: any) => ({
       id: row.id,
       runtime: row.runtime,
       role: row.role,
@@ -1152,9 +1168,9 @@ export class SqliteStore {
   createBusinessUnit(input: Omit<BusinessUnit, "createdAt" | "updatedAt">): BusinessUnit {
     const timestamp = this.timestamp();
     const metadata = redactStoredValue(input.metadata ?? {}) as Record<string, unknown>;
-    this.db.query("INSERT INTO business_units (id,business_system_id,project_id,kind,name,harness_runtime,model,machine_ref,status,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
+    this.db.query("INSERT INTO business_units (id,business_system_id,project_id,kind,name,harness_runtime,profile_id,model,machine_ref,status,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)")
       .run(input.id, input.businessSystemId, input.projectId ?? null, input.kind, input.name, input.harnessRuntime ?? null,
-        input.model ?? null, input.machineRef ?? null, input.status, json(metadata), timestamp, timestamp);
+        input.profileId ?? null, input.model ?? null, input.machineRef ?? null, input.status, json(metadata), timestamp, timestamp);
     return { ...input, metadata, createdAt: timestamp, updatedAt: timestamp };
   }
 
@@ -1165,11 +1181,11 @@ export class SqliteStore {
 
   updateOperatorBinding(businessSystemId: string, id: string, binding: OperatorBinding): BusinessUnit | undefined {
     const timestamp = this.timestamp();
-    const current = this.db.query("SELECT metadata FROM business_units WHERE id=? AND business_system_id=? AND kind='operator'").get(id, businessSystemId) as { metadata?: string } | undefined;
+    const current = this.db.query("SELECT metadata,profile_id FROM business_units WHERE id=? AND business_system_id=? AND kind='operator'").get(id, businessSystemId) as { metadata?: string; profile_id: string | null } | undefined;
     if (!current) return undefined;
     const metadata = { ...parseJson(current.metadata), operator_mode: "harness" };
-    this.db.query("UPDATE business_units SET harness_runtime=?, model=?, metadata=?, updated_at=? WHERE id=? AND business_system_id=? AND kind='operator'")
-      .run(binding.harnessRuntime, binding.model ?? null, json(metadata), timestamp, id, businessSystemId);
+    this.db.query("UPDATE business_units SET harness_runtime=?, profile_id=?, model=?, metadata=?, updated_at=? WHERE id=? AND business_system_id=? AND kind='operator'")
+      .run(binding.harnessRuntime, binding.profileId === undefined ? current.profile_id : binding.profileId, binding.model ?? null, json(metadata), timestamp, id, businessSystemId);
     const row = this.db.query("SELECT * FROM business_units WHERE id=? AND business_system_id=? AND kind='operator'").get(id, businessSystemId);
     return row ? this.businessUnitFromRow(row) : undefined;
   }
@@ -1199,7 +1215,7 @@ export class SqliteStore {
     return row ? this.businessRunFromRow(row) : undefined;
   }
 
-  createBusinessRun(businessSystemId: string, trigger = "manual", metadata: Record<string, unknown> = {}, inputs: string[] = [], dispatch = false, identity: { externalId?: string; idempotencyKey?: string } = {}, factory?: FactoryRunRequest, options?: { factoryRootRunId?: string; parameters?: unknown; upstream?: FactoryInputSelection; rawInputs?: string[] }): BusinessRun | undefined {
+  createBusinessRun(businessSystemId: string, trigger = "manual", metadata: Record<string, unknown> = {}, inputs: string[] = [], dispatch = false, identity: { externalId?: string; idempotencyKey?: string } = {}, factory?: FactoryRunRequest, options?: { factoryRootRunId?: string; parameters?: unknown; upstream?: FactoryInputSelection; rawInputs?: string[]; verificationFor?: OperatorFaultVerification }): BusinessRun | undefined {
     const externalId = identity.externalId?.trim() || undefined;
     const idempotencyKey = identity.idempotencyKey?.trim() || undefined;
     const existing = this.findBusinessRun({ businessSystemId, externalId, idempotencyKey });
@@ -1239,6 +1255,17 @@ export class SqliteStore {
       const insert = this.db.query("INSERT INTO unit_runs (id,run_id,unit_id,status,session_id,inputs,outputs,error,created_at,updated_at) VALUES (?,?,?,'queued',NULL,?,'[]',NULL,?,?)");
       const serializedInputs = json(runInputs);
       for (const unit of executionUnits) insert.run(this.uuid(), run.id, unit.id, serializedInputs, timestamp, timestamp);
+      if (options?.verificationFor) {
+        const source = options.verificationFor;
+        const fault = this.db.query<{ details: string; unit_id: string }>(operatorFaultVerificationSource)
+          .get(businessSystemId, source.runId, source.unitRunId, source.attempt, source.inboxId);
+        const unit = executionUnits.find(({ id }) => id === fault?.unit_id);
+        const contract = fault && (JSON.parse(fault.details) as OperatorFaultDetails).outputContract;
+        if (factory?.mode !== "debug" || !unit || contract === undefined || operatorFaultContract(unit) !== contract) {
+          throw new Error(operatorFaultVerificationUnavailable);
+        }
+        this.db.query(insertOperatorFaultVerification).run(run.id, source.unitRunId, source.attempt, unit.id, contract);
+      }
       if (factory?.mode === "start" && run.status === "queued") this.planFactoryRunContinuations(run, options?.factoryRootRunId, factory.canStartTarget);
       return run;
       }).immediate();
@@ -1349,7 +1376,9 @@ export class SqliteStore {
   cancelBusinessRun(runId: string): BusinessRun | undefined {
     return this.db.transaction(() => {
       const run = this.getBusinessRun(runId);
-      if (!run || ["completed", "failed", "cancelled"].includes(run.status)) return run;
+      if (!run || ["completed", "cancelled"].includes(run.status)) return run;
+      if (run.status === "failed" && !this.db.query(operatorFaultSignals).get(runId)
+        && !this.db.query(`${recoverableOperatorFaults} AND unit.run_id=?`).get(...recoverableOperatorFaultParams, runId)) return run;
       const timestamp = this.timestamp();
       const activeProjects = this.db.query<{project_id: string | null}>(runningUnitActivityProjects).all(runId);
       this.db.query("UPDATE business_runs SET status='cancelled', updated_at=? WHERE id=?").run(timestamp, runId);
@@ -1369,6 +1398,11 @@ export class SqliteStore {
       this.db.query("UPDATE machine_attempts SET status='failed', error='run-cancelled', finished_at=? WHERE unit_run_id IN (SELECT id FROM unit_runs WHERE run_id=?) AND status='running'").run(timestamp, runId);
       this.db.query("DELETE FROM unit_run_owners WHERE unit_run_id IN (SELECT id FROM unit_runs WHERE run_id=?)").run(runId);
       this.db.query("DELETE FROM business_run_dispatch WHERE run_id=?").run(runId);
+      this.db.query(`UPDATE foreman_outbox SET status='cancelled',business_status='no_change',business_reason='run-cancelled',completed_at=?
+        WHERE status IN ('queued','claimed') AND id IN (${operatorFaultEnvelopes})`).run(timestamp, runId);
+      this.db.query(`UPDATE operator_foreman_signals SET status='cancelled',updated_at=? WHERE id IN (${operatorFaultSignals})`).run(timestamp, runId);
+      this.db.query(`UPDATE action_requests SET status='cancelled',updated_at=? WHERE source='operator_signal' AND source_id IN (${operatorFaultSignals})`).run(timestamp, runId);
+      this.db.query("UPDATE operator_faults SET status='cancelled',updated_at=? WHERE status IN ('open','waiting_human') AND unit_run_id IN (SELECT id FROM unit_runs WHERE run_id=?)").run(timestamp, runId);
       for (const { project_id } of activeProjects) this.appendUnitActivityChanged(run.businessSystemId, project_id);
       return this.getBusinessRun(runId);
     }).immediate();
@@ -1383,7 +1417,8 @@ export class SqliteStore {
       this.db.query("DELETE FROM unit_run_owners WHERE unit_run_id IN (SELECT id FROM unit_runs WHERE run_id=?)").run(runId);
       this.db.query("UPDATE machine_attempts SET status='failed', error=coalesce(error,'run-retried'), finished_at=? WHERE unit_run_id IN (SELECT id FROM unit_runs WHERE run_id=?) AND status='running'").run(timestamp, runId);
       this.db.query(`
-        UPDATE unit_runs SET status='queued', session_id=NULL, outputs='[]', error=NULL, waiting_foreman_id=NULL, updated_at=?
+        UPDATE unit_runs SET status='queued', session_id=NULL, outputs='[]', error=NULL, waiting_foreman_id=NULL, accepted_output_contract=NULL, updated_at=?,
+          attempt=attempt+1
         WHERE run_id=? AND status!='completed' AND NOT (
           status='waiting_resources' AND EXISTS (
             SELECT 1 FROM operator_foreman_signals
@@ -1392,10 +1427,29 @@ export class SqliteStore {
           )
         )
       `).run(timestamp, runId);
+      this.db.query(`UPDATE foreman_outbox SET status='cancelled',business_status='no_change',business_reason='operator-attempt-retried',completed_at=?
+        WHERE status='queued' AND id IN (${operatorFaultEnvelopes} AND fault.attempt<unit.attempt)`).run(timestamp, runId);
       this.db.query("UPDATE business_runs SET status='queued', updated_at=? WHERE id=?").run(timestamp, runId);
       this.authorizeBusinessRunDispatch(runId);
       for (const { project_id } of activeProjects) this.appendUnitActivityChanged(run.businessSystemId, project_id);
       return this.getBusinessRun(runId);
+    }).immediate();
+  }
+
+  retryUnitFault(systemId: string, source: OperatorFaultVerification): BusinessRun | undefined {
+    return this.db.transaction(() => {
+      const system = this.getBusinessSystem(systemId);
+      if (!system || businessSystemDisabled(system)) return;
+      const fault = this.db.query(operatorFaultVerificationSource).get(systemId, source.runId, source.unitRunId, source.attempt, source.inboxId);
+      if (!fault) return;
+      const at = this.timestamp();
+      this.db.query("DELETE FROM unit_run_owners WHERE unit_run_id=?").run(source.unitRunId);
+      this.db.query("UPDATE machine_attempts SET status='failed',error='run-retried',finished_at=? WHERE unit_run_id=? AND status='running'")
+        .run(at, source.unitRunId);
+      this.db.query(retryFaultedUnit).run(at, source.runId, source.unitRunId);
+      this.db.query("UPDATE business_runs SET status='queued',updated_at=? WHERE id=? AND status='failed'").run(at, source.runId);
+      this.authorizeBusinessRunDispatch(source.runId);
+      return this.getBusinessRun(source.runId);
     }).immediate();
   }
 
@@ -1925,11 +1979,11 @@ export class SqliteStore {
     this.db.query("UPDATE business_run_graphs SET edges_indexed=1 WHERE run_id=?").run(runId);
   }
 
-  claimUnitRun(runId: string, unitId: string, sessionId: string, owner?: UnitRunOwner): UnitRun | undefined {
+  claimUnitRun(runId: string, unitId: string, sessionId: string, owner?: UnitRunOwner, expectedAttempt?: number): UnitRun | undefined {
     const timestamp = this.timestamp();
     return this.db.transaction(() => {
-      const current = this.db.query("SELECT id FROM unit_runs WHERE run_id=? AND unit_id=? AND status='queued'").get(runId, unitId) as { id: string } | null;
-      if (!current) return undefined;
+      const current = this.db.query<{ id: string; attempt: number }>("SELECT id,attempt FROM unit_runs WHERE run_id=? AND unit_id=? AND status='queued'").get(runId, unitId);
+      if (!current || (expectedAttempt !== undefined && Number(current.attempt) !== expectedAttempt)) return undefined;
       this.db.query("UPDATE unit_runs SET status='running',session_id=?,updated_at=? WHERE id=? AND status='queued'").run(sessionId, timestamp, current.id);
       const row = this.db.query("SELECT * FROM unit_runs WHERE id=?").get(current.id) as any;
       if (!row) return undefined;
@@ -1982,6 +2036,103 @@ export class SqliteStore {
 
   completeUnitRun(id: string, status: UnitRun["status"], outputs?: string[], error?: string, ownerToken?: string): UnitRun | undefined {
     return this.db.transaction(() => this.writeUnitRunOutcome(id, status, outputs ?? [], error, ownerToken)).immediate();
+  }
+
+  prepareOperatorBinding(run: UnitRun, unit: BusinessUnit) {
+    return this.db.transaction(() => {
+      const current = this.getUnitRun(run.runId, run.id);
+      if (current?.status !== "queued" || current.attempt !== run.attempt) return;
+      const stored = this.db.query<{ binding: string }>("SELECT binding FROM operator_binding_snapshots WHERE unit_run_id=? AND attempt=?")
+        .get(run.id, run.attempt);
+      if (stored) {
+        const snapshot = JSON.parse(stored.binding) as { failure: OperatorBindingFailure } | { unit: BusinessUnit; profile: HarnessProfile };
+        return { binding: "failure" in snapshot ? snapshot.failure : resolveOperatorBinding(snapshot.unit, [snapshot.profile]) };
+      }
+      const profiles = this.listHarnessProfiles();
+      const binding = resolveOperatorBinding(unit, profiles);
+      const snapshot = "reason" in binding ? { failure: binding } : {
+        unit: { harnessRuntime: unit.harnessRuntime, profileId: unit.profileId, model: unit.model }, profile: binding.profile,
+        outputContract: operatorFaultContract(unit),
+      };
+      this.db.query("INSERT INTO operator_binding_snapshots(unit_run_id,attempt,binding) VALUES (?,?,?)").run(run.id, run.attempt, json(snapshot));
+      const event = this.appendEvent("operator.binding.evaluated", { runId: run.runId, unitRunId: run.id, attempt: run.attempt,
+        ...dispatchBindingEvidence(unit, profiles) });
+      return { binding, event };
+    }).immediate();
+  }
+
+  blockOperatorBinding(run: UnitRun, unit: BusinessUnit, details: OperatorFaultDetails) {
+    return this.db.transaction(() => {
+      const current = this.getUnitRun(run.runId, run.id);
+      if (current?.status !== "queued" || current.attempt !== run.attempt) return;
+      if (!this.writeUnitRunOutcome(run.id, "blocked", [], details.reason)) return;
+      const event = this.appendEvent("operator.run.blocked", { runId: run.runId, unitRunId: run.id, attempt: run.attempt, ...details });
+      const queued = this.queueOperatorFault(run, unit, { ...details, outputContract: operatorFaultContract(unit) });
+      return { ...queued, events: [event, ...queued.events] };
+    }).immediate();
+  }
+
+  private queueOperatorFault(run: UnitRun, unit: BusinessUnit, details: OperatorFaultDetails) {
+    const fault = this.db.query<{ details: string; signal_id: string }>(
+      "SELECT details,signal_id FROM operator_faults WHERE unit_run_id=? AND attempt=?",
+    ).get(run.id, run.attempt);
+    const input = operatorFaultSignal(unit, run, fault ? JSON.parse(fault.details) as OperatorFaultDetails : details);
+    const queued = this.enqueueOperatorSignal(input, fault?.signal_id);
+    const at = this.timestamp();
+    if (!fault) this.db.query(
+      "INSERT INTO operator_faults(unit_run_id,attempt,reason,details,status,signal_id,created_at,updated_at) VALUES (?,?,?,?,'open',?,?,?)",
+    ).run(run.id, run.attempt, details.reason, json(details), queued.signal.id, at, at);
+    return queued;
+  }
+
+  pendingUnitFaultInbox(unitRunId: string, attempt: number): string | undefined {
+    return this.db.query<{ foreman_inbox_id: string }>(`
+      SELECT signal.foreman_inbox_id FROM operator_faults AS fault
+      JOIN operator_foreman_signals AS signal ON signal.id=fault.signal_id
+      WHERE fault.unit_run_id=? AND fault.attempt=? AND fault.status='open'
+    `).get(unitRunId, attempt)?.foreman_inbox_id;
+  }
+
+  recordOperatorImageWait(run: UnitRun, unit: BusinessUnit): string | undefined {
+    return this.db.transaction(() => {
+      const updated = this.db.query("UPDATE unit_runs SET error='operator-image-unavailable' WHERE id=? AND attempt=? AND status='queued'")
+        .run(run.id, run.attempt);
+      if (!updated.changes) return undefined;
+      const queued = this.queueOperatorFault(run, unit, { reason: "operator-image-unavailable", outputContract: operatorFaultContract(unit) });
+      return queued.duplicate ? undefined : queued.envelope.id;
+    }).immediate();
+  }
+
+  recoverOperatorFaults(): Event[] {
+    return this.db.transaction(() => {
+      const events: Event[] = [];
+      for (const row of this.db.query(recoverableOperatorFaults).all(...recoverableOperatorFaultParams)) {
+        const run = this.unitRunFromRow(row);
+        const unit = this.getBusinessUnit(run.unitId);
+        const details = unit && unitFaultDetails(unit, run);
+        if (unit && details) {
+          delete details.outputContract;
+          events.push(...this.queueOperatorFault(run, unit, details).events);
+        }
+      }
+      const cutoff = new Date(this.clock.now().getTime() - 60_000).toISOString();
+      const unattended = this.db.query<UnattendedFault>(unattendedFaults).all(cutoff);
+      for (const fault of unattended) {
+        const unit = this.getBusinessUnit(fault.unit_id)!;
+        const grant = unit.profileId ? this.getPlatformRecord(operatorCredentialKey(unit.profileId))?.value : undefined;
+        const digest = followupEvidence(unit, this.listHarnessProfiles(), grant, fault.last_card_change);
+        const claimed = this.db.query("INSERT OR IGNORE INTO operator_fault_followups(signal_id,evidence_digest,created_at) VALUES (?,?,?)")
+          .run(fault.signal_id, digest, this.timestamp());
+        if (!claimed.changes) continue;
+        const run = this.getUnitRun(fault.run_id, fault.unit_run_id)!;
+        const input = operatorFaultSignal(unit, run, JSON.parse(fault.details));
+        const queued = this.enqueueOperatorSignal(input, fault.signal_id, fault.inbox_id);
+        this.db.query("UPDATE operator_faults SET status='open',updated_at=? WHERE signal_id=?").run(this.timestamp(), fault.signal_id);
+        this.db.query("UPDATE action_requests SET status='open',updated_at=? WHERE id=?").run(this.timestamp(), `action:${fault.signal_id}`);
+        events.push(...queued.events);
+      }
+      return events;
+    }).immediate();
   }
 
   waitForOperatorPermission(input: OperatorSignalInput, outputs: string[], ownerToken: string) {
@@ -2103,7 +2254,39 @@ export class SqliteStore {
     `).run(unit.runId, unit.runId, timestamp, unit.runId);
     this.db.query("UPDATE business_units SET status=?, updated_at=? WHERE id=?")
       .run(status === "completed" ? "ready" : status, timestamp, unit.unitId);
+    if (status === "completed") {
+      if (unit.outputs.length && definition?.kind === "machine") {
+        this.db.query("UPDATE unit_runs SET accepted_output_contract='machine' WHERE id=?").run(unit.id);
+      } else if (unit.outputs.length && definition?.kind === "operator") {
+        const snapshot = this.db.query<{ binding: string }>("SELECT binding FROM operator_binding_snapshots WHERE unit_run_id=? AND attempt=?")
+          .get(unit.id, unit.attempt);
+        const contract = snapshot && parseJson(snapshot.binding).outputContract;
+        if (typeof contract === "string") {
+          this.db.query("UPDATE unit_runs SET accepted_output_contract=? WHERE id=?").run(contract, unit.id);
+          this.db.query(markOperatorFaultVerification).run(unit.runId, unit.unitId, contract);
+        }
+      }
+      this.verifyOperatorFaults(unit.runId, timestamp);
+    } else if (definition && !operatorBindingFaultReasons.some((reason) => reason === unit.error)) {
+      const details = unitFaultDetails(definition, unit);
+      if (details) this.queueOperatorFault(unit, definition, details);
+    }
     return unit;
+  }
+
+  private verifyOperatorFaults(runId: string, at: string): void {
+    type Fault = { unit_run_id: string; attempt: number; signal_id: string };
+    const faults = [
+      ...this.db.query<Fault & { details: string; accepted_output_contract: string }>(verifiedOperatorFaults).all(runId).filter(hasMatchingOperatorFaultContract),
+      ...this.db.query<Fault>(linkedVerifiedOperatorFaults).all(runId),
+    ];
+    for (const fault of faults) {
+      this.db.query("UPDATE operator_faults SET status='resolved',updated_at=? WHERE unit_run_id=? AND attempt=?")
+        .run(at, fault.unit_run_id, fault.attempt);
+      this.db.query(verifiedFaultEnvelope).run(fault.signal_id);
+      this.db.query("UPDATE operator_foreman_signals SET status='resolved',updated_at=? WHERE id=?").run(at, fault.signal_id);
+      this.recordActionReceiptInTransaction(`action:${fault.signal_id}`, "returned", { runId, unitRunId: fault.unit_run_id }, "operator-fault-verified", at);
+    }
   }
 
   private businessGraph(businessSystemId: string): { edges: BusinessRunEdge[]; nodes?: Set<string> } {
@@ -2146,7 +2329,7 @@ export class SqliteStore {
   }
 
   private businessUnitFromRow(row: any): BusinessUnit {
-    return { id: row.id, businessSystemId: row.business_system_id, projectId: row.project_id ?? undefined, kind: row.kind, name: row.name, harnessRuntime: row.harness_runtime ?? undefined, model: row.model ?? undefined, machineRef: row.machine_ref ?? undefined, status: row.status, metadata: parseJson(row.metadata), createdAt: row.created_at, updatedAt: row.updated_at };
+    return { id: row.id, businessSystemId: row.business_system_id, projectId: row.project_id ?? undefined, kind: row.kind, name: row.name, harnessRuntime: row.harness_runtime ?? undefined, profileId: row.profile_id ?? undefined, model: row.model ?? undefined, machineRef: row.machine_ref ?? undefined, status: row.status, metadata: parseJson(row.metadata), createdAt: row.created_at, updatedAt: row.updated_at };
   }
 
   private businessRunFromRow(row: any): BusinessRun {
@@ -2154,7 +2337,7 @@ export class SqliteStore {
   }
 
   private unitRunFromRow(row: any): UnitRun {
-    return { id: row.id, runId: row.run_id, unitId: row.unit_id, status: row.status, sessionId: row.session_id ?? undefined, inputs: parseList(row.inputs), outputs: parseList(row.outputs), error: row.error ?? undefined, createdAt: row.created_at, updatedAt: row.updated_at };
+    return { id: row.id, runId: row.run_id, unitId: row.unit_id, attempt: Number(row.attempt), status: row.status, sessionId: row.session_id ?? undefined, inputs: parseList(row.inputs), outputs: parseList(row.outputs), error: row.error ?? undefined, createdAt: row.created_at, updatedAt: row.updated_at };
   }
 
   private machineAttemptFromRow(row: any): MachineAttempt {
@@ -2676,12 +2859,23 @@ export class SqliteStore {
   }
 
   private recordActionReceiptInTransaction(actionId: string, outcome: ActionReceiptOutcome, result: Record<string, unknown> = {}, reason?: string, at = this.timestamp()): ActionReceipt | undefined {
-    const action = this.db.query("SELECT id,correlation_id FROM action_requests WHERE id=?").get(actionId) as { id: string; correlation_id?: string } | undefined;
+    const action = this.db.query<{ id: string; correlation_id?: string; source_id: string; fault_status: string | null }>(
+      "SELECT action.id,action.correlation_id,action.source_id,fault.status AS fault_status FROM action_requests AS action LEFT JOIN operator_faults AS fault ON fault.signal_id=action.source_id WHERE action.id=?",
+    ).get(actionId);
     if (!action) return undefined;
+    if (action.fault_status && reason !== "operator-fault-verified") {
+      if (action.fault_status === "resolved" || action.fault_status === "cancelled") return this.getActionReceipt(actionId);
+      // A finished mailbox call is evidence of an action. Only a live human request transfers ownership.
+      const pendingHuman = this.db.query("SELECT card.id FROM human_action_cards card JOIN operator_foreman_signals signal ON signal.id=? WHERE card.status IN ('open','claimed') AND card.source_ref IN (signal.id,signal.foreman_inbox_id) LIMIT 1").get(action.source_id);
+      action.fault_status = pendingHuman ? "waiting_human" : "open";
+      this.db.query("UPDATE operator_faults SET status=?,updated_at=? WHERE signal_id=?").run(action.fault_status, at, action.source_id);
+    }
     const receiptId = `receipt:${actionId}`;
     this.db.query(`INSERT OR REPLACE INTO action_receipts(id,correlation_id,action_id,outcome,result,reason,created_at)
       VALUES (?,?,?,?,?,?,?)`).run(receiptId, action.correlation_id ?? `corr:${actionId}`, actionId, outcome, json(result), reason ?? null, at);
-    const status: ActionRequestStatus = outcome === "applied" ? "applied" : outcome === "returned" ? "resolved" : outcome === "no_change" ? "waiting_human" : "failed";
+    const status: ActionRequestStatus = action.fault_status && reason !== "operator-fault-verified"
+      ? action.fault_status === "waiting_human" ? "waiting_human" : "open"
+      : outcome === "applied" ? "applied" : outcome === "returned" ? "resolved" : outcome === "no_change" ? "waiting_human" : "failed";
     this.db.query("UPDATE action_requests SET status=?,updated_at=? WHERE id=?").run(status, at, actionId);
     return this.actionReceiptFromRow(this.db.query("SELECT * FROM action_receipts WHERE action_id=?").get(actionId));
   }
@@ -2717,21 +2911,26 @@ export class SqliteStore {
     return feedback;
   }
 
-  enqueueOperatorSignal(input: OperatorSignalInput): { signal: OperatorSignal; message: TalkMessage; envelope: ForemanEnvelope; events: Event[]; duplicate: boolean } {
+  enqueueOperatorSignal(input: OperatorSignalInput, faultSignalId?: string, previousInboxId?: string): { signal: OperatorSignal; message: TalkMessage; envelope: ForemanEnvelope; events: Event[]; duplicate: boolean } {
     return this.db.transaction(() => {
       const existing = this.db.query("SELECT * FROM operator_foreman_signals WHERE dedupe_key=?").get(input.dedupeKey) as any;
       if (existing) {
         const signal = this.operatorSignalFromRow(existing);
         const envelope = existing.foreman_inbox_id ? this.getForemanMessage(existing.foreman_inbox_id) : undefined;
         const message = envelope ? this.db.query("SELECT * FROM business_talk_messages WHERE id=?").get(envelope.messageId) as any : undefined;
-        if (!envelope || !message) throw new Error("operator signal is missing its Foreman message");
-        return { signal, message: { id: message.id, role: message.role, body: message.body, metadata: parseJson(message.metadata), createdAt: message.created_at }, envelope, events: [], duplicate: true };
+        if (envelope && message && envelope.id !== previousInboxId) {
+          if (faultSignalId) this.ensureActionForSignal(signal, envelope.id, this.timestamp());
+          return { signal, message: { id: message.id, role: message.role, body: message.body, metadata: parseJson(message.metadata), createdAt: message.created_at }, envelope, events: [], duplicate: true };
+        }
+        if (faultSignalId !== signal.id) throw new Error("operator signal is missing its Foreman message");
+        if (envelope) this.db.query("UPDATE foreman_outbox SET status='failed' WHERE id=? AND status='queued'").run(envelope.id);
       }
       const createdAt = this.timestamp();
       const permissionRequest = input.permissionRequest ? validateOperatorSandboxGrant(input.permissionRequest) : undefined;
       if (permissionRequest && input.kind !== "permission_request") throw new Error("PERMISSION_REQUEST_INVALID:kind");
-      const signal: OperatorSignal = { ...input, ...(permissionRequest ? { permissionRequest } : {}), id: this.uuid(), status: "queued", createdAt };
-      this.db.query(`INSERT INTO operator_foreman_signals
+      const signal: OperatorSignal = existing ? this.operatorSignalFromRow(existing)
+        : { ...input, ...(permissionRequest ? { permissionRequest } : {}), id: faultSignalId ?? this.uuid(), status: "queued", createdAt };
+      if (!existing) this.db.query(`INSERT INTO operator_foreman_signals
         (id,run_id,unit_run_id,unit_id,business_system_id,project_id,kind,severity,summary,detail,required_resource,requested_action,permission_request,refs,source,requires_action,dedupe_key,status,created_at,updated_at)
         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
         .run(signal.id, signal.runId, signal.unitRunId, signal.unitId, signal.businessSystemId, signal.projectId ?? null,
@@ -2744,7 +2943,7 @@ export class SqliteStore {
         business_system_id: signal.businessSystemId, project_id: signal.projectId, refs: signal.refs,
         detail: signal.detail, required_resource: signal.requiredResource, requested_action: signal.requestedAction,
         permission_request: signal.permissionRequest,
-        requires_action: signal.requiresAction,
+        requires_action: signal.requiresAction, ...(previousInboxId && { previous_inbox_id: previousInboxId }),
       } });
       this.bridgeHumanTalk(message.id, message.body, "operator");
       const envelope = this.queueForemanMessage(message.id, message.body);
@@ -2752,8 +2951,9 @@ export class SqliteStore {
       this.db.query("UPDATE business_talk_messages SET metadata=? WHERE id=?").run(json(message.metadata), message.id);
       this.db.query("UPDATE operator_foreman_signals SET foreman_inbox_id=?,updated_at=? WHERE id=?").run(envelope.id, createdAt, signal.id);
       if (signal.requiresAction) this.ensureActionForSignal(signal, envelope.id, createdAt);
+      if (faultSignalId) this.db.query("UPDATE action_requests SET foreman_inbox_id=? WHERE id=?").run(envelope.id, `action:${signal.id}`);
       const events = [
-        this.appendEvent("operator.signal.created", signal),
+        this.appendEvent(existing || faultSignalId ? "operator.signal.recovered" : "operator.signal.created", signal),
         this.appendEvent("talk.message.created", message),
         this.appendEvent("foreman.message.queued", envelope),
       ];
@@ -2786,6 +2986,18 @@ export class SqliteStore {
       ];
       return { message, envelope, events };
     }).immediate();
+  }
+
+  enqueueOperatorConfigurationTasks(tasks: readonly OperatorConfigurationTask[]) {
+    return this.db.transaction(() => tasks.flatMap(({ key, body, metadata }) => {
+      const recordKey = `operator-configuration:${createHash("sha256").update(key).digest("hex")}`;
+      const inboxId = this.getPlatformRecord(recordKey)?.value.inboxId;
+      const prior = typeof inboxId === "string" ? this.getForemanMessage(inboxId) : undefined;
+      if (prior?.status === "queued" || prior?.status === "claimed") return [];
+      const task = this.enqueueForemanTalk({ role: "system", body, metadata });
+      this.setPlatformRecord(recordKey, { inboxId: task.envelope.id });
+      return [task];
+    })).immediate();
   }
 
   listTalkMessages(limit?: number): TalkMessage[] {
@@ -2928,13 +3140,14 @@ export class SqliteStore {
       const linkedSignals = this.db.query<PermissionSignalRow>(permissionTurnSignals).all(id);
       const { pending, reason } = permissionTurnDisposition(linkedSignals, result.businessStatus);
       const businessStatus = reason ? "no_change" : result.businessStatus;
+      const faultOutcome = faultTurnOutcome(linkedSignals.find(signal => signal.fault_status)?.fault_status, businessStatus);
       const businessReason = reason ?? result.businessReason;
       const elapsedMs = elapsedMilliseconds(current.started_at ?? current.queued_at ?? current.created_at, completedAt);
       const completed = this.db.query("UPDATE foreman_outbox SET status='done',completed_at=?,last_event_at=?,elapsed_ms=?,business_status=?,business_reason=? WHERE id=? AND status='claimed' AND (? IS NULL OR claim_token=?)")
-        .run(completedAt, completedAt, elapsedMs, businessStatus ?? "no_change", businessReason ?? null, id, result.claimToken ?? null, result.claimToken ?? null);
+        .run(completedAt, completedAt, elapsedMs, faultOutcome ?? businessStatus ?? "no_change", businessReason ?? null, id, result.claimToken ?? null, result.claimToken ?? null);
       if (!completed.changes) return [];
       const events: Event[] = [];
-      if (pending.length || Object.hasOwn(result, "businessStatus")) {
+      if (pending.length || linkedSignals.some(({ source }) => source === operatorFaultSource) || Object.hasOwn(result, "businessStatus")) {
         const outcome: ActionReceiptOutcome = businessStatus === "applied" ? "applied" : businessStatus === "failed" ? "failed" : "no_change";
         for (const signal of linkedSignals) {
           if (!signal.requires_action || signal.source === businessResourceSource) continue;

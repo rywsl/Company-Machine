@@ -8,6 +8,7 @@ import { foremanCredentialAsync, redactForemanText } from "./foreman-credentials
 import { operatorContainerNetwork } from "./operator-binding";
 
 const verificationReply = "MAO-OK";
+export const activeForemanProfileKey = "active-foreman-harness-profile";
 export type HarnessVerificationReasonCode = "HARNESS_NOT_FOUND" | "BASE_URL_INVALID" | "CREDENTIAL_MISSING" | "RUNTIME_UNAVAILABLE" | "TRANSPORT_UNAVAILABLE" | "TEXT_ONLY_REQUIRED" | "TEXT_MISMATCH" | "SESSION_FAILED" | "TIMEOUT" | "CANCELLED" | "HARNESS_ERROR";
 export type HarnessVerificationResponseKind = "text" | "tool" | "record" | "secret_request" | "operator_signal" | "empty";
 type Outcome = { state: "verified" | "failed"; reason: string; reasonCode: HarnessVerificationReasonCode; responseKind: HarnessVerificationResponseKind; responseText?: string };

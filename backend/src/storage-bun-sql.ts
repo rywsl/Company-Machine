@@ -211,7 +211,9 @@ function mysqlIdentifiers(sql: string): string {
       const structuralKey = lower === "key" && ["primary", "unique", "foreign", "duplicate"].includes(previousWord ?? "");
       const orderBy = lower === "by" && (previousWord === "order" || previousWord === "group");
       const reservedColumn = ["trigger", "key", "value", "at", "by"].includes(lower);
-      if (boundary && reservedColumn && !createObject && !structuralKey && !orderBy) {
+      const reservedAlias = ["signal", "grant", "system"].includes(lower)
+        && (previousWord === "as" || previousWord === "operator_foreman_signals" || previousWord === "business_systems" || after === ".");
+      if (boundary && (reservedAlias || (reservedColumn && !createObject && !structuralKey && !orderBy))) {
         result += `\`${token}\``;
         index += token.length - 1;
         continue;

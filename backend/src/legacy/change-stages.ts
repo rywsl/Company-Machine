@@ -68,7 +68,7 @@ export class ChangeSetStages {
         const lease = ChangeStageLease.acquire(this.store.context.db, active.id);
         if (lease) {
           try {
-            const snapshot = await this.store.epochs.materialize(epoch);
+            const snapshot = await this.store.epochs.materializeCurrent(epoch);
             const rebuild = prepareConversionRebuild(this.store.context);
             lease.write(() => {
               if (this.store.epochs.pointers().active === epoch) rebuildResolvedRuns(this.store.context, snapshot, active.id, rebuild);
@@ -133,9 +133,9 @@ export class ChangeSetStages {
 
   private async verify(lease: ChangeStageLease, change: ChangeSet): Promise<ChangeSet> {
     const { epochs, context } = this.store;
-    const base = await epochs.materialize(change.base_epoch);
+    const base = await epochs.materializeCurrent(change.base_epoch);
     let candidate: Snapshot;
-    try { candidate = await epochs.materialize(change.commit); }
+    try { candidate = await epochs.materializeCurrent(change.commit); }
     catch (error) {
       if (error instanceof FactoryError && error.code === "REGISTRY_INVALID") {
         const rejected = verificationReject(error.code, { diags: error.detail.diags ?? [] });
@@ -155,8 +155,8 @@ export class ChangeSetStages {
       await epochs.syncRefs();
       return rejected;
     }
-    const active = await epochs.materialize(change.base_epoch);
-    const candidate = await epochs.materialize(change.commit);
+    const active = await epochs.materializeCurrent(change.base_epoch);
+    const candidate = await epochs.materializeCurrent(change.commit);
     const rollout = object(object(change.document.spec).rollout);
     const shadow = object(rollout.shadow);
     const goldenOnly = change.risk_tier === "T1" && shadow.runs === undefined;
@@ -285,8 +285,8 @@ export class ChangeSetStages {
 
   private async completeRollout(lease: ChangeStageLease, change: ChangeSet, outcome: "promote" | "discard" | "rollback", violation?: Data): Promise<ChangeSet> {
     const { epochs, context } = this.store;
-    const candidate = outcome === "promote" ? await epochs.materialize(change.commit) : undefined;
-    const restored = outcome === "rollback" ? await epochs.materialize(change.base_epoch) : undefined;
+    const candidate = outcome === "promote" ? await epochs.materializeCurrent(change.commit) : undefined;
+    const restored = outcome === "rollback" ? await epochs.materializeCurrent(change.base_epoch) : undefined;
     // MySQL DDL implicitly commits. Finish schema preparation before fencing pointer and stage writes.
     const rebuild = candidate && prepareConversionRebuild(context);
     const conversions = restored && new ConversionStore(context);

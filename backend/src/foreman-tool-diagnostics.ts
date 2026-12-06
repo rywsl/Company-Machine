@@ -13,7 +13,8 @@ const token = (value: unknown, pattern: RegExp) => typeof value === "string" && 
 export function foremanMailboxReceipt(data: Record<string, unknown>) {
   const op = token(data.op, /^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*){1,6}$/);
   const code = token(data.code, /^[A-Z][A-Z0-9_]{0,70}$/);
-  return { ...(op && { op }), ok: data.ok === true, ...(code && { code }) };
+  const effect = typeof data.effect === "string" && ["read", "written", "pending", "blocked"].includes(data.effect) ? data.effect : undefined;
+  return { ...(op && { op }), ok: data.ok === true, ...(code && { code }), ...(effect && { effect }) };
 }
 
 export function foremanToolReceipt(data: Record<string, unknown>, phase: "started" | "finished") {

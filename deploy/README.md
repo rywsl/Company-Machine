@@ -46,6 +46,41 @@ curl --fail http://127.0.0.1:3000/readyz
 
 `mao-control-plane.Containerfile` remains available for building a portable Web image. Running the full control plane inside a container requires an explicit host-path mapping design for Podman and local project mounts. The service unit above is the production path for the complete business workflow.
 
+## Host-managed control-plane releases
+
+Install the maintenance launcher from a trusted checkout outside the directories used for candidate builds. Give the maintenance service permission to restart the enrolled control-plane service. Give the control-plane service read access to sealed build slots and the release journal. Keep the maintenance configuration, source reference, validation inventory, checkpoints, and Constitution authority under separate host or CI ownership. Configure the rootless verification image with the pinned Bun version, Git, tar, and the lockfile's package cache at `/opt/mao-release-cache`.
+
+Set `MAO_MAINTENANCE_DIR` to the absolute directory containing `resources.json`. Register the control-plane service and its local health endpoints. Under `release`, set the matching `resource`, the first validated Git SHA in `initial`, a protected CI-managed Git reference in `sourceRef`, and the digest-pinned rootless validation `image`. Set the absolute executable paths in `git` and `podman`. Set separate absolute directories for `repository`, `slots`, `inventory`, `checkpoints`, `factoryRoot`, and `authority`. An optional `approvals` directory lets trusted CI record per-revision exceptions or refusals. Protect the enrolled source reference from direct writes by the control plane and Foreman.
+
+Configure `revisionProbe` to use the deployed `/healthz` endpoint. It must report the current `buildRevision` and `constitutionVersion`. Configure `readinessProbe` to use `/readyz`. Configure `businessProbe` to use a local, read-only representative business endpoint. Set `businessField` and `businessValue` to the expected JSON result. The host checks all three after starting a candidate or a rollback target.
+
+Initialize the separately managed Constitution authority with the human administrator's public key. Keep the signing private key outside the service accounts. Configure the enrolled control-plane service to invoke the stable launcher and the independent maintenance service to invoke the supervisor.
+
+```bash
+bun run tools/constitution-authority.ts init /srv/mao-authority /secure/constitution-public.pem
+bun run backend/src/cli.ts maintenance enroll
+bun run backend/src/cli.ts maintenance serve
+```
+
+Run `factory maintenance launch` as the registered runtime service account. The launcher checks the selected build against the protected inventory, passes the signed Constitution version floor and starts the sealed `backend/src/index.ts`. The slot contains the CLI, worker bridges, MRL specifications, Harness build assets, browser dependency and compiled frontend. The process manager should stop the launcher and its child together.
+
+After independent CI moves the protected source reference to an eligible candidate, request and observe a rollout.
+
+```bash
+bun run backend/src/cli.ts maintenance release "$candidate_sha" "$current_sha" "$request_id"
+bun run backend/src/cli.ts maintenance releases
+curl --fail http://127.0.0.1:3000/healthz
+curl --fail http://127.0.0.1:3000/readyz
+```
+
+If the deployment grants routine release requests to Foreman, set `release.allowForeman: true` in the host registration. A writable factory-scope Foreman turn can discover and use `maintenance.releases`, `maintenance.release`, and `maintenance.rollback` through its mailbox. It supplies full commit IDs for the requested and expected active revisions. The host still controls source eligibility, sealed artifacts, rollback targets, and the signed Constitution floor.
+
+To enable source repair, register a separate absolute `candidateRepository` directory and the source file or directory prefixes in `candidatePaths`. A factory-scope Foreman turn calls `maintenance.source.begin` with the current active SHA in `expected`. It reads files in the returned workspace through `maintenance.source.read`, then calls `maintenance.source.commit` with the same SHA, a message and the edited files. Each edit supplies the relative `path`, the expected prior SHA-256 digest and the new text in `content`. A null digest identifies a new file and null content deletes an existing file. The supervisor keeps the resulting commit under its own candidate ref. Separate turns have separate workspaces.
+
+The host can verify and publish candidates affecting paths registered in `candidateNonDataPaths` with its existing isolated build and recovery checks. For changes outside those paths or involving storage and migrations, enroll independent CI to validate the candidate and exact rollback compatibility, then write the matching `REVISION.json` receipt under `approvals`. The receipt contains `revision`, `allowed` and `rollbackCompatible`. Source repair cannot edit the supervisor, deployment registration, protected refs or signed Constitution. 
+
+Verify the business probe returns the registered value. For a rollback drill with a disposable factory, submit an independently validated candidate whose business result differs. Confirm the release journal reaches `rolled_back`, the three probes return results from the prior revision, and `bun run tools/constitution-authority.ts status /srv/mao-authority MIN_VERSION` still meets the pre-release signed version. For a planned rollback, use `factory maintenance rollback PREVIOUS_SHA CURRENT_SHA REQUEST_ID`. The supervisor creates and actually restores a SQLite checkpoint in a separate directory before switching slots. Release switches rely on database-compatible schema changes.
+
 ## Browser runtime
 
 The built-in browser prefers an installed, pinned **Google Chrome** and never downloads a browser at process startup. Downloads happen only after an administrator enables the built-in browser feature and no usable installation exists.

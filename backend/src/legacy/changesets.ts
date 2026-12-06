@@ -206,7 +206,7 @@ export class ChangeSetStore {
 
   approvals(id: string, candidate: Snapshot): string[] {
     const change = this.get(id);
-    if (candidate.epoch !== change.commit) throw new FactoryError("EPOCH_MISMATCH", "复核需要候选快照", { id, epoch: candidate.epoch });
+    if ((candidate.registryCommit ?? candidate.epoch) !== change.commit) throw new FactoryError("EPOCH_MISMATCH", "复核需要候选快照", { id, epoch: candidate.epoch });
     return this.context.db.query<{ runtime: string; runtime_digest: string }>(
       "SELECT runtime, runtime_digest FROM reviews WHERE changeset_id=? AND verdict='approve' ORDER BY runtime",
     ).all(id).filter(({ runtime, runtime_digest }) => runtime !== change.proposer_runtime

@@ -32,6 +32,7 @@ export interface BusinessUnit {
   kind: BusinessUnitKind;
   name: string;
   harnessRuntime?: string;
+  profileId?: string;
   model?: string;
   machineRef?: string;
   status: BusinessUnitStatus;
@@ -63,6 +64,7 @@ export interface UnitRun {
   id: string;
   runId: string;
   unitId: string;
+  attempt: number;
   status: UnitRunStatus;
   sessionId?: string;
   inputs: string[];
@@ -206,7 +208,8 @@ export interface ForemanEnvelope {
   lastEventAt?: string;
   completedAt?: string;
   elapsedMs?: number;
-  businessStatus?: "not_started" | "in_progress" | "applied" | "no_change" | "blocked_environment" | "blocked_input" | "failed";
+  businessStatus?: "not_started" | "in_progress" | "applied" | "no_change" | "blocked_environment" | "blocked_input" | "failed"
+    | "diagnosis_pending" | "verification_pending" | "verified";
   businessReason?: string;
 }
 
@@ -259,7 +262,7 @@ export interface OperatorSignal {
   requestedAction?: string;
   permissionRequest?: import("./runtime-revisions").OperatorSandboxGrant;
   refs: string[];
-  source: "harness" | "script" | "platform" | "resource_dispatch";
+  source: "harness" | "script" | "platform" | "resource_dispatch" | "operator-binding-fault";
   requiresAction: boolean;
   dedupeKey: string;
   status: OperatorSignalStatus;

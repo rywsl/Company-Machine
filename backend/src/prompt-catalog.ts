@@ -110,6 +110,9 @@ const catalog: Record<PlatformLocale, Record<PromptKey, PromptTemplate>> = {
 
 export function promptText(locale: PlatformLocale | undefined, key: PromptKey, values: PromptValues = {}): string {
   const template = catalog[locale ?? "zh-CN"][key];
+  if (key === "foreman.mailboxContract" && locale === "en-US") {
+    return `${template} Use management.capabilities with an optional prefix to discover management operations. Use management.help with op to read the operation's identity, scope, parameters and verification steps. Both operations are read-only in plan mode.`;
+  }
   return typeof template === "function" ? template(values) : template;
 }
 

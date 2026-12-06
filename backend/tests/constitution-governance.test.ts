@@ -1,21 +1,58 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { generateKeyPairSync } from "node:crypto";
+import { existsSync, mkdtempSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createApp } from "../src/server";
 import { createAsyncApp } from "../src/async-server";
 import { constitutionActiveKey, constitutionDraftKey, constitutionLegacyKey } from "../src/constitution-governance";
+import { adoptConstitution, initializeConstitutionAuthority, readConstitutionAuthority } from "../src/constitution-authority";
+import { restoreBackup } from "../src/backup";
+import type { OfficialSpawn } from "../src/harness";
 
 for (const backend of ["sync", "async"] as const) {
   test(`${backend} constitution compiles drafts and applies a current proposal only after administrator signoff`, async () => {
     const root = mkdtempSync(join(tmpdir(), "mao-constitution-governance-"));
     const path = join(root, "state.db");
+    const storageRoot = join(root, "factory");
     const oldScopes = process.env.MAO_AUTH_SCOPES_JSON;
     const oldCsrf = process.env.MAO_CSRF_TOKEN;
+    const oldAuthority = process.env.MAO_CONSTITUTION_AUTHORITY_DIR;
+    const authority = join(root, "authority");
+    const { publicKey, privateKey } = generateKeyPairSync("ed25519", {
+      publicKeyEncoding: { type: "spki", format: "pem" }, privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    });
+    initializeConstitutionAuthority(authority, publicKey);
+    process.env.MAO_CONSTITUTION_AUTHORITY_DIR = authority;
     process.env.MAO_AUTH_SCOPES_JSON = JSON.stringify({ "admin-first": { role: "admin" }, "admin-second": { role: "admin" }, "agent-fixture": { role: "foreman" } });
     process.env.MAO_CSRF_TOKEN = "csrf-fixture";
-    const app = backend === "sync" ? createApp({ dbPath: path, legacyPath: ":memory:", storageRoot: root, dispatchWork: false })
-      : createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://" + path }, ensureRuntime: async () => {} });
+    const naturalText = "Lower the candidate budget.";
+    let source = "";
+    const mailboxReplies: unknown[] = [];
+    const spawn: OfficialSpawn = async (_, options) => {
+      const mailbox = options.foremanMailbox!;
+      const send = async (index: string, op: string, args: Record<string, string>) => {
+        const id = "r-" + index.padStart(32, "0");
+        const request = join(mailbox, "requests", id + ".json");
+        const response = join(mailbox, "responses", id + ".json");
+        await Bun.write(request + ".part", JSON.stringify({ id, op, args }));
+        renameSync(request + ".part", request);
+        for (let i = 0; i < 200 && !existsSync(response); i++) await new Promise(resolve => setTimeout(resolve, 10));
+        return Bun.file(response).json();
+      };
+      mailboxReplies.push(await send("1", "platform.constitution.draft.save", { naturalText, compiledMrl: source }));
+      mailboxReplies.push(await send("2", "platform.constitution.propose", { mrlSource: source }));
+      return { stdout: new ReadableStream({ start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"type":"result","result":"Draft submitted"}\n'));
+        controller.close();
+      } }), kill() {} };
+    };
+    const syncApp = backend === "sync" ? createApp({
+      dbPath: path, legacyPath: ":memory:", storageRoot, dispatchWork: false, foreman: { spawn },
+      runtime: { health: async () => ({ available: true, platform: "linux", executable: "fixture", machine: null, rootless: null }) },
+    }) : undefined;
+    const app = syncApp
+      ?? createAsyncApp({ root: storageRoot, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://" + path }, ensureRuntime: async () => {}, spawn });
     const call = (pathname: string, method = "GET", data?: unknown, credential = "admin-first") => app.fetch(new Request("http://localhost" + pathname, {
       method, headers: { "content-type": "application/json", authorization: `Bearer ${credential}`, "x-mao-csrf": "csrf-fixture" },
       body: data === undefined ? undefined : JSON.stringify(data),
@@ -24,10 +61,22 @@ for (const backend of ["sync", "async"] as const) {
     const card = (id: string, action: string) => `/api/v1/human-actions/${id}/${action}`;
     const view = async () => (await call(base)).json();
     const approve = (id: string, token: string, credential?: string) => call(card(id, "answer"), "POST", { claim_token: token, by: "caller-supplied", answer: { action: "approve" } }, credential);
+    const sign = (proposal: { id: string; card: { payload: { base_version: number; base_digest: string; source: string; digest: string } } }) => {
+      const payload = proposal.card.payload;
+      return adoptConstitution(authority, privateKey, proposal.id, payload.base_version, payload.base_digest, payload.source, payload.digest);
+    };
     try {
       const store = await app.store;
       const original = await view();
       const compiled = `${original.source}\nlimit("test_candidate_usd", 25).\n`;
+      source = compiled;
+      await store.saveHarnessProfile({ role: "foreman", runtime: "claude-code", model: "fixture", baseUrl: "", mode: "session", image: "local/reviewer@sha256:" + "a".repeat(64) });
+      expect((await call(base + "/drafts", "PUT", { natural_text: naturalText })).status).toBe(200);
+      const inboxId = String((await store.getPlatformRecord(constitutionDraftKey))?.value.inboxId);
+      if (syncApp) await syncApp.foreman.dispatch(inboxId);
+      else for (let i = 0; i < 200 && (await store.getForemanMessage(inboxId))?.status !== "done"; i++) await new Promise(resolve => setTimeout(resolve, 10));
+      expect(mailboxReplies).toMatchObject([{ ok: true }, { ok: true, result: { status: "open" } }]);
+      expect(await view()).toMatchObject({ digest: original.digest, draft: { compiledMrl: compiled } });
       const draft = await (await call(base + "/drafts", "PUT", { natural_text: "Draft candidate", compiled_mrl: compiled })).json();
       expect(draft.draft.status).toBe("valid");
       expect(await view()).toMatchObject({ digest: original.digest, draft: { compiledMrl: compiled } });
@@ -49,17 +98,26 @@ for (const backend of ["sync", "async"] as const) {
       expect((await approve(proposal.id, claimed.claimToken, "admin-second")).status).toBe(409);
       expect((await approve(proposal.id, "incorrect-token")).status).toBe(409);
       expect(await view()).toMatchObject({ digest: original.digest });
+      expect(await (await approve(proposal.id, claimed.claimToken)).json()).toMatchObject({ code: "CONSTITUTION_HOST_SIGNATURE_REQUIRED" });
+      expect(() => readConstitutionAuthority(authority, 1)).toThrow("宿主宪法账本无法校验");
+      expect(sign(proposal)).toMatchObject({ version: 1, digest: proposal.validation.digest });
+      expect(readConstitutionAuthority(authority, 1).digest).toBe(proposal.validation.digest);
+      expect(() => sign(alternative)).toThrow("宪法签批所依据的版本已变化");
+      await expect(restoreBackup(join(root, "snapshot"), authority)).rejects.toMatchObject({ code: "CONSTITUTION_AUTHORITY_PATH_OVERLAP" });
       expect((await approve(proposal.id, claimed.claimToken)).status).toBe(200);
       expect((await approve(proposal.id, claimed.claimToken)).status).toBe(200);
       expect((await approve(alternative.id, other.claimToken)).status).toBe(409);
       expect(await view()).toMatchObject({ source: compiled, digest: proposal.validation.digest });
       expect((await store.getPlatformRecord(constitutionLegacyKey))?.value.value).toEqual(prior);
+      await store.setPlatformRecord(constitutionActiveKey, { ...prior, source: original.source });
+      expect(await view()).toMatchObject({ digest: proposal.validation.digest, version: 1 });
       expect((await store.getPlatformRecord(constitutionDraftKey))?.value.draft).toEqual(draft.draft);
       expect((await store.recentEvents(50)).filter(event => event.type === "constitution.updated")).toHaveLength(1);
     } finally {
       await app.shutdown();
       if (oldScopes === undefined) delete process.env.MAO_AUTH_SCOPES_JSON; else process.env.MAO_AUTH_SCOPES_JSON = oldScopes;
       if (oldCsrf === undefined) delete process.env.MAO_CSRF_TOKEN; else process.env.MAO_CSRF_TOKEN = oldCsrf;
+      if (oldAuthority === undefined) delete process.env.MAO_CONSTITUTION_AUTHORITY_DIR; else process.env.MAO_CONSTITUTION_AUTHORITY_DIR = oldAuthority;
       rmSync(root, { recursive: true, force: true });
     }
   });

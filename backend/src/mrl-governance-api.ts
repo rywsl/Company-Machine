@@ -153,6 +153,8 @@ export function resolveConstitutionFilePath(storageRoot: string): { path: string
   return { path: custom, kind: "builtin_reference" };
 }
 
+export function builtinConstitutionSource(): string { return referenceConstitution; }
+
 export function inspectConstitutionSource(storageRoot: string, storedSource?: { source: string; updatedAt?: string } | null, excludedUnverifiedSource?: string): ConstitutionSourceView {
   let source: string | undefined = storedSource?.source;
   let sourceKind: ConstitutionSourceView["sourceKind"] = storedSource ? "factory_custom" : "builtin_reference";

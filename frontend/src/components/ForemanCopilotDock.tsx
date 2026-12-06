@@ -39,6 +39,9 @@ const businessOutcomeLabels: Record<string, string> = {
   not_started: "业务尚未执行",
   in_progress: "业务执行中",
   applied: "业务已落库",
+  diagnosis_pending: "故障待继续诊断",
+  verification_pending: "已执行操作，等待业务验证",
+  verified: "业务已验证恢复",
   no_change: "对话完成，未产生业务变更",
   blocked_environment: "环境阻塞，业务未执行",
   blocked_input: "等待业务输入",
@@ -111,7 +114,8 @@ function collectForemanTimeline(logs: EventRecord[]): Map<string, ForemanTimelin
         id: log.id,
         kind: "mailbox",
         title: `邮箱操作: ${op}${target}`,
-        status: data.ok === false ? String(data.code ?? "失败") : "已生效",
+        status: data.ok === false ? String(data.code ?? "失败")
+          : ({ read: "已查询", written: "已写入", blocked: "仍阻塞", pending: "已受理" }[String(data.effect)] ?? "已返回"),
         at: log.at,
       });
       byInbox.set(inboxId, list);
@@ -224,6 +228,7 @@ export function ForemanCopilotDock({
   onRemoveReference,
   onClearReferences,
   onConfigureForeman,
+  onOpenRun,
   onOpenSecret,
   onOpenSettings,
   onRefresh,
@@ -246,6 +251,7 @@ export function ForemanCopilotDock({
   onRemoveReference: (id: string, kind: string) => void;
   onClearReferences: () => void;
   onConfigureForeman: () => void;
+  onOpenRun: (target: { systemId: string; runId: string; unitRunId?: string }) => void;
   onOpenSecret: (request: SecretRecord) => void;
   onOpenSettings: (section?: string) => void;
   onRefresh: () => Promise<void>;
@@ -742,6 +748,9 @@ export function ForemanCopilotDock({
 
         {groups.map(group => {
           const { key, inboxId, source, turn, view } = group;
+          const { business_system_id, run_id, unit_run_id } = source?.metadata ?? {};
+          const runTarget = typeof business_system_id === "string" && typeof run_id === "string"
+            ? { systemId: business_system_id, runId: run_id, unitRunId: typeof unit_run_id === "string" ? unit_run_id : undefined } : undefined;
           const turnPlan = inboxId ? plansByInbox.get(inboxId) : undefined;
           const events = inboxId ? timelineByInbox.get(inboxId) ?? [] : [];
           const attachedCards = inboxId ? cardsByInbox.get(inboxId) ?? [] : [];
@@ -887,6 +896,7 @@ export function ForemanCopilotDock({
               {lastMessage && (
                 <footer className="talk-turn-footer">
                   {historicalOrphan ? "历史孤立记录 · 不参与当前业务" : turn ? turnStatusLine(turn, lastMessage) : lastMessage.state}
+                  {runTarget && <button type="button" className="text-button" onClick={() => onOpenRun(runTarget)}>查看关联运行</button>}
                   {active && source && !view.systemBody && turn.cancellable && (
                     <button type="button" className="text-button" disabled={Boolean(cancelling)} onClick={() => void cancel(turn.id)}>
                       {cancelling === turn.id ? "取消中…" : "取消本轮"}

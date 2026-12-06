@@ -8,7 +8,8 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { PodmanError, resolveContainerImage, runCommand } from "../runtime/podman";
-import { selectedContainerClient } from "../runtime/selected";
+import { selectedContainerClient, selectedContainerProvider } from "../runtime/selected";
+import { machineBaseImage, openContainerLoopbackPort, type MachineServicePorts } from "../runtime/machine-service-ports";
 import { prepareHarnessEgress } from "./harness-sandbox";
 import { foremanMailboxTarget } from "./foreman-mailbox";
 import { projectSourceRoot, type ProjectSourceMount } from "./project-source-mounts";
@@ -125,6 +126,8 @@ export interface HarnessSessionRequest {
   requireSessionResume?: boolean;
   onOfficialSession?: (sessionId: string) => Promise<void>;
   foremanMode?: "plan" | "default";
+  /** Server-selected execution turn with an active management mailbox. */
+  foremanManagement?: boolean;
   foremanPreviousMode?: string;
   onForemanPreviousMode?: (mode: string, sessionId: string) => void | Promise<void>;
   onForemanPlanReview?: (body: string) => Promise<"execute" | "revise">;
@@ -135,6 +138,7 @@ export interface HarnessSessionRequest {
   /** Authorizes bridge networking under the Operator profile's baseline policy. */
   allowOperatorBridge?: boolean;
   egressBaseUrl?: string;
+  delegatedModelPort?: number;
   egressScope?: "base-url";
   foremanMailbox?: string;
   platformContractRoot?: string;
@@ -243,8 +247,8 @@ export type OfficialProcess = {
   kill(): void | Promise<void>;
 };
 
-type SpawnOptions = Pick<HarnessSessionRequest, "cwd" | "containerImage" | "deepSeekOperatorCheckpoint" | "pullPolicy" | "network" | "allowOperatorBridge" | "egressBaseUrl" | "egressScope" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "operatorWritableWorkspace" | "foremanWorkspace" | "foremanHome" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts" | "machineWorkspace">
-  & { env: Record<string, string>; stdout: "pipe"; stdin?: "pipe" | "ignore"; piModelsFile?: string; kimiConfigFile?: string; antigravitySettingsFile?: string; zcodeModel?: string; objectiveWorkerMailbox?: string; containerImageLaunch?: string; localLaunch?: string[] };
+type SpawnOptions = Pick<HarnessSessionRequest, "cwd" | "containerImage" | "deepSeekOperatorCheckpoint" | "pullPolicy" | "network" | "allowOperatorBridge" | "egressBaseUrl" | "egressScope" | "delegatedModelPort" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "operatorWritableWorkspace" | "foremanWorkspace" | "foremanHome" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts" | "machineWorkspace">
+  & { env: Record<string, string>; stdout: "pipe"; stdin?: "pipe" | "ignore"; foremanWorkspaceReadOnly?: boolean; piModelsFile?: string; kimiConfigFile?: string; antigravitySettingsFile?: string; zcodeModel?: string; objectiveWorkerMailbox?: string; containerImageLaunch?: string; localLaunch?: string[] };
 type HarnessRelay = Awaited<ReturnType<typeof prepareHarnessEgress>>;
 export type OfficialSpawn = (argv: string[], options: SpawnOptions) => OfficialProcess | Promise<OfficialProcess>;
 const SENSITIVE_ENDPOINT_QUERY = /(?:api[_-]?key|secret|token|password|authorization|credential)/i;
@@ -368,6 +372,10 @@ export function harnessEndpointEnv(definition: HarnessDefinition, baseUrl: strin
   return {};
 }
 
+function codexCliForemanContainer(request: HarnessSessionRequest): boolean {
+  return request.trustedForeman === true && Boolean(request.containerImage && request.foremanMailbox);
+}
+
 export function officialCliInvocation(definition: HarnessDefinition, request: HarnessSessionRequest): string[] {
   const prompt = `${request.contract}\n\n${request.task}`;
   const executable = resolveHarnessExecutable(definition, request.containerImage);
@@ -383,8 +391,19 @@ export function officialCliInvocation(definition: HarnessDefinition, request: Ha
       "-c", 'model_providers.mao_openai.wire_api="responses"',
       "-c", 'model_providers.mao_openai.env_key="OPENAI_API_KEY"',
     ] : [];
-    const trust = request.trustedForeman || request.operatorWritableWorkspace ? ["--dangerously-bypass-approvals-and-sandbox"] : [];
-    return [executable, "exec", ...(request.resumeId ? ["resume"] : []), "--json", "--skip-git-repo-check", ...trust, ...provider, ...reasoning, "--model", request.model, ...(request.resumeId ? [request.resumeId] : []), prompt];
+    const foremanContainer = codexCliForemanContainer(request);
+    const unattended = foremanContainer && request.foremanManagement || request.containerImage && request.operatorWritableWorkspace;
+    const access = request.foremanMode === "plan"
+      ? [
+        "-c", 'approval_policy="never"',
+        "-c", 'sandbox_mode="workspace-write"',
+        "-c", `sandbox_workspace_write.writable_roots=${JSON.stringify([foremanMailboxTarget + "/requests"])}`,
+        "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+        "-c", "sandbox_workspace_write.exclude_slash_tmp=true",
+        "-c", "sandbox_workspace_write.network_access=false",
+      ]
+      : unattended ? ["--dangerously-bypass-approvals-and-sandbox"] : [];
+    return [executable, "exec", ...(request.resumeId ? ["resume"] : []), "--json", "--skip-git-repo-check", ...access, ...provider, ...reasoning, "--model", request.model, ...(request.resumeId ? [request.resumeId] : []), prompt];
   }
   if (definition.id === "claude-code") {
     const effort = request.thinkingEffort && ["low", "medium", "high", "xhigh", "max"].includes(request.thinkingEffort)
@@ -545,6 +564,7 @@ class OfficialCliSession implements HarnessSession {
     private readonly runtime: OfficialHarnessName,
     private readonly ephemeralPi: boolean,
     private readonly resumeId?: string,
+    private readonly requireCodexThread = false,
   ) { this.id = id; }
 
   get reportedCost(): HarnessCostReceipt | undefined { return this.cost; }
@@ -569,11 +589,26 @@ class OfficialCliSession implements HarnessSession {
     let claudeSessionId = this.resumeId;
     let conflictingClaudeSession = false;
     let lastClaudeCost: HarnessCostReceipt | undefined;
+    let resumeConfirmed = !this.requireCodexThread || !this.resumeId;
+    const expectedThread = this.resumeId;
     const decode = function* (line: string): Iterable<HarnessEvent> {
       const event = pi ? decodePiLine(line) : decodeOfficialLine(line);
       if (!event) {
         yield { type: "raw", metadata: { parseError: "Invalid official Harness record", rawLine: line }, raw: { line } };
         return;
+      }
+      if (!resumeConfirmed) {
+        if (event.type === "session.failed") {
+          event.sessionId = undefined;
+        } else if (event.metadata?.type !== "thread.started") {
+          return;
+        } else if (event.sessionId !== expectedThread) {
+          failed = true;
+          yield { type: "session.failed", metadata: { reason: "foreman-session-resume-mismatch" } };
+          return;
+        } else {
+          resumeConfirmed = true;
+        }
       }
       if (claude && event.metadata?.type === "system" && event.metadata.subtype === "init" && typeof event.metadata.session_id === "string") {
         claudeSessionId ??= event.metadata.session_id;
@@ -651,7 +686,7 @@ class OfficialCliSession implements HarnessSession {
         for (const line of lines) {
           yield* decode(line);
           // The CLI may keep background handles open after writing its final result.
-          if (qwenCompleted) {
+          if (qwenCompleted || failed && !resumeConfirmed) {
             void diagnostic.catch(() => { /* Closing the process can interrupt stderr. */ });
             return;
           }
@@ -677,6 +712,9 @@ class OfficialCliSession implements HarnessSession {
         type: "session.failed",
         metadata: { source: "process", exitCode, ...(stderr ? { stderr } : {}) },
       };
+      else if (!this.closed && !failed && !resumeConfirmed) {
+        yield { type: "session.failed", metadata: { reason: "foreman-session-resume-unconfirmed" } };
+      }
     } finally {
       this.reader = undefined;
       reader.releaseLock();
@@ -698,7 +736,9 @@ export class OfficialCliTransport implements HarnessTransport {
   constructor(private readonly definition: HarnessDefinition, private readonly spawn: OfficialSpawn = defaultOfficialSpawn, private readonly clock: Clock = new SystemClock()) {}
 
   async start(request: HarnessSessionRequest): Promise<HarnessSession> {
-    if (request.foremanMode === "plan") throw new Error(this.definition.displayName + " 未提供 ACP 原生计划模式");
+    const codexForeman = this.definition.id === "codex" && codexCliForemanContainer(request);
+    const planning = request.foremanMode === "plan";
+    if (planning && !codexForeman) throw new Error(this.definition.displayName + " 的 CLI 计划模式需要受信容器和业务邮箱");
     assertOfficialCliExecutionParameters(this.definition, request);
     if (this.definition.id === "zcode" && request.containerImage) throw new Error(zcodeNativeRequirement);
     const ephemeralPi = this.definition.id === "pi" && Boolean(request.env?.MAO_PI_BASE_URL && request.containerImage);
@@ -713,16 +753,18 @@ export class OfficialCliTransport implements HarnessTransport {
       pullPolicy: request.pullPolicy,
       ...(this.definition.id === "zcode" ? { zcodeModel: request.model } : {}),
       network: request.network, allowOperatorBridge: request.allowOperatorBridge, egressBaseUrl: request.egressBaseUrl, egressScope: request.egressScope,
+      delegatedModelPort: request.delegatedModelPort,
       foremanMailbox: request.foremanMailbox, projectSources: request.projectSources,
+      ...(planning ? { foremanWorkspaceReadOnly: true } : {}),
       materialFiles: request.materialFiles, platformContractRoot: request.platformContractRoot, operatorMailbox: request.operatorMailbox,
       trustedForeman: request.trustedForeman, operatorWritableWorkspace: request.operatorWritableWorkspace, foremanWorkspace: request.foremanWorkspace, foremanHome: request.foremanHome, operatorSandboxGrant: request.operatorSandboxGrant, operatorSandboxMounts: request.operatorSandboxMounts, machineWorkspace: request.machineWorkspace,
     });
-    return new OfficialCliSession(process, request.resumeId ?? `${this.definition.id}:${this.clock.now().getTime()}`, this.definition.id, ephemeralPi, request.resumeId);
+    return new OfficialCliSession(process, request.resumeId ?? `${this.definition.id}:${this.clock.now().getTime()}`, this.definition.id, ephemeralPi, request.resumeId, codexForeman);
   }
 }
 
 export function harnessProcessCommand(
-  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "network" | "allowOperatorBridge" | "stdin" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "operatorWritableWorkspace" | "foremanWorkspace" | "foremanHome" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts" | "machineWorkspace" | "piModelsFile" | "kimiConfigFile" | "antigravitySettingsFile" | "objectiveWorkerMailbox" | "containerImageLaunch">,
+  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "network" | "allowOperatorBridge" | "stdin" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "operatorWritableWorkspace" | "foremanWorkspace" | "foremanWorkspaceReadOnly" | "foremanHome" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts" | "machineWorkspace" | "piModelsFile" | "kimiConfigFile" | "antigravitySettingsFile" | "objectiveWorkerMailbox" | "containerImageLaunch">,
   relay?: Pick<HarnessRelay, "network" | "image">,
 ): { command: string[]; env: Record<string, string> } {
   const { command, env } = processCommand(argv, options, relay);
@@ -758,8 +800,8 @@ function materialMountPath(path: string) {
 }
 
 function processCommand(
-  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "containerImageLaunch" | "pullPolicy" | "network" | "allowOperatorBridge" | "stdin" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "operatorWritableWorkspace" | "foremanWorkspace" | "foremanHome" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts" | "machineWorkspace" | "piModelsFile" | "kimiConfigFile" | "antigravitySettingsFile" | "objectiveWorkerMailbox">,
-  relay?: Pick<HarnessRelay, "network" | "image">, containerName?: string, checkpoint?: ReturnType<typeof openDeepSeekOperatorCheckpoint>,
+  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "containerImageLaunch" | "pullPolicy" | "network" | "allowOperatorBridge" | "stdin" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "operatorWritableWorkspace" | "foremanWorkspace" | "foremanWorkspaceReadOnly" | "foremanHome" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts" | "machineWorkspace" | "piModelsFile" | "kimiConfigFile" | "antigravitySettingsFile" | "objectiveWorkerMailbox">,
+  relay?: Pick<HarnessRelay, "network"> & Partial<Pick<HarnessRelay, "image">>, containerName?: string, checkpoint?: ReturnType<typeof openDeepSeekOperatorCheckpoint>,
   client = options.containerImage ? selectedContainerClient() : undefined,
 ) {
   const hostEnv = ((globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {});
@@ -778,7 +820,7 @@ function processCommand(
   if ((grant.tools.mcp.length || grant.tools.services.length) && !options.platformContractRoot) throw new Error("Operator tool grants require a platform contract mount");
   const network = grant.network ?? options.network ?? "none";
   // DeepSeek's Node fetch needs an explicit switch to use the managed proxy.
-  const configured = image && network === "egress" && relay && ["deepseek-harness", "dsh-acp", "dsh"].includes(basename(argv[0] ?? ""))
+  const configured = image && network === "egress" && relay?.image && ["deepseek-harness", "dsh-acp", "dsh"].includes(basename(argv[0] ?? ""))
     ? { ...options.env, NODE_USE_ENV_PROXY: "1" }
     : options.env;
   if (network !== "none" && network !== "egress" && network !== "bridge") throw new Error("Harness network must be none, egress, or bridge");
@@ -896,7 +938,7 @@ function processCommand(
     if (!options.trustedForeman || !materialMountPath(options.foremanWorkspace)?.isDirectory()) {
       throw new Error("Trusted Foreman workspace requires a canonical directory");
     }
-    mounts.push("--mount", "type=bind,source=" + options.foremanWorkspace + ",target=/workspace");
+    mounts.push("--mount", "type=bind,source=" + options.foremanWorkspace + ",target=/workspace" + (options.foremanWorkspaceReadOnly ? ",readonly" : ""));
   }
   if (options.foremanHome !== undefined) {
     if (!options.trustedForeman || !materialMountPath(options.foremanHome)?.isDirectory()) {
@@ -975,7 +1017,11 @@ export async function spawnOfficialProcess(
   const effectiveOptions = options.trustedForeman && requestedNetwork === "egress"
     ? { ...options, network: "bridge" as const }
     : { ...options, network: requestedNetwork };
-  const needsRelay = image !== undefined && effectiveOptions.network === "egress";
+  const delegatedPort = options.delegatedModelPort;
+  if (delegatedPort !== undefined && (!image || options.trustedForeman || !Number.isInteger(delegatedPort) || delegatedPort < 1 || delegatedPort > 65535)) {
+    throw new Error("Invalid delegated model port");
+  }
+  const needsRelay = image !== undefined && effectiveOptions.network === "egress" && delegatedPort === undefined;
   validateImage(image);
   if (options.egressScope && (!needsRelay || options.pullPolicy !== "never" || !options.egressBaseUrl)) {
     throw new Error("Fixed Harness egress requires a pinned local image and an explicit Base URL");
@@ -993,8 +1039,9 @@ export async function spawnOfficialProcess(
   }
   let temporaryConfig: TemporaryHarnessConfig | undefined;
   let relay: HarnessRelay | undefined;
+  let modelPort: MachineServicePorts | undefined;
   try {
-    const initial = image ? processCommand(argv, needsRelay
+    const initial = image ? processCommand(argv, needsRelay || delegatedPort !== undefined
       ? { ...effectiveOptions, network: "none", operatorSandboxGrant: effectiveOptions.operatorSandboxGrant ? { ...effectiveOptions.operatorSandboxGrant, network: "none" } : undefined }
       : effectiveOptions, undefined, undefined, undefined, client) : undefined;
     if (localCheckpoint && initial && client) {
@@ -1014,11 +1061,19 @@ export async function spawnOfficialProcess(
       ? await ensureContainerImage(image, initial.engine, initial.env, options.pullPolicy !== "never") : undefined;
     const egressBaseUrl = effectiveOptions.egressBaseUrl || kimiProviderBaseUrl(argv, effectiveOptions);
     relay = needsRelay && launchImage ? await prepareEgress(launchImage, egressBaseUrl, undefined, options.egressScope, client) : undefined;
+    if (delegatedPort !== undefined && client) {
+      const provider = selectedContainerProvider(client.kind, client);
+      const relayImage = options.pullPolicy !== "never" && provider.ensureImage
+        ? await provider.ensureImage(machineBaseImage)
+        : await provider.resolveImage(machineBaseImage);
+      modelPort = await openContainerLoopbackPort({ name: `mao-model-${randomUuid()}`, image: relayImage, port: delegatedPort,
+        command: (...args) => [...client.argv, ...args], run: (argv, runOptions) => runCommand(argv, { ...runOptions, env: client.env }) });
+    }
     const launchOptions = {
       ...effectiveOptions, env: relay?.env(effectiveOptions.env) ?? effectiveOptions.env, containerImageLaunch: launchImage,
     };
     temporaryConfig = options.zcodeModel !== undefined
-      ? stageZCodeProfile(options.zcodeModel, options.env, join(harnessControlPlaneRoot, ".factory"))
+      ? stageZCodeProfile(options.zcodeModel, options.env, process.env.FACTORY_ROOT ?? join(harnessControlPlaneRoot, ".factory"))
       : preparePiConfig(argv, launchOptions) ?? prepareKimiConfig(argv, launchOptions) ?? prepareAntigravityConfig(argv, launchOptions);
     if (temporaryConfig) {
       launchOptions.env = { ...launchOptions.env, ...temporaryConfig.env };
@@ -1031,7 +1086,7 @@ export async function spawnOfficialProcess(
       }
     }
     const containerName = checkpoint?.name ?? relay?.name ?? (image ? `mao-harness-${randomUuid()}` : undefined);
-    const { command, env, engine, redactions } = processCommand(argv, launchOptions, relay, containerName, checkpoint, client);
+    const { command, env, engine, redactions } = processCommand(argv, launchOptions, relay ?? modelPort, containerName, checkpoint, client);
     // The npm batch wrapper can interfere with prompts containing newlines.
     const claude = !image && process.platform === "win32" && command[0] === "claude"
       ? windowsClaudeExecutable(Bun.which("claude"))
@@ -1051,11 +1106,13 @@ export async function spawnOfficialProcess(
         else if (relay) await relay.close();
         else if (containerName) await runCommand([...engine, "rm", "-f", containerName], { timeoutMs: 15_000, env, inheritEnv: false });
       } finally {
-        if (checkpoint) await relay?.close();
-        temporaryConfig?.cleanup();
+        try {
+          if (checkpoint) await relay?.close();
+          await modelPort?.close();
+        } finally { temporaryConfig?.cleanup(); }
       }
     })().catch(() => { /* The engine can disappear during app shutdown. */ });
-    if (relay || checkpoint) void (child.exited as Promise<number>).finally(removeContainer).catch(() => {});
+    if (relay || checkpoint || modelPort) void (child.exited as Promise<number>).finally(removeContainer).catch(() => {});
     else if (temporaryConfig) void (child.exited as Promise<number>).finally(temporaryConfig.cleanup).catch(() => {});
     if (localCheckpoint?.handoff) {
       try { await checkpoint!.recordContainer(engine, env); }
@@ -1071,7 +1128,7 @@ export async function spawnOfficialProcess(
     } : undefined;
     let stopping: Promise<void> | undefined;
     async function stop(): Promise<void> {
-      if (image && !relay && child.exitCode === 0) return; // The engine has already processed --rm.
+      if (image && !relay && !modelPort && child.exitCode === 0) return; // The engine has already processed --rm.
       try {
         if (launchBeganAt !== undefined && launchEndedAt !== undefined) {
           // npm's Windows command wrapper and its native descendants can share the stdout pipe.
@@ -1086,6 +1143,7 @@ export async function spawnOfficialProcess(
     };
   } catch (error) {
     await relay?.close().catch(() => {});
+    await modelPort?.close().catch(() => {});
     temporaryConfig?.cleanup();
     throw error;
   }
@@ -1171,6 +1229,7 @@ function prepareKimiConfig(argv: readonly string[], options: Pick<SpawnOptions, 
   const baseUrl = harnessEndpointEnv(DEFINITIONS["kimi-code"], configuredBase).KIMI_CODE_BASE_URL;
   const modelIndex = argv.indexOf("--model");
   const model = modelIndex >= 0 && typeof argv[modelIndex + 1] === "string" ? argv[modelIndex + 1] : "kimi-code/k3";
+  const providerModel = model === "kimi-code/k3" && new URL(baseUrl).hostname === "api.kimi.com" ? "k3" : model;
   const home = mkdtempSync(join(realpathSync(tmpdir()), "mao-kimi-config-"));
   const escaped = (value: string) => JSON.stringify(value);
   const source = [
@@ -1181,7 +1240,7 @@ function prepareKimiConfig(argv: readonly string[], options: Pick<SpawnOptions, 
     `base_url = ${escaped(baseUrl)}`,
     `[models.${escaped(model)}]`,
     "provider = \"mao\"",
-    `model = ${escaped(model)}`,
+    `model = ${escaped(providerModel)}`,
     "max_context_size = 1048576",
     "capabilities = [\"thinking\", \"tool_use\"]",
     "",

@@ -3,6 +3,7 @@ import type { BusinessUnit, HarnessProfile } from "./models";
 
 export interface OperatorBinding {
   harnessRuntime: OfficialHarnessName;
+  profileId?: string | null;
   model?: string;
 }
 
@@ -15,13 +16,115 @@ export interface OperatorHarnessMismatch {
 type BindingProfile = Pick<HarnessProfile, "id" | "runtime"> & { role: string; model?: string; image?: string; secretRef?: string };
 
 export type OperatorBindingFailure = OperatorHarnessMismatch
-  | { reason: "operator-harness-not-configured" | "operator-harness-unsupported" | "operator-harness-ambiguous" | "operator-model-invalid" };
+  | { reason: "operator-harness-not-configured" | "operator-harness-unsupported" | "operator-harness-ambiguous" | "operator-model-invalid"
+      | "operator-profile-not-configured" | "operator-profile-role-mismatch" | "operator-profile-runtime-mismatch" };
 
 type Resolution<T extends BindingProfile> =
   | { definition: HarnessDefinition; profile: T; model: string; explicitModel: boolean }
   | OperatorBindingFailure;
 let definitions: Map<string, HarnessDefinition> | undefined;
 const legacyRuntime = /^(?:(?:OperatorRuntime|operator|foreman):)?([a-z][a-z0-9-]*)(?:@[0-9]+)?$/i;
+const namedOperatorProfile = /^operator:([a-z][a-z0-9-]*):[a-z0-9][a-z0-9._-]{0,63}$/;
+
+export function validOperatorProfileId(value: unknown): value is string {
+  return typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value);
+}
+
+export function operatorProfileRuntime(id: string): string | undefined {
+  return namedOperatorProfile.exec(id)?.[1];
+}
+
+export function harnessConfigurationProfileId(role: string, runtime: OfficialHarnessName, requested: unknown): string | undefined {
+  const defaultId = `${role}:${runtime}`;
+  if (requested === undefined || requested === defaultId) return defaultId;
+  if (role === "operator" && typeof requested === "string" && operatorProfileRuntime(requested) === runtime) return requested;
+}
+
+export function harnessProfileDirectory(profiles: readonly (BindingProfile & { baseUrl?: string; base_url?: unknown; api_key_configured?: unknown; interfaceType?: string; interface_type?: string; image?: string })[]) {
+  return profiles.filter(({ role }) => role === "operator" || role === "foreman").map((profile) => {
+    let endpoint: string | undefined;
+    const baseUrl = profile.baseUrl ?? profile.base_url;
+    if (typeof baseUrl === "string" && baseUrl) {
+      try {
+        const url = new URL(baseUrl);
+        if (["http:", "https:"].includes(url.protocol) && !url.username && !url.password && !url.search && !url.hash) endpoint = url.href.replace(/\/+$/, "");
+      } catch { /* A legacy invalid URL has no usable endpoint. */ }
+    }
+    return { profileId: profile.id, role: profile.role, runtime: profile.runtime, model: profile.model, endpoint,
+      interfaceType: profile.interfaceType ?? profile.interface_type, image: profile.image,
+      credentialConfigured: Boolean(profile.secretRef || profile.api_key_configured),
+      ...(profile.role === "operator" && { named: Boolean(operatorProfileRuntime(profile.id)) }) };
+  });
+}
+
+export function operatorProfileImpact(units: readonly BusinessUnit[], before: readonly BindingProfile[], after: readonly BindingProfile[], profileId: string) {
+  return units.flatMap((unit) => {
+    if (unit.kind !== "operator" || unit.status === "archived") return [];
+    const previous = operatorBindingView(unit, before);
+    const current = operatorBindingView(unit, after);
+    if (unit.profileId !== profileId && !("profileId" in previous && previous.profileId === profileId)
+      && !("profileId" in current && current.profileId === profileId)
+      && JSON.stringify(previous) === JSON.stringify(current)) return [];
+    return [{ unitId: unit.id, businessSystemId: unit.businessSystemId, previous, current }];
+  });
+}
+
+type EnabledAdapters = Partial<Record<OfficialHarnessName, boolean>>;
+
+export function operatorConfigurationState(unit: BusinessUnit, profiles: readonly BindingProfile[], enabled: EnabledAdapters) {
+  if (unit.metadata.operator_mode === "script") return { reason: undefined, runtime: undefined, profileId: undefined, effectiveModel: undefined };
+  const resolved = resolveOperatorBinding(unit, profiles);
+  if ("reason" in resolved) return { reason: resolved.reason, runtime: requestedHarness(unit.harnessRuntime, profiles)?.id,
+    profileId: unit.profileId, effectiveModel: undefined };
+  return { reason: enabled[resolved.definition.id] === false ? "operator-adapter-disabled" : undefined,
+    runtime: resolved.definition.id, profileId: resolved.profile.id, effectiveModel: resolved.model };
+}
+
+export function operatorConfigurationImpact(units: readonly BusinessUnit[], before: readonly BindingProfile[], after: readonly BindingProfile[],
+  enabledBefore: EnabledAdapters, enabledAfter: EnabledAdapters = enabledBefore) {
+  return units.flatMap((unit) => {
+    if (unit.kind !== "operator" || unit.status === "archived" || unit.metadata.operator_mode === "script") return [];
+    const previous = operatorConfigurationState(unit, before, enabledBefore);
+    const current = operatorConfigurationState(unit, after, enabledAfter);
+    if (JSON.stringify(previous) === JSON.stringify(current)) return [];
+    return [{ unitId: unit.id, unitName: unit.name, businessSystemId: unit.businessSystemId, previous, current }];
+  });
+}
+
+export function operatorConfigurationTasks(impacts: ReturnType<typeof operatorConfigurationImpact>) {
+  const groups = new Map<string, typeof impacts>();
+  for (const impact of impacts) {
+    if (!impact.current.reason || (impact.previous.reason === impact.current.reason && impact.previous.runtime === impact.current.runtime
+      && impact.previous.profileId === impact.current.profileId)) continue;
+    const key = JSON.stringify([impact.businessSystemId, impact.current.reason, impact.current.runtime]);
+    const targets = groups.get(key) ?? [];
+    targets.push(impact);
+    groups.set(key, targets);
+  }
+  return [...groups.values()].map((targets) => {
+    const { businessSystemId, current } = targets[0];
+    const ids = targets.map(({ unitId }) => unitId).sort();
+    return {
+      key: JSON.stringify([businessSystemId, current.reason, current.runtime, ids]),
+      body: `配置变更影响 ${targets.length} 个 Operator 工位（${current.reason}）。使用 business.units 和 platform.settings.get 核对当前配置。在这些工位的授权范围内修复后，对每个目标使用 business.units 的 unitId 单独复核，报告仍不兼容的工位。本轮因配置变更触发，验证只使用配置状态。\n${JSON.stringify(targets.map(({ unitId, previous, current }) => ({ unitId, previous, current })))}`,
+      metadata: { source: "system", signal_kind: "operator_configuration_fault", business_system_id: businessSystemId,
+        configuration_targets: targets, references: ids.map((id) => ({ kind: "operator", id })) },
+    };
+  });
+}
+
+export type OperatorConfigurationTask = ReturnType<typeof operatorConfigurationTasks>[number];
+
+export function configurationTaskAllowsProfile(profileId: string, targets: ReadonlySet<string>, units: readonly BusinessUnit[]): boolean {
+  return Boolean(operatorProfileRuntime(profileId)) && units.every(({ profileId: bound, id }) => bound !== profileId || targets.has(id));
+}
+
+export function operatorBindingRequestFailure(unit: BusinessUnit, input: OperatorBinding, profiles: readonly BindingProfile[]) {
+  const profileId = input.profileId === undefined ? unit.profileId : input.profileId ?? undefined;
+  if (!profileId) return;
+  const resolution = resolveOperatorBinding({ ...input, profileId }, profiles);
+  if ("reason" in resolution) return resolution.reason;
+}
 
 function namedHarness(id: string): HarnessDefinition | undefined {
   definitions ??= new Map(officialHarnesses().map((definition) => [definition.id, definition]));
@@ -64,12 +167,14 @@ function modelId(value: unknown): string | undefined {
 export function parseOperatorBinding(value: unknown): OperatorBinding | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   const input = value as Record<string, unknown>;
-  if (Object.keys(input).some((key) => key !== "harness_runtime" && key !== "model")) return undefined;
+  if (Object.keys(input).some((key) => key !== "harness_runtime" && key !== "profile_id" && key !== "model")) return undefined;
   const definition = typeof input.harness_runtime === "string" ? namedHarness(input.harness_runtime) : undefined;
   if (!definition) return undefined;
   const model = input.model === null || input.model === undefined ? undefined : modelId(input.model);
   if (!model && input.model != null) return undefined;
-  return { harnessRuntime: definition.id, model: model === "default" ? undefined : model };
+  if (input.profile_id != null && !validOperatorProfileId(input.profile_id)) return undefined;
+  return { harnessRuntime: definition.id, model: model === "default" ? undefined : model,
+    ...(input.profile_id !== undefined && { profileId: input.profile_id as string | null }) };
 }
 
 export function parseDeveloperOperator(value: Record<string, unknown>): { name: string; requirements?: string; harnessRuntime?: OfficialHarnessName; model?: string } | undefined {
@@ -86,14 +191,24 @@ export function isDeveloperOperator(unit: Pick<BusinessUnit, "kind" | "projectId
 }
 
 export function resolveOperatorBinding<T extends BindingProfile>(
-  unit: Pick<BusinessUnit, "harnessRuntime" | "model">,
+  unit: Pick<BusinessUnit, "harnessRuntime" | "profileId" | "model">,
   profiles: readonly T[],
 ): Resolution<T> {
   const requested = requestedHarness(unit.harnessRuntime, profiles);
   if (unit.harnessRuntime && !requested) return { reason: "operator-harness-unsupported" };
-  const candidateProfiles = profiles.some((profile) => profile.role === "operator")
-    ? profiles.filter((profile) => profile.role === "operator")
-    : profiles.filter((profile) => profile.role === "foreman");
+  if (unit.profileId) {
+    const profile = profiles.find(({ id }) => id === unit.profileId);
+    if (!profile) return { reason: "operator-profile-not-configured" };
+    if (profile.role !== "operator") return { reason: "operator-profile-role-mismatch" };
+    const definition = storedHarness(profile.runtime);
+    if (!definition || !requested || requested.id !== definition.id) return { reason: "operator-profile-runtime-mismatch" };
+    const { explicitModel, model } = operatorModelSelection(unit, profile);
+    return model ? { definition, profile, model, explicitModel } : { reason: "operator-model-invalid" };
+  }
+  const compatibilityProfiles = profiles.filter((profile) => !operatorProfileRuntime(profile.id));
+  const candidateProfiles = compatibilityProfiles.some((profile) => profile.role === "operator")
+    ? compatibilityProfiles.filter((profile) => profile.role === "operator")
+    : compatibilityProfiles.filter((profile) => profile.role === "foreman");
   const candidates = candidateProfiles.flatMap((profile) => {
     if (profile.role !== "operator" && profile.role !== "foreman") return [];
     const definition = storedHarness(profile.runtime);
@@ -107,7 +222,7 @@ export function resolveOperatorBinding<T extends BindingProfile>(
   const resolved = selected ?? (candidates.length === 1 ? candidates[0] : undefined);
   if (!resolved) {
     if (candidates.length) return { reason: "operator-harness-ambiguous" };
-    return operatorHarnessMismatch(unit.harnessRuntime, profiles) ?? { reason: "operator-harness-not-configured" };
+    return operatorHarnessMismatch(unit.harnessRuntime, compatibilityProfiles) ?? { reason: "operator-harness-not-configured" };
   }
   const { explicitModel, model } = operatorModelSelection(unit, resolved.profile);
   return model ? { ...resolved, model, explicitModel } : { reason: "operator-model-invalid" };
@@ -123,11 +238,12 @@ export function operatorBindingView(unit: BusinessUnit, profiles: readonly Bindi
   const resolved = resolveOperatorBinding(unit, profiles);
   const requested = requestedHarness(unit.harnessRuntime, profiles)?.id;
   const model = unit.model?.trim();
-  const configuredRuntimes = [...new Set(profiles.flatMap(profile => profile.role === "operator"
+  const configuredRuntimes = [...new Set(profiles.flatMap(profile => profile.role === "operator" && (!operatorProfileRuntime(profile.id) || unit.profileId === profile.id)
     ? storedHarness(profile.runtime)?.id ?? [] : []))].sort();
   return {
     businessSystemId: unit.businessSystemId,
     requestedRuntime: unit.harnessRuntime ? requested ?? unit.harnessRuntime : undefined,
+    requestedProfileId: unit.profileId,
     configuredRuntimes,
     harnessRuntime: "reason" in resolved ? requested : resolved.definition.id,
     model: model && model !== "default" ? model : undefined,

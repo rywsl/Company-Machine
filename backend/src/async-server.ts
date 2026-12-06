@@ -1,3 +1,4 @@
+import { readDispatchEvidence } from "./operator-dispatch-evidence";
 import { recoverManagedArchiveInstallations } from "./archive-postgres-install";
 import { isExceptionEvent, isWebLogCategory, webLogCategoryMatches } from "./web-log-category";
 import { thinkingCapabilities } from "./thinking-capabilities";
@@ -8,6 +9,8 @@ import { ManagedBrowser } from "./managed-browser";
 import { BrowserWorkbench, browserCallbackPath, browserStreamPath, signedInBrowserAccounts } from "./browser-workbench";
 import { viewerWebSocket, workbenchSocketPath } from "./browser-socket";
 import { browserMailboxInbox } from "./foreman-mailbox";
+import { foremanMailboxConfigurationTargets } from "./foreman-mailbox";
+import { configurationTaskAllowsProfile } from "./operator-binding";
 import { webStaticResponse } from "./web-static";
 import { allowsManagementWrite } from "./management-origin";
 import { MachineWebPlatform } from "./machine-web-platform";
@@ -26,13 +29,15 @@ import { createAsyncStorageProviders, closeAsyncStorage, type AsyncStorageFactor
 import type { AsyncStorageProviders } from "./storage-factory";
 import { businessSystemDisabled, businessSystemHidden, type Artifact, type BusinessConversion, type Event, type HarnessProfile } from "./models";
 import { foremanContainerNetwork, harnessControlPlaneRoot, harnessEndpointEnv, harnessCatalog, officialHarness } from "./harness";
-import { operatorBindingView, operatorContainerNetwork, parseDeveloperOperator, parseOperatorBinding } from "./operator-binding";
+import { harnessConfigurationProfileId, harnessProfileDirectory, operatorBindingRequestFailure, operatorBindingView, operatorConfigurationImpact, operatorConfigurationState, operatorConfigurationTasks, operatorContainerNetwork, operatorProfileImpact, parseDeveloperOperator, parseOperatorBinding } from "./operator-binding";
+import { modelCredentialEndpoint, operatorCredentialChange, operatorCredentialKey } from "./operator-credential-delegation";
+import { managementCapabilities, managementCapabilityDocument } from "./management-capabilities";
 import { ensureHarnessAdapter } from "./harness-adapters";
 import { missingArchiveBindings, rebindArchiveResources } from "./archive-workflow";
 import { archiveReviewOperatorId } from "./archive-review";
 import { fileDownloadName, mediaTypeFromBytes, mediaTypeOf } from "./legacy/warehouse";
 
-import { verifyHarness } from "./harness-verification";
+import { activeForemanProfileKey, verifyHarness } from "./harness-verification";
 import { AsyncIngressService } from "./ingress";
 import { AsyncDeliveryWebhookManager } from "./delivery-webhooks";
 import { createPlatformBackup, restorePlatformBackup, verifyPlatformBackup } from "./platform-backup";
@@ -54,9 +59,12 @@ import { readBusinessRunEvidence } from "./run-evidence";
 import { readRunWorkLogAsync, workLogBefore } from "./run-work-log";
 import { foremanActionContext } from "./foreman-action-context";
 import { foremanMailboxBindingScope, foremanMailboxPermissionGrantScope, foremanMailboxPermissionResponseInbox, foremanMailboxResourceScope, foremanMailboxRunSystems, foremanPermissionGrantSignalQuery, foremanPermissionGrantUnitRunQuery, permissionGrantTargetMatches } from "./foreman-mailbox";
+import { foremanMailboxHarnessConfigurer, foremanMailboxRunVerification } from "./foreman-mailbox";
+import { operatorFaultSource, operatorFaultVerificationUnavailable } from "./operator-faults";
 import { businessResourceRoutes, isBusinessCredentialName, recoverBusinessResourceWaits } from "./business-resource-grants";
 import { foremanUnavailableGraceSeconds, redactHumanActionText, validateHumanActionAnswer } from "./human-action-cards";
 import { runProjectSecretValidator } from "./secret-validator";
+import { releaseHealth } from "./factory-releases";
 import { parseFactoryInputRefs, parseRawInputRefs, publicFactoryInputCandidates, rawInputInvalid, rawInputUnavailable, upstreamInputInvalid, upstreamInputUnavailable } from "./factory-run-inputs";
 import { ownedProjectSecretRef, replaceProjectSecret } from "./project-secret-update";
 import { createMaterialFileStage } from "./material-files";
@@ -74,9 +82,9 @@ import type { ContainerProvider, RuntimeHealth } from "../runtime/podman";
 import { isDeploymentVaultReference } from "./vault";
 import { validateOperatorSandboxGrant } from "./runtime-revisions";
 import { defaultPlatformSettings, getActivePlatformSettings, mergePlatformSettings, setActivePlatformSettingsOverride, stripRemovedPlatformSettings, validatePlatformSettingsPatch, type PlatformSettingsPatch } from "./platform-settings";
-import { evaluateMrlSandbox, writeConstitutionFile } from "./mrl-governance-api";
+import { evaluateMrlSandbox } from "./mrl-governance-api";
 import { buildConstitutionDraft } from "./constitution-draft";
-import { constitutionActiveKey, constitutionDraftKey, constitutionLegacyKey, constitutionLockKey, constitutionDraftUpdate, constitutionProposal, constitutionProposalOrigin, constitutionSignoff, constitutionView } from "./constitution-governance";
+import { authenticatedConstitutionAdministrator, constitutionActiveKey, constitutionDraftKey, constitutionLegacyKey, constitutionLockKey, constitutionDraftUpdate, constitutionProposal, constitutionProposalOrigin, constitutionSignoff, constitutionView } from "./constitution-governance";
 import { foremanMailboxConstitutionInbox } from "./foreman-mailbox";
 import { defaultTrustedForemanImage, HarnessImagePreparation, ManagedHarnessImageResolver, isManagedHarnessImageProfile, isManagedHarnessImageReference, trustedForemanImageProjection } from "./trusted-foreman-image";
 import { buildWebMentionTree } from "./web-mentions";
@@ -433,7 +441,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   let objectiveCloseout: OfflineObjectiveCloseout | undefined;
   let objectiveRules: ObjectiveRuleStore | undefined;
   let closingObjectiveCycle: Promise<void> | undefined;
-  const prepareHarnessImage = async (business: AsyncBusinessStore, profile: AsyncHarnessProfile, settings?: { frozen?: boolean }) => {
+  const prepareHarnessImage = async (business: AsyncBusinessStore, profile: AsyncHarnessProfile, settings?: { frozen?: boolean; candidate?: boolean }) => {
     if (!profile.image && profile.execution_mode !== "trusted_container") return profile;
     const definition = officialHarness(profile.runtime);
     if (!definition || !getActivePlatformSettings().acp.enabled[definition.id]) return undefined;
@@ -444,6 +452,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     }
     const image = await resolver.resolve(input, definition.acpExecutable ?? definition.executable, settings).catch(() => undefined);
     if (!image || stopped || resolver !== imageResolver) return undefined;
+    if (settings?.candidate) return { ...profile, image };
     if (settings?.frozen) return image === profile.image ? profile : undefined;
     if (!isManagedHarnessImageProfile(input)) return image === profile.image ? profile : undefined;
     if (image === profile.image && profile.image_origin === "managed") return profile;
@@ -519,6 +528,11 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   const activeFactoryContinuations = new Map<string, Promise<void>>();
   const eventStreams = new AbortController();
   const unsubscribeRegistry = storePromise.then((store) => store.onEvent(async (event) => {
+    if (event.type === "operator.signal.created" || event.type === "operator.signal.recovered") {
+      const signal = event.data as { source?: string; foremanInboxId?: string };
+      if (signal.source === operatorFaultSource && signal.foremanInboxId) dispatch("foreman", signal.foremanInboxId, store, await dispatchersPromise);
+      return;
+    }
     if (["human-action.updated","business.run.cancelled","business.resource.revoked"].includes(event.type)) {
       (await browserWorkbench).onBusinessEvent(event);
     }
@@ -640,6 +654,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     await business.recoverStaleUnitRuns(cutoff);
     await business.recoverAppliedForemanActions();
     await business.recoverOperatorNetworkWaits();
+    await business.recoverOperatorFaults();
     await business.reconcileCapabilityResolutionCards();
     await business.resumeResourceRuns();
     await recoverBusinessResourceWaits(business);
@@ -740,7 +755,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const mailboxRequest = Boolean(mailboxTransaction) || mailboxRequests.delete(request);
         const principal: AuthPrincipal | undefined = mailboxRequest ? { role: "admin", scoped: false } : authenticateRequest(request);
         const publicIngress = method === "POST" && url.pathname.startsWith("/api/async/in/");
-        if (method === "GET" && url.pathname === "/healthz") return response({ ok: true });
+        if (method === "GET" && url.pathname === "/healthz") {
+          const health = releaseHealth();
+          return response(health, health.ok ? 200 : 503);
+        }
         if (url.pathname.startsWith("/api/") && !publicIngress && !mailboxRequest && (!principal || !authorizedRequest(request))) {
           return response({ code: "AUTH_REQUIRED", message: "需要本地身份或 Bearer token" }, 401);
         }
@@ -1246,9 +1264,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         ]);
         const storedConstitution = await business.getPlatformRecord(constitutionActiveKey);
         const activeConstitution = constitutionView(asyncRoot, storedConstitution);
-        const constitution = storedConstitution?.value.draft === undefined && activeConstitution.updatedAt
-          ? { available: true, status: activeConstitution.status, epoch: activeConstitution.digest.slice(0, 19), version: activeConstitution.digest.slice(0, 19),
-              recent_change: { kind: "constitution.updated", at: activeConstitution.updatedAt, digest: activeConstitution.digest } }
+        const constitution = process.env.MAO_CONSTITUTION_AUTHORITY_DIR?.trim()
+          ? { available: true, status: activeConstitution.status, epoch: activeConstitution.updatedAt ? activeConstitution.digest.slice(0, 19) : null,
+              version: activeConstitution.digest.slice(0, 19),
+              recent_change: activeConstitution.updatedAt ? { kind: "constitution.updated", at: activeConstitution.updatedAt, digest: activeConstitution.digest } : null }
           : asyncConstitutionProjection(asyncRoot);
         const storedPlatform = await business.getPlatformRecord("platform_settings");
         const platformSettings = mergePlatformSettings(defaultPlatformSettings(), stripRemovedPlatformSettings(storedPlatform?.value), storedPlatform?.updatedAt);
@@ -1458,6 +1477,17 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           : secrets;
         return response(visibleSecrets);
       }
+      if (url.pathname === "/api/web/management/capabilities" && method === "GET") {
+        const denied = roleDenied("foreman");
+        if (denied) return denied;
+        const op = url.searchParams.get("op") ?? undefined;
+        if (op !== undefined && !managementCapabilities.has(op)) return response({ code: "MANAGEMENT_OPERATION_NOT_FOUND" }, 404);
+        return response(managementCapabilityDocument({ op, prefix: url.searchParams.get("prefix") ?? undefined }));
+      }
+      if (url.pathname === "/api/web/harnesses/profiles" && method === "GET") {
+        const denied = roleDenied();
+        return denied ?? response({ items: harnessProfileDirectory(await business.listHarnessProfiles()) });
+      }
       if (url.pathname === "/api/web/harnesses" && method === "GET") return response(harnessCatalog(await business.listHarnessProfiles()));
       if (url.pathname === "/api/web/harnesses/discover-models" && method === "POST") {
         const denied = roleDenied();
@@ -1466,9 +1496,12 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const interfaceType = normalizeHarnessInterface(input.interface_type);
         const baseUrl = typeof input.base_url === "string" ? input.base_url.trim() : "";
         const profileId = typeof input.api_key_profile_id === "string" ? input.api_key_profile_id.trim() : "";
-        const apiKey = typeof input.api_key === "string" && input.api_key.trim()
-          ? input.api_key.trim()
-          : profileId ? await business.getHarnessProfileSecretRef(profileId).then((ref) => ref ? storage.secret.get(ref) : undefined) ?? "" : "";
+        const source = profileId ? (await business.listHarnessProfiles()).find(({ id }) => id === profileId) : undefined;
+        const enteredKey = typeof input.api_key === "string" ? input.api_key.trim() : "";
+        if (!enteredKey && profileId && (!source || !modelCredentialEndpoint(baseUrl) || modelCredentialEndpoint(baseUrl) !== modelCredentialEndpoint(source.base_url))) {
+          return response({ error: "saved API key requires its configured endpoint" }, 400);
+        }
+        const apiKey = enteredKey || (profileId ? await business.getHarnessProfileSecretRef(profileId).then((ref) => ref ? storage.secret.get(ref) : undefined) ?? "" : "");
         if (!interfaceType || !baseUrl || !apiKey) return response({ error: "interface_type, base_url, and api_key are required" }, 400);
         try {
           return response(await discoverModelCatalog({ interfaceType, baseUrl, apiKey, now: () => business.timestamp() }));
@@ -1487,9 +1520,11 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           ?? (typeof input.runtime === "string" ? harnessInterfaceForRuntime(input.runtime) : undefined);
         const model = typeof input.model === "string" ? input.model.trim() : "";
         const inferredRuntime = typeof input.runtime === "string" ? input.runtime : interfaceType && modelHarnessCandidates(model, interfaceType)[0]?.runtime;
-        if (typeof inferredRuntime !== "string" || typeof input.role !== "string" || !model || !interfaceType) return response({ error: "interface_type, role, and model are required" }, 400);
+        if (typeof inferredRuntime !== "string" || (input.role !== "operator" && input.role !== "foreman") || !model || !interfaceType) return response({ error: "interface_type, role, and model are required" }, 400);
         const definition = officialHarness(inferredRuntime);
         if (!definition) return response({ error: "unknown official Harness" }, 400);
+        const profileId = harnessConfigurationProfileId(input.role, definition.id, input.profile_id);
+        if (!profileId) return response({ error: "invalid profile_id for role and runtime" }, 400);
         const requestedImage = typeof input.image === "string" ? input.image.trim() : "";
         const defaultScope = getActivePlatformSettings().acp.scope[definition.id];
         const executionMode = input.execution_mode === "native_host" || (!input.execution_mode && defaultScope === "local") ? "native_host" : "trusted_container";
@@ -1497,7 +1532,9 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           && input.network !== "none" && input.network !== "egress" && input.network !== "bridge") {
           return response({ error: "Operator network must be none, egress, or bridge" }, 400);
         }
-        const existing = (await business.listHarnessProfiles()).find((profile) => profile.id === `${input.role}:${definition.id}`);
+        const previousProfiles = await business.listHarnessProfiles();
+        const existing = previousProfiles.find((profile) => profile.id === profileId);
+        if (existing && (existing.role !== input.role || existing.runtime !== definition.id)) return response({ error: "profile_id belongs to a different role or runtime" }, 409);
         const platformImage = input.role === "foreman" ? defaultTrustedForemanImage(env) : undefined;
         const image = executionMode === "native_host" ? undefined : requestedImage || platformImage;
         const imageOrigin = executionMode === "native_host" ? undefined
@@ -1512,17 +1549,26 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (input.thinking_effort != null && !thinkingCapabilities(target).options.includes(String(input.thinking_effort))) {
           return response({ error: "当前模型与 Harness 不支持所选效果" }, 400);
         }
-        let secretRef = typeof input.api_key_profile_id === "string" ? await business.getHarnessProfileSecretRef(input.api_key_profile_id) : undefined;
         const apiKey = typeof input.api_key === "string" ? input.api_key.trim() : "";
-        if (apiKey) {
-          secretRef = `vault://harness/${input.role}/${definition.id}/${business.uuid()}`;
-          await storage.secret.put(secretRef, apiKey);
-        } else if (!secretRef && typeof existing?.secret_ref === "string") secretRef = existing.secret_ref;
+        const sourceProfileId = !apiKey && typeof input.api_key_profile_id === "string" && input.api_key_profile_id ? input.api_key_profile_id : undefined;
+        const sourceProfile = sourceProfileId ? (await business.listHarnessProfiles()).find(({ id }) => id === sourceProfileId) : undefined;
+        if (sourceProfileId && !sourceProfile) return response({ error: "saved API key configuration was not found" }, 400);
+        const endpoint = modelCredentialEndpoint(baseUrl);
+        const hostSettings = executionMode === "native_host" && !baseUrl && !apiKey && !sourceProfileId;
+        if (sourceProfile && (!endpoint || endpoint !== modelCredentialEndpoint(sourceProfile.base_url) || sourceProfile.role !== input.role)) {
+          return response({ error: "saved API key requires the same role and endpoint" }, 400);
+        }
+        const existingSecret = existing ? await business.getHarnessProfileSecretRef(profileId) : undefined;
+        if (!hostSettings && !apiKey && existingSecret && existing?.base_url !== baseUrl && (!endpoint || endpoint !== modelCredentialEndpoint(existing?.base_url))) {
+          return response({ error: "changing the Harness endpoint requires a new API key" }, 400);
+        }
+        let secretRef = hostSettings ? null : (sourceProfileId ? await business.getHarnessProfileSecretRef(sourceProfileId) : undefined) ?? existingSecret;
         const network = executionMode === "trusted_container"
           ? input.role === "foreman" ? "bridge" : operatorContainerNetwork(input.network ?? (existing?.execution_mode === "trusted_container" ? existing.network : undefined))
           : undefined;
-        const profile = await business.saveHarnessProfile({
-          ...input,
+        const configuration: Record<string, unknown> = {
+          id: profileId,
+          role: input.role,
           runtime: definition.id,
           interface_type: interfaceType as HarnessInterfaceType,
           image,
@@ -1530,20 +1576,89 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           execution_mode: executionMode,
           base_url: baseUrl,
           model,
+          thinking_effort: input.thinking_effort,
+          context: input.context,
+          max_turns: input.max_turns,
           mode: typeof input.mode === "string" ? input.mode : existing?.mode ?? (input.role === "foreman" ? "resident" : "session"),
           network,
           secret_ref: secretRef,
           api_key_configured: Boolean(secretRef),
+        };
+        const enabled = mergePlatformSettings(defaultPlatformSettings(env), stripRemovedPlatformSettings((await business.getPlatformRecord("platform_settings"))?.value)).acp.enabled;
+        const taskTargets = foremanMailboxConfigurationTargets(request);
+        const systems = await business.listBusinessSystems();
+        const groups = await Promise.all(systems.filter((system) => system.status === "active" || taskTargets).map(async ({ id, status }) => ({ status, units: await business.listBusinessUnits(id) })));
+        const units = groups.flatMap((group) => group.status === "active" ? group.units : []);
+        if (taskTargets && !configurationTaskAllowsProfile(profileId, taskTargets, groups.flatMap((group) => group.units))) {
+          return response({ code: "FOREMAN_CONFIGURATION_TASK_SCOPE", message: "配置故障轮只能保存不影响其他工位的具名 Operator 配置" }, 403);
+        }
+        const proposedProfiles = [...previousProfiles.filter(({ id }) => id !== profileId), { id: profileId, role: input.role, runtime: definition.id, model }];
+        if (url.searchParams.get("preview") === "1") {
+          return response({ preview: true, profileId,
+            affectedUnits: operatorProfileImpact(units, previousProfiles, proposedProfiles, profileId),
+            compatibilityChanges: operatorConfigurationImpact(units, previousProfiles, proposedProfiles, enabled) });
+        }
+        if (apiKey) {
+          secretRef = `vault://harness/${input.role}/${definition.id}/${business.uuid()}`;
+          await storage.secret.put(secretRef, apiKey);
+          configuration.secret_ref = secretRef;
+          configuration.api_key_configured = true;
+        }
+        const configuredBy = foremanMailboxHarnessConfigurer(request);
+        if (input.role === "foreman" && configuredBy) {
+          const active = previousProfiles.find(({ role }) => role === "foreman");
+          if (active?.id !== configuredBy) return response({ code: "FOREMAN_PROFILE_CHANGED", message: "当前厂长配置已变化" }, 409);
+          const candidate: HarnessProfile = {
+            id: profileId, runtime: definition.id, role: "foreman", interfaceType: interfaceType as HarnessInterfaceType,
+            baseUrl, model, mode: String(configuration.mode), executionMode, image, imageOrigin, network,
+            thinkingEffort: typeof input.thinking_effort === "string" ? input.thinking_effort : undefined,
+            contextTokens: typeof input.context === "number" ? input.context : undefined,
+            secretRef: secretRef ?? undefined, updatedAt: business.timestamp(),
+          };
+          let preparedImage = image;
+          const verified = await verifyHarness(candidate, {
+            spawn: options.spawn, acpSpawn: options.acpSpawn, ensureRuntime, signal: request.signal,
+            timeoutMs: options.harnessVerificationTimeoutMs, readSecret: options.readSecret ?? ((ref) => storage.secret.get(ref)),
+            prepareHarnessImage: !options.spawn && !options.acpSpawn && executionMode === "trusted_container" ? async () => {
+              const selected: AsyncHarnessProfile = { id: profileId, runtime: definition.id, role: "foreman", model,
+                base_url: baseUrl, mode: candidate.mode, execution_mode: executionMode, image, image_origin: imageOrigin, network,
+                updated_at: candidate.updatedAt };
+              preparedImage = (await prepareHarnessImage(business, selected, { candidate: true }))?.image;
+              return preparedImage;
+            } : undefined,
+          });
+          if (verified.state !== "verified") return response({ code: "FOREMAN_CANDIDATE_FAILED", reasonCode: verified.reasonCode,
+            message: "候选厂长配置未通过隔离验证" }, 409);
+          const latest = (await business.listHarnessProfiles()).find(({ role }) => role === "foreman");
+          if (latest?.id !== active.id || latest.updated_at !== active.updated_at) {
+            return response({ code: "FOREMAN_PROFILE_CHANGED", message: "当前厂长配置已变化" }, 409);
+          }
+          configuration.image = preparedImage;
+          configuration.verification = { ...verified, checked_at: business.timestamp() };
+        }
+        const { profile, before, profiles, compatibilityChanges, tasks } = await business.db.transaction(async db => {
+          const before = await business.listHarnessProfiles(db);
+          const profile = await business.saveHarnessProfile(configuration, db);
+          if (profile.role === "foreman") await business.setPlatformRecord(activeForemanProfileKey, { id: profile.id }, db);
+          const profiles = await business.listHarnessProfiles(db);
+          const enabledNow = mergePlatformSettings(defaultPlatformSettings(env), stripRemovedPlatformSettings((await business.getPlatformRecord("platform_settings", db))?.value)).acp.enabled;
+          const compatibilityChanges = operatorConfigurationImpact(units, before, profiles, enabledNow);
+          const tasks = await business.enqueueOperatorConfigurationTasks(operatorConfigurationTasks(compatibilityChanges), db);
+          return { profile, before, profiles, compatibilityChanges, tasks };
         });
-        if (!image && executionMode === "trusted_container") await prepareImages(business);
-        if (profile.role === "foreman" && dispatchers.foreman) {
-          for (const inboxId of await business.listQueuedForemanMessageIds()) dispatch("foreman", inboxId, business, dispatchers);
-        }
-        if (dispatchers.operator) {
-          await business.resumeHarnessRuns({ profileId: String(profile.id) });
-          for (const runId of await business.listRecoverableBusinessRunIds()) dispatch("operator", runId, business, dispatchers);
-        }
-        return response({ profile, foreman: { planMode: await business.getForemanPlanMode(), configured: profile.role === "foreman", setup_required: profile.role !== "foreman" } });
+        const resume = async () => {
+          const committed = await storePromise;
+          if (!image && executionMode === "trusted_container") await prepareImages(committed);
+          const inboxIds = profile.role === "foreman" ? await committed.listQueuedForemanMessageIds() : tasks.map(({ id }) => id);
+          for (const inboxId of inboxIds) dispatch("foreman", inboxId, committed, dispatchers);
+          if (dispatchers.operator) for (const runId of await committed.resumeHarnessRuns({ profileId: String(profile.id) })) {
+            dispatch("operator", runId, committed, dispatchers);
+          }
+        };
+        if (mailboxTransaction) mailboxTransaction.afterCommit.push(resume);
+        else await resume();
+        const affectedUnits = operatorProfileImpact(units, before, profiles, profileId);
+        return response({ profile, affectedUnits, compatibilityChanges, faultInboxIds: tasks.map(({ id }) => id), foreman: { planMode: await business.getForemanPlanMode(), configured: profile.role === "foreman", setup_required: profile.role !== "foreman" } });
       }
       if (url.pathname === "/api/web/harnesses/verify" && method === "POST") {
         const input = await body();
@@ -1761,9 +1876,11 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const units = await business.listBusinessUnits(systemId);
         const scope = await systemScope(systemId);
         const profiles = bindingProfiles(await business.listHarnessProfiles());
-        const visible = scope.whole ? units : units.filter((unit) => Boolean(unit.projectId && scope.projectIds.has(unit.projectId)));
+        const selectedId = url.searchParams.get("unit_id");
+        const visible = units.filter((unit) => (!selectedId || unit.id === selectedId) && (scope.whole || Boolean(unit.projectId && scope.projectIds.has(unit.projectId))));
         return response({ items: visible.map(unit => ({ ...unit,
-          ...(unit.kind === "operator" && { operatorBinding: operatorBindingView(unit, profiles) }),
+          ...(unit.kind === "operator" && { operatorBinding: operatorBindingView(unit, profiles),
+            operatorReadiness: operatorConfigurationState(unit, profiles, getActivePlatformSettings(env).acp.enabled) }),
         })) });
       }
       if (unitsMatch && method === "POST") {
@@ -1786,6 +1903,24 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         return response(await business.createBusinessUnit({ id: input.id, businessSystemId: systemId, projectId, kind: input.kind as "operator" | "machine", name: input.name, harnessRuntime: typeof input.harnessRuntime === "string" ? input.harnessRuntime : typeof input.harness_runtime === "string" ? input.harness_runtime : undefined, model: typeof input.model === "string" ? input.model : undefined, machineRef: typeof input.machineRef === "string" ? input.machineRef : typeof input.machine_ref === "string" ? input.machine_ref : undefined, status: input.status === "ready" || input.status === "running" || input.status === "blocked" || input.status === "archived" ? input.status : "pending", metadata: input.metadata && typeof input.metadata === "object" ? input.metadata as Record<string, unknown> : {} }), 201);
       }
       const bindingMatch = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/units\/([^/]+)\/binding$/);
+      const delegationMatch = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/units\/([^/]+)\/credential-delegations\/([^/]+)\/(delegate|revoke)$/);
+      if (delegationMatch && method === "POST") {
+        const scope = foremanMailboxBindingScope(request);
+        if (mailboxRequest ? !scope?.foremanProfileId : principal?.role !== "admin") return response({ code: "FORBIDDEN_ROLE" }, 403);
+        const [systemId, unitId, profileId] = delegationMatch.slice(1, 4).map(id);
+        const unit = await business.getBusinessUnit(unitId);
+        if (!unit || unit.kind !== "operator" || unit.businessSystemId !== systemId) return response({ code: "OPERATOR_NOT_FOUND" }, 404);
+        if (scope?.projectId && scope.projectId !== unit.projectId) return response({ code: "FORBIDDEN_SCOPE" }, 403);
+        const input = await body();
+        const sourceProfileId = scope?.foremanProfileId ?? (typeof input.source_profile_id === "string" ? input.source_profile_id : undefined);
+        const key = operatorCredentialKey(profileId);
+        const result = await operatorCredentialChange({ unit, profileId, sourceProfileId, action: delegationMatch[4],
+          read: async () => (await business.getPlatformRecord(key))?.value, write: (grant) => business.setPlatformRecord(key, grant),
+          profiles: () => business.listHarnessProfiles(), sourceConfigured: async (id) => Boolean(await business.getHarnessProfileSecretRef(id)) });
+        if ("error" in result) return response({ code: result.error, error: "凭据委派未更改" }, 409);
+        await business.appendEvent(`business-unit.credential.${result.grant.status}`, result.grant);
+        return response(result.grant);
+      }
       if (bindingMatch && method === "PATCH") {
         const denied = roleDenied("foreman");
         if (denied) return denied;
@@ -1798,14 +1933,18 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (!hasWholeSystemScope(systemId) && (!unit.projectId || !await visibleAsyncProject(unit.projectId))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该项目权限" }, 403);
         const input = parseOperatorBinding(await body());
         if (!input) return response({ error: "invalid operator binding" }, 400);
+        const profiles = bindingProfiles(await business.listHarnessProfiles());
+        const failure = operatorBindingRequestFailure(unit, input, profiles);
+        if (failure) return response({ code: failure, error: "具名 Operator profile 与工位绑定不匹配" }, 409);
         const updated = await business.updateOperatorBinding(systemId, unitId, input);
         if (!updated) return response({ error: "operator was not found" }, 404);
-        const binding = operatorBindingView(updated, bindingProfiles(await business.listHarnessProfiles()));
-        await business.appendEvent("business-unit.binding.changed", { unitId, businessSystemId: systemId, projectId: unit.projectId, binding });
+        const binding = operatorBindingView(updated, profiles);
+        const before = operatorBindingView(unit, profiles);
+        await business.appendEvent("business-unit.binding.changed", { unitId, businessSystemId: systemId, projectId: unit.projectId, before, binding });
         for (const runId of dispatchers.operator ? await business.resumeHarnessRuns({ unitId }) : []) {
           dispatch("operator", runId, business, dispatchers);
         }
-        return response({ unit: updated, binding });
+        return response({ unit: updated, before, binding });
       }
       const developerOperatorPath = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/operators\/developer$/);
       if (developerOperatorPath && method === "POST") {
@@ -2445,7 +2584,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
          if (card.businessSystemId && !(await visibleAsyncSystem(card.businessSystemId))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该人工事项权限" }, 403);
          const input = await body();
          const constitutionCard = card.kind === "constitution_proposal";
-         if (constitutionCard && (principal?.role !== "admin" || mailboxRequest)) {
+         if (constitutionCard && (principal?.role !== "admin" || !authenticatedConstitutionAdministrator(request) || mailboxRequest)) {
            return response({ code: "CONSTITUTION_HUMAN_REQUIRED" }, 403);
          }
          const by = constitutionCard ? managementActor(request, "admin") : typeof input.by === "string" && input.by.trim() ? input.by.trim() : "human";
@@ -2475,24 +2614,21 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
                const scoped = new AsyncBusinessStore(db, { clock: business.clock, uuid: business.uuid });
                const currentCard = (await scoped.listHumanActionCards(500)).find(item => item.id === card.id);
                if (!currentCard) throw new FactoryError("CONSTITUTION_SIGNOFF_INVALID", "签批卡已失效");
-               const stored = await scoped.getPlatformRecord(constitutionActiveKey);
-               const current = constitutionView(asyncRoot, stored);
-               const decision = constitutionSignoff(currentCard, token, input.answer, by, scoped.timestamp(), current.digest);
+               const decision = constitutionSignoff(currentCard, token, input.answer, by, scoped.timestamp());
                if (decision.replay) return { card: currentCard };
                const answered = decision.answer.action === "defer" ? await scoped.deferHumanActionCard(card.id, token, by)
                  : await scoped.answerHumanActionCard(card.id, token, decision.answer, by);
                if (!answered) throw new FactoryError("CONSTITUTION_SIGNOFF_INVALID", "签批卡已失效");
                await business.appendEventInTransaction(db, "human-action.updated", { id: card.id, kind: card.kind, status: answered.status });
-               if (decision.active) {
-                 if (stored?.value.draft !== undefined) await scoped.setPlatformRecord(constitutionLegacyKey, stored);
-                 await scoped.setPlatformRecord(constitutionActiveKey, decision.active);
-                 await business.appendEventInTransaction(db, "constitution.updated", { id: card.id, by, digest: decision.active.digest, rules: decision.check!.rules, limits: decision.check!.limits });
+               if (decision.revision) {
+                 const legacy = await scoped.getPlatformRecord(constitutionActiveKey);
+                 if (legacy && !await scoped.getPlatformRecord(constitutionLegacyKey)) await scoped.setPlatformRecord(constitutionLegacyKey, legacy);
+                 await business.appendEventInTransaction(db, "constitution.updated", { id: card.id, by, digest: decision.revision.digest, version: decision.revision.version, rules: decision.check!.rules, limits: decision.check!.limits });
                } else if (decision.answer.action === "reject") {
                  await business.appendEventInTransaction(db, "constitution.proposal.rejected", { id: card.id, by });
                }
-               return { card: answered, active: decision.active };
+               return { card: answered };
              });
-             if (result.active) try { writeConstitutionFile(asyncRoot, result.active.source); } catch { /* Database is authoritative. */ }
              return response(result.card);
            } catch (error) {
              if (!(error instanceof FactoryError)) throw error;
@@ -2713,11 +2849,15 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
              }
            }
            result = await business.createBusinessRunResult({ businessSystemId: system.id, trigger: typeof input.trigger === "string" ? input.trigger : "manual", metadata, externalId, idempotencyKey, inputs: materialInputs, parameters: input.parameters, dispatch: input.dispatch !== false,
-             factory: mode ? { mode, canStartTarget } : undefined, rawInputs: rawRefs, upstream: { refs: upstreamRefs,
+             factory: mode ? { mode, canStartTarget } : undefined, rawInputs: rawRefs,
+             verificationFor: foremanMailboxRunVerification(request), upstream: { refs: upstreamRefs,
                canRead: (sourceId, projectId) => canReadUpstream(sourceId, projectId) && (!mailboxSystems || mailboxSystems.has(sourceId)),
              } }, mailboxTransaction?.inboxId);
         } catch (error) {
           if (error instanceof BusinessRunParameterError) return response(error.toJSON(), 400);
+          if (error instanceof Error && error.message === operatorFaultVerificationUnavailable) {
+            return response({ code: operatorFaultVerificationUnavailable, message: "当前厂长轮次无法验证这个 Operator 故障" }, 409);
+          }
           if (error instanceof Error && error.message === upstreamInputUnavailable.code) return response(upstreamInputUnavailable, 409);
           if (error instanceof Error && error.message === rawInputUnavailable.code) return response(rawInputUnavailable, 409);
           if (error instanceof Error && error.message === "FACTORY_LINE_SCOPE_REQUIRED") return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据需要产线上各生产单元的完整权限" }, 403);
@@ -2760,7 +2900,21 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         }
         const waits = await foremanActionContext(business.db, { systemId, runId: run.id, projectId: projectId ?? undefined, unitRunIds: scoped || selected ? units.map(({ id }) => id) : undefined, limit: 32 });
         const byUnit = new Map(waits.map((wait) => [wait.unitRunId, wait]));
-        return response({ id: run.id, status: run.status, trigger: run.trigger, units: units.map(({ id, unitId, status }) => ({ id, unitId, status, wait: byUnit.get(id) })) });
+        const evidence = await readDispatchEvidence(business.db, run.id, units.map(unit => unit.id));
+        return response({ id: run.id, status: run.status, trigger: run.trigger, units: units.map(({ id, unitId, status, error, attempt }) => ({
+          id, unitId, status, error, attempt, wait: byUnit.get(id), dispatchHistory: evidence.get(id) ?? [],
+        })) });
+      }
+      const faultRetry = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/runs\/([^/]+)\/fault-retry$/);
+      if (faultRetry && method === "POST") {
+        const source = foremanMailboxRunVerification(request);
+        const [systemId, runId] = faultRetry.slice(1).map(id);
+        const run = source?.runId === runId ? await business.retryUnitFault(systemId, source) : undefined;
+        if (!run) return response({ code: operatorFaultVerificationUnavailable, message: "当前厂长轮次无法重试这个执行故障" }, 409);
+        const start = () => dispatch("operator", runId, baseStore, dispatchers, true);
+        if (mailboxTransaction) mailboxTransaction.afterCommit.push(start);
+        else start();
+        return response({ id: run.id, status: run.status }, 202);
       }
       const actionRetry = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/runs\/([^/]+)\/unit-runs\/([^/]+)\/actions\/([^/]+)\/retry$/);
       if (actionRetry && method === "POST") {
@@ -2827,7 +2981,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (!run) return response({ error: "run was not found" }, 404);
          if (runAction[2] === "cancel" && run.status === "cancelled") await cancelRun(runId);
          if (runAction[2] === "dispatch" && ["running", "queued"].includes(run.status)) dispatch("operator", runId, business, dispatchers);
-         if (runAction[2] === "retry" && ["failed", "cancelled"].includes(existing.status) && run.status === "queued") dispatch("operator", runId, business, dispatchers);
+         if (runAction[2] === "retry" && ["queued", "running"].includes(run.status)) dispatch("operator", runId, business, dispatchers, true);
         return response(run);
       }
       const unitAction = url.pathname.match(/^\/api\/async\/runs\/([^/]+)\/units\/([^/]+)\/complete$/);
@@ -2952,21 +3106,35 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
             changesets: { ...(existing.autonomy?.changesets ?? {}), ...(validatedPatch.autonomy?.changesets ?? {}) },
           },
         };
-        const saved = await business.db.transaction(async db => {
+        const adaptersBefore = mergePlatformSettings(defaultPlatformSettings(env), existing).acp.enabled;
+        const adaptersAfter = mergePlatformSettings(defaultPlatformSettings(env), mergedPatch).acp.enabled;
+        const profiles = await business.listHarnessProfiles();
+        const units = (await Promise.all((await business.listBusinessSystems()).filter(({ status }) => status === "active").map(({ id }) => business.listBusinessUnits(id)))).flat();
+        const affectedUnits = operatorConfigurationImpact(units, profiles, profiles, adaptersBefore, adaptersAfter);
+        if (url.searchParams.get("preview") === "1") return response({ preview: true, affectedUnits });
+        const { saved, tasks } = await business.db.transaction(async db => {
           for (const [id, scope] of Object.entries(validatedPatch.acp?.scope ?? {})) {
             const mode = scope === "local" ? "native_host" : "trusted_container";
             await db.query("UPDATE async_harness_profiles SET network=CASE WHEN ?='native_host' THEN NULL WHEN role='foreman' OR execution_mode='native_host' THEN 'bridge' ELSE COALESCE(network,'bridge') END, execution_mode=?, image=NULL, image_origin=?, updated_at=? WHERE runtime=? AND (execution_mode IS NULL OR execution_mode<>? OR (?='native_host' AND image IS NOT NULL))")
               .run(mode, mode, mode === "native_host" ? null : "managed", business.timestamp(), id, mode, mode);
           }
-          return business.setPlatformRecord("platform_settings", mergedPatch as unknown as Record<string, unknown>, db);
+          const saved = await business.setPlatformRecord("platform_settings", mergedPatch as unknown as Record<string, unknown>, db);
+          const tasks = await business.enqueueOperatorConfigurationTasks(operatorConfigurationTasks(affectedUnits), db);
+          return { saved, tasks };
         });
-        setActivePlatformSettingsOverride(mergedPatch);
-        refreshRuntimeFromSettings();
         await business.appendEvent("platform.settings.updated", { updatedAt: saved.updatedAt });
-        return response(mergePlatformSettings(defaultPlatformSettings(env), mergedPatch, saved.updatedAt));
+        const applySettings = async () => {
+          setActivePlatformSettingsOverride(mergedPatch);
+          refreshRuntimeFromSettings();
+          const committed = await storePromise;
+          for (const task of tasks) dispatch("foreman", task.id, committed, dispatchers);
+        };
+        if (mailboxTransaction) mailboxTransaction.afterCommit.push(applySettings);
+        else await applySettings();
+        return response({ ...mergePlatformSettings(defaultPlatformSettings(env), mergedPatch, saved.updatedAt), affectedUnits, faultInboxIds: tasks.map(({ id }) => id) });
       }
       const constitutionInbox = mailboxTransaction?.inboxId === foremanMailboxConstitutionInbox(request) ? mailboxTransaction?.inboxId : undefined;
-      const constitutionHuman = principal?.role === "admin" && !mailboxRequest ? managementActor(request, "admin") : undefined;
+      const constitutionHuman = principal?.role === "admin" && authenticatedConstitutionAdministrator(request) && !mailboxRequest ? managementActor(request, "admin") : undefined;
       if ((url.pathname === "/api/async/constitution" || url.pathname === "/api/v1/constitution") && method === "GET") {
         return response(constitutionView(asyncRoot, await business.getPlatformRecord(constitutionActiveKey), await business.getPlatformRecord(constitutionDraftKey)));
       }
@@ -2980,18 +3148,15 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
             const legacy = await scoped.getPlatformRecord(constitutionActiveKey);
             const previous = await scoped.getPlatformRecord(constitutionDraftKey);
             const current = constitutionView(asyncRoot, legacy, previous);
-            const draftInput = constitutionInbox ? constitutionDraftUpdate(previous?.value, constitutionInbox, input, current.digest) : input;
+            const draftInput = constitutionInbox ? constitutionDraftUpdate(previous?.value, constitutionInbox, input, current) : input;
             const built = buildConstitutionDraft(draftInput, current.source, scoped.timestamp());
             if (!built.draft) return { check: built.check, error: built.error };
-            if (legacy?.value.draft !== undefined) {
-              await scoped.setPlatformRecord(constitutionLegacyKey, legacy);
-              await scoped.setPlatformRecord(constitutionActiveKey, { source: current.source, digest: current.digest, migrated: true });
-            }
+            if (legacy && !await scoped.getPlatformRecord(constitutionLegacyKey)) await scoped.setPlatformRecord(constitutionLegacyKey, legacy);
             const queued = constitutionHuman && built.draft.status === "pending_review" ? await scoped.enqueueForemanTalk({
               body: '请处理新的宪法自然语言草案。用 platform.constitution.draft.save 编译校验，再提交签批卡。\n' + built.draft.naturalText,
               metadata: { constitution_draft: true },
             }) : undefined;
-            const saved = await scoped.setPlatformRecord(constitutionDraftKey, { draft: built.draft, baseDigest: current.digest,
+            const saved = await scoped.setPlatformRecord(constitutionDraftKey, { draft: built.draft, baseDigest: current.digest, baseVersion: current.version,
               initiator: constitutionHuman ?? previous?.value.initiator, inboxId: constitutionInbox ?? queued?.envelope.id });
             await business.appendEventInTransaction(db, "constitution.draft.updated", { digest: built.draft.compiledDigest, status: built.draft.status,
               by: constitutionHuman ?? "foreman", ...(constitutionInbox && { inboxId: constitutionInbox }) });
@@ -3013,7 +3178,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const summary = typeof input.summary === "string" ? redactHumanActionText(input.summary.trim().slice(0, 300)) || "宪法 MRL 修订草案" : "宪法 MRL 修订草案";
         try {
           const current = constitutionView(asyncRoot, await business.getPlatformRecord(constitutionActiveKey));
-          const initiator = constitutionInbox ? constitutionProposalOrigin((await business.getPlatformRecord(constitutionDraftKey))?.value, constitutionInbox, source, current.digest) : constitutionHuman!;
+          const initiator = constitutionInbox ? constitutionProposalOrigin((await business.getPlatformRecord(constitutionDraftKey))?.value, constitutionInbox, source, current) : constitutionHuman!;
           const proposed = constitutionProposal(source, summary, current, initiator, constitutionInbox, business.uuid());
           if (!proposed.card) return response({ code: "CONSTITUTION_MRL_INVALID", diagnostics: proposed.check.diagnostics }, 422);
           const card = await business.createHumanActionCard(proposed.card);
