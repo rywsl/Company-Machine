@@ -482,6 +482,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   const dispatchersPromise: Promise<AsyncDispatchers> = Promise.all([storePromise, kernelPromise, machineWeb]).then(([store, kernel, web]) => options.dispatchers ?? createAsyncDispatchers({
     skills: new OperatorSkills(store.db, storage.blob, () => store.clock.now().toISOString()),
     machineDevelopment:web.development,
+    machineGateway: web,
     authoredMachines: new AuthoredMachineRuntime({ provider: () => runtime, prepareSources, state: asyncAuthoredMachineState(store.db), browser: new BrowserMachineRuntime(store.db, managedBrowser), postgres:web.callablePostgres }),
     store, cwd: options.cwd, spawn: options.spawn, acpSpawn: options.acpSpawn, deepSeekCheckpointRoot: asyncRoot,
     foremanWorkspaceRoot: join(asyncRoot, "foreman", "workspaces"),

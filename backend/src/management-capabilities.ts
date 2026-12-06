@@ -122,6 +122,14 @@ const entries = [
   capability("platform.credential.prompt", "write", "platform", "role runtime", "model baseUrl purpose", "platform.harness.profiles"),
   capability("platform.constitution.propose", "write", "platform", "mrlSource", "summary"),
   capability("platform.constitution.draft.save", "write", "platform", "naturalText", "compiledMrl variables references"),
+  {
+    ...capability("machine.gateway.settings.get", "read", "factory"),
+    description: "Read the shared listener and the effective port and path mappings for visible Web Machines. Use machine.dev.status for the approved scope of a single Machine.",
+  },
+  {
+    ...capability("machine.gateway.settings.configure", "write", "platform", "sharedPort", "", "machine.gateway.settings.get"),
+    description: "Set the shared listener used by path mappings from a factory-wide execution turn. Pass an integer port from 1 to 65535, or null to disable this listener.",
+  },
   machine("machine.dev.list", "read", "systemId"),
   machine("machine.dev.status", "read"),
   machine("machine.dev.create", "write", "systemId name", "projectId", "machine.dev.status"),
@@ -131,8 +139,11 @@ const entries = [
   machine("machine.dev.checkout", "write", "systemId machineId workspaceDir", "ref branch"),
   machine("machine.dev.commit", "write", "systemId machineId workspaceDir expectedHead message", "branch", "machine.dev.history"),
   machine("machine.dev.branch", "write", "systemId machineId", "branch from", "machine.dev.history"),
-  machine("machine.dev.request", "write", "systemId machineId scope reason", "", "machine.dev.status"),
-  machine("machine.dev.decide", "write", "systemId machineId requestId decision reason", "", "machine.dev.status"),
+  {
+    ...machine("machine.dev.request", "write", "systemId machineId scope reason", "", "machine.dev.status"),
+    description: "For port mapping, set scope.port to an integer from 1 to 65535. For path mapping, set scope.path to a nonreserved path such as /orders and enable onManagementPort, onSharedPort, or both. Port-only mappings may omit path and must set onManagementPort=false and onSharedPort=false. onManagementPort is required. If onSharedPort is omitted, paths use the shared listener when configured. Set access to machine or token and provide the publishers array. Preserve existing access, publishers and postgres unless changing those settings. Approve the returned pending request with machine.dev.decide and read back machine.gateway.settings.get.",
+  },
+  machine("machine.dev.decide", "write", "systemId machineId requestId decision reason", "", "machine.dev.status machine.gateway.settings.get"),
   machine("machine.dev.publish", "write", "systemId machineId commit", "", "machine.dev.status"),
   machine("machine.dev.rollback", "write", "systemId machineId releaseId", "", "machine.dev.status"),
   maintenance("maintenance.resources", "read"),

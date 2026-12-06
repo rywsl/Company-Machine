@@ -105,6 +105,26 @@ test("management, shared and independent listeners route the same Machine and is
   } finally { close(); }
 });
 
+test("an independent-port mapping stays separate from path mappings and browser origins", async () => {
+  const { gateway, route, sharedPort, independentPort, admin, close } = await setup();
+  try {
+    const portOnly = { ...route, path: undefined, onManagementPort: false, onSharedPort: false };
+    const pathOnly = { ...route, machineId: "reports", port: undefined };
+    gateway.replace({ routes: [portOnly, pathOnly], sharedPort });
+
+    const independent = await fetch(url(independentPort, "/report-data"));
+    expect(await independent.json()).toMatchObject({ pathname: "/report-data", prefix: null });
+    expect(await (await fetch(url(admin.port, "/orders"))).json()).toMatchObject({ pathname: "/", prefix: "/orders" });
+    expect(await (await fetch(url(sharedPort, "/orders"))).json()).toMatchObject({ pathname: "/", prefix: "/orders" });
+    expect((await fetch(url(sharedPort, "/"), { headers: { host: label(route.machineId) + ":" + sharedPort } })).status).toBe(404);
+    expect((await fetch(url(admin.port, "/"), { headers: { host: label(route.machineId) + ":" + admin.port } })).status).toBe(404);
+
+    gateway.replace({ routes: [{ ...route, port: undefined, onSharedPort: false }], sharedPort });
+    expect(await (await fetch(url(admin.port, "/orders"))).json()).toMatchObject({ prefix: "/orders" });
+    expect((await fetch(url(sharedPort, "/orders"))).status).toBe(404);
+  } finally { close(); }
+});
+
 test("an externally configured hostname preserves the approved independent HTTPS port", async () => {
   const { gateway, route, sharedPort, independentPort, close } = await setup({
     managementOrigin: "https://control.example.com", applicationOrigin: "https://apps.example.net",
@@ -271,6 +291,7 @@ test("route changes reserve ports before activation and enforce Machine-specific
     expect(() => gateway.replace({ routes: [protectedRoute, { ...protectedRoute, machineId: "different", path: "/orders/deep", port: undefined }], sharedPort })).toThrow("路径");
     expect(() => gateway.replace({ routes: [{ ...protectedRoute, path: "/api/v1" }], sharedPort })).toThrow("路径");
     expect(() => gateway.replace({ routes: [{ ...protectedRoute, path: "/healthz" }], sharedPort })).toThrow("路径");
+    expect(() => gateway.replace({ routes: [{ ...protectedRoute, path: "/readyz" }], sharedPort })).toThrow("路径");
     const [replacement] = await freePorts(1);
     const update = gateway.prepare({ routes: [{ ...protectedRoute, path: "/new-orders" }], sharedPort: replacement });
     expect((await fetch(url(replacement, "/new-orders"))).status).toBe(503);

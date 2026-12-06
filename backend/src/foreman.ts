@@ -23,6 +23,7 @@ import { foremanActionContext } from "./foreman-action-context";
 import { ForemanPlanTurn, foremanNativeModeKey } from "./foreman-plan-turn";
 import { foremanResultRun } from "./foreman-cancelled";
 import { ForemanExperience } from "./foreman-experience";
+import type { MachineWebPlatform } from "./machine-web-platform";
 
 function redactForemanValue(value: unknown, credential?: string): unknown {
   if (typeof value === "string") return redactForemanText(value, credential);
@@ -34,6 +35,7 @@ function redactForemanValue(value: unknown, credential?: string): unknown {
 export interface ForemanCoordinatorOptions {
   store: SqliteStore;
   machineDevelopment?: MachineDevelopment;
+  machineGateway?: Pick<MachineWebPlatform, "settings" | "configure">;
   events: EventBus;
   cwd?: string;
   spawn?: OfficialSpawn;
@@ -347,6 +349,8 @@ export class ForemanCoordinator {
           publishAuthoredProject: this.options.publishAuthoredProject,
           machineDevelopment: this.options.machineDevelopment && { service: this.options.machineDevelopment, subjectId: profile.id,
             active: () => !stopped(), workspace: workspace ? { root: workspace, container: Boolean(profile.image) } : undefined },
+          machineGateway: this.options.machineGateway && { service: this.options.machineGateway,
+            canConfigureSharedPort: !referencedSystemId && !projectId && !intake },
           onOperation: (record) => {
             const event = this.options.store.appendEvent("foreman.mailbox.op", record);
             this.options.events.notifyCommitted(event);

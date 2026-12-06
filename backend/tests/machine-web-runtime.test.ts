@@ -28,8 +28,36 @@ test("management settings and development requests use the same scoped control p
       expect(create.status).toBe(200);
       const record = await create.json() as MachineDevelopmentRecord;
       expect(record.businessSystemId).toBe(system.id);
-      const settings = await app.fetch(new Request("http://localhost/api/v1/machine-web/settings"));
-      expect(await settings.json()).toMatchObject({sharedPort:null,items:[{machineId:record.machineId,addresses:[]}]});
+      const settingsUrl = "http://localhost/api/v1/machine-web/settings";
+      const settings = await app.fetch(new Request(settingsUrl));
+      expect(await settings.json()).toMatchObject({
+        sharedPort:null, items:[{machineId:record.machineId,addresses:[],mappingAddresses:{path:[],port:[]}}],
+      });
+
+      const listener = Bun.serve({port:0,hostname:"127.0.0.1",fetch:() => new Response(null)});
+      const port = listener.port;
+      await listener.stop(true);
+      const scope: MachineScope = {onManagementPort:false,onSharedPort:false,port,access:"machine",publishers:[]};
+      const dispatch = async (op:string, args:Record<string, unknown>) => app.fetch(new Request(url,{
+        method:"POST",body:JSON.stringify({op,args:{machineId:record.machineId,...args}}),
+      }));
+      const invalid = await dispatch("machine.dev.request",{scope:{...scope,onSharedPort:true},reason:"Path is missing"});
+      expect(invalid.status).toBe(400);
+      expect(await invalid.json()).toHaveProperty("code","MACHINE_SCOPE_INVALID");
+      const reserved = await dispatch("machine.dev.request",{
+        scope:{...scope,path:"/readyz",onManagementPort:true},reason:"Reserved readiness path",
+      });
+      expect(reserved.status).toBe(400);
+      expect(await reserved.json()).toHaveProperty("code","MACHINE_SCOPE_INVALID");
+      const requested = await (await dispatch("machine.dev.request",{scope,reason:"Use an independent listener"})).json() as MachineDevelopmentRecord;
+      const approved = await dispatch("machine.dev.decide",{requestId:requested.state.pending!.id,decision:"approve",reason:"Approve listener"});
+      expect(approved.status).toBe(200);
+      expect((await approved.json() as MachineDevelopmentRecord).state.approval?.scope).toEqual(scope);
+      expect(await (await app.fetch(new Request(settingsUrl))).json()).toMatchObject({items:[{
+        machineId:record.machineId,addresses:["http://localhost:" + port + "/"],
+        mappingAddresses:{path:[],port:["http://localhost:" + port + "/"]},
+      }]});
+      expect((await fetch("http://127.0.0.1:" + port + "/sample")).status).toBe(503);
     }
   } finally {
     await Promise.all([sync.shutdown(),async.shutdown()]);
@@ -139,7 +167,7 @@ test("recovery discards a candidate when its final state read fails and retries 
   }
 });
 
-if (process.env.MAO_TEST_WEB_RUNTIME === "1") test("published OCI revisions survive process restarts and failed candidates preserve the old application", {timeout:240_000}, async () => {
+if (process.env.MAO_TEST_WEB_RUNTIME === "1") test("published OCI revisions preserve their data plane through remapping, restart and rollback", {timeout:240_000}, async () => {
   const root = mkdtempSync(join(tmpdir(),"mao-web-release-"));
   const workspace = {root:join(root,"workspace"),container:false};
   const source = join(workspace.root,"orders");
@@ -159,32 +187,51 @@ if (process.env.MAO_TEST_WEB_RUNTIME === "1") test("published OCI revisions surv
     await writeFile(join(source,"machine.web.json"),JSON.stringify({internalPort:3444,healthPath:"/ready",containerfile:"Containerfile"}));
     const commit = async (label:string, expectedHead:string|null, healthy = true) => {
       await writeFile(join(source,"app.ts"), 'Bun.serve({port:Number(process.env.PORT),fetch:r=>new URL(r.url).pathname==="/ready"?new Response(null,{status:'
-        + (healthy ? 200 : 503) + '}):Response.json({version:' + JSON.stringify(label) + '})});');
+        + (healthy ? 200 : 503) + '}):Response.json({version:' + JSON.stringify(label) + ', basePath:process.env.MACHINE_BASE_PATH})});');
       const result = await dispatch("commit",{workspaceDir:"orders",expectedHead,branch:"main",message:label}) as {commit:string};
       return result.commit;
     };
     const read = () => fetch(new URL("/orders/data",app.server.url),{headers:{accept:"application/json"}}).then(r => r.json());
     const first = await commit("v1",null);
     const released = await dispatch("publish",{commit:first}) as MachineDevelopmentRecord;
-    expect(await read()).toEqual({version:"v1"});
+    expect(await read()).toEqual({version:"v1",basePath:"/orders/"});
     const second = await commit("v2",first);
-    await dispatch("publish",{commit:second});
-    expect(await read()).toEqual({version:"v2"});
+    const current = await dispatch("publish",{commit:second}) as MachineDevelopmentRecord;
+    expect(await read()).toEqual({version:"v2",basePath:"/orders/"});
     const failed = await commit("bad",second,false);
     await expect(dispatch("publish",{commit:failed})).rejects.toHaveProperty("code","MACHINE_HEALTH_FAILED");
-    expect(await read()).toEqual({version:"v2"});
+    expect(await read()).toEqual({version:"v2",basePath:"/orders/"});
+
+    const listener = Bun.serve({port:0,hostname:"127.0.0.1",fetch:() => new Response(null)});
+    const port = listener.port;
+    await listener.stop(true);
+    const portRequest = await dispatch("request",{
+      scope:{onManagementPort:false,onSharedPort:false,port,access:"machine",publishers:[]},
+      reason:"Use a dedicated port",
+    }) as MachineDevelopmentRecord;
+    const remapped = await dispatch("decide",{
+      requestId:portRequest.state.pending!.id,decision:"approve",reason:"Approve dedicated listener",
+    }) as MachineDevelopmentRecord;
+    expect(remapped.state.active?.id).toBe(current.state.active?.id);
+    const dataUrl = "http://127.0.0.1:" + port + "/data";
+    const readIndependent = () => fetch(dataUrl).then(response => response.json());
+    expect(await readIndependent()).toEqual({version:"v2",basePath:"/"});
     await app.shutdown();
     app = startServer(options);
     for (let attempt = 0; attempt < 240; attempt++) {
-      const response = await fetch(new URL("/orders/data", app.server.url));
-      if (response.ok) { await response.body?.cancel(); break; }
-      expect(response.status).toBe(503);
-      await response.body?.cancel();
+      const response = await fetch(dataUrl).catch(() => undefined);
+      if (response?.ok) { await response.body?.cancel(); break; }
+      if (response) {
+        expect(response.status).toBe(503);
+        await response.body?.cancel();
+      }
       await new Promise(resolve => setTimeout(resolve, 250));
     }
-    expect(await read()).toEqual({version:"v2"});
+    expect(await readIndependent()).toEqual({version:"v2",basePath:"/"});
+    const pathRequest = await dispatch("request",{scope,reason:"Restore path mapping"}) as MachineDevelopmentRecord;
+    await dispatch("decide",{requestId:pathRequest.state.pending!.id,decision:"approve",reason:"Restore original path"});
     await dispatch("rollback",{releaseId:released.state.active!.id});
-    expect(await read()).toEqual({version:"v1"});
+    expect(await read()).toEqual({version:"v1",basePath:"/orders/"});
   } finally {
     await app.shutdown();
     await rm(root,{recursive:true,force:true,maxRetries:5});

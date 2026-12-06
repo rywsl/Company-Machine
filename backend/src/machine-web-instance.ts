@@ -5,7 +5,7 @@ import type { ContainerProvider, Sandbox } from "../runtime/podman";
 import { extractAuthoredProjectSource, readAuthoredProjectSourceArchive } from "./authored-project-source";
 import { FactoryError } from "./legacy/errors";
 import { digestBytes } from "./legacy/foundation";
-import type { MachinePublishCandidate } from "./machine-development-types";
+import { machineBasePath, type MachinePublishCandidate } from "./machine-development-types";
 import type { MachinePostgres } from "./machine-postgres";
 import type { BlobProvider } from "./providers";
 import { allocateWebInstance } from "./machine-web-ownership";
@@ -64,7 +64,7 @@ export function startMachineWebInstance(options: {
       sandbox = await provider.open({ name, image, network:"none",
         servicePort:runtime.internalPort, useImageCommand:hasImageEntry, cpus:1, memoryMb:384, pids:96,
         mounts:hasImageEntry ? [] : [{source, target:"/app", readonly:true}], workdir:hasImageEntry ? undefined : "/app",
-        env:{ PORT:String(runtime.internalPort), MACHINE_BASE_PATH:scope.path + "/", ...database?.env },
+        env:{ PORT:String(runtime.internalPort), MACHINE_BASE_PATH:machineBasePath(scope), ...database?.env },
         tcpForward:database?.tcpForward,
         command:runtime.command ?? (hasImageEntry ? undefined : ["bun", "--no-env-file", "run", runtime.entrypoint ?? "main.ts"]),
       });

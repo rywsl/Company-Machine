@@ -658,6 +658,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   const foremanMailboxRequests = new WeakSet<Request>();
   const foreman = new ForemanCoordinator({
     machineDevelopment:machineWeb.development,
+    machineGateway: machineWeb,
     store, events, ...options.foreman, ensureRuntime,
     prepareHarnessImage: imagePreparation(options.foreman),
     runtimeContext: (businessSystemId) => ({

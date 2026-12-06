@@ -35,6 +35,7 @@ import { currentProjectSourceWait } from "./foreman-action-retry";
 import type { ObjectiveWorkerMcp } from "./objective-worker-mcp";
 import { foremanCredentialAsync, ForemanReplyRedactor, redactForemanText } from "./foreman-credentials";
 import { ForemanExperience } from "./foreman-experience";
+import type { MachineWebPlatform } from "./machine-web-platform";
 import { join } from "node:path";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -59,6 +60,7 @@ import { scriptMachineCall } from "./run-work-log";
 export interface AsyncCoordinatorOptions {
   authoredMachines?: AuthoredMachineRuntime;
   machineDevelopment?: MachineDevelopment;
+  machineGateway?: Pick<MachineWebPlatform, "settings" | "configure">;
   store: AsyncBusinessStore;
   cwd?: string;
   deepSeekCheckpointRoot?: string;
@@ -511,6 +513,8 @@ export class AsyncForemanCoordinator {
             machineDevelopment: this.options.machineDevelopment && { service: this.options.machineDevelopment, subjectId: profile.id,
               active: async () => !this.closed && await store.ownsForemanClaim(id, claimToken),
               workspace: workspace ? { root: workspace, container: Boolean(profile.image) } : undefined },
+            machineGateway: this.options.machineGateway && { service: this.options.machineGateway,
+              canConfigureSharedPort: !systemId && !projectId && metadata.source !== "project-intake" },
             mutate: this.options.foremanMutation?.bind(undefined, id, claimToken),
             canWrite: () => plan.canWrite,
             ownsClaim: () => store.ownsForemanClaim(id, claimToken),
