@@ -301,6 +301,52 @@ for (const mode of ["sync", "async"] as const) {
 }
 
 for (const mode of ["sync", "async"] as const) {
+  test(`${mode} Foreman script reads and writes respect the turn's project scope`, async () => {
+    const root = mkdtempSync(join(tmpdir(), "mao-foreman-script-scope-"));
+    const sync = mode === "sync" ? createApp({ dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root, dispatchWork: false }) : undefined;
+    const async = mode === "async" ? createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" }, dispatchers: {} }) : undefined;
+    const app = (sync ?? async)!;
+    const mailboxes: ReturnType<typeof openForemanMailbox>[] = [];
+    try {
+      const store = await app.store;
+      const system = await store.createBusinessSystem({ name: "Script scope" });
+      const projects = sync
+        ? [sync.store.createIntake({ name: "Current", business_system_id: system.id }), sync.store.createIntake({ name: "Sibling", business_system_id: system.id })]
+        : await Promise.all(["Current", "Sibling"].map((name) => async!.store.then((store) => store.createProject({ name, businessSystemId: system.id }))));
+      const [ownUnit, siblingUnit] = projects.map(({ id }) => id + ":operator");
+      for (const project of projects) {
+        const unitId = project.id + ":operator";
+        if (!await store.getBusinessUnit(unitId)) {
+          await store.createBusinessUnit({ id: unitId, businessSystemId: system.id, projectId: project.id,
+            name: project.name, kind: "operator", status: "ready", metadata: {} });
+        }
+      }
+      for (const projectId of [projects[0].id, undefined]) {
+        const mailbox = openForemanMailbox({
+          inboxId: projectId ?? "factory", systems: new Set([system.id]), projectId,
+          projectSystem: (id) => projects.some((project) => project.id === id) ? system.id : undefined,
+        }, async (request) => app.fetch(request));
+        mailboxes.push(mailbox);
+      }
+      const [projectMailbox, factoryMailbox] = mailboxes.map((mailbox) => mailbox!.root);
+      const ownSource = "console.log('current')";
+      const siblingSource = "console.log('sibling')";
+      expect(await askMailbox(factoryMailbox, 1, "business.script.update", { systemId: system.id, unitId: siblingUnit, source: siblingSource })).toMatchObject({ ok: true });
+      expect(await askMailbox(projectMailbox, 1, "business.script.update", { systemId: system.id, unitId: ownUnit, source: ownSource })).toMatchObject({ ok: true });
+      expect(await askMailbox(projectMailbox, 2, "business.script.get", { systemId: system.id, unitId: ownUnit })).toMatchObject({ ok: true, result: { source: ownSource } });
+      expect(await askMailbox(projectMailbox, 3, "business.script.get", { systemId: system.id, unitId: siblingUnit })).toMatchObject({ ok: false, result: null });
+      expect(await askMailbox(projectMailbox, 4, "business.script.update", { systemId: system.id, unitId: siblingUnit, source: ownSource })).toMatchObject({ ok: false });
+      expect(await askMailbox(factoryMailbox, 2, "business.script.get", { systemId: system.id, unitId: siblingUnit })).toMatchObject({ ok: true, result: { source: siblingSource } });
+    } finally {
+      for (const mailbox of mailboxes) {
+        await mailbox?.stop();
+        mailbox?.remove();
+      }
+      await app.shutdown();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test(`${mode} Foreman mailbox covers both factory link endpoints and all systems started by a run`, async () => {
     const root = mkdtempSync(join(tmpdir(), "mao-foreman-factory-links-"));
     const app = mode === "sync"

@@ -153,6 +153,7 @@ test("ACP trial completion needs the matching tool call and a successful busines
       call + ' --name "何睿 \\"小名\\""',
       "bun run " + mountedPath + ' < "/mao/输入 文本.json" >> "/mao/贺卡 睿.html" 2>errors.txt',
       "/bin/bash -lc '" + 'bun "${MAO_PLATFORM_CONTRACT_ROOT}/operator-skills/render/render.ts" <"输入.json" >"贺卡.html"' + "'",
+      "/bin/sh -lc '" + 'bun "$MAO_PLATFORM_CONTRACT_ROOT/operator-skills/render/render.ts" < /workspace/rows.json > "$MAO_OPERATOR_OUTPUT_DIR/accepted.json"' + "'",
     ];
     for (const [index, command] of validCommands.entries()) {
       await skills.observe(trial, selection, start(command, "valid-" + index), "/factory/ctl/platform");

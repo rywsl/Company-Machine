@@ -463,9 +463,12 @@ function skillCommandWords(command: string, root: string): string[] | undefined 
           if (next !== "\n") word += next;
         } else word += char;
       } else if (quote !== "'" && char === "$") {
-        const reference = command.slice(position - 1).match(contractRootReference)?.[0];
-        if (!reference || (!quote && /\s/.test(root))) return;
-        word += root;
+        // A redirection target is discarded. Recognize a simple environment variable
+        // without expanding it or assuming that it names the mounted skill.
+        const expression = redirect ? /^\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)/ : contractRootReference;
+        const reference = command.slice(position - 1).match(expression)?.[0];
+        if (!reference || (!redirect && !quote && /\s/.test(root))) return;
+        word += redirect ? reference : root;
         position += reference.length - 1;
       } else if ((quote !== "'" && char === "`") || (!quote && /[;&|(){}\n\r]/.test(char)) || (!quote && !word && char === "#")) {
         return;

@@ -1886,22 +1886,24 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       }, (targetId) => Boolean(canAccessSystem(principal, targetId) && store.getBusinessSystem(targetId)));
     }
     const scriptMatch = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/units\/([^/]+)\/script$/);
-    if (scriptMatch && request.method === "GET") {
-      const unit = store.getBusinessUnit(decodeURIComponent(scriptMatch[2]));
-      if (!unit || unit.businessSystemId !== decodeURIComponent(scriptMatch[1]) || unit.kind !== "operator") return response({ error: "找不到此业务系统的 Operator" }, 404);
-      return response({ unit: publicUnit(unit), script: unit.metadata.script });
-    }
-    if (scriptMatch && request.method === "PATCH") {
-      if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以更新脚本 Operator" }, 403);
-      const input = await readJson(request);
-      if (input.language !== undefined && input.language !== "javascript") return response({ error: "script language must be javascript" }, 400);
-      if (typeof input.source !== "string" || !input.source.trim() || input.source.length > 200_000) return response({ error: "script source must be a non-empty JavaScript string up to 200000 characters" }, 400);
+    if (scriptMatch && (request.method === "GET" || request.method === "PATCH")) {
       let systemId: string;
       let unitId: string;
       try {
         systemId = decodeURIComponent(scriptMatch[1]);
         unitId = decodeURIComponent(scriptMatch[2]);
       } catch { return response({ error: "业务系统或 Operator 标识无效" }, 400); }
+      const unit = store.getBusinessUnit(unitId);
+      const mailboxProject = foremanMailboxBindingScope(request)?.projectId;
+      if (mailboxProject && unit?.projectId !== mailboxProject) {
+        return response({ code: "FORBIDDEN_SCOPE", message: "当前厂长轮次没有该工位的项目权限" }, 403);
+      }
+      if (!unit || unit.businessSystemId !== systemId || unit.kind !== "operator") return response({ error: "找不到此业务系统的 Operator" }, 404);
+      if (request.method === "GET") return response({ unit: publicUnit(unit), script: unit.metadata.script });
+      if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "只有厂长或管理员可以更新脚本 Operator" }, 403);
+      const input = await readJson(request);
+      if (input.language !== undefined && input.language !== "javascript") return response({ error: "script language must be javascript" }, 400);
+      if (typeof input.source !== "string" || !input.source.trim() || input.source.length > 200_000) return response({ error: "script source must be a non-empty JavaScript string up to 200000 characters" }, 400);
       const updated = store.updateBusinessUnitScript(systemId, unitId, input.source, "foreman");
       if (!updated) return response({ error: "找不到此业务系统的 Operator" }, 404);
       events.publish("business-unit.script.changed", { unitId: updated.id, businessSystemId: updated.businessSystemId, projectId: updated.projectId });
