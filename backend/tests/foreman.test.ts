@@ -1065,8 +1065,9 @@ describe("Foreman official Harness dispatch", () => {
       await work;
       expect(launches).toBe(0);
       const bootstrap = await (await app.fetch(new Request("http://localhost/api/web/bootstrap"))).json();
-      expect(bootstrap.foremanTurns).toContainEqual(cancelled);
-      expect(bootstrap.talk).toContainEqual(message);
+      expect(bootstrap.foremanTurns.some((turn: { id: string }) => turn.id === cancelled.id)).toBe(false);
+      expect(bootstrap.talk.some((item: { id: string }) => item.id === message.id)).toBe(false);
+      expect(app.store.listTalkMessages()).toContainEqual(message);
       expect(app.events.after().filter(({ type }) => type === "foreman.message.cancelled").map(({ data }) => data)).toEqual([cancelled]);
       const done = await app.fetch(new Request(`http://localhost/api/v1/foreman/inbox/${foremanTurn.id}/done`, { method: "POST" }));
       expect(done.status).toBe(409);

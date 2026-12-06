@@ -21,6 +21,7 @@ import { getActivePlatformSettings } from "./platform-settings";
 import { promptText } from "./prompt-catalog";
 import { foremanActionContext } from "./foreman-action-context";
 import { ForemanPlanTurn, foremanNativeModeKey } from "./foreman-plan-turn";
+import { foremanResultRun } from "./foreman-cancelled";
 
 function redactForemanValue(value: unknown, credential?: string): unknown {
   if (typeof value === "string") return redactForemanText(value, credential);
@@ -57,6 +58,7 @@ export interface ForemanCoordinatorOptions {
 
 type ActiveForemanTurn = {
   turn: HarnessTurn;
+  claimToken: string;
   cancelled?: boolean;
   stopMailbox?: () => Promise<void>;
   resume?: { profileId: string; sessionId: string };
@@ -87,9 +89,10 @@ export class ForemanCoordinator {
     const prior = serializedProfile ? this.profileTails.get(serializedProfile) : undefined;
     const work = (prior ?? Promise.resolve()).then(() => this.run(id)).finally(() => {
       this.active.delete(id);
-      if (serializedProfile && this.profileTails.get(serializedProfile) === work) this.profileTails.delete(serializedProfile);
+      if (serializedProfile && this.profileTails.get(serializedProfile) === tail) this.profileTails.delete(serializedProfile);
     });
-    if (serializedProfile) this.profileTails.set(serializedProfile, work.catch(() => {}));
+    const tail = work.catch(() => {});
+    if (serializedProfile) this.profileTails.set(serializedProfile, tail);
     this.active.set(id, work);
     return work;
   }
@@ -104,15 +107,16 @@ export class ForemanCoordinator {
 
   turnState(envelope: Omit<ForemanTurnState, "cancellable">): ForemanTurnState {
     const { id, messageId, status, createdAt, queuedAt, claimedAt, startedAt, lastEventAt, completedAt, elapsedMs, businessStatus, businessReason, error } = envelope;
+    const owner = this.turns.get(id);
     return { id, messageId, status, createdAt, queuedAt, claimedAt, startedAt, lastEventAt, completedAt, elapsedMs, businessStatus, businessReason, error,
-      cancellable: status === "queued" || (status === "claimed" && this.turns.has(id)) };
+      cancellable: status === "queued" || (status === "claimed" && Boolean(owner && this.options.store.ownsForemanClaim(id, owner.claimToken))) };
   }
 
   cancel(id: string): { cancelled: boolean; foremanTurn?: ForemanTurnState } {
     const current = this.options.store.getForemanMessage(id);
     const owner = this.turns.get(id);
     if (current?.status === "queued" || (current?.status === "claimed" && owner)) {
-      const committed = this.options.store.cancelForemanTurn(id, current.status, owner?.resume);
+      const committed = this.options.store.cancelForemanTurn(id, current.status, owner?.claimToken, owner?.resume);
       if (committed) {
         if (owner) {
           owner.cancelled = true;
@@ -144,6 +148,7 @@ export class ForemanCoordinator {
     const envelope = this.options.store.getForemanMessage(id);
     if (!envelope || envelope.status !== "queued") return;
     const message = this.options.store.talkMessageMetadata(envelope.messageId);
+    const resultNotification = foremanResultRun(message);
     const projectId = typeof message.project_id === "string" ? message.project_id : undefined;
     const project = projectId ? this.options.store.getProject(projectId) : undefined;
     const sourceWait = message.signal_kind === "resource_request" && message.required_resource === "project-source";
@@ -192,6 +197,15 @@ export class ForemanCoordinator {
         return;
       }
     }
+    if (resultNotification && (!profile.image || !this.options.fetchBusiness)) {
+      const claimToken = randomUuid();
+      if (this.options.store.claimForemanMessage(id, claimToken)) {
+        this.options.store.completeForemanMessage(id, claimToken);
+        const completed = this.options.store.getForemanMessage(id);
+        if (completed) this.options.events.publish("foreman.message.done", this.turnState(completed));
+      }
+      return;
+    }
     const credential = await foremanCredentialAsync(profile, this.options.readSecret);
     if (profile.image && !credential && !this.options.spawn) {
       const claimToken = randomUuid();
@@ -213,7 +227,7 @@ export class ForemanCoordinator {
     if (!claimed) return;
     const sessionId = `${definition.id}:${claimed.messageId}`;
     let turn = new HarnessTurn();
-    const owner: ActiveForemanTurn = { turn };
+    const owner: ActiveForemanTurn = { turn, claimToken };
     this.turns.set(id, owner);
     const useAcp = useAcpProcess(this.options.spawn, this.options.acpSpawn);
     let mailbox: ReturnType<typeof openForemanMailbox> | undefined;
@@ -230,7 +244,7 @@ export class ForemanCoordinator {
       save: (patch) => this.options.store.saveForemanPlan(id, claimToken, patch, notify),
       saveExecutionEntries: (entries) => this.options.store.setForemanPlanExecutionEntries(id, claimToken, entries, notify),
       acceptReview: (version) => this.options.store.acceptForemanPlanReview(id, claimToken, version),
-      ownsClaim: () => Boolean(this.options.store.db.query("SELECT id FROM foreman_outbox WHERE id=? AND status='claimed' AND claim_token=?").get(id, claimToken)),
+      ownsClaim: () => this.options.store.ownsForemanClaim(id, claimToken),
     }, (value) => redactForemanText(value, credential?.value), planning, executingPlan);
     const fail = (reason: string, recoverableSessionId = officialId) => {
       const recoverable = Boolean(persistentProfile && definition.supportsResume && recoverableSessionId);
@@ -262,7 +276,7 @@ export class ForemanCoordinator {
         user: redactForemanText(user, credential?.value),
         foreman: foreman === undefined ? undefined : redactForemanText(foreman, credential?.value),
       }));
-      if (project && profile.image && this.options.prepareSources) {
+      if (!resultNotification && project && profile.image && this.options.prepareSources) {
         const prepared = this.options.prepareSources(project, { cloneRepositories: false }).then((result) => {
           if (finishing) result?.close();
           else sourceMounts = result;
@@ -302,6 +316,9 @@ export class ForemanCoordinator {
         mailbox = openForemanMailbox({
           inboxId: id, foremanProfileId: profile.id, systems: new Set(systems.map(({ id }) => id)), projectId, permissionSignal,
           configurationTargetIds: configurationFaultTargets(message),
+          readOnly: Boolean(resultNotification),
+          resultRunId: resultNotification?.id,
+          resultDiagnosisSystemId: resultNotification && scopedSystem?.id,
           handlingRunFault: typeof message.signal_id === "string" && Boolean(this.options.store.db.query(
             "SELECT 1 FROM operator_faults WHERE signal_id=?").get(message.signal_id)),
           onConfigurationChecked: (unitId, readiness) => {
@@ -309,7 +326,7 @@ export class ForemanCoordinator {
           },
           projectSystem: (id) => this.options.store.getProject(id)?.businessSystemId,
           redactText: (text) => redactForemanText(text, credential?.value),
-          canWrite: () => plan.canWrite,
+          canWrite: () => !resultNotification && plan.canWrite,
           ownsClaim: () => !stopped() && Boolean(this.options.store.db.query("SELECT id FROM foreman_outbox WHERE id=? AND status='claimed' AND claim_token=?").get(id, claimToken)),
           diagnostics: () => {
             if (stopped()) return;
@@ -363,7 +380,7 @@ export class ForemanCoordinator {
         : "";
       const summary = systems.map((system) => `- ${system.id} ${system.name} (${system.status}${businessSystemHidden(system) ? ", hidden" : ""})`).join("\n") || (locale === "en-US" ? "- No business systems" : "- 尚未建立业务系统");
       const task = `${history.length ? promptText(locale, "foreman.history", { history: JSON.stringify(history) }) : ""}${promptText(locale, "foreman.currentMessage", { message: claimed.text })}${projectContext}${referenceContext}${sourceTask}${promptText(locale, "foreman.systemSummary", { summary })}`;
-      const contract = planning
+      const contract = resultNotification ? promptText(locale, "foreman.readOnlyContract") : planning
         ? promptText(locale, "foreman.planContract") + (mailbox ? " " + promptText(locale, "foreman.mailboxContract") : "")
         : promptText(locale, "foreman.contract")
         + " " + promptText(locale, "foreman.diagnosis")
@@ -393,9 +410,9 @@ export class ForemanCoordinator {
         egressBaseUrl: credential?.baseUrl ?? profile.baseUrl,
         foremanMailbox: mailbox?.root,
         trustedForeman: Boolean(profile.image),
-        foremanManagement: Boolean(mailbox && !planning),
+        foremanManagement: Boolean(mailbox && !planning && !resultNotification),
         ...(planning ? { foremanMode: "plan" } : {}),
-        foremanWorkspace: profile.image ? workspace : undefined,
+        foremanWorkspace: !resultNotification && profile.image ? workspace : undefined,
         foremanHome,
         projectSources: sourceMounts?.mounts,
         platformContractRoot,
@@ -520,12 +537,12 @@ export class ForemanCoordinator {
       await plan.complete(result.reply);
       const latestProject = project && this.options.store.getProject(project.id);
       const factoryRoot = this.options.factoryEnv?.FACTORY_ROOT;
-      const adopted = plan.canWrite && latestProject && profile.image && workspace && factoryRoot ? adoptForemanCheckouts(latestProject, workspace, factoryRoot) : [];
+      const adopted = !resultNotification && plan.canWrite && latestProject && profile.image && workspace && factoryRoot ? adoptForemanCheckouts(latestProject, workspace, factoryRoot) : [];
       for (const source of adopted) this.options.events.publish("foreman.source.adopted", source);
       const projectSourceReady = Boolean(plan.canWrite && sourceWait && latestProject && this.options.prepareSources
         && await verifyForemanProjectSources(latestProject, this.options.prepareSources));
       if (stopped()) return;
-      const applied = plan.canWrite && (sourceWait ? projectSourceReady : Boolean(mailbox?.operationCount || result.sideEffect || adopted.length));
+      const applied = !resultNotification && plan.canWrite && (sourceWait ? projectSourceReady : Boolean(mailbox?.operationCount || result.sideEffect || adopted.length));
       const replyBody = plan.reply(result.reply).trim();
       const committed = this.options.store.finishForemanTurn(id, {
         reply: replyBody ? { body: replyBody, metadata: { turn_id: officialId ?? id, harness: definition.id, ...(planning && { foreman_mode: "plan" }) } } : undefined,

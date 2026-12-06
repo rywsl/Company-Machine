@@ -5,9 +5,75 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAsyncApp } from "../src/async-server";
 import { createApp } from "../src/server";
+import { restoreForemanTalkSources } from "../src/foreman-talk-source";
 import type { TalkMessage } from "../src/models";
 
 for (const mode of ["sync", "async"] as const) {
+  test(`${mode} cancelled sources and replies do not consume the ordinary talk window`, async () => {
+    const root = mkdtempSync(join(tmpdir(), "mao-talk-cancelled-window-"));
+    const sync = mode === "sync" ? createApp({ storageRoot: root, dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false }) : undefined;
+    const async = mode === "async" ? createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" }, dispatchers: {} }) : undefined;
+    const app = sync ?? async!;
+    try {
+      const store = await app.store;
+      const system = await store.createBusinessSystem({ name: "History fixture" });
+      const metadata = { business_system_id: system.id };
+      const keep = await store.enqueueForemanTalk({ role: "user", body: "Keep this source", metadata });
+      await store.claimForemanMessage(keep.envelope.id, "keep-turn");
+      if (sync) sync.store.finishForemanTurn(keep.envelope.id, {
+        claimToken: "keep-turn", reply: { body: "Keep this reply", metadata: {} },
+      });
+      else await (await async!.store).replyForemanMessage(keep.envelope.id, "Keep this reply", {}, "keep-turn");
+
+      const cancelled = await store.enqueueForemanTalk({ role: "user", body: "Cancelled source", metadata });
+      const request = (path: string, method = "GET") => app.fetch(new Request("http://localhost" + path, { method }));
+      expect((await request(`/api/v1/foreman/inbox/${cancelled.envelope.id}/cancel`, "POST")).status).toBe(200);
+      const recent = "2099-01-01T00:00:00.000Z";
+      // The authoritative turn still identifies older source records without inbox metadata.
+      await store.db.query("UPDATE business_talk_messages SET metadata=?,created_at=? WHERE id=?")
+        .run(JSON.stringify(metadata), recent, cancelled.message.id);
+      const cancelledReplies = Array.from({ length: 324 }, (_, index) => [
+        "cancelled-reply-" + index, "foreman", "Cancelled reply",
+        JSON.stringify({ ...metadata, [index % 2 ? "inbox_id" : "turn_id"]: cancelled.envelope.id }), recent,
+      ]);
+      for (let offset = 0; offset < cancelledReplies.length; offset += 60) {
+        const rows = cancelledReplies.slice(offset, offset + 60);
+        await store.db.query(`INSERT INTO business_talk_messages(id,role,body,metadata,created_at)
+          VALUES ${rows.map(() => "(?,?,?,?,?)").join(",")}`).run(...rows.flat());
+      }
+      if (sync) {
+        sync.store.db.exec("CREATE TABLE IF NOT EXISTS talk_messages (id TEXT, role TEXT, body TEXT, card TEXT, created_at TEXT)");
+        sync.store.db.query("INSERT INTO talk_messages(id,role,body,card,created_at) VALUES (?,?,?,?,?)")
+          .run(cancelled.message.id, "human", "Cancelled legacy copy", "{}", recent);
+      }
+      for (const scope of ["", "&business_system_id=" + encodeURIComponent(system.id)]) {
+        const talk = await request("/api/web/talk?limit=1" + scope);
+        expect(talk.status).toBe(200);
+        expect((await talk.json() as TalkMessage[]).map(({ body }) => body)).toEqual(["Keep this reply"]);
+        const bootstrap = await request("/api/web/bootstrap" + (scope ? "?" + scope.slice(1) : ""));
+        expect(bootstrap.status).toBe(200);
+        const result = await bootstrap.json() as { talk: TalkMessage[]; foremanTurns: Array<{ id: string }> };
+        expect(result.talk.map(({ body }) => body)).toEqual(["Keep this source", "Keep this reply"]);
+        expect(result.foremanTurns.map(({ id }) => id)).toEqual([keep.envelope.id]);
+      }
+      const raw = await store.listTalkMessages();
+      expect(raw.some(({ id }) => id === cancelled.message.id)).toBe(true);
+      const legacyReply = raw.find(({ id }) => id === "cancelled-reply-0")!;
+      expect(legacyReply.metadata.turn_id).toBe(cancelled.envelope.id);
+      const restored = await restoreForemanTalkSources(store.db, [legacyReply], () => true);
+      expect(restored.map(({ id }) => id)).not.toContain(cancelled.message.id);
+      const history = await request("/api/web/foreman/cancelled");
+      expect(history.status).toBe(200);
+      expect((await history.json()).items).toMatchObject([{
+        foremanTurn: { id: cancelled.envelope.id, status: "cancelled" },
+        message: { id: cancelled.message.id, body: "Cancelled source" },
+      }]);
+    } finally {
+      await app.shutdown();
+      await rm(root, { recursive: true, force: true, maxRetries: 5 });
+    }
+  });
+
   test(`${mode} Foreman talk projects the names of the authorized trigger source in history and SSE`, { timeout: 30_000 }, async () => {
     const root = mkdtempSync(join(tmpdir(), "mao-talk-trigger-"));
     const oldScopes = process.env.MAO_AUTH_SCOPES_JSON;
@@ -33,8 +99,8 @@ for (const mode of ["sync", "async"] as const) {
       for (const [index, project] of projects.entries()) {
         const unit = units.find(({ unitId }) => unitId === "named-operator-" + index)!;
         const input = { runId: run.id, unitRunId: unit.id, unitId: unit.unitId, businessSystemId: system.id, projectId: project.id,
-          kind: mode === "sync" ? "completed" as const : "question" as const, severity: "info" as const,
-          source: "script" as const, summary: "Operator sent an update", refs: [], requiresAction: mode === "async", dedupeKey: unit.id };
+          kind: "question" as const, severity: "info" as const,
+          source: "script" as const, summary: "Operator sent a question", refs: [], requiresAction: true, dedupeKey: unit.id };
         if (sync) sync.store.enqueueOperatorSignal(input);
         else await (await async!.store).recordOperatorSignalAndWake(input);
       }

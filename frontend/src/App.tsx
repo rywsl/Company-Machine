@@ -4528,6 +4528,7 @@ export function App(): ReactElement {
   }, []);
 
   const rememberTurn = useCallback((turn: ForemanTurn, requeued = false) => {
+    if (requeued) cancelledTurns.current.delete(turn.id);
     if (turn.status === "cancelled") {
       cancelledTurns.current.add(turn.id);
       setLiveReplies((current) => Object.fromEntries(Object.entries(current).filter(([id]) => id !== turn.id)));
@@ -5467,6 +5468,7 @@ export function App(): ReactElement {
           <ForemanCopilotDock
             open={foremanOpen}
             scopeTitle="全局工厂"
+            scope={activeWebScope()}
             bootstrap={bootstrap}
             talk={scopeReady ? [...talk, ...Object.values(liveReplies)] : []}
             turns={scopeReady ? foremanTurns : {}}
@@ -5491,6 +5493,10 @@ export function App(): ReactElement {
             onClose={() => setForemanOpen(false)}
             onSend={sendToForeman}
             onCancel={cancelTalk}
+            onRetried={(turn, message) => {
+              rememberTurn(turn, true);
+              setTalk(current => [...current.filter(item => item.id !== message.id), message]);
+            }}
             onUpdateForeman={updateForemanInline}
           />
         </div>

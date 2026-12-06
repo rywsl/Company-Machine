@@ -187,8 +187,10 @@ export class OperatorCoordinator {
         const queued = this.options.store.waitForOperatorPermission(input, execution.outputs, execution.ownerToken);
         if (!queued) return;
         for (const event of queued.events) this.options.events.notifyCommitted(event);
-        if (queued.duplicate && (queued.signal.status === "denied" || queued.signal.status === "resolved")) {
-          const failed = this.options.store.completeUnitRun(unitRun.id, "failed", execution.outputs, "permission-request-already-answered", execution.ownerToken);
+        const requestCancelled = queued.envelope.status === "cancelled" || queued.signal.status === "cancelled";
+        if (queued.duplicate && (requestCancelled || queued.signal.status === "denied" || queued.signal.status === "resolved")) {
+          const failed = this.options.store.completeUnitRun(unitRun.id, "failed", execution.outputs,
+            requestCancelled ? "foreman-action-cancelled" : "permission-request-already-answered", execution.ownerToken);
           if (failed) this.options.events.publish("operator.run.failed", failed);
         } else if (!queued.duplicate) {
           this.options.onForemanWait?.(queued.envelope.id);

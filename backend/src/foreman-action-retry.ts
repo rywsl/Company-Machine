@@ -25,6 +25,13 @@ export const waitingActionInbox = `
 export type WaitingActionInbox = { id: string; status: string; business_reason: string | null; action_status: string };
 export const requeueForemanSql = "UPDATE foreman_outbox SET status='queued',queued_at=?,claimed_at=NULL,started_at=NULL,last_event_at=?,completed_at=NULL,elapsed_ms=NULL,claim_token=NULL,business_status='not_started',business_reason=? WHERE id=? AND status=?";
 
+const signalsForCancelledTurn = "SELECT id FROM operator_foreman_signals WHERE foreman_inbox_id=? AND status IN ('queued','acknowledged')";
+export const cancelForemanFaults = `UPDATE operator_faults SET status='cancelled',updated_at=?
+  WHERE status IN ('open','waiting_human') AND signal_id IN (${signalsForCancelledTurn})`;
+export const cancelForemanActions = `UPDATE action_requests SET status='cancelled',updated_at=?
+  WHERE status IN ('open','waiting_human','failed') AND source='operator_signal' AND source_id IN (${signalsForCancelledTurn})`;
+export const cancelForemanSignals = "UPDATE operator_foreman_signals SET status='cancelled',updated_at=? WHERE foreman_inbox_id=? AND status IN ('queued','acknowledged')";
+
 export const currentProjectSourceWait = `
   SELECT signal.id FROM operator_foreman_signals AS signal
   JOIN unit_runs AS unit ON unit.id=signal.unit_run_id AND unit.run_id=signal.run_id AND unit.unit_id=signal.unit_id

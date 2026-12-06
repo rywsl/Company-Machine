@@ -17,6 +17,7 @@ import { readRunWorkLog, workLogBefore } from "./run-work-log";
 import { EventBus } from "./event-bus";
 import { eventStreamResponse } from "./event-stream";
 import { projectForemanTalkEvent, projectForemanTalkSources, restoreForemanTalkSources } from "./foreman-talk-source";
+import { cancelledForemanMessage, cancelledForemanPage, cancelledRetryKey, cancelledSource, readCancelledCursor, type CancelledSourceRow } from "./foreman-cancelled";
 import { BUSINESS_RECORD_SCHEMA, SqliteStore, type AssetCursor } from "./db";
 import { factoryLinkEdges, factoryLinkListing, factoryLinkResponse, isFactoryLinkEvent, parseFactoryLink } from "./factory-links";
 import { countRunningFactoryWorkstations, factoryWorkareaCounts, factoryWorkareaCountsQuery, unitActivityChangedEvent, type FactoryWorkareaCountRow } from "./factory-workarea-counts";
@@ -242,7 +243,7 @@ function scopedTalkMessages(store: SqliteStore, limit: number, principal: AuthPr
   // complete talk table here made opening a busy workarea scale with the full
   // factory history instead of the requested page size.
   const messages = filter.systemId || filter.projectId
-    ? store.listTalkMessages(Math.max(limit * 4, limit))
+    ? store.listTalkMessages(Math.max(limit * 4, limit), { excludeCancelled: true })
     : store.recentTalk(Math.max(limit * 4, limit));
   if (!systems && !filter.systemId && !filter.projectId) return messages.slice(-limit);
   return messages.filter((message) => {
@@ -721,6 +722,11 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   const dispatchForemanIfConfigured = (id: string) => {
     if (options.dispatchWork !== false && hasForeman()) runInBackground(foreman.dispatch(id));
   };
+  const unsubscribeForemanQueue = events.subscribe((event) => {
+    const failedTurn = event.type === "foreman.session.failed" && (event.data as { status?: string }).status === "failed";
+    if (stopped || options.dispatchWork === false || !(failedTurn || event.type === "foreman.message.done" || event.type === "foreman.message.cancelled")) return;
+    for (const id of store.listQueuedForemanMessageIds()) dispatchForemanIfConfigured(id);
+  });
   const improvementFromTalk = (metadata: Record<string, unknown>) => {
     const feedback = typeof metadata.feedback === "string" ? metadata.feedback.trim() : "";
     const businessSystemId = typeof metadata.business_system_id === "string" ? metadata.business_system_id : undefined;
@@ -1109,6 +1115,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   const recoverQueuedWork = () => {
     if (stopped || options.dispatchWork === false) return;
     recoverStaleForemanClaims();
+    store.settleInformationalForemanTurns();
     store.recoverForemanPlanApprovals((event) => events.notifyCommitted(event));
     store.expireHumanActionCards(store.timestamp());
     store.recoverAppliedForemanActions();
@@ -2610,6 +2617,34 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       store.setForemanPlanMode(input.enabled, (event) => events.notifyCommitted(event));
       return response({ enabled: input.enabled });
     }
+    const cancelledRetry = url.pathname.match(/^\/api\/web\/foreman\/cancelled\/([^/]+)\/retry$/);
+    if ((url.pathname === "/api/web/foreman/cancelled" && request.method === "GET")
+      || (cancelledRetry && request.method === "POST")) {
+      const mayRetry = !principal?.scoped || canMutate(principal, "foreman");
+      if (cancelledRetry && !mayRetry) return response({ code: "FORBIDDEN_ROLE", error: "当前凭据没有厂长控制权限" }, 403);
+      const scope = webReadScope(url, principal, store);
+      if (scope instanceof Response) return scope;
+      const systems = visibleBusinessSystemIds(principal, store);
+      const visible = (message: TalkMessage) => talkMetadataVisible(store, message.metadata, principal, systems, scope);
+      if (cancelledRetry) {
+        let inboxId: string;
+        try { inboxId = decodeURIComponent(cancelledRetry[1]); } catch { return response({ code: "FOREMAN_TURN_NOT_FOUND", error: "厂长轮次不存在" }, 404); }
+        const original = inboxId && store.getForemanMessage(inboxId);
+        const source = original && cancelledSource(store.db.query<CancelledSourceRow>(cancelledForemanMessage).get(original.messageId));
+        if (!inboxId || !source) return response({ code: "FOREMAN_TURN_NOT_FOUND", error: "厂长轮次不存在" }, 404);
+        if (!visible(source)) return response({ code: "FORBIDDEN_SCOPE", error: "当前凭据没有该轮次权限" }, 403);
+        const result = store.retryCancelledForemanTurn(inboxId);
+        if (!("envelope" in result)) return response({ code: result.code, error: result.error }, 409);
+        for (const event of result.events) events.notifyCommitted(event);
+        if (result.envelope.status === "queued") dispatchForemanIfConfigured(result.envelope.id);
+        const [message] = await projectForemanTalkSources(store.db, [result.message]);
+        return response({ foremanTurn: foreman.turnState(result.envelope), message, duplicate: result.duplicate }, result.duplicate ? 200 : 202);
+      }
+      const cursor = readCancelledCursor(url.searchParams.get("cursor"));
+      if (cursor === null) return response({ code: "INVALID_CURSOR", error: "分页游标无效" }, 400);
+      return response(await cancelledForemanPage(store.db, store.clock.now(), Number(url.searchParams.get("limit") ?? 30), cursor,
+        visible, (inboxId) => store.getForemanMessage(inboxId), (inboxId) => Boolean(store.getPlatformRecord(cancelledRetryKey(inboxId))?.value.inboxId), mayRetry));
+    }
     const planRoute = url.pathname.match(/^\/api\/v1\/foreman\/inbox\/([^/]+)\/plan(\/execute)?$/);
     if (planRoute && ((!planRoute[2] && request.method === "GET") || (planRoute[2] && request.method === "POST"))) {
       const inboxId = planRoute[1];
@@ -3483,6 +3518,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     stopStarted = true;
     stopped = true;
     unsubscribeAuthorization();
+    unsubscribeForemanQueue();
     void browserWorkbench.close().catch(() => undefined);
     clearTimeout(imageRetry);
     eventStreams.abort();

@@ -1,0 +1,200 @@
+import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createAsyncApp } from "../src/async-server";
+import { createApp } from "../src/server";
+import type { ForemanEnvelope, TalkMessage } from "../src/models";
+import type { OfficialSpawn } from "../src/harness";
+import { request as mailboxRequest } from "../src/legacy/factoryctl";
+
+type Page = { items: Array<{ foremanTurn: ForemanEnvelope; message: TalkMessage; retryAvailable: boolean }>; nextCursor: string | null };
+type Retry = { foremanTurn: ForemanEnvelope; message: TalkMessage; duplicate: boolean };
+const path = "/api/web/foreman/cancelled";
+
+for (const mode of ["sync", "async"] as const) {
+  test(`${mode} pages recent cancellations by completion time and retries once at the queue tail`, async () => {
+    const root = mkdtempSync(join(tmpdir(), "mao-foreman-cancelled-"));
+    const previousScopes = process.env.MAO_AUTH_SCOPES_JSON;
+    const previousCsrf = process.env.MAO_CSRF_TOKEN;
+    const sync = mode === "sync" ? createApp({ storageRoot: root, dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false }) : undefined;
+    const async = mode === "async" ? createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" }, dispatchers: {} }) : undefined;
+    const app = sync ?? async!;
+    try {
+      const store = await app.store;
+      const system = await store.createBusinessSystem({ name: "Visible" });
+      const privateSystem = await store.createBusinessSystem({ name: "Outside scope" });
+      process.env.MAO_AUTH_SCOPES_JSON = JSON.stringify({
+        owner: { role: "foreman", business_systems: [system.id] },
+        reader: { role: "viewer", business_systems: [system.id] },
+      });
+      process.env.MAO_CSRF_TOKEN = "fixture-csrf";
+      const fetch = (method: string, url: string, actor = "owner") => app.fetch(new Request("http://remote.example" + url, {
+        method, headers: { authorization: "Bearer " + actor, "x-mao-csrf": "fixture-csrf" },
+      }));
+      const enqueue = (body: string, scope = system.id) => store.enqueueForemanTalk(
+        { body, role: "user", metadata: { business_system_id: scope, foreman_mode: "plan" } });
+      const cancel = async (id: string) => sync ? sync.store.cancelForemanTurn(id, "queued") : (await async!.store).cancelForemanMessage(id);
+      const first = await enqueue("Original user intent");
+      const second = await enqueue("Second cancellation");
+      const expired = await enqueue("Outside the time window");
+      const hidden = await enqueue("Outside the scope", privateSystem.id);
+      for (const item of [first, second, expired, hidden]) expect(await cancel(item.envelope.id)).toBeDefined();
+      const now = store.clock.now().getTime();
+      const time = (hours: number) => new Date(now - hours * 3_600_000).toISOString();
+      const dates = store.db.query("UPDATE foreman_outbox SET created_at=?,completed_at=? WHERE id=?");
+      await dates.run(time(72), time(0.25), first.envelope.id);
+      await dates.run(time(2), time(1), second.envelope.id);
+      await dates.run(time(48), time(25), expired.envelope.id);
+      const queued = await enqueue("Already waiting");
+      const scoped = path + "?business_system_id=" + system.id;
+      const head = await (await fetch("GET", scoped + "&limit=1")).json() as Page;
+      expect(head.items.map(({ foremanTurn }) => foremanTurn.id)).toEqual([first.envelope.id]);
+      expect(head.nextCursor).toBeTruthy();
+      const tail = await (await fetch("GET", scoped + "&limit=1&cursor=" + head.nextCursor)).json() as Page;
+      expect(tail.items.map(({ foremanTurn }) => foremanTurn.id)).toEqual([second.envelope.id]);
+      expect(tail.nextCursor).toBeNull();
+      expect((await fetch("GET", path + "?cursor=malformed")).status).toBe(400);
+      const readonly = await (await fetch("GET", scoped, "reader")).json() as Page;
+      expect(readonly.items.map(({ retryAvailable }) => retryAvailable)).toEqual([false, false]);
+      const retryPath = path + "/" + first.envelope.id + "/retry";
+      expect((await fetch("POST", retryPath, "reader")).status).toBe(403);
+      expect((await fetch("POST", path + "/" + hidden.envelope.id + "/retry")).status).toBe(403);
+      const responses = await Promise.all([fetch("POST", retryPath), fetch("POST", retryPath)]);
+      expect(responses.map(({ status }) => status).sort()).toEqual([200, 202]);
+      const outcomes = await Promise.all(responses.map(response => response.json() as Promise<Retry>));
+      expect(outcomes[0].foremanTurn.id).toBe(outcomes[1].foremanTurn.id);
+      expect(outcomes[0].message).toMatchObject({ body: first.message.body, role: "user", metadata: {
+        business_system_id: system.id, foreman_mode: "plan", previous_inbox_id: first.envelope.id,
+      } });
+      expect(await store.listQueuedForemanMessageIds()).toEqual([queued.envelope.id, outcomes[0].foremanTurn.id]);
+      expect((await store.getForemanMessage(first.envelope.id))?.status).toBe("cancelled");
+      expect((await store.getForemanMessage(expired.envelope.id))?.status).toBe("cancelled");
+      expect((await (await fetch("GET", scoped)).json() as Page).items[0].retryAvailable).toBe(false);
+    } finally {
+      await app.shutdown();
+      if (previousScopes === undefined) delete process.env.MAO_AUTH_SCOPES_JSON;
+      else process.env.MAO_AUTH_SCOPES_JSON = previousScopes;
+      if (previousCsrf === undefined) delete process.env.MAO_CSRF_TOKEN;
+      else process.env.MAO_CSRF_TOKEN = previousCsrf;
+      rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+    }
+  });
+
+  test(`${mode} reconnects only current faults and preserves the completed run on result notification retry`, async () => {
+    const root = mkdtempSync(join(tmpdir(), "mao-foreman-cancelled-fault-"));
+    const sync = mode === "sync" ? createApp({ storageRoot: root, dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false }) : undefined;
+    const async = mode === "async" ? createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" }, dispatchers: {} }) : undefined;
+    const app = sync ?? async!;
+    try {
+      const store = await app.store;
+      const system = await store.createBusinessSystem({ name: "Fault fixture" });
+      await store.createBusinessUnit({ id: "operator", name: "Operator", businessSystemId: system.id,
+        kind: "operator", status: "ready", metadata: {} });
+      const createRun = async () => {
+        const run = sync ? sync.store.createBusinessRun(system.id, "test")!
+          : await (await async!.store).createBusinessRun({ businessSystemId: system.id, dispatch: false });
+        return { run, unit: (await store.listUnitRuns(run.id))[0] };
+      };
+      const fail = async (id: string) => sync ? sync.store.completeUnitRun(id, "failed", [], "SESSION_TIMEOUT")
+        : (await async!.store).completeUnitRun(id, "failed", [], "SESSION_TIMEOUT");
+      const cancel = async (id: string) => sync ? sync.store.cancelForemanTurn(id, "queued")
+        : (await async!.store).cancelForemanMessage(id);
+      const retry = (id: string) => app.fetch(new Request("http://localhost" + path + "/" + id + "/retry", { method: "POST" }));
+      const readSignal = async (runId: string) => (await store.db.query<{ id: string; foreman_inbox_id: string; status: string }>(
+        "SELECT id,foreman_inbox_id,status FROM operator_foreman_signals WHERE run_id=?",
+      ).get(runId))!;
+      const current = await createRun();
+      await fail(current.unit.id);
+      const original = await readSignal(current.run.id);
+      const inboxId = original.foreman_inbox_id;
+      expect(await cancel(inboxId)).toBeDefined();
+      const response = await retry(inboxId);
+      expect(response.status).toBe(202);
+      const next = await response.json() as Retry;
+      expect(next.message.metadata).toMatchObject({ signal_id: original.id, run_id: current.run.id, unit_run_id: current.unit.id });
+      expect(await readSignal(current.run.id)).toMatchObject({ id: original.id, foreman_inbox_id: next.foremanTurn.id, status: "queued" });
+      expect(await store.getActionRequest("action:" + original.id)).toMatchObject({ status: "open", foremanInboxId: next.foremanTurn.id });
+      expect(await store.getUnitRun(current.run.id, current.unit.id)).toMatchObject({ status: "failed", attempt: 1 });
+
+      const stale = await createRun();
+      await fail(stale.unit.id);
+      const staleInbox = (await readSignal(stale.run.id)).foreman_inbox_id;
+      await cancel(staleInbox);
+      await store.db.query("UPDATE unit_runs SET attempt=2 WHERE id=?").run(stale.unit.id);
+      const rejected = await retry(staleInbox);
+      expect(rejected.status).toBe(409);
+      expect(await rejected.json()).toMatchObject({ code: "FOREMAN_RETRY_SOURCE_INACTIVE" });
+
+      const complete = await createRun();
+      if (sync) sync.store.completeUnitRun(complete.unit.id, "completed", ["material://output"]);
+      else await (await async!.store).completeUnitRun(complete.unit.id, "completed", ["material://output"]);
+      const notification = await store.enqueueForemanTalk({ role: "system", body: "Run finished",
+        metadata: { kind: "run_result", run_id: complete.run.id, status: "completed", business_system_id: system.id } });
+      await cancel(notification.envelope.id);
+      const result = await retry(notification.envelope.id);
+      expect(result.status).toBe(202);
+      const restored = await result.json() as Retry;
+      expect(restored.message).toMatchObject({ role: "system", metadata: { kind: "run_result", run_id: complete.run.id } });
+      if (async) expect(await (await async.store).isForemanRunResult(restored.foremanTurn.id)).toBe(true);
+      expect((await store.getBusinessRun(complete.run.id))?.status).toBe("completed");
+    } finally {
+      await app.shutdown();
+      rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+    }
+  });
+
+  test(`${mode} retries a result notification through its original run's read-only mailbox`, { timeout: 15_000 }, async () => {
+    const root = mkdtempSync(join(tmpdir(), "mao-foreman-cancelled-result-"));
+    let runId = "";
+    let systemId = "";
+    let resolveReceipt!: (value: { read: unknown; write: unknown }) => void;
+    const receipts = new Promise<{ read: unknown; write: unknown }>((resolve) => { resolveReceipt = resolve; });
+    const spawn: OfficialSpawn = async (_, options) => {
+      expect(options.foremanWorkspace).toBeUndefined();
+      const ctl = options.foremanMailbox!;
+      const write = await mailboxRequest("business.conversion", { systemId, kind: "test", summary: "Disallowed write" }, { ctl });
+      const read = await mailboxRequest("business.run.show", { runId }, { ctl });
+      resolveReceipt({ read, write });
+      const output = JSON.stringify({ type: "result", result: "Run checked" }) + "\n";
+      return { stdout: new Blob([output]).stream(), exited: Promise.resolve(0), kill() {} };
+    };
+    const sync = mode === "sync" ? createApp({ storageRoot: root, dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false,
+      runtime: { health: async () => ({ available: true, platform: process.platform, executable: "fixture", machine: null, rootless: true }) },
+      foreman: { spawn },
+    }) : undefined;
+    const async = mode === "async" ? createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" },
+      ensureRuntime: async () => {}, spawn,
+    }) : undefined;
+    const app = sync ?? async!;
+    try {
+      const store = await app.store;
+      systemId = (await store.createBusinessSystem({ name: "Result fixture" })).id;
+      await store.createBusinessUnit({ id: "operator", name: "Operator", businessSystemId: systemId,
+        kind: "operator", status: "ready", metadata: {} });
+      const run = sync ? sync.store.createBusinessRun(systemId, "fixture")!
+        : await (await async!.store).createBusinessRun({ businessSystemId: systemId, dispatch: false });
+      runId = run.id;
+      const [unit] = await store.listUnitRuns(run.id);
+      if (sync) sync.store.completeUnitRun(unit.id, "completed", ["material://output"]);
+      else await (await async!.store).completeUnitRun(unit.id, "completed", ["material://output"]);
+      const notification = await store.enqueueForemanTalk({ role: "system", body: "Run completed",
+        metadata: { kind: "run_result", run_id: runId, status: "completed", business_system_id: systemId } });
+      if (sync) sync.store.cancelForemanTurn(notification.envelope.id, "queued");
+      else await (await async!.store).cancelForemanMessage(notification.envelope.id);
+      const image = "fixture/foreman@sha256:" + "1".repeat(64);
+      if (sync) sync.store.saveHarnessProfile({ role: "foreman", runtime: "codex", model: "fixture", baseUrl: "", mode: "session", executionMode: "trusted_container", image });
+      else await (await async!.store).saveHarnessProfile({ role: "foreman", runtime: "codex", model: "fixture", execution_mode: "trusted_container", image });
+      const response = await app.fetch(new Request("http://localhost" + path + "/" + notification.envelope.id + "/retry", { method: "POST" }));
+      expect(response.status).toBe(202);
+      const retry = await response.json() as Retry;
+      if (sync) await sync.foreman.dispatch(retry.foremanTurn.id);
+      expect(await receipts).toMatchObject({ read: { ok: true }, write: { ok: false, error: { code: "FOREMAN_MAILBOX_READ_ONLY" } } });
+      expect((await store.getBusinessRun(runId))?.status).toBe("completed");
+      expect(await store.listBusinessConversions(systemId)).toHaveLength(0);
+    } finally {
+      await app.shutdown();
+      rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+    }
+  });
+}

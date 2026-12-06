@@ -47,6 +47,8 @@ export const recoverableOperatorFaults = `
       OR (unit.status='waiting_resources' AND unit.error IN (${waitingFaultReasons.map(() => "?").join(",")}))
       OR (unit.status='queued' AND unit.error IN ('operator-image-unavailable','worker-stale-recovered')))
     AND (fault.signal_id IS NULL OR (fault.status IN ('open','waiting_human')
+      AND (fault_signal.status IS NULL OR fault_signal.status<>'cancelled')
+      AND (envelope.status IS NULL OR envelope.status<>'cancelled')
       AND (message.id IS NULL OR fault_action.id IS NULL)))
 `;
 export const recoverableOperatorFaultParams = waitingFaultReasons;

@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createAsyncApp } from "../src/async-server";
+import { createApp } from "../src/server";
 import { businessResourceRoutes, recoverBusinessResourceWaits } from "../src/business-resource-grants";
 import { AsyncForemanCoordinator, AsyncOperatorCoordinator, executeAsyncMachine } from "../src/async-coordinators";
 import { AsyncBusinessStore } from "../src/async-db";
@@ -1156,6 +1157,70 @@ test("async Foreman persists and resumes the official Harness session", async ()
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+for (const mode of ["sync", "async"] as const) {
+  test(`${mode} Foreman advances its durable queue after a running turn completes`, { timeout: 15_000 }, async () => {
+    const root = mkdtempSync(join(tmpdir(), "mao-foreman-queue-"));
+    const started = deferred();
+    const finishFirst = deferred();
+    const invocations: string[][] = [];
+    const spawn = async (argv: string[]) => {
+      invocations.push(argv);
+      if (invocations.length === 1) {
+        started.resolve();
+        await finishFirst.promise;
+      }
+      return processFor([JSON.stringify({ type: "result", result: "完成", session_id: "foreman-queue-session" })]);
+    };
+    const app = mode === "sync"
+      ? createApp({ dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root, foreman: { spawn } })
+      : createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" }, spawn });
+    try {
+      const store = await app.store;
+      await store.saveHarnessProfile({ role: "foreman", runtime: "claude-code", model: "fixture", mode: "session", baseUrl: "" });
+      const post = async (content: string) => {
+        const response = await app.fetch(new Request("http://localhost/api/web/talk", {
+          method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: content }),
+        }));
+        expect(response.ok).toBe(true);
+        return (await response.json()).foremanTurn.id as string;
+      };
+      const cancel = (id: string) => app.fetch(new Request(`http://localhost/api/v1/foreman/inbox/${id}/cancel`, { method: "POST" }));
+      const first = await post("first queue fixture");
+      await started.promise;
+      const skip = await post("cancelled queue fixture");
+      const keep = await post("second queue fixture");
+      const cancelled = await cancel(skip);
+      expect(cancelled.status).toBe(200);
+      const receipt = await cancelled.json();
+      expect(receipt).toMatchObject({ foremanTurn: { id: skip, status: "cancelled", cancellable: false } });
+      expect(typeof receipt.foremanTurn.elapsedMs).toBe("number");
+      expect(await (await cancel(skip)).json()).toEqual(receipt);
+      const persisted = await store.enqueueForemanTalk({ role: "user", body: "durable queue fixture" });
+      expect(await store.getForemanMessage(first)).toMatchObject({ status: "claimed" });
+      expect(await store.getForemanMessage(keep)).toMatchObject({ status: "queued" });
+      expect(invocations).toHaveLength(1);
+
+      finishFirst.resolve();
+      const deadline = Date.now() + 3500;
+      while ((await store.getForemanMessage(persisted.envelope.id))?.status !== "done" && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      expect(await store.getForemanMessage(first)).toMatchObject({ status: "done" });
+      expect(await store.getForemanMessage(keep)).toMatchObject({ status: "done" });
+      expect(await store.getForemanMessage(persisted.envelope.id)).toMatchObject({ status: "done" });
+      expect(invocations).toHaveLength(3);
+      expect(invocations[1]).toContain("foreman-queue-session");
+      expect(invocations[1].at(-1)).toContain("second queue fixture");
+      expect(invocations[2].at(-1)).toContain("durable queue fixture");
+      expect((await cancel(first)).status).toBe(409);
+    } finally {
+      finishFirst.resolve();
+      await app.shutdown();
+      rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+    }
+  });
+}
 
 test("native Foreman resumes the exact scoped session after a coordinator restart", { timeout: 30_000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-scoped-foreman-"));

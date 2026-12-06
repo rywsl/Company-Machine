@@ -170,6 +170,7 @@ type Scope = {
   canWrite?: () => boolean;
   ownsClaim?: () => boolean | Promise<boolean>;
   resultRunId?: string;
+  resultDiagnosisSystemId?: string;
   handlingRunFault?: boolean;
   configurationTargetIds?: ReadonlySet<string>;
   onConfigurationChecked?: (unitId: string, readiness: Record<string, unknown>) => void | Promise<void>;
@@ -214,7 +215,10 @@ function secretRequest(args: Record<string, unknown>, scope: Scope): Operation |
 function operation(id: string, op: string, args: Record<string, unknown>, scope: Scope): Operation | undefined {
   if (scope.readOnly) {
     if (op !== "business.run.show" || !identifier(args.runId) || args.runId !== scope.resultRunId) return;
-    const path = "/api/v1/runs/" + encodeURIComponent(args.runId) + "/evidence";
+    const runId = encodeURIComponent(args.runId);
+    const path = scope.resultDiagnosisSystemId
+      ? "/api/v1/business-systems/" + encodeURIComponent(scope.resultDiagnosisSystemId) + "/runs/" + runId + "/diagnosis"
+      : "/api/v1/runs/" + runId + "/evidence";
     return { method: "GET", path: scope.projectId ? path + "?project_id=" + encodeURIComponent(scope.projectId) : path };
   }
   const { systemId, projectId, unitId, harness, model, graph, kind, ref, summary, recordType, files, inputs, outputs } = args;
