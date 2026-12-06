@@ -7,6 +7,77 @@ import { publicFaultExternalWait } from "../src/operator-faults";
 import { createApp } from "../src/server";
 
 for (const mode of ["sync", "async"] as const) {
+  test(`${mode} scopes and pages follow-up logs, including historical events`, async () => {
+    const root = mkdtempSync(join(tmpdir(), "mao-fault-review-log-"));
+    const previousScopes = process.env.MAO_AUTH_SCOPES_JSON;
+    const sync = mode === "sync" ? createApp({ dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root, dispatchWork: false }) : undefined;
+    const asyncApp = mode === "async" ? createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" }, dispatchers: {} }) : undefined;
+    const app = (sync ?? asyncApp)!;
+    try {
+      const asyncStore = await asyncApp?.store;
+      const store = (sync?.store ?? asyncStore)!;
+      const system = await store.createBusinessSystem({ name: "Follow-up log factory" });
+      const project = (name: string) => sync ? sync.store.createIntake({ name, business_system_id: system.id, skip_default_units: true })
+        : asyncStore!.createProject({ name, businessSystemId: system.id });
+      const own = await project("Own");
+      const sibling = await project("Sibling");
+      await store.createBusinessUnit({ id: "own", kind: "operator", businessSystemId: system.id, projectId: own.id, name: "Own", status: "ready", metadata: {} });
+      await store.createBusinessUnit({ id: "sibling", kind: "operator", businessSystemId: system.id, projectId: sibling.id, name: "Sibling", status: "ready", metadata: {} });
+      const run = sync ? sync.store.createBusinessRun(system.id)! : await asyncStore!.createBusinessRun({ businessSystemId: system.id });
+      const units = await store.listUnitRuns(run.id);
+      const location = (unitId: string) => ({ runId: run.id, unitRunId: units.find(unit => unit.unitId === unitId)!.id });
+      const scheduled = await store.appendEvent("operator.fault.external_wait", { ...location("own"), responsible: "legacy owner" });
+      const deadline = await store.appendEvent("operator.fault.external_woke", { ...location("own"), wakeReason: "deadline" });
+      const evidence = await store.appendEvent("operator.fault.external_woke", { ...location("own"), wakeReason: "evidence_changed" });
+      await store.appendEvent("operator.fault.external_wait", { ...location("sibling"), projectId: own.id });
+      for (let index = 0; index < 101; index++) await store.appendEvent("operator.run.trace", { ...location("own"), businessSystemId: system.id, projectId: own.id });
+      const requeued = await store.appendEvent("operator.signal.recovered", { ...location("own"), source: "operator-binding-fault", severity: "blocking" });
+      await store.appendEvent("operator.signal.recovered", { ...location("own"), source: "harness" });
+      const cancelled = await store.appendEvent("operator.fault.external_wait_cancelled", { ...location("own"), systemId: system.id });
+      process.env.MAO_AUTH_SCOPES_JSON = JSON.stringify({ admin: { role: "admin" }, viewer: { role: "viewer", projects: [own.id] } });
+
+      type LogPage = { items: { id: string; kind: string; review?: { title: string } }[]; olderCursor: string | null };
+      const logPage = async (query: string, token = "viewer"): Promise<LogPage> => {
+        const reply = await app.fetch(new Request(`http://localhost/api/web/logs/page?${query}`, { headers: { authorization: `Bearer ${token}` } }));
+        expect(reply.status).toBe(200);
+        return reply.json() as Promise<LogPage>;
+      };
+      const category = `category=review&limit=2&business_system_id=${system.id}&project_id=${own.id}`;
+      const first = await logPage(category);
+      expect(first.items.map(({ id, review }) => [id, review?.title])).toEqual([[requeued.id, "重新派发故障信号"], [cancelled.id, "取消定时复查"]]);
+      expect(first.olderCursor).toBe(String(requeued.seq));
+      const second = await logPage(`${category}&cursor=${first.olderCursor}`);
+      expect(second.items.map(({ id, review }) => [id, review?.title])).toEqual([[deadline.id, "到期唤醒复查"], [evidence.id, "证据变化唤醒复查"]]);
+      const third = await logPage(`${category}&cursor=${second.olderCursor}`);
+      expect(third.items.map(({ id, review }) => [id, review?.title])).toEqual([[scheduled.id, "登记定时复查"]]);
+      expect(third.olderCursor).toBeNull();
+      for (const otherCategory of ["run", "foreman", "security", "exception"]) {
+        expect((await logPage(`category=${otherCategory}`, "admin")).items.every(item => !item.review)).toBe(true);
+      }
+      expect((await logPage("category=all", "admin")).items.some(item => item.id === cancelled.id)).toBe(true);
+
+      const stream = await app.fetch(new Request(`http://localhost/api/v1/events?category=review&project_id=${own.id}`, {
+        headers: { accept: "text/event-stream", authorization: "Bearer viewer", "last-event-id": String(evidence.seq) },
+        signal: AbortSignal.timeout(3000),
+      }));
+      expect(stream.status).toBe(200);
+      const reader = stream.body!.getReader();
+      try {
+        const decoder = new TextDecoder();
+        expect(decoder.decode((await reader.read()).value)).toBe(": connected\n\n");
+        expect(decoder.decode((await reader.read()).value)).toStartWith(`id: ${requeued.seq}\n`);
+        expect(decoder.decode((await reader.read()).value)).toStartWith(`id: ${cancelled.seq}\n`);
+      } finally {
+        await reader.cancel();
+      }
+    } finally {
+      await app.shutdown();
+      if (previousScopes === undefined) delete process.env.MAO_AUTH_SCOPES_JSON;
+      else process.env.MAO_AUTH_SCOPES_JSON = previousScopes;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test(`${mode} cancels the exact scheduled review through an authorized HTTP request`, async () => {
     const root = mkdtempSync(join(tmpdir(), "mao-fault-wait-api-"));
     const authKeys = ["MAO_AUTH_TOKEN", "MAO_AUTH_SCOPES_JSON", "MAO_CSRF_TOKEN", "MAO_CORS_ORIGIN", "MAO_MACHINE_MANAGEMENT_ORIGIN"] as const;

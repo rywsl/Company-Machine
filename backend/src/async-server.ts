@@ -1,6 +1,7 @@
 import { readDispatchEvidence } from "./operator-dispatch-evidence";
 import { recoverManagedArchiveInstallations } from "./archive-postgres-install";
-import { isExceptionEvent, isWebLogCategory, webLogCategoryMatches } from "./web-log-category";
+import { faultReviewEvent, faultReviewLocation, isExceptionEvent, isWebLogCategory, selectFaultReviewScope, webLogCategoryMatches,
+  type FaultReviewScope, type WebLogCategory } from "./web-log-category";
 import { thinkingCapabilities } from "./thinking-capabilities";
 import { pendingActions as selectPendingActions, secretRequestState } from "./pending-actions";
 import { repositoryReference } from "./project-sources";
@@ -977,6 +978,13 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       };
       const visibleEvent = async (event: { type: string; data: unknown }) => {
         if (event.type === "foreman.plan-mode.updated") return !roleDenied("foreman");
+        if (faultReviewEvent(event)) {
+          if (!webSystemFilter && !webProjectFilter && (!principal?.scoped || principal.role === "admin")) return true;
+          const { runId, unitRunId } = faultReviewLocation(event);
+          const target = runId && unitRunId ? await business.db.query<FaultReviewScope>(selectFaultReviewScope).get(runId, unitRunId) : undefined;
+          if (!target || !matchesWebScope(target.system_id, target.project_id)) return false;
+          return target.project_id ? visibleAsyncProject(target.project_id) : hasWholeSystemScope(target.system_id);
+        }
         if (isFactoryLinkEvent(event.type)) {
           const link = parseFactoryLink(event.data);
           if (!link || webProjectFilter || webSystemFilter && webSystemFilter !== link.sourceSystemId && webSystemFilter !== link.targetSystemId) return false;
@@ -998,14 +1006,14 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (!principal?.scoped || principal.role === "admin") return true;
         return projectId ? visibleAsyncProject(projectId) : Boolean(systemId && hasWholeSystemScope(systemId));
       };
-      const eventPage = async (limit: number, after?: number, types?: Set<string>) => {
+      const eventPage = async (limit: number, after?: number, types?: Set<string>, category: WebLogCategory = "all") => {
         const forwards = after !== undefined;
         let cursor = after;
         const page: Event[] = [];
         for (;;) {
           const batch = forwards ? await business.eventsAfter(cursor, limit) : (await business.recentEvents(limit, cursor)).reverse();
           for (const event of batch) {
-            if (types?.size && !types.has(event.type) || !await visibleEvent(event)) continue;
+            if (types?.size && !types.has(event.type) || !webLogCategoryMatches(event, category) || !await visibleEvent(event)) continue;
             page.push({ ...event, data: publicForemanEventData(event.type, event.data) });
             if (page.length === limit) return forwards ? page : page.reverse();
           }
@@ -1456,7 +1464,11 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           ? String(first.seq)
           : null;
         return response({
-          items: page.map((event) => ({ id: event.id, exception: isExceptionEvent(event), seq: event.seq, kind: event.type, at: event.createdAt, data: event.data })),
+          items: page.map((event) => {
+            const review = faultReviewEvent(event);
+            return { id: event.id, exception: !review && isExceptionEvent(event), seq: event.seq, kind: event.type,
+              at: event.createdAt, data: event.data, ...(review && { review }) };
+          }),
           olderCursor,
           newerCursor: null,
         });
@@ -3108,6 +3120,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       if (url.pathname === "/api/async/events" && method === "GET" && request.headers.get("accept")?.includes("text/event-stream")) {
         const cursor = Number(request.headers.get("last-event-id") ?? url.searchParams.get("after") ?? url.searchParams.get("cursor") ?? 0);
         if (!Number.isSafeInteger(cursor) || cursor < 0) return response({ error: "invalid event cursor" }, 400);
+        const category = url.searchParams.get("category") ?? "all";
+        if (!isWebLogCategory(category)) return response({ code: "INVALID_CURSOR", message: "日志分类无效" }, 400);
         const typeFilter = new Set((url.searchParams.get("event_type") ?? url.searchParams.get("event_types") ?? "").split(",").map((value) => value.trim()).filter(Boolean));
         return eventStreamResponse({
           cursor,
@@ -3115,7 +3129,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           signal: AbortSignal.any([request.signal, eventStreams.signal]),
           after: (sequence, limit) => business.eventsAfter(sequence, limit),
           subscribe: (wake) => business.onEvent(wake),
-          visible: (event) => (!typeFilter.size || typeFilter.has(event.type)) && visibleEvent(event),
+          visible: (event) => (!typeFilter.size || typeFilter.has(event.type)) && webLogCategoryMatches(event, category) && visibleEvent(event),
           project: (data) => projectForemanTalkEvent(business.db, {
             ...publicForemanEventData(String(data.type), data) as Record<string, unknown>, type: data.type,
           }),
@@ -3124,8 +3138,10 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       if (url.pathname === "/api/async/events" && method === "GET") {
         const cursor = Number(request.headers.get("last-event-id") ?? url.searchParams.get("after") ?? url.searchParams.get("cursor") ?? 0);
         if (!Number.isSafeInteger(cursor) || cursor < 0) return response({ error: "invalid event cursor" }, 400);
+        const category = url.searchParams.get("category") ?? "all";
+        if (!isWebLogCategory(category)) return response({ code: "INVALID_CURSOR", message: "日志分类无效" }, 400);
         const typeFilter = new Set((url.searchParams.get("event_type") ?? url.searchParams.get("event_types") ?? "").split(",").map((value) => value.trim()).filter(Boolean));
-        return response({ items: await eventPage(listLimit(url.searchParams.get("limit"), 100), cursor, typeFilter) });
+        return response({ items: await eventPage(listLimit(url.searchParams.get("limit"), 100), cursor, typeFilter, category) });
       }
       if (url.pathname === "/api/async/artifacts" && method === "GET") {
         const projectId = url.searchParams.get("project_id");

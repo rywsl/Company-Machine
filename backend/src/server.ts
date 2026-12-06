@@ -2,7 +2,8 @@ import { readDispatchEvidence } from "./operator-dispatch-evidence";
 import { foremanMailboxOperation } from "./foreman-mailbox";
 import { foremanMailboxConfigurationTargets } from "./foreman-mailbox";
 import { configurationTaskAllowsProfile } from "./operator-binding";
-import { isExceptionEvent, isWebLogCategory, webLogCategoryMatches, type WebLogCategory } from "./web-log-category";
+import { faultReviewEvent, faultReviewLocation, isExceptionEvent, isWebLogCategory, selectFaultReviewScope, webLogCategoryMatches,
+  type FaultReviewScope, type WebLogCategory } from "./web-log-category";
 import { thinkingCapabilities } from "./thinking-capabilities";
 import { pendingActions as selectPendingActions, secretRequestState } from "./pending-actions";
 import { ManagedBrowser } from "./managed-browser";
@@ -3546,16 +3547,18 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const filter = webReadScope(url, principal, store);
       if (filter instanceof Response) return filter;
       const cursor = Number(request.headers.get("last-event-id") ?? url.searchParams.get("cursor"));
+      const category = url.searchParams.get("category") ?? "all";
+      if (!isWebLogCategory(category)) return response({ code: "INVALID_CURSOR", message: "日志分类无效" }, 400);
       const typeFilter = new Set((url.searchParams.get("event_type") ?? url.searchParams.get("event_types") ?? "").split(",").map((value) => value.trim()).filter(Boolean));
+      const visible = webLogVisibility(store, principal, filter);
       return eventStreamResponse({
         cursor: Number.isSafeInteger(cursor) && cursor >= 0 ? cursor : 0,
         clock: store.clock,
         signal: AbortSignal.any([request.signal, eventStreams.signal]),
         after: (sequence, limit) => events.after(sequence, limit),
         subscribe: (wake) => events.subscribe(wake),
-        visible: (event) => (!typeFilter.size || typeFilter.has(event.type))
-          && (event.type.startsWith("harness.profile.") || eventInWebScope(store, event, filter))
-          && (!principal || scopedEventVisible(principal, store, event)),
+        visible: (event) => (!typeFilter.size || typeFilter.has(event.type)) && webLogCategoryMatches(event, category)
+          && (event.type.startsWith("harness.profile.") ? !principal || scopedEventVisible(principal, store, event) : !visible || visible(event)),
         project: async (data) => portableValue(await projectForemanTalkEvent(store.db, {
           ...rowObject(publicForemanEventData(String(data.type), data)), type: data.type,
         })),
@@ -4401,7 +4404,11 @@ function webLogPage(
   const page = items.slice(-limit);
   const first = page[0];
   return {
-    items: page.map((event) => ({ id: event.id, exception: isExceptionEvent(event), seq: event.seq, cursor: String(event.seq), kind: event.type, at: event.createdAt, data: portableValue(publicForemanEventData(event.type, event.data)) })),
+    items: page.map((event) => {
+      const review = faultReviewEvent(event);
+      return { id: event.id, exception: !review && isExceptionEvent(event), seq: event.seq, cursor: String(event.seq), kind: event.type,
+        at: event.createdAt, data: portableValue(publicForemanEventData(event.type, event.data)), ...(review && { review }) };
+    }),
     olderCursor: items.length > limit && first ? String(first.seq) : null,
     newerCursor: null,
   };
@@ -4409,7 +4416,15 @@ function webLogPage(
 
 function webLogVisibility(store: SqliteStore, principal: AuthPrincipal | undefined, scope: WebReadScope) {
   if (!scope.systemId && !scope.projectId && (!principal?.scoped || principal.role === "admin")) return undefined;
-  return (event: Event) => eventInWebScope(store, event, scope) && (!principal || scopedEventVisible(principal, store, event));
+  return (event: Event) => {
+    if (faultReviewEvent(event)) {
+      const { runId, unitRunId } = faultReviewLocation(event);
+      const target = runId && unitRunId ? store.db.query<FaultReviewScope>(selectFaultReviewScope).get(runId, unitRunId) : undefined;
+      if (!target || scope.systemId && target.system_id !== scope.systemId || scope.projectId && target.project_id !== scope.projectId) return false;
+      return !principal || (target.project_id ? canAccessProject(principal, store, target.project_id) : canAccessSystem(principal, target.system_id));
+    }
+    return eventInWebScope(store, event, scope) && (!principal || scopedEventVisible(principal, store, event));
+  };
 }
 
 function eventInWebScope(store: SqliteStore, event: Event, scope: WebReadScope): boolean {
