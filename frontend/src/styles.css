@@ -3853,6 +3853,26 @@ button:disabled {
   margin-top: 18px;
   padding: 22px 24px;
 }
+.scheduled-tasks { container-type: inline-size; }
+.scheduled-tasks .panel-head h2 { margin: 0; }
+.scheduled-task-list { margin: 16px 0 0; padding: 0; list-style: none; }
+.scheduled-task {
+  display: grid;
+  grid-template-columns: minmax(8.5rem, 0.4fr) minmax(0, 1fr) max-content;
+  align-items: start;
+  gap: 14px;
+  padding: 14px 0;
+  border-top: 1px solid var(--line-soft);
+}
+.scheduled-task:last-child { padding-bottom: 0; }
+.scheduled-task-time { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+.scheduled-task-content { display: grid; gap: 4px; font-size: 13px; overflow-wrap: anywhere; }
+.scheduled-task-content > span, .scheduled-task-content > small { color: var(--muted); }
+.scheduled-task-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: end; gap: 10px; }
+@container (max-width: 34rem) {
+  .scheduled-task { grid-template-columns: minmax(0, 1fr); gap: 7px; }
+  .scheduled-task-actions { justify-content: start; }
+}
 .machine-gateway-listener,
 .machine-gateway-actions {
   display: flex;

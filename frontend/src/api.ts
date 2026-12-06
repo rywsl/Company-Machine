@@ -37,6 +37,7 @@ import type {
   PlatformSettings,
   ProjectSourceDetails,
   RunInputCandidate,
+  ScheduledTask,
   SecretRecord,
   StreamEvent,
   TalkMessage,
@@ -295,6 +296,16 @@ export const evaluateMrl = (payload: { mode: "eval" | "template" | "rules"; sour
 
 export const getPlatformSettings = (signal?: AbortSignal) =>
   api<PlatformSettings>("/api/v1/platform/settings", { signal });
+
+export const getScheduledTasks = (signal?: AbortSignal) =>
+  api<{ items: ScheduledTask[] }>("/api/web/settings/scheduled-tasks", { signal });
+
+export const skipScheduledExperienceReview = (id: string) =>
+  api<{ status: "skipped" }>("/api/web/settings/scheduled-tasks/experience-review/skip", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id }),
+  });
 
 export const updatePlatformSettings = (patch: Record<string, unknown>) =>
   api<PlatformSettings>("/api/v1/platform/settings", {

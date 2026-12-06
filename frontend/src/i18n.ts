@@ -26,6 +26,13 @@ const catalog = {
     logsReview: "复查", logsSecurity: "安全与边界", logsException: "异常",
     reviewLogScheduled: "已登记复查", reviewLogWoken: "已唤醒厂长复查", reviewLogDeadline: "已达到复查时间",
     reviewLogRequeued: "已重新派发故障信号", reviewLogEmpty: "暂无复查记录。",
+    scheduledTasks: "计划任务", scheduledTasksRefresh: "刷新", scheduledTasksLoading: "正在读取计划任务…",
+    scheduledTasksEmpty: "暂无待执行的计划任务。", scheduledTasksUnavailable: "无法读取计划任务。",
+    scheduledTasksForbidden: "当前账号没有计划任务的操作权限。", scheduledTasksLoadForbidden: "当前账号无法查看计划任务。",
+    scheduledTasksChanged: "任务状态已变化，正在刷新队列。", scheduledTasksViewRun: "查看运行",
+    scheduledFaultFollowup: "故障复查", scheduledExperienceReview: "经验巡检", scheduledExperienceScope: "全厂 Operator",
+    scheduledExperienceSkip: "跳过本次", scheduledExperienceSkipping: "跳过中…",
+    scheduledExperienceSkipped: "已跳过本次巡检，待审经验保留到后续巡检。", scheduledExperienceSkipError: "无法跳过本次巡检。",
   },
   "en-US": {
     navDashboard: "Dashboard", navCompose: "Compose", navAssets: "Assets", navLogs: "Logs", navSettings: "Settings",
@@ -52,6 +59,13 @@ const catalog = {
     logsReview: "Follow-ups", logsSecurity: "Security", logsException: "Exceptions",
     reviewLogScheduled: "Follow-up scheduled", reviewLogWoken: "Foreman woken for follow-up", reviewLogDeadline: "Follow-up became due",
     reviewLogRequeued: "Fault signal requeued", reviewLogEmpty: "No follow-up records yet.",
+    scheduledTasks: "Scheduled tasks", scheduledTasksRefresh: "Refresh", scheduledTasksLoading: "Loading scheduled tasks…",
+    scheduledTasksEmpty: "No pending scheduled tasks.", scheduledTasksUnavailable: "Could not load scheduled tasks.",
+    scheduledTasksForbidden: "Your account cannot manage scheduled tasks.", scheduledTasksLoadForbidden: "Your account cannot view scheduled tasks.",
+    scheduledTasksChanged: "The task changed. Refreshing the queue.", scheduledTasksViewRun: "View run",
+    scheduledFaultFollowup: "Fault recheck", scheduledExperienceReview: "Experience review", scheduledExperienceScope: "All factory Operators",
+    scheduledExperienceSkip: "Skip this review", scheduledExperienceSkipping: "Skipping…",
+    scheduledExperienceSkipped: "Review skipped. Pending experience will carry over to a later review.", scheduledExperienceSkipError: "Could not skip this review.",
   },
 } as const;
 

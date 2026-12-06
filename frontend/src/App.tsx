@@ -4585,6 +4585,7 @@ export function App(): ReactElement {
   const [workareaRevision, setWorkareaRevision] = useState(0);
   const [factoryGraphRevision, setFactoryGraphRevision] = useState(0);
   const [runRevision, setRunRevision] = useState(0);
+  const [scheduledTaskRevision, setScheduledTaskRevision] = useState(0);
   const [upstreamRevision, setUpstreamRevision] = useState(0);
   const [conversionRevision, setConversionRevision] = useState(0);
   const [assetRevision, setAssetRevision] = useState(0);
@@ -4748,6 +4749,13 @@ export function App(): ReactElement {
     async (signal: AbortSignal, eventType: string, eventData?: Record<string, unknown>) => {
       if (signal.aborted) return;
       const type = typeof eventData?.type === "string" ? eventData.type : eventType;
+      const scheduleChanged = type.startsWith("operator.fault.external_")
+        || type.startsWith("operator.experience_review.")
+        || ["operator.run.completed", "run.unit.completed", "run.completed", "business-system.updated", "platform.settings.updated"].includes(type)
+        || /^business[.-]run\.(cancelled|retried)$/.test(type);
+      const scheduledReviewQueued = type === "talk.message.created"
+        && (eventData?.metadata as Record<string, unknown> | undefined)?.kind === "operator_experience_review";
+      if (scheduleChanged || scheduledReviewQueued) setScheduledTaskRevision((revision) => revision + 1);
       const inboxId =
         typeof eventData?.inboxId === "string"
           ? eventData.inboxId
@@ -5042,7 +5050,10 @@ export function App(): ReactElement {
       },
       eventStart.cursor,
       activeWebScope(),
-      () => setConnection("connected"),
+      () => {
+        setConnection("connected");
+        setScheduledTaskRevision((revision) => revision + 1);
+      },
     );
     return () => {
       close();
@@ -5546,6 +5557,8 @@ export function App(): ReactElement {
               showCatBackground={layout.showCatBackground !== false}
               onShowCatBackgroundChange={(show) => persistLayout({ ...layout, showCatBackground: show })}
               initialSection={settingsSection}
+              scheduledTaskRevision={scheduledTaskRevision}
+              onOpenRun={setForemanRun}
               onRuntimeReady={retry}
               onConfigureForeman={openForemanConfig}
               onConfigureOperator={openOperatorSettings}
