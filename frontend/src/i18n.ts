@@ -37,9 +37,9 @@ const catalog = {
     scheduledTasksEmpty: "暂无待执行的计划任务。", scheduledTasksUnavailable: "无法读取计划任务。",
     scheduledTasksForbidden: "当前账号没有计划任务的操作权限。", scheduledTasksLoadForbidden: "当前账号无法查看计划任务。",
     scheduledTasksChanged: "任务状态已变化，正在刷新队列。", scheduledTasksViewRun: "查看运行",
-    scheduledFaultFollowup: "故障复查", scheduledExperienceReview: "经验巡检", scheduledExperienceScope: "全厂 Operator",
-    scheduledExperienceSkip: "跳过本次", scheduledExperienceSkipping: "跳过中…",
-    scheduledExperienceSkipped: "已跳过本次巡检，待审经验保留到后续巡检。", scheduledExperienceSkipError: "无法跳过本次巡检。",
+    scheduledFaultFollowup: "故障复查", scheduledPatrol: "厂长巡检", patrolInterval: "巡检间隔（小时）",
+    scheduledPatrolCancel: "取消本次巡检", scheduledPatrolCancelling: "取消中…", showMorePatrols: "查看更多巡检",
+    scheduledPatrolCancelled: "已取消所选场次。", scheduledPatrolCancelError: "无法取消本次巡检。",
   },
   "en-US": {
     navDashboard: "Dashboard", navCompose: "Compose", navAssets: "Assets", navLogs: "Logs", navSettings: "Settings",
@@ -77,9 +77,9 @@ const catalog = {
     scheduledTasksEmpty: "No pending scheduled tasks.", scheduledTasksUnavailable: "Could not load scheduled tasks.",
     scheduledTasksForbidden: "Your account cannot manage scheduled tasks.", scheduledTasksLoadForbidden: "Your account cannot view scheduled tasks.",
     scheduledTasksChanged: "The task changed. Refreshing the queue.", scheduledTasksViewRun: "View run",
-    scheduledFaultFollowup: "Fault recheck", scheduledExperienceReview: "Experience review", scheduledExperienceScope: "All factory Operators",
-    scheduledExperienceSkip: "Skip this review", scheduledExperienceSkipping: "Skipping…",
-    scheduledExperienceSkipped: "Review skipped. Pending experience will carry over to a later review.", scheduledExperienceSkipError: "Could not skip this review.",
+    scheduledFaultFollowup: "Fault recheck", scheduledPatrol: "Foreman patrol", patrolInterval: "Patrol interval (hours)",
+    scheduledPatrolCancel: "Cancel this patrol", scheduledPatrolCancelling: "Cancelling…", showMorePatrols: "Show more patrols",
+    scheduledPatrolCancelled: "The selected patrol was cancelled.", scheduledPatrolCancelError: "Could not cancel this patrol.",
   },
 } as const;
 

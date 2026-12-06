@@ -1,12 +1,13 @@
-import { useEffect, useRef, useState, type ReactElement } from "react";
-import { ApiError, cancelBusinessRunFaultRecheck, getScheduledTasks, skipScheduledExperienceReview } from "../api";
+import { useEffect, useRef, useState, type ReactElement, type ReactNode } from "react";
+import { ApiError, cancelBusinessRunFaultRecheck, cancelScheduledPatrol, getScheduledTasks } from "../api";
 import { t, type Locale, type TranslationKey } from "../i18n";
 import type { ScheduledTask } from "../types";
 import { LoadingIndicator } from "./LoadingIndicator";
 
-export function ScheduledTasks({ locale, revision, onOpenRun }: {
+export function ScheduledTasks({ locale, revision, onOpenRun, children }: {
   locale: Locale;
   revision: number;
+  children: ReactNode;
   onOpenRun: (target: { systemId: string; runId: string; unitRunId: string }) => void;
 }): ReactElement {
   const [items, setItems] = useState<ScheduledTask[]>([]);
@@ -15,6 +16,7 @@ export function ScheduledTasks({ locale, revision, onOpenRun }: {
   const [feedback, setFeedback] = useState<{ message: TranslationKey; error?: boolean }>();
   const [busyTask, setBusyTask] = useState<string>();
   const [reload, setReload] = useState(0);
+  const [patrolLimit, setPatrolLimit] = useState(3);
   const pending = useRef(false);
 
   useEffect(() => {
@@ -24,7 +26,7 @@ export function ScheduledTasks({ locale, revision, onOpenRun }: {
     const timer = window.setTimeout(() => {
       setLoading(true);
       setLoadError(undefined);
-      void getScheduledTasks(controller.signal)
+      void getScheduledTasks(controller.signal, patrolLimit)
         .then(({ items: next }) => {
           if (!controller.signal.aborted) setItems(next);
         })
@@ -42,7 +44,7 @@ export function ScheduledTasks({ locale, revision, onOpenRun }: {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [busyTask, reload, revision]);
+  }, [busyTask, reload, revision, patrolLimit]);
 
   const cancel = async (task: ScheduledTask) => {
     if (pending.current || !task.cancellable) return;
@@ -55,8 +57,8 @@ export function ScheduledTasks({ locale, revision, onOpenRun }: {
         await cancelBusinessRunFaultRecheck(systemId, runId, { unitRunId, attempt, waitId: id });
         setFeedback({ message: "faultRecheckCancelled" });
       } else {
-        await skipScheduledExperienceReview(task.id);
-        setFeedback({ message: "scheduledExperienceSkipped" });
+        await cancelScheduledPatrol(task.id);
+        setFeedback({ message: "scheduledPatrolCancelled" });
       }
       setItems((current) => current.filter(({ id }) => id !== task.id));
     } catch (cause) {
@@ -65,7 +67,7 @@ export function ScheduledTasks({ locale, revision, onOpenRun }: {
         setFeedback({ message: "scheduledTasksChanged" });
       } else {
         const message = status === 401 || status === 403 ? "scheduledTasksForbidden"
-          : task.kind === "fault_followup" ? "faultRecheckCancelError" : "scheduledExperienceSkipError";
+          : task.kind === "fault_followup" ? "faultRecheckCancelError" : "scheduledPatrolCancelError";
         setFeedback({ message, error: true });
       }
     } finally {
@@ -82,6 +84,7 @@ export function ScheduledTasks({ locale, revision, onOpenRun }: {
           {t(locale, "scheduledTasksRefresh")}
         </button>
       </div>
+      {children}
       {feedback && <p className={feedback.error ? "context-note" : "field-hint"} role={feedback.error ? "alert" : "status"}>{t(locale, feedback.message)}</p>}
       {loadError && <p className="context-note" role="alert">{t(locale, loadError)}</p>}
       {loading && !items.length && <LoadingIndicator label={t(locale, "scheduledTasksLoading")} />}
@@ -92,15 +95,15 @@ export function ScheduledTasks({ locale, revision, onOpenRun }: {
             const isFault = task.kind === "fault_followup";
             const action = isFault
               ? (busyTask === task.id ? "faultRecheckCancelling" : "faultRecheckCancel")
-              : (busyTask === task.id ? "scheduledExperienceSkipping" : "scheduledExperienceSkip");
+              : (busyTask === task.id ? "scheduledPatrolCancelling" : "scheduledPatrolCancel");
             return (
               <li className="scheduled-task" key={task.id}>
                 <time className="scheduled-task-time" dateTime={task.scheduledAt}>
                   {new Date(task.scheduledAt).toLocaleString(locale, { dateStyle: "medium", timeStyle: "short" })}
                 </time>
                 <div className="scheduled-task-content">
-                  <strong>{t(locale, isFault ? "scheduledFaultFollowup" : "scheduledExperienceReview")}</strong>
-                  <span>{isFault ? [task.systemName, task.unitName].filter(Boolean).join(" · ") : t(locale, "scheduledExperienceScope")}</span>
+                  <strong>{t(locale, isFault ? "scheduledFaultFollowup" : "scheduledPatrol")}</strong>
+                  {isFault && <span>{[task.systemName, task.unitName].filter(Boolean).join(" · ")}</span>}
                   {isFault && task.dependency && <span>{task.dependency}</span>}
                   {isFault && task.wakeOnEvidenceChange && <small>{t(locale, "faultRecheckEarly")}</small>}
                 </div>
@@ -120,6 +123,10 @@ export function ScheduledTasks({ locale, revision, onOpenRun }: {
             );
           })}
         </ul>
+      )}
+      {patrolLimit < 100 && items.filter(task => task.kind === "foreman_patrol").length >= patrolLimit && (
+        <button className="text-button scheduled-task-more" type="button" disabled={loading || Boolean(busyTask)}
+          onClick={() => setPatrolLimit(limit => Math.min(100, limit + 7))}>{t(locale, "showMorePatrols")}</button>
       )}
     </section>
   );

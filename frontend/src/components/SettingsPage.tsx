@@ -36,7 +36,7 @@ const STATUS_LABELS: Record<string, string> = {
   unknown: "待观测",
 };
 
-type SettingsSection = "language" | "harness" | "runtime" | "experience";
+type SettingsSection = "language" | "harness" | "runtime" | "patrol";
 
 function SaveStatus({ message }: { message?: string }): ReactElement {
   return <small className="field-hint inline-save-status" role="status" title={message}>{message}</small>;
@@ -356,7 +356,29 @@ export function SettingsPage({
         </div>
         <div className="compose-actions" />
       </div>
-      <ScheduledTasks locale={locale} revision={scheduledTaskRevision} onOpenRun={onOpenRun} />
+      <ScheduledTasks locale={locale} revision={scheduledTaskRevision} onOpenRun={onOpenRun}>
+        <div className="patrol-schedule-settings">
+          <h3>{t(locale, "scheduledPatrol")}</h3>
+          <form className="foreman-patrol-settings" onSubmit={async (event) => {
+            event.preventDefault();
+            if (reviewHoursEdit === undefined) return;
+            const saved = await handleSavePlatform("patrol", { autonomy: { experienceReviewIntervalHours: Number(reviewHoursEdit) } },
+              locale === "en-US" ? "Patrol interval saved" : "巡检间隔已保存");
+            if (saved) setReviewHoursEdit(undefined);
+          }}>
+            <label className="config-field">
+              <span>{t(locale, "patrolInterval")}</span>
+              <input type="number" min={1} step={1} required disabled={Boolean(savingSection) || !platform}
+                value={reviewHoursEdit ?? platform?.autonomy.experienceReviewIntervalHours ?? ""}
+                onChange={(event) => setReviewHoursEdit(event.target.value)} />
+            </label>
+            <button type="submit" className="primary-button" disabled={Boolean(savingSection) || reviewHoursEdit === undefined}>
+              {locale === "en-US" ? "Save" : "保存"}
+            </button>
+          </form>
+          <SaveStatus message={saveMessages.patrol} />
+        </div>
+      </ScheduledTasks>
       <section className="panel shared-settings-card"><BrowserSettings /></section>
       <MachineGatewaySettings locale={locale} expanded={initialSection === "machine-gateway"} />
       <section className="panel shared-settings-card">
@@ -392,27 +414,6 @@ export function SettingsPage({
         </div>
       </section>
 
-      <section className="panel shared-settings-card">
-        <div className="panel-head"><h2>{locale === "en-US" ? "Operator experience" : "Operator 经验"}</h2></div>
-        <form className="experience-review-settings" onSubmit={async (event) => {
-          event.preventDefault();
-          if (reviewHoursEdit === undefined) return;
-          const saved = await handleSavePlatform("experience", { autonomy: { experienceReviewIntervalHours: Number(reviewHoursEdit) } },
-            locale === "en-US" ? "Review interval saved" : "巡检间隔已保存");
-          if (saved) setReviewHoursEdit(undefined);
-        }}>
-          <label className="config-field">
-            <span>{locale === "en-US" ? "Foreman review interval (hours)" : "厂长经验巡检间隔（小时）"}</span>
-            <input type="number" min={1} step={1} required disabled={Boolean(savingSection) || !platform}
-              value={reviewHoursEdit ?? platform?.autonomy.experienceReviewIntervalHours ?? ""}
-              onChange={(event) => setReviewHoursEdit(event.target.value)} />
-          </label>
-          <button type="submit" className="primary-button" disabled={Boolean(savingSection) || reviewHoursEdit === undefined}>
-            {locale === "en-US" ? "Save" : "保存"}
-          </button>
-        </form>
-        <SaveStatus message={saveMessages.experience} />
-      </section>
 
       {/* L0 Summary Cards */}
       <div className="dependency-grid">
