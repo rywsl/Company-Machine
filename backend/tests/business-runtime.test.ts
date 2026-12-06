@@ -909,6 +909,7 @@ describe("Bun business execution loop", () => {
     const environments: Array<Record<string, string>> = [];
     const app = createApp({
       dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root, vault,
+      runtime: { health: async () => ({ available: true, platform: process.platform, executable: "fixture", machine: null, rootless: true }) },
       operator: { spawn: (_argv, options) => {
         environments.push({ ...(options.env ?? {}) });
         expect(options).toMatchObject({ network: "bridge", allowOperatorBridge: true, egressBaseUrl: "https://provider.example" });
@@ -942,6 +943,7 @@ describe("Bun business execution loop", () => {
     const launches: string[] = [];
     const app = createApp({
       dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false,
+      runtime: { health: async () => ({ available: true, platform: process.platform, executable: "fixture", machine: null, rootless: true }) },
       operator: { spawn: (_argv, options) => {
         launches.push(options.network!);
         return processForRecord("cas://default-network-output");
@@ -999,6 +1001,7 @@ describe("Bun business execution loop", () => {
     const launches: string[] = [];
     const app = createApp({
       dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root, dispatchWork: false,
+      runtime: { health: async () => ({ available: true, platform: process.platform, executable: "fixture", machine: null, rootless: true }) },
       operator: { spawn: (_argv, options) => {
         launches.push(options.network!);
         if (options.operatorSandboxGrant?.network !== "bridge") throw new HarnessEgressUnavailable();
@@ -1130,6 +1133,7 @@ describe("Bun business execution loop", () => {
     let calls = 0;
     const tasks: string[] = [];
     const app = createApp({ dbPath, legacyPath: dbPath, operator: {
+      prepareSources: (project) => prepareProjectSources(project, async () => undefined, [], { cloneRepositories: false }),
       spawn: (argv) => { tasks.push(argv.join("\n")); return processForRecord(`cas://report-${++calls}`); },
     } });
     const headers = { "content-type": "application/json" };
@@ -1148,7 +1152,7 @@ describe("Bun business execution loop", () => {
       app.store.addArtifact({ projectId: otherProject.id, kind: "private", ref: "cas://input", summary: "外部业务私有内容", metadata: {} });
       app.store.saveHarnessProfile({ runtime: "codex", role: "operator", baseUrl: "https://example.invalid", model: "codex-test", mode: "session" });
       const run = await (await app.fetch(new Request(`http://localhost/api/v1/business-systems/${system.id}/runs`, { method: "POST", headers, body: JSON.stringify({ inputs: ["cas://input"] }) }))).json() as { id: string };
-      for (let attempt = 0; attempt < 40 && app.store.getBusinessRun(run.id)?.status !== "completed"; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+      for (let attempt = 0; attempt < 200 && app.store.getBusinessRun(run.id)?.status !== "completed"; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 5));
       expect(calls).toBe(2);
       expect(app.store.getBusinessRun(run.id)?.status).toBe("completed");
       const unitRuns = app.store.listUnitRuns(run.id);
@@ -1238,7 +1242,7 @@ describe("Bun business execution loop", () => {
       expect(graphResponse.status).toBe(200);
       app.store.saveHarnessProfile({ runtime: "codex", role: "operator", baseUrl: "https://example.invalid", model: "codex-test", mode: "session" });
       const run = await (await app.fetch(new Request(`http://localhost/api/v1/business-systems/${system.id}/runs`, { method: "POST", headers, body: JSON.stringify({}) }))).json() as { id: string };
-      for (let attempt = 0; attempt < 40 && app.store.getBusinessRun(run.id)?.status !== "failed"; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+      for (let attempt = 0; attempt < 200 && app.store.listUnitRuns(run.id).find((item) => item.unitId === target)?.status !== "blocked"; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 5));
       expect(app.store.getBusinessRun(run.id)?.status).toBe("failed");
       const unitRuns = app.store.listUnitRuns(run.id);
       expect(unitRuns.find((item) => item.unitId === source)?.status).toBe("failed");

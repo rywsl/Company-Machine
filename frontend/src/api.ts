@@ -261,7 +261,7 @@ export const getConstitutionSource = (signal?: AbortSignal) =>
   api<ConstitutionView>("/api/v1/constitution", { signal });
 
 export const saveConstitutionSource = (source: string) =>
-  api<ConstitutionView & { validation: ConstitutionValidationResult }>("/api/v1/constitution", {
+  api<{ id: string; status: string; card: HumanActionCard; validation: ConstitutionValidationResult }>("/api/v1/constitution", {
     method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ source }),
   });
 

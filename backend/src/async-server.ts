@@ -74,8 +74,10 @@ import type { ContainerProvider, RuntimeHealth } from "../runtime/podman";
 import { isDeploymentVaultReference } from "./vault";
 import { validateOperatorSandboxGrant } from "./runtime-revisions";
 import { defaultPlatformSettings, getActivePlatformSettings, mergePlatformSettings, setActivePlatformSettingsOverride, stripRemovedPlatformSettings, validatePlatformSettingsPatch, type PlatformSettingsPatch } from "./platform-settings";
-import { evaluateMrlSandbox, inspectConstitutionSource, validateConstitutionMrl, writeConstitutionFile } from "./mrl-governance-api";
+import { evaluateMrlSandbox, writeConstitutionFile } from "./mrl-governance-api";
 import { buildConstitutionDraft } from "./constitution-draft";
+import { constitutionActiveKey, constitutionDraftKey, constitutionLegacyKey, constitutionLockKey, constitutionDraftUpdate, constitutionProposal, constitutionProposalOrigin, constitutionSignoff, constitutionView } from "./constitution-governance";
+import { foremanMailboxConstitutionInbox } from "./foreman-mailbox";
 import { defaultTrustedForemanImage, HarnessImagePreparation, ManagedHarnessImageResolver, isManagedHarnessImageProfile, isManagedHarnessImageReference, trustedForemanImageProjection } from "./trusted-foreman-image";
 import { buildWebMentionTree } from "./web-mentions";
 import { foremanTimelinePageSize, foremanTimelineQuery, projectForemanTimeline, readForemanTimelineQuery, type ForemanTimelineRow } from "./foreman-timeline";
@@ -1242,7 +1244,12 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           Promise.all(systems.filter((system) => !webProjectFilter && hasWholeSystemScope(system.id)).map((system) => business.listControls(system.id))).then((groups) => groups.flat()),
           runtimeHealth().then((result) => result.available, () => false),
         ]);
-        const constitution = asyncConstitutionProjection(asyncRoot);
+        const storedConstitution = await business.getPlatformRecord(constitutionActiveKey);
+        const activeConstitution = constitutionView(asyncRoot, storedConstitution);
+        const constitution = storedConstitution?.value.draft === undefined && activeConstitution.updatedAt
+          ? { available: true, status: activeConstitution.status, epoch: activeConstitution.digest.slice(0, 19), version: activeConstitution.digest.slice(0, 19),
+              recent_change: { kind: "constitution.updated", at: activeConstitution.updatedAt, digest: activeConstitution.digest } }
+          : asyncConstitutionProjection(asyncRoot);
         const storedPlatform = await business.getPlatformRecord("platform_settings");
         const platformSettings = mergePlatformSettings(defaultPlatformSettings(), stripRemovedPlatformSettings(storedPlatform?.value), storedPlatform?.updatedAt);
         const runs = runGroups.flat();
@@ -2437,7 +2444,11 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
          if (!card) return response({ error: "human action card was not found" }, 404);
          if (card.businessSystemId && !(await visibleAsyncSystem(card.businessSystemId))) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该人工事项权限" }, 403);
          const input = await body();
-         const by = typeof input.by === "string" && input.by.trim() ? input.by.trim() : "human";
+         const constitutionCard = card.kind === "constitution_proposal";
+         if (constitutionCard && (principal?.role !== "admin" || mailboxRequest)) {
+           return response({ code: "CONSTITUTION_HUMAN_REQUIRED" }, 403);
+         }
+         const by = constitutionCard ? managementActor(request, "admin") : typeof input.by === "string" && input.by.trim() ? input.by.trim() : "human";
          if (humanActionPath[2] === "claim") {
            const claimed = await business.claimHumanActionCard(card.id, by);
            if (claimed) await business.appendEvent("human-action.updated", { id: claimed.id, kind: claimed.kind, status: claimed.status, businessSystemId: claimed.businessSystemId, projectId: claimed.projectId });
@@ -2457,6 +2468,37 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
            return cancelled ? response(cancelled) : response({ error: "human action card could not be cancelled" }, 409);
          }
          const token = typeof input.claim_token === "string" ? input.claim_token : "";
+         if (constitutionCard) {
+           try {
+             const result = await business.transaction(async db => {
+               await business.setPlatformRecord(constitutionLockKey, {}, db);
+               const scoped = new AsyncBusinessStore(db, { clock: business.clock, uuid: business.uuid });
+               const currentCard = (await scoped.listHumanActionCards(500)).find(item => item.id === card.id);
+               if (!currentCard) throw new FactoryError("CONSTITUTION_SIGNOFF_INVALID", "签批卡已失效");
+               const stored = await scoped.getPlatformRecord(constitutionActiveKey);
+               const current = constitutionView(asyncRoot, stored);
+               const decision = constitutionSignoff(currentCard, token, input.answer, by, scoped.timestamp(), current.digest);
+               if (decision.replay) return { card: currentCard };
+               const answered = decision.answer.action === "defer" ? await scoped.deferHumanActionCard(card.id, token, by)
+                 : await scoped.answerHumanActionCard(card.id, token, decision.answer, by);
+               if (!answered) throw new FactoryError("CONSTITUTION_SIGNOFF_INVALID", "签批卡已失效");
+               await business.appendEventInTransaction(db, "human-action.updated", { id: card.id, kind: card.kind, status: answered.status });
+               if (decision.active) {
+                 if (stored?.value.draft !== undefined) await scoped.setPlatformRecord(constitutionLegacyKey, stored);
+                 await scoped.setPlatformRecord(constitutionActiveKey, decision.active);
+                 await business.appendEventInTransaction(db, "constitution.updated", { id: card.id, by, digest: decision.active.digest, rules: decision.check!.rules, limits: decision.check!.limits });
+               } else if (decision.answer.action === "reject") {
+                 await business.appendEventInTransaction(db, "constitution.proposal.rejected", { id: card.id, by });
+               }
+               return { card: answered, active: decision.active };
+             });
+             if (result.active) try { writeConstitutionFile(asyncRoot, result.active.source); } catch { /* Database is authoritative. */ }
+             return response(result.card);
+           } catch (error) {
+             if (!(error instanceof FactoryError)) throw error;
+             return response({ code: error.code, message: error.message }, error.code === "HUMAN_ACTION_ANSWER_INVALID" ? 400 : 409);
+           }
+         }
          if (!token) return response({ error: "claim_token is required" }, 400);
          if ((card.status === "answered" || card.status === "validated" || card.status === "applied") && card.claimToken === token) {
            if (card.kind === "secret_request") {
@@ -2539,18 +2581,6 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
              runtime: definition.id, role, interface_type: harnessInterfaceForRuntime(definition.id), base_url: requestedBaseUrl, model: requestedModel, secret_ref: vaultRef, api_key_configured: true,
            });
            await business.appendEvent("harness.profile.saved", { id: savedProfile.id, runtime: savedProfile.runtime, role: savedProfile.role });
-         }
-         if (card.kind === "constitution_proposal") {
-           if (safeAnswer.action === "approve") {
-             const proposedSource = typeof card.payload.source === "string" ? card.payload.source : "";
-             const check = validateConstitutionMrl(proposedSource);
-             if (!check.ok) return response({ code: "CONSTITUTION_MRL_INVALID", message: "宪法 MRL 校验未通过", diagnostics: check.diagnostics }, 422);
-             await business.setPlatformRecord("constitution_mrl", { source: proposedSource, digest: check.digest, by });
-             try { writeConstitutionFile(asyncRoot, proposedSource); } catch { /* keep platform_kv */ }
-             await business.appendEvent("constitution.updated", { id: card.id, digest: check.digest, rules: check.rules, limits: check.limits, by });
-           } else if (safeAnswer.action === "reject") {
-             await business.appendEvent("constitution.proposal.rejected", { id: card.id, by, comment: safeAnswer.comment });
-           }
          }
          const answered = await business.answerHumanActionCard(card.id, token, safeAnswer, by);
          if (!answered) return response({ error: "human action card claim is invalid or expired" }, 409);
@@ -2935,66 +2965,64 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         await business.appendEvent("platform.settings.updated", { updatedAt: saved.updatedAt });
         return response(mergePlatformSettings(defaultPlatformSettings(env), mergedPatch, saved.updatedAt));
       }
+      const constitutionInbox = mailboxTransaction?.inboxId === foremanMailboxConstitutionInbox(request) ? mailboxTransaction?.inboxId : undefined;
+      const constitutionHuman = principal?.role === "admin" && !mailboxRequest ? managementActor(request, "admin") : undefined;
       if ((url.pathname === "/api/async/constitution" || url.pathname === "/api/v1/constitution") && method === "GET") {
-        const stored = await business.getPlatformRecord("constitution_mrl");
-        const view = inspectConstitutionSource(asyncRoot, stored ? { source: String(stored.value.source ?? ""), updatedAt: stored.updatedAt } : null);
-        const draft = stored?.value.draft && typeof stored.value.draft === "object" ? stored.value.draft : undefined;
-        return response({ ...view, draft });
+        return response(constitutionView(asyncRoot, await business.getPlatformRecord(constitutionActiveKey), await business.getPlatformRecord(constitutionDraftKey)));
       }
       if ((url.pathname === "/api/async/constitution/drafts" || url.pathname === "/api/v1/constitution/drafts") && method === "PUT") {
-        const denied = roleDenied("foreman");
-        if (denied) return denied;
+        if (!constitutionHuman && !constitutionInbox) return response({ code: "CONSTITUTION_HUMAN_REQUIRED" }, 403);
         const input = await body();
-        const stored = await business.getPlatformRecord("constitution_mrl");
-        const currentSource = typeof stored?.value.source === "string" ? stored.value.source : "";
-        const built = buildConstitutionDraft(input, currentSource, business.timestamp());
-        if (!built.draft) return response({ code: "CONSTITUTION_DRAFT_INVALID", message: built.error ?? "宪法自然语言草案无效", diagnostics: built.check.diagnostics }, 422);
-        const saved = await business.setPlatformRecord("constitution_mrl", { source: built.draft.compiledMrl, digest: built.draft.compiledDigest, draft: built.draft, by: "foreman" });
-        await business.appendEvent("constitution.draft.updated", { digest: built.draft.compiledDigest, status: built.draft.status, by: "foreman" });
-        if (built.draft.status === "pending_review") {
-          const queued = await business.enqueueForemanTalk({
-            body: `请处理新的宪法自然语言草案。使用 platform.constitution.draft.save 编译并校验，完成后提交签批卡。草案内容如下：\n${built.draft.naturalText}`,
-            metadata: { constitution_draft: true, constitution_natural_text: built.draft.naturalText, constitution_variables: built.draft.variables, constitution_references: built.draft.references },
+        try {
+          const result = await business.transaction(async db => {
+            await business.setPlatformRecord(constitutionLockKey, {}, db);
+            const scoped = new AsyncBusinessStore(db, { clock: business.clock, uuid: business.uuid });
+            const legacy = await scoped.getPlatformRecord(constitutionActiveKey);
+            const previous = await scoped.getPlatformRecord(constitutionDraftKey);
+            const current = constitutionView(asyncRoot, legacy, previous);
+            const draftInput = constitutionInbox ? constitutionDraftUpdate(previous?.value, constitutionInbox, input, current.digest) : input;
+            const built = buildConstitutionDraft(draftInput, current.source, scoped.timestamp());
+            if (!built.draft) return { check: built.check, error: built.error };
+            if (legacy?.value.draft !== undefined) {
+              await scoped.setPlatformRecord(constitutionLegacyKey, legacy);
+              await scoped.setPlatformRecord(constitutionActiveKey, { source: current.source, digest: current.digest, migrated: true });
+            }
+            const queued = constitutionHuman && built.draft.status === "pending_review" ? await scoped.enqueueForemanTalk({
+              body: '请处理新的宪法自然语言草案。用 platform.constitution.draft.save 编译校验，再提交签批卡。\n' + built.draft.naturalText,
+              metadata: { constitution_draft: true },
+            }) : undefined;
+            const saved = await scoped.setPlatformRecord(constitutionDraftKey, { draft: built.draft, baseDigest: current.digest,
+              initiator: constitutionHuman ?? previous?.value.initiator, inboxId: constitutionInbox ?? queued?.envelope.id });
+            await business.appendEventInTransaction(db, "constitution.draft.updated", { digest: built.draft.compiledDigest, status: built.draft.status,
+              by: constitutionHuman ?? "foreman", ...(constitutionInbox && { inboxId: constitutionInbox }) });
+            return { saved, queued, draft: built.draft, check: built.check };
           });
-          dispatch("foreman", queued.envelope.id, business, dispatchers);
+          if (!result.saved) return response({ code: "CONSTITUTION_DRAFT_INVALID", message: result.error, diagnostics: result.check.diagnostics }, 422);
+          if (result.queued) dispatch("foreman", result.queued.envelope.id, business, dispatchers);
+          return response({ draft: result.draft, validation: result.check, updatedAt: result.saved.updatedAt });
+        } catch (error) {
+          if (!(error instanceof FactoryError)) throw error;
+          return response({ code: error.code, message: error.message }, 409);
         }
-        return response({ draft: built.draft, validation: built.check, updatedAt: saved.updatedAt });
       }
-      if ((url.pathname === "/api/async/constitution" || url.pathname === "/api/v1/constitution") && method === "PUT") {
-        const denied = roleDenied();
-        if (denied) return denied;
+      if (((url.pathname === "/api/async/constitution" || url.pathname === "/api/v1/constitution") && method === "PUT")
+          || ((url.pathname === "/api/async/constitution/proposals" || url.pathname === "/api/v1/constitution/proposals") && method === "POST")) {
+        if (!constitutionHuman && !(constitutionInbox && method === "POST")) return response({ code: "CONSTITUTION_HUMAN_REQUIRED" }, 403);
         const input = await body();
         const source = typeof input.source === "string" ? input.source : "";
-        const check = validateConstitutionMrl(source);
-        if (!check.ok) return response({ code: "CONSTITUTION_MRL_INVALID", message: "宪法 MRL 静态检查未通过", ...check }, 422);
-        const saved = await business.setPlatformRecord("constitution_mrl", { source, digest: check.digest, by: "admin" });
-        try { writeConstitutionFile(asyncRoot, source); } catch { /* keep durable platform_kv record */ }
-        await business.appendEvent("constitution.updated", { digest: check.digest, rules: check.rules, limits: check.limits, by: "admin" });
-        return response({ ...inspectConstitutionSource(asyncRoot, { source, updatedAt: saved.updatedAt }), validation: check });
-      }
-      if ((url.pathname === "/api/async/constitution/proposals" || url.pathname === "/api/v1/constitution/proposals") && method === "POST") {
-        const denied = roleDenied("foreman");
-        if (denied) return denied;
-        const input = await body();
-        const source = typeof input.source === "string" ? input.source : "";
-        const summary = typeof input.summary === "string" && input.summary.trim() ? redactHumanActionText(input.summary.trim().slice(0, 300)) ?? "厂长提交宪法 MRL 修订草案" : "厂长提交宪法 MRL 修订草案";
-        const check = validateConstitutionMrl(source);
-        if (!check.ok) return response({ code: "CONSTITUTION_MRL_INVALID", message: "宪法草案未通过 MRL 静态检查", diagnostics: check.diagnostics }, 422);
-        const stored = await business.getPlatformRecord("constitution_mrl");
-        const currentView = inspectConstitutionSource(asyncRoot, stored ? { source: String(stored.value.source ?? ""), updatedAt: stored.updatedAt } : null);
-        const inboxId = typeof input.inbox_id === "string" ? input.inbox_id : mailboxTransaction?.inboxId;
-        const card = await business.createHumanActionCard({
-          kind: "constitution_proposal",
-          title: "确认签署宪法 MRL 修订草案",
-          summary,
-          detail: `已通过 MRL 静态检查（${check.rules} 条规则，${check.limits.length} 项数值上限）。确认签署后将立即生效。`,
-          sourceRef: inboxId,
-          payload: { source, previous_source: currentView.source, digest: check.digest, rules: check.rules, limits: check.limits, inbox_id: inboxId },
-          answerSchema: { type: "object", required: ["action"], properties: { action: { enum: ["approve", "reject", "defer"] }, comment: { type: "string", maxLength: 2000 } } },
-          idempotencyKey: `constitution-proposal:${check.digest}:${inboxId ?? business.uuid()}`,
-        });
-        await business.appendEvent("human-action.created", { id: card.id, kind: card.kind, status: card.status });
-        return response({ id: card.id, status: card.status, card, validation: check }, 201);
+        const summary = typeof input.summary === "string" ? redactHumanActionText(input.summary.trim().slice(0, 300)) || "宪法 MRL 修订草案" : "宪法 MRL 修订草案";
+        try {
+          const current = constitutionView(asyncRoot, await business.getPlatformRecord(constitutionActiveKey));
+          const initiator = constitutionInbox ? constitutionProposalOrigin((await business.getPlatformRecord(constitutionDraftKey))?.value, constitutionInbox, source, current.digest) : constitutionHuman!;
+          const proposed = constitutionProposal(source, summary, current, initiator, constitutionInbox, business.uuid());
+          if (!proposed.card) return response({ code: "CONSTITUTION_MRL_INVALID", diagnostics: proposed.check.diagnostics }, 422);
+          const card = await business.createHumanActionCard(proposed.card);
+          await business.appendEvent("human-action.created", { id: card.id, kind: card.kind, status: card.status });
+          return response({ id: card.id, status: card.status, card, validation: proposed.check }, 201);
+        } catch (error) {
+          if (!(error instanceof FactoryError)) throw error;
+          return response({ code: error.code, message: error.message }, 409);
+        }
       }
       if ((url.pathname === "/api/async/mrl/evaluate" || url.pathname === "/api/v1/mrl/evaluate") && method === "POST") {
         if (principal?.scoped && principal.role === "viewer") return response({ code: "FORBIDDEN_ROLE", message: "当前凭据没有 MRL 求值权限" }, 403);

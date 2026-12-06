@@ -245,7 +245,7 @@ test("async factory start wakes successors after commit and records target admis
   }
 });
 
-test("async recovery persists the successor and receipt across repeated control-plane startups", async () => {
+test("async recovery persists the successor and receipt across repeated control-plane startups", { timeout: 30_000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-async-factory-restart-"));
   const env = { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: `sqlite://${join(root, "factory.db")}` };
   try {

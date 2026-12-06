@@ -153,7 +153,7 @@ export function resolveConstitutionFilePath(storageRoot: string): { path: string
   return { path: custom, kind: "builtin_reference" };
 }
 
-export function inspectConstitutionSource(storageRoot: string, storedSource?: { source: string; updatedAt?: string } | null): ConstitutionSourceView {
+export function inspectConstitutionSource(storageRoot: string, storedSource?: { source: string; updatedAt?: string } | null, excludedUnverifiedSource?: string): ConstitutionSourceView {
   let source: string | undefined = storedSource?.source;
   let sourceKind: ConstitutionSourceView["sourceKind"] = storedSource ? "factory_custom" : "builtin_reference";
   if (!source) {
@@ -169,6 +169,10 @@ export function inspectConstitutionSource(storageRoot: string, storedSource?: { 
     } else {
       source = referenceConstitution;
     }
+  }
+  if (source === excludedUnverifiedSource) {
+    source = referenceConstitution;
+    sourceKind = "builtin_reference";
   }
   const finalSource = source ?? referenceConstitution;
   const check = validateConstitutionMrl(finalSource);

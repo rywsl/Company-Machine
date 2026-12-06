@@ -1389,7 +1389,7 @@ describe("Foreman official Harness dispatch", () => {
   test("resumes the official session ID across trusted Foreman containers", async () => {
     const calls: string[][] = [];
     const sessionId = "b9919900-0000-4111-9111-100000000000";
-    const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false, foreman: {
+    const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false, runtime: { health: async () => ({ available: true, platform: process.platform, executable: "fixture", machine: null, rootless: true }) }, foreman: {
       spawn: (argv) => {
         calls.push(argv);
         return fakeProcess([
