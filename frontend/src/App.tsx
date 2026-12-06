@@ -392,26 +392,35 @@ function Sidebar({
 }
 
 function TopActions({ theme, openBrowser, browserActive, pendingCount, foremanOpen, onToggleTheme, onToggleForeman }: { openBrowser?:()=>void; browserActive:boolean; theme: ThemeMode; pendingCount: number; foremanOpen: boolean; onToggleTheme: () => void; onToggleForeman: () => void }): ReactElement {
-  return <div className="top-actions" aria-label="全局操作">
-    {openBrowser && (
-      <button type="button" className={`top-action-icon top-action-browser ${browserActive ? "active" : ""}`}
-        aria-label="打开浏览器工作台" title="浏览器工作台" onClick={openBrowser}>
-        <MonitorIcon />
+  const [scrolled, setScrolled] = useState(() => window.scrollY > 0);
+  useEffect(() => {
+    const syncScroll = () => setScrolled(window.scrollY > 0);
+    window.addEventListener("scroll", syncScroll, { passive: true });
+    syncScroll();
+    return () => window.removeEventListener("scroll", syncScroll);
+  }, []);
+  return <header className={scrolled ? "top-bar scrolled" : "top-bar"}>
+    <div className="top-actions" role="group" aria-label="全局操作">
+      {openBrowser && (
+        <button type="button" className={`top-action-icon top-action-browser ${browserActive ? "active" : ""}`}
+          aria-label="打开浏览器工作台" title="浏览器工作台" onClick={openBrowser}>
+          <MonitorIcon />
+        </button>
+      )}
+      <button type="button" className={`top-action-icon ${foremanOpen ? "active" : ""}`} onClick={onToggleForeman} aria-label="打开厂长副驾" title="打开厂长副驾（Ctrl+J）">
+        <svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+          strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M12 3v4M10 3h4M4 12H2v4h2m16-4h2v4h-2" />
+          <rect x="4" y="7" width="16" height="13" rx="3" />
+          <path d="M9 12v1m6-1v1m-5 3h4" />
+        </svg>
+        {pendingCount > 0 && <em>{pendingCount}</em>}
       </button>
-    )}
-    <button type="button" className={`top-action-icon ${foremanOpen ? "active" : ""}`} onClick={onToggleForeman} aria-label="打开厂长副驾" title="打开厂长副驾（Ctrl+J）">
-      <svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-        strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round">
-        <path d="M12 3v4M10 3h4M4 12H2v4h2m16-4h2v4h-2" />
-        <rect x="4" y="7" width="16" height="13" rx="3" />
-        <path d="M9 12v1m6-1v1m-5 3h4" />
-      </svg>
-      {pendingCount > 0 && <em>{pendingCount}</em>}
-    </button>
-    <button type="button" className="top-action-icon" onClick={onToggleTheme} aria-label="切换主题" title={theme === "dark" ? "切换浅色主题" : "切换深色主题"}>
-      <span className="top-action-symbol">{theme === "dark" ? "☼" : "☾"}</span>
-    </button>
-  </div>;
+      <button type="button" className="top-action-icon" onClick={onToggleTheme} aria-label="切换主题" title={theme === "dark" ? "切换浅色主题" : "切换深色主题"}>
+        <span className="top-action-symbol">{theme === "dark" ? "☼" : "☾"}</span>
+      </button>
+    </div>
+  </header>;
 }
 
 function MaoButton({
@@ -621,7 +630,6 @@ function Dashboard({
   onWorkarea,
   onForemanConfig,
   onOpenSettings,
-  onSendQuickGoal,
   onAskForeman,
   onRefresh,
   onOpenLogs,
@@ -639,7 +647,6 @@ function Dashboard({
   onWorkarea: (id: string) => void;
   onForemanConfig: () => void;
   onOpenSettings: (section?: string) => void;
-  onSendQuickGoal: (text: string) => Promise<void>;
   onAskForeman: (ref: ContextReference) => void;
   onRefresh: () => Promise<void>;
   onOpenLogs: () => void;
@@ -648,8 +655,6 @@ function Dashboard({
   onOpenWorkareas: () => void;
   onOpenCard: (id: string) => void;
 }): ReactElement {
-  const [quickGoal, setQuickGoal] = useState("");
-  const [sendingGoal, setSendingGoal] = useState(false);
   const status = bootstrap.status ?? {};
   const runs = status.runs;
   const completed = bootstrap.dashboard?.completed ?? (runs ? (runs.completed ?? runs.SUCCEEDED ?? 0) : undefined);
@@ -658,18 +663,6 @@ function Dashboard({
   const configuredSecrets = secrets.filter((item) => item.configured).length;
   const factory = bootstrap.graph.factory;
   const runningWorkstations = factory.nodes.reduce((total, node) => total + runningWorkstationCount(node), 0);
-
-  const submitGoal = async (event: React.FormEvent) => {
-    event.preventDefault();
-    if (!quickGoal.trim() || sendingGoal) return;
-    setSendingGoal(true);
-    try {
-      await onSendQuickGoal(quickGoal.trim());
-      setQuickGoal("");
-    } finally {
-      setSendingGoal(false);
-    }
-  };
 
   return (
     <section className="page dashboard-page">
@@ -691,17 +684,6 @@ function Dashboard({
           <ConnectionState state={bootstrap.connection.state} message={bootstrap.connection.message} />
         </div>
       </div>
-
-      <form className="panel quick-goal-bar" onSubmit={submitGoal}>
-        <input
-          value={quickGoal}
-          onChange={(e) => setQuickGoal(e.target.value)}
-          placeholder="一句话向厂长下达建线、调参或排障目标（例如：导入仓库搭建多语言视频产线 / 帮我配置 DeepSeek 凭据）…"
-        />
-        <button type="submit" className="primary-button" disabled={!quickGoal.trim() || sendingGoal}>
-          {sendingGoal ? "派发中…" : "交给 Foreman"}
-        </button>
-      </form>
 
       {!bootstrap.foreman.configured && (
         <div className="setup-banner">
@@ -5495,10 +5477,6 @@ export function App(): ReactElement {
             onWorkarea={openWorkarea}
             onForemanConfig={openForemanConfig}
             onOpenSettings={openSettingsSection}
-            onSendQuickGoal={async (text) => {
-              setForemanOpen(true);
-              await sendToForeman(text, references);
-            }}
             onAskForeman={handleAskForeman}
             onRefresh={retry}
             onOpenLogs={() => openDashboardRoute("exceptions")}
