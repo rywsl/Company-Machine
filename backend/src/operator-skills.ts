@@ -420,17 +420,78 @@ export async function readOperatorSkillHistory(db: Database, unitRunIds: string[
   return history;
 }
 
+const shellWrapper = /^\/(?:usr\/)?bin\/(?:bash|sh)$/;
+const bunCommand = /^(?:\/(?:usr\/(?:local\/)?)?bin\/)?bun$/;
+const catCommand = /^(?:\/(?:usr\/(?:local\/)?)?bin\/)?cat$/;
+const contractRootReference = /^\$(?:\{MAO_PLATFORM_CONTRACT_ROOT\}|MAO_PLATFORM_CONTRACT_ROOT(?![A-Za-z0-9_]))/;
+
+/** Parse only the shell syntax needed to tie tool receipts to a single invocation. */
+function skillCommandWords(command: string, root: string): string[] | undefined {
+  if (command.includes("\0")) return;
+  const words: string[] = [];
+  const windowsRead = /^\s*Get-Content[\t ]/i.test(command);
+  let position = 0;
+  let redirect = false;
+  while (position < command.length) {
+    const spacing = command.slice(position).match(/^[\t ]+/)?.[0];
+    if (spacing) {
+      position += spacing.length;
+      continue;
+    }
+    const operator = command.slice(position).match(/^(?:[0-9]+)?(?:>>?|<)/)?.[0];
+    if (operator) {
+      if (redirect) return;
+      redirect = true;
+      position += operator.length;
+      continue;
+    }
+    let word = "";
+    let quote: string | undefined;
+    while (position < command.length) {
+      const char = command[position];
+      if (!quote && /[\t <>]/.test(char)) break;
+      position++;
+      if (quote === char) {
+        quote = undefined;
+      } else if (!quote && (char === "'" || char === '"')) {
+        quote = char;
+      } else if (quote !== "'" && char === "\\" && !windowsRead) {
+        const next = command[position];
+        if (next === undefined) return;
+        if (!quote || '$`"\\\n'.includes(next)) {
+          position++;
+          if (next !== "\n") word += next;
+        } else word += char;
+      } else if (quote !== "'" && char === "$") {
+        const reference = command.slice(position - 1).match(contractRootReference)?.[0];
+        if (!reference || (!quote && /\s/.test(root))) return;
+        word += root;
+        position += reference.length - 1;
+      } else if ((quote !== "'" && char === "`") || (!quote && /[;&|(){}\n\r]/.test(char)) || (!quote && !word && char === "#")) {
+        return;
+      } else word += char;
+    }
+    if (quote || (redirect && !word)) return;
+    if (!redirect) words.push(word);
+    redirect = false;
+  }
+  return !redirect ? words : undefined;
+}
+
 function matchSkillAccess(emitted: unknown, reads: unknown[], selection: OperatorSkillSelection, root: string): SkillAccess | undefined {
-  const command = typeof emitted === "string" && emitted.length <= 4000
-    ? (emitted.match(/^\/(?:usr\/)?bin\/(?:bash|sh) -l?c (["'])(.*)\1$/)?.[2] ?? emitted).trim().replaceAll("\\", "/") : "";
+  let words = typeof emitted === "string" && emitted.length <= 4000 ? skillCommandWords(emitted, root) : undefined;
+  if (words?.length === 3 && shellWrapper.test(words[0]) && /^-l?c$/.test(words[1])) words = skillCommandWords(words[2], root);
+  const normalizePath = (path: string) => /^[a-z]:[\\/]/i.test(root) ? path.replaceAll("\\", "/") : path;
   const executable = selection.version.document.files.filter(file => executableFile(file.path));
   const files = executable.length ? executable : selection.version.document.files;
-  const tool = executable.length ? "bun(?: +run)?" : "(?:cat|Get-Content)";
-  const escape = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const tool = words?.[0] ?? "";
+  const bun = executable.length > 0 && bunCommand.test(tool);
+  const read = !executable.length && (catCommand.test(tool) || tool.toLowerCase() === "get-content");
+  const fileArgument = words?.[bun && words[1] === "run" ? 2 : 1];
+  const argument = (bun || read) && fileArgument ? normalizePath(fileArgument) : undefined;
   for (const file of files) {
-    const path = [root.replaceAll("\\", "/"), skillFolder, selection.version.key, file.path].join("/");
-    const invocation = new RegExp(`^(?:/(?:usr/(?:local/)?)?bin/)?${tool} +(['"]?)${escape(path)}\\1(?: +[a-zA-Z0-9_./:=,-]+)*$`, "i");
-    if (invocation.test(command) || !executable.length && reads.some(read => typeof read === "string" && read.replaceAll("\\", "/") === path)) {
+    const path = [normalizePath(root), skillFolder, selection.version.key, file.path].join("/");
+    if (argument === path || !executable.length && reads.some(read => typeof read === "string" && normalizePath(read) === path)) {
       return { path: file.path, digest: file.digest, kind: executable.length ? "bun-execution" : "read" };
     }
   }

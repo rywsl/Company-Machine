@@ -64,7 +64,7 @@ const CONTRACTS: Record<string, string> = {
   "skills.md": [
     "# Operator skills",
     "Begin by reading operator-skills.json in MAO_PLATFORM_CONTRACT_ROOT when it exists. It lists the current pinned skill version, when it applies, and its files.",
-    "Use a matching skill for the task. To record a real trial through the Harness, run its pinned Bun file directly with bun and the absolute mounted path. Read a guidance-only version directly with cat. Complete the normal output checks.",
+    "Use a matching skill for the task. During a trial, give the pinned Bun program its own shell tool call so the Harness returns its exit code. Prepare stdin in a file first if needed, then run bun with the mounted program and file redirection. Validate and submit the output in a later call. Read a guidance-only version directly with cat.",
     "After discovering a reusable correction, use the platform mailbox client machine.mjs to call operator.skill.save with key, summary, applicability and files [{path,content}]. Save concise guidance and reusable Bun source. Use placeholders for people, secrets and run-specific inputs.",
     "operator.skill.list shows local history and verification. operator.skill.rollback takes expectedVersionId and expectedGeneration from the listed head.",
     "operator.skill.catalog shows versions published to this business system. operator.skill.adopt takes versionId and an optional local key and proposes a local trial.",

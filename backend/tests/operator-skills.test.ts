@@ -106,7 +106,7 @@ test("ACP trial completion needs the matching tool call and a successful busines
     jsonrpc: "2.0", method: "session/update", params: { sessionId, update },
   }))!;
   const rendered = "/factory/ctl/platform/operator-skills/render/render.ts";
-  const start = (command: string) => acp("session", { sessionUpdate: "tool_call", toolCallId: "command", status: "in_progress",
+  const start = (command: string, toolCallId = "command") => acp("session", { sessionUpdate: "tool_call", toolCallId, status: "in_progress",
     kind: "execute", rawInput: { command } });
   const done = (sessionId: string, exit: number) => acp(sessionId, { sessionUpdate: "tool_call_update", toolCallId: "command", status: exit ? "failed" : "completed",
     _meta: { terminal_exit: { exit_code: exit, terminal_id: "command" } } });
@@ -126,10 +126,40 @@ test("ACP trial completion needs the matching tool call and a successful busines
     const concurrent = run("concurrent");
     expect(await skills.select(concurrent, true)).toEqual([]);
     expect(selection).toMatchObject([{ trial: true }]);
-    await skills.observe(trial, selection, start(`echo "bun ${rendered}"`), "/factory/ctl/platform");
+    const call = "bun " + rendered;
+    const mountedPath = '"$MAO_PLATFORM_CONTRACT_ROOT/operator-skills/render/render.ts"';
+    const invalidCommands = [
+      'echo "' + call + '"',
+      call + " ; true",
+      call + " \n true",
+      call + " && true",
+      call + " || true",
+      call + " | cat",
+      call + " >$(echo card.html)",
+      call + " <(printf 睿)",
+      call + ' --name "$(printf 睿)"',
+      call + ' <<< "睿"',
+      "bun '" + mountedPath.slice(1, -1) + "'",
+      call + ".bak",
+      'bun "/another/checkout/operator-skills/render/render.ts"',
+      "/bin/bash -lc '" + call + " && true'",
+    ];
+    for (const command of invalidCommands) await skills.observe(trial, selection, start(command), "/factory/ctl/platform");
     await skills.observe(trial, selection, done("session", 0), "/factory/ctl/platform");
     expect((await skills.list(trial)).versions[0].trial?.evidence).toBeUndefined();
-    await skills.observe(trial, selection, start(`bun ${rendered}`), "/factory/ctl/platform");
+    const validCommands = [
+      call + ' "何睿"',
+      call + " --name '新 春' --punctuation ';|&'",
+      call + ' --name "何睿 \\"小名\\""',
+      "bun run " + mountedPath + ' < "/mao/输入 文本.json" >> "/mao/贺卡 睿.html" 2>errors.txt',
+      "/bin/bash -lc '" + 'bun "${MAO_PLATFORM_CONTRACT_ROOT}/operator-skills/render/render.ts" <"输入.json" >"贺卡.html"' + "'",
+    ];
+    for (const [index, command] of validCommands.entries()) {
+      await skills.observe(trial, selection, start(command, "valid-" + index), "/factory/ctl/platform");
+    }
+    const observed = store.db.query<{ n: number }>("SELECT COUNT(*) AS n FROM operator_skill_tool_calls WHERE unit_run_id=?").get(trial.unitRunId);
+    expect(observed?.n).toBe(validCommands.length);
+    await skills.observe(trial, selection, start(validCommands[3]), "/factory/ctl/platform");
     const recovered = new OperatorSkills(store.db, blob, clock);
     expect(await recovered.select(trial, true)).toEqual(selection);
     await recovered.observe(trial, selection, done("other-session", 0), "/factory/ctl/platform");
