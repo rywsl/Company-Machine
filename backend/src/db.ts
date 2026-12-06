@@ -1344,11 +1344,12 @@ export class SqliteStore {
    * them to a record. Explicit business references must resolve in this
    * business system so a run cannot silently consume another system's data.
    */
-  invalidBusinessInputRefs(businessSystemId: string, refs: readonly string[]): string[] {
+  invalidBusinessInputRefs(businessSystemId: string, refs: readonly string[], requireComplete = false): string[] {
     const invalid: string[] = [];
     for (const ref of new Set(refs)) {
       if (!/^(?:artifact|material|record):\/\//.test(ref)) continue;
-      if (!this.resolveBusinessMaterialRefs(businessSystemId, [ref])[0]?.record) invalid.push(ref);
+      const record = this.resolveBusinessMaterialRefs(businessSystemId, [ref])[0]?.record;
+      if (!record || (requireComplete && record.status === "partial")) invalid.push(ref);
     }
     return invalid;
   }

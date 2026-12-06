@@ -1,10 +1,10 @@
 import { expect, test } from "bun:test";
 import { join } from "node:path";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { closeAsyncStorage, createAsyncStorageProviders } from "../src/storage-factory";
 import { openAsyncBusinessStore } from "../src/async-db";
-import { exportBusinessBundle, importBusinessBundle, type BusinessBundleManifest } from "../src/business-bundle";
+import { exportBusinessBundle, importBusinessBundle, readBusinessBundleDirectory, writeBusinessBundleDirectory, type BusinessBundleManifest } from "../src/business-bundle";
 import { captureAuthoredProjectSource, readAuthoredProjectSourceArchive } from "../src/authored-project-source";
 import { createAsyncBusinessPackage, exportAsyncBusinessSystem, readBusinessPackage } from "../src/async-portability";
 import { createZip } from "../src/zip";
@@ -15,6 +15,7 @@ import { extractBusinessZip } from "../src/business-archive-files";
 import { createAsyncApp } from "../src/async-server";
 import { createHash } from "node:crypto";
 import { open } from "node:fs/promises";
+import { loadBusinessKernel } from "../src/business-kernel-bridge";
 
 const env = (root: string): NodeJS.ProcessEnv => ({ MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: `sqlite://${join(root, "state.db")}` });
 
@@ -92,14 +93,22 @@ test("exports and imports multiple selected business systems as one ZIP bundle",
   try {
     const alpha = await source.createBusinessSystem({ name: "Alpha" });
     const beta = await source.createBusinessSystem({ name: "Beta" });
+    const unselected = await source.createBusinessSystem({ name: "Outside selection" });
+    const selectedLink = { sourceSystemId: alpha.id, targetSystemId: beta.id };
+    await source.mutateFactoryLink(selectedLink, true);
+    await source.mutateFactoryLink({ sourceSystemId: beta.id, targetSystemId: unselected.id }, true);
     const alphaProject = await source.createProject({ businessSystemId: alpha.id, name: "Alpha project" });
     const betaProject = await source.createProject({ businessSystemId: beta.id, name: "Beta project" });
     const payload = new TextEncoder().encode("shared bundle payload");
     const digest = await sourceStorage.blob.put(payload);
-    await source.createArtifact({ projectId: alphaProject.id, recordType: "artifact", kind: "output", ref: "artifact://shared", summary: "shared", status: "sealed", files: [{ ref: `cas://${digest}`, mediaType: "text/plain", digest }], metadata: {} });
-    await source.createArtifact({ projectId: betaProject.id, recordType: "artifact", kind: "output", ref: "artifact://shared", summary: "shared", status: "sealed", files: [{ ref: `cas://${digest}`, mediaType: "text/plain", digest }], metadata: {} });
+    const raw = await source.createArtifact({ projectId: alphaProject.id, recordType: "artifact", kind: "output", ref: "artifact://shared", summary: "shared", status: "sealed", files: [{ ref: `cas://${digest}`, mediaType: "text/plain", digest }], metadata: {} });
+    const rawRef = `artifact://${raw.id}`;
+    const formatted = await source.createArtifact({ projectId: betaProject.id, recordType: "artifact", kind: "output", ref: "artifact://shared", summary: "shared", status: "sealed", lineage: [rawRef], files: [{ ref: `cas://${digest}`, mediaType: "text/plain", digest }], metadata: {} });
+    await source.createBusinessConversion({ businessSystemId: beta.id, kind: "format", summary: "Render", status: "completed",
+      inputs: [rawRef], outputs: [`artifact://${formatted.id}`], metadata: {} });
     const exported = await exportBusinessBundle({ store: source, root: sourceRoot, blob: sourceStorage.blob, secret: sourceStorage.secret }, [{ id: alpha.id }, { id: beta.id }]);
     expect(exported.manifest.systems).toHaveLength(2);
+    expect(exported.manifest.links).toEqual([selectedLink]);
     expect(exported.manifest.blobs).toHaveLength(1);
     expect(exported.archive[0]).toBe(0x50);
     expect(exported.archive[1]).toBe(0x4b);
@@ -107,7 +116,27 @@ test("exports and imports multiple selected business systems as one ZIP bundle",
     expect(imported.systems).toHaveLength(2);
     expect(new Set(imported.systems.map(({ sourceId }) => sourceId))).toEqual(new Set([alpha.id, beta.id]));
     expect(new Set((await target.listBusinessSystems()).map(({ id }) => id))).not.toEqual(new Set([alpha.id, beta.id]));
+    const [importedAlpha, importedBeta] = imported.systems;
+    expect(await target.listFactoryLinks()).toEqual([{ sourceSystemId: importedAlpha.id, targetSystemId: importedBeta.id }]);
+    const [importedRaw] = await target.listBusinessSystemArtifacts(importedAlpha.id);
+    const [importedFormatted] = await target.listBusinessSystemArtifacts(importedBeta.id);
+    expect(importedFormatted.lineage).toEqual([`artifact://${importedRaw.id}`]);
+    expect(await target.listBusinessConversions(importedBeta.id)).toMatchObject([{
+      inputs: [`artifact://${importedRaw.id}`], outputs: [`artifact://${importedFormatted.id}`],
+    }]);
     expect(await targetStorage.blob.exists(digest)).toBe(true);
+
+    const archiveDirectory = join(sourceRoot, "reviewed-bundle");
+    await writeBusinessBundleDirectory({ store: source, root: sourceRoot, blob: sourceStorage.blob, secret: sourceStorage.secret,
+      reviewArchive: async ({ inputDigest, resourceId, view }) => ({
+        inputDigest, decision: resourceId.startsWith("platform/records/") && (view as { id?: string }).id === raw.id ? "omit" : "include",
+      }),
+    }, [{ id: beta.id }, { id: alpha.id }], archiveDirectory);
+    const reviewedBundle = await readBusinessBundleDirectory(archiveDirectory);
+    expect(reviewedBundle.manifest.links).toEqual([selectedLink]);
+    expect(reviewedBundle.documents.map(document => document.records)).toEqual([[], []]);
+    expect(reviewedBundle.documents[0].conversions).toEqual([]);
+    expect(reviewedBundle.manifest.blobs).toEqual([]);
   } finally {
     await source.close();
     await target.close();
@@ -115,6 +144,44 @@ test("exports and imports multiple selected business systems as one ZIP bundle",
     await closeAsyncStorage(targetStorage);
     rmSync(sourceRoot, { recursive: true, force: true });
     rmSync(targetRoot, { recursive: true, force: true });
+  }
+});
+
+test("restores the selected Registry Line from the bundle with no access to its source directory", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-bundle-registry-line-"));
+  const sourceRoot = join(root, "source");
+  const targetRoot = join(root, "target");
+  const registry = join(root, "registry");
+  cpSync(join(import.meta.dir, "../../tests/fixtures/registry-m2"), registry, { recursive: true });
+  const sourceStorage = createAsyncStorageProviders({ root: sourceRoot, env: env(sourceRoot) });
+  const targetStorage = createAsyncStorageProviders({ root: targetRoot, env: env(targetRoot) });
+  const source = await openAsyncBusinessStore(sourceStorage);
+  const target = await openAsyncBusinessStore(targetStorage);
+  try {
+    const lineRef = "Line:note-every@1";
+    const system = await source.createBusinessSystem({ name: "Selected Line", metadata: {
+      kernel: { registry_root: registry, line: lineRef },
+    } });
+    const sourceContext = { store: source, root: sourceRoot, blob: sourceStorage.blob, secret: sourceStorage.secret };
+    const archive = await exportBusinessBundle(sourceContext, [{ id: lineRef, kind: "registry_line" }]);
+    expect(archive.manifest.systems).toMatchObject([{ kind: "registry_line", sourceId: lineRef }]);
+    expect(archive.manifest.blobs.length).toBeGreaterThan(0);
+    renameSync(registry, registry + "-detached");
+    const targetContext = { store: target, root: targetRoot, blob: targetStorage.blob, secret: targetStorage.secret };
+    const installed = await importBusinessBundle(targetContext, archive.archive);
+    const restored = await target.getBusinessSystem(installed.systems[0].id);
+    expect(restored?.id).not.toBe(system.id);
+    const kernel = await loadBusinessKernel(restored!);
+    expect(kernel?.line).toBe(lineRef);
+    expect(kernel?.stations.length).toBeGreaterThan(0);
+    expect(kernel?.machines.length).toBeGreaterThan(0);
+    expect(kernel?.registryRoot).toStartWith(join(targetRoot, "imported-registries"));
+  } finally {
+    await source.close();
+    await target.close();
+    await closeAsyncStorage(sourceStorage);
+    await closeAsyncStorage(targetStorage);
+    rmSync(root, { recursive: true, force: true });
   }
 });
 

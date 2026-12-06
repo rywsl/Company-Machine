@@ -15,6 +15,7 @@ const maxPdf = 16 * 1024 * 1024;
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const sha256 = (bytes: Uint8Array) => "sha256:" + createHash("sha256").update(bytes).digest("hex");
 const policy = "default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; base-uri 'none'; form-action 'none'";
+const archivePolicy = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'";
 
 type TextCheck = { selector?: string; text: string };
 export interface OperatorPrintReceipt {
@@ -25,7 +26,7 @@ export interface OperatorPrintReceipt {
   checks: readonly TextCheck[];
 }
 
-type PrintSettings = { clock: Clock; chromeRoot?: string; chromeExecutable?: string };
+type PrintSettings = { clock: Clock; chromeRoot?: string; chromeExecutable?: string; archive?: boolean };
 
 function parseChecks(value: unknown): TextCheck[] {
   if (value === undefined) return [];
@@ -180,7 +181,8 @@ async function printHtml(html: Buffer, checks: TextCheck[], settings: PrintSetti
     await send("Network.emulateNetworkConditions", { offline: true, latency: 0, downloadThroughput: 0, uploadThroughput: 0 });
     await send("Network.setBlockedURLs", { urls: ["http://*", "https://*", "ws://*", "wss://*", "ftp://*", "file://*"] });
     await send("Emulation.setEmulatedMedia", { media: "print" });
-    const document = '<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="' + policy + '">' + text;
+    const contentPolicy = settings.archive ? archivePolicy : policy;
+    const document = '<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="' + contentPolicy + '">' + text;
     const dataUrl = "data:text/html;base64," + Buffer.from(document).toString("base64");
     const navigation = await send<{ errorText?: string }>("Page.navigate", { url: dataUrl });
     if (navigation.errorText) throw new FactoryError("OPERATOR_PRINT_PAGE_FAILED", "Chrome 无法打开暂存的 HTML");

@@ -1,6 +1,6 @@
 import { restorePublications } from "./archive-publications";
 import { missingArchiveBindings, recordArchiveInstallation, type ArchiveInstallation } from "./archive-workflow";
-import { missingArchiveReviewResources } from "./archive-review";
+import { missingArchiveReviewResources, type ArchiveReviewContext } from "./archive-review";
 import { captureArchiveContinuity, restoreArchiveStates, restoreIngressReceipts } from "./archive-continuity";
 import { restoreMachineDevelopmentArchive, validateMachineDevelopmentArchive } from "./machine-development-archive";
 import { existsSync } from "node:fs";
@@ -10,11 +10,13 @@ import { businessConversionIdentity, type AsyncBusinessStore } from "./async-db"
 import type { AsyncStateDatabase } from "./state-database";
 import type { BlobProvider } from "./providers";
 import { businessPackageBlob, createBusinessPackage, publishBusinessDirectory, readBusinessPackage } from "./business-package";
-import { portableUnitMetadata, withoutRunGraphRelease } from "./business-portability";
+import { importedOperatorOutputReference, portableOperatorBinding, portableUnitMetadata, withoutRunGraphRelease } from "./business-portability";
+import { businessRunInputs } from "./business-run-parameters";
 import { projectCredentialName } from "./operator";
 import { AsyncRegistrySnapshots } from "./legacy/async-registry-snapshots";
 import { canonicalBytes, digestBytes } from "./legacy/foundation";
 import { readGovernedRegistry } from "./legacy/registry-config";
+import { businessKernelBinding } from "./business-kernel-bridge";
 import { verifyRegistryRunRoute } from "./registry-run-route";
 import { loadRegistryTree, readRegistryTree } from "./legacy/snapshot";
 import { DELIVERY_EVENT_TYPES } from "./delivery-webhooks";
@@ -45,13 +47,15 @@ function portableUrl(value: unknown): string | undefined {
 }
 
 export async function exportPortableRegistry(store: AsyncBusinessStore, systemId: string, root: string, blob: BlobProvider): Promise<Json | undefined> {
-  const kernel = object((await store.getBusinessSystem(systemId))?.metadata.kernel);
-  if (typeof kernel?.registry_root !== "string" || !isAbsolute(kernel.registry_root)) return undefined;
-  const registry = kernel.registry_root;
+  const system = await store.getBusinessSystem(systemId);
+  const kernel = system && businessKernelBinding(system);
+  if (!kernel) return undefined;
+  const { registryRoot: registry, line } = kernel;
   const governed = readGovernedRegistry(root)?.registry === registry;
   if (!governed) {
     const tree = await readRegistryTree(registry);
-    loadRegistryTree(tree);
+    const snapshot = loadRegistryTree(tree);
+    snapshot.spec(snapshot.key("Line", line));
     for (const [path, digest] of Object.entries(tree.entries)) {
       if (await blob.putFile(join(registry, ...path.split("/"))) !== digest) throw new Error("Registry file changed during export");
     }
@@ -62,6 +66,7 @@ export async function exportPortableRegistry(store: AsyncBusinessStore, systemId
   const active = await store.db.query<{ commit: string }>("SELECT \"commit\" FROM epoch_pointers WHERE name='active'").get();
   if (!active) throw new Error("governed Registry has no active epoch");
   const snapshot = await snapshots.capture(registry, active.commit);
+  snapshot.spec(snapshot.key("Line", line));
   const row = await store.db.query<{ files: string }>("SELECT files FROM async_registry_files WHERE epoch=?").get(snapshot.epoch);
   if (!row) throw new Error("governed Registry did not freeze its files");
   const files = Object.entries(JSON.parse(row.files) as Record<string, string>);
@@ -228,6 +233,7 @@ export async function exportAsyncBusinessSystem(
   fallbackGraph?: unknown,
   onSecret?: (value: string) => void,
   includeContinuity = false,
+  harnessAccess?: Pick<ArchiveReviewContext, "archiveHarnessProfiles" | "archiveHarnessSecretRef">,
 ): Promise<Json | undefined> {
   const system = await store.getBusinessSystem(businessSystemId);
   if (!system) return undefined;
@@ -239,6 +245,9 @@ export async function exportAsyncBusinessSystem(
     ...deliveries.flatMap(({ secret_ref: ref }) => typeof ref === "string" ? [ref] : []),
   ]);
   const secrets: string[] = [];
+  const units = await store.listBusinessUnits(businessSystemId);
+  const profiles = await (harnessAccess?.archiveHarnessProfiles?.() ?? store.listHarnessProfiles());
+  const bindings = units.map(unit => portableOperatorBinding(unit, profiles));
   const projectStates = await Promise.all(projects.map(async (project) => ({
     project, sources: await store.listProjectSources(project.id), requests: await store.listSecretRequests(project.id),
   })));
@@ -246,6 +255,11 @@ export async function exportAsyncBusinessSystem(
     ...projectStates.flatMap(({ requests }) => requests.filter(({ status }) => status === "available").map(({ vaultRef }) => vaultRef)),
     ...connectorRefs,
   ]);
+  const profileIds = new Set(bindings.flatMap(binding => binding?.profile.id ?? []));
+  for (const id of profileIds) {
+    const ref = await (harnessAccess?.archiveHarnessSecretRef?.(id) ?? store.getHarnessProfileSecretRef(id));
+    if (ref) refs.add(ref);
+  }
   for (const ref of refs) {
     const value = await readSecret(ref);
     if (value) { secrets.push(value); onSecret?.(value); }
@@ -266,7 +280,6 @@ export async function exportAsyncBusinessSystem(
         id: request.id, name: request.name, status: "requested", metadata: scrub(request.metadata, secrets),
       })),
   }));
-  const units = await store.listBusinessUnits(businessSystemId);
   const artifacts = await store.listBusinessSystemArtifacts(businessSystemId);
   const conversions = await store.listBusinessConversions(businessSystemId);
   const runs = [];
@@ -279,7 +292,10 @@ export async function exportAsyncBusinessSystem(
     ...(includeContinuity ? { continuity: await captureArchiveContinuity(store.db, businessSystemId, secrets) } : {}),
     graphMode: graph === undefined ? "default" : "explicit",
     graph: scrub(graph ?? fallbackGraph, secrets),
-    units: units.map((unit) => scrub(unit, secrets)),
+    units: units.map(({ profileId: _localProfileId, ...unit }, index) => scrub({
+      ...unit, model: bindings[index]?.model ?? unit.model,
+      harnessRuntime: bindings[index]?.definition.id ?? unit.harnessRuntime,
+    }, secrets)),
     projects: projectDocuments,
     records: artifacts.map((artifact) => ({ ...(object(scrub(artifact, secrets)) ?? {}), id: artifact.id, projectId: artifact.projectId, sourceId: artifact.sourceId })),
     conversions: conversions.map((conversion) => scrub(conversion, secrets)),
@@ -300,7 +316,8 @@ export async function exportAsyncBusinessSystem(
 export async function importAsyncBusinessSystem(
   store: AsyncBusinessStore,
   document: Json,
-  options: { blobSizes?: ReadonlyMap<string, number>; validateGraph?: (graph: unknown) => string | undefined; transaction?: AsyncStateDatabase; appendEvent?: boolean; registryRoot?: string; requireAcceptance?: boolean; archiveInstallation?: ArchiveInstallation } = {},
+  options: { blobSizes?: ReadonlyMap<string, number>; validateGraph?: (graph: unknown) => string | undefined; transaction?: AsyncStateDatabase; appendEvent?: boolean; registryRoot?: string; requireAcceptance?: boolean; archiveInstallation?: ArchiveInstallation;
+    reservedRecordIds?: ReadonlyMap<string, string>; upstreamRecordIds?: ReadonlyMap<string, string> } = {},
 ): Promise<{ id: string; name: string }> {
   validatePortableBusinessDocument(document, options.validateGraph);
   const source = object(document.system);
@@ -349,11 +366,20 @@ export async function importAsyncBusinessSystem(
     if (typeof unit.id === "string") unitIds.set(unit.id, id);
     return { unit, id };
   });
+  const historicalRefs = new Map<string, string>();
+  const duplicateRefs = new Set<string>();
   const recordRows = records.map((record) => {
-    const id = allocate(record.id);
+    const reservedId = typeof record.id === "string" ? options.reservedRecordIds?.get(record.id) : undefined;
+    const id = allocate(record.id, reservedId);
     if (typeof record.id === "string") recordIds.set(record.id, id);
-    return { record, id };
+    const historicalRef = importedOperatorOutputReference(record, id);
+    if (historicalRef && typeof record.ref === "string") {
+      if (historicalRefs.has(record.ref)) duplicateRefs.add(record.ref);
+      historicalRefs.set(record.ref, historicalRef);
+    }
+    return { record, id, historicalRef };
   });
+  for (const ref of duplicateRefs) historicalRefs.delete(ref);
   const conversionRows = conversions.map((conversion) => {
     const id = allocate(conversion.id);
     if (typeof conversion.id === "string") conversionIds.set(conversion.id, id);
@@ -366,6 +392,8 @@ export async function importAsyncBusinessSystem(
   }
   const now = store.timestamp();
   const sourceMetadata = object(source.metadata) ?? {};
+  const outputIds = historicalRefs.size ? new Map([...historicalRefs, ...ids]) : ids;
+  const lineageIds = options.upstreamRecordIds?.size ? new Map([...options.upstreamRecordIds, ...outputIds]) : outputIds;
   const reviewOmissions = options.archiveInstallation?.reviewOmissions ?? missingArchiveReviewResources(document);
   const graph = sourceGraph === undefined ? undefined : rewrite(sourceGraph, ids);
   if (graph !== undefined && options.validateGraph) {
@@ -376,14 +404,16 @@ export async function importAsyncBusinessSystem(
     const { graph: _oldGraph, graph_updated_by: _oldBy, imported_runs: _oldRuns, portability: _oldPortability,
       archiveReviewMissing: _oldReviewMissing, kernel, ...restMetadata } = sourceMetadata;
     const portableKernel = object(scrub(kernel, []));
+    const rewrittenKernel = object(rewrite(portableKernel, ids));
+    if (rewrittenKernel?.inputs !== undefined && lineageIds !== ids) rewrittenKernel.inputs = rewrite(portableKernel?.inputs, lineageIds);
     const registryRequired = Boolean(portableKernel && !options.registryRoot);
     const needsAcceptance = options.requireAcceptance || registryRequired || reviewOmissions.length > 0;
     await database.query("INSERT INTO business_systems(id,name,description,status,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?)")
       .run(systemId, source.name, typeof source.description === "string" ? source.description : null, source.status === "archived" ? "archived" : source.status === "disabled" ? "disabled" : "active", JSON.stringify({
         ...(rewrite(scrub(restMetadata, []), ids) as Json),
         ...(graph === undefined ? {} : { graph, graph_updated_by: "import" }),
-        ...(portableKernel && options.registryRoot ? { kernel: { ...(rewrite(portableKernel, ids) as Json), registry_root: options.registryRoot } } : {}),
-        ...(registryRequired ? { portable_registry_binding: rewrite(portableKernel, ids) } : {}),
+        ...(rewrittenKernel && options.registryRoot ? { kernel: { ...rewrittenKernel, registry_root: options.registryRoot } } : {}),
+        ...(registryRequired ? { portable_registry_binding: rewrittenKernel } : {}),
         ...(reviewOmissions.length ? { archiveReviewMissing: reviewOmissions } : {}),
         ...(needsAcceptance ? { portability: { state: "needs_acceptance" } } : {}),
         ...(runs.length ? { imported_runs: rewrite(runs.map(withoutRunGraphRelease), ids) } : {}),
@@ -415,7 +445,7 @@ export async function importAsyncBusinessSystem(
           typeof rewritten.machineRef === "string" ? rewritten.machineRef : null, unit.status === "archived" ? "archived" : "ready",
           JSON.stringify(portableUnitMetadata(unit.metadata, object(rewritten.metadata) ?? {})), now, now);
     }
-    for (const { record, id } of recordRows) {
+    for (const { record, id, historicalRef } of recordRows) {
       const projectId = typeof record.projectId === "string" ? projectIds.get(record.projectId) : undefined;
       if (!projectId || typeof record.kind !== "string") throw new Error("invalid business record project or kind");
       const oldSourceId = typeof record.sourceId === "string" ? record.sourceId : undefined;
@@ -423,10 +453,14 @@ export async function importAsyncBusinessSystem(
       if (oldSourceId && !source) throw new Error("invalid business record source reference");
       if (source && source.projectId !== projectId) throw new Error("record source belongs to another project");
       const rewritten = rewrite(record, ids) as Json;
+      if (lineageIds !== ids) for (const key of ["inputs", "outputs", "lineage"]) {
+        if (record[key] !== undefined) rewritten[key] = rewrite(record[key], lineageIds);
+      }
       const sourceId = source?.sourceId ?? (!oldSourceId ? legacySourceIds.get(projectId) : undefined);
-      const value = { ...rewritten, id, projectId, ...(sourceId ? { sourceId } : {}) };
+      const ref = historicalRef ?? String(rewritten.ref ?? `artifact://${id}`);
+      const value = { ...rewritten, ref, id, projectId, ...(sourceId ? { sourceId } : {}) };
       await database.query("INSERT INTO artifacts(id,project_id,source_id,kind,ref,metadata,created_at) VALUES (?,?,?,?,?,?,?)")
-        .run(id, projectId, sourceId ?? null, String(rewritten.kind ?? "artifact"), String(rewritten.ref ?? `artifact://${id}`), JSON.stringify(value), typeof record.createdAt === "string" ? record.createdAt : now);
+        .run(id, projectId, sourceId ?? null, String(rewritten.kind ?? "artifact"), ref, JSON.stringify(value), typeof record.createdAt === "string" ? record.createdAt : now);
       if (options.blobSizes) {
         const files = Array.isArray(rewritten.files) ? rewritten.files : [];
         for (const [position, file] of files.entries()) {
@@ -443,8 +477,8 @@ export async function importAsyncBusinessSystem(
     for (const { conversion, id } of conversionRows) {
       const rewritten = rewrite(conversion, ids) as Json;
       if (typeof rewritten.kind !== "string" || typeof rewritten.summary !== "string") throw new Error("invalid business conversion");
-      const inputs = JSON.stringify(rewritten.inputs ?? []);
-      const outputs = JSON.stringify(rewritten.outputs ?? []);
+      const inputs = JSON.stringify(lineageIds === ids ? rewritten.inputs ?? [] : rewrite(conversion.inputs ?? [], lineageIds));
+      const outputs = JSON.stringify(outputIds === ids ? rewritten.outputs ?? [] : rewrite(conversion.outputs ?? [], outputIds));
       await database.query("INSERT INTO business_conversions(id,business_system_id,kind,summary,status,inputs,outputs,identity_digest,producer,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
         .run(id, systemId, rewritten.kind, rewritten.summary, ["running", "completed", "failed"].includes(String(rewritten.status)) ? String(rewritten.status) : "planned", inputs, outputs,
           businessConversionIdentity(systemId, rewritten.kind, rewritten.summary, inputs, outputs), rewritten.producer ? JSON.stringify(rewritten.producer) : null, JSON.stringify(object(rewritten.metadata) ?? {}), now, now);
@@ -469,16 +503,17 @@ export async function createAsyncBusinessPackage(destination: string, document: 
 }
 
 /** Checks the buyer's resources before atomically making the installation runnable. */
-export type PackageAcceptanceBindings = { registry_root?: string; kernel_inputs?: Json; run_key?: string; inputs?: string[] };
+export type PackageAcceptanceBindings = { registry_root?: string; kernel_inputs?: Json; run_key?: string; inputs?: string[]; parameters?: Json };
 export type PackageAcceptanceValidation = { epoch?: string; admitted: number; kernel?: Json };
 export function packageAcceptanceBindings(value: unknown): PackageAcceptanceBindings | undefined {
   const bindings = object(value);
-  if (!bindings || Object.keys(bindings).some((key) => !["registry_root", "kernel_inputs", "run_key", "inputs"].includes(key))) return;
-  const { registry_root, kernel_inputs, run_key, inputs } = bindings;
+  if (!bindings || Object.keys(bindings).some((key) => !["registry_root", "kernel_inputs", "run_key", "inputs", "parameters"].includes(key))) return;
+  const { registry_root, kernel_inputs, run_key, inputs, parameters } = bindings;
   const validRef = (ref: unknown): ref is string => typeof ref === "string" && Boolean(ref.trim());
   if (registry_root !== undefined && (typeof registry_root !== "string" || registry_root.includes("\0") || !isAbsolute(registry_root))) return;
   if (run_key !== undefined && (typeof run_key !== "string" || !/^[a-z0-9][a-z0-9._-]{0,95}$/.test(run_key))) return;
   if (inputs !== undefined && (!Array.isArray(inputs) || !inputs.every(validRef))) return;
+  if (parameters !== undefined && !object(parameters)) return;
   if (kernel_inputs !== undefined && (!object(kernel_inputs) || Object.entries(kernel_inputs as Json)
     .some(([port, refs]) => !port.trim() || !(validRef(refs) || Array.isArray(refs) && refs.every(validRef))))) return;
   return bindings as PackageAcceptanceBindings;
@@ -527,11 +562,12 @@ export async function acceptAsyncBusinessSystem(
     if (request.status !== "available" || !await secrets.has(request.vaultRef)) missing.push(request.name);
   }
   if (missing.length) throw new Error("buyer resources must be configured: " + [...new Set(missing)].join(", "));
+  const materialInputs = [...new Set(bindings.inputs ?? [])];
+  const invalid = await store.invalidBusinessInputRefs(id, materialInputs);
+  if (invalid.length) throw new Error("package acceptance input is outside the buyer business system");
+  const inputs = businessRunInputs(metadata.graph, materialInputs, bindings.parameters);
   const { kernel: execution, epoch, admitted } = await validate({ ...system, metadata: buyerMetadata }, !previous);
   if (kernel && execution?.execution !== "legacy") throw new Error("bind executable buyer Registry inputs before accepting this business system");
-  const inputs = [...new Set(bindings.inputs ?? [])];
-  const invalid = await store.invalidBusinessInputRefs(id, inputs);
-  if (invalid.length) throw new Error("package acceptance input is outside the buyer business system");
   const { registry_route: _route, ...executionBinding } = execution ?? {};
   const context = digestBytes(canonicalBytes(JSON.parse(JSON.stringify({
     metadata: buyerMetadata, inputs, executionBinding, sources,

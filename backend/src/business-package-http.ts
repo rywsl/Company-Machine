@@ -8,6 +8,7 @@ import {
   importAsyncBusinessSystem, installPortableRegistry, packageAcceptanceBindings, validatePortableBusinessDocument, type PackageAcceptanceValidation,
 } from "./async-portability";
 import { businessPackageBlob, installPortableBlob, readBusinessPackage } from "./business-package";
+import { BusinessRunParameterError } from "./business-run-parameters";
 import { FactoryError } from "./legacy/errors";
 import type { BlobProvider, SecretProvider } from "./providers";
 import type { BusinessSystem } from "./models";
@@ -17,7 +18,7 @@ import { scopeArchiveLinks } from "./archive-continuity";
 import { prepareArchiveDocument, installWithArchiveResources, withArchiveCuts } from "./archive-workflow";
 import type { ArchiveReviewContext } from "./archive-review";
 
-type PackageOptions = Pick<ArchiveReviewContext, "env" | "reviewArchive" | "spawn" | "acpSpawn" | "prepareReviewProfile"> & {
+type PackageOptions = Pick<ArchiveReviewContext, "env" | "reviewArchive" | "spawn" | "acpSpawn" | "prepareReviewProfile" | "archiveHarnessProfiles" | "archiveHarnessSecretRef"> & {
   store: AsyncBusinessStore;
   root: string;
   blob: BlobProvider;
@@ -64,7 +65,7 @@ export async function exportBusinessPackageResponse(systemId: string, options: P
     const document = await withArchiveCuts([systemId], options, { includeSensitive }, async cuts => {
       const source = await options.store.transaction(tx => {
         const snapshot = new AsyncBusinessStore(tx, {clock: options.store.clock, uuid: options.store.uuid});
-        return exportAsyncBusinessSystem(snapshot, systemId, ref => options.secret.get(ref), undefined, value => secrets.push(value), true);
+        return exportAsyncBusinessSystem(snapshot, systemId, ref => options.secret.get(ref), undefined, value => secrets.push(value), true, options);
       });
       if (!source) return;
       const registry = await exportPortableRegistry(options.store, systemId, options.root, options.blob);
@@ -145,13 +146,14 @@ export async function acceptBusinessPackageRequest(systemId: string, request: Re
     const bytes = await readBounded(request, 64 * 1024);
     const raw: unknown = bytes.length ? JSON.parse(new TextDecoder().decode(bytes)) : {};
     const bindings = packageAcceptanceBindings(raw);
-    if (!bindings) return failure(400, "PACKAGE_BINDINGS_INVALID", "请检查买方 Registry、验收运行键和输入物料的格式");
+    if (!bindings) return failure(400, "PACKAGE_BINDINGS_INVALID", "请检查买方 Registry、验收运行键、输入物料和运行参数的格式");
     if (bindings.registry_root !== undefined && !options.allowRegistryOverride) return failure(403, "FORBIDDEN_ROLE", "只有管理员可以指定买方 Registry 路径");
     if (!await options.store.getBusinessSystem(systemId)) return missingSystem();
     const result = await acceptAsyncBusinessSystem(options.store, systemId, options.secret, options.validate, bindings);
     if (bindings.run_key && result.runStatus === "queued" && typeof result.runId === "string") options.dispatch(result.runId);
     return json(result, result.state === "needs_acceptance" && ["queued", "running"].includes(String(result.runStatus)) ? 202 : 200);
   } catch (error) {
+    if (error instanceof BusinessRunParameterError) return json(error.toJSON(), 400);
     if (error instanceof SyntaxError) return failure(400, "PACKAGE_BINDINGS_INVALID", "买方绑定须为有效的 JSON 对象");
     if (error instanceof FactoryError && error.code === "PACKAGE_TOO_LARGE") return failure(413, "PACKAGE_BINDINGS_INVALID", "买方绑定超出大小限制");
     const message = error instanceof Error ? error.message : "";

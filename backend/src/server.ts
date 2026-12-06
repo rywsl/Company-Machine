@@ -604,6 +604,14 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       env: { ...process.env, FACTORY_DB_PATH: databasePath(store.dbPath), MAO_SQLITE_DSN: "sqlite://" + databasePath(store.dbPath) },
       blob: storage.blob, secret: storage.secret, kms: storage.kms, runtime: "buildRunArgv" in runtime ? runtime as ContainerProvider : undefined,
       cwd: options.operator?.cwd, spawn: options.operator?.spawn, acpSpawn: options.operator?.acpSpawn,
+      archiveHarnessProfiles: async () => store.listHarnessProfiles().map(profile => ({
+        id: profile.id, role: profile.role, runtime: profile.runtime, model: profile.model, mode: profile.mode,
+        interface_type: profile.interfaceType, base_url: profile.baseUrl, execution_mode: profile.executionMode,
+        image: profile.image, image_origin: profile.imageOrigin, network: profile.network,
+        thinking_effort: profile.thinkingEffort, context: profile.contextTokens, max_turns: profile.maxTurns,
+        updated_at: profile.updatedAt, api_key_configured: Boolean(profile.secretRef),
+      })),
+      archiveHarnessSecretRef: async (id) => store.listHarnessProfiles().find(profile => profile.id === id)?.secretRef,
     }));
     return archiveApp.then((app) => app.fetch(request));
   };
@@ -1955,8 +1963,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       if (!upstreamRefs) return response(upstreamInputInvalid, 400);
       const rawRefs = parseRawInputRefs(body.raw_inputs);
       if (!rawRefs) return response(rawInputInvalid, 400);
-      const invalidInputs = store.invalidBusinessInputRefs(systemId, materialInputs);
-      if (invalidInputs.length) return response({ error: "business run inputs must belong to the current business system", detail: { refs: invalidInputs } }, 400);
+      const invalidInputs = store.invalidBusinessInputRefs(systemId, materialInputs, true);
+      if (invalidInputs.length) return response({ error: "运行需要当前业务系统中可用的完整物料", detail: { refs: invalidInputs } }, 400);
       const system = store.getBusinessSystem(systemId);
       if (!system) return response({ error: "business system was not found" }, 404);
       if (businessSystemDisabled(system)) return response({ code: "BUSINESS_SYSTEM_DISABLED", message: "生产单元已禁用，不能启动新的业务运行" }, 409);

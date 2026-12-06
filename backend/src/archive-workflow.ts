@@ -56,7 +56,7 @@ export async function prepareArchiveDocument(document: Json, context: Capture, o
   delete source.externalResources;
   const systemId = String((source.system as Json)?.id);
   const selection = { ...options, includeSensitive: archiveSelection(systemId, options.includeSensitive) };
-  if (selectedArchiveResource(selection.includeSensitive, "platform/continuity", systemId)) {
+  if (options.requireDefinitions || selectedArchiveResource(selection.includeSensitive, "platform/continuity", systemId)) {
     const development = new MachineDevelopment(context);
     const records = await development.list(systemId);
     const machineDevelopment = [];

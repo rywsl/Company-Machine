@@ -1,7 +1,8 @@
 import { localArchiveStates, restoreLocalArchiveStates } from "./archive-continuity";
 import type { SqliteStore } from "./db";
-import type { Artifact, BusinessConversion, BusinessSystem, ProjectSourceKind } from "./models";
+import type { Artifact, BusinessConversion, BusinessSystem, BusinessUnit, ProjectSourceKind } from "./models";
 import { projectCredentialName } from "./operator";
+import { resolveOperatorBinding } from "./operator-binding";
 import { LOCAL_PATH, REDACTED, sanitizePortableText, sensitiveKey } from "./portable-sanitizer";
 
 type Json = Record<string, unknown>;
@@ -11,6 +12,20 @@ const SCHEMA = "mao.business-system/1";
 
 function object(value: unknown): Json | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Json : undefined;
+}
+
+export function portableOperatorBinding<T extends { id: string; role: string; runtime: string; model?: string }>(
+  unit: BusinessUnit, profiles: readonly T[],
+) {
+  if (unit.kind !== "operator" || unit.metadata.operator_mode === "script") return;
+  const binding = resolveOperatorBinding(unit, profiles);
+  if (!("reason" in binding)) return binding;
+}
+
+/** Historical Operator outputs keep a distinct record identity even when review removed their files. */
+export function importedOperatorOutputReference(record: Json, id: string): string | undefined {
+  if (typeof object(record.producer)?.operator !== "string") return;
+  return `${record.recordType === "material" || record.record_type === "material" ? "material" : "artifact"}://${id}`;
 }
 
 /** Executable unit settings are literal values and can coincide with legacy unit IDs. */
@@ -125,12 +140,21 @@ export function exportBusinessSystem(
   if (!system) return undefined;
   const ownedProjects = store.listProjects(id);
   const units = store.listBusinessUnits(id);
+  const profiles = store.listHarnessProfiles();
+  const bindings = units.map(unit => portableOperatorBinding(unit, profiles));
   const records = store.listBusinessSystemArtifacts(id);
   const secrets = readSecret ? ownedProjects.flatMap((project) => project.secretRequests.flatMap((request) => {
     if (request.status !== "available") return [];
     const value = readSecret(request.vaultRef);
     return value ? [value] : [];
   })) : [];
+  if (readSecret) {
+    const profileRefs = new Set(bindings.flatMap(binding => binding?.profile.secretRef ?? []));
+    for (const ref of profileRefs) {
+      const value = readSecret(ref);
+      if (value) secrets.push(value);
+    }
+  }
   const knownIds = new Set([
     id, ...units.map((unit) => unit.id), ...records.map((record) => record.id),
     ...ownedProjects.flatMap((project) => [project.id, ...project.sources.map((source) => source.id)]),
@@ -161,9 +185,10 @@ export function exportBusinessSystem(
     exportedAt: store.timestamp(),
     system: { ...system, name: clean(system.name), description: clean(system.description), metadata: metadata(systemMetadata, clean) },
     graph: portable(system.metadata.graph ?? fallbackGraph(), clean),
-    units: units.map((unit) => ({
+    units: units.map(({ profileId: _localProfileId, ...unit }, index) => ({
       ...unit,
-      name: clean(unit.name), model: clean(unit.model), harnessRuntime: clean(unit.harnessRuntime),
+      name: clean(unit.name), model: clean(bindings[index]?.model ?? unit.model),
+      harnessRuntime: clean(bindings[index]?.definition.id ?? unit.harnessRuntime),
       machineRef: unit.machineRef === "local_folder" ? undefined : ref(unit.machineRef, clean),
       metadata: metadata(unit.metadata, clean),
     })),
@@ -192,14 +217,16 @@ export async function exportBusinessSystemAsync(
   const values = new Map<string, string>();
   const system = store.getBusinessSystem(id);
   if (!system) return undefined;
-  for (const project of store.listProjects(id)) {
-    for (const request of project.secretRequests) {
-      if (request.status !== "available") continue;
-      const value = await readSecret(request.vaultRef);
-      if (value) {
-        values.set(request.vaultRef, value);
-        onSecret?.(value);
-      }
+  const profiles = store.listHarnessProfiles();
+  const refs = new Set([
+    ...store.listProjects(id).flatMap(project => project.secretRequests.flatMap(request => request.status === "available" ? [request.vaultRef] : [])),
+    ...store.listBusinessUnits(id).flatMap(unit => portableOperatorBinding(unit, profiles)?.profile.secretRef ?? []),
+  ]);
+  for (const ref of refs) {
+    const value = await readSecret(ref);
+    if (value) {
+      values.set(ref, value);
+      onSecret?.(value);
     }
   }
   return exportBusinessSystem(store, id, fallbackGraph, (ref) => values.get(ref));

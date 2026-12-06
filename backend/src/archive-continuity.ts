@@ -1,5 +1,5 @@
 import { capturePublications } from "./archive-publications";
-import { factoryLinkProblem, type FactoryLink } from "./factory-links";
+import { factoryLinkProblem, parseFactoryLink, type FactoryLink } from "./factory-links";
 import { sanitizePortableValue } from "./portable-sanitizer";
 import type { AsyncStateDatabase, StateDatabase } from "./state-database";
 
@@ -81,21 +81,46 @@ export function scopeArchiveLinks(documents: readonly Json[]): void {
   }
 }
 
-export async function restoreArchiveLinks(db: AsyncStateDatabase, documents: readonly Json[], installed: readonly string[]) {
-  if (!documents.some(doc => (doc.continuity as Json | undefined)?.linkedSystems !== undefined)) return;
+export function validateArchiveLinks(value: unknown, memberIds: ReadonlySet<string>): FactoryLink[] {
+  if (!Array.isArray(value)) throw new Error("invalid archive links");
+  const links: FactoryLink[] = [];
+  const pairs = new Set<string>();
+  for (const item of value) {
+    const link = parseFactoryLink(item);
+    if (!link || !memberIds.has(link.sourceSystemId) || !memberIds.has(link.targetSystemId)) {
+      throw new Error("archive link target is outside the installation");
+    }
+    const pair = JSON.stringify([link.sourceSystemId, link.targetSystemId]);
+    if (pairs.has(pair)) throw new Error("invalid archive links");
+    if (factoryLinkProblem(link, links)) throw new Error("archive factory links contain a cycle");
+    pairs.add(pair);
+    links.push(link);
+  }
+  return links;
+}
+
+export function archiveMemberLinks(documents: readonly Json[], explicit?: unknown): FactoryLink[] {
+  if (Array.isArray(explicit) && !explicit.length) return [];
+  if (explicit === undefined && !documents.some(doc => (doc.continuity as Json | undefined)?.linkedSystems !== undefined)) return [];
+  const ids = documents.map(memberId);
+  const memberIds = new Set(ids);
+  if (memberIds.size !== ids.length) throw new Error("duplicate archive member");
+  if (explicit !== undefined) return validateArchiveLinks(explicit, memberIds);
+  const legacy = documents.flatMap((doc, index) => {
+    const targets = (doc.continuity as Json | undefined)?.linkedSystems ?? [];
+    if (!Array.isArray(targets)) throw new Error("invalid archive links");
+    return targets.map(targetSystemId => ({ sourceSystemId: ids[index], targetSystemId }));
+  });
+  return validateArchiveLinks(legacy, memberIds);
+}
+
+export async function restoreArchiveLinks(db: AsyncStateDatabase, documents: readonly Json[], installed: readonly string[], explicit?: readonly FactoryLink[]) {
+  const links = archiveMemberLinks(documents, explicit);
+  if (!links.length) return;
   const members = new Map(documents.map((doc,index) => [memberId(doc), installed[index]]));
   if (members.size !== documents.length || documents.length !== installed.length) throw new Error("duplicate or missing archive member");
-  const links: FactoryLink[] = [];
-  for (const [index, doc] of documents.entries()) {
-    const targets = (doc.continuity as Json | undefined)?.linkedSystems ?? [];
-    if (!Array.isArray(targets) || new Set(targets).size !== targets.length) throw new Error("invalid archive links");
-    for (const target of targets) {
-      const targetSystemId = members.get(target);
-      if (!targetSystemId) throw new Error("archive link target is outside the installation");
-      const link = {sourceSystemId: installed[index], targetSystemId};
-      if (factoryLinkProblem(link,links)) throw new Error("archive factory links contain a cycle");
-      links.push(link);
-      await db.query("INSERT INTO factory_links(source_system_id,target_system_id) VALUES (?,?)").run(link.sourceSystemId, targetSystemId);
-    }
+  for (const link of links) {
+    await db.query("INSERT INTO factory_links(source_system_id,target_system_id) VALUES (?,?)")
+      .run(members.get(link.sourceSystemId)!, members.get(link.targetSystemId)!);
   }
 }

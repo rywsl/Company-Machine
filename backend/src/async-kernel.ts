@@ -173,6 +173,7 @@ export class AsyncBusinessKernel {
       }
       let admitted = refs.length;
       for (const item of records) {
+        if (item.status === "partial") continue;
         if (refs.some((ref) => [item.id, item.ref, `material://${item.id}`, `artifact://${item.id}`, `record://${item.id}`].includes(ref))) continue;
         const type = typeof item.metadata.legacy_type === "string" ? item.metadata.legacy_type : item.kind;
         if (!/^[\w.-]+@\d+\.\d+$/.test(type)) continue;
@@ -666,6 +667,7 @@ export class AsyncBusinessKernel {
   }
 
   private async admitMaterial(snapshot: Snapshot, material: Artifact, expected: string) {
+    if (material.status === "partial") throw new FactoryError("RUN_INPUT_INVALID", "归档物料只保留部分文件，需要完整物料才能运行");
     const bindings = await this.options.store.artifactFileGrants([material.id]);
     const type = typeof material.metadata.legacy_type === "string" ? material.metadata.legacy_type : material.kind;
     const declared = /^[\w.-]+@\d+\.\d+$/.test(type) ? type : snapshot.docs[snapshot.typeKey(expected)]?.metadata?.version;
