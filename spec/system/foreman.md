@@ -31,6 +31,7 @@ Foreman 输入框的计划模式使用服务端全局开关，初始关闭。人
 
 - `PATCH /api/v1/foreman/plan-mode` 接受布尔字段 `enabled`。
 - `GET /api/v1/foreman/inbox/{id}/plan` 读取当前可访问轮次的计划。
+- ACP 撤回当前提案时，服务端保存递增的撤回版本，清除正文、步骤和审核请求，工作台移除计划卡片。撤回版本和被撤回版本的执行请求均返回 409。同轮再次提出计划时使用新的版本。已原子确认执行的计划保留执行记录。
 - `POST /api/v1/foreman/inbox/{id}/plan/execute` 接受整数 `version`。引导数据和事件流同步计划卡片及模式开关。
 
 ## 1. 目的与范围

@@ -553,8 +553,7 @@ export class AsyncForemanCoordinator {
           if (!await store.ownsForemanClaim(id, claimToken)) return "foreman-claim-lost";
           if (event.sessionId && event.sessionId !== officialSessionId) await recordOfficialSession(event.sessionId);
           if (event.type === "plan.update" && event.plan) {
-            if (event.plan.body !== undefined) await plan.observeBody(event.plan.body);
-            else await plan.observeEntries(event.plan.entries);
+            await plan.observeUpdate(event.plan);
           }
           if (event.type === "text.delta") {
             const delta = redactor.write(eventText(event));

@@ -4,10 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AcpSpawn } from "../src/acp";
 import { createAsyncApp } from "../src/async-server";
+import { foremanPlanMarkdown } from "../src/foreman-plan-markdown";
 import type { ForemanPlan } from "../src/foreman-plans";
 
 async function until<T>(check: () => Promise<T | undefined>): Promise<T> {
-  for (let i = 0; i < 150; i++) {
+  const deadline = performance.now() + 10_000;
+  while (performance.now() < deadline) {
     const result = await check();
     if (result !== undefined) return result;
     await new Promise((resolve) => setTimeout(resolve, 10));
@@ -28,14 +30,21 @@ async function conversion(mailbox: string, index: number, systemId: string) {
   return until(async () => existsSync(result) ? JSON.parse(await Bun.file(result).text()) : undefined);
 }
 
-test("async Foreman approves the ACP review in place and applies mailbox writes exactly once", async () => {
+for (const withdrawFirst of [false, true]) test(withdrawFirst
+  ? "async Foreman withdraws an ACP review while pending and approves its replacement in the same turn"
+  : "async Foreman approves the ACP review in place and applies mailbox writes exactly once", { timeout: 30_000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-foreman-plan-acp-"));
   const planBody = "# Verify the existing system\n\n1. Record the conversion.";
+  const withdrawnBody = "# Obsolete proposal";
+  const fencedExample = "~~~md\n<proposed_plan>\nLiteral example\n</proposed_plan>\n~~~";
   let systemId = "";
   let prompts = 0;
   let writes = 0;
   let rejected: unknown;
   let applied: unknown;
+  let withdraw!: () => void;
+  let proposeReplacement!: () => void;
+  const choices: string[] = [];
   const modeChanges: string[] = [];
   const acpSpawn: AcpSpawn = (_argv, { foremanMailbox }) => {
     const encoding = new TextEncoder();
@@ -50,6 +59,22 @@ test("async Foreman approves the ACP review in place and applies mailbox writes 
       ] },
     ];
     const update = (update: object) => send({ method: "session/update", params: { sessionId: "session", update } });
+    const requestReview = (id: number, planId: string, body: string) => {
+      update({ sessionUpdate: "plan_update", plan: { type: "markdown", planId, content: body } });
+      send({
+        id, method: "session/request_permission",
+        params: {
+          sessionId: "session",
+          toolCall: { kind: "switch_mode", toolCallId: "plan-review:" + planId, title: "Implement this plan?", rawInput: { plan: body } },
+          options: [{ optionId: "implement_plan", kind: "allow_once" }, { optionId: "revise_plan", kind: "reject_once" }],
+        },
+      });
+    };
+    withdraw = () => update({ sessionUpdate: "plan_removed", planId: "obsolete" });
+    proposeReplacement = () => {
+      requestReview(992, "replacement", planBody);
+      update({ sessionUpdate: "plan", entries: [{ content: "Record the conversion.", priority: "medium", status: "pending" }] });
+    };
     let promptId: unknown;
     return {
       stdout,
@@ -67,21 +92,22 @@ test("async Foreman approves the ACP review in place and applies mailbox writes 
             promptId = rpc.id;
             prompts++;
             rejected = await conversion(foremanMailbox!, 1, systemId);
-            update({ sessionUpdate: "plan_update", plan: { type: "markdown", content: planBody } });
-            send({
-              id: 991, method: "session/request_permission",
-              params: {
-                sessionId: "session",
-                toolCall: { kind: "switch_mode", toolCallId: "plan-review:fixture", title: "Implement this plan?", rawInput: { plan: planBody } },
-                options: [{ optionId: "implement_plan", kind: "allow_once" }, { optionId: "revise_plan", kind: "reject_once" }],
-              },
-            });
+            if (withdrawFirst) {
+              update({ sessionUpdate: "agent_message_chunk", content: { type: "text",
+                text: fencedExample + "\n\n<proposed_plan>\n" + withdrawnBody + "\n" } });
+              requestReview(991, "obsolete", withdrawnBody);
+            } else {
+              requestReview(991, "replacement", planBody);
+            }
           }
-          if (rpc.id === 991 && rpc.result?.outcome?.optionId === "implement_plan") {
+          const optionId = rpc.result?.outcome?.optionId;
+          if ((rpc.id === 991 || rpc.id === 992) && optionId) choices.push(optionId);
+          if (rpc.id === (withdrawFirst ? 992 : 991) && optionId === "implement_plan") {
             writes++;
             applied = await conversion(foremanMailbox!, 2, systemId);
             update({ sessionUpdate: "plan", entries: [{ content: "Record the conversion.", priority: "medium", status: "completed" }] });
-            update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Conversion recorded." } });
+            update({ sessionUpdate: "agent_message_chunk", content: { type: "text",
+              text: (withdrawFirst ? "</proposed_plan>\n\n" : "") + "Conversion recorded." } });
             send({ id: promptId, result: { stopReason: "end_turn" } });
           }
         },
@@ -101,10 +127,34 @@ test("async Foreman approves the ACP review in place and applies mailbox writes 
     expect(started.status).toBe(202);
     const { foremanTurn: { id } } = await started.json() as { foremanTurn: { id: string } };
     const path = "/api/async/foreman/inbox/" + id + "/plan";
-    const plan = await until(async () => {
+    const nativeReview = () => until(async () => {
       const result = await (await request(path)).json() as { plan: ForemanPlan | null };
       return result.plan?.nativeReview ? result.plan : undefined;
     });
+    let plan = await nativeReview();
+    if (withdrawFirst) {
+      expect(plan.body).toBe(withdrawnBody);
+      const oldVersion = plan.version;
+      withdraw();
+      const withdrawn = await until(async () => {
+        const current = await store.getForemanPlan(id);
+        return current?.status === "withdrawn" ? current : undefined;
+      });
+      expect(withdrawn).toMatchObject({ body: "", entries: [], nativeReview: false });
+      expect(withdrawn.version).toBeGreaterThan(oldVersion);
+      await until(async () => choices[0]);
+      expect(choices).toEqual(["revise_plan"]);
+      expect((await request(path + "/execute", "POST", { version: oldVersion })).status).toBe(409);
+      expect(await store.listBusinessConversions(systemId)).toHaveLength(0);
+      proposeReplacement();
+      plan = await nativeReview();
+      expect(plan.version).toBeGreaterThan(withdrawn.version);
+      await until(async () => {
+        const current = await store.getForemanPlan(id);
+        return current?.entries[0]?.status === "pending" ? current : undefined;
+      });
+      expect((await store.getForemanPlan(id))?.nativeReview).toBe(true);
+    }
     expect(plan).toMatchObject({ status: "ready", body: planBody, nativeReview: true });
     expect(rejected).toMatchObject({ ok: false, error: { code: "FOREMAN_PLAN_READ_ONLY" } });
     expect((await store.listBusinessConversions(systemId)).length).toBe(0);
@@ -117,12 +167,21 @@ test("async Foreman approves the ACP review in place and applies mailbox writes 
     expect(modeChanges).toEqual(["plan"]);
     expect(prompts).toBe(1);
     expect(writes).toBe(1);
+    expect(choices).toEqual(withdrawFirst ? ["revise_plan", "implement_plan"] : ["implement_plan"]);
     expect(applied).toMatchObject({ ok: true });
     expect(await store.listBusinessConversions(systemId)).toHaveLength(1);
     expect(await store.getForemanPlanMode()).toBe(false);
     expect(await store.getForemanPlan(id)).toMatchObject({
       body: planBody, status: "executing", nativeReview: false, entries: [{ status: "completed" }],
     });
+    if (withdrawFirst) {
+      const replies = (await store.listTalkMessages()).filter(item => item.role === "foreman").map(item => item.body);
+      expect(replies).toHaveLength(1);
+      const reply = foremanPlanMarkdown(replies[0]);
+      expect(reply.prose.trim()).toMatch(/^~~~md\n<proposed_plan>\nLiteral example\n<\/proposed_plan>\n~~~\n+Conversion recorded\.$/);
+      expect(reply.proposals.map(({ body, complete }) => ({ body, complete }))).toEqual([{ body: planBody, complete: true }]);
+      expect(replies[0]).not.toContain(withdrawnBody);
+    }
   } finally {
     await app.shutdown();
     rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });

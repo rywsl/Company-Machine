@@ -167,7 +167,7 @@ export interface HarnessEvent {
   type: "session.started" | "text.delta" | "plan.update" | "record" | "secret.request" | "operator.signal" | "tool.started" | "tool.finished" | "session.finished" | "session.failed" | "raw";
   sessionId?: string;
   text?: string;
-  plan?: { entries: HarnessPlanEntry[]; body?: string };
+  plan?: { entries: HarnessPlanEntry[]; body?: string; removed?: boolean; planId?: string };
   metadata?: Record<string, unknown>;
   /** Original decoded event for transports that expose events beyond MAO's projection. */
   raw?: Record<string, unknown>;

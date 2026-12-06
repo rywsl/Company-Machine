@@ -3611,7 +3611,7 @@ export class SqliteStore {
       const row = this.db.query<ForemanPlanRow>("SELECT * FROM foreman_plans WHERE id=?").get(inboxId);
       if (!owner || !row) return { code: 404 as const };
       const plan = projectForemanPlan(row);
-      if (version !== plan.version || plan.status === "draft") return { code: 409 as const };
+      if (version !== plan.version || (plan.status !== "ready" && plan.status !== "executing")) return { code: 409 as const };
       const replay = plan.status === "executing";
       const live = Boolean(row.review_token && row.review_token === owner.claim_token && owner.status === "claimed");
       if (replay && (!row.review_token || live || owner.status === "cancelled")) {

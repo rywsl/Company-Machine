@@ -243,7 +243,10 @@ function decodeAcpEvent(message: Record<string, unknown>): HarnessEvent | null {
       const body = plan?.type === "markdown" && typeof plan.content === "string" ? plan.content : undefined;
       const entries = discriminator === "plan_removed" || body !== undefined ? [] : acpPlanEntries(plan?.entries ?? update?.entries);
       if (!entries) return null;
-      return { type: "plan.update", sessionId: typeof params.sessionId === "string" ? params.sessionId : undefined, plan: { entries, body } };
+      return { type: "plan.update", sessionId: typeof params.sessionId === "string" ? params.sessionId : undefined, plan: {
+        entries, body, planId: typeof (plan?.planId ?? update?.planId) === "string" ? String(plan?.planId ?? update?.planId) : undefined,
+        removed: discriminator === "plan_removed",
+      } };
     } else if (discriminator === "tool_call" || discriminator === "tool_call_update") {
       if (update?.status === "completed" || update?.status === "failed") eventType = "tool.finished";
       else if (discriminator === "tool_call" || update?.status === "in_progress") eventType = "tool.started";
@@ -364,6 +367,7 @@ class AcpSession implements HarnessSession {
   private readonly receivedConfiguration = new Map<string, Record<string, unknown>>();
   private readonly lifetime = new AbortController();
   private reviewPlan?: HarnessSessionRequest["onForemanPlanReview"];
+  private reviewError?: Error;
   private previousMode?: string;
   private promptStarted = false;
 
@@ -602,6 +606,7 @@ class AcpSession implements HarnessSession {
   private async readMessage(): Promise<Record<string, unknown> | undefined> {
     while (!this.closed) {
       const line = await this.readLine();
+      if (this.reviewError) throw this.reviewError;
       if (line === undefined || this.closed) return undefined;
       if (!line.trim()) continue;
       const message = decodeLine(line);
@@ -610,12 +615,17 @@ class AcpSession implements HarnessSession {
         const review = this.promptStarted ? this.foremanPlanPermission(message) : undefined;
         if (review && this.reviewPlan) {
           const callback = this.reviewPlan;
-          this.reviewPlan = undefined;
-          const decision = await waitForHarness(callback(review.body), this.lifetime.signal);
-          if (this.closed) return;
-          const optionId = decision === "execute" ? review.approve : review.revise;
-          const outcome = optionId ? { outcome: "selected", optionId } : { outcome: "cancelled" };
-          await this.write({ jsonrpc: "2.0", id: message.id, result: { outcome } });
+          // A waiting permission request must still allow the adapter to withdraw its proposal.
+          void waitForHarness(callback(review.body), this.lifetime.signal).then(async decision => {
+            if (this.closed) return;
+            const optionId = decision === "execute" ? review.approve : review.revise;
+            const outcome = optionId ? { outcome: "selected", optionId } : { outcome: "cancelled" };
+            await this.write({ jsonrpc: "2.0", id: message.id, result: { outcome } });
+          }).catch(error => {
+            if (this.closed) return;
+            this.reviewError = error instanceof Error ? error : new Error("ACP plan review failed");
+            void this.reader.cancel().catch(() => {});
+          });
           continue;
         }
         const permitted = this.allowWorkerPermission(message);
