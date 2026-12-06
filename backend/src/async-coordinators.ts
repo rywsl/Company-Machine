@@ -885,6 +885,8 @@ export class AsyncOperatorCoordinator {
       const { model, explicitModel } = operatorModelSelection(unit, profile);
       if (!model) throw new Error("operator-model-invalid");
       delegation = await prepareOperatorCredentialDelegation(profile.id, model, profile.base_url ?? "", Boolean(profile.image), {
+        observe: async state => { await store.appendEvent("operator.credential.checked", { runId: claimed.runId, unitRunId: claimed.id,
+          attempt: claimed.attempt, selectedProfileId: profile.id, credentialGrant: state }); },
         record: async (id) => (await store.getPlatformRecord(operatorCredentialKey(id)))?.value,
         unit: () => store.getBusinessUnit(unit.id), profiles: () => store.listHarnessProfiles(),
         secret: async (grant) => {

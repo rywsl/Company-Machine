@@ -663,6 +663,8 @@ export class OperatorCoordinator {
       const resources = ownProject ? this.options.store.unitSecretRequests(unitRun.id) : [];
       const credentialName = harnessCredentialVariable(definition);
       delegation = await prepareOperatorCredentialDelegation(profile.id, model, profile.baseUrl, Boolean(profile.image), {
+        observe: state => { this.options.events.publish("operator.credential.checked", { runId, unitRunId,
+          attempt: unitRun.attempt, selectedProfileId: profile.id, credentialGrant: state }); },
         record: async (id) => this.options.store.getPlatformRecord(operatorCredentialKey(id))?.value,
         unit: async () => this.options.store.getBusinessUnit(unit.id), profiles: async () => this.options.store.listHarnessProfiles(),
         secret: async (grant) => {

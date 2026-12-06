@@ -61,6 +61,7 @@ import { foremanActionContext } from "./foreman-action-context";
 import { foremanMailboxBindingScope, foremanMailboxPermissionGrantScope, foremanMailboxPermissionResponseInbox, foremanMailboxResourceScope, foremanMailboxRunSystems, foremanPermissionGrantSignalQuery, foremanPermissionGrantUnitRunQuery, permissionGrantTargetMatches } from "./foreman-mailbox";
 import { foremanMailboxHarnessConfigurer, foremanMailboxRunVerification } from "./foreman-mailbox";
 import { operatorFaultSource, operatorFaultVerificationUnavailable } from "./operator-faults";
+import { publicFaultExternalWait } from "./operator-faults";
 import { businessResourceRoutes, isBusinessCredentialName, recoverBusinessResourceWaits } from "./business-resource-grants";
 import { foremanUnavailableGraceSeconds, redactHumanActionText, validateHumanActionAnswer } from "./human-action-cards";
 import { runProjectSecretValidator } from "./secret-validator";
@@ -2904,6 +2905,15 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         return response({ id: run.id, status: run.status, trigger: run.trigger, units: units.map(({ id, unitId, status, error, attempt }) => ({
           id, unitId, status, error, attempt, wait: byUnit.get(id), dispatchHistory: evidence.get(id) ?? [],
         })) });
+      }
+      const faultExternalWait = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/runs\/([^/]+)\/fault-wait$/);
+      if (faultExternalWait && method === "POST") {
+        const source = foremanMailboxRunVerification(request);
+        const [systemId, runId] = faultExternalWait.slice(1).map(id);
+        const wait = source?.runId === runId && mailboxTransaction?.inboxId === source.inboxId
+          ? await business.waitForExternalFault(systemId, source, await body()) : undefined;
+        if (!wait) return response({ code: operatorFaultVerificationUnavailable, message: "当前厂长轮次无法登记这个外部等待" }, 409);
+        return response({ status: "waiting_external", wait: publicFaultExternalWait(wait) }, 202);
       }
       const faultRetry = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/runs\/([^/]+)\/fault-retry$/);
       if (faultRetry && method === "POST") {

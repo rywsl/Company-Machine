@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { runMrlConformance } from "./mrl-conformance";
+import { prepareAcceptanceGitFixture } from "./acceptance-git-fixture";
 import { acceptanceProblems, acceptanceRoots, activePolicyProblems, inspectSpecifications, parseAcceptanceReport } from "./spec-consistency";
 import { listFiles } from "../backend/mrl/factory/paths";
 
@@ -63,7 +64,7 @@ function splitAcceptanceFiles(files: string[], count: number): string[][] {
   return shards.filter((shard) => shard.length > 0);
 }
 
-async function runAcceptanceShard(files: string[], report: string, json: boolean, index: number): Promise<number> {
+async function runAcceptanceShard(files: string[], report: string, json: boolean, index: number, env: NodeJS.ProcessEnv): Promise<number> {
   const args = [
     process.execPath,
     "test",
@@ -74,6 +75,7 @@ async function runAcceptanceShard(files: string[], report: string, json: boolean
   const quiet = json;
   const child = Bun.spawn(args, {
     cwd: root,
+    env,
     stdout: quiet ? "pipe" : "inherit",
     stderr: quiet ? "pipe" : "inherit",
   });
@@ -91,10 +93,11 @@ async function runAcceptanceShard(files: string[], report: string, json: boolean
 async function acceptance(spec: ReturnType<typeof inspectSpecifications>, json: boolean) {
   const directory = mkdtempSync(join(tmpdir(), "mao-acceptance-"));
   try {
+    const env = prepareAcceptanceGitFixture(directory);
     const files = acceptanceFiles(root);
     const shards = splitAcceptanceFiles(files, workerCount());
     const reports = shards.map((_, index) => join(directory, `bun-${index + 1}.junit.xml`));
-    const shardResults = await Promise.allSettled(shards.map((shard, index) => runAcceptanceShard(shard, reports[index], json, index)));
+    const shardResults = await Promise.allSettled(shards.map((shard, index) => runAcceptanceShard(shard, reports[index], json, index, env)));
     const shardFailure = shardResults.find((result): result is PromiseRejectedResult => result.status === "rejected");
     if (shardFailure) throw shardFailure.reason;
     const cases = reports.flatMap((report) => parseAcceptanceReport(root, readFileSync(report, "utf8")));

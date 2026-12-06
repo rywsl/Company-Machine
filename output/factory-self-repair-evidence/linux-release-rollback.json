@@ -1,0 +1,24 @@
+{
+  "initial": "4a1c25d6146e7abb6da5cebc9db13925d8cb6f78",
+  "candidate": "12ba29e4ffa1d84cfccc85314adcc5708580e0d8",
+  "broken": "7705faf8a4cf3d40007ef29e12f676a5267b5d37",
+  "deployed": "12ba29e4ffa1d84cfccc85314adcc5708580e0d8",
+  "rolledBackTo": "12ba29e4ffa1d84cfccc85314adcc5708580e0d8",
+  "readiness": 200,
+  "representativeRun": "completed",
+  "state": {
+    "active": "12ba29e4ffa1d84cfccc85314adcc5708580e0d8",
+    "previous": "12ba29e4ffa1d84cfccc85314adcc5708580e0d8",
+    "pending": null,
+    "phase": "rolled_back",
+    "signedVersionFloor": 0,
+    "resource": "local",
+    "foremanAllowed": false,
+    "lastRequest": {
+      "id": "actual-mao-broken",
+      "candidate": "7705faf8a4cf3d40007ef29e12f676a5267b5d37",
+      "phase": "rolled_back",
+      "detail": null
+    }
+  }
+}

@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A Year of Bright Work</title>
+<style>
+* { box-sizing: border-box }
+body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 20px; background: #e5ebe7; color: #183c36 }
+.card { container-type: inline-size; width: min(100%, 540px); box-shadow: 0 16px 45px #183c3629; }
+.sheet { position: relative; aspect-ratio: 360 / 468; background: #fff8e9; overflow: hidden }
+.band { position: absolute; inset: 0 0 auto; height: 33.3333%; background: #23584d }
+.star { position: absolute; background: #f4c36b; transform: translate(-50%, -50%); clip-path: polygon(50% 0, 62% 38%, 100% 50%, 62% 62%, 50% 100%, 38% 62%, 0 50%, 38% 38%) }
+.rule { position: absolute; left: 6.6667%; right: 6.6667%; bottom: 4.4872%; height: 1px; background: #cfac71 }
+h1, p { position: absolute; left: 6.6667%; right: 6.6667%; text-align: center; margin: 0 }
+h1 { top: 37.3%; font: bold 8.8889cqw / 11.1111cqw "Times New Roman", serif }
+.to { top: 49.1%; font: italic 4.4444cqw / 5.5556cqw "Times New Roman", serif }
+.message { top: 56.25%; font: 3.6111cqw / 5.8333cqw Arial, sans-serif }
+.message span { display: block }
+@page { size: 5in 6.5in; margin: 0 }
+@media print {
+  body { display: block; min-height: 0; padding: 0; background: white }
+  .card { width: 5in; box-shadow: none }
+  .sheet { print-color-adjust: exact; -webkit-print-color-adjust: exact }
+}
+</style>
+</head>
+<body>
+<main class="card"><article class="sheet">
+<div class="band" aria-hidden="true">
+<i class="star" style="left:50%;top:62.179487179487175%;width:5.555555555555555cqw;height:5.555555555555555cqw"></i>
+<i class="star" style="left:40%;top:48.717948717948715%;width:2.7777777777777777cqw;height:2.7777777777777777cqw"></i>
+<i class="star" style="left:58.888888888888886%;top:44.230769230769226%;width:3.888888888888889cqw;height:3.888888888888889cqw"></i>
+<i class="star" style="left:59.72222222222222%;top:71.7948717948718%;width:2.2222222222222223cqw;height:2.2222222222222223cqw"></i>
+<i class="star" style="left:42.77777777777778%;top:75%;width:2.2222222222222223cqw;height:2.2222222222222223cqw"></i>
+<i class="star" style="left:50%;top:33.97435897435897%;width:2.2222222222222223cqw;height:2.2222222222222223cqw"></i>
+<i class="star" style="left:65%;top:56.41025641025641%;width:1.6666666666666665cqw;height:1.6666666666666665cqw"></i>
+<i class="star" style="left:35%;top:66.02564102564102%;width:1.6666666666666665cqw;height:1.6666666666666665cqw"></i>
+</div>
+<h1>A Year of Bright Work</h1>
+<p class="to">Dear Lin Xiaoman,</p>
+<p class="message"><span>Happy first work anniversary! Thank you for the care</span>
+<span>you bring to the small things and the curiosity you</span>
+<span>bring to the big ones. It has been a joy to see your</span>
+<span>ideas take shape and make room for others to shine.</span>
+<span>Here’s to another year of good questions, shared</span>
+<span>discoveries, and plenty of moments worth celebrating.</span></p>
+<div class="rule" aria-hidden="true"></div>
+</article></main>
+</body>
+</html>

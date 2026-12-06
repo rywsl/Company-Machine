@@ -2,6 +2,7 @@ import { sanitizePortableText } from "./portable-sanitizer";
 import { validateOperatorSandboxGrant, type OperatorSandboxGrant } from "./runtime-revisions";
 import { buildInClause } from "./sql";
 import type { AsyncStateDatabase, StateDatabase } from "./state-database";
+import { publicFaultExternalWait, type FaultExternalWait } from "./operator-faults";
 
 type ForemanActionScope = {
   systemId?: string;
@@ -162,6 +163,7 @@ function projectWait(row: WaitRow, credential?: string) {
       status: row.action_status ?? row.signal_status, summary: text(row.summary ?? row.signal_summary),
       resource: text(row.required_resource ?? payload.requiredResource),
       detail: text(row.detail ?? payload.detail),
+      externalWait: publicFaultExternalWait(payload.externalWait as FaultExternalWait | undefined),
       requestedAction: text(row.requested_action ?? payload.requestedAction),
       ...(permissionRequest ? { permissionRequest } : {}),
       signalStatus: row.signal_status ?? undefined,

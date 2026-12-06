@@ -4,10 +4,76 @@ import { SqliteStore } from "../src/db";
 import { AsyncProviderStateDatabase } from "../src/state-database";
 import { BunSqliteStateProvider } from "../src/storage-bun-sql";
 import type { OperatorBindingFailure } from "../src/operator-binding";
+import { FakeClock } from "../src/legacy/foundation";
+import { foremanActionContext } from "../src/foreman-action-context";
 
 const mismatch: OperatorBindingFailure = {
   reason: "operator-harness-mismatch", requiredRuntime: "codex", configuredRuntimes: ["kimi-code"],
 };
+
+for (const mode of ["sync", "async"] as const) {
+  test(`${mode} external fault waits follow their deadline or changed evidence and cancel without waking`, { timeout: 15_000 }, async () => {
+    const clock = new FakeClock();
+    const database = mode === "async" ? AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" })) : undefined;
+    const sync = mode === "sync" ? new SqliteStore(":memory:", ":memory:", { clock }) : undefined;
+    const store = sync ?? await AsyncBusinessStore.open(database!, { clock });
+    const asyncStore = sync ? undefined : store as AsyncBusinessStore;
+    try {
+      const system = await store.createBusinessSystem({ name: "External wait fixture" });
+      const unit = await store.createBusinessUnit({ id: "external-operator", businessSystemId: system.id, kind: "operator", name: "Operator",
+        harnessRuntime: "codex", status: "ready", metadata: {} });
+      const prepare = async () => {
+        const run = sync ? sync.createBusinessRun(system.id)! : await asyncStore!.createBusinessRun({ businessSystemId: system.id });
+        const [unitRun] = await store.listUnitRuns(run.id);
+        let inboxId: string;
+        if (sync) inboxId = sync.blockOperatorBinding(unitRun, unit, mismatch)!.envelope.id;
+        else {
+          await asyncStore!.completeUnitRun(unitRun.id, "waiting_resources", [], mismatch, undefined, [], unitRun.attempt);
+          inboxId = String((await asyncStore!.listOperatorSignals(system.id)).find(signal => signal.unitRunId === unitRun.id)?.foremanInboxId);
+        }
+        return { runId: run.id, unitRunId: unitRun.id, attempt: unitRun.attempt, inboxId };
+      };
+      const finish = async (inboxId: string) => {
+        if (sync) sync.finishForemanTurn(inboxId, { businessStatus: "no_change", claimToken: "active" });
+        else await asyncStore!.replyForemanMessage(inboxId, "Provider team is rotating credentials", {}, "active", "no_change");
+        await store.db.query("UPDATE foreman_outbox SET completed_at=? WHERE id=?").run("2000-01-01T00:00:00.000Z", inboxId);
+      };
+      const initial = await prepare();
+      const wakeOnEvidenceChange = mode === "async";
+      const wait = { responsible: "Provider team", dependency: "Credential rotation", wakeAt: "2026-01-01T00:00:10.000Z", wakeOnEvidenceChange };
+      expect(await store.waitForExternalFault(system.id, initial, wait)).toBeUndefined();
+      expect(await store.claimForemanMessage(initial.inboxId, "active")).toBeDefined();
+      expect(await store.waitForExternalFault(system.id, { ...initial, attempt: initial.attempt + 1 }, wait)).toBeUndefined();
+      expect(await store.waitForExternalFault(system.id, initial, wait)).toBeDefined();
+      expect(await store.waitForExternalFault(system.id, initial, wait)).toBeDefined();
+      const actions = async () => sync ? foremanActionContext(sync.db, { systemId: system.id, runId: initial.runId })
+        : await foremanActionContext(database!, { systemId: system.id, runId: initial.runId });
+      expect(await actions()).toMatchObject([{ actions: [{ externalWait: wait }] }]);
+      await finish(initial.inboxId);
+      await store.recoverOperatorFaults();
+      expect(await store.listQueuedForemanMessageIds()).toEqual([]);
+      if (mode === "sync") clock.advance(10);
+      else await asyncStore!.saveHarnessProfile({ role: "operator", runtime: "codex", model: "rotated" });
+      await store.recoverOperatorFaults();
+      await store.recoverOperatorFaults();
+      const queued = await store.listQueuedForemanMessageIds();
+      expect(queued).toHaveLength(1);
+      expect(queued[0]).not.toBe(initial.inboxId);
+      expect(await actions()).toMatchObject([{ actions: [{ externalWait: { ...wait, wakeReason: mode === "sync" ? "deadline" : "evidence_changed" } }] }]);
+      const cancelled = await prepare();
+      expect(await store.claimForemanMessage(cancelled.inboxId, "active")).toBeDefined();
+      expect(await store.waitForExternalFault(system.id, cancelled, { ...wait, wakeAt: "2026-01-01T00:00:30.000Z" })).toBeDefined();
+      await finish(cancelled.inboxId);
+      await store.cancelBusinessRun(cancelled.runId);
+      clock.advance(45);
+      await store.recoverOperatorFaults();
+      expect(await store.listQueuedForemanMessageIds()).toEqual(queued);
+    } finally {
+      if (sync) sync.close();
+      else await database!.close();
+    }
+  });
+}
 
 test("sync binding faults wake once per attempt, repair a missing message and close on accepted original outputs", () => {
   const store = new SqliteStore(":memory:", ":memory:");

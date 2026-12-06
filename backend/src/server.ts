@@ -42,6 +42,7 @@ import { foremanActionContext } from "./foreman-action-context";
 import { foremanMailboxBindingScope, foremanMailboxPermissionGrantScope, foremanMailboxPermissionResponseInbox, foremanMailboxResourceScope, foremanMailboxRunSystems, foremanPermissionGrantSignalQuery, foremanPermissionGrantUnitRunQuery, permissionGrantTargetMatches } from "./foreman-mailbox";
 import { foremanMailboxHarnessConfigurer, foremanMailboxRunVerification } from "./foreman-mailbox";
 import { operatorFaultVerificationUnavailable } from "./operator-faults";
+import { publicFaultExternalWait } from "./operator-faults";
 import { businessResourceRoutes, recoverBusinessResourceWaits } from "./business-resource-grants";
 import { factoryTargetUnavailable, type FactoryRunContinuation } from "./factory-run";
 import { prepareProjectSources, type PrepareProjectSources } from "./project-source-mounts";
@@ -1993,6 +1994,15 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       return response({ id: run.id, status: run.status, trigger: run.trigger, units: units.map(({ id, unitId, status, error, attempt }) => ({
           id, unitId, status, error, attempt, wait: byUnit.get(id), dispatchHistory: evidence.get(id) ?? [],
         })) });
+    }
+    const faultExternalWait = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/runs\/([^/]+)\/fault-wait$/);
+    if (faultExternalWait && request.method === "POST") {
+      const source = foremanMailboxRunVerification(request);
+      const [systemId, runId] = faultExternalWait.slice(1).map(decodeURIComponent);
+      const result = source?.runId === runId ? store.waitForExternalFault(systemId, source, await readJson(request)) : undefined;
+      if (!result) return response({ code: operatorFaultVerificationUnavailable, message: "当前厂长轮次无法登记这个外部等待" }, 409);
+      for (const event of result.events) events.notifyCommitted(event);
+      return response({ status: "waiting_external", wait: publicFaultExternalWait(result.wait) }, 202);
     }
     const faultRetry = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/runs\/([^/]+)\/fault-retry$/);
     if (faultRetry && request.method === "POST") {

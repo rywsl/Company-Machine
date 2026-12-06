@@ -151,6 +151,8 @@ export interface BusinessRunWaitAction {
   requestedAction?: string;
   foremanStatus?: string;
   foremanReason?: string;
+  externalWait?: { responsible: string; dependency: string; wakeAt: string; wakeOnEvidenceChange: boolean;
+    registeredAt: string; wokenAt?: string; wakeReason?: "deadline" | "evidence_changed" };
   receipt?: { outcome: string; reason?: string; decision?: string; nextStep?: string };
 }
 
@@ -162,7 +164,7 @@ export interface BusinessRunWait {
 
 export interface BusinessRunDiagnosis {
   units: Array<{ id: string; wait?: BusinessRunWait; dispatchHistory?: Array<{ seq?: number; type: string; status?: string; phase?: string;
-    attempt?: number | null; requestedRuntime?: string; selectedProfileId?: string | null; effectiveModel?: string; reason?: string; officialSessionId?: string }> }>;
+    attempt?: number | null; requestedRuntime?: string; selectedProfileId?: string | null; effectiveModel?: string; reason?: string; officialSessionId?: string; credentialGrant?: string }> }>;
 }
 
 export interface StreamEvent {
