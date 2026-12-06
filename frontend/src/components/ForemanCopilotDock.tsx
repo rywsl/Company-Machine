@@ -17,6 +17,7 @@ import { MentionPicker } from "./MentionPicker";
 import { ApiError, getForemanTimeline } from "../api";
 import { t } from "../i18n";
 import { ForemanPlanCard, ForemanPlanIcon } from "./ForemanPlanCard";
+import { foremanPlanMarkdown } from "../../../backend/src/foreman-plan-markdown";
 
 const foremanTurnStatus: Record<ForemanTurn["status"], { rank: number; label: string }> = {
   queued: { rank: 0, label: "排队中" },
@@ -176,8 +177,8 @@ function groupForemanTimeline(items: ForemanTimelineItem[]): ForemanTimelineItem
 }
 
 function conversationOutsidePlan(text: string, plan?: ForemanPlan): string {
-  if (!plan?.body) return text;
-  const prose = text.replace(/^[ \t]*<proposed_plan>[ \t]*\r?\n[\s\S]*?(?:^[ \t]*<\/proposed_plan>[ \t]*$|(?![\s\S]))/gm, "").trim();
+  if (!plan) return text;
+  const prose = foremanPlanMarkdown(text).prose.trim();
   return prose === plan.body.trim() ? "" : prose;
 }
 
@@ -276,7 +277,7 @@ export function ForemanCopilotDock({
   const [inlineSaving, setInlineSaving] = useState(false);
   const [inlineMessage, setInlineMessage] = useState("");
   const [planAction, setPlanAction] = useState<{ inboxId?: string }>();
-  const [planError, setPlanError] = useState<{ inboxId?: string; message: string }>();
+  const [planError, setPlanError] = useState<{ inboxId?: string; version?: number; message: string }>();
   const [clearMenuOpen, setClearMenuOpen] = useState(false);
   const [confirmClearAll, setConfirmClearAll] = useState(false);
   const [startingNewSession, setStartingNewSession] = useState(false);
@@ -464,7 +465,7 @@ export function ForemanCopilotDock({
     try {
       await onExecutePlan(plan);
     } catch (cause) {
-      setPlanError({ inboxId, message: cause instanceof Error ? cause.message : t(locale, "foremanPlanExecuteError") });
+      setPlanError({ inboxId, version: plan.version, message: cause instanceof Error ? cause.message : t(locale, "foremanPlanExecuteError") });
     } finally {
       setPlanAction(undefined);
     }
@@ -573,16 +574,16 @@ export function ForemanCopilotDock({
     .sort((left, right) => (left.startedAt ?? left.queuedAt ?? "").localeCompare(right.startedAt ?? right.queuedAt ?? ""))
     .at(-1)?.id;
   const timelineAnchors = new Map<string, TalkMessage>();
-  const plansByInbox = new Map((bootstrap.foremanPlans ?? [])
-    .filter((plan) => plan.body || plan.entries.length)
-    .map((plan) => [plan.inboxId, plan]));
+  const plansByInbox = new Map((bootstrap.foremanPlans ?? []).map((plan) => [plan.inboxId, plan]));
   for (const message of visibleTalk) {
     const inboxId = talkInboxId(message, turns);
     if (inboxId && message.role !== "user" && message.role !== "human") timelineAnchors.set(inboxId, message);
   }
   const displayedTalk = visibleTalk.flatMap((message): TalkMessage[] => {
     const inboxId = talkInboxId(message, turns);
-    if (!inboxId || timelineAnchors.has(inboxId) || (!timelineByInbox.has(inboxId) && !plansByInbox.has(inboxId))) return [message];
+    if (!inboxId || timelineAnchors.has(inboxId)) return [message];
+    const plan = plansByInbox.get(inboxId);
+    if (!timelineByInbox.has(inboxId) && !plan?.body && !plan?.entries.length) return [message];
     const reply: TalkMessage = { id: `timeline-${inboxId}`, role: "foreman", body: "", metadata: { inbox_id: inboxId } };
     timelineAnchors.set(inboxId, reply);
     return [message, reply];
@@ -728,14 +729,15 @@ export function ForemanCopilotDock({
                   ? Object.values(turns).find((candidate) => candidate.id === inboxId)
                   : undefined;
             const timeline = inboxId && timelineAnchors.get(inboxId) === item ? timelineByInbox.get(inboxId) ?? [] : [];
-            const plan = !human && inboxId && timelineAnchors.get(inboxId) === item ? plansByInbox.get(inboxId) : undefined;
+            const turnPlan = !human && inboxId ? plansByInbox.get(inboxId) : undefined;
+            const plan = inboxId && timelineAnchors.get(inboxId) === item && (turnPlan?.body || turnPlan?.entries.length) ? turnPlan : undefined;
             const planCard = plan && (
               <ForemanPlanCard
                 plan={plan}
                 locale={locale}
                 pending={planAction?.inboxId === plan.inboxId}
                 disabled={Boolean(planAction || sending)}
-                error={planError?.inboxId === plan.inboxId ? planError.message : undefined}
+                error={planError?.inboxId === plan.inboxId && planError.version === plan.version ? planError.message : undefined}
                 onExecute={() => void submitPlanExecution(plan)}
               />
             );
@@ -761,7 +763,7 @@ export function ForemanCopilotDock({
                 )}
                 {plan?.status === "executing" && planCard}
                 {(() => {
-                  const body = conversationOutsidePlan(String(item.body ?? "—"), plan);
+                  const body = conversationOutsidePlan(String(item.body ?? "—"), turnPlan);
                   if (human) {
                     const collapsible = body.length > 900 || body.split(/\r?\n/).length > 14;
                     const rendered = <MarkdownRenderer source={body} />;
@@ -794,8 +796,8 @@ export function ForemanCopilotDock({
                       {groupForemanTimeline(outputTimeline).map((group) => {
                         const [event] = group;
                         if (event.kind === "output") {
-                          const eventBody = conversationOutsidePlan(String(event.body ?? "—"), plan);
-                          if (!eventBody && plan) return null;
+                          const eventBody = conversationOutsidePlan(String(event.body ?? "—"), turnPlan);
+                          if (!eventBody) return null;
                           const collapsible = eventBody.length > 900 || eventBody.split(/\r?\n/).length > 14;
                           const rendered = <MarkdownRenderer source={eventBody} />;
                           return (

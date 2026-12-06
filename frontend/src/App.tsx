@@ -4515,7 +4515,8 @@ export function App(): ReactElement {
       if (!current) return current;
       const plans = current.foremanPlans ?? [];
       const previous = plans.find((item) => item.inboxId === inboxId);
-      if (previous && plan && previous.version > plan.version) return current;
+      if (previous && plan && (previous.version > plan.version ||
+        previous.version === plan.version && previous.status === "executing" && plan.status !== "executing")) return current;
       return { ...current, foremanPlans: [...plans.filter((item) => item.inboxId !== inboxId), ...(plan ? [plan] : [])] };
     });
   }, []);

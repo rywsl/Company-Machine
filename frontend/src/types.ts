@@ -737,7 +737,7 @@ export interface ForemanPlan {
   version: number;
   body: string;
   entries: Array<{ content: string; status: "pending" | "in_progress" | "completed"; priority: "high" | "medium" | "low" }>;
-  status: "draft" | "ready" | "executing";
+  status: "draft" | "ready" | "withdrawn" | "executing";
   nativeReview: boolean;
 }
 

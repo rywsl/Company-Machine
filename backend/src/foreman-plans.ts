@@ -11,11 +11,11 @@ export interface ForemanPlan {
   version: number;
   body: string;
   entries: ForemanPlanEntry[];
-  status: "draft" | "ready" | "executing";
+  status: "draft" | "ready" | "withdrawn" | "executing";
   nativeReview: boolean;
 }
 
-export type ForemanPlanPatch = Pick<ForemanPlan, "body" | "entries" | "nativeReview"> & { status: "draft" | "ready" };
+export type ForemanPlanPatch = Pick<ForemanPlan, "body" | "entries" | "nativeReview"> & { status: "draft" | "ready" | "withdrawn" };
 
 export const foremanPlanModeKey = "foreman.chat.plan-mode";
 export const foremanPlansSchema = `
@@ -46,7 +46,8 @@ export function projectForemanPlan(row: ForemanPlanRow): ForemanPlan {
 
 export function nextForemanPlan(inboxId: string, old: ForemanPlan | undefined, patch: ForemanPlanPatch): ForemanPlan {
   if (old?.status === "executing") return old;
-  const version = old ? old.version + Number(old.status === "ready" && old.body !== patch.body) : 1;
+  const withdrawalChanged = (old?.status === "withdrawn") !== (patch.status === "withdrawn");
+  const version = old ? old.version + Number(withdrawalChanged || old.status === "ready" && old.body !== patch.body) : 1;
   return { inboxId, version, ...patch };
 }
 

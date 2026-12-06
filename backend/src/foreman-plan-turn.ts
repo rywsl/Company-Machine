@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { foremanPlanMarkdown } from "./foreman-plan-markdown";
 import type { ForemanPlan, ForemanPlanEntry, ForemanPlanPatch } from "./foreman-plans";
 import type { HarnessTurn } from "./harness-turn";
 import type { Clock } from "./legacy/foundation";
@@ -17,22 +18,7 @@ export function foremanNativeModeKey(profileId: string, runtime: string, session
   return "foreman_native_mode:" + createHash("sha256").update(JSON.stringify([profileId, runtime, sessionId])).digest("hex");
 }
 
-function proposedPlan(text: string): { body: string; complete: boolean } | undefined {
-  const marker = /^\s*<(\/?)proposed_plan>\s*$/;
-  let fence: string | undefined;
-  let body: string[] | undefined;
-  for (const line of text.split(/\r?\n/)) {
-    const delimiter = /^\s*(\x60{3,}|~{3,})/.exec(line)?.[1];
-    if (delimiter && !fence) fence = delimiter;
-    else if (delimiter && fence && delimiter[0] === fence[0] && delimiter.length >= fence.length) fence = undefined;
-    const tag = !fence && marker.exec(line);
-    if (tag) {
-      if (!tag[1]) body = [];
-      else if (body) return { body: body.join("\n").trim(), complete: true };
-    } else body?.push(line);
-  }
-  return body && { body: body.join("\n").trim(), complete: false };
-}
+const proposedPlan = (text: string) => foremanPlanMarkdown(text).proposals.at(-1);
 
 export class ForemanPlanTurn {
   private entries: ForemanPlanEntry[] = [];
@@ -40,7 +26,13 @@ export class ForemanPlanTurn {
   private lastDraftAt = -Infinity;
   private streamedBody?: string;
   private nativeBody?: string;
+  private reviewOwner?: object;
   private executing = false;
+  private planId?: string;
+  private observedText = "";
+  private withdrawnPrefix?: string;
+  private withdrawnBody?: string;
+  private stateChanges: Promise<unknown> = Promise.resolve();
 
   constructor(
     private readonly turn: HarnessTurn,
@@ -57,30 +49,68 @@ export class ForemanPlanTurn {
     if (!this.planning) return;
     const old = await this.access.get();
     if (old?.status === "executing") throw new Error("计划已经批准，原执行会话已中断");
+    if (old?.status === "withdrawn") this.published = { status: "withdrawn", body: "", entries: [], nativeReview: false };
     if (old?.status === "ready" && old.nativeReview) {
       await this.access.save({ body: old.body, entries: old.entries, status: "ready", nativeReview: false });
     }
   }
 
-  async observeText(text: string): Promise<void> {
-    if (!this.planning || this.nativeBody || this.streamedBody || this.executing) return;
-    if (this.clock.monotonic() - this.lastDraftAt < draftIntervalSeconds || !text.includes("<proposed_plan>")) return;
-    const content = proposedPlan(text);
-    if (content?.body) await this.publishDraft(content.body);
+  observeUpdate(update: { entries: ForemanPlanEntry[]; body?: string; removed?: boolean; planId?: string }): Promise<void> {
+    return this.changeState(async () => {
+      if (update.removed) {
+        if (!this.planning || this.executing || (update.planId && this.planId && update.planId !== this.planId)) return;
+        const body = this.nativeBody ?? this.streamedBody ?? this.published?.body;
+        const saved = await this.publish("", "withdrawn", false, []);
+        if (saved?.status !== "withdrawn") return;
+        this.withdrawnPrefix = this.observedText;
+        this.withdrawnBody = body || this.withdrawnBody;
+        this.streamedBody = undefined;
+        this.nativeBody = undefined;
+        this.reviewOwner = undefined;
+        this.entries = [];
+        this.lastDraftAt = -Infinity;
+        return;
+      }
+      if (update.planId) this.planId = update.planId;
+      if (update.body !== undefined) await this.recordBody(update.body);
+      else if (update.entries.length || this.published?.status !== "withdrawn") await this.recordEntries(update.entries);
+    });
   }
 
-  async complete(text: string): Promise<void> {
-    if (!this.planning || this.nativeBody || this.executing) return;
+  private currentText(text: string) {
+    const boundary = this.withdrawnPrefix && text.startsWith(this.withdrawnPrefix) ? this.withdrawnPrefix.length : 0;
     const content = proposedPlan(text);
-    const body = this.streamedBody ?? (content?.complete ? content.body : undefined);
-    if (body) {
-      await this.publish(body, "ready");
-    } else if (!text.trim() && this.entries.length) {
-      await this.publish(this.entries.map(({ content }, index) => String(index + 1) + ". " + content).join("\n"), "ready");
-    }
+    return content && content.start >= boundary && content.body !== this.withdrawnBody ? content : undefined;
   }
 
-  async observeBody(body: string): Promise<void> {
+  observeText(text: string): Promise<void> {
+    return this.changeState(async () => {
+      this.observedText = text;
+      if (!this.planning || this.nativeBody || this.streamedBody || this.executing) return;
+      if (this.clock.monotonic() - this.lastDraftAt < draftIntervalSeconds || !text.includes("<proposed_plan>")) return;
+      const content = this.currentText(text);
+      if (content?.body) await this.publishDraft(content.body);
+    });
+  }
+
+  complete(text: string): Promise<void> {
+    return this.changeState(async () => {
+      if (!this.planning || this.nativeBody || this.executing) return;
+      const content = this.currentText(text);
+      const body = this.streamedBody ?? (content?.complete ? content.body : undefined);
+      if (body) {
+        await this.publish(body, "ready");
+      } else if (!foremanPlanMarkdown(text).prose.trim() && this.entries.length) {
+        await this.publish(this.entries.map(({ content }, index) => String(index + 1) + ". " + content).join("\n"), "ready");
+      }
+    });
+  }
+
+  observeBody(body: string): Promise<void> {
+    return this.changeState(() => this.recordBody(body));
+  }
+
+  private async recordBody(body: string): Promise<void> {
     if (!this.planning || this.nativeBody || this.executing) return;
     const content = (proposedPlan(body)?.body ?? body).trim();
     if (!content) return;
@@ -88,44 +118,73 @@ export class ForemanPlanTurn {
     await this.publishDraft(this.streamedBody);
   }
 
-  async observeEntries(entries: ForemanPlanEntry[]): Promise<void> {
+  observeEntries(entries: ForemanPlanEntry[]): Promise<void> {
+    return this.changeState(() => this.recordEntries(entries));
+  }
+
+  private async recordEntries(entries: ForemanPlanEntry[]): Promise<void> {
     if (!this.planning && !this.executingPlan) return;
     this.entries = entries.map((entry) => ({ ...entry, content: this.redact(entry.content) }));
     if (this.executingPlan || this.executing) {
       await this.access.saveExecutionEntries(this.entries);
     } else {
-      await this.publish(this.published?.body ?? "", this.published?.status ?? "draft");
+      await this.publish(this.published?.body ?? "", this.published?.status === "ready" ? "ready" : "draft", this.published?.nativeReview);
     }
   }
 
   async review(body: string): Promise<"execute" | "revise"> {
-    const nativeBody = (proposedPlan(body)?.body ?? body).trim();
-    if (!this.planning || this.executing || !nativeBody) return "revise";
-    this.nativeBody = this.redact(nativeBody);
-    const plan = await this.publish(this.nativeBody, "ready", true);
+    const nativeBody = this.redact((proposedPlan(body)?.body ?? body).trim());
+    const owner = {};
+    const plan = await this.changeState(async () => {
+      if (!this.planning || this.executing || !nativeBody ||
+        (nativeBody === this.withdrawnBody && this.streamedBody !== nativeBody)) return;
+      const saved = await this.publish(nativeBody, "ready", true);
+      if (saved?.status !== "ready") return;
+      this.nativeBody = nativeBody;
+      this.reviewOwner = owner;
+      return saved;
+    });
     if (!plan) return "revise";
     try {
-      while (await this.access.ownsClaim()) {
-        const current = await this.access.get();
-        if (current?.version !== plan.version) break;
-        if (current.status === "executing") {
+      while (true) {
+        const decision = await this.changeState(async () => {
+          if (this.reviewOwner !== owner || !await this.access.ownsClaim()) return "revise";
+          const current = await this.access.get();
+          if (current?.version !== plan.version) return "revise";
+          if (current.status !== "executing") return current.nativeReview ? undefined : "revise";
           if (!await this.access.acceptReview(plan.version)) return "revise";
           this.executing = true;
           return "execute";
-        }
-        if (!current.nativeReview) break;
+        });
+        if (decision) return decision;
         await this.turn.wait(new Promise<void>((resolve) => setTimeout(resolve, 250)));
       }
-      return "revise";
     } finally {
-      if (!this.executing && await this.access.ownsClaim()) await this.publish(this.nativeBody, "ready");
+      await this.changeState(async () => {
+        if (this.reviewOwner !== owner) return;
+        this.reviewOwner = undefined;
+        const latest = await this.access.get();
+        if (latest?.version === plan.version && latest.status === "ready" && await this.access.ownsClaim()) {
+          await this.publish(nativeBody, "ready");
+        }
+      });
     }
   }
 
   reply(text: string): string {
     const body = this.nativeBody ?? this.streamedBody ?? (this.published?.status === "ready" ? this.published.body : undefined);
-    if (!body || proposedPlan(text) || text.includes(body)) return text;
-    return [text.trimEnd(), "<proposed_plan>\n" + body + "\n</proposed_plan>"].filter(Boolean).join("\n\n");
+    if (!this.planning || !body && this.withdrawnPrefix === undefined) return text;
+    const { prose, proposals } = foremanPlanMarkdown(text);
+    if (!body) return prose.trim();
+    if (proposals.length === 1 && proposals[0].complete && proposals[0].body === body && this.withdrawnPrefix === undefined) return text;
+    return [prose.trim() === body ? "" : prose.trim(), "<proposed_plan>\n" + body + "\n</proposed_plan>"].filter(Boolean).join("\n\n");
+  }
+
+  private changeState<T>(work: () => Promise<T>): Promise<T> {
+    // ACP can stream updates and resolve permission requests on separate paths.
+    const result = this.stateChanges.then(work);
+    this.stateChanges = result.catch(() => {});
+    return result;
   }
 
   private async publishDraft(body: string): Promise<void> {
@@ -136,10 +195,11 @@ export class ForemanPlanTurn {
     await this.publish(body, "draft");
   }
 
-  private async publish(body: string, status: ForemanPlanPatch["status"], nativeReview = false) {
-    const patch = { body, entries: this.entries, status, nativeReview } satisfies ForemanPlanPatch;
+  private async publish(body: string, status: ForemanPlanPatch["status"], nativeReview = false, entries = this.entries) {
+    const patch = { body, entries, status, nativeReview } satisfies ForemanPlanPatch;
     if (this.published && JSON.stringify(this.published) === JSON.stringify(patch)) return this.access.get();
-    this.published = patch;
-    return this.access.save(patch);
+    const saved = await this.access.save(patch);
+    if (saved && saved.status !== "executing") this.published = { body: saved.body, entries: saved.entries, status: saved.status, nativeReview: saved.nativeReview };
+    return saved;
   }
 }

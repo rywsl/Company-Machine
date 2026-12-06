@@ -435,8 +435,7 @@ export class ForemanCoordinator {
           const eventSession = safeSessionId(event.sessionId);
           if (eventSession) attemptOfficialId = eventSession;
           if (event.type === "plan.update" && event.plan) {
-            if (event.plan.body !== undefined) await plan.observeBody(event.plan.body);
-            else await plan.observeEntries(event.plan.entries);
+            await plan.observeUpdate(event.plan);
             continue;
           }
           const idForEvent = eventSession ?? (attemptUsesAcp ? safeSessionId(session.id) : undefined) ?? sessionId;

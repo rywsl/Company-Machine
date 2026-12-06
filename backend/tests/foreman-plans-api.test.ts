@@ -6,7 +6,7 @@ import { createApp } from "../src/server";
 import { createAsyncApp } from "../src/async-server";
 
 for (const mode of ["sync", "async"] as const) {
-  test(`${mode} persists the selected plan, scope and single execution across a restart`, async () => {
+  test(`${mode} persists the selected plan, scope and single execution across a restart`, { timeout: 30_000 }, async () => {
     const root = mkdtempSync(join(tmpdir(), "mao-plan-api-"));
     const path = join(root, "state.db");
     const open = () => mode === "sync"
@@ -43,6 +43,25 @@ for (const mode of ["sync", "async"] as const) {
       expect(messages[0].body).toContain(second!.body);
       expect(messages[0].metadata).toMatchObject({ business_system_id: system.id, foreman_mode: "default", foreman_plan_version: 2 });
       expect(await reboot.getForemanPlanMode()).toBe(false);
+      const withdrawnTalk = await (await call("/api/web/talk", "POST", { text: "Compare sources" })).json();
+      const withdrawnId = withdrawnTalk.foremanTurn.id;
+      await reboot.claimForemanMessage(withdrawnId, "reviewer");
+      const ready = await reboot.saveForemanPlan(withdrawnId, "reviewer", patch);
+      const removed = await reboot.saveForemanPlan(withdrawnId, "reviewer", { status: "withdrawn", body: "", entries: [], nativeReview: false });
+      const withdrawnUrl = "/api/v1/foreman/inbox/" + withdrawnId + "/plan";
+      expect(await (await call(withdrawnUrl)).json()).toMatchObject({ plan: { status: "withdrawn", version: removed!.version } });
+      for (const version of [ready!.version, removed!.version]) {
+        expect((await call(withdrawnUrl + "/execute", "POST", { version })).status).toBe(409);
+      }
+      expect((await reboot.listTalkMessages()).filter(item => item.metadata.foreman_plan_source === withdrawnId)).toHaveLength(0);
+      const replacement = await reboot.saveForemanPlan(withdrawnId, "reviewer", patch);
+      expect(replacement!.version).toBeGreaterThan(removed!.version);
+      const [execute] = await Promise.all([
+        reboot.executeForemanPlan(withdrawnId, replacement!.version),
+        reboot.saveForemanPlan(withdrawnId, "reviewer", { status: "withdrawn", body: "", entries: [], nativeReview: false }),
+      ]);
+      expect((await reboot.getForemanPlan(withdrawnId))?.status).toBe(execute.code === 200 ? "executing" : "withdrawn");
+      expect((await reboot.listTalkMessages()).filter(item => item.metadata.foreman_plan_source === withdrawnId)).toHaveLength(execute.code === 200 ? 1 : 0);
       await call("/api/v1/foreman/plan-mode", "PATCH", { enabled: true });
       expect(await (await call(planUrl + "/execute", "POST", { version: 2 })).json()).toMatchObject({ enabled: true, plan: { status: "executing" } });
       const reviewing = await (await call("/api/web/talk", "POST", { text: "审阅下一份计划" })).json();

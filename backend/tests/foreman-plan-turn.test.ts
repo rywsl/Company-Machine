@@ -86,6 +86,53 @@ test("coalesces draft snapshots and flushes the final body immediately", async (
   expect(current()).toMatchObject({ body: "Final body", status: "ready" });
 });
 
+test("withdrawing a proposal clears an outstanding review and only a subsequent proposal can become ready", async () => {
+  const { plan, reviewPublished, current } = fixture();
+  const old = "<proposed_plan>\nOld approach\n</proposed_plan>\n";
+  await plan.observeText(old);
+  await plan.observeUpdate({ planId: "first", entries: [], body: "Old approach" });
+  const decision = plan.review("Old approach");
+  await reviewPublished;
+  const version = current()!.version;
+  await plan.observeUpdate({ planId: "other", entries: [], removed: true });
+  expect(current()?.nativeReview).toBe(true);
+  await plan.observeUpdate({ planId: "first", entries: [], removed: true });
+  expect(await decision).toBe("revise");
+  await plan.complete(old + "Which source?");
+  expect(plan.reply(old + "Which source?")).toBe("Which source?");
+  expect(current()).toMatchObject({ body: "", entries: [], status: "withdrawn", nativeReview: false });
+  expect(current()!.version).toBeGreaterThan(version);
+  await plan.observeUpdate({ planId: "second", entries: [], body: "New approach" });
+  await plan.observeUpdate({ planId: "first", entries: [], removed: true });
+  await plan.complete("");
+  expect(current()).toMatchObject({ body: "New approach", status: "ready" });
+});
+
+test("a withdrawing reviewer cannot clear the replacement approval", async () => {
+  const { plan, reviewPublished, current, update } = fixture();
+  const obsolete = plan.review("Original");
+  await reviewPublished;
+  const original = current()!;
+  const withdrawal = plan.observeUpdate({ removed: true, entries: [] });
+  const replacement = plan.review("Replacement");
+  await withdrawal;
+  expect(await obsolete).toBe("revise");
+  expect(current()).toMatchObject({ version: original.version + 2, status: "ready", nativeReview: true, body: "Replacement" });
+  update({ status: "executing", nativeReview: false });
+  expect(await replacement).toBe("execute");
+});
+
+test("a persisted approval winning the race against withdrawal keeps its candidate", async () => {
+  const { plan, reviewPublished, current, update } = fixture();
+  const review = plan.review("Original");
+  await reviewPublished;
+  update({ status: "executing", nativeReview: false });
+  await plan.observeUpdate({ removed: true, entries: [] });
+  expect(await review).toBe("execute");
+  expect(current()).toMatchObject({ body: "Original", status: "executing" });
+  expect(plan.reply("Finished.")).toContain("<proposed_plan>\nOriginal\n</proposed_plan>");
+});
+
 test("native approval unlocks mailbox writes while preserving reads during planning", async () => {
   const { plan, current, progress, update, reviewPublished, turn } = fixture();
   const calls: string[] = [];
