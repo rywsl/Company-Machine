@@ -623,7 +623,7 @@ export function ForemanCopilotDock({
     const history = historyViewport.current;
     const group = history?.querySelector<HTMLElement>(`[data-inbox-id="${CSS.escape(inboxId)}"]`);
     if (!history || !group) return;
-    history.scrollTop += group.getBoundingClientRect().top - history.getBoundingClientRect().top - 12;
+    history.scrollTop += group.getBoundingClientRect().top - history.getBoundingClientRect().top - 22;
     group.focus({ preventScroll: true });
   };
   const clearMessages = (mode: "all" | "failed") => {

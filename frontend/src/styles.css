@@ -1938,13 +1938,21 @@ button:disabled {
   flex-shrink: 0;
 }
 .talk-turn {
+  position: relative;
   min-width: 0;
   padding: 18px 0 22px;
   border-top: 1px dashed var(--border-strong);
 }
 .talk-turn:focus {
-  outline: 1px solid var(--accent-primary);
-  outline-offset: 5px;
+  outline: none;
+}
+.talk-turn:focus::after {
+  content: "";
+  position: absolute;
+  inset: -10px -12px;
+  border: 2px solid var(--border-focus);
+  border-radius: 16px;
+  pointer-events: none;
 }
 .talk-turn-heading {
   display: flex;
