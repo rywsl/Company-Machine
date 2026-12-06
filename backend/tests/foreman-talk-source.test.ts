@@ -84,14 +84,48 @@ for (const mode of ["sync", "async"] as const) {
       const makeOld = store.db.query("UPDATE business_talk_messages SET created_at=? WHERE id=?");
       await makeOld.run("2000-01-01T00:00:00.000Z", oldSource.id);
       await makeOld.run("2000-01-01T00:00:00.000Z", result.message.id);
+      const outside = await store.enqueueForemanTalk({ role: "user", body: "Private Shipping source", metadata: {
+        project_id: projects[0].id, business_system_id: system.id,
+      } });
+      await makeOld.run("2000-01-01T00:00:00.000Z", outside.message.id);
       const recentRows = Array.from({ length: 80 }, (_, index) => [
         "recent-chat-" + index, "user", "Recent discussion " + index,
         JSON.stringify({ business_system_id: system.id, project_id: projects[1].id }), "2020-01-01T00:00:00.000Z",
       ]);
       await store.db.query(`INSERT INTO business_talk_messages(id,role,body,metadata,created_at)
         VALUES ${recentRows.map(() => "(?,?,?,?,?)").join(",")}`).run(...recentRows.flat());
+
+      const claimsCursor = await store.latestEventSequence();
+      expect(await store.claimForemanMessage(outside.envelope.id, "private-claim")).toBeDefined();
+      expect(await store.claimForemanMessage(inboxId, "fixture-claim")).toBeDefined();
+      if (async) {
+        const claimedEvents = await get(`/api/async/events?cursor=${claimsCursor}&event_type=foreman.message.claimed&project_id=${projects[1].id}`);
+        const claims = claimedEvents.body!.getReader();
+        try {
+          let contents = "";
+          const decoder = new TextDecoder();
+          while (!contents.includes("data: ")) {
+            const { done, value } = await claims.read();
+            if (done) break;
+            contents += decoder.decode(value, { stream: true });
+          }
+          expect(contents).toContain(inboxId);
+          expect(contents).not.toContain(outside.envelope.id);
+        } finally { await claims.cancel(); }
+      }
+      const historyWithRunning: TalkMessage[] = await (await get("/api/web/talk?limit=1")).json();
+      expect(historyWithRunning.map(({ id }) => id)).toContain(oldSource.id);
+      expect(historyWithRunning.map(({ id }) => id)).not.toContain(result.message.id);
+      expect(historyWithRunning.map(({ id }) => id)).not.toContain(outside.message.id);
+      const bootstrapWithRunning = await (await get("/api/web/bootstrap")).json() as {
+        talk: TalkMessage[]; foremanTurns: Array<{ id: string; messageId: string; status: string }>;
+      };
+      expect(bootstrapWithRunning.talk.filter(message => message.id === oldSource.id)).toHaveLength(1);
+      expect(bootstrapWithRunning.talk.some(({ id }) => id === outside.message.id)).toBe(false);
+      expect(bootstrapWithRunning.foremanTurns.find(({ id }) => id === inboxId)).toMatchObject({ status: "claimed" });
+      expect(bootstrapWithRunning.foremanTurns.some(({ id }) => id === outside.envelope.id)).toBe(false);
+
       if (sync) {
-        sync.store.claimForemanMessage(inboxId, "fixture-claim");
         sync.store.finishForemanTurn(inboxId, { claimToken: "fixture-claim", businessStatus: "applied",
           reply: { body: "Reply to the old signal", metadata: {} } });
       } else await (await async!.store).replyForemanMessage(inboxId, "Reply to the old signal");
