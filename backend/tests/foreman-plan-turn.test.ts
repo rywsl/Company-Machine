@@ -1,11 +1,49 @@
 import { expect, test } from "bun:test";
 import { existsSync, renameSync } from "node:fs";
 import { join } from "node:path";
+import { foremanTurnPresentation, isForemanReply } from "../../frontend/src/foreman-turn-presentation";
+import { groupForemanTalk } from "../../frontend/src/foreman-talk-history";
+import type { ForemanTurn } from "../../frontend/src/types";
+
+test("keeps each trigger with its own reply and moves newly completed turns to the bottom", () => {
+  const turns: Record<string, ForemanTurn> = {
+    a: { id: "first", messageId: "a", status: "claimed", queuedAt: "2026-01-01T09:00Z", cancellable: true },
+    b: { id: "second", messageId: "b", status: "done", completedAt: "2026-01-01T09:02Z", cancellable: false },
+    c: { id: "third", messageId: "c", status: "cancelled", cancellable: false },
+  };
+  const messages = [
+    { id: "a", role: "user" }, { id: "b", role: "operator", metadata: { source_inbox_id: "first" } },
+    { id: "reply2", role: "foreman", metadata: { inbox_id: "second" } },
+    { id: "c", role: "user" }, { id: "live-first", role: "foreman", metadata: { inbox_id: "first" } },
+  ];
+  const groups = groupForemanTalk(messages, turns);
+  expect(groups.map(group => group.key)).toEqual(["first", "third", "second"]);
+  expect(groups.at(-1)?.source?.id).toBe("b");
+  expect(groups.at(-1)?.replies.map(reply => reply.id)).toEqual(["reply2"]);
+  turns.a = { ...turns.a, status: "done", completedAt: "2026-01-01T09:04Z" };
+  expect(groupForemanTalk(messages, turns).map(group => group.key)).toEqual(["third", "second", "first"]);
+});
 import { ForemanPlanTurn } from "../src/foreman-plan-turn";
 import { nextForemanPlan, type ForemanPlan, type ForemanPlanEntry } from "../src/foreman-plans";
 import { openForemanMailbox } from "../src/foreman-mailbox";
 import { HarnessTurn } from "../src/harness-turn";
 import { FakeClock, SystemClock } from "../src/legacy/foundation";
+
+test("presents human requests, Operator reports and internal Foreman triggers", () => {
+  const human = { role: "user", body: "\n---\n**核对昨日订单。** 更新表格。" };
+  const operator = { role: "operator", body: "缺少订单访问权限。附加细节。", metadata: { signal_kind: "permission_request", unit_name: "订单操作工" } };
+  const system = { role: "system", body: "运行 internal-run-id 已结束。请读取当前运行记录并汇报结果。",
+    metadata: { kind: "run_result", status: "completed", project_name: "每日订单", run_id: "internal-run-id" } };
+  const reply = { role: "foreman", body: "已核对订单。" };
+
+  expect(foremanTurnPresentation(human, reply)).toEqual({ title: "核对昨日订单" });
+  expect(foremanTurnPresentation(operator, reply)).toEqual({ title: "缺少订单访问权限", systemBody: "订单操作工 · 缺少订单访问权限" });
+  expect(foremanTurnPresentation(system, reply)).toEqual({ title: "每日订单 · 业务运行已完成", systemBody: "每日订单 · 业务运行已完成" });
+  expect(foremanTurnPresentation({ role: "user", body: "内部完整计划文本", metadata: { foreman_plan_source: "plan-id" } }, reply))
+    .toEqual({ title: "执行已确认的计划", systemBody: "执行已确认的计划" });
+  expect(foremanTurnPresentation(undefined, reply)).toEqual({ title: "已核对订单" });
+  expect([human, operator, system, reply].map(isForemanReply)).toEqual([false, false, false, true]);
+});
 
 function fixture(seed?: ForemanPlan, acceptReview = () => true, clock = new SystemClock()) {
   const turn = new HarnessTurn();

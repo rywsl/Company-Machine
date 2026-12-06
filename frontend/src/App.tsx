@@ -5444,7 +5444,7 @@ export function App(): ReactElement {
             bootstrap={bootstrap}
             talk={[...talk, ...Object.values(liveReplies)]}
             turns={foremanTurns}
-            activity={Object.values(foremanActivity).at(-1) ?? ""}
+            activity={foremanActivity}
             references={references}
             onRemoveReference={handleRemoveReference}
             onClearReferences={handleClearReferences}
