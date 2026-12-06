@@ -9,7 +9,11 @@
 
 ## 当前业务基座补充
 
-活动 Bun Foreman 由 `backend/src/foreman.ts` 把用户对话和 Operator 信号分配给用户配置的官方 Harness。Foreman 是业务系统最高权力，负责最简业务 产线、Machine 与 Operator 的 revision、重试、热补丁和重启。风险动作记录审计事件并继续执行，不自动向人升级。人通过普通对话、资源面板和产物反馈提供目标与资源，Foreman 无法解决的资源问题保持为可见等待状态。一个项目及其工具组合保持为一个 Machine，内部时序交给 Operator。
+同步与异步 Bun 后端将用户对话、Operator 信号和到期复查交给配置的官方 Harness。厂长是本工厂最高运营管理员，负责业务系统、工位和已登记的平台与宿主资源。在执行轮中，厂长依据当次运行证据使用已授权的管理操作，自行诊断和修复，并以业务结果验证恢复。普通对话、系统唤醒和恢复的会话使用同一职责约定。计划轮和结果通知遵守各自的只读权限。
+
+工具拒绝操作时，厂长读取具体回执、核对允许的操作和参数，并修正可在本厂解决的问题。确实需要真人提供材料、完成登录或行使保留的签批权时，厂长说明所需事项、办理入口及恢复条件，继续负责后续验证。登记等待仅安排厂长复查，报告已通知或已交付须有实际接收回执。修宪由真人发起并签批。
+
+厂长负责 Machine 与 Operator 的 revision、重试、热补丁和重启，风险动作记录审计事件。一个项目及其工具组合保持为一个 Machine，内部时序交给 Operator。
 
 厂长可以直接执行 `business permission-grant` CLI 或等价的 `business.permission.grant` mailbox 操作确认 Operator 权限请求。授权事务同时创建并激活 Operator revision、应用 `queued`、`running` 或 `future` control、记录 grant digest，并恢复关联的 `waiting-foreman-action` UnitRun。
 

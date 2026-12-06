@@ -40,6 +40,7 @@ for (const withdrawFirst of [false, true]) test(withdrawFirst
   const fencedExample = "~~~md\n<proposed_plan>\nLiteral example\n</proposed_plan>\n~~~";
   let systemId = "";
   let prompts = 0;
+  let prompt = "";
   let writes = 0;
   let rejected: unknown;
   let applied: unknown;
@@ -92,6 +93,7 @@ for (const withdrawFirst of [false, true]) test(withdrawFirst
           if (rpc.method === "session/prompt") {
             promptId = rpc.id;
             prompts++;
+            prompt = rpc.params.prompt[0].text;
             rejected = await conversion(foremanMailbox!, 1, systemId);
             if (withdrawFirst) {
               update({ sessionUpdate: "agent_message_chunk", content: { type: "text",
@@ -157,6 +159,9 @@ for (const withdrawFirst of [false, true]) test(withdrawFirst
       expect((await store.getForemanPlan(id))?.nativeReview).toBe(true);
     }
     expect(plan).toMatchObject({ status: "ready", body: planBody, nativeReview: true });
+    expect(prompt).toContain("本工厂的最高运营管理员");
+    expect(prompt).toContain("计划模式使用当前项目及工厂的只读查询");
+    expect(prompt).toContain("使用业务邮箱执行已批准的计划并验证业务结果");
     expect(rejected).toMatchObject({ ok: false, error: { code: "FOREMAN_PLAN_READ_ONLY" } });
     expect((await store.listBusinessConversions(systemId)).length).toBe(0);
     const executions = await Promise.all([

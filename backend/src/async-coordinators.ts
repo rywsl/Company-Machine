@@ -21,7 +21,7 @@ import { authoredProjectSourceFormat } from "./authored-project-source";
 import { materialInputRoot, materialOutputRoot, type createMaterialFileStage, type StagedMaterialFile } from "./material-files";
 import { operatorScriptInputPath, runOperatorScript } from "./script-operator-container";
 import type { ContainerProvider, Mount } from "../runtime/podman";
-import { configurationFaultTargets, openForemanMailbox, foremanAuthoredProjectContract, foremanMachineDevelopmentContract, foremanMailboxContract, foremanPermissionSignalQuery, type ForemanMailboxMutation, type ForemanPermissionSignal } from "./foreman-mailbox";
+import { configurationFaultTargets, openForemanMailbox, foremanAuthoredProjectContract, foremanMachineDevelopmentContract, foremanPermissionSignalQuery, type ForemanMailboxMutation, type ForemanPermissionSignal } from "./foreman-mailbox";
 import { foremanDiagnosticQueries, foremanPermissionMode, foremanTurnDiagnostics, harnessForemanToolReceipt } from "./foreman-tool-diagnostics";
 import { isOfflineObjectiveProfile } from "./objective-discovery";
 import { getActivePlatformSettings } from "./platform-settings";
@@ -563,8 +563,8 @@ export class AsyncForemanCoordinator {
         contract: (readOnlyResult
           ? promptText(locale, "foreman.readOnlyContract")
           : planning
-            ? promptText(locale, "foreman.planContract") + (mailbox ? ` ${foremanMailboxContract}` : "")
-            : promptText(locale, "foreman.contract") + " " + promptText(locale, "foreman.diagnosis") + (mailbox ? ` ${foremanMailboxContract}` : "")
+            ? promptText(locale, "foreman.planContract") + (mailbox ? ` ${promptText(locale, "foreman.mailboxContract")}` : "")
+            : promptText(locale, "foreman.contract") + " " + promptText(locale, "foreman.diagnosis") + (mailbox ? ` ${promptText(locale, "foreman.mailboxContract")}` : "")
             + (mailbox && workspace && this.options.captureProjectSource ? ` ${foremanAuthoredProjectContract}` : "")
             + (mailbox && this.options.machineDevelopment ? ` ${foremanMachineDevelopmentContract}` : ""))
           + (mailbox ? ` ${promptText(locale, "foreman.diagnosticsContract")}` : ""),
