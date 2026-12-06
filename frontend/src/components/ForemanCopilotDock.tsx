@@ -976,14 +976,13 @@ export function ForemanCopilotDock({
             </div>
             <button
               type="button"
-              role="switch"
-              aria-checked={planMode}
-              className="composer-setting-button composer-plan-button"
+              className="composer-setting-button composer-mode-button"
+              title={t(locale, planMode ? "foremanSwitchToExecution" : "foremanSwitchToPlan")}
               disabled={Boolean(planAction || sending)}
               onClick={() => void togglePlanMode()}
             >
-              <ForemanPlanIcon />
-              {t(locale, "foremanPlanMode")}
+              {planMode ? <ForemanPlanIcon /> : <span aria-hidden="true">▷</span>}
+              {t(locale, planMode ? "foremanPlanMode" : "foremanExecutionMode")}
             </button>
             <div className="composer-setting composer-model">
               <button type="button" className="composer-setting-button" onClick={() => setComposerMenu(composerMenu === "model" ? null : "model")} disabled={inlineSaving}>
