@@ -22,6 +22,7 @@ import { promptText } from "./prompt-catalog";
 import { foremanActionContext } from "./foreman-action-context";
 import { ForemanPlanTurn, foremanNativeModeKey } from "./foreman-plan-turn";
 import { foremanResultRun } from "./foreman-cancelled";
+import { ForemanExperience } from "./foreman-experience";
 
 function redactForemanValue(value: unknown, credential?: string): unknown {
   if (typeof value === "string") return redactForemanText(value, credential);
@@ -315,6 +316,9 @@ export class ForemanCoordinator {
         }
         mailbox = openForemanMailbox({
           inboxId: id, foremanProfileId: profile.id, systems: new Set(systems.map(({ id }) => id)), projectId, permissionSignal,
+          experience: (!referencedSystemId || scopedSystem) && (!projectId || (project && project.businessSystemId === scopedSystem?.id))
+            ? new ForemanExperience(this.options.store.db, { systemId: scopedSystem?.id, projectId }, { inboxId: id, claimToken },
+              () => this.options.store.clock.now().toISOString(), value => redactForemanText(value, credential?.value)) : undefined,
           configurationTargetIds: configurationFaultTargets(message),
           readOnly: Boolean(resultNotification),
           resultRunId: resultNotification?.id,
@@ -392,7 +396,8 @@ export class ForemanCoordinator {
       const priorMode = resumeId ? this.options.store.getPlatformRecord(foremanNativeModeKey(profile.id, profile.runtime, resumeId))?.value.mode : undefined;
       const request = (attemptResumeId?: string): HarnessSessionRequest => ({
         task,
-        contract: contract + (mailbox ? ` ${promptText(locale, "foreman.diagnosticsContract")}` : ""),
+        contract: contract + (mailbox ? ` ${promptText(locale, "foreman.diagnosticsContract")}` : "")
+          + (mailbox && !resultNotification ? ` ${promptText(locale, "foreman.experience")}` : ""),
         model: profile.model,
         requireModelSelection: Boolean(profile.model),
         thinkingEffort: profile.thinkingEffort,

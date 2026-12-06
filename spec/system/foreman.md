@@ -13,6 +13,8 @@
 
 工具拒绝操作时，厂长读取具体回执、核对允许的操作和参数，并修正可在本厂解决的问题。确实需要真人提供材料、完成登录或行使保留的签批权时，厂长说明所需事项、办理入口及恢复条件，继续负责后续验证。登记等待仅安排厂长复查，报告已通知或已交付须有实际接收回执。修宪由真人发起并签批。
 
+厂长在日常工作中可以通过邮箱 `foreman.experience.list` 查询本轮范围内已验证的方法，可指定 `key` 查询单条。执行轮通过 `foreman.experience.save` 用 `key`、`appliesWhen` 和 `guidance` 保存可复用的方法。工厂、业务系统和项目各自保存经验，当前轮次范围由服务端确定。保存及更新要求有效的领取凭据，经验应省略凭据、私密业务值和宿主路径。计划轮可以读取经验。经验写入只产生自身的操作回执，故障状态和巡检时间由原有业务及计划任务流程决定。Operator 在普通工位执行期间通过 `operator.skill.save` 主动沉淀和复用方法及 Bun 工具。
+
 厂长负责 Machine 与 Operator 的 revision、重试、热补丁和重启，风险动作记录审计事件。一个项目及其工具组合保持为一个 Machine，内部时序交给 Operator。
 
 厂长可以直接执行 `business permission-grant` CLI 或等价的 `business.permission.grant` mailbox 操作确认 Operator 权限请求。授权事务同时创建并激活 Operator revision、应用 `queued`、`running` 或 `future` control、记录 grant digest，并恢复关联的 `waiting-foreman-action` UnitRun。

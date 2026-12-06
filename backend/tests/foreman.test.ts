@@ -12,6 +12,7 @@ import { foremanCredential } from "../src/foreman-credentials";
 import { FakeClock } from "../src/legacy/foundation";
 import { openForemanMailbox } from "../src/foreman-mailbox";
 import { createAsyncApp } from "../src/async-server";
+import { ForemanExperience } from "../src/foreman-experience";
 
 function fakeProcess(lines: string[]): OfficialProcess {
   const body = new TextEncoder().encode(`${lines.join("\n")}\n`);
@@ -35,6 +36,81 @@ async function askMailbox(root: string, index: number, op: string, args: Record<
 }
 
 for (const mode of ["sync", "async"] as const) {
+  test(`${mode} Foreman learns from ordinary work without marking a business change`, async () => {
+    const root = mkdtempSync(join(tmpdir(), "mao-foreman-experience-"));
+    const entry = { key: "verify-startup", appliesWhen: "A service configuration changed", guidance: "Check startup and read back the effective configuration." };
+    const responses: MailboxReply[][] = [];
+    const spawn: OfficialSpawn = async (argv, options) => {
+      expect(argv.at(-1)).toContain("主动以 foreman.experience.save 保存");
+      const ask = (index: number, op: string, args: Record<string, unknown> = {}) => askMailbox(options.foremanMailbox!, index, op, args);
+      const replies = [await ask(1, "foreman.experience.list")];
+      if (!responses.length) {
+        replies.push(
+          await ask(2, "management.capabilities", { prefix: "foreman.experience" }),
+          await ask(3, "foreman.experience.save", { ...entry, guidance: "password=do-not-save" }),
+          await ask(4, "foreman.experience.save", entry),
+          await ask(5, "foreman.experience.save", entry),
+        );
+      }
+      responses.push(replies);
+      return fakeProcess([JSON.stringify({ type: "result", result: "Reviewed" })]);
+    };
+    const sync = mode === "sync" ? createApp({ dbPath: ":memory:", legacyPath: ":memory:", storageRoot: root, dispatchWork: false,
+      runtime: { health: async () => ({ available: true, platform: "linux", executable: "fixture", machine: null, rootless: null }) },
+      foreman: { spawn } }) : undefined;
+    const asynchronous = mode === "async" ? createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", MAO_SQLITE_DSN: "sqlite://:memory:" },
+      ensureRuntime: async () => {}, spawn }) : undefined;
+    try {
+      const store = sync?.store ?? await asynchronous!.store;
+      await store.saveHarnessProfile({ role: "foreman", runtime: "claude-code", model: "fixture",
+        mode: "resident", baseUrl: "", image: "registry.example/foreman@sha256:" + "a".repeat(64) });
+      const system = await store.createBusinessSystem({ name: "Report production" });
+      const other = await store.createBusinessSystem({ name: "Content production" });
+      for (const systemId of [system.id, system.id, other.id]) {
+        const { envelope } = await store.enqueueForemanTalk({ body: "Check the service configuration", metadata: { business_system_id: systemId } });
+        if (sync) await sync.foreman.dispatch(envelope.id);
+        else {
+          await asynchronous!.recoverQueuedWork();
+          for (let attempt = 0; attempt < 100 && (await store.getForemanMessage(envelope.id))?.status !== "done"; attempt++) {
+            await new Promise((done) => setTimeout(done, 20));
+          }
+        }
+        expect(await store.getForemanMessage(envelope.id)).toMatchObject({ status: "done", businessStatus: "no_change" });
+      }
+      expect(responses).toMatchObject([
+        [{ ok: true, result: { entries: [] } },
+          { ok: true, result: { items: [{ op: "foreman.experience.list", available: true }, { op: "foreman.experience.save", available: true }] } },
+          { ok: false, error: { code: "FOREMAN_EXPERIENCE_SECRET" } },
+          { ok: true, result: { key: entry.key, saved: true } },
+          { ok: true, result: { key: entry.key, saved: false } }],
+        [{ ok: true, result: { entries: [entry] } }],
+        [{ ok: true, result: { entries: [] } }],
+      ]);
+      const { envelope } = await store.enqueueForemanTalk({ body: "Prepare a service plan", metadata: { business_system_id: system.id } });
+      const claimToken = randomUUID();
+      expect(await store.claimForemanMessage(envelope.id, claimToken)).toBeTruthy();
+      const experience = new ForemanExperience(store.db, { systemId: system.id }, { inboxId: envelope.id, claimToken }, () => new Date().toISOString(), value => value);
+      const planMailbox = openForemanMailbox({ inboxId: envelope.id, systems: new Set([system.id]), projectSystem: () => undefined, experience,
+        canWrite: () => false }, async () => { throw new Error("Experience should use the current work scope"); });
+      try {
+        expect(await askMailbox(planMailbox.root, 3, "management.capabilities", { prefix: "foreman.experience" })).toMatchObject({
+          ok: true, result: { items: [{ op: "foreman.experience.list", available: true }, { op: "foreman.experience.save", available: false }] },
+        });
+        expect(await askMailbox(planMailbox.root, 1, "foreman.experience.list", { key: entry.key })).toMatchObject({ ok: true, result: { entries: [entry] } });
+        expect(await askMailbox(planMailbox.root, 2, "foreman.experience.save", entry)).toMatchObject({ ok: false, error: { code: "FOREMAN_PLAN_READ_ONLY" } });
+        await store.completeForemanMessage(envelope.id, claimToken);
+        await expect(experience.save({ ...entry, key: "stale" })).rejects.toMatchObject({ code: "FOREMAN_CLAIM_LOST" });
+      } finally {
+        await planMailbox.stop();
+        planMailbox.remove();
+      }
+    } finally {
+      await sync?.shutdown();
+      await asynchronous?.shutdown();
+      await rm(root, { recursive: true, force: true, maxRetries: 3 });
+    }
+  });
+
   test(`${mode} Foreman corrects form inputs and launches a linked fault verification`, async () => {
     const root = mkdtempSync(join(tmpdir(), "mao-foreman-verification-form-"));
     let systemId: string;

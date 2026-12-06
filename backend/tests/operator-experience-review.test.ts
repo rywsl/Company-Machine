@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { SqliteStore } from "../src/db";
 import { AsyncBusinessStore } from "../src/async-db";
 import { AsyncProviderStateDatabase } from "../src/state-database";
@@ -6,41 +9,55 @@ import { BunSqliteStateProvider } from "../src/storage-bun-sql";
 import { FakeClock } from "../src/legacy/foundation";
 import { defaultPlatformSettings, validatePlatformSettingsPatch } from "../src/platform-settings";
 import { operatorOutputGate, verifyOutputRecord, verifyPrintedDocument } from "../src/operator-output-gate";
-import { experienceReviewSkippedEvent, experienceReviewStateKey } from "../src/operator-experience-review";
+import { foremanPatrolCancelledEvent, foremanPatrolScheduledEvent, foremanPatrolSkippedEvent, experienceReviewStateKey, legacyExperienceReviewOccurrence } from "../src/operator-experience-review";
 
 for (const backend of ["sync", "async"]) {
-  test(`${backend} reviews only changed experience at the configured interval, once for the whole factory`, async () => {
+  test(`${backend} dispatches a scheduled patrol only for changes and coalesces missed occurrences`, async () => {
     const clock = new FakeClock();
     const store = backend === "sync" ? new SqliteStore(":memory:", ":memory:", { clock })
       : await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" })), { clock });
     try {
-      clock.advance(72 * 3600);
-      expect(await store.queueExperienceReview()).toBeUndefined();
-      expect(await store.scheduledExperienceReview()).toBeUndefined();
-      for (const unit of ["one","two"]) {
-        await store.db.query("INSERT INTO operator_skill_heads(unit_id,skill_key,review_pending_at) VALUES (?,?,?)").run(unit, "example", store.timestamp());
-      }
-      clock.advance(2 * 3600);
-      expect(await store.queueExperienceReview()).toBeUndefined();
       await store.setPlatformRecord("platform_settings", { autonomy: { experienceReviewIntervalHours: 2 } });
-      const first = await store.queueExperienceReview();
-      expect(first?.message.metadata.kind).toBe("operator_experience_review");
-      expect(first?.message.metadata).not.toHaveProperty("unit_ids");
-      clock.advance(48 * 3600);
-      expect(await store.queueExperienceReview()).toBeUndefined();
-      await store.db.query("UPDATE operator_skill_heads SET review_pending_at=? WHERE unit_id=?").run(store.timestamp(), "two");
-      expect(await store.queueExperienceReview()).toBeUndefined();
-      expect(await store.scheduledExperienceReview()).toBeUndefined();
-      if (store instanceof SqliteStore) store.cancelForemanTurn(first!.envelope.id, "queued");
-      else await store.cancelForemanMessage(first!.envelope.id);
-      const next = await store.queueExperienceReview();
-      expect(next?.envelope.id).toBeDefined();
-      expect(next?.envelope.id).not.toBe(first?.envelope.id);
-      expect(await store.queueExperienceReview()).toBeUndefined();
+      const [first] = await store.scheduledForemanPatrols(1);
+      clock.advance(2 * 3600);
+      await store.appendEvent("operator.signal.recovered", { reason: "no new evidence" });
+      await Promise.all([store.recoverScheduledTasks(), store.recoverScheduledTasks()]);
+      expect(await store.listQueuedForemanMessageIds()).toEqual([]);
+      expect((await store.scheduledForemanPatrols(1))[0].id).not.toBe(first.id);
+      const skipped = async () => (await store.eventsAfter()).filter(event => event.type === foremanPatrolSkippedEvent).map(event => event.data);
+      expect(await skipped()).toEqual([{ ...first, reason: "no_changes" }]);
+
+      await store.appendEvent("artifact.created", { artifactId: "new-output" });
+      clock.advance(8 * 3600);
+      await Promise.all([store.recoverScheduledTasks(), store.recoverScheduledTasks()]);
+      const [scheduled] = await store.listQueuedForemanMessageIds();
+      const [turn] = (await store.listTalkMessages()).filter(message => message.metadata.kind === "foreman_patrol");
+      expect(turn.metadata).toMatchObject({ title: "厂长巡检", scheduled_at: store.timestamp() });
+      expect(turn.metadata).not.toHaveProperty("unit_ids");
+      expect(turn.body).toContain("产物验收");
+      expect((await store.eventsAfter()).filter(event => event.type === foremanPatrolScheduledEvent)).toHaveLength(1);
+
+      await store.db.query("INSERT INTO operator_skill_heads(unit_id,skill_key,review_pending_at) VALUES (?,?,?)")
+        .run("example", "lesson", store.timestamp());
+      const [overlapping] = await store.scheduledForemanPatrols(1);
+      clock.advance(2 * 3600);
+      await Promise.all([store.recoverScheduledTasks(), store.recoverScheduledTasks()]);
+      expect(await store.listQueuedForemanMessageIds()).toEqual([scheduled]);
+      expect(await skipped()).toEqual([{ ...first, reason: "no_changes" }, { ...overlapping, reason: "patrol_active" }]);
+      if (store instanceof SqliteStore) store.cancelForemanTurn(scheduled, "queued");
+      else await store.cancelForemanMessage(scheduled);
+      clock.advance(2 * 3600);
+      await store.recoverScheduledTasks();
+      const [next] = await store.listQueuedForemanMessageIds();
+      expect(next).toBeDefined();
+      expect(next).not.toBe(scheduled);
+      const later = (await store.listTalkMessages()).find(message => message.metadata.kind === "foreman_patrol" && message.metadata.previous_patrol_at);
+      expect(later?.body).toContain("上次巡检发起于");
+      expect((await store.eventsAfter()).filter(event => event.type === foremanPatrolScheduledEvent)).toHaveLength(2);
     } finally { await store.close(); }
   });
 
-  test(`${backend} skips one experience review occurrence and preserves changes for the next review`, async () => {
+  test(`${backend} cancels multiple scheduled patrols independently and preserves pending work`, async () => {
     const clock = new FakeClock();
     const store = backend === "sync" ? new SqliteStore(":memory:", ":memory:", { clock })
       : await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" })), { clock });
@@ -49,36 +66,95 @@ for (const backend of ["sync", "async"]) {
       const dueInHours = (hours: number) => new Date(clock.now().getTime() + hours * 3_600_000).toISOString();
       await store.db.query("INSERT INTO operator_skill_heads(unit_id,skill_key,review_pending_at) VALUES (?,?,?)").run("one", "example", store.timestamp());
       await store.setPlatformRecord("platform_settings", { autonomy: { experienceReviewIntervalHours: 80_000_000 } });
-      expect((await store.scheduledExperienceReview())?.scheduledAt).toBe(dueInHours(80_000_000));
-      expect(await store.queueExperienceReview()).toBeUndefined();
+      expect((await store.scheduledForemanPatrols(1))[0]?.scheduledAt).toBe(dueInHours(80_000_000));
+      await store.recoverScheduledTasks();
+      expect(await store.listQueuedForemanMessageIds()).toEqual([]);
       await store.setPlatformRecord("platform_settings", { autonomy: { experienceReviewIntervalHours: 2 } });
-      const first = (await store.scheduledExperienceReview())!;
+      const [first, second, third, fourth] = await store.scheduledForemanPatrols(4);
       expect(first.scheduledAt).toBe(dueInHours(2));
-      expect(await store.scheduledExperienceReview()).toEqual(first);
-      expect(await store.getPlatformRecord(experienceReviewStateKey)).toBeUndefined();
+      expect(second.scheduledAt).toBe(dueInHours(4));
       expect(await store.listQueuedForemanMessageIds()).toEqual([]);
 
       const skippedAt = store.timestamp();
-      const skips = await Promise.all([store.skipScheduledExperienceReview(first.id), store.skipScheduledExperienceReview(first.id)]);
+      const skips = await Promise.all([store.cancelScheduledForemanPatrol(second.id), store.cancelScheduledForemanPatrol(second.id)]);
       for (const receipt of skips) {
-        expect(receipt && ("review" in receipt ? receipt.review : receipt)).toEqual({ ...first, skippedAt });
+        expect(receipt && ("patrol" in receipt ? receipt.patrol : receipt)).toEqual({ ...second, cancelledAt: skippedAt });
       }
-      expect((await store.eventsAfter()).filter(event => event.type === experienceReviewSkippedEvent)).toHaveLength(1);
-      const next = (await store.scheduledExperienceReview())!;
-      expect(next.id).not.toBe(first.id);
-      expect(next.scheduledAt).toBe(dueInHours(4));
-      expect(await store.scheduledExperienceReview()).toEqual(next);
+      expect(await store.scheduledForemanPatrols(3)).toEqual([first, third, fourth]);
+      await store.cancelScheduledForemanPatrol(first.id);
+      expect(await store.scheduledForemanPatrols(2)).toEqual([third, fourth]);
+      expect((await store.eventsAfter()).filter(event => event.type === foremanPatrolCancelledEvent)).toHaveLength(2);
 
       clock.advance(2 * 3600);
-      expect(await store.queueExperienceReview()).toBeUndefined();
-      expect(await store.scheduledExperienceReview()).toEqual(next);
+      await store.recoverScheduledTasks();
+      expect(await store.listQueuedForemanMessageIds()).toEqual([]);
+      expect((await store.eventsAfter()).filter(event => event.type === foremanPatrolSkippedEvent)).toEqual([]);
       clock.advance(2 * 3600);
-      const [task, duplicate] = await Promise.all([store.queueExperienceReview(), store.queueExperienceReview()]);
-      expect([task, duplicate].filter(Boolean)).toHaveLength(1);
-      expect((task ?? duplicate)?.message.metadata.kind).toBe("operator_experience_review");
-      expect(await store.scheduledExperienceReview()).toBeUndefined();
-      expect(await store.skipScheduledExperienceReview(next.id)).toBeUndefined();
+      await store.recoverScheduledTasks();
+      expect(await store.listQueuedForemanMessageIds()).toEqual([]);
+      clock.advance(2 * 3600);
+      await Promise.all([store.recoverScheduledTasks(), store.recoverScheduledTasks()]);
+      expect(await store.listQueuedForemanMessageIds()).toHaveLength(1);
+      expect((await store.eventsAfter()).filter(event => event.type === foremanPatrolScheduledEvent)).toHaveLength(1);
+      expect(await store.cancelScheduledForemanPatrol(third.id)).toBeUndefined();
+      expect(await store.scheduledForemanPatrols(1)).toEqual([fourth]);
+
+      await store.setPlatformRecord("platform_settings", { autonomy: { experienceReviewIntervalHours: 3 } });
+      expect((await store.scheduledForemanPatrols(1))[0]?.scheduledAt).toBe(dueInHours(3));
+      expect(await store.cancelScheduledForemanPatrol(fourth.id)).toBeUndefined();
     } finally { await store.close(); }
+  });
+
+  test(`${backend} migrates a legacy skipped experience review from the existing schedule`, async () => {
+    const clock = new FakeClock();
+    const store = backend === "sync" ? new SqliteStore(":memory:", ":memory:", { clock })
+      : await AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: "sqlite://:memory:" })), { clock });
+    try {
+      const settings = { autonomy: { experienceReviewIntervalHours: 2 } };
+      await store.setPlatformRecord("platform_settings", settings);
+      const previous = { lastReview: "2025-12-31T23:00:00.000Z", lastSkip: { id: "old-id", scheduledAt: "2026-01-01T01:00:00.000Z", skippedAt: store.timestamp() } };
+      await store.setPlatformRecord(experienceReviewStateKey, previous);
+      await store.db.query("INSERT INTO operator_skill_heads(unit_id,skill_key,review_pending_at) VALUES (?,?,?)")
+        .run("example", "legacy", store.timestamp());
+      const [next] = await store.scheduledForemanPatrols(1);
+      expect(next.scheduledAt).toBe("2026-01-01T03:00:00.000Z");
+      const legacy = legacyExperienceReviewOccurrence(store.timestamp(), previous, settings);
+      expect(legacy?.scheduledAt).toBe(next.scheduledAt);
+      expect(await store.cancelScheduledForemanPatrol(previous.lastSkip.id)).toBeDefined();
+      expect(await store.cancelScheduledForemanPatrol(legacy!.id)).toBeDefined();
+      expect((await store.scheduledForemanPatrols(1))[0]?.scheduledAt).toBe("2026-01-01T05:00:00.000Z");
+    } finally { await store.close(); }
+  });
+
+  test(`${backend} restores the patrol schedule and exact cancellations after restarting`, async () => {
+    const root = mkdtempSync(join(tmpdir(), "mao-patrol-restart-"));
+    const path = join(root, "state.db");
+    const clock = new FakeClock();
+    const open = () => backend === "sync" ? Promise.resolve(new SqliteStore(path, ":memory:", { clock }))
+      : AsyncBusinessStore.open(AsyncProviderStateDatabase.from(new BunSqliteStateProvider({ dsn: `sqlite://${path.replaceAll("\\", "/")}` })), { clock });
+    let store: SqliteStore | AsyncBusinessStore | undefined;
+    try {
+      store = await open();
+      await store.setPlatformRecord("platform_settings", { autonomy: { experienceReviewIntervalHours: 2 } });
+      const [first, second, third] = await store.scheduledForemanPatrols(3);
+      await store.cancelScheduledForemanPatrol(first.id);
+      await store.appendEvent("operator.run.waiting_foreman", { runId: "needs-foreman" });
+      await store.close();
+      store = undefined;
+
+      clock.advance(2 * 3600);
+      store = await open();
+      expect(await store.scheduledForemanPatrols(2)).toEqual([second, third]);
+      await store.recoverScheduledTasks();
+      expect(await store.listQueuedForemanMessageIds()).toEqual([]);
+      clock.advance(2 * 3600);
+      await store.recoverScheduledTasks();
+      expect(await store.listQueuedForemanMessageIds()).toHaveLength(1);
+      expect(await store.scheduledForemanPatrols(1)).toEqual([third]);
+    } finally {
+      await store?.close();
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 }
 

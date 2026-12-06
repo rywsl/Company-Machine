@@ -15,6 +15,7 @@ import { businessSystemDisabled, callableMachineUnit, type ActionReceipt, type A
 import type { IngressRequest, IngressRoute, IngressTargetBinding } from "./db";
 import { factoryLinkFromRow, factoryLinkProblem, factoryLinksQuery, factoryLinksSchema, lockedFactoryLinksQueries, type FactoryLink, type FactoryLinkMutation, type FactoryLinkRow } from "./factory-links";
 import { factoryInputAssetsQuery, factoryInputCandidates, factoryRunInputSchema, insertRunUpstreamInput, rawFactoryInputs, rawInputUnavailable, selectFactoryInputOutputs, selectLocalInputAssets, selectLocalInputOutputs, selectRunUpstreamInput, upstreamInputUnavailable, type FactoryInputAccess, type FactoryInputAssetRow, type FactoryInputOutputRow, type FactoryInputSelection, type RunMaterialReference } from "./factory-run-inputs";
+import { foremanExperienceSchema } from "./foreman-experience";
 import { runningUnitActivityProjects, unitActivityChangedEvent } from "./factory-workarea-counts";
 import { businessRunInputs, preserveBusinessRunParameters } from "./business-run-parameters";
 import { repositoryReference, repositorySourcesToRemove } from "./project-sources";
@@ -33,8 +34,11 @@ import { dispatchBindingEvidence } from "./operator-dispatch-evidence";
 import { activeForemanProfileKey } from "./harness-verification";
 import { operatorBindingFaultReasons, operatorFaultEnvelopes, operatorFaultSchema, operatorFaultSignal, operatorFaultSignals, operatorFaultSource, recoverableOperatorFaults, verifiedOperatorFaults, type OperatorFaultDetails } from "./operator-faults";
 import { operatorSkillSchema } from "./operator-skills";
-import { activeExperienceReview, consumeExperienceChanges, experienceReviewMessage, experienceReviewOccurrence, experienceReviewSkippedEvent,
-  experienceReviewStateKey, lastSkippedExperienceReview, pendingExperienceReview } from "./operator-experience-review";
+import { activeForemanPatrol, cancellablePatrolId, consumeExperienceChanges, duePatrol, experienceReviewStateKey,
+  foremanPatrolCancelledEvent, foremanPatrolMessage, foremanPatrolScheduledEvent, foremanPatrolSchema, foremanPatrolSkippedEvent, foremanPatrolWork,
+  futurePatrolStart, initialPatrolSchedule, insertPatrolCancellation, lastSkippedExperienceReview, legacyExperienceReviewOccurrence,
+  parsePatrolOccurrenceId, patrolCancellation, patrolCancellationReceipt, patrolInterval, patrolOccurrence, pendingExperienceReview,
+  readPatrolSchedule, scheduledPatrols, upcomingPatrolCancellations, type PatrolCancellationRow } from "./operator-experience-review";
 import { hasMatchingOperatorFaultContract, insertOperatorFaultVerification, linkedVerifiedOperatorFaults, markOperatorFaultVerification, operatorFaultContract, operatorFaultVerificationSource, operatorFaultVerificationUnavailable, type OperatorFaultVerification } from "./operator-faults";
 import { recoverableOperatorFaultParams, retryFaultedUnit, unitFaultDetails } from "./operator-faults";
 import { faultTurnOutcome, followupEvidence, unattendedFaults, verifiedFaultEnvelope, type UnattendedFault } from "./operator-faults";
@@ -329,6 +333,7 @@ export class AsyncBusinessStore {
       );
       ${factoryRunSchema}
       ${factoryRunInputSchema}
+      ${foremanExperienceSchema}
       CREATE TABLE IF NOT EXISTS async_unit_execution (
         unit_run_id TEXT PRIMARY KEY, binding TEXT NOT NULL, official_session_id TEXT, checkpoint_engine VARCHAR(64)
       );
@@ -337,6 +342,7 @@ export class AsyncBusinessStore {
       );
       ${operatorFaultSchema}
       ${operatorSkillSchema}
+      ${foremanPatrolSchema}
       CREATE TABLE IF NOT EXISTS async_harness_cost_receipts (
         invocation_id VARCHAR(64) PRIMARY KEY, role VARCHAR(16) NOT NULL, owner_id VARCHAR(255) NOT NULL,
         source VARCHAR(32) NOT NULL, official_session_id VARCHAR(128) NOT NULL,
@@ -2704,52 +2710,82 @@ export class AsyncBusinessStore {
     });
   }
 
-  async scheduledExperienceReview() {
-    return this.readExperienceReview(this.db);
-  }
-
-  private async readExperienceReview(db: AsyncStateDatabase, previous?: Record<string, unknown>) {
-    const first = (await db.query<{ first_change: string | null }>(pendingExperienceReview).get())?.first_change;
-    if (!first) return;
-    const state = previous ?? (await this.getPlatformRecord(experienceReviewStateKey, db))?.value ?? {};
-    if (typeof state.inboxId === "string" && await db.query(activeExperienceReview).get(state.inboxId)) return;
-    return experienceReviewOccurrence(first, state, (await this.getPlatformRecord("platform_settings", db))?.value);
-  }
-
-  private async lockExperienceReview(db: AsyncStateDatabase) {
+  private async lockPatrolState(db: AsyncStateDatabase) {
     const key = this.dbDialect === "mysql" ? "`key`" : "key";
     await db.query(insertIgnore(this.dbDialect, "platform_kv", ["key", "value", "updated_at"], ["key"]))
       .run(experienceReviewStateKey, "{}", this.timestamp());
     const row = await db.query<{ value: string }>(`SELECT value FROM platform_kv WHERE ${key}=?${this.dbDialect === "sqlite" ? "" : " FOR UPDATE"}`).get(experienceReviewStateKey);
-    return parseJson(row?.value);
+    const state = parseJson(row?.value);
+    const schedule = readPatrolSchedule(state);
+    if (schedule) return { state, schedule };
+    const first = (await db.query<{ first_change: string | null }>(pendingExperienceReview).get())?.first_change;
+    const initialized = initialPatrolSchedule(state, this.clock.now().getTime(), first);
+    await this.setPlatformRecord(experienceReviewStateKey, { ...state, ...initialized }, db);
+    return { state, schedule: initialized };
   }
 
-  async skipScheduledExperienceReview(id: string) {
+  async scheduledForemanPatrols(limit: number) {
+    const existing = (await this.getPlatformRecord(experienceReviewStateKey))?.value;
+    const schedule = (existing && readPatrolSchedule(existing)) ?? (await this.atomic(db => this.lockPatrolState(db))).schedule;
+    const interval = patrolInterval((await this.getPlatformRecord("platform_settings"))?.value);
+    const start = futurePatrolStart(schedule, interval, this.clock.now().getTime());
+    if (!Number.isFinite(new Date(start).getTime())) return [];
+    const cancellations = await this.db.query<PatrolCancellationRow>(upcomingPatrolCancellations).all(start);
+    return scheduledPatrols(start, interval, limit, cancellations);
+  }
+
+  async cancelScheduledForemanPatrol(id: string) {
     return this.atomic(async db => {
-      const previous = await this.lockExperienceReview(db);
-      const replay = lastSkippedExperienceReview(previous.lastSkip);
-      if (replay?.id === id) return replay;
-      const occurrence = await this.readExperienceReview(db, previous);
-      if (!occurrence || occurrence.id !== id) return;
-      const review = { ...occurrence, skippedAt: this.timestamp() };
-      await this.setPlatformRecord(experienceReviewStateKey, { ...previous, lastSkip: review }, db);
-      await this.appendEventWith(db, experienceReviewSkippedEvent, review);
-      return review;
+      const { state, schedule } = await this.lockPatrolState(db);
+      const settings = (await this.getPlatformRecord("platform_settings", db))?.value;
+      const parsedId = parsePatrolOccurrenceId(id);
+      const old = parsedId === undefined ? lastSkippedExperienceReview(state.lastSkip) : undefined;
+      if (old?.id === id) return { id, scheduledAt: old.scheduledAt, cancelledAt: old.skippedAt };
+      const first = parsedId === undefined ? (await db.query<{ first_change: string | null }>(pendingExperienceReview).get())?.first_change : undefined;
+      const legacy = first ? legacyExperienceReviewOccurrence(first, state, settings) : undefined;
+      const ms = parsedId ?? (legacy?.id === id ? Date.parse(legacy.scheduledAt) : undefined);
+      if (ms === undefined) return;
+      const existing = await db.query<PatrolCancellationRow>(patrolCancellation).get(ms);
+      if (existing) return { ...patrolCancellationReceipt(existing), id };
+      if (cancellablePatrolId(id, schedule, patrolInterval(settings), this.clock.now().getTime(), legacy) === undefined) return;
+      const at = this.timestamp();
+      await db.query(insertPatrolCancellation).run(ms, at);
+      const patrol = { ...patrolOccurrence(ms), cancelledAt: at };
+      await this.appendEventWith(db, foremanPatrolCancelledEvent, patrol);
+      return { ...patrol, id };
     });
   }
 
-  async queueExperienceReview() {
-    const scheduled = await this.scheduledExperienceReview();
-    if (!scheduled || Date.parse(scheduled.scheduledAt) > this.clock.now().getTime()) return;
-    return this.atomic(async db => {
-      const previous = await this.lockExperienceReview(db);
+  async recoverScheduledTasks() {
+    await this.recoverOperatorFaults();
+    const state = (await this.getPlatformRecord(experienceReviewStateKey))?.value;
+    const schedule = state && readPatrolSchedule(state);
+    if (schedule && duePatrol(schedule, patrolInterval((await this.getPlatformRecord("platform_settings"))?.value), this.clock.now().getTime()) === undefined) return;
+    await this.atomic(async db => {
+      const { state, schedule } = await this.lockPatrolState(db);
       const now = this.timestamp();
-      const occurrence = await this.readExperienceReview(db, previous);
-      if (!occurrence || Date.parse(occurrence.scheduledAt) > Date.parse(now)) return;
-      if (!(await db.query(consumeExperienceChanges).run(now)).changes) return;
-      const task = await this.insertForemanTalk(db, experienceReviewMessage);
-      await this.setPlatformRecord(experienceReviewStateKey, { ...previous, lastReview: now, inboxId: task.envelope.id }, db);
-      return task;
+      const due = duePatrol(schedule, patrolInterval((await this.getPlatformRecord("platform_settings", db))?.value), Date.parse(now));
+      if (due === undefined) return;
+      const checked = { ...state, ...schedule, checkedThrough: due };
+      if (await db.query(patrolCancellation).get(due)) {
+        await this.setPlatformRecord(experienceReviewStateKey, checked, db);
+        return;
+      }
+      if (typeof state.inboxId === "string" && await db.query(activeForemanPatrol).get(state.inboxId)) {
+        await this.setPlatformRecord(experienceReviewStateKey, checked, db);
+        await this.appendEventWith(db, foremanPatrolSkippedEvent, { ...patrolOccurrence(due), reason: "patrol_active" });
+        return;
+      }
+      const seq = Number((await db.query<{ event_seq: number | null }>(foremanPatrolWork).get(schedule.lastEventSeq))?.event_seq ?? 0);
+      const experienceChanges = (await db.query(consumeExperienceChanges).run(now)).changes;
+      if (!seq && !experienceChanges) {
+        await this.setPlatformRecord(experienceReviewStateKey, checked, db);
+        await this.appendEventWith(db, foremanPatrolSkippedEvent, { ...patrolOccurrence(due), reason: "no_changes" });
+        return;
+      }
+      const task = await this.insertForemanTalk(db, foremanPatrolMessage(due, state));
+      await this.setPlatformRecord(experienceReviewStateKey, { ...checked, lastReview: now, lastEventSeq: seq || schedule.lastEventSeq, inboxId: task.envelope.id }, db);
+      await this.appendEventWith(db, foremanPatrolScheduledEvent, { ...patrolOccurrence(due), inboxId: task.envelope.id });
     });
   }
 

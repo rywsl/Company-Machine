@@ -45,7 +45,8 @@ import { foremanMailboxBindingScope, foremanMailboxPermissionGrantScope, foreman
 import { foremanMailboxHarnessConfigurer, foremanMailboxRunVerification } from "./foreman-mailbox";
 import { faultWaitNotCancellable, operatorFaultVerificationUnavailable, parseFaultWaitCancellation } from "./operator-faults";
 import { publicFaultExternalWait } from "./operator-faults";
-import { experienceReviewNotSkippable, experienceReviewOccurrenceId, invalidExperienceReview, readScheduledTasks, scheduledTaskAccessDenied, scheduledTasksPath, skipExperienceReviewPath } from "./scheduled-tasks";
+import { cancelForemanPatrolPath, experienceReviewNotSkippable, invalidExperienceReview, readScheduledTasks,
+  scheduledPatrolId, scheduledPatrolLimit, scheduledTaskAccessDenied, scheduledTasksPath, skipExperienceReviewPath } from "./scheduled-tasks";
 import { businessResourceRoutes, recoverBusinessResourceWaits } from "./business-resource-grants";
 import { factoryTargetUnavailable, type FactoryRunContinuation } from "./factory-run";
 import { prepareProjectSources, type PrepareProjectSources } from "./project-source-mounts";
@@ -1126,22 +1127,15 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       return run ? { id: run.id } : undefined;
     },
   });
-  let nextExperienceCheck = 0;
   const recoverQueuedWork = () => {
     if (stopped || options.dispatchWork === false) return;
-    const now = store.clock.now().getTime();
-    if (now >= nextExperienceCheck) {
-      const review = store.queueExperienceReview();
-      nextExperienceCheck = now + 60_000;
-      for (const event of review?.events ?? []) events.notifyCommitted(event);
-    }
     recoverStaleForemanClaims();
     store.settleInformationalForemanTurns();
     store.recoverForemanPlanApprovals((event) => events.notifyCommitted(event));
     store.expireHumanActionCards(store.timestamp());
     store.recoverAppliedForemanActions();
     store.recoverOperatorNetworkWaits();
-    for (const event of store.recoverOperatorFaults()) events.notifyCommitted(event);
+    for (const event of store.recoverScheduledTasks()) events.notifyCommitted(event);
     store.reconcileCapabilityResolutionCards();
     if (hasForeman()) {
       for (const id of store.listQueuedForemanMessageIds()) runInBackground(foreman.dispatch(id));
@@ -3006,17 +3000,21 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     }
     if (url.pathname === scheduledTasksPath && request.method === "GET") {
       if (!principal || foremanMailboxRequests.has(request)) return response(scheduledTaskAccessDenied, 403);
-      const review = principal.role === "admin" ? store.scheduledExperienceReview() : undefined;
-      return response(readScheduledTasks(store.db, principal, review));
+      const patrols = principal.role === "admin" ? store.scheduledForemanPatrols(scheduledPatrolLimit(url.searchParams.get("patrolLimit"))) : undefined;
+      return response(readScheduledTasks(store.db, principal, patrols));
     }
-    if (url.pathname === skipExperienceReviewPath && request.method === "POST") {
+    if ((url.pathname === cancelForemanPatrolPath || url.pathname === skipExperienceReviewPath) && request.method === "POST") {
       if (principal?.role !== "admin" || foremanMailboxRequests.has(request)) return response(scheduledTaskAccessDenied, 403);
-      const occurrenceId = experienceReviewOccurrenceId(await readJson(request));
+      const occurrenceId = scheduledPatrolId(await readJson(request));
       if (!occurrenceId) return response(invalidExperienceReview, 400);
-      const result = store.skipScheduledExperienceReview(occurrenceId);
+      const result = store.cancelScheduledForemanPatrol(occurrenceId);
       if (!result) return response(experienceReviewNotSkippable, 409);
       for (const event of result.events) events.notifyCommitted(event);
-      return response({ status: "skipped", review: result.review });
+      if (url.pathname === skipExperienceReviewPath) {
+        const { id, scheduledAt, cancelledAt } = result.patrol;
+        return response({ status: "skipped", review: { id, scheduledAt, skippedAt: cancelledAt } });
+      }
+      return response({ status: "cancelled", patrol: result.patrol });
     }
     if (url.pathname === "/api/v1/platform/settings" && request.method === "GET") {
       if (principal?.scoped && principal.role !== "admin" && principal.role !== "foreman") {

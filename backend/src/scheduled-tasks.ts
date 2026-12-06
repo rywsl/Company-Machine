@@ -2,14 +2,21 @@ import { publicFaultExternalWait, scheduledFaultExternalWaits, type FaultExterna
 import { sanitizePortableText } from "./portable-sanitizer";
 import { buildInClause } from "./sql";
 import type { AsyncStateDatabase, StateDatabase } from "./state-database";
+import type { ForemanPatrolOccurrence } from "./operator-experience-review";
 
 export const scheduledTasksPath = "/api/web/settings/scheduled-tasks";
 export const skipExperienceReviewPath = scheduledTasksPath + "/experience-review/skip";
+export const cancelForemanPatrolPath = scheduledTasksPath + "/foreman-patrol/cancel";
 export const invalidExperienceReview = { code: "EXPERIENCE_REVIEW_INVALID", message: "请选择计划任务中的巡检" };
 export const experienceReviewNotSkippable = { code: "EXPERIENCE_REVIEW_NOT_SKIPPABLE", message: "这次巡检已变化，请刷新计划任务" };
 export const scheduledTaskAccessDenied = { code: "FORBIDDEN_ROLE", message: "当前身份没有此计划任务操作的权限" };
 
-export function experienceReviewOccurrenceId(input: Record<string, unknown>): string | undefined {
+export function scheduledPatrolLimit(value: string | null): number {
+  if (value === null || !/^\d{1,3}$/.test(value)) return 3;
+  return Math.max(1, Math.min(100, Number(value)));
+}
+
+export function scheduledPatrolId(input: Record<string, unknown>): string | undefined {
   return typeof input.id === "string" && /^[a-zA-Z0-9_.:@-]{1,192}$/.test(input.id) ? input.id : undefined;
 }
 
@@ -29,7 +36,6 @@ type ScheduledFaultWaitRow = {
   unit_name: string;
   attempt: number;
 };
-type ExperienceReview = { id: string; scheduledAt: string };
 
 function faultFollowup(row: ScheduledFaultWaitRow, cancellable: boolean) {
   let wait: FaultExternalWait | undefined;
@@ -54,9 +60,9 @@ function faultFollowup(row: ScheduledFaultWaitRow, cancellable: boolean) {
   };
 }
 
-export function readScheduledTasks(database: StateDatabase, principal: Principal, experienceReview?: ExperienceReview): ReturnType<typeof scheduledTaskList>;
-export function readScheduledTasks(database: AsyncStateDatabase, principal: Principal, experienceReview?: ExperienceReview): Promise<ReturnType<typeof scheduledTaskList>>;
-export function readScheduledTasks(database: StateDatabase | AsyncStateDatabase, principal: Principal, experienceReview?: ExperienceReview) {
+export function readScheduledTasks(database: StateDatabase, principal: Principal, patrols?: readonly ForemanPatrolOccurrence[]): ReturnType<typeof scheduledTaskList>;
+export function readScheduledTasks(database: AsyncStateDatabase, principal: Principal, patrols?: readonly ForemanPatrolOccurrence[]): Promise<ReturnType<typeof scheduledTaskList>>;
+export function readScheduledTasks(database: StateDatabase | AsyncStateDatabase, principal: Principal, patrols?: readonly ForemanPatrolOccurrence[]) {
   const { role, scoped, businessSystems, projects } = principal;
   const params: unknown[] = ['%"externalWait"%'];
   let sql = scheduledFaultExternalWaits;
@@ -72,12 +78,12 @@ export function readScheduledTasks(database: StateDatabase | AsyncStateDatabase,
   }
   const rows = database.query<ScheduledFaultWaitRow>(sql).all(...params);
   const project = (data: ScheduledFaultWaitRow[]) => scheduledTaskList(data, role === "admin" || role === "foreman",
-    role === "admin" ? experienceReview : undefined);
+    role === "admin" ? patrols : undefined);
   return Array.isArray(rows) ? project(rows) : rows.then(project);
 }
 
-function scheduledTaskList(rows: ScheduledFaultWaitRow[], cancellable: boolean, review?: ExperienceReview) {
+function scheduledTaskList(rows: ScheduledFaultWaitRow[], cancellable: boolean, patrols: readonly ForemanPatrolOccurrence[] = []) {
   const items = rows.flatMap(row => faultFollowup(row, cancellable) ?? []);
-  const tasks = review ? [...items, { ...review, kind: "experience_review" as const, cancellable: true }] : items;
+  const tasks = [...items, ...patrols.map(patrol => ({ ...patrol, kind: "foreman_patrol" as const, cancellable: true }))];
   return { items: tasks.sort((a, b) => Date.parse(a.scheduledAt) - Date.parse(b.scheduledAt) || a.id.localeCompare(b.id)) };
 }

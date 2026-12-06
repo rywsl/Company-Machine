@@ -1,4 +1,4 @@
-type Scope = "platform" | "factory" | "system" | "project" | "unit" | "run" | "signal" | "authorization" | "turn" | "workspace" | "maintenance";
+type Scope = "platform" | "factory" | "system" | "project" | "unit" | "run" | "signal" | "authorization" | "turn" | "workspace" | "maintenance" | "experience";
 type Effect = "read" | "write";
 type Channel = "mailbox" | "machine-development" | "maintenance";
 
@@ -14,6 +14,7 @@ const authorization: Record<Scope, string[]> = {
   turn: ["activeForemanTurn"],
   workspace: ["activeForemanTurn", "projectScope", "turnWorkspace"],
   maintenance: ["registeredMaintenanceService", "registeredResourceOrRelease"],
+  experience: ["activeForemanTurn", "currentWorkScope"],
 };
 
 type Capability = {
@@ -45,6 +46,8 @@ const entries = [
   capability("management.capabilities", "read", "turn", "", "prefix"),
   capability("management.help", "read", "turn", "op"),
   capability("foreman.diagnostics.get", "read", "turn"),
+  capability("foreman.experience.list", "read", "experience", "", "key"),
+  capability("foreman.experience.save", "write", "experience", "key appliesWhen guidance", "", "foreman.experience.list"),
   capability("factory.resources", "read", "factory", "", "after q"),
   capability("factory.links", "read", "factory"),
   capability("factory.link.connect", "write", "factory", "sourceSystemId targetSystemId", "", "factory.links"),
