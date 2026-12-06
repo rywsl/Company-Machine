@@ -663,12 +663,14 @@ cases:
 - 归属规则保证：任何新加的模块（包括厂长写错的、或者恶意的）都只能**增加**诊断，不能让已有的诊断消失。参考用例：`factory.constitution/constitution-cannot-suppress-kernel`、`factory.host/constitution-cannot-write-kernel-relations`。
 - 宪法缺失本身就是 error（`E-CONSTITUTION`），所以“删掉宪法”不是绕过检查的办法。
 
-**示例：人收紧宪法**
+参考宪法不设成本上限。工位、产线和其他应用自己的预算继续按显式配置执行。真人可以签批新的宪法预算规则。
+
+**在自定义宪法中增加工位成本上限**
 
 ```
 module constitution.invariants.
 rel limit(name: string, value: float).
-limit("station_budget_usd", 4.0).          // 从 20.0 收紧到 4.0
+limit("station_budget_usd", 4.0).
 diag("E-INVARIANT", S + "/limits", "单个工位的预算上限 " + string(B) + " USD 超过宪法上限 " + string(M) + " USD") :-
     station_budget(S, B), limit("station_budget_usd", M), B > M.
 ```
