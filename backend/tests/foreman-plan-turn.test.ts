@@ -5,23 +5,41 @@ import { foremanTurnPresentation, isForemanReply } from "../../frontend/src/fore
 import { groupForemanTalk } from "../../frontend/src/foreman-talk-history";
 import type { ForemanTurn } from "../../frontend/src/types";
 
-test("keeps each trigger with its own reply and moves newly completed turns to the bottom", () => {
+test("orders Foreman turns by when they began while their replies and status change", () => {
   const turns: Record<string, ForemanTurn> = {
-    a: { id: "first", messageId: "a", status: "claimed", queuedAt: "2026-01-01T09:00Z", cancellable: true },
-    b: { id: "second", messageId: "b", status: "done", completedAt: "2026-01-01T09:02Z", cancellable: false },
+    a: { id: "first", messageId: "a", status: "claimed", createdAt: "2026-01-01T09:00Z", cancellable: true },
+    b: { id: "second", messageId: "b", status: "done", queuedAt: "2026-01-01T09:01Z", completedAt: "2026-01-01T09:04Z", cancellable: false },
     c: { id: "third", messageId: "c", status: "cancelled", cancellable: false },
   };
   const messages = [
     { id: "a", role: "user" }, { id: "b", role: "operator", metadata: { source_inbox_id: "first" } },
     { id: "reply2", role: "foreman", metadata: { inbox_id: "second" } },
-    { id: "c", role: "user" }, { id: "live-first", role: "foreman", metadata: { inbox_id: "first" } },
+    { id: "c", role: "user", at: "2026-01-01T09:02Z" }, { id: "live-first", role: "foreman", metadata: { inbox_id: "first" } },
   ];
-  const groups = groupForemanTalk(messages, turns);
-  expect(groups.map(group => group.key)).toEqual(["first", "third", "second"]);
-  expect(groups.at(-1)?.source?.id).toBe("b");
-  expect(groups.at(-1)?.replies.map(reply => reply.id)).toEqual(["reply2"]);
-  turns.a = { ...turns.a, status: "done", completedAt: "2026-01-01T09:04Z" };
-  expect(groupForemanTalk(messages, turns).map(group => group.key)).toEqual(["third", "second", "first"]);
+  const chronology = ["first", "second", "third"];
+  const groups = groupForemanTalk(messages.slice(1), turns);
+  expect(groups.map(group => group.key)).toEqual(chronology);
+  expect(groups[1].source?.id).toBe("b");
+  expect(groups[1].replies.map(reply => reply.id)).toEqual(["reply2"]);
+  turns.a = { ...turns.a, status: "done", completedAt: "2026-01-01T09:06Z" };
+  const lateReply = { id: "reply1", role: "foreman", createdAt: "2026-01-01T09:06Z", metadata: { inbox_id: "first" } };
+  const refreshed = [...messages.filter(message => message.id !== "live-first"), lateReply];
+  expect(groupForemanTalk(refreshed, turns).map(group => group.key)).toEqual(chronology);
+  turns.a = { ...turns.a, status: "queued", queuedAt: "2026-01-01T09:09Z" };
+  expect(groupForemanTalk(refreshed, turns).map(group => group.key)).toEqual(chronology);
+});
+
+test("uses stable ties and preserves legacy chat records", () => {
+  const at = "2026-01-01T09:00:00Z";
+  const messages = [
+    { id: "source-b", role: "user", at, metadata: { inbox_id: "same-b" } },
+    { id: "source-a", role: "user", at, metadata: { inbox_id: "same-a" } },
+    { id: "legacy-reply", role: "foreman", createdAt: "2026-01-01T08:00Z" },
+    { id: "legacy-undated", role: "user", createdAt: "invalid" },
+  ];
+  const keys = ["unlinked:legacy-undated", "unlinked:legacy-reply", "same-a", "same-b"];
+  expect(groupForemanTalk(messages, {}).map(group => group.key)).toEqual(keys);
+  expect(groupForemanTalk([...messages].reverse(), {}).map(group => group.key)).toEqual(keys);
 });
 import { ForemanPlanTurn } from "../src/foreman-plan-turn";
 import { nextForemanPlan, type ForemanPlan, type ForemanPlanEntry } from "../src/foreman-plans";

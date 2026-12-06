@@ -747,6 +747,7 @@ export interface ForemanTurn {
   messageId: string;
   status: "queued" | "claimed" | "processing" | "done" | "completed" | "failed" | "cancelled" | "blocked" | "waiting_foreman" | "waiting_foreman_runtime";
   cancellable: boolean;
+  createdAt?: string;
   queuedAt?: string;
   startedAt?: string;
   lastEventAt?: string;

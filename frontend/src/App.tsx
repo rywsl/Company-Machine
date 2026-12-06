@@ -1585,6 +1585,7 @@ function readForemanTurn(input: unknown): ForemanTurn | undefined {
     messageId,
     status: status as ForemanTurn["status"],
     cancellable: cancellable === true || (cancellable === undefined && status === "queued"),
+    createdAt: timestamp("createdAt", "created_at"),
     queuedAt: timestamp("queuedAt", "queued_at"),
     startedAt: timestamp("startedAt", "started_at"),
     lastEventAt: timestamp("lastEventAt", "last_event_at"),
@@ -4499,7 +4500,7 @@ export function App(): ReactElement {
     setForemanTurns((current) => {
       const previous = current[turn.messageId];
       if (!requeued && previous && foremanTurnStatus[previous.status].rank > foremanTurnStatus[turn.status].rank) return current;
-      return { ...current, [turn.messageId]: turn };
+      return { ...current, [turn.messageId]: { ...turn, createdAt: previous?.createdAt ?? turn.createdAt } };
     });
   }, []);
 
