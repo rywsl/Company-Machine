@@ -3449,7 +3449,7 @@ export class SqliteStore {
     }).immediate();
   }
 
-  cancelForemanTurn(id: string, expected: "queued" | "claimed", claimToken?: string, resume?: { profileId: string; sessionId: string }) {
+  cancelForemanTurn(id: string, expected: "queued" | "claimed" | "paused", claimToken?: string, resume?: { profileId: string; sessionId: string }) {
     return this.db.transaction(() => {
       const completedAt = this.timestamp();
       const current = this.db.query<{ started_at: string | null; queued_at: string | null; created_at: string; status: string }>(
