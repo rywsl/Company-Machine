@@ -51,6 +51,7 @@ import { exportBusinessBundleResponse, importBusinessBundleResponse, installBusi
 import { archiveDownloadResponse, handleArchiveUpload } from "./archive-transfer";
 import { createAsyncDispatchers, executeAsyncMachine, offlineObjectiveProfileDigest, runOfflineObjectiveHarness, type AsyncCoordinatorOptions, type AsyncLegacyRuntime } from "./async-coordinators";
 import { createForemanResearchGateway } from "./foreman-research";
+import { ResearchBrowserRuntime } from "./research-browser";
 import { AsyncBusinessKernel } from "./async-kernel";
 import { runAcceptanceFailure, type FactoryRunContinuation } from "./factory-run";
 import { readAssetFactoryConfig, rejectKnownAssetSecrets, withActiveAssetSnapshot } from "./asset-cli";
@@ -277,7 +278,7 @@ export interface AsyncDispatchers {
 
 export type AsyncBusinessAppOptions = AsyncStorageFactoryOptions & Pick<ArchiveReviewContext, "archiveHarnessProfiles" | "archiveHarnessSecretRef"> & {
   browser?: { executable?: string; allowLoopback?: boolean };
-  browserOwner?: { managedBrowser: ManagedBrowser; workbench: BrowserWorkbench };
+  browserOwner?: { managedBrowser: ManagedBrowser; workbench: BrowserWorkbench; researchBrowser?: ResearchBrowserRuntime };
   dispatchers?: AsyncDispatchers;
   cwd?: string;
   spawn?: OfficialSpawn;
@@ -365,6 +366,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
   const asyncRoot = resolve(options.root ?? options.env?.FACTORY_ROOT ?? process.env.FACTORY_ROOT ?? ".factory");
   const platformBackupRoot = resolve(options.env?.MAO_PLATFORM_BACKUP_ROOT ?? process.env.MAO_PLATFORM_BACKUP_ROOT ?? join(options.root ?? options.env?.FACTORY_ROOT ?? process.env.FACTORY_ROOT ?? ".factory", "platform-backups"));
   const managedBrowser = options.browserOwner?.managedBrowser ?? new ManagedBrowser({ root: join(asyncRoot, "browser"), ...options.browser });
+  const researchBrowser = options.browserOwner?.researchBrowser ?? new ResearchBrowserRuntime({ root: join(asyncRoot, "research-browser"), executable: options.browser?.executable });
   const graphShadowProvider = readGraphShadowProviderApproval((options.env ?? process.env).MAO_GRAPH_SHADOW_PROVIDER);
   const harnessDirectory = options.archiveHarnessProfiles && options.archiveHarnessSecretRef
     ? { profiles: options.archiveHarnessProfiles, secretRef: options.archiveHarnessSecretRef }
@@ -482,7 +484,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     const latest = await currentProfile();
     return latest?.image === image && latest.image_origin === "managed" ? latest : undefined;
   };
-  const foremanResearch = createForemanResearchGateway();
+  const foremanResearch = createForemanResearchGateway({ browser: researchBrowser });
   const dispatchersPromise: Promise<AsyncDispatchers> = Promise.all([storePromise, kernelPromise, machineWeb]).then(([store, kernel, web]) => options.dispatchers ?? createAsyncDispatchers({
     skills: new OperatorSkills(store.db, storage.blob, () => store.clock.now().toISOString()),
     machineDevelopment:web.development,
@@ -500,6 +502,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       return fetch(request);
     },
     research: foremanResearch,
+    researchBrowser,
     registerRepository: (input) => registerRepository(store, input),
     captureProjectSource: (workspace, directory, container, repoUrl) => captureAuthoredProjectSource(storage.blob, workspace, directory, container, repoUrl),
     checkoutAuthoredProject: async (workspace, container, id, input) => {
@@ -3558,6 +3561,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
     await Promise.allSettled([objectiveWorkers?.close(), objectiveCloseout?.close(), closingObjectiveCycle]);
     await Promise.all([dispatchersPromise.then((value) => value.close?.()), kernelPromise.then((value) => value.close())]);
     await Promise.allSettled([...activeDispatches.values(), ...activeFactoryContinuations.values()]);
+    if (!options.browserOwner?.researchBrowser) await researchBrowser.closeAll();
     if (!options.browserOwner) await browserWorkbench.then(value => value.close());
     await deliveryPromise.then((value) => value.close());
     await machineWeb.then(value => value.close());

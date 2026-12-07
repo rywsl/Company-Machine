@@ -57,6 +57,7 @@ import { DeepSeekCheckpointHandoffRun, type DeepSeekHandoffStorage } from "./dee
 import { validateOperatorSandboxGrant, type OperatorSandboxGrant } from "./runtime-revisions";
 import { businessResourceSignal, listBusinessResourceGrants, readBoundBusinessSecrets } from "./business-resource-grants";
 import { scriptMachineCall } from "./run-work-log";
+import type { ResearchBrowserRuntime } from "./research-browser";
 
 export interface AsyncCoordinatorOptions {
   authoredMachines?: AuthoredMachineRuntime;
@@ -90,6 +91,7 @@ export interface AsyncCoordinatorOptions {
   foremanWorkspaceRoot?: string;
   factoryRoot?: string;
   research?: ForemanResearchGateway;
+  researchBrowser?: ResearchBrowserRuntime;
 }
 
 export interface AsyncLegacyRuntime {
@@ -980,7 +982,7 @@ export class AsyncOperatorCoordinator {
         async () => !signal.aborted && await store.ownsUnitRunClaim(unitRunId, claimId),
         (event, data) => store.appendEvent(event, data), this.options.machineDevelopment && machineWorkspace ? {
           service: this.options.machineDevelopment, workspace: { root: machineWorkspace, container: true, target: machineWorkspaceTarget },
-        } : undefined);
+        } : undefined, this.options.researchBrowser);
       mailbox = openOperatorMailbox((args) => report(args, args.requires_action !== false), calls, tools);
       const contractRoot = writePlatformContract(join(mailbox.root, "platform"), "script");
       const mounts: Mount[] = [
@@ -1225,7 +1227,7 @@ export class AsyncOperatorCoordinator {
           async () => !signal.aborted && await store.ownsUnitRunClaim(claimed.id, claimId),
           (event, data) => store.appendEvent(event, data), this.options.machineDevelopment && machineWorkspace ? {
             service: this.options.machineDevelopment, workspace: { root: machineWorkspace, container: Boolean(profile.image), target: profile.image ? machineWorkspaceTarget : undefined },
-          } : undefined);
+          } : undefined, this.options.researchBrowser);
         mailbox = openOperatorMailbox(async (args) => {
           await verifyOwnership();
           const safe = redactCredentialValues(args, environment) as Record<string, unknown>;

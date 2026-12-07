@@ -75,7 +75,7 @@ export type ForemanPermissionSignal = {
 };
 
 export type ForemanResearchGateway = {
-  execute: (op: "research.fetch" | "research.search", args: Record<string, unknown>, context: { inboxId: string; projectId?: string }) => Promise<unknown>;
+  execute: (op: "research.fetch" | "research.search" | "research.browser.open" | "research.browser.observe" | "research.browser.step" | "research.browser.close", args: Record<string, unknown>, context: { inboxId: string; projectId?: string }) => Promise<unknown>;
 };
 
 export const foremanPermissionSignalQuery = `
@@ -795,7 +795,7 @@ export function openForemanMailbox(scope: Scope, fetchBusiness: FetchBusiness, r
           const result = await scope.diagnostics();
           return result ? { id, ok: true, result, error: null } : denied(id, "FOREMAN_MAILBOX_CLOSED", "厂长邮箱已关闭");
         }
-        if (op === "research.fetch" || op === "research.search") {
+        if (op === "research.fetch" || op === "research.search" || op === "research.browser.open" || op === "research.browser.observe" || op === "research.browser.step" || op === "research.browser.close") {
           if (scope.readOnly) return denied(id, "FOREMAN_MAILBOX_READ_ONLY", "运行结果通知不允许启动外部研究");
           if (!scope.research) return denied(id, "FOREMAN_RESEARCH_UNAVAILABLE", "当前 Foreman 没有外部研究能力");
           try {
