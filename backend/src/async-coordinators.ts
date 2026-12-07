@@ -789,7 +789,7 @@ export class AsyncOperatorCoordinator {
   private async advance(runId: string): Promise<boolean> {
     const store = this.options.store;
     const run = await store.getBusinessRun(runId);
-    if (!run || run.status === "cancelled" || run.status === "completed" || this.closed) return false;
+    if (!run || run.status === "cancelled" || run.status === "completed" || run.status === "paused" || this.closed) return false;
     const { edges, dispatchAllowed } = await store.getBusinessRunPlan(runId);
     if (!dispatchAllowed) return false;
     await store.resumeHarnessRuns({ runId });
@@ -833,7 +833,10 @@ export class AsyncOperatorCoordinator {
         }
         continue;
       }
-      const recovering = queued.error === "worker-stale-recovered";
+      // A paused run keeps its official Harness session in the execution snapshot.
+      // Treat that persisted cursor as resumable work and require the Harness to
+      // restore it instead of silently starting a fresh session.
+      const recovering = queued.error === "worker-stale-recovered" || Boolean(execution.resumeId);
       const prepared = profile && this.options.prepareHarnessImage
         ? await this.options.prepareHarnessImage(profile, { frozen: recovering || Boolean(execution.resumeId || execution.checkpointEngine) })
         : profile;

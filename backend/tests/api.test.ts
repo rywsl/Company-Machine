@@ -78,6 +78,22 @@ describe("Bun business backend", () => {
     } finally { app.stop(); }
   });
 
+  test("pauses and resumes a business run through the same control API", async () => {
+    const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:", dispatchWork: false });
+    try {
+      const system = app.store.createBusinessSystem({ name: "Pause control" });
+      app.store.createBusinessUnit({ id: "pause-operator", businessSystemId: system.id, kind: "operator", name: "Operator", status: "ready", metadata: {} });
+      const run = app.store.createBusinessRun(system.id);
+      expect(run?.status).toBe("queued");
+      const paused = await app.fetch(new Request(`http://localhost/api/v1/runs/${run!.id}/pause`, { method: "POST" }));
+      expect(await jsonResponse(paused)).toMatchObject({ status: "paused" });
+      expect(app.store.listUnitRuns(run!.id)[0]?.status).toBe("paused");
+      const resumed = await app.fetch(new Request(`http://localhost/api/v1/runs/${run!.id}/resume`, { method: "POST" }));
+      expect(await jsonResponse(resumed)).toMatchObject({ status: "queued" });
+      expect(app.store.listUnitRuns(run!.id)[0]?.status).toBe("queued");
+    } finally { app.stop(); }
+  });
+
   test("rolls back project intake when it cannot record the Foreman request", async () => {
     const app = createApp({ dbPath: ":memory:", legacyPath: ":memory:" });
     const notifications: string[] = [];

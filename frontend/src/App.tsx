@@ -46,8 +46,10 @@ import {
   getRunInputCandidates,
   getTalk,
   markProjectResourceReady,
+  pauseBusinessRun,
   putProjectSecret,
   retryBusinessRun,
+  resumeBusinessRun,
   resetForemanSessions,
   sendArtifactFeedback,
   sendTalk,
@@ -1619,6 +1621,7 @@ function readForemanTurn(input: unknown): ForemanTurn | undefined {
 const businessRunLabels: Record<string, string> = {
   queued: "排队中",
   running: "运行中",
+  paused: "已暂停",
   completed: "已完成",
   failed: "失败",
   cancelled: "已取消",
@@ -2166,7 +2169,7 @@ function BusinessRunsPanel({
   const [loadError, setLoadError] = useState("");
   const [expanded, setExpanded] = useState(true);
   const [creatingMode, setCreatingMode] = useState<BusinessRunMode | null>(null);
-  const [busyRunAction, setBusyRunAction] = useState<{ id: string; action: "dispatch" | "cancel" | "retry" } | null>(null);
+  const [busyRunAction, setBusyRunAction] = useState<{ id: string; action: "dispatch" | "pause" | "resume" | "cancel" | "retry" } | null>(null);
   const runsRequest = useRef<AbortController | null>(null);
   const materials = useMemo(() => (upstream?.rawInputs ?? []).map((asset) => ({
     ...asset,
@@ -2260,15 +2263,17 @@ function BusinessRunsPanel({
     return () => window.clearTimeout(timer);
   }, [refresh, revision]);
 
-  const runAction = async (action: "dispatch" | "cancel" | "retry", run: BusinessRunSummary) => {
+  const runAction = async (action: "dispatch" | "pause" | "resume" | "cancel" | "retry", run: BusinessRunSummary) => {
     if (busyRunAction) return;
     setBusyRunAction({ id: run.id, action });
     setMessage("");
     try {
       if (action === "dispatch") await dispatchBusinessRun(run.id);
+      else if (action === "pause") await pauseBusinessRun(run.id);
+      else if (action === "resume") await resumeBusinessRun(run.id);
       else if (action === "cancel") await cancelBusinessRun(run.id);
       else await retryBusinessRun(run.id);
-      setMessage(action === "retry" ? "重试已提交，正在重新派发运行。" : "操作已提交。");
+      setMessage(action === "retry" ? "重试已提交，正在重新派发运行。" : action === "pause" ? "会话已暂停，可从当前会话继续。" : action === "resume" ? "会话已继续，正在恢复当前会话。" : "操作已提交。");
       void refresh(true);
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "运行操作失败");
@@ -2483,8 +2488,18 @@ function BusinessRunsPanel({
                             </button>
                           )}
                           {active && (
+                            <button type="button" className="text-button" disabled={busyRunAction !== null} onClick={() => void runAction("pause", run)}>
+                              {busyRunAction?.id === run.id && busyRunAction.action === "pause" ? "暂停中…" : "暂停"}
+                            </button>
+                          )}
+                          {(run.status === "queued" || run.status === "running" || run.status === "paused") && (
                             <button type="button" className="text-button" disabled={busyRunAction !== null} onClick={() => void runAction("cancel", run)}>
                               {busyRunAction?.id === run.id && busyRunAction.action === "cancel" ? "取消中…" : "取消"}
+                            </button>
+                          )}
+                          {run.status === "paused" && (
+                            <button type="button" className="text-button" disabled={busyRunAction !== null} onClick={() => void runAction("resume", run)}>
+                              {busyRunAction?.id === run.id && busyRunAction.action === "resume" ? "继续中…" : "继续会话"}
                             </button>
                           )}
                           {run.status === "failed" && (

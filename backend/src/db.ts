@@ -1425,6 +1425,38 @@ export class SqliteStore {
     }).immediate();
   }
 
+  /** Pause an active run while retaining the Harness session/checkpoint for continuation. */
+  pauseBusinessRun(runId: string): BusinessRun | undefined {
+    return this.db.transaction(() => {
+      const run = this.getBusinessRun(runId);
+      if (!run || !["queued", "running"].includes(run.status)) return run;
+      const timestamp = this.timestamp();
+      const activeProjects = this.db.query<{ project_id: string | null }>(runningUnitActivityProjects).all(runId);
+      this.db.query("UPDATE business_runs SET status='paused', updated_at=? WHERE id=? AND status IN ('queued','running')").run(timestamp, runId);
+      this.db.query("UPDATE unit_runs SET status='paused', error='run-paused', updated_at=? WHERE run_id=? AND status IN ('queued','running','waiting_resources')").run(timestamp, runId);
+      this.db.query("UPDATE machine_attempts SET status='failed', error='run-paused', finished_at=? WHERE unit_run_id IN (SELECT id FROM unit_runs WHERE run_id=?) AND status='running'").run(timestamp, runId);
+      this.db.query("DELETE FROM unit_run_owners WHERE unit_run_id IN (SELECT id FROM unit_runs WHERE run_id=?)").run(runId);
+      this.db.query("DELETE FROM business_run_dispatch WHERE run_id=?").run(runId);
+      for (const { project_id } of activeProjects) this.appendUnitActivityChanged(run.businessSystemId, project_id);
+      this.appendEvent("business.run.paused", { runId, businessSystemId: run.businessSystemId });
+      return this.getBusinessRun(runId);
+    }).immediate();
+  }
+
+  /** Continue a paused run with its persisted Harness session/checkpoint. */
+  resumeBusinessRun(runId: string): BusinessRun | undefined {
+    return this.db.transaction(() => {
+      const run = this.getBusinessRun(runId);
+      if (!run || run.status !== "paused") return run;
+      const timestamp = this.timestamp();
+      this.db.query("UPDATE unit_runs SET status='queued', error=NULL, updated_at=? WHERE run_id=? AND status='paused'").run(timestamp, runId);
+      this.db.query("UPDATE business_runs SET status='queued', updated_at=? WHERE id=? AND status='paused'").run(timestamp, runId);
+      this.authorizeBusinessRunDispatch(runId);
+      this.appendEvent("business.run.resumed", { runId, businessSystemId: run.businessSystemId });
+      return this.getBusinessRun(runId);
+    }).immediate();
+  }
+
   retryBusinessRun(runId: string): BusinessRun | undefined {
     return this.db.transaction(() => {
       const run = this.getBusinessRun(runId);

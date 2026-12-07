@@ -3069,7 +3069,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         if (runMatch[2]) return response(await readBusinessRunEvidence(business.db, run, visibleRuns));
         return response({ ...run, units: visibleRuns.map(publicUnit) });
       }
-      const runAction = url.pathname.match(/^\/api\/async\/runs\/([^/]+)\/(dispatch|cancel|retry)$/);
+      const runAction = url.pathname.match(/^\/api\/async\/runs\/([^/]+)\/(dispatch|pause|resume|cancel|retry)$/);
       if (runAction && method === "POST") {
         const denied = roleDenied("operator");
         if (denied) return denied;
@@ -3078,17 +3078,23 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
          if (!existing) return response({ error: "run was not found" }, 404);
          if (!hasWholeSystemScope(existing.businessSystemId)) return response({ code: "FORBIDDEN_SCOPE", message: "只有业务系统范围凭据可以控制整单运行" }, 403);
         const system = await business.getBusinessSystem(existing.businessSystemId);
-        if (system && businessSystemDisabled(system) && runAction[2] !== "cancel") return response({ code: "BUSINESS_SYSTEM_DISABLED", message: "生产单元已禁用，不能派发或重试业务运行" }, 409);
+        if (system && businessSystemDisabled(system) && runAction[2] !== "cancel") return response({ code: "BUSINESS_SYSTEM_DISABLED", message: "生产单元已禁用，不能派发、暂停或继续业务运行" }, 409);
         if (existing.trigger === packageAcceptanceTrigger && runAction[2] === "retry") {
           return response({ code: "PACKAGE_ACCEPTANCE_RETRY_REQUIRED", message: "请在业务包验收入口发起新的验收运行" }, 409);
         }
         if (runAction[2] === "dispatch" && existing && !["queued", "running"].includes(existing.status)) {
           return response({ code: "RUN_NOT_DISPATCHABLE", message: `运行当前状态不可派发: ${existing.status}` }, 409);
         }
-        const run = runAction[2] === "dispatch" ? await business.authorizeBusinessRun(runId) : runAction[2] === "cancel" ? await business.cancelBusinessRun(runId) : await business.retryBusinessRun(runId);
+        const run = runAction[2] === "dispatch" ? await business.authorizeBusinessRun(runId)
+          : runAction[2] === "pause" ? await business.pauseBusinessRun(runId)
+          : runAction[2] === "resume" ? await business.resumeBusinessRun(runId)
+          : runAction[2] === "cancel" ? await business.cancelBusinessRun(runId)
+          : await business.retryBusinessRun(runId);
         if (!run) return response({ error: "run was not found" }, 404);
          if (runAction[2] === "cancel" && run.status === "cancelled") await cancelRun(runId);
+         if (runAction[2] === "pause" && run.status === "paused") await cancelRun(runId);
          if (runAction[2] === "dispatch" && ["running", "queued"].includes(run.status)) dispatch("operator", runId, business, dispatchers);
+         if (runAction[2] === "resume" && ["running", "queued"].includes(run.status)) dispatch("operator", runId, business, dispatchers);
          if (runAction[2] === "retry" && ["queued", "running"].includes(run.status)) dispatch("operator", runId, business, dispatchers, true);
         return response(run);
       }
