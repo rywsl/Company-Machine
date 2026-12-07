@@ -115,6 +115,16 @@ export class MachineGit {
     return { branch: name, commit };
   }
 
+  async fastForward(branch: unknown, commit: unknown, expected: unknown) {
+    const ref = branchRef(branch);
+    const target = await this.resolve(commit);
+    const current = expected === null ? null : await this.resolve(expected);
+    if (!(await this.call(["update-ref", ref, target, current ?? empty], { allow: true }))) {
+      machineFailure("MACHINE_GIT_CONFLICT", "Machine 共享分支已发生变化");
+    }
+    return { branch, commit: target, previous: current };
+  }
+
   private async files(commit: string) {
     const listing = await this.call(["ls-tree", "-rlz", commit], { max: 4 * 1024 * 1024 });
     const entries = text.decode(listing).split("\0").filter(Boolean).map(entry => {

@@ -1,5 +1,9 @@
 # runner：Job 状态机与 Runner（mao.jobs / mao.runner）
 
+## Machine 收货边界
+
+Runner 的收货、Gate 和 Bean 封存必须绑定 Machine 执行事实。Operator 进程结束不会自动成为业务产物生产者。Operator 需要通过 Machine Gateway 传递输入，Machine 负责生成候选输出和提交收货证明。
+
 活动 Bun Runner 通过 `ContainerProvider.open` 准备沙箱，再用 `Sandbox.exec` 执行当前阶段的配方命令。固定的 `FACTORY_*` 路径由 provider 提供，列表输入按端口声明写入 `in/<端口>/<序号>/`。`backend/tests/legacy-runner.test.ts` 验证脚本产物封存和单元素列表物化。
 
 Bun Runner 从同一 attempt 的持久化状态恢复。执行进程结束后，`GATING` 只收货和检验。失败与退回按各自事件计数应用重试上限。Harness 转录费用超额时直接进入 `DEAD`。Job 终态、Bean 封存、血缘和相关事件在同一 SQLite 事务中提交。

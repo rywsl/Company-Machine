@@ -1,5 +1,9 @@
 # factoryctl：沙箱内客户端与宿主 CtlServer（mao.ctl）
 
+## Machine 产物边界
+
+`factoryctl submit` 和 `/factory/out` 只由 Machine 收货阶段使用。Operator 必须通过 Machine Gateway 调用工具，不能直接提交候选产物或封存业务 Bean。新业务记录必须包含 Machine 运行证明，历史 Operator 记录保持只读。
+
 > 规范性文档，遵循 `spec/system/README.md`（下称 README）。任务：**M1-05**。
 > 沙箱内脚本：`src/mao/ctl/factoryctl.py`。宿主侧：`mao.ctl`。
 > 依据：README D7、第 4.6 节、第 5–6 节。架构文档 6.2 的命令名已经定了，**禁止改名**。

@@ -919,7 +919,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
           ...(typeof (run.metadata.kernel as Record<string, unknown> | undefined)?.epoch === "string"
             ? { validation_epoch: (run.metadata.kernel as Record<string, unknown>).epoch } : {}),
         },
-        producer: { machine: unit.id },
+        producer: { machine: unit.id, runId, unitRunId, attempt: unitRun.attempt, callId: `legacy:${runId}:${bean.id}` },
       });
       store.registerArtifactFiles(artifact.id, bean.payload.map((file, position) => ({ position, digest: file.digest, size: file.size })));
       events.publish("artifact.created", artifact);
@@ -930,7 +930,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         status: "completed",
         inputs: inputs.length ? inputs : beanIds.map((id) => `legacy://bean/${id}`),
         outputs: [artifact.ref],
-        producer: { machine: unit.id },
+        producer: { machine: unit.id, runId, unitRunId, attempt: unitRun.attempt, callId: `legacy:${runId}:${bean.id}` },
         metadata: { schema: "mao.business-record/1", artifact_id: artifact.id, legacy_run_id: run.metadata.legacy_run_id },
       }, runId);
       events.publish("business-conversion.created", conversion);
@@ -1055,7 +1055,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       });
       return true;
     },
-    onActivated: (project, facts, machineId) => {
+    onActivated: (project, facts, machineId, context) => {
       const ref = `material://project-source/${project.id}`;
       const existing = store.listArtifacts(project.id).find((artifact) => artifact.ref === ref);
       if (existing) return [existing.ref];
@@ -1068,7 +1068,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         summary: "Machine 已验证并激活项目来源",
         purpose: "交给 Operator 继续构建业务系统",
         status: "sealed",
-        producer: { machine: machineId },
+        producer: { machine: machineId, runId: context.runId, unitRunId: context.unitRunId, attempt: context.attempt, callId: `activation:${context.unitRunId}:${context.attempt}` },
         metadata: { schema: "mao.business-record/1", source_facts: portableValue(facts), activation: "machine" },
       });
       events.publish("artifact.created", artifact);
@@ -1534,7 +1534,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const invalid = store.invalidBusinessInputRefs(conversionMatch[1], refs);
       if (invalid.length) return response({ error: "conversion references must belong to the current business system", detail: { refs: invalid } }, 400);
       const producer = body.producer && typeof body.producer === "object" ? portableValue(body.producer) : undefined;
-      if (principal?.scoped && !isMachineProducerProof(producer)) return response({ code: "MACHINE_PRODUCER_REQUIRED", message: "新业务转换必须带有 Machine 生产证明" }, 400);
+      if (!isMachineProducerProof(producer)) return response({ code: "MACHINE_PRODUCER_REQUIRED", message: "新业务转换必须带有 Machine 生产证明" }, 400);
+      return response({ code: "MACHINE_OUTPUT_MACHINE_ONLY", message: "业务转换只能由 Machine 工具收货" }, 403);
       const conversion = store.createBusinessConversion({ businessSystemId: conversionMatch[1], kind: redactText(body.kind), summary: redactText(body.summary), status: body.status === "running" || body.status === "completed" || body.status === "failed" ? body.status : "planned", inputs: portableValue(body.inputs ?? []) as string[], outputs: portableValue(body.outputs ?? []) as string[], producer: producer as BusinessConversion["producer"], metadata: body.metadata && typeof body.metadata === "object" ? portableValue(body.metadata) : {} });
       events.publish("business-conversion.created", conversion);
       return response(conversion, 201);
@@ -2385,7 +2386,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const safeSummary = redactText(body.summary);
       const safePurpose = typeof body.purpose === "string" ? redactText(body.purpose) : undefined;
       const safeProducer = body.producer && typeof body.producer === "object" ? portableValue(body.producer) : undefined;
-      if (principal?.scoped && !isMachineProducerProof(safeProducer)) return response({ code: "MACHINE_PRODUCER_REQUIRED", message: "新业务产物必须带有 Machine 生产证明" }, 400);
+      if (!isMachineProducerProof(safeProducer)) return response({ code: "MACHINE_PRODUCER_REQUIRED", message: "新业务产物必须带有 Machine 生产证明" }, 400);
+      return response({ code: "MACHINE_OUTPUT_MACHINE_ONLY", message: "业务产物只能由 Machine 工具收货" }, 403);
       const safeFiles = body.files === undefined ? undefined : portableValue(body.files);
       const safeInputs = body.inputs === undefined ? undefined : portableValue(body.inputs);
       const safeOutputs = body.outputs === undefined ? undefined : portableValue(body.outputs);
@@ -2401,7 +2403,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
           status: "completed",
           inputs: [...new Set([...(artifact.inputs ?? []), ...(artifact.lineage ?? [])])],
           outputs: [artifact.ref],
-          producer: artifact.producer ? { operator: artifact.producer.operator, harness: artifact.producer.harness } : undefined,
+          producer: artifact.producer,
           metadata: { artifact_id: artifact.id, schema: "mao.business-record/1" },
         });
         events.publish("business-conversion.created", conversion);
@@ -3910,7 +3912,8 @@ function projectWebAssets(store: SqliteStore, records: Artifact[], archived: Art
       sealed: true,
       expired: false,
       created_at: record.createdAt,
-      source: { node: typeof document.producer === "object" && document.producer ? (document.producer as Record<string, unknown>).operator : undefined },
+      producer: document.producer,
+      source: { node: typeof document.producer === "object" && document.producer ? (document.producer as Record<string, unknown>).machine ?? (document.producer as Record<string, unknown>).operator : undefined },
     };
   });
   const grants = new Map(store.artifactFileGrants(null, records.map(({ id }) => id))
@@ -3946,7 +3949,8 @@ function projectWebAssets(store: SqliteStore, records: Artifact[], archived: Art
       sealed: ["sealed", "produced", "completed"].includes(record.status ?? ""),
       expired: false,
       created_at: record.createdAt,
-      source: { node: record.producer?.operator ?? record.producer?.machine, run: typeof record.metadata.run_id === "string" ? record.metadata.run_id : undefined },
+      producer: record.producer,
+      source: { node: record.producer?.machine ?? record.producer?.operator, run: typeof record.metadata.run_id === "string" ? record.metadata.run_id : undefined },
     };
   });
   return [...legacy, ...business];

@@ -94,6 +94,7 @@ export type MachineCodeChangeRequest = {
   status: "pending" | "approved" | "rejected";
   decidedBy?: string;
   decidedAt?: string;
+  decisionReason?: string;
 };
 export type MachineDecision = {
   id: string;
@@ -235,7 +236,7 @@ export function parseMachineManifest(value: unknown): MachineRuntimeManifest {
       ...(Array.isArray(rule.operators) && { operators: [...new Set(rule.operators as string[])] }) };
   }) };
   return { internalPort: raw.internalPort, healthPath: raw.healthPath as string | undefined ?? "/",
-    ...(raw.runtime && { runtime: raw.runtime as MachineRuntimeManifest["runtime"] }),
+    runtime: (raw.runtime as MachineRuntimeManifest["runtime"] | undefined) ?? "bun",
     ...(raw.command && { command: raw.command as string[] }),
     ...(raw.containerfile && { containerfile: raw.containerfile }),
     ...(raw.entrypoint && { entrypoint: raw.entrypoint }),

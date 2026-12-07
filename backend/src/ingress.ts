@@ -11,6 +11,7 @@ export type IngressHandleResult = { response: Response; request?: IngressRequest
 const jsonHeaders = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
 const reply = (body: unknown, status = 200, headers: Record<string, string> = {}): Response => new Response(JSON.stringify(body), { status, headers: { ...jsonHeaders, ...headers } });
 const digest = (body: Uint8Array): string => `sha256:${createHash("sha256").update(body).digest("hex")}`;
+const intakeProducer = (projectId: string, requestId: string) => ({ machine: `${projectId}:machine`, runId: requestId, unitRunId: requestId, attempt: 1, callId: requestId });
 
 function safeEqual(left: string, right: string): boolean {
   const a = Buffer.from(left);
@@ -99,10 +100,10 @@ export class IngressService {
     if (contentType === "application/json" || contentType.endsWith("+json")) {
       let payload: unknown;
       try { payload = JSON.parse(new TextDecoder().decode(body)); } catch { this.options.store.updateIngressRequest(record.id, { status: "rejected", error: "invalid-json" }); return { response: reply({ code: "INGRESS_PAYLOAD_INVALID", request_id: record.id }, 422) }; }
-      material = this.options.store.addArtifact({ projectId: route.projectId, recordType: "material", kind: route.sourceKind || "external.json", ref: `material://ingress/${record.id}`, summary: `External ${route.route} payload`, purpose: "External system ingress", status: "sealed", inputs: [], outputs: [], lineage: [], metadata: { schema: "mao.business-record/1", ingress_request_id: record.id, content_type: contentType, body_digest: bodyDigest, validation: { state: "passed", checks: ["authentication", "body_limit", "json", "content_digest"] }, payload } });
+      material = this.options.store.addArtifact({ projectId: route.projectId, recordType: "material", kind: route.sourceKind || "external.json", ref: `material://ingress/${record.id}`, summary: `External ${route.route} payload`, purpose: "External system ingress", status: "sealed", inputs: [], outputs: [], lineage: [], producer: intakeProducer(route.projectId, record.id), metadata: { schema: "mao.business-record/1", ingress_request_id: record.id, content_type: contentType, body_digest: bodyDigest, validation: { state: "passed", checks: ["authentication", "body_limit", "json", "content_digest"] }, payload } });
     } else {
       const bodyRef = await this.options.blob.put(body);
-      material = this.options.store.addArtifact({ projectId: route.projectId, recordType: "material", kind: route.sourceKind || "external.binary", ref: `material://ingress/${record.id}`, summary: `External ${route.route} binary`, purpose: "External system ingress", status: "sealed", files: [{ ref: `cas://${bodyRef}`, mediaType: contentType, digest: bodyRef }], metadata: { schema: "mao.business-record/1", ingress_request_id: record.id, content_type: contentType, body_digest: bodyRef, validation: { state: "passed", checks: ["authentication", "body_limit", "cas_digest"] } } });
+      material = this.options.store.addArtifact({ projectId: route.projectId, recordType: "material", kind: route.sourceKind || "external.binary", ref: `material://ingress/${record.id}`, summary: `External ${route.route} binary`, purpose: "External system ingress", status: "sealed", files: [{ ref: `cas://${bodyRef}`, mediaType: contentType, digest: bodyRef }], producer: intakeProducer(route.projectId, record.id), metadata: { schema: "mao.business-record/1", ingress_request_id: record.id, content_type: contentType, body_digest: bodyRef, validation: { state: "passed", checks: ["authentication", "body_limit", "cas_digest"] } } });
       this.options.store.registerArtifactFiles(material.id, [{ position: 0, digest: bodyRef, size: body.byteLength }]);
     }
     this.options.events.publish("ingress.validated", { request_id: record.id, material_ref: material.ref, validation: material.metadata.validation });
@@ -279,6 +280,7 @@ export class AsyncIngressService {
           draft: {
             projectId: route.projectId, recordType: "material", kind: route.sourceKind || (jsonBody ? "external.json" : "external.binary"),
             ref: materialRef, summary: "External " + route.route + (jsonBody ? " payload" : " binary"), purpose: "External system ingress", status: "sealed",
+            producer: intakeProducer(route.projectId, id),
             files: blobRef ? [{ ref: "cas://" + blobRef, mediaType: contentType, digest: blobRef }] : undefined,
             metadata: { schema: "mao.business-record/1", ingress_request_id: id, content_type: contentType, body_digest: bodyDigest, validation, ...(jsonBody ? { payload } : {}) },
           },

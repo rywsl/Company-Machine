@@ -1,10 +1,10 @@
 import { FactoryError } from "./legacy/errors";
 import type { Clock } from "./legacy/foundation";
-import { operatorPrintAvailable, printOperatorHtml, type OperatorPrintReceipt } from "./operator-print";
+import { printOperatorHtml, type OperatorPrintReceipt } from "./operator-print";
 import { mountedProjectTools, type PreparedProjectSources } from "./project-source-mounts";
 
 export const operatorOutputDirectoryEnv = "MAO_OPERATOR_OUTPUT_DIR";
-export const operatorToolsContract = "Use Bun and the existing project tools first. Read contract/tools.md under MAO_PLATFORM_CONTRACT_ROOT to discover basic tools for this attempt. Use a Machine only for a separate business capability.";
+export const operatorToolsContract = "Use Bun and the existing project tools first. Read contract/tools.md under MAO_PLATFORM_CONTRACT_ROOT to discover basic tools and the Machine catalog for this attempt. Use Machine tools for business operations and let the Machine own output generation, validation and collection. Do not emit mao.record or write business output files from the Operator.";
 
 interface ToolOptions {
   clock: Clock;
@@ -33,14 +33,13 @@ export function createOperatorTools(options: ToolOptions) {
       lifetime.signal.throwIfAborted();
       const directory = options.outputDirectory();
       if (op === "tool.list") {
-        const [print, projects] = await Promise.all([
-          directory && operatorPrintAvailable(options), mountedProjectTools(options.projectSources?.(), options.container),
-        ]);
-        return { runtime, outputDirectoryEnv: directory ? operatorOutputDirectoryEnv : undefined,
+        const projects = await mountedProjectTools(options.projectSources?.(), options.container);
+        return { runtime,
           projects,
-          items: print ? [{ id: "tool.html.print", version: 1, input: ["html", "pdf", "requiredText"] }] : [],
-          ...(directory && !print ? { unavailable: [{ id: "tool.html.print", reason: "BROWSER_CHROME_MISSING" }] } : {}) };
+          items: [],
+          unavailable: [{ id: "tool.html.print", reason: "MACHINE_ONLY_OUTPUT" }] };
       }
+      if (op === "tool.html.print") throw new FactoryError("OPERATOR_TOOL_FORBIDDEN", "业务产物必须由 Machine 生成");
       if (!directory) throw new FactoryError("OPERATOR_TOOL_UNAVAILABLE", "本次尝试没有产物暂存目录");
       if (printing) throw new FactoryError("OPERATOR_TOOL_BUSY", "本次尝试已有 PDF 渲染在执行");
       printing = true;
