@@ -13,7 +13,7 @@ export interface OperatorHarnessMismatch {
   configuredRuntimes: OfficialHarnessName[];
 }
 
-type BindingProfile = Pick<HarnessProfile, "id" | "runtime"> & { role: string; model?: string; image?: string; secretRef?: string };
+type BindingProfile = Pick<HarnessProfile, "id" | "runtime" | "harnessAccess"> & { role: string; model?: string; image?: string; secretRef?: string; harness_access?: "standard" | "full_container" };
 
 export type OperatorBindingFailure = OperatorHarnessMismatch
   | { reason: "operator-harness-not-configured" | "operator-harness-unsupported" | "operator-harness-ambiguous" | "operator-model-invalid"
@@ -52,6 +52,7 @@ export function harnessProfileDirectory(profiles: readonly (BindingProfile & { b
     }
     return { profileId: profile.id, role: profile.role, runtime: profile.runtime, model: profile.model, endpoint,
       interfaceType: profile.interfaceType ?? profile.interface_type, image: profile.image,
+      ...(profile.role === "operator" && { harnessAccess: (profile.harnessAccess ?? profile.harness_access) === "full_container" ? "full_container" : "standard" }),
       credentialConfigured: Boolean(profile.secretRef || profile.api_key_configured),
       ...(profile.role === "operator" && { named: Boolean(operatorProfileRuntime(profile.id)) }) };
   });

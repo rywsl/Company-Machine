@@ -126,6 +126,8 @@ export interface HarnessSessionRequest {
   requireSessionResume?: boolean;
   onOfficialSession?: (sessionId: string) => Promise<void>;
   foremanMode?: "plan" | "default";
+  /** Enables full external research actions during a trusted Foreman plan turn. */
+  foremanResearch?: boolean;
   /** Server-selected execution turn with an active management mailbox. */
   foremanManagement?: boolean;
   foremanPreviousMode?: string;
@@ -153,6 +155,8 @@ export interface HarnessSessionRequest {
   trustedForeman?: boolean;
   /** Enables the confined official CLI to write approved Operator outputs. */
   operatorWritableWorkspace?: boolean;
+  /** Explicit Operator Harness capability profile. Full access is confined to a pinned container. */
+  operatorHarnessAccess?: "standard" | "full_container";
   /** Host directory isolated for a trusted Foreman container's workspace. */
   foremanWorkspace?: string;
   /** Persistent HOME for a trusted Foreman container's official session data. */
@@ -247,7 +251,7 @@ export type OfficialProcess = {
   kill(): void | Promise<void>;
 };
 
-type SpawnOptions = Pick<HarnessSessionRequest, "cwd" | "containerImage" | "deepSeekOperatorCheckpoint" | "pullPolicy" | "network" | "allowOperatorBridge" | "egressBaseUrl" | "egressScope" | "delegatedModelPort" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "operatorWritableWorkspace" | "foremanWorkspace" | "foremanHome" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts" | "machineWorkspace">
+type SpawnOptions = Pick<HarnessSessionRequest, "cwd" | "containerImage" | "deepSeekOperatorCheckpoint" | "pullPolicy" | "network" | "allowOperatorBridge" | "egressBaseUrl" | "egressScope" | "delegatedModelPort" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "operatorWritableWorkspace" | "operatorHarnessAccess" | "foremanWorkspace" | "foremanHome" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts" | "machineWorkspace">
   & { env: Record<string, string>; stdout: "pipe"; stdin?: "pipe" | "ignore"; foremanWorkspaceReadOnly?: boolean; piModelsFile?: string; kimiConfigFile?: string; antigravitySettingsFile?: string; zcodeModel?: string; objectiveWorkerMailbox?: string; containerImageLaunch?: string; localLaunch?: string[] };
 type HarnessRelay = Awaited<ReturnType<typeof prepareHarnessEgress>>;
 export type OfficialSpawn = (argv: string[], options: SpawnOptions) => OfficialProcess | Promise<OfficialProcess>;
@@ -392,8 +396,10 @@ export function officialCliInvocation(definition: HarnessDefinition, request: Ha
       "-c", 'model_providers.mao_openai.env_key="OPENAI_API_KEY"',
     ] : [];
     const foremanContainer = codexCliForemanContainer(request);
-    const unattended = foremanContainer && request.foremanManagement || request.containerImage && request.operatorWritableWorkspace;
-    const access = request.foremanMode === "plan"
+    const fullOperatorContainer = request.operatorHarnessAccess === "full_container" && Boolean(request.containerImage) && !request.trustedForeman;
+    const unattended = foremanContainer && request.foremanManagement || fullOperatorContainer || request.containerImage && request.operatorWritableWorkspace;
+    const researchPlan = request.foremanMode === "plan" && request.foremanResearch === true && foremanContainer;
+    const access = request.foremanMode === "plan" && !researchPlan
       ? [
         "-c", 'approval_policy="never"',
         "-c", 'sandbox_mode="workspace-write"',
@@ -402,7 +408,7 @@ export function officialCliInvocation(definition: HarnessDefinition, request: Ha
         "-c", "sandbox_workspace_write.exclude_slash_tmp=true",
         "-c", "sandbox_workspace_write.network_access=false",
       ]
-      : unattended ? ["--dangerously-bypass-approvals-and-sandbox"] : [];
+      : unattended || researchPlan ? ["--dangerously-bypass-approvals-and-sandbox"] : [];
     return [executable, "exec", ...(request.resumeId ? ["resume"] : []), "--json", "--skip-git-repo-check", ...access, ...provider, ...reasoning, "--model", request.model, ...(request.resumeId ? [request.resumeId] : []), prompt];
   }
   if (definition.id === "claude-code") {
@@ -783,16 +789,16 @@ export class OfficialCliTransport implements HarnessTransport {
       network: request.network, allowOperatorBridge: request.allowOperatorBridge, egressBaseUrl: request.egressBaseUrl, egressScope: request.egressScope,
       delegatedModelPort: request.delegatedModelPort,
       foremanMailbox: request.foremanMailbox, projectSources: request.projectSources,
-      ...(planning ? { foremanWorkspaceReadOnly: true } : {}),
+      ...(planning && !request.foremanResearch ? { foremanWorkspaceReadOnly: true } : {}),
       materialFiles: request.materialFiles, platformContractRoot: request.platformContractRoot, operatorMailbox: request.operatorMailbox,
-      trustedForeman: request.trustedForeman, operatorWritableWorkspace: request.operatorWritableWorkspace, foremanWorkspace: request.foremanWorkspace, foremanHome: request.foremanHome, operatorSandboxGrant: request.operatorSandboxGrant, operatorSandboxMounts: request.operatorSandboxMounts, machineWorkspace: request.machineWorkspace,
+      trustedForeman: request.trustedForeman, operatorWritableWorkspace: request.operatorWritableWorkspace, operatorHarnessAccess: request.operatorHarnessAccess, foremanWorkspace: request.foremanWorkspace, foremanHome: request.foremanHome, operatorSandboxGrant: request.operatorSandboxGrant, operatorSandboxMounts: request.operatorSandboxMounts, machineWorkspace: request.machineWorkspace,
     });
     return new OfficialCliSession(process, request.resumeId ?? `${this.definition.id}:${this.clock.now().getTime()}`, this.definition.id, ephemeralPi, request.resumeId, codexForeman);
   }
 }
 
 export function harnessProcessCommand(
-  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "network" | "allowOperatorBridge" | "stdin" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "operatorWritableWorkspace" | "foremanWorkspace" | "foremanWorkspaceReadOnly" | "foremanHome" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts" | "machineWorkspace" | "piModelsFile" | "kimiConfigFile" | "antigravitySettingsFile" | "objectiveWorkerMailbox" | "containerImageLaunch">,
+  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "network" | "allowOperatorBridge" | "stdin" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "operatorWritableWorkspace" | "operatorHarnessAccess" | "foremanWorkspace" | "foremanWorkspaceReadOnly" | "foremanHome" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts" | "machineWorkspace" | "piModelsFile" | "kimiConfigFile" | "antigravitySettingsFile" | "objectiveWorkerMailbox" | "containerImageLaunch">,
   relay?: Pick<HarnessRelay, "network" | "image">,
 ): { command: string[]; env: Record<string, string> } {
   const { command, env } = processCommand(argv, options, relay);
@@ -828,7 +834,7 @@ function materialMountPath(path: string) {
 }
 
 function processCommand(
-  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "containerImageLaunch" | "pullPolicy" | "network" | "allowOperatorBridge" | "stdin" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "operatorWritableWorkspace" | "foremanWorkspace" | "foremanWorkspaceReadOnly" | "foremanHome" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts" | "machineWorkspace" | "piModelsFile" | "kimiConfigFile" | "antigravitySettingsFile" | "objectiveWorkerMailbox">,
+  argv: string[], options: Pick<SpawnOptions, "env" | "containerImage" | "containerImageLaunch" | "pullPolicy" | "network" | "allowOperatorBridge" | "stdin" | "foremanMailbox" | "platformContractRoot" | "operatorMailbox" | "trustedForeman" | "operatorWritableWorkspace" | "operatorHarnessAccess" | "foremanWorkspace" | "foremanWorkspaceReadOnly" | "foremanHome" | "projectSources" | "materialFiles" | "operatorSandboxGrant" | "operatorSandboxMounts" | "machineWorkspace" | "piModelsFile" | "kimiConfigFile" | "antigravitySettingsFile" | "objectiveWorkerMailbox">,
   relay?: Pick<HarnessRelay, "network"> & Partial<Pick<HarnessRelay, "image">>, containerName?: string, checkpoint?: ReturnType<typeof openDeepSeekOperatorCheckpoint>,
   client = options.containerImage ? selectedContainerClient() : undefined,
 ) {
@@ -841,6 +847,9 @@ function processCommand(
   const image = options.containerImage;
   const launchImage = options.containerImageLaunch ?? image ?? "";
   validateImage(image);
+  if (options.operatorHarnessAccess === "full_container" && (!image || options.trustedForeman)) {
+    throw new Error("OPERATOR_FULL_CONTAINER_REQUIRES_OPERATOR_IMAGE");
+  }
   if (options.trustedForeman && !image) throw new Error("Trusted Foreman requires a pinned container image");
   if (options.operatorSandboxGrant && !image) throw new Error("SANDBOX_GRANT_UNSUPPORTED");
   const grant = compileOperatorSandboxGrant(options.operatorSandboxGrant, options.operatorSandboxMounts);

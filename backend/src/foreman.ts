@@ -7,7 +7,7 @@ import { projectSourceFacts } from "./project-sources";
 import { adoptForemanCheckouts, verifyForemanProjectSources, type PrepareProjectSources, type PreparedProjectSources } from "./project-source-mounts";
 import { requirementsOnlySourceReady } from "./project-sources";
 import { currentProjectSourceWait } from "./foreman-action-retry";
-import { configurationFaultTargets, foremanAuthoredProjectContract, foremanMachineDevelopmentContract, foremanPermissionSignalQuery, openForemanMailbox, type ForemanPermissionSignal } from "./foreman-mailbox";
+import { configurationFaultTargets, foremanAuthoredProjectContract, foremanMachineDevelopmentContract, foremanPermissionSignalQuery, openForemanMailbox, type ForemanPermissionSignal, type ForemanResearchGateway } from "./foreman-mailbox";
 import { foremanDiagnosticQueries, foremanPermissionMode, foremanTurnDiagnostics, harnessForemanToolReceipt } from "./foreman-tool-diagnostics";
 import { foremanTraceCapture } from "./foreman-trace-detail";
 import type { MachineDevelopment } from "./machine-development";
@@ -58,6 +58,7 @@ export interface ForemanCoordinatorOptions {
   runtimeContext?: (businessSystemId: string) => Record<string, unknown>;
   /** Releases a legacy/script Operator waiting for this Foreman action. */
   resumeOperator?: (runId: string, unitRunId: string) => void | Promise<void>;
+  research?: ForemanResearchGateway;
 }
 
 type ActiveForemanTurn = {
@@ -383,6 +384,7 @@ export class ForemanCoordinator {
             active: () => !stopped(), workspace: workspace ? { root: workspace, container: Boolean(profile.image) } : undefined },
           machineGateway: this.options.machineGateway && { service: this.options.machineGateway,
             canConfigureSharedPort: !referencedSystemId && !projectId && !intake },
+          research: this.options.research,
           onOperation: (record) => {
             const event = this.options.store.appendEvent("foreman.mailbox.op", record);
             this.options.events.notifyCommitted(event);
@@ -452,6 +454,7 @@ export class ForemanCoordinator {
         foremanMailbox: mailbox?.root,
         trustedForeman: Boolean(profile.image),
         foremanManagement: Boolean(mailbox && !planning && !resultNotification),
+        foremanResearch: planning && Boolean(profile.image),
         ...(planning ? { foremanMode: "plan" } : {}),
         foremanWorkspace: !resultNotification && profile.image ? workspace : undefined,
         foremanHome,

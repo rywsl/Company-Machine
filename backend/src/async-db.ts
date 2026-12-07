@@ -103,7 +103,7 @@ const graphRelease = (row: GraphReleaseRow) => ({
   ...(row.shadow_report ? { shadow: JSON.parse(row.shadow_report) as BusinessGraphShadowReport } : {}),
   ...(row.offline_shadow ? { offlineShadow: JSON.parse(row.offline_shadow) as OfflineGraphEvidence } : {}),
 });
-export type AsyncHarnessProfile = Record<string, unknown> & { id: string; runtime: string; role: string; interface_type?: string; model?: string; base_url?: string; image?: string; image_origin?: "managed" | "pinned"; network?: string };
+export type AsyncHarnessProfile = Record<string, unknown> & { id: string; runtime: string; role: string; interface_type?: string; model?: string; base_url?: string; image?: string; image_origin?: "managed" | "pinned"; network?: string; harness_access?: "standard" | "full_container" };
 type ForemanExecution = {
   profile: AsyncHarnessProfile;
   credentialRef?: string;
@@ -460,7 +460,7 @@ export class AsyncBusinessStore {
       );
       CREATE TABLE IF NOT EXISTS async_harness_profiles (
         id TEXT PRIMARY KEY, runtime TEXT NOT NULL, role TEXT NOT NULL, interface_type TEXT NOT NULL DEFAULT 'openai', base_url TEXT NOT NULL DEFAULT '',
-        model TEXT NOT NULL, mode TEXT NOT NULL, execution_mode TEXT, image TEXT, image_origin VARCHAR(16), network TEXT,
+        model TEXT NOT NULL, mode TEXT NOT NULL, execution_mode TEXT, image TEXT, image_origin VARCHAR(16), network TEXT, harness_access VARCHAR(32) NOT NULL DEFAULT 'standard',
         secret_ref TEXT, settings TEXT NOT NULL DEFAULT '{}', updated_at TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS delivery_webhooks (
@@ -540,6 +540,7 @@ export class AsyncBusinessStore {
       `ALTER TABLE action_receipts ADD COLUMN correlation_id ${legacyColumnType}`,
       `ALTER TABLE async_harness_profiles ADD COLUMN interface_type ${this.dbDialect === "mysql" ? "VARCHAR(32)" : "TEXT"} NOT NULL DEFAULT 'openai'`,
       "ALTER TABLE async_harness_profiles ADD COLUMN image_origin VARCHAR(16)",
+      `ALTER TABLE async_harness_profiles ADD COLUMN harness_access ${this.dbDialect === "mysql" ? "VARCHAR(32)" : "TEXT"} NOT NULL DEFAULT 'standard'`,
       `ALTER TABLE business_units ADD COLUMN profile_id ${legacyColumnType}`,
     ]) {
       try { await this.db.exec(statement); }
@@ -4437,7 +4438,7 @@ export class AsyncBusinessStore {
     const secretRef = input.secret_ref === null ? null : typeof input.secret_ref === "string" ? input.secret_ref : existing?.secret_ref ?? null;
     const prior = existing?.settings ? parseJson(existing.settings) : {};
     const settings = { ...input, thinking_effort: savedThinkingEffort(input, input.thinking_effort === undefined ? prior.thinking_effort : input.thinking_effort) ?? null } as Record<string, unknown>;
-    delete settings.runtime; delete settings.role; delete settings.interface_type; delete settings.base_url; delete settings.model; delete settings.mode; delete settings.execution_mode; delete settings.image; delete settings.network; delete settings.secret_ref; delete settings.api_key; delete settings.api_key_profile_id;
+    delete settings.runtime; delete settings.role; delete settings.interface_type; delete settings.base_url; delete settings.model; delete settings.mode; delete settings.execution_mode; delete settings.image; delete settings.network; delete settings.harness_access; delete settings.secret_ref; delete settings.api_key; delete settings.api_key_profile_id;
     delete settings.image_origin;
     delete settings.session_budget_usd; delete settings.daily_budget_usd;
     delete settings.sessionBudgetUsd; delete settings.dailyBudgetUsd;
@@ -4451,9 +4452,9 @@ export class AsyncBusinessStore {
     const imageOrigin = input.execution_mode === "native_host" ? null
       : input.image_origin === "managed" || input.image_origin === "pinned" ? input.image_origin
       : image === existing?.image ? existing?.image_origin ?? null : null;
-    const columns = ["id", "runtime", "role", "interface_type", "base_url", "model", "mode", "execution_mode", "image", "image_origin", "network", "secret_ref", "settings", "updated_at"];
+    const columns = ["id", "runtime", "role", "interface_type", "base_url", "model", "mode", "execution_mode", "image", "image_origin", "network", "harness_access", "secret_ref", "settings", "updated_at"];
     await db.query(upsert(this.dbDialect, "async_harness_profiles", columns, ["id"], columns.slice(1)))
-      .run(id, runtime, role, interfaceType, String(input.base_url ?? ""), String(input.model ?? ""), String(input.mode ?? "session"), typeof input.execution_mode === "string" ? input.execution_mode : null, image, imageOrigin, typeof input.network === "string" ? input.network : null, secretRef, json(settings), updatedAt);
+      .run(id, runtime, role, interfaceType, String(input.base_url ?? ""), String(input.model ?? ""), String(input.mode ?? "session"), typeof input.execution_mode === "string" ? input.execution_mode : null, image, imageOrigin, typeof input.network === "string" ? input.network : null, input.harness_access === "full_container" ? "full_container" : "standard", secretRef, json(settings), updatedAt);
     return (await this.listHarnessProfiles(db)).find((profile) => profile.id === id) ?? { id, runtime, role, updated_at: updatedAt };
   }
 

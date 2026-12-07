@@ -21,7 +21,7 @@ import { authoredProjectSourceFormat } from "./authored-project-source";
 import { materialInputRoot, materialOutputRoot, type createMaterialFileStage, type StagedMaterialFile } from "./material-files";
 import { operatorScriptInputPath, runOperatorScript } from "./script-operator-container";
 import type { ContainerProvider, Mount } from "../runtime/podman";
-import { configurationFaultTargets, openForemanMailbox, foremanAuthoredProjectContract, foremanMachineDevelopmentContract, foremanPermissionSignalQuery, type ForemanMailboxMutation, type ForemanPermissionSignal } from "./foreman-mailbox";
+import { configurationFaultTargets, openForemanMailbox, foremanAuthoredProjectContract, foremanMachineDevelopmentContract, foremanPermissionSignalQuery, type ForemanMailboxMutation, type ForemanPermissionSignal, type ForemanResearchGateway } from "./foreman-mailbox";
 import { foremanDiagnosticQueries, foremanPermissionMode, foremanTurnDiagnostics, harnessForemanToolReceipt } from "./foreman-tool-diagnostics";
 import { foremanTraceCapture } from "./foreman-trace-detail";
 import { isOfflineObjectiveProfile } from "./objective-discovery";
@@ -89,6 +89,7 @@ export interface AsyncCoordinatorOptions {
   prepareSources?: PrepareProjectSources;
   foremanWorkspaceRoot?: string;
   factoryRoot?: string;
+  research?: ForemanResearchGateway;
 }
 
 export interface AsyncLegacyRuntime {
@@ -518,6 +519,7 @@ export class AsyncForemanCoordinator {
               workspace: workspace ? { root: workspace, container: Boolean(profile.image) } : undefined },
             machineGateway: this.options.machineGateway && { service: this.options.machineGateway,
               canConfigureSharedPort: !systemId && !projectId && metadata.source !== "project-intake" },
+            research: this.options.research,
             mutate: this.options.foremanMutation?.bind(undefined, id, claimToken),
             canWrite: () => plan.canWrite,
             ownsClaim: () => store.ownsForemanClaim(id, claimToken),
@@ -590,6 +592,7 @@ export class AsyncForemanCoordinator {
         egressBaseUrl: typeof profile.base_url === "string" ? profile.base_url : undefined,
         trustedForeman: Boolean(profile.image),
         foremanManagement: Boolean(mailbox && !planning && !readOnlyResult),
+        foremanResearch: planning && Boolean(profile.image),
         ...(planning ? { foremanMode: "plan" } : {}),
         foremanWorkspace: !readOnlyResult && profile.image ? workspace : undefined,
         foremanHome,
@@ -1278,7 +1281,8 @@ export class AsyncOperatorCoordinator {
         allowOperatorBridge: network === "bridge",
         egressBaseUrl: providerBase,
         delegatedModelPort: delegation?.containerPort,
-        operatorWritableWorkspace: Boolean(profile.image && stage),
+        operatorWritableWorkspace: profile.harness_access === "full_container" || Boolean(profile.image && stage),
+        operatorHarnessAccess: profile.harness_access === "full_container" ? "full_container" : "standard",
         operatorMailbox: mailbox?.root,
         machineWorkspace,
         platformContractRoot,

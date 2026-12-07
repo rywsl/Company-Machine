@@ -53,6 +53,22 @@ test("the planned Foreman can discover operation contracts without acquiring wri
   } finally { await mailbox.stop(); mailbox.remove(); }
 });
 
+test("the planned Foreman can use external research while MAO writes remain fenced", async () => {
+  const mailbox = openForemanMailbox({
+    inboxId: "research",
+    systems: new Set(["fixture"]),
+    projectSystem: () => undefined,
+    canWrite: () => false,
+    research: { execute: async (op, args) => ({ op, args, evidence: { digest: "sha256:test" } }) },
+  }, async () => { throw new Error("research test must not dispatch business HTTP"); });
+  try {
+    const query = (op: string, args: Record<string, unknown>) => request(op, args, { ctl: mailbox.root, timeoutMs: 5000 });
+    expect(await query("management.help", { op: "research.fetch" })).toMatchObject({ result: { items: [{ available: true }] } });
+    expect(await query("research.fetch", { url: "https://example.com" })).toMatchObject({ ok: true, result: { evidence: { digest: "sha256:test" } } });
+    expect(await query("business.bind", { systemId: "fixture", unitId: "one", harness: "codex" })).toMatchObject({ ok: false, error: { code: "FOREMAN_PLAN_READ_ONLY" } });
+  } finally { await mailbox.stop(); mailbox.remove(); }
+});
+
 test("an automatic fault turn cannot start an unrelated business run", async () => {
   const mailbox = openForemanMailbox({ inboxId: "fault", systems: new Set(["factory"]), projectSystem: () => undefined,
     canWrite: () => true, handlingRunFault: true }, async () => { throw new Error("unrelated run dispatched"); });
