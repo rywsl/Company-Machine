@@ -1057,6 +1057,7 @@ type HarnessForm = {
   network: string;
   mode: string;
   execution_mode: string;
+  harness_access: "standard" | "full_container";
 };
 
 function emptyHarnessForm(
@@ -1079,6 +1080,7 @@ function emptyHarnessForm(
     network: profile?.execution_mode === "native_host" ? "bridge" : profile?.network ?? "bridge",
     mode: role === "foreman" ? (profile?.mode ?? "resident") : "session",
     execution_mode: profile?.execution_mode ?? "trusted_container",
+    harness_access: profile?.harness_access === "standard" ? "standard" : role === "operator" ? "full_container" : "standard",
   };
 }
 
@@ -1232,6 +1234,7 @@ function HarnessConfigPanel({
         profile_id: role === "operator" && profileName ? `operator:${form.runtime}:${profileName}` : undefined,
         base_url: localMode ? "" : form.base_url,
         execution_mode: localMode ? "native_host" : form.execution_mode,
+        harness_access: role === "operator" ? form.harness_access : undefined,
         api_key: localMode ? undefined : newVaultKey.trim() || undefined,
         api_key_profile_id: localMode ? undefined : selectedCredential?.id,
         context: Number(form.context),
@@ -1498,6 +1501,15 @@ function HarnessConfigPanel({
               <select value={form.execution_mode} onChange={(event) => { update("execution_mode", event.target.value); if (event.target.value !== "native_host") setLocalMode(false); }}>
                 <option value="trusted_container">容器</option>
                 <option value="native_host">本机</option>
+              </select>
+            </label>
+          )}
+          {role === "operator" && form.execution_mode === "trusted_container" && (
+            <label className="config-field">
+              <span>Harness 能力</span>
+              <select value={form.harness_access} onChange={(event) => update("harness_access", event.target.value as HarnessForm["harness_access"])}>
+                <option value="full_container">完整容器能力</option>
+                <option value="standard">标准沙箱</option>
               </select>
             </label>
           )}
