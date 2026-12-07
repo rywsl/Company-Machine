@@ -719,12 +719,12 @@ export class AsyncBusinessKernel {
         inputs: unitRun.inputs, lineage, files: bean.payload.map((file) => ({ ...file, ref: `cas://${file.digest}` })),
         fileGrants: bean.payload.map(({ digest, size }, position) => ({ position, digest, size })),
         conversion: { kind: "legacy-run-output", summary: `Registry Run 产出 ${bean.type}`,
-          inputs: [...new Set([...unitRun.inputs, ...lineage])], producer: { machine: unitRun.unitId },
+          inputs: [...new Set([...unitRun.inputs, ...lineage])], producer: { machine: unitRun.unitId, runId: unitRun.runId, unitRunId: unitRun.id, attempt: unitRun.attempt, callId: `legacy:${run.id}:${bean.id}` },
           metadata: { registry_run_id: run.id, legacy_bean_id: bean.id },
         },
         metadata: { schema: "mao.business-record/1", legacy_bean_id: bean.id, legacy_type: bean.type, legacy_meta: bean.meta,
           legacy_facts: bean.facts, validation_epoch: run.epoch, registry_run_id: run.id },
-        producer: { machine: unitRun.unitId },
+        producer: { machine: unitRun.unitId, runId: unitRun.runId, unitRunId: unitRun.id, attempt: unitRun.attempt, callId: `legacy:${run.id}:${bean.id}` },
       });
     }
     return artifacts;

@@ -142,10 +142,20 @@ export function operatorMachines(
     const detail = { ...caller, machineId, callId: envelopeId, name: machine.name, ...(tool && { tool }), ...(revisionId && { revisionId }) };
     await log("operator.machine.call.started", detail);
     try {
+      let sourceRef: string | undefined;
+      let ownershipDigest: string | undefined;
+      if (revisionId) {
+        const record = development && await development.service.get(machine.id);
+        const revision = record?.state.privateRevisions?.find((item) => item.id === revisionId && item.owner === unit.id);
+        if (!revision?.sourceRef) throw new FactoryError("MACHINE_REVISION_FORBIDDEN", "当前 Operator 无法使用此 Machine revision");
+        sourceRef = revision.sourceRef;
+        ownershipDigest = revision.ownershipDigest;
+      }
       const result = await runtime.invokeWithReceipt({ machine, project, caller: { ...caller, ownerToken, revisionId }, requestId, input, tool,
+        sourceRef, ownershipDigest,
         revisionId, accessGranted, active: accessGranted ? async () => await active() && await grant() : active });
       if (result.products.length) await recordProducts?.({ machine, caller, requestId, result, products: result.products });
-      await log("operator.machine.call.finished", detail);
+      await log("operator.machine.call.finished", { ...detail, status: "completed", ...(result.ownershipDigest && { ownershipDigest: result.ownershipDigest }) });
       return { output: result.output };
     } catch (error) {
       await log("operator.machine.call.finished", { ...detail, status: "failed", error: error instanceof FactoryError ? error.code : "AUTHORED_MACHINE_FAILED" });

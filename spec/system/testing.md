@@ -1,5 +1,9 @@
 # 测试分层与夹具（testing.md）
 
+## Machine 唯一产出验收
+
+验收必须覆盖 Operator 直接输出 `mao.record`、写产物暂存目录、调用 Artifact API 和提交未绑定 Machine 的 UnitRun 输出时的拒绝行为。Machine 工具返回 `products` 时，测试校验原子收货、文件授权、Machine provenance、幂等重试和 private revision 绑定。
+
 > 规范性文档，M1。任务：**M1-10**。
 > 本文件描述**已经存在**的替身、夹具 Registry 和测试镜像。不要改它们的文件名或契约来迁就新测试。
 > **M12/M13 增补**：`tests/fakes/fake_agent.ts` 的续接、对话历史、`by_turn`、`usage` 增补见 `agents.md` 4.7（M13）。冲突时以新规范为准。

@@ -56,7 +56,7 @@ export function usage(scope?: string): string {
   if (scope === "storage") return `factory storage commands\n  status [--json]\n  verify [--json]\n  migrate [--dry-run] [--json] [--root PATH]\n  migrate --source postgres|mysql --dry-run [--source-closure] [--json]`;
   if (scope === "platform") return `factory platform commands\n  backup create DEST [--root ROOT]\n  backup verify DEST\n  backup restore DEST --root ROOT`;
   if (scope === "registry") return "factory registry check PATH [--json] [--strict]";
-  return `factory-bun commands\n  web\n  serve\n  status\n  runtime status\n  runtime ensure-ready\n  runtime doctor [--image REPOSITORY@sha256:DIGEST]\n  project register (--repo URL | --requirements TEXT) [--name NAME] [--system ID]\n  project intake --name NAME [--repo URL | --folder PATH | --file-ref REF]\n  project secret request PROJECT --name KEY --purpose PURPOSE\n  business units ID\n  business bind ID UNIT --harness ID [--model ID]\n  business links\n  business link SOURCE_SYSTEM TARGET_SYSTEM\n  business unlink SOURCE_SYSTEM TARGET_SYSTEM\n  business run ID [--input REF] [--mode debug|start]\n  business runs ID\n  business run-show SYSTEM RUN\n  business action-retry SYSTEM RUN UNIT_RUN ACTION\n  business improvements ID\n  business improvement-plan ID --decision retry|new_run|patch_machine|patch_operator|combined\n  business revisions ID\n  business controls ID\n  business permission-grant ID --target-id OPERATOR --grant JSON|--grant-file PATH [--scope future|queued|running]\n  business revision-create ID --target-kind machine|operator --target-id ID --patch-summary TEXT\n  business control-request ID --target-kind machine|operator --target-id ID --kind patch|restart\n  business control-apply ID --control-id ID\n  business export ID [--package DEST]\n  business verify PACKAGE\n  business import PACKAGE --root NEW_ROOT\n  business accept ID [--bindings FILE]\n  platform backup create DEST [--root ROOT]\n  platform backup verify DEST\n  platform backup restore DEST --root ROOT\n  business graph ID [--file PATH]\n  business artifact PROJECT_ID --file PATH\n  business conversion ID --kind KIND --summary TEXT [--input REF] [--output REF]\n  registry check PATH [--json] [--strict]\n  bean help\n  job help\n  foreman inbox [--limit N]\n  foreman claim ID\n  foreman done ID\n  talk send TEXT\n  talk reply TEXT --turn-id ID`;
+  return `factory-bun commands\n  web\n  serve\n  status\n  runtime status\n  runtime ensure-ready\n  runtime doctor [--image REPOSITORY@sha256:DIGEST]\n  project register (--repo URL | --requirements TEXT) [--name NAME] [--system ID]\n  project intake --name NAME [--repo URL | --folder PATH | --file-ref REF]\n  project secret request PROJECT --name KEY --purpose PURPOSE\n  business units ID\n  business bind ID UNIT --harness ID [--model ID]\n  business links\n  business link SOURCE_SYSTEM TARGET_SYSTEM\n  business unlink SOURCE_SYSTEM TARGET_SYSTEM\n  business run ID [--input REF] [--mode debug|start]\n  business runs ID\n  business run-show SYSTEM RUN\n  business action-retry SYSTEM RUN UNIT_RUN ACTION\n  business improvements ID\n  business improvement-plan ID --decision retry|new_run|patch_machine|patch_operator|combined\n  business revisions ID\n  business controls ID\n  business permission-grant ID --target-id OPERATOR --grant JSON|--grant-file PATH [--scope future|queued|running]\n  business revision-create ID --target-kind machine|operator --target-id ID --patch-summary TEXT\n  business control-request ID --target-kind machine|operator --target-id ID --kind patch|restart\n  business control-apply ID --control-id ID\n  business export ID [--package DEST]\n  business verify PACKAGE\n  business import PACKAGE --root NEW_ROOT\n  business accept ID [--bindings FILE]\n  business artifact PROJECT_ID --file PATH\n  business conversion ID --kind KIND --summary TEXT [--input REF] [--output REF]\n  platform backup create DEST [--root ROOT]\n  platform backup verify DEST\n  platform backup restore DEST --root ROOT\n  business graph ID [--file PATH]\n  registry check PATH [--json] [--strict]\n  bean help\n  job help\n  foreman inbox [--limit N]\n  foreman claim ID\n  foreman done ID\n  talk send TEXT\n  talk reply TEXT --turn-id ID`;
 }
 
 function requireValue(args: string[], name: string): string {
@@ -580,6 +580,7 @@ async function runCommand(argv: string[]): Promise<number> {
       if (subcommand === "graph" || subcommand === "artifact") {
         const id = args[1];
         if (!id || id.startsWith("--")) throw new CliUsageError("target id is required");
+        if (subcommand === "artifact") throw new CliUsageError("business artifacts are produced by Machine tools");
         const route = subcommand === "graph" ? `/api/v1/business-systems/${encodeURIComponent(id)}/graph` : `/api/v1/projects/${encodeURIComponent(id)}/artifacts`;
         if (subcommand === "graph" && args.length === 2) {
           console.log(JSON.stringify(await requestJson(app, route), null, 2));
@@ -593,12 +594,7 @@ async function runCommand(argv: string[]): Promise<number> {
         return 0;
       }
       if (subcommand === "conversion") {
-        const id = args[1];
-        if (!id) throw new CliUsageError("business system id is required");
-        const kind = requireValue(args, "--kind");
-        const summary = requireValue(args, "--summary");
-        console.log(JSON.stringify(await requestJson(app, `/api/v1/business-systems/${encodeURIComponent(id)}/conversions`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ kind, summary, inputs: values(args, "--input"), outputs: values(args, "--output") }) }), null, 2));
-        return 0;
+        throw new CliUsageError("business conversions are produced by Machine tools");
       }
       throw new CliUsageError(`unknown business command: ${subcommand ?? "(missing)"}`);
     }

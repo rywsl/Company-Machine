@@ -1,5 +1,9 @@
 # M18 本地 Web App 用户入口与自治编排规范
 
+## Machine-owned business outputs
+
+业务运行中的产物由 Machine 工具或 Machine UnitRun 生成。Operator 只能调用 Machine 并处理运行信号，不能通过 Harness 文本、暂存目录或 Artifact POST 直接创建业务记录。资产来源投影优先使用生产 Machine，并保留操作 Operator 与实际 revision 的 provenance。
+
 > 本规范定义本地 Web App 的交互边界。它把 BusinessSystem、项目来源、执行图、节点依赖、物料关系、运行状态和动态控制投影成用户可理解的工厂与生产单元视图。BusinessSystem 是业务数据聚合，Line、Station、OperatorRuntime 和 Machine 继续承担执行事实。
 
 ## 1. 目的与范围

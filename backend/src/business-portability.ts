@@ -1,6 +1,7 @@
 import { localArchiveStates, restoreLocalArchiveStates } from "./archive-continuity";
 import type { SqliteStore } from "./db";
 import type { Artifact, BusinessConversion, BusinessSystem, BusinessUnit, ProjectSourceKind } from "./models";
+import { isMachineProducerProof } from "./machine-provenance";
 import { projectCredentialName } from "./operator";
 import { resolveOperatorBinding } from "./operator-binding";
 import { LOCAL_PATH, REDACTED, sanitizePortableText, sensitiveKey } from "./portable-sanitizer";
@@ -106,11 +107,20 @@ function files(value: unknown, clean: Rewrite): Artifact["files"] {
 function producer(value: unknown, clean: Rewrite): Artifact["producer"] {
   const data = object(value);
   if (!data) return undefined;
-  return { operator: ref(data.operator, clean), machine: ref(data.machine, clean), harness: clean(data.harness) };
+  return {
+    operator: ref(data.operator, clean), machine: ref(data.machine, clean), harness: clean(data.harness),
+    ...(typeof data.runId === "string" && { runId: ref(data.runId, clean) }),
+    ...(typeof data.unitRunId === "string" && { unitRunId: ref(data.unitRunId, clean) }),
+    ...(typeof data.attempt === "number" && Number.isSafeInteger(data.attempt) && { attempt: data.attempt }),
+    ...(typeof data.callId === "string" && { callId: ref(data.callId, clean) }),
+    ...(typeof data.revisionId === "string" && { revisionId: ref(data.revisionId, clean) }),
+    ...(typeof data.ownershipDigest === "string" && { ownershipDigest: ref(data.ownershipDigest, clean) }),
+  } as Artifact["producer"];
 }
 
 function recordsFields(record: Json, clean: Rewrite, useRef: string) {
   const { run_id: oldRun, unit_run_id: oldUnitRun, ...rest } = metadata(record.metadata, clean);
+  const recordProducer = producer(record.producer, clean);
   return {
     recordType: record.recordType === "material" || record.record_type === "material" ? "material" as const : "artifact" as const,
     kind: clean(record.kind) ?? "artifact",
@@ -120,13 +130,14 @@ function recordsFields(record: Json, clean: Rewrite, useRef: string) {
     summary: clean(record.summary),
     purpose: clean(record.purpose),
     status: clean(record.status),
-    producer: producer(record.producer, clean),
+    producer: recordProducer,
     files: files(record.files, clean),
     inputs: Array.isArray(record.inputs) ? refs(record.inputs, clean) : undefined,
     outputs: Array.isArray(record.outputs) ? refs(record.outputs, clean) : undefined,
     lineage: Array.isArray(record.lineage) ? refs(record.lineage, clean) : undefined,
     metadata: {
       ...rest,
+      ...(!isMachineProducerProof(recordProducer) ? { legacy: true, historical: true, provenance: "historical" } : {}),
       ...(typeof oldRun === "string" || typeof oldUnitRun === "string"
         ? { origin: { ...object(rest.origin), run_id: oldRun, unit_run_id: oldUnitRun } } : {}),
     },
@@ -351,10 +362,12 @@ export function importBusinessSystem(store: SqliteStore, document: Json, validat
     for (const conversion of conversions) {
       if (typeof conversion.kind !== "string" || typeof conversion.summary !== "string") throw new Error("invalid business conversion");
       const status = conversion.status === "completed" || conversion.status === "failed" ? conversion.status : "planned";
+      const conversionProducer = producer(conversion.producer, clean);
       store.createBusinessConversion({
         businessSystemId: system.id, kind: clean(conversion.kind)!, summary: clean(conversion.summary)!,
         status: status satisfies BusinessConversion["status"], inputs: refs(conversion.inputs, clean), outputs: refs(conversion.outputs, clean),
-        producer: producer(conversion.producer, clean), metadata: metadata(conversion.metadata, clean),
+        producer: conversionProducer,
+        metadata: { ...metadata(conversion.metadata, clean), ...(!isMachineProducerProof(conversionProducer) ? { legacy: true, historical: true, provenance: "historical" } : {}) },
       });
     }
     const { graph: _oldGraph, graph_updated_by: _oldBy, graphReleaseId: _localRelease, imported_runs: _oldRuns, ...rest } = metadata(sourceSystem.metadata, clean);

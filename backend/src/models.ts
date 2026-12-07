@@ -99,7 +99,7 @@ export interface BusinessConversion {
   status: BusinessConversionStatus;
   inputs: string[];
   outputs: string[];
-  producer?: { operator?: string; machine?: string; harness?: string };
+  producer?: { operator?: string; machine?: string; harness?: string; runId?: string; unitRunId?: string; attempt?: number; callId?: string; revisionId?: string; ownershipDigest?: string };
   metadata: Record<string, unknown>;
   createdAt: string;
   updatedAt: string;
@@ -146,7 +146,7 @@ export interface Artifact {
   summary?: string;
   purpose?: string;
   status?: string;
-  producer?: { operator?: string; machine?: string; harness?: string };
+  producer?: { operator?: string; machine?: string; harness?: string; runId?: string; unitRunId?: string; attempt?: number; callId?: string; revisionId?: string; ownershipDigest?: string };
   files?: Array<{ ref: string; path?: string; mediaType?: string; digest?: string }>;
   inputs?: string[];
   outputs?: string[];

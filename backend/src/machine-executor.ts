@@ -15,7 +15,7 @@ export interface MachineExecutorOptions {
    */
   prepareSources?: PrepareProjectSources;
   /** Records a portable source activation that downstream Operators can consume. */
-  onActivated?: (project: Project, facts: readonly Record<string, unknown>[], machineId: string) => string[];
+  onActivated?: (project: Project, facts: readonly Record<string, unknown>[], machineId: string, context: { runId: string; unitRunId: string; attempt: number }) => string[];
   /** Reads the active Foreman revision for this business Machine. */
   runtimeRevision?: (businessSystemId: string, machineId: string) => RuntimeRevision | undefined;
   /** Pauses this attempt and wakes Foreman after the resource request commits. */
@@ -115,7 +115,7 @@ export class MachineExecutor {
         }];
       }
       if (this.stopped || this.cancelledRuns.has(runId)) return;
-      const outputs = this.options.onActivated?.(project, sourceFacts, unit.id) ?? [];
+      const outputs = this.options.onActivated?.(project, sourceFacts, unit.id, { runId, unitRunId, attempt: attempt.attempt }) ?? [];
       const completed = store.completeUnitRun(unitRun.id, "completed", outputs, undefined, attempt.ownerToken);
       store.finishMachineAttempt(unitRun.id, attempt.attempt, completed ? "completed" : "failed", completed ? undefined : "machine-run-already-finished");
       if (!completed) return;

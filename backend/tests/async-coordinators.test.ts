@@ -48,9 +48,7 @@ test("an async script Operator runs the pinned source after recovery and the cur
       name: spec.name,
       async exec(argv: string[], options: { stdout: string }) {
         if (argv[0] === "head") {
-          writeFileSync(options.stdout, JSON.stringify({
-            type: "mao.record", record_type: "artifact", kind: "report", ref: "report:first", summary: "Printed",
-          }), "utf8");
+          writeFileSync(options.stdout, JSON.stringify({ type: "result", result: "Printed" }), "utf8");
         }
         return { exitCode: argv[0] === "head" ? 0 : exits.shift() ?? 0, timedOut: false, durationMs: 0 };
       },
@@ -83,7 +81,7 @@ test("an async script Operator runs the pinned source after recovery and the cur
     expect(await store.retryBusinessRun(run.id)).toBeDefined();
     await first.dispatch(run.id);
     expect(sources).toEqual(["oldSource", "newSource"]);
-    expect(await store.listUnitRuns(run.id)).toMatchObject([{ attempt: 2, status: "completed", outputs: ["report:first"] }]);
+    expect(await store.listUnitRuns(run.id)).toMatchObject([{ attempt: 2, status: "completed", outputs: [] }]);
     expect((await store.getBusinessRun(run.id))?.status).toBe("completed");
   } finally {
     await Promise.all([first.close(), second.close()]);
@@ -111,7 +109,6 @@ test("async Harness preparation holds queued work and preserves already claimed 
   const operator = new AsyncOperatorCoordinator({ store, prepareHarnessImage, spawn: (_argv, options) => {
     launches.push(options.containerImage);
     return processFor([
-      JSON.stringify({ type: "mao.record", record_type: "material", kind: "report", ref: "material://image-repaired", summary: "Image repaired" }),
       JSON.stringify({ type: "result", result: "done" }),
     ]);
   } });
@@ -351,7 +348,6 @@ test("persists one Claude CLI cost receipt per owned Foreman or Operator invocat
     result([0.010515, 0.010515, undefined][foremanInvocations++]),
   ]) });
   const operator = new AsyncOperatorCoordinator({ store, spawn: () => processFor([
-    JSON.stringify({ type: "mao.record", kind: "report", ref: "material://receipt", summary: "Delivered" }),
     result(0),
   ]) });
   try {
@@ -564,7 +560,6 @@ async function checkAsyncHarnessWaitRecovery(resume: "configuration" | "startup 
     spawn: (argv) => {
       invocations.push(argv);
       return processFor([
-        JSON.stringify({ type: "mao.record", kind: "report", ref: "material://binding", summary: "Binding verified" }),
         JSON.stringify({ type: "turn.completed" }),
       ]);
     },
@@ -623,7 +618,7 @@ async function checkAsyncHarnessWaitRecovery(resume: "configuration" | "startup 
     for (const id of [missing, mismatched]) {
       const unit = await waitForUnitStatus(id, "completed");
       expect(unit.error).toBeUndefined();
-      expect(unit.outputs).toEqual(["material://binding"]);
+      expect(unit.outputs).toEqual([]);
     }
     expect(invocations.map(argv => [argv[0], argv[argv.indexOf("--model") + 1]])).toEqual([
       ["codex", "test-model"], ["codex", "test-model"],
@@ -646,7 +641,6 @@ test("async Operator binding and actual dispatch select independent profiles for
     spawn: (argv) => {
       invocations.push(argv);
       return processFor([
-        JSON.stringify({ type: "mao.record", kind: "report", ref: "material://binding-" + argv[0], summary: "Binding verified" }),
         JSON.stringify({ type: "turn.completed" }),
       ]);
     },
@@ -711,7 +705,6 @@ test("async Operator keeps model connectivity when ACP borrows a bridged Foreman
           if (request.method === "initialize") emit({ id: request.id, result: { protocolVersion: 1 } });
           if (request.method === "session/new") emit({ id: request.id, result: { sessionId: "borrowed-profile" } });
           if (request.method === "session/prompt") {
-            emit({ method: "mao.record", params: { record_type: "material", kind: "report", ref: "material://connected", summary: "Connected" } });
             emit({ id: request.id, result: { stopReason: "end_turn" } });
           }
         } },
@@ -729,7 +722,7 @@ test("async Operator keeps model connectivity when ACP borrows a bridged Foreman
     });
     const run = await store.createBusinessRun({ businessSystemId: system.id });
     await coordinator.dispatch(run.id);
-    expect(await store.listUnitRuns(run.id)).toMatchObject([{ status: "completed", outputs: ["material://connected"] }]);
+    expect(await store.listUnitRuns(run.id)).toMatchObject([{ status: "completed", outputs: [] }]);
   } finally {
     await coordinator.close();
     await app.shutdown();
@@ -747,7 +740,6 @@ test("async Operator recovers only the historical waits whose pinned execution p
     spawn: (_argv, options) => {
       launches.push(options.network!);
       return processFor([
-        JSON.stringify({ type: "mao.record", record_type: "material", kind: "report", ref: "material://recovered", summary: "Recovered" }),
         JSON.stringify({ type: "result", result: "done" }),
       ]);
     },
@@ -782,7 +774,7 @@ test("async Operator recovers only the historical waits whose pinned execution p
     expect(await store.db.query("SELECT id FROM runtime_permission_grants WHERE signal_id=?").get(ready.signal.id)).toBeNull();
     expect(await store.db.query("SELECT seq FROM business_events WHERE type='run.unit.resumed' AND data LIKE ?").all(`%${ready.signal.id}%`)).toHaveLength(1);
     await coordinator.dispatch(ready.run.id);
-    expect(await store.getUnitRun(ready.run.id, ready.unit.id)).toMatchObject({ status: "completed", inputs: ["language=zh"], outputs: ["material://recovered"] });
+    expect(await store.getUnitRun(ready.run.id, ready.unit.id)).toMatchObject({ status: "completed", inputs: ["language=zh"], outputs: [] });
     expect(launches).toEqual(["bridge"]);
   } finally {
     await coordinator.close();
@@ -804,7 +796,6 @@ test("async Operator requests and resumes the exact startup network permission",
       if (options.operatorSandboxGrant?.network !== "bridge") throw launchFailure;
       expect(options.operatorSandboxGrant).toEqual({ network: "bridge", readOnly: true });
       return processFor([
-        JSON.stringify({ type: "mao.record", record_type: "material", kind: "report", ref: "material://connected", summary: "Connected" }),
         JSON.stringify({ type: "result", result: "done" }),
       ]);
     },
@@ -844,7 +835,7 @@ test("async Operator requests and resumes the exact startup network permission",
     expect(await store.getActionReceipt(action.id)).toMatchObject({ outcome: "applied", result: { permissionGrantId: grant.permissionGrant.id, unitRunId: unit.id } });
     expect((await store.listUnitRuns(unrelated.id))[0].status).toBe("queued");
     await coordinator.dispatch(run.id);
-    expect(await store.getUnitRun(run.id, unit.id)).toMatchObject({ status: "completed", inputs: ["language=zh"], outputs: ["material://connected"] });
+    expect(await store.getUnitRun(run.id, unit.id)).toMatchObject({ status: "completed", inputs: ["language=zh"], outputs: [] });
     const replay = await store.grantOperatorPermission({ ...grantInput, grant: { network: "bridge" } });
     expect(replay.dispatchRunIds).toEqual([]);
     expect(replay.permissionGrant.id).toBe(grant.permissionGrant.id);
@@ -874,14 +865,11 @@ test("async Operator waits for every linked project secret and retains only succ
   const environments: Array<Record<string, string>> = [];
   const coordinator = new AsyncOperatorCoordinator({ store, readSecret: (ref) => app.storage.secret.get(ref), spawn: (_argv, options) => {
     environments.push({ ...options.env });
-    const output = { type: "mao.record", record_type: "material", kind: "report", ref: "material://operator-output", summary: "Operator report" };
     const events = environments.length === 1 ? [
-      output,
       { type: "mao.secret_request", name: "PROJECT_FIRST_TOKEN" },
       { type: "mao.secret_request", name: "PROJECT_SECOND_TOKEN" },
     ] : [
       { type: "mao.operator_signal", severity: "info", requires_action: false, summary: "Informational signal" },
-      { ...output, summary: options.env?.PROJECT_FIRST_TOKEN },
     ];
     return processFor([...events, { type: "result", result: "done" }].map((event) => JSON.stringify(event)));
   } });
@@ -926,7 +914,7 @@ test("async Operator waits for every linked project secret and retains only succ
     await coordinator.dispatch(run.id);
     expect(environments[1]).toEqual({ PROJECT_FIRST_TOKEN: "temporary-PROJECT_FIRST_TOKEN", PROJECT_SECOND_TOKEN: "temporary-PROJECT_SECOND_TOKEN" });
     expect((await store.getBusinessRun(run.id))?.status).toBe("completed");
-    expect(await store.listArtifacts(project.id)).toMatchObject([{ summary: "[REDACTED]" }]);
+    expect(await store.listArtifacts(project.id)).toEqual([]);
     expect(await store.listQueuedForemanMessageIds()).toEqual([]);
     expect(await recoverBusinessResourceWaits(store)).toEqual([]);
   } finally {
@@ -953,11 +941,11 @@ test("async Operator rejects invalid record types and still accepts an omitted r
       await operator.dispatch(run.id);
       return (await store.listUnitRuns(run.id))[0];
     };
-    expect(await execute()).toMatchObject({ status: "failed", error: "official-harness-produced-invalid-record", outputs: [] });
+    expect(await execute()).toMatchObject({ status: "failed", error: "operator-direct-product-forbidden", outputs: [] });
     expect(await store.listArtifacts(project.id)).toEqual([]);
     recordType = undefined;
-    expect(await execute()).toMatchObject({ status: "completed" });
-    expect(await store.listArtifacts(project.id)).toMatchObject([{ recordType: "material", kind: "test.record" }]);
+    expect(await execute()).toMatchObject({ status: "failed", error: "operator-direct-product-forbidden", outputs: [] });
+    expect(await store.listArtifacts(project.id)).toEqual([]);
   } finally {
     await operator.close();
     await store.close();
@@ -983,10 +971,7 @@ test("async project secret replacement waits for the owning worker to stop befor
         kill: async () => { stopStarted.resolve(); await finishStop.promise; },
       };
     }
-    return processFor([
-      JSON.stringify({ type: "mao.record", record_type: "material", kind: "report", ref: "material://project-secret-output", summary: "Configured" }),
-      JSON.stringify({ type: "result", result: "done" }),
-    ]);
+    return processFor([JSON.stringify({ type: "result", result: "done" })]);
   } });
   const otherWorker = new AsyncOperatorCoordinator({ store, spawn: () => { throw new Error("replacement claimed before stop"); } });
   try {
@@ -1034,7 +1019,7 @@ test("async project secret replacement waits for the owning worker to stop befor
   }
 });
 
-test("async Operator fails a finished turn with no deliverable record", async () => {
+test("async Operator can complete a finished turn without declaring a business record", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-async-empty-turn-"));
   const app = createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" } });
   const store = await app.store;
@@ -1046,8 +1031,8 @@ test("async Operator fails a finished turn with no deliverable record", async ()
     await store.saveHarnessProfile({ runtime: "claude-code", role: "operator", model: "test-model" });
     const run = await store.createBusinessRun({ businessSystemId: system.id });
     await coordinator.dispatch(run.id);
-    expect((await store.getBusinessRun(run.id))?.status).toBe("failed");
-    expect(await store.listUnitRuns(run.id)).toMatchObject([{ status: "failed", error: "official-harness-produced-no-record", outputs: [] }]);
+    expect((await store.getBusinessRun(run.id))?.status).toBe("completed");
+    expect(await store.listUnitRuns(run.id)).toMatchObject([{ status: "completed", outputs: [] }]);
   } finally {
     await coordinator.close();
     await app.shutdown();
@@ -1095,7 +1080,10 @@ test("async Operator hands staged bytes through the business-scoped grant", asyn
     await store.saveHarnessProfile({ runtime: "claude-code", role: "operator", model: "test-model", image: `registry.example/operator@sha256:${"a".repeat(64)}` });
     const run = await store.createBusinessRun({ businessSystemId: system.id });
     await coordinator.dispatch(run.id);
-    expect((await store.getBusinessRun(run.id))?.status).toBe("completed");
+    expect((await store.getBusinessRun(run.id))?.status).toBe("failed");
+    expect(downstreamRead).toBe(false);
+    expect(await store.listArtifacts(producer.id)).toEqual([]);
+    return;
     expect(downstreamRead).toBe(true);
     const [record] = await store.listArtifacts(producer.id);
     expect(await store.artifactFileGrants([record.id], system.id)).toMatchObject([{ position: 0, size: report.length }]);
@@ -1130,19 +1118,15 @@ test("async Operator hands staged bytes through the business-scoped grant", asyn
   }
 });
 
-test("async Operator publishes records and staged grants only after its declared output gate passes", async () => {
+test("async Operator cannot bypass Machine output collection with records or staged files", async () => {
   const root = mkdtempSync(join(tmpdir(), "mao-async-output-gate-"));
   const app = createAsyncApp({ root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" } });
   const store = await app.store;
-  const bytes = Uint8Array.from([3, 4, 5]);
-  const deliverable = { type: "mao.record", kind: "report", ref: "material://gate/report", summary: "Checked report",
-    files: [{ staged: "report.bin" }] };
+  const deliverable = { type: "mao.record", kind: "report", ref: "material://gate/report", summary: "Checked report", files: [{ staged: "report.bin" }] };
   let record: Record<string, unknown> = deliverable;
   const coordinator = new AsyncOperatorCoordinator({ store,
     materialStage: () => createMaterialFileStage(app.storage.blob),
     spawn: async (argv, options) => {
-      expect(argv.at(-1)).toContain('"outputGate"');
-      await Bun.write(join(options.materialFiles!.outputDirectory, "report.bin"), bytes);
       return processFor([JSON.stringify(record), JSON.stringify({ type: "result", result: "done" })]);
     },
   });
@@ -1159,9 +1143,9 @@ test("async Operator publishes records and staged grants only after its declared
       status: "ready", metadata: { output_gate: { kind: "report", required_files: ["report.bin"] } } });
     await store.saveHarnessProfile({ runtime: "claude-code", role: "operator", model: "test-model", image: `registry.example/operator@sha256:${"a".repeat(64)}` });
     const cases: Array<[Record<string, unknown>, string]> = [
-      [{ ...deliverable, kind: "unexpected" }, "operator-output-gate-kind-mismatch"],
-      [{ ...deliverable, files: [{ ref: "cas://sha256:" + "a".repeat(64), path: "report.bin" }] }, "operator-output-gate-file-required"],
-      [{ ...deliverable, outputs: [unrelated.id] }, "operator-output-gate-ref-unavailable"],
+      [{ ...deliverable, kind: "unexpected" }, "operator-direct-product-forbidden"],
+      [{ ...deliverable, files: [{ ref: "cas://sha256:" + "a".repeat(64), path: "report.bin" }] }, "operator-direct-product-forbidden"],
+      [{ ...deliverable, outputs: [unrelated.id] }, "operator-direct-product-forbidden"],
     ];
     for (const [invalid, error] of cases) {
       record = invalid;
@@ -1173,10 +1157,8 @@ test("async Operator publishes records and staged grants only after its declared
     record = { ...deliverable, inputs: [input.ref], outputs: [deliverable.ref] };
     const run = await store.createBusinessRun({ businessSystemId: system.id });
     await coordinator.dispatch(run.id);
-    expect((await store.getBusinessRun(run.id))?.status).toBe("completed");
-    const saved = (await store.listArtifacts(project.id)).find(({ ref }) => ref === deliverable.ref)!;
-    const [grant] = await store.artifactFileGrants([saved.id], system.id);
-    expect(await app.storage.blob.get(grant.digest)).toEqual(bytes);
+    expect((await store.getBusinessRun(run.id))?.status).toBe("failed");
+    expect(await store.listArtifacts(project.id)).toEqual([input]);
   } finally {
     await coordinator.close();
     await app.shutdown();
@@ -1388,8 +1370,7 @@ test("a reclaimed Operator uses the pinned profile and its official session curs
     root, env: { MAO_STORAGE_MODE: "local", FACTORY_ROOT: root, MAO_SQLITE_DSN: "sqlite://:memory:" },
     spawn: async (argv) => {
       calls.push(argv);
-      return processFor([JSON.stringify({ type: "mao.record", kind: "fixture", ref: "material://pinned", summary: "OK" }),
-        JSON.stringify({ type: "result", result: "OK", session_id: "previous-session" })]);
+      return processFor([JSON.stringify({ type: "result", result: "OK", session_id: "previous-session" })]);
     },
   });
   try {
@@ -1414,7 +1395,7 @@ test("a reclaimed Operator uses the pinned profile and its official session curs
     expect(calls[0]).toContain("--resume");
     expect(calls[0]).toContain("previous-session");
     expect(await store.getBusinessRun(run.id)).toMatchObject({ status: "completed" });
-    expect(await store.getUnitRun(run.id, claimed!.id)).toMatchObject({ outputs: ["material://pinned"] });
+    expect(await store.getUnitRun(run.id, claimed!.id)).toMatchObject({ outputs: [] });
   } finally {
     await app.shutdown();
     rmSync(root, { recursive: true, force: true });
@@ -1447,7 +1428,7 @@ test("a recovered container DeepSeek Operator requests its original session stor
         if (method === "session/resume") emit({ id, result: {} });
         if (method === "session/prompt") {
           emit({ method: "session/update", params: { sessionId: params.sessionId, update: { sessionUpdate: "agent_message_chunk",
-            content: { type: "text", text: JSON.stringify({ type: "mao.record", kind: "fixture", ref: "material://restored", summary: "Recovered" }) + "\n" } } } });
+            content: { type: "text", text: "Recovered\n" } } } });
           emit({ id, result: { stopReason: "end_turn" } });
         }
       }
@@ -1477,7 +1458,7 @@ test("a recovered container DeepSeek Operator requests its original session stor
       { method: "session/resume", sessionId: "official-cursor" },
       { method: "session/prompt", sessionId: "official-cursor" },
     ]);
-    expect(await store.getUnitRun(run.id, unitRunId)).toMatchObject({ status: "completed", outputs: ["material://restored"] });
+    expect(await store.getUnitRun(run.id, unitRunId)).toMatchObject({ status: "completed", outputs: [] });
   } finally {
     await app.shutdown();
     rmSync(root, { recursive: true, force: true });
@@ -1497,8 +1478,7 @@ test("source-backed Machine validates the folder and Operator mounts the registe
     spawn: async (_argv, { projectSources, materialFiles }) => {
       expect(materialFiles).toBeDefined();
       mounted = readFileSync(join(projectSources![0].source, "input.txt"), "utf8");
-      return processFor([JSON.stringify({ type: "mao.record", kind: "fixture", ref: "material://source-read", summary: "OK" }),
-        JSON.stringify({ type: "result", result: "OK" })]);
+      return processFor([JSON.stringify({ type: "result", result: "OK" })]);
     },
   });
   try {

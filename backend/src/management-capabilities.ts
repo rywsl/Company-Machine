@@ -149,7 +149,7 @@ const entries = [
     ...machine("machine.dev.request", "write", "systemId machineId scope reason", "", "machine.dev.status"),
     description: "For port mapping, set scope.port to an integer from 1 to 65535. For path mapping, set scope.path to a nonreserved path such as /orders and enable onManagementPort, onSharedPort, or both. Port-only mappings may omit path and must set onManagementPort=false and onSharedPort=false. onManagementPort is required. If onSharedPort is omitted, paths use the shared listener when configured. Set access to machine or token and provide the publishers array. Preserve existing access, publishers and postgres unless changing those settings. Approve the returned pending request with machine.dev.decide and read back machine.gateway.settings.get.",
   },
-  machine("machine.dev.decide", "write", "systemId machineId requestId decision reason", "", "machine.dev.status machine.gateway.settings.get"),
+  machine("machine.dev.decide", "write", "systemId machineId decision reason", "requestId codeRequestId", "machine.dev.status machine.gateway.settings.get"),
   machine("machine.dev.publish", "write", "systemId machineId commit", "", "machine.dev.status"),
   machine("machine.dev.rollback", "write", "systemId machineId releaseId", "", "machine.dev.status"),
   maintenance("maintenance.resources", "read"),

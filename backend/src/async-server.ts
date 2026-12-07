@@ -1206,8 +1206,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
           return digest ? { ...file, download: `/api/v1/projects/${encodeURIComponent(artifact.projectId)}/artifacts/${encodeURIComponent(artifact.id)}/files/${digest}` } : file;
         }), inputs: artifact.inputs ?? [],
         outputs: artifact.outputs ?? [], lineage: artifact.lineage ?? [], sealed: artifact.status === "sealed", expired: false,
-        created_at: artifact.createdAt, source: artifact.producer || typeof artifact.metadata.run_id === "string" ? {
-          node: artifact.producer?.operator ?? artifact.producer?.machine,
+        created_at: artifact.createdAt, producer: artifact.producer, source: artifact.producer || typeof artifact.metadata.run_id === "string" ? {
+          node: artifact.producer?.machine ?? artifact.producer?.operator,
           run: typeof artifact.metadata.run_id === "string" ? artifact.metadata.run_id : undefined,
         } : null,
       });
@@ -2314,7 +2314,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const input = await body();
         if (typeof input.kind !== "string" || typeof input.ref !== "string") return response({ error: "kind and ref are required" }, 400);
         const producer = input.producer && typeof input.producer === "object" ? input.producer as Artifact["producer"] : undefined;
-        if (principal?.scoped && !isMachineProducerProof(producer)) return response({ code: "MACHINE_PRODUCER_REQUIRED", message: "新业务产物必须带有 Machine 生产证明" }, 400);
+        if (!isMachineProducerProof(producer)) return response({ code: "MACHINE_PRODUCER_REQUIRED", message: "新业务产物必须带有 Machine 生产证明" }, 400);
+        return response({ code: "MACHINE_OUTPUT_MACHINE_ONLY", message: "业务产物只能由 Machine 工具收货" }, 403);
         if (project.businessSystemId) {
           const invalid = await business.invalidBusinessInputRefs(project.businessSystemId, [...stringRefs(input.inputs), ...stringRefs(input.lineage)]);
           if (invalid.length) return response({ code: "BUSINESS_REFERENCE_INVALID", message: "物料或血缘引用不属于当前业务系统", refs: invalid }, 400);
@@ -2887,7 +2888,8 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const input = await body();
         if (typeof input.kind !== "string" || typeof input.summary !== "string") return response({ error: "kind and summary are required" }, 400);
         const producer = input.producer && typeof input.producer === "object" ? input.producer as BusinessConversion["producer"] : undefined;
-        if (principal?.scoped && !isMachineProducerProof(producer)) return response({ code: "MACHINE_PRODUCER_REQUIRED", message: "新业务转换必须带有 Machine 生产证明" }, 400);
+        if (!isMachineProducerProof(producer)) return response({ code: "MACHINE_PRODUCER_REQUIRED", message: "新业务转换必须带有 Machine 生产证明" }, 400);
+        return response({ code: "MACHINE_OUTPUT_MACHINE_ONLY", message: "业务转换只能由 Machine 工具收货" }, 403);
          const invalid = await business.invalidBusinessInputRefs(systemId, [...stringRefs(input.inputs), ...stringRefs(input.outputs)]);
          if (invalid.length) return response({ code: "BUSINESS_REFERENCE_INVALID", message: "转换引用不属于当前业务系统", refs: invalid }, 400);
         return response(await business.createBusinessConversion({ businessSystemId: systemId, kind: input.kind, summary: input.summary, status: input.status === "running" || input.status === "completed" || input.status === "failed" ? input.status : "planned", inputs: Array.isArray(input.inputs) ? input.inputs.filter((value): value is string => typeof value === "string") : [], outputs: Array.isArray(input.outputs) ? input.outputs.filter((value): value is string => typeof value === "string") : [], producer, metadata: input.metadata && typeof input.metadata === "object" ? input.metadata as Record<string, unknown> : {} }), 201);
@@ -3160,7 +3162,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
          const outputs = stringRefs(input.outputs);
          const invalid = await business.invalidBusinessInputRefs(run.businessSystemId, outputs);
          if (invalid.length) return response({ code: "BUSINESS_REFERENCE_INVALID", message: "产物引用不属于当前业务系统", refs: invalid }, 400);
-         if (principal?.scoped && status === "completed" && target.kind === "operator") {
+         if (status === "completed" && target.kind === "operator") {
            const records = await business.resolveBusinessMaterialRefs(run.businessSystemId, outputs);
            const unproven = records.filter(({ record }) => record && !isMachineProducerProof(record.producer)).map(({ ref }) => ref);
            if (unproven.length) return response({ code: "MACHINE_PRODUCER_REQUIRED", message: "Operator 只能提交 Machine 已生成的产物", refs: unproven }, 400);

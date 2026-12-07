@@ -1,5 +1,13 @@
 # Machine development and publication
 
+## Code ownership and private revisions
+
+Machine is a cohesive group of BunJS tools, shared state, contracts and resource bindings. Its manifest may declare tool entries and explicit path ownership. Unmatched paths default to Foreman ownership.
+
+Foreman can edit all Machine code and configuration, change ownership, approve code-change requests, publish shared revisions and roll back releases. An Operator can edit and run only paths assigned to that Operator. Those commits form private revisions bound to the current UnitRun. A commit touching a Foreman-owned path remains a draft and creates a code-change request. It cannot enter the shared active revision until Foreman approves and merges it.
+
+Machine calls may select a validated private revision. The control plane records the revision and ownership digest in the call receipt and every Machine-produced business record.
+
 ## 1. 目的与范围
 
 Foreman creates a Web Machine in a business system and may attach it to a project. A developer Operator can create a Web Machine in the same system or request access to one Foreman created. The control plane validates the business, project, role, and lease on each agent operation. Browser Machines cannot be adopted or published through this interface.
@@ -24,7 +32,7 @@ Foreman uses its own mailbox. Developer Operators use `machine.mjs` in the Opera
 | `machine.dev.history` | `ref` defaulting to `main` |
 | `machine.dev.diff` | `from`, `to` |
 | `machine.dev.request` | `scope`, `reason` |
-| `machine.dev.decide` | `requestId`, `decision` as `approve`, `reject`, or `revoke`, and `reason`. Foreman only. |
+| `machine.dev.decide` | Scope request uses `requestId`, `decision` as `approve`, `reject`, or `revoke`, and `reason`. Code request uses `codeRequestId`, `decision` as `approve` or `reject`, and `reason`. Foreman only. |
 | `machine.dev.publish` | `commit` defaulting to `main` |
 | `machine.dev.rollback` | `releaseId` |
 
@@ -41,6 +49,8 @@ Foreman reads the shared listener, visible applications and their effective `map
 The platform keeps a separate bare Git repository for each Machine. Checkout copies a branch or commit into a new managed workspace directory. Commit captures regular portable files and advances the selected branch only if its current HEAD equals `expectedHead`. A competing commit remains available by its returned hash. Foreman can initialize an existing authored Bun Machine from its pinned CAS source.
 
 Approvals bind the exact scope. A publisher can change the running commit under that approval. Replacing the scope requires a new decision. The platform records the requesting and deciding subjects, time, and reasons. It prepares a candidate before replacing the live scope and drops a candidate whose approval or lease changed during preparation.
+
+Machine source ownership is declared by the manifest. Unmatched paths belong to Foreman. An Operator commit that changes only paths assigned to that Operator becomes a private revision. A commit that touches a Foreman-owned path remains a draft and creates a code change request containing the base commit, target commit, changed paths, ownership digest and reason. Foreman approval fast-forwards the shared `main` branch only when its head still equals the recorded base commit. Rejection leaves the draft and records the decision. Every code request decision is audited with the requesting and deciding subjects.
 
 Full business packages selected with `platform/continuity` or `*` can include Git history and active release pins. The archive stores committed Git objects, the source reference, and the image digest. Target installations create an independent repository under the remapped Machine ID. The release is visible as a restore candidate and must receive local scope approval. Operator grants and Git workspaces stay with their source factory. Target runtimes fetch pinned images or rebuild from the included versioned source.
 

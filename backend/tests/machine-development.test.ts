@@ -39,7 +39,7 @@ test("Machine Git preserves competing commits, portable branches, history and im
     const draft = join(workspace.root, "initial");
     await mkdir(draft, { recursive: true });
     await writeFile(join(draft, "main.ts"), 'export const label = "first";\n');
-    await writeFile(join(draft, "machine.web.json"), JSON.stringify({ internalPort: 3000, entrypoint: "main.ts", ownership: { default: "foreman", rules: [{ path: "operator/**", owner: "operator", operators: [subject.id] }] } }));
+    await writeFile(join(draft, "machine.web.json"), JSON.stringify({ internalPort: 3000, entrypoint: "main.ts", ownership: { default: "foreman", rules: [{ path: "main.ts", owner: "operator", operators: [subject.id] }] } }));
     const record = await developments.execute("machine.dev.create", { systemId, name: "Order application" }, foreman) as MachineDevelopmentRecord;
     const args = { systemId, machineId: record.machineId };
     await expect(developments.execute("machine.dev.status", args, operator)).rejects.toHaveProperty("code", "MACHINE_DEVELOPMENT_FORBIDDEN");
@@ -121,6 +121,37 @@ test("Machine manifest exposes tools and explicit ownership with Foreman default
   expect(machinePathOwner(manifest, "operator/tool.ts", "operator-a")).toBe("operator");
   expect(machinePathOwner(manifest, "operator/tool.ts", "operator-b")).toBe("foreman");
   expect(machinePathOwner(manifest, "main.ts", "operator-a")).toBe("foreman");
+});
+
+test("Operator edits to Foreman-owned paths create a request that Foreman can merge", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-machine-code-request-"));
+  const store = new SqliteStore(":memory:", ":memory:");
+  const blob = new LocalBlobProvider(join(root, "cas"));
+  const system = store.createBusinessSystem({ name: "Code ownership" });
+  const operatorUnit = store.createBusinessUnit({ id: "operator-code", businessSystemId: system.id, kind: "operator", name: "Operator", status: "ready", metadata: { operator_role: "developer" } });
+  const operator: MachineActor = { role: "operator", id: operatorUnit.id, businessSystemId: system.id };
+  const foreman: MachineActor = { role: "foreman", id: "foreman-code", businessSystemId: system.id };
+  const service = new MachineDevelopment({ root, blob, store, publish: async () => ({ imageDigest: `sha256:${"a".repeat(64)}`, activate: () => {}, discard: async () => {} }) });
+  const workspace = { root: join(root, "workspace"), container: false };
+  await mkdir(workspace.root, { recursive: true });
+  try {
+    const created = await service.execute("machine.dev.create", { name: "Owned Machine" }, foreman) as MachineDevelopmentRecord;
+    const args = { machineId: created.machineId, systemId: system.id };
+    await writeFile(join(workspace.root, "main.ts"), "export default () => ({ output: 'one' });\n");
+    const initial = await service.execute("machine.dev.commit", { ...args, workspaceDir: ".", expectedHead: null, message: "Initial" }, foreman, workspace) as { commit: string };
+    await service.execute("machine.dev.invite", { ...args, operatorId: operator.id }, foreman);
+    await service.execute("machine.dev.checkout", { ...args, ref: initial.commit, workspaceDir: "operator" }, operator, workspace);
+    await writeFile(join(workspace.root, "operator", "main.ts"), "export default () => ({ output: 'two' });\n");
+    const draft = await service.execute("machine.dev.commit", { ...args, workspaceDir: "operator", expectedHead: initial.commit, message: "Operator change" }, operator, workspace) as { commit: string; changeRequest?: { id: string; status: string } };
+    expect(draft.changeRequest?.status).toBe("pending");
+    const approved = await service.execute("machine.dev.decide", { ...args, codeRequestId: draft.changeRequest!.id, decision: "approve", reason: "Reviewed" }, foreman) as MachineDevelopmentRecord;
+    expect(approved.state.codeChangeRequests?.[0]).toMatchObject({ status: "approved", decidedBy: foreman.id });
+    const git = new MachineGit(root, created.machineId, blob);
+    expect(await git.head("main")).toBe(draft.commit);
+  } finally {
+    store.close();
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test("business archive remaps Machine Git and release pins and reinstates no approval", { timeout: 45_000 }, async () => {

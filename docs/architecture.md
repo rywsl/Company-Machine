@@ -1,5 +1,9 @@
 # 智能机器工厂（machine_agent_org）架构设计
 
+## Machine 工具组与唯一产出
+
+Machine 是由多个 BunJS 工具、共享状态、输入输出契约和资源绑定组成的业务工具组。Operator 通过 Machine 工具完成操作，Machine 内部决定是否生成业务产物并负责收货。Foreman 拥有 Machine 代码、ownership、运行配置和共享发布的最高权限。Operator-owned 代码可以形成 private revision，触及 Foreman-owned 路径时进入变更申请。
+
 > 状态：草案 v0.1　|　日期：2026-11-09　|　范围：架构设计（不含实现）
 
 ## 阅读指引

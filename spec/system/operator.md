@@ -1,5 +1,11 @@
 # OperatorRuntime、transcript 与 Station Brief
 
+## Machine 产出边界
+
+业务 Operator 只负责选择 Machine 工具、传递业务输入、处理信号和等待结果。Machine 是由多个 BunJS 工具、共享状态、输入输出契约和资源绑定组成的工具组，工具内部负责业务实现和产物生成。
+
+Operator 不得输出 `mao.record`、写 `MAO_OPERATOR_OUTPUT_DIR` 或直接登记 Artifact、Material、Conversion。Machine 返回的 `products` 由控制面原子收货，并带有 Machine、Run、UnitRun、Attempt、CallId 和 revision 来源证明。
+
 > 规范性文档，遵循 `spec/system/README.md`（下称 README）。任务：**M1-07**。
 > Bun 模块位于 `backend/src/legacy/operator.ts`。依据为 README D3、D10、第 4.3 节、第 4.8 节、factory-profile 第 4.2 节与 `plan/risks.md` 的 S1、S2。
 

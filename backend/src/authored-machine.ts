@@ -10,6 +10,7 @@ import type { BusinessUnit, Project, ProjectSource } from "./models";
 import type { PrepareProjectSources } from "./project-source-mounts";
 import type { BrowserMachineRuntime } from "./browser-machine";
 import type { MachinePostgres, MachinePostgresGrant } from "./machine-postgres";
+import { validateInlineSchema } from "../mrl/factory/schema";
 
 export { asyncAuthoredMachineState, syncAuthoredMachineState } from "./authored-machine-state";
 
@@ -24,6 +25,19 @@ const sourceReference = /^cas:\/\/sha256:[0-9a-f]{64}$/;
 const identifier = /^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,191}$/;
 const object = (value: unknown): Record<string, unknown> | undefined =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+
+function validateToolSchema(value: unknown, schema: unknown, code: string, message: string): void {
+  if (schema === undefined) return;
+  const definition = object(schema);
+  if (!definition) throw new FactoryError(code, message);
+  let errors;
+  try {
+    errors = validateInlineSchema(value, definition);
+  } catch {
+    throw new FactoryError(code, message);
+  }
+  if (errors.length) throw new FactoryError(code, `${message}: ${errors[0].path || "$"} ${errors[0].message}`);
+}
 
 export type AuthoredMachineTool = {
   name: string;
@@ -41,6 +55,7 @@ export type AuthoredMachineResult = {
   callId: string;
   tool?: string;
   revisionId?: string;
+  ownershipDigest?: string;
   sourceRef: string;
 };
 export type AuthoredMachine = { sourceRef: string; entrypoint: string; access: "system" | "factory"; usage?: string; usesPostgres?: boolean; tools?: AuthoredMachineTool[] };
@@ -59,6 +74,8 @@ export type AuthoredMachineInvocation = {
   input: unknown;
   tool?: string;
   revisionId?: string;
+  sourceRef?: string;
+  ownershipDigest?: string;
   active?: () => boolean | Promise<boolean>;
   accessGranted?: boolean;
 };
@@ -85,8 +102,8 @@ function validTools(value: unknown): value is AuthoredMachineTool[] {
   return Array.isArray(value) && value.length <= 128 && value.every((item) => {
     const tool = object(item);
     return Boolean(tool && typeof tool.name === "string" && identifier.test(tool.name) && entrypointPath(tool.entrypoint)
-      && (tool.inputSchema === undefined || typeof tool.inputSchema === "object")
-      && (tool.outputSchema === undefined || typeof tool.outputSchema === "object")
+      && (tool.inputSchema === undefined || object(tool.inputSchema) !== undefined)
+      && (tool.outputSchema === undefined || object(tool.outputSchema) !== undefined)
       && (tool.effects === undefined || Array.isArray(tool.effects) && tool.effects.every((effect) => typeof effect === "string" && effect.length <= 128))
       && (tool.productKinds === undefined || Array.isArray(tool.productKinds) && tool.productKinds.every((kind) => typeof kind === "string" && kind.length <= 160)));
   });
@@ -140,6 +157,14 @@ export async function prepareAuthoredMachinePublication(
     throw new FactoryError("AUTHORED_MACHINE_UNIT", "找不到此项目的可调用 Machine");
   }
   const prepared = await prepareEntrypoint(prepareSources, project, source, ref, input.entrypoint);
+  for (const tool of input.tools ?? []) {
+    try {
+      if (!lstatSync(join(prepared.directory, ...tool.entrypoint.split("/"))).isFile()) throw new Error("missing");
+    } catch {
+      prepared.close();
+      throw new FactoryError("AUTHORED_MACHINE_SOURCE", "找不到 Machine 工具的源码入口");
+    }
+  }
   prepared.close();
   const usage = input.usage ?? existing?.usage;
   const usesPostgres = input.usesPostgres ?? existing?.usesPostgres;
@@ -190,15 +215,20 @@ export class AuthoredMachineRuntime {
     return result;
   }
 
-  private async run({ machine, project, caller, requestId, input, tool, revisionId, active, accessGranted }: AuthoredMachineInvocation): Promise<AuthoredMachineResult> {
+  private async run({ machine, project, caller, requestId, input, tool, revisionId, sourceRef, ownershipDigest, active, accessGranted }: AuthoredMachineInvocation): Promise<AuthoredMachineResult> {
     const definition = authoredMachineForCaller(machine, caller.businessSystemId, accessGranted);
     if (!definition || machine.projectId !== project.id || machine.businessSystemId !== project.businessSystemId) {
       throw new FactoryError("AUTHORED_MACHINE_UNAVAILABLE", "当前 Operator 无法调用此 Machine");
     }
-    const source = project.sources.find((value) => authoredSource(value, definition.sourceRef));
+    const selectedSourceRef = sourceRef ?? definition.sourceRef;
+    const source = project.sources.find((value) => authoredSource(value, selectedSourceRef)) ?? (sourceRef ? {
+      id: `machine-revision:${revisionId ?? sourceRef.slice(-32)}`, projectId: project.id, kind: "uploaded_file" as const,
+      fileRef: sourceRef, metadata: { format: authoredProjectSourceFormat }, createdAt: project.updatedAt,
+    } : undefined);
     if (!source) throw new FactoryError("AUTHORED_MACHINE_SOURCE", "找不到 Machine 发布时的源码版本");
     const selectedTool = tool === undefined ? undefined : definition.tools?.find((item) => item.name === tool);
     if (tool !== undefined && !selectedTool) throw new FactoryError("AUTHORED_MACHINE_TOOL", "Machine 工具不存在或未授权");
+    validateToolSchema(input ?? null, selectedTool?.inputSchema, "AUTHORED_MACHINE_INPUT_SCHEMA", "Machine 工具输入不符合契约");
     const entrypoint = selectedTool?.entrypoint ?? definition.entrypoint;
     const bytes = canonicalBytes(input ?? null);
     if (bytes.byteLength > maxInputBytes) throw new FactoryError("AUTHORED_MACHINE_INPUT", "Machine 输入过大");
@@ -233,10 +263,11 @@ export class AuthoredMachineRuntime {
           callId,
           ...(tool !== undefined && { tool }),
           ...(revisionId ?? caller.revisionId ? { revisionId: revisionId ?? caller.revisionId } : {}),
-          sourceRef: definition.sourceRef,
+          ...(ownershipDigest && { ownershipDigest }),
+          sourceRef: selectedSourceRef,
         };
         return { output: saved, products: [], state: undefined, callId,
-          ...(tool !== undefined && { tool }), ...(revisionId ?? caller.revisionId ? { revisionId: revisionId ?? caller.revisionId } : {}), sourceRef: definition.sourceRef };
+          ...(tool !== undefined && { tool }), ...(revisionId ?? caller.revisionId ? { revisionId: revisionId ?? caller.revisionId } : {}), ...(ownershipDigest && { ownershipDigest }), sourceRef: selectedSourceRef };
       }
       const previousClaim = await state.databaseClaim(callId);
       if (previousClaim) throw previousClaim.digest === digest ? uncertain() : conflict();
@@ -244,7 +275,7 @@ export class AuthoredMachineRuntime {
       const connection = pg ? await capability!.service.connect({ businessSystemId: machine.businessSystemId, machineId: machine.id }, pg) : undefined;
       let started = false;
       try {
-        const result = await this.execute(project, source, definition, entrypoint, tool, caller, input ?? null, current ? JSON.parse(current.value) : null, connection,
+        const result = await this.execute(project, source, definition, selectedSourceRef, entrypoint, tool, caller, input ?? null, current ? JSON.parse(current.value) : null, connection,
           pg ? async () => {
             await checkActive();
             await checkGrant();
@@ -252,14 +283,21 @@ export class AuthoredMachineRuntime {
             if (previous !== null) throw previous === digest ? uncertain() : conflict();
             started = true;
           } : undefined);
+        validateToolSchema(result.output, selectedTool?.outputSchema, "AUTHORED_MACHINE_OUTPUT_SCHEMA", "Machine 工具输出不符合契约");
+        if (selectedTool?.productKinds?.length) {
+          const allowed = new Set(selectedTool.productKinds);
+          if (result.products.some((item) => typeof item.kind !== "string" || !allowed.has(item.kind))) {
+            throw new FactoryError("AUTHORED_MACHINE_OUTPUT_SCHEMA", "Machine 工具产物类型不符合契约");
+          }
+        }
         await checkActive();
         await checkGrant();
         if (await state.commit({
-          machineId: machine.id, sourceRef: definition.sourceRef, machineUpdatedAt: machine.updatedAt,
+          machineId: machine.id, sourceRef: selectedSourceRef, machineUpdatedAt: machine.updatedAt,
           runId: caller.runId, unitRunId: caller.unitRunId, unitId: caller.unitId, businessSystemId: caller.businessSystemId, ownerToken: caller.ownerToken,
           callId, digest, revision: Number(current?.revision ?? 0), state: JSON.stringify(result.state),
           output: JSON.stringify({ __maoMachineResult: true, output: result.output, products: result.products, state: result.state }),
-        })) return { ...result, callId, ...(tool !== undefined && { tool }), ...(revisionId ?? caller.revisionId ? { revisionId: revisionId ?? caller.revisionId } : {}), sourceRef: definition.sourceRef };
+        })) return { ...result, callId, ...(tool !== undefined && { tool }), ...(revisionId ?? caller.revisionId ? { revisionId: revisionId ?? caller.revisionId } : {}), ...(ownershipDigest && { ownershipDigest }), sourceRef: selectedSourceRef };
         if (started) throw uncertain();
       } catch (error) {
         if (started) throw uncertain();
@@ -269,13 +307,13 @@ export class AuthoredMachineRuntime {
     throw new FactoryError("AUTHORED_MACHINE_CALL_CONFLICT", "Machine 的源码、工位或共享状态已变更，请重试调用");
   }
 
-  private async execute(project: Project, source: ProjectSource, definition: AuthoredMachine, entrypoint: string, tool: string | undefined, caller: AuthoredMachineCaller, input: unknown,
+  private async execute(project: Project, source: ProjectSource, definition: AuthoredMachine, sourceRef: string, entrypoint: string, tool: string | undefined, caller: AuthoredMachineCaller, input: unknown,
     state: unknown, connection?: Awaited<ReturnType<MachinePostgres["connect"]>>, beforeExecute?: () => Promise<void>) {
     const provider = this.options.provider();
     if (!provider || provider.name === "local" || typeof provider.open !== "function") {
       throw new FactoryError("AUTHORED_MACHINE_RUNTIME", "Machine 需要可用的容器运行时");
     }
-    const prepared = await prepareEntrypoint(this.options.prepareSources, project, source, definition.sourceRef, definition.entrypoint);
+    const prepared = await prepareEntrypoint(this.options.prepareSources, project, source, sourceRef, entrypoint);
     let root: string | undefined;
     let sandbox: Sandbox | undefined;
     try {

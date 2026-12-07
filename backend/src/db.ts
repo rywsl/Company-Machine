@@ -73,6 +73,7 @@ import type {
   OperatorSignalKind,
   OperatorSignalSeverity,
 } from "./models";
+import { isMachineProducerProof, sameMachineProducerProof, type MachineProducerProof } from "./machine-provenance";
 import { businessSystemDisabled, businessSystemHidden, callableMachineUnit } from "./models";
 import { validateOperatorSandboxGrant } from "./runtime-revisions";
 import { humanActionClaimTimeoutSeconds, humanActionCardTtlSeconds, redactHumanActionText, type HumanActionCard, type HumanActionCardKind } from "./human-action-cards";
@@ -2532,6 +2533,99 @@ export class SqliteStore {
     this.db.query("INSERT INTO artifacts (id,project_id,source_id,kind,ref,metadata,created_at) VALUES (?,?,?,?,?,?,?)")
       .run(value.id, value.projectId, value.sourceId ?? null, value.kind, value.ref, json(value.metadata), value.createdAt);
     return value;
+  }
+
+  recordMachineOutputs(input: {
+    machineId: string; operatorId?: string; runId: string; unitRunId: string; attempt: number; callId: string;
+    revisionId?: string; ownershipDigest?: string; products: readonly Record<string, unknown>[];
+  }): string[] {
+    const machine = this.getBusinessUnit(input.machineId);
+    const unitRun = this.getUnitRun(input.runId, input.unitRunId);
+    const run = this.getBusinessRun(input.runId);
+    if (!machine || machine.kind !== "machine" || !run || !unitRun || unitRun.runId !== run.id || unitRun.status !== "running"
+      || unitRun.attempt !== input.attempt || machine.businessSystemId !== run.businessSystemId || !machine.projectId
+      || machine.status === "archived" || input.operatorId !== undefined
+      && (unitRun.unitId !== input.operatorId || this.getBusinessUnit(input.operatorId)?.kind !== "operator")) throw new Error("MACHINE_OUTPUT_CONTEXT_INVALID");
+    const proof: MachineProducerProof = {
+      machine: machine.id, ...(input.operatorId && { operator: input.operatorId }), runId: input.runId,
+      unitRunId: input.unitRunId, attempt: input.attempt, callId: input.callId,
+      ...(input.revisionId && { revisionId: input.revisionId }), ...(input.ownershipDigest && { ownershipDigest: input.ownershipDigest }),
+    };
+    if (!isMachineProducerProof(proof)) throw new Error("MACHINE_PRODUCER_REQUIRED");
+    return this.db.transaction(() => {
+      const outputs: string[] = [];
+      for (const [index, product] of input.products.entries()) {
+        const rawRecordType = product.record_type ?? product.recordType;
+        if (rawRecordType !== undefined && rawRecordType !== "artifact" && rawRecordType !== "material") throw new Error("MACHINE_PRODUCT_INVALID");
+        const recordType = rawRecordType === "artifact" ? "artifact" : "material";
+        const kind = typeof product.kind === "string" && product.kind.trim() ? product.kind : undefined;
+        const summary = typeof product.summary === "string" && product.summary.trim() ? product.summary : undefined;
+        if (!kind || !summary) throw new Error("MACHINE_PRODUCT_INVALID");
+        const ref = typeof product.ref === "string" && product.ref.trim() ? product.ref : `machine://${machine.id}/${input.callId}/${index}`;
+        const productInputs = Array.isArray(product.inputs) ? product.inputs.filter((value): value is string => typeof value === "string") : unitRun.inputs;
+        const productLineage = Array.isArray(product.lineage) ? product.lineage.filter((value): value is string => typeof value === "string") : unitRun.inputs;
+        const invalid = this.invalidBusinessRunInputRefs(run.businessSystemId, input.runId, [...productInputs, ...productLineage]);
+        if (invalid.length) throw new Error("MACHINE_PRODUCT_INPUT_INVALID");
+        const declaredFiles = product.files;
+        if (declaredFiles !== undefined && (!Array.isArray(declaredFiles) || declaredFiles.some((file) => {
+          if (!file || typeof file !== "object" || Array.isArray(file)) return true;
+          const item = file as Record<string, unknown>;
+          return typeof item.ref !== "string" || !/^cas:\/\/sha256:[0-9a-f]{64}$/.test(item.ref)
+            || !/^sha256:[0-9a-f]{64}$/.test(String(item.digest)) || !Number.isSafeInteger(item.size) || (item.size as number) < 0;
+        }))) throw new Error("MACHINE_PRODUCT_FILE_INVALID");
+        const existing = this.db.query("SELECT * FROM artifacts WHERE project_id=? AND ref=? ORDER BY created_at,id LIMIT 1").get(machine.projectId, ref) as any;
+        if (existing) {
+          const previous = this.artifactFromRow(existing);
+          if (!sameMachineProducerProof(previous.producer, proof)) throw new Error("MACHINE_OUTPUT_IDENTITY_CONFLICT");
+        }
+        const artifact = existing ? this.artifactFromRow(existing) : this.addArtifact({
+          projectId: machine.projectId, recordType, kind, ref, summary,
+          title: typeof product.title === "string" ? product.title : undefined,
+          description: typeof product.description === "string" ? product.description : undefined,
+          purpose: typeof product.purpose === "string" ? product.purpose : undefined,
+          status: typeof product.status === "string" ? product.status : "produced",
+          producer: proof,
+          files: Array.isArray(product.files) ? product.files as Artifact["files"] : undefined,
+          inputs: productInputs,
+          outputs: Array.isArray(product.outputs) ? product.outputs.filter((value): value is string => typeof value === "string") : [],
+          lineage: productLineage,
+          metadata: { schema: "mao.business-record/1", machine_output: true, ...(product.metadata && typeof product.metadata === "object" ? product.metadata as Record<string, unknown> : {}) },
+        });
+        if (!isMachineProducerProof(artifact.producer)) throw new Error("MACHINE_PRODUCER_REQUIRED");
+        const fileGrants = (artifact.files ?? []).flatMap((file, position) => typeof file.digest === "string" && typeof file.size === "number"
+          ? [{ position, digest: file.digest, size: file.size }] : []);
+        if (!existing && fileGrants.length) this.registerArtifactFiles(artifact.id, fileGrants);
+        const conversionInputs = [...new Set([...productInputs, ...productLineage])];
+        if (conversionInputs.length) {
+          const conversionKind = typeof product.conversionKind === "string" && product.conversionKind.trim() ? product.conversionKind : "record-production";
+          const conversionSummary = typeof product.conversionSummary === "string" && product.conversionSummary.trim() ? product.conversionSummary : summary;
+          const inputsJson = json(conversionInputs);
+          const outputsJson = json([artifact.ref]);
+          const identity = conversionIdentity(run.businessSystemId, conversionKind, conversionSummary, inputsJson, outputsJson);
+          const prior = this.db.query<any>("SELECT * FROM business_conversions WHERE identity_digest=?").get(identity);
+          if (prior) {
+            const status = mergedConversionStatus(prior.status, "completed");
+            this.db.query("UPDATE business_conversions SET status=?,producer=?,metadata=?,updated_at=? WHERE id=?")
+              .run(status, json(proof), json({ ...parseJson(prior.metadata), artifact_id: artifact.id, machine_output: true, schema: "mao.business-record/1" }), this.timestamp(), prior.id);
+            if (prior.status !== "completed" && status === "completed") this.appendEvent("conversion.completed", {
+              conversionId: prior.id, businessSystemId: run.businessSystemId, kind: conversionKind, summary: conversionSummary,
+              inputs: conversionInputs, outputs: [artifact.ref], runId: run.id,
+            });
+          } else {
+            const at = this.timestamp();
+            const id = this.uuid();
+            this.db.query("INSERT INTO business_conversions (id,business_system_id,kind,summary,status,inputs,outputs,identity_digest,producer,metadata,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
+              .run(id, run.businessSystemId, conversionKind, conversionSummary, "completed", inputsJson, outputsJson, identity, json(proof), json({ artifact_id: artifact.id, machine_output: true, schema: "mao.business-record/1" }), at, at);
+            this.appendEvent("conversion.completed", {
+              conversionId: id, businessSystemId: run.businessSystemId, kind: conversionKind, summary: conversionSummary,
+              inputs: conversionInputs, outputs: [artifact.ref], runId: run.id,
+            });
+          }
+        }
+        outputs.push(`${artifact.recordType ?? recordType}://${artifact.id}`);
+      }
+      return outputs;
+    }).immediate();
   }
 
   listArtifacts(projectId: string): Artifact[] {

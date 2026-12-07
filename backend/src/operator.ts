@@ -1,9 +1,8 @@
-import { operatorOutputGate, verifyOutputRecord, verifyPrintedDocument } from "./operator-output-gate";
 import type { EventBus } from "./event-bus";
 import type { ArtifactFileGrant, SqliteStore } from "./db";
-import type { Artifact, BusinessUnit, Event, HarnessProfile, OperatorSignalKind, OperatorSignalSeverity, UnitRun } from "./models";
+import type { BusinessUnit, HarnessProfile, OperatorSignalKind, OperatorSignalSeverity, UnitRun } from "./models";
 import type { OperatorSignalInput } from "./db";
-import { materialOutputRoot, type CollectedMaterialFile, type createMaterialFileStage, type StagedMaterialFile } from "./material-files";
+import { type createMaterialFileStage } from "./material-files";
 import { projectSourceFacts } from "./project-sources";
 import type { PrepareProjectSources, PreparedProjectSources } from "./project-source-mounts";
 import { AcpTransport, defaultAcpSpawn, type AcpSpawn } from "./acp";
@@ -21,7 +20,7 @@ import { operatorMachines } from "./operator-machines";
 import type { AuthoredMachineRuntime } from "./authored-machine";
 import { machineWorkspaceEnv, machineWorkspaceTarget, type MachineDevelopment, type MachineWorkspace } from "./machine-development";
 import { openOperatorMailbox, operatorMachineContract, platformContractTarget, writePlatformContract, type OperatorMailbox } from "./platform-contract";
-import { createOperatorTools, operatorOutputDirectoryEnv, operatorToolsContract } from "./operator-tools";
+import { createOperatorTools, operatorToolsContract } from "./operator-tools";
 import { operatorSkillManifest, type OperatorSkills } from "./operator-skills";
 import { FactoryError } from "./legacy/errors";
 import { validateOperatorSandboxGrant, type OperatorSandboxGrant } from "./runtime-revisions";
@@ -58,8 +57,6 @@ export interface OperatorCoordinatorOptions {
   researchBrowser?: ResearchBrowserRuntime;
 }
 
-type ArtifactDraft = Omit<Artifact, "id" | "createdAt">;
-type PendingFiles = { draft: ArtifactDraft; staged: Array<{ position: number; file: StagedMaterialFile }> };
 type MaterialRecord = ReturnType<SqliteStore["resolveBusinessRunMaterialRefs"]>[number];
 type MountedFile = ArtifactFileGrant & { containerPath: string; localPath?: string };
 
@@ -77,11 +74,6 @@ async function* scriptLines(stdout: ReadableStream<Uint8Array>) {
   if (pending) yield pending;
 }
 
-export function operatorRecordType(value: unknown): "artifact" | "material" | undefined {
-  if (value === undefined) return "material";
-  return value === "artifact" || value === "material" ? value : undefined;
-}
-
 function scriptOperator(unit: BusinessUnit): ScriptOperator | undefined {
   if (unit.metadata.operator_mode !== "script") return undefined;
   const script = unit.metadata.script && typeof unit.metadata.script === "object" && !Array.isArray(unit.metadata.script)
@@ -89,33 +81,6 @@ function scriptOperator(unit: BusinessUnit): ScriptOperator | undefined {
   return typeof script.source === "string" && script.source.trim()
     ? { source: script.source, language: "javascript" }
     : undefined;
-}
-
-function scriptRecord(value: unknown, projectId: string, unit: BusinessUnit): ArtifactDraft | undefined {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
-  const item = value as Record<string, unknown>;
-  if (item.type !== undefined && item.type !== "mao.record") return undefined;
-  const recordType = operatorRecordType(item.record_type);
-  if (!recordType) return undefined;
-  if (typeof item.kind !== "string" || typeof item.ref !== "string" || typeof item.summary !== "string" || !item.summary.trim()) return undefined;
-  if (item.files !== undefined && (!Array.isArray(item.files) || item.files.some((file) => !file || typeof file !== "object" || Array.isArray(file) || typeof (file as Record<string, unknown>).ref !== "string"))) return undefined;
-  return {
-    projectId,
-    recordType,
-    kind: item.kind,
-    ref: item.ref,
-    title: typeof item.title === "string" ? item.title : undefined,
-    description: typeof item.description === "string" ? item.description : undefined,
-    summary: item.summary,
-    purpose: typeof item.purpose === "string" ? item.purpose : undefined,
-    status: typeof item.status === "string" ? item.status : "produced",
-    producer: { operator: unit.id, machine: unit.machineRef, harness: "bun-script" },
-    files: Array.isArray(item.files) ? item.files as Artifact["files"] : undefined,
-    inputs: Array.isArray(item.inputs) ? item.inputs.filter((entry): entry is string => typeof entry === "string") : undefined,
-    outputs: Array.isArray(item.outputs) ? item.outputs.filter((entry): entry is string => typeof entry === "string") : undefined,
-    lineage: Array.isArray(item.lineage) ? item.lineage.filter((entry): entry is string => typeof entry === "string") : undefined,
-    metadata: item,
-  };
 }
 
 export function projectCredentialName(name: unknown): name is string {
@@ -337,12 +302,20 @@ export class OperatorCoordinator {
     await Promise.allSettled(this.active.values());
   }
 
-  private machineCalls(unit: BusinessUnit, attempt: UnitRun, ownerToken: string, workspace?: MachineWorkspace) {
+  private machineCalls(unit: BusinessUnit, attempt: UnitRun, ownerToken: string, workspace?: MachineWorkspace, onProducts?: (refs: readonly string[]) => void) {
     const store = this.options.store;
     const active = () => !this.closed && !this.cancelledRuns.has(attempt.runId) && store.getUnitRunOwnerToken(attempt.id) === ownerToken
       && store.getUnitRun(attempt.runId, attempt.id)?.status === "running" && !store.unitSecretRestartPending(attempt.id, ownerToken);
     const development = this.options.machineDevelopment && workspace ? { service: this.options.machineDevelopment, workspace } : undefined;
-    return operatorMachines(this.options.authoredMachines, store, unit, attempt, ownerToken, active, (event, data) => this.options.events.publish(event, data), development, this.options.researchBrowser);
+    return operatorMachines(this.options.authoredMachines, store, unit, attempt, ownerToken, active, (event, data) => this.options.events.publish(event, data), development,
+      async ({ machine, caller, result, products }) => {
+        const refs = store.recordMachineOutputs({
+          machineId: machine.id, operatorId: caller.unitId, runId: caller.runId, unitRunId: caller.unitRunId,
+          attempt: attempt.attempt, callId: result.callId, revisionId: result.revisionId, ownershipDigest: result.ownershipDigest,
+          products,
+        });
+        onProducts?.(refs);
+      }, this.options.researchBrowser);
   }
 
   private async runScript(runId: string, unitRun: UnitRun, unit: BusinessUnit, script: ScriptOperator): Promise<string | null | undefined> {
@@ -355,6 +328,7 @@ export class OperatorCoordinator {
     if (projectId && project?.businessSystemId !== unit.businessSystemId) throw new Error("operator-project-unavailable");
     const resolvedMaterials = this.options.store.resolveBusinessRunMaterialRefs(unit.businessSystemId, runId, claimed.inputs);
     const upstreamRefs = resolvedMaterials.flatMap(({ ref, record, upstream }) => upstream && record ? [ref] : []);
+    const outputIds = new Set(unitRun.outputs);
     const root = mkdtempSync(join(tmpdir(), "mao-business-script-"));
     const scriptPath = join(root, "operator.mjs");
     const inputPath = join(root, "input.json");
@@ -398,7 +372,8 @@ export class OperatorCoordinator {
       writeFileSync(inputPath, input, { encoding: "utf8", mode: 0o600 });
       const workspace = isDeveloperOperator(unit) && this.options.machineDevelopment ? join(root, "machine-workspace") : undefined;
       if (workspace) mkdirSync(workspace);
-      const calls = this.machineCalls(unit, claimed, owner.token, workspace ? { root: workspace, container: false } : undefined);
+      const calls = this.machineCalls(unit, claimed, owner.token, workspace ? { root: workspace, container: false } : undefined,
+        (refs) => refs.forEach((ref) => outputIds.add(ref)));
       if (calls) mailbox = openOperatorMailbox(undefined, calls);
       child = Bun.spawn([process.execPath, scriptPath], {
         cwd: this.cwd,
@@ -433,7 +408,6 @@ export class OperatorCoordinator {
       }
       const exitCode = await child.exited;
       if (exitCode !== 0) throw new Error(`脚本退出码 ${exitCode}`);
-      const records: ArtifactDraft[] = [];
       let waitingForForeman = false;
       for (const value of scriptOutput) {
         if (value.type === "mao.signal") {
@@ -456,35 +430,18 @@ export class OperatorCoordinator {
           waitingForForeman ||= requiresAction;
           continue;
         }
-        if (!projectId && value.type === "mao.record") throw new Error("developer-operator-record-requires-project");
-        const record = projectId ? scriptRecord(value, projectId, unit) : undefined;
-        if (record) records.push(record);
+        if (value.type === "mao.record") throw new Error("operator-direct-product-forbidden");
       }
       if (waitingForForeman) {
         const waiting = this.options.store.completeUnitRun(unitRun.id, "waiting_resources", [], "waiting-foreman-action", owner.token);
         if (waiting) this.options.events.publish("operator.run.waiting_foreman", waiting);
         return null;
       }
-      if (projectId && !records.length) throw new Error("脚本没有输出 mao.record 记录");
-      const saved = this.options.store.db.transaction(() => {
-        const outputs: string[] = [];
-        const events: Event[] = [];
-        for (const draft of records) {
-          if (upstreamRefs.length) draft.lineage = [...new Set([...(draft.lineage ?? []), ...upstreamRefs])];
-          const invalidRefs = this.options.store.invalidBusinessRunInputRefs(unit.businessSystemId, runId, [...(draft.inputs ?? []), ...(draft.lineage ?? [])]);
-          if (invalidRefs.length) throw new Error(`脚本引用了当前生产单元之外的物料: ${invalidRefs.join(", ")}`);
-          const artifact = this.options.store.addArtifact(draft);
-          outputs.push(`${artifact.recordType}://${artifact.id}`);
-          events.push(this.options.store.appendEvent("artifact.created", artifact));
-        }
-        const completed = this.options.store.completeUnitRun(unitRun.id, "completed", outputs, undefined, owner.token);
-        return { completed, events };
-      }).immediate();
-      for (const event of saved.events) this.options.events.notifyCommitted(event);
-      if (saved.completed) {
-        this.options.events.publish("operator.run.completed", saved.completed);
-        this.signal(unit, unitRun, "completed", "info", "脚本 Operator 已完成本轮工作", { refs: saved.completed.outputs, requiresAction: false, source: "script" });
-        return saved.completed.id;
+      const completed = this.options.store.completeUnitRun(unitRun.id, "completed", [...outputIds], undefined, owner.token);
+      if (completed) {
+        this.options.events.publish("operator.run.completed", completed);
+        this.signal(unit, unitRun, "completed", "info", "脚本 Operator 已完成本轮工作", { refs: completed.outputs, requiresAction: false, source: "script" });
+        return completed.id;
       }
       return null;
     } catch (error) {
@@ -609,7 +566,7 @@ export class OperatorCoordinator {
         ...this.options.chrome,
         container: Boolean(profile.image),
         managedImage: profile.imageOrigin === "managed",
-        outputDirectory: () => materialStage?.outputDirectory,
+        outputDirectory: () => undefined,
         projectSources: () => sourceMounts,
         verify: () => {
           if (!this.options.store.ownsRunningUnitRun(unitRun.id, owner.token)) {
@@ -672,7 +629,7 @@ export class OperatorCoordinator {
           }
         }, this.machineCalls(unit, claimed, owner.token, machineWorkspace ? {
           root: machineWorkspace, container: Boolean(profile.image), target: profile.image ? machineWorkspaceTarget : undefined,
-         } : undefined), tools, skills && ((op, args) => skills.mailbox(skillScope, op, args, async () => {
+         } : undefined, (refs) => refs.forEach((ref) => outputIds.add(ref))), tools, skills && ((op, args) => skills.mailbox(skillScope, op, args, async () => {
            if (!this.options.store.ownsRunningUnitRun(unitRun.id, owner.token)) throw new Error("OPERATOR_SKILL_CLAIM_LOST");
          }, (value) => redactCredentialValues(value, Object.values(credentials)) as string)));
       }
@@ -688,7 +645,6 @@ export class OperatorCoordinator {
       if (!profile.image && grants.length && !materialStage) nativeInputStage = this.options.materialStage?.("native");
       const inputStage = materialStage ?? nativeInputStage;
       const materialInputs = inputStage ? await turn.wait(inputStage.prepareInputs(grants, { native: !profile.image })) : undefined;
-      const outputDirectory = materialStage ? profile.image ? materialOutputRoot : materialStage.outputDirectory : undefined;
       const resources = ownProject ? this.options.store.unitSecretRequests(unitRun.id) : [];
       const credentialName = harnessCredentialVariable(definition);
       delegation = await prepareOperatorCredentialDelegation(profile.id, model, profile.baseUrl, Boolean(profile.image), {
@@ -753,7 +709,6 @@ export class OperatorCoordinator {
       const providerBase = delegation?.baseUrl ?? profile.baseUrl;
       startup = { image: profile.image, network: profile.image ? operatorContainerNetwork(profile.network) : "none", baseUrl: providerBase, grant: sandboxGrant };
       if (secretRestartPending()) return;
-      const outputGate = developer ? undefined : operatorOutputGate(unit.metadata.output_gate);
       const selectedSkills = await skills?.select(skillScope, Boolean(profile.image)) ?? [];
       if (skills && selectedSkills.length && platformContractRoot) {
         await skills.stage(platformContractRoot, selectedSkills, Boolean(profile.image));
@@ -762,20 +717,17 @@ export class OperatorCoordinator {
       const session = await turn.start(transport, {
         task: this.taskFor(unit, runId, sources, materials, materialInputs?.files ?? [], permissionFeedback, developer ? unit.metadata.requirements : ownProject?.metadata.requirements, resourceBindings),
         contract: promptText(getActivePlatformSettings().promptLocale, developer ? "operator.developerContract" : "operator.contract")
-          + (outputGate ? " " + promptText(getActivePlatformSettings().promptLocale, "operator.outputGate") + "\n" + JSON.stringify(outputGate) : "")
           + (operatorMailbox && this.options.authoredMachines ? " " + operatorMachineContract : "")
           + (operatorMailbox ? " " + operatorToolsContract : "")
           + (skills ? " " + promptText(getActivePlatformSettings().promptLocale, "operator.experience") : "")
           + (selectedSkills.length ? ` Read the pinned versions in ${operatorSkillManifest}.` : "")
           + (selectedSkills.some(skill => skill.trial) ? " " + promptText(getActivePlatformSettings().promptLocale, "operator.skillTrial") : "")
-          + (permissionFeedback.length ? ` ${promptText(getActivePlatformSettings().promptLocale, "operator.permissionFeedback")}` : "")
-          + (!developer && outputDirectory ? `${promptText(getActivePlatformSettings().promptLocale, "operator.stage", { path: outputDirectory })} 每项使用单层文件名，例如 {\"staged\":\"preview.mp4\",\"path\":\"preview.mp4\"}。成功后平台保存文件并生成内容引用。` : ""),
+          + (permissionFeedback.length ? ` ${promptText(getActivePlatformSettings().promptLocale, "operator.permissionFeedback")}` : ""),
         model,
         thinkingEffort: profile.thinkingEffort,
         contextTokens: profile.contextTokens,
         requireModelSelection: explicitModel,
-        env: { ...credentials, ...harnessEndpointEnv(definition, providerBase),
-          ...(outputDirectory ? { [operatorOutputDirectoryEnv]: outputDirectory } : {}) },
+        env: { ...credentials, ...harnessEndpointEnv(definition, providerBase) },
         cwd: this.cwd,
         containerImage: profile.image,
         network: startup.network,
@@ -790,7 +742,7 @@ export class OperatorCoordinator {
         platformContractRoot: this.options.platformContractRoot ?? platformContractRoot,
         operatorMailbox: this.options.operatorMailbox ?? operatorMailbox?.root,
         machineWorkspace,
-        materialFiles: profile.image && materialStage ? { outputDirectory: materialStage.outputDirectory, inputs: materialInputs?.mounts ?? [] } : undefined,
+        materialFiles: profile.image && materialStage ? { inputs: materialInputs?.mounts ?? [] } : undefined,
       });
       startup = undefined;
       if (this.closed || this.cancelledRuns.has(runId)) return;
@@ -818,50 +770,8 @@ export class OperatorCoordinator {
           recordedSessionId = event.sessionId;
         }
         if (event.type === "record") {
-          const draft = unit.projectId ? this.recordFromEvent(event, unit.projectId, unit, definition.id) : undefined;
-          if (!draft) {
-            failed = true;
-            failureReason = developer ? "developer-operator-record-requires-project" : "official-harness-produced-invalid-record";
-          } else {
-            if (outputGate) verifyOutputRecord(draft, outputGate);
-            recordsProduced = true;
-            if (upstreamRefs.length) draft.lineage = [...new Set([...(draft.lineage ?? []), ...upstreamRefs])];
-            const invalidRefs = this.options.store.invalidBusinessRunInputRefs(unit.businessSystemId, runId, [
-              ...(draft.inputs ?? []), ...(draft.lineage ?? []),
-            ]);
-            if (invalidRefs.length) {
-              failed = true;
-              continue;
-            }
-            const staged = (draft.files ?? []).flatMap((file, position) => file && typeof file === "object" && Object.hasOwn(file, "staged")
-              ? [{ position, file: file as unknown as StagedMaterialFile }] : []);
-            if (staged.length) {
-              if (!materialStage) throw new Error("当前 Operator 容器不支持暂存产物");
-              pendingFiles.push({ draft, staged });
-            } else {
-              const artifact = this.options.store.addArtifact(draft);
-              outputIds.add(artifact.ref);
-              this.options.events.publish("artifact.created", artifact);
-              this.signal(unit, unitRun, "artifact_produced", "info", `Operator 生成了 ${artifact.kind}`, {
-                refs: [artifact.ref],
-                detail: artifact.summary ?? artifact.title,
-                requiresAction: false,
-              });
-              if (artifact.inputs?.length || artifact.lineage?.length) {
-                const conversion = this.options.store.createBusinessConversion({
-                  businessSystemId: unit.businessSystemId,
-                  kind: "record-production",
-                  summary: artifact.summary ?? artifact.title ?? `生成 ${artifact.kind}`,
-                  status: "completed",
-                  inputs: [...new Set([...(artifact.inputs ?? []), ...(artifact.lineage ?? [])])],
-                  outputs: [artifact.ref],
-                  producer: artifact.producer ? { operator: artifact.producer.operator, harness: artifact.producer.harness } : undefined,
-                  metadata: { artifact_id: artifact.id, schema: "mao.business-record/1" },
-                }, runId);
-                this.options.events.publish("business-conversion.created", conversion);
-              }
-            }
-          }
+          failed = true;
+          failureReason = "operator-direct-product-forbidden";
         }
         if (event.type === "secret.request") {
           const metadata = event.metadata && typeof event.metadata === "object" ? event.metadata as Record<string, unknown> : {};
@@ -899,53 +809,12 @@ export class OperatorCoordinator {
         waitForResources();
         return;
       }
-      if (!failed && (developer ? !finished : !recordsProduced)) {
+      if (!failed && !finished) {
         failed = true;
-        if (developer) failureReason = "official-harness-did-not-finish";
+        failureReason = "official-harness-did-not-finish";
       }
-      let completed: UnitRun | undefined;
-      if (!failed && materialStage && pendingFiles.length) {
-        if (!finished) throw new Error("官方 Harness 没有完成本轮，无法收取产物");
-        await turn.wait(session.close());
-        const settled: Array<{ draft: ArtifactDraft; byPosition: Map<number, CollectedMaterialFile> }> = [];
-        for (const { draft, staged } of pendingFiles) {
-          const files = await turn.wait(materialStage.collect(staged.map(({ file }) => file), secretValues));
-          verifyPrintedDocument(outputGate, claimed.inputs, tools.printReceipts, files);
-          const byPosition = new Map(staged.map(({ position }, index) => [position, files[index]]));
-          settled.push({ draft: { ...draft, files: draft.files?.map((file, index) => byPosition.get(index) ?? file) }, byPosition });
-        }
-        const store = this.options.store;
-        const saved = store.db.transaction(() => {
-          if (!store.ownsRunningUnitRun(unitRun.id, owner.token)) throw new Error("Operator 已结束，无法登记产物");
-          const outputs = [...outputIds];
-          const events = settled.map(({ draft, byPosition }) => {
-            const artifact = store.addArtifact(draft);
-            store.registerArtifactFiles(artifact.id, [...byPosition].map(([position, { digest, size }]) => ({ position, digest, size })));
-            outputs.push(`${artifact.recordType}://${artifact.id}`);
-            const artifactEvent = store.appendEvent("artifact.created", artifact);
-            if (artifact.inputs?.length || artifact.lineage?.length) {
-              const conversion = store.createBusinessConversion({
-                businessSystemId: unit.businessSystemId,
-                kind: "record-production",
-                summary: artifact.summary ?? artifact.title ?? `生成 ${artifact.kind}`,
-                status: "completed",
-                inputs: [...new Set([...(artifact.inputs ?? []), ...(artifact.lineage ?? [])])],
-                outputs: [artifact.ref],
-                producer: artifact.producer ? { operator: artifact.producer.operator, harness: artifact.producer.harness } : undefined,
-                metadata: { artifact_id: artifact.id, schema: "mao.business-record/1" },
-              }, runId);
-              return [artifactEvent, store.appendEvent("business-conversion.created", conversion)];
-            }
-            return [artifactEvent];
-          }).flat();
-          return { events, completed: store.completeUnitRun(unitRun.id, "completed", [...new Set(outputs)], undefined, owner.token) };
-        }).immediate();
-        for (const event of saved.events) this.options.events.notifyCommitted(event);
-        completed = saved.completed;
-      } else {
-        const error = failed ? failureReason ?? (recordsProduced ? "official-harness-failed" : "official-harness-produced-no-record") : undefined;
-        completed = this.options.store.completeUnitRun(unitRun.id, failed ? "failed" : "completed", [...outputIds], error, owner.token);
-      }
+      const error = failed ? failureReason ?? "official-harness-failed" : undefined;
+      const completed = this.options.store.completeUnitRun(unitRun.id, failed ? "failed" : "completed", [...outputIds], error, owner.token);
       if (completed) {
         this.options.events.publish("operator.run.completed", completed);
         this.signal(unit, unitRun, completed.status === "completed" ? "completed" : "failed",
@@ -1088,35 +957,4 @@ export class OperatorCoordinator {
     ].join("\n");
   }
 
-  private recordFromEvent(event: HarnessEvent, projectId: string, unit: { id: string; machineRef?: string }, harness: string): ArtifactDraft | undefined {
-    const metadata = event.metadata && typeof event.metadata === "object" ? event.metadata as Record<string, unknown> : {};
-    const value = metadata.record && typeof metadata.record === "object" ? metadata.record as Record<string, unknown> : metadata;
-    const recordType = operatorRecordType(value.record_type);
-    if (!recordType) return undefined;
-    if (typeof value.kind !== "string" || typeof value.ref !== "string"
-      || (typeof value.title !== "string" && typeof value.description !== "string" && typeof value.summary !== "string")) return undefined;
-    if (value.schema !== undefined && value.schema !== "mao.business-record/1") return undefined;
-    if (Array.isArray(value.files) && value.files.some((file) => {
-      if (!file || typeof file !== "object") return true;
-      const item = file as Record<string, unknown>;
-      return typeof item.ref !== "string" && typeof item.staged !== "string";
-    })) return undefined;
-    return {
-      projectId,
-      recordType,
-      kind: value.kind,
-      ref: value.ref,
-      title: typeof value.title === "string" ? value.title : undefined,
-      description: typeof value.description === "string" ? value.description : undefined,
-      summary: typeof value.summary === "string" ? value.summary : undefined,
-      purpose: typeof value.purpose === "string" ? value.purpose : undefined,
-      status: typeof value.status === "string" ? value.status : "produced",
-      producer: { operator: unit.id, machine: unit.machineRef, harness },
-      files: Array.isArray(value.files) ? value.files as never : undefined,
-      inputs: Array.isArray(value.inputs) ? value.inputs.filter((item): item is string => typeof item === "string") : undefined,
-      outputs: Array.isArray(value.outputs) ? value.outputs.filter((item): item is string => typeof item === "string") : undefined,
-      lineage: Array.isArray(value.lineage) ? value.lineage.filter((item): item is string => typeof item === "string") : undefined,
-      metadata: value,
-    };
-  }
 }

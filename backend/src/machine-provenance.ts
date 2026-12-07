@@ -44,3 +44,16 @@ export function requireMachineProducer(value: unknown): MachineProducerProof {
   return value;
 }
 
+export function sameMachineProducerProof(left: unknown, right: MachineProducerProof): boolean {
+  if (!isMachineProducerProof(left)) return false;
+  const candidate = left as MachineProducerProof;
+  return candidate.machine === right.machine
+    && candidate.runId === right.runId
+    && candidate.unitRunId === right.unitRunId
+    && candidate.attempt === right.attempt
+    && candidate.callId === right.callId
+    && candidate.operator === right.operator
+    && candidate.revisionId === right.revisionId
+    && candidate.ownershipDigest === right.ownershipDigest;
+}
+

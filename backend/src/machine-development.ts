@@ -215,8 +215,6 @@ export class MachineDevelopment {
         : [];
       if (actor.role !== "operator") return { ...committed, private: false, changedPaths, ownershipDigest };
       const createdAt = this.store.timestamp();
-      const privateRevision = { id: `mrev-${randomUuid()}`, commit: committed.commit, sourceRef, owner: actor.id, ownershipDigest, createdAt };
-      state.privateRevisions = [...(state.privateRevisions ?? []), privateRevision].slice(-128);
       if (restricted.length) {
         const request: MachineCodeChangeRequest = {
           id: `mcr-${randomUuid()}`, requestedBy: actor.id, requestedAt: createdAt, baseCommit: commitExpected,
@@ -228,8 +226,10 @@ export class MachineDevelopment {
           id: request.id, scope: state.approval?.scope ?? { onManagementPort: false, access: "machine", publishers: [] },
           requestedBy: actor.id, requestedAt: createdAt, reason: `Machine 代码变更申请: ${message}`,
         }, actor);
-        return { ...committed, private: true, revisionId: privateRevision.id, changedPaths, ownershipDigest, changeRequest: request };
+        return { ...committed, private: false, draft: true, changedPaths, ownershipDigest, changeRequest: request };
       }
+      const privateRevision = { id: `mrev-${randomUuid()}`, commit: committed.commit, sourceRef, owner: actor.id, ownershipDigest, createdAt };
+      state.privateRevisions = [...(state.privateRevisions ?? []), privateRevision].slice(-128);
       await this.update(machineId, row, state, actor, unit.projectId);
       return { ...committed, private: true, revisionId: privateRevision.id, changedPaths, ownershipDigest };
     } catch (error) {
@@ -246,6 +246,27 @@ export class MachineDevelopment {
     this.requireForeman(actor);
     const state = record.state;
     const decision = args.decision;
+    const codeRequestId = args.codeRequestId;
+    if (codeRequestId !== undefined) {
+      if (typeof codeRequestId !== "string" || (decision !== "approve" && decision !== "reject")) {
+        machineFailure("MACHINE_DEVELOPMENT_INVALID", "代码变更审批参数无效");
+      }
+      const request = state.codeChangeRequests?.find((item) => item.id === codeRequestId && item.status === "pending");
+      if (!request) machineFailure("MACHINE_DEVELOPMENT_CONFLICT", "代码变更申请已变化，请读取最新状态");
+      const decisionReason = detail(args.reason, 1500, "需要填写审批理由");
+      if (decision === "approve") {
+        const git = new MachineGit(this.options.root, record.machineId, this.options.blob);
+        await git.ensure(state.gitBundleRef);
+        const current = await git.head("main");
+        if (current !== request.baseCommit) machineFailure("MACHINE_DEVELOPMENT_CONFLICT", "共享分支已发生变化，请重新提交代码变更申请");
+        await git.fastForward("main", request.targetCommit, current);
+      }
+      const decidedAt = this.store.timestamp();
+      state.codeChangeRequests = (state.codeChangeRequests ?? []).map((item) => item.id === codeRequestId
+        ? { ...item, status: decision === "approve" ? "approved" : "rejected", decidedBy: actor.id, decidedAt, decisionReason } : item);
+      await this.update(record.machineId, row, state, actor, record.projectId);
+      return record;
+    }
     if (decision !== "approve" && decision !== "reject" && decision !== "revoke") {
       machineFailure("MACHINE_DEVELOPMENT_INVALID", "上线审批决定无效");
     }
