@@ -1,9 +1,9 @@
 @import "./styles/tokens.css";
 
 @font-face {
-  font-family: "Nunito";
-  src: url("./assets/nunito-latin.woff2") format("woff2");
-  font-weight: 800 900;
+  font-family: "Explora";
+  src: url("./assets/explora-latin.woff2") format("woff2");
+  font-weight: 400;
   font-style: normal;
   font-display: block;
 }
@@ -94,6 +94,7 @@ button:disabled {
   opacity: 0.55;
 }
 .app-shell {
+  --top-bar-height: 72px;
   min-height: 100vh;
 }
 .app-main {
@@ -990,84 +991,37 @@ button:disabled {
   position: fixed;
   z-index: 59;
   inset: 0 0 auto;
-  height: 72px;
+  height: var(--top-bar-height);
   border-bottom: 1px solid var(--line-soft);
   background: var(--bg-surface-strong);
   box-shadow: var(--shadow-sm);
 }
 .top-bar-wordmark {
-  --wordmark-outline: #674634;
-  --wordmark-fill: #ffdda3;
-  --wordmark-caption: #276e73;
   position: fixed;
-  z-index: 60;
+  z-index: 59;
   inset: 0 auto auto 24px;
   display: flex;
   align-items: center;
-  height: 72px;
-  font-family: "Nunito", var(--font-sans);
+  height: var(--top-bar-height);
+  color: var(--ink);
+  font-family: "Explora", cursive;
+  font-weight: 400;
   line-height: 1;
   white-space: nowrap;
   pointer-events: none;
 }
-[data-theme="dark"] .top-bar-wordmark {
-  --wordmark-fill: #ffe3ac;
-  --wordmark-caption: #92d8ca;
-}
 .top-bar-initials {
-  display: inline-flex;
-  font-size: 48px;
-  font-weight: 900;
-  color: var(--wordmark-fill);
-  -webkit-text-stroke: 0.085em var(--wordmark-outline);
-  paint-order: stroke fill;
-  text-shadow: 0 0.065em 0 var(--wordmark-outline);
-}
-.top-bar-initials > :first-child { transform: rotate(-7deg); }
-.top-bar-initials > :nth-child(2) { transform: translateY(-0.04em) rotate(4deg); }
-.top-bar-cat-letter {
-  position: relative;
-  transform: rotate(7deg);
-}
-.top-bar-cat-letter::before,
-.top-bar-cat-letter::after {
-  content: "";
-  position: absolute;
-  z-index: -1;
-  top: 0.025em;
-  left: 0.03em;
-  width: 0.22em;
-  height: 0.31em;
-  border: 0.04em solid var(--wordmark-outline);
-  border-radius: 25% 85% 20% 40%;
-  background: radial-gradient(ellipse at 44% 67%, #f1a28e 30%, transparent 34%), var(--wordmark-fill);
-  transform: rotate(-9deg);
-}
-.top-bar-cat-letter::after {
-  left: auto;
-  right: 0.02em;
-  transform: scaleX(-1) rotate(-9deg);
-}
-.top-bar-signature {
-  margin-left: 6px;
-  color: var(--wordmark-caption);
-  font-size: 13px;
-  font-weight: 800;
-  letter-spacing: -0.025em;
-  transform: translateY(14px);
+  font-size: 58px;
+  letter-spacing: -0.055em;
+  -webkit-text-stroke: 0.024em currentColor;
+  transform: skewX(12deg);
 }
 @media (min-width: 721px) {
-  .app-shell.sidebar-open.dock-left .top-bar::before { left: 304px; }
-  .app-shell.sidebar-open.dock-right .top-bar::before { right: 304px; }
   .app-shell.sidebar-open.dock-left .top-bar-wordmark { left: 328px; }
 }
 @media (max-width: 960px) {
-  .top-bar-wordmark { display: grid; align-content: center; justify-items: start; left: 16px; }
-  .top-bar-initials { font-size: 38px; }
-  .top-bar-signature { margin: 1px 0 0 12px; font-size: 11px; transform: none; }
-}
-@media (max-width: 680px) {
-  .app-shell.sidebar-open.dock-right .top-bar-wordmark { visibility: hidden; }
+  .top-bar-wordmark { left: 16px; }
+  .top-bar-initials { font-size: 50px; }
 }
 .top-actions {
   --top-action-size: 38px;
@@ -1101,13 +1055,16 @@ button:disabled {
 }
 @media (max-width: 365px) {
   .top-actions { --top-action-size: 33px; --top-action-gap: 6px; }
-  .top-bar-initials { font-size: 33px; }
-  .top-bar-signature { margin-left: 2px; font-size: 9px; }
+  .top-bar-initials { font-size: 40px; }
 }
 @media (max-width: 560px) {
   .app-shell.sidebar-open.dock-right .top-actions {
     right: max(22px, calc(100vw - 5 * var(--top-action-size) - 4 * var(--top-action-gap) - 16px));
   }
+}
+@media (max-width: 720px) {
+  .app-shell.sidebar-open .top-bar-wordmark { visibility: hidden; }
+  .app-shell.sidebar-open .top-actions { z-index: 59; }
 }
 .top-action-icon:hover,
 .top-action-icon.active { color: var(--blue); border-color: var(--blue); background: var(--bg-active); }
