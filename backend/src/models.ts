@@ -200,7 +200,7 @@ export interface ForemanEnvelope {
   id: string;
   messageId: string;
   text: string;
-  status: "queued" | "claimed" | "done" | "failed" | "cancelled";
+  status: "queued" | "claimed" | "paused" | "done" | "failed" | "cancelled";
   createdAt: string;
   queuedAt?: string;
   claimedAt?: string;

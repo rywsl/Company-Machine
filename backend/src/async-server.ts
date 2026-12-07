@@ -560,7 +560,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
       const data = event.data as { id?: string };
       if (data.id) await resumeAppliedRegistryWaiter(store, data.id);
     }
-    if (["foreman.message.completed", "foreman.message.failed", "foreman.message.cancelled"].includes(event.type)) {
+    if (["foreman.message.completed", "foreman.message.failed", "foreman.message.cancelled", "foreman.message.paused", "foreman.message.resumed"].includes(event.type)) {
       const dispatchers = await dispatchersPromise;
       for (const inboxId of await store.listQueuedForemanMessageIds()) dispatch("foreman", inboxId, store, dispatchers);
     }
@@ -2429,6 +2429,22 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         await dispatchers.cancelForeman?.(inboxId);
         const { text: _text, ...state } = current;
         return response({ foremanTurn: { ...state, cancellable: false } });
+      }
+      const foremanPause = url.pathname.match(/^\/api\/async\/foreman\/inbox\/([^/]+)\/(pause|resume)$/);
+      if (foremanPause && method === "POST") {
+        const denied = roleDenied("operator");
+        if (denied) return denied;
+        const inboxId = id(foremanPause[1]);
+        const current = await business.getForemanMessage(inboxId);
+        if (!current) return response({ error: "厂长轮次不存在" }, 404);
+        const message = await business.getTalkMessage(current.messageId);
+        const systemId = typeof message?.metadata?.business_system_id === "string" ? message.metadata.business_system_id : undefined;
+        if (systemId && !hasWholeSystemScope(systemId)) return response({ code: "FORBIDDEN_SCOPE", message: "当前凭据没有该厂长轮次权限" }, 403);
+        const next = foremanPause[2] === "pause" ? await business.pauseForemanMessage(inboxId) : await business.resumeForemanMessage(inboxId);
+        if (!next) return response({ error: "厂长轮次不存在" }, 404);
+        if (foremanPause[2] === "pause") await dispatchers.cancelForeman?.(inboxId);
+        else if (next.status === "queued") dispatch("foreman", inboxId, business, dispatchers);
+        return response({ foremanTurn: { ...next, cancellable: next.status === "queued" } });
       }
       const improvementMatch = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/improvements(?:\/([^/]+))?$/);
       if (improvementMatch && method === "GET") {

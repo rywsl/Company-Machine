@@ -3471,6 +3471,37 @@ export class SqliteStore {
     }).immediate();
   }
 
+  pauseForemanTurn(id: string, expected: "queued" | "claimed", claimToken?: string) {
+    return this.db.transaction(() => {
+      const at = this.timestamp();
+      const current = this.db.query<{ started_at: string | null; queued_at: string | null; created_at: string; status: string; claim_token: string | null }>(
+        "SELECT started_at,queued_at,created_at,status,claim_token FROM foreman_outbox WHERE id=?",
+      ).get(id);
+      if (!current || current.status !== expected || (expected === "claimed" && (!claimToken || current.claim_token !== claimToken))) return undefined;
+      const elapsedMs = elapsedMilliseconds(current.started_at ?? current.queued_at ?? current.created_at, at);
+      const changed = this.db.query("UPDATE foreman_outbox SET status='paused',claim_token=NULL,claimed_at=NULL,last_event_at=?,business_status='in_progress',business_reason='paused',elapsed_ms=? WHERE id=? AND status=?").run(at, elapsedMs, id, expected);
+      if (!changed.changes) return undefined;
+      const envelope = this.foremanEnvelopeFromRow(this.db.query("SELECT * FROM foreman_outbox WHERE id=?").get(id));
+      const { text: _text, ...state } = envelope;
+      const event = this.appendEvent("foreman.message.paused", { ...state, inboxId: id, cancellable: false });
+      return { foremanTurn: { ...state, cancellable: false }, event };
+    }).immediate();
+  }
+
+  resumeForemanTurn(id: string) {
+    return this.db.transaction(() => {
+      const at = this.timestamp();
+      const changed = this.db.query("UPDATE foreman_outbox SET status='queued',claim_token=NULL,claimed_at=NULL,last_event_at=?,business_status='not_started',business_reason='resumed' WHERE id=? AND status='paused'").run(at, id);
+      const row = this.db.query("SELECT * FROM foreman_outbox WHERE id=?").get(id) as any;
+      if (!row) return undefined;
+      const envelope = this.foremanEnvelopeFromRow(row);
+      if (!changed.changes) return envelope;
+      const { text: _text, ...state } = envelope;
+      this.appendEvent("foreman.message.resumed", { ...state, inboxId: id, cancellable: true });
+      return envelope;
+    }).immediate();
+  }
+
   completeForemanMessage(id: string, claimToken?: string): ForemanEnvelope | undefined {
     const completedAt = this.timestamp();
     const current = this.db.query<{ started_at: string | null; queued_at: string | null; created_at: string }>(
