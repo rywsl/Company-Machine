@@ -207,7 +207,7 @@ export class MachineDevelopment {
         });
       if (committed.status !== "committed") return committed;
       const changedPaths = await git.changedPaths(commitExpected, committed.commit);
-      const { files } = await git.snapshot(committed.commit);
+      const { files, sourceRef } = await git.snapshot(committed.commit);
       const runtime = manifestFor(files);
       const ownershipDigest = machineOwnershipDigest(runtime);
       const restricted = actor.role === "operator"
@@ -215,7 +215,7 @@ export class MachineDevelopment {
         : [];
       if (actor.role !== "operator") return { ...committed, private: false, changedPaths, ownershipDigest };
       const createdAt = this.store.timestamp();
-      const privateRevision = { id: `mrev-${randomUuid()}`, commit: committed.commit, owner: actor.id, ownershipDigest, createdAt };
+      const privateRevision = { id: `mrev-${randomUuid()}`, commit: committed.commit, sourceRef, owner: actor.id, ownershipDigest, createdAt };
       state.privateRevisions = [...(state.privateRevisions ?? []), privateRevision].slice(-128);
       if (restricted.length) {
         const request: MachineCodeChangeRequest = {
