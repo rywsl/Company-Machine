@@ -1070,7 +1070,7 @@ function emptyHarnessForm(
     interface_type: profile?.interface_type === "anthropic" || profile?.interface_type === "gemini"
       ? profile.interface_type
       : profile?.runtime === "claude-code" ? "anthropic" : profile?.runtime === "antigravity-cli" ? "gemini" : "openai",
-    base_url: profile?.base_url ?? "",
+    base_url: profile?.base_url || (runtime === "kimi-code" ? "https://api.kimi.com/coding/v1" : ""),
     model: profile?.model ?? "",
     api_key: "",
     thinking_effort: profile?.thinking_effort ?? "",
@@ -1103,8 +1103,8 @@ function HarnessConfigPanel({
   );
   const runtimes = bootstrap.harnesses.filter(item => item.enabled && item.roles?.includes(role));
   const localRuntimes = runtimes.filter(item => item.execution_scope === "local");
-  const initialProfile = profiles.find((item) => item.runtime === initialRuntime) ?? profiles[0];
-  const initialRuntimeId = initialRuntime ?? runtimes[0]?.id ?? "";
+  const initialRuntimeId = initialRuntime ?? profiles[0]?.runtime ?? runtimes[0]?.id ?? "";
+  const initialProfile = profiles.find((item) => item.runtime === initialRuntimeId);
   const [selectedProfile, setSelectedProfile] = useState(initialProfile?.id ?? "");
   const [profileName, setProfileName] = useState(initialProfile?.id.split(":")[2] ?? "");
   const [selectedPresetId, setSelectedPresetId] = useState(initialProfile?.id ?? "");
@@ -1149,6 +1149,26 @@ function HarnessConfigPanel({
   }, [modelPickerOpen]);
 
   const update = (key: keyof HarnessForm, value: string) => setForm((current) => ({ ...current, [key]: value }));
+  const selectHarness = (runtime: string) => {
+    const harness = runtimes.find((item) => item.id === runtime);
+    if (!harness) return;
+    if (harness.execution_scope === "local") {
+      loadLocalHarness(runtime);
+      return;
+    }
+    const profile = profiles.find((item) => item.runtime === runtime);
+    setLocalMode(false);
+    setSelectedProfile(profile?.id ?? "");
+    setSelectedPresetId(profile?.id ?? "");
+    setProfileName(profile?.id.split(":")[2] ?? "");
+    setSavedProfile(profile ?? null);
+    setApiKeySource(profile?.api_key_configured ? profile.id : "");
+    setNewVaultKey("");
+    setCatalog(null);
+    setModelPickerOpen(false);
+    setModelQuery("");
+    setForm(emptyHarnessForm(role, runtime, profile, bootstrap.trusted_foreman_image?.image ?? undefined));
+  };
   const loadProfile = (id: string) => {
     const profile = profiles.find((item) => item.id === id);
     setSelectedProfile(id);
@@ -1263,9 +1283,6 @@ function HarnessConfigPanel({
     update("model", value);
     setModelQuery("");
     setModelPickerOpen(false);
-    const selected = catalog?.models.find((item) => item.id === value);
-    const runtime = selected?.candidates.find(candidate => runtimes.some(h => h.id === candidate.runtime))?.runtime;
-    if (runtime) update("runtime", runtime);
   };
   const selectInterface = (value: HarnessForm["interface_type"]) => {
     update("interface_type", value);
@@ -1288,7 +1305,7 @@ function HarnessConfigPanel({
     }
   };
   const baseUrls = Array.from(new Set(presetProfiles.map((item) => item.base_url).filter(Boolean)));
-  const models = Array.from(new Set(profiles.map((item) => item.model).filter(Boolean)));
+  const models = Array.from(new Set(profiles.filter((item) => item.runtime === form.runtime).map((item) => item.model).filter(Boolean)));
   const endpoint = (url: string) => url.trim().replace(/\/+$/, "");
   const credentialProfiles = presetProfiles.filter((item) => item.role === role && item.api_key_configured && endpoint(item.base_url) === endpoint(form.base_url));
   const selectedCredential = credentialProfiles.find((item) => item.id === apiKeySource);
@@ -1303,7 +1320,8 @@ function HarnessConfigPanel({
     }
   })();
   const modelOptions = orderCatalogModels<ModelCatalogEntry>(catalog?.models ?? storedModelOptions,
-    catalog ? [] : models.map(id => ({ id, displayName: id, interfaceType: form.interface_type, candidates: [] })));
+    catalog ? [] : models.map(id => ({ id, displayName: id, interfaceType: form.interface_type, candidates: [] })))
+    .filter((item) => item.candidates.length === 0 || item.candidates.some((candidate) => candidate.runtime === form.runtime));
   const normalizedModelQuery = modelQuery.trim().toLowerCase();
   const filteredModelOptions = normalizedModelQuery
     ? modelOptions.filter((item) => `${item.displayName} ${item.id}`.toLowerCase().includes(normalizedModelQuery))
@@ -1324,20 +1342,6 @@ function HarnessConfigPanel({
         <h2>{role === "foreman" ? "配置厂长 Harness" : "配置 Operator Harness"}</h2>
       </div>
       <p className="config-intro">配置连接方式和访问凭据。运行上下文压缩与对话轮数由底层 Harness 管理。</p>
-      {presetProfiles.length > 0 && (
-        <label className="config-field">
-          <span>使用已配置预设</span>
-          <select value={selectedPresetId} onChange={(event) => loadPreset(event.target.value)}>
-            <option value="">新建配置</option>
-            {presetProfiles.map((item) => (
-              <option key={item.id} value={item.id}>
-                {item.role === "foreman" ? "Foreman" : "Operator"} · {item.runtime} · {item.model}
-              </option>
-            ))}
-          </select>
-          <small className="field-hint">选择后沿用已保存的服务地址和凭据，可直接调整模型与效果。</small>
-        </label>
-      )}
       {profiles.length > 0 && (
         <label className="config-field">
           <span>已保存配置</span>
@@ -1357,18 +1361,16 @@ function HarnessConfigPanel({
           <input value={profileName} onChange={(event) => setProfileName(event.target.value)} placeholder="留空使用共享配置"
             maxLength={64} pattern="[a-z0-9][a-z0-9._\-]*" title="使用小写英文字母、数字、点、下划线或连字符" />
         </label>}
-        {localRuntimes.length > 0 && (
-          <label className="config-field">
-            <span>本机 Harness</span>
-            <select value={localMode ? form.runtime : ""} onChange={(event) => loadLocalHarness(event.target.value)}>
-              <option value="">远程或自定义配置</option>
-              {localRuntimes.map((item) => (
-                <option key={item.id} value={item.id}>{item.name} · 继承本机配置</option>
-              ))}
-            </select>
-            <small className="field-hint">选择后直接使用本机 Harness 的认证和服务配置，不需要填写 Base URL 或 API Key。</small>
-          </label>
-        )}
+        <label className="config-field">
+          <span>Harness</span>
+          <select value={form.runtime} onChange={(event) => selectHarness(event.target.value)} required>
+            <option value="">选择启用的 Harness</option>
+            {runtimes.map((item) => (
+              <option key={item.id} value={item.id}>{item.name}{item.execution_scope === "local" ? " · 本机配置" : ""}</option>
+            ))}
+          </select>
+          <small className="field-hint">先选择 Harness，再从该 Harness 可用的模型中选择。</small>
+        </label>
         {localMode && <div className="context-note">当前使用本机 {runtimes.find((item) => item.id === form.runtime)?.name ?? form.runtime}，配置由本机 Harness 管理。</div>}
         {!localMode && (
           <label className="config-field">
@@ -1483,25 +1485,13 @@ function HarnessConfigPanel({
               </div>
             )}
           </div>
-          <small className="field-hint">已发现 {modelOptions.length} 个模型，可搜索模型 ID 或显示名称。</small>
+          <small className="field-hint">当前 Harness 下有 {modelOptions.length} 个模型，可搜索模型 ID 或显示名称。</small>
         </div>
         <div className="context-note">项目缺少密钥时，Foreman 会创建项目资源请求并在此处显示状态。</div>
         <details className="config-advanced">
           <summary>
             高级运行参数 <span>只有底层 Harness 支持的参数才会生效</span>
           </summary>
-          <label className="config-field">
-            <span>Harness 运行器</span>
-            <select value={form.runtime} onChange={(event) => update("runtime", event.target.value)} required>
-              <option value="">选择 Harness</option>
-              {runtimes.map((item) => (
-                <option key={item.id} value={item.id}>
-                  {item.name}
-                  {item.version ? ` · ${item.version}` : ""}
-                </option>
-              ))}
-            </select>
-          </label>
           {role === "foreman" && (
             <label className="config-field">
               <span>Foreman 执行环境</span>
@@ -1571,6 +1561,7 @@ const foremanTurnStatus = {
   queued: { rank: 0, label: "排队中" },
   claimed: { rank: 1, label: "处理中" },
   processing: { rank: 1, label: "处理中" },
+  paused: { rank: 2, label: "已暂停" },
   done: { rank: 2, label: "已完成" },
   completed: { rank: 2, label: "已完成" },
   failed: { rank: 2, label: "会话失败" },
@@ -5301,22 +5292,27 @@ export function App(): ReactElement {
     setSelected(null);
   };
 
-  const updateForemanInline = async (patch: { model?: string; thinking_effort?: string; execution_mode?: "trusted_container" | "native_host" }) => {
+  const updateForemanInline = async (patch: { runtime?: string; model?: string; thinking_effort?: string; execution_mode?: "trusted_container" | "native_host" }) => {
     const current = bootstrap?.foreman.profile;
     if (!current) throw new Error("厂长尚未完成配置");
+    const selectedProfile = patch.runtime && patch.runtime !== current.runtime
+      ? bootstrap?.harness_profiles?.find((item) => item.role === "foreman" && item.runtime === patch.runtime)
+      : undefined;
+    const runtime = patch.runtime ?? current.runtime;
     const executionMode = patch.execution_mode ?? current.execution_mode ?? "trusted_container";
     const result = await configureHarness({
       role: "foreman",
-      runtime: current.runtime,
-      interface_type: current.interface_type ?? "openai",
-      base_url: current.base_url,
-      model: patch.model ?? current.model,
+      runtime,
+      interface_type: selectedProfile?.interface_type ?? current.interface_type ?? "openai",
+      base_url: selectedProfile?.base_url ?? current.base_url,
+      model: patch.model ?? selectedProfile?.model ?? current.model,
       thinking_effort: patch.thinking_effort === "" ? null : patch.thinking_effort,
       context: current.context,
       mode: current.mode,
       execution_mode: executionMode,
-      image: executionMode === "trusted_container" ? current.image : undefined,
-      network: executionMode === "trusted_container" ? current.network : "none",
+      image: executionMode === "trusted_container" ? selectedProfile?.image ?? current.image : undefined,
+      network: executionMode === "trusted_container" ? selectedProfile?.network ?? current.network : "none",
+      api_key_profile_id: selectedProfile?.api_key_configured ? selectedProfile.id : undefined,
     });
     updateHarnessProfile(result.profile, result.foreman);
   };

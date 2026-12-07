@@ -1347,3 +1347,21 @@ describe("official Harness boundary", () => {
     }
   });
 });
+
+test("uses the official Kimi Coding endpoint when a Coding key has no custom base URL", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mao-kimi-default-endpoint-"));
+  const inspect = [
+    "const source = await Bun.file(process.env.KIMI_CODE_HOME + '/config.toml').text();",
+    "console.log(source.split('\\n').find(line => line.startsWith('base_url =')) ?? '');",
+  ].join("\n");
+  try {
+    const child = await spawnOfficialProcess(["kimi", "--model", "kimi-code/k3", "acp"], {
+      cwd: root, env: { KIMI_API_KEY: "fixture-only" }, stdout: "pipe",
+      localLaunch: [Bun.argv[0], "-e", inspect, "--"],
+    });
+    try {
+      expect((await new Response(child.stdout).text()).trim()).toBe('base_url = "https://api.kimi.com/coding/v1"');
+      expect(await child.exited).toBe(0);
+    } finally { await child.kill(); }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

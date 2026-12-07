@@ -108,11 +108,19 @@ export function thinkingCapabilities(target: Target) {
   const endpoint = connection(target);
   let host = "";
   try { host = endpoint ? new URL(endpoint).host : ""; } catch { return { options: [] }; }
-  const provider = providers.find(p => host ? p.hosts.includes(host) : p.runtime === target.runtime);
+  const provider = providers.find(p => host ? p.hosts.includes(host) : p.runtime === target.runtime)
+    ?? providers.find(p => p.runtime === target.runtime);
   const group = provider?.groups.find(([models]) => models.split(" ").includes(String(target.model)));
   const native = group?.[1].split(" ");
   const live = advertisedOptions(target);
-  if (live) return { options: native ? live.filter(value => native.includes(value)) : live };
+  // An adapter may advertise an empty list while it is still starting or when
+  // it does not expose model metadata. Treat that as no advertisement so the
+  // verified static family mapping below remains available. An empty array is
+  // otherwise truthy and used to make the effort selector disappear.
+  if (live?.length) {
+    const advertised = native ? live.filter(value => native.includes(value)) : live;
+    if (advertised.length) return { options: advertised };
+  }
   if (provider && provider.runtime === target.runtime) {
     if (target.runtime === "codex") {
       const local = !endpoint && target.execution_mode === "native_host" ? localCodexOptions(target.model) : undefined;
