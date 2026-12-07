@@ -305,6 +305,9 @@ test("audit details keep reported diffs and Markdown while excluding private too
   capture(start("read", { path: "notes.md" }, "read"));
   expect(capture(complete("read", undefined, [{ type: "content", content: { type: "text", text: "# Recorded Markdown", mimeType: "text/markdown" } }]))?.markdown)
     .toBe("# Recorded Markdown");
+  const subagentStart = start("subagent", { task: "inspect the repository" }, "collab_tool_call");
+  expect(harnessForemanToolReceipt(subagentStart)).toMatchObject({ toolName: "subagent", toolCallId: "subagent", toolStatus: "in_progress" });
+  expect(capture(complete("subagent", { output: "delegated result" }))).toMatchObject({ output: { output: "delegated result" } });
   capture(start("private-file", { path: "./.env" }, "read"));
   expect(capture(complete("private-file", "not-a-pattern-secret"))?.output).toBe("[REDACTED]");
   const patch = "*** Begin Patch\n*** Add File: public.txt\n+" + "public\n".repeat(70)
