@@ -3495,10 +3495,10 @@ export class SqliteStore {
       const row = this.db.query("SELECT * FROM foreman_outbox WHERE id=?").get(id) as any;
       if (!row) return undefined;
       const envelope = this.foremanEnvelopeFromRow(row);
-      if (!changed.changes) return envelope;
+      if (!changed.changes) return { foremanTurn: envelope };
       const { text: _text, ...state } = envelope;
-      this.appendEvent("foreman.message.resumed", { ...state, inboxId: id, cancellable: true });
-      return envelope;
+      const event = this.appendEvent("foreman.message.resumed", { ...state, inboxId: id, cancellable: true });
+      return { foremanTurn: envelope, event };
     }).immediate();
   }
 

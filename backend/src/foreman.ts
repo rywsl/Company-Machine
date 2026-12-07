@@ -160,8 +160,9 @@ export class ForemanCoordinator {
   resume(id: string): ForemanTurnState | undefined {
     const resumed = this.options.store.resumeForemanTurn(id);
     if (!resumed) return undefined;
+    if (resumed.event) this.options.events.notifyCommitted(resumed.event);
     void this.dispatch(id);
-    return this.turnState(resumed);
+    return this.turnState(resumed.foremanTurn);
   }
 
   stop(): void {
