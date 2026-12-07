@@ -2443,7 +2443,7 @@ export function createAsyncApp(options: AsyncBusinessAppOptions = {}): AsyncBusi
         const next = foremanPause[2] === "pause" ? await business.pauseForemanMessage(inboxId) : await business.resumeForemanMessage(inboxId);
         if (!next) return response({ error: "厂长轮次不存在" }, 404);
         if (foremanPause[2] === "pause") await dispatchers.cancelForeman?.(inboxId);
-        else if (next.status === "queued") dispatch("foreman", inboxId, business, dispatchers);
+        else if (next.status === "queued") dispatch("foreman", inboxId, business, dispatchers, true);
         return response({ foremanTurn: { ...next, cancellable: next.status === "queued" } });
       }
       const improvementMatch = url.pathname.match(/^\/api\/async\/business-systems\/([^/]+)\/improvements(?:\/([^/]+))?$/);
