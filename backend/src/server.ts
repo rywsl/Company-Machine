@@ -2119,13 +2119,18 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       dispatchOperatorRun(run.id);
       return response({ state: "dispatching", run_id: run.id }, 202);
     }
-    const cancelRunMatch = url.pathname.match(/^\/api\/v1\/runs\/([^/]+)\/(cancel|retry)$/);
+    const cancelRunMatch = url.pathname.match(/^\/api\/v1\/runs\/([^/]+)\/(cancel|pause|resume|retry)$/);
     if (cancelRunMatch && request.method === "POST") {
       if (principal?.scoped && !canMutate(principal, "operator")) return response({ code: "FORBIDDEN_ROLE", message: "当前凭据没有控制业务运行权限" }, 403);
       let run;
       if (cancelRunMatch[2] === "cancel") {
         run = store.cancelBusinessRun(cancelRunMatch[1]);
         await Promise.all([operator.cancelRun(cancelRunMatch[1]), machineExecutor.cancelRun(cancelRunMatch[1])]);
+      } else if (cancelRunMatch[2] === "pause") {
+        run = store.pauseBusinessRun(cancelRunMatch[1]);
+        if (run?.status === "paused") await Promise.all([operator.cancelRun(cancelRunMatch[1]), machineExecutor.cancelRun(cancelRunMatch[1])]);
+      } else if (cancelRunMatch[2] === "resume") {
+        run = store.resumeBusinessRun(cancelRunMatch[1]);
       } else {
         const existing = store.getBusinessRun(cancelRunMatch[1]);
         const system = existing ? store.getBusinessSystem(existing.businessSystemId) : undefined;
@@ -2133,8 +2138,8 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
         run = store.retryBusinessRun(cancelRunMatch[1]);
       }
       if (!run) return response({ error: "business run was not found" }, 404);
-      events.publish(cancelRunMatch[2] === "cancel" ? "business-run.cancelled" : "business-run.retried", { ...run, units: store.listUnitRuns(run.id) });
-      if (cancelRunMatch[2] === "retry") dispatchOperatorRun(run.id);
+      events.publish(cancelRunMatch[2] === "cancel" ? "business-run.cancelled" : cancelRunMatch[2] === "pause" ? "business-run.paused" : cancelRunMatch[2] === "resume" ? "business-run.resumed" : "business-run.retried", { ...run, units: store.listUnitRuns(run.id) });
+      if (cancelRunMatch[2] === "retry" || cancelRunMatch[2] === "resume") dispatchOperatorRun(run.id);
       return response({ ...publicBusinessRun(run), units: store.listUnitRuns(run.id).map(publicUnitRun) }, 200);
     }
     const deliveryWebhookCollection = url.pathname.match(/^\/api\/v1\/business-systems\/([^/]+)\/delivery-webhooks$/);

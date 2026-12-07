@@ -623,6 +623,12 @@ export const dispatchBusinessRun = (runId: string) =>
 export const cancelBusinessRun = (runId: string) =>
   api<BusinessRun>(`/api/v1/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" });
 
+export const pauseBusinessRun = (runId: string) =>
+  api<BusinessRun>(`/api/v1/runs/${encodeURIComponent(runId)}/pause`, { method: "POST" });
+
+export const resumeBusinessRun = (runId: string) =>
+  api<BusinessRun>(`/api/v1/runs/${encodeURIComponent(runId)}/resume`, { method: "POST" });
+
 export const retryBusinessRun = (runId: string) =>
   api<BusinessRun>(`/api/v1/runs/${encodeURIComponent(runId)}/retry`, { method: "POST" });
 

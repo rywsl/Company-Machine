@@ -45,8 +45,8 @@ export function callableMachineUnit(unit: Pick<BusinessUnit, "kind" | "metadata"
   return unit.kind === "machine" && (Object.hasOwn(unit.metadata, "authoredMachine") || Object.hasOwn(unit.metadata, "browserMachine"));
 }
 
-export type BusinessRunStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
-export type UnitRunStatus = "queued" | "running" | "waiting_resources" | "completed" | "failed" | "blocked" | "cancelled";
+export type BusinessRunStatus = "queued" | "running" | "paused" | "completed" | "failed" | "cancelled";
+export type UnitRunStatus = "queued" | "running" | "paused" | "waiting_resources" | "completed" | "failed" | "blocked" | "cancelled";
 
 export interface BusinessRun {
   id: string;

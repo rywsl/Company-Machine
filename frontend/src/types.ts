@@ -68,7 +68,7 @@ export interface EventRecord {
   [key: string]: unknown;
 }
 
-export type BusinessRunStatus = "queued" | "running" | "completed" | "failed" | "cancelled" | string;
+export type BusinessRunStatus = "queued" | "running" | "paused" | "completed" | "failed" | "cancelled" | string;
 export type BusinessRunMode = "debug" | "start";
 export type BusinessRunParameterValue = string | number | boolean;
 export interface BusinessRunParameter {
@@ -82,7 +82,7 @@ export interface BusinessRunParameter {
   maximum?: number;
   choices?: BusinessRunParameterValue[];
 }
-export type UnitRunStatus = "queued" | "running" | "waiting_resources" | "completed" | "failed" | "blocked" | string;
+export type UnitRunStatus = "queued" | "running" | "paused" | "waiting_resources" | "completed" | "failed" | "blocked" | string;
 
 export interface UnitRun {
   id: string;

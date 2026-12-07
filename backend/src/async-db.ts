@@ -3445,6 +3445,39 @@ export class AsyncBusinessStore {
     return this.getBusinessRun(id);
   }
 
+  /** Pause an active run while retaining the persisted Harness session/checkpoint. */
+  async pauseBusinessRun(id: string): Promise<BusinessRun | undefined> {
+    const at = this.timestamp();
+    await this.atomic(async (transaction) => {
+      const run = await this.lockBusinessRun(transaction, id);
+      if (!run || (run.status !== "queued" && run.status !== "running")) return;
+      const activeProjects = await transaction.query<{ project_id: string | null }>(runningUnitActivityProjects).all(id);
+      await transaction.query("UPDATE business_runs SET status='paused',updated_at=? WHERE id=? AND status IN ('queued','running')").run(at, id);
+      await transaction.query("UPDATE unit_runs SET status='paused',error='run-paused',updated_at=? WHERE run_id=? AND status IN ('queued','running','waiting_resources')").run(at, id);
+      await transaction.query("UPDATE machine_attempts SET status='failed',error='run-paused',finished_at=? WHERE unit_run_id IN (SELECT id FROM unit_runs WHERE run_id=?) AND status='running'").run(at, id);
+      await transaction.query("DELETE FROM unit_run_owners WHERE unit_run_id IN (SELECT id FROM unit_runs WHERE run_id=?)").run(id);
+      await transaction.query("UPDATE async_business_run_plans SET dispatch_allowed=0 WHERE run_id=?").run(id);
+      for (const { project_id } of activeProjects) await this.appendUnitActivityChanged(transaction, run.businessSystemId, project_id);
+      await this.appendEventWith(transaction, "business.run.paused", { runId: id, businessSystemId: run.businessSystemId });
+    });
+    return this.getBusinessRun(id);
+  }
+
+  /** Continue a paused run with its persisted Harness session/checkpoint. */
+  async resumeBusinessRun(id: string): Promise<BusinessRun | undefined> {
+    const at = this.timestamp();
+    await this.atomic(async (transaction) => {
+      const run = await this.lockBusinessRun(transaction, id);
+      if (!run || run.status !== "paused") return;
+      await transaction.query("UPDATE unit_runs SET status='queued',error=NULL,updated_at=? WHERE run_id=? AND status='paused'").run(at, id);
+      await transaction.query("UPDATE business_runs SET status='queued',updated_at=? WHERE id=? AND status='paused'").run(at, id);
+      await this.businessRunPlan(transaction, id);
+      await transaction.query("UPDATE async_business_run_plans SET dispatch_allowed=1 WHERE run_id=?").run(id);
+      await this.appendEventWith(transaction, "business.run.resumed", { runId: id, businessSystemId: run.businessSystemId });
+    });
+    return this.getBusinessRun(id);
+  }
+
   async retryBusinessRun(id: string): Promise<BusinessRun | undefined> {
     await this.atomic(async (transaction) => {
       const run = await this.lockBusinessRun(transaction, id);
