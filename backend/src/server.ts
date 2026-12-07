@@ -34,6 +34,7 @@ import { AuthoredMachineRuntime, syncAuthoredMachineState, parseAuthoredMachineP
 import { BrowserMachineRuntime, browserMachineDefinition, parseBrowserMachinePublication } from "./browser-machine";
 import { fileDownloadName, mediaTypeFromBytes, mediaTypeOf, Warehouse } from "./legacy/warehouse";
 import { businessSystemDisabled, businessSystemHidden, type Artifact, type BusinessConversion, type BusinessSystem, type Event, type HarnessProfile, type OperatorSignalKind, type OperatorSignalSeverity, type ProjectUpdate, type TalkMessage } from "./models";
+import { isMachineProducerProof } from "./machine-provenance";
 import type { RuntimeHealth } from "../runtime/podman";
 import { selectedContainerProvider } from "../runtime/selected";
 import { LocalSecretProvider, ProviderError, SqliteStateProvider, type StorageProviders } from "./storage";
@@ -1529,7 +1530,9 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const refs = [...(Array.isArray(body.inputs) ? body.inputs : []), ...(Array.isArray(body.outputs) ? body.outputs : [])];
       const invalid = store.invalidBusinessInputRefs(conversionMatch[1], refs);
       if (invalid.length) return response({ error: "conversion references must belong to the current business system", detail: { refs: invalid } }, 400);
-      const conversion = store.createBusinessConversion({ businessSystemId: conversionMatch[1], kind: redactText(body.kind), summary: redactText(body.summary), status: body.status === "running" || body.status === "completed" || body.status === "failed" ? body.status : "planned", inputs: portableValue(body.inputs ?? []) as string[], outputs: portableValue(body.outputs ?? []) as string[], producer: body.producer && typeof body.producer === "object" ? portableValue(body.producer) : undefined, metadata: body.metadata && typeof body.metadata === "object" ? portableValue(body.metadata) : {} });
+      const producer = body.producer && typeof body.producer === "object" ? portableValue(body.producer) : undefined;
+      if (principal?.scoped && !isMachineProducerProof(producer)) return response({ code: "MACHINE_PRODUCER_REQUIRED", message: "新业务转换必须带有 Machine 生产证明" }, 400);
+      const conversion = store.createBusinessConversion({ businessSystemId: conversionMatch[1], kind: redactText(body.kind), summary: redactText(body.summary), status: body.status === "running" || body.status === "completed" || body.status === "failed" ? body.status : "planned", inputs: portableValue(body.inputs ?? []) as string[], outputs: portableValue(body.outputs ?? []) as string[], producer: producer as BusinessConversion["producer"], metadata: body.metadata && typeof body.metadata === "object" ? portableValue(body.metadata) : {} });
       events.publish("business-conversion.created", conversion);
       return response(conversion, 201);
     }
@@ -2360,7 +2363,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     const artifactMatch = url.pathname.match(/^\/api\/v1\/projects\/([^/]+)\/artifacts$/);
     if (artifactMatch && request.method === "GET") return response(store.listArtifacts(artifactMatch[1]).map(publicArtifact));
     if (artifactMatch && request.method === "POST") {
-      if (principal?.scoped && !canMutate(principal, "operator")) return response({ code: "FORBIDDEN_ROLE", message: "当前凭据没有登记业务产物权限" }, 403);
+      if (principal?.scoped && !canMutate(principal, "foreman")) return response({ code: "FORBIDDEN_ROLE", message: "业务产物只能由 Machine 或厂长受控登记" }, 403);
       const body = await readJson(request);
       if (typeof body.kind !== "string" || typeof body.ref !== "string" || typeof body.summary !== "string") return response({ error: "kind, ref, and summary are required" }, 400);
       if (body.record_type !== undefined && body.record_type !== "artifact" && body.record_type !== "material") return response({ error: "record_type must be artifact or material" }, 400);
@@ -2379,6 +2382,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
       const safeSummary = redactText(body.summary);
       const safePurpose = typeof body.purpose === "string" ? redactText(body.purpose) : undefined;
       const safeProducer = body.producer && typeof body.producer === "object" ? portableValue(body.producer) : undefined;
+      if (principal?.scoped && !isMachineProducerProof(safeProducer)) return response({ code: "MACHINE_PRODUCER_REQUIRED", message: "新业务产物必须带有 Machine 生产证明" }, 400);
       const safeFiles = body.files === undefined ? undefined : portableValue(body.files);
       const safeInputs = body.inputs === undefined ? undefined : portableValue(body.inputs);
       const safeOutputs = body.outputs === undefined ? undefined : portableValue(body.outputs);
