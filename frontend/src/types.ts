@@ -334,6 +334,7 @@ export interface HarnessProfile {
   max_turns?: number;
   mode?: string;
   execution_mode?: "trusted_container" | "native_host" | string;
+  harness_access?: "standard" | "full_container" | string;
   runtime_state?: string;
   runtime_reason?: string;
   verification?: { state?: string; reason?: string; reasonCode?: string; responseKind?: string; responseText?: string; checked_at?: string | null; checkedAt?: string; request_id?: string };
