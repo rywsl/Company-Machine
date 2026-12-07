@@ -7,6 +7,7 @@ import { FactoryError } from "./legacy/errors";
 import type { BusinessUnit, UnitRun } from "./models";
 import type { AttemptBrowserVision } from "./browser-vision";
 import { machineDevelopmentOperations, type MachineDevelopment, type MachineWorkspace } from "./machine-development";
+import type { ResearchBrowserRuntime } from "./research-browser";
 
 const objectAction = (value: unknown) => value && typeof value === "object" && !Array.isArray(value)
   && typeof (value as { type?: unknown }).type === "string" ? String((value as { type: string }).type).slice(0, 32) : "";
@@ -18,8 +19,9 @@ export function operatorMachines(
   log: (event: string, data: Record<string, unknown>) => unknown,
   development?: { service: MachineDevelopment; workspace: MachineWorkspace },
   recordProducts?: (input: { machine: BusinessUnit; caller: AuthoredMachineCaller; requestId: string; result: AuthoredMachineResult; products: MachineProductDraft[] }) => Promise<void> | void,
+  researchBrowser?: ResearchBrowserRuntime,
 ) {
-  if (!runtime && !development) return;
+  if (!runtime && !development && !researchBrowser) return;
   const caller = { unitId: unit.id, unitRunId: attempt.id, runId: attempt.runId, businessSystemId: unit.businessSystemId, projectId: unit.projectId };
   return async (op: string, args: Record<string, unknown>, envelopeId: string, vision?:AttemptBrowserVision) => {
     if (!await active()) throw new FactoryError("AUTHORED_MACHINE_CALL_ENDED", "Operator 工位已结束或已重新启动");
@@ -27,6 +29,22 @@ export function operatorMachines(
       if (!development) throw new FactoryError("MACHINE_DEVELOPMENT_FORBIDDEN", "此工位没有 Machine 开发工作区");
       return development.service.execute(op, args, { role: "operator", id: unit.id,
         businessSystemId: unit.businessSystemId, projectId: unit.projectId, active }, development.workspace);
+    }
+    if (["browser.research.open", "browser.research.observe", "browser.research.step", "browser.research.screenshot", "browser.research.close"].includes(op)) {
+      if (!researchBrowser) throw new FactoryError("BROWSER_SESSION_UNAVAILABLE", "当前 Operator 没有独立研究浏览器");
+      const owner = "operator:" + attempt.id;
+      if (op === "browser.research.open") {
+        if (typeof args.url !== "string") throw new FactoryError("CTL_REQUEST_INVALID", "研究浏览器需要 url");
+        return researchBrowser.open(owner, args.url);
+      }
+      if (typeof args.sessionId !== "string") throw new FactoryError("CTL_REQUEST_INVALID", "研究浏览器需要 sessionId");
+      if (op === "browser.research.observe") return researchBrowser.observe(owner, args.sessionId);
+      if (op === "browser.research.step") return researchBrowser.step(owner, args.sessionId, args.action);
+      if (op === "browser.research.screenshot") {
+        if (!vision) throw new FactoryError("BROWSER_SESSION_UNAVAILABLE", "当前 Operator 没有可用的浏览器截图能力");
+        return { attachment: await vision.screenshot(await researchBrowser.screenshotSource(owner, args.sessionId)) };
+      }
+      return researchBrowser.close(owner, args.sessionId);
     }
     if (!runtime) throw new FactoryError("AUTHORED_MACHINE_UNAVAILABLE", "当前 Operator 没有可用的 Machine 调用服务");
     if (["browser.watch.next","browser.watch.nextNotice","browser.watch.frame","browser.watch.notify","browser.watch.unmount"].includes(op) && vision) return vision.command(op,args);

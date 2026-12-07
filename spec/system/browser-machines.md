@@ -4,6 +4,8 @@
 
 浏览器 Machine 是可调用的业务单元。它记录命名账号、入口页面和可选流程，复用该账号在内置 Chrome 中的登录态。Foreman 通过 `business.machine.browser.publish` 登记 Machine，使用 `business.resource.bind` 绑定 `browser_account`。跨生产单元调用时，还需要给调用方绑定该 `machine` 资源。Operator 通过 `machine.list` 发现可调用的网页 Machine。
 
+Foreman 和 Operator 还可以使用独立的研究浏览器处理公开的 JavaScript 页面。Foreman 通过 `research.browser.open`、`research.browser.observe`、`research.browser.step` 和 `research.browser.close` 控制当前轮次的研究会话。Operator 使用同名空间下的 `browser.research.*` 操作控制当前 UnitRun 的研究会话，并可用 `browser.research.screenshot` 获取当前页面的私有截图。每个会话使用独立 Chrome profile、标签页和租约，调用 `close` 或服务关闭时清理。研究浏览器不读取或修改 Browser Machine 的账号、标签页、登录态、recipe 和调用记录。
+
 本文件同时规定 Operator 对已登录业务标签页的会话操作，以及脚本闭环与 Operator 开环的分工：
 
 - **脚本闭环**：Machine recipe 只放可复用的业务选择器步骤；平台按检查点执行、验回执、恢复。

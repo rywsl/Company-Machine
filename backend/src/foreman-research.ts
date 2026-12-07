@@ -180,7 +180,7 @@ function validateUrl(value: string): URL {
   return url;
 }
 
-async function publicUrl(value: string, lookup: ResearchLookup): Promise<URL> {
+export async function resolvePublicResearchUrl(value: string, lookup: ResearchLookup): Promise<URL> {
   const url = validateUrl(value);
   const hostname = hostnameOf(url);
   if (!isIP(hostname)) {
@@ -303,7 +303,7 @@ export async function fetchResearchUrl(input: string | ResearchRequest, options:
   const body = request.body === undefined ? undefined : typeof request.body === "string" ? new TextEncoder().encode(request.body) : request.body;
   if (body && body.byteLength > maxBodyBytes) throw error("RESEARCH_REQUEST_TOO_LARGE", "研究请求体超过大小上限", request.url);
   if (body && (method === "GET" || method === "HEAD")) throw error("RESEARCH_REQUEST_INVALID", "GET 和 HEAD 研究请求不能携带请求体", request.url);
-  let url = await publicUrl(request.url, lookup);
+  let url = await resolvePublicResearchUrl(request.url, lookup);
   const requestedUrl = url.href;
   let currentMethod = method;
   let currentBody = body;
@@ -326,7 +326,7 @@ export async function fetchResearchUrl(input: string | ResearchRequest, options:
       const location = response.headers.get("location");
       if (!location) throw error("RESEARCH_REDIRECT_INVALID", "研究响应缺少有效重定向地址", url.href);
       const previousUrl = url;
-      try { url = await publicUrl(new URL(location, url).href, lookup); }
+      try { url = await resolvePublicResearchUrl(new URL(location, url).href, lookup); }
       catch (cause) { if (cause instanceof ForemanResearchError) throw error("RESEARCH_REDIRECT_INVALID", cause.message, url.href); throw cause; }
       if (response.status === 303 && currentMethod !== "HEAD" || (response.status === 301 || response.status === 302) && currentMethod === "POST") {
         currentMethod = "GET";
@@ -385,7 +385,7 @@ export async function searchResearch(query: string, options: ForemanResearchOpti
   for (const hit of hits.slice(0, limit)) {
     if (!hit || typeof hit.url !== "string") throw error("RESEARCH_QUERY_INVALID", "搜索提供方返回了无效结果");
     let url: URL;
-    try { url = await publicUrl(hit.url, lookup); }
+    try { url = await resolvePublicResearchUrl(hit.url, lookup); }
     catch (cause) { throw error("RESEARCH_QUERY_INVALID", cause instanceof ForemanResearchError ? cause.message : "搜索结果地址无效", hit.url); }
     checked.push({ url: url.href, ...(typeof hit.title === "string" ? { title: hit.title.slice(0, 300) } : {}), ...(typeof hit.snippet === "string" ? { snippet: hit.snippet.slice(0, 2_000) } : {}) });
   }
@@ -414,13 +414,36 @@ export function duckDuckGoSearchProvider(fetcher: typeof fetch = fetch): Researc
 }
 
 export type ForemanResearchGateway = {
-  execute: (op: "research.fetch" | "research.search", args: Record<string, unknown>, context: { inboxId: string; projectId?: string }) => Promise<unknown>;
+  execute: (op: "research.fetch" | "research.search" | "research.browser.open" | "research.browser.observe" | "research.browser.step" | "research.browser.close", args: Record<string, unknown>, context: { inboxId: string; projectId?: string }) => Promise<unknown>;
 };
 
-export function createForemanResearchGateway(options: ForemanResearchOptions = {}): ForemanResearchGateway {
+export type ResearchBrowserGateway = {
+  open: (owner: string, url: string) => Promise<unknown>;
+  observe: (owner: string, sessionId: string) => Promise<unknown>;
+  step: (owner: string, sessionId: string, action: unknown) => Promise<unknown>;
+  close: (owner: string, sessionId?: string) => Promise<unknown>;
+};
+
+export function createForemanResearchGateway(options: ForemanResearchOptions & { browser?: ResearchBrowserGateway } = {}): ForemanResearchGateway {
   const searchProvider = options.searchProvider ?? duckDuckGoSearchProvider(options.fetcher ?? fetch);
   return {
-    execute: async (op, args) => {
+    execute: async (op, args, context) => {
+      if (op === "research.browser.open") {
+        if (!options.browser || typeof args.url !== "string") throw error("RESEARCH_REQUEST_INVALID", "研究浏览器需要公开 HTTPS URL");
+        return options.browser.open("foreman:" + context.inboxId, args.url);
+      }
+      if (op === "research.browser.observe") {
+        if (!options.browser || typeof args.sessionId !== "string") throw error("RESEARCH_REQUEST_INVALID", "研究浏览器会话标识无效");
+        return options.browser.observe("foreman:" + context.inboxId, args.sessionId);
+      }
+      if (op === "research.browser.step") {
+        if (!options.browser || typeof args.sessionId !== "string") throw error("RESEARCH_REQUEST_INVALID", "研究浏览器会话标识无效");
+        return options.browser.step("foreman:" + context.inboxId, args.sessionId, args.action);
+      }
+      if (op === "research.browser.close") {
+        if (!options.browser || (args.sessionId !== undefined && typeof args.sessionId !== "string")) throw error("RESEARCH_REQUEST_INVALID", "研究浏览器会话标识无效");
+        return options.browser.close("foreman:" + context.inboxId, args.sessionId as string | undefined);
+      }
       if (op === "research.search") {
         const query = typeof args.query === "string" ? args.query : "";
         const maxResults = args.maxResults === undefined ? undefined : Number(args.maxResults);

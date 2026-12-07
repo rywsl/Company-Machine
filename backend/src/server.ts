@@ -44,6 +44,7 @@ import { ForemanCoordinator } from "./foreman";
 import { foremanActionContext } from "./foreman-action-context";
 import { foremanMailboxBindingScope, foremanMailboxPermissionGrantScope, foremanMailboxPermissionResponseInbox, foremanMailboxResourceScope, foremanMailboxRunSystems, foremanPermissionGrantSignalQuery, foremanPermissionGrantUnitRunQuery, permissionGrantTargetMatches } from "./foreman-mailbox";
 import { createForemanResearchGateway } from "./foreman-research";
+import { ResearchBrowserRuntime } from "./research-browser";
 import { foremanMailboxHarnessConfigurer, foremanMailboxRunVerification } from "./foreman-mailbox";
 import { faultWaitNotCancellable, operatorFaultVerificationUnavailable, parseFaultWaitCancellation } from "./operator-faults";
 import { publicFaultExternalWait } from "./operator-faults";
@@ -459,6 +460,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     });
   }
   const managedBrowser = new ManagedBrowser({ root: join(storageRoot, "browser"), ...options.browser });
+  const researchBrowser = new ResearchBrowserRuntime({ root: join(storageRoot, "research-browser"), executable: options.browser?.executable });
   const browserWorkbench = new BrowserWorkbench(managedBrowser, store, storage.secret, id => dispatchOperatorRun(id), { publicOrigin: process.env.MAO_PUBLIC_ORIGIN, localTest: options.browser?.allowLoopback });
   const events = new EventBus(store);
   const unsubscribeAuthorization = events.subscribe(event => browserWorkbench.onBusinessEvent(event));
@@ -603,7 +605,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   let archiveApp: Promise<import("./async-server").AsyncBusinessApp> | undefined;
   const archiveRequest = (request: Request) => {
     archiveApp ??= import("./async-server").then(({ createAsyncApp }) => createAsyncApp({
-      root: storageRoot, browserOwner: { managedBrowser, workbench: browserWorkbench },
+      root: storageRoot, browserOwner: { managedBrowser, workbench: browserWorkbench, researchBrowser },
       env: { ...process.env, FACTORY_DB_PATH: databasePath(store.dbPath), MAO_SQLITE_DSN: "sqlite://" + databasePath(store.dbPath) },
       blob: storage.blob, secret: storage.secret, kms: storage.kms, runtime: "buildRunArgv" in runtime ? runtime as ContainerProvider : undefined,
       cwd: options.operator?.cwd, spawn: options.operator?.spawn, acpSpawn: options.operator?.acpSpawn,
@@ -658,7 +660,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     }, [storageRoot, databasePath(store.dbPath), databasePath(store.legacyPath)], { sourceCacheRoot: join(storageRoot, "source-cache"), cloneRepositories: false, strict, ...sourceOptions });
   };
   const foremanMailboxRequests = new WeakSet<Request>();
-  const foremanResearch = createForemanResearchGateway();
+  const foremanResearch = createForemanResearchGateway({ browser: researchBrowser });
   const foreman = new ForemanCoordinator({
     machineDevelopment:machineWeb.development,
     machineGateway: machineWeb,
@@ -718,6 +720,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
     store, events, materialStage: (target) => target === "native" || supportsContainerMounts() ? createMaterialFileStage(uploads()) : undefined,
     chrome: { chromeRoot: join(storageRoot, "browser", "runtime"), chromeExecutable: options.browser?.executable },
     ...options.operator, onProgress: dispatchOperatorRun, ensureRuntime, readSecret: (ref) => storage.secret.get(ref),
+    researchBrowser,
     prepareHarnessImage: imagePreparation(options.operator),
     prepareSources: options.operator?.prepareSources ?? ((project, sourceOptions) =>
       supportsContainerMounts() || sourceOptions?.native && project.sources.some((source) => source.metadata.format === authoredProjectSourceFormat)
@@ -3645,7 +3648,7 @@ export function createApp(options: BackendAppOptions = {}): BackendApp {
   };
   const shutdown = () => stopPromise ??= (async () => {
     beginStop();
-    await Promise.allSettled([machineWeb.close(), browserWorkbench.close(), foreman.close(), operator.close(), machineExecutor.close(), archiveApp?.then((app) => app.shutdown()), ...activeKernelMachines.values(), ...activeFactoryContinuations.values()]);
+    await Promise.allSettled([machineWeb.close(), browserWorkbench.close(), researchBrowser.closeAll(), foreman.close(), operator.close(), machineExecutor.close(), archiveApp?.then((app) => app.shutdown()), ...activeKernelMachines.values(), ...activeFactoryContinuations.values()]);
     for (const context of activeKernelContexts.values()) context.close();
     activeKernelContexts.clear();
     storage.state.close();

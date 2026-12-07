@@ -31,6 +31,7 @@ import type { OperatorPermissionFeedback } from "./operator-permission-feedback"
 import { scriptMachineCall } from "./run-work-log";
 import { randomUuid } from "./legacy/foundation";
 import { businessResourceSignal, isBusinessCredentialName, listBusinessResourceGrants, readBoundBusinessSecrets, type BusinessResourceBinding } from "./business-resource-grants";
+import type { ResearchBrowserRuntime } from "./research-browser";
 
 export interface OperatorCoordinatorOptions {
   store: SqliteStore;
@@ -54,6 +55,7 @@ export interface OperatorCoordinatorOptions {
   platformContractRoot?: string;
   /** Optional request/response mailbox for script-compatible Foreman messages. */
   operatorMailbox?: string;
+  researchBrowser?: ResearchBrowserRuntime;
 }
 
 type ArtifactDraft = Omit<Artifact, "id" | "createdAt">;
@@ -340,7 +342,7 @@ export class OperatorCoordinator {
     const active = () => !this.closed && !this.cancelledRuns.has(attempt.runId) && store.getUnitRunOwnerToken(attempt.id) === ownerToken
       && store.getUnitRun(attempt.runId, attempt.id)?.status === "running" && !store.unitSecretRestartPending(attempt.id, ownerToken);
     const development = this.options.machineDevelopment && workspace ? { service: this.options.machineDevelopment, workspace } : undefined;
-    return operatorMachines(this.options.authoredMachines, store, unit, attempt, ownerToken, active, (event, data) => this.options.events.publish(event, data), development);
+    return operatorMachines(this.options.authoredMachines, store, unit, attempt, ownerToken, active, (event, data) => this.options.events.publish(event, data), development, this.options.researchBrowser);
   }
 
   private async runScript(runId: string, unitRun: UnitRun, unit: BusinessUnit, script: ScriptOperator): Promise<string | null | undefined> {
