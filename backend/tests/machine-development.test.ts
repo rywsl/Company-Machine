@@ -4,7 +4,7 @@ import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SqliteStore } from "../src/db";
-import { assertDatabaseCompatibility, MachineDevelopment, parseMachineManifest, type MachineActor, type MachineDevelopmentRecord, type MachineScope } from "../src/machine-development";
+import { assertDatabaseCompatibility, MachineDevelopment, machinePathOwner, parseMachineManifest, type MachineActor, type MachineDevelopmentRecord, type MachineScope } from "../src/machine-development";
 import { MachineGit } from "../src/machine-git";
 import { LocalBlobProvider, type SecretProvider } from "../src/providers";
 import { AsyncBusinessStore } from "../src/async-db";
@@ -39,6 +39,7 @@ test("Machine Git preserves competing commits, portable branches, history and im
     const draft = join(workspace.root, "initial");
     await mkdir(draft, { recursive: true });
     await writeFile(join(draft, "main.ts"), 'export const label = "first";\n');
+    await writeFile(join(draft, "machine.web.json"), JSON.stringify({ internalPort: 3000, entrypoint: "main.ts", ownership: { default: "foreman", rules: [{ path: "operator/**", owner: "operator", operators: [subject.id] }] } }));
     const record = await developments.execute("machine.dev.create", { systemId, name: "Order application" }, foreman) as MachineDevelopmentRecord;
     const args = { systemId, machineId: record.machineId };
     await expect(developments.execute("machine.dev.status", args, operator)).rejects.toHaveProperty("code", "MACHINE_DEVELOPMENT_FORBIDDEN");
@@ -48,21 +49,23 @@ test("Machine Git preserves competing commits, portable branches, history and im
       ...args, workspaceDir: "initial", expectedHead: null, message: "Initial source",
     }, foreman, workspace) as { commit: string };
     await developments.execute("machine.dev.checkout", { ...args, workspaceDir: "operator", ref: first.commit }, operator, workspace);
+    await mkdir(join(workspace.root, "operator"), { recursive: true });
     await writeFile(join(workspace.root, "operator", "main.ts"), 'export const label = "second";\n');
     const second = await developments.execute("machine.dev.commit", {
       ...args, workspaceDir: "operator", expectedHead: first.commit, message: "Second version",
     }, operator, workspace) as { commit: string; status: string };
-    expect(second.status).toBe("committed");
+    expect(second).toMatchObject({ status: "committed", private: true });
     await writeFile(join(draft, "main.ts"), 'export const label = "third";\n');
     const competing = await developments.execute("machine.dev.commit", {
       ...args, workspaceDir: "initial", expectedHead: first.commit, message: "Competing version",
     }, foreman, workspace) as { commit: string; status: string; head: string };
-    expect(competing).toMatchObject({ status: "conflict", head: second.commit });
+    expect(competing.status).toBe("committed");
     await developments.execute("machine.dev.branch", { ...args, branch: "competing", from: competing.commit }, foreman);
-    expect(await developments.execute("machine.dev.history", args, foreman)).toMatchObject({
-      branches: [{ branch: "competing", commit: competing.commit }, { branch: "main", commit: second.commit }],
-      commits: [{ commit: second.commit, parents: [first.commit], message: "Second version" }, { commit: first.commit }],
-    });
+    const history = await developments.execute("machine.dev.history", args, foreman) as { branches: Array<{ branch: string; commit: string }>; commits: Array<{ commit: string; parents: string[]; message: string }> };
+    expect(history.branches).toEqual(expect.arrayContaining([
+      { branch: "competing", commit: competing.commit }, { branch: "main", commit: competing.commit },
+    ]));
+    expect(history.commits[0]).toMatchObject({ commit: competing.commit, parents: [first.commit], message: "Competing version" });
     const difference = await developments.execute("machine.dev.diff", { ...args, from: first.commit, to: second.commit }, operator) as { diff: string };
     expect(difference.diff).toContain('label = "second"');
     const scope: MachineScope = { path: "/orders", onManagementPort: true, access: "token", publishers: [subject.id],
@@ -74,11 +77,11 @@ test("Machine Git preserves competing commits, portable branches, history and im
     await developments.execute("machine.dev.decide", decision, foreman);
     await expect(developments.execute("machine.dev.publish", { ...args, scope: { ...scope, access: "machine" } }, operator))
       .rejects.toHaveProperty("code", "MACHINE_PUBLISH_APPROVAL");
-    const released = await developments.execute("machine.dev.publish", { ...args, commit: first.commit }, operator) as MachineDevelopmentRecord;
-    await developments.execute("machine.dev.publish", { ...args, commit: second.commit }, operator);
+    const released = await developments.execute("machine.dev.publish", { ...args, commit: first.commit }, foreman) as MachineDevelopmentRecord;
+    await developments.execute("machine.dev.publish", { ...args, commit: second.commit }, foreman);
     expect(activated).toEqual([first.commit, second.commit]);
     const releaseId = released.state.active!.id;
-    const rolledBack = await developments.execute("machine.dev.rollback", { ...args, releaseId }, operator) as MachineDevelopmentRecord;
+    const rolledBack = await developments.execute("machine.dev.rollback", { ...args, releaseId }, foreman) as MachineDevelopmentRecord;
     expect(rolledBack.state.active?.commit).toBe(first.commit);
     const archive = await developments.archive(record.machineId);
     expect(archive?.restored).toMatchObject({ imageDigest: `sha256:${first.commit.padEnd(64, "0")}`, scope: { publishers: [] } });
@@ -104,6 +107,20 @@ test("published PostgreSQL schema changes require bidirectional compatibility", 
   expect(() => assertDatabaseCompatibility(next, prior)).not.toThrow();
   expect(() => assertDatabaseCompatibility(next, { version: "v3", reads: ["v2"] })).toThrow();
   expect(() => assertDatabaseCompatibility(next, undefined)).toThrow();
+});
+
+test("Machine manifest exposes tools and explicit ownership with Foreman default", () => {
+  const manifest = parseMachineManifest({
+    internalPort: 3000,
+    runtime: "bun",
+    entrypoint: "main.ts",
+    tools: [{ name: "orders.create", entrypoint: "tools/create.ts", effects: ["write"], productKinds: ["order"] }],
+    ownership: { default: "foreman", rules: [{ path: "operator/**", owner: "operator", operators: ["operator-a"] }] },
+  });
+  expect(manifest.tools?.[0]).toMatchObject({ name: "orders.create", entrypoint: "tools/create.ts" });
+  expect(machinePathOwner(manifest, "operator/tool.ts", "operator-a")).toBe("operator");
+  expect(machinePathOwner(manifest, "operator/tool.ts", "operator-b")).toBe("foreman");
+  expect(machinePathOwner(manifest, "main.ts", "operator-a")).toBe("foreman");
 });
 
 test("business archive remaps Machine Git and release pins and reinstates no approval", { timeout: 45_000 }, async () => {
@@ -191,7 +208,8 @@ test("Foreman and Developer mailboxes share the approval while fencing the works
     expect(await ask(operator.root, "machine.dev.decide", decision)).toMatchObject({ error: { code: "MACHINE_DEVELOPMENT_FORBIDDEN" } });
     expect(await ask(foreman.root, "machine.dev.decide", { ...decision, systemId: other.id })).toMatchObject({ error: { code: "MACHINE_DEVELOPMENT_FORBIDDEN" } });
     expect(await ask(foreman.root, "machine.dev.decide", decision)).toMatchObject({ ok: true });
-    expect(await ask(operator.root, "machine.dev.publish", { machineId })).toMatchObject({ ok: true });
+    expect(await ask(operator.root, "machine.dev.publish", { machineId })).toMatchObject({ error: { code: "MACHINE_PUBLISH_APPROVAL" } });
+    expect(await ask(foreman.root, "machine.dev.publish", { machineId })).toMatchObject({ ok: true });
     running = false;
     expect(await ask(operator.root, "machine.dev.publish", { machineId })).toMatchObject({ error: { code: "AUTHORED_MACHINE_CALL_ENDED" } });
   } finally {
