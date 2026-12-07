@@ -958,7 +958,7 @@ export function ForemanCopilotDock({
                   {runTarget && <button type="button" className="text-button" onClick={() => onOpenRun(runTarget)}>查看关联运行</button>}
                   {active && pauseButton(turn)}
                   {turn && resumeButton(turn)}
-                  {active && cancelButton(turn)}
+                  {turn && cancelButton(turn)}
                 </footer>
               )}
             </section>
