@@ -1,4 +1,4 @@
-import { authoredMachineForCaller, type AuthoredMachineRuntime } from "./authored-machine";
+import { authoredMachineForCaller, type AuthoredMachineCaller, type AuthoredMachineResult, type AuthoredMachineRuntime, type MachineProductDraft } from "./authored-machine";
 import { browserMachineDefinition } from "./browser-machine";
 import { hasBusinessResourceGrant } from "./business-resource-grants";
 import type { AsyncBusinessStore } from "./async-db";
@@ -17,6 +17,7 @@ export function operatorMachines(
   attempt: UnitRun, ownerToken: string, active: () => boolean | Promise<boolean>,
   log: (event: string, data: Record<string, unknown>) => unknown,
   development?: { service: MachineDevelopment; workspace: MachineWorkspace },
+  recordProducts?: (input: { machine: BusinessUnit; caller: AuthoredMachineCaller; requestId: string; result: AuthoredMachineResult; products: MachineProductDraft[] }) => Promise<void> | void,
 ) {
   if (!runtime && !development) return;
   const caller = { unitId: unit.id, unitRunId: attempt.id, runId: attempt.runId, businessSystemId: unit.businessSystemId, projectId: unit.projectId };
@@ -58,11 +59,18 @@ export function operatorMachines(
         if (!machine) return [];
         const browser = runtime.browser && browserMachineDefinition(machine);
         const definition = browser ?? authoredMachineForCaller(machine, caller.businessSystemId, true);
-        return definition ? [{ id: machine.id, name: machine.name, systemId: machine.businessSystemId, access: definition.access, usage: definition.usage, ...(browser && { kind: "browser" }) }] : [];
+        return definition ? [{ id: machine.id, name: machine.name, systemId: machine.businessSystemId, access: definition.access, usage: definition.usage,
+          ...(definition.tools?.length ? { tools: definition.tools.map(({ name, inputSchema, outputSchema, effects, productKinds }) => ({ name, inputSchema, outputSchema, effects, productKinds })) } : {}),
+          ...(browser && { kind: "browser" }) }] : [];
       });
       return { items, nextCursor: ids.length > 50 ? ids[49].id : null };
     }
     const { machineId, input } = args;
+    const tool = args.tool === undefined ? undefined : typeof args.tool === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,191}$/.test(args.tool) ? args.tool : undefined;
+    const revisionId = args.revisionId === undefined ? undefined : typeof args.revisionId === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,191}$/.test(args.revisionId) ? args.revisionId : undefined;
+    if (args.tool !== undefined && tool === undefined || args.revisionId !== undefined && revisionId === undefined) {
+      throw new FactoryError("CTL_REQUEST_INVALID", "Machine 工具或 revision 标识无效");
+    }
     const requestId = args.requestId ?? envelopeId;
     if (!["machine.call", "machine.browser.observe","machine.browser.watch", "machine.browser.step", "machine.browser.repair", "machine.browser.captcha"].includes(op)
       || typeof machineId !== "string" || machineId.length > 192 || typeof requestId !== "string" || !/^[\w.:-]{1,128}$/.test(requestId)) {
@@ -80,7 +88,7 @@ export function operatorMachines(
           && (machine.businessSystemId === caller.businessSystemId || await grant())
           && await hasBusinessResourceGrant(store.db, machineId, "browser_account", browser.accountId);
       };
-      const detail = { ...caller, machineId, callId: envelopeId, name: machine.name };
+      const detail = { ...caller, machineId, callId: envelopeId, name: machine.name, ...(tool && { tool }), ...(revisionId && { revisionId }) };
       await log("operator.machine.call.started", detail);
       try {
         const result = await runtime.browser.invoke(op, args, { machine, caller, requestId, active: allowed, vision });
@@ -113,13 +121,14 @@ export function operatorMachines(
     const project = system?.status === "active" && machine?.projectId ? await store.getProject(machine.projectId) : undefined;
     if (op !== "machine.call" || !machine || !project) throw new FactoryError("AUTHORED_MACHINE_UNAVAILABLE", "当前 Operator 无法调用此 Machine");
     if (!project.sources.length && "listProjectSources" in store) project.sources = await store.listProjectSources(project.id);
-    const detail = { ...caller, machineId, callId: envelopeId, name: machine.name };
+    const detail = { ...caller, machineId, callId: envelopeId, name: machine.name, ...(tool && { tool }), ...(revisionId && { revisionId }) };
     await log("operator.machine.call.started", detail);
     try {
-      const output = await runtime.invoke({ machine, project, caller: { ...caller, ownerToken }, requestId, input, accessGranted,
-        active: accessGranted ? async () => await active() && await grant() : active });
+      const result = await runtime.invokeWithReceipt({ machine, project, caller: { ...caller, ownerToken, revisionId }, requestId, input, tool,
+        revisionId, accessGranted, active: accessGranted ? async () => await active() && await grant() : active });
+      if (result.products.length) await recordProducts?.({ machine, caller, requestId, result, products: result.products });
       await log("operator.machine.call.finished", detail);
-      return { output };
+      return { output: result.output };
     } catch (error) {
       await log("operator.machine.call.finished", { ...detail, status: "failed", error: error instanceof FactoryError ? error.code : "AUTHORED_MACHINE_FAILED" });
       throw error;
