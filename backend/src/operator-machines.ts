@@ -6,7 +6,7 @@ import type { SqliteStore } from "./db";
 import { FactoryError } from "./legacy/errors";
 import type { BusinessUnit, UnitRun } from "./models";
 import type { AttemptBrowserVision } from "./browser-vision";
-import { machineDevelopmentOperations, type MachineDevelopment, type MachineWorkspace } from "./machine-development";
+import { machineDevelopmentOperations, machineOwnershipDigest, type MachineDevelopment, type MachineWorkspace } from "./machine-development";
 import type { ResearchBrowserRuntime } from "./research-browser";
 
 const objectAction = (value: unknown) => value && typeof value === "object" && !Array.isArray(value)
@@ -144,9 +144,10 @@ export function operatorMachines(
     try {
       let sourceRef: string | undefined;
       let ownershipDigest: string | undefined;
+      const developmentRecord = development && await development.service.get(machine.id);
+      if (developmentRecord?.state.active?.runtime) ownershipDigest = machineOwnershipDigest(developmentRecord.state.active.runtime);
       if (revisionId) {
-        const record = development && await development.service.get(machine.id);
-        const revision = record?.state.privateRevisions?.find((item) => item.id === revisionId && item.owner === unit.id);
+        const revision = developmentRecord?.state.privateRevisions?.find((item) => item.id === revisionId && item.owner === unit.id);
         if (!revision?.sourceRef) throw new FactoryError("MACHINE_REVISION_FORBIDDEN", "当前 Operator 无法使用此 Machine revision");
         sourceRef = revision.sourceRef;
         ownershipDigest = revision.ownershipDigest;
