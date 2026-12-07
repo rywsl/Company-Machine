@@ -91,7 +91,7 @@ function fixtureProvider(onFirstExec?: () => Promise<void>): ContainerProvider {
       expect(spec.network).toBe("none");
       expect(spec.mounts.every(({ readonly }) => readonly)).toBe(true);
       const root = spec.mounts.find(({ target }) => target.endsWith("-input"))!.source;
-      const { caller, input, state } = JSON.parse(await Bun.file(join(root, "request.json")).text());
+      const { caller, input, state, tool } = JSON.parse(await Bun.file(join(root, "request.json")).text());
       expect(caller.ownerToken).toBeUndefined();
       const entries = [...(state ?? [])];
       return {
@@ -102,7 +102,7 @@ function fixtureProvider(onFirstExec?: () => Promise<void>): ContainerProvider {
             await onFirstExec?.();
           } else {
             if (input.note) entries.push({ note: input.note, by: caller.unitId });
-            await Bun.write(stdout, JSON.stringify({ output: expected(entries), state: entries }));
+            await Bun.write(stdout, JSON.stringify({ output: expected(entries), products: tool ? [{ record_type: "material", kind: "note", ref: "material://tool-output", summary: "Machine output" }] : [], state: entries }));
           }
           return { exitCode: 0, timedOut: false, durationMs: 1 };
         },
@@ -172,6 +172,23 @@ test("authored Machine pins an archived source and commits shared state and idem
       projectId: project.id, sourceId: "authored-source", entrypoint: "entry.ts", name: machine.name, unitId: machine.id,
     }, machine, files.prepare);
     expect(published).toEqual({ sourceRef: ref, entrypoint: "entry.ts", access: "factory" });
+  } finally {
+    store.close();
+    files.close();
+  }
+});
+
+test("authored Machine tools return product drafts through the receipt while the public invoke hides them", async () => {
+  const files = await sourceDirectory();
+  const store = new SqliteStore(":memory:", ":memory:");
+  try {
+    await seed(store.db);
+    const toolMachine = { ...machine, metadata: { authoredMachine: { ...machine.metadata.authoredMachine as Record<string, unknown>, tools: [{ name: "write", entrypoint: "entry.ts" }] } } };
+    const runtime = new AuthoredMachineRuntime({ provider: fixtureProvider, prepareSources: files.prepare, state: syncAuthoredMachineState(store.db) });
+    const result = await runtime.invokeWithReceipt({ machine: toolMachine, project, caller: caller("a"), requestId: "tool-1", tool: "write", input: { note: "tool" } });
+    expect(result).toMatchObject({ tool: "write", products: [{ kind: "note", record_type: "material" }] });
+    await expect(runtime.invoke({ machine: toolMachine, project, caller: caller("a"), requestId: "tool-1", tool: "write", input: { note: "tool" } })).resolves.toEqual(expected([{ note: "tool", by: "operator-a" }]));
+    await expect(runtime.invoke({ machine: toolMachine, project, caller: caller("a"), requestId: "tool-1", tool: "other", input: {} })).rejects.toHaveProperty("code", "AUTHORED_MACHINE_TOOL");
   } finally {
     store.close();
     files.close();

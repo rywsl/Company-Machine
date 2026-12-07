@@ -25,13 +25,31 @@ const identifier = /^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,191}$/;
 const object = (value: unknown): Record<string, unknown> | undefined =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 
-export type AuthoredMachine = { sourceRef: string; entrypoint: string; access: "system" | "factory"; usage?: string; usesPostgres?: boolean };
+export type AuthoredMachineTool = {
+  name: string;
+  entrypoint: string;
+  inputSchema?: unknown;
+  outputSchema?: unknown;
+  effects?: string[];
+  productKinds?: string[];
+};
+export type MachineProductDraft = Record<string, unknown>;
+export type AuthoredMachineResult = {
+  output: unknown;
+  products: MachineProductDraft[];
+  state: unknown;
+  callId: string;
+  tool?: string;
+  revisionId?: string;
+  sourceRef: string;
+};
+export type AuthoredMachine = { sourceRef: string; entrypoint: string; access: "system" | "factory"; usage?: string; usesPostgres?: boolean; tools?: AuthoredMachineTool[] };
 export type AuthoredMachinePublication = {
-  projectId: string; sourceId: string; entrypoint: string; name: string; access?: AuthoredMachine["access"]; unitId?: string; usage?: string; usesPostgres?: boolean;
+  projectId: string; sourceId: string; entrypoint: string; name: string; access?: AuthoredMachine["access"]; unitId?: string; usage?: string; usesPostgres?: boolean; tools?: AuthoredMachineTool[];
 };
 type PostgresCapability = { service: MachinePostgres; grant: (machine: BusinessUnit) => MachinePostgresGrant | undefined | Promise<MachinePostgresGrant | undefined> };
 export type AuthoredMachineCaller = {
-  unitId: string; runId: string; unitRunId: string; businessSystemId: string; projectId?: string; ownerToken?: string;
+  unitId: string; runId: string; unitRunId: string; businessSystemId: string; projectId?: string; ownerToken?: string; revisionId?: string;
 };
 export type AuthoredMachineInvocation = {
   machine: BusinessUnit;
@@ -39,6 +57,8 @@ export type AuthoredMachineInvocation = {
   caller: AuthoredMachineCaller;
   requestId: string;
   input: unknown;
+  tool?: string;
+  revisionId?: string;
   active?: () => boolean | Promise<boolean>;
   accessGranted?: boolean;
 };
@@ -50,24 +70,36 @@ const entrypointPath = (path: unknown): path is string => typeof path === "strin
 export function parseAuthoredMachinePublication(value: unknown): AuthoredMachinePublication | undefined {
   const data = object(value);
   if (!data) return;
-  const { projectId, sourceId, entrypoint, name, access, unitId, usage, usesPostgres } = data;
+  const { projectId, sourceId, entrypoint, name, access, unitId, usage, usesPostgres, tools } = data;
   if (typeof projectId !== "string" || !identifier.test(projectId) || typeof sourceId !== "string" || !identifier.test(sourceId)
     || !entrypointPath(entrypoint) || typeof name !== "string" || !name.trim() || name.trim().length > 160
     || access !== undefined && access !== "system" && access !== "factory"
     || unitId !== undefined && (typeof unitId !== "string" || !identifier.test(unitId))
     || usage !== undefined && (typeof usage !== "string" || usage.trim().length > 2000)
-    || usesPostgres !== undefined && typeof usesPostgres !== "boolean") return;
-  return { projectId, sourceId, entrypoint, name: name.trim(), access, unitId, usage: usage?.trim(), usesPostgres };
+    || usesPostgres !== undefined && typeof usesPostgres !== "boolean" || tools !== undefined && !validTools(tools)) return;
+  return { projectId, sourceId, entrypoint, name: name.trim(), access, unitId, usage: usage?.trim(), usesPostgres,
+    ...(tools ? { tools } : {}) };
+}
+
+function validTools(value: unknown): value is AuthoredMachineTool[] {
+  return Array.isArray(value) && value.length <= 128 && value.every((item) => {
+    const tool = object(item);
+    return Boolean(tool && typeof tool.name === "string" && identifier.test(tool.name) && entrypointPath(tool.entrypoint)
+      && (tool.inputSchema === undefined || typeof tool.inputSchema === "object")
+      && (tool.outputSchema === undefined || typeof tool.outputSchema === "object")
+      && (tool.effects === undefined || Array.isArray(tool.effects) && tool.effects.every((effect) => typeof effect === "string" && effect.length <= 128))
+      && (tool.productKinds === undefined || Array.isArray(tool.productKinds) && tool.productKinds.every((kind) => typeof kind === "string" && kind.length <= 160)));
+  });
 }
 
 export function authoredMachineDefinition(machine: BusinessUnit): AuthoredMachine | undefined {
   const definition = object(machine.metadata.authoredMachine);
   if (machine.kind !== "machine" || !machine.projectId || !definition) return;
-  const { sourceRef, entrypoint, access, usage, usesPostgres } = definition;
+  const { sourceRef, entrypoint, access, usage, usesPostgres, tools } = definition;
   if (typeof sourceRef !== "string" || !sourceReference.test(sourceRef) || machine.machineRef !== sourceRef || !entrypointPath(entrypoint)
     || access !== "system" && access !== "factory"
-    || usesPostgres !== undefined && typeof usesPostgres !== "boolean") return;
-  return { sourceRef, entrypoint, access, ...(typeof usage === "string" && usage.length <= 2000 && usage ? { usage } : {}), ...(usesPostgres ? { usesPostgres: true } : {}) };
+    || usesPostgres !== undefined && typeof usesPostgres !== "boolean" || tools !== undefined && !validTools(tools)) return;
+  return { sourceRef, entrypoint, access, ...(typeof usage === "string" && usage.length <= 2000 && usage ? { usage } : {}), ...(usesPostgres ? { usesPostgres: true } : {}), ...(tools ? { tools } : {}) };
 }
 
 export function authoredMachineForCaller(machine: BusinessUnit, businessSystemId: string, accessGranted = false): AuthoredMachine | undefined {
@@ -112,18 +144,21 @@ export async function prepareAuthoredMachinePublication(
   const usage = input.usage ?? existing?.usage;
   const usesPostgres = input.usesPostgres ?? existing?.usesPostgres;
   return { sourceRef: ref, entrypoint: input.entrypoint, access: input.access ?? existing?.access ?? "system", ...(usage ? { usage } : {}),
-    ...(usesPostgres ? { usesPostgres: true } : {}) };
+    ...(usesPostgres ? { usesPostgres: true } : {}), ...(input.tools ? { tools: input.tools } : {}) };
 }
 
 const handler = `
-const { entrypoint, input, state, caller } = await Bun.file("${runnerPath}/request.json").json();
+const { entrypoint, input, state, caller, tool } = await Bun.file("${runnerPath}/request.json").json();
 const { default: run } = await import(entrypoint);
 if (typeof run !== "function") throw new Error("Machine entrypoint must have a default function export");
-const result = await run({ input, state, caller });
+const result = await run({ input, state, caller, tool });
 if (!result || typeof result !== "object" || !Object.hasOwn(result, "output") || result.output === undefined) {
   throw new Error("Machine must return an object with a JSON output");
 }
-const payload = JSON.stringify({ output: result.output, state: result.state === undefined ? state : result.state });
+if (result.products !== undefined && (!Array.isArray(result.products) || result.products.length > 128 || result.products.some((item) => !item || typeof item !== "object" || Array.isArray(item)))) {
+  throw new Error("Machine products must be an array of objects");
+}
+const payload = JSON.stringify({ output: result.output, products: result.products ?? [], state: result.state === undefined ? state : result.state });
 if (Buffer.byteLength(payload) > ${maxResultBytes}) throw new Error("Machine result exceeds the size limit");
 await Bun.write("${resultPath}", payload);
 `;
@@ -142,6 +177,10 @@ export class AuthoredMachineRuntime {
   get browser() { return this.options.browser; }
 
   invoke(request: AuthoredMachineInvocation): Promise<unknown> {
+    return this.invokeWithReceipt(request).then((result) => result.output);
+  }
+
+  invokeWithReceipt(request: AuthoredMachineInvocation): Promise<AuthoredMachineResult> {
     const id = request.machine.id;
     const pending = this.tails.get(id) ?? Promise.resolve();
     const result = pending.catch(() => {}).then(() => this.run(request)).finally(() => {
@@ -151,17 +190,20 @@ export class AuthoredMachineRuntime {
     return result;
   }
 
-  private async run({ machine, project, caller, requestId, input, active, accessGranted }: AuthoredMachineInvocation): Promise<unknown> {
+  private async run({ machine, project, caller, requestId, input, tool, revisionId, active, accessGranted }: AuthoredMachineInvocation): Promise<AuthoredMachineResult> {
     const definition = authoredMachineForCaller(machine, caller.businessSystemId, accessGranted);
     if (!definition || machine.projectId !== project.id || machine.businessSystemId !== project.businessSystemId) {
       throw new FactoryError("AUTHORED_MACHINE_UNAVAILABLE", "当前 Operator 无法调用此 Machine");
     }
     const source = project.sources.find((value) => authoredSource(value, definition.sourceRef));
     if (!source) throw new FactoryError("AUTHORED_MACHINE_SOURCE", "找不到 Machine 发布时的源码版本");
+    const selectedTool = tool === undefined ? undefined : definition.tools?.find((item) => item.name === tool);
+    if (tool !== undefined && !selectedTool) throw new FactoryError("AUTHORED_MACHINE_TOOL", "Machine 工具不存在或未授权");
+    const entrypoint = selectedTool?.entrypoint ?? definition.entrypoint;
     const bytes = canonicalBytes(input ?? null);
     if (bytes.byteLength > maxInputBytes) throw new FactoryError("AUTHORED_MACHINE_INPUT", "Machine 输入过大");
     const digest = digestBytes(bytes);
-    const callId = digestBytes(canonicalBytes([machine.id, caller.unitRunId, requestId]));
+    const callId = digestBytes(canonicalBytes([machine.id, caller.unitRunId, requestId, tool ?? "", revisionId ?? caller.revisionId ?? ""]));
     const checkActive = async () => {
       if (active && !await active()) throw new FactoryError("AUTHORED_MACHINE_CALL_ENDED", "Operator 工位已结束或重新启动");
     };
@@ -183,7 +225,18 @@ export class AuthoredMachineRuntime {
       const replay = await state.replay(callId);
       if (replay) {
         if (replay.digest !== digest) throw conflict();
-        return JSON.parse(replay.output);
+        const saved = JSON.parse(replay.output) as unknown;
+        if (object(saved) && saved.__maoMachineResult === true) return {
+          output: saved.output,
+          products: Array.isArray(saved.products) ? saved.products as MachineProductDraft[] : [],
+          state: saved.state,
+          callId,
+          ...(tool !== undefined && { tool }),
+          ...(revisionId ?? caller.revisionId ? { revisionId: revisionId ?? caller.revisionId } : {}),
+          sourceRef: definition.sourceRef,
+        };
+        return { output: saved, products: [], state: undefined, callId,
+          ...(tool !== undefined && { tool }), ...(revisionId ?? caller.revisionId ? { revisionId: revisionId ?? caller.revisionId } : {}), sourceRef: definition.sourceRef };
       }
       const previousClaim = await state.databaseClaim(callId);
       if (previousClaim) throw previousClaim.digest === digest ? uncertain() : conflict();
@@ -191,7 +244,7 @@ export class AuthoredMachineRuntime {
       const connection = pg ? await capability!.service.connect({ businessSystemId: machine.businessSystemId, machineId: machine.id }, pg) : undefined;
       let started = false;
       try {
-        const result = await this.execute(project, source, definition, caller, input ?? null, current ? JSON.parse(current.value) : null, connection,
+        const result = await this.execute(project, source, definition, entrypoint, tool, caller, input ?? null, current ? JSON.parse(current.value) : null, connection,
           pg ? async () => {
             await checkActive();
             await checkGrant();
@@ -204,8 +257,9 @@ export class AuthoredMachineRuntime {
         if (await state.commit({
           machineId: machine.id, sourceRef: definition.sourceRef, machineUpdatedAt: machine.updatedAt,
           runId: caller.runId, unitRunId: caller.unitRunId, unitId: caller.unitId, businessSystemId: caller.businessSystemId, ownerToken: caller.ownerToken,
-          callId, digest, revision: Number(current?.revision ?? 0), state: JSON.stringify(result.state), output: JSON.stringify(result.output),
-        })) return result.output;
+          callId, digest, revision: Number(current?.revision ?? 0), state: JSON.stringify(result.state),
+          output: JSON.stringify({ __maoMachineResult: true, output: result.output, products: result.products, state: result.state }),
+        })) return { ...result, callId, ...(tool !== undefined && { tool }), ...(revisionId ?? caller.revisionId ? { revisionId: revisionId ?? caller.revisionId } : {}), sourceRef: definition.sourceRef };
         if (started) throw uncertain();
       } catch (error) {
         if (started) throw uncertain();
@@ -215,7 +269,7 @@ export class AuthoredMachineRuntime {
     throw new FactoryError("AUTHORED_MACHINE_CALL_CONFLICT", "Machine 的源码、工位或共享状态已变更，请重试调用");
   }
 
-  private async execute(project: Project, source: ProjectSource, definition: AuthoredMachine, caller: AuthoredMachineCaller, input: unknown,
+  private async execute(project: Project, source: ProjectSource, definition: AuthoredMachine, entrypoint: string, tool: string | undefined, caller: AuthoredMachineCaller, input: unknown,
     state: unknown, connection?: Awaited<ReturnType<MachinePostgres["connect"]>>, beforeExecute?: () => Promise<void>) {
     const provider = this.options.provider();
     if (!provider || provider.name === "local" || typeof provider.open !== "function") {
@@ -231,7 +285,7 @@ export class AuthoredMachineRuntime {
       const runner = join(root, "run.ts");
       // Only the public caller identity is passed to the guest.
       const { unitId, runId, unitRunId, businessSystemId, projectId } = caller;
-      await Bun.write(request, JSON.stringify({ entrypoint: codePath + "/" + definition.entrypoint, input, state, caller: {
+      await Bun.write(request, JSON.stringify({ entrypoint: codePath + "/" + entrypoint, input, state, tool, caller: {
         unitId, runId, unitRunId, businessSystemId, projectId,
       } }));
       await Bun.write(runner, handler);
@@ -265,7 +319,11 @@ export class AuthoredMachineRuntime {
       if (!result || !Object.hasOwn(result, "output") || !Object.hasOwn(result, "state")) {
         throw new FactoryError("AUTHORED_MACHINE_RESULT", "Machine 必须返回包含 output 的 JSON 对象");
       }
-      return { output: result.output, state: result.state };
+      const products = result.products === undefined ? [] : Array.isArray(result.products) ? result.products : undefined;
+      if (!products || products.length > 128 || products.some((item) => !item || typeof item !== "object" || Array.isArray(item))) {
+        throw new FactoryError("AUTHORED_MACHINE_RESULT", "Machine products 必须是对象数组");
+      }
+      return { output: result.output, products: products as MachineProductDraft[], state: result.state };
     } finally {
       try {
         await sandbox?.close();
